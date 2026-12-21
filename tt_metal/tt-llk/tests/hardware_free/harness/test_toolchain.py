@@ -20,6 +20,10 @@ LLK_ROOT = Path(__file__).resolve().parents[3]
 MINIMUM = ".".join(map(str, toolchain.MIN_SFPI_VERSION))
 NEWER = f"{toolchain.MIN_SFPI_VERSION[0] + 1}.0.0"
 OLDER = f"{toolchain.MIN_SFPI_VERSION[0] - 1}.99.0"
+# A trial build of NEWER, as SFPI names one it built from a release.
+TRIAL = f"{NEWER}-commute"
+# A trial built from no release, which names none: nothing orders it, and only its name tells it apart.
+UNNUMBERED = "replay-69849"
 
 
 def _sfpi(root: Path, version: str = NEWER, mark: str = "tenstorrent/sfpi:") -> Path:
@@ -33,10 +37,13 @@ def _sfpi(root: Path, version: str = NEWER, mark: str = "tenstorrent/sfpi:") -> 
     return root
 
 
-def _llk_home(root: Path, pinned: str | None = None) -> Path:
+def _llk_home(root: Path, pinned: str | None = None, base: str = "") -> Path:
+    """A tree whose ``tests/sfpi-version`` pins ``pinned``, built from release ``base``."""
     (root / "tests").mkdir(parents=True)
     if pinned:
-        (root / "tests/sfpi-version").write_text(f"sfpi_version='{pinned}'\n")
+        (root / "tests/sfpi-version").write_text(
+            f"# sfpi trial {pinned}\nsfpi_version='{pinned}'\nsfpi_base='{base}'\n"
+        )
     return root
 
 
@@ -86,12 +93,20 @@ def test_a_named_toolchain_that_is_missing_is_not_replaced(monkeypatch, tmp_path
 
 
 @pytest.mark.parametrize(
-    "version, release", [("7.95.0[1101]", (7, 95, 0)), ("7.96.0-rc1[7]", None)]
+    "version, name, release",
+    [
+        ("7.95.0[1101]", "7.95.0", (7, 95, 0)),
+        ("7.95.0", "7.95.0", (7, 95, 0)),
+        # A trial is named for the release it was built from, and is ordered by it.
+        ("7.95.0-replay-69849[1101]", "7.95.0-replay-69849", (7, 95, 0)),
+        # A trial of no release: its name is all there is to go on.
+        (f"{UNNUMBERED}[1101]", UNNUMBERED, None),
+    ],
 )
-def test_the_release_is_asked_of_the_compiler(tmp_path, version, release):
+def test_the_build_is_asked_of_the_compiler(tmp_path, version, name, release):
     found = toolchain.installed_sfpi_version(_sfpi(tmp_path, version))
 
-    assert (str(found), found.release) == (version, release)
+    assert (str(found), found.name, found.release) == (version, name, release)
 
 
 def test_a_compiler_that_is_not_sfpi_is_named(tmp_path):
@@ -109,17 +124,25 @@ def test_a_compiler_that_is_not_sfpi_is_named(tmp_path):
         (f"{NEWER}[5]", NEWER, False, 0, None),
         # Reported, not refused: a toolchain newer than the pin is why it is installed separately.
         (NEWER, MINIMUM, False, 1, None),
-        ("0.0.0-trial", NEWER, False, 1, None),
-        (NEWER, MINIMUM, True, 0, "not the release LLK_HOME pins"),
-        # Strict passes only what is shown to be the pinned release.
+        (NEWER, MINIMUM, True, 0, "not the build LLK_HOME pins"),
+        # A trial is a build like any other: the pinned one passes, another is drift.
+        (f"{TRIAL}[1174]", TRIAL, False, 0, None),
+        (f"{TRIAL}[1174]", TRIAL, True, 0, None),
+        (f"{TRIAL}[1174]", NEWER, False, 1, None),
+        (f"{UNNUMBERED}[1174]", UNNUMBERED, True, 0, None),
+        (f"{UNNUMBERED}[1174]", TRIAL, False, 1, None),
+        # An rc is the release it is named for, which is enough to pass the minimum.
+        (f"{NEWER}-rc1[7]", NEWER, True, 0, "not the build LLK_HOME pins"),
+        # Strict passes only what is shown to be the pinned build.
         (f"{NEWER}[5]", NEWER, True, 0, None),
-        (f"{NEWER}-rc1[7]", NEWER, True, 0, "not a numbered release"),
         (NEWER, None, True, 0, "no readable pin"),
-        (NEWER, "trial", True, 0, "no readable pin"),
+        (NEWER, "trial", True, 0, "not the build LLK_HOME pins"),
         (OLDER, None, False, 0, "older than"),
+        # The release a trial was built from orders it, so an old one is refused as well.
+        (f"{OLDER}-commute", None, False, 0, "older than"),
     ],
 )
-def test_what_the_harness_requires_of_a_release(
+def test_what_the_harness_requires_of_a_build(
     monkeypatch, tmp_path, warnings, version, pinned, strict, warned, refused
 ):
     root = _sfpi(tmp_path / "sfpi", version)
@@ -137,9 +160,42 @@ def test_what_the_harness_requires_of_a_release(
     assert len(warnings) == warned
 
 
-def test_this_tree_pins_a_release_the_harness_accepts():
-    """The harness's minimum must never overtake the release its own tree builds with."""
-    assert toolchain.pinned_sfpi_release(LLK_ROOT) >= toolchain.MIN_SFPI_VERSION
+@pytest.mark.parametrize(
+    "pinned, base, release",
+    [
+        ("8.7.0", "", (8, 7, 0)),
+        # A trial: sfpi_base carries the release, whether or not the name repeats it.
+        ("8.7.0-commute", "8.7.0", (8, 7, 0)),
+        (UNNUMBERED, "8.7.0", (8, 7, 0)),
+        (UNNUMBERED, "", None),
+    ],
+)
+def test_the_pinned_build_is_read_from_sfpi_version(tmp_path, pinned, base, release):
+    """``sfpi-version`` names the build and the release it was built from; a banner need not."""
+    pin = toolchain.pinned_sfpi_build(_llk_home(tmp_path, pinned, base))
+
+    assert (pin.name, pin.release) == (pinned, release)
+
+
+def test_a_tree_that_pins_nothing_readable_has_no_pin(tmp_path):
+    """Missing, or a file that names no build: a pin nothing can be checked against."""
+    assert toolchain.pinned_sfpi_build(_llk_home(tmp_path / "bare")) is None
+
+    tree = _llk_home(tmp_path / "unreadable", "8.7.0")
+    (tree / "tests/sfpi-version").write_text("# sfpi release 8.7.0\n")
+    assert toolchain.pinned_sfpi_build(tree) is None
+
+
+def test_this_tree_pins_a_build_the_harness_accepts():
+    """The harness's minimum must never overtake the release its own tree builds with.
+
+    A tree may pin a trial toolchain, which is ordered by the release it was built from, or by
+    nothing at all when it names none; only a release this reads can be checked.
+    """
+    pinned = toolchain.pinned_sfpi_build(LLK_ROOT)
+
+    assert pinned is not None, "this tree's tests/sfpi-version names no sfpi_version"
+    assert pinned.release is None or pinned.release >= toolchain.MIN_SFPI_VERSION
 
 
 @pytest.fixture

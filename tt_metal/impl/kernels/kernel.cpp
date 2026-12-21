@@ -453,6 +453,16 @@ void Kernel::process_tensor_binding_sequences(
 ////////////////////////////////////////////////////////////
 // Blaze-only experimental named args
 // Removal is tracked by issue #50953
+const NamedRuntimeArgNamespaces& Kernel::named_runtime_arg_namespaces() const {
+    static const NamedRuntimeArgNamespaces none;
+    return named_runtime_arg_namespaces_ ? *named_runtime_arg_namespaces_ : none;
+}
+
+const NamedCTArgNamespaces& Kernel::named_ct_arg_namespaces() const {
+    static const NamedCTArgNamespaces none;
+    return named_ct_arg_namespaces_ ? *named_ct_arg_namespaces_ : none;
+}
+
 void Kernel::process_named_runtime_args(const std::function<void(const NamedRuntimeArgNamespaces&)> callback) const {
     callback(this->named_runtime_arg_namespaces());
 }
@@ -910,8 +920,8 @@ uint64_t Kernel::compute_hash() const {
     //    RT VALUES are runtime data (written per enqueue) and are NOT part of the build.
     //  - CT namespaces: ns/field/value (emitted as `constexpr uint32_t field = value`).
     // std::map iterates in sorted key order; sizes are hashed first to avoid ["a","b"] vs ["ab"].
-    hasher.update(static_cast<uint64_t>(this->named_runtime_arg_namespaces_.size()));
-    for (const auto& [ns, entries] : this->named_runtime_arg_namespaces_) {
+    hasher.update(static_cast<uint64_t>(this->named_runtime_arg_namespaces().size()));
+    for (const auto& [ns, entries] : this->named_runtime_arg_namespaces()) {
         hasher.update(ns);
         hasher.update(static_cast<uint64_t>(entries.size()));
         for (const auto& entry : entries) {
@@ -921,8 +931,8 @@ uint64_t Kernel::compute_hash() const {
             hasher.update(static_cast<uint64_t>(entry.dispatch));
         }
     }
-    hasher.update(static_cast<uint64_t>(this->named_ct_arg_namespaces_.size()));
-    for (const auto& [ns, entries] : this->named_ct_arg_namespaces_) {
+    hasher.update(static_cast<uint64_t>(this->named_ct_arg_namespaces().size()));
+    for (const auto& [ns, entries] : this->named_ct_arg_namespaces()) {
         hasher.update(ns);
         hasher.update(static_cast<uint64_t>(entries.size()));
         for (const auto& [field, value] : entries) {
@@ -1865,6 +1875,11 @@ void QuasarComputeKernel::process_defines(
     // Since Quasar will only have one NOC, should we keep this define or update the kernel to not need this define?
     // If we keep this define here, is it hardcoded to DM_DEDICATED_NOC?
     callback("NOC_MODE", std::to_string(NOC_MODE::DM_DEDICATED_NOC));
+    // Opts TRISC3 into the DFB producer and consumer code (dataflow_buffer_config.h); every other
+    // kernel's TRISC3 image then carries no DFB ops, like math. Issue #69923.
+    if (this->config_.uses_sfpu_pipeline_dfbs) {
+        callback("DFB_SFPU_PIPELINE", "1");
+    }
 }
 
 bool QuasarComputeKernel::configure(
@@ -1920,6 +1935,10 @@ std::string QuasarComputeKernel::config_hash() const {
     // the RVV knob are unchanged.
     if (config_.enable_trisc0_rvv) {
         hash += "_rvv";
+    }
+    // Changes what the TRISC3 image compiles, so the two shapes must not share a cached binary.
+    if (config_.uses_sfpu_pipeline_dfbs) {
+        hash += "_sfpupipe";
     }
     return hash;
 }

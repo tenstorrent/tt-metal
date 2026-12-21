@@ -214,6 +214,11 @@ experimental::quasar::QuasarComputeConfig MakeGen2ComputeConfig(
     std::vector<UnpackToDestMode> unpack_dst_modes =
         BuildUnpackToDestModeVector(compute_config.unpack_modes, dfb_name_to_slot, hal);
 
+    // The same two lists RegisterDataflowBuffers turns into a DFB's unpack_on_trisc3 / pack_on_trisc3.
+    const bool uses_sfpu_pipeline_dfbs =
+        compute_config.config_2xx.has_value() && (!compute_config.config_2xx->sfpu_pipeline_consumed_dfbs.empty() ||
+                                                  !compute_config.config_2xx->sfpu_pipeline_produced_dfbs.empty());
+
     return experimental::quasar::QuasarComputeConfig{
         .num_threads_per_cluster = kernel_spec.num_threads,
         .math_fidelity = compute_config.fpu_math_fidelity,
@@ -222,6 +227,7 @@ experimental::quasar::QuasarComputeConfig MakeGen2ComputeConfig(
         .unpack_to_dest_mode = unpack_dst_modes,
         .math_approx_mode = (compute_config.sfpu_precision_mode == Precision::Approximate),
         .enable_trisc0_rvv = compute_config.config_2xx.has_value() && compute_config.config_2xx->enable_unpack_rvv,
+        .uses_sfpu_pipeline_dfbs = uses_sfpu_pipeline_dfbs,
         .compile_args = {},  // Compile args are passed via named_compile_args
         .defines = to_defines_map(kernel_spec.compiler_options.defines),
         .named_compile_args = to_named_compile_args_map(kernel_spec.compile_time_args),

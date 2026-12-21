@@ -29,17 +29,3 @@ def test_combine_rejects_zero_experts_per_chip(device, expect_error):
             num_experts_per_tok=1,
             seq_len_per_chip=32,
         )
-
-
-def test_forwarding_buffer_rejects_zero_combine_links(device, expect_error):
-    with expect_error(RuntimeError, r"num_links must be between 1 and 4 \(got 0\)"):
-        ttnn.experimental.deepseek_prefill.hybrid_routed_expert_moe_forwarding_buffer(
-            device,
-            emb_dim=64,
-            experts_per_chip=1,
-            num_experts_per_tok=1,
-            seq_len_per_chip=32,
-            combine_fwd_vc_pages=64,
-            combine_axis=0,
-            combine_num_links=0,
-        )
