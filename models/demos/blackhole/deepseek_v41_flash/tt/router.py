@@ -358,7 +358,9 @@ class DSV41Gate(TTMoEGate):
         wk, bt = self._mm_consts(S, rb, router_wbfp8())
         outs = self.__dict__.pop("_fzt_outs", None)
         dspo = self.__dict__.pop("_fzt_dspo", None)
-        if (outs is not None or dspo is not None) and T <= 16:
+        # DSV41_RFL_RPF24: T 17..24 take the prefetched path too (rpf24_job), chained split-K as the stock T > 16 call
+        t24 = T > 16 and os.environ.get("DSV41_RFL_RPF24", "0") == "1"
+        if (outs is not None or dspo is not None) and (T <= 16 or t24):
             # DSV41_FZTAIL_RPFS: the attention-side call_post prefetched this router's weights into L1 on the 'wide' cores
             # (tt/kft_fpf.py); same program on those cores, weights read locally: bit-identical.
             # DSV41_FZTAIL_DSPO at T 9..16: the MoE dispatch joins this program (tt/router_shared.py _dspo)
@@ -388,6 +390,7 @@ class DSV41Gate(TTMoEGate):
                     rbank=rb,
                     rpf=rpf,
                     done=done,
+                    chain=(True if os.environ.get("DSV41_ROUTER_T24_CHAIN", "0") == "1" else None) if T > 16 else None,
                 )
 
             prog, io, outs = build(None)
@@ -411,6 +414,37 @@ class DSV41Gate(TTMoEGate):
 
     def fused2_s(self):
         return ROUTER_S
+
+    def rpf24_job(self, T):
+        """DSV41_RFL_RPF24=1 (call time; default off, with DSV41_FZTAIL_RPFS): the weight prefetch job of the one-program router at
+        T 17..24 (DSV41_ROUTER_T24_S = ROUTER_S), on the 'wide' cores of the standalone router as at T 9..16; the chained split-K
+        reader takes the same pages (kw0 reversed). None when that router would not run or not take the prefetched path.
+        """
+        from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
+        from models.demos.blackhole.deepseek_v41_flash.tt import router_mm as RM
+        from models.demos.blackhole.deepseek_v41_flash.tt import router_shared as RS
+
+        if os.environ.get("DSV41_RFL_RPF24", "0") != "1" or not kft_fpf.rpfs_enabled() or not 16 < T <= 24:
+            return None
+        if os.environ.get("DSV41_ROUTER", "fused") != "fused2" or self._E != 384:
+            return None
+        if int(os.environ.get("DSV41_ROUTER_T24_S", "0")) != ROUTER_S or RM.KT % ROUTER_S:
+            return None
+        if RM.router_rbank() or RM.router_wbfp8() or os.environ.get("DSV41_ROUTER_STREAM", "0") == "1":
+            return None
+        S = ROUTER_S
+        KS, NC = RM.KT // S, RM.NT * S
+        chain = S > 1 and os.environ.get("DSV41_ROUTER_T24_CHAIN", "0") == "1"
+        wk = self._mm_consts(S)[0]
+        cores = RS.router_cores(S, "wide")
+        bases = {}
+        for n in range(RM.NT):
+            for s in range(S):
+                c = cores[n * S + s]
+                bases[(c.x, c.y)] = n * S + ((S - 1 - s) if chain else s)
+        return dict(
+            kind="router", src=wk, page=2048, count=KS, stride=NC, bases=bases, dtype=ttnn.bfloat16, standalone=True
+        )
 
     def fused2_program(self, tt_x: ttnn.Tensor, cores, signal=None, outs=None, rpf=None, done=None):
         """The program ``_forward_fused2`` runs at T <= 16, on ``cores`` (12 * ROUTER_S logical cores), not run: (ProgramDescriptor,

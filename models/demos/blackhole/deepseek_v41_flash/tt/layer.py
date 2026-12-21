@@ -204,6 +204,13 @@ class DSV41Layer:
             and 8 < T <= 16
         ):  # DSV41_FZTAIL_RPFS: the router runs alone (tensor-parallel shared expert first), inside the MoE block
             return kft_fpf.router_job(getattr(self.moe, "gate", None), T, standalone=True)
+        if (
+            16 < T <= 24
+            and tp is not None
+            and getattr(self.moe, "can_fold", lambda: False)()
+            and hasattr(getattr(self.moe, "gate", None), "rpf24_job")
+        ):  # DSV41_RFL_RPF24: the T 17..24 router (alone, after the tensor-parallel shared expert) takes the prefetch too
+            return self.moe.gate.rpf24_job(T)
         if not kft_fpf.rpf_enabled():
             return None
         if tp is None or getattr(self, "skin_sh", None) is None or not getattr(self.moe, "can_fold", lambda: False)():
