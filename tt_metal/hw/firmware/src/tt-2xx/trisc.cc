@@ -118,6 +118,9 @@ thread_local std::uint16_t dest_register_offset __attribute__((used)) = 0;
 // instead of the TILE_SHAPE_IDX GPR. thread_local per TRISC (tt-llk#1678). Declared extern thread_local in
 // ckernel_trisc_common.h.
 thread_local std::uint16_t dest_tile_shape_idx __attribute__((used)) = 0;
+// Replay window of the last no-MOP matmul init, read by every no-MOP matmul block call. thread_local per TRISC
+// (tt-llk#1678). Declared extern thread_local in ckernel_trisc_common.h.
+thread_local std::uint32_t matmul_no_mop_replay_window __attribute__((used)) = 0;
 }  // namespace trisc
 namespace pack {
 // Dest bank cleared by the dvalid pack section-done; thread_local per pack TRISC (tt-llk#1678).
