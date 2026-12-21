@@ -1,22 +1,81 @@
-- name: LLK util WH T3K round 3 vision
+- name: LLK util WH Galaxy r4 A
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface
-    CI=false HF_MODEL=Qwen/Qwen3-VL-32B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Qwen3-VL-32B-Instruct ./llk_util_run.sh wh-loudbox-qwen3vl-32b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
-    CI=false HF_MODEL=Qwen/Qwen2.5-VL-32B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Qwen2.5-VL-32B-Instruct ./llk_util_run.sh wh-loudbox-qwen25vl-32b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
-    CI=false HF_MODEL=Qwen/Qwen2.5-VL-72B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Qwen2.5-VL-72B-Instruct ./llk_util_run.sh wh-loudbox-qwen25vl-72b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-1-1-False"
+    HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=$PWD/generated/ttcache/Qwen3-32B-TG ./llk_util_run.sh wh-galaxy-qwen3-32b -- "python -m tracy -p -r -v -o \$PROF -m pytest --timeout 2300 models/demos/llama3_70b_galaxy/tests/test_decoder_device_perf.py::test_qwen_demo"
+    CI=false HF_MODEL=meta-llama/Llama-3.1-8B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Llama-3.1-8B ./llk_util_run.sh wh-galaxy-llama31-8b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-131072-2-10-4-1-False"
+    CI=false HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=$PWD/generated/ttcache/Qwen3-32B ./llk_util_run.sh wh-galaxy-qwen3-32b-ttt -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-4-1-False"
+    CI=false HF_MODEL=Qwen/Qwen3-8B TT_CACHE_PATH=$PWD/generated/ttcache/Qwen3-8B ./llk_util_run.sh wh-galaxy-qwen3-8b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-32768-2-10-4-1-False"
     ls -R generated/test_reports/llk_util | head -100
   model: llk-util
   skus:
-    wh_llmbox_perf:
-      timeout: 220
+    wh_galaxy_perf:
+      timeout: 240
   owner_id: U08GELBB1AP
   team: models
   budget_type: device_perf
 
-- name: LLK util BH QB2 gpt-oss-120b retry
+- name: LLK util WH Galaxy r4 B
   cmd: |
-    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=100000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface
-    HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/openai--gpt-oss-120b/ TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh bh-qb2-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128 --skip-model-load"
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface
+    CI=false HF_MODEL=Qwen/QwQ-32B TT_CACHE_PATH=$PWD/generated/ttcache/QwQ-32B ./llk_util_run.sh wh-galaxy-qwq-32b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-4-1-False"
+    CI=false HF_MODEL=Qwen/Qwen2.5-72B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Qwen2.5-72B ./llk_util_run.sh wh-galaxy-qwen25-72b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-qwen3_32b-2-32768-2-10-4-1-False"
+    CI=false HF_MODEL=Qwen/Qwen2.5-VL-7B-Instruct TT_CACHE_PATH=$PWD/generated/ttcache/Qwen2.5-VL-7B ./llk_util_run.sh wh-galaxy-qwen25vl-7b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-32768-2-10-4-1-False"
+    CI=false HF_MODEL=google/gemma-3-27b-it TT_CACHE_PATH=$PWD/generated/ttcache/gemma-3-27b ./llk_util_run.sh wh-galaxy-gemma3-27b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-32768-2-10-4-1-False"
+    ls -R generated/test_reports/llk_util | head -100
+  model: llk-util
+  skus:
+    wh_galaxy_perf:
+      timeout: 240
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: LLK util WH Galaxy r4 C
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=100000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY=1
+    uv pip install -r models/demos/deepseek_v3/reference/deepseek/requirements.txt > /dev/null 2>&1 || true
+    MESH_DEVICE=TG ./llk_util_run.sh wh-galaxy-deepseek-r1 -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout=2300 models/demos/deepseek_v3/demo/test_decode_demo_perf.py"
+    HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=$PWD/generated/ttcache/gpt-oss-120b TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh wh-galaxy-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128"
+    ls -R generated/test_reports/llk_util | head -100
+  model: llk-util
+  skus:
+    wh_galaxy_perf:
+      timeout: 180
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: LLK util WH T3K r4
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=100000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY=1
+    CI=false HF_MODEL=arcee-ai/AFM-4.5B TT_CACHE_PATH=$PWD/generated/ttcache/AFM-4.5B ./llk_util_run.sh wh-loudbox-afm-45b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-32768-2-10-1-1-False"
+    HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=$PWD/generated/ttcache/gpt-oss-120b TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh wh-loudbox-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128"
+    ls -R generated/test_reports/llk_util | head -100
+  model: llk-util
+  skus:
+    wh_llmbox_perf:
+      timeout: 180
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: LLK util WH N150 r4
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=20000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface
+    CI=false HF_MODEL=arcee-ai/AFM-4.5B TT_CACHE_PATH=$PWD/generated/ttcache/AFM-4.5B ./llk_util_run.sh wh-single-afm-45b -- "pytest --timeout 2300 models/ttt_compat/tests/test_device_perf.py -k decode-llama3_8b-2-32768-2-10-1-1-False"
+    ls -R generated/test_reports/llk_util | head -100
+  model: llk-util
+  skus:
+    wh_n150:
+      timeout: 90
+  owner_id: U08GELBB1AP
+  team: models
+  budget_type: device_perf
+
+- name: LLK util BH QB2 gpt-oss-120b r4
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=100000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY=1
+    HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/openai--gpt-oss-120b/ TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh bh-qb2-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128"
     ls -R generated/test_reports/llk_util | head -100
   model: llk-util
   skus:
