@@ -6,6 +6,7 @@
 
 #include <optional>
 #include <sstream>
+#include <yaml-cpp/yaml.h>
 
 #include "core/distributed/distributed.hpp"
 #include "core/tt_profiler.hpp"
@@ -61,6 +62,19 @@ GradMode AutoContext::get_gradient_mode() const {
     return m_grads_mode;
 }
 
+void AutoContext::enter_backward() {
+    ++m_backward_depth;
+}
+
+void AutoContext::exit_backward() {
+    TT_FATAL(m_backward_depth > 0U, "AutoContext::exit_backward called without a matching enter_backward");
+    --m_backward_depth;
+}
+
+bool AutoContext::is_backward_in_progress() const {
+    return m_backward_depth > 0U;
+}
+
 void AutoContext::reset_graph() {
     m_graph.reset();
 }
@@ -83,7 +97,7 @@ void AutoContext::close_profiler() {
 void AutoContext::close_device() {
     // The CCL semaphores are L1 buffers of the mesh being closed; the next mesh allocates its own, and a set kept
     // from this one would point at addresses the next mesh hands out to other buffers.
-    m_ccl_resources.reset();
+    m_ccl_resources.clear();
     // The intra-mesh sockets hold buffers of the mesh being closed too.
     if (m_socket_manager) {
         m_socket_manager->clear_intra_mesh_sockets();
@@ -127,23 +141,27 @@ tt::tt_metal::distributed::MeshShape AutoContext::get_mesh_shape() const {
 }
 
 std::shared_ptr<tt::tt_metal::distributed::multihost::DistributedContext> AutoContext::get_distributed_context() const {
-    if (!m_distributed_context) {
-        throw std::runtime_error("DistributedContext is not initialized.");
+    // The current world, whether this AutoContext or ttnn.init_distributed_context() initialized it.
+    using tt::tt_metal::distributed::multihost::DistributedContext;
+    if (!DistributedContext::is_initialized()) {
+        throw std::runtime_error(
+            "the distributed context is not initialized: call ttnn.init_distributed_context() or "
+            "AutoContext.get_instance().initialize_distributed_context() first");
     }
-    return m_distributed_context;
+    return DistributedContext::get_current_world();
 }
 
 void AutoContext::initialize_distributed_context(int argc, char** argv) {
-    if (m_distributed_context) {
+    if (m_initialized_distributed_context) {
         throw std::runtime_error("MPIContext is already initialized.");
     }
 
     tt::tt_metal::distributed::multihost::DistributedContext::create(argc, argv);
-    m_distributed_context = tt::tt_metal::distributed::multihost::DistributedContext::get_current_world();
+    m_initialized_distributed_context = true;
 }
 
 bool AutoContext::is_distributed_context_initialized() const {
-    return m_distributed_context != nullptr;
+    return tt::tt_metal::distributed::multihost::DistributedContext::is_initialized();
 }
 
 core::TTProfiler& AutoContext::get_profiler() {
@@ -153,11 +171,8 @@ core::TTProfiler& AutoContext::get_profiler() {
     return *m_profiler;
 }
 
-[[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources() {
-    if (!m_ccl_resources) {
-        m_ccl_resources = std::make_unique<core::distributed::CCLResources>();
-    }
-    return *m_ccl_resources;
+[[nodiscard]] core::distributed::CCLResources& AutoContext::get_ccl_resources(std::optional<uint32_t> cluster_axis) {
+    return m_ccl_resources.try_emplace(cluster_axis).first->second;
 }
 
 [[nodiscard]] const ttnn::Tensor& AutoContext::get_device_constant(
@@ -261,6 +276,48 @@ ParallelismContext::ParallelismContext(
     }
 }
 
+namespace {
+
+bool read_bool(const YAML::Node& device_config, const char* key) {
+    const YAML::Node node = device_config[key];
+    bool value = false;
+    TT_FATAL(!node || YAML::convert<bool>::decode(node, value), "device_config.{} must be true or false", key);
+    return value;
+}
+
+}  // namespace
+
+std::optional<ContextParallelConfig> read_cp_config(const YAML::Node& device_config) {
+    const YAML::Node sharding = device_config["cp_sharding"];
+    const bool reuse_forward_kv = read_bool(device_config, "cp_reuse_forward_kv");
+    if (!read_bool(device_config, "enable_cp")) {
+        TT_FATAL(
+            !sharding && !device_config["cp_reuse_forward_kv"],
+            "cp_sharding and cp_reuse_forward_kv need enable_cp: true");
+        return std::nullopt;
+    }
+    return ContextParallelConfig{
+        .reuse_forward_kv = reuse_forward_kv,
+        .sharding = core::distributed::read_cp_sharding(sharding ? sharding.as<std::string>() : "contiguous")};
+}
+
+std::vector<uint32_t> ParallelismContext::cp_token_order(uint32_t seq_len) const {
+    return core::distributed::cp_token_order(m_cp_config.sharding, seq_len, get_cp_size());
+}
+
+std::unique_ptr<ttnn::distributed::TensorToMesh> ParallelismContext::sequence_mapper(
+    ttnn::distributed::MeshDevice& mesh_device, uint32_t seq_dim) const {
+    TT_FATAL(!m_ddp_axis.has_value(), "The CP batch layout does not support data parallelism yet");
+    if (m_cp_axis.has_value()) {
+        return ttnn::distributed::shard_tensor_to_mesh_mapper(
+            mesh_device, static_cast<int>(seq_dim), static_cast<int>(m_cp_axis.value()));
+    }
+    using Config = ttnn::distributed::MeshMapperConfig;
+    return ttnn::distributed::create_mesh_mapper(
+        mesh_device,
+        Config{.placements = ttsl::SmallVector<Config::Placement>(mesh_device.shape().dims(), Config::Replicate{})});
+}
+
 [[nodiscard]] const ParallelismContext& AutoContext::get_parallelism_context() const {
     if (!m_parallelism_context) {
         throw std::runtime_error("ParallelismContext is not initialized.");
@@ -277,6 +334,15 @@ void AutoContext::initialize_parallelism_context(const DistributedConfig& config
         throw std::runtime_error("ParallelismContext is already initialized.");
     }
     m_parallelism_context = std::make_unique<ParallelismContext>(get_device(), config);
+    if (!config.cp.has_value()) {
+        return;
+    }
+    if (!is_distributed_context_initialized()) {
+        initialize_distributed_context(0, nullptr);
+    }
+    if (!m_socket_manager) {
+        initialize_socket_manager(ttnn::distributed::SocketType::FABRIC);
+    }
 }
 
 void AutoContext::set_gradient_reduce_dtype(std::optional<ttnn::DataType> dtype) {

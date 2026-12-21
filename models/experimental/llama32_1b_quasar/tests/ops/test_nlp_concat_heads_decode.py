@@ -19,11 +19,12 @@ one shard per user over ``batch`` cores (attention_1d.py:1727-1734). The op's de
 validate requires exactly this (nlp_concat_heads_decode_device_operation.cpp:23-47:
 HEIGHT_SHARDED, shard[0]==padded_heads, shard[1]==head_dim, num_cores==num_users).
 On a single (1,1) device n_heads = 32, head_dim = 64. Output is
-``[1, 1, batch, n_heads*head_dim]`` (= Q_DIM 2048). No simple torch reference —
-assert output shape / dtype / finiteness.
+``[1, 1, batch, n_heads*head_dim]`` (= Q_DIM 2048). Each real output row is checked against
+the input's heads laid end to end.
 """
 
 import pytest
+import torch
 
 import ttnn
 from models.experimental.llama32_1b_quasar.tests.ops import op_utils as U
@@ -36,6 +37,9 @@ from models.experimental.llama32_1b_quasar.tests.ops import op_utils as U
 )
 def test_nlp_concat_heads_decode(ttnn_mesh_device, reset_seeds, batch):
     mesh = ttnn_mesh_device
+    grid = mesh.compute_with_storage_grid_size()
+    if grid.x * grid.y < U.N_HEADS:
+        pytest.skip(f"op writes one head per core and needs {U.N_HEADS} cores; device has {grid.x * grid.y}")
 
     # Per-head decode attention output: [1, batch, n_heads(=32, tile-padded), head_dim].
     attn_torch = U.torch_rand((1, batch, U.N_HEADS, U.HEAD_DIM))
@@ -49,9 +53,15 @@ def test_nlp_concat_heads_decode(ttnn_mesh_device, reset_seeds, batch):
     # Concatenated hidden dim: [1, 1, padded_batch, n_heads*head_dim] == [1, 1, padded_batch, Q_DIM].
     # The op tile-pads the user/batch dim to a full tile (nearest_32(batch)): batch=1 -> 32, 32 -> 32.
     padded_batch = ((batch + U.TILE - 1) // U.TILE) * U.TILE
+    # Only the first `batch` rows are real; the padding rows hold whatever was in memory, so they are not checked.
     U.assert_shape_dtype(
         attn_output_cat,
         shape=(1, 1, padded_batch, U.N_HEADS * U.HEAD_DIM),
         dtype=ttnn.bfloat16,
+        finite=False,
         mesh_device=mesh,
     )
+    # Pure data movement: row b is user b's heads laid end to end, so the result must match exactly.
+    out_rows = U.from_tt(attn_output_cat, mesh)[:, :, :batch, :]
+    expected = attn_torch.reshape(1, 1, batch, U.N_HEADS * U.HEAD_DIM).float()
+    assert torch.equal(out_rows, expected), "concatenated heads don't match the input"

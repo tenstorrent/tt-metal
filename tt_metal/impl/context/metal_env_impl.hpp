@@ -15,7 +15,7 @@
 #include <vector>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/mesh/dispatch_core_config.hpp>
-#include <tt-metalium/experimental/context/metal_env.hpp>
+#include <tt-metalium/discovery/metal_env.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "impl/drisc_service/seat_lock.hpp"
 #include "llrt/core_descriptor_types.hpp"

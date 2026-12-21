@@ -29,9 +29,7 @@ namespace router_counters {
 
 constexpr uint32_t kOption = PROFILE_ROUTER_COUNTERS;
 constexpr auto kBanks = llk::perf::router::selected_bank_offsets<kOption>();
-constexpr auto kVcs = llk::perf::router::selected_vcs<kOption>();
 constexpr uint32_t kVcMask = kOption & llk::perf::router::VC_MASK_ALL;
-constexpr bool kPerVc = (kOption & llk::perf::router::PER_VC) != 0;
 constexpr uint32_t kTotal = llk::perf::router::value_count(kOption);
 constexpr uint32_t kPairs = (kTotal + 1) / 2;
 constexpr uint32_t kReservedWords = ROUTER_COUNTERS_HOLD_BACK_WORDS;
@@ -77,31 +75,8 @@ extern uint32_t router_counters_values[kernel_profiler::router_counters::kTotal]
 namespace kernel_profiler {
 namespace router_counters {
 
-// The first call stores the readings, the second turns them into deltas.
-__attribute__((noinline)) void scan(bool delta) {
-    uint32_t i = 0;
-    for (uint32_t noc = 0; noc < llk::perf::router::ROUTER_NOCS; noc++) {
-        for (uint32_t b = 0; b < kBanks.size(); b++) {
-            uint32_t sum = 0;
-            for (uint32_t k = 0; k < kVcs.size(); k++) {
-                const uint32_t v = llk::perf::router::read(noc, kBanks[b], kVcs[k]);
-                if (kPerVc) {
-                    router_counters_values[i] = delta ? v - router_counters_values[i] : v;
-                    i++;
-                } else {
-                    sum += v;
-                }
-            }
-            if (!kPerVc) {
-                router_counters_values[i] = delta ? sum - router_counters_values[i] : sum;
-                i++;
-            }
-        }
-    }
-}
-
 #if defined(ROUTER_COUNTERS_OPEN)
-inline __attribute__((always_inline)) void begin() { scan(false); }
+inline __attribute__((always_inline)) void begin() { llk::perf::router::capture<kOption>(router_counters_values, false); }
 #endif
 
 #if defined(ROUTER_COUNTERS_CLOSE)
@@ -110,7 +85,7 @@ inline __attribute__((always_inline)) void reserve() { stackSize += kReservedWor
 
 __attribute__((noinline)) void end() {
     stackSize -= kReservedWords;
-    scan(true);
+    llk::perf::router::capture<kOption>(router_counters_values, true);
     emit_tile_counter_markers(
         kReservedWords,
         llk::perf::router::HEADER_MARKER_ID,

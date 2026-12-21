@@ -83,9 +83,6 @@ class PrefillBlockThresholds:
     kvpe_pe: float = 0.999
 
 
-DSV3_THRESHOLDS = PrefillBlockThresholds()
-KIMI_THRESHOLDS = PrefillBlockThresholds(moe_gate_host=0.950)
-
 # Determinism: every iteration must be bit-identical to the iter-0 baseline (strict).
 DETERMINISM_PCC_THRESHOLD = 1.0
 
@@ -118,11 +115,7 @@ def run_model(
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)
-    # Kimi parametrizes no `balanced` entry (only non_balanced); applying this skip would zero
-    # out its CI coverage. Mistral moved to test_prefill_block_chunked.py. Remove once the
-    # variant gains a balanced row: RotarySetup asserts indexed rope is incompatible with
-    # is_balanced (rope.py).
-    if (is_ci_env or is_ci_v2_env) and not is_balanced and variant.name != "kimi_k2_7":
+    if (is_ci_env or is_ci_v2_env) and not is_balanced:
         pytest.skip("Skip non_balanced variant in CI — runnable locally for non_balanced-mode validation")
 
     # host_gate_all is a local testing aid for sub-256-expert configs (e.g. the 4x4 sub-torus,
@@ -635,7 +628,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
     [
         pytest.param(
             (8, 4),
-            # (GLM-5.3's MoE is the MoE block - tt/moe_impl.py: a fabric payload of one combine row)
+            # (GLM-5.3's MoE is the MoE block - tt/moe_impl.py: the payload the runner opens with)
             torus_xy_device_params(
                 fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
@@ -646,8 +639,8 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
             id="torus-xy-8x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-1 ring, TP=4 on
-        # the axis-0 line.
+        # One 4x4 prefill stage (a Galaxy tray half, run_4x4_stage_tests.sh): SP on the axis-0 line, TP=4 on
+        # the axis-1 ring.
         pytest.param(
             (4, 4),
             torus_x_device_params(
@@ -656,16 +649,16 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
                 l1_small_size=GLM53Config.L1_SMALL_SIZE,
             ),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         # LoudBox. SP=2, TP=4 keeps 16 heads per chip, so the heads<->sequence all-to-all around sparse_sdpa
         # runs exactly as on the galaxy; a 4x2 mesh (32 heads per chip) would skip it.
         pytest.param(
             (2, 4),
             fabric2d_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             ),
             1,
@@ -676,13 +669,13 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
         pytest.param(
             (4, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_fabric_payload(GLM53Config),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             ),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],

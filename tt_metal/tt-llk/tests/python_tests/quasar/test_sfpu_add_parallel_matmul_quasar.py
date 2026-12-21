@@ -9,7 +9,7 @@ TRISC3: UNP_S x2 -> SrcS -> add -> PACK1 -> buffer_Res.
 Both outputs verified after a single configuration.run().
 """
 
-from collections import defaultdict
+import os
 
 import pytest
 import torch
@@ -63,18 +63,24 @@ from helpers.test_variant_parameters import (
     NUM_FACES,
     OVERLAPPED_WORKLOAD,
     SFPU_IMPL,
+    SRCS_FORCED_AHEAD_NOPS,
+    SRCS_TTI_THREE_PAIRS,
     TILE_COUNT,
     UNPACK_TRANS_FACES,
 )
 from helpers.tilize_untilize import tilize_block, untilize_block
 from helpers.utils import passed_test
+from quasar.test_matmul_quasar import (
+    matmul_transpose_modes,
+    transpose_matmul_b_golden,
+)
 
 # (add_input_dimensions, input_A_dimensions, input_B_dimensions)
 DIMENSION_PROFILES = (
     ([32, 32], [32, 32], [32, 32]),
-    ([32, 256], [64, 64], [64, 128]),
+    ([32, 256], [64, 128], [128, 128]),
 )
-# Perf uses the multi-tile profile; one tile is too short to time.
+# Perf uses the multi-tile profile (rt=2, ct=4, kt=4); one tile is too short to time.
 PERF_DIMENSION_PROFILE = DIMENSION_PROFILES[1]
 
 
@@ -83,27 +89,13 @@ ADD_RANGE_SAFETY_FACTOR = 0.45
 
 SFPU_ADD_FORMATS = input_output_formats(
     [
+        DataFormat.Float16,
         DataFormat.Float16_b,
         DataFormat.Float32,
     ]
     # The MX pair is on the input side: these operands reach the SFPU through UNP_S
     # into SrcS, a decode port the unpack test (UnpA/UnpB) does not cover.
 ) + quasar_mx_smoke(DataFormat.MxFp8P, DataFormat.Float16_b)
-
-
-PERF_COMBINATIONS_PER_FORMAT = 1
-
-
-def _sample_perf_combinations(combinations: list[tuple]) -> list[tuple]:
-    by_input_format = defaultdict(list)
-    for combination in combinations:
-        by_input_format[combination[0].input_format].append(combination)
-
-    sampled = []
-    for input_format, group in by_input_format.items():
-        group.sort(key=lambda c: c[0].output_format != input_format)
-        sampled.extend(group[:PERF_COMBINATIONS_PER_FORMAT])
-    return sampled
 
 
 def _matmul_output_fits_dest(
@@ -115,6 +107,14 @@ def _matmul_output_fits_dest(
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
     max_tiles = max_dest_tiles(dest_acc, dest_sync)
     return matmul_dims.output_tile_cnt <= max_tiles
+
+
+def parallel_matmul_transpose_modes(is_dest_depth_profile: bool) -> list[Transpose]:
+    # Face transpose is a B-unpack property, independent of how many Dest sections the
+    # output spans, so the dest-depth profiles keep it off.
+    if is_dest_depth_profile:
+        return [Transpose.No]
+    return matmul_transpose_modes(MathFidelity.LoFi, register_format_hint=None)
 
 
 def generate_parallel_matmul_add_combinations(
@@ -134,26 +134,28 @@ def generate_parallel_matmul_add_combinations(
                 for profile in dimension_profiles
                 if _matmul_output_fits_dest(profile[1], profile[2], dest_acc, dest_sync)
             ]
-            if not is_perf:
-                profiles += generate_parallel_matmul_dest_depth_profiles(
-                    dest_acc, dest_sync
-                )
-            for (
-                add_input_dimensions,
-                input_A_dimensions,
-                input_B_dimensions,
-            ) in profiles:
-                combinations.append(
-                    (
-                        fmt,
-                        dest_acc,
-                        dest_sync,
-                        runtime(add_input_dimensions),
-                        runtime(input_A_dimensions),
-                        runtime(input_B_dimensions),
+            dest_depth_profiles = (
+                []
+                if is_perf
+                else generate_parallel_matmul_dest_depth_profiles(dest_acc, dest_sync)
+            )
+            for profile in profiles + dest_depth_profiles:
+                add_input_dimensions, input_A_dimensions, input_B_dimensions = profile
+                for transpose in parallel_matmul_transpose_modes(
+                    profile in dest_depth_profiles
+                ):
+                    combinations.append(
+                        (
+                            fmt,
+                            dest_acc,
+                            dest_sync,
+                            runtime(add_input_dimensions),
+                            runtime(input_A_dimensions),
+                            runtime(input_B_dimensions),
+                            transpose,
+                        )
                     )
-                )
-    return _sample_perf_combinations(combinations) if is_perf else combinations
+    return combinations
 
 
 # Column names of the tuples ``generate_parallel_matmul_add_combinations`` returns.
@@ -164,9 +166,67 @@ PARALLEL_MATMUL_ADD_FLAT_NAMES = (
     "add_input_dimensions",
     "input_A_dimensions",
     "input_B_dimensions",
+    "unpack_transpose_faces",
 )
 PARALLEL_MATMUL_ADD_COMBINATIONS = generate_parallel_matmul_add_combinations(
     SFPU_ADD_FORMATS
+)
+
+
+def _repeated_run_combinations(format_filter):
+    """Half-sync combinations of the formats ``format_filter`` keeps, with a 1-tile and an 8-tile add."""
+    return [
+        (
+            fmt,
+            dest_acc,
+            DestSync.Half,
+            runtime(add_input_dimensions),
+            runtime([32, 32]),
+            runtime([32, 32]),
+            Transpose.No,
+        )
+        for fmt, dest_acc in generate_quasar_srcs_format_dest_acc_combinations(
+            [fmt for fmt in SFPU_ADD_FORMATS if format_filter(fmt)]
+        )
+        for add_input_dimensions in ([32, 32], [32, 256])
+    ]
+
+
+# Back-to-back run() calls with no idle wait between them: the split read-bank release and the
+# prologue (up to three slices) carry SrcS bank and L1 index state across calls. Float16_b and Float32 SrcS
+# input cover the 16-bit and 32-bit slice layouts of the default add; the raw TTI add runs in the tti_three_pairs ids.
+# Face transpose stays off (Transpose.No): these ids test the SrcS bank and L1 index state across runs, not the
+# B-unpack transpose.
+CONSECUTIVE_RUNS_COMBINATIONS = _repeated_run_combinations(
+    lambda fmt: fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
+    and fmt.output_format == fmt.input_format
+)
+
+# The forced-ahead run adds the MxFp8P -> Float16_b pair, a timed case whose operands reach SrcS through a decode
+# port the other formats do not use, so its L1 read meets the bank release at a different time.
+FORCED_AHEAD_COMBINATIONS = _repeated_run_combinations(
+    lambda fmt: (
+        fmt.input_format in (DataFormat.Float16_b, DataFormat.Float32)
+        and fmt.output_format == fmt.input_format
+    )
+    or (
+        fmt.input_format == DataFormat.MxFp8P
+        and fmt.output_format == DataFormat.Float16_b
+    )
+)
+
+
+# 16-bit SrcS inputs, for the raw TTI add run with the three-pair unpack order.
+TTI_THREE_PAIRS_COMBINATIONS = _repeated_run_combinations(
+    lambda fmt: fmt.input_format
+    in (DataFormat.Float16, DataFormat.Float16_b, DataFormat.MxFp8P)
+    and (
+        fmt.output_format == fmt.input_format
+        or (
+            fmt.input_format == DataFormat.MxFp8P
+            and fmt.output_format == DataFormat.Float16_b
+        )
+    )
 )
 
 
@@ -181,10 +241,12 @@ def test_sfpu_add_parallel_matmul_quasar(
     add_input_dimensions,
     input_A_dimensions,
     input_B_dimensions,
+    unpack_transpose_faces,
     run_types=(PerfRunType.L1_TO_L1,),
     loop_factor=1,
     is_perf=False,
     perf_report=None,
+    extra_templates=(),
 ):
     matmul_spec = StimuliSpec.uniform(low=0.0, high=1.0)
     src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
@@ -270,6 +332,10 @@ def test_sfpu_add_parallel_matmul_quasar(
                 stimuli_format=formats.input_format,
                 dimensions=input_B_dimensions,
             )
+        if unpack_transpose_faces == Transpose.Yes:
+            src_B_golden = transpose_matmul_b_golden(
+                src_B_golden, formats.input_format, tile_cnt_B, input_B_dimensions
+            )
 
         generate_matmul_golden = get_golden_generator(MatmulGolden)
         golden_matmul = generate_matmul_golden(
@@ -332,21 +398,26 @@ def test_sfpu_add_parallel_matmul_quasar(
         "test_name": "sources/quasar/sfpu_add_parallel_matmul_quasar_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_FIDELITY(MathFidelity.LoFi),
             ENABLE_2X_FORMAT(False),
             ENABLE_DIRECT_INDEXING(False),
             DEST_SYNC(dest_sync),
-            UNPACK_TRANS_FACES(Transpose.No),
+            UNPACK_TRANS_FACES(unpack_transpose_faces),
             MATH_OP(mathop=MathOperation.SfpuElwadd),
             OVERLAPPED_WORKLOAD(),
-            # AddSrcs is plain SFPI; there is no SFPLOADMACRO variant of this kernel.
-            SFPU_IMPL(SfpuImpl.Sfpi),
-        ],
+            # The float add runs the SFPLOADMACRO variant; the raw TTI add runs under DISABLE_SFPLOADMACRO.
+            SFPU_IMPL(
+                SfpuImpl.Tti
+                if os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") == "1"
+                else SfpuImpl.LoadMacro
+            ),
+        ]
+        + list(extra_templates),
         "runtimes": [
             CRK_TILE_DIMM(matmul_dims.ct_dim, matmul_dims.rt_dim, matmul_dims.kt_dim),
             NUM_FACES(num_faces, num_faces, num_faces),
             TILE_COUNT(tile_cnt_add),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": stimuli,
         "unpack_to_srcs": True,
@@ -374,3 +445,91 @@ def test_sfpu_add_parallel_matmul_quasar(
     assert len(res_matmul) == len(golden_matmul), "matmul"
     assert passed_test(golden_add, res_add, formats.output_format), "add"
     assert passed_test(golden_matmul, res_matmul, formats.output_format), "matmul"
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, CONSECUTIVE_RUNS_COMBINATIONS),
+)
+def test_sfpu_add_parallel_matmul_quasar_consecutive_runs(
+    formats,
+    dest_acc,
+    dest_sync,
+    add_input_dimensions,
+    input_A_dimensions,
+    input_B_dimensions,
+    unpack_transpose_faces,
+):
+    test_sfpu_add_parallel_matmul_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        add_input_dimensions,
+        input_A_dimensions,
+        input_B_dimensions,
+        unpack_transpose_faces,
+        loop_factor=3,
+    )
+
+
+# Result-checked run that forces the unpacker ahead; ForcedAheadAddOp in sfpu_add_parallel_matmul_quasar_test.cpp
+# explains how.
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, FORCED_AHEAD_COMBINATIONS),
+    forced_ahead_nops=[32, 256],
+)
+def test_sfpu_add_parallel_matmul_quasar_forced_ahead(
+    formats,
+    dest_acc,
+    dest_sync,
+    add_input_dimensions,
+    input_A_dimensions,
+    input_B_dimensions,
+    unpack_transpose_faces,
+    forced_ahead_nops,
+):
+    test_sfpu_add_parallel_matmul_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        add_input_dimensions,
+        input_A_dimensions,
+        input_B_dimensions,
+        unpack_transpose_faces,
+        loop_factor=3,
+        extra_templates=[SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops)],
+    )
+
+
+# The raw TTI add keeps two unpack pairs in flight on a 16-bit layout (the SFPLOADMACRO add runs three). Result-checked
+# run of the raw TTI add with three pairs, unforced (0 SFPNOPs) and with the SFPU thread held before each load phase.
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(PARALLEL_MATMUL_ADD_FLAT_NAMES, TTI_THREE_PAIRS_COMBINATIONS),
+    forced_ahead_nops=[0, 32, 256],
+)
+def test_sfpu_add_parallel_matmul_quasar_tti_three_pairs(
+    formats,
+    dest_acc,
+    dest_sync,
+    add_input_dimensions,
+    input_A_dimensions,
+    input_B_dimensions,
+    unpack_transpose_faces,
+    forced_ahead_nops,
+):
+    test_sfpu_add_parallel_matmul_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        add_input_dimensions,
+        input_A_dimensions,
+        input_B_dimensions,
+        unpack_transpose_faces,
+        loop_factor=3,
+        extra_templates=[
+            SRCS_FORCED_AHEAD_NOPS(forced_ahead_nops),
+            SRCS_TTI_THREE_PAIRS(),
+        ],
+    )
