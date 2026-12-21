@@ -199,13 +199,13 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
             adapter.build_runtime(mesh_device=None, hf_config=None, params=replace(params, **bad))
 
 
-def test_native_cache_comparison():
+def test_native_cache_comparison(expect_error):
     import os
     from pathlib import Path
 
     from safetensors import safe_open
 
-    from models.demos.deepseek_v3_d_p.tests.flash41.records import comparison_errors, decode_record
+    from models.demos.deepseek_v3_d_p.tests.flash41.records import comparison_errors, decode_record, final_digest
 
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires s56320 reference")
@@ -231,6 +231,26 @@ def test_native_cache_comparison():
                 got = decode_record(raw.numpy().tobytes(), kind == "index_k")
                 assert not list(comparison_errors(root, drift, layer, kind, got, 0, end))
                 assert len(list(comparison_errors(root, drift, layer, kind, -got, 0, end))) == 2
+                scaled = list(comparison_errors(root, drift, layer, kind, 2 * got, 0, end))
+                assert len(scaled) == 2 and all("NRMSE" in error for error in scaled)
+                if kind == "compress_kv" and layer == 2:
+                    # One doubled row still passes group PCC and NRMSE in both channel ranges.
+                    damaged = got.clone()
+                    damaged[64] *= 2
+                    errors = list(comparison_errors(root, drift, layer, kind, damaged, 0, end))
+                    assert len(errors) == 2 and all("row 64 NRMSE" in error for error in errors)
+                if kind == "compress_kv" and layer == 20:
+                    damaged = got.clone()
+                    damaged[64].zero_()
+                    errors = list(comparison_errors(root, drift, layer, kind, damaged, 0, end))
+                    assert len(errors) == 2 and all("zeroed row 64" in error for error in errors)
+                # Corrupt only the last row in each physical output format.
+                if kind == "index_k":
+                    raw[-1, 0] = 0x7F  # E4M3 NaN
+                else:
+                    raw.view(torch.bfloat16)[-1, -1] = torch.nan
+                with expect_error(AssertionError, "Nonfinite final output"):
+                    final_digest(raw.numpy().tobytes(), kind == "index_k", key)
 
 
 def test_expert_cache_rejects_substitution(tmp_path, monkeypatch, expect_error):
