@@ -296,15 +296,6 @@ template <
     uint32_t cb_prev_out>
 static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, kMaxMembers>& st, const bool final) {
     if (st.uu > 0) {
-#if !EXP_APPROX_MODE
-        if constexpr (DST_ACCUM_MODE) {
-            // Exact FP32 exp (_sfpu_exp_fp32_accurate_tti_) expects pre-scaled logits in FP32 DEST.
-            binop_with_scalar_tile_init();
-            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
-                mul_unary_tile(i, scale_fp32);
-            }
-        }
-#endif
         tile_regs_commit();
         tile_regs_wait();
 #if EXP_APPROX_MODE
@@ -318,8 +309,16 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
         PACK((llk_pack_relu_config(ReluConfig::none())));
 #else
-        for (uint32_t i = 0; i < st.uu_tiles; ++i) {
-            exp_packthread_tile<false, false, InputClamping::None, 8>(i, VectorMode::RC);
+        if constexpr (DST_ACCUM_MODE) {
+            constexpr uint16_t scale_bf16_rne =
+                static_cast<uint16_t>((scale_fp32 + 0x7FFFu + ((scale_fp32 >> 16) & 1u)) >> 16);
+            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+                exp_packthread_tile<false, true, InputClamping::None, 8>(i, VectorMode::RC, scale_bf16_rne);
+            }
+        } else {
+            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+                exp_packthread_tile<false, false, InputClamping::None, 8>(i, VectorMode::RC);
+            }
         }
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
