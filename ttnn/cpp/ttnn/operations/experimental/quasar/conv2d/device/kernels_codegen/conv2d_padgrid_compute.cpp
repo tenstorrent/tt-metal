@@ -412,9 +412,9 @@ void kernel_main() {
         // The bias rows' buffer on its own descriptor, as mm_tilize_in0_bcast_row_init gives it one, and the sweep's
         // set-up on the math thread: the modifier that closes a block's last product, and the two rows' copies.
         // LLK direct, missing: mm_tilize_in0_bcast_row_init for a broadcast of two rows from one load into Dest
-        // tiles that follow one another, and an init of products that follow one another (conv2d_sweep.hpp).
+        // tiles that follow one another (conv2d_sweep.hpp).
         UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_init(dfb::cb_bias)));
-        MATH((_llk_math_matmul_reuse_block_init_<DST_ACCUM_MODE>()));
+        mm_tilize_in0_block_init();
         MATH((_llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>()));
 #elif defined(CONV2D_HAS_BIAS)
         mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);

@@ -39,6 +39,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/kernel_thread_globals.h"
@@ -248,7 +249,7 @@ void kernel_main() {
     _llk_math_srcAB_hw_configure_<DST_ACCUM_MODE>(format, format);
     _configure_alu_cfg_<AluCfgType::DEFAULT, DST_ACCUM_MODE>(format, format);
     _llk_math_matmul_reuse_init_<MATH_FIDELITY>(format, format);
-    _llk_math_matmul_reuse_block_init_<DST_ACCUM_MODE>();
+    mm_tilize_in0_block_init();
     _llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>();
 #endif
 #ifdef TRISC_PACK

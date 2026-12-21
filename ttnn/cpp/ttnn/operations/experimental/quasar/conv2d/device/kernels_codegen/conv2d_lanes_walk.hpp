@@ -28,6 +28,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/matmul_tilize_in0.h"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_sweep.hpp"
 #ifdef TRISC_MATH
 #include "experimental/llk_dest_tile_chain.h"
@@ -337,9 +338,9 @@ static_assert(
 // points the Dest address there and issues the row broadcast's wait and end itself. What it takes from here: the
 // copies of the bias rows alone (sweep_bias_tiles), and the K tiles' products (sweep_products_at): those of
 // sweep_products_of in the same order. `closes`: the block-closing address modifier is programmed for this pass's
-// accumulators (_llk_math_matmul_reuse_block_rel_init_); where it is not, a pass of another shape than the
-// modifier's, a K tile's last product closes as any other and one instruction takes the Dest address back to the
-// block: nothing is stored between passes of different shapes.
+// accumulators (mm_tilize_in0_block_rel_init); where it is not, a pass of another shape than the modifier's, a K
+// tile's last product closes as any other and one instruction takes the Dest address back to the block: nothing is
+// stored between passes of different shapes.
 // Both are one loop for every shape of a pass, not a case a shape, which keeps the kernel's image small. They are a
 // second text of the order that conv2d_sweep::pass_of has: a change of that order is made in both.
 
@@ -400,7 +401,7 @@ ALWI void sweep_products_at(
             _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(format, format, ckernel::p_setrwc::CLR_AB, closes);
         }
         if (!closes) {
-            _llk_math_matmul_reuse_block_at_(dest_row);
+            mm_tilize_in0_block_at(dest_row);
         }
     }
 }

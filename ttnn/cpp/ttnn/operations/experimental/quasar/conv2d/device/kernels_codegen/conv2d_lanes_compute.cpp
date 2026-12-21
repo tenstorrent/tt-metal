@@ -65,6 +65,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
@@ -268,7 +269,7 @@ void kernel_main() {
     [[maybe_unused]] const uint32_t block_tiles =
         (group_rows + (group_rows == 0 || 2 * tall_groups >= row_groups ? 1 : 0)) * lanes_walk::kCols +
         (spread && half != 0 ? 1 : 0);
-    _llk_math_matmul_reuse_block_rel_init_<DST_ACCUM_MODE>(block_tiles);
+    mm_tilize_in0_block_rel_init(block_tiles);
     _llk_math_matmul_reuse_bcast_rows_init_<DST_ACCUM_MODE>();
 #endif
 #ifdef TRISC_PACK
@@ -359,7 +360,7 @@ void kernel_main() {
             [[maybe_unused]] const uint32_t dest_row = (pass & 1) * ckernel::trisc::DEST_REGISTER_HALF_SIZE;
             [[maybe_unused]] const uint32_t products = pass_rows * lanes_walk::kCols + (one ? 1 : 0);
             [[maybe_unused]] const bool closes = products == block_tiles;
-            _llk_math_matmul_reuse_block_at_(dest_row);
+            mm_tilize_in0_block_at(dest_row);
             if (pass != 0) {
                 if constexpr (tile_chain) {
                     _llk_math_dest_tiles_post_();
