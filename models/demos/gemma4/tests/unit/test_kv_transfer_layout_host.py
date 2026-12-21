@@ -334,12 +334,14 @@ def test_modality_soft_tokens_restores_wrapped_boi_image_span():
         token_id=img,
         payloads=[None],
         companions=[None],
-        hashes=["img-hash-1"],
         offsets=[31],
         lengths=[258],
+        window_end=400,
         aligned_start=0,
         computed=300,
+        identity=lambda _i, _off, _length: "img-hash-1",
         encode=lambda *_a: (_ for _ in ()).throw(AssertionError("should restore from cache, not encode")),
+        companion_required=False,
     )
     assert restored is not None and torch.equal(restored, cached_soft)
 
@@ -351,12 +353,14 @@ def test_modality_soft_tokens_restores_wrapped_boi_image_span():
             token_id=img,
             payloads=[None],
             companions=[None],
-            hashes=["missing-hash"],
             offsets=[31],
             lengths=[258],
+            window_end=400,
             aligned_start=0,
             computed=300,
+            identity=lambda _i, _off, _length: "missing-hash",
             encode=lambda *_a: cached_soft,
+            companion_required=False,
         )
 
     # 3. Different modality (audio) querying the same wrapped image span -> skipped cleanly (returns None).
@@ -366,12 +370,14 @@ def test_modality_soft_tokens_restores_wrapped_boi_image_span():
         token_id=audio,
         payloads=[None],
         companions=[None],
-        hashes=["missing-hash"],
         offsets=[31],
         lengths=[258],
+        window_end=400,
         aligned_start=0,
         computed=300,
+        identity=lambda _i, _off, _length: "missing-hash",
         encode=lambda *_a: cached_soft,
+        companion_required=False,
     )
     assert skipped is None
 

@@ -752,9 +752,10 @@ def test_single_user_call_widths_trim_and_pieces():
         assert all(w % 128 == 0 and w <= 4096 or w % 4096 == 0 for w, _ in pieces), "chunk walks or bucket widths"
         assert all(gemma4_padded_prefill_len(w) == w or w % 4096 == 0 for w, _ in pieces), "no new program width"
     # min_piece_align (HMA 2x block unification / pair-sharded global layers with 256-token logical blocks):
-    # 192 rows after 1280 cached splits 128+64 at align=128, but at align=256 piece 2 would start at 1408 (% 256 != 0).
-    assert plan_prefill_pieces(192, 1024, 4096, 1280, min_piece_align=128) == [(128, 128), (128, 64)]
-    assert plan_prefill_pieces(192, 1024, 4096, 1280, min_piece_align=256) is None
+    # 192 rows after 1280 cached splits 128+64 at align=128 (without 256 bucket), but at align=256 piece 2 would
+    # start at 1408 (% 256 != 0).
+    assert plan_prefill_pieces(192, 1024, 4096, 1280, buckets=(), min_piece_align=128) == [(128, 128), (128, 64)]
+    assert plan_prefill_pieces(192, 1024, 4096, 1280, buckets=(), min_piece_align=256) is None
     assert plan_prefill_pieces(3000, 4096, 4096, big, min_piece_align=256) == [(2048, 2048), (1024, 952)]
     for rows in range(1, 10000, 97):
         width = gemma4_padded_prefill_len(rows)
@@ -781,8 +782,8 @@ def test_resume_alignment_and_mixin_prefill_block_sizes_with_pair_shard(monkeypa
 
     dummy = _Dummy()
     # Two layers: layer 0 sliding (128-token pages), layer 1 global pair-sharded (128-token device pages -> 256 logical).
-    attn0 = SimpleNamespace(config=SimpleNamespace(head_dim=256, num_key_value_heads=4, num_devices=4))
-    attn1 = SimpleNamespace(config=SimpleNamespace(head_dim=512, num_key_value_heads=2, num_devices=4))
+    attn0 = SimpleNamespace(n_local_kv_heads=1, config=SimpleNamespace(head_dim=256, num_key_value_heads=4))
+    attn1 = SimpleNamespace(n_local_kv_heads=1, config=SimpleNamespace(head_dim=512, num_key_value_heads=2))
     dummy.model = [
         SimpleNamespace(
             layers=[SimpleNamespace(self_attn=attn0), SimpleNamespace(self_attn=attn1)],
@@ -790,7 +791,7 @@ def test_resume_alignment_and_mixin_prefill_block_sizes_with_pair_shard(monkeypa
         )
     ]
     k0 = SimpleNamespace(shape=(8, 1, 128, 256))
-    k1 = SimpleNamespace(shape=(8, 1, 128, 256))  # half_block_head_size(512) == 256 -> 128 device tokens/page
+    k1 = SimpleNamespace(shape=(8, 1, 128, 512))
     kv_cache = [[k0, k0], [k1, k1]]
 
     monkeypatch.setenv("GEMMA4_KV_PAIR_SHARD", "1")
