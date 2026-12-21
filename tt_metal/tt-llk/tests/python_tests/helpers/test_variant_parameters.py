@@ -219,6 +219,14 @@ class MATMUL_REUSE_DIR(TemplateParameter):
 
 
 @dataclass
+class MATMUL_LLK_ROW(TemplateParameter):
+    """Blackhole matmul math on the LLK row form (row_mop and tile_mop both false: the rows MOP), which matmul_block runs for longer LoFi blocks."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_LLK_ROW"
+
+
+@dataclass
 class MATMUL_ROW_MOP(TemplateParameter):
     """Blackhole matmul math with one MOP per reuse row (row_mop False: none)."""
 

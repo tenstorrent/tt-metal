@@ -600,9 +600,9 @@
     {
      "original_first_line": "}",
      "copy_first_line": "",
-     "original_lines": 244,
+     "original_lines": 133,
      "copy_lines": 0,
-     "sha256": "4ec349d07b156e16",
+     "sha256": "dbcba39203591947",
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
