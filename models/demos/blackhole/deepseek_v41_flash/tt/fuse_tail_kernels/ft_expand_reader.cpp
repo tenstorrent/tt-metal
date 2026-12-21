@@ -231,9 +231,13 @@ void kernel_main() {
                     uint32_t* dst = Bt + 512 + 256 * h + YR0 * 16;
                     for (uint32_t m = 0; m < nv_p; ++m) {
                         uint32_t w[8];
+                        // 24 rows (YB 1536): three 8-row tiny tiles per column tile, [left 8 rows | right 8 rows] each
+                        const uint32_t* srow =
+                            YB == 1536 ? Y + gi * (YB / 4) + ((tb_p + m) >> 3) * 128 + h * 64 + ((tb_p + m) & 7) * 8
+                                       : src + m * 8;
 #pragma GCC unroll 8
                         for (uint32_t e = 0; e < 8; ++e) {
-                            w[e] = src[m * 8 + e];
+                            w[e] = srow[e];
                         }
 #pragma GCC unroll 8
                         for (uint32_t e = 0; e < 8; ++e) {
@@ -261,8 +265,12 @@ void kernel_main() {
                     volatile tt_l1_ptr uint32_t* dst =
                         Bt + 512 + 256 * h + YR0 * 16;  // y row m at row 4 TG + m (face 2 / 3, 64 B per row)
                     for (uint32_t m = 0; m < nv_p; ++m) {
+                        // 24 rows (YB 1536): three 8-row tiny tiles per column tile, [left 8 rows | right 8 rows] each
+                        volatile tt_l1_ptr uint32_t* srow =
+                            YB == 1536 ? Y + gi * (YB / 4) + ((tb_p + m) >> 3) * 128 + h * 64 + ((tb_p + m) & 7) * 8
+                                       : src + m * 8;
                         for (uint32_t e = 0; e < 8; ++e) {
-                            const uint32_t w = src[m * 8 + e];
+                            const uint32_t w = srow[e];
                             dst[m * 16 + 2 * e] = w << 16;
                             dst[m * 16 + 2 * e + 1] = w & 0xFFFF0000u;
                         }

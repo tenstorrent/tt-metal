@@ -47,6 +47,40 @@ void kernel_main() {
     compute_kernel_hw_startup(CB_RECV, CB_RECV, CB_OUT);
     cb_wait_front(CB_OWN, Q);
     cb_wait_front(CB_RECV, NR * Q);
+#if defined(FT_RED_BATCH) && defined(FT_RED_FAST) && FT_RED_FAST == 2
+    // 24 rows (DSV41_RFL_CP24ONE): Q = 6 tiny tiles need 2 Q DEST tiles, more than fp32 DEST holds: the same adds in
+    // batches of FT_RED_BATCH tiles (every element still gets own + slot 0 .. slot NR-1 in order, one rounding at the
+    // pack)
+    static_assert(MODE == 1 && Q % FT_RED_BATCH == 0);
+    constexpr uint32_t B = FT_RED_BATCH;
+    for (uint32_t b0 = 0; b0 < Q; b0 += B) {
+        tile_regs_acquire();
+        copy_init(CB_OWN);
+        add_binary_tile_init();
+        for (uint32_t i = 0; i < B; ++i) {
+            copy_tile(CB_OWN, b0 + i, i);
+        }
+        copy_init(CB_RECV);
+        for (uint32_t s = 0; s < NR; ++s) {
+            for (uint32_t i = 0; i < B; ++i) {
+                copy_tile(CB_RECV, s * Q + b0 + i, B + i);
+            }
+            MATH((_llk_math_eltwise_binary_sfpu_params_(
+                ckernel::sfpu::ft_red_add_q<FT_RED_ITER, B>, 0, B, 0, VectorMode::R)));
+        }
+        tile_regs_commit();
+        cb_reserve_back(CB_OUT, B);
+        tile_regs_wait();
+        for (uint32_t i = 0; i < B; ++i) {
+            pack_tile(i, CB_OUT);
+        }
+        tile_regs_release();
+        cb_push_back(CB_OUT, B);
+    }
+    cb_pop_front(CB_OWN, Q);
+    cb_pop_front(CB_RECV, NR * Q);
+    return;
+#endif
     tile_regs_acquire();
     copy_init(CB_OWN);
     if constexpr (MODE == 0) {

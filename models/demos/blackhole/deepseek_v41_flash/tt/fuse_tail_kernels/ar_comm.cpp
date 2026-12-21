@@ -104,6 +104,13 @@ void kernel_main() {
                     if constexpr (TILEB == 512) {
                         noc_async_read(src_addr(j, p * Q + i, 0), dst + i * TILEB, PIECE);
                         noc_async_read(src_addr(j, p * Q + i, 512), dst + i * TILEB + PIECE, PIECE);
+                    } else if constexpr (TILEB == 1536) {
+                        // 24 rows (DSV41_RFL_CP24ONE): three 8-row tiny tiles (rows 0..7, 8..15, 16..23), each [face 0
+                        // / 2 rows | face 1 / 3 rows] of the 32 x 32 tile
+                        for (uint32_t k = 0; k < 6; ++k) {
+                            const uint32_t so = (k >> 1) == 2 ? 1024 + (k & 1) * 512 : (k & 1) * 512 + (k >> 1) * PIECE;
+                            noc_async_read(src_addr(j, p * Q + i, so), dst + i * TILEB + k * PIECE, PIECE);
+                        }
                     } else {  // 16 rows: face 0 and face 1 are the first 1024 B of the tile
                         noc_async_read(src_addr(j, p * Q + i, 0), dst + i * TILEB, TILEB);
                     }

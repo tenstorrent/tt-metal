@@ -420,3 +420,55 @@ def test_sum_error(mesh_device):
             stock_vs_fused=round(float((s - f).norm() / gold[r].norm()), 6),
         )
     print("FTRES " + json.dumps(res), flush=True)
+
+
+@pytest.mark.timeout(3000)
+def test_fuse_tail_post24(mesh_device):
+    """rf-lat DSV41_RFL_CP24ONE: all-reduce + mHC post at T 17..24 (FT_T, default 24,20,17,16,8) as ONE program (24-row variant) vs the
+    two programs (rows 0..15 + 16..T-1) of the stock T > 16 path: output streams of every chip compared bit for bit, PCC to the torch
+    reference, traced chain us per call of both (FT_JOBS contains time). The AR is built with the flag on (its buffer sizes); the flag is
+    switched per call. Needs DSV41_FT_RED_FAST=2 in the environment. FTRES24 lines."""
+    from models.demos.blackhole.deepseek_v41_flash.tt import fuse_tail_ar as FT
+    from models.demos.blackhole.deepseek_v41_flash.tt import mhc_stream_pool
+
+    md = mesh_device
+    os.environ["DSV41_RFL_CP24ONE"] = "1"
+    assert FT.cp24one(), "DSV41_FT_RED_FAST=2 and fp32 reducer adds needed"
+    host, part = make_part(md, 5, IN_L1)
+    ar = FuseTailAR(md, in_l1=IN_L1, links=LINKS)
+    for T in [int(v) for v in os.environ.get("FT_T", "24,20,17,16,8").split(",")]:
+        gold = golden(host, max(8, T))[:, :T]
+        torch.manual_seed(13)
+        x = torch.randn(T, 1, 4, D)
+        post = torch.rand(T, 1, 4, 1) * 2
+        comb = torch.rand(T, 1, 4, 4)
+        xt, pt, ct = _up(md, x), _up(md, post), _up(md, comb)
+        bufs = {}
+        res = {"T": T}
+        for arm, flag in (("two", "0"), ("one", "1"), ("two2", "0"), ("one2", "1")):
+            os.environ["DSV41_RFL_CP24ONE"] = flag
+            buf = mhc_stream_pool.get(md, T, D, "ft24", arm)
+            ar.call_post(part, xt, ct, pt, buf)
+            ttnn.synchronize_device(md)
+            bufs[arm] = [ttnn.to_torch(t).contiguous() for t in ttnn.get_device_tensors(buf)]
+
+        def ref_for(y):
+            return post[:, 0, :, :] * y[:, None, :] + torch.einsum("tij,tid->tjd", comb[:, 0], x[:, 0])
+
+        res["one_vs_two_equal_chips"] = sum(
+            int(torch.equal(a.view(torch.int32), b.view(torch.int32))) for a, b in zip(bufs["one"], bufs["two"])
+        )
+        res["two_repeat_equal_chips"] = sum(int(torch.equal(a, b)) for a, b in zip(bufs["two"], bufs["two2"]))
+        res["one_repeat_equal_chips"] = sum(int(torch.equal(a, b)) for a, b in zip(bufs["one"], bufs["one2"]))
+        res["one_pcc_min"] = min(pcc(t[:, 0].float(), ref_for(gold[i // 8])) for i, t in enumerate(bufs["one"]))
+        if "time" in JOBS:
+            for arm, flag in (("two", "0"), ("one", "1")):
+                os.environ["DSV41_RFL_CP24ONE"] = flag
+                buf = mhc_stream_pool.get(md, T, D, "ft24", arm)
+                for _ in range(3):
+                    ar.call_post(part, xt, ct, pt, buf)
+                res[f"{arm}_us"], res[f"{arm}_n1_us"] = per_iter(
+                    md, lambda n, b=buf: [ar.call_post(part, xt, ct, pt, b) for _ in range(n)]
+                )
+        os.environ["DSV41_RFL_CP24ONE"] = "1"
+        print("FTRES24 " + json.dumps(res), flush=True)

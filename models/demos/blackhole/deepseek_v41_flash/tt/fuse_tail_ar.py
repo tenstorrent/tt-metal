@@ -60,11 +60,26 @@ def variant(T):
     first 1024 B of the tile), 10 reducers x 2 tiles (two reducers fill one landing core: the receive buffer stays 14 KiB per core in both), token groups of 6 (24 x rows + 6 y rows <= 32).
     """
     if T <= 8:
-        return dict(NP=5, Q=4, TILEB=512, TG=4)
+        return dict(NP=5, Q=4, TILEB=512, TG=4, RT=512, RQ=4)
+    if T > 16 and cp24one():
+        # 17..24 rows in ONE program: a column tile travels as three 8-row tiny tiles (1536 B: rows 0..7, 8..15, 16..23, each
+        # [left 16 columns | right 16 columns]); the reducers add them as 6 tiny tiles per chunk (RT / RQ: reducer CB tile bytes / tiles)
+        return dict(NP=10, Q=2, TILEB=1536, TG=6, RT=512, RQ=6)
     assert (
         T <= 16
     ), T  # the 16-row compact tile (faces 0 and 1 of the 32 x 32 tile) holds up to 16 token rows; T in 13..16 needs the 2-pass mHC post (DSV41_FUSE_TAIL_T16=1)
-    return dict(NP=10, Q=2, TILEB=1024, TG=6)
+    return dict(NP=10, Q=2, TILEB=1024, TG=6, RT=1024, RQ=2)
+
+
+def cp24one():
+    """DSV41_RFL_CP24ONE=1 (default off; read at FuseTailAR construction for the buffer sizes and per call): T 17..24 runs call_post as one
+    program (24-row variant of variant()) instead of a 16-row and an 8-row program. Needs DSV41_FT_RED_FAST=2 and the fp32 reducer adds.
+    """
+    return (
+        os.environ.get("DSV41_RFL_CP24ONE", "0") == "1"
+        and os.environ.get("DSV41_FT_RED_FAST", "0") == "2"
+        and os.environ.get("DSV41_FUSE_TAIL_FP32ACC", "1") == "1"
+    )
 
 
 def _rebase(t, base_tok, pages_per_tok):
@@ -159,10 +174,12 @@ class FuseTailAR:
         _fill = int(os.environ.get("DSV41_FUSE_TAIL_FILL", "0"))
         self._fill = l1_sharded(self.all_cores, grid.x * grid.y, _fill // 2) if _fill > 0 else None
         # landing buffer: QL compact tiles per landing core (512 B tiles: 2 KiB; 1024 B tiles: 4 KiB: one 4 KiB buffer serves both variants)
-        self.out = l1_sharded(_rowmajor_set(self.land), NM, QL * 1024 // 2)
+        # (DSV41_RFL_CP24ONE: QL 1536 B tiles of the 24-row variant, 6 KiB)
+        self.cp24 = cp24one()
+        self.out = l1_sharded(_rowmajor_set(self.land), NM, QL * (1536 if self.cp24 else 1024) // 2)
         # receive buffer of the reducers: 7 slots x Q compact tiles (14336 B per core for both variants: 5 x 4 x 512 or 10 x 2 x 1024 B tiles)
         _rcores = _rect(self.red_all[0][0], self.red_all[0][1], self.red_all[-1][0], self.red_all[-1][1])
-        _recv_w = NRECV * 4 * 512 // 2
+        _recv_w = NRECV * (2 * 1536 if self.cp24 else 4 * 512) // 2  # (DSV41_RFL_CP24ONE: 7 x 2 x 1536 B = 21 KiB)
         self.recv = None
         self.recv_small = False
         if os.environ.get("DSV41_FUSE_TAIL_RECV_SMALL", "1") == "1":
@@ -196,7 +213,9 @@ class FuseTailAR:
         V = variant(T)
         # the geometry of this variant shadows the module constants of the T <= 8 design inside this method
         NP, Q, TILE_B, TG = V["NP"], V["Q"], V["TILEB"], V["TG"]
+        RT, RQ = V["RT"], V["RQ"]  # the reducers' CB tiles: RQ tiles of RT bytes per chunk (= Q x TILE_B bytes)
         CHUNK = Q * TILE_B
+        assert RT * RQ == CHUNK
         red = self.red_all[:NP]
         # reducer chunks served by each link (contiguous): 5 reducers over 2 links -> [0,1,2], [3,4]; 10 -> [0..4], [5..9]
         per = [NP // self.links + (1 if l < NP % self.links else 0) for l in range(self.links)]
@@ -235,9 +254,10 @@ class FuseTailAR:
         if fused:
             px = post_args
             T = px["T"]
-            assert (
-                1 <= T <= 16
-            ), "fused post: T in 5..16 (token groups of 4 (T <= 8) or 6 (T <= 16), two groups of cores, G > 2 groups in passes)"
+            assert 1 <= T <= (24 if TILE_B == 1536 else 16), (
+                "fused post: T in 5..16 (token groups of 4 (T <= 8) or 6 (T <= 16), two groups of cores, G > 2 groups in passes);"
+                " 17..24 with the 24-row variant (DSV41_RFL_CP24ONE)"
+            )
             nt_total = RING * NT
             G = (T + TG - 1) // TG
             GC = min(
@@ -266,36 +286,36 @@ class FuseTailAR:
 
                 cb_recv = ttnn.cb_descriptor_from_sharded_tensor(CB_RECV, dev_recv[idx])
                 cb_recv.core_ranges = red_set
-                cb_recv.total_size = NRECV * Q * TILE_B
+                cb_recv.total_size = NRECV * RQ * RT
                 cb_recv.format_descriptors = [
                     ttnn.CBFormatDescriptor(
                         buffer_index=CB_RECV,
                         data_format=ttnn.bfloat16,
-                        page_size=TILE_B,
-                        tile=ttnn.TileDescriptor(TILE_B // 64, 32),
+                        page_size=RT,
+                        tile=ttnn.TileDescriptor(RT // 64, 32),
                     )
                 ]
                 cb_out = ttnn.CBDescriptor(
-                    total_size=Q * TILE_B,
+                    total_size=RQ * RT,
                     core_ranges=red_set,
                     format_descriptors=[
                         ttnn.CBFormatDescriptor(
                             buffer_index=CB_OUT,
                             data_format=ttnn.bfloat16,
-                            page_size=TILE_B,
-                            tile=ttnn.TileDescriptor(TILE_B // 64, 32),
+                            page_size=RT,
+                            tile=ttnn.TileDescriptor(RT // 64, 32),
                         )
                     ],
                 )
                 cb_own = ttnn.CBDescriptor(
-                    total_size=Q * TILE_B,
+                    total_size=RQ * RT,
                     core_ranges=_cores(red + t2["cores"]) if tar2 else red_set,
                     format_descriptors=[
                         ttnn.CBFormatDescriptor(
                             buffer_index=CB_OWN,
                             data_format=ttnn.bfloat16,
-                            page_size=TILE_B,
-                            tile=ttnn.TileDescriptor(TILE_B // 64, 32),
+                            page_size=RT,
+                            tile=ttnn.TileDescriptor(RT // 64, 32),
                         )
                     ],
                 )
@@ -353,7 +373,7 @@ class FuseTailAR:
                         compile_time_args=[
                             CB_RECV,
                             CB_OUT,
-                            Q,
+                            RQ,
                             RING,
                             1 if os.environ.get("DSV41_FUSE_TAIL_FP32ACC", "1") == "1" else 0,
                             CB_OWN,
@@ -361,9 +381,14 @@ class FuseTailAR:
                         runtime_args=rt_cp,
                         # DSV41_FT_RED_FAST=1 (default off): the fp32 SFPU adds over the compact tile's rows only (same adds, same order)
                         # (=2: one SFPU call per slot over its Q tiles)
-                        defines=[("FT_RED_FAST", os.environ["DSV41_FT_RED_FAST"]), ("FT_RED_ITER", str(TILE_B // 128))]
-                        if os.environ.get("DSV41_FT_RED_FAST", "0") in ("1", "2")
-                        else [],
+                        defines=(
+                            [("FT_RED_FAST", os.environ["DSV41_FT_RED_FAST"]), ("FT_RED_ITER", str(RT // 128))]
+                            if os.environ.get("DSV41_FT_RED_FAST", "0") in ("1", "2")
+                            else []
+                        )
+                        + (
+                            [("FT_RED_BATCH", "3")] if RQ > 4 else []
+                        ),  # (24 rows: 6 tiny tiles, two batches of 3 in DEST)
                         config=ttnn.ComputeConfigDescriptor(
                             math_fidelity=ttnn.MathFidelity.HiFi4,
                             fp32_dest_acc_en=os.environ.get("DSV41_FUSE_TAIL_FP32ACC", "1") == "1",
@@ -375,7 +400,7 @@ class FuseTailAR:
                         kernel_source=f"{KDIR}/ar_red_writer.cpp",
                         source_type=ttnn.KernelDescriptor.SourceType.FILE_PATH,
                         core_ranges=red_set,
-                        compile_time_args=[CB_OUT, CB_STG, Q, NP, SEM0, NPL, TILE_B],
+                        compile_time_args=[CB_OUT, CB_STG, RQ, NP, SEM0, NPL, RT],
                         runtime_args=rt_wr,
                         common_runtime_args=[gsem_addr, land_addr],
                         config=ttnn.WriterConfigDescriptor(),
@@ -610,7 +635,7 @@ class FuseTailAR:
         cbs += [
             cb(CB_A, P, 4096, ttnn.float32),
             cb(CB_B, gpc * P, 4096, ttnn.float32),
-            cb(CB_S, 1, 4096, ttnn.float32),
+            cb(CB_S, max(1, gpc * V["TILEB"] // 4096 + (1 if gpc * V["TILEB"] % 4096 else 0)), 4096, ttnn.float32),
             cb(CB_O, min(gpc, 8) * P, 4096, ttnn.float32),
             cb(CB_SA, max(1, (4 * 512 + 4095) // 4096), 4096, ttnn.float32),
         ]
@@ -806,7 +831,7 @@ class FuseTailAR:
         xpack = xpack_stream(x)
         assert not xpack or T is not None, "a packed stream needs T"
         T = int(T) if T is not None else int(x.shape[0])
-        parts = [(0, T, 0)] if T <= 16 else [(0, 16, 0), (16, T - 16, 1024)]
+        parts = [(0, T, 0)] if T <= 16 or (cp24one() and self.cp24) else [(0, 16, 0), (16, T - 16, 1024)]
         assert T <= 24, T
         # (T > 16: two programs, no prefetch; a job with a core that holds a reducer / comm kernel is dropped, e.g. the router at
         # DSV41_ROUTER_LAYOUT=wide_lo: DSV41_KF_TAIL_RPF wants the rows 0..6 layout 'wide')

@@ -21,6 +21,8 @@ void kernel_main() {
     constexpr uint32_t TILEB = get_compile_time_arg_val(6);  // compact tile bytes: 512 (8 rows) or 1024 (16 rows)
     constexpr auto in_args = TensorAccessorArgs<7>();
     constexpr uint32_t PIECE = 256;
+    // CB pages per chunk: one compact tile per column tile, or three 8-row tiny tiles per column tile at 24 rows
+    constexpr uint32_t NPG = TILEB == 1536 ? 3 * Q : Q;
 
     const uint32_t in_addr = get_common_arg_val<uint32_t>(0);
     const uint32_t gsem = get_common_arg_val<uint32_t>(1);
@@ -37,8 +39,9 @@ void kernel_main() {
     };
 
     cb_reserve_back(
-        CB_RECV, NR * Q);  // the persistent receive tensor: one slot per REMOTE chip (slot = c' if c' < c else c' - 1)
-    cb_reserve_back(CB_OWN, Q);  // a plain circular buffer of this program for the own chunk
+        CB_RECV,
+        NR * NPG);  // the persistent receive tensor: one slot per REMOTE chip (slot = c' if c' < c else c' - 1)
+    cb_reserve_back(CB_OWN, NPG);  // a plain circular buffer of this program for the own chunk
     const uint32_t base = get_write_ptr(CB_OWN);
 #ifdef KFT_TAR_N
     {
@@ -66,6 +69,12 @@ void kernel_main() {
         if constexpr (TILEB == 512) {
             noc_async_read(src_addr(p * Q + i, 0), base + i * TILEB, PIECE);
             noc_async_read(src_addr(p * Q + i, 512), base + i * TILEB + PIECE, PIECE);
+        } else if constexpr (TILEB == 1536) {
+            // 24 rows: three 8-row tiny tiles (as ar_comm.cpp)
+            for (uint32_t k = 0; k < 6; ++k) {
+                const uint32_t so = (k >> 1) == 2 ? 1024 + (k & 1) * 512 : (k & 1) * 512 + (k >> 1) * PIECE;
+                noc_async_read(src_addr(p * Q + i, so), base + i * TILEB + k * PIECE, PIECE);
+            }
         } else {
             noc_async_read(src_addr(p * Q + i, 0), base + i * TILEB, TILEB);
         }
@@ -78,6 +87,6 @@ void kernel_main() {
         noc_semaphore_wait_min(sem, NS - 1);
     }
     noc_semaphore_set(sem, 0);
-    cb_push_back(CB_OWN, Q);
-    cb_push_back(CB_RECV, NR * Q);
+    cb_push_back(CB_OWN, NPG);
+    cb_push_back(CB_RECV, NR * NPG);
 }
