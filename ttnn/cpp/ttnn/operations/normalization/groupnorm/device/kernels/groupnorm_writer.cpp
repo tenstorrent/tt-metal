@@ -37,10 +37,10 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "ckernel.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "api/semaphore.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args_metal2.hpp"
-#include "vendor/gn_perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/groupnorm_args.hpp"
 
 namespace {
@@ -73,7 +73,7 @@ void kernel_main() {
     constexpr bool OPS = get_arg(args::ops_path) != 0;  // sharded, fully resident pieces
     // Sharded RM, partial residency: the chunks a full shard holds (dfb::output_rm spans the shard); 0 otherwise.
     constexpr uint32_t SHARD_CHUNKS = get_arg(args::shard_chunks);
-    constexpr uint32_t P = get_arg(args::map_period);   // sharded RM: the stick's channels
+    constexpr uint32_t P = get_arg(args::map_period);  // sharded RM: the stick's channels
     // Interleaved, C % 32 != 0: the last column slice's valid channels -> its W_LAST output tiles.
     constexpr uint32_t VC_LAST = get_arg(args::vc_last);
     constexpr uint32_t W_LAST = (VC_LAST + 31) / 32;
@@ -178,11 +178,11 @@ void kernel_main() {
         }
         {
             // Pass 1 + collapse on this core's compute (the writer idles until the local partials exist).
-            MaybeDeviceZoneScope("w_wait_partials");
+            DeviceZoneScopedN("w_wait_partials");
             local_partials_dfb.wait_front(2 * n_seg);
         }
         {
-            MaybeDeviceZoneScope("w_gather_send");
+            DeviceZoneScopedN("w_gather_send");
             // Rows 0 (hi) and 1 (lo) of each partial tile's faces 0 / 1 (lanes 0..15 / 16..31), contiguous ->
             // rows 2*slot, 2*slot + 1 of the image's pair (GATHER_ROWS_PER_CORE 1: row 0 -> row slot); zeros
             // (MEM_ZEROS) for the unit images this core holds no rows of.
@@ -211,19 +211,19 @@ void kernel_main() {
             DataflowBuffer stats_out_dfb(dfb::stats_out);
             {
                 // The slowest unit core's pass 1 + collapse + gather write.
-                MaybeDeviceZoneScope("w_wait_gather");
+                DeviceZoneScopedN("w_wait_gather");
                 gather_sem.wait_min(cpi);
             }
             gather_sem.set(0);
             gathered_dfb.push_back(2 * R * NU);
 
             {
-                MaybeDeviceZoneScope("w_wait_finalize");
+                DeviceZoneScopedN("w_wait_finalize");
                 stats_out_dfb.wait_front(2 * n_img);
             }
             group_stats_dfb.reserve_back(N_STATS);
             if constexpr (McastT::sender_available) {
-                MaybeDeviceZoneScope("w_mcast_send");
+                DeviceZoneScopedN("w_mcast_send");
                 mc.sender(noc).send(stats_out_dfb.get_read_ptr(), group_stats_base, n_img * PAIR_BYTES);
             }
             group_stats_dfb.push_back(N_STATS);
@@ -233,14 +233,14 @@ void kernel_main() {
             group_stats_dfb.reserve_back(N_STATS);
             if constexpr (McastT::receiver_available) {
                 // The combine round trip seen from a member: gather -> root finalize -> mcast.
-                MaybeDeviceZoneScope("w_mcast_recv");
+                DeviceZoneScopedN("w_mcast_recv");
                 mc.receiver(noc).receive();
             }
             group_stats_dfb.push_back(N_STATS);
         }
 
         // ---------------- output: pass-2 order (resident tail first, then the re-read head) ----------------
-        MaybeDeviceZoneScope("w_output");
+        DeviceZoneScopedN("w_output");
         if constexpr (SHARDED) {
             constexpr uint32_t cb_out = IS_RM ? uint32_t{dfb::output_rm} : uint32_t{dfb::output_tiles};
             if constexpr (HAS_STAGE) {
@@ -315,7 +315,7 @@ void kernel_main() {
             output_tiles_dfb.pop_front(T);
         }
     }
-    MaybeDeviceZoneScope("w_final_barrier");
+    DeviceZoneScopedN("w_final_barrier");
     noc.async_write_barrier();
     noc.async_atomic_barrier();
 }

@@ -19,7 +19,6 @@
 
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/utils/math.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
 
@@ -247,7 +246,6 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     // SFPU shift: the pilot rows hold a Float32 k (compute copies them to DEST; planner::pilot_tile_bytes).
     const uint32_t pilot_tile = planner::pilot_tile_bytes(plan.sfpu_shift);
     add_dfb("pilot_rows", W * pilot_tile, pilot_tile, plan.sfpu_shift ? f32_df : bf16_df);
-    add_dfb("neg_one", BF16_TILE_BYTES, BF16_TILE_BYTES, bf16_df);
     add_dfb("group_shift", F32_TILE_BYTES, F32_TILE_BYTES, f32_df);
     if (hg != 0) {
         const uint32_t gamma_rows_total = (hg + hb) * W * fmt.amap_tile;
@@ -325,6 +323,7 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
             shard_chunks,
             T);
     }
+    TT_FATAL(plan.exact_moments, "group_norm: kernels require exact_moments=true");
     KernelSpec::CompileTimeArgs reader_ct = {
         {"w", W},
         {"chunk_ht", h},
@@ -332,7 +331,6 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         {"is_rm", is_rm ? 1u : 0u},
         {"has_gamma", plan.gamma_one ? args::GAMMA_ONES : hg},
         {"has_beta", hb},
-        {"r", R},
         {"cg", plan.Cg},
         {"wt_total", plan.Wt},
         {"ht", plan.Ht},
@@ -369,7 +367,6 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         {"gx", plan.gx},
         {"vc_last", vc_last},
         {"gather_rows", plan.gather_rows},
-        {"exact_moments", plan.exact_moments ? 1u : 0u},
         {"sfpu_shift", plan.sfpu_shift ? 1u : 0u},
         {"gathered_rows", plan.gather_rows * plan.cpi},
     };
@@ -685,7 +682,6 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
     } else {
         bind(compute, "output_tiles", PRODUCER);
     }
-    self_loop(compute, "neg_one");
     self_loop(compute, "sum_acc");
     self_loop(compute, "sumsq_acc");
     self_loop(compute, "chan_scale");

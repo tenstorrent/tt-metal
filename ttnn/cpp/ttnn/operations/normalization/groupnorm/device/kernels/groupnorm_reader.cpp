@@ -58,9 +58,8 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "ckernel.h"
+#include "api/debug/kernel_profiler.hpp"
 #include "experimental/kernel_args.h"
-#include "ttnn/cpp/ttnn/kernel_lib/l1_helpers.hpp"
-#include "vendor/gn_perf_instrumentation.hpp"
 #include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/groupnorm_args.hpp"
 
 namespace {
@@ -379,7 +378,7 @@ void kernel_main() {
     // runs one block): built once per kernel. Compute first reads it at the collapse, so it is built off the
     // critical path, after the last pass-1 chunk push of block 0.
     auto build_map = [&](uint32_t l0, uint32_t off0, uint32_t vc) {
-        MaybeDeviceZoneScope("r_map_setup");
+        DeviceZoneScopedN("r_map_setup");
         DataflowBuffer group_map_dfb(dfb::group_map);
         group_map_dfb.reserve_back(W);
         // Zeros: one tile from MEM_ZEROS, then whole-tile self-copies of it into the map's other W - 1 tiles and
@@ -440,7 +439,7 @@ void kernel_main() {
     // same bytes have zeros off their own positions. The map CB spans the whole dfb::gamma_rows allocation, so waiting
     // for W free pages would not wait at all: wait for every page.
     auto release_map = [&](uint32_t l0, uint32_t off0, uint32_t vc) {
-        MaybeDeviceZoneScope("r_map_release");
+        DeviceZoneScopedN("r_map_release");
         constexpr uint32_t AMAP_TILES = (HAS_BETA ? 2 : 1) * W;
         constexpr uint32_t MAP_CB_PAGES = AMAP_TILES * AMAP_TILE_BYTES / BF16_TILE_BYTES;
         DataflowBuffer group_map_dfb(dfb::group_map);
@@ -467,7 +466,7 @@ void kernel_main() {
     // unit's lanes (rows 1..31 stay zero).
     auto build_shift_rows = [&](uint32_t l0, uint32_t off0, uint32_t vc, uint32_t lanes, uint32_t blk) {
         {
-            MaybeDeviceZoneScope("r_shift_rows");
+            DeviceZoneScopedN("r_shift_rows");
             DataflowBuffer pilot_rows_dfb(dfb::pilot_rows);
             pilot_rows_dfb.reserve_back(W);
             const uint32_t pbase = pilot_rows_dfb.get_write_ptr();
@@ -503,10 +502,9 @@ void kernel_main() {
             group_shift_dfb.reserve_back(1);
             const uint32_t gs = group_shift_dfb.get_write_ptr();
             if (blk == 0) {
-                // Without EXACT_MOMENTS, compute forms -k on every row as (-1 tile) x [k row; zeros]; with it, compute
-                // copies the tile to DEST as is. Rows 1..31 must be zero (once: only row 0 is rewritten per block)
-                // and nothing is replicated. NoC writes from
-                // MEM_ZEROS, as in build_map (no gamma / beta read is in flight yet).
+                // Compute copies the k tile to DEST as is; rows 1..31 must be zero (written once since only row 0 is
+                // rewritten per block). Uses stateful NoC writes from MEM_ZEROS as in build_map (no gamma/beta read is
+                // in flight yet).
                 noc.set_async_write_state<NocOptions::DEFAULT, NOC_MAX_BURST_SIZE>(
                     CoreLocalMem<uint32_t>(gs), MEM_ZEROS_SIZE, {});
                 for (uint32_t off = 0; off < F32_TILE_BYTES; off += MEM_ZEROS_SIZE) {
@@ -596,7 +594,7 @@ void kernel_main() {
     // groups; every Float32 run). Padding lanes stay zero (the ring was zeroed once by build_map).
     auto build_affine = [&](uint32_t xs, uint32_t l0, uint32_t off0, uint32_t vc) {
         if constexpr (HAS_GAMMA) {
-            MaybeDeviceZoneScope("r_affine");
+            DeviceZoneScopedN("r_affine");
             constexpr uint32_t AMAP_TILES = (HAS_BETA ? 2 : 1) * W;
             DataflowBuffer gamma_rows_dfb(dfb::gamma_rows);
             gamma_rows_dfb.reserve_back(AMAP_TILES);
@@ -843,7 +841,7 @@ void kernel_main() {
             // padding channels; in the input's format) is built over the pilot slots, doubled into a full template
             // row after the staged rows, then each staged row = template prefix + shard sticks + template suffix
             // (local NoC copies).
-            MaybeDeviceZoneScope("r_stage_rows");
+            DeviceZoneScopedN("r_stage_rows");
             constexpr uint32_t STICK = P * IN_ELEM;
             constexpr uint32_t TR_BYTES = W * IN_TILE_BYTES;  // 32k sticks
             {
@@ -997,7 +995,7 @@ void kernel_main() {
     // the last pass-1 push; local NoC writes then copy it over the pad: RM, one per pad stick; TILE, one per pad face
     // row (16 lanes) per tile. The writes complete before the chunk's push.
     [[maybe_unused]] auto k_fill_last_row = [&](uint32_t base, uint32_t lr, uint32_t vc, uint32_t w_blk) {
-        MaybeDeviceZoneScope("r_k_fill");
+        DeviceZoneScopedN("r_k_fill");
         [[maybe_unused]] volatile tt_l1_ptr uint8_t* last8 = nullptr;
         [[maybe_unused]] uint8_t last8_val = 0;
         [[maybe_unused]] volatile tt_l1_ptr uint32_t* last32 = nullptr;
@@ -1090,7 +1088,7 @@ void kernel_main() {
     };
 
     for (uint32_t blk = 0; blk < num_blocks; ++blk) {
-        MaybeDeviceZoneScope("r_block");
+        DeviceZoneScopedN("r_block");
         const uint32_t unit = unit_start + blk;
         const uint32_t n = unit / GX;
         const uint32_t c_start = (unit % GX) * P;  // first channel of the slice
