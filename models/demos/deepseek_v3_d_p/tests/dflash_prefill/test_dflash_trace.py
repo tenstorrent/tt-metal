@@ -16,7 +16,7 @@ computation (a stale accumulator, an address the trace no longer owns, a per-chu
 capture dropped). PCC would hide exactly the failure this is looking for: a tap that silently keeps the
 previous chunk's sum still correlates strongly with the right answer.
 
-    DFLASH_HF_MODEL=/path/to/Kimi-K2.x-DFlash MESH_DEVICE=8x4 \
+    DFLASH_HF_MODEL=/path/to/Kimi-K3-DSpark MESH_DEVICE=8x4 \
     pytest models/demos/deepseek_v3_d_p/tests/dflash_prefill/test_dflash_trace.py -svv
 """
 

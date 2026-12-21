@@ -60,11 +60,11 @@ _UNIT_CASE = _ProductionCase(
     expected_duration_ns=8250,
 )
 
-# Kimi-K3 production layouts. References are medians of the CI bh_p150b_civ2_viommu runner (four main nightlies,
-# plus one PR run for sp1-tp8 and sp2-tp4); the earlier development-machine references sat at the top of the
-# runner's spread, so sp2-tp4 fell below its band on an ordinary run (72,849 ns).
+# For sp1-tp8, use the midpoint of the P150b vIOMMU median (six nightlies,
+# runs #13092 through #13341, 95,419.5 ns) and the LoudBox median (31 dispatches on
+# each of eight devices, 100,260.5 ns). Other layouts use P150b vIOMMU medians.
 _PRODUCTION_CASES = (
-    _ProductionCase("sp1-tp8", 12, 8, 128, 128, 99597),
+    _ProductionCase("sp1-tp8", 12, 8, 128, 128, 97840),
     _ProductionCase("sp2-tp4", 24, 4, 128, 128, 74808),
     _ProductionCase("sp4-tp2", 48, 2, 128, 128, 65831),
 )
@@ -533,7 +533,11 @@ def test_affine_exclusive_scan_production_performance(
             actual_start=zero_actual_start,
         )
 
-    output, perf_record = profile_realtime_program(device, run)
+    # Check the output and report the runtime ID of the median dispatch.
+    samples = [profile_realtime_program(device, run) for _ in range(5)]
+    samples.sort(key=lambda sample: sample[1]["duration_ns"])
+    output, perf_record = samples[len(samples) // 2]
+    del samples
     duration_ns = perf_record["duration_ns"]
     assert tuple(output.shape) == (
         case.batch_heads * case.groups_per_head,
