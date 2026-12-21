@@ -2691,8 +2691,8 @@ def test_slice_tensor_args_rejects_zero_num_devices(device, expect_error):
 )
 def test_slice_tensor_args_index_tensors_in_l1(device, start_memory_config, end_memory_config):
     # The reader reads only the indices from page 0 of each index tensor (#69788). It used to read a whole input tile,
-    # which runs past the end of L1 when an index tensor is the first L1 buffer, at the top of the bank: the index
-    # tensors are allocated first here so that they are.
+    # which runs past the end of L1 when an index tensor is the first L1 buffer, at the top of the bank. The index
+    # tensors are allocated before the input here so that an L1 one sits at the top of the bank.
     torch.manual_seed(0)
     start = ttnn.from_torch(
         torch.tensor([0, 0, 32, 0], dtype=torch.int32), device=device, memory_config=start_memory_config
