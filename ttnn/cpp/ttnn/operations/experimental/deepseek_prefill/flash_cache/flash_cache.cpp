@@ -151,13 +151,19 @@ Tensor prepare_flash_input(
         {groups, record, history, tokens, positions, preceding, compute_record, committed, expert_span});
 }
 
-Tensor update_flash_window(const Tensor& record, const Tensor& values, const Tensor& ring, const Tensor& indices) {
+Tensor update_flash_window(
+    const Tensor& record, const Tensor& values, const Tensor& ring, std::optional<Tensor> indices) {
     const uint32_t slots = rows(ring) / depth;
     TT_FATAL(slots, "Expected at least one window slot");
     check(ring, bf16, {1, 1, slots * depth, 512});
     check(values, bf16, {1, 1, chunk, 512});
-    check(indices, u32, {1, 1, 160, 128});
-    return run({"window.cpp", {slots}, 16448, 3}, record, {record, values, ring, indices});
+    if (indices) {
+        check(*indices, u32, {1, 1, 160, 128});
+    }
+    return run(
+        {"window.cpp", {slots, indices.has_value()}, 16448, indices ? 3u : 2u},
+        record,
+        {record, values, ring, indices.value_or(record)});
 }
 
 Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active) {

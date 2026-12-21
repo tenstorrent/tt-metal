@@ -120,6 +120,9 @@ def test_layer_zero_attention(mesh_device):
             expected = (first + cols) % DEPTH + slot * DEPTH
             expected[first + cols > positions] = 2**32 - 1
             assert torch.equal(indices[: len(positions)], expected)
+            padding = indices[len(positions) :]
+            assert (padding[:, 0] == slot * DEPTH + lo % DEPTH).all()
+            assert (padding[:, 1:] == 2**32 - 1).all()
         with safe_open(d / "layer_00.safetensors", framework="pt") as f:
             gold = f.get_tensor("attn_out").float()
             got = gather_rows(out).float()
@@ -214,7 +217,9 @@ def test_sparse_owner_and_consumer(mesh_device):
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
         ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        ids = read_shards(source.selected).reshape(5120, 640)[:, 128:].contiguous() - 2 * DEPTH
+        selected = read_shards(source.selected).reshape(5120, 640)
+        assert torch.equal(selected[:, :128], (pos.T - 127 + torch.arange(128)) % DEPTH)
+        ids = selected[:, 128:].contiguous() - 2 * DEPTH
         assert (ids >= 0).all() and (ids < ((pos.T + 1) // 2)).all()
         assert (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
         ranks = torch.searchsorted(gold, ids).clamp_max(511)

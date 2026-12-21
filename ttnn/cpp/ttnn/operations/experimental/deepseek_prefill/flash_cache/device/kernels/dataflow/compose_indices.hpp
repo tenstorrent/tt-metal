@@ -94,6 +94,18 @@ inline void compose_pairs(
     }
 }
 
+// Oldest key first. Padding queries get one safe key from this chunk.
+template <typename IDs>
+inline uint32_t window_prefix(IDs ids, uint32_t slot, uint32_t start, uint32_t pos, uint32_t end) {
+    constexpr uint32_t depth = 5120 + 128;
+    const uint32_t count = pos < end ? (pos < 128 ? pos + 1 : 128) : 1;
+    const uint32_t begin = pos < end ? pos + 1 - count : start;
+    for (uint32_t i = 0; i < count; ++i) {
+        ids[i] = slot * depth + (begin + i) % depth;
+    }
+    return count;
+}
+
 template <typename IDs, typename ReadScore>
 inline void attention_indices(
     IDs ranked,
@@ -107,12 +119,7 @@ inline void attention_indices(
     uint32_t start,
     uint32_t pos,
     uint32_t end) {
-    constexpr uint32_t depth = 5120 + 128;
-    const uint32_t count = pos < end ? (pos < 128 ? pos + 1 : 128) : 1;
-    const uint32_t begin = pos < end ? pos + 1 - count : start;
-    for (uint32_t i = 0; i < count; ++i) {
-        ids[i] = slot * depth + (begin + i) % depth;
-    }
+    const uint32_t count = window_prefix(ids, slot, start, pos, end);
     compose_pairs(ranked, ids + count, scratch, bins, visible, offset, score);
     for (uint32_t i = count + limit; i < 640; ++i) {
         ids[i] = invalid;

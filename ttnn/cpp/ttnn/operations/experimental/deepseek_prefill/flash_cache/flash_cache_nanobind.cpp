@@ -27,12 +27,12 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("serving"));
     ttnn::bind_function<"update_flash_window", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Update the selected 5248-row BF16 ring and write local causal indices.",
+        "Update the selected 5248-row BF16 ring. Return local causal indices if supplied, otherwise the ring.",
         &update_flash_window,
         nb::arg("record").noconvert(),
         nb::arg("values").noconvert(),
         nb::arg("ring").noconvert(),
-        nb::arg("indices").noconvert());
+        nb::arg("indices").noconvert() = nb::none());
     ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Update the requested slot and stage its BF16 KV or index prefix.",

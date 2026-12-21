@@ -3,9 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
+#include "compose_indices.hpp"
 
 constexpr uint32_t slots = get_compile_time_arg_val(0);
-constexpr auto meta_args = TensorAccessorArgs<1>();
+constexpr bool write_indices = get_compile_time_arg_val(1);
+constexpr auto meta_args = TensorAccessorArgs<2>();
 constexpr auto kv_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto ring_args = TensorAccessorArgs<kv_args.next_compile_time_args_offset()>();
 constexpr auto ids_args = TensorAccessorArgs<ring_args.next_compile_time_args_offset()>();
@@ -15,7 +17,6 @@ void kernel_main() {
     auto meta = TensorAccessor(meta_args, get_arg_val<uint32_t>(0), 12);
     auto kv = TensorAccessor(kv_args, get_arg_val<uint32_t>(1), width);
     auto ring = TensorAccessor(ring_args, get_arg_val<uint32_t>(2), width);
-    auto ids = TensorAccessor(ids_args, get_arg_val<uint32_t>(3), window * 4);
     const uint32_t chip = get_arg_val<uint32_t>(4), worker = get_arg_val<uint32_t>(5);
     const uint32_t buf = (get_write_ptr(0) + 63) & ~63u;
     auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
@@ -41,16 +42,16 @@ void kernel_main() {
         }
         noc_async_write_barrier();
     }
-    // All queries name absolute rows, oldest first. Keep every sentinel
-    // behind the live range. A padding query gets one safe index.
-    for (uint32_t row = worker; row < local; row += 32) {
-        const uint32_t pos = start + chip * local + row;
-        const uint32_t count = pos < end ? (pos < window ? pos + 1 : window) : 1;
-        const uint32_t begin = pos < end ? (pos + 1 - count) % depth : start % depth;
-        for (uint32_t k = 0; k < window; ++k) {
-            words[k] = k < count ? base + (begin + k) % depth : 0xffffffffu;
+    if constexpr (write_indices) {
+        auto ids = TensorAccessor(ids_args, get_arg_val<uint32_t>(3), window * 4);
+        for (uint32_t row = worker; row < local; row += 32) {
+            const uint32_t pos = start + chip * local + row;
+            const uint32_t count = flash_history::window_prefix(words, slot, start, pos, end);
+            for (uint32_t k = count; k < window; ++k) {
+                words[k] = flash_history::invalid;
+            }
+            noc_async_write(buf, ids.get_noc_addr(row), window * 4);
+            noc_async_write_barrier();
         }
-        noc_async_write(buf, ids.get_noc_addr(row), window * 4);
-        noc_async_write_barrier();
     }
 }
