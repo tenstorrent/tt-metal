@@ -71,8 +71,6 @@ def test_flash_expert_cache():
 )
 def test_shared_flash_experts(mesh_device):
     """Run the real layer-zero expert input through main's MoEBlock and both exchanges."""
-    from time import perf_counter
-
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.shared_experts import SharedFlashExperts
 
     root, cache, source = _source()
@@ -117,12 +115,10 @@ def test_shared_flash_experts(mesh_device):
             observed = _host(out).float()
             assert torch.equal(observed[:end], baseline[:end])
             assert not observed[end:].count_nonzero()
-        start = perf_counter()
-        for _ in range(40):
+        # Queued replays must preserve the full result after the padded requests.
+        for _ in range(2):
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh)
-        elapsed = perf_counter() - start
-        print(f"[SC1] normalized expert with two exchanges {elapsed*1000/40:.4f} ms per layer", flush=True)
         assert torch.equal(_host(out).float(), baseline)
     finally:
         ttnn.release_trace(mesh, trace)

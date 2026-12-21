@@ -463,11 +463,6 @@ def test_stage_probes(mesh_device, trace, monkeypatch):
         for key in ("throughput_tok_s", "chunk_time_ms", "ttft_s", "ttfs_ms"):
             print(f"[SC1] {mode} {key} {rec[key]}", flush=True)
         _memory(mesh_device, "probes")
-        if trace and os.getenv("FLASH_SC1_PROFILE") == "1":
-            from models.demos.deepseek_v3_d_p.tests.flash41.profile_stage import profile
-
-            first = _payload(mesh_device, ids, 1, 0, CHUNK, capacity)
-            profile(runtime, monkeypatch, (payloads[-1], first), dest.with_name("profile.json"))
     finally:
         runtime.release_trace()
 
@@ -560,32 +555,3 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
                 runtime.config = replace(runtime.config, use_trace=False)
     finally:
         runtime.release_trace()
-
-
-def test_flash41_clock(mesh_device, trace, monkeypatch):
-    """Check that timestamp page offsets change across commands and trace replay."""
-    from models.demos.deepseek_v3_d_p.tests.flash41.profile_stage import Timeline
-
-    timeline = Timeline(mesh_device)
-    timeline.install(monkeypatch)
-
-    def stamp():
-        timeline.labels.clear()
-        for i in range(4):
-            timeline.mark(str(i))
-
-    stamp()
-    ttnn.synchronize_device(mesh_device)
-    assert len(timeline.read()) == 32
-    if trace:
-        capture = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-        try:
-            stamp()
-        finally:
-            ttnn.end_trace_capture(mesh_device, capture, cq_id=0)
-        try:
-            for _ in range(2):
-                ttnn.execute_trace(mesh_device, capture, cq_id=0, blocking=True)
-                assert len(timeline.read()) == 32
-        finally:
-            ttnn.release_trace(mesh_device, capture)

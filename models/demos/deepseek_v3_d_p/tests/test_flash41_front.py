@@ -6,7 +6,6 @@
 import json
 import os
 from pathlib import Path
-from time import perf_counter_ns
 
 import pytest
 import torch
@@ -40,8 +39,6 @@ def test_flash_front(mesh_device):
     assert len(tokens) == 11 * CHUNK and chunk.name == "chunk_10"
     mesh = mesh_device
     front = FlashFront(mesh, root, Path(os.environ["SC1_CACHE"]), num_users=2, max_seq_len=len(tokens))
-    view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
-    print(f"DRAM after FlashFront load {view.total_bytes_allocated_per_bank*view.num_banks} bytes/chip", flush=True)
 
     def request(slot, start, end):
         return _request(mesh, PrefillChunk(slot, start, end), 0, prompt=tokens, capacity=len(tokens))[:2]
@@ -91,20 +88,10 @@ def test_flash_front(mesh_device):
                     torch.testing.assert_close(_host(tensor), ttnn.to_torch(expected), rtol=0, atol=0)
 
         verify()
-        # Measure fixed-buffer replay on the resident last chunk. Exclude host copies,
-        # allocation, capture and all transformer blocks. Keep the output live.
-        for _ in range(5):
+        # Check the same buffers again after back-to-back asynchronous replays.
+        for _ in range(2):
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh)
-        times = []
-        for _ in range(10):
-            start_ns = perf_counter_ns()
-            for _ in range(20):
-                ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
-            ttnn.synchronize_device(mesh)
-            times.append((perf_counter_ns() - start_ns) / 20000)
-        print(f"[SC1] FlashFront resident replay us/chunk, 20 calls per group {times}", flush=True)
-
         verify()
     finally:
         ttnn.release_trace(mesh, trace)
