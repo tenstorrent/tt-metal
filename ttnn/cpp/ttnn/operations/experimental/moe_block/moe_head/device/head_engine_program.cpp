@@ -152,9 +152,8 @@ std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> ChipPr
     uint32_t core_x, uint32_t core_y) const {
     const uint32_t row_tiles_per_core = sizing.row_tiles_per_core, k_step_tiles = sizing.k_step_tiles,
                    num_shards = sizing.shards;
-    // (the dispatch buffer's slots: chip my_chip's at my_chip x tokens_per_chip_all_blocks, this row block's at
-    // block x tokens_per_chip in them)
-    const uint32_t first_row = my_chip * model.tokens_per_chip_all_blocks + buffers.block * model.tokens_per_chip;
+    // The head stages only local BF16 rows. Dispatch assigns global slots after packing.
+    const uint32_t first_row = buffers.block * model.tokens_per_chip;
     const uint32_t owner_row_tiles = sizing.rows / 32 / num_shards;
     std::vector<std::tuple<uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>> out;
     if (sizing.latent_tiles) {

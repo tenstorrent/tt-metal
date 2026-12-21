@@ -127,7 +127,7 @@ for (...) {
 }
 ```
 
-Each such call issues **one NOC transaction**, this is one entry on a STRIDED or ALL side and one whole block on a BLOCKED side. Credits are posted/acked by the **DM0 ISR** when that transaction’s threshold is hit.
+Each such call issues **one NOC transaction**, this is one entry on a STRIDED or ALL side and one whole block on a BLOCKED side (a block of an interleaved tensor may take several, see [BLOCKED](#blocked)). Credits are posted/acked by the **DM0 ISR** when that transaction’s threshold is hit.
 
 ### When the kernel returns
 
@@ -309,6 +309,11 @@ Same dealing as STRIDED with a block of `block_size` entries as the unit: block 
 
 
 ALL → BLOCKED is not allowed. Limits: `block_size ≤ 65535` or `≤ 1023` with a Tensix endpoint; with implicit sync a block must also fit one NOC packet.
+
+**Implicit sync with interleaved tensors:** an interleaved tensor's pages are spread over its banks (with 2 DRAM banks, pages 0, 1, 2, 3 sit in banks 0, 1, 0, 1), so one NOC transaction cannot move a block of them. The host picks how an implicit-sync BLOCKED DM side moves such a block:
+
+- **Bank-major ring:** for DRAM tensors with one entry per page, when the DFB allows it, one NOC transaction per DRAM bank, and the ring stores the block grouped by bank (pages 0, 2, 1, 3). The implicit-sync call must use the tensor's `TensorAccessor` (or a `PageView` of it) with `{.page_id}`. Compute ops that work tile by tile are fine; tilize, untilize and a few other ops that walk a whole block in page order trigger a watcher assert, and so do hand-driven `push_back` / `wait_front` / `pop_front`. To keep page order, add the DFB to `disable_dfb_implicit_sync_for` of its BLOCKED DM kernels and move the blocks by hand.
+- **Otherwise** the ring stays in page order. A side whose kernel binds an interleaved tensor with one entry of more than 32 bytes per page moves one entry per transaction, unless its pages sit back to back. Every other side moves a block in one transaction.
 
 **TC count (BLOCKED):**
 
@@ -524,7 +529,7 @@ sequenceDiagram
 
 - Threshold / `per_txn` / `per_txn_per_tc` as above — programmed so each TC gets the **same** increment per ISR fire
 - **ALL consumer:** threshold scales by `#consumers` so the IRQ waits for the full collective batch
-- Each `async_read` / `async_write` with `NocOptions::TXN_ID` still issues **one** NOC transaction: one entry on a STRIDED or ALL side and one whole block on a BLOCKED side
+- Each `async_read` / `async_write` with `NocOptions::TXN_ID` still issues **one** NOC transaction: one entry on a STRIDED or ALL side and one whole block on a BLOCKED side (a block of an interleaved tensor may take several, see [BLOCKED](#blocked))
 - Partial last batches that never hit the ISR threshold are credited by DM0 at kernel exit, once every DM issuing on that DFB side has returned ([C6](#c6-kernel-exit-finish-and-barriers))
 
 

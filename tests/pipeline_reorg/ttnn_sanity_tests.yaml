@@ -272,7 +272,8 @@
     bh_p100:
       timeout: 15
     bh_p150b_civ2:
-      timeout: 15
+      # LLK asserts took 846s on Ubuntu 24.04 and hit 900s on 22.04 in Sanity Debug #1082.
+      timeout: 20
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:

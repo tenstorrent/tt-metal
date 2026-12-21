@@ -623,6 +623,11 @@ def mesh_id() -> int:
     return int(mesh_device().get_system_mesh_id())
 
 
+def mesh_holding() -> tuple[int, int, int]:
+    """This process's mesh id, the mesh's device count and how many of its devices this process holds."""
+    return mesh_id(), prod(int(n) for n in mesh_device().shape), len(local_coords())
+
+
 def rank_record(rank: int, world_rank: int) -> dict:
     """This process's entry of the world record: its ranks, mesh id, the global mesh shape and axis names, and
     the coordinates it holds."""
