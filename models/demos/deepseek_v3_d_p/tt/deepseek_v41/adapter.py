@@ -3,15 +3,12 @@
 # SPDX-License-Identifier: Apache-2.0
 """Select the dedicated Flash SC1 path with PREFILL_MODEL=deepseek_v41_flash_d_p."""
 
-import json
 import os
 from pathlib import Path
-from types import SimpleNamespace
 
 from models.demos.common.prefill.adapter import PrefillModelAdapter
 
-from .expert_cache import EXPERTS, HIDDEN, INNER
-from .roles import prefill_roles
+from .identity import EXPERTS, HIDDEN, INNER, FlashCheckpoint
 
 
 class FlashMoEDims:
@@ -52,13 +49,7 @@ class FlashAdapter(PrefillModelAdapter):
     def load_hf_config(self):
         if not self.hf_model_path:
             raise ValueError("Set PREFILL_HF_MODEL to a verified Flash 1017 checkpoint")
-        text = json.loads((Path(self.hf_model_path) / "config.json").read_text())["text_config"]
-        roles = prefill_roles(text)
-        if [r.layer_id for r in roles if r.writes_compressed_kv] != [2, 8, 14, 20] or [
-            r.layer_id for r in roles if r.engram
-        ] != [1, 14]:
-            raise ValueError("Unexpected Flash KV or Engram layer schedule")
-        return SimpleNamespace(**text)
+        return FlashCheckpoint(Path(self.hf_model_path))
 
     def weight_cache_path(self, mesh_shape, sp_axis=0):
         if tuple(mesh_shape) != (8, 4) or sp_axis != 0:
@@ -105,4 +96,6 @@ class FlashAdapter(PrefillModelAdapter):
         from .runtime import FlashRuntime
 
         self._validate(params)
-        return FlashRuntime(mesh_device, self.hf_model_path, params)
+        if not isinstance(hf_config, FlashCheckpoint):
+            raise ValueError("Expected a validated Flash checkpoint")
+        return FlashRuntime(mesh_device, hf_config, params)

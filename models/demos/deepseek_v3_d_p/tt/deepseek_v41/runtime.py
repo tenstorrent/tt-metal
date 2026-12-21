@@ -16,10 +16,10 @@ from .stage import FlashStage
 class FlashRuntime:
     stages_chunk_metadata = True
 
-    def __init__(self, mesh, root, params):
+    def __init__(self, mesh, checkpoint, params):
         self.mesh_device = mesh
         self.config = params
-        self.root = Path(root)
+        self.checkpoint = checkpoint
         self.trace = None
         self.sink = None
         self.service = None
@@ -43,7 +43,7 @@ class FlashRuntime:
         if self.stage is not None:
             raise RuntimeError("Flash runtime already bound")
         mesh = self.mesh_device
-        self.stage = FlashStage(mesh, self.root, Path(self.config.weight_cache_path), kv_cache)
+        self.stage = FlashStage(mesh, self.checkpoint, Path(self.config.weight_cache_path), kv_cache)
         self.ids = ttnn.from_torch(
             torch.zeros(8, 1, 640, dtype=torch.int32),
             dtype=ttnn.uint32,

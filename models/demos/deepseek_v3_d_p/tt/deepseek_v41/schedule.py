@@ -8,6 +8,10 @@ from dataclasses import dataclass
 from models.demos.common.prefill.prefill_chunk import validate_chunks
 
 CHUNK = 5120
+PAIR_LAYERS = (2, 8, 14)
+KV_HEAD = 20
+INDEX_ALIASES = (24, 28, 32, 36)
+ENGRAM_LAYERS = (1, 14)
 
 
 @dataclass(frozen=True)
@@ -42,10 +46,10 @@ class RecordSet:
 
 RECORDS = (
     RecordSet("0_window_kv", tuple(range(40)), 1, 1024, snapshot=True),
-    RecordSet("1_compress_kv_r2", (2, 8, 14), 2, 1024),
-    RecordSet("2_index_k_r2", (2, 8, 14), 2, 192),
-    RecordSet("3_compress_kv_r1", (20,), 1, 1024),
-    RecordSet("4_index_k_r1", (20,), 1, 192, aliases=(24, 28, 32, 36)),
+    RecordSet("1_compress_kv_r2", PAIR_LAYERS, 2, 1024),
+    RecordSet("2_index_k_r2", PAIR_LAYERS, 2, 192),
+    RecordSet("3_compress_kv_r1", (KV_HEAD,), 1, 1024),
+    RecordSet("4_index_k_r1", (KV_HEAD,), 1, 192, aliases=INDEX_ALIASES),
 )
 
 
