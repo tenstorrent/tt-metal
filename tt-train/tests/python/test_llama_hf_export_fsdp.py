@@ -18,8 +18,8 @@ import ttml.distributed_checkpointing as dcp
 import ttnn
 from bf16_ulp import assert_within_bf16_ulp
 from hf_io_test_helpers import (
-    QWEN3_LOGITS_MAX_ULP,
-    QWEN3_LOGITS_P99_ULP,
+    LOGITS_MAX_ULP,
+    LOGITS_P99_ULP,
     QWEN3_SEQ,
     QWEN3_VOCAB,
     hf_qwen3,
@@ -195,7 +195,7 @@ def test_qwen3_fsdp_load_export_and_logits_parity(fsdp_mesh, tmp_path):
         got,
         expected,
         "logits vs HF (FSDP)",
-        QWEN3_LOGITS_MAX_ULP,
-        QWEN3_LOGITS_P99_ULP,
+        LOGITS_MAX_ULP,
+        LOGITS_P99_ULP,
         p99_floor_binades=0,
     )

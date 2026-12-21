@@ -15,7 +15,6 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Literal, Optional
 
-import ttnn
 import ttml
 from ttml.modules import (
     AbstractModuleBase,

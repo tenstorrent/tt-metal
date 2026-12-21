@@ -242,7 +242,6 @@ def _build_hf_spec(
     from ttml.formats.hf import HfSpec
 
     wte_name = f"{_PREFIX}wte.weight"
-    _validate_pos_type(config)
     return HfSpec(
         rules=_build_rules(config, parameter_names, root=root),
         patch_hf_config=partial(patch_hf_config, config),

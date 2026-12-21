@@ -82,7 +82,7 @@ class Qwen3Config:
             "head_dim",
             "max_position_embeddings",
         ):
-            validate_positive_int(getattr(self, name), what=name)
+            object.__setattr__(self, name, validate_positive_int(getattr(self, name), what=name))
         if self.num_attention_heads % self.num_key_value_heads != 0:
             raise ValueError(
                 f"num_attention_heads ({self.num_attention_heads}) must be divisible by "
@@ -92,8 +92,10 @@ class Qwen3Config:
             raise ValueError(f"head_dim must be even for RoPE, got {self.head_dim}")
         if not is_positive_finite(self.rms_norm_eps):
             raise ValueError(f"rms_norm_eps must be a finite positive number, got {self.rms_norm_eps!r}")
+        object.__setattr__(self, "rms_norm_eps", float(self.rms_norm_eps))
         if not is_positive_finite(self.rope_theta):
             raise ValueError(f"rope_theta must be a finite positive number, got {self.rope_theta!r}")
+        object.__setattr__(self, "rope_theta", float(self.rope_theta))
         if not isinstance(self.attention_bias, bool):
             raise TypeError(f"attention_bias must be bool, got {type(self.attention_bias).__name__}")
 
@@ -109,17 +111,22 @@ class Qwen3Config:
 
         if isinstance(hf_config, (str, os.PathLike)):
             hf_config = read_hf_config(hf_config)
-        if isinstance(hf_config, Mapping):
-            get = hf_config.get
-            req = lambda k: hf_config[k]
-        else:
-            get = lambda k, d=None: getattr(hf_config, k, d)
-            req = lambda k: getattr(hf_config, k)
+        is_mapping = isinstance(hf_config, Mapping)
+
+        def get(key: str, default: Any = None) -> Any:
+            return hf_config.get(key, default) if is_mapping else getattr(hf_config, key, default)
+
+        def req(key: str) -> Any:
+            return hf_config[key] if is_mapping else getattr(hf_config, key)
 
         if (model_type := get("model_type", "qwen3")) != "qwen3":
             raise ValueError(f"model_type {model_type!r} is not a Qwen3 checkpoint")
         if (quantization := get("quantization_config", None)) is not None:
-            method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
+            method = (
+                quantization.get("quant_method", "unknown")
+                if isinstance(quantization, Mapping)
+                else getattr(quantization, "quant_method", "unknown")
+            )
             raise ValueError(f"quantized checkpoints ({method}) are not supported")
         if (hidden_act := get("hidden_act", "silu")) != "silu":
             raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")

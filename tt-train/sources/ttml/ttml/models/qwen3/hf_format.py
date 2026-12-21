@@ -107,11 +107,10 @@ def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
             "head_dim": config.head_dim,
             "attention_bias": config.attention_bias,
             "rms_norm_eps": config.rms_norm_eps,
+            "hidden_act": "silu",
         },
-        defaults={"attention_bias": False, "rms_norm_eps": 1e-6},
+        defaults={"attention_bias": False, "rms_norm_eps": 1e-6, "hidden_act": "silu"},
     )
-    if "hidden_act" in hf_config and hf_config["hidden_act"] != "silu":
-        hf_config["hidden_act"] = "silu"
     if hf_config.get("use_sliding_window"):
         hf_config["use_sliding_window"] = False
     if isinstance(hf_config.get("layer_types"), list) and (
@@ -122,9 +121,10 @@ def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
     sync_rope_config(config, hf_config)
     # transformers' Qwen3Config defaults rope_theta to 10_000.0 (both v4 and v5), whereas TTML's Qwen3Config defaults
     # to 1_000_000.0 (matching released checkpoints); write rope_theta explicitly under the legacy schema.
-    if (
-        not isinstance(hf_config.get("rope_parameters"), dict) or isinstance(hf_config.get("rope_scaling"), dict)
-    ) and hf_config.get("rope_theta") != config.rope_theta:
+    cur_theta = hf_config.get("rope_theta")
+    if (not isinstance(hf_config.get("rope_parameters"), dict) or isinstance(hf_config.get("rope_scaling"), dict)) and (
+        isinstance(cur_theta, bool) or cur_theta != config.rope_theta
+    ):
         hf_config["rope_theta"] = config.rope_theta
 
 
@@ -153,7 +153,6 @@ def _build_hf_spec(
         vocab_size=vocab,
         hidden_size=hidden,
         tied=config.weight_tying == WeightTyingType.Enabled,
-        head_first=True,
     )
     rules.append(WeightRule.one_to_one(f"{resolved_root}/ln_fc/weight", "model.norm.weight", (hidden,)))
 

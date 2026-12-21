@@ -350,8 +350,10 @@ def validate_positive_int(value: Any, *, what: str) -> int:
 
 
 def is_positive_finite(value: object) -> bool:
-    """Return True iff *value* is a finite positive ``int`` or ``float`` (excluding ``bool``)."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    """Return True iff *value* is a finite positive real scalar (excluding ``bool`` / ``np.bool_``)."""
+    if isinstance(value, (bool, np.bool_)) or not isinstance(
+        value, (int, float, np.integer, np.floating, ml_dtypes.bfloat16)
+    ):
         return False
     try:
         fval = float(value)

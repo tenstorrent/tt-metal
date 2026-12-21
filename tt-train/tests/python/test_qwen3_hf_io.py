@@ -10,25 +10,22 @@ Shared Qwen3/NanoGPT export, logits parity, missing-tensor, and tied-embedding t
 from __future__ import annotations
 
 import dataclasses
-import importlib
 import json
-import sys
 from types import SimpleNamespace
 
-import ml_dtypes
 import numpy as np
 import pytest
 
 from bf16_ulp import assert_within_bf16_ulp
 from hf_io_test_helpers import (
+    LOGITS_MAX_ULP,
+    LOGITS_P99_ULP,
     QWEN3_HEAD_DIM as HEAD_DIM,
     QWEN3_HEADS as HEADS,
     QWEN3_HIDDEN as HIDDEN,
     QWEN3_INTERMEDIATE as INTERMEDIATE,
     QWEN3_KV_HEADS as KV_HEADS,
     QWEN3_LAYERS as LAYERS,
-    QWEN3_LOGITS_MAX_ULP as LOGITS_MAX_ULP,
-    QWEN3_LOGITS_P99_ULP as LOGITS_P99_ULP,
     QWEN3_ROPE_THETA as ROPE_THETA,
     QWEN3_SEQ as SEQ,
     QWEN3_VOCAB as VOCAB,
@@ -38,7 +35,6 @@ from hf_io_test_helpers import (
     ttml_qwen3_config as ttml_config,
 )
 from llama_safetensors_helpers import save_checkpoint
-from ttml.formats import hf
 from ttml.formats.hf import HfCheckpoint
 from ttml.models import RunnerType, WeightTyingType
 from ttml.models.qwen3 import (
@@ -128,7 +124,7 @@ def test_qwen3_patch_hf_config_syncs_fields_sliding_window_and_rope(expect_error
 def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expect_error):
     transformers = pytest.importorskip("transformers")
 
-    # Path (dir and file), Mapping, and transformers.Qwen3Config all parse identically.
+    # Path (dir and file), Mapping, and attribute objects all parse identically.
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(json.dumps(_BASE_HF_DICT), encoding="utf-8")
     from_dir = Qwen3Config.from_hf(tmp_path, SEQ)
@@ -207,19 +203,9 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         scaling_factor=16.0, original_context_length=4096, high_freq_factor=5.0, low_freq_factor=2.0
     )
 
-    # Null rope_theta / rms_norm_eps / head_dim / num_key_value_heads default cleanly.
-    assert (
-        Qwen3Config.from_hf(
-            {**_BASE_HF_DICT, "rope_parameters": {"rope_type": None, "rope_theta": None}}, SEQ
-        ).rope_theta
-        == 250000.0
-    )
-    assert (
-        Qwen3Config.from_hf(
-            {**_BASE_HF_DICT, "rope_theta": None, "rope_parameters": {"rope_type": "default", "rope_theta": None}}, SEQ
-        ).rope_theta
-        == 1000000.0
-    )
+    # Null rope_theta / rms_norm_eps / head_dim / num_key_value_heads / attention_bias default cleanly,
+    # and NumPy scalar inputs normalize to JSON-serializable Python int/float.
+    assert Qwen3Config.from_hf({**_BASE_HF_DICT, "rope_theta": None}, SEQ).rope_theta == 1000000.0
     assert Qwen3Config.from_hf({**_BASE_HF_DICT, "head_dim": None}, SEQ).head_dim == HIDDEN // HEADS
     null_defaults = Qwen3Config.from_hf(
         {**_BASE_HF_DICT, "rms_norm_eps": None, "num_key_value_heads": None, "attention_bias": None}, SEQ
@@ -229,25 +215,34 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         and null_defaults.num_key_value_heads == HEADS
         and null_defaults.attention_bias is False
     )
-    assert (
-        Qwen3Config.from_hf(
-            {
-                **_BASE_HF_DICT,
-                "rope_theta": 500000.0,
-                "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
-                "rope_scaling": {"rope_type": "default"},
-            },
-            SEQ,
-        ).rope_theta
-        == 500000.0
+    np_cfg = Qwen3Config(
+        vocab_size=np.int64(VOCAB),
+        hidden_size=np.int64(HIDDEN),
+        intermediate_size=np.int64(INTERMEDIATE),
+        num_hidden_layers=np.int64(LAYERS),
+        num_attention_heads=np.int64(HEADS),
+        num_key_value_heads=np.int64(KV_HEADS),
+        head_dim=np.int64(HEAD_DIM),
+        max_position_embeddings=np.int64(SEQ),
+        rms_norm_eps=np.float32(1e-6),
+        rope_theta=np.int64(1000000),
     )
+    assert type(np_cfg.vocab_size) is int and type(np_cfg.rms_norm_eps) is float and type(np_cfg.rope_theta) is float
+    patched_np: dict = {}
+    patch_hf_config(np_cfg, patched_np)
+    assert json.loads(json.dumps(patched_np))["vocab_size"] == VOCAB
 
 
 @pytest.mark.parametrize(
     ("patch", "error_cls", "message"),
     [
         ({"model_type": "llama"}, ValueError, "not a Qwen3 checkpoint"),
-        ({"quantization_config": {"quant_method": "fp8"}}, ValueError, "quantized checkpoints"),
+        ({"quantization_config": {"quant_method": "fp8"}}, ValueError, "quantized checkpoints \\(fp8\\)"),
+        (
+            {"quantization_config": SimpleNamespace(quant_method="awq")},
+            ValueError,
+            "quantized checkpoints \\(awq\\)",
+        ),
         ({"hidden_act": "gelu"}, ValueError, "hidden_act 'gelu' is not supported"),
         ({"use_sliding_window": True}, ValueError, "sliding-window attention is not supported"),
         (
@@ -255,80 +250,7 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
             ValueError,
             "sliding-window attention is not supported",
         ),
-        ({"rope_parameters": "yarn"}, TypeError, "rope_parameters must be a mapping or None"),
-        ({"rope_scaling": "yarn"}, TypeError, "rope_scaling must be a mapping or None"),
         ({"rope_parameters": {"rope_type": "yarn", "factor": 4.0}}, ValueError, "rope type 'yarn' is not supported"),
-        ({"rope_parameters": {"rope_type": ""}}, ValueError, "rope type '' is not supported"),
-        (
-            {"rope_scaling": {"rope_type": "default", "type": "yarn", "factor": 4.0}},
-            ValueError,
-            "conflicting rope_type",
-        ),
-        ({"rope_scaling": {"rope_type": "default", "factor": 40.0}}, ValueError, "unrecognized rope scaling config"),
-        ({"rope_scaling": {"factor": 4.0}}, ValueError, "unrecognized rope scaling config"),
-        ({"rope_parameters": {"factor": 4.0}}, ValueError, "unrecognized rope scaling config"),
-        (
-            {"rope_parameters": {"full_attention": {"rope_type": "yarn"}}},
-            ValueError,
-            "unrecognized rope scaling config",
-        ),
-        (
-            {
-                "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
-                "rope_scaling": {"rope_type": "yarn", "factor": 4.0},
-            },
-            ValueError,
-            "rope type 'yarn' is not supported",
-        ),
-        (
-            {
-                "rope_scaling": {},
-                "rope_parameters": {"rope_type": "yarn", "rope_theta": 1_000_000.0, "factor": 4.0},
-            },
-            ValueError,
-            "rope type 'yarn' is not supported",
-        ),
-        ({"rope_parameters": {"rope_type": "llama3", "factor": 8.0}}, ValueError, "requires positive 'factor'"),
-        (
-            {"rope_parameters": {"rope_type": "llama3", "factor": 0.0, "original_max_position_embeddings": 8192}},
-            ValueError,
-            "requires positive 'factor'",
-        ),
-        (
-            {"rope_parameters": {"rope_type": "llama3", "factor": False, "original_max_position_embeddings": 8192}},
-            ValueError,
-            "requires positive 'factor'",
-        ),
-        (
-            {"rope_parameters": {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": 0}},
-            ValueError,
-            "requires positive 'factor'",
-        ),
-        (
-            {
-                "rope_parameters": {
-                    "rope_type": "llama3",
-                    "factor": float("nan"),
-                    "original_max_position_embeddings": 8192,
-                }
-            },
-            ValueError,
-            "requires positive 'factor'",
-        ),
-        (
-            {
-                "rope_parameters": {
-                    "rope_type": "llama3",
-                    "factor": 8.0,
-                    "original_max_position_embeddings": 8192,
-                    "low_freq_factor": 4.0,
-                    "high_freq_factor": 2.0,
-                }
-            },
-            ValueError,
-            "low_freq_factor < high_freq_factor",
-        ),
-        ({"rope_theta": -1.0}, ValueError, "rope_theta must be a finite positive"),
         ({"rms_norm_eps": 0.0}, ValueError, "rms_norm_eps must be a finite positive"),
         ({"num_attention_heads": 0, "head_dim": None}, ValueError, "num_attention_heads must be positive"),
         ({"hidden_size": None, "head_dim": None}, TypeError, "hidden_size must be int"),
@@ -342,18 +264,6 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         ({"attention_bias": "false"}, TypeError, "attention_bias must be bool or None"),
         ({"tie_word_embeddings": "false"}, TypeError, "tie_word_embeddings must be bool or None"),
         (
-            {
-                "rope_parameters": {
-                    "rope_type": "llama3",
-                    "factor": 8.0,
-                    "original_max_position_embeddings": 8192,
-                    "partial_rotary_factor": 0.5,
-                }
-            },
-            ValueError,
-            "unrecognized llama3 rope scaling keys",
-        ),
-        (
             {"hidden_size": 65, "num_attention_heads": 4, "head_dim": None},
             ValueError,
             "divisible by num_attention_heads",
@@ -365,24 +275,8 @@ def test_qwen3_config_from_hf_rejects_invalid_configs(expect_error, patch, error
         Qwen3Config.from_hf({**_BASE_HF_DICT, **patch}, SEQ)
 
 
-def test_qwen3_shim_export_wrapper_checkpoint_diagnostics_and_bias_guard(tmp_path, monkeypatch, expect_error):
+def test_qwen3_checkpoint_diagnostics_and_bias_guard(tmp_path, expect_error):
     cfg = ttml_config(tied=False)
-    sys.modules.pop("ttml.models.qwen3.safetensors_loader", None)
-    with pytest.warns(DeprecationWarning, match="ttml.models.qwen3.hf_format"):
-        shim = importlib.import_module("ttml.models.qwen3.safetensors_loader")
-
-    captured_export: list[tuple] = []
-    monkeypatch.setattr(hf, "export", lambda m, out_dir, **kw: (captured_export.append((m, out_dir, kw)) or out_dir))
-    fake_wrapper = SimpleNamespace(parameters=lambda: {"Wrapper/ln_fc/weight": None})
-    with pytest.warns(DeprecationWarning, match="export_hf_model is deprecated"):
-        ret = shim.export_hf_model(fake_wrapper, cfg, tmp_path / "shim_out", hf_source_dir=tmp_path)
-    assert ret == str(tmp_path / "shim_out")
-    assert captured_export[0][2]["hf_source_dir"] == tmp_path and captured_export[0][2]["dtype"] == ml_dtypes.bfloat16
-    assert "Wrapper/ln_fc/weight" in captured_export[0][2]["spec"](["Wrapper/ln_fc/weight"]).ttml_names
-    with pytest.warns(DeprecationWarning, match="export_hf_model is deprecated"):
-        shim.export_hf_model(fake_wrapper, cfg, tmp_path / "shim_out2", hf_source_dir=tmp_path / "missing_src")
-    assert captured_export[1][2]["hf_source_dir"] is None
-
     # _check_checkpoint diagnostics: q_norm mismatch, k_proj mismatch, non-divisible rows.
     for sub, tensors, msg in (
         (

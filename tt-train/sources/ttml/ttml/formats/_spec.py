@@ -35,7 +35,6 @@ from ttml.common.utils import (
     native_dtype as _native_dtype,
     permute_proj_rows,
     unpermute_proj_rows,
-    validate_int_arg,
     validate_names as _validate_names,
     validate_positive_int,
     validate_rope_shape,

@@ -64,9 +64,6 @@ QWEN3_VOCAB = 120  # not a multiple of 32: the untied embedding is padded to 128
 QWEN3_SEQ = 32
 QWEN3_ROPE_THETA = 1_000_000.0
 
-QWEN3_LOGITS_MAX_ULP = LOGITS_MAX_ULP
-QWEN3_LOGITS_P99_ULP = LOGITS_P99_ULP
-
 
 def hf_qwen3(directory, tied: bool, bias: bool = False) -> tuple[np.ndarray, np.ndarray]:
     """Save a small random ``Qwen3ForCausalLM`` into *directory* in bf16; return a prompt and HF's float32 logits."""
@@ -120,9 +117,7 @@ GPT2_HEADS = 2
 GPT2_LAYERS = 2
 GPT2_VOCAB = 120  # not a multiple of 32: an untied embedding is padded to 128 rows
 GPT2_POSITIONS = 64
-
-GPT2_LOGITS_MAX_ULP = LOGITS_MAX_ULP
-GPT2_LOGITS_P99_ULP = LOGITS_P99_ULP
+GPT2_IGNORED_SUFFIXES = (".attn.bias", ".attn.masked_bias")
 
 
 def hf_gpt2(directory, tied: bool = True) -> tuple[np.ndarray, np.ndarray]:
@@ -150,13 +145,14 @@ def hf_gpt2(directory, tied: bool = True) -> tuple[np.ndarray, np.ndarray]:
 
 def ttml_nanogpt_config(
     *,
+    vocab_size: int = GPT2_VOCAB,
     tied: bool = True,
     block_size: int = GPT2_POSITIONS,
     bias: bool = True,
     positional_embedding_type: str = "trainable",
 ) -> NanoGPTConfig:
     return NanoGPTConfig(
-        vocab_size=GPT2_VOCAB,
+        vocab_size=vocab_size,
         block_size=block_size,
         n_embd=GPT2_EMBD,
         n_layer=GPT2_LAYERS,
@@ -166,6 +162,13 @@ def ttml_nanogpt_config(
         weight_tying=WeightTyingType.Enabled if tied else WeightTyingType.Disabled,
         positional_embedding_type=positional_embedding_type,
     )
+
+
+def strip_ignored(tensors: dict[str, np.ndarray], suffixes: tuple[str, ...]) -> dict[str, np.ndarray]:
+    """Return *tensors* excluding keys ending with any suffix in *suffixes*."""
+    if not suffixes:
+        return tensors
+    return {k: v for k, v in tensors.items() if not k.endswith(suffixes)}
 
 
 # ---------------------------------------------------------------------------

@@ -51,6 +51,7 @@ def test_hf_spec_and_load_plan_validate_and_freeze_all_fields(expect_error):
         ignored_key_suffixes=(".inv_freq",),
         tied_embeddings=("embed", "head"),
         prepare_load=lambda ckpt, names, sp: None,
+        check_export=lambda: None,
     )
 
     def patcher(c):
@@ -58,6 +59,8 @@ def test_hf_spec_and_load_plan_validate_and_freeze_all_fields(expect_error):
 
     assert HfSpec((r,), patcher).patch_hf_config is patcher
     assert isinstance(hash(spec), int) and isinstance(hash(Llama.hf_spec(coverage_config())), int)
+    with expect_error(TypeError, "check_export must be callable or None"):
+        HfSpec(rules=(r,), check_export="bad")  # type: ignore[arg-type]
     with expect_error(TypeError, "does not support item assignment"):
         spec.aliases["x"] = "y"  # type: ignore[index]
 
@@ -734,8 +737,8 @@ def test_check_parameter_coverage_and_embedding_rules(expect_error):
     assert len(tied) == 1 and tied[0].ttml.tensors[0].name == "M/tok_emb/weight"
     tied_fc = embedding_rules("M", {"M/fc/weight"}, vocab_size=32, hidden_size=16, tied=True)
     assert tied_fc[0].ttml.tensors[0].name == "M/fc/weight"
-    untied = embedding_rules("M", None, vocab_size=32, hidden_size=16, tied=False, head_first=True)
-    assert [r.ttml.tensors[0].name for r in untied] == ["M/fc/weight", "M/tok_emb/weight"]
+    untied = embedding_rules("M", None, vocab_size=32, hidden_size=16, tied=False)
+    assert [r.ttml.tensors[0].name for r in untied] == ["M/tok_emb/weight", "M/fc/weight"]
 
     r = WeightRule.one_to_one("M/w", "w", (4, 2))
     check_parameter_coverage(["M/w", "M/b"], [r], model_name="Stub", exempt=("M/b",))
@@ -762,18 +765,35 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
     from ttml.formats.hf import parse_rope_config, sync_hf_fields, sync_rope_config
 
     assert is_positive_finite(1) and is_positive_finite(1.5)
-    for bad_num in (True, False, 0, -1, float("nan"), float("inf"), float("-inf"), 10**400, "1"):
+    assert is_positive_finite(np.float32(1e-6)) and is_positive_finite(np.int64(1000000))
+    for bad_num in (True, False, np.bool_(True), 0, -1, float("nan"), float("inf"), float("-inf"), 10**400, "1"):
         assert not is_positive_finite(bad_num), f"expected False for {bad_num!r}"
 
     assert parse_rope_config({"rope_theta": 500000.0}, default_theta=10000.0) == (500000.0, None)
+    assert parse_rope_config({"rope_theta": np.float32(500000.0)}) == (500000.0, None)
     assert parse_rope_config({}, default_theta=1000000.0) == (1000000.0, None)
+    assert parse_rope_config({"rope_theta": 250000.0, "rope_parameters": {"rope_type": None, "rope_theta": None}}) == (
+        250000.0,
+        None,
+    )
+    assert parse_rope_config(
+        {"rope_theta": None, "rope_parameters": {"rope_type": "default", "rope_theta": None}},
+        default_theta=1000000.0,
+    ) == (1000000.0, None)
+    assert parse_rope_config(
+        {
+            "rope_theta": 500000.0,
+            "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+            "rope_scaling": {"rope_type": "default"},
+        }
+    ) == (500000.0, None)
     theta, llama3 = parse_rope_config(
         {
             "rope_parameters": {
                 "rope_type": "llama3",
                 "rope_theta": 500000.0,
                 "factor": 8.0,
-                "original_max_position_embeddings": 8192,
+                "original_max_position_embeddings": np.int64(8192),
             }
         }
     )
@@ -783,12 +803,40 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
         "high_freq_factor": 4.0,
         "low_freq_factor": 1.0,
     }
-    with expect_error(ValueError, "conflicting rope_type"):
-        parse_rope_config({"rope_scaling": {"rope_type": "default", "type": "yarn", "factor": 4.0}})
-    with expect_error(ValueError, "unrecognized rope scaling config"):
-        parse_rope_config({"rope_scaling": {"rope_type": "default", "factor": 40.0}})
-    with expect_error(ValueError, "unrecognized llama3 rope scaling keys"):
-        parse_rope_config(
+    assert type(llama3["original_context_length"]) is int
+
+    for bad_cfg, err_cls, msg in (
+        ({"rope_parameters": "yarn"}, TypeError, "rope_parameters must be a mapping or None"),
+        ({"rope_scaling": "yarn"}, TypeError, "rope_scaling must be a mapping or None"),
+        ({"rope_parameters": {"rope_type": "yarn", "factor": 4.0}}, ValueError, "rope type 'yarn' is not supported"),
+        ({"rope_parameters": {"rope_type": ""}}, ValueError, "rope type '' is not supported"),
+        (
+            {"rope_scaling": {"rope_type": "default", "type": "yarn", "factor": 4.0}},
+            ValueError,
+            "conflicting rope_type",
+        ),
+        ({"rope_scaling": {"rope_type": "default", "factor": 40.0}}, ValueError, "unrecognized rope scaling config"),
+        ({"rope_scaling": {"factor": 4.0}}, ValueError, "unrecognized rope scaling config"),
+        ({"rope_parameters": {"factor": 4.0}}, ValueError, "unrecognized rope scaling config"),
+        (
+            {"rope_parameters": {"full_attention": {"rope_type": "yarn"}}},
+            ValueError,
+            "unrecognized rope scaling config",
+        ),
+        (
+            {
+                "rope_parameters": {"rope_type": "default", "rope_theta": 1_000_000.0},
+                "rope_scaling": {"rope_type": "yarn", "factor": 4.0},
+            },
+            ValueError,
+            "rope type 'yarn' is not supported",
+        ),
+        (
+            {"rope_scaling": {}, "rope_parameters": {"rope_type": "yarn", "rope_theta": 1_000_000.0, "factor": 4.0}},
+            ValueError,
+            "rope type 'yarn' is not supported",
+        ),
+        (
             {
                 "rope_scaling": {
                     "rope_type": "llama3",
@@ -796,14 +844,37 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
                     "original_max_position_embeddings": 8192,
                     "partial_rotary_factor": 0.5,
                 }
-            }
-        )
-    for bad_theta in (0.0, True, float("inf"), 10**400):
+            },
+            ValueError,
+            "unrecognized llama3 rope scaling keys",
+        ),
+        (
+            {
+                "rope_parameters": {
+                    "rope_type": "llama3",
+                    "factor": 8.0,
+                    "original_max_position_embeddings": 8192,
+                    "low_freq_factor": 4.0,
+                    "high_freq_factor": 2.0,
+                }
+            },
+            ValueError,
+            "low_freq_factor < high_freq_factor",
+        ),
+    ):
+        with expect_error(err_cls, msg):
+            parse_rope_config(bad_cfg)
+    for bad_theta in (0.0, -1.0, True, float("inf"), 10**400):
         with expect_error(ValueError, "rope_theta must be a finite positive"):
             parse_rope_config({"rope_theta": bad_theta})
     for bad_llama3 in (
+        {"rope_type": "llama3", "factor": 8.0},
+        {"rope_type": "llama3", "factor": 0.0, "original_max_position_embeddings": 8192},
+        {"rope_type": "llama3", "factor": False, "original_max_position_embeddings": 8192},
         {"rope_type": "llama3", "factor": True, "original_max_position_embeddings": 8192},
+        {"rope_type": "llama3", "factor": float("nan"), "original_max_position_embeddings": 8192},
         {"rope_type": "llama3", "factor": float("inf"), "original_max_position_embeddings": 8192},
+        {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": 0},
         {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": True},
     ):
         with expect_error(ValueError, "requires positive 'factor'"):
@@ -907,6 +978,34 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
         assert v4_bad["rope_theta"] == 50000.0 and v4_bad["rope_scaling"] is None
         assert parse_rope_config(v4_bad) == (50000.0, None)
 
+    # 5. Bool-vs-float equality guard: True != 1.0 in rope_scaling / rope_parameters / rope_theta.
+    bool_llama3_v4 = {
+        "rope_theta": 500000.0,
+        "rope_scaling": {
+            "rope_type": "llama3",
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": True,
+            "original_max_position_embeddings": 8192,
+        },
+    }
+    sync_rope_config(cfg_llama3, bool_llama3_v4)
+    assert type(bool_llama3_v4["rope_scaling"]["low_freq_factor"]) is float
+    assert parse_rope_config(bool_llama3_v4)[1]["low_freq_factor"] == 1.0
+
+    bool_llama3_v5 = {
+        "rope_parameters": {
+            "rope_type": "llama3",
+            "rope_theta": 500000.0,
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": True,
+            "original_max_position_embeddings": 8192,
+        }
+    }
+    sync_rope_config(cfg_llama3, bool_llama3_v5)
+    assert type(bool_llama3_v5["rope_parameters"]["low_freq_factor"]) is float
+
     cfg: dict[str, object] = {"a": 1, "b": True}
     sync_hf_fields(cfg, {"a": 1, "b": 1, "c": False, "d": 2, "e": None}, defaults={"c": False})
     assert cfg == {"a": 1, "b": 1, "d": 2, "e": None} and type(cfg["b"]) is int and "c" not in cfg
@@ -949,6 +1048,3 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
     with expect_error(ValueError, "cannot export this config"):
         hf_format.export_from_checkpoint(ckpt_dir, spec, out_offline)
     assert not out_offline.exists()
-
-    with expect_error(TypeError, "check_export must be callable or None"):
-        HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),), check_export="bad")  # type: ignore[arg-type]

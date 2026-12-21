@@ -253,6 +253,14 @@ def read_hf_config(path: str | os.PathLike) -> dict[str, Any]:
     return data
 
 
+def _same_value(a: object, b: object) -> bool:
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
+def _same_dict(cur: dict[str, Any], expected: dict[str, Any]) -> bool:
+    return cur.keys() == expected.keys() and all(_same_value(cur[k], v) for k, v in expected.items())
+
+
 def sync_hf_fields(
     hf_config: dict[str, Any],
     values: Mapping[str, Any],
@@ -262,7 +270,7 @@ def sync_hf_fields(
     """Update *hf_config* entries in *values* only when they differ from the stored value (or *defaults* when absent)."""
     for key, value in values.items():
         cur = hf_config.get(key, defaults.get(key, _MISSING))
-        if cur is _MISSING or cur != value or (isinstance(cur, bool) != isinstance(value, bool)):
+        if cur is _MISSING or not _same_value(cur, value):
             hf_config[key] = value
 
 
@@ -278,7 +286,10 @@ def parse_rope_config(
     contradictory ``rope_type`` / ``type`` keys, unexpected scaling keys on ``default`` or ``llama3``, unsupported rope
     types, and non-positive / non-finite parameters. Returns ``(rope_theta, llama3_kwargs_or_none)``.
     """
-    get = raw_cfg.get if isinstance(raw_cfg, Mapping) else lambda k, d=None: getattr(raw_cfg, k, d)
+
+    def get(key: str, default: Any = None) -> Any:
+        return raw_cfg.get(key, default) if isinstance(raw_cfg, Mapping) else getattr(raw_cfg, key, default)
+
     raw_rope_scaling = get("rope_scaling", None)
     raw_rope_params = get("rope_parameters", None)
     for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
@@ -301,8 +312,8 @@ def parse_rope_config(
         orig_len = rope_params.get("original_max_position_embeddings")
         if (
             not is_positive_finite(factor)
-            or isinstance(orig_len, bool)
-            or not isinstance(orig_len, int)
+            or isinstance(orig_len, (bool, np.bool_))
+            or not isinstance(orig_len, (int, np.integer))
             or orig_len <= 0
         ):
             raise ValueError(
@@ -320,7 +331,7 @@ def parse_rope_config(
             )
         llama3 = {
             "scaling_factor": float(factor),
-            "original_context_length": orig_len,
+            "original_context_length": int(orig_len),
             "high_freq_factor": float(high_freq),
             "low_freq_factor": float(low_freq),
         }
@@ -352,35 +363,34 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
     """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
     ``transformers`` v4 and v5 schemas."""
     rs = getattr(config, "rope_scaling", None)
-    has_llama3 = has_rope_scaling(rs)
-    llama3 = _llama3_fields(rs) if has_llama3 else None
-    is_unscaled = not has_llama3 and rs is not None
+    llama3 = _llama3_fields(rs) if has_rope_scaling(rs) else None
+    is_unscaled = llama3 is None and rs is not None
     has_rope_params = isinstance(hf_config.get("rope_parameters"), dict)
     if has_rope_params:
         cur = hf_config["rope_parameters"]
         if llama3 is not None:
             expected = {"rope_type": "llama3", "rope_theta": config.rope_theta, **llama3}
-            if cur != expected:
+            if not _same_dict(cur, expected):
                 hf_config["rope_parameters"] = expected
         elif is_unscaled:
             expected = {"rope_type": "default", "rope_theta": config.rope_theta}
-            if cur != expected:
+            if not _same_dict(cur, expected):
                 hf_config["rope_parameters"] = expected
-        elif cur.get("rope_theta") != config.rope_theta:
+        elif not _same_value(cur.get("rope_theta"), config.rope_theta):
             hf_config["rope_parameters"] = {**cur, "rope_theta": config.rope_theta}
-        if "rope_theta" in hf_config and hf_config["rope_theta"] != config.rope_theta:
+        if "rope_theta" in hf_config and not _same_value(hf_config["rope_theta"], config.rope_theta):
             hf_config["rope_theta"] = config.rope_theta
         if not isinstance(hf_config.get("rope_scaling"), dict):
             return
-    elif hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+    elif not _same_value(hf_config.get("rope_theta", 10000.0), config.rope_theta):
         hf_config["rope_theta"] = config.rope_theta
 
     cur_scaling = hf_config.get("rope_scaling")
-    if not has_llama3 and not is_unscaled:
+    if rs is None:
         if isinstance(cur_scaling, dict):
-            if "rope_theta" in cur_scaling and cur_scaling["rope_theta"] != config.rope_theta:
+            if "rope_theta" in cur_scaling and not _same_value(cur_scaling["rope_theta"], config.rope_theta):
                 hf_config["rope_scaling"] = {**cur_scaling, "rope_theta": config.rope_theta}
-            if has_rope_params and hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+            if has_rope_params and not _same_value(hf_config.get("rope_theta", 10000.0), config.rope_theta):
                 hf_config["rope_theta"] = config.rope_theta
         return
     if llama3 is not None:
@@ -391,11 +401,11 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
             and cur_scaling.get("rope_type", "llama3") == "llama3"
             and cur_scaling.get("type", "llama3") == "llama3"
             and ("rope_type" in cur_scaling or "type" in cur_scaling)
-            and all(cur_scaling.get(k) == v for k, v in llama3.items())
+            and all(_same_value(cur_scaling.get(k), v) for k, v in llama3.items())
         )
         if not cur_is_matching:
             hf_config["rope_scaling"] = expected_scaling
-        if has_rope_params and hf_config.get("rope_theta", 10000.0) != config.rope_theta:
+        if has_rope_params and not _same_value(hf_config.get("rope_theta", 10000.0), config.rope_theta):
             hf_config["rope_theta"] = config.rope_theta
     elif isinstance(cur_scaling, dict):
         # Clear any dict rope_scaling when unscaled unless it is a clean default dict with no rope_parameters
@@ -406,7 +416,7 @@ def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
             or ("rope_type" not in cur_scaling and "type" not in cur_scaling)
             or not set(cur_scaling).issubset({"rope_type", "type", "rope_theta"})
             or has_rope_params
-            or ("rope_theta" in cur_scaling and cur_scaling["rope_theta"] != config.rope_theta)
+            or ("rope_theta" in cur_scaling and not _same_value(cur_scaling["rope_theta"], config.rope_theta))
         ):
             hf_config["rope_scaling"] = None
 
@@ -605,7 +615,6 @@ def embedding_rules(
     tied: bool,
     hf_embed: str = "model.embed_tokens.weight",
     hf_head: str = "lm_head.weight",
-    head_first: bool = False,
 ) -> list[WeightRule]:
     """Build the 1 tied or 2 untied token-embedding / LM-head rules for a causal LM under *root*."""
     if not isinstance(root, str):
@@ -623,11 +632,10 @@ def embedding_rules(
             else head_name
         )
         return [WeightRule.one_to_one(survivor, hf_embed, shape)]
-    pair = [
+    return [
         WeightRule.one_to_one(embed_name, hf_embed, shape),
         WeightRule.one_to_one(head_name, hf_head, shape),
     ]
-    return [pair[1], pair[0]] if head_first else pair
 
 
 def check_parameter_coverage(

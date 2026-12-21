@@ -12,7 +12,7 @@ from functools import partial
 
 import ml_dtypes
 
-from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
+from .hf_format import _build_hf_spec, load_from_safetensors
 
 warnings.warn(
     "ttml.models.qwen3.safetensors_loader is deprecated; import from ttml.models.qwen3.hf_format "
@@ -42,5 +42,4 @@ def export_hf_model(model, config, out_dir, hf_source_dir=None, *, dtype=ml_dtyp
 __all__ = [
     "export_hf_model",
     "load_from_safetensors",
-    "patch_hf_config",
 ]
