@@ -6,7 +6,12 @@ from dataclasses import dataclass
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import WhereGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuSpec,
+    Where,
+    get_golden,
+)
 from helpers.llk_params import (
     ApproximationMode,
     DataCopyType,
@@ -28,6 +33,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -181,6 +190,31 @@ def _build_condition_for_test_case(
     return base.to(torch_format)
 
 
+def _golden(
+    format_variant: QuasarSfpuVariant,
+    vector_mode: VectorMode,
+    out_tile: int,
+    operands,
+    twos_complement: bool,
+) -> torch.Tensor:
+    """Where on each result tile in the Dest format the SFPU loads."""
+    dest_format = format_variant.sfpu_src
+    return get_golden(
+        SfpuSpec(
+            Where(vector_mode, out_tile),
+            unpack_to_dest=format_variant.unpack_to_dest,
+        ),
+        QUASAR,
+    ).run(
+        list(operands),
+        format_variant.formats.input_format,
+        format_variant.formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        twos_complement=twos_complement,
+    )
+
+
 def _run_where_quasar(
     format_variant,
     vector_mode,
@@ -201,7 +235,7 @@ def _run_where_quasar(
     (condition, true_val, false_val; same torch dtype as the variant's input format) back to back in `buffer_A`,
     run the SFPU `where` kernel over the faces selected by `vector_mode` (result written to Dest tile `out_tile` of
     its section, 0 = in place over the condition tile), and compare the processed faces of every result tile with
-    `WhereGolden`. With a separate out tile the unprocessed faces of every result tile must read 0.
+    the heavyweight SFPU golden. With a separate out tile the unprocessed faces of every result tile must read 0.
 
     `twos_complement` stages Int32 words as raw two's complement (what Dest holds in production) instead of the
     default sign-magnitude. `bit_exact` compares with `torch.equal` instead of the format tolerance check.
@@ -222,10 +256,16 @@ def _run_where_quasar(
 
     torch_format_out = format_dict[formats.output_format]
     if not is_perf:
-        generate_golden = get_golden_generator(WhereGolden)
-        golden_tensor = generate_golden(condition, true_val, false_val)
-        golden_dtype = golden_tensor.dtype
-        golden_tensor = golden_tensor.to(torch_format_out)
+        skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
+    golden_tensor = None
+    if not is_perf and should_compute_direct_golden():
+        golden_tensor = _golden(
+            format_variant,
+            vector_mode,
+            out_tile,
+            (condition, true_val, false_val),
+            twos_complement,
+        )
 
     unpack_to_dest = format_variant.unpack_to_dest
     src_B_dummy = torch.zeros_like(condition)
@@ -291,11 +331,10 @@ def _run_where_quasar(
     res_from_L1 = res_from_L1[: len(res_from_L1) * tile_cnt_res // (tile_cnt_res + 1)]
 
     if bit_exact:
-        # Checked after run(): under --compile-producer the golden is a dummy and run() ends the test after the build.
-        # A bit-exact compare needs a golden already in the output dtype; the cast above could hide a lossy golden.
+        # A bit-exact compare needs a golden already in the output dtype.
         assert (
-            golden_dtype == torch_format_out
-        ), f"Golden dtype {golden_dtype} is not {torch_format_out}"
+            golden_tensor.dtype == torch_format_out
+        ), f"Golden dtype {golden_tensor.dtype} is not {torch_format_out}"
 
     assert len(res_from_L1) == len(
         golden_tensor

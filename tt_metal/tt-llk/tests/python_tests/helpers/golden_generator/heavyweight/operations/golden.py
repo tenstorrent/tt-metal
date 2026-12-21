@@ -746,6 +746,7 @@ class Golden:
         pack: Optional[PackEffects] = None,
         l1_acc_onto: Optional[torch.Tensor] = None,
         sfpu_model: SfpuModel = SfpuModel.Granular,
+        twos_complement: bool = False,
     ) -> torch.Tensor:
         """Run the operation on stimuli and return the result values.
 
@@ -757,7 +758,10 @@ class Golden:
         an earlier run's result, which ``PackEffects(l1_acc=Yes)`` adds onto.
         `sfpu_model` is how an SFPU op runs. ``SfpuModel.Simplified`` skips the
         instruction model and computes the op's result straight on Dest, for
-        an op too slow to run instruction by instruction.
+        an op too slow to run instruction by instruction. `twos_complement`
+        lays integers out in L1 as two's complement words, as
+        ``StimuliConfig(twos_complement=True)`` stages them, rather than as
+        sign-magnitude, which has no -2**31.
         """
         if isinstance(stimuli, torch.Tensor) or is_l1_image(stimuli):
             stimuli = [stimuli]
@@ -766,6 +770,7 @@ class Golden:
             num_faces=num_faces,
             face_r_dim=face_r_dim,
             num_faces_r_dim=num_faces_r_dim,
+            twos_complement=twos_complement,
         )
         formats = self._expand_formats(in_formats, len(stimuli))
         in_geometry = self.operand_geometry(geometry)
