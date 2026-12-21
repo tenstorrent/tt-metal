@@ -271,8 +271,8 @@ def wait_for_simulated_hang(
             within = f"within {SIMULATOR_HANG_DEADLINE_SECONDS}s"
             if not launched:
                 reason = (
-                    f"did not print {SIMULATOR_LAUNCH_MARKER!r} {within}. A hang app built before that line was added "
-                    "needs a rebuild"
+                    f"did not print {SIMULATOR_LAUNCH_MARKER!r} {within}: the simulator may not have started (see the "
+                    "app's output below), or the hang app was built before that line was added and needs a rebuild"
                 )
             elif context is None:
                 reason = f"could not be attached to {within}"
@@ -290,8 +290,9 @@ def wait_for_simulated_hang(
 
 @pytest.fixture(scope="class")
 def cause_hang_with_app(request):
-    # Reset the device state after the hang if set in environment
-    if os.environ.get("TT_METAL_RESET_DEVICE_AFTER_HANG", "0") == "1":
+    on_simulator = bool(os.environ.get("TT_METAL_SIMULATOR"))
+    # Reset the device state after the hang if set in environment. A simulator run hangs no card.
+    if not on_simulator and os.environ.get("TT_METAL_RESET_DEVICE_AFTER_HANG", "0") == "1":
         subprocess.run(["tt-smi", "-r"], check=True)
 
     global metal_home
@@ -300,7 +301,6 @@ def cause_hang_with_app(request):
     os.environ.pop("TT_METAL_LOGS_PATH", None)
     min_devices = app_configuration.get("min_devices", 1)
 
-    on_simulator = bool(os.environ.get("TT_METAL_SIMULATOR"))
     if on_simulator and app_configuration.get("auto_timeout", False):
         pytest.skip("Automatic hang detection cannot be exercised on a simulator")
 
@@ -325,7 +325,10 @@ def cause_hang_with_app(request):
         try:
             context = init_ttexalens()
         except Exception as error:
-            raise RuntimeError(f"Could not attach to a running {app}; start it and wait for its launch line") from error
+            raise RuntimeError(
+                f"Could not attach to a running {app}; start it with its configuration's env and "
+                "TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1, and wait for its launch line"
+            ) from error
         request.cls.exalens_context = wait_for_simulated_hang(app, expected_results, context=context)
         request.cls.app_configuration = app_configuration
         request.cls.expected_results = expected_results
@@ -353,6 +356,9 @@ def cause_hang_with_app(request):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         env={**env, **app_configuration.get("env", {})},
+        # On a simulator the app needs exactly one SIGINT, the one the finally below sends, to tear down and release the
+        # simulator: a second one kills it before it does. In a session of its own, a Ctrl-C reaches only pytest.
+        start_new_session=on_simulator,
     )
 
     output = AppOutput(proc, SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.")
