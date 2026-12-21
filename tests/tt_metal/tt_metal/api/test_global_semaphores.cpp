@@ -15,6 +15,7 @@
 #include "mesh_dispatch_fixture.hpp"
 #include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/execution/mesh_command_queue.hpp>
+#include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "llrt.hpp"
 #include "impl/context/metal_context.hpp"
@@ -175,6 +176,49 @@ TEST_F(MeshDispatchFixture, GlobalSemaphoresRejectOutOfRangeCqId) {
 
         EXPECT_ANY_THROW(tt::tt_metal::experimental::CreateGlobalSemaphore(
             *mesh_device, cores, /*initial_value=*/3, BufferType::L1, global_semaphore.address(), out_of_range_cq_id));
+    }
+}
+
+TEST_F(MeshDispatchFixture, IdleEthernetGlobalSemaphores) {
+    if (!this->IsSlowDispatch()) {
+        GTEST_SKIP() << "Idle Ethernet global semaphores need slow dispatch";
+    }
+    const auto& hal = MetalContext::instance().hal();
+    const uint32_t unreserved_base = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
+    const uint32_t unreserved_end =
+        unreserved_base + hal.get_dev_size(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
+    bool ran = false;
+    for (const auto& mesh_device : devices_) {
+        const auto eth_cores =
+            experimental::Device::get_available_idle_ethernet_cores(*mesh_device, distributed::MeshCoordinate(0, 0));
+        if (eth_cores.empty()) {
+            continue;
+        }
+        ran = true;
+        const auto device_id = mesh_device->get_device_ids()[0];
+        const CoreCoord eth_core = mesh_device->ethernet_core_from_logical_core(eth_cores.front());
+        const CoreRangeSet cores(CoreRange(eth_cores.front()));
+        const distributed::MeshCoordinateRange devices(mesh_device->shape());
+        auto read_value = [&](const GlobalSemaphore& semaphore) {
+            return MetalContext::instance()
+                .get_cluster()
+                .read_core(device_id, eth_core, semaphore.address(), sizeof(uint32_t))[0];
+        };
+        auto first = experimental::CreateIdleEthernetGlobalSemaphore(*mesh_device, devices, cores, 3);
+        auto second = experimental::CreateIdleEthernetGlobalSemaphore(*mesh_device, devices, cores, 5);
+        for (const auto* semaphore : {&first, &second}) {
+            EXPECT_GE(semaphore->address(), unreserved_base);
+            EXPECT_LT(semaphore->address(), unreserved_end);
+        }
+        EXPECT_NE(first.address(), second.address());
+        EXPECT_EQ(read_value(first), 3u);
+        EXPECT_EQ(read_value(second), 5u);
+        first.reset_semaphore_value(8);
+        EXPECT_EQ(read_value(first), 8u);
+        EXPECT_EQ(read_value(second), 5u);
+    }
+    if (!ran) {
+        GTEST_SKIP() << "No available idle Ethernet core";
     }
 }
 
