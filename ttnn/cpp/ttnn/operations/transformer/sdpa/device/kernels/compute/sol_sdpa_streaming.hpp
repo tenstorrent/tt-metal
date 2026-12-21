@@ -472,7 +472,8 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     const uint8_t* run_cols,
     const uint8_t* run_ws,
     const uint8_t* n_runs,
-    const uint32_t initialized_mask) {
+    const uint32_t initialized_mask,
+    const bool apply_col_bias) {
     constexpr uint32_t kDst = compute_kernel_lib::DEST_AUTO_LIMIT;
     constexpr uint32_t max_cols_per_acq = kDst / Sq_chunk_t;
     constexpr uint32_t pv_w = sol_find_pv_w(DHt, max_cols_per_acq);
@@ -1033,7 +1034,7 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
         cb_sum_in,
         cb_prev_out,
         kStatsCap,
-        kKvSlotTiles>(slots, n_slots, W, off, run_cols, run_ws, n_runs, initialized_mask);
+        kKvSlotTiles>(slots, n_slots, W, off, run_cols, run_ws, n_runs, initialized_mask, /*apply_col_bias=*/false);
 
     CircularBuffer(cb_qkt_im).pop_front(kQkCap);
 }
@@ -1208,7 +1209,8 @@ void sol_process_pooled_chunk(
             cb_sum_in,
             cb_prev_out,
             kStatsCap,
-            kKvSlotTiles>(ap_slots, n_ap, ap_W, ap_off, ap_run_cols, ap_run_ws, ap_n_runs, initialized);
+            kKvSlotTiles>(
+            ap_slots, n_ap, ap_W, ap_off, ap_run_cols, ap_run_ws, ap_n_runs, initialized, /*apply_col_bias=*/true);
         initialized |= has_approx_mask;
     } else {
         // Drain unused VC when all blocks are exact (or all slots are padding).
