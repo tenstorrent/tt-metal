@@ -757,6 +757,10 @@ struct McastRowSet {
             hi |= 1u << (row - 32);
         }
     }
+    constexpr void merge(McastRowSet other) {
+        lo |= other.lo;
+        hi |= other.hi;
+    }
     constexpr void clear(std::uint32_t row) {
         if (row < 32) {
             lo &= ~(1u << row);
@@ -764,6 +768,7 @@ struct McastRowSet {
             hi &= ~(1u << (row - 32));
         }
     }
+    constexpr McastRowSet minus(McastRowSet other) const { return McastRowSet{lo & ~other.lo, hi & ~other.hi}; }
     // Rows 0 .. n - 1 (n <= 64). Each word gets its own 32-bit mask: a 64-bit shift by a variable is a long sequence
     // on RV32.
     static constexpr McastRowSet rows_before(std::uint32_t n) {
@@ -771,13 +776,15 @@ struct McastRowSet {
         const std::uint32_t hi_mask = n <= 32 ? 0u : (n >= 64 ? ~0u : (1u << (n - 32)) - 1u);
         return McastRowSet{lo_mask, hi_mask};
     }
-    // Rows first .. end - 1 (first <= end <= 64).
-    static constexpr McastRowSet rows_between(std::uint32_t first, std::uint32_t end) {
-        const McastRowSet below_end = rows_before(end), below_first = rows_before(first);
-        return McastRowSet{below_end.lo & ~below_first.lo, below_end.hi & ~below_first.hi};
-    }
-    friend constexpr McastRowSet operator|(McastRowSet a, McastRowSet b) {
-        return McastRowSet{a.lo | b.lo, a.hi | b.hi};
+    // `count` rows from `first` on (first < axis_len, count < axis_len), continuing at row 0 after row axis_len - 1.
+    static constexpr McastRowSet wrapping_range(std::uint32_t axis_len, std::uint32_t first, std::uint32_t count) {
+        const std::uint32_t end = first + count;
+        if (end <= axis_len) {
+            return rows_before(end).minus(rows_before(first));  // first .. end - 1
+        }
+        McastRowSet rows = rows_before(end - axis_len);               // 0 .. the last row after the wrap
+        rows.merge(rows_before(axis_len).minus(rows_before(first)));  // first .. axis_len - 1
+        return rows;
     }
 };
 
@@ -810,11 +817,9 @@ inline constexpr McastRowSet mcast_rows_reached(
     }
     // The walks meet: every row. Otherwise they cover one arc, root - dec_hops .. root + inc_hops.
     McastRowSet rows = McastRowSet::rows_before(axis_len);
-    if (dec_hops + inc_hops + 1 < axis_len) {  // continuing at row 0 after row axis_len - 1
+    if (dec_hops + inc_hops + 1 < axis_len) {
         const std::uint32_t first = root >= dec_hops ? root - dec_hops : root + axis_len - dec_hops;
-        const std::uint32_t end = first + dec_hops + inc_hops + 1;
-        rows = end <= axis_len ? McastRowSet::rows_between(first, end)
-                               : McastRowSet::rows_before(end - axis_len) | McastRowSet::rows_between(first, axis_len);
+        rows = McastRowSet::wrapping_range(axis_len, first, dec_hops + inc_hops + 1);
     }
     rows.clear(root);  // neither walk comes back to it
     return rows;
