@@ -29,7 +29,7 @@ from ...utils import cache
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
 from ...utils.tracing import StateTensor, Tracer
-from ..pipeline_api import PipelineAPIMixin, build_device_params, build_pipeline_config
+from ..pipeline_api import PipelineAPIMixin, fabric_params
 from .prompt_encoder import PromptEncoder
 
 if TYPE_CHECKING:
@@ -202,17 +202,19 @@ class Flux2Pipeline(PipelineAPIMixin):
 
     @classmethod
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        """The shape's settings for `_parallel_layout`, with `overrides` on top."""
-        return build_pipeline_config(
-            mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline=cls, consumer=_parallel_layout
-        )
+        presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        if tuple(mesh_shape) not in presets:
+            raise ValueError(f"{cls.__name__} has no preset for a {tuple(mesh_shape)} mesh")
+        return {**presets[tuple(mesh_shape)], **overrides}
 
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None) -> dict:
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_shape)
-        params = {"l1_small_size": 65536}  # the VAE's conv2d needs L1_SMALL buffers
-        return build_device_params(mesh_shape, pipeline_config, params, overrides)
+        return {
+            "l1_small_size": 65536,  # the VAE's conv2d needs L1_SMALL buffers
+            **fabric_params(mesh_shape, pipeline_config["topology"]),
+        }
 
     def __init__(
         self,
