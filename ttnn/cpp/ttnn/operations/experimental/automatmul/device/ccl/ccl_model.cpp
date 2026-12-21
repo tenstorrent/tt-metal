@@ -1474,12 +1474,14 @@ RsdPrice price_rsd(
             cands.push_back({Cand{std::nullopt, noc, t_pkt.value_or(T_PKT_US)}});
             continue;
         }
-        const auto tab = choose_workers(*ring, geo, {c.cfg.grid_x, c.cfg.grid_y}, L, LoopCosts{}, {{"row", 0}}).table;
+        // HANG2 (DESIGN.md 2.108): the free row with NoC0 senders is no longer excluded. Its X9-4 stall was the response-VC
+        // lock of the pre-KRN kernels (acked DRAM writes next to long read replies; Galaxy 299554 reproduced it only with
+        // CCL_ACKED + CCL_RD1), which posted writes + fence and NoC1 reads <= 1 KiB remove; it is priced like the others
+        const auto tab = choose_workers(*ring, geo, {c.cfg.grid_x, c.cfg.grid_y}, L, LoopCosts{}).table;
         const auto fp = debug::get("XRD_PLACE"), fn = debug::get("XRD_NOC");
         std::vector<Cand> ok;
         for (const auto& e : tab) {
-            if ((!fp || e.place == *fp) && (!fn || e.noc == std::stoi(*fn)) &&
-                (fp || fn || !(e.place == "row" && e.noc == 0))) {
+            if ((!fp || e.place == *fp) && (!fn || e.noc == std::stoi(*fn))) {
                 ok.push_back(Cand{e.place, e.noc, e.t_pair});
             }
         }

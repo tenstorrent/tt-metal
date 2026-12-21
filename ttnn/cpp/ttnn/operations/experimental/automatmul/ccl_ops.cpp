@@ -457,7 +457,23 @@ Launch convert(MeshDevice* mesh, ccl::CclLaunch ln, const std::vector<uint32_t>&
     // KRN (DESIGN.md 2.41): the DRAM doors, the response-VC lock and the posted writes' fence on every die's program
     // before launch, as native_create does for the matmul programs (always on; once per call signature, never on a
     // cached launch). fabric: the routers' acked NoC1 DRAM writes count, so every NoC1 DRAM read must be <= 1 KiB
+    // HANG2 (DESIGN.md 2.108): debug hook DRAMCHK=0 skips the DRAM check, only to reproduce a known hang (X9-4 / PF-7
+    // A / B under the hang rules: watchdog, kill, reset); never set otherwise
+    const bool dramchk = prim::debug::get_or("DRAMCHK", "1") != "0";
+    // HANG2 (X9-4 A / B only): CCL_RD1=b reads NoC1 DRAM in b-byte commands in every kernel of the call (amm_rd1.h
+    // AMM_RD1_MAX; 65536: unsplit, as before the KRN fix); refused below unless DRAMCHK=0
+    if (const auto h = prim::debug::get("CCL_RD1")) {
+        for (auto& pd : ln.dies) {
+            for (auto& k : pd.kernels) {
+                k.defines.emplace_back("AMM_RD1_MAX", *h + "u");
+            }
+        }
+    }
     for (const auto& pd : ln.dies) {
+        if (!dramchk) {
+            ccl::check_no_vc_map(pd);
+            continue;
+        }
         prim::guard::dram::check_program_all_tables(pd, "collective program", /*fabric=*/true);  // FAB: both door tables
         ccl::check_no_vc_map(pd);  // no R2D6 in1 VC map in a collective (Mm2dExtra::collective)
     }

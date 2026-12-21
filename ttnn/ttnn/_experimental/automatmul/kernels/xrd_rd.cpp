@@ -51,6 +51,13 @@ void kernel_main() {
         pb[b] = get_noc_addr_from_bank_id<true>(b, p_addr, noc_index);
         rb[b] = get_noc_addr_from_bank_id<true>(b, r_addr, noc_index);
     }
+#ifdef XRD_RD_VC
+    // HANG2 (DESIGN.md 2.108, X9-4 A / B only): every read of this kernel on static request VC XRD_RD_VC (dedicated NoC:
+    // a plain read keeps the command buffer's NOC_CTRL), restored to the firmware's VC 1 at the end (as wstream.cpp)
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
+                          NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC |
+                              NOC_CMD_STATIC_VC(XRD_RD_VC));
+#endif
     const uint32_t pbase = get_write_ptr(CB_P);  // fresh program: the CBs' bases
     const uint32_t rbase = get_write_ptr(CB_R);
     constexpr uint32_t GB = B * PKT;          // bytes of a group in a CB
@@ -172,4 +179,8 @@ void kernel_main() {
         *arr = 0;
     }
     *wr = 0;
+#ifdef XRD_RD_VC
+    NOC_CMD_BUF_WRITE_REG(noc_index, read_cmd_buf, NOC_CTRL,
+                          NOC_CMD_CPY | NOC_CMD_RD | NOC_CMD_RESP_MARKED | NOC_CMD_VC_STATIC | NOC_CMD_STATIC_VC(1));
+#endif
 }

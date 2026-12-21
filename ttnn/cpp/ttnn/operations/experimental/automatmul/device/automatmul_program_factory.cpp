@@ -24,6 +24,7 @@
 #include <tt-metalium/tensor_accessor_args.hpp>
 #endif
 
+#include "amm_debug.hpp"
 #include "amm_guard.hpp"
 #include "amm_dram_audit.hpp"
 #include "amm_hw.hpp"
@@ -314,7 +315,9 @@ NativeCachedProgram native_create(
     // built once per call signature, so the check never runs on a cached call
     // FAB (DESIGN.md 2.41 item 4): the real fabric bit (under it the routers' acked NoC1 DRAM writes count: every NoC1
     // DRAM read must be <= 1 KiB), the door rules under both door tables (the die's is one of them)
-    guard::dram::check_program_all_tables(pd, "program", L.fabric);
+    if (debug::get_or("DRAMCHK", "1") != "0") {  // HANG2 (DESIGN.md 2.108): hook DRAMCHK=0, hang A / B only
+        guard::dram::check_program_all_tables(pd, "program", L.fabric);
+    }
     if (L.weight->ox || L.weight->oy) {  // NAT-4: built on a sub-device view (local cores): to the die's cores
         to_sub_device(pd, io_slots, L.weight->ox, L.weight->oy);
     }
