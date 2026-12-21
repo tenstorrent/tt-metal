@@ -18115,6 +18115,10 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     (g_t16_m256_k2048_n16384_bf16 p5i8 249.11 against p5i4 249.14), geomean 0.879. Cell A: new p5i4 median 310.6 us,
     tt's best 349.8 (0.888), the head's p5i2 367.7 (0.845), BANDS 391.9 (0.793). Cell B: new p5i4 35.92, BANDS 42.00
     (0.855), the head's p5i1 44.98 (0.799).
+  - **Exabox fw 19.17 (REL4Q's firmware), the two cells, the same protocol (301804, qb2-120-p01t07; x18/lockx.txt).** Cell
+    A: new p5i4 median 299.9 us (4 unlocked runs + 2 in band 3/10), tt's best 323.6 unlocked (0.926), BANDS 365.1 (0.821);
+    the head's p5i2 ran locked in band 1/3 (333.6 us) in all 6 runs, so new / head shares no band (all medians 0.899).
+    Cell B: new 35.26, BANDS 42.96 (0.821), the head's p5i1 44.35 (0.795); all unlocked.
   - **Galaxy ABBA 300739 (b984041ef41, 32 moves) and the exabox fw 19.17 two-cell run 300831: pending (scratchpad/tiny18/HANDOFF.md).**
   - **Gates (head 1128c01761e vs b984041ef41; scratchpad/tiny18/gates_t18d.log, audits_t18d.log).** 332 / 498: 0 moves,
     determinism 0 / 0, planning <= 0.074 s warm / 0.0725 s cold single-thread (head 0.0708; machine load ~20), the moved
