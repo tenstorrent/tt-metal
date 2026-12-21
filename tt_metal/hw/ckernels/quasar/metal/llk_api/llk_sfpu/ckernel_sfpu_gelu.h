@@ -459,7 +459,8 @@ inline void calculate_gelu_tanh() {
     }
 }
 
-// The BF16 DEST kernel (ckernel_sfpu_gelu_tanh_bf16.h) reads none of the state _init_tanh_fp32_accurate_ writes.
+// The two destinations read disjoint state: the BF16 kernel (ckernel_sfpu_gelu_tanh_bf16.h) reads none of
+// what _init_tanh_fp32_accurate_ writes, so each arm programs all of the constant registers it needs.
 template <bool is_fp32_dest_acc_en = true>
 inline void gelu_tanh_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
@@ -467,6 +468,12 @@ inline void gelu_tanh_init() {
         // initialise constants for _sfpu_tanh_fp32_accurate_ (Quasar's tanh_init loads the polynomial
         // coefficients instead)
         _init_tanh_fp32_accurate_();
+    } else {
+        // Four of the BF16 kernel's 32-bit coefficients, each two SFPLOADIs per row as a literal.
+        sfpi::vConstFloatPrgm0 = GELU_TANH_BF16_G1;
+        sfpi::vConstFloatPrgm1 = GELU_TANH_BF16_G0;
+        sfpi::vConstFloatPrgm2 = GELU_TANH_BF16_W3;
+        sfpi::vConstFloatPrgm3 = GELU_TANH_BF16_W2;
     }
 }
 
@@ -601,11 +608,13 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     // is odd and can be written as x * h(x²). Degree-8 in u=x² (~12 ops vs ~32).
     v_elseif(x >= -3.0f) {
         sfpi::vFloat u = is_fp32_dest_acc_en ? x2 : x * x;
+        // The first three coefficients come from the constant registers gelu_derivative_polynomial_init
+        // programs; the rest are literals, as there is no register left to hold them.
         sfpi::vFloat h = PolynomialEvaluator::eval(
             u,
-            GELU_DERIV_H0,
-            GELU_DERIV_H1,
-            GELU_DERIV_H2,
+            sfpi::vConstFloatPrgm1,
+            sfpi::vConstFloatPrgm2,
+            sfpi::vConstFloatPrgm3,
             GELU_DERIV_H3,
             GELU_DERIV_H4,
             GELU_DERIV_H5,
@@ -672,6 +681,12 @@ inline void gelu_derivative_polynomial_init() {
         // Newton step count (2 for FP32, 1 for BF16).
         _init_reciprocal_<false>();
     }
+    // The three lowest h coefficients, which the core region reads on every row. Each costs two
+    // SFPLOADIs as a literal, where a constant register costs nothing; Prgm0 is the only one the
+    // body otherwise uses, and that only on the reciprocal path.
+    sfpi::vConstFloatPrgm1 = GELU_DERIV_H0;
+    sfpi::vConstFloatPrgm2 = GELU_DERIV_H1;
+    sfpi::vConstFloatPrgm3 = GELU_DERIV_H2;
 }
 
 }  // namespace ckernel::sfpu
