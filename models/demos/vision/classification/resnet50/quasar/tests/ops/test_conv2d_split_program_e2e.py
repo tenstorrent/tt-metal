@@ -3,23 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-End-to-end two-program split conv, with a PCC correctness gate.
+End-to-end fused conv on the L1 path (pre-sharded L1 input, so no DRAM slicing), with a PCC gate against a
+torch golden. Stem-like K=16-tile shape shrunk to fit L1; act_block_h_override forces >=2 height blocks so the
+multi-block tilize is exercised. The gap tests below pin shapes that failed on the earlier two-program split.
 
-The conv is split into two Metal programs, orchestrated host-side in conv2d.cpp under
-TT_METAL_QSR_CONV_SPLIT_PROGRAM:
-  - Program A: reader im2col gather + tilize -> tilized activation tensor [M, K].
-  - Program B: quasar matmul::linear(act_tilized, weights) -> conv output [M, N] (same GEMM the 1x1 path uses).
-
-This runs the FULL split conv on the L1 path (pre-sharded L1 input, so no DRAM slicing / unported slice_write)
-and checks the ACTUAL conv output against a torch golden. Stem-like K=16-tile shape shrunk to fit L1;
-act_block_h_override forces >=2 height blocks so the multi-block tilize is exercised.
-
-Run (emulator / WH, slow dispatch + forced JIT; the split env is set inside the test):
+Run (emulator / WH, slow dispatch + forced JIT):
   TT_METAL_SLOW_DISPATCH_MODE=1 TT_METAL_FORCE_JIT_COMPILE=1 \
   pytest -s models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_split_program_e2e.py
 """
-
-import os
 
 import pytest
 import torch
@@ -42,7 +33,6 @@ def _run(
     stride=(1, 1),
     padding=(0, 0),
     act_block_h_override=128,  # None -> let the factory pick (force_conv_no_spill caps it)
-    use_split=True,  # False -> plain (non-split) conv path, as the model uses for 1x1 / mm_conv
 ):
     device = mesh_device
     torch.manual_seed(0)
@@ -85,7 +75,6 @@ def _run(
     conv_config = ttnn.Conv2dConfig(
         weights_dtype=ttnn.bfloat16,
         shard_layout=ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
-        full_inner_dim=use_split,  # single K-block -> split eligibility; False = plain path (1x1 / mm_conv)
         # act_block_h_override forces >=2 height blocks (exercises the multi-block tilize that faulted); None lets
         # the factory choose (force_conv_no_spill caps it to fit the DFB ring anyway).
         act_block_h_override=(act_block_h_override if act_block_h_override is not None else 0),
@@ -96,40 +85,27 @@ def _run(
         device.arch(), math_fidelity=ttnn.MathFidelity.LoFi, packer_l1_acc=True
     )
 
-    # Two-program split: Program A tilize + Program B matmul.
-    saved = {k: os.environ.get(k) for k in ("TT_METAL_QSR_CONV_SPLIT_PROGRAM",)}
-    if use_split:
-        os.environ["TT_METAL_QSR_CONV_SPLIT_PROGRAM"] = "1"
-    else:
-        os.environ.pop("TT_METAL_QSR_CONV_SPLIT_PROGRAM", None)  # plain conv path (model's 1x1 / mm_conv route)
-    try:
-        out, [oh, ow], _wb = ttnn.experimental.quasar.conv2d(
-            input_tensor=tt_input,
-            weight_tensor=tt_weight,
-            bias_tensor=tt_bias,
-            in_channels=in_channels,
-            out_channels=out_channels,
-            batch_size=batch_size,
-            input_height=input_height,
-            input_width=input_width,
-            kernel_size=kernel_size,
-            stride=stride,
-            padding=padding,
-            dilation=(1, 1),
-            groups=1,
-            device=device,
-            conv_config=conv_config,
-            compute_config=compute_config,
-            return_output_dim=True,
-            return_weights_and_bias=True,
-            dtype=ttnn.bfloat16,
-        )
-    finally:
-        for k, v in saved.items():
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+    out, [oh, ow], _wb = ttnn.experimental.quasar.conv2d(
+        input_tensor=tt_input,
+        weight_tensor=tt_weight,
+        bias_tensor=tt_bias,
+        in_channels=in_channels,
+        out_channels=out_channels,
+        batch_size=batch_size,
+        input_height=input_height,
+        input_width=input_width,
+        kernel_size=kernel_size,
+        stride=stride,
+        padding=padding,
+        dilation=(1, 1),
+        groups=1,
+        device=device,
+        conv_config=conv_config,
+        compute_config=compute_config,
+        return_output_dim=True,
+        return_weights_and_bias=True,
+        dtype=ttnn.bfloat16,
+    )
 
     tt_out = ttnn.to_torch(ttnn.from_device(out))
     tt_out = tt_out.reshape(batch_size, oh, ow, tt_out.shape[-1])[:, :, :, :out_channels]
@@ -148,7 +124,7 @@ def test_quasar_conv2d_split_program_e2e_pure(mesh_device):
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_quasar_conv2d_split_program_e2e_bias_relu(mesh_device):
-    # Bonus: bias + RELU folded into Program B's matmul.
+    # Bonus: bias + RELU fused into the conv.
     _run(mesh_device, with_bias_relu=True)
 
 
@@ -298,8 +274,8 @@ def test_quasar_stem_conv1_sliced(mesh_device):
     )
 
 
-# 1x1 convs (bottleneck reduce / expand / downsample) take the PLAIN mm_conv/matmul path, NOT the split
-# (use_split=False -> no split env, full_inner_dim off), exactly as the ResNet model invokes them. Every
+# 1x1 convs (bottleneck reduce / expand / downsample) take the PLAIN mm_conv/matmul path, exactly as the
+# ResNet model invokes them. Every
 # bottleneck has three 1x1s, so if this path doesn't work on Quasar the model stalls regardless of the 3x3
 # fixes. With folded-BN bias + relu. K = in_channels tiles, N = out_channels tiles.
 _1X1_CASES = [
@@ -332,27 +308,25 @@ def test_quasar_gap_1x1_matmul_conv(mesh_device, case, with_bias_relu):
         out_h=16,
         out_w=32,
         act_block_h_override=128,
-        use_split=False,  # plain mm_conv path (matches the model's 1x1 invocation)
     )
 
 
 @pytest.mark.timeout(1200)
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
 def test_quasar_bottleneck_integration(mesh_device):
-    """INTEGRATION — a ResNet layer1-style bottleneck chained on-device, split env ON.
+    """INTEGRATION — a ResNet layer1-style bottleneck chained on-device.
 
     conv1(1x1,pad0,relu) -> conv2(3x3,PAD1,relu) -> conv3(1x1,pad0) + downsample(1x1,pad0) -> quasar.add_(relu).
     This is the first test of: (a) 3x3 with padding=(1,1) (the model uses it; every isolated gap test used
-    pad=0), (b) chaining convs (inter-op sharding/layout transitions), (c) the residual add_. It also verifies
-    the "model wiring is just the env" claim: configs are PLAIN (no full_inner_dim) and force_conv_no_spill
-    auto-enables the split for conv2 when TT_METAL_QSR_CONV_SPLIT_PROGRAM is set. Fast (one block, small spatial)
-    -- the pre-flight check before the full model run / the layer4 K-spill work.
+    pad=0), (b) chaining convs (inter-op sharding/layout transitions), (c) the residual add_. Configs are PLAIN
+    (no full_inner_dim), as the model sets them. Fast (one block, small spatial) -- the pre-flight check before
+    the full model run.
     """
     import torch.nn.functional as F
 
     device = mesh_device
     torch.manual_seed(0)
-    C_IN, C_MID, C_OUT = 64, 64, 256  # layer1-like; conv2 3x3 K = 64*9/32 = 18 tiles (split-eligible)
+    C_IN, C_MID, C_OUT = 64, 64, 256  # layer1-like; conv2 3x3 K = 64*9/32 = 18 tiles
     H = W = 16
 
     def _wt(o, i, k):
@@ -421,27 +395,18 @@ def test_quasar_bottleneck_integration(mesh_device):
         )
         return out, oh, ow
 
-    saved = {k: os.environ.get(k) for k in ("TT_METAL_QSR_CONV_SPLIT_PROGRAM",)}
-    os.environ["TT_METAL_QSR_CONV_SPLIT_PROGRAM"] = "1"  # auto-splits conv2 (3x3, K<=72) via force_conv_no_spill
-    try:
-        c1, h1, w1o = _conv(tt_x, w1, b1, C_IN, C_MID, 1, 0, H, W, relu=True)
-        print("  BN conv1 done", tuple(c1.shape))
-        c2, h2, w2o = _conv(c1, w2, b2, C_MID, C_MID, 3, 1, h1, w1o, relu=True)
-        print("  BN conv2(3x3 pad1) done", tuple(c2.shape))
-        c3, h3, w3o = _conv(c2, w3, b3, C_MID, C_OUT, 1, 0, h2, w2o, relu=False)
-        print("  BN conv3 done", tuple(c3.shape))
-        dso, _, _ = _conv(tt_x, wd, bd, C_IN, C_OUT, 1, 0, H, W, relu=False)
-        print("  BN downsample done", tuple(dso.shape))
-        if dso.memory_config() != c3.memory_config():
-            dso = ttnn.experimental.quasar.to_memory_config(dso, c3.memory_config())
-        out = ttnn.experimental.quasar.add_(c3, dso, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
-        print("  BN residual add_+relu done", tuple(out.shape))
-    finally:
-        for kk, vv in saved.items():
-            if vv is None:
-                os.environ.pop(kk, None)
-            else:
-                os.environ[kk] = vv
+    c1, h1, w1o = _conv(tt_x, w1, b1, C_IN, C_MID, 1, 0, H, W, relu=True)
+    print("  BN conv1 done", tuple(c1.shape))
+    c2, h2, w2o = _conv(c1, w2, b2, C_MID, C_MID, 3, 1, h1, w1o, relu=True)
+    print("  BN conv2(3x3 pad1) done", tuple(c2.shape))
+    c3, h3, w3o = _conv(c2, w3, b3, C_MID, C_OUT, 1, 0, h2, w2o, relu=False)
+    print("  BN conv3 done", tuple(c3.shape))
+    dso, _, _ = _conv(tt_x, wd, bd, C_IN, C_OUT, 1, 0, H, W, relu=False)
+    print("  BN downsample done", tuple(dso.shape))
+    if dso.memory_config() != c3.memory_config():
+        dso = ttnn.experimental.quasar.to_memory_config(dso, c3.memory_config())
+    out = ttnn.experimental.quasar.add_(c3, dso, activations=[ttnn.UnaryWithParam(ttnn.UnaryOpType.RELU)])
+    print("  BN residual add_+relu done", tuple(out.shape))
 
     tt_out = ttnn.to_torch(ttnn.from_device(out))
     tt_out = tt_out.reshape(1, h3, w3o, tt_out.shape[-1])[:, :, :, :C_OUT]

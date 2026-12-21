@@ -74,10 +74,6 @@ conv1d is conv2d with H=1, kernel `(1,k)`, padding `(0,0,l,r)`, and DRAM_HEIGHT 
 | mm factory | HS → 1D `mcast_in1` config; BS → 2D config | `QX/conv2d/conv2d.cpp:277-320, 1433-1442` |
 | `memory_config` ≠ produced | `s2i` / `reshard` | `QX/conv2d/conv2d.cpp:1417-1420` |
 
-**Env-gated paths (not modelled; the key assumes they are unset):**
-- `TT_METAL_QSR_CONV_SPLIT_PROGRAM` forces no-spill: Program A `conv_tilize_only_metal2.cpp` + Program B `quasar matmul::linear`. With large per-core M it re-dispatches through conv2d_DRAM. See `QX/conv2d/conv2d.cpp:837-1100, 1336-1416`.
-- `TT_METAL_QSR_CONV_UNPACK_TILIZE` is a probe kernel.
-
 ### Conv2dShardedProgramFactory flags (QX/conv2d/device/conv2d_op_sharded_program_factory.cpp)
 
 | flag | source | cite |

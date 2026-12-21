@@ -16,7 +16,7 @@ without a full-model run. layer1's downsample was stride-1 64->256 and matched c
 stride-2 channel-EXPANDING downsample.
 
 RUN (emulator, forced JIT):
-  TT_METAL_QSR_TC_ISOLATE=1 TT_METAL_QSR_CONV_SPLIT_PROGRAM=1 TT_METAL_FORCE_JIT_COMPILE=1 \
+  TT_METAL_QSR_TC_ISOLATE=1 TT_METAL_FORCE_JIT_COMPILE=1 \
     pytest -q models/demos/vision/classification/resnet50/quasar/tests/ops/test_conv2d_layer2_downsample.py
 """
 
@@ -34,15 +34,13 @@ from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
     [ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.TensorMemoryLayout.BLOCK_SHARDED],
     ids=["height", "block"],
 )
-def test_quasar_layer2_module1_downsample(mesh_device, shard, monkeypatch):
+def test_quasar_layer2_module1_downsample(mesh_device, shard):
     """layer2_module1 downsample: 1x1, in=256, out=512, stride 2, input 56x56. The output MUST be 512
     channels; if it comes back 256 the conv is dropping the channel expansion. The model uses HEIGHT here
     (input_height 56 != 28); the 'block' case tests whether BLOCK sharding gets the channel count right (if
     so, the fix is to force BLOCK for this stride-2 channel-expanding downsample)."""
     device = mesh_device
     torch.manual_seed(0)
-
-    monkeypatch.setenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM", "1")  # monkeypatch auto-restores after the test
 
     batch = 1
     in_ch = 256

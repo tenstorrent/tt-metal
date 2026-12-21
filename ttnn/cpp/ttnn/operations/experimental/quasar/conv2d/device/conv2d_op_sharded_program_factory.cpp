@@ -23,7 +23,6 @@
 //   #3 ACT split_reader_cb_shared -> TT_FATAL-rejected (deferred); single-DM-fill ACT only.
 
 #include <cstdint>
-#include <cstdlib>  // std::getenv (Option C split-tilize test toggle)
 #include <filesystem>
 #include <memory>
 #include <string>
@@ -223,7 +222,6 @@ const m2::DFBSpecName DFB_OUT{"out"};                          // compute packer
 // Fresh L1 landing for the reader-indices slice (DRAM-config path only). A scratchpad, not a DFB: only the
 // act reader fills and reads it, and a DM kernel cannot self-loop a DFB on Quasar.
 const m2::ScratchpadSpecName SCRATCH_READER_INDICES{"reader_indices"};
-const m2::DFBSpecName DFB_IN_SCALAR{"in_scalar"};              // reduce scalar srcB (unpack-tilize probe only)
 
 const m2::TensorParamName TP_INPUT{"input"};
 const m2::TensorParamName TP_OUTPUT{"output"};
@@ -240,7 +238,6 @@ const m2::KernelSpecName KERNEL_READER{"reader"};
 const m2::KernelSpecName KERNEL_WRITER_SENDER{"writer_mcast_sender"};
 const m2::KernelSpecName KERNEL_WRITER_RECEIVER{"writer_mcast_receiver"};
 const m2::KernelSpecName KERNEL_COMPUTE{"compute"};
-const m2::KernelSpecName KERNEL_OUT_DRAIN{"out_drain"};  // Program A: credit-only OUT-drain DM kernel
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
@@ -1094,71 +1091,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     const bool depthwise_uses_partials_scratch =
         is_conv_1d_depthwise_conv && !coalesce_1d_depthwise_kw_reads && num_blocks_act_h_per_core > 1;
 
-    // OPTION B — PROGRAM A (tilize-only, standalone). When TT_METAL_QSR_CONV_SPLIT_PROGRAM is set, this conv
-    // op runs ONLY the gather+tilize half in a fresh tilize-oriented Metal program (conv_tilize_only_metal2.cpp)
-    // and OUTPUTS the tilized activations — no matmul, no weights reader, no output writer. This isolates the
-    // tilize into its own program (its own tilize-oriented compute_kernel_hw_startup, no preceding matmul) to
-    // confirm the Quasar 0x19 (stale MATH DEST-dvalid left by the matmul rejecting the tilize datacopy) clears.
-    // Program B (the matmul over these tilized activations) is chained separately at the host level in a later
-    // increment. Same eligibility as Option C: the resnet stem / 1x1 height-sharded single-K-block shape.
-    // OPTION B — UNPACK-TILIZE PROBE (TT_METAL_QSR_CONV_UNPACK_TILIZE). Runs the conv's gathered activation
-    // through the MAXPOOL-style unpack-tilize path (unpack_tilizeA_B_block + reduce) instead of tilize_block,
-    // to localize the intrinsic Quasar 0x19 to tilize_block vs unpack-tilize. Shares ALL the standalone
-    // Program-A plumbing below (folded into split_program_tilize_only); differs only in the compute kernel,
-    // an extra reduce-scalar (srcB) DFB, and REDUCE_OP/REDUCE_DIM compute defines.
-    const bool split_program_unpack_tilize = (std::getenv("TT_METAL_QSR_CONV_UNPACK_TILIZE") != nullptr) &&
-                                             height_sharded && full_inner_dim && !is_conv_1d_depthwise_conv &&
-                                             !enable_split_reader && !enable_activation_reuse &&
-                                             (in0_num_blocks_w == 1) && (num_blocks_weight_w_per_core == 1);
-
-    // "Standalone Program A" plumbing flag — TRUE for BOTH the tilize-only kernel (TT_METAL_QSR_CONV_SPLIT_PROGRAM)
-    // AND the unpack-tilize probe (above): reader gather + tilize into a PLAIN ACT_TILIZED, no matmul / weights /
-    // writer, borrowed OUT kept only to satisfy TP_OUTPUT. They differ only where split_program_unpack_tilize is
-    // consulted (compute kernel selection, scalar DFB, compute defines, compute bindings).
-    // [#48552 Stage2] block_sharded also eligible for the tilize-only Program A (split path). Must stay aligned
-    // with conv2d.cpp's split_program_active gate and the device op's output spec, or Program A tilizes but
-    // Program B never runs (RBFAIL). A height-sharded 1x1 conv without full_inner_dim also has one K-block, so
-    // full_inner_dim is checked directly rather than through in0_num_blocks_w.
-    const bool split_program_tilize_only =
-        ((std::getenv("TT_METAL_QSR_CONV_SPLIT_PROGRAM") != nullptr) || split_program_unpack_tilize) &&
-        ((height_sharded && full_inner_dim) || block_sharded) && !is_conv_1d_depthwise_conv && !enable_split_reader &&
-        !enable_activation_reuse && (in0_num_blocks_w == 1) && (num_blocks_weight_w_per_core == 1);
-
-    // Program A (tilize-only) EXPERIMENT: the pure tilize (conv_tilize_only_metal2.cpp) faults with ERROR_TRISC1
-    // 0x19 mid-stream (after several 4-wide blocks tilize cleanly, config identical to the PASSING standalone
-    // tilize), which matches the residual Quasar tilize DEST-bank-release LLK issue in HALF sync (syncfull=0 —
-    // the Quasar height-sharded default here). Force FULL DEST sync for the split tilize path: full sync
-    // collapses DEST to one section, eliminating the per-tile half-sync bank rotation whose release appears to
-    // stop freeing banks. This was never actually run on the conv (the earlier "half sync" try just re-set the
-    // default). If it clears the 0x19, full sync is the workaround; if not, this is a clean LLK escalation.
-    // The old FULL-sync force for the split datacopy tilize path is REMOVED. It was a workaround from before the
-    // per-tile FPU dest-dvalid clear (tilize.h datacopy loop) fixed the half-sync bank-rotation leak / 0x19.
-    // Empirically SyncFull datacopy HANGS early (dprint_tr13: block 6) while SyncHalf datacopy runs cleanly (the
-    // real stem ran TZBLK=89, no 0x19 — dprint_s1). So keep the SyncHalf (dst_full_sync default) for the split
-    // tilize-only datacopy path too, matching the fused conv.
-    // SyncFull for the UTD tilize — TRIED, REVERTED (dprint_tr12): under the semaphore scheme SyncFull stalled
-    // EARLIER than SyncHalf (both cores stuck at 6/2 blocks vs SyncHalf's core0=32). Single-bank serialization is
-    // not the fix, and it rules out the SyncHalf bank-FLIP as the cause (SyncFull has no flip yet stalls sooner).
-    // The residual stall is at the UNPACR_TILIZE->DEST fill / semaphore boundary itself, not the double-buffer.
-    // Left as SyncHalf (semaphore scheme; core0 completes all 32, core1 stalls -> LLK-level DEST-fill issue).
-
-    // OPTION B — Program A must produce the FULL im2col contraction dim K, not just one act_block_w K-sub-block.
-    // On Quasar force_conv_no_spill is off, so full_inner_dim does NOT bump act_block_w to the full K; here
-    // act_block_w_ntiles = in_ch*kw/32 (ONE window row) while the true matmul K = in_ch*kh*kw/32 = the prepared
-    // weights' K-height (b_shape[-2]) = act_block_w_ntiles * filter_h. The fused conv contracts the extra
-    // filter_h window-rows via a window-accumulation loop; the split's single tilize must instead tilize ALL
-    // filter_h K-sub-blocks into a contiguous [M, full_K] activation so Program B's plain matmul matches the
-    // [full_K, N] weights. The reader already gathers the full window (ACTFILL nt = full_K tiles per tile-row);
-    // we just tilize all of it. (RISK: the reader's gathered K-ordering — window-position x channel — must match
-    // the weights' [r][s][c] flattening; if not, PCC needs a weight reorder. Verified by the e2e PCC test.)
-    // FULL im2col contraction dim (K), in tiles. Use the PREPARED weights' K-height (= in_ch_padded*kh*kw),
-    // which is the intrinsic K and is arch-independent. The old `act_block_w_ntiles * filter_h` was WRONG on
-    // WH/BH: there conv2d.cpp's no-spill path collapses the whole K into act_block_w (act_block_w == full_K,
-    // num_blocks_act_w == 1), so `* filter_h` double-counts by filter_h (e.g. stem: 16*4=64 vs true 16), which
-    // over-sized OUT/the output tensor 4x AND drove num_blocks 4x too high -> tilize starved after full_K/act_bw
-    // blocks (WH hang at block 4). On Quasar act_block_w stays one window-row so both formulas coincide.
-    const uint32_t full_k_ntiles = weight_matrix_height / tt::constants::TILE_HEIGHT;
-
     TT_FATAL(
         act_matrix_height_ntiles % per_core_out_matrix_height_ntiles == 0,
         "Activation matrix height in tiles ({}) must be divisible by per-core output matrix height in tiles ({})",
@@ -1471,16 +1403,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     spec.tensor_parameters.push_back(m2::TensorParameter{.unique_id = TP_INPUT, .spec = a.mesh_tensor().tensor_spec()});
     spec.tensor_parameters.push_back(
         m2::TensorParameter{.unique_id = TP_OUTPUT, .spec = output.mesh_tensor().tensor_spec()});
-    // Program A (split_program_tilize_only) has no weights reader / writer / matmul, so NO kernel binds
-    // TP_WEIGHTS or TP_BIAS. The Metal-2.0 spec validator (program_spec.cpp:575) rejects any TensorParameter
-    // that is declared but bound by no kernel, so we must not declare them in the tilize-only program.
-    if (!split_program_tilize_only) {
+    spec.tensor_parameters.push_back(
+        m2::TensorParameter{.unique_id = TP_WEIGHTS, .spec = b.mesh_tensor().tensor_spec()});
+    if (has_bias) {
         spec.tensor_parameters.push_back(
-            m2::TensorParameter{.unique_id = TP_WEIGHTS, .spec = b.mesh_tensor().tensor_spec()});
-        if (has_bias) {
-            spec.tensor_parameters.push_back(
-                m2::TensorParameter{.unique_id = TP_BIAS, .spec = bias.value().mesh_tensor().tensor_spec()});
-        }
+            m2::TensorParameter{.unique_id = TP_BIAS, .spec = bias.value().mesh_tensor().tensor_spec()});
     }
     spec.tensor_parameters.push_back(
         m2::TensorParameter{.unique_id = TP_READER_INDICES, .spec = reader_indices_mesh_tensor.tensor_spec()});
@@ -1494,14 +1421,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM_ACT_MCAST_SENDER, .target_nodes = all_cores});
         spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM_ACT_MCAST_RECEIVER, .target_nodes = all_cores});
     }
-    // Program A (split_program_tilize_only) registers no writer kernels, so nothing constructs the weights
-    // mcast Semaphore objects — do not declare their tokens (an unbound semaphore is at best dead, and the
-    // spec validator may reject it the same way it rejects unbound tensor parameters).
-    if (!split_program_tilize_only) {
-        spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM_WEIGHTS_MCAST_SENDER, .target_nodes = all_cores});
-        spec.semaphores.push_back(
-            m2::SemaphoreSpec{.unique_id = SEM_WEIGHTS_MCAST_RECEIVER, .target_nodes = all_cores});
-    }
+    spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM_WEIGHTS_MCAST_SENDER, .target_nodes = all_cores});
+    spec.semaphores.push_back(m2::SemaphoreSpec{.unique_id = SEM_WEIGHTS_MCAST_RECEIVER, .target_nodes = all_cores});
 
     // ---- Dataflow buffers ----
     auto make_dfb = [&](const m2::DFBSpecName& id, Conv2dCb name) {
@@ -1522,13 +1443,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     if (!block_sharded_skip_act_mcast) {
         spec.dataflow_buffers.push_back(make_dfb(DFB_ACT, Conv2dCb::ACT));
     }
-    // WEIGHTS: weights reader/writer -> compute.  (Program A / tilize-only has no matmul: no weights/bias.)
-    if (!split_program_tilize_only) {
-        spec.dataflow_buffers.push_back(make_dfb(DFB_WEIGHTS, Conv2dCb::WEIGHTS));
-        // BIAS (optional).
-        if (has_bias) {
-            spec.dataflow_buffers.push_back(make_dfb(DFB_BIAS, Conv2dCb::BIAS));
-        }
+    // WEIGHTS: weights reader/writer -> compute.
+    spec.dataflow_buffers.push_back(make_dfb(DFB_WEIGHTS, Conv2dCb::WEIGHTS));
+    // BIAS (optional).
+    if (has_bias) {
+        spec.dataflow_buffers.push_back(make_dfb(DFB_BIAS, Conv2dCb::BIAS));
     }
     // ACT_SECOND_READER (split reader, non-shared): writer fills, compute consumes.
     if (enable_split_reader) {
@@ -1566,35 +1485,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         //  = 50,176 units of 16 B, and 2x = 100,352 units overflows the uint16_t DFB ring-extent field
         //  (max 65,536 = 1 MB). Capacity double-buffering of a full K-block is structurally impossible
         //  on Quasar — see dfb_conv2d_analysis.md.)
-        if (split_program_unpack_tilize) {
-            // UNPACK-TILIZE PROBE (diagnostic): tilize into a PLAIN (non-borrowed) ACT_TILIZED DFB sized to hold
-            // the WHOLE per-core tilized activation (num_blocks_act_h_per_core x one ACT_TILIZED block = M*K
-            // tiles); the probe reduce writes here (throwaway). Plus a reduce-scalar (srcB) DFB — one tile, face
-            // geometry {face_r_dim=1, num_faces=4} mirroring the pool's scalar CB — credited as a compute
-            // self-loop, value unfilled.
-            const CBInfo& tilized_info = cb(Conv2dCb::ACT_TILIZED);
-            spec.dataflow_buffers.push_back(m2::DataflowBufferSpec{
-                .unique_id = DFB_ACT_TILIZED,
-                .entry_size = tilized_info.page_size,
-                .num_entries = tilized_info.num_pages * num_blocks_act_h_per_core,
-                .data_format_metadata = tilized_info.data_format,
-            });
-            spec.dataflow_buffers.push_back(m2::DataflowBufferSpec{
-                .unique_id = DFB_IN_SCALAR,
-                .entry_size = tilized_info.page_size,
-                .num_entries = 1,
-                .data_format_metadata = tilized_info.data_format,
-                // Four single-row faces: a 2x2 grid of 1x16 faces.
-                .tile_format_metadata = tt::tt_metal::Tile::from_face_grid(2, 2, {1, tt::constants::FACE_WIDTH}),
-            });
-        } else if (split_program_tilize_only) {
-            // OPTION B / Program A: the tilize writes STRAIGHT INTO the borrowed OUT (sized to M*K below,
-            // borrowed_from OUTPUT — the op's output IS the tilized activation). No separate ACT_TILIZED DFB.
-            // (fix #3 tried a fresh intermediate DFB + writer here; REVERTED — it still deadlocked identically
-            // in fast_tilize_block, so the borrowed output was NOT the cause. See the WH split memory.)
-        } else {
-            spec.dataflow_buffers.push_back(make_dfb(DFB_ACT_TILIZED, Conv2dCb::ACT_TILIZED));
-        }
+        spec.dataflow_buffers.push_back(make_dfb(DFB_ACT_TILIZED, Conv2dCb::ACT_TILIZED));
     }
 
     // MATMUL_PARTIALS: self-loop accumulator (resolution #2).  Borrowed-from OUTPUT when
@@ -1603,7 +1494,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // DEDICATED (never borrowed) scratch so block N doesn't read back block N-1's already-written
     // output (#51270 item 4). The shared cb_info sizes MATMUL_PARTIALS to act_block_num_tiles for that
     // case.
-    if ((!is_conv_1d_depthwise_conv && !split_program_tilize_only) || depthwise_uses_partials_scratch) {
+    if (!is_conv_1d_depthwise_conv || depthwise_uses_partials_scratch) {
         auto dfb = make_dfb(DFB_MATMUL_PARTIALS, Conv2dCb::MATMUL_PARTIALS);
         if (partials_cb_uses_output) {  // never true for depthwise -> depthwise scratch stays dedicated
             dfb.borrowed_from = TP_OUTPUT;
@@ -1613,48 +1504,12 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     // OUT: borrowed from the OUTPUT tensor — compute packs the conv result directly into the output shard.
     {
-        m2::DataflowBufferSpec dfb;
-        if (split_program_tilize_only) {
-            // OPTION B / Program A: the op output IS the FULL tilized im2col activation — M tile-rows x full_K
-            // tile-cols (full_K = act_block_w_ntiles * filter_h = the prepared weights' K-height), so Program B's
-            // matmul [M, full_K] x [full_K, N] matches. compute_output_specs sizes the output tensor to the same
-            // [M*32, full_K*32] shard, so the borrowed OUT matches. (Was mis-sized to M x act_block_w = one
-            // window-row's K-sub-block, causing the K=128 vs 512 matmul mismatch.)
-            //
-            // [#48552] HOST-side guard: the borrowed OUT below tilizes per_core_M * full_K tiles, so the output
-            // tensor (which this DFB borrows) MUST be [M, full_K] tiles wide. If compute_output_specs sized it as
-            // the conv result [M, N] instead (i.e. its tilize-only gate disagreed with this factory's gate), the
-            // borrowed-OUT reserve_back(M*full_K) would exceed the M*N capacity and fault as a device
-            // reserve_back RBFAIL (dataflow_buffer.inl "line 84"). Catch it here as a single, clear
-            // program-creation error so the disagreement is fixed in compute_output_specs, not chased on-device.
-            const uint32_t out_w_ntiles = output.padded_shape()[-1] / tt::constants::TILE_WIDTH;
-            TT_FATAL(
-                out_w_ntiles == full_k_ntiles,
-                "Split-conv Program A (tilize-only): output tensor width is {} tiles but the tilize produces "
-                "full_K = {} tiles. The output was sized as the conv result [M, N] instead of the tilized "
-                "activation [M, full_K] -- compute_output_specs' tilize-only gate (keyed on the INPUT "
-                "activation's HEIGHT_SHARDED layout) disagreed with this factory's split_program_tilize_only "
-                "gate. Align compute_output_specs so both classify this conv as tilize-only.",
-                out_w_ntiles,
-                full_k_ntiles);
-            const CBInfo& tilized_info = cb(Conv2dCb::ACT_TILIZED);
-            dfb = m2::DataflowBufferSpec{
-                .unique_id = DFB_OUT,
-                .entry_size = tilized_info.page_size,
-                .num_entries = per_core_out_matrix_height_ntiles * full_k_ntiles,
-                .data_format_metadata = tilized_info.data_format,
-            };
-            // QSR OUT headroom REMOVED (red herring): the borrowed-output exact-fill it guarded doesn't stall
-            // (reserve waits free >= n; last block has free == n) and the matching +1 shard row broke the strict
-            // emulator sharded readback. num_entries = M*full_K exact.
-        } else {
-            dfb = make_dfb(DFB_OUT, Conv2dCb::OUT);
-            // QSR OUT headroom REMOVED (red herring): the borrowed-output exact-fill it guarded doesn't stall
-            // (reserve waits free >= n; the last block has free == n, so it passes — same as WH/BH's borrowed
-            // conv OUT, which uses no headroom). The matching +1 shard row broke the strict emulator sharded
-            // readback (tile_read_bytes 80 vs 81). The real stalls were the DEST-dvalid race (fixed via
-            // set_up_dest_dvalid_per_thread) and the trailing unpacker pop. num_entries stays exact.
-        }
+        m2::DataflowBufferSpec dfb = make_dfb(DFB_OUT, Conv2dCb::OUT);
+        // QSR OUT headroom REMOVED (red herring): the borrowed-output exact-fill it guarded doesn't stall
+        // (reserve waits free >= n; the last block has free == n, so it passes — same as WH/BH's borrowed
+        // conv OUT, which uses no headroom). The matching +1 shard row broke the strict emulator sharded
+        // readback (tile_read_bytes 80 vs 81). The real stalls were the DEST-dvalid race (fixed via
+        // set_up_dest_dvalid_per_thread) and the trailing unpacker pop. num_entries stays exact.
         dfb.borrowed_from = TP_OUTPUT;
         spec.dataflow_buffers.push_back(std::move(dfb));
     }
@@ -1692,15 +1547,11 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         return "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
                "reader_conv_activations_padded_with_halo_3x3_weights_v2_metal2.cpp";
     }();
-    const std::string compute_kernel =
-        is_conv_1d_depthwise_conv     ? "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
-                                        "compute_depthwise_conv1d_metal2.cpp"
-        : split_program_unpack_tilize ? "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
-                                        "conv_unpack_tilize_probe_metal2.cpp"
-        : split_program_tilize_only   ? "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
-                                        "conv_tilize_only_metal2.cpp"
-                                      : "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
-                                        "conv_bmm_tilize_metal2.cpp";
+    const std::string compute_kernel = is_conv_1d_depthwise_conv
+                                           ? "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
+                                             "compute_depthwise_conv1d_metal2.cpp"
+                                           : "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
+                                             "conv_bmm_tilize_metal2.cpp";
     const std::string writer_sender_kernel =
         block_sharded ? "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/"
                         "writer_tiled_out_2d_mcast_sender_conv_weights_tiled_col_to_rm_blocks_metal2.cpp"
@@ -2174,48 +2025,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     //  COMPUTE kernel
     // ============================================================================
     std::vector<m2::DFBBinding> compute_dfb_bindings;
-    if (split_program_unpack_tilize) {
-        // UNPACK-TILIZE PROBE (diagnostic): compute consumes ACT + reduces into the PLAIN ACT_TILIZED DFB
-        // (PRODUCER + degenerate CONSUMER, throwaway) with the IN_SCALAR reduce-scalar as a self-loop. OUT is
-        // dead-but-bound so TP_OUTPUT stays satisfied. No weights / bias / matmul_partials.
-        compute_dfb_bindings = {
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT_TILIZED,
-                .accessor_name = "act_tilized",
-                .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT_TILIZED,
-                .accessor_name = "act_tilized",
-                .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_IN_SCALAR,
-                .accessor_name = "in_scalar",
-                .endpoint_type = m2::DFBEndpointType::PRODUCER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_IN_SCALAR,
-                .accessor_name = "in_scalar",
-                .endpoint_type = m2::DFBEndpointType::CONSUMER},
-        };
-    } else if (split_program_tilize_only) {
-        // OPTION B / Program A: compute consumes ACT (gathered by the reader) and tilizes it STRAIGHT INTO OUT
-        // (borrowed from the op's output tensor — the op output IS the tilized activation). Compute is the OUT
-        // PRODUCER only; the OUT CONSUMER is the dedicated credit-only drain DM kernel (KERNEL_OUT_DRAIN below),
-        // NOT a compute self-loop. On Quasar a borrowed-output ring holds num_entries-1, so a self-consumer that
-        // never pops makes the packer's LAST reserve_back exact-fill-stall (dprint_tr14). The drain DM pops OUT
-        // in lockstep on a free DM core so the ring never fills. No weights / act_tilized / matmul_partials.
-        compute_dfb_bindings = {
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_ACT, .accessor_name = "act", .endpoint_type = m2::DFBEndpointType::CONSUMER},
-            m2::DFBBinding{
-                .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::PRODUCER},
-        };
-    } else if (is_conv_1d_depthwise_conv) {
+    if (is_conv_1d_depthwise_conv) {
         // Depthwise: consumes ACT (raw RM) + WEIGHTS, produces ACT_TILIZED (tilize out) and consumes it,
         // produces OUT (dest-reuse accumulate, packer-into-output; no MATMUL_PARTIALS CB).
         compute_dfb_bindings = {
@@ -2349,17 +2159,8 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             {"in0_num_subblocks", act_num_subblocks},
             {"in0_block_num_tiles", act_block_num_tiles},
             {"in0_subblock_num_tiles", act_subblock_num_tiles},
-            // OPTION B / Program A (tilize-only, NOT the reduce probe): the tilize kernel computes
-            // num_blocks = in0_num_blocks_h * reader_num_h_subblocks and tilizes num_blocks x in0_block_w
-            // (=act_block_w) tiles. To cover the FULL im2col K it must produce M*full_K tiles total, so scale
-            // reader_num_h_subblocks by (full_K / act_block_w) = number of act_block_w-wide sub-blocks per K row.
-            // On WH/BH (no-spill) act_block_w == full_K so this is 1 (num_blocks == M); on Quasar act_block_w is
-            // one window-row so this is filter_h (num_blocks == M*filter_h). Using `filter_h` unconditionally
-            // over-counted 4x on WH -> starvation hang. (Only the tilize-only kernel reads this scaled value.)
             {"reader_num_h_subblocks",
-             (enable_split_reader ? act_block_h_ntiles : act_subblock_h_ntiles * act_num_subblocks) *
-                 ((split_program_tilize_only && !split_program_unpack_tilize) ? (full_k_ntiles / act_block_w_ntiles)
-                                                                              : 1u)},
+             enable_split_reader ? act_block_h_ntiles : act_subblock_h_ntiles * act_num_subblocks},
             {"in1_num_subblocks", weight_num_subblocks},
             {"in1_block_num_tiles", weight_block_num_tiles},
             {"in1_block_w", weight_block_w_ntiles},
@@ -2422,63 +2223,13 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             compute_kernel_spec.compiler_options.defines.insert({"CHECK_SKIP_COMPUTE", "1"});
             compute_kernel_spec.runtime_arg_schema = {.runtime_arg_names = {"skip_compute"}};
         }
-        if (split_program_unpack_tilize) {
-            // UNPACK-TILIZE PROBE: tilizeA_B_reduce_init + reduce_tile_math read REDUCE_OP / REDUCE_DIM macros
-            // (mirroring the pool). MAX / REDUCE_ROW — the reduce output is throwaway; only completion matters.
-            compute_kernel_spec.compiler_options.defines.insert({"REDUCE_OP", "PoolType::MAX"});
-            compute_kernel_spec.compiler_options.defines.insert({"REDUCE_DIM", "ReduceDim::REDUCE_ROW"});
-        }
     }
-
-    // OPTION B / Program A: credit-only OUT-drain DM kernel (drain_out_metal2.cpp). Pops DFB_OUT in lockstep
-    // with the compute's per-block push so the borrowed-output ring never exact-fill-stalls (dprint_tr14).
-    // RISCV_0 is free (the weights writer is skipped in Program A) and is a DIFFERENT DM processor than the
-    // reader (RISCV_1) -> per-node SPSC satisfied. Explicit pop_front -> opt out of implicit sync (mirrors the
-    // reader/writer). Gated to the PURE tilize path (not the reduce probe, which never fills OUT).
-    const bool build_out_drain = split_program_tilize_only && !split_program_unpack_tilize;
-    m2::KernelSpec out_drain_spec{
-        .unique_id = KERNEL_OUT_DRAIN,
-        .source = std::filesystem::path(
-            "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels/drain_out_metal2.cpp"),
-        .dfb_bindings = {m2::DFBBinding{
-            .dfb_spec_name = DFB_OUT, .accessor_name = "out", .endpoint_type = m2::DFBEndpointType::CONSUMER}},
-        // Same three CTAs the compute kernel uses (conv_tilize_only_metal2.cpp), so num_blocks/block_width match
-        // 1:1 and the drain pops exactly what the tilize pushes. split_reader is forced off for this path.
-        .compile_time_args =
-            {{"in0_block_w", act_block_w_ntiles},
-             {"in0_num_blocks_h", num_blocks_act_h_per_core},
-             // Must MATCH the compute kernel's reader_num_h_subblocks exactly (num_blocks tracks 1:1). Scale by
-             // (full_K / act_block_w), NOT filter_h — see the compute CTA above (filter_h over-counted on WH).
-             {"reader_num_h_subblocks",
-              act_subblock_h_ntiles * act_num_subblocks * (full_k_ntiles / act_block_w_ntiles)}},
-        .hw_config =
-            (device->arch() == tt::ARCH::QUASAR)
-                ? m2::DataMovementHardwareConfig{
-                      .config_2xx =
-                          m2::DataMovementHardwareConfig::DataMovement2XXConfig{
-                              .disable_dfb_implicit_sync_for_all = true,
-                          },
-                  }
-                : m2::DataMovementHardwareConfig{
-                      .config_1xx =
-                          m2::DataMovementHardwareConfig::DataMovement1XXConfig{
-                              .processor = tt::tt_metal::DataMovementProcessor::RISCV_0,
-                              .noc = writer_mcast_noc,
-                          },
-                  },
-    };
 
     // ---- Register kernels ----
     spec.kernels.push_back(std::move(reader_kernel_spec));
-    if (build_out_drain) {
-        spec.kernels.push_back(std::move(out_drain_spec));
-    }
-    // OPTION B / Program A has no weights/bias mcast: register only reader + compute (no writer kernels).
-    if (!split_program_tilize_only) {
-        spec.kernels.push_back(std::move(writer_sender_spec));
-        if (create_writer_mcast_receiver) {
-            spec.kernels.push_back(std::move(writer_receiver_spec));
-        }
+    spec.kernels.push_back(std::move(writer_sender_spec));
+    if (create_writer_mcast_receiver) {
+        spec.kernels.push_back(std::move(writer_receiver_spec));
     }
     spec.kernels.push_back(std::move(compute_kernel_spec));
 
@@ -2491,35 +2242,25 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // (a kernel may appear in several WUs — its placement is the union of their nodes). A sender core
     // runs reader+compute+writer_sender; a receiver core runs reader+compute+writer_receiver; any
     // remaining reader/compute cores (block-sharded: output cores outside input_cores) run reader+compute.
-    if (split_program_tilize_only) {
-        // OPTION B / Program A: reader + compute (+ OUT-drain) only (no writer), across all reader/compute cores.
-        m2::WorkUnitSpec wu{.name = "reader_compute", .target_nodes = reader_compute_cores};
-        wu.kernels = {KERNEL_READER, KERNEL_COMPUTE};
-        if (build_out_drain) {
-            wu.kernels.push_back(KERNEL_OUT_DRAIN);
-        }
+    {
+        m2::WorkUnitSpec wu{.name = "sender", .target_nodes = mcast_sender_cores};
+        wu.kernels = {KERNEL_READER, KERNEL_COMPUTE, KERNEL_WRITER_SENDER};
         spec.work_units.push_back(std::move(wu));
-    } else {
-        {
-            m2::WorkUnitSpec wu{.name = "sender", .target_nodes = mcast_sender_cores};
-            wu.kernels = {KERNEL_READER, KERNEL_COMPUTE, KERNEL_WRITER_SENDER};
-            spec.work_units.push_back(std::move(wu));
-        }
+    }
+    if (create_writer_mcast_receiver) {
+        m2::WorkUnitSpec wu{.name = "receiver", .target_nodes = mcast_receiver_cores};
+        wu.kernels = {KERNEL_READER, KERNEL_COMPUTE, KERNEL_WRITER_RECEIVER};
+        spec.work_units.push_back(std::move(wu));
+    }
+    {
+        CoreRangeSet reader_only_cores = reader_compute_cores.subtract(mcast_sender_cores);
         if (create_writer_mcast_receiver) {
-            m2::WorkUnitSpec wu{.name = "receiver", .target_nodes = mcast_receiver_cores};
-            wu.kernels = {KERNEL_READER, KERNEL_COMPUTE, KERNEL_WRITER_RECEIVER};
-            spec.work_units.push_back(std::move(wu));
+            reader_only_cores = reader_only_cores.subtract(mcast_receiver_cores);
         }
-        {
-            CoreRangeSet reader_only_cores = reader_compute_cores.subtract(mcast_sender_cores);
-            if (create_writer_mcast_receiver) {
-                reader_only_cores = reader_only_cores.subtract(mcast_receiver_cores);
-            }
-            if (reader_only_cores.num_cores() > 0) {
-                m2::WorkUnitSpec wu{.name = "reader_compute", .target_nodes = reader_only_cores};
-                wu.kernels = {KERNEL_READER, KERNEL_COMPUTE};
-                spec.work_units.push_back(std::move(wu));
-            }
+        if (reader_only_cores.num_cores() > 0) {
+            m2::WorkUnitSpec wu{.name = "reader_compute", .target_nodes = reader_only_cores};
+            wu.kernels = {KERNEL_READER, KERNEL_COMPUTE};
+            spec.work_units.push_back(std::move(wu));
         }
     }
 
@@ -2548,8 +2289,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     run_args.kernel_run_args.push_back(std::move(reader_run_args));
 
     // ---- Writer SENDER RTAs ----
-    // OPTION B / Program A registers no writer kernels, so emit no writer run-args for it.
-    if (!split_program_tilize_only) {
+    {
         m2::KernelRunArgs writer_sender_run_args{.kernel = KERNEL_WRITER_SENDER};
         populate_writer_sender_runtime_args(
             writer_sender_run_args,
@@ -2572,10 +2312,10 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             top_left_core_plus_one_physical,
             bottom_right_core_physical);
         run_args.kernel_run_args.push_back(std::move(writer_sender_run_args));
-    }  // if (!split_program_tilize_only) — writer SENDER RTAs
+    }
 
     // ---- Writer RECEIVER RTAs ----
-    if (create_writer_mcast_receiver && !split_program_tilize_only) {
+    if (create_writer_mcast_receiver) {
         m2::KernelRunArgs writer_receiver_run_args{.kernel = KERNEL_WRITER_RECEIVER};
         populate_writer_receiver_runtime_args(
             writer_receiver_run_args,
@@ -2595,11 +2335,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         compute_run_args, check_skip_compute, is_conv_1d_depthwise_conv, transpose_mcast, all_cores, output_cores);
     run_args.kernel_run_args.push_back(std::move(compute_run_args));
 
-    // OPTION B / Program A OUT-drain: no per-node runtime args (all block counts are compile-time).
-    if (build_out_drain) {
-        run_args.kernel_run_args.push_back(m2::KernelRunArgs{.kernel = KERNEL_OUT_DRAIN});
-    }
-
     // ---- Op-owned tensors ----
     std::vector<tt::tt_metal::MeshTensor> op_owned_tensors;
     op_owned_tensors.reserve(1);
@@ -2609,13 +2344,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     // ---- Tensor args ----
     run_args.tensor_args.emplace(TP_INPUT, std::cref(a.mesh_tensor()));
     run_args.tensor_args.emplace(TP_OUTPUT, std::cref(output.mesh_tensor()));
-    // Program A declares no TP_WEIGHTS/TP_BIAS parameters (see tensor-parameter block above) — the run args
-    // must match the declared parameters, so only pass them on the fused/matmul path.
-    if (!split_program_tilize_only) {
-        run_args.tensor_args.emplace(TP_WEIGHTS, std::cref(b.mesh_tensor()));
-        if (has_bias) {
-            run_args.tensor_args.emplace(TP_BIAS, std::cref(bias.value().mesh_tensor()));
-        }
+    run_args.tensor_args.emplace(TP_WEIGHTS, std::cref(b.mesh_tensor()));
+    if (has_bias) {
+        run_args.tensor_args.emplace(TP_BIAS, std::cref(bias.value().mesh_tensor()));
     }
     run_args.tensor_args.emplace(TP_READER_INDICES, std::cref(reader_indices_owned));
 
