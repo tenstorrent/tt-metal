@@ -93,8 +93,9 @@ def test_automatmul_forced_paths(device, M, plan):
 @pytest.mark.parametrize("hook", [None, "2:1:2", "1:2:2", "2:3"], ids=["default", "nob_m", "nob_n", "nob_mn"])
 def test_automatmul_nob(device, hook):
     """NOB1 (DESIGN.md 2.110): interleaved output blocks (nob / nobw, the posted writers + fence). M 4096 K 2560 N 4160
-    bf8 LoFi plans nob by default on QB2 and Galaxy dies; debug hook 2D_NOB=m[:w[:min]] narrows the nob pass to one form
-    (M blocks, N blocks, both). Two calls: the second replays the cached program."""
+    bf8 LoFi plans nob by default where the clock sits at the floor (a 75 W Galaxy die); debug hook 2D_NOB=m[:w[:min]]
+    runs the nob pass on any die and narrows it to one form (M blocks, N blocks, both). Two calls: the second replays
+    the cached program."""
     from ttnn._experimental.automatmul import _debug
 
     if hook is None:

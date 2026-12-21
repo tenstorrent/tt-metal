@@ -5994,7 +5994,25 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
     kw.nob_min = 1;
     PcMemo memo;  // NOB1: the per-block bound parts, shared by both passes (they differ in nob / nobw / nob_min only)
     auto best = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, bound, act_cyc, m_mult, kw, &memo);
-    if ((nob > 1 || nobw > 1) && best) {
+    // NOB1 (DESIGN.md 2.110): the nob pass only where the clock is not power-bound: every chunk of the nob-1 best priced at
+    // the firmware floor F_MIN (the 75 W Galaxy), or a pinned clock. There the clock cannot drop for nob's extra traffic
+    // (the weight read nobm x, the activation nobw x), so its priced gain is a time gain (Galaxy 300297: new/old
+    // 0.896-0.991). Above the floor (QB2's TDP-bound clock) the comparison rides on the power model, which misses these
+    // shapes' nob-1 plans (priced 0.91-0.96 GHz, run 0.95-1.17) while it prices the nob plans' clock right: QB2 300296
+    // measured every priced nob gain (2-4 %) as a sustained loss of 0-19 % (§4 NOB1-1).
+    // (debug hook 2D_NOB set: the pass runs wherever the hook offers nob, for A / B on a TDP-bound die)
+    auto power_free = [&](const std::vector<Chunk>& ch) {
+        if (clk::flat_pin() || debug::get("2D_NOB")) {
+            return true;
+        }
+        for (const auto& c : ch) {
+            if (!(c.terms.f <= clk::F_MIN + 1e-9)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if ((nob > 1 || nobw > 1) && best && power_free(best->second)) {
         if (best->second.size() > 1) {
             CandKw k2 = kw;
             k2.nob = nob;
