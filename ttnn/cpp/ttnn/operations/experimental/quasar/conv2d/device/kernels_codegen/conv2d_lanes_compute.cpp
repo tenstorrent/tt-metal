@@ -80,7 +80,6 @@
 #include "risc_common.h"
 #endif
 #ifdef TRISC_MATH
-#include "experimental/llk_math_dest_section_post.h"
 #include "experimental/llk_math_dest_tiles.h"
 #include "llk_math_common.h"
 #endif
@@ -113,7 +112,8 @@ constexpr bool kTileChain = true;
 //     unpackers start on them while the pass before still runs (the thread's TRISC is ahead of its thread by then
 //     and has issued them behind that pass's last loads). The engine's first pass has no pass before it: its first
 //     loads are the sweep's own.
-// LLK direct: the compute API has no section hand-over that leaves the Dest base alone.
+// Without the chain the post is mm_tilize_in0_block_commit. LLK direct: the chain's hand-overs, which have no
+// compute-API call.
 //
 // The accumulators of a pass's last two tile-rows (the tile chain) are handed over with ONE unit for all of them,
 // and no wait for the math unit. The unit follows the pass's last product in the thread's order. The first of these
@@ -365,7 +365,7 @@ void kernel_main() {
                 if constexpr (tile_chain) {
                     _llk_math_dest_tiles_post_();
                 } else {
-                    _llk_math_dest_section_post_<true /*DRAIN*/>();
+                    mm_tilize_in0_block_commit();
                 }
             }
 #endif
@@ -651,7 +651,7 @@ void kernel_main() {
         if constexpr (tile_chain) {
             _llk_math_dest_tiles_post_();
         } else {
-            _llk_math_dest_section_post_<true /*DRAIN*/>();
+            mm_tilize_in0_block_commit();
         }
     }
 #endif
