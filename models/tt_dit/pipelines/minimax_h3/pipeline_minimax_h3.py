@@ -661,7 +661,7 @@ def resolve_mesh_preset(mesh_shape: tuple[int, ...], *, required: bool = True) -
 
 
 def draw_request_latents(
-    generator: torch.Generator,
+    seed: int,
     *,
     condition_latent_shapes: tuple[tuple[int, int, int], ...],
     latent_channels: int,
@@ -672,32 +672,26 @@ def draw_request_latents(
     audio_latent_channels: int,
     patch_size: tuple[int, int, int],
 ) -> tuple[torch.Tensor | None, torch.Tensor, torch.Tensor]:
-    """`(condition_noise, video_rows, audio_rows)` off one generator, in the reference's draw order.
+    """`(condition_noise, video_rows, audio_rows)` for a request, drawn as sglang draws them.
 
-    The *order* is part of what the seed reproduces, and it is not the obvious one: the keyframe
-    conditioning noise is drawn **first**, ahead of the video and then the audio latents. That is
-    diffusers' order (`MiniMaxH3KeyframeVaeEncoderStep` runs before `MiniMaxH3PrepareLatentsStep`), not
-    sglang's re-seed-per-condition, and getting it wrong changes every latent in the request rather
-    than just the conditioning rows.
-
-    A module-level function rather than inline in `__call__` so the order is testable without a mesh.
-    With `condition_latent_shapes=()` it draws nothing extra and does not advance the generator, so
-    `t2va` at a given seed is unaffected.
+    Video, audio and each visual condition each come from a fresh CPU generator seeded with `seed`
+    (see `keyframe_condition_noise`), so a request at seed N starts from sglang's seed-N noise and
+    the video noise does not depend on the conditions.
     """
     condition_noise = None
     if condition_latent_shapes:
         condition_noise = keyframe_condition_noise(
-            condition_latent_shapes, latent_channels, patch_size, generator=generator
+            condition_latent_shapes, latent_channels, num_latent_frames, seed, patch_size
         )
     video_latents = torch.randn(
         (1, latent_channels, num_latent_frames, latent_height, latent_width),
-        generator=generator,
+        generator=torch.Generator().manual_seed(int(seed)),
         dtype=torch.float32,
     )
     video_rows = patchify_video_latents(video_latents, patch_size)
     audio_rows = torch.randn(
         (num_audio_latents * MINIMAX_H3_AUDIO_CHANNELS, audio_latent_channels),
-        generator=generator,
+        generator=torch.Generator().manual_seed(int(seed)),
         dtype=torch.float32,
     )
     return condition_noise, video_rows, audio_rows
@@ -2405,10 +2399,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
 
         `reference_resize_mode` applies to ref2va image references; only `match` is served.
 
-        Note that `fl2va` at a given seed does **not** reproduce `t2va` at that seed, even with a
-        keyframe that contributes nothing: the conditioning noise is the first draw off the request
-        generator and shifts the video and audio streams behind it. That is the reference's draw
-        order.
+        Noise follows sglang: video, audio and each condition draw from their own fresh `seed`
+        generator, so `fl2va` and `t2va` at one seed share their video and audio noise.
         """
         on_event = on_event if on_event is not None else null_callback
         self.last_program_cache_misses = {}
@@ -2481,14 +2473,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # are set up fully so there is only one place that decides the schedule.
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 
-        # All noise for the request, off one generator, in the reference's draw order: conditioning
-        # first, then video, then audio. The reference spreads these across two blocks -- the keyframe
-        # VAE encoder draws the conditioning noise and `prepare_latents` draws the rest -- but the
-        # observable contract is the order of the draws off one generator, and keeping them in one
-        # function is what makes that order testable without a mesh.
-        generator = torch.Generator().manual_seed(seed)
+        # All noise for the request, each stream from a fresh `seed` generator as sglang draws it.
         condition_noise, video_rows, audio_rows = draw_request_latents(
-            generator,
+            seed,
             condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframes),
             latent_channels=self.vae_config.latent_channels,
             num_latent_frames=num_latent_frames,
@@ -2567,8 +2554,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         geometry is only known **after** it is encoded, and the packed layout is built from that
         geometry, so the VAE encode has to run before the layout -- unlike `fl2va`, where a keyframe's
         geometry is the target's by construction. The conditioning noise is then drawn at those
-        resolved shapes, and it is the *first* draw off the request generator, ahead of the video and
-        audio noise.
+        resolved shapes.
         """
         if reference_resize_mode != MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE:
             raise ValueError(
@@ -2635,12 +2621,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 raw_pixels=True,
             )
 
-        # 4. All the noise for the request, off one generator, in the reference's draw order:
-        # conditioning first (one draw per VISUAL reference, at its own resolved shape), then video,
-        # then audio. Drawn after the encode because only the encode knows those shapes.
-        generator = torch.Generator().manual_seed(seed)
+        # 4. All the noise for the request, each stream from a fresh `seed` generator as sglang draws it;
+        # after the encode because only the encode knows the VISUAL references' shapes.
         condition_noise, video_rows, audio_rows = draw_request_latents(
-            generator,
+            seed,
             condition_latent_shapes=reference_condition_shapes(prepared),
             latent_channels=self.vae_config.latent_channels,
             num_latent_frames=num_latent_frames,

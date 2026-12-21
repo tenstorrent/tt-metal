@@ -4,9 +4,10 @@
 
 """Host-only gate for MiniMax-H3 FL2VA keyframe conditioning. Four silent contracts: ImageNet
 pixel statistics (not [-1, 1]), a sampled posterior under a request-independent seed, an fp16
-round trip on the sampled latent, and conditioning noise as the request generator's first draw."""
+round trip on the sampled latent, and request noise drawn as sglang draws it."""
 
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -120,37 +121,12 @@ def test_encode_keyframes_is_one_encode_per_image():
 
 def test_condition_noise_is_deterministic_per_seed():
     seed = 42
-    first = c.keyframe_condition_noise(CONDITION_SHAPES, LATENT_CHANNELS, PATCH, torch.Generator().manual_seed(seed))
-    second = c.keyframe_condition_noise(CONDITION_SHAPES, LATENT_CHANNELS, PATCH, torch.Generator().manual_seed(seed))
+    first = c.keyframe_condition_noise(CONDITION_SHAPES, LATENT_CHANNELS, 5, seed, PATCH)
+    second = c.keyframe_condition_noise(CONDITION_SHAPES, LATENT_CHANNELS, 5, seed, PATCH)
     assert torch.equal(first, second)
 
     rows_per_frame = (LATENT_HEIGHT // 2) * (LATENT_WIDTH // 2)
     assert first.shape == (len(CONDITION_SHAPES) * rows_per_frame, LATENT_CHANNELS * 4)
-
-
-def test_condition_noise_draws_per_condition_in_order():
-    """One concatenated draw would consume the same values, assign them differently, and leave the same generator state."""
-    generator = torch.Generator().manual_seed(0)
-    both = c.keyframe_condition_noise(CONDITION_SHAPES, LATENT_CHANNELS, PATCH, generator)
-
-    per_condition = torch.cat(
-        [
-            c.keyframe_condition_noise((shape,), LATENT_CHANNELS, PATCH, torch.Generator().manual_seed(0))
-            for shape in CONDITION_SHAPES[:1]
-        ]
-    )
-    assert torch.equal(both[: per_condition.shape[0]], per_condition)
-
-
-def test_condition_noise_is_the_first_draw_of_a_request():
-    ordered = torch.Generator().manual_seed(0)
-    c.keyframe_condition_noise(CONDITION_SHAPES, LATENT_CHANNELS, PATCH, ordered)
-    video_after_conditioning = torch.randn(3, 64, generator=ordered)
-
-    skipped = torch.Generator().manual_seed(0)
-    video_without_conditioning = torch.randn(3, 64, generator=skipped)
-
-    assert not torch.equal(video_after_conditioning, video_without_conditioning)
 
 
 def test_noise_augmentation_has_no_second_implementation():
@@ -175,10 +151,10 @@ PROD_AUDIO_CHANNELS = 32
 PROD_ROWS_PER_FRAME = (PROD_LATENT_H // 2) * (PROD_LATENT_W // 2)  # 1008
 
 
-def _draw(num_keyframes: int, seed: int = 0):
+def _draw(condition_latent_shapes, seed: int = 0):
     return draw_request_latents(
-        torch.Generator().manual_seed(seed),
-        condition_latent_shapes=((1, PROD_LATENT_H, PROD_LATENT_W),) * num_keyframes,
+        seed,
+        condition_latent_shapes=condition_latent_shapes,
         latent_channels=LATENT_CHANNELS,
         num_latent_frames=PROD_LATENT_FRAMES,
         latent_height=PROD_LATENT_H,
@@ -189,46 +165,92 @@ def _draw(num_keyframes: int, seed: int = 0):
     )
 
 
-def test_t2va_draws_are_unchanged_by_the_keyframe_argument():
-    """The t2va no-regression proof: nothing may be drawn before the video draw."""
-    condition_noise, video_rows, audio_rows = _draw(0)
-    assert condition_noise is None, "t2va must draw no conditioning noise at all"
+def _fresh(seed, shape):
+    return torch.randn(shape, generator=torch.Generator().manual_seed(seed), dtype=torch.float32)
 
-    generator = torch.Generator().manual_seed(0)
-    expected_video = patchify_video_latents(
-        torch.randn(
-            (1, LATENT_CHANNELS, PROD_LATENT_FRAMES, PROD_LATENT_H, PROD_LATENT_W),
-            generator=generator,
-            dtype=torch.float32,
-        ),
-        PATCH,
+
+KEYFRAME = (1, PROD_LATENT_H, PROD_LATENT_W)
+CONDITION_CASES = {
+    "none": (),
+    "first": (KEYFRAME,),
+    "first_and_last": (KEYFRAME, KEYFRAME),
+    "mixed_references": ((1, 42, 46), (3, 20, 30)),
+}
+
+
+@pytest.mark.parametrize("shapes", CONDITION_CASES.values(), ids=CONDITION_CASES.keys())
+@pytest.mark.parametrize("seed", [0, 11])
+def test_video_and_audio_are_fresh_seed_draws(shapes, seed):
+    """Video and audio each come from a fresh seed generator, so conditions never move them."""
+    _, video_rows, audio_rows = _draw(shapes, seed)
+
+    video = _fresh(seed, (1, LATENT_CHANNELS, PROD_LATENT_FRAMES, PROD_LATENT_H, PROD_LATENT_W))
+    assert torch.equal(video_rows, patchify_video_latents(video, PATCH))
+    assert torch.equal(audio_rows, _fresh(seed, (PROD_AUDIO_LATENTS * 2, PROD_AUDIO_CHANNELS)))
+
+    _, t2va_video, t2va_audio = _draw((), seed)
+    assert torch.equal(video_rows, t2va_video)
+    assert torch.equal(audio_rows, t2va_audio)
+
+
+@pytest.mark.parametrize("shapes", CONDITION_CASES.values(), ids=CONDITION_CASES.keys())
+def test_condition_noise_is_a_sliced_fresh_draw_per_condition(shapes):
+    """Each condition: a fresh seed draw over `T + n_cond` frames, first `t_i` frames kept."""
+    seed = 7
+    condition_noise, _, _ = _draw(shapes, seed)
+    if not shapes:
+        assert condition_noise is None
+        return
+
+    draw_frames = PROD_LATENT_FRAMES + len(shapes)
+    expected = torch.cat(
+        [
+            patchify_video_latents(_fresh(seed, (1, LATENT_CHANNELS, draw_frames, height, width))[:, :, :frames], PATCH)
+            for frames, height, width in shapes
+        ]
     )
-    expected_audio = torch.randn(
-        (PROD_AUDIO_LATENTS * 2, PROD_AUDIO_CHANNELS), generator=generator, dtype=torch.float32
+    assert torch.equal(condition_noise, expected)
+    assert torch.equal(
+        condition_noise,
+        c.keyframe_condition_noise(shapes, LATENT_CHANNELS, PROD_LATENT_FRAMES, seed, PATCH),
     )
 
-    assert torch.equal(video_rows, expected_video), "t2va video draw moved"
-    assert torch.equal(audio_rows, expected_audio), "t2va audio draw moved"
+
+B300_NOISE_DIR = Path(__file__).resolve().parents[5] / "h3-b300-results/h3-b300-run/results/out/lossless"
 
 
-@pytest.mark.parametrize("num_keyframes", [1, 2], ids=["first", "first_and_last"])
-def test_conditioning_noise_is_drawn_before_video_and_audio(num_keyframes):
-    condition_noise, video_rows, audio_rows = _draw(num_keyframes)
-    _, t2va_video, t2va_audio = _draw(0)
+def _b300_tensor(noise_dir: Path, suffix: str) -> torch.Tensor:
+    (path,) = noise_dir.glob(f"*_{suffix}.pt")
+    return torch.load(path, weights_only=False)["tensor"]
 
-    assert condition_noise is not None
-    assert condition_noise.shape == (num_keyframes * PROD_ROWS_PER_FRAME, LATENT_CHANNELS * PATCH[1] * PATCH[2])
-    expected_noise = c.keyframe_condition_noise(
-        ((1, PROD_LATENT_H, PROD_LATENT_W),) * num_keyframes,
-        LATENT_CHANNELS,
-        PATCH,
-        torch.Generator().manual_seed(0),
+
+@pytest.mark.parametrize("seed", [11, 22])
+def test_request_noise_matches_the_b300_sglang_dump(seed):
+    """HO-RF-04 ref2va on B300 (sglang@80dfd04): our draws are bit-equal to what sglang drew."""
+    noise_dir = B300_NOISE_DIR / f"HO-RF-04_s{seed}" / "noise"
+    if not noise_dir.is_dir():
+        pytest.skip(f"B300 noise dump not present at {noise_dir}")
+    cond = _b300_tensor(noise_dir, "condition_noise_120")
+    video = _b300_tensor(noise_dir, "latent_preparation_128")
+    audio = _b300_tensor(noise_dir, "latent_preparation_141")
+    _, channels, frames, height, width = video.shape
+
+    condition_noise, video_rows, audio_rows = draw_request_latents(
+        seed,
+        condition_latent_shapes=((1, *cond.shape[-2:]),),
+        latent_channels=channels,
+        num_latent_frames=frames,
+        latent_height=height,
+        latent_width=width,
+        num_audio_latents=audio.shape[0] // 2,
+        audio_latent_channels=audio.shape[1],
+        patch_size=PATCH,
     )
-    assert torch.equal(condition_noise, expected_noise), "conditioning noise is not the first draw"
 
-    # fl2va at a given seed does NOT reproduce t2va at that seed -- expected, not a regression
-    assert not torch.equal(video_rows, t2va_video), "the conditioning draw did not advance the stream"
-    assert not torch.equal(audio_rows, t2va_audio)
+    assert cond.shape[2] == frames + 1
+    assert torch.equal(condition_noise, patchify_video_latents(cond[:, :, :1], PATCH))
+    assert torch.equal(video_rows, patchify_video_latents(video, PATCH))
+    assert torch.equal(audio_rows, audio)
 
 
 def test_keyframe_rows_per_anchor_match_the_layout():
@@ -242,7 +264,7 @@ def test_keyframe_rows_per_anchor_match_the_layout():
         expected = torch.arange(39, 39 + layout.num_condition_video_rows)
         assert torch.equal(layout.video_indices[: layout.num_condition_video_rows], expected)
 
-        condition_noise, _, _ = _draw(len(anchors))
+        condition_noise, _, _ = _draw((KEYFRAME,) * len(anchors))
         assert condition_noise.shape[0] == layout.num_condition_video_rows
 
 

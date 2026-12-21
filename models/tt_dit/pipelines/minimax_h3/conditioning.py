@@ -17,8 +17,9 @@ nothing without them:
   independent of the request seed;
 - the sampled latent is **rounded through float16** before normalization, which
   discards roughly half the mantissa of every conditioning latent;
-- the conditioning noise is the **first** draw off the request generator, ahead
-  of the video and then the audio noise.
+- the conditioning noise is sglang's: per condition, a fresh request-seed draw
+  over ``num_latent_frames + n_conditions`` frames, of which the first ``t`` are
+  kept.
 
 The VAE forward is injected rather than imported so this stays host-testable and
 so a device encoder can supply the sampled latent directly.
@@ -55,7 +56,7 @@ def raw_keyframe_pixels(image, device: torch.device | str | None = None) -> torc
 def sample_posterior(moments: torch.Tensor, seed: int = MINIMAX_H3_KEYFRAME_ENCODE_SEED) -> torch.Tensor:
     """Sample a DiagonalGaussian from concatenated ``[mean, logvar]`` moments.
 
-    Seeded independently of the request generator, so a keyframe encodes to the
+    Seeded independently of the request seed, so a keyframe encodes to the
     same latent regardless of the request seed. Taking the mean instead of
     sampling does not reproduce the released model.
     """
@@ -119,28 +120,26 @@ def encode_keyframes(
 def keyframe_condition_noise(
     condition_latent_shapes: Sequence[tuple[int, int, int]],
     latent_channels: int,
+    num_latent_frames: int,
+    seed: int,
     patch_size: tuple[int, int, int] = (1, 2, 2),
-    generator: torch.Generator | None = None,
     dtype: torch.dtype = torch.float32,
 ) -> torch.Tensor:
-    """Draw the noise the conditioning rows are mixed with, one draw per condition.
+    """The noise the visual conditioning rows are mixed with, as sglang draws it.
 
-    These are the **first** draws off the request generator, before the video and
-    audio noise; the order is part of what a generator reproduces.
-
-    This follows the diffusers contract, which draws at each condition's own
-    latent shape. sglang instead re-seeds per condition and draws at
-    ``target_latent_t + cond_frames`` before slicing, which is a different
-    stream; diffusers wins as the HF/MiniMax-authored path.
+    Per condition, a fresh generator seeded with the request seed draws
+    ``(1, C, num_latent_frames + len(condition_latent_shapes), h, w)`` and the
+    first ``t`` frames are kept.
     """
+    draw_frames = num_latent_frames + len(condition_latent_shapes)
     rows = []
-    for num_latent_frames, latent_height, latent_width in condition_latent_shapes:
+    for cond_frames, latent_height, latent_width in condition_latent_shapes:
         noise = torch.randn(
-            (1, latent_channels, num_latent_frames, latent_height, latent_width),
-            generator=generator,
+            (1, latent_channels, draw_frames, latent_height, latent_width),
+            generator=torch.Generator().manual_seed(int(seed)),
             dtype=dtype,
         )
-        rows.append(patchify_video_latents(noise, patch_size))
+        rows.append(patchify_video_latents(noise[:, :, :cond_frames], patch_size))
     return torch.cat(rows)
 
 
