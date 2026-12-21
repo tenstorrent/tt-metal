@@ -13,7 +13,7 @@ from models.perf.benchmarking_utils import BenchmarkProfiler
 
 from ....models.transformers.transformer_flux1 import Flux1Checkpoint
 from ....pipelines.events import profiler_event_callback
-from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline, Flux1PipelineConfig
+from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline
 from ....utils.test import REQ_EXACT, preset_row
 
 
@@ -87,24 +87,21 @@ def test_flux1_pipeline(
     if is_ci_env and traced:
         pytest.skip("Skipping traced test in CI environment. Use Performance test for detailed timing analysis.")
 
-    config = Flux1PipelineConfig.default(
-        **pipeline_config,
+    logger.info(f"Mesh device shape: {mesh_device.shape}")
+    logger.info(f"Pipeline config: {pipeline_config}")
+    logger.info(f"T5 enabled: {enable_t5_text_encoder}")
+    logger.info(f"HF_HUB_OFFLINE: {os.environ.get('HF_HUB_OFFLINE', '<unset>')}")
+
+    pipeline = Flux1Pipeline.create_pipeline(
+        mesh_device=mesh_device,
         enable_t5_text_encoder=enable_t5_text_encoder,
         use_torch_t5_text_encoder=use_torch_t5_text_encoder,
         use_torch_clip_text_encoder=use_torch_clip_text_encoder,
         width=width,
         height=height,
         checkpoint_name=model_location_generator(f"black-forest-labs/FLUX.1-{model_variant}"),
+        pipeline_config=pipeline_config,
     )
-
-    logger.info(f"Mesh device shape: {mesh_device.shape}")
-    logger.info(f"Parallel config: {config.dit_parallel_config}")
-    logger.info(f"Encoder parallel config: {config.encoder_parallel_config}")
-    logger.info(f"VAE parallel config: {config.vae_parallel_config}")
-    logger.info(f"T5 enabled: {enable_t5_text_encoder}")
-    logger.info(f"HF_HUB_OFFLINE: {os.environ.get('HF_HUB_OFFLINE', '<unset>')}")
-
-    pipeline = Flux1Pipeline(device=mesh_device, config=config)
 
     prompts = [
         "A luxury sports car.",
