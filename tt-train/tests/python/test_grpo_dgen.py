@@ -2,503 +2,362 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host-only unit tests for the TT-D-Gen GRPO integration (zero hardware required).
-
-Runs both inside a full ``tt-metal`` environment (with real ``ttnn``/``ttml`` installed,
-monkeypatching device/disaggregation entry points) and on a pure host Python environment
-without compiled C++ extensions.
-"""
+"""Device tests for disaggregated GRPO weight staging and ``KvChunkAddressTable`` export."""
 
 from __future__ import annotations
 
-import contextlib
+import json
 import math
-import re
-import sys
-import types
-from dataclasses import dataclass
-from pathlib import Path
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Dict, Sequence, Tuple
 
 import pytest
+import torch
+import ttml
+import ttnn
 
-_TTML_SRC = Path(__file__).resolve().parents[2] / "sources" / "ttml"
-if str(_TTML_SRC) not in sys.path:
-    sys.path.insert(0, str(_TTML_SRC))
+from ttml.trainers.grpo_trainer.dgen import weight_table
 
-
-def _ensure_host_stubs() -> None:
-    """Install minimal ``ttnn`` / ``ttml`` package stubs only when C++ extensions are absent."""
-    try:
-        import ttnn  # noqa: F401
-        import ttml  # noqa: F401
-
-        return
-    except ImportError:
-        pass
-
-    if "ttnn" not in sys.modules:
-        ttnn_mod = types.ModuleType("ttnn")
-        ttnn_mod.bfloat16 = "BFLOAT16"
-        ttnn_mod.float32 = "FLOAT32"
-        ttnn_mod.TILE_LAYOUT = "TILE"
-        ttnn_mod.ROW_MAJOR_LAYOUT = "ROW_MAJOR"
-        ttnn_mod.DRAM_MEMORY_CONFIG = "DRAM"
-        ttnn_mod.L1_MEMORY_CONFIG = "L1"
-        ttnn_mod.Tensor = object
-
-        class _DataType:
-            BFLOAT16 = "BFLOAT16"
-            FLOAT32 = "FLOAT32"
-
-        class _Layout:
-            TILE = "TILE"
-
-        class _FabricConfig:
-            FABRIC_2D = "FABRIC_2D"
-
-        ttnn_mod.DataType = _DataType
-        ttnn_mod.Layout = _Layout
-        ttnn_mod.FabricConfig = _FabricConfig
-        ttnn_mod.experimental = types.SimpleNamespace(disaggregation=types.SimpleNamespace())
-        sys.modules["ttnn"] = ttnn_mod
-
-    if "ttml" not in sys.modules:
-        ttml_pkg = types.ModuleType("ttml")
-        ttml_pkg.__path__ = [str(_TTML_SRC / "ttml")]
-        sys.modules["ttml"] = ttml_pkg
-
-        trainers_pkg = types.ModuleType("ttml.trainers")
-        trainers_pkg.__path__ = [str(_TTML_SRC / "ttml" / "trainers")]
-        sys.modules["ttml.trainers"] = trainers_pkg
-
-        grpo_pkg = types.ModuleType("ttml.trainers.grpo_trainer")
-        grpo_pkg.__path__ = [str(_TTML_SRC / "ttml" / "trainers" / "grpo_trainer")]
-        sys.modules["ttml.trainers.grpo_trainer"] = grpo_pkg
+pytestmark = pytest.mark.requires_device
 
 
-_ensure_host_stubs()
-
-import ttml.trainers.grpo_trainer.dgen as dgen_pkg  # noqa: E402
-from ttml.trainers.grpo_trainer.dgen import weight_table  # noqa: E402
+def _device() -> ttnn.MeshDevice:
+    return ttml.autograd.AutoContext.get_instance().get_device()
 
 
-# ---------------------------------------------------------------------------
-# Fake ttnn + disaggregation test harness (no hardware required)
-# ---------------------------------------------------------------------------
-
-
-@dataclass
-class _FakeGrid:
-    x: int
-    y: int
-
-
-@dataclass(frozen=True)
-class _FakeMeshCoord:
-    r: int
-    c: int
-
-
-@dataclass(frozen=True)
-class _FakeMeshId:
-    value: int
-
-    def __int__(self) -> int:
-        return self.value
-
-
-@dataclass(frozen=True)
-class _FakeFabricNodeId:
-    mesh_id: Any
-    chip_id: int
-
-
-class _FakeTensor:
-    def __init__(
-        self,
-        shape: Sequence[int],
-        *,
-        dtype: Any,
-        layout: Any,
-        memory_config: Any,
-        buffer_address: int = 0x10000,
-        padded_shape: Optional[Sequence[int]] = None,
-        per_chip_tensors: Optional[List["_FakeTensor"]] = None,
-    ) -> None:
-        self.shape = tuple(int(d) for d in shape)
-        self.dtype = dtype
-        self.layout = layout
-        self._mem_cfg = memory_config
-        self._buffer_address = int(buffer_address)
-        if padded_shape is not None:
-            self.padded_shape = tuple(int(d) for d in padded_shape)
-        else:
-            p = list(self.shape)
-            p[-2] = ((p[-2] + 31) // 32) * 32
-            p[-1] = ((p[-1] + 31) // 32) * 32
-            self.padded_shape = tuple(p)
-        self._per_chip = per_chip_tensors
-
-    def memory_config(self) -> Any:
-        return self._mem_cfg
-
-    def buffer_address(self) -> int:
-        return self._buffer_address
-
-
-class _FakeMeshDevice:
-    def __init__(self, shape: Tuple[int, int] = (1, 1), num_banks: int = 8, chip_ids: Optional[List[int]] = None):
-        self.shape = shape
-        self._num_banks = num_banks
-        n_chips = shape[0] * shape[1]
-        self._chip_ids = chip_ids if chip_ids is not None else list(range(n_chips))
-
-    def dram_grid_size(self) -> _FakeGrid:
-        return _FakeGrid(x=self._num_banks, y=1)
-
-    def get_fabric_node_id(self, coord: _FakeMeshCoord) -> _FakeFabricNodeId:
-        idx = coord.r * self.shape[1] + coord.c
-        return _FakeFabricNodeId(mesh_id=_FakeMeshId(99), chip_id=self._chip_ids[idx])
-
-
-class _FakeKvChunkAddressTableConfig:
-    num_layers: int = 0
-    max_sequence_length: int = 0
-    num_slots: int = 0
-    chunk_n_tokens: int = 0
-    chunk_size_bytes: int = 0
-    tensor_type: Any = None
-
-
-class _FakeKvCacheLocation:
-    noc_addr: int = 0
-    size_bytes: int = 0
-    device_group_index: int = 0
-
-
-class _FakeKvChunkAddressTable:
-    def __init__(self, configs: List[_FakeKvChunkAddressTableConfig]) -> None:
-        self.configs = list(configs)
-        self.node_hosts: Dict[Any, str] = {}
-        self.device_groups: List[List[Any]] = []
-        self.entries: Dict[Tuple[int, int, int, int], _FakeKvCacheLocation] = {}
-
-    def set_fabric_node_host(self, node: Any, host_name: str) -> None:
-        self.node_hosts[node] = host_name
-
-    def add_device_group(self, nodes: List[Any]) -> int:
-        idx = len(self.device_groups)
-        self.device_groups.append(list(nodes))
-        return idx
-
-    def set(
-        self,
-        *,
-        layer: int,
-        position: int,
-        slot: int,
-        location: _FakeKvCacheLocation,
-        config_id: int,
-    ) -> None:
-        self.entries[(config_id, slot, layer, position)] = location
-
-
-def _make_fake_ttnn(next_addr_start: int = 0x100000, addr_stride: int = 0x40000):
-    state = {
-        "next_addr": next_addr_start,
-        "synced_devices": [],
-        "exported_pb": [],
-        "copies": [],
-    }
-
-    fake = types.SimpleNamespace()
-    fake.bfloat16 = "BFLOAT16"
-    fake.float32 = "FLOAT32"
-    fake.TILE_LAYOUT = "TILE"
-    fake.ROW_MAJOR_LAYOUT = "ROW_MAJOR"
-    fake.DRAM_MEMORY_CONFIG = "DRAM"
-    fake.L1_MEMORY_CONFIG = "L1"
-    fake.MeshCoordinate = _FakeMeshCoord
-    fake.MeshId = _FakeMeshId
-    fake.FabricNodeId = _FakeFabricNodeId
-
-    def _zeros(shape, *, dtype, layout, device, memory_config):
-        addr = state["next_addr"]
-        state["next_addr"] += addr_stride
-        n_chips = device.shape[0] * device.shape[1]
-        per_chip = [
-            _FakeTensor(shape, dtype=dtype, layout=layout, memory_config=memory_config, buffer_address=addr)
-            for _ in range(n_chips)
-        ]
-        return _FakeTensor(
-            shape,
-            dtype=dtype,
-            layout=layout,
-            memory_config=memory_config,
-            buffer_address=addr,
-            per_chip_tensors=per_chip,
-        )
-
-    def _get_device_tensors(t: _FakeTensor) -> List[_FakeTensor]:
-        return list(t._per_chip) if t._per_chip is not None else [t]
-
-    def _synchronize_device(dev: Any) -> None:
-        state["synced_devices"].append(dev)
-
-    def _copy(src: Any, dst: Any) -> None:
-        state["copies"].append((src, dst))
-
-    disagg = types.SimpleNamespace(
-        KvChunkAddressTableConfig=_FakeKvChunkAddressTableConfig,
-        KvCacheLocation=_FakeKvCacheLocation,
-        KvChunkAddressTable=_FakeKvChunkAddressTable,
-        KvChunkTensorType=types.SimpleNamespace(Snapshot="SNAPSHOT"),
-        export_to_protobuf_file=lambda table, pb_path: state["exported_pb"].append((table, pb_path)),
+def _make_bf16_tensor(
+    device: ttnn.MeshDevice,
+    shape: Sequence[int],
+    *,
+    seed: int = 0,
+    dtype: ttnn.DataType = ttnn.bfloat16,
+    layout: ttnn.Layout = ttnn.TILE_LAYOUT,
+    memory_config: ttnn.MemoryConfig = ttnn.DRAM_MEMORY_CONFIG,
+) -> Tuple[ttnn.Tensor, torch.Tensor]:
+    gen = torch.Generator().manual_seed(seed)
+    torch_dtype = torch.float32 if dtype == ttnn.float32 else torch.bfloat16
+    host = torch.randn(tuple(shape), generator=gen, dtype=torch_dtype)
+    dev_t = ttnn.from_torch(
+        host,
+        dtype=dtype,
+        layout=layout,
+        device=device,
+        memory_config=memory_config,
+        mesh_mapper=ttnn.replicate_tensor_to_mesh_mapper(device),
     )
-    fake.zeros = _zeros
-    fake.get_device_tensors = _get_device_tensors
-    fake.synchronize_device = _synchronize_device
-    fake.copy = _copy
-    fake.experimental = types.SimpleNamespace(disaggregation=disagg)
-    fake._state = state
-    return fake
+    return dev_t, host
 
 
-@pytest.fixture
-def expect_error():
-    @contextlib.contextmanager
-    def _expect(error, message):
-        try:
-            yield
-        except error as exc:
-            assert re.search(message, str(exc)), f"expected {message!r} in {str(exc)!r}"
-        else:
-            pytest.fail(f"expected {error} matching {message!r}, but no exception was raised")
+def _reassemble_slot_tensors_from_table(
+    table: ttnn.experimental.disaggregation.KvChunkAddressTable,
+    slot_pad: Dict[str, ttnn.Tensor],
+    *,
+    slot: int,
+    num_banks: int,
+) -> Dict[str, torch.Tensor]:
+    tile_bytes = weight_table.BF16_TILE_BYTES
 
-    return _expect
+    # Map each tensor's per-bank DRAM address range -> (key, base_addr, num_tiles, tile_buf).
+    tensor_info: Dict[str, Tuple[int, Tuple[int, ...], Tuple[int, ...], int, bytearray, list[bool]]] = {}
+    ranges: list[Tuple[int, int, int, str]] = []
+    for key in sorted(slot_pad.keys()):
+        chip0 = ttnn.get_device_tensors(slot_pad[key])[0]
+        base = int(chip0.buffer_address())
+        logical = tuple(int(d) for d in chip0.shape)
+        padded = tuple(int(d) for d in chip0.padded_shape)
+        num_tiles = math.prod(padded) // (weight_table.TILE_HEIGHT * weight_table.TILE_WIDTH)
+        buf = bytearray(num_tiles * tile_bytes)
+        seen = [False] * num_tiles
+        tensor_info[key] = (base, logical, padded, num_tiles, buf, seen)
+        for bank in range(min(num_banks, num_tiles)):
+            tiles_on_bank = (num_tiles - bank + num_banks - 1) // num_banks
+            ranges.append((bank, base, base + tiles_on_bank * tile_bytes, key))
+
+    for cfg_id in range(table.num_configs()):
+        cfg = table.config(cfg_id)
+        for pos in range(cfg.max_sequence_length):
+            loc = table.lookup(layer=0, position=pos, slot=slot, config_id=cfg_id)
+            raw = table.read_device_chunk(layer=0, position=pos, slot=slot, config_id=cfg_id)
+            assert len(raw) == cfg.chunk_size_bytes == loc.size_bytes
+            bank = int(loc.noc_addr) >> 32
+            offset = int(loc.noc_addr) & 0xFFFFFFFF
+
+            matched_key = None
+            for r_bank, r_start, r_end, r_key in ranges:
+                if r_bank == bank and r_start <= offset and offset + len(raw) <= r_end:
+                    matched_key = r_key
+                    break
+            assert matched_key is not None, f"chunk (bank={bank}, offset=0x{offset:x}, len={len(raw)}) outside all pads"
+
+            base, _, _, _, buf, seen = tensor_info[matched_key]
+            assert (offset - base) % tile_bytes == 0
+            k0 = (offset - base) // tile_bytes
+            n_chunk_tiles = len(raw) // tile_bytes
+            for i in range(n_chunk_tiles):
+                tile_idx = bank + (k0 + i) * num_banks
+                assert not seen[tile_idx], f"{matched_key}: tile {tile_idx} visited twice"
+                seen[tile_idx] = True
+                buf[tile_idx * tile_bytes : (tile_idx + 1) * tile_bytes] = raw[i * tile_bytes : (i + 1) * tile_bytes]
+
+    out: Dict[str, torch.Tensor] = {}
+    for key, (_, logical, padded, _, buf, seen) in tensor_info.items():
+        assert all(seen), f"{key}: missing {seen.count(False)} tiles from readback"
+        raw_bf16 = torch.frombuffer(buf, dtype=torch.uint16).view(torch.bfloat16)
+        lead = padded[:-2]
+        ht, wt = padded[-2] // weight_table.TILE_HEIGHT, padded[-1] // weight_table.TILE_WIDTH
+        tiles = raw_bf16.reshape(*lead, ht, wt, 2, 2, 16, 16)
+        perm = (*range(len(lead)), len(lead), len(lead) + 2, len(lead) + 4, len(lead) + 1, len(lead) + 3, len(lead) + 5)
+        full = tiles.permute(*perm).reshape(padded)
+        slices = tuple(slice(0, d) for d in logical)
+        out[key] = full[slices].contiguous()
+    return out
 
 
-# ---------------------------------------------------------------------------
-# Commit 1 tests: weight_table.py
-# ---------------------------------------------------------------------------
+def test_validate_weight_tensor_checks_contract():
+    device = _device()
 
-
-def test_dgen_exports_weight_table_symbols():
-    for sym in (
-        "DEFAULT_MAX_CHUNK_BYTES",
-        "WeightTableSummary",
-        "allocate_weight_pads",
-        "build_weight_kv_chunk_table",
-        "extract_weight_manifest",
-        "validate_weight_tensor",
-    ):
-        assert hasattr(dgen_pkg, sym)
-
-
-def test_validate_weight_tensor_checks_contract(monkeypatch, expect_error):
-    fake_ttnn = _make_fake_ttnn()
-    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
-
-    good = _FakeTensor(
-        (1, 1, 64, 64),
-        dtype=fake_ttnn.bfloat16,
-        layout=fake_ttnn.TILE_LAYOUT,
-        memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
-    )
+    good, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=1)
     weight_table.validate_weight_tensor("w.good", good)
 
-    bad_dtype = _FakeTensor(
-        (1, 1, 64, 64),
-        dtype=fake_ttnn.float32,
-        layout=fake_ttnn.TILE_LAYOUT,
-        memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
-    )
-    with expect_error(ValueError, "expected bfloat16"):
+    bad_dtype, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=2, dtype=ttnn.float32)
+    with pytest.raises(ValueError, match="bfloat16"):
         weight_table.validate_weight_tensor("w.dtype", bad_dtype)
 
-    bad_layout = _FakeTensor(
-        (1, 1, 64, 64),
-        dtype=fake_ttnn.bfloat16,
-        layout=fake_ttnn.ROW_MAJOR_LAYOUT,
-        memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
-    )
-    with expect_error(ValueError, "expected TILE_LAYOUT"):
+    bad_layout, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=3, layout=ttnn.ROW_MAJOR_LAYOUT)
+    with pytest.raises(ValueError, match="TILE_LAYOUT"):
         weight_table.validate_weight_tensor("w.layout", bad_layout)
 
-    bad_mem = _FakeTensor(
-        (1, 1, 64, 64),
-        dtype=fake_ttnn.bfloat16,
-        layout=fake_ttnn.TILE_LAYOUT,
-        memory_config=fake_ttnn.L1_MEMORY_CONFIG,
-    )
-    with expect_error(ValueError, "expected DRAM_MEMORY_CONFIG"):
+    bad_mem, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=4, memory_config=ttnn.L1_MEMORY_CONFIG)
+    with pytest.raises(ValueError, match="DRAM_MEMORY_CONFIG"):
         weight_table.validate_weight_tensor("w.mem", bad_mem)
 
 
-def test_extract_weight_manifest_is_sorted_and_serializable(monkeypatch):
-    fake_ttnn = _make_fake_ttnn()
-    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
+def test_extract_weight_manifest_is_sorted_and_serializable():
+    device = _device()
+    w1, _ = _make_bf16_tensor(device, (1, 1, 64, 128), seed=10)
+    w2, _ = _make_bf16_tensor(device, (1, 1, 256, 64), seed=11)
 
-    weights = {
-        "model.layers.1.mlp.down_proj.weight": _FakeTensor(
-            (1, 1, 64, 128),
-            dtype=fake_ttnn.bfloat16,
-            layout=fake_ttnn.TILE_LAYOUT,
-            memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
-        ),
-        "model.embed_tokens.weight": _FakeTensor(
-            (1, 1, 256, 64),
-            dtype=fake_ttnn.bfloat16,
-            layout=fake_ttnn.TILE_LAYOUT,
-            memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
-        ),
-    }
-    manifest = weight_table.extract_weight_manifest(weights)
+    manifest = weight_table.extract_weight_manifest(
+        {
+            "model.layers.1.mlp.down_proj.weight": w1,
+            "model.embed_tokens.weight": w2,
+        }
+    )
     assert manifest == [
-        {"key": "model.embed_tokens.weight", "shape": [1, 1, 256, 64]},
-        {"key": "model.layers.1.mlp.down_proj.weight", "shape": [1, 1, 64, 128]},
+        {"key": "model.embed_tokens.weight", "shape": [1, 1, 256, 64], "dtype": "BFLOAT16", "layout": "TILE"},
+        {
+            "key": "model.layers.1.mlp.down_proj.weight",
+            "shape": [1, 1, 64, 128],
+            "dtype": "BFLOAT16",
+            "layout": "TILE",
+        },
     ]
+    assert json.loads(json.dumps(manifest)) == manifest
 
 
 def test_tensor_bank_chunks_coalescing_and_256kib_cap():
-    # 1220 tiles across 8 DRAM banks:
-    #   banks 0..3 -> 153 tiles = 313,344 bytes = 256 KiB (1) + 32 KiB (1) + 4 KiB (4) + 2 KiB (1)
-    #   banks 4..7 -> 152 tiles = 311,296 bytes = 256 KiB (1) + 32 KiB (1) + 4 KiB (4)
-    # 1220 tiles = 20 * 61 tiles -> padded shape (1, 1, 640, 1952)
-    base_addr = 0x200000
-    t = _FakeTensor(
-        (1, 1, 640, 1952),
-        dtype="BFLOAT16",
-        layout="TILE",
-        memory_config="DRAM",
-        buffer_address=base_addr,
-    )
+    device = _device()
+    num_banks = weight_table._num_dram_banks(device)
+    t, _ = _make_bf16_tensor(device, (1, 1, 640, 1952), seed=20)
+    chip0 = ttnn.get_device_tensors(t)[0]
+    base_addr = int(chip0.buffer_address())
+
     tiers = weight_table._resolve_chunk_tiers(weight_table.DEFAULT_MAX_CHUNK_BYTES)
-    by_tier = weight_table._tensor_bank_chunks(t, num_banks=8, tier_sizes=tiers)
+    by_tier = weight_table._tensor_bank_chunks(chip0, num_banks=num_banks, tier_sizes=tiers)
 
     assert all(tb <= 256 * 1024 for tb in by_tier)
-    assert len(by_tier[256 * 1024]) == 8
-    assert len(by_tier[32 * 1024]) == 8
-    assert len(by_tier[4 * 1024]) == 32
-    assert len(by_tier[2 * 1024]) == 4
-
+    num_tiles = (640 // 32) * (1952 // 32)
     total_bytes = sum(tb * len(chunks) for tb, chunks in by_tier.items())
-    expected_bytes = (640 // 32) * (1952 // 32) * weight_table.BF16_TILE_BYTES
-    assert total_bytes == expected_bytes
+    assert total_bytes == num_tiles * weight_table.BF16_TILE_BYTES
 
-    # Verify bank 0 runs are strictly contiguous starting at base_addr.
+    if num_banks == 8:
+        assert len(by_tier[256 * 1024]) == 8
+        assert len(by_tier[32 * 1024]) == 8
+        assert len(by_tier[4 * 1024]) == 32
+        assert len(by_tier[2 * 1024]) == 4
+
+    tiles_on_bank0 = (num_tiles + num_banks - 1) // num_banks
     bank0_runs = sorted((off, tb) for tb, chunks in by_tier.items() for b, off in chunks if b == 0)
     cursor = base_addr
     for off, tb in bank0_runs:
         assert off == cursor
         cursor += tb
-    assert cursor == base_addr + 153 * weight_table.BF16_TILE_BYTES
+    assert cursor == base_addr + tiles_on_bank0 * weight_table.BF16_TILE_BYTES
 
 
-def test_build_weight_kv_chunk_table_noc_addr_encoding_and_slot_indexing(monkeypatch, tmp_path):
-    fake_ttnn = _make_fake_ttnn(next_addr_start=0x100000, addr_stride=0x80000)
-    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
+def test_build_weight_kv_chunk_table_readback_and_protobuf_roundtrip(tmp_path):
+    device = _device()
+    disagg = ttnn.experimental.disaggregation
+    num_banks = weight_table._num_dram_banks(device)
 
-    manifest = [
-        {"key": "a.weight", "shape": [1, 1, 512, 1024]},  # 512 tiles = 1 MiB across 8 banks (128 KiB/bank)
-        {"key": "b.weight", "shape": [1, 1, 32, 96]},  # 3 tiles = 6 KiB on banks 0, 1, 2
-    ]
-    submeshes = [_FakeMeshDevice(shape=(1, 1), num_banks=8, chip_ids=[3])]
-    slots = weight_table.allocate_weight_pads(manifest, submeshes, num_slots=2)
+    specs = {
+        "a.weight": (1, 1, 640, 1952),
+        "b.weight": (1, 1, 32, 96),
+        "c.weight": (1, 1, 17, 50),
+    }
+    expected_by_slot: list[Dict[str, torch.Tensor]] = []
+    source_by_slot: list[Dict[str, ttnn.Tensor]] = []
+    for slot_idx in range(2):
+        src_dict: Dict[str, ttnn.Tensor] = {}
+        exp_dict: Dict[str, torch.Tensor] = {}
+        for key_idx, (key, shape) in enumerate(sorted(specs.items())):
+            dev_t, host_t = _make_bf16_tensor(device, shape, seed=100 * slot_idx + key_idx + 1)
+            src_dict[key] = dev_t
+            exp_dict[key] = host_t
+        source_by_slot.append(src_dict)
+        expected_by_slot.append(exp_dict)
+
+    manifest = weight_table.extract_weight_manifest(source_by_slot[0])
+    slots = weight_table.allocate_weight_pads(manifest, device, num_slots=2)
     assert len(slots) == 2
-    assert len(fake_ttnn._state["synced_devices"]) == 1
+
+    for slot_idx in range(2):
+        for key in specs:
+            ttnn.copy(source_by_slot[slot_idx][key], slots[slot_idx][key])
+    ttnn.synchronize_device(device)
 
     pb_path = str(tmp_path / "weights.pb")
     table, summary = weight_table.build_weight_kv_chunk_table(
         slots,
-        devices=submeshes,
-        host_name="decode-0",
-        mesh_id_override=1,
+        devices=device,
+        host_name="worker-0",
         max_chunk_bytes=256 * 1024,
         pb_path=pb_path,
     )
 
-    assert summary.num_tensors == 2
+    assert summary.num_tensors == 3
     assert summary.num_slots == 2
-    assert summary.num_dram_banks == 8
-    assert summary.keys == ("a.weight", "b.weight")
-    assert summary.total_bytes == (512 + 3) * weight_table.BF16_TILE_BYTES
-    assert fake_ttnn._state["exported_pb"] == [(table, pb_path)]
+    assert summary.num_dram_banks == num_banks
+    assert summary.keys == ("a.weight", "b.weight", "c.weight")
+    assert summary.pb_path == pb_path
+    assert table.num_configs() == len(summary.tier_chunk_counts)
 
-    # Verify mesh_id_override was applied to FabricNodeId and registered with host_name.
-    assert len(table.device_groups) == 1
-    node = table.device_groups[0][0]
-    assert int(node.mesh_id) == 1
-    assert node.chip_id == 3
-    assert table.node_hosts[node] == "decode-0"
-
-    # Every config uses Snapshot tensor type and uniform chunk_size_bytes <= 256 KiB.
-    for cfg in table.configs:
-        assert cfg.tensor_type == "SNAPSHOT"
+    for cfg_id in range(table.num_configs()):
+        cfg = table.config(cfg_id)
+        assert cfg.tensor_type == disagg.KvChunkTensorType.Snapshot
         assert cfg.num_layers == 1
         assert cfg.num_slots == 2
         assert cfg.chunk_size_bytes <= 256 * 1024
 
-    # Verify noc_addr = (bank << 32) | offset encoding and distinct slot 0 vs slot 1 addresses.
-    slot0_a_addr = slots[0]["a.weight"][0].buffer_address()
-    slot1_a_addr = slots[1]["a.weight"][0].buffer_address()
-    assert slot0_a_addr != slot1_a_addr
+    if num_banks == 8:
+        tier_sizes_present = {tb for tb, _ in summary.tier_chunk_counts}
+        assert tier_sizes_present == {256 * 1024, 32 * 1024, 4 * 1024, 2 * 1024}
 
-    # For a.weight: 128 KiB per bank -> 4 * 32 KiB chunks per bank (32 chunks in the 32 KiB tier).
-    cfg_32k_id = next(i for i, c in enumerate(table.configs) if c.chunk_size_bytes == 32 * 1024)
-    for bank in range(8):
-        for chunk_i in range(4):
-            pos = bank * 4 + chunk_i
-            loc0 = table.entries[(cfg_32k_id, 0, 0, pos)]
-            loc1 = table.entries[(cfg_32k_id, 1, 0, pos)]
-            assert loc0.noc_addr == (bank << 32) | ((slot0_a_addr + chunk_i * 32 * 1024) & 0xFFFFFFFF)
-            assert loc1.noc_addr == (bank << 32) | ((slot1_a_addr + chunk_i * 32 * 1024) & 0xFFFFFFFF)
-            assert loc0.size_bytes == 32 * 1024
-            assert loc1.size_bytes == 32 * 1024
-            assert loc0.device_group_index == 0
+    node = device.get_fabric_node_id(ttnn.MeshCoordinate(0, 0))
+    assert table.get_host(node) == "worker-0"
 
-    # For b.weight: 3 tiles -> 3 chunks of 2 KiB on banks 0, 1, 2.
-    cfg_2k_id = next(i for i, c in enumerate(table.configs) if c.chunk_size_bytes == 2 * 1024)
-    slot0_b_addr = slots[0]["b.weight"][0].buffer_address()
-    for bank in range(3):
-        loc = table.entries[(cfg_2k_id, 0, 0, bank)]
-        assert loc.noc_addr == (bank << 32) | (slot0_b_addr & 0xFFFFFFFF)
-        assert loc.size_bytes == 2 * 1024
+    restored = disagg.import_from_protobuf_file(pb_path)
+    assert restored.num_configs() == table.num_configs()
+    assert restored.total_entries() == table.total_entries()
+
+    for slot_idx in range(2):
+        reconstructed = _reassemble_slot_tensors_from_table(
+            restored,
+            slots[slot_idx],
+            slot=slot_idx,
+            num_banks=num_banks,
+        )
+        for key in specs:
+            assert torch.equal(reconstructed[key], expected_by_slot[slot_idx][key]), (slot_idx, key)
+        assert not torch.equal(expected_by_slot[0]["b.weight"], expected_by_slot[1]["b.weight"])
 
 
-def test_build_weight_kv_chunk_table_rejects_bad_inputs(monkeypatch, expect_error):
-    fake_ttnn = _make_fake_ttnn()
-    monkeypatch.setattr(weight_table, "ttnn", fake_ttnn)
-    dev = _FakeMeshDevice(shape=(1, 2), num_banks=8)
+def test_build_weight_kv_chunk_table_submeshes_and_mesh_id_override():
+    device = _device()
+    manifest = [{"key": "w.weight", "shape": [1, 1, 64, 64]}]
+    slots = weight_table.allocate_weight_pads(manifest, [device], num_slots=2)
+    assert isinstance(slots[0]["w.weight"], list)
+    assert len(slots[0]["w.weight"]) == 1
 
-    # Misaligned buffer addresses across chips in the same replicated group must fail.
-    bad_tensor = _FakeTensor(
-        (1, 1, 32, 32),
-        dtype=fake_ttnn.bfloat16,
-        layout=fake_ttnn.TILE_LAYOUT,
-        memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
-        per_chip_tensors=[
-            _FakeTensor((1, 1, 32, 32), dtype="BFLOAT16", layout="TILE", memory_config="DRAM", buffer_address=0x10000),
-            _FakeTensor((1, 1, 32, 32), dtype="BFLOAT16", layout="TILE", memory_config="DRAM", buffer_address=0x20000),
-        ],
+    table, summary = weight_table.build_weight_kv_chunk_table(
+        slots,
+        devices=[device],
+        host_name="decode-0",
+        mesh_id_override=7,
     )
-    with expect_error(RuntimeError, "replicated DRAM pads must align"):
-        weight_table.build_weight_kv_chunk_table([{"w": bad_tensor}], devices=dev, host_name="prefill-0")
+    assert summary.num_slots == 2
+    orig = device.get_fabric_node_id(ttnn.MeshCoordinate(0, 0))
+    overridden = ttnn.FabricNodeId(ttnn.MeshId(7), int(orig.chip_id))
+    assert table.get_host(overridden) == "decode-0"
 
-    # Non-tile-multiple max_chunk_bytes must fail.
-    with expect_error(ValueError, "positive multiple of 2048"):
+
+def test_build_weight_kv_chunk_table_rejects_bad_inputs():
+    device = _device()
+    t_32x32, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=30)
+    t_32x32_b, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=31)
+    t_32x96, _ = _make_bf16_tensor(device, (1, 1, 32, 96), seed=32)
+    t_16x32, _ = _make_bf16_tensor(device, (1, 1, 16, 32), seed=33)
+
+    with pytest.raises(ValueError, match="positive multiple of 2048"):
         weight_table.build_weight_kv_chunk_table(
-            [{"w": bad_tensor}], devices=dev, host_name="prefill-0", max_chunk_bytes=1000
+            [{"w": t_32x32}], devices=device, host_name="worker-0", max_chunk_bytes=1000
         )
 
-    # Mismatched keys across slots must fail.
-    t_ok = fake_ttnn.zeros(
-        (1, 1, 32, 32),
-        dtype=fake_ttnn.bfloat16,
-        layout=fake_ttnn.TILE_LAYOUT,
-        device=dev,
-        memory_config=fake_ttnn.DRAM_MEMORY_CONFIG,
-    )
-    with expect_error(ValueError, "slot 1 keys differ"):
-        weight_table.build_weight_kv_chunk_table([{"w0": t_ok}, {"w1": t_ok}], devices=dev, host_name="prefill-0")
+    with pytest.raises(ValueError, match="slot 1 keys differ"):
+        weight_table.build_weight_kv_chunk_table(
+            [{"w0": t_32x32}, {"w1": t_32x32_b}], devices=device, host_name="worker-0"
+        )
+
+    # Swapping shapes between keys across slots preserves aggregate tier counts but must fail.
+    with pytest.raises(ValueError, match="shape/padded_shape"):
+        weight_table.build_weight_kv_chunk_table(
+            [{"a": t_32x32, "b": t_32x96}, {"a": t_32x96, "b": t_32x32_b}],
+            devices=device,
+            host_name="worker-0",
+        )
+
+    # Same padded_shape (1, 1, 32, 32) but different logical shape across slots must fail.
+    with pytest.raises(ValueError, match="shape/padded_shape"):
+        weight_table.build_weight_kv_chunk_table(
+            [{"a": t_16x32}, {"a": t_32x32}],
+            devices=device,
+            host_name="worker-0",
+        )
+
+    # Mismatched shape across replicas in the same slot must fail.
+    with pytest.raises(ValueError, match="shape/padded_shape"):
+        weight_table.build_weight_kv_chunk_table(
+            [{"w": [t_32x32, t_32x96]}],
+            devices=[device, device],
+            host_name="worker-0",
+        )
+
+    # Misaligned buffer addresses across chips in the same replicated group must fail.
+    assert int(t_32x32.buffer_address()) != int(t_32x32_b.buffer_address())
+    with pytest.raises(RuntimeError, match="replicated DRAM pads must align"):
+        weight_table.build_weight_kv_chunk_table(
+            [{"w": [t_32x32, t_32x32_b]}],
+            devices=[device, device],
+            host_name="worker-0",
+        )
+
+
+def test_replicated_multi_chip_mesh_and_sharded_rejection(fresh_device_mesh):
+    with fresh_device_mesh((1, 2), ("dp", "tp"), what="weight_table 1x2"):
+        device = _device()
+
+        sharded = ttnn.from_torch(
+            torch.randn((1, 1, 32, 64), dtype=torch.bfloat16),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=device,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.shard_tensor_to_mesh_mapper(device, dim=3),
+        )
+        with pytest.raises(ValueError, match="not fully replicated"):
+            weight_table.validate_weight_tensor("w.sharded", sharded)
+
+        src, expected = _make_bf16_tensor(device, (1, 1, 64, 128), seed=40)
+        manifest = weight_table.extract_weight_manifest({"w": src})
+        slots = weight_table.allocate_weight_pads(manifest, device, num_slots=1)
+        ttnn.copy(src, slots[0]["w"])
+        ttnn.synchronize_device(device)
+
+        table, summary = weight_table.build_weight_kv_chunk_table(slots, devices=device, host_name="mesh-0")
+        assert summary.num_tensors == 1
+        reconstructed = _reassemble_slot_tensors_from_table(
+            table,
+            slots[0],
+            slot=0,
+            num_banks=weight_table._num_dram_banks(device),
+        )
+        assert torch.equal(reconstructed["w"], expected)

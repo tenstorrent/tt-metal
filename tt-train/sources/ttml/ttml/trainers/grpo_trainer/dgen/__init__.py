@@ -2,13 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""TT-D-Gen integration for GRPO RL training (zero-MPI weight & rollout transport).
-
-- :mod:`.weight_table`: maps fixed-address DRAM-interleaved weight staging pads
-  onto ``ttnn.experimental.disaggregation.KvChunkAddressTable`` protobufs so
-  unmodified ``tt-d-gen`` ``kv_manager`` transfers model weights directly chip-to-chip
-  via DRISC ``DmkDeviceIO`` + Mooncake ``TransferEngine``.
-"""
+"""Disaggregated weight staging and chunk address table utilities for GRPO training."""
 
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,

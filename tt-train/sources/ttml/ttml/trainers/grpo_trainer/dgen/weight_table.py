@@ -4,28 +4,18 @@
 
 """Export DRAM-interleaved model weight staging pads as a ``KvChunkAddressTable``.
 
-Each weight tensor in ``weights_ref_hf_dict(model)`` (and consumed by
-``tt-transformers``' ``Transformer.update_weights(hf_state_dict, hf_rope=False)``)
-is a 4D ``(1, 1, H, W)`` ``bfloat16`` ``TILE_LAYOUT`` ``DRAM_MEMORY_CONFIG`` tensor,
-replicated across every chip in the mesh.
+Each weight tensor is a 4D ``(1, 1, H, W)`` ``bfloat16`` ``TILE_LAYOUT``
+``DRAM_MEMORY_CONFIG`` tensor, replicated across every chip in the mesh.
 
 In tt-metal's DRAM-interleaved allocator, tile page ``p`` lives on DRAM bank
 ``b = p % num_banks`` at bank offset ``base_addr + (p // num_banks) * 2048``.
-Each bank therefore holds one contiguous byte run ``[base_addr, base_addr + bank_bytes)``
-(always 2048-byte aligned, hence 64-byte aligned for Blackhole NIU).
+Each bank holds one contiguous 2048-byte-aligned run ``[base_addr, base_addr + bank_bytes)``.
 
-``tt-d-gen``'s ``kv_manager`` requires every chunk within a single table config to
-have ``loc.size_bytes == config.chunk_size_bytes`` (no mixed chunk sizes within one
-config). To satisfy that invariant while keeping >=98% of model bytes in large 256 KiB
-chunks (and zero padding past any tensor's allocated DRAM buffer), we decompose each
-bank run greedily across descending power-of-2 tile-aligned size tiers (default:
-``256 KiB``, ``32 KiB``, ``4 KiB``, ``2 KiB``) and store each non-empty tier as its
-own ``KvChunkTensorType.Snapshot`` config in one multi-config ``KvChunkAddressTable``.
-Because ``kv_manager`` expands every ``Snapshot`` config to its full
-``[0, max_sequence_length)`` extent regardless of the command's position window, a
-single ``POST /migrate`` over ``layer=[0, 1), pos=[0, 1)`` streams 100% of the model's
-weights directly from trainer chip DRAM to rollout chip DRAM via DRISC ``DmkDeviceIO``
-+ Mooncake ``TransferEngine``.
+Because each ``KvChunkAddressTableConfig`` requires a uniform ``chunk_size_bytes``,
+each bank run is decomposed greedily across descending tile-aligned size tiers
+(default: ``256 KiB``, ``32 KiB``, ``4 KiB``, ``2 KiB``), storing each non-empty tier
+as a ``KvChunkTensorType.Snapshot`` config in one multi-config ``KvChunkAddressTable``
+with zero padding past any tensor's allocated DRAM buffer.
 """
 
 from __future__ import annotations
@@ -36,14 +26,12 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import ttnn
 
+from ..remote_rollout.weight_bridge import _manifest_entries, _validate_source_tensor
+
 TILE_HEIGHT = 32
 TILE_WIDTH = 32
-BF16_TILE_BYTES = TILE_HEIGHT * TILE_WIDTH * 2  # 2048 bytes per 32x32 bf16 tile
-# 256 KiB (128 tiles) per primary chunk: cleanly fits inside any >=4 MiB staging slab and
-# pipelines smoothly through DmkDeviceIO's 512 KiB max-run coalescer.
+BF16_TILE_BYTES = TILE_HEIGHT * TILE_WIDTH * 2
 DEFAULT_MAX_CHUNK_BYTES = 256 * 1024
-# Fixed-size tiers (descending multiples of BF16_TILE_BYTES) used to decompose arbitrary
-# per-bank tile runs into uniform-size Snapshot configs accepted by unmodified kv_manager.
 DEFAULT_CHUNK_TIERS: Tuple[int, ...] = (256 * 1024, 32 * 1024, 4 * 1024, BF16_TILE_BYTES)
 
 
@@ -63,23 +51,16 @@ class WeightTableSummary:
 
 
 def validate_weight_tensor(key: str, tensor: "ttnn.Tensor") -> None:
-    """Validate that ``tensor`` matches the bf16/TILE/DRAM-interleaved contract."""
-    if tensor.dtype != ttnn.bfloat16:
-        raise ValueError(f"weight {key!r}: expected bfloat16, got {tensor.dtype}")
-    if tensor.layout != ttnn.TILE_LAYOUT:
-        raise ValueError(f"weight {key!r}: expected TILE_LAYOUT, got {tensor.layout}")
-    if tensor.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
-        raise ValueError(f"weight {key!r}: expected DRAM_MEMORY_CONFIG, got {tensor.memory_config()}")
+    """Validate that ``tensor`` matches the replicated bf16/TILE/DRAM-interleaved contract."""
+    _validate_source_tensor(key, tensor)
 
 
 def extract_weight_manifest(weights: Mapping[str, "ttnn.Tensor"]) -> List[Dict[str, Any]]:
-    """Return a deterministic, JSON-serializable manifest of ``(key, shape)`` entries."""
-    manifest: List[Dict[str, Any]] = []
-    for key in sorted(weights.keys()):
-        tensor = weights[key]
-        validate_weight_tensor(key, tensor)
-        manifest.append({"key": key, "shape": [int(d) for d in tensor.shape]})
-    return manifest
+    """Return a deterministic, JSON-serializable manifest of weight entries."""
+    keys = sorted(weights.keys())
+    for key in keys:
+        validate_weight_tensor(key, weights[key])
+    return _manifest_entries(dict(weights), keys)
 
 
 def allocate_weight_pads(
@@ -91,8 +72,7 @@ def allocate_weight_pads(
     """Allocate ``num_slots`` fixed-address DRAM weight staging pads.
 
     ``devices`` may be a single ``ttnn.MeshDevice`` (returning ``slots[slot][key] = ttnn.Tensor``)
-    or a sequence of per-DP ``[1, 1]`` submesh ``ttnn.MeshDevice``s (returning
-    ``slots[slot][key] = [ttnn.Tensor, ...]``, one per submesh).
+    or a sequence of submesh ``ttnn.MeshDevice``s (returning ``slots[slot][key] = [ttnn.Tensor, ...]``).
     """
     if num_slots < 1:
         raise ValueError(f"num_slots must be >= 1, got {num_slots}")
@@ -107,13 +87,15 @@ def allocate_weight_pads(
         for entry in manifest:
             key = str(entry["key"])
             shape = [int(d) for d in entry["shape"]]
+            dtype = getattr(ttnn.DataType, entry["dtype"]) if "dtype" in entry else ttnn.bfloat16
+            layout = getattr(ttnn.Layout, entry["layout"]) if "layout" in entry else ttnn.TILE_LAYOUT
             tensors = [
-                ttnn.zeros(
-                    shape,
-                    dtype=ttnn.bfloat16,
-                    layout=ttnn.TILE_LAYOUT,
-                    device=dev,
-                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                ttnn.allocate_tensor_on_device(
+                    ttnn.Shape(shape),
+                    dtype,
+                    layout,
+                    dev,
+                    ttnn.DRAM_MEMORY_CONFIG,
                 )
                 for dev in dev_list
             ]
@@ -185,14 +167,18 @@ def _fabric_node_ids_for_device(device: Any, mesh_id_override: Optional[int]) ->
     return nodes
 
 
+def _mesh_tensors(pad_value: Any) -> List["ttnn.Tensor"]:
+    if isinstance(pad_value, (list, tuple)):
+        return list(pad_value)
+    return [pad_value]
+
+
 def _single_device_tensors(pad_value: Any) -> List["ttnn.Tensor"]:
     """Flatten a pad entry (single MeshDevice tensor or list of submesh tensors) to per-chip tensors."""
-    if isinstance(pad_value, (list, tuple)):
-        out: List["ttnn.Tensor"] = []
-        for t in pad_value:
-            out.extend(ttnn.get_device_tensors(t))
-        return out
-    return list(ttnn.get_device_tensors(pad_value))
+    out: List["ttnn.Tensor"] = []
+    for t in _mesh_tensors(pad_value):
+        out.extend(ttnn.get_device_tensors(t))
+    return out
 
 
 def build_weight_kv_chunk_table(
@@ -210,18 +196,16 @@ def build_weight_kv_chunk_table(
     ----------
     slot_pads:
         Sequence of ``num_slots`` pad dicts (``slots[slot_idx][key]``). All slots must
-        hold the exact same keys and tensor shapes; DRAM buffer addresses may differ
-        across slots (and even across chips in a DP group — each chip's address is
-        recorded accurately).
+        hold the exact same keys and tensor shapes (logical and padded) across every
+        replica. DRAM buffer addresses may differ across slots, but must match across
+        all chips in the replicated device group for a given slot and key.
     devices:
         Single ``ttnn.MeshDevice`` or sequence of ``ttnn.MeshDevice``s matching ``slot_pads``.
     host_name:
-        Table host string matching the ``kv_manager`` instance's ``KVM_ID`` (or hashed
-        ``KV_MANAGER_TABLE_HOST``).
+        Host identifier registered for every ``FabricNodeId`` in the table.
     mesh_id_override:
-        Optional mesh ID override to match ``print_local_device_map --mesh-id N`` so
-        sender and receiver formations have distinct ``(mesh_id, chip_id)`` identities
-        when running on the same physical host.
+        Optional mesh ID override applied to each ``FabricNodeId`` when distinct
+        ``(mesh_id, chip_id)`` identities are needed for sender and receiver meshes.
     max_chunk_bytes:
         Maximum byte length of a single chunk entry (must be a multiple of 2048).
     pb_path:
@@ -234,35 +218,44 @@ def build_weight_kv_chunk_table(
 
     disagg = ttnn.experimental.disaggregation
     dev_list = list(devices) if isinstance(devices, (list, tuple)) else [devices]
+    if not dev_list:
+        raise ValueError("devices must be non-empty")
     num_banks = _num_dram_banks(dev_list[0])
     keys = tuple(sorted(slot_pads[0].keys()))
     if not keys:
         raise ValueError("slot_pads[0] has no weight keys")
 
-    # Collect per-chip FabricNodeIds in the exact same order as _single_device_tensors().
     fabric_nodes: List[Any] = []
     for dev in dev_list:
         fabric_nodes.extend(_fabric_node_ids_for_device(dev, mesh_id_override))
 
-    # Pre-compute per-tier chunk layout per slot and verify uniform counts across slots.
-    # For replicated tensors allocated identically across chips, all chips share the same
-    # per-tensor buffer_address; verify that invariant so a single DeviceGroup covers all chips.
     tier_sizes = _resolve_chunk_tiers(max_chunk_bytes)
+    expected_shapes: Dict[str, Tuple[Tuple[int, ...], Tuple[int, ...]]] = {}
     per_slot_tiers: List[Dict[int, List[Tuple[int, int]]]] = []
     for slot_idx, pad_dict in enumerate(slot_pads):
         if tuple(sorted(pad_dict.keys())) != keys:
             raise ValueError(f"slot {slot_idx} keys differ from slot 0")
         slot_tiers: Dict[int, List[Tuple[int, int]]] = {tb: [] for tb in tier_sizes}
         for key in keys:
+            for mesh_tensor in _mesh_tensors(pad_dict[key]):
+                validate_weight_tensor(key, mesh_tensor)
             chip_tensors = _single_device_tensors(pad_dict[key])
             if len(chip_tensors) != len(fabric_nodes):
                 raise RuntimeError(
                     f"slot {slot_idx} key {key!r}: got {len(chip_tensors)} chip tensors for {len(fabric_nodes)} nodes"
                 )
-            validate_weight_tensor(key, chip_tensors[0])
             ref_addr = int(chip_tensors[0].buffer_address())
-            for ci, ct in enumerate(chip_tensors[1:], start=1):
-                if int(ct.buffer_address()) != ref_addr:
+            for ci, ct in enumerate(chip_tensors):
+                validate_weight_tensor(key, ct)
+                ct_shapes = (tuple(int(d) for d in ct.shape), tuple(int(d) for d in ct.padded_shape))
+                if key not in expected_shapes:
+                    expected_shapes[key] = ct_shapes
+                elif ct_shapes != expected_shapes[key]:
+                    raise ValueError(
+                        f"slot {slot_idx} key {key!r} chip {ci}: shape/padded_shape {ct_shapes} "
+                        f"!= slot 0 {expected_shapes[key]}"
+                    )
+                if ci > 0 and int(ct.buffer_address()) != ref_addr:
                     raise RuntimeError(
                         f"slot {slot_idx} key {key!r}: chip {ci} buffer_address 0x{int(ct.buffer_address()):x} "
                         f"!= chip 0 0x{ref_addr:x} (replicated DRAM pads must align across chips in one group)"
