@@ -303,9 +303,6 @@ XFAIL: dict[str, dict[str, str]] = {
     "ttnn.gelu": {
         "03_1x1x56x32_bf16_hs-l1_014307": "Gen2 forbids self-looped DM DFB 'in_shard' (kernel 'reader')",
     },
-    "ttnn.group_norm": {
-        "00_1x1x64x32_bf16_i-dram_e5b16b": "group_norm use_welford=True is Wormhole/Blackhole only",
-    },
     "ttnn.gt": {
         "01_32x32_i32_i-dram_b06536": "binary_ng Quasar gate: GT i32 TILE with b scalar, broadcast NONE",
     },
