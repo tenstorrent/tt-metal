@@ -33,9 +33,9 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow, StageWindow
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import loop_pass2_layers, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
@@ -70,7 +70,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map. Pass 1's top-k sets are
         # numbered by the model's own map (pass1_index_set), so keep it too.
         self._loop_passes = None if loop_passes is None else tuple(loop_passes)
-        self._stage_window = StageWindow()
+        self.sliding_window_cache: SlidingWindowCache | None = None
         self._model_config = config
         config = stage_config(config, self._loop_passes)
         # A stage running pass 2 uses the same physical stride for all layers.
@@ -118,14 +118,16 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # MTP follows all logical passes even though its local cache follows the physical layers.
         return len(self._ack_positions)
 
-    @property
-    def shared_window(self) -> SharedWindow | None:
-        return self._stage_window.window
+    def _get_sliding_window_cache(self, mla: TtGlm54LoopMLA) -> SlidingWindowCache:
+        """Use the first loop MLA's resolved geometry. History belongs to this transformer alone."""
+        if self.sliding_window_cache is None:
+            self.sliding_window_cache = SlidingWindowCache(mla)
+        return self.sliding_window_cache
 
     def _layer_mla_cls(self, layer_idx: int):
         if layer_idx not in self._pass2_layers:
             return super()._layer_mla_cls(layer_idx)
-        return functools.partial(TtGlm54LoopMLA, window_factory=self._stage_window)
+        return functools.partial(TtGlm54LoopMLA, get_sliding_window_cache=self._get_sliding_window_cache)
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.

@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""GLM-5.4 loop layer attention: ttMLA plus loop pass 2's two-bank attention (A2-A6, ``tt.mla.two_bank``).
+"""GLM-5.4 loop layer attention: ttMLA plus loop pass 2's two-bank attention (A2-A6, ``tt.glm54.two_bank_index``).
 
 A loop layer runs pass 1 as a GLM-5.3 layer (``forward``) and pass 2 with the same weights
 (``forward(..., indexer_indices=<set>, attention=partial(pass2_attention, index_set=<its number>))``):
@@ -18,10 +18,10 @@ from dataclasses import dataclass
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import StageWindow
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import TwoBankIndex, window_kv_format
 from models.demos.deepseek_v3_d_p.tt.mla.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import TwoBankIndex, window_kv_format
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCache
 
 
@@ -40,11 +40,11 @@ class _HistoryPrefetch:
 class TtGlm54LoopMLA(ttMLA):
     """A GLM-5.4 loop layer's MLA on a stage that runs loop pass 2 (one rank, or G2)."""
 
-    def __init__(self, *args, window_factory: StageWindow, **kwargs):
+    def __init__(self, *args, get_sliding_window_cache: Callable[[TtGlm54LoopMLA], SlidingWindowCache], **kwargs):
         super().__init__(*args, **kwargs)
         self._two_bank = self._build_two_bank_index()
-        self._window = window_factory(self)
-        if self._window.overlap:
+        self._sliding_window_cache = get_sliding_window_cache(self)
+        if self._sliding_window_cache.overlap:
             self._history_manager = self._dispatch.history_prefetch_manager()
 
     def _pass2_distinct_rows(self) -> int:
@@ -60,7 +60,7 @@ class TtGlm54LoopMLA(ttMLA):
         return min(self.max_seq_len, max(super()._sparse_kv_gather_rows(), -(-pass2_rows // slab) * slab))
 
     def _build_two_bank_index(self):
-        """Pass 2's index math (two_bank.py), shared with the mesh's other pass-2 layers, and its workspace placement."""
+        """Pass 2's index math (two_bank_index.py), shared with the mesh's other pass-2 layers, and its workspace placement."""
         if not (self._has_indexer and self.is_chunked and not self.kv_only):
             raise ValueError(f"loop pass-2 layer {self.layer_idx} must be a chunked, non-kv-only sparse layer")
         if self._dispatch is None:
@@ -114,7 +114,7 @@ class TtGlm54LoopMLA(ttMLA):
     def _kv_send(self, storage, output, plan, part, slot):
         # Pass 1 on SC1 still uses the physical cache alone.
         if plan.max_rows > self.max_seq_len:
-            slot = dict(slot, workspace=self._window.workspace)
+            slot = dict(slot, workspace=self._sliding_window_cache.workspace)
         return super()._kv_send(storage, output, plan, part, slot)
 
     def _beside_prefetch(self, prefetch, attention):
@@ -146,7 +146,7 @@ class TtGlm54LoopMLA(ttMLA):
         prepare_next: bool = False,
         **_,
     ):
-        """Loop pass-2 attention core (A2-A6, two_bank.py; ttMLA's attention-core signature): this chunk's KV goes to
+        """Loop pass-2 attention core (A2-A6, two_bank_index.py; ttMLA's attention-core signature): this chunk's KV goes to
         the shared workspace, then one sparse KV dispatch of [window ids | injected pass-1 top-k]
         and one sparse_sdpa over the sent rows. next_step == PresendStep(layer_offset=1) (the caller's word that the
         next layer runs pass 2 on this chunk with the same top-k set): beside this attention, pre-send that layer's
@@ -181,10 +181,10 @@ class TtGlm54LoopMLA(ttMLA):
             ]
         local_layer = self.layer_idx - self.config.loop_first_layer
         if not window_prepared:
-            self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.RESTORE)
+            self._sliding_window_cache.restore(metadata, local_layer)
         if writer_metadata is None:
             writer_metadata = index.workspace_metadata(metadata)
-        self._window.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
+        self._sliding_window_cache.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
 
@@ -225,9 +225,11 @@ class TtGlm54LoopMLA(ttMLA):
         )
         # Only a scheduled successor can consume a prepared workspace. The
         # first restore, last save and standalone calls stay serial.
-        overlap = prepare_next and self._window.overlap
+        overlap = prepare_next and self._sliding_window_cache.overlap
         if overlap:
-            prefetch = _HistoryPrefetch(lambda: self._window.save(metadata, local_layer, True), prefetch)
+            prefetch = _HistoryPrefetch(
+                lambda: self._sliding_window_cache.save(metadata, local_layer, prepare_next=True), prefetch
+            )
         out = self._finish_sparse_chunked_attn(
             tt_q=tt_q,
             kvpe_dev=MlaKvCache(format=kvpe_cache.format, storage=compact, geometry=kvpe_cache.geometry),
@@ -238,7 +240,7 @@ class TtGlm54LoopMLA(ttMLA):
             prefetch=prefetch,
         )
         if not overlap:
-            self._window.save(metadata, local_layer, prepare_next)
+            self._sliding_window_cache.save(metadata, local_layer, prepare_next=prepare_next)
         if host_metadata:
             for t in metadata:
                 ttnn.deallocate(t)
@@ -253,7 +255,7 @@ class TtGlm54LoopMLA(ttMLA):
             # Short contexts need two virtual-sized buffers. On G2 the
             # physical gather buffer would otherwise be allocated and idle.
             return self._dispatch.compact_buffer(
-                1 if parity is None else parity, self._window.workspace, **self._pass2_dispatch_geometry
+                1 if parity is None else parity, self._sliding_window_cache.workspace, **self._pass2_dispatch_geometry
             )
         dense = self._sparse_kv_gather_buffer
         if parity is None:

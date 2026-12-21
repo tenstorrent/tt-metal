@@ -9,7 +9,7 @@ TtGlm54Runtime per stage on one 8x4 mesh, chained in process the way the runner 
 plus the undivided runtime (all four layers, both passes) the stages are compared with. The reduced schedule is
 the 106-pass one in small: 6 positions, split (0,1) (1,2) (3,2) (5,1) by ``pass_schedule``.
 
-Pass 2 is the two-bank attention (tt/mla/two_bank.py) on both the stages and the undivided runtime, and the stages
+Pass 2 is the two-bank attention (tt/glm54/two_bank_index.py) on both the stages and the undivided runtime, and the stages
 carry nothing but the activation and the loop handoff (G1 -> G2: pass 1's KVPE rows and top-k sets), so every stage
 equals the undivided run block for block.
 
@@ -109,8 +109,8 @@ def _same(a: list, b: list) -> bool:
 def _cache_bits(caches: MlaKvCaches, model) -> list[torch.Tensor]:
     """Every device's copy of a stage's caches: KVPE, then the index cache if the stage has one."""
     bits = _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
-    if model.shared_window is not None:
-        bits.extend(_raw(model.shared_window.history))
+    if model.sliding_window_cache is not None:
+        bits.extend(_raw(model.sliding_window_cache.history))
     return bits
 
 
@@ -240,12 +240,20 @@ def _record(rt, slot, start, end):
     return rt._meta_words_dev((slot, start, end))
 
 
+def _check_sliding_window_ownership(rig):
+    full = rig.rt["U"].model.sliding_window_cache
+    g2 = rig.rt["G2"].model.sliding_window_cache
+    assert all(rig.rt[name].model.sliding_window_cache is None for name in ("G0", "G1", "G3"))
+    assert full.workspace.buffer_address() == g2.workspace.buffer_address()
+    assert full.history.buffer_address() != g2.history.buffer_address()
+
+
 def _check_g2_completion(rig):
     """Inspect the live slot at the actual eager ack and enforce ack before FFN."""
     from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import cache_bytes, workspace_rows
 
     model = rig.rt["G2"].model
-    window = model.shared_window
+    window = model.sliding_window_cache
     sink = rig.sinks["G2"]
     complete = sink.layers_completed
     pending = []
@@ -307,6 +315,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     rig = _Rig(mesh_device, device_params, num_links, config, weights, use_trace=False, names=["U", *STAGES])
     rt = rig.rt
     _stage("eager runtimes built and compiled", t0, mesh_device)
+    _check_sliding_window_ownership(rig)
     _check_g2_completion(rig)
     g2_forward = rt["G2"].model.forward
     g2_bank_a = {}

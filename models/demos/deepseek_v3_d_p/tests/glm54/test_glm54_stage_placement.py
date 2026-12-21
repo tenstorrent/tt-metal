@@ -27,7 +27,7 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     stage_indexer_types,
 )
 from models.demos.deepseek_v3_d_p.reference.glm_5_4_config import glm_5_4_hf_config
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import pass1_index_set
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
 G0, G1, G2, G3 = (0, 26), (26, 28), (54, 28), (82, 24)

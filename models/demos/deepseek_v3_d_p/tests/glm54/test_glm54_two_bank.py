@@ -51,12 +51,12 @@ from models.demos.deepseek_v3_d_p.tests.glm_synthetic_weights import glm_random_
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import StageWindow
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS, TwoBankIndex, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.indexer import num_full_indexer_layers
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS, TwoBankIndex, pass1_index_set
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache, striped_cache_to_host
@@ -250,12 +250,13 @@ class _Stage:
         )
         self.pass1 = {L: ttMLA(self.config, self.weights[L], mesh_device, layer_idx=L, **common) for L in LOOP_LAYERS}
         p2 = _pass2_config(self.config)
-        stage_window = StageWindow()
+        self.window = SlidingWindowCache(self.pass1[LOOP_LAYERS[0]])
         self.pass2 = {
-            L: TtGlm54LoopMLA(p2, self.weights[L], mesh_device, layer_idx=L, window_factory=stage_window, **common)
+            L: TtGlm54LoopMLA(
+                p2, self.weights[L], mesh_device, layer_idx=L, get_sliding_window_cache=lambda _: self.window, **common
+            )
             for L in LOOP_LAYERS
         }
-        self.window = self.pass2[LOOP_LAYERS[0]]._window
         self.cache = init_mla_kv_cache(
             cache_format=self.kv_format,
             hf_config=self.config,

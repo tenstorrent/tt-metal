@@ -18,7 +18,7 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_mla_kv_cache
 
 
 @dataclass(frozen=True)
-class WindowLayout:
+class SlidingWindowLayout:
     slots: int
     layers: int
     chunk: int
@@ -47,12 +47,12 @@ class WindowLayout:
         return owner, local * self.window
 
 
-class SharedWindow:
+class SlidingWindowCache:
     """Stage-owned history and mesh-owned serial workspace, initialized before capture."""
 
     def __init__(self, mla):
         config, mesh = mla.config, mla.mesh_device
-        self.layout = layout = WindowLayout(
+        self.layout = layout = SlidingWindowLayout(
             mla.slot_num,
             config.loop_last_layer - config.loop_first_layer + 1,
             mla.active_seq_len,
@@ -61,7 +61,7 @@ class SharedWindow:
         )
         self.sp_axis = mla.sp_axis
         if mla.tp_shard_kv_axis is None:
-            raise ValueError("Shared window requires TP-deduplicated KV")
+            raise ValueError("Sliding window cache requires TP-deduplicated KV")
 
         def allocate(rows):
             return init_mla_kv_cache(
@@ -84,11 +84,14 @@ class SharedWindow:
         grid = mesh.compute_with_storage_grid_size()
         self.overlap = (grid.x, grid.y) == (12, 10)
 
-    def save(self, metadata, layer: int, prepare_next: bool) -> None:
-        mode = ttnn.experimental.WindowTransfer
-        self.transfer(metadata, layer, mode.SAVE_RESTORE if prepare_next else mode.SAVE)
+    def restore(self, metadata, layer: int) -> None:
+        self._transfer(metadata, layer, ttnn.experimental.WindowTransfer.RESTORE)
 
-    def transfer(self, metadata, layer, mode):
+    def save(self, metadata, layer: int, prepare_next: bool = False) -> None:
+        mode = ttnn.experimental.WindowTransfer
+        self._transfer(metadata, layer, mode.SAVE_RESTORE if prepare_next else mode.SAVE)
+
+    def _transfer(self, metadata, layer: int, mode: ttnn.experimental.WindowTransfer) -> None:
         # The kernel uses layers as the slot stride. Never address a padding entry.
         next_layer = layer + int(mode == ttnn.experimental.WindowTransfer.SAVE_RESTORE)
         if layer < 0 or next_layer >= self.layout.layers:
@@ -119,15 +122,3 @@ class SharedWindow:
             tp_axis=tp_axis,
             rope=rope,
         )
-
-
-class StageWindow:
-    """Allocate once from the first loop MLA's geometry, never across transformers."""
-
-    def __init__(self) -> None:
-        self.window: SharedWindow | None = None
-
-    def __call__(self, mla) -> SharedWindow:
-        if self.window is None:
-            self.window = SharedWindow(mla)
-        return self.window

@@ -3,6 +3,7 @@
 
 """Shared-window layout, exact encoded transfers and traced packed writer checks."""
 
+import functools
 from itertools import count
 
 import pytest
@@ -26,21 +27,21 @@ from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import (
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
 from models.demos.deepseek_v3_d_p.tests.measure.determinism import check_determinism
 from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import WindowLayout
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS, TwoBankIndex
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowLayout
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS, TwoBankIndex
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_mla_kv_cache
 
 _WINDOW_MESHES = pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(rows=(8, 4)), indirect=True)
 
 
 def test_window_layout(expect_error):
-    half = WindowLayout(33, 28, 2560, chips=16)
+    half = SlidingWindowLayout(33, 28, 2560, chips=16)
     assert half.history_rows == 8448
     assert half.entry(0, 15) == (15, 0)
     assert half.entry(0, 16) == (0, 128)
     assert half.entry(1, 27) == (11, 384)
 
-    layout = WindowLayout(33, 28, CHUNK)
+    layout = SlidingWindowLayout(33, 28, CHUNK)
     assert layout.history_rows == 4224
     for slot in range(layout.slots):
         for layer in range(layout.layers):
@@ -50,10 +51,10 @@ def test_window_layout(expect_error):
             layout.entry(slot, layer)
     for args in [(0, 28, CHUNK), (1, 0, CHUNK), (1, 28, CHUNK, 8), (1, 28, CHUNK, 32, 64)]:
         with expect_error(ValueError, "Unsupported history geometry"):
-            WindowLayout(*args)
+            SlidingWindowLayout(*args)
     for chunk in (1024, CHUNK - 32):
         with expect_error(ValueError, "whole 32-row stripes"):
-            WindowLayout(1, 28, chunk)
+            SlidingWindowLayout(1, 28, chunk)
 
 
 @pytest.mark.parametrize("history_first", [False, True])
@@ -84,7 +85,6 @@ def test_history_transfer(mesh_device, expect_error):
     mesh = mesh_device
     state = window_state(mesh)
     chunk = state.layout.chunk
-    mode = ttnn.experimental.WindowTransfer
     h = state.history
     expected = cache_bytes(h, mesh)
     assert not expected.any()
@@ -116,13 +116,13 @@ def test_history_transfer(mesh_device, expect_error):
         meta = [replicated_uint32_scalar(mesh, v) for v in (slot, s, e)] + [None]
         owner, base = state.layout.entry(slot, layer)
         before = poison()
-        state.transfer(meta, layer, mode.RESTORE)
+        state.restore(meta, layer)
         if not s:
             expected[owner, base : base + 128].zero_()
         prev = torch.arange(max(0, s - 127), s)
         before[workspace_rows(s, prev, chunk)] = expected[owner, base + prev % 128]
         assert torch.equal(before, cache_bytes(state.workspace, mesh)), ("restore", slot, layer, s)
-        state.transfer(meta, layer, mode.SAVE)
+        state.save(meta, layer)
         fresh = torch.arange(max(s, e - 128), e)
         expected[owner, base + fresh % 128] = before[workspace_rows(s, fresh, chunk)]
         assert torch.equal(expected, cache_bytes(h, mesh)), ("save", slot, layer, s)
@@ -155,16 +155,16 @@ def test_history_transfer(mesh_device, expect_error):
             reset_rows(state.workspace, tensors[tag])
             before[:, :STRIPE] = patterns[tag]
             if tag == layer:
-                state.transfer(save, layer, mode.SAVE)
+                state.save(save, layer)
                 expected[owner, base + fresh % 128] = before[workspace_rows(s, fresh, chunk)]
-        state.transfer(restore, layer, mode.RESTORE)
+        state.restore(restore, layer)
         before[workspace_rows(e, prev, chunk)] = expected[owner, base + prev % 128]
     assert torch.equal(expected, cache_bytes(h, mesh))
     assert torch.equal(before, cache_bytes(state.workspace, mesh))
 
     # Capture once. Vary slots on the same owner and check every unselected entry, including padding.
     with expect_error(IndexError, "28"):
-        state.transfer(save, 27, mode.SAVE_RESTORE)
+        state.save(save, 27, prepare_next=True)
     for layer in (0, 15, 26):  # On 4x4, layer 15 restores layer 16 from chip 0.
         meta = [replicated_uint32_scalar(mesh, v) for v in (0, 0, 0)]
         owner, base = state.layout.entry(0, layer + 1)
@@ -184,7 +184,7 @@ def test_history_transfer(mesh_device, expect_error):
                 prev = torch.arange(max(0, s - 127), s)
                 if s:
                     start = max(0, s - 128)
-                    state.transfer([replicated_uint32_scalar(mesh, v) for v in (slot, start, s)], layer + 1, mode.SAVE)
+                    state.save([replicated_uint32_scalar(mesh, v) for v in (slot, start, s)], layer + 1)
                     rows = torch.arange(start, s)
                     expected[src, pos + rows % 128] = seed[workspace_rows(start, rows, chunk)]
                 else:
@@ -203,8 +203,8 @@ def test_history_transfer(mesh_device, expect_error):
     # Reject invalid device metadata before accessing either allocation.
     for invalid in [(33, 0, 32), (0, 32, 0), (0, 0, chunk + 1)]:
         meta = [replicated_uint32_scalar(mesh, v) for v in invalid]
-        for transfer in (mode.RESTORE, mode.SAVE, mode.SAVE_RESTORE):
-            state.transfer(meta, 0, transfer)
+        for transfer in (state.restore, state.save, functools.partial(state.save, prepare_next=True)):
+            transfer(meta, 0)
             assert torch.equal(expected, cache_bytes(h, mesh))
             assert torch.equal(before, cache_bytes(state.workspace, mesh))
 

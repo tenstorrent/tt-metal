@@ -11,8 +11,8 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import glm54_reduced_config
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
@@ -61,7 +61,7 @@ def replicated_uint32_scalar(mesh_device, value: int) -> ttnn.Tensor:
 def window_state(mesh, fmt="scaled_fp8", slots=33):
     config = window_config(fmt)
     config.loop_first_layer, config.loop_last_layer = 26, 53
-    return SharedWindow(
+    return SlidingWindowCache(
         SimpleNamespace(
             config=config,
             mesh_device=mesh,
