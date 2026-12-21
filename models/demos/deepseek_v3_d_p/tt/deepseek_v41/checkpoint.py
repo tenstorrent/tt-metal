@@ -10,9 +10,10 @@ from pathlib import Path
 
 import torch
 
+from models.demos.deepseek_v3_d_p.utils.checkpoint import load_tensors
+
 from .codecs import dequant_fp4, dequant_fp8
 from .roles import PrefillRole, prefill_roles
-from .weights import load_checkpoint_tensors
 
 
 def _layer_names(role: PrefillRole, experts: int) -> Iterator[str]:
@@ -91,7 +92,7 @@ class PrefillCheckpoint:
                 if scale in self.names:
                     partners[name] = scale
 
-        tensors = load_checkpoint_tensors(self.root, [*dict.fromkeys(names), *partners.values()])
+        tensors = load_tensors(self.root, {key: key for key in (*names, *partners.values())})
         for weight, scale in partners.items():
             decode = dequant_fp4 if ".ffn.experts." in weight else dequant_fp8
             tensors[weight] = decode(tensors[weight], tensors.pop(scale))
