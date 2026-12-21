@@ -29,6 +29,7 @@ using namespace ckernel;
  * @tparam TILE_BANK: REDUCE_ROW or REDUCE_COL SUM/AVG of a full 4-face tile: one UNPACR writes the whole data tile into one source bank (SrcB for
  *         REDUCE_ROW, SrcA for REDUCE_COL) and sets one data valid
  *         (the math side must run @ref _llk_math_reduce_init_ with the same TILE_BANK); ignored for any other shape or clear_data_src.
+ *         REDUCE_ROW MAX takes one SrcA bank per tile whenever @ref reduce_row_max_tile_bank holds, whatever TILE_BANK is.
  */
 template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool TILE_BANK = false>
 inline void _llk_unpack_reduce_mop_config_(
@@ -57,10 +58,13 @@ inline void _llk_unpack_reduce_mop_config_(
             return;
         }
     }
-    if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX && TILE_BANK)
+    constexpr bool row_max = REDUCE_DIMENSION == ReduceDim::REDUCE_ROW && POOL_TYPE == PoolType::MAX;
+    if constexpr (row_max || (REDUCE_DIMENSION == ReduceDim::REDUCE_COL && POOL_TYPE != PoolType::MAX && TILE_BANK))
     {
-        // Same shape rule as _reduce_col_tile_bank_ on the math thread
-        if (!clear_data_src && num_faces == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS)
+        // Same shape rule as the math thread: reduce_row_max_tile_bank for Row Max, _reduce_col_tile_bank_ for Column
+        const bool tile_bank = row_max ? reduce_row_max_tile_bank(tensor_shape)
+                                       : !clear_data_src && num_faces == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM && FACE_R_DIM == 2 * MATH_ROWS;
+        if (tile_bank)
         {
             // One UNPACR writes all four faces into one SrcA bank and sets its data valid once
             const std::uint32_t unpack_data_tile = TT_OP_UNPACR0_TILE_INC(0, 1 /*Src Tile Idx*/, buf_desc_id_0, 1 /*Set Dvalid*/);

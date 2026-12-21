@@ -50,6 +50,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                                                tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
                                                            ? 1
                                                            : tensor_shape_A.total_num_faces();
+    // Row Max full tiles take one SrcA bank whatever tile_bank is, as the LLK inits do
+    [[maybe_unused]] const bool one_valid_per_tile =
+        tile_bank || (POOL_TYPE == PoolType::MAX && REDUCE_DIM == ReduceDim::REDUCE_ROW && ckernel::trisc::reduce_row_max_tile_bank(tensor_shape_A));
     // Keep the line numbers of the base file below: the profiler zone ids hash file and line
 #line 38
 
@@ -98,7 +101,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
                     _perf_unpack_loop_set_valid<data_in_srcb /*set_a*/, !data_in_srcb /*set_b*/>(1 /*iterations*/);
-                    _perf_unpack_loop_set_valid<!data_in_srcb, data_in_srcb>(tile_bank ? data_valids : tensor_shape_A.total_num_faces());
+                    _perf_unpack_loop_set_valid<!data_in_srcb, data_in_srcb>(one_valid_per_tile ? data_valids : tensor_shape_A.total_num_faces());
                 }
             }
         }
@@ -156,6 +159,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
                                                                tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
                                                            ? 1
                                                            : tensor_shape_A.total_num_faces();
+    // Row Max full tiles take one SrcA bank whatever tile_bank is, as the LLK inits do
+    [[maybe_unused]] const bool one_valid_per_tile =
+        tile_bank || (POOL_TYPE == PoolType::MAX && REDUCE_DIM == ReduceDim::REDUCE_ROW && ckernel::trisc::reduce_row_max_tile_bank(tensor_shape_A));
     // Keep the line numbers of the base file below: the profiler zone ids hash file and line
 #line 108
 
@@ -190,7 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
                 {
                     constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
-                    _perf_math_loop_clear_valid<!data_in_srcb, data_in_srcb>(tile_bank ? data_valids : tensor_shape_A.total_num_faces());
+                    _perf_math_loop_clear_valid<!data_in_srcb, data_in_srcb>(one_valid_per_tile ? data_valids : tensor_shape_A.total_num_faces());
                     _perf_math_loop_clear_valid<data_in_srcb /*clear_a*/, !data_in_srcb /*clear_b*/>(1 /*iterations*/);
                 }
             }

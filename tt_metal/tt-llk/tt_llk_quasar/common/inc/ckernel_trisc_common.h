@@ -76,6 +76,18 @@ constexpr std::uint32_t NUM_WORDS_TILE_CNT      = 8;
 constexpr bool HAS_MXFP4_2X_SRC_FORMAT = MATH_ROWS == 8;
 constexpr bool HAS_INT8_2X_SRC_FORMAT  = MATH_ROWS == 4;
 
+/**
+ * @brief Whether a Row Max data tile goes into one SrcA bank with one data valid: a full tile of 16-row faces on the 8-row FPU.
+ *
+ * The unpack and math reduce inits both decide on it, so the two threads count the same data valids.
+ *
+ * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
+ */
+constexpr bool reduce_row_max_tile_bank(const TensorShape& tensor_shape)
+{
+    return MATH_ROWS == 8 && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM;
+}
+
 struct tile_counter_t
 {
     std::uint32_t reserved0                    : 32;
