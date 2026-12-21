@@ -455,7 +455,7 @@ namespace ckernel
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  * @return 1 for a four-face tile, the number of faces otherwise.
  */
-inline std::uint32_t eltwise_binary_reuse_dest_dvalids_per_tile(const TensorShape& tensor_shape)
+constexpr std::uint32_t eltwise_binary_reuse_dest_dvalids_per_tile(const TensorShape& tensor_shape)
 {
     return tensor_shape.total_num_faces() == trisc::NUM_FACES ? 1u : tensor_shape.total_num_faces();
 }
