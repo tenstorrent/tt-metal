@@ -44,7 +44,22 @@ class PackedArtifact:
         tmp.write_text(json.dumps(self._record(), sort_keys=True))
         tmp.replace(self.manifest)
 
+    def check_rename(self, previous_manifest: Path) -> None:
+        """Check the source and inode after rename. The caller must still compare all bytes."""
+        old = json.loads(previous_manifest.read_text())
+        current = self._record()
+        generation = old.get("generation") if isinstance(old, dict) else None
+        if isinstance(generation, list) and len(generation) == 4 and isinstance(generation[2], int):
+            # Rename changes ctime but preserves device, inode and length.
+            generation[2] = current["generation"][2]
+        if old != current:
+            raise ValueError(f"Missing or incompatible Flash cache manifest for {self.path}")
+
     def verify(self) -> Path:
-        if not self.manifest.is_file() or json.loads(self.manifest.read_text()) != self._record():
+        if (
+            not self.path.is_file()
+            or not self.manifest.is_file()
+            or json.loads(self.manifest.read_text()) != self._record()
+        ):
             raise ValueError(f"Missing or incompatible Flash cache manifest for {self.path}")
         return self.path

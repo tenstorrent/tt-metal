@@ -438,7 +438,8 @@ def test_expert_cache_rejects_substitution(tmp_path, monkeypatch, expect_error):
         experts.expert_cache(a, tmp_path, 0)
 
 
-def test_engram_cache_resume(tmp_path, monkeypatch, expect_error):
+@pytest.fixture
+def engram_checkpoint(tmp_path, monkeypatch):
     from safetensors.torch import save_file
 
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
@@ -454,13 +455,20 @@ def test_engram_cache_resume(tmp_path, monkeypatch, expect_error):
         root=tmp_path, identity={"revision": "a"}, text={"engram_num_embeddings": [64], "engram_layer_ids": [1]}
     )
     monkeypatch.setattr(tables, "BLOCK_ROWS", 32)
+    return ck
+
+
+def test_engram_cache_resume(tmp_path, monkeypatch, engram_checkpoint, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    ck = engram_checkpoint
 
     def interrupt(w, s, out, threads):
         if partial.exists() and partial.stat().st_size:
             raise RuntimeError("interrupted")
         out.fill(1)
 
-    partial = tmp_path / (name + ".partial")
+    partial = tables.engram_artifact(ck, tmp_path, 1).path.with_suffix(".partial")
     monkeypatch.setattr(tables, "pack_into", interrupt)
     with expect_error(RuntimeError, "interrupted"):
         tables.prepare(ck, tmp_path, 1)
@@ -477,6 +485,68 @@ def test_engram_cache_resume(tmp_path, monkeypatch, expect_error):
         manifest.write_text(json.dumps(record | change))
         with expect_error(ValueError, "incompatible Flash"):
             tables.prepare(ck, tmp_path, 1)
+
+
+def test_engram_retry_before_first_block(tmp_path, monkeypatch, engram_checkpoint, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    def fail(*args):
+        raise RuntimeError("before first block")
+
+    ck = engram_checkpoint
+    monkeypatch.setattr(tables, "pack_into", fail)
+    with expect_error(RuntimeError, "before first block"):
+        tables.prepare(ck, tmp_path, 1)
+    monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(3))
+    path = tables.prepare(ck, tmp_path, 1)
+    assert path.read_bytes() == bytes([3]) * (64 * 272)
+    assert tables.engram_artifact(ck, tmp_path, 1).verify() == path
+
+
+@pytest.mark.parametrize("damage", [None, "replace", "overwrite"])
+def test_engram_retry_publication(tmp_path, monkeypatch, engram_checkpoint, expect_error, damage):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    ck = engram_checkpoint
+    artifact = tables.engram_artifact(ck, tmp_path, 1)
+    path = artifact.path
+    publish = tables.PackedArtifact.publish
+
+    def interrupt(self):
+        if self.path == path:
+            raise RuntimeError("before final manifest")
+        publish(self)
+
+    monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(4))
+    with monkeypatch.context() as patch:
+        patch.setattr(tables.PackedArtifact, "publish", interrupt)
+        with expect_error(RuntimeError, "before final manifest"):
+            tables.prepare(ck, tmp_path, 1)
+    assert path.is_file() and not artifact.manifest.exists()
+    ck.identity = {"revision": "other"}
+    with expect_error(ValueError, "incompatible Flash"):
+        tables.prepare(ck, tmp_path, 1)
+    ck.identity = artifact.source
+    if damage == "replace":
+        other = tmp_path / "replacement"
+        other.write_bytes(path.read_bytes())
+        other.replace(path)
+    elif damage == "overwrite":
+        path.write_bytes(bytes([6]) * (64 * 272))
+
+    if damage:
+        before = path.read_bytes()
+        with expect_error(ValueError, "incompatible Flash"):
+            tables.prepare(ck, tmp_path, 1)
+        assert path.read_bytes() == before and not artifact.manifest.exists()
+    else:
+        assert tables.prepare(ck, tmp_path, 1) == artifact.verify()
+        assert path.read_bytes() == bytes([4]) * (64 * 272)
+        # A subsequent substitution must fail closed, even with the same size.
+        path.write_bytes(bytes([5]) * (64 * 272))
+        with expect_error(ValueError, "incompatible Flash"):
+            tables.prepare(ck, tmp_path, 1)
+        assert path.read_bytes() == bytes([5]) * (64 * 272)
 
 
 @pytest.mark.parametrize("empty_tail", [False, True])
