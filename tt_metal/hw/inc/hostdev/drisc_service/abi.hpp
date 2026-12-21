@@ -316,8 +316,9 @@ struct L1CommandBlockLayout {
 
 static_assert(L1CommandBlockLayout::base_addr % NOC_ALIGNMENT == 0);
 
-// Kernel -> host channel in host memory, one per attached client. The kernel writes both words together, so the host
-// reads them without a PCIe round trip.
+// Kernel -> client channel, one per attached client: in host memory, or at the device address given by a client
+// attached with a device control page (the X280's LIM). The kernel writes both words together, so the client reads
+// them from its own memory, not over PCIe.
 struct ControlPage {
     // Commands completed (a batch counts once). A command counts when:
     // - CMD_SINGLE, CMD_BATCH: every write has acked, so its data is visible at the destination. A CMD_LOCAL entry:

@@ -114,8 +114,8 @@ public:
     // done().
     uint32_t in_flight() const;
 
-    // Commands the kernel has completed (a CMD_BATCH counts once), from the control page in host memory. 32-bit, so it
-    // wraps.
+    // Commands the kernel has completed (a CMD_BATCH counts once), from the control page in host memory; 0 on a seat
+    // attached with a device control page. 32-bit, so it wraps.
     uint32_t done_count() const;
 
     // Commands completed so far (a CMD_BATCH counts once). 64-bit, so it does not wrap.
@@ -133,8 +133,9 @@ public:
 
     // The kernel's slot-scan heartbeat, from the control page in host memory: the kernel publishes it at least every
     // abi::CONTROL_PAGE_HEARTBEAT_TICKS while this client is attached, so a value that stops changing means the kernel
-    // stopped. 0 until the first publish. Costs no PCIe read and stays readable when the chip hangs, unlike the live
-    // counter in L1 (l1_heartbeat()), which the client reads only before attach and in describe_state().
+    // stopped. 0 until the first publish, and always on a seat attached with a device control page. Costs no PCIe read
+    // and stays readable when the chip hangs, unlike the live counter in L1 (l1_heartbeat()), which the client reads
+    // only before attach and in describe_state().
     uint32_t heartbeat() const;
 
     // abi::MPFE_STATUS_* words [0..2] from L1 over PCIe.

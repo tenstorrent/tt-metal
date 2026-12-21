@@ -152,8 +152,9 @@ public:
     // Commands issued and not yet completed (a batch counts once). Submitting thread only, like completed() and done().
     uint32_t in_flight() const;
 
-    // Commands the kernel has completed (a batch counts once), from the control page in host memory. 32-bit, so it
-    // wraps. When a command counts as completed: abi::ControlPage::done_count.
+    // Commands the kernel has completed (a batch counts once), from the control page in host memory; 0 on a seat
+    // attached with a device control page. 32-bit, so it wraps. When a command counts as completed:
+    // abi::ControlPage::done_count.
     uint32_t done_count() const;
 
     // Commands completed so far (a batch counts once). 64-bit, so it does not wrap.
@@ -171,7 +172,8 @@ public:
 
     // The kernel's slot-scan heartbeat, from the control page in host memory: the kernel refreshes it every few
     // milliseconds while this client is attached, so a value that stops changing means the kernel stopped. 0 until the
-    // first publish. Costs no PCIe read and stays readable when the chip hangs.
+    // first publish, and always on a seat attached with a device control page. Costs no PCIe read and stays readable
+    // when the chip hangs.
     uint32_t heartbeat() const;
 
     // The kernel's MPFE status words from L1 over PCIe (abi::MPFE_STATUS_*, in MpfeWeights' tile order).
