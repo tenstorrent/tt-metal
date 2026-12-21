@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # The Blaze prefill workflow starts in the checkout. All Flash jobs are opt-in.
 set -euo pipefail
+export FLASH_SC1_REQUIRE_BASELINE=1
 export TT_METAL_HOME="${TT_METAL_HOME:-$PWD}"
 if [[ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]]; then
     cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"

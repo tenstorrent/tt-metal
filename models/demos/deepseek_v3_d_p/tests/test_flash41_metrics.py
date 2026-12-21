@@ -65,3 +65,41 @@ def test_glm53_probe_windows(trace, expect_error):
         assert rec["chunk_time_ms"]["@1020k"] == pytest.approx(40)
     with expect_error(ValueError, "Incomplete"):
         measure(rows[:-1], trace, probes=True)
+
+
+@pytest.mark.parametrize("trace", [True, False])
+def test_prompt_gate(trace, monkeypatch, tmp_path):
+    rec = measure(_rows(200, 204), trace, probes=True)
+    data, table = tmp_path / "record.json", tmp_path / "table.json"
+    argv = ["perf_gate.py", str(data), "--prompt-chunks", "204", "--prompt-probes", *rec["throughput_tok_s"]]
+    monkeypatch.setattr(sys, "argv", argv)
+    monkeypatch.setattr(perf_gate, "fail_deterministic", perf_gate.fail)
+    targets = {"@5k": {"ttfs_ms": 200}, "@1020k": {"throughput_tok_s": 25600}}
+    config = {"margin": {"throughput_tok_s": 0.015, "ttfs_ms": 0.1}, "baselines": {}}
+
+    def gate():
+        data.write_text(json.dumps(rec))
+        table.write_text(json.dumps(config))
+        return perf_gate.main()
+
+    assert gate() == 0  # Local calibration
+    argv.extend(
+        ["--table", str(table), "--model", "flash41", "--config", "sc1", "--power", "14kw", "--require-baseline", "1"]
+    )
+    assert gate() == 1
+    config["baselines"]["flash41"] = {"sc1": {"14kw": targets}}
+    assert gate() == 0
+    for metrics, key, invalid in [
+        (targets["@5k"], "ttfs_ms", [None, float("nan")]),
+        (targets["@1020k"], "throughput_tok_s", [None, 0]),
+        (rec, "num_chunks", [203]),
+        (rec, "ttfs_ms", [float("inf"), 179, 221]),
+        (rec["throughput_tok_s"], "@255k", [0, float("nan")]),
+        (rec["throughput_tok_s"], "@1020k", [25000, 26200]),
+    ]:
+        original = metrics.pop(key)
+        assert gate() == 1
+        for value in invalid:
+            metrics[key] = value
+            assert gate() == 1
+        metrics[key] = original

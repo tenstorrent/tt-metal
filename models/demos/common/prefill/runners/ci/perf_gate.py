@@ -9,6 +9,7 @@ import sys
 
 METRICS = {
     "throughput_tok_s": ("TPS", "tok/s", ",.0f", True),
+    "ttfs_ms": ("TTFS", "ms", ",.2f", False),
     "ttft_s": ("TTFT", "s", ",.2f", False),
     "chunk_time_ms": ("CHUNK TIME", "ms", ",.0f", False),
 }
@@ -134,10 +135,11 @@ def report_unbaselined(rec, args):
     """Fail a leg that must be gated but has no baseline, listing every probe it measured (in the log and the job
     summary) so the baseline can be taken from this run."""
     index = rec.get("chunk_index") or {}
-    labels = sorted({label for metric in METRICS for label in rec.get(metric) or {}}, key=lambda k: index.get(k, -1))
+    metrics = {m: spec for m, spec in METRICS.items() if isinstance(rec.get(m), dict)}
+    labels = sorted({label for metric in metrics for label in rec[metric]}, key=lambda k: index.get(k, -1))
     rows = []
     for label in labels:
-        for metric, (name, unit, fmt, _) in METRICS.items():
+        for metric, (name, unit, fmt, _) in metrics.items():
             value = (rec.get(metric) or {}).get(label)
             if isinstance(value, (int, float)) and math.isfinite(value):
                 print(f"{name} {label}: {value:{fmt}} {unit} (no baseline)")
@@ -149,6 +151,29 @@ def report_unbaselined(rec, args):
         "add one from the measurements above"
     )
     return 1
+
+
+def require_prompt(rec, labels, chunks, baselines):
+    """Require full retirement, all requested rates and first chunk completion, even during calibration."""
+
+    def positive(v):
+        return type(v) in (int, float) and math.isfinite(v) and v > 0
+
+    if rec.get("expected_chunks") != chunks or rec.get("num_chunks") != chunks:
+        raise GateError(f"expected {chunks} retired chunks, got {rec.get('num_chunks')}")
+    probes = rec.get("throughput_tok_s")
+    if not isinstance(probes, dict) or set(probes) != set(labels) or not all(map(positive, probes.values())):
+        raise GateError(f"expected finite positive throughput at {labels}, got {probes}")
+    if not positive(rec.get("ttfs_ms")):
+        raise GateError("missing or invalid first chunk completion (ttfs_ms)")
+    # TTFS measures submission to the first full retirement. It is independent of TTFT.
+    rec["ttfs_ms"] = {labels[0]: rec["ttfs_ms"]}
+    if baselines is not None:
+        targets = dict(baselines)
+        for label, metric in [(labels[0], "ttfs_ms"), (labels[-1], "throughput_tok_s")]:
+            expected, margin = targets.get(label, {}).get(metric, (None, None))
+            if not positive(expected) or not positive(margin) or margin >= 1:
+                raise GateError(f"missing or invalid baseline for {metric} at {label}")
 
 
 def main():
@@ -167,6 +192,8 @@ def main():
     parser.add_argument(
         "--require-baseline", default="0", help="1 fails the run if the leg has no baseline, after reporting it"
     )
+    parser.add_argument("--prompt-probes", nargs="+", help="ordered throughput labels, also require TTFS at the first")
+    parser.add_argument("--prompt-chunks", type=int, help="required prompt length in chunks for --prompt-probes")
     args = parser.parse_args()
     if args.print_power:
         print(power_class())
@@ -184,7 +211,7 @@ def main():
             fail(f"PERF GATE FAIL: {e}")
             publish_verdicts(args.perf_json, [["-", "-", "-", "-", f"FAIL: {e}"]])
             return 1
-    if baselines is None and args.require != "1" and args.require_baseline != "1":
+    if not args.prompt_probes and baselines is None and args.require != "1" and args.require_baseline != "1":
         return 0
 
     try:
@@ -194,6 +221,14 @@ def main():
         fail(f"TPS GATE FAIL: no perf metrics at {args.perf_json}: {type(e).__name__}: {e}")
         return 1
 
+    if args.prompt_probes:
+        if not args.prompt_chunks:
+            parser.error("--prompt-probes requires --prompt-chunks")
+        try:
+            require_prompt(rec, args.prompt_probes, args.prompt_chunks, baselines)
+        except GateError as e:
+            fail(f"PERF GATE FAIL: {e}")
+            return 1
     probes, index = rec.get("throughput_tok_s") or {}, rec.get("chunk_index") or {}
     label = max(probes, key=lambda k: index.get(k, -1), default=None)
     if label is None:
