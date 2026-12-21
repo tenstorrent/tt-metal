@@ -142,6 +142,17 @@ def test_bf16_floor_div_exact_on_quasar(device):
     assert ttnn.to_torch(floor_div(a, b)).float()[0, :3].tolist() == [float("inf"), float("-inf"), 0.0]
 
 
+@pytest.mark.skipif(not is_quasar(), reason="Quasar only: the bfloat16 floor that div takes on Quasar")
+def test_bf16_div_floor_zero_and_inf_divisors_on_quasar(device):
+    # Through div itself: floor_div's tensor form returns the plain quotient wherever it is infinite, so these
+    # divisors would not reach the NaN products in div's bfloat16 floor.
+    torch_a = torch.tensor([[1.0, -1.0, 0.0, 5.0]])
+    torch_b = torch.tensor([[0.0, 0.0, 0.0, float("inf")]])
+    got = ttnn.experimental.quasar.div(_to_device(torch_a, device), _to_device(torch_b, device), rounding_mode="floor")
+    expected = torch.floor(torch_a / torch_b)
+    torch.testing.assert_close(ttnn.to_torch(got).float()[:, :4], expected, rtol=0, atol=0, equal_nan=True)
+
+
 @pytest.mark.skipif(not is_quasar(), reason="the boundary of a Quasar-only refusal")
 def test_fp32_scalar_floor_div_runs_on_quasar(device):
     a, _ = _quotient_operands(device, ttnn.float32)
