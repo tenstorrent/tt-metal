@@ -250,10 +250,12 @@ def test_sc1_host_probes(mesh_device, monkeypatch):
     """Run the same 204 full chunks as Flash SC1 and preserve the raw producer clock for its reducer."""
     import json
     import subprocess
+    from contextlib import nullcontext
 
     from safetensors.torch import load
 
     import ttnn
+    from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract.component_clock import PROBES, ComponentClock
 
     destination = Path(os.environ["DS41_PROBE_RAW"])
     assert not destination.exists()
@@ -285,15 +287,18 @@ def test_sc1_host_probes(mesh_device, monkeypatch):
     runtime.set_layer_completion_sink(Sink())
     ttnn.synchronize_device(mesh_device)
     samples = []
+    clock = ComponentClock(mesh_device, runtime.model, received)
     for request in range(warmup + count):
         i = request if request < warmup else request - warmup
         a, b = i * R.CHUNK, (i + 1) * R.CHUNK
         received.clear()
-        submit = perf_counter_ns()
-        inp = C.payload_tensor(mesh_device, payloads[i])
-        runtime.prefill_chunk(
-            inp, kv, slot_id=0, actual_start=a, actual_end=b, request_id=request, last=False, global_write_start=a
-        )
+        with clock.measure(i) if request >= warmup and i in PROBES else nullcontext():
+            submit = perf_counter_ns()
+            inp = C.payload_tensor(mesh_device, payloads[i])
+            runtime.prefill_chunk(
+                inp, kv, slot_id=0, actual_start=a, actual_end=b, request_id=request, last=False, global_write_start=a
+            )
+        clock.waits()
         assert [r[1:] for r in received] == [(k, k + 1, 0, a, b) for k in layers]
         samples.append((submit, [r[0] for r in received]))
         if request + 1 == warmup:
@@ -301,6 +306,7 @@ def test_sc1_host_probes(mesh_device, monkeypatch):
         elif request >= warmup and (i + 1) % 32 == 0:
             print(f"[SC1] probes {i+1}/{count}", flush=True)
     raw = dict(
+        components=clock.data,
         revision=source,
         source=path.name,
         sha256=digest,
