@@ -313,6 +313,35 @@ std::vector<uint32_t> greedy_reference(
 
 }  // namespace
 
+TEST_F(GumbelSampleOpTest, TestSamplingIsIndependentOfTheWorkSplit) {
+    // Each vocab tile's noise is keyed by the seed and the tile's position, so rows keep their samples when more rows
+    // are appended: the few-row run gives each core about one tile, the many-row run about 64 tiles over several DST
+    // batches per core.
+    constexpr uint32_t kVocab = 1024;
+    constexpr uint32_t kLeadingRows = 64;
+    constexpr uint32_t kAllRows = 4096;
+    xt::xarray<float>::shape_type shape = {1, 1, kAllRows, kVocab};
+    xt::xarray<float> all = xt::zeros<float>(shape);
+    uint32_t state = 12345U;
+    for (auto& value : all) {
+        state = state * 1664525U + 1013904223U;
+        value = static_cast<float>(state >> 8) / static_cast<float>(1U << 24);  // [0, 1): many close candidates
+    }
+    xt::xarray<float> leading = xt::view(all, xt::all(), xt::all(), xt::range(0, kLeadingRows), xt::all());
+    auto* device = &ttml::autograd::ctx().get_device();
+    auto tensor_all = ttml::core::from_xtensor(all, device);
+    auto tensor_leading = ttml::core::from_xtensor(leading, device);
+    for (uint32_t seed : {0U, 42U}) {
+        auto few = ttml::core::to_vector<uint32_t>(ttml::metal::gumbel_sample(tensor_leading, 1.0F, seed));
+        auto many = ttml::core::to_vector<uint32_t>(ttml::metal::gumbel_sample(tensor_all, 1.0F, seed));
+        ASSERT_EQ(few.size(), kLeadingRows);
+        ASSERT_EQ(many.size(), kAllRows);
+        for (uint32_t r = 0; r < kLeadingRows; ++r) {
+            EXPECT_EQ(few[r], many[r]) << "seed " << seed << ", row " << r;
+        }
+    }
+}
+
 TEST_F(GumbelSampleOpTest, TestSamplingDoesNotMutateInputs) {
     // gumbel_sample() runs the Gumbel chain, the temperature scaling and the mask subtraction in place.
     // Only the noise buffer it allocates itself may be written -- the caller's logits and mask must
