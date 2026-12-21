@@ -57,7 +57,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE)
         {
-            const std::uint32_t srcb_dvalids_per_tile = (BROADCAST_TYPE == BroadcastType::SCALAR) ? 1u : num_faces;
+            const std::uint32_t srcb_dvalids_per_tile =
+                (BROADCAST_TYPE == BroadcastType::SCALAR || unpack_row_one_post<BROADCAST_TYPE>(tensor_shape)) ? 1u : num_faces;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
@@ -91,6 +92,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #endif
 
+// The math thread's profiler zones are named by line: keep its lines where they were.
+#line 94
 #ifdef LLK_TRISC_MATH
 
 #include "llk_math_common.h"
@@ -149,7 +152,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE)
         {
-            const std::uint32_t srcb_only_clears = (BROADCAST_TYPE == BroadcastType::SCALAR) ? 0u : num_faces - 1u;
+#ifdef MATH_TILE_SHAPE_COMPILE_TIME
+            const bool srcb_one_post = broadcast_row_one_post<BROADCAST_TYPE>(math_tile_shape());
+#else
+            const bool srcb_one_post = broadcast_row_one_post<BROADCAST_TYPE>(tensor_shape);
+#endif
+            const std::uint32_t srcb_only_clears = (BROADCAST_TYPE == BroadcastType::SCALAR || srcb_one_post) ? 0u : num_faces - 1u;
             for (std::uint32_t loop = 0; loop < LOOP_FACTOR; loop++)
             {
                 for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)

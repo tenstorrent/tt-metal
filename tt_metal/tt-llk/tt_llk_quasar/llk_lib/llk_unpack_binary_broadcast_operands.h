@@ -12,6 +12,28 @@
 using namespace ckernel;
 
 /**
+ * @brief True when a row broadcast tile of two faces side by side, each within one FPU row group, posts both SrcB faces at once: face 1 lands
+ * MAX_FPU_ROWS rows after face 0.
+ *
+ * The math side states the same rule as broadcast_row_one_post.
+ *
+ * @tparam BROADCAST_TYPE: Broadcast type for SrcB, values = <COL/ROW/SCALAR>
+ * @param tensor_shape: Face grid and face row/column dimensions for the operand tile
+ */
+template <BroadcastType BROADCAST_TYPE>
+inline bool unpack_row_one_post(const TensorShape& tensor_shape)
+{
+    if constexpr (BROADCAST_TYPE != BroadcastType::ROW)
+    {
+        return false;
+    }
+    else
+    {
+        return ((tensor_shape.num_faces_r_dim ^ 1u) | (tensor_shape.num_faces_c_dim ^ 2u)) == 0u && tensor_shape.face_r_dim <= MAX_FPU_ROWS;
+    }
+}
+
+/**
  * @brief Builds the MOP for unpacking binary operands with broadcast (SrcA and SrcB), tile by tile.
  *
  * Broadcast only operates on the SrcB register. buf_desc_id_0 feeds UNPACKER0 -> SRCA,
@@ -55,31 +77,56 @@ inline void _llk_unpack_binary_broadcast_operands_mop_config_(
         // and replay SrcB from the broadcast source face of that same tile.
         const std::uint32_t dest_stride = tiny_face_stride(tensor_shape);
         const std::uint32_t srcb_posts  = (BROADCAST_TYPE == BroadcastType::SCALAR) ? 1u : num_faces;
+        const bool srcb_one_post        = unpack_row_one_post<BROADCAST_TYPE>(tensor_shape);
         // One unpack per posted face. The source increment on that unpack steps L1 to the next face.
-        const std::uint32_t srcb_replay_len = srcb_posts;
+        // The one-post row layout adds a TTI_SET_DST_TILE_FACE_ROW_IDX at the head of its replay.
+        const std::uint32_t srcb_replay_len = srcb_posts + static_cast<std::uint32_t>(srcb_one_post);
 
         // The leading 1 counts TTI_SET_DST_TILE_FACE_ROW_IDX at the head of the SrcA replay.
         constexpr std::uint32_t srca_row_idx_reset = 1u;
         const std::uint32_t srca_replay_len        = srca_row_idx_reset + num_faces;
         const std::uint32_t srca_replay_start      = srcb_replay_len;
 
-        load_replay_buf(
-            0u,
-            srcb_replay_len,
-            false /*exec_while_loading*/,
-            0 /*set_mutex*/,
-            0 /*last*/,
-            [=]
+        auto srcb_replay = [=]
+        {
+            for (std::uint32_t face = 0; face < srcb_posts; ++face)
             {
-                for (std::uint32_t face = 0; face < srcb_posts; ++face)
+                const std::uint32_t src_face = srcb_face_index(face);
+                const std::uint32_t next_src = (face + 1u < srcb_posts) ? srcb_face_index(face + 1u) : num_faces;
+                // Math re-reads SrcB at row 0. The source increment runs after the read and
+                // lands on the next face, or on the next software tile after the last post.
+                TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, next_src - src_face /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
+            }
+        };
+
+        if constexpr (BROADCAST_TYPE == BroadcastType::ROW)
+        {
+            load_replay_buf(
+                0u,
+                srcb_replay_len,
+                false /*exec_while_loading*/,
+                0 /*set_mutex*/,
+                0 /*last*/,
+                [=]
                 {
-                    const std::uint32_t src_face = srcb_face_index(face);
-                    const std::uint32_t next_src = (face + 1u < srcb_posts) ? srcb_face_index(face + 1u) : num_faces;
-                    // Math re-reads SrcB at row 0. The source increment runs after the read and
-                    // lands on the next face, or on the next software tile after the last post.
-                    TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, next_src - src_face /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
-                }
-            });
+                    if (srcb_one_post)
+                    {
+                        // Face 0 lands in SrcB row 0 and face 1 MAX_FPU_ROWS rows below, one dvalid for both. The source increments step L1 to the
+                        // next face, then to the next software tile.
+                        TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_B, 0);
+                        TT_UNPACR1_TILE_INC(dest_stride /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 0 /*Set Dvalid*/);
+                        TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
+                    }
+                    else
+                    {
+                        srcb_replay();
+                    }
+                });
+        }
+        else
+        {
+            load_replay_buf(0u, srcb_replay_len, false /*exec_while_loading*/, 0 /*set_mutex*/, 0 /*last*/, srcb_replay);
+        }
 
         load_replay_buf(
             srca_replay_start,
