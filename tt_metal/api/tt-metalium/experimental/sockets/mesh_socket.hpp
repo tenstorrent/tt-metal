@@ -187,9 +187,7 @@ public:
     // co-owner has nothing to reserve. One needing lockstep buffers is rejected instead.
     MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketConfig& config);
     // Sockets can only be created in sender/receiver pairs.
-    // With fifo_of, the receiver reuses that receiver socket's FIFO: same mesh device, receiver cores and storage, and
-    // a fifo_size no larger than its. Both keep their own config buffers. The caller guarantees the two sockets never
-    // hold pages at the same time.
+    // fifo_of: a receiver whose FIFO this receiver reuses.
     static std::pair<MeshSocket, MeshSocket> create_socket_pair(
         const std::shared_ptr<MeshDevice>& sender,
         const std::shared_ptr<MeshDevice>& receiver,
@@ -225,7 +223,7 @@ public:
     auto attribute_values() const { return std::forward_as_tuple(config_, socket_endpoint_type_, fabric_node_id_map_); }
 
 private:
-    // One endpoint of a socket pair; a receiver may reuse fifo_of's FIFO.
+    // One endpoint of a socket pair.
     MeshSocket(
         const std::shared_ptr<MeshDevice>& device,
         const SocketConfig& config,
