@@ -77,7 +77,7 @@ SDPAForwardCbTiles cb_tiles(const SDPAForwardShape& shape, const SDPAForwardChun
         .matmul_reduce = 1U};
 }
 
-std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& t) {
+std::array<ttml::metal::CbPlanEntry, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& t) {
     // The inputs, the constant tiles, the max and the output are bf16 like the tensors; the scores, the
     // running sums, the rescale factor, the P @ V accumulator and the lse are fp32. The max can stay bf16
     // although the scores are fp32: P, alpha and the lse all use the same rounded max, so its rounding
@@ -106,11 +106,7 @@ std::array<SDPAForwardCb, kNumSDPAForwardCbs> cb_plan(const SDPAForwardCbTiles& 
 }
 
 uint64_t l1_bytes(const SDPAForwardCbTiles& tiles) {
-    uint64_t bytes = 0U;
-    for (const SDPAForwardCb& cb : cb_plan(tiles)) {
-        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
-    }
-    return bytes;
+    return ttml::metal::l1_bytes(cb_plan(tiles));
 }
 
 uint32_t num_work_items(const SDPAForwardShape& shape, const SDPAForwardChunks& chunks) {

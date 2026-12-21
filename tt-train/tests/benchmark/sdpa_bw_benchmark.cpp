@@ -8,22 +8,26 @@
 // loop sits between two device syncs) and the speedup over one head and one row. main's own kernels are not timed
 // here: build this file on the merge-base with run() calling sdpa_bw without the program config to compare.
 //
-// Measured on Blackhole p300c (QuietBox 2, one chip, 110-core grid), warmup 2, measured 10 (5 for the sweeps),
-// us per call. "main" is main's own build of the sdpa_bw files; "1,1" is this kernel at main's layout; "pick" is
-// the default:
+// Measured on Blackhole p300c (QuietBox 2, one chip, 110-core grid), warmup 2, measured 10, us per call, after a
+// cool-down. "main" is main's own build of the sdpa_bw files; "1,1" is this kernel at main's layout;
+// "pick" is the default and "picked" what it chose (heads_per_item, kv_rows_per_item):
 //
-//   scenario                          main       1,1      pick   picked   vs main
-//   qwen3_8_tp4_h6kv1d256_s2k       3225.8    3113.9    2678.3      2,1     1.20x
-//   qwen3_8_tp4_h6kv1d256_s4k      10893.5   10792.2    8516.4      6,1     1.28x
-//   qwen3_8_tp4_h6kv1d256_s8k      42701.6   41535.5   22804.7      3,2     1.87x
-//   qwen3_8_tp4_h6kv1d256_s16k    158309.1  155673.8   74914.7      6,4     2.11x
-//   llama3_8b_tp4_h8kv2d128_s8k    30857.0   29922.6   17798.4      4,4     1.73x
-//   llama70b_tp8_h8kv1d128_s8k     33757.9   32149.0   17971.7      4,2     1.88x
+//   scenario                                main       1,1      pick  picked  vs main
+//   qwen3_8_tp4_h6kv1d256_s2k             3224.4    3108.9    2650.4     2,1    1.22x
+//   qwen3_8_tp4_h6kv1d256_s4k            10904.0   10792.3    8485.4     6,1    1.29x
+//   qwen3_8_tp4_h6kv1d256_s8k            42742.3   41479.6   22932.9     3,2    1.86x
+//   qwen3_8_tp4_h6kv1d256_s16k          158659.1  155532.3   74662.7     6,4    2.13x
+//   llama3_8b_tp4_h8kv2d128_s8k          30870.8   29884.9   17827.0     4,4    1.73x
+//   llama70b_tp8_h8kv1d128_s8k           33780.6   32135.4   17944.1     4,2    1.88x
+//   deepseek16b_h2kv2qk192v128_b2_s4k     4783.7    4637.5    3538.4     1,4    1.35x
+//   grpo_qwen3_32b_h64kv8d128_b8_s1k     30391.5   29808.3   16622.8     8,2    1.83x
+//   qwen3_5_gated_h16kv4d256_s1k          2020.4    2004.2    1605.3     4,1    1.26x
 //
-// The best forced config was within 3% of the pick everywhere except qwen 2k (3,1: 2552) and 4k (6,2: 7657), where
-// the dK/dV model keeps one row. Training: TinyLlama 1.1B (32 / 4 heads, D=64, 22 blocks, recompute) on
-// shakespeare char at batch 1, S = 8192, AdamW, seed 5489, steps 3-12 of a 12-step train.py run: main 2.87 s a step,
-// this kernel 2.40 / 2.42 s (two runs around main's), so 16% off the step with identical losses.
+// In earlier sweeps the best forced config was within 3% of the pick everywhere except qwen 2k (3,1: 2552) and 4k
+// (6,2: 7657), where the dK/dV model keeps one row; GRPO's 8,4 is 5% faster than the picked 8,2. Training: TinyLlama
+// 1.1B (32 / 4 heads, D=64, 22 blocks, recompute) on shakespeare char at batch 1, S = 8192, AdamW, seed 5489, steps
+// 3-12 of a 12-step train.py run: main 2.87 s a step, this kernel 2.40 / 2.42 s (two runs around main's), so 16% off
+// the step with identical losses.
 //
 // Usage: sdpa_bw_benchmark [scenario-name-substring] [dq] [heads_per_item,kv_rows_per_item ...]
 //        dq: time the dQ kernel alone (grad_Q only); subtract from the full backward to get dK/dV.
@@ -35,6 +39,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -53,18 +58,25 @@ struct Scenario {
     uint32_t q_heads;
     uint32_t kv_heads;
     uint32_t seq_len;
-    uint32_t head_dim;
+    uint32_t qk_dim;
+    uint32_t v_dim;
+    bool gated = false;
 };
 
-// Qwen3.8-27B TP4 per chip (6 query heads, 1 K/V head, D=256), the consumer of tt-metal#69454, then Llama-3-8B
-// TP4 per chip (8 / 2, D=128) and Llama-70B TP8 per chip (8 / 1, D=128).
+// Qwen3.8-27B TP4 per chip (6 query heads, 1 K/V head, D=256), the shape the grouping was tuned for, then Llama-3-8B
+// TP4 per chip (8 / 2, D=128) and Llama-70B TP8 per chip (8 / 1, D=128). The last three are runs whose layout the
+// pick changes though no sweep fitted them: DeepSeek-V2-Lite 16B per chip (2 MHA heads, qk 192 / v 128, batch 2),
+// GRPO on Qwen3-32B with FSDP (64 / 8, D=128, batch 8) and the gated Qwen3.5 attention (16 / 4, D=256).
 const std::vector<Scenario> kScenarios = {
-    {"qwen3_8_tp4_h6kv1d256_s2k", 1U, 6U, 1U, 2048U, 256U},
-    {"qwen3_8_tp4_h6kv1d256_s4k", 1U, 6U, 1U, 4096U, 256U},
-    {"qwen3_8_tp4_h6kv1d256_s8k", 1U, 6U, 1U, 8192U, 256U},
-    {"qwen3_8_tp4_h6kv1d256_s16k", 1U, 6U, 1U, 16384U, 256U},
-    {"llama3_8b_tp4_h8kv2d128_s8k", 1U, 8U, 2U, 8192U, 128U},
-    {"llama70b_tp8_h8kv1d128_s8k", 1U, 8U, 1U, 8192U, 128U},
+    {"qwen3_8_tp4_h6kv1d256_s2k", 1U, 6U, 1U, 2048U, 256U, 256U},
+    {"qwen3_8_tp4_h6kv1d256_s4k", 1U, 6U, 1U, 4096U, 256U, 256U},
+    {"qwen3_8_tp4_h6kv1d256_s8k", 1U, 6U, 1U, 8192U, 256U, 256U},
+    {"qwen3_8_tp4_h6kv1d256_s16k", 1U, 6U, 1U, 16384U, 256U, 256U},
+    {"llama3_8b_tp4_h8kv2d128_s8k", 1U, 8U, 2U, 8192U, 128U, 128U},
+    {"llama70b_tp8_h8kv1d128_s8k", 1U, 8U, 1U, 8192U, 128U, 128U},
+    {"deepseek16b_h2kv2qk192v128_b2_s4k", 2U, 2U, 2U, 4096U, 192U, 128U},
+    {"grpo_qwen3_32b_h64kv8d128_b8_s1k", 8U, 64U, 8U, 1024U, 128U, 128U},
+    {"qwen3_5_gated_h16kv4d256_s1k", 1U, 16U, 4U, 1024U, 256U, 256U, /* gated */ true},
 };
 
 }  // namespace
@@ -103,17 +115,20 @@ int main(int argc, char** argv) {
             continue;
         }
         const uint32_t seed = benchmark_utils::seed_from_name(sc.name);
-        const auto uniform = [&](uint32_t heads, uint32_t s) {
+        const auto uniform = [&](uint32_t heads, uint32_t dim, uint32_t s) {
             return core::from_xtensor(
                 test_utils::make_uniform_xarray<float>(
-                    std::array<std::size_t, 4>{sc.batch, heads, sc.seq_len, sc.head_dim}, -1.0F, 1.0F, s),
+                    std::array<std::size_t, 4>{sc.batch, heads, sc.seq_len, dim}, -1.0F, 1.0F, s),
                 device);
         };
-        const auto query = uniform(sc.q_heads, seed);
-        const auto key = uniform(sc.kv_heads, seed + 1U);
-        const auto value = uniform(sc.kv_heads, seed + 2U);
-        const auto grad_output = uniform(sc.q_heads, seed + 3U);
-        const auto fw = metal::sdpa_fw(query, key, value, mask_type, std::nullopt, 0.0F, /*return_intermediates=*/true);
+        const auto query = uniform(sc.q_heads, sc.qk_dim, seed);
+        const auto key = uniform(sc.kv_heads, sc.qk_dim, seed + 1U);
+        const auto value = uniform(sc.kv_heads, sc.v_dim, seed + 2U);
+        const auto grad_output = uniform(sc.q_heads, sc.v_dim, seed + 3U);
+        const std::optional<ttnn::Tensor> gate =
+            sc.gated ? std::optional<ttnn::Tensor>(uniform(sc.q_heads, sc.v_dim, seed + 4U)) : std::nullopt;
+        const auto fw =
+            metal::sdpa_fw(query, key, value, mask_type, std::nullopt, 0.0F, /*return_intermediates=*/true, gate);
         const auto& attn_output = fw[0].value();
         const auto& intermediates = fw[1].value();
 
@@ -132,7 +147,7 @@ int main(int argc, char** argv) {
                     mask_type,
                     std::nullopt,
                     0.0F,
-                    std::nullopt,
+                    gate,
                     std::nullopt,
                     grads,
                     config);

@@ -45,7 +45,7 @@ void kernel_main() {
     constexpr uint32_t Kt = get_compile_time_arg_val(6);  // key/value sequence length in tiles; equals Ht for causal
     [[maybe_unused]] constexpr uint32_t kv_rows_per_item = get_compile_time_arg_val(7);  // 1 unless balanced
 
-    constexpr auto grad_output_args = TensorAccessorArgs<7>();
+    constexpr auto grad_output_args = TensorAccessorArgs<8>();
     constexpr auto query_args = TensorAccessorArgs<grad_output_args.next_compile_time_args_offset()>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
     constexpr auto value_args = TensorAccessorArgs<key_args.next_compile_time_args_offset()>();

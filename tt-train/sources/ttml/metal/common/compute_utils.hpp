@@ -226,16 +226,6 @@ inline void copy_tiles_to_output(
     cb_push_back(cb_output, num_tiles);
 }
 
-/**
- * Copy tiles from source CB to output CB, waiting for and popping the source.
- * Useful for transferring intermediate results to output buffers or between compute stages.
- */
-inline void pack_tiles_to_output(const uint32_t cb_source, const uint32_t cb_output, const uint32_t num_tiles) {
-    cb_wait_front(cb_source, num_tiles);
-    copy_tiles_to_output(cb_source, cb_output, /* tile_base */ 0U, num_tiles);
-    cb_pop_front(cb_source, num_tiles);
-}
-
 // DEST[reg] = the sum of the first num_tiles tiles of cb_in, with DEST[reg + 1] as scratch. Leaves SrcA on cb_in, so
 // the caller reconfigures it for its next copy.
 inline void sum_tiles_to_dest(const uint32_t cb_in, const uint32_t num_tiles, const uint32_t reg) {

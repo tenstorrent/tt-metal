@@ -54,7 +54,7 @@
 // directly from dY and Y using the identity above.
 //
 // A work item is query row q of heads_per_item heads j that share one K/V head (1 unless balanced): each K/V row
-// is read once for all of them (GQA reuse, tt-metal#69454). Processing order (each step only when one of the
+// is read once for all of them (GQA reuse). Processing order (each step only when one of the
 // requested outputs needs it):
 //   for each work item (query row q):
 //     for each head j:                                     // prologue; Y_j and G_j are popped after it

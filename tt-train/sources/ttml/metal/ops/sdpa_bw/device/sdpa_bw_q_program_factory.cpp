@@ -119,19 +119,13 @@ QFlags q_flags(const ttml::metal::ops::sdpa_bw::device::q::operation_attributes_
     return f;
 }
 
-// One circular buffer as the program creates it; 0 tiles = not created. q_cb_plan is the one place that sizes the
-// CBs: the factory creates them from it and the heads_per_item pick sums it, so the L1 fit cannot drift from the
-// program. A work item holds heads_per_item heads' Q, lse, u and dQ accumulator (and dY when it is the dP operand);
-// Y, G and the outputs stream one head row at a time.
-struct QCb {
-    tt::CBIndex index;
-    tt::DataFormat format;
-    uint32_t tiles;
-};
-
+// q_cb_plan is the one place that sizes the CBs: the factory pushes them from it and the heads_per_item pick sums it
+// (program_utils.hpp's push_cbs and l1_bytes), so the L1 fit cannot drift from the program. A work item holds
+// heads_per_item heads' Q, lse, u and dQ accumulator (and dY when it is the dP operand); Y, G and the outputs stream
+// one head row at a time.
 constexpr size_t kNumQCbs = 19U;
 
-std::array<QCb, kNumQCbs> q_cb_plan(
+std::array<ttml::metal::CbPlanEntry, kNumQCbs> q_cb_plan(
     const QFlags& f,
     bool has_gate,
     ttml::metal::AttentionMaskType mask_type,
@@ -170,14 +164,6 @@ std::array<QCb, kNumQCbs> q_cb_plan(
     }};
 }
 
-uint64_t l1_bytes(const std::array<QCb, kNumQCbs>& plan) {
-    uint64_t bytes = 0U;
-    for (const QCb& cb : plan) {
-        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
-    }
-    return bytes;
-}
-
 // How the rows split over the cores: for causal attention with an even number of sequence tiles and more rows than
 // cores, pairs of a light and a heavy row (balanced parallelism), else split_work_to_cores' row split. Either way the
 // cores with work are the first `num_cores` of the walk, core i being {i / num_cores_y, i % num_cores_y}. Pairing
@@ -188,7 +174,7 @@ struct QLayout {
     bool balanced = false;
     uint32_t heads_per_item = 1U;
     uint32_t num_cores = 0U;
-    std::array<QCb, kNumQCbs> cbs{};
+    std::array<ttml::metal::CbPlanEntry, kNumQCbs> cbs{};
 };
 
 QLayout plan_q(
@@ -215,7 +201,7 @@ QLayout plan_q(
         return q_cb_plan(layout.flags, args.has_gate, args.mask_type, qWt, kWt, vWt, d);
     };
     const uint64_t l1_budget = ttml::metal::available_l1_bytes(*device);
-    const auto fits = [&](uint32_t d) { return l1_bytes(plan_for(d)) <= l1_budget; };
+    const auto fits = [&](uint32_t d) { return ttml::metal::l1_bytes(plan_for(d)) <= l1_budget; };
     if (args.heads_per_item > 1U) {
         TT_FATAL(
             layout.balanced,
@@ -226,7 +212,7 @@ QLayout plan_q(
             fits(args.heads_per_item),
             "SDPABackwardQ: heads_per_item {} needs {} bytes of L1 per core but only {} are available",
             args.heads_per_item,
-            l1_bytes(plan_for(args.heads_per_item)),
+            ttml::metal::l1_bytes(plan_for(args.heads_per_item)),
             l1_budget);
         layout.heads_per_item = args.heads_per_item;
     } else if (args.heads_per_item == 0U && layout.balanced) {
@@ -399,11 +385,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardQProgramFactory::create_descriptor(
     // -------------------------------------------------------------------------
     // 2) Create and configure circular buffers
     // -------------------------------------------------------------------------
-    for (const QCb& cb : layout.cbs) {
-        if (cb.tiles > 0U) {
-            desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
-        }
-    }
+    ttml::metal::push_cbs(desc, all_cores, layout.cbs);
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -714,17 +696,7 @@ void SDPABackwardQProgramFactory::override_runtime_arguments(
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);
 
-    // The table spans the bounding box of the kernel's cores; a core in it without work has no runtime args.
-    const auto for_each_core_with_args = [&](auto&& fn) {
-        for (uint32_t x = 0; x < reader_runtime_args.size(); ++x) {
-            for (uint32_t y = 0; y < reader_runtime_args[x].size(); ++y) {
-                if (reader_runtime_args[x][y].size() != 0U) {
-                    fn(tt::tt_metal::CoreCoord{x, y});
-                }
-            }
-        }
-    };
-    for_each_core_with_args([&](const tt::tt_metal::CoreCoord& core) {
+    ttml::metal::for_each_core_with_runtime_args(reader_runtime_args, [&](const tt::tt_metal::CoreCoord& core) {
         // Update input buffers for reader kernel
         {
             auto& runtime_args = reader_runtime_args[core.x][core.y];

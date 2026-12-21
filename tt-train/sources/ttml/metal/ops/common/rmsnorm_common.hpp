@@ -172,19 +172,6 @@ inline RowSliceCores row_slice_cores(const RowSlicePlan& plan, const tt::tt_meta
     return cores;
 }
 
-// Calls fn(core) for each core a kernel holds runtime args on. On a cache hit these are the cores create_descriptor()
-// planned, so override_runtime_arguments() finds them without running the planner again.
-template <typename KernelRuntimeArgs, typename Fn>
-inline void for_each_core_with_runtime_args(const KernelRuntimeArgs& runtime_args, Fn&& fn) {
-    for (size_t x = 0; x < runtime_args.size(); ++x) {
-        for (size_t y = 0; y < runtime_args[x].size(); ++y) {
-            if (runtime_args[x][y].size() > 0U) {
-                fn(tt::tt_metal::CoreCoord{x, y});
-            }
-        }
-    }
-}
-
 // One core's share of a RowSlicePlan, as handed out by for_each_row_slice_core.
 struct RowSliceWork {
     tt::tt_metal::CoreCoord core;

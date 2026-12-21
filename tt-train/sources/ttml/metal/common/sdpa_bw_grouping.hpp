@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <tt-metalium/utils/math.hpp>
 
 // How many query heads a dQ work item covers and how many K/V rows a dK/dV work item covers, for causal SDPA
 // backward with light/heavy pairing. Both kernels stream one operand per item from DRAM and reuse the other:
@@ -19,8 +20,8 @@
 // ceil(pairs / cores) light/heavy pairs, a pair stepping over about St rows. Candidates must fit their circular
 // buffers in L1 (`fits`, from the program factory's CB plan); 1 is main's layout.
 //
-// Constants fitted on Blackhole p300c (QuietBox 2, one chip, 110 cores) (tt-metal#69454; sdpa_bw_benchmark sweeps at
-// Hq/Hkv/D = 6/1/256, S = 2k..16k, and 8/2/128, 8/1/128 at 8k): DRAM streams at about 360 GB/s; a row step costs a
+// Constants fitted on Blackhole p300c (QuietBox 2, one chip, 110 cores) from sdpa_bw_benchmark sweeps at
+// Hq/Hkv/D = 6/1/256, S = 2k..16k, and 8/2/128, 8/1/128 at 8k: DRAM streams at about 360 GB/s; a row step costs a
 // little per tile read plus about 2-3 us per head (dQ) or per K/V row (dK/dV), nearly independent of the head dim.
 namespace ttml::metal::sdpa_bw_grouping {
 
@@ -29,7 +30,7 @@ constexpr double kBf16TileBytes = 2048.0;
 constexpr double kFp32TileBytes = 4096.0;
 
 inline double busiest_core_pairs(uint64_t pairs, uint32_t num_cores) {
-    return static_cast<double>((pairs + num_cores - 1U) / num_cores);
+    return static_cast<double>(tt::div_up(pairs, num_cores));
 }
 
 /**

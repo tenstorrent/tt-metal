@@ -75,20 +75,14 @@ const std::string kBalancedParallelismDefKey = "BALANCED_PARALLELISM";
 const std::string kComputeGradKeyDefKey = "COMPUTE_GRAD_KEY";
 const std::string kComputeGradValueDefKey = "COMPUTE_GRAD_VALUE";
 
-// One circular buffer as the program creates it; 0 tiles = not created. kv_cb_plan is the one place that sizes the
-// CBs: the factory creates them from it and the kv_rows_per_item pick sums it, so the L1 fit cannot drift from the
-// program. A work item holds kv_rows_per_item K/V rows and their dK/dV accumulators; the Q-side rows stream.
-// Both outputs need P (recomputed from Q, K, mask and lse) and dO. grad_V = P^T @ dO needs nothing else; grad_K
-// additionally needs V (for dP = dO @ V^T), u_scaler and dS.
-struct KVCb {
-    tt::CBIndex index;
-    tt::DataFormat format;
-    uint32_t tiles;
-};
-
+// kv_cb_plan is the one place that sizes the CBs: the factory pushes them from it and the kv_rows_per_item pick sums
+// it (program_utils.hpp's push_cbs and l1_bytes), so the L1 fit cannot drift from the program. A work item holds
+// kv_rows_per_item K/V rows and their dK/dV accumulators; the Q-side rows stream. Both outputs need P (recomputed from
+// Q, K, mask and lse) and dO. grad_V = P^T @ dO needs nothing else; grad_K additionally needs V (for dP = dO @ V^T),
+// u_scaler and dS.
 constexpr size_t kNumKVCbs = 15U;
 
-std::array<KVCb, kNumKVCbs> kv_cb_plan(
+std::array<ttml::metal::CbPlanEntry, kNumKVCbs> kv_cb_plan(
     bool grad_key,
     bool grad_value,
     ttml::metal::AttentionMaskType mask_type,
@@ -123,14 +117,6 @@ std::array<KVCb, kNumKVCbs> kv_cb_plan(
     }};
 }
 
-uint64_t l1_bytes(const std::array<KVCb, kNumKVCbs>& plan) {
-    uint64_t bytes = 0U;
-    for (const KVCb& cb : plan) {
-        bytes += static_cast<uint64_t>(cb.tiles) * tt::tile_size(cb.format);
-    }
-    return bytes;
-}
-
 // How the rows split over the cores: for causal attention with an even number of sequence tiles and more rows than
 // cores, pairs of a light and a heavy item (balanced parallelism), else split_work_to_cores' row split. Either way the
 // cores with work are the first `num_cores` of the walk, core i being {i / num_cores_y, i % num_cores_y}. A paired item
@@ -139,7 +125,7 @@ struct KVLayout {
     bool balanced = false;
     uint32_t kv_rows_per_item = 1U;
     uint32_t num_cores = 0U;
-    std::array<KVCb, kNumKVCbs> cbs{};
+    std::array<ttml::metal::CbPlanEntry, kNumKVCbs> cbs{};
 };
 
 KVLayout plan_kv(
@@ -165,7 +151,7 @@ KVLayout plan_kv(
         return kv_cb_plan(args.outputs.grad_key, args.outputs.grad_value, args.mask_type, qWt, kWt, vWt, r);
     };
     const uint64_t l1_budget = ttml::metal::available_l1_bytes(*device);
-    const auto fits = [&](uint32_t r) { return l1_bytes(plan_for(r)) <= l1_budget; };
+    const auto fits = [&](uint32_t r) { return ttml::metal::l1_bytes(plan_for(r)) <= l1_budget; };
     if (args.kv_rows_per_item > 1U) {
         TT_FATAL(
             layout.balanced,
@@ -176,7 +162,7 @@ KVLayout plan_kv(
             fits(args.kv_rows_per_item),
             "SDPABackwardKV: kv_rows_per_item {} needs {} bytes of L1 per core but only {} are available",
             args.kv_rows_per_item,
-            l1_bytes(plan_for(args.kv_rows_per_item)),
+            ttml::metal::l1_bytes(plan_for(args.kv_rows_per_item)),
             l1_budget);
         layout.kv_rows_per_item = args.kv_rows_per_item;
     } else if (args.kv_rows_per_item == 0U && layout.balanced) {
@@ -338,11 +324,7 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     // 2) Create and configure circular buffers
     // -------------------------------------------------------------------------
 
-    for (const KVCb& cb : layout.cbs) {
-        if (cb.tiles > 0U) {
-            desc.cbs.push_back(make_cb_descriptor(all_cores, cb.index, cb.format, tt::tile_size(cb.format), cb.tiles));
-        }
-    }
+    ttml::metal::push_cbs(desc, all_cores, layout.cbs);
 
     // -------------------------------------------------------------------------
     // 3) Create reader/writer kernels
@@ -621,17 +603,7 @@ void SDPABackwardKVProgramFactory::override_runtime_arguments(
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);
 
-    // The table spans the bounding box of the kernel's cores; a core in it without work has no runtime args.
-    const auto for_each_core_with_args = [&](auto&& fn) {
-        for (uint32_t x = 0; x < reader_runtime_args.size(); ++x) {
-            for (uint32_t y = 0; y < reader_runtime_args[x].size(); ++y) {
-                if (reader_runtime_args[x][y].size() != 0U) {
-                    fn(tt::tt_metal::CoreCoord{x, y});
-                }
-            }
-        }
-    };
-    for_each_core_with_args([&](const tt::tt_metal::CoreCoord& core) {
+    ttml::metal::for_each_core_with_runtime_args(reader_runtime_args, [&](const tt::tt_metal::CoreCoord& core) {
         {
             auto& runtime_args = reader_runtime_args[core.x][core.y];
             runtime_args[kReaderGradOutputIdx] = grad_output_buffer->address();

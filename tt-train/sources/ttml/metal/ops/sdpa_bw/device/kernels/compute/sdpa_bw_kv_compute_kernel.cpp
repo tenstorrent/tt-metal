@@ -50,7 +50,7 @@
 //   in a group are accumulated into their shared K/V head's gradient.
 //
 // A work item is kv_rows_per_item consecutive K/V rows (1 unless balanced): each Q-side row is read once for all
-// of them (tt-metal#69454). Processing order (dP, dS and dK only with grad_K; dV only with grad_V):
+// of them. Processing order (dP, dS and dK only with grad_K; dV only with grad_V):
 //   for each work item (K/V rows k0 .. k0 + kv_rows_per_item - 1):
 //     for each query head h in group:
 //       for each query row q (causal: from k0 on):

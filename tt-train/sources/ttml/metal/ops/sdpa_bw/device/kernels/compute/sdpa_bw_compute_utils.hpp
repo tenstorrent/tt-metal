@@ -543,10 +543,11 @@ void update_grad_row(
     if (do_accumulate) {
         pack_reconfig_l1_acc(1U);
     }
+    // Nothing in the block loop touches the unpack or math state, so the matmul is set up once for the row.
+    reconfig_data_format_srca(cb_prev_srca, cb_b);
+    matmul_init(cb_a, cb_b, /*transpose*/ 0);
     for (uint32_t tile_idx = 0; tile_idx < tiles_per_row; tile_idx += block_size) {
         tile_regs_acquire();
-        reconfig_data_format_srca(cb_prev_srca, cb_b);
-        matmul_init(cb_a, cb_b, /*transpose*/ 0);
         for (uint32_t block_idx = 0; block_idx < block_size; ++block_idx) {
             matmul_tiles(cb_a, cb_b, /* tile_idx */ 0, /* tile_idx */ tile_idx + block_idx, /* dst_reg_idx*/ block_idx);
         }
