@@ -36,11 +36,8 @@ def reference(x, dim, keepdim):
     return ~(s.narrow(dim, 1, n - 1) == s.narrow(dim, 0, n - 1)).any(dim, keepdim=keepdim)
 
 
-def value_pool(dtype, include_subnormals=False):
+def value_pool(dtype):
     """Distinct values exactly representable in dtype."""
-    if dtype == ttnn.bfloat16 and include_subnormals:
-        bits = torch.cat([torch.arange(0x0001, 0x7F80), torch.arange(0x8001, 0xFF80) - 0x10000]).to(torch.int16)
-        return bits.view(torch.bfloat16)
     if dtype == ttnn.uint8:
         return torch.arange(256)
     if dtype == ttnn.uint16:
@@ -128,8 +125,10 @@ def test_isunique_tile_input(shape, dim, dtype, device):
 
 @pytest.mark.parametrize("dtype", [ttnn.bfloat16, ttnn.float32])
 @pytest.mark.parametrize("transpose", [False, True])
-def test_isunique_signed_zero_and_nan(dtype, transpose, device):
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+def test_isunique_special_values(dtype, transpose, layout, device):
     nan, inf = float("nan"), float("inf")
+    sub = 2.0**-133  # smallest bfloat16 subnormal, also a float32 subnormal
     x = torch.tensor(
         [
             [0.0, -0.0, 1.0, 2.0],  # +0 and -0 are equal
@@ -137,19 +136,25 @@ def test_isunique_signed_zero_and_nan(dtype, transpose, device):
             [inf, nan, -inf, 2.0],
             [inf, inf, 1.0, 2.0],
             [-0.0, nan, -inf, 0.5],
+            [0.0, sub, 1.0, 2.0],
+            [sub, -sub, 1.0, 2.0],
+            [sub, sub, 1.0, 2.0],
         ]
     )
     dim = 1
     if transpose:
         x, dim = x.T.contiguous(), 0
-    check(run(x, dtype, device, dim), torch.tensor([False, True, True, False, True]))
+    check(
+        run(x, dtype, device, dim, layout=layout),
+        torch.tensor([False, True, True, False, True, True, True, False]),
+    )
 
 
 @pytest.mark.parametrize("dtype, element_size", [(ttnn.int32, 4), (ttnn.float32, 4)])
 def test_isunique_duplicate_in_another_chunk(dtype, element_size, device):
     # One comparison buffer holds 64 KB of values, so these rows span two buffers.
     k = 64 * 1024 // element_size + 100
-    pool = value_pool(dtype, include_subnormals=True)
+    pool = value_pool(dtype)
     x = pool[torch.randperm(len(pool), generator=torch.Generator().manual_seed(1))[:k]].repeat(2, 1)
     x[1, k - 50] = x[1, 5]
     check(run(x, dtype, device, -1), torch.tensor([True, False]))
@@ -214,6 +219,26 @@ def test_isunique_rejects_wrong_out(out_shape, out_dtype, out_layout, message, d
     out = ttnn.from_torch(torch.zeros(out_shape, dtype=torch.int64), dtype=out_dtype, layout=out_layout, device=device)
     with expect_error(RuntimeError, message):
         run(x, ttnn.int32, device, 1, out=out)
+
+
+def test_isunique_rejects_memory_config_not_matching_out(device, expect_error):
+    x = make_input((8, 21), 1, ttnn.int32)
+    out = ttnn.from_torch(
+        torch.zeros(8, dtype=torch.int64),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    with expect_error(RuntimeError, "isunique: memory_config .* does not match the memory config .* of out"):
+        run(x, ttnn.int32, device, 1, memory_config=ttnn.L1_MEMORY_CONFIG, out=out)
+
+
+def test_isunique_rejects_more_than_2_31_values(device, expect_error):
+    spec = ttnn.TensorSpec([32769, 65536], ttnn.uint8, ttnn.ROW_MAJOR_LAYOUT, buffer_type=ttnn.BufferType.DRAM)
+    x = ttnn.allocate_tensor_on_device(spec, device)
+    with expect_error(RuntimeError, "isunique: input has 2147549184 values, more than the supported 2147483648"):
+        ttnn.experimental.isunique(x)
 
 
 def test_isunique_rejects_bfloat8_b(device, expect_error):

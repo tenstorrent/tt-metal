@@ -27,6 +27,7 @@ Tensor isunique(
     std::optional<int32_t> dim,
     bool keepdim,
     const tt::tt_metal::MemoryConfig& output_memory_config,
-    const std::optional<Tensor>& optional_output);
+    const std::optional<Tensor>& optional_output,
+    tt::tt_metal::DataType value_dtype);
 
 }  // namespace ttnn::experimental::prim

@@ -24,14 +24,15 @@ void bind_isunique_operation(nb::module_& mod) {
             Floats compare by value: +0.0 equals -0.0, and NaN equals nothing. An empty slice counts as unique.
 
             Args:
-                input (ttnn.Tensor): bfloat16, float32, int32, uint32, uint16 or uint8 interleaved tensor on device.
-                    TILE inputs are converted to ROW_MAJOR first.
+                input (ttnn.Tensor): bfloat16, float32, int32, uint32, uint16 or uint8 interleaved tensor on device,
+                    of at most 2**31 values. TILE inputs must use 32x32 tiles and are converted to ROW_MAJOR first.
                 dim (int, optional): dimension to check. Defaults to None (whole tensor).
 
             Keyword Args:
                 keepdim (bool): keep ``dim`` as size 1 in the output. Defaults to False.
-                memory_config (ttnn.MemoryConfig, optional): interleaved output memory config. Defaults to the
-                    memory config of ``out`` if given, else of ``input``.
+                memory_config (ttnn.MemoryConfig, optional): interleaved output memory config. Must match the memory
+                    config of ``out`` when both are given. Defaults to the memory config of ``out`` if given, else of
+                    ``input``.
                 out (ttnn.Tensor, optional): preallocated ROW_MAJOR uint32 output of the output shape.
 
             Note:

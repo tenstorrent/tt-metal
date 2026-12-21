@@ -16,6 +16,8 @@ struct IsUniqueParams {
     const std::optional<int32_t> dim;
     const bool keepdim;
     const tt::tt_metal::MemoryConfig output_memory_config;
+    // Dtype whose comparison rules apply. BFLOAT16 over a UINT16 input compares bfloat16 values carried as raw bits.
+    const tt::tt_metal::DataType value_dtype;
 };
 
 struct IsUniqueInputs {
