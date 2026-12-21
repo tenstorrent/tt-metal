@@ -223,15 +223,15 @@ def flush_output_subnormals(
     The block-float codec rounds a zero datum up to the smallest magnitude its
     shared exponent can hold, so a block near the floor comes back holding
     ~5.9e-39 where Dest held 0. No packer flushes that itself, so it lands here
-    and covers every output format. Integers have no subnormals.
+    and covers every output format. Integers have no subnormals. A zero keeps
+    its sign.
     """
     if out_format.is_integer():
         return values
     threshold = _OUTPUT_FTZ_THRESHOLD.get(out_format, _DEFAULT_OUTPUT_FTZ_THRESHOLD)
     wide = values.float()
-    return torch.where(wide.abs() < threshold, torch.zeros_like(wide), wide).to(
-        values.dtype
-    )
+    subnormal = (wide.abs() < threshold) & (wide != 0)
+    return torch.where(subnormal, torch.zeros_like(wide), wide).to(values.dtype)
 
 
 def flush_subnormals(
@@ -239,8 +239,9 @@ def flush_subnormals(
 ) -> torch.Tensor:
     """Zero anything below the smallest normal of `dtype`, or of `values` itself.
 
-    Neither the FPU nor the unpacker writes a denormal. Pass `dtype` to flush
-    against a narrower format while still holding the wide value.
+    Neither the FPU nor the unpacker writes a denormal. A flushed datum is +0,
+    but a zero keeps its sign, since -0.0 is not a denormal. Pass `dtype` to
+    flush against a narrower format while still holding the wide value.
     """
     layout = _FLOAT_LAYOUT.get(values.dtype)
     against = _FLOAT_LAYOUT.get(dtype or values.dtype)
@@ -256,16 +257,19 @@ def flush_subnormals(
         # biased exponent is at most the difference of the two biases. The sign
         # bit of that subtraction, spread across the whole word by the shift, is
         # therefore the keep mask, and it also leaves a flushed datum as +0.
+        # A zero, whose magnitude bits are all clear, keeps its sign bit.
         # Done in numpy because at one tile, torch's per-call overhead would
         # dominate these small passes.
         int_type, mantissa_bits, exponent_mask, bias = layout
         raw = values.contiguous().view(int_type).numpy()
         exponent = (raw >> mantissa_bits) & exponent_mask
         keep = ((bias - against[3]) - exponent) >> (raw.itemsize * 8 - 1)
+        magnitude = raw & ((1 << (raw.itemsize * 8 - 1)) - 1)
+        keep |= -(magnitude == 0).astype(raw.dtype)
         return torch.from_numpy(raw & keep).view(values.dtype)
     threshold = torch.finfo(dtype or values.dtype).smallest_normal
     return torch.where(
-        values.abs() < threshold,
+        (values.abs() < threshold) & (values != 0),
         torch.zeros_like(values),
         values,
     )
