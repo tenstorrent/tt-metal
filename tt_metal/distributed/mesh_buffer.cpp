@@ -12,6 +12,7 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
+#include <enchantum/enchantum.hpp>
 #include <fmt/format.h>
 #include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
@@ -305,14 +306,16 @@ std::shared_ptr<Buffer> allocate_lockstep_backing_buffer(
     buffer.reset();
     TT_FATAL(
         elsewhere.empty(),
-        "Cannot allocate L1 on a mesh its ranks co-own at different addresses: this rank asks for {:#x}{}",
+        "Cannot allocate {} on a mesh its ranks co-own at different addresses: this rank asks for {:#x}{}",
+        enchantum::to_string(config.buffer_type),
         *requested_address,
         elsewhere);
     if (error) {
         std::rethrow_exception(error);
     }
     TT_THROW(
-        "Cannot allocate L1 at {:#x} on a mesh its ranks co-own: rank(s) {} cannot place it there, so none does",
+        "Cannot allocate {} at {:#x} on a mesh its ranks co-own: rank(s) {} cannot place it there, so none does",
+        enchantum::to_string(config.buffer_type),
         *requested_address,
         refused);
 }

@@ -107,7 +107,8 @@ void py_module_types(nb::module_& mod) {
         .def_rw(
             "fifo_address",
             &tt::tt_metal::distributed::SocketMemoryConfig::fifo_address,
-            "L1 address of the receiver's FIFO instead of where first fit puts it; None for first fit. Experimental")
+            "Address of the receiver's FIFO, in L1 or DRAM (socket_storage_type), instead of where first fit puts it; "
+            "None for first fit. Experimental")
         .def_rw(
             "sender_config_address",
             &tt::tt_metal::distributed::SocketMemoryConfig::sender_config_address,

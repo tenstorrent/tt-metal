@@ -309,6 +309,16 @@ DeviceAddr AllocatorImpl::allocate_buffer(Buffer* buffer, const std::vector<Othe
             this->record_l1_owner(*buffer, address);
             break;
         }
+        case BufferType::DRAM: {
+            if (!requested.empty()) {
+                address = this->allocate_dram_at(*buffer, requested.front());
+            } else {
+                address = region(BufferType::DRAM)
+                              .manager->allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
+            }
+            dram_owners_[address] = buffer->unique_id();
+            break;
+        }
         default: {
             BankManager& manager = *region(buffer_type).manager;
             address = manager.allocate_buffer(size, page_size, bottom_up, config_->compute_grid, num_cores);
@@ -347,6 +357,8 @@ void AllocatorImpl::deallocate_buffer(Buffer* buffer) {
     region(buffer_type).manager->deallocate_buffer(address);
     if (buffer_type == BufferType::L1) {
         this->erase_l1_owner(address);
+    } else if (buffer_type == BufferType::DRAM) {
+        dram_owners_.erase(address);
     }
     allocated_buffers_.erase(buffer);
     if (tracking_enabled_ && !unsafe_allocation_contexts_.empty()) [[unlikely]] {
@@ -447,6 +459,7 @@ void AllocatorImpl::clear_owners() {
     l1_lockstep_owners_.clear();
     l1_per_core_owners_.clear();
     l1_mirrors_.clear();
+    dram_owners_.clear();
 }
 
 std::optional<std::vector<CoreCoord>> AllocatorImpl::scoped_cores(const Buffer& buffer) {
@@ -470,8 +483,9 @@ std::vector<AllocatorImpl::RequestedRange> AllocatorImpl::requested_ranges(
     std::vector<RequestedRange> ranges;
 
     if (const auto& requested = buffer.impl().requested_address_) {
+        const BufferType buffer_type = buffer.buffer_type();
         RequestedRange& range = ranges.emplace_back();
-        range.request = region(BufferType::L1)
+        range.request = region(buffer_type)
                             .manager->request_at(
                                 *requested,
                                 buffer.aligned_size(),
@@ -483,8 +497,10 @@ std::vector<AllocatorImpl::RequestedRange> AllocatorImpl::requested_ranges(
             add_others(
                 range,
                 other,
-                other.allocator->get_l1_occupants(
-                    range.request.begin, range.request.end, cores, /*persistent_on_every_core=*/true));
+                buffer_type == BufferType::DRAM
+                    ? other.allocator->get_dram_occupants(range.request.begin, range.request.end)
+                    : other.allocator->get_l1_occupants(
+                          range.request.begin, range.request.end, cores, /*persistent_on_every_core=*/true));
         }
         return ranges;
     }
@@ -563,7 +579,8 @@ DeviceAddr AllocatorImpl::allocate_lockstep_l1_at(
         request.end,
         this->describe_occupants(
             this->own_l1_occupants(request.begin, request.end, scoped_cores(buffer), /*persistent_on_every_core=*/true),
-            range.others));
+            range.others,
+            BufferType::L1));
     return request.begin;
 }
 
@@ -585,7 +602,9 @@ void AllocatorImpl::allocate_per_core_l1_at(const Buffer& buffer, const std::vec
                 request.begin,
                 request.end,
                 this->describe_occupants(
-                    this->own_l1_occupants(request.begin, request.end, std::vector<CoreCoord>{core}), range.others));
+                    this->own_l1_occupants(request.begin, request.end, std::vector<CoreCoord>{core}),
+                    range.others,
+                    BufferType::L1));
             placed++;
         }
     } catch (...) {
@@ -594,6 +613,20 @@ void AllocatorImpl::allocate_per_core_l1_at(const Buffer& buffer, const std::vec
         }
         throw;
     }
+}
+
+DeviceAddr AllocatorImpl::allocate_dram_at(const Buffer& buffer, const RequestedRange& range) {
+    const auto& request = range.request;
+    const bool placed = range.others.empty() && region(BufferType::DRAM).manager->allocate_buffer_at(request);
+    TT_FATAL(
+        placed,
+        "Cannot allocate DRAM buffer {} at {:#x}: [{:#x}, {:#x}) is not free on every bank it takes. {}",
+        buffer.unique_id(),
+        request.begin,
+        request.begin,
+        request.end,
+        this->describe_occupants(this->own_dram_occupants(request.begin, request.end), range.others, BufferType::DRAM));
+    return request.begin;
 }
 
 std::string AllocatorImpl::Occupant::describe() const {
@@ -749,8 +782,28 @@ std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_core_l1_occupants(
     return found;
 }
 
+std::vector<AllocatorImpl::Occupant> AllocatorImpl::get_dram_occupants(DeviceAddr begin, DeviceAddr end) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return this->own_dram_occupants(begin, end);
+}
+
+std::vector<AllocatorImpl::Occupant> AllocatorImpl::own_dram_occupants(DeviceAddr begin, DeviceAddr end) const {
+    std::vector<Occupant> found;
+    for (const auto& range : region(BufferType::DRAM).manager->get_allocated_ranges()) {
+        if (range.second <= begin || end <= range.first) {
+            continue;
+        }
+        Occupant occupant{.begin = range.first, .end = range.second, .allocator_id = 0};
+        if (const auto owner = dram_owners_.find(range.first); owner != dram_owners_.end()) {
+            occupant.buffer_id = owner->second;
+        }
+        found.push_back(occupant);
+    }
+    return found;
+}
+
 std::string AllocatorImpl::describe_occupants(
-    std::vector<Occupant> occupants, const std::vector<Occupant>& others) const {
+    std::vector<Occupant> occupants, const std::vector<Occupant>& others, BufferType buffer_type) const {
     for (const Occupant& other : others) {
         const auto same = [&](const Occupant& occupant) { return occupant.same_allocation(other); };
         if (std::none_of(occupants.begin(), occupants.end(), same)) {
@@ -758,13 +811,13 @@ std::string AllocatorImpl::describe_occupants(
         }
     }
     if (occupants.empty()) {
-        const BankManager& l1 = *region(BufferType::L1).manager;
+        const bool l1 = buffer_type == BufferType::L1;
         return fmt::format(
             "Nothing is allocated there: the range is not within the {} B per bank this allocator hands out from "
-            "{:#x}, "
-            "or lies below the interleaved address limit or in a shrunk part of it.",
-            l1.bank_size(),
-            config_->l1_unreserved_base);
+            "{:#x}, or lies {}in a shrunk part of it.",
+            region(buffer_type).manager->bank_size(),
+            l1 ? config_->l1_unreserved_base : config_->dram_unreserved_base,
+            l1 ? "below the interleaved address limit or " : "");
     }
     std::string text = "Held by:";
     for (const Occupant& occupant : occupants) {

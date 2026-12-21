@@ -320,8 +320,8 @@ void py_module(nb::module_& mod) {
            R"doc(
                Allocate a tensor of ``tensor_spec`` on ``mesh_device`` without initializing it.
 
-               ``address``: an L1 lockstep tensor at that address on every bank of every device, instead of where
-               first fit puts it. Raises, naming what holds the range, when any of it is not free. Experimental.
+               ``address``: an L1 lockstep or DRAM tensor at that address on every bank of every device, instead of
+               where first fit puts it. Raises, naming what holds the range, when any of it is not free. Experimental.
            )doc")
         .def(
             "allocate_tensor_on_host",
