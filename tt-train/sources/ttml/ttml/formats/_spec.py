@@ -37,6 +37,7 @@ from ttml.common.utils import (
     unpermute_proj_rows,
     validate_int_arg,
     validate_names as _validate_names,
+    validate_positive_int,
     validate_rope_shape,
 )
 
@@ -48,14 +49,6 @@ _COMBINE_KINDS: frozenset[str] = frozenset({"single", "concat_rows", "concat_col
 def _require_iterable(values: Any, *, what: str) -> None:
     if isinstance(values, _NON_SEQ_ITERABLES) or not isinstance(values, Iterable):
         raise TypeError(f"{what}, got {type(values).__name__}")
-
-
-def validate_positive_int(value: Any, *, what: str) -> int:
-    """Validate that *value* is a positive integer (rejecting ``bool``, ``np.bool_``, and ``float``)."""
-    num = validate_int_arg(value, what)
-    if num <= 0:
-        raise ValueError(f"{what} must be positive, got {num}")
-    return num
 
 
 def validate_str_iterable(values: Any, *, source: str, item_desc: str = "strings") -> tuple[str, ...]:

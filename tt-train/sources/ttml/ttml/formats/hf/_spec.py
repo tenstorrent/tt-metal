@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
@@ -22,6 +21,7 @@ from ttml.common.utils import (
     BF16_DTYPE as _BF16,
     NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
     has_rope_scaling,
+    is_positive_finite,
     validate_names as _validate_names,
 )
 from ttml.formats import (
@@ -264,11 +264,6 @@ def sync_hf_fields(
         cur = hf_config.get(key, defaults.get(key, _MISSING))
         if cur is _MISSING or cur != value or (isinstance(cur, bool) != isinstance(value, bool)):
             hf_config[key] = value
-
-
-def is_positive_finite(value: object) -> bool:
-    """Return True iff *value* is a finite positive ``int`` or ``float`` (excluding ``bool``)."""
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
 def parse_rope_config(

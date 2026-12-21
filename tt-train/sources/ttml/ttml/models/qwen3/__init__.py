@@ -24,7 +24,12 @@ if TYPE_CHECKING:
 
 import ttnn
 import ttml
-from ttml.common.utils import build_rope_params_from_config
+from ttml.common.utils import (
+    NON_SEQ_ITERABLES,
+    build_rope_params_from_config,
+    is_positive_finite,
+    validate_positive_int,
+)
 from ttml.modules import AbstractModuleBase, Embedding, ModuleList, LinearLayer
 
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
@@ -67,9 +72,6 @@ class Qwen3Config:
     rope_scaling: Qwen3RopeScalingConfig = field(default_factory=Qwen3RopeScalingConfig)
 
     def __post_init__(self) -> None:
-        from ttml.formats import validate_positive_int
-        from ttml.formats.hf import is_positive_finite
-
         for name in (
             "vocab_size",
             "hidden_size",
@@ -103,8 +105,7 @@ class Qwen3Config:
         **overrides: Any,
     ) -> Qwen3Config:
         """The architecture of a HuggingFace Qwen3 checkpoint (directory, ``config.json``, mapping, or ``AutoConfig``)."""
-        from ttml.formats import validate_positive_int
-        from ttml.formats.hf import is_positive_finite, parse_rope_config, read_hf_config
+        from ttml.formats.hf import parse_rope_config, read_hf_config
 
         if isinstance(hf_config, (str, os.PathLike)):
             hf_config = read_hf_config(hf_config)
@@ -126,7 +127,7 @@ class Qwen3Config:
             raise ValueError("sliding-window attention is not supported by TTML Qwen3")
         raw_layer_types = get("layer_types", None)
         if raw_layer_types is not None:
-            if not isinstance(raw_layer_types, Iterable) or isinstance(raw_layer_types, (str, bytes)):
+            if isinstance(raw_layer_types, NON_SEQ_ITERABLES) or not isinstance(raw_layer_types, Iterable):
                 raise TypeError(
                     f"layer_types must be an iterable of strings or None, got {type(raw_layer_types).__name__}"
                 )

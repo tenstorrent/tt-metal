@@ -758,7 +758,12 @@ def test_check_parameter_coverage_and_embedding_rules(expect_error):
 
 
 def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch, expect_error):
-    from ttml.formats.hf import parse_rope_config, sync_hf_fields
+    from ttml.common.utils import is_positive_finite
+    from ttml.formats.hf import parse_rope_config, sync_hf_fields, sync_rope_config
+
+    assert is_positive_finite(1) and is_positive_finite(1.5)
+    for bad_num in (True, False, 0, -1, float("nan"), float("inf"), float("-inf"), 10**400, "1"):
+        assert not is_positive_finite(bad_num), f"expected False for {bad_num!r}"
 
     assert parse_rope_config({"rope_theta": 500000.0}, default_theta=10000.0) == (500000.0, None)
     assert parse_rope_config({}, default_theta=1000000.0) == (1000000.0, None)
@@ -793,8 +798,114 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
                 }
             }
         )
-    with expect_error(ValueError, "rope_theta must be a finite positive"):
-        parse_rope_config({"rope_theta": 0.0})
+    for bad_theta in (0.0, True, float("inf"), 10**400):
+        with expect_error(ValueError, "rope_theta must be a finite positive"):
+            parse_rope_config({"rope_theta": bad_theta})
+    for bad_llama3 in (
+        {"rope_type": "llama3", "factor": True, "original_max_position_embeddings": 8192},
+        {"rope_type": "llama3", "factor": float("inf"), "original_max_position_embeddings": 8192},
+        {"rope_type": "llama3", "factor": 8.0, "original_max_position_embeddings": True},
+    ):
+        with expect_error(ValueError, "requires positive 'factor'"):
+            parse_rope_config({"rope_scaling": bad_llama3})
+
+    # sync_rope_config hardening: extra-key stripping, rs=None dual-key/embedded theta, and unscaled clearing.
+    rs_none_unscaled = SimpleNamespace(
+        scaling_factor=0.0, high_freq_factor=4.0, low_freq_factor=1.0, original_context_length=0
+    )
+    rs_llama3 = SimpleNamespace(
+        scaling_factor=8.0, high_freq_factor=4.0, low_freq_factor=1.0, original_context_length=8192
+    )
+    cfg_unscaled = SimpleNamespace(rope_theta=50000.0, rope_scaling=rs_none_unscaled)
+    cfg_llama3 = SimpleNamespace(rope_theta=500000.0, rope_scaling=rs_llama3)
+
+    # 1. Extra keys stripped from rope_parameters (both unscaled and llama3) even when rope_type/rope_theta match.
+    extra_v5_unscaled = {
+        "rope_parameters": {"rope_type": "default", "rope_theta": 50000.0, "factor": 40, "mscale": 1.0}
+    }
+    sync_rope_config(cfg_unscaled, extra_v5_unscaled)
+    assert extra_v5_unscaled["rope_parameters"] == {"rope_type": "default", "rope_theta": 50000.0}
+    assert parse_rope_config(extra_v5_unscaled) == (50000.0, None)
+
+    extra_v5_llama3 = {
+        "rope_parameters": {
+            "rope_type": "llama3",
+            "rope_theta": 500000.0,
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192,
+            "mscale": 1.0,
+        }
+    }
+    sync_rope_config(cfg_llama3, extra_v5_llama3)
+    assert "mscale" not in extra_v5_llama3["rope_parameters"]
+    assert parse_rope_config(extra_v5_llama3) == (
+        500000.0,
+        {"scaling_factor": 8.0, "original_context_length": 8192, "high_freq_factor": 4.0, "low_freq_factor": 1.0},
+    )
+
+    # 2. Config without rope_scaling attribute (rs is None) updates embedded rope_theta and dual-key top-level theta.
+    preserve_embedded = {
+        "rope_theta": 10000.0,
+        "rope_scaling": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0},
+    }
+    sync_rope_config(SimpleNamespace(rope_theta=500000.0), preserve_embedded)
+    assert preserve_embedded["rope_theta"] == 500000.0
+    assert preserve_embedded["rope_scaling"]["rope_theta"] == 500000.0
+
+    preserve_dual = {
+        "rope_parameters": {"rope_type": "yarn", "rope_theta": 10000.0, "factor": 4.0},
+        "rope_scaling": {"rope_type": "yarn", "factor": 4.0},
+    }
+    sync_rope_config(SimpleNamespace(rope_theta=500000.0), preserve_dual)
+    assert preserve_dual["rope_parameters"]["rope_theta"] == 500000.0
+    assert preserve_dual["rope_theta"] == 500000.0
+
+    # 3. Llama3 scaling replaces dict rope_scaling carrying extra/conflicting keys and syncs dual-key theta.
+    llama3_extra_v4 = {
+        "rope_theta": 10000.0,
+        "rope_scaling": {
+            "rope_type": "llama3",
+            "type": "yarn",
+            "rope_theta": 10000.0,
+            "factor": 8.0,
+            "high_freq_factor": 4.0,
+            "low_freq_factor": 1.0,
+            "original_max_position_embeddings": 8192,
+            "partial_rotary_factor": 0.5,
+        },
+    }
+    sync_rope_config(cfg_llama3, llama3_extra_v4)
+    assert llama3_extra_v4["rope_theta"] == 500000.0
+    assert "partial_rotary_factor" not in llama3_extra_v4["rope_scaling"]
+    assert "type" not in llama3_extra_v4["rope_scaling"]
+    assert parse_rope_config(llama3_extra_v4) == (
+        500000.0,
+        {"scaling_factor": 8.0, "original_context_length": 8192, "high_freq_factor": 4.0, "low_freq_factor": 1.0},
+    )
+
+    llama3_dual = {
+        "rope_parameters": {"rope_type": "default", "rope_theta": 10000.0},
+        "rope_scaling": {"rope_type": "default"},
+    }
+    sync_rope_config(cfg_llama3, llama3_dual)
+    assert llama3_dual["rope_theta"] == 500000.0
+    assert parse_rope_config(llama3_dual)[0] == 500000.0
+
+    # 4. Unscaled config without rope_parameters clears typeless/extra/conflicting/stale-theta rope_scaling dicts.
+    for bad_scaling in (
+        {},
+        {"rope_theta": 50000.0},
+        {"rope_type": "default", "rope_theta": 10000.0},
+        {"rope_type": "default", "rope_theta": None},
+        {"rope_type": "default", "factor": 40, "mscale": 1.0},
+        {"rope_type": "default", "type": "yarn"},
+    ):
+        v4_bad = {"rope_theta": 10000.0, "rope_scaling": dict(bad_scaling)}
+        sync_rope_config(cfg_unscaled, v4_bad)
+        assert v4_bad["rope_theta"] == 50000.0 and v4_bad["rope_scaling"] is None
+        assert parse_rope_config(v4_bad) == (50000.0, None)
 
     cfg: dict[str, object] = {"a": 1, "b": True}
     sync_hf_fields(cfg, {"a": 1, "b": 1, "c": False, "d": 2, "e": None}, defaults={"c": False})
@@ -828,7 +939,10 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch
         lambda _p: type(
             "FakeIdx",
             (),
-            {"entries": {"p1": type("FakeE", (), {"dtype": "F32", "aliases": ()})()}, "world": {"group_size": 1}},
+            {
+                "entries": {"model/p1": type("FakeE", (), {"dtype": "F32", "role": "param", "live_keys": ()})()},
+                "world": {"group_size": 1},
+            },
         )(),
     )
     out_offline = tmp_path / "blocked_offline"

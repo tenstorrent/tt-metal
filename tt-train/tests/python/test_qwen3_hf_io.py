@@ -336,6 +336,9 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         ({"head_dim": 63}, ValueError, "head_dim must be even"),
         ({"layer_types": ["full_attention", "linear_attention"]}, ValueError, "unsupported layer_types"),
         ({"layer_types": "sliding_attention"}, TypeError, "layer_types must be an iterable"),
+        ({"layer_types": {"full_attention": "sliding_attention"}}, TypeError, "layer_types must be an iterable"),
+        ({"layer_types": {}}, TypeError, "layer_types must be an iterable"),
+        ({"layer_types": bytearray(b"sliding_attention")}, TypeError, "layer_types must be an iterable"),
         ({"attention_bias": "false"}, TypeError, "attention_bias must be bool or None"),
         ({"tie_word_embeddings": "false"}, TypeError, "tie_word_embeddings must be bool or None"),
         (
