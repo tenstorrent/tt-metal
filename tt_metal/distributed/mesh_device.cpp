@@ -410,6 +410,13 @@ MeshDeviceImpl::MeshDeviceImpl(
     const auto& mpi_context = metal_env().get_control_plane().get_distributed_context(view_->mesh_id());
     distributed_context_ =
         mpi_context->split(distributed::multihost::Color(id()), distributed::multihost::Key(*mpi_context->rank()));
+    // Unit-mesh roots are never initialized.
+    const auto& hal = metal_env().get_hal();
+    if (parent_mesh_ == nullptr && hal.has_programmable_core_type(HalProgrammableCoreType::IDLE_ETH)) {
+        idle_eth_l1_arena_ = std::make_shared<::tt::tt_metal::IdleEthL1Arena>(
+            hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED),
+            hal.get_dev_size(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED));
+    }
     // Register last: Inspector keeps a raw pointer, so a throw above must not leave an entry behind.
     Inspector::mesh_device_created(this, parent_mesh_ ? std::make_optional(parent_mesh_->id()) : std::nullopt);
 }
@@ -1959,13 +1966,6 @@ bool MeshDeviceImpl::initialize_impl(
         drisc_l1_arena_ = ::tt::tt_metal::DriscL1Arena::for_dispatch_engine(
             metal_context().dispatch_mem_map().unused_l1_base() + layout.sender_state_zone_offset(),
             layout.sender_state_zone_bytes());
-    }
-
-    const auto& hal = metal_env().get_hal();
-    if (parent_mesh_ == nullptr && hal.has_programmable_core_type(HalProgrammableCoreType::IDLE_ETH)) {
-        idle_eth_l1_arena_ = std::make_shared<::tt::tt_metal::IdleEthL1Arena>(
-            hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED),
-            hal.get_dev_size(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED));
     }
 
     is_internal_state_initialized = true;
