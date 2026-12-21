@@ -80,8 +80,8 @@ skipped = [
         "reason": "semaphore / sub-device management",
     },
     {
-        "op": "ttnn.experimental.deepseek_prefill.hybrid_routed_expert_moe / moe_fused_swiglu / extract / routed_expert_ffn / insert",
-        "source": "models/demos/deepseek_v3_d_p/tt/moe/tt_routed_expert.py:800-921",
+        "op": "ttnn.experimental.deepseek_prefill.moe_fused_swiglu",
+        "source": "models/demos/deepseek_v3_d_p/tt/moe/tt_routed_expert.py",
         "reason": "not reached: BH path with bf8 expert weights uses unified_routed_expert_moe only (hybrid threshold None)",
     },
     {

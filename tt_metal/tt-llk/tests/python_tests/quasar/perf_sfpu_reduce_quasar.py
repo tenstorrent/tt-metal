@@ -30,9 +30,10 @@ def perf_input_dimensions(formats):
     16-bit, 4 at 32-bit, the same ceiling the functional sweep uses per format. The square is the
     one extra row-axis case: both factors of row_base = rt * block_ct_dim * REDUCE_TILE_STRIDE
     exceed one there. The single tile is the like-for-like point against Wormhole and Blackhole,
-    whose perf_sfpu_reduce runs it plus the dest-full blocks and the square wherever the
-    functional validity check accepts them ({Float32, Int32} x {ReduceRow, ReduceColumn} x
-    {Max, Sum, Average, Min}, less Int32 row Average); Float16_b is Quasar only. The column axis reduces tile by
+    whose perf_sfpu_reduce times it plus 4-tile tall, wide and square blocks wherever the functional
+    validity check accepts them (formats in REDUCE_PERF_FORMATS, combinations filtered by
+    get_supported_reduce_axioms). Those WH/BH blocks are Dest-full only with a 32-bit Dest, so at
+    16-bit only the single tile and the square match these rows. The column axis reduces tile by
     tile, so its rows across these shapes are knowingly duplicates.
     """
     dest_acc = dest_acc_for(formats.input_format)
