@@ -477,6 +477,11 @@ std::vector<Tensor> engram_lookup(
     }
     for (const auto* out : {&out0, &out1}) {
         check(*out, mesh, DataType::BFLOAT8_B, Shape({1, 1, tokens, slots * 256}), Layout::TILE);
+        // Tile equality compares the tile and face shapes only. Packing also fixes their orientation.
+        const auto& tile = out->tensor_spec().tile();
+        TT_FATAL(
+            tile == Tile{} && !tile.get_transpose_within_face() && !tile.get_transpose_of_faces(),
+            "Engram outputs require standard non-transposed 32x32 tiles");
     }
     TT_FATAL(out0.buffer() != out1.buffer(), "Engram outputs must be distinct");
     return ttnn::device_operation::launch<Lookup>(

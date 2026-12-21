@@ -14,7 +14,10 @@ Tensor upload_engram_table(const Tensor& source, const Tensor& table, uint32_t p
 
 // 8x4 Galaxy, 160 tokens/chip. Each table concatenates 24 hash buckets (2/3/4-grams x 8 heads)
 // and is split into 32 contiguous ranges padded to 64-row pages. The two tile outputs are
-// caller-owned [1,1,160,6144] BFP8 tensors. Warm up before capture and serialize on one queue.
+// caller-owned [1,1,160,6144] BFP8 tensors with standard non-transposed 32x32 tiles.
+// preceding is [1,16] UINT32, with three chronological IDs (UINT32_MAX if absent)
+// followed by the local valid count in [0,160]. An invalid count yields all zeros.
+// Warm up before capture and serialize on one queue.
 std::vector<Tensor> engram_lookup(
     const Tensor& tokens,
     const Tensor& preceding,

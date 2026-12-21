@@ -94,7 +94,8 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
     op = ttnn.experimental.deepseek_prefill
     with expect_error(RuntimeError, "Engram upload exceeds table capacity"):
         op.upload_engram_table(tables[1].tensor, tables[1].tensor, 1)
-    with expect_error(RuntimeError, "Engram outputs must be distinct"):
+
+    def run_with_output(output):
         op.engram_lookup(
             stage.tokens,
             stage.preceding,
@@ -102,12 +103,20 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
             tables[1].tensor,
             tables[14].tensor,
             lookup.out[1],
-            lookup.out[1],
+            output,
             VOCAB,
             hasher.pad_id,
             lookup.primes,
             lookup.multipliers,
         )
+
+    with expect_error(RuntimeError, "Engram outputs must be distinct"):
+        run_with_output(lookup.out[1])
+    for tile in (ttnn.Tile([16, 32]), ttnn.Tile([32, 32], transpose_tile=True)):
+        spec = ttnn.TensorSpec([1, 1, 160, 6144], ttnn.bfloat8_b, ttnn.TILE_LAYOUT, tile=tile)
+        output = ttnn.allocate_tensor_on_device(spec, mesh)
+        with expect_error(RuntimeError, "Engram outputs require standard non-transposed 32x32 tiles"):
+            run_with_output(output)
     first = PrefillChunk(0, 0, CHUNK)
     host_ids, host_meta, _ = build_payload(mesh, first, 0, VOCAB)
     ids, meta = ttnn.to_device(host_ids, mesh), ttnn.to_device(host_meta, mesh)
@@ -148,6 +157,15 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
 
     check(first, 0)
     check(first, 1)
+
+    # An out-of-range count cannot expose the previous plan or its results.
+    malformed = torch.zeros(1, 16, dtype=torch.int32)
+    malformed[0, 3] = 161
+    bad_record = ttnn.from_torch(malformed, dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+    ttnn.copy_host_to_device_tensor(bad_record, stage.preceding)
+    for output in lookup().values():
+        assert not torch.count_nonzero(torch.stack(_shards(output)))
+    check(first, 2)
 
     # Keep the old allocations live. Change all addresses and the table
     # contents, token map and payload while retaining the program key.
