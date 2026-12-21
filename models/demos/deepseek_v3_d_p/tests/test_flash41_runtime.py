@@ -437,3 +437,27 @@ def test_engram_cache_resume(tmp_path, monkeypatch, expect_error):
         manifest.write_text(json.dumps(record | change))
         with expect_error(ValueError, "incompatible Flash"):
             tables.prepare(ck, tmp_path, 1)
+
+
+@pytest.mark.parametrize("factor", [None, 16, 3], ids=["sliding", "compressed", "division-order"])
+def test_flash_rotary_table(monkeypatch, factor):
+    """Compare the pre-upload FP32 table to Flash's original angle-first pairing."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import rope
+
+    theta = 10000 if factor is None else 160000
+    capacity = 65537
+    freq = 1.0 / (theta ** (torch.arange(32, dtype=torch.float32) / 32))
+    scaling = None
+    if factor is not None:
+        scaling = dict(
+            rope_type="yarn", beta_fast=32, beta_slow=1, original_max_position_embeddings=65536, factor=factor
+        )
+        # The correction range for this theta and beta pair rounds out to [15, 25].
+        smooth = 1 - ((torch.arange(32, dtype=torch.float32) - 15) / 10).clamp(0, 1)
+        freq = freq / factor * (1 - smooth) + freq * smooth
+
+    monkeypatch.setattr(rope.ttnn, "from_torch", lambda tensor, **kwargs: tensor)
+    actual = rope.FlashAngles(None, capacity, theta=theta, scaling=scaling).table
+    angles = torch.outer(torch.arange(capacity, dtype=torch.float32), freq).repeat_interleave(2, dim=-1)
+    expected = torch.cat((angles.cos(), angles.sin()), dim=-1)
+    assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))

@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3.reference.modeling_deepseek import yarn_find_correction_range, yarn_linear_ramp_mask
-from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
+from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat, rotary_tables
 
 _ROTARY_DIM = 64
 
@@ -30,6 +30,8 @@ class FlashAngles:
         scaling: Mapping[str, float | str] | None = None,
     ) -> None:
         self.capacity = capacity
+        # Unscaled sliding layers skip the blend entirely. Even factor 1
+        # can round a blended FP32 frequency differently at long positions.
         freq = 1.0 / (theta ** (torch.arange(0, _ROTARY_DIM, 2, dtype=torch.float32) / _ROTARY_DIM))
         if scaling is not None:
             if scaling["rope_type"] != "yarn":
@@ -42,13 +44,15 @@ class FlashAngles:
                 scaling["original_max_position_embeddings"],
             )
             smooth = 1 - yarn_linear_ramp_mask(low, high, _ROTARY_DIM // 2)
+            # Flash divides after the reciprocal. MLA scales the denominator
+            # first, which can change the low bits for non-power-of-two factors.
             freq = freq / scaling["factor"] * (1 - smooth) + freq * smooth
 
         # Row-major position table. A single gather fetches both halves,
         # and clamping keeps the UINT32_MAX padding sentinel in range.
-        angles = torch.outer(torch.arange(capacity, dtype=torch.float32), freq).repeat_interleave(2, dim=-1)
+        cos, sin = rotary_tables(freq, capacity, interleave=True)
         self.table = ttnn.from_torch(
-            torch.cat([angles.cos(), angles.sin()], dim=-1),
+            torch.cat([cos, sin], dim=-1),
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=device,
