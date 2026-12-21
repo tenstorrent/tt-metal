@@ -1191,7 +1191,9 @@ ttnn::operations::binary_ng::BinaryNgDeviceOperation::tensor_return_value_t bina
     }
     if (binary_op_type == ttnn::operations::binary_ng::BinaryOpType::LDEXP) {
         const float value = std::visit([](auto v) { return static_cast<float>(v); }, scalar);
-        // A FLOAT32 input takes a FLOAT32 exponent tile either way, so only other inputs depend on the flag.
+        // A FLOAT32 input takes a FLOAT32 exponent tile either way, so only other inputs depend on the flag. The flag
+        // puts a bfloat16 a in a 32-bit DST, whose copy changes values below about 2^-115 until #69727 (#68872): with
+        // such an exponent, ldexp of a bfloat16 that small is off by up to 50%.
         operation_attributes.ldexp_fp32_exponent =
             dtype_a != DataType::FLOAT32 && (!std::isfinite(value) || (std::bit_cast<uint32_t>(value) & 0xFFFFu) != 0);
     }
