@@ -1,0 +1,14 @@
+model         stage pattern         rows    hot % min chip % max chip %  max/min  chunk %     s
+-----------------------------------------------------------------------------------------------
+GLM-5.3-L6    8x4   nat-normal      5120        -       3.09       3.16    1.024     1.24    52
+GLM-5.3-L6    8x4   nat-rmsnorm     5120        -       3.08       3.16    1.027     1.24    54
+GLM-5.3-L6    8x4   wonly-kbias-0   5120     3.15       3.09       3.17    1.025     1.23    52
+GLM-5.3-L6    4x4   nat-normal      2560        -       6.21       6.29    1.013     0.62    31
+GLM-5.3-L6    4x4   nat-rmsnorm     2560        -       6.21       6.30    1.014     0.62    32
+GLM-5.3-L6    4x4   wonly-kbias-0   2560     6.28       6.21       6.30    1.013     0.62    29
+Kimi-K3.1-L3  8x4   nat-normal      5120        -       3.08       3.16    1.026     1.23    52
+Kimi-K3.1-L3  8x4   nat-rmsnorm     5120        -       3.07       3.17    1.033     1.25    54
+Kimi-K3.1-L3  8x4   wonly-kbias-0   5120     3.16       3.09       3.16    1.025     1.23    52
+Kimi-K3.1-L3  4x4   nat-normal      2560        -       6.21       6.28    1.011     0.62    32
+Kimi-K3.1-L3  4x4   nat-rmsnorm     2560        -       6.20       6.29    1.015     0.62    34
+Kimi-K3.1-L3  4x4   wonly-kbias-0   2560     6.29       6.20       6.29    1.015     0.62    32
