@@ -6,6 +6,7 @@
 #include <cstdint>
 #include "llk_math_common_api.h"
 #include "llk_math_matmul.h"
+#include "llk_kernel_flags.h"
 #include "sanitizer/api.h"
 
 /*************************************************************************
@@ -19,7 +20,10 @@
 // row_mop selects one MOP per reuse row for full 32x32 tiles (see _llk_math_matmul_init_); tile_mop (default
 // true: one MOP per output tile) selects the per-tile form instead of the row form of the lib, and in1_order is
 // the DEST row group order of in1 32x16 tiles, both chosen by the kernel at compile time. Init and execute must
-// pass the same values; only row_mop is forwarded to the lib.
+// pass the same values.
+// A kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps main's per-call direction at reuse_dir 0
+// (matmul_lib_reuse_dir): its inits record none and its calls run the direction their own ct_dim >= rt_dim picks, so
+// its code stays main's.
 template <
     MathFidelity math_fidelity,
     int THROTTLE_LEVEL = 0,
@@ -36,9 +40,23 @@ inline void llk_math_matmul_init_impl(
     const ckernel::TensorShape in1_tensor_shape,
     const std::uint32_t transpose,
     const std::uint32_t ct_dim,
-    const std::uint32_t rt_dim) {
-    _llk_math_matmul_init_<math_fidelity, THROTTLE_LEVEL, row_mop>(
-        in0_tensor_shape, in1_tensor_shape, transpose, ct_dim, rt_dim);
+    const std::uint32_t rt_dim,
+    const matmul_held_a_arg<reuse_dir> held_a = {}) {
+    _llk_math_matmul_init_<
+        math_fidelity,
+        THROTTLE_LEVEL,
+        row_mop,
+        tile_mop,
+        /*in1_order=*/in1_order,
+        /*tiny_16_rows=*/false,
+        /*end_fold=*/false,
+        matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>>(
+        in0_tensor_shape,
+        in1_tensor_shape,
+        transpose,
+        ct_dim,
+        rt_dim,
+        matmul_held_a_arg<matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>>(held_a));
 }
 
 // Kept for the experimental/2_0 callers; remove when they move to TensorShape.
@@ -130,7 +148,8 @@ inline void llk_math_matmul_init(
     const std::uint32_t operandB,
     const std::uint32_t transpose = 0,
     const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1) {
+    const std::uint32_t rt_dim = 1,
+    const matmul_held_a_arg<reuse_dir> held_a = {}) {
     const std::uint32_t in0_id = get_operand_id(operandA);
     const std::uint32_t in1_id = get_operand_id(operandB);
 
@@ -148,8 +167,8 @@ inline void llk_math_matmul_init(
         StateDiscard<std::uint32_t>(get_operand_tile_c_dim(in1_id)),
         StateDiscard<bool>(get_operand_tile_r_dim(in0_id) < FACE_R_DIM)));
 
-    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop>(
-        get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
+    llk_math_matmul_init_impl<math_fidelity, THROTTLE_LEVEL, row_mop, tile_mop, in1_order, reuse_dir, row_end_fold, half_end_fold, key_ct, key_rt>(
+        get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim, held_a);
 }
 
 // the init of a throttle switch, for matmul_block_math_dynamic_throttle only: main's switch, the full init again (also with row_mop), with
@@ -170,7 +189,8 @@ inline void llk_math_matmul_init_switch(
     const std::uint32_t operandB,
     const std::uint32_t transpose = 0,
     const std::uint32_t ct_dim = 1,
-    const std::uint32_t rt_dim = 1) {
+    const std::uint32_t rt_dim = 1,
+    const matmul_held_a_arg<reuse_dir> held_a = {}) {
     const std::uint32_t in0_id = get_operand_id(operandA);
     const std::uint32_t in1_id = get_operand_id(operandB);
 
@@ -198,7 +218,7 @@ inline void llk_math_matmul_init_switch(
         row_end_fold,
         half_end_fold,
         key_ct,
-        key_rt>(get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim);
+        key_rt>(get_operand_tensor_shape(in0_id), get_operand_tensor_shape(in1_id), transpose, ct_dim, rt_dim, held_a);
 }
 
 template <
@@ -213,7 +233,8 @@ inline void llk_math_matmul(
     const std::uint32_t dst_index,
     const std::uint32_t ct_dim = 1,
     const std::uint32_t rt_dim = 1,
-    const std::uint32_t k_steps = 1) {
+    const std::uint32_t k_steps = 1,
+    const std::uint32_t held_a = matmul_held_a_init) {
     static_assert(num_faces == 4, "num_faces other than 4 is not supported in llk_math_matmul");
 
     // DPRINT("llk_math_matmul: calculated dest tiles = {}, max dest tiles = {} (dst_index={}, ct_dim={},
@@ -238,5 +259,11 @@ inline void llk_math_matmul(
         StateVal<OperationFpuMatmul::RtDim>(rt_dim),
         StateDiscard<std::uint32_t>(dst_index)));
 
-    _llk_math_matmul_<math_fidelity, THROTTLE_LEVEL, row_mop>(dst_index, ct_dim, rt_dim, k_steps);
+    _llk_math_matmul_<
+        math_fidelity,
+        THROTTLE_LEVEL,
+        row_mop,
+        tile_mop,
+        matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>,
+        row_end_fold>(dst_index, ct_dim, rt_dim, k_steps, held_a);
 }

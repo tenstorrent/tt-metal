@@ -56,7 +56,6 @@ ALWI void mm_no_mop_unpack(
         return;
     }
     // per row: behind the no-MOP math the hoisted row loop reads slower than main
-    // the unpack levers are not wired in this change: this is main's call
     llk_unpack_AB_matmul<
         LLK_UNPACK_AUTO_TTSYNC_OFF /*auto_ttsync*/,
         0 /*kt_per_section*/,
