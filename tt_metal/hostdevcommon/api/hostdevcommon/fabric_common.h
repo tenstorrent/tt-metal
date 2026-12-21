@@ -1042,123 +1042,130 @@ namespace routing_encoding {
 //=============================================================================
 // 1D Routing Encoders
 //=============================================================================
+// A 1D route gives each hop a FIELD_WIDTH-bit HopAction field, consumed by the routers LSB first. Its routing word w
+// holds the fields of hops 16w .. 16w + 15 (BASE_HOPS per word), hop 16w in the low bits; hops past the route have no
+// field (0). Unicast1DRoute and Multicast1DRoute give a route word by word: encode_1d_unicast and encode_1d_multicast
+// write its words to a buffer, and LowLatencyPacketHeaderT's to_chip_unicast and to_chip_multicast store them into the
+// packet's routing fields.
 
 /**
- * Canonical 1D unicast routing pattern encoder
+ * 1D unicast route of num_hops hops (0 = self-route, no fields):
+ *   - FORWARD_ONLY (0b10) at hops 0 .. num_hops - 2
+ *   - WRITE_ONLY (0b01) at hop num_hops - 1
  *
- * Generates bit pattern where:
- *   - Each hop uses 2 bits (FIELD_WIDTH = 2)
- *   - FORWARD_ONLY (0b10) for transit hops
- *   - WRITE_ONLY (0b01) for final hop
- *
- * @param num_hops Number of hops (0 = self-route, 1-32 supported)
- * @param buffer Output buffer (uint32_t array)
- *        buffer[0] = value (active routing field)
- *        buffer[1..n] = route_buffer entries (if num_words > 1)
- * @param num_words Size of buffer (1 for ≤16 hops, 2 for ≤32 hops)
- *
- * Example: 3 hops with num_words=1
+ * Example: num_hops = 3
  *   Hop 0 (bits 0-1): FORWARD_ONLY = 0b10
  *   Hop 1 (bits 2-3): FORWARD_ONLY = 0b10
  *   Hop 2 (bits 4-5): WRITE_ONLY = 0b01
- *   Result: buffer[0] = 0b01'10'10 = 0x1A
- *
- * Router consumes fields LSB-first (hop 0 at bits 0-1, hop 1 at bits 2-3, etc.)
+ *   word(0) = 0b01'10'10 = 0x1A, later words 0
  */
-inline void encode_1d_unicast(uint8_t num_hops, uint32_t* buffer, uint32_t num_words) {
-    using LowLatencyFields = RoutingFieldsConstants::LowLatency;
+struct Unicast1DRoute {
+    uint32_t num_hops;
 
-    // Zero-initialize
-    for (uint32_t i = 0; i < num_words; i++) {
-        buffer[i] = 0;
-    }
-
-    if (num_hops == 0) {
-        return;  // Self-route
-    }
-
-    // Logic: FWD_ONLY for (hops-1), then WRITE_ONLY
-    const uint32_t write_hop_index = num_hops - 1;
-    const uint32_t write_word_index = write_hop_index / LowLatencyFields::BASE_HOPS;
-    const uint32_t write_bit_pos = (write_hop_index % LowLatencyFields::BASE_HOPS) * LowLatencyFields::FIELD_WIDTH;
-
-    const uint32_t forward_mask = (1U << write_bit_pos) - 1;
-    const uint32_t write_word_value =
-        (LowLatencyFields::FWD_ONLY_FIELD & forward_mask) | (LowLatencyFields::WRITE_ONLY << write_bit_pos);
-
-    for (uint32_t i = 0; i < num_words; i++) {
-        if (i < write_word_index) {
-            buffer[i] = LowLatencyFields::FWD_ONLY_FIELD;
-        } else if (i == write_word_index) {
-            buffer[i] = write_word_value;
+    __attribute__((always_inline)) constexpr uint32_t word(uint32_t w) const {
+        using LowLatencyFields = RoutingFieldsConstants::LowLatency;
+        // The word of a route that writes at the word's last hop: WRITE_ONLY in the top field, FORWARD_ONLY below.
+        constexpr uint32_t WRITES_AT_LAST_HOP =
+            (LowLatencyFields::WRITE_ONLY << (LowLatencyFields::FIELD_WIDTH * (LowLatencyFields::BASE_HOPS - 1))) |
+            (LowLatencyFields::FWD_ONLY_FIELD >> LowLatencyFields::FIELD_WIDTH);
+        const uint32_t word_first = w * LowLatencyFields::BASE_HOPS;
+        if (num_hops <= word_first) {
+            return 0;  // the route ends before this word
         }
+        if (num_hops > word_first + LowLatencyFields::BASE_HOPS) {
+            return LowLatencyFields::FWD_ONLY_FIELD;  // the route writes after this word
+        }
+        // The route writes at this word's hop num_hops - 1: shift the fields of the hops after it out of the top.
+        const uint32_t hops_after_write = word_first + LowLatencyFields::BASE_HOPS - num_hops;
+        return WRITES_AT_LAST_HOP >> (hops_after_write * LowLatencyFields::FIELD_WIDTH);
     }
-}
+};
 
 /**
- * Canonical 1D multicast routing pattern encoder
- *
- * Generates bit pattern for multicast routing:
- *   - FORWARD_ONLY (0b10) before range
- *   - WRITE_AND_FORWARD (0b11) within range
- *   - WRITE_ONLY (0b01) at final hop
- *
- * @param start_hop First hop to start writing (1-indexed)
- * @param range_hops Number of hops in multicast range
- * @param buffer Output buffer (uint32_t array)
- * @param num_words Number of output words, each holding 16 hops
+ * 1D multicast route: writes to range_hops chips, the first start_hop hops away (start_hop counts from 1):
+ *   - FORWARD_ONLY (0b10) before the range
+ *   - WRITE_AND_FORWARD (0b11) within it
+ *   - WRITE_ONLY (0b01) at its last hop
  *
  * Example: starting 3 hops away, multicasting to 2 chips (start_hop=3, range_hops=2)
  *   Hop 0 (bits 0-1): FORWARD_ONLY = 0b10
  *   Hop 1 (bits 2-3): FORWARD_ONLY = 0b10
  *   Hop 2 (bits 4-5): WRITE_AND_FORWARD = 0b11 (start of multicast range)
  *   Hop 3 (bits 6-7): WRITE_ONLY = 0b01 (end of range)
- *   Result: buffer[0] = 0b01'11'10'10 = 0x7A
- *
- * Router consumes fields LSB-first (hop 0 at bits 0-1, hop 1 at bits 2-3, etc.)
+ *   word(0) = 0b01'11'10'10 = 0x7A, later words 0
  */
-inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t* buffer, uint32_t num_words) {
-    using LowLatencyFields = RoutingFieldsConstants::LowLatency;
+struct Multicast1DRoute {
+    uint32_t start_hop;
+    uint32_t range_hops;
 
-    // Hops count from 0 here (start_hop counts from 1); signed, since last_hop is negative for an empty route. The
-    // fields by hop:
-    //   hops 0 .. forward_end - 1          FORWARD_ONLY
-    //   hops forward_end .. last_hop - 1   WRITE_AND_FORWARD
-    //   hop last_hop                       WRITE_ONLY, ORed onto the field there (with range_hops == 0, last_hop is
-    //                                      the last FORWARD_ONLY hop, so its field is 0b11)
-    // Word w holds hops 16w .. 16w + 15, and is built from masks of its hops.
-    const int last_hop = static_cast<int>(start_hop + range_hops) - 2;
-    const int forward_end = static_cast<int>(start_hop) - 1;
-    for (uint32_t w = 0; w < num_words; ++w) {
+    __attribute__((always_inline)) constexpr uint32_t word(uint32_t w) const {
+        using LowLatencyFields = RoutingFieldsConstants::LowLatency;
+        // Hops count from 0 here (start_hop counts from 1); signed, since last_hop is negative for an empty route. The
+        // fields by hop:
+        //   hops 0 .. forward_end - 1          FORWARD_ONLY
+        //   hops forward_end .. last_hop - 1   WRITE_AND_FORWARD
+        //   hop last_hop                       WRITE_ONLY, ORed onto the field there (with range_hops == 0, last_hop is
+        //                                      the last FORWARD_ONLY hop, so its field is 0b11)
+        const int last_hop = static_cast<int>(start_hop + range_hops) - 2;
+        const int forward_end = static_cast<int>(start_hop) - 1;
         const int word_first = static_cast<int>(w * LowLatencyFields::BASE_HOPS);
         const int word_last = word_first + static_cast<int>(LowLatencyFields::BASE_HOPS) - 1;
-        if (last_hop < word_first) {  // past the route
-            buffer[w] = 0;
-            continue;
+        if (last_hop < word_first) {
+            return 0;  // the route ends before this word
         }
-        // Shortcut for a word of forwarding hops only. last_hop must lie outside it: with range_hops == 0 the write
-        // lands on the last forwarding hop.
-        if (word_last < forward_end && (last_hop < word_first || last_hop > word_last)) {
-            buffer[w] = LowLatencyFields::FWD_ONLY_FIELD;
-            continue;
+        // Forwarding hops only: the range starts after this word, and last_hop (with range_hops == 0, the last
+        // forwarding hop) lies after it too.
+        if (forward_end > word_last && last_hop > word_last) {
+            return LowLatencyFields::FWD_ONLY_FIELD;
         }
-        // Both bits of the fields of this word's hops before `hop`.
-        auto hops_before = [word_first](int hop) -> uint32_t {
-            const int n = hop - word_first;
-            return n <= 0 ? 0u
-                   : n >= static_cast<int>(LowLatencyFields::BASE_HOPS)
-                       ? ~0u
-                       : (1u << (n * LowLatencyFields::FIELD_WIDTH)) - 1u;
-        };
-        const uint32_t forward_only_hops = hops_before(forward_end);
-        const uint32_t write_and_forward_hops = hops_before(last_hop) & ~forward_only_hops;
-        // WRITE_AND_FORWARD is 0b11, both bits of its field
-        uint32_t word = (LowLatencyFields::FWD_ONLY_FIELD & forward_only_hops) | write_and_forward_hops;
-        if (last_hop <= word_last) {  // the word holds last_hop (the exit above keeps last_hop >= word_first)
-            word |= LowLatencyFields::WRITE_ONLY
-                    << (static_cast<uint32_t>(last_hop - word_first) * LowLatencyFields::FIELD_WIDTH);
+        // This word's hops before last_hop write and forward (WRITE_AND_FORWARD is 0b11, both bits of its field), and
+        // those before forward_end, if any, only forward.
+        const uint32_t before_last_hop = hops_before(last_hop, word_first);
+        uint32_t word = fields_below(before_last_hop);
+        if (forward_end > word_first) {
+            const uint32_t forward_only_hops = fields_below(hops_before(forward_end, word_first));
+            word = (LowLatencyFields::FWD_ONLY_FIELD & forward_only_hops) | (word & ~forward_only_hops);
         }
-        buffer[w] = word;
+        // last_hop's WRITE_ONLY, ORed as above; none when last_hop lies after this word
+        return word | low_bit_of_field(before_last_hop);
+    }
+
+private:
+    // How many hops of the word starting at hop word_first lie before `hop` (hop >= word_first): 0 .. 16.
+    __attribute__((always_inline)) static constexpr uint32_t hops_before(int hop, int word_first) {
+        const uint32_t n = static_cast<uint32_t>(hop - word_first);
+        return n < RoutingFieldsConstants::LowLatency::BASE_HOPS ? n : RoutingFieldsConstants::LowLatency::BASE_HOPS;
+    }
+    // The low bit of field n (0 .. 16), WRITE_ONLY there; 0 for n == 16, the field after the word. Two shifts by n,
+    // FIELD_WIDTH * n in all, so that each stays below 32.
+    __attribute__((always_inline)) static constexpr uint32_t low_bit_of_field(uint32_t n) {
+        static_assert(RoutingFieldsConstants::LowLatency::FIELD_WIDTH == 2);
+        return 1u << n << n;
+    }
+    // Both bits of fields 0 .. n - 1 (n = 0 .. 16).
+    __attribute__((always_inline)) static constexpr uint32_t fields_below(uint32_t n) {
+        return low_bit_of_field(n) - 1u;
+    }
+};
+
+/**
+ * Writes words 0 .. num_words - 1 of the unicast route of num_hops hops (Unicast1DRoute) to buffer: buffer[0] for the
+ * packet's value, buffer[1 ..] for its route_buffer.
+ */
+inline void encode_1d_unicast(uint8_t num_hops, uint32_t* buffer, uint32_t num_words) {
+    const Unicast1DRoute route{num_hops};
+    for (uint32_t w = 0; w < num_words; w++) {
+        buffer[w] = route.word(w);
+    }
+}
+
+/**
+ * Writes words 0 .. num_words - 1 of the multicast route (start_hop, range_hops) (Multicast1DRoute) to buffer.
+ */
+inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t* buffer, uint32_t num_words) {
+    const Multicast1DRoute route{start_hop, range_hops};
+    for (uint32_t w = 0; w < num_words; w++) {
+        buffer[w] = route.word(w);
     }
 }
 
@@ -1172,7 +1179,7 @@ inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t*
  * This continues until the last set bit, which will perform a WRITE operation and not forward the packet any further.
  * For instance, a hop mask of 0b1010 means that devices 2 and 4 hops away from sender will have the data written to
  * them. This function converts the hop mask into a fabric multicast packet header routing field, following the 2-bit
- * encoding shown in encode_1d_multicast.
+ * encoding shown in Multicast1DRoute.
  *
  * @param hop_mask Bitmask of hops to write. Currently only supports uint16_t, tracked in #36581
  * @param buffer Output buffer (uint32_t, will be expanded into array in future, tracked in #36581)
