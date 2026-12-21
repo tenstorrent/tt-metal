@@ -461,8 +461,16 @@ def test_fuse_tail_post24(mesh_device):
         res["two_repeat_equal_chips"] = sum(int(torch.equal(a, b)) for a, b in zip(bufs["two"], bufs["two2"]))
         res["one_repeat_equal_chips"] = sum(int(torch.equal(a, b)) for a, b in zip(bufs["one"], bufs["one2"]))
         res["one_pcc_min"] = min(pcc(t[:, 0].float(), ref_for(gold[i // 8])) for i, t in enumerate(bufs["one"]))
-        # where one and two differ (chip 0): token rows, streams, 32-column tiles
-        a, b = bufs["one"][0][:, 0].float(), bufs["two"][0][:, 0].float()  # [T, 4, D]
+        # where one and two differ: chips, then on the first differing chip token rows, streams, 32-column tiles, max abs diff
+        bad = [
+            i
+            for i, (u, v) in enumerate(zip(bufs["one"], bufs["two"]))
+            if not torch.equal(u.view(torch.int32), v.view(torch.int32))
+        ]
+        res["diff_chips"] = bad
+        c0 = bad[0] if bad else 0
+        a, b = bufs["one"][c0][:, 0].float(), bufs["two"][c0][:, 0].float()  # [T, 4, D]
+        res["diff_maxabs"] = float((a - b).abs().max())
         dif = (a - b).abs() > 0
         res["diff_rows"] = [int(r) for r in torch.nonzero(dif.any(-1).any(-1)).flatten()]
         res["diff_streams"] = [int(r) for r in torch.nonzero(dif.any(-1).any(0)).flatten()]

@@ -241,7 +241,8 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
             sem_q=lay["sem_q"],
             sem_pool=lay["sem_pool"],
             nqsig=NQSIG,
-            # DSV41_RFL_S2IDX=1 (call time; default off): the SDPA cores build their index entries (s2_reader.cpp S2_SIDX)
+            # DSV41_RFL_S2IDX=1 (call time; default off): the SDPA cores build their index entries (s2_reader.cpp S2_SIDX), at
+            # T >= DSV41_RFL_S2IDX_T (default 12: at T <= 8 the KV step's row is ready before the core's own build ends, f9)
             sidx=dict(
                 ratio=ratio,
                 src_off=int(kvs["src_off"]),
@@ -252,7 +253,7 @@ def attend(d, pool, lat, pos, page_table, ids, kvs, *, scale, split, ckc, sink, 
                 pt=page_table,
                 ids=ids if ids is not None else pos,
             )
-            if os.environ.get("DSV41_RFL_S2IDX", "0") == "1"
+            if os.environ.get("DSV41_RFL_S2IDX", "0") == "1" and T >= int(os.environ.get("DSV41_RFL_S2IDX_T", "12"))
             else None,
         ),
         kc=kc,
