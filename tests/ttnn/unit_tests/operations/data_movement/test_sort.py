@@ -1758,6 +1758,17 @@ def test_sort_unstable_row_major_multi_tile_row_values(descending, device):
 
 
 @pytest.mark.parametrize("descending", [False, True])
+def test_sort_row_major_single_core_two_rows_per_core(descending, device):
+    """W=64 uses the SingleCore factory; twice as many rows of tiles as cores makes every core tilize a second row
+    after untilizing the first row's indices."""
+    grid = device.compute_with_storage_grid_size()
+    input_tensor = _tie_heavy_tensor((2 * grid.x * grid.y * TILE_HEIGHT, 64), [-1.5, -0.5, 0.0, 0.5, 1.5], seed=11)
+    ttnn_input = ttnn.from_torch(input_tensor, ttnn.bfloat16, layout=ttnn.Layout.ROW_MAJOR, device=device)
+    ttnn_values, ttnn_indices = ttnn.sort(ttnn_input, dim=-1, descending=descending)
+    _assert_unstable_sort_invariants(input_tensor, ttnn_values, ttnn_indices, descending)
+
+
+@pytest.mark.parametrize("descending", [False, True])
 def test_sort_tied_values_indices_are_a_permutation(descending, device):
     """
     Test for cross-core index duplication on tied values.
