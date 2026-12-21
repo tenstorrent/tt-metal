@@ -24,7 +24,8 @@ flatbuffers::Offset<distributed::flatbuffer::MeshCoreCoord> to_flatbuffer(
     flatbuffers::FlatBufferBuilder& builder, const MeshCoreCoord& mesh_core_coord) {
     auto device_coord = to_flatbuffer(builder, mesh_core_coord.device_coord);
     auto core_coord = to_flatbuffer(builder, mesh_core_coord.core_coord);
-    return distributed::flatbuffer::CreateMeshCoreCoord(builder, device_coord, core_coord);
+    return distributed::flatbuffer::CreateMeshCoreCoord(
+        builder, device_coord, core_coord, static_cast<uint32_t>(mesh_core_coord.core_type));
 }
 
 flatbuffers::Offset<distributed::flatbuffer::SocketConnection> to_flatbuffer(
@@ -83,7 +84,9 @@ MeshCoreCoord from_flatbuffer(const distributed::flatbuffer::MeshCoreCoord* fb_m
         "Internal Error: Core coord is not present in MeshCoreCoord during deserialization");
 
     return MeshCoreCoord{
-        from_flatbuffer(fb_mesh_core_coord->device_coord()), from_flatbuffer(fb_mesh_core_coord->core_coord())};
+        from_flatbuffer(fb_mesh_core_coord->device_coord()),
+        from_flatbuffer(fb_mesh_core_coord->core_coord()),
+        static_cast<CoreType>(fb_mesh_core_coord->core_type())};
 }
 
 SocketConnection from_flatbuffer(const distributed::flatbuffer::SocketConnection* fb_socket_connection) {

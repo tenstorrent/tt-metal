@@ -10,6 +10,7 @@ table CoreCoord {
 table MeshCoreCoord {
     device_coord: MeshCoordinate;
     core_coord: CoreCoord;
+    core_type: uint32;  // enum as uint32
 }
 
 table SocketConnection {

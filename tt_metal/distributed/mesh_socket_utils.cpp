@@ -4,9 +4,11 @@
 
 #include <algorithm>
 #include <cstdlib>
+#include <span>
 #include <string_view>
 #include <tt_stl/fmt.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "distributed/mesh_device_view_impl.hpp"
 #include "impl/context/metal_context.hpp"
@@ -18,6 +20,7 @@
 #include <tt-metalium/experimental/per_core_allocation/buffer.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include <internal/mesh_device.hpp>
 
@@ -328,6 +331,58 @@ bool socket_is_fully_per_core(const SocketConfig& config) {
            socket_endpoint_uses_per_core_allocation(config, SocketEndpoint::RECEIVER);
 }
 
+bool socket_endpoint_on_idle_eth(const SocketConfig& config, SocketEndpoint socket_endpoint) {
+    const auto cores = socket_endpoint_cores(config, socket_endpoint);
+    const auto eth_cores = std::ranges::count(cores, CoreType::ETH, &MeshCoreCoord::core_type);
+    if (eth_cores == 0) {
+        return false;
+    }
+    TT_FATAL(
+        eth_cores == 1 && cores.size() == 1,
+        "A socket endpoint on an idle Ethernet core must be one (device, core); got {} core(s), {} on Ethernet",
+        cores.size(),
+        eth_cores);
+    TT_FATAL(
+        config.socket_mem_config.socket_storage_type == BufferType::L1,
+        "A socket endpoint on an idle Ethernet core keeps its buffers in L1");
+    return true;
+}
+
+uint32_t socket_config_buffer_size(
+    const MeshDevice& device, const SocketConfig& config, SocketEndpoint socket_endpoint) {
+    if (socket_endpoint == SocketEndpoint::RECEIVER) {
+        return sizeof(receiver_socket_md);
+    }
+    const SocketSenderSize sender_size(device.impl().metal_env().get_hal().get_alignment(HalMemType::L1));
+    return sender_size.md_size_bytes +
+           get_max_num_downstreams_per_core(config) * (sender_size.ack_size_bytes + sender_size.enc_size_bytes);
+}
+
+std::shared_ptr<IdleEthL1Allocation> allocate_idle_eth_socket_l1(
+    MeshDevice& device, const MeshCoreCoord& endpoint, uint32_t size) {
+    auto& env = device.impl().metal_env();
+    TT_FATAL(
+        !env.get_rtoptions().get_fast_dispatch(),
+        "Socket endpoints on idle Ethernet cores need slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1)");
+    TT_FATAL(
+        device.is_local(endpoint.device_coord),
+        "Socket endpoint {} on an idle Ethernet core is on a device this rank does not drive",
+        endpoint.device_coord);
+    const IDevice* local_device = internal::get_device(device, endpoint.device_coord);
+    TT_FATAL(
+        local_device->get_inactive_ethernet_cores().contains(endpoint.core_coord),
+        "Socket endpoint core {} is not an idle Ethernet core of device {}",
+        endpoint.core_coord.str(),
+        local_device->id());
+    return device.impl().idle_eth_l1_arena().allocate(
+        {{.chip = local_device->id(), .core = endpoint.core_coord}}, size, env.get_hal().get_alignment(HalMemType::L1));
+}
+
+CoreCoord socket_core_virtual_coord(const MeshDevice& device, const MeshCoreCoord& core) {
+    return core.core_type == CoreType::ETH ? device.ethernet_core_from_logical_core(core.core_coord)
+                                           : device.worker_core_from_logical_core(core.core_coord);
+}
+
 // Logical core -> page index within the shard of the config buffer on a local device, used by
 // write_socket_configs to find the entry for a given socket core.
 //
@@ -367,15 +422,7 @@ std::shared_ptr<MeshBuffer> create_socket_config_buffer(
     const auto& socket_connections = config.socket_connection_config;
     const auto& socket_mem_config = config.socket_mem_config;
     bool is_sender = socket_endpoint == SocketEndpoint::SENDER;
-    uint32_t config_buffer_size = 0;
-    if (is_sender) {
-        const auto max_num_downstreams = get_max_num_downstreams_per_core(config);
-        const SocketSenderSize sender_size(device->impl().metal_env().get_hal().get_alignment(HalMemType::L1));
-        config_buffer_size =
-            sender_size.md_size_bytes + max_num_downstreams * (sender_size.ack_size_bytes + sender_size.enc_size_bytes);
-    } else {
-        config_buffer_size = sizeof(receiver_socket_md);
-    }
+    const uint32_t config_buffer_size = socket_config_buffer_size(*device, config, socket_endpoint);
     std::set<CoreRange> all_cores_set;
     std::unordered_map<MeshCoordinate, std::set<CoreRange>> socket_cores_per_device;
     for (const auto& connection : socket_connections) {
@@ -507,13 +554,30 @@ std::shared_ptr<MeshBuffer> create_socket_data_buffer(
 }
 
 void write_socket_configs(
-    const std::shared_ptr<MeshBuffer>& config_buffer,
+    const MeshSocket& socket,
     const SocketPeerDescriptor& local_descriptor,
     const SocketPeerDescriptor& peer_descriptor,
-    SocketEndpoint socket_endpoint,
     const std::shared_ptr<MeshDevice>& peer_device) {
-    auto* mesh_device = config_buffer->device();
+    auto* mesh_device = socket.get_mesh_device();
+    const SocketEndpoint socket_endpoint = socket.get_socket_endpoint_type();
     bool is_sender = socket_endpoint == SocketEndpoint::SENDER;
+    const auto config_buffer = socket.get_config_buffer();
+    // Idle Ethernet endpoints get a direct L1 write.
+    const bool on_idle_eth = config_buffer == nullptr;
+    const auto write_config = [&](const MeshCoordinate& device_coord, auto& config_data) {
+        if (!on_idle_eth) {
+            distributed::WriteShard(mesh_device->mesh_command_queue(0), config_buffer, config_data, device_coord, true);
+            return;
+        }
+        const MeshCoreCoord endpoint = *socket_endpoint_cores(local_descriptor.config, socket_endpoint).begin();
+        const auto bytes = std::as_bytes(std::span(config_data));
+        tt::tt_metal::detail::WriteToDeviceL1(
+            internal::get_device(*mesh_device, device_coord),
+            endpoint.core_coord,
+            static_cast<uint32_t>(socket.get_config_buffer_address()),
+            std::span(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()),
+            CoreType::ETH);
+    };
     // The peer descriptor has already been validated to use the same socket
     // config. Keep using the local descriptor's config here so rank-scoped
     // metadata generated from the local MeshSocket stays available even though
@@ -563,7 +627,8 @@ void write_socket_configs(
         const auto sender_total_size_bytes =
             sender_size.md_size_bytes +
             (max_num_downstreams * (sender_size.ack_size_bytes + sender_size.enc_size_bytes));
-        std::vector<uint32_t> config_data(config_buffer->size() / sizeof(uint32_t), 0);
+        std::vector<uint32_t> config_data(
+            (on_idle_eth ? sender_total_size_bytes : config_buffer->size()) / sizeof(uint32_t), 0);
 
         for (const auto& [device_coord, cores_map] : grouped_connections) {
             // Only program sockets whose sender device is on this host's local mesh. Use
@@ -576,7 +641,9 @@ void write_socket_configs(
             if (!mesh_device->is_local(device_coord)) {
                 continue;
             }
-            const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
+            const auto core_to_core_id =
+                on_idle_eth ? std::unordered_map<CoreCoord, uint32_t>{{cores_map.begin()->first, 0}}
+                            : config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
             if (cores_map.size() > 1) {
                 log_warning(
                     tt::LogAlways,
@@ -605,8 +672,7 @@ void write_socket_configs(
                 for (const auto& indexed_connection : connections) {
                     const auto& connection = indexed_connection.second;
                     MeshCoordinate recv_device_coord = connection.receiver_core.device_coord;
-                    auto recv_virtual_core =
-                        mesh_device->worker_core_from_logical_core(connection.receiver_core.core_coord);
+                    auto recv_virtual_core = socket_core_virtual_coord(*mesh_device, connection.receiver_core);
                     tt_fabric::FabricNodeId recv_fabric_node_id = get_fabric_node_from_coord(
                         recv_device_coord,
                         peer_device,
@@ -626,11 +692,11 @@ void write_socket_configs(
                     config_data[receiver_enc_offset + 3] = recv_virtual_core.x;  // downstream_noc_x
                 }
             }
-            distributed::WriteShard(mesh_device->mesh_command_queue(0), config_buffer, config_data, device_coord, true);
+            write_config(device_coord, config_data);
         }
     } else {
         std::vector<receiver_socket_md> config_data(
-            config_buffer->size() / sizeof(receiver_socket_md), receiver_socket_md());
+            on_idle_eth ? 1 : config_buffer->size() / sizeof(receiver_socket_md), receiver_socket_md());
 
         for (const auto& [device_coord, cores_map] : grouped_connections) {
             // See the sender branch: use MeshDevice::is_local so submesh-local rank-scoped
@@ -639,14 +705,15 @@ void write_socket_configs(
             if (!mesh_device->is_local(device_coord)) {
                 continue;
             }
-            const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
+            const auto core_to_core_id =
+                on_idle_eth ? std::unordered_map<CoreCoord, uint32_t>{{cores_map.begin()->first, 0}}
+                            : config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
 
             for (const auto& [recv_core_coord, indexed_connections] : cores_map) {
                 const auto& connection =
                     indexed_connections.front().second;  // Only one connection per receiver core for now
                 MeshCoordinate sender_device_coord = connection.sender_core.device_coord;
-                auto sender_virtual_core =
-                    mesh_device->worker_core_from_logical_core(connection.sender_core.core_coord);
+                auto sender_virtual_core = socket_core_virtual_coord(*mesh_device, connection.sender_core);
                 tt_fabric::FabricNodeId sender_fabric_node_id = get_fabric_node_from_coord(
                     sender_device_coord,
                     peer_device,
@@ -677,23 +744,9 @@ void write_socket_configs(
                 md.d2d.upstream_bytes_acked_addr = peer_config_buf_addr + sender_size.md_size_bytes +
                                                    sender_size.ack_size_bytes * receiver_ids_per_sender.at(connection);
             }
-            distributed::WriteShard(mesh_device->mesh_command_queue(0), config_buffer, config_data, device_coord, true);
+            write_config(device_coord, config_data);
         }
     }
-}
-
-DeviceAddr get_receiver_data_buffer_address(const MeshSocket& receiver_socket) {
-    const auto& config = receiver_socket.get_config();
-    const auto& data_buffer = *receiver_socket.get_data_buffer();
-    if (!config.socket_mem_config.per_core_allocation) {
-        return data_buffer.address();
-    }
-    TT_FATAL(
-        !config.socket_connection_config.empty(),
-        "Per-core socket has no connections; cannot resolve receiver data buffer address.");
-    const auto& receiver_core = config.socket_connection_config.front().receiver_core;
-    return experimental::per_core_allocation::get_per_core_address(
-        data_buffer, receiver_core.device_coord, receiver_core.core_coord);
 }
 
 SocketPeerDescriptor generate_local_endpoint_descriptor(
@@ -713,7 +766,7 @@ SocketPeerDescriptor generate_local_endpoint_descriptor(
     // is always right, since a submesh shared by several ranks does not start at the endpoint rank's
     // host slice. The peer consumes these rather than deriving the chip from the coord itself.
     std::vector<uint32_t> local_chip_ids;
-    if (auto* device = socket_endpoint.get_config_buffer()->device()) {
+    if (auto* device = socket_endpoint.get_mesh_device()) {
         local_chip_ids.reserve(config.socket_connection_config.size());
         for (const auto& connection : config.socket_connection_config) {
             const auto& core = is_sender ? connection.sender_core : connection.receiver_core;
@@ -724,7 +777,7 @@ SocketPeerDescriptor generate_local_endpoint_descriptor(
     SocketPeerDescriptor local_endpoint_desc = {
         .config = config,
         .config_buffer_address = socket_endpoint.get_config_buffer_address(),
-        .data_buffer_address = is_sender ? 0 : get_receiver_data_buffer_address(socket_endpoint),
+        .data_buffer_address = is_sender ? 0 : socket_endpoint.get_data_buffer_address(),
         .exchange_tag = tag,
         .local_chip_ids = std::move(local_chip_ids)};
     return local_endpoint_desc;

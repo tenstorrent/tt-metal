@@ -97,6 +97,20 @@ bool socket_endpoint_uses_per_core_allocation(const SocketConfig& config, Socket
 // cores, leaving nothing for a co-owning rank to reserve.
 bool socket_is_fully_per_core(const SocketConfig& config);
 
+// Whether the endpoint is one idle Ethernet core.
+bool socket_endpoint_on_idle_eth(const SocketConfig& config, SocketEndpoint socket_endpoint);
+
+// Bytes of one endpoint core's config buffer.
+uint32_t socket_config_buffer_size(
+    const MeshDevice& device, const SocketConfig& config, SocketEndpoint socket_endpoint);
+
+// `size` bytes of L1 on an idle Ethernet endpoint.
+std::shared_ptr<IdleEthL1Allocation> allocate_idle_eth_socket_l1(
+    MeshDevice& device, const MeshCoreCoord& endpoint, uint32_t size);
+
+// Virtual NoC coordinate of a worker or Ethernet core.
+CoreCoord socket_core_virtual_coord(const MeshDevice& device, const MeshCoreCoord& core);
+
 // Allocates a per-core socket buffer on its endpoint device `device_coord` only and reports it to the Inspector, as
 // MeshBuffer::create does. TT_FATALs when this rank does not drive that device, since it could not resolve the
 // buffer's address.
@@ -116,10 +130,9 @@ std::shared_ptr<MeshBuffer> create_socket_data_buffer(
 
 // Write socket config data to allocated buffers
 void write_socket_configs(
-    const std::shared_ptr<MeshBuffer>& config_buffer,
+    const MeshSocket& socket,
     const SocketPeerDescriptor& local_descriptor,
     const SocketPeerDescriptor& peer_descriptor,
-    SocketEndpoint socket_endpoint,
     const std::shared_ptr<MeshDevice>& peer_device = nullptr);
 
 SocketPeerDescriptor generate_local_endpoint_descriptor(

@@ -7,6 +7,7 @@
 #include <tt_stl/reflection.hpp>
 #include <tt-metalium/experimental/per_core_allocation/mesh_buffer.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "impl/debug/inspector/inspector.hpp"
@@ -200,7 +201,8 @@ SocketConfig MeshSocket::populate_mesh_ids(
     return config;
 }
 
-MeshSocket::MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketConfig& config) : config_(config) {
+MeshSocket::MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketConfig& config) :
+    mesh_device_(device.get()), config_(config) {
     auto context = config_.distributed_context ? config_.distributed_context : DistributedContext::get_current_world();
     const auto& control_plane = device->impl().metal_env().get_control_plane();
 
@@ -284,16 +286,33 @@ MeshSocket::MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketCo
             receiver_cores);
     }
 
-    if (is_sender) {
-        socket_endpoint_type_ = SocketEndpoint::SENDER;
-        config_buffer_ = create_socket_config_buffer(device, config_, socket_endpoint_type_);
-    } else {
-        socket_endpoint_type_ = SocketEndpoint::RECEIVER;
-        config_buffer_ = create_socket_config_buffer(device, config_, socket_endpoint_type_);
-        data_buffer_ = create_socket_data_buffer(device, config_);
-    }
+    socket_endpoint_type_ = is_sender ? SocketEndpoint::SENDER : SocketEndpoint::RECEIVER;
+    this->allocate_buffers(device);
     this->connect_with_peer(context);
     Inspector::mesh_socket_created(this);
+}
+
+MeshSocket::MeshSocket(
+    const std::shared_ptr<MeshDevice>& device, const SocketConfig& config, SocketEndpoint socket_endpoint_type) :
+    mesh_device_(device.get()), config_(config), socket_endpoint_type_(socket_endpoint_type) {
+    this->allocate_buffers(device);
+}
+
+void MeshSocket::allocate_buffers(const std::shared_ptr<MeshDevice>& device) {
+    const bool is_receiver = socket_endpoint_type_ == SocketEndpoint::RECEIVER;
+    if (socket_endpoint_on_idle_eth(config_, socket_endpoint_type_)) {
+        const MeshCoreCoord endpoint = *socket_endpoint_cores(config_, socket_endpoint_type_).begin();
+        idle_eth_config_ = allocate_idle_eth_socket_l1(
+            *device, endpoint, socket_config_buffer_size(*device, config_, socket_endpoint_type_));
+        if (is_receiver) {
+            idle_eth_data_ = allocate_idle_eth_socket_l1(*device, endpoint, config_.socket_mem_config.fifo_size);
+        }
+        return;
+    }
+    config_buffer_ = create_socket_config_buffer(device, config_, socket_endpoint_type_);
+    if (is_receiver) {
+        data_buffer_ = create_socket_data_buffer(device, config_);
+    }
 }
 
 void MeshSocket::connect_with_peer(const std::shared_ptr<multihost::DistributedContext>& context) {
@@ -337,7 +356,7 @@ void MeshSocket::connect_with_peer(const std::shared_ptr<multihost::DistributedC
                 socket_endpoint_type_ == SocketEndpoint::SENDER ? remote_endpoint_desc.local_chip_ids
                                                                 : std::vector<uint32_t>{});
         }
-        write_socket_configs(config_buffer_, local_endpoint_desc, remote_endpoint_desc, socket_endpoint_type_);
+        write_socket_configs(*this, local_endpoint_desc, remote_endpoint_desc);
         execute_with_timeout(
             [&]() { barrier_across_send_recv_ranks({config_.sender_rank}, {config_.receiver_rank}, context); });
     } else {
@@ -375,7 +394,7 @@ void MeshSocket::connect_with_peer(const std::shared_ptr<multihost::DistributedC
                 socket_endpoint_type_ == SocketEndpoint::SENDER ? remote_endpoint_desc.local_chip_ids
                                                                 : std::vector<uint32_t>{});
         }
-        write_socket_configs(config_buffer_, local_endpoint_desc, remote_endpoint_desc, socket_endpoint_type_);
+        write_socket_configs(*this, local_endpoint_desc, remote_endpoint_desc);
 
         std::vector<Rank> sender_ranks =
             get_ranks_for_mesh_id(control_plane, config_.sender_mesh_id.value(), rank_translation_table_);
@@ -396,24 +415,14 @@ std::pair<MeshSocket, MeshSocket> MeshSocket::create_socket_pair(
         "meshes must see the same control plane.");
 
     auto config = populate_mesh_ids(sender, receiver, base_config);
-    auto sender_config_buffer = create_socket_config_buffer(sender, config, SocketEndpoint::SENDER);
-    auto recv_config_buffer = create_socket_config_buffer(receiver, config, SocketEndpoint::RECEIVER);
-    auto socket_data_buffer = create_socket_data_buffer(receiver, config);
-
-    auto sender_socket = MeshSocket(
-        nullptr,  // The sender socket does not have a data-buffer allocated
-        sender_config_buffer,
-        config,
-        SocketEndpoint::SENDER);
-    auto receiver_socket = MeshSocket(socket_data_buffer, recv_config_buffer, config, SocketEndpoint::RECEIVER);
+    auto sender_socket = MeshSocket(sender, config, SocketEndpoint::SENDER);
+    auto receiver_socket = MeshSocket(receiver, config, SocketEndpoint::RECEIVER);
 
     auto send_peer_descriptor = generate_local_endpoint_descriptor(sender_socket);
     auto recv_peer_descriptor = generate_local_endpoint_descriptor(receiver_socket);
 
-    write_socket_configs(
-        sender_config_buffer, send_peer_descriptor, recv_peer_descriptor, SocketEndpoint::SENDER, receiver);
-    write_socket_configs(
-        recv_config_buffer, recv_peer_descriptor, send_peer_descriptor, SocketEndpoint::RECEIVER, sender);
+    write_socket_configs(sender_socket, send_peer_descriptor, recv_peer_descriptor, receiver);
+    write_socket_configs(receiver_socket, recv_peer_descriptor, send_peer_descriptor, sender);
 
     auto fabric_node_id_map =
         generate_fabric_node_id_map(config, sender->impl().metal_env().get_control_plane(), sender, receiver);
@@ -428,13 +437,33 @@ std::pair<MeshSocket, MeshSocket> MeshSocket::create_socket_pair(
 }
 
 std::shared_ptr<MeshBuffer> MeshSocket::get_data_buffer() const {
-    TT_FATAL(data_buffer_, "Cannot access the data buffer for a sender socket.");
+    TT_FATAL(
+        data_buffer_,
+        "Socket has no data MeshBuffer: it is a sender, or its receiver is on an idle Ethernet core (use "
+        "get_data_buffer_address).");
     return data_buffer_;
 };
 
 std::shared_ptr<MeshBuffer> MeshSocket::get_config_buffer() const { return config_buffer_; }
 
+DeviceAddr MeshSocket::get_data_buffer_address() const {
+    if (idle_eth_data_) {
+        return idle_eth_data_->addr();
+    }
+    const auto& data_buffer = *get_data_buffer();
+    if (!config_.socket_mem_config.per_core_allocation) {
+        return data_buffer.address();
+    }
+    // Per-core: one receiver core holds the FIFO.
+    const auto& receiver_core = config_.socket_connection_config.front().receiver_core;
+    return experimental::per_core_allocation::get_per_core_address(
+        data_buffer, receiver_core.device_coord, receiver_core.core_coord);
+}
+
 DeviceAddr MeshSocket::get_config_buffer_address() const {
+    if (idle_eth_config_) {
+        return idle_eth_config_->addr();
+    }
     TT_FATAL(config_buffer_, "Socket has no config buffer; it was never allocated on this rank.");
     if (!socket_endpoint_uses_per_core_allocation(config_, socket_endpoint_type_)) {
         return config_buffer_->address();
@@ -481,7 +510,7 @@ std::size_t hash<tt::tt_metal::distributed::SocketConnection>::operator()(
 
 std::size_t hash<tt::tt_metal::distributed::MeshCoreCoord>::operator()(
     const tt::tt_metal::distributed::MeshCoreCoord& coord) const noexcept {
-    return ttsl::hash::hash_objects_with_default_seed(coord.device_coord, coord.core_coord);
+    return ttsl::hash::hash_objects_with_default_seed(coord.device_coord, coord.core_coord, coord.core_type);
 }
 
 std::size_t hash<tt::tt_metal::distributed::SocketConfig>::operator()(
