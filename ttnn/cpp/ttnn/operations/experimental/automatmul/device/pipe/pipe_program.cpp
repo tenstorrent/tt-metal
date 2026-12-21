@@ -299,8 +299,13 @@ PipePlan plan_pipe(const PipeShape& s) {
         // 1.0059 / 1.0057 of the head's direct K order; tg_ff2 the ring 0.9879 of tt-metal, the direct reads 1.0108).
         // Not priced: when the released senders read their next layer against the critical sender's reads (the
         // dram_prefetcher's sender contention, Galaxy 298616: section 4 GCB10-1).
+        // Taken for worker senders only: under the tensor prefetcher (DRAM senders) every core takes K order, so the
+        // form would be the head's K order plus one look per call, and a tie keeps the head's program (Galaxy 299541, 8
+        // rounds, new / head with the direct reads: o_proj_r64 0.9975, qkv_r64 0.9999, ff1_r64 1.0004). The hook
+        // (PIPE_AVO=1 / ring / k) still forces it there.
         if (!s.ring_order && s.R >= 2 && s.ring_blocks >= s.NB && p.spill == 0 && s.KV == s.NB * s.KB &&
-            p.in1_rko == 0 && s.force_avo != 0 && s.force_ring != 1 && s.force_gmc != 1 && s.force_pace <= 0) {
+            p.in1_rko == 0 && (s.dram_sender ? s.force_avo >= 1 : s.force_avo != 0) && s.force_ring != 1 &&
+            s.force_gmc != 1 && s.force_pace <= 0) {
             const double pkts_r = std::ceil(shard_b / noc::PKT_MAX);
             const double step_r = shard_b / noc::LINK_B + pkts_r + noc::lat_oneway(1.0) + noc::C_ATOM_ISS +
                                   cost::C::C_CRED_SEEN;

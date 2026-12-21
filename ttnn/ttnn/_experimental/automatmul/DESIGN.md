@@ -16257,7 +16257,7 @@ other senders read; tt-metal's structure reproduced (no pick moves yet).**
   a step, against the direct reads' start-of-call burst; ties to the direct reads). K order: the head's direct reads
   (every core's resident matmul sits under the stream there, so the resident time does not separate the gathers, and
   the ring makes ring core 1 wait R - 1 hops for shard 0 while the layer streams; measured below). Picks: tg_* the
-  ring, tp_*_r64 the direct reads (their K-order programs are then the head's but for the per-landing pushes). The
+  ring; DRAM senders are not taken (299541: a tie with the head's K order; tp_*_r64 keep the head's programs). The
   stream term is unchanged. Not priced: when the released senders read their next layer against the critical sender's reads (the
   dram_prefetcher's sender contention; section 4 GCB10-1); the pick does not need it (the form is per-core dominant).
 - **Hooks.** PIPE_AVO=0 (the head's K order) / 1 / ring / k (every core in that order), PIPE_AVOG=0|1 (the gather),
@@ -16300,6 +16300,23 @@ other senders read; tt-metal's structure reproduced (no pick moves yet).**
   (3e548c3ef3a). A race of tp_layer with PIPE_SWAP hung its harness: the op refuses PIPE_SWAP with DRAM senders
   (their credits only return from a NoC0 consumer), but the harness had already queued the tensor prefetcher's
   request, and stop_tensor_prefetcher waits for its delivery (killed, reset at once; an invalid race configuration).
+- **Galaxy 299541 (tree 591dab7b2b7, head b52a2792d46 merged; the final validation).** Races (100k, 0 bad): tp_layer
+  (direct reads) and with every core in ring order, tg_qkv, tg_ff2 with PIPE_SWAP; plants caught: w on tp_layer 4990,
+  a on tg_ff2 3733. test_automatmul_pipe 69 / 69 and 69 / 69 with PIPE_OWN forced (the spill fix), test_automatmul_gcb
+  27 / 27, test_automatmul_io 631 passed / 1 skipped. ABBA 8 rounds, new / tt (rounds) and new / head:
+
+  | cell | new / tt | new / head | head / tt |
+  |---|---|---|---|
+  | tg_ff2 | **0.9880** (0.9873-0.9893) | 0.9738 (0.9712-0.9776) | 1.0147 |
+  | tg_ff1 | **0.9973** (0.9961-0.9989) | 0.9975 (0.9951-0.9986) | 0.9999 |
+  | tg_qkv | 0.9595 (0.9530-0.9609) | 0.9755 (0.9695-0.9782) | 0.9829 |
+  | o_proj_r64 (direct reads) | 0.9660 (0.9640-0.9679) | 0.9975 (0.9918-1.0028) | 0.9683 |
+  | qkv_r64 (direct reads) | 0.9976 (0.9969-0.9990) | 0.9999 (0.9988-1.0009) | 0.9980 |
+  | ff1_r64 (direct reads) | 0.9953 (0.9950-0.9961) | 1.0004 (0.9999-1.0013) | 0.9950 |
+
+  Under the tensor prefetcher the form is a tie with the head (every core takes K order: nothing lands before the
+  call), so the pick rule takes availability order for worker senders only (merge-ready tree): the tp_*_r64 picks are
+  the head's programs (their head arms above: 0.9683 / 0.9980 / 0.9950 of tt-metal).
 - **ring32_stream (GCB7-2, not touched by availability order).** 298911, 16 rounds: 1.0031 (rounds 0.9979-1.0079,
   13 of 16 above 1); PIPE_FASTMM=0 1.0049, PIPE_RING=1 1.0049 (8 rounds). Real, ~0.3 %. GCB9's stamps (298616):
   the critical core's landing period (the DRISC round) is ~0.5 % longer under our consumer (1594 vs 1586 cycles);
