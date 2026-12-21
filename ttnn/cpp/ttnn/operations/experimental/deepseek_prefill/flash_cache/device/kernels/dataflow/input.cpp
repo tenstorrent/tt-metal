@@ -7,8 +7,7 @@
 namespace {
 constexpr uint32_t users = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
-constexpr bool serving = get_compile_time_arg_val(2);
-constexpr auto ids_args = TensorAccessorArgs<3>();
+constexpr auto ids_args = TensorAccessorArgs<2>();
 constexpr auto meta_args = TensorAccessorArgs<ids_args.next_compile_time_args_offset()>();
 constexpr auto history_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto tokens_args = TensorAccessorArgs<history_args.next_compile_time_args_offset()>();
@@ -60,30 +59,25 @@ void kernel_main() {
         return;
     }
     // Keep the acknowledgement range intact. Decode replays the incomplete block.
-    const uint32_t cap = serving ? end / 64 * 64 : end;
+    const uint32_t cap = end / 64 * 64;
     // A 32-aligned continuation may need the unpublished first half of
     // a 64-token block. Each chip retains its own identical raw ID pages.
     // A completed prefix is never pulled back by this mechanism.
     uint32_t carry = 0;
-    if constexpr (serving) {
-        if (start % 64) {
-            noc_async_read(committed.get_noc_addr(slot), header + 64, 4);
-            noc_async_read_barrier();
-            carry = record[16] < start ? page : 0;
-        }
+    if (start % 64) {
+        noc_async_read(committed.get_noc_addr(slot), header + 64, 4);
+        noc_async_read_barrier();
+        carry = record[16] < start ? page : 0;
     }
     const uint32_t compute_start = start - carry;
     const uint32_t valid = cap > compute_start ? cap - compute_start : 0;
-    const uint32_t retained = serving ? end / page * page - start : end - start;
+    const uint32_t retained = end / page * page - start;
     const uint32_t first = slot * (capacity / page) + start / page;
     if (compute_start && chip == 0) {
         noc_async_read(history.get_noc_addr(first - carry / page - 1), previous, page * 4);
     }
     if (carry) {
         noc_async_read(history.get_noc_addr(first - 1), natural, page * 4);
-    }
-    if (retained % page) {
-        noc_async_read(history.get_noc_addr(first + retained / page), natural + retained / page * page * 4, page * 4);
     }
     noc_async_read_barrier();
 

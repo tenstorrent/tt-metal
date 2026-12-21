@@ -133,8 +133,7 @@ Tensor prepare_flash_input(
     const Tensor& preceding,
     const Tensor& compute_record,
     const Tensor& committed,
-    const Tensor& expert_span,
-    bool serving) {
+    const Tensor& expert_span) {
     const auto& h = history.logical_shape();
     TT_FATAL(h.rank() == 3 && h[0] && h[1] >= chunk / 32, "Expected [slots, pages, 32] input history");
     check(history, u32, {h[0], h[1], 32});
@@ -146,7 +145,7 @@ Tensor prepare_flash_input(
     check(committed, u32, {h[0], 16});
     check(expert_span, u32, {1, 1, 1, 3});
     return run(
-        {"input.cpp", {h[0], h[1] * 32, serving}, 49152, 3, true},
+        {"input.cpp", {h[0], h[1] * 32}, 49152, 3, true},
         record,
         {groups, record, history, tokens, positions, preceding, compute_record, committed, expert_span});
 }

@@ -23,8 +23,7 @@ Tensor prepare_flash_input(
     const Tensor& preceding,
     const Tensor& compute_record,
     const Tensor& committed,
-    const Tensor& expert_span,
-    bool serving);
+    const Tensor& expert_span);
 
 // Update the selected 5248-row BF16 ring and write local causal indices.
 Tensor update_flash_window(const Tensor& record, const Tensor& values, const Tensor& ring, const Tensor& indices);

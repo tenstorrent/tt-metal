@@ -13,7 +13,7 @@ void bind_flash_cache(nb::module_& mod) {
     ttnn::bind_function<"prepare_flash_input", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Restore rotated input groups and update history, local IDs, positions, prefix, compute record and expert span "
-        "in place.",
+        "in place. Retain complete 32-token pages and compute through the last complete 64-token block.",
         &prepare_flash_input,
         nb::arg("groups").noconvert(),
         nb::arg("record").noconvert(),
@@ -23,8 +23,7 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("preceding").noconvert(),
         nb::arg("compute_record").noconvert(),
         nb::arg("committed").noconvert(),
-        nb::arg("expert_span").noconvert(),
-        nb::arg("serving"));
+        nb::arg("expert_span").noconvert());
     ttnn::bind_function<"update_flash_window", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Update the selected 5248-row BF16 ring and write local causal indices.",
