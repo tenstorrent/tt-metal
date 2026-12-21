@@ -125,8 +125,8 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
 
     // Compile-time initialization based on InitUninitMode
     if constexpr (
-        init_uninit_mode == tilize_config::InitUninitMode::InitAndUninit ||
-        init_uninit_mode == tilize_config::InitUninitMode::InitOnly) {
+        (init_uninit_mode == tilize_config::InitUninitMode::InitAndUninit) ||
+        (init_uninit_mode == tilize_config::InitUninitMode::InitOnly)) {
         if constexpr (use_fast) {
 #ifdef ARCH_BLACKHOLE
             if constexpr (remap_mode == tilize_config::RemapMode::AssumeConfigured) {
@@ -195,8 +195,8 @@ ALWI void tilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks, std::optio
 
     // Compile-time cleanup based on InitUninitMode
     if constexpr (
-        init_uninit_mode == tilize_config::InitUninitMode::InitAndUninit ||
-        init_uninit_mode == tilize_config::InitUninitMode::UninitOnly) {
+        (init_uninit_mode == tilize_config::InitUninitMode::InitAndUninit) ||
+        (init_uninit_mode == tilize_config::InitUninitMode::UninitOnly)) {
         if constexpr (use_fast) {
             fast_tilize_uninit(input_dfb, output_dfb, block_width_tiles);
         } else {

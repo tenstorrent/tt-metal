@@ -68,7 +68,7 @@ constexpr bool can_use_fast_untilize() {
  */
 constexpr uint32_t compute_num_blocks(uint32_t total_width, uint32_t max_block_width) {
     for (uint32_t block_width = max_block_width; block_width > 0; --block_width) {
-        if (total_width % block_width == 0) {
+        if ((total_width % block_width) == 0) {
             return total_width / block_width;
         }
     }
@@ -188,8 +188,8 @@ ALWI void untilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks) {
     // =================================================================
 
     if constexpr (
-        init_uninit_mode == untilize_config::InitUninitMode::InitAndUninit ||
-        init_uninit_mode == untilize_config::InitUninitMode::InitOnly) {
+        (init_uninit_mode == untilize_config::InitUninitMode::InitAndUninit) ||
+        (init_uninit_mode == untilize_config::InitUninitMode::InitOnly)) {
         untilize_init<block_width_tiles, input_dfb, output_dfb, remap_mode>();
     }
 
@@ -275,8 +275,8 @@ ALWI void untilize(InDFB& in_dfb, OutDFB& out_dfb, uint32_t num_blocks) {
     // =================================================================
 
     if constexpr (
-        init_uninit_mode == untilize_config::InitUninitMode::InitAndUninit ||
-        init_uninit_mode == untilize_config::InitUninitMode::UninitOnly) {
+        (init_uninit_mode == untilize_config::InitUninitMode::InitAndUninit) ||
+        (init_uninit_mode == untilize_config::InitUninitMode::UninitOnly)) {
         untilize_uninit<block_width_tiles, input_dfb, output_dfb>();
     }
 }
