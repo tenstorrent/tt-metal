@@ -48,8 +48,10 @@ using MeshSocketTest2DFabric = MeshDevice2x4Fabric2DFixture;
 class IdleEthernetMeshSocketTest : public SlowDispatchMeshDeviceFixture {
 protected:
     IdleEthernetMeshSocketTest() :
-        SlowDispatchMeshDeviceFixture(
-            Config{.mesh_shape = MeshShape{2, 4}, .fabric_config = tt_fabric::FabricConfig::FABRIC_2D}) {}
+        SlowDispatchMeshDeviceFixture(Config{
+            .mesh_shape = MeshShape{2, 4},
+            .arch = tt::ARCH::BLACKHOLE,
+            .fabric_config = tt_fabric::FabricConfig::FABRIC_2D}) {}
 };
 
 struct SocketCoreMapping {

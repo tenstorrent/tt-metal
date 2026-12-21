@@ -772,7 +772,8 @@ TEST_F(HDSocketFixture, H2DSocket) {
 // Idle Ethernet cores run kernels only under slow dispatch.
 class IdleEthernetHDSocketTest : public SlowDispatchMeshDeviceFixture {
 protected:
-    IdleEthernetHDSocketTest() : SlowDispatchMeshDeviceFixture(Config{.mesh_shape = MeshShape{1, 2}}) {}
+    IdleEthernetHDSocketTest() :
+        SlowDispatchMeshDeviceFixture(Config{.mesh_shape = MeshShape{1, 2}, .arch = tt::ARCH::BLACKHOLE}) {}
 };
 
 TEST_F(IdleEthernetHDSocketTest, Loopback) {
