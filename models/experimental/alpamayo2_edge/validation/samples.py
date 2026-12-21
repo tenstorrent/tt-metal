@@ -10,6 +10,7 @@ import dataclasses
 import re
 import sys
 from collections import Counter
+from collections.abc import Collection, Hashable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -20,6 +21,13 @@ from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 
 # Frames per camera id of the driving profile: 5 from the front and telephoto cameras, 3 from the other four.
 CAMERA_FRAME_COUNTS = {0: 3, 1: 5, 2: 3, 3: 3, 5: 3, 6: 5}
+# Each camera's frames of a prompt, oldest first, as offsets in microseconds from its newest frame.
+CAMERA_FRAME_OFFSETS_US = {
+    camera: (-2_000_000, -1_000_000, -500_000, -100_000, 0) if count == 5 else (-1_000_000, -100_000, 0)
+    for camera, count in CAMERA_FRAME_COUNTS.items()
+}
+# The cameras capture at 10 Hz, in step with one another.
+CAPTURE_PERIOD_US = 100_000
 HISTORY_STEPS = 20
 
 _FRAME_NAME = re.compile(r"cam(\d+)_(-?\d+)\.png")
@@ -41,9 +49,8 @@ def synthetic_sample(seed: int, src_hw: tuple[int, int]) -> dict:
     """
     t0_us = 5_100_000
     cameras, timestamps = [], []
-    for camera, count in CAMERA_FRAME_COUNTS.items():
-        offsets = [-2_000_000, -1_000_000, -500_000, -100_000, 0] if count == 5 else [-1_000_000, -100_000, 0]
-        cameras += [camera] * count
+    for camera, offsets in CAMERA_FRAME_OFFSETS_US.items():
+        cameras += [camera] * len(offsets)
         timestamps += [t0_us + offset for offset in offsets]
     generator = torch.Generator().manual_seed(seed)
     images = torch.randint(0, 256, (len(cameras), 1, 3, *src_hw), dtype=torch.uint8, generator=generator)
@@ -89,22 +96,66 @@ def read_frames(directory: Path) -> tuple[torch.Tensor, torch.Tensor, torch.Tens
     )
 
 
-def stream_tick(inputs: ModelInputs, tick: int) -> tuple[ModelInputs, list[tuple[int, int]]]:
-    """``inputs`` as a stream's prompt at ``tick``, with a (camera index, capture) key per frame.
+def _nearest_in_order(targets: Sequence[int], candidates: Sequence[int]) -> list[int]:
+    """One of the ascending ``candidates`` per ascending target, distinct and in order, of the least total distance
+    from the targets; ties take the earlier candidates."""
+    best = [[(0, ())] * (len(candidates) + 1)]
+    for i, target in enumerate(targets, 1):
+        row = [(float("inf"), ())] * (len(candidates) + 1)
+        for j in range(i, len(candidates) + 1):
+            cost, picks = best[i - 1][j - 1]
+            take = (cost + abs(candidates[j - 1] - target), (*picks, candidates[j - 1]))
+            row[j] = take if take[0] < row[j - 1][0] else row[j - 1]
+        best.append(row)
+    return list(best[-1][-1][1])
+
+
+def select_captures(newest_us: int, offsets_us: Sequence[int], stored_us: Collection[int]) -> list[int]:
+    """One camera's capture times for a prompt whose newest frame is ``newest_us``, one per offset in ``offsets_us``,
+    which ascend to 0: ``newest_us``, and for the older offsets the stored captures nearest their times, distinct and
+    in order. While the store holds fewer captures before ``newest_us`` than there are older offsets, as at a
+    stream's start, the captures at the offsets' times.
+
+    The stream ticks whenever the model is done, so its ticks skip captures, and a capture at an offset may be one no
+    tick encoded. Listing a stored one in its place keeps a tick at one new frame per camera, and with it the
+    prefill at one shape; the nearest stored capture is a tick's interval from the offset at most.
+
+    Raises:
+        ValueError: Offsets that do not ascend to 0.
+    """
+    *older, newest = offsets_us
+    if newest != 0 or list(older) != sorted(set(older)) or any(offset >= 0 for offset in older):
+        raise ValueError(f"offsets {list(offsets_us)} must ascend to 0")
+    stored = sorted({t for t in stored_us if t < newest_us})
+    targets = [newest_us + offset for offset in older]
+    if len(stored) < len(targets):
+        return [*targets, newest_us]
+    return [*_nearest_in_order(targets, stored), newest_us]
+
+
+def stream_tick(
+    inputs: ModelInputs, time_us: int, stored_keys: Collection[Hashable] = ()
+) -> tuple[ModelInputs, list[tuple[int, int]]]:
+    """``inputs`` as a stream's prompt at ``time_us``, with a (camera index, capture time) key per frame.
 
     The inputs list each camera's frames together, in ``CAMERA_FRAME_COUNTS`` order, at one grid per camera; the
-    prompt keeps its text and grids. At each tick every camera's frames move one capture on, so a tick after the
-    first brings one new frame per camera. Each capture gets its own random pixels, at the inputs' scale and drawn
-    from its key, so a key always names the same pixels and no capture resembles the one whose slot it takes.
+    prompt keeps its text and grids. Each camera's newest frame is its last capture by ``time_us``, and its other
+    frames are the stored ones nearest ``CAMERA_FRAME_OFFSETS_US`` from it (``select_captures``) among
+    ``stored_keys``, the model's ``stored_frame_keys``. Each capture gets its own random pixels, at the inputs'
+    scale and drawn from its key, so a key always names the same pixels and no capture resembles the one whose slot
+    it takes.
     """
     grids = inputs.image_grid_thw.split(list(CAMERA_FRAME_COUNTS.values()))
     assert all((g == g[0]).all() for g in grids), "the inputs list each camera's frames together"
     mean, std = inputs.patches.mean(), inputs.patches.std()
+    newest = time_us // CAPTURE_PERIOD_US * CAPTURE_PERIOD_US
     frames, keys = [], []
-    for camera_index, (grid, count) in enumerate(zip(grids, CAMERA_FRAME_COUNTS.values())):
+    for camera_index, (grid, offsets) in enumerate(zip(grids, CAMERA_FRAME_OFFSETS_US.values())):
         shape = (int(grid[0].prod()), inputs.patches.shape[-1])
-        for capture in range(tick, tick + count):
-            generator = torch.Generator().manual_seed(camera_index * 1_000_003 + capture)
+        stored = [capture for camera, capture in stored_keys if camera == camera_index]
+        for capture in select_captures(newest, offsets, stored):
+            seed = (camera_index * 1_000_003 + capture // CAPTURE_PERIOD_US) % 2**63
+            generator = torch.Generator().manual_seed(seed)
             frames.append(torch.randn(shape, generator=generator, dtype=inputs.patches.dtype) * std + mean)
             keys.append((camera_index, capture))
     return dataclasses.replace(inputs, patches=torch.cat(frames)), keys

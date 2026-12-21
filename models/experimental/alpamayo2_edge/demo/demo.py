@@ -10,8 +10,9 @@ writes the file `--inputs` takes. `--synthetic` runs the tests' input instead, t
 22 seeded uniform-noise frames, a straight 10 m/s history and "Continue straight.", as a smoke run that needs no
 images.
 
-The latency is a stream's: the inputs' prompt at successive ticks (`stream_tick`), each with a key per frame, so the
-frame store keeps the frames seen before and a tick after the first encodes one new frame per camera, 6 of the 22.
+The latency is a stream's: the inputs' prompt at successive 10 Hz ticks (`stream_tick`), each with a key per frame, so
+the frame store keeps the frames seen before and, past the first tick, a tick encodes one new frame per camera, 6 of
+the 22.
 The ticks' frames are random pixels at the inputs' scale; the prediction shown is the inputs' own, every frame
 encoded.
 
@@ -34,9 +35,9 @@ from models.experimental.alpamayo2_edge.common.inputs import inputs_from, load_i
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.tt.model_config import TRACE_REGION_SIZE
 from models.experimental.alpamayo2_edge.validation import cases
-from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS, stream_tick
+from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS, CAPTURE_PERIOD_US, stream_tick
 
-# The first tick encodes every frame, compiles every program and captures the decode step's trace; the second
+# The first tick encodes every frame, compiles every program and captures the decode step's trace. The second
 # compiles the prefill for one new frame per camera and the third captures its trace and the flow's. Later ticks
 # replay all three.
 WARMUP_TICKS = 3
@@ -68,7 +69,7 @@ def main(argv: list[str] | None = None) -> None:
         with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
             latencies = []
             for tick in range(WARMUP_TICKS + args.runs):
-                tick_inputs, keys = stream_tick(inputs, tick)
+                tick_inputs, keys = stream_tick(inputs, tick * CAPTURE_PERIOD_US, model.stored_frame_keys())
                 start = time.perf_counter()
                 model.infer(tick_inputs, seed=args.seed, frame_keys=keys)
                 ttnn.synchronize_device(device)

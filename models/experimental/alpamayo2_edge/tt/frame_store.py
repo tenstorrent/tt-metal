@@ -4,13 +4,17 @@
 
 """Image tokens of a stream's frames, kept on device from one prompt to the next.
 
-Consecutive prompts of a stream list mostly the same frames: each tick adds every camera's newest frame and drops
-its oldest. A caller that names each frame with a key (for example its camera and capture time) lets the prefill
-encode only the frames the previous keyed prompt did not list, as long as the store keeps its shape
+A stream's prompts list each camera's frames at fixed offsets from its newest one, so a frame comes back in later
+prompts, not only in the next one: at offsets of 0, 0.1, 0.5, 1 and 2 s, a frame first listed as the newest is
+listed again 0.1, 0.5, 1 and 2 s later. A caller that names each frame with a key (for example its camera and capture
+time) lets the prefill encode only the frames the store does not hold, as long as the store keeps its shape
 (``StoreShape``); the rest of the prompt's image tokens come from the store.
 
-The store has one slot per frame of a prompt, each the largest frame's tokens in whole tiles. A new frame takes
-the slot of a frame the prompt no longer lists, so a prompt never overwrites a frame it reads.
+The store has a fixed number of slots, at least one per frame of a prompt, each the largest frame's tokens in whole
+tiles. A new frame takes a slot no frame has taken yet, else the slot of the frame stored longest ago that the prompt
+does not list, so a prompt never overwrites a frame it reads. A store with a slot per frame that comes in over the
+longest offset keeps every frame a later prompt lists, as long as each prompt brings in only frames newer than the
+ones it holds.
 """
 
 from collections.abc import Hashable, Mapping, Sequence
@@ -34,10 +38,10 @@ class StoreShape(NamedTuple):
     slot_rows: int
 
 
-def store_shape(frame_tokens: Sequence[int]) -> StoreShape:
-    """The store a prompt of frames with ``frame_tokens`` tokens needs: a slot per frame, each the largest
-    frame's tokens in whole tiles, as ``paged_fill_cache`` writes them."""
-    return StoreShape(len(frame_tokens), round_up_to_tile(max(frame_tokens)))
+def store_shape(frame_tokens: Sequence[int], capacity: int) -> StoreShape:
+    """The store of ``capacity`` slots for a prompt of frames with ``frame_tokens`` tokens: at least a slot per frame,
+    each the largest frame's tokens in whole tiles, as ``paged_fill_cache`` writes them."""
+    return StoreShape(max(capacity, len(frame_tokens)), round_up_to_tile(max(frame_tokens)))
 
 
 @dataclass(frozen=True)
@@ -48,7 +52,7 @@ class SlotPlan:
     shape: StoreShape
     new_frames: tuple[int, ...]  # the frames to encode and store, as indices into the prompt's frames, in order
     frame_slots: tuple[int, ...]  # each frame's slot
-    slot_keys: dict[int, Hashable]  # the key each slot holds
+    slot_keys: dict[int, Hashable]  # the key each slot holds, in the order the slots were written
     generation: int  # FrameSlots.generation when planned
 
     def first_row(self, frame: int) -> int:
@@ -75,7 +79,7 @@ class SlotPlan:
 
 
 class FrameSlots:
-    """The host side of the store: its shape and the key each slot holds.
+    """The host side of the store of ``capacity`` slots: its shape and the key each slot holds.
 
     A prompt is planned (``plan``, which changes nothing). ``prepare`` takes the plan before the prefill that
     writes its new frames and forgets the slots they overwrite, so a prefill that never runs leaves no key on a
@@ -83,8 +87,10 @@ class FrameSlots:
     on, which makes any earlier plan stale.
     """
 
-    def __init__(self):
+    def __init__(self, capacity: int):
+        self.capacity = capacity
         self.shape: StoreShape | None = None
+        # In the order the slots were written, oldest first.
         self.slot_keys: dict[int, Hashable] = {}
         self.generation = 0
 
@@ -101,18 +107,22 @@ class FrameSlots:
             raise ValueError(f"{len(frame_keys)} frame keys for {len(frame_tokens)} frames")
         if len(set(frame_keys)) != len(frame_keys):
             raise ValueError("every frame of a prompt needs its own key")
-        shape = store_shape(frame_tokens)
+        shape = store_shape(frame_tokens, self.capacity)
         held = self.slot_keys if shape == self.shape else {}
         slot_of = {key: slot for slot, key in held.items()}
         listed = set(frame_keys)
-        # There is one slot per frame, so every new frame finds one.
-        free = [slot for slot in range(shape.slots) if slot not in held or held[slot] not in listed]
+        # There are at least as many slots as frames, so every new frame finds one.
+        free = [slot for slot in range(shape.slots) if slot not in held]
+        free += [slot for slot, key in held.items() if key not in listed]
         slot_keys = dict(held)
         new_frames, frame_slots = [], []
         for frame, key in enumerate(frame_keys):
             if key not in slot_of:
-                slot_of[key] = free.pop(0)
-                slot_keys[slot_of[key]] = key
+                slot = free.pop(0)
+                slot_of[key] = slot
+                # Last in the order: the slot was written now.
+                slot_keys.pop(slot, None)
+                slot_keys[slot] = key
                 new_frames.append(frame)
             frame_slots.append(slot_of[key])
         return SlotPlan(shape, tuple(new_frames), tuple(frame_slots), slot_keys, self.generation)
@@ -145,16 +155,20 @@ class FrameStore:
     one head, so ``write`` puts a frame's tokens in any slot.
     """
 
-    def __init__(self, device, hidden: int):
+    def __init__(self, device, hidden: int, capacity: int):
         self.device = device
         self.hidden = hidden
-        self.slots = FrameSlots()
+        self.slots = FrameSlots(capacity)
         self.tensor = None
         self.shape: StoreShape | None = None  # the tensor's
 
     def plan(self, frame_keys: FrameKeys, frame_tokens: Sequence[int]) -> SlotPlan:
         """``FrameSlots.plan``."""
         return self.slots.plan(frame_keys, frame_tokens)
+
+    def held_keys(self) -> frozenset:
+        """The keys of the frames the store holds."""
+        return frozenset(self.slots.slot_keys.values())
 
     def check(self, plan: SlotPlan):
         """``FrameSlots.check``: raises ValueError on a stale plan."""

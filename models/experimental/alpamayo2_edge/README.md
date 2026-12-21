@@ -50,7 +50,7 @@ $VENV_DIR/alpamayo-official/bin/python -m models.experimental.alpamayo2_edge.val
 python models/experimental/alpamayo2_edge/demo/demo.py --inputs inputs.pt --seed 0
 ```
 
-`prepare_inputs` assumes a straight 10 m/s history (`--speed`); `--ego-history history.npz` with `xyz` [20, 3] and `rot` [20, 3, 3] gives a real one. The waypoints are in meters, in the ego frame at the latest frame, 0.1 s apart. The demo times a stream: the input's prompt at successive ticks with a key per frame, so from the second tick on the frame store keeps the frames seen before and each tick encodes one new frame per camera, 6 of the 22. It times `--runs` ticks (default 3) after three warmup ticks that compile the programs and capture the traces. The ticks' frames are random pixels at the input's scale, so a tick's CoT, and with it its decode steps, can differ from the input's; the prediction shown is the input's own, every frame encoded.
+`prepare_inputs` assumes a straight 10 m/s history (`--speed`); `--ego-history history.npz` with `xyz` [20, 3] and `rot` [20, 3, 3] gives a real one. The waypoints are in meters, in the ego frame at the latest frame, 0.1 s apart. The demo times a stream: the input's prompt at successive 10 Hz ticks with a key per frame. Each camera's frames are at fixed offsets from its newest one (0, 0.1, 0.5, 1 and 2 s for the front and telephoto cameras, 0, 0.1 and 1 s for the others), so a frame comes back in later prompts. The frame store keeps the last 126 frames encoded, 2 s of the six cameras, and past the first tick each tick lists, for each older offset, the stored frame nearest it (`validation/samples.py` `select_captures`), so it encodes one new frame per camera, 6 of the 22, even when its ticks skip captures. It times `--runs` ticks (default 3) after three warmup ticks that compile the programs and capture the traces. The ticks' frames are random pixels at the input's scale, so a tick's CoT, and with it its decode steps, can differ from the input's; the prediction shown is the input's own, every frame encoded.
 
 ## Performance
 
@@ -58,9 +58,9 @@ One tick of a stream on the synthetic sample, P100, from Tracy: each stage's spa
 
 | Vision | LM prefill, with the draft | Flow | Forward, draft kept |
 |---|---|---|---|
-| 17 ms | 41 ms | 24 ms | **82 ms** |
+| 17 ms | 42 ms | 24 ms | **83 ms** |
 
-The forward's 82 ms span includes the gaps between kernels; its kernels alone run 79.5 ms of device time.
+The forward's 83 ms span includes the gaps between kernels; its kernels alone run 80.3 ms of device time.
 
 When the draft is wrong, the prefill still yields the CoT up to and including its first wrong token, drawn anew; each later CoT token takes one decode step of 6.8 ms.
 

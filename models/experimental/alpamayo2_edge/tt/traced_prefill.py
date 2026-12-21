@@ -116,9 +116,9 @@ class TtTracedPrefill:
     traces when ``needs_new_inputs``.
 
     A prompt with frame keys keeps its image tokens in the frame store (``frame_store.py``) and, while the store
-    keeps its shape, encodes only the frames the previous keyed prompt did not list. A stream whose ticks each add
-    one frame per camera then encodes those frames only, at one shape from tick to tick. The store outlives the
-    inputs, so a prompt without keys leaves it as it is.
+    keeps its shape, encodes only the frames it does not hold. A stream whose ticks each add one frame per camera
+    then encodes those frames only, at one shape from tick to tick, once the store holds every frame its prompts list.
+    The store outlives the inputs, so a prompt without keys leaves it as it is.
 
     A drafted prompt (``plan`` with ``drafted``) has the sampler's ``draft_tokens`` rows after it for a draft of
     its chain of thought, such as a stream's previous one, at the rows and rotary positions decode steps would give them. The
@@ -134,6 +134,7 @@ class TtTracedPrefill:
         text_config,
         sampler: TtTokenSampler,
         positions: TtDecodePositions,
+        frame_store_slots: int,
     ):
         self.device = device
         self.draft_tokens = sampler.draft_tokens
@@ -146,7 +147,7 @@ class TtTracedPrefill:
         self.inputs = None
         self.groups = None
         self.chunks = None
-        self.store = FrameStore(device, text_config.hidden)
+        self.store = FrameStore(device, text_config.hidden, frame_store_slots)
         self.trace = TtTrace(device, self.forward)
 
     def plan(self, inputs: ModelInputs, frame_keys: FrameKeys | None = None, drafted: bool = False) -> FramePlan:

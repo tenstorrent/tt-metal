@@ -56,6 +56,10 @@ DRAFT_TOKENS = COT_CAP + 1
 # Euler steps of the flow; the checkpoint's config runs 10. Halving them halves the flow's device time and keeps the
 # trajectories within the accuracy the model is held to.
 FLOW_STEPS = 5
+# Frame store slots: every capture of the six cameras over their longest frame offset, 2 s at 10 Hz with the newest.
+# Past its first tick a stream encodes one frame per camera a tick, and the store gives a new frame the slot written
+# longest ago, so it holds each camera's newest frames of the last 21 ticks, which span the 2 s.
+FRAME_STORE_SLOTS = 6 * 21
 
 
 @dataclass
@@ -91,6 +95,7 @@ class Alpamayo2EdgeTT:
         max_cache_len: int = MAX_CACHE_LEN,
         precision: Precision | None = None,
         flow_steps: int = FLOW_STEPS,
+        frame_store_slots: int = FRAME_STORE_SLOTS,
     ):
         cfg = replace(cfg, action=replace(cfg.action, steps=flow_steps))
         self.cfg = cfg
@@ -103,7 +108,9 @@ class Alpamayo2EdgeTT:
         # h * w tokens), so a table of max_cache_len positions covers every cache index.
         rope = TtDecodeRope(device, cfg.text, max_cache_len)
         self.positions = TtDecodePositions(device, cfg.action.n_waypoints)
-        self.prefill_step = TtTracedPrefill(device, self.vision, language_model, cfg.text, self.sampler, self.positions)
+        self.prefill_step = TtTracedPrefill(
+            device, self.vision, language_model, cfg.text, self.sampler, self.positions, frame_store_slots
+        )
         self.decode_step = TtTracedDecode(device, language_model, rope, self.sampler, self.positions)
         # The flow's inputs are allocated here, before any trace is captured, so no replay overwrites them. The
         # action tokens' positions are text positions, so the decode's table serves them: `validate_supported`
@@ -125,6 +132,7 @@ class Alpamayo2EdgeTT:
             precision: Each block's weight, activation and matmul precision; defaults to `ALPAMAYO_PRECISION`
                 as `parse_precision` reads it, read once here.
             flow_steps: Euler steps of the expert's flow, in place of the config's.
+            frame_store_slots: Frames the frame store keeps for keyed prompts (`run`'s `frame_keys`).
         """
         return cls(device, cfg if cfg is not None else load_config(resolve_model_dir()), **kwargs)
 
@@ -158,9 +166,10 @@ class Alpamayo2EdgeTT:
                 the anchor as its next token, drawn on device. A forced CoT is not capped.
             read_cot_logits: Reads back the logits each forced token follows into `TtRun.cot_logits`.
             frame_keys: One key per frame, in the prompt's order, equal only for equal frames (for example
-                camera and capture time). The image tokens of keyed frames stay on device while keyed prompts
-                list them and the store keeps its shape (`StoreShape`: frame count, largest frame in whole
-                tiles); a keyed prompt encodes only the frames the store does not hold. See `TtTracedPrefill`.
+                camera and capture time). The image tokens of keyed frames stay on device, `frame_store_slots`
+                frames at most, while the store keeps its shape (`StoreShape`: slots, largest frame in whole
+                tiles); a keyed prompt encodes only the frames the store does not hold (`stored_frame_keys`). See
+                `TtTracedPrefill`.
             cot_draft: A guess of a sampled CoT, such as the previous CoT of a stream, the anchor only last; only
                 its first `DRAFT_TOKENS` ids count. The prefill decodes the draft after the prompt and draws each
                 CoT token with the seed its decode step would take. The draft is kept up to its first token that
@@ -293,6 +302,10 @@ class Alpamayo2EdgeTT:
             tokens.append(pending.result())
             pending = queued
         return tokens
+
+    def stored_frame_keys(self) -> frozenset:
+        """The keys of the frames the frame store holds; a keyed prompt that lists them encodes none of them."""
+        return self.prefill_step.store.held_keys()
 
     def infer(self, inp: ModelInputs, **kwargs) -> Prediction:
         """`run(...).prediction`."""
