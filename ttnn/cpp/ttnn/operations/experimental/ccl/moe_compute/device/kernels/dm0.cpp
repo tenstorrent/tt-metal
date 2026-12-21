@@ -32,6 +32,11 @@
 // weight CB without pushing them. Expert 0 active: the landed blocks are pushed and its stream continues after them.
 // Inactive: dm0 waits for the reads still in flight and reuses the slots, so compute sees the stock block sequence.
 #define MZ_SPEC ((get_named_compile_time_arg_val("mz_flags") >> 28) & 0xFu)
+// MZ_FLAGS bit 9: the last block of each W0/W1 (half) block-column and of each W2 a2a iteration is read without its K
+// padding rows (zero tiles at the block's tail, layout of moe_compute_utils.cpp): the first transaction shortened, the
+// second shortened or skipped. Compute never unpacks those slots (it skips K rows >= the real K, compute.cpp), so the
+// stale L1 there is never read: same results, ~3 % fewer weight bytes.
+#define MZ_NOPAD ((get_named_compile_time_arg_val("mz_flags") & 512u) != 0)
 
 // Helper macros for counter advancement (avoids modulo on RISC-V)
 #define ADVANCE_SLOT(s)       \
@@ -242,6 +247,46 @@ void kernel_main() {
     static_assert(
         spec_max == 0 || (spec_max + 1 <= NUM_SLOTS && !w2_fewer && num_experts > num_shared_experts),
         "speculative reads need S + 1 <= slots, F2 off and a routed expert 0");
+    // MZ_NOPAD: real tiles of the last block of a block-column (4 wide), of the half block-column (2 wide) and of a W2
+    // a2a iteration (4 wide); the padding rows are the block's tail.
+    constexpr uint32_t nopad_col_last_tiles =
+        (Cfg::w0_w1_dram_tiles_h - (Cfg::w0_w1_blocks_per_col - 1) * Cfg::block_tiles_h) *
+        moe_ring::W0_W1_BLOCK_TILES_W;
+    constexpr uint32_t nopad_half_last_tiles =
+        (Cfg::w0_w1_dram_tiles_h - (Cfg::w0_w1_blocks_per_half_col - 1) * Cfg::half_block_tiles_h) *
+        moe_ring::W0_W1_HALF_BLOCK_TILES_W;
+    constexpr uint32_t nopad_w2_last_tiles =
+        (Cfg::w2_dram_tiles_h - (Cfg::w2_blocks_per_a2a_iter - 1) * Cfg::block_tiles_h) *
+        moe_ring::W2_TILES_PER_A2A_ITER_W;
+    static_assert(
+        !MZ_NOPAD || (!Cfg::w2_last_iter_half && spec_max < Cfg::w0_w1_blocks_per_half_col &&
+                      spec_max < Cfg::w0_w1_blocks_per_col),
+        "MZ_FLAGS bit 9: full-width W2 iterations only, and the speculative blocks must not reach a block-column's "
+        "last block");
+    // One transaction of n_tiles (<= tiles_per_txn) tiles; a shortened one re-sets the cmd-buf length around it, 0
+    // tiles issue nothing. Without MZ_NOPAD every transaction is full: the stock read.
+    auto read_txn = [&](uint32_t bank_id,
+                        uint32_t in_bank_byte_offset,
+                        uint32_t dst,
+                        uint32_t n_tiles,
+                        uint32_t tile_size,
+                        uint32_t full_bytes) __attribute__((always_inline)) {
+        if constexpr (MZ_NOPAD) {
+            if (n_tiles == 0) {
+                return;
+            }
+            if (n_tiles * tile_size != full_bytes) {
+                const uint64_t bank_base = get_noc_addr_from_bank_id<true>(bank_id, 0);
+                noc_async_read_one_packet_set_state<true>(bank_base, n_tiles * tile_size, vchannel);
+                noc_async_read_one_packet_with_state_with_trid</*skip_ptr_update=*/false, /*skip_cmdbuf_chk=*/false>(
+                    bank_base, in_bank_byte_offset, dst, trid_to_issue);
+                noc_async_read_one_packet_set_state<true>(bank_base, full_bytes, vchannel);
+                return;
+            }
+        }
+        noc_async_read_one_packet_with_state_with_trid</*skip_ptr_update=*/false, /*skip_cmdbuf_chk=*/false>(
+            get_noc_addr_from_bank_id<true>(bank_id, 0), in_bank_byte_offset, dst, trid_to_issue);
+    };
     // w2_fewer: blocks that may still be issued into slots the last reserve_back covered (a push leaves it unchanged:
     // it takes one free slot and one block in flight).
     [[maybe_unused]] uint32_t issue_budget = NUM_SLOTS;
@@ -399,6 +444,9 @@ void kernel_main() {
             Cfg::w0_w1_prod_cols(ring_core_id, is_shared_expert),
             Cfg::w0_w1_blocks_per_col,
             Cfg::w0_w1_blocks_per_half_col);
+        // Blocks of this expert's full (4-wide) block-columns; a half block-column's blocks follow them.
+        [[maybe_unused]] const uint32_t w0_w1_full_blocks =
+            (Cfg::w0_w1_prod_cols(ring_core_id, is_shared_expert) / 2) * Cfg::w0_w1_blocks_per_col;
 
         // This expert's first page in every bank shard.
         const uint32_t w0_w1_expert_first_bank_page =
@@ -441,6 +489,19 @@ void kernel_main() {
                     }
                     --issue_budget;
                 }
+                uint32_t nopad_n1 = w0_w1_tiles_per_txn, nopad_n2 = w0_w1_tiles_per_txn;
+                if constexpr (MZ_NOPAD) {
+                    uint32_t real = w0_w1_tiles_per_block;
+                    if (block_id < w0_w1_full_blocks) {
+                        if (block_id % Cfg::w0_w1_blocks_per_col == Cfg::w0_w1_blocks_per_col - 1) {
+                            real = nopad_col_last_tiles;
+                        }
+                    } else if (block_id + 1 == w0_w1_blocks_this_expert) {
+                        real = nopad_half_last_tiles;
+                    }
+                    nopad_n1 = real < w0_w1_tiles_per_txn ? real : w0_w1_tiles_per_txn;
+                    nopad_n2 = real - nopad_n1;
+                }
                 // Set trid (persists in NOC_PACKET_TAG cmd_buf; subsequent fast_reads inherit it).
                 noc_async_read_set_trid(trid_to_issue);
 
@@ -456,13 +517,13 @@ void kernel_main() {
                         noc_async_read_one_packet_set_state<true>(bank_base, w0_w1_bytes_per_txn, vchannel);
                         cur_shard_idx = shard_idx;
                     }
-                    noc_async_read_one_packet_with_state_with_trid<
-                        /*skip_ptr_update=*/false,
-                        /*skip_cmdbuf_chk=*/false>(
-                        get_noc_addr_from_bank_id<true>(bank_id, 0),
+                    read_txn(
+                        bank_id,
                         in_bank_byte_offset,
                         slot_addr[slot_to_issue],
-                        trid_to_issue);
+                        nopad_n1,
+                        w0_w1_tile_size,
+                        w0_w1_bytes_per_txn);
                     w0_w1_piece_page += w0_w1_tiles_per_txn;
                     if (w0_w1_piece_page == w0_w1_bank_pages_per_expert) {
                         ++w0_w1_shard_idx;
@@ -480,13 +541,13 @@ void kernel_main() {
                         noc_async_read_one_packet_set_state<true>(bank_base, w0_w1_bytes_per_txn, vchannel);
                         cur_shard_idx = shard_idx;
                     }
-                    noc_async_read_one_packet_with_state_with_trid<
-                        /*skip_ptr_update=*/false,
-                        /*skip_cmdbuf_chk=*/false>(
-                        get_noc_addr_from_bank_id<true>(bank_id, 0),
+                    read_txn(
+                        bank_id,
                         in_bank_byte_offset,
                         slot_addr[slot_to_issue] + w0_w1_bytes_per_txn,
-                        trid_to_issue);
+                        nopad_n2,
+                        w0_w1_tile_size,
+                        w0_w1_bytes_per_txn);
                     w0_w1_piece_page += w0_w1_tiles_per_txn;
                     if (w0_w1_piece_page == w0_w1_bank_pages_per_expert) {
                         ++w0_w1_shard_idx;
@@ -540,6 +601,13 @@ void kernel_main() {
                         issue_budget = 1;
                     }
                 }
+                uint32_t nopad_n1 = w2_tiles_per_txn, nopad_n2 = w2_tiles_per_txn;
+                if constexpr (MZ_NOPAD) {
+                    if (block_id % Cfg::w2_blocks_per_a2a_iter == Cfg::w2_blocks_per_a2a_iter - 1) {
+                        nopad_n1 = nopad_w2_last_tiles < w2_tiles_per_txn ? nopad_w2_last_tiles : w2_tiles_per_txn;
+                        nopad_n2 = nopad_w2_last_tiles - nopad_n1;
+                    }
+                }
                 noc_async_read_set_trid(trid_to_issue);
 
                 // First transaction:
@@ -553,13 +621,13 @@ void kernel_main() {
                         noc_async_read_one_packet_set_state<true>(bank_base, w2_bytes_per_txn, vchannel);
                         cur_shard_idx = shard_idx;
                     }
-                    noc_async_read_one_packet_with_state_with_trid<
-                        /*skip_ptr_update=*/false,
-                        /*skip_cmdbuf_chk=*/false>(
-                        get_noc_addr_from_bank_id<true>(bank_id, 0),
+                    read_txn(
+                        bank_id,
                         in_bank_byte_offset,
                         slot_addr[slot_to_issue],
-                        trid_to_issue);
+                        nopad_n1,
+                        w2_tile_size,
+                        w2_bytes_per_txn);
                     w2_global_page += w2_tiles_per_txn;
                 }
                 // Second transaction (may cross a bank boundary):
@@ -573,13 +641,13 @@ void kernel_main() {
                         noc_async_read_one_packet_set_state<true>(bank_base, w2_bytes_per_txn, vchannel);
                         cur_shard_idx = shard_idx;
                     }
-                    noc_async_read_one_packet_with_state_with_trid<
-                        /*skip_ptr_update=*/false,
-                        /*skip_cmdbuf_chk=*/false>(
-                        get_noc_addr_from_bank_id<true>(bank_id, 0),
+                    read_txn(
+                        bank_id,
                         in_bank_byte_offset,
                         slot_addr[slot_to_issue] + w2_bytes_per_txn,
-                        trid_to_issue);
+                        nopad_n2,
+                        w2_tile_size,
+                        w2_bytes_per_txn);
                     w2_global_page += w2_tiles_per_txn;
                 }
 
@@ -629,6 +697,7 @@ void kernel_main() {
 #undef ADVANCE_TRID
 #undef ADVANCE_SLOT
 #undef MZ_SPEC
+#undef MZ_NOPAD
 #undef MZ_W2_INFLIGHT
 #undef MZ_W2_LOOKAHEAD_ALL
 #undef MZ_W2_LOOKAHEAD
