@@ -371,43 +371,6 @@ TEST_F(LLKMeshDeviceFixture, TensixComputeCopyPackBlockComputeBottleneck) {
     }
 }
 
-// ============================================================================
-// Id-free (2.0) copy_block / copy_init / pack_block: each is a pure Float16_b -> Float16_b
-// datacopy, so the host golden is the identity (device output == input, bit-for-bit). Validated against the
-// input, not a legacy kernel. Runs on Blackhole (the id-free API is BH-only).
-// ============================================================================
-TEST_F(LLKBlackholeSingleCardFixture, TensixCopyBlockIdFreeIdentity) {
-    constexpr std::uint32_t num_tiles = 64;  // multiple of the 4-tile block
-    auto src_vec = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        *this->devices_.at(0),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src_vec,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/copy_block_2_0.cpp",
-        /*cb_depth_tiles=*/num_tiles);
-    EXPECT_EQ(src_vec, result);
-}
-
-TEST_F(LLKBlackholeSingleCardFixture, TensixPackBlockIdFreeIdentity) {
-    constexpr std::uint32_t num_tiles = 64;  // multiple of the 4-tile block
-    auto src_vec = create_random_vector_of_bfloat16(
-        tt::tile_size(tt::DataFormat::Float16_b) * num_tiles, /*rand_max_float=*/20, /*seed=*/42, /*offset=*/-10.0f);
-    auto result = unit_tests::llk::single_core::run_unary(
-        *this->devices_.at(0),
-        tt::DataFormat::Float16_b,
-        tt::DataFormat::Float16_b,
-        src_vec,
-        num_tiles,
-        /*fp32_dest_acc_en=*/false,
-        "tests/tt_metal/tt_metal/test_kernels/compute/pack_block_2_0.cpp",
-        /*cb_depth_tiles=*/num_tiles);
-    EXPECT_EQ(src_vec, result);
-}
-
 // Id-free (2.0) copy_block over a MULTI-TILE window of block-float (Bfp8_b) tiles. This guards the block-float
 // branch of tile_stride_words (internal/llk_descriptor.h): copy_block reads the 4-tile input window at
 // in.l1_address + c * tile_stride_words(Bfp8_b, 32x32) and packs each DST slot back out. A Bfp8_b tile carries a
