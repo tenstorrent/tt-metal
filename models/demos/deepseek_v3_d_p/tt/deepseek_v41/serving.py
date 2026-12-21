@@ -10,6 +10,8 @@ from models.demos.common.prefill.adapter import KvCaches
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import SlotState
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.records import RECORDS
 
+from .slot_storage import SlotStorage
+
 
 def address_table(mesh, bases, banks, slots, max_seq_len, stage_layouts=None):
     """Map the five record sets to their interleaved DRAM pages on one Galaxy."""
@@ -58,7 +60,7 @@ def address_table(mesh, bases, banks, slots, max_seq_len, stage_layouts=None):
 
 
 class ServedCache(KvCaches):
-    """Own the persistent export storage separately from attention scratch.
+    """Own exported records and private slot storage separately from stage scratch.
 
     Keep this object alive while any reader holds an address table. Publish
     before signalling completion. Never write the decoder window pages.
@@ -69,6 +71,7 @@ class ServedCache(KvCaches):
         self.mesh = mesh
         self.slots = slots
         self.max_seq_len = max_seq_len
+        self.storage = None
         self.buffers = [
             ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, slots * len(r.layers) * r.pages(max_seq_len), r.page_bytes]),
@@ -79,6 +82,14 @@ class ServedCache(KvCaches):
             )
             for r in RECORDS
         ]
+
+    def bind(self, mesh):
+        if self.mesh is not mesh:
+            raise ValueError("Serving storage and model must share a Galaxy")
+        if self.storage is not None:
+            raise RuntimeError("Flash cache already bound")
+        self.storage = SlotStorage(mesh, self.slots, self.max_seq_len)
+        return self.storage
 
     def address_table(self, stage_layouts=None):
         banks = ttnn.get_memory_view(self.mesh, ttnn.BufferType.DRAM).num_banks

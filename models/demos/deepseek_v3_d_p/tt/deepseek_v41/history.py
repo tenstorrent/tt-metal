@@ -4,10 +4,12 @@
 """Device-selected slot history and pair selection shared by adjacent Flash blocks."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
 
 from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
 from .index_query import TtV41IndexQuery
+from .slot_storage import history_buffer
 
 
 class History:
@@ -18,18 +20,13 @@ class History:
     so its built-in token mask never hides a legitimate compressed position.
     """
 
-    def __init__(self, mesh, slots, max_seq_len, ratio):
-        if ratio not in (1, 2) or max_seq_len % 512 or slots < 1:
-            raise ValueError("Expected one or more slots with a multiple of 512 token positions")
-        self.slots, self.ratio, self.capacity = slots, ratio, max_seq_len // ratio
-
-        def alloc(rows, width):
-            return ttnn.zeros((1, 1, rows, width), dtype=ttnn.bfloat16, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
-
-        self.kv = alloc(slots * self.capacity, 512)
-        self.keys = alloc(slots * self.capacity, 128)
-        self.active_kv = alloc(self.capacity, 512)
-        self.active_keys = alloc(self.capacity + (5120 if ratio == 2 else 0), 128)
+    def __init__(self, storage, layer):
+        self.slots = storage.slots
+        self.ratio = 1 if layer == KV_HEAD else 2
+        self.capacity = storage.max_seq_len // self.ratio
+        self.kv, self.keys = storage.history(layer)
+        self.active_kv = history_buffer(storage.mesh, self.capacity, 512)
+        self.active_keys = history_buffer(storage.mesh, self.capacity + (5120 if self.ratio == 2 else 0), 128)
 
     def write(self, kv, keys, metadata):
         current_keys = None
@@ -64,7 +61,7 @@ class PairSource:
         a, b = prefix + "wq_b.weight", prefix + "weights_proj.weight"
         weights = checkpoint.load(a, b)
         self.query = TtV41IndexQuery(mesh, wq_b=weights[a], weights_proj=weights[b])
-        self.history = History(mesh, served.slots, served.max_seq_len, 2)
+        self.history = History(served.storage, role.layer_id)
         self.served = served
         self.layer = role.layer_id
         self.selected = ttnn.allocate_tensor_on_device(

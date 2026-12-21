@@ -30,11 +30,10 @@ class FlashStage:
 
     def __init__(self, mesh, weights: FlashCheckpoint, cache: Path, served: ServedCache):
         self.served = served
-        slots, capacity = served.slots, served.max_seq_len
-        if served.mesh is not mesh:
-            raise ValueError("Serving storage and model must share a Galaxy")
+        storage = served.bind(mesh)
+        capacity = served.max_seq_len
         config, roles = weights.text, weights.roles
-        self.front = FlashFront(mesh, weights, cache, num_users=slots, max_seq_len=capacity)
+        self.front = FlashFront(mesh, weights, cache, storage)
         self.sliding = FlashAngles(mesh, capacity, theta=config["rope_theta"])
         self.compressed = FlashAngles(
             mesh, capacity, theta=config["compress_rope_theta"], scaling=config["rope_scaling"]
@@ -47,12 +46,12 @@ class FlashStage:
             if role.runs_indexer:
                 pairs[layer] = PairSource(mesh, weights, role, config, served)
             source = None if role.topk_source is None else pairs[role.topk_source]
-            attention = FlashAttention(mesh, weights, layer, slots, pairs=source, owner=role.runs_indexer)
+            attention = FlashAttention(mesh, weights, layer, storage, pairs=source, owner=role.runs_indexer)
             residual = FlashResidual(mesh, weights, role, config)
             experts = SharedFlashExperts(mesh, weights, layer, config, cache)
             self.blocks.append((residual, attention, experts))
         self.head = TerminalKV(mesh, weights, roles[-1], config)
-        self.terminal_history = History(mesh, slots, capacity, 1)
+        self.terminal_history = History(storage, KV_HEAD)
         logger.info("Loaded twenty full Flash blocks and the layer 20 KV head")
 
     def __call__(self, ids, metadata, *, on_ready=None):

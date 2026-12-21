@@ -15,10 +15,11 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, gather_rows, read_shards
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, FlashAttention
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 
 
 def test_output_projection_weights():
@@ -74,12 +75,13 @@ def test_layer_zero_attention(mesh_device):
     tokens = torch.tensor(json.loads((d.parent / "metadata.json").read_text())["token_ids"])
     assert len(tokens) == 56320 and d.name == "chunk_10"
     mesh = mesh_device
-    stage = FlashInput(mesh, 2, len(tokens), serving=True)
+    storage = SlotStorage(mesh, 2, len(tokens))
+    stage = FlashInput(storage, serving=True)
     embedding = ttnn.from_torch(
         weights.load("embed.weight")["embed.weight"], device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
     )
     angle = FlashAngles(mesh, len(tokens), theta=10000)
-    op = FlashAttention(mesh, weights, 0, 2)
+    op = FlashAttention(mesh, weights, 0, storage)
     start = 51200
     cache = torch.zeros((1, 1, 2 * DEPTH, 512), dtype=torch.bfloat16)
     with safe_open(d.parent / "kv_cache" / "layer_0_at_51200.safetensors", framework="pt") as f:
@@ -153,6 +155,7 @@ def test_sparse_owner_and_consumer(mesh_device):
     assert roles[3].topk_source == 2
     mesh = mesh_device
     served = ServedCache(mesh, 2, end)
+    storage = served.bind(mesh)
     source = PairSource(mesh, weights, roles[2], config, served)
     angles = FlashAngles(mesh, end, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])
     pos = torch.arange(start, end).reshape(1, -1)
@@ -179,7 +182,7 @@ def test_sparse_owner_and_consumer(mesh_device):
 
     calls = []
     for layer in (2, 3):
-        op = FlashAttention(mesh, weights, layer, 2, pairs=source, owner=layer == 2)
+        op = FlashAttention(mesh, weights, layer, storage, pairs=source, owner=layer == 2)
         with safe_open(cache / f"layer_{layer}_at_51200.safetensors", framework="pt") as f:
             seed(
                 op.window.cache,

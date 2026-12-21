@@ -480,3 +480,61 @@ def test_flash_rotary_table(monkeypatch, factor):
     angles = torch.outer(torch.arange(capacity, dtype=torch.float32), freq).repeat_interleave(2, dim=-1)
     expected = torch.cat((angles.cos(), angles.sin()), dim=-1)
     assert torch.equal(actual.view(torch.int32), expected.view(torch.int32))
+
+
+def test_private_slot_storage(monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import Window
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
+
+    allocations = []
+
+    def allocate(*args, **kwargs):
+        tensor = object()
+        allocations.append(tensor)
+        return tensor
+
+    for op in ("allocate_tensor_on_device", "from_torch", "zeros"):
+        monkeypatch.setattr(R.ttnn, op, allocate)
+    mesh = SimpleNamespace(shape=(8, 4))
+    cache = S.ServedCache(mesh, 2, 10240)
+    exports = list(cache.buffers)
+    storage = cache.bind(mesh)
+    front = FlashInput(storage, serving=True)
+    windows = [Window(storage, layer) for layer in range(20)]
+    histories = {layer: S.History(storage, layer) for layer in (2, 8, 14, 20)}
+    with expect_error(RuntimeError, "already bound"):
+        cache.bind(mesh)
+
+    assert cache.storage is storage
+    assert front.history is storage.tokens and front.committed is storage.committed
+    private = {front.history, front.committed}
+    scratch = {front.tokens, front.positions, front.preceding, front.compute_record, front.expert_span}
+    for layer, window in enumerate(windows):
+        assert window.cache is storage.ring(layer)
+        private.add(window.cache)
+        scratch.add(window.indices)
+    for layer, history in histories.items():
+        assert (history.kv, history.keys) == storage.history(layer)
+        assert history.capacity == (10240 if layer == 20 else 5120)
+        private.update((history.kv, history.keys))
+        scratch.update((history.active_kv, history.active_keys))
+    assert cache.buffers == exports and len(exports) == 5
+    assert len(private) == 30 and len(scratch) == 33
+    assert len(allocations) == len(set(exports) | private | scratch) == 68
+
+
+@pytest.mark.parametrize("end", [32, 64])
+def test_warmup_and_capture_require_fresh_cache(end, expect_error):
+    from models.demos.common.prefill.prefill_chunk import PrefillChunk
+
+    cache = SimpleNamespace(state=SlotState(2, 10240))
+    cache.state.commit(PrefillChunk(1, 0, end))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=True))
+    with expect_error(RuntimeError, "fresh Flash cache"):
+        runtime.compile(cache)
+    assert runtime.stage is None
+    runtime.stage = SimpleNamespace(served=cache)
+    with expect_error(RuntimeError, "fresh trace-enabled stage"):
+        runtime.capture_trace(cache)
+    assert cache.state.retained == [0, end]
+    assert cache.state.ends == [0, end // 64 * 64]

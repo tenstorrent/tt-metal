@@ -37,8 +37,8 @@ class FlashFront:
     The first four-stream mix selects stream zero with a read-only one-hot vector.
     """
 
-    def __init__(self, mesh, checkpoint: FlashCheckpoint, cache: Path, *, num_users: int, max_seq_len: int):
-        self.input = FlashInput(mesh, num_users, max_seq_len, serving=True)
+    def __init__(self, mesh, checkpoint: FlashCheckpoint, cache: Path, storage):
+        self.input = FlashInput(storage, serving=True)
         self.lookup = EngramLookup.from_cache(self.input, checkpoint_hasher(checkpoint), cache, checkpoint)
         weight = checkpoint.load("embed.weight")["embed.weight"]
         if weight.shape[1] != 5120 or weight.dtype != torch.bfloat16:

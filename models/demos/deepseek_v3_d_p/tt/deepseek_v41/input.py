@@ -3,13 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Translate the runner's rotated ID groups to complete Flash rows on each Galaxy chip."""
 
-import torch
-
 import ttnn
-from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
+
+from .slot_storage import SlotStorage, uint32_buffer
 
 _MESH = (8, 4)
-_CHUNK = 5120
 _LOCAL = 160
 
 
@@ -25,34 +23,23 @@ class FlashInput:
     UINT32_MAX. Word 3 holds the local live token count. Output buffers are reused on the next call.
     """
 
-    def __init__(self, mesh: ttnn.MeshDevice, num_users: int, max_seq_len: int, *, serving: bool = False):
+    def __init__(self, storage: SlotStorage, *, serving: bool = False):
+        mesh = storage.mesh
         if tuple(mesh.shape) != _MESH:
             raise ValueError("Flash input requires an 8 x 4 Galaxy")
-        if num_users < 1 or max_seq_len < _CHUNK or max_seq_len % CHUNK_START_ALIGN:
-            raise ValueError("Invalid slot count or history capacity")
         self.mesh = mesh
-        self.num_users = num_users
-        self.capacity = max_seq_len
+        self.num_users = storage.slots
+        self.capacity = storage.max_seq_len
         self.serving = serving
-
-        def allocate(*shape):
-            return ttnn.from_torch(
-                torch.zeros(shape, dtype=torch.int32),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                device=mesh,
-                memory_config=ttnn.DRAM_MEMORY_CONFIG,
-            )
-
-        self.history = allocate(num_users, max_seq_len // CHUNK_START_ALIGN, CHUNK_START_ALIGN)
-        self.tokens = allocate(1, _LOCAL)
-        self.positions = allocate(1, _LOCAL)
-        self.preceding = allocate(1, 16)
+        self.history = storage.tokens
+        self.tokens = uint32_buffer(mesh, 1, _LOCAL)
+        self.positions = uint32_buffer(mesh, 1, _LOCAL)
+        self.preceding = uint32_buffer(mesh, 1, 16)
         # Raw request bounds remain available for acknowledgements. All
         # projections instead consume this fixed-address compute record.
-        self.compute_record = allocate(1, 1, 1, 3)
-        self.committed = allocate(num_users, 16)
-        self.expert_span = allocate(1, 1, 1, 3)
+        self.compute_record = uint32_buffer(mesh, 1, 1, 1, 3)
+        self.committed = storage.committed
+        self.expert_span = uint32_buffer(mesh, 1, 1, 1, 3)
 
     def __call__(self, ids: ttnn.Tensor, metadata: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """Return local embedding IDs, absolute positions (UINT32_MAX for pads) and preceding IDs."""

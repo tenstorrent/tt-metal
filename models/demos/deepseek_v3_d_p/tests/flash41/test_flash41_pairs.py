@@ -8,8 +8,8 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, select_pairs
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -20,7 +20,7 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, select
 )
 def test_pair_history(mesh_device):
     mesh = mesh_device
-    cache = History(mesh, 2, 10240, 2)
+    cache = History(SlotStorage(mesh, 2, 10240), 2)
 
     def record(slot, start, end):
         return ttnn.from_torch(

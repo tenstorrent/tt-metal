@@ -10,6 +10,7 @@ import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, CHUNK, PAD, build_payload, read_shards
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import SlotStorage
 
 
 def _check(stage, chunk, tokens, history):
@@ -43,7 +44,7 @@ def _check(stage, chunk, tokens, history):
 )
 def test_flash41_input(mesh_device):
     mesh = mesh_device
-    stage = FlashInput(mesh, 2, CAPACITY)
+    stage = FlashInput(SlotStorage(mesh, 2, CAPACITY))
     history = torch.zeros(2, CAPACITY, dtype=torch.long)
     first = PrefillChunk(0, 0, CHUNK)
     ids, meta, tokens = build_payload(mesh, first, 0)
@@ -93,7 +94,7 @@ def test_flash41_retained_page(mesh_device):
     from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import SlotState
 
     mesh = mesh_device
-    stage = FlashInput(mesh, 2, CAPACITY, serving=True)
+    stage = FlashInput(SlotStorage(mesh, 2, CAPACITY), serving=True)
     ids, meta, _ = build_payload(mesh, PrefillChunk(0, 0, CHUNK), 0)
     ids, meta = ttnn.to_device(ids, mesh), ttnn.to_device(meta, mesh)
     for _ in range(2):
