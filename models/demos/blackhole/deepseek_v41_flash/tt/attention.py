@@ -500,7 +500,10 @@ class DSV41Attention:
         return attn_pre(kv, q, lat, self.cache, st[pos_key], st[comp_key] if comp_key else None, st["Ch"], st["Sh"], T)
 
     def _qkpost_ok(self):
-        return AF.flag("DSV41_ATTN_QKPOST", "1") and self.T <= 16 and _kv_dtype() == ttnn.bfloat16 and not _kv_emu()
+        # DSV41_RFL_T24QK=1 (default off): T 17..32 (B=16 k=5) take the same fused qk_norm + qk_heads path (kernels cover T <= 32, values
+        # equal to the slice / rms_norm / concat / create_heads / RoPE chain: tests/test_rflat_t24qk.py)
+        tmax = 32 if os.environ.get("DSV41_RFL_T24QK", "0") == "1" else 16
+        return AF.flag("DSV41_ATTN_QKPOST", "1") and self.T <= tmax and _kv_dtype() == ttnn.bfloat16 and not _kv_emu()
 
     def _qkv_q(self, x, st):
         """Paged callers (the ring / pool is written by ``paged_kv_step``): q_rot [1,T,9,512] only (row 0 = RoPE'd kv vector, rows 1..8 = q heads),
