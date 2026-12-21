@@ -334,7 +334,8 @@ void kernel_main() {
         meta_words[0] = logical_n;
         meta_words[1] = logical_nt;
         meta_words[2] = active_ring_iter_mask;
-        (void)meta_words[2];
+        const uint32_t meta_flush = meta_words[2];
+        (void)meta_flush;
         meta_cb.push_back(1);
     }
 
@@ -402,7 +403,6 @@ void kernel_main() {
             const uint32_t n_res = p_end - p_start;
 
             // Precompute per-slot Q metadata and load Q blocks into cb_q_in once for this pass.
-            uint32_t slot_q_local_blk[kMaxResidentSlots];
             uint32_t slot_q_global_blk[kMaxResidentSlots];
             bool slot_live_q[kMaxResidentSlots];
             bool slot_force_all[kMaxResidentSlots];
@@ -411,7 +411,6 @@ void kernel_main() {
 
             for (uint32_t g = 0; g < n_res; ++g) {
                 const uint32_t qb = q_start + (p_start + g) * q_stride;
-                slot_q_local_blk[g] = qb;
                 slot_q_global_blk[g] = my_ring_id * nb + qb;
                 const uint32_t q_len =
                     sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, my_ring_id, qb);
@@ -557,7 +556,8 @@ void kernel_main() {
                                 plan[5u + g * 4u + w] = slot_exact_bits[g][w];
                             }
                         }
-                        (void)plan[4u + n_res * 4u];
+                        const uint32_t plan_flush = plan[4u + n_res * 4u];
+                        (void)plan_flush;
                         cb_rp.push_back(1);
                     }
 
@@ -700,7 +700,8 @@ void kernel_main() {
         CoreLocalMem<volatile uint32_t> stats(meta_addr);
         stats[0] = kept_cells;
         stats[1] = total_cells;
-        (void)stats[1];
+        const uint32_t stats_flush = stats[1];
+        (void)stats_flush;
         const auto ds_writer = TensorAccessor(density_stats_args, density_stats_addr);
         noc.async_write(
             CoreLocalMem<uint32_t>(meta_addr), ds_writer, 2u * sizeof(uint32_t), {}, {.page_id = core_idx});

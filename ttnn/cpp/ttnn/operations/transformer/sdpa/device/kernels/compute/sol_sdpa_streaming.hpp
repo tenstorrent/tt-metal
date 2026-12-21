@@ -35,6 +35,86 @@ constexpr uint32_t kMaxResidentSlots = 16;
 constexpr uint32_t kMaxExactBlocks = 4;
 constexpr uint32_t kMaxExactTiles = 8;
 
+// Full-32x32 no-MOP matmul helpers: pass literal 32x32 tile dims so replay_buf_len=16 folds to a
+// compile-time immediate for TTI_REPLAY even when GCC outlines a call site on trisc1.
+template <MathFidelity math_fidelity>
+ALWI void sol_mm_init_fid(
+    uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim)));
+    MATH((_llk_math_matmul_init_no_mop_<math_fidelity, MM_THROTTLE>(32, 32, 32, 32, false, transpose, ct_dim, rt_dim)));
+}
+
+template <MathFidelity math_fidelity>
+ALWI void sol_mm_reinit_fid(
+    uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim)));
+    MATH((matmul_configure_addrmod_reinit<math_fidelity, MM_THROTTLE>(transpose, 32, 32, 32, 32, false)));
+    MATH((math::reset_counters(p_setrwc::SET_ABD_F)));
+}
+
+template <MathFidelity math_fidelity>
+ALWI void sol_matmul_block_fid(
+    uint32_t in0_cb,
+    uint32_t in1_cb,
+    uint32_t in0_index,
+    uint32_t in1_index,
+    uint32_t idst,
+    bool transpose,
+    uint32_t ct_dim,
+    uint32_t rt_dim,
+    uint32_t kt_dim) {
+    (void)transpose;
+    UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, ct_dim, rt_dim, kt_dim)));
+    MATH((_llk_math_matmul_no_mop_<math_fidelity, MM_THROTTLE>(idst, ct_dim, rt_dim, 32, 32, 32, 32, false)));
+}
+
+ALWI void sol_mm_init(
+    uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim)));
+    if constexpr (sdpa_matmul_fidelity_set) {
+        MATH((_llk_math_matmul_init_no_mop_<sdpa_matmul_fidelity, MM_THROTTLE>(
+            32, 32, 32, 32, false, transpose, ct_dim, rt_dim)));
+    } else {
+        MATH((_llk_math_matmul_init_no_mop_<MATH_FIDELITY, MM_THROTTLE>(
+            32, 32, 32, 32, false, transpose, ct_dim, rt_dim)));
+    }
+}
+
+ALWI void sol_pv_mm_setup(
+    uint32_t in0_cb, uint32_t in1_cb, bool transpose, uint32_t ct_dim, uint32_t rt_dim, uint32_t kt_dim) {
+    if constexpr ((sdpa_matmul_fidelity_set && sdpa_matmul_fidelity == MathFidelity::LoFi) || sdpa_compute_lofi) {
+        sol_mm_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim);
+    } else {
+        UNPACK((llk_unpack_AB_matmul_init(in0_cb, in1_cb, transpose, ct_dim, rt_dim, kt_dim)));
+        if constexpr (sdpa_matmul_fidelity_set) {
+            MATH((matmul_configure_addrmod_reinit<sdpa_matmul_fidelity, MM_THROTTLE>(
+                transpose, 32, 32, 32, 32, false)));
+        } else {
+            MATH((matmul_configure_addrmod_reinit<MATH_FIDELITY, MM_THROTTLE>(transpose, 32, 32, 32, 32, false)));
+        }
+        MATH((math::reset_counters(p_setrwc::SET_ABD_F)));
+    }
+}
+
+ALWI void sol_matmul_block(
+    uint32_t in0_cb,
+    uint32_t in1_cb,
+    uint32_t in0_index,
+    uint32_t in1_index,
+    uint32_t idst,
+    bool transpose,
+    uint32_t ct_dim,
+    uint32_t rt_dim,
+    uint32_t kt_dim) {
+    (void)transpose;
+    UNPACK((llk_unpack_AB_matmul(in0_cb, in1_cb, in0_index, in1_index, ct_dim, rt_dim, kt_dim)));
+    if constexpr (sdpa_matmul_fidelity_set) {
+        MATH((_llk_math_matmul_no_mop_<sdpa_matmul_fidelity, MM_THROTTLE>(idst, ct_dim, rt_dim, 32, 32, 32, 32, false)));
+    } else {
+        MATH((_llk_math_matmul_no_mop_<MATH_FIDELITY, MM_THROTTLE>(idst, ct_dim, rt_dim, 32, 32, 32, 32, false)));
+    }
+}
+
 constexpr uint32_t sol_find_pv_w(uint32_t dht, uint32_t max_w) {
     uint32_t w = dht < max_w ? dht : max_w;
     while (w > 1 && (dht % w != 0)) {
@@ -142,7 +222,7 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
     uint32_t& pv_stride,
     uint32_t& pk_w) {
     if (pv_stride != w) {
-        sdpa_pv_mm_setup(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w);
+        sol_pv_mm_setup(cb_qkt_im, cb_v_in, false, pv_w, Sq_chunk_t, w);
         pv_stride = w;
     }
     const bool blocked = should_use_blocked_pack_width(pv_w);
@@ -154,7 +234,7 @@ static __attribute__((noinline, noclone)) void sol_pv_member(
         for (uint32_t s = 0; s < n_runs; ++s) {
             const uint32_t rw = run_ws[s];
             for (uint32_t t = 0; t < rw; ++t) {
-                sdpa_matmul_block_no_mop(
+                sol_matmul_block(
                     cb_qkt_im,
                     cb_v_in,
                     off_g + col + t,
@@ -700,11 +780,11 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             for (uint32_t gg = 0; gg < n_g; ++gg) {
                 const uint32_t g = g0 + gg;
                 if (W[g] != rs_stride) {
-                    sdpa_pv_mm_setup(cb_qkt_im, cb_sum_identity, false, 1, Sq_chunk_t, W[g]);
+                    sol_pv_mm_setup(cb_qkt_im, cb_sum_identity, false, 1, Sq_chunk_t, W[g]);
                     rs_stride = W[g];
                 }
                 for (uint32_t c = 0; c < W[g]; ++c) {
-                    sdpa_matmul_block_no_mop(
+                    sol_matmul_block(
                         cb_qkt_im, cb_sum_identity, sidx(g, 0, c), 0, gg * Sq_chunk_t, false, 1, Sq_chunk_t, W[g]);
                 }
             }
@@ -805,13 +885,13 @@ static __attribute__((noinline, noclone)) void sol_exact_group_step(
                         tile_regs_acquire();
                     }
                     if (cw != mm_cw) {
-                        sdpa_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+                        sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
                         mm_cw = cw;
                     }
                     uint32_t in0 = static_cast<uint32_t>(slots[g]) * q_chunk_tiles;
                     uint32_t in1 = rc + q0;
                     for (uint32_t d = 0; d < DHt; ++d) {
-                        sdpa_matmul_block_no_mop(cb_q_in, cb_kt_in, in0, in1, st.uu_tiles, true, cw, Sq_chunk_t, DHt);
+                        sol_matmul_block(cb_q_in, cb_kt_in, in0, in1, st.uu_tiles, true, cw, Sq_chunk_t, DHt);
                         in0++;
                         in1 += batch_tiles;
                     }
@@ -929,12 +1009,12 @@ void sol_process_pooled_chunk(
     for (uint32_t g = 0; g < n_res; ++g) {
         // 1a. S_tilde[g] = Q[g] @ KC^T -> cb_qkt_im at g * Sq_chunk_t * active_t
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
-        sdpa_mm_init(cb_q_in, cb_kt_in, true, active_t, Sq_chunk_t, DHt);
+        sol_mm_init(cb_q_in, cb_kt_in, true, active_t, Sq_chunk_t, DHt);
         tile_regs_acquire();
         uint32_t in0 = g * q_chunk_tiles;
         uint32_t in1 = 0;
         for (uint32_t d = 0; d < DHt; ++d) {
-            sdpa_matmul_block_no_mop(cb_q_in, cb_kt_in, in0, in1, 0, true, active_t, Sq_chunk_t, DHt);
+            sol_matmul_block(cb_q_in, cb_kt_in, in0, in1, 0, true, active_t, Sq_chunk_t, DHt);
             in0++;
             in1 += active_t;
         }
@@ -950,12 +1030,12 @@ void sol_process_pooled_chunk(
         sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_q_avg_row>();
 
         CircularBuffer(cb_proxy_scores).reserve_back(C_t);
-        mm_no_mop_init_short_fidelity<MathFidelity::HiFi2>(cb_q_avg_row, cb_qkt_im, false, active_t, 1, Sq_chunk_t);
+        sol_mm_init_fid<MathFidelity::HiFi2>(cb_q_avg_row, cb_qkt_im, false, active_t, 1, Sq_chunk_t);
         const uint32_t q_avg_base = ((tail_slot_mask >> g) & 1u) ? 2u : 0u;
         const uint32_t s_base = g * Sq_chunk_t * active_t;
         tile_regs_acquire();
         for (uint32_t k = 0; k < Sq_chunk_t; ++k) {
-            matmul_block_no_mop_fidelity<MathFidelity::HiFi2>(
+            sol_matmul_block_fid<MathFidelity::HiFi2>(
                 cb_q_avg_row, cb_qkt_im, q_avg_base + k, s_base + k * active_t, 0, false, active_t, 1, Sq_chunk_t);
         }
         tile_regs_commit();
