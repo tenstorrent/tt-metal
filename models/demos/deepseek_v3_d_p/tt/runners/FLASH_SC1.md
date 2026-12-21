@@ -23,15 +23,18 @@ The shared entrypoint is `python -m models.demos.common.prefill.runners.prefill_
 Use the same environment in a producer process, with `PREFILL_TRACE_DIR`
 pointing to a directory containing `metadata.json` with 56,320 token IDs.
 Run `python -m models.demos.common.prefill.runners.prefill_producer --manifest "$PREFILL_MANIFEST"`.
-The producer drains host acknowledgements. The runner acknowledges logical
-layers 0–19 as their complete blocks publish. It acknowledges 20–39 after
-the terminal KV projection publishes. The last incomplete 64-token block
-is replayed by decode. A continuation can start at a retained 32-token
-boundary. Starting at zero replaces that slot's prefix.
+The producer drains host acknowledgements. In traced mode the runner
+synchronizes the entire replay and commits the slot before emitting all 40
+host callbacks. In eager mode it acknowledges logical layers 0–19 as their
+complete blocks publish and 20–39 after the terminal KV projection publishes.
+Decode replays the last incomplete 64-token block. A continuation can start
+at a retained 32-token boundary. Starting at zero replaces that slot’s prefix.
 
 The opt-in SC1 isolation job compares the shared H2D request loop with
 direct traced and eager calls using both slots, host completions and native
-record digests. Use the Flash regression job for golden comparisons. The
+record digests. It uses an in-process producer and collects callbacks
+directly, so it does not exercise the separate producer connection or host
+acknowledgement router. Use the Flash regression job for golden comparisons. The
 generic MLA KV checker does not decode these five record sets.
 
 This manifest covers one text chunk per forward on one stage. Live KV
