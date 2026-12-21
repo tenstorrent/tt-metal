@@ -8,35 +8,34 @@ import pytest
 
 import ttnn
 from models.tt_dit.pipelines.pipeline_api import (
-    BASE_DEVICE_PARAMS,
     MissingPresetError,
+    PipelineAPIMixin,
+    build_device_params,
     build_pipeline_config,
-    fabric_config_for,
-    finish_device_params,
-    lookup_preset,
 )
 from models.tt_dit.utils.test import preset_row
 
-_PRESETS_WH = {(2, 4): {"num_links": 1}}
-_PRESETS_BH = {(4, 8): {"num_links": 2}}
+_LINEAR = {"sp": (1, 0), "tp": (4, 1), "topology": ttnn.Topology.Linear}
+_PRESETS_WH = {(2, 4): {**_LINEAR, "num_links": 1}}
+_PRESETS_BH = {(4, 8): {**_LINEAR, "num_links": 2}}
 
 
 def _consumer(*, sp, tp, num_links, topology):
     pass
 
 
-class _Pipeline:
+class _Pipeline(PipelineAPIMixin):
     @classmethod
     def get_pipeline_config(cls, mesh_shape, **overrides):
         return build_pipeline_config(
-            mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Test", consumer=_consumer
+            mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline=cls, consumer=_consumer
         )
 
     @classmethod
     def get_device_params(cls, mesh_shape, pipeline_config=None, **overrides):
-        config = pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_shape)
-        params = {**BASE_DEVICE_PARAMS, "fabric_config": fabric_config_for(config["topology"], mesh_shape)}
-        return finish_device_params(params, overrides)
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_shape)
+        return build_device_params(mesh_shape, pipeline_config, {"l1_small_size": 32768}, overrides)
 
 
 @pytest.fixture(params=[True, False], ids=["blackhole", "wormhole"])
@@ -46,42 +45,52 @@ def shapes(request, monkeypatch):
     return ((4, 8), (2, 4)) if request.param else ((2, 4), (4, 8))
 
 
-def test_lookup_preset_reads_this_chip_types_table_only(shapes, expect_error):
+def test_get_pipeline_config_reads_this_chip_types_presets_only(shapes, expect_error):
     here, other = shapes
-    assert lookup_preset(here, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Test")["num_links"] in (1, 2)
-    with expect_error(MissingPresetError, "no Test preset for mesh shape"):
-        lookup_preset(other, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline="Test")
-
-
-def test_build_pipeline_config_refuses_a_key_the_consumer_does_not_take(shapes, expect_error):
-    here, _ = shapes
     assert _Pipeline.get_pipeline_config(here).keys() == {"sp", "tp", "num_links", "topology"}
+    with expect_error(MissingPresetError, "no _Pipeline preset for mesh shape"):
+        _Pipeline.get_pipeline_config(other)
+
+
+def test_get_pipeline_config_refuses_a_key_the_config_does_not_take(shapes, expect_error):
+    here, _ = shapes
+    assert _Pipeline.get_pipeline_config(here, num_links=3)["num_links"] == 3
     with expect_error(TypeError, "takes no cfg"):
         _Pipeline.get_pipeline_config(here, cfg=(2, 1))
 
 
-def test_fabric_follows_the_topology(expect_error):
-    assert fabric_config_for(ttnn.Topology.Linear, (2, 4)) == ttnn.FabricConfig.FABRIC_1D
-    assert fabric_config_for(ttnn.Topology.Linear) == ttnn.FabricConfig.FABRIC_1D
-    assert fabric_config_for(ttnn.Topology.Ring, (4, 8)) == ttnn.FabricConfig.FABRIC_1D_RING
+def test_device_params_follow_the_topology(shapes, expect_error):
+    here, _ = shapes
+    params = _Pipeline.get_device_params(here)
+    assert params["fabric_config"] == ttnn.FabricConfig.FABRIC_1D and params["l1_small_size"] == 32768
+    ring = _Pipeline.get_pipeline_config(here, topology=ttnn.Topology.Ring)
+    assert _Pipeline.get_device_params(here, ring)["fabric_config"] == ttnn.FabricConfig.FABRIC_1D_RING
     with expect_error(ValueError, "no fabric for topology"):
-        fabric_config_for(ttnn.Topology.Mesh, (2, 4))
+        _Pipeline.get_device_params(here, {"topology": ttnn.Topology.Mesh})
 
 
 @pytest.mark.parametrize("topology", [ttnn.Topology.Linear, ttnn.Topology.Ring])
-def test_a_single_device_mesh_opens_no_fabric(topology):
-    assert fabric_config_for(topology, (1, 1)) is None
-    params = finish_device_params({**BASE_DEVICE_PARAMS, "fabric_config": fabric_config_for(topology, (1, 1))}, {})
-    assert "fabric_config" not in params
+def test_a_single_device_mesh_opens_no_fabric(shapes, topology):
+    assert "fabric_config" not in _Pipeline.get_device_params((1, 1), {"topology": topology})
 
 
-def test_finish_device_params_refuses_a_fabric_override_and_unknown_keys(expect_error):
+def test_device_params_set_the_blackhole_router_payload(shapes):
+    here, _ = shapes
+    router = _Pipeline.get_device_params(here).get("fabric_router_config")
+    if ttnn.device.is_blackhole():
+        assert router.max_packet_payload_size_bytes == 8192
+    else:
+        assert router is None
+
+
+def test_device_params_refuse_a_fabric_override_and_unknown_keys(shapes, expect_error):
+    here, _ = shapes
     with expect_error(TypeError, "fabric_config follows"):
-        finish_device_params(dict(BASE_DEVICE_PARAMS), {"fabric_config": ttnn.FabricConfig.FABRIC_1D})
+        _Pipeline.get_device_params(here, fabric_config=ttnn.FabricConfig.FABRIC_1D)
     with expect_error(TypeError, "unknown device params: l1_size"):
-        finish_device_params(dict(BASE_DEVICE_PARAMS), {"l1_size": 0})
-    params = finish_device_params(dict(BASE_DEVICE_PARAMS), {"trace_region_size": 1})
-    assert params["trace_region_size"] == 1 and "fabric_config" not in params
+        _Pipeline.get_device_params(here, l1_size=0)
+    params = _Pipeline.get_device_params(here, l1_small_size=1, trace_region_size=1)
+    assert (params["l1_small_size"], params["trace_region_size"]) == (1, 1) and "offset" not in params
 
 
 def test_preset_row_builds_a_row_or_skips_a_missing_preset(shapes):
