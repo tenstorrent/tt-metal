@@ -7,15 +7,16 @@
 from __future__ import annotations
 
 import os
-import pickle
 import sys
 import types
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
-import yaml
 
 import ttml
+from ttml.checkpointing import save_checkpoint
+from ttml.common.config import load_config
 
 # Not part of the installed ``ttml`` wheel. examples/qwen3 also ships a top-level ``train`` module and
 # other tests put that dir on sys.path, so force ours to the front and evict a stale cache hit.
@@ -35,6 +36,7 @@ for _name in ("train", "callbacks", "cli", "model_builders"):
 from callbacks import EpochCallback  # noqa: E402
 from cli import _build_parser  # noqa: E402
 import model_builders  # noqa: E402
+import train  # noqa: E402
 from model_builders import LlamaSpec, _build_llama, parse_model_config  # noqa: E402
 from ttml.datasets import causal_lm_cp_collate_fn  # noqa: E402
 from train import (  # noqa: E402
@@ -227,30 +229,18 @@ def test_sdpa_backward_from_string(expect_error):
         ttml.ops.attention.SDPABackward.from_string("unknown")
 
 
-def test_parse_model_config_sdpa_backward_and_example_yaml(expect_error):
+def test_parse_model_config_sdpa_backward_and_example_yaml(monkeypatch, expect_error):
     default_cfg = parse_model_config({"transformer_config": {"model_type": "llama"}})
     assert isinstance(default_cfg.spec, LlamaSpec)
     assert default_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Default
 
-    relay_yaml_path = Path(__file__).resolve().parents[2] / "configs" / "model_configs" / "tinyllama_char_relay.yaml"
-    with open(relay_yaml_path, "r") as f:
-        relay_cfg = parse_model_config(yaml.safe_load(f))
+    tt_train_root = Path(__file__).resolve().parents[2]
+    monkeypatch.setenv("TT_METAL_RUNTIME_ROOT", str(tt_train_root.parent))
+    train_yaml_path = tt_train_root / "configs" / "training_configs" / "training_shakespeare_tinyllama_char_relay.yaml"
+    train_cfg = TrainingConfig(load_config(str(train_yaml_path)))
+    relay_cfg = parse_model_config(load_config(train_cfg.model_config, str(tt_train_root)))
     assert isinstance(relay_cfg.spec, LlamaSpec)
     assert relay_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
-
-    # Checkpoint headers pickle ModelConfig, so the nanobind enum must round-trip cleanly.
-    restored = pickle.loads(pickle.dumps(relay_cfg))
-    assert restored.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
-
-    # Training example YAML resolves its model_config and selects relay backward.
-    tt_train_root = Path(__file__).resolve().parents[2]
-    train_yaml_path = tt_train_root / "configs" / "training_configs" / "training_shakespeare_tinyllama_char_relay.yaml"
-    with open(train_yaml_path, "r") as f:
-        train_cfg = TrainingConfig(yaml.safe_load(f))
-    with open(tt_train_root / train_cfg.model_config, "r") as f:
-        linked_model_cfg = parse_model_config(yaml.safe_load(f))
-    assert isinstance(linked_model_cfg.spec, LlamaSpec)
-    assert linked_model_cfg.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
 
     with expect_error(ValueError, "model_type=llama"):
         parse_model_config({"transformer_config": {"model_type": "gpt2", "sdpa_backward": "relay"}})
@@ -275,6 +265,29 @@ def test_sdpa_backward_cli_and_builder_wiring(monkeypatch, expect_error):
     gpt2_cfg = parse_model_config({"transformer_config": {"model_type": "gpt2"}})
     with expect_error(SystemExit, "model_type=llama"):
         _apply_sdpa_backward_override(gpt2_cfg, "relay")
+
+
+def test_sdpa_backward_override_uses_resumed_model(tmp_path, monkeypatch, expect_error):
+    path = str(tmp_path / "llama.pkl")
+    cfg = parse_model_config({"transformer_config": {"model_type": "llama", "sdpa_backward": "relay"}})
+    save_checkpoint(path, header={"step": 42, "model_config": cfg})
+    _, restored = train.peek_checkpoint(path)
+    assert restored.spec.sdpa_backward == ttml.ops.attention.SDPABackward.Relay
+
+    # The default training YAML selects GPT-2; the Llama checkpoint determines the actual model.
+    args = _build_parser().parse_args(["--resume", path, "--sdpa-backward", "default"])
+    monkeypatch.setenv("TT_METAL_RUNTIME_ROOT", str(Path(__file__).resolve().parents[3]))
+    monkeypatch.setattr(train, "parse_args", lambda: args)
+    monkeypatch.setattr(train, "ttml", Mock(ops=ttml.ops))
+    monkeypatch.setattr(train, "np", Mock())
+    monkeypatch.setattr(train, "random", Mock())
+    monkeypatch.setattr(train, "build_dataset", lambda *args: (None, None))
+    build = Mock(side_effect=RuntimeError("stop before model construction"))
+    monkeypatch.setattr(train, "instantiate_model_from_config", build)
+
+    with expect_error(RuntimeError, "stop before model construction"):
+        train.main()
+    assert build.call_args.args[0].spec.sdpa_backward == ttml.ops.attention.SDPABackward.Default
 
 
 def test_sdpa_backward_rejects_composite_and_context_parallel(monkeypatch, expect_error):

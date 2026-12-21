@@ -899,8 +899,6 @@ def main() -> None:
             )
         model_cfg.spec.embedding_placement = placement
 
-    _apply_sdpa_backward_override(model_cfg, args.sdpa_backward)
-
     if args.checkpoint_dir:
         os.makedirs(args.checkpoint_dir, exist_ok=True)
 
