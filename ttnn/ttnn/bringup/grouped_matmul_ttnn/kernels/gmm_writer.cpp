@@ -4,6 +4,7 @@
 
 // ttnn.bringup.grouped_matmul writer (NCRISC, NoC 1): the core's MT x PN output tiles -> y[g, m, n0 + j].
 // compile-time args: MT, NT, PN, CB_OUT, OUT_TB, y accessor; common args: y address; per-core args: g, n0
+// (GMM_ROWS: the first per-core arg is the core's output row base, g MT + its first row tile in the group)
 
 #include <cstdint>
 
@@ -23,7 +24,11 @@ void kernel_main() {
     cb_wait_front(CB_OUT, MT * PN);
     uint32_t l1 = get_read_ptr(CB_OUT);
     for (uint32_t m = 0; m < MT; ++m) {
+#ifdef GMM_ROWS
+        const uint32_t p0 = (g + m) * NT + n0;
+#else
         const uint32_t p0 = (g * MT + m) * NT + n0;
+#endif
         for (uint32_t j = 0; j < PN; ++j) {
             noc_async_write(l1, ya.get_noc_addr(p0 + j), OUT_TB);
             l1 += OUT_TB;

@@ -141,3 +141,54 @@ def check_w_k0(mesh, G, M, K, N, k0, bw=None, depth=2):
     assert torch.equal(_chip(y), _chip(zero_head))
     for i in range(1, len(ttnn.get_device_tensors(y))):
         assert torch.equal(_chip(y, i), _chip(y))
+
+
+# (G, M, K, N, k0, block_w, depth, grid, row_split): rel7's TP wo_a at the 5120 / 1024 chunks (1 group, w_k0 512), fewer rows
+# than the grid, two groups of several rows each, a one-column grid (no x multicast)
+ROW_CASES = [
+    (1, 1280, 4096, 1024, 512, 4, 2, (11, 10), 10),
+    (1, 1280, 4096, 1024, 512, 4, 4, (11, 10), 10),
+    (1, 1280, 4096, 1024, 512, 4, 4, (11, 10), 4),
+    (1, 256, 4096, 1024, 512, 4, 4, (11, 10), 8),
+    (2, 160, 512, 352, 64, 2, 3, (4, 10), 5),
+    (1, 96, 1024, 64, 0, 8, 2, (1, 4), 3),
+]
+ROW_IDS = [f"G{c[0]}-M{c[1]}-K{c[2]}-N{c[3]}-k0{c[4]}-bw{c[5]}-d{c[6]}-{c[7][0]}x{c[7][1]}-R{c[8]}" for c in ROW_CASES]
+
+
+@pytest.mark.parametrize("case", ROW_CASES, ids=ROW_IDS)
+def test_grouped_matmul_row_split(mesh, case):
+    check_rows(mesh, *case)
+
+
+def check_rows(mesh, G, M, K, N, k0, bw, depth, grid, rs, reps=3):
+    """row_split: == row_split 1 bit for bit (every output tile from the same K blocks, DST sums and packer additions), every chip
+    equal, repeated calls equal (the weight / x multicast handshakes), refused where G x row_split exceeds the grid rows or
+    row_split does not divide M / 32."""
+    g = torch.Generator().manual_seed(G * 13 + M + rs)
+    xt = torch.randn(1, G, M, K, generator=g)
+    wt = torch.randn(1, G, k0 + K, N, generator=g) / K**0.5
+    wt[:, :, :k0] = 0
+    x, w = _dev(xt, mesh, ttnn.bfloat8_b), _dev(wt, mesh, ttnn.bfloat8_b)
+    mg = ttnn.CoreCoord(*grid)
+    assert supported(tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, ttnn.bfloat8_b, mesh, mg, bw, k0, rs)
+    assert not supported(
+        tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, ttnn.bfloat8_b, mesh, mg, bw, k0, grid[1] // G + 1
+    )
+    if M // 32 > 2:
+        bad = next(r for r in range(2, M // 32) if (M // 32) % r)
+        assert not supported(tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, ttnn.bfloat8_b, mesh, mg, bw, k0, bad)
+    kw = dict(dtype=ttnn.bfloat8_b, compute_kernel_config=_ckc(mesh), max_grid=mg, block_w=bw, depth=depth, w_k0=k0)
+    ref = _chip(ttnn.bringup.grouped_matmul(x, w, **kw))
+    for _ in range(reps):
+        y = ttnn.bringup.grouped_matmul(x, w, row_split=rs, **kw)
+        got = _chip(y)
+        d = (got - ref).abs()
+        assert torch.equal(
+            got, ref
+        ), f"row_split {rs}: {int((d > 0).sum())} of {d.numel()} differ, max {float(d.max()):.3e}"
+        for i in range(1, len(ttnn.get_device_tensors(y))):
+            assert torch.equal(_chip(y, i), got)
+    print(
+        f"[gmm rows] G{G} M{M} K{K} N{N} k0 {k0} bw{bw} d{depth} grid{grid} R{rs}: == row_split 1 bit for bit x{reps}"
+    )

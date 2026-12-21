@@ -69,6 +69,7 @@ from __future__ import annotations
 import os
 
 import torch
+from ttnn.bringup.grouped_matmul_ttnn import max_row_split as gmm_max_row_split
 from ttnn.bringup.grouped_matmul_ttnn import supported as gmm_supported
 
 import ttnn
@@ -1971,11 +1972,12 @@ class TtWindowCache:
 _TP_GMM_FIT = {}  # pone Ph3: (id(mesh), x shape, w shape, dtypes, grid, bw, depth) -> (mesh, (bw, depth) | None)
 
 
-def _tp_gmm_fit(mesh, x, w, ydt, grid, bw: int, depth: int):
+def _tp_gmm_fit(mesh, x, w, ydt, grid, bw: int, depth: int, rows: int = 1):
     """pone Ph3 (DENSE_SRC=rel7's TP path, tt/gmm_fit.py): the (block_w, depth) of the wo_a grouped_matmul whose CBs fit the allocator's
     free CB room (P's mm_configs._l1_view l1_cb_free: up to the lowest occupied L1 address, rel7's top-of-L1 buffers included) less
     TP_GMM_L1_MARGIN; None -> the stock matmul. Decided at the first call (every persistent L1 buffer exists by then: allocation rule)
-    and kept per mesh / shape; PONE_TP_GMM_L1_BUDGET (bytes) overrides the measured room."""
+    and kept per mesh / shape; PONE_TP_GMM_L1_BUDGET (bytes) overrides the measured room. ``rows``: the grouped_matmul's row_split (a
+    core holds ceil(M / 32 / rows) row tiles)."""
     import os
 
     from . import gmm_fit
@@ -1985,14 +1987,25 @@ def _tp_gmm_fit(mesh, x, w, ydt, grid, bw: int, depth: int):
         if hasattr(grid, "x")
         else (tuple(grid)[0] if grid is not None else mesh.compute_with_storage_grid_size().x)
     )
-    key = (id(mesh), tuple(x.shape), tuple(w.shape), str(x.dtype), str(w.dtype), str(ydt), int(gx), int(bw), int(depth))
+    key = (
+        id(mesh),
+        tuple(x.shape),
+        tuple(w.shape),
+        str(x.dtype),
+        str(w.dtype),
+        str(ydt),
+        int(gx),
+        int(bw),
+        int(depth),
+        int(rows),
+    )
     hit = _TP_GMM_FIT.get(key)
     if hit is not None and hit[0] is mesh:
         return hit[1]
     env = os.environ.get("PONE_TP_GMM_L1_BUDGET")
     budget = int(env) if env else int(mm._l1_view(mesh)["l1_cb_free"]) - TP_GMM_L1_MARGIN
     fit = gmm_fit.choose(
-        int(x.shape[-2]),
+        -(-int(x.shape[-2]) // (32 * int(rows))) * 32,
         int(x.shape[-1]),
         int(w.shape[-1]),
         gx,
@@ -2980,11 +2993,14 @@ class TtWindowAttention:
         k0 = self._wo_a_k0()  # (pone T-tp: wo_a's zero rows skipped in place, no zero head in oa)
         wshape = self.wo_a.shape if not k0 else [1, 1, int(self.wo_a.shape[-2]) - k0, int(self.wo_a.shape[-1])]
         bw, depth, rt = mm.gmm_knobs(oa.shape, wshape)  # (MB.9: GMM160 under MM_TUNED160=on)
+        # DSV41_RFP_WO_ROWS=1: a group's rows over every grid row it can take (rel7's TP layers: 1 group of the SP block's rows on
+        # one grid row = 11 cores otherwise); the same output bits
+        rs = gmm_max_row_split(oa.shape, self.mesh, grid) if os.environ.get("DSV41_RFP_WO_ROWS") == "1" else 1
         use_gmm = True
         if (
             self.ext is not None
         ):  # pone Ph3 (DENSE_SRC=rel7): M = the SP block -> fit the CBs into the L1 the allocator leaves
-            fit = _tp_gmm_fit(self.mesh, oa, self.wo_a, ydt, grid, bw, depth)
+            fit = _tp_gmm_fit(self.mesh, oa, self.wo_a, ydt, grid, bw, depth, rs)
             use_gmm = fit is not None
             if fit is not None:
                 bw, depth = fit
@@ -2992,7 +3008,7 @@ class TtWindowAttention:
             use_gmm
             and settings.get("ATTN_ROOFLINE")
             and gmm_supported(
-                tuple(oa.shape), tuple(self.wo_a.shape), oa.dtype, self.wo_a.dtype, ydt, self.mesh, grid, bw, k0
+                tuple(oa.shape), tuple(self.wo_a.shape), oa.dtype, self.wo_a.dtype, ydt, self.mesh, grid, bw, k0, rs
             )
         ):
             # ATTN_ROOFLINE (P.81): one grid row a group, each core its own weight columns (ttnn.bringup.grouped_matmul)
@@ -3007,6 +3023,7 @@ class TtWindowAttention:
                 depth=depth,
                 rt=rt,
                 w_k0=k0,
+                row_split=rs,
             )
         else:
             if k0:  # (the stock matmul has no row offset: the zero head after all)
