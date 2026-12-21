@@ -131,6 +131,24 @@ class MATMUL_ROW_END_FOLD(TemplateParameter):
 
 
 @dataclass
+class MATMUL_TINY_ROWS(TemplateParameter):
+    """Blackhole math: the default row form of the init and call (one MOP per reuse row; matmul_configure_mop_rows_tiny for a tiny in0), whatever the forms table says
+    (MATMUL_FORCE_FORM_CHAR 'R': matmul_test.cpp reads it in matmul_rows_form), with the row end fold when rt_dim > ct_dim.
+    """
+
+    # tiny_ prefix: parameter field names must be globally unique (CT_DIM has ct_dim)
+    tiny_ct_dim: int = 1
+    tiny_rt_dim: int = 1
+
+    def convert_to_cpp(self) -> str:
+        return "#define MATMUL_FORCE_FORM_CHAR 'R'" + (
+            "\n#define MATMUL_ROW_END_FOLD"
+            if self.tiny_rt_dim > self.tiny_ct_dim
+            else ""
+        )
+
+
+@dataclass
 class MATMUL_IN1_ALT(TemplateParameter):
     """Blackhole matmul with in1 32x16 tiles whose body alternates the DEST row groups (in1_order 1)."""
 
