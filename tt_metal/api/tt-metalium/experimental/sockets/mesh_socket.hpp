@@ -215,7 +215,7 @@ public:
 
     std::vector<MeshCoreCoord> get_active_cores() const;
 
-    MeshDevice* get_mesh_device() const { return mesh_device_; }
+    MeshDevice* get_mesh_device() const;
     static constexpr auto attribute_names =
         std::forward_as_tuple("config", "socket_endpoint_type", "fabric_node_id_map");
     auto attribute_values() const { return std::forward_as_tuple(config_, socket_endpoint_type_, fabric_node_id_map_); }
@@ -239,7 +239,7 @@ private:
     // Idle Ethernet L1, in place of MeshBuffers.
     std::shared_ptr<IdleEthL1Allocation> idle_eth_data_;
     std::shared_ptr<IdleEthL1Allocation> idle_eth_config_;
-    MeshDevice* mesh_device_ = nullptr;
+    std::weak_ptr<MeshDevice> mesh_device_;
     SocketConfig config_;
     SocketEndpoint socket_endpoint_type_;
     bool rank_scoped_socket_ = false;

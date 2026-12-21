@@ -202,7 +202,7 @@ SocketConfig MeshSocket::populate_mesh_ids(
 }
 
 MeshSocket::MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketConfig& config) :
-    mesh_device_(device.get()), config_(config) {
+    mesh_device_(device), config_(config) {
     auto context = config_.distributed_context ? config_.distributed_context : DistributedContext::get_current_world();
     const auto& control_plane = device->impl().metal_env().get_control_plane();
 
@@ -294,7 +294,7 @@ MeshSocket::MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketCo
 
 MeshSocket::MeshSocket(
     const std::shared_ptr<MeshDevice>& device, const SocketConfig& config, SocketEndpoint socket_endpoint_type) :
-    mesh_device_(device.get()), config_(config), socket_endpoint_type_(socket_endpoint_type) {
+    mesh_device_(device), config_(config), socket_endpoint_type_(socket_endpoint_type) {
     this->allocate_buffers(device);
 }
 
@@ -445,6 +445,12 @@ std::shared_ptr<MeshBuffer> MeshSocket::get_data_buffer() const {
 };
 
 std::shared_ptr<MeshBuffer> MeshSocket::get_config_buffer() const { return config_buffer_; }
+
+MeshDevice* MeshSocket::get_mesh_device() const {
+    auto device = mesh_device_.lock();
+    TT_FATAL(device, "Can't get device from mesh socket, its MeshDevice is closed");
+    return device.get();
+}
 
 DeviceAddr MeshSocket::get_data_buffer_address() const {
     if (idle_eth_data_) {

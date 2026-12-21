@@ -766,12 +766,11 @@ SocketPeerDescriptor generate_local_endpoint_descriptor(
     // is always right, since a submesh shared by several ranks does not start at the endpoint rank's
     // host slice. The peer consumes these rather than deriving the chip from the coord itself.
     std::vector<uint32_t> local_chip_ids;
-    if (auto* device = socket_endpoint.get_mesh_device()) {
-        local_chip_ids.reserve(config.socket_connection_config.size());
-        for (const auto& connection : config.socket_connection_config) {
-            const auto& core = is_sender ? connection.sender_core : connection.receiver_core;
-            local_chip_ids.push_back(device->get_fabric_node_id(core.device_coord).chip_id);
-        }
+    const auto* device = socket_endpoint.get_mesh_device();
+    local_chip_ids.reserve(config.socket_connection_config.size());
+    for (const auto& connection : config.socket_connection_config) {
+        const auto& core = is_sender ? connection.sender_core : connection.receiver_core;
+        local_chip_ids.push_back(device->get_fabric_node_id(core.device_coord).chip_id);
     }
 
     SocketPeerDescriptor local_endpoint_desc = {
