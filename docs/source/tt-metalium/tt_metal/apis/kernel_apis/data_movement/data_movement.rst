@@ -23,6 +23,7 @@ Data Movement APIs
   noc_async_write_multicast_one_packet
   noc_async_write_page
   noc_async_write_shard
+  noc_async_write_pcie
 
   noc_inline_dw_write
   noc_inline_dw_write_set_state
