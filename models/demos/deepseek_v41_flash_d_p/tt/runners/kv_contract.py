@@ -85,7 +85,12 @@ def served_configs(cfg, layer_ids: list[int], keep: str | None = None) -> list[d
     ``keep`` (WINDOW_KV_KEEP; None: the setting): snapshot128 (P.42) = the
     128-row snapshot (``snapshot``: tensor_type Snapshot, ``seq`` 128); ring | none (P.32) = no 0_window_kv (the slot's
     window rows are its state's ring). Each config's ``alloc``: the layers its tensor holds slabs for (REINDEX_SERVE=
-    alias: the KV sources only; ``of`` maps an alias layer to its source)."""
+    alias: the KV sources only; ``of`` maps an alias layer to its source).
+
+    ``DS41_RELOAD_REPLICA_MAP`` requires snapshot128 windows and aliased fp8_row192 index keys.
+    It forces compressed KV aliasing and restricts each history's ``layers`` and ``engine`` to the
+    physical writers in the Blaze map. Every decoder keeps its own window snapshot.
+    """
     keep = keep or window_keep()
     out = []
     if keep == "snapshot128":  # (CU.1 removed full, 0_window_kv of every position)
@@ -110,7 +115,8 @@ def served_configs(cfg, layer_ids: list[int], keep: str | None = None) -> list[d
         src = [i for i in layer_ids if cfg.is_kv_source(i) and cfg.ratio(i) == r]
         if src:
             ckv = dict(name=cn, kind="compress_kv", ratio=r, width=cfg.head_dim, dedup=True, layers=src, bfp4=bfp4)
-            if replica_map or compress_kv_alias():  # COMPRESS_KV_SERVE=alias (open point 8): reuse layers' entries are their source's
+            # A reload map always aliases reuse layers, even when COMPRESS_KV_SERVE is set to sources.
+            if replica_map or compress_kv_alias():
                 users = {
                     j: cfg.kv_source_of(j)
                     for j in layer_ids
