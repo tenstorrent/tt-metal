@@ -27,6 +27,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -145,14 +146,14 @@ int main(int argc, char** argv) {
         eth_core = core.x << 16 | core.y;
         eth_claim = experimental::CreateIdleEthernetGlobalSemaphore(
             *mesh_device, distributed::MeshCoordinateRange(device0), CoreRangeSet(core), 0);
-        for (const auto& [processor, tag] :
-             {std::pair{DataMovementProcessor::RISCV_0, "\"E0\""},
-              std::pair{DataMovementProcessor::RISCV_1, "\"E1\""}}) {
+        for (const auto& [processor, noc, tag] :
+             {std::tuple{DataMovementProcessor::RISCV_0, NOC::NOC_0, "\"E0\""},
+              std::tuple{DataMovementProcessor::RISCV_1, NOC::NOC_1, "\"E1\""}}) {
             eth_kernels.kernels.push_back(KernelDescriptor{
                 .kernel_source = kdir + "zones_eth.cpp",
                 .core_ranges = CoreRangeSet(core),
                 .defines = {{"N_ITERS", std::to_string(eth_iters) + "u"}, {"ZTAG", tag}},
-                .config = EthernetConfigDescriptor{.processor = processor, .noc = static_cast<NOC>(processor)}});
+                .config = EthernetConfigDescriptor{.processor = processor, .noc = noc}});
         }
         printf(
             "[streaming profiler zones] --eth: idle Ethernet core %s of %zu available, 2 RISCs x 10 zones x %u iters\n",
