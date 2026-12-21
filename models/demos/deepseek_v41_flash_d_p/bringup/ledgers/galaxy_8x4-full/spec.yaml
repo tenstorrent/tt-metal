@@ -395,7 +395,7 @@ serving:
   server_repo: /scratch/$USER/tt-d-gen-dsv4disag  # tt-d-gen jazpur/dsv4-disag @ 05e48380113 (owner 2026-12-02; switched after DG.1 passed)
   require_engine: true
   owner_answers:
-  - '1 decode-side cache: bf16 row-major per position, lossless, the contract''s five config names and order'
+  - '1 decode-side cache: the compressed KV is 4-bit by default (320 B bfloat4_b row records, COMPRESS_KV_SERVED=bfp4_rows; owner 2026-12-21: decode moves to 4-bit with prefill; bf16 row-major kept as a switch value); the contract''s five config names and order'
   - '2 window KV: TP-dedup (1.25 GiB per chip per slot at 512K on galaxy_4x4); fp8 rows only with server tooling support'
   - '3 slots: max_slots 1 at the deployment context; 2 in the tests'
   - '4 prefix reuse: on, kv_block_size 64'
