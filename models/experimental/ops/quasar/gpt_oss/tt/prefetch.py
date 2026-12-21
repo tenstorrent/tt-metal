@@ -724,7 +724,11 @@ def _expert_ring_bytes(weight) -> int:
     k_tiles = _padded_shape(weight)[-2] // _TILE
     per_core_n = n_tiles // nodes
     block = _in0_block_w(_MAX_IN0_BLOCK_W, k_tiles, per_core_n, weight.dtype)
-    return _ring_bytes_for_block(_block_bytes(block, per_core_n, weight.dtype))
+    return max(
+        _ring_bytes_for_block(_block_bytes(k_block, per_core_n, weight.dtype))
+        for k_block in range(1, block + 1)
+        if k_tiles % k_block == 0
+    )
 
 
 def _l1_budget(device) -> int:

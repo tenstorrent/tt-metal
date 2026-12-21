@@ -289,6 +289,19 @@ def test_prefetch_ring_expansion_default_cap_and_override(monkeypatch, expect_er
     with expect_error(ValueError, ">= 2"):
         prefetch._ring_bytes_for_block(6528)
 
+    # Cap rounding can make width-1 rings larger than width-2 rings (e.g. MXFP8 N=2880 on 2 nodes:
+    # width 2 -> 4*95040 = 380,160 B vs width 1 -> 10*47520 = 475,200 B); _expert_ring_bytes must
+    # reserve at least the max across every supported K-block width.
+    if hasattr(ttnn, "mxfp8_e4m3"):
+        monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+        monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+        dev_2n = _fake_device(3, 2, dram_x=2)
+        reserved = prefetch._expert_ring_bytes(_fake_weight((1, 32, 2880, 2880), ttnn.mxfp8_e4m3, dev_2n))
+        for k_block in (1, 2):
+            need = prefetch._sparse_ring_bytes(SimpleNamespace(in0_block_w=k_block, per_core_N=45), ttnn.mxfp8_e4m3)
+            assert reserved >= need
+        assert reserved == 475200
+
 
 # ---------------------------------------------------------------------------
 # Opt-in Quasar MX dtype resolution & native NdShardSpec cache contracts
