@@ -60,17 +60,25 @@ def _pop_safetensors(directory) -> dict[str, np.ndarray]:
 
 def test_models_import_stays_decoupled_from_formats_and_does_not_shadow():
     # Verify in a clean subprocess because this test module imports hf_io_test_helpers (which imports dcp).
-    subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            "import sys, ttml, ttml.models; "
-            "leaked = [m for m in sys.modules if m == 'ttml.formats' "
-            "or m.startswith(('ttml.formats.', 'ttml.distributed_checkpointing'))]; "
-            "assert not leaked, f'leaked modules: {leaked}'",
-        ],
-        check=True,
+    # Exit via os._exit so _ttml's atexit hook never tries to open the cluster while the parent holds a device.
+    probe = (
+        "import os, sys, traceback\n"
+        "code = 0\n"
+        "try:\n"
+        "    import ttml, ttml.models\n"
+        "    leaked = [m for m in sys.modules if m == 'ttml.formats' "
+        "or m.startswith(('ttml.formats.', 'ttml.distributed_checkpointing'))]\n"
+        "    assert not leaked, f'leaked modules: {leaked}'\n"
+        "except BaseException:\n"
+        "    traceback.print_exc()\n"
+        "    code = 1\n"
+        "finally:\n"
+        "    sys.stdout.flush()\n"
+        "    sys.stderr.flush()\n"
+        "    os._exit(code)\n"
     )
+    proc = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, timeout=120)
+    assert proc.returncode == 0, proc.stderr or proc.stdout
     import ttml.models.builder as builder_mod
 
     assert callable(ttml.models.from_hf) and builder_mod.from_hf is ttml.models.from_hf
@@ -100,10 +108,10 @@ def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(t
     gpt2_spec = NanoGPT.hf_spec(cfg)
     hf.check(gpt2_dir, gpt2_spec)
 
-    # Pre-opened HfCheckpoint stays open after hf.check.
+    # Pre-opened HfCheckpoint stays open after hf.check (shape reads the live file handle).
     with HfCheckpoint(gpt2_dir, gpt2_spec.canonical_name) as ckpt:
         hf.check(ckpt, gpt2_spec)
-        assert "transformer.wte.weight" in ckpt.names
+        assert ckpt.shape("transformer.wte.weight") == (GPT2_VOCAB, GPT2_EMBD)
 
     # Too-few rows for a slice_rows target is rejected.
     short_dir = tmp_path / "gpt2_short"
@@ -184,11 +192,16 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
     cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
     assert check_hf(tmp_path, max_sequence_length=64, model_type="llama").model_type == "llama"
 
-    # attention_bias=True override and max_position_embeddings override are refused up front before a device opens.
+    # attention_bias=True override, max_position_embeddings override, and unknown overrides (including private helper
+    # kwarg names and tp_size on from_hf) are refused up front before a device opens.
     with expect_error(ValueError, "attention_bias=true is not supported"):
         check_hf(tmp_path, max_sequence_length=64, model_type="llama", attention_bias=True)
     with expect_error(ValueError, "max_sequence_length instead of max_position_embeddings"):
         check_hf(tmp_path, max_sequence_length=64, model_type="llama", max_position_embeddings=32)
+    with expect_error(TypeError, "unexpected keyword argument 'resolve_live_tp'"):
+        check_hf(tmp_path, max_sequence_length=64, model_type="llama", resolve_live_tp=True)
+    with expect_error(TypeError, "unexpected keyword argument 'tp_size'"):
+        from_hf(tmp_path, max_sequence_length=64, model_type="llama", tp_strategy=TPStrategy.TENSOR, tp_size=4)
 
 
 def test_check_hf_reads_a_qwen3_and_defaults_optional_hf_keys(tmp_path, expect_error):
@@ -327,6 +340,15 @@ def test_tensor_parallel_checks_reject_invalid_splits_and_tied_replicated_withou
         with expect_error(ValueError, "tp_size must be a positive int"):
             cfg.check_tensor_parallel(bad_tp)  # type: ignore[arg-type]
 
+    # Non-TP LlamaConfig also validates intermediate_size positivity and 32-tile alignment.
+    for bad_inter, msg in (
+        (0, "positive integer"),
+        (-32, "positive integer"),
+        (100, "multiple of 32"),
+    ):
+        with expect_error(ValueError, msg):
+            LlamaConfig(hidden_size=128, num_attention_heads=4, num_key_value_heads=2, intermediate_size=bad_inter)
+
     # Attention-head divisibility, intermediate_size divisibility (explicit & default), per-device 32-tile alignment,
     # and FeatureParallel embedding alignment are all checked without a device.
     with expect_error(ValueError, "attention heads must be divisible by TP size"):
@@ -397,7 +419,9 @@ def test_from_hf_forwards_ranks_to_hf_load_without_redundant_check(tmp_path, mon
         "ttml.models.builder._builtins",
         lambda: {
             "llama": SimpleNamespace(
-                config=lambda hf_cfg, seq, **kw: LlamaConfig.from_hf(hf_cfg, max_position_embeddings=seq),
+                config=lambda hf_cfg, seq, overrides=None, **kw: LlamaConfig.from_hf(
+                    hf_cfg, max_position_embeddings=seq, **(overrides or {})
+                ),
                 model=type(
                     "_StubLlama", (_StubModel,), {"hf_spec": staticmethod(lambda cfg, p=None: Llama.hf_spec(cfg))}
                 ),

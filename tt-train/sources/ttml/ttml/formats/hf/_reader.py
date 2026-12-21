@@ -346,10 +346,10 @@ def _validate_plan_overrides(
     ttml_to_rule: Mapping[str, tuple[WeightRule, TensorRef]],
     slice_names: Sequence[str],
     pad_allowed: Sequence[str],
-) -> tuple[dict[str, int], dict[str, int]]:
+) -> dict[str, int]:
     """Validate ``slice_rows`` and ``allow_row_padding`` names against *ttml_to_rule*, returning
-    ``(row_slices_by_ttml_name, target_slices_by_hf_name)``."""
-    row_slices: dict[str, int] = {}
+    ``target_slices`` (``{hf_name: expected_rows}``)."""
+    target_slices: dict[str, int] = {}
     for name in slice_names:
         if name not in ttml_to_rule:
             raise ValueError(f"{name}: slice_rows names a parameter not in spec")
@@ -366,7 +366,7 @@ def _validate_plan_overrides(
             or ref.transforms
         ):
             raise ValueError(f"{name}: slice_rows supports only a 1-to-1 untransformed 2-D HF tensor")
-        row_slices[name] = target_ref.shape[0]
+        target_slices[target_ref.name] = target_ref.shape[0]
 
     for name in pad_allowed:
         if name not in ttml_to_rule:
@@ -375,8 +375,7 @@ def _validate_plan_overrides(
         if len(ref.shape) != 2:
             raise ValueError(f"{name}: allow_row_padding supports only 2-D parameters")
 
-    target_slices = {ttml_to_rule[name][0].target.tensors[0].name: n_rows for name, n_rows in row_slices.items()}
-    return row_slices, target_slices
+    return target_slices
 
 
 def _validate_checkpoint_sources(
@@ -436,7 +435,7 @@ def check(directory: PathLike | HfCheckpoint, spec: HfSpec) -> None:
                 plan_slices = tuple(load_plan.slice_rows)
         merged_aliases = {**spec.aliases, **plan_aliases}
         ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
-        _, target_slices = _validate_plan_overrides(ttml_to_rule, plan_slices, plan_pad)
+        target_slices = _validate_plan_overrides(ttml_to_rule, plan_slices, plan_pad)
 
         def source(name: str) -> str | None:
             if name in ckpt.names:
@@ -555,7 +554,7 @@ def load(
             missing_msg="the spec maps parameters the model does not have:",
         )
         ttml_to_rule = {ref.name: (rule, ref) for rule in active_rules for ref in rule.ttml.tensors}
-        row_slices, target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
+        target_slices = _validate_plan_overrides(ttml_to_rule, slice_names, pad_allowed)
 
         def source(name: str) -> str | None:
             if name in ckpt.names:
