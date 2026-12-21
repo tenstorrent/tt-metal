@@ -626,9 +626,15 @@ def test_stage_gap(mesh_device, trace, monkeypatch, tmp_path):
     assert ids.shape == (count,) and ids.min() >= 0 and ids.max() < 129280
     capacity = 1049600
     timeline = Timeline(mesh_device)
-    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity)
+    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity, defer_capture=True)
     marked = None
     try:
+        # First use owns a persistent generic-op program-cache buffer.
+        # Warm it on this mesh before either trace binds temporary addresses.
+        timeline.mark("warm")
+        ttnn.synchronize_device(mesh_device)
+        runtime.capture_trace(cache)
+        _memory(mesh_device, "captured")
         marked = timeline.capture(runtime, monkeypatch)
         _memory(mesh_device, "marked")
         sink = _Sink()
