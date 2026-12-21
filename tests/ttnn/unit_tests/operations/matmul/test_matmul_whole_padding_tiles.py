@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_equal
+from tests.ttnn.utils_for_testing import assert_equal, assert_with_pcc
 from tt_py_test_utils_common.utility_functions import skip_for_slow_dispatch
 
 pytestmark = pytest.mark.use_module_device
@@ -168,8 +168,8 @@ def test_matmul_sharded_a_and_b_with_matching_whole_padding_k_tiles(device):
     )
     assert a.is_sharded() and list(a.padded_shape) == [1, 1, 64, 128] and list(b.padded_shape) == [128, 64]
 
-    expected = ttnn.to_torch(ttnn.matmul(_plain(device, torch_a), _plain(device, torch_b)))
-    assert_equal(expected, ttnn.to_torch(ttnn.matmul(a, b)))
+    # The sharded matmul accumulates in a different order from the interleaved one, so this compares against torch.
+    assert_with_pcc(torch_a.float() @ torch_b.float(), ttnn.to_torch(ttnn.matmul(a, b)).float(), 0.999)
 
 
 def test_matmul_rank_5_padded_middle_batch_dim_is_rejected(device, expect_error):
