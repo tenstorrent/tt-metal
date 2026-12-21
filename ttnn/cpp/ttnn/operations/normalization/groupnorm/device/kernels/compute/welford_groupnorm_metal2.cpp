@@ -818,31 +818,22 @@ void kernel_main() {
                             constexpr uint32_t norm_mean_dst = 1;
                             constexpr uint32_t inv_std_dst = 2;
                             tile_regs_acquire();
-                            // These DFBs unpack straight to Dest; on Quasar each copy needs a loan of the Dest
-                            // section from MATH (no-ops elsewhere).
+                            // These DFBs unpack straight to Dest.
 #ifdef TILIZE_IN
                             reconfig_data_format_srca(dfb_normalize_in_fp32_id);
                             copy_init(dfb_normalize_in_fp32_id);
-                            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-                            copy_tile(dfb_normalize_in_fp32_id, nt, data_dst);
-                            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+                            copy_tile_with_dest_loan(dfb_normalize_in_fp32_id, nt, data_dst);
 #else
                             reconfig_data_format_srca(dfb_normalize_in_fp32_id);
                             copy_init(dfb_normalize_in_fp32_id);
-                            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-                            copy_tile(dfb_normalize_in_fp32_id, 0, data_dst);
-                            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+                            copy_tile_with_dest_loan(dfb_normalize_in_fp32_id, 0, data_dst);
 #endif
                             reconfig_data_format_srca(dfb_normalize_in_fp32_id, dfb_ex_global_fp32_id);
                             copy_init(dfb_ex_global_fp32_id);
-                            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-                            copy_tile(dfb_ex_global_fp32_id, g * stats_tiles_per_group, norm_mean_dst);
-                            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+                            copy_tile_with_dest_loan(dfb_ex_global_fp32_id, g * stats_tiles_per_group, norm_mean_dst);
                             reconfig_data_format_srca(dfb_ex_global_fp32_id, dfb_ex2pe_fp32_id);
                             copy_init(dfb_ex2pe_fp32_id);
-                            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-                            copy_tile(dfb_ex2pe_fp32_id, g, inv_std_dst);
-                            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+                            copy_tile_with_dest_loan(dfb_ex2pe_fp32_id, g, inv_std_dst);
                             sfpu_normalize_bcast_scalar(data_dst, norm_mean_dst, inv_std_dst);
                             tile_regs_commit();
                             tile_regs_wait();
@@ -1065,11 +1056,7 @@ void kernel_main() {
 
                         dfb_x.wait_front(1);
                         tile_regs_acquire();
-                        // With the fp32 alias every unpack in this kernel goes to Dest, so the copy needs the loan
-                        // too.
-                        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-                        copy_tile(dfb_x_id, 0, dst0);
-                        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+                        copy_tile_with_dest_loan(dfb_x_id, 0, dst0);
 #ifdef SFPU_OP_INIT_ACTIVATION
                         // Apply the activation after affine and before the output is rounded.
                         SFPU_OP_INIT_ACTIVATION
