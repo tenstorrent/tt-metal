@@ -30,6 +30,9 @@ NOC kernel_noc(const KernelDescriptor& kernel, tt::ARCH arch) {
             [](const DataMovementConfigDescriptor& config) { return config.noc; },
             [](const ComputeConfigDescriptor&) -> NOC {
                 TT_THROW("Multicast attachment requires a data-movement kernel");
+            },
+            [](const EthernetConfigDescriptor&) -> NOC {
+                TT_THROW("Multicast attachment requires a worker data-movement kernel");
             }},
         kernel.config);
 }
