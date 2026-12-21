@@ -30,7 +30,7 @@
       timeout: 150
     bh_p150b_civ2:
       timeout: 150
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: conv
@@ -166,7 +166,7 @@
       timeout: 90
     bh_p150b_civ2:
       timeout: 90
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: pool
@@ -528,7 +528,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: conv
@@ -538,7 +538,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: pool
