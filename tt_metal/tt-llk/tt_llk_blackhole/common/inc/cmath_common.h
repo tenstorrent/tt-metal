@@ -304,12 +304,37 @@ inline void math_dest_wait()
     TTI_SEMWAIT(p_stall::STALL_MATH | p_stall::STALL_SFPU | p_stall::STALL_SYNC, semaphore::t6_sem(semaphore::MATH_PACK), p_stall::STALL_ON_MAX);
 }
 
+// two stall section flip: advance the offset id, wait until math and SFPU1 drained, then write the new DEST base (skipped with next_op_sets_base,
+// whose successor writes the offset itself). The caller posts the semaphore before it. Kernels bound by the kernel config buffer keep its code size
+template <bool next_op_sets_base = false>
 inline void dest_section_flip()
 {
     update_dest_offset_id();
-    std::uint32_t base_addr = get_dest_buffer_base();
-    TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::SFPU1);
-    TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, base_addr);
+    if constexpr (next_op_sets_base)
+    {
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::SFPU1);
+    }
+    else
+    {
+        std::uint32_t base_addr = get_dest_buffer_base();
+        TTI_STALLWAIT(p_stall::STALL_CFG, p_stall::MATH | p_stall::SFPU1);
+        TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, base_addr);
+    }
+}
+
+// Single stall section end: advance the offset id, one stall until math and SFPU1 drained (it holds the config write and the post), write the
+// new DEST base (skipped with next_op_sets_base: the successor writes DEST_TARGET_REG_CFG_MATH_Offset itself, set_dst_write_addr: base plus tile
+// index), then post. The base write follows the drain, as in the two stall flip, so no section in flight sees the new base.
+template <bool next_op_sets_base = false>
+inline void dest_section_post_flip()
+{
+    update_dest_offset_id();
+    TTI_STALLWAIT(p_stall::STALL_SYNC | p_stall::STALL_CFG, p_stall::MATH | p_stall::SFPU1);
+    if constexpr (!next_op_sets_base)
+    {
+        TT_SETC16(DEST_TARGET_REG_CFG_MATH_Offset_ADDR32, get_dest_buffer_base());
+    }
+    TTI_SEMPOST(semaphore::t6_sem(semaphore::MATH_PACK));
 }
 
 template <DstStart Dst>
