@@ -55,16 +55,21 @@ def build_pipeline_config(
 ) -> dict:
     """This chip type's preset for the shape (`bh` on Blackhole, else `wh`) with `overrides` on top.
 
-    Raises MissingPresetError if the table has no row for the shape, and TypeError for a key `consumer` does not take:
-    every key must be a keyword name of the function the config is passed to.
+    Raises MissingPresetError if the table has no row for the shape, TypeError for an override of a key no row of
+    the table sets (the pipeline's other settings are `create_pipeline` arguments), and TypeError for a preset key
+    `consumer` does not take: every key must be a keyword name of the function the config is passed to.
     """
     shape = tuple(mesh_shape)
     blackhole = ttnn.device.is_blackhole()
     presets = bh if blackhole else wh
+    chip = "Blackhole" if blackhole else "Wormhole"
     if shape not in presets:
         known = ", ".join(map(str, sorted(presets)))
-        chip = "Blackhole" if blackhole else "Wormhole"
         raise MissingPresetError(f"no {pipeline.__name__} preset for mesh shape {shape} on {chip}; known: {known}")
+    unset = overrides.keys() - {key for row in presets.values() for key in row}
+    if unset:
+        key = min(unset)
+        raise TypeError(f"{pipeline.__name__}.get_pipeline_config: {key} is not a key of the {chip} preset table")
     config = {**presets[shape], **overrides}
     params = inspect.signature(consumer).parameters.values()
     named = {p.name for p in params if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
