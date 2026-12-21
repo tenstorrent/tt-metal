@@ -192,14 +192,13 @@ def _create_accumulation_golden_function(torch_function_name):
         import torch
 
         torch_function = getattr(torch, torch_function_name)
+        torch_dtype = ttnn.ttnn_dtype_to_torch_dtype(dtype) if dtype is not None else input_tensor.dtype
         if reverse_order:
             # Reverse accumulation: flip along dim, accumulate, then flip back.
-            output = torch_function(torch.flip(input_tensor, dims=[dim]), dim=dim)
+            output = torch_function(torch.flip(input_tensor, dims=[dim]), dim=dim, dtype=torch_dtype)
             output = torch.flip(output, dims=[dim])
         else:
-            output = torch_function(input_tensor, dim=dim)
-        if dtype is not None:
-            output = output.to(ttnn.ttnn_dtype_to_torch_dtype(dtype))
+            output = torch_function(input_tensor, dim=dim, dtype=torch_dtype)
         return output
 
     return golden_function
