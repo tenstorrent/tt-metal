@@ -50,20 +50,24 @@ def _device_values(tensor) -> list[np.ndarray]:
     return list(tensor.to_numpy(ttnn.DataType.FLOAT32, composer=composer).astype(np.float64))
 
 
+def _param(value: np.ndarray, grad: np.ndarray, mapper=None):
+    """A parameter with a gradient, each process writing its own `value` and `grad` to its devices."""
+
+    def to_device(array):
+        return ttml.autograd.Tensor.from_numpy(array, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper).get_value()
+
+    param = ttml.autograd.create_tensor(to_device(value), True)
+    param.set_grad(to_device(grad))
+    return param
+
+
 def _params(shapes, mapper=None) -> ttml.NamedParameters:
     """Parameters with gradients, the same on every process (a fixed seed); replicated unless `mapper` shards them."""
     params = ttml.NamedParameters()
     rng = np.random.default_rng(7)
     for i, shape in enumerate(shapes):
-        value = ttml.autograd.Tensor.from_numpy(
-            rng.standard_normal(shape, dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper
-        ).get_value()
-        grad = ttml.autograd.Tensor.from_numpy(
-            rng.standard_normal(shape, dtype=np.float32), ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper
-        ).get_value()
-        param = ttml.autograd.create_tensor(value, True)
-        param.set_grad(grad)
-        params[f"p{i}"] = param
+        value = rng.standard_normal(shape, dtype=np.float32)
+        params[f"p{i}"] = _param(value, rng.standard_normal(shape, dtype=np.float32), mapper)
     return params
 
 
@@ -86,6 +90,25 @@ def test_replicated_gradients_clip_by_the_whole_model_norm(mesh, error_if_nonfin
             np.testing.assert_allclose(
                 after, original * coef, rtol=1e-2, atol=1e-6, err_msg=f"{name} on device {device}"
             )
+
+
+def test_nonfinite_norm_on_another_host_raises_on_every_process(mesh, expect_error):
+    """Only the last process's copy of a replicated gradient holds an inf. Every process raises, as error_if_nonfinite
+    reads the norms of all hosts, and leaves the gradients unscaled; one that read its own devices alone would go on."""
+    grad = np.ones((1, 1, 32, 64), dtype=np.float32)
+    if int(ttnn.distributed_context_get_rank()) == int(ttnn.distributed_context_get_size()) - 1:
+        grad[0, 0, 0, 0] = np.inf
+    params = ttml.NamedParameters()
+    params["diverged"] = _param(np.zeros_like(grad), grad)
+    before = _device_values(params["diverged"].get_grad())
+    finite = [bool(np.isfinite(values).all()) for values in before]
+    assert any(finite) and not all(finite), "the inf should be on the last process's devices only"
+
+    with expect_error(RuntimeError, "is non-finite on device"):
+        ttml.core.clip_grad_norm(params, 1.0, 2.0, True)
+
+    for device, (after, original) in enumerate(zip(_device_values(params["diverged"].get_grad()), before)):
+        np.testing.assert_array_equal(after, original, err_msg=f"grad on device {device}")
 
 
 def test_sharded_gradient_is_refused(mesh, expect_error):
