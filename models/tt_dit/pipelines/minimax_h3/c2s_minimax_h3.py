@@ -365,7 +365,11 @@ class C2SReferenceBlocks:
 
     @property
     def kinds(self) -> tuple[str, ...]:
-        return tuple(reference.kind + ("+audio" if reference.has_audio else "") for reference in self.prepared)
+        """`image`, `video`, `video+audio` (a video with its soundtrack) or `audio`, in packed order."""
+        return tuple(
+            reference.kind + ("+audio" if reference.kind == "video" and reference.has_audio else "")
+            for reference in self.prepared
+        )
 
     @property
     def num_audio_rows(self) -> int:
