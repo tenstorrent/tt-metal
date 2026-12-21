@@ -260,7 +260,8 @@ inline void _llk_math_transpose_dest_init_()
  * @brief Performs a 32x32 in place transpose operation on a tile in the destination register at tile_idx.
  *
  * @param tile_idx: Tile index into the destination register
- * @note Call @ref _llk_math_transpose_dest_init_ with matching template args before this function.
+ * @note Call @ref _llk_math_transpose_dest_init_, or @ref _llk_math_transpose_dest_init_cfg_ and then
+ *       @ref _llk_math_transpose_dest_load_mop_, with matching template args before this function.
  * @note On the unpack thread, @ref _llk_unpack_set_srcB_dummy_valid_ (T0) must set a dummy SrcB dvalid, since the MOVD2B reads here stall on SrcB validity.
  */
 inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
@@ -299,11 +300,17 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     _reset_counters_<p_setrwc::SET_ABD_F>();
 }
 
-// Set by _llk_math_transpose_dest_init_cfg_ until _llk_math_transpose_dest_load_mop_ runs.
-inline bool transpose_dest_mop_pending = false;
+// Set by _llk_math_transpose_dest_init_cfg_ until _llk_math_transpose_dest_load_mop_ runs. Per Neo (thread_local in the metal
+// build, so each of the four Neos has its own copy), like eltwise_binary_issue_phase0.
+#ifdef ENV_LLK_INFRA
+static bool transpose_dest_mop_pending = false;
+#else
+inline thread_local bool transpose_dest_mop_pending = false;
+#endif
 
 /**
- * @brief First half of @ref _llk_math_transpose_dest_init_: leaves the addr mods, MOP and replay load pending.
+ * @brief First half of @ref _llk_math_transpose_dest_init_: selects the 4-row issue-from-RISC mode and marks the addr mods,
+ * MOP and replay load pending.
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
@@ -317,6 +324,16 @@ inline void _llk_math_transpose_dest_init_cfg_()
         transpose_dest_issue_from_risc = transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     }
     transpose_dest_mop_pending = true;
+}
+
+// Out of line so that each transpose_tile or transpose_block call site carries only the pending test.
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
+NOINLINE void _llk_math_transpose_dest_load_pending_mop_()
+{
+    _llk_math_transpose_dest_addrmod_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
+    _llk_math_transpose_dest_mop_config_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
+    _reset_counters_<p_setrwc::SET_ABD_F>();
+    transpose_dest_mop_pending = false;
 }
 
 /**
@@ -333,9 +350,6 @@ inline void _llk_math_transpose_dest_load_mop_()
 {
     if (transpose_dest_mop_pending)
     {
-        _llk_math_transpose_dest_addrmod_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-        _llk_math_transpose_dest_mop_config_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-        _reset_counters_<p_setrwc::SET_ABD_F>();
-        transpose_dest_mop_pending = false;
+        _llk_math_transpose_dest_load_pending_mop_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     }
 }
