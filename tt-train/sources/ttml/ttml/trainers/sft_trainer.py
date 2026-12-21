@@ -450,15 +450,9 @@ class SFTTrainer:
         """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the mean batch loss.
 
         Returns ``float("nan")`` when *eval_dataloader* yields no batches. ``report(loss)``, when given, runs before
-        ``on_eval_end``; the loop shows the loss on its progress bar. On exception, the autograd graph is reset, a
-        stateful ``eval_dataloader`` is restored to its pre-eval position, and the model returns to train mode.
+        ``on_eval_end``; the loop shows the loss on its progress bar. The autograd graph is reset and the model is
+        back in train mode afterwards, also when the pass raises.
         """
-        stateful_eval = (
-            self.eval_dataloader
-            if hasattr(self.eval_dataloader, "get_state_dict") and hasattr(self.eval_dataloader, "set_state_dict")
-            else None
-        )
-        saved_eval_state = stateful_eval.get_state_dict() if stateful_eval is not None else None
         self.model.eval()
         losses = []
         try:
@@ -467,10 +461,6 @@ class SFTTrainer:
                     loss = self._compute_loss(batch)
                     losses.append(float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean()))
                     ttml.autograd.AutoContext.get_instance().reset_graph()
-        except BaseException:
-            if stateful_eval is not None and saved_eval_state is not None:
-                stateful_eval.set_state_dict(saved_eval_state)
-            raise
         finally:
             ttml.autograd.AutoContext.get_instance().reset_graph()
             self.model.train()
