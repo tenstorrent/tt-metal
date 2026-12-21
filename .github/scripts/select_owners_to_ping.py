@@ -674,18 +674,20 @@ class Selector:
                     for fname in (f for f in files.split(",") if f):
                         self.stale.setdefault(fname, set()).add(login)
 
-            if files_has_approval.get(key):
-                log(f"Pattern {pattern} already approved (combined), skipping")
-                continue
-
             usernames = [pair.split("|", 1)[0] for pair in owners.split(",") if pair != ""]
             file_list = [f for f in files.split(",") if f]
+            label = ", ".join(f"`{u}`" for u in dict.fromkeys(usernames) if u) or "none"
+            if files_has_approval.get(key):
+                log(f"Pattern {pattern} already approved (combined), skipping")
+                # An approval of an overlapping rule may cover only some of these files; record_orphans keeps the rest.
+                orphan_candidates.append((label, file_list))
+                continue
+
             picked = self.pick_two(self.unapproved_filtered(usernames))
             selected_owners.extend(picked)
             if picked:
                 covered_files.update(file_list)
             else:
-                label = ", ".join(f"`{u}`" for u in dict.fromkeys(usernames) if u) or "none"
                 orphan_candidates.append((label, file_list))
 
         # Sort + dedupe individual owners (parity with sort | uniq).
