@@ -438,7 +438,7 @@ TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsUnsupportedZigZagCalls) {
         ThrowsMessage<std::runtime_error>(HasSubstr("requires a causal mask")));
 }
 
-TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalCausalLengthsAndShortScaler) {
+TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalLengthsAndShortScaler) {
     const auto ring = ring_setup();
     const auto data = make_data(4243U);
     auto fw = upload_fw(data);
@@ -464,37 +464,42 @@ TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalCausalLengthsAndShortScaler) {
         },
         ThrowsMessage<std::runtime_error>(HasSubstr("U scaler shape")));
 
-    // The causal diagonal and the zig-zag split both require equal full Q and K/V lengths.
-    const ttnn::Shape short_shape{kB, kG, kC / 2, kD};
-    fw.key = ttml::core::zeros(short_shape, device);
-    fw.value = ttml::core::zeros(short_shape, device);
-    bw.key = fw.key;
-    bw.value = fw.value;
-    bw.grad_key = ttml::core::zeros(short_shape, device);
-    bw.grad_value = ttml::core::zeros(short_shape, device);
     const auto full_scaler = scaler(kC);
-    const auto mismatch = ThrowsMessage<std::runtime_error>(HasSubstr("sequence lengths must match"));
+    const auto mismatch = ThrowsMessage<std::runtime_error>(HasSubstr("must agree on batch, sequence length"));
     constexpr auto direction = RingShiftDirection::Backward;
-    const auto expect_mismatch = [&](uint32_t step, RingLoadBalancing mode) {
+    const auto expect_mismatch = [&](uint32_t step, AttentionMaskType mask, RingLoadBalancing mode) {
         SCOPED_TRACE(step);
         EXPECT_THAT(
-            [&] { ttml::metal::ring_sdpa_fw(fw, ring.ring_size, ring.ring_axis, step, causal, direction, mode); },
+            [&] { ttml::metal::ring_sdpa_fw(fw, ring.ring_size, ring.ring_axis, step, mask, direction, mode); },
             mismatch);
         EXPECT_THAT(
             [&] {
                 ttnn::prim::ttml_ring_sdpa_bw_q(
-                    query_chunk(bw), ring.ring_size, ring.ring_axis, step, causal, direction, mode);
+                    query_chunk(bw), ring.ring_size, ring.ring_axis, step, mask, direction, mode);
             },
             mismatch);
         EXPECT_THAT(
             [&] {
                 ttnn::prim::ttml_ring_sdpa_bw_kv(
-                    kv_chunk(bw), full_scaler, ring.ring_size, ring.ring_axis, step, causal, direction, mode);
+                    kv_chunk(bw), full_scaler, ring.ring_size, ring.ring_axis, step, mask, direction, mode);
             },
             mismatch);
     };
-    expect_mismatch(0U, RingLoadBalancing::None);
-    expect_mismatch(1U, RingLoadBalancing::ZigZag);
+    // kC - 1 pads to the same number of tiles as Q. An unmasked softmax would count the extra key.
+    for (const auto rows : {kC / 2, kC - 1}) {
+        SCOPED_TRACE(rows);
+        const ttnn::Shape short_shape{kB, kG, static_cast<uint32_t>(rows), kD};
+        fw.key = ttml::core::zeros(short_shape, device);
+        fw.value = ttml::core::zeros(short_shape, device);
+        bw.key = fw.key;
+        bw.value = fw.value;
+        bw.grad_key = ttml::core::zeros(short_shape, device);
+        bw.grad_value = ttml::core::zeros(short_shape, device);
+        expect_mismatch(0U, AttentionMaskType::None, RingLoadBalancing::None);
+        expect_mismatch(0U, causal, RingLoadBalancing::None);
+        expect_mismatch(1U, causal, RingLoadBalancing::None);
+        expect_mismatch(1U, causal, RingLoadBalancing::ZigZag);
+    }
 }
 
 TEST_F(SystemMeshRingSDPAChunkTest, CallerBuffersKeepTheirTopologyOnCacheMissAndHit) {

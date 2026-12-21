@@ -194,12 +194,6 @@ inline void validate_ring_load_balancing(const RingAttrs& attrs, const ttnn::Ten
     TT_THROW("Unknown load balancing {}", static_cast<int>(attrs.load_balancing));
 }
 
-// Matches get_ring_step_work: causal masking only runs on step 0 with RingLoadBalancing::None.
-template <typename RingAttrs>
-inline bool no_device_runs_causal(const RingAttrs& attrs) {
-    return attrs.mask_type == AttentionMaskType::None || attrs.step != 0U;
-}
-
 // Per-tensor device contract of the reused SDPA kernels: on device, allocated,
 // co-located with the query, rank 4, TILE layout, expected dtype, interleaved.
 inline void validate_sdpa_tensor(
@@ -218,9 +212,8 @@ inline void validate_sdpa_tensor(
 
 // Q/K/V contract shared by the ring forward and backward operations: the per-tensor
 // device contract plus the shape consistency the reused SDPA kernels assume.
-// The causal kernel paths index K/V by the query length, so only unmasked calls may have unequal lengths.
-inline void validate_ring_qkv(
-    const ttnn::Tensor& query, const ttnn::Tensor& key, const ttnn::Tensor& value, bool allow_unequal_seq_len) {
+// Zig-zag varies the active ranges, not the full lengths of the caller's tensors.
+inline void validate_ring_qkv(const ttnn::Tensor& query, const ttnn::Tensor& key, const ttnn::Tensor& value) {
     validate_sdpa_tensor(query, "Query", query);
     validate_sdpa_tensor(key, "Key", query);
     validate_sdpa_tensor(value, "Value", query);
@@ -237,17 +230,11 @@ inline void validate_ring_qkv(
         kH);
     TT_FATAL(kH == vH, "Key and Value must have the same number of heads. Got key_heads={}, value_heads={}", kH, vH);
     TT_FATAL(
-        qB == kB && qB == vB && kS == vS && qE == kE,
-        "Query/Key/Value must agree on batch and Q/K inner dim, Key/Value on sequence length. Got Query={}, Key={}, "
-        "Value={}",
+        qB == kB && qB == vB && qS == kS && qS == vS && qE == kE,
+        "Query/Key/Value must agree on batch, sequence length, and Q/K inner dim. Got Query={}, Key={}, Value={}",
         query.logical_shape(),
         key.logical_shape(),
         value.logical_shape());
-    TT_FATAL(
-        allow_unequal_seq_len || qS == kS,
-        "Query and Key sequence lengths must match when a device may run a causal mask. Got Query={}, Key={}",
-        query.logical_shape(),
-        key.logical_shape());
 }
 
 // Contract for tensors shaped like the attention output — grad_output, attn_output,

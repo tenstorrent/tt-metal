@@ -20,8 +20,7 @@ void RingSDPABwKVDeviceOperation::validate_on_program_cache_miss(
     const auto& chunk = tensor_args.chunk;
     validate_ring_attributes(attrs, chunk.query);
     validate_ring_load_balancing(attrs, chunk.query);
-    const bool allow_unequal_seq_len = no_device_runs_causal(attrs) && attrs.load_balancing == RingLoadBalancing::None;
-    validate_ring_qkv(chunk.query, chunk.key, chunk.value, allow_unequal_seq_len);
+    validate_ring_qkv(chunk.query, chunk.key, chunk.value);
     validate_output_like_tensor(chunk.grad_output, "Grad output", chunk.query, chunk.value);
     validate_intermediates_tensor(chunk.intermediates, chunk.query);
     validate_grad_like_tensor(chunk.grad_key, "Grad key", chunk.key, chunk.query);
