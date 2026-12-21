@@ -8,7 +8,6 @@ import ttnn
 from ...pipelines.flux1.pipeline_flux1 import Flux1Pipeline
 from ...pipelines.mochi.pipeline_mochi import MochiPipeline
 from ...pipelines.motif.pipeline_motif import MotifPipeline
-from ...pipelines.pipeline_api import MissingPresetError
 from ...pipelines.stable_diffusion_35_large.pipeline_stable_diffusion_35_large import StableDiffusion3Pipeline
 from ...pipelines.wan.pipeline_wan import WanPipeline
 
@@ -187,9 +186,10 @@ def device_params(request, model_id):
         return {**setup["device_params"], **overrides}
     mesh_shape = request.node.callspec.params["mesh_device"]
     try:
-        return setup["pipeline"].get_device_params(mesh_shape, **overrides)
-    except MissingPresetError as error:
+        pipeline_config = setup["pipeline"].get_pipeline_config(mesh_shape)
+    except ValueError as error:
         pytest.skip(str(error))
+    return {**setup["pipeline"].get_device_params(mesh_shape, pipeline_config), **overrides}
 
 
 @pytest.fixture

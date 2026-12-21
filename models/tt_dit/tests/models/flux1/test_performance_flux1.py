@@ -29,18 +29,13 @@ PERF_TEST_IMAGE_PARAMS = [
     (1024, 1024, 3.5, 28),
 ]
 
-# Main's device-params segment comes before the mesh in these ids: "device_params0-<mesh>".
 PERF_TEST_MESH_PARAMS = [
-    preset_row(Flux1Pipeline, (1, 2), device=REQ_EXACT, id_prefix="device_params0-"),
-    preset_row(Flux1Pipeline, (2, 2), device=REQ_EXACT, id_prefix="device_params0-"),
-    # One link on both chip types (the Wormhole preset; the Blackhole preset has two).
-    preset_row(Flux1Pipeline, (2, 4), device=REQ_EXACT, config={"num_links": 1}, id_prefix="device_params0-wh_"),
-    # Two links on both chip types (the Blackhole preset; the Wormhole preset has one).
-    preset_row(Flux1Pipeline, (2, 4), device=REQ_EXACT, config={"num_links": 2}, id_prefix="device_params0-bh_"),
-    # Four links on both chip types (the Wormhole preset; the Blackhole preset has two).
-    preset_row(Flux1Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 4}, id_prefix="device_params0-wh_"),
-    # Two links on both chip types (the Blackhole preset; the Wormhole preset has four).
-    preset_row(Flux1Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 2}, id_prefix="device_params0-bh_"),
+    preset_row(Flux1Pipeline, (1, 2), id="device_params0-1x2sp0tp1", device=REQ_EXACT),
+    preset_row(Flux1Pipeline, (2, 2), id="device_params0-2x2sp0tp1", device=REQ_EXACT),
+    preset_row(Flux1Pipeline, (2, 4), id="device_params0-wh_2x4sp0tp1", device=REQ_EXACT, config={"num_links": 1}),
+    preset_row(Flux1Pipeline, (2, 4), id="device_params0-bh_2x4sp0tp1", device=REQ_EXACT, config={"num_links": 2}),
+    preset_row(Flux1Pipeline, (4, 8), id="device_params0-wh_4x8sp0tp1", device=REQ_EXACT, config={"num_links": 4}),
+    preset_row(Flux1Pipeline, (4, 8), id="device_params0-bh_4x8sp0tp1", device=REQ_EXACT, config={"num_links": 2}),
 ]
 
 PERF_TEST_MODEL_VARIANTS = [
