@@ -58,11 +58,11 @@ _EXP, _ZERO, _BYTE = _tables()
 
 
 def _run(threads, kernel, *args):
-    """A numba parallel kernel with torch's intra-op thread count kept (FIX.10, DS41-133): numba's omp threading layer
-    sets the OpenMP max-threads ICV to NUMBA_NUM_THREADS (every logical CPU: 64 on the Galaxy host) at its first
-    launch, and torch reads its pool size from the same ICV (32 -> 64). Every torch op after it then ran 5-20x slower
-    on the host (the fused head's per-layer weight layout ~112 s a layer instead of ~6 s; tt/perf_engram_host.py
-    test_numba_keeps_torch_threads)."""
+    """Restore PyTorch's thread count after packing.
+
+    Numba's first parallel launch can reset the shared OpenMP thread limit,
+    slowing down later PyTorch weight preparation.
+    """
     import numba
 
     n = torch.get_num_threads()
@@ -79,7 +79,7 @@ def _numba_kernel():
     import numba
     import numpy as np
 
-    @numba.njit(parallel=True, cache=True, nogil=True)  # (nogil: the background build, FIX.10)
+    @numba.njit(parallel=True, cache=True, nogil=True)
     def pack(w, s, exps, mags, exp_t, zero_t, byte_t):
         n, d = w.shape
         per_scale = d // s.shape[1]

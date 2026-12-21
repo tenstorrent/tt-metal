@@ -23,7 +23,7 @@ def _check(device, block, rows, x, pre, kv, expected):
 
     def compare(name, ref, actual):
         # Bound each stream independently, including the shared value in the projection.
-        # Blackhole 1d8e46517a2, one 32-token synthetic and one 160-token layer-1 run
+        # Blackhole, one 32-token synthetic and one 160-token layer-1 run
         # (s56320_c5120 chunk_10). Worst PCC 1.000000 rounded, NRMSE 3.771e-4,
         # relative Linf 5.661e-3. A fixed gate of 0.5 gives native update NRMSE 10.49.
         assert_accurate(

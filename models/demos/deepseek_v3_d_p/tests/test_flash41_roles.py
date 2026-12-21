@@ -28,8 +28,7 @@ def text_config():
 
 
 def _check_flash(roles: tuple[PrefillRole, ...]) -> None:
-    # Frozen 554541d6bae, ds41_ref.Config and serving_contract.md KV cache table,
-    # restricted to tt/model.py's prefill load (the last layer is a KV head).
+    # Flash prefill serves 20 complete blocks and a final KV-only head.
     assert [r.layer_id for r in roles] == list(range(21))
     assert [r.layer_id for r in roles if r.engram] == [1, 14]
     assert [r.layer_id for r in roles if r.writes_compressed_kv] == [2, 8, 14, 20]
