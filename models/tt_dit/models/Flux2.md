@@ -45,8 +45,8 @@ The initial noise is drawn as diffusers draws it, so the same seed gives the sam
 ## Parallelism
 
 `Flux2Pipeline.create_pipeline` takes the parallel layout as `pipeline_config=`, by default
-`Flux2Pipeline.get_pipeline_config(mesh_shape)`: the shared base for the mesh shape with FLUX.2's differences on top,
-on the chip type's own table (a shape it has no entry for raises). A different layout is
+`Flux2Pipeline.get_pipeline_config(mesh_shape)`: the mesh shape's entry in the chip type's table (a shape it has no
+entry for raises). A different layout is
 `pipeline_config=Flux2Pipeline.get_pipeline_config(mesh_shape, sp=..., ...)`, and
 `Flux2Pipeline.get_device_params(mesh_shape, pipeline_config)` opens the mesh with the fabric its topology needs:
 
