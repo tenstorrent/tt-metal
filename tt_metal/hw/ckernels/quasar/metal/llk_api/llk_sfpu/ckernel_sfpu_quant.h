@@ -292,6 +292,12 @@ inline void quant_family_init(
         OP != QuantVariant::Dequant || OUTPUT_FORMAT == DataFormat::Int32,
         "quant_family_init: Dequant has an fp32 output; leave OUTPUT_FORMAT at Int32");
     static_assert(!(OP == QuantVariant::Quant && INT8_INPUT), "quant_family_init: Quant has an fp32 input");
+    // The parked-scale path is Int32 in and out. Nothing calls or tests the 8-bit, int8-input or
+    // sign-magnitude combinations, and Quasar changes are gated on testing, so reject them here
+    // rather than ship them untested. Both sides carry the check so the init and the body agree.
+    static_assert(
+        !SCALAR_SCALE || (OUTPUT_FORMAT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT && !INT8_INPUT),
+        "quant_family_init: SCALAR_SCALE is Int32 in and out only");
 
     constexpr bool cast_in = quant_casts_input<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
     constexpr bool cast_out = quant_casts_output<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT>();
@@ -387,6 +393,13 @@ template <
     bool SCALAR_SCALE = false>
 inline void quant_family(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
+    // The parked-scale path is Int32 in and out. Nothing calls or tests the 8-bit, int8-input or
+    // sign-magnitude combinations, and Quasar changes are gated on testing, so reject them here
+    // rather than ship them untested. Both sides carry the check so the init and the body agree.
+    static_assert(
+        !SCALAR_SCALE || (OUTPUT_FORMAT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT && !INT8_INPUT),
+        "quant_family: SCALAR_SCALE is Int32 in and out only");
+
     constexpr std::uint32_t slot = quant_replay_slot<OP>();
     constexpr std::uint32_t len = quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
     [[maybe_unused]] constexpr std::uint32_t body_key =
@@ -479,10 +492,6 @@ template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32>
 inline void quant_scalar_init(const std::uint32_t zero_point, const std::uint32_t scale) {
-    static_assert(
-        OUTPUT_FORMAT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT,
-        "quant_scalar_init covers Int32 output only: the 8-bit and sign-magnitude parked-scale "
-        "combinations have no caller and no test");
     quant_family_init<
         QuantVariant::Quant,
         SIGN_MAGNITUDE_FORMAT,
@@ -538,10 +547,6 @@ template <
     bool INT8_INPUT = false>
 inline void requant_scalar_init(
     const std::uint32_t zero_point, const std::uint32_t scale, const std::uint32_t out_zero_point) {
-    static_assert(
-        OUTPUT_FORMAT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT && !INT8_INPUT,
-        "requant_scalar_init covers Int32 in and out only: the 8-bit and sign-magnitude parked-scale "
-        "combinations have no caller and no test");
     quant_family_init<QuantVariant::Requant, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT, true /*SCALAR_SCALE*/>(
         zero_point, out_zero_point, scale);
 }
@@ -577,10 +582,6 @@ inline void dequant_init(const std::uint32_t zero_point) {
  */
 template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void dequant_scalar_init(const std::uint32_t zero_point, const std::uint32_t scale) {
-    static_assert(
-        !SIGN_MAGNITUDE_FORMAT && !INT8_INPUT,
-        "dequant_scalar_init covers Int32 input only: the int8-input and sign-magnitude parked-scale "
-        "combinations have no caller and no test");
     quant_family_init<
         QuantVariant::Dequant,
         SIGN_MAGNITUDE_FORMAT,
