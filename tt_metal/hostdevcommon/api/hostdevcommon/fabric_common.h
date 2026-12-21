@@ -694,12 +694,88 @@ struct Fabric2DRoutingConfig {
 // allocation, and no Z-neighbor lookup, since a reverse-tree edge carries both endpoints and the
 // parent's command.
 
-// Row bitmaps at the Y <= 64 bound.
-inline constexpr std::uint32_t MCAST_ROW_BITS_WORDS = 2;
+// A set of rows of one axis at the Y <= 64 bound: rows 0-31 in `lo`, rows 32-63 in `hi`. A value of two words, so the
+// encoder passes and returns row sets rather than indexing an array per row.
+struct McastRowSet {
+    std::uint32_t lo = 0;
+    std::uint32_t hi = 0;
 
-inline void mcast_set_row_bit(std::uint32_t* bits, std::uint32_t row) { bits[row >> 5] |= 1u << (row & 31); }
-inline bool mcast_test_row_bit(const std::uint32_t* bits, std::uint32_t row) {
-    return ((bits[row >> 5] >> (row & 31)) & 1u) != 0;
+    constexpr bool test(std::uint32_t row) const { return ((row < 32 ? lo : hi) >> (row & 31)) & 1u; }
+    constexpr void set(std::uint32_t row) {
+        if (row < 32) {
+            lo |= 1u << row;
+        } else {
+            hi |= 1u << (row - 32);
+        }
+    }
+    constexpr void merge(McastRowSet other) {
+        lo |= other.lo;
+        hi |= other.hi;
+    }
+    constexpr void clear(std::uint32_t row) {
+        if (row < 32) {
+            lo &= ~(1u << row);
+        } else {
+            hi &= ~(1u << (row - 32));
+        }
+    }
+    constexpr McastRowSet minus(McastRowSet other) const { return McastRowSet{lo & ~other.lo, hi & ~other.hi}; }
+    // Rows 0 .. n - 1 (n <= 64), in 32-bit words: a 64-bit shift by a variable is a long sequence on RV32.
+    static constexpr McastRowSet below(std::uint32_t n) {
+        return McastRowSet{n >= 32 ? ~0u : (1u << n) - 1u, n <= 32 ? 0u : (n >= 64 ? ~0u : (1u << (n - 32)) - 1u)};
+    }
+    // Rows first, first + 1, ..., first + count - 1, wrapping at axis_len (first < axis_len); every row of the axis
+    // once count >= axis_len.
+    static constexpr McastRowSet modular_range(std::uint32_t axis_len, std::uint32_t first, std::uint32_t count) {
+        if (count >= axis_len) {
+            return below(axis_len);
+        }
+        const std::uint32_t end = first + count;
+        if (end <= axis_len) {
+            return below(end).minus(below(first));
+        }
+        McastRowSet rows = below(end - axis_len);
+        rows.merge(below(axis_len).minus(below(first)));
+        return rows;
+    }
+};
+
+// Calls f(row) for each row of `rows`, in increasing order.
+template <typename F>
+inline void mcast_for_each_row(McastRowSet rows, F&& f) {
+    std::uint32_t bits = rows.lo;
+    for (std::uint32_t row = 0; bits != 0; ++row, bits >>= 1) {
+        if (bits & 1u) {
+            f(row);
+        }
+    }
+    bits = rows.hi;
+    for (std::uint32_t row = 32; bits != 0; ++row, bits >>= 1) {
+        if (bits & 1u) {
+            f(row);
+        }
+    }
+}
+
+// The rows walks of single steps from `root` reach, dec_hops of them toward decreasing rows (north or west) and
+// inc_hops toward increasing rows, wrapping at axis_len. A walk of axis_len steps or more comes back to the root, and
+// every row is reached. Otherwise the root is not, and the two walks cover one arc, root - dec_hops .. root + inc_hops,
+// until they meet and cover every other row.
+inline constexpr McastRowSet mcast_rows_reached(
+    std::uint32_t axis_len, std::uint32_t root, std::uint32_t dec_hops, std::uint32_t inc_hops) {
+    if (dec_hops == 0 && inc_hops == 0) {
+        return McastRowSet{};
+    }
+    if (dec_hops >= axis_len || inc_hops >= axis_len) {
+        return McastRowSet::below(axis_len);
+    }
+    McastRowSet rows = McastRowSet::below(axis_len);
+    if (dec_hops + inc_hops + 1 < axis_len) {
+        const std::uint32_t first = root >= dec_hops ? root - dec_hops : root + axis_len - dec_hops;
+        rows = McastRowSet::modular_range(axis_len, first, dec_hops + inc_hops + 1);
+    }
+    rows.clear(root);
+    return rows;
 }
 
 // Default reader for host buffers and other callers that cannot promise halfword alignment.
@@ -728,25 +804,51 @@ inline bool mcast_axis_has_transit_chord(const std::uint8_t* tree_region, std::u
 // axis/2 it always steps toward increasing coordinates, so pruning that tree ORs the opposite
 // direction onto the root. A single connection can inject only one eth output, and the hop count
 // means "walk this way". A step that lands back on the root (a full cycle) is delivery only.
-inline void mcast_walk_direction(
-    std::uint32_t* targets,
+// Every row the walk reaches is a target (returned), and every row it steps out of gets direction_bit: the root and
+// the next min(num_hops, axis_len - 1) - 1 rows the walk's way (never the row just before the root, whose step lands
+// on the root).
+inline McastRowSet mcast_walk_direction(
     std::uint8_t* out_actions,
     std::uint32_t axis_len,
     std::uint32_t root,
     std::uint32_t num_hops,
     bool decreasing,
     std::uint8_t direction_bit) {
-    for (std::uint32_t k = 1; k <= num_hops; ++k) {
-        const std::uint32_t steps = k % axis_len;
-        const std::uint32_t dest = decreasing ? (root + axis_len - steps) % axis_len : (root + steps) % axis_len;
-        mcast_set_row_bit(targets, dest);
-        if (steps == 0) {
-            continue;
+    const std::uint32_t leaving = num_hops < axis_len - 1 ? num_hops : axis_len - 1;
+    std::uint32_t row = root;
+    for (std::uint32_t j = 0; j < leaving; ++j) {
+        out_actions[row] |= direction_bit;
+        if (decreasing) {
+            row = row == 0 ? axis_len - 1 : row - 1;
+        } else {
+            row = row + 1 == axis_len ? 0 : row + 1;
         }
-        const std::uint32_t pred = decreasing ? (dest + 1) % axis_len : (dest + axis_len - 1) % axis_len;
-        out_actions[pred] |= direction_bit;
     }
+    return decreasing ? mcast_rows_reached(axis_len, root, num_hops, 0)
+                      : mcast_rows_reached(axis_len, root, 0, num_hops);
 }
+
+// A reverse-tree edge's output code as an action byte: Routing2DCodec::widen (Z on either axis) with no lookup.
+inline constexpr std::uint8_t mcast_edge_action(Fabric2DAxis axis, std::uint8_t code) {
+    if (code == Routing2DCodec::CODE_Z) {
+        return Routing2DCodec::ACTION_Z;
+    }
+    // Y: DECREASING -> NORTH, INCREASING -> SOUTH, the code shifted up two bits. X: DECREASING -> WEST, INCREASING ->
+    // EAST, the code's two bits swapped. STOP stays 0.
+    return axis == Fabric2DAxis::Y ? static_cast<std::uint8_t>(code << 2)
+                                   : static_cast<std::uint8_t>(((code << 1) | (code >> 1)) & 0x3u);
+}
+static_assert(
+    [] {
+        for (std::uint8_t code = 0; code < 4; ++code) {
+            if (mcast_edge_action(Fabric2DAxis::Y, code) != Routing2DCodec::widen(Fabric2DAxis::Y, code) ||
+                mcast_edge_action(Fabric2DAxis::X, code) != Routing2DCodec::widen(Fabric2DAxis::X, code)) {
+                return false;
+            }
+        }
+        return true;
+    }(),
+    "mcast_edge_action must widen every code as Routing2DCodec::widen does");
 
 // One axis of the reverse pass. Edges are stored descendants before ancestors, so selecting a needed
 // child marks its parent in time for the parent's edge later in this same pass. `needed` therefore
@@ -757,19 +859,18 @@ inline void mcast_prune_axis(
     std::uint8_t* out_actions,
     const std::uint8_t* tree_region,
     std::uint32_t axis_len,
-    std::uint32_t* needed,
+    McastRowSet needed,
     Fabric2DAxis axis) {
     const std::uint32_t edge_count = Routing2DCodec::mcast_tree_edge_count(axis_len);
     for (std::uint32_t i = 0; i < edge_count; ++i) {
         const std::uint16_t edge = EdgeReader::get(tree_region, i);
         const std::uint32_t child = static_cast<std::uint32_t>(Routing2DCodec::mcast_edge_child(edge));
-        if (!mcast_test_row_bit(needed, child)) {
+        if (!needed.test(child)) {
             continue;
         }
         const std::uint32_t parent = static_cast<std::uint32_t>(Routing2DCodec::mcast_edge_parent(edge));
-        const std::uint8_t code = Routing2DCodec::mcast_edge_output(edge);
-        out_actions[parent] |= Routing2DCodec::widen(axis, code);
-        mcast_set_row_bit(needed, parent);
+        out_actions[parent] |= mcast_edge_action(axis, Routing2DCodec::mcast_edge_output(edge));
+        needed.set(parent);
     }
 }
 
@@ -821,9 +922,6 @@ inline void encode_2d_mcast_maps(
         route_buffer[i] = 0;
     }
 
-    std::uint32_t y_targets[MCAST_ROW_BITS_WORDS] = {0, 0};
-    std::uint32_t x_targets[MCAST_ROW_BITS_WORDS] = {0, 0};
-
     const std::uint8_t* tree_y = mcast_trees;
     const std::uint8_t* tree_x = mcast_trees + Routing2DCodec::mcast_tree_x_offset(y_size);
     const bool y_one_direction = (n_hops == 0) != (s_hops == 0);
@@ -833,57 +931,40 @@ inline void encode_2d_mcast_maps(
     const bool x_directional =
         x_one_direction && x_size > 1 && !mcast_axis_has_transit_chord<EdgeReader>(tree_x, x_size);
 
+    // Targets: the rows each axis's request reaches. A one-direction request on a chordless axis walks; otherwise the
+    // reverse tree below selects the transit rows.
+    McastRowSet y_targets;
     if (n_hops == 0 && s_hops == 0) {
-        mcast_set_row_bit(y_targets, root_y);
+        y_targets.set(root_y);
     } else if (y_directional) {
-        if (n_hops != 0) {
-            mcast_walk_direction(
-                y_targets, out_y, y_size, root_y, n_hops, /*decreasing=*/true, Routing2DCodec::ACTION_NORTH);
-        } else {
-            mcast_walk_direction(
-                y_targets, out_y, y_size, root_y, s_hops, /*decreasing=*/false, Routing2DCodec::ACTION_SOUTH);
-        }
+        y_targets =
+            n_hops != 0
+                ? mcast_walk_direction(out_y, y_size, root_y, n_hops, /*decreasing=*/true, Routing2DCodec::ACTION_NORTH)
+                : mcast_walk_direction(
+                      out_y, y_size, root_y, s_hops, /*decreasing=*/false, Routing2DCodec::ACTION_SOUTH);
     } else {
-        for (std::uint32_t k = 1; k <= n_hops; ++k) {
-            mcast_set_row_bit(y_targets, (root_y + y_size - (k % y_size)) % y_size);
-        }
-        for (std::uint32_t k = 1; k <= s_hops; ++k) {
-            mcast_set_row_bit(y_targets, (root_y + k) % y_size);
-        }
+        y_targets = mcast_rows_reached(y_size, root_y, n_hops, s_hops);
     }
 
-    // The anchor column is always a target: the spine rows deliver, not merely forward.
-    mcast_set_row_bit(x_targets, root_x);
+    McastRowSet x_targets;
     if (x_directional) {
-        if (w_hops != 0) {
-            mcast_walk_direction(
-                x_targets, out_x, x_size, root_x, w_hops, /*decreasing=*/true, Routing2DCodec::ACTION_WEST);
-        } else {
-            mcast_walk_direction(
-                x_targets, out_x, x_size, root_x, e_hops, /*decreasing=*/false, Routing2DCodec::ACTION_EAST);
-        }
+        x_targets = w_hops != 0 ? mcast_walk_direction(
+                                      out_x, x_size, root_x, w_hops, /*decreasing=*/true, Routing2DCodec::ACTION_WEST)
+                                : mcast_walk_direction(
+                                      out_x, x_size, root_x, e_hops, /*decreasing=*/false, Routing2DCodec::ACTION_EAST);
     } else {
-        for (std::uint32_t k = 1; k <= e_hops; ++k) {
-            mcast_set_row_bit(x_targets, (root_x + k) % x_size);
-        }
-        for (std::uint32_t k = 1; k <= w_hops; ++k) {
-            mcast_set_row_bit(x_targets, (root_x + x_size - (k % x_size)) % x_size);
-        }
+        x_targets = mcast_rows_reached(x_size, root_x, w_hops, e_hops);
     }
+    // The anchor column is always a target: the spine rows deliver, not merely forward.
+    x_targets.set(root_x);
 
     if (!x_directional) {
-        std::uint32_t needed_x[MCAST_ROW_BITS_WORDS] = {x_targets[0], x_targets[1]};
-        mcast_prune_axis<EdgeReader>(out_x, tree_x, x_size, needed_x, Fabric2DAxis::X);
+        mcast_prune_axis<EdgeReader>(out_x, tree_x, x_size, x_targets, Fabric2DAxis::X);
     }
-    for (std::uint32_t x = 0; x < x_size; ++x) {
-        if (mcast_test_row_bit(x_targets, x)) {
-            out_x[x] |= Routing2DCodec::ACTION_LOCAL_DELIVER;
-        }
-    }
+    mcast_for_each_row(x_targets, [&](std::uint32_t x) { out_x[x] |= Routing2DCodec::ACTION_LOCAL_DELIVER; });
 
     if (!y_directional) {
-        std::uint32_t needed_y[MCAST_ROW_BITS_WORDS] = {y_targets[0], y_targets[1]};
-        mcast_prune_axis<EdgeReader>(out_y, tree_y, y_size, needed_y, Fabric2DAxis::Y);
+        mcast_prune_axis<EdgeReader>(out_y, tree_y, y_size, y_targets, Fabric2DAxis::Y);
     }
 
     // Every target row carries the encode root column's X teeth (E/W, plus Z when the chords run along
@@ -893,11 +974,7 @@ inline void encode_2d_mcast_maps(
     const std::uint8_t teeth =
         x_root_action & (Routing2DCodec::ACTION_EAST | Routing2DCodec::ACTION_WEST | Routing2DCodec::ACTION_Z);
     const std::uint8_t deliver = x_root_action & Routing2DCodec::ACTION_LOCAL_DELIVER;
-    for (std::uint32_t y = 0; y < y_size; ++y) {
-        if (mcast_test_row_bit(y_targets, y)) {
-            out_y[y] |= teeth | deliver;
-        }
-    }
+    mcast_for_each_row(y_targets, [&](std::uint32_t y) { out_y[y] |= teeth | deliver; });
 }
 
 // Same-mesh source, where the anchor and the encode root are the same chip.
