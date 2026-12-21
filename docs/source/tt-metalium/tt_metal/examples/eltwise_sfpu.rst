@@ -30,6 +30,8 @@ Like the previous examples, setting up programs running on the accelerator is si
 
 First, allocate the buffers using the mesh buffer API. This uses a two-layer configuration: ``DeviceLocalBufferConfig`` for per-device properties and `ReplicatedBufferConfig` for mesh-wide distribution. Page size is set to the tile size (in bytes), which matches how the compute engine expects data. The destination buffer is not initialized as it will be filled with results later.
 
+The host data is row-major, but each page of the device buffer holds one 32x32 tile, stored as four 16x16 faces. ``tilize_nfaces`` converts the row-major data to this tiled layout before the upload. Here the input is treated as a matrix that is one tile high and ``n_tiles`` tiles wide. ``src0_vec`` stays row-major for the final check. See :ref:`Tiles<Tiles>` for the tile layout.
+
 .. code-block:: cpp
 
     distributed::DeviceLocalBufferConfig dram_config{
@@ -42,15 +44,19 @@ First, allocate the buffers using the mesh buffer API. This uses a two-layer con
     auto src0_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
     auto dst_dram_buffer = distributed::MeshBuffer::create(buffer_config, dram_config, mesh_device.get());
 
-    // Fill a host buffer with random data and upload to the device.
+    // Fill a host buffer with random data, convert it to the tiled layout and upload it to the device.
+    // The input is a row-major matrix that is one tile high and n_tiles tiles wide.
+    constexpr uint32_t n_rows = tt::constants::TILE_HEIGHT;
+    constexpr uint32_t n_cols = n_tiles * tt::constants::TILE_WIDTH;
     std::mt19937 rng(std::random_device{}());
     std::uniform_real_distribution<float> dist(0.f, 1.0f);
     std::vector<bfloat16> src0_vec(n_tiles * elements_per_tile);
     for (bfloat16& v : src0_vec) {
         v = bfloat16(dist(rng));
     }
+    std::vector<bfloat16> src0_tiled = tilize_nfaces(src0_vec, n_rows, n_cols);
 
-    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_vec, /*blocking=*/false);
+    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, src0_tiled, /*blocking=*/false);
 
 Then we allocate the circular buffers. Again page size is set to tile size. There is 2 pages in each circular buffer to allow overlapping of data movement and compute operations. (data movement kernels will send/consume 1 tile at a time in this example).
 
@@ -231,7 +237,7 @@ Program execution and final check
 ---------------------------------
 
 
-Finally we can run the program. The program is enqueued to the mesh command queue and the results are read back from the device. Then compared against the expected results.
+Finally we can run the program. The program is enqueued to the mesh command queue and the results are read back from the device. The results come back in the tiled layout, so ``untilize_nfaces`` converts them back to row-major. Then they are compared against the expected results.
 
 .. code-block:: cpp
 
@@ -243,6 +249,7 @@ Finally we can run the program. The program is enqueued to the mesh command queu
 
     std::vector<bfloat16> result_vec;
     distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
+    result_vec = untilize_nfaces(result_vec, n_rows, n_cols);
 
     for(uint32_t i = 0; i < result_vec.size(); ++i) {
         float expected = bfloat16(std::exp(src0_vec[i].to_float())).to_float();
