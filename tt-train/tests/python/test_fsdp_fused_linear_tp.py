@@ -80,6 +80,16 @@ class TestFusedLinearOnTPxFSDP:
         data = np.random.default_rng(seed).standard_normal((2, 1, 32, FEATURES)).astype(np.float32) * 0.1
         return ttml.autograd.Tensor.from_numpy(data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, replicate)
 
+    def _input_per_fsdp_rank(self, seed: int):
+        """Another activation on every device of the FSDP axis, the same one along the TP axis."""
+        fsdp_size = self.mesh.axis_size("fsdp")
+        data = np.random.default_rng(seed).standard_normal((2 * fsdp_size, 1, 32, FEATURES)).astype(np.float32) * 0.1
+        # Another mean on every rank: the ranks' weight gradients then differ by far more than the tolerance.
+        data += np.linspace(0.25, 0.75, fsdp_size, dtype=np.float32).repeat(2).reshape(-1, 1, 1, 1)
+        return ttml.autograd.Tensor.from_numpy(
+            data, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, self.mesh.axis_mapper("fsdp", tdim=0)
+        )
+
     def _outputs(self, model) -> List[np.ndarray]:
         out = device_slices(model(self._input()).get_value())
         ttml.autograd.AutoContext.get_instance().reset_graph()
@@ -144,7 +154,9 @@ class TestFusedLinearOnTPxFSDP:
             model = build()
             model.train()
             ttml.fsdp.fully_shard(model, fused_linear=fused_linear)
-            ttml.ops.unary.mean(model(self._input(seed=1))).backward(False)
+            # Another batch on every FSDP rank: the unfused path averages the ranks' gradients, and a fused backward
+            # that kept each rank's own slice would only match it with the same batch everywhere.
+            ttml.ops.unary.mean(model(self._input_per_fsdp_rank(seed=1))).backward(False)
             out = {}
             for name, t in model.named_parameters():
                 assert t.is_grad_initialized(), name

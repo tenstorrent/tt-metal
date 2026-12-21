@@ -73,20 +73,27 @@ struct Tensors {
     ttml::autograd::TensorPtr bias;
 };
 
-// The same numbers for both layers: the weight is whole on every device, or one stripe of it along `shard_dim` per
-// device.
-Tensors make_tensors(const Layer& layer, std::optional<int> shard_dim) {
+// A tensor that holds other numbers on every device of the axis: the devices of an FSDP axis see different batches.
+ttnn::Tensor per_device_tensor(const uint32_t rows, const uint32_t features, const uint32_t seed) {
     auto* device = &ttml::autograd::ctx().get_device();
-    const auto x = ttml::test_utils::make_uniform_vector<float>(
-        static_cast<size_t>(layer.rows) * layer.in_features, -1.0F, 1.0F, 42);
+    const auto data = ttml::test_utils::make_uniform_vector<float>(
+        static_cast<size_t>(kRingSize) * rows * features, -1.0F, 1.0F, seed);
+    const auto per_device = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, /* dim */ 0, kClusterAxis);
+    return ttml::core::from_vector(
+        data, ttnn::Shape({kRingSize, 1, rows, features}), device, ttnn::Layout::TILE, per_device.get());
+}
+
+// The same numbers for both layers: the weight is whole on every device, or one stripe of it along `shard_dim` per
+// device. The activation differs from device to device.
+Tensors make_tensors(const Layer& layer, std::optional<int> shard_dim, const uint32_t seed = 42) {
+    auto* device = &ttml::autograd::ctx().get_device();
     const auto w = ttml::test_utils::make_uniform_vector<float>(
-        static_cast<size_t>(layer.out_features) * layer.in_features, -1.0F, 1.0F, 43);
-    const auto b = ttml::test_utils::make_uniform_vector<float>(layer.out_features, -1.0F, 1.0F, 44);
+        static_cast<size_t>(layer.out_features) * layer.in_features, -1.0F, 1.0F, seed + 1U);
+    const auto b = ttml::test_utils::make_uniform_vector<float>(layer.out_features, -1.0F, 1.0F, seed + 2U);
 
     Tensors t;
-    t.x = ttml::autograd::create_tensor(
-        ttml::core::from_vector(x, ttnn::Shape({1, 1, layer.rows, layer.in_features}), device),
-        /* requires_grad */ true);
+    t.x =
+        ttml::autograd::create_tensor(per_device_tensor(layer.rows, layer.in_features, seed), /* requires_grad */ true);
     const ttnn::Shape w_shape({1, 1, layer.out_features, layer.in_features});
     if (shard_dim.has_value()) {
         const auto shard = ttnn::distributed::shard_tensor_to_mesh_mapper(*device, shard_dim.value(), kClusterAxis);
@@ -115,18 +122,34 @@ void expect_close_on_every_device(const ttnn::Tensor& out, const ttnn::Tensor& r
     }
 }
 
+// Every device of `out` holds the mean over the devices of `ref`.
+void expect_mean_of_the_devices_on_every_device(const ttnn::Tensor& out, const ttnn::Tensor& ref) {
+    const auto refs = ttnn::distributed::get_device_tensors(ref);
+    xt::xarray<float> mean = ttml::core::to_xtensor(refs.front());
+    for (size_t d = 1; d < refs.size(); ++d) {
+        const xt::xarray<float> r = ttml::core::to_xtensor(refs[d]);
+        // The devices must differ, or a backward without the reduction would pass as well.
+        EXPECT_GT(ttml::test_utils::relative_l2(r, ttml::core::to_xtensor(refs.front())), 0.1);
+        mean += r;
+    }
+    mean /= static_cast<float>(refs.size());
+    const auto outs = ttnn::distributed::get_device_tensors(out);
+    ASSERT_EQ(outs.size(), refs.size());
+    for (size_t d = 0; d < outs.size(); ++d) {
+        SCOPED_TRACE(testing::Message() << "device " << d);
+        const xt::xarray<float> o = ttml::core::to_xtensor(outs[d]);
+        ASSERT_EQ(o.shape(), mean.shape());
+        EXPECT_LT(ttml::test_utils::relative_l2(o, mean), 1e-2);
+    }
+}
+
 void run_layer(const Layer& layer, int shard_dim = kWeightRowsDim) {
     SCOPED_TRACE(
         testing::Message() << "rows=" << layer.rows << " in=" << layer.in_features << " out=" << layer.out_features
                            << " bias=" << layer.has_bias << " shard_dim=" << shard_dim);
-    auto* device = &ttml::autograd::ctx().get_device();
-    const auto out_grad = ttml::test_utils::make_uniform_vector<float>(
-        static_cast<size_t>(layer.rows) * layer.out_features, -1.0F, 1.0F, 45);
-    const ttnn::Shape out_shape({1, 1, layer.rows, layer.out_features});
-
     const Tensors ref = make_tensors(layer, /* shard_dim */ std::nullopt);
     const auto y_ref = ttml::ops::linear_op(ref.x, ref.weight, ref.bias);
-    y_ref->set_grad(ttml::core::from_vector(out_grad, out_shape, device));
+    y_ref->set_grad(per_device_tensor(layer.rows, layer.out_features, 45));
     y_ref->backward();
 
     const Tensors t = make_tensors(layer, shard_dim);
@@ -134,14 +157,14 @@ void run_layer(const Layer& layer, int shard_dim = kWeightRowsDim) {
     ASSERT_EQ(y->get_value().logical_shape(), y_ref->get_value().logical_shape());
     expect_close_on_every_device(y->get_value(), y_ref->get_value());
 
-    // The backward runs on the stripes too. Every device computes the same whole weight grad here, so the mean of
-    // their reduce-scatter is that grad's own stripe.
-    y->set_grad(ttml::core::from_vector(out_grad, out_shape, device));
+    // The backward runs on the stripes too. Every device has another activation and output grad, so the stripes of
+    // the weight grad have to be those of the mean of the devices' whole weight grads.
+    y->set_grad(per_device_tensor(layer.rows, layer.out_features, 45));
     y->backward();
 
     expect_close_on_every_device(t.x->get_grad(), ref.x->get_grad());
     ASSERT_EQ(t.weight->get_grad().logical_shape(), t.weight->get_value().logical_shape());
-    expect_close_on_every_device(
+    expect_mean_of_the_devices_on_every_device(
         ttml::ttnn_fixed::distributed::all_gather(t.weight->get_grad(), shard_dim, kClusterAxis),
         ref.weight->get_grad());
     if (layer.has_bias) {
@@ -173,22 +196,28 @@ TEST_F(Mesh4x1ShardedWeightLinearTest, BackToBackCallsOfOneShape) {
 }
 
 // Forwards only, with no host read between them: the devices run the calls back to back, each with a new gather
-// buffer.
+// buffer. Every call has a weight and an activation of its own, so a call that wrote into memory another one still
+// used would show.
 TEST_F(Mesh4x1ShardedWeightLinearTest, ForwardsWithoutAHostReadBetweenThem) {
     const Layer layer{128, 256, 512, false};
-    const Tensors ref = make_tensors(layer, /* shard_dim */ std::nullopt);
-    const auto y_ref = ttml::ops::linear_op(ref.x, ref.weight, ref.bias);
-    const Tensors rows = make_tensors(layer, kWeightRowsDim);
-    const Tensors columns = make_tensors(layer, kWeightColumnsDim);
-    std::vector<ttml::autograd::TensorPtr> outs;
-    for (uint32_t call = 0; call < 6; ++call) {
-        const bool along_columns = call % 3U != 0U;
-        const Tensors& t = along_columns ? columns : rows;
-        outs.push_back(ttml::ops::sharded_weight_linear_op(
-            t.x, t.weight, t.bias, kClusterAxis, (along_columns ? kWeightColumnsDim : kWeightRowsDim) - kWeightRank));
+    constexpr uint32_t kCalls = 6;
+    const auto shard_dim_of = [](const uint32_t call) { return call % 3U != 0U ? kWeightColumnsDim : kWeightRowsDim; };
+    std::vector<Tensors> whole;
+    std::vector<Tensors> shards;
+    for (uint32_t call = 0; call < kCalls; ++call) {
+        const uint32_t seed = 100U + 10U * call;
+        whole.push_back(make_tensors(layer, /* shard_dim */ std::nullopt, seed));
+        shards.push_back(make_tensors(layer, shard_dim_of(call), seed));
     }
-    for (size_t call = 0; call < outs.size(); ++call) {
+    std::vector<ttml::autograd::TensorPtr> outs;
+    for (uint32_t call = 0; call < kCalls; ++call) {
+        const Tensors& t = shards[call];
+        outs.push_back(
+            ttml::ops::sharded_weight_linear_op(t.x, t.weight, t.bias, kClusterAxis, shard_dim_of(call) - kWeightRank));
+    }
+    for (uint32_t call = 0; call < kCalls; ++call) {
         SCOPED_TRACE(testing::Message() << "call " << call);
+        const auto y_ref = ttml::ops::linear_op(whole[call].x, whole[call].weight, whole[call].bias);
         expect_close_on_every_device(outs[call]->get_value(), y_ref->get_value());
     }
     ttml::autograd::ctx().reset_graph();

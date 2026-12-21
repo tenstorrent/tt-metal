@@ -81,6 +81,17 @@ def _read_replicated_to_numpy(autograd_tensor, mesh, *, dtype=ttnn.DataType.FLOA
     return full_np[tuple(slicer)]
 
 
+def _read_mean_over_devices(autograd_tensor, mesh, *, dtype=ttnn.DataType.FLOAT32):
+    """The mean over the mesh devices of a tensor that differs from device to device, and how far the first device
+    is from that mean (relative L2). The tensor's first ``len(mesh.shape)`` dims have to be 1."""
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    axes = tuple(range(len(mesh.shape)))
+    composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig(list(axes)))
+    per_device = autograd_tensor.to_numpy(dtype, composer=composer)
+    mean = per_device.mean(axis=axes, keepdims=True)
+    return mean, relative_l2(per_device[(slice(0, 1),) * len(axes)], mean)
+
+
 def _read_fsdp_sharded_to_numpy(autograd_tensor, mesh, shard_dim, *, dtype=ttnn.DataType.FLOAT32):
     """Gather an FSDP-sharded tensor across the ``"fsdp"`` axis into numpy.
 
@@ -1017,6 +1028,12 @@ class TestFSDPFusedLinear:
         x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, _replicated_mapper())
         return model(x)
 
+    def _forward_per_rank(self, model, input_np: np.ndarray):
+        """Another slice of ``input_np`` along dim 0 on every device of the FSDP axis."""
+        mapper = self.mesh.axis_mapper("fsdp", tdim=0)
+        x = ttml.autograd.Tensor.from_numpy(input_np, ttnn.Layout.TILE, ttnn.DataType.BFLOAT16, mapper)
+        return model(x)
+
     def test_off_by_default(self):
         block = _build_block_with_known_weights(64, 128, 64)
         ttml.fsdp.fully_shard(block)
@@ -1126,6 +1143,43 @@ class TestFSDPFusedLinear:
             assert actual[name].shape == expected[name].shape, name
             assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
 
+    @pytest.mark.parametrize("hidden", [128, 48], ids=["output_features", "input_and_output_features"])
+    def test_backward_averages_the_gradients_of_the_fsdp_ranks(self, hidden):
+        """Every FSDP rank gets another batch, so each gradient shard has to be the slice of the mean of the ranks'
+        gradients. With the same batch on every rank, a backward that kept each rank's own slice would pass too."""
+        axis_size = self.mesh.axis_size("fsdp")
+        rng = np.random.default_rng(1)
+        input_np = rng.standard_normal((2 * axis_size, 1, 32, 64)).astype(np.float32) * 0.1
+        # Another mean on every rank: the ranks' weight gradients then differ by far more than the tolerance.
+        input_np += np.linspace(0.25, 0.75, axis_size, dtype=np.float32).repeat(2).reshape(-1, 1, 1, 1)
+
+        # The reference is the same block without FSDP: every device computes the whole gradient of its own batch.
+        reference = _build_block_with_known_weights(64, hidden, 64, seed=42)
+        reference.train()
+        ttml.ops.unary.mean(self._forward_per_rank(reference, input_np)).backward(False)
+        expected = {}
+        for name, t in reference.named_parameters():
+            expected[name], first_rank_off_the_mean = _read_mean_over_devices(t.get_grad_tensor(), self.mesh)
+            if name.endswith("weight"):
+                assert first_rank_off_the_mean > 10 * self.TOLERANCE, name
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        model = _build_block_with_known_weights(64, hidden, 64, seed=42)
+        model.train()
+        ttml.fsdp.fully_shard(model, fused_linear=True)
+        assert ttml.fsdp.fused_linear_parameters(model) == ["fc1.weight", "fc2.weight"]
+        ttml.ops.unary.mean(self._forward_per_rank(model, input_np)).backward(False)
+        actual = {
+            name: _read_fsdp_sharded_to_numpy(t.get_grad_tensor(), self.mesh, int(t._fsdp_shard_dim))
+            for name, t in model.named_parameters()
+        }
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+        assert set(actual) == set(expected)
+        for name in expected:
+            assert actual[name].shape == expected[name].shape, name
+            assert relative_l2(actual[name], expected[name]) < self.TOLERANCE, name
+
     def test_backward_leaves_the_fused_weights_sharded(self, monkeypatch):
         """The backward all-gathers the two biases again and neither weight."""
         model = _build_block_with_known_weights(64, 128, 64, seed=42)
@@ -1178,6 +1232,20 @@ class TestFSDPFusedLinear:
         ttml.autograd.AutoContext.get_instance().reset_graph()
         assert model.fc1.weight.peek_tensor().shape()[2] == 128 // axis_size
         assert model.fc2.weight.peek_tensor().shape()[2] == 64 // axis_size
+
+    def test_a_fused_weight_marked_partial_stays_sharded_through_materialization(self):
+        """``mark_partial`` labels the materialized tensor without reading it through ``Parameter.tensor``, which
+        would gather a fused weight."""
+        with ttml.lazy_init():
+            layer = LinearLayer(64, 128, has_bias=False)
+        ttml.parallel.mark_partial(layer, "dp")
+        ttml.fsdp.fully_shard(layer, fused_linear=True)
+        assert ttml.fsdp.fused_linear_parameters(layer) == ["weight"]
+        ttml.materialize_module(layer)
+
+        weight = layer.weight.peek_tensor()
+        assert ttml.parallel.partial_axes(weight) == frozenset({"dp"})
+        assert weight.shape()[2] == 128 // self.mesh.axis_size("fsdp")
 
     def test_a_direct_read_of_a_fused_weight_gets_the_whole_weight(self):
         """A module that reads ``layer.weight.tensor`` itself must not see the shard."""
