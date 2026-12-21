@@ -118,13 +118,15 @@ class LlamaConfig:
                 f"Provided num_attention_heads={self.num_attention_heads}, num_key_value_heads={self.num_key_value_heads}"
             )
         if self.tp_strategy.tensor_parallel:
-            self.check_tensor_parallel(ttml.mesh().axis_size("tp"))
+            self.check_tensor_parallel(1)
 
     def check_tensor_parallel(self, tp_size: int) -> None:
         """Raise ``ValueError`` unless *tp_size* devices on the ``"tp"`` axis can split this model: weight tying
-        needs the vocab-parallel embedding, and *tp_size* must divide ``num_attention_heads``,
-        ``num_key_value_heads`` and ``intermediate_size``. Needs no device: ``__post_init__`` runs it with the open
-        mesh's ``"tp"`` size when tensor parallel is on, and ``ttml.models.check_hf`` before a device opens."""
+        needs the vocab-parallel embedding, *tp_size* must divide ``num_attention_heads``, ``num_key_value_heads``,
+        and ``intermediate_size`` with tile-aligned per-device MLP width, and ``FeatureParallel`` embeddings must
+        keep ``hidden_size // tp_size`` tile-aligned. Needs no device: ``__post_init__`` runs it at ``tp_size=1``
+        when tensor parallel is on, ``Llama.__init__`` checks the open mesh's ``"tp"`` size, and
+        ``ttml.models.check_hf`` checks before a device opens."""
         if isinstance(tp_size, bool) or not isinstance(tp_size, int) or tp_size < 1:
             raise ValueError(f"tp_size must be a positive int, got {tp_size!r}")
         if (
@@ -155,6 +157,22 @@ class LlamaConfig:
                 "Intermediate size must be divisible by TP size. "
                 f"intermediate_size={intermediate_size}, tp_size={tp_size}"
             )
+        if (intermediate_size // tp_size) % ttnn.TILE_SIZE != 0:
+            raise ValueError(
+                f"intermediate_size per device ({intermediate_size // tp_size}) must be a "
+                f"multiple of {ttnn.TILE_SIZE} so the packed gate|up halves stay tile-aligned"
+            )
+        if self.embedding_placement == EmbeddingPlacement.FeatureParallel:
+            if self.hidden_size % tp_size != 0:
+                raise ValueError(
+                    f"hidden_size ({self.hidden_size}) must be divisible by TP size ({tp_size}) "
+                    "for FeatureParallel embedding."
+                )
+            if (self.hidden_size // tp_size) % ttnn.TILE_SIZE != 0:
+                raise ValueError(
+                    f"hidden_size per device ({self.hidden_size // tp_size}) must be a multiple of "
+                    f"{ttnn.TILE_SIZE} for FeatureParallel embedding."
+                )
 
     @classmethod
     def from_hf(cls, hf_config: str | os.PathLike | Mapping, max_position_embeddings: int, **overrides) -> LlamaConfig:
@@ -166,7 +184,7 @@ class LlamaConfig:
         check_hf_config(hf_config, model_type="llama", model_label="Llama", hidden_act="silu")
         # The model has no MLP bias, and the loader cannot load attention biases.
         for bias in ("attention_bias", "mlp_bias"):
-            if hf_config.get(bias, False):
+            if hf_config.get(bias, False) or overrides.get(bias, False):
                 raise ValueError(f"{bias}=true is not supported")
         hidden_size = hf_config["hidden_size"]
         num_heads = hf_config["num_attention_heads"]
@@ -212,6 +230,7 @@ class Llama(AbstractModuleBase):
             # padded logits, so ``config.vocab_size`` can be anything.
             mesh = ttml.mesh()
             self.tp_size = mesh.axis_size("tp")
+            config.check_tensor_parallel(self.tp_size)
             self._tp_axis = mesh.axis_index("tp")
             self.padded_vocab_size = round_up_to_tile(config.vocab_size, ttnn.TILE_SIZE * self.tp_size)
             self._tp_vocab_pad_bias: Optional[ttnn.Tensor] = None
