@@ -141,7 +141,7 @@ std::vector<CopyCase> bh_copy_cases() {
 
 void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     const std::uint32_t cap = dest_capacity(c.full_sync, c.fp32);
-    // tiles per section, total tiles, mode (see datacopy_2_0_quasar.cpp)
+    // tiles per section, total tiles, mode (see datacopy_compute_api_2_0.cpp)
     std::uint32_t tps = 1, n = 32, mode = 0;
     switch (c.s) {
         case 2:
@@ -206,7 +206,7 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     const std::uint32_t threads = fam ? c.c : 1;
     // Copies of each input tile in the output, in a row: one per ALL compute thread, then one per ALL writer.
     const std::uint32_t reps = (all ? threads : 1) * (fam && fam->writer == A_ ? c.w : 1);
-    // Skip per run (datacopy_2_0_quasar.cpp mode 12): S12 returns before compute_kernel_hw_startup, S13 right after it,
+    // Skip per run (datacopy_compute_api_2_0.cpp mode 12): S12 returns before compute_kernel_hw_startup, S13 right after it,
     // S14 with Dest left unpacked; the next run is checked. A run with skip != 0 is not checked. Two programs per test:
     // more do not fit one emulator session.
     std::vector<std::uint32_t> skips{0};
@@ -218,7 +218,7 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
     for (std::uint32_t run = 0; run < skips.size(); ++run) {
         const std::uint32_t skip = skips[run];
         ProgramIo io;
-        io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/datacopy_2_0_quasar.cpp";
+        io.compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/datacopy_compute_api_2_0.cpp";
         io.fp32_dest = c.fp32;
         io.full_sync = c.full_sync;
         io.fp32_l1 = c.fp32_in;
@@ -274,7 +274,7 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         if (c.scratch) {
             Tiles want(n * TILE_ELEMS);
             for (std::uint32_t i = 0; i < want.size(); ++i) {
-                want[i] = ((i >> 7) & 1) << 15 | 0x3F80 | (i & 0x7F);  // pad_value in datacopy_2_0_quasar.cpp
+                want[i] = ((i >> 7) & 1) << 15 | 0x3F80 | (i & 0x7F);  // pad_value in datacopy_compute_api_2_0.cpp
             }
             EXPECT_TRUE(tiles_equal(outs[0], want));
             continue;
