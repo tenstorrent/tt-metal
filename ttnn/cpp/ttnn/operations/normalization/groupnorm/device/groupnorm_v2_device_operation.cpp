@@ -261,6 +261,15 @@ GroupNormParams check_support(
                 throw std::invalid_argument(
                     fmt::format("{}: {} must be an allocated tensor on the input's device", kOp, name));
             }
+            // The reader takes a ROW_MAJOR affine row as one page, so all its channels must sit in one shard.
+            const auto& affine_shard = (*t)->memory_config().shard_spec();
+            if ((*t)->is_sharded() && (*t)->layout() == Layout::ROW_MAJOR &&
+                (!affine_shard.has_value() || affine_shard->shape[1] < (*t)->logical_shape()[-1])) {
+                throw std::invalid_argument(fmt::format(
+                    "{}: a sharded ROW_MAJOR {} must hold all its channels in one shard; pass it interleaved",
+                    kOp,
+                    name));
+            }
             check_tile(name, **t);
             check_padding(name, **t);
             const auto& s = (*t)->logical_shape();
