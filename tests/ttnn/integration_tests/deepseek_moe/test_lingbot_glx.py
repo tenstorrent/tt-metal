@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """LingBot-Video 30B-A3B. Synthetic weights, on-device router, sustained full MoE trace."""
 
+import copy
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -28,12 +30,14 @@ class LingBot:
 
 
 MODEL = bc.BlockModel("lingbot", LingBot, None, None, pcc=0.98)
-bc.MODELS["lingbot"] = MODEL
+
 GROUPED = os.getenv("LB_GROUPED", "1") == "1"
 R = int(os.getenv("LB_ROWS", "1"))
 MESH = (R, 4)
+DP = int(os.getenv("LB_DP", "1"))
+PHYSICAL = (R * DP, 4)
 TP = torus_x_device_params if R == 1 else torus_xy_device_params
-bc.MESHES[f"{R}x4"] = (MESH, TP, f"mesh-{R}x4")
+
 PARAMS = TP(**MODEL.mesh_params(trace_region=128 << 20))
 LENGTHS = [int(n) for n in os.getenv("LB_LENGTHS", "6144").split(",")]
 
@@ -45,22 +49,28 @@ def monitor(done, samples):
         done.wait(0.002)
 
 
-def timing(mesh, fn, check):
-    y = fn()
-    ttnn.synchronize_device(mesh)
-    ttnn.deallocate(y)
-    tid = ttnn.begin_trace_capture(mesh, cq_id=0)
-    y = fn()
-    ttnn.end_trace_capture(mesh, tid, cq_id=0)
+def timing(calls):
+    """One trace per disjoint submesh. Enqueue a pass on all replicas before the next pass."""
+    traces = []
 
     def run(k):
         for _ in range(k):
-            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
-        ttnn.synchronize_device(mesh)
+            for mesh, tid, _, _ in traces:
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+        for mesh, _, _, _ in traces:
+            ttnn.synchronize_device(mesh)
 
     try:
+        for mesh, fn, check in calls:
+            y = fn()
+            ttnn.synchronize_device(mesh)
+            del y
+            tid = ttnn.begin_trace_capture(mesh, cq_id=0)
+            y = fn()
+            ttnn.end_trace_capture(mesh, tid, cq_id=0)
+            traces.append((mesh, tid, y, check))
         run(2)
-        ref = check(y)
+        ref = [read(y) for _, _, y, read in traces]
         stop = threading.Event()
         samples = []
         m = threading.Thread(target=monitor, args=(stop, samples), daemon=True)
@@ -78,14 +88,14 @@ def timing(mesh, fn, check):
         finally:
             stop.set()
             m.join()
-        other = check(y)
-        assert torch.equal(ref, other), "unstable output"
+        for before, (_, _, out, read) in zip(ref, traces):
+            assert torch.equal(before, read(out)), "unstable output"
         return ref, dict(
             ms=statistics.median(times), times=times, mhz=statistics.median(clocks), clocks=clocks, reps=reps
         )
     finally:
-        ttnn.release_trace(mesh, tid)
-        ttnn.deallocate(y)
+        for mesh, tid, _, _ in traces:
+            ttnn.release_trace(mesh, tid)
 
 
 def picks(st):
@@ -114,43 +124,114 @@ def picks(st):
     assert not GROUPED or groups_used.max() <= 2
     assert torch.all(ids.sort().values.diff(dim=1) > 0)
     assert (ws.sum(1) - 2.5).abs().max() < 0.02
-    assert hit > 0.96 and err < 0.03
-    return ids, ws, x
+    assert hit > 0.98 and err < 0.03
+    return ids, ws, x, hit, err, top, scores
 
 
-@pytest.mark.parametrize("mesh_device,device_params", [(MESH, PARAMS)], indirect=True)
+@pytest.mark.parametrize("mesh_device,device_params", [(PHYSICAL, PARAMS)], indirect=True)
 @pytest.mark.parametrize("chunk", LENGTHS)
-def test_lingbot(mesh_device, device_params, chunk, host_weights):
-    assert not GROUPED or os.getenv("LB_JIT") == "1", "Run through lingbot_jit.py"
+def test_lingbot(mesh_device, device_params, chunk, host_weights, monkeypatch):
+    if os.getenv("LB_JIT") != "1":
+        pytest.skip("Private LingBot experiment. Run via lingbot_jit.py.")
+    monkeypatch.setitem(bc.MODELS, "lingbot", MODEL)
+    monkeypatch.setitem(bc.MESHES, f"{R}x4", (MESH, TP, f"mesh-{R}x4"))
     torch.set_num_threads(8)
-    st = bs.BlockStages(mesh_device, bs.Case("lingbot", f"{R}x4", chunk), host_weights)
+    actual = int(os.getenv("LB_ACTUAL", chunk))
+    assert 0 < actual <= chunk and chunk % (R * 128) == 0
+    if "LB_ACC" in os.environ:
+        monkeypatch.setattr(bs, "MoEBlock", partial(bs.MoEBlock, accumulators=int(os.environ["LB_ACC"])))
+    bits = int(os.getenv("LB_BITS", "4"))
+    assert bits in (4, 8)
+    if bits == 8:
+        # Keep the standard block's shared expert at BFP8. The stage fixture
+        # normally prepares the routed weights and its reference at BFP4.
+        dtypes = bs.moe_block_utils.MoEDtypes()
+        dtypes.routed_weights = ttnn.bfloat8_b
+        monkeypatch.setattr(bs.moe_block_utils, "MoEDtypes", lambda: dtypes)
+        monkeypatch.setattr(bs.fw, "FlatRoutedExpert", partial(bs.fw.FlatRoutedExpert, wdtype="bf8"))
+
+        def q8(w):
+            return ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).bfloat16()
+
+        monkeypatch.setattr(bs, "_q4", q8)
+    bf16 = os.getenv("LB_BF16", "0") == "1"
+    layout = bs.moe_block_utils.FlatLayoutOptions(x_bf16=True, h_bf16=True) if bf16 else None
+    meshes = mesh_device.create_submeshes(ttnn.MeshShape(*MESH)) if "LB_DP" in os.environ else [mesh_device]
+    assert len(meshes) == DP
+    stages = []
+    calls = []
+    routes = []
     try:
-        st.route("uniform")
-        ids, ws, x = picks(st)
-        print("PLAN", st.block.row_blocks, st.block.accumulators, st.dtypes, flush=True)
-        e = st.experts
-        weights = MoEBlockWeights(st.head_w["uniform"], e.gidx, e.w_gu, e.w_d)
-        compose = ttnn.ConcatMesh2dToTensor(mesh_device, mesh_shape=MESH, dims=(2, 3))
+        for rank, mesh in enumerate(meshes):
+            # Replicate model weights, generating independent sequence shards.
+            cache = host_weights
+            if rank:
+                cache = {key: copy.copy(hw) for key, hw in host_weights.items()}
+                for hw in cache.values():
+                    hw.x = torch.randn(
+                        hw.x.shape, dtype=torch.float32, generator=torch.Generator().manual_seed(123 + rank)
+                    ).bfloat16()
+            st = bs.BlockStages(mesh, bs.Case("lingbot", f"{R}x4", chunk), cache, layout=layout)
+            stages.append(st)
+            st.route("uniform")
+            routes.append(picks(st))
+            print("PLAN", rank, st.block.row_blocks, st.block.accumulators, flush=True)
+            e = st.experts
+            weights = MoEBlockWeights(st.head_w["uniform"], e.gidx, e.w_gu, e.w_d)
+            compose = ttnn.ConcatMesh2dToTensor(mesh, mesh_shape=MESH, dims=(2, 3))
+            span = st.block.chunk_scalars(0, actual) if actual < chunk else ()
 
-        def host(y):
-            return ttnn.to_torch(y, mesh_composer=compose).reshape(chunk, -1).float()
+            def host(y, compose=compose):
+                return ttnn.to_torch(y, mesh_composer=compose).reshape(chunk, -1)[:actual].float()
 
-        y, metric = timing(mesh_device, lambda: st.block(st.x, weights), host)
+            calls.append((mesh, partial(st.block, st.x, weights, *span), host))
+        if os.getenv("LB_STAGE") == "1":
+            _, stage = timing([(st.mesh, st, st.y_on_host) for st in stages])
+            print("EXPERTS_COMBINE", json.dumps(dict(tokens=chunk * DP, **stage)), flush=True)
+        results, metric = timing(calls)
         print("TIMED", json.dumps(metric), flush=True)
-        assert torch.isfinite(y).all()
-        sample = torch.linspace(0, chunk - 1, 64).long()
-        routed = st.reference(ids[sample], ws[sample], x[sample])
-        gate, up, down = [ttnn.to_torch(t).float() for t in st.hw.head[:3]]
-        xx = st.hw.x.reshape(chunk, -1)[sample].float()
-        shared = (torch.nn.functional.silu(xx @ gate.T) * (xx @ up.T)) @ down.T
-        ref = shared + routed
-        pcc = torch.corrcoef(torch.stack([y[sample].flatten(), ref.flatten()]))[0, 1].item()
-        rel = ((y[sample] - ref).norm() / ref.norm()).item()
+        checks = [validate(st, y, route, actual, chunk) for st, y, route in zip(stages, results, routes)]
         print(
             "LINGBOT",
-            json.dumps(dict(shape=MESH, chunk=chunk, grouped=GROUPED, pcc=pcc, rel=rel, **metric)),
+            json.dumps(
+                dict(
+                    shape=PHYSICAL,
+                    dp=DP,
+                    chunk=chunk * DP,
+                    actual=actual * DP,
+                    routed_bits=bits,
+                    bf16_xh=bf16,
+                    acc=stages[0].block.accumulators,
+                    grouped=GROUPED,
+                    expert_recall=min(row[3] for row in routes),
+                    max_gate_err=max(row[4] for row in routes),
+                    independent_pcc=min(c[0] for c in checks),
+                    pcc=min(c[1] for c in checks),
+                    rel=max(c[2] for c in checks),
+                    **metric,
+                )
+            ),
             flush=True,
         )
-        assert pcc > 0.98
     finally:
-        st.close()
+        for st in stages:
+            st.close()
+
+
+def validate(st, y, route, actual, chunk):
+    ids, ws, x, _, _, top, scores = route
+    assert torch.isfinite(y).all()
+    sample = torch.linspace(0, actual - 1, 128).long()
+    routed = st.reference(ids[sample], ws[sample], x[sample])
+    gate, up, down = [ttnn.to_torch(t).float() for t in st.hw.head[:3]]
+    xx = st.hw.x.reshape(chunk, -1)[sample].float()
+    shared = (torch.nn.functional.silu(xx @ gate.T) * (xx @ up.T)) @ down.T
+    ref = shared + routed
+    pcc = torch.corrcoef(torch.stack([y[sample].flatten(), ref.flatten()]))[0, 1].item()
+    rel = ((y[sample] - ref).norm() / ref.norm()).item()
+    expected = top[sample]
+    gates = scores[sample].gather(1, expected)
+    independent = shared + st.reference(expected, 2.5 * gates / gates.sum(1, keepdim=True), x[sample])
+    full_pcc = torch.corrcoef(torch.stack([y[sample].flatten(), independent.flatten()]))[0, 1].item()
+    assert pcc > 0.98 and full_pcc > 0.97, (pcc, full_pcc)
+    return full_pcc, pcc, rel
