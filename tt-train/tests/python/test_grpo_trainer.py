@@ -989,14 +989,7 @@ def test_optimize_gives_loss_mask_to_the_loss(monkeypatch):
         "_compute_policy_nlog_probs",
         lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
     )
-    trainer = object.__new__(GRPOTrainer)
-    trainer.config = GRPOConfig(**_HOST_GRPO_CONFIG)
-    trainer.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
-    trainer._optimizer = SimpleNamespace(zero_grad=lambda: None)
-    trainer._batch_layout = SimpleNamespace(composer=None)
-    trainer._completions_per_microbatch = 2
-    trainer._pad_token = 0
-    trainer.metrics = {}
+    trainer = _host_optimize_trainer()
     loss_mask = np.zeros((2, 4), dtype=np.float32)
     loss_mask[:, :3] = [1.0, 0.0, 1.0]
     batch = RolloutBatch(
@@ -1024,14 +1017,7 @@ def test_optimize_decoupled_tis_uses_prox_as_pi_old(monkeypatch):
         "_compute_policy_nlog_probs",
         lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: prox[0].copy()),
     )
-    trainer = object.__new__(GRPOTrainer)
-    trainer.config = _remote_grpo_config(importance_sampling="decoupled-tis")
-    trainer.model = SimpleNamespace(get_run_mode=lambda: RunMode.TRAIN)
-    trainer._optimizer = SimpleNamespace(zero_grad=lambda: None)
-    trainer._batch_layout = SimpleNamespace(composer=None)
-    trainer._completions_per_microbatch = 2
-    trainer._pad_token = 0
-    trainer.metrics = {}
+    trainer = _host_optimize_trainer(importance_sampling="decoupled-tis")
     batch = RolloutBatch(
         weight_version=0,
         prompts=[[1, 2], [1, 2]],
