@@ -109,6 +109,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
+#ifdef MATMUL_MAIN_RM_COPY
+// the cells run main's math from its copy (namespace mm_main_rm) instead of llk_math_matmul.h, so test_matmul_main_rm_copy.py compares the two paths on the same cells
+#include "llk_math_matmul_main_rm_lib.h"
+#endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
 {
@@ -131,7 +135,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         START_PERF_MEASURE("INIT")
         _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
+#ifdef MATMUL_MAIN_RM_COPY
+        mm_main_rm::_llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+#else
         _llk_math_matmul_init_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(in0_tensor_shape, in1_tensor_shape, UNPACK_TRANSPOSE_FACES, CT_DIM, RT_DIM);
+#endif
         PROFILER_SYNC();
     }
     {
@@ -160,13 +168,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     if constexpr (MATMUL_ROW_MOP)
                     {
                         // Row MOP: the block's KT_DIM K steps in one call
+#ifdef MATMUL_MAIN_RM_COPY
+                        mm_main_rm::_llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+#else
                         _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL, MATMUL_ROW_MOP>(DST_INDEX, CT_DIM, RT_DIM, KT_DIM);
+#endif
                     }
                     else
                     {
                         for (std::uint32_t j = 0; j < KT_DIM; j++)
                         {
+#ifdef MATMUL_MAIN_RM_COPY
+                            mm_main_rm::_llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
+#else
                             _llk_math_matmul_<MATH_FIDELITY, THROTTLE_LEVEL>(DST_INDEX, CT_DIM, RT_DIM);
+#endif
                         }
                     }
                     if constexpr (PERF_RUN_TYPE != PerfRunType::MATH_ISOLATE)
@@ -179,7 +195,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
         PROFILER_SYNC();
     }
 
+#ifdef MATMUL_MAIN_RM_COPY
+    mm_main_rm::_llk_math_matmul_uninit_();
+#else
     _llk_math_matmul_uninit_();
+#endif
 }
 
 #endif
