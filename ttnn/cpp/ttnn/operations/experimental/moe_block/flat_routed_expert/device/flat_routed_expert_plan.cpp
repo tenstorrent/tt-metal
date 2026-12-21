@@ -78,8 +78,6 @@ constexpr uint32_t kMaxDownBlockTiles = 16;
 constexpr float kDownRingExperts = 1.5f, kDownRingExpertsPinned = 2.0f;
 // Smaller down rings, largest first, where the ring above does not fit the arena
 constexpr std::array<float, 2> kDownRingExpertsFallback = {1.25f, 1.0f};
-// Each primary x relay has 2 landing rings, one a helper relay (the helpers feed both primaries).
-constexpr uint32_t kRelayLandingSlots = 2;
 // ---- What the op is built for
 // at least 256 tokens an expert (the helper relays' x split), at most 64 local experts (the schedule's capacity)
 constexpr uint32_t kMinTokensPerExpert = 256;
@@ -561,10 +559,6 @@ FlatRoutedExpertPlan make_plan(
     TT_FATAL(
         p.row_tiles_per_sub_block * p.gate_up_weight_tiles_per_row <= p.gate_up_dst_tiles,
         "flat_routed_expert: sub-block split");
-    const uint32_t sub_block_rows = p.row_tiles_per_sub_block * TILE_HEIGHT;
-    const uint32_t m_pad = (p.max_tokens_per_expert + sub_block_rows - 1) / sub_block_rows * sub_block_rows;
-    p.helper_relays_per_primary = 1;
-    p.relay_landing_slots = kRelayLandingSlots;
     // pinning needs the gate/up ring's two whole-expert regions (the pinned expert's and a cycling one); a stream ring
     // (not whole experts) only runs the plain order
     p.pin = p.gate_up_weight_ring_blocks == 2 * (p.hidden_tiles / kKBlk) ? cfg.pin : 0;
@@ -711,8 +705,6 @@ FlatRoutedExpertPlan make_plan(
     uint32_t ND = p.down_cores.size();
     const uint32_t n_slots = p.dram_banks;  // (weight slot r: bank r)
     p.gate_up_weight_slots = n_slots;
-    p.sub_blocks_per_expert = m_pad / sub_block_rows;
-    p.sub_blocks_per_chip = p.experts_per_chip * p.sub_blocks_per_expert;
     p.gate_up_k_blocks = p.hidden_tiles / kKBlk;
     p.weight_block_tiles = kKBlk * p.gate_up_weight_tiles_per_row;
     p.column_groups_per_weight_slot = p.column_groups / p.gate_up_weight_slots;
@@ -920,7 +912,10 @@ FlatRoutedExpertPlan make_plan(
     }
     p.row_segment_bytes = p.super_block_tiles * TILE_WIDTH * kBf16Bytes;
     p.super_blocks = p.hidden_tiles / p.super_block_tiles;
-    p.super_block_offset = al(kRmChunks * TILE_HEIGHT * p.row_segment_bytes);
+    TT_FATAL(
+        !cfg.x_packed || p.super_block_tiles == TILE_WIDTH || 2 * p.super_block_tiles == TILE_WIDTH,
+        "Unsupported packed reader width");
+    p.super_block_offset = al(p.relay_input_bytes(cfg.x_packed));
     p.relay_landing_offset =
         p.super_block_offset + al(kSbSlots * p.row_tiles_per_sub_block * p.super_block_tiles * p.x_tile_bytes);
     // x read once by the helpers: two rectangles full of gate/up cores on the snakes, one helper each - each helper
@@ -941,7 +936,7 @@ FlatRoutedExpertPlan make_plan(
             n,
             (x1 - x0 + 1) * (y1 - y0 + 1));
     }
-    const uint32_t relay_bytes = p.relay_landing_offset + al(2 * p.relay_landing_slots * p.row_tiles_per_sub_block *
+    const uint32_t relay_bytes = p.relay_landing_offset + al(2 * kRelayLandingSlots * p.row_tiles_per_sub_block *
                                                              p.super_block_tiles * p.x_tile_bytes);
     TT_FATAL(relay_bytes <= budget, "flat_routed_expert: relay arena does not fit");
     // CBs 6 / 7 at one offset on every arena core, past every role's bytes (in arena_tiles: the caller's fit to the
@@ -952,7 +947,6 @@ FlatRoutedExpertPlan make_plan(
     p.gate_up_arena_bytes = gu_bytes;
     p.down_arena_bytes = dn_bytes;
     p.relay_arena_bytes = relay_bytes;
-    p.relay_stride = 1 + p.helper_relays_per_primary;
     p.gate_up_weight_region_bytes = p.experts_per_chip * p.gate_up_k_blocks * p.column_groups_per_weight_slot *
                                     p.weight_block_tiles * p.weight_tile_bytes;
     // The down cores' bank patterns (the layout: FlatRoutedExpertPlan::down_bank_pattern). Each core reads from the
@@ -1114,11 +1108,7 @@ FlatRoutedExpertPlan make_flat_routed_expert_plan(
 std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
     tt::tt_metal::distributed::MeshDevice& mesh_device, const FlatRoutedExpertConfig& c) {
     // (the plan ignores the program-only fields: activation, y formats, fidelity, the combine overlap)
-    using Key = std::
-        tuple<int, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, bool, uint32_t, std::vector<uint32_t>>;
-    static std::mutex mu;
-    static std::map<Key, std::shared_ptr<const FlatRoutedExpertPlan>> cache;
-    const Key key{
+    auto key = std::make_tuple(
         mesh_device.id(),
         static_cast<uint32_t>(mesh_device.shape().mesh_size()),
         c.hidden,
@@ -1127,8 +1117,11 @@ std::shared_ptr<const FlatRoutedExpertPlan> flat_routed_expert_plan(
         c.num_global_experts,
         c.max_tokens,
         c.weights_bf8,
+        c.x_packed,
         c.pin,
-        c.layout.key()};
+        c.layout.key());
+    static std::mutex mu;
+    static std::map<decltype(key), std::shared_ptr<const FlatRoutedExpertPlan>> cache;
     std::lock_guard<std::mutex> lock(mu);
     auto it = cache.find(key);
     if (it == cache.end()) {
