@@ -163,12 +163,10 @@ void kernel_main() {
     const auto tile_row_map_accessor = TensorAccessor(tensor::affine_tile_row_map);
     Scratchpad<uint32_t> tile_row_map_scratch(scratch::tile_row_map);
     if (tile_row_start < tile_row_end) {
-        // The accessor's page size is the compiling launch's; read the live entries (16 B rounded).
+        // The map may be longer than the input; read only the live entries (16 B rounded).
         const uint32_t map_bytes = (total_tile_rows * sizeof(uint32_t) + 15u) & ~15u;
         noc.async_read(tile_row_map_accessor, tile_row_map_scratch.local_mem(), map_bytes, {.page_id = 0}, {});
     }
-    volatile tt_l1_ptr uint32_t* tile_row_map = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
-        local_mem::detail::AddressAccess::address(tile_row_map_scratch.local_mem()));
 #endif
 
     // Row-broadcast weight / bias live in a TILE-layout [1, H] tensor where
@@ -251,7 +249,9 @@ void kernel_main() {
         if (tile_row == tile_row_start) {
             noc.async_read_barrier();
         }
-        [[maybe_unused]] const uint32_t affine_tile_row = tile_row_map[tile_row];
+        // The lock drops any stale cached copy of the entry the NoC wrote (Quasar DM cores).
+        const auto tile_row_map_lock = tile_row_map_scratch.scoped_lock(tile_row, 1);
+        [[maybe_unused]] const uint32_t affine_tile_row = tile_row_map_scratch[tile_row];
 #else
         [[maybe_unused]] const uint32_t affine_tile_row = tile_row;
 #endif

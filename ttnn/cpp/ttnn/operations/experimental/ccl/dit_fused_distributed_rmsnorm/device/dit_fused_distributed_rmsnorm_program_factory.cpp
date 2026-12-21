@@ -1263,7 +1263,11 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program(
     for (const auto& [name, mesh_tensor] : program_tensors(args, tensor_args, tensor_return_value)) {
         TensorParameter param{.unique_id = name, .spec = mesh_tensor->tensor_spec()};
         // compute_program_hash keys these without their row count (row_capacity, live rows): a hit may change it.
-        if (name.get() != "transformation_mat" && name.get() != "reciprocals") {
+        // The tile-row map is one row-major page as wide as the map, so its page size varies too; the reader reads
+        // only the live entries of page 0.
+        if (name.get() == "affine_tile_row_map") {
+            param.relaxations = {.dynamic_tensor_shape = true};
+        } else if (name.get() != "transformation_mat" && name.get() != "reciprocals") {
             param.relaxations = {.dynamic_tensor_shape = true, .match_page_size = true};
         }
         spec.tensor_parameters.push_back(std::move(param));
