@@ -361,10 +361,13 @@ uint32_t socket_config_buffer_size(
 std::shared_ptr<IdleEthL1Allocation> allocate_idle_eth_socket_l1(
     MeshDevice& device, const MeshCoreCoord& endpoint, uint32_t size) {
     const IDevice* local_device = get_idle_eth_device(device, endpoint.device_coord, {endpoint.core_coord});
+    const Hal& hal = device.impl().metal_env().get_hal();
+    TT_FATAL(
+        hal.get_dev_size(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS) != 0,
+        "Socket endpoints on idle Ethernet cores need a fabric connection table and packet header pool in idle "
+        "Ethernet L1, which this arch lacks");
     return device.impl().idle_eth_l1_arena().allocate(
-        {{.chip = local_device->id(), .core = endpoint.core_coord}},
-        size,
-        device.impl().metal_env().get_hal().get_alignment(HalMemType::L1));
+        {{.chip = local_device->id(), .core = endpoint.core_coord}}, size, hal.get_alignment(HalMemType::L1));
 }
 
 CoreCoord socket_core_virtual_coord(const MeshDevice& device, const MeshCoreCoord& core) {
