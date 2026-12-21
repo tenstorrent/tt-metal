@@ -46,9 +46,11 @@ from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -118,27 +120,6 @@ class MATH_SRC_FORMATS(TemplateParameter):
             else ("formats.math", "formats.math")
         )
         return f"#define MATH_SRC_A_FORMAT {a}\n#define MATH_SRC_B_FORMAT {b}"
-
-
-@dataclass
-class MATH_TILE_SHAPE(TemplateParameter):
-    """``#define MATH_TILE_SHAPE_COMPILE_TIME``: the operand tile shape as compile-time values for the math thread, as the JIT build gives it to production kernels."""
-
-    math_face_r_dim: int
-    math_face_c_dim: int
-    math_num_faces_r_dim: int
-    math_num_faces_c_dim: int
-
-    def convert_to_cpp(self) -> str:
-        return "\n".join(
-            [
-                "#define MATH_TILE_SHAPE_COMPILE_TIME",
-                f"constexpr std::uint32_t MATH_TILE_FACE_R_DIM = {self.math_face_r_dim};",
-                f"constexpr std::uint32_t MATH_TILE_FACE_C_DIM = {self.math_face_c_dim};",
-                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_R_DIM = {self.math_num_faces_r_dim};",
-                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_C_DIM = {self.math_num_faces_c_dim};",
-            ]
-        )
 
 
 # The fidelity one phase short of each fidelity the Float32 phase check compares against.
@@ -320,16 +301,11 @@ def test_eltwise_binary_broadcast_quasar(
         compile_only(MATH_SRC_FORMATS(formats.input_format_B != formats.input_format))
     )
     if compile_time_math_shape:
-        templates.append(
-            compile_only(
-                MATH_TILE_SHAPE(
-                    tile_shape.face_r_dim,
-                    tile_shape.face_c_dim,
-                    tile_shape.num_faces_r_dim,
-                    tile_shape.num_faces_c_dim,
-                )
-            )
-        )
+        tile_rows, tile_cols = tile_shape.tile_dims
+        templates += [
+            compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+            compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+        ]
 
     test_config_kwargs = {
         "test_name": "sources/quasar/eltwise_binary_broadcast_quasar_test.cpp",
@@ -498,6 +474,10 @@ def test_eltwise_binary_broadcast_mixed_formats_quasar(
     )
 
 
+# The compile-time build changes the tile shape, not the input size, so the first input dimensions of each tile shape are enough.
+MATH_TILE_SHAPE_INPUT_DIMS = 3
+
+
 @pytest.mark.quasar
 @parametrize(
     formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float32)],
@@ -509,21 +489,17 @@ def test_eltwise_binary_broadcast_mixed_formats_quasar(
         for fidelity in binary_broadcast_math_fidelities(formats, mathop)
         if fidelity in (MathFidelity.LoFi, MathFidelity.HiFi3)
     ],
-    dest_sync=[DestSync.Half],
-    unpack_to_dest=[False],
     tile_dimensions=lambda formats, broadcast_type: binary_broadcast_tile_dimensions(
         formats, broadcast_type, is_perf=False
     ),
     input_dimensions=runtime(
-        lambda dest_acc, dest_sync, tile_dimensions: binary_broadcast_input_dimensions(
-            dest_acc, dest_sync, tile_dimensions, is_perf=False
-        )[:3]
+        lambda dest_acc, tile_dimensions: binary_broadcast_input_dimensions(
+            dest_acc, DestSync.Half, tile_dimensions, is_perf=False
+        )[:MATH_TILE_SHAPE_INPUT_DIMS]
     ),
     acc_to_dest=lambda input_dimensions, tile_dimensions: binary_broadcast_acc_to_dest_modes(
         input_dimensions, tile_dimensions
     ),
-    run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
 )
 def test_eltwise_binary_broadcast_math_tile_shape_quasar(
     formats,
@@ -531,13 +507,9 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
     mathop,
     broadcast_type,
     math_fidelity,
-    dest_sync,
-    unpack_to_dest,
     tile_dimensions,
     input_dimensions,
     acc_to_dest,
-    run_types,
-    loop_factor,
 ):
     """The functional test with the math thread's tile shape built in at compile time, as the perf builds do, checked against the same golden."""
     test_eltwise_binary_broadcast_quasar(
@@ -546,13 +518,13 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
         mathop,
         broadcast_type,
         math_fidelity,
-        dest_sync,
-        unpack_to_dest,
-        tile_dimensions,
-        input_dimensions,
-        acc_to_dest,
-        run_types,
-        loop_factor,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
+        acc_to_dest=acc_to_dest,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
         compile_time_math_shape=True,
     )
 
