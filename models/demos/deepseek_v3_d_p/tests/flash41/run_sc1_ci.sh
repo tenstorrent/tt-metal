@@ -36,21 +36,22 @@ case "$1" in
             "$tests/pcc/test_mhc.py::test_v41_pre_handoff" "$tests/pcc/test_mhc.py::test_v41_checkpoint_handoff" \
             "$tests/pcc/test_mhc.py::test_v41_trace_handoff" "$tests/perf/test_mhc_handoff.py::test_mhc_performance" -vv
         ;;
-    isolation)
-        # This item exercises both modes on one allocation, starting with trace.
-        scripts/run_safe_pytest.sh --run-all \
-            "$tests/test_flash41_sc1.py::test_stage_isolation[blackhole-mesh_device0-device_params0-trace]" -vv -s
-        ;;
     comparison)
-        bash "$run" regression trace "$out/trace"
-        FLASH_SC1_PRECHECK=1 FLASH_SC1_COMPARE="$out/trace/records.json" bash "$run" timing eager "$out/eager"
+        export FLASH_SC1_PRECHECK=1
+        unset FLASH_SC1_COMPARE
+        bash "$run" timing trace "$out/trace"
+        test -s "$out/trace/records.json"
+        FLASH_SC1_COMPARE="$out/trace/records.json" bash "$run" timing eager "$out/eager"
+        cmp "$out/trace/records.json" "$out/eager/records.json"
         ;;
     scenarios)
-        FLASH_SC1_WORKLOAD=turns bash "$run" workload "$2" "$out/turns"
         FLASH_SC1_WORKLOAD=capacity bash "$run" workload "$2" "$out/capacity"
+        for workload in turns resumed limit; do
+            test -s "$out/capacity/$workload-probe.json"
+        done
         ;;
-    regression|timing|probes|packed)
-        FLASH_SC1_PRECHECK=1 bash "$run" "$1" "$2" "$out/results"
+    probes|packed)
+        bash "$run" "$1" "$2" "$out/results"
         ;;
     *) echo "Unknown Flash SC1 suite $1" >&2; exit 2 ;;
 esac

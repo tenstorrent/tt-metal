@@ -44,12 +44,28 @@ complete blocks publish and 20–39 after the terminal KV projection publishes.
 Decode replays the last incomplete 64-token block. A continuation can start
 at a retained 32-token boundary. Starting at zero replaces that slot’s prefix.
 
-The opt-in SC1 isolation job compares the shared H2D request loop with
-direct traced and eager calls using both slots, host completions and native
-record digests. It uses an in-process producer and collects callbacks
-directly, so it does not exercise the separate producer connection or host
-acknowledgement router. Use the Flash regression job for golden comparisons. The
-generic MLA KV checker does not decode these five record sets.
+## SC1 validation
+
+The opt-in Blaze group `flash41_sc1` now uses seven jobs and seven full
+stage loads, down from ten jobs and twelve loads. The component job loads
+individual components. The packed job, the two serving probes and the two
+capacity jobs each load one stage. The comparison job loads two.
+
+In `flash41_sc1_comparison` the trace process first compares the shared H2D
+request loop with direct calls. Both trace and eager processes check isolation,
+rejected requests and host completions, then restart both slots at zero with
+different inputs for the golden regression. Each runs ten deterministic
+repetitions. Eager compares both sets of native record digests against trace.
+The short timing phase uses two warmups and five samples per mode. TTFS
+starts at submission of the first prebuilt payload and ends at its last
+layer callback. The 65-minute budget allows for two cold regressions
+(about 24 minutes each), isolation and timing. Only the separate long probes
+exercise the external producer and acknowledgement router.
+
+Both 30-minute capacity jobs run the five interleaved turns, resumed prompt
+and context limit on one allocation, with final record replay checks.
+Use `FLASH_SC1_WORKLOAD=turns` with `run_sc1.sh workload` for repeated
+timing of the five turns in isolation.
 
 ## Two chunks per forward
 
@@ -66,6 +82,13 @@ tail uses a separate trace containing only the first segment. Both captures
 consume trace memory. The runner logs their sizes per chip. The packed SC1
 test (Blaze selection `flash41_sc1_packed`) compares every forward against direct single-chunk calls, including
 reversed slots and an empty tail, with two 1,049,600-token slots allocated.
+
+For one development check from the checkout root, run
+`bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh packed trace NEW_RESULT_DIR`.
+It replaces packed padding with valid token IDs, checks decoder snapshot
+canaries and compares both users with independently padded eager continuations.
+Runner and reference elapsed seconds include their reported decoder and
+published record reads. Model preparation is timed separately.
 
 Live KV migration, multi-stage pipelines, media and speculative decoding are outside
 this path. Keep migration and the generic MLA output checker disabled.

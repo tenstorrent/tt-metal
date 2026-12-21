@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tests.flash41.runner import flash_runner
+from models.demos.deepseek_v3_d_p.tests.flash41.runner import flash_runner, poison_padding
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import runtime as R
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
@@ -437,3 +437,22 @@ def test_engram_cache_resume(tmp_path, monkeypatch, expect_error):
         manifest.write_text(json.dumps(record | change))
         with expect_error(ValueError, "incompatible Flash"):
             tables.prepare(ck, tmp_path, 1)
+
+
+@pytest.mark.parametrize("empty_tail", [False, True])
+def test_poison_packed_padding(empty_tail):
+    with flash_runner(2) as (_, producer):
+        pushes = [producer.ChunkPush(0, 0, 1792, 1905, 1905)]
+        if not empty_tail:
+            # The producer moves the full continuation ahead of the partial run.
+            pushes.append(producer.ChunkPush(1, 0, 544, 5664, 5664))
+        pools = [list(range(6000)), list(range(6000, 12000))]
+        rows, _, _ = producer._forward_payload(pushes, pools.__getitem__)
+        result = poison_padding(producer, pushes, rows)
+        partial = pools[0][1792:1905] + [120000 + int(not empty_tail)] * (5120 - 113)
+        if empty_tail:
+            expected = producer._h2d_forward_rows([partial, [120001] * 5120], [1792, 0])
+        else:
+            expected = producer._h2d_forward_rows([pools[1][544:5664], partial], [544, 1792])
+        assert (result != rows).any()
+        assert (result == expected).all()
