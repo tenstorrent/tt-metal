@@ -188,22 +188,22 @@ public:
             config.val = reg_val;
 
             // Check all 4 slots in this pair
-            if (config.f.id_0 == target_id && config.f.cnt_sel_0 == target_cnt_sel) {
+            if ((config.f.id_0 == target_id) && (config.f.cnt_sel_0 == target_cnt_sel)) {
                 found_pair_idx = pair_idx;
                 found_slot = 0;
                 return true;
             }
-            if (config.f.id_1 == target_id && config.f.cnt_sel_1 == target_cnt_sel) {
+            if ((config.f.id_1 == target_id) && (config.f.cnt_sel_1 == target_cnt_sel)) {
                 found_pair_idx = pair_idx;
                 found_slot = 1;
                 return true;
             }
-            if (config.f.id_2 == target_id && config.f.cnt_sel_2 == target_cnt_sel) {
+            if ((config.f.id_2 == target_id) && (config.f.cnt_sel_2 == target_cnt_sel)) {
                 found_pair_idx = pair_idx;
                 found_slot = 2;
                 return true;
             }
-            if (config.f.id_3 == target_id && config.f.cnt_sel_3 == target_cnt_sel) {
+            if ((config.f.id_3 == target_id) && (config.f.cnt_sel_3 == target_cnt_sel)) {
                 found_pair_idx = pair_idx;
                 found_slot = 3;
                 return true;
@@ -592,9 +592,8 @@ public:
     template <typename OnEnd>
     void clear_clientL_valid_up_to_high_watermark_hw(OnEnd&& on_end) {
         constexpr uint32_t valid_field_mask = 0xFu << CLIENTL_VALID_FIELD_LSB;
-        const uint32_t limit = (pair_high_watermark_ + 1u < REMAP_NUM_PAIRS)
-                                   ? pair_high_watermark_ + 1u
-                                   : REMAP_NUM_PAIRS;
+        const uint32_t limit =
+            ((pair_high_watermark_ + 1u) < REMAP_NUM_PAIRS) ? pair_high_watermark_ + 1u : REMAP_NUM_PAIRS;
         for (uint32_t pair_idx = 0; pair_idx < limit; pair_idx++) {
             const uint32_t addr = REMAP_CLIENT_L_CONFIG_REG_ADDR32(pair_idx);
             tClientL_Config_Reg_u clientL;
@@ -823,7 +822,8 @@ public:
      * @return true if any error flags are set
      */
     bool has_error(const tClientL_status_Reg_u& status) const {
-        return (status.f.err_inv_client_no != 0 || status.f.err_inv_client_id != 0 || status.f.err_inv_access != 0);
+        return (
+            (status.f.err_inv_client_no != 0) || (status.f.err_inv_client_id != 0) || (status.f.err_inv_access != 0));
     }
 
     /**

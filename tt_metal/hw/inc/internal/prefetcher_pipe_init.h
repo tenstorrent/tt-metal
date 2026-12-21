@@ -145,8 +145,8 @@ FORCE_INLINE uint32_t prefetcher_pipe_relay_pages_per_entry(uint32_t relay_dfb_i
 // is split across the thread's counters, each counter takes a slice of it.
 FORCE_INLINE uint32_t
 relay_counter_period(const LocalDFBInterface& local, uint32_t share, uint32_t stride, uint32_t jump) {
-    const uint32_t per_op = local.split_tc != 0 ? share / local.num_tcs_to_rr : share;
-    return (per_op - 1u) * stride + jump;
+    const uint32_t per_op = (local.split_tc != 0) ? (share / local.num_tcs_to_rr) : share;
+    return ((per_op - 1u) * stride) + jump;
 }
 
 // The first operation start at or after `cursor`, for a counter that starts at `base` and repeats
@@ -155,7 +155,7 @@ FORCE_INLINE uint32_t relay_counter_next(uint32_t base, uint32_t cursor, uint32_
     if (cursor <= base) {
         return base;
     }
-    return base + ((cursor - base + period - 1u) / period) * period;
+    return base + (((cursor - base + period - 1u) / period) * period);
 }
 
 #if !defined(COMPILE_FOR_TRISC)
@@ -260,7 +260,7 @@ FORCE_INLINE void align_local_dfb_to_prefetcher_pipe_checkpoint(
     // cursor to that index space first. Counter bases are in tile units here, like entry_size.
     const uint32_t first_entry = (local.tc_slots[0].base_addr - (fifo_start_addr >> cb_addr_shift)) / local.entry_size;
     ASSERT(first_entry < window_entries);
-    const uint32_t local_cursor = cursor_entry > first_entry ? cursor_entry - first_entry : 0u;
+    const uint32_t local_cursor = (cursor_entry > first_entry) ? (cursor_entry - first_entry) : 0u;
     const uint32_t local_window = window_entries - first_entry;
     // Move each counter to its first operation at or after the checkpoint; the earliest one goes next.
     const uint32_t period = relay_counter_period(local, share, local.stride_size_tiles, local.jump);

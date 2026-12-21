@@ -73,8 +73,8 @@ dram_io_local_empty(uint32_t local_rd_ptr, uint32_t rd_ptr, uint32_t wr_ptr) {
         return true;
     }
 
-    uint32_t case1 = rd_ptr < wr_ptr && (local_rd_ptr < rd_ptr || local_rd_ptr >= wr_ptr);
-    uint32_t case2 = rd_ptr > wr_ptr && wr_ptr <= local_rd_ptr && local_rd_ptr < rd_ptr;
+    uint32_t case1 = (rd_ptr < wr_ptr) && ((local_rd_ptr < rd_ptr) || (local_rd_ptr >= wr_ptr));
+    uint32_t case2 = (rd_ptr > wr_ptr) && (wr_ptr <= local_rd_ptr) && (local_rd_ptr < rd_ptr);
 
     return case1 || case2;
 }
@@ -458,7 +458,7 @@ inline __attribute__((always_inline)) uint32_t encode_j_immediate(int32_t offset
 inline __attribute__((always_inline)) void register_handler_for_interrupt(uint32_t interrupt_index, void (*handler)()) {
     uint64_t isr_address = reinterpret_cast<uint64_t>(handler);
     uint32_t encoded_offset =
-        encode_j_immediate(int32_t(isr_address) - int32_t(INTERRUPT_TABLE_BASE + interrupt_index * sizeof(uint32_t)));
+        encode_j_immediate(int32_t(isr_address) - int32_t(INTERRUPT_TABLE_BASE + (interrupt_index * sizeof(uint32_t))));
     uint32_t instruction = 0x0000006f | encoded_offset;  // create a jump instruction to the handler
     // Volatile, so the slot is written before any later CSR write that can make it reachable.
     *((volatile uint32_t*)(INTERRUPT_TABLE_BASE) + interrupt_index) = instruction;
@@ -472,7 +472,7 @@ inline __attribute__((always_inline)) void setup_isr_csrs() {
     asm volatile("csrw mtvec, %0" : : "r"(INTERRUPT_TABLE_BASE | 1));
     uintptr_t check;
     asm volatile("csrr %0, mtvec" : "=r"(check));
-    if ((check & ~0x3UL) != INTERRUPT_TABLE_BASE || (check & 0x3UL) != 0x1) {
+    if (((check & ~0x3UL) != INTERRUPT_TABLE_BASE) || ((check & 0x3UL) != 0x1)) {
         /* BASE wasn't 256-aligned, or MODE was rejected. Halt. */
         ASSERT(0 == 1, debug_assert_type_t::DebugAssertHwFault);
     }
@@ -541,7 +541,7 @@ inline __attribute__((always_inline)) void manually_flush_icache() {
 
 // Zero a buffer in L1 memory
 void zero_l1_buf(tt_l1_ptr uint32_t* buf, uint32_t size_bytes) {
-    for (uint32_t i = 0; i < size_bytes / 4; i++) {
+    for (uint32_t i = 0; i < (size_bytes / 4); i++) {
         buf[i] = 0;
     }
 }

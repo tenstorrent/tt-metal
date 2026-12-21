@@ -284,14 +284,14 @@ constexpr bool is_bfp4_b_format([[maybe_unused]] DataFormat format) { return fal
 // an unpack_dst (Src register) format. MxFp4_2x_A/B are base-Quasar-only (not 4-row); Int8_2x/UInt8_2x
 // are 4-row-variant-only.
 constexpr inline bool is_2x_format(DataFormat format) {
-    return format == DataFormat::MxFp4_2x_A || format == DataFormat::MxFp4_2x_B || format == DataFormat::Int8_2x ||
-           format == DataFormat::UInt8_2x;
+    return (format == DataFormat::MxFp4_2x_A) || (format == DataFormat::MxFp4_2x_B) ||
+           (format == DataFormat::Int8_2x) || (format == DataFormat::UInt8_2x);
 }
 
 constexpr inline bool is_mx_format(DataFormat format) {
-    return format == DataFormat::MxFp8R || format == DataFormat::MxFp8P || format == DataFormat::MxFp6R ||
-           format == DataFormat::MxFp6P || format == DataFormat::MxFp4 || format == DataFormat::MxInt8 ||
-           format == DataFormat::MxInt4 || format == DataFormat::MxInt2;
+    return (format == DataFormat::MxFp8R) || (format == DataFormat::MxFp8P) || (format == DataFormat::MxFp6R) ||
+           (format == DataFormat::MxFp6P) || (format == DataFormat::MxFp4) || (format == DataFormat::MxInt8) ||
+           (format == DataFormat::MxInt4) || (format == DataFormat::MxInt2);
 }
 
 typedef struct {

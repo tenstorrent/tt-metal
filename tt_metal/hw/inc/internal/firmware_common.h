@@ -233,7 +233,7 @@ void zero_semaphore_regions() {
     // Invalidate first: a dirty line left from before boot is written back ahead of the zeros, not over them.
     invalidate_l2_cache_range(MEM_SEM_REGIONS_BASE, MEM_SEM_REGIONS_SIZE);
     volatile uint32_t* sem_words = reinterpret_cast<volatile uint32_t*>(MEM_L1_UNCACHED_BASE + MEM_SEM_REGIONS_BASE);
-    for (uint32_t w = 0; w < MEM_SEM_REGIONS_SIZE / sizeof(uint32_t); w++) {
+    for (uint32_t w = 0; w < (MEM_SEM_REGIONS_SIZE / sizeof(uint32_t)); w++) {
         sem_words[w] = 0;
     }
 }
@@ -250,7 +250,7 @@ FORCE_INLINE uint64_t calculate_dispatch_addr(volatile go_msg_t* go_message_in) 
 #else
     constexpr uint32_t dispatch_message_stride = NOC_STREAM_REG_SPACE_SIZE;
 #endif
-    const uint32_t local_addr = DISPATCH_MESSAGE_ADDR + dispatch_message_stride * go_message.dispatch_message_offset;
+    const uint32_t local_addr = DISPATCH_MESSAGE_ADDR + (dispatch_message_stride * go_message.dispatch_message_offset);
     return noc_address_backend::dispatch_address(go_message.master_x, go_message.master_y, local_addr);
 }
 

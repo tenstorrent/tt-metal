@@ -36,9 +36,9 @@ FORCE_INLINE uint32_t get_bank_offset_index(uint32_t id) {
 template <bool DRAM>
 FORCE_INLINE uint32_t get_bank_index(uint32_t id, uint32_t bank_offset_index) {
     if constexpr (DRAM) {  // DRAM
-        return id - bank_offset_index * NUM_DRAM_BANKS;
+        return id - (bank_offset_index * NUM_DRAM_BANKS);
     } else {  // L1
-        return id - bank_offset_index * NUM_L1_BANKS;
+        return id - (bank_offset_index * NUM_L1_BANKS);
     }
 }
 
@@ -263,7 +263,7 @@ uint64_t get_system_memory_noc_addr(
     const uint32_t base_addr,
     const uint32_t offset = 0,
     uint8_t noc = noc_index) {
-    uint32_t addr = base_addr + page_size * id + offset;
+    uint32_t addr = base_addr + (page_size * id) + offset;
     return noc_address_backend::system_memory_address(addr, noc);
 }
 #endif

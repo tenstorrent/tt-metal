@@ -273,9 +273,9 @@ FORCE_INLINE uint8_t dfb_init_timing_trisc_slot_index() {
 #endif
     const uint32_t neo_id = ckernel::csr_read<ckernel::CSR::NEO_ID>();
 #if defined(UCK_CHLKC_PACK)
-    return static_cast<uint8_t>(8u + neo_id * 2u + 1u);
+    return static_cast<uint8_t>(8u + (neo_id * 2u) + 1u);
 #else
-    return static_cast<uint8_t>(8u + neo_id * 2u);
+    return static_cast<uint8_t>(8u + (neo_id * 2u));
 #endif
 }
 #endif
@@ -353,7 +353,7 @@ FORCE_INLINE void dfb_ensure_ready(uintptr_t config_cached, uint8_t dfb_id) {
 // Slot index into dfb_signal[]: d * MAX_PRODUCERS_PER_DFB + producer_bit.
 FORCE_INLINE constexpr uint32_t dfb_signal_slot_index(uint32_t logical_dfb_id, uint32_t producer_signal_bit) {
     constexpr uint32_t k_slot_stride = static_cast<uint32_t>(::dfb::MAX_PRODUCERS_PER_DFB);
-    return logical_dfb_id * k_slot_stride + producer_signal_bit;
+    return (logical_dfb_id * k_slot_stride) + producer_signal_bit;
 }
 
 // Publish producer readiness: write byte 1 into this producer's unique slot in dfb_signal.
@@ -447,7 +447,7 @@ FORCE_INLINE DfbImplicitSyncTxnMasks setup_dfb_implicit_sync(uint32_t tt_l1_ptr*
         uint32_t pending_desc = all_mask;
         while (pending_desc) {
             const uint32_t txn_id = static_cast<uint32_t>(__builtin_ctz(pending_desc));
-            const uint32_t* s = reinterpret_cast<const uint32_t*>(pool_base + (slot++) * 32u);
+            const uint32_t* s = reinterpret_cast<const uint32_t*>(pool_base + ((slot++) * 32u));
             volatile uint32_t* d = reinterpret_cast<volatile uint32_t*>(&g_txn_dfb_descriptor[txn_id]);
             d[0] = s[0];
             d[1] = s[1];
@@ -908,7 +908,7 @@ FORCE_INLINE DfbPackerRemapperRange setup_local_dfb_interfaces(uint32_t tt_l1_pt
 #if defined(COMPILE_FOR_TRISC)
         // Of the two TRISCs that can produce, only the one the host named for this DFB sets it up.
         const bool inits_producer =
-            (eh.flags & DFB_HART_FLAG_IS_PRODUCER) != 0 && (eh.flags & DFB_TRISC_MY_PRODUCER_ROLE) != 0;
+            ((eh.flags & DFB_HART_FLAG_IS_PRODUCER) != 0) && ((eh.flags & DFB_TRISC_MY_PRODUCER_ROLE) != 0);
 #else
         const bool inits_producer = (eh.flags & DFB_HART_FLAG_IS_PRODUCER) != 0;
 #endif

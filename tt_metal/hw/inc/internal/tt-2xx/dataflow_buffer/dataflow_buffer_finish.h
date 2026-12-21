@@ -84,8 +84,8 @@ FORCE_INLINE void dfb_dm_kernel_exit(uint32_t hartid, volatile uint8_t* run_stat
         implicit_mask |= 1u << d;
         for (uint8_t i = 0; i < intf.num_txn_ids; i++) {
             const uint32_t trid = intf.txn_ids[i];
-            while (__builtin_riscv_ttrocc_cmdbuf_tr_ack_trid(OVERLAY_RD_CMD_BUF, trid) != 0 ||
-                   __builtin_riscv_ttrocc_cmdbuf_wr_sent_trid(OVERLAY_WR_CMD_BUF, trid) != 0) {
+            while ((__builtin_riscv_ttrocc_cmdbuf_tr_ack_trid(OVERLAY_RD_CMD_BUF, trid) != 0) ||
+                   (__builtin_riscv_ttrocc_cmdbuf_wr_sent_trid(OVERLAY_WR_CMD_BUF, trid) != 0)) {
             }
         }
         DFBImplicitProgress& progress = g_dfb_progress[d];
@@ -196,7 +196,7 @@ inline void dfb_dm0_flush_side(uint32_t side_trids, bool is_producer) {
         uint32_t owed = loop * per_tc;
         uint32_t rr_rem = 0;
         if (flags & DFB_DM0_FINISH_FLAG_BROADCAST) {
-            owed = owed * num_tcs + pos;
+            owed = (owed * num_tcs) + pos;
         } else if (flags & DFB_DM0_FINISH_FLAG_SPLIT) {
             owed += pos / num_tcs;
         } else if (pos != 0) {
@@ -214,7 +214,7 @@ inline void dfb_dm0_flush_side(uint32_t side_trids, bool is_producer) {
             }
             const dfb::PackedTileCounter ptc = desc.tile_counters[counter];
             const uint64_t tc_base =
-                dfb::get_tensix_id(ptc) * LLK_REG_SIZE + dfb::get_counter_id(ptc) * COUNTER_REG_SIZE;
+                (dfb::get_tensix_id(ptc) * LLK_REG_SIZE) + (dfb::get_counter_id(ptc) * COUNTER_REG_SIZE);
             const uint16_t actual = static_cast<uint16_t>(overlay::fast_llk_reg_read(tc_base + read_reg));
             // Modular: negative means the counter is behind what this issuer moved. Valid while the counter and
             // `expected` are less than 2^15 apart.
