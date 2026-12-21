@@ -6,9 +6,8 @@
 
 constexpr uint32_t slots = get_compile_time_arg_val(0);
 constexpr uint32_t capacity = get_compile_time_arg_val(1);
-constexpr uint32_t ratio = get_compile_time_arg_val(2);
-constexpr uint32_t width = get_compile_time_arg_val(3);
-constexpr auto meta_args = TensorAccessorArgs<4>();
+constexpr uint32_t width = get_compile_time_arg_val(2);
+constexpr auto meta_args = TensorAccessorArgs<3>();
 constexpr auto new_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto store_args = TensorAccessorArgs<new_args.next_compile_time_args_offset()>();
 constexpr auto live_args = TensorAccessorArgs<store_args.next_compile_time_args_offset()>();
@@ -23,8 +22,8 @@ void kernel_main() {
     auto* words = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(buf);
     noc_async_read(meta.get_noc_addr(0), buf, 12);
     noc_async_read_barrier();
-    const uint32_t slot = words[0], first = words[1] / ratio, stop = words[2] / 64 * 64 / ratio;
-    if (slot >= slots || stop > capacity || stop > first + 5120 / ratio) {
+    const uint32_t slot = words[0], first = words[1] / 2, stop = words[2] / 64 * 32;
+    if (slot >= slots || stop > capacity || stop > first + 2560) {
         return;
     }
     // Each worker owns a disjoint subset of history positions. Copy previous rows

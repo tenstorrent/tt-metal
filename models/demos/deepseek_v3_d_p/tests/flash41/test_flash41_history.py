@@ -17,6 +17,21 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.residual import FlashResidual,
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 
 
+def test_stage_history_bounds(expect_error):
+    """Shape validation precedes device dispatch. Terminal rows go directly to publication."""
+    stage = ttnn.experimental.deepseek_prefill.stage_flash_history
+    record = ttnn.from_torch(torch.tensor([0, 0, 5120]).view(1, 1, 1, 3), dtype=ttnn.uint32)
+
+    def rows(n):
+        return ttnn.from_torch(torch.zeros(1, 1, n, 128, dtype=torch.bfloat16))
+
+    full, pairs = rows(5120), rows(2560)
+    with expect_error(RuntimeError, "Expected 2560 paired history rows"):
+        stage(record, full, full, full)
+    with expect_error(RuntimeError, "Insufficient active history capacity"):
+        stage(record, pairs, full, pairs)
+
+
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
