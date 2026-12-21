@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Read published Flash cache records and compare with calibrated references."""
 
+import hashlib
 import json
 
 import pytest
@@ -11,6 +12,8 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.runners.migration import serialize_device_map
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy, nrmse
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import RECORDS
 
 
 def decode_record(raw, index):
@@ -35,11 +38,26 @@ def comparison_errors(golden, drift, layer, kind, got, start, end):
         target = f.get_slice(f"{kind}_cache_layer_{layer}")
         want = target[:] if kind == "window_kv" else target[start:end]
     assert want.shape == got.shape
-    for interval in (slice(None, -64), slice(-64, None)):
-        x, y = got[:, interval].flatten(), want[:, interval].float().flatten()
-        score = torch.corrcoef(torch.stack((x, y)))[0, 1].item()
-        if not score >= limit:
-            yield f"{kind} layer {layer} rows {start}-{end} {interval} PCC {score} below {limit}"
+    for channels, interval in (("nonrotary", slice(None, -64)), ("rotary", slice(-64, None))):
+        name = f"{kind} layer {layer} rows {start}-{end} {channels}"
+        expected, actual = want[:, interval].float(), got[:, interval]
+        result = measure_accuracy(expected, actual, name=name, pcc_threshold=limit, nrmse_threshold=None)
+        if result.failures:
+            yield "; ".join(result.failures)
+            continue
+        rows = nrmse(expected, actual, slice_dim=0)
+        print(
+            f"[SC1 calibration] {name} group={result.nrmse:.8f} worst={rows.max().item():.8f} row={rows.argmax().item()}",
+            flush=True,
+        )
+
+
+def final_digest(raw: bytes, index: bool, label: str) -> bytes:
+    """Only finite, nonempty published output can certify a completed workload."""
+    values = decode_record(raw, index)
+    assert torch.isfinite(values).all(), f"Nonfinite final output in {label}"
+    assert values.count_nonzero(), f"All-zero final output in {label}"
+    return hashlib.sha256(raw).digest()
 
 
 class RecordReader:
@@ -63,3 +81,15 @@ class RecordReader:
                     pytest.fail(f"Replica mismatch at {cid}, layer {layer}, slot {slot}, position {pos}")
             assert first is not None
             yield first
+
+    def final_records(self, slot, start, end):
+        states = {}
+        for cid, r in enumerate(RECORDS):
+            for layer in r.layers:
+                if r.snapshot and layer >= 20:
+                    continue
+                lo, hi = (0, 128) if r.snapshot else (start, end)
+                raw = b"".join(self.read(cid, layer, slot, lo, hi))
+                label = f"{r.name} layer {layer} slot {slot} [{lo}, {hi})"
+                states[cid, layer] = final_digest(raw, r.row_bytes == 192, label)
+        return states

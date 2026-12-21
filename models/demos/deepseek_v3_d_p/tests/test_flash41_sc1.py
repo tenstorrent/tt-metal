@@ -337,19 +337,6 @@ def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
         runtime.set_layer_completion_sink(sink)
         reader = RecordReader(cache, tmp_path)
 
-        def final_records(slot, start, end):
-            states = {}
-            for cid, r in enumerate(RECORDS):
-                for layer in r.layers:
-                    if r.snapshot and layer >= 20:
-                        continue
-                    lo, hi = (0, 128) if r.snapshot else (start, end)
-                    raw = b"".join(reader.read(cid, layer, slot, lo, hi))
-                    values = decode_record(raw, r.row_bytes == 192)
-                    assert torch.isfinite(values).all() and values.count_nonzero()
-                    states[cid, layer] = hashlib.sha256(raw).digest()
-            return states
-
         def check(want, got):
             changed = [key for key in want if want[key] != got.get(key)]
             if changed:
@@ -366,13 +353,13 @@ def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
             result[name] = summarize(records, times)
             (out / f"{name}-probe.json").write_text(json.dumps(result[name], allow_nan=False) + "\n")
             if name == "turns":
-                untouched = final_records(1, 8192, 8256)
+                untouched = reader.final_records(1, 8192, 8256)
             else:
-                check(untouched, final_records(1, 8192, 8256))
+                check(untouched, reader.final_records(1, 8192, 8256))
             slot, start, end = requests[-1]
-            last = final_records(slot, start, end)
+            last = reader.final_records(slot, start, end)
             _send(runtime, cache, sink, len(requests), payloads[-1])
-            check(last, final_records(slot, start, end))
+            check(last, reader.final_records(slot, start, end))
             print(f"[SC1] capacity {name} repeated final records matched", flush=True)
             _memory(mesh_device, name)
         (out / "workload.json").write_text(json.dumps(result, allow_nan=False) + "\n")
@@ -381,7 +368,7 @@ def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
 
 
 @pytest.mark.skipif(not os.getenv("FLASH_SC1_PROBE_IDS"), reason="Select the dedicated SC1 performance run")
-def test_stage_probes(mesh_device, trace, monkeypatch):
+def test_stage_probes(mesh_device, trace, monkeypatch, tmp_path):
     """GLM-5.3 SC1 probe schedule on 204 full chunks of continuous Flash-tokenized text."""
     from models.demos.deepseek_v3_d_p.tests.flash41.metrics import PROBE_COUNT, WARMUP_CHUNKS
 
@@ -404,6 +391,8 @@ def test_stage_probes(mesh_device, trace, monkeypatch):
             if (i + 1) % 32 == 0:
                 print(f"[SC1] probes {i+1}/{PROBE_COUNT}", flush=True)
         rec = measure(times, trace, probes=True)
+        # Read the final published chunk only after all completion timestamps are fixed.
+        RecordReader(cache, tmp_path).final_records(0, count - CHUNK, count)
         rec.update(warmup_chunks=WARMUP_CHUNKS, source=Path(os.environ["FLASH_SC1_PROBE_IDS"]).name)
         mode = "trace" if trace else "eager"
         dest = Path(os.environ["FLASH_SC1_METRICS_DIR"]) / f"{mode}.json"

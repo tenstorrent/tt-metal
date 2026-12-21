@@ -125,7 +125,7 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
             adapter.build_runtime(mesh_device=None, hf_config=None, params=replace(params, **bad))
 
 
-def test_native_cache_comparison():
+def test_native_cache_comparison(expect_error):
     import json
     import os
     from pathlib import Path
@@ -133,7 +133,7 @@ def test_native_cache_comparison():
     import torch
     from safetensors import safe_open
 
-    from models.demos.deepseek_v3_d_p.tests.flash41.records import comparison_errors, decode_record
+    from models.demos.deepseek_v3_d_p.tests.flash41.records import comparison_errors, decode_record, final_digest
 
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires s56320 reference")
@@ -159,3 +159,10 @@ def test_native_cache_comparison():
                 got = decode_record(raw.numpy().tobytes(), kind == "index_k")
                 assert not list(comparison_errors(root, drift, layer, kind, got, 0, end))
                 assert len(list(comparison_errors(root, drift, layer, kind, -got, 0, end))) == 2
+                # Corrupt only the last row in each physical output format.
+                if kind == "index_k":
+                    raw[-1, 0] = 0x7F  # E4M3 NaN
+                else:
+                    raw.view(torch.bfloat16)[-1, -1] = torch.nan
+                with expect_error(AssertionError, "Nonfinite final output"):
+                    final_digest(raw.numpy().tobytes(), kind == "index_k", key)
