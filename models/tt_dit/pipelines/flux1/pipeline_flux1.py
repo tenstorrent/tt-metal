@@ -34,91 +34,21 @@ if TYPE_CHECKING:
 
 _VAE_SCALE_FACTOR = 16
 
-# Flux1's pipeline config per chip type and mesh shape, every key on every row.
+# Flux1's pipeline config per chip type and mesh shape, every key on every row (Flux1PipelineConfig.default keywords).
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (1, 2): {
-        "sp": (1, 0),
-        "tp": (2, 1),
-        "encoder_tp": (2, 1),
-        "vae_tp": (2, 1),
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
-    (2, 2): {
-        "sp": (2, 0),
-        "tp": (2, 1),
-        "encoder_tp": (2, 1),
-        "vae_tp": (2, 1),
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
-    (1, 4): {
-        "sp": (1, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "vae_tp": (4, 1),
-        "num_links": 1,
-        "topology": ttnn.Topology.Linear,
-    },
-    (2, 4): {
-        "sp": (2, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "vae_tp": (4, 1),
-        "num_links": 1,
-        "topology": ttnn.Topology.Linear,
-    },
-    (4, 4): {
-        "sp": (4, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "vae_tp": (4, 1),
-        "num_links": 1,
-        "topology": ttnn.Topology.Linear,
-    },
-    (4, 8): {
-        "sp": (4, 0),
-        "tp": (8, 1),
-        "encoder_tp": (4, 0),
-        "vae_tp": (4, 0),
-        "num_links": 4,
-        "topology": ttnn.Topology.Linear,
-    },
+    (1, 2): dict(sp=(1, 0), tp=(2, 1), encoder_tp=(2, 1), vae_tp=(2, 1), num_links=2, topology=ttnn.Topology.Linear),
+    (2, 2): dict(sp=(2, 0), tp=(2, 1), encoder_tp=(2, 1), vae_tp=(2, 1), num_links=2, topology=ttnn.Topology.Linear),
+    (1, 4): dict(sp=(1, 0), tp=(4, 1), encoder_tp=(4, 1), vae_tp=(4, 1), num_links=1, topology=ttnn.Topology.Linear),
+    (2, 4): dict(sp=(2, 0), tp=(4, 1), encoder_tp=(4, 1), vae_tp=(4, 1), num_links=1, topology=ttnn.Topology.Linear),
+    (4, 4): dict(sp=(4, 0), tp=(4, 1), encoder_tp=(4, 1), vae_tp=(4, 1), num_links=1, topology=ttnn.Topology.Linear),
+    (4, 8): dict(sp=(4, 0), tp=(8, 1), encoder_tp=(4, 0), vae_tp=(4, 0), num_links=4, topology=ttnn.Topology.Linear),
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    (1, 2): {
-        "sp": (1, 0),
-        "tp": (2, 1),
-        "encoder_tp": (2, 1),
-        "vae_tp": (2, 1),
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
-    (2, 2): {
-        "sp": (2, 0),
-        "tp": (2, 1),
-        "encoder_tp": (2, 1),
-        "vae_tp": (2, 1),
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
-    (2, 4): {
-        "sp": (2, 0),
-        "tp": (4, 1),
-        "encoder_tp": (4, 1),
-        "vae_tp": (4, 1),
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
-    (4, 8): {
-        "sp": (4, 0),
-        "tp": (8, 1),
-        "encoder_tp": (4, 0),
-        "vae_tp": (4, 0),
-        "num_links": 2,
-        "topology": ttnn.Topology.Linear,
-    },
+    (1, 2): dict(sp=(1, 0), tp=(2, 1), encoder_tp=(2, 1), vae_tp=(2, 1), num_links=2, topology=ttnn.Topology.Linear),
+    (2, 2): dict(sp=(2, 0), tp=(2, 1), encoder_tp=(2, 1), vae_tp=(2, 1), num_links=2, topology=ttnn.Topology.Linear),
+    (2, 4): dict(sp=(2, 0), tp=(4, 1), encoder_tp=(4, 1), vae_tp=(4, 1), num_links=2, topology=ttnn.Topology.Linear),
+    (4, 8): dict(sp=(4, 0), tp=(8, 1), encoder_tp=(4, 0), vae_tp=(4, 0), num_links=2, topology=ttnn.Topology.Linear),
 }
 
 
