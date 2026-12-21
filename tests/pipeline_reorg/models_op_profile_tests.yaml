@@ -278,7 +278,7 @@
   cmd: |
     export HF_HUB_OFFLINE=0 HF_HOME=/mnt/MLPerf/huggingface HF_HUB_CACHE=/mnt/MLPerf/huggingface/hub HF_DATASETS_CACHE=/tmp/huggingface/datasets
     unset CI
-    bash tests/scripts/run_op_profile.sh whisper 20000 "pytest --timeout=600 models/demos/audio/whisper/demo/demo.py --input-path=models/demos/audio/whisper/demo/dataset/conditional_generation -k 'test_demo_for_conditional_generation and not dataset and distil-large-v3-1-2 and True-False-None-False-0.0-None-None-None-False'"
+    bash tests/scripts/run_op_profile.sh whisper 20000 "pytest --timeout=600 models/demos/audio/whisper/demo/demo.py --input-path=models/demos/audio/whisper/demo/dataset/conditional_generation -k 'test_demo_for_conditional_generation and not conditional_generation_dataset and distil-large-v3-1-2 and True-False-None-False-0.0-None-None-None-False'"
   model: stage1/whisper
   skus:
     bh_p150:
