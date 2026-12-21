@@ -186,7 +186,7 @@ class Attention1DConfig:
     prefill_xqkv_prg_config: Callable[
         [int], ttnn.MatmulMultiCoreReuseMultiCastProgramConfig
     ] | None = None  # f(seq_len)
-    prefill_sdpa_prg_config: Callable[[int, int | None], ttnn.SDPAProgramConfig] | None = None  # f(seq_len, chunk_size)
+    prefill_sdpa_prg_config: Callable[..., ttnn.SDPAProgramConfig] | None = None  # f(seq_len, chunk_start_idx, batch=1)
     prefill_wo_prg_config: Callable[[int], ttnn.MatmulMultiCoreReuseMultiCastProgramConfig] | None = None  # f(seq_len)
     prefill_kv_memcfg: Callable[[int], ttnn.MemoryConfig] | None = None  # f(seq_len) for KV cache write
 
@@ -575,7 +575,7 @@ class Attention1D(LightweightModule):
                 sliding_window_size=cfg.sliding_window,
                 scale=cfg.scale,
                 compute_kernel_config=cfg.sdpa_prefill_compute_kernel_cfg,
-                program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None),
+                program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None, batch_size),
             )
 
         ttnn.deallocate(q_heads_sdpa)
@@ -1785,10 +1785,12 @@ def _resolve_attention1d_config(config: Attention1DConfig) -> Attention1DConfig:
     if config.prefill_sdpa_prg_config is None:
 
         @lru_cache
-        def sdpa_prg_config(seq_len: int, chunk_start_idx: int | None):
+        def sdpa_prg_config(seq_len: int, chunk_start_idx: int | None, batch: int = 1):
             grid = (8, 8)
-            # Quasar: 256-row chunks once their causal Q-chunk pairs, n_local_heads * seq_len / 512, fill the grid
-            big = seq_len >= 2048 or (quasar and n_local_heads * seq_len >= 512 * grid[0] * grid[1])
+            # Quasar: 256-row chunks once batch * n_local_heads * seq_len / 512 causal Q-chunk pairs fill the grid
+            big = seq_len >= 2048 or (
+                quasar and seq_len >= 512 and batch * n_local_heads * seq_len >= 512 * grid[0] * grid[1]
+            )
             q_chunk = 256 if big else 128 if quasar else 64
             k_chunk = 256 if big else 128 if quasar else 64
 

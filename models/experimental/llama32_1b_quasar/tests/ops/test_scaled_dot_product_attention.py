@@ -13,7 +13,7 @@ Model call site (modules/attention/attention_1d.py:566-575, prefill_forward):
         sliding_window_size=cfg.sliding_window,   # None for Llama-3.2-1B
         scale=cfg.scale,                          # head_dim ** -0.5
         compute_kernel_config=cfg.sdpa_prefill_compute_kernel_cfg,
-        program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None),
+        program_config=cfg.prefill_sdpa_prg_config(per_user_seq_len, None, batch_size),
     )
 
 GQA: 32 query heads, 8 kv heads (head_dim 64). Reference is torch SDPA with the
