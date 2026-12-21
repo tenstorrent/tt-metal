@@ -97,6 +97,11 @@ def _golden_function_complex_tensor(real, imag, *args, **kwargs):
     import torch
 
     # The op returns a ComplexTensor wrapping (real, imag); the golden is the equivalent complex-valued tensor.
+    # torch.complex requires matching float16, float32, or float64 components.
+    if real.dtype != imag.dtype or real.dtype not in (torch.float16, torch.float32, torch.float64):
+        dtype = torch.float64 if torch.float64 in (real.dtype, imag.dtype) else torch.float32
+        real = real.to(dtype)
+        imag = imag.to(dtype)
     return torch.complex(real, imag)
 
 
