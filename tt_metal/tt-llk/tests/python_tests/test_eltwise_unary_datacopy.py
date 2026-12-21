@@ -35,6 +35,7 @@ from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_variant_parameters import (
+    DATACOPY_FLAG,
     DATACOPY_RECONFIG_FROM_16B,
     DATACOPY_Z_STRIDE_PER_TILE,
     DEST_INDEX,
@@ -47,6 +48,7 @@ from helpers.test_variant_parameters import (
     REINIT_PER_TILE,
     TILE_COUNT,
     TILIZE,
+    UNPACK_BLOCK,
     generate_input_dim,
 )
 from helpers.tile_constants import get_tile_params
@@ -182,6 +184,22 @@ DATACOPY_SUB_BYTE_SWEEP = dict(
     input_dimensions=[[32, 32], [64, 64], [32, 256], [128, 256]],
 )
 
+# The shape whose DEST blocks are full (8 tiles at 16 bit, 4 at 32 bit).
+DATACOPY_BLOCK_SWEEP = dict(
+    formats=DATACOPY_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[16, 16], [16, 32], [32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[128, 256]],
+)
+DATACOPY_SUB_BYTE_BLOCK_SWEEP = dict(
+    formats=SUB_BYTE_DATACOPY_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
+    tile_dimensions=[[32, 32]],
+    tilize=Tilize.No,
+    input_dimensions=[[128, 256]],
+)
+
 
 # These copies start with the Src zero flag at preserve (PRESERVE_ZERO_FLAG_FIRST),
 # so only the copy init's flush turns an fp8 zero into +0.0 rather than 2^-15 in
@@ -239,6 +257,7 @@ def _run_unary_datacopy_test(
     loop_factor: int = 1,
     z_stride_per_tile=None,  # None: the kernel's default
     reconfig_from_16b: bool = False,  # srcA configured for Float16_b, then reconfigured to the operand's format
+    unpack_block: bool = False,
 ):
     """Shared body for the unary datacopy tests.
 
@@ -300,6 +319,17 @@ def _run_unary_datacopy_test(
         blocks_calculation_algorithm,
     )
 
+    # Blocks of two or more tiles pack with one block run under the block unpack; uncompressed four-face
+    # tiles lie back to back in L1 like CB pages, so the block unpack walks from one into the next.
+    pack_block = unpack_block and num_tiles_in_block > 1
+    back_to_back = (
+        unpack_block
+        and num_faces == 4
+        and not unpack_to_dest
+        and not formats.input_format.is_block_float()
+        and not formats.input_format.is_mx_format()
+    )
+
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
 
@@ -323,6 +353,15 @@ def _run_unary_datacopy_test(
                 else [DATACOPY_Z_STRIDE_PER_TILE(z_stride_per_tile)]
             ),
             *([DATACOPY_RECONFIG_FROM_16B()] if reconfig_from_16b else []),
+            UNPACK_BLOCK(unpack_block),  # always present: one report schema
+            *[
+                DATACOPY_FLAG(name)
+                for name, on in (
+                    ("DATACOPY_PACK_BLOCK", pack_block),
+                    ("DATACOPY_TILES_BACK_TO_BACK", back_to_back),
+                )
+                if on
+            ],
         ],
         "runtimes": [
             DEST_INDEX(0),
@@ -475,4 +514,45 @@ def test_eltwise_unary_datacopy_z_stride_after_reconfig(
         input_dimensions,
         z_stride_per_tile=z_stride_per_tile,
         reconfig_from_16b=True,
+    )
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_BLOCK_SWEEP)
+def test_eltwise_unary_datacopy_block(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        DestSync.Half,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        unpack_block=True,
+    )
+
+
+@skip_for_wormhole
+@parametrize(**DATACOPY_SUB_BYTE_BLOCK_SWEEP)
+def test_eltwise_unary_datacopy_sub_byte_bfp_block(
+    formats,
+    dest_acc,
+    tile_dimensions,
+    tilize,
+    input_dimensions,
+):
+    _run_unary_datacopy_test(
+        formats,
+        dest_acc,
+        DestSync.Half,
+        tile_dimensions,
+        tilize,
+        input_dimensions,
+        quantize_golden_input=True,
+        unpack_block=True,
     )
