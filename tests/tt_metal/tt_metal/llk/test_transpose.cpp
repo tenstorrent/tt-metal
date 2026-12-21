@@ -17,6 +17,7 @@
 #include "impl/program/program_impl.hpp"
 #include <map>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -539,6 +540,52 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeGolden) {
         /*fp32_dest_acc_en=*/false,
         "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp");
     unit_tests::compute::transpose::validate_transpose_wh(src, shape, result, tt::DataFormat::Float16_b);
+}
+
+// ============================================================================
+// Id-free (2.0) transpose of Int8/UInt8: compile-time contract test; the programs are never launched. An Int8/UInt8
+// A2D datacopy needs FP32 Dest, so the 2.0 llk_math_eltwise_unary_datacopy_init must reject a 16-bit Dest build with
+// its static_assert, and the FP32 Dest build of the same kernel must compile. The failing build is matched on the
+// static_assert message so an unrelated compile error cannot satisfy the test.
+// ============================================================================
+TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeInt8RequiresFp32Dest) {
+    struct Case {
+        tt::DataFormat data_format;
+        bool fp32_dest_acc_en;
+        bool must_compile;
+    };
+    for (const Case c :
+         {Case{tt::DataFormat::Int8, false, false},
+          Case{tt::DataFormat::UInt8, false, false},
+          Case{tt::DataFormat::Int8, true, true},
+          Case{tt::DataFormat::UInt8, true, true}}) {
+        SCOPED_TRACE(
+            ::testing::Message() << "data_format=" << c.data_format << " fp32_dest_acc_en=" << c.fp32_dest_acc_en);
+        Program program = CreateProgram(this->device());
+        const CoreCoord core{0, 0};
+        const std::uint32_t tile_bytes = tt::tile_size(c.data_format);
+        for (const auto cb : {tt::CBIndex::c_0, tt::CBIndex::c_16}) {
+            CreateCircularBuffer(
+                program, core, CircularBufferConfig(tile_bytes, {{cb, c.data_format}}).set_page_size(cb, tile_bytes));
+        }
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp",
+            core,
+            ComputeConfig{.fp32_dest_acc_en = c.fp32_dest_acc_en, .compile_args = {1}});
+        if (c.must_compile) {
+            EXPECT_NO_THROW(program.impl().compile(&this->device()));
+        } else {
+            try {
+                program.impl().compile(&this->device());
+                ADD_FAILURE() << "16-bit Dest build of an Int8/UInt8 A2D datacopy compiled";
+            } catch (const std::runtime_error& e) {
+                EXPECT_NE(
+                    std::string(e.what()).find("A2D datacopy of Int8/UInt8 requires FP32 Dest mode"), std::string::npos)
+                    << e.what();
+            }
+        }
+    }
 }
 
 }  // namespace tt::tt_metal
