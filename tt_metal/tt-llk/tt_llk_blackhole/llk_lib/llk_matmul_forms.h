@@ -1631,7 +1631,7 @@ constexpr bool matmul_main_section_end(
     return false;
 }
 
-// Tiny tile cells (in0 height under 32) where the keyed forms and the tiny module's extra keys read slower than main's: they keep main's unpack and math form.
+// Tiny tile cells (in0 height or in1 width under 32) where the keyed forms and the tiny module's extra keys read slower than main's: they keep main's unpack and math form.
 struct matmul_tiny_main_cell
 {
     MathFidelity fidelity;
@@ -1643,7 +1643,46 @@ struct matmul_tiny_main_cell
     std::uint8_t r0, c1, rt, ct, kt;
 };
 
-inline constexpr std::array<matmul_tiny_main_cell, 0> matmul_tiny_main_cells{};
+inline constexpr matmul_tiny_main_cell matmul_tiny_main_cells[] = {
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Bfp4_b, 4, 32, 1, 4, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Bfp4_b, 4, 32, 1, 4, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Bfp4_b, 8, 32, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Bfp4_b, 4, 32, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Bfp4_b, 4, 32, 1, 4, 1},
+    {MathFidelity::HiFi2, true, false, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Bfp4_b, 16, 32, 1, 8, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Bfp4_b, 4, 32, 2, 2, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Bfp4_b, 8, 32, 1, 4, 1},
+    {MathFidelity::HiFi2, true, false, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Bfp4_b, 16, 32, 1, 8, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Bfp4_b, 4, 32, 2, 2, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Float32, 8, 32, 2, 2, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Float32, 4, 32, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Float32, 2, 32, 2, 2, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Float16_b, 2, 32, 1, 4, 1},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Float16_b, 4, 16, 1, 4, 1},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Float16_b, 8, 32, 1, 4, 1},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Float16_b, 16, 16, 1, 4, 1},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Float16_b, 32, 16, 1, 4, 1},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Bfp4_b, 4, 32, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Bfp8_b, 2, 16, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Bfp8_b, 8, 32, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Bfp8_b, 32, 16, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Float16_b, 2, 32, 2, 2, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Float16_b, 8, 16, 2, 2, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Float16_b, 16, 16, 2, 2, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Bfp4_b, 8, 32, 2, 2, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Bfp4_b, 16, 16, 2, 2, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp4_b, DataFormat::Bfp4_b, 16, 32, 2, 2, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Bfp4_b, 8, 16, 2, 2, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Float32, DataFormat::Bfp4_b, 8, 32, 2, 2, 4},
+    {MathFidelity::HiFi2, true, false, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Bfp8_b, 16, 16, 1, 4, 4},
+    {MathFidelity::HiFi2, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Bfp8_b, 16, 16, 1, 4, 4},
+    {MathFidelity::HiFi2, true, false, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Bfp8_b, 16, 32, 1, 4, 4},
+    {MathFidelity::LoFi, true, false, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Bfp4_b, 4, 16, 2, 2, 4},
+    {MathFidelity::LoFi, true, false, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Bfp4_b, 4, 16, 1, 4, 1},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Bfp8_b, DataFormat::Bfp4_b, 4, 16, 2, 2, 4},
+    {MathFidelity::LoFi, true, true, DataFormat::Float32, DataFormat::Float16_b, DataFormat::Bfp4_b, 4, 16, 1, 4, 1},
+    {MathFidelity::LoFi, true, false, DataFormat::Float16_b, DataFormat::Bfp8_b, DataFormat::Bfp4_b, 16, 32, 1, 4, 4},
+};
 
 constexpr bool matmul_tiny_main_form(const MathFidelity fidelity, const bool half_sync, const bool fp32_acc, const DataFormat in1, const DataFormat in0, const DataFormat out,
                                      const std::uint32_t r0, const std::uint32_t c1, const std::uint32_t rt, const std::uint32_t ct, const std::uint32_t kt)
@@ -1714,7 +1753,82 @@ struct matmul_forced_form_cell
     bool in0_only = false;        // the input format must be that of in0, not in1
 };
 
-inline constexpr std::array<matmul_forced_form_cell, 0> matmul_forced_form_cells{};
+// clang-format off
+inline constexpr matmul_forced_form_cell matmul_forced_form_cells[] = {
+    // LoFi, 16-bit DEST, one DEST section, a 1x8 block of a Float16_b in1 against a Float32 in0 over 8 k steps to Bfp8_b (static throttle 3): the table's form
+    // reads behind main
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 8, .max_k = 8, .fp32_dest = false,
+     .in = DataFormat::Float32, .out = DataFormat::Bfp8_b, .pack = DataFormat::Bfp8_b,
+     .min_w = 8, .max_w = 8, .min_h = 1, .wide = true, .form = 'h', .sections = 1, .max_h = 1, .in0_only = true},
+    // LoFi, 16-bit DEST, one DEST section, a 1x7 block over 8 k steps of a Bfp8 in0 under a Float16 in1 to a Bfp8 output: the opt-in row MOP reads
+    // behind main at half sync and at full sync (the 1x6 and 1x8 blocks gain from it); the hoisted rows form reads ahead of main at both
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 8, .max_k = 8, .fp32_dest = false,
+     .in = DataFormat::Bfp8, .out = DataFormat::Bfp8, .pack = DataFormat::Bfp8,
+     .min_w = 7, .max_w = 7, .min_h = 1, .wide = true, .form = 'R', .sections = 1, .max_h = 1, .in0_only = true},
+    {.fidelity = MathFidelity::LoFi, .sync = 1, .min_k = 8, .max_k = 8, .fp32_dest = false,
+     .in = DataFormat::Bfp8, .out = DataFormat::Bfp8, .pack = DataFormat::Bfp8,
+     .min_w = 7, .max_w = 7, .min_h = 1, .wide = true, .form = 'R', .sections = 1, .max_h = 1, .in0_only = true},
+    // Float32 to Bfp8_b at LoFi, one k step, 32-bit DEST: the 2x2 block reads behind main on the per row unpack; the four tile row and
+    // column blocks lose with the hoisted form
+    // (one DEST section only: with 4 sections the hoisted form reads behind main on the math sweep)
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 1, .max_k = 1, .fp32_dest = true,
+     .in = DataFormat::Float32, .out = DataFormat::Bfp8_b, .pack = DataFormat::Bfp8_b,
+     .min_w = 2, .max_w = 0xFFFF, .min_h = 2, .wide = false, .form = 'R', .sections = 1},
+    // Bfp8_b to Float32 at LoFi, two to four k steps, 16-bit DEST: the rows form reads behind main from a 4 tile width (the
+    // tile form stays close to it); the 3 tile width takes the hoisted tile form; the tall blocks keep the tile form
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 2, .max_k = 4, .fp32_dest = false,
+     .in = DataFormat::Bfp8_b, .out = DataFormat::Float32, .pack = DataFormat::Float32,
+     .min_w = 4, .max_w = 0xFFFF, .min_h = 1, .wide = true, .form = 'R'},
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 2, .max_k = 4, .fp32_dest = false,
+     .in = DataFormat::Bfp8_b, .out = DataFormat::Float32, .pack = DataFormat::Float32,
+     .min_w = 3, .max_w = 3, .min_h = 1, .wide = true, .form = 'h'},
+    // Bfp8_b to Float32 at HiFi4, one k step, 16-bit DEST: the hoisted tile form on the wide blocks (the tall blocks lose with it)
+    // (one DEST section: the blocks the sweeps run)
+    {.fidelity = MathFidelity::HiFi4, .sync = 0, .min_k = 1, .max_k = 1, .fp32_dest = false,
+     .in = DataFormat::Bfp8_b, .out = DataFormat::Float32, .pack = DataFormat::Float32,
+     .min_w = 1, .max_w = 0xFFFF, .min_h = 1, .wide = true, .form = 'h', .sections = 1},
+    // The rows form without the hoisted unpack ('r'; the kernels' own row MOP stays) where the hoisted unpack of the table's form reads slower than
+    // main on the tt-llk dyn harness and the unhoisted one does not; the single core ttnn cells among them (Bfp8_b HiFi2 4x2, Float16_b HiFi2 8x1 at
+    // half sync) read the same either way
+    // Bfp8_b HiFi2, a 4 by 2 block over 2 to 32 k steps, at half sync
+    {.fidelity = MathFidelity::HiFi2, .sync = 0, .min_k = 2, .max_k = 32, .fp32_dest = false,
+     .in = DataFormat::Bfp8_b, .out = DataFormat::Bfp8_b, .pack = DataFormat::Bfp8_b,
+     .min_w = 2, .max_w = 2, .min_h = 4, .wide = false, .form = 'r', .sections = 0, .max_h = 4},
+    // Bfp8_b to Float32 at HiFi2, half sync, one k step, 16-bit DEST, a single tile: the table's form reads behind main
+    {.fidelity = MathFidelity::HiFi2, .sync = 0, .min_k = 1, .max_k = 1, .fp32_dest = false,
+     .in = DataFormat::Bfp8_b, .out = DataFormat::Float32, .pack = DataFormat::Float32,
+     .min_w = 1, .max_w = 1, .min_h = 1, .wide = false, .form = 'r', .sections = 0, .max_h = 1, .in0_only = true},
+    // Float16_b HiFi4 at half sync over 2 to 4 k steps, a single tile
+    {.fidelity = MathFidelity::HiFi4, .sync = 0, .min_k = 2, .max_k = 4, .fp32_dest = false,
+     .in = DataFormat::Float16_b, .out = DataFormat::Float16_b, .pack = DataFormat::Float16_b,
+     .min_w = 1, .max_w = 1, .min_h = 1, .wide = false, .form = 'r', .sections = 0, .max_h = 1},
+    // Float16_b HiFi2 at half sync over 2 to 4 k steps, an 8 tile column; LoFi over 32 k steps, 8x1 and 4x2 blocks
+    {.fidelity = MathFidelity::HiFi2, .sync = 0, .min_k = 2, .max_k = 4, .fp32_dest = false,
+     .in = DataFormat::Float16_b, .out = DataFormat::Float16_b, .pack = DataFormat::Float16_b,
+     .min_w = 1, .max_w = 1, .min_h = 8, .wide = false, .form = 'r', .sections = 0, .max_h = 8},
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 32, .max_k = 32, .fp32_dest = false,
+     .in = DataFormat::Float16_b, .out = DataFormat::Float16_b, .pack = DataFormat::Float16_b,
+     .min_w = 1, .max_w = 1, .min_h = 8, .wide = false, .form = 'r', .sections = 0, .max_h = 8},
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 32, .max_k = 32, .fp32_dest = false,
+     .in = DataFormat::Float16_b, .out = DataFormat::Float16_b, .pack = DataFormat::Float16_b,
+     .min_w = 2, .max_w = 2, .min_h = 4, .wide = false, .form = 'r', .sections = 0, .max_h = 4},
+    // LoFi, 16-bit DEST, one DEST section, a 2x2 block of 8 k steps with a Float16_b input to Bfp8_b: the hoisted tile form reads ahead of the
+    // per-row unpack on the twins, and takes the static throttle 2 cell closer to main
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 8, .max_k = 8, .fp32_dest = false,
+     .in = DataFormat::Float16_b, .out = DataFormat::Bfp8_b, .pack = DataFormat::Bfp8_b,
+     .min_w = 2, .max_w = 2, .min_h = 2, .wide = true, .form = 'h', .sections = 1, .max_h = 2},
+    // LoFi, 32-bit DEST, a 2x2 block of one k step of a Float32 input to Float16_b (static throttle 2): the per-row unpack reads behind main, the
+    // hoisted tile form 0.08 ahead
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 1, .max_k = 1, .fp32_dest = true,
+     .in = DataFormat::Float32, .out = DataFormat::Float16_b, .pack = DataFormat::Float16_b,
+     .min_w = 2, .max_w = 2, .min_h = 2, .wide = true, .form = 'h', .sections = 1, .max_h = 2},
+    // LoFi, 32-bit DEST, a 2x1 block of one k step against a Bfp8_b in0 to Bfp4_b: the table's hoisted rows form reads behind main at every code
+    // position
+    {.fidelity = MathFidelity::LoFi, .sync = 0, .min_k = 1, .max_k = 1, .fp32_dest = true,
+     .in = DataFormat::Bfp8_b, .out = DataFormat::Bfp4_b, .pack = DataFormat::Bfp4_b,
+     .min_w = 1, .max_w = 1, .min_h = 2, .wide = false, .form = 'h', .sections = 1, .max_h = 2, .in0_only = true},
+};
+// clang-format on
 
 // Cells where the ttsync unpack init stall costs more than its loop gain (in1 = A, in0 = B, as the main rows)
 struct matmul_ttsync_off_cell
