@@ -23,6 +23,9 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
+from .identity import FlashCheckpoint, PackedArtifact
+
+BLOCK_ROWS = 1 << 20
 _GAPS = 32  # a gap past 10 already rounds every e4m3 significand to 0
 
 
@@ -115,36 +118,68 @@ def pack_into(w: torch.Tensor, s: torch.Tensor, out, threads: int | None = None)
     )
 
 
-def prepare(root: Path, cache: Path, layer: int, threads: int = 12) -> Path:
-    """Resume only whole blocks. Publish a single file once all rows are converted."""
+def engram_artifact(checkpoint: FlashCheckpoint, cache: Path, layer: int) -> PackedArtifact:
+    # Bump when the E4M3 conversion or packed row layout changes.
+    rows = checkpoint.text["engram_num_embeddings"][checkpoint.text["engram_layer_ids"].index(layer)]
+    return PackedArtifact(
+        cache / f"layers.{layer}.engram.embed.bfp8", checkpoint.identity, layer, "bfp8-row-v1", (rows, 272), 1
+    )
+
+
+def prepare(
+    checkpoint: FlashCheckpoint, cache: Path, layer: int, threads: int = 12, *, adopt: Path | None = None
+) -> Path:
+    """Resume only complete, identified blocks. One writer owns a table."""
+    from dataclasses import replace
+
+    root = checkpoint.root
+    artifact = engram_artifact(checkpoint, cache, layer)
+    target = artifact.path
+    if target.exists():
+        return artifact.verify()
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     name = f"layers.{layer}.engram.embed"
     weight, scale = (name + suffix for suffix in (".weight", ".scale"))
     cache.mkdir(parents=True, exist_ok=True)
-    target = cache / f"{name}.bfp8"
     partial = target.with_suffix(".partial")
     with safe_open(root / index[weight], framework="pt") as f, safe_open(root / index[scale], framework="pt") as g:
         w = f.get_slice(weight)
         s = g.get_slice(scale)
-        count, width = w.get_shape()
-        if width != 256 or s.get_shape() != [count, 8]:
+        count = artifact.shape[0]
+        if w.get_shape() != [count, 256] or s.get_shape() != [count, 8]:
             raise ValueError("Expected 256 bytes and eight scales per row")
-        if target.exists():
-            if target.stat().st_size != count * 272:
-                raise ValueError(f"Wrong table length for {target}")
-            return target
-        block = 1 << 20
-        with partial.open("ab") as out:
-            restart = (out.tell() // (272 * block)) * block
-            out.truncate(restart * 272)
-            for lo in range(restart, count, block):
-                hi = min(count, lo + block)
-                packed = np.empty((hi - lo, 272), np.uint8)
-                pack_into(w[lo:hi].view(torch.uint8), s[lo:hi].view(torch.uint8), packed, threads)
-                packed.tofile(out)
-                if lo % (16 * block) == 0 or hi == count:
-                    print(f"Layer {layer} packed {hi}/{count} rows", flush=True)
-    partial.replace(target)
+
+        def packed(lo, hi):
+            out = np.empty((hi - lo, 272), np.uint8)
+            pack_into(w[lo:hi].view(torch.uint8), s[lo:hi].view(torch.uint8), out, threads)
+            return out
+
+        if adopt is not None:
+            source = (adopt / target.name).resolve(strict=True)
+            data = np.memmap(source, mode="r", dtype=np.uint8, shape=artifact.shape)
+            for lo in (0, count // 2, count - 32):
+                if not np.array_equal(data[lo : lo + 32], packed(lo, lo + 32)):
+                    raise ValueError(f"Engram sample mismatch at layer {layer}, row {lo}")
+            target.symlink_to(source)
+        else:
+            block = BLOCK_ROWS
+            restart = 0
+            if partial.exists():
+                restart = partial.stat().st_size // 272
+                if partial.is_symlink() or restart > count or (restart != count and restart % block):
+                    raise ValueError(f"Invalid incomplete table {partial}")
+                replace(artifact, path=partial, shape=(restart, 272)).verify()
+            with partial.open("ab") as out:
+                for lo in range(restart, count, block):
+                    hi = min(count, lo + block)
+                    packed(lo, hi).tofile(out)
+                    out.flush()
+                    replace(artifact, path=partial, shape=(hi, 272)).publish()
+                    if lo % (16 * block) == 0 or hi == count:
+                        print(f"Layer {layer} packed {hi}/{count} rows", flush=True)
+            partial.replace(target)
+            replace(artifact, path=partial).manifest.unlink()
+    artifact.publish()
     return target
 
 
@@ -155,5 +190,6 @@ if __name__ == "__main__":
     parser.add_argument("checkpoint", type=Path)
     parser.add_argument("cache", type=Path)
     args = parser.parse_args()
-    for layer_id in (1, 14):
-        print(prepare(args.checkpoint, args.cache, layer_id))
+    checkpoint = FlashCheckpoint(args.checkpoint)
+    for layer_id in checkpoint.text["engram_layer_ids"]:
+        print(prepare(checkpoint, args.cache, layer_id))

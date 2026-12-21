@@ -15,7 +15,7 @@ CHECKPOINT_INDEX = "model.safetensors.index.json"
 
 
 @functools.lru_cache(maxsize=4)
-def _weight_map(checkpoint_dir: Path) -> dict[str, str]:
+def _weight_map(checkpoint_dir: Path, generation: int) -> dict[str, str]:
     """The index's key-to-shard map; a layer load reads it once per expert batch."""
     with (checkpoint_dir / CHECKPOINT_INDEX).open(encoding="utf-8") as handle:
         return json.load(handle)["weight_map"]
@@ -28,7 +28,7 @@ def load_checkpoint_tensors(checkpoint_dir: Path, names: list[str]) -> dict[str,
     tens of GiB. Grouping by shard is therefore not tidiness: opening one per tensor would open and
     parse that file once for every matrix in it.
     """
-    weight_map = _weight_map(checkpoint_dir)
+    weight_map = _weight_map(checkpoint_dir, (checkpoint_dir / CHECKPOINT_INDEX).stat().st_ctime_ns)
     missing = sorted(name for name in names if name not in weight_map)
     if missing:
         raise ValueError(f"{checkpoint_dir} index is missing {len(missing)} keys, first: {missing[:4]}")

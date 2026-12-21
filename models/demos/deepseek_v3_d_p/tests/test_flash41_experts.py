@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Flash layer-zero routing and distributed expert checks."""
 
-import json
 import os
 from pathlib import Path
 
@@ -13,19 +12,21 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows
-from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter import FlashMoEDims
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import INNER, load_experts
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v41_flash import FlashMoEDims
 
 
 def _source():
     if not os.getenv("SC1_CACHE"):
         pytest.skip("Requires prepared SC1_CACHE, DSV41_HF and DSV41_GOLDEN_CHUNK")
     root = Path(os.environ["DSV41_HF"])
-    check_flash_reference(root)
-    return root, Path(os.environ["SC1_CACHE"]), Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_00.safetensors"
+    return (
+        FlashCheckpoint(root),
+        Path(os.environ["SC1_CACHE"]),
+        Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_00.safetensors",
+    )
 
 
 def _routing_metrics(got, expected):
@@ -37,10 +38,9 @@ def _routing_metrics(got, expected):
 
 
 def test_flash_expert_cache():
-    root, cache, source = _source()
-    ck = PrefillCheckpoint(root)
-    gu = load_experts(cache, 0, "gate_up")[0]
-    down = load_experts(cache, 0, "down")[0]
+    ck, cache, source = _source()
+    gu = load_experts(ck, cache, 0, "gate_up")[0]
+    down = load_experts(ck, cache, 0, "down")[0]
     for i in (0, 11, 12, 383):
         for key, packed in enumerate((gu[i, :, :INNER], down[i], gu[i, :, INNER:]), 1):
             name = f"layers.0.ffn.experts.{i}.w{key}.weight"
@@ -73,10 +73,9 @@ def test_shared_flash_experts(mesh_device):
     """Run the real layer-zero expert input through main's MoEBlock and both exchanges."""
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.shared_experts import SharedFlashExperts
 
-    root, cache, source = _source()
-    config = json.loads((root / "config.json").read_text())["text_config"]
+    ck, cache, source = _source()
     mesh = mesh_device
-    op = SharedFlashExperts(mesh, PrefillCheckpoint(root), 0, config, cache)
+    op = SharedFlashExperts(mesh, ck, 0, ck.text, cache)
     with safe_open(source, framework="pt") as f:
         x = ttnn.from_torch(
             f.get_tensor("ffn_norm").bfloat16().reshape(1, 1, 5120, 5120),

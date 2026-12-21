@@ -3,19 +3,18 @@
 # SPDX-License-Identifier: Apache-2.0
 """One serial Flash 1017 prefill stage on a Blackhole Galaxy."""
 
-import json
 from pathlib import Path
 
 from loguru import logger
 
 from .attention import FlashAttention
 from .bfp4 import bfp4_round_trip
-from .checkpoint import PrefillCheckpoint
 from .front import FlashFront
 from .history import History, PairSource
+from .identity import FlashCheckpoint
 from .residual import FlashResidual, TerminalKV
-from .roles import prefill_roles
 from .rope import FlashAngles
+from .schedule import KV_HEAD
 from .serving import ServedCache
 from .shared_experts import SharedFlashExperts
 
@@ -28,15 +27,13 @@ class FlashStage:
     records, including snapshots. It never sends host notifications itself.
     """
 
-    def __init__(self, mesh, root: Path, cache: Path, served: ServedCache):
+    def __init__(self, mesh, weights: FlashCheckpoint, cache: Path, served: ServedCache):
         self.served = served
         slots, capacity = served.slots, served.max_seq_len
         if served.mesh is not mesh:
             raise ValueError("Serving storage and model must share a Galaxy")
-        config = json.loads((root / "config.json").read_text())["text_config"]
-        roles = prefill_roles(config)
-        weights = PrefillCheckpoint(root)
-        self.front = FlashFront(mesh, root, cache, num_users=slots, max_seq_len=capacity)
+        config, roles = weights.text, weights.roles
+        self.front = FlashFront(mesh, weights, cache, num_users=slots, max_seq_len=capacity)
         self.sliding = FlashAngles(mesh, capacity, theta=config["rope_theta"])
         self.compressed = FlashAngles(
             mesh, capacity, theta=config["compress_rope_theta"], scaling=config["rope_scaling"]
@@ -79,7 +76,7 @@ class FlashStage:
         kv, keys = self.head(streams, pre, self.compressed, positions)
         history = self.terminal_history
         gathered = history.write(bfp4_round_trip(kv), keys, metadata)
-        self.served.history(20, metadata, history.active_kv, gathered)
+        self.served.history(KV_HEAD, metadata, history.active_kv, gathered)
         if on_ready is not None:
-            for layer in range(20, 40):
+            for layer in range(KV_HEAD, 40):
                 on_ready(layer)

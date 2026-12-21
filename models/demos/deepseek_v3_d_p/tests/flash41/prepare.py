@@ -4,8 +4,11 @@
 """Check Flash SC1 prerequisites before reserving the Galaxy.
 
 Run with DSV41_HF, DSV41_GOLDEN_CHUNK and SC1_CACHE set. Use --pack with a
-single writer to prepare a dedicated cache per checkpoint. Existing files are
-checked for length only. Do not reuse caches from other revisions.
+single writer to prepare a dedicated cache per checkpoint. To adopt trusted
+legacy files or revalidate after a move, set SC1_CACHE to a new directory and
+pass --adopt FROM. This samples every layer against the source and links the
+originals read-only. It does not verify every byte. Keep the originals immutable.
+Use --cache-only for startup checks without a golden reference.
 """
 
 import argparse
@@ -15,25 +18,25 @@ from pathlib import Path
 
 from safetensors import safe_open
 
-from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram_cache import prepare
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import SHAPES, load_experts, pack_experts
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram_cache import engram_artifact, prepare
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import SHAPES, expert_artifact, pack_experts
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 
 
-def check_reference(chunk):
+def check_reference(chunk, roles):
     golden = chunk.parent
     ids = json.loads((golden / "metadata.json").read_text())["token_ids"]
     if chunk.name != "chunk_10" or not chunk.is_dir() or len(ids) != 56320:
         raise ValueError("Expected the last chunk of a 56,320-token reference")
     drift = json.loads((golden / "drift-s56320.json").read_text())
-    for layer in range(21):
-        for suffix in ["", "_at_51200"] if layer < 20 else [""]:
+    for role in roles:
+        layer = role.layer_id
+        for suffix in ["", "_at_51200"] if not role.kv_only else [""]:
             expected = {}
-            if layer < 20:
+            if not role.kv_only:
                 expected["window_kv"] = [128, 512]
-            if layer in (2, 8, 14, 20) and not suffix:
-                n = 56320 if layer == 20 else 28160
+            if role.writes_compressed_kv and not suffix:
+                n = 56320 // role.compress_ratio
                 expected.update(compress_kv=[n, 512], index_k=[n, 128])
             with safe_open(golden / "kv_cache" / f"layer_{layer}{suffix}.safetensors", framework="pt") as f:
                 for kind, shape in expected.items():
@@ -42,31 +45,33 @@ def check_reference(chunk):
                         raise ValueError(f"Invalid reference {kind}, layer {layer}, suffix {suffix}")
 
 
-def check(root, chunk, cache, pack=False):
-    check_flash_reference(root)
-    check_reference(chunk)
-    ck = PrefillCheckpoint(root)
-    index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-    shards = {index[name] for name in ck.names}
-    for file in sorted(shards):
-        if not (root / file).is_file():
-            raise FileNotFoundError(root / file)
-    print(f"Flash SC1 reference and {len(shards)} required shard paths checked", flush=True)
+def check(root, chunk, cache, pack=False, adopt=None):
+    ck = FlashCheckpoint(root)
+    if chunk is not None:
+        check_reference(chunk, ck.roles)
+    if adopt is not None:
+        cache.mkdir(parents=True, exist_ok=False)
     size = 0
-    for layer in (1, 14):
-        if not pack and not (cache / f"layers.{layer}.engram.embed.bfp8").is_file():
-            raise FileNotFoundError(f"Missing prepared Engram table for layer {layer}")
-        size += prepare(root, cache, layer).stat().st_size
-    for layer in range(20):
-        if pack:
-            pack_experts(ck, cache, layer)
-        for key in SHAPES:
-            size += load_experts(cache, layer, key).nbytes
-    print(f"Flash SC1 ready on host, 2 Engram tables and 20 expert blocks, {size} bytes", flush=True)
+    for role in ck.roles:
+        layer = role.layer_id
+        if role.engram:
+            if pack or adopt is not None:
+                prepare(ck, cache, layer, adopt=adopt)
+            size += engram_artifact(ck, cache, layer).verify().stat().st_size
+        if not role.kv_only:
+            if pack or adopt is not None:
+                pack_experts(ck, cache, layer, adopt=adopt)
+            for key in SHAPES:
+                size += expert_artifact(ck, cache, layer, key).verify().stat().st_size
+    print(f"Flash SC1 ready on host, {size} packed bytes", flush=True)
 
 
 if __name__ == "__main__":
     cli = argparse.ArgumentParser(description=__doc__)
-    cli.add_argument("--pack", action="store_true")
+    mode = cli.add_mutually_exclusive_group()
+    mode.add_argument("--pack", action="store_true")
+    mode.add_argument("--adopt", type=Path, metavar="FROM")
+    cli.add_argument("--cache-only", action="store_true")
     args = cli.parse_args()
-    check(*(Path(os.environ[name]) for name in ("DSV41_HF", "DSV41_GOLDEN_CHUNK", "SC1_CACHE")), pack=args.pack)
+    chunk = None if args.cache_only else Path(os.environ["DSV41_GOLDEN_CHUNK"])
+    check(Path(os.environ["DSV41_HF"]), chunk, Path(os.environ["SC1_CACHE"]), pack=args.pack, adopt=args.adopt)

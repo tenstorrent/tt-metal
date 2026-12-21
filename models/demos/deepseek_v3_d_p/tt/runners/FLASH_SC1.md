@@ -1,0 +1,42 @@
+# DeepSeek V4.1 Flash on a single Galaxy
+
+Use `manifests/flash41_sc1.json` with the shared prefill runner. The socket
+receives eight groups of 640 token IDs replicated across four columns. Flash
+redistributes those IDs into 160 rows on each of 32 chips. The manifest
+selects two slots, a 61,440-token window and traced execution. Environment
+settings override manifest defaults.
+
+On a reserved Blackhole Galaxy with the tt-metal environment active, set
+`PREFILL_HF_MODEL` to the local Flash 1017 checkpoint and
+`PREFILL_TTNN_CACHE` to its prepared cache. The existing `SC1_CACHE`
+override takes precedence. Run this host check from the repository root
+before device work.
+
+```bash
+export HF_HUB_OFFLINE=1 TT_METAL_HOME="$PWD" PYTHONPATH="$PWD"
+export PREFILL_MANIFEST="$PWD/models/demos/deepseek_v3_d_p/tt/runners/manifests/flash41_sc1.json"
+export DSV41_HF="$PREFILL_HF_MODEL" SC1_CACHE="${SC1_CACHE:-$PREFILL_TTNN_CACHE}"
+python models/demos/deepseek_v3_d_p/tests/flash41/prepare.py --cache-only
+```
+
+The shared entrypoint is `python -m models.demos.common.prefill.runners.prefill_runner`.
+Use the same environment in a producer process, with `PREFILL_TRACE_DIR`
+pointing to a directory containing `metadata.json` with 56,320 token IDs.
+Run `python -m models.demos.common.prefill.runners.prefill_producer --manifest "$PREFILL_MANIFEST"`.
+The producer drains host acknowledgements. In traced mode the runner
+synchronizes the entire replay and commits the slot before emitting all 40
+host callbacks. In eager mode it acknowledges logical layers 0–19 as their
+complete blocks publish and 20–39 after the terminal KV projection publishes.
+Decode replays the last incomplete 64-token block. A continuation can start
+at a retained 32-token boundary. Starting at zero replaces that slot’s prefix.
+
+The opt-in SC1 isolation job compares the shared H2D request loop with
+direct traced and eager calls using both slots, host completions and native
+record digests. It uses an in-process producer and collects callbacks
+directly, so it does not exercise the separate producer connection or host
+acknowledgement router. Use the Flash regression job for golden comparisons. The
+generic MLA KV checker does not decode these five record sets.
+
+This manifest covers one text chunk per forward on one stage. Live KV
+migration, multi-stage pipelines, media and speculative decoding are outside
+this path. Keep migration and the generic MLA output checker disabled.

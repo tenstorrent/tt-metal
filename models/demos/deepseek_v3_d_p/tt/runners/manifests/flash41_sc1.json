@@ -1,0 +1,17 @@
+{
+  "env": {
+    "PREFILL_MODEL": "deepseek_v41_flash_d_p",
+    "PREFILL_SP": "8",
+    "PREFILL_TP": "4",
+    "PREFILL_CHUNK_SIZE": "5120",
+    "PREFILL_MAX_SEQ_LEN": "61440",
+    "PREFILL_NUM_USERS": "2",
+    "PREFILL_CAPACITY_FACTOR": "1",
+    "PREFILL_USE_TRACE": "1",
+    "PREFILL_TRACE_REGION_SIZE": "536870912",
+    "PREFILL_LAYER_ACK_D2H": "0",
+    "PREFILL_PRODUCER_DRAIN_ACKS": "1",
+    "PREFILL_H2D_CONNECT_TIMEOUT": "1500",
+    "PREFILL_FABRIC_MODE": "2d_torus_xy"
+  }
+}
