@@ -4,10 +4,11 @@
 """GLM-5.4 media module for the encoder service: GLM-5.3-Flash's image processor and vision tower, projected to 6144.
 
 GLM-5.4's weights, tokenizer and processor are not published. Until they are, images go through Flash's processor
-(HF ``Glm5NextImageProcessor``, whose defaults are Flash's ``processor_config.json``) and Flash's tower with
-``out_hidden_size=6144`` on seeded synthetic weights (``synthetic_vision_weights``), and the prompt uses Flash's image
-token: its chat template renders ``<|begin_of_image|><|image|><|end_of_image|>`` and the processor expands the one
-``<|image|>`` to the image's tokens.
+(HF ``Glm5NextImageProcessor``, whose defaults are Flash's ``processor_config.json``, with its token budget bound to
+the tower's cap) and Flash's tower with ``out_hidden_size=6144`` on seeded synthetic weights
+(``synthetic_vision_weights``), and the prompt uses Flash's image token: its chat template renders
+``<|begin_of_image|><|image|><|end_of_image|>``, and ``expansion`` gives the number of image tokens the one
+``<|image|>`` expands to.
 
 load builds the tower on the chip that the service opened. encode runs it on each image and writes the image's stored
 value (format.py). With model_options.stub_embeddings, encode writes stand-in embeddings instead and needs no chip.
@@ -29,8 +30,8 @@ from models.demos.glm53_flash.tt.mm_inputs import IMAGE_TOKEN_ID, MERGE_TOKENS
 from models.demos.glm53_flash.tt.vllm_config import DEFAULT_VISION_BATCH_PATCHES
 
 HIDDEN = 6144  # the tower's out_hidden_size: GLM-5.4's (and GLM-5.3's) embedding width
-# An image above the served tower's per-call cap is refused here rather than split into row bands, which restart the
-# rotary positions.
+# An image is scaled down to at most the served tower's per-call cap rather than split into row bands, which restart
+# the rotary positions.
 MAX_PATCHES = DEFAULT_VISION_BATCH_PATCHES
 
 
@@ -89,7 +90,7 @@ class GLM54Media:
         self.hidden = HIDDEN
         self.placeholder_token_ids = {"image": IMAGE_TOKEN_ID}
         self.device_params = {}  # one chip, no fabric, no trace
-        self._processor = Glm5NextImageProcessor()
+        self._processor = Glm5NextImageProcessor(max_image_tokens=MAX_PATCHES // MERGE_TOKENS)
         self._stub = False
         self._tower = None
 
@@ -105,10 +106,7 @@ class GLM54Media:
             min_image_tokens=p.min_image_tokens,
             max_image_tokens=p.max_image_tokens,
         )
-        item = GLMImage(resized[0].numpy())
-        if item.n_patches > MAX_PATCHES:
-            raise ValueError(f"an image of {item.n_patches} patches; the tower takes at most {MAX_PATCHES}")
-        return item
+        return GLMImage(resized[0].numpy())
 
     def expansion(self, item: GLMImage) -> list[tuple[int, int]]:
         return [(IMAGE_TOKEN_ID, item.n_tokens)]
