@@ -38,5 +38,7 @@ def test_preset_row_builds_a_row_or_skips_a_missing_preset():
     assert (mesh_shape, row.id, traced, device_params["l1_small_size"]) == ((2, 4), "ring", True, 1)
     assert device_params["fabric_config"] == ttnn.FabricConfig.FABRIC_1D_RING
     assert pipeline_config["topology"] == ttnn.Topology.Ring
+    unset = preset_row(_Pipeline, (2, 4), id="unset", device={"l1_small_size": None})
+    assert "l1_small_size" not in unset.values[1]
     skipped = preset_row(_Pipeline, (4, 8), id="missing")
     assert skipped.id == "missing" and [mark.name for mark in skipped.marks] == ["skip"]
