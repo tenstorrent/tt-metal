@@ -4855,6 +4855,34 @@ tasks:
       DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
       DS41_DECODER_SKIP=decode LADDER_POS=131072,1024000 LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
     metrics:
+      compressor_fused_calls_test_history_bfp4: '> 0'
+      compressor_fused_records_served_test_history_bfp4: '> 0'
+      compressor_fused_calls_test_determinism: '> 0'
+      compressor_fused_records_served_test_determinism: '> 0'
+      compressor_fused_calls_test_ladder: '> 0'
+      compressor_fused_records_served_test_ladder: '> 0'
+      compressor_fused_calls_test_chunk8192_reference: '> 0'
+      compressor_fused_records_served_test_chunk8192_reference: '> 0'
+      compressor_fused_calls_test_profile: '> 0'
+      compressor_fused_records_served_test_profile: '> 0'
+      compressor_fused_calls_test_packed_fast_tier: '> 0'
+      compressor_fused_records_served_test_packed_fast_tier: '> 0'
+      compressor_fused_calls_test_served_isolation: '> 0'
+      compressor_fused_records_served_test_served_isolation: '> 0'
+      compressor_fused_calls_test_packed_deep_sweep: '> 0'
+      compressor_fused_records_served_test_packed_deep_sweep: '> 0'
+      compressor_fused_calls_test_contract: '> 0'
+      compressor_fused_records_served_test_contract: '> 0'
+      compressor_fused_calls_test_no_rebuild: '> 0'
+      compressor_fused_records_served_test_no_rebuild: '> 0'
+      compressor_fused_calls_test_long_paths_forced_reference: '> 0'
+      compressor_fused_records_served_test_long_paths_forced_reference: '> 0'
+      compressor_fused_calls_test_long_paths_consistency: '> 0'
+      compressor_fused_records_served_test_long_paths_consistency: '> 0'
+      compressor_fused_calls_test_long_golden_packed_l02: '> 0'
+      compressor_fused_records_served_test_long_golden_packed_l02: '> 0'
+      compressor_fused_calls_test_packed_walls: '> 0'
+      compressor_fused_records_served_test_packed_walls: '> 0'
       err_layer_L*: <= limit
       err_state_*_L*: <= limit
       err_final_hidden*: <= limit
