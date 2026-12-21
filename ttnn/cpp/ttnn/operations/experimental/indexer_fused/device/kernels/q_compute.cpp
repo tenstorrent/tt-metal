@@ -35,6 +35,7 @@ void kernel_main() {
     constexpr uint32_t num_k_blocks = get_compile_time_arg_val(ct::NUM_K_BLOCKS);
     constexpr uint32_t sb_h = get_compile_time_arg_val(ct::SB_H);
     constexpr uint32_t sb_w = get_compile_time_arg_val(ct::SB_W);
+    constexpr bool ssmax = get_compile_time_arg_val(ct::SSMAX) != 0;
     constexpr bool rope = get_compile_time_arg_val(ct::ROPE) != 0;
     constexpr uint32_t cb_rope_cs = get_compile_time_arg_val(ct::CB_ROPE_CS);
     constexpr uint32_t cb_rot = get_compile_time_arg_val(ct::CB_ROT);
@@ -49,7 +50,25 @@ void kernel_main() {
 
     for (uint32_t b = 0; b < row_blocks; ++b) {
         DeviceZoneScopedN("q_mm");
-        if constexpr (!rope) {
+        if constexpr (ssmax) {
+            // [log(pos+1), 1] @ [scale; bias] fits in one padded K tile. Apply after TP reduction,
+            // before RoPE and the first bf8 cast. The multiplier never leaves this core.
+            constexpr uint32_t cb_scale = indexer_fused::cb::Q_SCALE;
+            constexpr uint32_t cb_q = indexer_fused::cb::PROJECTED_Q;
+            constexpr uint32_t cb_scaled = rope ? cb_q_interm : cb_q_out;
+            DataflowBuffer pos(cb_qr_block), coeff(cb_wqb_block), scale(cb_scale), projected(cb_q), scaled(cb_scaled);
+            ckl::matmul_block<
+                false,
+                false,
+                ckl::LastBlockTarget::Out,
+                ckl::OutputCBLayout::SubblockMajor,
+                ckl::matmul_config::InitMode::Short,
+                ckl::InputPolicy::WaitAndPopPerKBlock,
+                ckl::InputPolicy::WaitAndPopPerKBlock>(
+                pos, coeff, scale, scale, ckl::MatmulBlockShape::of(Rbp, C / sb_w, 1, sb_w, 1, 1));
+            ckl::mul<ckl::input(cb_q), ckl::input(cb_scale), ckl::output(cb_scaled)>(
+                ckl::IterationShape::tiles(Rbp * C), projected, scale, scaled);
+        } else if constexpr (!rope) {
             // Raw LLK, not ckl::matmul_block: the helper's Out path waits for and pops its interm spill at the end of
             // every K-block (the next block's unpack waits for every pack of this one) and exposes neither
             // matmul_block_k nor the Blackhole row MOP; on one Q core this is about 1.25x faster. Here: per K-block and
@@ -120,9 +139,7 @@ void kernel_main() {
                 cb_pop_front(cb_q_interm, out_tiles);
             }
         } else {
-            constexpr uint32_t heads = C / indexer_fused::kTileRowTiles;
-            DataflowBuffer in0(cb_qr_block), in1(cb_wqb_block), x(cb_q_interm), out(cb_q_out);
-            DataflowBuffer cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext), rin(cb_rope_in);
+            DataflowBuffer in0(cb_qr_block), in1(cb_wqb_block), x(cb_q_interm);
             cb_reserve_back(cb_q_interm, Rbp * C);
             ckl::matmul_block<
                 false,
@@ -136,6 +153,11 @@ void kernel_main() {
             // The packer is left L1-accumulating (indexer_fused_matmul_block.hpp); every later pack must overwrite.
             pack_reconfig_l1_acc(0);
             cb_push_back(cb_q_interm, Rbp * C);
+        }
+        if constexpr (rope) {
+            constexpr uint32_t heads = C / indexer_fused::kTileRowTiles;
+            DataflowBuffer x(cb_q_interm), out(cb_q_out);
+            DataflowBuffer cs(cb_rope_cs), rot(cb_rot), trans(cb_trans), ext(cb_rot_ext), rin(cb_rope_in);
             DeviceZoneScopedN("q_rope");
             if (b == 0) {
                 indexer_fused::build_rot_ext<cb_trans, cb_rot, cb_rot_ext>(trans, rot, ext);

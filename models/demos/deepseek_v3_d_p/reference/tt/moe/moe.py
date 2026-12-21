@@ -207,7 +207,7 @@ class TorchMoe(nn.Module):
             shared_expert_weights: Optional dict with gate_proj, up_proj, down_proj for shared expert
             gate_weights: Optional dict with "weight" and optional "e_score_correction_bias" keys for
                 gate. A missing/None bias zeros the router's bias, expressing a bias-free router
-                (e.g. Mistral) instead of requiring the caller to pass a pre-zeroed tensor.
+                instead of requiring the caller to pass a pre-zeroed tensor.
             routed_emb_dim: LatentMoE routed-side width. Defaults to emb_dim (no latent space).
                 When set (Kimi-K3: 3584), dispatch / experts / combine / reduce all run at this
                 width and the latent projections wrap them.
@@ -258,7 +258,7 @@ class TorchMoe(nn.Module):
                 self.gate.e_score_correction_bias.data = gate_bias
             elif topk_method == "gpt_softmax":
                 # top-k on the raw logits, then softmax over the selection. For a bias-free router
-                # that is identically softmax -> top-k -> renormalize, which is what Mistral does.
+                # that is identically softmax -> top-k -> renormalize.
                 from models.demos.deepseek_v3_d_p.reference.gpt_oss.modeling_gpt_oss import GptOssTopKRouter
 
                 self.gate = GptOssTopKRouter(
