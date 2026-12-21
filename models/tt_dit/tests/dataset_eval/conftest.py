@@ -185,11 +185,7 @@ def device_params(request, model_id):
     if "device_params" in setup:
         return {**setup["device_params"], **overrides}
     mesh_shape = request.node.callspec.params["mesh_device"]
-    try:
-        pipeline_config = setup["pipeline"].get_pipeline_config(mesh_shape)
-    except ValueError as error:
-        pytest.skip(str(error))
-    return {**setup["pipeline"].get_device_params(mesh_shape, pipeline_config), **overrides}
+    return {**setup["pipeline"].get_device_params(mesh_shape), **overrides}
 
 
 @pytest.fixture

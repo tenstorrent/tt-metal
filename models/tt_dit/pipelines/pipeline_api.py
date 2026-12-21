@@ -30,7 +30,7 @@ DEVICE_PARAM_KEYS = (
     "dispatch_core_axis",
     "dispatch_core_type",
     "fabric_config",  # set by fabric_params
-    "fabric_router_config",  # set by fabric_params
+    "fabric_router_config",
     "fabric_tensix_config",
     "reliability_mode",
     "fabric_manager",
@@ -41,14 +41,10 @@ _FABRICS = {ttnn.Topology.Linear: ttnn.FabricConfig.FABRIC_1D, ttnn.Topology.Rin
 
 
 def fabric_params(mesh_shape: tuple[int, ...], topology: ttnn.Topology) -> dict:
-    """The fabric to open a mesh with: the topology's fabric (none on one device), on Blackhole an 8 KB router."""
-    params = {}
-    if math.prod(mesh_shape) > 1:
-        params["fabric_config"] = _FABRICS[topology]
-    if ttnn.device.is_blackhole():
-        params["fabric_router_config"] = ttnn.FabricRouterConfig()
-        params["fabric_router_config"].max_packet_payload_size_bytes = 8192
-    return params
+    """The fabric to open a mesh with: the topology's fabric, none on one device."""
+    if math.prod(mesh_shape) == 1:
+        return {}
+    return {"fabric_config": _FABRICS[topology]}
 
 
 class _Pipeline(Protocol[_R_co]):

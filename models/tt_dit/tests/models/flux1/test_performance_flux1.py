@@ -29,13 +29,15 @@ PERF_TEST_IMAGE_PARAMS = [
     (1024, 1024, 3.5, 28),
 ]
 
+PERF_DEVICE = {**REQ_EXACT, "trace_region_size": 51000000}
+
 PERF_TEST_MESH_PARAMS = [
-    preset_row(Flux1Pipeline, (1, 2), id="device_params0-1x2sp0tp1", device=REQ_EXACT),
-    preset_row(Flux1Pipeline, (2, 2), id="device_params0-2x2sp0tp1", device=REQ_EXACT),
-    preset_row(Flux1Pipeline, (2, 4), id="device_params0-wh_2x4sp0tp1", device=REQ_EXACT, config={"num_links": 1}),
-    preset_row(Flux1Pipeline, (2, 4), id="device_params0-bh_2x4sp0tp1", device=REQ_EXACT, config={"num_links": 2}),
-    preset_row(Flux1Pipeline, (4, 8), id="device_params0-wh_4x8sp0tp1", device=REQ_EXACT, config={"num_links": 4}),
-    preset_row(Flux1Pipeline, (4, 8), id="device_params0-bh_4x8sp0tp1", device=REQ_EXACT, config={"num_links": 2}),
+    preset_row(Flux1Pipeline, (1, 2), id="device_params0-1x2sp0tp1", device=PERF_DEVICE),
+    preset_row(Flux1Pipeline, (2, 2), id="device_params0-2x2sp0tp1", device=PERF_DEVICE),
+    preset_row(Flux1Pipeline, (2, 4), id="device_params0-wh_2x4sp0tp1", device=PERF_DEVICE, config={"num_links": 1}),
+    preset_row(Flux1Pipeline, (2, 4), id="device_params0-bh_2x4sp0tp1", device=PERF_DEVICE, config={"num_links": 2}),
+    preset_row(Flux1Pipeline, (4, 8), id="device_params0-wh_4x8sp0tp1", device=PERF_DEVICE, config={"num_links": 4}),
+    preset_row(Flux1Pipeline, (4, 8), id="device_params0-bh_4x8sp0tp1", device=PERF_DEVICE, config={"num_links": 2}),
 ]
 
 PERF_TEST_MODEL_VARIANTS = [
