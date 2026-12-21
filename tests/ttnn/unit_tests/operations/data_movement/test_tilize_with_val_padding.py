@@ -891,6 +891,8 @@ void kernel_main() {
     ids=["1B", "2B", "4B"],
 )
 def test_fill_l1_range_writes_only_the_range(device, val_size, cases, fill_value):
+    if is_quasar():
+        pytest.skip("This test requires a Quasar-compatible launcher and scratch-memory synchronization")
     page_bytes, slot_bytes = 2048, 32
     core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
     output = ttnn.allocate_tensor_on_device(
@@ -922,7 +924,13 @@ def test_fill_l1_range_writes_only_the_range(device, val_size, cases, fill_value
             expected[start + i] = pattern[i % val_size]
     mismatches = (got != expected).nonzero().flatten().tolist()
     assert not mismatches, [
-        (cases[i // slot_bytes], i % slot_bytes, hex(got[i].item()), hex(expected[i].item())) for i in mismatches[:8]
+        (
+            cases[i // slot_bytes] if i // slot_bytes < len(cases) else "unused slot",
+            i % slot_bytes,
+            hex(got[i].item()),
+            hex(expected[i].item()),
+        )
+        for i in mismatches[:8]
     ]
 
 
