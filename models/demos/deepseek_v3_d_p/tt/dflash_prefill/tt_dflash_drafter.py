@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""DFlash drafter prefill module (Kimi-K2.6-DFlash).
+"""DFlash drafter prefill module.
 
 Front-loads the DFlash drafter's *context* KV cache during the verifier (DeepSeek/Kimi MLA)
 prefill. Runs ONLY the drafter's KV-processing path — "MM, norm, ROPE, kv-update" — and skips
