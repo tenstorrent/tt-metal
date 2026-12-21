@@ -41,7 +41,9 @@ ENV UMD_DESCRIPTORS_PATH=/home/user/tt-metal/tt_metal/third_party/umd/descriptor
 RUN --mount=type=bind,from=wheel,target=/tmp/wheel uv pip install --no-cache /tmp/wheel/ttnn-*.whl
 
 RUN TRACY_NO_INVARIANT_CHECK=1 TT_METAL_SKIP_ETH_CORES_WITH_RETRAIN=1 ./build/test/tt_metal/unit_tests_dispatch --gtest_filter="UnitMeshCQSingleCardBufferFixture.ShardedBufferLarge*ReadWrites" --gtest_list_tests
-RUN TRACY_NO_INVARIANT_CHECK=1 python3 -c 'import ttnn'
+# Python 3.10 writes frozenset constants into .pyc files in string-hash order, which is
+# random per process. A fixed seed keeps that order the same from build to build.
+RUN PYTHONHASHSEED=0 TRACY_NO_INVARIANT_CHECK=1 python3 -c 'import ttnn'
 
 # Give other full access to the user directory (for cross-user MPI runs)
 RUN sudo chmod -R 777 /home/user
