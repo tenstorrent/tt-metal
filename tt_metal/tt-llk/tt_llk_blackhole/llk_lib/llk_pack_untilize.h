@@ -9,7 +9,7 @@
 #include "ckernel.h"
 #include "ckernel_globals.h"
 #include "ckernel_ops.h"
-#include "ckernel_template.h" // not used here: kept for production-copy headers that include llk_pack_untilize.h
+#include "ckernel_template.h" // not used here: kept for headers that include llk_pack_untilize.h and use ckernel_template
 #include "hal/cfg.h"
 #include "hal/counters/adc.h"
 #include "hal/mop.h"

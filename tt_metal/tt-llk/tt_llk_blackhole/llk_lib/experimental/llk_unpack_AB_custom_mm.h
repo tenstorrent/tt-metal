@@ -166,9 +166,9 @@ inline void _llk_unpack_AB_custom_mm_mop_config_(const std::uint32_t ct_dim, con
         a3                       = final_reuses(base + (rem > 0 ? 1 : 0));
     }
 
-    // ckernel_unpack_template(use_b, use_halo, a0, a1, a2, a3, 0 /*skip A*/, b, 0 /*skip B*/).program(). The HAL picks
-    // the flags from the shape and leaves the words the expander does not read for that shape (A1-3 without halo, B and
-    // skip B without B) unwritten. The skip words keep production's 0: zmask is always 0, so they are never issued.
+    // The template shape sets the halo and SrcB flags; the words the expander does not read for that shape (A1-3
+    // without halo, B and skip B without B) stay unwritten. The skip words hold 0: zmask is always 0, so they are never
+    // issued.
     if (use_halo)
     {
         hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(a0, a1, a2, a3), hal::mop::otherwise(0 /*skip A*/)));
@@ -211,7 +211,7 @@ inline void _llk_unpack_AB_custom_mm_init_(
     LLK_ASSERT(custom_mm_legal_in1_num_faces(unpA_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
     namespace cfg = hal::cfg;
     namespace adc = hal::counters::adc;
-    // cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(transpose ? 1 : 0): one RMWCIB, compile-time value
+    // Within-face transpose on or off: one RMWCIB with a compile-time value.
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0, (transpose ? 1u : 0u)>();
 
     // UnpA unpacks full tiles, of 4 faces or 2 for a [32, 16] tile

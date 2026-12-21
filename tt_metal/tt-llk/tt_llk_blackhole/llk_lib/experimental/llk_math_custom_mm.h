@@ -285,7 +285,6 @@ inline void _llk_math_custom_mm_init_(
         rwc::set<rwc::MathCounter {.src_a = rwc::Set(0), .src_b = rwc::Set(0), .dest = rwc::Set(0), .flip = rwc::Src::B}>();
     }
 
-    // math::reset_counters(p_setrwc::SET_ABD_F)
     hal_lib::reset_counters_abd_f();
 
     // A preceding datacopy leaves the Src zero flag at keep; MVMUL needs the operand-driven value.
