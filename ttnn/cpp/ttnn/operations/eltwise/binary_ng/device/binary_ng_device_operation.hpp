@@ -12,9 +12,9 @@
 #include "ttnn/operations/eltwise/binary_ng/types.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include <tt-metalium/mesh/sub_device_types.hpp>
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 namespace ttnn::operations::binary_ng {
 
 enum class SubtileBroadcastType {
@@ -147,16 +147,16 @@ struct BinaryNgDeviceOperation {
     };
 
     struct ProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& c);
 
-        // Cache-hit re-apply of all per-dispatch state (per-core args + tensor-backed CB/buffer
-        // addresses), since compute_program_hash excludes the tensor volume. Correct by construction —
-        // re-derives from the same shared builder create_descriptor() uses, no address inference. See the .cpp.
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        // Cache-hit re-apply of ALL per-core runtime args and every tensor binding, since compute_program_hash
+        // leaves out the interleaved operands' shapes. No program rebuild and no kernel recompile: the work split
+        // and every shape-dependent arg are re-derived for the current tensors by the same builder
+        // create_program_artifacts() uses. See the .cpp.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& c,

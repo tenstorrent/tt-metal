@@ -3615,6 +3615,7 @@ void detail::ProgramImpl::compile(IDevice* device, bool force_slow_dispatch) {
         }
         this->set_cb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
         this->set_dfb_data_fmt_and_tile(kernel->logical_coreranges(), build_options);
+        this->set_dfb_page_order_define(kernel);
 
         check_fp8_dest_acc(*kernel, build_options);
 
