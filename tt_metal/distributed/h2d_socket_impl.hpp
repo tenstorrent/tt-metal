@@ -124,8 +124,9 @@ private:
     // overlap across core types (DRAM logical (x,y) is a different physical
     // core than Tensix logical (x,y)), and keying off the DRAM-L1 NOC offset
     // conflates "needs an L1 offset" with "is a DRAM core". The DRAM-recv ctor
-    // sets Dram; every other path (owner worker ctor, connect()) is Tensix.
-    enum class RecvCoreType { Tensix, Dram };
+    // sets Dram; the owner worker ctor sets IdleEth for an ETH recv_core; every
+    // other path (owner worker ctor, connect()) is Tensix.
+    enum class RecvCoreType { Tensix, Dram, IdleEth };
 
     struct PinnedBufferInfo {
         uint32_t pcie_xy_enc = 0;

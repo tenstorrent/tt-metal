@@ -208,8 +208,7 @@ void D2HSocket::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_devic
     const SocketSenderSize sender_size(mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::L1));
     uint32_t config_buffer_size = sender_size.md_size_bytes + sender_size.ack_size_bytes + sender_size.enc_size_bytes;
 
-    if (sender_core_.core_type == CoreType::ETH) {
-        sender_core_type_ = HalProgrammableCoreType::IDLE_ETH;
+    if (sender_core_type_ == HalProgrammableCoreType::IDLE_ETH) {
         if (rank_owns_endpoint_) {
             idle_eth_config_ = allocate_idle_eth_socket_l1(*mesh_device, sender_core_, config_buffer_size);
             config_buffer_address_ = static_cast<uint32_t>(idle_eth_config_->addr());
@@ -303,6 +302,7 @@ void D2HSocket::write_socket_metadata(
 }
 
 CoreCoord D2HSocket::sender_virtual_core(const MeshDevice& mesh_device, ChipId device_id) const {
+    // Tensix and ETH-typed cores are logical; others physical.
     if (sender_core_type_ == HalProgrammableCoreType::TENSIX || sender_core_.core_type == CoreType::ETH) {
         return socket_core_virtual_coord(mesh_device, sender_core_);
     }
@@ -438,6 +438,8 @@ D2HSocket::D2HSocket(
     ProcessScope scope) :
     sender_core_(sender_core),
     fifo_size_(fifo_size),
+    sender_core_type_(
+        sender_core.core_type == CoreType::ETH ? HalProgrammableCoreType::IDLE_ETH : HalProgrammableCoreType::TENSIX),
     pcie_alignment_(mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::HOST)),
     process_scope_(scope),
     mesh_device_(mesh_device.get()),

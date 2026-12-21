@@ -158,7 +158,7 @@ H2DSocketImpl::PinnedBufferInfo H2DSocketImpl::init_host_data_buffer(
 void H2DSocketImpl::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_device) {
     validate_host_socket_allocation(*mesh_device, recv_core_);
     uint32_t config_buffer_size = sizeof(receiver_socket_md);
-    if (recv_core_.core_type == CoreType::ETH) {
+    if (recv_core_type_ == RecvCoreType::IdleEth) {
         if (rank_owns_endpoint_) {
             idle_eth_config_ = allocate_idle_eth_socket_l1(*mesh_device, recv_core_, config_buffer_size);
             config_buffer_address_ = static_cast<uint32_t>(idle_eth_config_->addr());
@@ -208,7 +208,7 @@ void H2DSocketImpl::init_data_buffer(const std::shared_ptr<MeshDevice>& mesh_dev
         return;
     }
 
-    if (recv_core_.core_type == CoreType::ETH) {
+    if (recv_core_type_ == RecvCoreType::IdleEth) {
         if (rank_owns_endpoint_) {
             idle_eth_data_ = allocate_idle_eth_socket_l1(*mesh_device, recv_core_, fifo_size_ + pcie_alignment);
             aligned_data_buf_start_ = tt::align(idle_eth_data_->addr(), pcie_alignment);
@@ -344,16 +344,17 @@ void H2DSocketImpl::init_receiver_tlb(const std::shared_ptr<MeshDevice>& mesh_de
     // SWEmuleChip backs that with real memory-backed I/O; MockChip never invokes pcie_writer at
     // runtime (only socket construction / JIT), so the installed writer is harmless there.
 
-    // Receiver core type is recorded explicitly at construction (the DRAM-recv
-    // ctor sets Dram, every other path is Tensix). Used to resolve the virtual
+    // Receiver core type is recorded explicitly at construction. Used to resolve the virtual
     // coordinate — logical coords overlap across core types, so this can't be
     // inferred from coordinates here.
-    CoreType recv_umd_core_type = CoreType::TENSIX;
-    if (recv_core_type_ == RecvCoreType::Dram) {
-        recv_umd_core_type = CoreType::DRAM;
-    } else if (recv_core_.core_type == CoreType::ETH) {
-        recv_umd_core_type = CoreType::ETH;
-    }
+    const CoreType recv_umd_core_type = [&] {
+        switch (recv_core_type_) {
+            case RecvCoreType::Tensix: return CoreType::TENSIX;
+            case RecvCoreType::Dram: return CoreType::DRAM;
+            case RecvCoreType::IdleEth: return CoreType::ETH;
+        }
+        TT_THROW("Unknown H2D receiver core type");
+    }();
 
     uint32_t recv_device_id;
     CoreCoord recv_virtual_core;
@@ -426,7 +427,8 @@ H2DSocketImpl::H2DSocketImpl(
     h2d_mode_(h2d_mode),
     mesh_device_(mesh_device.get()),
     transfer_stats_(&mesh_device->impl().metal_context().host_transfer_stats()),
-    rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)) {
+    rank_owns_endpoint_(rank_owns_host_socket_endpoint(mesh_device.get(), recv_core)),
+    recv_core_type_(recv_core.core_type == CoreType::ETH ? RecvCoreType::IdleEth : RecvCoreType::Tensix) {
     const uint32_t pcie_alignment = pcie_alignment_;
     TT_FATAL(fifo_size_ % pcie_alignment == 0, "FIFO size must be PCIE-aligned.");
     TT_FATAL(buffer_type_ == BufferType::L1, "H2D sockets currently only support data buffers in SRAM.");
