@@ -1,0 +1,180 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cstdint>
+#include <type_traits>
+
+#include "api/core_local_mem.h"
+#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/endpoints.h"
+#include "api/dataflow/noc.h"
+#include "api/tensor/tensor_accessor.h"
+#include "ttnn/cpp/ttnn/kernel_lib/reduce_helpers_dataflow.hpp"
+#include "ttnn/kernel/dataflow/generate_bcast_scalar.hpp"
+
+#include "chunked_prefill_utils.hpp"
+#include "dataflow_common.hpp"
+#include "metadata_scalar_read.hpp"
+
+namespace sol_writer_detail {
+
+constexpr uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = __builtin_bit_cast(uint32_t, f);
+    const uint32_t lsb = (u >> 16) & 1u;
+    u += 0x7FFFu + lsb;
+    return static_cast<uint16_t>(u >> 16);
+}
+
+// Compile-time BF16 LUT for 1.0f / len (len = 1..64); avoids software FP division on NCRISC.
+struct InvLenLut {
+    uint16_t val[65] = {};
+    constexpr InvLenLut() {
+        val[0] = 0u;
+        for (uint32_t i = 1; i <= 64; ++i) {
+            val[i] = f32_to_bf16_rne(1.0f / static_cast<float>(i));
+        }
+    }
+};
+constexpr InvLenLut kInvLenLut{};
+
+// Write row 0 columns [0, len) = val across a 2-tile row [base_tile, base_tile + 1] (BF16).
+inline void fill_q_avg_row0_pair(uint32_t cb_base_addr, uint32_t first_tile_idx, uint32_t len, uint16_t val) {
+    constexpr uint32_t kBf16TileElems = 1024;
+    volatile tt_l1_ptr uint16_t* base =
+        reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb_base_addr) + first_tile_idx * kBf16TileElems;
+    for (uint32_t c = 0; c < len; ++c) {
+        const uint32_t ti = c >> 5;
+        const uint32_t col = c & 31u;
+        const uint32_t elem_off = (col < 16u) ? col : (256u + col - 16u);
+        base[ti * kBf16TileElems + elem_off] = val;
+    }
+}
+
+}  // namespace sol_writer_detail
+
+void kernel_main() {
+    using namespace sol_writer_detail;
+
+    // Positional compile-time args: TensorAccessorArgs only.
+    constexpr auto out_args = TensorAccessorArgs<0>();
+    constexpr auto logical_n_args = TensorAccessorArgs<out_args.next_compile_time_args_offset()>();
+
+    // Named compile-time args.
+    constexpr uint32_t NH = get_named_compile_time_arg_val("NH");
+    constexpr uint32_t DHt = get_named_compile_time_arg_val("DHt");
+    constexpr uint32_t Sq_chunk_t = get_named_compile_time_arg_val("Sq_chunk_t");
+    constexpr uint32_t q_local_padded_Nt = get_named_compile_time_arg_val("q_local_padded_Nt");
+    constexpr uint32_t nb = get_named_compile_time_arg_val("nb");
+    constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
+    constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
+    constexpr uint32_t identity_scalar_packed = get_named_compile_time_arg_val("identity_scalar_packed");
+    constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
+    constexpr bool has_logical_n_tensor = get_named_compile_time_arg_val("has_logical_n_tensor") == 1;
+
+    constexpr uint32_t cb_identity_scale_in = get_named_compile_time_arg_val("cb_identity_scale_in");
+    constexpr uint32_t cb_col_identity = get_named_compile_time_arg_val("cb_col_identity");
+    constexpr uint32_t cb_sum_identity = get_named_compile_time_arg_val("cb_sum_identity");
+    constexpr uint32_t cb_q_avg_row = get_named_compile_time_arg_val("cb_q_avg_row");
+    constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
+
+    constexpr uint32_t kBlockTokens = Sq_chunk_t * 32;
+    constexpr uint32_t shard_tokens = q_local_padded_Nt * 32;
+    constexpr uint32_t tile_bytes = get_tile_size(cb_out);
+
+    // Common runtime args.
+    const uint32_t out_addr = get_common_arg_val<uint32_t>(0);
+    [[maybe_unused]] const uint32_t logical_n_addr = get_common_arg_val<uint32_t>(1);
+    const uint32_t my_ring_id = get_common_arg_val<uint32_t>(2);
+
+    // Per-core runtime args.
+    const uint32_t head_start = get_arg_val<uint32_t>(0);
+    const uint32_t head_stride = get_arg_val<uint32_t>(1);
+    const uint32_t q_start = get_arg_val<uint32_t>(2);
+    const uint32_t q_stride = get_arg_val<uint32_t>(3);
+
+    Noc noc;
+
+    // Resolve live logical_n (using cb_col_identity L1 as scratch before generating constant tiles).
+    uint32_t logical_n = logical_n_ct;
+    if constexpr (has_logical_n_tensor) {
+        const uint32_t raw_n = trace_metadata::read_metadata_scalar_u32(
+            noc, logical_n_args, logical_n_addr, CircularBuffer(cb_col_identity).get_write_ptr());
+        const uint32_t max_n = shard_tokens * ring_size;
+        logical_n = raw_n > max_n ? max_n : raw_n;
+    }
+
+    // 1. Constant tiles for compute: cb_col_identity, cb_sum_identity, cb_identity_scale_in, cb_q_avg_row.
+    {
+        fill_tile_zeros<get_tile_size(cb_col_identity)>(noc, cb_col_identity, 0);
+        generate_bcast_col_scalar(CircularBuffer(cb_col_identity), identity_scalar_packed);
+    }
+    {
+        fill_tile_zeros<get_tile_size(cb_sum_identity)>(noc, cb_sum_identity, 0);
+        CircularBuffer cb(cb_sum_identity);
+        cb.reserve_back(1);
+        volatile tt_l1_ptr uint16_t* p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(cb.get_write_ptr());
+        const uint16_t one = static_cast<uint16_t>(identity_scalar_packed >> 16);
+        for (uint32_t r = 0; r < 16; ++r) {
+            p[r * 16 + r] = one;            // face 0 diagonal
+            p[3 * 256 + r * 16 + r] = one;  // face 3 diagonal
+        }
+        (void)p[3 * 256 + 15 * 16 + 15];
+        cb.push_back(1);
+    }
+    dataflow_kernel_lib::calculate_and_prepare_reduce_scaler<
+        cb_identity_scale_in,
+        ckernel::PoolType::MAX,
+        ckernel::ReduceDim::REDUCE_ROW,
+        dataflow_kernel_lib::SUM_AND_MAX_REDUCE_FACTOR>();
+
+    // cb_q_avg_row: tiles 0..1 = 1/64 in row 0 (full 64-row Q block); tiles 2..3 = 1/tail_q_len in row 0 cols 0..tail_q_len-1.
+    {
+        uint32_t tail_q_len = kBlockTokens;
+        for (uint32_t b = 0; b < nb; ++b) {
+            const uint32_t len_b =
+                sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, my_ring_id, b);
+            if (len_b > 0u && len_b < kBlockTokens) {
+                tail_q_len = len_b;
+                break;
+            }
+        }
+        CircularBuffer cb_qavg(cb_q_avg_row);
+        cb_qavg.reserve_back(4);
+        for (uint32_t t = 0; t < 4; ++t) {
+            fill_tile_zeros<get_tile_size(cb_q_avg_row), false>(noc, cb_q_avg_row, t);
+        }
+        noc.write_zeros_l1_barrier();
+        const uint32_t qavg_addr = cb_qavg.get_write_ptr();
+        fill_q_avg_row0_pair(qavg_addr, 0u, kBlockTokens, kInvLenLut.val[kBlockTokens]);
+        fill_q_avg_row0_pair(qavg_addr, 2u, tail_q_len, kInvLenLut.val[tail_q_len]);
+        (void)*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(qavg_addr + 3u * get_tile_size(cb_q_avg_row));
+        cb_qavg.push_back(4);
+    }
+
+    // 2. Drain normalized output tiles from cb_out to DRAM for every (head, pass, slot).
+    const auto out_writer = TensorAccessor(out_args, out_addr);
+    constexpr bool output_has_no_padding = (q_local_padded_Nt % Sq_chunk_t) == 0;
+    const auto out_generator = PaddedAddrGenerator(out_writer, StaticTensorTileShape<1, NH, q_local_padded_Nt, DHt>());
+
+    for (uint32_t h = head_start; h < NH; h += head_stride) {
+        const uint32_t q_count = (q_start < nb) ? (1u + (nb - 1u - q_start) / q_stride) : 0u;
+        if (q_count == 0u) {
+            continue;
+        }
+        const uint32_t n_passes = (q_count + resident_slots - 1u) / resident_slots;
+        for (uint32_t pass = 0; pass < n_passes; ++pass) {
+            const uint32_t p_start = (pass * q_count) / n_passes;
+            const uint32_t p_end = ((pass + 1u) * q_count) / n_passes;
+            const uint32_t n_res = p_end - p_start;
+            for (uint32_t g = 0; g < n_res; ++g) {
+                const uint32_t qb = q_start + (p_start + g) * q_stride;
+                const Slice dst_slice(0, h, qb * Sq_chunk_t, qb * Sq_chunk_t + Sq_chunk_t, 0, DHt);
+                write_block_row_grouped_trid<output_has_no_padding>(
+                    noc, out_generator, dst_slice, q_local_padded_Nt, cb_out, tile_bytes, /*sbh=*/1, /*flush_trid=*/0);
+            }
+            noc.async_write_barrier();
+        }
+    }
+}
