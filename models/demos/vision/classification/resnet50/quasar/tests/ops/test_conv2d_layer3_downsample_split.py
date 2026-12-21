@@ -32,7 +32,6 @@ import pytest
 import torch
 
 import ttnn
-from models.common.utility_functions import is_wormhole_b0
 from tt_py_test_utils_common.utils_for_testing import assert_with_pcc
 
 
@@ -42,9 +41,6 @@ def test_quasar_layer3_module1_downsample_hs_split(mesh_device, monkeypatch):
     """layer3_module1 downsample: 1x1, in=512, out=1024, stride 2, input 28x28, HEIGHT_SHARDED via the SPLIT
     plain-matmul route (force_1x1_nonmm_split). Must keep all 1024 out channels (no N-halving) and match a
     torch golden (PCC ~0.99). If this passes, the model can drop the forced-BLOCK for @28."""
-    if is_wormhole_b0():
-        pytest.skip("Quasar-only: exercises the force_1x1_nonmm_split BLOCK_SHARDED extension (arch_is_quasar).")
-
     device = mesh_device
     torch.manual_seed(0)
 

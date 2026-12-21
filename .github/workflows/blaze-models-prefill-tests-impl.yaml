@@ -166,19 +166,6 @@ jobs:
           echo "EOF" >> $GITHUB_OUTPUT
           echo "Filtered tests for ${{ inputs.sp-config }}:"
           echo "$FILTERED" | jq .
-      - name: Write test matrix to file
-        env:
-          MATRIX: ${{ steps.filter-tests.outputs.matrix }}
-        run: |
-          echo "$MATRIX" > test_matrix_${{ inputs.resource-prefix }}.json
-      # Named per resource-prefix so the two impl invocations (module, sdpa-perf)
-      # don't collide on one artifact name; the parent merges them for expected-jobs.
-      - name: Upload test matrix
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: test_matrix_${{ inputs.resource-prefix }}
-          path: test_matrix_${{ inputs.resource-prefix }}.json
-          retention-days: 1
 
   multihost-tests:
     name: ${{ matrix.test-group.name }}
@@ -317,9 +304,7 @@ jobs:
         continue-on-error: true
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          # Named after the leg, not the matrix index: the job is displayed as
-          # "<caller job> / <this name>", so the artifact maps to it by eye. The index-based name it
-          # replaced could only be resolved by cross-referencing the test_matrix_* artifact.
+          # Use the leg name so the artifact matches the job displayed in Actions.
           name: triage_output_${{ matrix.test-group.name }} (attempt ${{ github.run_attempt }})
           path: ${{ env.TRIAGE_OUTPUT_DIR }}/**
           if-no-files-found: ignore
@@ -444,21 +429,3 @@ jobs:
           if [ -n "$PREFILL_SUMMARIES" ]; then rm -rf "$PREFILL_SUMMARIES"; fi
           if [ -n "$TRIAGE_OUTPUT_DIR" ]; then rm -rf "$TRIAGE_OUTPUT_DIR"; rmdir --ignore-fail-on-non-empty "$(dirname "$TRIAGE_OUTPUT_DIR")" 2>/dev/null || true; fi
           if [ -n "$CI_FAILURE_RECORDS" ]; then rm -rf "$CI_FAILURE_RECORDS"; rmdir --ignore-fail-on-non-empty "$(dirname "$CI_FAILURE_RECORDS")" 2>/dev/null || true; fi
-
-      # Not for a job skipped as non-retryable: it ran nothing, and attempt 1 already got both.
-      - name: 🤖 AI job summary
-        if: always() && !cancelled() && steps.skip-non-retryable.outcome != 'failure'
-        continue-on-error: true
-        uses: tenstorrent/tt-github-actions/.github/actions/ai_summary/job@main
-        with:
-          config: |
-            {
-              "model": "${{ vars.AI_SUMMARY_MODEL }}",
-              "workspace": "/home/user/tt-metal",
-              "input_dirs": ["generated/test_logs"],
-              "output_dir": "generated/ai_summaries",
-              "authoritative_job_status": true
-            }
-          api-key: ${{ secrets.TT_CHAT_API_KEY }}
-          api-url: ${{ secrets.TT_CHAT_URL }}
-          job-name: ${{ matrix.test-group.name }}

@@ -42,8 +42,9 @@ void kernel_main() {
     constexpr uint32_t Ht = get_compile_time_arg_val(3);               // sequence length in tiles
     constexpr uint32_t q_heads = get_compile_time_arg_val(4);          // number of query heads
     constexpr uint32_t heads_per_group = get_compile_time_arg_val(5);  // heads per group
+    constexpr uint32_t Kt = get_compile_time_arg_val(6);  // key/value sequence length in tiles; equals Ht for causal
 
-    constexpr auto grad_output_args = TensorAccessorArgs<6>();
+    constexpr auto grad_output_args = TensorAccessorArgs<7>();
     constexpr auto query_args = TensorAccessorArgs<grad_output_args.next_compile_time_args_offset()>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
     constexpr auto value_args = TensorAccessorArgs<key_args.next_compile_time_args_offset()>();
@@ -152,14 +153,14 @@ void kernel_main() {
             read_tiles_by_row(cb_value, value_address_generator, v_start_idx, vWt, tile_bytes, vWt);
         }
 
-        const uint32_t group_idx = (global_row_idx / Ht) % num_of_groups;
-        const uint32_t batch_idx = global_row_idx / (Ht * num_of_groups);
+        const uint32_t group_idx = (global_row_idx / Kt) % num_of_groups;
+        const uint32_t batch_idx = global_row_idx / (Kt * num_of_groups);
 
         const uint32_t first_q_head_idx = group_idx * heads_per_group;
         const uint32_t q_offset = (batch_idx * q_heads + first_q_head_idx) * Ht * qWt;
         const uint32_t vo_offset = (batch_idx * q_heads + first_q_head_idx) * Ht * vWt;
 
-        const uint32_t k_row_tile = global_row_idx % Ht;
+        const uint32_t k_row_tile = global_row_idx % Kt;
 
 #ifdef CAUSAL_MASK
         const uint32_t q_start_tile = k_row_tile;
@@ -185,7 +186,7 @@ void kernel_main() {
                 read_tiles_by_row(cb_query, query_address_generator, q_start_idx, qWt, tile_bytes, qWt);
 
 #ifdef USE_ATTN_MASK
-                read_one_tile(cb_attn_mask, mask_address_generator, mask_offset + h * Ht);
+                read_one_tile(cb_attn_mask, mask_address_generator, mask_offset + h * Kt);
 #endif
 
                 uint32_t intermediates_idx = intermediates_offset + h * num_of_interm_tiles;

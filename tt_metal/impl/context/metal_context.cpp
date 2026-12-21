@@ -26,6 +26,7 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "device/firmware/risc_firmware_initializer.hpp"
 #include "dispatch/dispatch_settings.hpp"
+#include "impl/experimental/blaze/named_kernel_args_impl.hpp"
 #include "jit_build/build_env_manager.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include "fabric/fabric_host_utils.hpp"
@@ -228,9 +229,8 @@ void MetalContext::initialize(
                 rank = *world_context->rank();
             }
         }
-        inspector_data_ = Inspector::initialize(rank, get_context_id());
-        // Set fw_compile_hash for Inspector RPC build environment info
-        Inspector::set_build_env_fw_compile_hash(fw_compile_hash);
+        // The fw_compile_hash is reported by the Inspector RPC build environment info
+        inspector_data_ = Inspector::initialize(*this, rank, fw_compile_hash);
     }
     // Reset timeout detection state
     dispatch_timeout_detection_processed_ = false;
@@ -387,9 +387,8 @@ void MetalContext::teardown() {
 
     teardown_dispatch_state();
 
-    // Clear dispatch, dispatch_s and prefetcher core info in inspector data
-    Inspector::clear_all_core_info();
-    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster
+    // Destroy inspector before cluster to prevent RPC handlers from accessing destroyed cluster. This also drops the
+    // dispatch, dispatch_s and prefetcher core info it holds.
     inspector_data_.reset();
 
     noc_debug_state_.reset();
@@ -532,6 +531,7 @@ MetalContext::MetalContext(ContextId context_id, tt::tt_metal::MetalEnv& metal_e
     env_(&metal_env), context_id_(context_id) {
     check_context_id(context_id);
     build_env_manager_ = std::make_unique<BuildEnvManager>(hal());
+    named_arg_namespace_cache_ = std::make_unique<experimental::blaze::NamedArgNamespaceCache>();
     // Construct before the dispatch managers: dispatch core (re)initialization queries it to exclude
     // claimed service cores from the FD pool.
     service_core_manager_ = std::make_unique<internal::ServiceCoreManager>(MetalEnvAccessor(*this->env_).impl(), *this);
@@ -790,25 +790,6 @@ void MetalContext::init_risc_fw_context_descriptor(int num_hw_cqs, size_t worker
         rtoptions().get_mock_cluster_desc_path());
 }
 
-// ─── Command queue id stack ──────────────────────────────────────────────────
-
-thread_local MetalContext::CommandQueueIdStack MetalContext::command_queue_id_stack_for_thread_;
-
-uint8_t MetalContext::current_command_queue_id_for_thread() {
-    if (!MetalContext::instance_exists(DEFAULT_CONTEXT_ID)) {
-        return 0;
-    }
-    const auto& cq_stack = MetalContext::instance().get_command_queue_id_stack_for_thread();
-    return cq_stack.empty() ? 0 : cq_stack.back();
-}
-
-MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() {
-    return MetalContext::command_queue_id_stack_for_thread_;
-}
-const MetalContext::CommandQueueIdStack& MetalContext::get_command_queue_id_stack_for_thread() const {
-    return MetalContext::command_queue_id_stack_for_thread_;
-}
-
 bool MetalContext::is_coord_in_range(CoreCoord coord, CoreType core_type) {
     ChipId id = *get_cluster().all_chip_ids().begin();
     if (core_type == CoreType::ACTIVE_ETH || core_type == CoreType::IDLE_ETH) {
@@ -849,7 +830,7 @@ void MetalContext::on_dispatch_timeout_detected() {
         // Serialize Inspector RPC data if enabled
         if (rtoptions().get_serialize_inspector_on_dispatch_timeout()) {
             log_info(tt::LogMetal, "Serializing Inspector RPC data");
-            Inspector::serialize_rpc();
+            Inspector::serialize_rpc(*this);
         }
 
         // Execute command if specified (mostly used to call tt-triage when a timeout occurs)
