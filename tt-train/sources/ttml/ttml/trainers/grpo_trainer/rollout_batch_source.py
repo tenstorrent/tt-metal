@@ -13,6 +13,7 @@ import numpy as np
 from ttml.common.utils import repeat_interleave
 
 from .grpo_trainer import RolloutBatch, RolloutSampler, _derive_reward_names, dispatch_reward
+from .tool_calling import tool_response_texts
 
 
 @dataclass
@@ -131,6 +132,7 @@ def score_rollout(
             f"(got {len(rollout.prompts)} prompts for {len(prompts)} x {g})"
         )
     columns_x = {k: repeat_interleave(col, g) for k, col in extra_columns.items()}
+    columns_x["tool_responses"] = tool_response_texts(tokenizer, rollout.completions, rollout.loss_mask)
     prompt_strs = [tokenizer.decode(p) for p in rollout.prompts]
     completion_strs = [tokenizer.decode(c, skip_special_tokens=True) for c in rollout.completions]
     per_func = [

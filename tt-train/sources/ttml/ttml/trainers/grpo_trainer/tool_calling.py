@@ -11,7 +11,10 @@ import json
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from itertools import groupby
 from typing import Any, Callable, List, Mapping, Optional, Tuple
+
+import numpy as np
 
 
 @dataclass
@@ -98,6 +101,22 @@ def run_tool_calls(calls: List[ToolCall], tools: Mapping[str, Callable[..., str]
                 result = f"Error: invalid tool call ({e})"
         results.append(result[:max_chars])
     return results
+
+
+def tool_response_texts(
+    tokenizer: Any, completions: List[List[int]], loss_mask: Optional[np.ndarray]
+) -> List[List[str]]:
+    """The decoded tool responses that generate_tool_turns appended to each completion: its runs of loss-mask 0.0."""
+    if loss_mask is None:
+        return [[] for _ in completions]
+    return [
+        [
+            tokenizer.decode([t for t, _ in run], skip_special_tokens=True)
+            for appended, run in groupby(zip(c, mask[: len(c)]), key=lambda x: x[1] == 0.0)
+            if appended
+        ]
+        for c, mask in zip(completions, loss_mask)
+    ]
 
 
 def generate_tool_turns(

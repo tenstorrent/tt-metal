@@ -2165,6 +2165,51 @@ def test_score_rollout_rejects_unexpanded_prompts(expect_error):
         )
 
 
+def test_score_rollout_gives_rewards_the_appended_tool_responses():
+    seen = []
+
+    def reward(completions, tool_responses, **_):
+        seen.append(tool_responses)
+        return [0.0] * len(completions)
+
+    loss_mask = np.array([[1.0, 0.0, 0.0, 1.0, 0.0], [1.0, 1.0, 0.0, 0.0, 0.0]], np.float32)
+    for mask, expected in ((loss_mask, [["[8, 9]"], []]), (None, [[], []])):
+        rollout = RolloutBatch(
+            weight_version=0,
+            prompts=[[1], [1]],
+            completions=[[7, 8, 9, 7], [7, 7]],
+            logprobs=np.zeros((2, 5), np.float32),
+            loss_mask=mask,
+        )
+        score_rollout(
+            rollout,
+            [[1]],
+            {},
+            tokenizer=_IdsTokenizer(),
+            reward_funcs=[reward],
+            num_generations=2,
+            generation_time_s=0.0,
+        )
+        assert seen[-1] == expected
+
+
+def test_record_batch_metrics_logs_the_appended_tool_responses():
+    trainer = object.__new__(GRPOTrainer)
+    trainer.config = GRPOConfig(**_HOST_GRPO_CONFIG, log_completions=True, num_completions_to_print=1)
+    trainer.reward_funcs = [_zero_reward]
+    trainer.tokenizer = _IdsTokenizer()
+    trainer.metrics = {}
+    rollout = RolloutBatch(
+        weight_version=0,
+        prompts=[[1], [1]],
+        completions=[[7, 8, 7], [7]],
+        logprobs=np.zeros((2, 4), np.float32),
+        loss_mask=np.array([[1.0, 0.0, 1.0, 0.0], [1.0, 1.0, 1.0, 1.0]], np.float32),
+    )
+    trainer._record_batch_metrics(ScoredRolloutBatch(rollout, np.zeros(2, np.float32), {}, 0.0, 0.0), 0.0)
+    assert trainer.metrics["tool_responses"] == [["[8]"]]
+
+
 @pytest.mark.parametrize(
     "completions, logprobs, message",
     [

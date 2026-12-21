@@ -491,6 +491,8 @@ def custom_reward(completions, **kwargs):
 The dispatcher automatically matches parameter names to available data:
 - `completions` — decoded completion strings (always available)
 - `prompts` — decoded prompt strings (always available)
+- `tool_responses` — for each completion, the decoded tool responses that the sampler appended, each with its
+  chat-template wrapper (empty with no tools)
 - Any dataset column name (e.g. `answer`, `category`) — matched by name
 
 If the function declares `**kwargs`, all available data is passed. If it does not,
@@ -696,7 +698,7 @@ Two contracts are worth calling out:
 | Hook | Signature | When |
 |------|-----------|------|
 | `on_train_begin` | `(trainer)` | Before the first batch. |
-| `on_step_end` | `(trainer, step, **kwargs)` | Every optimizer step (matches the base `TrainerCallback.on_step_end` contract; not gated by `logging_steps`). Keyword args are the current step's `trainer.metrics`: `reward_mean`, `reward_std`, `mean_completion_len`, `min_completion_len`, `max_completion_len`, `lr`, `generation_time_s`, `reward_time_s`, `rollout_wait_s`, `weight_sync_time_s`, `rollouts_dropped`, `rollout_staleness_mean`, `rollout_staleness_max`, `logprob_mismatch_mean`, `logprob_mismatch_max`, `clip_frac`, `ppo_kl` (with `decoupled-tis` also `prox_mismatch_mean` and the `tis_*` metrics), and one `<CallbackClassName>_time_s` per non-monitor callback (accumulated for the current step across every hook fired so far — a callback later in the list sees the current-step total for every callback before it). `step_time_s` is only present for `GRPOMonitor`, which runs after the timer is sealed; other callbacks see `trainer.metrics` without it. When `log_completions=True`, truncated `prompts` / `completions` / `rewards` lists are also passed. The built-in `GRPOMonitor` accumulates these values across every step and only emits a CSV / wandb row every `logging_steps` steps (see [Built-in GRPOMonitor](#built-in-grpomonitor)). |
+| `on_step_end` | `(trainer, step, **kwargs)` | Every optimizer step (matches the base `TrainerCallback.on_step_end` contract; not gated by `logging_steps`). Keyword args are the current step's `trainer.metrics`: `reward_mean`, `reward_std`, `mean_completion_len`, `min_completion_len`, `max_completion_len`, `lr`, `generation_time_s`, `reward_time_s`, `rollout_wait_s`, `weight_sync_time_s`, `rollouts_dropped`, `rollout_staleness_mean`, `rollout_staleness_max`, `logprob_mismatch_mean`, `logprob_mismatch_max`, `clip_frac`, `ppo_kl` (with `decoupled-tis` also `prox_mismatch_mean` and the `tis_*` metrics), and one `<CallbackClassName>_time_s` per non-monitor callback (accumulated for the current step across every hook fired so far — a callback later in the list sees the current-step total for every callback before it). `step_time_s` is only present for `GRPOMonitor`, which runs after the timer is sealed; other callbacks see `trainer.metrics` without it. When `log_completions=True`, truncated `prompts` / `completions` / `tool_responses` / `rewards` lists are also passed. The built-in `GRPOMonitor` accumulates these values across every step and only emits a CSV / wandb row every `logging_steps` steps (see [Built-in GRPOMonitor](#built-in-grpomonitor)). |
 | `on_before_optimizer_step` | `(trainer)` | After gradient sync, before gradient clipping and `optimizer.step()`, so callbacks see unclipped gradients. |
 | `on_save` | `(trainer, step, path)` | After a checkpoint is saved. `path` is the checkpoint directory. |
 | `on_train_end` | `(trainer)` | After the final batch. |

@@ -42,6 +42,7 @@ from ttml.modules import RunMode
 from ..callback import TrainerCallback
 from .distributed import BatchLayout, exit_on_error, init_distributed_training, is_rollout_rank, resolve_batch_layout
 from .grpo_ttml_model import CHECKPOINT_FILE, setup_ttml_model
+from .tool_calling import tool_response_texts
 
 if TYPE_CHECKING:
     from .rollout_batch_source import RolloutBatchSource, ScoredRolloutBatch
@@ -547,7 +548,7 @@ _CSV_BASE_COLUMNS = (
 # Metric keys that carry per-step sample payloads (not scalars) and should
 # never be forwarded to the CSV or to wandb as scalars. Kept as a module-level
 # constant so both the CSV writer and the wandb sink agree.
-_NON_CSV_KEYS = frozenset({"completions", "prompts", "rewards"})
+_NON_CSV_KEYS = frozenset({"completions", "prompts", "rewards", "tool_responses"})
 
 
 class _MetricStats:
@@ -1696,6 +1697,9 @@ class GRPOTrainer:
             self.metrics["completions"] = [
                 self.tokenizer.decode(c, skip_special_tokens=True) for c in rollout.completions[:k]
             ]
+            self.metrics["tool_responses"] = tool_response_texts(
+                self.tokenizer, rollout.completions[:k], None if rollout.loss_mask is None else rollout.loss_mask[:k]
+            )
             self.metrics["rewards"] = rewards[:k].tolist()
 
     def _record_clipping_stats(self, micro_batch_logprobs: List[Tuple[np.ndarray, ...]]) -> None:

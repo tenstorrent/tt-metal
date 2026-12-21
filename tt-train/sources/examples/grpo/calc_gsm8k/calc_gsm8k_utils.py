@@ -140,15 +140,15 @@ def correctness_reward(completions, answer, **kwargs) -> List[float]:
     ]
 
 
-def tool_use_reward(completions, **kwargs) -> List[float]:
+def tool_use_reward(completions, tool_responses, **kwargs) -> List[float]:
     """0.1 if the rollout called the calculator, no call failed, and no step was computed inline."""
 
-    def score(text: str) -> float:
-        results = _TOOL_RESPONSE_RE.findall(text)
+    def score(text: str, appended: List[str]) -> float:
+        results = [r for a in appended for r in _TOOL_RESPONSE_RE.findall(a)]
         ok = results and not any(r.startswith("Error") for r in results)
-        return 0.1 if ok and not _INLINE_ARITH_RE.search(_TOOL_RESPONSE_RE.sub("", text)) else 0.0
+        return 0.1 if ok and not _INLINE_ARITH_RE.search(text) else 0.0
 
-    return [score(c) for c in completions]
+    return [score(c, a) for c, a in zip(completions, tool_responses, strict=True)]
 
 
 def no_answer_penalty(completions, **kwargs) -> List[float]:
@@ -168,9 +168,9 @@ def repeated_call_penalty(completions, **kwargs) -> List[float]:
     return [score(c) for c in completions]
 
 
-def tool_call_stats(completions: List[str]) -> dict:
+def tool_call_stats(completions: List[str], tool_responses: List[List[str]]) -> dict:
     """Tool calls of the rollouts, as means over the rollouts."""
-    results = [_TOOL_RESPONSE_RE.findall(c) for c in completions]
+    results = [[r for a in appended for r in _TOOL_RESPONSE_RE.findall(a)] for appended in tool_responses]
     n = max(1, len(completions))
     return {
         "tool_calls_per_rollout": sum(len(r) for r in results) / n,

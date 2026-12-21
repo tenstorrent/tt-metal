@@ -41,7 +41,7 @@ class CompletionsWriter(TrainerCallback):
 
     def on_step_end(self, trainer, step, *args, **kwargs):
         metrics = trainer.metrics
-        metrics.update(tool_call_stats(metrics.get("completions", [])))
+        metrics.update(tool_call_stats(metrics.get("completions", []), metrics.get("tool_responses", [])))
         rows = zip(metrics.get("prompts", []), metrics.get("completions", []), metrics.get("rewards", []))
         with open(self.path, "a") as f:
             for i, (prompt, completion, reward) in enumerate(rows):
