@@ -239,7 +239,7 @@ inline void llk_unpack_matmul_tilize_in0_load_bcast_row(const std::uint32_t oper
 
 /**
  * @brief Loads the first rows of two tiles of this thread's front op on the buffer into SrcB, one under the other,
- * for the row broadcasts of @ref _llk_math_matmul_reuse_bcast_rows_tile_.
+ * for the row broadcasts of @ref llk_math_matmul_reuse_bcast_rows_tile.
  *
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
  *         only: the function is a template so that it is checked where it is called.
@@ -282,3 +282,11 @@ inline void llk_unpack_matmul_tilize_in0_bcast_row_end([[maybe_unused]] const st
         "unpack_matmul_tilize_in0 operandA DFB differs from the one llk_unpack_matmul_tilize_in0_init programmed");
     _llk_unpack_matmul_tilize_in0_bcast_row_done_();
 }
+
+/**
+ * @brief Closes the loads of a block as the overload that names input 0's buffer does, without its check of that
+ * buffer: for a kernel whose input 0 is a region of L1 that no dataflow buffer describes.
+ *
+ * @note Always inlined: a call compiles to exactly the code of the LLK call it makes.
+ */
+TT_ALWAYS_INLINE void llk_unpack_matmul_tilize_in0_bcast_row_end() { _llk_unpack_matmul_tilize_in0_bcast_row_done_(); }

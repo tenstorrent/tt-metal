@@ -7,9 +7,10 @@
 // the same bf16 values on the host, with the packer's ReLU on for every other section (see
 // matmul_tilize_in0_quasar.cpp); the same matmul added onto a broadcast row (mm_tilize_in0_bcast_row, see
 // matmul_tilize_in0_bcast_row_quasar.cpp); the same matmul with the unpackers set up twice and the ReLU switched at
-// once, each behind its wait of wait_drained.h (see matmul_tilize_in0_wait_drained_quasar.cpp); and the same matmul
-// with a section's products as a block of consecutive DST tiles (mm_tilize_in0_math_next and the mm_tilize_in0_block
-// calls, see matmul_tilize_in0_block_quasar.cpp).
+// once, each behind its wait of wait_drained.h (see matmul_tilize_in0_wait_drained_quasar.cpp); the same matmul with a
+// section's products as a block of consecutive DST tiles (mm_tilize_in0_math_next and the mm_tilize_in0_block calls,
+// see matmul_tilize_in0_block_quasar.cpp); and that matmul by blocks added onto rows that are broadcast two to a load
+// (mm_tilize_in0_bcast_rows and the mm_tilize_in0_bcast_rows calls, see matmul_tilize_in0_bcast_rows_quasar.cpp).
 
 #include "llk_device_fixture.hpp"
 #include "single_node_dfb_program.hpp"
@@ -374,6 +375,84 @@ void run_matmul_tilize_in0_block(distributed::MeshDevice& mesh_device, const Mat
 
     expect_tiles_match(result, golden, m, n, tc.kt_dim);
 }
+
+// out = row + in0 x in1 as run_matmul_tilize_in0_bcast_row, by a kernel that takes the accumulators in blocks of
+// block_rows tile-rows by two tile columns in consecutive DST tiles, loads the rows of a block's two columns in one
+// load and copies either row into each DST tile of the block (see matmul_tilize_in0_bcast_rows_quasar.cpp).
+// block_at_row: the blocks start where the kernel points the DST address, ct_dim / 2 of them a DST section; else a
+// block is the first tiles of its section. The buffer's other rows have the other sign, its tiles lie in reverse
+// column order and every other block leads with its second column, so a copy of another row of a tile, of the load's
+// other row or into another accumulator shows.
+void run_matmul_tilize_in0_bcast_rows(
+    distributed::MeshDevice& mesh_device, const MatmulTilizeIn0Case& tc, std::uint32_t block_rows, bool block_at_row) {
+    namespace single_node_dfb = tt::tt_metal::unit_tests::llk::single_node_dfb;
+    const std::uint32_t m = tc.rt_dim * TILE;
+    const std::uint32_t k = tc.kt_dim * TILE;
+    const std::uint32_t n = tc.ct_dim * TILE;
+    log_info(
+        tt::LogTest,
+        "matmul_tilize_in0 bcast_rows rt_dim={} ct_dim={} kt_dim={} block_rows={} at_row={}",
+        tc.rt_dim,
+        tc.ct_dim,
+        tc.kt_dim,
+        block_rows,
+        block_at_row);
+
+    // Products of values in [-1, 1); the rows in [2, 6): the broadcast row positive, the tile's other rows negative.
+    const std::vector<bfloat16> a = create_random_vector_of_bfloat16_native(m * k * sizeof(bfloat16), 2.0f, 7, -1.0f);
+    const std::vector<bfloat16> b = create_random_vector_of_bfloat16_native(k * n * sizeof(bfloat16), 2.0f, 11, -1.0f);
+    std::vector<bfloat16> rows = create_random_vector_of_bfloat16_native(TILE * n * sizeof(bfloat16), 4.0f, 13, 2.0f);
+    for (std::uint32_t i = n; i < TILE * n; ++i) {
+        rows[i] = bfloat16(-static_cast<float>(rows[i]));
+    }
+
+    std::vector<float> golden = matmul_golden(a, b, m, k, n);
+    for (std::uint32_t i = 0; i < m; ++i) {
+        for (std::uint32_t j = 0; j < n; ++j) {
+            // output column tile c takes the buffer's tile ct_dim - 1 - c
+            const std::uint32_t row_tile = tc.ct_dim - 1 - j / TILE;
+            golden[i * n + j] += static_cast<float>(rows[row_tile * TILE + j % TILE]);
+        }
+    }
+
+    // A section is block_rows tile-rows: in0's ring holds two, and a section's entries never run across its end.
+    const std::uint32_t in0_entries = 2 * block_rows * tc.kt_dim;
+    std::vector<std::uint32_t> result = single_node_dfb::run(
+        mesh_device,
+        {.name = "matmul_tilize_in0_bcast_rows",
+         .inputs =
+             {{.data = pack_bfloat16_vec_into_uint32_vec(a),
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = tc.rt_dim * tc.kt_dim,
+               .accessor = "in0",
+               .num_entries = in0_entries},
+              {.data = pack_bfloat16_vec_into_uint32_vec(to_tiles(b, k, n)),
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = tc.kt_dim * tc.ct_dim,
+               .accessor = "in1",
+               .num_entries = tc.kt_dim * tc.ct_dim},
+              {.data = pack_bfloat16_vec_into_uint32_vec(to_tiles(rows, TILE, n)),
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = tc.ct_dim,
+               .accessor = "row",
+               .num_entries = tc.ct_dim}},
+         .output =
+             {.format = tt::DataFormat::Float16_b,
+              .num_tiles = tc.rt_dim * tc.ct_dim,
+              .accessor = "out",
+              .num_entries = 2 * block_rows * tc.ct_dim},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_tilize_in0_bcast_rows_quasar.cpp",
+         .compile_time_args = {
+             {"rt_dim", tc.rt_dim},
+             {"ct_dim", tc.ct_dim},
+             {"kt_dim", tc.kt_dim},
+             {"block_rows", block_rows},
+             {"block_at_row", block_at_row ? 1u : 0u}}});
+
+    // The tolerances of the matmul alone: the rows are copies and add no error of their own, and a row missed, or
+    // taken from elsewhere, is off by 2 or more.
+    expect_tiles_match(result, golden, m, n, tc.kt_dim);
+}
 }  // namespace
 
 // Ordered so the first failure localises: one section of one column (in0 releases only), then K accumulation, then
@@ -452,5 +531,28 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0Block) {
     };
     for (const auto& bc : cases) {
         run_matmul_tilize_in0_block(*this->devices_.at(0), bc);
+    }
+}
+
+// The row broadcast by two rows into the blocks of a matmul. First the blocks at their section's first tiles, of one,
+// two and four tile-rows: a section's last product leaves the DST address behind the block, so every start has it to
+// take back. Then the blocks where the kernel points the DST address: two a section, of two tile-rows and of one, and
+// one a section of three tile-rows.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0BcastRows) {
+    struct BcastRowsCase {
+        MatmulTilizeIn0Case dims;
+        std::uint32_t block_rows;
+        bool block_at_row;
+    };
+    const std::vector<BcastRowsCase> cases = {
+        {.dims = {.rt_dim = 2, .ct_dim = 2, .kt_dim = 1}, .block_rows = 1, .block_at_row = false},
+        {.dims = {.rt_dim = 4, .ct_dim = 2, .kt_dim = 2}, .block_rows = 2, .block_at_row = false},
+        {.dims = {.rt_dim = 8, .ct_dim = 2, .kt_dim = 3}, .block_rows = 4, .block_at_row = false},
+        {.dims = {.rt_dim = 4, .ct_dim = 4, .kt_dim = 2}, .block_rows = 2, .block_at_row = true},
+        {.dims = {.rt_dim = 3, .ct_dim = 4, .kt_dim = 2}, .block_rows = 1, .block_at_row = true},
+        {.dims = {.rt_dim = 6, .ct_dim = 2, .kt_dim = 3}, .block_rows = 3, .block_at_row = true},
+    };
+    for (const auto& bc : cases) {
+        run_matmul_tilize_in0_bcast_rows(*this->devices_.at(0), bc.dims, bc.block_rows, bc.block_at_row);
     }
 }

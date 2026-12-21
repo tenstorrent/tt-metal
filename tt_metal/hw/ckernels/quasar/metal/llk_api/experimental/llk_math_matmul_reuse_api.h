@@ -62,8 +62,8 @@ inline void llk_math_matmul_reuse_tile(const std::uint32_t dst_index, const std:
     _llk_math_matmul_reuse_tile_(dst_index, clear_src);
 }
 
-// The wrappers of the block calls below are always inlined: a call compiles to exactly the code of the LLK call it
-// makes.
+// The wrappers of the block calls below, and of the row broadcast by two rows, are always inlined: a call compiles to
+// exactly the code of the LLK call it makes.
 
 namespace llk_math_matmul_reuse_api_detail {
 // The Dest rows of a 32x32 tile: the step of a block's Dest row.
@@ -109,7 +109,7 @@ TT_ALWAYS_INLINE void llk_math_matmul_reuse_block_rel_init(const std::uint32_t b
 
 /**
  * @brief Points the Dest counter at Dest row dest_row: the first tile of the block that the next products of
- * @ref llk_math_matmul_reuse_next_tile run into.
+ * @ref llk_math_matmul_reuse_next_tile, or the next copies of @ref llk_math_matmul_reuse_bcast_rows_tile, run into.
  *
  * @param dest_row: Dest row of the block's first tile, counted from the Dest section base, values = 0 - 1023 in steps
  *        of a tile's rows
@@ -186,4 +186,93 @@ inline void llk_math_matmul_reuse_bcast_row(
          dst_index + (num_tiles - 1) * dst_step < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE>()),
         "llk_math_matmul_reuse_bcast_row: the tiles exceed dest capacity");
     _llk_math_matmul_reuse_bcast_row_<DST_ACCUM_MODE>(dst_index, dst_step, num_tiles);
+}
+
+/**
+ * @brief Programs the row broadcast into a block's DEST tiles (@ref llk_math_matmul_reuse_bcast_rows_tile) beside the
+ * matmul: the copies of each of the two rows that SrcB holds.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @note Call it once, after @ref llk_math_matmul_reuse_init. It takes the replay slots of
+ *       @ref llk_math_matmul_reuse_bcast_row_init: call it instead of that one, or after it. On the unpack thread,
+ *       @ref llk_unpack_matmul_tilize_in0_load_bcast_rows loads the rows.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_init() {
+    _llk_math_matmul_reuse_bcast_rows_init_<EN_32BIT_DEST>();
+}
+
+/**
+ * @brief Starts the row broadcast into a block at the first tiles of the DEST section: waits for the rows in SrcB and
+ * points the Dest counter at the section's first tile.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @note Call @ref llk_math_matmul_reuse_bcast_rows_init first; then @ref llk_math_matmul_reuse_bcast_rows_tile once
+ *       for each tile of the block, in the tiles' order, and @ref llk_math_matmul_reuse_bcast_rows_done.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_start() {
+    _llk_math_matmul_reuse_bcast_rows_start_<EN_32BIT_DEST>();
+}
+
+/**
+ * @brief Copies row ROW of the rows in SrcB down every row of the DEST tile the Dest counter stands at, and moves the
+ * counter on to the next tile.
+ *
+ * @tparam ROW: The row of SrcB's two top faces to copy, values = 0 - 1
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @note Between @ref llk_math_matmul_reuse_bcast_rows_start and @ref llk_math_matmul_reuse_bcast_rows_done, or
+ *       @ref llk_math_matmul_reuse_bcast_rows_wait and @ref llk_math_matmul_reuse_bcast_rows_done_at.
+ */
+template <std::uint32_t ROW, bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_tile() {
+    _llk_math_matmul_reuse_bcast_rows_tile_<EN_32BIT_DEST, ROW>();
+}
+
+/**
+ * @brief Starts the row broadcast into a block where @ref llk_math_matmul_reuse_block_at pointed the Dest counter:
+ * waits for the rows in SrcB, as @ref llk_math_matmul_reuse_bcast_rows_start does, and leaves the counter where it
+ * stands.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @note Call @ref llk_math_matmul_reuse_bcast_rows_init first; then @ref llk_math_matmul_reuse_bcast_rows_tile once
+ *       for each tile of the block, in the tiles' order, and @ref llk_math_matmul_reuse_bcast_rows_done_at.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_wait() {
+    _llk_math_matmul_reuse_bcast_rows_wait_<EN_32BIT_DEST>();
+}
+
+/**
+ * @brief Ends the row broadcast that @ref llk_math_matmul_reuse_bcast_rows_start opened: releases SrcB and takes the
+ * Dest counter back to the DEST section's first tile, where the block's products start.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @note Products of @ref llk_math_matmul_reuse_next_tile can follow without another call.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_done() {
+    _llk_math_matmul_reuse_bcast_rows_done_<EN_32BIT_DEST>();
+}
+
+/**
+ * @brief Ends the row broadcast that @ref llk_math_matmul_reuse_bcast_rows_wait opened: releases SrcB and takes the
+ * Dest counter back to the block's first tile at Dest row dest_row.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @param dest_row: Dest row of the block's first tile, as passed to @ref llk_math_matmul_reuse_block_at
+ * @note Products of @ref llk_math_matmul_reuse_next_tile can follow without another call.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_done_at(const std::uint32_t dest_row) {
+    LLK_ASSERT(
+        llk_math_matmul_reuse_api_detail::is_dest_tile_row(dest_row),
+        "llk_math_matmul_reuse_bcast_rows_done_at: dest_row is not the first row of a dest tile");
+    _llk_math_matmul_reuse_bcast_rows_done_at_<EN_32BIT_DEST>(dest_row);
 }

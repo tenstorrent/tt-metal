@@ -61,6 +61,19 @@ namespace ckernel {
  * block's loads and products, with no init in between. unary_bcast<BroadcastType::ROW> gives the same DST tiles, one
  * load and one init of its own for every tile, and the matmul's init again after it.
  *
+ * A block of two tile columns whose accumulators lie in consecutive DST tiles (mm_tilize_in0_math_next) takes both
+ * columns' rows from ONE load: mm_tilize_in0_bcast_rows loads the first rows of two tiles of the third buffer, and the
+ * math thread copies either row down each DST tile of the block, in the tiles' order, one
+ * mm_tilize_in0_bcast_rows_tile a tile, with no DST address written between two tiles. The copies stand between
+ * mm_tilize_in0_bcast_rows_start and mm_tilize_in0_bcast_rows_done for a block at the DST section's first tiles, and
+ * between mm_tilize_in0_bcast_rows_wait and mm_tilize_in0_bcast_rows_done_at for a block where mm_tilize_in0_block_at
+ * pointed the DST address; either end leaves the address at the block's first tile, where its products start.
+ * mm_tilize_in0_bcast_rows_init sets the copies up, in the place of the one-row broadcast's: a kernel uses one of the
+ * two broadcasts. The rows' buffer still gets its buffer descriptor from mm_tilize_in0_bcast_row_init: a kernel that
+ * loads the rows with mm_tilize_in0_bcast_rows calls that first and mm_tilize_in0_bcast_rows_init after it. On the
+ * unpack thread mm_tilize_in0_bcast_row_end closes the load, as it closes the one-row loads. The broadcast by two rows
+ * is for a 16-bit DST: its calls are templates on the kernel's DST accumulation mode, as the block set-ups are.
+ *
  * This API is experimental and subject to change.
  */
 
@@ -251,7 +264,8 @@ ALWI void mm_tilize_in0_block_rel_init(uint32_t block_tiles) {
 // clang-format off
 /**
  * Points the DST address at DST row dest_row: the first tile of the block that the next products of
- * mm_tilize_in0_math_next run into. Call mm_tilize_in0_block_rel_init first. Math thread only.
+ * mm_tilize_in0_math_next, or the next copies of mm_tilize_in0_bcast_rows_tile, run into. Call
+ * mm_tilize_in0_block_rel_init first. Math thread only.
  *
  * Return value: None
  *
@@ -357,6 +371,137 @@ ALWI void mm_tilize_in0_bcast_row(
  */
 // clang-format on
 ALWI void mm_tilize_in0_bcast_row_end(uint32_t in0_cb) { UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_end(in0_cb))); }
+
+// clang-format off
+/**
+ * Closes the row loads of a block as mm_tilize_in0_bcast_row_end(in0_cb) does, without naming in0's buffer: for a
+ * kernel whose in0 is a region of L1 that no dataflow buffer describes. It leaves out the check, made with LLK asserts
+ * on, that in0_cb is the buffer mm_tilize_in0_init set up. Unpack thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+ALWI void mm_tilize_in0_bcast_row_end() { UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_end())); }
+
+// clang-format off
+/**
+ * Sets up the row broadcast by two rows into the DST tiles of a block (mm_tilize_in0_bcast_rows_tile): the copies of
+ * each of the two rows that one load puts into the source register. Call it once, after mm_tilize_in0_init. It takes
+ * the place of the one-row broadcast on the math thread: where a kernel also calls mm_tilize_in0_bcast_row_init, for
+ * the buffer descriptor that call gives the rows' buffer on the unpack thread, this call comes after it. A 16-bit DST
+ * only. Math thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows_init() {
+    MATH((llk_math_matmul_reuse_bcast_rows_init<is_fp32_dest_acc_en>()));
+}
+
+// clang-format off
+/**
+ * Loads the first rows of two tiles of row_cb into the source register in one load, for the copies of
+ * mm_tilize_in0_bcast_rows_tile: tile0's as the register's row 0, tile1's as its row 1. The product before must have
+ * released both source registers (MatmulRelease::Both), as the last product of a block does. Call
+ * mm_tilize_in0_bcast_row_init for row_cb first, and mm_tilize_in0_bcast_row_end before the next in0 load. A 16-bit
+ * DST only. Unpack thread only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                                                               | Type     | Valid Range             | Required |
+ * |----------|-------------------------------------------------------------------------------------------|----------|-------------------------|----------|
+ * | row_cb   | The identifier of the tiled buffer of the rows, as passed to mm_tilize_in0_bcast_row_init | uint32_t | 0 to 31                 | True     |
+ * | tile0    | The index of the tile in row_cb whose first row becomes row 0 of the load                 | uint32_t | Within the waited tiles | True     |
+ * | tile1    | The index of the tile in row_cb whose first row becomes row 1 of the load                 | uint32_t | Within the waited tiles | True     |
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows(uint32_t row_cb, uint32_t tile0, uint32_t tile1) {
+    UNPACK((llk_unpack_matmul_tilize_in0_load_bcast_rows<is_fp32_dest_acc_en>(row_cb, tile0, tile1)));
+}
+
+// clang-format off
+/**
+ * Starts the copies of a block at the first tiles of the DST section: waits for the rows of mm_tilize_in0_bcast_rows
+ * in the source register and points the DST address at the section's first tile. One mm_tilize_in0_bcast_rows_tile
+ * for each tile of the block follows, in the tiles' order, and mm_tilize_in0_bcast_rows_done. DST must be acquired.
+ * Call mm_tilize_in0_bcast_rows_init first. A 16-bit DST only. Math thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows_start() {
+    MATH((llk_math_matmul_reuse_bcast_rows_start<is_fp32_dest_acc_en>()));
+}
+
+// clang-format off
+/**
+ * Copies one of the two rows in the source register down the 32 rows of the DST tile the DST address stands at,
+ * exactly, and moves the address on to the next DST tile. Between mm_tilize_in0_bcast_rows_start and
+ * mm_tilize_in0_bcast_rows_done, or mm_tilize_in0_bcast_rows_wait and mm_tilize_in0_bcast_rows_done_at. A 16-bit DST
+ * only. Math thread only.
+ *
+ * Return value: None
+ *
+ * | Argument                | Description                                       | Type     | Valid Range | Required |
+ * |-------------------------|---------------------------------------------------|----------|-------------|----------|
+ * | ROW (template argument) | The row of the load: 0 for tile0's, 1 for tile1's | uint32_t | 0 or 1      | True     |
+ */
+// clang-format on
+template <uint32_t ROW, bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows_tile() {
+    MATH((llk_math_matmul_reuse_bcast_rows_tile<ROW, is_fp32_dest_acc_en>()));
+}
+
+// clang-format off
+/**
+ * Starts the copies of a block where mm_tilize_in0_block_at pointed the DST address: waits for the rows of
+ * mm_tilize_in0_bcast_rows in the source register, as mm_tilize_in0_bcast_rows_start does, and leaves the address
+ * where it stands. One mm_tilize_in0_bcast_rows_tile for each tile of the block follows, in the tiles' order, and
+ * mm_tilize_in0_bcast_rows_done_at. DST must be acquired. Call mm_tilize_in0_bcast_rows_init first. A 16-bit DST only.
+ * Math thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows_wait() {
+    MATH((llk_math_matmul_reuse_bcast_rows_wait<is_fp32_dest_acc_en>()));
+}
+
+// clang-format off
+/**
+ * Ends the copies that mm_tilize_in0_bcast_rows_start opened: releases the rows' source register and takes the DST
+ * address back to the DST section's first tile, where the block's products of mm_tilize_in0_math_next start. A 16-bit
+ * DST only. Math thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows_done() {
+    MATH((llk_math_matmul_reuse_bcast_rows_done<is_fp32_dest_acc_en>()));
+}
+
+// clang-format off
+/**
+ * Ends the copies that mm_tilize_in0_bcast_rows_wait opened: releases the rows' source register and takes the DST
+ * address back to DST row dest_row, the block's first tile, where its products of mm_tilize_in0_math_next start. A
+ * 16-bit DST only. Math thread only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                                                | Type     | Valid Range                 | Required |
+ * |----------|----------------------------------------------------------------------------|----------|-----------------------------|----------|
+ * | dest_row | The DST row of the block's first tile, as passed to mm_tilize_in0_block_at | uint32_t | 0 to 1023, a multiple of 64 | True     |
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows_done_at(uint32_t dest_row) {
+    MATH((llk_math_matmul_reuse_bcast_rows_done_at<is_fp32_dest_acc_en>(dest_row)));
+}
 
 }  // namespace ckernel
 #endif  // ARCH_QUASAR
