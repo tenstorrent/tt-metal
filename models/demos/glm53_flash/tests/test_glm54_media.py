@@ -66,7 +66,7 @@ def test_stub_encode_writes_a_value_prefill_reads(expect_error):
 @pytest.mark.parametrize("mesh_device", [(1, 1)], indirect=True)
 def test_encode_matches_the_tower(mesh_device):
     """encode's stored rows are the 6144 tower's output on the item's pixel_values, bit for bit."""
-    from models.demos.glm53_flash.tt.multimodal import _tower_call, vision_pad_patches
+    from models.demos.glm53_flash.tt.multimodal import _tower_call, release_vision_tower, vision_pad_patches
     from models.demos.glm53_flash.tt.vision import GLM53VisionConfig, TtVisionTower, synthetic_vision_weights
 
     media = GLM54Media(HF_CONFIG)
@@ -79,5 +79,6 @@ def test_encode_matches_the_tower(mesh_device):
     cfg = GLM53VisionConfig(out_hidden_size=6144)
     tower = TtVisionTower(mesh_device, cfg, synthetic_vision_weights(cfg, seed=0))
     (want,) = _tower_call(tower, *media.pixel_values(item), pad_to=vision_pad_patches(item.n_patches))
+    release_vision_tower(tower)
     want = want.to(torch.bfloat16).view(torch.int16).numpy().view(np.uint16)
     assert np.array_equal(media_format.embeddings(buf, 6144), want)

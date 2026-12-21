@@ -12,8 +12,9 @@
 * stage placement (``loop_passes``): a stage running only passes >= 2 (G2) builds its loop layers as shared layers
   and receives the loop handoff (pass 1's KVPE rows and top-k sets); a stage ending on an earlier pass (G1) sends it;
 * media (first rank, eager): image rows read from the media embedding store replace the token embeddings at the
-  chunk's media refs before the first layer, with Kimi's 1D (``by_position``) splice, since both embed with DeepSeek's
-  ``TtParallelEmbedding``. The rows are the GLM-5.3-Flash tower's at 6144 (``glm53_flash/multimodal``).
+  chunk's media refs before the first layer, with the 1D (``by_position``) splice of ``common/prefill/media``, since it
+  embeds with DeepSeek's ``TtParallelEmbedding``. The rows are the GLM-5.3-Flash tower's at 6144
+  (``glm53_flash/multimodal``).
 """
 
 from __future__ import annotations
@@ -29,6 +30,8 @@ from tracy import signpost
 
 import ttnn
 from models.demos.common.prefill.media.fetch import fetch_media, image_rows, report_failed
+from models.demos.common.prefill.media.plan import plan_media_splice
+from models.demos.common.prefill.media.splice import MediaSpliceBuffers, splice_media
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import (
     LoopStep,
@@ -43,7 +46,6 @@ from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import loop_pass2_layers, pass1_index_set
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
@@ -131,7 +133,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         self.media_refs_hook = None
         self.chunk_failure_sink = None
         self.media_failures = Counter()
-        self._media_splice: Optional[KimiMediaSplice] = None
+        self._media_buffers: Optional[MediaSpliceBuffers] = None
 
     def _mtp_ack_base(self) -> int:
         # MTP follows all logical passes even though its local cache follows the physical layers.
@@ -383,20 +385,26 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 self.chunk_failure_sink,
                 self.media_failures,
             )
-        if self._media_splice is None:
-            shape = tuple(self.mesh_device.shape)
-            self._media_splice = KimiMediaSplice(
-                self.mesh_device,
-                hidden=self.embed.emb_dim,
-                sp=shape[self.sp_axis],
-                mesh_shape=shape,
-                sp_axis=self.sp_axis,
-                tp_axis=self.tp_axis,
-                reader=None,  # rows_of is always given
+        if media_refs:
+            sp = tuple(self.mesh_device.shape)[self.sp_axis]
+            plan = plan_media_splice(
+                list(media_refs), list(chunks), rows_of, sp, hidden.shape[2] // len(chunks), by_position=True
             )
-        out = self._media_splice.apply(hidden, chunks, media_refs, rows_of=rows_of)
+            if self._media_buffers is None:
+                self._media_buffers = MediaSpliceBuffers(
+                    self.mesh_device,
+                    sp=sp,
+                    hidden=self.embed.emb_dim,
+                    s_total=plan.is_img.numel(),
+                    mesh_shape=tuple(self.mesh_device.shape),
+                    sp_axis=self.sp_axis,
+                    tp_axis=self.tp_axis,
+                    by_position=True,
+                )
+            self._media_buffers.refill(plan)
+            hidden = splice_media(hidden, self._media_buffers)
         report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
-        return out
+        return hidden
 
     def warm_media(self, refs, chunk_size: int) -> None:
         """Compile the splice for one chunk at the table shape ``refs`` need: embed zeros, splice zero rows, free the
@@ -425,9 +433,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def release_media(self) -> None:
         """Free the splice's device buffers. Idempotent."""
-        splice, self._media_splice = self._media_splice, None
-        if splice is not None and splice.buffers is not None:
-            splice.release()
+        buffers, self._media_buffers = self._media_buffers, None
+        if buffers is not None:
+            buffers.release()
 
     def forward_packed(self, *args, **kwargs):
         raise NotImplementedError("a packed forward does not run the GLM-5.4 loop; use forward() per chunk")

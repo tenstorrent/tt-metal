@@ -141,7 +141,12 @@ class GLM54Media:
             return
         if mesh_device is None:
             raise ValueError("mesh_device is None: load runs the tower on the chip that the caller opened")
-        from models.demos.glm53_flash.tt.multimodal import VISION_PATCH_BUCKET, _tower_call, vision_pad_patches
+        from models.demos.glm53_flash.tt.multimodal import (
+            VISION_PATCH_BUCKET,
+            _tower_call,
+            release_vision_tower,
+            vision_pad_patches,
+        )
         from models.demos.glm53_flash.tt.vision import GLM53VisionConfig, TtVisionTower, synthetic_vision_weights
 
         try:
@@ -151,7 +156,9 @@ class GLM54Media:
                 grid = torch.tensor([[1, 32, n // 32]])
                 _tower_call(self._tower, torch.zeros(n, cfg.patch_dim), grid, pad_to=vision_pad_patches(n))
         except BaseException as error:
-            self._tower = None
+            tower, self._tower = self._tower, None
+            if tower is not None:
+                release_vision_tower(tower)
             _clear_frames(error)
             gc.collect()
             raise
