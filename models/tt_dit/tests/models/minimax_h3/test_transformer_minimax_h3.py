@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import json
+import math
 import os
 import time
 from collections import defaultdict
@@ -49,7 +50,7 @@ from ....pipelines.minimax_h3.policy import align_num_frames
 from ....pipelines.minimax_h3.vsa_geometry import build_vsa_geometry, vsa_min_padded_len
 from ....utils.check import assert_quality
 from ....utils.dbcache import DBCacheConfig
-from ....utils.dbcache_runner import DBCache
+from ....utils.dbcache_runner import DBCache, ResidualForecaster
 from ....utils.device_constants import WORMHOLE_COMPUTE_GRID
 from ....utils.tensor import bf16_tensor, bf16_tensor_2dshard, from_torch, local_device_to_torch
 from ....utils.test import skip_if_unsupported_num_links
@@ -776,6 +777,12 @@ def _dbcache_steps(
     return dbcache, outputs
 
 
+def _dbcache_timesteps(mesh_device, request, count: int) -> list[ttnn.Tensor]:
+    """`count` timesteps falling 5% a step from the request's, so each step's residual differs."""
+    base = request.timestep.reshape(1, 1, -1, 1)
+    return [from_torch(base * (1 - 0.05 * i), device=mesh_device, dtype=ttnn.float32) for i in range(count)]
+
+
 @GALAXY_RING
 @pytest.mark.parametrize("dynamic_length", [False, True], ids=["static", "dynamic"])
 def test_minimax_h3_transformer_dbcache(
@@ -826,8 +833,7 @@ def _check_dbcache_dynamic_length(mesh_device, sp_axis, tp_axis, num_links, topo
     )
 
     def timesteps(request) -> list[ttnn.Tensor]:
-        base = request.timestep.reshape(1, 1, -1, 1)
-        return [from_torch(base * (1 - 0.05 * i), device=mesh_device, dtype=ttnn.float32) for i in range(4)]
+        return _dbcache_timesteps(mesh_device, request, 4)
 
     diff_mask = _dbcache_diff_mask(mesh_device, sp_axis, inputs)
     copying, copying_outputs = _dbcache_steps(mesh_device, tt_model, inputs, config, timesteps(inputs), diff_mask)
@@ -868,6 +874,72 @@ def _check_dbcache_dynamic_length(mesh_device, sp_axis, tp_axis, num_links, topo
     )
     added = mesh_device.num_program_cache_entries() - before
     assert second.cached_steps == [1, 3]
+    assert added == 0, f"the request at padded length {other.padded_len} compiled {added} programs"
+
+
+@GALAXY_RING
+def test_minimax_h3_transformer_dbcache_taylorseer(
+    mesh_device: ttnn.MeshDevice,
+    sp_axis: int,
+    tp_axis: int,
+    num_links: int,
+    is_fsdp: bool,
+    topology: ttnn.Topology,
+    reset_seeds,
+) -> None:
+    """TaylorSeer order 1 on the dynamic-length DBCache path, as the pipeline's warm-up forces it: four steps with an
+    infinite threshold and a warmup that fills the forecaster, so step 3 caches with the order-1 forecast, which
+    differs from order 0's plain reuse. A second request at another padded length, its transformer programs warmed
+    by a plain forward, compiles no program."""
+    skip_if_unsupported_num_links(mesh_device, num_links)
+    other = _split_forward_inputs(mesh_device, sp_axis, tp_axis, num_links, topology, num_video=2496)
+    tt_model, inputs = _split_forward_model(
+        mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, True, capacity=other.padded_len
+    )
+    assert inputs.padded_len != other.padded_len
+    row_capacity = other.padded_len // tuple(mesh_device.shape)[sp_axis]
+    filled = ResidualForecaster.steps_to_fill(1)
+    config = DBCacheConfig(
+        Fn_compute_blocks=1,
+        residual_diff_threshold=math.inf,
+        max_warmup_steps=filled,
+        max_continuous_cached_steps=-1,
+        taylorseer_order=1,
+    )
+    num_steps = filled + 1
+    diff_mask = _dbcache_diff_mask(mesh_device, sp_axis, inputs)
+
+    def run(request, timesteps, mask, order: int):
+        return _dbcache_steps(
+            mesh_device,
+            tt_model,
+            request,
+            config.replace(taylorseer_order=order),
+            timesteps,
+            mask,
+            dynamic_length=True,
+            row_capacity=row_capacity,
+        )
+
+    timesteps = _dbcache_timesteps(mesh_device, inputs, num_steps)
+    reuse, reuse_outputs = run(inputs, timesteps, diff_mask, 0)
+    forecast, forecast_outputs = run(inputs, timesteps, diff_mask, 1)
+    assert reuse.cached_steps == forecast.cached_steps == [filled]
+    for step, (expected, actual) in enumerate(zip(reuse_outputs[:filled], forecast_outputs[:filled])):
+        for modality, e, a in zip(("video", "audio"), expected, actual):
+            torch.testing.assert_close(a, e, rtol=0, atol=0, msg=f"computed step {step} {modality} differs")
+    for modality, e, a in zip(("video", "audio"), reuse_outputs[filled], forecast_outputs[filled]):
+        logger.info(f"{modality}: order-1 forecast vs plain reuse")
+        assert not torch.equal(a, e), f"the order-1 forecast of the {modality} output equals plain reuse"
+
+    tt_model.prepare_static_sources(**other.tt_static)
+    tt_model(**other.tt)
+    other_timesteps = _dbcache_timesteps(mesh_device, other, num_steps)
+    other_mask = _dbcache_diff_mask(mesh_device, sp_axis, other)
+    before = mesh_device.num_program_cache_entries()
+    second, _ = run(other, other_timesteps, other_mask, 1)
+    added = mesh_device.num_program_cache_entries() - before
+    assert second.cached_steps == [filled]
     assert added == 0, f"the request at padded length {other.padded_len} compiled {added} programs"
 
 

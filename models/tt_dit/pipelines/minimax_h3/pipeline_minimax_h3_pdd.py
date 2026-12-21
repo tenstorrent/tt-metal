@@ -48,6 +48,9 @@ def _export_digest(transformer_dir: Path) -> str:
 class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
     """`task="ref2va"` only; `pdd_export_dir` is the export, `weights_dir` the base model."""
 
+    # A few-step student: the preset's DBCache recipe is the 50-step base model's.
+    _dbcache_from_preset = False
+
     def __init__(self, *, pdd_export_dir: str | Path, task: str = "ref2va", **kwargs) -> None:
         if task != "ref2va":
             raise ValueError(f"a PDD export is a ref2va student, got task {task!r}")

@@ -10,7 +10,21 @@ from __future__ import annotations
 
 import torch
 
+from ...utils.dbcache import DBCacheConfig
 from .vsa_geometry import MiniMaxH3VSAGeometry
+
+# The shipped "balanced" Cache-DiT preset of the MiniMax-H3 serving report (warmup 4, RDT 0.12, max 2
+# consecutive skips, TaylorSeer order 1). F1B0 is ours: the report does not state Fn/Bn.
+DEFAULT_DBCACHE = DBCacheConfig(
+    Fn_compute_blocks=1,
+    Bn_compute_blocks=0,
+    residual_diff_threshold=0.12,
+    max_warmup_steps=4,
+    warmup_interval=1,
+    max_cached_steps=-1,
+    max_continuous_cached_steps=2,
+    taylorseer_order=1,
+)
 
 
 class MiniMaxH3CachedRequest:

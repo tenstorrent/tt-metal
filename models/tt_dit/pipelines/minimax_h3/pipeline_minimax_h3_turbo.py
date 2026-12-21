@@ -79,6 +79,9 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
     1.0 runs the adapter as trained.
     """
 
+    # A few-step student: the preset's DBCache recipe is the 50-step base model's.
+    _dbcache_from_preset = False
+
     def __init__(
         self,
         *,

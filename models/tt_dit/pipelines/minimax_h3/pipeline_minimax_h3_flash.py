@@ -189,6 +189,9 @@ def flash_digest(directory: Path) -> str:
 
 
 class MiniMaxH3FlashPipeline(MiniMaxH3Pipeline):
+    # A few-step student: the preset's DBCache recipe is the 50-step base model's.
+    _dbcache_from_preset = False
+
     def __init__(self, *, flash_path: str | os.PathLike | None = None, **kwargs) -> None:
         task = kwargs.get("task", "t2va")
         if task not in FLASH_SUBFOLDERS:

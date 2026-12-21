@@ -537,6 +537,37 @@ the 50-block stack is keyed on the padded packed length, so warming a different 
 `run_warm_generation` asserts the warm and measured lengths agree; for t2va the hazard is
 masked only by luck, since 1 and 39 tokens both round up to 37888.
 
+## DBCache (step caching)
+
+The 4x8 presets (Blackhole and Wormhole) denoise with DBCache by default: on a step whose first block's residual
+barely moved since the last computed step, the other 49 blocks are skipped and their residual is forecast instead.
+The recipe is `DEFAULT_DBCACHE` in `pipelines/minimax_h3/dbcache_minimax_h3.py`, the "balanced" Cache-DiT preset of
+the MiniMax-H3 serving report: F1B0, relative-L1 threshold 0.12, warmup 4 steps, at most 2 cached steps in a row,
+no total cap, TaylorSeer order 1 (`F1B0_W4I1M0MC2_R0.12_T1O1`). The construction log says what resolved:
+`DBCache: <config> (preset)` or `DBCache: off (<reason>)`, and each denoise logs the cached steps and their
+differences. The timing tables above were measured uncached.
+
+Precedence is the `dbcache_config` kwarg (a `DBCacheConfig` as given, `True` for `DEFAULT_DBCACHE`, `False` for off) > `MINIMAX_H3_DBCACHE=0|1`
+> the preset's `dbcache` flag. DBCache needs a single-host eager denoise, so the quad (traced, four hosts) has no
+flag and stays uncached; a default resolved on for a traced or multi-host path is turned off with a log line,
+while an explicit `DBCacheConfig` or `True` there raises. The distilled-adapter pipelines ignore the preset flag (the recipe
+is the 50-step base model's) and cache only on the kwarg or `MINIMAX_H3_DBCACHE=1`.
+
+| env | effect |
+|---|---|
+| `MINIMAX_H3_DBCACHE=0` | uncached: the reference render |
+| `MINIMAX_H3_DBCACHE=1` | `DEFAULT_DBCACHE` where the preset has no flag, e.g. a bucketed eager quad run |
+| `MINIMAX_H3_DBCACHE_THRESHOLD` | `residual_diff_threshold` (default 0.12) |
+| `MINIMAX_H3_DBCACHE_WARMUP` | `max_warmup_steps` (default 4) |
+| `MINIMAX_H3_DBCACHE_MAX_CONTINUOUS` | `max_continuous_cached_steps` (default 2) |
+| `MINIMAX_H3_DBCACHE_MAX_CACHED` | `max_cached_steps` (default -1, unlimited) |
+| `MINIMAX_H3_DBCACHE_FN` | `Fn_compute_blocks` (default 1) |
+| `MINIMAX_H3_DBCACHE_TAYLOR` | `taylorseer_order` (default 1) |
+
+The knobs apply to a config resolved from the env or the preset, not to a kwarg config. The warm-up's forced runs
+compute `ResidualForecaster.steps_to_fill(order)` forwards (3 at order 1) and cache one more, so the difference
+and the forecast programs are compiled before the first request.
+
 ## Precision
 
 The conditioner's decoder linears run at **HiFi4** instead of the tt_dit-wide HiFi2 default.

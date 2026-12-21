@@ -5,6 +5,7 @@
 """Host-only tests for the DBCache decision bookkeeping (no device needed)."""
 
 
+from models.tt_dit.pipelines.minimax_h3.dbcache_minimax_h3 import DEFAULT_DBCACHE
 from models.tt_dit.utils.dbcache import DBCacheConfig, DBCacheContext, steps_mask
 
 
@@ -156,3 +157,17 @@ def test_config_validation(expect_error):
     assert DBCacheConfig(taylorseer_order=2).strify().endswith("_T1O2")
     with expect_error(ValueError, "taylorseer_order must be >= 0"):
         DBCacheConfig(taylorseer_order=-1)
+
+
+def test_minimax_h3_default_dbcache():
+    assert DEFAULT_DBCACHE == DBCacheConfig(
+        Fn_compute_blocks=1,
+        Bn_compute_blocks=0,
+        residual_diff_threshold=0.12,
+        max_warmup_steps=4,
+        warmup_interval=1,
+        max_cached_steps=-1,
+        max_continuous_cached_steps=2,
+        taylorseer_order=1,
+    )
+    assert DEFAULT_DBCACHE.strify() == "F1B0_W4I1M0MC2_R0.12_T1O1"

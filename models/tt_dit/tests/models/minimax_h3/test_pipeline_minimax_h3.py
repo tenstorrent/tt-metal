@@ -24,8 +24,11 @@ from loguru import logger
 import ttnn
 
 from ....models.transformers.minimax_h3.length_classes import length_class
+from ....pipelines.minimax_h3.dbcache_minimax_h3 import DEFAULT_DBCACHE
 from ....pipelines.minimax_h3.packing import MINIMAX_H3_FPS, resolve_canvas_size
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
+    _DBCACHE_ENV,
+    _DBCACHE_KNOB_ENVS,
     _DIT_FSDP_ENV,
     _DYNAMIC_LENGTH_ENV,
     _PRESETS_BH,
@@ -36,6 +39,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     _requested_audio_t_factor,
     _requested_dynamic_length,
     _resolve_audio_t_shard,
+    _resolve_dbcache,
     _resolve_denoise_path,
     _resolve_dit_fsdp,
     _resolve_encoder_dynamic_length,
@@ -44,6 +48,7 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
 )
 from ....pipelines.minimax_h3.policy import MINIMAX_H3_DURATIONS_S, align_num_frames, get_num_frames
 from ....utils.dbcache import DBCacheConfig
+from ....utils.dbcache_runner import ResidualForecaster
 from ..wan2_2.common import check_output_sanity
 from .common import GALAXY_MESHES, MESH_4X8_LINE, MESH_4X8_RING, MESH_4X32_RING
 from .common_av import (
@@ -259,6 +264,60 @@ def test_resolve_dit_fsdp(monkeypatch, expect_error):
         _resolve_dit_fsdp(bh, dit_fsdp=None, task="t2va", dynamic_length=False)
 
 
+def test_resolve_dbcache(monkeypatch, expect_error):
+    for env in (_DBCACHE_ENV, *_DBCACHE_KNOB_ENVS):
+        monkeypatch.delenv(env, raising=False)
+    bh, quad, wormhole = _PRESETS_BH[(4, 8)], _PRESETS_BH[(4, 32)], _PRESETS_WH[(4, 8)]
+    dynamic, traced = _DenoisePath(False, False, True, False), _DenoisePath(True, True, False, False)
+    explicit = DBCacheConfig(residual_diff_threshold=0.05)
+    env = f"from {_DBCACHE_ENV}"
+
+    def resolve(preset, dbcache_config=None, path=dynamic, hosts=1):
+        return _resolve_dbcache(preset, dbcache_config=dbcache_config, path=path, hosts=hosts)
+
+    # the 4x8 presets default to the report's recipe; the quad has no flag
+    assert resolve(bh) == (DEFAULT_DBCACHE, "preset")
+    assert resolve(wormhole) == (DEFAULT_DBCACHE, "preset")
+    assert resolve(quad, path=traced) == (None, "preset")
+    # a resolved default on a path that cannot run it is turned off with the reason
+    config, reason = resolve(bh, hosts=4)
+    assert config is None and "single-host eager" in reason and "4 host(s)" in reason
+    # the kwarg beats the env, which beats the preset
+    monkeypatch.setenv(_DBCACHE_ENV, "0")
+    assert resolve(bh) == (None, env)
+    assert resolve(bh, explicit) == (explicit, "kwarg")
+    monkeypatch.setenv(_DBCACHE_ENV, "1")
+    assert resolve(quad) == (DEFAULT_DBCACHE, env)
+    assert resolve(bh, False) == (None, "kwarg")
+    monkeypatch.setenv(_DBCACHE_ENV, "0")
+    assert resolve(quad, True) == (DEFAULT_DBCACHE, "kwarg")
+    monkeypatch.setenv(_DBCACHE_ENV, "1")
+    config, reason = resolve(quad, path=traced)
+    assert config is None and reason.startswith(env) and "bucketed, traced" in reason
+    # the knobs override a config resolved from the env or the preset, never a kwarg config
+    monkeypatch.setenv("MINIMAX_H3_DBCACHE_THRESHOLD", "0.08")
+    monkeypatch.setenv("MINIMAX_H3_DBCACHE_TAYLOR", "0")
+    monkeypatch.setenv("MINIMAX_H3_DBCACHE_WARMUP", " ")
+    tuned = DEFAULT_DBCACHE.replace(residual_diff_threshold=0.08, taylorseer_order=0)
+    assert resolve(quad) == (tuned, env)
+    monkeypatch.delenv(_DBCACHE_ENV)
+    assert resolve(bh) == (tuned, "preset")
+    assert resolve(bh, explicit) == (explicit, "kwarg")
+    assert resolve(bh, True) == (DEFAULT_DBCACHE, "kwarg")
+    # an explicit config on a path that cannot run it raises
+    with expect_error(ValueError, "DBCache needs a single-host eager denoise"):
+        resolve(quad, explicit, path=traced)
+    with expect_error(ValueError, "DBCache needs a single-host eager denoise"):
+        resolve(bh, explicit, hosts=4)
+    with expect_error(ValueError, "DBCache needs a single-host eager denoise"):
+        resolve(quad, True, path=traced)
+    with expect_error(TypeError, "dbcache_config"):
+        resolve(bh, "on")
+    monkeypatch.setenv(_DBCACHE_ENV, "yes")
+    with expect_error(ValueError, _DBCACHE_ENV):
+        resolve(bh)
+
+
 def test_resolve_encoder_dynamic_length():
     bh, quad, wormhole = _PRESETS_BH[(4, 8)], _PRESETS_BH[(4, 32)], _PRESETS_WH[(4, 8)]
     # on with `dynamic_length` on both Blackhole presets, for the t2va task (which serves fl2va too) only
@@ -442,9 +501,10 @@ def test_t2va_dynamic_length_zero_misses_full_warm(mesh_device, reset_seeds):
 @pytest.mark.timeout(5400)
 @pytest.mark.parametrize(("mesh_device", "device_params"), [MESH_4X8_RING], indirect=["mesh_device", "device_params"])
 def test_t2va_dynamic_length_dbcache(mesh_device, reset_seeds):
-    """DBCache on the dynamic-length denoise, at the shortest served request: with a zero threshold it changes
-    nothing; the warm-up's forced config caches its second forward and compiles every cache program, so a following
-    request that caches adds no denoise program."""
+    """DBCache on the dynamic-length denoise, at the shortest served request: the 4x8 preset resolves to
+    `DEFAULT_DBCACHE`; with a zero threshold it changes nothing against the uncached baseline; the warm-up's forced
+    config computes the forwards that fill the TaylorSeer forecaster, caches the next one and compiles every cache
+    program, so a following request that caches with the order-1 forecast adds no denoise program."""
     height, width = resolve_canvas_size(1, 1)
     request = dict(num_frames=get_num_frames(MINIMAX_H3_DURATIONS_S[0]), height=height, width=width, seed=SEED)
     pipeline = MiniMaxH3Pipeline.create_pipeline(
@@ -455,7 +515,9 @@ def test_t2va_dynamic_length_dbcache(mesh_device, reset_seeds):
         warmup=False,
         trace_audio=False,
     )
-    assert pipeline.dynamic_length and pipeline.dbcache_config is None
+    assert pipeline.dynamic_length and pipeline.dbcache_config == DEFAULT_DBCACHE
+    # The uncached baseline (what `dbcache_config=False` or MINIMAX_H3_DBCACHE=0 constructs).
+    pipeline.dbcache_config = None
     denoised = []
     denoise = pipeline._denoise
 
@@ -473,14 +535,16 @@ def test_t2va_dynamic_length_dbcache(mesh_device, reset_seeds):
     for modality, uncached, never_cached in zip(("video", "audio"), *denoised):
         assert torch.equal(uncached, never_cached), f"a never-caching DBCache changed the {modality} latents"
 
-    pipeline.dbcache_config = DBCacheConfig(Fn_compute_blocks=1, residual_diff_threshold=1.0, max_warmup_steps=1)
+    filled = ResidualForecaster.steps_to_fill(DEFAULT_DBCACHE.taylorseer_order)
+    pipeline.dbcache_config = DEFAULT_DBCACHE.replace(residual_diff_threshold=1.0, max_warmup_steps=filled)
     pipeline._warming = True
     try:
-        pipeline(PROMPT, num_inference_steps=3, **request)
+        # As `_run_forced` runs it: `filled` computed forwards and one cached, one grid point more than forwards.
+        pipeline(PROMPT, num_inference_steps=filled + 2, **request)
     finally:
         pipeline._warming = False
-    assert pipeline.last_cached_steps == [1]
-    output = pipeline(PROMPT, num_inference_steps=4, **request)
+    assert pipeline.last_cached_steps == [filled]
+    output = pipeline(PROMPT, num_inference_steps=filled + 3, **request)
     logger.info(f"cached steps {pipeline.last_cached_steps}")
     assert pipeline.last_cached_steps, "no step was cached"
     assert_generation_ok(output, align_num_frames(request["num_frames"]))

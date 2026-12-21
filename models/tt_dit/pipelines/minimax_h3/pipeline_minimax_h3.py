@@ -95,7 +95,7 @@ from ...parallel.manager import CCLManager
 from ...utils import dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
 from ...utils.dbcache import DBCacheConfig
-from ...utils.dbcache_runner import DBCache
+from ...utils.dbcache_runner import DBCache, ResidualForecaster
 from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
 from ...utils.tracing import StateTensor
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
@@ -104,7 +104,7 @@ from ..residency import Shard
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
 from .conditioning import encode_keyframes, keyframe_condition_noise
-from .dbcache_minimax_h3 import MiniMaxH3CachedRequest, real_rows
+from .dbcache_minimax_h3 import DEFAULT_DBCACHE, MiniMaxH3CachedRequest, real_rows
 from .packing import (
     MINIMAX_H3_ADALN_ROLES,
     MINIMAX_H3_AUDIO_CHANNELS,
@@ -287,6 +287,62 @@ def _resolve_denoise_path(
         raise ValueError("dynamic_length and bucket_denoise=True select both denoise paths; pass one of them")
     bucket = preset.get("bucket_denoise", False) if bucket_denoise is None else bucket_denoise
     return _DenoisePath(bool(trace), bool(trace or (bucket and not dynamic)), dynamic, from_env)
+
+
+_DBCACHE_ENV = "MINIMAX_H3_DBCACHE"
+# Per-knob overrides of a DBCache config resolved from the env or the preset (not of a kwarg config).
+_DBCACHE_KNOB_ENVS = {
+    "MINIMAX_H3_DBCACHE_THRESHOLD": ("residual_diff_threshold", float),
+    "MINIMAX_H3_DBCACHE_WARMUP": ("max_warmup_steps", int),
+    "MINIMAX_H3_DBCACHE_MAX_CONTINUOUS": ("max_continuous_cached_steps", int),
+    "MINIMAX_H3_DBCACHE_MAX_CACHED": ("max_cached_steps", int),
+    "MINIMAX_H3_DBCACHE_FN": ("Fn_compute_blocks", int),
+    "MINIMAX_H3_DBCACHE_TAYLOR": ("taylorseer_order", int),
+}
+
+
+def _resolve_dbcache(
+    preset: Mapping, *, dbcache_config: DBCacheConfig | bool | None, path: _DenoisePath, hosts: int
+) -> tuple[DBCacheConfig | None, str]:
+    """kwarg (a `DBCacheConfig`, True for `DEFAULT_DBCACHE`, False for off) > MINIMAX_H3_DBCACHE=0|1 > the preset's
+    `dbcache` flag. On from the env or the preset, the config is `DEFAULT_DBCACHE` with the MINIMAX_H3_DBCACHE_*
+    knobs applied; a kwarg config takes no knobs.
+
+    DBCache needs a single-host eager denoise: its steps run untraced and its difference readback sees only this
+    host's shards. An explicit config on another path raises; a default resolved on there is turned off. Returns
+    (config, source or reason) for the construction log."""
+    where = f"{path.name} on {hosts} host(s)"
+    supported = not path.trace_denoise and hosts == 1
+    if dbcache_config is True:
+        dbcache_config = DEFAULT_DBCACHE
+    if isinstance(dbcache_config, DBCacheConfig):
+        if not supported:
+            raise ValueError(
+                f"DBCache needs a single-host eager denoise, got {where}: its steps run untraced and its difference "
+                "readback sees only this host's shards"
+            )
+        return dbcache_config, "kwarg"
+    if dbcache_config is False:
+        return None, "kwarg"
+    if dbcache_config is not None:
+        raise TypeError(f"dbcache_config must be a DBCacheConfig, True, False or None, got {dbcache_config!r}")
+    raw = os.environ.get(_DBCACHE_ENV)
+    if raw is not None:
+        if raw not in ("0", "1"):
+            raise ValueError(f"{_DBCACHE_ENV}={raw!r} must be '0' or '1'")
+        on, source = raw == "1", f"from {_DBCACHE_ENV}"
+    else:
+        on, source = bool(preset.get("dbcache", False)), "preset"
+    if not on:
+        return None, source
+    if not supported:
+        return None, f"{source}, but DBCache needs a single-host eager denoise, got {where}"
+    knobs = {
+        field: cast(os.environ[env])
+        for env, (field, cast) in _DBCACHE_KNOB_ENVS.items()
+        if os.environ.get(env, "").strip()
+    }
+    return DEFAULT_DBCACHE.replace(**knobs), source
 
 
 _DIT_FSDP_ENV = "MINIMAX_H3_DIT_FSDP"
@@ -491,6 +547,8 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
         "use_persistent_ccl_buffers": False,
         "trace_audio": True,
+        # DBCache with `DEFAULT_DBCACHE` (MINIMAX_H3_DBCACHE=0 renders uncached); see `_resolve_dbcache`.
+        "dbcache": True,
     },
     # Quad Blackhole Galaxy, 4 MPI hosts x 32 chips. Same axes, links and topology; SP goes 8 -> 32,
     # which moves the SP alignment to 32 * TILE_SIZE = 1024 and re-keys every packed length.
@@ -549,6 +607,8 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "bucket_denoise": True,
         "use_persistent_ccl_buffers": False,
         "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
+        # As on the Blackhole 4x8.
+        "dbcache": True,
     },
 }
 
@@ -873,6 +933,10 @@ def ref2va_layout_from_inputs(
 class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""
 
+    # Whether the mesh preset's `dbcache` flag applies. `DEFAULT_DBCACHE` is the 50-step base model's recipe; the
+    # few-step distilled subclasses turn it off and take DBCache only from the kwarg or MINIMAX_H3_DBCACHE=1.
+    _dbcache_from_preset = True
+
     def __init__(
         self,
         *,
@@ -907,7 +971,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         sol_config: MiniMaxH3SolConfig | None = None,
-        dbcache_config: DBCacheConfig | None = None,
+        dbcache_config: DBCacheConfig | bool | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
@@ -925,14 +989,18 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         evicts the video VAE.
 
         `dbcache_config` skips the trailing blocks of steps whose leading blocks barely changed (DBCache); single-host
-        eager denoise paths only."""
+        eager denoise paths only. It is on by default on the 4x8 presets with `DEFAULT_DBCACHE`, the serving report's
+        "balanced" Cache-DiT recipe (F1B0, threshold 0.12, warmup 4, at most 2 cached steps in a row, TaylorSeer
+        order 1). A `DBCacheConfig` is used as given, True means `DEFAULT_DBCACHE` and False turns it off; None resolves MINIMAX_H3_DBCACHE=0|1, then
+        the preset, and a config resolved that way takes the MINIMAX_H3_DBCACHE_THRESHOLD / _WARMUP /
+        _MAX_CONTINUOUS / _MAX_CACHED / _FN / _TAYLOR overrides. MINIMAX_H3_DBCACHE=0 is the uncached reference
+        render. A default resolved on for a traced or multi-host denoise is turned off; see `_resolve_dbcache`."""
         self.mesh_device = mesh_device
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
         # whole packed sequence in VSA tile order, each ref2va reference video a region of its own.
         self.vsa_config = vsa_config
         # Sol-Attn: every DiT attention runs block-sparse; eager denoise paths only (bucketed or dynamic-length).
         self.sol_config = sol_config
-        self.dbcache_config = dbcache_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
@@ -973,13 +1041,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
                 f"Sol-Attn needs an eager denoise path, got {path.name}: its routing pre-pass uploads the request's "
                 "length as host constants. Set trace_denoise=False"
             )
-        if dbcache_config is not None:
-            hosts = int(ttnn.distributed_context_get_size()) if ttnn.using_distributed_env() else 1
-            if self.trace_denoise or hosts > 1:
-                raise ValueError(
-                    f"DBCache needs a single-host eager denoise, got {path.name} on {hosts} host(s): its steps run "
-                    "untraced and its difference readback sees only this host's shards"
-                )
+        self.dbcache_config, dbcache_source = _resolve_dbcache(
+            preset if self._dbcache_from_preset else {},
+            dbcache_config=dbcache_config,
+            path=path,
+            hosts=int(ttnn.distributed_context_get_size()) if ttnn.using_distributed_env() else 1,
+        )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
         self.ff1_output_dtype = ff1_output_dtype
@@ -989,6 +1056,10 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         source = f" (from {_DYNAMIC_LENGTH_ENV})" if path.dynamic_from_env else ""
         fsdp = "on" if self.dit_fsdp else "off"
         self._host_log(f"denoise path: {path.name}{source}; dit_fsdp: {fsdp} ({fsdp_source})")
+        if self.dbcache_config is None:
+            self._host_log(f"DBCache: off ({dbcache_source})")
+        else:
+            self._host_log(f"DBCache: {self.dbcache_config.strify()} ({dbcache_source})")
         vae_mode = residency_preset.vae_residency_mode if vae_residency_mode is None else vae_residency_mode
         _check_vae_residency_mode(vae_mode)
         self.vae_residency_mode = vae_mode if coresident else "keep"
@@ -1259,6 +1330,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         agmm_mode: AgmmMode | str | None = None,
         precompute_adaln_modulation: bool = True,
         ff1_output_dtype: ttnn.DataType | None = None,
+        dbcache_config: DBCacheConfig | bool | None = None,
         **subclass_kwargs,
     ) -> "MiniMaxH3Pipeline":
         """`task="t2va"` serves both t2va and fl2va; `task="ref2va"` loads `transformer_ref/`.
@@ -1275,7 +1347,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks the dynamic-length
         path's all-gather matmul pins. `precompute_adaln_modulation` (default on) projects the adaLN tables once a
         denoise instead of once a step; `trace_denoise` configs always project once a step. `ff1_output_dtype`: see
-        `__init__`.
+        `__init__`. `dbcache_config` (a `DBCacheConfig`, True for `DEFAULT_DBCACHE`, False for off, None:
+        MINIMAX_H3_DBCACHE=0|1 > preset) is on by default on the 4x8 presets with `DEFAULT_DBCACHE`; see `__init__`.
         """
         weights_dir = resolve_weights_dir(*cls._base_partitions(task), weights_dir=weights_dir)
         return cls(
@@ -1308,6 +1381,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             agmm_mode=agmm_mode,
             precompute_adaln_modulation=precompute_adaln_modulation,
             ff1_output_dtype=ff1_output_dtype,
+            dbcache_config=dbcache_config,
             **subclass_kwargs,
         )
 
@@ -2646,13 +2720,14 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
 
     def _dbcache_request_config(self) -> DBCacheConfig:
-        """`dbcache_config`; during `warmup`, forced to measure and cache the second forward so the difference and the
-        forecaster's programs are compiled before the first request."""
+        """`dbcache_config`; during `warmup`, forced to compute the forwards that form every TaylorSeer derivative and
+        cache the next one, so the difference and the forecaster's programs are compiled before the first request."""
         config = self.dbcache_config
         if not self._warming:
             return config
         return config.replace(
-            max_warmup_steps=1,
+            max_warmup_steps=ResidualForecaster.steps_to_fill(config.taylorseer_order),
+            warmup_interval=1,
             residual_diff_threshold=float("inf"),
             max_cached_steps=-1,
             max_continuous_cached_steps=-1,
@@ -2969,8 +3044,12 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             self._force_bucket = rung
         else:
             self._force_pad_to = rung
-        # Two points are one forward; DBCache needs a second, which `_dbcache_request_config` makes measure and cache.
-        num_inference_steps = 2 if self.dbcache_config is None else 3
+        # Two points are one forward. DBCache computes the forwards that fill its forecaster and caches one more, as
+        # `_dbcache_request_config` forces; a grid has one more point than forwards.
+        if self.dbcache_config is None:
+            num_inference_steps = 2
+        else:
+            num_inference_steps = ResidualForecaster.steps_to_fill(self.dbcache_config.taylorseer_order) + 2
         try:
             self(prompt, num_inference_steps=num_inference_steps, **generation_kwargs)
         finally:
