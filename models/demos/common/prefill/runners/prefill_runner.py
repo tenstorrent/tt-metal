@@ -875,13 +875,17 @@ def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
     return _device_record(_metadata_record_words(meta), outbound.get_backing_tensor().device())
 
 
-def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor:
+def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor | None:
     """Metadata passed as metadata_msg: on the first rank with media refs, D2H acks and one chunk per forward, the
     chunk's 12 B ack record, refilled every forward (the received metadata also carries the refs); otherwise the
     received metadata. At several chunks per forward that is not the ack: prefill_forward builds a 12 B record per
     chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
     metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record. A traced
     first rank at one chunk per forward gets the received metadata: the runtime copies its leading chunk record."""
+    # The socket record was decoded once on receipt. Some runtimes stage
+    # their own ack record from those same validated chunk arguments.
+    if FORWARD_CHUNKS == 1 and getattr(runtime, "stages_chunk_metadata", False):
+        return None
     if MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and USE_TRACE:
         return sockets.metadata
     if MEDIA_MAX_REFS and FORWARD_CHUNKS > 1 and sockets.ack_record is not None and runtime.config.is_first_rank:

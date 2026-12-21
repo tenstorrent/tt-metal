@@ -6,6 +6,7 @@
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import runtime as R
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
@@ -58,7 +59,7 @@ def test_stage_order(monkeypatch):
 
 @pytest.mark.parametrize("traced", [False, True])
 @pytest.mark.parametrize("host", [True, False])
-def test_runtime_sequence(monkeypatch, traced, host):
+def test_runtime_sequence(monkeypatch, traced, host, expect_error):
     calls = []
     cache = SimpleNamespace(state=SlotState(2, 61440))
 
@@ -74,19 +75,55 @@ def test_runtime_sequence(monkeypatch, traced, host):
     runtime.ids, runtime.record = object(), object()
     if traced:
         runtime.trace = 123
-    monkeypatch.setattr(R.ttnn, "is_tensor_storage_on_device", lambda src: not host)
-    monkeypatch.setattr(
-        R.ttnn, "copy_host_to_device_tensor" if host else "copy", lambda src, dst: calls.append(("copy", src, dst))
-    )
+    device_input = object()
+    device_meta = object()
+    monkeypatch.setattr(R.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
+    monkeypatch.setattr(R.ttnn, "is_tensor_storage_on_device", lambda src: src is device_input or src is device_meta)
+    monkeypatch.setattr(R.ttnn, "from_device", lambda src: metadata)
+
+    def copy(src, dst):
+        if dst is runtime.record:
+            src = R.ttnn.to_torch(src).flatten().tolist()
+        calls.append(("copy", src, dst))
+
+    monkeypatch.setattr(R.ttnn, "copy_host_to_device_tensor", copy)
+    monkeypatch.setattr(R.ttnn, "copy", copy)
     monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: calls.append("sync"))
     monkeypatch.setattr(R.ttnn, "execute_trace", lambda mesh, trace, **kwargs: calls.append(("trace", trace)))
     runtime.set_layer_completion_sink(
         SimpleNamespace(layers_completed=lambda i, j, s, a, b: calls.append((i, j, s, a, b)))
     )
+    ids = object() if host else device_input
     for slot, start, end in [(0, 0, 5120), (1, 0, 2536), (1, 2496, 6072), (0, 5120, 10240), (1, 0, 31)]:
         calls.clear()
-        runtime.prefill_chunk("input", cache, slot_id=slot, actual_start=start, actual_end=end, metadata_msg="metadata")
-        assert calls[:2] == [("copy", "metadata", runtime.record), ("copy", "input", runtime.ids)]
+        if (slot, start) == (1, 2496):
+            # Each conflicting record is independently valid on a populated slot.
+            for wire in ([0, start, end], [1, start - 32, end], [1, start, end + 64]):
+                metadata = R.ttnn.from_torch(torch.tensor(wire).view(1, 1, 1, 3), dtype=R.ttnn.uint32)
+                with expect_error(ValueError, "metadata does not match"):
+                    runtime.prefill_chunk(
+                        ids,
+                        cache,
+                        slot_id=slot,
+                        actual_start=start,
+                        actual_end=end,
+                        metadata_msg=metadata if host else device_meta,
+                    )
+                assert not calls
+                assert cache.state.ends == [5120, 2496]
+                assert cache.state.retained == [5120, 2528]
+                assert cache.state.oldest == [0, 0]
+        words = [slot, start, end]
+        metadata = R.ttnn.from_torch(torch.tensor(words).view(1, 1, 1, 3), dtype=R.ttnn.uint32)
+        runtime.prefill_chunk(
+            ids,
+            cache,
+            slot_id=slot,
+            actual_start=start,
+            actual_end=end,
+            metadata_msg=(metadata if host else device_meta) if start else None,
+        )
+        assert calls[:2] == [("copy", words, runtime.record), ("copy", ids, runtime.ids)]
         expected = [(i, i + 1, slot, start, end) for i in range(40)]
         if traced:
             assert calls[2:] == [("trace", 123), "sync", *expected]
@@ -130,7 +167,6 @@ def test_native_cache_comparison():
     import os
     from pathlib import Path
 
-    import torch
     from safetensors import safe_open
 
     from models.demos.deepseek_v3_d_p.tests.flash41.records import comparison_errors, decode_record
