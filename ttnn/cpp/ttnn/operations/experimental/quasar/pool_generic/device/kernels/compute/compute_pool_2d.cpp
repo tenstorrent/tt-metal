@@ -28,6 +28,28 @@
 
 namespace ex = ckernel::experimental;
 
+// in_cb, the scaler and scratch entries hold several contiguous tiles (a channel block, a full tile of the 1x16 scaler
+// face, a whole stick) on rings STRIDED over the compute threads. front()/back() cannot name such an entry: an operand
+// has one tile stride, and the ring's stride counts entries. So name the entry at the cursor by its L1 address
+// ({addr, 0, 1}) on the thread that uses it, and init after the wait / reserve so the init's buffer descriptor sits on
+// that entry.
+template <typename Op, typename Dfb>
+Op front_entry(const Dfb& dfb) {
+#ifdef UCK_CHLKC_UNPACK
+    return Op{dfb.get_read_ptr()};
+#else
+    return Op{0};
+#endif
+}
+template <typename Op, typename Dfb>
+Op back_entry(const Dfb& dfb) {
+#ifdef UCK_CHLKC_PACK
+    return Op{dfb.get_write_ptr()};
+#else
+    return Op{0};
+#endif
+}
+
 void kernel_main() {
     constexpr std::uint32_t in_ntiles_c = get_arg(args::in_ntiles_c);
     constexpr std::uint32_t window_size_hw = get_arg(args::window_size_hw);
@@ -58,8 +80,15 @@ void kernel_main() {
     using Pk = LLKOperandFrom<dfb::scratch_cb_0>;
     DataflowBuffer pk(dfb::scratch_cb_0);  // one full-width 32-row stick per entry
 #endif
+    auto pk_back = [&]() {
+#ifdef OUTPUT_TILED
+        return pk.back<Pk>();
+#else
+        return back_entry<Pk>(pk);
+#endif
+    };
 
-    ckernel::compute_kernel_hw_startup(in.front<In>(), scal.front<Sc>(), pk.back<Pk>());
+    ckernel::compute_kernel_hw_startup(front_entry<In>(in), front_entry<Sc>(scal), pk_back());
 
     if constexpr (one_scalar_per_core) {
         scal.wait_front(1);
@@ -84,17 +113,17 @@ void kernel_main() {
         pk.reserve_back(1);
 #endif
         for (std::uint32_t c = 0; c < in_nblocks_c; ++c) {
-            ex::reduce_tilize_init<REDUCE_OP, BLK>(in.front<In>(), scal.front<Sc>());
             ckernel::tile_regs_acquire();
             for (std::uint32_t chunk = 0; chunk < CHUNKS; ++chunk) {
                 in.wait_front(1);
-                ex::reduce_tilize_block<REDUCE_OP, BLK>(in.front<In>(), scal.front<Sc>(), 0, 0);
+                ex::reduce_tilize_init<REDUCE_OP, BLK>(front_entry<In>(in), front_entry<Sc>(scal));
+                ex::reduce_tilize_block<REDUCE_OP, BLK>(front_entry<In>(in), front_entry<Sc>(scal), 0, 0);
                 in.pop_front(1);
             }
             ckernel::tile_regs_commit();
             ckernel::tile_regs_wait();
-            ex::pack_untilize_dest_init<BLK, in_ntiles_c>(pk.back<Pk>());
-            ex::pack_untilize_dest_block<BLK, in_ntiles_c>(pk.back<Pk>(), c, 0, row);
+            ex::pack_untilize_dest_init<BLK, in_ntiles_c>(pk_back());
+            ex::pack_untilize_dest_block<BLK, in_ntiles_c>(pk_back(), c, 0, row);
             ckernel::tile_regs_release();
         }
 #ifdef OUTPUT_TILED
@@ -122,7 +151,7 @@ void kernel_main() {
         }
     }
     if constexpr (one_scalar_per_core) {
-        ex::unpack_nop(scal.front<Sc>());  // the reduces read it, but there may have been no stick
+        ex::unpack_nop(front_entry<Sc>(scal));  // the reduces read it, but there may have been no stick
         scal.pop_front(1);
     }
 }
