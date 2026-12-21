@@ -88,13 +88,13 @@ def main() -> None:
         stop_and_pad(path)
 
     ks = [k for k in (1, 2, 4, 8, 16) if k <= args.n_samples]
-    rows: List[Tuple[str, List[List[List[bool]]]]] = []
+    rows = []
     for path, display in models:
         print(f"\n=== Evaluating {display} ({path}) ===")
         completions = generate_on_tt(path, prompts, **gen_kwargs)
         texts = [[tokenizer.decode(s, skip_special_tokens=True) for s in q] for q in completions]
 
-        hits: List[List[List[bool]]] = [[] for _ in CRITERIA]
+        hits = [[] for _ in CRITERIA]
         for samples, gold in zip(texts, golds):
             scores = [score_sample(t, gold) for t in samples]
             for c_idx, (_, criterion) in enumerate(CRITERIA):
