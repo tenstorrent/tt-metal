@@ -18137,6 +18137,89 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     files, ccl / cov / f2d / kspl / natw clean (ccl diffs are PLANTIME lines only), t1d 448 / 448 OK off / on (the 8-row
     tt sender programs now amm PK programs: doors OK, rvl SAFE, fence OK, nothing exposed). QB2 grid: 181 moves vs the
     head, 114 of them th-row 1D -> PK against TINY16 (scratchpad/tiny17/qb2_moves17.txt; not measured on QB2).
+- **TINY18 (2026-12-21, branch `tcheda/automatmul-tiny18` from the head 1128c01761e; tools `scratchpad/tiny18`): TINY16's
+  PK test is the call's, not each block depth's (hook PK_CALL=0: per candidate). Fixes REL4Q's two QB2 release overs of
+  TINY17's move (exabox 300121, fw 19.17): g_t16_m192_k8192_n16384_bf4 PK p5i2 335.8 us over tt's 1D ibw 8 323.5 (1.038),
+  and g_t8_m128_k512_n16384_bf4 PK p5i1 44.93 over the old BANDS pick 42.19 (1.065).**
+  - **Mechanism.** Neither call has a th-row 1D (16-row tiles; an 8-row block-float weight), so TINY17's pk_rep does not
+    apply and TINY16's test runs per PK candidate: its block t_blk at the finest slice >= the sender's serial chain and >=
+    the il read of its block (Rb / nb). The test is not monotone in the block depth. t_blk holds the block's fixed cost
+    (the 1 x 1 subblock's pack with L1 accumulation each K block, the sender's per-block issue): the compute per tile is
+    86 / 43 cycles at ibw 1 / 2 against 23-25 at ibw 4-16 (cell A), so the shallow depths pass because their per-block
+    cost lengthens the block, and the deeper ones, whose block is shorter than their il read or sender chain, fail. The
+    test then left PK at its slowest depth: cell A passes ibw 1-2 only (ibw 4: t_blk 3.22 us against il 4.07, chain
+    3.27), cell B ibw 1 only (ibw 2: 1.54 against chain 1.79, il 1.76). The picks were not under-priced (cell B p5i1
+    44.75 priced / 44.93 measured, cell A p5i2 376.7 / 335.8): the deeper blocks, priced and measured faster, were refused.
+  - **Probe (TTOP qb2-120-p04t03, REL4Q's tree 03d256fff45; scratchpad/tiny18/x18/probe.txt; two passes, spread <=
+    0.5 %): forced PK configurations.** Cell A: head p5i2 354.9 us = 1.067 of tt's best (1D ibw 8 332.6; BANDS 380.7);
+    every deeper PK 0.859-0.932 of tt: p8i4 1x4 285.6, p8i8 1x4 289.5, p6i8 1x3 290.2, p5i8 292.5, p6i4 1x3 302.6, p5i16
+    303.4, p5i4 309.9 (price / measured 0.90-1.03). Cell B: head p5i1 44.93 = 1.063 of BANDS 42.26; every deeper PK
+    0.772-0.878 of BANDS: p5i8 32.6, p8i2 1x4 34.5, p8i4 1x4 34.8, p5i2 34.95, p5i4 35.6, p5i16 35.7, p6i4 1x3 37.1
+    (price / measured 0.81-0.98: under-priced, the 8-row sender-bound regime of §4 TINY13b-1, but every one under BANDS).
+  - **Rule (cost1d::plan; Cfg::pk_rep reused, carried in the plan JSON; CandKw::pcn_only).** PK takes the call as before (a
+    candidate passes TINY16's test under the bound: the call-level test of PK's compute); then the pick's slice (pcn and
+    subblock, the test's choice) is kept and every block depth of it is priced without the test (pk_rep), the cheaper
+    taken. TINY16 made the test the call's in the slice width (pk_pcn0); this makes it the call's in the block depth,
+    where it was not monotone. Where no candidate passes, nothing changes (PK refused). A forced 1D takes the same rule.
+    Hooks: PK_CALL=0 = TINY16-17's per-candidate test (grid 2007 bit-identical to the head incl. prices, QB2 and Galaxy);
+    PK_CALL=free = every slice too (A / B only, below). Moves: QB2 grid 36, Galaxy grid 32, all PK -> PK at a deeper block
+    of the same slice (cell A p5i2 -> p5i4, priced 376.7 -> 286.3; cell B p5i1 -> p5i4, 44.75 -> 29.79); 332 / 498: 0.
+    **QB2 only (coordinator decision after 300739, below):** on a Blackhole Galaxy (cost::galaxy(): set by the die contour,
+    and by set_wlat_start(true) in the offline harnesses) the rule applies only with every die's clock pinned
+    (amm.set_clock / AMM_AICLK_MHZ: the price's clock is then the real one); hook PK_CALL=glx applies it unpinned too (A /
+    B). Galaxy grid 2007: bit-identical to the head incl. prices; the 32 Galaxy moves (PK_CALL=glx) wait for TINY18-1.
+  - **Every slice (PK_CALL=free, the first version 02ceb84e271; QB2 ABBA #1, TTOP p04t03 t20261221T115927_TINY18,
+    scratchpad/tiny18/x18/abq.txt): 42 moves, new / old geomean 0.888, 0 over tt, 1 over the head:**
+    g_t16_m256_k512_n16384_bf4 p5i4 -> p6i4 1 x 2, priced 0.976, measured 1.008 (1.006 / 1.010). A slice change trades the
+    1 x 1 subblock's compute price against a wider subblock's, priced 26 % apart where the time is flat in the shape
+    (TINY16 298801), so a few % of price across slices is a close call; the depth is where the test was wrong. Cell A at
+    p9i4 1 x 3: 279.7 / 282.4 us = 0.845 of tt, cell B at p6i2 1 x 2: 0.865 of BANDS. Tests: tiny 232 / 232, 1d 82 / 82.
+  - **QB2 ABBA #2 (TTOP qb2-120-p04t03 fw 19.8.1, t20261221T130110_TINY18, tree b984041ef41; roles new / old = PK_CALL=0 =
+    the head / free / bands = the pre-TINY17 BANDS pick on the two cells; scratchpad/tiny18/x18/abq2.txt): 36 moves, new /
+    old geomean 0.879, median 0.900, max 0.999 (g_t16_m256_k3072_n16384_bf16 p5i6 -> p5i8), 0 over the head, 0 over tt;
+    test_automatmul_tiny 232 / 232 (incl. test_tiny_pk_call), test_automatmul_1d 82 / 82.** Cell A p5i4: 310.2 / 313.3 us
+    against tt's best 332.2 (1D ibw 8; 0.938), the head's p5i2 360.8 / 359.6 (0.866), BANDS 385.6 / 384.6 (0.809). Cell B
+    p5i4: 35.59 / 35.59 against BANDS 42.26 / 42.26 (0.842), the head's p5i1 44.93 / 44.93 (0.792). The six cover cells
+    where only the free variant moves measure the same configuration in new and old at 0.988-1.011 (one pass up to 1.011):
+    the run-to-run spread of the m256 bf4 16-row class, the size of ABBA #1's free-slice over (1.008).
+    Power-sampler lock check (QB2 sustained periods can lock to k x 250.2 us): no arm of the probe or either ABBA (354
+    values >= 150 us) nor REL4Q's two cells lies within 0.4 sqrt(k) us of a multiple, so the sustained times compare.
+  - **QB2 lock-band protocol (round 7 / isr7 lockcmp: 6 fresh processes per side, ABAB; each run classed as a lock band
+    p/q x 1000.8 us, q <= 12, 0.08 %, or unlocked; medians compared within a shared band; TTOP qb2-120-p04t01,
+    t20261221T144435_TINY18, tree b984041ef41; scratchpad/tiny18/x18/lock.txt, lb18.py): 36 moves x new / old (+ tt in
+    every new process, bands on the two cells), 65 comparisons, 0 above 1.000.** Of 420+ runs, 4 sit in a band (9/10, 5/11,
+    5/6), none on both sides of a comparison: every comparison is over unlocked runs. new / old max 1.000
+    (g_t16_m256_k2048_n16384_bf16 p5i8 249.11 against p5i4 249.14), geomean 0.879. Cell A: new p5i4 median 310.6 us,
+    tt's best 349.8 (0.888), the head's p5i2 367.7 (0.845), BANDS 391.9 (0.793). Cell B: new p5i4 35.92, BANDS 42.00
+    (0.855), the head's p5i1 44.98 (0.799).
+  - **Exabox fw 19.17 (REL4Q's firmware), the two cells, the same protocol (301804, qb2-120-p01t07; x18/lockx.txt).** Cell
+    A: new p5i4 median 299.9 us (4 unlocked runs + 2 in band 3/10), tt's best 323.6 unlocked (0.926), BANDS 365.1 (0.821);
+    the head's p5i2 ran locked in band 1/3 (333.6 us) in all 6 runs, so new / head shares no band (all medians 0.899).
+    Cell B: new 35.26, BANDS 42.96 (0.821), the head's p5i1 44.35 (0.795); all unlocked.
+  - **Galaxy ABBA 300739 (bh-glx-110-a07u20, tree b984041ef41; scratchpad/tiny18/x18/abg.txt): 29 cells moved on the die
+    (36 in the cover), new / old geomean 0.912, median 0.939; 0 over tt; tiny 232 / 232, 1d 82 / 82. Three cells over the
+    head in both passes:** g_t16_m192_k2048_n8192_bf16 p3i2 -> p3i8 1.045 (1.044 / 1.047), g_t16_m192_k512_n16384_bf8
+    p5i2 -> p5i4 1.005 (1.004 / 1.006), g_t16_m192_k1024_n16384_bf8 p5i2 -> p5i4 1.001 (1.000 / 1.001). The last two are
+    inside the run-to-run spread the no-move cells show on the same job (same configuration in new and old, a pass:
+    0.988-1.013). The first is the clock: a07u20 is not one of the 75 W Galaxies the Galaxy contour describes (the a09 nodes
+    have left bh_110a_sc16). Its times are ~1.5x the 75 W Galaxies' (this cell: p3i2 92.1 us here against 136.6 in TINY16's
+    298876 on a 75 W node; tt's best 121.9 against 182-186), so its clock is ~1.2 GHz where the price takes the 0.8 GHz
+    floor. At the priced clock the compute is ~1.4x too long per K block (measured slope 41.3 / 35.5 us per 1024 K for
+    p3i2 / p3i8 against 58.6 / 50.6 priced), which over-values the deeper block's lower per-block cost against its longer
+    fill and drain (fixed part measured 9.5 / 25 us). Priced with the clock pinned at 1.2 GHz the rule picks p3i4 instead.
+    On a 75 W Galaxy the same move measured 0.877 (TINY16 298876 / TINY13b: p3i8 119.8 us against p3i2 136.6). So the
+    over is the per-Galaxy TDP gap (the planner assumes 75 W on every Galaxy), not the depth rule; open as TINY18-1.
+  - **Gates (head 1128c01761e vs b984041ef41; scratchpad/tiny18/gates_t18d.log, audits_t18d.log).** 332 / 498: 0 moves,
+    determinism 0 / 0, planning <= 0.074 s warm / 0.0725 s cold single-thread (head 0.0708; machine load ~20), the moved
+    grid cells <= 0.039 s; 551 accuracy = the head; krn 857 OK fabric off / on, 0 diff; f2d / t1d / kspl / natw clean,
+    ccl diffs PLANTIME lines only. Pricing only (no kernel change): no races.
+    After the merge of the head 1d72f55df49 (item 87, NOB1; merge ccf878860ad): the same 36 / 32 grid moves, PK_CALL=0
+    bit-identical to that head incl. prices, the gates and audits again clean against it, -Werror build 0 warnings.
+    QB2-only rule (8704943b404) against 1d72f55df49: Galaxy grid 2007 bit-identical incl. prices, QB2 the same 36 moves,
+    332 / 498 0 moves, determinism 0 / 0, planning cold <= 0.0707 s / warm <= 0.047 s single-thread, 551 accuracy = the
+    head, krn 855 / 854 OK 0 diff, kspl / natw / f2d / t1d clean, ccl diffs PLANTIME only, -Werror build 0 warnings
+    (scratchpad/tiny18/gates_t18g.log, audits_t18g.log). test_tiny_pk_call now pins the planner's clock (amm.set_clock,
+    planning only) so it holds on QB2 and Galaxy; that version has not run on a device yet.
 
 ### 2.103 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
 
@@ -18188,6 +18271,15 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
 
 
 ## 4. Open questions and known gaps
+- **TINY18-1 (2026-12-21, §2.97 TINY18): Galaxy picks are priced at the 75 W contour on every Galaxy.** bh_110a_sc16
+  now holds Galaxies above 75 W (a07u20: ~1.5x the 75 W times). There the price's clock is ~0.8 GHz against ~1.2 measured,
+  so compute-heavy differences are over-valued: g_t16_m192_k2048_n8192_bf16 PK p3i2 -> p3i8 (TINY18's depth rule) 1.045
+  of the head on a07u20, 0.877 on a 75 W node. Fix: the die's TDP limit (or a calibrated contour) per Galaxy; until then
+  Galaxy device gates should run on 75 W nodes (bh_110a_quad8 now) or pin the clock. Coordinator 12-21: every pick must
+  be <= the head on every Galaxy we may run on, and bh_110a_sc16's Galaxies mix TDP (Prometheus 6 h max chip power:
+  a07u20 160 W, a07u08 195 W, a07u14 55 W, a08u14 54 W), so TINY18's depth rule is off on an unpinned Galaxy (its 32
+  Galaxy grid moves, hook PK_CALL=glx, wait for per-Galaxy TDP pricing; data: 300739 on a07u20, scratchpad/tiny18/x18/abg.txt:
+  29 moved on the die, geomean 0.912, the p3i8 move 1.045, two bf8 moves 1.005 / 1.001 inside the 0.988-1.013 spread).
 - **TINY16-2 (2026-12-20, §2.97 TINY16): the 8-row th-row 1D's five overs (TINY14's class).** With PK refused by the
   call-level test, these calls fall to the 8-row tt 1D: g_t8_m64 K512-4096 N2048 p1i8 (64 cores of one column) 1.007-1.072
   of the head's BANDS, g_t8_m40_k3072_n8192 p4i6 1.043; PK at pcn 2 measured 0.85-0.95 of the head on the same cells
