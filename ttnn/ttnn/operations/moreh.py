@@ -343,7 +343,10 @@ def _golden_nll_loss(input_tensor, target_tensor, reduction, *_, weight_tensor=N
     output = torch.nn.functional.nll_loss(
         input_tensor, target_tensor.long(), weight=weight_tensor, reduction=reduction, ignore_index=ignore_index
     )
-    return output if reduction == "none" else output.reshape(1)
+    if reduction == "none":
+        # The op returns [1, N] for a 2-D input.
+        return output.reshape(1, -1) if input_tensor.ndim == 2 else output
+    return output.reshape(1)
 
 
 ttnn.attach_golden_function(ttnn.moreh_nll_loss, golden_function=_golden_nll_loss)

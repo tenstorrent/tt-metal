@@ -211,6 +211,18 @@ def test_moreh_nll_loss_unreduced_callback(shape, device):
     )
 
 
+@pytest.mark.parametrize("shape", [(5, 10), (5, 10, 10), (5, 10, 10, 20)])
+def test_moreh_nll_loss_unreduced_without_output_matches_golden_shape(shape, device):
+    torch.manual_seed(0)
+    torch_input, torch_target, torch_weight, torch_output = get_torch_tensors(shape, torch.float32)
+    tt_input, tt_target, _, _ = get_tt_tensors(
+        torch_input, torch_target, torch_weight, torch_output, device, ttnn.bfloat16
+    )
+    tt_loss = ttnn.operations.moreh.nll_loss(tt_input, tt_target, "none")
+    golden = ttnn.get_golden_function(ttnn.moreh_nll_loss)(torch_input, torch_target, "none")
+    assert tuple(tt_loss.shape) == tuple(golden.shape)
+
+
 @pytest.mark.parametrize(
     "shape",
     [
