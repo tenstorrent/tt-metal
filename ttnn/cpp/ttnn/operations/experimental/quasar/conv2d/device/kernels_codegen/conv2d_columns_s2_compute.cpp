@@ -26,6 +26,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/kernel_thread_globals.h"
@@ -112,13 +113,10 @@ void kernel_main() {
         // One export, the even sticks, from the twin's first stick on.
         s2_pass::units<C_in_t>(neo, neos, in_rows, 1, 0, columns_s2::twin_sticks);
 #ifdef TRISC_PACK
-        // LLK direct, missing: a kernel-visible "the packer has written what this thread's engine packed".
         columns::twin_written(store, neo, nonce);
 #endif
-#ifdef TRISC_UNPACK
-        // Every unpack of the pass is issued before the sweeps give the unpacker another row stride.
-        ckernel::tensix_sync();
-#endif
+        // Every unpack of the pass is taken before the sweeps give the unpacker another row stride.
+        unpack_wait_drained();
     }
 
     // --- the sweeps ---
@@ -224,7 +222,7 @@ void kernel_main() {
 #ifdef TRISC_PACK
         // The sweep's tiles are in the staging once its packs have run and the packer is idle: then the NEO's field
         // counts it (a NEO without tile-rows counts every sweep at once: the readers wait for every NEO).
-        conv2d_l1::wait_packed();
+        pack_wait_drained();
         *reinterpret_cast<volatile uint16_t*>(static_cast<uintptr_t>(store + lanes::packed_at(neo))) =
             static_cast<uint16_t>(lanes::packed_field(nonce, u + 1));
 #endif

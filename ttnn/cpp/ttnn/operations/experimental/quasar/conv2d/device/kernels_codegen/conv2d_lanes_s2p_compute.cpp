@@ -41,6 +41,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/kernel_thread_globals.h"
@@ -73,7 +74,7 @@ namespace {
 #ifdef TRISC_PACK
 // (the pack thread) Stores the word at `addr` once the packer has written what the thread issued.
 ALWI void store_when_packed(uint32_t addr, uint32_t word) {
-    conv2d_l1::wait_packed();
+    pack_wait_drained();
     *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(addr)) = word;
 }
 #endif
@@ -233,10 +234,8 @@ void kernel_main() {
 #ifdef TRISC_PACK
         store_when_packed(store + lanes_s2p::Words::ready1 + neo * sizeof(uint32_t), done);
 #endif
-#ifdef TRISC_UNPACK
-        // Every unpack of the pass is issued before the next step gives the unpacker another region and row stride.
-        ckernel::tensix_sync();
-#endif
+        // Every unpack of the pass is taken before the next step gives the unpacker another region and row stride.
+        unpack_wait_drained();
     }
 
     if (rows != 0) {
@@ -368,9 +367,8 @@ void kernel_main() {
 #endif
             }
         }
-#ifdef TRISC_UNPACK
-        ckernel::tensix_sync();
-#endif
+        // Every unpack of the second pass is taken before the sweeps set the unpackers up for their loads.
+        unpack_wait_drained();
 
         // --- the sweeps ---
         const lanes_s2p::RowGroups groups =
@@ -515,7 +513,7 @@ void kernel_main() {
 #ifdef TRISC_PACK
                 // The sweep is in the staging once the packer has run it: then the NEO's field counts it (a turn
                 // without tile-rows too: the cores that read the staging wait for every NEO's count).
-                conv2d_l1::wait_packed();
+                pack_wait_drained();
                 *reinterpret_cast<volatile uint16_t*>(static_cast<uintptr_t>(store + lanes::packed_at(neo))) =
                     static_cast<uint16_t>(lanes::packed_field(nonce, ++packed));
 #endif
@@ -528,7 +526,8 @@ void kernel_main() {
         static_assert(
             (N_t + kNeos - 1) / kNeos <= kSection, "a NEO's tile columns of a tile-row are one section of DEST");
 #ifdef TRISC_UNPACK
-        ckernel::tensix_sync();
+        // Every unpack issued so far is taken before unpacker 1 moves to the home buffer and its row pitch.
+        unpack_wait_drained();
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP1>(
             ckernel::DEFAULT_TENSOR_SHAPE, (store + lanes_s2p::home_at) >> 4, static_cast<uint32_t>(format));
         _llk_unpack_matmul_tilize_in0_init_(ckernel::DEFAULT_TENSOR_SHAPE, ckernel::DEFAULT_TENSOR_SHAPE, 2 * N_t);

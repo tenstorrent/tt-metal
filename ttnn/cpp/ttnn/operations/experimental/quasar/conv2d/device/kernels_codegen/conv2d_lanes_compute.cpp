@@ -57,14 +57,15 @@
 //
 // LLK direct, each for the lack of a compute-API call that works on a region of L1 without a dataflow buffer: the
 // formats and buffer descriptors of both unpackers and the packer, the product's set-up, the bias broadcast, the
-// loads, the packs, the wait for the packer. (compute_kernel_hw_startup, mm_tilize_in0_init, mm_tilize_in0_bcast_row*,
-// pack_init and pack_tile take dataflow buffers.) And with the tile chain: its hand-overs (tile_regs_acquire,
-// tile_regs_commit, tile_regs_wait and tile_regs_release hand a section over) and the fourth thread's row broadcast
-// (the compute API has no call for that thread but SfpuOp's, on dataflow buffers).
+// loads, the packs. (compute_kernel_hw_startup, mm_tilize_in0_init, mm_tilize_in0_bcast_row*, pack_init and pack_tile
+// take dataflow buffers.) And with the tile chain: its hand-overs (tile_regs_acquire, tile_regs_commit,
+// tile_regs_wait and tile_regs_release hand a section over) and the fourth thread's row broadcast (the compute API
+// has no call for that thread but SfpuOp's, on dataflow buffers).
 
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/kernel_thread_globals.h"
@@ -563,7 +564,7 @@ void kernel_main() {
                     reinterpret_cast<volatile uint16_t*>(static_cast<uintptr_t>(pack_store + lanes::packed_at(neo)));
                 static_assert(sizeof(*packed) == lanes::packed_field_bytes, "a NEO stores its own field alone");
                 auto count_packed = [&](uint32_t foreign_packed) __attribute__((always_inline)) {
-                    conv2d_l1::wait_packed();
+                    pack_wait_drained();
                     *packed = static_cast<uint16_t>(lanes::packed_field(pack_nonce, u * pass_foreign + foreign_packed));
                 };
                 // (the packer is on the output's shard where the cluster's own tiles of the group before went there)

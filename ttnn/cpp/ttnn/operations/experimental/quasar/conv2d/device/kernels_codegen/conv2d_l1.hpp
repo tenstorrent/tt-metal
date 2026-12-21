@@ -4,8 +4,7 @@
 // conv2d codegen kernels: what a kernel does with its own core's L1 where no dataflow buffer describes it. The plans
 // that keep a store or words of their own in L1 share these:
 //   l1_address(accessor)     where a tensor's shard lies in this core's L1;
-//   fresh_word, wait_word    (a NEO thread) the load of a word that another writer stores, and the wait for a value;
-//   wait_packed              (a NEO's pack thread) the point at which the packer has written what the thread packed.
+//   fresh_word, wait_word    (a NEO thread) the load of a word that another writer stores, and the wait for a value.
 
 #pragma once
 
@@ -42,16 +41,6 @@ ALWI void wait_word(uint32_t addr, uint32_t expect) {
     while (fresh_word(addr) != expect) {
     }
 }
-
-#ifdef TRISC_PACK
-// (a NEO's pack thread) Holds the thread until the packer has written what the thread issued: behind the thread's
-// own sync and the packer's idle every pack has run.
-// LLK direct: no compute-API call waits for the packer without a dataflow buffer to push to.
-ALWI void wait_packed() {
-    ckernel::tensix_sync();
-    ckernel::wait_pack_idle();
-}
-#endif
 
 }  // namespace conv2d_l1
 #endif

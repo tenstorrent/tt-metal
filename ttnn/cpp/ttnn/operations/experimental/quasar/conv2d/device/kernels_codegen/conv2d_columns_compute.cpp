@@ -28,11 +28,12 @@
 //
 // LLK direct, each for the lack of a compute-API call that works on a region of L1 without a dataflow buffer: the
 // formats and buffer descriptors of both unpackers and the packer, the unpack to DEST and its loan, the untilizing
-// pack, the product's set-up, the bias broadcast, the loads, the packs, the wait for the packer.
+// pack, the product's set-up, the bias broadcast, the loads, the packs.
 
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/kernel_thread_globals.h"
@@ -131,13 +132,10 @@ void kernel_main() {
             // Two exports: the even sticks from the twin's first stick on, the odd ones behind them.
             s2_pass::units<C_in_t>(neo, neos, twin_rows, 2, 0, columns::export_sticks);
 #ifdef TRISC_PACK
-            // LLK direct, missing: a kernel-visible "the packer has written what this thread's engine packed".
             columns::twin_written(store, neo, nonce);
 #endif
-#ifdef TRISC_UNPACK
-            // Every unpack of the pass is issued before the sweeps give the unpacker another row stride.
-            ckernel::tensix_sync();
-#endif
+            // Every unpack of the pass is taken before the sweeps give the unpacker another row stride.
+            unpack_wait_drained();
         }
     } else if (twin_rows != 0) {
 #ifdef TRISC_UNPACK
@@ -172,7 +170,6 @@ void kernel_main() {
 #endif
         tile_regs_release();
 #ifdef TRISC_PACK
-        // LLK direct, missing: a kernel-visible "the packer has written what this thread's engine packed".
         columns::twin_written(store, neo, nonce);
 #endif
     }
@@ -310,7 +307,7 @@ void kernel_main() {
 #ifdef TRISC_PACK
     // The NEO's tiles are in the staging once its packs have run and the packer is idle: then its field says so (a
     // NEO without tile-rows says so at once: the movers wait for every NEO).
-    conv2d_l1::wait_packed();
+    pack_wait_drained();
     *reinterpret_cast<volatile uint16_t*>(static_cast<uintptr_t>(store + lanes::packed_at(neo))) =
         static_cast<uint16_t>(lanes::packed_field(nonce, 1));
 #endif

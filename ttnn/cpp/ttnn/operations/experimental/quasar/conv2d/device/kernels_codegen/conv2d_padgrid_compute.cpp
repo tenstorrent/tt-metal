@@ -71,6 +71,7 @@
 #endif
 #include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/experimental/unpack_wait_stream.h"
+#include "api/compute/experimental/wait_drained.h"
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_l1.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_padgrid_stair.hpp"
@@ -318,8 +319,8 @@ void kernel_main() {
     // unpacked into the other half of DEST under the packs. No dataflow buffer takes part: both descriptors are
     // programmed on the shard by its address in L1.
     // Then the NEO says so: its word of the cluster's ready block (the entry behind the band in cb_band's ring, which
-    // the band reader's hart reaches too) takes the launch's nonce. The PACK thread stores it, behind its own sync
-    // and the packer's idle: everything it issued has run, and the packer has written the NEO's last tile-row. (The
+    // the band reader's hart reaches too) takes the launch's nonce. The PACK thread stores it, behind
+    // pack_wait_drained: everything it issued has run, and the packer has written the NEO's last tile-row. (The
     // block's address comes from the unpack thread, the one of the three that knows cb_band.)
     // The band readers (conv2d_padgrid_band_reader.cpp) hand nothing of this shard on before the CLUSTER's word holds
     // the nonce: the first word of the block, which every NEO's pack thread stores once it has seen all four NEOs'
@@ -383,7 +384,7 @@ void kernel_main() {
         }
 #ifdef TRISC_PACK
         {
-            conv2d_l1::wait_packed();
+            pack_wait_drained();
             const uint32_t ready_at = ckernel::mailbox_read(ckernel::ThreadId::UnpackThreadId);
             volatile uint32_t* const ready = reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(ready_at));
             const uint32_t nonce = get_arg(args::row_pass_nonce);

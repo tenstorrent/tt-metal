@@ -23,6 +23,7 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
 #include "api/compute/reg_api.h"
 #include "api/kernel_thread_globals.h"
@@ -144,10 +145,9 @@ void kernel_main() {
         // The units: each pair of tile-rows, each unit of its width.
         s2_pass::units<C_t>(neo, lanes_s2::kNeos, in_rows, 1, 0, lanes_s2::export_rows);
 #ifdef TRISC_PACK
-        // The NEO's READY word behind the thread's own sync and the packer's idle (everything this thread issued has
-        // run, and the packer has written the last of it), then the cluster's once every NEO's is there (each NEO
-        // stores it: the same value).
-        conv2d_l1::wait_packed();
+        // The NEO's READY word behind pack_wait_drained (everything this thread issued has run, and the packer has
+        // written the last of it), then the cluster's once every NEO's is there (each NEO stores it: the same value).
+        pack_wait_drained();
         *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(store + lanes_s2::Words::neo_ready(neo))) =
             lanes_s2::ready_word(nonce);
         for (uint32_t t = 0; t < lanes_s2::kNeos; ++t) {
@@ -157,10 +157,8 @@ void kernel_main() {
         *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(store + lanes_s2::Words::ready)) =
             lanes_s2::ready_word(nonce);
 #endif
-#ifdef TRISC_UNPACK
-        // Every unpack of the pass is issued before the loop gives the unpacker another row stride.
-        ckernel::tensix_sync();
-#endif
+        // Every unpack of the pass is taken before the loop gives the unpacker another row stride.
+        unpack_wait_drained();
     }
     if (rows == 0) {
         return;

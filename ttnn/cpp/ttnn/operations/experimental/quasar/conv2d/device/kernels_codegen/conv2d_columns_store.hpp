@@ -130,13 +130,15 @@ constexpr uint32_t done_word(uint32_t nonce) { return lanes::count_word(nonce, 1
 
 #ifdef COMPILE_FOR_TRISC
 
+#include "api/compute/experimental/wait_drained.h"
+
 namespace columns {
 
 #ifdef TRISC_PACK
-// (the pack thread of NEO `neo` of a holder) Says that the NEO's tiles of the twin are written: behind the thread's
-// own sync and the packer's idle, every pack it issued has run.
+// (the pack thread of NEO `neo` of a holder) Says that the NEO's tiles of the twin are written: behind
+// pack_wait_drained every pack it issued has run.
 ALWI void twin_written(uint32_t store, uint32_t neo, uint32_t nonce) {
-    conv2d_l1::wait_packed();
+    pack_wait_drained();
     *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(store + Signal::ready + neo * sizeof(uint32_t))) =
         done_word(nonce);
 }
