@@ -160,12 +160,25 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
         audio_scheduler.set_timesteps(sigmas=self.pdd.node_sigmas("audio"))
         return scheduler, audio_scheduler
 
+    def _pdd_step_index(self, step: int) -> int:
+        """The head block that forward `step` of the current `_denoise` call runs with: the loop index itself (one
+        `_denoise` call per request). A staged subclass offsets it by the call's first forward, so every forward of a
+        request keeps its own block whichever call it runs in."""
+        return step
+
+    def _pdd_prescale(self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler) -> tuple[float, float]:
+        """The factors the target video and audio rows are multiplied by before this `_denoise` call's loop: the first
+        node sigma of each modality (the students are trained from the first node's noise level, not unit noise). A
+        staged subclass returns 1.0 for every call but the first stage's."""
+        return float(scheduler.sigmas[0]), float(audio_scheduler.sigmas[0])
+
     def _denoise(
         self, transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs
     ):
         # The students are trained from the first node's noise level, not unit noise; conditioning rows stay as drawn.
-        video_rows[layout.num_condition_video_rows :] *= float(scheduler.sigmas[0])
-        audio_rows[layout.num_condition_audio_rows :] *= float(audio_scheduler.sigmas[0])
+        video_scale, audio_scale = self._pdd_prescale(scheduler, audio_scheduler)
+        video_rows[layout.num_condition_video_rows :] *= video_scale
+        audio_rows[layout.num_condition_audio_rows :] *= audio_scale
         try:
             return super()._denoise(
                 transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs
@@ -174,7 +187,7 @@ class MiniMaxH3PDDPipeline(MiniMaxH3Pipeline):
             transformer.set_output_projections(None)
 
     def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
-        transformer.set_output_projections(self._step_heads()[step])
+        transformer.set_output_projections(self._step_heads()[self._pdd_step_index(step)])
 
 
 __all__ = ["MiniMaxH3PDDPipeline"]

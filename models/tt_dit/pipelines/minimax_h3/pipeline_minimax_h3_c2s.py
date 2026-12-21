@@ -6,15 +6,19 @@
 a request may run its denoise on a smaller latent grid, or as a list of stages with a latent grid and a sigma
 list each. The released checkpoint is used as it is; nothing here changes the model.
 
-The hooks live in `MiniMaxH3C2SMixin`, which sits first in the class list of five thin classes, one per
+The hooks live in `MiniMaxH3C2SMixin`, which sits first in the class list of six thin classes, one per
 pipeline the method can run on: `MiniMaxH3C2SPipeline` (the base model), `MiniMaxH3C2STurboPipeline`,
-`MiniMaxH3C2SHyperFlowPipeline`, `MiniMaxH3C2SFastPipeline` and `MiniMaxH3C2SFlashPipeline` (the distilled
-students: their own grid of sigma points, the paper's recipe for a distilled model is the same step count and
-schedule). What differs per class:
+`MiniMaxH3C2SHyperFlowPipeline`, `MiniMaxH3C2SFastPipeline`, `MiniMaxH3C2SFlashPipeline` and
+`MiniMaxH3C2SPDDPipeline` (the distilled students: their own grid of sigma points, the paper's recipe for a
+distilled model is the same step count and schedule). What differs per class:
 
 - the default number of sigma points of a request without `num_inference_steps` is the class's own
-  (`_c2s_default_num_inference_steps`: base 50, Turbo 5 or the HyperFlow header's 9, FastH3 5, Flash 7); the
-  plan is built on the schedule the class builds (`_build_schedulers`), so a stage may hold a single forward;
+  (`_c2s_default_num_inference_steps`: base 50, Turbo 5 or the HyperFlow header's 9, FastH3 5, Flash 7, PDD the
+  export's forwards + 1); the plan is built on the schedule the class builds (`_build_schedulers`), so a stage may
+  hold a single forward;
+- a PDD student swaps one fused head block per forward and pre-scales the target rows by the first node sigmas
+  once per request: the C2S class keys the block on the forward's index over the whole request and pre-scales on
+  the first stage only (`_pdd_step_index`, `_pdd_prescale`);
 - HyperFlow's two-time conditioning asks `_step_endpoints` once per `_denoise` call, i.e. per stage, with the
   stage's own sigma slice; the slices share their boundaries with the full grid, so every endpoint `r` stays on
   the student's grid. The first forward after an expansion runs at the aligned sigma by default (the paper's
@@ -162,6 +166,7 @@ from .packing import (
 from .pipeline_minimax_h3 import MiniMaxH3Output, MiniMaxH3Pipeline, _is_host_rank, draw_request_latents
 from .pipeline_minimax_h3_fast import FASTH3_NUM_GRID_POINTS, MiniMaxH3FastPipeline
 from .pipeline_minimax_h3_flash import FLASH_DEFAULT_FORWARDS, MiniMaxH3FlashPipeline
+from .pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
 from .pipeline_minimax_h3_turbo import LIGHTX2V_NUM_GRID_POINTS, MiniMaxH3HyperFlowPipeline, MiniMaxH3TurboPipeline
 from .policy import MINIMAX_H3_DEFAULT_ASPECT_RATIO
 from .references import reference_condition_shapes, resolve_num_frames
@@ -1575,6 +1580,43 @@ class MiniMaxH3C2SFlashPipeline(MiniMaxH3C2SMixin, MiniMaxH3FlashPipeline):
         return FLASH_DEFAULT_FORWARDS + 1
 
 
+class MiniMaxH3C2SPDDPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
+    """`MiniMaxH3PDDPipeline` (a FastVideo PDD ref2va student, e.g. FastH3 Omni PDD-8: the export's forwards + 1
+    sigma points on its node grid, one fused head block per forward swapped in by `_before_step`, VSA from its
+    contract, `transformer_ref`) plus `c2s=` requests; references in mode `c2s` (the class serves ref2va only).
+
+    Two of the plain class's per-call habits become per-request here. The head block of a forward is the forward's
+    own: `_pdd_step_index` adds the running `_denoise` call's first forward to the loop index, so a later stage's
+    first `_before_step` does not restart at block 0. The pre-scale of the target rows by the first node sigmas
+    (`_pdd_prescale`) runs on the first stage only: every later stage's rows already sit at their stage's sigma (the
+    expansion fills the new coefficients with sigma x noise). Mode off is the plain class: offset 0 and the pre-scale
+    on its one call. VSA runs on the full-grid stage only unless the request says `vsa_coarse` (the coarse stages
+    then take it on their own grid, with the regions of the stage's `condition_spec`); window masks are refused (a
+    VSA pipeline). Plan at delta 0.002 with uniform head blocks: 12x21 x4, 16x28 x1, 24x42 x3 (the node sigmas
+    start at 0.999, the fixed point of the export's rational shift; `build_plan` takes it)."""
+
+    c2s_vsa_full_grid = True
+    c2s_references = True
+
+    def _c2s_default_num_inference_steps(self) -> int:
+        return self.pdd.num_forwards + 1
+
+    def _pdd_step_index(self, step: int) -> int:
+        """The forward's index over the whole request: the running call's first forward plus the loop index (0 in
+        mode off and in the warm-up, where the request is one call)."""
+        ctx = self._c2s
+        if ctx is None or ctx.current is None:
+            return int(step)
+        return int(ctx.current.first_forward) + int(step)
+
+    def _pdd_prescale(self, scheduler: MiniMaxH3Scheduler, audio_scheduler: MiniMaxH3Scheduler) -> tuple[float, float]:
+        """The first node sigmas on the call that holds forward 0 (the plain class's call, the first stage), 1.0 after."""
+        ctx = self._c2s
+        if ctx is None or ctx.current is None or int(ctx.current.first_forward) == 0:
+            return super()._pdd_prescale(scheduler, audio_scheduler)
+        return 1.0, 1.0
+
+
 __all__ = [
     "BASE_NUM_GRID_POINTS",
     "MiniMaxH3C2SFastPipeline",
@@ -1582,6 +1624,7 @@ __all__ = [
     "MiniMaxH3C2SHyperFlowPipeline",
     "MiniMaxH3C2SMixin",
     "MiniMaxH3C2SOutput",
+    "MiniMaxH3C2SPDDPipeline",
     "MiniMaxH3C2SPipeline",
     "MiniMaxH3C2STurboPipeline",
 ]

@@ -91,12 +91,12 @@ JOB_KEYS = frozenset(
 
 PIPELINE_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
 ADAPTER_CLASSES = ("turbo", "hyperflow", "fast")
-# The pipeline code has a C2S class for these (`pipeline_minimax_h3_c2s`); pdd runs mode off only. A C2S mode other
-# than off serves t2va and fl2va jobs on every C2S class, and ref2va jobs (mode c2s) on the classes whose student
-# serves the task (`C2S_REFERENCE_CLASSES`, the mixin's `c2s_references`); the Fast and Turbo classes take none.
-C2S_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash")
+# The pipeline code has a C2S class for every class (`pipeline_minimax_h3_c2s`). A C2S mode other than off serves
+# t2va and fl2va jobs on every C2S class, and ref2va jobs (mode c2s) on the classes whose student serves the task
+# (`C2S_REFERENCE_CLASSES`, the mixin's `c2s_references`); the Fast and Turbo classes take none.
+C2S_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
 C2S_TASKS = ("t2va", "fl2va", "ref2va")
-C2S_REFERENCE_CLASSES = ("base", "hyperflow", "flash")
+C2S_REFERENCE_CLASSES = ("base", "hyperflow", "flash", "pdd")
 TASKS = ("t2va", "ref2va")
 # `create_pipeline` kwargs the pipeline block passes through unchanged.
 PIPELINE_PLAIN_KEYS = (
@@ -392,9 +392,9 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
 
     - one pipeline per process serves one task: `t2va` (t2va and fl2va jobs) or `ref2va` (references jobs); a mix is
       refused, and so is a job of the other family;
-    - `fast` takes no keyframes (the class refuses them); `pdd` is ref2va only and runs mode off only (the pipeline
-      code has no C2S class for it); `flash` runs every mode (`MiniMaxH3C2SFlashPipeline`); references in a C2S
-      mode run on `C2S_REFERENCE_CLASSES` only (the mixin refuses them on the Fast and Turbo classes);
+    - `fast` takes no keyframes (the class refuses them); `pdd` is ref2va only (`MiniMaxH3C2SPDDPipeline`); `flash`
+      runs every mode (`MiniMaxH3C2SFlashPipeline`); references in a C2S mode run on `C2S_REFERENCE_CLASSES` only
+      (the mixin refuses them on the Fast and Turbo classes);
     - a `flash_path` other than `FLASH_SNAPSHOT_DIR` needs `allow_cache_miss` (it keys a different cache entry)."""
     block = defaults.get("pipeline") or {}
     if not isinstance(block, dict):

@@ -378,10 +378,26 @@ def test_c2s_module_source_claims_references():
     with_references = {
         node.name for node in tree.body if isinstance(node, ast.ClassDef) and _class_attribute(tree, node.name, "c2s_references")
     }
-    assert with_references == {"MiniMaxH3C2SPipeline", "MiniMaxH3C2SHyperFlowPipeline", "MiniMaxH3C2SFlashPipeline"}
+    assert with_references == {"MiniMaxH3C2SPipeline", "MiniMaxH3C2SHyperFlowPipeline", "MiniMaxH3C2SFlashPipeline", "MiniMaxH3C2SPDDPipeline"}
     assert _class_attribute(tree, "MiniMaxH3C2SMixin", "c2s_references") is False
     for name in ("MiniMaxH3C2SFastPipeline", "MiniMaxH3C2STurboPipeline"):
         assert _class_attribute(tree, name, "c2s_references") is None  # the mixin's False
+    # The PDD class: VSA on the full-grid stage, the export's forwards + 1 points, the two hooks overridden; the plain
+    # PDD module routes its head swap and its pre-scale through those hooks with today's behaviour as the default.
+    assert _class_attribute(tree, "MiniMaxH3C2SPDDPipeline", "c2s_vsa_full_grid") is True
+    pdd_class = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "MiniMaxH3C2SPDDPipeline")
+    assert [base.id for base in pdd_class.bases] == ["MiniMaxH3C2SMixin", "MiniMaxH3PDDPipeline"]
+    methods = {node.name: node for node in pdd_class.body if isinstance(node, ast.FunctionDef)}
+    assert {"_c2s_default_num_inference_steps", "_pdd_step_index", "_pdd_prescale"} <= set(methods)
+    assert ast.unparse(methods["_c2s_default_num_inference_steps"].body[-1].value) == "self.pdd.num_forwards + 1"
+    assert ast.unparse(methods["_pdd_step_index"].body[-1].value) == "int(ctx.current.first_forward) + int(step)"
+    assert ast.unparse(methods["_pdd_prescale"].body[-1].value) == "(1.0, 1.0)"
+    assert "int(ctx.current.first_forward) == 0" in ast.unparse(methods["_pdd_prescale"])
+    pdd_source = _source("pipeline_minimax_h3_pdd")
+    assert "transformer.set_output_projections(self._step_heads()[self._pdd_step_index(step)])" in pdd_source
+    assert "video_scale, audio_scale = self._pdd_prescale(scheduler, audio_scheduler)" in pdd_source
+    assert "return float(scheduler.sigmas[0]), float(audio_scheduler.sigmas[0])" in pdd_source
+    assert "def _pdd_step_index(self, step: int) -> int:\n" in pdd_source and "        return step\n" in pdd_source
     source = _source("pipeline_minimax_h3_c2s")
     # The refusals, the capture, the blocks at every stage, the audio rows in front, the decode with the counts.
     for claim in (
@@ -412,12 +428,13 @@ def test_c2s_module_source_claims_references():
     # The bench job module (plain Python): ref2va is a C2S task, the reference classes, the keys.
     jobs = _jobs_module()
     assert jobs.C2S_TASKS == ("t2va", "fl2va", "ref2va")
-    assert set(jobs.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash"}
+    assert set(jobs.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"} and "pdd" in jobs.C2S_CLASSES
     assert {"ref_pool", "vsa_coarse"} <= set(jobs.JOB_KEYS)
     ref_job = {"name": "r", "mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "ref_pool": "stage",
                "assets_dir": "/a", "references": [{"image": "x.jpg"}, {"video": "v.mp4"}, {"audio": "s.wav"}]}  # fmt: skip
     assert jobs.pipeline_spec({"pipeline": {"class": "base"}}, [ref_job]).task == "ref2va"
     assert jobs.pipeline_spec({"pipeline": {"class": "flash"}}, [ref_job]).task == "ref2va"
+    assert jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**ref_job, "vsa_coarse": True}]).task == "ref2va"
     raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, [ref_job]), match="takes no references")
     raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, [ref_job]), match="takes no references")
 
@@ -1127,6 +1144,64 @@ def test_mixin_stand_in_run_with_references():
         assert stand_in.decodes == [{"rows": 13 * 1008 + 37 * 1008, "condition_rows": 13 * 1008, "grid": (48, 84)}]
         assert stand_in.audio_decodes == [{"rows": 322 + 2 * 207, "condition_rows": 322}]
         assert out2.c2s["decode_mode"] == "full" and out2.c2s["references"]["kinds"] == ["image", "video+audio", "audio"]
+
+
+def test_pdd_stand_in_hooks():
+    """The PDD C2S class on a stand-in with a fabricated contract (8 uniform blocks of 32 heads) and fake head
+    pairs: mode off binds blocks 0..7 in order and pre-scales once (= the plain class); the clean plan (4/1/3) binds
+    the same blocks in the same order across the three `_denoise` calls (the head index is the forward's own, not
+    the stage's loop index) and pre-scales on the first stage only, so the staged run equals the written-out loop
+    with one pre-scale; mode off with references = the null plan bit for bit; `vsa_coarse` is recorded."""
+    _need_torch()
+    _need_ttnn()
+    stand_in = _StandIn()
+    mod, pdd_mod = stand_in.mod, _load("pdd_minimax_h3")
+    contract = pdd_mod.MiniMaxH3PDDContract(
+        pdd_steps=PDD_STEPS, step_indices=PDD_STEP_INDICES, grid_max_t=PDD_MAX_T, video_shift=VIDEO_SHIFT, audio_shift=AUDIO_SHIFT,
+        transformer_component="transformer_ref", vsa_sparsity=0.9, vsa_tile_size=128, vsa_ref_keep_rate=0.1,
+    )  # fmt: skip
+    heads = [(f"video head {i}", f"audio head {i}") for i in range(8)]
+    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "noise": "coupled", "decode": "none", "return_latents": True}
+    null_plan = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": None, "return_latents": True, "vsa_coarse": True}
+    with stand_in.patched():
+        pdd = stand_in.make_pipeline(mod.MiniMaxH3C2SPDDPipeline, pdd=contract, _pdd_heads=heads)
+        assert pdd._c2s_default_num_inference_steps() == 9 and pdd.c2s_references and pdd.c2s_vsa_full_grid
+        refs = stand_in.request_references()
+        canvas = dict(num_frames=124, height=768, width=1344, seed=_StandIn.SEED)
+        video_nodes, audio_nodes = contract.node_sigmas("video"), contract.node_sigmas("audio")
+
+        # ---- mode off: blocks 0..7 in order, the pre-scale by the first node sigmas on the one call
+        stand_in.reset()
+        off = pdd("p", references=refs, c2s={"mode": "off", "return_latents": True}, **canvas)
+        assert stand_in.heads == heads and [c["forwards"] for c in stand_in.calls] == [8]
+        assert [round(s, 3) for s in stand_in.calls[0]["video_sigmas"]] == [0.999, 0.987, 0.972, 0.951, 0.922, 0.877, 0.799, 0.631, 0.0]
+        prepared, augmented, audio_cond, full_rows, audio_rows = stand_in.plain_request(refs)
+        assert torch.equal(stand_in.calls[0]["target_in"], full_rows * float(video_nodes[0]))
+        assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows * float(audio_nodes[0]))
+        assert torch.equal(stand_in.calls[0]["cond_rows"], augmented) and torch.equal(stand_in.calls[0]["cond_audio"], audio_cond)
+        assert off.c2s["vsa_coarse"] is None
+        # ---- the null plan = mode off bit for bit (one call: offset 0, the pre-scale once)
+        stand_in.reset()
+        null = pdd("p", references=refs, c2s=null_plan, **canvas)
+        assert torch.equal(off.video_latents, null.video_latents) and torch.equal(off.audio_latents, null.audio_latents)
+        assert stand_in.heads == heads and null.c2s["vsa_coarse"] is True and null.c2s["num_inference_steps"] == 9
+
+        # ---- the clean plan (4/1/3): the head index is the forward's own across the calls; the pre-scale once
+        stand_in.reset()
+        out = pdd("p", references=refs, c2s=clean, **canvas)
+        assert [c["grid"] for c in stand_in.calls] == [(24, 42), (32, 56), (48, 84)]
+        assert [c["forwards"] for c in stand_in.calls] == [4, 1, 3]
+        assert stand_in.heads == heads, "every forward must run with its own fused head block, whatever call it is in"
+        x, audio, plan, expected_rows, blocks, _ = stand_in.reference(pdd, clean, refs, 9, prescale=True)
+        assert torch.equal(out.video_latents, x) and torch.equal(out.audio_latents, audio)
+        assert all(torch.equal(c["cond_rows"], e) for c, e in zip(stand_in.calls, expected_rows))
+        # The first stage's rows went in scaled by the first node sigmas, the later stages' as the expansion left them.
+        field = stand_in.spectral.dct2(stand_in.packing.unpatchify_video_tokens(full_rows, 37, *FULL_LATENT, CHANNELS, PATCH))
+        first = stand_in.packing.patchify_video_latents(stand_in.spectral.idct2(field[..., :24, :42]).to(torch.float32), PATCH)
+        assert torch.equal(stand_in.calls[0]["target_in"], first * float(video_nodes[0]))
+        assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows * float(audio_nodes[0]))
+        assert out.c2s["vsa_coarse"] is False and all(c["vsa_grid"] is None for c in stand_in.calls)  # no vsa_config on the stand-in
+        assert [stage["first_forward"] for stage in out.c2s["stages"]] == [0, 4, 5]
 
 
 # ------------------------------------------------------------------------------------------------ plain-script run

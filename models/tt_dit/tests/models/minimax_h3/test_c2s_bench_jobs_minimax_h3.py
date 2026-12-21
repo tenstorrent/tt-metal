@@ -120,9 +120,9 @@ def test_job_keys_hold_the_old_set_and_the_conditioning_keys():
     assert _OLD_JOB_KEYS <= set(J.JOB_KEYS)
     assert set(J.JOB_KEYS) - _OLD_JOB_KEYS == {"image", "last_image", "references", "assets_dir", "ref_pool", "vsa_coarse"}
     assert J.PIPELINE_CLASSES == ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
-    assert set(J.C2S_CLASSES) == {"base", "turbo", "hyperflow", "fast", "flash"}
+    assert set(J.C2S_CLASSES) == {"base", "turbo", "hyperflow", "fast", "flash", "pdd"}
     assert J.C2S_TASKS == ("t2va", "fl2va", "ref2va")
-    assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash"} and set(J.C2S_REFERENCE_CLASSES) <= set(J.C2S_CLASSES)
+    assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash", "pdd"} and set(J.C2S_REFERENCE_CLASSES) <= set(J.C2S_CLASSES)
     assert set(J.PIPELINE_PLAIN_KEYS) <= set(J.PIPELINE_BLOCK_KEYS)
 
 
@@ -332,13 +332,14 @@ def test_pipeline_block_rules():
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, kf), match="not 'ref2va' jobs")
     assert J.pipeline_spec({"pipeline": {"class": "pdd"}}, ref).task_source == "class"
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, kf), match="no keyframes")
-    # Flash has a C2S class in the pipeline code (mode c2s loads); PDD still runs mode off only.
+    # Flash and PDD have C2S classes in the pipeline code (mode c2s loads; PDD with references only).
     assert J.pipeline_spec({"pipeline": {"class": "flash"}}, c2s).class_name == "flash"
-    raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**ref[0], **c2s[0]}]), match="mode off only")
+    assert J.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**ref[0], **c2s[0]}]).task == "ref2va"
+    raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, c2s), match="not 'ref2va' jobs")
     assert J.pipeline_spec({"pipeline": {"class": "base"}}, c2s).task == "t2va"
     # References in a C2S mode: the classes with references load (with the ref_pool switch), Fast and Turbo refuse.
     c2s_ref = [{**ref[0], **c2s[0], "ref_pool": "none"}]
-    for name in ("base", "hyperflow", "flash"):
+    for name in ("base", "hyperflow", "flash", "pdd"):
         block = {"class": name, **({"lora_path": HF_ADAPTER} if name == "hyperflow" else {})}
         assert J.pipeline_spec({"pipeline": block}, c2s_ref).task == "ref2va"
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, c2s_ref), match="takes no references")
@@ -571,14 +572,20 @@ def test_harness_pipeline_build_converts_the_block():
 
 def test_harness_classes_and_default_steps():
     harness = _harness()
-    from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import MiniMaxH3C2SFlashPipeline, MiniMaxH3C2SMixin
+    from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import (
+        MiniMaxH3C2SFlashPipeline,
+        MiniMaxH3C2SMixin,
+        MiniMaxH3C2SPDDPipeline,
+    )
     from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import FLASH_DEFAULT_FORWARDS, MiniMaxH3FlashPipeline
     from ....pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
 
     flash, pdd = harness._PIPELINE_CLASSES["flash"], harness._PIPELINE_CLASSES["pdd"]
-    assert flash is MiniMaxH3C2SFlashPipeline  # the pipeline module's own C2S class, not a bench-only one
+    assert flash is MiniMaxH3C2SFlashPipeline  # the pipeline module's own C2S classes, not bench-only ones
+    assert pdd is MiniMaxH3C2SPDDPipeline
     assert issubclass(flash, MiniMaxH3C2SMixin) and issubclass(flash, MiniMaxH3FlashPipeline)
     assert issubclass(pdd, MiniMaxH3C2SMixin) and issubclass(pdd, MiniMaxH3PDDPipeline)
+    assert pdd.c2s_references and pdd.c2s_vsa_full_grid and flash.c2s_references and not flash.c2s_vsa_full_grid
     # The default step counts without an instance: Flash's is a constant, PDD's reads the export's contract.
     assert flash._c2s_default_num_inference_steps(object()) == FLASH_DEFAULT_FORWARDS + 1 == 7
     assert flash._base_partitions("t2va") == ("text_encoder", "vae", "audio_vae")

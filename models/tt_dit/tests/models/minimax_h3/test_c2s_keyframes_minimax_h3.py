@@ -241,15 +241,17 @@ def test_c2s_module_source_claims():
     assert "blocks.layout_at(stage_grid, text_token_tags, num_latent_frames, num_audio_latents)" in source
     assert "blocks.rows_at(grid), video_rows" in source and "blocks.num_rows(grid)" in source
     assert "C2SKeyframeAnchors(ctx.keyframe_anchors, rows_full, ctx.full_grid, channels, patch)" in source
-    # The bench job module (plain Python): Flash runs C2S modes, PDD mode off only, C2S serves t2va and fl2va.
+    # The bench job module (plain Python): Flash and PDD run C2S modes (PDD with references only), C2S serves t2va,
+    # fl2va and ref2va; a t2va job on the PDD class is refused (the class serves ref2va).
     spec = importlib.util.spec_from_file_location("c2s_bench_jobs_for_keyframes", HERE / "c2s_bench_jobs.py")
     jobs = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = jobs
     spec.loader.exec_module(jobs)
-    assert "flash" in jobs.C2S_CLASSES and "pdd" not in jobs.C2S_CLASSES and jobs.C2S_TASKS == ("t2va", "fl2va", "ref2va")
+    assert "flash" in jobs.C2S_CLASSES and "pdd" in jobs.C2S_CLASSES and jobs.C2S_TASKS == ("t2va", "fl2va", "ref2va")
     c2s_job = [{"name": "c", "mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002}]
     assert jobs.pipeline_spec({"pipeline": {"class": "flash"}}, c2s_job).class_name == "flash"
-    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**c2s_job[0], "assets_dir": "/a", "references": [{"image": "x.jpg"}]}]), match="mode off only")
+    assert jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**c2s_job[0], "assets_dir": "/a", "references": [{"image": "x.jpg"}]}]).task == "ref2va"
+    raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, c2s_job), match="not 'ref2va' jobs")
 
 
 # ------------------------------------------------------------------------------------------- torch: layouts and rows
