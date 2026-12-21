@@ -98,10 +98,13 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
     const auto* device = input.device();
 
     // Get number of pages (tiles for TILE layout, rows for ROW_MAJOR layout). A TILE output can drop the input's
-    // trailing whole padding tiles (compute_output_specs), so only its pages are copied: the rest are padding.
-    const uint32_t num_pages = is_row_major
-                                   ? input.mesh_buffer().num_pages()
-                                   : std::min(input.mesh_buffer().num_pages(), output.mesh_buffer().num_pages());
+    // trailing whole padding tiles (compute_output_specs), so only its pages are copied: the rest are padding. The
+    // output's tiles come from its shape, not its buffer, which for a view is the whole backing allocation.
+    const uint32_t num_pages =
+        is_row_major ? input.mesh_buffer().num_pages()
+                     : std::min(
+                           input.mesh_buffer().num_pages(),
+                           static_cast<uint32_t>(output.physical_volume() / tt::constants::TILE_HW));
 
     // Each DFB entry holds one tile, because the compute kernel unpacks and packs whole tiles.
     // A ROW_MAJOR page can be shorter or longer than a tile, so it takes as many entries as it needs.
