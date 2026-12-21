@@ -227,7 +227,6 @@ class SFTTrainer:
         self.config = config
         self.step = 0  # 0-based; incremented after each optimizer step
         self._saved_step: Optional[int] = None  # the step of the newest checkpoint saved or loaded
-        self._in_eval: bool = False
 
         self._optimizer = self._build_optimizer(optimizer, precision)
         self._warn_about_fp32_frozen_parameters()
@@ -424,9 +423,9 @@ class SFTTrainer:
         # Validate loss_mask normalisation: for a standard SFT collate the mask
         # should sum to B*T (one entry per token position).  A large deviation
         # usually indicates a custom collate that forgot to normalise.
-        # Checked once on the first training batch — repeating it would force a
-        # device→host sync every step, and eval_on_start must not consume it.
-        if not self._in_eval and batch.loss_mask is not None and not self._mask_validated:
+        # Checked once on the first batch — repeating it would force a
+        # device→host sync every step.
+        if batch.loss_mask is not None and not self._mask_validated:
             self._mask_validated = True
             mask_np = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
             B, _, T, _ = mask_np.shape
@@ -461,7 +460,6 @@ class SFTTrainer:
         )
         saved_eval_state = stateful_eval.get_state_dict() if stateful_eval is not None else None
         self.model.eval()
-        self._in_eval = True
         losses = []
         try:
             with no_grad():
@@ -474,7 +472,6 @@ class SFTTrainer:
                 stateful_eval.set_state_dict(saved_eval_state)
             raise
         finally:
-            self._in_eval = False
             ttml.autograd.AutoContext.get_instance().reset_graph()
             self.model.train()
         val_loss = float(np.mean(losses)) if losses else float("nan")
