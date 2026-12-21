@@ -126,7 +126,10 @@ Tensor repeat_interleave_native(
     const auto& input_a_shape = input_a.logical_shape();
     uint32_t input_rank = input_a_shape.rank();
     uint32_t normalized_dim = input_a_shape.get_normalized_index(dim);
-    const bool typecast = is_block_float(input_a.dtype()) || input_a.dtype() == DataType::UINT8;
+    // MX (Quasar) is TILE-only like block float: without the typecast the ROW_MAJOR hop below would decay it to
+    // BFLOAT16 and the result would silently come back as BFLOAT16.
+    const bool typecast =
+        is_block_float(input_a.dtype()) || tt::tt_metal::is_mx(input_a.dtype()) || input_a.dtype() == DataType::UINT8;
     if (normalized_dim == input_rank - 1) {
         ttnn::Tensor transpose_input = input_a;
         if (typecast) {
@@ -141,11 +144,12 @@ Tensor repeat_interleave_native(
     }
 
     // This op is composed of unsqueeze -> concat -> reshape, which are run in ROW_MAJOR layout below so that
-    // the concat dimension is not subject to tile (32x32) padding. BFLOAT8_B/BFLOAT4_B/UINT8 cannot be laid out
-    // in ROW_MAJOR (block-float formats are TILE-only; UINT8 reshape is unsupported), so they are typecast up to
-    // BFLOAT16 for the duration of the op and cast back to the original dtype at the end. The bf16 round-trip is
-    // numerically lossless for these formats. A pure TILE-preserving path works for BFLOAT16/BFLOAT8_B but fails
-    // for BFLOAT4_B (tensor_spec TILE constraint) and UINT8 (reshape), so the typecast path is kept for them.
+    // the concat dimension is not subject to tile (32x32) padding. BFLOAT8_B/BFLOAT4_B/MX/UINT8 cannot be laid out
+    // in ROW_MAJOR (block-float and MX formats are TILE-only; UINT8 reshape is unsupported), so they are typecast up
+    // to BFLOAT16 for the duration of the op and cast back to the original dtype at the end. The bf16 round-trip is
+    // numerically lossless for the block-float and UINT8 formats; MX is re-quantized once on the way back. A pure
+    // TILE-preserving path works for BFLOAT16/BFLOAT8_B but fails for BFLOAT4_B (tensor_spec TILE constraint) and
+    // UINT8 (reshape), so the typecast path is kept for them.
     ttnn::Tensor rm_input = input_a;
     if (typecast) {
         rm_input = ttnn::typecast(rm_input, DataType::BFLOAT16, mem_config);

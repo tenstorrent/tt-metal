@@ -40,6 +40,12 @@ inline bool typecast_predicate(const Tensor& predicate, const Tensor& t_true, co
            is_floating_point(t_false.dtype());
 }
 
+// The dtype a non-float predicate is converted to before a select between values of value_dtype. MX values (Quasar)
+// take a BFLOAT16 predicate: integer to MX is not a supported conversion, and MX pairs with BFLOAT16 in the kernel.
+inline DataType predicate_cast_dtype(DataType value_dtype) {
+    return is_mx(value_dtype) ? DataType::BFLOAT16 : value_dtype;
+}
+
 inline bool typecast_predicate(const Tensor& predicate, const Tensor& b) {
     return !is_floating_point(predicate.dtype()) && is_floating_point(b.dtype());
 }
@@ -140,9 +146,27 @@ std::span<const DataType> supported_output_dtypes(TernaryOpType op_type) {
     }
 }
 
+// The MX formats (Quasar) are unpacked to and packed from Float16_b, so the float SFPU kernels of these ops run on
+// them as on BFLOAT16. The device operation refuses what MX cannot do: a broadcast inside a tile, a 32-bit operand
+// beside it, and ADDCDIV over implicit tile padding. SNAKE_BETA takes BFLOAT16 and FLOAT32 only.
+bool supports_mx(TernaryOpType op_type) {
+    switch (op_type) {
+        case TernaryOpType::WHERE:
+        case TernaryOpType::LERP:
+        case TernaryOpType::ADDCMUL:
+        case TernaryOpType::ADDCDIV:
+        case TernaryOpType::MAC: return true;
+        case TernaryOpType::SNAKE_BETA: return false;
+    }
+    TT_THROW("Unknown TernaryOpType {}", static_cast<int>(op_type));
+}
+
 void validate_dtypes(
     TernaryOpType op_type, std::initializer_list<DataType> input_dtypes, const std::optional<Tensor>& output) {
     auto check = [&](DataType dtype, std::span<const DataType> supported, const char* role) {
+        if (is_mx(dtype) && supports_mx(op_type)) {
+            return;
+        }
         TT_FATAL(
             std::ranges::find(supported, dtype) != supported.end(),
             "{} does not support {} {}. Supported {} dtypes: {}",
@@ -208,7 +232,8 @@ Tensor invoke_impl(
         condition.logical_shape(), t_true.logical_shape(), t_false.logical_shape());
     bool typecast_needed = ternary_utils::typecast_predicate(predicate, t_true, t_false);
     if (typecast_needed) {
-        condition = ttnn::typecast(predicate, t_true.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+        condition = ttnn::typecast(
+            predicate, ternary_utils::predicate_cast_dtype(t_true.dtype()), std::nullopt, std::nullopt, sub_core_grids);
     }
 
     // A composite of gtz, lez, two multiplies and an add stood here for this
@@ -254,7 +279,8 @@ Tensor invoke_impl(
     Tensor condition = predicate;
     bool typecast_needed = ternary_utils::typecast_predicate(predicate, t_true);
     if (typecast_needed) {
-        condition = ttnn::typecast(predicate, t_true.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+        condition = ttnn::typecast(
+            predicate, ternary_utils::predicate_cast_dtype(t_true.dtype()), std::nullopt, std::nullopt, sub_core_grids);
     }
     return operations::binary::where_operation_with_scalar<operations::binary::BinaryOpType::WHERE_TTS>(
         condition,
@@ -283,7 +309,12 @@ Tensor invoke_impl(
     Tensor condition = predicate;
     bool typecast_needed = ternary_utils::typecast_predicate(predicate, t_false);
     if (typecast_needed) {
-        condition = ttnn::typecast(predicate, t_false.dtype(), std::nullopt, std::nullopt, sub_core_grids);
+        condition = ttnn::typecast(
+            predicate,
+            ternary_utils::predicate_cast_dtype(t_false.dtype()),
+            std::nullopt,
+            std::nullopt,
+            sub_core_grids);
     }
     return operations::binary::where_operation_with_scalar<operations::binary::BinaryOpType::WHERE_TST>(
         condition,

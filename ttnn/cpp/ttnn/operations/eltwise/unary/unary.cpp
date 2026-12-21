@@ -10,6 +10,7 @@
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
+#include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_utils.hpp"
 #include <tt-metalium/data_formats/data_format.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
@@ -60,12 +61,15 @@ Tensor unary_impl(
         }
     } else if (optional_output_tensor.has_value()) {
         output_dtype = optional_output_tensor->dtype();
+        // An MX operand (Quasar) is unpacked to and packed from Float16_b, so it pairs with BFLOAT16 as well.
+        const bool mx_with_bf16 = (is_mx(output_dtype) && input_dtype == DataType::BFLOAT16) ||
+                                  (is_mx(input_dtype) && output_dtype == DataType::BFLOAT16);
         TT_FATAL(
-            (output_dtype == input_dtype) ||
+            (output_dtype == input_dtype) || mx_with_bf16 ||
                 (is_supported_mixed_float_dtype(output_dtype) && is_supported_mixed_float_dtype(input_dtype)),
             "Preallocated output dtype {} is not compatible with input dtype {}. "
             "Integer and float dtypes cannot be mixed; mixed floating-point output is limited to "
-            "BFLOAT16, FLOAT32, and BFLOAT8_B.",
+            "BFLOAT16, FLOAT32, and BFLOAT8_B, and to an MX dtype with BFLOAT16.",
             output_dtype,
             input_dtype);
     }
@@ -80,6 +84,67 @@ Tensor unary_impl(
     auto output_memory_config = optional_output_tensor.has_value()
                                     ? optional_output_tensor.value().memory_config()
                                     : memory_config.value_or(input_tensor.memory_config());
+
+    // The LOGIT kernel packs its temporary in the input format with the packer set up for the output, so an MX
+    // operand (Quasar) on either side runs in BFLOAT16 and is converted at the ends.
+    if (op_chain.front().type() == unary::UnaryOpType::LOGIT && (is_mx(input_dtype) || is_mx(output_dtype))) {
+        TT_FATAL(
+            input_tensor.layout() == Layout::TILE,
+            "Unary: LOGIT with an MX operand (input {}, output {}) requires TILE layout, got {}",
+            input_dtype,
+            output_dtype,
+            input_tensor.layout());
+        unary::validate_mx_tile_padding(op_chain, input_tensor.logical_shape(), output_dtype);
+        const Tensor widened_input =
+            is_mx(input_dtype)
+                ? ttnn::typecast(input_tensor, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids)
+                : input_tensor;
+        const bool mx_output = is_mx(output_dtype);
+        Tensor result = prim::unary(
+            widened_input,
+            op_chain,
+            mx_output ? DataType::BFLOAT16 : output_dtype,
+            output_memory_config,
+            fp32_dest_acc_en,
+            preserve_fp32_precision,
+            /*bfp8_pack_precise=*/false,
+            mx_output ? std::nullopt : optional_output_tensor,
+            sub_core_grids);
+        if (!mx_output) {
+            return result;
+        }
+        return ttnn::typecast(result, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+    }
+
+    // An MX pack derives one scale per 32-element block (two rows of a 16x16 face), implicit tile padding included,
+    // and the chain leaves f(padding) there: exp gives 1, reciprocal gives inf. Either would set the scale of every
+    // block the padding shares with real elements and coarsen or erase them. So with tile padding the whole chain is
+    // evaluated into BFLOAT16, the padding is zeroed, and only then is the result packed to MX.
+    if (is_mx(output_dtype) && input_tensor.layout() == Layout::TILE && input_tensor.logical_volume() != 0) {
+        const auto& shape = input_tensor.logical_shape();
+        const bool has_tile_padding = (shape.rank() >= 1 && shape[-1] % tt::constants::TILE_WIDTH != 0) ||
+                                      (shape.rank() >= 2 && shape[-2] % tt::constants::TILE_HEIGHT != 0);
+        if (has_tile_padding) {
+            TT_FATAL(
+                shape.rank() >= 2,
+                "Unary: an {} output of shape {} needs at least two dims: its tile padding cannot be cleared before "
+                "the MX pack. Reshape the input to [1, N] or compute in BFLOAT16.",
+                output_dtype,
+                shape);
+            Tensor result = prim::unary(
+                input_tensor,
+                op_chain,
+                DataType::BFLOAT16,
+                output_memory_config,
+                fp32_dest_acc_en,
+                preserve_fp32_precision,
+                /*bfp8_pack_precise=*/false,
+                std::nullopt,
+                sub_core_grids);
+            result = ttnn::fill_implicit_tile_padding(result, 0.0f, std::nullopt, sub_core_grids);
+            return ttnn::typecast(result, output_dtype, output_memory_config, optional_output_tensor, sub_core_grids);
+        }
+    }
 
     // A BFLOAT8_B / BFLOAT4_B pack shares one exponent per 16-lane block of a row, padding included. When the logical
     // width is not a multiple of 16 and the op is inf or nan at the zero padding (reciprocal / rsqrt / log of 0), that

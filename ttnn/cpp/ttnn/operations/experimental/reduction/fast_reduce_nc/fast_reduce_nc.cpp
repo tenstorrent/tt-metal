@@ -42,8 +42,10 @@ ttnn::Tensor fast_reduce_nc(
     std::sort(sorted_dims.begin(), sorted_dims.end());
 
     // A BFLOAT8_B tile shares one exponent per 16 lanes, which would round away cancellation between partial sums.
+    // The same holds for the MX formats (Quasar), which share one scale per block.
     const bool bf16_intermediate_stages =
-        !fp32_intermediate_stages && input.dtype() == tt::tt_metal::DataType::BFLOAT8_B;
+        !fp32_intermediate_stages &&
+        (input.dtype() == tt::tt_metal::DataType::BFLOAT8_B || tt::tt_metal::is_mx(input.dtype()));
     std::optional<tt::tt_metal::DataType> intermediate_dtype;
     if (fp32_intermediate_stages) {
         intermediate_dtype = tt::tt_metal::DataType::FLOAT32;

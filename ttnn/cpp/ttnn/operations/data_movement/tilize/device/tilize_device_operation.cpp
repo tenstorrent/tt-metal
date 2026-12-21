@@ -233,6 +233,29 @@ void TilizeDeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             out_dt != DataType::BFLOAT8_B && out_dt != DataType::BFLOAT4_B,
             "Tiny tile heights are not supported for blocked data types like BFLOAT8_B or BFLOAT4_B");
+        // An MX tile (Quasar) shares one exponent per 32-element block of a full 32x32 tile, so it has the same limit.
+        TT_FATAL(
+            !tt::tt_metal::is_mx(out_dt),
+            "tilize: tiny tile heights ({} rows) are not supported for an MX output ({}): an MX tile is 32x32",
+            tile_height,
+            out_dt);
+    }
+
+    // The sharded factories address a shard as a run of tiles of the format's tile size. An MX tile (Quasar) is 32 B
+    // of block exponents plus the elements, which is not a multiple of every buffer alignment, so a shard whose pages
+    // are padded up to the alignment would be read back at the wrong offsets. Reject that instead of writing it.
+    if (tt::tt_metal::is_mx(operation_attributes.output_dtype) && operation_attributes.output_mem_config.is_sharded()) {
+        const uint32_t mx_tile_size =
+            tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(operation_attributes.output_dtype));
+        const uint32_t alignment =
+            input_tensor_a.device()->allocator()->get_alignment(operation_attributes.output_mem_config.buffer_type());
+        TT_FATAL(
+            mx_tile_size % alignment == 0,
+            "tilize: a sharded MX output ({}) is not supported in this buffer type: the {} B tile is not a multiple of "
+            "the {} B buffer alignment. Use an interleaved or L1 sharded output.",
+            operation_attributes.output_dtype,
+            mx_tile_size,
+            alignment);
     }
 
     TT_FATAL(

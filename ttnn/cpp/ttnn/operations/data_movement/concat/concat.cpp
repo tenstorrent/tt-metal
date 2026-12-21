@@ -5,6 +5,7 @@
 #include "ttnn/tensor/tensor_utils.hpp"
 #include "ttnn/tensor/types.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 
@@ -285,6 +286,43 @@ ttnn::Tensor concat_native(
     };
 
     ttnn::Shape logical_output_shape = compute_output_shape(input_tensors, dim);
+
+    // MX (Quasar) tiles are concatenated natively only as whole tiles, i.e. when no input has tile padding on the
+    // concat dim. Every other case goes through ROW_MAJOR below, where MX decays to BFLOAT16 and the result would
+    // silently come back as BFLOAT16: concatenate bfloat16 copies instead and pack the result back to MX. Sharded MX
+    // tensors are rejected for that detour: it is interleaved, so they would silently change placement.
+    const bool any_mx = std::any_of(input_tensors.begin(), input_tensors.end(), [](const ttnn::Tensor& t) {
+        return tt::tt_metal::is_mx(t.dtype());
+    });
+    if (any_mx) {
+        const DataType mx_dtype = first_tensor.dtype();
+        const bool same_dtype = std::all_of(
+            input_tensors.begin(), input_tensors.end(), [&](const ttnn::Tensor& t) { return t.dtype() == mx_dtype; });
+        TT_FATAL(
+            same_dtype,
+            "ttnn.concat: MX inputs must all have the same dtype as the first input ({}); typecast the others first.",
+            mx_dtype);
+        const bool needs_row_major = std::any_of(input_tensors.begin(), input_tensors.end(), [&](const auto& t) {
+            return t.layout() == ttnn::TILE_LAYOUT &&
+                   (t.logical_shape()[dim] != t.padded_shape()[dim] || t.logical_shape().rank() == 1);
+        });
+        if (needs_row_major) {
+            const bool any_sharded = std::any_of(
+                input_tensors.begin(), input_tensors.end(), [](const ttnn::Tensor& t) { return t.is_sharded(); });
+            TT_FATAL(
+                !any_sharded && !mem_config.is_sharded(),
+                "ttnn.concat of MX tensors ({}) along a tile-padded dim supports interleaved inputs and output only; "
+                "convert with ttnn.to_memory_config first.",
+                mx_dtype);
+            std::vector<ttnn::Tensor> as_bf16;
+            as_bf16.reserve(input_tensors.size());
+            for (const auto& t : input_tensors) {
+                as_bf16.push_back(ttnn::typecast(t, DataType::BFLOAT16, std::nullopt, std::nullopt, sub_core_grids));
+            }
+            const ttnn::Tensor concatenated = concat_native(as_bf16, dim, mem_config, groups, sub_core_grids);
+            return ttnn::typecast(concatenated, mx_dtype, mem_config, std::nullopt, sub_core_grids);
+        }
+    }
 
     // For interleaved outputs, if sub_core_grids is provided, use direct path. Alignment and
     // layout-normalization checks live in `concat_impl` so all callers enforce the same rule.

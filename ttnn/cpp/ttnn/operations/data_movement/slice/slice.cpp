@@ -12,8 +12,10 @@
 #include "ttnn/operations/data_movement/transpose/device/transpose_utils.hpp"
 #include "ttnn/operations/creation/creation.hpp"
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/memory/tensor/tensor_types.hpp>
 #include <tt-metalium/experimental/range_lockstep_allocation/memory_config.hpp>
 
 namespace ttnn {
@@ -246,6 +248,38 @@ ttnn::Tensor slice(
     // Use the RM path when input isn't TILE, or TILE input has strided/1D/non-tile-aligned begins
     // (ends are padded downstream, so only begin alignment matters).
     bool rm_only = (input_tensor.layout() != Layout::TILE) || (!no_step || one_dimensional || !handled_tile_alignment);
+
+    // An MX tile (Quasar) carries per-block shared exponents, so only the tile path, which copies whole tiles, can
+    // move it. The row-major path would untilize it to bfloat16 and hand back a bfloat16 tensor, and the tile path's
+    // padding fill does not take MX. Both run in bfloat16 (staged in DRAM: the copy is about 2x the MX size) and the
+    // result is packed back to the input's MX format. The detour is interleaved, so a sharded input or output would
+    // silently change placement: reject it.
+    if (tt::tt_metal::is_mx(input_tensor.dtype()) && input_tensor.storage_type() == StorageType::DEVICE) {
+        bool mx_any_empty = false;
+        for (size_t i = 0; i < input_rank; ++i) {
+            mx_any_empty = mx_any_empty || output_dim_i(i, modified_ends) == 0;
+        }
+        bool mx_needs_fill = false;
+        if (pad_value.has_value() && !rm_only) {
+            for (size_t i = input_rank - 2; i < input_rank; ++i) {
+                const uint32_t tile_dim = tile_shape[i - (input_rank - 2)];
+                const uint32_t out_dim = output_dim_i(i, modified_ends);
+                mx_needs_fill = mx_needs_fill || (out_dim != std::max(tt::round_up(out_dim, tile_dim), tile_dim) &&
+                                                  input_shape[i] != out_dim);
+            }
+        }
+        if (!mx_any_empty && (rm_only || mx_needs_fill)) {
+            TT_FATAL(
+                !input_tensor.is_sharded() && !memory_config.is_sharded(),
+                "slice of an MX tensor ({}) with a step, a rank of 1, a start that is not tile aligned or a pad value "
+                "supports interleaved input and output only; convert with ttnn.to_memory_config first.",
+                input_tensor.dtype());
+            const auto dram = ttnn::DRAM_MEMORY_CONFIG;
+            auto as_bf16 = ttnn::typecast(input_tensor, DataType::BFLOAT16, dram, std::nullopt, sub_core_grids);
+            auto sliced = ttnn::slice<T>(as_bf16, begins, ends, step, dram, std::nullopt, pad_value, sub_core_grids);
+            return ttnn::typecast(sliced, input_tensor.dtype(), memory_config, optional_output_tensor, sub_core_grids);
+        }
+    }
 
     // Implicit inheritance from a sharded input: rescale the shard spec to the sliced shape so the
     // output doesn't reuse the input's (oversized) spec. Covers HEIGHT/WIDTH/BLOCK. (Issue #38016)
@@ -567,6 +601,13 @@ ttnn::Tensor slice(
                                                             : memory_config_arg.value_or(input_tensor.memory_config());
 
     if (use_device_only_path) {
+        // The start and end are only known on the device, so nothing here can show the cut keeps whole tiles, and an
+        // MX tile (per-block shared exponents) cannot be cut inside a tile without a decode.
+        TT_FATAL(
+            !tt::tt_metal::is_mx(input_tensor.dtype()),
+            "slice with start / end tensors does not support an MX input ({}): the cut is not known to be tile "
+            "aligned; pass the start and end as lists or typecast to bfloat16 first.",
+            input_tensor.dtype());
         // Validate required parameters for device-only path
         TT_FATAL(
             slice_dim.has_value() && num_devices.has_value(),

@@ -57,11 +57,22 @@ void NlpCreateHeadsDeviceOperation::validate_on_program_cache_miss(
         "Operands to TM need to be on device! {}",
         input_tensor.storage_type());
     TT_FATAL(input_tensor.is_allocated(), "Operands to TM need to be allocated in buffers on device!");
+    // MX (Quasar) tiles carry one shared scale per 32-element block, so they can only be moved whole. This op's
+    // readers / writers copy whole tiles sized with the format's real tile size, which is MX-safe.
     TT_FATAL(
         input_tensor.dtype() == tt::tt_metal::DataType::FLOAT32 ||
             input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT16 ||
-            input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B,
-        "Unsupported data format");
+            input_tensor.dtype() == tt::tt_metal::DataType::BFLOAT8_B || tt::tt_metal::is_mx(input_tensor.dtype()),
+        "nlp_create_qkv_heads: unsupported data format {}; expected FLOAT32, BFLOAT16, BFLOAT8_B or an MX format",
+        input_tensor.dtype());
+    // Transposing K runs transpose_wh in a compute kernel, and the unpacker transpose of an MX tile is not validated
+    // (ttnn.transpose takes its bfloat16 route for it), so that combination is rejected instead of risked.
+    TT_FATAL(
+        !(tt::tt_metal::is_mx(input_tensor.dtype()) && operation_attributes.transpose_k_heads),
+        "nlp_create_qkv_heads: transpose_k_heads=True is not supported for an MX input "
+        "({}): MX tiles can only be moved whole and the in-kernel K transpose reorders elements inside a tile. Pass "
+        "transpose_k_heads=False and transpose K with ttnn.transpose.",
+        input_tensor.dtype());
     TT_FATAL(
         input_tensor.layout() == Layout::TILE, "Input tensor layout must be TILE but got {}", input_tensor.layout());
 

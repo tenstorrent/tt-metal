@@ -74,6 +74,8 @@ void bind_reduction_topk_operation(nb::module_& mod) {
                       - layout
                     * - BFLOAT8, BFLOAT16, FLOAT32
                       - TILE
+                    * - MX formats (Quasar, any of ``ttnn.MX_DTYPES``): sorted in BFLOAT16, values packed back to MX; no preallocated outputs
+                      - TILE
 
                 .. list-table:: index_tensor
                     :header-rows: 1

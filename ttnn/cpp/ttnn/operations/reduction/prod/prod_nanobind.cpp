@@ -59,6 +59,8 @@ void bind_reduction_prod_operation(nb::module_& mod) {
                       - TILE, ROW_MAJOR
                     * - BFLOAT8_B, BFLOAT4_B
                       - TILE
+                    * - MX formats (Quasar, any of ``ttnn.MX_DTYPES``): multiplied in BFLOAT16, result packed back to the input's MX format
+                      - TILE
 
                 The :attr:`output_tensor` will be in the following data type and layout:
 

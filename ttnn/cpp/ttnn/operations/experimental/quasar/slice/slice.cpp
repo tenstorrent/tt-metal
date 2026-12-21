@@ -6,6 +6,7 @@
 #include "ttnn/operations/experimental/quasar/slice/device/slice_device_operation.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
 #include "ttnn/operations/data_movement/common/synthesize_output_shard_spec.hpp"
+#include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operations/data_movement/copy/copy.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/data_movement/fill_pad/fill_pad.hpp"
@@ -403,12 +404,25 @@ ttnn::Tensor slice(
 
     // MX tiles (shared scale per 32-element block, face order) can only be copied whole: the RM staging
     // path would untilize them (no MX row-major layout) and a strided / sub-tile-offset slice moves pieces
-    // of a tile. Only tile-aligned begins with unit steps (whole-tile copies) are MX-correct.
-    TT_FATAL(
-        !(rm_only && tt::tt_metal::is_mx(input_tensor.dtype())),
-        "Quasar slice on MX tensors ({}) supports only TILE layout with tile-aligned begins, unit steps and rank "
-        ">= 2: strided, 1D and sub-tile slices need a row-major staging that MX tiles do not have.",
-        input_tensor.dtype());
+    // of a tile. Only tile-aligned begins with unit steps (whole-tile copies) are MX-correct natively. Every
+    // other MX slice runs in bfloat16 and is packed back to MX. The bfloat16 copy is 2x the MX size, so it and
+    // the sliced result are staged in DRAM; only the final pack lands in the requested config. The detour is
+    // interleaved and allocates its result, so a sharded input or output would silently change placement and
+    // a preallocated output cannot be written in place: reject both.
+    if (rm_only && tt::tt_metal::is_mx(input_tensor.dtype())) {
+        TT_FATAL(
+            !input_tensor.is_sharded() && !memory_config.is_sharded() && !optional_output_tensor.has_value(),
+            "Quasar slice on MX tensors ({}) with a stride, a 1D input or begins that are not tile-aligned runs in "
+            "bfloat16 and packs the result back to MX: it supports interleaved input and output only and no "
+            "preallocated output tensor. Whole-tile slices (tile-aligned begins, unit steps, rank >= 2) have no "
+            "such limits.",
+            input_tensor.dtype());
+        const Tensor as_bf16 =
+            ttnn::typecast(input_tensor, DataType::BFLOAT16, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, sub_core_grids);
+        const Tensor sliced =
+            slice<T>(as_bf16, begins, ends, step, ttnn::DRAM_MEMORY_CONFIG, std::nullopt, pad_value, sub_core_grids);
+        return ttnn::typecast(sliced, input_tensor.dtype(), memory_config, std::nullopt, sub_core_grids);
+    }
 
     // Implicit inheritance from a sharded input: rescale the shard spec to the sliced shape so the
     // output doesn't reuse the input's (oversized) spec. Covers HEIGHT/WIDTH/BLOCK. (Issue #38016)

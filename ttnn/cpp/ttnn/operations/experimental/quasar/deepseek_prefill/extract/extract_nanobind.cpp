@@ -30,7 +30,7 @@ void bind_extract(nb::module_& mod) {
             ceil_tile(counts[global_expert_id]) are left uninitialized.
 
             Args:
-                global_tensor (ttnn.Tensor): 2D BFLOAT8_B TILE-layout DRAM interleaved tensor.
+                global_tensor (ttnn.Tensor): 2D BFLOAT8_B, BFLOAT16 or MX (``ttnn.MX_DTYPES``) TILE-layout DRAM interleaved tensor.
                 start (ttnn.Tensor): 1D tensor (or 2D with first dim == 1) of UINT32,
                     DRAM interleaved, giving the per-expert starting row/token offsets.
                 counts (ttnn.Tensor): 1D tensor (or 2D with first dim == 1) of UINT32,
