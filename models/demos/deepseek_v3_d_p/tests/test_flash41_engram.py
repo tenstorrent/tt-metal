@@ -33,6 +33,20 @@ def _hasher() -> EngramHasher:
     )
 
 
+def _reference_rows(hasher: EngramHasher, tokens: torch.Tensor, layer: int) -> torch.Tensor:
+    """Compute all n-grams from the full prompt, independently of device chunk boundaries."""
+    i = hasher.layer_ids.index(layer)
+    ids = torch.nn.functional.pad(hasher.token_map[tokens], (hasher.tail_len, 0), value=hasher.pad_id)
+    windows = ids.unfold(0, hasher.max_ngram_size, 1).flip(1)
+    products = windows * hasher.multipliers[i]
+    rolling = products[:, 0]
+    rows = []
+    for j in range(1, hasher.max_ngram_size):
+        rolling = rolling ^ products[:, j]
+        rows.append(rolling[:, None] % hasher.primes[i, j - 1])
+    return torch.cat(rows, dim=1) + hasher.offsets[i]
+
+
 def _tables(mesh, hasher):
     tables, reference = {}, {}
     for index, layer in enumerate(LAYERS):
@@ -95,7 +109,7 @@ def test_engram_galaxy(mesh_device):
         slot, start = chunk.slot_id, chunk.actual_start
         streams[slot] = torch.cat((streams[slot][:start], values)) if start else values
         for layer in LAYERS:
-            indices, _ = hasher.hashes(streams[slot], layer, hasher.new_tail())
+            indices = _reference_rows(hasher, streams[slot], layer)
             actual = torch.stack(_shards(lookup.out[layer])).reshape(CHUNK, 24, 256)
             torch.testing.assert_close(actual[: len(values)], reference[layer][indices[start:]], rtol=0, atol=0)
             assert not torch.count_nonzero(actual[len(values) :])

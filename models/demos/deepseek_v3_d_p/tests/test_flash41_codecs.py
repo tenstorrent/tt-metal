@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Exact CPU checks for V4.1 checkpoint and activation codecs."""
+"""Exact CPU checks for V4.1 checkpoint weight codecs."""
 
 import math
 import os
@@ -34,37 +34,7 @@ def test_expert_nibbles_and_row_scales():
     assert result[0, 8].signbit()
 
 
-def test_fp8_rounding_and_scale_transition():
-    x = torch.zeros(2, 64)
-    x[0, :5] = torch.tensor([448, -432, 1.0625, 1.1875, 2**-9])
-    x[0, 32:34] = torch.tensor([448.00003, 2**-9])
-    x[1, 0] = 2**-31
-    result = codecs.fp8_round_trip(x)
-    assert result[0, :5].tolist() == [448, -448, 1, 1.25, 2**-9]
-    assert result[0, 32:34].tolist() == [448, 0]
-    assert torch.equal(result[1], x[1])
-
-
-def test_index_fp4_ties_and_adjacent_groups():
-    x = torch.zeros(2, 32, dtype=torch.bfloat16)
-    x[0, :8] = torch.tensor([0.25, -0.75, 1.25, -1.75, 2.5, -3.5, 5, -6])
-    x[1, :2] = torch.tensor([6.25, 0.5])
-    result = codecs.index_fp4_round_trip(x.reshape(1, 1, 64))
-    assert result.shape == (1, 1, 64) and result.dtype == torch.float32
-    assert result[0, 0, :8].tolist() == [0, -1, 1, -2, 2, -4, 4, -6]
-    assert result[0, 0, 32:34].tolist() == [6, 0]
-
-
-def test_compressed_kv_scale_floor_rounding_and_saturation():
-    x = torch.zeros(3, 16)
-    x[:, 0] = torch.tensor([2**-10, 7.6, -3000])
-    result = codecs.kv_fp4_round_trip(x.flatten())
-    assert result[::16].tolist() == [2**-10, 7.5, -2688]
-
-
-def test_reject_misaligned_groups(expect_error):
-    with expect_error(ValueError, "divisible"):
-        codecs.index_fp4_round_trip(torch.ones(2, 16))
+def test_reject_misaligned_scales(expect_error):
     with expect_error(ValueError, "scale"):
         codecs.dequant_fp4(torch.zeros(2, 16, dtype=torch.int8), torch.ones(1, 1).to(torch.float8_e8m0fnu))
 

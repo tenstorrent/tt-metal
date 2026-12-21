@@ -13,7 +13,8 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram_block import TtEngram, load_engram_weights
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram_block import TtEngram
 
 
 def _check(device, block, rows, x, pre, kv, expected):
@@ -76,7 +77,11 @@ def test_engram_checkpoint(device):
         pytest.skip("Set DSV41_GOLDEN_CHUNK to a native chunk directory and DSV41_HF to the checkpoint")
     hf = Path(os.environ["DSV41_HF"])
     cfg = json.loads((hf / "config.json").read_text())["text_config"]
-    block = TtEngram(device, **load_engram_weights(hf, 1), norm_eps=cfg["rms_norm_eps"])
+    keys = [f"layers.1.engram.{name}" for name in ("wkv.weight", "q_weight", "k_weight")]
+    weights = PrefillCheckpoint(hf).load(*keys)
+    block = TtEngram(
+        device, wkv=weights[keys[0]], q_weight=weights[keys[1]], k_weight=weights[keys[2]], norm_eps=cfg["rms_norm_eps"]
+    )
     with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_01.safetensors", framework="pt") as taps:
         rows, x, kv, expected = (taps.get_slice(key)[32:192] for key in ("engram_rows", "in", "engram_kv", "x"))
         x, pre = x.split((block.n * block.dim, block.n), -1)

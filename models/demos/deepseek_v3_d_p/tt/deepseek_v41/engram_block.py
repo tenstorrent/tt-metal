@@ -4,27 +4,10 @@
 
 """DeepSeek V4.1 Engram after row lookup, with full local residual streams."""
 
-from pathlib import Path
-
 import torch
 
 import ttnn
 from models.common.lightweightmodule import LightweightModule
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.weights import load_checkpoint_tensors
-
-
-def load_engram_weights(checkpoint_dir: Path, layer: int) -> dict[str, torch.Tensor]:
-    """Decode the native 32x32 FP8 blocks before device placement."""
-    prefix = f"layers.{layer}.engram."
-    names = ("wkv.weight", "wkv.scale", "q_weight", "k_weight")
-    tensors = load_checkpoint_tensors(checkpoint_dir, [prefix + name for name in names])
-    w, scale, q, k = (tensors[prefix + name] for name in names)
-    out, width = w.shape
-    if out % 32 or width % 32 or scale.shape != (out // 32, width // 32):
-        raise ValueError("Expected one Engram scale per 32x32 block")
-    blocks = w.to(torch.bfloat16).view(out // 32, 32, width // 32, 32)
-    blocks.mul_(scale.to(torch.bfloat16)[:, None, :, None])
-    return dict(wkv=blocks.view(out, width), q_weight=q, k_weight=k)
 
 
 class TtEngram(LightweightModule):

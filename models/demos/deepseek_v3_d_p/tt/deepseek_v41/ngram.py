@@ -1,19 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Engram n-gram hashing on the host (port of the checkpoint's ``inference/engram.py``), chunk by chunk.
-
-Token ids -> compressed ids (tokens that normalize alike, e.g. " The" / "the", share one), then each position is
-hashed with the max_ngram_size - 1 tokens before it: for n = 2 .. max_ngram_size, the XOR of
-compressed_id(t - j) * multiplier[layer][j] over j < n, modulo a prime per (n, head), plus that (n, head)'s offset into
-the layer's table. Look-back stops at the start of the sequence (and at a DEAD token, never produced for text):
-positions past it read the pad token's compressed id. The result per layer is [S, (max_ngram_size - 1) * n_heads]
-table rows; the table lookup itself is ``weights.EngramTable.rows``.
-
-Chunked: the hash of a position needs the compressed ids of the max_ngram_size - 1 positions before it, so the
-state carries them (``tail``: the last max_ngram_size - 1 compressed ids, DEAD (-1) where the position does not
-exist). Chunked hashing equals one-shot hashing exactly (integer arithmetic).
-"""
+"""Prepare the token map and per-layer hash parameters for the device Engram lookup."""
 
 from __future__ import annotations
 
@@ -21,8 +9,6 @@ from dataclasses import dataclass
 
 import numpy as np
 import torch
-
-DEAD = -1
 
 
 def find_next_prime(start: int, seen: set[int]) -> int:
@@ -98,7 +84,7 @@ def bucket_primes(n_layers: int, max_ngram_size: int, n_heads: int, vocab_size: 
 
 @dataclass
 class EngramHasher:
-    """Hash ids for the engram layers. ``layer_ids`` in config order (the table index of a layer is its position)."""
+    """Device hash parameters for the Engram layers. ``layer_ids`` in config order (the table index of a layer is its position)."""
 
     layer_ids: tuple[int, ...]
     max_ngram_size: int
@@ -132,25 +118,3 @@ class EngramHasher:
     @property
     def tail_len(self) -> int:
         return self.max_ngram_size - 1
-
-    def new_tail(self) -> torch.Tensor:
-        return torch.full((self.tail_len,), DEAD, dtype=torch.int64)
-
-    def hashes(self, tokens: torch.Tensor, layer: int, tail: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """tokens [S] (positions start..start+S-1), tail [max_ngram_size - 1] (compressed ids before start, DEAD where
-        none) -> (table rows [S, (max_ngram_size - 1) * n_heads] int64, the new tail)."""
-        li = self.layer_ids.index(layer)
-        comp = torch.cat([tail, self.token_map[tokens.long()]])  # [tail_len + S]
-        s = tokens.shape[0]
-        blocked = torch.zeros(s, dtype=torch.bool)
-        toks = []
-        for shift in range(self.max_ngram_size):
-            src = comp[self.tail_len - shift : self.tail_len - shift + s]
-            blocked = blocked | (src == DEAD)
-            toks.append(torch.where(blocked, self.pad_id, src))
-        prods = torch.stack(toks, dim=-1) * self.multipliers[li]  # [S, max_ngram_size]
-        rolling, out = prods[:, 0], []
-        for i in range(1, self.max_ngram_size):
-            rolling = torch.bitwise_xor(rolling, prods[:, i])
-            out.append(rolling.unsqueeze(-1) % self.primes[li, i - 1])
-        return torch.cat(out, dim=-1) + self.offsets[li], comp[-self.tail_len :].clone()
