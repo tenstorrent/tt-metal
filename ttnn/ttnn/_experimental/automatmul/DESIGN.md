@@ -14845,6 +14845,14 @@ Branch `tcheda/automatmul-nat26` (head 15cbc2c2059, merged 70add251c28). Tools: 
   cycles = 27 extra passes). Not landed: 16-bit 1x1 vs 1x4 picks are near ties the form still loses (bs_rm +3-4 %, trb
   prep +1.3 %, dt_up_bf8 prep +1.2 %) and the 1x1's re-unpack power lowers the clock above the floor (tra_m128 -1 %,
   g_tra -6 %): section 4 NAT26-2.
+- **Galaxy 299391 (9f48277f9b5, a09u14; ABBA, us new / head (AMM_DEBUG=RM_LINK=0,2D_SPLIT_ASC=1,HIFI1X1=0,BIAS_SER=0, the
+  head exactly); rm tests 131 passed).** Link price + split order alone (HIFI1X1=0, BIAS_SER=0): l8_down 0.778, w32 0.896 /
+  0.896, q27_qkvg 0.948 / 0.951, l70_ff1 0.976 / 0.977, l70_wo 0.972 / 0.978, sub86o 0.992 / 0.996, q27_down 1.001 / 0.990,
+  q27_gateup 1.000 / 1.000, notra 0.999 / 1.006, wl1 1.018, m2048 1.027 (dt_dn_bf8 runs the tiled route on the device: 1.000;
+  dt_dn_bf4 fails in the cell). Split order on tiled ties: q27_down 0.9997 / 0.9998, q27_gateup 0.9999 / 0.9996, l70_ff2
+  prep 0.9994. With the HiFi 1x1 form and the serial bias (the WIP): wl1 1.000, notra 1.000 / 1.000, m2048 0.978, n_trb 0.980,
+  but g_tra 1.047 (equal cycles 99.5 k; 0.814 vs 0.854 GHz: the 1x1's re-unpack activity, busy +12 %, 7.2 busy core-cycles
+  an extra re-unpack) and the fp32-activation row-major move (pc 3,7 1x1 -> pc 3,8 1x4 on 88 cores) 1.018. Not landed.
 
 ### 2.98 sparse_matmul: the in0 multicast is not what separates int-j's wins from its losses; SPM10-1 held (SPM11, 2026-12-20)
 
