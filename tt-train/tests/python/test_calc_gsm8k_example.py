@@ -80,9 +80,13 @@ def tokenizer():
     return AutoTokenizer.from_pretrained("Qwen/Qwen3-1.7B-Base")
 
 
-def _call(expression):
+def _tool_call(expression):
     body = json.dumps({"name": "calculator", "arguments": {"expression": expression}})
-    return f"<think>\nstep\n</think>\n\n<tool_call>\n{body}\n</tool_call><|im_end|>"
+    return f"<tool_call>\n{body}\n</tool_call>"
+
+
+def _call(expression, think="step"):
+    return f"<think>\n{think}\n</think>\n\n{_tool_call(expression)}<|im_end|>"
 
 
 def _decoded_rollout(tokenizer, turns, results):
@@ -96,27 +100,44 @@ FINAL = "<think>\nSo she has 72 apples.\n</think>\n\n<answer>72</answer><|im_end
 
 
 @pytest.mark.parametrize(
-    "turns, results, gold, correct, tool_use",
+    "turns, results, gold, correct, tool_use, no_answer, repeated",
     [
-        pytest.param([_call("7*8"), _call("56+16"), FINAL], ["56", "72"], 72.0, 1.0, 0.1, id="two calls, right"),
-        pytest.param([_call("7*8"), _call("56+16"), FINAL], ["56", "72"], 71.0, 0.0, 0.1, id="two calls, wrong"),
-        pytest.param([_call("7*"), FINAL], ["Error: could not evaluate"], 72.0, 1.0, 0.0, id="failed call"),
+        pytest.param(
+            [_call("7*8"), _call("56+16"), FINAL], ["56", "72"], 72.0, 1.0, 0.1, 0.0, 0.0, id="two calls, right"
+        ),
+        pytest.param(
+            [_call("7*8"), _call("56+16"), FINAL], ["56", "72"], 71.0, 0.0, 0.1, 0.0, 0.0, id="two calls, wrong"
+        ),
+        pytest.param([_call("7*"), FINAL], ["Error: could not evaluate"], 72.0, 1.0, 0.0, 0.0, 0.0, id="failed call"),
         pytest.param(
             [_call("7*8"), "<think>\n56 + 16 = 72\n</think>\n\n<answer>72</answer><|im_end|>"],
             ["56"],
             72.0,
             1.0,
             0.0,
+            0.0,
+            0.0,
             id="inline step",
         ),
-        pytest.param([FINAL], [], 72.0, 1.0, 0.0, id="no call"),
+        pytest.param([FINAL], [], 72.0, 1.0, 0.0, 0.0, 0.0, id="no call"),
+        pytest.param(
+            [_call("7*8"), _call("7 * 8"), FINAL], ["56", "56"], 72.0, 1.0, 0.1, 0.0, -0.05, id="repeated call"
+        ),
+        pytest.param(
+            [_call("7*8"), _call("7*8")], ["56"], 72.0, 0.0, 0.1, -0.3, 0.0, id="no answer, unanswered repeat"
+        ),
+        pytest.param(
+            [_call("7*8", think=_tool_call("7*8")), FINAL], ["56"], 72.0, 1.0, 0.1, 0.0, 0.0, id="call in think"
+        ),
     ],
 )
-def test_rewards(tokenizer, turns, results, gold, correct, tool_use):
+def test_rewards(tokenizer, turns, results, gold, correct, tool_use, no_answer, repeated):
     text = _decoded_rollout(tokenizer, turns, results)
     assert "<tool_call>" in text or not results
     assert calc.correctness_reward([text], answer=[gold]) == [correct]
     assert calc.tool_use_reward([text]) == [tool_use]
+    assert calc.no_answer_penalty([text]) == [no_answer]
+    assert calc.repeated_call_penalty([text]) == [repeated]
 
 
 def test_tool_call_stats(tokenizer):
