@@ -14,7 +14,15 @@ NUM_NOCS, NUM_IDS = 2, 16
 
 
 def run_one_kernel(
-    device, kernel, cores, cb_cores, runtime_args, compile_time_args, output, noc=0, noc_mode=ttnn.NOC_MODE.DM_DEDICATED_NOC
+    device,
+    kernel,
+    cores,
+    cb_cores,
+    runtime_args,
+    compile_time_args,
+    output,
+    noc=0,
+    noc_mode=ttnn.NOC_MODE.DM_DEDICATED_NOC,
 ):
     """Runs one data movement kernel as its own program: on BRISC with NOC 0, or on NCRISC with NOC 1."""
     dummy = ttnn.from_torch(torch.zeros(32, 32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
