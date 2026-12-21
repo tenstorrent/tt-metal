@@ -135,9 +135,10 @@ def test_dram_group_norm_vae_two_pass_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # Centre of 5 wh_n300 CI samples with the planned group_norm (467577..534832 ns). The VAE two-pass case
-    # varies by up to ~14% from one CI VM to the next, so it gets a much wider margin than the other ops.
-    expected_duration_ns = 500000
+    # Centre of 10 wh_n300 CI samples with the planned group_norm, 2026-12-09 and 2026-12-21 (467577..551482 ns).
+    # The VAE two-pass case varies by up to ~16% from one CI VM to the next, so it gets a much wider margin than
+    # the other ops.
+    expected_duration_ns = 509530
     margin = 0.10
 
     # Log the performance result
@@ -175,8 +176,8 @@ def test_block_sharded_group_norm_sdxl_performance():
     # Extract the device kernel duration result
     device_kernel_duration = results["DEVICE KERNEL"]["AVG"]
 
-    # Median of 3 wh_n300 CI runs 2026-12-09 with the planned group_norm (34646..34663 ns).
-    expected_duration_ns = 34659
+    # Median of 5 wh_n300 CI runs 2026-12-21 with the planned group_norm (33578..33704 ns).
+    expected_duration_ns = 33692
 
     # Log the performance result
     print(
