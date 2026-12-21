@@ -266,16 +266,30 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
 }
 
 /**
- * @brief Row Max replay window layout. Every window of @ref _llk_math_reduce_row_max_mop_config_ holds NUM_FACES GMPOOLs, one ZEROSRC, the
- * MOVD2B pair and the ELWADDDI copy-back, so the copy-back starts at REDUCE_ROW_MAX_COPY_BACK_SLOT in each. The one-bank window issues the
- * four GMPOOLs (f0, f2, f1, f3) before the ZEROSRC; the full-tile window with one bank per face issues the GMPOOL of face 3 after the pair;
- * the generic window issues all of them before the ZEROSRC.
- * REDUCE_ROW_MAX_MOVE_PAIR_LEN and REDUCE_ROW_GROUPS are the numbers of instructions emitted by @ref _reduce_row_max_move_pair_ and
- * @ref _reduce_row_max_copy_back_.
+ * @brief Row Max replay window layout of @ref _llk_math_reduce_row_max_mop_config_. REDUCE_ROW_MAX_MOVE_PAIR_LEN and REDUCE_ROW_GROUPS are
+ * the numbers of instructions emitted by @ref _reduce_row_max_move_pair_ and @ref _reduce_row_max_copy_back_.
+ * - One-bank full tile (f0, f2, f1, f3) and (32, 16) tile on the 8-row FPU: the GMPOOLs, then REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN slots
+ *   (@ref _reduce_row_max_transpose_face_rows_): ZEROSRC, both MOVD2B pairs and both copy-backs, face-row 0 staged at SrcB rows 32-47 and
+ *   face-row 1 at rows 48-63. The MOP replays the whole window once per tile.
+ * - Full tile with one bank per face and the generic window: NUM_FACES GMPOOLs, one ZEROSRC, one MOVD2B pair and one copy-back
+ *   (REDUCE_ROW_MAX_WINDOW_LEN slots, the copy-back at REDUCE_ROW_MAX_COPY_BACK_SLOT); the full-tile window issues the GMPOOL of face 3
+ *   after the pair. The MOP replays the pair and the copy-back once per face-row, each time through SrcB rows 32-47.
  */
 constexpr std::uint32_t REDUCE_ROW_MAX_MOVE_PAIR_LEN  = 2;
 constexpr std::uint32_t REDUCE_ROW_MAX_COPY_BACK_SLOT = NUM_FACES /*GMPOOLs*/ + 1 /*ZEROSRC*/ + REDUCE_ROW_MAX_MOVE_PAIR_LEN;
 constexpr std::uint32_t REDUCE_ROW_MAX_WINDOW_LEN     = REDUCE_ROW_MAX_COPY_BACK_SLOT + REDUCE_ROW_GROUPS;
+constexpr std::uint32_t REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN =
+    1 /*ZEROSRC*/ + MAX_NUM_FACES_R_DIM /*face-rows*/ * (REDUCE_ROW_MAX_MOVE_PAIR_LEN + REDUCE_ROW_GROUPS);
+// SrcB rows the MOVD2B pairs and the copy-backs address, one face-aligned box per face.
+constexpr std::uint32_t REDUCE_ROW_MAX_SRCB_ROWS = NUM_FACES * FACE_R_DIM;
+
+/**
+ * @brief True if [srcb_row, srcb_row + FACE_R_DIM) is a face-aligned box inside the REDUCE_ROW_MAX_SRCB_ROWS SrcB rows.
+ */
+constexpr bool _reduce_row_max_srcb_box_(const std::uint32_t srcb_row)
+{
+    return srcb_row % FACE_R_DIM == 0 && srcb_row + FACE_R_DIM <= REDUCE_ROW_MAX_SRCB_ROWS;
+}
 
 /**
  * @brief Clears SrcA of the bank the pooling just read (ZEROSRC), part of the Row Max replay window.
@@ -294,7 +308,8 @@ __attribute__((always_inline)) inline void _reduce_row_max_zero_srca_()
 template <std::uint32_t SRCB_ROW = p_movd2b::SRC_ROW32_OFFSET, std::uint32_t DST = 0>
 __attribute__((always_inline)) inline void _reduce_row_max_move_pair_()
 {
-    // Src B can only transpose rows [16-31], and output them at [32-47]
+    static_assert(_reduce_row_max_srcb_box_(SRCB_ROW), "MOVD2B needs a face-aligned SrcB box");
+    // The transpose writes the Dest row as a column of the face-aligned SrcB box [SRCB_ROW, SRCB_ROW + 16)
     TTI_MOVD2B(0 /*dest_32b_lo*/, SRCB_ROW, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, DST);
 
     // Required for accumulating on multiple tiles at a time, accumulation can only work
@@ -310,7 +325,8 @@ __attribute__((always_inline)) inline void _reduce_row_max_move_pair_()
 template <std::uint32_t SRCB_ROW = p_movd2b::SRC_ROW32_OFFSET>
 __attribute__((always_inline)) inline void _reduce_row_max_copy_back_()
 {
-    // Copy transposed rows in SrcB from [SRCB_ROW, SRCB_ROW + 16) to dest rows [0 - 16].
+    static_assert(_reduce_row_max_srcb_box_(SRCB_ROW), "ELWADDDI needs a face-aligned SrcB box");
+    // Copy the transposed rows in SrcB [SRCB_ROW, SRCB_ROW + 16) to the 16 Dest rows from the Dest counter.
 #pragma GCC unroll 4
     for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
     {
@@ -319,11 +335,9 @@ __attribute__((always_inline)) inline void _reduce_row_max_copy_back_()
     TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, SRCB_ROW >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
 }
 
-// Number of instructions emitted by @ref _reduce_row_max_transpose_face_rows_.
-constexpr std::uint32_t REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN = 1 /*ZEROSRC*/ + 2 * (REDUCE_ROW_MAX_MOVE_PAIR_LEN + REDUCE_ROW_GROUPS);
-
 /**
- * @brief Issues the ZEROSRC, transpose and copy-back of both face-rows of a two-face-row tile, after its pools.
+ * @brief Issues the ZEROSRC, transpose and copy-back of both face-rows of a two-face-row tile, after its pools, REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN
+ * instructions.
  *
  * The four MOVD2Bs follow the last pool together and the copy-back follows them, so each waits once per tile, not once per face-row.
  * Face-row 1 is staged at SrcB rows 48-63, beside face-row 0 at rows 32-47.
@@ -384,11 +398,12 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
-    if (FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 1 && tensor_shape.face_r_dim == FACE_R_DIM)
+    if (FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == 1 &&
+        tensor_shape.face_r_dim == FACE_R_DIM)
     {
         // (32, 16) tile on the 8-row FPU, one SrcA bank per face: f0 pools into Dest row 0 and releases its bank, f1 into row 16 and
         // keeps its bank (zeroed) for the copy-back; both face-rows then move and copy back as on the full tile.
-        constexpr std::uint32_t window_len = 2 /*GMPOOLs*/ + REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN;
+        constexpr std::uint32_t window_len = MAX_NUM_FACES_R_DIM /*GMPOOLs*/ + REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN;
         load_replay_buf<0, window_len>(
             []
             {
