@@ -132,6 +132,17 @@ def logical_not(input_tensor):
     return _to_wide(input_tensor) == 0
 
 
+def bitwise_not(input_tensor):
+    """Compute bitwise-not for an unsigned tensor.
+    Masks the widened complement to the storage width before restoring the dtype.
+    """
+
+    import torch
+
+    dtype = input_tensor.dtype
+    return restore_unsigned(torch.bitwise_not(_to_wide(input_tensor)), dtype)
+
+
 def clamp(input_tensor, min_value=None, max_value=None):
     """Clamp an unsigned tensor using width-normalized scalar bounds.
     Restores the clamped result to the input dtype with wraparound masking.

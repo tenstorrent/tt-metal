@@ -808,6 +808,9 @@ ttnn.attach_golden_function(ttnn.bitwise_xor, golden_function=_golden_function_b
 def _golden_function_bitwise_not(input_tensor_a, *args, **kwargs):
     import torch
 
+    if integer_golden.is_unsigned_dtype(input_tensor_a.dtype):
+        # Torch lacks unsigned bitwise-not kernels; invert widened values and restore the dtype width.
+        return integer_golden.bitwise_not(input_tensor_a)
     return torch.bitwise_not(input_tensor_a)
 
 
