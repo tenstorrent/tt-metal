@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run one SC1 item from the root of the integration checkout. Never reuse results.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^(regression|timing|probes|workload|packed)$ || ! $2 =~ ^(eager|trace)$ ]]; then
-    echo "Usage: $0 regression|timing|probes|workload|packed eager|trace NEW_RESULT_DIR" >&2
+if [[ $# != 3 || ! $1 =~ ^(regression|timing|probes|direct|workload|packed)$ || ! $2 =~ ^(eager|trace)$ ]]; then
+    echo "Usage: $0 regression|timing|probes|direct|workload|packed eager|trace NEW_RESULT_DIR" >&2
     exit 2
 fi
 if [[ $1 == packed && $2 != trace ]]; then
@@ -27,11 +27,16 @@ if [[ $1 == workload ]]; then
     test -r "$DSV41_GOLDEN_CHUNK/../../s524288_c2048_o0/metadata.json"
 fi
 tests=models/demos/deepseek_v3_d_p/tests
-if [[ $1 == probes ]]; then
+unset FLASH_SC1_DIRECT_DIAGNOSTIC
+if [[ $1 == probes || $1 == direct ]]; then
     export FLASH_SC1_PROBE_IDS="${FLASH_SC1_PROBE_IDS:-/mnt/models/agentic-prefill-goldens/deepseek-ai/DeepSeek-V4.1-Flash/wikitext-2-raw-v1-train.tokens.safetensors}"
     printf '%s  %s\n' 8dc397f07678eaa1e530718d09fcd6653e7fc0c2d0ca227e245870c5dda194e7 "$FLASH_SC1_PROBE_IDS" | sha256sum --check
 fi
 case_name=$1
+if [[ $1 == direct ]]; then
+    export FLASH_SC1_DIRECT_DIAGNOSTIC=1
+    case_name=probes
+fi
 if [[ $1 == workload && ${FLASH_SC1_WORKLOAD:-} == capacity ]]; then
     case_name=capacity
 fi
@@ -64,12 +69,12 @@ PY
 if [[ $1 == workload ]]; then
     test -s "$out/workload.json"
 fi
-if [[ $1 == timing || $1 == probes ]]; then
+if [[ $1 == timing || $case_name == probes ]]; then
     ci=models/demos/common/prefill/runners/ci
     gate=(--require 1 --prompt-chunks 11 --prompt-probes @5k @50k)
-    if [[ $1 == probes ]]; then
+    if [[ $case_name == probes ]]; then
         gate=(--require 1 --prompt-chunks 204 --prompt-probes @5k @50k @100k @255k @510k @1020k)
-        if [[ ${FLASH_SC1_REQUIRE_BASELINE:-0} == 1 ]]; then
+        if [[ $1 == probes && ${FLASH_SC1_REQUIRE_BASELINE:-0} == 1 ]]; then
             gate+=(--table "$ci/perf_baselines.json" --model flash41 --config "sc1_$2" --require-baseline 1)
         fi
     fi
