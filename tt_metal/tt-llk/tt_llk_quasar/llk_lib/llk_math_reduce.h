@@ -282,6 +282,8 @@ constexpr std::uint32_t REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN =
     1 /*ZEROSRC*/ + MAX_NUM_FACES_R_DIM /*face-rows*/ * (REDUCE_ROW_MAX_MOVE_PAIR_LEN + REDUCE_ROW_GROUPS);
 // SrcB rows the MOVD2B pairs and the copy-backs address, one face-aligned box per face.
 constexpr std::uint32_t REDUCE_ROW_MAX_SRCB_ROWS = NUM_FACES * FACE_R_DIM;
+// The 8-row FPU covers a face in two row groups.
+constexpr bool REDUCE_ROW_MAX_EIGHT_ROW_FPU = FACE_R_DIM == 2 * ELTWISE_MATH_ROWS;
 
 /**
  * @brief True if [srcb_row, srcb_row + FACE_R_DIM) is a face-aligned box inside the REDUCE_ROW_MAX_SRCB_ROWS SrcB rows.
@@ -309,6 +311,7 @@ template <std::uint32_t SRCB_ROW = p_movd2b::SRC_ROW32_OFFSET, std::uint32_t DST
 __attribute__((always_inline)) inline void _reduce_row_max_move_pair_()
 {
     static_assert(_reduce_row_max_srcb_box_(SRCB_ROW), "MOVD2B needs a face-aligned SrcB box");
+    static_assert(REDUCE_ROW_MAX_MOVE_PAIR_LEN == 2, "REDUCE_ROW_MAX_MOVE_PAIR_LEN counts the two MOVD2Bs below");
     // The transpose writes the Dest row as a column of the face-aligned SrcB box [SRCB_ROW, SRCB_ROW + 16)
     TTI_MOVD2B(0 /*dest_32b_lo*/, SRCB_ROW, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, DST);
 
@@ -330,9 +333,9 @@ __attribute__((always_inline)) inline void _reduce_row_max_copy_back_()
 #pragma GCC unroll 4
     for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
     {
-        TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, SRCB_ROW >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
+        TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, SRCB_ROW >> 2 /*srcb_addr*/, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
     }
-    TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, SRCB_ROW >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+    TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, SRCB_ROW >> 2 /*srcb_addr*/, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
 }
 
 /**
@@ -347,12 +350,29 @@ __attribute__((always_inline)) inline void _reduce_row_max_copy_back_()
 template <std::uint32_t FACE_ROW1_DST>
 __attribute__((always_inline)) inline void _reduce_row_max_transpose_face_rows_()
 {
+    static_assert(MAX_NUM_FACES_R_DIM == 2, "REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN counts the pair and copy-back of the two face-rows written out below");
     constexpr std::uint32_t srcb_face_row1 = p_movd2b::SRC_ROW32_OFFSET + FACE_R_DIM;
     _reduce_row_max_zero_srca_();
     _reduce_row_max_move_pair_();
     _reduce_row_max_move_pair_<srcb_face_row1, FACE_ROW1_DST>();
     _reduce_row_max_copy_back_();
     _reduce_row_max_copy_back_<srcb_face_row1>();
+}
+
+/**
+ * @brief Programs the MOP that replays the first WINDOW_LEN slots of the replay buffer once per tile and releases SrcA at the tile end.
+ *
+ * @tparam WINDOW_LEN: Number of replay slots of the window
+ */
+template <std::uint32_t WINDOW_LEN>
+__attribute__((always_inline)) inline void _reduce_row_max_program_window_once_()
+{
+    ckernel_template temp(
+        1 /*outer loop*/,
+        1 /*inner loop*/,
+        TT_OP_REPLAY(0 /*start_idx*/, WINDOW_LEN /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+    temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
+    temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
 /**
@@ -382,6 +402,7 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
         // bank is released once, at the tile end, while the other bank takes the next tile.
         constexpr std::uint32_t face_row1_dst = 2 * FACE_R_DIM;
         constexpr std::uint32_t window_len    = NUM_FACES /*GMPOOLs*/ + REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN;
+        static_assert(NUM_FACES == 4, "window_len counts the four GMPOOLs written out below");
         load_replay_buf<0, window_len>(
             []
             {
@@ -392,18 +413,16 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
                 _reduce_row_max_transpose_face_rows_<face_row1_dst>();
             });
 
-        ckernel_template temp(
-            1 /*outer loop*/, 1 /*inner loop*/, TT_OP_REPLAY(0 /*start_idx*/, window_len /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-        temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
-        temp.program_bank0_sw_cntl(instrn_buffer);
+        _reduce_row_max_program_window_once_<window_len>();
         return;
     }
-    if (FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == 1 &&
+    if (REDUCE_ROW_MAX_EIGHT_ROW_FPU && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == 1 &&
         tensor_shape.face_r_dim == FACE_R_DIM)
     {
         // (32, 16) tile on the 8-row FPU, one SrcA bank per face: f0 pools into Dest row 0 and releases its bank, f1 into row 16 and
         // keeps its bank (zeroed) for the copy-back; both face-rows then move and copy back as on the full tile.
         constexpr std::uint32_t window_len = MAX_NUM_FACES_R_DIM /*GMPOOLs*/ + REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN;
+        static_assert(MAX_NUM_FACES_R_DIM == 2, "window_len counts the two GMPOOLs written out below");
         load_replay_buf<0, window_len>(
             []
             {
@@ -412,10 +431,7 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
                 _reduce_row_max_transpose_face_rows_<FACE_R_DIM>();
             });
 
-        ckernel_template temp(
-            1 /*outer loop*/, 1 /*inner loop*/, TT_OP_REPLAY(0 /*start_idx*/, window_len /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-        temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
-        temp.program_bank0_sw_cntl(instrn_buffer);
+        _reduce_row_max_program_window_once_<window_len>();
         return;
     }
     if (tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM)
@@ -426,6 +442,7 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
         // Slots of the window recorded below: the GMPOOLs of faces 0-2, the move pair, the GMPOOL of face 3, ZEROSRC, the copy-back.
         constexpr std::uint32_t move_pair_slot = NUM_FACES - 1;
         constexpr std::uint32_t copy_back_slot = REDUCE_ROW_MAX_COPY_BACK_SLOT;
+        static_assert(NUM_FACES == 4, "move_pair_slot and REDUCE_ROW_MAX_WINDOW_LEN count the four GMPOOLs written out below");
         load_replay_buf<0, REDUCE_ROW_MAX_WINDOW_LEN>(
             []
             {
@@ -453,6 +470,7 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
 
     // Slots of the window recorded below: the NUM_FACES GMPOOLs, ZEROSRC, the move pair, the copy-back.
     constexpr std::uint32_t generic_move_pair_slot = NUM_FACES + 1;
+    static_assert(NUM_FACES == 4, "generic_move_pair_slot and REDUCE_ROW_MAX_WINDOW_LEN count the four GMPOOLs written out below");
     load_replay_buf<0, REDUCE_ROW_MAX_WINDOW_LEN>(
         []
         {
