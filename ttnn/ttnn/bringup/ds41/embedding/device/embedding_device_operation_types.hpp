@@ -71,6 +71,11 @@ struct EmbeddingInputs {
     Tensor input_tensor_arg;
     Tensor weight_arg;
     std::optional<Tensor> optional_output_tensor;
+    // Bring-up option keep (deepseek_v41_flash_d_p MK.1; default none = the source op): a [.., R, 1] bfloat16 TILE
+    // column over the weight rows (R >= the weight's rows); an output row whose weight row w has keep[w] == 0 is
+    // written as zero bytes instead of the row (the 320 B record of a zero row), on the ROW_MAJOR program. The
+    // tensor's presence is part of the program hash, its values and address are not.
+    std::optional<Tensor> keep = std::nullopt;
 };
 
 }  // namespace ttnn::prim::bringup::ds41

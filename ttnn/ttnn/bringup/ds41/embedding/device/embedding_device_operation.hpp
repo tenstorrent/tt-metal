@@ -47,6 +47,7 @@ Tensor embedding(
     std::optional<uint32_t> clamp_max = std::nullopt,
     uint32_t server_start = 0,
     uint32_t server_valid = 0,
-    uint32_t index_stride = 1);
+    uint32_t index_stride = 1,
+    const std::optional<Tensor>& keep = std::nullopt);
 
 }  // namespace ttnn::prim::bringup::ds41

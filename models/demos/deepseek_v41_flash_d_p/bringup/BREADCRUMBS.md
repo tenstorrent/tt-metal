@@ -1469,3 +1469,40 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   only run at BRINGUP_CHUNK=8192 (DS41-603). Fix, test only: test_owned_gather_served and test_engine_gather_served
   check each side (S engine slab, U own slab) with its own slab rows and its own record buffers. The comparison is
   unchanged (S == U byte for byte on rows [0, h) of every owner). Unit: PASS (9 tests, 92 s).
+
+## MK.1 (fix, attempt 1, 2026-12-21): the packed 4-bit served write masks after the gather, no mesh_partition
+- OWNER 2026-12-21: as the 16-bit path, the padding is zeroed after the SP gather. tt/packed_glued.GluedCall._compress
+  (COMPRESS_KV_SERVED=bfp4_rows) now encodes the chip's own rows as they are (own_records), gathers the records, and
+  hands the chunk's keep (`_ckeep(n)`, the same [1, 1, n, 1] bf16 TILE the 16-bit path multiplies its gathered rows
+  by) to the record move. Gone: the per-source `ttnn.mesh_partition(keep)` and the pre-gather multiply.
+- Where the zeroing runs: in the record move the writes already make (tt/compressor.record_rows ->
+  ttnn.bringup.ds41.embedding, new fork option `keep`: an output row whose source record's keep is 0 is written as zero
+  bytes). keep is threaded through write_lanes / _write_lanes_multi / _write_lanes_window / _lane_rows and the
+  fallback TtServedRows.write -> _write_gathered_records (ckv records only; index keys unchanged, bf16 path unchanged,
+  single path TtCompressor.records untouched).
+- Why not a separate mask op on the gathered records: stock binary ops take no uint8 MUL. typecast u8->bf16, multiply
+  by keep, typecast back is byte-identical but costs host 0.27-0.36 ms a call, against 0.23-0.30 for the
+  mesh_partition + multiply it would replace (probe, first rounds). Fused into the move: +0.002 ms host and
+  +0.006 ms device a call.
+- Byte identity (DS41-604): a zero row's 320 B record is all zero bytes, -0.0 rows included (old side checked on all
+  32 chips). The move with keep equals PW.1's masked-before-gather records moved without keep, on all 32 chips. Cases:
+  ratios 2 / 4 / 1, 4 / 8 / 1 segments with ends off the group grid, 414-494 padding rows picked, negative values,
+  repeated rows. Probe: tests/perf/test_mk1_mask_probe.py (mesh only).
+- DS41-597 still holds: the keep zeroes every padding source row, so the rows a write rounds up to (past ceil32(end))
+  are zero, as before.
+- Measured (tests/perf/test_mk1_compress.py, body mk1_lib.py: SR.2's one-load interleaved harness, sides before = the
+  committed _compress kept in the test only, after = HEAD + MK.1; 12 clean + 8 profiled rounds; results/MK.1_report.md):
+  _compress host -1.03 ms a chunk at 4x2k@1M, -1.06 ms at 8x1k@1M (paired medians); device -0.007 / -0.010 ms; chunk
+  wall at parity (0 inside the paired IQR). Raw: /scratch/dnijemcevic/mk1/summary.json.
+- Per-chunk values (rule 20) this change touches: keep. It is the derive's persistent ckeep output (device data from
+  the chunk header; PACKED_GLUED_DYNAMIC=on), bound as a tensor (a runtime address, never a program attribute). Only
+  its presence is in the embedding's program hash. No new host transfer, no new program a layout.
+- Fork: ds41/embedding `keep` (CHANGELOG MK.1). The default None leaves every existing call's program and hash as it
+  was. Diff vs main: + the `keep` delta (types: 1 optional tensor; validation; factory: 1 tensor parameter, 1
+  scratchpad, 2 defines; reader: the piece read + MEM_ZEROS fill). No fork suite on the 8x4 (brief; the fork has no
+  carried source tests): checked by the probe and the gate's model tests.
+- Re-run: probe `scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_mk1_mask_probe.py`; measurement `<the gate's packed switches>
+  MK1_CELLS=4x2k|1024000,8x1k|1024000 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_mk1_compress.py`, both through `resident submit`. Gate:
+  `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MK.1 --spec $BRINGUP_SPEC --check`.

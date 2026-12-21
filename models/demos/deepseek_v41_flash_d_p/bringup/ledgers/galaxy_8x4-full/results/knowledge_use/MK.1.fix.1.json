@@ -1,0 +1,64 @@
+{
+ "used": [
+  {
+   "id": "DS41-596",
+   "how": "the measurement test is a thin wrapper that importlib.reloads its body (tests/perf/mk1_lib.py), as SR.2's, so a resident re-run picks up edits",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-597",
+   "how": "checked that zeroing per source row with the keep also zeroes the rows a write rounds up to past ceil32(end): the probe compares every moved row, padding included, with PW.1's masked-before-encode records",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the encoding of a zero row by ttnn.bringup.ds41.ckv_bfp4 (320 zero bytes, -0.0 rows included), which decides whether a records mask may move after the encode (now DS41-604)",
+  "stock binary ops do not take uint8 MUL / where / bitwise (binary_op_dtype_policy.cpp); typecast does uint8 RM <-> bf16 but without sub_core_grids on the RM path"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "No padding or inflated work. The mask moved into the record move the writes already run (fork option keep); nothing is padded to fit an op."
+  }
+ ],
+ "cited_only": [
+  "DS41-604"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "MK.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T21:46:51",
+  "head": "a571ce64e2e",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MK.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MK.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/MK.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/mk1_lib.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mk1_compress.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mk1_mask_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "ttnn/ttnn/bringup/INDEX.md",
+   "ttnn/ttnn/bringup/ds41/embedding/CHANGELOG.md",
+   "ttnn/ttnn/bringup/ds41/embedding/README.md",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embedding_device_operation.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embedding_device_operation.hpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embedding_device_operation_types.hpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/embeddings_rm_program_factory.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/device/kernels/dataflow/embeddings.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/embedding.cpp",
+   "ttnn/ttnn/bringup/ds41/embedding/embedding.hpp",
+   "ttnn/ttnn/bringup/ds41/embedding/embedding_nanobind.cpp"
+  ]
+ }
+}

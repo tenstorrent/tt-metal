@@ -246,12 +246,17 @@ def own_iota(mesh, tables, ratio: int) -> None:
         tables._sp_iota[wr] = _upload(mesh, ids, ttnn.float32, ttnn.TILE_LAYOUT, (0, None) if g.sp > 1 else None)
 
 
-def record_rows(idx: ttnn.Tensor, recs: ttnn.Tensor, n_ids: int, ratio: int) -> ttnn.Tensor:
+def record_rows(
+    idx: ttnn.Tensor, recs: ttnn.Tensor, n_ids: int, ratio: int, keep: ttnn.Tensor | None = None
+) -> ttnn.Tensor:
     """PW.1: the server-order (or lane) row gather of records: idx [.., n_ids] uint32 token offsets (a token-order index
     row: tables.srv_row, a lane's, every lane's concatenated), recs [1, 1, rows, 320] uint8 ROW_MAJOR natural-order
     records (not consumed) -> [1, 1, n_ids / ratio, 320] uint8, row i = recs[idx[ratio i] / ratio]
     (ttnn.bringup.ds41.embedding's index_stride: whole compressed rows, a byte copy). The same rows the bf16 path's
-    token-width gather picks (every server-order run starts at a multiple of 32 tokens)."""
+    token-width gather picks (every server-order run starts at a multiple of 32 tokens). ``keep`` (MK.1, a packed
+    chunk's gathered records: [1, 1, >= rows, 1] bf16 TILE, GluedCall._ckeep): a row whose source row's keep is 0 comes
+    out as zero bytes, the record of a zero row (the fork's keep option, in the same call): the 16-bit path's
+    gathered-rows mask applied to the gathered records."""
     rows = int(recs.shape[-2])
     out = ttnn.bringup.ds41.embedding(
         ttnn.reshape(idx, [1, n_ids], sub_core_grids=sub_cores(idx)),
@@ -261,6 +266,7 @@ def record_rows(idx: ttnn.Tensor, recs: ttnn.Tensor, n_ids: int, ratio: int) -> 
         memory_config=DRAM,
         max_grid=dm_grid(),
         index_stride=int(ratio),
+        keep=keep,
     )  # [1, n_ids / ratio, 320]
     STATS["row_moves"] += 1
     flat = ttnn.reshape(out, [1, 1, n_ids // ratio, BFP4_ROW_BYTES], sub_core_grids=sub_cores(out))
@@ -855,20 +861,27 @@ class TtServedRows:
             self._slot.release(t) if t is slot else self._pos.release(t)
 
     def write(
-        self, rows_rm: ttnn.Tensor, start: int, end: int, table: bool = True, idx: ttnn.Tensor | None = None
+        self,
+        rows_rm: ttnn.Tensor,
+        start: int,
+        end: int,
+        table: bool = True,
+        idx: ttnn.Tensor | None = None,
+        keep: ttnn.Tensor | None = None,
     ) -> None:
         """rows_rm [1, 1, S / r, width] bf16 ROW_MAJOR, the chunk's compressed rows in natural order, replicated, rows
         of incomplete groups zero: token positions [start, end) into the cache (the last record whole). ``table``
         False: the attention table was written already (CKV_FORMAT=bfp4_rows: AttnTable.append_tiles). ``idx`` (PB.3A,
         a packed chunk's lane): the server-order index row to read rows_rm with (the lane's tokens first; the
-        caller's, not released here) instead of the start's own."""
+        caller's, not released here) instead of the start's own. ``keep`` (MK.1, records only): record_rows' keep."""
         g = self.geo
         assert start % 32 == 0 and start < end <= start + g.chunk and end <= self.max_seq, (start, end, self.max_seq)
         k = (start % g.chunk) // 32
         if rows_rm.dtype == ttnn.uint8:  # PW.1: natural-order records (bfp4_served): row moves only
             assert self.bfp4_served and self.table is None, "PW.1: records go to a records cache without a table"
-            self._write_gathered_records(rows_rm, start, end, idx, k)
+            self._write_gathered_records(rows_rm, start, end, idx, k, keep)
             return
+        assert keep is None, "MK.1: keep is a records write's"
         own = idx is None
         if own:
             idx = self.tables.srv_row(k)  # GLUE_FOLD=on (P.19): sliced once per start for the chunk's writes
@@ -891,7 +904,7 @@ class TtServedRows:
         if not view:
             dealloc(slab)
 
-    def _write_gathered_records(self, recs: ttnn.Tensor, start: int, end: int, idx, k: int) -> None:
+    def _write_gathered_records(self, recs: ttnn.Tensor, start: int, end: int, idx, k: int, keep=None) -> None:
         """PW.1: recs [1, 1, S / r, 320] uint8, the chunk's natural-order records (every chip the same; rows of
         incomplete groups / pad the records of zero rows) -> the server's order (``record_rows`` through the start's
         index row, or ``idx``) -> token positions [start, end). The same bytes as ``write`` of the bf16 rows."""
@@ -899,7 +912,7 @@ class TtServedRows:
         own = idx is None
         if own:
             idx = self.tables.srv_row(k)
-        slab = record_rows(idx, recs, g.w, self.ratio)  # [1, 1, W / r, 320]
+        slab = record_rows(idx, recs, g.w, self.ratio, keep)  # [1, 1, W / r, 320]
         if own:
             self.tables.release_srv(idx)
         self.version += 1
@@ -942,7 +955,12 @@ class TtServedRows:
 
     @staticmethod
     def write_lanes(
-        items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None = None, loop_blocks: bool = False
+        items: list,
+        rows_rm: ttnn.Tensor,
+        idx_all: ttnn.Tensor,
+        group: int | None = None,
+        loop_blocks: bool = False,
+        keep: ttnn.Tensor | None = None,
     ) -> None:
         """PACKED_HOST_FAST=on (PB.3K): ``write(rows_rm, start, end, idx=lane index row)`` for several caches at once
         (a packed chunk's segments: each its own slot's cache of one layer, ``items`` [(cache, start, end)], every
@@ -950,7 +968,8 @@ class TtServedRows:
         concatenated in ``items`` order), ONE fp8 encode of every cache's rows (index keys), then per cache a slice of
         its rows and its update_padded_kv_cache writes. The same bytes as n ``write`` calls: the gather picks rows,
         the encode is per row (per_token_cast_to_fp8, pack_fp8_rows). ``group``: at most that many caches' rows an
-        encode (the cast's one-core-per-32-row-block path stays within MAX_WORKER_CORES; None: all at once)."""
+        encode (the cast's one-core-per-32-row-block path stays within MAX_WORKER_CORES; None: all at once). ``keep``
+        (MK.1, records rows only): the lane gather's keep (record_rows)."""
         c0 = items[0][0]
         g, n = c0.geo, len(items)
         cr = g.w // c0.ratio
@@ -960,11 +979,12 @@ class TtServedRows:
         from .glued_derive import cwrite_fast
 
         assert (rows_rm.dtype == ttnn.uint8) == c0.bfp4_served, "PW.1: a records cache takes records rows only"
+        assert keep is None or rows_rm.dtype == ttnn.uint8, "MK.1: keep is a records write's"
         if cr % 32 == 0 and settings.get("PACKED_SEG_WRITES") == "multi":  # PF.4: one call a target role
-            return TtServedRows._write_lanes_multi(items, rows_rm, idx_all, group, loop_blocks)
+            return TtServedRows._write_lanes_multi(items, rows_rm, idx_all, group, loop_blocks, keep)
         if cwrite_fast() and c0.ratio != 1 and cr % 32 == 0:
-            return TtServedRows._write_lanes_window(items, rows_rm, idx_all, group)
-        rows = TtServedRows._lane_rows(c0, idx_all, rows_rm, n)
+            return TtServedRows._write_lanes_window(items, rows_rm, idx_all, group, keep)
+        rows = TtServedRows._lane_rows(c0, idx_all, rows_rm, n, keep)
         width = BFP4_ROW_BYTES if rows_rm.dtype == ttnn.uint8 else c0.width
         slab = ttnn.reshape(rows, [n, 1, cr, width], sub_core_grids=sub_cores(rows))
         if slab.buffer_address() != rows.buffer_address():
@@ -1009,14 +1029,16 @@ class TtServedRows:
             dealloc(t8)
 
     @staticmethod
-    def _lane_rows(c0: "TtServedRows", idx_all: ttnn.Tensor, rows_rm: ttnn.Tensor, n: int) -> ttnn.Tensor:
+    def _lane_rows(
+        c0: "TtServedRows", idx_all: ttnn.Tensor, rows_rm: ttnn.Tensor, n: int, keep: ttnn.Tensor | None = None
+    ) -> ttnn.Tensor:
         """The lanes' row gather: cache j's server-order rows at [j W / r, (j + 1) W / r) of the result. bf16 rows
         ([1, 1, S / r, width]): the token-width embedding, [n W, tok_width]. PW.1, records ([1, 1, S / r, 320] uint8,
         a records cache): ``record_rows``, [1, 1, n W / r, 320], whole records moved (no encode)."""
         g = c0.geo
         if rows_rm.dtype == ttnn.uint8:
             STATS["lane_record_writes"] += 1
-            return record_rows(idx_all, rows_rm, n * g.w, c0.ratio)
+            return record_rows(idx_all, rows_rm, n * g.w, c0.ratio, keep)
         return ttnn.bringup.ds41.embedding(
             ttnn.reshape(idx_all, [1, n * g.w], sub_core_grids=sub_cores(idx_all)),
             ttnn.reshape(rows_rm, [g.chunk, c0.tok_width], sub_core_grids=sub_cores(rows_rm)),
@@ -1027,7 +1049,9 @@ class TtServedRows:
         )  # [n W, tok_width]: cache j's server-order rows at [j W, (j + 1) W)
 
     @staticmethod
-    def _write_lanes_window(items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None) -> None:
+    def _write_lanes_window(
+        items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None, keep: ttnn.Tensor | None = None
+    ) -> None:
         """PB.GAP (PACKED_CWRITE_FAST=on): ``write_lanes`` without a slice a cache: the gathered rows stay one
         [1, 1, n W / r, width] tensor (and the encoded rows one [1, 1, m W / r, 192] tensor a group) and each cache's
         update_padded_kv_cache reads its rows [j W / r, (j + 1) W / r) through the op's input row window (a runtime
@@ -1036,7 +1060,7 @@ class TtServedRows:
         c0 = items[0][0]
         g, n = c0.geo, len(items)
         cr = g.w // c0.ratio
-        rows = TtServedRows._lane_rows(c0, idx_all, rows_rm, n)
+        rows = TtServedRows._lane_rows(c0, idx_all, rows_rm, n, keep)
         width = BFP4_ROW_BYTES if rows_rm.dtype == ttnn.uint8 else c0.width
         flat = ttnn.reshape(rows, [1, 1, n * cr, width], sub_core_grids=sub_cores(rows))
         if flat.buffer_address() != rows.buffer_address():
@@ -1073,7 +1097,12 @@ class TtServedRows:
 
     @staticmethod
     def _write_lanes_multi(
-        items: list, rows_rm: ttnn.Tensor, idx_all: ttnn.Tensor, group: int | None, loop_blocks: bool = False
+        items: list,
+        rows_rm: ttnn.Tensor,
+        idx_all: ttnn.Tensor,
+        group: int | None,
+        loop_blocks: bool = False,
+        keep: ttnn.Tensor | None = None,
     ) -> None:
         """PF.4 (PACKED_SEG_WRITES=multi): ``_write_lanes_window`` (any ratio, cr % 32 == 0) with every segment's
         write of one target role in ONE fork call: the rows of every cache gathered once ([1, 1, n W / r, width]) and
@@ -1086,7 +1115,7 @@ class TtServedRows:
         c0 = items[0][0]
         g, n = c0.geo, len(items)
         cr = g.w // c0.ratio
-        rows = TtServedRows._lane_rows(c0, idx_all, rows_rm, n)
+        rows = TtServedRows._lane_rows(c0, idx_all, rows_rm, n, keep)
         width = BFP4_ROW_BYTES if rows_rm.dtype == ttnn.uint8 else c0.width
         flat = ttnn.reshape(rows, [1, 1, n * cr, width], sub_core_grids=sub_cores(rows))
         if flat.buffer_address() != rows.buffer_address():

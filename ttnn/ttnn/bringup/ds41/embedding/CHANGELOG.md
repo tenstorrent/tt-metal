@@ -55,3 +55,24 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 - Needed by: deepseek_v41_flash_d_p PW.1 (tt/compressor.record_rows)
 - Files: embedding.{hpp,cpp}, embedding_nanobind.cpp, device/embedding_device_operation{.cpp,.hpp,_types.hpp},
   device/embeddings_rm_program_factory.cpp, device/kernels/dataflow/embeddings.cpp
+
+### keep option (MK.1)
+- What: new argument `keep` (ttnn.Tensor, default None = the op as before: no tensor parameter, no define, the same
+  program and hash value for every existing call). A [.., R, 1] bfloat16 TILE interleaved column over the weight rows
+  (R >= the weight's rows): an output row whose weight row w has keep[w] == 0 (+-0.0) is written as zero bytes
+  instead of the row. Only GENERIC embeddings with an interleaved ROW_MAJOR output (validated). Reader: compile-time
+  define KEEP_ROWS (+ KEEP_ALIGN, the keep buffer's alignment); per emitted row it reads the KEEP_ALIGN-byte piece of
+  keep's tile w / 32 holding element (w % 32, 0) (one read a piece: consecutive rows share it) into a private
+  scratchpad, and a zero row is filled by NoC reads of the core's MEM_ZEROS region instead of the weight read (the
+  equal-token copy then copies the zero row: the same weight row, the same keep). keep's values and address are
+  runtime data (a tensor binding), only its presence is in the program hash.
+- Why: OWNER 2026-12-21: the packed 4-bit served write zeroes the padding rows AFTER the SP gather, as the 16-bit path
+  masks its gathered rows; done in the record move the writes already run (tt/compressor.record_rows), so no per-chip
+  keep (PW.1's ttnn.mesh_partition, ~0.25 ms of host a call, SR.2) and no extra op.
+- Measured (8x4, tests/perf/test_mk1_mask_probe.py in deepseek_v41_flash_d_p, median of 20, ms a call): record move
+  with keep host 0.088-0.095 / to device end 0.192-0.237 vs without keep 0.088-0.092 / 0.185-0.232 (n 2048-8192
+  source rows, 3392-13632 output rows); byte-identical on all 32 chips to PW.1's masked-before-gather records moved
+  without keep (ratios 1, 2, 4; padding rows of several segments, negative values, repeated rows).
+- Needed by: deepseek_v41_flash_d_p MK.1 (tt/compressor.record_rows, tt/packed_glued.GluedCall._compress)
+- Files: embedding.{hpp,cpp}, embedding_nanobind.cpp, device/embedding_device_operation{.cpp,.hpp,_types.hpp},
+  device/embeddings_rm_program_factory.cpp, device/kernels/dataflow/embeddings.cpp

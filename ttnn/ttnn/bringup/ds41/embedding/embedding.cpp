@@ -27,7 +27,8 @@ ttnn::Tensor embedding(
     std::optional<uint32_t> server_start,
     std::optional<uint32_t> server_valid,
     std::optional<uint32_t> clamp_max,
-    uint32_t index_stride) {
+    uint32_t index_stride,
+    const std::optional<Tensor>& keep) {
     // NC.9 server order: all three or none
     const bool server_order = server_start.has_value();
     TT_FATAL(
@@ -88,7 +89,8 @@ ttnn::Tensor embedding(
         clamp_max,
         server_start.value_or(0),
         server_valid.value_or(0),
-        index_stride);
+        index_stride,
+        keep);
     sentence_size /= index_stride;  // (PW.1 index stride: one output row a stride of ids)
     // Don't include batch_size if there was none
     if (original_input_rank == 1) {

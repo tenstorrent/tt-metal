@@ -118,6 +118,26 @@ void EmbeddingsDeviceOperation::validate_on_program_cache_miss(
                 "shard");
         }
     }
+    if (tensor_args.keep.has_value()) {  // MK.1 keep: zero rows on the ROW_MAJOR program
+        const auto& k = *tensor_args.keep;
+        TT_FATAL(
+            !operation_attributes.tilized && !operation_attributes.clamp_max.has_value() &&
+                operation_attributes.embeddings_type == EmbeddingsType::GENERIC &&
+                !is_sharded(operation_attributes.output_mem_config.memory_layout()),
+            "embedding keep: a GENERIC interleaved ROW_MAJOR output");
+        TT_FATAL(
+            k.layout() == Layout::TILE && k.dtype() == DataType::BFLOAT16 &&
+                k.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED && k.logical_shape()[-1] == 1,
+            "embedding keep: a [.., R, 1] bfloat16 TILE interleaved column, got {} {} {}",
+            k.logical_shape(),
+            k.dtype(),
+            k.layout());
+        TT_FATAL(
+            k.physical_volume() / k.padded_shape()[-1] >= weights.padded_shape()[-2],
+            "embedding keep: {} rows for {} weight rows",
+            k.physical_volume() / k.padded_shape()[-1],
+            weights.padded_shape()[-2]);
+    }
     if (operation_attributes.clamp_max.has_value()) {  // NC.9 server order
         const auto& mesh_shape = a.device()->shape();
         TT_FATAL(
@@ -201,7 +221,8 @@ Tensor embedding(
     std::optional<uint32_t> clamp_max,
     uint32_t server_start,
     uint32_t server_valid,
-    uint32_t index_stride) {
+    uint32_t index_stride,
+    const std::optional<Tensor>& keep) {
     using OperationType = EmbeddingsDeviceOperation;
     auto memory_config = output_mem_config.value_or(input_tensor_arg.memory_config());
     auto operation_attributes = OperationType::operation_attributes_t{
@@ -219,6 +240,7 @@ Tensor embedding(
         .input_tensor_arg = input_tensor_arg,
         .weight_arg = weight_arg,
         .optional_output_tensor = optional_output_tensor,
+        .keep = keep,
     };
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);

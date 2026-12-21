@@ -769,10 +769,13 @@ class GluedCall(OneCall):
         if not need:
             return
         ckv, k = comp(x, self.starts)
-        # PW.1 (OWNER 2026-12-21, COMPRESS_KV_SERVED=bfp4_rows): a records cache gets the chip's own rows masked by its
-        # SP row's part of the per-segment keep (the same multiply the gathered rows got), encoded ONCE into records
-        # (compressor.own_records), gathered over SP (320 B a row); every segment's write then moves those records
-        # (write_lanes / write: record_rows, no encode)
+        # PW.1 (OWNER 2026-12-21, COMPRESS_KV_SERVED=bfp4_rows): a records cache gets the chip's own rows encoded ONCE
+        # into records (compressor.own_records) as they are, gathered over SP (320 B a row); every segment's write then
+        # moves those records (write_lanes / write: record_rows, no encode). MK.1 (OWNER 2026-12-21): the padding rows
+        # are zeroed AFTER the gather, as the 16-bit path masks its gathered rows: the record move takes the chunk's
+        # keep (record_rows' keep: a row whose source row's keep is 0 is written as the zero row's record, all zero
+        # bytes; tests/perf/test_mk1_mask_probe.py), so no per-chip part of the keep (PW.1's mesh_partition: ~0.25 ms
+        # of host a call, SR.2) and no extra op
         fmts = {r.state.compress[i].ckv.bfp4_served for r in need}
         assert len(fmts) == 1, "PW.1: one served compressed-KV format a chunk"
         records = fmts.pop()
@@ -782,17 +785,9 @@ class GluedCall(OneCall):
         keep = self._ckeep(n)
         rms = []
         if records:
-            sp = int(self.model.mesh.shape[SP_AXIS])
-            own_keep = (
-                ttnn.mesh_partition(keep, dim=2, cluster_axis=SP_AXIS, memory_config=DRAM) if sp > 1 else keep
-            )  # [1, 1, n / SP, 1]: the SP row's natural rows of the keep
-            mk = ttnn.multiply(ckv, own_keep, dtype=ttnn.bfloat16, memory_config=DRAM, sub_core_grids=sub_cores(ckv))
-            if own_keep is not keep:
-                dealloc(own_keep)
             from .compressor import own_records
 
-            rec = own_records(mk)
-            dealloc(mk)
+            rec = own_records(ckv)
             gc = self._gather_sp(rec)  # [1, 1, n, 320] natural order, every chip
             if gc is not rec:
                 dealloc(rec)
@@ -811,13 +806,14 @@ class GluedCall(OneCall):
         # cache's slot index only (n <= GLUED_SEGS: a bounded set of programs, built by the first chunks of each count);
         # per-segment writes measured ~+8 ms of host a 5-segment chunk, and padding the gather to GLUED_SEGS would
         # move rows no segment needs, OV-3. DECIDED, OV-58)
-        if not (self.fast and len(plain) > 1 and self._glued_write(i, rms, plain, geo)):
+        rkeep = keep if records else None  # (MK.1: the records' keep, applied by their move)
+        if not (self.fast and len(plain) > 1 and self._glued_write(i, rms, plain, geo, rkeep)):
             for r, j in plain:
                 idx = self._srv(geo, j)
                 caches = r.state.compress[i]
-                for rm, cache in zip(rms, (caches.ckv, caches.index_k)):
+                for rm, cache, kp in zip(rms, (caches.ckv, caches.index_k), (rkeep, None)):
                     assert cache.table is None, "PACKED_ATTN_ONECALL=on: STATIC_TABLES=off (no attention table)"
-                    cache.write(rm, los[id(r)], r.run_end, idx=idx)
+                    cache.write(rm, los[id(r)], r.run_end, idx=idx, keep=kp)
         for rm in rms:
             dealloc(rm)
         for t, g in ((gc, ckv), (gk, k)):
@@ -826,8 +822,9 @@ class GluedCall(OneCall):
         dealloc(ckv)
         dealloc(k)
 
-    def _glued_write(self, i: int, rms: list, plain: list, geo) -> bool:
-        """OneCall._lanes_write with each segment's offset index row (one row gather a cache kind)."""
+    def _glued_write(self, i: int, rms: list, plain: list, geo, rkeep=None) -> bool:
+        """OneCall._lanes_write with each segment's offset index row (one row gather a cache kind). ``rkeep`` (MK.1):
+        the ckv records' keep (record_rows)."""
         from . import cores
         from .compressor import TtServedRows, cast_core_limit
         from .settings import settings
@@ -856,9 +853,9 @@ class GluedCall(OneCall):
         if idx_all is None:
             parts = [self._srv(geo, j) for _, j in plain]
             idx_all = self.memo[key] = ttnn.concat(parts, dim=-1, memory_config=DRAM, sub_core_grids=sub_cores())
-        for rm, cs, grp in zip(rms, kinds, groups):
+        for rm, cs, grp, kp in zip(rms, kinds, groups, (rkeep, None)):
             items = [(c, max(int(r.start), int(r.seg.gws)), r.run_end) for c, (r, _) in zip(cs, plain)]
-            TtServedRows.write_lanes(items, rm, idx_all, grp, loop_blocks=grp is None)
+            TtServedRows.write_lanes(items, rm, idx_all, grp, loop_blocks=grp is None, keep=kp)
         return True
 
     def _drop(self, key) -> None:

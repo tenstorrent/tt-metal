@@ -74,6 +74,19 @@ void kernel_main() {
     bool have_prev = false;
 #endif
 
+#ifdef KEEP_ROWS
+    // MK.1 keep: a bfloat16 TILE column over the weight rows; weight row w's value is element (w % 32, 0) of tile
+    // w / 32 (face 0 rows 0-15, face 2 rows 16-31: byte (w % 32 < 16 ? 0 : 1024) + (w % 16) 32 of the page). The
+    // reader fetches the KEEP_ALIGN-byte piece holding it (one read a piece: consecutive rows share it).
+    static_assert(KEEP_ALIGN >= 32 && (KEEP_ALIGN & (KEEP_ALIGN - 1)) == 0, "keep pieces: a power of two >= 32 B");
+#if defined PADDED || defined BINARY || defined OUTPUT_SHARDED
+#error "keep: GENERIC embeddings, an interleaved output"
+#endif
+    const auto keep = TensorAccessor(tensor::keep);
+    Scratchpad<volatile uint16_t> keep_scratch(scratch::keep_sp);
+    uint32_t keep_piece = 0xFFFFFFFF;  // (tile << 16 | piece offset) of the piece in keep_scratch
+#endif
+
     bool read_indices = true;
 #ifdef INDEX_STRIDE
     // PW.1 index stride r: id positions [r first row, r (first row + num_rows)); output row i reads weight row
@@ -102,6 +115,24 @@ void kernel_main() {
             token = token / stride;
         }
 
+#ifdef KEEP_ROWS
+        bool zero_row = false;
+        if (emit) {
+            const uint32_t w = decoded_token_id(token);
+            const uint32_t y = w % 32;
+            const uint32_t byte = (y < 16 ? 0u : 1024u) + (y % 16) * 32u;
+            const uint32_t piece_off = byte & ~(uint32_t)(KEEP_ALIGN - 1);
+            const uint32_t piece = ((w / 32) << 16) | piece_off;
+            if (piece != keep_piece) {
+                noc.async_read(keep, keep_scratch, KEEP_ALIGN, {.page_id = w / 32, .offset_bytes = piece_off}, {});
+                noc.async_read_barrier();
+                keep_piece = piece;
+            }
+            const uint32_t e = (byte - piece_off) / 2;
+            auto keep_lock = keep_scratch.scoped_lock(e, 1);
+            zero_row = (keep_scratch[e] & 0x7FFF) == 0;  // (+-0.0: the row's padding)
+        }
+#endif
         for (uint32_t chunk = 0; emit && chunk < num_chunks; ++chunk) {
 #ifdef OUTPUT_SHARDED
             const CoreLocalMem<uint8_t> l1_write_mem = out_shard.local_mem() + out_offset;
@@ -112,7 +143,22 @@ void kernel_main() {
             uint32_t current_chunk_size = (chunk < num_chunks - 1) ? chunk_size : last_chunk_size;
             uint32_t chunk_offset = chunk * chunk_size;
 #if !defined PADDED && !defined BINARY && !defined OUTPUT_SHARDED
-            if (num_chunks == 1 && have_prev && token == prev_token) {
+#ifdef KEEP_ROWS
+            if (zero_row) {  // MK.1: the row's bytes zero, NoC reads of the core's zero region (an equal next token
+                             // copies them: the same weight row, the same keep)
+                for (uint32_t b = 0; b < current_chunk_size; b += MEM_ZEROS_SIZE) {
+                    const uint32_t n =
+                        current_chunk_size - b < MEM_ZEROS_SIZE ? current_chunk_size - b : MEM_ZEROS_SIZE;
+                    noc.async_read(
+                        CoreLocalMem<uint32_t>(reinterpret_cast<uint32_t*>(MEM_ZEROS_BASE)),
+                        l1_write_mem + b,
+                        n,
+                        {.offset_bytes = 0},
+                        {});
+                }
+            } else
+#endif
+                if (num_chunks == 1 && have_prev && token == prev_token) {
                 // With a single staging slot the reserve returns the same slot, which already holds the row.
                 if (!(prev_mem == l1_write_mem)) {
                     noc.async_read(prev_mem, l1_write_mem, current_chunk_size, {.offset_bytes = 0}, {});

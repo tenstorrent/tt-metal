@@ -45,6 +45,10 @@ void bind_embedding(nb::module_& mod) {
             index_stride (int): bring-up option (deepseek_v41_flash_d_p PW.1), default 1 (the source op). r > 1: output
                 row i is weight row ids[r i] / r (uint32 ROW_MAJOR ids of one batch, a ROW_MAJOR output): a token-order
                 index row picks whole r-token rows. The weight may then be UINT8 (as with any ROW_MAJOR output).
+            keep (ttnn.Tensor, optional): bring-up option (deepseek_v41_flash_d_p MK.1), default None (the source op).
+                A [.., R, 1] bfloat16 TILE column over the weight rows: an output row whose weight row w has
+                keep[w] == 0 is written as zero bytes (GENERIC, a ROW_MAJOR interleaved output). Its values and
+                address are runtime data (no program a mask).
 
         Returns:
             ttnn.Tensor: the output tensor of layout == layout or layout of the weights tensor.
@@ -67,7 +71,8 @@ void bind_embedding(nb::module_& mod) {
         nb::arg("server_start") = nb::none(),
         nb::arg("server_valid") = nb::none(),
         nb::arg("clamp_max") = nb::none(),
-        nb::arg("index_stride") = 1);
+        nb::arg("index_stride") = 1,
+        nb::arg("keep") = nb::none());
 }
 
 }  // namespace ttnn::operations::bringup::ds41::embedding

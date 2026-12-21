@@ -1116,6 +1116,9 @@
   "top5_overlap_lf_seg3_blk_limit": 0.994286,
   "top5_overlap_lf_seg3_limit": 0.994286
  },
+ "MK.1": {
+  "determinism_max_abs_diff": 0.0
+ },
  "ND.1": {
   "determinism_max_abs_diff": 0.0
  },

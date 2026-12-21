@@ -145,6 +145,10 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     const TensorParamName INPUT_PARAM{"input"};
     const TensorParamName WEIGHTS_PARAM{"weights"};
     const TensorParamName OUTPUT_PARAM{"output"};
+    // MK.1 keep: the bfloat16 TILE column over the weight rows, and the reader's private 64 B piece of it
+    const TensorParamName KEEP_PARAM{"keep"};
+    const ScratchpadSpecName KEEP_SP{"keep_sp"};
+    const bool has_keep = tensor_args.keep.has_value();
 
     ProgramSpec spec;
     spec.name = "embeddings_rm";
@@ -186,6 +190,11 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     scratchpads.push_back(
         ScratchpadSpec{.unique_id = INDEX_SCRATCH_SP, .size_per_node = block_height * index_page_size});
 
+    if (has_keep) {
+        scratchpads.push_back(
+            ScratchpadSpec{.unique_id = KEEP_SP, .size_per_node = 2 * tensor_args.keep->mesh_buffer().alignment()});
+    }
+
     if (use_local_cache) {
         uint32_t cache_page_size = weight_cache_row_bytes(device, weight_page_size);
         // PADDED caches the single pad row; BINARY caches rows 0 and 1.
@@ -206,6 +215,10 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
         TensorParameter{.unique_id = WEIGHTS_PARAM, .spec = weights_mesh_tensor.tensor_spec()});
     spec.tensor_parameters.push_back(
         TensorParameter{.unique_id = OUTPUT_PARAM, .spec = output_mesh_tensor.tensor_spec()});
+    if (has_keep) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = KEEP_PARAM, .spec = tensor_args.keep->mesh_tensor().tensor_spec()});
+    }
 
     // -----------------------------------------------------------------------
     // Reader
@@ -227,11 +240,18 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
             .endpoint_type = DFBEndpointType::PRODUCER,
         });
     }
+    if (has_keep) {
+        reader_tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = KEEP_PARAM, .accessor_name = "keep"});
+    }
     // The index scratch page never leaves the reader: it decodes indices out of it, so it is the
     // reader's private scratchpad.
     Group<KernelSpec::ScratchpadBinding> reader_scratchpad_bindings;
     reader_scratchpad_bindings.push_back(
         KernelSpec::ScratchpadBinding{.scratchpad_spec_name = INDEX_SCRATCH_SP, .accessor_name = "in1"});
+    if (has_keep) {
+        reader_scratchpad_bindings.push_back(
+            KernelSpec::ScratchpadBinding{.scratchpad_spec_name = KEEP_SP, .accessor_name = "keep_sp"});
+    }
     if (use_local_cache) {
         // The weight cache: the reader fills it and reads tokens back out of it, with no hand-off to
         // another kernel, so it is the reader's private scratchpad too.
@@ -260,6 +280,10 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     }
     if (stride > 1) {  // PW.1: the reader walks r id positions an output row
         embedding_defines.insert({"INDEX_STRIDE", std::to_string(stride)});
+    }
+    if (has_keep) {  // MK.1: rows whose weight row's keep is 0 written as zero bytes (64 B NoC piece reads)
+        embedding_defines.insert({"KEEP_ROWS", "1"});
+        embedding_defines.insert({"KEEP_ALIGN", std::to_string(tensor_args.keep->mesh_buffer().alignment())});
     }
 
     Group<std::string> reader_rta_names = {"batch_offset", "weights_offset", "num_rows", "index_idx"};
@@ -406,6 +430,9 @@ ttnn::device_operation::ProgramArtifacts EmbeddingsRMProgramFactory::create_prog
     run_args.tensor_args.emplace(INPUT_PARAM, input_mesh_tensor);
     run_args.tensor_args.emplace(WEIGHTS_PARAM, weights_mesh_tensor);
     run_args.tensor_args.emplace(OUTPUT_PARAM, output_mesh_tensor);
+    if (has_keep) {
+        run_args.tensor_args.emplace(KEEP_PARAM, tensor_args.keep->mesh_tensor());
+    }
 
     return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
