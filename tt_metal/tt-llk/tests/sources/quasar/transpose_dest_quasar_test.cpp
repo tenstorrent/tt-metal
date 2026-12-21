@@ -198,7 +198,7 @@ inline void run_datacopy_transpose_loop(
             }
             for (std::uint32_t i = 0; i < tiles_in_block; ++i)
             {
-                _llk_math_transpose_dest_(dst_index + i);
+                _llk_math_transpose_dest_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>(dst_index + i);
             }
 
             if constexpr (set_dvalid)

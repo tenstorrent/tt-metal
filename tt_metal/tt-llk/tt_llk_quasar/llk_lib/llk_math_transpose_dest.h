@@ -12,7 +12,7 @@
 using namespace ckernel;
 
 // True when execute issues the 32-bit faces-No transpose from the RISC at fixed Dest rows, with no recording and no MOP (8-row arch only; the 4-row arch keeps
-// the MOP). Init asks this one gate for the addr mods, the recording and the flag; execute only reads the flag.
+// the MOP). Init and execute both ask this gate.
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 constexpr bool transpose_dest_faces_no_from_risc_mode()
 {
@@ -144,18 +144,6 @@ constexpr bool transpose_dest_issue_from_risc_mode()
 // Replay slots of the 4-row 32-bit faces-No recording: two face reads and two face writes.
 constexpr std::uint32_t TRANSPOSE_DEST_32B_FACES_NO_REPLAY_LEN = 4 * TRANSPOSE_DEST_FACE_BLOCK_LEN;
 
-// What the last _llk_math_transpose_dest_init_ on this Neo selected for execute: the 4-row 32-bit face transpose issued from the RISC
-// (transpose_dest_issue_from_risc), or the 8-row 32-bit faces-No transpose issued from the RISC (transpose_dest_faces_no_from_risc). Init writes them and execute
-// only reads them. Per Neo (thread_local in the metal build, so each of the four Neos has its own copy; static in the LLK test build), zero-initialised kernel
-// thread bss, like eltwise_binary_issue_phase0.
-#ifdef ENV_LLK_INFRA
-static bool transpose_dest_issue_from_risc  = false;
-static bool transpose_dest_faces_no_from_risc = false;
-#else
-inline thread_local bool transpose_dest_issue_from_risc  = false;
-inline thread_local bool transpose_dest_faces_no_from_risc = false;
-#endif
-
 /**
  * @brief Sets up the replay recording and, where the transpose runs as a MOP, the MOP config for transpose dest operations.
  *
@@ -266,41 +254,19 @@ inline void _llk_math_transpose_dest_mop_config_()
 }
 
 /**
- * @brief Writes the per-Neo flags that @ref _llk_math_transpose_dest_ reads: which of the two issue-from-RISC modes the recording of this init selects.
- *
- * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
- * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
- * @note Every transpose init path on this arch calls this, so no init leaves the flags of an earlier init set. A path that records the replay buffer without
- *       calling it can send @ref _llk_math_transpose_dest_ down the issue-from-RISC mode of the init before it.
- */
-template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
-inline __attribute__((always_inline)) void _llk_math_transpose_dest_set_issue_mode_()
-{
-    if constexpr (ELTWISE_MATH_ROWS == 4)
-    {
-        transpose_dest_issue_from_risc = transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-    }
-    else
-    {
-        transpose_dest_faces_no_from_risc = transpose_dest_faces_no_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-    }
-}
-
-/**
  * @brief Initializes a 32x32 in place transpose operation on a tile in the destination register.
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @note @ref _llk_math_transpose_dest_ runs the configured transpose with matching template args.
  * @note Most modes configure the bank0 MOP here. The 4-row 32-bit faces-Yes mode only records the replay buffer and the 8-row 32-bit faces-No mode records
- * nothing; both set a per-Neo flag that @ref _llk_math_transpose_dest_ reads to issue the transpose from the RISC.
+ * nothing; @ref _llk_math_transpose_dest_ with the same template args issues the transpose from the RISC in both.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_init_()
 {
     _llk_math_transpose_dest_addrmod_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
     _llk_math_transpose_dest_mop_config_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
-    _llk_math_transpose_dest_set_issue_mode_<TRANSPOSE_OF_FACES, EN_32BIT_DEST>();
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
@@ -309,12 +275,15 @@ inline void _llk_math_transpose_dest_init_()
 /**
  * @brief Performs a 32x32 in place transpose operation on a tile in the destination register at tile_idx.
  *
+ * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @param tile_idx: Tile index into the destination register
- * @note Call @ref _llk_math_transpose_dest_init_ with matching template args before this function.
- * @note Runs the bank0 MOP that init programmed, except where init selected an issue from the RISC (the 8-row 32-bit faces-No transpose and the 4-row
+ * @note Call @ref _llk_math_transpose_dest_init_ with the same template args before this function.
+ * @note Runs the bank0 MOP that init programmed, except in the two modes whose init programs no MOP (the 8-row 32-bit faces-No transpose and the 4-row
  *       32-bit faces-Yes transpose): then this function issues the moves itself.
  * @note On the unpack thread, @ref _llk_unpack_set_srcB_dummy_valid_ (T0) must set a dummy SrcB dvalid, since the MOVD2B reads here stall on SrcB validity.
  */
+template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
 {
     _set_dst_write_addr_<DstTileShape::Tile32x32>(tile_idx);
@@ -325,51 +294,44 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH, p_stall::WAIT_SFPU, p_stall::SRCB_VLD);
 
     // The Quasar LLK CI jobs build the eight-row arch; the four-row path is built by the emulator nightly.
-    if constexpr (ELTWISE_MATH_ROWS == 4)
+    if constexpr (transpose_dest_issue_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
     {
-        if (transpose_dest_issue_from_risc)
+        // Same transposes as the 8-row MOP, issued as F0, F1/F2 swap via replay, F3 as F0: the 8-row {F0,F3} then {F1,F2}
+        // layout does not fit one REPLAY here; then clear SrcB valid.
+        for (std::uint32_t face = 0; face < 2; face++)
         {
-            // Same transposes as the 8-row MOP, issued as F0, F1/F2 swap via replay, F3 as F0: the 8-row {F0,F3} then {F1,F2}
-            // layout does not fit one REPLAY here; then clear SrcB valid.
-            for (std::uint32_t face = 0; face < 2; face++)
+            _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
+            TTI_REPLAY(TRANSPOSE_DEST_F0_WRITE_REPLAY_START, TRANSPOSE_DEST_FACE_BLOCK_LEN, 0, 0, 0, 0);
+            if (face == 0)
             {
-                _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
-                TTI_REPLAY(TRANSPOSE_DEST_F0_WRITE_REPLAY_START, TRANSPOSE_DEST_FACE_BLOCK_LEN, 0, 0, 0, 0);
-                if (face == 0)
-                {
-                    TTI_REPLAY(0, TRANSPOSE_DEST_SWAP_REPLAY_LEN, 0, 0, 0, 0);
-                }
+                TTI_REPLAY(0, TRANSPOSE_DEST_SWAP_REPLAY_LEN, 0, 0, 0, 0);
             }
-            TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
-            _reset_counters_<p_setrwc::SET_ABD_F>();
-            return;
         }
+        TTI_CLEARDVALID(p_cleardvalid::CLR_SRCB_VLD, 0, 0, 0, 0, 0);
+        _reset_counters_<p_setrwc::SET_ABD_F>();
+    }
+    else if constexpr (transpose_dest_faces_no_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
+    {
+        // F0/F1, then F2/F3: each pair reads both faces into SrcB before writing them back, at fixed Dest rows through ADDR_MOD_1, so no counter moves.
+        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
+        TTI_CLEARDVALID(
+            p_cleardvalid::CLR_SRCB_VLD,
+            0 /*cleardvalid_S*/,
+            0 /*dest_dvalid_reset*/,
+            0 /*dest_dvalid_client_bank_reset*/,
+            0 /*dest_pulse_last*/,
+            0 /*reset*/);
     }
     else
     {
-        if (transpose_dest_faces_no_from_risc)
-        {
-            // F0/F1, then F2/F3: each pair reads both faces into SrcB before writing them back, at fixed Dest rows through ADDR_MOD_1, so no counter moves.
-            _llk_math_transpose_dest_emit_face_read_<true>(0, 0);
-            _llk_math_transpose_dest_emit_face_read_<true>(32, 16);
-            _llk_math_transpose_dest_emit_face_write_<true>(0, 0);
-            _llk_math_transpose_dest_emit_face_write_<true>(32, 16);
-            _llk_math_transpose_dest_emit_face_read_<true>(0, 32);
-            _llk_math_transpose_dest_emit_face_read_<true>(32, 48);
-            _llk_math_transpose_dest_emit_face_write_<true>(0, 32);
-            _llk_math_transpose_dest_emit_face_write_<true>(32, 48);
-            TTI_CLEARDVALID(
-                p_cleardvalid::CLR_SRCB_VLD,
-                0 /*cleardvalid_S*/,
-                0 /*dest_dvalid_reset*/,
-                0 /*dest_dvalid_client_bank_reset*/,
-                0 /*dest_pulse_last*/,
-                0 /*reset*/);
-            return;
-        }
+        ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+        _reset_counters_<p_setrwc::SET_ABD_F>();
     }
-
-    ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-
-    _reset_counters_<p_setrwc::SET_ABD_F>();
 }
