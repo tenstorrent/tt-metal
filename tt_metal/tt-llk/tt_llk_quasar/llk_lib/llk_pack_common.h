@@ -303,20 +303,27 @@ NOINLINE void _llk_pack_dest_semaphore_section_done_()
     if constexpr (DST == DstSync::SyncFull)
     {
         TTI_ZEROACC(p_zeroacc::CLR_ALL, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
+        // Tell math that it can write again
+        _llk_packer_set_math_semaphore_();
     }
     else
     {
         static_assert(DST == DstSync::SyncHalf);
-        TT_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, dest_register_offset != 0);
-    }
-
-    // Tell math that it can write again
-    _llk_packer_set_math_semaphore_();
-
-    if constexpr (DST == DstSync::SyncHalf)
-    {
-        _update_dest_register_offset_<EN_32BIT_DEST>();
-        _set_packer_dest_registers_<PACK_SEL, DST>();
+        // One branch per bank, so the clear and the bank switch get constant operands and issue as immediates.
+        if (dest_register_offset != 0)
+        {
+            TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, 1);
+            _llk_packer_set_math_semaphore_();
+            _update_dest_register_offset_<EN_32BIT_DEST>();
+            _set_packer_dest_registers_<PACK_SEL, DST>();
+        }
+        else
+        {
+            TTI_ZEROACC(p_zeroacc::CLR_HALF, EN_32BIT_DEST, 0, ADDR_MOD_0, 0);
+            _llk_packer_set_math_semaphore_();
+            _update_dest_register_offset_<EN_32BIT_DEST>();
+            _set_packer_dest_registers_<PACK_SEL, DST>();
+        }
     }
 }
 
