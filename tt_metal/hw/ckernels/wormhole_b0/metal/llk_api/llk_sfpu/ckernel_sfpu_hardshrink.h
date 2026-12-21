@@ -50,7 +50,7 @@ inline void calculate_hardshrink(std::uint32_t param0) {
     // truncation on SFPU preserves the BF16 value exactly. For FP32 inputs,
     // lambda is passed as full FP32, so both input and lambda undergo the same
     // FP32→FP19b truncation, keeping comparisons consistent.
-    sfpi::vFloat lambda = Converter::as_float(param0);
+    sfpi::vFloat lambda = load_fp32_scalar(param0);
     // Two rows per body: the second row's store also advances Dest (see ckernel_sfpu_row_pair.h).
     // The add that forms each difference has a 2-cycle result shadow before its SFPSETCC; row 1's
     // setsgn/add are independent of row 0, so they fill row 0's shadow.

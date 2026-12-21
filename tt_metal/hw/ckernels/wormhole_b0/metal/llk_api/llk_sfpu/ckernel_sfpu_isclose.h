@@ -46,8 +46,8 @@ inline void calculate_sfpu_isclose(
     // reads it as a register operand instead of re-materialising it per use.
     const sfpi::vInt inf_bits = sfpi::vConstIntPrgm1;
 
-    const sfpi::vFloat atol = Converter::as_float(atol_bits);
-    const sfpi::vFloat rtol = Converter::as_float(rtol_bits);
+    const sfpi::vFloat atol = load_fp32_scalar(atol_bits);
+    const sfpi::vFloat rtol = load_fp32_scalar(rtol_bits);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

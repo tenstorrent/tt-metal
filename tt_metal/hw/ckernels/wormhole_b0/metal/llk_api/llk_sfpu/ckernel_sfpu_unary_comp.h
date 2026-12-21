@@ -19,7 +19,7 @@ inline void unary_ne_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_ne(std::uint32_t value) {
     // SFPU microcode
-    sfpi::vFloat s = Converter::as_float(value);
+    sfpi::vFloat s = load_fp32_scalar(value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -39,7 +39,7 @@ inline void unary_eq_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_eq(std::uint32_t value) {
     // SFPU microcode
-    sfpi::vFloat s = Converter::as_float(value);
+    sfpi::vFloat s = load_fp32_scalar(value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -59,7 +59,7 @@ inline void unary_gt_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_gt(std::uint32_t value) {
     // SFPU microcode
-    sfpi::vFloat s = Converter::as_float(value);
+    sfpi::vFloat s = load_fp32_scalar(value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -79,7 +79,7 @@ inline void unary_lt_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_lt(std::uint32_t value) {
     // SFPU microcode
-    sfpi::vFloat s = Converter::as_float(value);
+    sfpi::vFloat s = load_fp32_scalar(value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -99,7 +99,7 @@ inline void unary_ge_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_ge(std::uint32_t value) {
     // SFPU microcode
-    sfpi::vFloat s = Converter::as_float(value);
+    sfpi::vFloat s = load_fp32_scalar(value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -123,7 +123,7 @@ inline void unary_le_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void calculate_unary_le(std::uint32_t value) {
     // SFPU microcode
-    sfpi::vFloat s = Converter::as_float(value);
+    sfpi::vFloat s = load_fp32_scalar(value);
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {

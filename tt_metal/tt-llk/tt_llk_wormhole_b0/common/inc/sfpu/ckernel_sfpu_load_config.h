@@ -20,6 +20,19 @@ inline void _sfpu_load_imm32_(const std::uint32_t dest, const std::uint32_t val)
     TT_SFPLOADI(dest, 8, (val >> 16) & 0xFFFF); // insmod == 8 will write the upper bits, and not affect the lower bits;
 }
 
+// Same bits as _sfpu_load_imm32_. A value with a zero low half is one FLOATB SFPLOADI (tt-metal#67375).
+inline void _sfpu_load_fp32_(const std::uint32_t dest, const std::uint32_t val)
+{
+    if ((val & 0xFFFFu) == 0u)
+    {
+        TT_SFPLOADI(dest, sfpi::SFPLOADI_MOD0_FLOATB, val >> 16);
+    }
+    else
+    {
+        _sfpu_load_imm32_(dest, val);
+    }
+}
+
 inline void _sfpu_load_imm16_(const std::uint32_t dest, const std::uint32_t val)
 {
     TT_SFPLOADI(dest, 2, val & 0xFFFF); // insmod == 2 will write imm16 value treated as unsigned integer, right justified and padded with zeroes on the MSBs

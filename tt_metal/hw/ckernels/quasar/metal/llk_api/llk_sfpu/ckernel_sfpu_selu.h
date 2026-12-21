@@ -19,8 +19,8 @@ inline void selu_init() { math::_reset_counters_<p_setrwc::SET_ABD_F>(); }
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_selu(uint32_t scale, uint32_t alpha) {
-    const sfpi::vFloat scale_val = Converter::as_float(scale);
-    const sfpi::vFloat scale_alpha = Converter::as_float(scale) * Converter::as_float(alpha);
+    const sfpi::vFloat scale_val = load_fp32_scalar(scale);
+    const sfpi::vFloat scale_alpha = load_fp32_scalar(scale) * load_fp32_scalar(alpha);
 // unroll 2: with expm1_cw_clamped inlined the loop body is large enough that
 // partial unroll outperforms both full (unroll 8) and no-unroll (~0.8us on WH)
 #pragma GCC unroll 2

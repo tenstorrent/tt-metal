@@ -58,6 +58,11 @@ inline void _calculate_relu_() {
 }
 
 inline void _relu_load_threshold_(const std::uint32_t threshold) {
+    // A zero low half is a bf16: one FLOATB SFPLOADI writes the same bits as the pair below (tt-metal#67375).
+    if ((threshold & 0xFFFFu) == 0u) {
+        TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_FLOATB, threshold >> 16);
+        return;
+    }
     TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_LOWER, threshold & 0xFFFF);
     TT_SFPLOADI(p_sfpu::LREG2, sfpi::SFPLOADI_MOD0_UPPER, threshold >> 16);
 }

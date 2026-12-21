@@ -16,7 +16,7 @@ namespace ckernel::sfpu {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_(const float value) {
     // SFPU microcode
-    sfpi::vFloat fill_val = value;
+    sfpi::vFloat fill_val = load_fp32_scalar(value);
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::dst_reg[0] = fill_val;
@@ -49,7 +49,7 @@ inline void _calculate_fill_int_(const std::uint32_t value) {
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 inline void _calculate_fill_bitcast_(const std::uint32_t value_bit_mask) {
     // SFPU microcode
-    sfpi::vFloat fill_val = Converter::as_float(value_bit_mask);
+    sfpi::vFloat fill_val = load_fp32_scalar(value_bit_mask);
 
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::dst_reg[0] = fill_val;

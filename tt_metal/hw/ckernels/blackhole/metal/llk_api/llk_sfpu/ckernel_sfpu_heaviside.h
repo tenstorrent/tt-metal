@@ -19,7 +19,7 @@ inline void heaviside_init() { math::reset_counters(p_setrwc::SET_ABD_F); }
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_heaviside(uint value) {
     // SFPU microcode
-    vFloat s = Converter::as_float(value);
+    vFloat s = load_fp32_scalar(value);
 
 #pragma GCC unroll 0
     for (int d = 0; d < ITERATIONS; d++) {

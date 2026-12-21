@@ -29,9 +29,9 @@ inline void calculate_add_rsqrt(uint32_t param0) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         sfpi::vFloat x_plus_addend;
         if constexpr (INPUT_SCALE == 0x3f800000u) {
-            x_plus_addend = x + Converter::as_float(param0);
+            x_plus_addend = x + load_fp32_scalar(param0);
         } else {
-            x_plus_addend = x * Converter::as_float(INPUT_SCALE) + Converter::as_float(param0);
+            x_plus_addend = x * load_fp32_scalar(INPUT_SCALE) + load_fp32_scalar(param0);
         }
 
         // Use the rsqrt body function (RECIPROCAL=true for rsqrt)
