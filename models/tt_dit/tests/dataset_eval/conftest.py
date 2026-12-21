@@ -34,11 +34,6 @@ targets_setup = {
         "hf_id": "black-forest-labs/FLUX.1-dev",
         "num_inference_steps": 28,
         "pipeline": Flux1Pipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 50000000,
-        },
         "accuracy": {
             "5000": {"fid_valid_range": [28.14067, 29.8814518462], "clip_valid_range": [29.7014, 31.538728604]},
             "500": {"fid_valid_range": [82.37143, 87.46692665980001], "clip_valid_range": [29.79258, 31.6355489988]},
@@ -49,11 +44,6 @@ targets_setup = {
         "hf_id": "black-forest-labs/FLUX.1-schnell",
         "num_inference_steps": 4,
         "pipeline": Flux1Pipeline,
-        "device_params": {
-            "fabric_config": ttnn.FabricConfig.FABRIC_1D,
-            "l1_small_size": 32768,
-            "trace_region_size": 50000000,
-        },
         "accuracy": {
             "5000": {
                 "fid_valid_range": [22.195637, 23.568659104820004],
