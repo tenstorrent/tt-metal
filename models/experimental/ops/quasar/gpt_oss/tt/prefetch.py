@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import os
 
+import torch
 from loguru import logger
 
 import ttnn
@@ -46,6 +47,10 @@ from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import is_mx_dtyp
 NUM_PREFETCH_NODES = 2
 _NODES_ENV = "GPT_OSS_PREFETCH_NODES"
 _DRAM_BANKS_ENV = "GPT_OSS_PREFETCH_DRAM_BANKS"
+_ZERO_SYNC_ENV = "GPT_OSS_PREFETCH_ZERO_SYNC"
+_MASK_SLOTS_ENV = "GPT_OSS_PREFETCH_MASK_SLOTS"
+_DEFAULT_MASK_RING_SLOTS = 128
+_OP_SIGNAL_ID = 0
 _TILE = 32
 # Two K-blocks have to sit in the pipe while the matmul still has L1 for its own buffers.
 _RING_BUDGET = 1 << 20
@@ -81,6 +86,31 @@ def sparse_matmul_prefetch_enabled() -> bool:
 
 def experimental_matmul_prefetch_enabled() -> bool:
     return _flag(_EXPERIMENTAL_FLAG)
+
+
+def zero_sync_enabled() -> bool:
+    """Whether ``sparse_matmul`` orders masks via hardware op signals + persistent DRAM slots.
+
+    Enabled by default when ``signal_tensor_prefetcher`` and ``queue_tensor_prefetcher_wait_for_signal``
+    are available so prefetched decode needs zero host ``synchronize_device`` calls and can be trace-captured.
+    Set ``GPT_OSS_PREFETCH_ZERO_SYNC=0`` to fall back to host synchronization.
+    """
+    raw = os.environ.get(_ZERO_SYNC_ENV, "").strip().lower()
+    if raw in {"0", "false", "no"}:
+        return False
+    return hasattr(ttnn.experimental, "signal_tensor_prefetcher") and hasattr(
+        ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal"
+    )
+
+
+def _mask_ring_slots() -> int:
+    raw = os.environ.get(_MASK_SLOTS_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_MASK_RING_SLOTS
+    slots = int(raw)
+    if slots < 1:
+        raise ValueError(f"{_MASK_SLOTS_ENV} must be >= 1, got {slots}")
+    return slots
 
 
 def cache_dir_suffix(device) -> str:
@@ -148,6 +178,53 @@ class _Session:
         self.required_ring = 0
         self.receivers: list[tuple[int, int]] = []
         self.grid: tuple[int, int] = (1, 1)
+        self.mask_rings: dict[tuple[tuple[int, ...], object], list] = {}
+        self.mask_cursors: dict[tuple[tuple[int, ...], object], int] = {}
+
+    def next_mask_slot(self, shape: tuple[int, ...], dtype):
+        """Return the next persistent DRAM ROW_MAJOR mask slot for ``(shape, dtype)``.
+
+        Slots are allocated once during eager warmup and kept allocated until ``stop()``, so their
+        device addresses never change or get reused during trace capture / replay.
+        """
+        key = (shape, dtype)
+        ring = self.mask_rings.get(key)
+        if ring is None:
+            num_slots = _mask_ring_slots()
+            zeros = torch.zeros(shape, dtype=torch.bfloat16)
+            ring = [
+                ttnn.from_torch(
+                    zeros,
+                    device=self.device,
+                    dtype=dtype,
+                    layout=ttnn.ROW_MAJOR_LAYOUT,
+                    memory_config=ttnn.DRAM_MEMORY_CONFIG,
+                )
+                for _ in range(num_slots)
+            ]
+            self.mask_rings[key] = ring
+            self.mask_cursors[key] = 0
+        idx = self.mask_cursors[key]
+        self.mask_cursors[key] = (idx + 1) % len(ring)
+        return ring[idx]
+
+    def release_masks(self) -> None:
+        for ring in self.mask_rings.values():
+            for slot in ring:
+                if slot.is_allocated():
+                    slot.deallocate(True)
+        self.mask_rings.clear()
+        self.mask_cursors.clear()
+
+
+def _stage_mask_zero_sync(device, session: _Session, mask):
+    """Copy a 1-row sparsity mask into a persistent DRAM slot and order the prefetcher with an op signal."""
+    shape = tuple(int(d) for d in mask.shape)
+    slot = session.next_mask_slot(shape, mask.dtype)
+    ttnn.copy(mask, slot)
+    ttnn.experimental.signal_tensor_prefetcher(device, _OP_SIGNAL_ID)
+    ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, _OP_SIGNAL_ID, capture_into_trace=True)
+    return slot
 
 
 def _align_mxfp4_input_a(input_a, weight, kwargs):
@@ -182,22 +259,50 @@ def sparse_matmul(input_a, input_b, **kwargs):
         program_config = _sparse_program_config(caller_config, weight)
         _ensure_started(device)
         pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
-        # The prefetcher reads the mask from device memory on its own schedule, after this call has returned, not in
-        # command-queue order. A mask this function makes (a DRAM copy or a per-group slice) must therefore stay
-        # allocated until the device is idle, or a later allocation can reuse its address and the prefetcher reads
-        # another mask: the number of experts then differs from nnz and the kernels deadlock.
-        temporaries = []
+        session = _sessions[id(device)]
         sparsity = kwargs.pop("sparsity")
+        groups = 1
+        for i in range(len(input_a.shape) - 2):
+            groups *= input_a.shape[i]
+
+        if zero_sync_enabled():
+            if groups == 1 or kwargs.get("is_input_a_sparse", False):
+                staged = _stage_mask_zero_sync(device, session, sparsity)
+                return _sparse_matmul_in_row_chunks(
+                    input_a, weight, staged, caller_config, program_config, pipes, device, kwargs
+                )
+            a_shape = input_a.shape
+            nnz = _split_nnz(kwargs.pop("nnz", None), groups)
+            outs = []
+            for g in range(groups):
+                a_g = ttnn.slice(input_a, [0, g, 0, 0], [1, g + 1, a_shape[-2], a_shape[-1]])
+                row = ttnn.slice(sparsity, [0, 0, g, 0], [1, 1, g + 1, sparsity.shape[-1]])
+                s_g = _stage_mask_zero_sync(device, session, row)
+                row.deallocate(True)
+                outs.append(
+                    ttnn.sparse_matmul(
+                        a_g,
+                        weight,
+                        sparsity=s_g,
+                        nnz=nnz,
+                        program_config=program_config,
+                        prefetcher_pipes=pipes,
+                        **kwargs,
+                    )
+                )
+                a_g.deallocate(True)
+            out = ttnn.concat(outs, dim=1, memory_config=kwargs.get("memory_config"))
+            for o in outs:
+                o.deallocate(True)
+            return out
+
+        # Legacy host-sync fallback (GPT_OSS_PREFETCH_ZERO_SYNC=0 or older runtime without op signals).
+        temporaries = []
         moved = _dram_mask(sparsity)
         if moved is not sparsity:
             temporaries.append(moved)
         sparsity = moved
-        # The mask may have been written by an earlier op (a repeat, a slice, the copy above) that has not run yet.
-        # The prefetcher reads it as soon as the request is queued, so it must be complete first.
         ttnn.synchronize_device(device)
-        groups = 1
-        for i in range(len(input_a.shape) - 2):
-            groups *= input_a.shape[i]
         if groups == 1 or kwargs.get("is_input_a_sparse", False):
             out = _sparse_matmul_in_row_chunks(
                 input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs
@@ -419,6 +524,7 @@ def stop(device=None) -> None:
         if session is None or not session.started:
             continue
         ttnn.experimental.stop_tensor_prefetcher(session.device)
+        session.release_masks()
         session.started = False
         session.pipes = None
         session.space = None
