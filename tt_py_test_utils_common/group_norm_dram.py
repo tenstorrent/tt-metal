@@ -41,6 +41,9 @@ def run_group_norm_DRAM(
     grid_size = ttnn.CoreGrid(y=cores_y, x=cores_x)
     if specify_grid:
         #   Use the explicit user-chosen grid.
+        available = device.compute_with_storage_grid_size()
+        if cores_x > available.x or cores_y > available.y:
+            pytest.skip(f"needs a {cores_x}x{cores_y} grid; device grid is {available.x}x{available.y}")
         grid_for_params = grid_size
     else:
         # Exercises the C++ automatic grid selection.

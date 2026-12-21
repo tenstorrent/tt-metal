@@ -9,8 +9,8 @@ import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
-from tt_py_test_utils_common.utility_functions import run_for_wormhole_b0_or_blackhole
 from tests.ttnn.unit_tests.operations.fused.test_group_norm import DEVICE_PARAMS_L1_SMALL_SIZE
+from tests.ttnn.unit_tests.operations.fused.group_norm_test_utils import gn_mask_dtype
 
 
 @pytest.fixture
@@ -20,14 +20,17 @@ def enabled_program_cache(device):
     device.disable_and_clear_program_cache()
 
 
-@run_for_wormhole_b0_or_blackhole()
 @pytest.mark.parametrize("base, amplitude", [(1.0, 0.01), (10.0, 0.05)])
+# Block-sharded with channels split across grid_x; 2x1 fits the smallest Quasar grid.
+@pytest.mark.parametrize("C, grid_y, grid_x", [(1280, 8, 8), (256, 1, 2)], ids=["8x8-C1280", "1x2-C256"])
 @pytest.mark.parametrize("device_params", DEVICE_PARAMS_L1_SMALL_SIZE, indirect=True)
-def test_group_norm_stable_stats_translation_stability(device, base, amplitude):
+def test_group_norm_stable_stats_translation_stability(device, base, amplitude, C, grid_y, grid_x):
     """Preserve low BF16 group variance in the presence of a shared input offset."""
+    if device.core_grid.y < grid_y or device.core_grid.x < grid_x:
+        pytest.skip(f"device grid too small for {grid_y}x{grid_x}")
     torch.manual_seed(7)
-    N, C, H, W, num_groups = 1, 1280, 32, 32, 32
-    grid = ttnn.CoreGrid(y=8, x=8)
+    N, H, W, num_groups = 1, 32, 32, 32
+    grid = ttnn.CoreGrid(y=grid_y, x=grid_x)
 
     torch_input = (base + amplitude * torch.randn((N, C, H, W))).to(torch.bfloat16)
     reference = torch.nn.functional.group_norm(torch_input.float(), num_groups, eps=1e-12)
@@ -46,7 +49,7 @@ def test_group_norm_stable_stats_translation_stability(device, base, amplitude):
         memory_config=memory_config,
         device=device,
     )
-    input_mask = ttnn.create_group_norm_input_mask(C, num_groups, grid.x, ttnn.bfloat8_b)
+    input_mask = ttnn.create_group_norm_input_mask(C, num_groups, grid.x, gn_mask_dtype())
     input_mask = ttnn.to_device(input_mask, device)
 
     output = ttnn.group_norm(
@@ -73,6 +76,7 @@ def test_group_norm_stable_stats_translation_stability(device, base, amplitude):
 FP32_LARGE_OFFSET_SHARDED_CASES = [
     pytest.param(256, 1, 1, 1, id="1x1-G1"),
     pytest.param(256, 1, 1, 16, id="1x1-G16"),
+    pytest.param(512, 1, 2, 16, id="1x2-G16"),
     # 1x8 height-sharded takes at most 16 groups per core.
     pytest.param(1024, 1, 8, 16, id="1x8-G16"),
     pytest.param(1024, 4, 4, 32, id="4x4-G32"),
@@ -135,7 +139,7 @@ def test_group_norm_sharded_fp32_large_offset(device, HW, grid_y, grid_x, num_gr
         device=device,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, grid.y, ttnn.bfloat8_b), device)
+    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, grid.y, gn_mask_dtype()), device)
     if has_affine:
         gamma = ttnn.from_torch(
             ttnn.create_group_norm_weight_bias_rm(weight, C, grid.y),
@@ -230,7 +234,9 @@ def test_group_norm_sharded_optional_affine_program_cache(
         )
 
     gamma, beta = make_parameter(weight), make_parameter(bias)
-    input_mask = ttnn.to_device(ttnn.create_group_norm_input_mask(channels, num_groups, grid.y, mask_dtype), device)
+    input_mask = ttnn.to_device(
+        ttnn.create_group_norm_input_mask(channels, num_groups, grid.y, gn_mask_dtype(mask_dtype)), device
+    )
     shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_size - 1, grid_size - 1))})
     memory_config = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.HEIGHT_SHARDED if grid_size == 1 else ttnn.TensorMemoryLayout.BLOCK_SHARDED,

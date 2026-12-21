@@ -10,6 +10,7 @@ import ttnn
 
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
 from tt_py_test_utils_common.utility_functions import run_for_blackhole
+from tests.ttnn.unit_tests.operations.fused.group_norm_test_utils import gn_mask_dtype, skip_if_grid_too_small
 
 import tests.ttnn.unit_tests.operations.fused.test_group_norm as base
 from tests.ttnn.nightly.unit_tests.operations.fused.utility_functions import ttnn_group_norm, ttnn_group_norm_in_place
@@ -141,7 +142,7 @@ def test_group_norm_sharded_ex_external_cb_gap(device, specify_grid):
         memory_config=ttnn.L1_MEMORY_CONFIG,
     )
 
-    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, ttnn.DataType.BFLOAT8_B)
+    input_mask_tensor = ttnn.create_group_norm_input_mask(C, num_groups, grid_size.y, gn_mask_dtype())
     input_mask_tensor = ttnn.to_device(input_mask_tensor, device)
 
     gamma = ttnn.create_group_norm_weight_bias_rm(torch_weight, C, grid_size.y)
@@ -443,7 +444,8 @@ def test_group_norm_sharded_two_pass_fp32_row_major_matches_tile(
         packer_l1_acc=False,
     )
     grid = ttnn.CoreGrid(y=grid_y, x=grid_x)
-    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, grid.y, ttnn.DataType.BFLOAT8_B), device)
+    skip_if_grid_too_small(device, grid)
+    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, grid.y, gn_mask_dtype()), device)
     gamma = ttnn.create_group_norm_weight_bias_rm(w, C, grid.y)
     beta = ttnn.create_group_norm_weight_bias_rm(b, C, grid.y)
     gt = ttnn.from_torch(
@@ -493,3 +495,99 @@ def test_group_norm_sharded_two_pass_fp32_row_major_matches_tile(
     logger.debug(f"relative RMS error: ROW_MAJOR input {err_rm:.3e}, TILE input {err_tile:.3e}")
     assert err_tile < 5e-3
     assert err_rm < 2 * err_tile + 1e-4, f"ROW_MAJOR input error {err_rm:.3e} vs TILE input {err_tile:.3e}"
+
+
+# (N, C, H*W, num_groups, shard). Two cores side by side, so these run on the smallest Quasar grid too.
+# "height": H*W split across the two cores. "block": channels split across x (ROW_MAJOR orientation),
+# so the two cores exchange statistics for the same rows.
+WELFORD_TWO_CORE_CASES = [
+    # 24 channels per group: groups cross tile boundaries.
+    pytest.param(1, 96, 256, 4, "height", id="height-C96-G4"),
+    # One batch per core.
+    pytest.param(2, 64, 64, 8, "height", id="height-N2-C64-G8"),
+    # 48 channels per group, 96 channels per core: groups cross tile boundaries within each core.
+    pytest.param(1, 192, 64, 4, "block", id="block-C192-G4"),
+    pytest.param(2, 128, 64, 8, "block", id="block-N2-C128-G8"),
+]
+
+
+@pytest.mark.parametrize("N, C, HW, num_groups, shard", WELFORD_TWO_CORE_CASES)
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT], ids=["row_major", "tile"])
+# bf16_fp32_dest is the use_welford default, and the only bf16 case that runs the SFPU local statistics combine.
+@pytest.mark.parametrize(
+    "in_dtype, fp32_dest_acc_en",
+    [(ttnn.bfloat16, False), (ttnn.bfloat16, True), (ttnn.float32, True)],
+    ids=["bf16", "bf16_fp32_dest", "fp32"],
+)
+def test_group_norm_welford_two_core(device, N, C, HW, num_groups, shard, layout, in_dtype, fp32_dest_acc_en):
+    grid = ttnn.CoreGrid(y=1, x=2)
+    skip_if_grid_too_small(device, grid)
+    torch.manual_seed(0)
+    # A per-channel offset gives each group its own mean, so statistics mixed up between groups show.
+    x = torch.randn(N, C, 1, HW) * 3 + torch.arange(C).float().view(1, C, 1, 1) * 0.1
+    w = torch.rand(C) + 0.5
+    b = torch.rand(C) - 0.5
+    torch_dtype = torch.float32 if in_dtype == ttnn.float32 else torch.bfloat16
+    x = x.to(torch_dtype).float()
+    ref = torch.nn.functional.group_norm(x, num_groups, weight=w, bias=b).permute(0, 2, 3, 1).reshape(N, 1, HW, C)
+
+    channel_cores = 2 if shard == "block" else 1
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
+    if shard == "block":
+        shard_spec = ttnn.ShardSpec(shard_grid, (N * HW, C // 2), ttnn.ShardOrientation.ROW_MAJOR)
+        mem_layout = ttnn.TensorMemoryLayout.BLOCK_SHARDED
+    else:
+        shard_spec = ttnn.ShardSpec(shard_grid, (N * HW // 2, C), ttnn.ShardOrientation.ROW_MAJOR)
+        mem_layout = ttnn.TensorMemoryLayout.HEIGHT_SHARDED
+    mem = ttnn.MemoryConfig(mem_layout, ttnn.BufferType.L1, shard_spec)
+
+    xt = ttnn.from_torch(
+        x.permute(0, 2, 3, 1).reshape(N, 1, HW, C), dtype=in_dtype, layout=layout, device=device, memory_config=mem
+    )
+    mask = ttnn.to_device(ttnn.create_group_norm_input_mask(C, num_groups, channel_cores, gn_mask_dtype()), device)
+    gt = ttnn.from_torch(
+        ttnn.create_group_norm_weight_bias_rm(w, C, channel_cores),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+    bt = ttnn.from_torch(
+        ttnn.create_group_norm_weight_bias_rm(b, C, channel_cores),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+    )
+    ck = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+        packer_l1_acc=False,
+    )
+    out = ttnn.group_norm(
+        xt,
+        num_groups=num_groups,
+        input_mask=mask,
+        weight=gt,
+        bias=bt,
+        memory_config=mem,
+        core_grid=grid,
+        compute_kernel_config=ck,
+        use_welford=True,
+        output_layout=layout,
+        inplace=(layout == ttnn.ROW_MAJOR_LAYOUT),  # in-place needs sharded ROW_MAJOR
+    )
+    out = ttnn.to_torch(ttnn.from_device(ttnn.to_memory_config(out, ttnn.DRAM_MEMORY_CONFIG))).float()
+    out = out.reshape(ref.shape)
+
+    # PCC ignores a constant scale or offset, so atol also bounds the absolute error. Each bound sits ~1.4x
+    # above the worst value seen on WH and Quasar across these cases.
+    if in_dtype == ttnn.float32:
+        atol, frobenius_threshold = 0.035, 0.003
+    elif fp32_dest_acc_en:
+        atol, frobenius_threshold = 0.09, 0.015
+    else:
+        atol, frobenius_threshold = 0.18, 0.03
+    assert_numeric_metrics(
+        ref, out, pcc_threshold=0.9995, rtol=0.05, atol=atol, frobenius_threshold=frobenius_threshold
+    )
