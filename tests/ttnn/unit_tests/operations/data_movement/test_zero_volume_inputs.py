@@ -51,10 +51,13 @@ def test_permute_row_major_zero_last_dim_kept(device):
     assert list(out.shape) == [1, 16, 2, 0]
 
 
+# 8- and 16-wide bfloat16 rows are 16 and 32 B. A row below the DRAM alignment (32 B on Wormhole, 64 B on Blackhole)
+# makes concat transpose to [1, 1, width, 0] and concatenate along dim -2, which the concat device op itself runs.
+@pytest.mark.parametrize("width", [8, 16])
 @pytest.mark.parametrize("layout", [TILE, RM], ids=["tile", "rm"])
-def test_concat_last_dim_zero_height(device, layout):
-    xs = [_to_device(device, _ints([1, 1, 0, 16], i), layout) for i in range(2)]
-    assert list(ttnn.concat(xs, dim=-1).shape) == [1, 1, 0, 32]
+def test_concat_last_dim_zero_height(device, layout, width):
+    xs = [_to_device(device, _ints([1, 1, 0, width], i), layout) for i in range(2)]
+    assert list(ttnn.concat(xs, dim=-1).shape) == [1, 1, 0, 2 * width]
 
 
 def test_embedding_row_major_zero_width_weight(device):
