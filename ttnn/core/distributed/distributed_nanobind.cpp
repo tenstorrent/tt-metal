@@ -1771,6 +1771,26 @@ void py_module(nb::module_& mod) {
                 CoreCoord: The virtual NoC coordinate for the selected device.
         )doc");
     m_experimental.def(
+        "get_idle_ethernet_core_free_l1_size",
+        &tt::tt_metal::experimental::Device::get_idle_ethernet_core_free_l1_size,
+        nb::arg("mesh_device"),
+        nb::arg("mesh_coord"),
+        nb::arg("logical_core"),
+        R"doc(
+            Largest free L1 range, in bytes, of an idle Ethernet core: what one socket buffer or global
+            semaphore there can take. 0 when a tt-metal service holds the core.
+
+            Experimental API; may change.
+
+            Args:
+                mesh_device (MeshDevice): Mesh device.
+                mesh_coord (MeshCoordinate): Coordinate of a chip this rank drives.
+                logical_core (CoreCoord): Logical idle Ethernet core on that chip.
+
+            Returns:
+                int: Free bytes.
+        )doc");
+    m_experimental.def(
         "get_owner_rank",
         &tt::tt_metal::experimental::get_owner_rank,
         nb::arg("mesh_device"),

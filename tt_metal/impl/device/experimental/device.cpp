@@ -144,6 +144,24 @@ std::vector<CoreCoord> get_available_idle_ethernet_cores(
     return cores;
 }
 
+uint32_t get_idle_ethernet_core_free_l1_size(
+    distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& mesh_coord,
+    const CoreCoord& logical_core) {
+    auto& mesh_device_impl = mesh_device.impl();
+    TT_FATAL(
+        mesh_device_impl.is_local(mesh_coord),
+        "get_idle_ethernet_core_free_l1_size: MeshCoordinate {} maps to a device this rank does not drive",
+        mesh_coord);
+    const IDevice* device = mesh_device_impl.get_device(mesh_coord);
+    TT_FATAL(
+        device->get_inactive_ethernet_cores().contains(logical_core),
+        "get_idle_ethernet_core_free_l1_size: {} is not an idle Ethernet core of device {}",
+        logical_core.str(),
+        device->id());
+    return mesh_device_impl.idle_eth_l1_arena().largest_free_range({.chip = device->id(), .core = logical_core});
+}
+
 CoreCoord ethernet_core_from_logical_core(
     distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinate& mesh_coord,

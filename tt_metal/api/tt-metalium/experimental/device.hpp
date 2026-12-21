@@ -69,6 +69,11 @@ CoreCoord worker_core_from_logical_core(
 std::vector<CoreCoord> get_available_idle_ethernet_cores(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord);
 
+// Largest free L1 range of an available idle Ethernet core.
+// This API is experimental and may evolve into a stable Device API in the future
+uint32_t get_idle_ethernet_core_free_l1_size(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord, const CoreCoord& logical_core);
+
 // Virtual NoC coordinate of a logical Ethernet core.
 // This API is experimental and may evolve into a stable Device API in the future
 CoreCoord ethernet_core_from_logical_core(

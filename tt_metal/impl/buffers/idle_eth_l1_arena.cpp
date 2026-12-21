@@ -98,6 +98,24 @@ bool IdleEthL1Arena::is_free(const IdleEthCore& core) const {
     return it == live_.end() || it->second.empty();
 }
 
+uint32_t IdleEthL1Arena::largest_free_range(const IdleEthCore& core) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto it = live_.find(core);
+    if (it == live_.end()) {
+        return size_;
+    }
+    DeviceAddr start = base_;
+    uint32_t largest = 0;
+    for (const LiveRange& range : it->second) {
+        if (!range.owner.empty()) {
+            return 0;
+        }
+        largest = std::max(largest, static_cast<uint32_t>(range.base - start));
+        start = range.base + range.size;
+    }
+    return std::max(largest, static_cast<uint32_t>(base_ + size_ - start));
+}
+
 void IdleEthL1Arena::release(DeviceAddr base, const std::vector<IdleEthCore>& cores) {
     std::lock_guard<std::mutex> lock(mutex_);
     for (const IdleEthCore& core : cores) {

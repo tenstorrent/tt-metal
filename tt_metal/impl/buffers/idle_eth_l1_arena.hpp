@@ -83,6 +83,8 @@ public:
     bool is_reserved(const IdleEthCore& core) const;
     // Whether nothing lives on `core`.
     bool is_free(const IdleEthCore& core) const;
+    // Largest free range on `core`; 0 if reserved.
+    uint32_t largest_free_range(const IdleEthCore& core) const;
 
 private:
     friend class IdleEthL1Allocation;
