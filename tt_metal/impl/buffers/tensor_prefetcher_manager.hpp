@@ -324,6 +324,7 @@ private:
     // Base (local DRISC L1) of the kTensorPrefetcherSelectorScratchBytes a selector page is read into;
     // uniform across all sender cores.
     uint32_t selector_scratch_l1_addr_ = 0;
+    uint32_t tp_prof_l1_addr_ = 0;  // (automatmul GCB11 TT_TP_PROF: the round counters' 64 B)
     // Distance between consecutive signal slots. The slots hold one uint32 each but are
     // spaced a full L1 alignment apart: each CQ fence slot is the destination of its own dispatcher
     // write, and a dispatch write only lands on an L1-aligned address. Packed 4 bytes

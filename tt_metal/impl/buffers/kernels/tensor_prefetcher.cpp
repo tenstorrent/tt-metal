@@ -52,6 +52,22 @@ using tt::tt_metal::TensorPrefetcherTensorLayout;
 #define PROF_ACC(acc, t_end, t_start) acc += (t_end) - (t_start)
 #define PROF_INC(counter) ++counter
 #define PROF_DUMP(tag, val) WATCHER_RING_BUFFER_PUSH(((tag) << 24) | ((val) & 0x00FFFFFFu))
+#elif defined(TT_TP_PROF_L1)
+// (automatmul GCB11 measurement hook, host env TT_TP_PROF: the same counters, summed over requests into 16 words of
+// this core's L1 at TT_TP_PROF_L1 (word 0 the core's NoC x | y << 8, then tag & 0xF), posted to a worker core after
+// every request (TT_TP_PROF_DST at TT_TP_PROF_X / _Y, 64 B per sender))
+#include "internal/tt-1xx/risc_common.h"
+#define PROF_DECL_ACC(name) uint32_t name = 0
+#define PROF_DECL_TS(name) uint32_t name = 0
+#define PROF_TICK(x) x = get_timestamp_32b()
+#define PROF_ACC(acc, t_end, t_start) acc += (t_end) - (t_start)
+#define PROF_INC(counter) ++counter
+#define PROF_DUMP(tag, val)                                                                       \
+    do {                                                                                          \
+        if (((tag) >> 4) == 0xAu) {                                                               \
+            reinterpret_cast<volatile tt_l1_ptr uint32_t*>(TT_TP_PROF_L1)[(tag) & 0xFu] += (val); \
+        }                                                                                         \
+    } while (0)
 #else
 #define PROF_DECL_ACC(name)
 #define PROF_DECL_TS(name)
@@ -161,6 +177,43 @@ FORCE_INLINE void prefetcher_finalize_block(PipeSender& snd, uint32_t bytes_per_
     snd.fifo_wr_ptr = next_wr_ptr;
 }
 
+#ifdef TT_TP_XPIPE
+// (automatmul GCB11 prototype, host env TT_TP_XPIPE: pipelining across rounds) prefetcher_finalize_block in two
+// halves. The bookkeeping half (local SENT counters, the write cursor) runs at the round's end, so the next round's
+// poll sees this round's entries as taken (conservative: nothing is credited yet); the credit half (the remote
+// semaphore incs) runs after this round's posted writes are flushed, as before.
+FORCE_INLINE uint32_t prefetcher_advance_block(PipeSender& snd, uint32_t bytes_per_recv) {
+    const experimental::PipeSenderCtx& ctx = snd.ctx;
+    uint32_t len_bytes = bytes_per_recv;
+    uint32_t next_wr_ptr = snd.fifo_wr_ptr + bytes_per_recv;
+    if (next_wr_ptr >= snd.fifo_limit) {
+        len_bytes += ctx.fifo_start_addr + ctx.ring_bytes - snd.fifo_limit;
+        next_wr_ptr = ctx.fifo_start_addr + (next_wr_ptr - snd.fifo_limit);
+    }
+    const uint32_t credit_units = len_bytes / L1_ALIGNMENT;
+    volatile tt_l1_ptr uint32_t* local_sent = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctx.local_sent_base);
+    for (uint32_t i = 0; i < ctx.num_receivers; ++i) {
+        *local_sent += credit_units;
+        local_sent += L1_ALIGNMENT / sizeof(uint32_t);
+    }
+    snd.fifo_wr_ptr = next_wr_ptr;
+    return credit_units;
+}
+
+FORCE_INLINE void prefetcher_credit_block(const PipeSender& snd, uint32_t credit_units, uint8_t noc) {
+    const experimental::PipeSenderCtx& ctx = snd.ctx;
+    uint32_t remote_sent = ctx.remote_sent_base;
+    volatile tt_l1_ptr uint32_t* recv_xy_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ctx.receiver_noc_xy_ptr);
+    for (uint32_t i = 0; i < ctx.num_receivers; ++i) {
+        const uint32_t remote_noc_xy =
+            uint32_t(NOC_XY_ENCODING(DYNAMIC_NOC_X(noc, recv_xy_ptr[0]), DYNAMIC_NOC_Y(noc, recv_xy_ptr[1])));
+        noc_semaphore_inc<true>(get_noc_addr_helper(remote_noc_xy, remote_sent), credit_units, noc);
+        remote_sent += L1_ALIGNMENT;
+        recv_xy_ptr += 2;
+    }
+}
+#endif
+
 // Load the pipe whose sender config page is at `config_page_addr`. The write cursor comes from that
 // page, where every receiver has a durable copy beside its credit counters; delivery credits them
 // all alike, so receiver 0's is representative. That holds under the streaming rotation too -- it
@@ -248,9 +301,24 @@ void kernel_main() {
         }
     }
 
+#ifdef TT_TP_PROF_L1
+    {  // (GCB11 TT_TP_PROF) zero this sender's counters, word 0 = its NoC x | y << 8
+        volatile tt_l1_ptr uint32_t* pw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(TT_TP_PROF_L1);
+        for (uint32_t i = 0; i < 16; ++i) {
+            pw[i] = 0;
+        }
+        pw[0] = uint32_t(my_x[noc_index]) | (uint32_t(my_y[noc_index]) << 8);
+    }
+#endif
     // ---- Request loop ----
     while (true) {
+#ifdef TT_TP_PROF_L1
+        const uint32_t tp_w0 = get_timestamp_32b();
+#endif
         socket_wait_for_pages(socket, 1);
+#ifdef TT_TP_PROF_L1
+        const uint32_t tp_w1 = get_timestamp_32b();
+#endif
 
         volatile tt_l1_ptr TensorPrefetcherRequestHeader* req =
             reinterpret_cast<volatile tt_l1_ptr TensorPrefetcherRequestHeader*>(socket.read_ptr);
@@ -576,6 +644,17 @@ void kernel_main() {
                     constexpr uint32_t slot_addrs[3] = {stage_slot_0, stage_slot_1, stage_slot_2};
 
                     uint32_t pages_sent_global = 0;
+#ifdef TT_TP_XPIPE
+                    // (GCB11 TT_TP_XPIPE) chunk slots count on across rounds (xg = the chunks of earlier rounds),
+                    // and a round of at most two chunks leaves its flush and credits (xpend units per receiver)
+                    // to the next round, which first issues its own chunk 0 into the third slot (free: its last
+                    // writes were flushed one round ago), so that DMA overlaps the drain, the credits and the poll
+                    uint32_t xg = 0;
+                    uint32_t xpend = 0;
+#define TP_SLOT(c) ((xg + (c)) % 3u)
+#else
+#define TP_SLOT(c) ((c) % 3u)
+#endif
 
                     while (pages_sent_global < t_block_count) {
                         PROF_INC(prof_rounds);
@@ -676,7 +755,7 @@ void kernel_main() {
                             if (cb > max_chunk_bytes) {
                                 cb = max_chunk_bytes;
                             }
-                            const uint32_t idx = c % 3u;
+                            const uint32_t idx = TP_SLOT(c);
                             const uint32_t slab = tensor_base + (recv_index_base + gen_r) * t_recv_stride;
                             const bool straddles = (gen_boff < gen_wrap_boff && gen_boff + cb > gen_wrap_boff);
                             // Uniform max-chunk: a chunk that straddles the source wrap is read as two
@@ -717,13 +796,28 @@ void kernel_main() {
                             issue_chunk_dma(c);
                             PROF_TICK(t_p1);
                             PROF_ACC(prof_dma_issue, t_p1, t_p0);
+#ifdef TT_TP_XPIPE
+                            if (c == 0 && xpend != 0) {  // the previous round's flush + credits, behind chunk 0's DMA
+                                PROF_DECL_TS(t_x0);
+                                PROF_DECL_TS(t_x1);
+                                PROF_TICK(t_x0);
+                                noc_async_posted_writes_flushed();
+                                PROF_TICK(t_x1);
+                                PROF_ACC(prof_flush, t_x1, t_x0);
+                                PROF_TICK(t_x0);
+                                prefetcher_credit_block(snd, xpend, noc_index);
+                                PROF_TICK(t_x1);
+                                PROF_ACC(prof_finalize, t_x1, t_x0);
+                                xpend = 0;
+                            }
+#endif
                         }
 
                         uint32_t cur_r = uint32_t(-1);
                         uint32_t remote_noc_xy = 0;
                         for (uint32_t gc = 0; gc < total_chunks_round; ++gc) {
                             PROF_INC(prof_chunks);
-                            const uint32_t idx = gc % 3u;
+                            const uint32_t idx = TP_SLOT(gc);
                             const uint32_t r = desc_r[idx];
                             const uint32_t byte_offset = desc_dst_off[idx];
                             const uint32_t chunk_bytes = desc_cb[idx];
@@ -774,7 +868,7 @@ void kernel_main() {
                             // ---- Enqueue chunk gc's NoC writes (posted) from slot gc%3. They drain
                             //      on the NoC while we issue+read chunk gc+2 below. ----
                             const uint32_t num_packets = chunk_bytes / t_coal_page_size;
-                            uint32_t src_addr = slot_addrs[gc % 3u];
+                            uint32_t src_addr = slot_addrs[TP_SLOT(gc)];
                             uint32_t dest_addr = fifo_snapshot + byte_offset;
                             PROF_DECL_TS(t_w0);
                             PROF_DECL_TS(t_w1);
@@ -798,6 +892,15 @@ void kernel_main() {
                             }
                         }
 
+#ifdef TT_TP_XPIPE
+                        xg += total_chunks_round;
+                        if (total_chunks_round <= 2u && pages_sent_global + B < t_block_count) {
+                            // (GCB11) deferred: bookkeeping now, flush + credits behind the next round's chunk 0
+                            xpend = prefetcher_advance_block(snd, B * t_page_bytes_per_recv);
+                            pages_sent_global += B;
+                            continue;
+                        }
+#endif
                         // ---- Final flush: drain any remaining writes before finalize bumps semaphore.
                         // (Finalize's per-receiver semaphore inc rides the same NoC VC, so a
                         // drained NIU also implies data writes are committed in-order on the wire.)
@@ -817,6 +920,7 @@ void kernel_main() {
                         PROF_ACC(prof_finalize, t_fn1, t_fn0);
                         pages_sent_global += B;
                     }
+#undef TP_SLOT
                 }
                 // Per tensor rather than per request: the next entry in this same request snaps its
                 // cursors onto its own entry grid, and that snap reads them from the page.
@@ -840,6 +944,21 @@ void kernel_main() {
         PROF_DUMP(0xAAu, prof_defer_flush);
         PROF_DUMP(0xB0u, stage_ring_size);
         PROF_DUMP(0xB1u, stage_third);
+#ifdef TT_TP_PROF_L1
+        // (GCB11) 0xAB the request's cycles (socket page in -> here), 0xAC the wait for it, 0xAD requests; then the 16
+        // words to the worker core's slot (posted, flushed: one 64 B write per request)
+        PROF_DUMP(0xABu, get_timestamp_32b() - tp_w1);
+        PROF_DUMP(0xACu, tp_w1 - tp_w0);
+        PROF_DUMP(0xADu, 1u);
+        {
+            const uint32_t slot = ((uint32_t(my_x[noc_index]) & 0x1Fu) | ((uint32_t(my_y[noc_index]) & 0xFu) << 5)) * 64u;
+            const uint64_t dst = get_noc_addr_helper(
+                uint32_t(NOC_XY_ENCODING(DYNAMIC_NOC_X(noc_index, TT_TP_PROF_X), DYNAMIC_NOC_Y(noc_index, TT_TP_PROF_Y))),
+                TT_TP_PROF_DST + slot);
+            noc_async_write_one_packet</*enable_noc_tracing=*/false, /*posted=*/true>(TT_TP_PROF_L1, dst, 64u, noc_index);
+            noc_async_posted_writes_flushed();
+        }
+#endif
 
         if constexpr (mpfe_enabled && dynamic_mpfe_weighting) {
             gddr_mc_write_mpfe_weight(own_mpfe_port, ordinary_mpfe_weight);

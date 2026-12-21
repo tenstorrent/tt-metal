@@ -18,7 +18,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <map>
 #include <cstring>
 #include <deque>
 #include <iterator>
@@ -879,11 +881,25 @@ void TensorPrefetcherManager::build_and_launch_programs(
             // WATCHER_NOINLINE only takes effect in watcher builds: it lets the compiler outline the
             // FORCE_INLINE helpers there, without which the watcher's NoC checks inlined at every
             // call push this kernel past the DRISC firmware window. Other builds are unaffected.
+            std::map<std::string, std::string> tp_defines = {{"WATCHER_NOINLINE", "1"}};
+            // (automatmul GCB11 hooks, default off: TT_TP_XPIPE=1 pipelines the receiver-contiguous rounds;
+            // TT_TP_PROF=dst_addr,x,y records the round counters, posted to that worker core (virtual x, y))
+            if (const char* e = std::getenv("TT_TP_XPIPE"); e != nullptr && std::string(e) == "1") {
+                tp_defines.emplace("TT_TP_XPIPE", "1");
+            }
+            if (const char* e = std::getenv("TT_TP_PROF"); e != nullptr) {
+                uint32_t dst = 0, px = 0, py = 0;
+                TT_FATAL(std::sscanf(e, "%u,%u,%u", &dst, &px, &py) == 3, "TT_TP_PROF is dst_addr,x,y");
+                tp_defines.emplace("TT_TP_PROF_L1", std::to_string(tp_prof_l1_addr_) + "u");
+                tp_defines.emplace("TT_TP_PROF_DST", std::to_string(dst) + "u");
+                tp_defines.emplace("TT_TP_PROF_X", std::to_string(px) + "u");
+                tp_defines.emplace("TT_TP_PROF_Y", std::to_string(py) + "u");
+            }
             KernelHandle kernel_id = CreateKernel(
                 *program,
                 kKernelPath,
                 sender_logical,
-                DramConfig{.noc = NOC::NOC_0, .compile_args = compile_args, .defines = {{"WATCHER_NOINLINE", "1"}}});
+                DramConfig{.noc = NOC::NOC_0, .compile_args = compile_args, .defines = tp_defines});
 
             const uint32_t socket_addr = sockets_[d * num_senders_ + s]->get_config_buffer_address();
             // The free sender passes the op signal counts it waits for on to the bank's NOC1-endpoint sender,
@@ -1023,7 +1039,11 @@ void TensorPrefetcherManager::start(const experimental::TensorPrefetcherConfig& 
         stage_ring_base_ < kernel_region_end,
         "DRISC L1 kernel region ({} B) too small for socket buffers + stage ring",
         kernel_region_size);
-    set_stage_ring_size(kernel_region_end - stage_ring_base_, l1_alignment);
+    // (automatmul GCB11 measurement hook, env TT_TP_PROF=dst_addr,x,y: 64 B of the region's end hold the kernel's
+    // round counters; the stage ring gives them up)
+    const uint32_t tp_prof_bytes = std::getenv("TT_TP_PROF") != nullptr ? 64u : 0u;
+    tp_prof_l1_addr_ = kernel_region_end - tp_prof_bytes;
+    set_stage_ring_size(kernel_region_end - tp_prof_bytes - stage_ring_base_, l1_alignment);
     // After aligning down, make sure the ring is still big enough for at least
     // one minimal sub-chunk per slot. Catches accidental shrink-to-zero if the
     // socket carve-out ever grows past the L1 region.
