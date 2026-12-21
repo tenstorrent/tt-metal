@@ -4801,6 +4801,52 @@ tasks:
       program_builds_after_warmup_*: == 0
       ladder_lanes*_tok_s_p*: '> 0'
       ladder_lanes*_resumed_b2b_wall_ms_p*: '> 0'
+- id: SR.2
+  title: 'OWNER 2026-12-21: 4-bit vs 16-bit served KV, measured north and south: interleaved repeated runs at 4x2k / single / 8x1k, 131k and 1M, per-op statistics
+    and the gather engine drain timeline; fix only what the numbers show'
+  step: fix
+  role: fix
+  device: true
+  precheck: false
+  deps:
+  - SR.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - ttnn/ttnn/bringup/ds41
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.2_report.md
+  brief:
+    details: 'OWNER 2026-12-21: test the 4-bit served KV against the 16-bit path thoroughly; no claim without numbers. SR.1 left device at 4x2k / 1M at 92.05 (bfp4_rows)
+      vs 91.72 (bf16) in one run and -0.34 in another; the record copy is 0.6 ms cheaper than the 16-bit pack, the compressor section 0.46 ms cheaper, yet the gather
+      engine''s drain (single_gather.drain_for: the wait for the not-hidden part of the history transfer) measured 1.23 / 1.08 ms against 0.63 / 1.14 for bf16. Nothing
+      explains that yet.
+
+      MEASURE (one load, both formats allocated in it as SR.1''s tests/perf/test_sr1_served_profile.py does; no code change before the measurement):
+
+      - cells: 4x2k and single 8192 at 131072 and 1024000; 8x1k at 1024000.
+
+      - per cell, 16-bit and 4-bit INTERLEAVED (A B A B ...), at least 10 profiled runs and 10 clean wall runs a side.
+
+      - report per cell: median, min, max and the 25-75 % spread of wall and device for each side, and the difference of medians with its spread; per op (real-time
+      profiler, BRINGUP_PROFILE_OPS) the same statistics for every op whose median differs by more than its own spread, and for the record copy, the 16-bit pack and
+      every gather engine drain (per source 2 / 8 / 14).
+
+      - the drain: show when the copy and the engine''s pieces run relative to each other and to attention (device timestamps from the same profiled runs), for both
+      formats, so the difference in hidden vs exposed transfer is shown, not inferred.
+
+      EXPLAIN only what the numbers show. If 4-bit is slower anywhere beyond the spread, find the op and the reason from the timestamps and fix it (keep everything
+      that already works; no core-count or threshold rules); then repeat the same measurement on the fix. If it is at parity or faster everywhere within the spread,
+      say so with the table and change nothing.
+
+      Write results/SR.2_report.md: the tables, the timelines, the conclusion. RULES: do not touch the MoE; never tt-smi -r; rule 25; no fork suites on the 8x4; stop
+      the resident runner when done.'
+    prior_work: SR.1 (results/SR.1_report.md, tests/perf/test_sr1_served_profile.py), KC.1 A/B off side, IX.7
+  gate:
+    cmd: test -s models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.2_report.md && scripts/run_safe_pytest.sh --run-all --no-precompile
+      models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py
+    metrics: {}
 - id: KC.1
   title: 'OWNER 2026-12-21: the fused KV compressor op (pool + bf16 + norm + rope + 4-bit records in one op, branch ds41_kv_compressor_fused) behind a new switch
     COMPRESSOR_FUSED (needs COMPRESS_KV_SERVED=bfp4_rows; default off), A/B vs the stock compressor'
@@ -4809,7 +4855,7 @@ tasks:
   device: true
   precheck: false
   deps:
-  - SR.1
+  - SR.2
   probe_no_gain: owner
   ab:
     env:
