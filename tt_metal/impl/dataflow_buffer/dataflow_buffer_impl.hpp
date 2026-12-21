@@ -94,6 +94,11 @@ struct DataflowBufferImpl {
 
     // Flag to track if TC/remapper allocation has been finalized
     bool configs_finalized = false;
+    // Chosen at finalize based on the tensors the DM kernels bind.
+    uint8_t block_banks = 1;  // number of DRAM banks (1 = page order)
+    // An implicit-sync BLOCKED DM side that moves a block one entry per NoC transaction, on a ring in page order.
+    bool producer_entry_transfers = false;
+    bool consumer_entry_transfers = false;
     // Flag to track if this DFB uses remapper (set during finalization)
     bool use_remapper = false;
     // Signals who programs the remapper pairs on device

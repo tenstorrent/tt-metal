@@ -51,7 +51,7 @@ struct MoEHeadOutputs {
     Tensor shared_expert_output;  // the shared expert's reduced output: [rows / TP, H] (the owners' rows) or, with a
                                   // latent, [rows, H / TP]
     Tensor routing_rows;          // the owners' joint routing rows [RB, 64 K] uint16
-    Tensor dispatch_buffer;       // the dispatch buffer [N rows / TP, H or latent] (this chip's owned slots written)
+    Tensor dispatch_buffer;       // local BF16 rows [1, 1, S, H or latent] for dispatch
     Tensor route_words;           // the owned tokens' route words
     // the combine plan the routing planner writes (the routed experts' combine reads it)
     Tensor counts, regions, token_index, table, plan;

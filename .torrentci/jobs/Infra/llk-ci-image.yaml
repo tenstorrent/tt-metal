@@ -1,5 +1,5 @@
 ---
-# The LLK CI image (GitHub's llk-ci-tag, .github/scripts/llk-prepare-docker-images.sh and the build-llk-images action):
+# The LLK CI image (GitHub's llk-ci-tag, .github/scripts/llk-build-docker-images.sh):
 # tt-llk's own Dockerfile.base (Ubuntu 22.04) and Dockerfile.ci (its test
 # requirements) on top. Dockerfile.ci names the base by its ghcr reference; the
 # build context swaps in the base built here, as the script's FROM patch does.
