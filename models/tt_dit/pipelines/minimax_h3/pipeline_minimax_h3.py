@@ -170,7 +170,9 @@ from .policy import (
     MINIMAX_H3_STEP_CACHE_DEFAULTS,
     MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
     PRUNED_SPEED_DEFAULTS_OFF,
+    REFINE_SOUND_ENV,
     REFINE_STEPS_ENV,
+    SAMPLER_ENV,
     SOL_DEFAULT_ON_REF,
     SOL_DEFAULT_ON_T2VA,
     SOL_DEFAULT_ON_WEIGHTS,
@@ -3509,13 +3511,22 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             return None
         scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
-        sigmas = refine_sigmas(steps, refine_denoise(os.environ))
-        if self._pdd is not None:
+        if os.environ.get(REFINE_SOUND_ENV) == "first":
+            if self._pdd is not None or steps != 2 or os.environ.get(SAMPLER_ENV) != "euler":
+                raise ValueError(f"{REFINE_SOUND_ENV}=first requires two Euler refinements without PDD")
+            # Preserve the one-step joint prediction, then finish only the picture.
+            first = refine_sigmas(1, refine_denoise(os.environ))
+            # Use the inner node of the 0.25 grid to leave a short video-only correction.
+            scheduler.set_timesteps(sigmas=torch.cat((first[:1], refine_sigmas(2, 0.25)[1:])))
+            audio_scheduler.set_timesteps(sigmas=shift_sigmas(first, self.audio_shift / self.video_shift))
+            audio_scheduler.hold_clean()
+        elif self._pdd is not None:
             nodes = self._pdd_refine_nodes()
             for modality, sched in (("video", scheduler), ("audio", audio_scheduler)):
                 node_sigmas, _ = comfy_h3.pdd_plan(self._pdd["contract"], nodes, self._pdd["shifts"][modality])
                 sched.set_timesteps(sigmas=node_sigmas.to(torch.float32))
         else:
+            sigmas = refine_sigmas(steps, refine_denoise(os.environ))
             scheduler.set_timesteps(sigmas=sigmas)
             audio_scheduler.set_timesteps(sigmas=shift_sigmas(sigmas, self.audio_shift / self.video_shift))
         if self._step_endpoints(scheduler, audio_scheduler) is not None:

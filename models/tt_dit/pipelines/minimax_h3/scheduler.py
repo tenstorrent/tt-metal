@@ -65,6 +65,7 @@ class MiniMaxH3Scheduler:
         self.num_inference_steps: int | None = None
         self._step_index: int | None = None
         self._begin_index: int | None = None
+        self._hold_clean = False
 
     @property
     def shift(self) -> float:
@@ -114,7 +115,17 @@ class MiniMaxH3Scheduler:
         self.timesteps = (1.0 - sigmas[:-1]).to(device=device)
         self.num_inference_steps = int(self.timesteps.numel())
         self._step_index = None
+        self._hold_clean = False
         self._begin_index = None
+
+    def hold_clean(self) -> None:
+        """Append one evaluation at the clean endpoint while the other modality takes its last step."""
+        if self.sigmas is None or self.num_inference_steps != 1 or self.sigmas[-1] != 0 or self._step_index is not None:
+            raise ValueError("hold_clean needs a fresh one-step grid ending at zero")
+        self.sigmas = self.grid_sigmas = torch.cat((self.sigmas, self.sigmas[-1:]))
+        self.timesteps = 1.0 - self.sigmas[:-1]
+        self.num_inference_steps += 1
+        self._hold_clean = True
 
     def index_for_timestep(self, timestep: float | torch.Tensor) -> int:
         if isinstance(timestep, torch.Tensor):
@@ -170,6 +181,10 @@ class MiniMaxH3Scheduler:
         compute_dtype = torch.float32 if sample.dtype in (torch.float16, torch.bfloat16) else sample.dtype
         sigma = self.sigmas[self._step_index].to(device=sample.device, dtype=compute_dtype)
         sigma_next = self.sigmas[self._step_index + 1].to(device=sample.device, dtype=compute_dtype)
+        # A held clean endpoint has a zero update on both host and device.
+        if self._hold_clean and self._step_index == self.num_inference_steps - 1:
+            self._step_index += 1
+            return sample
         ratio = sigma_next / sigma
         prev_sample = ratio * sample.to(dtype=compute_dtype) + (1.0 - ratio) * denoised.to(dtype=compute_dtype)
 

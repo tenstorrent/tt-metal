@@ -777,7 +777,7 @@ def test_a_voice_request_decodes_its_refine_passs_sound_only_after_a_lowres_firs
 
 def test_a_request_with_a_bad_refine_sound_key_is_refused_before_any_device_work(monkeypatch, expect_error):
     prompts = _prompt_encodes(monkeypatch)  # the prompt encode is a reference request's first device call
-    with expect_error(ValueError, "MINIMAX_H3_REFINE_SOUND is 'on' or 'off', got '0'"):
+    with expect_error(ValueError, "MINIMAX_H3_REFINE_SOUND is 'on', 'first' or 'off', got '0'"):
         _voice_request(monkeypatch, {REFINE_SOUND_ENV: "0"}, ("first",))
     assert prompts == []
 
@@ -1605,3 +1605,12 @@ def test_an_adapter_names_the_weights_only_as_its_clips_were_judged(strength, tr
     pipeline.vsa_config = None  # main's sparse-attention config; None keeps dense attention
     pipeline.lora_strength, pipeline.transformer_file, pipeline._lora_digest = strength, transformer_file, "adapter"
     assert pipeline._lowres_weights() == weights
+
+
+def test_first_sound_only_selects_eros_fast_euler():
+    env = {REFINE_SOUND_ENV: "first", policy.SAMPLER_ENV: "euler"}
+    assert policy.refine_sound(env)
+    assert policy.refine_sound_listed(env, EROS_MAX_V1_TURBO, (3, 3, 2))
+    assert not policy.refine_sound_listed(env, None, (3, 3, 2))
+    assert not policy.refine_sound_listed(env, EROS_MAX_V1_TURBO, (2, 2, 2))
+    assert not policy.refine_sound_listed(env | {policy.SAMPLER_ENV: "lcm"}, EROS_MAX_V1_TURBO, (3, 3, 2))

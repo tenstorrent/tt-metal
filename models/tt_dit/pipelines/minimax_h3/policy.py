@@ -749,13 +749,15 @@ REFINE_SOUND_ON: Mapping[str, tuple[tuple[int, int, int, str], ...]] = {
 def refine_sound(env: Mapping[str, str]) -> bool:
     """Whether the refine pass after a low-res first stage gives a job its sound where it can."""
     asked = env.get(REFINE_SOUND_ENV, "on")
-    if asked not in ("on", "off"):
-        raise ValueError(f"{REFINE_SOUND_ENV} is 'on' or 'off', got {asked!r}")
-    return asked == "on"
+    if asked not in ("on", "off", "first"):
+        raise ValueError(f"{REFINE_SOUND_ENV} is 'on', 'first' or 'off', got {asked!r}")
+    return asked != "off"
 
 
 def refine_sound_listed(env: Mapping[str, str], weights: str | None, recipe: tuple[int, int, int]) -> bool:
     """Whether `REFINE_SOUND_ON` lists `recipe` (the forwards of `lcm_device_step`) and the sampler for `weights`."""
+    if env.get(REFINE_SOUND_ENV) == "first":
+        return weights == EROS_MAX_V1_TURBO and recipe == (3, 3, 2) and env.get(SAMPLER_ENV) == "euler"
     return (*recipe, env.get(SAMPLER_ENV, "euler")) in REFINE_SOUND_ON.get(weights, ())
 
 

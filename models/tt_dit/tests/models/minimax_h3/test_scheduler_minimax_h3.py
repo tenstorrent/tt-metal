@@ -279,3 +279,26 @@ def test_refine_sigmas_are_comfy_linear_quadratic_at_the_denoise(steps, denoise)
     scheduler = MiniMaxH3Scheduler(shift=VIDEO_SHIFT)
     scheduler.set_timesteps(sigmas=sigmas)  # strictly decreasing to 0, or this raises
     assert scheduler.num_inference_steps == steps
+
+
+def test_hold_clean_preserves_one_step_audio_and_resets(expect_error):
+    grid = torch.tensor([0.39, 0.0])
+    sched = MiniMaxH3Scheduler()
+    with expect_error(ValueError, "hold_clean needs a fresh one-step grid ending at zero"):
+        sched.hold_clean()
+    sched.set_timesteps(sigmas=grid)
+    sample, prediction = torch.tensor([0.8, 0.5]), torch.tensor([0.9, -0.1])
+    expected = sched.step(prediction, sched.timesteps[0], sample)
+    with expect_error(ValueError, "hold_clean needs a fresh one-step grid ending at zero"):
+        sched.hold_clean()
+    sched.set_timesteps(sigmas=grid)
+    sched.hold_clean()
+    assert sched.step_coefficient(1) == 0
+    assert sched.timesteps[1] == 1
+    with expect_error(ValueError, "hold_clean needs a fresh one-step grid ending at zero"):
+        sched.hold_clean()
+    result = sched.step(prediction, sched.timesteps[0], sample)
+    assert torch.equal(result, expected)
+    assert torch.equal(sched.step(-prediction, sched.timesteps[1], result), expected)
+    sched.set_timesteps(sigmas=grid)
+    assert torch.equal(sched.step(prediction, sched.timesteps[0], sample), expected)
