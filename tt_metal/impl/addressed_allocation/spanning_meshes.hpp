@@ -11,6 +11,7 @@
 #include <vector>
 
 #include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 #include "impl/allocator/allocator.hpp"
 
@@ -22,6 +23,18 @@ namespace tt::tt_metal {
 // sub-device manager loaded, whose allocators own L1 none of these allocators reports.
 std::vector<std::shared_ptr<const distributed::MeshDevice>> meshes_spanning_device(
     const distributed::MeshDevice& mesh, const IDevice* device, std::optional<std::string_view> what);
+
+// The allocators over the memory of the chip at `device_coord` of `mesh_device`: the chip's own first, then those of
+// meshes_spanning_device, which `meshes` keeps alive while a query reads them. Throws, naming `query`, for a coordinate
+// with another number of dimensions than the mesh or of a device this rank does not drive.
+struct AllocatorsOverChip {
+    std::vector<std::shared_ptr<const distributed::MeshDevice>> meshes;
+    std::vector<const AllocatorImpl*> allocators;
+};
+AllocatorsOverChip allocators_over_chip(
+    const distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& device_coord,
+    std::string_view query);
 
 // A placement by `own`, the allocator of `device` (a chip, or a MeshDevice and its chips), that has to stay clear of
 // what the other allocators over that memory hold. No allocator's lock covers another's memory, so this holds a

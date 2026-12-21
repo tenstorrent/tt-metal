@@ -18,6 +18,7 @@
 #include <optional>
 #include <string>
 #include <thread>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -25,6 +26,7 @@
 #include <enchantum/enchantum.hpp>
 #include <gtest/gtest.h>
 
+#include <tt-metalium/experimental/addressed_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
 #include <tt-metalium/experimental/allocator.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
@@ -740,6 +742,86 @@ TEST_F(AddressedAllocationTest, L1ReportsRefuseACoordinateOfAnotherRank) {
 
 namespace {
 
+using DramReport = std::vector<std::tuple<DeviceAddr, DeviceAddr, std::optional<int>, std::optional<uint64_t>>>;
+
+DramReport dram_report(const distributed::MeshDevice& mesh) {
+    DramReport report;
+    for (const addressed::DramAllocation& allocation : addressed::get_dram_allocations(mesh, kDevice)) {
+        report.emplace_back(allocation.start, allocation.end, allocation.mesh_id, allocation.buffer_id);
+    }
+    return report;
+}
+
+// The DRAM allocations of the device that start at `start`.
+std::vector<addressed::DramAllocation> dram_allocations_at(const distributed::MeshDevice& mesh, DeviceAddr start) {
+    std::vector<addressed::DramAllocation> at_start;
+    for (const addressed::DramAllocation& allocation : addressed::get_dram_allocations(mesh, kDevice)) {
+        if (allocation.start == start) {
+            at_start.push_back(allocation);
+        }
+    }
+    return at_start;
+}
+
+}  // namespace
+
+// Each DRAM allocation on the device is reported once, with the allocator holding it (the device's own, the mesh's or a
+// submesh's) and its buffer, and leaves the report when freed. A range a mesh holds without its buffer is reported too.
+TEST_F(AddressedAllocationTest, DramAllocationsNameTheirAllocatorAndBuffer) {
+    auto& mesh = *this->devices_[0];
+    auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
+    auto* device = mesh.impl().get_devices()[0];
+    const DeviceAddr base = dram_on(mesh, 3)->address();
+    auto device_buffer = dram_on(device, 1, base);
+    auto mesh_buffer = dram_on(mesh, 1, base + kPage);
+    auto submesh_buffer = dram_on(*submesh, 1, base + 2 * kPage);
+
+    const auto on_device = dram_allocations_at(mesh, base);
+    ASSERT_EQ(on_device.size(), 1u);
+    EXPECT_EQ(on_device[0].end, base + kPage);
+    EXPECT_FALSE(on_device[0].mesh_id.has_value());
+    EXPECT_EQ(on_device[0].buffer_id, device_buffer->unique_id());
+
+    const auto on_mesh = dram_allocations_at(mesh, base + kPage);
+    ASSERT_EQ(on_mesh.size(), 1u);
+    EXPECT_EQ(on_mesh[0].end, base + 2 * kPage);
+    EXPECT_EQ(on_mesh[0].mesh_id, mesh.id());
+    EXPECT_EQ(on_mesh[0].buffer_id, mesh_buffer->unique_id());
+
+    const auto on_submesh = dram_allocations_at(mesh, base + 2 * kPage);
+    ASSERT_EQ(on_submesh.size(), 1u);
+    EXPECT_EQ(on_submesh[0].mesh_id, submesh->id());
+    EXPECT_EQ(on_submesh[0].buffer_id, submesh_buffer->unique_id());
+    EXPECT_EQ(dram_report(*submesh), dram_report(mesh));
+
+    device_buffer.reset();
+    mesh_buffer->deallocate();
+    submesh_buffer->deallocate();
+    for (const DeviceAddr start : {base, base + kPage, base + 2 * kPage}) {
+        EXPECT_TRUE(dram_allocations_at(mesh, start).empty()) << start;
+    }
+
+    // The mesh takes the submesh's allocation as a range with no buffer, as aggregating unit mesh tensors does.
+    auto held = dram_on(*submesh, 1, base);
+    experimental::synchronize_allocator_state(mesh.allocator().get(), {submesh->allocator().get()});
+    const auto synchronized = dram_allocations_at(mesh, base);
+    ASSERT_EQ(synchronized.size(), 2u);
+    for (const addressed::DramAllocation& allocation : synchronized) {
+        if (allocation.mesh_id == submesh->id()) {
+            EXPECT_EQ(allocation.buffer_id, held->unique_id());
+        } else {
+            EXPECT_EQ(allocation.mesh_id, mesh.id());
+            EXPECT_FALSE(allocation.buffer_id.has_value());
+        }
+    }
+}
+
+TEST_F(AddressedAllocationTest, DramReportRefusesACoordinateOfAnotherRank) {
+    EXPECT_ANY_THROW(addressed::get_dram_allocations(*this->devices_[0], distributed::MeshCoordinate(0, 0, 0)));
+}
+
+namespace {
+
 std::pair<distributed::MeshSocket, distributed::MeshSocket> make_socket(
     const std::shared_ptr<distributed::MeshDevice>& mesh, const distributed::SocketMemoryConfig& mem_config) {
     distributed::SocketConnection connection(
@@ -1214,6 +1296,16 @@ TEST_F(AddressedAllocationLockstepModeTest, DramBufferTakesTheGivenAddress) {
 
     const std::string error = error_of([&] { dram_on(mesh, 2, base); });
     EXPECT_TRUE(contains(error, fmt::format("buffer {} at [{:#x}", held->unique_id().value(), base + kPage))) << error;
+}
+
+// The DRAM report needs no HYBRID mode.
+TEST_F(AddressedAllocationLockstepModeTest, DramAllocationsAreReported) {
+    auto& mesh = *this->devices_[0];
+    auto buffer = dram_on(mesh, 1);
+    const auto at_buffer = dram_allocations_at(mesh, buffer->address());
+    ASSERT_EQ(at_buffer.size(), 1u);
+    EXPECT_EQ(at_buffer[0].mesh_id, mesh.id());
+    EXPECT_EQ(at_buffer[0].buffer_id, buffer->unique_id());
 }
 
 // One MeshDevice over every chip of the system mesh, with the HYBRID allocator.
