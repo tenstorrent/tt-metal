@@ -1,17 +1,17 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 """Quasar scalar binop kernels (add/sub/mul/div/rsub_unary_tile, add/sub_unary_tile_int32),
-held bit-exact against a golden that models SFPSTORE truncation and RSUB's bf16 rounding.
+held bit-exact against the heavyweight SFPU golden.
 """
 
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import (
-    ScalarBinopGolden,
-    get_golden_generator,
-    quantize_input_to_unpack_format,
-    truncate_to_bfloat16,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    BinopWithScalar,
+    SfpuSpec,
+    get_golden,
 )
 from helpers.llk_params import (
     ApproximationMode,
@@ -20,7 +20,6 @@ from helpers.llk_params import (
     MathOperation,
     PerfRunType,
     UnpackerEngine,
-    format_dict,
 )
 from helpers.param_config import (
     QuasarSfpuVariant,
@@ -35,6 +34,10 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.test_config import (
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -127,35 +130,28 @@ def _scalar_bits(mathop: MathOperation, scalar: float) -> int:
     return fp32_bits(scalar)
 
 
-def _float_golden(
+def _golden(
     mathop: MathOperation,
     src_A: torch.Tensor,
     value_bits: int,
     variant: QuasarSfpuVariant,
 ) -> torch.Tensor:
-    """SFPSTORE truncates into a 16-bit Dest, except that RSUB rounds to bf16 nearest-even on
-    Float16_b; a 32-bit Dest holds fp32, which the packer rounds to nearest-even."""
-    golden = get_golden_generator(ScalarBinopGolden)
-    output_format = variant.formats.output_format
-    src_A = quantize_input_to_unpack_format(src_A, variant.formats.input_format).to(
-        torch.float32
+    """The op on each tile in the Dest format the SFPU loads."""
+    dest_format = variant.sfpu_src
+    return get_golden(
+        SfpuSpec(
+            BinopWithScalar(mathop, value_bits),
+            unpack_to_dest=variant.unpack_to_dest,
+        ),
+        QUASAR,
+    ).run(
+        src_A,
+        variant.formats.input_format,
+        variant.formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        num_faces=MAX_NUM_FACES,
     )
-    if variant.sfpu_dst.is_32_bit() or mathop == MathOperation.ScalarRsub:
-        return golden(
-            mathop, src_A, value_bits, output_format, variant.dest_acc
-        ).flatten()
-    exact = golden(mathop, src_A, value_bits, DataFormat.Float32, DestAccumulation.Yes)
-    return truncate_to_bfloat16(exact).to(format_dict[output_format]).flatten()
-
-
-def _int32_golden(
-    mathop: MathOperation, src_A: torch.Tensor, scalar: int
-) -> torch.Tensor:
-    """x + scalar or x - scalar, wrapped to int32 the way SFPIADD wraps."""
-    x = src_A.flatten().to(torch.int64)
-    result = x + scalar if mathop == MathOperation.AddInt32 else x - scalar
-    wrapped = (result + 2**31) % 2**32 - 2**31
-    return wrapped.to(torch.int32)
 
 
 def _run_sfpu_binop_scalar_quasar(
@@ -171,6 +167,8 @@ def _run_sfpu_binop_scalar_quasar(
 ):
     if is_perf and perf_report is None:
         raise ValueError("perf_report must be provided when is_perf=True")
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     torch.manual_seed(0)
     formats = variant.formats
     is_int32 = mathop in _INT32_OPS
@@ -191,11 +189,9 @@ def _run_sfpu_binop_scalar_quasar(
         spec_B=spec,
     )
 
-    golden_tensor = (
-        _int32_golden(mathop, src_A, scalar)
-        if is_int32
-        else _float_golden(mathop, src_A, value_bits, variant)
-    )
+    golden_tensor = None
+    if not is_perf and should_compute_direct_golden():
+        golden_tensor = _golden(mathop, src_A, value_bits, variant)
 
     unpack_to_dest = variant.unpack_to_dest
     test_config_kwargs = {

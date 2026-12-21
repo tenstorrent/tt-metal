@@ -39,7 +39,15 @@ from .pipelines.eltwise import EltwiseBinaryGolden
 from .pipelines.matmul import MatmulGolden, MatmulLayout
 from .pipelines.reduce import ReduceGolden
 from .pipelines.reuse_dest import EltwiseBinaryReuseDestGolden, ReuseDestLayout
-from .pipelines.sfpu import Add, Fill, SfpuGolden, SfpuOp, Square, Typecast
+from .pipelines.sfpu import (
+    Add,
+    BinopWithScalar,
+    Fill,
+    SfpuGolden,
+    SfpuOp,
+    Square,
+    Typecast,
+)
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -68,6 +76,7 @@ __all__ = [
     "SfpuSpec",
     "profile_for",
     "Add",
+    "BinopWithScalar",
     "Chain",
     "DataCopyGolden",
     "Dest",

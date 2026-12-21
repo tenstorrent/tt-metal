@@ -1527,6 +1527,19 @@ def test_sfpadd_adds_its_vb_and_vc():
     assert _lane0(vu, 2) == 1.5
 
 
+def test_sfpaddi_and_sfpmuli_take_a_bf16_immediate():
+    """0x4000 is 2.0 and 0xBE80 is -0.25. A product of zero keeps its sign."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = 1.5
+    vu.sfpaddi(0x4000, 0)
+    assert _lane0(vu) == 3.5
+    vu.sfpmuli(0xBE80, 0)
+    assert _lane0(vu) == -0.875
+    vu.lreg[1] = -0.5
+    vu.sfpmuli(0x0000, 1)
+    assert torch.signbit(vu.lreg[1][0, 0])
+
+
 @pytest.mark.parametrize(
     "c, d, mod1, expected, flag",
     [
