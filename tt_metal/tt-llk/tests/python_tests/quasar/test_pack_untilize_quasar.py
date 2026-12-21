@@ -11,6 +11,7 @@ from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import UntilizeGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
+    DestSync,
     PerfRunType,
 )
 from helpers.param_config import (
@@ -252,6 +253,7 @@ def test_pack_untilize_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    pack_shape_at_compile_time=False,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
 
@@ -289,7 +291,7 @@ def test_pack_untilize_quasar(
         DEST_SYNC(dest_sync),
         UNPACKER_ENGINE_SEL(),
     ]
-    if is_perf:
+    if is_perf or pack_shape_at_compile_time:
         templates.append(
             compile_only(
                 PACK_TILE_SHAPE(
@@ -366,4 +368,42 @@ def test_pack_untilize_float32_quasar(
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
         1,
+    )
+
+
+# The perf builds time the pack kernel with the tile shape compiled in; these rows check its results.
+# Two tile rows run the first and the second SyncHalf bank.
+PACK_UNTILIZE_COMPILE_TIME_SHAPE_COMBINATIONS = [
+    (
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+        DestAccumulation.No,
+        DestSync.Half,
+        [
+            2 * construct_tile_shape(tile_dims).total_row_dim(),
+            2 * construct_tile_shape(tile_dims).total_col_dim(),
+        ],
+        tile_dims,
+    )
+    for tile_dims in PACK_UNTILIZE_TILE_SIZES
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        PACK_UNTILIZE_FLAT_NAMES, PACK_UNTILIZE_COMPILE_TIME_SHAPE_COMBINATIONS
+    ),
+)
+def test_pack_untilize_compile_time_shape_quasar(
+    formats, dest_acc, dest_sync, input_dimensions, tile_dimensions
+):
+    test_pack_untilize_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        tile_dimensions,
+        [PerfRunType.L1_TO_L1],
+        1,
+        pack_shape_at_compile_time=True,
     )
