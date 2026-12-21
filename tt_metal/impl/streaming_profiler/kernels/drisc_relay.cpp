@@ -5,7 +5,14 @@
 // The streaming profiler's relay: resident on a DRAM bank's spare DRISC, it polls its slice of the worker
 // SPSC rings, gathers live runs into wire frames, spools them in its own GDDR bank and pumps them to the
 // host FIFO over a D2H socket. Producers block on a full ring, so the pipeline is lossless end to end.
+//
+// The relay nearest the chip's wall-clock core also drains the chip's eth cores (EthDrain): their profiler lanes
+// ship as frames on the same socket, and the clock sync records of the wall-clock and check cores and of the link
+// ports ship as sync frames on a second D2H socket. That work runs on NOC_INDEX after the worker batches, every
+// sweep while the eth cores have data and every kIdlePumpStride sweeps otherwise, so a loaded sweep does not pay
+// for idle eth cores. It stages in the generation the sweep left free, so it costs no core and no staging of its own.
 
+#include <cstddef>
 #include <cstdint>
 
 #include "api/compile_time_args.h"
@@ -38,6 +45,16 @@ constexpr uint32_t kShipMinPct = 25;
 // 0 selects direct push: frames go straight from staging to the host FIFO.
 constexpr uint32_t kSpoolBase = get_named_compile_time_arg_val("spool_base");
 constexpr uint32_t kSpoolBytes = get_named_compile_time_arg_val("spool_bytes");
+// Eth drain args: 0 unless this relay drains eth.
+constexpr bool kEthDrain = get_named_compile_time_arg_val("eth_drain") != 0;
+constexpr uint32_t kSyncSocketConfigAddr = get_named_compile_time_arg_val("sync_socket_config_addr");
+// L1 addresses on the clock and link cores.
+constexpr uint32_t kEthCtrlAddr = get_named_compile_time_arg_val("eth_ctrl");
+constexpr uint32_t kEthSyncRing = get_named_compile_time_arg_val("eth_sync_ring");
+constexpr uint32_t kEthLinkRing = get_named_compile_time_arg_val("eth_link_ring");
+constexpr uint32_t kWallClockXy = get_named_compile_time_arg_val("wall_clock_xy");
+constexpr bool kSyncCheck = get_named_compile_time_arg_val("sync_check") != 0;
+constexpr uint32_t kCheckXy = get_named_compile_time_arg_val("check_xy");
 
 constexpr uint32_t kNumRisc = kernel_profiler::PROFILER_SPSC_TENSIX_RISC;
 static_assert(kNumRisc == 5, "the control scans are unrolled for exactly five RISCs");
@@ -575,33 +592,6 @@ static FORCE_INLINE void seed_heads(uint32_t num_cores, volatile tt_l1_ptr uint3
     }
 }
 
-// The spool drains, then the socket barrier holds until the host has acked every byte: done means nothing of the
-// capture is in flight anywhere.
-static FORCE_INLINE void finish(SpoolPump& pump, SocketSenderInterface& sender) {
-    if constexpr (kSpool) {
-        while (!pump.drained()) {
-            pump.pass_cold();
-            // Notify per pass: with a FIFO smaller than the backlog, credit only returns after the host has seen the
-            // bytes.
-            pump.notify();
-        }
-    }
-    pump.notify();
-    relay_ctrl()->done = kernel_profiler::kResidentAwaitingAcksWord;
-    socket_barrier(sender);
-    while (!ncrisc_noc_nonposted_writes_flushed(NOC_INDEX)) {
-    }
-    // The posted head write-backs are outside that barrier's predicate.
-    while (!(ncrisc_noc_posted_writes_sent(NOC_INDEX) && ncrisc_noc_posted_writes_sent(kReadNoc))) {
-    }
-    update_socket_config(sender);
-    // write_to_host leaves NOC_RET_ADDR_MID routed to host, and DRISC firmware does not reset it before the next
-    // kernel on this core.
-    noc_async_write_clear_pcie_state(NOC_INDEX, write_cmd_buf);
-    // After the socket barrier, so the host only sees `done` once every page is out.
-    relay_ctrl()->done = kernel_profiler::kResidentDoneWord;
-}
-
 // Every core is on exactly one list. The ship list persists across sweeps and is gathered in order off the
 // per-batch tail refreshes; the probe list is read once per sweep, and a core that comes back live joins the
 // sweep in progress. A gathered core whose peak comes back under the sweep's demote bound moves to the probes.
@@ -689,6 +679,22 @@ __attribute__((noinline)) static void demote() {
     } while (n_demote != 0);
 }
 
+// Waits until frames issued before `mark` leave staging.
+static FORCE_INLINE void wait_staging_free(const SpoolPump& pump, uint32_t mark) {
+    // Both predicates complete on this device alone, so no consumer state can hang them.
+    if constexpr (kSpool) {
+        // FIFO completion: outstanding <= later issues means retired.
+        const uint32_t since = pump.dma_issued - mark;
+        const uint32_t cap = since > experimental::kMaxOutstandingWrites ? experimental::kMaxOutstandingWrites : since;
+        while (experimental::dma_get_writes_outstanding(kDmaShip) > cap) {
+        }
+    } else {
+        // Sent-only is legal: the slots' next writer is this core's own NIU read responses.
+        while (!ncrisc_noc_nonposted_writes_sent(NOC_INDEX)) {
+        }
+    }
+}
+
 // A staged slot is its frame's wire image, so a frame is one write or one DMA; the trailing page fill is
 // never written, the host reads past it.
 static __attribute__((noinline)) void emit_slots(
@@ -738,6 +744,350 @@ static __attribute__((noinline)) void emit_slots(
     }
 }
 
+// Eth and sync ring record words, past the worker ones.
+constexpr uint32_t kNumEthRisc = 2;                    // ERISC0 and ERISC1
+constexpr uint32_t kSyncRings = kSyncCheck ? 2u : 1u;  // the wall-clock core's, then the check core's
+constexpr uint32_t kEthShipWord = kPeakWord;           // whether the core ships this pass
+constexpr uint32_t kEthCvWord = kPeakWord + 1;         // the core's control vector address
+constexpr uint32_t kEthCoordWord = kEthCvWord + 1;     // the core's NOC_TARG_ADDR_COORDINATE field
+constexpr uint32_t kEthSeenWord = kEthCoordWord + 1;   // lane tails' sum at the last read
+// Same 16 B offset as the write target.
+constexpr uint32_t congruent_word(uint32_t from, uint32_t word) { return from + ((word - from) & 3u); }
+constexpr uint32_t kEthLinkHeadWord = congruent_word(kEthSeenWord + 1, kernel_profiler::SPSC_LINK_SYNC_HEAD);
+constexpr uint32_t kEthDeferWord = kEthLinkHeadWord + 1;  // sweeps waited below the ship gate
+constexpr uint32_t kSyncTailWord = offsetof(kernel_profiler::ResidentCtrl, sync.tail) / 4u;
+constexpr uint32_t kSyncHeadOffset = offsetof(kernel_profiler::ResidentCtrl, sync.head);
+constexpr uint32_t kSyncHeadWord = congruent_word(kHeadWord, kSyncHeadOffset / 4u);
+static_assert(
+    (kEthDeferWord + 1u) * 4u <= kRecordBytes && kSyncHeadWord < kXyWord &&
+        sizeof(kernel_profiler::ResidentCtrl) <= kCvReadBytes,
+    "an eth core's or a sync ring's record overflows its bytes");
+// Four stages: three for eth frames, one sync.
+constexpr uint32_t kEthStageBytes = kSlotBytes / 2u;
+constexpr uint32_t kEthFrameStages = 3;
+constexpr uint32_t kSyncStage = kEthFrameStages;
+constexpr uint32_t kSyncRecordBytes = sizeof(kernel_profiler::SyncRecord);
+static_assert(
+    kEthStageBytes % kPageBytes == 0 &&
+        (kPrefixWords + kWireControlWords +
+         kNumEthRisc * (kRingWords + kernel_profiler::SPSC_SPAN_PACK_ALIGN_WORDS - 1u)) *
+                4u <=
+            kEthStageBytes &&
+        kPrefixWords * 4u + kernel_profiler::kSyncFrameRecords * kSyncRecordBytes <= kEthStageBytes,
+    "an eth frame or a sync frame no longer fits a stage");
+// Each eth frame emits at most two appends.
+static_assert(
+    !kEthDrain || kNGens * 4 + kEthFrameStages * 2 < experimental::kMaxOutstandingWrites,
+    "the ship stream could fill and drop an issue");
+
+// Posted; write_cmd_buf keeps the host-write state.
+__attribute__((noinline)) void eth_post(uint32_t src, uint64_t dst, uint32_t bytes) {
+    staged_store_fence();
+    while (!noc_cmd_buf_ready(NOC_INDEX, write_reg_cmd_buf)) {
+    }
+    ncrisc_noc_fast_write<noc_mode>(
+        NOC_INDEX, write_reg_cmd_buf, src, dst, bytes, NOC_UNICAST_WRITE_VC, false, false, 1, false, true);
+}
+
+// Drains the eth cores' lanes and sync rings.
+struct EthDrain {
+    SocketSenderInterface sync;
+    uint32_t n;           // eth cores, the wall-clock core first
+    uint32_t first;       // eth core 0's record; sync rings follow
+    uint32_t acked_seen;  // the sync socket's bytes_acked as last read
+    uint32_t notified;    // sync bytes_sent at the last notify
+    bool live;            // unshipped eth words at the last collect
+
+    volatile tt_l1_ptr uint32_t* rec(uint32_t i) const {
+        return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(record(first + i));
+    }
+    static uint64_t noc_at(const volatile tt_l1_ptr uint32_t* r, uint32_t addr) {
+        return (static_cast<uint64_t>(r[kEthCoordWord]) << NOC_ADDR_COORD_SHIFT) | addr;
+    }
+    static uint32_t coord_of(uint32_t xy) {
+        const auto c = kernel_profiler::word_as<kernel_profiler::NocXy>(xy);
+        return static_cast<uint32_t>(get_noc_addr(c.x, c.y, 0) >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK;
+    }
+
+    // Loads eth core args and seeds every head.
+    __attribute__((noinline)) void init(uint32_t first_record, uint32_t arg) {
+        first = first_record;
+        n = get_arg_val<uint32_t>(arg);
+        for (uint32_t e = 0; e < n; e++) {
+            volatile tt_l1_ptr uint32_t* r = rec(e);
+            r[kXyWord] = get_arg_val<uint32_t>(arg + 1 + 2 * e);
+            r[kEthCvWord] = get_arg_val<uint32_t>(arg + 2 + 2 * e);
+            r[kEthCoordWord] = coord_of(r[kXyWord]);
+            for (uint32_t lane = 0; lane < kNumRisc; lane++) {
+                r[kHeadWord + lane] = 0;
+            }
+            r[kEthDeferWord] = 0;
+        }
+        for (uint32_t s = 0; s < kSyncRings; s++) {
+            volatile tt_l1_ptr uint32_t* r = rec(n + s);
+            r[kXyWord] = s == 0 ? kWallClockXy : kCheckXy;
+            r[kEthCoordWord] = coord_of(r[kXyWord]);
+            r[kSyncHeadWord] = 0;
+        }
+        sync = create_sender_socket_interface(kSyncSocketConfigAddr);
+        set_sender_socket_page_size(sync, kPageBytes);
+        acked_seen = 0;
+        notified = sync.bytes_sent;
+        live = false;
+        // noc_init leaves RET_ADDR_MID from the last kernel.
+        while (!noc_cmd_buf_ready(NOC_INDEX, write_reg_cmd_buf)) {
+        }
+        NOC_CMD_BUF_WRITE_REG(NOC_INDEX, write_reg_cmd_buf, NOC_RET_ADDR_MID, 0);
+        issue();
+        noc_async_read_barrier(NOC_INDEX);
+        // Router rings never reset: start at tails.
+        for (uint32_t e = 0; e < n; e++) {
+            volatile tt_l1_ptr uint32_t* r = rec(e);
+            r[kHeadWord] = r[kTailWord];
+            r[kHeadWord + 1] = r[kTailWord + 1];
+            r[kEthSeenWord] = r[kTailWord] + r[kTailWord + 1];
+            r[kEthLinkHeadWord] = r[kernel_profiler::SPSC_WIRE_LINK_SYNC_TAIL];
+            eth_post(
+                record(first + e) + kHeadWord * 4u,
+                noc_at(r, r[kEthCvWord] + kernel_profiler::SPSC_RING_HEAD_0 * 4u),
+                kNumEthRisc * 4u);
+            eth_post(
+                record(first + e) + kEthLinkHeadWord * 4u,
+                noc_at(r, r[kEthCvWord] + kernel_profiler::SPSC_LINK_SYNC_HEAD * 4u),
+                4u);
+        }
+    }
+
+    // Reads eth tails and sync ctrls into records.
+    void issue() const {
+        for (uint32_t e = 0; e < n; e++) {
+            const volatile tt_l1_ptr uint32_t* r = rec(e);
+            noc_async_read(noc_at(r, r[kEthCvWord] + kCvReadSrcOff), record(first + e), kCvReadBytes, NOC_INDEX);
+        }
+        for (uint32_t s = 0; s < kSyncRings; s++) {
+            noc_async_read(noc_at(rec(n + s), kEthCtrlAddr), record(first + n + s), kCvReadBytes, NOC_INDEX);
+        }
+    }
+
+    // Lands issue()'s reads; returns whether anything ships.
+    __attribute__((noinline)) bool collect(bool defer_ok, bool flush) {
+        noc_async_read_barrier(NOC_INDEX);
+        bool stage = false;
+        live = false;
+        for (uint32_t e = 0; e < n; e++) {
+            volatile tt_l1_ptr uint32_t* r = rec(e);
+            const uint32_t d0 = r[kTailWord] - r[kHeadWord];
+            const uint32_t d1 = r[kTailWord + 1] - r[kHeadWord + 1];
+            const uint32_t peak = d0 > d1 ? d0 : d1;
+            const uint32_t tsum = r[kTailWord] + r[kTailWord + 1];
+            const uint32_t grew = tsum - r[kEthSeenWord];
+            r[kEthSeenWord] = tsum;
+            // Same gate as promote_probes.
+            const bool below_gate = peak < kLaneShipWords && grew < kLaneShipWords;
+            const bool ship = (d0 | d1) != 0 && !(defer_ok && below_gate && r[kEthDeferWord] < kMaxDeferSweeps);
+            r[kEthDeferWord] = ship ? 0u : r[kEthDeferWord] + (below_gate ? 1u : 0u);
+            r[kEthShipWord] = ship ? 1u : 0u;
+            live |= (d0 | d1) != 0;
+            stage |= ship || r[kernel_profiler::SPSC_WIRE_LINK_SYNC_TAIL] != r[kEthLinkHeadWord];
+        }
+        for (uint32_t s = 0; s < kSyncRings; s++) {
+            const volatile tt_l1_ptr uint32_t* r = rec(n + s);
+            stage |= r[kSyncTailWord] - r[kSyncHeadWord] >= (flush ? 1u : kernel_profiler::kSyncFrameRecords);
+        }
+        return stage;
+    }
+
+    // Ships the picked frames; returns whether eth frames left.
+    __attribute__((noinline)) bool ship(
+        SpoolPump& pump, SocketSenderInterface& sender, uint32_t base, bool flush, bool stopping) {
+        // Last pass's head writes have left the records.
+        while (!ncrisc_noc_posted_writes_sent(NOC_INDEX)) {
+        }
+        uint32_t marks[kEthFrameStages] = {};
+        uint32_t frames = 0;
+        uint32_t s = 0;
+        for (uint32_t e = 0; e < n; e++) {
+            if (rec(e)[kEthShipWord] == 0) {
+                continue;
+            }
+            if (frames >= kEthFrameStages) {
+                wait_staging_free(pump, marks[s]);
+            }
+            const uint32_t stage = base + s * kEthStageBytes;
+            ship_frame(e, stage);
+            emit_slots(pump, sender, stage, 1);
+            marks[s] = pump.dma_issued;
+            frames++;
+            s = s + 1 == kEthFrameStages ? 0 : s + 1;
+        }
+        // Link rings, then the sync rings.
+        for (uint32_t i = 0; i < n + kSyncRings; i++) {
+            drain_ring(i, base + kSyncStage * kEthStageBytes, flush, stopping);
+        }
+        return frames != 0;
+    }
+
+    void notify() {
+        if (sync.bytes_sent != notified) {
+            notify_bytes_sent(sync);
+            notified = sync.bytes_sent;
+        }
+    }
+
+private:
+    // Frames eth core e's new words at `stage`.
+    void ship_frame(uint32_t e, uint32_t stage) {
+        volatile tt_l1_ptr uint32_t* r = rec(e);
+        volatile tt_l1_ptr uint32_t* frame = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage);
+        frame[0] = kernel_profiler::spsc_span_w0();
+        for (uint32_t lane = 0; lane < kNumRisc; lane++) {
+            frame[kernel_profiler::SPSC_PREFIX_HEAD_0 + lane] = r[kHeadWord + lane];
+        }
+        frame[kernel_profiler::SPSC_PREFIX_XY] = r[kXyWord];
+        for (uint32_t w = 0; w < kWireControlWords; w++) {
+            frame[kPrefixWords + w] = r[w];
+        }
+        const uint32_t rings = r[kEthCvWord] + kCtrlWords * 4u;
+        uint32_t off = kPrefixWords + kWireControlWords;
+        for (uint32_t lane = 0; lane < kNumEthRisc; lane++) {
+            const uint32_t start = r[kHeadWord + lane];
+            const uint32_t take = r[kTailWord + lane] - start;
+            if (take != 0) {
+                const uint64_t lane_src = noc_at(r, rings + lane * kRingWords * 4u);
+                off = place_run(start, take, off, stage, [&](uint32_t src, uint32_t dst, uint32_t bytes, bool) {
+                    noc_async_read(lane_src + src, dst, bytes, NOC_INDEX);
+                });
+                r[kHeadWord + lane] = start + take;
+            }
+        }
+        frame[kernel_profiler::SPSC_PREFIX_PAYLOAD_WORDS] = off - kPrefixWords;
+        noc_async_read_barrier(NOC_INDEX);
+        eth_post(
+            record(first + e) + kHeadWord * 4u,
+            noc_at(r, r[kEthCvWord] + kernel_profiler::SPSC_RING_HEAD_0 * 4u),
+            kNumEthRisc * 4u);
+    }
+
+    // Whether the sync FIFO has `bytes` free.
+    bool sync_room(uint32_t bytes, bool block) {
+        if (sync.downstream_fifo_total_size - (sync.bytes_sent - acked_seen) >= bytes) {
+            return true;
+        }
+        volatile tt_l1_ptr uint32_t* acked = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sync.bytes_acked_base_addr);
+        invalidate_l1_cache();
+        acked_seen = *acked;
+        if (sync.downstream_fifo_total_size - (sync.bytes_sent - acked_seen) >= bytes) {
+            return true;
+        }
+        if (!block) {
+            return false;
+        }
+        // Host acks only bytes it was notified of.
+        notify();
+        socket_reserve_pages(sync, bytes / kPageBytes);
+        acked_seen = *acked;
+        return true;
+    }
+
+    // Ships ring i as sync frames at `stage`.
+    void drain_ring(uint32_t i, uint32_t stage, bool flush, bool block) {
+        volatile tt_l1_ptr uint32_t* r = rec(i);
+        volatile tt_l1_ptr uint32_t* frame = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage);
+        // i < n: eth core i's link ring.
+        const bool link = i < n;
+        const uint32_t head_word = link ? kEthLinkHeadWord : kSyncHeadWord;
+        const uint32_t head_l1 =
+            link ? r[kEthCvWord] + kernel_profiler::SPSC_LINK_SYNC_HEAD * 4u : kEthCtrlAddr + kSyncHeadOffset;
+        const uint32_t ring = link ? kEthLinkRing : kEthSyncRing;
+        const uint32_t capacity = link ? kernel_profiler::kLinkSyncRingRecords : kernel_profiler::kSyncRingRecords;
+        const uint32_t tail = r[link ? kernel_profiler::SPSC_WIRE_LINK_SYNC_TAIL : kSyncTailWord];
+        // Sync rings hold a partial frame until flush.
+        const bool partial = link || flush;
+        const uint32_t first_head = r[head_word];
+        uint32_t head = first_head;
+        while (head != tail) {
+            const uint32_t left = tail - head;
+            if (!partial && left < kernel_profiler::kSyncFrameRecords) {
+                break;
+            }
+            // Batches stop at the ring's end: one read.
+            const uint32_t slot = head & (capacity - 1u);
+            uint32_t batch = left < kernel_profiler::kSyncFrameRecords ? left : kernel_profiler::kSyncFrameRecords;
+            if (batch > capacity - slot) {
+                batch = capacity - slot;
+            }
+            const uint32_t raw = kPrefixWords * 4u + batch * kSyncRecordBytes;
+            const uint32_t bytes = page_round(raw);
+            if (!sync_room(bytes, block)) {
+                break;
+            }
+            noc_async_read(
+                noc_at(r, ring + slot * kSyncRecordBytes),
+                stage + kPrefixWords * 4u,
+                batch * kSyncRecordBytes,
+                NOC_INDEX);
+            frame[0] = kernel_profiler::spsc_span_w0();
+            frame[kernel_profiler::SPSC_PREFIX_PAYLOAD_WORDS] = batch * kernel_profiler::kSyncRecordWords;
+            for (uint32_t lane = 0; lane < kNumRisc; lane++) {
+                frame[kernel_profiler::SPSC_PREFIX_HEAD_0 + lane] = 0;
+            }
+            frame[kernel_profiler::SPSC_PREFIX_XY] = r[kXyWord];
+            noc_async_read_barrier(NOC_INDEX);
+            if (sync.bytes_sent - notified + bytes > kernel_profiler::SPSC_NOTIFY_CAP_BYTES) {
+                notify();
+            }
+            staged_store_fence();
+            push_fifo(sync, stage, sync.write_ptr, raw);
+            socket_push_pages(sync, bytes / kPageBytes);
+            // The next frame reuses this stage.
+            while (!ncrisc_noc_nonposted_writes_sent(NOC_INDEX)) {
+            }
+            head += batch;
+        }
+        if (head != first_head) {
+            r[head_word] = head;
+            eth_post(record(first + i) + head_word * 4u, noc_at(r, head_l1), 4u);
+        }
+    }
+};
+static EthDrain eth_drain;
+
+// The spool drains, then the socket barrier holds until the host has acked every byte: done means nothing of the
+// capture is in flight anywhere.
+static FORCE_INLINE void finish(SpoolPump& pump, SocketSenderInterface& sender) {
+    if constexpr (kSpool) {
+        while (!pump.drained()) {
+            pump.pass_cold();
+            // Notify per pass: with a FIFO smaller than the backlog, credit only returns after the host has seen the
+            // bytes.
+            pump.notify();
+        }
+    }
+    pump.notify();
+    if constexpr (kEthDrain) {
+        eth_drain.notify();
+    }
+    relay_ctrl()->done = kernel_profiler::kResidentAwaitingAcksWord;
+    socket_barrier(sender);
+    if constexpr (kEthDrain) {
+        socket_barrier(eth_drain.sync);
+    }
+    while (!ncrisc_noc_nonposted_writes_flushed(NOC_INDEX)) {
+    }
+    // The posted head write-backs are outside that barrier's predicate.
+    while (!(ncrisc_noc_posted_writes_sent(NOC_INDEX) && ncrisc_noc_posted_writes_sent(kReadNoc))) {
+    }
+    update_socket_config(sender);
+    if constexpr (kEthDrain) {
+        update_socket_config(eth_drain.sync);
+    }
+    // write_to_host leaves NOC_RET_ADDR_MID routed to host, and DRISC firmware does not reset it before the next
+    // kernel on this core.
+    noc_async_write_clear_pcie_state(NOC_INDEX, write_cmd_buf);
+    // After the socket barrier, so the host only sees `done` once every page is out.
+    relay_ctrl()->done = kernel_profiler::kResidentDoneWord;
+}
+
 void kernel_main() {
     const uint32_t num_cores = get_arg_val<uint32_t>(0);
     const uint32_t cv_src = get_arg_val<uint32_t>(1);  // profiler_msg_t base on every worker
@@ -773,6 +1123,10 @@ void kernel_main() {
         deferred[i] = 0;
     }
     seed_heads(num_cores, coords, tails_seen);
+    if constexpr (kEthDrain) {
+        // Eth records and args follow the workers'.
+        eth_drain.init(num_cores, 2 + num_cores);
+    }
 
     uint32_t relieved = 0;
     uint32_t sweeps = 0;
@@ -826,18 +1180,7 @@ void kernel_main() {
         // sweep never waits on its own last ship.
         auto retire_gen = [&](uint32_t g) __attribute__((always_inline)) {
             if ((gen_shipped >> g) & 1u) {
-                // Both predicates complete on this device alone, so no consumer state can hang them.
-                if constexpr (kSpool) {
-                    // Stream completion is FIFO, so outstanding <= later-issues means this generation retired.
-                    const uint32_t since = pump.dma_issued - gen_dma_mark[g];
-                    const uint32_t cap = since > experimental::kMaxOutstandingWrites ? experimental::kMaxOutstandingWrites : since;
-                    while (experimental::dma_get_writes_outstanding(kDmaShip) > cap) {
-                    }
-                } else {
-                    // Sent-only is legal: the slots' next writer is this core's own NIU read responses.
-                    while (!ncrisc_noc_nonposted_writes_sent(NOC_INDEX)) {
-                    }
-                }
+                wait_staging_free(pump, gen_dma_mark[g]);
                 gen_shipped &= ~(1u << g);
             }
         };
@@ -855,6 +1198,12 @@ void kernel_main() {
             while (!noc_cmd_buf_ready(kReadNoc, kCvCmdBuf)) {
             }
             NOC_CMD_BUF_WRITE_REG(kReadNoc, kCvCmdBuf, NOC_PACKET_TAG, 0);
+        }
+        // Poll idle eth every kIdlePumpStride sweeps.
+        const bool eth_poll =
+            kEthDrain && (eth_drain.live || stop_sweeps != 0 || (sweeps & (kIdlePumpStride - 1u)) == 0);
+        if (eth_poll) {
+            eth_drain.issue();
         }
 
         // One ship site: the last batch leaves through the same code, on the pass that finds nothing to issue. The
@@ -948,10 +1297,29 @@ void kernel_main() {
             cv_wait(kProbeTxn);
             promote_probes(defer_ok);
         }
+        // The eth pass stages in the free generation.
+        bool eth_shipped = false;
+        bool eth_live = false;
+        if constexpr (kEthDrain) {
+            // Flush partial sync frames when idle or stopping.
+            const bool flush = stop_sweeps != 0 || (relieved == relieved_at_sweep_start && !sweep_live);
+            if (eth_poll && eth_drain.collect(defer_ok, flush)) {
+                retire_gen(gen);
+                if (eth_drain.ship(pump, sender, kGenBase[gen], flush, stop_sweeps != 0)) {
+                    if constexpr (kSpool) {
+                        gen_dma_mark[gen] = pump.dma_issued;
+                    }
+                    gen_shipped |= 1u << gen;
+                }
+                eth_shipped = true;
+            }
+            eth_live = eth_drain.live;
+        }
         // The next sweep's first batch had its tails read by this sweep's last batch. demote() may have moved other
-        // cores into it, and a pump pass plus the notify's PCIe ack wait would leave those tails several us staler than
-        // any other batch's; in either case the first batch is read again, under the ack wait when there is one.
-        bool refresh_first = n_demote != 0;
+        // cores into it, and an eth pass, or a pump pass plus the notify's PCIe ack wait, would leave those tails
+        // several us staler than any other batch's; in each case the first batch is read again, under the ack wait
+        // when there is one.
+        bool refresh_first = n_demote != 0 || eth_shipped;
         if (n_demote != 0) {
             demote();
         }
@@ -975,12 +1343,15 @@ void kernel_main() {
             refresh_first_batch();
             pump.notify();
         }
+        if constexpr (kEthDrain) {
+            eth_drain.notify();
+        }
         if (refresh_first) {
             refresh_first_batch();
         }
 
         // A deferred core counts as work, because its producers see a new head only after it sends.
-        idle_wait(gap, relieved != relieved_at_sweep_start || sweep_live, [&] {
+        idle_wait(gap, relieved != relieved_at_sweep_start || sweep_live || eth_shipped || eth_live, [&] {
             if constexpr (kSpool) {
                 pump.pass_cold();
             }

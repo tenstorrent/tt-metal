@@ -363,7 +363,6 @@ set(JITAPI_FILES
     impl/streaming_profiler/kernels/eth_clock_check.cpp
     impl/streaming_profiler/kernels/eth_clock_model.cpp
     impl/streaming_profiler/kernels/eth_clock_sampler.cpp
-    impl/streaming_profiler/kernels/eth_relay.cpp
     impl/streaming_profiler/kernels/link_sync.cpp
     impl/streaming_profiler/kernels/link_sync.hpp
     impl/streaming_profiler/kernels/relay_common.hpp

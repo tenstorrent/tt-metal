@@ -68,12 +68,12 @@ constexpr uint32_t kMaxRelayCores = 72;
 constexpr uint32_t kCoreRecordsBytes = kMaxRelayCores * kernel_profiler::kRelayCoreRecordBytes;
 constexpr uint32_t kPageBytes = kernel_profiler::SPSC_SPAN_PAGE_WORDS * 4;
 constexpr uint32_t kLanesPerTile = kernel_profiler::PROFILER_SPSC_TENSIX_RISC;
-// The smallest host FIFO the eth relay's sync socket gets, large enough to ride out multi-second page-fault stalls on
-// the sync thread.
+// The smallest host FIFO the sync socket gets, large enough to ride out multi-second page-fault stalls on the sync
+// thread.
 constexpr uint32_t kSyncMinFifoBytes = 128u << 20;
 constexpr uint32_t kEthSyncRingBytes = kernel_profiler::kSyncRingRecords * sizeof(kernel_profiler::SyncRecord);
 // The bytes reserved for a resident core's control block. It is one 64 B block, so the eth control block stays aligned
-// for the eth relay's single 64 B NoC read of it.
+// for the eth-draining relay's single 64 B NoC read of it.
 constexpr uint32_t kCtrlBytes = 64;
 static_assert(sizeof(kernel_profiler::ResidentCtrl) <= kCtrlBytes);
 constexpr uint32_t kArmedOffset = kernel_profiler::PROFILER_ARMED * sizeof(uint32_t);
@@ -179,8 +179,7 @@ DevicePrograms::~DevicePrograms() { quiesce({}); }
 
 void DevicePrograms::carve_l1() {
     const Hal& hal = mc_->hal();
-    // One D2H socket's config, rounded up to whole 64 B blocks so the eth control block below the configs stays 64 B
-    // aligned.
+    // One D2H socket's config, rounded up to whole 64 B blocks.
     const uint32_t cfg_bytes =
         tt::align(distributed::D2HSocket::required_config_buffer_size(hal.get_alignment(HalMemType::L1)), kCtrlBytes);
     const uint32_t slot_bytes = kernel_profiler::spsc_span_slot_words(kLanesPerTile) * sizeof(uint32_t);
@@ -190,22 +189,19 @@ void DevicePrograms::carve_l1() {
     drisc_l1_.core_records = drisc_l1_.stage_base + kStageSlots * slot_bytes;
     drisc_l1_.ctrl = drisc_l1_.core_records + kCoreRecordsBytes;
     drisc_l1_.cfg = base + region - cfg_bytes;
+    drisc_l1_.sync_cfg = drisc_l1_.cfg - cfg_bytes;
     drisc_l1_.host_ctrl = drisc_l1_.ctrl + hal.get_l1_noc_offset(HalProgrammableCoreType::DRAM);
     TT_FATAL(
-        drisc_l1_.ctrl + kCtrlBytes <= drisc_l1_.cfg,
-        "streaming profiler: DRISC L1 ({} B unreserved) cannot hold a relay's {} staging slots, core records and "
-        "socket config",
+        drisc_l1_.ctrl + kCtrlBytes <= drisc_l1_.sync_cfg,
+        "streaming profiler: DRISC L1 ({} B unreserved) cannot hold a relay's {} staging slots, core records and two "
+        "socket configs",
         region,
         kStageSlots);
 
     const uint32_t eth_base = hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
     const uint32_t eth_size = hal.get_dev_size(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED);
-    eth_l1_.frames_cfg = eth_base + eth_size - 2 * cfg_bytes;
-    eth_l1_.sync_cfg = eth_l1_.frames_cfg + cfg_bytes;
-    eth_l1_.ctrl = eth_l1_.frames_cfg - kCtrlBytes;
-    // spsc_span_pack_pad() assumes the staged frame starts on a page boundary.
-    eth_l1_.stage = (eth_l1_.ctrl - slot_bytes) & ~(kPageBytes - 1u);
-    eth_l1_.sample_ring = (eth_l1_.stage - sizeof(kernel_profiler::SyncSampleRing)) & ~(kPageBytes - 1u);
+    eth_l1_.ctrl = (eth_base + eth_size - kCtrlBytes) & ~(kCtrlBytes - 1u);
+    eth_l1_.sample_ring = (eth_l1_.ctrl - sizeof(kernel_profiler::SyncSampleRing)) & ~(kPageBytes - 1u);
     eth_l1_.sync_ring = eth_l1_.sample_ring - kEthSyncRingBytes;
     eth_l1_.link = link_sync::l1_addr(hal);
     eth_l1_.link_ring = eth_l1_.link + offsetof(kernel_profiler::LinkSyncL1, ring);
@@ -285,29 +281,21 @@ bool DevicePrograms::boot(const std::shared_ptr<distributed::MeshDevice>& mesh_d
         return false;
     }
     const auto start_device = [&](DeviceCtx& ctx) {
+        // Before the relays: they read zeroed sync cursors.
+        if (ctx.eth_relay) {
+            start_resident(ctx, ctx.wall_clock, HalProgrammableCoreType::IDLE_ETH, {}, wall_clock_program(ctx));
+            if (ctx.check) {
+                start_resident(ctx, *ctx.check, HalProgrammableCoreType::IDLE_ETH, {}, check_program(ctx));
+            }
+        }
         for (uint32_t relay_index = 0; relay_index < ctx.relays.size(); relay_index++) {
+            std::vector<SocketSpec> specs = {{.cfg = drisc_l1_.cfg, .fifo_bytes = relay_fifo_bytes}};
+            if (ctx.eth_relay == relay_index) {
+                specs.push_back({.cfg = drisc_l1_.sync_cfg, .fifo_bytes = sync_fifo_bytes, .sync_socket = true});
+            }
             start_resident(
-                ctx,
-                ctx.relays[relay_index],
-                HalProgrammableCoreType::DRAM,
-                {{.cfg = drisc_l1_.cfg, .fifo_bytes = relay_fifo_bytes}},
-                relay_program(ctx, relay_index));
+                ctx, ctx.relays[relay_index], HalProgrammableCoreType::DRAM, specs, relay_program(ctx, relay_index));
         }
-        if (capture_.devices[ctx.index].fallback_wall_clock_core) {
-            write_producers_armed(ctx, 1);
-            return;
-        }
-        start_resident(ctx, ctx.wall_clock, HalProgrammableCoreType::IDLE_ETH, {}, wall_clock_program(ctx));
-        if (ctx.check) {
-            start_resident(ctx, *ctx.check, HalProgrammableCoreType::IDLE_ETH, {}, check_program(ctx));
-        }
-        start_resident(
-            ctx,
-            ctx.eth_relay,
-            HalProgrammableCoreType::IDLE_ETH,
-            {{.cfg = eth_l1_.sync_cfg, .fifo_bytes = sync_fifo_bytes, .sync_socket = true},
-             {.cfg = eth_l1_.frames_cfg, .fifo_bytes = relay_fifo_bytes}},
-            eth_relay_program(ctx));
         write_producers_armed(ctx, 1);
     };
     std::vector<std::future<void>> starts;
@@ -485,6 +473,15 @@ void DevicePrograms::choose_relay_cores(DeviceCtx& ctx) {
             .addr = mc_->hal().get_dev_noc_addr(HalProgrammableCoreType::DRAM, HalL1MemAddrType::PROFILER),
             .bytes = kernel_profiler::PROFILER_L1_CONTROL_BUFFER_SIZE};
     }
+    // The relay nearest the wall clock drains eth.
+    if (!capture_.devices[ctx.index].fallback_wall_clock_core) {
+        const CoreCoord& wall_clock = ctx.wall_clock.core.phys;
+        const auto hops = [&](const ResidentCore& relay) {
+            return std::abs(static_cast<int>(relay.core.phys.x) - static_cast<int>(wall_clock.x)) +
+                   std::abs(static_cast<int>(relay.core.phys.y) - static_cast<int>(wall_clock.y));
+        };
+        ctx.eth_relay = static_cast<uint32_t>(std::ranges::min_element(ctx.relays, {}, hops) - ctx.relays.begin());
+    }
 }
 
 std::unique_ptr<Program> DevicePrograms::relay_program(const DeviceCtx& ctx, uint32_t relay_index) {
@@ -494,13 +491,20 @@ std::unique_ptr<Program> DevicePrograms::relay_program(const DeviceCtx& ctx, uin
     const uint32_t hi =
         static_cast<uint32_t>((static_cast<uint64_t>(num_cores) * (relay_index + 1)) / ctx.relays.size());
     const uint32_t my_cores = hi - lo;
+    const bool drains_eth = ctx.eth_relay == relay_index;
+    const auto eth = drains_eth ? ctx.eth_producers() : std::span<const Producer>{};
+    // One record per eth core and sync ring.
+    const uint32_t sync_rings = drains_eth ? (ctx.check ? 2u : 1u) : 0u;
+    const uint32_t records = my_cores + static_cast<uint32_t>(eth.size()) + sync_rings;
     TT_FATAL(
-        my_cores <= kMaxRelayCores,
-        "streaming profiler: device {} relay {} would own {} cores but a relay holds at most {}; this {}-core grid "
-        "needs {} relays and the part has {}",
+        records <= kMaxRelayCores,
+        "streaming profiler: device {} relay {} would drain {} worker cores, {} eth cores and {} sync rings but a "
+        "relay holds at most {} records; this {}-core grid needs {} relays and the part has {}",
         ctx.chip_id,
         relay_index,
         my_cores,
+        eth.size(),
+        sync_rings,
         kMaxRelayCores,
         num_cores,
         tt::div_up(num_cores, kMaxRelayCores),
@@ -524,13 +528,28 @@ std::unique_ptr<Program> DevicePrograms::relay_program(const DeviceCtx& ctx, uin
                 // Bit 1 of the relay index splits the relays' pushes between two of the four unicast request VCs.
                 {"write_vc", (relay_index & 2u) ? 0u : 1u},
                 {"spool_base", drisc_l1_.spool_addr},
-                {"spool_bytes", drisc_l1_.spool_bytes}}});
+                {"spool_bytes", drisc_l1_.spool_bytes},
+                {"eth_drain", drains_eth ? 1u : 0u},
+                {"sync_socket_config_addr", drains_eth ? drisc_l1_.sync_cfg : 0u},
+                {"eth_ctrl", drains_eth ? eth_l1_.ctrl : 0u},
+                {"eth_sync_ring", drains_eth ? eth_l1_.sync_ring : 0u},
+                {"eth_link_ring", drains_eth ? eth_l1_.link_ring : 0u},
+                {"wall_clock_xy", drains_eth ? packed_xy(ctx.wall_clock.core.virt) : 0u},
+                {"sync_check", drains_eth && ctx.check ? 1u : 0u},
+                {"check_xy", drains_eth && ctx.check ? packed_xy(ctx.check->core.virt) : 0u}}});
     std::vector<uint32_t> runtime_args = {my_cores, static_cast<uint32_t>(control_vector_l1_)};
     // Reversed so the last-launched cores get the first-serviced slots.
     std::ranges::copy(
         std::span(ctx.producers).subspan(lo, my_cores) | std::views::reverse |
             std::views::transform([](const Producer& producer) { return packed_xy(producer.virt); }),
         std::back_inserter(runtime_args));
+    if (drains_eth) {
+        runtime_args.push_back(static_cast<uint32_t>(eth.size()));
+        for (const Producer& producer : eth) {
+            runtime_args.push_back(packed_xy(producer.virt));
+            runtime_args.push_back(static_cast<uint32_t>(producer.control_vector_l1));
+        }
+    }
     SetRuntimeArgs(*program, kernel, relay.core.logical, runtime_args);
     return program;
 }
@@ -540,9 +559,9 @@ void DevicePrograms::enumerate_eth_cores(DeviceCtx& ctx) {
     const auto& hal = mc_->hal();
     const uint32_t chip = ctx.chip_id;
     const std::vector<CoreCoord> idle = sorted_yx(ctx.device->get_inactive_ethernet_cores());
-    // A chip with no Ethernet cores (p100a) can't run the wall-clock core or the eth relay. As a fallback, the host
-    // reads the wall clock of the Tensix core that dispatch reserves for the realtime profiler, which is idle while
-    // the streaming profiler runs.
+    // A chip with no Ethernet cores (p100a) can't run the wall-clock core. As a fallback, the host reads the wall clock
+    // of the Tensix core that dispatch reserves for the realtime profiler, which is idle while the streaming profiler
+    // runs.
     if (idle.empty() && ctx.device->get_active_ethernet_cores(false).empty()) {
         TT_FATAL(!capture_.sync_check, "streaming profiler: device {} has no Ethernet cores for the sync check", chip);
         const tt_cxy_pair core = mc_->get_dispatch_core_manager().get_reserved_realtime_profiler_core(chip).value();
@@ -553,11 +572,6 @@ void DevicePrograms::enumerate_eth_cores(DeviceCtx& ctx) {
             chip);
         return;
     }
-    TT_FATAL(
-        idle.size() >= 2,
-        "streaming profiler: device {} has {} idle ethernet cores; the wall-clock core and its eth relay need two",
-        chip,
-        idle.size());
     std::vector<CoreCoords> idle_eth;
     std::ranges::transform(idle, std::back_inserter(idle_eth), [&](const CoreCoord& logical) {
         return locate_core(cluster, chip, logical, CoreType::ETH);
@@ -567,29 +581,24 @@ void DevicePrograms::enumerate_eth_cores(DeviceCtx& ctx) {
         .name = "wall clock",
         .ctrl = eth_l1_.ctrl,
         .stale_l1 = L1Range{.addr = eth_l1_.sample_ring, .bytes = offsetof(kernel_profiler::SyncSampleRing, samples)}};
-    const uint64_t idle_eth_control_vector_l1 =
-        hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::PROFILER);
-    const Producer& wall_clock = add_producer(ctx, ctx.wall_clock.core, CoreType::ETH, idle_eth_control_vector_l1);
-    zero_profiler_control(cluster, chip, wall_clock.virt, wall_clock.control_vector_l1);
-    const auto nearest = [&](const CoreCoord& target) -> std::optional<CoreCoords> {
-        auto others = idle_eth | std::views::drop(1) |
-                      std::views::filter([&](const CoreCoords& other) { return other.phys != target; });
-        const auto it = std::ranges::min_element(others, {}, [&](const CoreCoords& other) {
-            return static_cast<uint32_t>(std::abs(static_cast<int>(other.phys.x) - static_cast<int>(target.x))) +
-                   static_cast<uint32_t>(std::abs(static_cast<int>(other.phys.y) - static_cast<int>(target.y)));
-        });
-        return it == others.end() ? std::nullopt : std::optional(*it);
-    };
-    ctx.eth_relay = {.core = *nearest(ctx.wall_clock.core.phys), .name = "idle-eth relay", .ctrl = eth_l1_.ctrl};
     if (capture_.sync_check) {
-        const std::optional<CoreCoords> check = nearest(ctx.eth_relay.core.phys);
+        const CoreCoord& target = ctx.wall_clock.core.phys;
+        auto others = idle_eth | std::views::drop(1);
+        const auto check = std::ranges::min_element(others, {}, [&](const CoreCoords& other) {
+            return std::abs(static_cast<int>(other.phys.x) - static_cast<int>(target.x)) +
+                   std::abs(static_cast<int>(other.phys.y) - static_cast<int>(target.y));
+        });
         TT_FATAL(
-            check.has_value(),
-            "streaming profiler: device {} has {} idle ethernet cores; the check core needs a third",
+            check != others.end(),
+            "streaming profiler: device {} has {} idle ethernet cores; the check core needs a second",
             chip,
             idle_eth.size());
         ctx.check = ResidentCore{.core = *check, .name = "sync check", .ctrl = eth_l1_.ctrl};
     }
+    const uint64_t idle_eth_control_vector_l1 =
+        hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::PROFILER);
+    const Producer& wall_clock = add_producer(ctx, ctx.wall_clock.core, CoreType::ETH, idle_eth_control_vector_l1);
+    zero_profiler_control(cluster, chip, wall_clock.virt, wall_clock.control_vector_l1);
     const uint64_t active_eth_control_vector_l1 =
         hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::PROFILER);
     for (const CoreCoord& logical :
@@ -601,8 +610,9 @@ void DevicePrograms::enumerate_eth_cores(DeviceCtx& ctx) {
             zero_profiler_control(cluster, chip, producer.virt, producer.control_vector_l1);
         }
     }
-    for (const CoreCoords& idle_core : idle_eth | std::views::drop(1)) {
-        if (idle_core.phys != ctx.eth_relay.core.phys && (!ctx.check || idle_core.phys != ctx.check->core.phys)) {
+    // Every other idle eth core is a producer.
+    for (const CoreCoords& idle_core : idle_eth) {
+        if (idle_core.phys != ctx.wall_clock.core.phys && (!ctx.check || idle_core.phys != ctx.check->core.phys)) {
             const Producer& producer = add_producer(ctx, idle_core, CoreType::ETH, idle_eth_control_vector_l1);
             zero_profiler_control(cluster, chip, producer.virt, producer.control_vector_l1);
         }
@@ -638,41 +648,6 @@ std::unique_ptr<Program> DevicePrograms::check_program(const DeviceCtx& ctx) {
     return program;
 }
 
-std::unique_ptr<Program> DevicePrograms::eth_relay_program(const DeviceCtx& ctx) {
-    auto program = std::make_unique<Program>(CreateProgram(*ctx.mesh));
-    const Producer& wall_clock = ctx.wall_clock_producer();
-    const KernelHandle kernel = create_idle_eth_kernel(
-        *program,
-        "tt_metal/impl/streaming_profiler/kernels/eth_relay.cpp",
-        ctx.eth_relay.core.logical,
-        DataMovementProcessor::RISCV_0,
-        {{"frames_cfg", eth_l1_.frames_cfg},
-         {"sync_cfg", eth_l1_.sync_cfg},
-         {"stage", eth_l1_.stage},
-         {"ctrl", eth_l1_.ctrl},
-         {"wall_clock_xy", packed_xy(wall_clock.virt)},
-         {"wall_clock_control_vector_l1", static_cast<uint32_t>(wall_clock.control_vector_l1)},
-         {"sync_ring", eth_l1_.sync_ring},
-         {"link_ring", eth_l1_.link_ring},
-         {"sync_check", ctx.check ? 1u : 0u},
-         {"check_xy", ctx.check ? packed_xy(ctx.check->core.virt) : 0u}});
-    const auto drained = ctx.drained_by_eth_relay();
-    const auto drained_count = static_cast<uint32_t>(drained.size());
-    TT_FATAL(
-        drained_count <= kernel_profiler::kEthRelayMaxDrained,
-        "streaming profiler: device {} has {} eth cores to drain; the eth relay holds at most {}",
-        ctx.chip_id,
-        drained_count,
-        kernel_profiler::kEthRelayMaxDrained);
-    std::vector<uint32_t> runtime_args = {drained_count};
-    for (const Producer& producer : drained) {
-        runtime_args.push_back(packed_xy(producer.virt));
-        runtime_args.push_back(static_cast<uint32_t>(producer.control_vector_l1));
-    }
-    SetRuntimeArgs(*program, kernel, ctx.eth_relay.core.logical, runtime_args);
-    return program;
-}
-
 void DevicePrograms::write_producers_armed(const DeviceCtx& ctx, uint32_t armed) {
     auto& cluster = mc_->get_cluster();
     for (const Producer& producer : ctx.producers) {
@@ -682,10 +657,10 @@ void DevicePrograms::write_producers_armed(const DeviceCtx& ctx, uint32_t armed)
 
 void DevicePrograms::plan_links() {
     const tt_fabric::ControlPlane* control_plane = fabric_link_sync_ ? &mc_->get_control_plane() : nullptr;
-    // The eth relay drains every active eth core, so every port's core is among them.
+    // Every active eth core is an eth producer, so every port's core is among them.
     const auto core_of = [&](size_t dev, const CoreCoord& eth) {
         const DeviceCtx& ctx = devices_[dev];
-        const auto drained = ctx.drained_by_eth_relay();
+        const auto drained = ctx.eth_producers();
         return static_cast<uint32_t>(
             std::to_address(std::ranges::find(drained, eth, &Producer::logical)) - ctx.producers.data());
     };
@@ -828,7 +803,6 @@ void DevicePrograms::start() {
             continue;
         }
         write_u32(cluster, ctx.chip_id, ctx.wall_clock.core.virt, go_addr, 1);
-        write_u32(cluster, ctx.chip_id, ctx.eth_relay.core.virt, go_addr, 1);
     }
     // The check core starts after the wall-clock core has published its first clock point, so every check reading has a
     // clock point before it.
@@ -911,8 +885,8 @@ void DevicePrograms::quiesce(const RelayStateFn& on_state) {
     quiesced_ = true;
     stop_links();
     // The check core stops before the wall-clock core, so every check reading has a clock point after it. The
-    // wall-clock core stops before the eth relay, so the tail of its ring of clock sync records is final when the eth
-    // relay drains it.
+    // wall-clock core stops before the eth-draining relay, so the tail of its ring of clock sync records is final when
+    // that relay drains it.
     enum Stage : size_t { Relays, Check, WallClock, EthRelay, StageCount };
     std::array<std::vector<std::pair<const DeviceCtx*, const ResidentCore*>>, StageCount> stages;
     for (const DeviceCtx& ctx : devices_) {
@@ -921,14 +895,13 @@ void DevicePrograms::quiesce(const RelayStateFn& on_state) {
                 stages[stage].emplace_back(&ctx, &resident);
             }
         };
-        for (const ResidentCore& relay : ctx.relays) {
-            add(Relays, relay);
+        for (uint32_t relay_index = 0; relay_index < ctx.relays.size(); relay_index++) {
+            add(ctx.eth_relay == relay_index ? EthRelay : Relays, ctx.relays[relay_index]);
         }
         if (ctx.check) {
             add(Check, *ctx.check);
         }
         add(WallClock, ctx.wall_clock);
-        add(EthRelay, ctx.eth_relay);
     }
     for (const auto& stage : stages) {
         for (const auto& [ctx, resident] : stage) {
