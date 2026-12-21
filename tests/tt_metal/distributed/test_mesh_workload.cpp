@@ -311,9 +311,7 @@ protected:
                 kKernel,
                 kCore,
                 DataMovementConfig{
-                    .processor = DataMovementProcessor::RISCV_0,
-                    .noc = NOC::RISCV_0_default,
-                    .defines = defines});
+                    .processor = DataMovementProcessor::RISCV_0, .noc = NOC::RISCV_0_default, .defines = defines});
             SetRuntimeArgs(program, kernel, kCore, args_of(index));
             workload.add_program(MeshCoordinateRange(coord, coord), std::move(program));
             index++;
