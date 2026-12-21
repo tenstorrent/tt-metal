@@ -14,12 +14,9 @@ Implements the Qwen3 architecture:
 
 from __future__ import annotations
 
-import json
-import math
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
@@ -43,6 +40,14 @@ class Qwen3RopeScalingConfig:
     original_context_length: int = 0
 
 
+def _optional_bool(value: Any, *, field_name: str) -> bool:
+    if value is None:
+        return False
+    if not isinstance(value, bool):
+        raise TypeError(f"{field_name} must be bool or None, got {type(value).__name__}")
+    return value
+
+
 @dataclass(frozen=True)
 class Qwen3Config:
     hidden_size: int = 1024
@@ -61,96 +66,117 @@ class Qwen3Config:
     weight_tying: WeightTyingType = WeightTyingType.Disabled
     rope_scaling: Qwen3RopeScalingConfig = field(default_factory=Qwen3RopeScalingConfig)
 
+    def __post_init__(self) -> None:
+        from ttml.formats import validate_positive_int
+        from ttml.formats.hf import is_positive_finite
 
-def _is_positive_finite_number(value: object) -> bool:
-    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
-
-
-def _read_qwen3_hf_config(path: str | os.PathLike) -> Mapping[str, Any]:
-    p = Path(path)
-    if p.is_dir():
-        p = p / "config.json"
-    with open(p, encoding="utf-8") as f:
-        data = json.load(f)
-    if not isinstance(data, Mapping):
-        raise ValueError(f"{p} must contain a JSON object, got {type(data).__name__}")
-    return data
-
-
-def _qwen3_from_hf(
-    cls: type[Qwen3Config],
-    hf_config: str | os.PathLike | Mapping[str, Any] | Any,
-    max_position_embeddings: int,
-    **overrides: Any,
-) -> Qwen3Config:
-    """The architecture of a HuggingFace Qwen3 checkpoint (directory, ``config.json``, mapping, or ``AutoConfig``)."""
-    from ttml.formats.hf import parse_rope_config
-
-    if isinstance(hf_config, (str, os.PathLike)):
-        hf_config = _read_qwen3_hf_config(hf_config)
-    if isinstance(hf_config, Mapping):
-        get = hf_config.get
-        req = lambda k: hf_config[k]
-    else:
-        get = lambda k, d=None: getattr(hf_config, k, d)
-        req = lambda k: getattr(hf_config, k)
-
-    if (model_type := get("model_type", "qwen3")) != "qwen3":
-        raise ValueError(f"model_type {model_type!r} is not a Qwen3 checkpoint")
-    if (quantization := get("quantization_config", None)) is not None:
-        method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
-        raise ValueError(f"quantized checkpoints ({method}) are not supported")
-    if (hidden_act := get("hidden_act", "silu")) != "silu":
-        raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
-    raw_layer_types = get("layer_types", None)
-    if get("use_sliding_window", False) or (
-        isinstance(raw_layer_types, Iterable)
-        and not isinstance(raw_layer_types, (str, bytes))
-        and "sliding_attention" in raw_layer_types
-    ):
-        raise ValueError("sliding-window attention is not supported by TTML Qwen3")
-
-    rope_theta, llama3 = parse_rope_config(hf_config, default_theta=1000000.0)
-    rope_scaling = Qwen3RopeScalingConfig(**llama3) if llama3 is not None else Qwen3RopeScalingConfig()
-
-    hidden_size = req("hidden_size")
-    num_heads = req("num_attention_heads")
-    raw_kv_heads = get("num_key_value_heads", None)
-    num_kv_heads = num_heads if raw_kv_heads is None else raw_kv_heads
-    raw_head_dim = get("head_dim", None)
-    if raw_head_dim is None:
-        if hidden_size % num_heads != 0:
+        for name in (
+            "vocab_size",
+            "hidden_size",
+            "intermediate_size",
+            "num_hidden_layers",
+            "num_attention_heads",
+            "num_key_value_heads",
+            "head_dim",
+            "max_position_embeddings",
+        ):
+            validate_positive_int(getattr(self, name), what=name)
+        if self.num_attention_heads % self.num_key_value_heads != 0:
             raise ValueError(
-                f"hidden_size {hidden_size} must be divisible by num_attention_heads {num_heads} when head_dim is omitted"
+                f"num_attention_heads ({self.num_attention_heads}) must be divisible by "
+                f"num_key_value_heads ({self.num_key_value_heads})"
             )
-        head_dim = hidden_size // num_heads
-    else:
-        head_dim = raw_head_dim
+        if self.head_dim % 2 != 0:
+            raise ValueError(f"head_dim must be even for RoPE, got {self.head_dim}")
+        if not is_positive_finite(self.rms_norm_eps):
+            raise ValueError(f"rms_norm_eps must be a finite positive number, got {self.rms_norm_eps!r}")
+        if not is_positive_finite(self.rope_theta):
+            raise ValueError(f"rope_theta must be a finite positive number, got {self.rope_theta!r}")
+        if not isinstance(self.attention_bias, bool):
+            raise TypeError(f"attention_bias must be bool, got {type(self.attention_bias).__name__}")
 
-    raw_eps = get("rms_norm_eps", None)
-    rms_norm_eps = 1e-6 if raw_eps is None else raw_eps
-    if not _is_positive_finite_number(rms_norm_eps):
-        raise ValueError(f"rms_norm_eps must be a finite positive number, got {rms_norm_eps!r}")
+    @classmethod
+    def from_hf(
+        cls,
+        hf_config: str | os.PathLike | Mapping[str, Any] | Any,
+        max_position_embeddings: int,
+        **overrides: Any,
+    ) -> Qwen3Config:
+        """The architecture of a HuggingFace Qwen3 checkpoint (directory, ``config.json``, mapping, or ``AutoConfig``)."""
+        from ttml.formats import validate_positive_int
+        from ttml.formats.hf import is_positive_finite, parse_rope_config, read_hf_config
 
-    architecture = dict(
-        vocab_size=req("vocab_size"),
-        hidden_size=hidden_size,
-        intermediate_size=req("intermediate_size"),
-        num_hidden_layers=req("num_hidden_layers"),
-        num_attention_heads=num_heads,
-        num_key_value_heads=num_kv_heads,
-        head_dim=head_dim,
-        max_position_embeddings=max_position_embeddings,
-        rms_norm_eps=float(rms_norm_eps),
-        attention_bias=bool(get("attention_bias", False)),
-        rope_theta=rope_theta,
-        weight_tying=WeightTyingType.Enabled if get("tie_word_embeddings", False) else WeightTyingType.Disabled,
-        rope_scaling=rope_scaling,
-    )
-    return cls(**{**architecture, **overrides})
+        if isinstance(hf_config, (str, os.PathLike)):
+            hf_config = read_hf_config(hf_config)
+        if isinstance(hf_config, Mapping):
+            get = hf_config.get
+            req = lambda k: hf_config[k]
+        else:
+            get = lambda k, d=None: getattr(hf_config, k, d)
+            req = lambda k: getattr(hf_config, k)
 
+        if (model_type := get("model_type", "qwen3")) != "qwen3":
+            raise ValueError(f"model_type {model_type!r} is not a Qwen3 checkpoint")
+        if (quantization := get("quantization_config", None)) is not None:
+            method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
+            raise ValueError(f"quantized checkpoints ({method}) are not supported")
+        if (hidden_act := get("hidden_act", "silu")) != "silu":
+            raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
+        if _optional_bool(get("use_sliding_window", False), field_name="use_sliding_window"):
+            raise ValueError("sliding-window attention is not supported by TTML Qwen3")
+        raw_layer_types = get("layer_types", None)
+        if raw_layer_types is not None:
+            if not isinstance(raw_layer_types, Iterable) or isinstance(raw_layer_types, (str, bytes)):
+                raise TypeError(
+                    f"layer_types must be an iterable of strings or None, got {type(raw_layer_types).__name__}"
+                )
+            layer_types = list(raw_layer_types)
+            if "sliding_attention" in layer_types:
+                raise ValueError("sliding-window attention is not supported by TTML Qwen3")
+            if bad := [lt for lt in layer_types if lt != "full_attention"]:
+                raise ValueError(f"unsupported layer_types {bad!r} in Qwen3 config; only 'full_attention' is supported")
 
-Qwen3Config.from_hf = classmethod(_qwen3_from_hf)  # type: ignore[attr-defined]
+        rope_theta, llama3 = parse_rope_config(hf_config, default_theta=1000000.0)
+        rope_scaling = Qwen3RopeScalingConfig(**llama3) if llama3 is not None else Qwen3RopeScalingConfig()
+
+        hidden_size = validate_positive_int(req("hidden_size"), what="hidden_size")
+        num_heads = validate_positive_int(req("num_attention_heads"), what="num_attention_heads")
+        raw_kv_heads = get("num_key_value_heads", None)
+        num_kv_heads = num_heads if raw_kv_heads is None else raw_kv_heads
+        raw_head_dim = get("head_dim", None)
+        if raw_head_dim is None:
+            if hidden_size % num_heads != 0:
+                raise ValueError(
+                    f"hidden_size {hidden_size} must be divisible by num_attention_heads {num_heads} when head_dim is omitted"
+                )
+            head_dim = hidden_size // num_heads
+        else:
+            head_dim = raw_head_dim
+
+        raw_eps = get("rms_norm_eps", None)
+        rms_norm_eps = 1e-6 if raw_eps is None else raw_eps
+        if not is_positive_finite(rms_norm_eps):
+            raise ValueError(f"rms_norm_eps must be a finite positive number, got {rms_norm_eps!r}")
+
+        attention_bias = _optional_bool(get("attention_bias", False), field_name="attention_bias")
+        tie_word_embeddings = _optional_bool(get("tie_word_embeddings", False), field_name="tie_word_embeddings")
+
+        architecture = dict(
+            vocab_size=req("vocab_size"),
+            hidden_size=hidden_size,
+            intermediate_size=req("intermediate_size"),
+            num_hidden_layers=req("num_hidden_layers"),
+            num_attention_heads=num_heads,
+            num_key_value_heads=num_kv_heads,
+            head_dim=head_dim,
+            max_position_embeddings=max_position_embeddings,
+            rms_norm_eps=float(rms_norm_eps),
+            attention_bias=attention_bias,
+            rope_theta=rope_theta,
+            weight_tying=WeightTyingType.Enabled if tie_word_embeddings else WeightTyingType.Disabled,
+            rope_scaling=rope_scaling,
+        )
+        return cls(**{**architecture, **overrides})
 
 
 def create_qwen3_config_from_hf(

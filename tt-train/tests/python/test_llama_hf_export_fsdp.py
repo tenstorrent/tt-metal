@@ -177,6 +177,12 @@ def test_qwen3_fsdp_load_export_and_logits_parity(fsdp_mesh, tmp_path):
     export = hf.export(model, tmp_path / "export", hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(export), read_safetensors_dir(source))
 
+    dcp.save(str(tmp_path / "ckpt"), model=model)
+    offline = hf.export_from_checkpoint(
+        tmp_path / "ckpt", (Qwen3, model.config), tmp_path / "offline", hf_source_dir=source
+    )
+    assert_same_tensors(read_safetensors_dir(offline), read_safetensors_dir(source))
+
     model.eval()
     logits = model(prompt, mask)
     device = ttml.autograd.AutoContext.get_instance().get_device()

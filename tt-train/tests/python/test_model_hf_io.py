@@ -66,7 +66,6 @@ class ModelCase:
     seq: int
     vocab: int
     hidden: int
-    tied: bool
     embed_ttml_key: str
     hf_embed_key: str
     missing_tensor: str
@@ -84,7 +83,6 @@ MODEL_CASES = [
         seq=QWEN3_SEQ,
         vocab=QWEN3_VOCAB,
         hidden=QWEN3_HIDDEN,
-        tied=False,
         embed_ttml_key="Qwen3/tok_emb/weight",
         hf_embed_key="model.embed_tokens.weight",
         missing_tensor="model.layers.1.self_attn.v_proj.weight",
@@ -99,7 +97,6 @@ MODEL_CASES = [
         seq=QWEN3_SEQ,
         vocab=QWEN3_VOCAB,
         hidden=QWEN3_HIDDEN,
-        tied=True,
         embed_ttml_key="Qwen3/fc/weight",
         hf_embed_key="model.embed_tokens.weight",
         missing_tensor="model.layers.1.self_attn.v_proj.weight",
@@ -113,7 +110,6 @@ MODEL_CASES = [
         seq=QWEN3_SEQ,
         vocab=QWEN3_VOCAB,
         hidden=QWEN3_HIDDEN,
-        tied=False,
         embed_ttml_key="Qwen3/tok_emb/weight",
         hf_embed_key="model.embed_tokens.weight",
         missing_tensor="model.layers.1.self_attn.v_proj.weight",
@@ -128,7 +124,6 @@ MODEL_CASES = [
         seq=GPT2_POSITIONS,
         vocab=GPT2_VOCAB,
         hidden=GPT2_EMBD,
-        tied=True,
         embed_ttml_key="NanoGPT/fc/weight",
         hf_embed_key="transformer.wte.weight",
         missing_tensor="transformer.h.0.mlp.c_proj.weight",
@@ -143,7 +138,6 @@ MODEL_CASES = [
         seq=GPT2_POSITIONS,
         vocab=GPT2_VOCAB,
         hidden=GPT2_EMBD,
-        tied=False,
         embed_ttml_key="NanoGPT/tok_emb/weight",
         hf_embed_key="transformer.wte.weight",
         missing_tensor="transformer.h.0.mlp.c_proj.weight",

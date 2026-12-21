@@ -747,9 +747,17 @@ def test_check_parameter_coverage_and_embedding_rules(expect_error):
         check_parameter_coverage(["M/w"], [r], model_name=123)  # type: ignore[arg-type]
     with expect_error(ValueError, "non-empty str"):
         check_parameter_coverage(["M/w"], [r], model_name="  ")
+    with expect_error(TypeError, "exempt"):
+        check_parameter_coverage(["M/w", "M/b"], [r], model_name="Stub", exempt="M/b")
+    with expect_error(ValueError, "root must be a non-empty str"):
+        embedding_rules("", None, vocab_size=8, hidden_size=4, tied=True)
+    with expect_error(ValueError, "root must be a non-empty str"):
+        embedding_rules("M/", None, vocab_size=8, hidden_size=4, tied=True)
+    with expect_error(TypeError, "names"):
+        embedding_rules("M", "M/fc/weight", vocab_size=8, hidden_size=4, tied=True)  # type: ignore[arg-type]
 
 
-def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, expect_error):
+def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, monkeypatch, expect_error):
     from ttml.formats.hf import parse_rope_config, sync_hf_fields
 
     assert parse_rope_config({"rope_theta": 500000.0}, default_theta=10000.0) == (500000.0, None)
@@ -774,20 +782,59 @@ def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, expect_erro
         parse_rope_config({"rope_scaling": {"rope_type": "default", "type": "yarn", "factor": 4.0}})
     with expect_error(ValueError, "unrecognized rope scaling config"):
         parse_rope_config({"rope_scaling": {"rope_type": "default", "factor": 40.0}})
+    with expect_error(ValueError, "unrecognized llama3 rope scaling keys"):
+        parse_rope_config(
+            {
+                "rope_scaling": {
+                    "rope_type": "llama3",
+                    "factor": 8.0,
+                    "original_max_position_embeddings": 8192,
+                    "partial_rotary_factor": 0.5,
+                }
+            }
+        )
     with expect_error(ValueError, "rope_theta must be a finite positive"):
         parse_rope_config({"rope_theta": 0.0})
 
     cfg: dict[str, object] = {"a": 1, "b": True}
-    sync_hf_fields(cfg, {"a": 1, "b": 1, "c": False, "d": 2}, defaults={"c": False})
-    assert cfg == {"a": 1, "b": 1, "d": 2} and type(cfg["b"]) is int and "c" not in cfg
+    sync_hf_fields(cfg, {"a": 1, "b": 1, "c": False, "d": 2, "e": None}, defaults={"c": False})
+    assert cfg == {"a": 1, "b": 1, "d": 2, "e": None} and type(cfg["b"]) is int and "c" not in cfg
 
     def _forbid():
         raise ValueError("cannot export this config")
 
-    spec = HfSpec(rules=(WeightRule.one_to_one("p", "w", (4, 2)),), check_export=_forbid)
+    spec = HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),), check_export=_forbid)
     out = tmp_path / "blocked"
     with expect_error(ValueError, "cannot export this config"):
         hf_format.write([], spec, out, dtype=np.float32)
     assert not out.exists()
+
+    # check_export also runs up front in export() / export_from_checkpoint() before reading tensors or creating out_dir.
+    stub = stub_canonical_model(monkeypatch, {"p1": (1, 1, 4, 2)}, spec_fn=lambda _n: spec)
+    monkeypatch.setattr(
+        dcp, "canonical_parameters", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("read model"))
+    )
+    monkeypatch.setattr(dcp, "iter_canonical", lambda *a, **kw: (_ for _ in ()).throw(AssertionError("read ckpt")))
+    out_export = tmp_path / "blocked_export"
+    with expect_error(ValueError, "cannot export this config"):
+        hf_format.export(stub.model, out_export)
+    assert not out_export.exists()
+
+    ckpt_dir = tmp_path / "fake_ckpt"
+    ckpt_dir.mkdir()
+    monkeypatch.setattr(
+        dcp,
+        "read_index",
+        lambda _p: type(
+            "FakeIdx",
+            (),
+            {"entries": {"p1": type("FakeE", (), {"dtype": "F32", "aliases": ()})()}, "world": {"group_size": 1}},
+        )(),
+    )
+    out_offline = tmp_path / "blocked_offline"
+    with expect_error(ValueError, "cannot export this config"):
+        hf_format.export_from_checkpoint(ckpt_dir, spec, out_offline)
+    assert not out_offline.exists()
+
     with expect_error(TypeError, "check_export must be callable or None"):
-        HfSpec(rules=(WeightRule.one_to_one("p", "w", (4, 2)),), check_export="bad")  # type: ignore[arg-type]
+        HfSpec(rules=(WeightRule.one_to_one("p1", "w", (4, 2)),), check_export="bad")  # type: ignore[arg-type]

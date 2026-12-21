@@ -72,11 +72,11 @@ from ttml.models.llama import (
     load_from_safetensors,
     patch_hf_config,
 )
-from ttml.models.llama.hf_format import _TIED_SUFFIXES, _canonical, _check_coverage
+from ttml.models.llama.hf_format import _canonical, _check_coverage
 from ttml.parallel import TPStrategy
 
 ROW_DIM, COL_DIM = 2, 3
-_TIED_NAMES = tuple(f"Llama/{s}" for s in _TIED_SUFFIXES)
+_TIED_NAMES = ("Llama/fc/weight", "Llama/tok_emb/weight")
 
 HEAD_DIM = 8  # even: RoPE splits each head into two halves
 HIDDEN = 16

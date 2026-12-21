@@ -6,9 +6,12 @@
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
+from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -222,6 +225,34 @@ def sync_tie_word_embeddings(tied: bool, hf_config: dict[str, Any], *, default: 
         hf_config["tie_word_embeddings"] = False
 
 
+_MISSING = object()
+
+_LLAMA3_ROPE_KEYS = (
+    "rope_type",
+    "type",
+    "rope_theta",
+    "factor",
+    "original_max_position_embeddings",
+    "high_freq_factor",
+    "low_freq_factor",
+)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"config.json contains non-standard JSON constant {token!r}")
+
+
+def read_hf_config(path: str | os.PathLike) -> dict[str, Any]:
+    """Read a HuggingFace ``config.json`` from *path* (a model directory or the JSON file itself)."""
+    p = Path(path)
+    if p.is_dir():
+        p = p / "config.json"
+    data = json.loads(p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    if not isinstance(data, dict):
+        raise ValueError(f"{p} must contain a JSON object, got {type(data).__name__}")
+    return data
+
+
 def sync_hf_fields(
     hf_config: dict[str, Any],
     values: Mapping[str, Any],
@@ -230,12 +261,13 @@ def sync_hf_fields(
 ) -> None:
     """Update *hf_config* entries in *values* only when they differ from the stored value (or *defaults* when absent)."""
     for key, value in values.items():
-        cur = hf_config.get(key, defaults[key]) if key in defaults else hf_config.get(key)
-        if cur != value or (isinstance(cur, bool) != isinstance(value, bool)):
+        cur = hf_config.get(key, defaults.get(key, _MISSING))
+        if cur is _MISSING or cur != value or (isinstance(cur, bool) != isinstance(value, bool)):
             hf_config[key] = value
 
 
-def _is_positive_finite(value: object) -> bool:
+def is_positive_finite(value: object) -> bool:
+    """Return True iff *value* is a finite positive ``int`` or ``float`` (excluding ``bool``)."""
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
@@ -248,8 +280,8 @@ def parse_rope_config(
 
     Supports both ``transformers`` v4 (``rope_theta`` + ``rope_scaling``) and v5 (``rope_parameters``), preferring a
     non-empty ``rope_scaling`` over ``rope_parameters`` when both are present (matching ``transformers`` v5). Rejects
-    contradictory ``rope_type`` / ``type`` keys, unexpected scaling keys on ``default``, unsupported rope types, and
-    non-positive / non-finite parameters. Returns ``(rope_theta, llama3_kwargs_or_none)``.
+    contradictory ``rope_type`` / ``type`` keys, unexpected scaling keys on ``default`` or ``llama3``, unsupported rope
+    types, and non-positive / non-finite parameters. Returns ``(rope_theta, llama3_kwargs_or_none)``.
     """
     get = raw_cfg.get if isinstance(raw_cfg, Mapping) else lambda k, d=None: getattr(raw_cfg, k, d)
     raw_rope_scaling = get("rope_scaling", None)
@@ -268,10 +300,12 @@ def parse_rope_config(
 
     llama3: dict[str, Any] | None = None
     if rope_type == "llama3":
+        if extra := sorted(k for k in rope_params if k not in _LLAMA3_ROPE_KEYS):
+            raise ValueError(f"unrecognized llama3 rope scaling keys {extra!r} are not supported")
         factor = rope_params.get("factor")
         orig_len = rope_params.get("original_max_position_embeddings")
         if (
-            not _is_positive_finite(factor)
+            not is_positive_finite(factor)
             or isinstance(orig_len, bool)
             or not isinstance(orig_len, int)
             or orig_len <= 0
@@ -284,7 +318,7 @@ def parse_rope_config(
         raw_low = rope_params.get("low_freq_factor")
         high_freq = 4.0 if raw_high is None else raw_high
         low_freq = 1.0 if raw_low is None else raw_low
-        if not (_is_positive_finite(high_freq) and _is_positive_finite(low_freq)) or low_freq >= high_freq:
+        if not (is_positive_finite(high_freq) and is_positive_finite(low_freq)) or low_freq >= high_freq:
             raise ValueError(
                 "llama3 rope scaling requires positive finite low_freq_factor < high_freq_factor "
                 f"(got low_freq_factor={low_freq!r}, high_freq_factor={high_freq!r})"
@@ -305,7 +339,7 @@ def parse_rope_config(
     if raw_theta is None:
         raw_theta = get("rope_theta", None)
     rope_theta = default_theta if raw_theta is None else raw_theta
-    if not _is_positive_finite(rope_theta):
+    if not is_positive_finite(rope_theta):
         raise ValueError(f"rope_theta must be a finite positive number, got {rope_theta!r}")
     return float(rope_theta), llama3
 
@@ -579,11 +613,20 @@ def embedding_rules(
     head_first: bool = False,
 ) -> list[WeightRule]:
     """Build the 1 tied or 2 untied token-embedding / LM-head rules for a causal LM under *root*."""
+    if not isinstance(root, str):
+        raise TypeError(f"root must be str, got {type(root).__name__}")
+    if not root or root.endswith("/"):
+        raise ValueError(f"root must be a non-empty str without a trailing '/', got {root!r}")
+    validated_names = set(validate_str_collection(names, source="names")) if names is not None else None
     shape = (vocab_size, hidden_size)
     head_name = f"{root}/fc/weight"
     embed_name = f"{root}/tok_emb/weight"
     if tied:
-        survivor = embed_name if (names is not None and head_name not in names and embed_name in names) else head_name
+        survivor = (
+            embed_name
+            if (validated_names is not None and head_name not in validated_names and embed_name in validated_names)
+            else head_name
+        )
         return [WeightRule.one_to_one(survivor, hf_embed, shape)]
     pair = [
         WeightRule.one_to_one(embed_name, hf_embed, shape),
@@ -607,9 +650,10 @@ def check_parameter_coverage(
     if not model_name.strip():
         raise ValueError(f"model_name must be a non-empty str, got {model_name!r}")
     names = set(validate_str_collection(parameter_names, source="parameter_names"))
+    exempt_names = set(validate_str_collection(exempt, source="exempt"))
     validated_rules = validate_rules(rules, source="rules")
     targets = {ref.name for rule in validated_rules for ref in rule.ttml.tensors}
-    uncovered = sorted(names - targets - set(exempt))
+    uncovered = sorted(names - targets - exempt_names)
     unknown = sorted(targets - names)
     if not uncovered and not unknown and not extra_lines:
         return

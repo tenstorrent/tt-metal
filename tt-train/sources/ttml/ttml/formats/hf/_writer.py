@@ -50,6 +50,7 @@ from ._spec import (
     chain_config_patchers,
     check_fused_layout,
     check_spec_kind,
+    read_hf_config,
     resolve_rule_primaries,
     resolve_spec,
 )
@@ -283,10 +284,6 @@ def _validate_export(
     return _export_dtype(dtype, stored)
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"config.json contains non-standard JSON constant {token!r}")
-
-
 def _prepare_config_json(
     source_config: Path,
     written: np.dtype,
@@ -297,9 +294,7 @@ def _prepare_config_json(
     """Read, sync, and serialize ``config.json`` up front so malformed JSON or patcher errors fail before any parameter
     is read. Returns the serialized JSON text when the config changed, or ``None`` when the source file can be copied
     verbatim."""
-    original = json.loads(source_config.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
-    if not isinstance(original, dict):
-        raise ValueError(f"config.json must contain a JSON object, got {type(original).__name__}")
+    original = read_hf_config(source_config)
     patched = copy.deepcopy(original)
     dtype_name = HF_DTYPE_NAMES[written]
     if "torch_dtype" in patched or "dtype" not in patched:

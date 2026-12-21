@@ -115,7 +115,8 @@ def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
     if hf_config.get("use_sliding_window"):
         hf_config["use_sliding_window"] = False
     if isinstance(hf_config.get("layer_types"), list) and (
-        len(hf_config["layer_types"]) != config.num_hidden_layers or "sliding_attention" in hf_config["layer_types"]
+        len(hf_config["layer_types"]) != config.num_hidden_layers
+        or any(lt != "full_attention" for lt in hf_config["layer_types"])
     ):
         del hf_config["layer_types"]
     sync_rope_config(config, hf_config)

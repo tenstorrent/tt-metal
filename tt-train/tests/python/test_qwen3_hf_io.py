@@ -40,6 +40,7 @@ from hf_io_test_helpers import (
 from llama_safetensors_helpers import save_checkpoint
 from ttml.formats import hf
 from ttml.formats.hf import HfCheckpoint
+from ttml.models import RunnerType, WeightTyingType
 from ttml.models.qwen3 import (
     Qwen3,
     Qwen3Config,
@@ -124,16 +125,49 @@ def test_qwen3_patch_hf_config_syncs_fields_sliding_window_and_rope(expect_error
     assert biased_hf["attention_bias"] is True and biased_hf["rms_norm_eps"] == 1e-5
 
 
-def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path):
+def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expect_error):
     transformers = pytest.importorskip("transformers")
 
-    # Path / config.json, Mapping, and transformers.Qwen3Config all parse identically.
-    (tmp_path / "config.json").write_text(json.dumps(_BASE_HF_DICT), encoding="utf-8")
+    # Path (dir and file), Mapping, and transformers.Qwen3Config all parse identically.
+    cfg_file = tmp_path / "config.json"
+    cfg_file.write_text(json.dumps(_BASE_HF_DICT), encoding="utf-8")
     from_dir = Qwen3Config.from_hf(tmp_path, SEQ)
+    from_file = Qwen3Config.from_hf(cfg_file, SEQ)
     from_map = Qwen3Config.from_hf(_BASE_HF_DICT, SEQ)
     from_ns = create_qwen3_config_from_hf(SimpleNamespace(**_BASE_HF_DICT), SEQ)
-    assert from_dir == from_map == from_ns
-    assert from_dir.rope_theta == 250000.0 and from_dir.attention_bias is False
+    expected_base = Qwen3Config(
+        hidden_size=HIDDEN,
+        intermediate_size=INTERMEDIATE,
+        num_hidden_layers=LAYERS,
+        num_attention_heads=HEADS,
+        num_key_value_heads=KV_HEADS,
+        head_dim=HEAD_DIM,
+        vocab_size=VOCAB,
+        max_position_embeddings=SEQ,
+        rms_norm_eps=1e-5,
+        attention_bias=False,
+        rope_theta=250000.0,
+        weight_tying=WeightTyingType.Disabled,
+    )
+    assert from_dir == from_file == from_map == from_ns == expected_base
+
+    tied_biased = Qwen3Config.from_hf(
+        {**_BASE_HF_DICT, "tie_word_embeddings": True, "attention_bias": True},
+        SEQ,
+        attention_dropout=0.1,
+    )
+    assert (
+        tied_biased.weight_tying == WeightTyingType.Enabled
+        and tied_biased.attention_bias is True
+        and tied_biased.attention_dropout == 0.1
+    )
+    mem_eff = create_qwen3_config_from_hf(_BASE_HF_DICT, SEQ, runner_type=RunnerType.MemoryEfficient)
+    assert mem_eff.runner_type == RunnerType.MemoryEfficient
+
+    bad_json = tmp_path / "bad.json"
+    bad_json.write_text("[]", encoding="utf-8")
+    with expect_error(ValueError, "must contain a JSON object"):
+        Qwen3Config.from_hf(bad_json, SEQ)
 
     v5_hf_cfg = transformers.Qwen3Config(
         hidden_size=HIDDEN,
@@ -187,9 +221,13 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path):
         == 1000000.0
     )
     assert Qwen3Config.from_hf({**_BASE_HF_DICT, "head_dim": None}, SEQ).head_dim == HIDDEN // HEADS
+    null_defaults = Qwen3Config.from_hf(
+        {**_BASE_HF_DICT, "rms_norm_eps": None, "num_key_value_heads": None, "attention_bias": None}, SEQ
+    )
     assert (
-        Qwen3Config.from_hf({**_BASE_HF_DICT, "rms_norm_eps": None, "num_key_value_heads": None}, SEQ).rms_norm_eps
-        == 1e-6
+        null_defaults.rms_norm_eps == 1e-6
+        and null_defaults.num_key_value_heads == HEADS
+        and null_defaults.attention_bias is False
     )
     assert (
         Qwen3Config.from_hf(
@@ -292,6 +330,26 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path):
         ),
         ({"rope_theta": -1.0}, ValueError, "rope_theta must be a finite positive"),
         ({"rms_norm_eps": 0.0}, ValueError, "rms_norm_eps must be a finite positive"),
+        ({"num_attention_heads": 0, "head_dim": None}, ValueError, "num_attention_heads must be positive"),
+        ({"hidden_size": None, "head_dim": None}, TypeError, "hidden_size must be int"),
+        ({"num_attention_heads": 4, "num_key_value_heads": 3}, ValueError, "must be divisible by num_key_value_heads"),
+        ({"head_dim": 63}, ValueError, "head_dim must be even"),
+        ({"layer_types": ["full_attention", "linear_attention"]}, ValueError, "unsupported layer_types"),
+        ({"layer_types": "sliding_attention"}, TypeError, "layer_types must be an iterable"),
+        ({"attention_bias": "false"}, TypeError, "attention_bias must be bool or None"),
+        ({"tie_word_embeddings": "false"}, TypeError, "tie_word_embeddings must be bool or None"),
+        (
+            {
+                "rope_parameters": {
+                    "rope_type": "llama3",
+                    "factor": 8.0,
+                    "original_max_position_embeddings": 8192,
+                    "partial_rotary_factor": 0.5,
+                }
+            },
+            ValueError,
+            "unrecognized llama3 rope scaling keys",
+        ),
         (
             {"hidden_size": 65, "num_attention_heads": 4, "head_dim": None},
             ValueError,

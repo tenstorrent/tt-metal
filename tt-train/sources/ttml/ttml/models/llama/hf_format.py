@@ -33,9 +33,6 @@ _NAME_ALIASES = {
 # Shipped by some checkpoints; TTML derives these at runtime.
 _NOT_WEIGHTS = ("rotary_emb.inv_freq",)
 
-# Tying makes these one parameter, so the model keeps whichever name it walks first.
-_TIED_SUFFIXES = ("fc/weight", "tok_emb/weight")
-
 
 def _canonical(name: str) -> str:
     stripped = name.removeprefix("model.")
@@ -70,7 +67,10 @@ def _check_coverage(
 
     biases = _biases(parameter_names)
     shipped_biases = sorted(bias for bias in biases if checkpoint_ships(bias))
-    hints = [f"Update _build_hf_spec() in {Path(__file__).name} to match the model."]
+    targets = set(by_ttml)
+    hints = []
+    if (parameter_names - targets - biases) or (targets - parameter_names):
+        hints.append(f"Update _build_hf_spec() in {Path(__file__).name} to match the model.")
     if shipped_biases:
         hints.append("This loader leaves biases at their init values and cannot load the ones this checkpoint ships.")
     check_parameter_coverage(

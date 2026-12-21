@@ -4,12 +4,10 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from math import sqrt
-from pathlib import Path
 from typing import TYPE_CHECKING, Optional
 
 if TYPE_CHECKING:
@@ -44,14 +42,6 @@ class LlamaRopeScalingConfig:
     high_freq_factor: float = 4.0
     low_freq_factor: float = 1.0
     original_context_length: int = 0  # 0 means no scaling
-
-
-def _read_hf_config(path: str | os.PathLike) -> dict:
-    path = Path(path)
-    if path.is_dir():
-        path = path / "config.json"
-    with open(path) as f:
-        return json.load(f)
 
 
 @dataclass(frozen=True)
@@ -161,8 +151,10 @@ class LlamaConfig:
     @classmethod
     def from_hf(cls, hf_config: str | os.PathLike | Mapping, max_position_embeddings: int, **overrides) -> LlamaConfig:
         """The architecture of a HuggingFace Llama checkpoint, read from its ``config.json``."""
+        from ttml.formats.hf import parse_rope_config, read_hf_config
+
         if not isinstance(hf_config, Mapping):
-            hf_config = _read_hf_config(hf_config)
+            hf_config = read_hf_config(hf_config)
         model_type = hf_config.get("model_type", "llama")
         if model_type != "llama":
             raise ValueError(f"model_type {model_type!r} is not a Llama checkpoint")
@@ -180,8 +172,6 @@ class LlamaConfig:
         head_dim = hf_config.get("head_dim", hidden_size // num_heads)
         if head_dim * num_heads != hidden_size:
             raise ValueError(f"head_dim {head_dim} * num_attention_heads {num_heads} != hidden_size {hidden_size}")
-
-        from ttml.formats.hf import parse_rope_config
 
         rope_theta, llama3 = parse_rope_config(hf_config, default_theta=10000.0)
         rope_scaling = LlamaRopeScalingConfig(**llama3) if llama3 is not None else LlamaRopeScalingConfig()
