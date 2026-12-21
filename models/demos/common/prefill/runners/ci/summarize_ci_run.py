@@ -211,6 +211,16 @@ def _spans_from_logs(root, real_chunks):
     return spans[-real_chunks:] if real_chunks > 0 else spans
 
 
+def ci_probe_chunks(chunk_size: int, *windows: int) -> list[int]:
+    """Shared indices across CI configurations. Windows are counts of full chunks."""
+    if chunk_size <= 0 or not windows or min(windows) <= 0:
+        raise ValueError("Expected a positive chunk size and request windows in chunks")
+    probes = {offset // chunk_size for offset in (0, 50000, 100000, 256000)}
+    for count in windows:
+        probes.update((count // 2 - 1, count - 1))
+    return sorted(i for i in probes if 0 <= i < max(windows))
+
+
 def _probes(n, chunk_size, probe_chunks, offsets, *, skip_first_chunk=False):
     """[(label, chunk)]: the launcher's probe chunks within the n measured ones, else the chunks holding `offsets`."""
     if probe_chunks is None:
@@ -606,6 +616,7 @@ def _perf_metrics(spans, chunk_size, pipeline_ranks, probe_chunks=None, chunks_p
             continue
         window = f" (forwards {left + 1}-{right}, zero-based)" if cpf > 1 else ""
         out.append(f"  throughput {lbl:>14} (chunk {d:>3}): {tput:>12,.1f} tok/s{window}")
+        rec["chunk_index"][lbl] = d
         rec["throughput_tok_s"][lbl] = tput
 
     if cpf > 1 and not whole_chunk_acks:
@@ -715,7 +726,15 @@ def _chunk_time(out, rec, spans, stages, cpf, probe_list):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--ranklogs", required=True, help="mpirun --output-filename root (runner + producer)")
+    source = ap.add_mutually_exclusive_group(required=True)
+    source.add_argument("--ranklogs", help="mpirun --output-filename root (runner + producer)")
+    source.add_argument(
+        "--probe-windows",
+        type=int,
+        nargs="+",
+        metavar="CHUNKS",
+        help="print the shared CI probe indices for these request lengths in chunks and exit",
+    )
     ap.add_argument("--real-chunks", type=int, default=0, help="chunks in the measured request (0 => all)")
     ap.add_argument("--chunk-size", type=int, default=0, help="tokens per chunk (0 => skip perf)")
     ap.add_argument("--pipeline-ranks", type=int, default=1, help="runner pipeline ranks (scaling ideal)")
@@ -746,6 +765,12 @@ def main():
         help="gate a perf-only leg: exit 0 only if runner rank RANK logged an ok output check (no other verdict)",
     )
     args = ap.parse_args()
+    if args.probe_windows:
+        try:
+            print(*ci_probe_chunks(args.chunk_size, *args.probe_windows), sep=",")
+        except ValueError as exc:
+            ap.error(str(exc))
+        return
     if args.output_check is not None:
         verdicts = output_check_verdicts(args.ranklogs)
         verdict = verdicts.get(args.output_check)
