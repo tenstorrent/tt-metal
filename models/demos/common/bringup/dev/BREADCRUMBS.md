@@ -3635,3 +3635,9 @@ KC.1 stopped at its step 0 with ab_pending set (no probe record). After the owne
 KC.1 --no-run` set it TODO, but resume went straight back to "no A/B: no probe record" (the ab_pending branch) without
 a new agent attempt. Ledger.reset now also drops ab_pending, waiting, probe and ab. Selftest:
 test_runs.test_rerun_drops_a_perf_picks_leftover_wait.
+
+## F370: an in-place model reload left `from pkg import mod` on the old module (2026-12-21, DeepSeek-V4.1 KC.1)
+DS41-599: after a tt/packed_glued.py edit the resident runner logged "reloaded", but test_compress_kv_served (which does
+`from ...tt import packed_glued as PG`) ran the old code. testing/resident.purge dropped sys.modules["pkg.mod"] but the
+package kept the old module as its attribute, which `from pkg import mod` reads first. purge now also deletes that
+attribute. Selftest: test_resident.test_purge_drops_the_package_attribute_so_from_imports_reload.

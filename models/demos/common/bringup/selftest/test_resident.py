@@ -493,3 +493,23 @@ def test_a_live_phase_of_a_gone_process_is_dead(tmp_path):
     assert R.info(tmp_path)["phase"] == "dead"
     (tmp_path / "status.json").write_text(_json.dumps({"pid": os.getpid(), "phase": "busy"}))
     assert R.info(tmp_path)["phase"] == "busy"
+
+
+def test_purge_drops_the_package_attribute_so_from_imports_reload(monkeypatch):
+    """F370 (DeepSeek-V4.1 KC.1, DS41-599): after an in-place model reload, a test's `from pkg import mod` still got
+    the OLD module, because purge dropped sys.modules[pkg.mod] but the package kept it as an attribute."""
+    import sys
+    import types
+
+    from models.demos.common.bringup.testing import resident as TRes
+
+    pkg, old = types.ModuleType("toypkg"), types.ModuleType("toypkg.mod")
+    pkg.__path__ = []
+    old.__file__ = "/x/models/demos/toy/tt/mod.py"
+    pkg.mod = old
+    monkeypatch.setitem(sys.modules, "toypkg", pkg)
+    monkeypatch.setitem(sys.modules, "toypkg.mod", old)
+    monkeypatch.setattr(TRes, "_rel", lambda f: "models/demos/toy/tt/mod.py" if f == old.__file__ else None)
+    monkeypatch.setattr(TRes, "kind_of", lambda rel: "model")
+    assert "toypkg.mod" in TRes.purge(("model",))
+    assert "toypkg.mod" not in sys.modules and not hasattr(pkg, "mod")

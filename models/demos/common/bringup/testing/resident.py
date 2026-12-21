@@ -202,6 +202,12 @@ def purge(kinds=("model", "framework")) -> list[str]:
         rel = _rel(f) if f.endswith(".py") else None
         if rel and kind_of(rel) in kinds and Path(f).name != "__init__.py":
             sys.modules.pop(name, None)
+            # F370 (DeepSeek-V4.1 KC.1, DS41-599): the package keeps the old module as an attribute, and
+            # `from pkg import mod` reads that attribute first: drop it too, so the next import loads the file
+            pkg, _, leaf = name.rpartition(".")
+            parent = sys.modules.get(pkg) if pkg else None
+            if parent is not None and getattr(parent, leaf, None) is mod:
+                delattr(parent, leaf)
             gone.append(name)
     return gone
 
