@@ -287,61 +287,12 @@ def test_stage_timing(mesh_device, trace, monkeypatch, tmp_path, expect_error):
         runtime.release_trace()
 
 
-@pytest.mark.skipif(
-    os.getenv("FLASH_SC1_WORKLOAD") in (None, "", "capacity"), reason="Select one explicit SC1 workload"
-)
-def test_stage_workload(mesh_device, trace, monkeypatch):
-    """Measure turn accounting and context length separately from the golden regression."""
-    from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import account, plan, summarize
-
-    name = os.environ["FLASH_SC1_WORKLOAD"]
-    out = Path(os.environ["FLASH_SC1_METRICS_DIR"])
-    capacity, requests = plan(name)
-    records = list(account(capacity, requests))
-    path = Path(os.environ["DSV41_GOLDEN_CHUNK"]).parents[1] / "s524288_c2048_o0" / "metadata.json"
-    ids = torch.tensor(json.loads(path.read_text())["token_ids"])
-    assert len(ids) == 524288
-    if name == "limit":
-        ids = ids.repeat(2)
-    prompts = [ids, ids.flip(0)]
-    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity)
-    try:
-        sink = _Sink()
-        runtime.set_layer_completion_sink(sink)
-        payloads = [_payload(mesh_device, prompts[s], s, a, b, capacity) for s, a, b in requests]
-        samples = []
-        for run in range(7):
-            times = []
-            for j, payload in enumerate(payloads):
-                times.append(_send(runtime, cache, sink, run * len(requests) + j, payload))
-            summary = summarize(records, times)
-            if run >= 2:
-                samples.append(summary)
-            print(
-                f"[SC1] {name} {'warmup' if run<2 else 'sample'} {run} "
-                f"TTFS_ms={summary['ttfs_ms']:.3f} useful_tokens_per_s={summary['tokens_per_s']:.2f}",
-                flush=True,
-            )
-        result = dict(
-            name=name,
-            trace=trace,
-            capacity=capacity,
-            source=path.parent.name,
-            repeated_prompt=name == "limit",
-            samples=samples,
-        )
-        out.mkdir(parents=True, exist_ok=True)
-        (out / "workload.json").write_text(json.dumps(result, allow_nan=False) + "\n")
-    finally:
-        runtime.release_trace()
-
-
-@pytest.mark.skipif(os.getenv("FLASH_SC1_WORKLOAD") != "capacity", reason="Explicit physical capacity test")
+@pytest.mark.skipif(not os.getenv("FLASH_SC1_METRICS_DIR"), reason="Select the SC1 capacity run")
 def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
     """One physical boundary probe per context. Keep these separate from repeated prompt timing."""
-    from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import account, plan, summarize
+    from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import CAPACITY, SCENARIOS, account, summarize
 
-    capacity, maximum = plan("limit")
+    capacity = CAPACITY
     out = Path(os.environ["FLASH_SC1_METRICS_DIR"])
     source = Path(os.environ["DSV41_GOLDEN_CHUNK"]).parents[1] / "s524288_c2048_o0" / "metadata.json"
     tokens = torch.tensor(json.loads(source.read_text())["token_ids"])
@@ -360,7 +311,7 @@ def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
             if changed:
                 pytest.fail(f"Cache changed at {changed[:10]}")
 
-        for name, requests in (("turns", plan("turns")[1]), ("resumed", plan("resumed")[1]), ("limit", maximum)):
+        for name, requests in SCENARIOS.items():
             records = list(account(capacity, requests))
             payloads = [_payload(mesh_device, other if s else prompt, s, a, b, capacity) for s, a, b in requests]
             times = []

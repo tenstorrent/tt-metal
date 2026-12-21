@@ -6,25 +6,21 @@
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, SlotState
 
+LIMIT = 1 << 20
+CAPACITY = (LIMIT + CHUNK - 1) // CHUNK * CHUNK
 
-def plan(name):
-    """Return the fixed storage capacity and ordered (slot, start, end) requests."""
 
-    def full(n):
-        return [(0, a, a + CHUNK) for a in range(0, n // CHUNK * CHUNK, CHUNK)]
+def _full(n):
+    return [(0, a, a + CHUNK) for a in range(0, n // CHUNK * CHUNK, CHUNK)]
 
-    if name == "fresh":
-        return 61440, full(CHUNK)
-    if name == "turns":
-        return 61440, [(0, 0, 2536), (1, 0, 5120), (0, 2496, 6072), (1, 4032, 8256), (0, 5120, 10240)]
-    if name == "resumed":
-        return 153600, full(148480) + [(0, 145408, 150528), (0, 148480, 153600)]
-    if name == "sustained":
-        return 153600, full(153600)
-    if name == "limit":
-        limit = 1 << 20
-        return (limit + CHUNK - 1) // CHUNK * CHUNK, full(limit) + [(0, limit - CHUNK, limit)]
-    raise ValueError(f"Unknown Flash workload {name}")
+
+# Turns populates both slots. The remaining scenarios restart slot zero
+# while the last committed records of slot one must stay intact.
+SCENARIOS = {
+    "turns": [(0, 0, 2536), (1, 0, 5120), (0, 2496, 6072), (1, 4032, 8256), (0, 5120, 10240)],
+    "resumed": _full(148480) + [(0, 145408, 150528), (0, 148480, 153600)],
+    "limit": _full(LIMIT) + [(0, LIMIT - CHUNK, LIMIT)],
+}
 
 
 def account(capacity, requests):
