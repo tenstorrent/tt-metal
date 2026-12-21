@@ -40,6 +40,7 @@ Tensor compose_flash_indices(
     const Tensor& record, const Tensor& scores, const Tensor& ranked, const Tensor& indices, uint32_t slots);
 
 // Write decoder snapshots or striped KV and FP8 index records to caller-owned pages.
+// Terminal KV and all keys start at the current compute chunk. Pair KV includes the prefix.
 Tensor publish_flash_cache(
     const Tensor& record,
     const Tensor& values,

@@ -54,7 +54,8 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("slots"));
     ttnn::bind_function<"publish_flash_cache", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Write decoder snapshots or striped KV and FP8 index records to caller-owned pages.",
+        "Write decoder snapshots or striped KV and FP8 index records to caller-owned pages. "
+        "Use the current chunk for terminal KV and all keys, and the active prefix for pair KV.",
         &publish_flash_cache,
         nb::arg("record").noconvert(),
         nb::arg("values").noconvert(),
