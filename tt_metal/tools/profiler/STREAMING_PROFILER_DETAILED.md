@@ -185,7 +185,7 @@ Everything except `TT_METAL_STREAMING_PROFILER` itself applies in mode 3 only.
 | variable | default | effect |
 |---|---|---|
 | `TT_METAL_STREAMING_PROFILER_DRAM_MB` | 128 | Per-relay GDDR spool ring, MiB. Non-zero makes each relay DMA frames into a ring in its own DRAM bank and forward them to the host FIFO from a non-blocking pump, so the service loop never touches the PCIe tile and host-side pressure lands in spool occupancy instead of in the sweep interval. **0 selects direct push.** Capped at 4095 (32-bit ring arithmetic). |
-| `TT_METAL_STREAMING_PROFILER_FIFO_MB` | 128 | Host FIFO per D2H socket, MiB: a power of two, at most 2048. The pipeline's only elasticity in a direct-push run, and how far a slow callback can fall behind before it loses data. Plain mmap + IOMMU host RAM reached by a full 64-bit NoC/PCIe address: costs no TLB window and has no channel cap. The eth relay's sync socket gets at least 128 MiB whatever this is set to. |
+| `TT_METAL_STREAMING_PROFILER_FIFO_MB` | 128 | Host FIFO per D2H socket, MiB: a power of two, at most 2048. The pipeline's only elasticity in a direct-push run, and how far a slow callback can fall behind before it loses data. Plain mmap + IOMMU host RAM reached by a full 64-bit NoC/PCIe address: costs no TLB window and has no channel cap. The eth-draining relay's sync socket (§2.2) gets at least 128 MiB whatever this is set to. |
 
 **What is captured**
 
@@ -197,7 +197,7 @@ Everything except `TT_METAL_STREAMING_PROFILER` itself applies in mode 3 only.
 
 | variable | default | effect |
 |---|---|---|
-| `TT_METAL_STREAMING_PROFILER_SYNC_CHECK` | off | Measures the clock sync's chip-to-chip accuracy, logs it at each capture end and plots it in Tracy (§2.5). Takes a third idle eth core per chip and costs fabric bandwidth. |
+| `TT_METAL_STREAMING_PROFILER_SYNC_CHECK` | off | Measures the clock sync's chip-to-chip accuracy, logs it at each capture end and plots it in Tracy (§2.5). Takes a second idle eth core per chip, beside the wall-clock core, and costs fabric bandwidth. |
 | `TT_METAL_STREAMING_PROFILER_INLINE_ENABLED` | on | Inlines the zone-marker emit path. `0` calls it out of line instead, so a kernel with too many zones to inline still fits the kernel-config ring. |
 
 **Consumers, all off unless set**
@@ -400,6 +400,12 @@ bank and pumps them to the host FIFO over a D2H socket.
   spool → bounce — with two bounce slots carved out of the staging arena and up to 15 DMA writes
   outstanding. A light workload that never reaches the occupancy bands is still shipped within ~50 ms
   (`kSpoolFreshCycles`), so host staleness is bounded.
+- **Eth cores.** The relay nearest the chip's wall-clock core, in NoC hops, also drains the eth producers: every
+  active eth core, the wall-clock core and every idle eth core an application holds. After its worker cores it reads
+  one 64 B head per eth core and per clock sync ring, every sweep while one has data or the capture is stopping and
+  every `kIdlePumpStride` sweeps otherwise. Eth lanes ship as frames on its frames socket; clock points and link
+  records ship on a second D2H socket, the sync socket. A relay whose worker and eth records exceed `kMaxRelayCores`
+  (72) is a `TT_FATAL` at bring-up.
 - **Teardown** talks to a relay through its stop word: 1 = quiesce (every wait holds while the last frames
   drain, up to 1 s), and the relay returns once they are out. The relay publishes `0xD09E****` in its
   done word once its last page is out. Producers boot unarmed and are armed (`PROFILER_ARMED`) only on the
@@ -414,11 +420,11 @@ bank and pumps them to the host FIFO over a D2H socket.
 Host files live in `tt_metal/impl/streaming_profiler/`.
 
 - `device_programs.{hpp,cpp}` — the device layer. One `DevicePrograms` per capture boots the resident kernels on every
-  local Blackhole device of the `MeshDevice` (the DRISC relays, the idle-eth wall-clock core and its eth relay, the sync
-  check core, the link sync's resident ends) and owns their sockets. At teardown it quiesces them and checks capture
-  completeness from every producer core's control vector. It warns about each core's profiler stalls, and about any lane
-  whose tail is past its head, because those words were published after the relay's last sweep and are not in the
-  capture. The clock sync is §2.5.
+  local Blackhole device of the `MeshDevice` (the DRISC relays, the idle-eth wall-clock core, the sync check core, the
+  link sync's resident ends) and owns their sockets. At teardown it quiesces them and checks capture completeness from
+  every producer core's control vector. It warns about each core's profiler stalls, and about any lane whose tail is
+  past its head, because those words were published after the relay's last sweep and are not in the capture. The clock
+  sync is §2.5.
 - `receiver.{hpp,cpp}` — ingest as in §2.1, reading frames in place in the D2H FIFO. The ingest thread walks each
   frame's header in place, publishes how far it has walked and one frame boundary per `kMarkBytes`, and returns the
   socket's credits as the walk earns them. A consumer copies frames from its own cursor up to the walked mark
@@ -460,17 +466,18 @@ for a free-running 50 MHz refclk and for IEEE 1588 frame stamping.
   puts them on the clock of the chip's wall-clock core (below).
 - **Wall-clock core, AICLK wall clock → refclk, per chip.** Records are stamped in wall clock ticks, which follow AICLK,
   while the rest of the sync works in refclk ticks, so each chip needs its wall clock tied to its refclk. One idle eth
-  core per chip does that for the whole capture. Its ERISC0 records the refclk count and the wall clock at every refclk
-  update, every 80 ns (`kernels/eth_clock_sampler.cpp`). Those samples are far too many to ship, so its ERISC1 condenses
-  them into clock points (`kernels/eth_clock_model.cpp`), at least one per millisecond. A point is a refclk tick, the
-  wall clock at that tick and the wall clock's rate there, fitted to every sample since the previous point, and the host
-  joins consecutive points into a piecewise-linear map. Wherever AICLK holds, the samples lie on one line and a point's
-  rate is exact, because AICLK only takes whole FBDIV steps. While AICLK changes, the points are short averages of the
-  raw samples. A second idle eth core ships the points to the host (`kernels/eth_relay.cpp`). Every capture plots the
-  chips' mean AICLK in Tracy as `AICLK mean (GHz)`, and with the sync check on, each chip's as `AICLK chipN (GHz)`.
-  A chip with no Ethernet cores (p100a) can't run a wall-clock core. As a fallback, every millisecond the host reads
-  the wall clock of the Tensix core that dispatch reserves for the real-time profiler, and each read becomes one clock
-  point. Sync accuracy is degraded on such a chip.
+  core per chip does that for the whole capture: the first one no application holds L1 on, which the profiler then holds
+  in the mesh's idle eth L1 arena until the capture ends. Its ERISC0 records the refclk count and the wall clock at
+  every refclk update, every 80 ns (`kernels/eth_clock_sampler.cpp`). Those samples are far too many to ship, so its
+  ERISC1 condenses them into clock points (`kernels/eth_clock_model.cpp`), at least one per millisecond. A point is a
+  refclk tick, the wall clock at that tick and the wall clock's rate there, fitted to every sample since the previous
+  point, and the host joins consecutive points into a piecewise-linear map. Wherever AICLK holds, the samples lie on one
+  line and a point's rate is exact, because AICLK only takes whole FBDIV steps. While AICLK changes, the points are
+  short averages of the raw samples. The DRISC relay nearest the wall-clock core ships the points to the host (§2.2).
+  Every capture plots the chips' mean AICLK in Tracy as `AICLK mean (GHz)`, and with the sync check on, each chip's as
+  `AICLK chipN (GHz)`. A chip with no Ethernet cores (p100a) can't run a wall-clock core. As a fallback, every
+  millisecond the host reads the wall clock of the Tensix core that dispatch reserves for the real-time profiler, and
+  each read becomes one clock point. Sync accuracy is degraded on such a chip.
 - **Link sync, refclk → refclk, per link.** A link's two ports, the active eth cores on its two sides, exchange 32 B
   stamped frames and keep their 1588 stamps (`kernels/link_sync.hpp`, over the hardware layer
   `hw/inc/internal/ethernet/eth_ptp.hpp`). Each of the two cores restarts its PTP timer when its side starts, so a stamp
@@ -505,15 +512,16 @@ so no later node can move a record once it is delivered. Ending each chip's seri
 still held.
 
 **The sync check** (`sync/check.cpp`, `TT_METAL_STREAMING_PROFILER_SYNC_CHECK=1`) measures the sync's accuracy. The
-check core is a third idle eth core on each chip (`kernels/eth_clock_check.cpp`), which reads the refclk and the wall
-clock together. The host places each reading on the root chip's refclk twice, first from its wall clock through the
-chip's series, the same path every record takes, and then from its refclk through an independent reference. For that
-reference, each link runs a round every 1 ms instead of every 10 ms. The sync solves from every tenth round only, and
-the check fits its own lines to the other nine and solves every chip's refclk against the root's from them. A reading's
-error is the difference between its two placements. Each capture end logs the error's p50, p99, p99.9 and max over every
-chip's readings and for each chip on its own, and each chip's AICLK over the capture (mean, spread, range, changes per
-second and the time spent in each 50 MHz bin). In Tracy it plots the worst error in each millisecond as
-`sync error (ns)` and `sync error chipN (ns)`. It is a debug mode, because the extra rounds cost fabric bandwidth.
+check core is a second idle eth core on each chip, the free one nearest the wall-clock core
+(`kernels/eth_clock_check.cpp`), which reads the refclk and the wall clock together. The host places each reading on the
+root chip's refclk twice, first from its wall clock through the chip's series, the same path every record takes, and
+then from its refclk through an independent reference. For that reference, each link runs a round every 1 ms instead of
+every 10 ms. The sync solves from every tenth round only, and the check fits its own lines to the other nine and solves
+every chip's refclk against the root's from them. A reading's error is the difference between its two placements. Each
+capture end logs the error's p50, p99, p99.9 and max over every chip's readings and for each chip on its own, and each
+chip's AICLK over the capture (mean, spread, range, changes per second and the time spent in each 50 MHz bin). In Tracy
+it plots the worst error in each millisecond as `sync error (ns)` and `sync error chipN (ns)`. It is a debug mode,
+because the extra rounds cost fabric bandwidth.
 
 `tests/ttnn/tracy/test_streaming_profiler_sync.py` checks the accuracy under each of its workloads and how much the
 profiler slows the fabric. In that file, each bound is written next to the measured runs it was derived from.
