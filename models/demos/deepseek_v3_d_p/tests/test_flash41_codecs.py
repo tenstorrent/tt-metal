@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import codecs as codecs
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.weights import load_checkpoint_tensors
+from models.demos.deepseek_v3_d_p.utils.checkpoint import load_tensors
 
 
 def test_dense_partial_blocks_and_e8m0_limits():
@@ -44,7 +44,7 @@ def test_checkpoint_blocks(prefix):
     if not os.getenv("DSV41_HF"):
         pytest.skip("Set DSV41_HF to the V4.1 checkpoint")
     names = [f"{prefix}.weight", f"{prefix}.scale"]
-    tensors = load_checkpoint_tensors(Path(os.environ["DSV41_HF"]), names)
+    tensors = load_tensors(Path(os.environ["DSV41_HF"]), {name: name for name in names})
     weight, scale = (tensors[name] for name in names)
     expert = ".experts." in prefix
     decode = codecs.dequant_fp4 if expert else codecs.dequant_fp8
