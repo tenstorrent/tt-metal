@@ -4437,7 +4437,7 @@ bool run_sfpu_typecast(
 }
 
 /// Typecast between Int8 and `other_fmt` with Int8 in the device INT8 layout: raw two's complement bytes in a UInt8
-/// circular buffer. The call is typecast_tile<IN, OUT>(0) with the flag left at its default, the form the ttnn unary
+/// circular buffer. The call is typecast_tile<IN, OUT>(0) with the flag left at its default, the form the unary
 /// TYPECAST chain and the Quasar binary typecast chain emit. Dest is 32-bit, as the INT8 typecast op sets it for
 /// every 8-bit integer endpoint. `int8_is_input` picks the direction.
 ///
