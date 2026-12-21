@@ -8,6 +8,7 @@
 #include <optional>
 #include <string>
 #include "impl/program/program_impl.hpp"
+#include <tt-metalium/experimental/inspector.hpp>
 #include <tt-metalium/memory/tensor/spec/tensor_spec.hpp>
 #include <tt-metalium/vocabulary/mesh_trace_id.hpp>
 #include "impl/dispatch/dispatch_core_common.hpp"
@@ -75,12 +76,21 @@ public:
     static void global_semaphore_created(const distributed::MeshBuffer* buffer, const CoreRangeSet& cores) noexcept;
     static void global_semaphore_reset(const distributed::MeshBuffer* buffer, uint32_t value) noexcept;
 
+    static void set_tensor_lookup(experimental::inspector::TensorLookup lookup) noexcept;
+    static experimental::inspector::TensorLookup get_tensor_lookup() noexcept;
+    static void tensor_created(
+        const void* key,
+        uint64_t tensor_id,
+        const distributed::MeshDevice& mesh_device,
+        const distributed::MeshBuffer* memory) noexcept;
+    static void tensor_destroyed(const void* key) noexcept;
+
     static void emit_debug_entry(
         const MetalContext& context,
-        const distributed::MeshWorkloadImpl* mesh_workload,
+        distributed::MeshWorkloadImpl& mesh_workload,
         uint64_t runtime_id,
         std::string_view operation_name,
-        std::vector<TensorSpec> tensor_specs,
+        std::vector<experimental::inspector::OperationTensor> tensors,
         std::optional<distributed::MeshTraceId> trace_id = std::nullopt) noexcept;
     static void release_trace(const MetalContext& context, distributed::MeshTraceId trace_id) noexcept;
 
