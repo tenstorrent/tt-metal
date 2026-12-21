@@ -8,7 +8,7 @@ from pathlib import Path
 
 from models.demos.common.prefill.adapter import PrefillModelAdapter
 
-from .identity import EXPERTS, HIDDEN, INNER, FlashCheckpoint
+from ...deepseek_v41.identity import EXPERTS, HIDDEN, INNER, FlashCheckpoint
 
 
 class FlashMoEDims:
@@ -44,7 +44,7 @@ class FlashAdapter(PrefillModelAdapter):
     prefill_trace_default = ""
     hf_repo_id = FlashConfig.HF_ID
     l1_small_size = 24576
-    activation_emb_tp_sharded = False
+    pipeline_activation_emb_tp_sharded = False
 
     def load_hf_config(self):
         if not self.hf_model_path:
@@ -79,7 +79,7 @@ class FlashAdapter(PrefillModelAdapter):
             raise ValueError("Flash SC1 requires one 5120-token text chunk and all 40 logical layers on one Galaxy")
 
     def cache_kind(self, config_id):
-        from .schedule import RECORDS
+        from ...deepseek_v41.schedule import RECORDS
 
         return RECORDS[config_id].name
 
@@ -87,13 +87,13 @@ class FlashAdapter(PrefillModelAdapter):
         return num_layers
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params):
-        from .serving import ServedCache
+        from ...deepseek_v41.serving import ServedCache
 
         self._validate(params)
         return ServedCache(mesh_device, params.num_users, params.max_seq_len)
 
     def build_runtime(self, *, mesh_device, hf_config, params):
-        from .runtime import FlashRuntime
+        from ...deepseek_v41.runtime import FlashRuntime
 
         self._validate(params)
         if not isinstance(hf_config, FlashCheckpoint):

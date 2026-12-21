@@ -57,6 +57,10 @@ class FlashRuntime:
             self.stage(self.ids, self.record)
         ttnn.synchronize_device(mesh)
 
+    def claim_persistent_input(self) -> ttnn.Tensor:
+        """The shared runner drains H2D tokens straight into the captured address."""
+        return self.ids
+
     def _bound(self, kv_cache):
         if self.stage is None or self.stage.served is not kv_cache:
             raise ValueError("Compile with the same serving cache before dispatch")
@@ -91,7 +95,8 @@ class FlashRuntime:
         # Producer uploads must target allocations made before capture. A
         # transient to_device buffer can alias storage used during replay.
         if ttnn.is_tensor_storage_on_device(src):
-            ttnn.copy(src, dst)
+            if src.buffer_address() != dst.buffer_address():
+                ttnn.copy(src, dst)
         else:
             ttnn.copy_host_to_device_tensor(src, dst)
 
