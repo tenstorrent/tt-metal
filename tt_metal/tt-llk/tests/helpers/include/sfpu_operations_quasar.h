@@ -684,7 +684,9 @@ void init_unary_sfpu_operation_quasar()
     }
     else if constexpr (OPERATION == SfpuType::rand)
     {
+#ifndef RAND_NO_INIT
         init_rand<APPROX>(static_cast<std::uint32_t>(RAND_SEED));
+#endif
     }
     else if constexpr (OPERATION == SfpuType::ema)
     {

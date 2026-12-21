@@ -659,6 +659,14 @@ class RAND_SEED(TemplateParameter):
 
 
 @dataclass
+class RAND_NO_INIT(TemplateParameter):
+    """Skip init_rand: rand continues the persistent (GPR) stream, as after ttnn.manual_seed."""
+
+    def convert_to_cpp(self) -> str:
+        return "#define RAND_NO_INIT"
+
+
+@dataclass
 class SFPU_RELU_MIN_INT_THRESHOLD(TemplateParameter):
     """Integer threshold for relu_min's vInt branch, as a two's-complement uint32.
 

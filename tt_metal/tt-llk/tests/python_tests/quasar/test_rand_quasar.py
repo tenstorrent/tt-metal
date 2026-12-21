@@ -27,6 +27,7 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -35,6 +36,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
+    RAND_NO_INIT,
     RAND_RANGE,
     RAND_SEED,
     TEST_FACE_DIMS,
@@ -69,6 +71,8 @@ _RAND_FLOAT_FORMATS = (DataFormat.Float32, DataFormat.Float16_b)
 
 # Exponent <= 31 cannot absorb the 2^-31 normalization, forcing the per-row SFPMULI body.
 _RAND_PER_ROW_NORMALIZE_SCALE = 2.0**-96
+
+_RAND_PASS_ELEMENTS = 32  # one SFPU pass: two face rows, one value per lane
 
 RAND_CASES = (
     RandCase("unit", 1.0, 2.0, _RAND_FLOAT_FORMATS),
@@ -202,6 +206,16 @@ def _check_rand_properties(values: torch.Tensor, case: RandCase, output_format):
         distinct >= min_distinct
     ), f"only {distinct} distinct values in {n} draws (need >= {min_distinct})"
 
+    if output_format == DataFormat.Float32:
+        # Two lanes with the same index would repeat in every pass; a chance repeat among 32 FP32 values is ~3e-5.
+        passes = values.reshape(-1, _RAND_PASS_ELEMENTS)
+        repeating = sum(
+            int(torch.unique(p).numel() < _RAND_PASS_ELEMENTS) for p in passes
+        )
+        assert (
+            repeating <= 1
+        ), f"{repeating} of {len(passes)} SFPU passes repeat a value: two lanes share an index"
+
     # One PRNG step covers a row pair (32 lanes = 2 face rows x FACE_C_DIM).
     face_rows = values.reshape(-1, FACE_C_DIM)
     row_distinct = torch.tensor([torch.unique(r).numel() for r in face_rows])
@@ -234,6 +248,7 @@ def _rand_config(
     dest_sync: DestSync,
     input_dimensions,
     seed: int = _RAND_DEFAULT_SEED,
+    init: bool = True,
 ):
     formats = format_variant.formats
     input_torch_format = format_dict[formats.input_format]
@@ -268,6 +283,7 @@ def _rand_config(
                     rand_scale_bits=fp32_bits(case.scale),
                 ),
                 RAND_SEED(rand_seed=seed),
+                *([] if init else [RAND_NO_INIT()]),
             ],
             "runtimes": [
                 TILE_COUNT(tile_count),
@@ -368,3 +384,43 @@ def test_rand_seed_quasar():
         f"seeds {_RAND_DEFAULT_SEED:#x} and {_RAND_OTHER_SEED:#x} agree on "
         f"{element_count - different} of {element_count} elements"
     )
+
+
+@pytest.mark.quasar
+def test_rand_persistent_seed_quasar():
+    """rand without init_rand continues the GPR stream that init_rand (ttnn.manual_seed) set."""
+    if not TestConfig.runs_on_ttsim():
+        pytest.skip("hash path only; silicon and the emulator use the hardware PRNG")
+    case = RAND_CASES[0]
+    format_variant = _rand_seed_variant()
+    element_count = _RAND_DIMS[0] * _RAND_DIMS[1]
+    seeded_config = _rand_config(
+        case, format_variant, _RAND_DEST_SYNC, _RAND_DIMS, _RAND_DEFAULT_SEED
+    )
+    unseeded_config = _rand_config(
+        case, format_variant, _RAND_DEST_SYNC, _RAND_DIMS, init=False
+    )
+    # compile-producer skips on run(), so prepare every ELF first.
+    seeded_config.prepare()
+    unseeded_config.prepare()
+
+    seeded = _run_rand(seeded_config, format_variant, element_count)  # manual_seed
+    first = _run_rand(
+        unseeded_config, format_variant, element_count
+    )  # unseeded launch 1
+    second = _run_rand(
+        unseeded_config, format_variant, element_count
+    )  # unseeded launch 2
+    _run_rand(seeded_config, format_variant, element_count)  # manual_seed again
+    again = _run_rand(
+        unseeded_config, format_variant, element_count
+    )  # must repeat launch 1
+
+    _check_rand_properties(first, case, format_variant.formats.output_format)
+    assert torch.equal(
+        first, again
+    ), "the same manual_seed must repeat the unseeded stream"
+    assert not torch.equal(first, second), "successive unseeded launches must differ"
+    assert not torch.equal(
+        first, seeded
+    ), "an unseeded launch must not repeat the seeded one"
