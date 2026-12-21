@@ -307,18 +307,23 @@ void verify_ephemeral_l1_footprints(
     const bool is_hybrid = mesh_allocator->get_config().allocator_mode == AllocatorMode::HYBRID;
     const auto& persistent_l1 = mesh_allocator->persistent_l1();
     const auto persistent_all = persistent_l1.occupied_ranges();
+    const auto mesh_l1_small = mesh_allocator->get_allocated_ranges(BufferType::L1_SMALL);
 
     bool any_phys_lockstep_l1 = false;
+    bool any_phys_l1_small = false;
+    std::unordered_map<ChipId, RangeList> phys_l1_small_by_dev;
     for (IDevice* dev : mesh_device.impl().get_devices()) {
         if (dev->allocator_impl()->has_owned_lockstep_l1_allocations()) {
             any_phys_lockstep_l1 = true;
-            break;
         }
+        auto ranges = dev->allocator_impl()->get_allocated_ranges(BufferType::L1_SMALL);
+        any_phys_l1_small |= !ranges.empty();
+        phys_l1_small_by_dev.emplace(dev->id(), std::move(ranges));
     }
 
-    // Fast path for lockstep mode with no persistent L1 or direct physical-device lockstep allocations: an O(1)
-    // frontier check across global and all active sub-device local allocators.
-    if (!is_hybrid && persistent_all.empty() && !any_phys_lockstep_l1) {
+    // The normal-L1 frontier excludes L1_SMALL, persistent L1, and direct physical-device allocations.
+    // Only use it after checking those sources independently.
+    if (!is_hybrid && persistent_all.empty() && !any_phys_lockstep_l1 && mesh_l1_small.empty() && !any_phys_l1_small) {
         const auto lowest = mesh_device.lowest_occupied_compute_l1_address(mesh_device.get_sub_device_ids());
         if (!lowest.has_value() || footprints.max_end <= *lowest) {
             return;
@@ -359,6 +364,18 @@ void verify_ephemeral_l1_footprints(
     };
 
     for (const auto& region : footprints.regions) {
+        if (const auto overlap = find_first_overlap(mesh_l1_small, region.begin, region.end)) {
+            TT_FATAL(
+                false,
+                "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core range {} overlaps a live L1_SMALL "
+                "allocation at [{:#x}, {:#x})",
+                caller,
+                region.begin,
+                region.end,
+                region.core_range.str(),
+                overlap->first,
+                overlap->second);
+        }
         if (const auto overlap =
                 find_first_scoped_l1_overlap(mesh_l1_allocs, region.core_range, region.begin, region.end)) {
             TT_FATAL(
@@ -401,6 +418,19 @@ void verify_ephemeral_l1_footprints(
             auto* dev = mesh_device.impl().get_device(coord);
             TT_FATAL(dev != nullptr, "Expected local device at mesh coordinate {} to be non-null", coord);
             const auto& phys_alloc = dev->allocator_impl();
+            if (const auto overlap = find_first_overlap(phys_l1_small_by_dev.at(dev->id()), region.begin, region.end)) {
+                TT_FATAL(
+                    false,
+                    "{} static CB/DFB/scratchpad region [{:#x}, {:#x}) on core range {} (device {}) overlaps a live "
+                    "device L1_SMALL allocation at [{:#x}, {:#x})",
+                    caller,
+                    region.begin,
+                    region.end,
+                    region.core_range.str(),
+                    dev->id(),
+                    overlap->first,
+                    overlap->second);
+            }
             const auto& phys_lockstep_allocs = get_phys_lockstep_l1(dev->id(), *phys_alloc);
             if (const auto overlap =
                     find_first_scoped_l1_overlap(phys_lockstep_allocs, region.core_range, region.begin, region.end)) {

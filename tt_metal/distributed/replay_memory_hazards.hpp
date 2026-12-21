@@ -54,7 +54,7 @@ RecordedCoreUsage make_recorded_core_usage(
     const distributed::MeshCoordinateRange& device_range, const ProgramImpl& program);
 
 // Fails if any recorded ephemeral L1 region (static CB, DFB, or scratchpad) overlaps a live L1 allocation (global,
-// sub-device local, or per-core HYBRID) or a live PersistentL1Arena allocation.
+// sub-device local, or per-core HYBRID), L1_SMALL allocation, or PersistentL1Arena allocation.
 void verify_ephemeral_l1_footprints(
     const distributed::MeshDevice& mesh_device, const EphemeralL1Footprints& footprints, std::string_view caller);
 

@@ -142,10 +142,9 @@ protected:
 
 class CommandListL1SmallTest : public MeshDeviceFixtureBase {
 protected:
-    CommandListL1SmallTest() :
-        MeshDeviceFixtureBase(Config{
-            .mesh_shape = MeshShape{1, 1}, .num_cqs = 1, .l1_small_size = 32 * 1024, .trace_region_size = (64 << 20)}) {
-    }
+    explicit CommandListL1SmallTest(const MeshShape& shape = MeshShape{1, 1}) :
+        MeshDeviceFixtureBase(
+            Config{.mesh_shape = shape, .num_cqs = 1, .l1_small_size = 32 * 1024, .trace_region_size = (64 << 20)}) {}
 
     void SetUp() override {
         MeshDeviceFixtureBase::SetUp();
@@ -157,6 +156,11 @@ protected:
             GTEST_SKIP() << "Command-list tests require Wormhole B0 or Blackhole hardware";
         }
     }
+};
+
+class CommandListL1SmallMultiDeviceTest : public CommandListL1SmallTest {
+protected:
+    CommandListL1SmallMultiDeviceTest() : CommandListL1SmallTest(MeshShape{1, 2}) {}
 };
 
 m2::ProgramSpec make_l1_write_spec(const std::string& name, const m2::Nodes& target_nodes = kNode) {
@@ -2248,6 +2252,114 @@ TEST_F(CommandListL1SmallTest, CheckedReplayChecksL1SmallTensorOverlaps) {
         ThrowsMessage<std::runtime_error>(HasSubstr("L1_SMALL range")));
 }
 
+::tt::tt_metal::detail::EphemeralL1Footprints make_static_l1_footprints(
+    const MeshCoordinateRange& devices, const CoreRange& cores, DeviceAddr address, DeviceAddr size) {
+    return {
+        .regions = {{
+            .sub_device_id = SubDeviceId{0},
+            .device_range = devices,
+            .core_range = cores,
+            .begin = address,
+            .end = address + size,
+        }},
+        .sub_device_ids = {SubDeviceId{0}},
+        .max_end = address + size,
+    };
+}
+
+void expect_static_l1_small_collision(
+    MeshDevice& mesh_device, DeviceAddr address, DeviceAddr size, const char* message) {
+    const MeshCoordinateRange devices(mesh_device.shape());
+    const CoreRange cores(kNode, kNode);
+    const auto footprints = make_static_l1_footprints(devices, cores, address, size);
+    auto verify_collision = [&] {
+        EXPECT_THAT(
+            [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(mesh_device, footprints, "Command-list"); },
+            ThrowsMessage<std::runtime_error>(HasSubstr(message)));
+    };
+
+    // With no normal-L1 frontier or persistent storage, only the small-pool checks can reject the collision.
+    EXPECT_FALSE(mesh_device.lowest_occupied_compute_l1_address(mesh_device.get_sub_device_ids()).has_value());
+    auto& persistent_l1 = mesh_device.allocator_impl()->persistent_l1();
+    ASSERT_TRUE(persistent_l1.occupied_ranges().empty());
+    verify_collision();
+
+    const uint32_t alignment = mesh_device.allocator()->get_alignment(BufferType::L1);
+    ASSERT_GE(address, alignment);
+    for (const DeviceAddr adjacent : {address - alignment, address + size}) {
+        const auto touching = make_static_l1_footprints(devices, cores, adjacent, alignment);
+        EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(mesh_device, touching, "Command-list"));
+    }
+
+    // Persistent storage disables the frontier fast path independently of L1_SMALL.
+    const auto allocation = persistent_l1.allocate(CoreRangeSet(cores), alignment, alignment);
+    auto release = ttsl::make_cleanup([&] { persistent_l1.deallocate(allocation.id); });
+    ASSERT_LE(allocation.address + allocation.size, address);
+    verify_collision();
+}
+
+TEST_F(CommandListL1SmallTest, CheckedReplayRejectsStaticRegionOverlappingMeshL1Small) {
+    const CoreRange cores(kNode, kNode);
+    const ShardSpecBuffer shard(CoreRangeSet(cores), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto buffer = MeshBuffer::create(
+        ReplicatedBufferConfig{.size = kPageSize},
+        DeviceLocalBufferConfig{
+            .page_size = kPageSize,
+            .buffer_type = BufferType::L1_SMALL,
+            .sharding_args = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED)},
+        mesh_device_.get());
+    const auto footprints = make_static_l1_footprints(
+        MeshCoordinateRange(mesh_device_->shape()), cores, buffer->address(), buffer->aligned_size_per_bank());
+    expect_static_l1_small_collision(
+        *mesh_device_, buffer->address(), buffer->aligned_size_per_bank(), "live L1_SMALL");
+    buffer.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+}
+
+TEST_F(CommandListL1SmallTest, CheckedReplayRejectsStaticRegionOverlappingPhysicalL1Small) {
+    const CoreRange cores(kNode, kNode);
+    const ShardSpecBuffer shard(CoreRangeSet(cores), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto buffer = BufferImpl::create(
+        mesh_device_->impl().get_devices().front(),
+        kPageSize,
+        kPageSize,
+        BufferType::L1_SMALL,
+        BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED),
+        /*bottom_up=*/false);
+    ASSERT_TRUE(mesh_device_->allocator_impl()->get_allocated_ranges(BufferType::L1_SMALL).empty());
+    const auto footprints = make_static_l1_footprints(
+        MeshCoordinateRange(mesh_device_->shape()), cores, buffer->address(), buffer->aligned_size_per_bank());
+    expect_static_l1_small_collision(
+        *mesh_device_, buffer->address(), buffer->aligned_size_per_bank(), "device L1_SMALL");
+    buffer.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+}
+
+TEST_F(CommandListL1SmallMultiDeviceTest, CheckedReplayIgnoresPhysicalL1SmallOnUnrelatedDevice) {
+    const MeshCoordinate recorded_device{0, 0};
+    const MeshCoordinate unrelated_device{0, 1};
+    if (!mesh_device_->impl().is_local(recorded_device) || !mesh_device_->impl().is_local(unrelated_device)) {
+        GTEST_SKIP() << "Requires both devices to be local";
+    }
+    const CoreRange cores(kNode, kNode);
+    const ShardSpecBuffer shard(CoreRangeSet(cores), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+    auto buffer = BufferImpl::create(
+        mesh_device_->impl().get_device(unrelated_device),
+        kPageSize,
+        kPageSize,
+        BufferType::L1_SMALL,
+        BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED),
+        /*bottom_up=*/false);
+    const auto footprints = make_static_l1_footprints(
+        MeshCoordinateRange(recorded_device), cores, buffer->address(), buffer->aligned_size_per_bank());
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+    const auto same_device = make_static_l1_footprints(
+        MeshCoordinateRange(unrelated_device), cores, buffer->address(), buffer->aligned_size_per_bank());
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, same_device, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("device L1_SMALL")));
+}
+
 TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithPersistentArena) {
     auto& cq = mesh_device_->mesh_command_queue(0);
     const auto tensor_spec = dram_tensor_spec(2);
@@ -2277,6 +2389,59 @@ TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithPersistentAr
             ThrowsMessage<std::runtime_error>(HasSubstr("PersistentL1Arena")));
     }
     EXPECT_NO_THROW(EnqueueCommandList(cq, command_list, /*blocking=*/true, /*check_dram_overlap=*/true));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsReleasedPersistentPipeRingAndConfig) {
+    auto& persistent_l1 = mesh_device_->allocator_impl()->persistent_l1();
+    const uint32_t alignment = mesh_device_->allocator()->get_alignment(BufferType::L1);
+    const CoreRangeSet cores(CoreRange(kNode, kNode));
+    for (const bool release_ring : {true, false}) {
+        SCOPED_TRACE(release_ring ? "released ring" : "released config");
+        const auto ring = persistent_l1.allocate(cores, kPageSize, alignment);
+        bool ring_live = true;
+        auto release_ring_allocation = ttsl::make_cleanup([&] {
+            if (ring_live) {
+                persistent_l1.deallocate(ring.id);
+            }
+        });
+        const auto config = persistent_l1.allocate(cores, alignment, alignment);
+        bool config_live = true;
+        auto release_config_allocation = ttsl::make_cleanup([&] {
+            if (config_live) {
+                persistent_l1.deallocate(config.id);
+            }
+        });
+
+        // Keep the identity live so rejection must come from the backing allocation checks.
+        const auto identity =
+            std::make_shared<const experimental::PrefetcherPipeIdentity>(experimental::PrefetcherPipeIdentity{1});
+        const experimental::PrefetcherPipeLivenessRecord record{
+            .identity = *identity,
+            .pipe_liveness = identity,
+            .l1_source = experimental::PrefetcherPipeL1Source::PersistentArena,
+            .data_allocation_id = ring.id,
+            .data_address = ring.address,
+            .data_size = ring.size,
+            .config_allocation_id = config.id,
+            .config_address = config.address,
+            .config_size = config.size,
+        };
+        EXPECT_NO_THROW(
+            ::tt::tt_metal::detail::verify_prefetcher_pipe_liveness(*mesh_device_, {record}, "Command-list replay"));
+        if (release_ring) {
+            persistent_l1.deallocate(ring.id);
+            ring_live = false;
+        } else {
+            persistent_l1.deallocate(config.id);
+            config_live = false;
+        }
+        EXPECT_THAT(
+            [&] {
+                ::tt::tt_metal::detail::verify_prefetcher_pipe_liveness(*mesh_device_, {record}, "Command-list replay");
+            },
+            ThrowsMessage<std::runtime_error>(AllOf(
+                HasSubstr(release_ring ? "ring allocation" : "config allocation"), HasSubstr("is no longer live"))));
+    }
 }
 
 TEST_F(CommandListTest, CheckedReplayRejectsCrossNodeDfbBufferOverlapAfterProgramDestruction) {
@@ -2549,6 +2714,58 @@ TEST_F(CommandListTest, CheckedReplayDetectsHybridPerCoreL1Hazards) {
         ThrowsMessage<std::runtime_error>(HasSubstr("per-core L1 range")));
     partial.reset();
     EXPECT_NO_THROW(::tt::tt_metal::detail::verify_bound_tensor_footprints(*mesh_device_, {footprint}, "Command-list"));
+}
+
+TEST_F(CommandListTest, CheckedReplayRejectsEphemeralL1CollisionWithHybridPerCoreAllocation) {
+    if (mesh_device_->allocator_impl()->get_config().allocator_mode != AllocatorMode::HYBRID) {
+        GTEST_SKIP() << "Requires TT_METAL_ALLOCATOR_MODE_HYBRID=1";
+    }
+    if (mesh_device_->compute_with_storage_grid_size().x < 2) {
+        GTEST_SKIP() << "Requires at least 2 worker cores";
+    }
+    const CoreCoord unrelated_core{1, 0};
+    ::tt::tt_metal::detail::EphemeralL1Footprints footprints;
+    {
+        Program program;
+        CreateCircularBuffer(
+            program,
+            CoreRangeSet(CoreRange(kNode, kNode)),
+            CircularBufferConfig(kPageSize, {{0, tt::DataFormat::Float16_b}}).set_page_size(0, kPageSize));
+        program.impl().prepare_ephemeral_allocation(mesh_device_.get());
+        program.impl().allocate_circular_buffers(mesh_device_.get());
+        footprints.append(program.impl(), SubDeviceId{0}, MeshCoordinateRange(mesh_device_->shape()));
+    }
+    ASSERT_EQ(footprints.regions.size(), 1u);
+    const auto& region = footprints.regions.front();
+    const auto make_per_core_buffer = [&](const CoreCoord& core) {
+        const ShardSpecBuffer shard(
+            CoreRangeSet(CoreRange(core, core)), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+        auto sharding = BufferShardingArgs(shard, TensorMemoryLayout::HEIGHT_SHARDED);
+        experimental::per_core_allocation::set_per_core_allocation(sharding, true);
+        return MeshBuffer::create(
+            ReplicatedBufferConfig{.size = kPageSize},
+            DeviceLocalBufferConfig{
+                .page_size = kPageSize, .buffer_type = BufferType::L1, .sharding_args = sharding, .bottom_up = true},
+            mesh_device_.get());
+    };
+
+    auto unrelated = make_per_core_buffer(unrelated_core);
+    const auto unrelated_address =
+        experimental::per_core_allocation::get_per_core_address(*unrelated, MeshCoordinate{0, 0}, unrelated_core);
+    ASSERT_LT(unrelated_address, region.end);
+    ASSERT_GT(unrelated_address + unrelated->aligned_size_per_bank(), region.begin);
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
+
+    auto overlapping = make_per_core_buffer(kNode);
+    const auto address =
+        experimental::per_core_allocation::get_per_core_address(*overlapping, MeshCoordinate{0, 0}, kNode);
+    ASSERT_LT(address, region.end);
+    ASSERT_GT(address + overlapping->aligned_size_per_bank(), region.begin);
+    EXPECT_THAT(
+        [&] { ::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"); },
+        ThrowsMessage<std::runtime_error>(HasSubstr("per-core L1 allocation")));
+    overlapping.reset();
+    EXPECT_NO_THROW(::tt::tt_metal::detail::verify_ephemeral_l1_footprints(*mesh_device_, footprints, "Command-list"));
 }
 
 TEST_F(CommandListMultiDeviceTest, CheckedReplayHybridIgnoresUnrelatedDeviceAndPartialPerCoreBuffer) {
