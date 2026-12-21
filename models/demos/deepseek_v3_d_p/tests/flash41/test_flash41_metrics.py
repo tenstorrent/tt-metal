@@ -154,6 +154,11 @@ def test_shared_probe_clock(trace, tmp_path, expect_error):
     assert rec["num_chunks"] == 204
     for bad, reason in [
         (rows[:-1], "first measured push"),
+        ([*rows, rows[-1]], "first measured push"),
+        ([*rows[:-1], "[producer] first_push=3.17"], "first measured push"),
+        ([rows[0].replace("2-3@2.0", "2-3@0.0"), *rows[1:]], "Non-monotone"),
+        ([rows[0].replace("39-40@39.0", "39-40@41.0"), *rows[1:]], "Non-monotone"),
+        ([rows[0].replace("39-40@39.0", "malformed"), *rows[1:]], "40 ordered"),
         (rows[1:], "Incomplete"),
         ([*rows[:10], *rows[11:13], rows[10], *rows[13:]], "Wrong SC1 retirement"),
         ([rows[0].replace("0-1@", "1-2@"), *rows[1:]], "40 ordered"),

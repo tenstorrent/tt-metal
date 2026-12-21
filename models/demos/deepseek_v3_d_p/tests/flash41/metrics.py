@@ -6,18 +6,15 @@
 import argparse
 import json
 import math
-import re
 import statistics
 from pathlib import Path
 
 from models.demos.common.prefill.runners.ci.summarize_ci_run import (
-    _CHUNK_RETIRE,
-    _LAYER_ACK,
     Stage,
     _perf_metrics,
     _probes,
-    _spans_from_logs,
     ci_probe_chunks,
+    parse_producer_log,
 )
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 
@@ -114,39 +111,37 @@ def report(samples, directory, trace):
 
 def serving_metrics(logs, trace):
     """Validate the full acknowledgment stream before using GLM's producer-clock retirement windows."""
-    log = (logs / "producer.log").read_text()
-    records = list(_CHUNK_RETIRE.finditer(log))
-    if len(records) != WARMUP_CHUNKS + PROBE_COUNT:
+    log = parse_producer_log(logs / "producer.log")
+    if len(log.records) != WARMUP_CHUNKS + PROBE_COUNT:
         raise ValueError("Incomplete producer retirements")
     previous = 0
-    for i, record in enumerate(records):
+    for i, record in enumerate(log.records):
         warmup = i < WARMUP_CHUNKS
         start = (i if warmup else i - WARMUP_CHUNKS) * CHUNK
-        slot, lo, hi, first, end, flag, acks, layers = record.groups()
-        if (int(slot), int(lo), int(hi), int(flag)) != (0, start, start + CHUNK, int(warmup)):
+        if (record.slot, record.start, record.end, record.warmup) != (0, start, start + CHUNK, warmup):
             raise ValueError(f"Wrong SC1 retirement at chunk {i}")
-        if acks != "40" or [(int(a), int(b)) for a, b, _ in _LAYER_ACK.findall(layers or "")] != [
-            (k, k + 1) for k in range(40)
-        ]:
+        if record.acks != 40 or [(a, b) for a, b, _ in record.layers] != [(k, k + 1) for k in range(40)]:
             raise ValueError(f"Expected 40 ordered layer completions at chunk {i}")
-        if not previous <= float(first) <= float(end):
+        times = [t for _, _, t in record.layers]
+        # Layer offsets are rounded to 0.1 ms, first and retire to microseconds.
+        if not (
+            previous <= record.first <= record.retire < math.inf
+            and times[0] == record.first
+            and times == sorted(times)
+            and times[-1] <= record.retire + 0.000051
+        ):
             raise ValueError("Non-monotone SC1 producer clock")
-        previous = float(end)
-    pushes = re.findall(r"\[producer\] first_push=([\d.]+)", log)
-    spans = _spans_from_logs(logs, 0)
-    if (
-        len(spans) != PROBE_COUNT
-        or len(pushes) != 1
-        or not float(records[WARMUP_CHUNKS - 1][5]) <= float(pushes[0]) < spans[0][1]
-    ):
+        previous = record.retire
+    if log.first_push is None:
         raise ValueError("Missing or invalid first measured push")
+    spans = [r.span() for r in log.records if not r.warmup]
     if trace:
         spans = [(end, end, 1, [(0, 40, end)]) for _, end, _, _ in spans]
     rec = _summary(spans, trace, PROBE_COUNT, "shared producer")
     rec.update(
         expected_chunks=PROBE_COUNT,
-        ttfs_ms=(spans[0][1] - float(pushes[0])) * 1000,
-        prompt_tokens_per_s=PROBE_COUNT * CHUNK / (spans[-1][1] - float(pushes[0])),
+        ttfs_ms=log.ttfs_ms,
+        prompt_tokens_per_s=PROBE_COUNT * CHUNK / (spans[-1][1] - log.first_push),
         steady_tokens_per_s=(PROBE_COUNT - 1) * CHUNK / (spans[-1][1] - spans[0][1]),
     )
     return rec
