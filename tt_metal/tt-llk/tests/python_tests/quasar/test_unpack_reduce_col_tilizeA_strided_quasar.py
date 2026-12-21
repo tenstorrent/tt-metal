@@ -15,6 +15,7 @@ from helpers.golden_generators import (
     ReduceGapoolGolden,
     ReduceGolden,
     TilizeGolden,
+    TransposeGolden,
     get_golden_generator,
     quantize_mx_tensor_chunked,
 )
@@ -54,7 +55,12 @@ from helpers.test_variant_parameters import (
     TILIZEA_REDUCE_REINIT_PER_BLOCK,
     generate_input_dim,
 )
-from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
+from helpers.tile_constants import (
+    DEFAULT_TILE_C_DIM,
+    DEFAULT_TILE_R_DIM,
+    SUPPORTED_TILE_SIZES,
+    is_mx_unsupported_tile_dims,
+)
 from helpers.tile_shape import TileShape, construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
@@ -255,13 +261,20 @@ def generate_reduce_scaler(
     return torch.full((tile_shape.total_tile_size(),), scaler)
 
 
-def reduced_row_mask(tile_cnt: int, tile_shape: TileShape) -> torch.Tensor:
-    """Lanes of the first tile row (row 0 of each top face), where the column reduce lands."""
+def reduced_lanes_mask(
+    tile_cnt: int, tile_shape: TileShape, reduce_dim: ReduceDimension
+) -> torch.Tensor:
+    """Lanes the reduce lands on: row 0 of each top face for Column, column 0 of each left face for Row."""
     face_size = tile_shape.face_r_dim * tile_shape.face_c_dim
     tile_mask = torch.zeros(tile_shape.total_tile_size(), dtype=torch.bool)
-    for face_col in range(tile_shape.num_faces_c_dim):
-        start = face_col * face_size
-        tile_mask[start : start + tile_shape.face_c_dim] = True
+    if reduce_dim == ReduceDimension.Row:
+        for face_row in range(tile_shape.num_faces_r_dim):
+            start = face_row * tile_shape.num_faces_c_dim * face_size
+            tile_mask[start : start + face_size : tile_shape.face_c_dim] = True
+    else:
+        for face_col in range(tile_shape.num_faces_c_dim):
+            start = face_col * face_size
+            tile_mask[start : start + tile_shape.face_c_dim] = True
     return tile_mask.repeat(tile_cnt)
 
 
@@ -293,10 +306,10 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     *,
     is_perf=False,
     perf_report=None,
+    reduce_dim=ReduceDimension.Column,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
     num_faces = tile_shape.total_num_faces()
-    reduce_dim = ReduceDimension.Column
 
     src_A, tile_cnt_A, _, _ = generate_stimuli(
         stimuli_format_A=formats.input_format,
@@ -326,9 +339,17 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     )
 
     if not is_perf:
+        # The tilize unpack does not transpose SrcA, so a Row pool reads every face transposed.
+        reduce_input = (
+            get_golden_generator(TransposeGolden).transpose_within_faces_multi_tile(
+                golden_A, input_fmt, tile_cnt_A
+            )
+            if reduce_dim == ReduceDimension.Row
+            else golden_A
+        )
         reduce_gen = get_golden_generator(ReduceGolden)
         golden_tensor = reduce_gen(
-            golden_A,
+            reduce_input,
             reduce_dim,
             pool_type,
             formats.output_format,
@@ -397,9 +418,9 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
-    # tilizeA_B_reduce_init sets no pack reduce mask, so only the reduced row is defined (the row pool reads).
+    # tilizeA_B_reduce_init sets no pack reduce mask, so only the reduced lanes are defined.
     res_tensor = torch.where(
-        reduced_row_mask(tile_cnt_A, tile_shape),
+        reduced_lanes_mask(tile_cnt_A, tile_shape, reduce_dim),
         res_tensor,
         torch.zeros_like(res_tensor),
     )
@@ -425,7 +446,7 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
             dest_acc=dest_acc,
         )
         fidelity_golden = torch.where(
-            reduced_row_mask(tile_cnt_A, tile_shape),
+            reduced_lanes_mask(tile_cnt_A, tile_shape, reduce_dim),
             fidelity_golden,
             torch.zeros_like(fidelity_golden),
         )
@@ -437,3 +458,47 @@ def test_unpack_reduce_col_tilizeA_strided_quasar(
             custom_atol=FIDELITY_PHASE_ATOL,
             custom_rtol=FIDELITY_PHASE_RTOL,
         ), f"{math_fidelity.name} phases did not run: result is off the phase model"
+
+
+# Row Max on a full tile through tilizeA_B_reduce_init, as the Quasar conv2d unpack-tilize probe runs it.
+UNPACK_REDUCE_COL_TILIZEA_STRIDED_ROW_MAX_COMBINATIONS = [
+    (formats, dest_acc, dest_sync, input_dimensions, pool_type, tile_dimensions)
+    for formats, dest_acc, dest_sync, input_dimensions, pool_type, tile_dimensions in ALL_UNPACK_REDUCE_COL_TILIZEA_STRIDED_COMBINATIONS
+    if pool_type == ReducePool.Max
+    and tile_dimensions.value == (DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM)
+]
+
+
+@pytest.mark.quasar
+@parametrize(
+    **flat_axes(
+        UNPACK_REDUCE_COL_TILIZEA_STRIDED_FLAT_NAMES,
+        UNPACK_REDUCE_COL_TILIZEA_STRIDED_ROW_MAX_COMBINATIONS,
+    ),
+    math_fidelity=unpack_reduce_col_tilizeA_strided_math_fidelity,
+    reinit_per_block=unpack_reduce_col_tilizeA_strided_reinit_per_block,
+)
+def test_unpack_reduce_col_tilizeA_strided_row_max_quasar(
+    formats,
+    dest_acc,
+    dest_sync,
+    input_dimensions,
+    pool_type,
+    tile_dimensions,
+    math_fidelity,
+    reinit_per_block,
+):
+    """The tilize unpack sets one SrcA data valid per face, so the math init must keep the per-face Row Max window."""
+    test_unpack_reduce_col_tilizeA_strided_quasar(
+        formats,
+        dest_acc,
+        dest_sync,
+        input_dimensions,
+        pool_type,
+        tile_dimensions,
+        math_fidelity,
+        reinit_per_block,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
+        reduce_dim=ReduceDimension.Row,
+    )

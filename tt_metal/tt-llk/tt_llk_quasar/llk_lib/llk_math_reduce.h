@@ -235,15 +235,20 @@ inline void _llk_math_reduce_row_sum_mop_config_(const MathFidelitySchedule fide
 /**
  * @brief Sets up addrmods for REDUCE_ROW MAX.
  *
+ * When the tile sits in one SrcA bank (ROW_MAX_TILE_BANK and @ref reduce_row_max_tile_bank), ADDR_MOD_1 to ADDR_MOD_3 step SrcA through its
+ * four faces in the order f0, f2, f1, f3; otherwise they step Dest from one face-row to the next. ADDR_MOD_4 and ADDR_MOD_5 step the copy-back.
+ *
+ * @tparam ROW_MAX_TILE_BANK: see @ref _llk_math_reduce_init_
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool ROW_MAX_TILE_BANK>
 inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
 {
     const std::uint32_t row_groups     = std::max<std::uint32_t>(tensor_shape.face_r_dim / ELTWISE_MATH_ROWS, 1);
     const std::uint32_t dest_row_pitch = _reduce_dest_face_rows_(tensor_shape) * tensor_shape.num_faces_c_dim;
 
     addr_mod_t {}.set(ADDR_MOD_0);
-    if (reduce_row_max_tile_bank(tensor_shape))
+    if (ROW_MAX_TILE_BANK && reduce_row_max_tile_bank(tensor_shape))
     {
         // Face k sits at SrcA row 16k of one bank: the pools walk f0, f2, f1, f3 and leave SrcA at row 0 for the copy-back
         addr_mod_t {.srca = {.incr = 2 * FACE_R_DIM}}.set(ADDR_MOD_1);
@@ -261,14 +266,30 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
 }
 
 /**
- * @brief Row Max replay window layout. Both windows of @ref _llk_math_reduce_row_max_mop_config_ hold NUM_FACES GMPOOLs, one ZEROSRC, the
- * MOVD2B pair and the ELWADDDI copy-back; the full-tile window issues one GMPOOL after the pair, the generic one before it.
- * REDUCE_ROW_MAX_MOVE_PAIR_LEN and REDUCE_ROW_GROUPS are the numbers of instructions emitted by @ref _reduce_row_max_move_pair_ and
- * @ref _reduce_row_max_copy_back_.
+ * @brief Row Max replay window layout of @ref _llk_math_reduce_row_max_mop_config_. REDUCE_ROW_MAX_MOVE_PAIR_LEN and REDUCE_ROW_GROUPS are
+ * the numbers of instructions emitted by @ref _reduce_row_max_move_pair_ and @ref _reduce_row_max_copy_back_.
+ * - One-bank full tile (f0, f2, f1, f3) and (32, 16) tile on the 8-row FPU: the GMPOOLs, then REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN slots
+ *   (@ref _reduce_row_max_transpose_face_rows_): ZEROSRC, both MOVD2B pairs and both copy-backs, face-row 0 staged at SrcB rows 32-47 and
+ *   face-row 1 at rows 48-63. The MOP replays the whole window once per tile.
+ * - Full tile with one bank per face and the generic window: NUM_FACES GMPOOLs, one ZEROSRC, one MOVD2B pair and one copy-back
+ *   (REDUCE_ROW_MAX_WINDOW_LEN slots, the copy-back at REDUCE_ROW_MAX_COPY_BACK_SLOT); the full-tile window issues the GMPOOL of face 3
+ *   after the pair. The MOP replays the pair and the copy-back once per face-row, each time through SrcB rows 32-47.
  */
 constexpr std::uint32_t REDUCE_ROW_MAX_MOVE_PAIR_LEN  = 2;
 constexpr std::uint32_t REDUCE_ROW_MAX_COPY_BACK_SLOT = NUM_FACES /*GMPOOLs*/ + 1 /*ZEROSRC*/ + REDUCE_ROW_MAX_MOVE_PAIR_LEN;
 constexpr std::uint32_t REDUCE_ROW_MAX_WINDOW_LEN     = REDUCE_ROW_MAX_COPY_BACK_SLOT + REDUCE_ROW_GROUPS;
+constexpr std::uint32_t REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN =
+    1 /*ZEROSRC*/ + MAX_NUM_FACES_R_DIM /*face-rows*/ * (REDUCE_ROW_MAX_MOVE_PAIR_LEN + REDUCE_ROW_GROUPS);
+// SrcB rows the MOVD2B pairs and the copy-backs address, one face-aligned box per face.
+constexpr std::uint32_t REDUCE_ROW_MAX_SRCB_ROWS = NUM_FACES * FACE_R_DIM;
+
+/**
+ * @brief True if [srcb_row, srcb_row + FACE_R_DIM) is a face-aligned box inside the REDUCE_ROW_MAX_SRCB_ROWS SrcB rows.
+ */
+constexpr bool _reduce_row_max_srcb_box_(const std::uint32_t srcb_row)
+{
+    return srcb_row % FACE_R_DIM == 0 && srcb_row + FACE_R_DIM <= REDUCE_ROW_MAX_SRCB_ROWS;
+}
 
 /**
  * @brief Clears SrcA of the bank the pooling just read (ZEROSRC), part of the Row Max replay window.
@@ -287,7 +308,8 @@ __attribute__((always_inline)) inline void _reduce_row_max_zero_srca_()
 template <std::uint32_t SRCB_ROW = p_movd2b::SRC_ROW32_OFFSET, std::uint32_t DST = 0>
 __attribute__((always_inline)) inline void _reduce_row_max_move_pair_()
 {
-    // Src B can only transpose rows [16-31], and output them at [32-47]
+    static_assert(_reduce_row_max_srcb_box_(SRCB_ROW), "MOVD2B needs a face-aligned SrcB box");
+    // The transpose writes the Dest row as a column of the face-aligned SrcB box [SRCB_ROW, SRCB_ROW + 16)
     TTI_MOVD2B(0 /*dest_32b_lo*/, SRCB_ROW, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, DST);
 
     // Required for accumulating on multiple tiles at a time, accumulation can only work
@@ -303,7 +325,8 @@ __attribute__((always_inline)) inline void _reduce_row_max_move_pair_()
 template <std::uint32_t SRCB_ROW = p_movd2b::SRC_ROW32_OFFSET>
 __attribute__((always_inline)) inline void _reduce_row_max_copy_back_()
 {
-    // Copy transposed rows in SrcB from [SRCB_ROW, SRCB_ROW + 16) to dest rows [0 - 16].
+    static_assert(_reduce_row_max_srcb_box_(SRCB_ROW), "ELWADDDI needs a face-aligned SrcB box");
+    // Copy the transposed rows in SrcB [SRCB_ROW, SRCB_ROW + 16) to the 16 Dest rows from the Dest counter.
 #pragma GCC unroll 4
     for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
     {
@@ -312,11 +335,9 @@ __attribute__((always_inline)) inline void _reduce_row_max_copy_back_()
     TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, SRCB_ROW >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
 }
 
-// Number of instructions emitted by @ref _reduce_row_max_transpose_face_rows_.
-constexpr std::uint32_t REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN = 1 /*ZEROSRC*/ + 2 * (REDUCE_ROW_MAX_MOVE_PAIR_LEN + REDUCE_ROW_GROUPS);
-
 /**
- * @brief Issues the ZEROSRC, transpose and copy-back of both face-rows of a two-face-row tile, after its pools.
+ * @brief Issues the ZEROSRC, transpose and copy-back of both face-rows of a two-face-row tile, after its pools, REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN
+ * instructions.
  *
  * The four MOVD2Bs follow the last pool together and the copy-back follows them, so each waits once per tile, not once per face-row.
  * Face-row 1 is staged at SrcB rows 48-63, beside face-row 0 at rows 32-47.
@@ -346,11 +367,16 @@ __attribute__((always_inline)) inline void _reduce_row_max_transpose_face_rows_(
  * In order to get 32x1 column output (which means 2 output faces, 16x1 col each), then all faces are transposed, Face 0 + Face 1 are pooled together, and
  * Face 2 & 3 are pooled together.
  *
+ * When the four faces sit in one SrcA bank (ROW_MAX_TILE_BANK and @ref reduce_row_max_tile_bank) the bank is released once per tile; a full
+ * tile with one bank per face, and any other shape, release a bank per face.
+ *
+ * @tparam ROW_MAX_TILE_BANK: see @ref _llk_math_reduce_init_
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
  */
+template <bool ROW_MAX_TILE_BANK>
 inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape)
 {
-    if (reduce_row_max_tile_bank(tensor_shape))
+    if (ROW_MAX_TILE_BANK && reduce_row_max_tile_bank(tensor_shape))
     {
         // One SrcA bank holds the whole tile: the pools run f0, f2, f1, f3 so no pool follows one into the same Dest row, and the
         // bank is released once, at the tile end, while the other bank takes the next tile.
@@ -372,11 +398,12 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
-    if (FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.num_faces_r_dim == 2 && tensor_shape.num_faces_c_dim == 1 && tensor_shape.face_r_dim == FACE_R_DIM)
+    if (FACE_R_DIM == 2 * ELTWISE_MATH_ROWS && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == 1 &&
+        tensor_shape.face_r_dim == FACE_R_DIM)
     {
         // (32, 16) tile on the 8-row FPU, one SrcA bank per face: f0 pools into Dest row 0 and releases its bank, f1 into row 16 and
         // keeps its bank (zeroed) for the copy-back; both face-rows then move and copy back as on the full tile.
-        constexpr std::uint32_t window_len = 2 /*GMPOOLs*/ + REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN;
+        constexpr std::uint32_t window_len = MAX_NUM_FACES_R_DIM /*GMPOOLs*/ + REDUCE_ROW_MAX_TWO_FACE_ROWS_LEN;
         load_replay_buf<0, window_len>(
             []
             {
@@ -393,8 +420,8 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
     }
     if (tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == FACE_R_DIM)
     {
-        // Full tile on the 4-row FPU (one bank per face): the first face-row's moves run while face 3 waits for SrcA; Dest offsets keep
-        // the counter at face-row 0.
+        // Full tile with one bank per face (the 4-row FPU, or ROW_MAX_TILE_BANK false): the first face-row's moves run while face 3 waits
+        // for SrcA; Dest offsets keep the counter at face-row 0.
         constexpr std::uint32_t face_row1_dst = 2 * FACE_R_DIM;
         // Slots of the window recorded below: the GMPOOLs of faces 0-2, the move pair, the GMPOOL of face 3, ZEROSRC, the copy-back.
         constexpr std::uint32_t move_pair_slot = NUM_FACES - 1;
@@ -725,8 +752,9 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity for SUM/AVG; MAX always runs LoFi, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam TILE_BANK: REDUCE_ROW or REDUCE_COL SUM/AVG takes a full 4-face data tile in one source bank (SrcB for REDUCE_ROW, SrcA for
  *         REDUCE_COL) with one data valid and issues the phases phase-major (see @ref _reduce_row_sum_tile_bank_ and
- *         @ref _reduce_col_tile_bank_ for the shapes); pass the same value to @ref _llk_unpack_reduce_init_. REDUCE_ROW MAX takes one SrcA bank
- *         per tile whenever @ref reduce_row_max_tile_bank holds, whatever TILE_BANK is.
+ *         @ref _reduce_col_tile_bank_ for the shapes); pass the same value to @ref _llk_unpack_reduce_init_.
+ * @tparam ROW_MAX_TILE_BANK: REDUCE_ROW MAX takes one SrcA bank per tile whenever @ref reduce_row_max_tile_bank holds, as
+ *         @ref _llk_unpack_reduce_init_ delivers it. Pass false when another unpack init feeds the tile one face per data valid.
  * @param src_a_format: Effective SrcA register format for the data operand (scaler for REDUCE_ROW SUM/AVG).
  * @param src_b_format: Effective SrcB register format for the scaler operand (data for REDUCE_ROW SUM/AVG).
  * @param tensor_shape: Contains all the information of the tile shape: num faces, face row/col dim, etc
@@ -738,7 +766,13 @@ inline void _llk_math_reduce_scalar_mop_config_(const MathFidelitySchedule fidel
  *       FPU path to it.
  * @note Int8 scalar SUM/AVG is not supported because the partials saturate in SrcB. Use the SFPU reduce instead.
  */
-template <PoolType POOL_TYPE, ReduceDim REDUCE_DIMENSION, bool EN_32BIT_DEST, ckernel::MathFidelity MATH_FIDELITY_TYPE, bool TILE_BANK = false>
+template <
+    PoolType POOL_TYPE,
+    ReduceDim REDUCE_DIMENSION,
+    bool EN_32BIT_DEST,
+    ckernel::MathFidelity MATH_FIDELITY_TYPE,
+    bool TILE_BANK         = false,
+    bool ROW_MAX_TILE_BANK = true>
 inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape tensor_shape)
 {
     constexpr MathFidelity FIDELITY = POOL_TYPE == PoolType::MAX ? MathFidelity::LoFi : MATH_FIDELITY_TYPE;
@@ -758,8 +792,8 @@ inline void _llk_math_reduce_init_(const DataFormat src_a_format, const DataForm
 
     if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW && POOL_TYPE == PoolType::MAX)
     {
-        _llk_math_reduce_row_max_addrmod_(tensor_shape);
-        _llk_math_reduce_row_max_mop_config_(tensor_shape);
+        _llk_math_reduce_row_max_addrmod_<ROW_MAX_TILE_BANK>(tensor_shape);
+        _llk_math_reduce_row_max_mop_config_<ROW_MAX_TILE_BANK>(tensor_shape);
     }
     else if constexpr (REDUCE_DIMENSION == ReduceDim::REDUCE_ROW)
     {

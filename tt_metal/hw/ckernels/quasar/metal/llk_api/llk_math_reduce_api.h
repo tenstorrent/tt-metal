@@ -22,6 +22,7 @@
  * precision of multiplication
  * @tparam col_tile_bank: True only from reduce_init, which passes the same value to llk_unpack_AB_reduce_init (the only
  * unpack init that can deliver a Column tile in one SrcA bank)
+ * @tparam row_max_tile_bank: False only from tilizeA_B_reduce_init, whose unpack posts one SrcA data valid per face
  * @param operandA: The input operand Data Flow Buffer identifier
  * @param operandB: The scaler input operand Data Flow Buffer identifier
  *
@@ -31,7 +32,8 @@ template <
     ReduceDim reduce_dim,
     const bool EN_32BIT_DEST,
     ckernel::MathFidelity math_fidelity,
-    bool col_tile_bank = false>
+    bool col_tile_bank = false,
+    bool row_max_tile_bank = true>
 inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
     const std::uint32_t operandB_id = get_operand_id(operandB);
@@ -78,7 +80,7 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
          (col_tile_bank && reduce_dim == ReduceDim::REDUCE_COL && pool_type != PoolType::MAX && col_low_mantissa)) &&
         DST_ACCUM_MODE &&
         (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4);
-    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, tile_bank>(
+    _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, tile_bank, row_max_tile_bank>(
         srcA_format, srcB_format, tensor_shape);
 }
 

@@ -103,7 +103,18 @@ ALWI void tilizeA_B_reduce_init(
     state_configure(icb0, icb1_scaler, call_line);
     UNPACK((llk_unpack_tilizeA_B_init<neginf_srcA, true /*reload_srcB*/, false /*zero_srcA*/, zero_srcA_reduce>(
         icb0, icb1_scaler, block)));
+#ifdef ARCH_QUASAR
+    // The tilizeA_B unpack posts one SrcA data valid per face, so Row Max must not wait for one per tile
+    MATH((llk_math_reduce_init<
+          REDUCE_OP,
+          REDUCE_DIM,
+          is_fp32_dest_acc_en,
+          MATH_FIDELITY,
+          false /*col_tile_bank*/,
+          false /*row_max_tile_bank*/>(icb0, icb1_scaler)));
+#else
     MATH((llk_math_reduce_init<REDUCE_OP, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>(icb0, icb1_scaler)));
+#endif
 }
 #endif  // (REDUCE_OP && REDUCE_DIM) || __DOXYGEN__
 
