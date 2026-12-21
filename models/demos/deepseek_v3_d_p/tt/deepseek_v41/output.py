@@ -8,6 +8,29 @@ from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
 
+# Flash SP32 has five 32-row tiles per chip. WO-A keeps its eight groups separate
+# on an 11 x 5 multicast grid. WO-B multicasts all five tile rows to 80 cores.
+_WO_A_160 = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+    compute_with_storage_grid_size=(11, 10),
+    in0_block_w=16,
+    out_subblock_h=1,
+    out_subblock_w=3,
+    per_core_M=1,
+    per_core_N=3,
+    transpose_mcast=False,
+    fuse_batch=False,
+)
+_WO_B_160 = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+    compute_with_storage_grid_size=(11, 10),
+    in0_block_w=4,
+    out_subblock_h=1,
+    out_subblock_w=2,
+    per_core_M=5,
+    per_core_N=2,
+    fuse_batch=False,
+    mcast_in0=True,
+)
+
 
 class TtV41Output(LightweightModule):
     """Local Flash attention output with decoded checkpoint matrices in [out, in] order."""
@@ -36,8 +59,16 @@ class TtV41Output(LightweightModule):
         if len(x.shape) != 4 or tuple(x.shape)[:2] != (1, self.heads) or x.shape[-1] != 512 or x.dtype != ttnn.bfloat16:
             raise ValueError(f"Expected BF16 [1, {self.heads}, tokens, 512] SDPA output")
         rows = x.shape[2]
+        tuned = rows == 160 and tuple(self.wo_a.shape) == (1, 8, 4096, 1024) and tuple(self.wo_b.shape) == (8192, 5120)
         tokens = ttnn.transpose(rope.inverse(x), 1, 2)
         grouped = ttnn.reshape(tokens, (1, rows, self.groups, self.wo_a.shape[-2]))
-        latent = ttnn.matmul(ttnn.transpose(grouped, 1, 2), self.wo_a, compute_kernel_config=self.compute)
+        latent = ttnn.matmul(
+            ttnn.transpose(grouped, 1, 2),
+            self.wo_a,
+            program_config=_WO_A_160 if tuned else None,
+            compute_kernel_config=self.compute,
+        )
         merged = ttnn.reshape(ttnn.transpose(latent, 1, 2), (1, 1, rows, self.wo_b.shape[0]))
-        return ttnn.matmul(merged, self.wo_b, compute_kernel_config=self.compute)
+        return ttnn.matmul(
+            merged, self.wo_b, program_config=_WO_B_160 if tuned else None, compute_kernel_config=self.compute
+        )
