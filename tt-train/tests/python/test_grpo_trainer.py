@@ -1101,6 +1101,32 @@ def test_optimize_masks_truncated_completions(monkeypatch):
     np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 1.0, 1.0, 0.0], [0.0] * 5])
 
 
+def test_optimize_gives_each_micro_batch_its_loss_mask_rows(monkeypatch):
+    masks = []
+    monkeypatch.setattr(
+        GRPOTrainer, "_compute_loss_and_backward", lambda self, nlog_new, m, old, adv, n, **kwargs: masks.append(m)
+    )
+    monkeypatch.setattr(
+        GRPOTrainer,
+        "_compute_policy_nlog_probs",
+        lambda self, inputs, targets: SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32)),
+    )
+    trainer = _host_optimize_trainer()
+    loss_mask = np.zeros((4, 4), dtype=np.float32)
+    loss_mask[:2, :3] = [1.0, 0.0, 1.0]
+    loss_mask[2:, :3] = [0.0, 1.0, 1.0]
+    batch = RolloutBatch(
+        weight_version=0,
+        prompts=[[1, 2]] * 4,
+        completions=[[3, 4, 5]] * 4,
+        logprobs=np.full((4, 4), -0.5, dtype=np.float32),
+        loss_mask=loss_mask,
+    )
+    trainer._optimize(batch, np.zeros(4, dtype=np.float32))
+    np.testing.assert_array_equal(masks[0][:, :5], [[0.0, 1.0, 0.0, 1.0, 0.0]] * 2)
+    np.testing.assert_array_equal(masks[1][:, :5], [[0.0, 0.0, 1.0, 1.0, 0.0]] * 2)
+
+
 def test_mask_truncated_zeroes_completions_without_a_stop_token():
     loss_mask = np.zeros((3, 4), dtype=np.float32)
     loss_mask[:, :3] = [1.0, 0.0, 1.0]
