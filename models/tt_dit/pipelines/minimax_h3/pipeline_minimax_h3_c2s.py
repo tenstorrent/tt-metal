@@ -6,11 +6,30 @@
 a request may run its denoise on a smaller latent grid, or as a list of stages with a latent grid and a sigma
 list each. The released checkpoint is used as it is; nothing here changes the model.
 
+The hooks live in `MiniMaxH3C2SMixin`, which sits first in the class list of four thin classes, one per
+pipeline the method can run on: `MiniMaxH3C2SPipeline` (the base model), `MiniMaxH3C2STurboPipeline`,
+`MiniMaxH3C2SHyperFlowPipeline` and `MiniMaxH3C2SFastPipeline` (the distilled students: their own grid of sigma
+points, the paper's recipe for a distilled model is the same step count and schedule). What differs per class:
+
+- the default number of sigma points of a request without `num_inference_steps` is the class's own
+  (`_c2s_default_num_inference_steps`: base 50, Turbo 5 or the HyperFlow header's 9, FastH3 5); the plan is
+  built on the schedule the class builds (`_build_schedulers`), so a stage may hold a single forward;
+- HyperFlow's two-time conditioning asks `_step_endpoints` once per `_denoise` call, i.e. per stage, with the
+  stage's own sigma slice; the slices share their boundaries with the full grid, so every endpoint `r` stays on
+  the student's grid. The first forward after an expansion runs at the aligned sigma by default (the paper's
+  re-timing); `retime: false` on the request runs it at the student's own grid time instead;
+- FastH3's video sparse attention (VSA) runs on the full-grid stage only (`vsa_grid` per stage, as the base
+  `_denoise_and_decode` passes it for the whole request); the coarse stages run dense, with the pre-pass unbound
+  first (the base binds it and never clears it). A request with C2S windows is refused on a pipeline with VSA:
+  one mask source per forward. `MINIMAX_H3_VSA_SPARSITY=0` builds the Fast pipeline dense, which then takes
+  windows like the base.
+
 `__call__` takes one extra argument, `c2s=` (a dict or a `C2SRequest`; the modes and every key are documented
 on `c2s_minimax_h3.C2SRequest`). How the modes run here:
 
-- mode `off` (or no `c2s`): the base pipeline, untouched. Only time marks are taken, and a copy of the final
-  latents when asked. The output is bit-identical to `MiniMaxH3Pipeline`.
+- mode `off` (or no `c2s`): the plain class, untouched (the same `__call__`, schedule, endpoints and VSA path).
+  Only time marks are taken, and a copy of the final latents when asked. The output is bit-identical to the
+  plain class.
 - mode `fixed_grid`: the base `__call__` runs with the small grid's canvas (it would otherwise snap any canvas
   back to the served one), so the noise is drawn at that grid and the layout comes from `build_packed_sequence`
   at that grid.
@@ -25,7 +44,7 @@ Window attention (every mode but `off`): a window is a host-made block mask (`c2
 `ttnn.transformer.sparse_ring_sdpa`; it is uploaded once per (layout, window), kept in a cache on the pipeline,
 and bound to the transformer in `_before_step`; a dense forward binds nothing, and every `_denoise` call ends
 with nothing bound. Mode `off` never touches any of it. Needs the dynamic-length denoise path and a pipeline
-built without `vsa_config` and `sol_config` (those backends would take the forward before the mask does).
+built without `sol_config` (that backend would take the forward before the mask does) and without VSA.
 
 Decode of a final grid below the full one (`decode=`): `auto` tries the VAE at the small canvas ("native")
 and falls back to "dct_up" (noise-free DCT zero-pad of the latents to the full grid, decode at full size) when
@@ -95,12 +114,17 @@ from .packing import (
     video_latent_num_frames,
 )
 from .pipeline_minimax_h3 import MiniMaxH3Output, MiniMaxH3Pipeline, _is_host_rank, draw_request_latents
+from .pipeline_minimax_h3_fast import FASTH3_NUM_GRID_POINTS, MiniMaxH3FastPipeline
+from .pipeline_minimax_h3_turbo import LIGHTX2V_NUM_GRID_POINTS, MiniMaxH3HyperFlowPipeline, MiniMaxH3TurboPipeline
 from .policy import MINIMAX_H3_DEFAULT_ASPECT_RATIO
 from .scheduler import MiniMaxH3Scheduler
 
 # Window masks kept on the device at most (29.4 MB per chip each at 14 heads; least recently used freed first). All
 # the distinct windows of a planned request must stay resident from its warm pass to the next pass.
 C2S_MAX_CACHED_MASKS = 32
+
+#: The base `MiniMaxH3Pipeline.__call__`'s default number of sigma points.
+BASE_NUM_GRID_POINTS = 50
 
 
 @dataclass
@@ -172,6 +196,8 @@ class _StageRecord:
     failed: bool = False
     # One entry per forward when the request has attention windows: what was bound before that forward.
     attention: list[dict] = field(default_factory=list)
+    # The VSA token grid this call ran with (a pipeline built with `vsa_config`), None = dense ring attention.
+    vsa_grid: tuple[int, int, int] | None = None
 
 
 class _C2SContext:
@@ -207,6 +233,7 @@ class _C2SContext:
         self.mask_cache_start: dict | None = None
         self.states: list = []  # `dump_states`: see MiniMaxH3C2SOutput.states
         self.start_info: dict | None = None  # `start`: what was loaded and where the request entered its schedule
+        self.num_inference_steps: int | None = None  # sigma points the request runs (the class default if not given)
         self.t_call = 0.0
         self.t_done = 0.0
 
@@ -215,8 +242,13 @@ class _C2SContext:
         return self.request.return_latents or self.request.dump_dir is not None
 
 
-class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
-    """`MiniMaxH3Pipeline` plus `c2s=` requests (t2va only for every mode but `off`)."""
+class MiniMaxH3C2SMixin:
+    """The C2S hooks, for a class list `(MiniMaxH3C2SMixin, <a MiniMaxH3 pipeline class>)`: `c2s=` requests
+    (t2va only for every mode but `off`). Mode `off` is the plain class's own path."""
+
+    #: Whether a request in a C2S mode may run on a pipeline built with `vsa_config`: the full-grid stage then
+    #: runs with the pipeline's VSA and every coarse stage dense (the Fast class); False refuses the request.
+    c2s_vsa_full_grid = False
 
     def __init__(self, **kwargs) -> None:
         # Set before the base constructor: its warm-up already calls `self(...)`.
@@ -224,6 +256,10 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         self.last_c2s_report: dict | None = None
         self._c2s_mask_cache: C2SWindowMaskCache | None = None  # made by the first request with a window
         super().__init__(**kwargs)
+
+    def _c2s_default_num_inference_steps(self) -> int:
+        """Sigma points of a request that gives no `num_inference_steps`: what the plain class would run."""
+        return BASE_NUM_GRID_POINTS
 
     # ------------------------------------------------------------------ the call
 
@@ -248,11 +284,14 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         if request.mode != "off":
             if any(kwargs.get(name) is not None for name in ("image", "last_image", "references")):
                 raise ValueError(f"c2s mode {request.mode!r} serves t2va only (no image, last_image or references)")
-            if self.vsa_config is not None or self.sol_config is not None:
-                raise ValueError(
-                    f"c2s mode {request.mode!r} needs the dense ring attention: build the pipeline without "
-                    "vsa_config and sol_config (a bound pre-pass would take every forward before a window mask)"
-                )
+            self._c2s_check_attention_backend(request.mode)
+            # The class's own step count unless the request gives one (a student's grid, the base's 50).
+            steps = kwargs.get("num_inference_steps")
+            if steps is None:
+                steps = self._c2s_default_num_inference_steps()
+                kwargs["num_inference_steps"] = steps
+            steps = int(steps)
+            ctx.num_inference_steps = steps
             ratio = self.vae_config.spatial_compression_ratio
             height, width = kwargs.get("height"), kwargs.get("width")
             if (height is None) != (width is None):
@@ -268,7 +307,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                 num_frames = kwargs.get("num_frames", 124)
                 if num_frames is None:
                     raise ValueError("c2s mode 'c2s' needs num_frames")
-                scheduler, _ = self._build_schedulers(int(kwargs.get("num_inference_steps", 50)))
+                scheduler, _ = self._build_schedulers(steps)
                 ctx.plan = build_c2s_plan(
                     request,
                     scheduler.sigmas,
@@ -288,7 +327,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                     *request_stage_shape(
                         request,
                         ctx.plan,
-                        int(kwargs.get("num_inference_steps", 50)) - 1,
+                        steps - 1,
                         (self.patch_size[1], self.patch_size[2]),
                     ),
                     request.start.forward,
@@ -326,6 +365,20 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             report["latent_files"] = result.save_latents(request.dump_dir)
         return result
 
+    def _c2s_check_attention_backend(self, mode: str) -> None:
+        """Refuse a C2S mode on a pipeline whose attention backend would take the forward before a window mask:
+        Sol-Attn always; VSA unless the class runs it on the full-grid stage (`c2s_vsa_full_grid`)."""
+        if self.sol_config is not None:
+            raise ValueError(
+                f"c2s mode {mode!r} needs the dense ring attention: build the pipeline without sol_config "
+                "(a bound pre-pass would take every forward before a window mask)"
+            )
+        if self.vsa_config is not None and not self.c2s_vsa_full_grid:
+            raise ValueError(
+                f"c2s mode {mode!r} on {type(self).__name__} needs the dense ring attention: build the pipeline "
+                "without vsa_config (only the Fast class runs its VSA on the full-grid stage)"
+            )
+
     def _resolve_explicit_canvas(self, height: int, width: int) -> tuple[int, int]:
         ctx = self._c2s
         if ctx is not None and ctx.canvas is not None:
@@ -357,6 +410,11 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         windows = request_windows(request, ctx.plan, forwards)
         if windows is None:
             return None
+        if self.vsa_config is not None:
+            raise ValueError(
+                "C2S attention windows cannot run on a pipeline built with vsa_config (one mask source per forward): "
+                "leave eta and the attn_* keys out, or build the pipeline dense (MINIMAX_H3_VSA_SPARSITY=0)"
+            )
         if not self.dynamic_length:
             raise ValueError("C2S attention windows need the dynamic-length denoise path")
         ctx.requested_windows = list(windows)
@@ -433,6 +491,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                 transformer, layout, prompt_embeds, video_rows, audio_rows, scheduler, audio_scheduler, **kwargs
             )
         pending, ctx.pending = ctx.pending, {}
+        vsa_grid = kwargs.get("vsa_grid")
         record = _StageRecord(
             index=len(ctx.records),
             grid=ctx.grid,
@@ -442,6 +501,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             audio_sigmas=[float(s) for s in audio_scheduler.sigmas],
             between=pending.get("between", {}),
             cache_before=self.mesh_device.num_program_cache_entries(),
+            vsa_grid=None if vsa_grid is None else tuple(int(v) for v in vsa_grid),
         )
         ctx.records.append(record)
         ctx.current = record
@@ -565,6 +625,14 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             )
         ctx.start_info["audio_shape"] = list(audio.shape)
         return new_video_rows, new_audio_rows
+
+    def _c2s_stage_vsa_grid(self, ctx: _C2SContext, grid: tuple[int, int]) -> tuple[int, int, int] | None:
+        """The VSA token grid of a stage on `grid`: the pipeline's VSA runs on the full-grid stage only (what the
+        base `_denoise_and_decode` passes for a whole request), every smaller grid is dense. None without VSA."""
+        if self.vsa_config is None or tuple(grid) != tuple(ctx.full_grid):
+            return None
+        p_t, p_h, p_w = self.patch_size
+        return (ctx.num_latent_frames // p_t, grid[0] // p_h, grid[1] // p_w)
 
     def _denoise_and_decode(
         self,
@@ -716,13 +784,16 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             self._bind_kv_gather_pair(transformer)
         dram_probe.report("after transformer load, before denoise")
 
+        # The schedule's first sigma: 1.0 for the base grid; a student's ladder may start just below it (FastH3's
+        # 0.999 raw), where the base call still runs its first forward on the plain noise draw.
+        first_sigma = float(scheduler.sigmas[0])
         if request.dump_states:
             self._keep_state(
                 ctx,
                 "first",
                 run_stages[0],
                 grid,
-                1.0 if start_sigma is None else start_sigma,
+                first_sigma if start_sigma is None else start_sigma,
                 unpatchify_video_tokens(video_rows.clone(), num_latent_frames, *grid, channels, patch),
                 audio_rows,
                 num_audio_latents,
@@ -731,9 +802,10 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         with self._track_cache_misses(on_event, "denoising"):
             t_previous = time.perf_counter()
             last_sigma = start_sigma
-            # The sigma the latents are at: pure noise before the first forward, then the last sigma of the stage
-            # that ran, or what a re-grid that re-times them returned. Every stage has to start exactly there.
-            state_sigma = 1.0 if start_sigma is None else float(start_sigma)
+            # The sigma the latents are at: the schedule's first sigma (pure noise) before the first forward, then the
+            # last sigma of the stage that ran, or what a re-grid that re-times them returned. Every stage has to
+            # start exactly there.
+            state_sigma = first_sigma if start_sigma is None else float(start_sigma)
             for position, stage in enumerate(run_stages):
                 between: dict = {}
                 regrid = regrids[position]
@@ -770,16 +842,24 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                             stage_index=stage.index,
                         )
                         if isinstance(result, tuple):
-                            # (latents, sigma the latents are now at): the stage must start exactly there.
+                            # (latents, sigma the latents are now at): the stage must start exactly there, unless
+                            # the plan does not re-time (then the model is told the stage's scheduled sigma and
+                            # the latents sit at the aligned one the plan recorded).
                             latents, regrid_sigma = result
                             between["regrid_sigma"] = float(regrid_sigma)
-                            if abs(float(regrid_sigma) - float(stage.video_sigmas[0])) > 1e-6:
+                            expected = float(stage.video_sigmas[0]) if stage.retimed else float(stage.aligned_sigma)
+                            if abs(float(regrid_sigma) - expected) > 1e-6:
                                 raise ValueError(
                                     f"stage {stage.index}: the re-grid left the latents at sigma "
-                                    f"{float(regrid_sigma)}, but the stage's sigma list starts at "
-                                    f"{float(stage.video_sigmas[0])}"
+                                    f"{float(regrid_sigma)}, but the stage expects {expected} "
+                                    f"({'its sigma list starts there' if stage.retimed else 'the aligned sigma of its plan'})"
                                 )
-                            state_sigma = float(regrid_sigma)
+                            if stage.retimed:
+                                state_sigma = float(regrid_sigma)
+                            else:
+                                state_sigma = float(stage.video_sigmas[0])
+                                between["model_sigma"] = state_sigma
+                            between["retimed"] = stage.retimed
                         else:
                             latents = result
                         expected = (1, channels, num_latent_frames, *stage.grid)
@@ -844,6 +924,11 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                         "re-grid put the latents)"
                     )
                 ctx.grid = grid
+                # VSA (a pipeline built with it) on the full-grid stage only; a coarse stage runs dense, with the
+                # pre-pass a previous call bound taken off the model first (the base never clears it).
+                vsa_grid = self._c2s_stage_vsa_grid(ctx, grid)
+                if self.vsa_config is not None and vsa_grid is None:
+                    transformer.set_vsa_prepass(None)
                 ctx.pending = {"first_forward": stage.first_forward, "between": between}
                 # `_denoise` frees the prompt embeddings it is given after the text refiner: every stage but the
                 # last gets a device copy, so the embeddings are encoded once per request.
@@ -857,6 +942,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                     make_stage_scheduler(MiniMaxH3Scheduler, self.video_shift, stage.video_sigmas),
                     make_stage_scheduler(MiniMaxH3Scheduler, self.audio_shift, stage.audio_sigmas),
                     on_event=on_event,
+                    vsa_grid=vsa_grid,
                 )
                 t_previous = time.perf_counter()
                 last_sigma = state_sigma = float(stage.video_sigmas[-1])
@@ -956,6 +1042,10 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                     "program_cache_misses": record.cache_after - record.cache_before,
                     "failed": record.failed,
                     "attention": record.attention,
+                    # "vsa": the pipeline's video sparse attention on this call's grid; "dense": the ring attention
+                    # (a window mask, when bound, is in `attention`).
+                    "attention_backend": "vsa" if record.vsa_grid is not None else "dense",
+                    "vsa_grid": None if record.vsa_grid is None else list(record.vsa_grid),
                 }
             )
         summary = summarize_times(all_forwards)
@@ -975,7 +1065,11 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                     "to_grid": between.get("to_grid"),
                     "regrid": between.get("regrid"),
                     "sigma_scheduled": between.get("sigma_from"),
-                    "sigma_model": between.get("regrid_sigma", between.get("sigma_to")),
+                    # The sigma the first forward on the new grid is told, and the one the re-grid left the latents at
+                    # (the same value when re-timed, the default; `retimed` False = the request's `retime: false`).
+                    "sigma_model": between.get("model_sigma", between.get("regrid_sigma", between.get("sigma_to"))),
+                    "sigma_state": between.get("regrid_sigma"),
+                    "retimed": between.get("retimed"),
                     "regrid_s": between.get("regrid_s"),
                     "layout_s": between.get("layout_s"),
                     "prepare_s": between.get("prepare_s"),
@@ -1004,6 +1098,7 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
                         "count": stage.count,
                         "ratio": stage.ratio,
                         "entry_sigma": stage.entry_sigma,
+                        "aligned_sigma": stage.aligned_sigma,
                         "sigmas": list(stage.sigmas),
                     }
                     for stage in ctx.plan.stages
@@ -1049,6 +1144,9 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
             }
         return {
             "mode": ctx.request.mode,
+            "pipeline_class": type(self).__name__,
+            "num_inference_steps": ctx.num_inference_steps,
+            "retime": ctx.request.retime if ctx.request.mode == "c2s" else None,
             "decode": ctx.request.decode,
             "decode_mode": ctx.decode_mode,
             "decode_error": ctx.decode_error,
@@ -1078,4 +1176,51 @@ class MiniMaxH3C2SPipeline(MiniMaxH3Pipeline):
         }
 
 
-__all__ = ["MiniMaxH3C2SOutput", "MiniMaxH3C2SPipeline"]
+# ---------------------------------------------------------------------- the classes: one per pipeline it runs on
+
+
+class MiniMaxH3C2SPipeline(MiniMaxH3C2SMixin, MiniMaxH3Pipeline):
+    """`MiniMaxH3Pipeline` (the base model, 50 sigma points) plus `c2s=` requests."""
+
+
+def _turbo_default_num_grid_points(pipeline: MiniMaxH3TurboPipeline) -> int:
+    """What `MiniMaxH3TurboPipeline.__call__` fills in for `num_inference_steps=None`."""
+    return LIGHTX2V_NUM_GRID_POINTS if pipeline.hyperflow is None else pipeline.hyperflow.num_grid_points
+
+
+class MiniMaxH3C2STurboPipeline(MiniMaxH3C2SMixin, MiniMaxH3TurboPipeline):
+    """`MiniMaxH3TurboPipeline` (a lightx2v adapter: 5 sigma points, or a HyperFlow file's own grid) plus
+    `c2s=` requests."""
+
+    def _c2s_default_num_inference_steps(self) -> int:
+        return _turbo_default_num_grid_points(self)
+
+
+class MiniMaxH3C2SHyperFlowPipeline(MiniMaxH3C2SMixin, MiniMaxH3HyperFlowPipeline):
+    """`MiniMaxH3HyperFlowPipeline` (the adapter's fixed grid, two-time conditioning; the endpoints `r` come per
+    stage from the stage's sigma slice) plus `c2s=` requests."""
+
+    def _c2s_default_num_inference_steps(self) -> int:
+        return _turbo_default_num_grid_points(self)
+
+
+class MiniMaxH3C2SFastPipeline(MiniMaxH3C2SMixin, MiniMaxH3FastPipeline):
+    """`MiniMaxH3FastPipeline` (FastH3: 5 sigma points, VSA unless `MINIMAX_H3_VSA_SPARSITY=0`) plus `c2s=`
+    requests. With VSA the coarse stages run dense and the full-grid stage with the student's VSA; windows are
+    refused. Built dense, it takes windows like the base."""
+
+    c2s_vsa_full_grid = True
+
+    def _c2s_default_num_inference_steps(self) -> int:
+        return FASTH3_NUM_GRID_POINTS
+
+
+__all__ = [
+    "BASE_NUM_GRID_POINTS",
+    "MiniMaxH3C2SFastPipeline",
+    "MiniMaxH3C2SHyperFlowPipeline",
+    "MiniMaxH3C2SMixin",
+    "MiniMaxH3C2SOutput",
+    "MiniMaxH3C2SPipeline",
+    "MiniMaxH3C2STurboPipeline",
+]
