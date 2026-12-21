@@ -582,7 +582,7 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
     # Reuse the loaded weights. Start each direct stream at zero in the
     # opposite slot so omitted writes cannot inherit the expected prompt.
     runtime.config = replace(runtime.config, use_trace=False, forward_chunks=1)
-    runtime.ids = ttnn.slice(runtime.ids, [0, 0, 0], [8, 1, CHUNK // 8])
+    runtime.ids = ttnn.slice(runtime.ids, [0, 0, 0], [1, 1, CHUNK // 8])
     for slot, prompt in enumerate(prompts):
         other = 1 - slot
         for index, calls in enumerate(forwards):

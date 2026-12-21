@@ -157,7 +157,7 @@ def test_packed_requests(monkeypatch, expect_error, traced):
 
     def segment(ids, start, end):
         assert ids is runtime.ids
-        assert start[:2] == [0, 0] and end[:2] == [8, 1]
+        assert start[:2] == [0, 0] and end[:2] == [1, 1]
         return (start[2], end[2])
 
     def copy(src, dst):

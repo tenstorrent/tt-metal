@@ -76,7 +76,7 @@ class FlashRuntime:
             ids = self.ids
             if self.config.forward_chunks > 1:
                 rows = CHUNK // 8
-                ids = ttnn.slice(ids, [0, 0, index * rows], [8, 1, (index + 1) * rows])
+                ids = ttnn.slice(ids, [0, 0, index * rows], [1, 1, (index + 1) * rows])
             self.stage(ids, self.records[index], on_ready=callback)
 
     def _bound(self, kv_cache):
