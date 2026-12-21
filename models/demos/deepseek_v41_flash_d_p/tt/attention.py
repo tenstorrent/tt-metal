@@ -3001,8 +3001,10 @@ class TtWindowAttention:
         wshape = self.wo_a.shape if not k0 else [1, 1, int(self.wo_a.shape[-2]) - k0, int(self.wo_a.shape[-1])]
         bw, depth, rt = mm.gmm_knobs(oa.shape, wshape)  # (MB.9: GMM160 under MM_TUNED160=on)
         # DSV41_RFP_WO_ROWS=1: a group's rows over every grid row it can take (rel7's TP layers: 1 group of the SP block's rows on
-        # one grid row = 11 cores otherwise); the same output bits
+        # one grid row = 11 cores otherwise), the weight half on the writer RISC; the same output bits. DSV41_RFP_WO_BW: its K block
         rs = gmm_max_row_split(oa.shape, self.mesh, grid) if os.environ.get("DSV41_RFP_WO_ROWS") == "1" else 1
+        if rs > 1 and os.environ.get("DSV41_RFP_WO_BW"):
+            bw = int(os.environ["DSV41_RFP_WO_BW"])
         use_gmm = True
         if (
             self.ext is not None
@@ -3031,6 +3033,7 @@ class TtWindowAttention:
                 rt=rt,
                 w_k0=k0,
                 row_split=rs,
+                wsplit=rs > 1,
             )
         else:
             if k0:  # (the stock matmul has no row offset: the zero head after all)
