@@ -55,6 +55,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Registers,
     ReuseDestLayout,
     SfpuModel,
+    SfpuReduce,
     SfpuSpec,
     SnakeBeta,
     Square,
@@ -2174,6 +2175,153 @@ def test_addcdiv_is_refused_on_an_integer_dest():
         ValueError, match="addcdiv on a Int32 Dest"
     ):  # allow-pytest.raises: host-only test
         Addcdiv(2.0).apply(None, [], DataFormat.Int32, None)
+
+
+def _reduce(op, values, fmt, model):
+    """`values`, tiles in Dest order, reduced in a Dest of `fmt`, and packed."""
+    return (
+        get_golden(SfpuSpec(op), QUASAR)
+        .run(
+            values,
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+            twos_complement=fmt == DataFormat.Int32,
+        )
+        .flatten()
+    )
+
+
+def _column_tile(column_values, fmt):
+    """One tile whose column 0 holds `column_values` from row 0 down, in Dest
+    order: rows 0 to 15 in face 0, the rest in face 2."""
+    tile = torch.zeros(4, 16, 16, dtype=torch.float64)
+    values = torch.tensor(column_values, dtype=torch.float64)
+    tile[0, : min(16, len(values)), 0] = values[:16]
+    tile[2, : max(0, len(values) - 16), 0] = values[16:]
+    return tile.flatten().to(format_dict[fmt])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_sfpu_reduce_column_truncates_into_a_float16_b_dest(model):
+    """1 + 1.5 * 2**-8 is closer to 1 + 2**-7, but the store truncates."""
+    op = SfpuReduce(ReduceDimension.Column, ReducePool.Sum)
+    tile = _column_tile([1.0, 1.5 * 2.0**-8], DataFormat.Float16_b)
+    out = _reduce(op, tile, DataFormat.Float16_b, model)
+    assert out[0].item() == 1.0
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_sfpu_reduce_column_sum_folds_in_the_kernel_order(model):
+    """1.0 then 31 times 2**-24. Added from row 0 down, each 2**-24 is a tie
+    that rounds back to 1.0. The kernel folds rows 0, 4, 8 and 12 first, and
+    1 + 3 * 2**-24 rounds up to 1 + 4 * 2**-24, after which every add is
+    exact: 1 + 32 * 2**-24."""
+    op = SfpuReduce(ReduceDimension.Column, ReducePool.Sum)
+    column = [1.0] + [2.0**-24] * 31
+    out = _reduce(
+        op, _column_tile(column, DataFormat.Float32), DataFormat.Float32, model
+    )
+    assert out[0].item() == 1.0 + 2.0**-19
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize("row, expected", [(0, None), (5, 31.0), (31, 30.0)])
+def test_sfpu_reduce_max_keeps_a_nan_only_from_the_first_row(model, row, expected):
+    """SFPSWAP never moves a NaN, so the fold keeps one already in its
+    destination, and one that arrives drops out with everything folded into
+    its register. Row 31 is the last of rows 19, 23, 27 and 31, so its NaN
+    takes the 31 with it."""
+    op = SfpuReduce(ReduceDimension.Column, ReducePool.Max)
+    column = [float(r) for r in range(32)]
+    column[row] = float("nan")
+    out = _reduce(
+        op, _column_tile(column, DataFormat.Float32), DataFormat.Float32, model
+    )
+    if expected is None:
+        assert math.isnan(out[0].item())
+    else:
+        assert out[0].item() == expected
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "column, expected",
+    [([-33] + [0] * 31, -1), ([33] + [0] * 31, 1), ([-(2**31)] + [0] * 31, -(2**26))],
+    ids=["negative", "positive", "int32_min"],
+)
+def test_sfpu_reduce_int32_column_average_truncates_toward_zero(
+    model, column, expected
+):
+    op = SfpuReduce(ReduceDimension.Column, ReducePool.Average)
+    out = _reduce(op, _column_tile(column, DataFormat.Int32), DataFormat.Int32, model)
+    assert out[0].item() == expected
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_sfpu_reduce_int32_sum_wraps(model):
+    op = SfpuReduce(ReduceDimension.Column, ReducePool.Sum)
+    column = [2**31 - 1, 1] + [0] * 30
+    out = _reduce(op, _column_tile(column, DataFormat.Int32), DataFormat.Int32, model)
+    assert out[0].item() == -(2**31)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_sfpu_reduce_row_average_spans_the_block(model):
+    """Three tiles across: each row's 96 values sum on, times the fp32 of
+    1/96, into column 0 of the row's first tile."""
+    op = SfpuReduce(ReduceDimension.Row, ReducePool.Average, block_ct_dim=3)
+    tiles = torch.ones(3 * TILE)
+    out = _reduce(op, tiles, DataFormat.Float32, model)
+    recip = torch.tensor(1 / 96, dtype=torch.float32).item()
+    expected = torch.tensor(96 * recip, dtype=torch.float32).item()
+    assert out[0].item() == expected
+
+
+def test_sfpu_reduce_row_block_has_to_fit_dest():
+    op = SfpuReduce(ReduceDimension.Row, ReducePool.Sum, block_ct_dim=5)
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="does not fit"
+    ):
+        _reduce(op, torch.ones(5 * TILE), DataFormat.Float32, SfpuModel.Granular)
+
+
+@pytest.mark.parametrize(
+    "fmt", [DataFormat.Float32, DataFormat.Float16_b, DataFormat.Int32]
+)
+@pytest.mark.parametrize("pool", list(ReducePool), ids=lambda p: p.name)
+@pytest.mark.parametrize(
+    "dim, block_ct_dim, tiles",
+    [(ReduceDimension.Column, 1, 6), (ReduceDimension.Row, 2, 4)],
+    ids=["column", "row"],
+)
+def test_sfpu_reduce_models_agree(dim, block_ct_dim, tiles, pool, fmt):
+    """On every datum of every tile, the partial results beside the answer
+    included."""
+    if (
+        fmt == DataFormat.Int32
+        and pool == ReducePool.Average
+        and dim == ReduceDimension.Row
+    ):
+        pytest.skip("the kernel has no Int32 row AVG")
+    generator = torch.Generator().manual_seed(3)
+    if fmt == DataFormat.Int32:
+        values = torch.randint(-1000, 1000, (tiles * TILE,), generator=generator).to(
+            torch.int32
+        )
+    else:
+        values = (torch.rand(tiles * TILE, generator=generator) * 200 - 100).to(
+            format_dict[fmt]
+        )
+        values[7] = float("nan")
+    op = SfpuReduce(dim, pool, block_ct_dim)
+    granular = _reduce(op, values, fmt, SfpuModel.Granular).to(torch.float64)
+    simplified = _reduce(op, values, fmt, SfpuModel.Simplified).to(torch.float64)
+    assert torch.equal(granular.isnan(), simplified.isnan())
+    keep = ~granular.isnan()
+    assert torch.equal(granular[keep], simplified[keep])
 
 
 def _swiglu(gate, up, fmt, model):
