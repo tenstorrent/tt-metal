@@ -12,9 +12,15 @@ from dataclasses import dataclass
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import MaxPoolWithIndicesGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuMaxPoolWithIndices,
+    SfpuSpec,
+    get_golden,
+)
 from helpers.llk_params import (
     ApproximationMode,
+    DataLayout,
     PerfRunType,
     UnpackerEngine,
     format_dict,
@@ -27,6 +33,7 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DEST_SYNC,
@@ -173,10 +180,31 @@ def _to_l1(tile, row_major, data_format):
 
 
 def _row0(result, row_major, data_format):
-    tile = torch.tensor(result, dtype=format_dict[data_format])
+    tile = torch.as_tensor(result, dtype=format_dict[data_format])
     if row_major:
         return tile[:32]
     return untilize_block(tile, data_format, _TILE_DIMS).reshape(32, 32)[0]
+
+
+def _max_pool_golden(build, chunk, values_idx, indices_idx, buffer_A, formats):
+    """Every Dest tile once the kernel has run, as the heavyweight golden models it, one per
+    row. Dest holds the input format, the one width unpack-to-dest allows."""
+    op = SfpuMaxPoolWithIndices(
+        values_idx,
+        indices_idx,
+        DataLayout.ROW_MAJOR if build.row_major else DataLayout.TILE,
+        build.num_rows,
+        build.accumulate,
+        chunk,
+    )
+    golden = get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR).run(
+        buffer_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=formats.input_format.is_32_bit(),
+        dest_format=formats.input_format,
+    )
+    return golden.reshape(_TILE_CNT, MAX_TILE_ELEMENTS)
 
 
 @pytest.mark.quasar
@@ -202,13 +230,9 @@ def test_sfpu_max_pool_with_indices_quasar(format_variant, variant):
 
     values = _prepare_values(build.num_rows, fmt)
     indices = _index_codes().to(torch_format)
-    window_values = values.to(torch.float32)[: build.num_rows]
-    window_indices = indices[: build.num_rows]
-
     if folds:
-        running_values, running_indices = _prepare_running(
-            window_values.max(dim=0).values, fmt
-        )
+        window_max = values.to(torch.float32)[: build.num_rows].max(dim=0).values
+        running_values, running_indices = _prepare_running(window_max, fmt)
     else:
         running_values, running_indices = _stale_running(fmt)
 
@@ -262,47 +286,25 @@ def test_sfpu_max_pool_with_indices_quasar(format_variant, variant):
     )
     format_variant.apply_formats(configuration.formats_config)
 
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     result = configuration.run().result
     assert len(result) == MAX_TILE_ELEMENTS
     res_row = _row0(result, build.row_major, formats.output_format)
 
-    golden_values, _, _ = get_golden_generator(MaxPoolWithIndicesGolden)(
-        values, indices, build.num_rows, formats.output_format
-    )
-    # Candidate (value, index) entries per column: the window rows, plus the previous running
-    # max when a later chunk folds into it.
-    cand_values, cand_indices = window_values, window_indices.to(torch.float32)
-    if folds:
-        prev_values = running_values.to(torch.float32)[:1]
-        golden_values = torch.maximum(
-            golden_values.to(torch.float32), prev_values[0]
-        ).to(format_dict[formats.output_format])
-        cand_values = torch.cat([cand_values, prev_values])
-        cand_indices = torch.cat([cand_indices, running_indices.to(torch.float32)[:1]])
+    golden = _max_pool_golden(build, chunk, values_idx, indices_idx, buffer_A, formats)
+    golden_row = _row0(golden[checked_idx], build.row_major, formats.output_format)
 
-    desc = (
-        f"{build}, chunk={chunk}, format={fmt}->{formats.output_format}, "
-        f"dest_acc={format_variant.dest_acc}, tiles=({values_idx}, {indices_idx}), "
-        f"checked={checked_idx}"
-    )
     # The running-values tile sits at values_idx + 1 only when accumulating; otherwise TILE
     # layout's indices operand may occupy that slot.
     checks_values = checked_idx == values_idx or (
         build.accumulate and checked_idx == values_idx + 1
     )
-    if checks_values:
-        assert torch.equal(
-            res_row, golden_values
-        ), f"max_pool values mismatch ({desc}):\n  got {res_row}\n  exp {golden_values}"
-        return
-
-    # Indices: the returned entry must come from exactly one candidate holding the column max.
-    got = res_row.to(torch.float32)
-    wrong_columns = []
-    for col in range(32):
-        rows = (cand_indices[:, col] == got[col]).nonzero().flatten().tolist()
-        if len(rows) != 1 or cand_values[rows[0], col] != cand_values[:, col].max():
-            wrong_columns.append((col, float(got[col]), rows))
-    assert (
-        not wrong_columns
-    ), f"max_pool indices mismatch ({desc}); (col, got, matching rows): {wrong_columns}"
+    desc = (
+        f"{'values' if checks_values else 'indices'}, {build}, chunk={chunk}, "
+        f"format={fmt}->{formats.output_format}, dest_acc={format_variant.dest_acc}, "
+        f"tiles=({values_idx}, {indices_idx}), checked={checked_idx}"
+    )
+    # The golden follows the kernel's swap network, so a tied column's index is exact too.
+    assert torch.equal(
+        res_row, golden_row
+    ), f"max_pool mismatch ({desc}):\n  got {res_row}\n  exp {golden_row}"

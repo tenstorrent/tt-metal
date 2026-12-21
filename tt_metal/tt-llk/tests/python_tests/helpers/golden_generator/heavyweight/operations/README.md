@@ -38,9 +38,10 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once, as `SfpuReduce` and `SfpuMaxPoolWithIndices` do |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
+| `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -937,6 +938,33 @@ Dest truncates the stored result.
 The kernel stores partial results beside the answer: rows 1 to 3 of the top
 faces for a column, the even columns of the left face for a row. Both models
 keep them, so they agree on every datum. Everything else keeps its input.
+
+`SfpuMaxPoolWithIndices(values_tile, indices_tile, layout, num_rows,
+accumulate, chunk)` runs `calculate_max_pool_with_indices` of
+`ckernel_sfpu_max_pool_indices.h`, also a `DestBlockOp`, on every tile of the
+run at once, which have to fit one Dest section. Per column, the largest value
+of the network's rows goes to row 0 of the values tile and the indices tile's
+entry beside it to row 0 of the indices tile. `layout` is a `DataLayout`:
+`TILE` for tilized faces, `ROW_MAJOR` for the tile's rows one after another.
+`num_rows` up to 9 reduces rows 0 to 8, and more reduces all 32, ROW_MAJOR
+only. With `accumulate` (32 rows only), the tiles one above the operands hold
+a running result, which chunk 0 overwrites and a later chunk folds into.
+
+The indices ride along with SFPSWAP's ENABLE_DEST_INDEX and move as opaque
+bits (UINT16 or INT32 loads and stores), so only the values are compared and
+stored by the float rules. On a tie SFPSWAP keeps what it holds, so which
+index comes out is the network's:
+
+| Network | Fold (the first of a pair keeps a tie) |
+|---|---|
+| TILE, 9 rows | ((((r0 . r1) . (r2 . r3)) . ((r4 . r5) . (r6 . r7))) . r8 |
+| ROW_MAJOR, 9 rows | (B(0) . r8), where B(b) = ((rb . rb+2) . (rb+4 . rb+6)) . ((rb+1 . rb+3) . (rb+5 . rb+7)) |
+| ROW_MAJOR, 32 rows | ((B(24) . B(16)) . (B(8) . B(0))), then (this chunk . running) |
+
+Granular drives the kernel's instructions, which leave scratch in the other
+rows of the tiles it writes. Simplified folds row 0 along the same tree and
+leaves the other rows as they came in, so the two agree on row 0, which is
+all the kernel defines.
 
 ### On SrcS
 
