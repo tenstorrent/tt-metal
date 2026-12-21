@@ -150,13 +150,13 @@ inline void calculate_sfpu_binary(
                     result = std::numeric_limits<float>::infinity();
                     result = sfpi::copysgn(result, in0);
                 }
-                v_endif;
+                v_endif
             }
             // sfpi's vFloat equality subtracts the operands as integers and tests the
             // difference as sign-magnitude, so it matches x == -x as well as x == x. Take the
             // magnitude from the shortcut and the sign from the quotient, correct for both.
             v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
-            v_endif;
+            v_endif
 
             if constexpr (round_div_to_bf16) {
                 // RNE to match FPU bf16 rounding (Quasar SFPSTORE truncates by default).
@@ -214,23 +214,23 @@ inline void calculate_binary_comp_fp32(
         sfpi::vFloat result = 0.0f;
         if constexpr (OP == SfpuType::eq || OP == SfpuType::ne) {
             v_if(a == b) { result = 1.0f; }
-            v_endif;
+            v_endif
         } else if constexpr (OP == SfpuType::lt || OP == SfpuType::gt) {
             v_if(a < b) { result = 1.0f; }
-            v_endif;
+            v_endif
         } else {
             v_if(a <= b) { result = 1.0f; }
-            v_endif;
+            v_endif
         }
         // -0 and +0 are equal: not ordered strictly, equal for eq / le / ge.
         constexpr float both_zero_result = (OP == SfpuType::lt || OP == SfpuType::gt) ? 0.0f : 1.0f;
         v_if(mag_a == 0 && mag_b == 0) { result = both_zero_result; }
-        v_endif;
+        v_endif
         // A NaN operand is neither ordered nor equal; ne inverts after the guard.
         v_if(mag_a > kInfBits) { result = 0.0f; }
-        v_endif;
+        v_endif
         v_if(mag_b > kInfBits) { result = 0.0f; }
-        v_endif;
+        v_endif
         if constexpr (OP == SfpuType::ne) {
             result = 1.0f - result;
         }
