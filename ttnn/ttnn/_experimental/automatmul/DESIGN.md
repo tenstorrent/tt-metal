@@ -17440,6 +17440,79 @@ convert and native_create). Hook-off builds are identical to the head (830 + col
   accuracy identical; krn audit 830 fabric off / on identical (0 exposed); the kspl, natw, ccl (off / on / vi2), f2d and
   torus audits identical with prices masked; planning max 68 ms; LINT_RM ok; -Werror sandbox build OK, 0 warnings.
 
+### 2.109 QB2's fused all-gather toward the fabric floor: the row-form reader, the gather K block priced, mixed sender NoCs (GCL13 + GCL14, 2026-12-21)
+
+Branch `tcheda/automatmul-gcl13`. Release-blocking cell (coordinator): QB2 flux_o bf16 S 8192 (M 8192, K 3072 gathered,
+N 768 per die), 641 us against tt_dit's 616 (1.041; QB2 295297, tree 86c2f56f925). Tools: `scratchpad/gcl13/`,
+`scratchpad/gcl14/` (krn: PRICEX / PLACE lines; dis: walk.py, the per-packet path counter; scripts: gcl14_inner.sh
+phases Z zones / T plan time / P probe arms / B ABBA / I io / M ring fabric, p_zone13.py + zone13_an.py, an13.py and
+tele14.py with the telemetry sampler's power and AICLK per bench row). [D] source, [K] counted, [M] measured, [H] hardware
+constant measured in isolation (§2.48).
+
+**What the gather moves [D].** On the 4-die ring each worker (one per direction and link, L = 2) sends its own slice's
+link packets (1 slice / L) and forwards half of its upstream neighbour's (0.5 slice / L): 1.5 slices / L per link and
+direction, 2304 packets of 4 KiB (9.44 MB) at S 8192, K 3072, bf16.
+- Line rate (52 GB/s, X1): 9.44 MB / 52 GB/s = 181 us.
+- The fabric's link law (FAB_LINK, §2.83: 12.8 + 0.0537 x B AICLK cycles per packet) [H]: 232.7 cycles at 4096 B, 2304 x
+  232.7 / 1.317 GHz = 407 us. The link-bound workers of J1 / J1b ran at 246.4 cycles per packet (= the law at the
+  fabric's 4352 B packet slot, not the 4096 B payload: §4 GCL14-2), i.e. a floor of 2304 x 246.4 / 1.35 GHz = 420 us.
+
+**What bound the head [K, M].** The workers' loops and their routes, not the fabric. J1 (TTOP t20261221T072115_GCL14,
+p04t03) and J1b (t20261221T074726_GCL14, p02t03) zone stamps, flux_o bf16 S 8192, cycles per packet per worker: the
+uniform NoC1-sender placement (the head's pick) runs 2 workers per die at the link (246.4) and 2 at 281-384 (X8-1's M1:
+4 sender streams on the Ethernet-row links with the router's NoC1 door writes); all-NoC0 senders 285-433 (their NoC1
+readers and shared NoC0 routes). Slack probes (+200 cycles per packet): reader 700 -> 881 us, sender 700 -> 903: both loops
+partly bind.
+
+**The row-form reader (XAG_ROW2) [K, M].** A 2-tile packet's tiles are columns c, c + 1 (c even) of one K-block row: one
+bank and offset per packet, the plain scatter header built once per ring slot. Counted per packet (flux_o S 8192 CT
+args, `scratchpad/gcl13/dis/walk.py`): cursor form 154 / 161 (own / forwarded) on NoC0, 189 / 197 on NoC1; row form 124 /
+125, 159 / 161. Priced as the stamped loop times the counted ratio (XAG_RD_INS2R 130 of 163). Scope: the fused
+store-and-forward gather on QB2's ring. Hook CCL_ROW2=0. [M] J1 p04t03: 705.4 us (row form only) vs 736.8 (head).
+
+**The gather K block priced for a natural weight (kbw_free) [D].** A weight read in place does not depend on the gather's
+K block width (AMM_KMAP), so on QB2's ring price_ag searches every in0 K block ibw | Ktl (<= 16) and prices each even kbw
+the plan's ibw divides (the weight's own-ibw plans first: never above the head's price). Hook CCL_KBWF=0. [M] J1: alone
+737.6 vs 736.8 (no gain on its own); it moves the plan with the row form.
+
+**The store-and-forward link law [H].** fused_of charges a store-and-forward packet at least its link's time (FAB_LINK,
+one stream per link and direction): binds only where the loops are faster; prices unchanged elsewhere.
+
+**Mixed sender NoCs (GCL14) [M].** One direction's workers send on NoC0 (their reader on NoC1 with the 1 KiB split), the
+other direction's on NoC1 (reader on NoC0): each NoC carries two sender streams, never the four of M1's trigger.
+- J1 zone xn0 (rows, direction 0 on NoC0, far split 72 / 256): both directions ran 262 cycles per packet; the uneven split
+  overshot. J1b, flux_o bf16 S 8192 sustained (us, p02t03, 2 rounds): even split, direction 0 on NoC0 at the distinct-rows
+  placement (xe0) 592.1 / 600.5, at the one-column placement (xa0) 606.1 / 605.0; direction 1 on NoC0 (xe1 / xa1)
+  643.8 / 643.7, 639.6 / 644.6; 72 / 256 split (xn0) 606.4 / 617.9; the tree's default 642.1 / 653.2; head 630.1 / 647.3;
+  tt_dit 636.9 / 646.9; tt_fused 686.8 / 697.9. flux_o8 S 8192: xe0 577.3 / 592.4, xa0 574.8 / 582.2, tt_dit 630.9 / 636.2.
+  S 4096: xe0 293.0 / 297.9, tt_dit 332.2 / 338.3. Zones xe0: 262 (NoC0 senders, NoC1 reader) and 268-271 (NoC1 senders)
+  cycles per packet, span 521-537 us against the default's 581-646.
+- Priced (choose_workers rows noc 2 + xd, direction xd's senders on NoC0): each direction's packet time from its own
+  streams (max-min), a shared route of its two streams at XAG_MIX_S1_CYC 269.8 (NoC1 senders) / XAG_MIX_S0_CYC 277.7
+  (NoC0 senders, the one-column placement's measured 275.6-279.8), the NoC1 row-form reader at XAG_MIX_RD1_CYC 262.6
+  (the counted form says 306: the stamp's cycles per instruction over-charge the split's commands; uniform placements
+  keep the counted form); the even split (fsplit 0: no XAG_FSPLIT, the kernels' tested counts); per direction the link
+  law; gate_arrivals_x / xsplit_seq give each event and the gather end on each direction's own sequence. t_pair = the
+  busier direction. On a tie between the orientations xd 0 is kept: the model does not separate them, J1b measured xd 0
+  7 % faster (§4 GCL14-1). Offered only on QB2's ring, store-and-forward, 2 tiles per packet, full interleave
+  (LoopCosts::xnoc). Hook CCL_XMIX=0 (A / B); CCL_XNOC / CCL_FSPLIT stay debug hooks (the far split is not priced:
+  measured slower than even, and it changes the gather's counts, which needs its own race).
+- Effect offline: every QB2 4-ring fused AG moves to the mixed placement (134 of the ccl cases; prices 0-10 % lower, no
+  path flips); Galaxy, 2D fabric and RS programs unchanged.
+
+**The 4-die ring's multicast gather: only with bubble flow control [D, M].** The general multicast gather (XAG_MC, n = 4)
+offloads the forwarding to the routers, but a range-2 packet around the folded-wrap ring can deadlock without bubble flow
+control (tt-metal: bubble_flow_control_enabled_ = is_ring_or_torus): only under FABRIC_1D_RING (RingGeo::bfc) and only
+under CCL_MC=1. J1b under FABRIC_1D_RING: flux_o S 8192 632.7 / 640.5 (mc) vs 656.0 / 656.0 (store-and-forward) vs tt_dit
+647.1 / 647.4; S 4096 306.7 / 309.1 vs 321.2 / 322.1 vs 337.6 / 338.9. Not offered by default (QB2's flux pipeline runs
+FABRIC_1D); per-chip power peaks 166-183 W in the mc arms against 134-140 W for tt.
+
+**Power [M].** J1 / J1b telemetry (hwmon power1_input, 125 W TDP per chip): flux_o arms average 427-472 W per box
+(102-125 W per chip), tt_dit 455-499 W; our arms' per-chip peaks 140-183 W against tt's 128-140 W (short windows above
+the TDP: the limiter is slower than the gather's bursts).
+
+**Offline / device gates.** Offline (48e2014a54a vs head 1128c01761e): 0 / 332 and 0 / 498 picks move, determinism OK; 551 accuracy identical; krn audit 857 programs fabric off / on, diff 0; kspl, kspl2, natw clean; ccl / cov GRD, fence, rvl, VCMAP 0 (11 known RS refusals); f2d and torus diff 0; 290 PRICES / PLAN2D lines differ, all QB2 4-ring fused AG (noc 2; q4_mlp_gu bf16 S 4096 also 4 -> 3 chunks); AMM_PLAN_THREADS=1 identical; planning max 58 ms on the QB2 host (J1), 91 ms sequential on a loaded laptop; LINT_RM ok; -Werror sandbox build OK, 0 warnings.. Device, J2 (TTOP t20261221T092513_GCL14, qb2-120-p03t08, tree 48e2014a54a; first ABBA half only): flux_o bf16 S 1024 / 2048 / 4096 / 8192 new 75.4 / 148.7 / 287.3 / 586.1 us, head 97.0 / 184.8 / 368.2 / 732.6, tt_dit 98.4 / 177.9 / 341.3 / 655.1 (new / tt_dit 0.77 / 0.84 / 0.84 / 0.895); flux_o8 0.77 / 0.83 / 0.84 / 0.894; wan_o 0.74 / 0.85 / 0.84 / 0.88; wan_o8 0.72 / 0.82 / 0.85 / 0.87. Zones of the default at S 8192: span 513-522 us, last arrival 452-459. Planning max on the QB2 host 89 ms (head 65). The host went NotReady at ~10:00:41 UTC during tt's own arms (tt_split / tt_split_mm, wan_o8 S 1024, the B half): J2's second half, the q4 AG ABBA and io / ccl / epi did not run. Power in J2 (125 W TDP per chip): per-chip peaks tt_split_mm 316-328 W, tt_fused 201-279, tt_split 226-227, tt_dit 157-167, ours 197 (new) / 217 (head); box max 915 W on a 5 ms grid; 59 burst onsets after 0.2-1.2 s idle gaps with 1.1-1.8 x the following row's mean.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -19807,6 +19880,23 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 - **GCL12-2: the forwarding bubble is a constant (FWD_BUBBLE_US 0.9) fitted at S 1024; at S 512 the per-K-block price
   is low** (l70_ff2 bf16 68.0 priced vs 82.0 measured; it still wins there). The 48-packet rule for 1D rings and QB2 is
   unchanged (measured there in §2.17; per-K-block forwarding on 1D rings at small S is not re-measured; QB2 paused).
+- **GCL13-1: the row-form reader on the general gather (XAG_GEN, rings / lines of 8).** The Galaxy q_mlp_gu4 ring of 8
+  measured the head's default (split) at 0.94 of tt on a09u08 (299817, 75 W cap); the fused store-and-forward and the
+  multicast gather are not faster there. The only lever left on that gather is its reader's per-packet path (the row
+  form is scoped to QB2's ring); it needs Galaxy races and ABBA. Not release-blocking.
+- **GCL14-1: the mixed sender NoCs' orientation is not priced.** On QB2's ring direction 0's senders on NoC0 measured
+  592-606 us and direction 1's 640-645 (J1b, flux_o S 8192, both placements) while the zone stamps of one call show both
+  at 521-548 us; choose_workers prices both alike and keeps xd 0 on the tie. Suspected: an interaction across
+  back-to-back calls (the sustained loop) between the backward chain's NoC1 senders and the next call's start; probe: a
+  stamped sustained replay (2 calls) of xe0 vs xe1.
+- **GCL14-2: the link law at 4 KiB payloads.** Link-bound gather workers measure 246.4 cycles per packet (J1 / J1b), the
+  law at the fabric's 4352 B slot, against 232.7 at the 4096 B payload fused_of charges: the fabric floor is ~420 us, not
+  407, at flux_o S 8192. Check whether the router moves the whole slot (FAB_PAYLOAD_B) per packet; then charge the slot.
+- **GCL14-3: the far split (CCL_FSPLIT) is not priced and not raced.** Measured slower than the even split where the
+  directions are balanced (J1b); a direction-asymmetric placement could want it. Needs the 4-die race (held, 2026-12-21).
+- **GCL14-4: the mixed form's race.** The even split runs the kernels' tested counts with each direction's NoC pair
+  swapped (XNOC); the 100 k race of the mixed placement on QB2 is held with every 4-die collective race (QB2 power-offs
+  under 4-die fused-collective load, 2026-12-21) and is due when the hold lifts.
 - **GCL12-3: a caller's gather buffer keeps the 4-chunk scatter.** Its tile pages admit no <= 2-chunk 4-tile packet in
   the gather's K-block order, and 2-tile packets measured slower (0.82-0.93 of them, 298182); only a reshard (barred:
   native I/O) or a K-block order of 32-column spans would pack it.
