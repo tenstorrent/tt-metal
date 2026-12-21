@@ -3,12 +3,15 @@
 # SPDX-License-Identifier: Apache-2.0
 """Exercise the production Galaxy lookup with small, fully populated tables."""
 
+import shutil
+
 import pytest
 import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.test_flash41_input import CAPACITY, _request
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import DeviceTable, EngramLookup
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ngram import EngramHasher, bucket_primes, hash_multipliers
@@ -80,7 +83,7 @@ def _shards(tensor):
     [dict(l1_small_size=24576, trace_region_size=32 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-def test_engram_galaxy(mesh_device):
+def test_engram_galaxy(mesh_device, monkeypatch, tmp_path):
     """Compare both layers on all chips with whole-sequence hashes, including slot reuse."""
     mesh = mesh_device
     hasher = _hasher()
@@ -105,7 +108,6 @@ def test_engram_galaxy(mesh_device):
             run()
         else:
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        assert not torch.stack(_shards(lookup.status)).long().any()
         slot, start = chunk.slot_id, chunk.actual_start
         streams[slot] = torch.cat((streams[slot][:start], values)) if start else values
         for layer in LAYERS:
@@ -114,14 +116,42 @@ def test_engram_galaxy(mesh_device):
             torch.testing.assert_close(actual[: len(values)], reference[layer][indices[start:]], rtol=0, atol=0)
             assert not torch.count_nonzero(actual[len(values) :])
 
+    def capture():
+        trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+        try:
+            run()
+        finally:
+            ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        return trace
+
     check(first, 0)
     check(first, 1)
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+
+    # Stall owner zero before sending any data in each wave, beyond the former
+    # 2**22 poll budget. Use the same inbox, counters and outputs throughout.
+    kernels = tmp_path / "delayed"
+    shutil.copytree(engram._KERNELS, kernels)
+    sender = kernels / "send.cpp"
+    source = sender.read_text()
+    loop = "for (uint32_t wave = 0; wave < 2u; ++wave) {"
+    assert source.count(loop) == 1
+    sender.write_text(source.replace(loop, loop + " if (my_q == 0) { riscv_wait(500000000u); }"))
+    normal = lookup.program
+    with monkeypatch.context() as patch:
+        patch.setattr(engram, "_KERNELS", kernels)
+        lookup.program = lookup._plan.build(lookup, lookup.io)
+    check(first, 41)
+    delayed = capture()
     try:
-        run()
+        check(first, 42, delayed)
     finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+        ttnn.release_trace(mesh, delayed)
+
+    lookup.program = normal
+    check(first, 43)
+    trace = capture()
     try:
+        check(first, 44, trace)
         for seed, bounds in enumerate(((1, 0, 67), (0, 32, 5152), (1, 64, 225), (0, 5120, 5121), (1, 0, 1))):
             check(PrefillChunk(*bounds), seed + 2, trace)
         for _ in range(10):

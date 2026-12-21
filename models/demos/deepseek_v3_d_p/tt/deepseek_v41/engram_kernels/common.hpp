@@ -14,13 +14,8 @@ constexpr uint32_t PREFIX_COUNT = TOKEN_COUNT + 1;
 static_assert(PREFIX_COUNT < REQUEST_WORDS);
 static_assert(6 * REQUEST_BYTES <= PLAN_OFFSET);
 
-inline bool wait_min(uint32_t addr, uint32_t v) {
-    volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
-    for (uint32_t i = 0; i < POLL_LIMIT; ++i) {
-        invalidate_l1_cache();
-        if (*p >= v) {
-            return true;
-        }
-    }
-    return false;
+// A late peer must stall the program (and downstream trace acknowledgements).
+// Only the device watchdog can abort it. Never synthesize missing contributions.
+inline void wait_min(uint32_t addr, uint32_t value) {
+    noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), value);
 }
