@@ -370,7 +370,7 @@ def _record_prefill(monkeypatch, sampler):
 def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
     tok = sampler.tokenizer
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
-    first, _ = sampler.generate_and_get_log_probs(prompts, [1, 1])  # prefill only: the cached K/V come from prefill
+    first, _ = sampler.generate_and_get_log_probs(prompts, [16, 24])
     response = tok.encode(Qwen3ToolCallParser(tok).tool_response_text(["391"]), add_special_tokens=False)
     appended = [response, response]
     start_pos = [len(p) + len(c) - 1 for p, c in zip(prompts, first)]
@@ -389,14 +389,16 @@ def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
     without_cache, _ = sampler.generate_and_get_log_probs(appended, [32, 32], append_to_previous=True)
     assert without_cache != infill
 
-    # Greedy tokens can differ at near-ties, so compare up to the first difference.
+    # Greedy tokens can differ at near-ties (cached K/V come from decode), so compare up to the first difference.
     full, full_lp = sampler.generate_and_get_log_probs(
         [p + c + a for p, c, a in zip(prompts, first, appended)], [32, 32]
     )
     for a, b, a_lp, b_lp in zip(infill, full, infill_lp, full_lp):
         assert a[0] == b[0]
         n = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-        assert np.mean(np.abs(np.subtract(a_lp[:n], b_lp[:n]))) < 0.05
+        gap = np.mean(np.abs(np.subtract(a_lp[:n], b_lp[:n])))
+        # p150b: 0.015 and 0.048; p100: 0.054 on one row (the log does not name it). Bound: about 1.5 x 0.054.
+        assert n >= 8 and gap < 0.08, f"{n} tokens compared, mean log-prob gap {gap}"
 
 
 @pytest.mark.requires_device
