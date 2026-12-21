@@ -4729,8 +4729,7 @@ tasks:
       --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_kv_layout.py
     metrics: {}
 - id: SR.1
-  title: 'OWNER 2026-12-21: the owned send and the gather engine read the 4-bit records straight from the ND-sharded served cache; the 4-core whole-history copy (_copy_records)
-    goes'
+  title: 'OWNER 2026-12-21: find and fix why the 4-bit served KV is slower than 16-bit at 4x2k / 1M (attention section +3.05 ms device), measured per op first'
   step: fix
   role: fix
   device: true
@@ -4749,27 +4748,24 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.1_report.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
   brief:
-    details: 'OWNER 2026-12-21: the 4-bit served KV is SLOWER than the 16-bit path at 4x2k / 1M (attention section 28.16 -> 31.21 ms device; KC.1 A/B off side 2026-12-21
-      vs IX.7 2026-12-16) because RG.1''s _copy_records (history_gather.py ~:431) copies every segment''s WHOLE history every chunk from the served slab into an interleaved
-      record buffer with page_copy_many: NCORES = 4 cores a chip (tt/page_copy.py:36), one 320 B page a row. The 16-bit pack it replaced (ds41.ckv_bfp4_rows_targets)
-      ran on the whole data-movement grid. The copy exists only because the owned send (history_gather owned_prepare / owned_tails_prepare / owned_range / owned_tails_send)
-      and the gather engine (tt/single_gather.py) address an INTERLEAVED [1, 1, R, 320] buffer, while the served slab is ND-sharded [slots x layers, 1, rows, 320]
-      uint8 ROW_MAJOR in DRAM, shard [1, 1, 32 / r, 320] (one 32-token record), ROUND_ROBIN_1D over every DRAM bank (tt/served.py alloc_served; serving contract).
-      OWNER: no copy. Make the owned send and the gather engine read the 4-bit records DIRECTLY from the served slab (their readers address the ND-sharded tensor:
-      row -> shard -> bank / offset, e.g. TensorAccessor over the slab; the (slot, layer) batch row and the history range are runtime args, never part of a program
-      key), and remove _copy_records and the local record buffers for record caches. The bytes every gather delivers must be identical to today''s. The gather must
-      be at least as fast as the 16-bit path it replaced, measured, using whatever cores make it fastest (at most 110 cores of a chip on matmul at once, nothing else
-      capped). COMPRESS_KV_SERVED=bf16 (switch value) stays byte-identical. Every op change is native C++ (forks ttnn/ttnn/bringup/ds41, latest main + thin delta;
-      NATIVE_PORT_RULES.md); no Python-built programs.
-
-      PROBE FIRST (core.probe write): one load, 4x2k at 1024000 and single 8192 at 1024000, attention section device ms and chunk wall/device, before (today''s HEAD)
-      and after; the target is the 16-bit numbers (IX.7: 4x2k@1M attention 28.16, device 93.26, wall 106.8) or better. Record it in results/SR.1_report.md with every
-      section.
-
-      TESTS: extend tests/test_compress_kv_served.py''s owned / engine cases (mesh): the gathered buffers equal today''s byte for byte, and 0 record copies (STATS)
-      under bfp4_rows. List every other NCORES=4 page_copy on the serving path at long history in the report (do not change them here).
-
-      RULES: do not touch the MoE; never tt-smi -r; rule 25; no fork suites on the 8x4; stop the resident runner when done.'
+    details: "OWNER 2026-12-21. MEASURED: with COMPRESS_KV_SERVED=bfp4_rows (the default since PW.1) a 4x2k chunk at 1M history is slower than the 16-bit path: device\
+      \ 95.23 vs 93.26 ms, wall 108.1 vs 106.8 ms; the attention section 31.21 vs 28.16 ms (+3.05); other sections got faster (attn_residual -0.86, attn_region -0.64,\
+      \ compressor -0.42, history_gather -0.23). 4-bit side: KC.1's A/B off side 2026-12-21 (runs/galaxy_8x4-full/run1/ab/KC.1/old/test_packed_walls__LADDER_CASES-4x2k);\
+      \ 16-bit side: IX.7 2026-12-16 (results/IX.7.json, ladder_lanes4x2k_steady_device_ms_*_p1024000). At 131072 there is no regression. The one code change on that\
+      \ path: RG.1 replaced the per-chunk pack (ds41.ckv_bfp4_rows_targets, bf16 served rows -> records in the interleaved record buffer) with _copy_records (history_gather.py\
+      \ ~:431; page_copy_many of the served records into that buffer), because the owned send and the gather engine read an interleaved [1, 1, R, 320] buffer while\
+      \ the served slab is ND-sharded [slots x layers, 1, rows, 320], shard [1, 1, 32 / r, 320], ROUND_ROBIN_1D (tt/served.py). The CAUSE IS NOT KNOWN: do not assume\
+      \ it is the copy or its core count (the gather engine uses 4 cores for its collectives on purpose, overlapped with matmuls).\nSTEP 1 (measure, minutes): one\
+      \ per-op device profile (the program real-time profiler, BRINGUP_PROFILE_OPS; never the syncing per-op device profiler) of one 4x2k chunk at 1024000, COMPRESS_KV_SERVED=bf16\
+      \ vs bfp4_rows, same code, same load where the switch allows it: the attention section's ops side by side (calls, ms per call, ms per chunk), and what overlaps\
+      \ with what. Write the table into results/SR.1_report.md and say exactly which ops account for the +3 ms.\nSTEP 2 (fix what step 1 shows): if it is the copy,\
+      \ the owner's direction is no copy: the owned send and the gather engine read the records directly from the served slab (their readers address the ND-sharded\
+      \ tensor; slot / layer / history range runtime args, never in a program key), keeping the gather's overlap design. If it is something else, fix that and say\
+      \ what it was. Bytes delivered to attention identical to today's; COMPRESS_KV_SERVED=bf16 byte-identical. Native C++ for op changes (NATIVE_PORT_RULES.md; forks\
+      \ are latest main + thin delta). Target: 4x2k and single 8192 at 1M at least as fast as the 16-bit numbers above (device and wall), and no slower at 131072.\n\
+      TESTS: extend tests/test_compress_kv_served.py's owned / engine cases (mesh) for whatever the fix changes: gathered buffers byte-identical to today's. \nRULES:\
+      \ do not touch the MoE; never tt-smi -r; rule 25; no fork suites on the 8x4; at most 110 cores of a chip on matmul at the same time, nothing else capped; stop\
+      \ the resident runner when done."
     prior_work: RG.1 (_copy_records), PW.1 (records through every write), KC.1 A/B off side (results under runs/run1/ab/KC.1/old), IX.7 (16-bit walls)
   isolation_reach:
   - models.demos.deepseek_v41_flash_d_p.tt.history_gather:owned_prepare

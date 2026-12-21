@@ -321,6 +321,12 @@ event. Rules:
 | someone edits the tree while an agent step runs | the step's tree diff fails it; finish or revert the edit, then rerun the task |
 | a task became DEFERRED (the agent requested an op from op-gen) | review the evidence like a gate commit; accept it and tell the owner in one line, or reject it as cheating (below); section 5 |
 
+A brief states measured facts and the code involved; a cause the overseer has not measured is labelled unknown, and
+no constraint (a core count, an op to remove, a shape) is written from an unmeasured cause (owner, 2026-12-21, DeepSeek-V4.1
+SR.1: "Do not hardcode stuff without investigating"; a brief named a 4-core copy as the cause of a +3 ms regression and
+banned 4-core ops, while the gather engine runs its collectives on 4 cores on purpose, overlapped with matmuls). Such a task
+measures first (a per-op profile of the slow case, both sides) and fixes what the measurement shows.
+
 ### Steer the agents; do not do their work
 
 You oversee; the agents do the work. Every correction of the model's code, its knowledge files or the way a step is
