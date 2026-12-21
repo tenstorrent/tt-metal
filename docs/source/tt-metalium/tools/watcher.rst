@@ -265,7 +265,7 @@ per RISC in the log. If a stack overflow is detected, the core will hang and an 
 Debug Delays
 ------------
 Watcher can insert NOC transaction delays for debugging purposes. These delays can be specified by
-transaction type and location. Environment variable ``TT_METAL_WATCHER_DELAY`` specifies the number
+transaction type and location. Environment variable ``TT_METAL_WATCHER_DEBUG_DELAY`` specifies the number
 of clock cycles to wait for. Similarly to DPRINT, the delay can be set for all cores, or a
 or a subset by setting environment variable ``TT_METAL_*_DEBUG_DELAY_CORES``: x,y OR (x1,y1),(x2,y2),(x3,y3) OR (x1,y1)-(x2,y2) OR all.
 The * can be one of: READ, WRITE or ATOMIC indicating whether the delays will be inserted before read, write or atomic NOC
