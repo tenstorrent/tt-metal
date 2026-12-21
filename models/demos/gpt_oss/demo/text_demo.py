@@ -21,22 +21,30 @@ import os
 
 import pytest
 import torch
-from loguru import logger
-
 import ttnn
+from loguru import logger
 from models.common.sampling import SamplingParams
 from models.common.utility_functions import is_blackhole
-from models.demos.gpt_oss.tests.test_factory import TestFactory, parametrize_mesh_with_fabric
+from models.demos.gpt_oss.tests.test_factory import (
+    TestFactory,
+    parametrize_mesh_with_fabric,
+)
 
 # Import GPT-OSS components using our refactored patterns
 from models.demos.gpt_oss.tt.common import create_tt_model
-from models.demos.gpt_oss.utils.general_utils import throughput_experts_supported_on_arch
+from models.demos.gpt_oss.utils.general_utils import (
+    throughput_experts_supported_on_arch,
+)
 from models.demos.utils.device_sku import get_current_device_sku_name
 from models.demos.utils.llm_demo_utils import create_benchmark_data, verify_perf
 from models.demos.utils.model_targets import resolve_perf_targets
 from models.perf.benchmarking_utils import BenchmarkProfiler
 from models.ttt_compat.demo.simple_text_demo import create_tt_page_table, load_inputs
-from models.ttt_compat.tt.common import PagedAttentionConfig, get_padded_prefill_len, preprocess_inputs_prefill
+from models.ttt_compat.tt.common import (
+    PagedAttentionConfig,
+    get_padded_prefill_len,
+    preprocess_inputs_prefill,
+)
 
 # Import specific utilities from tt_transformers
 from models.ttt_compat.tt.generator import Generator, create_submeshes
@@ -132,6 +140,7 @@ def prepare_gpt_oss_generator_args(
             mesh_config=mesh_config,  # Pass mesh config for proper sharding
             users_row_sharded=users_row_sharded,
             use_throughput_experts=use_throughput,
+            num_layers=int(os.environ["LLK_UTIL_LAYERS"]) if os.environ.get("LLK_UTIL_LAYERS") else None,
         )
         model_args.append(model_args_i)
         model.append(model_i)

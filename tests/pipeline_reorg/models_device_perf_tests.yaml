@@ -47,7 +47,7 @@
 - name: LLK util WH T3K r5
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=100000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface
-    HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=$PWD/generated/ttcache/gpt-oss-120b TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh wh-loudbox-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128"
+    LLK_UTIL_LAYERS=4 HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=$PWD/generated/ttcache/gpt-oss-120b TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh wh-loudbox-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128"
     ls -R generated/test_reports/llk_util | head -100
   model: llk-util
   skus:
@@ -60,7 +60,7 @@
 - name: LLK util BH QB2 gpt-oss-120b r5
   cmd: |
     export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=100000 ARM_TIMEOUT=2400 HF_HOME=/mnt/MLPerf/huggingface
-    HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/openai--gpt-oss-120b/ TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh bh-qb2-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128"
+    LLK_UTIL_LAYERS=4 HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=$PWD/generated/ttcache/gpt-oss-120b TT_MM_THROTTLE_PERF=2 CI=true ./llk_util_run.sh bh-qb2-gpt-oss-120b -- "python -m tracy -r -p -v -o \$PROF -m pytest --timeout 2300 models/demos/gpt_oss/demo/text_demo.py -k prefill_128"
     ls -R generated/test_reports/llk_util | head -100
   model: llk-util
   skus:
