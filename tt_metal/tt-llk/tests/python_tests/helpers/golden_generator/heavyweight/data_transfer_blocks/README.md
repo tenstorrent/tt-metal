@@ -476,7 +476,7 @@ the architecture. A dataclass field, which is how the operations layer holds
 these, stores on the instance and is safe either way. `partial` is safe in both
 places and accepts the `__name__` and `__doc__` the factories carry.
 
-### When a unit's behaviour genuinely differs
+### When a unit's behavior genuinely differs
 
 Only then does a unit get a second implementation, and only that unit. Write a
 new class implementing the same surface, and name it after what differs rather
@@ -494,7 +494,7 @@ class NewArch(ArchGolden):
 
 Do **not** reach for this to express a different format table. That is what the
 constructor arguments are for. The tripwire is this: if more than two or three
-units end up with per-architecture variants, the data-versus-behaviour split has
+units end up with per-architecture variants, the data-versus-behavior split has
 stopped paying and inheritance is the better tool again.
 
 ### The format divide
@@ -824,7 +824,7 @@ Two of the three are exactly modellable.
 
 ## `apply_relu(values, relu_type, threshold, threshold_format)`
 
-| `PackerReluType` | Behaviour |
+| `PackerReluType` | Behavior |
 |---|---|
 | `NoRelu` | Pass through. |
 | `ZeroRelu` | `relu(values)`. |

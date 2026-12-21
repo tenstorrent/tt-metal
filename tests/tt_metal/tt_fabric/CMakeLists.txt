@@ -265,7 +265,7 @@ add_executable(test_tt_fabric ${TEST_TT_FABRIC_SOURCES})
 
 # Previously (#48783) this target deliberately took TT::ScaleoutTools headers WITHOUT linking it,
 # because scaleout_tools' protobuf symbols were exported from libtt_metal.so: linking a second copy
-# meant both copies shared one exported descriptor_table_* object, so whichever module initialised
+# meant both copies shared one exported descriptor_table_* object, so whichever module initialized
 # first consumed its call_once flag and registered the file into only its own descriptor pool,
 # tripping a libprotobuf fatal ("CHECK failed: file != nullptr") on the Torus paths. Now that those
 # symbols are hidden (see tools/scaleout/CMakeLists.txt) nothing is shared, each module resolves to

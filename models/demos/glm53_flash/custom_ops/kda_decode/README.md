@@ -26,7 +26,7 @@ imported an older `op.py` compiles whatever is on disk, so an ABI change in the 
   layout (16 slots on 12x10: 6 parts / 96 cores vs 5 / 80). Part 0 is the top-left core; parts `1..h-1` go down its
   column, `h..2h-1` down the next column. The part-0 reader multicasts to two single-column rectangles (its own column
   below itself, `n_a = parts - 1 - n_b` cores, and the second column, `n_b = h` cores: runtime args 15..19 =
-  `rb_x0, rb_y0, rb_x1, rb_y1, n_b`; the column layout passes zeros and is bit-for-bit today's behaviour). The writer's
+  `rb_x0, rb_y0, rb_x1, rb_y1, n_b`; the column layout passes zeros and is bit-for-bit today's behavior). The writer's
   gather (unicast to the part-0 core) and the compute kernel are placement-agnostic.
 * `KdaDecode(math_fidelity=HiFi2)`: the FPU fidelity of every matmul / broadcast in the program (default HiFi4).
 * `KdaDecode(gated=True)` (`variant == "gated"`; the speculative commit of `tt/spec_decode.py` under

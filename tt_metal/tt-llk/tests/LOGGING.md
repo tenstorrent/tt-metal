@@ -51,7 +51,7 @@ LOGURU_LEVEL=TRACE pytest tests/
 
 ## Output destinations
 
-| Destination | File | Behaviour |
+| Destination | File | Behavior |
 |-------------|------|-----------|
 | Session log | `test_run.log` | Overwritten each run (`mode="w"`) |
 | Error log | `test_errors.log` | Appended across runs (`mode="a"`, ERROR+ only) |

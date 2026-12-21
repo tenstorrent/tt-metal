@@ -22,7 +22,7 @@ One program on the whole compute grid for the pre-block of a hyper-connection wr
 `n = 4`, `C % 32 == 0`, `C/32` column tiles over the compute grid at up to two per core (128 tiles: the first 8
 cores of a 12x10 grid take two, every core of a 13x10 grid takes one and the last two cores idle, contributing zero
 tiles to the tree; `MhcPreBlock.plan_work`). Rows are independent. Outputs pre-allocated by the caller
-(`allocate_outputs`). Trace-safe (semaphores are reset by their waiters and re-initialised by the dispatcher at every
+(`allocate_outputs`). Trace-safe (semaphores are reset by their waiters and re-initialized by the dispatcher at every
 launch; the op's construction uploads device tensors, so build it in the eager warm-up, never inside a capture).
 
 Mesh (audit 2026-10-22, `_agents/mhc_a1_audit/AUDIT.md`): the program is identical on every chip. Every NoC target

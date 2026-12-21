@@ -27,7 +27,7 @@ script. Do not try to install compilers or dependencies; do not run
 `install_dependencies.sh`.
 
 What the host does have: `docker`, a checkout with submodules already
-initialised, and a shared remote ccache.
+initialized, and a shared remote ccache.
 
 ## Match the check to the change
 
@@ -105,13 +105,13 @@ feedback or CI fixes), so what to do depends on the state of the description:
   asking me to work on this" and/or quotes the issue text. Replace it. Fill in
   **PR Category** (one of the template's options; it must match the category
   in the PR title), **Summary** (what changed and why, plus `Fixes #<issue>`),
-  **Notes for reviewers** (behaviour changes, trade-offs, anything
+  **Notes for reviewers** (behavior changes, trade-offs, anything
   non-obvious), and **Verification** (see above). Do not keep the placeholder
   or the quoted issue.
 - **Description already follows the template** (a later session, e.g. addressing
   review feedback) — do not rewrite it. Change only what your work made out of
   date:
-  - Summary or Notes, if the behaviour or approach changed.
+  - Summary or Notes, if the behavior or approach changed.
   - Verification, if you rebuilt or reran tests: refresh the entry for each
     check you reran (same command, latest result) instead of stacking
     duplicates, and keep every other entry that still applies to the current
@@ -127,10 +127,10 @@ feedback or CI fixes), so what to do depends on the state of the description:
 
 The runner has no Tenstorrent accelerator attached, so anything requiring real
 silicon — device tests, performance measurements, hardware-dependent
-behaviour — cannot be checked in your environment. Compilation and host-side
+behavior — cannot be checked in your environment. Compilation and host-side
 unit tests are in scope; on-device results are not.
 
-If a change's correctness depends on device behaviour, say so.
+If a change's correctness depends on device behavior, say so.
 
 Never state a performance improvement without measurements.
 

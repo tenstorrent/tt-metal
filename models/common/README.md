@@ -274,7 +274,7 @@ def ttnn_matmul_metric_spec(a, b):
 The local test suite in `models/common/tests` shows end‑to‑end usage:
 
 - `test_validation_tools.py`
-  - Core decorator usage, registry behaviour, error handling, custom metrics.
+  - Core decorator usage, registry behavior, error handling, custom metrics.
 - `test_metrics.py`
   - Numerical correctness of device and host metric functions.
 - `host/test_metrics_pytorch_only.py`

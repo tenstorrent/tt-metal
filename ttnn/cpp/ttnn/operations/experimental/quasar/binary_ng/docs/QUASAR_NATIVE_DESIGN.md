@@ -714,7 +714,7 @@ change as *our* nativeness.
 
 #### 3.4.1 Unmandated divergence: the reader/writer lost outer-dim broadcast (= F13, closed)
 
-**Outer-dim broadcast is baseline op behaviour, not a feature.** `matches_metal_v2_slice` gates only on
+**Outer-dim broadcast is baseline op behavior, not a feature.** `matches_metal_v2_slice` gates only on
 `subtile_broadcast_type`, so the **shared `kernels_dfb/` path
 already handles it** — the "no_bcast" kernels walk the OUTPUT dims while indexing each operand through
 its own strides, which the Metal 2.0 factory zeroes for any unit input dim
@@ -1096,7 +1096,7 @@ the divisibility constraint by switching pattern, because the pattern *is* the w
 costs 8 + 6 of the 45 budget-legal configs.
 
 Style note: the factory binds consumers with `ConsumerOf`, whose doc comment says to prefer
-`StridedConsumerOf` for multi-threaded kernels. Identical behaviour (the default is STRIDED); the
+`StridedConsumerOf` for multi-threaded kernels. Identical behavior (the default is STRIDED); the
 explicit spelling states the intent.
 
 ### 4.2 The pairing invariant — guaranteed, with one condition to assert
@@ -1655,7 +1655,7 @@ set as the levers that scored well on craq-sim.
    Sweep `R`/`W` as well, for a different reason: §9.2's two silicon-only ceilings — all `R` producer threads
    sharing one txn-id set so they rendezvous every `per_txn`, and DM0's single ISR core servicing every credit
    of every DFB — cannot be pre-measured, and are exactly what `R=4`/`W=2` stresses. With six DM cores' credits
-   funnelling through one ISR core, the additive behaviour measured at depth 2 could get *worse* with `R`,
+   funnelling through one ISR core, the additive behavior measured at depth 2 could get *worse* with `R`,
    which would be a phase-1-invalidating result discoverable only there.
 2. **Six runs, not four.** Two end-point configs cannot separate a prologue change from a steady-state
    one, and the prologue is exactly what `R=4` inflates (DFB init, the drain's `sync_threads`). A
@@ -1739,7 +1739,7 @@ conflate them.
 sits outside this op. F17 (M3.4) comes after it, by explicit call 2026-10-15. F18 (M3.5) comes last
 (2026-10-19): no Quasar model needs it yet.
 
-**F13 is a regression, not a feature** — it restores behaviour `kernels_dfb/` already has, so it opens
+**F13 is a regression, not a feature** — it restores behavior `kernels_dfb/` already has, so it opens
 the broadcast milestone rather than being ranked against the capabilities beside it. Origin and fix: §3.4.1.
 
 **Removed from F5:** "first shot at FPU/SFPU overlap on TRISC3". TRISC3 idle is *correct* for an

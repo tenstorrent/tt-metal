@@ -16,7 +16,7 @@
 `tt_metal/ttsim-version` pins, is a fast functional simulator (deterministic) with no transfer latency and no
 contention. All development has run on it since 2026-11-10. Its cycles count simulator steps, not time. Results
 before 2026-11-10 ran on *craq-sim*, a fork of ttsim with the same limits, unless they name ttsim. The owner
-retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to real behaviour we can get; it is
+retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to real behavior we can get; it is
 available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
 and the emulator.**
 
@@ -1322,7 +1322,7 @@ Each changed a kernel source only, so an edit reverted it, with no host build.
   DM kernels have no such limit: they walk the counters in order.
 - **Routing at the rule's C = 4**: an L1-interleaved slice is borrowed only when 4 divides its tiles per bank,
   else the op takes the NoC path; an L1 shard that 4 does not divide runs its last tiles in the tail rings.
-  Both behaviours existed at C = 4; only the default moved.
+  Both behaviors existed at C = 4; only the default moved.
 - **Open: L1.** The NoC path's three rule rings take 384 KiB per cluster, against 12 KiB at the old default.
   Nothing shrinks them yet, so a NoC-path op whose L1 buffers leave less room fails with "clash with L1
   buffers".
@@ -2462,7 +2462,7 @@ every counter — first-class cases, not sanity checks. Config coverage, all PAS
 | `1,1,1` | 2 | degenerate control — every `N = 1` |
 
 **Any `T` is constructible** as `[1, 1, 32, T·32]` — legitimate because the reader walks
-`page = start_tile_id + k`, so behaviour depends on `T` alone, not on how it factors.
+`page = start_tile_id + k`, so behavior depends on `T` alone, not on how it factors.
 
 **F1 is now implemented, not just measured.** The divisibility gate is **deleted** — not bypassed —
 so `matches_quasar_native_slice` requires only a non-empty output and a non-empty worker grid; the
@@ -2471,7 +2471,7 @@ cache-interference case are **checked in** to `test_binary_ng_quasar_native.py`,
 routing from `kernels.yaml` so a silent fallback cannot pass. 14 passed with the knob on, and the
 fallback arm is unaffected (1 passed, 14 skipped with it off).
 
-Program-cache behaviour is asserted rather than assumed: the op has no `compute_program_hash` override,
+Program-cache behavior is asserted rather than assumed: the op has no `compute_program_hash` override,
 so the framework hashes tensor specs and different shapes take different entries — the new test walks
 even → ragged → even → empty-thread → even in **one process** and re-checks each.
 

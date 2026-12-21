@@ -97,7 +97,7 @@ Note: the gates for neighbor_pad `padding_mode`, send/recv socket/page-split and
 
 Ring-attention all-gather (shared by ring_joint, sparse_ring and the indexer): split forwarding happens on a Ring with an even ring size > 2, and only a Ring closes the loop (`experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_device_operation.cpp:782,863,1071`).
 
-## shrink() behaviour
+## shrink() behavior
 
 - **Mesh.** The smallest ring size in the same class (see the table above). `shrink` sets `mesh.shape`, `ccl.ring_size`, and `ccl.wraps` (explicit).
   - Policies: `axis` (other axis → 1); `whole` (MMRS); `exact` (llama ops and the LlamaSharded AG keep n); `fixed` (deepseek); `p2p` (coordinates rewritten to (0,0)→(0,1), or (0,2) on a 1x3 for the wrap route).

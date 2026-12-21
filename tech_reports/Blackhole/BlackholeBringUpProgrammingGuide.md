@@ -108,4 +108,4 @@ Bringing up full post commit is a WIP on BH, currently we only run the cpp tests
 
 ## Issue Tracking
 
-Please file issues or any instances of ND behaviour to the Blackhole [board](https://github.com/orgs/tenstorrent/projects/50/views/1)
+Please file issues or any instances of ND behavior to the Blackhole [board](https://github.com/orgs/tenstorrent/projects/50/views/1)

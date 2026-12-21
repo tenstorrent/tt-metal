@@ -352,7 +352,7 @@ ctest --test-dir build --output-on-failure -R '^x280_coordinates'
 `healthy`, and `last_failure`. `read_available_lim()` and
 `write_available_lim()` provide bounded block I/O only inside the current
 available range; writes must be 64-byte aligned whole cache lines so high LIM
-with uninitialised ECC never takes a partial-line merge path.
+with uninitialized ECC never takes a partial-line merge path.
 `boot()` explicitly prepares resident idle,
 establishes the safe reset-release clock while the chip is still quiescent, and
 may release reset when requested. `X280Runtime::set_pll()` owns operating-clock
@@ -508,7 +508,7 @@ obligations are left to the image, and `X280ActiveContract` in
    WFI-parked hart never wakes.
 4. **No `.bss`.** The harness zeroes none, and the link asserts it. Mutable
    globals need `__attribute__((section(".data")))` and a non-zero
-   initialiser.
+   initializer.
 5. **Cross-hart coordination is the image's own** — its mailboxes, values and
    dispatch shape. The harness provides none, which is why the per-image
    armed/gate rendezvous in `atomic_bench.c` stays. A

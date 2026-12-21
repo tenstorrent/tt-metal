@@ -68,7 +68,7 @@ An explicit argument takes precedence. tt-run and a directly launched tt-run-ran
 `TT_RUN_STOP_GRACE_S` as a fallback. tt-run passes the full interval to the guard and a shorter interval
 to the rank wrappers so they can report a stuck rank before the whole job is forced down.
 
-## Behaviour
+## Behavior
 
 Once its program runs, the wrapper prints two lines, which tt-run reads:
 

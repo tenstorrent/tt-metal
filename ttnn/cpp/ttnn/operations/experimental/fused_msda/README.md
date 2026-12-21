@@ -477,7 +477,7 @@ tiles, `j = J % 16`.
 * **geometry tiles** (reader → compute, per-point geometry): column 0, and on
   V2 the offset in column 16 of `geom_x` / `geom_y`, are written for all 32 rows
   on every emission; rows `>= v_rows` get `0` in that tile's format. Every other
-  column is zeroed once per CB slot at reader startup, so an uninitialised L1
+  column is zeroed once per CB slot at reader startup, so an uninitialized L1
   bit pattern never reaches the SFPU as a NaN.
 * **input tile** (reader → compute; reader + writer with the split gather, each
   for its own rows): rows that are in range **and** in bounds hold the gathered

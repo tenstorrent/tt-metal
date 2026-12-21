@@ -624,7 +624,7 @@ each phase, and both ask the blocks how many phases there are.
 
 There are four ways to express a difference, in the order to reach for them.
 
-1. **It is a question about behaviour.** Ask the blocks. `fpu_models_fidelity`
+1. **It is a question about behavior.** Ask the blocks. `fpu_models_fidelity`
    and `fpu_phases` exist because fidelity needed them. If no method asks your
    question, add one to the blocks rather than answering it in the operation.
 2. **It is which register, format or order.** Make it a class attribute, the way

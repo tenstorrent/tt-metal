@@ -24,7 +24,7 @@ What the eltwise check of section 6 shows on Blackhole:
 - Requests the tile issues are counted on the output port they leave through; the responses and acknowledgements that came back to this tile were not.
 - A run on a quiet device counts a few more than the requests the tile issued. With every channel kept apart the extra counts sit on the response channels (class `0b11`, the dateline variants 14 and 15), which fits the tile answering reads of its own memory such as the host's polls, and on VC 9, a dateline variant of the request channel, which is not attributed.
 
-Not measured: whether a transfer from a tile to itself is counted, whether packets from other tiles that pass through the router are counted, and any Quasar behaviour.
+Not measured: whether a transfer from a tile to itself is counted, whether packets from other tiles that pass through the router are counted, and any Quasar behavior.
 
 The Blackhole ports are called 1 and 2 after the `PORT1` and `PORT2` macros. Which of them is the row direction and which the column direction is not confirmed, so do not infer it from `NOC_PORT_X` and `NOC_PORT_Y`: send a transfer to a tile in the same row on a quiet device to find out.
 

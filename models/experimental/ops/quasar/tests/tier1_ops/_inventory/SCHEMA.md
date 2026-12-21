@@ -31,7 +31,7 @@ Each extraction agent writes `_inventory/extract/<cluster>.json`:
   "models": ["gpt-oss-120b"],      // manifest "model" values whose tier-1 tests reach it
   "phase": "decode",               // free tag: prefill / decode / vision / vae / text_encoder / setup ...
   "mesh": {"shape": [1, 4], "skus": ["bh_quietbox_2"]},   // mesh the test runs on (per sku)
-  "multi_device": false,           // true ONLY when the op's behaviour depends on >1 device:
+  "multi_device": false,           // true ONLY when the op's behavior depends on >1 device:
                                    // CCLs (all_gather*, reduce_scatter*, all_reduce*, all_to_all*,
                                    // point_to_point, send/recv, fused matmul+CCL ops, ring/joint SDPA
                                    // with ring exchange, mesh_partition, neighbor_pad_async ...).

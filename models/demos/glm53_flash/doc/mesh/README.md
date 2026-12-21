@@ -18,7 +18,7 @@
 Design of record: `~/ashai/GLM_5.3_DESIGN.md` sections 4-5 (columns = TP group of a row, rows = DP
 user groups and the expert-TP axis). Code: `tt/mesh.py` (`GLMMesh`, placement helpers,
 collectives) threaded through every stage-1 module with a `mesh=` keyword; a `(1, 1)` mesh keeps
-the single-chip behaviour (every collective is the identity, every placement replicated).
+the single-chip behavior (every collective is the identity, every placement replicated).
 
 ## Layout per module (as implemented)
 

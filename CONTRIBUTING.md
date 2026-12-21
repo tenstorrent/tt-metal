@@ -575,7 +575,7 @@ that is changed.
 
 ### Resetting an accelerator board
 
-If a Tenstorrent chip seems to hang and/or is producing unexpected behaviour,
+If a Tenstorrent chip seems to hang and/or is producing unexpected behavior,
 you may try a software reset of the board.
 
 For single-card: `tt-smi -r 0`

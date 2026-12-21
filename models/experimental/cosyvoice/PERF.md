@@ -380,7 +380,7 @@ Two flags are opt-in because the best setting is not portable: `COSYVOICE_FF2_GR
 ## 10. Known limitations
 
 In `docs/VALIDATION.md`: the unmet requirements, the open defects, and the workarounds
-the tree carries for TTNN behaviour.
+the tree carries for TTNN behavior.
 
 ---
 

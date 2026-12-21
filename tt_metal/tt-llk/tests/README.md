@@ -74,7 +74,7 @@ Control verbosity with `--logging-level=DEBUG` on the CLI or by setting the
 and `test_errors.log` (persistent, ERROR+ only).
 
 See [LOGGING.md](LOGGING.md) for the
-full guide including log levels, output destinations, and pytest-xdist behaviour.
+full guide including log levels, output destinations, and pytest-xdist behavior.
 
 ## SFPU accuracy
 

@@ -36,7 +36,7 @@ trainer.train()
 
 ## SFTConfig
 
-`SFTConfig` is a dataclass that controls training-loop behaviour. Optimizer-specific
+`SFTConfig` is a dataclass that controls training-loop behavior. Optimizer-specific
 parameters are passed separately via the `optimizer` argument on `SFTTrainer`.
 
 ```python

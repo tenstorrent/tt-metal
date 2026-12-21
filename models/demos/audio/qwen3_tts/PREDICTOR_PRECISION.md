@@ -28,7 +28,7 @@ or, for anything that builds the pipeline itself (the demo, `tests/e2e/test_e2e.
 export QWEN3_TTS_PREDICTOR_PRECISION=accurate
 ```
 
-Unset, or `main`, is the original behaviour.
+Unset, or `main`, is the original behavior.
 
 ## Levels
 

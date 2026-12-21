@@ -1013,7 +1013,7 @@ Fixed by repointing the env file at the build tree
 than an install prefix means it tracks whatever ninja produces and can never go stale. `bh-06` carried
 the same entry and was fixed too; `bh-11` never had it.
 
-Sanity check whenever host-side behaviour does not match the source:
+Sanity check whenever host-side behavior does not match the source:
 
 ```
 ldd build_Release/test/tt_metal/unit_tests_api | grep libtt_metal
@@ -2134,7 +2134,7 @@ else { do { ...; func_body(); } while (wait_condition()); }   // unbounded, no y
 
 and the default is **zero**: `rtoptions.hpp:340` — `timeout_duration_for_operations = duration<float>(0.0f)`.
 So the timeout is **disabled unless you ask for it**, and the `else` branch is a bare infinite spin. Nothing
-about our configuration turned it off; that is stock behaviour.
+about our configuration turned it off; that is stock behavior.
 
 ### The knob we should have been using all along
 
@@ -2455,7 +2455,7 @@ Two consequences:
 
 1. **§N+11's "0/98 clean" for both slow cells cannot stand.** But note 26/26 vs 0/98 is too extreme
    for a pure scoring artifact -- a 100% failure rate would have blown the old harness's timeout every
-   run. Something has ALSO changed since. Treat this as documenting current behaviour, not as a clean
+   run. Something has ALSO changed since. Treat this as documenting current behavior, not as a clean
    refutation.
 2. **The 2x2 cannot answer the wedge question for slow dispatch, under any arming.** Slow runs abort
    at teardown before reaching the state where a wedge could appear. "0 wedges in slow" is
@@ -2694,7 +2694,7 @@ requirement for a DRISC: that drainer sits on a **DRAM core** (`pick_unused_dram
 worker core is ever spent on it.
 
 `TT_METAL_PERF_DEBUG_FULL_GRID=1` (opt-in) is replaced by `TT_METAL_PERF_DEBUG_RESERVE_COLUMN=1`
-(opt-out). Default DRISC behaviour under slow dispatch is now the full 12x10.
+(opt-out). Default DRISC behavior under slow dispatch is now the full 12x10.
 
 **This also removes the §N+24 footgun at the source for the DRISC arm.** With the poll list covering all
 120 cores, `--gx 0` ("use whatever grid the device offers") is safe by construction: the producer grid
@@ -3653,7 +3653,7 @@ sweep at delay 20:
 | FILLER worst credit-wait | 0.1 us | 0.1 us | -- |
 
 Clean 2.0x on the thing being halved. Note the knee moved **4x** on a **2x** cost reduction -- the same
-super-linear behaviour §N+34 saw going 1 -> 2 drainers, and for the same reason: below the knee a filler
+super-linear behavior §N+34 saw going 1 -> 2 drainers, and for the same reason: below the knee a filler
 falls into a feedback loop (producers stall -> rings pin -> spans arrive fuller but later -> sweeps cost
 more) that a faster filler stays out of entirely.
 
@@ -3825,7 +3825,7 @@ against 5/5/5/5/15/18 sweeps reported captured), which is what ties the Tracy ro
 - It lives in **staging slot `kNStage`**, one past every slot the drain pipeline can touch. There was no room to
   add one: a DRAM core's UNRESERVED L1 is 86,448 B and 7 slots x 10,560 B plus the scratch/misc/socket-config
   reserve leave 1,792 B. So the kernel is handed `nstage - 1` slots instead. **L1 does not grow**; the only
-  behavioural cost is a mover's largest batch dropping 7 -> 6 (a filler's is bounded by `kGenSlots = 3` either
+  behavioral cost is a mover's largest batch dropping 7 -> 6 (a filler's is bounded by `kGenSlots = 3` either
   way, so it is unaffected).
 - **A filler self-frames into its own DRAM ring; a mover pushes into its socket.** Both are literally
   `emit_run(kSelfSlot, 1)`, i.e. the same call the payload takes, so single-producer-per-ring is preserved and
@@ -4156,10 +4156,10 @@ gap is always 0. With 96-99% of each window inside a zone there is no whitespace
 14.2-16.5 us sweep, ~58% of its wall time, where slow dispatch is the reverse (~25%). Same knob, opposite
 balance: FD delivers markers in harder bursts, spans come back fuller, so the fill-ratio controller widens the
 gap. Consistent with filler PROC rising to 1,223-1,274 ns/batch under FD. The controller working as designed,
-now visible as a colour block instead of inferred from a `pace-gap ... cyc` log line.
+now visible as a color block instead of inferred from a `pace-gap ... cyc` log line.
 
-Zone colours are per-ROLE as well as per-zone (filler SWEEP blue / mover SWEEP teal, PACE recessive grey),
-because the two roles share zone NAMES but not meanings -- one colour across both invites reading one row's
+Zone colors are per-ROLE as well as per-zone (filler SWEEP blue / mover SWEEP teal, PACE recessive grey),
+because the two roles share zone NAMES but not meanings -- one color across both invites reading one row's
 scale onto the other, and a filler's CREDIT-WAIT is 54 ns of DRAM ring room where a mover's is us-scale host
 FIFO credit.
 
@@ -5372,7 +5372,7 @@ cluster far from zero besides). Two consequences, both of which invert the obvio
 - **Nor would fitting each core more carefully.** The bias is a property of a ~360 us baseline against ~us of
   host-timestamp jitter, not of which core is being read.
 
-Set against §N+46's own measurements of the two clocks' TRUE behaviour: the DRAM and Tensix counters' real rates
+Set against §N+46's own measurements of the two clocks' TRUE behavior: the DRAM and Tensix counters' real rates
 agree to **~5 ppm** during active operation (three 500 ms brackets: −4.6, +2.8, −5.8 ppm), while §N+46's
 per-core fits scattered across **1.349902–1.350039 GHz = ~101 ppm**. So the fit noise was ~20x the physical
 difference it was supposed to be measuring. Sharing one rate trades a ~101 ppm noise term for a ~5 ppm physical
@@ -5639,7 +5639,7 @@ party. The chain:
 
 1. The Tensix NoC-reads a DRAM core at `stop_addr` — a DRISC-**local** L1 address.
 2. From a **Tensix** requester that address does not terminate at the DRAM core's L1; it forwards to GDDR. This
-   is the same NOC2AXI-vs-stream-mode forwarding behaviour §N+24 already documents in the other direction, where
+   is the same NOC2AXI-vs-stream-mode forwarding behavior §N+24 already documents in the other direction, where
    a released NIU made a filler's `head` read return GDDR contents (`0xF5AE93CB`).
 3. So the read returns effectively random data. Random data is almost always non-zero and greater than the
    `served[]` watermark, so the responder **believes it has seen a request** and issues its write-back.
@@ -5823,7 +5823,7 @@ Three things fall out, and together they close the loop this whole thread has be
    they do not: 0.1 ppm over 30 s of activity. The duty-cycle difference is real and the RATE difference is not.
 
 **Stated limit:** this measures the domains while a kernel is resident on each. It says nothing about the rate
-during idleness — by construction, since observing requires running. The idle behaviour remains inferred from
+during idleness — by construction, since observing requires running. The idle behavior remains inferred from
 §N+46's counter totals.
 
 ### Phase 3 (characterising the wedge): NOT ATTEMPTED

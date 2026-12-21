@@ -21,7 +21,7 @@ with each row prefilling its own prompt, behind `GLM53_VLLM_ROWS_INDEPENDENT`. T
 | planner envelope | unchanged at W = 2 K; each +2 K of W costs ~0.5 GiB of activations per chip = 1 user per row at 1 M (32 -> 24 at W = 8 K), ~0 at 128 K. `reserve_bytes` gains an activation term (section 3). |
 | critical-path dependency | the KDA chunk kernels bind `sp_rank` / `sp_size` from the mesh shape (`chronology_binding.hpp` L16-32, the conv and select-final-carry program factories): row-local KDA on the 8x4 needs an explicit `sequence_parallel_size = 1` attribute (a ttnn op change outside MD; the sp_size == 1 kernel paths are the single-row paths already in CI). SUPERSEDED 2026-11-02: no ttnn attribute; `TtKDA.local_bounds` gives row r the global slice [rT, rT + valid), which makes rank r the first and final owner of its own interval on the stock ops |
 | phase 1 constraint | every row of a wave uses the same slot index `user` (host ints keyed by `user` in the prefix copy, the index scorer's `cache_batch_idx`, the KDA carry read). Phase 2 lifts it with the tensor-argument `ttnn.slice` (already used by `model_head.tile_logits`), per-chip page-table views and one-hot state reads; it is required for waves to be effective at full occupancy (section 2.6). |
-| host slice delivered | `tt/vllm_config.py`: wave-affine placement, `WavePlanner`, SP eligibility; `tt/generator_vllm.py`: the wave path of `prefill_forward` behind `GLM53_VLLM_ROWS_INDEPENDENT=1` (refuses a model without `prefill_wave`); 8 new host tests. Default behaviour unchanged. |
+| host slice delivered | `tt/vllm_config.py`: wave-affine placement, `WavePlanner`, SP eligibility; `tt/generator_vllm.py`: the wave path of `prefill_forward` behind `GLM53_VLLM_ROWS_INDEPENDENT=1` (refuses a model without `prefill_wave`); 8 new host tests. Default behavior unchanged. |
 
 ## 1. Cross-row dependencies of today's prefill path
 
@@ -40,7 +40,7 @@ with each row prefilling its own prompt, behind `GLM53_VLLM_ROWS_INDEPENDENT`. T
 | 11 | the head's last token | `tt/mesh_model.py` L209-211 (`last_token_logits(streams, local_last + 1)` host int on the owner row), `tt/model_head.py` `last_token_logits` L205-211, `tile_logits` L213-225 (tensor bounds) | only the owner row's result is the prompt's | eager waves use `tile_logits` with row-sharded bounds; each row's id row `(S_r - 1) % 32` is read on the host |
 | 12 | planner accounting | `tt/memory_plan.py` `slots_per_chip` L147-150 (+ scratch), `reserve_bytes` L75-86 (trace, regions, score block, prefix copy, misc; no activation term), `fits` / `max_users_per_row` L158-180; README envelope L700-712 (32 x 1 M, 64 x 512 K, 128 x 256 K, 256 x 128 K = slots, not distinct requests) | the "users on the mesh" column counts replicas as users | unchanged at W = 2 K (today's `[2048, 16384]` fp32 slabs live inside `misc`); add `act(W) = max(0, W - 2048) x 256 KiB` (4 live stream tensors of `W x 16384` fp32) |
 | 13 | vLLM side | `tt/vllm_config.py` `ServingGeometry.rows_independent` L48, `request_capacity` L79-81, `chunk_unit` L87-91, `SlotTable.allocate` L194-221, `flat_indices` / `read_index` L177-188, `device_feed` L252-268, `PrefillPlanner` L336-377 (one prompt per plan); `tt/generator_vllm.py` `initialize_vllm_model` L225-226 (`users_per_row = max_batch_size // rows` when independent), `prefill_forward` L352-430 (prompts one at a time, L370-371) | capacity = `users_per_row`; a request's token is fed to its slot on every row | delivered: section 4 |
-| 14 | mHC implementation select | `tt/mhc.py` `TtMHCSplit.select` L142-143 (decode path iff the padded row count is 32): a 128-token prompt is 16 rows per row today, so it takes the decode-tile path (README L639-644: ~0.04 PCC on that prompt) | not a dependency; a behaviour change | a 128-token prompt in a wave is 128 rows per row: the prefill wrap path (the long-prompt path) |
+| 14 | mHC implementation select | `tt/mhc.py` `TtMHCSplit.select` L142-143 (decode path iff the padded row count is 32): a 128-token prompt is 16 rows per row today, so it takes the decode-tile path (README L639-644: ~0.04 PCC on that prompt) | not a dependency; a behavior change | a 128-token prompt in a wave is 128 rows per row: the prefill wrap path (the long-prompt path) |
 | 15 | row determinism | README L817-823: the 8-row reduce-scatter of the expert partials associates differently per destination row, so rows differ in the last ulp at near-ties; users within a row agree | the same prompt on different rows may differ at near-ties | accepted (not required); see risks for the SP-vs-wave case |
 
 Not a cross-row dependency but worth stating: the EP expert layout (`GLM53_MOE_LAYOUT=ep`) and the TP all-reduce
@@ -377,7 +377,7 @@ Risks:
 ## 4. Host-testable slice (delivered)
 
 Files changed (none owned by another agent): `tt/vllm_config.py`, `tt/generator_vllm.py`,
-`tests/test_generator_vllm_host.py`. Default behaviour (`GLM53_VLLM_ROWS_INDEPENDENT` unset) is unchanged: the
+`tests/test_generator_vllm_host.py`. Default behavior (`GLM53_VLLM_ROWS_INDEPENDENT` unset) is unchanged: the
 replicated geometry, the column-first placement and the sequential SP prefill path are what they were; the existing
 tests pass unmodified except `test_slot_table_rows_independent_placement`, which pins the (previously unwired)
 independent-rows placement and now covers both affinities.

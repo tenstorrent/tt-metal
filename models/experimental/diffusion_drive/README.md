@@ -442,7 +442,7 @@ The tests above resolve the checkpoint and plan anchors from, in order,
 layout). When an asset is missing they **skip**, so a plain checkout without the
 ≈700 MB checkpoint stays usable.
 
-That is the wrong behaviour in CI, where a gate that skips itself gates nothing.
+That is the wrong behavior in CI, where a gate that skips itself gates nothing.
 Set `DD_REQUIRE_ASSETS=1` to turn every "asset missing" path into a hard failure:
 
 ```bash

@@ -77,7 +77,7 @@ none — no capitulation, no boundary-rule violation, no kernel-lib gap, no pybi
 
 - **Legacy override wrote reader RTA 7 regardless of layout.** On the RM path slot 7 is `aligned_offset`, so a
   cache hit on RM would have overwritten it with `starting_idx_h` (legacy `:463`). The RM reader has no
-  `start_id_base`, so the port refreshes it on TILE only. No behaviour change today (RM unreachable); flagged
+  `start_id_base`, so the port refreshes it on TILE only. No behavior change today (RM unreachable); flagged
   for the owner.
 - **Stale comment in the cache key (fixed in a follow-up commit).** `device/interleaved_to_sharded_partial_op.cpp:100-102`
   talked about "the scratch CB" and "TensorAccessorArgs compile-time words". The port left it alone; it was

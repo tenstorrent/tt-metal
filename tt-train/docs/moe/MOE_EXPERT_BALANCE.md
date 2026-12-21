@@ -64,9 +64,9 @@ Appends per-step per-expert activation probabilities to a CSV file. **DeepSeek m
 | Default | `None` (disabled) |
 | Model support | DeepSeek only |
 | Log schedule | Steps 1–10 (inclusive), then every 100th step |
-| File behaviour | Created fresh on step 1; appended on subsequent steps |
+| File behavior | Created fresh on step 1; appended on subsequent steps |
 
-The sparse schedule (dense early, sampled later) keeps file size manageable while capturing routing behaviour at both the start of training and throughout.
+The sparse schedule (dense early, sampled later) keeps file size manageable while capturing routing behavior at both the start of training and throughout.
 
 ### Example invocation
 

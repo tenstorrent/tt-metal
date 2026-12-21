@@ -90,7 +90,7 @@ One program per chip: the gather phase on the 10 cores the fused expert placemen
 (a 1 written into semaphores 12-15 of every core of the grid: one per expert dataflow kernel) once the gathered
 tiles are written, the fused gate|up + down kernels unchanged except for a wait at their start, the down cores
 counting their written output tiles on the combine workers' semaphore 2, and the reduce phase on the same 10 cores.
-Program semaphores are re-initialised by the dispatch per launch and reset by their waiters; the two exchanges keep
+Program semaphores are re-initialized by the dispatch per launch and reset by their waiters; the two exchanges keep
 their persistent receive stagings and arrival semaphores. Data still crosses the gathered and expert-output
 tensors.
 
@@ -156,7 +156,7 @@ Next: step 2 (resident x: no x_g write / read), then fold the router top-k and t
 Eight 16-tile chunk multicasts into two 60-core rects (path-reserved packets, all on the workers' NOC 1) are ~77 us
 slower than one 256 KB x_g write plus 88 independent 256 KB reads. The multicast delivery to 120 cores serialises
 where the per-core reads spread over 88 NIUs; keep the x_g path. The resident-x code stays on arg/glm53_persistent2
-(bit-exact, `resident_x=False` is step 1's behaviour) in case a cheaper landing (one multicast from a staging core,
+(bit-exact, `resident_x=False` is step 1's behavior) in case a cheaper landing (one multicast from a staging core,
 or the readers pulling from the workers' L1) is worth a later test.
 
 ### Finding (2026-11-04 07:52): the expert op's fixed cost is the x delivery

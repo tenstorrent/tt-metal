@@ -62,7 +62,7 @@ one printed page in five transcribed itself correctly and then transcribed
 itself a second time; a dense page at 3211264 looped a phrase 141 times and ran
 to the token limit, emitting 27140 characters for an 8228-character page. The
 vision tower is not at fault -- short text at a 16384-patch grid comes back
-exact -- so the fault is the decoder's stop behaviour once the image exceeds the
+exact -- so the fault is the decoder's stop behavior once the image exceeds the
 resolution the model was trained at. `tests/test_resolution_ceiling.py` guards
 against silently re-widening the bucket table past this point.
 

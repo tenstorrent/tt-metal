@@ -59,7 +59,7 @@ none — no capitulation, no boundary-rule violation, no kernel-lib gap, no pybi
   branch for the compute config. The recipe (§Hardware configuration, "Gen2 is out of scope") says Gen1
   only, default helpers, no Quasar branch. This port follows the recipe:
   `create_reader_datamovement_config()` / `create_writer_datamovement_config()` with no arguments and a
-  plain `ComputeHardwareConfig{}`. Gen1 behaviour is identical either way (the flag only touches the Gen2
+  plain `ComputeHardwareConfig{}`. Gen1 behavior is identical either way (the flag only touches the Gen2
   config), but the two near-identical factories now differ in their Gen2 settings. Worth a decision on
   which is intended.
 - **Gap — test discovery for this op.** The brief listed only the `test_sharded.py` tests. A broad search
@@ -81,7 +81,7 @@ none — no capitulation, no boundary-rule violation, no kernel-lib gap, no pybi
 
 - **`eltwise_copy_metal2.cpp` has drifted from its original.** The original now calls `ckl::copy`
   (#55584); the fork keeps a hand-written `copy_tile` / `pack_tile` loop. Both wait, reserve, pop and push
-  one tile at a time with no data-format reconfig, so behaviour should match, and the format-change test
+  one tile at a time with no data-format reconfig, so behavior should match, and the format-change test
   cases pass. Bound as is; the drift is for the fork's owner.
 - **Row-major writer fork waits for a different count than the legacy kernel.** The legacy row-major
   writer waited for and popped `shard_height` (the clipped row count); the fork waits for and pops

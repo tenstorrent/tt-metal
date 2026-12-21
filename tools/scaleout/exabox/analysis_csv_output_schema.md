@@ -2,7 +2,7 @@
 
 This document describes the CSV output schemas produced by the three log analysis scripts. All scripts support a `--csv PATH` flag that writes structured CSV files alongside the normal console/JSON output. These CSVs are designed for ingestion into Superset (or any BI tool) for visualization and dashboarding.
 
-All scripts also accept an optional `--csv-prefix PREFIX` flag. When provided, `--csv` is treated as the output **directory** and filenames are generated automatically following the naming convention shown below (e.g. `{domain}_test_{PREFIX}_summary.csv`). When omitted, the original behaviour is preserved — `--csv` is treated as a base filepath and `_summary`, `_details`, etc. are appended to its stem.
+All scripts also accept an optional `--csv-prefix PREFIX` flag. When provided, `--csv` is treated as the output **directory** and filenames are generated automatically following the naming convention shown below (e.g. `{domain}_test_{PREFIX}_summary.csv`). When omitted, the original behavior is preserved — `--csv` is treated as a base filepath and `_summary`, `_details`, etc. are appended to its stem.
 
 All scripts accept an optional `--hosts HOSTS` flag (comma-separated list of hostnames the test ran on). When provided, the value is written to the `hosts` column in the CSV summary output. When omitted, the column is empty (dispatch and fabric) or populated from log content (validation). The `hosts` column always appears in CSV output regardless of whether the flag is used.
 
