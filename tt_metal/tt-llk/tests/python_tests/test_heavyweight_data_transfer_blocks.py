@@ -50,7 +50,9 @@ from helpers.golden_generator.heavyweight.data_transfer_blocks.units.sfpu import
     RoundingMode,
     SetccMod1,
     SfpuReg,
+    ShftMod1,
     StochRndMod1,
+    VectorUnit,
 )
 from helpers.llk_params import (
     DestAccumulation,
@@ -1598,6 +1600,57 @@ def test_sfpiadd_wraps_and_sets_flags_on_sign(c, d, mod1, expected, flag):
     vu.sfpiadd(d, 0, 1, mod1)
     assert _lane0(vu, 1) == expected
     assert bool(vu.lane_flags[0, 0]) == flag
+
+
+@pytest.mark.parametrize(
+    "op, d, c, expected",
+    [
+        (VectorUnit.sfpand, 0b1100, 0b1010, 0b1000),
+        (VectorUnit.sfpor, 0b1100, 0b1010, 0b1110),
+        (VectorUnit.sfpxor, 0b1100, 0b1010, 0b0110),
+        (VectorUnit.sfpand, -1, -(2**31), -(2**31)),
+        (VectorUnit.sfpxor, -(2**31), -1, 2**31 - 1),
+    ],
+    ids=["and", "or", "xor", "and_sign", "xor_sign"],
+)
+def test_bitwise_ops_act_on_the_twos_complement_word(op, d, c, expected):
+    """LReg[VD] op= LReg[VC], on the words, so -1 is all ones."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = d
+    vu.lreg[1] = c
+    op(vu, 1, 0)
+    assert _lane0(vu) == expected
+
+
+@pytest.mark.parametrize(
+    "value, amount, mod1, expected",
+    [
+        (3, 4, ShftMod1(0), 48),
+        (1, 31, ShftMod1(0), -(2**31)),
+        (1, 32, ShftMod1(0), 0),
+        (-8, -1, ShftMod1(0), 2**31 - 4),
+        (-8, -1, ShftMod1.ARITHMETIC, -4),
+        (-8, -33, ShftMod1.ARITHMETIC, -1),
+        (8, -33, ShftMod1.ARITHMETIC, 0),
+        (-8, -32, ShftMod1(0), 0),
+    ],
+)
+def test_sfpshft_shifts_the_word_by_lreg_vc(value, amount, mod1, expected):
+    """A positive amount shifts left and a negative one right. 32 places or
+    more leave 0, or -1 for an arithmetic shift of a negative."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = value
+    vu.lreg[1] = amount
+    vu.sfpshft(0, 1, 0, mod1)
+    assert _lane0(vu) == expected
+
+
+def test_sfpshft_takes_a_signed_immediate():
+    """0xFFE is -2, a right shift by two places."""
+    _, vu = _vector_unit()
+    vu.lreg[0] = 64
+    vu.sfpshft(0xFFE, 0, 0, ShftMod1.ARG_IMM)
+    assert _lane0(vu) == 16
 
 
 def _srcs_unit(srcs_format, slices=2):

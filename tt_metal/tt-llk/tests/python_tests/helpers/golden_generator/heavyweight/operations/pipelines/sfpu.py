@@ -13,7 +13,17 @@ the instructions.
 
 import struct
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Callable, ClassVar, Optional, Sequence, Tuple, Union
+from typing import (
+    TYPE_CHECKING,
+    Callable,
+    ClassVar,
+    Optional,
+    Protocol,
+    Sequence,
+    Tuple,
+    Union,
+    runtime_checkable,
+)
 
 import torch
 from helpers.format_config import DataFormat
@@ -876,6 +886,14 @@ class Where:
         if self.out_tile < 0:
             raise ValueError(f"out_tile must not be negative, got {self.out_tile}")
 
+    def operand_dest_format(self, operand: int, dest_format: DataFormat) -> DataFormat:
+        """Every operand lands in the Dest format."""
+        return dest_format
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The result stays in the Dest format."""
+        return dest_format
+
     def apply(
         self,
         blocks: "DataTransferBlocks",
@@ -974,6 +992,14 @@ class Lerp:
     inputs: ClassVar[int] = 3
     out_tile: ClassVar[int] = 0
 
+    def operand_dest_format(self, operand: int, dest_format: DataFormat) -> DataFormat:
+        """Every operand lands in the Dest format."""
+        return dest_format
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The result stays in the Dest format."""
+        return dest_format
+
     def apply(
         self,
         blocks: "DataTransferBlocks",
@@ -1021,6 +1047,14 @@ class Mac:
     inputs: ClassVar[int] = 3
     out_tile: ClassVar[int] = 0
 
+    def operand_dest_format(self, operand: int, dest_format: DataFormat) -> DataFormat:
+        """Every operand lands in the Dest format."""
+        return dest_format
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The result stays in the Dest format."""
+        return dest_format
+
     def apply(
         self,
         blocks: "DataTransferBlocks",
@@ -1058,6 +1092,14 @@ class _FloatTernary:
 
     inputs: ClassVar[int] = 3
     out_tile: ClassVar[int] = 0
+
+    def operand_dest_format(self, operand: int, dest_format: DataFormat) -> DataFormat:
+        """Every operand lands in the Dest format."""
+        return dest_format
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The result stays in the Dest format."""
+        return dest_format
 
     def apply(
         self,
@@ -1125,26 +1167,38 @@ class SnakeBeta(_FloatTernary):
         return _to_fp32(_to_fp32(sine * sine) * _reciprocal(c) + a)
 
 
-#: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[
-    Typecast,
-    Fill,
-    Square,
-    BinopWithScalar,
-    Where,
-    Lerp,
-    Mac,
-    Addcmul,
-    Addcdiv,
-    SnakeBeta,
-    Add,
-]
+@runtime_checkable
+class MultiDestOp(Protocol):
+    """An op that reads Dest tiles 0 to `inputs` - 1, each holding one
+    operand's tile, and leaves its result in Dest tile `out_tile`."""
 
-#: The ops `SfpuGolden` runs on SrcS, the ones it runs on one Dest tile, and
-#: the ones that read several Dest tiles.
+    inputs: int
+    out_tile: int
+
+    def operand_dest_format(self, operand: int, dest_format: DataFormat) -> DataFormat:
+        """The format operand `operand` lands in, in a Dest of `dest_format`."""
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest holds once the op has run on `dest_format`."""
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        operands: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The out tile, in the format `dest_format_after` gives."""
+
+
+#: An op `SfpuGolden` runs on each tile in Dest.
+SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Add, MultiDestOp]
+
+#: The ops `SfpuGolden` runs on SrcS and the ones it runs on one Dest tile.
+#: Any `MultiDestOp` runs on several Dest tiles.
 _SRCS_OPS = (Square, Add)
 _DEST_OPS = (Typecast, Fill, Square, BinopWithScalar)
-_MULTI_DEST_OPS = (Where, Lerp, Mac, Addcmul, Addcdiv, SnakeBeta)
 
 
 class SfpuGolden(Golden):
@@ -1170,8 +1224,11 @@ class SfpuGolden(Golden):
         and which False reaches through SrcA and a MOV, as the kernel's A2D
         datacopy does."""
         super().__init__(arch, blocks)
-        modelled = _SRCS_OPS if unpack_to_srcs else _DEST_OPS + _MULTI_DEST_OPS
-        if not isinstance(op, modelled):
+        if unpack_to_srcs:
+            modelled = isinstance(op, _SRCS_OPS)
+        else:
+            modelled = isinstance(op, _DEST_OPS) or isinstance(op, MultiDestOp)
+        if not modelled:
             where = "SrcS" if unpack_to_srcs else "Dest"
             raise ValueError(f"{type(op).__name__} on {where} is not modelled")
         self.op = op
@@ -1199,7 +1256,7 @@ class SfpuGolden(Golden):
     def build_chain(self, cfg: OpConfig) -> Chain:
         if self.unpack_to_srcs:
             return self._srcs_chain(cfg)
-        if isinstance(self.op, _MULTI_DEST_OPS):
+        if isinstance(self.op, MultiDestOp):
             return self._multi_dest_chain(cfg)
         # The packer reads what the op leaves in Dest.
         pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
@@ -1233,10 +1290,12 @@ class SfpuGolden(Golden):
         )
 
     def _multi_dest_chain(self, cfg: OpConfig) -> Chain:
-        """Per output tile, operand k copied to Dest tile k, the op, and the
-        pack of its out tile."""
+        """Per output tile, operand k copied to Dest tile k in the format the
+        op reads it in, the op, and the pack of its out tile, in the format
+        the op leaves there."""
         operands = tuple(Dest(k) for k in range(self.op.inputs))
         out = Dest(self.op.out_tile)
+        pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
 
         def run(regs: Registers) -> None:
             regs[out] = self.op.apply(
@@ -1251,9 +1310,12 @@ class SfpuGolden(Golden):
         chain = Chain()
         for tile in range(cfg.output_tiles):
             for k, slot in enumerate(operands):
-                self._copy_to_dest(chain, cfg, In(k, tile), slot)
+                operand_cfg = replace(
+                    cfg, dest_format=self.op.operand_dest_format(k, cfg.dest_format)
+                )
+                self._copy_to_dest(chain, operand_cfg, In(k, tile), slot)
             chain.then(Step(name, run, reads=operands, writes=(out,)))
-            chain.then(self.dest_to_l1(cfg, into=Out(tile), source=out))
+            chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=out))
         return chain
 
     def sfpu_on_dest(self, cfg: OpConfig, slot: Slot) -> Step:
@@ -1319,6 +1381,7 @@ __all__ = [
     "Fill",
     "Lerp",
     "Mac",
+    "MultiDestOp",
     "SfpuGolden",
     "SfpuOp",
     "Square",

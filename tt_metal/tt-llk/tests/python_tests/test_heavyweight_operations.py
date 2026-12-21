@@ -29,6 +29,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Add,
     Addcdiv,
     Addcmul,
+    BinarySfpu,
     BinopWithScalar,
     Chain,
     DataCopyGolden,
@@ -65,6 +66,7 @@ from helpers.llk_params import (
     BroadcastType,
     DataCopyType,
     DestAccumulation,
+    DstRoundingMode,
     EltwiseBinaryReuseDestType,
     L1Accumulation,
     MathFidelity,
@@ -1992,8 +1994,7 @@ _FACE = TILE // 4
 @pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
 @pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
 def test_where_takes_in1_where_the_condition_is_not_zero(fmt, model):
-    """A -0.0 condition in Dest is not zero as a word, so it takes in1. The
-    op runs on Dest values here, as the unpack leaves no -0.0."""
+    """A -0.0 condition in Dest is not zero as a word, so it takes in1."""
     dtype = format_dict[fmt]
     cond = _tile_repeating([0.0, 1.0, -0.0, -3.0], dtype)
     true_val = torch.full((TILE,), 2.0, dtype=dtype)
@@ -2135,7 +2136,6 @@ def test_lerp_and_mac_models_agree(op, fmt):
     assert torch.equal(granular, simplified)
 
 
-
 @pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
 @pytest.mark.parametrize(
     "op, operands, expected",
@@ -2172,6 +2172,244 @@ def test_addcdiv_is_refused_on_an_integer_dest():
         ValueError, match="addcdiv on a Int32 Dest"
     ):  # allow-pytest.raises: host-only test
         Addcdiv(2.0).apply(None, [], DataFormat.Int32, None)
+
+
+def _binary_sfpu(op, operands, fmt, model, out=None, dest_format=None, **kwargs):
+    """`operands` unpacked to Dest tiles 0 to n - 1, `op`, and its out tile packed."""
+    dest_format = dest_format or fmt
+    return (
+        get_golden(SfpuSpec(op), QUASAR)
+        .run(
+            list(operands),
+            fmt,
+            out or fmt,
+            dest_acc=dest_format.is_32_bit(),
+            dest_format=dest_format,
+            sfpu_model=model,
+            **kwargs,
+        )
+        .flatten()
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_nextafter_steps_one_fp32_word_and_flushes_a_subnormal_result(model):
+    """1 toward 2 is 1 + 2**-23 and toward 0 is 1 - 2**-24. The smallest
+    normal toward 0 is a subnormal, stored as a zero of its sign."""
+    tiny = torch.finfo(torch.float32).tiny
+    a = torch.tensor([1.0, 1.0, -tiny, 3.0] * (TILE // 4))
+    b = torch.tensor([2.0, 0.0, 0.0, 3.0] * (TILE // 4))
+    out = _binary_sfpu(
+        BinarySfpu(MathOperation.SfpuNextafter), [a, b], DataFormat.Float32, model
+    )
+    assert out[:4].tolist() == [1 + 2**-23, 1 - 2**-24, 0.0, 3.0]
+    assert torch.signbit(out[2])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_square_bw_rounds_grad_times_the_derivative_once_to_nearest(model):
+    """square_bw is grad * 2x. 2 * (1.5 + 2**-7) * (1 + 2**-7) is 3.0392, which
+    rounds to 3 + 3 * 2**-6 where a truncating store would give 3 + 2**-5."""
+    x = torch.full((TILE,), 1.5 + 2**-7, dtype=torch.bfloat16)
+    grad = torch.full((TILE,), 1 + 2**-7, dtype=torch.bfloat16)
+    op = BinarySfpu(MathOperation.SfpuSquareBw)
+    out = _binary_sfpu(op, (x, grad), DataFormat.Float16_b, model)
+    assert out[0].item() == 3 + 3 * 2**-6
+
+
+def test_a_backward_op_is_refused_on_a_32_bit_dest():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="SfpuSquareBw is modelled on a Float16_b Dest only"
+    ):
+        _binary_sfpu(
+            BinarySfpu(MathOperation.SfpuSquareBw),
+            (torch.ones(TILE), torch.ones(TILE)),
+            DataFormat.Float32,
+            SfpuModel.Simplified,
+        )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "rounding, expected",
+    [
+        (DstRoundingMode.Default, 1 + 2.0**-7),
+        (DstRoundingMode.NearestEven, 1 + 2.0**-6),
+    ],
+)
+def test_binary_sfpu_add_truncates_into_a_float16_b_dest_unless_rounded(
+    rounding, expected, model
+):
+    """1 + 2**-7 + 2**-8 is a bf16 tie above an odd last bit: the store
+    truncates it down, and NearestEven rounds it up."""
+    a = torch.ones(TILE, dtype=torch.bfloat16)
+    b = torch.full((TILE,), 2.0**-7 + 2.0**-8, dtype=torch.bfloat16)
+    op = BinarySfpu(MathOperation.SfpuElwadd, rounding=rounding)
+    out = _binary_sfpu(op, (a, b), DataFormat.Float16_b, model)
+    assert out[0].item() == expected
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_binary_sfpu_keeps_the_sign_of_zero_except_through_mul(model):
+    """-0 + -0 is -0 from L1 through Dest and back, and SFPMUL adds a +0.0,
+    so 5 * -0 is +0."""
+    neg_zero = torch.full((TILE,), -0.0)
+    add = _binary_sfpu(
+        BinarySfpu(MathOperation.SfpuElwadd),
+        (neg_zero, neg_zero),
+        DataFormat.Float32,
+        model,
+    )
+    assert torch.signbit(add).all()
+    mul = _binary_sfpu(
+        BinarySfpu(MathOperation.SfpuElwmul),
+        (torch.full((TILE,), 5.0), neg_zero),
+        DataFormat.Float32,
+        model,
+    )
+    assert not torch.signbit(mul).any()
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "mathop, value, expected",
+    [
+        (MathOperation.SfpuElwLeftShift, 1, [-(2**31), 0, 0, 2]),
+        (MathOperation.SfpuElwRightShift, -(2**31), [-1, 0, 0, -(2**30)]),
+        (MathOperation.SfpuElwLogicalRightShift, -(2**31), [1, 0, 0, 2**30]),
+    ],
+)
+def test_binary_sfpu_shift_amount_outside_0_to_31_gives_0(
+    mathop, value, expected, model
+):
+    """Shifts of 31, 32, -1 and 1 places: the kernel guards the amount to
+    [0, 31] and leaves 0 outside it."""
+    values = torch.full((TILE,), value, dtype=torch.int32)
+    amount = _tile_repeating([31, 32, -1, 1], torch.int32)
+    out = _binary_sfpu(
+        BinarySfpu(mathop),
+        (values, amount),
+        DataFormat.Int32,
+        model,
+        twos_complement=True,
+    )
+    assert out[:4].tolist() == expected
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "mathop, fill",
+    [(MathOperation.SfpuMask, 0.0), (MathOperation.SfpuMaskPosinf, float("inf"))],
+)
+def test_binary_sfpu_mask_fills_where_the_next_tile_is_a_zero(mathop, fill, model):
+    """A -0.0 mask is a zero too. Elsewhere the data tile keeps its value."""
+    data = torch.full((TILE,), 7.0)
+    mask = _tile_repeating([0.0, -0.0, 2.0], torch.float32)
+    out = _binary_sfpu(BinarySfpu(mathop), (data, mask), DataFormat.Float32, model)
+    assert out[:3].tolist() == [fill, fill, 7.0]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_binary_sfpu_add_top_row_adds_the_top_four_rows_of_faces_0_and_1(model):
+    a = torch.full((TILE,), 1.0)
+    b = torch.full((TILE,), 2.0)
+    out = _binary_sfpu(
+        BinarySfpu(MathOperation.SfpuAddTopRow), (a, b), DataFormat.Float32, model
+    ).reshape(4, 16, 16)
+    assert torch.all(out[:2, :4] == 3.0)
+    assert torch.all(out[:2, 4:] == 1.0)
+    assert torch.all(out[2:] == 1.0)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_binary_sfpu_sign_magnitude_add_reads_and_writes_sign_magnitude_words(model):
+    """0x80000005 is -5 as a sign-magnitude word, and -5 + 3 is -2, 0x80000002."""
+    a = torch.full((TILE,), -(2**31) + 5, dtype=torch.int32)
+    b = torch.full((TILE,), 3, dtype=torch.int32)
+    op = BinarySfpu(MathOperation.SfpuElwadd, sign_magnitude=True)
+    out = _binary_sfpu(op, (a, b), DataFormat.Int32, model, twos_complement=True)
+    assert out[0].item() == -(2**31) + 2
+
+
+def test_binary_sfpu_int8_input_requant_reads_operand_a_as_a_uint8_byte():
+    """The kernel unbiases the byte with an XOR: 0x85 is 5, times 2 is 10.
+    The byte lands in a UInt8 Dest and the scale in the Float32 one."""
+    byte = torch.full((TILE,), 0x85, dtype=torch.uint8)
+    scale = torch.full((TILE,), 2.0)
+    out = _binary_sfpu(
+        BinarySfpu(MathOperation.SfpuRequantInt8In),
+        (byte, scale),
+        [DataFormat.UInt8, DataFormat.Float32],
+        SfpuModel.Granular,
+        out=DataFormat.Int32,
+        dest_format=DataFormat.Float32,
+        twos_complement=True,
+    )
+    assert out[0].item() == 10
+
+
+@pytest.mark.parametrize(
+    "fmt, mathop",
+    [
+        (DataFormat.Float32, MathOperation.SfpuElwsub),
+        (DataFormat.Float16_b, MathOperation.SfpuElwrsub),
+        (DataFormat.Float16_b, MathOperation.SfpuElwmul),
+        (DataFormat.Float32, MathOperation.SfpuCopyDest),
+        (DataFormat.Int32, MathOperation.SfpuElwadd),
+        (DataFormat.Int32, MathOperation.SfpuRsubInt32),
+        (DataFormat.Int32, MathOperation.SfpuBitwiseOr),
+        (DataFormat.Int32, MathOperation.SfpuElwRightShift),
+    ],
+)
+@pytest.mark.parametrize("src0, src1, dst", [(0, 1, 0), (2, 3, 1)])
+def test_binary_sfpu_models_agree(fmt, mathop, src0, src1, dst):
+    generator = torch.Generator().manual_seed(11)
+    tiles = max(src0, src1, dst) + 1
+    if fmt == DataFormat.Int32:
+        operands = [
+            torch.randint(
+                -(2**31), 2**31, (2 * TILE,), generator=generator, dtype=torch.int64
+            ).to(torch.int32)
+            for _ in range(tiles)
+        ]
+        operands[src1] = torch.randint(-40, 40, (2 * TILE,), generator=generator).to(
+            torch.int32
+        )
+    else:
+        operands = [
+            (torch.rand(2 * TILE, generator=generator) * 200 - 100).to(format_dict[fmt])
+            for _ in range(tiles)
+        ]
+    op = BinarySfpu(mathop, src0, src1, dst)
+    kwargs = dict(twos_complement=True) if fmt == DataFormat.Int32 else {}
+    granular = _binary_sfpu(op, operands, fmt, SfpuModel.Granular, **kwargs)
+    simplified = _binary_sfpu(op, operands, fmt, SfpuModel.Simplified, **kwargs)
+    assert torch.equal(granular, simplified)
+
+
+@pytest.mark.parametrize(
+    "kwargs, match",
+    [
+        (
+            dict(mathop=MathOperation.SfpuElwadd, vector_mode=VectorMode.C),
+            "not modelled",
+        ),
+        (dict(mathop=MathOperation.SfpuElwdiv, bcast=BroadcastType.Column), "bcast"),
+        (
+            dict(mathop=MathOperation.SfpuElwmul, rounding=DstRoundingMode.NearestEven),
+            "rounds by its kernel",
+        ),
+        (dict(mathop=MathOperation.SfpuGcd, sign_magnitude=True), "sign-magnitude"),
+        (dict(mathop=MathOperation.SfpuMask, src0=0, src1=2, dst=0), "src0 \\+ 1"),
+    ],
+    ids=["vector_mode", "bcast", "rounding", "sign_magnitude", "mask_layout"],
+)
+def test_binary_sfpu_refuses_what_its_kernel_does_not_do(kwargs, match):
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match=match
+    ):  # allow-pytest.raises: host-only test
+        BinarySfpu(**kwargs)
+
 
 def _on_srcs(op, operands, fmt, model=SfpuModel.Granular, out=None, trace=None):
     """`operands` unpacked to SrcS as `fmt`, the op, and the pack from SrcS."""
