@@ -245,6 +245,27 @@ const m2::KernelSpecName KERNEL_OUT_DRAIN{"out_drain"};  // Program A: credit-on
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 
+void to_sfpu_activation_defines(
+    const unary::UnaryWithParam& activation, DataType dtype, std::map<std::string, std::string>& defines) {
+    const auto op = unary::utils::get_quasar_sfpu_op(activation, dtype);
+    TT_FATAL(op.has_value(), "Quasar conv: fused activation {} has no 2.0 SFPU op", activation.op_type);
+    // The arguments of the one call `key` holds, written `name<...>(arguments);`.
+    const auto arguments = [&](const std::string& key) {
+        const std::string call = defines.extract(key).mapped();
+        const auto open = call.find('(');
+        TT_FATAL(open != std::string::npos && call.ends_with(");"), "Expected one call, got \"{}\"", call);
+        return call.substr(open + 1, call.size() - open - 3);
+    };
+    std::string tile_args = arguments("SFPU_OP_FUNC_ACTIVATION");
+    TT_FATAL(tile_args == "i" || tile_args.starts_with("i, "), "Expected a call on tile i, got \"{}\"", tile_args);
+    if (!op->values.empty()) {
+        tile_args += ", " + op->values;
+    }
+    defines["SFPU_ACTIVATION_OP"] = op->tag;
+    defines["SFPU_ACTIVATION_INIT_ARGS"] = arguments("SFPU_OP_INIT_ACTIVATION");
+    defines["SFPU_ACTIVATION_TILE_ARGS"] = tile_args;
+}
+
 // [#48552] Per-kernel runtime-arg population helpers, extracted from create_program_artifacts to keep its
 // clang-tidy cognitive complexity under threshold. Pure code motion: each fills the per-kernel run-args map
 // that the orchestration function then moves into ProgramRunArgs; no logic changes. Namespace scope here
@@ -1434,6 +1455,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         // dtype.
         compute_defines.merge(ttnn::operations::unary::utils::get_defines(
             fused_activation.value().op_type, fused_activation.value().params, "ACTIVATION", "i", output.dtype()));
+        to_sfpu_activation_defines(fused_activation.value(), output.dtype(), compute_defines);
     }
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
         device->arch(), output_cores.num_cores(), compute_defines, ttnn::get_throttle_level(compute_kernel_config));

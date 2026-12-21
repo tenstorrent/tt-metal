@@ -9,6 +9,15 @@
 
 namespace ttnn::prim::qsr {
 
+// Rewrites the legacy SFPU_OP_INIT_ACTIVATION / SFPU_OP_FUNC_ACTIVATION calls that unary::utils::get_defines put in
+// `defines` into the 2.0 conv kernel's SFPU_ACTIVATION_OP (the ckernel::op tag), SFPU_ACTIVATION_INIT_ARGS and
+// SFPU_ACTIVATION_TILE_ARGS (the same call arguments, tile index first), so the kernel gets the same values.
+// `dtype` is the activation's input dtype; an activation with no 2.0 SFPU op is a TT_FATAL.
+void to_sfpu_activation_defines(
+    const ttnn::operations::unary::UnaryWithParam& activation,
+    DataType dtype,
+    std::map<std::string, std::string>& defines);
+
 struct Conv2dShardedProgramFactory {
     // Metal 2.0 factory entry point.  Builds the immutable ProgramSpec + mutable
     // ProgramRunArgs (paired in ProgramArtifacts) for the non-width-sharded conv2d

@@ -2,856 +2,302 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Metal 2.0 fork of conv_bmm_tilize.cpp (conv2d block-matmul + tilize compute kernel).
+// Conv tilize + matmul on the 2.0 compute API (Quasar sharded conv: ResNet 3x3 convs, the stem, strided 1x1).
 //
-// The algorithm body is identical to the legacy kernel; only the host-binding surface is migrated:
-//   - CB-index CTAs -> dfb:: tokens (act / weights / act_row_major / act_tilized / matmul_partials /
-//     out / bias; act_second_reader gated behind SPLIT_READER)
-//   - remaining positional CTAs -> get_arg(args::name)
-//   - the check_skip_compute RTA -> get_arg(args::skip_compute)
-//   - experimental::CB -> DataflowBuffer (kernel_main + helper signatures)
-//   - in-place matmul-partials accumulate: on WH/BH it rewinds the partials CB's fifo_rd_ptr/fifo_wr_ptr
-//     to re-accumulate in the same L1; on Quasar (no cb_interface) it snapshots/restores the equivalent
-//     g_dfb_interface ring position (see the PARTIALS_* macros below).
-//
-// This fork is bound by the Metal 2.0 width-sharded factory and the non-overlap paths of the
-// sharded factory (height-sharded; block-sharded without split_reader_cb_shared).  The split-reader
-// activation-reuse / shared-overlap paths are gated by SPLIT_READER / ACTIVATION_REUSE defines.
-// The legacy conv_bmm_tilize.cpp this was forked from has since been removed (it had no remaining
-// consumer once both quasar conv2d factories moved to this fork); see git history for the original.
+// Per output block, for each K chunk (one filter row of the im2col window, or the whole window):
+//   1. Tilize the chunk's row-major activation sticks into act_tilized. Height-sharded: every chunk, from act.
+//      Block-sharded: every in0_nblocks_w_tilize chunks, from act_row_major; the reader mcasts it back as act.
+//   2. Matmul the chunk. Chunks before the last pack each subblock into the partials DFB: chunk 0 overwrites,
+//      later chunks L1-accumulate onto the same reserved tiles (with or without packer_l1_acc). The last chunk
+//      seeds Dest with partials + bias row (a plain copy without bias; the bias row alone with one chunk), adds its
+//      matmul on top and packs to out with packer ReLU. There is no separate bias pass.
+// out is the borrowed output shard and this kernel is its only producer and consumer, so each block is popped
+// once it is packed (the data stays in place). skip_compute cores tilize and drain their activation only.
+// untilize_out untilizes the final subblocks from Dest straight into out.
+// SFPU_ACTIVATION_OP: the SFPU thread applies that op (with SFPU_ACTIVATION_INIT_ARGS / SFPU_ACTIVATION_TILE_ARGS,
+// the legacy SFPU_OP_*_ACTIVATION call arguments) to each final subblock in Dest under a MATH loan, before
+// tile_regs_commit, where the legacy kernel ran SFPU_OP_FUNC_ACTIVATION.
+// Not expressible in 2.0 yet (compile error): untilize_out with packer ReLU, partials aliased onto the output.
+// SPLIT_READER / ACTIVATION_REUSE are forced off on Quasar.
 
 #include <cstdint>
 
-#include "internal/mod_div_lib.h"
-#include "api/compute/bcast.h"
-#include "api/compute/eltwise_unary/sfpu_split_includes.h"
-#include "api/compute/matmul.h"
-#include "api/compute/pack_untilize.h"
-#include "api/compute/tile_move_copy.h"
-#include "api/compute/tilize.h"
+#include "api/compute/common.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/experimental/2_0/bcast.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/matmul.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/compute/experimental/2_0/pack_untilize.h"
+#include "api/compute/experimental/2_0/reg_api.h"
+#include "api/compute/experimental/2_0/sfpu.h"
+#include "api/compute/experimental/2_0/tile_move_copy.h"
+#include "api/compute/experimental/2_0/tilize.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/llk_operand_from_tokens.h"
 #include "experimental/kernel_args.h"
-#include "ttnn/cpp/ttnn/kernel_lib/tilize_helpers.hpp"
-#include "ttnn/cpp/ttnn/kernel_lib/untilize_helpers.hpp"
-#include <ttnn/operations/pool/device/kernels/experimental_device_api.hpp>
 
-// In-place matmul-partials accumulate: re-accumulate each inner-K block into the SAME L1 region by
-// "rewinding" the partials buffer's producer/consumer position back to the start of the output block.
-//
-// On WH/BH that is a save/restore of the partials CB's fifo_rd_ptr/fifo_wr_ptr. Quasar compute has no
-// cb_interface (it tracks DFB state in g_dfb_interface), so the equivalent position is the DFB ring
-// state: tc_slots[].wr_entry_idx / rd_entry_idx (plus wr_entry_ptr for the packer); the byte offset is derived
-// from it. Those advance only via dfb_advance_slot() on push_back/pop_front, so
-// snapshotting and restoring them reproduces the rewind exactly. The PARTIALS_* macros below abstract
-// the two arches; the *_WR/_RD variants are only ever expanded inside PACK()/UNPACK(); the _WR ones also
-// touch wr_entry_ptr, which only exists on the pack TRISC.
-#ifdef ARCH_QUASAR
-struct QsrDfbRingPos {
-    uint16_t entry_idx[dfb::MAX_NUM_TILE_COUNTERS_TO_RR];
-    uint16_t offset[dfb::MAX_NUM_TILE_COUNTERS_TO_RR];
-    uint16_t entry_ptr;  // packer in-order tile offset (wr_entry_ptr); unused on the read side
-    uint8_t tc_idx;
-};
-using PartialsRingPos = QsrDfbRingPos;
-// Quasar has no evil_set_*; snapshot/restore the DFB ring via get_local_dfb_interface.
-// Macros take a DataflowBuffer so call sites match the WH/BH evil_* path.
-// [#48552] f6b15a widened DFBTCSlot.ring_size to uint32 and REMOVED wr_offset/rd_offset -- the cursor
-// byte-offset is now DERIVED from the entry cursor (dfb_slot_cursor_offset_units). The partials-rewind
-// snapshot/restore therefore only needs that cursor; restoring it restores the derived offset.
-// (PartialsRingPos.offset[] is now unused.)
-#define QSR_SNAPSHOT_WR(pos, dfb)                                         \
-    do {                                                                  \
-        LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
-        for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            (pos).entry_idx[_qi] = _qd.tc_slots[_qi].wr_entry_idx;        \
-        }                                                                 \
-        (pos).entry_ptr = _qd.wr_entry_ptr;                               \
-        (pos).tc_idx = _qd.tc_idx;                                        \
-    } while (0)
-#define QSR_RESTORE_WR(pos, dfb)                                          \
-    do {                                                                  \
-        LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
-        for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            _qd.tc_slots[_qi].wr_entry_idx = (pos).entry_idx[_qi];        \
-        }                                                                 \
-        _qd.wr_entry_ptr = (pos).entry_ptr;                               \
-        _qd.tc_idx = (pos).tc_idx;                                        \
-    } while (0)
-#define QSR_SNAPSHOT_RD(pos, dfb)                                         \
-    do {                                                                  \
-        LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
-        for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            (pos).entry_idx[_qi] = _qd.tc_slots[_qi].rd_entry_idx;        \
-        }                                                                 \
-        (pos).tc_idx = _qd.tc_idx;                                        \
-    } while (0)
-#define QSR_RESTORE_RD(pos, dfb)                                          \
-    do {                                                                  \
-        LocalDFBInterface& _qd = get_local_dfb_interface((dfb).get_id()); \
-        for (uint8_t _qi = 0; _qi < _qd.num_tcs_to_rr; ++_qi) {           \
-            _qd.tc_slots[_qi].rd_entry_idx = (pos).entry_idx[_qi];        \
-        }                                                                 \
-        _qd.tc_idx = (pos).tc_idx;                                        \
-    } while (0)
-#define SAVE_PARTIALS_WR(var, dfb) \
-    PartialsRingPos var;           \
-    QSR_SNAPSHOT_WR(var, dfb)
-#define SAVE_PARTIALS_RD(var, dfb) \
-    PartialsRingPos var;           \
-    QSR_SNAPSHOT_RD(var, dfb)
-#define RESAVE_PARTIALS_WR(var, dfb) QSR_SNAPSHOT_WR(var, dfb)
-#define RESAVE_PARTIALS_RD(var, dfb) QSR_SNAPSHOT_RD(var, dfb)
-#define RESTORE_PARTIALS_WR(var, dfb) QSR_RESTORE_WR(var, dfb)
-#define RESTORE_PARTIALS_RD(var, dfb) QSR_RESTORE_RD(var, dfb)
-#else
-// WH/BH: rewind via DataflowBuffer get_*/evil_set_* (do not poke local_cb_interface directly).
-using PartialsRingPos = uint32_t;
-#define SAVE_PARTIALS_WR(var, dfb) uint32_t var = (dfb).get_write_ptr()
-#define SAVE_PARTIALS_RD(var, dfb) uint32_t var = (dfb).get_read_ptr()
-#define RESAVE_PARTIALS_WR(var, dfb) var = (dfb).get_write_ptr()
-#define RESAVE_PARTIALS_RD(var, dfb) var = (dfb).get_read_ptr()
-#define RESTORE_PARTIALS_WR(var, dfb) (dfb).evil_set_write_ptr(var)
-#define RESTORE_PARTIALS_RD(var, dfb) (dfb).evil_set_read_ptr(var)
+namespace ex = ckernel::experimental;
+
+#if defined(SPLIT_READER) || defined(ACTIVATION_REUSE)
+#error "2.0 conv: the split reader / activation reuse is not ported (forced off on Quasar)"
+#endif
+#ifdef SFPU_OP_INIT_ACTIVATION
+#error "2.0 conv: the host passes the activation as SFPU_ACTIVATION_OP (to_sfpu_activation_defines)"
 #endif
 
-#ifdef SPLIT_READER
-template <
-    uint32_t in_block_w,
-    uint32_t in_cb_id,
-    uint32_t out_cb_id,
-    bool init_tilize = true,
-    bool uninit_tilize = true,
-    compute_kernel_lib::tilize_config::RemapMode remap_mode = compute_kernel_lib::tilize_config::RemapMode::Configure,
-    typename InDFB,
-    typename OutDFB>
-__attribute__((noinline)) void tilize_in(
-#else
-template <
-    uint32_t in_block_w,
-    uint32_t in_cb_id,
-    uint32_t out_cb_id,
-    bool init_tilize = true,
-    bool uninit_tilize = true,
-    compute_kernel_lib::tilize_config::RemapMode remap_mode = compute_kernel_lib::tilize_config::RemapMode::Configure,
-    typename InDFB,
-    typename OutDFB>
-void tilize_in(
-#endif
-    InDFB& in_cb, OutDFB& out_cb, uint32_t in_num_subblocks) {
-    constexpr compute_kernel_lib::tilize_config::InitUninitMode init_uninit_mode =
-        init_tilize ? (uninit_tilize ? compute_kernel_lib::tilize_config::InitUninitMode::InitAndUninit
-                                     : compute_kernel_lib::tilize_config::InitUninitMode::InitOnly)
-                    : (uninit_tilize ? compute_kernel_lib::tilize_config::InitUninitMode::UninitOnly
-                                     : compute_kernel_lib::tilize_config::InitUninitMode::Neither);
-    constexpr auto reconfig_mode =
-        init_tilize ? compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::UnpackReconfigure
-                    : compute_kernel_lib::tilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure;
-    compute_kernel_lib::tilize<
-        in_block_w,
-        in_cb_id,
-        out_cb_id,
-        init_uninit_mode,
-        compute_kernel_lib::tilize_config::WaitMode::WaitBlock,
-        reconfig_mode,
-        compute_kernel_lib::tilize_config::Fp32Mode::Fast,
-        remap_mode>(in_cb, out_cb, in_num_subblocks);
-}  // tilize_in()
-
-template <uint32_t in_cb_id, uint32_t in_block_w, uint32_t out_cb_id, typename DFBIn>
-inline void tilize_single_block(DFBIn& in_cb) {
-    ASSERT(in_cb.get_id() == in_cb_id);
-    in_cb.wait_front(in_block_w);
-    fast_tilize_block(in_cb_id, in_block_w, out_cb_id);
-    in_cb.pop_front(in_block_w);
-}
-
-template <uint32_t window_reuse_offset, typename DFBIn>
-inline uint32_t update_in_cb(DFBIn& in_cb, uint32_t in_cb_addr) {
-#ifndef ARCH_QUASAR  // activation_reuse/split_reader path is off for resnet; dead on Quasar (no cb_interface)
-    UNPACK((in_cb.evil_set_read_ptr(in_cb_addr)));
-#endif
-    return in_cb_addr + window_reuse_offset;
-}
-
-template <
-    uint32_t in_cb_id,
-    uint32_t in_block_w,
-    uint32_t out_cb_id,
-    uint32_t tilized_cb_row_offset,
-    typename DFBIn,
-    typename DFBOut>
-inline void tilize_single_block_with_out_cb_update(DFBIn& in_cb, DFBOut& out_cb, uint32_t& out_cb_addr) {
-    ASSERT(in_cb.get_id() == in_cb_id);
-    ASSERT(out_cb.get_id() == out_cb_id);
-#ifndef ARCH_QUASAR  // activation_reuse/split_reader path is off for resnet; dead on Quasar (no cb_interface)
-    PACK((out_cb.evil_set_write_ptr(out_cb_addr)));
-#endif
-    PACK((out_cb_addr += tilized_cb_row_offset));
-    tilize_single_block<in_cb_id, in_block_w, out_cb_id>(in_cb);
-}
-
-template <
-    uint32_t in1_cb_id,
-    uint32_t in2_cb_id,
-    uint32_t in_block_w,
-    uint32_t in1_num_subblocks,
-    uint32_t in2_num_subblocks,
-    uint32_t out_cb_id,
-    uint32_t out_cb_tiles,
-    uint32_t window_reuse_offset,
-    uint32_t tilized_cb_row_offset,
-    uint32_t tilized_cb_second_reader_offset,
-    uint32_t image_width_in_tiles,
-    typename DFBIn1,
-    typename DFBIn2,
-    typename DFBOut>
-inline void tilize_in_reuse_split_reader(
-    DFBIn1& in1_cb,
-    DFBIn2& in2_cb,
-    DFBOut& out_cb,
-    uint32_t act_cb_start_address,
-    uint32_t act_cb_second_reader_start_address) {
-    ASSERT(in1_cb.get_id() == in1_cb_id);
-    ASSERT(in2_cb.get_id() == in2_cb_id);
-    ASSERT(out_cb.get_id() == out_cb_id);
-    out_cb.reserve_back(out_cb_tiles);
-    fast_tilize_init_with_dt(in1_cb_id, in_block_w, out_cb_id);
-
-    uint32_t in1_cb_addr = act_cb_start_address;
-    uint32_t in2_cb_addr = act_cb_second_reader_start_address;
-
-    uint32_t out_cb_addr, out_cb_addr_second_reader, out_cb_addr_init = 0;
-#ifndef ARCH_QUASAR  // activation_reuse/split_reader path is off for resnet; dead on Quasar (no cb_interface)
-    PACK((out_cb_addr_init = out_cb.get_write_ptr()));
-#endif
-    PACK((out_cb_addr = out_cb_addr_init));
-    PACK((out_cb_addr_second_reader = out_cb_addr_init + tilized_cb_second_reader_offset));
-
-    constexpr uint32_t min_num_subblocks =
-        in1_num_subblocks > in2_num_subblocks ? in2_num_subblocks : in1_num_subblocks;
-    constexpr uint32_t min_num_image_rows = min_num_subblocks / image_width_in_tiles;
-    constexpr uint32_t leftover_in1 = in1_num_subblocks - min_num_image_rows * image_width_in_tiles;
-    constexpr uint32_t leftover_in2 = in2_num_subblocks - min_num_image_rows * image_width_in_tiles;
-    constexpr uint32_t max_leftover = leftover_in1 > leftover_in2 ? leftover_in1 : leftover_in2;
-
-    for (uint32_t image_row = 0; image_row < min_num_image_rows; ++image_row) {
-        in1_cb_addr = update_in_cb<window_reuse_offset>(in1_cb, in1_cb_addr);
-        in2_cb_addr = update_in_cb<window_reuse_offset>(in2_cb, in2_cb_addr);
-        for (uint32_t image_col = 0; image_col < image_width_in_tiles; ++image_col) {
-            tilize_single_block_with_out_cb_update<in1_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in1_cb, out_cb, out_cb_addr);
-            tilize_single_block_with_out_cb_update<in2_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in2_cb, out_cb, out_cb_addr_second_reader);
-        }
+// Tilizes `rows` rows of KT row-major tiles from `in` into `out`, one row per DFB handoff.
+template <std::uint32_t KT, std::uint32_t rows, class In, class Out, class DIn, class DOut>
+inline void tilize_rows(DIn& in, DOut& out) {
+    ex::tilize_init<KT>(in.template front<In>(), out.template back<Out>());
+    for (std::uint32_t r = 0; r < rows; ++r) {
+        in.wait_front(KT);
+        out.reserve_back(KT);
+        ex::tilize_block<KT>(in.template front<In>(), out.template back<Out>());  // the unpack between wait and pop
+        out.push_back(KT);
+        in.pop_front(KT);
     }
-
-    in1_cb_addr = update_in_cb<window_reuse_offset>(in1_cb, in1_cb_addr);
-    in2_cb_addr = update_in_cb<window_reuse_offset>(in2_cb, in2_cb_addr);
-    for (uint32_t image_col = 0; image_col < max_leftover; ++image_col) {
-        if (image_col < leftover_in1) {
-            tilize_single_block_with_out_cb_update<in1_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in1_cb, out_cb, out_cb_addr);
-
-            if (image_col == image_width_in_tiles - 1) {
-                in1_cb_addr = update_in_cb<window_reuse_offset>(in1_cb, in1_cb_addr);
-            }
-        }
-
-        if (image_col < leftover_in2) {
-            tilize_single_block_with_out_cb_update<in2_cb_id, in_block_w, out_cb_id, tilized_cb_row_offset>(
-                in2_cb, out_cb, out_cb_addr_second_reader);
-
-            if (image_col == image_width_in_tiles - 1) {
-                in2_cb_addr = update_in_cb<window_reuse_offset>(in2_cb, in2_cb_addr);
-            }
-        }
-    }
-
-#ifndef ARCH_QUASAR  // activation_reuse/split_reader path is off for resnet; dead on Quasar (no cb_interface)
-    PACK((out_cb.evil_set_write_ptr(out_cb_addr_init)));
-#endif
-    out_cb.push_back(out_cb_tiles);
-    fast_tilize_uninit(in2_cb_id, out_cb_id, in_block_w);
 }
 
-template <uint32_t out_subblock_w, uint32_t out_block_w, typename DFBInterm, typename DFBOut>
-inline void reblock_and_untilize(
-    DFBInterm& interm_cb,
-    DFBOut& out_cb,
-    uint32_t num_out_subblocks_in_col,
-    uint32_t out_subblock_num_tiles,
-    uint32_t out_subblock_h) {
-    const uint32_t interm_cb_id = interm_cb.get_id();
-    const uint32_t out_cb_id = out_cb.get_id();
-    uint32_t num_tiles_in_row_of_subblocks = mulsi3(out_subblock_num_tiles, num_out_subblocks_in_col);
-    interm_cb.wait_front(num_tiles_in_row_of_subblocks);
-    uint32_t within_block_index = 0;
-    for (uint32_t h = 0; h < out_subblock_h; h++) {
-        uint32_t block_offset = 0;
-        out_cb.reserve_back(out_block_w);
-        for (uint32_t n = 0; n < num_out_subblocks_in_col; n++) {
-            tile_regs_acquire();
-            for (uint32_t w = 0; w < out_subblock_w; w++) {
-                uint32_t tile_index = block_offset + within_block_index + w;
-                copy_tile(interm_cb_id, tile_index, w);
-            }
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_untilize_dest<out_subblock_w, out_block_w>(out_cb_id, 1, n);
-            tile_regs_release();
-            block_offset += out_subblock_num_tiles;
-        }
-        out_cb.push_back(out_block_w);
-        within_block_index += out_subblock_w;
+// Copies an SW x SH block of `src` from tile `start` into Dest slots 0.. (a 32-bit format goes straight to Dest).
+template <std::uint32_t SW, std::uint32_t SH, class Op>
+inline void copy_to_dest(Op src, std::uint32_t start) {
+    if constexpr (ex::llk_direct_path_format<Op::descriptor.format, DST_ACCUM_MODE>()) {
+        ex::copy_direct_to_dest_init(src);
+        ex::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+        ex::copy_direct_to_dest_block<SW, SH>(src, start);
+        ex::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+    } else {
+        ex::copy_src_to_dest_init(src);
+        ex::copy_src_to_dest_block<SW, SH>(src, start);
     }
-    interm_cb.pop_front(num_tiles_in_row_of_subblocks);
+}
+
+// Drops the waited front of `buf`: Quasar needs an unpack between the wait and the pop, so copy one tile to Dest.
+template <class Op, class D>
+inline void drop_front(D& buf, std::uint32_t n) {
+    buf.wait_front(n);
+    ex::copy_src_to_dest_init(buf.template front<Op>());
+    ckernel::tile_regs_acquire();
+    ex::copy_src_to_dest_tile(buf.template front<Op>(), 0, 0);
+    ckernel::tile_regs_commit();
+    ckernel::tile_regs_wait();
+    ckernel::tile_regs_release();
+    buf.pop_front(n);
 }
 
 void kernel_main() {
-    constexpr uint32_t in0_block_w = get_arg(args::in0_block_w);
-    constexpr uint32_t in0_num_subblocks = get_arg(args::in0_num_subblocks);
-    constexpr uint32_t in0_block_num_tiles = get_arg(args::in0_block_num_tiles);
-    constexpr uint32_t in0_subblock_num_tiles = get_arg(args::in0_subblock_num_tiles);
-    constexpr uint32_t reader_num_h_subblocks = get_arg(args::reader_num_h_subblocks);
-    constexpr uint32_t in1_num_subblocks = get_arg(args::in1_num_subblocks);
-    constexpr uint32_t in1_block_num_tiles = get_arg(args::in1_block_num_tiles);
-    constexpr uint32_t in1_block_w = get_arg(args::in1_block_w);
-    constexpr uint32_t in0_num_blocks_h = get_arg(args::in0_num_blocks_h);
-    constexpr uint32_t in0_num_blocks_w = get_arg(args::in0_num_blocks_w);
-    constexpr uint32_t in1_num_blocks_w = get_arg(args::in1_num_blocks_w);
-    constexpr uint32_t out_subblock_h = get_arg(args::out_subblock_h);
-    constexpr uint32_t out_subblock_w = get_arg(args::out_subblock_w);
-    constexpr uint32_t out_subblock_num_tiles = get_arg(args::out_subblock_num_tiles);
+    constexpr std::uint32_t KT = get_arg(args::in0_block_w);  // K tiles per chunk
+    constexpr std::uint32_t in0_num_subblocks = get_arg(args::in0_num_subblocks);
+    constexpr std::uint32_t in0_block_num_tiles = get_arg(args::in0_block_num_tiles);
+    constexpr std::uint32_t in0_subblock_num_tiles = get_arg(args::in0_subblock_num_tiles);
+    constexpr std::uint32_t tilize_rows_per_chunk = get_arg(args::reader_num_h_subblocks);
+    constexpr std::uint32_t in1_num_subblocks = get_arg(args::in1_num_subblocks);
+    constexpr std::uint32_t in1_block_num_tiles = get_arg(args::in1_block_num_tiles);
+    constexpr std::uint32_t in1_block_w = get_arg(args::in1_block_w);
+    constexpr std::uint32_t num_blocks_h = get_arg(args::in0_num_blocks_h);
+    constexpr std::uint32_t NUM_K = get_arg(args::in0_num_blocks_w);
+    constexpr std::uint32_t num_blocks_w = get_arg(args::in1_num_blocks_w);
+    constexpr std::uint32_t SH = get_arg(args::out_subblock_h);
+    constexpr std::uint32_t SW = get_arg(args::out_subblock_w);
+    constexpr std::uint32_t SUB = get_arg(args::out_subblock_num_tiles);
+    constexpr std::uint32_t nchunks_per_tilize = get_arg(args::in0_nblocks_w_tilize);
     constexpr bool height_sharded = get_arg(args::height_sharded);
-    constexpr bool untilize_out = get_arg(args::untilize_out);
-#ifdef SKIP_ACT_MCAST
-    // Block-sharded with the act mcast skipped: there is no ACT DFB; the matmul reads the block this kernel
-    // just tilized into ACT_TILIZED (the legacy factory overlapped ACT onto ACT_TILIZED for this case).
-    constexpr uint32_t in0_cb_id = dfb::act_tilized;
-#else
-    constexpr uint32_t in0_cb_id = dfb::act;
-#endif
-    constexpr uint32_t in1_cb_id = dfb::weights;
-    // in0_pretilize_cb_id is the row-major tilize input, used only on the !height_sharded (mcast) path.
-    // The factory binds dfb::act_row_major and defines HAS_ACT_ROW_MAJOR only on that path; on the
-    // height-sharded path there is no act_row_major DFB (compute tilizes dfb::act directly), so alias it
-    // to dfb::act — the value is unused there because the `if constexpr (!height_sharded)` branch that
-    // references it is discarded.
+    constexpr bool UNTILIZE = get_arg(args::untilize_out);
+    constexpr ex::Relu RELU = get_arg(args::pack_relu) ? ex::Relu::Zero : ex::Relu::None;
+    constexpr std::uint32_t OUT_W = SW * in1_num_subblocks;
+    constexpr std::uint32_t OUT_BLK = in0_num_subblocks * in1_num_subblocks * SUB;
+    static_assert(!get_arg(args::split_reader) && !get_arg(args::activation_reuse), "2.0 conv: split reader");
+    static_assert(!get_arg(args::partials_cb_uses_output), "2.0 conv: partials aliased onto the output");
+    static_assert(!(UNTILIZE && RELU == ex::Relu::Zero), "2.0 conv: untilize_out with packer ReLU");
+    static_assert(in0_subblock_num_tiles == SH * KT && SUB == SW * SH, "2.0 conv: subblock shape");
+    static_assert(in0_block_num_tiles == tilize_rows_per_chunk * KT, "2.0 conv: one tilized chunk is one in0 block");
+
+    // Tilize source -> act_tilized; the matmul reads act_tilized (height-sharded, or block-sharded without the act
+    // mcast) or the mcast act (block-sharded).
 #ifdef HAS_ACT_ROW_MAJOR
-    constexpr uint32_t in0_pretilize_cb_id = dfb::act_row_major;
+    static_assert(!height_sharded);
+    using ActRM = LLKOperandFrom<dfb::act_row_major>;
+    DataflowBuffer act_rm(dfb::act_row_major);
 #else
-    constexpr uint32_t in0_pretilize_cb_id = dfb::act;
+    static_assert(height_sharded, "2.0 conv: block-sharded binds act_row_major");
+    using ActRM = LLKOperandFrom<dfb::act>;
+    DataflowBuffer act_rm(dfb::act);
 #endif
-#ifdef SPLIT_READER
-    constexpr uint32_t in0_cb_second_reader_id = dfb::act_second_reader;
+    using Tilized = LLKOperandFrom<dfb::act_tilized>;
+    DataflowBuffer tilized(dfb::act_tilized);
+#if defined(HAS_ACT_ROW_MAJOR) && !defined(SKIP_ACT_MCAST)
+    using In0 = LLKOperandFrom<dfb::act>;
+    DataflowBuffer act(dfb::act);
+    auto& in0 = act;
+#else
+    using In0 = Tilized;
+    auto& in0 = tilized;  // one object per buffer: the tilize producer and the matmul consumer share its state
 #endif
-    constexpr uint32_t matmul_partials_cb = dfb::matmul_partials;
-    constexpr uint32_t tilized_in0_cb_id = dfb::act_tilized;
-    constexpr uint32_t out_cb_id = dfb::out;
-    constexpr bool partials_cb_uses_output = get_arg(args::partials_cb_uses_output);
-    constexpr uint32_t in0_nblocks_w_tilize = get_arg(args::in0_nblocks_w_tilize);
-    constexpr bool pack_relu = get_arg(args::pack_relu);
-    constexpr bool packer_untilize = get_arg(args::packer_untilize);
-    constexpr bool packer_l1_acc = get_arg(args::packer_l1_acc);
-    constexpr bool fuse_bias = get_arg(args::fuse_bias);
-    constexpr bool split_reader = get_arg(args::split_reader);
-    constexpr bool activation_reuse = get_arg(args::activation_reuse);
+    using In1 = LLKOperandFrom<dfb::weights>;
+    using Part = LLKOperandFrom<dfb::matmul_partials>;
+    using Out = LLKOperandFrom<dfb::out>;
+    DataflowBuffer in1(dfb::weights);
+    DataflowBuffer part(dfb::matmul_partials);
+    DataflowBuffer out(dfb::out);
 
-    constexpr uint32_t image_width_in_tiles = get_arg(args::image_width_in_tiles);
-    constexpr uint32_t window_reuse_offset = get_arg(args::window_reuse_offset);
-    constexpr uint32_t tilized_cb_row_offset = get_arg(args::tilized_cb_row_offset);
-    constexpr uint32_t tilized_cb_second_reader_offset = get_arg(args::tilized_cb_second_reader_offset);
-    constexpr bool split_reader_cb_shared = get_arg(args::split_reader_cb_shared) == 1;
-
-    constexpr uint32_t out_block_num_tiles = in0_num_subblocks * in1_num_subblocks * out_subblock_num_tiles;
-    constexpr uint32_t out_block_w = in1_block_w;
-    constexpr bool spill = in0_num_blocks_w > 1;
-
-    // QSR matmul-partials accumulation uses the SAME per-K-block idiom as WH/BH (reserve/pack/push per
-    // subblock, then wait_front/pop_front(out_block) + RESTORE the ring each non-last K-block). The tested
-    // Quasar L1-acc spill/reload kernel (#43990 multi_block_compute.cpp) proves this idiom works on Quasar:
-    // it is credit-BALANCED per block (pop frees the slot before the next reserve, so credit never
-    // over-posts), pop_front does not clear L1 (so pack_reconfig_l1_acc keeps summing into the same tiles),
-    // and the RESTORE only rewinds the L1 ring position (not credit) so accumulation re-targets the aliased
-    // output block. The earlier posted=392/acked=0 deadlock was the craq-sim sub-tile credit bug (since
-    // fixed), not a fundamental "no credit-rewind" limit, so no Quasar-specific partials path is needed.
-
-    constexpr uint32_t untilize_mode_out_cb_id = untilize_out ? matmul_partials_cb : out_cb_id;
-
-    [[maybe_unused]] uint32_t bias_block_offset = 0;
-    [[maybe_unused]] constexpr uint32_t bias_ntiles_w = get_arg(args::bias_ntiles_w);
 #ifdef FUSE_BIAS
-    constexpr uint32_t bias_cb_id = dfb::bias;
+    using Bias = LLKOperandFrom<dfb::bias>;
+    constexpr std::uint32_t bias_ntiles = get_arg(args::bias_ntiles_w);
+    DataflowBuffer bias(dfb::bias);
 #endif
-    constexpr uint32_t mm_out_cb_id = fuse_bias ? matmul_partials_cb : untilize_mode_out_cb_id;
-
-    constexpr uint32_t mm_in0_cb_id = height_sharded ? tilized_in0_cb_id : in0_cb_id;
-
-    constexpr uint32_t in0_num_subblocks_read_last =
-        (split_reader && !split_reader_cb_shared) ? reader_num_h_subblocks / 2 : 0;
-    constexpr uint32_t in0_num_subblocks_read = reader_num_h_subblocks - in0_num_subblocks_read_last;
-
-    DataflowBuffer cb_tilized_in0(tilized_in0_cb_id);
-#ifdef SKIP_ACT_MCAST
-    auto& cb_in0 = cb_tilized_in0;  // one object per DFB, so producer and consumer share its ring state
-#else
-    DataflowBuffer cb_in0(in0_cb_id);
-#endif
-#ifdef SPLIT_READER
-    DataflowBuffer cb_in0_second_reader(in0_cb_second_reader_id);
-#endif
-#ifdef HAS_ACT_ROW_MAJOR
-    DataflowBuffer cb_in0_pretilize(in0_pretilize_cb_id);
-#else
-    auto& cb_in0_pretilize = cb_in0;
-#endif
-    auto& cb_mm_in0 = height_sharded ? cb_tilized_in0 : cb_in0;
-    DataflowBuffer cb_in1(in1_cb_id);
-    DataflowBuffer cb_matmul_partials(matmul_partials_cb);
-    DataflowBuffer cb_out(out_cb_id);
-#ifdef FUSE_BIAS
-    DataflowBuffer cb_bias(bias_cb_id);
-#endif
-    auto& cb_untilize_mode_out = untilize_out ? cb_matmul_partials : cb_out;
-    auto& cb_mm_out = fuse_bias ? cb_matmul_partials : cb_untilize_mode_out;
-
-    [[maybe_unused]] const uint32_t out_cb_tiles =
-        activation_reuse ? in0_block_w * (in0_num_subblocks_read + in0_num_subblocks_read_last) : 0;
-    // activation_reuse base addresses (used only on the split_reader activation_reuse path, off for
-    // resnet). Quasar has no evil_set_*; the path is dead here, so source them as 0.
-#ifdef ARCH_QUASAR
-    [[maybe_unused]] uint32_t act_cb_start_address = 0;
-    [[maybe_unused]] const uint32_t tilized_cb_start_address = 0;
-#ifdef SPLIT_READER
-    [[maybe_unused]] const uint32_t act_cb_second_reader_start_address = 0;
-#endif
-#else
-    [[maybe_unused]] uint32_t act_cb_start_address = activation_reuse ? cb_in0.get_read_ptr() : 0;
-    [[maybe_unused]] const uint32_t tilized_cb_start_address = activation_reuse ? cb_tilized_in0.get_write_ptr() : 0;
-#ifdef SPLIT_READER
-    [[maybe_unused]] const uint32_t act_cb_second_reader_start_address =
-        activation_reuse ? cb_in0_second_reader.get_read_ptr() : 0;
-#endif
-#endif
-
 #ifdef CHECK_SKIP_COMPUTE
-    bool skip_compute = (bool)get_arg(args::skip_compute);
+    const bool skip_compute = get_arg(args::skip_compute);
+#else
+    constexpr bool skip_compute = false;
 #endif
 
-    compute_kernel_hw_startup<SrcOrder::Reverse>(mm_in0_cb_id, in1_cb_id, out_cb_id);
-    matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
-#ifdef SFPU_OP_INIT_ACTIVATION
-    SFPU_OP_INIT_ACTIVATION
-#endif
-    UNPACK(SAVE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials);)
-    PACK(SAVE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials);)
-    for (uint32_t in1_block_w_i = 0; in1_block_w_i < in1_num_blocks_w; ++in1_block_w_i) {
-        for (uint32_t in0_block_h_i = 0; in0_block_h_i < in0_num_blocks_h; ++in0_block_h_i) {
-            bool enable_reload = false;
-
-            if constexpr (pack_relu) {
-                pack_relu_config(ReluConfig::none());
-            }
-            if constexpr (partials_cb_uses_output) {
-                UNPACK(RESAVE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials);)
-                PACK(RESAVE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials);)
-            }
-            uint32_t curr_matmul_out_cb = matmul_partials_cb;
-            for (uint32_t in0_block_w_i = 0; in0_block_w_i < in0_num_blocks_w; ++in0_block_w_i) {
-                bool last_inner_dim_block = (in0_block_w_i == in0_num_blocks_w - 1);
-                if constexpr (!height_sharded) {
-                    if (in0_block_w_i % in0_nblocks_w_tilize == 0) {
-                        if constexpr (pack_relu && !fuse_bias) {
-                            if (last_inner_dim_block) {
-                                pack_relu_config(ReluConfig::none());
-                            }
-                        }
-                        if constexpr (packer_l1_acc) {
-                            pack_reconfig_data_format(curr_matmul_out_cb, tilized_in0_cb_id);
-                            pack_reconfig_l1_acc(0);
-                        }
-#ifdef ARCH_QUASAR
-                        pack_init(tilized_in0_cb_id);
-#endif
-                        tilize_in<
-                            in0_block_w,
-                            in0_pretilize_cb_id,
-                            tilized_in0_cb_id,
-                            true,
-                            !split_reader || split_reader_cb_shared,
-                            compute_kernel_lib::tilize_config::RemapMode::Configure>(
-                            cb_in0_pretilize, cb_tilized_in0, in0_num_subblocks_read);
-
-#ifdef SPLIT_READER
-                        if constexpr (split_reader && !split_reader_cb_shared) {
-                            tilize_in<in0_block_w, in0_cb_second_reader_id, tilized_in0_cb_id, false, true>(
-                                cb_in0_second_reader, cb_tilized_in0, in0_num_subblocks_read_last);
-                        }
-#endif
-                        reconfig_data_format(in0_pretilize_cb_id, in1_cb_id, in0_pretilize_cb_id, in0_cb_id);
-                        matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
-                    }
-                } else {
-                    if constexpr (pack_relu && !fuse_bias) {
-                        if (last_inner_dim_block) {
-                            pack_relu_config(ReluConfig::none());
-                        }
-                    }
-                    if constexpr (packer_l1_acc) {
-                        pack_reconfig_data_format(curr_matmul_out_cb, tilized_in0_cb_id);
-                        pack_reconfig_l1_acc(0);
-                    }
-#ifdef ARCH_QUASAR
-                    pack_init(tilized_in0_cb_id);
-#endif
-                    if constexpr (!activation_reuse) {
-                        tilize_in<in0_block_w, in0_cb_id, tilized_in0_cb_id, true, !split_reader>(
-                            cb_in0, cb_tilized_in0, in0_num_subblocks_read);
-                    }
-
-#ifdef SPLIT_READER
-                    if constexpr (split_reader) {
-                        if constexpr (!activation_reuse) {
-                            tilize_in<in0_block_w, in0_cb_second_reader_id, tilized_in0_cb_id, false, true>(
-                                cb_in0_second_reader, cb_tilized_in0, in0_num_subblocks_read_last);
-                        } else {
-#ifndef ARCH_QUASAR  // activation_reuse path is off for resnet; dead on Quasar (no evil_set_*)
-                            PACK((cb_tilized_in0.evil_set_write_ptr(tilized_cb_start_address)));
-#endif
-                            tilize_in_reuse_split_reader<
-                                in0_cb_id,
-                                in0_cb_second_reader_id,
-                                in0_block_w,
-                                in0_num_subblocks_read,
-                                in0_num_subblocks_read_last,
-                                tilized_in0_cb_id,
-                                out_cb_tiles,
-                                window_reuse_offset,
-                                tilized_cb_row_offset,
-                                tilized_cb_second_reader_offset,
-                                image_width_in_tiles>(
-                                cb_in0,
-                                cb_in0_second_reader,
-                                cb_tilized_in0,
-                                act_cb_start_address,
-                                act_cb_second_reader_start_address);
-                        }
-                    }
+    // matmul: in0 -> SrcB, in1 -> SrcA.
+    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.template front<In0>(), in1.front<In1>(), out.back<Out>());
+#ifdef SFPU_ACTIVATION_OP
+    namespace op = ckernel::op;
+    // No other SFPU init runs, so one init serves every call.
+    ex::sfpu_dest_init<SFPU_ACTIVATION_OP, Out::descriptor.shape>(SFPU_ACTIVATION_INIT_ARGS);
 #endif
 
-                    reconfig_data_format(in0_cb_id, in1_cb_id, in0_cb_id, mm_in0_cb_id);
-                    matmul_block_init(mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
+    for (std::uint32_t bw = 0; bw < num_blocks_w; ++bw) {
+        const std::uint32_t bias_col = bw * in1_block_w;  // the block's first bias tile
+        for (std::uint32_t bh = 0; bh < num_blocks_h; ++bh) {
+            for (std::uint32_t k = 0; k < NUM_K; ++k) {
+                if (height_sharded || k % nchunks_per_tilize == 0) {
+                    tilize_rows<KT, tilize_rows_per_chunk, ActRM, Tilized>(act_rm, tilized);
                 }
-
-                cb_mm_in0.wait_front(in0_block_num_tiles);
-
-                uint32_t in0_index_subblock_offset = 0;
-#ifdef CHECK_SKIP_COMPUTE
                 if (skip_compute) {
-                    // on the skip_compute path nothing unpacks cb_mm_in0 between the
-                    // wait_front above and this pop_front, so the bare pair would trap the Quasar unpacker
-                    // (POP_TILES races past WAIT_TILES). dummy_unpack() issues an UNPACR_NOP that orders POP
-                    // after WAIT; it reads nothing, no-op on WH/BH.
-                    dummy_unpack(mm_in0_cb_id);
-                    cb_mm_in0.pop_front(in0_block_num_tiles);
+                    drop_front<In0>(in0, in0_block_num_tiles);
                     continue;
                 }
+                const bool last = k == NUM_K - 1;
+                const bool reload = last && NUM_K > 1;
+                in0.wait_front(in0_block_num_tiles);
+                in1.wait_front(in1_block_num_tiles);
+#ifdef FUSE_BIAS
+                // Pushed once, after the first block's last weights chunk; resident for every block.
+                if (last && bw == 0 && bh == 0) {
+                    bias.wait_front(bias_ntiles);
+                }
 #endif
-
-                cb_in1.wait_front(in1_block_num_tiles);
-
-                if (last_inner_dim_block) {
-                    if constexpr (!fuse_bias) {
-                        if constexpr (pack_relu) {
-                            pack_relu_config(ReluConfig::zero());
-                        }
-                        curr_matmul_out_cb = mm_out_cb_id;
+                if constexpr (NUM_K > 1) {
+                    if (k == 0) {
+                        part.reserve_back(OUT_BLK);  // every chunk packs (and L1-accumulates) onto these tiles
                     }
                 }
-
-                if constexpr (packer_l1_acc) {
-                    pack_reconfig_data_format(curr_matmul_out_cb);
+                if (reload) {
+                    part.push_back(OUT_BLK);
+                    part.wait_front(OUT_BLK);
                 }
-#ifdef ARCH_QUASAR
-                pack_init(curr_matmul_out_cb);
-#endif
-                // (flushes) so the LAST marker seen before the PACR0_TILE_INC fault tells whether the faulting
-                // pack is the MATMUL (MMBLK) or the fuse_bias->OUT pack (BIASBLK). base is the current pack
-                for (uint32_t in0_subblock_i = 0; in0_subblock_i < in0_num_subblocks; ++in0_subblock_i) {
-                    uint32_t in1_index_subblock_offset = 0;
-                    for (uint32_t in1_subblock_i = 0; in1_subblock_i < in1_num_subblocks; ++in1_subblock_i) {
-                        if (enable_reload) {
-                            reconfig_data_format_srca(in1_cb_id, matmul_partials_cb);
-                            copy_init(matmul_partials_cb);
-                            cb_matmul_partials.wait_front(out_subblock_num_tiles);
-                            tile_regs_acquire();
-
-                            uint32_t start_dst_index = 0;
-                            uint32_t start_tile_index = 0;
-                            copy_block(matmul_partials_cb, start_tile_index, start_dst_index, out_subblock_num_tiles);
-
-                            cb_matmul_partials.pop_front(out_subblock_num_tiles);
-                            reconfig_data_format_srca(matmul_partials_cb, in1_cb_id);
-                            matmul_block_init(
-                                mm_in0_cb_id, in1_cb_id, false, out_subblock_w, out_subblock_h, in0_block_w);
-                        } else {
-                            tile_regs_acquire();
-                        }
-
-                        uint32_t dst_index = 0;
-                        uint32_t in0_index = in0_index_subblock_offset;
-                        uint32_t in1_index = in1_index_subblock_offset;
-                        // prints for (i0,i1) but MMMVOK does NOT, the MATH 0x19 is in that subblock's matmul_block.
-                        // Gated to the first height block (bsp1 faulted there, ~3 MMPACKs in).
-                        for (uint32_t inner_dim_idx = 0; inner_dim_idx < in0_block_w; inner_dim_idx++) {
-                            matmul_block(
-                                mm_in0_cb_id,
-                                in1_cb_id,
-                                in0_index,
-                                in1_index,
-                                dst_index,
-                                false,
-                                out_subblock_w,
-                                out_subblock_h,
-                                in0_block_w);
-                            in0_index++;
-                            in1_index += in1_block_w;
-                        }
-                        // [#48552] all MVMULs for this subblock completed (MATH survived the matmul_block loop).
-
-#ifdef SFPU_OP_INIT_ACTIVATION
-                        if constexpr (!fuse_bias) {
-                            if (last_inner_dim_block) {
-                                for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
-                                    SFPU_OP_FUNC_ACTIVATION
-                                }
-                            }
-                        }
-#endif
-                        tile_regs_commit();
-                        {
-                            auto pack_subblock_to = [&](auto& curr_out_cb) {
-                                curr_out_cb.reserve_back(out_subblock_num_tiles);
-                                tile_regs_wait();
-
-                                if constexpr (packer_l1_acc) {
-                                    if (in0_block_w_i == 0) {
-                                        pack_reconfig_l1_acc(0);
-                                    } else if (last_inner_dim_block) {
-                                        pack_reconfig_l1_acc(fuse_bias ? 1 : 0);
-                                    } else {
-                                        pack_reconfig_l1_acc(1);
-                                    }
-                                }
-
-                                uint32_t start_dst_index = 0;
-                                pack_block(start_dst_index, curr_matmul_out_cb, out_subblock_num_tiles);
-                                tile_regs_release();
-                                curr_out_cb.push_back(out_subblock_num_tiles);
-                            };
-                            if (curr_matmul_out_cb == matmul_partials_cb) {
-                                pack_subblock_to(cb_matmul_partials);
-                            } else {
-                                pack_subblock_to(cb_mm_out);
-                            }
-                        }
-
-                        in1_index_subblock_offset += out_subblock_w;
-                    }  // for in1_num_subblocks
-                    in0_index_subblock_offset += in0_subblock_num_tiles;
-                }
-
-                if (curr_matmul_out_cb == matmul_partials_cb) {
-                    if constexpr (!partials_cb_uses_output) {
-                        UNPACK(RESTORE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials);)
-                        PACK(RESTORE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials);)
-                    }
-                }
-                if constexpr (packer_l1_acc) {
-                    if constexpr (fuse_bias) {
-                        if (in0_block_w_i < in0_num_blocks_w - 1) {
-                            // a bare wait_front->pop_front traps the Quasar unpacker
-                            // (POP_TILES races past WAIT_TILES). dummy_unpack() issues an UNPACR_NOP that orders
-                            // POP after WAIT; it reads nothing and needs no reconfig/re-init (replaces the old
-                            // copy_tile drain idiom). No-op on WH/BH.
-                            cb_matmul_partials.wait_front(out_block_num_tiles);
-                            dummy_unpack(matmul_partials_cb);
-                            cb_matmul_partials.pop_front(out_block_num_tiles);
-                            if constexpr (spill) {
-                                UNPACK(RESTORE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials));
-                                PACK(RESTORE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials));
-                            }
-                        }
-                        enable_reload = false;
+                if (last) {
+                    if constexpr (UNTILIZE) {
+                        out.reserve_back(OUT_BLK);
+                        ex::pack_untilize_dest_init<SW, OUT_W>(out.back<Out>());
                     } else {
-                        if (in0_block_w_i < in0_num_blocks_w - 2) {
-                            // dummy_unpack() orders POP after WAIT via an UNPACR_NOP. No-op on WH/BH.
-                            cb_matmul_partials.wait_front(out_block_num_tiles);
-                            dummy_unpack(matmul_partials_cb);
-                            cb_matmul_partials.pop_front(out_block_num_tiles);
-                            if constexpr (spill) {
-                                UNPACK(RESTORE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials));
-                                PACK(RESTORE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials));
-                            }
-                        }
-                        if (in0_block_w_i == in0_num_blocks_w - 2) {
-                            enable_reload = true;
-                        }
+                        ex::pack_init<RELU>(out.back<Out>());  // also clears L1 acc
                     }
                 } else {
-                    if constexpr (spill) {
-                        enable_reload = true;
+                    ex::pack_init(part.back<Part>());
+                    ex::pack_reconfig_l1_acc(k > 0);
+                }
+                ex::matmul_block_init<SW, SH, KT>(in0.template front<In0>(), in1.front<In1>(), 0);
 
-                        if constexpr (fuse_bias) {
-                            if (!last_inner_dim_block) {
-                                UNPACK(RESTORE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials));
-                                PACK(RESTORE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials));
+                for (std::uint32_t sh = 0; sh < in0_num_subblocks; ++sh) {
+                    for (std::uint32_t sw = 0; sw < in1_num_subblocks; ++sw) {
+                        const std::uint32_t s = sh * in1_num_subblocks + sw;
+                        const std::uint32_t in0_off = sh * in0_subblock_num_tiles;
+                        const std::uint32_t in1_off = sw * SW;
+                        ckernel::tile_regs_acquire();
+                        // Seed Dest[r * SW + c] before the last chunk's matmul accumulates on top.
+#ifdef FUSE_BIAS
+                        const Bias bf = bias.front<Bias>();
+                        if (reload) {  // partials + bias row of output column in1_off + c
+                            const Part pf = part.front<Part>();
+                            ex::bcast_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW>(pf, bf);
+                            for (std::uint32_t i = 0; i < SUB; ++i) {
+                                ex::add_tiles_bcast<BroadcastType::ROW>(
+                                    pf, bf, s * SUB + i, bias_col + in1_off + i % SW, i);
                             }
+                        } else if (last) {  // one chunk: the bias row alone (the op reads src tile 0: window it)
+                            ex::unary_bcast_init<BroadcastType::ROW>(bf);
+                            for (std::uint32_t i = 0; i < SUB; ++i) {
+                                ex::unary_bcast_tile<BroadcastType::ROW>(
+                                    Bias{bf.l1_address, bf.tile(bias_col + in1_off + i % SW), bf.stride_tiles}, i);
+                            }
+                        }
+                        constexpr bool SEEDED = true;
+#else
+                        if (reload) {  // partials
+                            copy_to_dest<SW, SH>(part.front<Part>(), s * SUB);
+                        }
+                        constexpr bool SEEDED = false;
+#endif
+                        if (last && (SEEDED || reload)) {
+                            ex::matmul_block_init<SW, SH, KT>(in0.template front<In0>(), in1.front<In1>(), 0);
+                        }
+                        for (std::uint32_t kt = 0; kt < KT; ++kt) {
+                            ex::matmul_block<SW, SH, KT>(
+                                in0.template front<In0>(),
+                                in1.front<In1>(),
+                                in0_off + kt,
+                                in1_off + kt * in1_block_w,
+                                0);
+                        }
+#ifdef SFPU_ACTIVATION_OP
+                        if (last) {
+                            ex::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::SFPU>();
+                            for (std::uint32_t i = 0; i < SUB; ++i) {
+                                ex::sfpu_dest_tile<SFPU_ACTIVATION_OP, Out::descriptor.shape>(
+                                    SFPU_ACTIVATION_TILE_ARGS);
+                            }
+                            ex::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::SFPU>();
+                        }
+#endif
+                        ckernel::tile_regs_commit();
+                        if (!last) {
+                            ckernel::tile_regs_wait();
+                            ex::pack_block<SW, SH>(part.back<Part>(), 0, s * SUB);
+                            ckernel::tile_regs_release();
+                        } else if constexpr (UNTILIZE) {
+                            // Row r of the subblock goes to output tile row sh * SH + r, column block sw.
+                            const Out ob = out.back<Out>();
+                            ckernel::tile_regs_wait();
+                            for (std::uint32_t r = 0; r < SH; ++r) {
+                                ex::pack_untilize_dest_block<SW, OUT_W>(
+                                    Out{ob.l1_address, ob.tile((sh * SH + r) * OUT_W), ob.stride_tiles}, sw, r * SW);
+                            }
+                            ckernel::tile_regs_release();
                         } else {
-                            if (!last_inner_dim_block) {
-                                UNPACK(RESTORE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials));
-                            }
-                            if (in0_block_w_i < in0_num_blocks_w - 2) {
-                                PACK(RESTORE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials));
-                            }
+                            out.reserve_back(SUB);
+                            ckernel::tile_regs_wait();
+                            ex::pack_block<SW, SH>(out.back<Out>(), 0);
+                            ckernel::tile_regs_release();
+                            out.push_back(SUB);
                         }
                     }
                 }
-
-                cb_mm_in0.pop_front(in0_block_num_tiles);
-                cb_in1.pop_front(in1_block_num_tiles);
-            }  // for in0_num_blocks_w
-            if constexpr (matmul_partials_cb == mm_out_cb_id && partials_cb_uses_output) {
-                UNPACK(RESTORE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials));
-            }
-#ifdef CHECK_SKIP_COMPUTE
-            if (skip_compute) {
-                continue;
-            }
-#endif
-#ifdef FUSE_BIAS
-            if constexpr (fuse_bias) {
-                if constexpr (pack_relu) {
-                    pack_relu_config(ReluConfig::zero());
-                }
-                pack_reconfig_data_format(matmul_partials_cb, untilize_mode_out_cb_id);
-                if constexpr (packer_l1_acc) {
-                    pack_reconfig_l1_acc(0);
-                }
-#ifdef ARCH_QUASAR
-                pack_init(untilize_mode_out_cb_id);
-#endif
-                reconfig_data_format(in1_cb_id, matmul_partials_cb, mm_in0_cb_id, bias_cb_id);
-                add_bcast_rows_init(matmul_partials_cb, bias_cb_id);
-
-                cb_bias.wait_front(bias_ntiles_w);
-                cb_matmul_partials.wait_front(out_block_num_tiles);
-                for (uint32_t in0_subblock_i = 0; in0_subblock_i < in0_num_subblocks; ++in0_subblock_i) {
-                    uint32_t in1_index_subblock_offset = 0;
-                    for (uint32_t in1_subblock_i = 0; in1_subblock_i < in1_num_subblocks; ++in1_subblock_i) {
-                        tile_regs_acquire();
-                        uint32_t i = 0;
-                        for (uint32_t h = 0; h < out_subblock_h; ++h) {
-                            uint32_t bcast_tile_i = bias_block_offset + in1_index_subblock_offset;
-                            for (uint32_t w = 0; w < out_subblock_w; ++w) {
-                                add_tiles_bcast_rows(matmul_partials_cb, bias_cb_id, i, bcast_tile_i, i);
-                                ++bcast_tile_i;
-                                ++i;
-                            }
-                        }
-
-#ifdef SFPU_OP_INIT_ACTIVATION
-                        for (uint32_t i = 0; i < out_subblock_num_tiles; ++i) {
-                            SFPU_OP_FUNC_ACTIVATION
-                        }
-#endif
-                        tile_regs_commit();
-                        cb_matmul_partials.pop_front(out_subblock_num_tiles);
-
-                        cb_untilize_mode_out.reserve_back(out_subblock_num_tiles);
-                        tile_regs_wait();
-                        for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
-                            pack_tile(i, untilize_mode_out_cb_id);
-                        }
-                        tile_regs_release();
-                        cb_untilize_mode_out.push_back(out_subblock_num_tiles);
-
-                        in1_index_subblock_offset += out_subblock_w;
-                    }  // for in1_num_subblocks
-                }  // in0_num_subblocks
-                if constexpr (untilize_out) {
-                    UNPACK(RESTORE_PARTIALS_RD(partials_cb_read_ptr, cb_matmul_partials));
-                    PACK(RESTORE_PARTIALS_WR(partials_cb_write_ptr, cb_matmul_partials));
-                }
-            }
-#endif  // FUSE_BIAS
-            if constexpr (untilize_out) {
-                if constexpr (packer_l1_acc) {
-                    pack_reconfig_data_format(matmul_partials_cb, out_cb_id);
-                    pack_reconfig_l1_acc(0);
-                }
-                if constexpr (pack_relu) {
-                    pack_relu_config(ReluConfig::none());
-                }
-                if constexpr (!fuse_bias) {
-                    reconfig_data_format_srca(in1_cb_id, matmul_partials_cb);
-                }
-
-                if constexpr (packer_untilize) {
-                    pack_untilize_dest_init<out_subblock_w, out_block_w>(out_cb_id);
-                    copy_init(matmul_partials_cb);
-                    for (uint32_t in0_subblock_i = 0; in0_subblock_i < in0_num_subblocks; ++in0_subblock_i) {
-                        reblock_and_untilize<out_subblock_w, out_block_w>(
-                            cb_matmul_partials, cb_out, in1_num_subblocks, out_subblock_num_tiles, out_subblock_h);
+                if constexpr (UNTILIZE) {
+                    if (last) {
+                        out.push_back(OUT_BLK);
                     }
-                    pack_untilize_uninit(matmul_partials_cb);
-                } else {
-                    compute_kernel_lib::untilize<
-                        out_block_w,
-                        matmul_partials_cb,
-                        out_cb_id,
-                        compute_kernel_lib::untilize_config::InitUninitMode::InitAndUninit,
-                        compute_kernel_lib::untilize_config::WaitMode::WaitBlock,
-                        compute_kernel_lib::untilize_config::ReconfigureRegisterDatatypeMode::NoReconfigure>(
-                        cb_matmul_partials, cb_out, in0_num_subblocks * out_subblock_h);
                 }
-            }
-            // out is the borrowed output shard and this kernel is its only producer and consumer (self-loop).
-            // Every path above leaves exactly one output block in it; pop it so the buffer is left balanced
-            // (the data stays in place). dummy_unpack orders the pop after the wait on Quasar.
-            cb_out.wait_front(out_block_num_tiles);
-            dummy_unpack(out_cb_id);
-            cb_out.pop_front(out_block_num_tiles);
-            if constexpr ((in1_num_blocks_w > 1 || in0_num_blocks_h > 1)) {
-#ifdef FUSE_BIAS
-                if constexpr (fuse_bias) {
-                    reconfig_data_format(matmul_partials_cb, in1_cb_id, bias_cb_id, mm_in0_cb_id);
-                } else
-#endif
-                {
-                    reconfig_data_format_srca(matmul_partials_cb, in1_cb_id);
+                if constexpr (NUM_K > 1) {
+                    if (last) {
+                        part.pop_front(OUT_BLK);  // the reload unpacks are the TDMA ops between wait and pop
+                    }
                 }
+                in0.pop_front(in0_block_num_tiles);
+                in1.pop_front(in1_block_num_tiles);
             }
-        }  // for in0_num_blocks_h
-#ifdef FUSE_BIAS
-        if constexpr (fuse_bias) {
-            bias_block_offset += in1_block_w;
-        }
-#endif
-    }  // for in1_num_blocks_w
-#ifdef FUSE_BIAS
-    if constexpr (fuse_bias) {
-        // The writer pushes the bias row once; it is waited and read by tile offset for every block but
-        // never popped. Pop it so the buffer is left balanced. A skip_compute core never reads the bias and its
-        // writer (skip_work) never pushes it.
-#ifdef CHECK_SKIP_COMPUTE
-        if (!skip_compute)
-#endif
-        {
-            cb_bias.wait_front(bias_ntiles_w);
-            dummy_unpack(bias_cb_id);
-            cb_bias.pop_front(bias_ntiles_w);
+            if (!skip_compute) {
+                drop_front<Out>(out, OUT_BLK);  // out self-loop: the block stays in place
+            }
         }
     }
+#ifdef FUSE_BIAS
+    if (!skip_compute) {              // a skip_compute core's writer never pushes the bias
+        bias.pop_front(bias_ntiles);  // the bias seeds were the unpacks between its wait and this pop
+    }
 #endif
-}  // void kernel_main()
+}
