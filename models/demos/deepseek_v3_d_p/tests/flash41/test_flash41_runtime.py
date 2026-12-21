@@ -408,9 +408,23 @@ def test_expert_cache_rejects_substitution(tmp_path, monkeypatch, expect_error):
             for proj in ("gate", "up", "down"):
                 (cache / f"{prefix}.local_{i}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin").write_bytes(b"data")
 
+        last = cache / f"{prefix}.local_{local - 1}_down_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+        if missing == "partial":
+            last.unlink()
+        elif missing == "empty":
+            last.write_bytes(b"")
+        elif missing:
+            last.rename(cache / f"{prefix}.local_{local - 1}_down_dtype_{missing}.tensorbin")
+
     monkeypatch.setattr(experts.TtRoutedExpert, "build_ttnn_cache", build)
     a, b = (SimpleNamespace(identity={"revision": r}) for r in ("a", "b"))
     mesh = SimpleNamespace(shape=(8, 4))
+    for missing in ("partial", "empty", "BFLOAT8_B_layout_TILE", "BFLOAT4_B_layout_ROW_MAJOR"):
+        with expect_error(ValueError, "Missing or empty routed expert file"):
+            experts.pack_experts(a, tmp_path, 0, mesh)
+        assert not list(tmp_path.iterdir())
+
+    missing = None
     root = experts.pack_experts(a, tmp_path, 0, mesh)
     assert experts.expert_cache(a, tmp_path, 0) == root
     with expect_error(ValueError, "incompatible Flash"):

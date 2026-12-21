@@ -23,6 +23,7 @@ import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.moe.debug_logging import DEBUG_LOGGING_ENABLED
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping, get_ep_mesh_mapper
+from models.demos.deepseek_v3_d_p.tt.moe.routed_cache import routed_expert_stems
 from models.demos.deepseek_v3_d_p.utils.weight_cache_dump import resolve_cache_dump_mode, weight_cache_dump_mode
 
 
@@ -154,8 +155,7 @@ class TtRoutedExpert(LightweightModule):
 
         dtype_name = weights_dtype.name
         for local_expert_idx in range(experts_per_chip):
-            for proj in ["gate", "up", "down"]:
-                stem = f"{cache_name_prefix}.local_{local_expert_idx}_{proj}"
+            for stem in routed_expert_stems(cache_name_prefix, local_expert_idx):
                 if not pattern_exists(f"{stem}_dtype_{dtype_name}_*.tensorbin", "RoutedExpert"):
                     logger.debug(f"TTNN cache missing: {stem} ({dtype_name})")
                     return False
@@ -203,11 +203,6 @@ class TtRoutedExpert(LightweightModule):
         """
         from tqdm import tqdm
 
-        def _cache_name(name):
-            if cache_path is None or cache_name_prefix is None:
-                return None
-            return str(cache_path / f"{cache_name_prefix}.{name}")
-
         def _to_device(host_tt):
             # Per device (1, 1, K, N) -> (K, N) while still on host, where a squeeze is a pure spec
             # change; the placement is then applied to the final 2D shape rather than carried
@@ -224,6 +219,7 @@ class TtRoutedExpert(LightweightModule):
         mesh_rows, mesh_cols = mesh_device.shape
         gate_tensors, up_tensors, down_tensors = [], [], []
 
+        use_cache = cache_path is not None and cache_name_prefix is not None
         mode = "build-cache" if device is None else ("load-cache" if torch_weights is None else "convert")
         for local_expert_idx in tqdm(range(experts_per_chip), desc=f"Expert weights ({mode})"):
             if torch_weights is not None:
@@ -255,37 +251,21 @@ class TtRoutedExpert(LightweightModule):
             # config STORED in the tensorbin and ignores the one requested, so an ND-sharded
             # placement could never reach a cached weight that way. Keeping the cache host-only also
             # keeps it placement-agnostic, so flipping the layout invalidates nobody's cache.
-            gate_tt = ttnn.as_tensor(
-                stacked_gate,
-                mesh_mapper=mapper,
-                layout=ttnn.TILE_LAYOUT,
-                dtype=weights_dtype,
-                cache_file_name=_cache_name(f"local_{local_expert_idx}_gate"),
-                cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
-            )
-            up_tt = ttnn.as_tensor(
-                stacked_up,
-                mesh_mapper=mapper,
-                layout=ttnn.TILE_LAYOUT,
-                dtype=weights_dtype,
-                cache_file_name=_cache_name(f"local_{local_expert_idx}_up"),
-                cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
-            )
-            down_tt = ttnn.as_tensor(
-                stacked_down,
-                mesh_mapper=mapper,
-                layout=ttnn.TILE_LAYOUT,
-                dtype=weights_dtype,
-                cache_file_name=_cache_name(f"local_{local_expert_idx}_down"),
-                cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
-            )
-
-            if device is None:
-                del gate_tt, up_tt, down_tt
-            else:
-                gate_tensors.append(_to_device(gate_tt))
-                up_tensors.append(_to_device(up_tt))
-                down_tensors.append(_to_device(down_tt))
+            stems = routed_expert_stems(cache_name_prefix or "", local_expert_idx)
+            for stem, weight, tensors in zip(
+                stems, (stacked_gate, stacked_up, stacked_down), (gate_tensors, up_tensors, down_tensors), strict=True
+            ):
+                host = ttnn.as_tensor(
+                    weight,
+                    mesh_mapper=mapper,
+                    layout=ttnn.TILE_LAYOUT,
+                    dtype=weights_dtype,
+                    cache_file_name=str(cache_path / stem) if use_cache else None,
+                    cache_dump_mode=resolve_cache_dump_mode(cache_dump_mode),
+                )
+                if device is not None:
+                    tensors.append(_to_device(host))
+                del host
 
         return (gate_tensors, up_tensors, down_tensors) if device else None
 
