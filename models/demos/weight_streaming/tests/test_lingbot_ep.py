@@ -4,6 +4,7 @@
 """Stationary LingBot EP4 and EP8 on Blackhole.
 
 LB_SOAK=N adds N full-layer replays and checks every chip against eager every 512 calls.
+LB_ROTATE=1 cycles four input traces during LB_SOAK, checking every 127 calls.
 LB_DIRTY=1 prefills worker L1 before the first expert launch. WS_DBG=/path/to/map.json
 records full-K queue state on that launch and writes a sibling .pt file on success.
 """
@@ -39,6 +40,27 @@ def launch_combine(mesh, build, counters, bar, axis):
     b = build()
     assert [t.buffer_address() for t in state(b[1])] == addresses
     programs.submit(b, [counters])
+
+
+def rotated_inputs(mesh, host, T):
+    """Use the same weights and shape with different routes. Leave the final pad rows zero."""
+    x = host["x"]
+    wr = host["wr"].float()
+    for mode in ("negated", "global_hot", "source_hot"):
+        data = -x if mode == "negated" else x.clone()
+        if mode != "negated":
+            for chip in range(len(x)):
+                # One favored expert in each 32-expert group. Keep the chip totals roughly balanced.
+                offset = 0 if mode == "global_hot" else chip % 4
+                direction = wr[:, offset::32].sum(dim=1)
+                data[chip, :T] = (x[chip, :T].float() + 2 * direction).to(torch.bfloat16)
+        yield mode, ttnn.from_torch(
+            data.reshape(-1, x.shape[-1]),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=mesh,
+            mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=0),
+        )
 
 
 def bench(mesh, T):
@@ -110,7 +132,7 @@ def bench(mesh, T):
         print("LB_PORTS", sh.avoid, flush=True)
         fold.clusters(mesh, sh)
 
-    def run(debug=False, marked=False, capture=False):
+    def run(debug=False, marked=False, capture=False, x=x):
         nonlocal mgr
         traces = []
 
@@ -133,7 +155,7 @@ def bench(mesh, T):
 
         point(0, "start")
         with common.self_zeroing():
-            b = layer.head_program(mesh, lc, st)
+            b = layer.head_program(mesh, lc, dict(st, x_rm=x))
         programs.submit(b)
         point(1, "head")
         ttnn.all_gather(hout["w"], 0, cluster_axis=axis, output_tensor=grp)
@@ -226,13 +248,24 @@ def bench(mesh, T):
     run(True, True)
     before = [get(y, c) for c in chips]
     goal = int(os.getenv("LB_SOAK", "0"))
-    if goal:
-        all_before = [get(y, c) for c in range(N)]
+    rotate = os.getenv("LB_ROTATE") == "1"
+    if rotate:
+        assert goal > 0 and C == 4 and goal % 4 == 0
 
-    def capture(mark):
-        run(marked=mark)
+    def snapshot(name):
+        outputs = [get(y, c) for c in range(N)]
+        if rotate:
+            picks = torch.stack([get(hout["w"], c).reshape(-1, 32)[:T, 16:24].long() for c in range(N)])
+            counts = torch.stack([torch.bincount(row.flatten(), minlength=128) for row in picks.split(C)])
+            print("LB_LOAD", name, "peak rows", counts.max().item(), "mean", counts.float().mean().item(), flush=True)
+        return outputs
+
+    references = [snapshot("original")] if goal else []
+
+    def capture(mark, data=x):
+        run(marked=mark, x=data)
         ttnn.synchronize_device(mesh)
-        return run(marked=mark, capture=True)
+        return run(marked=mark, capture=True, x=data)
 
     def execute(traces, release=False):
         for index, tid in enumerate(traces):
@@ -256,21 +289,36 @@ def bench(mesh, T):
     if overlap:
         del ticks[4]
     tid = capture(False)
+    variants = [tid]
+    # Keep the input buffers alive for all replays, including those of earlier captures.
+    inputs = [x]
     try:
         metric = ws.timed(mesh, tid, execute)
-        # Keep an eager baseline on every chip, compare all outputs at block boundaries.
+        if rotate:
+            for name, data in rotated_inputs(mesh, h, T):
+                inputs.append(data)
+                run(x=data)
+                ttnn.synchronize_device(mesh)
+                reference = snapshot(name)
+                assert all(not torch.equal(reference[0], prev[0]) for prev in references), name
+                references.append(reference)
+                variants.append(capture(False, data))
+        # An odd checkpoint interval samples each variant. End on the original for the Torch check.
         if goal:
-            for start in range(0, goal, 512):
-                stop = min(start + 512, goal)
-                for _ in range(start, stop):
-                    execute(tid)
+            interval = 127 if rotate else 512
+            for start in range(0, goal, interval):
+                stop = min(start + interval, goal)
+                for i in range(start + 1, stop + 1):
+                    execute(variants[i % len(variants)])
                 ttnn.synchronize_device(mesh)
                 print("LB_REPLAY", T, stop, layer.chip_aiclks(), flush=True)
+                all_before = references[stop % len(variants)]
                 for c, previous in enumerate(all_before):
                     assert torch.equal(get(y, c), previous), (T, stop, c)
                 print("LB_SOAK_EQUAL", T, stop, len(all_before), flush=True)
     finally:
-        execute(tid, True)
+        for traces in variants:
+            execute(traces, True)
         if mgr is not None:
             mesh.remove_sub_device_manager(mgr)
     print(
