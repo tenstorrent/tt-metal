@@ -460,6 +460,9 @@ DeviceAddr MeshSocket::get_data_buffer_address() const {
     if (!config_.socket_mem_config.per_core_allocation) {
         return data_buffer.address();
     }
+    TT_FATAL(
+        !config_.socket_connection_config.empty(),
+        "Per-core socket has no connections; cannot resolve receiver data buffer address.");
     // Per-core: one receiver core holds the FIFO.
     const auto& receiver_core = config_.socket_connection_config.front().receiver_core;
     return experimental::per_core_allocation::get_per_core_address(
