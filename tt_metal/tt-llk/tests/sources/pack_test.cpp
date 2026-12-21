@@ -189,6 +189,19 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #include "llk_lib_pack_wrappers.h"
 #include "llk_pack_common.h"
 #include "params.h"
+// PACK_RMW_DEST: the byte-wise destination write in every default pack; off, main's calls.
+#if defined(ARCH_BLACKHOLE) && defined(PACK_RMW_DEST)
+#define PACK_RMW_TAIL , false, true, true, true /*mutex_ADC off, rmw_dest, w_invalidate, skip_z_reset: the test asserts the Z invariant*/
+#else
+#define PACK_RMW_TAIL
+#endif
+// Off: production's per tile pack (llk_pack_impl: the destination is written through WRCFG, rmw_dest false); on (PACK_RMW_DEST,
+// LLK_PACK_RMW=1): the byte-wise write in every pack. Other architectures take main's call.
+#if defined(ARCH_BLACKHOLE) && !defined(PACK_RMW_DEST)
+#define PACK_TILE_CALL(tile, addr) _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default, false /* mutex_ADC */, false /* rmw_dest */>((tile), (addr))
+#else
+#define PACK_TILE_CALL(tile, addr) _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default PACK_RMW_TAIL>((tile), (addr))
+#endif
 
 #if defined(ARCH_BLACKHOLE)
 // W base and its tile (pack_block 6): llk_pack_w_take programs the base again before a block passes the W reach.
@@ -369,7 +382,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             ((DST_INDEX + tile) < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
                         // One tile per call; Quasar packs a whole block per _llk_pack_ call.
-                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(DST_INDEX + tile, L1_ADDRESS(buffer_Res[res_tile_idx]));
+                        PACK_TILE_CALL(DST_INDEX + tile, L1_ADDRESS(buffer_Res[res_tile_idx]));
                     }
                     // Wormhole: release the dest section as production's tile_regs_release does, so every section starts with drained packers
                     if constexpr (PERF_PACK_SECTION_RELEASE)
@@ -418,7 +431,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         LLK_ASSERT(
                             ((DST_INDEX + tile) < get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                             "Block tile index exceeds maximum destination tiles");
-                        _llk_pack_<dest_sync, is_fp32_dest_acc_en, ckernel::PackMode::Default>(DST_INDEX + tile, L1_ADDRESS(buffer_Res[res_tile_idx]));
+                        PACK_TILE_CALL(DST_INDEX + tile, L1_ADDRESS(buffer_Res[res_tile_idx]));
                     }
                     _llk_pack_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }

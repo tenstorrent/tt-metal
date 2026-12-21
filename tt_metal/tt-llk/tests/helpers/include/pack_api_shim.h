@@ -262,7 +262,7 @@ inline void cb_push_back(const std::uint32_t cb, const std::uint32_t num_tiles)
     asm volatile("" ::: "memory");
 }
 
-// The M arm: the per-tile loop of llk_matmul_pack, with the destination written the way main does.
+// The M arm: llk_matmul_pack's per-tile loop, with the destination written the way main does (mutex_ADC and rmw_dest off).
 template <bool is_fp32_dest_acc_en>
 inline void main_pack_block(const std::uint32_t start_tile_index, const std::uint32_t output, const std::uint32_t ntiles)
 {
@@ -270,7 +270,11 @@ inline void main_pack_block(const std::uint32_t start_tile_index, const std::uin
     for (std::uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++)
     {
         const std::uint32_t pack_tile_addr = get_output_tile_address<false, PackMode::Default>(output_id, 0);
+#if PACK_API_SHIM_PR
+        _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, PackMode::Default, false, false>(tile_index, pack_tile_addr);
+#else
         _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, PackMode::Default>(tile_index, pack_tile_addr);
+#endif
     }
 }
 
