@@ -117,14 +117,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     else if constexpr (unpack_to_dest)
                     {
+                        // One loan per block; the dummy SrcB valids are posted after it, in the loop below.
                         _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        if constexpr (TRANSPOSE_BLOCK)
                         {
-                            _llk_unpack_unary_operand_to_dest_tile_(block * tiles_in_block + i /*l1_tile_idx*/, i /*dst_tile_idx*/);
-                            // transpose_tile posts each tile's dummy SrcB valid in the loan; transpose_block and L1_TO_L1 post them after it.
-                            if constexpr (MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK && PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+                            // transpose_block: one block unpack, as llk_unpack_A_block issues it.
+                            _llk_unpack_unary_operand_to_dest_block_(block * tiles_in_block /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tiles_in_block);
+                        }
+                        else
+                        {
+                            for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                             {
-                                _llk_unpack_set_srcB_dummy_valid_();
+                                _llk_unpack_unary_operand_to_dest_tile_(block * tiles_in_block + i /*l1_tile_idx*/, i /*dst_tile_idx*/);
                             }
                         }
                         _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
