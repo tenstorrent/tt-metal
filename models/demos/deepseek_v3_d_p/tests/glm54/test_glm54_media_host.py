@@ -25,6 +25,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters import glm_5_4
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_runtime import TtPrefillRuntime
+from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 from models.demos.glm53_flash.multimodal import format as media_format
 
 REF = MediaRef(0, 4, 6, stub_media_key(2, 0))
@@ -118,17 +119,19 @@ def test_runtime_warms_the_splice_only_where_it_splices(config):
 
 
 def test_runtime_sends_chunk_failures_to_either_sink(monkeypatch):
-    monkeypatch.setattr(TtPrefillRuntime, "set_layer_completion_sink", lambda self, sink: None)
+    layer_sinks = []
+    monkeypatch.setattr(TtPrefillRuntime, "set_layer_completion_sink", lambda self, sink: layer_sinks.append(sink))
     runtime = _runtime()
     runtime.set_layer_completion_sink("host acks")
-    assert runtime.model.chunk_failure_sink == "host acks"
+    assert runtime.model.chunk_failure_sink == "host acks" and layer_sinks == ["host acks"]
     runtime.set_chunk_failure_sink("d2h acks")
     assert runtime.model.chunk_failure_sink == "d2h acks"
 
 
 @pytest.mark.parametrize("failing", ["none", "close", "release_media"])
 def test_release_trace_closes_the_reader_once(monkeypatch, expect_error, failing):
-    monkeypatch.setattr(TtPrefillRuntime, "release_trace", lambda self: None)
+    released = []
+    monkeypatch.setattr(TtPrefillRuntime, "release_trace", lambda self: released.append(self))
     runtime = _runtime()
     reader = runtime.media_embedding_reader
     if failing == "close":
@@ -142,7 +145,8 @@ def test_release_trace_closes_the_reader_once(monkeypatch, expect_error, failing
         runtime.release_trace()
     runtime.release_trace()
     reader.close.assert_called_once()
-    assert runtime.media_embedding_reader is None
+    assert runtime.media_embedding_reader is None and runtime.model.media_embedding_reader is None
+    assert released == [runtime, runtime]
 
 
 def test_runtime_arms_the_refs_for_one_forward(monkeypatch, expect_error):
@@ -175,6 +179,25 @@ def test_transformer_refuses_media_refs_before_any_device_work(expect_error, att
     assert model.media_refs_hook is None
 
 
+def test_transformer_splices_the_mtp_trunk_it_is_given(monkeypatch):
+    layers, spliced = {}, []
+    monkeypatch.setattr(TtPrefillTransformer, "forward", lambda self, h, **kwargs: layers.update(h=h, **kwargs))
+    model = _transformer(embed=Mock())
+    model._splice_media = lambda emb, chunks, refs: spliced.append((emb, chunks, refs)) or "spliced"
+    model.forward("trunk", actual_start=0, actual_end=32, input_is_embedded=True)
+    model.embed.assert_not_called()
+    assert spliced == [("trunk", [PrefillChunk(0, 0, 32)], (REF,))]
+    assert layers["h"] == "spliced" and layers["input_is_embedded"]
+
+
+def test_splice_refuses_a_forward_its_buffers_were_not_built_for(expect_error):
+    reader = Mock()
+    model = _transformer(media_embedding_reader=reader, _media_buffers=Mock(), _media_rows=32)
+    with expect_error(ValueError, "built for 32 rows per chip, not 64"):
+        model._splice_media(SimpleNamespace(shape=(1, 1, 64, 8)), [PrefillChunk(0, 0, 64)], [REF])
+    reader.fetch_batch.assert_not_called()
+
+
 def test_a_chunk_whose_rows_cannot_be_served_fails_alone(monkeypatch):
     hidden = 8
     sink, planned = Mock(), []
@@ -188,6 +211,7 @@ def test_a_chunk_whose_rows_cannot_be_served_fails_alone(monkeypatch):
         mesh_device=SimpleNamespace(shape=(2, 4)),
         sp_axis=0,
         _media_buffers=Mock(),
+        _media_rows=32,
     )
     chunks = [PrefillChunk(0, 0, 32), PrefillChunk(1, 0, 32)]
     bad = MediaRef(1, 4, 7, stub_media_key(2, 1))  # the ref names 3 tokens; the stored value has 2

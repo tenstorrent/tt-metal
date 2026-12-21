@@ -134,6 +134,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         self.chunk_failure_sink = None
         self.media_failures = Counter()
         self._media_buffers: Optional[MediaSpliceBuffers] = None
+        self._media_rows = 0  # rows per chip the splice's buffers were built for
 
     def _mtp_ack_base(self) -> int:
         # MTP follows all logical passes even though its local cache follows the physical layers.
@@ -354,12 +355,15 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     def forward(self, token_ids, *args, **kwargs):
         """``TtPrefillTransformer.forward``. With ``media_refs_hook`` armed (first rank, eager), the chunk's token
-        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding."""
+        embeddings at the refs' positions are replaced with image rows, then the layers run on that embedding. With
+        ``input_is_embedded`` (MTP's union trunk) it splices that embedding, which the splice never writes."""
         media_refs, self.media_refs_hook = self.media_refs_hook, None
         if media_refs:
             self._check_media()
             chunk = PrefillChunk(kwargs.get("cache_user_id", 0), kwargs["actual_start"], kwargs["actual_end"])
-            token_ids = self._splice_media(ttnn.unsqueeze_to_4D(self.embed(token_ids)), [chunk], media_refs)
+            if not kwargs.get("input_is_embedded"):
+                token_ids = ttnn.unsqueeze_to_4D(self.embed(token_ids))
+            token_ids = self._splice_media(token_ids, [chunk], media_refs)
             kwargs["input_is_embedded"] = True
         return super().forward(token_ids, *args, **kwargs)
 
@@ -374,6 +378,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
         """``hidden`` (the embedding, ``[1, 1, rows, emb/tp]``) with the image rows of ``media_refs`` at their
         positions. ``rows_of(ref)`` gives a ref's rows; by default they are read from ``media_embedding_reader``, and a
         chunk whose rows cannot be served keeps its token embeddings and fails alone (fetch_media, report_failed)."""
+        rows = hidden.shape[2]
+        if self._media_buffers is not None and rows != self._media_rows:
+            raise ValueError(f"the media splice buffers were built for {self._media_rows} rows per chip, not {rows}")
         failed = {}
         if rows_of is None:
             if self.media_embedding_reader is None:
@@ -387,9 +394,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
         if media_refs:
             sp = tuple(self.mesh_device.shape)[self.sp_axis]
-            plan = plan_media_splice(
-                list(media_refs), list(chunks), rows_of, sp, hidden.shape[2] // len(chunks), by_position=True
-            )
+            plan = plan_media_splice(list(media_refs), list(chunks), rows_of, sp, rows // len(chunks), by_position=True)
             if self._media_buffers is None:
                 self._media_buffers = MediaSpliceBuffers(
                     self.mesh_device,
@@ -401,14 +406,15 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     tp_axis=self.tp_axis,
                     by_position=True,
                 )
+                self._media_rows = rows
             self._media_buffers.refill(plan)
             hidden = splice_media(hidden, self._media_buffers)
         report_failed(chunks, failed, self.chunk_failure_sink, self.media_failures)
         return hidden
 
     def warm_media(self, refs, chunk_size: int) -> None:
-        """Compile the splice for one chunk at the table shape ``refs`` need: embed zeros, splice zero rows, free the
-        result. Reads no store and runs no layer. The splice's buffers stay allocated for serving."""
+        """Compile the splice for one chunk (its shapes are fixed by the chunk, not by ``refs``): embed zeros, splice
+        zero rows, free the result. Reads no store and runs no layer. The splice's buffers stay allocated."""
         shape = tuple(self.mesh_device.shape)
         sp = shape[self.sp_axis]
         ids = ttnn.from_torch(
@@ -421,7 +427,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 self.mesh_device, mesh_shape=shape, dims=mesh_shard_dims(0, self.sp_axis)
             ),
         )
-        zeros = np.zeros((chunk_size, self.embed.emb_dim), np.uint16)
+        zeros = np.zeros((max((ref.num_tokens for ref in refs), default=0), self.embed.emb_dim), np.uint16)
         hidden = self._splice_media(
             ttnn.unsqueeze_to_4D(self.embed(ids)),
             [PrefillChunk(0, 0, chunk_size)],

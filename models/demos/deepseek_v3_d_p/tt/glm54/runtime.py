@@ -147,8 +147,8 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._warm_media()
 
     def _warm_media(self) -> None:
-        """Compile the splice at its largest table, one image over a whole SP rank's positions of the chunk, on zero
-        rows: serving then compiles nothing for media, and the store need not be reachable yet."""
+        """Compile the splice for one chunk, on zero rows (its shapes are fixed by the chunk, not by the refs): serving
+        then compiles nothing for media, and the store need not be reachable yet."""
         cfg = self.config
         if self.media_embedding_reader is None or not cfg.is_first_rank or cfg.use_trace or cfg.mtp_levels:
             return
@@ -187,6 +187,8 @@ class TtGlm54Runtime(TtPrefillRuntime):
                     model.release_media()
             finally:
                 reader, self.media_embedding_reader = self.media_embedding_reader, None
+                if model is not None:
+                    model.media_embedding_reader = None
                 if reader is not None:
                     try:
                         reader.close()
