@@ -204,6 +204,40 @@ def test_perf_summary_and_gate_name_what_ran(tmp_path, monkeypatch):
     assert gate[2] == f"run: {setup}; baseline kimi_k3_1/sc4_packed on the 8kw power class"
 
 
+def test_producer_log_preserves_order_and_matches_one_measured_request(tmp_path):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _spans_from_logs, parse_producer_log
+
+    path = tmp_path / "stderr"
+    warmup = "[producer] CHUNK_RETIRE slot=2 start=0 end=32 first=1 retire=2 warmup=1\n"
+    first = "[producer] CHUNK_RETIRE slot=2 start=0 end=32 first=3 retire=4 warmup=0 acks=2 layers=3-5@0,1-2@250\n"
+    last = "[producer] CHUNK_RETIRE slot=2 start=32 end=64 first=5 retire=6 warmup=0\n"
+    push = "[producer] first_push=2.5\n"
+    path.write_text(warmup + first + last + push)
+    log = parse_producer_log(path)
+    assert log.records[0].warmup
+    assert log.records[1] == (2, 0, 32, 3, 4, False, 2, [(3, 5, 3), (1, 2, 3.25)])
+    assert log.first_push == 2.5
+    assert log.ttfs_ms == 1500
+
+    for text in (
+        first + last,  # Older producer.
+        first + push + push,
+        warmup + first + push.replace("2.5", "1.9"),
+        first + push.replace("2.5", "3.1"),
+        first + last.replace("slot=2", "slot=3") + push,
+        last + push,  # Truncated request.
+        first + first + push,
+    ):
+        path.write_text(text)
+        assert parse_producer_log(path).ttfs_ms is None
+
+    # Common summaries still sort on the producer clock and take the requested suffix.
+    path.write_text(warmup + last + first)
+    (tmp_path / "other").write_text(push)
+    assert parse_producer_log(path).ttfs_ms is None
+    assert _spans_from_logs(tmp_path, 1) == [(5, 6, 0, [])]
+
+
 # Without a baseline the gate only reports, so it must check that the whole request retired: a run cut short reports a
 # shallow rate that would otherwise pass. Runs the summarizer and the gate as CI does (--real-chunks 40).
 @pytest.mark.parametrize("retired, rc", [(40, 0), (12, 1)])
