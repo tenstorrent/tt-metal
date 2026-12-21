@@ -123,7 +123,8 @@ def _shape_param_tables(doctree: nodes.document) -> int:
     come from the columns the header labels "Name" and "Description", or else
     the first two. The other columns (such as a kernel API table's data type,
     valid range and required flag) go on a line of their own, each with its
-    header label.
+    header label. A header row (Breathe puts it in a ``thead``) labels the
+    columns, so it does not become a parameter row.
     """
     count = 0
     for desc in doctree.findall(addnodes.desc):
@@ -138,6 +139,8 @@ def _shape_param_tables(doctree: nodes.document) -> int:
             labels = _header_labels(table)
             name_index, desc_index = _name_and_description_columns(labels)
             for row in rows:
+                if isinstance(row.parent, nodes.thead):
+                    continue
                 cells = list(row.findall(nodes.entry))
                 if len(cells) < 2:
                     continue
