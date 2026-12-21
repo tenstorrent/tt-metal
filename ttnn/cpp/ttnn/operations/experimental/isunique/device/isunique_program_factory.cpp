@@ -26,8 +26,7 @@ enum class IsUniqueCB : uint8_t {
     OUTPUT = tt::CBIndex::c_3,
 };
 
-// Flags per work unit. A multiple of 64 keeps every unit's input column offset and output offset aligned for all
-// element sizes.
+// Flags per work unit. A multiple of 64 keeps every unit's output offset within its page aligned.
 constexpr uint32_t SEGMENT = 64;
 // Bytes of each of the two comparison buffers.
 constexpr uint32_t CHUNK_BYTES = 64 * 1024;
@@ -73,9 +72,11 @@ ProgramDescriptor IsUniqueProgramFactory::create_descriptor(
     }
 
     const uint32_t out_w = out_shape.rank() == 0 ? 1 : out_shape[-1];
-    const uint32_t out_pages = static_cast<uint32_t>(out_shape.volume()) / out_w;
-    const uint32_t segments_per_page = tt::div_up(out_w, SEGMENT);
-    const uint32_t num_units = out_pages * segments_per_page;
+    const uint32_t out_rows = static_cast<uint32_t>(out_shape.volume()) / out_w;
+    const uint32_t out_page_w = static_cast<uint32_t>(output_tensor.buffer()->page_size()) / sizeof(uint32_t);
+    const uint32_t out_padded_w = out_shape.rank() == 0 ? 1 : output_tensor.padded_shape()[-1];
+    const uint32_t out_pages_per_row = out_padded_w / out_page_w;
+    const uint32_t num_units = out_rows * out_pages_per_row * tt::div_up(out_page_w, SEGMENT);
 
     // Row mode: chunk = values per comparison buffer. Column mode: chunk = input rows per buffer, each a slot of
     // block_stride bytes holding one segment of SEGMENT columns.
@@ -130,7 +131,9 @@ ProgramDescriptor IsUniqueProgramFactory::create_descriptor(
         block_stride,
         align,
         in_page_w,
-        in_pages_per_row};
+        in_pages_per_row,
+        out_page_w,
+        out_pages_per_row};
     TensorAccessorArgs(*input_buffer).append_to(compile_time_args);
     TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
 

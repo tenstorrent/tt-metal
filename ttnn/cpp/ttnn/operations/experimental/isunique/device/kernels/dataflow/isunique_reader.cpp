@@ -167,10 +167,10 @@ struct Reader {
     }
 
     // Column mode: clears flags[c] for every column with a duplicate along k.
-    void check_columns(volatile tt_l1_ptr uint32_t* flags, uint32_t page, uint32_t col, uint32_t len) {
+    void check_columns(volatile tt_l1_ptr uint32_t* flags, uint32_t out_row, uint32_t col, uint32_t len) {
         constexpr uint32_t stride = block_stride / ELEM;
-        const uint32_t outer = page / m;
-        const uint32_t inner = page - outer * m;
+        const uint32_t outer = out_row / m;
+        const uint32_t inner = out_row - outer * m;
         Ptr a = reinterpret_cast<Ptr>(align_power_of_2(chunk_a.get_write_ptr(), align_bytes));
         Ptr b = reinterpret_cast<Ptr>(align_power_of_2(chunk_b.get_write_ptr(), align_bytes));
         uint32_t remaining = len;
@@ -210,19 +210,22 @@ void kernel_main() {
 
     for (uint32_t u = unit_start; u < unit_start + num_units; ++u) {
         const Unit unit = unit_at(u);
+        if (unit.len == 0) {
+            continue;
+        }
         output_cb.reserve_back(1);
         auto* flags =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(align_power_of_2(output_cb.get_write_ptr(), align_bytes));
         if constexpr (row_mode) {
             for (uint32_t c = 0; c < unit.len; ++c) {
-                const uint32_t row = unit.page * out_w + unit.col + c;
+                const uint32_t row = unit.row * out_w + unit.col + c;
                 flags[c] = reader.row_is_unique(row * k) ? 0xFFFFFFFF : 0;
             }
         } else {
             for (uint32_t c = 0; c < unit.len; ++c) {
                 flags[c] = 0xFFFFFFFF;
             }
-            reader.check_columns(flags, unit.page, unit.col, unit.len);
+            reader.check_columns(flags, unit.row, unit.col, unit.len);
         }
         output_cb.push_back(1);
     }

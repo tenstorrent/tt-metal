@@ -26,23 +26,37 @@ constexpr uint32_t block_stride = get_compile_time_arg_val(11);
 constexpr uint32_t align_bytes = get_compile_time_arg_val(12);
 constexpr uint32_t in_page_w = get_compile_time_arg_val(13);
 constexpr uint32_t in_pages_per_row = get_compile_time_arg_val(14);
-constexpr auto input_args = TensorAccessorArgs<15>();
+constexpr uint32_t out_page_w = get_compile_time_arg_val(15);
+constexpr uint32_t out_pages_per_row = get_compile_time_arg_val(16);
+constexpr auto input_args = TensorAccessorArgs<17>();
 constexpr auto output_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 
-constexpr uint32_t segments_per_page = (out_w + segment - 1) / segment;
+constexpr uint32_t segments_per_page = (out_page_w + segment - 1) / segment;
+constexpr uint32_t units_per_row = out_pages_per_row * segments_per_page;
 
-// Output page, first column and column count of work unit u.
+// Work unit u covers len flags of output row `row` from column `col`, all inside output page `page` from column
+// `offset` of that page. len is 0 for a segment that lies wholly in the padding of a sharded output.
 struct Unit {
-    uint32_t page;
+    uint32_t row;
     uint32_t col;
+    uint32_t page;
+    uint32_t offset;
     uint32_t len;
 };
 
 FORCE_INLINE Unit unit_at(uint32_t u) {
-    const uint32_t page = u / segments_per_page;
-    const uint32_t col = (u - page * segments_per_page) * segment;
-    const uint32_t len = out_w - col < segment ? out_w - col : segment;
-    return {page, col, len};
+    const uint32_t row = u / units_per_row;
+    const uint32_t in_row = u - row * units_per_row;
+    const uint32_t page_in_row = in_row / segments_per_page;
+    const uint32_t offset = (in_row - page_in_row * segments_per_page) * segment;
+    const uint32_t col = page_in_row * out_page_w + offset;
+    uint32_t len = out_page_w - offset < segment ? out_page_w - offset : segment;
+    if (col >= out_w) {
+        len = 0;
+    } else if (out_w - col < len) {
+        len = out_w - col;
+    }
+    return {row, col, row * out_pages_per_row + page_in_row, offset, len};
 }
 
 }  // namespace isunique
