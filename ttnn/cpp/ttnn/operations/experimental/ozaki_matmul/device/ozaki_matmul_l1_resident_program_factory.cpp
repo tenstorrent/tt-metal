@@ -55,6 +55,7 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
     const uint32_t m_tiles = tt::div_up(input.logical_shape()[-2], TILE_HEIGHT);
     const uint32_t k_tiles = tt::div_up(input.logical_shape()[-1], TILE_WIDTH);
     const uint32_t n_tiles = tt::div_up(weight.logical_shape()[-1], TILE_WIDTH);
+    const uint32_t k_tail = input.logical_shape()[-1] % TILE_WIDTH;
     const uint32_t total_m_tiles = batch_info.total_batches * m_tiles;
     const bool per_batch_partition =
         (batch_info.b_batches > 1) || bias_has_batch || (batch_info.a_batches != batch_info.total_batches);
@@ -158,7 +159,8 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
         plan.k_tiles_per_core,
         plan.max_cols_per_core,
         plan.m_block_tiles,
-        plan.a_read_rows};
+        plan.a_read_rows,
+        k_tail};
     TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
     TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
     if (has_bias) {

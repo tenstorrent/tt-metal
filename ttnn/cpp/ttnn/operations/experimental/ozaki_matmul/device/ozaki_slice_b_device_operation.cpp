@@ -46,6 +46,10 @@ void validate_slice_b_common(const OzakiSliceBParams& operation_attributes, cons
         weight.logical_shape().rank() >= 2,
         "ozaki_slice_weight input must have rank >= 2, got {}",
         weight.logical_shape());
+    TT_FATAL(
+        weight.logical_volume() > 0,
+        "ozaki_slice_weight: zero-volume weight_tensor is not supported, got {}",
+        weight.logical_shape());
 
     // Operation parameter checks
     TT_FATAL(

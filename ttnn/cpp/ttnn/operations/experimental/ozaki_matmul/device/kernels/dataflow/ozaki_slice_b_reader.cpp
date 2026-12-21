@@ -7,57 +7,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
-
-namespace {
-
-// Zero invalid K-padding lanes [k_tail, 32) in a 32x32 FP32 tile (4 row-major 16x16 faces)
-// so non-zero padding in raw weights cannot inflate Ozaki column scales or matmul sums.
-FORCE_INLINE void zero_fp32_tile_k_padding(uint32_t tile_l1_addr, uint32_t k_tail) {
-    auto* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_l1_addr);
-#if TRANSPOSE_B
-    if (k_tail < 16u) {
-        for (uint32_t row = 0; row < 16u; ++row) {
-            const uint32_t row_off = row * 16u;
-            for (uint32_t col = k_tail; col < 16u; ++col) {
-                tile[row_off + col] = 0u;
-                tile[512u + row_off + col] = 0u;
-            }
-        }
-        for (uint32_t idx = 256u; idx < 512u; ++idx) {
-            tile[idx] = 0u;
-            tile[512u + idx] = 0u;
-        }
-    } else {
-        const uint32_t col_start = k_tail - 16u;
-        for (uint32_t row = 0; row < 16u; ++row) {
-            const uint32_t row_off = row * 16u;
-            for (uint32_t col = col_start; col < 16u; ++col) {
-                tile[256u + row_off + col] = 0u;
-                tile[768u + row_off + col] = 0u;
-            }
-        }
-    }
-#else
-    if (k_tail < 16u) {
-        const uint32_t face_start = k_tail * 16u;
-        for (uint32_t idx = face_start; idx < 256u; ++idx) {
-            tile[idx] = 0u;
-            tile[256u + idx] = 0u;
-        }
-        for (uint32_t idx = 512u; idx < 1024u; ++idx) {
-            tile[idx] = 0u;
-        }
-    } else {
-        const uint32_t face_start = (k_tail - 16u) * 16u;
-        for (uint32_t idx = face_start; idx < 256u; ++idx) {
-            tile[512u + idx] = 0u;
-            tile[768u + idx] = 0u;
-        }
-    }
-#endif
-}
-
-}  // namespace
+#include "ozaki_k_padding.hpp"
 
 void kernel_main() {
     const uint32_t weight_addr = get_arg_val<uint32_t>(0);
@@ -125,7 +75,7 @@ void kernel_main() {
                 const uint32_t rem = flat_t % tiles_per_batch;
                 const uint32_t k_tile = rem / n_tiles;
                 if (k_tile + 1u == k_tiles) {
-                    zero_fp32_tile_k_padding(base_write_addr + i * tile_bytes, k_tail);
+                    zero_fp32_tile_k_padding<TRANSPOSE_B != 0>(base_write_addr + i * tile_bytes, k_tail);
                 }
             }
         }

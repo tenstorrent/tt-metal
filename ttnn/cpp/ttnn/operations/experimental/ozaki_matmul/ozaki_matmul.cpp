@@ -14,6 +14,10 @@ ttnn::Tensor ozaki_slice_weight(
     bool transpose_b,
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(
+        weight_tensor.logical_volume() > 0,
+        "ozaki_slice_weight: zero-volume weight_tensor is not supported, got {}",
+        weight_tensor.logical_shape());
     auto [operation_attributes, tensor_args] =
         operations::experimental::ozaki_matmul::OzakiSliceBDeviceOperation::invoke(
             weight_tensor, num_slices_b, transpose_b, memory_config, sub_core_grids);
@@ -42,6 +46,11 @@ ttnn::Tensor ozaki_matmul(
         input_tensor.device()->arch() == tt::ARCH::BLACKHOLE,
         "ozaki_matmul is only supported on Blackhole architecture, got {}",
         input_tensor.device()->arch());
+    TT_FATAL(
+        input_tensor.logical_volume() > 0 && weight_tensor.logical_volume() > 0,
+        "ozaki_matmul: zero-volume input ({}) or weight ({}) is not supported",
+        input_tensor.logical_shape(),
+        weight_tensor.logical_shape());
 
     const bool presliced = b_is_presliced.value_or(weight_tensor.dtype() == DataType::BFLOAT16);
     const auto act = operations::experimental::ozaki_matmul::parse_ozaki_activation(activation);

@@ -11,6 +11,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "ozaki_k_padding.hpp"
 
 namespace {
 
@@ -40,55 +41,6 @@ FORCE_INLINE uint32_t input_a_page_id(
 #else
     (void)m_tiles_total;
     return input_batch_base + row_m * k_tiles_total + col_k;
-#endif
-}
-#endif
-
-#if INLINE_SLICE_B
-// Zero invalid K-padding lanes [k_tail, 32) in a 32x32 FP32 tile (4 row-major 16x16 faces)
-// so non-zero padding in raw weights cannot inflate Ozaki column scales or matmul sums.
-FORCE_INLINE void zero_fp32_tile_k_padding(uint32_t tile_l1_addr, uint32_t k_tail) {
-    auto* tile = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tile_l1_addr);
-#if TRANSPOSE_B
-    if (k_tail < 16u) {
-        for (uint32_t row = 0; row < 16u; ++row) {
-            const uint32_t row_off = row * 16u;
-            for (uint32_t col = k_tail; col < 16u; ++col) {
-                tile[row_off + col] = 0u;
-                tile[512u + row_off + col] = 0u;
-            }
-        }
-        for (uint32_t idx = 256u; idx < 512u; ++idx) {
-            tile[idx] = 0u;
-            tile[512u + idx] = 0u;
-        }
-    } else {
-        const uint32_t col_start = k_tail - 16u;
-        for (uint32_t row = 0; row < 16u; ++row) {
-            const uint32_t row_off = row * 16u;
-            for (uint32_t col = col_start; col < 16u; ++col) {
-                tile[256u + row_off + col] = 0u;
-                tile[768u + row_off + col] = 0u;
-            }
-        }
-    }
-#else
-    if (k_tail < 16u) {
-        const uint32_t face_start = k_tail * 16u;
-        for (uint32_t idx = face_start; idx < 256u; ++idx) {
-            tile[idx] = 0u;
-            tile[256u + idx] = 0u;
-        }
-        for (uint32_t idx = 512u; idx < 1024u; ++idx) {
-            tile[idx] = 0u;
-        }
-    } else {
-        const uint32_t face_start = (k_tail - 16u) * 16u;
-        for (uint32_t idx = face_start; idx < 256u; ++idx) {
-            tile[512u + idx] = 0u;
-            tile[768u + idx] = 0u;
-        }
-    }
 #endif
 }
 #endif
@@ -132,7 +84,7 @@ void kernel_main() {
     (void)m_tiles_total;
 #endif
     constexpr uint32_t k_tail = get_compile_time_arg_val(22);
-#if !INLINE_SLICE_B
+#if !INLINE_SLICE_B && !DUAL_NOC_A
     (void)k_tail;
 #endif
 
@@ -256,7 +208,7 @@ void kernel_main() {
                     const uint32_t last_k_offset = k_block_tiles - 1u;
                     const uint32_t base_write_addr = weight_raw_cb.get_write_ptr();
                     for (uint32_t col_offset = 0; col_offset < block_n_tiles; ++col_offset) {
-                        zero_fp32_tile_k_padding(
+                        zero_fp32_tile_k_padding<TRANSPOSE_B != 0>(
                             base_write_addr + (last_k_offset * block_n_tiles + col_offset) * weight_tile_bytes,
                             k_tail);
                     }
@@ -304,6 +256,13 @@ void kernel_main() {
                         {.offset_bytes = k_offset * input_tile_bytes});
                 }
                 noc.async_read_barrier();
+                if constexpr (k_tail != 0u) {
+                    if (k_tile_start + k_block_tiles == k_tiles_total) {
+                        const uint32_t base_write_addr = input_a_alt_cb.get_write_ptr();
+                        zero_fp32_tile_k_padding<TRANSPOSE_A == 0>(
+                            base_write_addr + (k_block_tiles - 1u) * input_tile_bytes, k_tail);
+                    }
+                }
                 input_a_alt_cb.push_back(k_block_max_tiles);
             }
 #endif

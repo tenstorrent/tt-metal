@@ -7,6 +7,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "ozaki_k_padding.hpp"
 
 void kernel_main() {
     // Per-core workload and buffer addresses.
@@ -39,8 +40,9 @@ void kernel_main() {
     constexpr uint32_t max_col_tiles = get_compile_time_arg_val(5);
     constexpr uint32_t m_block_tiles = get_compile_time_arg_val(6);
     constexpr uint32_t a_read_rows = get_compile_time_arg_val(7);
+    constexpr uint32_t k_tail = get_compile_time_arg_val(8);
 
-    constexpr auto input_accessor_args = TensorAccessorArgs<8>();
+    constexpr auto input_accessor_args = TensorAccessorArgs<9>();
     constexpr auto weight_accessor_args = TensorAccessorArgs<input_accessor_args.next_compile_time_args_offset()>();
     const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
     const auto weight_accessor = TensorAccessor(weight_accessor_args, weight_addr);
@@ -160,6 +162,16 @@ void kernel_main() {
                 }
             }
             noc.async_read_barrier();
+            if constexpr (k_tail != 0u) {
+                if (k_slice_start + k_tiles_to_slice == k_tiles_total) {
+                    const uint32_t base_write_addr = input_a_cb.get_write_ptr();
+                    const uint32_t last_k_offset = k_tiles_to_slice - 1u;
+                    for (uint32_t r = 0; r < sub_m; ++r) {
+                        zero_fp32_tile_k_padding<true>(
+                            base_write_addr + (r * k_tiles_to_slice + last_k_offset) * fp32_tile_bytes, k_tail);
+                    }
+                }
+            }
             input_a_cb.push_back(a_read_rows * k_tiles_to_slice);
         }
 

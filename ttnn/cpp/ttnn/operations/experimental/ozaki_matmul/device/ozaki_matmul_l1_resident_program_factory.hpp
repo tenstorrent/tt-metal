@@ -42,7 +42,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
     bool has_residual,
     bool per_batch_partition,
     uint32_t num_cores,
-    uint64_t l1_budget_bytes = 1'120'000ULL);
+    uint64_t l1_budget_bytes);
 
 struct OzakiMatmulL1ResidentProgramFactory {
     struct shared_variables_t {

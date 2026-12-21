@@ -24,6 +24,7 @@
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
+#include "ozaki_k_padding.hpp"
 
 namespace {
 
@@ -91,8 +92,9 @@ void kernel_main() {
     constexpr uint32_t bias_batch_stride_2 = get_compile_time_arg_val(18);
     constexpr uint32_t bias_batch_stride_3 = get_compile_time_arg_val(19);
     constexpr uint32_t k_splits = get_compile_time_arg_val(20);
+    constexpr uint32_t k_tail = get_compile_time_arg_val(21);
 
-    constexpr auto input_accessor_args = TensorAccessorArgs<21>();
+    constexpr auto input_accessor_args = TensorAccessorArgs<22>();
     constexpr auto output_accessor_args = TensorAccessorArgs<input_accessor_args.next_compile_time_args_offset()>();
     const auto input_accessor = TensorAccessor(input_accessor_args, input_addr);
     const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
@@ -265,6 +267,13 @@ void kernel_main() {
                         {.offset_bytes = k_offset * input_tile_bytes});
                 }
                 noc.async_read_barrier();
+                if constexpr (k_tail != 0u) {
+                    if (k_tile_start + k_block_tiles == k_tiles_total) {
+                        const uint32_t base_write_addr = input_a_cb.get_write_ptr();
+                        zero_fp32_tile_k_padding<TRANSPOSE_A == 0>(
+                            base_write_addr + (k_block_tiles - 1u) * input_tile_bytes, k_tail);
+                    }
+                }
                 input_a_cb.push_back(k_block_max_tiles);
             }
         }
@@ -378,6 +387,11 @@ void kernel_main() {
                     {.offset_bytes = k_offset * input_tile_bytes});
             }
             noc.async_read_barrier();
+            if constexpr (k_tail != 0u) {
+                const uint32_t base_write_addr = input_a_cb.get_write_ptr();
+                zero_fp32_tile_k_padding<TRANSPOSE_A == 0>(
+                    base_write_addr + (k_tiles_total - 1u) * input_tile_bytes, k_tail);
+            }
             input_a_cb.push_back(k_block_max_tiles);
 
 #if HAS_RESID

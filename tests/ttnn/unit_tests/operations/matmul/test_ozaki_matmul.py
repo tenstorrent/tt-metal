@@ -51,7 +51,7 @@ def _to_tt_fp32(tensor: torch.Tensor, device) -> ttnn.Tensor:
         ((512, 256), 5),
         ((73, 100), 6),  # non-tile-aligned K and N
         ((2, 3, 128, 96), 6),  # batched 4D
-        ((4608, 64), 6),  # k_tiles = 144 > 128 (exercises 2-pass streaming slice path)
+        ((4608, 64), 6),  # tall K (k_tiles = 144, multi-chunk CB wraparound across cores)
     ],
 )
 def test_ozaki_slice_weight_reconstruction(device, shape, num_slices_b):
@@ -352,12 +352,12 @@ def test_ozaki_matmul_trace(device, M, K, N, use_epilogue):
         ((128, 64), True),  # 2D aligned transpose_b
         ((70, 100), True),  # 2D non-aligned transpose_b
         ((1, 4, 64, 128), True),  # 4D batched transpose_b
-        ((1, 8, 4096, 32), False),  # tall-K split-K (cached in L1 per split)
-        ((1, 4, 8192, 32), False),  # tall-K split-K (streaming 2-pass per split)
-        ((1, 4, 32, 4096), True),  # tall-K split-K + transpose_b
+        ((1, 8, 4096, 32), False),  # tall-K batched (4096 x 32)
+        ((1, 4, 8192, 32), False),  # very tall-K batched (8192 x 32)
+        ((1, 4, 32, 4096), True),  # tall-K batched + transpose_b
     ],
 )
-def test_ozaki_slice_weight_transpose_and_splitk(device, shape, transpose_b):
+def test_ozaki_slice_weight_transpose_and_tall_k(device, shape, transpose_b):
     torch.manual_seed(101)
     weight = torch.randn(*shape, dtype=torch.float32) * 1.5
     num_slices_b = 6
@@ -380,9 +380,9 @@ def test_ozaki_slice_weight_transpose_and_splitk(device, shape, transpose_b):
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_slice_weight is implemented for Blackhole")
-def test_ozaki_slice_weight_splitk_streaming_unaligned_k(device):
-    # Forces SPLIT_K=1 (2 splits on 2-core subgrid) with local_k_tiles=209 (> 128, streaming 2-pass,
-    # and 209 % 4 != 0 to exercise circular-buffer wraparound on Pass 2).
+def test_ozaki_slice_weight_subgrid_cb_wraparound(device):
+    # Exercises single-pass per-tile slicing on a 2-core subgrid with 417 tiles
+    # (uneven tile distribution across cores + multiple 32-page input CB wraparounds).
     torch.manual_seed(102)
     weight = torch.randn(1, 1, 32 * 417, 32, dtype=torch.float32) * 1.5
     sub_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))})
@@ -393,7 +393,7 @@ def test_ozaki_slice_weight_splitk_streaming_unaligned_k(device):
     assert torch.isfinite(sliced).all()
     reconstructed = sliced.float().reshape(1, 1, 6, 32 * 417, 32).sum(dim=-3)
     rel_l2_err = _rel_l2(reconstructed, weight)
-    assert rel_l2_err < 1e-6, f"splitk streaming unaligned k: rel_l2={rel_l2_err:.3e}"
+    assert rel_l2_err < 1e-6, f"subgrid cb wraparound: rel_l2={rel_l2_err:.3e}"
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
@@ -507,7 +507,7 @@ def test_ozaki_matmul_splitk_trace(device, use_epilogue):
     weight_tt = _to_tt_fp32(weight_tensor, device)
     bias_tt = _to_tt_fp32(bias, device) if bias is not None else None
 
-    # Warm up program cache for both split-K ozaki_slice_weight and split-K ozaki_matmul.
+    # Warm up program cache for ozaki_slice_weight and split-K ozaki_matmul.
     _ = ttnn.experimental.ozaki_matmul(
         input_tt, weight_tt, bias_tensor=bias_tt, activation=activation, transpose_a=True
     )
@@ -740,3 +740,83 @@ def test_ozaki_matmul_nonzero_k_padding(device, K, transpose_b, preslice):
     assert list(output.shape) == list(reference.shape)
     rel_l2_err = _rel_l2(output, reference)
     assert rel_l2_err < 3e-7, f"nonzero_k_pad (K={K}, tb={transpose_b}, pre={preslice}): rel_l2={rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@pytest.mark.parametrize("K", [33, 50])
+@pytest.mark.parametrize("transpose_a", [False, True])  # True takes the streaming path
+@pytest.mark.parametrize("a_pad_value", [1.0, 1.0e6, 3.1415927e9])
+def test_ozaki_matmul_large_k_padding_in_a(device, K, transpose_a, a_pad_value):
+    """The result must not depend on what A's K-tail padding lanes hold."""
+    torch.manual_seed(1011)
+    M = 64
+    N = 64
+    a_shape = (K, M) if transpose_a else (M, K)
+    a_host = torch.randn(*a_shape, dtype=torch.float32)
+    b_host = torch.randn(K, N, dtype=torch.float32)
+
+    # pad_value fills A's implicit tile padding, which includes the K-tail lanes of its last K tile.
+    a_tt = ttnn.from_torch(a_host, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, pad_value=a_pad_value)
+    b_tt = _to_tt_fp32(b_host, device)
+
+    output = ttnn.to_torch(ttnn.experimental.ozaki_matmul(a_tt, b_tt, transpose_a=transpose_a))
+
+    a_ref = a_host.transpose(-2, -1) if transpose_a else a_host
+    rel_l2_err = _rel_l2(output, _ref_fp64_matmul(a_ref, b_host))
+    assert rel_l2_err < 3e-7, f"K={K}, transpose_a={transpose_a}, A pad={a_pad_value}: rel_l2={rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+@pytest.mark.parametrize(
+    "M,K,N,transpose_a",
+    [
+        (256, 165, 512, False),  # L1-resident with KSPLIT (k_tiles=6, k_tail=5)
+        (256, 1050, 32, True),  # Streaming NEED_ACC + DUAL_NOC_A + TRANSPOSE_A (k_tail=26)
+        (256, 2050, 256, False),  # Streaming NEED_ACC without TRANSPOSE_A (k_tail=2)
+    ],
+)
+def test_ozaki_matmul_large_k_padding_in_a_all_paths(device, M, K, N, transpose_a):
+    """Exercise large A K-tail padding across KSPLIT L1-resident, NEED_ACC, and DUAL_NOC_A paths."""
+    torch.manual_seed(1012)
+    a_shape = (K, M) if transpose_a else (M, K)
+    a_host = torch.randn(*a_shape, dtype=torch.float32) * 0.25
+    b_host = torch.randn(K, N, dtype=torch.float32) * 0.25
+
+    a_tt = ttnn.from_torch(a_host, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, pad_value=3.1415927e9)
+    b_tt = _to_tt_fp32(b_host, device)
+
+    output = ttnn.to_torch(ttnn.experimental.ozaki_matmul(a_tt, b_tt, transpose_a=transpose_a))
+
+    a_ref = a_host.transpose(-2, -1) if transpose_a else a_host
+    rel_l2_err = _rel_l2(output, _ref_fp64_matmul(a_ref, b_host))
+    assert rel_l2_err < 3e-7, f"({M},{K},{N},ta={transpose_a}): rel_l2={rel_l2_err:.3e}"
+
+
+@pytest.mark.skipif(not is_blackhole(), reason="ozaki_matmul is implemented for Blackhole")
+def test_ozaki_matmul_validation_slice_bounds_and_zero_volume(device, expect_error):
+    """Verify slice count bounds ([1, 6]) and zero-volume tensors are rejected cleanly."""
+    a_ok = _to_tt_fp32(torch.randn(32, 32, dtype=torch.float32), device)
+    b_ok = _to_tt_fp32(torch.randn(32, 32, dtype=torch.float32), device)
+    b_sliced = ttnn.experimental.ozaki_slice_weight(b_ok)
+
+    with expect_error(RuntimeError, r"num_slices_a must be in \[1, 6\]"):
+        ttnn.experimental.ozaki_matmul(a_ok, b_ok, num_slices_a=7)
+    with expect_error(RuntimeError, r"num_slices_a must be in \[1, 6\]"):
+        ttnn.experimental.ozaki_matmul(a_ok, b_sliced, num_slices_a=7, b_is_presliced=True)
+    with expect_error(RuntimeError, r"num_slices_b must be in \[1, 6\]"):
+        ttnn.experimental.ozaki_matmul(a_ok, b_ok, num_slices_b=7)
+    with expect_error(RuntimeError, r"num_slices_b must be in \[1, 6\]"):
+        ttnn.experimental.ozaki_matmul(a_ok, b_sliced, num_slices_b=7, b_is_presliced=True)
+    with expect_error(RuntimeError, r"num_slices_b must be in \[1, 6\]"):
+        ttnn.experimental.ozaki_slice_weight(b_ok, num_slices_b=7)
+
+    empty_batch_a = _to_tt_fp32(torch.empty(0, 32, 32, dtype=torch.float32), device)
+    empty_batch_b = _to_tt_fp32(torch.empty(0, 32, 32, dtype=torch.float32), device)
+    with expect_error(RuntimeError, "zero-volume"):
+        ttnn.experimental.ozaki_slice_weight(empty_batch_b)
+    with expect_error(RuntimeError, "zero-volume"):
+        ttnn.experimental.ozaki_matmul(empty_batch_a, empty_batch_b)
+
+    empty_m = _to_tt_fp32(torch.empty(0, 32, dtype=torch.float32), device)
+    with expect_error(RuntimeError, "zero-volume"):
+        ttnn.experimental.ozaki_matmul(empty_m, b_ok)

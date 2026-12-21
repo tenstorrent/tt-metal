@@ -167,6 +167,9 @@ L1ResidentGridPlan plan_l1_resident_grid(
     uint64_t l1_budget_bytes) {
     L1ResidentGridPlan best{};
     best.feasible = false;
+    if (total_batches == 0 || m_tiles == 0 || k_tiles == 0 || n_tiles == 0 || num_cores == 0) {
+        return best;
+    }
 
     const uint64_t effective_l1_budget_bytes = std::min<uint64_t>(kMaxL1ResidentBudgetBytes, l1_budget_bytes);
 
@@ -396,7 +399,7 @@ bool OzakiMatmulDeviceOperation::should_inline_slice_b(
     const uint32_t M = input_shape[-2];
     const uint32_t K = input_shape[-1];
     const uint32_t N = resolve_logical_n(weight_shape, /*inline_slice_b=*/true, transpose_b);
-    if (M == 0 || K == 0 || N == 0) {
+    if (batch_info.total_batches == 0 || M == 0 || K == 0 || N == 0) {
         return false;
     }
 
@@ -534,6 +537,9 @@ ttsl::hash::hash_t OzakiMatmulDeviceOperation::compute_program_hash(
     }
 
     const auto batch_info = compute_broadcast_batch_info(input.logical_shape(), weight.logical_shape());
+    if (batch_info.total_batches == 0) {
+        return base_hash;
+    }
     const uint32_t m_tiles = tt::div_up(logical_m, TILE_HEIGHT);
     const uint32_t k_tiles = tt::div_up(logical_k, TILE_WIDTH);
     const uint32_t n_tiles = tt::div_up(logical_n, TILE_WIDTH);
@@ -673,12 +679,19 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
 
     TT_FATAL(input_shape.rank() >= 2 && weight_shape.rank() >= 2, "ozaki_matmul: inputs must have rank >= 2");
     TT_FATAL(
-        operation_attributes.num_slices_a >= 1 && operation_attributes.num_slices_a <= 8,
-        "ozaki_matmul: num_slices_a must be in [1, 8], got {}",
+        input.logical_volume() > 0 && weight.logical_volume() > 0,
+        "ozaki_matmul: zero-volume input ({}) or weight ({}) is not supported",
+        input_shape,
+        weight_shape);
+    TT_FATAL(
+        operation_attributes.num_slices_a >= 1 && operation_attributes.num_slices_a <= kMaxSlicesA,
+        "ozaki_matmul: num_slices_a must be in [1, {}], got {}",
+        kMaxSlicesA,
         operation_attributes.num_slices_a);
     TT_FATAL(
-        operation_attributes.num_slices_b >= 1 && operation_attributes.num_slices_b <= 8,
-        "ozaki_matmul: num_slices_b must be in [1, 8], got {}",
+        operation_attributes.num_slices_b >= 1 && operation_attributes.num_slices_b <= kMaxSlicesB,
+        "ozaki_matmul: num_slices_b must be in [1, {}], got {}",
+        kMaxSlicesB,
         operation_attributes.num_slices_b);
 
     const uint32_t M = resolve_logical_m(input_shape, operation_attributes.transpose_a);
@@ -716,9 +729,10 @@ void OzakiMatmulDeviceOperation::validate_on_program_cache_miss(
         kDefaultBitsA,
         kDefaultBitsB);
     TT_FATAL(
-        !pairs.empty() && pairs.size() <= 32,
-        "ozaki_matmul: active slice pairs ({}) must be in [1, 32]",
-        pairs.size());
+        !pairs.empty() && pairs.size() <= kMaxPairs,
+        "ozaki_matmul: active slice pairs ({}) must be in [1, {}]",
+        pairs.size(),
+        kMaxPairs);
 
     const auto batch_info = compute_broadcast_batch_info(input_shape, weight_shape);
 

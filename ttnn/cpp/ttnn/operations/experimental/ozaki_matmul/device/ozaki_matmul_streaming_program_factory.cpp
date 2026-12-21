@@ -80,6 +80,9 @@ StreamingGridPlan plan_streaming_grid(
     const bool has_epilogue = has_bias || has_gelu || has_residual;
 
     StreamingGridPlan best{};
+    if (total_batches == 0 || m_tiles == 0 || k_tiles == 0 || n_tiles == 0 || max_cores == 0) {
+        return best;
+    }
     double best_score = std::numeric_limits<double>::infinity();
 
     // Candidate n_blocks with n_block_tiles = ceil(n_tiles / n_blocks) in [1, kMaxDestColTiles].
@@ -525,6 +528,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         bias_strides[2],
         bias_strides[3],
         k_splits,
+        k_tail,
     };
     TensorAccessorArgs(*input.buffer()).append_to(writer_compile_args);
     TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_compile_args);
