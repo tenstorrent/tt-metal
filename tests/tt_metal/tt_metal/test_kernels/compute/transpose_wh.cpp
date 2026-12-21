@@ -43,6 +43,7 @@ void kernel_main() {
     constexpr uint32_t ntiles = BLOCK_NTILES;
     constexpr uint32_t start_idst = BLOCK_START_IDST;
     constexpr uint32_t window = start_idst + ntiles;
+    static_assert(NHtWt % window == 0, "NHtWt must be a multiple of BLOCK_START_IDST + BLOCK_NTILES");
     for (uint32_t n = 0; n < NHtWt; n += window) {
         dfb_in.wait_front(window);
         dfb_out.reserve_back(window);
