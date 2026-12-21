@@ -6,7 +6,7 @@ times the chip count. The op budget this tool has always used (measure._capacity
 calibrated on small meshes and counted ops only, so a bigger mesh got the same budget for many times
 the markers.
 
-Measured on a 32-chip Blackhole Galaxy (GLM-5.3-Flash, 2026-11-21/22), the tool's own depth caps left
+Measured on a 32-chip Blackhole Galaxy running a multi-stack vision-language model, the tool's own depth caps left
 about 66,000 op invocations in one eager forward -- prefill and vision about 60,000 of them, decode
 about 2,900 per step. The profiled worker was OOM-killed at about 414 GB resident (the run scope's
 limit is 509 GB) three times in a row, so no device report ever existed for the optimizer to read. The
