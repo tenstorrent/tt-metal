@@ -336,16 +336,10 @@ private:
         const uint32_t stage = state.words + kWordsTrailerStageBytes + unit * 32 * fmt::kTrailerBytes;
         {
             // Jump to this writer's first trailer, including partially granted tiles.
-            constexpr bool stride = get_named_compile_time_arg_val("stride_owned_trailers") != 0;
             const uint32_t delta = state.writer_index >= first_owner
                                        ? state.writer_index - first_owner
                                        : state.writer_index + state.trailer_writers - first_owner;
-            uint32_t owner = first_owner;
-            for (uint32_t row = first + (stride ? delta : 0); row < unit_end;
-                 row += stride ? state.trailer_writers : 1, owner = next_owner(owner)) {
-                if (!stride && owner != state.writer_index) {
-                    continue;
-                }
+            for (uint32_t row = first + delta; row < unit_end; row += state.trailer_writers) {
                 volatile tt_l1_ptr uint32_t* trailer =
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(stage + row * fmt::kTrailerBytes);
                 for (uint32_t word = 0; word < fmt::kTrailerBytes / 4; ++word) {

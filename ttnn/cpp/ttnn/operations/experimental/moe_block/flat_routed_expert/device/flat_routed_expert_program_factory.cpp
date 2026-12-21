@@ -323,15 +323,12 @@ FlatProgramHandles add_flat_routed_expert_program(
         options[name] = value;
     }
     options["down_weights_per_load"] = dn_reg ? 1 : 0;
-    // Capacity is an upper bound on the live rows in a replay. Restrict these choices
-    // to the packed BF4 layouts measured with streaming combine.
     const bool fused_bfp4 = cfg.y_l1 && !cfg.weights_bf8;
-    const bool glm = fused_bfp4 && cfg.hidden == 6144 && cfg.intermediate == 2048 && cfg.num_global_experts == 256;
-    const bool interleave = glm && E == 16 && cfg.max_tokens == 10240;
+    // Restrict alternating loads to the 16-chip streaming layout. The schedule checks the
+    // actual work per call, since a short replay can share a plan with a full chunk.
+    options["alternate_unpinned_loads"] = fused_bfp4 && mesh_device.num_devices() == 16 && MT == 2 && E >= 16;
     const bool limit_start = fused_bfp4 && cfg.hidden == 5120 && cfg.intermediate == 2304 && E == 12 &&
                              cfg.num_global_experts == 384 && cfg.max_tokens == 8192;
-    options["alternate_unpinned_loads"] = interleave;
-    options["stride_owned_trailers"] = interleave;
     options["schedule_scratch_bytes"] = dyn_half;
     options["is_schedule_leader"] = 0;
     options["schedule_leader_xy"] = pk(p.x_feeder_cores[0]);

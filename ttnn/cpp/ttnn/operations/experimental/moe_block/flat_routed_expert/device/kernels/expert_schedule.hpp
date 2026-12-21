@@ -449,9 +449,14 @@ inline void load_schedule(ExpertSchedule& schedule, uint32_t args, uint32_t scra
         [&](uint32_t expert) { return regions[ids[expert]]; });
     pin_hot_expert(schedule);
     if constexpr (get_named_compile_time_arg_val("alternate_unpinned_loads") != 0) {
-        // Interleave heavy and light loads. Keep the shortest load at the tail.
-        // Skip split experts. Unsplit loads retire in entry order, so only their payload moves.
-        if (schedule.entries == schedule.loads && schedule.entries > 2) {
+        // Alternate long and short loads only on long schedules with enough compute per load.
+        // These cutoffs separate the measured 4x4 GLM and Kimi 10K calls from the 2.5K and 5K calls.
+        // Leave split runs intact. Unsplit loads retire in order, so only their payload moves.
+        // Keep the shortest load at the tail.
+        constexpr uint32_t kMinSubBlocks = 64;
+        constexpr uint32_t kMinSubBlocksPerLoad = 3;
+        if (schedule.entries == schedule.loads && schedule.entries > 2 && schedule.total_sub_blocks >= kMinSubBlocks &&
+            schedule.total_sub_blocks >= kMinSubBlocksPerLoad * schedule.loads) {
             for (uint32_t a = 1, b = schedule.entries - 2; a < b; a += 2, b -= 2) {
                 auto exchange = [&](auto& field) {
                     const auto temp = field[a];

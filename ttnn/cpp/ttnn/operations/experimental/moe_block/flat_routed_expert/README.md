@@ -54,6 +54,11 @@ loads with two successive long runs. The second long run can prefetch into the r
 last short load of the first run. Once the first long run retires, its region serves the remaining short loads.
 If the weight ring cannot sustain the proposed load order, the schedule falls back to the ordinary order.
 
+When no run is split, a busy chip can alternate long and short expert loads while keeping the shortest
+load last. The streaming BFP4 path considers this on 16 chips with at least 16 local experts and 64-row
+sub-blocks. Each chip checks its routed counts on every call. It needs at least 64 sub-blocks in total
+and an average of at least three per load. Short replays can keep the ordinary order in the same program.
+
 ## Gate/up weight ring and column passes
 
 * The gate/up weight ring holds two experts' slices where they fit (with `pin`: the pinned expert's and a cycling one), else
@@ -110,6 +115,9 @@ a `TensorAccessorArgs` chain is offset-based), from index 0 of every data-moveme
   16-column units; down: the H tile columns over <= 32 cores). An intermediate size without an even split fails.
 * x read once by the 4 symmetric direct feeders (round-robin super-blocks) and injected directly into both
   snake heads, then forwarded along one unicast snake per gate/up rectangle (both rectangles full).
+* With streaming combine, Y writers take turns preparing row trailers. For each granted range a writer
+  jumps to its first owned row and advances by the writer count. Every writer still sends its data
+  slice for every row in the range.
 * Sub-blocks up to 128 rows, the arena under its L1 budget
   (`arena_bytes`, default the L1 bank) fits three down-core H buffers if possible, then two, then fewer rows.
   Half-sync row passes use at most 64 rows when streaming Y to combine or running 16 or more experts per
