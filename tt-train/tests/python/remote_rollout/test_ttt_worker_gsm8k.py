@@ -41,6 +41,7 @@ def test_16_greedy_completions_are_identical(skip_if_host_too_small):
     import ttnn
 
     from _ttt_sampler_utils import _TRACE_REGION_SIZE, build_sampler
+    from ttml.trainers.grpo_trainer.grpo_ttml_model import PINNED_REVISIONS
 
     skip_if_host_too_small(MESH_SHAPE, "the data-parallel sampler")
 
@@ -54,7 +55,7 @@ def test_16_greedy_completions_are_identical(skip_if_host_too_small):
     try:
         sampler = build_sampler(mesh_device, dummy_weights=False, max_batch_size=PER_SUBMESH_BATCH)
 
-        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID)
+        tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, revision=PINNED_REVISIONS[MODEL_ID])
         # return_dict=False keeps the transformers 5.x return type as a flat
         # list of ints (the 4.x default). The worker expects list-of-ints prompts.
         prompt_ids = tokenizer.apply_chat_template(

@@ -21,6 +21,8 @@ from models.tt_transformers.tt.model_config import (
     TensorGroup,
 )
 
+from ..grpo_ttml_model import PINNED_REVISIONS
+
 
 def bf16_attn_bfp8_mlp_optimizations(num_decoders: int, model_name: str) -> Any:
     """Single-chip preset: bf16 attention (Q/K/V/O + KV cache) at HIFI4,
@@ -59,5 +61,5 @@ def stop_and_pad(model_id: str) -> Tuple[Sequence[int], int]:
     Call with the same ``model_id`` as the ttml side so the IDs stay consistent
     with the peer tokenizer.
     """
-    tok = AutoTokenizer.from_pretrained(model_id, trust_remote_code=True)
+    tok = AutoTokenizer.from_pretrained(model_id, revision=PINNED_REVISIONS.get(model_id), trust_remote_code=True)
     return sorted(resolve_stop_token_ids(tok)), resolve_pad_token_id(tok)

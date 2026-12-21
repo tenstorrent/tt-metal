@@ -17,6 +17,7 @@ import ttml
 import ttnn
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, load_config
+from ttml.trainers.grpo_trainer.grpo_ttml_model import PINNED_REVISIONS
 from ttml.trainers.grpo_trainer.remote_rollout.ttt_presets import (
     bf16_attn_bfp8_mlp_optimizations,
     stop_and_pad,
@@ -84,7 +85,7 @@ class _TttSampler:
         tok = getattr(self._worker.model_args[0], "tokenizer", None)
         if tok is not None:
             return tok
-        return AutoTokenizer.from_pretrained(self._model_source)
+        return AutoTokenizer.from_pretrained(self._model_source, revision=PINNED_REVISIONS.get(self._model_source))
 
     def __getattr__(self, name: str) -> Any:
         # Forward unknown attrs to the worker; guard ``_worker`` against

@@ -92,6 +92,7 @@ from ttml.trainers.grpo_trainer.ttml_rollout_sampler import TTMLRolloutSampler
 from remote_rollout._loopback import LoopbackContext as _LoopbackContext
 
 HF_MODEL_ID = "unsloth/Llama-3.2-1B-Instruct"  # not gated
+HF_MODEL_REVISION = grpo_ttml_model.PINNED_REVISIONS[HF_MODEL_ID]
 
 
 # The model setup reads the architecture from the checkpoint's config.json; these only set the run.
@@ -264,7 +265,7 @@ def test_grpo_trainer_one_step_smoke(
         use_clip_grad_norm=use_clip_grad_norm,
     )
 
-    tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID)
+    tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID, revision=HF_MODEL_REVISION)
     user_prompts = ["What is 1+1?", "Name a color.", "Name a fruit.", "What is 2+2?"]
     dataset = Dataset.from_dict(
         {
@@ -517,7 +518,7 @@ def test_grpo_trainer_trains_fp32_master_weights_with_fp32_gradient_accumulation
         lr_scheduler_type="constant",
         precision=FP32_PRECISION,
     )
-    tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID)
+    tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID, revision=HF_MODEL_REVISION)
     prompts = ["What is 1+1?", "Name a color.", "Name a fruit.", "What is 2+2?"] * 2
     dataset = Dataset.from_dict(
         {
@@ -1565,17 +1566,31 @@ def test_register_hub_config_downloads_only_unregistered_names(monkeypatch, tmp_
     from ttml.trainers.grpo_trainer.remote_rollout import ttt_rollout_sampler
 
     downloads = []
-    monkeypatch.setattr(ttt_rollout_sampler.ModelArgs, "LOCAL_HF_PARAMS", {"Llama-3.2-1B-Instruct": "registered"})
+    monkeypatch.setattr(ttt_rollout_sampler.ModelArgs, "LOCAL_HF_PARAMS", {"Qwen3-0.6B": "registered"})
     monkeypatch.setattr(ttt_rollout_sampler, "snapshot_download", lambda **kw: downloads.append(kw) or str(tmp_path))
 
-    ttt_rollout_sampler._register_hub_config("unsloth/Llama-3.2-1B-Instruct")
+    ttt_rollout_sampler._register_hub_config(HF_MODEL_ID)
     ttt_rollout_sampler._register_hub_config("Qwen/Qwen3-0.6B")
 
-    assert downloads == [{"repo_id": "Qwen/Qwen3-0.6B", "allow_patterns": ["config.json"]}]
+    assert downloads == [{"repo_id": HF_MODEL_ID, "revision": HF_MODEL_REVISION, "allow_patterns": ["config.json"]}]
     assert ttt_rollout_sampler.ModelArgs.LOCAL_HF_PARAMS == {
-        "Llama-3.2-1B-Instruct": "registered",
-        "Qwen3-0.6B": str(tmp_path),
+        "Qwen3-0.6B": "registered",
+        "Llama-3.2-1B-Instruct": str(tmp_path),
     }
+
+
+@pytest.mark.parametrize("model_source", [HF_MODEL_ID, "Qwen/Qwen3-0.6B"], ids=["pinned", "unpinned"])
+def test_prepare_hf_model_loads_a_pinned_repo_from_its_snapshot(monkeypatch, tmp_path, model_source):
+    from ttml.trainers.grpo_trainer.remote_rollout import ttt_rollout_sampler
+
+    downloads = []
+    monkeypatch.setattr(ttt_rollout_sampler, "snapshot_download", lambda **kw: downloads.append(kw) or str(tmp_path))
+
+    hf_model = ttt_rollout_sampler._prepare_hf_model(model_source, dummy_weights=False)
+
+    revision = grpo_ttml_model.PINNED_REVISIONS.get(model_source)
+    assert [(d["repo_id"], d["revision"]) for d in downloads] == [(model_source, revision)]
+    assert hf_model == (str(tmp_path) if revision else model_source)
 
 
 @pytest.mark.parametrize("rollout_mesh", [[1, 1], [1, 2]])
