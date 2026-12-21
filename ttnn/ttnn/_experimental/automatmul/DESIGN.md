@@ -174,7 +174,7 @@ Each bank (= channel = one GDDR6 controller) has 3 DRAM tiles, and each tile has
     bank through its NoC1 door, the tile this die's NoC1 traffic uses; local traffic keeps `noc_index`. Rule for new
     kernels: **a fabric header's NoC addresses name FAB_NOC, never a literal**; `_guards.check_kernel_doors` enforces
     it at build time (§2.17.X7). [NOC audit; TM = tt-metal 7fe796a8fe8; X7 checked aa12bcf and 27250736]
-  - (X9, open: §4 X9-4) Since the fix a bank's NoC1-door tile takes the routers' NoC1 writes on static VC 2 / 3 next
+  - (X9; closed by HANG2 §2.108: not the cause, the stall was the response-VC lock) Since the fix a bank's NoC1-door tile takes the routers' NoC1 writes on static VC 2 / 3 next
     to the die's own NoC1 traffic on VC 1 (matmul writes; reads when a worker's reader is on NoC1): one tile per NoC
     (D1 / D2 hold) but two VC classes, which regen D31 (provisional) forbids for DRAM. Candidate mechanism of the
     row + NoC0 FusedRSD stall (1 in 3 traced processes), unconfirmed.
@@ -2664,7 +2664,7 @@ before landing. [M unless marked]
     read responses all return west along row 11 (the free row), so they leave each door more slowly and the door's
     response buffer stays fuller than with the readers spread over the free column (rows); X8 measured that
     placement's NoC1 read return the slowest (3-50 % slower calls).
-  - **Hypothesis (X9-4, reported to the coordinator, not confirmed):** a BH-76-class controller hang at a NoC1-door
+  - **Hypothesis (X9-4; REJECTED by HANG2 §2.108: the stall is the response-VC lock of these pre-KRN kernels):** a BH-76-class controller hang at a NoC1-door
     tile that takes NoC1 reads (VC 1) and the fabric router's NoC1 writes (VC 2 / 3) together, its rate rising with
     the reads' response back-pressure. If true, every placement with NoC1 readers is exposed at some rate, including
     the chosen ones (FusedRSD rows + NoC0, FusedRS1 rows + NoC0, standalone gather NoC0 senders read on NoC1): none
@@ -17251,6 +17251,115 @@ vs 18276 (core); S 1024 the same; Q K^T 32 heads S 1024 d 128 4:8:2 vs 4:8:1). T
 real (~105 cycles per block at the TT2 knee, the slope at S 4096 vs S 1024 for INPLACE: 288 / 406 cycles per block
 at ibw 2 / 4 = the priced compute 274 / 402), but where it binds the wormhole term's error dominates: PV2-1 first.
 
+### 2.108 X9-4 and PF-7 root-caused: the response-VC lock of the pre-KRN kernels; row + NoC0 re-allowed; GLX-11 covered (HANG2, 2026-12-21)
+
+Both hangs were set aside by excluding a plan, not root-caused: X9-4 (FusedRSD, free row + NoC0 senders, wo 512: 1 stall
+in 3 traced processes on QB2 p04t03, 2026-11-26; free row + NoC0 excluded from `choose_workers` since X8) and PF-7 (the 2D
+interleaved output blocks, nob / nobw: a NoC wedge of the whole grid, ~43 % of processes on QB2 p05t03; NOB_MAX = NOBW_MAX
+= 1 since exabox 237696). Both predate the response-VC lock (GLM QB2 hang, AGENT_RULES "Response-VC lock", found
+2026-12-11 / 16) and KRN's fix (§2.41: posted DRAM writes + fence; NoC1 DRAM reads <= 1 KiB under the fabric bit). Tree
+tcheda/automatmul-hang2; scripts, data and audits scratchpad/hang2/ (HANDOFF.md). [M unless marked]
+
+**Debug hooks added (default off; refused at launch unless DRAMCHK=0, reproduction under the hang rules only):**
+`2D_NOB=m[:w[:min]]` (the planner offers up to m output blocks along M, w along N), `CCL_ACKED=1` (the collectives' DRAM
+writes acked, as before KRN), `CCL_RD1=bytes` (AMM_RD1_MAX on every kernel of a collective call: 65536 = unsplit NoC1
+reads), `XRD_RDVC=v` (the decoupled RS readers' requests on static VC v), `DRAMCHK=0` (skip guard::dram in ccl_ops
+convert and native_create). Hook-off builds are identical to the head (830 + collective audits, below).
+
+- **X9-4's hypothesis (§4 X9-4, a BH-76-class hang from two request VC classes at one NoC1 door) is rejected.** [D] Static
+  audit (`krn/x94.py`; harness krn_audit_tern with `fabric=1 ops=1`): every RS path x 5 placements (pick, row / rows x NoC0
+  / NoC1, forced) x 5 topologies (QB2 ring, Galaxy ring / line of 4 / 8) x 5 shapes (wo, down, q_down, l70 ff1, rsd) x S
+  128-4096, plus the GCL all-gather cases: 10,546 collective programs. Every one has NoC1 DRAM requests of its own at the
+  banks' NoC1 doors, where the fabric routers write on static VC 2 / 3, so the mix the hypothesis blames is in 100 % of
+  collective programs, the picked placements included. Every NoC1 DRAM read is <= 1 KiB per command and no program has an
+  acked DRAM write of its own.
+- **Galaxy reproduction (exabox 299554, bh-glx-110-a09u14, 8 rings of 4 under FABRIC_1D_RING, wo 512: K 1536 per die,
+  N 5120, bf8 HiFi2; forced free row + NoC0 senders; one fresh process per run: PCC, a trace of 10 calls replayed 30 s,
+  PCC; heartbeat watchdog, kill + `tt-smi -glx_reset` on a stall, the die never read):**
+
+  | arm | kernels | processes | traced calls (x 8 groups) | stalls |
+  |---|---|---|---|---|
+  | A | current (posted + fence, NoC1 reads <= 1 KiB) | 30 | 7.06 M | 0 |
+  | C | A + `CCL_RD1=65536` (4 KiB NoC1 read replies next to the routers' acked NoC1 writes) | 12 | 2.86 M | 0 |
+  | B | C + `CCL_ACKED=1` (the collectives' writes acked: the pre-KRN state) | 2 | 0.24 M + stall | **1, in process 2** |
+
+  B's stall came inside the traced soak (no heartbeat 155 s after "trace"); kill, reset, health check OK, node fine.
+  Every PCC 0.999962. The VC mix is in A, C and B alike; only B stalls. So the stall needs this program's own acked DRAM
+  writes next to long read replies, which is the response-VC lock's condition (2) with (1). The free row concentrates the four
+  readers' NoC1 replies on the row-11 links (X9's observation), the lock's condition (3). KRN's posted writes + fence
+  remove (2) on both NoCs; the NoC1 split removes (1) next to the routers' acked writes. Which NoC locked in B is not
+  known (the die is not read, by rule); before KRN both were exposed (NoC0: 4352 B strips + 4 KiB finisher reads next to
+  acked P / output writes; NoC1: 4 KiB P / R reads next to acked writes). Rate: B 1 stall in 4.8e5 calls; A + C 9.9e6
+  calls clean, ~20 stalls expected at B's rate (Poisson P(0) ~ 2e-9). D (C with the readers on VC 2) did not run: C was
+  clean, and A already shows the mix alone does not stall.
+- **The picked placements on long traced soaks (same job): 3.65 M calls, 0 stalls**: RS priced wo 512 (decoupled), FusedRSD
+  wo 2048, FusedRS1 down 1024, the axis-0 (groups of 8) q_down 512 pick, FusedAG gdn_out 1024 on both axes (PCC 0.99988-
+  0.999965).
+- **Fix: free row + NoC0 senders allowed again** (ccl_model price_rsd, ccl_program build_fused_rsd: the `{"row", 0}`
+  exclusion and its filter removed). Offline it changes no price, no pick and no worker core (125 RS pick cases, 1600
+  xrd_rd core lines; the 365 c_int2 collective cases): it never prices below the others (measured here: 133-134 us
+  forced vs the pick's 119.9 us at wo 512), so it is a candidate again but not chosen. The X8 / X9 reason for the exclusion
+  (a stall) is gone; X9's measured 3-50 % slower stays its reason never to win.
+- **PF-7: the same lock class; the nob writers are posted now; the wedge did not reproduce on a Galaxy even with the
+  pre-KRN acked writers.** PF3's trigger (§2.4 PF3: "NoC1 output writes, every core, interleaved with the K loop, on the
+  NoC1 door tiles while the column-0 in1 senders read the weight on the same tiles"; with all writes after the K loop,
+  pf3w, 0 hangs in 30) is the lock's three conditions at once. Long strip reads (to 16 KiB) and acked output writes run on
+  one NoC at the same time only when the writes sit inside the K loop, i.e. only in nob plans. A non-nob program writes
+  after its last read, and its next launch waits for every core. The 2D writers have been posted with the fence since KRN
+  (`mm2d_in1_rw_ob.cpp` / `amm_ob_wr.h` under AMM_OUT_POSTED): the audit finds every nob program SAFE (no acked DRAM
+  write), and OUT_POSTED=0 EXPOSED on both NoCs. Example ff1_8b nob 2: NoC0 15232 B strips with the row 0 / column 0
+  writers' acked writes; NoC1 2 KiB in0 pages with the interior writers' acked writes. The transposed nob of
+  q27_gateup_p4k: NoC1 5184 B strips with acked writes.
+  - Device, one Galaxy die, alternating acked (P2: `2D_NOB`, `OUT_POSTED=0`, `DRAMCHK=0`) and posted (P1: `2D_NOB`) nob
+    plans. One process per run: PCC, a trace of 10 replayed 30-40 s, PCC. Watchdog as above.
+    - exabox 299557 (a09u08 die 10): untransposed nob 2 of ff1_8b M 4096 (2D_NOB=2:1:2), P2 10 runs / 1.87e5 calls,
+      P1 30 / 5.6e5. 0 stalls.
+    - exabox 299645 (a09u14 die 0): the transposed nob of q27_gateup_p4k prep (2D_NOB=2:3; NoC1 strips + NoC1 acked
+      writes, PF-7's form), P2 15 / 5.4e5, P1 30 / 1.1e6. 0 stalls.
+    - PCC identical across arms (0.999883 / 0.993314); P2 is 1.2 % slower (the acks).
+  - So the acked nob does not lock at a measurable rate on a 75 W Galaxy die. On QB2 p05t03 it locked within a few
+    thousand launches. A clock-ratio effect would explain the difference: the NoC runs at AICLK 0.8 GHz there, the GDDR does
+    not, so replies drain relatively faster. That is not shown. The Galaxy does lock in X9-4's B arm (fabric acked writes
+    + ours).
+  - What would confirm PF-7 on device: pf3m vs pf3w (or today's P2 vs P1) alternating on a QB2 die that hangs (p05t03 was;
+    QB2 unavailable now).
+  - The record stands on: PF3's write-placement bisection (writes inside vs after the K loop: 6 / 14 vs 0 / 30), the
+    lock's conditions present only in the hanging form, and the current writers removing condition (2) by construction
+    (launch check `guard::dram` refuses any acked-write program).
+- **nob back on (separate commit, after the device checks the coordinator asked for):** the planner offers NOB_MAX 2 /
+  NOBW_MAX 3 again (`Planner::cand_kw`; sparse keeps 1; the collectives' 2D programs already build nob 1). Hook `2D_NOB=1`
+  restores the old planner.
+  - Offline: 10 / 332 release and 15 / 498 per-die picks move, priced -2 .. -11 %.
+  - Device (299557, Galaxy die 10, ABBA new / old / tt, sustained us, new/old): q27_gateup_p4k inplace 0.944 / prep 0.895,
+    q27_down_p4k 0.992 / 0.920, l70_ff2_p4k 1.000 / 0.987, q27_qkvg_p2k 0.999 / 1.000. Every new <= old and <= tt
+    (new/tt 0.60-0.93).
+  - Race of the nob path (p_race soak = q27_gateup_p4k inplace, transposed nob): 100 k producer calls, consumers on NoC0
+    and NoC1, 0 bad words, planted check 1.
+  - The 1.65e6 posted-nob soak calls above: 0 stalls.
+  - Not measured: the QB2 moves (q27_down / gateup_p4k, qkvg_p2k inplace on QB2; the 15 per-die moves). QB2 is
+    unavailable (§4 HANG2-1).
+- **GLX-11 (one 1D hang in ~1e9 launches, 2026-11-27): covered by construction and by a soak.**
+  - The hung program (bf8 LoFi M 128 K 2560 N 4160: 1D pcn 2, K block 20, amm in0 sender, near; rebuilt offline with the
+    AMM_1D_* switches) had acked NoC1 output writes (AMM_OUT_R1) and 2 KiB NoC1 in0 reads: statically lock-exposed.
+  - But inside one launch its reads end before any write: the in0 sender's last read precedes the last multicast, and the
+    writes follow the last block. Across launches the go signal waits for every core's acks. So its own traffic cannot meet
+    the lock's conditions at once.
+  - The remaining candidate stays HNG's: an outside acked-write source or an inherited state (the previous user's RDMA
+    job; every job resets first now).
+  - Today's program writes posted with the fence. Same job 299554: the program forced on all 32 chips at once, 600 s
+    traced, 18.3 M calls per chip = 5.9e8 chip-launches, 0 stalls, PCC 0.999885 (HNG's 1.03e9 on the old writers).
+  - What would cover a recurrence: HNG's host-side stack capture (in the harness) tells host from device without reading
+    the chip.
+- **Hang classification (§4 NOC-Q3):** X9-4 and PF-7 are response-VC lock (endpoint protocol deadlock, the GLM QB2 class),
+  not BH-76. Every program automatmul builds today is lock-safe by the launch check (no acked DRAM write; NoC1 reads <=
+  1 KiB under the fabric bit).
+  - What it cannot remove: acked writes from outside the program on the same NoC with long reads. The routers' NoC1 writes
+    are covered by the fabric bit's NoC1 split. The dispatcher's CQ1 NoC0 host writes are uncovered (§2.41 "Open,
+    outside our tree").
+- Offline gates of the merge (39e56a28f2e vs head 03d256fff45): 0 / 332 and 0 / 498 picks move, determinism OK; 551
+  accuracy identical; krn audit 830 fabric off / on identical (0 exposed); the kspl, natw, ccl (off / on / vi2), f2d and
+  torus audits identical with prices masked; planning max 68 ms; LINT_RM ok; -Werror sandbox build OK, 0 warnings.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -18424,7 +18533,9 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   loops (distinct rows + NoC0 where a free column exists); on p01t01 within -1 .. +1.2 % of the old placement. Was: (free row, NoC1 senders) and so M1 (X7: gdn_out +1.4-2.2 %). `choose_workers`
   with the gather's loops would put it on distinct rows with NoC0 senders where a free column exists; X3 measured the
   one-row NoC0 swap 16 % slower, distinct rows untested for the fused gather.
-- **X8-4: FusedRSD with row + NoC0 senders stalls at wo 512 on the fixed kernels.** X9 (§2.17.X9): reproduced 1 in 3
+- **X8-4: FusedRSD with row + NoC0 senders stalls at wo 512 on the fixed kernels.** CLOSED by HANG2 (§2.108): the pre-KRN
+  response-VC lock; reproduced on a Galaxy only with acked writes (299554 arm B), 0 stalls in 7.06 M calls on today's kernels;
+  the exclusion is removed (0 pick changes). Was: X9 (§2.17.X9): reproduced 1 in 3
   trace processes, never eager (0 / 8 calls, also under the watcher); no protocol race (from the code); hypothesis and
   its confirmation plan in §4 X9-4 (hang reproductions need the coordinator's go). The exclusion stays. Forced (XRD_PLACE=row, XRD_NOC=0),
   wo 512: no completion, twice on p04t03 (x8 04, with another session's job on the node; x8 99 alone on a fresh hold:
@@ -18450,7 +18561,9 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   (x8 eager profile, rows + NoC0), dies 1 / 3 waiting 57-62 us at RS_GATE[2]. Candidate: the NoC0 senders' routes east
   along matmul rows 6 / 7 (free column x 10, rows 6-9) share the in0 multicast's links (the M1 model can take it).
   Probe: the XRS_PZ eager profiles of all dies (exist: x8/prof) priced per stream with the in0 flows added.
-- **X9-4: the row + NoC0 FusedRSD stall's mechanism (hypothesis, unconfirmed).** Reproduced 1 in 3 trace processes
+- **X9-4: the row + NoC0 FusedRSD stall's mechanism.** CLOSED by HANG2 (§2.108): not BH-76 class (the router-VC mix is in
+  every collective program and in the clean arms A / C); the response-VC lock (needs this program's acked DRAM writes next
+  to long read replies: only arm B, the pre-KRN state, stalled). Was (hypothesis, unconfirmed): Reproduced 1 in 3 trace processes
   (~1e-4 .. 1e-3 per call), never eager; a protocol race is excluded from the code (§2.17.X9). Hypothesis: a
   BH-76-class controller hang at a NoC1-door tile taking NoC1 reads (VC 1) and the router's NoC1 writes (VC 2 / 3)
   since X7, likelier under the free row's response back-pressure; the chosen placements with NoC1 readers have the
@@ -18458,6 +18571,10 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   back on the NoC0 door (completes if the hypothesis holds), or the readers' reads on VC 2 / 3. OPEN, not to be
   reproduced for now (coordinator, 2026-11-27: the stall wedged p04t03 past `tt-smi -r all` and the pool is short);
   free row + NoC0 stays excluded from the automatic choice.
+- **HANG2-1: QB2 confirmations not run (QB2 unavailable, 2026-12-21).** (a) PF-7 on a QB2 die: acked nob (`2D_NOB=2:3,
+  OUT_POSTED=0,DRAMCHK=0`) vs posted alternating, under the hang rules (a Galaxy die did not lock in 7.3e5 calls); (b) X9-4's
+  arm B vs A on a QB2 ring; (c) the nob commit's QB2 pick moves (q27_down / gateup_p4k, qkvg_p2k inplace, 15 per-die)
+  ABBA new <= old <= tt. Scripts scratchpad/hang2/scripts (hang2x_inner.sh, hang2p_inner.sh; KIND=qb2 needs the mesh (1, 4)).
 - **X7-2: aa12bcf cannot run the fused collectives** (`ttnn.get_forwarding_link_indices` / `setup_fabric_connection`
   take no mesh argument there). A shim in `_ccl.Ring` / `eth_channels` / `die_programs` would be small; the kernels'
   fabric API (scatter + fused increment headers, `send_payload_*`) exists in aa12bcf but is untested there.
@@ -18538,7 +18655,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
 | QKV-4 | K-split picks 3-6 % slower than the best measured plan on three neighbours | router M=64 L1 k5 10.93 vs k2 10.54; shared_fused M=32 L1 k4 6.19 vs k2 6.00 (M = 1 / 8 keep the 16-row view's k1, 5.97); mtp_fc M=128 L1 k5 12.16 vs 2D 11.45 (all still ahead of tt-metal) | router: the weight stream measures 6.3-6.9 us in situ vs 5.2 priced (channel rate), which only the k5 plan's end depends on; shared_fused / mtp_fc: not located **After BSM's per-call term (T_LAUNCH_CYC + T_PRE_W_CYC + launch floor):** the K-split prices are absolute (qsa_kv M=1 L1 k8 5.11 priced / 5.04 measured, k4 5.45 / 5.16, k10 5.71 / 5.37) and the sum of measured-pick over best-measured on the QKV points falls 3.85 % (pre-QKV) -> 0.64 %; one new near-tie: qsa_kv M=64 picks k10 (6.75 vs k8 6.77 priced; measured 7.36 vs 6.95 L1, 8.26 vs 7.79 DRAM), k10's 110-core box under-priced by ~0.6 us at M=64 | Price the in-situ router weight stream (zones in `fp_model/qkv/out2/prof/rt64_*`); the k10 M=64 box (profile `out1/prof/qk32_l1_P1c1k10`) [M; QKV]. BSM2 (p01t01, forced): qsa_kv M=64 DRAM k5 8.09 / k8 7.80 / k10 8.26 us, L1 k5 9.46 (swapped) / k8 6.94 / k10 7.37; M=128 L1 k8 aside 11.44 vs 2D 8.16 (priced 9.04-9.41: the M=128 K-split tail) |
 | PF-4 | Sustained prefill times quantized by the DVFS loop | qkv4k M=4096 untransposed 664.4 = 8 x 83.05 us in every window although burst 600-608; transposed 770-784 (9.3 periods) | firmware 1 ms power loop (G6); the stamp AICLK of locked runs scatters 0.89-1.04 GHz | compare locked points by burst / cycles; price the lock if it is a reproducible energy effect [M; PF] |
 | PF-6 | ab_check wrong-way pairs 43 -> 49 with IN1_R0AGG | 6 pairs priced within 0.1-1 %, measured 4-7 % apart (bf16_hifi2 M=512 read-ahead ibw 16 vs 8: 88.1 vs 82.3 us) | the issue stall is request-path back-pressure (PF2); PF3 probe: in isolation a 3x deeper read-ahead backlog costs 4 % (2 KB, 72 vs 24 requests per block: 258 vs 268 B/clk), far from the in-situ +58 % late landing | the in-situ neighbours of the ibw 16 blocks (in0 pages, multicast, writes on the same doors): the probe with an in0 page stream on the same doors [M; PF, PF2, PF3] |
-| PF-7 | nob / nobw hang: **reproduced, a NoC wedge; trigger narrowed to writes inside the K loop** | PF3 (exabox 239155): 3 hangs in 9 processes without stamps, always the nob plan in steady-state replay, never the auto (nobw) plan; after the hang no worker L1 answers a PCIe read on either NoC; unlinked data multicasts still hang (3 of 5); with all writes after the K loops (`pf3w`) 0 hangs in 30 nob runs (239216, other die) | not a kernel wait cycle; not linked runs; not the arg tables (238993) | confirm on one die (pf3m vs pf3w alternating, a die that hangs), then a nob writer that keeps the NoC1 door tiles free of writes while the weight reads run (a 2-block output CB written after the K loop where L1 allows, or writes on NoC0 from the non-sender cores) priced in `_cost2d`; then NOB_MAX 2 / NOBW_MAX 3 after many clean repeats. **Never read a hung die over PCIe** (p05t03 down 22:04 UTC, p11t03 ~20:45 UTC after such reads); nob / nobw stay off [M; PF, PF2, PF3] |
+| PF-7 | nob / nobw hang: **CLOSED by HANG2 (§2.108): the response-VC lock (acked writes inside the K loop next to long strip reads); the writers are posted + fenced since KRN; acked nob did not reproduce on a Galaxy (7.3e5 calls), posted nob 1.65e6 calls + race 100 k clean; nob back on in a separate commit. QB2 confirmation: §4 HANG2-1.** Was: reproduced, a NoC wedge; trigger narrowed to writes inside the K loop | PF3 (exabox 239155): 3 hangs in 9 processes without stamps, always the nob plan in steady-state replay, never the auto (nobw) plan; after the hang no worker L1 answers a PCIe read on either NoC; unlinked data multicasts still hang (3 of 5); with all writes after the K loops (`pf3w`) 0 hangs in 30 nob runs (239216, other die) | not a kernel wait cycle; not linked runs; not the arg tables (238993) | confirm on one die (pf3m vs pf3w alternating, a die that hangs), then a nob writer that keeps the NoC1 door tiles free of writes while the weight reads run (a 2-block output CB written after the K loop where L1 allows, or writes on NoC0 from the non-sender cores) priced in `_cost2d`; then NOB_MAX 2 / NOBW_MAX 3 after many clean repeats. **Never read a hung die over PCIe** (p05t03 down 22:04 UTC, p11t03 ~20:45 UTC after such reads); nob / nobw stay off [M; PF, PF2, PF3] |
 | PF4-1 | The read-ahead in1 sender's early issue costs at ibw 4 with wide pcn | exp1 (p04t03, same plan, AMM_2D_IN1_EARLY 1 / 0): qkv4k M=512 DRAM ibw 4 136.2 / 131.4 us (+8 % in cycles), lmh_odd M=512 177.6 / 166.2 (+11 %), at ibw 8 and on every narrower point equal (+-1-2 %); PF4's model prices early = late there (doors aggregate-bound), so qkv4k / lmh_odd / ff2_70b_tp8 M=512 still pick ibw 4 | not request HOL in N9's 1D form (`hol_waits` merge exceeds the period), not fixed by per-bank VCs (exp2 neutral) | zones of the two issue orders at qkv4k ibw 4 (bank-0 readers wait 2.4-2.6 k cycles per block at lmh_odd), then price the second block's requests, or build the early issue only where the reader's own floor binds (`rd1_own`) [M; PF4] |
 | PF4-2 | The in1 sender loop's own ~200 cycles per block (untransposed) | p04t03 zones: ~220 cycles of push / reserve / checks + ~45 semaphore + ~45 barrier per block outside issue and multicast (zone marks included) | adding C_LOOP0 to the untransposed loop with PF4's terms: 384 plans 0.0487 -> 0.0514 | what offsets it in the late-issue historical sweeps (p03t06) [M; PF2, PF4] |
 | PF4-3 | Row-0 request head-of-line blocking in the closed forms | PF4 door1 / door2 (p04t03): lone streams 46.5 B/clk; PF3's 11-reader one-bank pattern reproduced; per-bank VCs restore the blocked streams; `_noc.Sim(hol_acc)` reproduces the per-reader rates | the r0 tables (`R0_BCLK`, Sim without hol_acc) and the strip shares ignore it; on the in-situ strip pattern it does not show (exp2) | a row-0 table from `_noc.Sim(hol_acc)` by reader count and request size, gated on the 384 plans; the transposed in0 senders first (PF-1) [M; PF3, PF4] |
@@ -19463,7 +19580,9 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   measured). g_wo 768 x 5120 M=2048 DRAM 0.84 likewise. Re-measure the 2D writers' DRAM write rate (row 0 / column 0
   on NoC0, interior NoC1) and price it per writer class.
 
-- **GLX-11: one 1D hang on a Galaxy chip (2026-11-27), not reproducible (HNG, 2026-12-01).** `test_automatmul_bf8_lofi[dram-M=128-K=2560-N=4160]`
+- **GLX-11: one 1D hang on a Galaxy chip (2026-11-27), not reproducible (HNG, 2026-12-01).** HANG2 (§2.108): the old program's
+  acked NoC1 output never overlaps its reads inside a launch (not the lock from its own traffic); today's program (posted +
+  fence) ran 5.9e8 chip-launches clean on 32 chips (299554 G). Covered; a recurrence is diagnosed by HNG's host stacks. `test_automatmul_bf8_lofi[dram-M=128-K=2560-N=4160]`
   hung in its first launch on bh-glx-110-a08u14 chip 0 (C++ op, release, main 21a3626, job 240836), the 21st test of one
   pytest process (20 passed before it). Plan: 1D, n 65 (pcn 2) in a 12 x 6 box, near placement, K block 20 (4 blocks), amm in0
   sender at the NoC1 start corner, nslot0 3 / nslot1 2, sub 1 x 2, DRAM output written by the in0 kernels (AMM_OUT_R1).
@@ -19526,7 +19645,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   dimension order removes cross-axis cycles and the dateline bit (README "Virtual channels", NOC_NODE_ID bits 26 / 27)
   breaks ring cycles; flip points not documented for BH (inferred rule N10). Request / response classes keep protocol
   deadlock out of routers; BH-76 is the endpoint case. Hangs classified: K17 malformed request, BH-76 endpoint protocol
-  deadlock, X9-4 suspected BH-76 class, K2 NIU self-deadlock, K3 / K5 software-owned hold / broadcast deadlock, K6 flit
+  deadlock, X9-4 and PF-7 response-VC lock (HANG2 §2.108; was: X9-4 suspected BH-76 class), K2 NIU self-deadlock, K3 / K5 software-owned hold / broadcast deadlock, K6 flit
   loss; M1 slowdowns drain. Animated in the Atlas "Stalls and deadlock" section.
 - **GCL-1: the multicast gather is slower than store-and-forward on compute-bound shapes** (§2.23; CCL_MC=1). (GCL7,
   §2.83: on lines it is now priced and picked, 2- and 4-tile packets, natural weights; the link law measured: a link
