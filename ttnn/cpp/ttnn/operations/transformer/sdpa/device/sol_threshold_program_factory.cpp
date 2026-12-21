@@ -182,9 +182,8 @@ tt::tt_metal::ProgramDescriptor build_sol_threshold_program_descriptor(
     std::vector<uint32_t> reader_ct_args = base_ct_args;
     TensorAccessorArgs(q_bar.mesh_tensor()).append_to(reader_ct_args);
     TensorAccessorArgs(kc.mesh_tensor()).append_to(reader_ct_args);
-    if (has_logical_n_tensor) {
-        TensorAccessorArgs(tensor_args.logical_n_tensor->mesh_tensor()).append_to(reader_ct_args);
-    }
+    TensorAccessorArgs(has_logical_n_tensor ? tensor_args.logical_n_tensor->mesh_tensor() : q_bar.mesh_tensor())
+        .append_to(reader_ct_args);
 
     KernelDescriptor reader_kernel{};
     reader_kernel.kernel_source =

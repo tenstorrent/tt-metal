@@ -139,9 +139,8 @@ tt::tt_metal::ProgramDescriptor build_sol_pool_program_descriptor(
     TensorAccessorArgs(input_q.mesh_tensor()).append_to(reader_ct_args);
     TensorAccessorArgs(input_k.mesh_tensor()).append_to(reader_ct_args);
     TensorAccessorArgs(input_v.mesh_tensor()).append_to(reader_ct_args);
-    if (has_logical_n_tensor) {
-        TensorAccessorArgs(tensor_args.logical_n_tensor->mesh_tensor()).append_to(reader_ct_args);
-    }
+    TensorAccessorArgs(has_logical_n_tensor ? tensor_args.logical_n_tensor->mesh_tensor() : input_q.mesh_tensor())
+        .append_to(reader_ct_args);
 
     KernelDescriptor reader_kernel{};
     reader_kernel.kernel_source =
