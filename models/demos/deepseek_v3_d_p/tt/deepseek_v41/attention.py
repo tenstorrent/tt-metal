@@ -10,9 +10,6 @@ from .output import TtV41Output
 from .query import TtV41Query
 from .window_kv import TtV41WindowKV
 
-WINDOW = 128
-DEPTH = 5120 + WINDOW
-
 
 class Window:
     """One ring per slot per layer, with space for one pulled-back chunk.
@@ -22,12 +19,9 @@ class Window:
     Both the indices and the cache are borrowed until the next invocation.
     """
 
-    def __init__(self, mesh, slots):
-        self.slots = slots
-        self.mesh = mesh
-        self.cache = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, slots * DEPTH, 512]), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-        )
+    def __init__(self, storage, layer):
+        mesh = storage.mesh
+        self.cache = storage.ring(layer)
         self.indices = ttnn.allocate_tensor_on_device(
             ttnn.Shape([1, 1, 160, 128]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
         )
@@ -44,7 +38,7 @@ class Window:
 class FlashAttention:
     """Flash sliding and compressed attention. All 64 heads run on each chip."""
 
-    def __init__(self, mesh, checkpoint, layer, slots, *, pairs=None, owner=False):
+    def __init__(self, mesh, checkpoint, layer, storage, *, pairs=None, owner=False):
         self.pairs, self.owner = pairs, owner
         if (layer >= 2) != (pairs is not None) or (owner and pairs is None):
             raise ValueError("Subsequent Flash blocks require compressed attention")
@@ -61,7 +55,7 @@ class FlashAttention:
         self.query = TtV41Query(mesh, wq_a=a, q_norm=q_norm, wq_b=b, norm_eps=eps)
         self.kv = TtV41WindowKV(mesh, wkv=wkv, kv_norm=kv_norm, norm_eps=eps)
         self.output = TtV41Output(mesh, wo_a=wo_a, wo_b=wo_b, o_groups=8)
-        self.window = Window(mesh, slots)
+        self.window = Window(storage, layer)
         self.scale = 512**-0.5
         self.sink = ttnn.from_torch(
             sink.float().reshape(1, 1, 1, -1) / self.scale,

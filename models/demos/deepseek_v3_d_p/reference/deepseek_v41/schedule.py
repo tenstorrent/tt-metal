@@ -23,6 +23,11 @@ class SlotState:
         self.retained = [0] * slots
         self.oldest = [0] * slots
 
+    @property
+    def has_history(self):
+        # A 32-token prefix survives even before the first 64-token commit.
+        return any(self.retained) or any(self.ends)
+
     def validate(self, chunk):
         validate_chunks(
             [chunk], chunk_size=CHUNK, forward_chunks=1, num_users=len(self.ends), max_seq_len=self.max_seq_len

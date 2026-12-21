@@ -46,6 +46,8 @@ class FlashRuntime:
     def compile(self, kv_cache):
         if self.stage is not None:
             raise RuntimeError("Flash runtime already bound")
+        if kv_cache.state.has_history:
+            raise RuntimeError("Warmup requires a fresh Flash cache")
         mesh = self.mesh_device
         self.stage = FlashStage(mesh, self.checkpoint, Path(self.config.weight_cache_path), kv_cache)
         width = self.config.forward_chunks
@@ -85,7 +87,7 @@ class FlashRuntime:
 
     def capture_trace(self, kv_cache):
         self._bound(kv_cache)
-        if not self.config.use_trace or self.traces or any(kv_cache.state.ends):
+        if not self.config.use_trace or self.traces or kv_cache.state.has_history:
             raise RuntimeError("Capture once on a fresh trace-enabled stage")
         callback = self._device_ack if self.service is not None else None
         counts = range(1, self.config.forward_chunks + 1)

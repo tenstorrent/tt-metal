@@ -16,6 +16,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41.ngram import EngramHash
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, build_payload
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import DeviceTable, EngramLookup
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import SlotStorage
 
 CHUNK = 5120
 LAYERS = (1, 14)
@@ -89,7 +90,7 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
     mesh = mesh_device
     hasher = _hasher()
     tables, reference = _tables(mesh, hasher)
-    stage = FlashInput(mesh, 2, CAPACITY)
+    stage = FlashInput(SlotStorage(mesh, 2, CAPACITY))
     lookup = EngramLookup(stage, hasher, tables)
     op = ttnn.experimental.deepseek_prefill
     with expect_error(RuntimeError, "Engram upload exceeds table capacity"):
@@ -174,7 +175,7 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
     entries = mesh.num_program_cache_entries()
     tables, reference = _tables(mesh, hasher, seed=100)
     assert entries > 0 and mesh.num_program_cache_entries() == entries
-    stage = FlashInput(mesh, 2, CAPACITY)
+    stage = FlashInput(SlotStorage(mesh, 2, CAPACITY))
     lookup = EngramLookup(stage, hasher, tables)
     assert previous.tokens.buffer_address() != lookup.tokens.buffer_address()
     for layer in LAYERS:

@@ -16,6 +16,7 @@ from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CHUNK, build_payload, gather_rows, read_shards
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.front import FlashFront
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import SlotStorage
 
 
 @pytest.mark.timeout(1800)
@@ -33,7 +34,7 @@ def test_flash_front(mesh_device):
     tokens = torch.tensor(json.loads((chunk.parent / "metadata.json").read_text())["token_ids"])
     assert len(tokens) == 11 * CHUNK and chunk.name == "chunk_10"
     mesh = mesh_device
-    front = FlashFront(mesh, FlashCheckpoint(root), Path(os.environ["SC1_CACHE"]), num_users=2, max_seq_len=len(tokens))
+    front = FlashFront(mesh, FlashCheckpoint(root), Path(os.environ["SC1_CACHE"]), SlotStorage(mesh, 2, len(tokens)))
 
     def request(slot, start, end):
         return build_payload(mesh, PrefillChunk(slot, start, end), 0, prompt=tokens, capacity=len(tokens))[:2]
