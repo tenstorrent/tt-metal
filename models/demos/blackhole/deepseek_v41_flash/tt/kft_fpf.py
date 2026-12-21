@@ -76,8 +76,9 @@ def front_job(mhc, T):
     NW = 4 * plan.TPJ
     fz = mhc_pre.fzmhc_flags(plan.G, ff, mhc_pre.mhc_front_xfirst(), False, False, T)
     KS = (
-        2 if fz and fz["gs"] and plan.G >= 2 else 1
-    )  # DSV41_FZMHC gs: the twin projection cores (the next S cores) get the same blocks
+        2 if fz and fz["gs"] and plan.G >= 2 and not mhc_pre.mhc24(T) else 1
+    )  # DSV41_FZMHC gs: the twin projection cores (the next S cores) get the same blocks; DSV41_RFD_MHC24 (T > 16): the primaries only
+    # (the twins, rows 5..9 of columns >= 4, include the T=24 call_post's reducer row 7), each twin copies its primary's buffer
     bases = {c: (k % plan.S) * NW for k, c in enumerate(proj_cores(mhc.device, plan.S * KS))}
     return dict(kind="front", src=wt, page=4096, count=NW, stride=1, bases=bases, dtype=ttnn.float32)
 
