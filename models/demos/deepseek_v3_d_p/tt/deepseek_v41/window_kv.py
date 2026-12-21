@@ -6,6 +6,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
 
 
@@ -16,10 +17,8 @@ class TtV41WindowKV(LightweightModule):
         if wkv.ndim != 2 or wkv.shape[0] != 512 or not wkv.shape[1] or kv_norm.shape != (512,):
             raise ValueError("Expected window KV matrix [512, hidden] and norm vector [512]")
         self.norm = TtLocalRmsNorm(device, weight=kv_norm.bfloat16(), norm_eps=norm_eps)
-        self.wkv = ttnn.from_torch(wkv.T.contiguous(), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
-        self.compute = ttnn.types.BlackholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
-        )
+        self.wkv = upload_projection(device, wkv)
+        self.compute = projection_compute_config()
 
     def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> ttnn.Tensor:
         """Return normalized and rotated [1, 1, tokens, 512] rows before window updates."""
