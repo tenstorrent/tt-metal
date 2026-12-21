@@ -3,7 +3,6 @@
 
 import hashlib
 import os
-from dataclasses import dataclass
 
 import pytest
 import torch
@@ -45,9 +44,11 @@ from helpers.test_variant_parameters import (
     ACC_TO_DEST,
     BROADCAST_TYPE,
     DEST_SYNC,
+    IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
     MATH_OP,
+    MATH_TILE_SHAPE_COMPILE_TIME,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_FACES_C_DIM,
@@ -57,7 +58,6 @@ from helpers.test_variant_parameters import (
     REUSE_DEST_TYPE,
     TEST_FACE_DIMS,
     TILE_COUNT,
-    TemplateParameter,
     generate_input_dim,
 )
 from helpers.tile_constants import SUPPORTED_TILE_SIZES, is_mx_unsupported_tile_dims
@@ -102,27 +102,6 @@ BROADCAST_TYPES = [
     BroadcastType.Row,
     BroadcastType.Scalar,
 ]
-
-
-@dataclass
-class MATH_TILE_SHAPE(TemplateParameter):
-    """``#define MATH_TILE_SHAPE_COMPILE_TIME``: the operand tile shape as compile-time values for the math thread, as the JIT build gives it to production kernels."""
-
-    math_face_r_dim: int
-    math_face_c_dim: int
-    math_num_faces_r_dim: int
-    math_num_faces_c_dim: int
-
-    def convert_to_cpp(self) -> str:
-        return "\n".join(
-            [
-                "#define MATH_TILE_SHAPE_COMPILE_TIME",
-                f"constexpr std::uint32_t MATH_TILE_FACE_R_DIM = {self.math_face_r_dim};",
-                f"constexpr std::uint32_t MATH_TILE_FACE_C_DIM = {self.math_face_c_dim};",
-                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_R_DIM = {self.math_num_faces_r_dim};",
-                f"constexpr std::uint32_t MATH_TILE_NUM_FACES_C_DIM = {self.math_num_faces_c_dim};",
-            ]
-        )
 
 
 def binary_broadcast_tile_dimensions(formats, broadcast_type, *, is_perf=False):
@@ -290,16 +269,11 @@ def test_eltwise_binary_broadcast_quasar(
         REUSE_DEST_TYPE(EltwiseBinaryReuseDestType.NONE),
     ]
     if compile_time_math_shape:
-        templates.append(
-            compile_only(
-                MATH_TILE_SHAPE(
-                    tile_shape.face_r_dim,
-                    tile_shape.face_c_dim,
-                    tile_shape.num_faces_r_dim,
-                    tile_shape.num_faces_c_dim,
-                )
-            )
-        )
+        tile_rows, tile_cols = tile_shape.tile_dims
+        templates += [
+            compile_only(MATH_TILE_SHAPE_COMPILE_TIME()),
+            compile_only(IN_TILE_DIMS(tile_rows, tile_cols, tile_rows, tile_cols)),
+        ]
 
     test_config_kwargs = {
         "test_name": "sources/quasar/eltwise_binary_broadcast_quasar_test.cpp",
