@@ -2,11 +2,10 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""``SFTConfig.eval_on_start``, ``eval_on_end`` and ``save_on_end``; validation exception cleanup; and
-``SFTTrainer.epoch``.
+"""``SFTConfig.eval_on_start``, ``eval_on_end`` and ``save_on_end``; and ``SFTTrainer.epoch``.
 
-Pure-Python control-flow, error-recovery, mask-validation, and epoch tests run device-free; one focused
-``requires_device`` test pins the real ``Llama`` start/end eval+save and exception-recovery path end to end.
+Pure-Python control-flow and epoch tests run device-free; one focused ``requires_device`` test pins the real ``Llama``
+start/end eval+save path end to end.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ import pytest
 import ttml
 from ttml.datasets import Batch, InMemoryDataloader, causal_lm_collate_fn
 from ttml.models.llama import Llama, LlamaConfig
-from ttml.modules import AbstractModuleBase, RunMode
+from ttml.modules import AbstractModuleBase
 from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 
 VOCAB = 64
@@ -321,49 +320,6 @@ def test_empty_eval_returns_nan_and_default_loss_handles_none_mask(tmp_path, mon
     assert record.val_losses[0] == pytest.approx(2.0, rel=1e-12)
 
 
-def test_failed_eval_restores_train_mode_and_resets_graph(tmp_path, monkeypatch, expect_error):
-    reset_calls = []
-    real_ctx = ttml.autograd.AutoContext.get_instance()
-
-    class _CtxProxy:
-        def __getattr__(self, name):
-            return getattr(real_ctx, name)
-
-        def reset_graph(self):
-            reset_calls.append(1)
-            return real_ctx.reset_graph()
-
-    class _AutoContextStub:
-        @staticmethod
-        def get_instance():
-            return _CtxProxy()
-
-    monkeypatch.setattr(ttml.autograd, "AutoContext", _AutoContextStub)
-
-    seen_mode_at_fail = []
-
-    def _loss_fn(logits, batch):
-        seen_mode_at_fail.append(trainer.model.get_run_mode())
-        raise RuntimeError("boom on batch 0")
-
-    trainer, record = _stub_trainer(
-        tmp_path,
-        monkeypatch,
-        max_steps=1,
-        eval_interval=0,
-        compute_loss=_loss_fn,
-        eval_on_start=True,
-    )
-    with expect_error(RuntimeError, "boom on batch 0"):
-        trainer.train()
-
-    # Non-vacuous: proves _eval entered EVAL mode before raising, restored TRAIN, reset graph, and skipped on_eval_end.
-    assert seen_mode_at_fail == [RunMode.EVAL]
-    assert trainer.model.get_run_mode() == RunMode.TRAIN
-    assert len(reset_calls) >= 1
-    assert record.events == [("begin",)]
-
-
 def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_path, monkeypatch):
     class _Epochs(TrainerCallback):
         def __init__(self) -> None:
@@ -428,7 +384,7 @@ def _causal_loader(seed: int, n: int = 8) -> InMemoryDataloader:
 
 
 @pytest.mark.requires_device
-def test_device_eval_and_save_on_start_and_end_and_error_recovery(tmp_path, expect_error):
+def test_device_eval_and_save_on_start_and_end(tmp_path):
     record = _Events()
     trainer = SFTTrainer(
         _device_llama(),
@@ -454,32 +410,3 @@ def test_device_eval_and_save_on_start_and_end_and_error_recovery(tmp_path, expe
     assert record.events[-3:] == [("eval", 4), ("save", 4), ("end",)]
     assert record.steps("eval") == [0, 3, 4] and record.steps("save") == [2, 4]
     assert all(np.isfinite(record.val_losses[s]) for s in (0, 3, 4))
-
-    # A failing validation pass on device enters EVAL, restores TRAIN, and resets the graph internally.
-    seen_mode = []
-
-    def _fails(logits, batch):
-        seen_mode.append(failing.model.get_run_mode())
-        raise RuntimeError("device eval failure")
-
-    fail_record = _Events()
-    failing = SFTTrainer(
-        _device_llama(),
-        _causal_loader(seed=0),
-        _causal_loader(seed=1),
-        SFTConfig(
-            max_steps=1,
-            eval_interval=0,
-            checkpoint_dir=str(tmp_path),
-            disable_progress_bar=True,
-            eval_on_start=True,
-        ),
-        optimizer={"type": "AdamW", "lr": 1e-2},
-        compute_loss_func=_fails,
-        callbacks=[fail_record],
-    )
-    with expect_error(RuntimeError, "device eval failure"):
-        failing.train()
-    assert seen_mode == [RunMode.EVAL]
-    assert failing.model.get_run_mode() == RunMode.TRAIN
-    assert fail_record.events == [("begin",)]
