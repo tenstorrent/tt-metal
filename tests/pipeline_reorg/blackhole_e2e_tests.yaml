@@ -232,11 +232,9 @@
   name: Disaggregated prefill Kimi-K3 KDA perf tests (LoudBox)
   model-name: disaggregated_prefill
   cmd: |
-    exit_code=0
-    pytest models/demos/deepseek_v3_d_p/tests/kda/perf/test_layer_perf.py::test_synthetic_kimi_k3_perf -k "SP8xTP1" -vvv --tb=short || exit_code=$?
-    pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_qkv_convolution_exchange.py::test_qkv_convolution_exchange_kimi_k3_perf -k loudbox -vvv --tb=short || exit_code=$?
-    pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_relay_chunk_scan.py::test_relay_chunk_scan_kimi_k3_perf -k loudbox -vvv --tb=short || exit_code=$?
-    exit $exit_code
+    pytest models/demos/deepseek_v3_d_p/tests/kda/perf/test_layer_perf.py::test_synthetic_kimi_k3_perf -k "SP8xTP1" -vvv --tb=short || exit $?
+    pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_qkv_convolution_exchange.py::test_qkv_convolution_exchange_kimi_k3_perf -k loudbox -vvv --tb=short || exit $?
+    pytest models/demos/deepseek_v3_d_p/tests/kda/components/test_relay_chunk_scan.py::test_relay_chunk_scan_kimi_k3_perf -k loudbox -vvv --tb=short || exit $?
   skus:
     bh_loudbox:
       timeout: 35
