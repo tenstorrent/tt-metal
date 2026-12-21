@@ -18119,7 +18119,19 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     A: new p5i4 median 299.9 us (4 unlocked runs + 2 in band 3/10), tt's best 323.6 unlocked (0.926), BANDS 365.1 (0.821);
     the head's p5i2 ran locked in band 1/3 (333.6 us) in all 6 runs, so new / head shares no band (all medians 0.899).
     Cell B: new 35.26, BANDS 42.96 (0.821), the head's p5i1 44.35 (0.795); all unlocked.
-  - **Galaxy ABBA 300739 (b984041ef41, 32 moves) and the exabox fw 19.17 two-cell run 300831: pending (scratchpad/tiny18/HANDOFF.md).**
+  - **Galaxy ABBA 300739 (bh-glx-110-a07u20, tree b984041ef41; scratchpad/tiny18/x18/abg.txt): 29 cells moved on the die
+    (36 in the cover), new / old geomean 0.912, median 0.939; 0 over tt; tiny 232 / 232, 1d 82 / 82. Three cells over the
+    head in both passes:** g_t16_m192_k2048_n8192_bf16 p3i2 -> p3i8 1.045 (1.044 / 1.047), g_t16_m192_k512_n16384_bf8
+    p5i2 -> p5i4 1.005 (1.004 / 1.006), g_t16_m192_k1024_n16384_bf8 p5i2 -> p5i4 1.001 (1.000 / 1.001). The last two are
+    inside the run-to-run spread the no-move cells show on the same job (same configuration in new and old: 0.994-1.013
+    a pass). The first is the clock: a07u20 is not one of the 75 W Galaxies the Galaxy contour describes (the a09 nodes
+    have left bh_110a_sc16). Its times are ~1.5x the 75 W Galaxies' (this cell: p3i2 92.1 us here against 136.6 in TINY16's
+    298876 on a 75 W node; tt's best 121.9 against 182-186), so its clock is ~1.2 GHz where the price takes the 0.8 GHz
+    floor. At the priced clock the compute is ~1.4x too long per K block (measured slope 41.3 / 35.5 us per 1024 K for
+    p3i2 / p3i8 against 58.6 / 50.6 priced), which over-values the deeper block's lower per-block cost against its longer
+    fill and drain (fixed part measured 9.5 / 25 us). Priced with the clock pinned at 1.2 GHz the rule picks p3i4 instead.
+    On a 75 W Galaxy the same move measured 0.877 (TINY16 298876 / TINY13b: p3i8 119.8 us against p3i2 136.6). So the
+    over is the per-Galaxy TDP gap (the planner assumes 75 W on every Galaxy), not the depth rule; open as TINY18-1.
   - **Gates (head 1128c01761e vs b984041ef41; scratchpad/tiny18/gates_t18d.log, audits_t18d.log).** 332 / 498: 0 moves,
     determinism 0 / 0, planning <= 0.074 s warm / 0.0725 s cold single-thread (head 0.0708; machine load ~20), the moved
     grid cells <= 0.039 s; 551 accuracy = the head; krn 857 OK fabric off / on, 0 diff; f2d / t1d / kspl / natw clean,
@@ -18177,6 +18189,11 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
 
 
 ## 4. Open questions and known gaps
+- **TINY18-1 (2026-12-21, §2.97 TINY18): Galaxy picks are priced at the 75 W contour on every Galaxy.** bh_110a_sc16
+  now holds Galaxies above 75 W (a07u20: ~1.5x the 75 W times). There the price's clock is ~0.8 GHz against ~1.2 measured,
+  so compute-heavy differences are over-valued: g_t16_m192_k2048_n8192_bf16 PK p3i2 -> p3i8 (TINY18's depth rule) 1.045
+  of the head on a07u20, 0.877 on a 75 W node. Fix: the die's TDP limit (or a calibrated contour) per Galaxy; until then
+  Galaxy device gates should run on 75 W nodes (bh_110a_quad8 now) or pin the clock.
 - **TINY16-2 (2026-12-20, §2.97 TINY16): the 8-row th-row 1D's five overs (TINY14's class).** With PK refused by the
   call-level test, these calls fall to the 8-row tt 1D: g_t8_m64 K512-4096 N2048 p1i8 (64 cores of one column) 1.007-1.072
   of the head's BANDS, g_t8_m40_k3072_n8192 p4i6 1.043; PK at pcn 2 measured 0.85-0.95 of the head on the same cells
