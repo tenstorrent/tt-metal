@@ -18112,6 +18112,8 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     determinism 0 / 0, planning <= 0.074 s warm / 0.0725 s cold single-thread (head 0.0708; machine load ~20), the moved
     grid cells <= 0.039 s; 551 accuracy = the head; krn 857 OK fabric off / on, 0 diff; f2d / t1d / kspl / natw clean,
     ccl diffs PLANTIME lines only. Pricing only (no kernel change): no races.
+    After the merge of the head 1d72f55df49 (item 87, NOB1; merge ccf878860ad): the same 36 / 32 grid moves, PK_CALL=0
+    bit-identical to that head incl. prices, the gates and audits again clean against it, -Werror build 0 warnings.
 
 ### 2.103 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
 
