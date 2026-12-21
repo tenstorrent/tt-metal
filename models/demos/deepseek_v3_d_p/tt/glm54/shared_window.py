@@ -26,7 +26,7 @@ class WindowLayout:
     window: int = 128
 
     def __post_init__(self):
-        if self.slots < 1 or self.layers < 1 or self.chips != 32 or self.window != 128:
+        if self.slots < 1 or self.layers < 1 or self.chips not in (16, 32) or self.window != 128:
             raise ValueError(f"Unsupported history geometry {self}")
         if self.chunk % (32 * self.chips) or self.chunk < self.window * self.chips:
             raise ValueError("Expected whole 32-row stripes at least as long as the history")
@@ -93,7 +93,7 @@ class SharedWindow:
         next_layer = layer + int(mode == ttnn.experimental.WindowTransfer.SAVE_RESTORE)
         if layer < 0 or next_layer >= self.layout.layers:
             raise IndexError(next_layer)
-        ttnn.experimental.window_history_transfer(
+        ttnn.experimental.transfer_sliding_window_kv_cache(
             self.workspace,
             self.history,
             *metadata[:3],

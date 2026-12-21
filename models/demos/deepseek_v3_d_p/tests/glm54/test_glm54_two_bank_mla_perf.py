@@ -99,7 +99,7 @@ def _window_program_us(mesh_device, case: TwoBankSparseSdpaPerfCase, iters: int 
     transfers = [
         e["duration_ns"]
         for e in per_program.values()
-        if any("window_history_transfer" in s for s in e["kernel_sources"])
+        if any("transfer_sliding_window_kv_cache" in s for s in e["kernel_sources"])
     ]
     # At nonzero starts the untimed history rewind is also a padded write.
     if case.prior:

@@ -14,7 +14,8 @@ using namespace tt::tt_fabric::linear::experimental;
 using dataflow_kernel_lib::addr_to_l1_ptr;
 
 void kernel_main() {
-    constexpr uint32_t chips = 32, window = 128;
+    constexpr uint32_t chips = get_named_compile_time_arg_val("chips");
+    constexpr uint32_t window = 128;
     constexpr bool paired = get_named_compile_time_arg_val("paired");
     constexpr bool first_save = get_named_compile_time_arg_val("save");
     constexpr uint32_t stripe = get_named_compile_time_arg_val("stripe");

@@ -10,37 +10,12 @@
 
 #include "plan/sparse_kv_plan.hpp"
 #include "dispatch/sparse_kv_dispatch.hpp"
-#include "dispatch/window_history_transfer.hpp"
 #include "common/sparse_kv_dispatch_common.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
 
 namespace ttnn::operations::experimental::sparse_kv_dispatch::detail {
 
 void bind_experimental_sparse_kv_dispatch_operations(nb::module_& mod) {
-    nb::enum_<WindowTransfer>(mod, "WindowTransfer")
-        .value("RESTORE", WindowTransfer::RESTORE)
-        .value("SAVE", WindowTransfer::SAVE)
-        .value("SAVE_RESTORE", WindowTransfer::SAVE_RESTORE);
-    ttnn::bind_function<"window_history_transfer", "ttnn.experimental.">(
-        mod,
-        "Restore or save a packed 128-row pass-2 history. Collective on a 32-chip mesh. "
-        "SAVE_RESTORE saves layer and restores layer + 1. RESTORE clears the selected history at start zero. All peers "
-        "must provide identical metadata "
-        "and serialize calls using a dedicated persistent gather semaphore initialized to zero.",
-        &window_history_transfer,
-        nb::arg("workspace"),
-        nb::arg("history"),
-        nb::arg("slot"),
-        nb::arg("start"),
-        nb::arg("end"),
-        nb::kw_only(),
-        nb::arg("mode"),
-        nb::arg("layer"),
-        nb::arg("layers"),
-        nb::arg("slots"),
-        nb::arg("sp_axis"),
-        nb::arg("semaphore"));
-
     nb::enum_<SparseKvDispatchPart>(
         mod,
         "SparseKvDispatchPart",

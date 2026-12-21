@@ -98,7 +98,9 @@ def test_window_transfer_perf(mesh_device):
     ttnn.synchronize_device(mesh)
     _, programs = profile_realtime_program_merged(mesh, lambda: run(20))
     samples = [
-        p["duration_ns"] for p in programs.values() if any("window_history_transfer" in s for s in p["kernel_sources"])
+        p["duration_ns"]
+        for p in programs.values()
+        if any("transfer_sliding_window_kv_cache" in s for s in p["kernel_sources"])
     ]
     assert len(samples) == 20
     median_ns = statistics.median(samples)

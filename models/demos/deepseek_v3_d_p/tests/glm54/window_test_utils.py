@@ -17,7 +17,8 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapte
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
 
-CHUNK = 5120
+STRIPE = 160
+CHUNK = 32 * STRIPE
 LIMIT = 1064960
 MAX_POSITIONS = 3 * CHUNK
 
@@ -30,17 +31,19 @@ def window_config(window_format: str, capacity: int = MAX_POSITIONS):
     return c
 
 
-def window_mesh_params():
+def window_mesh_params(*, rows: tuple[int, ...] = (8,)) -> list:
     return [
         pytest.param(
-            (8, 4),
+            (height, 4),
             torus_xy_device_params(
                 fabric_payload_size=model_fabric_payload("glm_5_4"),
                 l1_small_size=GLM54Adapter.l1_small_size,
                 trace_region_size=64 * 1024 * 1024,
+                require_exact_physical_num_devices=True,
             ),
-            id="8x4-torus-xy",
+            id=f"{height}x4-torus-xy",
         )
+        for height in rows
     ]
 
 
@@ -63,7 +66,7 @@ def window_state(mesh, fmt="scaled_fp8", slots=33):
             config=config,
             mesh_device=mesh,
             slot_num=slots,
-            active_seq_len=CHUNK,
+            active_seq_len=STRIPE * mesh.get_num_devices(),
             sp_axis=0,
             tp_shard_kv_axis=1,
             sparse_kv_cache_format=WINDOW_FORMATS[fmt],
@@ -73,12 +76,14 @@ def window_state(mesh, fmt="scaled_fp8", slots=33):
 
 
 def cache_bytes(t, mesh):
-    return striped_cache_to_host(t, mesh, 0).contiguous().view(torch.uint8).reshape(32, t.shape[2], -1)
+    return (
+        striped_cache_to_host(t, mesh, 0).contiguous().view(torch.uint8).reshape(mesh.get_num_devices(), t.shape[2], -1)
+    )
 
 
-def workspace_rows(start, positions):
-    r = (start % CHUNK + positions - start) % (2 * CHUNK)
-    return r // 160 % 32, r // CHUNK * 160 + r % 160
+def workspace_rows(start, positions, chunk=CHUNK):
+    r = (start % chunk + positions - start) % (2 * chunk)
+    return r % chunk // STRIPE, r // chunk * STRIPE + r % STRIPE
 
 
 def seeded_rows(storage: ttnn.Tensor, seed: int) -> ttnn.Tensor:
