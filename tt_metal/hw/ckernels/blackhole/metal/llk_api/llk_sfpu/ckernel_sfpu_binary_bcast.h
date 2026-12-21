@@ -1079,6 +1079,156 @@ inline void _calculate_sfpu_prebcast_col_block_(
 }
 
 // ============================================================================
+// Pre-broadcast column normalize helpers (SFPI)
+// ============================================================================
+
+sfpi_inline void _apply_prebcast_col_normalize_tile_band_(
+    std::uint32_t data_base_vecs,
+    std::uint32_t left_vec,
+    std::uint32_t right_vec,
+    const sfpi::vFloat& neg_mean,
+    const sfpi::vFloat& inv_std) {
+    const std::uint32_t s0 = data_base_vecs + left_vec;
+    const std::uint32_t s1 = s0 + ODD_COLS_OFFSET / 2;
+    const std::uint32_t s2 = data_base_vecs + right_vec;
+    const std::uint32_t s3 = s2 + ODD_COLS_OFFSET / 2;
+
+    const sfpi::vFloat d0 = sfpi::dst_reg[s0];
+    const sfpi::vFloat d1 = sfpi::dst_reg[s1];
+    const sfpi::vFloat d2 = sfpi::dst_reg[s2];
+    const sfpi::vFloat d3 = sfpi::dst_reg[s3];
+
+    const sfpi::vFloat a0 = d0 + neg_mean;
+    const sfpi::vFloat a1 = d1 + neg_mean;
+    const sfpi::vFloat a2 = d2 + neg_mean;
+    const sfpi::vFloat a3 = d3 + neg_mean;
+
+    const sfpi::vFloat r0 = a0 * inv_std;
+    const sfpi::vFloat r1 = a1 * inv_std;
+    const sfpi::vFloat r2 = a2 * inv_std;
+    const sfpi::vFloat r3 = a3 * inv_std;
+
+    sfpi::dst_reg[s0] = r0;
+    sfpi::dst_reg[s1] = r1;
+    sfpi::dst_reg[s2] = r2;
+    sfpi::dst_reg[s3] = r3;
+}
+
+inline void _calculate_sfpu_normalize_prebcast_col_full_tile_(
+    std::uint32_t dst_index_data,
+    std::uint32_t dst_index_neg_mean,
+    std::uint32_t /*dst_index_out*/,
+    std::uint32_t dst_index_inv_std) {
+    constexpr std::uint32_t kTileVecs = DEST_TILE_SIZE_RAW / 2;
+    const std::uint32_t data_base = dst_index_data * kTileVecs;
+    const std::uint32_t neg_mean_base = dst_index_neg_mean * kTileVecs;
+    const std::uint32_t inv_std_base = dst_index_inv_std * kTileVecs;
+
+    auto run_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
+#pragma GCC unroll 4
+        for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
+            const std::uint32_t band_offset = (band * ROW_BAND_STRIDE) / 2;
+            const std::uint32_t left_vec = left_face_base / 2 + band_offset;
+            const std::uint32_t right_vec = right_face_base / 2 + band_offset;
+            const sfpi::vFloat neg_mean = sfpi::dst_reg[neg_mean_base + left_vec];
+            const sfpi::vFloat inv_std = sfpi::dst_reg[inv_std_base + left_vec];
+            _apply_prebcast_col_normalize_tile_band_(data_base, left_vec, right_vec, neg_mean, inv_std);
+        }
+    };
+    run_half(FACE0_BASE, FACE1_BASE);
+    run_half(FACE2_BASE, FACE3_BASE);
+}
+
+inline void _calculate_sfpu_normalize_prebcast_col_two_tiles_(
+    std::uint32_t dst_index_data,
+    std::uint32_t dst_index_second_data,
+    std::uint32_t /*dst_index_out*/,
+    std::uint32_t dst_index_neg_mean,
+    std::uint32_t dst_index_inv_std) {
+    constexpr std::uint32_t kTileVecs = DEST_TILE_SIZE_RAW / 2;
+    const std::uint32_t first_base = dst_index_data * kTileVecs;
+    const std::uint32_t second_base = dst_index_second_data * kTileVecs;
+    const std::uint32_t neg_mean_base = dst_index_neg_mean * kTileVecs;
+    const std::uint32_t inv_std_base = dst_index_inv_std * kTileVecs;
+
+    auto run_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
+#pragma GCC unroll 4
+        for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
+            const std::uint32_t band_offset = (band * ROW_BAND_STRIDE) / 2;
+            const std::uint32_t left_vec = left_face_base / 2 + band_offset;
+            const std::uint32_t right_vec = right_face_base / 2 + band_offset;
+            const sfpi::vFloat neg_mean = sfpi::dst_reg[neg_mean_base + left_vec];
+            const sfpi::vFloat inv_std = sfpi::dst_reg[inv_std_base + left_vec];
+            _apply_prebcast_col_normalize_tile_band_(first_base, left_vec, right_vec, neg_mean, inv_std);
+            _apply_prebcast_col_normalize_tile_band_(second_base, left_vec, right_vec, neg_mean, inv_std);
+        }
+    };
+    run_half(FACE0_BASE, FACE1_BASE);
+    run_half(FACE2_BASE, FACE3_BASE);
+}
+
+inline void _calculate_sfpu_residual_normalize_prebcast_col_full_tile_(
+    std::uint32_t dst_index_data,
+    std::uint32_t dst_index_residual,
+    std::uint32_t dst_index_out,
+    std::uint32_t dst_index_neg_mean,
+    std::uint32_t dst_index_inv_std) {
+    constexpr std::uint32_t kTileVecs = DEST_TILE_SIZE_RAW / 2;
+    const std::uint32_t data_base = dst_index_data * kTileVecs;
+    const std::uint32_t residual_base = dst_index_residual * kTileVecs;
+    const std::uint32_t out_base = dst_index_out * kTileVecs;
+    const std::uint32_t neg_mean_base = dst_index_neg_mean * kTileVecs;
+    const std::uint32_t inv_std_base = dst_index_inv_std * kTileVecs;
+
+    auto run_half = [&](std::uint32_t left_face_base, std::uint32_t right_face_base) {
+#pragma GCC unroll 4
+        for (std::uint32_t band = 0; band < NUM_ROW_BANDS_PER_FACE_HALF; ++band) {
+            const std::uint32_t band_offset = (band * ROW_BAND_STRIDE) / 2;
+            const std::uint32_t left_vec = left_face_base / 2 + band_offset;
+            const std::uint32_t right_vec = right_face_base / 2 + band_offset;
+            const std::uint32_t s0 = left_vec;
+            const std::uint32_t s1 = left_vec + ODD_COLS_OFFSET / 2;
+            const std::uint32_t s2 = right_vec;
+            const std::uint32_t s3 = right_vec + ODD_COLS_OFFSET / 2;
+
+            sfpi::vFloat d0 = sfpi::dst_reg[data_base + s0];
+            sfpi::vFloat d1 = sfpi::dst_reg[data_base + s1];
+            sfpi::vFloat d2 = sfpi::dst_reg[data_base + s2];
+            sfpi::vFloat d3 = sfpi::dst_reg[data_base + s3];
+
+            const sfpi::vFloat res0 = sfpi::dst_reg[residual_base + s0];
+            const sfpi::vFloat res1 = sfpi::dst_reg[residual_base + s1];
+            const sfpi::vFloat res2 = sfpi::dst_reg[residual_base + s2];
+            d0 = d0 + res0;
+            const sfpi::vFloat res3 = sfpi::dst_reg[residual_base + s3];
+            d1 = d1 + res1;
+            d2 = d2 + res2;
+            d3 = d3 + res3;
+
+            const sfpi::vFloat neg_mean = sfpi::dst_reg[neg_mean_base + left_vec];
+            const sfpi::vFloat inv_std = sfpi::dst_reg[inv_std_base + left_vec];
+
+            const sfpi::vFloat a0 = d0 + neg_mean;
+            const sfpi::vFloat a1 = d1 + neg_mean;
+            const sfpi::vFloat a2 = d2 + neg_mean;
+            const sfpi::vFloat a3 = d3 + neg_mean;
+
+            const sfpi::vFloat r0 = a0 * inv_std;
+            const sfpi::vFloat r1 = a1 * inv_std;
+            const sfpi::vFloat r2 = a2 * inv_std;
+            const sfpi::vFloat r3 = a3 * inv_std;
+
+            sfpi::dst_reg[out_base + s0] = r0;
+            sfpi::dst_reg[out_base + s1] = r1;
+            sfpi::dst_reg[out_base + s2] = r2;
+            sfpi::dst_reg[out_base + s3] = r3;
+        }
+    };
+    run_half(FACE0_BASE, FACE1_BASE);
+    run_half(FACE2_BASE, FACE3_BASE);
+}
+
+// ============================================================================
 // Public API
 // ============================================================================
 

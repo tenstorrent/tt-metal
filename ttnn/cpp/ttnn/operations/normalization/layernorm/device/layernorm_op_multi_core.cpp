@@ -581,6 +581,11 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
 
     const bool compact_fp32_finalizer = selected_plan.compact_fp32_finalizer;
     const bool compact_fp32_pre_add = compact_fp32_finalizer && b.has_value();
+    const bool fp32_sfpu_affine =
+        (compact_fp32_finalizer || (fp32_sfpu_finalizer && large_tensor_needed)) &&
+        (gamma.has_value() || beta.has_value()) &&
+        (!gamma.has_value() || gamma_data_format == tt::DataFormat::Float32) &&
+        (!beta.has_value() || beta_data_format == tt::DataFormat::Float32);
     // The large-tensor reader reads gamma/beta as whole tiles, so row-major gamma/beta (32-wide pages) would be
     // misread as tiles and silently give wrong results. TILE gamma/beta work with both input layouts.
     TT_FATAL(
@@ -1048,6 +1053,7 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
         compute.compile_time_args.emplace("tile_width", ttnn::types::TILE_SIZE);
         compute.compile_time_args.emplace("fuse_pre_add", static_cast<uint32_t>(fuse_pre_add));
         compute.compile_time_args.emplace("reciprocal_w", std::bit_cast<uint32_t>(1.0f / static_cast<float>(W)));
+        compute.runtime_arg_schema.runtime_arg_names.push_back("eps");
     } else {
         compute.compile_time_args.emplace("tile_width", tile_width);
         compute.compile_time_args.emplace("float32_reduction", static_cast<uint32_t>(float32_reduction));
@@ -1088,6 +1094,9 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
     }
     if (compact_fp32_pre_add) {
         compute.compiler_options.defines.emplace("COMPACT_FP32_PRE_ADD", "1");
+    }
+    if (fp32_sfpu_affine) {
+        compute.compiler_options.defines.emplace("FP32_SFPU_AFFINE", "1");
     }
     if (fused_pre_add_replay) {
         compute.compiler_options.defines.emplace("FUSED_PRE_ADD_REPLAY", "1");
@@ -1227,6 +1236,19 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
         if (compact_fp32_finalizer || (fp32_sfpu_finalizer && large_tensor_needed)) {
             unpack_to_dest.push_back(EX2PE_FP32);
         }
+        if (fp32_sfpu_affine) {
+            if (large_tensor_needed) {
+                unpack_to_dest.push_back(XMM);
+            } else {
+                unpack_to_dest.push_back(FUSION);
+            }
+            if (gamma.has_value()) {
+                unpack_to_dest.push_back(GAMMA);
+            }
+            if (beta.has_value()) {
+                unpack_to_dest.push_back(BETA);
+            }
+        }
         for (const auto& dfb : unpack_to_dest) {
             modes.emplace(dfb, UnpackMode::UnpackToDest);
         }
@@ -1325,7 +1347,14 @@ ttnn::device_operation::ProgramArtifacts LayerNormMultiCoreProgramFactory::creat
             m2::AddRuntimeArgsForNode(writer_run_args.runtime_arg_values, core, {{"H_logical", H_logical}});
         }
 
-        m2::AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", num_tile_rows_per_core}});
+        if (use_welford_and_not_rms_norm) {
+            m2::AddRuntimeArgsForNode(
+                compute_run_args.runtime_arg_values,
+                core,
+                {{"NCHt", num_tile_rows_per_core}, {"eps", std::bit_cast<uint32_t>(eps)}});
+        } else {
+            m2::AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"NCHt", num_tile_rows_per_core}});
+        }
 
         curr_row += num_tile_rows_per_core;
     }

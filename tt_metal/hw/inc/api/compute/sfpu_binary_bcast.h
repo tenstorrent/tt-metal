@@ -461,6 +461,138 @@ ALWI void sfpu_residual_normalize_bcast_col(
 
 // clang-format off
 /**
+ * Apply `(data + neg_mean) * inv_std` in place on `dst_data_idx`, where both
+ * statistics tiles have already been broadcast across all 32 columns and the
+ * mean tile is pre-negated (for example via `sfpu_bcast_col_fill<true>` for
+ * `-mean` and `sfpu_bcast_col_fill<false>` for `inv_std`):
+ *
+ *     DST[dst_data_idx][r][c] = (DST[dst_data_idx][r][c] + DST[dst_neg_mean_idx][r][c])
+ *                               * DST[dst_inv_std_idx][r][c]
+ *
+ * for r, c in [0..31].
+ *
+ * All operands and the in-place output must be FP32 (`fp32_dest_acc_en = true`),
+ * and DST must be in acquired state via *acquire_dst*. Unlike the non-prebcast
+ * siblings (`sfpu_*normalize_bcast_col*`), no prior `sfpu_bcast_col_init()` is
+ * required: this op does not rely on LREG_MASK or replay slots.
+ *
+ * Not supported on Quasar: a kernel that calls it fails to build.
+ *
+ * Return value: None
+ *
+ * | Argument         | Description                                                                   | Type     | Valid Range                                           | Required |
+ * |------------------|-------------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | dst_data_idx     | Data tile and in-place output                                                 | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_neg_mean_idx | Pre-broadcast negated mean tile (`-mean` replicated across all 32 columns)    | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_inv_std_idx  | Pre-broadcast inverse-std tile (`inv_std` replicated across all 32 columns)   | uint32_t | Must be less than the size of the DST register buffer | True     |
+ */
+// clang-format on
+ALWI void sfpu_normalize_prebcast_col(uint32_t dst_data_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
+    MATH(
+        (::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_data_idx, dst_neg_mean_idx, dst_data_idx, VectorMode::None),
+         ::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_neg_mean_idx, dst_inv_std_idx, dst_neg_mean_idx, VectorMode::None),
+         SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+             DST_SYNC_MODE,
+             DST_ACCUM_MODE,
+             _calculate_sfpu_normalize_prebcast_col_full_tile_,
+             dst_data_idx,
+             dst_neg_mean_idx,
+             dst_data_idx,
+             VectorMode::None,
+             dst_inv_std_idx)));
+}
+
+// clang-format off
+/**
+ * Apply `(data + neg_mean) * inv_std` in place on two data tiles
+ * (`dst_data_idx` and `dst_second_data_idx`) in a single SFPU pass, reusing
+ * each loaded band of the pre-broadcast statistics tiles across both outputs.
+ *
+ * Both statistics tiles must already be broadcast across all 32 columns, with
+ * `dst_neg_mean_idx` pre-negated (`sfpu_bcast_col_fill<true>`) and
+ * `dst_inv_std_idx` filled (`sfpu_bcast_col_fill<false>`). All operands and
+ * outputs must be FP32 (`fp32_dest_acc_en = true`), and DST must be acquired.
+ * Unlike the non-prebcast siblings, no prior `sfpu_bcast_col_init()` is
+ * required.
+ *
+ * Not supported on Quasar: a kernel that calls it fails to build.
+ *
+ * Return value: None
+ *
+ * | Argument            | Description                                                                   | Type     | Valid Range                                           | Required |
+ * |---------------------|-------------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | dst_data_idx        | First data tile and in-place output                                           | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_second_data_idx | Second data tile and in-place output                                          | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_neg_mean_idx    | Pre-broadcast negated mean tile (`-mean` replicated across all 32 columns)    | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_inv_std_idx     | Pre-broadcast inverse-std tile (`inv_std` replicated across all 32 columns)   | uint32_t | Must be less than the size of the DST register buffer | True     |
+ */
+// clang-format on
+ALWI void sfpu_normalize_prebcast_col_two_tiles(
+    uint32_t dst_data_idx, uint32_t dst_second_data_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
+    MATH(
+        (::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_data_idx, dst_second_data_idx, dst_data_idx, VectorMode::None),
+         ::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_neg_mean_idx, dst_inv_std_idx, dst_neg_mean_idx, VectorMode::None),
+         SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+             DST_SYNC_MODE,
+             DST_ACCUM_MODE,
+             _calculate_sfpu_normalize_prebcast_col_two_tiles_,
+             dst_data_idx,
+             dst_second_data_idx,
+             dst_data_idx,
+             VectorMode::None,
+             dst_neg_mean_idx,
+             dst_inv_std_idx)));
+}
+
+// clang-format off
+/**
+ * Apply `((data + residual) + neg_mean) * inv_std` in place on `dst_data_idx`
+ * in one SFPU pass using pre-broadcast statistics tiles.
+ *
+ * Both statistics tiles must already be broadcast across all 32 columns, with
+ * `dst_neg_mean_idx` pre-negated (`sfpu_bcast_col_fill<true>`) and
+ * `dst_inv_std_idx` filled (`sfpu_bcast_col_fill<false>`). All operands and
+ * the in-place output must be FP32 (`fp32_dest_acc_en = true`), and DST must
+ * be acquired. Unlike the non-prebcast siblings, no prior
+ * `sfpu_bcast_col_init()` is required.
+ *
+ * Not supported on Quasar: a kernel that calls it fails to build.
+ *
+ * Return value: None
+ *
+ * | Argument         | Description                                                                   | Type     | Valid Range                                           | Required |
+ * |------------------|-------------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
+ * | dst_data_idx     | Primary data tile and in-place output                                         | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_residual_idx | Residual tile added to `dst_data_idx` before centering                        | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_neg_mean_idx | Pre-broadcast negated mean tile (`-mean` replicated across all 32 columns)    | uint32_t | Must be less than the size of the DST register buffer | True     |
+ * | dst_inv_std_idx  | Pre-broadcast inverse-std tile (`inv_std` replicated across all 32 columns)   | uint32_t | Must be less than the size of the DST register buffer | True     |
+ */
+// clang-format on
+ALWI void sfpu_residual_normalize_prebcast_col(
+    uint32_t dst_data_idx, uint32_t dst_residual_idx, uint32_t dst_neg_mean_idx, uint32_t dst_inv_std_idx) {
+    MATH(
+        (::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_data_idx, dst_residual_idx, dst_data_idx, VectorMode::None),
+         ::ckernel::_sfpu_binary_check_<DST_SYNC_MODE>(
+             dst_neg_mean_idx, dst_inv_std_idx, dst_neg_mean_idx, VectorMode::None),
+         SFPU_BINARY_CALL_NO_TEMPLATE_ARGS(
+             DST_SYNC_MODE,
+             DST_ACCUM_MODE,
+             _calculate_sfpu_residual_normalize_prebcast_col_full_tile_,
+             dst_data_idx,
+             dst_residual_idx,
+             dst_data_idx,
+             VectorMode::None,
+             dst_neg_mean_idx,
+             dst_inv_std_idx)));
+}
+
+// clang-format off
+/**
  * Initialise SFPU state for scalar-broadcast normalisation. Call once before
  * `sfpu_normalize_bcast_scalar()` and again if an intervening operation changes
  * the shared SFPU configuration or zero-stride address modifier.

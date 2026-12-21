@@ -761,6 +761,9 @@ inline void _calculate_sfpu_normalize_bcast_scalar_full_tile_(
 [[gnu::error("sfpu_{add,mul}_prebcast_col_block is not supported on Quasar")]] void
 sfpu_prebcast_col_block_is_not_supported_on_quasar();
 
+[[gnu::error("sfpu_*normalize_prebcast_col* is not supported on Quasar")]] void
+sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+
 template <bool NEGATE = false>
 inline void _calculate_sfpu_bcast_col_fill_(
     [[maybe_unused]] const std::uint32_t dst_index_col,
@@ -775,6 +778,32 @@ inline void _calculate_sfpu_prebcast_col_block_(
     [[maybe_unused]] const std::uint32_t num_tiles,
     [[maybe_unused]] const std::uint32_t unused_out) {
     sfpu_prebcast_col_block_is_not_supported_on_quasar();
+}
+
+inline void _calculate_sfpu_normalize_prebcast_col_full_tile_(
+    [[maybe_unused]] const std::uint32_t dst_index_data,
+    [[maybe_unused]] const std::uint32_t dst_index_neg_mean,
+    [[maybe_unused]] const std::uint32_t dst_index_out,
+    [[maybe_unused]] const std::uint32_t dst_index_inv_std) {
+    sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+}
+
+inline void _calculate_sfpu_normalize_prebcast_col_two_tiles_(
+    [[maybe_unused]] const std::uint32_t dst_index_data,
+    [[maybe_unused]] const std::uint32_t dst_index_second_data,
+    [[maybe_unused]] const std::uint32_t dst_index_out,
+    [[maybe_unused]] const std::uint32_t dst_index_neg_mean,
+    [[maybe_unused]] const std::uint32_t dst_index_inv_std) {
+    sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
+}
+
+inline void _calculate_sfpu_residual_normalize_prebcast_col_full_tile_(
+    [[maybe_unused]] const std::uint32_t dst_index_data,
+    [[maybe_unused]] const std::uint32_t dst_index_residual,
+    [[maybe_unused]] const std::uint32_t dst_index_out,
+    [[maybe_unused]] const std::uint32_t dst_index_neg_mean,
+    [[maybe_unused]] const std::uint32_t dst_index_inv_std) {
+    sfpu_normalize_prebcast_col_is_not_supported_on_quasar();
 }
 
 }  // namespace sfpu

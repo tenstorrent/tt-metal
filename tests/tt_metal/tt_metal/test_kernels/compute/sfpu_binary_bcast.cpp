@@ -14,7 +14,9 @@
 // Compile-time parameters (set from host via defines):
 //   FORM_VAL      : 0 = the whole tile, 1 = rows 0..15 (VectorMode::R), 2 = one 4-row band (sfpu_*_bcast_col_band),
 //                   3 = the parked scalar (sfpu_bcast_scalar_load / sfpu_mul_bcast_scalar),
-//                   4 = pre-broadcast column fill + multi-tile block (sfpu_bcast_col_fill / sfpu_*_prebcast_col_block)
+//                   4 = pre-broadcast column fill + multi-tile block (sfpu_bcast_col_fill / sfpu_*_prebcast_col_block),
+//                   5 = pre-broadcast column normalize (sfpu_normalize_prebcast_col,
+//                       sfpu_normalize_prebcast_col_two_tiles, sfpu_residual_normalize_prebcast_col)
 //   BCAST_DIM_VAL : 0 = COL,  1 = ROW              -> ckernel::BroadcastType   (forms 0 and 1)
 //   BINOP_VAL     : 0 = ADD,  1 = SUB,  2 = MUL    -> ckernel::EltwiseBinaryType (forms 0..2, 4)
 //   DATA_BAND_VAL, BCAST_BAND_VAL : the bands of form 2
@@ -25,6 +27,9 @@
 //   multiply sit in two different acquire groups (the parked value must survive tile_regs_release / acquire).
 //   PREBCAST_NUM_TILES_VAL (0..3), PREBCAST_NEGATE_VAL (0 or 1) : form 4. When 0, tests sfpu_bcast_col_fill alone
 //   on DST[DST_SCALAR_VAL]; when 1..3, fills DST[N] and runs sfpu_{add,mul}_prebcast_col_block(N) on DST[0..N).
+//   NORM_VARIANT_VAL (0 = single tile, 1 = two tiles, 2 = residual + normalize), DST_DATA_VAL, DST_SECOND_VAL,
+//   DST_NEG_MEAN_VAL, DST_INV_STD_VAL : form 5. Fills mean (negated) and inv_std with sfpu_bcast_col_fill and
+//   runs the selected pre-broadcast normalize op.
 //   NUM_IN_TILES_VAL  : input tile count per CB (default 1).
 //   NUM_OUT_TILES_VAL : output tile count (default 1).
 //
@@ -77,6 +82,18 @@
 #ifndef PREBCAST_NEGATE_VAL
 #define PREBCAST_NEGATE_VAL 0
 #endif
+#ifndef NORM_VARIANT_VAL
+#define NORM_VARIANT_VAL 0
+#endif
+#ifndef DST_SECOND_VAL
+#define DST_SECOND_VAL 1
+#endif
+#ifndef DST_NEG_MEAN_VAL
+#define DST_NEG_MEAN_VAL 2
+#endif
+#ifndef DST_INV_STD_VAL
+#define DST_INV_STD_VAL 3
+#endif
 
 namespace {
 
@@ -85,6 +102,7 @@ constexpr uint32_t kNumInTiles = NUM_IN_TILES_VAL;
 constexpr uint32_t kNumOutTiles = NUM_OUT_TILES_VAL;
 constexpr uint32_t kPrebcastNumTiles = PREBCAST_NUM_TILES_VAL;
 constexpr bool kPrebcastNegate = (PREBCAST_NEGATE_VAL != 0);
+constexpr uint32_t kNormVariant = NORM_VARIANT_VAL;
 
 constexpr uint32_t kDstData = (kForm == 3) ? DST_DATA_VAL : 0;
 constexpr uint32_t kDstBcast = (kForm == 3) ? DST_SCALAR_VAL : 1;
@@ -118,9 +136,10 @@ void kernel_main() {
     copy_init(input_a_cb_id);
     if constexpr (kForm == 3) {
         sfpu_bcast_scalar_init();
-    } else if constexpr (kForm == 4) {
+    } else if constexpr (kForm == 4 || kForm == 5) {
         // sfpu_bcast_row_init() sets standard SFPU config only (no LREG_MASK / replay buffer),
-        // verifying that sfpu_bcast_col_fill and sfpu_*_prebcast_col_block do not depend on them.
+        // verifying that sfpu_bcast_col_fill, sfpu_*_prebcast_col_block, and
+        // sfpu_*normalize_prebcast_col* do not depend on them.
         sfpu_bcast_row_init();
     } else {
         sfpu_bcast_init<kBcastDim>();
@@ -129,6 +148,41 @@ void kernel_main() {
     input_a_cb.wait_front(kNumInTiles);
     input_b_cb.wait_front(kNumInTiles);
     out_cb.reserve_back(kNumOutTiles);
+
+    if constexpr (kForm == 5) {
+        constexpr uint32_t kDst0 = DST_DATA_VAL;
+        constexpr uint32_t kDst1 = DST_SECOND_VAL;
+        constexpr uint32_t kDstNegMean = DST_NEG_MEAN_VAL;
+        constexpr uint32_t kDstInvStd = DST_INV_STD_VAL;
+        tile_regs_acquire();
+        copy_init(input_a_cb_id);
+        copy_tile(input_a_cb_id, 0, kDst0);
+        if constexpr (kNormVariant == 1 || kNormVariant == 2) {
+            copy_tile(input_a_cb_id, 1, kDst1);
+        }
+        copy_tile(input_b_cb_id, 0, kDstNegMean);
+        copy_tile(input_b_cb_id, 1, kDstInvStd);
+        sfpu_bcast_col_fill<true>(kDstNegMean);
+        sfpu_bcast_col_fill<false>(kDstInvStd);
+        if constexpr (kNormVariant == 0) {
+            sfpu_normalize_prebcast_col(kDst0, kDstNegMean, kDstInvStd);
+        } else if constexpr (kNormVariant == 1) {
+            sfpu_normalize_prebcast_col_two_tiles(kDst0, kDst1, kDstNegMean, kDstInvStd);
+        } else {
+            sfpu_residual_normalize_prebcast_col(kDst0, kDst1, kDstNegMean, kDstInvStd);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile(kDst0, out_cb_id, 0);
+        if constexpr (kNormVariant == 1) {
+            pack_tile(kDst1, out_cb_id, 1);
+        }
+        tile_regs_release();
+        input_a_cb.pop_front(kNumInTiles);
+        input_b_cb.pop_front(kNumInTiles);
+        out_cb.push_back(kNumOutTiles);
+        return;
+    }
 
     if constexpr (kForm == 4) {
         tile_regs_acquire();

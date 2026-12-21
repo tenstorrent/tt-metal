@@ -751,10 +751,132 @@ std::vector<PrebcastColCase> all_prebcast_col_cases() {
     };
 }
 
+// Pre-broadcast column normalization helpers (sfpu_normalize_prebcast_col,
+// sfpu_normalize_prebcast_col_two_tiles, sfpu_residual_normalize_prebcast_col),
+// preceded by sfpu_bcast_col_fill<true> for -mean and sfpu_bcast_col_fill<false>
+// for inv_std. Discarded columns 1..31 of both statistics tiles are planted with
+// NaN / +-Inf to verify bitwise masking isolates column 0.
+enum class PrebcastNormVariant : uint8_t {
+    SINGLE_TILE = 0,
+    TWO_TILES = 1,
+    RESIDUAL = 2,
+};
+
+struct PrebcastColNormalizeCase {
+    std::string name;
+    PrebcastNormVariant variant;
+    uint32_t dst_data;
+    uint32_t dst_second;  // second data tile (TWO_TILES) or residual tile (RESIDUAL)
+    uint32_t dst_neg_mean;
+    uint32_t dst_inv_std;
+    bool full_sync;
+};
+
+bool run_sfpu_prebcast_col_normalize(
+    const std::shared_ptr<distributed::MeshDevice>& mesh_device, const PrebcastColNormalizeCase& nc) {
+    constexpr tt::DataFormat df = tt::DataFormat::Float32;
+    constexpr uint32_t num_in_tiles = 2;
+    const uint32_t num_out_tiles = (nc.variant == PrebcastNormVariant::TWO_TILES) ? 2u : 1u;
+
+    const auto a0_rm = generate_random_tile(0x2468ACE1ULL + nc.dst_data, -4.0f, 4.0f);
+    const auto a1_rm = generate_random_tile(0x13579BDFULL + nc.dst_second, -2.0f, 2.0f);
+
+    // Statistics tiles: random finite values in col 0, NaN / +-Inf planted in cols 1..31.
+    auto mean_rm = generate_random_tile(0xAA551101ULL + nc.dst_neg_mean, -1.0f, 1.0f);
+    auto inv_std_rm = generate_random_tile(0xBB662202ULL + nc.dst_inv_std, 0.25f, 2.5f);
+    const float plants[3] = {
+        std::bit_cast<float>(kQuietNaNBits),
+        std::numeric_limits<float>::infinity(),
+        -std::numeric_limits<float>::infinity()};
+    for (uint32_t r = 0; r < 32; ++r) {
+        for (uint32_t c = 1; c < 32; ++c) {
+            mean_rm[r * 32 + c] = plants[(r + c) % 3];
+            inv_std_rm[r * 32 + c] = plants[(r + c + 1) % 3];
+        }
+    }
+
+    const ::unit_tests::compute::GoldenConfig gc{.num_tiles_r_dim = 1, .num_tiles_c_dim = 1, .datum_bytes = 4};
+    auto tilize = [&](const std::vector<float>& rm) {
+        return ::unit_tests::compute::gold_standard_tilize(reinterpret_fp32_as_u32(rm), gc);
+    };
+
+    const auto a0_u32 = tilize(a0_rm);
+    const auto a1_u32 = tilize(a1_rm);
+    const auto mean_u32 = tilize(mean_rm);
+    const auto inv_std_u32 = tilize(inv_std_rm);
+
+    std::vector<uint32_t> src_a_tiled;
+    src_a_tiled.reserve(num_in_tiles * kTileHW);
+    src_a_tiled.insert(src_a_tiled.end(), a0_u32.begin(), a0_u32.end());
+    src_a_tiled.insert(src_a_tiled.end(), a1_u32.begin(), a1_u32.end());
+
+    std::vector<uint32_t> src_b_tiled;
+    src_b_tiled.reserve(num_in_tiles * kTileHW);
+    src_b_tiled.insert(src_b_tiled.end(), mean_u32.begin(), mean_u32.end());
+    src_b_tiled.insert(src_b_tiled.end(), inv_std_u32.begin(), inv_std_u32.end());
+
+    std::vector<float> g0_rm(kTileHW);
+    std::vector<float> g1_rm(kTileHW);
+    for (uint32_t r = 0; r < 32; ++r) {
+        const float neg_mean = -mean_rm[r * 32 + 0];
+        const float inv_std = inv_std_rm[r * 32 + 0];
+        for (uint32_t c = 0; c < 32; ++c) {
+            const uint32_t idx = r * 32 + c;
+            if (nc.variant == PrebcastNormVariant::SINGLE_TILE) {
+                g0_rm[idx] = (a0_rm[idx] + neg_mean) * inv_std;
+            } else if (nc.variant == PrebcastNormVariant::TWO_TILES) {
+                g0_rm[idx] = (a0_rm[idx] + neg_mean) * inv_std;
+                g1_rm[idx] = (a1_rm[idx] + neg_mean) * inv_std;
+            } else {
+                g0_rm[idx] = ((a0_rm[idx] + a1_rm[idx]) + neg_mean) * inv_std;
+            }
+        }
+    }
+
+    std::vector<float> golden_tiled_f;
+    golden_tiled_f.reserve(num_out_tiles * kTileHW);
+    const auto g0_f = widen_to_floats(tilize(g0_rm), true);
+    golden_tiled_f.insert(golden_tiled_f.end(), g0_f.begin(), g0_f.end());
+    if (nc.variant == PrebcastNormVariant::TWO_TILES) {
+        const auto g1_f = widen_to_floats(tilize(g1_rm), true);
+        golden_tiled_f.insert(golden_tiled_f.end(), g1_f.begin(), g1_f.end());
+    }
+
+    const std::map<std::string, std::string> compute_defines = {
+        {"FORM_VAL", "5"},
+        {"NORM_VARIANT_VAL", std::to_string(static_cast<uint32_t>(nc.variant))},
+        {"DST_DATA_VAL", std::to_string(nc.dst_data)},
+        {"DST_SECOND_VAL", std::to_string(nc.dst_second)},
+        {"DST_NEG_MEAN_VAL", std::to_string(nc.dst_neg_mean)},
+        {"DST_INV_STD_VAL", std::to_string(nc.dst_inv_std)},
+        {"NUM_IN_TILES_VAL", std::to_string(num_in_tiles)},
+        {"NUM_OUT_TILES_VAL", std::to_string(num_out_tiles)},
+    };
+
+    const auto device_f = run_bcast_program(
+        mesh_device, df, compute_defines, num_out_tiles, src_a_tiled, src_b_tiled, nc.full_sync, num_in_tiles);
+    return compare_tiles(golden_tiled_f, device_f, /*is_fp32=*/true, nc.name.c_str());
+}
+
+std::vector<PrebcastColNormalizeCase> all_prebcast_col_normalize_cases() {
+    return {
+        {"single_half_sync", PrebcastNormVariant::SINGLE_TILE, 0, 1, 2, 3, false},
+        {"single_nondefault_slots", PrebcastNormVariant::SINGLE_TILE, 3, 1, 0, 2, false},
+        {"single_full_sync_high_slots", PrebcastNormVariant::SINGLE_TILE, 7, 4, 5, 6, true},
+        {"two_tiles_half_sync", PrebcastNormVariant::TWO_TILES, 0, 1, 2, 3, false},
+        {"two_tiles_swapped_slots", PrebcastNormVariant::TWO_TILES, 3, 0, 1, 2, false},
+        {"two_tiles_full_sync_high_slots", PrebcastNormVariant::TWO_TILES, 4, 7, 5, 6, true},
+        {"residual_half_sync", PrebcastNormVariant::RESIDUAL, 0, 1, 2, 3, false},
+        {"residual_swapped_slots", PrebcastNormVariant::RESIDUAL, 2, 3, 0, 1, false},
+        {"residual_full_sync_high_slots", PrebcastNormVariant::RESIDUAL, 6, 4, 5, 7, true},
+    };
+}
+
 }  // namespace unit_tests::compute::sfpu_binary_bcast
 
 using unit_tests::compute::sfpu_binary_bcast::bcast_config_name;
 using unit_tests::compute::sfpu_binary_bcast::PrebcastColCase;
+using unit_tests::compute::sfpu_binary_bcast::PrebcastColNormalizeCase;
 using unit_tests::compute::sfpu_binary_bcast::ScalarCase;
 using unit_tests::compute::sfpu_binary_bcast::SfpuBcastConfig;
 
@@ -821,5 +943,27 @@ INSTANTIATE_TEST_SUITE_P(
     SfpuPrebcastColFixture,
     ::testing::ValuesIn(unit_tests::compute::sfpu_binary_bcast::all_prebcast_col_cases()),
     [](const ::testing::TestParamInfo<PrebcastColCase>& info) { return info.param.name; });
+
+class SfpuPrebcastColNormalizeFixture : public MeshDeviceFixture,
+                                        public ::testing::WithParamInterface<PrebcastColNormalizeCase> {};
+
+TEST_P(SfpuPrebcastColNormalizeFixture, TensixSfpuPrebcastColNormalize) {
+    if (this->arch_ != tt::ARCH::WORMHOLE_B0 && this->arch_ != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "SFPU pre-broadcast column normalize kernels are only supported on Wormhole B0 and Blackhole";
+    }
+
+    const PrebcastColNormalizeCase& nc = GetParam();
+    log_info(tt::LogTest, "Testing SFPU pre-broadcast col normalize: {}", nc.name);
+
+    for (auto& device : this->devices_) {
+        ASSERT_TRUE(unit_tests::compute::sfpu_binary_bcast::run_sfpu_prebcast_col_normalize(device, nc));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    SfpuPrebcastColNormalizeAllVariants,
+    SfpuPrebcastColNormalizeFixture,
+    ::testing::ValuesIn(unit_tests::compute::sfpu_binary_bcast::all_prebcast_col_normalize_cases()),
+    [](const ::testing::TestParamInfo<PrebcastColNormalizeCase>& info) { return info.param.name; });
 
 }  // namespace tt::tt_metal
