@@ -333,6 +333,11 @@ ttnn.attach_golden_function(ttnn.index_fill, golden_function=_golden_function)
 def _golden_function(batch_id, input_tensor_a, input_tensor_b, *args, dim=0, **kwargs):
     import torch
 
+    original_dtype = input_tensor_a.dtype
+    if original_dtype in (torch.uint16, torch.uint32):
+        # torch index_copy_ has no kernels for these unsigned dtypes, so copy in int64 and cast back.
+        input_tensor_a = input_tensor_a.to(torch.int64)
+        input_tensor_b = input_tensor_b.to(torch.int64)
     output_tensor = input_tensor_a.clone()
     for source_index, target_index in enumerate(batch_id.flatten().tolist()):
         if not 0 <= target_index < input_tensor_a.shape[dim]:
@@ -340,7 +345,7 @@ def _golden_function(batch_id, input_tensor_a, input_tensor_b, *args, dim=0, **k
         output_tensor.index_copy_(
             dim, torch.tensor([int(target_index)]), input_tensor_b.index_select(dim, torch.tensor([source_index]))
         )
-    return output_tensor
+    return output_tensor.to(original_dtype) if output_tensor.dtype != original_dtype else output_tensor
 
 
 ttnn.attach_golden_function(ttnn.indexed_fill, golden_function=_golden_function)
