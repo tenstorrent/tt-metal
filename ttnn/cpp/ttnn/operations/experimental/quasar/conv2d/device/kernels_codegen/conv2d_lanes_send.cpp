@@ -56,8 +56,8 @@ void kernel_main() {
     // default packet. The kernel leaves it so: the firmware writes the default back into both command buffers of a
     // hart before every launch on it (overlay_cmd_buff_restore_launch_state in dm.cc: DM0 at the top of its launch
     // loop, every other hart when it is woken for a launch), so no later kernel finds it. The runtime's own count of
-    // this hart's packets is two a slot where one is sent (ncrisc_noc_fast_write divides a write by the default
-    // packet); under the overlay's NoC API no barrier reads that count: each reads the overlay's count of what is
+    // this hart's packets is two a slot where one is sent (its write calls divide a write by the default packet);
+    // under the overlay's NoC API no barrier reads that count: each reads the overlay's count of what is
     // outstanding.
     // Runtime direct: no kernel API sets a command buffer's packet size.
     static_assert(
@@ -97,21 +97,11 @@ void kernel_main() {
     // is the low part of the address). The send holds what it needs by value: between two marks it is the hart's
     // whole round.
     const uint64_t rect_store = get_noc_multicast_addr(sx, sy, ex, ey, store, noc_index);
-    // Runtime direct: Noc::async_write_multicast takes neither a channel nor a transaction id.
+    // The multicasts carry `trid`, the id of the hart's count: the write buffer holds it from here on, and the hart
+    // issues no other write. (Not Noc::async_write_multicast: it takes neither a channel nor a transaction id.)
+    noc_async_write_set_trid(trid);
     auto send = [=](uint32_t from, uint32_t to, uint32_t bytes) __attribute__((noinline)) {
-        ncrisc_noc_fast_write<noc_mode, true>(
-            noc_index,
-            write_cmd_buf,
-            store + from,
-            rect_store + to,
-            bytes,
-            vc,
-            true,   // multicast
-            false,  // not linked
-            dests,
-            true,   // the path is reserved
-            false,  // acknowledged
-            trid);
+        noc_async_write_multicast(store + from, rect_store + to, bytes, dests, false /*not linked*/, noc_index, vc);
     };
 #endif
     const uint32_t most_unacknowledged = (window - 1) * dests;
