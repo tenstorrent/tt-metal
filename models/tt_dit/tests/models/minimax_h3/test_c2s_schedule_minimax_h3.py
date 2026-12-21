@@ -812,3 +812,103 @@ def test_command_line_json_and_options(capsys, expect_error):
     with expect_error(SystemExit, None):
         c2s.main(["--A", "1392.95", "--beta", "2.4977", "--tA", "9.9"])
     capsys.readouterr()
+
+
+# ------------------------------------------------- 7. Fixed grids of the distilled students, and plans without re-timing
+
+# H3's own fitted spatial law (notes of the C2S work on d01u14) and the clean setting's delta.
+H3_SPATIAL = PowerLaw(40.81406110037094, 1.9691963311140177)
+# The HyperFlow 8-step adapter's header grid and the FastH3 4-step ladder (raw, before the video shift of 12).
+HYPERFLOW_RAW_GRID = (1.0, 0.931506, 0.839236, 0.703462, 0.5, 0.296538, 0.160764, 0.068494, 0.0)
+FASTH3_RAW_LADDER = (0.999, 0.749, 0.5, 0.25, 0.0)
+
+
+def _shifted(raw, shift=12.0):
+    return [shift * u / (1.0 + (shift - 1.0) * u) for u in raw]
+
+
+@pytest.mark.parametrize(
+    ("name", "raw", "delta", "counts"),
+    [
+        ("hyperflow-delta0.002", HYPERFLOW_RAW_GRID, 0.002, [((12, 21), 4), ((16, 28), 1), ((24, 42), 3)]),
+        ("hyperflow-delta0.005", HYPERFLOW_RAW_GRID, 0.005, [((12, 21), 5), ((20, 35), 1), ((24, 42), 2)]),
+        ("fast-delta0.002", FASTH3_RAW_LADDER, 0.002, [((12, 21), 2), ((16, 28), 1), ((24, 42), 1)]),
+        ("fast-delta0.005", FASTH3_RAW_LADDER, 0.005, [((12, 21), 3), ((24, 42), 1)]),
+    ],
+)
+def test_student_grids_plan_short_stages(name, raw, delta, counts):
+    """A plan on a student's fixed grid: the same step count and schedule (the paper's recipe for a distilled model),
+    stages of one forward included, the last stage on the full grid."""
+    sigmas = _shifted(raw)
+    config = C2SConfig(spatial=H3_SPATIAL, delta=delta, eta=0.7, grids=H3_GRIDS, window_floor=(17, 12, 21))
+    plan = build_plan(sigmas, H3_FULL, config)
+    assert plan.sigmas == tuple(sigmas) and len(plan.forwards) == len(raw) - 1
+    assert [(stage.grid[1:], stage.count) for stage in plan.stages] == counts, name
+    assert plan.stages[-1].grid == H3_FULL and plan.stages[-1].count >= 1
+    assert sum(stage.count for stage in plan.stages) == len(raw) - 1
+    # the stage lists chain through the grid: each ends where the next one is scheduled to start
+    for a, b in zip(plan.stages, plan.stages[1:]):
+        assert a.sigmas[-1] == b.entry_sigma == sigmas[b.first]
+        assert b.sigmas[0] == b.aligned_sigma > b.entry_sigma  # re-timed by default
+    assert plan.stages[-1].sigmas[-1] == 0.0
+
+
+@pytest.mark.parametrize("source", ["h3-50", "hyperflow", "fast"])
+def test_plan_without_retime_runs_every_forward_at_its_scheduled_sigma(source):
+    sigmas = {
+        "h3-50": c2s.shifted_sigmas(50, 12.0),
+        "hyperflow": _shifted(HYPERFLOW_RAW_GRID),
+        "fast": _shifted(FASTH3_RAW_LADDER),
+    }[source]
+    settings = dict(spatial=H3_SPATIAL, delta=0.002, eta=0.7, grids=H3_GRIDS, window_floor=(17, 12, 21))
+    retimed = build_plan(sigmas, H3_FULL, C2SConfig(**settings))
+    plain = build_plan(sigmas, H3_FULL, C2SConfig(**settings, retime=False))
+    assert plain.config.retime is False and retimed.config.retime is True
+    assert len(plain.stages) == len(retimed.stages) >= 2
+    for a, b in zip(retimed.forwards, plain.forwards):
+        # same grids, growth and expansions; only the model sigma of a grown forward differs
+        assert (a.grid, a.grew, a.ratio, a.stage, a.sigma, a.cutoff) == (b.grid, b.grew, b.ratio, b.stage, b.sigma, b.cutoff)
+        assert a.aligned_sigma == b.aligned_sigma
+        assert b.model_sigma == b.sigma
+        if a.grew:
+            assert a.model_sigma == a.aligned_sigma == pytest.approx(c2s.aligned_sigma(a.sigma, a.ratio), rel=1e-15)
+            assert b.aligned_sigma > b.model_sigma
+        else:
+            assert a.model_sigma == a.sigma and a.aligned_sigma is None and b.aligned_sigma is None
+    for a, b in zip(retimed.stages, plain.stages):
+        assert (a.grid, a.first, a.count, a.entry_sigma, a.ratio, a.aligned_sigma) == (
+            b.grid, b.first, b.count, b.entry_sigma, b.ratio, b.aligned_sigma
+        )
+        # without re-timing the stage's sigma list is the schedule's own slice, boundaries included
+        assert list(b.sigmas) == sigmas[b.first : b.first + b.count + 1]
+        if b.index > 0:
+            assert b.sigmas[0] == b.entry_sigma < b.aligned_sigma == a.sigmas[0]
+        assert list(a.sigmas[1:]) == list(b.sigmas[1:])
+    # the windows follow the model sigma, so a grown forward's window may differ; the dense/sparse pattern of the
+    # last stage (no expansion inside it) is the same
+    assert [f.window for f in retimed.forwards[retimed.stages[-1].first + 1 :]] == [
+        f.window for f in plain.forwards[plain.stages[-1].first + 1 :]
+    ]
+    data = plain.to_dict()
+    assert data["config"]["retime"] is False
+    assert [s["aligned_sigma"] for s in data["stages"]][0] is None
+    assert all(s["aligned_sigma"] > s["sigmas"][0] for s in data["stages"][1:])
+
+
+def test_command_line_raw_sigmas_and_no_retime(capsys):
+    raw = ",".join(str(v) for v in HYPERFLOW_RAW_GRID)
+    args = ["--A", str(H3_SPATIAL.A), "--beta", str(H3_SPATIAL.beta), "--delta", "0.002", "--raw-sigmas", raw]
+    assert c2s.main(args) == 0
+    out = capsys.readouterr().out
+    assert "9 sigma points from the raw grid" in out and "8 forwards, 3 stage(s)" in out and "retime on" in out
+    assert "(aligned from" in out and "not re-timed" not in out
+    assert c2s.main(args + ["--no-retime"]) == 0
+    out = capsys.readouterr().out
+    assert "retime off" in out and "not re-timed" in out and "(aligned from" not in out
+    assert c2s.main(args + ["--no-retime", "--json"]) == 0
+    data = json.loads(capsys.readouterr().out)
+    plan = build_plan(
+        _shifted(HYPERFLOW_RAW_GRID), H3_FULL, C2SConfig(spatial=H3_SPATIAL, delta=0.002, grids=H3_GRIDS, retime=False)
+    )
+    assert data == json.loads(json.dumps(plan.to_dict()))
+    assert [s["count"] for s in data["stages"]] == [4, 1, 3] and data["config"]["retime"] is False

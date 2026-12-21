@@ -260,6 +260,7 @@ def split_for_catchup(
                     audio_sigmas=stage.audio_sigmas[1:].clone(),
                     regrid=catchup,
                     part="catchup",
+                    aligned_sigma=None,
                 )
             )
         else:
@@ -534,6 +535,9 @@ _REQUEST_KEYS = {
     # mode c2s: how the low band is carried over a grid change; the forwards per grid given by hand
     "handover",
     "stage_forwards",
+    # mode c2s: whether the first forward after an expansion runs at the aligned sigma (the paper) or at its
+    # scheduled one (a distilled model's own grid time)
+    "retime",
     # every mode but off: start from a given state in the middle of the schedule; keep the hand-over states
     "start",
     "dump_states",
@@ -550,6 +554,7 @@ _C2S_ONLY_KEYS = (
     "max_masks",
     "handover",
     "stage_forwards",
+    "retime",
 )
 _HANDOVER_KEYS = {
     "gain", "rho", "spectra", "catchup", "catchup_band", "channel", "mode", "top_rows", "tables", "restart_sigma", "respace",
@@ -710,6 +715,11 @@ class C2SRequest:
     `stage_forwards` = `[n1, n2, ..]` puts the plan in by hand instead of `delta`: that many forwards on each
     listed grid in order and then on the full grid (one number per listed grid plus one; 0 skips a grid). The
     expansions and the aligned sigmas are the plan's as usual.
+    `retime` (default True, the paper): the first forward after an expansion runs at the aligned sigma the
+    expansion left the latents at. False: it runs at its scheduled sigma, so a distilled model with a fixed
+    grid (HyperFlow, FastH3) is only ever asked for its own grid times; the latents are then a little noisier
+    than the model is told (the plan records both values). Goes with gain `none` or a plain gain only: no
+    `catchup`, `channel` or `restart_sigma`.
 
     Every mode but `off`: `start` (`C2SStart`: a state file and its sigma instead of the noise draw; the request
     then begins at `start.forward`) and `dump_states` (keep the latents right before and right after every
@@ -753,6 +763,7 @@ class C2SRequest:
     handover_restart_sigma: float | None = None
     handover_respace: bool = True
     stage_forwards: tuple[int, ...] | None = None
+    retime: bool = True
     start: C2SStart | None = None
     dump_states: bool = False
 
@@ -963,7 +974,20 @@ class C2SRequest:
                     handover_channel = ChannelHandoverSpec.from_any({"kind": "none"})
             elif "respace" in handover:
                 raise ValueError("handover 'respace' belongs to 'restart_sigma'")
+            retime = value.get("retime", True)
+            if retime is None:
+                retime = True
+            if not isinstance(retime, bool):
+                raise ValueError(f"'retime' must be true or false, got {retime!r}")
+            if not retime and (
+                handover_catchup > 0.0 or handover_channel is not None or handover_restart is not None
+            ):
+                raise ValueError(
+                    "'retime' false goes with the plain expansion only: no handover catchup, channel or restart_sigma "
+                    "(they put the model at the sigma the expansion leaves the latents at)"
+                )
             extra = {
+                "retime": retime,
                 "stage_forwards": stage_forwards,
                 "handover_restart_sigma": handover_restart,
                 "handover_respace": handover_respace,
@@ -1037,6 +1061,7 @@ class C2SRequest:
                 ),
             },
             "stage_forwards": None if self.stage_forwards is None else list(self.stage_forwards),
+            "retime": self.retime,
         }
 
     def start_settings(self) -> dict | None:
@@ -1111,10 +1136,19 @@ class C2SPlannedStage:
     audio_sigmas: torch.Tensor  # float32, forwards + 1: the request's audio list at the same forward indices
     regrid: str | RegridFn | None = None
     part: str = ""  # "catchup": the rest of a stage after its first forward (`split_for_catchup`)
+    # The sigma the re-grid into this stage leaves the latents at when it is not the stage's first sigma (a plan
+    # without re-timing: the model is told `video_sigmas[0]`, the scheduled value). None: the re-grid's sigma, if
+    # it returns one, must be `video_sigmas[0]`.
+    aligned_sigma: float | None = None
 
     @property
     def num_forwards(self) -> int:
         return int(self.video_sigmas.numel()) - 1
+
+    @property
+    def retimed(self) -> bool:
+        """Whether the first forward runs at the sigma the expansion left the latents at (True without one)."""
+        return self.aligned_sigma is None
 
 
 def _as_sigmas(values, what: str) -> torch.Tensor:
@@ -1236,6 +1270,7 @@ def enter_stages_at(
         video_sigmas=stage.video_sigmas[local:].clone(),
         audio_sigmas=stage.audio_sigmas[local:].clone(),
         regrid=None,
+        aligned_sigma=None,
     )
     return [cut, *stages[position + 1 :]], tuple(stage.grid), float(stage.video_sigmas[local])
 
@@ -1298,6 +1333,7 @@ def build_c2s_plan(
             restart_sigma=request.handover_restart_sigma,
             respace=request.handover_respace,
             shift=video_shift,
+            retime=request.retime,
         )
     config = C2SConfig(
         spatial=spatial,
@@ -1307,6 +1343,7 @@ def build_c2s_plan(
         grids=request.grids if request.delta is not None else None,
         window_floor=request.window_floor,
         temporal_window=request.temporal_window,
+        retime=request.retime,
     )
     return build_plan(sigmas, full_tokens, config)
 
@@ -1320,18 +1357,23 @@ def plan_from_stage_forwards(
     restart_sigma: float | None = None,
     respace: bool = True,
     shift: float | None = None,
+    retime: bool = True,
 ) -> C2SPlan:
     """A `C2SPlan` with the forwards per grid given by hand: `counts[i]` forwards on token grid `grids[i]`, the
     last count on the full grid. Everything else is what `c2s_schedule.build_plan` does for such a grid sequence:
-    a forward that starts on a larger grid runs at the aligned sigma with `r = sqrt(N_new / N_old)`, and a stage
-    is a run of forwards on one grid. A grid with count 0 is skipped. No windows (dense attention).
+    a forward that starts on a larger grid runs at the aligned sigma with `r = sqrt(N_new / N_old)` (at its
+    scheduled sigma with `retime` off), and a stage is a run of forwards on one grid. A grid with count 0 is
+    skipped. No windows (dense attention).
 
     `restart_sigma`: a stage that starts on a larger grid starts at this sigma when it is above the aligned one
     (`c2s_channel_handover.make_coupled_expand_clean(restart_sigma=)` makes that state). With `respace` the
     stage's forwards then cover the range from there to the stage's last sigma in equal steps of the unshifted
     time `t = sigma / (shift - (shift - 1) sigma)` (the base schedule is equal steps of `t`; `shift` is the
     video shift), so every forward of the stage runs at another sigma than its scheduled one; without it only
-    the first forward does and its step is the long one."""
+    the first forward does and its step is the long one. A restart re-times by definition: `retime` off is
+    refused with it."""
+    if restart_sigma is not None and not retime:
+        raise ValueError("a restart puts the first forward at restart_sigma: it cannot go with retime off")
     sig = [float(s) for s in sigmas]
     frames = int(full_tokens[0])
     full = (int(full_tokens[1]), int(full_tokens[2]))
@@ -1359,10 +1401,13 @@ def plan_from_stage_forwards(
                 stage += 1
             if grew:
                 ratio = growth_ratio(previous[0] * previous[1] * previous[2], current[0] * current[1] * current[2])
-                model_sigma = aligned_sigma(sig[index], ratio)
+                aligned = aligned_sigma(sig[index], ratio)
+                model_sigma = aligned if retime else sig[index]
             else:
-                ratio, model_sigma = 1.0, sig[index]
-            forwards.append(C2SForward(index, sig[index], current, model_sigma, grew, ratio, None, stage, None, None))
+                ratio, model_sigma, aligned = 1.0, sig[index], None
+            forwards.append(
+                C2SForward(index, sig[index], current, model_sigma, grew, ratio, None, stage, None, None, aligned)
+            )
             previous = current
     if restart_sigma is not None:
         if not 0.0 < float(restart_sigma) < 1.0:
@@ -1401,10 +1446,14 @@ def plan_from_stage_forwards(
                 windows=tuple(None for _ in range(start, end + 1)),
                 ratio=first.ratio,
                 entry_sigma=first.sigma,
+                # A restart moves the first forward to restart_sigma: that is then where the latents are too.
+                aligned_sigma=first.model_sigma if restart_sigma is not None else first.aligned_sigma,
             )
         )
         start = end + 1
-    config = C2SConfig(spatial=spatial if spatial is not None else PowerLaw(1.0, 1.0), grids=tuple(listed))
+    config = C2SConfig(
+        spatial=spatial if spatial is not None else PowerLaw(1.0, 1.0), grids=tuple(listed), retime=retime
+    )
     return C2SPlan(tuple(sig), (frames, full[0], full[1]), config, tuple(forwards), tuple(stages))
 
 
@@ -1415,8 +1464,9 @@ def plan_c2s_stages(
     patch_hw: tuple[int, int] = (2, 2),
 ) -> list["C2SPlannedStage"]:
     """The plan's stages as the pipeline runs them: latent grid, the stage's video sigma list (the aligned
-    sigma first when the stage starts with an expansion), the base audio sigmas at the same forward
-    indices, and `regrid` as the way onto every grid after the first."""
+    sigma first when the stage starts with an expansion and the plan re-times; else the scheduled sigma, with
+    the aligned one on `aligned_sigma`), the base audio sigmas at the same forward indices, and `regrid` as
+    the way onto every grid after the first."""
     base_audio = torch.as_tensor(base_audio_sigmas, dtype=torch.float32).flatten().cpu()
     total = int(base_audio.numel()) - 1
     if len(plan.forwards) != total:
@@ -1426,8 +1476,13 @@ def plan_c2s_stages(
         grid = (stage.grid[1] * patch_hw[0], stage.grid[2] * patch_hw[1])
         video = _as_sigmas(stage.sigmas, f"plan stage {stage.index}")
         audio = base_audio[stage.first : stage.first + stage.count + 1].clone()
+        aligned = None
+        if stage.index > 0 and stage.aligned_sigma is not None and stage.aligned_sigma != stage.sigmas[0]:
+            aligned = float(stage.aligned_sigma)
         planned.append(
-            C2SPlannedStage(stage.index, grid, stage.first, video, audio, regrid if stage.index > 0 else None)
+            C2SPlannedStage(
+                stage.index, grid, stage.first, video, audio, regrid if stage.index > 0 else None, aligned_sigma=aligned
+            )
         )
     return planned
 
@@ -1446,6 +1501,7 @@ def plan_table(plan: C2SPlan, patch_hw: tuple[int, int] = (2, 2)) -> list[dict]:
                 "grid": [forward.grid[1] * patch_hw[0], forward.grid[2] * patch_hw[1]],
                 "sigma": forward.sigma,
                 "model_sigma": forward.model_sigma,
+                "aligned_sigma": forward.aligned_sigma,
                 "grew": forward.grew,
                 "ratio": forward.ratio,
                 "cutoff": None if cutoff is None else (cutoff if cutoff != float("inf") else "inf"),

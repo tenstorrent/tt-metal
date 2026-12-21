@@ -198,6 +198,10 @@ class C2SConfig:
     frame_counts   optional discrete list of allowed frame counts (the full count is always allowed).
     window_floor   smallest window ``(wt, wh, ww)``, or a function of the grid returning it. ``None``: 1.
     temporal_window  ``False`` keeps the time window at all frames even when a temporal law is given.
+    retime         ``True`` (the paper, SPEED Eq. (6)): the first forward after an expansion runs at the aligned
+                   sigma ``kappa * sigma``. ``False``: it runs at its scheduled sigma, the schedule's own grid
+                   time (for a distilled model with a fixed grid); the expansion still leaves the latents at the
+                   aligned sigma, which the plan records as ``aligned_sigma``.
     """
 
     spatial: PowerLaw
@@ -211,6 +215,7 @@ class C2SConfig:
     frame_counts: Optional[Sequence[int]] = None
     window_floor: WindowFloor = None
     temporal_window: bool = True
+    retime: bool = True
 
 
 # --------------------------------------------------------------------------------------------------------- Plan objects
@@ -223,13 +228,16 @@ class C2SForward:
     index: int
     sigma: float  # scheduled sigma
     grid: Grid  # (frames, h_tok, w_tok)
-    model_sigma: float  # sigma the model is called at: the aligned sigma when the grid grew, else `sigma`
+    model_sigma: float  # sigma the model is called at: the aligned sigma when the grid grew (and `retime`), else `sigma`
     grew: bool  # the grid is larger than at the previous forward (an expansion happens before this forward)
     ratio: float  # r = sqrt(N_new / N_old); 1.0 when the grid did not grow
     window: Optional[Window]  # (wt, wh, ww) tokens, None = dense
     stage: int  # index of the stage this forward belongs to
     cutoff: Optional[float]  # w_max at the scheduled sigma (None when delta is None)
     temporal_cutoff: Optional[float]  # v_max at the scheduled sigma (None without temporal coarsening)
+    # The sigma the expansion before this forward leaves the latents at (SPEED Eq. (6)); None when the grid did not
+    # grow. Equal to `model_sigma` when the plan re-times, above it when it does not.
+    aligned_sigma: Optional[float] = None
 
     @property
     def video_tokens(self) -> int:
@@ -269,10 +277,10 @@ class C2SStage:
     """A maximal run of forwards on one grid.
 
     ``sigmas`` has ``count + 1`` values for an Euler solver: the model sigma of the first forward (the
-    aligned sigma if the stage starts with an expansion), the scheduled sigmas of the later forwards, then
-    the scheduled sigma at which the next stage starts (the last value of the input list, 0.0 for a full
-    schedule, after the last forward). Forward ``j`` of the stage runs at ``sigmas[j]`` and steps to
-    ``sigmas[j + 1]``.
+    aligned sigma if the stage starts with an expansion and the plan re-times), the scheduled sigmas of the
+    later forwards, then the scheduled sigma at which the next stage starts (the last value of the input list,
+    0.0 for a full schedule, after the last forward). Forward ``j`` of the stage runs at ``sigmas[j]`` and
+    steps to ``sigmas[j + 1]``.
     """
 
     index: int
@@ -283,6 +291,9 @@ class C2SStage:
     windows: Tuple[Optional[Window], ...]  # one per forward
     ratio: float  # r of the expansion into this stage (1.0 for the first stage)
     entry_sigma: float  # scheduled sigma of the first forward: the expansion into this stage uses this value
+    # The sigma the expansion into this stage leaves the latents at; None for the first stage. `sigmas[0]` when the
+    # plan re-times (the default); without re-timing `sigmas[0]` is `entry_sigma` and this value sits above it.
+    aligned_sigma: Optional[float] = None
 
     @property
     def last(self) -> int:
@@ -466,6 +477,7 @@ class C2SPlan:
                 "frame_counts": None if cfg.frame_counts is None else list(cfg.frame_counts),
                 "window_floor": list(cfg.window_floor) if isinstance(cfg.window_floor, (tuple, list)) else None,
                 "temporal_window": cfg.temporal_window,
+                "retime": cfg.retime,
             },
             "forwards": [
                 {
@@ -473,6 +485,7 @@ class C2SPlan:
                     "sigma": f.sigma,
                     "grid": list(f.grid),
                     "model_sigma": f.model_sigma,
+                    "aligned_sigma": f.aligned_sigma,
                     "grew": f.grew,
                     "ratio": f.ratio,
                     "window": None if f.window is None else list(f.window),
@@ -490,6 +503,7 @@ class C2SPlan:
                     "windows": [None if w is None else list(w) for w in s.windows],
                     "ratio": s.ratio,
                     "entry_sigma": s.entry_sigma,
+                    "aligned_sigma": s.aligned_sigma,
                 }
                 for s in self.stages
             ],
@@ -520,7 +534,12 @@ class C2SPlan:
         for s in self.stages:
             grid = "x".join(str(v) for v in s.grid)
             first_sigma = f"{s.sigmas[0]:.5f}"
-            if s.index > 0:
+            if s.index > 0 and s.aligned_sigma is not None and s.sigmas[0] != s.aligned_sigma:
+                first_sigma += (
+                    f" (scheduled, not re-timed; the expansion leaves the latents at {s.aligned_sigma:.5f}, "
+                    f"r {s.ratio:.4f})"
+                )
+            elif s.index > 0:
                 first_sigma += f" (aligned from {s.entry_sigma:.5f}, r {s.ratio:.4f})"
             lines.append(
                 f"  stage {s.index}: {grid:<10} forwards {s.first}-{s.last} ({s.count})  "
@@ -557,7 +576,9 @@ def build_plan(sigmas: Sequence[float], full_grid: Grid, config: C2SConfig) -> C
        nearest allowed grid when ``config.grids`` is a list; frames ``= floor(2 v_max) + 1`` the same way.
        The grid never shrinks;
     3. if the grid grew, the model runs this forward at the aligned sigma ``kappa * sigma`` with
-       ``r = sqrt(N_new / N_old)`` (SPEED Eq. (5)-(6)); the latent is expanded at the scheduled sigma;
+       ``r = sqrt(N_new / N_old)`` (SPEED Eq. (5)-(6)); the latent is expanded at the scheduled sigma.
+       With ``config.retime`` off it runs at the scheduled sigma instead (the aligned one is kept on the
+       forward and the stage as ``aligned_sigma``);
     4. the window per axis is ``round(G_axis / w_eta(model sigma))`` (paper Eq. (12)), raised to the floor,
        clipped to the grid, and dense (``None``) when every axis is full.
 
@@ -577,12 +598,13 @@ def build_plan(sigmas: Sequence[float], full_grid: Grid, config: C2SConfig) -> C
         grew = prev is not None and grid != prev
         if grew:
             ratio = growth_ratio(prev[0] * prev[1] * prev[2], grid[0] * grid[1] * grid[2])
-            model_sigma = aligned_sigma(s, ratio)
+            aligned = aligned_sigma(s, ratio)
+            model_sigma = aligned if config.retime else s
             stage += 1
         else:
-            ratio, model_sigma = 1.0, s
+            ratio, model_sigma, aligned = 1.0, s, None
         window = _window_at(model_sigma, grid, config)
-        forwards.append(C2SForward(i, s, grid, model_sigma, grew, ratio, window, stage, w_max, v_max))
+        forwards.append(C2SForward(i, s, grid, model_sigma, grew, ratio, window, stage, w_max, v_max, aligned))
         prev = grid
 
     stages: List[C2SStage] = []
@@ -603,6 +625,7 @@ def build_plan(sigmas: Sequence[float], full_grid: Grid, config: C2SConfig) -> C
                 windows=tuple(f.window for f in forwards[start : end + 1]),
                 ratio=first.ratio,
                 entry_sigma=first.sigma,
+                aligned_sigma=first.aligned_sigma,
             )
         )
         start = end + 1
@@ -819,6 +842,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     parser.add_argument("--steps", type=int, default=H3_SIGMA_POINTS, help="sigma points (forwards + 1)")
     parser.add_argument("--shift", type=float, default=H3_VIDEO_SHIFT, help="sigma shift of the schedule")
+    parser.add_argument(
+        "--raw-sigmas",
+        default=None,
+        help="a fixed grid instead of --steps: raw sigma points before the shift, comma separated and decreasing "
+        "from 1 or below to 0 (a HyperFlow header grid, the FastH3 ladder); --shift is applied to them",
+    )
+    parser.add_argument(
+        "--no-retime",
+        action="store_true",
+        help="run the first forward after an expansion at its scheduled sigma instead of the aligned one",
+    )
     parser.add_argument("--floor", default=None, help="smallest window, wt x wh x ww tokens")
     parser.add_argument("--prefix-rows", type=int, default=H3_PREFIX_ROWS, help="text + audio rows in the sequence")
     parser.add_argument("--json", action="store_true", help="print the plan as JSON instead of the table")
@@ -845,8 +879,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         min_short=args.min_short,
         min_frames=args.min_frames,
         window_floor=None if args.floor is None else _parse_dims(args.floor, 3),
+        retime=not args.no_retime,
     )
-    plan = build_plan(shifted_sigmas(args.steps, args.shift), full, config)
+    if args.raw_sigmas is not None:
+        raw = [float(v) for v in args.raw_sigmas.split(",") if v.strip()]
+        sigmas = [args.shift * u / (1.0 + (args.shift - 1.0) * u) for u in raw]
+        points_text = f"{len(sigmas)} sigma points from the raw grid {raw}"
+    else:
+        sigmas = shifted_sigmas(args.steps, args.shift)
+        points_text = f"{args.steps} sigma points"
+    plan = build_plan(sigmas, full, config)
 
     if args.json:
         print(json.dumps(plan.to_dict(), indent=1))  # noqa: T201
@@ -854,12 +896,13 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     grid_text = "range from short side %d" % args.min_short if grids is None else " ".join(f"{h}x{w}" for h, w in grids)
     temporal_text = "none" if temporal is None else f"A={temporal.A:g} beta={temporal.beta:g}"
     print(  # noqa: T201
-        f"C2S plan: full grid {'x'.join(str(v) for v in full)} tokens (frames x h x w), {args.steps} sigma points, "
+        f"C2S plan: full grid {'x'.join(str(v) for v in full)} tokens (frames x h x w), {points_text}, "
         f"shift {args.shift:g}, {len(plan.forwards)} forwards, {len(plan.stages)} stage(s)"
     )
     print(  # noqa: T201
         f"spatial A={args.A:g} beta={args.beta:g}; temporal {temporal_text}; delta={args.delta}; eta={args.eta}; "
-        f"grids {grid_text}; window floor {args.floor}; prefix rows {args.prefix_rows}"
+        f"grids {grid_text}; window floor {args.floor}; prefix rows {args.prefix_rows}; "
+        f"retime {'off' if args.no_retime else 'on'}"
     )
     print(  # noqa: T201
         "columns: sigma = scheduled, model = sigma the model runs at, r = sqrt(N_new/N_old) when the grid grew, "
