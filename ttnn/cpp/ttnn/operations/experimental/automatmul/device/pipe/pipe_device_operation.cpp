@@ -769,6 +769,216 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
     return spec;
 }
 
+// GCB11 A/B hook PIPE_TTPROG (DESIGN.md 2.95 round 6; measurement only, never picked): gather_in0 + stream_in1 (ring
+// order) built as tt-metal's own Metal 2.0 program (matmul_multicore_reuse_mcast_1d_program_factory.cpp
+// create_program_gather_in0_artifacts): its three kernels, DFBs (in0 borrowed from the activation, in2, the in1 relay,
+// out borrowed from the output, intermed0), semaphore, named args, RISC / NoC pinning, inside this op. =1: every
+// kernel tt-metal's; =in1: tt-metal's program with pipe_in1.cpp as the in1 reader (the bisection of GCB10-2).
+std::string ttprog_mode() {
+    const auto m = debug::get("PIPE_TTPROG");
+    return m.has_value() ? *m : std::string{};
+}
+
+void ttprog_check(const PipeParams& attrs) {
+    const auto& s = attrs.shape;
+    const auto m = ttprog_mode();
+    if (m != "1" && m != "in1") {
+        refuse("PIPE_TTPROG is 1 or in1");
+    }
+    if (s.form != PipeForm::Gather || !s.ring_order || !s.out_sharded || s.bias || s.untilize || s.in0_tr ||
+        attrs.plan.spill != 0 || s.R < 2) {
+        refuse("PIPE_TTPROG: gather_in0 + stream_in1 with a sharded, unspilled output only");
+    }
+}
+
+ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& output) {
+    const auto& s = attrs.shape;
+    const auto& p = attrs.plan;
+    const bool own_in1 = ttprog_mode() == "in1";
+    const CoreRangeSet wk = cores_of(attrs.workers);
+    const auto a_fmt = hw::dt_format(s.epi.idt);
+    const auto o_fmt = hw::dt_format(s.epi.odt);
+    const bool d32 = hw::dst_fp32(s.dst32, s.epi.fp32_out());
+    const uint32_t ptb = hw::part_tile_bytes(32, d32);
+    const uint32_t osh = p.sbh, osw = p.sbw;
+    ProgramSpec spec;
+    spec.name = "automatmul_pipe_ttprog";
+    Group<metal_exp::PrefetcherPipeParamName> names;
+    const uint32_t entry = s.KB * s.W * s.w_tb;
+    for (size_t q = 0; q < attrs.prefetcher_pipes.size(); ++q) {
+        const metal_exp::PrefetcherPipeParamName n{fmt::format("in1_pipe_{}", q)};
+        names.push_back(n);
+        spec.advanced_options.prefetcher_pipe_parameters.push_back(metal_exp::PrefetcherPipeParameter{
+            .unique_id = n,
+            .receivers = attrs.prefetcher_pipes[q]->receiver_cores(),
+            .ring_size = attrs.prefetcher_pipes[q]->ring_size(),
+            .entry_size = entry,
+        });
+    }
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = TensorParamName{"a"}, .spec = a.tensor_spec()});
+    spec.tensor_parameters.push_back(TensorParameter{.unique_id = TensorParamName{"output"}, .spec = output.tensor_spec()});
+    // DFBs in tt-metal's order (ids 0 in0, 1 in2, 2 in1, 3 out, 4 intermed0)
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{.unique_id = DFBSpecName{"in0"}, .entry_size = s.a_tb,
+                                                       .num_entries = s.MR * s.KB, .data_format_metadata = a_fmt,
+                                                       .tile_format_metadata = Tile({32, 32}),
+                                                       .borrowed_from = TensorParamName{"a"}});
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{.unique_id = DFBSpecName{"in2"}, .entry_size = s.a_tb,
+                                                       .num_entries = (s.R - 1) * s.MR * s.KB,
+                                                       .data_format_metadata = a_fmt,
+                                                       .tile_format_metadata = Tile({32, 32})});
+    {
+        DataflowBufferSpec d{.unique_id = DFBSpecName{"in1"}, .entry_size = s.w_tb, .num_entries = relay_tiles(attrs),
+                             .data_format_metadata = s.w_fmt, .tile_format_metadata = Tile({32, 32})};
+        d.advanced_options.prefetcher_pipe_relays = names;
+        spec.dataflow_buffers.push_back(std::move(d));
+    }
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{.unique_id = DFBSpecName{"out"}, .entry_size = s.o_tb,
+                                                       .num_entries = s.MR * s.W, .data_format_metadata = o_fmt,
+                                                       .tile_format_metadata = Tile({32, 32}),
+                                                       .borrowed_from = TensorParamName{"output"}});
+    spec.dataflow_buffers.push_back(DataflowBufferSpec{
+        .unique_id = DFBSpecName{"intermed0"}, .entry_size = ptb, .num_entries = s.MR * s.W,
+        .data_format_metadata = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+        .tile_format_metadata = Tile({32, 32})});
+    spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{"in0_ring_signal"}, .target_nodes = wk});
+    // in0 ring: RISCV_1 on NoC1 (preferred_noc_for_dram_write), as tt-metal
+    {
+        KernelSpec ks;
+        ks.unique_id = KernelSpecName{kKName[0]};
+        ks.source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+                    "reader_bmm_tile_layout_in0_ring_all_gather_metal2.cpp";
+        ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0",
+                                      .endpoint_type = DFBEndpointType::PRODUCER},
+                           DFBBinding{.dfb_spec_name = DFBSpecName{"in2"}, .accessor_name = "in2",
+                                      .endpoint_type = DFBEndpointType::PRODUCER}};
+        ks.semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in0_ring_signal"},
+                                                  .accessor_name = "in0_ring_signal"}};
+        ks.compile_time_args = {{"shard_width_in_tiles", s.KB}, {"shard_height_in_tiles", s.MR},
+                                {"ring_size", s.R}, {"k_tiles", s.KV}};
+        ks.runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx", "next_core_noc_x", "next_core_noc_y"}};
+        ks.hw_config = DataMovementHardwareConfig{.config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                                                      .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1}};
+        spec.kernels.push_back(std::move(ks));
+    }
+    // in1 reader: RISCV_0 on NoC0 (tt-metal's, or pipe_in1.cpp with PIPE_TTPROG=in1)
+    {
+        KernelSpec ks;
+        ks.unique_id = KernelSpecName{kKName[1]};
+        ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in1"}, .accessor_name = "in1",
+                                      .endpoint_type = DFBEndpointType::PRODUCER},
+                           DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out",
+                                      .endpoint_type = DFBEndpointType::CONSUMER}};
+        if (own_in1) {
+            ks.source = std::filesystem::path(attrs.kernel_dir + "/pipe_in1.cpp");
+            ks.advanced_options.compile_time_varargs = {s.NB, s.KB * s.W, p.win, s.MR * s.W, 2u, 3u, 0u, s.Nt, s.o_tb,
+                                                        s.W, 0u, 0u, s.b_tb, s.o_row_b, s.m_rows};
+            ks.advanced_options.num_runtime_varargs = 6;
+        } else {
+            ks.source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+                        "reader_bmm_tile_layout_in1_prefetcher_pipe_metal2.cpp";
+            ks.compile_time_args = {{"in1_block_num_tiles", s.KB * s.W}, {"num_blocks", s.R},
+                                    {"out_block_num_tiles", s.MR * s.W}, {"in1_in_ring_order", 1u},
+                                    {"rest_of_ring_blocks", 0u}};
+            ks.runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}};
+        }
+        ks.hw_config = DataMovementHardwareConfig{.config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
+                                                      .processor = DataMovementProcessor::RISCV_0, .noc = NOC::NOC_0}};
+        ks.advanced_options.prefetcher_pipe_bindings = {{.pipe_parameter_names = names, .accessor_name = "in1"}};
+        spec.kernels.push_back(std::move(ks));
+    }
+    // compute: tt-metal's gathered matmul (matmul_block over subblocks, O3, PACKER_L1_ACC / FP32_DEST_ACC_EN as tt-metal
+    // with the models' packer_l1_acc and a 32-bit Dst)
+    {
+        KernelSpec ks;
+        ks.unique_id = KernelSpecName{kKName[2]};
+        ks.source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/"
+                    "bmm_large_block_zm_fused_bias_activation_gathered_metal2.cpp";
+        ks.compiler_options.defines.emplace("PACKER_L1_ACC", "1");
+        if (d32) {
+            ks.compiler_options.defines.emplace("FP32_DEST_ACC_EN", "1");
+        }
+        ks.compiler_options.opt_level = KernelBuildOptLevel::O3;
+        ks.compile_time_args = {{"in0_block_w", s.KB},
+                                {"in0_num_subblocks", s.MR / osh},
+                                {"in0_block_num_tiles", s.MR * s.KB},
+                                {"in0_subblock_num_tiles", osh * s.KB},
+                                {"in1_num_subblocks", s.W / osw},
+                                {"in1_block_num_tiles", s.KB * s.W},
+                                {"in1_block_w", s.W},
+                                {"num_blocks", s.R},
+                                {"k_tiles", s.KV},
+                                {"in1_in_ring_order", 1u},
+                                {"rest_of_ring_blocks", 0u},
+                                {"out_subblock_h", osh},
+                                {"out_subblock_w", osw},
+                                {"out_subblock_num_tiles", osh * osw},
+                                {"out_block_num_tiles", s.MR * s.W},
+                                {"untilize_out", 0u}};
+        ks.runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}};
+        ComputeHardwareConfig hwc;
+        hwc.fpu_math_fidelity = fidelity(s.fid);
+        hwc.sfpu_precision_mode = Precision::Precise;
+        hwc.enable_32_bit_dest = d32;
+        hwc.double_buffer_dest = false;
+        if (d32) {
+            hwc.unpack_modes.emplace(DFBSpecName{"intermed0"}, UnpackMode::UnpackToDest);
+        }
+        ks.hw_config = hwc;
+        ks.dfb_bindings = {
+            DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER},
+            DFBBinding{.dfb_spec_name = DFBSpecName{"in2"}, .accessor_name = "in2", .endpoint_type = DFBEndpointType::CONSUMER},
+            DFBBinding{.dfb_spec_name = DFBSpecName{"in1"}, .accessor_name = "in1", .endpoint_type = DFBEndpointType::CONSUMER},
+            DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out", .endpoint_type = DFBEndpointType::PRODUCER},
+            DFBBinding{.dfb_spec_name = DFBSpecName{"intermed0"}, .accessor_name = "intermed0",
+                       .endpoint_type = DFBEndpointType::PRODUCER},
+            DFBBinding{.dfb_spec_name = DFBSpecName{"intermed0"}, .accessor_name = "intermed0",
+                       .endpoint_type = DFBEndpointType::CONSUMER}};
+        spec.kernels.push_back(std::move(ks));
+    }
+    spec.work_units.push_back(WorkUnitSpec{
+        .name = "ring",
+        .kernels = {KernelSpecName{kKName[0]}, KernelSpecName{kKName[1]}, KernelSpecName{kKName[2]}},
+        .target_nodes = wk});
+    return spec;
+}
+
+ProgramRunArgs run_args_tt(const PipeParams& attrs, ttnn::MeshDevice* dev, const Tensor& a, const Tensor& output,
+                           bool pipes) {
+    const auto& s = attrs.shape;
+    const bool own_in1 = ttprog_mode() == "in1";
+    KernelRunArgs k0{.kernel = KernelSpecName{kKName[0]}};
+    KernelRunArgs k1{.kernel = KernelSpecName{kKName[1]}};
+    KernelRunArgs kc{.kernel = KernelSpecName{kKName[2]}};
+    for (uint32_t i = 0; i < s.R; ++i) {
+        const auto& core = attrs.workers[i];
+        const auto nx = dev->worker_core_from_logical_core(attrs.workers[(i + s.R - 1) % s.R]);
+        AddRuntimeArgsForNode(k0.runtime_arg_values, core,
+                              {{"is_worker_core", 1u}, {"ring_idx", i}, {"next_core_noc_x", uint32_t(nx.x)},
+                               {"next_core_noc_y", uint32_t(nx.y)}});
+        if (own_in1) {
+            const auto v = in1_rt(attrs, i, 0u, 0u);
+            k1.advanced_options.runtime_varargs[core] = std::vector<uint32_t>(v.begin(), v.end());
+        } else {
+            AddRuntimeArgsForNode(k1.runtime_arg_values, core, {{"is_worker_core", 1u}, {"ring_idx", i}});
+        }
+        AddRuntimeArgsForNode(kc.runtime_arg_values, core, {{"is_worker_core", 1u}, {"ring_idx", i}});
+    }
+    ProgramRunArgs ra;
+    ra.kernel_run_args.push_back(std::move(k0));
+    ra.kernel_run_args.push_back(std::move(k1));
+    ra.kernel_run_args.push_back(std::move(kc));
+    ra.tensor_args.emplace(TensorParamName{"a"}, std::cref(a.mesh_tensor()));
+    ra.tensor_args.emplace(TensorParamName{"output"}, std::cref(output.mesh_tensor()));
+    if (pipes) {
+        for (size_t q = 0; q < attrs.prefetcher_pipes.size(); ++q) {
+            ra.advanced_options.prefetcher_pipe_args.emplace(
+                metal_exp::PrefetcherPipeParamName{fmt::format("in1_pipe_{}", q)},
+                metal_exp::PrefetcherPipeArgument{*attrs.prefetcher_pipes[q]});
+        }
+    }
+    return ra;
+}
+
 uint32_t a_address(const Tensor& a) { return static_cast<uint32_t>(a.mesh_buffer().address()); }
 uint32_t o_address(const Tensor& o) { return static_cast<uint32_t>(o.mesh_buffer().address()); }
 uint32_t b_address(const std::optional<Tensor>& b) {
@@ -827,6 +1037,12 @@ ttnn::device_operation::ProgramArtifacts PipeProgramFactory::create_program_arti
     // reads on NoC1, AMM_RD1-split under the fabric bit; the interleaved output's posted + fenced writes on NoC0)
     guard::dram::check_program_all_tables(pd, "prefetcher_pipes program", attrs.fabric);
     ttnn::device_operation::ProgramArtifacts art;
+    if (!ttprog_mode().empty()) {  // GCB11 A/B hook PIPE_TTPROG: tt-metal's program in this op
+        ttprog_check(attrs);
+        art.spec = lower_tt(attrs, t.a, output);
+        art.run_params = run_args_tt(attrs, t.a.device(), t.a, output, true);
+        return art;
+    }
     art.spec = lower(attrs, pd, t.a, output);
     art.run_params = run_args_of(attrs, pd, t.a, output, true);
     return art;
@@ -835,6 +1051,9 @@ ttnn::device_operation::ProgramArtifacts PipeProgramFactory::create_program_arti
 ProgramRunArgs PipeProgramFactory::override_runtime_arguments(
     const PipeParams& attrs, const PipeInputs& t, Tensor& output, const std::optional<ttnn::MeshCoordinate>&) {
     // only the activation's and the output's addresses and the output binding move (the rest is in the key)
+    if (!ttprog_mode().empty()) {  // GCB11 PIPE_TTPROG
+        return run_args_tt(attrs, t.a.device(), t.a, output, false);
+    }
     const auto pd = build_descriptor(attrs, t.a.device(), a_address(t.a), o_address(output), b_address(t.bias));
     return run_args_of(attrs, pd, t.a, output, false);
 }

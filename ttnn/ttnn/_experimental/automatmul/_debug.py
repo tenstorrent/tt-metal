@@ -278,6 +278,9 @@ ones this package applies (the ops' arguments):
   PIPE_AVOPLANT=w|a   C++ (GCB10): availability order's planted races (the race test must fail with them; never for use):
                       w (with PIPE_AVO=ring) each weight block published before it lands; a compute waits for the
                       first activation shard only
+  PIPE_TTPROG=1|in1   C++ (GCB11, DESIGN.md 2.95 round 6): measurement only: gather_in0 + stream_in1 built as tt-metal's
+                      own program (its kernels, buffers and args) inside automatmul; in1 = with pipe_in1.cpp as its in1
+                      reader
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
@@ -300,7 +303,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "1D_ILLATE", "OUT_POSTED", "RD1_SPLIT", "RD1_WS", "RD1_IL", "RD1_ILX", "RD1_IN0N0", "RD1_ILH",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
-                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "PIPE_HOLD", "PIPE_HOLDR", "PIPE_OWN", "PIPE_AVO", "PIPE_AVOG", "PIPE_AVOPLANT", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
+                   "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "PIPE_HOLD", "PIPE_HOLDR", "PIPE_OWN", "PIPE_AVO", "PIPE_AVOG", "PIPE_AVOPLANT", "PIPE_TTPROG", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
                    "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
                    "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "PK_DOOR", "PK_D8", "PK_NBMIN", "PK_CB", "PK_REP", "TH_P1", "BANDS_PO", "XP_KEEP", "1D_I0ISS",
                    "1D_I0BLK", "1D_I0DOOR"})
