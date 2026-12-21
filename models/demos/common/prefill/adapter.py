@@ -168,6 +168,9 @@ class PrefillModelAdapter(ABC):
     tp_shard_kv_default: bool = False
     # The runtime implements prefill_forward; without it a forward of several chunks runs prefill_chunk per chunk.
     supports_packed_forward: bool = False
+    # Every activation plane has the same live prefix on each SP chip. The receiver
+    # ignores every row beyond it, including when the full trace is the fallback.
+    supports_packed_d2d_prefix: bool = False
     # With supports_packed_forward, whether prefill_forward also serves PREFILL_USE_TRACE=1 (it stages each chunk's
     # inputs before a trace replay) and PREFILL_LAYER_ACK_D2H=1 (it sends one 12-byte (slot, start, end) record per
     # chunk per KV-writing layer; chunks may interleave layer by layer). Otherwise the runner refuses those at F > 1.
