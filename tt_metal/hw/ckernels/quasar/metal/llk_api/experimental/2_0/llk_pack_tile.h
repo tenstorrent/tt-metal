@@ -78,3 +78,21 @@ inline void llk_pack(const std::uint32_t tile_index, const std::uint32_t l1_tile
     ckernel::experimental::llk_detail::tdma_guard_note<ckernel::experimental::llk_detail::PACK0>();
     _llk_pack_(tile_index, l1_tile, DESC.shape);
 }
+
+/**
+ * @brief No-op pack: one PACR_STRIDE with every row masked and stores off, so nothing is written to L1 and the Dest
+ * valid bits stay. It is the packer TDMA op Quasar needs between a reserve_back and a push_back on a buffer that is
+ * not packed (TEN-4746). It reads Pack0's buffer descriptor, so a pack init must have run on this thread
+ * (compute_kernel_hw_startup's is enough). Zeroes Pack0's tile / face / row counters, as the pack inits do.
+ * `bd_base` is the buffer's ring base (debug guard only).
+ */
+inline void llk_pack_nop(const std::uint32_t bd_base) {
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_RMW, 1);
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_RMW, 0xF);
+    TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
+    TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_FACE_ROW_SEL, p_pacr::PACK0, 0);
+    TT_PACR_STRIDE(0, 0, 0, 0, 0, ckernel::trisc::BFD_ID_PACK0, 0 /*Packer0*/, 0 /*ClrDatValid*/);
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_NO_WRITE_RMW, 0);
+    cfg_rmw(THCON_PACKER0_REG3_PACK_STRIDE_ROW_MASK_RMW, 0);
+    ckernel::experimental::llk_detail::tdma_guard_note_base(bd_base);
+}

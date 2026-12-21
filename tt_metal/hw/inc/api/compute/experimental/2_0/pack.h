@@ -131,5 +131,23 @@ ALWI void pack_block(LLKOperand<Format, Shape> out, std::uint32_t ifrom_dst, std
 // clang-format on
 ALWI void pack_reconfig_l1_acc(bool enable) { PACK((llk_pack_reconfig_l1_acc(enable))); }
 
+// clang-format off
+/**
+ * No-op pack: a packer op that writes nothing to L1 and leaves Dest as it is. Use it between reserve_back and
+ * push_back on a buffer that is not packed, e.g. to publish tiles another view of the same L1 was packed into:
+ * Quasar needs a packer op between every reserve and push (TEN-4746). Not needed when a real pack of the buffer
+ * already ran in between. No init of its own, but on Quasar some pack init (compute_kernel_hw_startup counts) must
+ * have run. Blackhole: emits nothing.
+ *
+ * | Param Type | Name | Description                                                 | Type       | Valid Range | Required |
+ * |------------|------|-------------------------------------------------------------|------------|-------------|----------|
+ * | Function   | op   | The reserved buffer (e.g. DataflowBuffer::back); not written | LLKOperand | N/A         | True     |
+ */
+// clang-format on
+template <DataFormat Format, TensorShape Shape>
+ALWI void pack_nop(LLKOperand<Format, Shape> op) {
+    PACK((llk_pack_nop(op.l1_address)));
+}
+
 }  // namespace experimental
 }  // namespace ckernel

@@ -60,7 +60,8 @@ inline void llk_pack_untilize(
     std::uint32_t block_rt_dim,
     std::uint32_t base_ptr,
     const std::uint32_t block_c_index = 0,
-    const std::uint32_t tile_dst_rt_offset = 0) {
+    const std::uint32_t tile_dst_rt_offset = 0,
+    const std::uint32_t row_offset = 0) {
     constexpr std::uint8_t RegFmt = ckernel::infer_pack_reg_fmt(OUT_DESC.format, is_fp32_dest_acc_en);
     // Per tile-row output stride, folded to a compile-time constant. Replaces the legacy
     // full_ct_dim * fifo_page_size; tile_stride_words is the one-tile L1 size (exp section included for BFP).
@@ -68,7 +69,8 @@ inline void llk_pack_untilize(
         full_ct_dim * ckernel::experimental::tile_stride_words(OUT_DESC.format, OUT_DESC.shape);
     llk_pack_untilize_impl<block_ct_dim, full_ct_dim, narrow_row, row_num_datums, tile_dst_ct_offset, dense>(
         block_rt_dim,
-        base_ptr,
+        // row_offset row-major rows down: a tile row of page_stride words holds tile-height rows (non-block-float).
+        base_ptr + row_offset * (page_stride / (OUT_DESC.shape.num_faces_r_dim * OUT_DESC.shape.face_r_dim)),
         RegFmt,
         static_cast<std::uint32_t>(OUT_DESC.format),
         page_stride,

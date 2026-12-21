@@ -142,6 +142,66 @@ ALWI void reduce_block(
 
 // clang-format off
 /**
+ * Column reduce with tilize-on-unpack init (pooling): programs UNPACK to tilize row-major data into SrcA, `block`
+ * tiles per row, with the scaler in SrcB, and MATH for the column reduce. Leaves PACK alone: init the pack
+ * (e.g. pack_untilize_dest_init) separately. compute_kernel_hw_startup(data, scaler, out) must already have run.
+ * Re-init before every use (Quasar rule). The data operand's tile is 32x32 and its rows are `block` tiles wide.
+ * The unpacker fills nothing: data rows past the window must already hold the pool identity in L1 (-inf for MAX,
+ * 0 for SUM / AVG), so reducing them is a no-op. Quasar: Float16_b data and scaler. Blackhole: not yet.
+ *
+ * | Param Type | Name        | Description                                    | Type       | Valid Range        | Required |
+ * |------------|-------------|------------------------------------------------|------------|--------------------|----------|
+ * | Template   | reduce_type | SUM / AVG / MAX                                | PoolType   |                    | True     |
+ * | Template   | block       | Data row width in tiles (tiles per reduce)     | uint32_t   | 1 to Dest section  | True     |
+ * | Function   | data        | Row-major data, 32 rows of `block` tiles       | LLKOperand |                    | True     |
+ * | Function   | scaler      | Scaler operand (MAX: 1.0, AVG: 1 / window)     | LLKOperand |                    | True     |
+ */
+// clang-format on
+template <PoolType reduce_type, std::uint32_t block, DataFormat DF, TensorShape DS, DataFormat SF, TensorShape SS>
+ALWI void reduce_tilize_init(LLKOperand<DF, DS> data, LLKOperand<SF, SS> scaler) {
+    SAN_HOOK(unsupported());
+    static_assert(block > 0 && llk_block_fits_dest<DST_ACCUM_MODE, block>(), "reduce_tilize_init: block size");
+    constexpr LLKMemDescriptor D = LLKOperand<DF, DS>::descriptor;
+    constexpr LLKMemDescriptor S = LLKOperand<SF, SS>::descriptor;
+    UNPACK((llk_unpack_reduce_tilize_init<D, S, reduce_type>(block, data.l1_address, scaler.l1_address)));
+    MATH((llk_math_reduce_init<D, S, reduce_type, ReduceDim::REDUCE_COL, DST_ACCUM_MODE, MATH_FIDELITY>()));
+}
+
+// clang-format off
+/**
+ * Column reduce with tilize-on-unpack of one data block: column tile i of the row-major data is tilized, reduced
+ * with the scaler and accumulated into DST[start_idst + i] (row 0 holds the result), for i < block. Call it once per
+ * data block to fold several blocks (e.g. the chunks of a large window) into the same Dest tiles. Pair with
+ * reduce_tilize_init; DST must be acquired.
+ *
+ * | Param Type | Name          | Description                                  | Type       | Valid Range               | Required |
+ * |------------|---------------|----------------------------------------------|------------|---------------------------|----------|
+ * | Template   | reduce_type   | SUM / AVG / MAX, as in the init              | PoolType   |                           | True     |
+ * | Template   | block         | Data row width in tiles, as in the init      | uint32_t   |                           | True     |
+ * | Function   | data          | Row-major data block (e.g. front of its DFB) | LLKOperand |                           | True     |
+ * | Function   | scaler        | Scaler operand                               | LLKOperand |                           | True     |
+ * | Function   | itile_scaler  | Tile index within scaler                     | uint32_t   |                           | True     |
+ * | Function   | start_idst    | DST index of the first column's result       | uint32_t   | start_idst + block <= DST | True     |
+ */
+// clang-format on
+template <PoolType reduce_type, std::uint32_t block, DataFormat DF, TensorShape DS, DataFormat SF, TensorShape SS>
+ALWI void reduce_tilize_block(
+    LLKOperand<DF, DS> data, LLKOperand<SF, SS> scaler, std::uint32_t itile_scaler, std::uint32_t start_idst) {
+    SAN_HOOK(unsupported());
+    for (std::uint32_t i = 0; i < block; ++i) {
+        UNPACK((llk_unpack_reduce_tilize<LLKOperand<DF, DS>::descriptor>(
+            detail::tile_address(data, 0), i, detail::tile_address(scaler, itile_scaler))));
+        MATH((llk_math_reduce<
+              LLKOperand<DF, DS>::descriptor,
+              reduce_type,
+              ReduceDim::REDUCE_COL,
+              DST_ACCUM_MODE,
+              MATH_FIDELITY>(start_idst + i)));
+    }
+}
+
+// clang-format off
+/**
  * Reduce uninit: reset the MATH reduce state and clear the packer edge mask back to default.
  * Quasar: the math reset is a no-op (every Quasar init programs the state it uses); the edge mask is cleared and the
  * pack thread's edge-mask state goes back to pass-through. Without this call the next pack / pack_untilize init clears
