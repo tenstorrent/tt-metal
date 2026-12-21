@@ -54,6 +54,7 @@ void kernel_main() {
     constexpr uint32_t qWt = get_compile_time_arg_val(0);  // query width in tiles
     constexpr uint32_t Ht = get_compile_time_arg_val(1);   // sequence length in tiles
     constexpr uint32_t vWt = get_compile_time_arg_val(2);  // V/dO width in tiles (grad_gate / gated dO rows)
+    [[maybe_unused]] constexpr uint32_t heads_per_item = get_compile_time_arg_val(3);  // Q heads per item
 
     // Generate helper tiles once at the start. The row-reduce tile is only consumed by the u reduction.
 #ifdef COMPUTE_U
@@ -77,7 +78,7 @@ void kernel_main() {
     const uint32_t tile_bytes = writes_bf16_output ? get_tile_size(cb_bf16_output) : 0U;
 
     // TensorAccessor definitions
-    constexpr auto grad_query_args = TensorAccessorArgs<3>();
+    constexpr auto grad_query_args = TensorAccessorArgs<4>();
     constexpr auto u_scaler_args = TensorAccessorArgs<grad_query_args.next_compile_time_args_offset()>();
     constexpr auto grad_gate_args = TensorAccessorArgs<u_scaler_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto gated_grad_output_args =
@@ -123,50 +124,44 @@ void kernel_main() {
     };
 #endif
 
+    // The compute kernel emits each head's u and gate outputs in its prologue, and the grad_Q rows after the K/V
+    // loop, so a work item's rows are written in that order.
+    auto write_prologue_outputs_for_row = [&](const uint32_t global_row_idx) {
+        write_u_scaler_for_row(global_row_idx);
+#ifdef HAS_GATE
+        write_gate_outputs_for_row(global_row_idx);
+#endif
+    };
+
 #ifdef BALANCED_PARALLELISM
     static_assert(compute_grad_query, "Balanced pairing only balances the grad_Q K/V loop");
     constexpr uint32_t pairs_per_seq = Ht / 2;
 
-    // Runtime args reuse: num_rows_to_process = num_pairs, start_row = start_pair_idx
+    // One work item: Q row q_row_tile of heads stack * heads_per_item + j (see the reader).
+    auto write_item = [&](const uint32_t stack, const uint32_t q_row_tile) {
+        for (uint32_t j = 0; j < heads_per_item; ++j) {
+            write_prologue_outputs_for_row((stack * heads_per_item + j) * Ht + q_row_tile);
+        }
+        for (uint32_t j = 0; j < heads_per_item; ++j) {
+            write_grad_query_for_row((stack * heads_per_item + j) * Ht + q_row_tile);
+        }
+    };
+
+    // Runtime args reuse: num_rows_to_process = num_pairs, start_row = start_pair_idx; a pair's sequence is a stack.
     for (uint32_t p = 0; p < num_rows_to_process; ++p) {
         const uint32_t global_pair_idx = start_row + p;
 
         const uint32_t seq_idx = global_pair_idx / pairs_per_seq;
         const uint32_t pair_in_seq = global_pair_idx % pairs_per_seq;
 
-        const uint32_t light_row_in_seq = pair_in_seq;
-        const uint32_t heavy_row_in_seq = Ht - 1 - pair_in_seq;
-
-        const uint32_t light_global_row = seq_idx * Ht + light_row_in_seq;
-        const uint32_t heavy_global_row = seq_idx * Ht + heavy_row_in_seq;
-
-        // Write heavy row grad_query + u_scaler (+ gate outputs)
-        write_grad_query_for_row(heavy_global_row);
-        write_u_scaler_for_row(heavy_global_row);
-#ifdef HAS_GATE
-        write_gate_outputs_for_row(heavy_global_row);
-#endif
-
-        // Write light row grad_query + u_scaler (+ gate outputs)
-        write_grad_query_for_row(light_global_row);
-        write_u_scaler_for_row(light_global_row);
-#ifdef HAS_GATE
-        write_gate_outputs_for_row(light_global_row);
-#endif
+        write_item(seq_idx, Ht - 1 - pair_in_seq);  // heavy
+        write_item(seq_idx, pair_in_seq);           // light
     }
 #else
     const uint32_t end_row = start_row + num_rows_to_process;
     for (uint32_t r = start_row; r < end_row; ++r) {
-        // Write grad_query row
+        write_prologue_outputs_for_row(r);
         write_grad_query_for_row(r);
-
-        // Write u_scaler tile for this row
-        write_u_scaler_for_row(r);
-
-#ifdef HAS_GATE
-        // Write grad_gate and gated dO rows
-        write_gate_outputs_for_row(r);
-#endif
     }
 #endif
 }

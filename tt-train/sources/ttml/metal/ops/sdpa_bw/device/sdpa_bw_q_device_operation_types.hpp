@@ -24,6 +24,8 @@ struct SDPABackwardQParams {
     bool has_gate{false};
     // Ring SDPA builds these params with only the mask type and dropout set and relies on the defaults.
     SDPABackwardQOutputs outputs{};
+    // Q heads per dQ work item; 0 = the program factory's pick (SDPABackwardProgramConfig::heads_per_item).
+    uint32_t heads_per_item{0};
 };
 
 struct SDPABackwardQInputs {

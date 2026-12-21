@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/ops/sdpa_bw/sdpa_bw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
 namespace ttml::metal {
@@ -38,6 +39,7 @@ sdpa_bw(
         std::nullopt,  // out = sdpa(Q, K, V) * sigmoid(gate); gate shape (B, H, S, Dv)
     const std::optional<ttnn::Tensor>& preallocated_grad_gate =
         std::nullopt,  // grad_gate output buffer, shape (B, H, S, Dv); may alias attn_output; needs grads.gate
-    const SDPABackwardGrads& grads = {});
+    const SDPABackwardGrads& grads = {},
+    const SDPABackwardProgramConfig& program_config = {});
 
 }  // namespace ttml::metal
