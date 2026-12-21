@@ -8,6 +8,8 @@ from quasar.test_transpose_dest_quasar import (
     PERF_TRANSPOSE_DEST_BLOCK_COMBINATIONS,
     PERF_TRANSPOSE_DEST_COMBINATIONS,
     TRANSPOSE_DEST_FLAT_NAMES,
+    TRANSPOSE_REINIT_NONE,
+    TRANSPOSE_REINIT_PER_SECTION,
     run_transpose_dest,
 )
 
@@ -36,7 +38,7 @@ def _run_perf_transpose_dest(
     loop_factor,
     is_perf,
     transpose_block=False,
-    transpose_reinit=0,
+    transpose_reinit=TRANSPOSE_REINIT_NONE,
 ):
     run_transpose_dest(
         formats,
@@ -233,7 +235,7 @@ def test_perf_transpose_dest_reinit_float_quasar(
         run_types,
         loop_factor,
         is_perf,
-        transpose_reinit=1,
+        transpose_reinit=TRANSPOSE_REINIT_PER_SECTION,
     )
 
 
@@ -273,5 +275,5 @@ def test_perf_transpose_dest_reinit_int_quasar(
         run_types,
         loop_factor,
         is_perf,
-        transpose_reinit=1,
+        transpose_reinit=TRANSPOSE_REINIT_PER_SECTION,
     )

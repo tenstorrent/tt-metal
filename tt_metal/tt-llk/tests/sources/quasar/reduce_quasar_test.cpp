@@ -16,6 +16,21 @@
 #include "sfpu_stub.h"
 #include "tensor_shape.h"
 
+// Isolate mocks: the data valids one data tile sets or clears: one on the tile-bank path (the shape rule of the LLK), else one per face
+template <bool TILE_BANK, typename FormatsT>
+inline std::uint32_t tile_valids(const ckernel::TensorShape& tensor_shape, const FormatsT& formats)
+{
+    if constexpr (TILE_BANK)
+    {
+        const bool data_is_2x = static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_A || static_cast<DataFormat>(formats.unpack_A_dst) == DataFormat::MxFp4_2x_B;
+        return ckernel::trisc::reduce_row_tile_bank_tile(tensor_shape, data_is_2x) ? 1 : tensor_shape.total_num_faces();
+    }
+    else
+    {
+        return tensor_shape.total_num_faces();
+    }
+}
+
 #ifdef LLK_TRISC_UNPACK
 
 #include "ckernel_buf_desc.h"
@@ -37,14 +52,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape_A = TENSOR_SHAPE_FROM_PARAMS(params);
     // Row SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one SrcB bank with one data valid, as the llk_api does;
     // REDUCE_TILE_BANK is false for a build that serves partial tiles only, which then compiles no tile-bank code
-    constexpr bool tile_bank = REDUCE_TILE_BANK && reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() && is_fp32_dest_acc_en &&
-                               (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
-    // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
-    [[maybe_unused]] const std::uint32_t data_valids = static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
-                                                               static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
-                                                               tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
-                                                           ? 1
-                                                           : tensor_shape_A.total_num_faces();
+    constexpr bool tile_bank = REDUCE_TILE_BANK && ckernel::trisc::reduce_row_tile_bank<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>();
     // Keep the line numbers of the base file below: the profiler zone ids hash file and line
 #line 38
 
@@ -76,7 +84,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 {
                     constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
                     _perf_unpack_loop_set_valid<data_in_srcb /*set_a*/, !data_in_srcb /*set_b*/>(1 /*iterations*/);
-                    _perf_unpack_loop_set_valid<!data_in_srcb, data_in_srcb>(tile_bank ? data_valids : tensor_shape_A.total_num_faces());
+                    _perf_unpack_loop_set_valid<!data_in_srcb /*set_a*/, data_in_srcb /*set_b*/>(tile_valids<tile_bank>(tensor_shape_A, formats) /*iterations*/);
                 }
             }
         }
@@ -106,6 +114,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
+// SrcA and SrcB register formats of the math thread: a build whose ids give the scaler its own format takes them from the two
+// operands, as llk_math_reduce_init does (SrcA holds the scaler for Row SUM/AVG); every other build keeps the one math format
+template <bool SRC_A, typename FormatsT>
+inline DataFormat math_src_format(const FormatsT& formats)
+{
+    if constexpr (REDUCE_OPERAND_FORMATS)
+    {
+        return static_cast<DataFormat>((SRC_A == reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>()) ? formats.unpack_B_dst : formats.unpack_A_dst);
+    }
+    else
+    {
+        return static_cast<DataFormat>(formats.math);
+    }
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -121,14 +144,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_per_section = IS_REDUCE_TO_ONE ? TILE_CNT : max_tiles_dest;
     // Row SUM/AVG with HiFi3/HiFi4 and 32-bit Dest takes the data tile in one SrcB bank with one data valid, as the llk_api does;
     // REDUCE_TILE_BANK is false for a build that serves partial tiles only, which then compiles no tile-bank code
-    constexpr bool tile_bank = REDUCE_TILE_BANK && reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>() && is_fp32_dest_acc_en &&
-                               (MATH_FIDELITY == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY == ckernel::MathFidelity::HiFi4) && MATH_ROWS == 8;
-    // Isolate mocks: one data valid per data tile on that path (full 4-face tile, no MxFp4_2x data)
-    [[maybe_unused]] const std::uint32_t data_valids = static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_A &&
-                                                               static_cast<DataFormat>(formats.unpack_A_dst) != DataFormat::MxFp4_2x_B &&
-                                                               tensor_shape_A.total_num_faces() == 4 && tensor_shape_A.face_r_dim == 16
-                                                           ? 1
-                                                           : tensor_shape_A.total_num_faces();
+    constexpr bool tile_bank = REDUCE_TILE_BANK && ckernel::trisc::reduce_row_tile_bank<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY>();
     // Keep the line numbers of the base file below: the profiler zone ids hash file and line
 #line 108
 
@@ -145,10 +161,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
         }
 
-        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math));
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_src_format<true /*SRC_A*/>(formats), math_src_format<false /*SRC_A*/>(formats));
 
         _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, tile_bank>(
-            static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape_A);
+            math_src_format<true /*SRC_A*/>(formats), math_src_format<false /*SRC_A*/>(formats), tensor_shape_A);
         PROFILER_SYNC();
     }
     {
@@ -163,7 +179,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 for (std::uint32_t tile = 0; tile < TILE_CNT; tile++)
                 {
                     constexpr bool data_in_srcb = reduce_swaps_operands<POOL_TYPE, REDUCE_DIM>();
-                    _perf_math_loop_clear_valid<!data_in_srcb, data_in_srcb>(tile_bank ? data_valids : tensor_shape_A.total_num_faces());
+                    _perf_math_loop_clear_valid<!data_in_srcb /*clear_a*/, data_in_srcb /*clear_b*/>(tile_valids<tile_bank>(tensor_shape_A, formats) /*iterations*/);
                     _perf_math_loop_clear_valid<data_in_srcb /*clear_a*/, !data_in_srcb /*clear_b*/>(1 /*iterations*/);
                 }
             }

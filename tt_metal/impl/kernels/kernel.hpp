@@ -7,6 +7,7 @@
 #include <tt-umd/types/core_coordinates.hpp>
 #include <cstdint>
 #include <filesystem>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -337,18 +338,22 @@ public:
     // block for easy removal. Accessor/override methods are public; the
     // backing members follow under `protected:`, and the enclosing `public:`
     // access is restored after the closing fence.
-    const NamedRuntimeArgNamespaces& named_runtime_arg_namespaces() const { return named_runtime_arg_namespaces_; }
-    void set_named_runtime_arg_namespaces(const NamedRuntimeArgNamespaces& namespaces) {
-        named_runtime_arg_namespaces_ = namespaces;
+    // The maps are shared, read-only, by the kernels built from the same named args (process_named_args).
+    const NamedRuntimeArgNamespaces& named_runtime_arg_namespaces() const;
+    void set_named_runtime_arg_namespaces(std::shared_ptr<const NamedRuntimeArgNamespaces> namespaces) {
+        named_runtime_arg_namespaces_ = std::move(namespaces);
     }
-    const NamedCTArgNamespaces& named_ct_arg_namespaces() const { return named_ct_arg_namespaces_; }
-    void set_named_ct_arg_namespaces(const NamedCTArgNamespaces& namespaces) { named_ct_arg_namespaces_ = namespaces; }
+    const NamedCTArgNamespaces& named_ct_arg_namespaces() const;
+    void set_named_ct_arg_namespaces(std::shared_ptr<const NamedCTArgNamespaces> namespaces) {
+        named_ct_arg_namespaces_ = std::move(namespaces);
+    }
     void process_named_runtime_args(std::function<void(const NamedRuntimeArgNamespaces&)>) const override;
     void process_named_ct_arg_namespaces(std::function<void(const NamedCTArgNamespaces&)>) const override;
 
 protected:
-    NamedRuntimeArgNamespaces named_runtime_arg_namespaces_;
-    NamedCTArgNamespaces named_ct_arg_namespaces_;
+    // Null means none.
+    std::shared_ptr<const NamedRuntimeArgNamespaces> named_runtime_arg_namespaces_;
+    std::shared_ptr<const NamedCTArgNamespaces> named_ct_arg_namespaces_;
 
 public:
     ////////////////////////////////////////////////////////////
