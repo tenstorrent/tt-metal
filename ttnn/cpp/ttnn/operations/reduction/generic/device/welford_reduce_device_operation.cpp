@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
@@ -75,7 +75,8 @@ ttsl::hash::hash_t WelfordReduceDeviceOperation::compute_program_hash(
         operation_attributes.correction,
         operation_attributes.reduce_batch_size,
         tensor_args,
-        plan.use_l1_replay);
+        plan.use_l1_replay,
+        plan.width_shards);
 }
 
 WelfordReduceDeviceOperation::spec_return_value_t WelfordReduceDeviceOperation::compute_output_specs(

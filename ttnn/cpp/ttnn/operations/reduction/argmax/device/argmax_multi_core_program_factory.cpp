@@ -5,15 +5,15 @@
 #include "ttnn/operations/reduction/reduce_op_validation.hpp"
 
 #include <algorithm>
-#include <tt-metalium/bfloat16.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
-#include <tt-metalium/hal.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/allocator.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 
 #include <cmath>
 #include <utility>
@@ -213,12 +213,10 @@ ttnn::device_operation::ProgramArtifacts ArgMaxMultiCoreProgramFactory::create_p
         output_dfb_data_format = tt::DataFormat::RawUInt32;
     }
 
-    const auto src_is_dram = input.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM;
-
     // NOC transactions need to be aligned.
     // So, for bfloat16 dtype, we need at least 16/32 units per core (depending on alignment) to avoid unaligned
     // accesses.
-    const auto alignment = src_is_dram ? hal::get_dram_alignment() : hal::get_l1_alignment();
+    const auto alignment = input.mesh_buffer().alignment();
     const auto min_red_dim_units_per_core = alignment / sizeof(bfloat16);
 
     // More cores shrink the scan but grow the serial merge, so cap near sqrt(scan_units)/2, rounded up to a pow2.
@@ -278,7 +276,7 @@ ttnn::device_operation::ProgramArtifacts ArgMaxMultiCoreProgramFactory::create_p
 
     // Only src is duplicated. Charge it against the region the DFBs actually get, with each one
     // rounded to the DRAM alignment.
-    const uint32_t dfb_alignment = device.allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
+    const uint32_t dfb_alignment = tt::tt_metal::experimental::get_device_properties(device).dram_alignment();
     const auto dfb_alloc_size = [dfb_alignment](uint64_t n) {
         return tt::align(n, static_cast<uint64_t>(dfb_alignment));
     };

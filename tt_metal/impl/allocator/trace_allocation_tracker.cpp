@@ -11,7 +11,7 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/experimental/allocation_context.hpp>
 #include <enchantum/enchantum.hpp>
 #include <fmt/format.h>

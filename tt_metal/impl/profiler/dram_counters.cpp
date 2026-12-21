@@ -1,0 +1,451 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "dram_counters.hpp"
+
+#include <algorithm>
+#include <cmath>
+#include <filesystem>
+#include <fstream>
+#include <memory>
+#include <thread>
+#include <utility>
+
+#include <fmt/format.h>
+#include <tt-logger/tt-logger.hpp>
+#include <tt-umd/types/core_coordinates.hpp>
+#include <tt-metalium/workload/program.hpp>
+
+#include "impl/context/metal_context.hpp"
+#include "llrt/rtoptions.hpp"
+#include "llrt/tt_cluster.hpp"
+#include <tt-metalium/mesh/legacy/device.hpp>
+
+namespace tt::tt_metal::dram_counters {
+
+namespace dc = llk::perf::dram;
+using llk::perf::noc::NocCounter;
+
+namespace {
+
+constexpr int kSettleMaxReads = 8;
+constexpr int kCalibrationPairs = 3;
+constexpr int kCouplingReads = 64;
+constexpr auto kCalibrationGap = std::chrono::milliseconds(20);
+
+const dc::CapturedCounter* captured(NocCounter counter) {
+    for (const dc::CapturedCounter& c : dc::captured_counters) {
+        if (c.counter == counter) {
+            return &c;
+        }
+    }
+    return nullptr;
+}
+
+std::optional<dc::Arch> arch_of(tt::ARCH arch) {
+    switch (arch) {
+        case tt::ARCH::BLACKHOLE: return dc::Arch::BLACKHOLE;
+        case tt::ARCH::WORMHOLE_B0: return dc::Arch::WORMHOLE;
+        case tt::ARCH::QUASAR: return dc::Arch::QUASAR;
+        default: return std::nullopt;
+    }
+}
+
+struct DeviceState {
+    bool disabled = false;
+    bool initialized = false;
+    Plan plan;
+    Coupling coupling;
+    std::vector<std::pair<uint32_t, uint32_t>> tiles;  // translated x, y
+    std::vector<uint32_t> tile_noc0_y;                 // selects the NIU register instance of the tile
+    std::vector<uint32_t> tile_channel;                // the DRAM channel the tile belongs to
+    std::vector<uint32_t> tile_reads;                  // register reads issued to each tile so far
+    std::vector<double> idle_per_pair;
+    std::vector<double> idle_per_second;
+    std::optional<Reading> before;  // the snapshot that opened the launch in flight
+};
+
+uint32_t read_one(MetalContext& ctx, ChipId chip, DeviceState& st, size_t tile, uint64_t addr, uint32_t& index) {
+    uint32_t value = 0;
+    ctx.get_cluster().read_reg(&value, tt_cxy_pair(chip, st.tiles[tile].first, st.tiles[tile].second), addr);
+    index = ++st.tile_reads[tile];
+    return value;
+}
+
+// The captured counters that keep(slot) selects, in Reading order; the read index of each goes to tile_reads if given.
+template <typename Keep>
+std::vector<uint32_t> read_counters(
+    MetalContext& ctx, ChipId chip, DeviceState& st, Keep keep, std::vector<uint32_t>* tile_reads = nullptr) {
+    const Plan& plan = st.plan;
+    std::vector<uint32_t> values;
+    values.reserve(plan.reading_size());
+    for (size_t t = 0; t < st.tiles.size(); t++) {
+        for (uint32_t noc = 0; noc < plan.num_nocs; noc++) {
+            for (size_t c = 0; c < plan.counters.size(); c++) {
+                if (!keep(c)) {
+                    continue;
+                }
+                uint32_t index = 0;
+                values.push_back(read_one(
+                    ctx, chip, st, t, dc::niu_address(plan.arch, noc, st.tile_noc0_y[t], plan.regs[c]), index));
+                if (tile_reads != nullptr) {
+                    tile_reads->push_back(index);
+                }
+            }
+        }
+    }
+    return values;
+}
+
+Reading read_all(MetalContext& ctx, ChipId chip, DeviceState& st) {
+    Reading reading;
+    reading.time = std::chrono::steady_clock::now();
+    reading.values = read_counters(ctx, chip, st, [](size_t) { return true; }, &reading.tile_reads);
+    return reading;
+}
+
+// What the settle loop watches. It never waits on a read counter.
+std::vector<uint32_t> read_writes(MetalContext& ctx, ChipId chip, DeviceState& st) {
+    return read_counters(ctx, chip, st, [&](size_t c) { return is_write_counter(st.plan.counters[c]); });
+}
+
+double median(std::vector<double> v) {
+    std::sort(v.begin(), v.end());
+    return v[v.size() / 2];
+}
+
+// Words per own read that back-to-back reads of a tile's read counter add, per tile and NoC.
+Coupling measure_coupling(MetalContext& ctx, ChipId chip, DeviceState& st) {
+    const Plan& plan = st.plan;
+    size_t read_slot = 0;
+    for (size_t c = 0; c < plan.counters.size(); c++) {
+        if (is_read_counter(plan.counters[c])) {
+            read_slot = c;
+        }
+    }
+    Coupling coupling(st.tiles.size() * plan.num_nocs, 0);
+    for (size_t t = 0; t < st.tiles.size(); t++) {
+        for (uint32_t noc = 0; noc < plan.num_nocs; noc++) {
+            const uint64_t addr = dc::niu_address(plan.arch, noc, st.tile_noc0_y[t], plan.regs[read_slot]);
+            uint32_t first_index = 0, last_index = 0;
+            const uint32_t first = read_one(ctx, chip, st, t, addr, first_index);
+            uint32_t last = first;
+            for (int i = 0; i < kCouplingReads; i++) {
+                last = read_one(ctx, chip, st, t, addr, last_index);
+            }
+            const double per_read = double(uint32_t(last - first)) / double(last_index - first_index);
+            coupling[t * plan.num_nocs + noc] = per_read >= 0.5 ? 1u : 0u;
+            if (per_read > 0.05 && std::abs(per_read - 1.0) > 0.05) {
+                log_warning(
+                    tt::LogMetal,
+                    "TT_METAL_PROFILE_DRAM_COUNTERS: reading the read counter of DRAM tile {} on NoC {} adds {:.2f} "
+                    "words per read, expected 0 or 1; other traffic probably ran during the measurement",
+                    t,
+                    noc,
+                    per_read);
+            }
+        }
+    }
+    return coupling;
+}
+
+std::vector<double> window_words(const DeviceState& st, const Reading& a, const Reading& b) {
+    std::vector<double> out(a.values.size());
+    for (size_t i = 0; i < out.size(); i++) {
+        out[i] = double(uint32_t(b.values[i] - a.values[i])) - self_words(st.plan, st.coupling, a, b, i);
+    }
+    return out;
+}
+
+// The drift left after the own reads are removed: a cost per snapshot pair and a rate in time.
+void calibrate_idle(MetalContext& ctx, ChipId chip, DeviceState& st) {
+    std::vector<std::vector<double>> tight, spaced;
+    std::vector<double> tight_seconds, spaced_seconds;
+    for (int i = 0; i < kCalibrationPairs; i++) {
+        const Reading a = read_all(ctx, chip, st);
+        const Reading b = read_all(ctx, chip, st);
+        tight.push_back(window_words(st, a, b));
+        tight_seconds.push_back(std::chrono::duration<double>(b.time - a.time).count());
+    }
+    for (int i = 0; i < kCalibrationPairs; i++) {
+        const Reading a = read_all(ctx, chip, st);
+        std::this_thread::sleep_for(kCalibrationGap);
+        const Reading b = read_all(ctx, chip, st);
+        spaced.push_back(window_words(st, a, b));
+        spaced_seconds.push_back(std::chrono::duration<double>(b.time - a.time).count());
+    }
+    const size_t n = tight[0].size();
+    st.idle_per_pair.assign(n, 0.0);
+    st.idle_per_second.assign(n, 0.0);
+    const double tight_s = median(tight_seconds);
+    const double spaced_s = median(spaced_seconds);
+    for (size_t i = 0; i < n; i++) {
+        std::vector<double> t, s;
+        for (int k = 0; k < kCalibrationPairs; k++) {
+            t.push_back(tight[k][i]);
+            s.push_back(spaced[k][i]);
+        }
+        const IdleFit fit = fit_idle(median(t), tight_s, median(s), spaced_s);
+        st.idle_per_pair[i] = fit.per_pair;
+        st.idle_per_second[i] = fit.per_second;
+    }
+}
+
+struct Coordinates {
+    uint32_t tile;
+    int noc;
+    size_t slot;
+};
+
+// Inverse of the Reading layout.
+Coordinates locate(const Plan& plan, size_t index) {
+    const size_t per_tile = size_t(plan.num_nocs) * plan.counters.size();
+    const size_t rest = index % per_tile;
+    return {
+        static_cast<uint32_t>(index / per_tile),
+        static_cast<int>(rest / plan.counters.size()),
+        rest % plan.counters.size()};
+}
+
+void write_idle_log(ChipId chip, const DeviceState& st) {
+    host_capture::write_log(IDLE_LOG, dc::IDLE_HEADER, [&](std::ostream& out) {
+        for (size_t i = 0; i < st.idle_per_pair.size(); i++) {
+            if (st.idle_per_pair[i] == 0.0 && st.idle_per_second[i] == 0.0) {
+                continue;
+            }
+            const Coordinates at = locate(st.plan, i);
+            out << chip << "," << st.tiles[at.tile].first << "," << st.tiles[at.tile].second << "," << at.noc << ","
+                << counter_name(st.plan.counters[at.slot]) << "," << st.idle_per_pair[i] << "," << st.idle_per_second[i]
+                << "\n";
+        }
+    });
+}
+
+bool prepare(MetalContext& ctx, ChipId chip, DeviceState& st) {
+    if (st.disabled) {
+        return false;
+    }
+    if (st.initialized) {
+        return true;
+    }
+    const auto& rt = ctx.rtoptions();
+    const auto arch = arch_of(ctx.get_cluster().arch());
+    std::vector<std::pair<uint32_t, uint32_t>> tiles;
+    std::vector<uint32_t> noc0_y;
+    std::vector<uint32_t> channel;
+    if (arch) {
+        const auto& soc_desc = ctx.get_cluster().get_soc_desc(chip);
+        const auto channels = soc_desc.get_dram_cores();
+        for (uint32_t ch = 0; ch < channels.size(); ch++) {
+            for (const auto& core : channels[ch]) {
+                const auto translated = soc_desc.translate_coord_to(core, tt::CoordSystem::TRANSLATED);
+                tiles.emplace_back(translated.x, translated.y);
+                noc0_y.push_back(soc_desc.translate_coord_to(core, tt::CoordSystem::NOC0).y);
+                channel.push_back(ch);
+            }
+        }
+    }
+    const auto plan = arch ? make_plan(*arch, static_cast<uint32_t>(tiles.size())) : std::nullopt;
+    if (!plan || tiles.empty()) {
+        log_warning(
+            tt::LogMetal,
+            "TT_METAL_PROFILE_DRAM_COUNTERS: no known DRAM tile counter map for this architecture, nothing is "
+            "captured");
+        st.disabled = true;
+        return false;
+    }
+    st.plan = *plan;
+    st.tiles = std::move(tiles);
+    st.tile_noc0_y = std::move(noc0_y);
+    st.tile_channel = std::move(channel);
+    st.tile_reads.assign(st.tiles.size(), 0);
+    try {
+        st.coupling = measure_coupling(ctx, chip, st);
+        if (rt.get_profiler_dram_counters_calibrate()) {
+            calibrate_idle(ctx, chip, st);
+        }
+        // Raw captures still restart the file, so the decoder never applies an older calibration to them.
+        write_idle_log(chip, st);
+    } catch (const std::exception& e) {
+        log_warning(
+            tt::LogMetal,
+            "TT_METAL_PROFILE_DRAM_COUNTERS: reading the DRAM tiles failed ({}), capture is off",
+            e.what());
+        st.disabled = true;
+        return false;
+    }
+    st.initialized = true;
+    return true;
+}
+
+// Writes the traffic rows of one launch.
+void close_launch(
+    ChipId chip,
+    const DeviceState& st,
+    const Reading& before,
+    const host_capture::Launch& launch,
+    const Reading& after,
+    uint32_t flags) {
+    const uint64_t elapsed_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(after.time - before.time).count();
+    const uint32_t tile_flags = flags | (words_may_have_wrapped(elapsed_ns) ? FLAG_WORDS_MAY_HAVE_WRAPPED : 0u);
+    const std::vector<Delta> deltas = diff(st.plan, st.coupling, before, after);
+    host_capture::write_log(TRAFFIC_LOG, dc::TRAFFIC_HEADER, [&](std::ostream& out) {
+        for (const Delta& d : deltas) {
+            out << chip << "," << launch.program_id << "," << launch.seq << "," << tile_flags << "," << elapsed_ns
+                << "," << st.tile_channel[d.tile] << "," << st.tiles[d.tile].first << "," << st.tiles[d.tile].second
+                << "," << d.noc << "," << counter_name(d.counter) << "," << d.words << "," << d.self_words << "\n";
+        }
+        if (deltas.empty()) {
+            out << chip << "," << launch.program_id << "," << launch.seq << "," << tile_flags << "," << elapsed_ns
+                << ",-1,-1,-1,-1,NONE,0,0\n";
+        }
+    });
+}
+
+void disable_after_failure(DeviceState& st, const std::exception& e) {
+    log_warning(
+        tt::LogMetal, "TT_METAL_PROFILE_DRAM_COUNTERS: reading the DRAM tiles failed ({}), capture is off", e.what());
+    st.disabled = true;
+    st.before.reset();
+}
+
+}  // namespace
+
+uint32_t launch_flags(bool overlapped, bool settled, uint32_t extra_flags) {
+    return (overlapped ? FLAG_OVERLAPPED : 0u) | (settled ? 0u : FLAG_UNSETTLED) | extra_flags;
+}
+
+bool words_may_have_wrapped(uint64_t elapsed_ns) {
+    return elapsed_ns * dc::MAX_AICLK_MHZ >= (uint64_t{1} << 32) * 1000;
+}
+
+std::optional<Plan> make_plan(dc::Arch arch, uint32_t num_tiles) {
+    const dc::Layout layout = dc::layout_for(arch);
+    if (layout.niu_base == 0 || layout.word_bytes == 0) {
+        return std::nullopt;
+    }
+    Plan plan;
+    plan.arch = arch;
+    plan.num_tiles = num_tiles;
+    plan.num_nocs = layout.num_nocs;
+    for (const dc::CapturedCounter& wanted : dc::captured_counters) {
+        for (const auto& entry : llk::perf::noc::noc_counters) {
+            if (entry.counter == wanted.counter) {
+                plan.counters.push_back(wanted.counter);
+                plan.regs.push_back(entry.reg);
+            }
+        }
+    }
+    if (plan.counters.size() != std::size(dc::captured_counters)) {
+        return std::nullopt;
+    }
+    return plan;
+}
+
+bool is_read_counter(NocCounter counter) {
+    const dc::CapturedCounter* c = captured(counter);
+    return c != nullptr && c->read;
+}
+
+bool is_write_counter(NocCounter counter) {
+    const dc::CapturedCounter* c = captured(counter);
+    return c != nullptr && !c->read;
+}
+
+std::string counter_name(NocCounter counter) {
+    const dc::CapturedCounter* c = captured(counter);
+    return c != nullptr ? c->name : "UNDEF";
+}
+
+uint32_t self_words(const Plan& plan, const Coupling& coupling, const Reading& before, const Reading& after, size_t i) {
+    const Coordinates at = locate(plan, i);
+    const size_t link = size_t(at.tile) * plan.num_nocs + at.noc;
+    if (!is_read_counter(plan.counters[at.slot]) || link >= coupling.size()) {
+        return 0;
+    }
+    return coupling[link] * (after.tile_reads[i] - before.tile_reads[i]);
+}
+
+std::vector<Delta> diff(const Plan& plan, const Coupling& coupling, const Reading& before, const Reading& after) {
+    std::vector<Delta> out;
+    const size_t n = std::min(before.values.size(), after.values.size());
+    for (size_t i = 0; i < n; i++) {
+        const uint32_t raw = after.values[i] - before.values[i];
+        const uint32_t own = self_words(plan, coupling, before, after, i);
+        const uint32_t words = raw > own ? raw - own : 0;
+        if (words != 0) {
+            const Coordinates at = locate(plan, i);
+            out.push_back({at.tile, at.noc, plan.counters[at.slot], words, own});
+        }
+    }
+    return out;
+}
+
+IdleFit fit_idle(double tight_words, double tight_seconds, double spaced_words, double spaced_seconds) {
+    IdleFit fit;
+    if (spaced_seconds > tight_seconds) {
+        fit.per_second = std::max(0.0, (spaced_words - tight_words) / (spaced_seconds - tight_seconds));
+    }
+    fit.per_pair = std::max(0.0, tight_words - fit.per_second * tight_seconds);
+    return fit;
+}
+
+namespace {
+
+bool enabled(const tt::llrt::RunTimeOptions& rtoptions) { return rtoptions.get_profiler_dram_counters_enabled(); }
+
+// Never destroyed: a context closes at exit, after the statics of this file are gone.
+host_capture::StateMap<DeviceState>& g_states = *new host_capture::StateMap<DeviceState>();
+
+void begin(MetalContext& ctx, ChipId chip, const host_capture::Launch&) {
+    DeviceState& st = g_states.of(host_capture::context_id(ctx), chip);
+    try {
+        if (!prepare(ctx, chip, st)) {
+            return;
+        }
+        st.before = read_all(ctx, chip, st);
+    } catch (const std::exception& e) {
+        disable_after_failure(st, e);
+    }
+}
+
+void end(MetalContext& ctx, ChipId chip, const host_capture::Launch& launch, host_capture::Close how) {
+    DeviceState* state = g_states.find(host_capture::context_id(ctx), chip);
+    if (state == nullptr || !state->before) {
+        return;
+    }
+    DeviceState& st = *state;
+    const Reading before = std::move(*st.before);
+    st.before.reset();
+    try {
+        // Posted writes of the kernel can still be in flight when the cores report done: wait until the write
+        // counters stop moving. The read counters keep moving with other agents' traffic and are never waited on.
+        // A program that ends because the next one starts, or because the device closes, is read as it is.
+        bool settled = true;
+        if (how == host_capture::Close::Waited) {
+            std::vector<uint32_t> last = read_writes(ctx, chip, st);
+            settled = false;
+            for (int i = 1; i < kSettleMaxReads && !settled; i++) {
+                std::vector<uint32_t> next = read_writes(ctx, chip, st);
+                settled = next == last;
+                last = std::move(next);
+            }
+        }
+        const uint32_t profiler = ctx.rtoptions().get_profiler_enabled() ? FLAG_DEVICE_PROFILER : 0u;
+        close_launch(
+            chip, st, before, launch, read_all(ctx, chip, st), launch_flags(false, settled, launch.flags | profiler));
+    } catch (const std::exception& e) {
+        disable_after_failure(st, e);
+    }
+}
+
+}  // namespace
+
+const host_capture::Family& family() {
+    static const host_capture::Family dram = {
+        "TT_METAL_PROFILE_DRAM_COUNTERS", enabled, begin, end, [](int context) { g_states.release(context); }};
+    return dram;
+}
+
+}  // namespace tt::tt_metal::dram_counters

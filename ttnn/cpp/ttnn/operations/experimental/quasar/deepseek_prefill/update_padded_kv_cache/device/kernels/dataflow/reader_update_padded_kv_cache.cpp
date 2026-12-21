@@ -39,8 +39,8 @@ inline void read_pages(
 }  // namespace
 
 // `kv_actual_global` reaches this kernel the same two ways the writer's does, selected by the
-// `has_metadata` compile-time flag: read on-device from the 1-element uint32 tensor whose raw address is
-// common arg 7 (metadata/traceable path), or straight out of common arg 7 as a value (scalar path). The
+// `has_metadata` compile-time flag: read on-device from the 1-element uint32 tensor whose base address is
+// bound to common arg 7 (metadata/traceable path), or straight out of common arg 7 as a value (scalar path). The
 // reader NEEDS the real value even under tp_axis -- its source-row mapping is derived from the chunk
 // start -- which is why the metadata path had to grow this read before tp_axis could be allowed on it.
 //
@@ -59,7 +59,7 @@ static void run_reader() {
     const uint32_t input_row_offset_t = get_common_arg_val<uint32_t>(9);
 #endif
 
-    const uint32_t linear_coord = kv_cache_dataflow::linear_coord_from_chip_table();
+    const uint32_t linear_coord = get_common_arg_val<uint32_t>(0);
     const uint32_t linear_factor = get_common_arg_val<uint32_t>(1);
     const uint32_t chunk_local_t = get_common_arg_val<uint32_t>(2);  // stripe: page-rows THIS chip writes
     const uint32_t input_Ht = get_common_arg_val<uint32_t>(3);       // page-rows per head this call writes

@@ -109,6 +109,7 @@ def run_test_linear_impl(
     chunk_sizes=None,
     broadcast_gate=True,
     fuse_swiglu=False,
+    situ_betas=None,
     residual_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     gate_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     num_buffers_per_channel=48,
@@ -119,6 +120,7 @@ def run_test_linear_impl(
     persistent_output_buffers=None,
     ag_buffer_rows=None,
     host_tilize=False,
+    output_dtype=None,
 ):
     ccl_cores = ttnn.CoreRangeSet(
         {ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(core_grid.x - 1, core_grid.y - 1))}
@@ -205,7 +207,15 @@ def run_test_linear_impl(
             torch_output = torch_output + bias_input
         if fuse_swiglu:
             first, second = torch.chunk(torch_output, 2, dim=-1)
-            torch_output = first * torch.nn.functional.silu(second)
+            if situ_betas is None:
+                torch_output = first * torch.nn.functional.silu(second)
+            else:
+                # SiTU-GLU (ttnn.situ_glu): beta tanh(gate / beta) sigmoid(gate) * linear_beta tanh(up / linear_beta)
+                beta, linear_beta = situ_betas
+                gate, up = second, first
+                torch_output = (beta * torch.tanh(gate / beta) * torch.sigmoid(gate)) * (
+                    linear_beta * torch.tanh(up / linear_beta)
+                )
         if fuse_addcmul:
             torch_output = torch.addcmul(torch_addcmul_a, torch_output, torch_addcmul_b, value=addcmul_scalar)
 
@@ -312,7 +322,10 @@ def run_test_linear_impl(
                 chunks=chunks,
                 chunk_sizes=list(chunk_sizes) if chunk_sizes else [],
                 fuse_swiglu=fuse_swiglu,
+                situ_beta=situ_betas[0] if situ_betas else None,
+                situ_linear_beta=situ_betas[1] if situ_betas else None,
                 transpose_core_grid=transpose_core_grid,
+                dtype=output_dtype,
             )
 
         return tt_output
@@ -367,6 +380,8 @@ def run_test_linear_impl(
 
         check_result = []
         for c in range(chunks):
+            if output_dtype is not None:
+                assert tt_output[c].dtype == output_dtype, tt_output[c].dtype
             tt_output_chunk = ttnn.from_device(tt_output[c])
             tt_output_chunk = ttnn.to_torch(
                 tt_output_chunk,
@@ -441,6 +456,7 @@ def run_test_linear(
     chunk_sizes=None,
     broadcast_gate=True,
     fuse_swiglu=False,
+    situ_betas=None,
     residual_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     gate_memory_config=ttnn.DRAM_MEMORY_CONFIG,
     num_buffers_per_channel=48,
@@ -454,6 +470,7 @@ def run_test_linear(
     host_tilize=False,
     batch=None,
     per_batch_gate=False,
+    output_dtype=None,
 ):
     logger.info(f"Running test_linear with M={M}, K={K}, N={N}")
     torch_dtype = torch.float32
@@ -563,6 +580,7 @@ def run_test_linear(
         chunk_sizes=chunk_sizes,
         broadcast_gate=broadcast_gate,
         fuse_swiglu=fuse_swiglu,
+        situ_betas=situ_betas,
         residual_memory_config=residual_memory_config,
         gate_memory_config=gate_memory_config,
         num_buffers_per_channel=num_buffers_per_channel,
@@ -574,6 +592,7 @@ def run_test_linear(
         persistent_output_buffers=persistent_output_buffers,
         ag_buffer_rows=ag_buffer_rows,
         host_tilize=host_tilize,
+        output_dtype=output_dtype,
     )
 
 
@@ -1632,6 +1651,22 @@ def test_linear_k_tail(
             },
             ttnn.Topology.Ring,
             2,
+            4,
+            1,
+            0,
+            8,
+            8,
+            0,
+        ],
+        [
+            (4, 8),
+            {
+                "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING,
+                "fabric_router_config": create_fabric_router_config(4096),
+                "trace_region_size": 90112,
+            },
+            ttnn.Topology.Ring,
+            2,
             6,
             1,
             0,
@@ -1640,7 +1675,91 @@ def test_linear_k_tail(
             0,
         ],
     ],
-    ids=["bh4x8links2"],
+    ids=["wh4x8links2", "bh4x8links2"],
+    indirect=["mesh_device", "device_params"],
+)
+@pytest.mark.parametrize(
+    "input_dtype, output_dtype",
+    [(ttnn.bfloat16, ttnn.bfloat8_b), (ttnn.bfloat8_b, ttnn.bfloat16)],
+    ids=["bf16_in_bf8_out", "bf8_in_bf16_out"],
+)
+@pytest.mark.parametrize("use_persistent_buffers", [True, False], ids=["persistent", "op_allocated"])
+def test_linear_output_dtype(
+    mesh_device,
+    topology,
+    core_grid_x,
+    core_grid_y,
+    num_workers_per_link,
+    num_links,
+    sp_axis,
+    tp_axis,
+    cluster_axis,
+    input_dtype,
+    output_dtype,
+    use_persistent_buffers,
+):
+    """An output dtype other than the input's, with the gather buffer passed in or allocated by the op."""
+    submesh = _create_cluster_submesh(mesh_device, cluster_axis)
+    check_result = run_test_linear(
+        submesh,
+        3072,
+        5120,
+        3840,
+        8,
+        8,
+        8,
+        2,
+        2,
+        topology,
+        core_grid=ttnn.CoreCoord(core_grid_x, core_grid_y),
+        num_workers_per_link=num_workers_per_link,
+        num_links=num_links,
+        sp_axis=sp_axis,
+        tp_axis=tp_axis,
+        cluster_axis=cluster_axis,
+        dtype=input_dtype,
+        output_dtype=output_dtype,
+        use_persistent_buffers=use_persistent_buffers,
+    )
+    for i in range(submesh.get_num_devices()):
+        assert check_result[0][0][i]["pcc"] > 0.999_500
+        assert check_result[0][0][i]["relative_rmse"] < 0.02
+
+
+@pytest.mark.parametrize(
+    "mesh_device, device_params, topology, num_links, num_workers_per_link, sp_axis, tp_axis, core_grid_x, core_grid_y, cluster_axis",
+    [
+        [
+            (4, 8),
+            {
+                "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING,
+                "fabric_router_config": create_fabric_router_config(4096),
+                "trace_region_size": 90112,
+            },
+            ttnn.Topology.Ring,
+            2,
+            6,
+            1,
+            0,
+            12,
+            9,
+            0,
+        ],
+        # Wormhole T3K, a ring of 4 along mesh axis 1 (test_linear's 2x4links1): the fused SiLU-GLU on Wormhole
+        [
+            (2, 4),
+            {"fabric_config": ttnn.FabricConfig.FABRIC_1D, "trace_region_size": 90112},
+            ttnn.Topology.Ring,
+            1,
+            4,
+            0,
+            1,
+            4,
+            4,
+            1,
+        ],
+    ],
+    ids=["bh4x8links2", "t3k_ring"],
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize("use_bias", [False, True], ids=["no_bias", "bias"])
@@ -1652,6 +1771,8 @@ def test_linear_k_tail(
     ],
     ids=["3072x5120x1280", "3072x5120x3840"],
 )
+# The fused GLU: SwiGLU, or SiTU-GLU at Kimi-K3's betas and at another pair (the kernel takes the caller's betas).
+@pytest.mark.parametrize("situ_betas", [None, (4.0, 25.0), (2.5, 10.0)], ids=["silu", "situ_k3", "situ_2.5_10"])
 def test_linear_swiglu(
     mesh_device,
     M,
@@ -1671,13 +1792,16 @@ def test_linear_swiglu(
     tp_axis,
     cluster_axis,
     use_bias,
+    situ_betas,
 ):
-    """Ring-fused all_gather_minimal_matmul_async with FUSE_SWIGLU.
+    """Ring-fused all_gather_minimal_matmul_async with FUSE_SWIGLU (SiTU-GLU with situ_betas).
 
     The (replicated) weight is the packed [gate|up] of width 2N, tile-pair interleaved so each
     ring device's N-slice holds whole pairs; the op emits silu(gate)*up of width N in one matmul.
     N here is the OUTPUT width (weight width is 2N).
     """
+    if situ_betas is not None and mesh_device.arch() != ttnn.device.Arch.BLACKHOLE:
+        pytest.skip("SiTU-GLU is Blackhole only")
     submesh = _create_cluster_submesh(mesh_device, cluster_axis)
     check_result = run_test_linear(
         submesh,
@@ -1699,6 +1823,7 @@ def test_linear_swiglu(
         use_bias=use_bias,
         cluster_axis=cluster_axis,
         fuse_swiglu=True,
+        situ_betas=situ_betas,
     )
     for c in range(1):
         for i in range(submesh.get_num_devices()):

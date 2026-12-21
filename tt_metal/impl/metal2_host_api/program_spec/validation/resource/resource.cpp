@@ -12,6 +12,8 @@ void ValidateResourceBindings(const KernelSpec& kernel, const ValidationContext&
     ValidateScratchpadBindings(kernel);
     ValidateTensorBindings(kernel);
     ValidateGlobalSemaphoreBindings(kernel);
+    ValidateFabricConnectionBindings(kernel);
+    ValidateMeshSocketBindings(kernel);
     ValidatePrefetcherPipeBindings(kernel);
 }
 
@@ -37,6 +39,9 @@ void ValidateResourceSpecs(
     for (const auto& pipe : spec.advanced_options.prefetcher_pipe_parameters) {
         ValidatePrefetcherPipeParameter(pipe, l1_alignment);
     }
+    for (const auto& connection : spec.advanced_options.fabric_connections) {
+        ValidateFabricConnectionsSpec(connection, arch, ctx.uses_flat_addressing);
+    }
 }
 
 void ValidateResourceUsage(const ValidationContext& ctx, tt::ARCH arch) {
@@ -51,6 +56,8 @@ void ValidateResourceUsage(const ValidationContext& ctx, tt::ARCH arch) {
     ValidateTensorParametersUsed(ctx);
     ValidatePerNodeTensorPlacement(ctx);
     ValidateGlobalSemaphoreParametersUsed(ctx);
+    ValidateFabricConnectionsUsed(ctx);
+    ValidateMeshSocketParametersUsed(ctx);
     ValidatePrefetcherPipesUsed(ctx);
     experimental::ValidateSRAMArenaParametersUsed(ctx);
 }

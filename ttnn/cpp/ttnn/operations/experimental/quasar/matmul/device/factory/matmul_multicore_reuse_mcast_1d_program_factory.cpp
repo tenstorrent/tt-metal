@@ -9,12 +9,12 @@
 #include <utility>
 
 #include "hostdevcommon/common_values.hpp"
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/math.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/work_split.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/utils/work_split.hpp>
+#include <tt-metalium/discovery/hal.hpp>
 
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
 #include "ttnn/operations/compute_throttle_utils.hpp"
@@ -172,13 +172,13 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in0_
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        in1_is_sharded
-            ? in1_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
     uint32_t in0_CB_size = in0_CB_tiles * in0_aligned_tile_size;
 
     uint32_t in2_block_tiles = 0;
@@ -1207,11 +1207,11 @@ MatmulMultiCoreReuseMcast1DProgramFactory::shared_variables_t process_mcast_in1_
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(device, in1_single_tile_size);
     uint32_t in0_CB_size = in0_CB_tiles * in0_aligned_tile_size;
 
     const auto& a_shape_logical =
@@ -3006,13 +3006,13 @@ void override_program_parameters(
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        in1_is_sharded
-            ? in1_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
@@ -4037,11 +4037,11 @@ void override_program_parameters(
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
@@ -5368,13 +5368,23 @@ m2::KernelSpec make_compute_kernel(
         cta.insert({"row_broadcast_bias", row_broadcast_bias ? 1u : 0u});
     }
 
+    // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
+    // With 32-bit Dest, Metal 2.0 needs an explicit unpack mode for each Float32 one, so state UnpackToSrc
+    // (the TT-1.x default) for all of them. emplace keeps the existing intermed0 entry.
+    auto hw_config = compute_hw_config;
+    for (const auto& binding : dfb_bindings) {
+        if (binding.endpoint_type == m2::DFBEndpointType::CONSUMER) {
+            hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
+    }
+
     return m2::KernelSpec{
         .unique_id = RO_COMPUTE_KERNEL,
         .source = std::filesystem::path(COMPUTE_KERNEL_PATH),
         .compiler_options = {.defines = to_m2_defines(mm_kernel_defines)},
         .dfb_bindings = std::move(dfb_bindings),
         .compile_time_args = std::move(cta),
-        .hw_config = compute_hw_config,
+        .hw_config = std::move(hw_config),
     };
 }
 
@@ -5446,13 +5456,13 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        in1_is_sharded
-            ? in1_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        in1_is_sharded ? in1_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
@@ -5719,9 +5729,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), rejected by the Metal 2.0 DM-kernel self-loop validator. This factory never enables
-    // sparsity (batchB hardcoded 0; the sparse path is a separate factory), so the sparsity DFBs/
+    // sparsity (batchB hardcoded 0; sparse matmul runs through ttnn.sparse_matmul), so the sparsity DFBs/
     // bindings, the sparsity TensorParameter, and the kernels' SPARSITY-gated cb_sparsity / tensor::sparsity
-    // usage are absent. When the sparse matmul is ported to Metal 2.0, flip sparsity_enabled, define
+    // usage are absent. To enable sparsity here, flip sparsity_enabled, define
     // SPARSITY on the senders, declare a sparsity TensorParameter bound to the real sparsity tensor
     // (never an alias of an io tensor: the mesh adapter resolves each binding to its own tensor slot),
     // and replace the self-loop with a scratchpad/LocalTensorAccessor.
@@ -5827,6 +5837,18 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         .math_approx_mode = math_approx_mode,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = false});
+    // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
+    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without the TF32 rounding of
+    // SrcA; the kernel wraps the copy in tile_regs_borrow/return. A fused bias add reads the partials as an FPU
+    // SrcA operand, which UnpackToDest cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the
+    // bias path reads an alias DFB like the WH/BH factories (#50250, #67010).
+    const bool interm0_is_32bit = interm0_data_format == tt::DataFormat::Float32 ||
+                                  interm0_data_format == tt::DataFormat::Int32 ||
+                                  interm0_data_format == tt::DataFormat::UInt32;
+    if (fp32_dest_acc_en && interm0_is_32bit) {
+        compute_hw_config.unpack_modes.emplace(
+            RO_INTERM0_DFB, bias_tensor.has_value() ? m2::UnpackMode::UnpackToSrc : m2::UnpackMode::UnpackToDest);
+    }
 
     // ---- in0 sender kernel CTAs (named) ----
     auto make_in0_sender_cta = [&](uint32_t core_has_output_block_work,
@@ -6532,11 +6554,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     // Interleaved tiles are laid out in L1 at the NOC-aligned DRAM page stride (see get_interleaved_tile_stride);
     // tensor-backed sharded operands keep their natural stride.
     const uint32_t in0_aligned_tile_size =
-        in0_is_sharded
-            ? in0_single_tile_size
-            : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in0_single_tile_size);
+        in0_is_sharded ? in0_single_tile_size
+                       : operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(
+                             device, in0_single_tile_size);
     const uint32_t in1_aligned_tile_size =
-        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(in1_single_tile_size);
+        operations::experimental::quasar::matmul::utilities::get_interleaved_tile_stride(device, in1_single_tile_size);
     uint32_t output_single_tile_size = output_tile.get_tile_size(output_data_format);
     uint32_t interm0_single_tile_size = output_tile.get_tile_size(interm0_data_format);
 
@@ -6756,9 +6778,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), rejected by the Metal 2.0 DM-kernel self-loop validator. This factory never enables
-    // sparsity (batchB hardcoded 0; the sparse path is a separate factory), so the sparsity DFBs/
+    // sparsity (batchB hardcoded 0; sparse matmul runs through ttnn.sparse_matmul), so the sparsity DFBs/
     // bindings, the sparsity TensorParameter, and the kernels' SPARSITY-gated cb_sparsity / tensor::sparsity
-    // usage are absent. When the sparse matmul is ported to Metal 2.0, flip sparsity_enabled, define
+    // usage are absent. To enable sparsity here, flip sparsity_enabled, define
     // SPARSITY on the senders, declare a sparsity TensorParameter bound to the real sparsity tensor
     // (never an alias of an io tensor: the mesh adapter resolves each binding to its own tensor slot),
     // and replace the self-loop with a scratchpad/LocalTensorAccessor.
@@ -6860,6 +6882,18 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         .math_approx_mode = math_approx_mode,
         .fp32_dest_acc_en = fp32_dest_acc_en,
         .dst_full_sync_en = false});
+    // With a 32-bit DST every consumed 32-bit DFB needs an explicit unpack mode, and cb_intermed0 holds 32-bit
+    // partials under fp32 accumulation. UnpackToDest reloads them between K blocks without the TF32 rounding of
+    // SrcA; the kernel wraps the copy in tile_regs_borrow/return. A fused bias add reads the partials as an FPU
+    // SrcA operand, which UnpackToDest cannot feed, so with a bias they stay UnpackToSrc (TF32 reload) until the
+    // bias path reads an alias DFB like the WH/BH factories (#50250, #67010).
+    const bool interm0_is_32bit = interm0_data_format == tt::DataFormat::Float32 ||
+                                  interm0_data_format == tt::DataFormat::Int32 ||
+                                  interm0_data_format == tt::DataFormat::UInt32;
+    if (fp32_dest_acc_en && interm0_is_32bit) {
+        compute_hw_config.unpack_modes.emplace(
+            RO_INTERM0_DFB, bias_tensor.has_value() ? m2::UnpackMode::UnpackToSrc : m2::UnpackMode::UnpackToDest);
+    }
 
     // The in1 sender multicasts weights/bias over a dest rectangle whose start/end are swapped based
     // on in1_noc (below). The in1 sender/receiver writer kernels MUST issue NoC ops on that same NOC,
@@ -7246,11 +7280,14 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
                 in0_noc,
                 /*disable_dfb_implicit_sync_for_all=*/true),
         });
+        // The noop compute does not bind the partials DFB, and unpack_modes may only name bound DFBs.
+        m2::ComputeHardwareConfig noop_compute_hw_config = compute_hw_config;
+        noop_compute_hw_config.unpack_modes.erase(RO_INTERM0_DFB);
         kernels.push_back(m2::KernelSpec{
             .unique_id = RO_NOOP_COMPUTE_KERNEL,
             .source = std::filesystem::path(NOOP_COMPUTE_KERNEL_PATH),
             .dfb_bindings = std::move(noop_compute_dfb),
-            .hw_config = compute_hw_config,
+            .hw_config = std::move(noop_compute_hw_config),
         });
         work_units.push_back(m2::WorkUnitSpec{
             .name = "wu_noop",

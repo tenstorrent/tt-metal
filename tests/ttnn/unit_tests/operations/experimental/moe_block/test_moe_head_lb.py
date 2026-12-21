@@ -20,10 +20,7 @@ import torch
 from loguru import logger
 
 import ttnn
-
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
-from op_checks import (  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import (
     BLOCK_OPS,
     PERF_RUNS,
     DeterminismMarker,
@@ -31,7 +28,10 @@ from op_checks import (  # noqa: E402
     median_us,
     traced_op_device_times,
 )
-from head_tail_lb_cases import (
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from head_tail_lb_cases import (  # noqa: E402
     CALLS,
     MODELS,
     PARAMS,
@@ -183,11 +183,8 @@ def test_moe_head_accuracy(mesh_device, device_params, case):
         )
         assert torch.equal(counts, hist), "the planner's counts are not the routing rows' picks"
         assert int(counts.sum()) == chunk * K
-        # the dispatch buffer's own slots
-        xb = []
-        for me, d in enumerate(ttnn.get_device_tensors(out.dispatch_buffer)):
-            t = ttnn.to_torch(d)
-            xb.append(t.reshape(-1, t.shape[-1])[me * S : (me + 1) * S])
+        # Each chip stages only its own tokens in local row order.
+        xb = [ttnn.to_torch(d).reshape(S, -1) for d in ttnn.get_device_tensors(out.dispatch_buffer)]
         xb = torch.cat(xb)
         if model.latent:
             _pcc("xbuf (latent rows)", x @ _q(head.w.latent_down, head.dtypes.shared_weights).T, xb, 0.99)
@@ -209,7 +206,6 @@ def test_moe_head_determinism(mesh_device, device_params, case):
     try:
         for call in range(CALLS):
             out = head()
-            # (xbuf: the head writes only its own slots - the rest stays as the first call left it: all comparable)
             xb = ttnn.to_layout(out.dispatch_buffer, ttnn.TILE_LAYOUT)
             det.add({"se": out.shared_expert_output, "xbuf": xb})
             got = {n: _host_ints(getattr(out, n)) for n in ints}
