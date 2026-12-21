@@ -26,7 +26,7 @@ constexpr uint32_t kSupportedBlockSize = 64;
 
 inline void check_allocated_device_tensor(const Tensor& t, const char* name) {
     TT_FATAL(
-        t.storage_type() == tt::tt_metal::StorageType::DEVICE && t.is_allocated() && t.buffer() != nullptr,
+        t.storage_type() == StorageType::DEVICE && t.is_allocated() && t.buffer() != nullptr,
         "sol_pool: {} must be allocated on device",
         name);
 }
