@@ -189,7 +189,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             4 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 4 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding),
             True,  # enable_decode_trace
@@ -206,7 +206,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             4 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 4 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding)
             True,  # enable_decode_trace
@@ -223,7 +223,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             4 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 4 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding)
             True,  # enable_decode_trace
@@ -240,7 +240,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             8 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 8 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding)
             True,  # enable_decode_trace
@@ -257,7 +257,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             16 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 16 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding)
             True,  # enable_decode_trace
@@ -274,7 +274,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             32 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 32 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding)
             True,  # enable_decode_trace
@@ -291,7 +291,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             64 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 64 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding),
             True,  # enable_decode_trace
@@ -308,7 +308,7 @@ def prepare_gpt_oss_generator_args(
             1,  # batch_size
             1,  # repeat_batches
             128 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 128 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding),
             True,  # enable_decode_trace
@@ -326,7 +326,7 @@ def prepare_gpt_oss_generator_args(
             128,  # batch_size
             1,  # repeat_batches
             128 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 128 * 1024 // 64},  # page_params
             {"temperature": 0, "top_p": 0.08},  # sampling_params (greedy decoding)
             True,  # enable_decode_trace
@@ -344,7 +344,7 @@ def prepare_gpt_oss_generator_args(
             128,  # batch_size
             1,  # repeat_batches
             128 * 1024,  # max_seq_len
-            200,  # max_generated_tokens
+            8,  # max_generated_tokens (LLK util trial: keep the profile small)
             {"page_block_size": 64, "page_max_num_blocks_per_dp": 128 * 1024 // 64},  # page_params
             {
                 "temperature": 0,
