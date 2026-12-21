@@ -14,8 +14,17 @@
 namespace ttnn::global_semaphore {
 
 GlobalSemaphore create_global_semaphore(
-    MeshDevice* mesh_device, const CoreRangeSet& cores, uint32_t initial_value, BufferType buffer_type) {
+    MeshDevice* mesh_device,
+    const CoreRangeSet& cores,
+    uint32_t initial_value,
+    BufferType buffer_type,
+    tt::CoreType core_type) {
     auto guard = tt::tt_metal::make_allocation_context_guard("ttnn.create_global_semaphore");
+    if (core_type == tt::CoreType::ETH) {
+        TT_FATAL(buffer_type == BufferType::L1, "A global semaphore on idle Ethernet cores lives in L1");
+        return tt::tt_metal::experimental::CreateIdleEthernetGlobalSemaphore(*mesh_device, cores, initial_value);
+    }
+    TT_FATAL(core_type == tt::CoreType::WORKER, "Global semaphores live on worker or idle Ethernet cores");
     return GlobalSemaphore(
         ttnn::core::current_mesh_command_queue(*mesh_device),
         cores,

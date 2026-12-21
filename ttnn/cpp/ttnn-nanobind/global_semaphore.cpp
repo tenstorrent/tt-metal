@@ -52,6 +52,7 @@ void py_module(nb::module_& mod) {
         nb::arg("cores"),
         nb::arg("initial_value"),
         nb::arg("buffer_type") = nb::cast(tt::tt_metal::BufferType::L1),
+        nb::arg("core_type") = nb::cast(tt::CoreType::WORKER),
         R"doc(
             Create a GlobalSemaphore Object on a device.
 
@@ -60,6 +61,8 @@ void py_module(nb::module_& mod) {
                 cores (CoreRangeSet): The cores on which the global semaphore will be used for synchronization.
                 initial_value (int): The initial value of the global semaphore.
                 buffer_type (BufferType): The type of buffer to use for the global semaphore.
+                core_type (CoreType): ``CoreType.WORKER``, or ``CoreType.ETH`` for idle Ethernet cores (slow
+                    dispatch only).
             )doc");
 
     mod.def(

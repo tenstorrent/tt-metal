@@ -15,6 +15,7 @@
 namespace tt::tt_metal {
 
 class GlobalSemaphore;
+class IdleEthL1Allocation;
 namespace distributed {
 class MeshCommandQueue;
 class MeshDevice;
@@ -39,6 +40,9 @@ public:
         std::optional<uint32_t> initial_value,
         BufferType buffer_type,
         uint64_t address);
+
+    // A semaphore on idle Ethernet cores (slow dispatch).
+    GlobalSemaphoreImpl(distributed::MeshDevice& device, CoreRangeSet cores, uint32_t initial_value);
 
     // Copy/move semantics
     GlobalSemaphoreImpl(const GlobalSemaphoreImpl&) = default;
@@ -66,6 +70,8 @@ private:
         distributed::MeshCommandQueue& mesh_cq);
 
     std::shared_ptr<distributed::MeshBuffer> buffer_;
+    // Idle Ethernet L1, in place of buffer_.
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_l1_;
     distributed::MeshDevice* device_;
     CoreRangeSet cores_;
 };

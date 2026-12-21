@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "global_semaphore_impl.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/dispatch/host_device_transfer.hpp"
 #include "tt-metalium/mesh/mesh_device.hpp"
@@ -49,13 +50,39 @@ GlobalSemaphoreImpl::GlobalSemaphoreImpl(
     this->setup_buffer(initial_value, buffer_type, address, mesh_cq);
 }
 
+GlobalSemaphoreImpl::GlobalSemaphoreImpl(distributed::MeshDevice& device, CoreRangeSet cores, uint32_t initial_value) :
+    device_{&device}, cores_{std::move(cores)} {
+    TT_FATAL(cores_.num_cores() > 0, "CoreRangeSet must have at least one core");
+    auto& env = device.impl().metal_env();
+    TT_FATAL(
+        !env.get_rtoptions().get_fast_dispatch(),
+        "Global semaphores on idle Ethernet cores need slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1)");
+    std::vector<IdleEthCore> eth_cores;
+    for (IDevice* local_device : device.get_devices()) {
+        const auto inactive = local_device->get_inactive_ethernet_cores();
+        for (const CoreCoord& core : corerange_to_cores(cores_)) {
+            TT_FATAL(
+                inactive.contains(core),
+                "Global semaphore core {} is not an idle Ethernet core of device {}",
+                core.str(),
+                local_device->id());
+            eth_cores.push_back({.chip = local_device->id(), .core = core});
+        }
+    }
+    const uint32_t alignment = env.get_hal().get_alignment(HalMemType::L1);
+    idle_eth_l1_ = device.impl().idle_eth_l1_arena().allocate(std::move(eth_cores), sizeof(uint32_t), alignment);
+    this->reset_semaphore_value(initial_value, device.mesh_command_queue(0));
+}
+
 distributed::MeshDevice& GlobalSemaphoreImpl::device() const { return *device_; }
 
 const CoreRangeSet& GlobalSemaphoreImpl::cores() const { return cores_; }
 
-BufferType GlobalSemaphoreImpl::buffer_type() const { return buffer_->device_local_config().buffer_type; }
+BufferType GlobalSemaphoreImpl::buffer_type() const {
+    return idle_eth_l1_ ? BufferType::L1 : buffer_->device_local_config().buffer_type;
+}
 
-DeviceAddr GlobalSemaphoreImpl::address() const { return buffer_->address(); }
+DeviceAddr GlobalSemaphoreImpl::address() const { return idle_eth_l1_ ? idle_eth_l1_->addr() : buffer_->address(); }
 
 void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distributed::MeshCommandQueue& mesh_cq) const {
     // Blocking write here to ensure that Global Semaphore reset value lands on
@@ -65,6 +92,15 @@ void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distribute
     std::vector<uint32_t> host_buffer(cores_.num_cores(), reset_value);
     auto& mesh_device = device();
     TT_FATAL(mesh_cq.device() == &mesh_device, "MeshCommandQueue belongs to a different MeshDevice");
+    if (idle_eth_l1_) {
+        std::vector<uint32_t> word = {reset_value};
+        for (IDevice* local_device : mesh_device.get_devices()) {
+            for (const CoreCoord& core : corerange_to_cores(cores_)) {
+                detail::WriteToDeviceL1(local_device, core, idle_eth_l1_->addr(), word, CoreType::ETH);
+            }
+        }
+        return;
+    }
     const auto& rtoptions = mesh_device.impl().metal_env().get_rtoptions();
     bool using_fast_dispatch = rtoptions.get_fast_dispatch();
     bool using_simulator = rtoptions.get_simulator_enabled();
@@ -133,6 +169,11 @@ GlobalSemaphore CreateGlobalSemaphore(
     uint64_t address,
     uint8_t cq_id) {
     return CreateGlobalSemaphore(device.mesh_command_queue(cq_id), cores, initial_value, buffer_type, address);
+}
+
+GlobalSemaphore CreateIdleEthernetGlobalSemaphore(
+    distributed::MeshDevice& device, const CoreRangeSet& cores, uint32_t initial_value) {
+    return GlobalSemaphore{GlobalSemaphoreImpl{device, cores, initial_value}};
 }
 }  // namespace experimental
 
