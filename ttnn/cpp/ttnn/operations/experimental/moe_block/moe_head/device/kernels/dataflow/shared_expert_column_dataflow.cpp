@@ -722,7 +722,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         cb_push_back(reduce_scatter_arrival_forward_cb, zone_pages);
                     }
                     ++forward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == forward_arrival_slots &&
+                    if ((row_chunks > 1 || row_block::CAPACITY > 1) && slot + 1 == forward_arrival_slots &&
                         reduce_scatter_zone_tiles_forward > forward_zone_pages) {  // (the chunk padded to the whole
                         // zone: the compute pops it all, the next chunk's slots from the zone's start again)
                         cb_reserve_back(
@@ -759,7 +759,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
                         cb_push_back(reduce_scatter_arrival_backward_cb, zone_pages);
                     }
                     ++backward_slots_done;
-                    if ((row_chunks > 1 || row_block::BLOCKS > 1) && slot + 1 == backward_arrival_slots &&
+                    if ((row_chunks > 1 || row_block::CAPACITY > 1) && slot + 1 == backward_arrival_slots &&
                         reduce_scatter_zone_tiles_backward > backward_zone_pages) {
                         cb_reserve_back(
                             reduce_scatter_arrival_backward_cb,
@@ -906,7 +906,7 @@ void process_row_block(const ColumnDataflowArgs& args, uint32_t block, uint32_t&
             ++credited_rounds;
         }
     }
-    if constexpr (latent_enabled && row_block::BLOCKS > 1) {
+    if constexpr (latent_enabled && row_block::CAPACITY > 1) {
         for (; latent_chunks_ready < live_chunks;
              ++latent_chunks_ready) {  // (row blocks: a page a chunk in every block - the compute pops live_chunks -
                                        // fillers past mine)

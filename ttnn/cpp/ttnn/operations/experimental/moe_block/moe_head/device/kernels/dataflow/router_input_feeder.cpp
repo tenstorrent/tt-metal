@@ -216,7 +216,7 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
             *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kNcriscRowsDone) = 1;
         }
     }  // (router iterations)
-    if constexpr (padded_chunk && row_block::BLOCKS > 1) {
+    if constexpr (padded_chunk && row_block::CAPACITY > 1) {
         // (the live row tiles read: zero for the next row block's BRISC write - see the top)
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(args.done_words + router_done_words::kLiveRowTiles) = 0;
     }

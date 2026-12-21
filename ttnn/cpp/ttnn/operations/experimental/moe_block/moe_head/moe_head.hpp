@@ -55,7 +55,7 @@ struct MoEHeadOutputs {
     Tensor route_words;           // the owned tokens' route words
     // the combine plan the routing planner writes (the routed experts' combine reads it)
     Tensor counts, regions, token_index, table, plan;
-    // the row blocks the head ran the call's rows as (its planner's pick: plan_moe_head's HeadFit.row_blocks). The
+    // the row blocks used on this call, including any grouping when all chunks are active. The
     // owner-order outputs (shared_expert_output without a latent, routing_rows, the dispatch's and the combine's rows)
     // are in its layout - block b's owned tokens after block b - 1's - so the tail takes it (moe_tail row_blocks).
     uint32_t row_blocks = 1;
@@ -87,11 +87,19 @@ MoEHeadWeights prepare_moe_head_weights(
 // The head's planned layout, programs' host model and persistent words on the block's resources (made once; a call
 // only reads them). l1_free: the free L1 a core the head plans on (default: measured on the mesh now, as
 // moe_head_l1_free - the L1 left under the lowest occupied address, less what the block keeps after planning).
-struct MoEHeadSetup {
+struct HeadSchedule {
     std::shared_ptr<const HeadModel> model;
     HeadProgramConfig config;
     std::vector<uint32_t> words;  // the persistent words' addresses, head_words' order
-    MoEHeadInputs inputs;         // the persistent tensors (a call sets x and the weights)
+};
+
+struct MoEHeadSetup {
+    HeadSchedule primary;
+    // When all chunks are active the automatic schedule can group several of them
+    // in one iteration. Both schedules use the same weights and tensor addresses.
+    std::optional<HeadSchedule> full;
+    uint32_t arena_bytes = 0;
+    MoEHeadInputs inputs;                 // the persistent tensors (a call sets x and the weights)
     mutable std::optional<Tensor> arena;  // the default arena (made on first use)
 };
 const MoEHeadSetup& setup_moe_head(
@@ -114,7 +122,9 @@ const MoEHeadSetup& setup_moe_head(
 // forward's metadata words
 // (common/prefill/prefill_chunk.py: at MoEBlockConfig.forward_chunks 1 (slot, start, end), above {num_chunks, 0} +
 // forward_chunks records), one uint32 DRAM tensor read on device every call - in place of actual_start / actual_end;
-// required for a packed forward.
+// required for a packed forward. A positive active_chunks selects a prefix of the chunk-aligned schedule.
+// Zero runs the entire split with automatic grouping where compatible.
+// All chunks after that prefix in the split must be empty on every replay.
 MoEHeadOutputs moe_head(
     const Tensor& x,
     const MoEHeadWeights& weights,
@@ -126,6 +136,7 @@ MoEHeadOutputs moe_head(
     const std::optional<Tensor>& actual_start = std::nullopt,
     const std::optional<Tensor>& actual_end = std::nullopt,
     uint32_t split = 0,
-    const std::optional<Tensor>& metadata = std::nullopt);
+    const std::optional<Tensor>& metadata = std::nullopt,
+    uint32_t active_chunks = 0);
 
 }  // namespace ttnn::operations::experimental::moe_block::moe_head

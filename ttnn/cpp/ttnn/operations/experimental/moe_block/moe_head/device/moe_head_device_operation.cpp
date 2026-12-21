@@ -70,6 +70,7 @@ HeadBuffers head_buffers(const MoEHeadParams& attrs, const MoEHeadInputs& args) 
     }
     const uint32_t row_blocks = attrs.config.shape.row_blocks;
     out.row_blocks = row_blocks;
+    out.active_blocks = attrs.active_blocks;
     out.block = 0;
     out.split = attrs.split;
     if (row_blocks > 1) {
@@ -130,7 +131,8 @@ ttsl::hash::hash_t MoEHeadDeviceOperation::compute_program_hash(
         args.actual_start.has_value(),
         args.metadata.has_value(),
         attrs.config.shape.row_blocks,
-        attrs.split);
+        attrs.split,
+        attrs.active_blocks);
 }
 
 MoEHeadDeviceOperation::program_factory_t MoEHeadDeviceOperation::select_program_factory(

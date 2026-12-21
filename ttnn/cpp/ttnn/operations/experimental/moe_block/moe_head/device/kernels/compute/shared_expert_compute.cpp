@@ -442,7 +442,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
         }
     };
     auto pop_chunk_syncs = [&](uint32_t passes_done) {
-        if constexpr (row_chunks > 1 || row_block::BLOCKS > 1) {
+        if constexpr (row_chunks > 1 || row_block::CAPACITY > 1) {
             cb_wait_front(reduce_scatter_pass_sync_cb, passes_done);
             cb_pop_front(reduce_scatter_pass_sync_cb, passes_done);
             uint32_t arrival_directions = 0;
@@ -824,7 +824,7 @@ void process_row_block(const SharedExpertComputeArgs& args, uint32_t& output_til
             }
         }
     }
-    if constexpr (latent_enabled && row_block::BLOCKS > 1) {
+    if constexpr (latent_enabled && row_block::CAPACITY > 1) {
         // (row blocks: the skipped chunks' latent pages as padding - the BRISC pops the whole region)
         if (live_chunks < row_chunks) {
             cb_reserve_back(latent_cb, (row_chunks - live_chunks) * latent_pages);

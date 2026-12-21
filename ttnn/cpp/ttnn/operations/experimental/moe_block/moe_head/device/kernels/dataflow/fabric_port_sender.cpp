@@ -452,7 +452,7 @@ void process_row_block(uint32_t block, const FabricPortSenderArgs& args) {
                 }
             }
         }
-        if constexpr (row_block::BLOCKS > 1) {
+        if constexpr (row_block::CAPACITY > 1) {
             if (packets_popped % packets_per_group) {  // (row blocks: the stager padded its last group - the next
                                                        // block's gather starts aligned)
                 cb_wait_front(0, (packets_per_group - packets_popped % packets_per_group) * tiles_per_packet);

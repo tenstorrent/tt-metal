@@ -576,7 +576,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
         {names::kExchangeTiles, kExchangeTiles},
         {names::kNumPairs, num_pairs},
         {names::kMaxSteps, geometry.max_steps},
-        {names::kRowBlocks, row_blocks}};
+        {names::kRowBlocks, attributes.active_blocks}};
     std::vector<uint32_t> w_k_bounds;
     w_k_bounds.reserve(geometry.w_k_ranges.size());
     for (const auto& [k_first, k_end] : geometry.w_k_ranges) {
@@ -642,7 +642,8 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             data_movement(DataMovementProcessor::RISCV_1, NOC::NOC_1));
         append_accessor(writer, output_buffer);
         set_named_args(writer, engine_named_args);
-        set_named_args(writer, {{names::kOutputBlockStrideBytes, output_block_stride_bytes}});
+        set_named_args(
+            writer, {{names::kOutputBlockStrideBytes, output_block_stride_bytes}, {names::kBlockCapacity, row_blocks}});
         ComputeConfigDescriptor compute_config{
             .math_fidelity = attributes.math_fidelity,
             .fp32_dest_acc_en = true,
@@ -662,7 +663,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
              {names::kInverseLatentDimBits, std::bit_cast<uint32_t>(static_cast<float>(1.0 / geometry.latent_dim))},
              {names::kNormEpsBits, std::bit_cast<uint32_t>(plan.norm_eps)},
              {names::kExchangeTiles, kExchangeTiles},
-             {names::kRowBlocks, row_blocks},
+             {names::kRowBlocks, attributes.active_blocks},
              {names::kMaxSteps, geometry.max_steps}});
 
         for (uint32_t column = 0; column < engine_columns; ++column) {
@@ -783,7 +784,7 @@ tt::tt_metal::WorkloadDescriptor moe_tail_factory_detail::engine_workload(
             {names::kPacketCountCb, CB_PORT_PACKET_COUNTS},
             {names::kPollCb, CB_PORT_POLL},
             {names::kLandingCb, CB_LANDING},
-            {names::kRowBlocks, row_blocks}};
+            {names::kRowBlocks, attributes.active_blocks}};
         auto port_reader = kernel(
             "latent_engine/gather_port_staging_reader.cpp",
             ports,

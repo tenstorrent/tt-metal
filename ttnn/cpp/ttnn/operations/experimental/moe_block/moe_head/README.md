@@ -74,6 +74,17 @@ count, within 1.3x of its predicted time). The counts give every block whole til
 bank of x and the shared expert's output (the kernels step a block's stride a bank). Tests can force it
 (`MoEBlockConfig.force_head_row_blocks`, test only).
 
+For packed latent forwards, `MoEBlockConfig.chunk_aligned` requests one row block per chunk in each split.
+`row_blocks` still determines buffer sizes and strides. The `active_chunks` argument selects a prefix within the
+split, compiled as `active_blocks`. The last active block plans only the written routing
+rows and clears unused route words before dispatch. A subsequent shorter trace can reuse the same buffers.
+
+When `active_chunks` is zero or omitted the head covers the entire split. It can use the automatic planner's
+larger blocks if the weight packing, router and planner placement, and persistent buffers are compatible.
+Both schedules share one arena sized for the larger requirement. The caller passes the actual
+`MoEHeadOutputs.row_blocks` to the tail. At four K3.1 chunks on SP4 × TP4 the full forward uses two blocks,
+while the shorter forwards run one block per live chunk.
+
 The dispatch, the routed experts and the combine run once on the call's rows whatever k is, so every expert's weights
 are read once. The owner-order outputs are in the block layout: block b's owned tokens after block b - 1's (a chip owns
 `S` tokens a block - `p S ..` of the block's `S C` rows of its SP row), in the routing rows, route words, dispatch rows
@@ -84,7 +95,7 @@ What moves from one block to the next - x / y (`row_block_x_stride_bytes` / `row
 bank), the dispatch rows (`row_block_dispatch_row_stride`), the padded span's first row (`row_block_padded_row_stride`,
 block b's first SP row = b S C), the router's owner page and route words (`row_block_router_page_stride` /
 `row_block_route_words_stride`) - each kernel adds `block x delta` itself. An earlier block's routing planner plans no
-token (`routing_planner_idle`: the exchange still runs empty); the last block's plans every block's tokens and overlays
+token (`routing_planner_idle`: the exchange still runs empty); the last active block plans every active block's tokens and overlays
 the router's dead buffers up to the bias (`router_layout(arr_first)`); the planner picks the earlier blocks' layout or
 the last's (`routing_planner_per_block`). A padded chunk's planner counts every block's real tokens
 (`padded_real_owned`: a prefix of the owned order `b S + t`). Heads with blocks also take planner-only cores

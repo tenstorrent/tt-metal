@@ -344,6 +344,11 @@ class TtKimiK3Transformer(LightweightModule):
                 mark_layer_cached(weight_cache_path, layer_idx)
 
         self.moe_is_block = any(getattr(layer, "moe_block", False) for layer in self.layers)
+        # Full and single-chunk calls are already warmed. Compile each intermediate
+        # loop bound once as well, sharing the full pack's plan and weights.
+        self.extra_packed_warmup_counts = (
+            range(2, forward_chunks) if any(getattr(layer, "chunk_aligned_moe", False) for layer in self.layers) else ()
+        )
         self.norm = None
         if is_last_rank and build_tail and not kv_only_last_layer:
             self.norm = TtDistributedRmsNorm(
@@ -743,7 +748,7 @@ class TtKimiK3Transformer(LightweightModule):
     ):
         """One packed forward of ``chunks`` (PrefillChunk, forward_chunks of them, any users at any depth): every
         layer runs its attention once per non-empty chunk against that chunk's slot and offset (MLA: its KV slab;
-        KDA: its slot's carry in the engine's slabs), then its FFN once over every chunk's rows
+        KDA: its slot's carry in the engine's slabs), then its FFN once for the packed forward
         (TtKimiK3Block.forward_packed). One AttnRes walk covers all rows: its state is per token.
 
         Any pipeline rank. The handoff is forward()'s with every chunk's rows: a first rank embeds the forward's
@@ -771,8 +776,8 @@ class TtKimiK3Transformer(LightweightModule):
             at a scratch slot and its ack record names no chunk).
         active_chunks: traced form only. The first ``active_chunks`` positions hold the forward's real chunks and the
             rest are empty (validate_chunks puts empties at the tail). The empty tail skips its attention, so it
-            writes no KV, index key or KDA state, and its rows pass through as in the eager form. None: every
-            position runs (TtPrefillRuntime captures one forward per real-chunk count when
+            writes no KV, index key or KDA state. The optional chunk-aligned MoE uses that same prefix for
+            its head and tail. With None every position runs (TtPrefillRuntime captures one forward per real-chunk count when
             packed_trace_skips_empty_positions).
 
         Returns the post-norm hidden state over all rows, or None with kv_only_last_layer.

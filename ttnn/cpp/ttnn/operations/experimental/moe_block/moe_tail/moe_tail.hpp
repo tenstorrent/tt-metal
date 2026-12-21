@@ -34,6 +34,7 @@ namespace ttnn::operations::experimental::moe_block::moe_tail {
 // rows in the head's block layout; one program for the mesh whose kernels loop over the blocks. split: the call's piece
 // of the chunk when MoEBlock runs it as MoEBlockConfig.chunk_splits pieces (a padded forward's real rows, as
 // moe_head's).
+// active_chunks must match the head's prefix in this split. The skipped output rows are zero.
 Tensor moe_tail(
     const Tensor& y_own,
     const std::optional<Tensor>& shared_expert,
@@ -45,7 +46,8 @@ Tensor moe_tail(
     const std::optional<Tensor>& actual_start = std::nullopt,
     const std::optional<Tensor>& actual_end = std::nullopt,
     const std::optional<Tensor>& metadata = std::nullopt,
-    uint32_t split = 0);
+    uint32_t split = 0,
+    uint32_t active_chunks = 0);
 
 // A latent model's up projection in the engine's layout: latent_up [H, Hr] (host, float32 or bfloat16) column-split
 // over TP (chip (r, c) takes output columns [c H/TP, (c + 1) H/TP)), the rmsnorm weight latent_norm [Hr] folded in

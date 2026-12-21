@@ -5,8 +5,8 @@
 // Row blocks of the MoE head: the kernels' loop over a call's rows, a block of rows at a time.
 //
 // Why: a call whose rows do not fit the head's L1 at once runs as k blocks of rows, one after another, in one launch
-// (the head's planner picks k - plan_moe_head, HeadFit.row_blocks). k is the
-// named compile-time arg "row_blocks" of every kernel. The owner-order outputs keep the block layout - block b's owned
+// (the head's planner picks k - plan_moe_head, HeadFit.row_blocks). "row_blocks" is the layout capacity.
+// "active_blocks" limits the loop to a prefix. The owner-order outputs keep the block layout - block b's owned
 // tokens after block b - 1's - which the tail takes as its own (MoEHeadOutputs.row_blocks).
 //
 // Every MoE head kernel's kernel_main has this shape (the helpers below):
@@ -63,7 +63,11 @@
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/moe_head/device/kernels/head_named_args.hpp"
 
 namespace row_block {
-constexpr uint32_t BLOCKS = get_named_compile_time_arg_val(moe_head_named_args::kRowBlocks);
+// Keep the full geometry for buffer strides and CB protocols. All RISCs use the
+// same active prefix for loop termination, final planning and the barrier reset.
+constexpr uint32_t CAPACITY = get_named_compile_time_arg_val(moe_head_named_args::kRowBlocks);
+constexpr uint32_t BLOCKS = get_named_compile_time_arg_val(moe_head_named_args::kActiveBlocks);
+static_assert(BLOCKS <= CAPACITY);
 static_assert(BLOCKS >= 1, "row blocks: at least one");
 // (the host's row block values - head_workload.cpp; 0 with one block)
 namespace names = moe_head_named_args;
@@ -256,7 +260,7 @@ __attribute__((noinline)) inline void after_last() {
 // At the top of each block: the block the shared headers see (and, at the first of several, the barrier's table).
 inline __attribute__((always_inline)) void begin(uint32_t block) {
     g_current_block = block;
-    if constexpr (BLOCKS > 1) {
+    if constexpr (CAPACITY > 1) {
         if (block == 0) {
             read_barrier_args();
         }
@@ -266,7 +270,7 @@ inline __attribute__((always_inline)) void begin(uint32_t block) {
 // At the end of each block: the chip barrier before the next block, or after the last block the barrier words' reset
 // (nothing with one block).
 inline __attribute__((always_inline)) void end([[maybe_unused]] uint32_t block) {
-    if constexpr (BLOCKS > 1) {
+    if constexpr (CAPACITY > 1) {
         if (block + 1 < BLOCKS) {
             between(block);
         } else {

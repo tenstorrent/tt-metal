@@ -70,6 +70,7 @@ struct HeadShape {
     // the chunks packed in a forward (MoEBlockConfig.forward_chunks): an SP row holds each chunk's row_tokens /
     // forward_chunks rows back to back
     uint32_t forward_chunks = 1;
+    bool chunk_aligned = false;  // preserve multi-chunk latent packing across the individual row blocks
 
     int reduce_scatter_dim() const { return latent ? -1 : -2; }
     uint32_t num_chips() const { return sp_rows * tp_size; }

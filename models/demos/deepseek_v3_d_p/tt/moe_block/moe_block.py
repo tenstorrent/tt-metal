@@ -101,6 +101,11 @@ class MoEBlock:
         self._plan_splits(ask, accumulator_count, fixed_b=int(resources.config.chunk_splits))
         self.splits = max(1, int(resources.config.chunk_splits))
         self.row_blocks = int(self.head_fit.row_blocks)
+        self.chunk_aligned = (
+            resources.config.chunk_aligned
+            and not self.pad_rows
+            and self.row_blocks * self.splits == resources.config.forward_chunks
+        )
         logger.info(
             f"MoEBlock: accumulators {self.accumulators}, dispatch group {self.plan.l1.dispatch_group} ({self.plan.note})"
             + (f", the head in {self.row_blocks} row blocks" if self.row_blocks > 1 else "")
@@ -219,6 +224,7 @@ class MoEBlock:
         actual_end: Union[int, ttnn.Tensor, None] = None,
         metadata: Union[tuple, ttnn.Tensor, None] = None,
         chunks: Optional[list] = None,
+        active_chunks: Optional[int] = None,
     ) -> ttnn.Tensor:
         """x: this chip's [1, 1, S/SP, H/TP] bfloat16 TILE, DRAM. Returns the residual's layout (moe_tail's).
 
@@ -227,9 +233,8 @@ class MoEBlock:
         device every call (a trace replays with their values of the moment), or ints (host-written words, eager only);
         or metadata = main's (slot_id, actual_start, actual_end) tensors as they are. The chunk is in main's KV-pad-aware
         rotated layout over the SP rows (chunk-aligned start: the natural order, the first
-        end - start tokens real). Padding tokens are not routed, dispatched, computed by the routed experts or combined,
-        and the head's shared expert and the tail skip the row tiles holding none: the padding row tiles of the output
-        are zero (without a latent; with one, the tail computes them).
+        end - start tokens real). Padding tokens are excluded from routing, dispatch and expert combination.
+        The latent path computes every row in each active block, including padding within a live chunk.
         None: every row is real.
 
         A packed forward (MoEBlockConfig.forward_chunks F, common/prefill/prefill_chunk.py): x holds F chunks, each SP
@@ -237,12 +242,20 @@ class MoEBlock:
         as metadata = the forward's metadata words (one uint32 device tensor: at F = 1 (slot, start, end), above
         {num_chunks, 0} + F records - tt-d-gen's PrefillBatchMetadata as the device holds it), read on device every
         call; or chunks = the forward's PrefillChunks (anything with slot_id / actual_start / actual_end, or
-        (slot, start, end) tuples; empty ones at the tail), written to the block's persistent words (eager only)."""
+        (slot, start, end) tuples; empty ones at the tail), written to the block's persistent words (eager only).
+        An explicit active_chunks selects the chunk-aligned loop and limits it to that prefix in the head and
+        latent tail. With device metadata every chunk after the prefix must be empty on every replay. Omitting
+        the bound runs the entire pack and allows the planner to group chunks in a single iteration."""
         with _zone("MoEBlock forward"):
-            return self._call(x, weights, actual_start, actual_end, metadata, chunks)
+            return self._call(x, weights, actual_start, actual_end, metadata, chunks, active_chunks)
 
-    def _call(self, x, weights, actual_start, actual_end, metadata, chunks) -> ttnn.Tensor:
-        span = self._span(actual_start, actual_end, metadata, chunks)
+    def _call(self, x, weights, actual_start, actual_end, metadata, chunks, active_chunks) -> ttnn.Tensor:
+        span = self._span(actual_start, actual_end, metadata, chunks, active_chunks)
+        if active_chunks is not None:
+            # One static prefix per trace or eager launch, with full-size metadata and strides.
+            assert self.chunk_aligned and "metadata" in span
+            assert 1 <= active_chunks <= self.row_blocks * self.splits
+            span["active_chunks"] = active_chunks
         if self.pad_rows:  # (padding rows: each chip's rows padded up to whole 32 x TP rows; their output dropped)
             if not span:
                 if self.full_words is None:  # (made at the first call: eager - a trace captures them as they are)
@@ -264,13 +277,15 @@ class MoEBlock:
             return y
         return self._forward_splits(x, weights, span)
 
-    def _span(self, actual_start, actual_end, metadata, chunks) -> dict:
+    def _span(self, actual_start, actual_end, metadata, chunks, active_chunks=None) -> dict:
         """the head's padded-forward kwargs: {} (every row real), actual_start / actual_end, or metadata (words)"""
         F = max(1, int(self.resources.config.forward_chunks))
         given = [actual_start is not None or actual_end is not None, metadata is not None, chunks is not None]
         assert sum(given) <= 1, "MoEBlock: actual_start / actual_end, metadata or chunks - one of them"
         if chunks is not None:
             words = forward_words(chunks, F)
+            if active_chunks is not None:
+                assert F > 1 and words[0] <= active_chunks <= F, "MoEBlock: active prefix must cover every live chunk"
             if self.meta_words is None:
                 self.meta_words = self._meta_tensor(words)
             else:
@@ -309,13 +324,24 @@ class MoEBlock:
         # (splits: the whole block a piece of each chip's rows - every piece reads the experts' weights again)
         rows, width = int(x.shape[-2]), int(x.shape[-1])
         r = rows // self.splits
+        # The metadata covers the entire forward. The head and tail take a loop bound
+        # local to this split, and a completely empty split needs no expert weights.
+        active = span.get("active_chunks", self.splits * self.row_blocks)
         outs = []
         for j in range(self.splits):
+            remaining = active - j * self.row_blocks
+            if remaining <= 0:
+                break
+            local_span = dict(span, active_chunks=min(remaining, self.row_blocks)) if "active_chunks" in span else span
             xj = ttnn.slice(x, [0, 0, j * r, 0], [1, 1, (j + 1) * r, width], [1, 1, 1, 1],
                             memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-            outs.append(self._forward(xj, weights, span, split=j))
+            outs.append(self._forward(xj, weights, local_span, split=j))
             ttnn.deallocate(xj)
-        y = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        empty = self.splits - len(outs)
+        zero = ttnn.zeros_like(outs[0]) if empty else None
+        y = ttnn.concat(outs + [zero] * empty, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if zero is not None:
+            ttnn.deallocate(zero)
         for t in outs:
             ttnn.deallocate(t)
         return y

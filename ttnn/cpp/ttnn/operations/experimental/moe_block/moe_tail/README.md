@@ -43,7 +43,9 @@ program; the tensor addresses are fixups the kernels add from their common args,
 (`write_program_addresses`). Counters only count up or are re-armed by their waiters, so traced replays need no reset.
 
 A padded forward (moe_head's `actual_start` / `actual_end` or `metadata`): the all-to-all skips the row tiles with no
-real row and writes zeros to the output's padding row tiles; the latent engine computes every row.
+real row and writes zeros to the output's padding row tiles. The latent engine computes every row of each active
+block. For a chunk-aligned plan, pass the same `active_chunks` prefix as the head. The writer zeros the rest of
+the output so the residual retains its packed shape.
 
 ## Tests
 

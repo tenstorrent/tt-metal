@@ -174,7 +174,7 @@ void process_row_block(uint32_t block, const FabricPortStagerArgs& args) {
             }
         }
     }
-    if constexpr (row_block::BLOCKS > 1) {
+    if constexpr (row_block::CAPACITY > 1) {
         if (packets_pushed % packets_per_group) {  // (row blocks: the last group padded - the next block's gather
                                                    // writes whole groups from here)
             cb_reserve_back(0, (packets_per_group - packets_pushed % packets_per_group) * tiles_per_packet);

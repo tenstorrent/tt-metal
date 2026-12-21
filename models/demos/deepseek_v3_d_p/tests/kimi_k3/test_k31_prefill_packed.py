@@ -36,10 +36,10 @@ counterparts of `test_k3_prefill_multiuser.py`, with the index cache compared be
 * test_k31_real_moe_packed_traced_matches_eager: the traced-against-eager check on layers 0-4 with the model's own
   LatentMoE (the MoE block) on random weights, on the 4x4 stage, at two and at four chunks per forward. Four
   2,560-token chunks are the production forward: 2,560 MoE rows per SP chip, all of them real in one forward of the
-  schedule.
+  schedule. Partial forwards also run against a full-loop control.
+* test_k31_real_moe_packed_eager_warmup: a fresh eager runtime with one MoE layer, before any trace warmup.
 
-Synthetic weights. Every test but the last runs the dense-FFN stand-in for the MoE (synthetic.py): the MoE is K3's,
-covered by the K3 test, which needs the checkpoint's TTNN weight cache.
+Synthetic weights. Tests outside the real MoE cases use the dense-FFN stand-in from synthetic.py.
 """
 
 import gc
@@ -82,7 +82,7 @@ from models.demos.deepseek_v3_d_p.tt.kimi_k3.residual import PlainResidualStream
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import GateComputeMode
-from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import to_mesh_order
+from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, to_mesh_order
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import TtMoEBlockFfn, release_blocks
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3_1 import KimiK31Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
@@ -226,6 +226,10 @@ def _schedule4_full(mesh_device):
         [c if c.is_empty else PrefillChunk(c.slot_id, c.actual_start + C, c.actual_end + C) for c in chunks]
         for chunks in forwards
     ]
+    # Replay the two-chunk trace with a ragged first chunk followed by a full one.
+    # This is user 0's final chunk. Dropping its padding must not shift user 3's rows.
+    lengths[0] -= C - 705
+    later[-2][0] = PrefillChunk(0, 6 * C, 6 * C + 705)
     return [n + C for n in lengths], [[PrefillChunk(u, 0, C) for u in range(len(lengths))]] + later
 
 
@@ -612,7 +616,7 @@ def _assert_skip_captures(rt):
 
 def _count_moe_picks(monkeypatch):
     """Wrap the MoE block FFN to read, after every eager packed MoE call, how many (row, expert) picks its planner
-    counted: each chip's own experts' slice of the head's per-expert counts, summed over the mesh. A list, one total
+    counted: each chip's own experts' slice of the head's per-expert counts, summed over the mesh. A list of (chunks, picks)
     per MoE call. For a block that runs its forward in one call (`_assert_moe_runs_in_one_call`): with splits the
     head's counts hold the last split only."""
     calls = []
@@ -620,11 +624,18 @@ def _count_moe_picks(monkeypatch):
 
     def counting(self, x, *args, chunks=None, forward_chunks=None, **kwargs):
         assert chunks is not None, "this hook reads eager packed forwards only"
+        assert forward_chunks == len(chunks)
         y = call(self, x, *args, chunks=chunks, forward_chunks=forward_chunks, **kwargs)
         chips = self.mesh.get_num_devices()
         sp = tuple(self.mesh.shape)[self.options.sp_axis]
-        block = self._block(int(x.shape[-2]) * sp, forward_chunks if forward_chunks is not None else len(chunks))
+        assert x.shape[-2] * sp == stage_layout(self.mesh).chunk * forward_chunks
+        block = self._block(int(x.shape[-2]) * sp, forward_chunks)
         assert block.splits == 1, f"layer {self.layer_idx}: the MoE block ran as {block.splits} splits"
+        active = kwargs["active_chunks"]
+        if active == forward_chunks == 4:
+            assert block.last_head.row_blocks == 2, "full K3.1 prefill should group two chunks per iteration"
+        elif active < forward_chunks:
+            assert block.last_head.row_blocks == forward_chunks
         epc = self.dims.num_experts // chips
         # Device i holds the block's chip order[i] (the identity with SP on axis 0), experts
         # [order[i] * epc, (order[i] + 1) * epc).
@@ -632,11 +643,37 @@ def _count_moe_picks(monkeypatch):
         total = 0
         for i, d in enumerate(ttnn.get_device_tensors(block.last_head.counts)):
             total += int(ttnn.to_torch(d).reshape(-1)[order[i] * epc : (order[i] + 1) * epc].to(torch.int64).sum())
-        calls.append(total)
+        calls.append((active, total))
         return y
 
     monkeypatch.setattr(TtMoEBlockFfn, "__call__", counting)
     return calls
+
+
+def _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkeypatch):
+    """All active rows must match the same plan running every row block, even after a longer replay."""
+    layout = stage_layout(mesh_device)
+    sp = mesh_device.shape[layout.sp_axis]
+    capacity = model.forward_chunks
+    call = MoEBlock.__call__
+
+    def run_all_blocks(self, x, weights, **kwargs):
+        # An explicit bound keeps the one-chunk layout, so only the loop limit changes.
+        kwargs["active_chunks"] = capacity
+        return call(self, x, weights, **kwargs)
+
+    for active in reversed(range(1, capacity)):
+        chunks = [PrefillChunk(0, 0, 705)]
+        chunks.extend(PrefillChunk(i, 0, layout.chunk) for i in range(1, active))
+        chunks += [PrefillChunk(0, 0, 0)] * (capacity - active)
+        # Both runs start at zero, resetting the slots' carries.
+        small = _forward(model, caches, mesh_device, chunks, streams)
+        with monkeypatch.context() as patch:
+            patch.setattr(MoEBlock, "__call__", run_all_blocks)
+            full = _forward(model, caches, mesh_device, chunks, streams)
+        for k, chunk in enumerate(chunks[:active]):
+            a, b = (_chunk_rows(out, k, capacity, chunk, sp, layout.chunk) for out in (small, full))
+            assert torch.isfinite(a).all() and torch.equal(a, b), f"{active} active chunks, chunk {k} vs full loop"
 
 
 def _assert_moe_runs_in_one_call(model, mesh_device, forward_chunks):
@@ -647,7 +684,9 @@ def _assert_moe_runs_in_one_call(model, mesh_device, forward_chunks):
     tokens = forward_chunks * layout.chunk
     for layer in model.layers:
         if getattr(layer, "moe_block", False):
+            assert len(layer.ffn._by_block) == len(layer.ffn._heads) == len(layer.ffn._routed_w) == 1
             block = layer.ffn._block(tokens, forward_chunks)
+            assert block.row_blocks == forward_chunks
             assert block.splits == 1, (
                 f"layer {layer.layer_idx}: the MoE block does not fit a forward of {forward_chunks} chunks "
                 f"({tokens // mesh_device.shape[layout.sp_axis]} rows per SP chip) in one call; it runs as "
@@ -798,8 +837,12 @@ def _traced_matches_eager(
             del picks[:]
             eager_forward(ref, lambda s: s - num_users, **refs_of(ref, lambda s: s - num_users))
             if real_moe:
-                want = sum(c.actual_end - c.actual_start for c in chunks) * KimiK31Config.NUM_EXPERTS_PER_TOKEN
-                logger.info(f"[moe picks] eager forward {f}: the planner counted {picks} per MoE call, want {want}")
+                active = sum(not c.is_empty for c in chunks)
+                want = (
+                    active,
+                    sum(c.actual_end - c.actual_start for c in chunks) * KimiK31Config.NUM_EXPERTS_PER_TOKEN,
+                )
+                logger.info(f"[moe picks] eager forward {f}: (chunks, picks) per MoE call {picks}, want {want}")
                 assert len(picks) == moe_layers, f"eager forward {f}: {len(picks)} MoE calls, {moe_layers} MoE layers"
                 if picks != [want] * moe_layers:
                     failures.append(f"eager forward {f}: MoE picks per call {picks}, want {want}")
@@ -828,6 +871,8 @@ def _traced_matches_eager(
             cross = _pcc(state[(kv_layer, "kvpe")][0], state[(kv_layer, "kvpe")][3])
             assert cross < DISTINCT_USERS_MAX_PCC, f"users A and D hold the same KV (PCC {cross:.6f})"
         assert not failures, f"[traced] {len(failures)} mismatch(es):\n" + "\n".join(failures)
+        if real_moe:
+            _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkeypatch)
     finally:
         _release_runtimes([(rt, caches)])
         if real_moe:
@@ -918,6 +963,48 @@ def test_k31_real_moe_packed_traced_matches_eager(mesh_device, device_params, fo
     (MoEBlock: "... does not fit in one call") at the stack's first forward, inside compile()."""
     schedule = _schedule if forward_chunks == 2 else _schedule4_full
     _traced_matches_eager(mesh_device, device_params, schedule, REAL_MOE_LAYERS, KimiK31Config, monkeypatch)
+
+
+@pytest.mark.timeout(1200)
+@pytest.mark.parametrize("mesh_device, device_params", REAL_MOE_PLACEMENTS, indirect=["mesh_device", "device_params"])
+@pytest.mark.parametrize("forward_chunks", [3, 4])
+def test_k31_real_moe_packed_eager_warmup(mesh_device, device_params, forward_chunks, monkeypatch):
+    """Warm the full pack first, as eager serving does, then use all occupancies without compiling on demand."""
+    mesh_device.enable_program_cache()
+    chunk = stage_layout(mesh_device).chunk
+    sd = synthetic_state_dict(0, 2, moe_chips=mesh_device.get_num_devices())
+    rt, caches = _runtime(
+        mesh_device,
+        device_params,
+        sd,
+        0,
+        2,
+        2,
+        forward_chunks,
+        False,
+        forward_chunks=forward_chunks,
+        model_cfg=KimiK31Config,
+    )
+    try:
+        rt.compile(caches)
+        _assert_moe_runs_in_one_call(rt.model, mesh_device, forward_chunks)
+        programs = mesh_device.num_program_cache_entries()
+        streams = _streams(forward_chunks, chunk)
+        picks = _count_moe_picks(monkeypatch)
+        full_chunks = [(chunk,) * n for n in range(1, forward_chunks + 1)]
+        for sizes in [(705, chunk), (1344,), *full_chunks, (1,)]:
+            chunks = [PrefillChunk(i, 0, size) for i, size in enumerate(sizes)]
+            chunks += [PrefillChunk(0, 0, 0)] * (forward_chunks - len(sizes))
+            tokens = _chunk_tokens(chunks, streams, lambda s: s, chunk)
+            picks.clear()
+            rt.prefill_forward(rt.make_forward_input(tokens, [0] * forward_chunks), caches, chunks)
+            assert picks == [(len(sizes), sum(sizes) * KimiK31Config.NUM_EXPERTS_PER_TOKEN)]
+        ttnn.synchronize_device(mesh_device)
+        assert mesh_device.num_program_cache_entries() == programs, "an eager request compiled a program"
+        _assert_partial_moe_matches_full(rt.model, caches, mesh_device, streams, monkeypatch)
+    finally:
+        _release_runtimes([(rt, caches)])
+        release_blocks(mesh_device)
 
 
 @pytest.mark.timeout(3600)
