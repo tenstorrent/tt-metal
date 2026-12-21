@@ -95,10 +95,12 @@ def _make_exact_block_mask_tensor(mask_1d: torch.Tensor, nb_pad: int, device) ->
     )
 
 
-def _make_density_stats_tensor(H: int, nb_pad: int, device) -> ttnn.Tensor:
-    """Allocate contention-free ``[1, H, nb_pad, 1]`` uint32 ROW_MAJOR DRAM tensor for per-(head, Q-block) exact counts."""
+def _make_density_stats_tensor(device) -> ttnn.Tensor:
+    """Allocate per-core ``[1, 1, num_cores, 2]`` uint32 ROW_MAJOR DRAM tensor holding ``(kept_cells, total_cells)``."""
+    grid = device.compute_with_storage_grid_size()
+    num_cores = grid.x * grid.y
     return ttnn.from_torch(
-        torch.zeros((1, H, nb_pad, 1), dtype=torch.int32),
+        torch.zeros((1, 1, num_cores, 2), dtype=torch.int32),
         dtype=ttnn.uint32,
         layout=ttnn.ROW_MAJOR_LAYOUT,
         device=device,
@@ -532,7 +534,7 @@ def test_sol_sdpa_determinism_and_density(device):
     tt_q = _upload_tile(q, device, ttnn.bfloat16)
     tt_k = _upload_tile(k, device, ttnn.bfloat16)
     tt_v = _upload_tile(v, device, ttnn.bfloat16)
-    t_stats = _make_density_stats_tensor(H, nb_pad, device)
+    t_stats = _make_density_stats_tensor(device)
 
     tt_out_1 = _call_sol_sdpa(
         device, tt_q, tt_k, tt_v, seq_len=seq_len, head_dim=D, tau=1.0, band=1, density_stats=t_stats
@@ -554,8 +556,10 @@ def test_sol_sdpa_determinism_and_density(device):
         max_rel_rmse=HIFI2_MAX_REL_RMSE,
     )
 
-    measured_exact = stats_1[0, :, :nb, 0].sum().item()
-    measured_density = measured_exact / float(H * nb * nb)
+    measured_exact = stats_1[0, 0, :, 0].sum().item()
+    measured_total = stats_1[0, 0, :, 1].sum().item()
+    assert measured_total == H * nb * nb, f"Expected total_cells={H * nb * nb}, got {measured_total}"
+    measured_density = measured_exact / float(measured_total)
     logger.info(f"[sol_sdpa density] device={measured_density:.4f}, ref={ref['density']:.4f}")
     assert abs(measured_density - ref["density"]) <= 0.02, (
         f"density_stats mismatch: device={measured_density:.4f} vs ref={ref['density']:.4f}"
