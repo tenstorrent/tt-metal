@@ -12,8 +12,8 @@ import torch
 from safetensors import safe_open
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
-from models.demos.deepseek_v3_d_p.tests.test_flash41_front import _host
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter import FlashMoEDims
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import INNER, load_experts
@@ -98,7 +98,7 @@ def test_shared_flash_experts(mesh_device):
 
     for _ in range(2):
         initial = run()
-    baseline = _host(initial).float()
+    baseline = gather_rows(initial).float()
     error = (baseline - target).norm() / target.norm()
     corr = torch.corrcoef(torch.stack([baseline.flatten(), target.flatten()]))[0, 1]
     print(f"[SC1] shared expert PCC {corr.item()} relative L2 {error.item()}", flush=True)
@@ -112,13 +112,13 @@ def test_shared_flash_experts(mesh_device):
         for end in (5120, 640, 64, 0, 5120):
             ttnn.copy_host_to_device_tensor(bounds(end), span)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-            observed = _host(out).float()
+            observed = gather_rows(out).float()
             assert torch.equal(observed[:end], baseline[:end])
             assert not observed[end:].count_nonzero()
         # Queued replays must preserve the full result after the padded requests.
         for _ in range(2):
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=False)
         ttnn.synchronize_device(mesh)
-        assert torch.equal(_host(out).float(), baseline)
+        assert torch.equal(gather_rows(out).float(), baseline)
     finally:
         ttnn.release_trace(mesh, trace)

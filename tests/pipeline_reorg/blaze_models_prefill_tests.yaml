@@ -1483,12 +1483,14 @@
 
 
 # ===== DeepSeek-V4.1-Flash, one Galaxy ================================================================
+# Opt in until the 752 GB weight cache and calibrated reference are staged on the CI pool.
 # Opt-in until calibrated references and packed weights are staged on the CI pool.
 - name: "(DeepSeek-V4.1-Flash) prefill accuracy + determinism 55k@5k, eager, SC1"
   fabric_profile: torus_xy
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh regression eager
   test_type: flash41_sc1_regression
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 25
@@ -1505,6 +1507,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh timing trace
   test_type: flash41_sc1_timing
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 25
@@ -1520,6 +1523,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh probes trace
   test_type: flash41_sc1_probes_trace
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 25
@@ -1535,6 +1539,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh probes eager
   test_type: flash41_sc1_probes_eager
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 25
@@ -1550,6 +1555,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh components
   test_type: flash41_sc1_components
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 25
@@ -1566,6 +1572,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh isolation
   test_type: flash41_sc1_isolation
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 25
@@ -1582,6 +1589,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh comparison
   test_type: flash41_sc1_comparison
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 50
@@ -1598,6 +1606,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh scenarios trace
   test_type: flash41_sc1_scenarios_trace
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 45
@@ -1614,6 +1623,7 @@
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh scenarios eager
   test_type: flash41_sc1_scenarios_eager
   test_group: flash41_sc1
+  opt_in: true
   skus:
     bh_sc1:
       timeout: 45
