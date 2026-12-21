@@ -41,6 +41,7 @@ ttml::metal::ops::sdpa_bw::device::SDPABackwardKVDeviceOperation::tensor_return_
     const float dropout_probability = 0.0F,
     const ttml::metal::ops::sdpa_bw::device::kv::SDPABackwardKVOutputs& outputs = {},
     const std::optional<ttnn::Tensor>& preallocated_grad_key = std::nullopt,
-    const std::optional<ttnn::Tensor>& preallocated_grad_value = std::nullopt);
+    const std::optional<ttnn::Tensor>& preallocated_grad_value = std::nullopt,
+    const ttml::metal::SDPASequenceRange& seq_range = {});
 
 }  // namespace ttnn::prim

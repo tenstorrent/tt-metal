@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/sdpa_seq_range.hpp"
 #include "metal/common/sdpa_work_split.hpp"
 #include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
@@ -22,10 +23,14 @@ struct SDPAForwardShape {
     uint32_t batch;
     uint32_t q_heads;
     uint32_t kv_heads;
-    uint32_t St;   // query sequence tiles
-    uint32_t Kt;   // key/value sequence tiles; equals St when the mask is causal
-    uint32_t qWt;  // Q/K inner-dim tiles
-    uint32_t vWt;  // V inner-dim tiles
+    uint32_t St;             // active query sequence tiles
+    uint32_t Kt;             // active key/value sequence tiles; equals St when the mask is causal
+    uint32_t St_stride;      // full query tensor sequence tiles (DRAM stride per head)
+    uint32_t q_tile_offset;  // starting Q tile-row inside the full tensor
+    uint32_t Kt_stride;      // full key/value tensor sequence tiles (DRAM stride per kv head)
+    uint32_t k_tile_offset;  // starting K/V tile-row inside the full tensor
+    uint32_t qWt;            // Q/K inner-dim tiles
+    uint32_t vWt;            // V inner-dim tiles
     AttentionMaskType mask_type;
     bool has_gate;
     bool return_intermediates;
@@ -39,7 +44,8 @@ SDPAForwardShape shape_of(
     const ttnn::Tensor& value,
     AttentionMaskType mask_type,
     bool has_gate,
-    bool return_intermediates);
+    bool return_intermediates,
+    const SDPASequenceRange& seq_range = {});
 
 // Reader runtime args: the buffer addresses first, then the work list.
 constexpr uint32_t kReaderArgQuery = 0U;

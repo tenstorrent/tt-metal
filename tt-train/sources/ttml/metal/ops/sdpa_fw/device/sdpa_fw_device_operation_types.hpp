@@ -5,6 +5,7 @@
 #pragma once
 
 #include "metal/common/const_utils.hpp"
+#include "metal/common/sdpa_seq_range.hpp"
 #include "metal/ops/sdpa_fw/sdpa_fw_program_config.hpp"
 #include "metal/ttnn_all_includes.hpp"
 
@@ -16,6 +17,7 @@ struct SDPAForwardParams {
     float dropout_probability{0.0F};
     bool has_gate{false};
     SDPAForwardProgramConfig program_config{};
+    SDPASequenceRange seq_range{};
 };
 
 struct SDPAForwardInputs {

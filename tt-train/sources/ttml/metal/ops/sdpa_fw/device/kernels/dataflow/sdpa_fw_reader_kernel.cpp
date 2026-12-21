@@ -38,12 +38,16 @@ void kernel_main() {
     constexpr uint32_t Sk_chunk_t = get_compile_time_arg_val(5);       // K/V tiles per inner-loop step
     constexpr uint32_t Sq_chunk_t = get_compile_time_arg_val(6);       // query tile-rows per Q chunk
     constexpr uint32_t heads_per_item = get_compile_time_arg_val(7);   // Q heads stacked in one item
-    constexpr uint32_t Kt = get_compile_time_arg_val(8);               // (key/value S / TILE_H); equals Ht when causal
+    constexpr uint32_t Kt = get_compile_time_arg_val(8);               // active key/value S / TILE_H
+    constexpr uint32_t Ht_stride = get_compile_time_arg_val(9);        // full query tensor S / TILE_H
+    constexpr uint32_t q_tile_offset = get_compile_time_arg_val(10);   // starting Q tile-row
+    constexpr uint32_t Kt_stride = get_compile_time_arg_val(11);       // full key/value tensor S / TILE_H
+    constexpr uint32_t k_tile_offset = get_compile_time_arg_val(12);   // starting K/V tile-row
     constexpr uint32_t q_num_chunks = Ht / Sq_chunk_t;
     constexpr uint32_t k_tiles = Sk_chunk_t * qWt;                             // K tiles of one step
     constexpr uint32_t v_tiles = Sk_chunk_t * vWt;                             // V tiles of one step
     [[maybe_unused]] constexpr uint32_t mask_tiles = Sq_chunk_t * Sk_chunk_t;  // arbitrary mask tiles of one step
-    constexpr auto query_args = TensorAccessorArgs<9>();
+    constexpr auto query_args = TensorAccessorArgs<13>();
     constexpr auto key_args = TensorAccessorArgs<query_args.next_compile_time_args_offset()>();
     constexpr auto value_args = TensorAccessorArgs<key_args.next_compile_time_args_offset()>();
     [[maybe_unused]] constexpr auto mask_args = TensorAccessorArgs<value_args.next_compile_time_args_offset()>();
@@ -74,7 +78,8 @@ void kernel_main() {
         cb_reserve_back(cb, heads_per_item * tiles_per_head);
         uint32_t l1_addr = get_write_ptr(cb);
         for (uint32_t h = 0; h < heads_per_item; ++h) {
-            const uint32_t start_idx = ((w.batch * q_heads + w.head0 + h) * Ht + w.first_row_tile) * Wt;
+            const uint32_t start_idx =
+                ((w.batch * q_heads + w.head0 + h) * Ht_stride + q_tile_offset + w.first_row_tile) * Wt;
             for (uint32_t t = 0; t < tiles_per_head; ++t) {
                 noc_async_read_page(start_idx + t, addr_gen, l1_addr);
                 l1_addr += tile_bytes;
@@ -92,8 +97,8 @@ void kernel_main() {
         read_stacked_rows(cb_query, query_address_generator, qWt, w);
 
         const uint32_t kv_group_idx = w.head0 / heads_per_group;
-        const uint32_t key_offset = (w.batch * num_of_groups + kv_group_idx) * qWt * Kt;
-        const uint32_t value_offset = (w.batch * num_of_groups + kv_group_idx) * vWt * Kt;
+        const uint32_t key_offset = ((w.batch * num_of_groups + kv_group_idx) * Kt_stride + k_tile_offset) * qWt;
+        const uint32_t value_offset = ((w.batch * num_of_groups + kv_group_idx) * Kt_stride + k_tile_offset) * vWt;
 
         // Each step pushes K as soon as it lands, so the compute kernel starts QK^T while the step's mask
         // tiles and V are still in flight; those are issued together and waited for once.

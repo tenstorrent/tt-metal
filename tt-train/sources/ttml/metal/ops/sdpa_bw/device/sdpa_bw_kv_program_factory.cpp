@@ -178,8 +178,10 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
     // Each row corresponds to a group in K and V, and all associated heads in Q
     // TODO[improvement](vmelnykov): explore splitting work over cores using assumption that attn_mask is
     // causal(triangular).
-    const uint32_t St = qS / tt::constants::TILE_HEIGHT;  // num of tiles in seq len dim
-    const uint32_t Kt = kS / tt::constants::TILE_HEIGHT;  // num of tiles in key/value seq len dim (rows of dK/dV)
+    const ResolvedSDPASequenceRange resolved = resolve_and_validate_seq_range(
+        qS / tt::constants::TILE_HEIGHT, kS / tt::constants::TILE_HEIGHT, args.seq_range, args.mask_type);
+    const uint32_t St = resolved.St_active;  // active query tiles
+    const uint32_t Kt = resolved.Kt_active;  // active key/value tiles (rows of dK/dV)
     const uint32_t NC = kB * kNH;
     const uint32_t total_rows_to_process =
         NC * Kt;                    // total rows to process = batch_size * kv_heads * num_tiles_in_key_seq_len
@@ -385,13 +387,17 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
 
     // Reader compile-time arguments
     std::vector<uint32_t> reader_compile_args = {
-        qWt,              // 0: Q/K width in tiles (Q@K^T path)
-        kWt,              // 1: key width in tiles (K read)
-        vWt,              // 2: value/dO/O width in tiles
-        St,               // 3: sequence length in tiles
-        qNH,              // 4: number of query heads
-        heads_per_group,  // 5: heads per group
-        Kt,               // 6: key/value sequence length in tiles
+        qWt,                     // 0: Q/K width in tiles (Q@K^T path)
+        kWt,                     // 1: key width in tiles (K read)
+        vWt,                     // 2: value/dO/O width in tiles
+        St,                      // 3: active query sequence length in tiles
+        qNH,                     // 4: number of query heads
+        heads_per_group,         // 5: heads per group
+        Kt,                      // 6: active key/value sequence length in tiles
+        resolved.St_full,        // 7: full query tensor sequence length in tiles (DRAM stride)
+        resolved.q_tile_offset,  // 8: starting Q tile-row inside the full tensor
+        resolved.Kt_full,        // 9: full key/value tensor sequence length in tiles (DRAM stride)
+        resolved.k_tile_offset,  // 10: starting K/V tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(grad_output_buffer).append_to(reader_compile_args);
     tt::tt_metal::TensorAccessorArgs(query_buffer).append_to(reader_compile_args);
@@ -407,11 +413,13 @@ tt::tt_metal::ProgramDescriptor SDPABackwardKVProgramFactory::create_descriptor(
 
     // Writer compile-time arguments
     std::vector<uint32_t> writer_compile_args = {
-        kWt,             // 0: key width in tiles (grad_K)
-        vWt,             // 1: value width in tiles (grad_V)
-        Kt,              // 2: key/value sequence length in tiles (the rows this op writes)
-        qNH,             // 3: number of query heads
-        heads_per_group  // 4: heads per group
+        kWt,                     // 0: key width in tiles (grad_K)
+        vWt,                     // 1: value width in tiles (grad_V)
+        Kt,                      // 2: active key/value sequence length in tiles (the rows this op writes)
+        qNH,                     // 3: number of query heads
+        heads_per_group,         // 4: heads per group
+        resolved.Kt_full,        // 5: full key/value tensor sequence length in tiles (DRAM stride)
+        resolved.k_tile_offset,  // 6: starting K/V tile-row inside the full tensor
     };
     tt::tt_metal::TensorAccessorArgs(grad_key_buffer).append_to(writer_compile_args);
     tt::tt_metal::TensorAccessorArgs(grad_value_buffer).append_to(writer_compile_args);
@@ -587,14 +595,17 @@ void SDPABackwardKVProgramFactory::override_runtime_arguments(
     const auto* grad_key_buffer = get_buffer_or_null(grad_key);
     const auto* grad_value_buffer = get_buffer_or_null(grad_value);
 
-    // The work is K/V rows, as in create_descriptor(): one per K/V head and tile row of the key/value sequence.
+    // The work is active K/V rows, as in create_descriptor(): one per K/V head and active tile row of K/V.
+    const auto [qB, qNH, qS, qEmbd] = tensor_args.query.padded_shape().to_array_4D();
     const auto [kB, kNH, kS, kEmbd] = tensor_args.key.padded_shape().to_array_4D();
+    const ResolvedSDPASequenceRange resolved = resolve_and_validate_seq_range(
+        qS / tt::constants::TILE_HEIGHT,
+        kS / tt::constants::TILE_HEIGHT,
+        operation_attributes.seq_range,
+        operation_attributes.mask_type);
     const auto grid = tensor_args.query.device()->compute_with_storage_grid_size();
     const RowSplit row_split = choose_row_split(
-        operation_attributes.mask_type,
-        kS / tt::constants::TILE_HEIGHT,
-        kB * kNH,
-        static_cast<uint32_t>(grid.x * grid.y));
+        operation_attributes.mask_type, resolved.Kt_active, kB * kNH, static_cast<uint32_t>(grid.x * grid.y));
 
     auto& reader_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kReaderKernel);
     auto& writer_runtime_args = tt::tt_metal::GetRuntimeArgs(program, kWriterKernel);
