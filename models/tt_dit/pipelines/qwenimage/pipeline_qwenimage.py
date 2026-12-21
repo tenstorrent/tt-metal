@@ -29,7 +29,7 @@ from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConf
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, submesh_shape
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, build_device_params, build_pipeline_config
+from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, fabric_params
 from models.tt_dit.pipelines.qwenimage.text_encoder import (
     EDIT_FORMAT,
     EDIT_PLUS_FORMAT,
@@ -155,7 +155,6 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "topology": ttnn.Topology.Linear,
         "resolutions": ((1024, 1024),),
         "offload_vision_tower": True,
-        "edit": False,
     },
     (4, 8): {
         "cfg": (2, 1),
@@ -167,7 +166,6 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "topology": ttnn.Topology.Linear,
         "resolutions": None,
         "offload_vision_tower": False,
-        "edit": False,
     },
 }
 
@@ -182,7 +180,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "topology": ttnn.Topology.Linear,
         "resolutions": None,
         "offload_vision_tower": False,
-        "edit": False,
     },
     (2, 4): {
         "cfg": (2, 0),
@@ -194,7 +191,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "topology": ttnn.Topology.Linear,
         "resolutions": None,
         "offload_vision_tower": False,
-        "edit": False,
     },
     (4, 8): {
         "cfg": (2, 1),
@@ -206,7 +202,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "topology": ttnn.Topology.Linear,
         "resolutions": None,
         "offload_vision_tower": False,
-        "edit": False,
     },
 }
 
@@ -388,18 +383,13 @@ class QwenImagePipeline(PipelineAPIMixin):
 
     @classmethod
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        """The shape's settings for `QwenImagePipelineConfig.default`, with `overrides` on top."""
-        return build_pipeline_config(
-            mesh_shape,
-            overrides,
-            wh=_PRESETS_WH,
-            bh=_PRESETS_BH,
-            pipeline=cls,
-            consumer=QwenImagePipelineConfig.default,
-        )
+        presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        if tuple(mesh_shape) not in presets:
+            raise ValueError(f"{cls.__name__} has no preset for a {tuple(mesh_shape)} mesh")
+        return {**presets[tuple(mesh_shape)], **overrides}
 
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None) -> dict:
         """The device params with the shape's warm-up trace region (the edit one with ``edit``)."""
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_shape)
@@ -408,7 +398,7 @@ class QwenImagePipeline(PipelineAPIMixin):
         else:
             sizes = _WH_EDIT_TRACE_REGION_SIZES if pipeline_config.get("edit", False) else _WH_TRACE_REGION_SIZES
             trace_region_size = sizes[tuple(mesh_shape)]
-        return build_device_params(mesh_shape, pipeline_config, {"trace_region_size": trace_region_size}, overrides)
+        return {"trace_region_size": trace_region_size, **fabric_params(mesh_shape, pipeline_config["topology"])}
 
     @classmethod
     def create_pipeline(
