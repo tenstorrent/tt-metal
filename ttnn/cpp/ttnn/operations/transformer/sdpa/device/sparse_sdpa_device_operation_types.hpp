@@ -41,6 +41,9 @@ struct SparseSDPAInputs {
     Tensor indices;  // [1, 1, S, TOPK] uint32 ROW_MAJOR  (0xFFFFFFFF = masked)
     // [1, 1, 1, H] ROW_MAJOR BF16; scaled like QK.
     std::optional<Tensor> attention_sink;
+    std::optional<Tensor> history;  // When present, kv holds the window at the start of the logical row range.
+
+    uint32_t kv_rows() const { return kv.logical_shape()[2] + (history ? history->logical_shape()[2] : 0u); }
 };
 
 }  // namespace ttnn::prim

@@ -630,7 +630,10 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     // Indexed KV cache: the gather page ids are offset by cache_batch_idx * T to select the cache's batch
     // slot (0 when not indexed). The cache-hit override re-derives this from the current attrs/tensor T.
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
-    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    const uint32_t window_rows = t.history ? t.kv.logical_shape()[2] : 0u;
+    reader_desc.named_compile_time_args.emplace_back("window_rows", window_rows);
+    writer_desc.named_compile_time_args.emplace_back("window_rows", window_rows);
+    const uint32_t kv_rows = t.kv_rows();
     reader_desc.emplace_common_runtime_args(
         {t.q.mesh_tensor(), t.kv.mesh_tensor(), t.indices.mesh_tensor(), kv_batch_page_offset, kv_rows});
     writer_desc.emplace_common_runtime_args(
@@ -640,6 +643,13 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          d.use_attention_sink ? t.attention_sink->buffer() : nullptr,
          t.q.buffer(),
          kv_rows});
+    for (auto* kernel : {&reader_desc, &writer_desc}) {
+        if (t.history) {
+            kernel->emplace_common_runtime_args({t.history->mesh_tensor()});
+        } else {
+            kernel->emplace_common_runtime_args({0u});
+        }
+    }
     TT_FATAL(
         reader_desc.common_runtime_args.size() == ::sparse_sdpa::reader_common_arg::END &&
             writer_desc.common_runtime_args.size() == ::sparse_sdpa::writer_common_arg::END,
@@ -749,8 +759,10 @@ void SparseSDPAOperation::SparseSDPAProgramFactory::override_runtime_arguments(
     writer_args[::sparse_sdpa::writer_common_arg::ATTENTION_SINK_ADDRESS] =
         t.attention_sink.has_value() ? t.attention_sink->mesh_buffer().address() : 0u;
     writer_args[::sparse_sdpa::writer_common_arg::Q_ADDRESS] = t.q.mesh_buffer().address();
-    // kv's length rides on runtime args (it is not hashed for an interleaved kv) and bounds the KV staging.
-    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    const uint32_t history_addr = t.history ? t.history->mesh_buffer().address() : 0u;
+    reader_args[::sparse_sdpa::reader_common_arg::HISTORY_ADDRESS] = history_addr;
+    writer_args[::sparse_sdpa::writer_common_arg::HISTORY_ADDRESS] = history_addr;
+    const uint32_t kv_rows = t.kv_rows();
     reader_args[::sparse_sdpa::reader_common_arg::KV_ROWS] = kv_rows;
     writer_args[::sparse_sdpa::writer_common_arg::KV_ROWS] = kv_rows;
 }
