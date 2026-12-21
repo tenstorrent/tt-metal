@@ -44,27 +44,6 @@ bool on_synced_channel(
     });
 }
 
-// Returns whether this eth core is the transmitter or the receiver of a link the profiler syncs, or None if it is on no
-// synced link.
-kernel_profiler::LinkSyncRole role_of(
-    const tt::Cluster& cluster,
-    const tt_fabric::ControlPlane& control_plane,
-    ChipId chip,
-    const CoreCoord& eth_logical) {
-    const auto& connections = cluster.get_ethernet_connections();
-    const auto on_chip = connections.find(chip);
-    if (on_chip == connections.end() ||
-        !on_chip->second.contains(cluster.get_soc_desc(chip).logical_eth_core_to_chan_map.at(eth_logical))) {
-        return kernel_profiler::LinkSyncRole::None;
-    }
-    const auto [peer, peer_eth] = cluster.get_connected_ethernet_core(std::make_tuple(chip, eth_logical));
-    if (!on_synced_channel(cluster, &control_plane, static_cast<uint32_t>(chip), eth_logical) ||
-        !on_synced_channel(cluster, &control_plane, static_cast<uint32_t>(peer), peer_eth)) {
-        return kernel_profiler::LinkSyncRole::None;
-    }
-    return chip < peer ? kernel_profiler::LinkSyncRole::Transmitter : kernel_profiler::LinkSyncRole::Receiver;
-}
-
 }  // namespace
 
 std::vector<Link> links_between(
@@ -93,8 +72,13 @@ uint32_t l1_addr(const Hal& hal) {
            sizeof(kernel_profiler::LinkSyncL1);
 }
 
+uint32_t slots_addr(const Hal& hal) {
+    return l1_addr(hal) + sizeof(kernel_profiler::LinkSyncL1) - kernel_profiler::kLinkSyncSlotBytes;
+}
+
 uint32_t router_l1_limit(const tt_fabric::FabricContext& fabric, uint32_t router_limit) {
-    return can_capture(fabric.get_hal(), fabric.get_rtoptions()) ? l1_addr(fabric.get_hal()) : router_limit;
+    const Hal& hal = fabric.get_hal();
+    return hal.get_arch() == tt::ARCH::BLACKHOLE ? std::min(router_limit, slots_addr(hal)) : router_limit;
 }
 
 std::unordered_map<std::string, uint32_t> compile_args(
@@ -105,31 +89,8 @@ std::unordered_map<std::string, uint32_t> compile_args(
         {"LINK_SYNC_CHECK", sync_check ? 1u : 0u}};
 }
 
-void add_router_compile_args(
-    const tt_fabric::FabricContext& fabric,
-    bool services_receiver_channels,
-    const tt_fabric::FabricNodeId& node,
-    const CoreCoord& eth_logical,
-    std::unordered_map<std::string, uint32_t>& named_args) {
-    const Hal& hal = fabric.get_hal();
-    const llrt::RunTimeOptions& rtoptions = fabric.get_rtoptions();
-    if (hal.get_arch() != tt::ARCH::BLACKHOLE || !rtoptions.get_streaming_profiler_enabled()) {
-        return;
-    }
-    auto role = kernel_profiler::LinkSyncRole::None;
-    if (services_receiver_channels && can_capture(hal, rtoptions)) {
-        const tt_fabric::ControlPlane& control_plane = fabric.get_control_plane();
-        role = role_of(
-            fabric.get_cluster(),
-            control_plane,
-            control_plane.get_physical_chip_id_from_fabric_node_id(node),
-            eth_logical);
-    }
-    named_args.merge(compile_args(role, l1_addr(hal), rtoptions.get_streaming_profiler_sync_check_enabled()));
-}
-
 void clear_port_state(const Hal& hal, tt::Cluster& cluster, uint32_t chip, const CoreCoord& virt) {
-    zero_l1(cluster, chip, virt, l1_addr(hal), offsetof(kernel_profiler::LinkSyncL1, ring));
+    zero_l1(cluster, chip, virt, slots_addr(hal), kernel_profiler::kLinkSyncSlotBytes);
     const uint64_t control_vector = hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::PROFILER);
     for (const uint32_t word : {kernel_profiler::SPSC_LINK_SYNC_CTL, kernel_profiler::SPSC_LINK_SYNC_DONE}) {
         zero_l1(cluster, chip, virt, control_vector + word * sizeof(uint32_t), sizeof(uint32_t));
@@ -143,8 +104,16 @@ void clear_port_state(std::span<Device* const> devices, ContextId context_id) {
     }
     for (Device* device : devices) {
         for (const CoreCoord& logical : device->get_active_ethernet_cores(/*skip_reserved_tunnel_cores=*/false)) {
-            clear_port_state(
-                mc.hal(), mc.get_cluster(), device->id(), device->ethernet_core_from_logical_core(logical));
+            const CoreCoord virt = device->ethernet_core_from_logical_core(logical);
+            clear_port_state(mc.hal(), mc.get_cluster(), device->id(), virt);
+            // The eth relay starts reading a port's ring at the tail it finds, so a tail an earlier process left must
+            // be gone before any port kernel or eth relay starts.
+            const uint64_t control_vector =
+                mc.hal().get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::PROFILER);
+            for (const uint32_t word : {kernel_profiler::SPSC_LINK_SYNC_TAIL, kernel_profiler::SPSC_LINK_SYNC_HEAD}) {
+                zero_l1(
+                    mc.get_cluster(), device->id(), virt, control_vector + word * sizeof(uint32_t), sizeof(uint32_t));
+            }
         }
     }
 }

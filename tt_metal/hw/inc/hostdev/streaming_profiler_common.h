@@ -386,12 +386,22 @@ static_assert(
     (kLinkSyncRingRecords & (kLinkSyncRingRecords - 1)) == 0);
 static_assert(kLinkSyncRingRecords <= kSyncFrameRecords);
 
-// A link sync port's L1 region. It sits at the top of the active eth core's unreserved region, at the same address on
-// both ports.
+// A link sync port's L1 region at the top of the active eth core's unreserved region, at the same address on both
+// ports. The frame slots end the region, so they are at the same address whether the port runs as its own kernel (no
+// fabric; this whole struct) or from the eth relay tile (fabric up; only the slots, which every fabric router leaves
+// free, profiler on or off, and the ring is in the relay kernel's L1).
 struct LinkSyncL1 {
-    std::uint32_t slots[kLinkSyncSlotWords];
     alignas(32) SyncRecord ring[kLinkSyncRingRecords];
+    std::uint32_t slots[kLinkSyncSlotWords];
 };
+constexpr std::uint32_t kLinkSyncSlotBytes = sizeof(LinkSyncL1::slots);
+static_assert(sizeof(LinkSyncL1::ring) + kLinkSyncSlotBytes == sizeof(LinkSyncL1));  // the slots end the region
+// The L1 scratch of a relay_link_sync kernel (fabric up): its working buffers, then one ring per port it runs, which
+// the eth relay drains. The port's tail and head stay in the port tile's control vector.
+constexpr std::uint32_t kRelaySyncMaxPorts = 16;
+constexpr std::uint32_t kRelaySyncRingsOffset = 1024 + kRelaySyncMaxPorts * 10 * 64;
+constexpr std::uint32_t kRelaySyncRingBytes = sizeof(LinkSyncL1::ring);
+constexpr std::uint32_t kRelaySyncScratchBytes = kRelaySyncRingsOffset + kRelaySyncMaxPorts * kRelaySyncRingBytes;
 
 // The most tiles whose wall clocks one tile reads. The idle eth tile that reads its row's eth tiles over both NoCs
 // reads the most. It reads its row (13 eth tiles and up to 2 DRAM tiles) and its column (10 Tensix tiles), then the

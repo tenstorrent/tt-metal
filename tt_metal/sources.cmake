@@ -368,7 +368,10 @@ set(JITAPI_FILES
     impl/streaming_profiler/kernels/eth_relay.cpp
     impl/streaming_profiler/kernels/link_sync.cpp
     impl/streaming_profiler/kernels/link_sync.hpp
+    impl/streaming_profiler/kernels/ptp_remote_impl.hpp
+    impl/streaming_profiler/kernels/ptp_remote_types.hpp
     impl/streaming_profiler/kernels/relay_common.hpp
+    impl/streaming_profiler/kernels/relay_link_sync.cpp
     impl/streaming_profiler/kernels/tile_sync.cpp
     impl/dispatch/kernels/cq_dispatch.cpp
     impl/dispatch/kernels/cq_dispatch_subordinate.cpp

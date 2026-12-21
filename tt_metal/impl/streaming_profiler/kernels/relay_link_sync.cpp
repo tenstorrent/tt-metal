@@ -1,0 +1,590 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+// This chip's link clock-sync ports when fabric is up, run from ERISC1 of the eth relay's idle tile (and, with the sync
+// check on, of the check tile) instead of from each link's fabric router, so the routers carry no sync code.
+//
+// A port's hardware work happens on the port's active eth tile (PTP timer, TX header row, RX stamp rule, in-frame
+// stamping, TX queue 2 sends, RX timestamp FIFO), but this kernel drives it over the NoC with ptp_remote_impl.hpp's
+// sequences. The protocol, the dither and the round sums are link_sync.hpp's TransmitterPort and ReceiverPort. Each
+// round's sums go to the port's ring in this kernel's L1 and its tail in the port tile's control vector; the eth relay
+// drains the ring from here, so the port's tile keeps only the 128 B frame slots the peer's frames land in.
+//
+// The main loop runs in passes, so one core keeps several ports at 1 ms rounds: a pass issues every due port's reads at
+// once and waits on one barrier (phase A), pops the RX timestamp FIFOs of the ports taking a burst, one entry at a time
+// across those ports (B0), acts and writes L1 with one write barrier (B1), then sends (B2). Every port is due again at
+// the next pass, except a transmitter waiting for its next burst's time. A port sends all its ready frames in one pass,
+// in sub-rounds across the ports (one frame each, then one write barrier and every port's next TX-busy read behind one
+// read barrier), and a receiver takes every frame that has landed, so a burst needs about six passes.
+// A value that a flag guards (a frame's egress stamps, the round word) is read in a later pass than the flag, never
+// from the same read: a frame landing during a read could otherwise pair a new flag with old words.
+//
+// Runtime args: the port count, then per port its tile (NocXy word), its profiler control vector's L1 address, and 1 if
+// it is the link's transmitter. The kernel ends once the host has stopped every port.
+
+#include <cstddef>
+#include <cstdint>
+
+#include "api/dataflow/dataflow_api.h"
+#include "hostdev/streaming_profiler_common.h"
+#include "internal/ethernet/eth_ptp.hpp"
+#include "tt_metal/impl/streaming_profiler/kernels/eth_clock.hpp"
+#include "tt_metal/impl/streaming_profiler/kernels/ptp_remote_impl.hpp"
+
+namespace {
+
+using kernel_profiler::LinkSyncCtl;
+using kernel_profiler::SyncRole;
+
+constexpr uint32_t kLinkSlots = get_named_compile_time_arg_val("link_slots");  // frame slots in every active eth tile
+constexpr uint32_t kScratch = get_named_compile_time_arg_val("scratch");  // kRelaySyncScratchBytes of this tile's L1
+constexpr bool kSyncCheck = get_named_compile_time_arg_val("sync_check") != 0;
+constexpr uint32_t kMaxPorts = kernel_profiler::kRelaySyncMaxPorts;
+
+// As link_sync.hpp.
+constexpr uint32_t kTripsPerRound = 128;
+constexpr uint32_t kBurstFrames = 4;
+constexpr uint32_t kBurstsPerRound = kTripsPerRound / kBurstFrames;
+constexpr uint32_t kFrameBytes = remote_ptp::kFrameBytes;
+constexpr uint32_t kBurstTicks =
+    (kSyncCheck ? kernel_profiler::kLinkSyncCheckRoundTicks : kernel_profiler::kLinkSyncRoundTicks) / kBurstsPerRound;
+constexpr uint32_t kMaxLeadTicks = 1u << 20;
+// A remote PTP restart takes a dozen NoC writes, each well under a microsecond; 100 us leaves room.
+constexpr uint32_t kRestartLeadTicks = 5000;
+static_assert(kBurstFrames * kFrameBytes == kernel_profiler::kLinkSyncSlotBytes);
+
+// A NoC transfer keeps the source address's offset within its aligned block (16 B on Blackhole L1, 64 B for DRAM), so
+// every local buffer below is 64 B aligned and each transfer lands at the buffer plus the remote address mod 64.
+constexpr uint32_t kNocAlign = 64;
+constexpr uint32_t kReadBuf = kScratch;  // 256 B: a burst's frame slots, or one word, at its offset
+// Diagnostics the host reads when a port records too few rounds: a global block, then one block per port.
+// Global words: magic, phase, loops, ports, passes with work, their refclk ticks summed, the longest pass's ticks.
+constexpr uint32_t kDiagGlobal = kScratch + 384;  // 8 words
+constexpr uint32_t kDiagPorts = kScratch + 416;   // kMaxPorts x 8 words, up to kScratch + 928
+enum GlobalWord : uint32_t { kGMagic, kGPhase, kGLoops, kGPorts, kGPasses, kGPassTicks, kGPassMax };
+// Each port's landing slots for one pass's reads: 64 B apart, each read landing at its slot plus the address mod 64.
+constexpr uint32_t kPortBufs = kScratch + 1024;
+enum Slot : uint32_t { kSCtl, kSTxqCmd, kSTxqStatus, kSWord, kSFrames, kSFifo = 7, kSPopLo, kSPopHi, kSlots };
+constexpr uint32_t kSlotBytes = 64;
+constexpr uint32_t kPortBufBytes = kSlots * kSlotBytes;  // kSFrames spans 3 slots: 128 B landing at an offset < 64
+// Each port's record ring, which the eth relay drains from this tile.
+constexpr uint32_t kRings = kScratch + kernel_profiler::kRelaySyncRingsOffset;
+static_assert(kPortBufs + kMaxPorts * kPortBufBytes == kRings && kRings % 32 == 0);
+enum DiagWord : uint32_t { kMagic, kStart, kPolls, kBursts, kSent, kBusy, kFifoMismatch, kRecords };
+constexpr uint32_t kDiagMagic = 0x5E1A0000u;
+static_assert(kScratch % kNocAlign == 0);
+
+FORCE_INLINE volatile tt_l1_ptr uint32_t* l1_words(uint32_t addr) {
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr);
+}
+
+FORCE_INLINE void diag_bump(uint32_t port, DiagWord word) { l1_words(kDiagPorts + port * 32)[word]++; }
+
+// One active eth tile, reached over this kernel's NoC. read/write make it a bus for ptp_remote_impl.hpp.
+struct NocTile {
+    uint32_t x = 0, y = 0;
+    uint64_t at(uint32_t addr) const { return get_noc_addr(x, y, addr); }
+    // Reads `bytes` from `addr` and returns where they landed locally.
+    uint32_t read_block(uint32_t addr, uint32_t bytes) {
+        const uint32_t dst = kReadBuf + addr % kNocAlign;
+        noc_async_read(at(addr), dst, bytes);
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        return dst;
+    }
+    uint32_t read(uint32_t addr) { return l1_words(read_block(addr, sizeof(uint32_t)))[0]; }
+    void write(uint32_t addr, uint32_t value) { noc_inline_dw_write<InlineWriteDst::REG>(at(addr), value); }
+    void write_l1(uint32_t addr, uint32_t value) { noc_inline_dw_write<InlineWriteDst::L1>(at(addr), value); }
+};
+
+// link_sync.hpp's StampSum.
+struct StampSum {
+    uint32_t count = 0;
+    uint64_t first = 0;
+    uint64_t sum_from_first = 0;
+    void reset() {
+        count = 0;
+        sum_from_first = 0;
+    }
+    void add(uint64_t stamp) {
+        if (count == 0) {
+            first = stamp;
+        }
+        sum_from_first += stamp - first;
+        count++;
+    }
+};
+
+// link_sync.hpp's UpdatePeriod: AICLK cycles per refclk update, from this tile's own clocks (the refclk drives every
+// eth tile's PTP block, so the period is the same as on the port's tile).
+struct UpdatePeriod {
+    static constexpr uint32_t kRemeasureCycles = 1u << 20;
+    static constexpr uint32_t kStartMeasureTicks = 1000;
+    static constexpr uint32_t kMaxMeasureCycles = 1u << 31;
+    uint64_t reference_wall = 0;
+    uint32_t cycles_per_update = 0, reference_refclk = 0;
+    void start() {
+        const eth_ptp::ClocksLo first = eth_ptp::await_refclk_update();
+        while (eth_ptp::kRefclkLo.read() - first.refclk < kStartMeasureTicks) {
+        }
+        const eth_ptp::ClocksLo edge = eth_ptp::await_refclk_update();
+        cycles_per_update = measure(edge.wall - first.wall, edge.refclk - first.refclk);
+        take_reference();
+    }
+    void remeasure_if_due() {
+        if (eth_ptp::kWallClockLo.read() - static_cast<uint32_t>(reference_wall) >= kRemeasureCycles) {
+            const uint64_t prev_wall = reference_wall;
+            const uint32_t prev_refclk = reference_refclk;
+            take_reference();
+            if (reference_wall - prev_wall < kMaxMeasureCycles) {
+                cycles_per_update = measure(reference_wall - prev_wall, reference_refclk - prev_refclk);
+            }
+        }
+    }
+
+private:
+    static uint32_t measure(uint32_t cycles, uint32_t refclk_ticks) {
+        const uint32_t updates = refclk_ticks / eth_ptp::kRefclkTicksPerUpdate;
+        return (cycles + updates / 2) / updates;
+    }
+    void take_reference() {
+        const eth_ptp::Instant now = eth_ptp::read_instant();
+        reference_wall = now.wall;
+        reference_refclk = static_cast<uint32_t>(now.refclk);
+    }
+};
+
+UpdatePeriod g_period;
+uint32_t g_random_state = 1;
+
+FORCE_INLINE uint32_t refclk_lo() { return eth_ptp::kRefclkLo.read(); }
+
+enum class Pending : uint8_t { None, TxTake, RxRound, RxTake };
+
+struct Port {
+    NocTile tile;
+    uint32_t index = 0;
+    uint32_t control_vector = 0;
+    bool transmitter = false;
+    bool stopped = false;
+    uint32_t round = 0, ring_tail = 0;
+    StampSum egress, ingress;
+    uint32_t select_before = 0, no_match_before = 0;
+    uint32_t next_poll_refclk = 0;
+    // Transmitter
+    uint32_t next_burst_refclk = 0, frames_to_send = 0, round_bursts_sent = 0;
+    // Receiver
+    uint32_t frames_taken = 0, frames_echoed = 0;
+    // This pass
+    Pending pending = Pending::None;  // a step that needs reads issued in the next pass's phase A
+    bool taking = false;              // B0 pops this port's FIFO
+    bool send_frame = false;          // B2 sends this port's ready frames
+    bool frames_read = false;  // phase A read the frames block (transmitter: echo flags; receiver: arrival flags)
+    uint64_t egress_ns[kBurstFrames] = {};
+
+    static constexpr uint32_t frame_addr(uint32_t slot) { return kLinkSlots + slot * kFrameBytes; }
+    uint32_t cv_addr(uint32_t word) const { return control_vector + word * sizeof(uint32_t); }
+    uint32_t cv_read(uint32_t word) { return tile.read(cv_addr(word)); }
+    void cv_write(uint32_t word, uint32_t value) { tile.write_l1(cv_addr(word), value); }
+
+    // A pass's reads: each lands in this port's slot `slot` at the address's offset mod 64.
+    uint32_t land(Slot slot, uint32_t addr) const {
+        return kPortBufs + index * kPortBufBytes + slot * kSlotBytes + addr % kNocAlign;
+    }
+    void issue(Slot slot, uint32_t addr, uint32_t bytes) { noc_async_read(tile.at(addr), land(slot, addr), bytes); }
+    uint32_t got(Slot slot, uint32_t addr) const { return l1_words(land(slot, addr))[0]; }
+    uint32_t txq(uint32_t offset) const { return remote_ptp::impl::txq_addr(offset); }
+
+    // PortBase::start, on the port's tile.
+    void start() {
+        cv_write(kernel_profiler::SPSC_LINK_SYNC_TAIL, ring_tail);
+        const auto restart = remote_ptp::impl::restart_ptp_timer(tile, kRestartLeadTicks, 1u << 20);
+        l1_words(kDiagPorts + index * 32)[kStart] =
+            0x100u | (restart.acked ? 1u : 0u) | (restart.landed ? 2u : 0u) | (restart.time_late ? 4u : 0u);
+        no_match_before = remote_ptp::impl::install_rule(tile, remote_ptp::kDestination);
+        select_before = remote_ptp::impl::install_header(tile, remote_ptp::kDestination);
+        remote_ptp::impl::arm_in_frame(tile);
+        noc_async_write_barrier();
+        if (transmitter) {
+            next_burst_refclk = refclk_lo() + kBurstTicks;
+        }
+    }
+    // PortBase::stop.
+    void stop() {
+        remote_ptp::impl::disarm(tile);
+        remote_ptp::impl::uninstall_header(tile, select_before);
+        remote_ptp::impl::uninstall_rule(tile, no_match_before);
+        cv_write(kernel_profiler::SPSC_LINK_SYNC_DONE, kernel_profiler::kResidentDoneWord);
+        noc_async_write_barrier();
+        stopped = true;
+    }
+
+    // PortBase::record: one role's sum to the port's ring in this tile, then its tail in the port tile's control
+    // vector. The eth relay reads the record after it sees the tail, so the record's stores must reach L1 before the
+    // tail's write leaves: Blackhole stores can reach SRAM out of order with the NoC command that follows
+    // (relay_common.hpp staged_store_fence), and a bare fence orders both.
+    void record(const StampSum& sum, SyncRole role) {
+        const uint32_t ring_slot = ring_tail % kernel_profiler::kLinkSyncRingRecords;
+        const uint32_t src =
+            kRings + index * kernel_profiler::kRelaySyncRingBytes + ring_slot * sizeof(kernel_profiler::SyncRecord);
+        volatile tt_l1_ptr uint32_t* words = l1_words(src);
+        for (uint32_t w = 0; w < kernel_profiler::kSyncRecordWords; w++) {
+            words[w] = 0;
+        }
+        auto& slot = *reinterpret_cast<volatile tt_l1_ptr kernel_profiler::SyncLinkRecord*>(src);
+        const_cast<kernel_profiler::SyncLinkRecord&>(slot).meta =
+            kernel_profiler::SyncMeta{.role = role, .kind = kernel_profiler::SyncKind::Link};
+        slot.round = round;
+        slot.first_ns = sum.first;
+        slot.sum_from_first_ns = sum.sum_from_first;
+        slot.count = sum.count;
+        asm volatile("fence" ::: "memory");
+        cv_write(kernel_profiler::SPSC_LINK_SYNC_TAIL, ++ring_tail);
+        noc_async_write_barrier();
+        diag_bump(index, kRecords);
+    }
+    void close_round(SyncRole egress_role, SyncRole ingress_role) {
+        if (egress.count != 0 &&
+            ring_tail - cv_read(kernel_profiler::SPSC_LINK_SYNC_HEAD) <=
+                kernel_profiler::kLinkSyncRingRecords - kernel_profiler::kLinkSyncRecordsPerRound) {
+            record(egress, egress_role);
+            record(ingress, ingress_role);
+        }
+    }
+    void open_round(uint32_t next, SyncRole egress_role, SyncRole ingress_role) {
+        close_round(egress_role, ingress_role);
+        round = next;
+        egress.reset();
+        ingress.reset();
+    }
+
+    bool tx_due() const { return frames_to_send != 0 || next_burst_refclk - refclk_lo() > kMaxLeadTicks; }
+    // A word of the frames block read in phase A: the block lands at land(kSFrames, frame_addr(0)).
+    uint32_t frames_word(uint32_t frame, uint32_t word) const {
+        return l1_words(land(kSFrames, frame_addr(0)))[frame * remote_ptp::kFrameWords + word];
+    }
+
+    // Phase A: this pass's reads.
+    void issue_reads() {
+        frames_read = false;
+        issue(kSCtl, cv_addr(kernel_profiler::SPSC_LINK_SYNC_CTL), sizeof(uint32_t));
+        const auto issue_take = [&] {
+            issue(kSFifo, eth_ptp::kRxStampStatus.addr, sizeof(uint32_t));
+            issue(kSFrames, frame_addr(0), kBurstFrames * kFrameBytes);
+        };
+        if (transmitter) {
+            if (pending == Pending::TxTake) {
+                issue_take();
+                issue_txq();  // the burst's frames go out in this pass's B2
+            } else if (frames_to_send != 0) {
+                issue_txq();
+            } else if (tx_due()) {
+                issue(kSFrames, frame_addr(0), kBurstFrames * kFrameBytes);  // the echo flags
+                frames_read = true;
+            }
+            return;
+        }
+        // The frames block carries every frame's arrival flag. A flag guards its frame's round word and stamps, which
+        // are read in a later pass (RxRound, RxTake); the other frames' flags in the same block are only flags.
+        if (pending == Pending::RxRound) {
+            issue(kSWord, frame_addr(0) + remote_ptp::kFrameRoundWord * 4, sizeof(uint32_t));
+            issue(kSFrames, frame_addr(0), kBurstFrames * kFrameBytes);
+            frames_read = true;
+        } else if (pending == Pending::RxTake) {
+            issue_take();
+            frames_read = true;
+        } else if (frames_echoed == frames_taken) {
+            issue(kSFrames, frame_addr(0), kBurstFrames * kFrameBytes);
+            frames_read = true;
+        }
+        issue_txq();
+    }
+    // eth_txq_is_busy on Blackhole reads the command register before the status (BH-55); the two reads go out in that
+    // order to the same tile. Issued in phase A, and again by B2 between its sub-rounds.
+    void issue_txq() {
+        issue(kSTxqCmd, txq(ETH_TXQ_CMD), sizeof(uint32_t));
+        issue(kSTxqStatus, txq(ETH_TXQ_STATUS), sizeof(uint32_t));
+    }
+    bool txq_busy_seen() const {
+        return ((got(kSTxqStatus, txq(ETH_TXQ_STATUS)) >> ETH_TXQ_STATUS_CMD_ONGOING_BIT) & 1u) != 0;
+    }
+
+    // Before B0: whether this port's pending take can pop its FIFO (PortBase::take_burst's check), and the burst's
+    // egress stamps from the frames read in phase A.
+    void prepare_take() {
+        taking = false;
+        if (pending != Pending::TxTake && pending != Pending::RxTake) {
+            return;
+        }
+        diag_bump(index, kBursts);
+        const auto status = __builtin_bit_cast(eth_ptp::RxStampStatus, got(kSFifo, eth_ptp::kRxStampStatus.addr));
+        static_assert(sizeof(eth_ptp::RxStampStatus) == sizeof(uint32_t));
+        if (status.entries != kBurstFrames) {
+            remote_ptp::impl::fifo_flush(tile);
+            diag_bump(index, kFifoMismatch);
+            return;
+        }
+        for (uint32_t i = 0; i < kBurstFrames; i++) {
+            uint32_t frame[remote_ptp::kFrameWords];
+            for (uint32_t w = 0; w < remote_ptp::kFrameWords; w++) {
+                frame[w] = frames_word(i, w);
+            }
+            egress_ns[i] = remote_ptp::impl::frame_stamp_ns(frame);
+        }
+        taking = true;
+    }
+    // B0, one FIFO entry: issue its time words' reads, then (after the barrier) add it and pop it (rx_stamp_fifo::pop).
+    void issue_pop() {
+        issue(kSPopLo, eth_ptp::kRxStampTimeLo.addr, sizeof(uint32_t));
+        issue(kSPopHi, eth_ptp::kRxStampTimeHi.addr, sizeof(uint32_t));
+    }
+    void finish_pop(uint32_t entry) {
+        egress.add(egress_ns[entry]);
+        ingress.add(eth_ptp::join_words(
+            got(kSPopHi, eth_ptp::kRxStampTimeHi.addr), got(kSPopLo, eth_ptp::kRxStampTimeLo.addr)));
+        remote_ptp::impl::write_as(tile, eth_ptp::kRxStampCommand, eth_ptp::RxStampCommand{.pop = 1});
+        remote_ptp::impl::write_as(tile, eth_ptp::kRxStampCommand, eth_ptp::RxStampCommand{});
+    }
+
+    // B1: act on this pass's reads. Returns false once the port has stopped.
+    void act() {
+        diag_bump(index, kPolls);
+        send_frame = false;
+        if (static_cast<LinkSyncCtl>(got(kSCtl, cv_addr(kernel_profiler::SPSC_LINK_SYNC_CTL))) == LinkSyncCtl::Stop) {
+            stop();
+            return;
+        }
+        if (transmitter) {
+            tx_act();
+        } else {
+            rx_act();
+        }
+        // Due again at the next pass, except a transmitter waiting for its next burst's time. Pacing every step of a
+        // burst by a poll interval (kBurstTicks / 16, about 2 us at 1 ms rounds) kept rounds at 1.29 ms.
+        next_poll_refclk = transmitter && pending == Pending::None && !tx_due() ? next_burst_refclk : refclk_lo();
+    }
+    // TransmitterPort.
+    void tx_act() {
+        const bool run =
+            static_cast<LinkSyncCtl>(got(kSCtl, cv_addr(kernel_profiler::SPSC_LINK_SYNC_CTL))) == LinkSyncCtl::Run;
+        if (pending == Pending::TxTake) {
+            pending = Pending::None;
+            // TransmitterPort::burst, after its take_burst (prepare_take and B0).
+            const uint32_t now = refclk_lo();
+            if (round_bursts_sent == 0) {
+                open_round(round + 1, SyncRole::ReturnEgress, SyncRole::ReturnIngress);
+            }
+            if (++round_bursts_sent == kBurstsPerRound) {
+                round_bursts_sent = 0;
+            }
+            for (uint32_t i = 0; i < kBurstFrames; i++) {
+                tile.write_l1(frame_addr(i) + remote_ptp::kFrameRoundWord * 4, round);
+                tile.write_l1(frame_addr(i) + remote_ptp::kFrameAwaitingEchoWord * 4, 1);
+            }
+            frames_to_send = kBurstFrames;
+            next_burst_refclk += kBurstTicks;
+            if (next_burst_refclk - now > kMaxLeadTicks) {
+                next_burst_refclk = now;
+            }
+            send_frame = true;  // B2 sends the frames after this pass's write barrier lands their round and flag words
+            return;
+        }
+        if (frames_to_send != 0) {
+            send_frame = true;
+            return;
+        }
+        if (!frames_read) {
+            return;  // not due when phase A ran; the next pass reads the flags
+        }
+        if (!run) {
+            round_bursts_sent = 0;
+            next_burst_refclk = refclk_lo() + kBurstTicks;
+            return;
+        }
+        for (uint32_t i = 0; i < kBurstFrames; i++) {
+            if (frames_word(i, remote_ptp::kFrameAwaitingEchoWord) != 0) {
+                return;  // not echoed yet
+            }
+        }
+        pending = Pending::TxTake;  // the stamps are read in the next pass, after these flags
+    }
+    // ReceiverPort.
+    void rx_act() {
+        if (pending == Pending::RxRound) {
+            pending = Pending::None;
+            const uint32_t taken_round = got(kSWord, frame_addr(0) + remote_ptp::kFrameRoundWord * 4);
+            if (taken_round != round) {
+                open_round(taken_round, SyncRole::ForwardEgress, SyncRole::ForwardIngress);
+            }
+            take_frame();
+        } else if (pending == Pending::RxTake) {
+            pending = Pending::None;  // its stamps were added in B0
+            take_frame();
+        }
+        // Every frame that has landed, in order; frame 0 waits a pass for its round word and frame 3 for its stamps.
+        while (frames_read && pending == Pending::None && frames_taken < kBurstFrames &&
+               frames_word(frames_taken, remote_ptp::kFrameAwaitingEchoWord) != 0) {
+            if (frames_taken == 0) {
+                pending = Pending::RxRound;
+            } else if (frames_taken == kBurstFrames - 1) {
+                pending = Pending::RxTake;
+            } else {
+                take_frame();
+            }
+        }
+        send_frame = frames_echoed != frames_taken;
+    }
+    // ReceiverPort::take's last step: the frame's flag cleared (B1's write barrier lands it before B2's echo).
+    void take_frame() {
+        tile.write_l1(frame_addr(frames_taken) + remote_ptp::kFrameAwaitingEchoWord * 4, 0);
+        frames_taken++;
+    }
+    bool frames_ready() const { return transmitter ? frames_to_send != 0 : frames_echoed != frames_taken; }
+    // One B2 sub-round: PortBase::send_dithered for this port's next ready frame (the transmitter's burst, or the
+    // receiver's next taken frame not yet echoed), against the TX queue's busy bit read before this sub-round (phase A
+    // for the first, B2's reissued reads after that). Returns whether the port has another frame for the next
+    // sub-round. A busy queue leaves the rest for the next pass.
+    bool send_one() {
+        if (!frames_ready()) {
+            return false;
+        }
+        g_period.remeasure_if_due();
+        const uint32_t cycles = eth_clock::draw(g_random_state, g_period.cycles_per_update);
+        const uint32_t start = eth_ptp::kWallClockLo.read();
+        while (eth_ptp::kWallClockLo.read() - start < cycles) {
+        }
+        if (txq_busy_seen()) {
+            diag_bump(index, kBusy);
+            return false;
+        }
+        const uint32_t slot = transmitter ? kBurstFrames - frames_to_send : frames_echoed;
+        remote_ptp::impl::send(tile, frame_addr(slot), kFrameBytes);
+        diag_bump(index, kSent);
+        if (transmitter) {
+            frames_to_send--;
+        } else if (++frames_echoed == kBurstFrames) {
+            frames_taken = 0;
+            frames_echoed = 0;
+            return false;
+        }
+        return frames_ready();
+    }
+};
+
+Port g_ports[kMaxPorts];
+
+}  // namespace
+
+void kernel_main() {
+    const uint32_t count = get_arg_val<uint32_t>(0);
+    ASSERT(count <= kMaxPorts);
+    for (uint32_t w = 0; w < (kDiagPorts + kMaxPorts * 32 - kDiagGlobal) / 4; w++) {
+        l1_words(kDiagGlobal)[w] = 0;
+    }
+    volatile tt_l1_ptr uint32_t* global = l1_words(kDiagGlobal);
+    global[kGMagic] = kDiagMagic;
+    global[kGPorts] = count;
+    for (uint32_t i = 0; i < count && i < kMaxPorts; i++) {
+        const auto xy = kernel_profiler::word_as<kernel_profiler::NocXy>(get_arg_val<uint32_t>(1 + 3 * i));
+        g_ports[i].tile = NocTile{.x = xy.x, .y = xy.y};
+        g_ports[i].index = i;
+        l1_words(kDiagPorts + i * 32)[kMagic] = kDiagMagic | (xy.x << 8) | xy.y;
+        g_ports[i].control_vector = get_arg_val<uint32_t>(2 + 3 * i);
+        g_ports[i].transmitter = get_arg_val<uint32_t>(3 + 3 * i) != 0;
+    }
+    global[kGPhase] = 1;  // measuring the update period
+    g_period.start();
+    g_random_state = eth_ptp::kWallClockLo.read() | 1u;
+    global[kGPhase] = 2;  // starting ports
+    for (uint32_t i = 0; i < count && i < kMaxPorts; i++) {
+        g_ports[i].start();
+        g_ports[i].next_poll_refclk = refclk_lo();
+    }
+    global[kGPhase] = 3;  // serving
+    uint32_t running = count;
+    uint8_t due[kMaxPorts];
+    while (running != 0) {
+        global[kGLoops]++;
+        // Phase A: every due port's reads at once.
+        const uint32_t pass_start = refclk_lo();
+        uint32_t n = 0;
+        for (uint32_t i = 0; i < count && i < kMaxPorts; i++) {
+            Port& port = g_ports[i];
+            if (port.stopped || port.next_poll_refclk - refclk_lo() <= kMaxLeadTicks) {
+                continue;
+            }
+            due[n++] = static_cast<uint8_t>(i);
+            port.issue_reads();
+        }
+        if (n == 0) {
+            continue;
+        }
+        noc_async_read_barrier();
+        invalidate_l1_cache();
+        // B0: the taking ports' FIFOs, one entry at a time across them.
+        uint32_t taking = 0;
+        for (uint32_t k = 0; k < n; k++) {
+            g_ports[due[k]].prepare_take();
+            taking += g_ports[due[k]].taking;
+        }
+        if (taking != 0) {
+            for (uint32_t entry = 0; entry < kBurstFrames; entry++) {
+                for (uint32_t k = 0; k < n; k++) {
+                    if (g_ports[due[k]].taking) {
+                        g_ports[due[k]].issue_pop();
+                    }
+                }
+                noc_async_read_barrier();
+                invalidate_l1_cache();
+                for (uint32_t k = 0; k < n; k++) {
+                    if (g_ports[due[k]].taking) {
+                        g_ports[due[k]].finish_pop(entry);
+                    }
+                }
+            }
+        }
+        // B1: act; one barrier lands every port's L1 writes before B2 sends from those frames.
+        for (uint32_t k = 0; k < n; k++) {
+            g_ports[due[k]].act();
+        }
+        noc_async_write_barrier();
+        // B2: sends, in up to four sub-rounds across the ports, one frame per ready port each. Between sub-rounds one
+        // write barrier lands every send's command before the TX-busy reads that follow it, and those reads for every
+        // port still sending go out together behind one read barrier.
+        for (uint32_t k = 0; k < n; k++) {
+            if (g_ports[due[k]].stopped) {
+                running--;
+                g_ports[due[k]].send_frame = false;
+            }
+        }
+        for (uint32_t sub = 0; sub < kBurstFrames; sub++) {
+            uint32_t more = 0;
+            for (uint32_t k = 0; k < n; k++) {
+                Port& port = g_ports[due[k]];
+                if (port.send_frame) {
+                    port.send_frame = port.send_one();
+                    more += port.send_frame;
+                }
+            }
+            if (more == 0) {
+                break;
+            }
+            noc_async_write_barrier();
+            for (uint32_t k = 0; k < n; k++) {
+                if (g_ports[due[k]].send_frame) {
+                    g_ports[due[k]].issue_txq();
+                }
+            }
+            noc_async_read_barrier();
+            invalidate_l1_cache();
+        }
+        const uint32_t ticks = refclk_lo() - pass_start;
+        global[kGPasses]++;
+        global[kGPassTicks] += ticks;
+        if (ticks > global[kGPassMax]) {
+            global[kGPassMax] = ticks;
+        }
+    }
+    global[kGPhase] = 4;  // done
+}
