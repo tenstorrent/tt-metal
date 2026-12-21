@@ -38,7 +38,7 @@ class FlashFront:
     """
 
     def __init__(self, mesh, checkpoint: FlashCheckpoint, cache: Path, storage):
-        self.input = FlashInput(storage, serving=True)
+        self.input = FlashInput(storage)
         self.lookup = EngramLookup.from_cache(self.input, checkpoint_hasher(checkpoint), cache, checkpoint)
         weight = checkpoint.load("embed.weight")["embed.weight"]
         if weight.shape[1] != 5120 or weight.dtype != torch.bfloat16:

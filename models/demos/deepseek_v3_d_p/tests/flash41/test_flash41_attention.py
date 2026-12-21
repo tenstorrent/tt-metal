@@ -76,7 +76,7 @@ def test_layer_zero_attention(mesh_device):
     assert len(tokens) == 56320 and d.name == "chunk_10"
     mesh = mesh_device
     storage = SlotStorage(mesh, 2, len(tokens))
-    stage = FlashInput(storage, serving=True)
+    stage = FlashInput(storage)
     embedding = ttnn.from_torch(
         weights.load("embed.weight")["embed.weight"], device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT
     )

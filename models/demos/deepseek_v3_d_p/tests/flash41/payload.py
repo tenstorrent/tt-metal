@@ -8,7 +8,7 @@ import torch
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.common.prefill.prefill_chunk import forward_metadata_words, validate_chunks
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, SlotState
 
 CAPACITY = 3 * CHUNK
 PAD = 2**32 - 1
@@ -35,6 +35,25 @@ def build_payload(mesh, chunk, seed, vocab=129280, *, prompt=None, capacity=CAPA
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
     )
     return ids, meta, tokens
+
+
+class ServingInput:
+    """Natural-order host prompt, independent of the chip rotation and carry kernel."""
+
+    def __init__(self):
+        self.state = SlotState(2, CAPACITY)
+        self.history = torch.zeros(2, CAPACITY, dtype=torch.long)
+
+    def append(self, chunk, tokens):
+        self.state.validate(chunk)
+        slot, start = chunk.slot_id, chunk.actual_start
+        # Pull back only an unpublished prefix. Keep complete pages even when
+        # there are no new 64-token blocks to compute.
+        begin = min(start, self.state.ends[slot])
+        self.state.commit(chunk)
+        retained = self.state.retained[slot]
+        self.history[slot, start:retained] = tokens[: retained - start]
+        return begin, self.history[slot, : self.state.ends[slot]]
 
 
 def read_shards(tensor):

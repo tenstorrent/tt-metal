@@ -13,7 +13,7 @@ import torch
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.ngram import EngramHasher, bucket_primes, hash_multipliers
-from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, build_payload
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, ServingInput, build_payload
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import DeviceTable, EngramLookup
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import SlotStorage
@@ -121,7 +121,7 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
     first = PrefillChunk(0, 0, CHUNK)
     host_ids, host_meta, _ = build_payload(mesh, first, 0, VOCAB)
     ids, meta = ttnn.to_device(host_ids, mesh), ttnn.to_device(host_meta, mesh)
-    streams = {}
+    stream = ServingInput()
 
     def run():
         stage(ids, meta)
@@ -137,13 +137,14 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
             start_time = time.monotonic()
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             elapsed = time.monotonic() - start_time
-        slot, start = chunk.slot_id, chunk.actual_start
-        streams[slot] = torch.cat((streams[slot][:start], values)) if start else values
+        begin, prompt = stream.append(chunk, values)
+        live = len(prompt[begin:])
         for layer in LAYERS:
-            indices = _reference_rows(hasher, streams[slot], layer)
             actual = torch.stack(_shards(lookup.out[layer])).reshape(CHUNK, 24, 256)
-            torch.testing.assert_close(actual[: len(values)], reference[layer][indices[start:]], rtol=0, atol=0)
-            assert not torch.count_nonzero(actual[len(values) :])
+            if live:
+                indices = _reference_rows(hasher, prompt, layer)
+                torch.testing.assert_close(actual[:live], reference[layer][indices[begin:]], rtol=0, atol=0)
+            assert not torch.count_nonzero(actual[live:])
 
         if trace is not None:
             return elapsed
@@ -159,11 +160,27 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
     check(first, 0)
     check(first, 1)
 
+    # Exercise arbitrary local counts directly. Serving only emits complete blocks.
+    def replicate(values, dst):
+        host = ttnn.from_torch(values, dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
+        ttnn.copy_host_to_device_tensor(host, dst)
+
+    tokens = torch.arange(160, dtype=torch.int32)
+    replicate(tokens[None], stage.tokens)
+    prefix = torch.full((1, 16), -1, dtype=torch.int32)
+    for count in (67, 1):
+        prefix[0, 3] = count
+        replicate(prefix, stage.preceding)
+        for layer, output in lookup().items():
+            indices = _reference_rows(hasher, tokens[:count], layer)
+            expected = reference[layer][indices].expand(32, -1, -1, -1)
+            actual = torch.stack(_shards(output)).reshape(32, 160, 24, 256)
+            torch.testing.assert_close(actual[:, :count], expected, rtol=0, atol=0)
+            assert not torch.count_nonzero(actual[:, count:])
+
     # An out-of-range count cannot expose the previous plan or its results.
-    malformed = torch.zeros(1, 16, dtype=torch.int32)
-    malformed[0, 3] = 161
-    bad_record = ttnn.from_torch(malformed, dtype=ttnn.uint32, mesh_mapper=ttnn.ReplicateTensorToMesh(mesh))
-    ttnn.copy_host_to_device_tensor(bad_record, stage.preceding)
+    prefix[0, 3] = 161
+    replicate(prefix, stage.preceding)
     for output in lookup().values():
         assert not torch.count_nonzero(torch.stack(_shards(output)))
     check(first, 2)
@@ -212,7 +229,10 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
     trace = capture()
     try:
         check(first, 45, trace)
-        for seed, bounds in enumerate(((1, 0, 67), (0, 32, 5152), (1, 64, 225), (0, 5120, 5121), (1, 0, 1))):
+        # Slot 1 retains through 224 but computes only through 192. The next
+        # request must hash that pending page with its original three predecessors.
+        plan = [(1, 0, 67), (0, 32, 5152), (1, 64, 225), (1, 224, 320), (0, 5120, 5121), (1, 0, 1)]
+        for seed, bounds in enumerate(plan):
             check(PrefillChunk(*bounds), seed + 2, trace)
         for _ in range(10):
             check(first, 0, trace)

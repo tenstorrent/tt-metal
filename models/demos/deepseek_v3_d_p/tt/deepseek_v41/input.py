@@ -14,7 +14,7 @@ _LOCAL = 160
 class FlashInput:
     """Persistent buffers for a serial stream of validated, single-chunk forwards.
 
-    Serving mode stops at the last complete 64-token block. It never modifies
+    Compute stops at the last complete 64-token block. It never modifies
     the original completion record, even for a request with no complete block.
     The runner owns the packed [slot, start, end] record and the 8 groups of
     640 IDs. All replicas of the short ID history are updated independently.
@@ -23,14 +23,13 @@ class FlashInput:
     UINT32_MAX. Word 3 holds the local live token count. Output buffers are reused on the next call.
     """
 
-    def __init__(self, storage: SlotStorage, *, serving: bool = False):
+    def __init__(self, storage: SlotStorage):
         mesh = storage.mesh
         if tuple(mesh.shape) != _MESH:
             raise ValueError("Flash input requires an 8 x 4 Galaxy")
         self.mesh = mesh
         self.num_users = storage.slots
         self.capacity = storage.max_seq_len
-        self.serving = serving
         self.history = storage.tokens
         self.tokens = uint32_buffer(mesh, 1, _LOCAL)
         self.positions = uint32_buffer(mesh, 1, _LOCAL)
@@ -59,7 +58,6 @@ class FlashInput:
             self.compute_record,
             self.committed,
             self.expert_span,
-            self.serving,
         )
         ttnn.deallocate(groups)
         return self.tokens, self.positions, self.preceding

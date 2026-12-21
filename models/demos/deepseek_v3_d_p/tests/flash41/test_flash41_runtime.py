@@ -542,7 +542,7 @@ def test_private_slot_storage(monkeypatch, expect_error):
     cache = S.ServedCache(mesh, 2, 10240)
     exports = list(cache.buffers)
     storage = cache.bind(mesh)
-    front = FlashInput(storage, serving=True)
+    front = FlashInput(storage)
     windows = [Window(storage, layer) for layer in range(20)]
     histories = {layer: History(storage, layer) for layer in (2, 8, 14)}
     with expect_error(ValueError, "pair history owner"):
