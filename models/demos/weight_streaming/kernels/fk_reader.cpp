@@ -553,11 +553,13 @@ void kernel_main() {
             noc_async_write_multicast(slot, col | slot, xbytes, NOWN, WS_MC_LINKED);
             noc_async_write_multicast(scr, col | (xflags + s * 16), 4, NOWN, false);
             mgate.issued(noc_index);
+            noc_async_write_barrier();
             mgate.wait(noc_index);
         }
         noc_async_write_multicast(slot, owners | slot, xbytes, local_x, WS_MC_LINKED);
         noc_async_write_multicast(scr, owners | (xflags + s * 16), 4, local_x, false);
         mgate.issued(noc_index);
+        noc_async_write_barrier();
         RTS(6, m_x);
         x_out = true;
         return true;

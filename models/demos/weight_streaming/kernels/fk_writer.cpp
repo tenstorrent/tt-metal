@@ -285,11 +285,13 @@ void kernel_main() {
             noc_async_write_multicast(slot, east | slot, hbytes, GC - NR, WS_MC_LINKED);
             noc_async_write_multicast(scr + 2 * 16, east | (hcolf + s * NCOL * 16), 4, GC - NR, false);
             mgate.issued(noc_index);
+            noc_async_write_barrier();
             mgate.wait(noc_index);
         }
         noc_async_write_multicast_loopback_src(slot, all | slot, hbytes, local_h, WS_MC_LINKED);
         noc_async_write_multicast_loopback_src(scr + 2 * 16, all | (hcolf + s * NCOL * 16), 4, local_h, false);
         mgate.issued(noc_index);
+        noc_async_write_barrier();
         RTS(13, m_h);
         ++m_h;
         return true;
