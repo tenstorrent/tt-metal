@@ -290,20 +290,8 @@ struct ChainBlocks {
     // write. That is the count `say` stored last or a later one (a count only grows), never an earlier one: `say`
     // orders its store before the write. The last count of a band has no write behind it to make an earlier one
     // good, and the core after this one would wait for it without end.
-    // Runtime direct: no kernel API issues a posted write without the bookkeeping of a transaction id.
     __attribute__((noinline)) void tell() {
-        ncrisc_noc_fast_write<noc_mode, false>(
-            noc_index,
-            write_cmd_buf,
-            store + Signal::progress,
-            next,
-            Signal::line,
-            NOC_UNICAST_WRITE_VC,
-            false,  // one core
-            false,  // not linked
-            1,
-            true,
-            true);  // posted
+        noc_async_write_one_packet<true /*noc tracing*/, true /*posted*/>(store + Signal::progress, next, Signal::line);
     }
     __attribute__((always_inline)) void say(uint32_t count) {
         counted = count;
@@ -461,8 +449,7 @@ inline void chain_band(
     *lanes::shared_word(store + Signal::band_ready) = ready;
     if (blocks.next != 0) {
         // (the last count is on its way before the kernel may end)
-        while (!ncrisc_noc_posted_writes_sent(noc_index)) {
-        }
+        noc_async_posted_writes_flushed();
     }
     lanes::read_trid(0);  // the hart goes back with id 0 in its read buffer
 }
