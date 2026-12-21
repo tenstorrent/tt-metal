@@ -147,8 +147,10 @@ batch. Otherwise (an async run, or a sync run with fewer weight pushes), it uses
 corrects the staleness.
 
 - `"ppo-is"` puts the full gap into the PPO ratio. When the gap is large, the ratio
-  is not 1 at the first pass. Then the clip removes the gradient of many tokens. verl recommends this mode (bypass
-  mode) when the gap is negligible or when the compute cost is important.
+  is not 1 at the first pass. Then the clip removes the gradient of many tokens. A token with a negative advantage
+  and `pi > pi_rollout` keeps the unclipped ratio as its weight (7.4 at a gap of 2 nats); `"decoupled-tis"` limits
+  this weight to `tis_cap`. verl recommends this mode (bypass mode) when the gap is negligible or when the compute
+  cost is important.
 - `"decoupled-tis"` corrects the two gaps separately. The weight corrects the gap between the sampler and the
   trainer. The clip limits only the change of the trainer's own policy. At the first pass `pi = pi_prox`, so
   `clip_frac` is 0. `tis_cap` limits the variance from rare tokens with a large weight. In the blog, this method was
