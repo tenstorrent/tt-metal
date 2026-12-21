@@ -15,6 +15,7 @@ from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     DEST_SYNC,
     MATH_FIDELITY,
+    MATMUL_STREAM_NARROW,
     NUM_FACES,
     PACK_SRC_FROM_OUTPUT,
     THROTTLE_LEVEL,
@@ -189,6 +190,9 @@ def test_matmul_in1_column_stride_formats(formats, dest_acc, kt_dim, dest_sync):
                 MATH_FIDELITY(MathFidelity.LoFi),
                 THROTTLE_LEVEL(0),
                 DEST_SYNC(dest_sync),
+                *MATMUL_STREAM_NARROW.for_block(
+                    formats, dest_acc, dest_sync, ct_dim, 1
+                ),
                 PACK_SRC_FROM_OUTPUT(),
             ],
             runtimes=[
