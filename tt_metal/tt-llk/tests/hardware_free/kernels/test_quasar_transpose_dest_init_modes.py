@@ -4,7 +4,7 @@
 """Every Quasar transpose_dest init path writes the issue-from-RISC flags.
 
 ``_llk_math_transpose_dest_`` reads per-Neo flags (``transpose_dest_issue_from_risc`` on the 4-row arch,
-``transpose_dest_replay_from_risc`` on the 8-row arch) that an init writes and execute only reads. An init that
+``transpose_dest_faces_no_from_risc`` on the 8-row arch) that an init writes and execute only reads. An init that
 records the replay buffer without writing them leaves the flags of an earlier init (for example topk's 32-bit
 faces-No ``transpose_dest_init``) set, and execute then issues the wrong recording. The one writer is
 ``_llk_math_transpose_dest_set_issue_mode_``: every ``_llk_math_transpose_dest_init*`` function must call it.
@@ -26,7 +26,7 @@ HEADER = (
     / "llk_math_transpose_dest.h"
 )
 WRITER = "_llk_math_transpose_dest_set_issue_mode_"
-FLAGS = ("transpose_dest_issue_from_risc", "transpose_dest_replay_from_risc")
+FLAGS = ("transpose_dest_issue_from_risc", "transpose_dest_faces_no_from_risc")
 
 pytestmark = pytest.mark.skipif(
     not HEADER.exists(), reason="tt_llk_quasar header absent"
