@@ -46,7 +46,15 @@ namespace {
 
 // Core type a kernel's core ranges index.
 CoreType kernel_core_type(const KernelDescriptor& kernel) {
-    return std::holds_alternative<EthernetConfigDescriptor>(kernel.config) ? CoreType::ETH : CoreType::WORKER;
+    return std::visit(
+        ttsl::overloaded{
+            [](const ReaderConfigDescriptor&) { return CoreType::WORKER; },
+            [](const WriterConfigDescriptor&) { return CoreType::WORKER; },
+            [](const DataMovementConfigDescriptor&) { return CoreType::WORKER; },
+            [](const ComputeConfigDescriptor&) { return CoreType::WORKER; },
+            [](const EthernetConfigDescriptor&) { return CoreType::ETH; },
+        },
+        kernel.config);
 }
 
 // Helper function to collect a core type's kernel core ranges
