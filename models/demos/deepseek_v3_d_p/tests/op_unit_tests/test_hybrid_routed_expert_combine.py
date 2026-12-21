@@ -34,10 +34,10 @@ from loguru import logger
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.combine import TorchCombineModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import TorchExpert
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import Moe7168x2048
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import fabric_to_device_params
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -65,7 +65,7 @@ _CAPACITY_FACTOR = 8
 # Pages one of combine's forwarding channels holds, for the overlap and the standalone combine alike.
 _FWD_VC_PAGES = 64
 # The models this op is deployed for. Each contributes its own emb, MoE hidden, expert count and top-k.
-_MODELS = {"kimi-k27": KimiK27Config}
+_MODELS = {"moe-7168x2048": Moe7168x2048}
 # Routing captured off-device from total_counts_per_expert, one dispatch group of a 32-chip chunked prefill
 # of each model's code_debug golden, scaled to this test's 10240 in-group routings. Scaling leaves the mean
 # intact -- 106.7 for Kimi's 96 experts -- and keeps the shape the model actually routes.
@@ -73,7 +73,7 @@ _MODELS = {"kimi-k27": KimiK27Config}
 # and the most skewed puts a quarter of the chunk on one expert.
 # fmt: off
 _CAPTURED_COUNTS = {
-    "kimi-k27": {
+    "moe-7168x2048": {
         "balanced": (
             # MoE layer 34, chunk 1
             282, 85, 112, 78, 94, 35, 60, 73, 10, 80, 87, 122, 107, 215, 41, 85, 105, 76, 114, 37, 284, 146, 59,
@@ -99,7 +99,7 @@ _CAPTURED_COUNTS = {
 # spread across the dispatch groups, so a token lands a variable 0-8 of its experts in each group and the groups
 # carry unequal totals. Only per-expert counts are captured, so the tokens are rebuilt from those.
 # fmt: off
-_KIMI_K27_REAL_COUNTS = {
+_CAPTURED_EXPERT_COUNTS = {
     "real-L45c3": (
         8, 94, 151, 131, 63, 110, 79, 2, 49, 130, 104, 168, 48, 71, 222, 62, 151, 38, 22, 32, 123, 77, 151, 148, 51, 49,
         26, 168, 76, 50, 12, 49, 12, 113, 64, 35, 125, 89, 44, 197, 41, 127, 250, 47, 42, 45, 307, 65, 128, 12, 56, 11,
@@ -137,7 +137,7 @@ _KIMI_K27_REAL_COUNTS = {
 }
 # fmt: on
 # The real cells Kimi K2.7 runs on (8, 4), named by MoE layer and chunk.
-_REAL_CELLS = tuple(_KIMI_K27_REAL_COUNTS)
+_REAL_CELLS = tuple(_CAPTURED_EXPERT_COUNTS)
 # Timed replays per program; the mean wall time per replay is reported.
 _PERF_ITERS = 5
 
@@ -174,7 +174,7 @@ def _mesh_params():
         # cannot come up alone, since every router must handshake with a live partner.
         marks = pytest.mark.requires_mesh_topology(mesh_shape=mesh, topology=topo)
         for model_id in _MODELS:
-            real_cells = _REAL_CELLS if mesh == _FULL_MESH and model_id == "kimi-k27" else ()
+            real_cells = _REAL_CELLS if mesh == _FULL_MESH and model_id == "moe-7168x2048" else ()
             for threshold_id in ("balanced", "hot-expert") + real_cells:
                 params.append(
                     pytest.param(
@@ -331,9 +331,9 @@ def _build_case(mesh_device, device_params, threshold_id, model_id, dg0_only=Fal
     # it produced are kept.
     if threshold_id in _REAL_CELLS:
         assert tuple(mesh_device.shape) == _FULL_MESH, "a real cell is whole-mesh routing"
-        assert model_id == "kimi-k27", "only Kimi K2.7 has real cells"
+        assert model_id == "moe-7168x2048", "only Kimi K2.7 has real cells"
         indices = _spread_indices_from_counts(
-            _KIMI_K27_REAL_COUNTS[threshold_id], dispatch_group_size, _SEQ_LEN_PER_CHIP, num_experts_per_tok
+            _CAPTURED_EXPERT_COUNTS[threshold_id], dispatch_group_size, _SEQ_LEN_PER_CHIP, num_experts_per_tok
         )
         assert tuple(indices.shape) == (dispatch_group_size, _SEQ_LEN_PER_CHIP, num_experts_per_tok)
         assert int(indices.max()) < num_routed_experts
@@ -693,7 +693,7 @@ def test_hybrid_routed_expert_combine_overlap_perf(mesh_device, device_params, t
     # The widening sits outside the combine trace, so the trace is combine alone.
     widened = ttnn.typecast(traced_re_out, ttnn.bfloat16)
     case.combine(widened, widen=False)
-    combine_trace, combine_out = _capture(mesh_device, lambda: case.combine(widened, widen=False))
+    combine_trace, combine_out = _capture(mesh_device, lambda inputs=widened: case.combine(inputs, widen=False))
     try:
         traced_combine_us = _replay_us(mesh_device, combine_trace, _PERF_ITERS)
     finally:

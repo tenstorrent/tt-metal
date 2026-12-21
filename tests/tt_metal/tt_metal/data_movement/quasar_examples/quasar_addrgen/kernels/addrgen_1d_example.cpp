@@ -42,10 +42,22 @@ void kernel_main() {
      *   push_both_addrgen_0();
      *   issue_transaction_cmdbuf_0; */
     for (uint32_t i = 0; i < num_of_addresses; ++i) {
+#if defined(AIHWE_6506_BACK_TO_BACK)
+        // Inline asm gets no tt.rocc.nop from -mtt-fix-qsrrocc, so these issue back to back (AIHWE-6506).
+        uint64_t src_addr, dest_addr, popped_src, popped_dest;
+        asm volatile(
+            "tt.rocc.addrgen_peek_src %0,0\n\t"
+            "tt.rocc.addrgen_peek_dest %1,0\n\t"
+            "tt.rocc.addrgen_pop_x_src %2,0,%4\n\t"
+            "tt.rocc.addrgen_pop_x_dest %3,0,%4"
+            : "=&r"(src_addr), "=&r"(dest_addr), "=&r"(popped_src), "=&r"(popped_dest)
+            : "r"(1UL));
+#else
         uint64_t src_addr = peek_src_addrgen_0();
         uint64_t dest_addr = peek_dest_addrgen_0();
         pop_src_addrgen_0();
         pop_dest_addrgen_0();
+#endif
         DEVICE_PRINT("  Source address: 0x{:x} Destination address: 0x{:x}\n", src_addr, dest_addr);
     }
 }
