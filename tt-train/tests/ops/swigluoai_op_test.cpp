@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // The two swigluoai activation ops, metal::swigluoai_elemwise_fw and metal::swiglu_elemwise_bw with the swigluoai
-// activation, mirroring tests/python/test_swigluoai_elemwise.py so that the merge gate, which runs only ttml_tests,
-// covers them, and adding what Python cannot send to the device: NaN inputs. With
+// activation: their accuracy, program-cache, in-place and validation tests, with NaN inputs among them, which Python
+// cannot send to the device. tests/python/test_swigluoai_elemwise.py checks the bindings only. With
 //     g = min(gate, limit),   u = clamp(up, -limit, limit),   a(x) = x * s(alpha * x),   s = sigmoid
 // the ops compute
 //     h        = (u + 1) * a(g)
