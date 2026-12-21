@@ -1316,9 +1316,9 @@ void kernel_main() {
             eth_live = eth_drain.live;
         }
         // The next sweep's first batch had its tails read by this sweep's last batch. demote() may have moved other
-        // cores into it, and an eth pass, or a pump pass plus the notify's PCIe ack wait, would leave those tails
-        // several us staler than any other batch's; in each case the first batch is read again, under the ack wait
-        // when there is one.
+        // cores into it, and a pump pass plus the notify's PCIe ack wait would leave those tails several us staler than
+        // any other batch's; in either case the first batch is read again, under the ack wait when there is one.
+        // An eth pass stales them the same way.
         bool refresh_first = n_demote != 0 || eth_shipped;
         if (n_demote != 0) {
             demote();

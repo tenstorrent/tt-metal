@@ -252,8 +252,7 @@ void test_d2h_socket(
     EXPECT_EQ(src_vec, dst_vec);
 }
 
-// Adds the loopback kernel on `core` to `program`: it copies num_iterations * data_size bytes, a page at a time,
-// from `input_socket` to `output_socket`. Returns its L1 scratch page (null on idle Ethernet), which must outlive it.
+// Adds a loopback kernel; returned scratch must outlive it.
 std::shared_ptr<MeshBuffer> add_loopback_kernel(
     Program& program,
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,

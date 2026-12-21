@@ -7,7 +7,7 @@ table CoreCoord {
     y: uint32;
 }
 
-// Worker is the default, so a peer without the field reads Worker.
+// Old peers without the field read Worker.
 enum SocketCoreType : uint8 {
     Worker = 0,
     Eth    = 1,

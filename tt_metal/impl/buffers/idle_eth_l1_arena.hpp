@@ -113,10 +113,10 @@ private:
     mutable std::mutex mutex_;
 };
 
-// Fails unless slow dispatch, which application idle Ethernet use needs.
+// Fails unless slow dispatch is on.
 void validate_idle_eth_slow_dispatch(const llrt::RunTimeOptions& rtoptions);
 
-// The local device at `coord`, whose idle Ethernet `cores` an application uses.
+// Returns `coord`'s device after checking its idle `cores`.
 IDevice* get_idle_eth_device(
     distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinate& coord,
