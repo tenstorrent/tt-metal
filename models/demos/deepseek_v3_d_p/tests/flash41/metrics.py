@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Use common retirement windows for shared producer logs and direct callback timestamps."""
 
+import argparse
 import json
 import math
 import re
@@ -14,17 +15,24 @@ from models.demos.common.prefill.runners.ci.summarize_ci_run import (
     _LAYER_ACK,
     Stage,
     _perf_metrics,
+    _probes,
     _spans_from_logs,
+    ci_probe_chunks,
 )
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK
 
 CHUNKS = 11
-CHUNK = 5120
-
-
 # GLM-5.3 SC1 on 8 x 4: run_multirank_pcc.sh, request_len=1044480 and chunk_size=5120.
-PROBE_CHUNKS = (0, 9, 19, 50, 101, 203)
-PROBE_COUNT = PROBE_CHUNKS[-1] + 1
+PROBE_COUNT, remainder = divmod(1044480, CHUNK)
+if remainder:
+    raise ValueError("The SC1 probe request must contain whole chunks")
+PROBE_CHUNKS = ci_probe_chunks(CHUNK, PROBE_COUNT)
 WARMUP_CHUNKS = 10
+
+
+def expected_probes(count):
+    # The short diagnostic samples the same long schedule, clipped to its own prompt.
+    return dict(_probes(count, CHUNK, PROBE_CHUNKS, ()))
 
 
 def measure(times, trace, *, probes=False):
@@ -77,15 +85,13 @@ def _summary(spans, trace, count, path):
     for name in ["throughput_tok_s"] if trace else ["throughput_tok_s", "ttft_s", "chunk_time_ms"]:
         if not rec[name] or any(not math.isfinite(x) or x <= 0 for x in rec[name].values()):
             raise ValueError(f"Missing or invalid {name} in SC1 run")
-    # The shared summary only fills chunk_index for layer timing. Ensure
-    # the gate can locate the deepest throughput probe for batched acks too.
-    index = {f"@{(i+1)*CHUNK//1024}k": i for i in PROBE_CHUNKS if i < count}
-    labels = set(index)
-    if set(rec["throughput_tok_s"]) != labels:
+    index = expected_probes(count)
+    if set(rec["throughput_tok_s"]) != set(index) or rec["chunk_index"] != index:
         raise ValueError("Incomplete GLM-5.3 SC1 throughput probes")
-    if not trace and (set(rec["ttft_s"]) != labels - {"@5k"} or set(rec["chunk_time_ms"]) != labels):
+    if not trace and (
+        set(rec["ttft_s"]) != {label for label, i in index.items() if i} or set(rec["chunk_time_ms"]) != set(index)
+    ):
         raise ValueError("Incomplete GLM-5.3 SC1 layer probes")
-    rec["chunk_index"] = index
     rec["probe_chunks"] = list(index.values())
     return rec
 
@@ -144,3 +150,10 @@ def serving_metrics(logs, trace):
         steady_tokens_per_s=(PROBE_COUNT - 1) * CHUNK / (spans[-1][1] - spans[0][1]),
     )
     return rec
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Expected prompt arguments for the Flash performance gate")
+    parser.add_argument("case", choices=("probes", "timing"))
+    count = PROBE_COUNT if parser.parse_args().case == "probes" else CHUNKS
+    print("--prompt-chunks", count, "--prompt-probes", *expected_probes(count))

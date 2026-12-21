@@ -718,3 +718,32 @@ def test_an_inconsistent_stage_split_is_not_trusted(tmp_path, tags, ok):
     ranks = [(0, 0, 12), (1, 12, 24), (1, 12, 24), (2, 24, 33)]
     (tmp_path / "logs" / "log").write_text(_rank_lines(ranks, tags))
     assert _runs(_stage_ranges(tmp_path / "logs")) == ([((0, 12),), ((12, 24),), ((24, 33),)] if ok else [])
+
+
+@pytest.mark.parametrize(
+    "size, windows, labels, indices",
+    [
+        (5120, (204,), "@5k @50k @100k @255k @510k @1020k", [0, 9, 19, 50, 101, 203]),
+        (2560, (408, 408), "@2k @50k @100k @252k @510k @1020k", [0, 19, 39, 100, 203, 407]),
+        (4096, (96, 256), "@4k @52k @100k @192k @252k @384k @512k @1M", [0, 12, 24, 47, 62, 95, 127, 255]),
+        (256, (2,), "@256 @512", [0, 1]),  # Both labels round to @0k. Use exact tokens.
+    ],
+)
+def test_throughput_indices(size, windows, labels, indices):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, ci_probe_chunks
+
+    probes = ci_probe_chunks(size, *windows)
+    assert probes == indices
+    spans = [(i, i, 1, []) for i in range(max(windows))]
+    _, rec = _perf_metrics(spans, size, 1, probe_chunks=probes)
+    assert rec["chunk_index"] == dict(zip(labels.split(), indices, strict=True))
+    assert rec["throughput_tok_s"] == {label: size for label in labels.split()}
+    assert not rec["ttft_s"] and not rec["chunk_time_ms"]
+
+
+@pytest.mark.parametrize("args", [(0, 204), (-1, 204), (5120,), (5120, 0), (5120, 204, -1)])
+def test_invalid_probe_windows(args, expect_error):
+    from models.demos.common.prefill.runners.ci.summarize_ci_run import ci_probe_chunks
+
+    with expect_error(ValueError, "positive"):
+        ci_probe_chunks(*args)
