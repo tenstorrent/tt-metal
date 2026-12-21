@@ -72,7 +72,7 @@ def clear_tt_ccl_cache():
     """Release registered sparse-MLA managers, then clear the cache (for testing)."""
     for tt_ccl in _tt_ccl_cache.values():
         tt_ccl.release_sparse_mla_overlap_manager()
-        tt_ccl.release_all_to_all_matmul_resources()
+        tt_ccl.all_to_all_matmul_semaphore = None
         tt_ccl.indexer_fused_semaphore = None
         if tt_ccl.sparse_kv_dispatch_planner is not None:
             tt_ccl.sparse_kv_dispatch_planner.release()
@@ -208,9 +208,8 @@ class TT_CCL:
         self.dispatch_fabric2d_buffers = {}
         # ready/data_valid pair for the model's serial high_bw_all_gather calls; see get_mla_high_bw_gather_semaphores.
         self.mla_high_bw_gather_semaphores = None
-        # ttnn.experimental.all_to_all_matmul's resources (its global semaphores), one per call signature; see
-        # get_all_to_all_matmul_resources.
-        self.all_to_all_matmul_resources = {}
+        # ttnn.experimental.all_to_all_matmul's ready_semaphore; see get_all_to_all_matmul_semaphore.
+        self.all_to_all_matmul_semaphore = None
         # ttnn.experimental.indexer_fused's ready_semaphore; see get_indexer_fused_semaphore.
         self.indexer_fused_semaphore = None
 
@@ -261,17 +260,22 @@ class TT_CCL:
             self.fused_rmsnorm_resources[key] = resources
         return resources
 
-    def get_all_to_all_matmul_resources(self, key, x, weight, **kwargs):
-        """ttnn.experimental.all_to_all_matmul_resources for a call site (`key`: the site and its input and weight
-        shapes), made on its first use and shared by every layer: their calls run one after another, and the op's
-        semaphores are counters whose values carry from one call to the next. They hold only those global semaphores (in
-        L1, the op's default); its landing ring is a circular buffer of each call's program."""
-        resources = self.all_to_all_matmul_resources.get(key)
-        if resources is None:
-            resources = self.all_to_all_matmul_resources[key] = ttnn.experimental.all_to_all_matmul_resources(
-                x, weight, **kwargs
-            )
-        return resources
+    def get_all_to_all_matmul_semaphore(self):
+        """ttnn.experimental.all_to_all_matmul's ready_semaphore for this mesh, made on first use (when the first layer
+        that runs the op is built) and shared by every layer and both call sites (the early-Q stem and the converse
+        wkv_b2): their calls run one after another and each returns it to zero. The op keys its fields by the ring
+        position of the chip that sends the ready, so one semaphore serves every call on the TP axis, whatever its
+        shape or cores (the Q stem beside the KV stem runs on the attention sub-device's cores).
+
+        Dedicated to all_to_all_matmul: do not hand all_to_all_matmul_semaphore to any other op (indexer_fused has its
+        own). It lives on sub_device_crs, which must cover the op's port and fabric_tx cores; the op refuses it
+        otherwise. In L1, as the op's per-call-site resources were before it: made at construction it sits at the top
+        of L1, clear of the circular buffers of later programs."""
+        if self.all_to_all_matmul_semaphore is None:
+            self.all_to_all_matmul_semaphore = ttnn.create_global_semaphore(self.mesh_device, self.sub_device_crs, 0)
+            # Every chip must have zeroed its copy before any neighbour bumps it.
+            ttnn.synchronize_device(self.mesh_device)
+        return self.all_to_all_matmul_semaphore
 
     def get_indexer_fused_semaphore(self):
         """ttnn.experimental.indexer_fused's ready_semaphore for this mesh, made on first use (when the first indexer
@@ -292,10 +296,6 @@ class TT_CCL:
             # Every chip must have zeroed its copy before any neighbour bumps it.
             ttnn.synchronize_device(self.mesh_device)
         return self.indexer_fused_semaphore
-
-    def release_all_to_all_matmul_resources(self):
-        """Drops every all_to_all_matmul resources object; the next call of each signature makes its resources again."""
-        self.all_to_all_matmul_resources.clear()
 
     def get_combine_overlap_semaphores(self, combine_axis: int):
         """fwd_arrived, final_arrived and expert_go, then combine's channel counters, for

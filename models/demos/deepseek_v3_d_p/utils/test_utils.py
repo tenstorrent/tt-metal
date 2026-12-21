@@ -422,8 +422,8 @@ def _dequantize_pack_quantized_state_dict(
 def is_per_tensor_fp8(quantization_config: Any) -> bool:
     """True for fp8 checkpoints scaled per tensor rather than per [128,128] block.
 
-    Signature is ``quant_method == "fp8"`` with **no** ``weight_block_size`` (Mistral Small 4 ships
-    `null`). The block-wise dequantizer cannot express this: it asserts
+    The signature is ``quant_method == "fp8"`` with no ``weight_block_size``.
+    The block-wise dequantizer cannot express this because it asserts
     ``tensor.ndim == inv_scale.ndim`` and a block shape of matching rank, and per-tensor scales are
     rank-0 scalars (dense) or ``[E, 1, 1]`` (stacked experts).
     """
@@ -437,7 +437,7 @@ def is_per_tensor_fp8(quantization_config: Any) -> bool:
 def _scale_to(tensor: torch.Tensor, scale: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """``(tensor * scale).to(dtype)``, without promoting the whole tensor to fp32 at once.
 
-    A stacked-expert weight is huge -- Mistral's ``mlp.experts.gate_up_proj`` is
+    A stacked-expert weight is huge -- a ``mlp.experts.gate_up_proj`` is
     [128, 4096, 4096] = 2.1G elements -- so the one-expression form costs ~21 GB of transient
     host RAM (8.6 fp32 input + 8.6 fp32 product + 4.3 bf16 output) for a single tensor, on a
     box that loads these layer by layer precisely to stay within RAM. When the scale has one
@@ -501,7 +501,7 @@ def dequantize_state_dict(
 ) -> dict[str, torch.Tensor]:
     """Dequantize an HF (sub-)state_dict for the d_p pipeline.
 
-    Three schemes are in play: compressed-tensors pack-quantized INT4, Mistral Small 4's
+    Three schemes are in play: compressed-tensors pack-quantized INT4,
     per-tensor fp8, and DeepSeek's block-wise fp8 (delegated unchanged to the shared deepseek_v3
     dequantizer).
     """
