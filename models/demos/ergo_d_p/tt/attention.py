@@ -48,6 +48,26 @@ def _norm_weight(weight: torch.Tensor) -> torch.Tensor:
     return weight.float().reshape(1, 1, 1, -1)
 
 
+def sdpa_program_config(mesh_device, is_global, local_heads, seq_len_per_chip):
+    """Ring SDPA config: 128-token chunks on sliding layers, packed key bands on global ones."""
+    grid = mesh_device.compute_with_storage_grid_size()
+    # One column stays free for the ring CCL workers.
+    sdpa_grid = ttnn.CoreCoord(grid.x - 1, grid.y)
+    q_chunk, k_chunk, k_splits = SDPA_CHUNK, SDPA_CHUNK, 1
+    if is_global:
+        q_chunk, k_chunk = GLOBAL_SDPA_Q_CHUNK, GLOBAL_SDPA_K_CHUNK
+        # Key bands of whole rows of units packing the heads' Q rows.
+        units = -(-local_heads * seq_len_per_chip // q_chunk)
+        k_splits = min(sdpa_grid.y // -(-units // sdpa_grid.x), SDPA_MAX_K_SPLITS)
+    return ttnn.SDPAProgramConfig(
+        compute_with_storage_grid_size=sdpa_grid,
+        q_chunk_size=q_chunk,
+        k_chunk_size=k_chunk,
+        k_splits=k_splits,
+        exp_approx_mode=False,
+    )
+
+
 class ErgoAttention:
     def __init__(
         self, mesh_device, config, state_dict, layer_idx, ccl_manager, mesh_config, seq_len_per_chip, cache_path
@@ -109,22 +129,8 @@ class ErgoAttention:
         self.norm_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True
         )
+        self.sdpa_program = sdpa_program_config(mesh_device, self.is_global, self.local_heads, seq_len_per_chip)
         grid = mesh_device.compute_with_storage_grid_size()
-        # One column stays free for the ring CCL workers.
-        sdpa_grid = ttnn.CoreCoord(grid.x - 1, grid.y)
-        q_chunk, k_chunk, k_splits = SDPA_CHUNK, SDPA_CHUNK, 1
-        if self.is_global:
-            q_chunk, k_chunk = GLOBAL_SDPA_Q_CHUNK, GLOBAL_SDPA_K_CHUNK
-            # Key bands of whole rows of units packing the heads' Q rows.
-            units = -(-self.local_heads * seq_len_per_chip // q_chunk)
-            k_splits = min(sdpa_grid.y // -(-units // sdpa_grid.x), SDPA_MAX_K_SPLITS)
-        self.sdpa_program = ttnn.SDPAProgramConfig(
-            compute_with_storage_grid_size=sdpa_grid,
-            q_chunk_size=q_chunk,
-            k_chunk_size=k_chunk,
-            k_splits=k_splits,
-            exp_approx_mode=False,
-        )
         self.sdpa_compute = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(), math_fidelity=ttnn.MathFidelity.HiFi2, math_approx_mode=False, fp32_dest_acc_en=False
         )
