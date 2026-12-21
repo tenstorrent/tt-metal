@@ -18091,6 +18091,10 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     Hooks: PK_CALL=0 = TINY16-17's per-candidate test (grid 2007 bit-identical to the head incl. prices, QB2 and Galaxy);
     PK_CALL=free = every slice too (A / B only, below). Moves: QB2 grid 36, Galaxy grid 32, all PK -> PK at a deeper block
     of the same slice (cell A p5i2 -> p5i4, priced 376.7 -> 286.3; cell B p5i1 -> p5i4, 44.75 -> 29.79); 332 / 498: 0.
+    **QB2 only (coordinator decision after 300739, below):** on a Blackhole Galaxy (cost::galaxy(): set by the die contour,
+    and by set_wlat_start(true) in the offline harnesses) the rule applies only with every die's clock pinned
+    (amm.set_clock / AMM_AICLK_MHZ: the price's clock is then the real one); hook PK_CALL=glx applies it unpinned too (A /
+    B). Galaxy grid 2007: bit-identical to the head incl. prices; the 32 Galaxy moves (PK_CALL=glx) wait for TINY18-1.
   - **Every slice (PK_CALL=free, the first version 02ceb84e271; QB2 ABBA #1, TTOP p04t03 t20261221T115927_TINY18,
     scratchpad/tiny18/x18/abq.txt): 42 moves, new / old geomean 0.888, 0 over tt, 1 over the head:**
     g_t16_m256_k512_n16384_bf4 p5i4 -> p6i4 1 x 2, priced 0.976, measured 1.008 (1.006 / 1.010). A slice change trades the
@@ -18138,6 +18142,11 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     ccl diffs PLANTIME lines only. Pricing only (no kernel change): no races.
     After the merge of the head 1d72f55df49 (item 87, NOB1; merge ccf878860ad): the same 36 / 32 grid moves, PK_CALL=0
     bit-identical to that head incl. prices, the gates and audits again clean against it, -Werror build 0 warnings.
+    QB2-only rule (8704943b404) against 1d72f55df49: Galaxy grid 2007 bit-identical incl. prices, QB2 the same 36 moves,
+    332 / 498 0 moves, determinism 0 / 0, planning cold <= 0.0707 s / warm <= 0.047 s single-thread, 551 accuracy = the
+    head, krn 855 / 854 OK 0 diff, kspl / natw / f2d / t1d clean, ccl diffs PLANTIME only, -Werror build 0 warnings
+    (scratchpad/tiny18/gates_t18g.log, audits_t18g.log). test_tiny_pk_call now pins the planner's clock (amm.set_clock,
+    planning only) so it holds on QB2 and Galaxy; that version has not run on a device yet.
 
 ### 2.103 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
 
@@ -18193,7 +18202,11 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   now holds Galaxies above 75 W (a07u20: ~1.5x the 75 W times). There the price's clock is ~0.8 GHz against ~1.2 measured,
   so compute-heavy differences are over-valued: g_t16_m192_k2048_n8192_bf16 PK p3i2 -> p3i8 (TINY18's depth rule) 1.045
   of the head on a07u20, 0.877 on a 75 W node. Fix: the die's TDP limit (or a calibrated contour) per Galaxy; until then
-  Galaxy device gates should run on 75 W nodes (bh_110a_quad8 now) or pin the clock.
+  Galaxy device gates should run on 75 W nodes (bh_110a_quad8 now) or pin the clock. Coordinator 12-21: every pick must
+  be <= the head on every Galaxy we may run on, and bh_110a_sc16's Galaxies mix TDP (Prometheus 6 h max chip power:
+  a07u20 160 W, a07u08 195 W, a07u14 55 W, a08u14 54 W), so TINY18's depth rule is off on an unpinned Galaxy (its 32
+  Galaxy grid moves, hook PK_CALL=glx, wait for per-Galaxy TDP pricing; data: 300739 on a07u20, scratchpad/tiny18/x18/abg.txt:
+  29 moved on the die, geomean 0.912, the p3i8 move 1.045, two bf8 moves 1.005 / 1.001 inside the 0.988-1.013 spread).
 - **TINY16-2 (2026-12-20, §2.97 TINY16): the 8-row th-row 1D's five overs (TINY14's class).** With PK refused by the
   call-level test, these calls fall to the 8-row tt 1D: g_t8_m64 K512-4096 N2048 p1i8 (64 cores of one column) 1.007-1.072
   of the head's BANDS, g_t8_m40_k3072_n8192 p4i6 1.043; PK at pcn 2 measured 0.85-0.95 of the head on the same cells
