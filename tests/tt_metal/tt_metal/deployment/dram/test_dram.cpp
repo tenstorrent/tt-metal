@@ -10,6 +10,7 @@
 #include <tt-logger/tt-logger.hpp>
 
 #include <atomic>
+#include <cerrno>
 #include <csignal>
 #include <cstdlib>
 
@@ -551,7 +552,34 @@ static std::vector<CoreCoord> get_worker_cores_for_deployment(IDevice* device) {
 }
 
 [[maybe_unused]]
-static uint32_t get_dram_test_bytes_from_env(uint32_t default_bytes) {
+static uint64_t get_dram_test_start_addr_from_env() {
+    const char* env = std::getenv("DRAM_TEST_START_ADDR");
+    if (env == nullptr) {
+        return 0u;
+    }
+
+    char* end = nullptr;
+    errno = 0;
+    const uint64_t start = std::strtoull(env, &end, 0);
+    TT_FATAL(
+        errno != ERANGE && std::isdigit(static_cast<unsigned char>(*env)) && end != env && *end == '\0',
+        "Invalid DRAM_TEST_START_ADDR: {} (expected a decimal or hexadecimal byte offset)",
+        env);
+    TT_FATAL(
+        start < DRAM_TEST_EFFECTIVE_MAX_BANK_BYTES,
+        "DRAM_TEST_START_ADDR=0x{:x} must be below the effective bank limit 0x{:x}",
+        start,
+        DRAM_TEST_EFFECTIVE_MAX_BANK_BYTES);
+    TT_FATAL(
+        start % DRAM_TEST_NOC_WORD_BYTES == 0,
+        "DRAM_TEST_START_ADDR must be aligned to {} bytes",
+        DRAM_TEST_NOC_WORD_BYTES);
+
+    return start;
+}
+
+[[maybe_unused]]
+static uint32_t get_dram_test_bytes_from_env(uint32_t default_bytes, uint64_t start_addr) {
     const char* env = std::getenv("DRAM_TEST_MBYTES");
 
     uint64_t bytes = default_bytes;
@@ -566,16 +594,21 @@ static uint32_t get_dram_test_bytes_from_env(uint32_t default_bytes) {
         log_info(tt::LogTest, "Using DRAM_TEST_BYTES={} MB ({} bytes)", value_mb, bytes);
     }
 
-    if (bytes > DRAM_TEST_EFFECTIVE_MAX_BANK_BYTES) {
+    const uint64_t available_bytes = DRAM_TEST_EFFECTIVE_MAX_BANK_BYTES - start_addr;
+    if (bytes > available_bytes) {
         log_info(
             tt::LogTest,
-            "Requested DRAM_TEST_BYTES={} bytes exceeds effective test limit {} bytes; clamping to exclude top {} "
-            "bytes",
+            "Requested DRAM_TEST_BYTES={} bytes exceeds available test length {} bytes at start 0x{:x}; "
+            "clamping to exclude top {} bytes",
             bytes,
-            DRAM_TEST_EFFECTIVE_MAX_BANK_BYTES,
+            available_bytes,
+            start_addr,
             DRAM_TEST_RESERVED_TOP_BYTES);
-        bytes = DRAM_TEST_EFFECTIVE_MAX_BANK_BYTES;
+        bytes = available_bytes;
     }
+
+    log_info(
+        tt::LogTest, "DRAM test range per bank: [0x{:x}, 0x{:x}), {} bytes", start_addr, start_addr + bytes, bytes);
 
     return static_cast<uint32_t>(bytes);
 }
@@ -767,7 +800,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
     const auto& kDeploymentPatterns = get_deployment_patterns_from_env();
 
     const uint32_t chunk_bytes = get_dram_chunk_bytes_from_env(4096u);
-    const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES);
+    const uint64_t controller_bank_offset = get_dram_test_start_addr_from_env();
+    const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES, controller_bank_offset);
 
     auto noc_mode = get_dram_noc_mode_from_env();
 
@@ -859,8 +893,8 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentOptimalWorkersAllDramBanks)
 
                         job.job_id = job_id++;
                         job.bank_id = assignment.bank_id;
-                        job.bank_offset_lo = 0u;
-                        job.bank_offset_hi = 0u;
+                        job.bank_offset_lo = controller_bank_offset & 0xFFFFFFFFull;
+                        job.bank_offset_hi = (controller_bank_offset >> 32) & 0xFFFFFFFFull;
                         job.total_bytes = total_bytes_per_controller;
                         job.chunk_bytes = chunk_bytes;
                         job.pattern_id = pattern_id;
@@ -1037,7 +1071,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
     DramGalaxySummary galaxy{};
     const auto galaxy_start = std::chrono::steady_clock::now();
 
-    constexpr uint64_t controller_bank_offset = 0u;
+    const uint64_t controller_bank_offset = get_dram_test_start_addr_from_env();
     const uint32_t repeats = get_dram_test_loops_from_env(1u);
     constexpr uint32_t initial_seed = 0x12345678u;
     constexpr uint32_t advance_seed = 1u;
@@ -1045,7 +1079,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentAllWorkersSingleDramSequent
     const auto& kDeploymentPatterns = get_deployment_patterns_from_env();
 
     const uint32_t chunk_bytes = get_dram_chunk_bytes_from_env(4096u);
-    const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES);
+    const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES, controller_bank_offset);
 
     auto noc_mode = get_dram_noc_mode_from_env();
 
@@ -1375,7 +1409,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
     DramGalaxySummary galaxy{};
     const auto galaxy_start = std::chrono::steady_clock::now();
 
-    constexpr uint64_t controller_bank_offset = 0u;
+    const uint64_t controller_bank_offset = get_dram_test_start_addr_from_env();
     const uint32_t repeats = get_dram_test_loops_from_env(1u);
     constexpr uint32_t initial_seed = 0x12345678u;
     constexpr uint32_t advance_seed = 1u;
@@ -1383,7 +1417,7 @@ TEST_F(MeshDispatchFixture, DramDeployment_PersistentPartitionedWorkersAllDramBa
     const auto& kDeploymentPatterns = get_deployment_patterns_from_env();
 
     const uint32_t chunk_bytes = get_dram_chunk_bytes_from_env(4096u);
-    const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES);
+    const uint32_t total_bytes_per_controller = get_dram_test_bytes_from_env(DRAM_TEST_BYTES, controller_bank_offset);
 
     auto noc_mode = get_dram_noc_mode_from_env();
 
