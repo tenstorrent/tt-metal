@@ -34,6 +34,11 @@
 #
 #   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --link-check
 #
+# --serve: instead of the demo, demo/server.py's OpenAI-compatible HTTP server on the same model; rank 0 (this host)
+# serves, the other rank takes the same steps (GLM53_SERVE_PORT, default 8000, and the rest of its GLM53_SERVE_*):
+#
+#   PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --serve
+#
 # The demo's settings pass through the environment (GLM53_TP, GLM53_DECODE_LAYERS, GLM53_LAYERS_PER_STAGE,
 # GLM53_STAGES_PER_RANK, GLM53_MAX_NEW_TOKENS, ...): tt-run forwards only TT_* variables to a remote rank (and an
 # -x in --mpi-args reaches only rank 0's app context), so every GLM53_* / GLM_* one set here goes on the ranks'
@@ -53,6 +58,7 @@ if [ -z "${OMPI_COMM_WORLD_RANK:-}" ]; then
     case "$arg" in
       --split) split=1 ;;
       --link-check) export GLM53_MULTIHOST_RUN=link ;;
+      --serve) export GLM53_MULTIHOST_RUN=serve ;;
       *) echo "unknown argument $arg" >&2; exit 2 ;;
     esac
   done
@@ -123,5 +129,8 @@ export PYTHONPATH=$TT_METAL_HOME LD_LIBRARY_PATH=$TT_METAL_HOME/build/lib VIRTUA
 echo "rank $OMPI_COMM_WORLD_RANK on $(hostname): $(env | grep -E '^GLM(53)?_' | sort | tr '\n' ' ')"
 if [ "${GLM53_MULTIHOST_RUN:-}" = link ]; then
   exec "$TT_METAL_HOME/python_env/bin/python" models/experimental/glm53/demo/multihost_link_check.py
+fi
+if [ "${GLM53_MULTIHOST_RUN:-}" = serve ]; then
+  exec "$TT_METAL_HOME/python_env/bin/python" -m models.experimental.glm53.demo.server
 fi
 exec "$TT_METAL_HOME/python_env/bin/python" -m pytest -s -p no:cacheprovider "$TEST"
