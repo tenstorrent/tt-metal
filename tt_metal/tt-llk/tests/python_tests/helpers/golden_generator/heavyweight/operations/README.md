@@ -38,7 +38,7 @@ that runs them.
 | `pipelines/eltwise.py` | `EltwiseBinaryGolden` |
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
-| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Where` on three, and `Square` and `Add` on SrcS |
+| `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -816,6 +816,41 @@ outside `vector_mode` keep what the out tile held: the operand it overwrites,
 or, past the operands, the zeros of a cleared Dest. Only 32x32 tiles are
 modelled, as the kernel's Dest tile stride is fixed. Run the Int32 test with
 `twos_complement=True`, as it stages raw words.
+
+`Lerp()` runs `calculate_lerp` and `Mac()` runs `calculate_mac`, from Dest
+tiles 0, 1 and 2 over tile 0, through the same chain as `Where`:
+
+| Op | Result | Instructions per pair of rows |
+|---|---|---|
+| `Lerp` | in0 + in2 * (in1 - in0) | SFPLOAD of the three tiles, SFPADD of -1.0 * in0 + in1, SFPMAD of in2 * diff + in0 |
+| `Mac` | in0 * in1 + in2 | SFPLOAD of the three tiles, SFPMAD |
+
+Each SFPADD and SFPMAD rounds once to fp32. Into a 16-bit Dest the result
+then goes through an SFPSTOCHRND to FP16B to nearest even before the store,
+which would otherwise truncate. Lerp loads and stores in mode SRCB. Mac uses
+FP32 from a 32-bit Dest and SRCB from a 16-bit one.
+
+On a Float32 Dest the simulator does not round the MAD exactly once: where
+the result cancels to far below the addend, it differs by a few fp32 ulps of
+the result. That is the MAD's internal precision, which this golden does not
+model. It leaves 225 of 3072 datums of mac and 301 of lerp off in the test,
+which the Float32 tolerance takes.
+
+`Addcmul(value)`, `Addcdiv(value)` and `SnakeBeta()` run `calculate_addcmul`,
+`calculate_addcdiv` and `calculate_snake_beta` through the same chain. Their
+kernels are SFPI rather than hand-written instructions, so they are modelled
+on values: each step rounded once to fp32, and the result rounded to Float16_b
+to nearest even before a store into a 16-bit Dest.
+
+| Op | Result | Steps |
+|---|---|---|
+| `Addcmul` | in0 + value * in1 * in2 | value * in1, then a MAD with in2 and in0 |
+| `Addcdiv` | in0 + value * in1 / in2 | in1 * value, the reciprocal of in2, then a MAD with in0 |
+| `SnakeBeta` | in0 + sin(in1 * in0)² / in2 | in1 * in0, its sine, the square, the reciprocal of in2, then a MAD with in0 |
+
+The reciprocal is the correctly rounded fp32 one and the sine is torch's,
+where the kernels run Newton steps and a range-reduced polynomial. Both land a
+few fp32 ulps away, which the test's Float32 ulp budgets take.
 
 ### On SrcS
 

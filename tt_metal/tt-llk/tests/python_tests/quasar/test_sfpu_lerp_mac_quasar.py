@@ -7,7 +7,16 @@ from collections import Counter
 import pytest
 import torch
 from helpers.format_config import DataFormat
-from helpers.golden_generators import TernarySFPUGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Addcdiv,
+    Addcmul,
+    Lerp,
+    Mac,
+    SfpuSpec,
+    SnakeBeta,
+    get_golden,
+)
 from helpers.llk_params import (
     ApproximationMode,
     DataCopyType,
@@ -26,7 +35,11 @@ from helpers.param_config import (
 )
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
+from helpers.test_config import (
+    TestConfig,
+    should_compute_direct_golden,
+    skip_if_direct_golden_unsupported,
+)
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     DATA_COPY_TYPE,
@@ -149,6 +162,34 @@ def _operands(mathop: MathOperation, torch_format) -> tuple:
     return src_a, src_b, src_c
 
 
+_SCALAR_VALUE = struct.unpack("<f", struct.pack("<I", _SCALAR_VALUE_BITS))[0]
+_OPS = {
+    MathOperation.SfpuLerp: Lerp(),
+    MathOperation.SfpuMac: Mac(),
+    MathOperation.SfpuAddcmul: Addcmul(_SCALAR_VALUE),
+    MathOperation.SfpuAddcdiv: Addcdiv(_SCALAR_VALUE),
+    MathOperation.SfpuSnakeBeta: SnakeBeta(),
+}
+
+
+def _golden(
+    mathop: MathOperation, operands, format_variant: QuasarSfpuVariant
+) -> torch.Tensor:
+    """The op on each section, in the Dest format the SFPU loads."""
+    dest_format = format_variant.sfpu_src
+    return get_golden(
+        SfpuSpec(_OPS[mathop], unpack_to_dest=format_variant.unpack_to_dest),
+        QUASAR,
+    ).run(
+        list(operands),
+        format_variant.formats.input_format,
+        format_variant.formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        num_faces=NUM_FACES_PER_TILE,
+    )
+
+
 def _section_interleaved(src_a, src_b, src_c) -> torch.Tensor:
     """buffer_A layout: for each section its three operand tiles, back to back."""
     tiles = []
@@ -231,10 +272,11 @@ def test_sfpu_lerp_mac_quasar(
     src_A = _section_interleaved(src_a, src_b, src_c)
     tile_cnt_A = NUM_SECTIONS * OPERAND_TILES
 
-    generate_golden = get_golden_generator(TernarySFPUGolden)
-    golden_tensor = generate_golden(
-        mathop, src_a, src_b, src_c, _SCALAR_VALUE_BITS, formats.output_format
-    )
+    golden_tensor = None
+    if not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
+    if not is_perf and should_compute_direct_golden():
+        golden_tensor = _golden(mathop, (src_a, src_b, src_c), format_variant)
 
     test_config_kwargs = {
         "test_name": "sources/quasar/sfpu_lerp_mac_quasar_test.cpp",
