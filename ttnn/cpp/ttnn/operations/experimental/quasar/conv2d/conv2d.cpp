@@ -888,7 +888,19 @@ Result conv2d_L1(
     if (force_conv_no_spill) {
         opt_conv_op_block_config.act_block_w_ntiles = full_inner_dim_k_ntiles;
         conv_config.full_inner_dim = true;
-
+    }
+    // Quasar: cap act_block_h for EVERY height-sharded conv, not only the no-spill path.
+    // - What overflows: one ACT_TILIZED block (act_block_h * act_block_w tiles) must fit the 16-bit DFB ring
+    //   extent, 65,536 units of 16 B (1 MB). The K-sliced fused path sizes ACT / ACT_TILIZED the same way as
+    //   no-spill, just with act_block_w = one kernel row.
+    // - Worked example, ResNet layer1 3x3 conv on the 1x3 grid: one core takes all 98 output tile rows, so
+    //   in0_block_num_tiles = 98 * 6 = 588; 588 * 2048 B = 1,204,224 B = 75,264 units > 65,536.
+    // - Symptom: the pack thread's reserve_back on act_tilized never succeeds, the math thread stalls behind
+    //   it and faults with MEM_READ_NO_RESPONSE (0x19). Only small grids such as 1x3 hit it; ttsim's larger
+    //   grid gives each core few enough rows to stay under the limit.
+    // - Why not gated on the split / no-spill path: that gate left the fused (default) conv uncapped, which is
+    //   the case that overflows.
+    if (force_conv_no_spill || (arch_is_quasar && height_sharded_conv && !mm_conv && !conv_is_1d_depthwise)) {
         // The no-spill path grows act_block_w from one filter row to the full K (filter_h*filter_w*Cin).
         // The ACT and ACT_TILIZED CBs are sized act_block_h * act_block_w tiles, so a large per-core output
         // height (act_block_h, e.g. the stem's 112 tiles) would push a CB's Quasar DFB TRISC ring extent
@@ -906,7 +918,7 @@ Result conv2d_L1(
         // ACT uses the input data format and may be double-buffered; ACT_TILIZED uses the output data format.
         const uint32_t act_db_units = act_db * act_in_units_per_tile;
         const uint32_t worst_units_per_h =
-            full_inner_dim_k_ntiles *
+            opt_conv_op_block_config.act_block_w_ntiles *
             (act_db_units > act_tilized_units_per_tile ? act_db_units : act_tilized_units_per_tile);
         constexpr uint32_t kDfbRingUnitCap = 65535u;  // strictly below the 65536 uint16_t DFB ring limit
         const uint32_t per_core_h_ntiles = opt_conv_op_parallel_config.per_core_out_matrix_height_ntile;
