@@ -29,7 +29,7 @@ from ttml.models.llama import Llama, LlamaConfig
 from ttml.modules import LoraConfig, LoraModel
 from ttml.parallel import TPStrategy
 from ttml.trainers import DcpCheckpointing, SFTConfig, SFTTrainer, TrainerCallback
-from ttml.trainers.dcp_checkpointing import _stateful
+from ttml.trainers.utils.dcp_checkpointing import _stateful
 
 VOCAB = 64
 SEQ = 32
