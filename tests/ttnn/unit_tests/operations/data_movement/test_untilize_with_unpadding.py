@@ -11,7 +11,7 @@ import ttnn
 
 from tt_py_test_utils_common.utility_functions import is_slow_dispatch
 from tests.ttnn.utils_for_testing import assert_equal
-from tests.ttnn.unit_tests.operations.data_movement.docstring_support import (
+from tests.ttnn.utils.docstring_support import (
     check_readable,
     docstring_dtype_layout_params,
     docstring_interleaved_buffer_type_params,
@@ -1192,6 +1192,64 @@ def test_untilize_with_unpadding_zero_volume_rejects_nonempty_output(device, exp
         ttnn.untilize_with_unpadding(tilized, ttnn.Shape([0, 31]))
 
 
+# output_tensor_end holds inclusive end indices, and the output is sized from them alone, so an end at or past the
+# input's padded extent would read beyond the input and return a larger tensor (issue 63761). Each case puts at least
+# one end there.
+@pytest.mark.parametrize(
+    "shape, output_end",
+    [
+        ((1, 1, 64, 64), (1, 1, 64, 32)),  # every end one past the input, as sizes rather than last indices
+        ((1, 1, 64, 64), (0, 0, 63, 64)),  # the last dimension
+        ((1, 1, 64, 64), (0, 0, 64, 31)),  # the rows
+        ((2, 1, 64, 64), (2, 0, 63, 63)),  # a leading dimension
+        ((1, 1, 60, 60), (0, 0, 64, 59)),  # past the tile padding of the rows
+        ((2, 2, 1, 32, 32), (1, 2, 0, 31, 31)),  # rank 5, a leading dimension
+        ((2, 2, 1, 32, 32), (0, 3, 0, 31, 31)),  # rank 5: folded into 4D, this end comes back within the input
+        ((40,), (64,)),  # rank 1, whose padded shape has one more dimension
+    ],
+)
+def test_untilize_with_unpadding_rejects_end_past_input(device, expect_error, shape, output_end):
+    tilized = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "is past the input"):
+        ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end))
+
+
+# The largest ends the bound allows, the input's last indices, return the whole input.
+@pytest.mark.parametrize("shape", [(1, 1, 64, 64), (2, 1, 64, 32), (1, 1, 60, 60), (2, 2, 1, 32, 32), (40,)])
+def test_untilize_with_unpadding_last_index_ends(device, shape):
+    torch_input = torch.rand(shape, dtype=torch.bfloat16)
+    tilized = ttnn.from_torch(torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    untilized = ttnn.untilize_with_unpadding(tilized, ttnn.Shape([extent - 1 for extent in shape]))
+    assert_equal(ttnn.to_torch(untilized), torch_input)
+
+
+# 2**32 - 1 keeps no index of a dimension. On a non-empty input that leaves nothing to write, so the op returns the
+# empty output without running a program.
+_NO_INDEX = 2**32 - 1
+
+
+@pytest.mark.parametrize(
+    "shape, output_end, expected_shape",
+    [
+        ((1, 1, 64, 64), (0, 0, 63, _NO_INDEX), (1, 1, 64, 0)),
+        ((1, 1, 64, 64), (0, 0, _NO_INDEX, 31), (1, 1, 0, 32)),
+        ((2, 1, 64, 64), (_NO_INDEX, 0, 63, 63), (0, 1, 64, 64)),
+        ((2, 2, 1, 32, 32), (1, _NO_INDEX, 0, 31, 31), (2, 0, 1, 32, 32)),
+        ((40,), (_NO_INDEX,), (0,)),
+    ],
+)
+def test_untilize_with_unpadding_no_index_end_on_nonempty_input(device, shape, output_end, expected_shape):
+    tilized = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    untilized = ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end))
+    assert tuple(untilized.shape) == expected_shape
+    assert untilized.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert ttnn.to_torch(untilized).numel() == 0
+
+
 # A sharded empty input is the case that routes to ttnn::untilize rather than
 # untilize_with_unpadding, because its padded shape already equals its logical one. The early
 # return feeds memory_config.value_or(input.memory_config()) into TensorLayout, so this is also the
@@ -1764,3 +1822,53 @@ def test_untilize_with_unpadding_rank_5_empty_crop_of_folded_dim(device):
 
     assert list(output.shape) == [2, 1, 1, 0, 64]
     assert output.layout == ttnn.ROW_MAJOR_LAYOUT
+
+
+# HEIGHT_SHARDED writers map each core's slabs linearly across all input batch slices and do not
+# remap or skip cropped leading dimensions, so changing any leading dim before [-2:] must raise
+# rather than silently corrupting adjacent slices or writing past the output buffer.
+@pytest.mark.parametrize(
+    "shape, shard_shape, num_cores, output_end",
+    [
+        ((2, 3, 32, 32), (96, 32), 2, [1, 1, 31, 31]),  # inner leading-dim crop
+        ((2, 3, 32, 32), (96, 32), 2, [0, 2, 31, 31]),  # outer leading-dim crop
+        ((2, 3, 20, 32), (96, 32), 2, [1, 1, 19, 31]),  # unaligned H with inner leading-dim crop
+        ((2, 2, 2, 32, 32), (128, 32), 2, [1, 1, 0, 31, 31]),  # rank-5 inner leading-dim crop
+    ],
+)
+@pytest.mark.parametrize("output_sharded", [False, True], ids=["interleaved", "height_sharded"])
+def test_untilize_with_unpadding_height_sharded_leading_dim_crop_raises(
+    device, expect_error, shape, shard_shape, num_cores, output_end, output_sharded
+):
+    grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, num_cores - 1))})
+    in_mem = ttnn.create_sharded_memory_config(
+        shape=shard_shape,
+        core_grid=grid,
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        orientation=ttnn.ShardOrientation.ROW_MAJOR,
+        use_height_and_width_as_shard_shape=True,
+    )
+    tilized = ttnn.from_torch(
+        torch.rand(shape, dtype=torch.bfloat16),
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=in_mem,
+    )
+
+    kwargs = {}
+    if output_sharded:
+        out_h = 1
+        for dim_end in output_end[:-1]:
+            out_h *= dim_end + 1
+        out_h //= num_cores
+        kwargs["memory_config"] = ttnn.create_sharded_memory_config(
+            shape=(out_h, output_end[-1] + 1),
+            core_grid=grid,
+            strategy=ttnn.ShardStrategy.HEIGHT,
+            orientation=ttnn.ShardOrientation.ROW_MAJOR,
+            use_height_and_width_as_shard_shape=True,
+        )
+
+    with expect_error(RuntimeError, "must equal output shape"):
+        ttnn.untilize_with_unpadding(tilized, ttnn.Shape(output_end), **kwargs)

@@ -59,7 +59,7 @@
 #include <tt_stl/span.hpp>
 #include <tt_stl/strong_type.hpp>
 #include <tt_stl/overloaded.hpp>
-#include "dispatch/system_memory_manager.hpp"
+#include "dispatch/host_cq.hpp"
 #include "tt_memory.h"
 #include "tt_metal/impl/dispatch/data_collection.hpp"
 #include "tt_metal/impl/dispatch/device_command_calculator.hpp"
@@ -79,6 +79,7 @@
 #include <impl/dispatch/dispatch_mem_map.hpp>
 #include "hostdev/rta_constants.h"
 #include "hostdev/remote_dfb_constants.h"
+#include "impl/emulation/emule_hooks.hpp"  // emule::kernel_text_slot
 
 namespace tt::tt_metal {
 enum NOC : uint8_t;
@@ -620,13 +621,17 @@ uint32_t finalize_kernel_bins(
     uint32_t& kernel_text_offset,
     uint32_t& kernel_text_size) {
     MetalContext& metal_ctx = MetalContext::instance(extract_context_id(device));
-    // Emule and Quasar mock don't have real binaries, skip finalization.
+    // On emule, a core type with no kernel groups has no text and, as on silicon, an empty config block: its
+    // base_offset can still count semaphores laid out for it (Quasar's DRAM cores have no config buffer to hold them).
     const auto target = metal_ctx.get_cluster().get_target_device_type();
-    if (target == tt::TargetDevice::Emule || (target == tt::TargetDevice::Mock && device->arch() == tt::ARCH::QUASAR)) {
+    if (target == tt::TargetDevice::Emule && kernel_groups.empty()) {
         kernel_text_offset = base_offset;
         kernel_text_size = 0;
-        return base_offset;
+        return 0;
     }
+    // Emule runs host code, not RISC-V binaries. Each binary still gets a text slot, which tt-emule fills with
+    // the kernel's identity, so a kernel-config block names its kernels wherever it is copied, as silicon's does.
+    const bool is_emule = target == tt::TargetDevice::Emule;
 
     const auto& hal = metal_ctx.hal();
     uint32_t l1_alignment = hal.get_alignment(HalMemType::L1);
@@ -646,12 +651,28 @@ uint32_t finalize_kernel_bins(
         std::ranges::fill(kg->kernel_text_offsets, 0);
         for (auto kernel_id : kg->kernel_ids) {
             const auto& kernel = kernels.at(kernel_id);
-            const auto& binaries = kernel->binaries(build_key);
             uint32_t num_binaries = kernel->expected_num_binaries();
             TT_ASSERT(kernel->get_kernel_programmable_core_type() == programmable_core_type);
+            const bool stored_in_config_buffer = hal.get_core_kernel_stored_in_config_buffer(programmable_core_type);
+            if (is_emule) {
+                for (uint32_t i = 0; i < num_binaries; i++) {
+                    const auto slot = emule::kernel_text_slot(
+                        programmable_core_type,
+                        kernel->get_kernel_processor_class(),
+                        kernel->get_kernel_processor_type(static_cast<int>(i)),
+                        offset);
+                    for (uint32_t processor_index : kernel->get_processor_indices_for_binary(static_cast<int>(i))) {
+                        kg->kernel_text_offsets[processor_index] = slot.offset;
+                        kernel_config.kernel_text_offset()[processor_index] = slot.offset;
+                        kernel_config.kernel_text_size()[processor_index] = slot.size;
+                    }
+                }
+                continue;
+            }
+            const auto& binaries = kernel->binaries(build_key);
             for (uint32_t i = 0; i < num_binaries; i++) {
                 uint32_t kernel_text_offset = 0;
-                if (hal.get_core_kernel_stored_in_config_buffer(programmable_core_type)) {
+                if (stored_in_config_buffer) {
                     kernel_text_offset = offset;
                     offset += binaries[i]->get_packed_size();
                     offset = tt::align(offset, l1_alignment);
@@ -766,13 +787,20 @@ void repoint_rta_data_into_command_stream(
         rta_locations[slot_keys[j]] = data_in_sequence;
         // rt_args_data points to args; data.second.get().data() points to count when watcher enabled.
         auto& rta = data.first.get();
-        if (rta.data() == (data.second.get().data() + count_word_offset)) {
+        // A core with no runtime args has an empty backing vector and a null view. Don't offset a null pointer
+        // (UB, and with the watcher's count word it would also never compare equal to the null view).
+        const auto& stored = data.second.get();
+        const uint32_t* const stored_args = stored.empty() ? nullptr : stored.data() + count_word_offset;
+        if (rta.data() == stored_args) {
             rta = RuntimeArgsData{data_in_sequence, rta.size()};
         } else {
             TT_ASSERT(
                 rta.data() ==
                 (reinterpret_cast<const uint32_t*>(std::get<0>(kernel_data_and_sizes[j])) + count_word_offset));
-            rta_updates.emplace_back(rta.data(), data_in_sequence, rta.size() * sizeof(uint32_t));
+            // Nothing to copy for an empty view; skipping also keeps a null src out of the later memcpy.
+            if (rta.size() > 0) {
+                rta_updates.emplace_back(rta.data(), data_in_sequence, rta.size() * sizeof(uint32_t));
+            }
         }
         offset += std::get<2>(kernel_data_and_sizes[j]);
     }
@@ -1058,6 +1086,9 @@ struct Transfer {
     // If set, this transfer materializes one host-only CrossNode page into its
     // dedicated config Buffer and must be refreshed before every cached enqueue.
     std::optional<std::pair<CoreCoord, uint8_t>> cross_node_config;
+    // If set, this transfer writes the dense PrefetcherPipe index to these logical cores. Command lists record where
+    // it lands so they can patch the pipe addresses in it.
+    std::optional<CoreRange> prefetcher_pipe_index_cores;
     size_t end() const { return start + data.size(); }
 };
 struct PairHash {
@@ -1207,9 +1238,12 @@ BatchedTransfers assemble_runtime_args_commands(
                                         unique_rta_slot_key(device_local_kernel_handle, x, y));
                                     TT_ASSERT(runtime_args_data.size() * sizeof(uint32_t) <= kg->rta_sizes[idx]);
                                     // Back up pointer to include count word for dispatch
-                                    // Device expects [count | args...] layout for watcher bounds checking
+                                    // Device expects [count | args...] layout for watcher bounds checking.
+                                    // A core with no runtime args has a null view: pass null (writers skip the
+                                    // copy and just advance by the stride) rather than offsetting a null pointer.
+                                    const uint32_t* const rta_view_data = kernel->runtime_args_data(core_coord).data();
                                     unique_rt_data_and_sizes.back().emplace_back(
-                                        kernel->runtime_args_data(core_coord).data() - count_word_offset,
+                                        rta_view_data != nullptr ? rta_view_data - count_word_offset : nullptr,
                                         runtime_args_data.size() * sizeof(uint32_t),
                                         kg->rta_sizes[idx]);
                                 }
@@ -1693,7 +1727,8 @@ public:
                         std::vector<Transfer>{
                             {.start = start_addr,
                              .data = ttsl::Span<const uint8_t>(
-                                 reinterpret_cast<const uint8_t*>(payload.data()), payload_bytes)}};
+                                 reinterpret_cast<const uint8_t*>(payload.data()), payload_bytes),
+                             .prefetcher_pipe_index_cores = core_range}};
                 }
             }
         }
@@ -2168,6 +2203,12 @@ public:
                          data_collection_location[j],
                          static_cast<uint32_t>(transfer.data.size())});
                 }
+                if (transfer.prefetcher_pipe_index_cores.has_value()) {
+                    program_command_sequence.prefetcher_pipe_index_locations.push_back(
+                        {*transfer.prefetcher_pipe_index_cores,
+                         data_collection_location[j],
+                         static_cast<uint32_t>(transfer.data.size())});
+                }
                 if (transfer.rta_data) {
                     program_command_sequence.common_rta_locations[transfer.rta_kernel].push_back(
                         reinterpret_cast<uint32_t*>(data_collection_location[j] + count_word_byte_offset));
@@ -2473,6 +2514,8 @@ void assemble_device_commands(
     // Assemble config buffer
     DeviceCommandCalculator program_config_buffer_calculator(metal_ctx);
 
+    // These configs go to the objects' cores, which count towards the program's sub-devices
+    // (for_each_dispatched_object in program.cpp). Any new write beyond kernel cores belongs in that list too.
     SemphoreCommandGenerator semaphore_command_generator;
     semaphore_command_generator.size_commands(metal_ctx, program, mesh_device, constants, batched_transfers);
 
@@ -2547,7 +2590,7 @@ void assemble_device_commands(
     const auto& program_transfer_info = program.get_program_transfer_info();
     if (!program_transfer_info.kernel_bins.empty()) {
         TT_FATAL(
-            program.get_kernels_buffer(mesh_device).get(),
+            program.get_kernels_buffer(*mesh_device).get(),
             "Expected Kernel Binary Buffer to be allocated for program.");
     }
     ProgramBinaryCommandGenerator program_binary_command_generator;
@@ -2556,7 +2599,7 @@ void assemble_device_commands(
         mesh_device,
         program,
         program_transfer_info,
-        program.get_kernels_buffer(mesh_device),
+        program.get_kernels_buffer(*mesh_device),
         constants,
         program_binary_calculator,
         use_prefetcher_cache);
@@ -2568,7 +2611,7 @@ void assemble_device_commands(
         program_command_sequence.program_binary_command_sequence.size_bytes() ==
         program_command_sequence.program_binary_command_sequence.write_offset_bytes());
     if (use_prefetcher_cache) {
-        program_command_sequence.kernel_bins_base_addr = program.get_kernels_buffer(mesh_device)->address();
+        program_command_sequence.kernel_bins_base_addr = program.get_kernels_buffer(*mesh_device)->address();
     }
 
     // Assemble wait barrier command sequence
@@ -2792,7 +2835,10 @@ void update_circular_buffer_configs(ProgramCommandSequence& cached_program_comma
     }
 }
 
-void update_program_dispatch_commands(
+namespace {
+
+template <bool RecordMetadata>
+void update_program_dispatch_commands_impl(
     ProgramImpl& program,
     ProgramCommandSequence& cached_program_command_sequence,
     uint32_t multicast_cores_launch_message_wptr,
@@ -2842,7 +2888,9 @@ void update_program_dispatch_commands(
     cached_program_command_sequence.preamble_command_sequence.update_cmd_sequence(
         program_host_id_offset, &runtime_id, sizeof(runtime_id));
 
-    RecordProgramMetadata(program.get_context_id(), program);
+    if constexpr (RecordMetadata) {
+        RecordProgramMetadata(program.get_context_id(), program);
+    }
 
     if (hal.get_programmable_core_type_count() >= 2) {
         cached_program_command_sequence.preamble_command_sequence.update_cmd_sequence(
@@ -2949,6 +2997,40 @@ void update_program_dispatch_commands(
     // Update go signal to reflect the new launch_msg slot and wait count
     cached_program_command_sequence.mcast_go_signal_cmd_ptr->go_ring_slot = multicast_cores_launch_message_wptr;
     cached_program_command_sequence.mcast_go_signal_cmd_ptr->wait_count = expected_num_workers_completed;
+}
+
+}  // namespace
+
+void update_program_dispatch_commands(
+    ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status) {
+    update_program_dispatch_commands_impl<true>(
+        program,
+        cached_program_command_sequence,
+        multicast_cores_launch_message_wptr,
+        expected_num_workers_completed,
+        dispatch_md,
+        program_binary_status);
+}
+
+void update_program_dispatch_commands_without_metadata(
+    ProgramImpl& program,
+    ProgramCommandSequence& cached_program_command_sequence,
+    uint32_t multicast_cores_launch_message_wptr,
+    uint32_t expected_num_workers_completed,
+    const ProgramDispatchMetadata& dispatch_md,
+    ProgramBinaryStatus program_binary_status) {
+    update_program_dispatch_commands_impl<false>(
+        program,
+        cached_program_command_sequence,
+        multicast_cores_launch_message_wptr,
+        expected_num_workers_completed,
+        dispatch_md,
+        program_binary_status);
 }
 
 void update_traced_program_dispatch_commands(
@@ -3533,15 +3615,14 @@ void reset_config_buf_mgrs_and_expected_workers(
 
 void reset_worker_dispatch_state_on_device(
     distributed::MeshDevice* mesh_device,
-    SystemMemoryManager& manager,
-    uint8_t cq_id,
+    HostCq& cq,
     const DispatchArray<uint32_t>& expected_num_workers_completed,
     const DispatchArray<LaunchMessageRingBufferState>& worker_launch_message_buffer_state,
     bool reset_launch_msg_state,
     ttsl::Span<const vector_aligned<uint32_t>> setup_commands) {
     auto num_sub_devices = mesh_device->num_sub_devices();
 
-    MetalContext& metal_ctx = manager.metal_context();
+    MetalContext& metal_ctx = cq.backing().context();
     tt::tt_metal::DeviceCommandCalculator calculator(metal_ctx);
     if (reset_launch_msg_state) {
         for (int i = 0; i < num_sub_devices; ++i) {
@@ -3564,7 +3645,7 @@ void reset_worker_dispatch_state_on_device(
         reset_size, first_setup_size, metal_ctx.dispatch_mem_map().max_prefetch_command_size());
     const uint32_t cmd_sequence_sizeB = reset_size + (combine_setup ? first_setup_size : 0);
 
-    void* cmd_region = manager.issue_queue_reserve(cmd_sequence_sizeB, cq_id);
+    void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
     DispatcherSelect dispatcher_for_go_signal = DispatcherSelect::DISPATCH_MASTER;
     if (reset_launch_msg_state) {
@@ -3616,28 +3697,22 @@ void reset_worker_dispatch_state_on_device(
     }
     TT_ASSERT(command_sequence.write_offset_bytes() == reset_size);
     if (combine_setup && first_setup_size != 0) {
-        manager.cq_write(
-            setup_commands.front().data(), first_setup_size, manager.get_issue_queue_write_ptr(cq_id) + reset_size);
+        cq.cq_write(setup_commands.front().data(), first_setup_size, cq.issue_queue_write_ptr() + reset_size);
     }
-    manager.issue_queue_push_back(cmd_sequence_sizeB, cq_id);
-    manager.fetch_queue_reserve_back(cq_id);
-    manager.fetch_queue_write(cmd_sequence_sizeB, cq_id);
+    cq.publish(cmd_sequence_sizeB);
     for (size_t i = combine_setup && !setup_commands.empty() ? 1 : 0; i < setup_commands.size(); ++i) {
         const auto& batch = setup_commands[i];
         const uint32_t size = batch.size() * sizeof(uint32_t);
-        manager.issue_queue_reserve(size, cq_id);
-        manager.cq_write(batch.data(), size, manager.get_issue_queue_write_ptr(cq_id));
-        manager.issue_queue_push_back(size, cq_id);
-        manager.fetch_queue_reserve_back(cq_id);
-        manager.fetch_queue_write(size, cq_id);
+        cq.issue_queue_reserve(size);
+        cq.cq_write(batch.data(), size, cq.issue_queue_write_ptr());
+        cq.publish(size);
     }
 }
 
 static HostMemDeviceCommand build_set_num_worker_sems_on_dispatch(
-    SystemMemoryManager& manager, uint32_t num_worker_sems, ttsl::Span<const uint32_t> workers_per_sub_device) {
+    MetalContext& metal_ctx, uint32_t num_worker_sems, ttsl::Span<const uint32_t> workers_per_sub_device) {
     TT_ASSERT(num_worker_sems <= DispatchSettings::DISPATCH_MESSAGE_ENTRIES);
     TT_ASSERT(workers_per_sub_device.size() == num_worker_sems);
-    MetalContext& metal_ctx = manager.metal_context();
     tt::tt_metal::DeviceCommandCalculator calculator(metal_ctx);
     if (metal_ctx.get_dispatch_query_manager().dispatch_s_enabled()) {
         calculator.add_dispatch_set_num_worker_sems();
@@ -3657,21 +3732,17 @@ static HostMemDeviceCommand build_set_num_worker_sems_on_dispatch(
     return command_sequence;
 }
 
-static void submit_setup_commands(SystemMemoryManager& manager, uint8_t cq_id, const void* data, uint32_t size) {
-    manager.issue_queue_reserve(size, cq_id);
-    manager.cq_write(data, size, manager.get_issue_queue_write_ptr(cq_id));
-    manager.issue_queue_push_back(size, cq_id);
-    manager.fetch_queue_reserve_back(cq_id);
-    manager.fetch_queue_write(size, cq_id);
+static void submit_setup_commands(HostCq& cq, const void* data, uint32_t size) {
+    cq.issue_queue_reserve(size);
+    cq.cq_write(data, size, cq.issue_queue_write_ptr());
+    cq.publish(size);
 }
 
 void set_num_worker_sems_on_dispatch(
-    SystemMemoryManager& manager,
-    uint8_t cq_id,
-    uint32_t num_worker_sems,
-    ttsl::Span<const uint32_t> workers_per_sub_device) {
-    auto commands = build_set_num_worker_sems_on_dispatch(manager, num_worker_sems, workers_per_sub_device);
-    submit_setup_commands(manager, cq_id, commands.data(), commands.size_bytes());
+    HostCq& cq, uint32_t num_worker_sems, ttsl::Span<const uint32_t> workers_per_sub_device) {
+    auto commands =
+        build_set_num_worker_sems_on_dispatch(cq.backing().context(), num_worker_sems, workers_per_sub_device);
+    submit_setup_commands(cq, commands.data(), commands.size_bytes());
 }
 
 // Wait for number of workers to complete and then reset the counter on the device
@@ -3685,9 +3756,9 @@ void reset_expected_num_workers_completed_on_device(
     }
     calculator.add_dispatch_wait();
 
-    auto& manager = device->sysmem_manager();
+    HostCq& cq = host_cq(*device, cq_id);
     const auto cmd_sequence_sizeB = calculator.write_offset_bytes();
-    void* cmd_region = manager.issue_queue_reserve(cmd_sequence_sizeB, cq_id);
+    void* cmd_region = cq.issue_queue_reserve(cmd_sequence_sizeB);
     HugepageDeviceCommand command_sequence(metal_ctx, cmd_region, cmd_sequence_sizeB);
     const auto populate_dispatch_wait_cmd = [&](DispatcherSelect dispatcher_type) {
         command_sequence.add_dispatch_wait(
@@ -3703,10 +3774,8 @@ void reset_expected_num_workers_completed_on_device(
     }
     populate_dispatch_wait_cmd(DispatcherSelect::DISPATCH_MASTER);
 
-    manager.cq_write(cmd_region, cmd_sequence_sizeB, manager.get_issue_queue_write_ptr(cq_id));
-    manager.issue_queue_push_back(cmd_sequence_sizeB, cq_id);
-    manager.fetch_queue_reserve_back(cq_id);
-    manager.fetch_queue_write(cmd_sequence_sizeB, cq_id);
+    cq.cq_write(cmd_region, cmd_sequence_sizeB, cq.issue_queue_write_ptr());
+    cq.publish(cmd_sequence_sizeB);
 }
 
 ExpectedNumWorkerUpdates get_expected_num_workers_completed_updates(
@@ -3834,9 +3903,8 @@ std::vector<vector_aligned<uint32_t>> build_sub_device_setup_commands(
     ttsl::Span<const uint32_t> workers_per_sub_device,
     const std::vector<std::pair<CoreRangeSet, uint32_t>>& core_go_message_mapping,
     bool reset_launch_msg_state) {
-    auto& manager = device->sysmem_manager();
-    const auto max_size =
-        MetalContext::instance(device->get_context_id()).dispatch_mem_map().max_prefetch_command_size();
+    MetalContext& metal_ctx = MetalContext::instance(device->get_context_id());
+    const auto max_size = metal_ctx.dispatch_mem_map().max_prefetch_command_size();
     std::vector<vector_aligned<uint32_t>> batches;
     auto append = [&](const HostMemDeviceCommand& commands) {
         setup_batch::append_setup_commands(
@@ -3845,7 +3913,7 @@ std::vector<vector_aligned<uint32_t>> build_sub_device_setup_commands(
                 static_cast<const uint32_t*>(commands.data()), commands.size_bytes() / sizeof(uint32_t)),
             max_size);
     };
-    append(build_set_num_worker_sems_on_dispatch(manager, workers_per_sub_device.size(), workers_per_sub_device));
+    append(build_set_num_worker_sems_on_dispatch(metal_ctx, workers_per_sub_device.size(), workers_per_sub_device));
     if (reset_launch_msg_state) {
         append(build_set_core_go_message_mapping_on_device(device, core_go_message_mapping));
     }

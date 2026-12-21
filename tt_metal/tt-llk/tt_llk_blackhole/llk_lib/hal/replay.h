@@ -9,7 +9,7 @@
 
 #include "ckernel.h"
 #include "llk_assert.h"
-#include "lltt.h"
+#include "utils/operation.h"
 #include "utils/validate.h"
 
 namespace hal::replay
@@ -45,9 +45,9 @@ constexpr bool is_valid(const BufferRange range)
     return range.start < BUFFER_SIZE && range.count >= 1 && range.count <= BUFFER_SIZE - range.start;
 }
 
-constexpr lltt::ExecBool exec_while_recording(const RecordBehavior behavior)
+constexpr bool exec_while_recording(const RecordBehavior behavior)
 {
-    return behavior == RecordBehavior::RecordAndExecute ? lltt::Exec : lltt::NoExec;
+    return behavior == RecordBehavior::RecordAndExecute;
 }
 
 constexpr std::uint32_t get_operation(const BufferRange range)
@@ -58,13 +58,13 @@ constexpr std::uint32_t get_operation(const BufferRange range)
 template <BufferRange Range, RecordBehavior Behavior>
 inline __attribute__((always_inline)) void begin_recording()
 {
-    lltt::record<exec_while_recording(Behavior)>(Range.start, Range.count);
+    TTI_REPLAY(Range.start, Range.count, exec_while_recording(Behavior), 1);
 }
 
 template <RecordBehavior Behavior>
 inline __attribute__((always_inline)) void begin_recording(const BufferRange range)
 {
-    lltt::record<exec_while_recording(Behavior)>(range.start, range.count);
+    TT_REPLAY(range.start, range.count, exec_while_recording(Behavior), 1);
 }
 
 template <typename BeginRecording, typename Callable, typename... Args>
@@ -147,7 +147,7 @@ inline __attribute__((always_inline)) void run()
 {
     static_assert(detail::is_valid(Range), "Replay range requires count >= 1 and start + count <= 32");
 
-    lltt::replay(Range.start, Range.count);
+    TTI_REPLAY(Range.start, Range.count, 0, 0);
 }
 
 /**
@@ -160,34 +160,34 @@ inline __attribute__((always_inline)) void run(const BufferRange range)
 {
     LLK_ASSERT(detail::is_valid(range), "Replay range requires count >= 1 and start + count <= 32");
 
-    lltt::replay(range.start, range.count);
+    TT_REPLAY(range.start, range.count, 0, 0);
 }
 
 /**
  * @brief Encode a compile-time-selected replay operation without issuing it.
  *
  * @tparam Range: Buffer range the encoded operation will replay.
- * @note Use the result where another expander accepts an encoded operation, such as a MOP field.
+ * @note Use the result where another expander accepts an encoded operation, such as a MOP field, or issue it later with hal::run.
  */
 template <BufferRange Range>
-constexpr std::uint32_t get_operation()
+constexpr hal::Operation get_operation()
 {
     static_assert(detail::is_valid(Range), "Replay range requires count >= 1 and start + count <= 32");
 
-    return detail::get_operation(Range);
+    return hal::detail::make_operation(detail::get_operation(Range));
 }
 
 /**
  * @brief Encode a runtime-selected replay operation without issuing it.
  *
  * @param range: Buffer range the encoded operation will replay.
- * @note Use the result where another expander accepts an encoded operation, such as a MOP field.
+ * @note Use the result where another expander accepts an encoded operation, such as a MOP field, or issue it later with hal::run.
  * @note Usable in constant expressions, where an invalid range is a compile error.
  */
-constexpr __attribute__((always_inline)) std::uint32_t get_operation(const BufferRange range)
+constexpr __attribute__((always_inline)) hal::Operation get_operation(const BufferRange range)
 {
     hal::detail::require(detail::is_valid(range), "Replay range requires count >= 1 and start + count <= 32");
-    return detail::get_operation(range);
+    return hal::detail::make_operation(detail::get_operation(range));
 }
 
 } // namespace hal::replay

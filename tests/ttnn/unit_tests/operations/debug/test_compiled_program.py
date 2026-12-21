@@ -49,6 +49,16 @@ def plain_cb():
     )
 
 
+def l1_backed_cb(device):
+    """CB 0 backed by an L1 tensor sharded over CORES (two tiles per core), and that tensor."""
+    shard_spec = ttnn.ShardSpec(CORES, [64, 32], ttnn.ShardOrientation.ROW_MAJOR)
+    memory_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, shard_spec)
+    tensor = ttnn.allocate_tensor_on_device(
+        ttnn.Shape([1, 1, 64 * CORES.num_cores(), 32]), ttnn.bfloat16, ttnn.TILE_LAYOUT, device, memory_config
+    )
+    return ttnn.cb_descriptor_from_sharded_tensor(0, tensor), tensor
+
+
 def copy_descriptor(input_tensor, output_tensor, cb, compile_time_arg=0):
     """A DRAM-to-DRAM copy of NUM_TILES tiles over CORES: a reader and a writer sharing CB 0 (`cb`).
 
@@ -113,6 +123,34 @@ def test_run_compiled_program(device):
     assert torch.equal(output_of(device, other_output), other_data)
 
 
+def test_compile_leaves_the_program_cache_alone(device):
+    """Compiled programs share their program with each other, not with the program cache."""
+    device.clear_program_cache()
+    data, input_tensor, output_tensor = make_io(device)
+    io_tensors = [input_tensor, output_tensor]
+    compiled = ttnn.experimental.compile_generic_op(
+        io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+    )
+    other_data, other_input, other_output = make_io(device)
+    other_io = [other_input, other_output]
+    other = ttnn.experimental.compile_generic_op(other_io, copy_descriptor(other_input, other_output, plain_cb()))
+    assert device.num_program_cache_entries() == 0
+
+    # generic_op of the same key builds its own program, in the program cache.
+    generic_data, generic_input, generic_output = make_io(device)
+    ttnn.generic_op([generic_input, generic_output], copy_descriptor(generic_input, generic_output, plain_cb()))
+    assert device.num_program_cache_entries() == 1
+    assert torch.equal(output_of(device, generic_output), generic_data)
+
+    # Compiled programs that share a program each run with their own tensors.
+    ttnn.experimental.run_compiled_program(
+        compiled, io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+    )
+    assert torch.equal(output_of(device, output_tensor), data)
+    ttnn.experimental.run_compiled_program(other, other_io, copy_descriptor(other_input, other_output, plain_cb()))
+    assert torch.equal(output_of(device, other_output), other_data)
+
+
 def test_run_rejects_a_different_program(device, expect_error):
     _, input_tensor, output_tensor = make_io(device)
     io_tensors = [input_tensor, output_tensor]
@@ -128,16 +166,53 @@ def test_run_rejects_a_different_program(device, expect_error):
 
 @needs_kernel_config_buffer
 @pytest.mark.parametrize("bottom_up", [False, True])
-def test_run_from_kernel_config_buffer(device, bottom_up):
-    data, input_tensor, output_tensor = make_io(device)
-    io_tensors = [input_tensor, output_tensor]
-    descriptor = copy_descriptor(input_tensor, output_tensor, plain_cb())
+def test_run_from_kernel_config_buffer(mesh_device, bottom_up):
+    data, input_tensor, output_tensor = make_io(mesh_device)
+    # A bottom-up buffer takes the bottom of L1, where static CBs go, so the CB lives in an L1 tensor.
+    cb, cb_tensor = l1_backed_cb(mesh_device)
+    io_tensors = [input_tensor, cb_tensor, output_tensor]
+    # A program per device, so a mesh of several devices compiles them in parallel.
+    descriptor = ttnn.MeshProgramDescriptor(
+        {
+            ttnn.MeshCoordinateRange(coord, coord): copy_descriptor(input_tensor, output_tensor, cb)
+            for coord in ttnn.MeshCoordinateRange(mesh_device.shape)
+        }
+    )
     compiled = ttnn.experimental.compile_generic_op(io_tensors, descriptor)
-    buffer = ttnn.experimental.create_kernel_config_buffer(device, compiled, bottom_up=bottom_up)
+    buffer = ttnn.experimental.create_kernel_config_buffer(mesh_device, compiled, bottom_up=bottom_up)
     assert buffer.max_size > 0
 
     ttnn.experimental.run_compiled_program(compiled, io_tensors, descriptor, kernel_config_buffer=buffer)
-    assert torch.equal(output_of(device, output_tensor), data)
+    ttnn.synchronize_device(mesh_device)
+    for device_output in ttnn.get_device_tensors(output_tensor):
+        assert torch.equal(ttnn.to_torch(device_output), data)
+
+
+@needs_kernel_config_buffer
+def test_run_from_kernel_config_buffer_shared_program(device):
+    """Compiled programs of one key share a program, but each runs from its own kernel config buffer."""
+    compiled_programs = []
+    for _ in range(2):
+        _, input_tensor, output_tensor = make_io(device)
+        io_tensors = [input_tensor, output_tensor]
+        compiled = ttnn.experimental.compile_generic_op(
+            io_tensors, copy_descriptor(input_tensor, output_tensor, plain_cb())
+        )
+        buffer = ttnn.experimental.create_kernel_config_buffer(device, compiled)
+        compiled_programs.append((compiled, buffer))
+
+    # Interleaved, so each run follows one from the other buffer. New random data each run, so a run that wrote nothing
+    # cannot pass.
+    for compiled, buffer in compiled_programs + compiled_programs:
+        data, input_tensor, output_tensor = make_io(device)
+        io_tensors = [input_tensor, output_tensor]
+        ttnn.experimental.run_compiled_program(
+            compiled,
+            io_tensors,
+            copy_descriptor(input_tensor, output_tensor, plain_cb()),
+            kernel_config_buffer=buffer,
+        )
+        assert torch.equal(output_of(device, output_tensor), data)
 
 
 @skip_for_slow_dispatch()

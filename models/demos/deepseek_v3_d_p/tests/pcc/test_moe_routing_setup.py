@@ -73,22 +73,22 @@ from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(2, 4), topology="mesh-2x4"),
             id="fabric2d-mesh-2x4",
         ),
-        # One 4x4 prefill stage (a Galaxy tray half): the dispatch axis is mesh axis 1.
+        # One 4x4 prefill stage (a Galaxy tray half): the dispatch axis is mesh axis 0, a line.
         pytest.param(
             (4, 4),
             torus_x_device_params(fabric_payload_size=7 * 1024),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-x-4x4-sp1",
+            id="torus-x-4x4",
         ),
         pytest.param(
             (4, 4),
             torus_xy_device_params(fabric_payload_size=7 * 1024),
             2,
-            1,
+            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(4, 4), topology="mesh-4x4"),
-            id="torus-xy-4x4-sp1",
+            id="torus-xy-4x4",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -257,7 +257,6 @@ def test_prep_dispatch_combine(
         tt_expert_token_counts,
         tt_expert_region_offsets,
         tt_per_device_expert_counter,
-        tt_all_dispatch_offsets,
     ) = tt_gate_outputs(
         ttnn_top_k_experts_indices=tt_indices,
         num_routed_experts=num_routed_experts,
@@ -317,12 +316,3 @@ def test_prep_dispatch_combine(
 
     for r in [replication_result, region_replication_result, offsets_result, counts_result, region_offsets_result]:
         r.assert_passed(f"{r.name} validation failed")
-
-    # Every chip in dispatch group g holds group g's whole offsets table. Groups run along the axis SP
-    # does not use: mesh columns at sp_axis 0, mesh rows at sp_axis 1.
-    mesh_cols = mesh_device.shape[1]
-    for dev_idx, tensor in enumerate(ttnn.get_device_tensors(tt_all_dispatch_offsets)):
-        row, col = divmod(dev_idx, mesh_cols)
-        group = col if sp_axis == 0 else row
-        table = ttnn.to_torch(tensor).reshape(dispatch_group_size, num_routed_experts).int()
-        assert torch.equal(table, expert_offsets[group].int()), f"all_dispatch_offsets mismatch on device {dev_idx}"

@@ -33,7 +33,6 @@ from ttml.common.utils import (
     no_grad,
     resolve_pad_token_id,
     round_up_to_tile,
-    validate_clip_grad_norm,
     validate_precision,
 )
 from ttml.modules import RunMode
@@ -1434,8 +1433,6 @@ class GRPOTrainer:
         pad_token = resolve_pad_token_id(tokenizer)
 
         optimizer = create_optimizer(tt_model, self.optimizer_dict)
-        if grpo_cfg.use_clip_grad_norm:
-            validate_clip_grad_norm(tt_model)
 
         num_devices = self._batch_layout.num_shards
         prompts, extra_columns, generation_batch_prompts = self._prompt_batches(dataset, tokenizer, num_devices)
@@ -1681,13 +1678,14 @@ class GRPOTrainer:
         Ordering:
           1. Grad sync (FSDP / parallelism-context DDP / named-mesh DDP).
           2. Callback ``on_before_optimizer_step`` fires (sees unclipped grads).
-          3. ``ttml.core.clip_grad_norm`` AFTER grad sync so every rank clips
-             the identical reduced grads. Guarded by ``config.use_clip_grad_norm``.
+          3. ``ttml.core.clip_grad_norm`` AFTER grad sync, so replicated grads
+             match on every rank and every rank clips by the norm of the whole
+             model (FSDP shards included). Guarded by ``config.use_clip_grad_norm``.
           4. ``optimizer.step()`` + ``zero_grad``.
           5. ``self._lr_scheduler.step()`` sets the next step's LR.
         """
         if self._batch_layout.fsdp_enabled:
-            ttml.sync_gradients(self.model.parameters(), axis_names=self._batch_layout.fsdp_sync_axes)
+            ttml.sync_gradients(self.model.parameters())
         elif self._batch_layout.ddp_context_enabled:
             # Parallelism-context DDP (Llama): a parallelism context
             # is initialized, so use its gradient sync. ``sync_gradients`` would
@@ -1701,7 +1699,7 @@ class GRPOTrainer:
             # primitive FSDP uses. The loss normalization divides by
             # ``grad_sync_world_size`` (= the "dp" axis size here), matched to
             # this reduction.
-            ttml.sync_gradients(self.model.parameters(), axis_names=("dp",))
+            ttml.sync_gradients(self.model.parameters())
 
         for cb in self.callbacks:
             self._time_callback(cb, "on_before_optimizer_step", self)

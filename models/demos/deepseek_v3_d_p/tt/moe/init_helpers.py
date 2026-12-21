@@ -20,191 +20,16 @@ from tqdm import tqdm
 
 import ttnn
 from models.common.utility_functions import is_blackhole
-from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
 # Fabric packet payload limits (conservative round values below hardware maximums).
 MAX_PAYLOAD_SIZE_BH = 14 * 1024  # Blackhole hardware max ~15232 B
 MAX_PAYLOAD_SIZE_WH = 7 * 1024  # Wormhole hardware max ~7616 B
-CMB_FABRIC2D_ROUTING_INFO_BYTES = 64
+FABRIC_ROUTING_INFO_BYTES = 64
 
 
 def get_max_payload_size() -> int:
     """Return the arch-appropriate fabric payload size. Deferred to avoid probing hardware at import time."""
-    return (MAX_PAYLOAD_SIZE_BH if is_blackhole() else MAX_PAYLOAD_SIZE_WH) + CMB_FABRIC2D_ROUTING_INFO_BYTES
-
-
-def combine_overlap_payload_size(routed_emb_dim: int) -> int:
-    """The fabric payload the routed expert / combine_fabric2d overlap needs: combine_fabric2d sends a bfloat16
-    token that does not fit one packet as two halves, the routing tail riding on the second."""
-    return routed_emb_dim + CMB_FABRIC2D_ROUTING_INFO_BYTES
-
-
-def dispatch_fabric2d_packet_bytes(routed_emb_dim: int) -> int:
-    """The fabric payload dispatch_fabric2d needs to send a whole bfloat16 token, padded to the 64 B DRAM
-    alignment, with its routing tail in one packet."""
-    token_page_bytes = -(-routed_emb_dim * 2 // 64) * 64
-    return token_page_bytes + CMB_FABRIC2D_ROUTING_INFO_BYTES
-
-
-def dispatch_fabric2d_min_payload_bytes(routed_emb_dim: int) -> int:
-    """The smallest fabric payload dispatch_fabric2d runs with. Below dispatch_fabric2d_packet_bytes it sends each
-    token as two packets, split at the 64 B-aligned half (first_packet_bytes in the kernel interface), the routing
-    tail riding on the second."""
-    token_page_bytes = -(-routed_emb_dim * 2 // 64) * 64
-    first_packet = (token_page_bytes // 2) & ~63
-    return max(first_packet, token_page_bytes - first_packet + CMB_FABRIC2D_ROUTING_INFO_BYTES)
-
-
-def routed_expert_combine_overlap_enabled(model_cfg) -> bool:
-    """Whether the model opts into TtMoe's routed expert / combine_fabric2d overlap. Off unless the config names
-    ROUTED_EXPERT_COMBINE_OVERLAP = True (Kimi K2.7, GLM 5.3 and Mistral Small 4 today)."""
-    return getattr(model_cfg, "ROUTED_EXPERT_COMBINE_OVERLAP", False)
-
-
-def routed_expert_combine_overlap_arg(model_cfg):
-    """TtMoe's overlap_routed_expert_with_combine for ``model_cfg``: None (on wherever it fits) for a model that
-    opts in, False (the separate ops) for every other. Every TtMoe builder passes this, tests included, so a model
-    is measured the way it runs."""
-    return None if routed_expert_combine_overlap_enabled(model_cfg) else False
-
-
-def moe_fabric2d_transport_enabled(model_cfg) -> bool:
-    """Whether the model opts into TtMoe's fabric2d transport (dispatch_fabric2d / combine_fabric2d). Off unless the
-    config names MOE_FABRIC2D_TRANSPORT = True (Kimi K2.7 and GLM 5.3 today)."""
-    return getattr(model_cfg, "MOE_FABRIC2D_TRANSPORT", False)
-
-
-def moe_fabric2d_split_tokens(model_cfg) -> bool:
-    """Whether a model on the fabric2d transport opens its mesh with only the payload a split token needs, so
-    dispatch_fabric2d sends each token as two half-size packets. Off unless the config names
-    MOE_FABRIC2D_SPLIT_TOKENS = True; no config does today.
-
-    Meant as a mitigation for the Blackhole fabric router hangs in #64573 (hangs #1 and #3), where routers writing
-    a whole ~12 KB GLM 5.3 token into DRAM on NOC1 wedged the DRAM endpoint. Splitting costs dispatch_fabric2d
-    ~2.5% at the GLM width and the GLM 5.3 prefill ~0-0.5% end to end."""
-    return getattr(model_cfg, "MOE_FABRIC2D_SPLIT_TOKENS", False)
-
-
-def moe_transport_arg(model_cfg):
-    """TtMoe's moe_transport for ``model_cfg``: None (fabric2d wherever it fits) for a model that opts in, "direct"
-    for every other."""
-    return None if moe_fabric2d_transport_enabled(model_cfg) else "direct"
-
-
-def moe_fabric_payload_size(model_cfg) -> int:
-    """The fabric payload to open a mesh with for a model whose MoE is TtMoe.
-
-    On Blackhole a model that opts into the overlap (routed_expert_combine_overlap_enabled) overlaps the routed
-    expert with combine_fabric2d, so the mesh needs room for half a bf16 token plus combine's routing tail, and one
-    that opts into the fabric2d transport (moe_fabric2d_transport_enabled) needs room for a whole routed token,
-    which dispatch_fabric2d then sends in one packet, or for half of one if the model also opts into
-    moe_fabric2d_split_tokens, in which case it sends two. Everywhere else the model's own FABRIC_PAYLOAD_SIZE stands. TtMoe
-    reads the payload back to decide whether to use either, so a mesh opened any other way simply runs without
-    them. No larger than needed: a larger max packet can leave the fabric routers fewer buffer slots, which every
-    fabric op pays for. Deferred to avoid probing hardware at import time.
-    """
-    payload = model_cfg.FABRIC_PAYLOAD_SIZE
-    if not is_blackhole():
-        return payload
-    if routed_expert_combine_overlap_enabled(model_cfg):
-        payload = max(payload, combine_overlap_payload_size(model_cfg.EMB_SIZE))
-    if moe_fabric2d_transport_enabled(model_cfg):
-        routed_emb_dim = getattr(model_cfg, "ROUTED_EXPERT_HIDDEN_SIZE", None) or model_cfg.EMB_SIZE
-        if moe_fabric2d_split_tokens(model_cfg):
-            payload = max(payload, dispatch_fabric2d_min_payload_bytes(routed_emb_dim))
-        else:
-            payload = max(payload, dispatch_fabric2d_packet_bytes(routed_emb_dim))
-    return payload
-
-
-# Values of TtMoe's moe_transport: dispatch and combine (TtDispatchModule, TtCombineModule), or dispatch_fabric2d
-# and combine_fabric2d (TtDispatch2dModule, TtCombine2dModule).
-MOE_TRANSPORTS = ("direct", "fabric2d")
-# Largest top-k dispatch_fabric2d accepts (validated in dispatch_fabric2d_device_operation.cpp).
-# combine_fabric2d has no such limit.
-DISPATCH_FABRIC2D_MAX_TOPK = 16
-
-
-def fabric2d_setup_error(
-    mesh_device, cluster_axis: int, emb_dim: int, op: str, num_experts_per_tok: int | None = None
-) -> str | None:
-    """Why `op` ("dispatch" or "combine", for dispatch_fabric2d or combine_fabric2d) cannot run on this mesh and
-    fabric, or None if it can.
-
-    Both ops send bf16 tokens one hop at a time around a ring on `cluster_axis`, and both check the ring size and
-    the packet size when they launch. dispatch_fabric2d sends a whole token in one packet; combine_fabric2d splits
-    one that does not fit into two halves. Whether the fabric came up with the ring wired needs a device tensor,
-    so axis_wired_into_ring checks that separately. `num_experts_per_tok` is checked for dispatch only.
-    """
-    if op not in ("dispatch", "combine"):
-        raise ValueError(f"op must be 'dispatch' or 'combine', got {op!r}")
-    if op == "dispatch" and num_experts_per_tok is not None and num_experts_per_tok > DISPATCH_FABRIC2D_MAX_TOPK:
-        return (
-            f"dispatch_fabric2d supports top-k up to {DISPATCH_FABRIC2D_MAX_TOPK}, "
-            f"got num_experts_per_tok={num_experts_per_tok}"
-        )
-    extent = mesh_device.shape[cluster_axis]
-    # Even, because the ops split the traffic to the opposite chip across both directions.
-    if extent < 4 or extent % 2 != 0:
-        return (
-            f"fabric2d dispatch/combine need an even ring of at least 4 chips on cluster_axis {cluster_axis}, "
-            f"got {extent}"
-        )
-    fabric_config = ttnn.get_fabric_config(mesh_device)
-    # FABRIC_1D_RING wraps axis 0 too, but the ops build 2D fabric routes, so it does not work.
-    wraps = (
-        fabric_config != ttnn.FabricConfig.FABRIC_1D_RING
-        and per_axis_topology(fabric_config)[cluster_axis] == ttnn.Topology.Ring
-    )
-    if not wraps:
-        return (
-            f"fabric2d dispatch/combine need a 2D fabric that wraps cluster_axis {cluster_axis} into a ring, "
-            f"got {fabric_config}"
-        )
-    if op == "dispatch":
-        packet_bytes = dispatch_fabric2d_min_payload_bytes(emb_dim)
-        what = f"dispatch_fabric2d sends a {emb_dim}-wide bf16 token as two halves at most"
-    else:
-        packet_bytes = combine_overlap_payload_size(emb_dim)
-        what = f"combine_fabric2d sends a {emb_dim}-wide bf16 token as two halves at most"
-    max_payload = ttnn.get_tt_fabric_max_payload_size_bytes()
-    if max_payload < packet_bytes:
-        return (
-            f"{what}, the last with a {CMB_FABRIC2D_ROUTING_INFO_BYTES} B routing tail ({packet_bytes} B), but "
-            f"the fabric max payload is {max_payload} B. Open the mesh with moe_fabric_payload_size for a model "
-            f"that opts in, or raise it with create_fabric_router_config(max_payload_size=...) in device_params."
-        )
-    return None
-
-
-def check_fabric2d_setup(
-    mesh_device, cluster_axis: int, emb_dim: int, op: str, num_experts_per_tok: int | None = None
-) -> None:
-    """Raise ValueError if `op` cannot run on this mesh and fabric; see fabric2d_setup_error."""
-    error = fabric2d_setup_error(mesh_device, cluster_axis, emb_dim, op, num_experts_per_tok)
-    if error is not None:
-        raise ValueError(error)
-
-
-def axis_wired_into_ring(tensor, cluster_axis: int) -> bool:
-    """Whether the fabric wired `cluster_axis` of the mesh `tensor` lives on into a ring.
-
-    The fabric config alone does not say: auto-discovery falls back TORUS_XY -> TORUS_Y -> TORUS_X -> MESH behind a
-    log warning when a wrap link is missing, and get_fabric_config() still reports the request. get_usable_topology
-    keeps Ring exactly when the closing link of every line along the axis is wired, the check dispatch_fabric2d
-    makes when it launches. combine_fabric2d does not check, and runs on such an axis unchecked.
-    """
-    return ttnn.get_usable_topology(tensor, ttnn.Topology.Ring, cluster_axis) == ttnn.Topology.Ring
-
-
-def check_axis_wired_into_ring(tensor, cluster_axis: int) -> None:
-    """Raise ValueError unless axis_wired_into_ring."""
-    if not axis_wired_into_ring(tensor, cluster_axis):
-        raise ValueError(
-            f"fabric2d dispatch/combine need cluster_axis {cluster_axis} wired into a ring, but the fabric "
-            f"{ttnn.get_fabric_config(tensor.device())} came up without a wrap link on that axis; "
-            "check the wrap cabling"
-        )
+    return (MAX_PAYLOAD_SIZE_BH if is_blackhole() else MAX_PAYLOAD_SIZE_WH) + FABRIC_ROUTING_INFO_BYTES
 
 
 @dataclass
@@ -270,6 +95,14 @@ class ExpertMapping:
     The default layout is column-major: experts 0..N are placed in group 0, then N+1..2N in group 1, etc.
     Within each group, experts are distributed across chips sequentially.
     """
+
+    @staticmethod
+    def local_expert_count(num_routed_experts: int, num_devices: int) -> int:
+        """Number of routed experts per chip when the mesh holds one copy of each expert."""
+        count, remainder = divmod(num_routed_experts, num_devices)
+        if remainder:
+            raise ValueError(f"{num_routed_experts} routed experts do not divide over {num_devices} chips")
+        return count
 
     @staticmethod
     def get_global_expert_idx(
@@ -420,8 +253,9 @@ class ExpertMapping:
         This table translates expert ID to logical location of the expert in the dispatch axis.
         -1 means the expert is not present in that dispatch group and should be ignored.
 
-        The chip mapping uses the same formula as the kernel: chip_id = expert_id // experts_per_chip
-        where experts_per_chip = num_routed_experts // dispatch_group_size.
+        Each group owns a contiguous range of experts. Within that range,
+        chip_id = (expert_id - group_start) // experts_per_chip, where
+        experts_per_chip = num_routed_experts // (num_dispatch_groups * dispatch_group_size).
 
         Args:
             num_routed_experts: Total number of routed experts
@@ -442,8 +276,8 @@ class ExpertMapping:
             # Group 0 handles experts 0-7, Group 1 handles experts 8-15
             # chip_id = local_expert_id // 2 (local within each group)
             expert_dispatch_table = [
-                [ 0, 0, 1, 1,  2, 2, 3, 3, -1,-1,-1,-1, -1,-1,-1,-1], # group 0: experts 0-7 -> chips 0-3
-                [-1,-1,-1,-1, -1,-1,-1,-1,  0, 0, 1, 1,  2, 2, 3, 3], # group 1: experts 8-15 -> chips 0-3
+                [ 0, 0, 1, 1,  2, 2, 3, 3, -1,-1,-1,-1, -1,-1,-1,-1, -1], # group 0: experts 0-7 -> chips 0-3
+                [-1,-1,-1,-1, -1,-1,-1,-1,  0, 0, 1, 1,  2, 2, 3, 3, -1], # group 1: experts 8-15 -> chips 0-3
             ]
         """
         # Each dispatch group handles a subset of experts, distributed across chips
@@ -660,8 +494,6 @@ def compute_constants(
     dispatch_group_size,
     dispatch_buffer_capacity_factor,
     experts_per_chip_override: int | None = None,
-    emb_dim: int | None = None,
-    fp8_scaled_input: bool = False,
 ):
     """
     Compute derived constants for MoE configuration.
@@ -682,10 +514,6 @@ def compute_constants(
             Required when simulating one Galaxy column on a single-column LB
             mesh: the table indexes 256 global expert IDs but only 8 of them
             physically live on each chip (not 256/8=32).
-        emb_dim: Embedding (hidden) dimension. Only required when fp8_scaled_input
-            is True, to size the per-token fp32 scale tail in the metadata.
-        fp8_scaled_input: If True, each token appends its emb_dim/128 fp32 scales
-            (bit-cast int32) after the 3 routing fields, growing metadata_len.
 
     Returns:
         experts_per_chip: Number of experts per chip
@@ -704,13 +532,8 @@ def compute_constants(
         ), f"experts_per_chip_override must be positive, got {experts_per_chip_override}"
         experts_per_chip = experts_per_chip_override
     else:
-        experts_per_chip = num_routed_experts // num_devices
+        experts_per_chip = ExpertMapping.local_expert_count(num_routed_experts, num_devices)
     metadata_len = 3  # chip, token, topk_idx
-    if fp8_scaled_input:
-        # Each token appends its emb_dim/128 fp32 scales (bit-cast int32) after the 3 routing fields.
-        assert emb_dim is not None, "emb_dim is required when fp8_scaled_input is True"
-        metadata_len += emb_dim // 128
-
     # TODO: For now, we are ignoring the num_experts_per_tok, but it will be needed once
     # we support replicated experts (See Issue #41293)
     max_dispatched_tokens_per_expert = dispatch_group_size * seq_len_per_chip
@@ -934,7 +757,7 @@ def load_captured_routing(
     Worked example: captured column k = 2
     -------------------------------------
     Symbols: E = experts_per_col = num_routed_experts // 4; G = dispatch_group_size = 8
-    (chips per column); experts_per_chip = E // G (8 for dsv3, 12 for kimi26);
+    (chips per column); experts_per_chip = E // G (8 for dsv3);
     sentinel = num_routed_experts - 1. Column k owns global IDs [k*E, (k+1)*E); the remap
     shifts an in-col pick v to v - k*E and sends everything else to the sentinel. Its chip
     is then (v - k*E) // experts_per_chip.
@@ -945,10 +768,6 @@ def load_captured_routing(
         in-col:  [ ✓,   ✓,   ✗,   ✗,   ✓,   ✗,   ✗,   ✓ ]    (col 2 range = [128, 192))
         remap :  [ 10,  19, 255, 255,  22, 255, 255,  26]    (out-of-col → sentinel 255)
         route :  [ch1, ch2, skip, skip, ch2, skip, skip, ch3]   (chip_id = remap_value // 8)
-
-    kimi26 (num_routed_experts=384 → E=96, experts_per_chip=12, sentinel=383) is the same
-    mechanic with a wider column: col 2 range = [192, 288); in-col pick 200 → 200-192 = 8
-    → 8 // 12 = chip 0; out-of-col pick 138 → sentinel 383 → skip.
 
     Verification — Galaxy would have routed the dsv3 picks the same way via its own col-2 row::
 
@@ -961,7 +780,7 @@ def load_captured_routing(
     ---------------------------------------------
         layer:                  int, MoE layer index (e.g. 27)
         col:                    int, Galaxy column [0, 4) to simulate
-        model:                  str, model name ("dsv3", "kimi26", "glm53"); selects the per-model
+        model:                  str, model name ("dsv3", "glm53"); selects the per-model
                                 capture file when captured_indices_path is unset
         captured_indices_path:  path to the capture safetensors; if falsy, falls back to
                                 CODE_DEBUG_5K_CHUNKED / "expert_routing_MODELNAME.safetensors"
@@ -996,9 +815,8 @@ def load_captured_routing(
         # Lazy import: transformer_helpers imports from this module in places.
         from models.demos.deepseek_v3_d_p.utils.transformer_helpers import CODE_DEBUG_5K_CHUNKED
 
-        # "kimi26" not "kimi27": https://github.com/tenstorrent/tt-metal/issues/54972
-        if model not in {"dsv3", "kimi26", "glm53"}:
-            raise ValueError(f"Unknown model {model!r}; expected one of dsv3, kimi26, glm53")
+        if model not in {"dsv3", "glm53"}:
+            raise ValueError(f"Unknown model {model!r}; expected one of dsv3, glm53")
 
         # Keep naming in this convention in order for other models to be consistent.
         path = CODE_DEBUG_5K_CHUNKED / f"expert_routing_{model}.safetensors"
@@ -1082,7 +900,7 @@ def create_fabric_router_config(max_payload_size):
 
 def get_dispatch_input_mesh_mapper(mesh_device, sp_axis: int):
     """
-    Create mesh mapper for dispatch input tensors (x, weights, indices).
+    Create mesh mapper for dispatch input tensors (x, indices).
 
     These tensors are sharded across the SP axis and replicated across EP ranks: tensor dim 0
     (dispatch_group_size) goes on mesh axis `sp_axis`.

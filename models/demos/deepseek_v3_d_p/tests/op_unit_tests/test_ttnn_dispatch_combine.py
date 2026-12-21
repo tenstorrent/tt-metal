@@ -18,16 +18,12 @@ from tracy import signpost
 import ttnn
 from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
-from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
 from models.demos.deepseek_v3_d_p.reference.tt.moe.combine import TorchCombineModule
 from models.demos.deepseek_v3_d_p.reference.tt.moe.dispatch import TorchDispatchModule
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params, torus_y_device_params
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_y_device_params
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape, Moe3072x1536, Moe7168x2048, ProShape
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     ExpertMapping,
@@ -117,9 +113,8 @@ def run_dispatch_combine(
     )
 
     # Generate test inputs
-    # For 2D mesh, generate different weights per EP rank
     if use_predictable_data:
-        x, weights, indices = initialize_predictable_test_inputs(
+        x, _, indices = initialize_predictable_test_inputs(
             dispatch_group_size=dispatch_group_size,
             seq_len_per_chip=seq_len_per_chip,
             emb_dim=emb_dim,
@@ -130,7 +125,7 @@ def run_dispatch_combine(
         )
         logger.debug("Using PREDICTABLE test data for debugging")
     else:
-        x, weights, indices = initialize_test_inputs(
+        x, _, indices = initialize_test_inputs(
             dispatch_group_size=dispatch_group_size,
             seq_len_per_chip=seq_len_per_chip,
             emb_dim=emb_dim,
@@ -141,22 +136,15 @@ def run_dispatch_combine(
         )
         logger.debug("Using RANDOM test data")
 
-    logger.debug(f"Input shapes: {x.shape=}, {weights.shape=}, {indices.shape=}")
+    logger.debug(f"Input shapes: {x.shape=}, {indices.shape=}")
 
-    # x, weights, and indices: sharded across SP axis, replicated across EP ranks
+    # x and indices: sharded across SP axis, replicated across EP ranks
     mesh_mapper_dispatch_inputs = get_dispatch_input_mesh_mapper(mesh_device, sp_axis)
 
     tt_x = ttnn.from_torch(
         x,
         mesh_mapper=mesh_mapper_dispatch_inputs,
         layout=ttnn.TILE_LAYOUT,
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-    )
-    tt_weights = ttnn.from_torch(
-        weights,
-        mesh_mapper=mesh_mapper_dispatch_inputs,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
@@ -170,15 +158,12 @@ def run_dispatch_combine(
 
     # Initialize TTNN dispatch module
     tt_dispatch_module = TtDispatchModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
         experts_per_chip=experts_per_chip,
         num_routed_experts=num_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
         metadata_len=metadata_len,
         max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-        seq_len_per_chip=seq_len_per_chip,
-        emb_dim=emb_dim,
         cluster_axis=sp_axis,
         num_links=num_links,
         topology=topology,
@@ -205,7 +190,7 @@ def run_dispatch_combine(
         experts_per_chip=experts_per_chip,
         sp_axis=sp_axis,
     )
-    tt_dispatch_offsets, tt_expert_token_counts, tt_expert_region_offsets, _, _ = tt_moe_routing_setup(
+    tt_dispatch_offsets, tt_expert_token_counts, tt_expert_region_offsets, _ = tt_moe_routing_setup(
         ttnn_top_k_experts_indices=indices,
         num_routed_experts=num_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
@@ -259,7 +244,7 @@ def run_dispatch_combine(
     tt_expert_offsets = tt_dispatch_offsets
     tt_expert_dispatch_table = TtDispatchModule.shard_expert_dispatch_table(mesh_device, expert_dispatch_table, sp_axis)
     tt_dispatched_buffer, tt_metadata = tt_dispatch_module(
-        tt_x, tt_weights, tt_indices, tt_expert_offsets, tt_expert_dispatch_table
+        tt_x, tt_indices, tt_expert_offsets, tt_expert_dispatch_table
     )
     ttnn.synchronize_device(mesh_device)
     logger.debug("Dispatch complete!")
@@ -279,7 +264,7 @@ def run_dispatch_combine(
         expert_dispatch_table=expert_dispatch_table,
     )
 
-    torch_dispatched_buffer, torch_dispatched_metadata = torch_dispatch_module(x, weights, indices, expert_offsets)
+    torch_dispatched_buffer, torch_dispatched_metadata = torch_dispatch_module(x, indices, expert_offsets)
 
     torch_combine_module = TorchCombineModule(
         dispatch_group_size=dispatch_group_size,
@@ -295,9 +280,7 @@ def run_dispatch_combine(
 
     # Initialize TTNN combine module
     tt_combine_module = TtCombineModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
-        num_dispatch_groups=num_dispatch_groups,
         experts_per_chip=experts_per_chip,
         num_experts_per_tok=num_experts_per_tok,
         seq_len_per_chip=seq_len_per_chip,
@@ -382,14 +365,11 @@ def run_dispatch_combine(
 DISPATCH_COMBINE_MODELS = [
     ("dsv3", DeepSeekV3Config, False),
     ("glm_53", GLM53Config, True),
-    ("kimi_k2_7", KimiK27Config, True),
-    ("minimax_m27", MiniMaxM27Config, True),
-    ("dsv4_pro", DeepSeekV4ProConfig, True),
-    ("dsv4_flash", DeepSeekV4FlashConfig, True),
+    ("moe_7168x2048", Moe7168x2048, True),
+    ("moe_3072x1536", Moe3072x1536, True),
+    ("dsv4_pro", ProShape, True),
+    ("dsv4_flash", FlashShape, True),
     ("gptoss_120b", GptOss120BConfig, True),
-    # Mistral-Small-4-119B. Only emb_dim (4096) is model-dependent here; its 128 routed experts
-    # land on the same // 4 count as gptoss_120b (32), well inside the fixed capacity tuning above.
-    ("mistral4", MistralSmall4Config, True),
 ]
 
 
@@ -418,10 +398,8 @@ def dispatch_combine_shape_params():
 _MESH_IDS = (
     "fabric2d-torus-y-4x1-2link",
     "fabric2d-torus-y-8x1-2link",
-    "fabric2d-torus-x-1x4-2link",
-    "fabric2d-torus-x-1x8-2link",
-    "fabric2d-mesh-4x2-2link",
     "fabric2d-mesh-2x4-2link",
+    "fabric2d-mesh-4x2-2link",
     "fabric2d-torus-x-4x4-2link",
     "fabric2d-torus-xy-4x4-2link",
     "fabric2d-torus-xy-8x4-2link",
@@ -457,13 +435,9 @@ def _ci_unsupported_param_combos_dispatch_combine(**params):
     [ttnn.TILE_LAYOUT, ttnn.ROW_MAJOR_LAYOUT],
     ids=["tile", "row_major"],
 )
-# The SP (dispatch) axis. sp1 is the 4x4-stage layout, where the SP ring runs along mesh axis 1; on a
-# non-square mesh it also catches any helper that still assumes axis 0.
-@pytest.mark.parametrize("sp_axis", [0, 1], ids=["sp0", "sp1"])
 def test_ttnn_dispatch_combine(
     mesh_device,
     device_params,
-    sp_axis,
     seq_len_per_chip,
     emb_dim,
     num_routed_experts,
@@ -475,9 +449,7 @@ def test_ttnn_dispatch_combine(
     is_ci_env,
     is_ci_v2_env,
 ):
-    if mesh_device.shape[sp_axis] == 1:
-        pytest.skip(f"mesh {tuple(mesh_device.shape)} has no extent along sp_axis={sp_axis}")
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_dispatch_combine(
         mesh_device,
         seq_len_per_chip,
@@ -491,7 +463,6 @@ def test_ttnn_dispatch_combine(
         dispatched_buffer_layout,
         is_ci_env=is_ci_env,
         is_ci_v2_env=is_ci_v2_env,
-        sp_axis=sp_axis,
     )
 
 
@@ -600,8 +571,6 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
     target_expert_b = num_routed_experts - 1
 
     x = torch.randn((dispatch_group_size, seq_len_per_chip, emb_dim), dtype=torch.bfloat16)
-    weights = torch.ones((dispatch_group_size, seq_len_per_chip, num_experts_per_tok), dtype=torch.bfloat16)
-    weights = weights / weights.sum(dim=-1, keepdim=True)
     indices = torch.empty((dispatch_group_size, seq_len_per_chip, num_experts_per_tok), dtype=torch.int32)
 
     if overflow_mode == "omit_last":
@@ -628,13 +597,6 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
         device=mesh_device,
         dtype=ttnn.bfloat16,
     )
-    tt_weights = ttnn.from_torch(
-        weights,
-        mesh_mapper=mesh_mapper_dispatch_inputs,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=mesh_device,
-        dtype=ttnn.bfloat16,
-    )
     tt_indices = ttnn.from_torch(
         indices,
         mesh_mapper=mesh_mapper_dispatch_inputs,
@@ -655,22 +617,19 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
         num_links=num_links,
         experts_per_chip=experts_per_chip,
     )
-    tt_dispatch_offsets, tt_expert_token_counts, tt_expert_region_offsets, _, _ = tt_moe_routing_setup(
+    tt_dispatch_offsets, tt_expert_token_counts, tt_expert_region_offsets, _ = tt_moe_routing_setup(
         ttnn_top_k_experts_indices=indices,
         num_routed_experts=num_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
     )
 
     tt_dispatch_module = TtDispatchModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
         experts_per_chip=experts_per_chip,
         num_routed_experts=num_routed_experts,
         num_experts_per_tok=num_experts_per_tok,
         metadata_len=metadata_len,
         max_dispatch_buffer_token_size=max_dispatch_buffer_token_size,
-        seq_len_per_chip=seq_len_per_chip,
-        emb_dim=emb_dim,
         cluster_axis=sp_axis,
         num_links=num_links,
         topology=topology,
@@ -679,15 +638,13 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
 
     logger.info(f"[overflow test / {overflow_mode}] Running dispatch...")
     tt_dispatched_buffer, tt_metadata = tt_dispatch_module(
-        tt_x, tt_weights, tt_indices, tt_dispatch_offsets, tt_expert_dispatch_table
+        tt_x, tt_indices, tt_dispatch_offsets, tt_expert_dispatch_table
     )
     ttnn.synchronize_device(mesh_device)
     logger.info(f"[overflow test / {overflow_mode}] Dispatch completed (did not hang)")
 
     tt_combine_module = TtCombineModule(
-        mesh_device=mesh_device,
         dispatch_group_size=dispatch_group_size,
-        num_dispatch_groups=num_dispatch_groups,
         experts_per_chip=experts_per_chip,
         num_experts_per_tok=num_experts_per_tok,
         seq_len_per_chip=seq_len_per_chip,
@@ -703,24 +660,14 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, num_links, sp_axis",
+    "mesh_device, device_params, num_links",
     [
         pytest.param(
             (8, 1),
             torus_y_device_params(),
             1,
-            0,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 1), topology="ring"),
             id="fabric2d-torus-y-8x1-1link",
-        ),
-        # The same ring with the SP axis on mesh axis 1, as in the 4x4 stages.
-        pytest.param(
-            (1, 8),
-            torus_x_device_params(),
-            1,
-            1,
-            marks=pytest.mark.requires_mesh_topology(mesh_shape=(1, 8), topology="ring"),
-            id="fabric2d-torus-x-1x8-1link",
         ),
     ],
     indirect=["mesh_device", "device_params"],
@@ -731,13 +678,13 @@ def test_ttnn_dispatch_combine_overflow(mesh_device, device_params, num_links, o
     ids=["dispatched_buffer_tile", "dispatched_buffer_row_major"],
 )
 def test_ttnn_dispatch_combine_top4(
-    mesh_device, device_params, num_links, sp_axis, dispatched_buffer_layout, is_ci_env, is_ci_v2_env
+    mesh_device, device_params, num_links, dispatched_buffer_layout, is_ci_env, is_ci_v2_env
 ):
     """Regression test for num_experts_per_tok > 2 (previously caused hangs due to undersized CB buffering)."""
     # dispatch_buffer_capacity_factor: ceil(N/2) of the most conservative integer
     # N such that dgs*seq*N >= theoretical worst-case dispatch buffer. Real traffic
     # never approaches the worst case, so half-capacity is sufficient.
-    topology = per_axis_topology(device_params["fabric_config"])[sp_axis]
+    topology = per_axis_topology(device_params["fabric_config"])[0]
     run_dispatch_combine(
         mesh_device=mesh_device,
         seq_len_per_chip=PREFILL_CHUNK_TOKENS_PER_CHIP,
@@ -751,5 +698,4 @@ def test_ttnn_dispatch_combine_top4(
         dispatched_buffer_layout=dispatched_buffer_layout,
         is_ci_env=is_ci_env,
         is_ci_v2_env=is_ci_v2_env,
-        sp_axis=sp_axis,
     )

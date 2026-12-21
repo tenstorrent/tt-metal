@@ -97,13 +97,59 @@ MLA_REV_MFAST = 77
 # MSPLIT); the same integers and survivor array. Only the knob-on builds carry 81 (the define's value = CB_AKEY's index
 # for the BRISC): with the knob off every define and instruction is rev 77's
 MLA_REV_MSPLIT = 81
+# 82 (GLM53_DSA_SHARD_RS1_PIPE=1, default 0; on in tt/galaxy_defaults.py; rides on RS1_EARLY + RS1_SPLIT + RS1_TSPLIT;
+# the builds of tt/shard_plan.py rs1_pipe_engaged: t 16 at 8 lanes, RS1_PIPE_SHAPES, the device-validated shape):
+# the split RS1's lanes each gated by their own token half's root signals, rs1's waiter signalling the roots
+# twice, the roots landing / combining half 0 while rs1a is in flight (kernels/mla/dsa_shard.hpp RS1 PIPE; same pages,
+# order and compute messages). Only the engaged builds carry 82: every other build keeps its define, arguments and
+# instructions
+MLA_REV_RS1_PIPE = 82
+# 83 (GLM53_DSA_SHARD_AG2_SPLIT=1, default 0, on in tt/galaxy_defaults.py; on AGK + AGB + the row barrier; the t-row
+# builds of tt/shard_plan.py ag2_split_engaged: t 8 / 16 at 8 lanes): the candidate all-gather's row round AG2 over both
+# row links -- the ag2 stream on two lane cores (lane k on link k, half the bundle's block chunks each), rs2 opened by
+# AG2's consumers' signal (tt/tp_dsa_shard.py; fabric streams only: no kernel source or define of MkMla changes, the rev
+# marks the engaged builds in the JIT signature). Only the engaged builds carry 83: every other build keeps its rev and
+# streams
+MLA_REV_AG2_SPLIT = 83
+# 84 (GLM53_DSA_SHARD_AG1_OWNERPACK=1, default 0, on in tt/galaxy_defaults.py; on AGK + AGB; the t-row builds of
+# tt/shard_plan.py ag1_ownerpack_engaged: t 8 / 16 at 8 lanes): the owners write AG1's key pages -- each group-0 owner
+# core its kept keys at its record offset of the token's key page in this chip's y_ag block, the lane's last chunk core
+# the zero tail, before its increment of AG1's gate (att_dsa_shard_dm1.cpp MLA_DSA_SHARD_AG1_OWNERPACK); AG1's lane
+# stages the q page + that key page instead of the 6-page chunk and its key pack (fs_read.cpp FS_KP_OWNER). The same
+# key page bytes, sends and gate count. Only the engaged builds carry 84 (they engage the AG2 split too: the owner pack
+# rides on it per layer): every other build keeps its rev, defines and streams
+MLA_REV_AG1_OWNERPACK = 84
+# 85: GLM53_MLA_DSA_NOBATON (kernels/mla/ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON): the verify's index lanes write their
+# ring rows and pooled keys without the lane baton (same bytes; the owners are signalled without waiting for every
+# row of the slot); the one-slot verify builds with token lanes only
+MLA_REV_IX_NOBATON = 85
+# 86: GLM53_DSA_SHARD_REXIT (kernels/mla/ix_dm0.cpp + att_dsa_shard_dm1.cpp MLA_DSA_SHARD_REXIT): the shard local
+# select's radix rounds end after a round whose picked bucket holds exactly the keys still needed (the same records,
+# record offsets and header count); the SEL2 shard builds
+MLA_REV_REXIT = 86
 
 
 def mla_rev(shard=None) -> int:
-    """the MLA_REV define of a build: MLA_REV_MSPLIT for a GLM53_DSA_SHARD_MSPLIT shard build, MLA_REV_MFAST for a
-    GLM53_DSA_SHARD_MFAST one, MLA_REV_RS1_SPLIT for a GLM53_DSA_SHARD_RS1_SPLIT one, else MLA_REV"""
+    """the MLA_REV define of a build: MLA_REV_REXIT for a GLM53_DSA_SHARD_REXIT shard build, MLA_REV_AG1_OWNERPACK for a
+    GLM53_DSA_SHARD_AG1_OWNERPACK shard build (the engaged
+    t, the AG2 split engaged too), MLA_REV_AG2_SPLIT for a GLM53_DSA_SHARD_AG2_SPLIT one (the engaged t),
+    MLA_REV_RS1_PIPE for a GLM53_DSA_SHARD_RS1_PIPE one (the engaged t), MLA_REV_MSPLIT for a GLM53_DSA_SHARD_MSPLIT
+    one, MLA_REV_MFAST for a GLM53_DSA_SHARD_MFAST one, MLA_REV_RS1_SPLIT for a GLM53_DSA_SHARD_RS1_SPLIT one, else
+    MLA_REV"""
     from models.autoports.zai_org_glm_5_3_flash.tt import shard_plan as SP
 
+    if shard and shard.get("rexit"):  # rev 86 (tt/tp_dsa_shard.py sets it on the SEL2 shard builds with the knob)
+        assert SP.REXIT_REV == MLA_REV_REXIT
+        return MLA_REV_REXIT
+    if shard and shard.get("ag1_ownerpack"):  # rev 84 (tt/tp_dsa_shard.py sets it on the engaged builds only)
+        assert SP.AG1P_REV == MLA_REV_AG1_OWNERPACK
+        return MLA_REV_AG1_OWNERPACK
+    if shard and shard.get("ag2_split"):  # rev 83 (tt/tp_dsa_shard.py sets it on the engaged builds only)
+        assert SP.AG2S_REV == MLA_REV_AG2_SPLIT
+        return MLA_REV_AG2_SPLIT
+    if shard and shard.get("rs1_pipe"):  # rev 82 (tt/tp_dsa_shard.py sets it on the engaged builds only)
+        assert SP.RS1_PIPE_REV == MLA_REV_RS1_PIPE
+        return MLA_REV_RS1_PIPE
     if SP.msplit_build(shard):  # rev 81 (KPH 2 / 4 only; KPH 1 builds keep the rev below)
         assert SP.MSPLIT_REV == MLA_REV_MSPLIT
         return MLA_REV_MSPLIT
@@ -114,6 +160,7 @@ def mla_rev(shard=None) -> int:
 
 # 27: batched latent cache write (t > 4); 28: staging batch of the row gather / scatter (t > 4)
 PROBE_ROWS = 241  # (row 240: the RS1 split's rs1a lane, shard_plan.PROBE_LANE_ROW) owners 0..63, root 64, readers 65 + 2i (streamer) / 66 + 2i (mover), latent 130 / 131, owner NCRISC  # 132 + k, q-norm cores 196 + 2i / 197 + 2i (i < 12), index cores 220 + 2l / 221 + 2l (l < 8 lanes, rev 53)  # rev 54: was 224 - rev 53's per-lane index-core rows (up to 235) wrote past it and hung card0 (u72); keep <= MK_PROBE_LROWS
+PROBE_ROWS_AG2S = 242  # rev 83 (GLM53_DSA_SHARD_AG2_SPLIT=1): + row 241, AG2's link-1 lane (probe_rows)
 SEM_QL, SEM_LAT = 13, 14  # one-program half: W_uk readers -> attention owners, latent core -> attention owners
 SEM_QR = 15  # one-program half: the q-norm core -> the q_b readers
 POST_CB0_ONE = 21  # mhc_post's CBs on the owners of the one-program half (mhc_pre's K role: 0..13, probe 31)
@@ -198,6 +245,7 @@ def _shard_header_check():
     lrows = SP.header_constants_define("mk/probe.hpp", "MK_PROBE_LROWS")
     assert SHARD_PROBE_LANE0 + 5 <= PROBE_ROWS <= lrows, (SHARD_PROBE_LANE0, PROBE_ROWS, lrows)
     assert max(SP.PROBE_LANE_ROW.values()) < PROBE_ROWS, (SP.PROBE_LANE_ROW, PROBE_ROWS)
+    assert SP.PROBE_AG2S_ROW == PROBE_ROWS < PROBE_ROWS_AG2S <= lrows, (SP.PROBE_AG2S_ROW, PROBE_ROWS_AG2S, lrows)
 
 
 def _shard_line_defs(shard) -> list:
@@ -211,6 +259,8 @@ def _shard_line_defs(shard) -> list:
     agk, r8 = bool((shard or {}).get("agk")), bool((shard or {}).get("r8"))
     local_all, rmarks = bool((shard or {}).get("local_all")), bool((shard or {}).get("round_marks"))
     sel2 = bool((shard or {}).get("sel2"))
+    rexit = bool((shard or {}).get("rexit"))  # rev 86: ix_dm0.cpp / att_dsa_shard_dm1.cpp REXIT
+    assert not rexit or (sel2 and r8), ("rev 86 REXIT: on SEL2 + R8", sel2, r8)
     prefilter = bool((shard or {}).get("prefilter"))  # rev 75: dsa_shard.hpp PREFILTER
     rs1s = bool((shard or {}).get("rs1_split"))  # rev 76: dsa_shard.hpp RS1 SPLIT (att_dsa_shard_dm1.cpp)
     mfast = bool((shard or {}).get("mfast"))  # rev 77: dsa_shard.hpp MFAST (att_dsa_shard_dm1.cpp merge_help)
@@ -219,6 +269,10 @@ def _shard_line_defs(shard) -> list:
     from models.autoports.zai_org_glm_5_3_flash.tt import shard_plan as SP
 
     msplit = SP.msplit_build(shard)
+    rs1p = bool((shard or {}).get("rs1_pipe"))  # rev 82: dsa_shard.hpp RS1 PIPE (att_dsa_shard_dm1.cpp)
+    assert not rs1p or (pair > 2 and early and rs1s), ("rev 82 RS1 pipe: the 8x4 with RS1 early + split", early, rs1s)
+    ag1p = bool((shard or {}).get("ag1_ownerpack"))  # rev 84: dsa_shard.hpp AG1 OWNERPACK (att_dsa_shard_dm1.cpp)
+    assert not ag1p or (pair > 2 and agk), ("rev 84 AG1 owner pack: the 8x4 with AGK", pair, agk)
     assert pair > 2 or not (comb or early or agk or r8 or local_all or rmarks or sel2 or prefilter), (
         "rev 65 COMB / RS1 early, rev 68 AGK, rev 70 R8, rev 72 LOCAL_ALL / ROUND_MARKS, rev 73 SEL2, rev 75 PREFILTER: the 8x4",
         pair,
@@ -239,11 +293,14 @@ def _shard_line_defs(shard) -> list:
             + ([("MLA_DSA_SHARD_LOCAL_ALL", "1")] if local_all else [])  # rev 72: dsa_shard.hpp LOCAL_ALL
             + ([("MLA_DSA_ROUND_MARKS", "1")] if rmarks else [])  # rev 72: dsa_shard.hpp ROUND_MARKS (probe)
             + ([("MLA_DSA_SHARD_SEL2", "1")] if sel2 else [])  # rev 73: dsa_shard.hpp SEL2 (needs R8)
+            + ([("MLA_DSA_SHARD_REXIT", "1")] if rexit else [])  # rev 86: the local select's early exit (needs SEL2)
             + ([("MLA_DSA_SHARD_PREFILTER", "1")] if prefilter else [])  # rev 75: dsa_shard.hpp PREFILTER
             + ([("MLA_DSA_SHARD_RS1_SPLIT", "1")] if rs1s else [])  # rev 76: dsa_shard.hpp RS1 SPLIT
             + ([("MLA_DSA_SHARD_MFAST", "1")] if mfast else [])  # rev 77: dsa_shard.hpp MFAST
             # rev 81: dsa_shard.hpp MSPLIT, the value = CB_AKEY's index (the BRISC's go / L pages)
             + SP.msplit_defines(shard, DCB["AKEY"])
+            + ([("MLA_DSA_SHARD_RS1_PIPE", "1")] if rs1p else [])  # rev 82: dsa_shard.hpp RS1 PIPE
+            + ([("MLA_DSA_SHARD_AG1_OWNERPACK", "1")] if ag1p else [])  # rev 84: dsa_shard.hpp AG1 OWNERPACK
         )
     assert line in (1, 4), line
     return [("MLA_DSA_SHARD_LINE", str(line))] if line > 1 else []
@@ -386,6 +443,7 @@ def shard_coord_words(chunks: int, C: int) -> int:
 
 _SRC = {}
 _BATON_GROUPS_SKIP_LOGGED: list = []  # GLM53_MLA_DSA_BATON_GROUPS requested where a build cannot apply it (logged once)
+_NOBATON_LOGGED: list = []  # GLM53_MLA_DSA_NOBATON applied to a verify build (logged once)
 
 
 def mla_src() -> str:
@@ -924,8 +982,14 @@ def _free_cores(device, taken: set) -> list:
     return [(x, y) for x in range(int(grid.x)) for y in range(int(grid.y)) if (x, y) not in taken]
 
 
+def probe_rows() -> int:
+    """the MkMla probe tensor's rows: PROBE_ROWS, + rev 83's row of AG2's link-1 lane (shard_plan.PROBE_AG2S_ROW) when
+    GLM53_DSA_SHARD_AG2_SPLIT=1 -- the knob-off tensor keeps its PROBE_ROWS rows"""
+    return PROBE_ROWS_AG2S if os.environ.get("GLM53_DSA_SHARD_AG2_SPLIT", "0").strip() == "1" else PROBE_ROWS
+
+
 def _probe_tensor(device):
-    return ttnn.from_torch(torch.zeros(PROBE_ROWS, 16, dtype=torch.int32), dtype=ttnn.uint32,
+    return ttnn.from_torch(torch.zeros(probe_rows(), 16, dtype=torch.int32), dtype=ttnn.uint32,
                            layout=ttnn.ROW_MAJOR_LAYOUT, device=device, memory_config=DRAM)  # fmt: skip
 
 
@@ -1489,6 +1553,10 @@ class MkMla(_MlaBase):
                 from models.autoports.zai_org_glm_5_3_flash.tt import shard_plan as SP
 
                 SP.rs1_split_window_check(True, True)
+            if shard.get("ag2_split"):  # rev 83: refused with the AG2 split (row link 1's close order: shard_plan)
+                from models.autoports.zai_org_glm_5_3_flash.tt import shard_plan as SP
+
+                SP.ag2_split_window_check(True, True)
             win = dsa_state["window"]
             assert int(win.shape[-2]) == 64 and int(win.shape[0]) % DSA_WIN_BLOCKS == 0, tuple(win.shape)
             s0 = int(dsa_state.get("s0", 0))
@@ -1974,7 +2042,12 @@ class MkMla(_MlaBase):
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         acc = lambda tt: list(ttnn.TensorAccessorArgs(tt).get_compile_time_args())
         dm = lambda proc, noc: ttnn.DataMovementConfigDescriptor(processor=proc, noc=noc)
-        rev = [("MLA_REV", str(mla_rev(shard))), ("MLA_SRC", "0x" + mla_src()[:8])]
+        # GLM53_MLA_DSA_NOBATON=1 on a lane-baton verify build (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON, rev 85)
+        nobaton = (bool(st.get("one_slot")) and shard is not None and self._baton(t)
+                   and os.environ.get("GLM53_MLA_DSA_NOBATON", "0") == "1")  # fmt: skip
+        # (its MLA_REV: the higher of 85 and the shard build's rev -- 86 with GLM53_DSA_SHARD_REXIT)
+        rev = [("MLA_REV", str(max(MLA_REV_IX_NOBATON, mla_rev(shard)) if nobaton else mla_rev(shard))),
+               ("MLA_SRC", "0x" + mla_src()[:8])]  # fmt: skip
         tm = (
             self._shard_tl(t, shard) if shard is not None else dsa_tmax(t)
         )  # (rev 60: the shard mailbox is lane-local, dsa_shard.hpp TL)
@@ -1999,10 +2072,20 @@ class MkMla(_MlaBase):
                 rev.append(("MLA_DSA_GROUP_ROWS", str(int(st["group_rows"]))))
             if baton:  # rev 62: the lanes' ring / pooled-key writes in row order (ix_dm1.cpp)
                 assert nx == self.att_lanes(t) > 1, (nx, self.att_lanes(t))
-                rev += [("MLA_DSA_ONE_SLOT_BATON", "1"), ("MLA_DSA_BATON_SEM", str(SEM_BATON)),
-                        ("MLA_DSA_DONE_SEM", str(SEM_DONE))]  # fmt: skip
+                # GLM53_MLA_DSA_NOBATON=1 (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON): the same ring / pooled-key bytes
+                # without the lane order -- each lane rebuilds its rows' ring view from rowl1, writes only its own ring
+                # row, the last row of a pool writes its key, and the owners wait only for another lane's closing pool
+                # (the baton's semaphore and lane args, no DONE)
+                if nobaton and not _NOBATON_LOGGED:
+                    _NOBATON_LOGGED.append(True)
+                    logger.info(f"MkMla: GLM53_MLA_DSA_NOBATON active (ix_dm1.cpp MLA_DSA_ONE_SLOT_NOBATON, rev 85: "
+                                f"the verify's index lanes without the baton; t {t}, {nx} lanes; logged once)")  # fmt: skip
+                rev += [("MLA_DSA_ONE_SLOT_NOBATON" if nobaton else "MLA_DSA_ONE_SLOT_BATON", "1"),
+                        ("MLA_DSA_BATON_SEM", str(SEM_BATON)), ("MLA_DSA_DONE_SEM", str(SEM_DONE))]  # fmt: skip
                 gr = int(st.get("group_rows") or 0)
-                if os.environ.get("GLM53_MLA_DSA_BATON_GROUPS", "0") == "1":
+                if os.environ.get("GLM53_MLA_DSA_BATON_GROUPS", "0") == "1" and nobaton:
+                    baton_groups = False  # requested, not applied: no order left to scope (last_baton_groups)
+                elif os.environ.get("GLM53_MLA_DSA_BATON_GROUPS", "0") == "1":
                     baton_groups = gr > 1 and nx % gr == 0
                     if baton_groups:
                         # the baton inside each user's group of rows only (ix_dm1.cpp MLA_DSA_BATON_GROUPS): the 8 x 1
@@ -2148,9 +2231,7 @@ class MkMla(_MlaBase):
                      (list(pct), {xy: [int(v) for v in prt[xy]] for xy in mine})]  # fmt: skip
             ct, rt, bases = concat_args(parts, mine)
             defs = list(mrole["defines"]) + [d for d in pdefs if d not in mrole["defines"]]
-            rev_now = mla_rev(
-                getattr(self, "_shard_now", None)
-            )  # (77 with MFAST, else 76 with RS1_SPLIT, else MLA_REV)
+            rev_now = mla_rev(getattr(self, "_shard_now", None))  # the build's shard knobs' revision (mla_rev)
             defs += [("MK_PA_CT", str(bases[1][0])), ("MK_PA_RT", str(bases[1][1])), ("MK_PP_CT", str(bases[2][0])),
                      ("MK_PP_RT", str(bases[2][1])), ("MLA_REV", str(rev_now)), ("MLA_SRC", "0x" + mla_src()[:8])]  # fmt: skip
             if self.dsa is not None:

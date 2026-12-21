@@ -20,6 +20,7 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/memory/buffer/buffer.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include "tests/tt_metal/tt_metal/api/allocator/hybrid_allocator_fixture.hpp"
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
@@ -152,6 +153,30 @@ TEST_F(PerCoreAllocationTest, PerCoreAndLockstepCoexist) {
     }
 }
 
+// Guards against over-reserving L1 for small pages. Rounding every page up to the allocator's minimum allocation
+// size (the DRAM alignment) would reserve several times the L1 the buffer uses.
+TEST_F(PerCoreAllocationTest, LockstepSmallPagesReserveL1AlignedSize) {
+    auto* device = this->devices_[0]->impl().get_devices()[0];
+    const auto& allocator = device->allocator_impl();
+    // The smallest page, laid out at the L1 alignment.
+    const DeviceAddr page_size = allocator->get_alignment(BufferType::L1);
+    const DeviceAddr min_allocation_size = allocator->get_alignment(BufferType::DRAM);
+    if (page_size >= min_allocation_size) {
+        GTEST_SKIP() << "L1 alignment is not finer than DRAM alignment";
+    }
+    constexpr DeviceAddr PAGES_PER_BANK = 4;
+    const uint32_t num_banks = allocator->get_num_banks(BufferType::L1);
+    const DeviceAddr size = num_banks * PAGES_PER_BANK * page_size;
+
+    // Two top-down buffers sit back to back, so their distance is what one of them reserves per bank.
+    auto upper = BufferImpl::create(device, size, page_size, BufferType::L1, std::nullopt, /*bottom_up=*/false);
+    auto lower = BufferImpl::create(device, size, page_size, BufferType::L1, std::nullopt, /*bottom_up=*/false);
+
+    // The pages take PAGES_PER_BANK * page_size per bank, rounded up once to the minimum allocation size. Rounding
+    // every page instead would reserve the larger PAGES_PER_BANK * min_allocation_size.
+    EXPECT_EQ(upper->address() - lower->address(), tt::round_up(PAGES_PER_BANK * page_size, min_allocation_size));
+}
+
 TEST_F(PerCoreAllocationTest, PerCoreSkipsPersistentL1OnSameCore) {
     ASSERT_GE(this->devices_[0]->compute_with_storage_grid_size().x, 2);
 
@@ -269,8 +294,8 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketDataBufferPlacement) {
     EXPECT_GT(pc_addr, 0u) << "Receiver per-core address should be above the L1 base";
     EXPECT_LT(pc_addr, md->l1_size_per_core()) << "Receiver per-core address exceeds L1 size";
 
-    // A per-core buffer has no single lockstep address.
-    EXPECT_EQ(data_buffer->address(), 0u);
+    // The FIFO sits on one core of one device, so its mesh-level address is that core's address.
+    EXPECT_EQ(data_buffer->address(), pc_addr);
 }
 
 TEST_F(PerCoreAllocationTest, PerCoreSocketCoexistsWithLockstep) {
@@ -308,7 +333,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketConfigMetadataUsesPerCoreAddress) {
     // The receiver's on-device config must point read_ptr/fifo_addr at the receiver core's per-core address.
     std::vector<receiver_socket_md> recv_config_readback;
     distributed::ReadShard(
-        md->mesh_command_queue(),
+        md->mesh_command_queue(0),
         recv_config_readback,
         recv_socket.get_config_buffer(),
         distributed::MeshCoordinate(0, 0));
@@ -320,7 +345,7 @@ TEST_F(PerCoreAllocationTest, PerCoreSocketConfigMetadataUsesPerCoreAddress) {
     // The sender's downstream_fifo_addr must match the same per-core address.
     std::vector<uint8_t> sender_config_bytes;
     distributed::ReadShard(
-        md->mesh_command_queue(),
+        md->mesh_command_queue(0),
         sender_config_bytes,
         send_socket.get_config_buffer(),
         distributed::MeshCoordinate(0, 0));
@@ -490,7 +515,7 @@ TEST_F(PerCoreAllocationTest, H2DSocketPerCoreEndToEndTransfer) {
 
     auto workload = distributed::MeshWorkload();
     workload.add_program(distributed::MeshCoordinateRange(recv_core.device_coord), std::move(recv_program));
-    distributed::EnqueueMeshWorkload(md->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(md->mesh_command_queue(0), workload, false);
 
     const uint32_t page_size_words = page_size / sizeof(uint32_t);
     const uint32_t num_pages = data_size / page_size;

@@ -4,7 +4,11 @@
 """Decode forward pass for experts (seq_len=1)."""
 
 import ttnn
+from models.common.utility_functions import is_quasar
 from models.experimental.ops.quasar.gpt_oss.config import Mode
+
+from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+from models.experimental.ops.quasar.gpt_oss.utils.quasar_dtype import resolve_quasar_activation_dtype
 
 from .config import ExpertConfig, ProgramConfig
 from .operations import apply_expert_parallel_allreduce, apply_swiglu, apply_tensor_parallel_allreduce
@@ -27,6 +31,29 @@ def down_output_memory_config(down_input, output_width, mesh_device):
     output_bytes = input_bytes // down_input.padded_shape[-1] * output_width
     l1_bank_size = ttnn._ttnn.reports.get_device_info(mesh_device).l1_bank_size
     if (input_bytes + output_bytes) / num_banks > l1_bank_size / 2:
+        return ttnn.DRAM_MEMORY_CONFIG
+    return ttnn.L1_MEMORY_CONFIG
+
+
+def gate_up_output_memory_config(num_experts, width, mesh_device, dtype=ttnn.bfloat8_b):
+    """Memory config for the gate and up projection outputs: SRAM, unless they do not fit there.
+
+    Each output is `[1, num_experts, 32, width]`, interleaved over every core's SRAM bank. `gate` and
+    `up` are live together, and SwiGLU adds two more temporaries of the same size (`gate_alpha`, `gate_sigmoid`), so
+    four such tensors must fit. On a small device (for example Saturn's 1x3 3 MiB L1 grid) they take more than a bank
+    holds and push the SRAM allocations down into the region the next op's circular buffers need, so they go to DRAM.
+    Half a bank is the limit, which leaves the other half for the op's circular buffers and other live tensors.
+    """
+    grid = mesh_device.compute_with_storage_grid_size()
+    num_banks = grid.x * grid.y
+    tile_w = 32
+    # On Quasar, gate/up outputs are activations feeding SwiGLU, so block-float requests stay in bfloat16.
+    effective_dtype = resolve_quasar_activation_dtype(dtype) if is_quasar() else dtype
+    tile_bytes = prefetch._tile_bytes(effective_dtype)
+    tiles = num_experts * (-(-width // tile_w))
+    tensor_bytes = tiles * tile_bytes
+    l1_bank_size = ttnn._ttnn.reports.get_device_info(mesh_device).l1_bank_size
+    if 4 * tensor_bytes / num_banks > l1_bank_size / 2:
         return ttnn.DRAM_MEMORY_CONFIG
     return ttnn.L1_MEMORY_CONFIG
 
@@ -58,22 +85,105 @@ def decode_forward(
         Expert output [1, batch, 1, hidden_size]
     """
     activation_dtype = ttnn.bfloat8_b
-    batch_dim = 1
-    seq_dim = 2
-    batch_size = hidden_states.shape[batch_dim]
-    seq_len = hidden_states.shape[seq_dim]
+    _, seq_len, batch_size, hidden_size = hidden_states.shape
 
-    # ✅ Use exceptions instead of assertions
     if seq_len != 1:
         raise ValueError(f"Decode mode requires seq_len=1, got {seq_len}")
-    if batch_size != 1:
-        raise NotImplementedError(f"Currently only batch_size=1 supported, got {batch_size}")
+    if batch_size < 1 or batch_size > ttnn.TILE_SIZE:
+        raise NotImplementedError(f"Low-latency decode supports batch_size in [1, 32], got {batch_size}")
 
     # Get parallelization config
     mode_config = mesh_config.get_config(Mode.DECODE)
     ep, tp = mode_config.ep, mode_config.tp
-    # Prepare inputs for sparse matmul
-    # hidden_states_4D = ttnn.unsqueeze_to_4D(hidden_states)
+    if batch_size > 1 and ep > 1:
+        raise NotImplementedError(f"Low-latency decode with batch_size={batch_size} requires ep=1, got ep={ep}")
+
+    output_tile = ttnn.Tile([32, 32])
+    gate_up_memory_config = gate_up_output_memory_config(
+        config.num_experts, weights.intermediate_size_per_device, mesh_device, dtype=activation_dtype
+    )
+
+    if batch_size > 1:
+        # Multi-user decode (1 < B <= 32, e.g. B=4 on Saturn): all B users fit inside one 32-row tile.
+        # Take the union of active experts across the B users so prefetch.sparse_matmul streams each
+        # active expert weight once for all B users, then weight each user row by its own router scores.
+        rw_4d = ttnn.unsqueeze_to_4D(routing_weights)  # [1, 1, B, E] TILE
+        union_sum = ttnn.sum(rw_4d, dim=2, keepdim=True)  # [1, 1, 1, E] TILE
+        sparsity = ttnn.to_layout(union_sum, ttnn.ROW_MAJOR_LAYOUT)  # [1, 1, 1, E] RM bf16
+        union_sum.deallocate(True)
+
+        gate = prefetch.sparse_matmul(
+            hidden_states,
+            weights.gate_proj,
+            sparsity=sparsity,
+            nnz=None,
+            memory_config=gate_up_memory_config,
+            output_tile=output_tile,
+            program_config=program_config.get_decode_gate_up_config(
+                batch_size, weights.gate_proj.shape[3], k=hidden_states.shape[-1]
+            ),
+            dtype=activation_dtype,
+        )
+        gate = ttnn.reshape(gate, (1, config.num_experts, batch_size, weights.intermediate_size_per_device))
+        gate_bias_t = ttnn.transpose(weights.gate_proj_bias, 1, 0)
+        gate = ttnn.add(gate, gate_bias_t, output_tensor=gate)
+
+        up = prefetch.sparse_matmul(
+            hidden_states,
+            weights.up_proj,
+            sparsity=sparsity,
+            nnz=None,
+            memory_config=gate_up_memory_config,
+            output_tile=output_tile,
+            program_config=program_config.get_decode_gate_up_config(
+                batch_size, weights.up_proj.shape[3], k=hidden_states.shape[-1]
+            ),
+            dtype=activation_dtype,
+        )
+        hidden_states.deallocate(True)
+        up = ttnn.reshape(up, (1, config.num_experts, batch_size, weights.intermediate_size_per_device))
+        up_bias_t = ttnn.transpose(weights.up_proj_bias, 1, 0)
+        up = ttnn.add(up, up_bias_t, output_tensor=up)
+
+        down_input = apply_swiglu(gate, up, config)
+        down = prefetch.sparse_matmul(
+            down_input,
+            weights.down_proj,
+            sparsity=sparsity,
+            nnz=None,
+            memory_config=down_output_memory_config(down_input, weights.down_proj.shape[-1], mesh_device),
+            output_tile=output_tile,
+            is_input_a_sparse=True,
+            program_config=program_config.get_decode_down_config(
+                batch_size, weights.down_proj.shape[-1], k=down_input.shape[-1]
+            ),
+            dtype=activation_dtype,
+        )
+        down_input.deallocate(True)
+        sparsity.deallocate(True)
+
+        next_states = ttnn.reshape(down, (1, config.num_experts, batch_size, config.hidden_size))
+        down_bias_t = ttnn.transpose(weights.down_proj_bias, 1, 0)
+        next_states = ttnn.add(next_states, down_bias_t, output_tensor=next_states)
+
+        rw_t = ttnn.permute(routing_weights, (1, 0))  # [E, B]
+        rw_t = ttnn.reshape(rw_t, (1, config.num_experts, batch_size, 1))
+        next_states = ttnn.mul(next_states, rw_t, output_tensor=next_states)
+        routing_weights.deallocate(True)
+
+        # Reduce across experts while preserving logical [1, 1, B, H] shape.
+        next_states = ttnn.sum(next_states, dim=1, keepdim=True)
+        if tp > 1:
+            next_states = apply_tensor_parallel_allreduce(
+                next_states,
+                mesh_config,
+                mesh_device,
+                seq_len,
+                ccl_manager,
+            )
+        return next_states
+
+    # Prepare inputs for sparse matmul (batch_size == 1)
     sparsity = ttnn.to_layout(ttnn.unsqueeze_to_4D(routing_weights), ttnn.ROW_MAJOR_LAYOUT)
 
     # EP-specific routing remap for sparsity
@@ -87,10 +197,9 @@ def decode_forward(
         routing_weights = ttnn.tilize_with_zero_padding(sparsity, use_multicore=True)
 
     num_experts_per_tok = config.num_experts_per_tok // ep
-    output_tile = ttnn.Tile([32, 32])
 
     # Gate projection
-    gate = ttnn.sparse_matmul(
+    gate = prefetch.sparse_matmul(
         hidden_states,
         weights.gate_proj,
         sparsity=sparsity,
@@ -102,7 +211,7 @@ def decode_forward(
         # the receivers deadlock in noc_semaphore_wait. Inferring the count is robust.
         # See tenstorrent/tt-metal#45943 (op deadlock) / #45052 (gpt-oss hang).
         nnz=None,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=gate_up_memory_config,
         output_tile=output_tile,
         program_config=program_config.get_decode_gate_up_config(
             hidden_states.shape[2], weights.gate_proj.shape[3], k=hidden_states.shape[-1]
@@ -116,7 +225,7 @@ def decode_forward(
     gate = ttnn.add(gate, weights.gate_proj_bias, output_tensor=gate)
 
     # Up projection
-    up = ttnn.sparse_matmul(
+    up = prefetch.sparse_matmul(
         hidden_states,
         weights.up_proj,
         sparsity=sparsity,
@@ -128,7 +237,7 @@ def decode_forward(
         # the receivers deadlock in noc_semaphore_wait. Inferring the count is robust.
         # See tenstorrent/tt-metal#45943 (op deadlock) / #45052 (gpt-oss hang).
         nnz=None,
-        memory_config=ttnn.L1_MEMORY_CONFIG,
+        memory_config=gate_up_memory_config,
         output_tile=output_tile,
         program_config=program_config.get_decode_gate_up_config(
             hidden_states.shape[2], weights.up_proj.shape[3], k=hidden_states.shape[-1]
@@ -148,7 +257,7 @@ def decode_forward(
     down_input = ttnn.transpose(down_input, 1, 0)
     down_input = ttnn.reshape(down_input, (1, config.num_experts, seq_len, weights.intermediate_size_per_device))
     # Down projection
-    down = ttnn.sparse_matmul(
+    down = prefetch.sparse_matmul(
         down_input,
         weights.down_proj,
         sparsity=sparsity,
