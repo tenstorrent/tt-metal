@@ -91,7 +91,7 @@ class GraphTracerUtils:
             json_obj = json.loads(result)
             return json_obj
         except json.JSONDecodeError as e:
-            return {"UnparsedElement": {"error": e, "element_info": result}}
+            return {"UnparsedElement": {"error": str(e), "element_info": result}}
 
     @staticmethod
     def serialize_arguments_to_json(operation_name, arguments):
