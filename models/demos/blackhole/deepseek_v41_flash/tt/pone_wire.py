@@ -962,6 +962,13 @@ class PoneBackend:
         # 32-row shards (served.alloc_served): SnapshotSend's port cores write whole rows of one shard per packet; an interleaved target (one row
         # a page) is mis-addressed (g3c [M]: the owned blocks' rows wrong, local blocks right)
         self.snap_scratch = snap_scratch if snap_scratch is not None else self._new_scratch()
+        # DSV41_RFP2_APC_HALO (tt/apc_halo_send.py): the APC halo records' owner-only rows, their own scratch (before rel7's captures)
+        self.halo_send = None
+        if snap_scratch is None and self.chips > 1:
+            from models.demos.blackhole.deepseek_v41_flash.tt import apc_halo_send
+
+            if apc_halo_send.mode() != "0":
+                self.halo_send = apc_halo_send.HaloSend(self.md, self.p.runtime.layer_ids)
         # PONE_WIRE_SNAP_FINAL=1: P's served snapshots only on the request's final chunk (a zone chunk before it would write all 40, rewritten)
         self.snap_final = os.environ.get("PONE_WIRE_SNAP_FINAL", "0") == "1"
         # (Engram sharing: P's tails from rel7's history of the chunk's user; _CHECK = also P's own, raise on a difference)
@@ -2335,14 +2342,32 @@ class PoneBackend:
         t0 = time.perf_counter()
         wins, at = self._windows_of(user), int(at)
         out, other = {}, []
+        hs = self.halo_send  # (DSV41_RFP2_APC_HALO: the owner-only send where it serves, the stock path elsewhere)
+        hmode = apc_halo_send_mode() if hs is not None else "0"
+        epoch = self.stats.get("chunks", 0)
         for L in layers:
             wc = wins[int(L)]
             ring = getattr(wc, "ring", None)
             masked = getattr(wc, "carry_masked", lambda a: False)(at)
             if ring is not None and not masked and at >= WINDOW and ring.holds(at - WINDOW, at):
-                out[int(L)] = store_api.select_carry(wc, at, self.store)
+                got = hs.try_rows(wc, int(L), at, "select", epoch) if hmode != "0" else None
+                if got is not None and hmode == "check":
+                    ref = store_api.select_carry(wc, at, self.store)
+                    hs.check(int(L), at, got, ref)
+                    halo_tap.free(wins, {int(L): got})
+                    got = ref
+                out[int(L)] = got if got is not None else store_api.select_carry(wc, at, self.store)
             else:
-                other.append(int(L))
+                got = hs.try_rows(wc, int(L), at, "tap", epoch) if hmode != "0" else None
+                if got is not None and hmode == "check":
+                    ref = halo_tap.rows(wins, at, [int(L)])[int(L)]
+                    hs.check(int(L), at, got, ref)
+                    halo_tap.free(wins, {int(L): got})
+                    got = ref
+                if got is not None:
+                    out[int(L)] = got
+                else:
+                    other.append(int(L))
         if other:
             try:
                 out.update(halo_tap.rows(wins, at, other))
@@ -2352,6 +2377,8 @@ class PoneBackend:
                 self.stats["halo_rows_refused"] = self.stats.get("halo_rows_refused", 0) + 1
                 self.free_rows(user, out)
                 raise HaloRowsRefused(f"pone wire: halo rows of user {user} at {at} refused: {e}") from e
+        if hs is not None:
+            self.stats.update(hs.stats)
         self._sp_add(user, "halo_rows_ms", t0)
         return {int(L): out[int(L)] for L in layers}
 
@@ -2453,6 +2480,11 @@ class PoneBackend:
                     user, halos
                 )  # (DSV41_PFOPT_HIT_TRACES: the main-size hits' programs, before rel7's captures)
             self.stats["snapshot_n_warm"] = self._warm_snapshot_n()
+            if (
+                self.halo_send is not None
+            ):  # (DSV41_RFP2_APC_HALO: the send into its scratch + the page copy, before rel7's captures)
+                rt = self.p.runtime
+                self.stats["rfp2_halo_warm"] = self.halo_send.warm(rt.state(self.p.kv, 0).window[rt.layer_ids[0]])
             self._drop_halos(
                 user
             )  # (the warm requests' junk ends: never a halo a real request of this user could load)
@@ -2460,6 +2492,12 @@ class PoneBackend:
         finally:
             self.engram = eng
         return time.perf_counter() - t0
+
+
+def apc_halo_send_mode() -> str:
+    from models.demos.blackhole.deepseek_v41_flash.tt import apc_halo_send
+
+    return apc_halo_send.mode()
 
 
 def pfshort_trace_boot(environ=None) -> bool:
