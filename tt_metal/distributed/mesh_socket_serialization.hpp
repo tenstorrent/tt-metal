@@ -11,7 +11,7 @@ namespace flatbuffer {
 enum class SocketCoreType : uint8_t;
 }  // namespace flatbuffer
 
-// A socket endpoint's core type in a descriptor, and back.
+// Socket core type to descriptor enum, and back.
 flatbuffer::SocketCoreType to_socket_core_type(CoreType core_type);
 CoreType from_socket_core_type(flatbuffer::SocketCoreType core_type);
 

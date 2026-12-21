@@ -66,7 +66,7 @@ private:
     // Shared so the cluster outlives window_, even past static destruction.
     std::shared_ptr<tt::umd::Cluster> cluster_;
     uint32_t device_id_ = 0;
-    // Typed by the chip: a Tensix or an Ethernet core.
+    // Tensix or Ethernet, typed from the chip.
     tt::umd::CoreCoord core_;
     std::unique_ptr<tt::umd::IoWindow> window_;
 };

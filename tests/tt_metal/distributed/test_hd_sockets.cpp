@@ -802,7 +802,7 @@ TEST_F(IdleEthernetHDSocketTest, Loopback) {
     }
 }
 
-// A descriptor file carries its endpoint's core type to the connector.
+// Descriptor files round-trip the endpoint core type.
 TEST(HDSocketDescriptorTest, CarriesCoreType) {
     const auto path = std::filesystem::temp_directory_path() / fmt::format("tt_hd_desc_{}.bin", ::getpid());
     for (const CoreType core_type : {CoreType::WORKER, CoreType::ETH}) {

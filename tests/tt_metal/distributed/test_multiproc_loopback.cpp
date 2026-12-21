@@ -792,7 +792,7 @@ TEST_F(MultiProcLoopbackFixture, ConnectorHostPushOrderingStress) {
     }
 }
 
-// Idle Ethernet cores run kernels only under slow dispatch, on Blackhole.
+// Idle eth kernels: Blackhole, slow dispatch only.
 class IdleEthernetMultiProcLoopbackFixture : public MultiProcLoopbackFixture {
 protected:
     IdleEthernetMultiProcLoopbackFixture() :
@@ -800,8 +800,7 @@ protected:
             Config{.mesh_shape = MeshShape{1, 1}, .arch = tt::ARCH::BLACKHOLE, .allow_slow_dispatch = true}) {}
 };
 
-// The launcher's H2D and D2H sockets sit on an idle Ethernet core, as a served pipeline's relays may; the connector
-// attaches through their descriptors.
+// Connector attaches to idle eth sockets by descriptor.
 TEST_F(IdleEthernetMultiProcLoopbackFixture, CrossProcessLoopback) {
     std::vector<CoreCoord> eth_cores;
     if (rank_ == 0 && getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
