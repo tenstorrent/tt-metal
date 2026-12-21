@@ -84,7 +84,11 @@ void bind_disaggregation_api(nb::module_& mod) {
         .value(
             "Snapshot",
             KvChunkTensorType::Snapshot,
-            "None: fixed-size state keyed by the prefix_len it was snapshotted at (SSM / KDA state).");
+            "None: fixed-size state keyed by the prefix_len it was snapshotted at (SSM / KDA state).")
+        .value(
+            "Window",
+            KvChunkTensorType::Window,
+            "Ring of a slot's last max_sequence_length positions (sliding-window KV); slot-addressed, never paged.");
 
     // KvChunkAddressTableConfig - Configuration struct
     nb::class_<KvChunkAddressTableConfig>(mod, "KvChunkAddressTableConfig", R"(
@@ -109,7 +113,11 @@ void bind_disaggregation_api(nb::module_& mod) {
         .def_rw(
             "tensor_type",
             &KvChunkAddressTableConfig::tensor_type,
-            "Cached tensor kind for this config's chunks. Default: KvChunkTensorType.Kv");
+            "Cached tensor kind for this config's chunks. Default: KvChunkTensorType.Kv")
+        .def_rw(
+            "page_tokens",
+            &KvChunkAddressTableConfig::page_tokens,
+            "Tokens per KV Manager page of this config (a paged pool's block). Default: 0, one chunk");
 
     // ChunkCompression - per-config in-memory / on-wire representation
     nb::enum_<ChunkCompression>(mod, "ChunkCompression", R"(
