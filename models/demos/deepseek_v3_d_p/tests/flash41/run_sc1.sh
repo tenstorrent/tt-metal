@@ -65,6 +65,14 @@ if [[ $1 == workload ]]; then
     test -s "$out/workload.json"
 fi
 if [[ $1 == timing || $1 == probes ]]; then
-    python3 models/demos/common/prefill/runners/ci/perf_gate.py "$out/$2.json" --require 1
+    ci=models/demos/common/prefill/runners/ci
+    gate=(--require 1 --prompt-chunks 11 --prompt-probes @5k @50k)
+    if [[ $1 == probes ]]; then
+        gate=(--require 1 --prompt-chunks 204 --prompt-probes @5k @50k @100k @255k @510k @1020k)
+        if [[ ${FLASH_SC1_REQUIRE_BASELINE:-0} == 1 ]]; then
+            gate+=(--table "$ci/perf_baselines.json" --model flash41 --config "sc1_$2" --require-baseline 1)
+        fi
+    fi
+    python3 "$ci/perf_gate.py" "$out/$2.json" "${gate[@]}"
 fi
 date -u

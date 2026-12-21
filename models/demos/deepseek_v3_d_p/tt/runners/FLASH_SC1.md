@@ -55,3 +55,16 @@ reversed slots and an empty tail, with two 1,049,600-token slots allocated.
 
 Live KV migration, multi-stage pipelines, media and speculative decoding are outside
 this path. Keep migration and the generic MLA output checker disabled.
+
+## Probe performance
+
+Run `models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes trace RESULT_DIR`
+from the repository root, replacing `trace` with `eager` for
+the eager leg. Local calibration validates 204 completed chunks, all six
+positive finite throughput probes and time from first submission to first
+full chunk completion (TTFS). The CI wrapper also requires a power-specific
+`flash41/sc1_trace` or `flash41/sc1_eager` baseline in the shared
+`perf_baselines.json`. It gates `throughput_tok_s` at @1020k and
+`ttfs_ms` at @5k in both directions. TTFS measures prefill retirement.
+It does not measure the first generated token. Short timing runs check
+both available probes and TTFS without using long-prompt targets.
