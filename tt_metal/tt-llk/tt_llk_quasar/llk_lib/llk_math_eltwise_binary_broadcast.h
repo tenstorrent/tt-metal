@@ -373,9 +373,9 @@ inline void row_pass_tile_end_slots()
  * each SrcB face once per face. Column broadcast passes the two faces of a face row: both posts hold the same source face, so phase 0 releases the first
  * post after the row groups of the first face (the last instruction of phase 0 when GROUPS is 1) and the pass reads the second post from then on. With
  * LATE_SWITCH (a four-face column pass at four phases, which is HiFi4 with both source formats wide) the release comes with the last instruction of phase 1
- * instead, so the second post has two phases to land; at three phases the earlier release is kept (the later one made Float32-output tiles with acc_to_dest
- * False slower). Row broadcast passes the two faces of a face column (0 and 2 on the first post, 1 and 3 on the second), then releases the last two posts,
- * which repeat the first two, unread.
+ * instead, so the second post has two phases to land. At three phases the release comes with phase 0, which is faster than phase 1 for Float32-output tiles
+ * with acc_to_dest False. Row broadcast passes the two faces of a face column (0 and 2 on the first post, 1 and 3 on the second), then releases the last two
+ * posts, which repeat the first two, unread.
  *
  * The pass records its replay body at the top of replay bank 0 (@ref broadcast_replay_base): column GROUPS 1 slots 28 to 30, column GROUPS 2 slots 24 to 30 (23
  * to 30 with LATE_SWITCH), row slots 19 to 30 (4 for phase 0, 3 for a later phase, @ref ROW_PASS_TILE_END_LEN for the end of the tile). An SFPU op that records
