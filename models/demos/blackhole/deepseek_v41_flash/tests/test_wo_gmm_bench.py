@@ -94,7 +94,8 @@ def test_wo_gmm_bench(mesh_device):
     ckc = _ckc(md)
     names = os.environ.get("WB_CASES", ",".join(CASES)).split(",")
     extra = json.loads(os.environ.get("WB_EXTRA", "{}"))  # arm name -> grouped_matmul kwargs
-    res = dict(reps=REPS, replays=REPLAYS, grid=list(md.compute_with_storage_grid_size()), cases={})
+    gs = md.compute_with_storage_grid_size()
+    res = dict(reps=REPS, replays=REPLAYS, grid=[gs.x, gs.y], cases={})
     path = os.path.join(OUT, "wo_gmm_bench.json")
     for name in names:
         G, M, K, N = CASES[name]
@@ -185,6 +186,7 @@ def test_wo_gmm_bench(mesh_device):
                     print(f"WB {name} {arm}: ERROR {str(e)[:200]}", flush=True)
                     continue
                 got = _host(out)
+                ref = got.clone() if ref is None else ref
                 d = (got - ref).abs()
                 rel = float((got - truth).norm() / truth.norm())
                 rec["arms"][arm] = dict(
