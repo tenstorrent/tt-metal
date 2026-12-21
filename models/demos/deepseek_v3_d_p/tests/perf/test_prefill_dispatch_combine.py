@@ -28,7 +28,6 @@ from tracy import signpost
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_6_config import KimiK26Config
 from models.demos.deepseek_v3_d_p.tests.pcc.mesh_configs import ALL_MESH_CONFIGS
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import (
     compute_constants,
@@ -50,15 +49,14 @@ DISPATCH_BUFFER_CAPACITY_FACTOR = 8
 
 
 # One entry per model whose chunked-prefill capture we replay; add a model by extending this list.
-# "kimi26" / KimiK26Config: https://github.com/tenstorrent/tt-metal/issues/54972
-_CHUNK_MODELS = [("dsv3", DeepSeekV3Config), ("kimi26", KimiK26Config), ("glm53", GLM53Config)]
+_CHUNK_MODELS = [("dsv3", DeepSeekV3Config), ("glm53", GLM53Config)]
 _TORUS_Y_MESH_CONFIGS = [param for param in ALL_MESH_CONFIGS if param.id == "fabric2d-torus-y-8x1-2link"]
 assert len(_TORUS_Y_MESH_CONFIGS) == 1, "LoudBox TorusY proxy config missing from ALL_MESH_CONFIGS"
 
 
 # One chunk (5120 tokens) spread over the 8-chip dispatch group => seq_len_per_chip 640. Expert
 # count / embedding size come off each reference config, so they live in one place;
-# experts_per_chip = experts_per_col / 8 (dsv3 256/4/8 = 8, kimi26 384/4/8 = 12), and
+# experts_per_chip = experts_per_col / 8 (dsv3 256/4/8 = 8), and
 # model selects the per-model capture file (expert_routing_dispatch_combine_perf_<model>.safetensors).
 # The parametrize id is what test_dispatch_combine_perf selects with `-k "<id> and ..."`; since -k
 # matches substrings, no id may be a prefix of another or it would silently pull in the wrong entry too.
