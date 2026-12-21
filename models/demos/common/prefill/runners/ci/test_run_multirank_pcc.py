@@ -48,10 +48,12 @@ root = Path(os.environ["TEST_ROOT"])
 def record(kind):
     # Named by the host-wide monotonic clock, so the test reads the records back in the order they were written.
     prefix = f"{time.monotonic_ns():020d}-"
-    with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, suffix=".json", dir=root / "records", delete=False) as f:
+    with tempfile.NamedTemporaryFile(mode="w", prefix=prefix, dir=root / "records", delete=False) as f:
         selected_env = {key: value for key, value in os.environ.items()
                         if key.startswith(("PREFILL_", "DFLASH_", "TEST_", "TT_MESH_", "TT_METAL_OPERATION_", "OMPI_COMM_WORLD_RANK"))}
         json.dump({"kind": kind, "args": args, "env": selected_env}, f)
+    # Deadline cleanup can kill a stub mid-write. Publish only closed records.
+    os.rename(f.name, f.name + ".json")
 
 def shell_command():
     index = args.index("bash")
