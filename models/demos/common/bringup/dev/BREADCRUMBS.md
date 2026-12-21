@@ -3628,3 +3628,10 @@ gain under 1 % a chunk). tasks.yaml `probe_no_gain: owner`: perf_no_gain neither
 waits for a person with the probe's evidence and record, the change kept in the tree. The owner goes on with a waived
 probe (`core.probe write --verdict waived --by owner`) and resume, or drops the key for the usual revert. Selftest:
 test_perf_probe.test_owner_held_no_gain_waits_with_the_change_kept.
+
+
+## F369: `rerun --from` kept a perf pick's leftover wait (2026-12-21, DeepSeek-V4.1 KC.1)
+KC.1 stopped at its step 0 with ab_pending set (no probe record). After the owner's decision and new deps, `rerun --from
+KC.1 --no-run` set it TODO, but resume went straight back to "no A/B: no probe record" (the ab_pending branch) without
+a new agent attempt. Ledger.reset now also drops ab_pending, waiting, probe and ab. Selftest:
+test_runs.test_rerun_drops_a_perf_picks_leftover_wait.

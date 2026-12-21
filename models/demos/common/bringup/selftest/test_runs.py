@@ -157,3 +157,15 @@ def test_agent_hashes_detect_local_edits(sandbox):
     assert (
         dirty["agents/impl.md"]["dirty"] is True and dirty["agents/impl.md"]["blob"] != clean["agents/impl.md"]["blob"]
     )
+
+
+def test_rerun_drops_a_perf_picks_leftover_wait(sandbox):
+    """F369 (DeepSeek-V4.1 KC.1): `rerun --from` reset the status but kept ab_pending / waiting / probe, so a resume
+    went back into the old wait (no probe record) instead of starting a new agent attempt."""
+    led = chain(sandbox)
+    led.update(
+        "B", status="TODO", ab_pending=["src/x.py"], waiting="no A/B: no probe record", probe={"verdict": "no_gain"}
+    )
+    rerun_from(led, "B")
+    st = led.state()["B"]
+    assert st["status"] == "TODO" and not any(k in st for k in ("ab_pending", "waiting", "probe", "ab")), st

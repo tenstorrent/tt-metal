@@ -508,6 +508,11 @@ class Ledger:
                 e["status"] = "TODO"
                 e["attempts"] = 0
                 e.pop("commit_pending", None)  # F149: a rerun replaces the pending result
+                # F369 (DeepSeek-V4.1 KC.1, 2026-12-21): a rerun starts the task afresh; a perf pick's leftovers (the
+                # files of an A/B the agent never finished, the reason it waited, its probe) sent resume straight back
+                # to the old wait instead of a new agent attempt
+                for k in ("ab_pending", "waiting", "probe", "ab"):
+                    e.pop(k, None)
             self._save_state(state)
 
     def status(self, tid: str) -> str:
