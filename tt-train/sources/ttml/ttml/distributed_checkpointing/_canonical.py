@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 import zlib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Iterable, Iterator, KeysView, Mapping, Set as AbstractSet
 from math import prod
 
 import ml_dtypes
@@ -53,7 +53,7 @@ from ._load import (
     _shares_mesh,
     check_chunk_crc,
 )
-from ._planner import _checked_groups, check_chunk_coverage
+from ._planner import TensorInfo, _checked_groups, check_chunk_coverage
 from ._safetensors import pread_all
 from ._state_dict import (
     LOGICAL_DTYPES,
@@ -95,34 +95,84 @@ class _DefaultRole:
 _DEFAULT_ROLE = _DefaultRole()
 
 
-def _validate_names(names: Iterable[str] | None) -> set[str] | None:
+_LIVE_ROLES = frozenset({"param", "buffer"})
+
+
+def _validate_roles(
+    roles: Iterable[str] | None, *, valid_roles: frozenset[str] = _VALID_ROLES
+) -> frozenset[str] | None:
+    if roles is None:
+        return None
+    if isinstance(roles, (str, bytes, bytearray, Mapping)) or not isinstance(roles, Iterable):
+        raise TypeError(f"roles must be an iterable of role names or None, got {type(roles).__name__}")
+    validated: set[str] = set()
+    for role in roles:
+        if not isinstance(role, str) or role not in valid_roles:
+            raise ValueError(f"roles elements must be in {sorted(valid_roles)}, got {role!r}")
+        validated.add(role)
+    if not validated:
+        raise ValueError("roles must be non-empty or None")
+    return frozenset(validated)
+
+
+def _validate_names(names: Iterable[str] | None, *, preserve_order: bool = False) -> list[str] | None:
     if names is None:
         return None
     if isinstance(names, (str, bytes, bytearray)):
         raise TypeError(f"names must be an iterable of parameter names, not {type(names).__name__}")
-    result: set[str] = set()
+    if preserve_order and isinstance(names, AbstractSet) and not isinstance(names, KeysView):
+        raise TypeError("preserve_order=True requires an ordered iterable of names, not an unordered set")
+    ordered: list[str] = []
+    seen: set[str] = set()
     for name in names:
         if not isinstance(name, str):
             raise TypeError(f"names must contain only str parameter names, not {type(name).__name__}")
-        result.add(name)
-    return result
+        if name not in seen:
+            seen.add(name)
+            ordered.append(name)
+    return ordered
+
+
+def inspect_model(model, *, roles: Iterable[str] | None = ("param",)) -> dict[str, TensorInfo]:
+    """Return ``{fqn: TensorInfo}`` for every tensor of the live ``model`` matching ``roles`` (``"param"`` and/or
+    ``"buffer"``), without reading any tensor bytes.
+
+    The live counterpart of :func:`read_index`'s ``entries``, except returned keys omit the leading ``"model/"`` prefix
+    that ``entries`` keeps (each value's ``TensorInfo.key`` retains it). Pure read (any subset of ranks may call it);
+    refuses still-gathered FSDP modules (``CheckpointError``) so callers can validate shapes, dtypes, and layouts before
+    streaming parameters."""
+    allowed = _validate_roles(roles, valid_roles=_LIVE_ROLES)
+    check_fsdp_resharded(model)
+    return {
+        live.key[len(MODEL_PREFIX) :]: live.info
+        for live in collect_model(model)
+        if allowed is None or live.info.role in allowed
+    }
 
 
 def _select(
     items: list[tuple[str, tuple[str, ...]]],
     prefix: str,
-    wanted: set[str] | None,
+    wanted: list[str] | None,
+    *,
+    preserve_order: bool = False,
 ) -> tuple[list[tuple[str, list[str]]], list[str]]:
     """Resolve ``wanted`` names (without ``prefix``, including tied aliases from ``live_keys``) against ``items``
-    (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` preserves the order of
-    ``items`` and pairs each matched primary key with the requested names that map to it."""
+    (``[(primary_key, live_keys), ...]``). Returns ``(selected, missing)`` where ``selected`` pairs each matched primary
+    key with the requested names that map to it. By default ``selected`` preserves ``items`` order with requested names
+    sorted per key (deterministic across ranks even when the caller passed a ``set``); pass ``preserve_order=True`` to
+    preserve ``wanted``'s order instead."""
     if wanted is None:
         return [(key, [key[len(prefix) :]]) for key, _ in items], []
     name_to_key = alias_map(((key, live_keys, key) for key, live_keys in items), prefix)
-    missing = sorted(wanted - set(name_to_key))
+    missing = sorted(set(wanted) - set(name_to_key))
     if missing:
         return [], missing
     requested_for: dict[str, list[str]] = {}
+    if preserve_order:
+        for name in wanted:
+            requested_for.setdefault(name_to_key[name], []).append(name)
+        return list(requested_for.items()), []
     for name in sorted(wanted):
         requested_for.setdefault(name_to_key[name], []).append(name)
     return [(key, requested_for[key]) for key, _ in items if key in requested_for], []
@@ -130,10 +180,13 @@ def _select(
 
 def _yield_aliases(names: list[str], canonical: np.ndarray) -> Iterator[tuple[str, np.ndarray]]:
     """Yield ``(name, array)`` for each requested name, copying every entry before the last so callers can edit
-    yielded arrays in place without allocating an extra copy when only one name is requested."""
+    yielded arrays in place without allocating an extra copy when only one name is requested. Drops this frame's
+    reference to the last array before yielding so the caller can release it before the next parameter is read."""
+    box = [canonical]
+    del canonical
     last = len(names) - 1
     for index, name in enumerate(names):
-        yield (name, canonical if index == last else canonical.copy())
+        yield (name, box.pop() if index == last else box[0].copy())
 
 
 def to_canonical(device: np.ndarray, transform, canonical_shape) -> np.ndarray:
@@ -214,21 +267,13 @@ def _read_live(live: LiveTensor, chunks: list[Chunk]) -> np.ndarray:
     return _as_result(out, info.dtype)
 
 
-def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[tuple[str, np.ndarray]]:
-    """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order.
-
-    ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
-    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and yielding
-    independent copies when multiple aliases are requested so callers can edit yielded arrays in place). Each parameter
-    is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models where this
-    rank holds every parameter whole all work and a replicated weight is read once; then its declared layout puts it in
-    canonical order. One parameter is held on the host at a time. Buffers are not parameters and are skipped. This is a
-    pure read (any subset of ranks may call it); FSDP modules left gathered must be resharded on every rank first."""
-    wanted = _validate_names(names)
-    check_fsdp_resharded(model)
-    params = [live for live in collect_model(model) if live.info.role == "param"]
+def _canonical_parameters_from_live(
+    params: list[LiveTensor], wanted: list[str] | None = None, *, preserve_order: bool = False
+) -> Iterator[tuple[str, np.ndarray]]:
     by_key = {live.key: live for live in params}
-    selected_keys, missing = _select([(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted)
+    selected_keys, missing = _select(
+        [(live.key, live.info.live_keys) for live in params], MODEL_PREFIX, wanted, preserve_order=preserve_order
+    )
     if missing:
         raise MissingKeyError(f"the model has no parameters named {missing}")
     selected = [(by_key[key], req_names) for key, req_names in selected_keys]
@@ -237,8 +282,35 @@ def canonical_parameters(model, names: Iterable[str] | None = None) -> Iterator[
     local = set(local_coords())
     planned = [(live, req_names, _local_chunks(live, local)) for live, req_names in selected]
     for live, req_names, chunks in planned:
-        canonical = to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
-        yield from _yield_aliases(req_names, canonical)
+        yield from _yield_aliases(
+            req_names, to_canonical(_read_live(live, chunks), live.info.transform, live.info.canonical_shape)
+        )
+
+
+def canonical_parameters(
+    model,
+    names: Iterable[str] | None = None,
+    *,
+    roles: Iterable[str] | None = ("param",),
+    preserve_order: bool = False,
+) -> Iterator[tuple[str, np.ndarray]]:
+    """``(name, canonical array)`` for every parameter of the live ``model``, in ``model.parameters()`` order (or
+    ``names`` order when ``preserve_order=True``; when multiple aliases of the same tied parameter are requested, they
+    are yielded together at the first requested alias's position so the weight is read once).
+
+    ``name`` is the parameter's name as ``model.parameters()`` gives it; ``names`` keeps only those (any tied alias
+    recorded in ``live_keys`` is accepted and yielded under the requested name, reading the weight once and yielding
+    independent copies when multiple aliases are requested so callers can edit yielded arrays in place). Each parameter
+    is read to the host as ``save`` reads it, one device of each replica group, so DP, FSDP and TP models where this
+    rank holds every parameter whole all work and a replicated weight is read once; then its declared layout puts it in
+    canonical order. One parameter is held on the host at a time. By default ``roles=("param",)`` skips buffers; pass
+    ``roles=("param", "buffer")`` to include mapped buffers. This is a pure read (any subset of ranks may call it);
+    FSDP modules left gathered must be resharded on every rank first."""
+    allowed = _validate_roles(roles, valid_roles=_LIVE_ROLES)
+    wanted = _validate_names(names, preserve_order=preserve_order)
+    check_fsdp_resharded(model)
+    live = [lt for lt in collect_model(model) if allowed is None or lt.info.role in allowed]
+    return _canonical_parameters_from_live(live, wanted, preserve_order=preserve_order)
 
 
 def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray:
@@ -492,32 +564,21 @@ def _read_chunks(ckpt_dir: str, index: Index, entry: Entry, files: dict[int, tup
     return _as_result(out, entry.dtype)
 
 
-def iter_canonical(
+def _iter_canonical_from_index(
     ckpt_dir: str,
+    index: Index,
+    *,
     prefix: str = MODEL_PREFIX,
     role: str | None | _DefaultRole = _DEFAULT_ROLE,
-    names: Iterable[str] | None = None,
+    wanted: list[str] | None = None,
+    preserve_order: bool = False,
 ) -> Iterator[tuple[str, np.ndarray]]:
-    """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and matches ``role``,
-    in sorted key order, read on the host with no device. When ``role`` is omitted, it defaults to ``"param"`` for
-    ``model/`` prefixes (skipping buffers and optimizer state) and ``None`` for other prefixes (such as
-    ``"optimizer/"``), except when ``names`` is given, in which case named keys are looked up across every role.
-    Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``, ``"buffer"`` or
-    ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys without the prefix,
-    including tied aliases recorded in ``live_keys``, reading the entry once and yielding independent copies when
-    multiple aliases are requested) keeps only those; naming one the checkpoint lacks raises ``MissingKeyError`` before
-    anything is read. The index is read once; each entry's bytes are read only when it is reached, and entries left out
-    are never read. One array is held at a time."""
     if role is _DEFAULT_ROLE:
         # Named keys are looked up in every role; the default role only trims a full listing.
         default_role = "param" if prefix.startswith(MODEL_PREFIX) else None
-        effective_role: str | None = None if names is not None else default_role
+        effective_role: str | None = None if wanted is not None else default_role
     else:
-        if role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
-            raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
         effective_role = role
-    wanted = _validate_names(names)
-    index = read_index(ckpt_dir)
     keys = [
         key
         for key in sorted(index.entries)
@@ -527,7 +588,9 @@ def iter_canonical(
             or (wanted is not None and any(alias.startswith(prefix) for alias in index.entries[key].live_keys))
         )
     ]
-    selected, missing = _select([(key, index.entries[key].live_keys) for key in keys], prefix, wanted)
+    selected, missing = _select(
+        [(key, index.entries[key].live_keys) for key in keys], prefix, wanted, preserve_order=preserve_order
+    )
     if missing:
         of_role = f" of role {effective_role!r}" if effective_role is not None else ""
         raise MissingKeyError(f"the checkpoint has no {prefix!r} entries{of_role} named {missing}")
@@ -540,10 +603,42 @@ def iter_canonical(
     try:
         for key, req_names in selected:
             entry = index.entries[key]
-            canonical = to_canonical(
-                _read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape
+            yield from _yield_aliases(
+                req_names,
+                to_canonical(_read_chunks(ckpt_dir, index, entry, files), entry.transform, entry.canonical_shape),
             )
-            yield from _yield_aliases(req_names, canonical)
     finally:
         for fd, _, _ in files.values():
             os.close(fd)
+
+
+def iter_canonical(
+    ckpt_dir: str,
+    prefix: str = MODEL_PREFIX,
+    role: str | None | _DefaultRole = _DEFAULT_ROLE,
+    names: Iterable[str] | None = None,
+    *,
+    preserve_order: bool = False,
+    index: Index | None = None,
+) -> Iterator[tuple[str, np.ndarray]]:
+    """``(key without prefix, canonical array)`` for every entry whose key starts with ``prefix`` and matches ``role``,
+    in sorted key order (or ``names`` order when ``preserve_order=True``; when multiple aliases of the same tied
+    parameter are requested, they are yielded together at the first requested alias's position so the entry is read
+    once), read on the host with no device. When
+    ``role`` is omitted, it defaults to ``"param"`` for ``model/`` prefixes (skipping buffers and optimizer state) and
+    ``None`` for other prefixes (such as ``"optimizer/"``), except when ``names`` is given, in which case named keys
+    are looked up across every role. Passing ``role=None`` yields every role under ``prefix``; passing ``"param"``,
+    ``"buffer"`` or ``"optimizer_state"`` filters to that role (including when ``names`` is given). ``names`` (keys
+    without the prefix, including tied aliases recorded in ``live_keys``, reading the entry once and yielding
+    independent copies when multiple aliases are requested) keeps only those; naming one the checkpoint lacks raises
+    ``MissingKeyError`` before anything is read. Pass a pre-read *index* to avoid reading ``index.json`` twice. Each
+    entry's bytes are read only when it is reached, and entries left out are never read. One array is held at a time."""
+    if role is not _DEFAULT_ROLE and role is not None and (not isinstance(role, str) or role not in _VALID_ROLES):
+        raise ValueError(f"role must be None or one of {sorted(_VALID_ROLES)}, got {role!r}")
+    if index is not None and not isinstance(index, Index):
+        raise TypeError(f"index must be an Index or None, got {type(index).__name__}")
+    wanted = _validate_names(names, preserve_order=preserve_order)
+    resolved_index = read_index(ckpt_dir) if index is None else index
+    return _iter_canonical_from_index(
+        ckpt_dir, resolved_index, prefix=prefix, role=role, wanted=wanted, preserve_order=preserve_order
+    )
