@@ -8,7 +8,8 @@ mesh, for example two linked Blackhole Galaxies as one [16, 4] mesh:
     tt-run --mesh-graph-descriptor $MGD --hosts <galaxy-1>,<galaxy-2> --mpi-args "--tag-output" -- \\
         python -m pytest -p no:cacheprovider tt-train/tests/python/test_clip_grad_norm_multihost.py
 
-Every process runs the module on the whole system mesh, as axes ("dp", "tp"), and checks the devices it holds.
+Every process runs the module on the whole system mesh, as axes ("dp", "tp"), and checks every device of the mesh:
+reading a tensor back through a composer gathers the other hosts' shards.
 Replicated gradients, as data parallelism across hosts leaves them, need no gather, so every device clips by the norm of
 the whole model; error_if_nonfinite reads the norms back from all hosts. A sharded gradient is refused. Without tt-run
 the module skips."""
@@ -40,9 +41,13 @@ def mesh():
     ttml.close_device_mesh()
 
 
-def _local_values(tensor) -> list[np.ndarray]:
-    """The values on the devices this process holds."""
-    return [ttnn.to_torch(shard).float().numpy().astype(np.float64) for shard in ttnn.get_device_tensors(tensor)]
+def _device_values(tensor) -> list[np.ndarray]:
+    """The values on every device of the mesh, in mesh order, gathered from all hosts."""
+    if not isinstance(tensor, ttml.autograd.Tensor):
+        tensor = ttml.autograd.create_tensor(tensor, False)
+    device = ttml.autograd.AutoContext.get_instance().get_device()
+    composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 0)
+    return list(tensor.to_numpy(ttnn.DataType.FLOAT32, composer=composer).astype(np.float64))
 
 
 def _params(shapes, mapper=None) -> ttml.NamedParameters:
@@ -65,19 +70,19 @@ def _params(shapes, mapper=None) -> ttml.NamedParameters:
 @pytest.mark.parametrize("error_if_nonfinite", [False, True])
 def test_replicated_gradients_clip_by_the_whole_model_norm(mesh, error_if_nonfinite):
     params = _params([(1, 1, 64, 128), (1, 1, 20, 80), (1, 1, 1, 4096)])
-    before = {name: _local_values(param.get_grad()) for name, param in params.items()}
+    before = {name: _device_values(param.get_grad()) for name, param in params.items()}
     expected = np.sqrt(sum(float(np.sum(values[0] ** 2)) for values in before.values()))
     max_norm = MAX_NORM_RATIO * expected
 
     norm = ttml.core.clip_grad_norm(params, max_norm, 2.0, error_if_nonfinite)
 
-    norms = [float(values.flat[0]) for values in _local_values(norm.get_value())]
-    assert len(norms) == mesh.num_devices() // int(ttnn.distributed_context_get_size())
+    norms = [float(values.flat[0]) for values in _device_values(norm)]
+    assert len(norms) == mesh.num_devices()
     for device, value in enumerate(norms):
-        assert value == pytest.approx(expected, rel=1e-6), f"norm on local device {device}"
+        assert value == pytest.approx(expected, rel=1e-6), f"norm on device {device}"
     coef = max_norm / (expected + 1e-6)
     for name, param in params.items():
-        for device, (after, original) in enumerate(zip(_local_values(param.get_grad()), before[name])):
+        for device, (after, original) in enumerate(zip(_device_values(param.get_grad()), before[name])):
             np.testing.assert_allclose(
                 after, original * coef, rtol=1e-2, atol=1e-6, err_msg=f"{name} on device {device}"
             )
