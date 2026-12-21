@@ -3620,3 +3620,11 @@ model load (215 GB) that left 31.3 GiB, under the 40 GiB reserve, and the gate s
 owner lowered the reserve to 20 GiB. core/hostmem.RESERVE_GB_DEFAULT = 20; BRINGUP_HOST_MEM_RESERVE_GB still overrides.
 Selftests: test_resident.test_unaccounted_ram_and_the_reserve_before_a_device_open,
 test_cpu_task_hostmem.test_device_and_unmarked_tasks_keep_the_reserve (the refused case now 215 GiB available).
+
+
+## F368: a no_gain probe can be held for the owner instead of rejected (owner 2026-12-21, DeepSeek-V4.1 KC.1)
+Owner: "if this is a win bring the numbers to me, DO NOT REJECT AUTOMATICALLY" (the fused KV compressor, an expected
+gain under 1 % a chunk). tasks.yaml `probe_no_gain: owner`: perf_no_gain neither reverts nor marks REJECTED; the task
+waits for a person with the probe's evidence and record, the change kept in the tree. The owner goes on with a waived
+probe (`core.probe write --verdict waived --by owner`) and resume, or drops the key for the usual revert. Selftest:
+test_perf_probe.test_owner_held_no_gain_waits_with_the_change_kept.

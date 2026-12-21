@@ -4675,6 +4675,7 @@ tasks:
   precheck: false
   deps:
   - NP.1
+  probe_no_gain: owner  # F368, OWNER 2026-12-21: never rejected automatically; the numbers go to the owner
   ab:
     env:
       COMPRESSOR_FUSED: 'off'

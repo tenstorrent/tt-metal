@@ -440,6 +440,11 @@ Order the queue by expected value (owner, 2026-12-04: "put more promising stuff 
 with the largest expected saving a chunk on the owner's cases runs first; re-sort whenever a report adds items. The
 ladder and the pages come after the last pick that could change them.
 
+A pick the owner wants to judge is never rejected automatically (owner, 2026-12-21, DeepSeek-V4.1 KC.1: "if this
+is a win bring the numbers to me, DO NOT REJECT AUTOMATICALLY"): set `probe_no_gain: owner` on the task (F368: a no_gain
+probe then waits for a person with the change kept), do not decide its A/B yourself, and bring the owner the probe and the
+A/B table whatever their size.
+
 A finished pick that is a clear win is ACCEPTED, whatever its size (owner, 2026-12-07, binding; replaces the 2026-12-04
 ~1 ms / ~0.5 ms lines: "IF IT IS A CLEAR WIN, IT SHOULD BE ACCEPTED"; DeepSeek-V4.1 WR.1 was wrongly rejected for a steady win in
 all 6 cells, p~0.005, that removed 15-37 ms of runqueue wait by construction). Never reject a measured win, or a change

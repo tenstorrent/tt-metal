@@ -205,3 +205,19 @@ def test_a_no_gain_probe_ends_an_ab_mode_none_perf_task_before_its_gate(mk, sand
     assert o.led.status("P.1") == "REJECTED" and o.led.status("X.3") == "PASS"
     assert (sandbox.repo / "src/impl.txt").read_text() == "hifi4\n" and not (sandbox.repo / "src/new_path.py").exists()
     assert any("NO GAIN AT PROBE" in x for x in mk.lines)
+
+
+def test_owner_held_no_gain_waits_with_the_change_kept(mk, sandbox):
+    """F368 (owner 2026-12-21, DeepSeek-V4.1 KC.1): `probe_no_gain: owner` holds a no_gain probe for the owner: no
+    revert, no REJECTED, no A/B, no gate; the task waits with the numbers and the change stays in the tree."""
+    o = mk(
+        [pick(paths=["src", "tests"], probe_no_gain="owner"), after()],
+        change(NO_GAIN, **{PROBE_TEST: "def test_probe():\n    pass\n"}),
+    )
+    assert o.run() == HUMAN, mk.lines
+    assert mk.calls == []  # no A/B, no gate run of P.1
+    st = o.led.state()["P.1"]
+    assert st["status"] != "REJECTED" and "held for the owner" in st["waiting"], st
+    assert (sandbox.repo / "src/impl.txt").read_text() != "hifi4\n"  # the change is kept
+    assert o.led.status("X.3") != "PASS"  # nothing after it runs
+    assert not any("NO GAIN AT PROBE" in x for x in mk.lines)

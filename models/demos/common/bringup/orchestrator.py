@@ -1809,6 +1809,18 @@ class Orchestrator:
         model's knowledge files (BREADCRUMBS, known issues: what the agent learned). REJECTED (done: dependents run);
         an overseer may still rerun it (`rerun --from <task>`)."""
         tid, repo = task["id"], self.spec.repo
+        if task.get("probe_no_gain") == "owner":
+            # F368 (owner 2026-12-21, DeepSeek-V4.1 KC.1: "if this is a win bring the numbers to me, DO NOT REJECT
+            # AUTOMATICALLY"): the owner judges the probe; nothing is reverted or rejected, the task waits with the numbers
+            text = " ".join(str(rec.get("evidence") or "").split())
+            record = rel(self.spec, probe.path(self.led, tid))
+            why = (
+                f"probe verdict no_gain, held for the owner (probe_no_gain: owner; nothing reverted): {text}. Record "
+                f"{record}. Go on: `core.probe write --task {tid} --verdict waived --by owner --why ...` then resume; "
+                f"drop it: remove probe_no_gain and resume (the usual revert, REJECTED)"
+            )
+            self.led.update(tid, probe={"verdict": "no_gain", "record": record, "attempt": rec.get("attempt")})
+            return self._human(task, why)
         res = self.led.results_dir.resolve()
         evidence_files = set(self.common_paths()) | set(rec.get("tests") or [])
         changed = sorted(set(changed) | set(self.changed_under(task)))
