@@ -110,7 +110,7 @@ def timed(device, fn):
 
 @pytest.mark.parametrize("device_params", [dict(l1_small_size=24576, trace_region_size=32 << 20)], indirect=True)
 def test_precision(device):
-    """Default interleaved schedule, same as Flash before tuning. Time neither uploads nor input preparation."""
+    """Cross weight precision and fidelity on both the original and a fixed candidate schedule."""
     for layer in (0, 2):
         x, a, merged, b, native = fixture(layer)
 
@@ -122,47 +122,63 @@ def test_precision(device):
         # The chain instead measures compounding from both matmuls and the intermediate BF16 rounding.
         ref_a = (x.bfloat16().float() @ a).transpose(1, 2).reshape_as(merged)
         ref_b = merged.bfloat16().float() @ b
-        control = {}
-        for tag, dtype in (("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b)):
-            wa, wb = upload(a, dtype), upload(b, dtype)
-            for fidelity in ("HiFi4", "HiFi3", "HiFi2"):
-                compute = ttnn.types.BlackholeComputeKernelConfig(
-                    math_fidelity=getattr(ttnn.MathFidelity, fidelity),
-                    math_approx_mode=False,
-                    fp32_dest_acc_en=True,
-                    packer_l1_acc=False,
+        for schedule in ("default", "multicast"):
+            measure(device, layer, schedule, upload, xa, xb, a, b, ref_a, ref_b, native)
+
+
+def measure(device, layer, schedule, upload, xa, xb, a, b, ref_a, ref_b, native):
+    # The multicast candidate is fixed across dtypes and fidelities, from the 160-row BF16 sweep.
+    cfg_a = cfg_b = None
+    if schedule == "multicast":
+        common = dict(compute_with_storage_grid_size=(11, 10), out_subblock_h=1, fuse_batch=False)
+        cfg_a = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+            **common, in0_block_w=16, out_subblock_w=4, per_core_M=1, per_core_N=4, transpose_mcast=False
+        )
+        cfg_b = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+            **common, in0_block_w=4, out_subblock_w=2, per_core_M=5, per_core_N=2, mcast_in0=True
+        )
+    control = {}
+    for tag, dtype in (("bf16", ttnn.bfloat16), ("bfp8", ttnn.bfloat8_b)):
+        wa, wb = upload(a, dtype), upload(b, dtype)
+        for fidelity in ("HiFi4", "HiFi3", "HiFi2"):
+            compute = ttnn.types.BlackholeComputeKernelConfig(
+                math_fidelity=getattr(ttnn.MathFidelity, fidelity),
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=False,
+            )
+
+            def project_a():
+                y = ttnn.matmul(xa, wa, program_config=cfg_a, compute_kernel_config=compute)
+                return ttnn.reshape(ttnn.transpose(y, 1, 2), (1, 1, ROWS, 8192))
+
+            def project_b(t=xb):
+                return ttnn.matmul(t, wb, program_config=cfg_b, compute_kernel_config=compute)
+
+            for part, run, ref in (
+                ("A_merge", project_a, ref_a),
+                ("B", project_b, ref_b),
+                ("chain", lambda: project_b(project_a()), native),
+            ):
+                result, us = timed(device, run)
+                baseline = control.setdefault(part, result)
+                score = metrics(result, ref)
+                record = dict(
+                    layer=layer,
+                    schedule=schedule,
+                    weights=tag,
+                    fidelity=fidelity,
+                    part=part,
+                    ref=score,
+                    control=metrics(result, baseline),
+                    samples_us=us,
+                    median_us=statistics.median(us),
                 )
-
-                def project_a():
-                    y = ttnn.matmul(xa, wa, compute_kernel_config=compute)
-                    return ttnn.reshape(ttnn.transpose(y, 1, 2), (1, 1, ROWS, 8192))
-
-                def project_b(t=xb):
-                    return ttnn.matmul(t, wb, compute_kernel_config=compute)
-
-                for part, run, ref in (
-                    ("A_merge", project_a, ref_a),
-                    ("B", project_b, ref_b),
-                    ("chain", lambda: project_b(project_a()), native),
-                ):
-                    result, us = timed(device, run)
-                    baseline = control.setdefault(part, result)
-                    score = metrics(result, ref)
-                    record = dict(
-                        layer=layer,
-                        weights=tag,
-                        fidelity=fidelity,
-                        part=part,
-                        ref=score,
-                        control=metrics(result, baseline),
-                        samples_us=us,
-                        median_us=statistics.median(us),
-                    )
-                    if part == "chain":
-                        record["native_pass"] = passes(score)
-                        if tag == "bf16" and fidelity == "HiFi4":
-                            assert passes(score)
-                    print("PRECISION", json.dumps(record, allow_nan=False), flush=True)
+                if part == "chain":
+                    record["native_pass"] = passes(score)
+                    if tag == "bf16" and fidelity == "HiFi4":
+                        assert passes(score)
+                print("PRECISION", json.dumps(record, allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":
