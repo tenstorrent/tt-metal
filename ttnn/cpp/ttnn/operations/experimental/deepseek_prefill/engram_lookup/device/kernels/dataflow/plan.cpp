@@ -76,8 +76,8 @@ void kernel_main() {
     noc_async_read_barrier();
     auto* prefix = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(base);
     auto* comp = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(comp_l1);
-    const uint32_t end = prefix[3];
-    if (end && end <= Q) {
+    const uint32_t end = local_valid_tokens(prefix[3]);
+    if (end) {
         for (uint32_t i = 0; i < 3; ++i) {
             comp[i] = prefix[i];
         }

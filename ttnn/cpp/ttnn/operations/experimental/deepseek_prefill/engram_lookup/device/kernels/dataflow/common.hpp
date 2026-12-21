@@ -19,3 +19,6 @@ static_assert(6 * REQUEST_BYTES <= PLAN_OFFSET);
 inline void wait_min(uint32_t addr, uint32_t value) {
     noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(addr), value);
 }
+
+// A malformed valid-count must never make the packer consume an unfilled plan.
+inline uint32_t local_valid_tokens(uint32_t count) { return count <= TOKEN_COUNT ? count : 0; }

@@ -35,7 +35,7 @@ void kernel_main() {
     const uint32_t rows = ((get_write_ptr(1) + 63) & ~63u) + LANE * stride;  // 32 staged rows
     noc_async_read(context.get_noc_addr(0), rows, 64);
     noc_async_read_barrier();
-    const uint32_t valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows)[3];
+    const uint32_t valid = local_valid_tokens(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rows)[3]);
     const uint32_t tiles = rows + 32 * STAGE_BYTES;  // 8 tiles
     const uint32_t ptrs = tiles + 8 * 1088;          // the unit's 32 pointers
     const uint32_t go = get_semaphore(go_sem + LANE);
