@@ -2080,6 +2080,10 @@ void noc_async_atomic_barrier(uint8_t noc_idx = noc_index) {
  * core.
  *
  * Return value: None
+ *
+ * | Argument | Description                          | Type     | Valid Range        | Required |
+ * |----------|--------------------------------------|----------|--------------------|----------|
+ * | noc_idx  | Which NOC to query on                | uint8_t  | 0 to NUM_NOCS - 1 | False    |
  */
 FORCE_INLINE
 void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
