@@ -34,6 +34,7 @@ Data Movement APIs
   noc_async_write_pcie
 
   noc_inline_dw_write
+  noc_inline_mcast_dw_write
   noc_inline_dw_write_set_state
   noc_inline_dw_write_with_state
 
