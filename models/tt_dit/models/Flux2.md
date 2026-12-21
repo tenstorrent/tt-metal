@@ -77,8 +77,10 @@ depend on it, so they are captured again on the next traced call.
 ## Trace region
 
 The device's `trace_region_size` must hold all traces at once: for Klein's default resolutions, four
-denoising traces and the VAE traces. They take 42.2 MB on a BH QuietBox 2 and fit in 31 MB on a T3K.
-The Klein tests reserve 50 MB (`line_params_flux2_klein`), which is enough on a BH Galaxy.
+denoising traces and the VAE traces. They take 104.7 MB on a BH QuietBox 2 and 44.2 MB on a T3K.
+Most of it is the decoder's: it runs every conv in fixed slices, so its traces grow with the image
+size, about 51 MB for one 2048² decode on a BH QuietBox 2. The Klein tests reserve 110 MB
+(`line_params_flux2_klein`); on a BH Galaxy 50 MB is enough.
 
 ## Tests
 
