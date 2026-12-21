@@ -25,6 +25,7 @@
 #include "impl/profiler/profiler_state_manager.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/llrt/hal.hpp"
+#include "tt_metal/llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include "tt_metal/common/tt_backend_api_types.hpp"
 #include <tt-logger/tt-logger.hpp>
@@ -226,6 +227,27 @@ void default_quasar_noc_att_from_path(llrt::RunTimeOptions& rtoptions) {
         rtoptions.get_simulator_name());
 }
 
+// A listed emulator model whose soc descriptor declares the full DRAM tile backs all of it, so an ATT run of
+// quasar_aether_2x3 (64 MiB DRAM window) moves to quasar_aether_2x3_uncapped, whose DRAM window covers the tile.
+void switch_quasar_noc_att_for_full_dram(const Cluster& cluster, llrt::RunTimeOptions& rtoptions) {
+    const std::set<ChipId> chips = cluster.all_chip_ids();
+    if (rtoptions.get_noc_att_map() != "quasar_aether_2x3" || chips.empty() ||
+        quasar_emu::find_model(rtoptions.get_simulator_name()) == nullptr) {
+        return;
+    }
+    const uint64_t declared_dram_size = cluster.get_soc_desc(*chips.begin()).dram_bank_size;
+    if (!quasar_emu::backs_declared_dram(declared_dram_size)) {
+        return;
+    }
+    rtoptions.set_noc_att_map("quasar_aether_2x3_uncapped");
+    log_info(
+        tt::LogMetal,
+        "Quasar emulator model '{}' backs its full {} MiB DRAM tile: TT_METAL_NOC_ATT map quasar_aether_2x3 switched "
+        "to quasar_aether_2x3_uncapped",
+        rtoptions.get_simulator_name(),
+        declared_dram_size >> 20);
+}
+
 }  // namespace
 
 void MetalEnvImpl::initialize_base_objects() {
@@ -249,6 +271,9 @@ void MetalEnvImpl::initialize_base_objects() {
     }
 
     cluster_ = std::make_unique<Cluster>(*this->rtoptions_);
+    if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_simulator_enabled()) {
+        switch_quasar_noc_att_for_full_dram(*cluster_, *this->rtoptions_);
+    }
     this->verify_fw_capabilities();
 
     if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_fast_dispatch()) {
