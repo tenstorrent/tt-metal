@@ -902,6 +902,7 @@ def test_build_rollout_sampler_passes_the_rollout_seed(monkeypatch):
 
     monkeypatch.setattr(ttt_presets, "stop_and_pad", lambda model_source: ((0,), 0))
     monkeypatch.setattr(ttt_rollout_sampler, "TTTRolloutSampler", lambda **kwargs: kwargs)
+    multi_turn, tools = MultiTurnConfig(max_turns=2), [lambda expression: expression]
     kwargs = build_rollout_sampler(
         "ttt",
         model_source="Qwen/Qwen3-1.7B",
@@ -910,8 +911,10 @@ def test_build_rollout_sampler_passes_the_rollout_seed(monkeypatch):
         max_completion_length=8,
         temperature=1.0,
         completions_per_prompt=1,
+        multi_turn=multi_turn,
+        tools=tools,
     )
-    assert kwargs["seed"] == 3
+    assert (kwargs["seed"], kwargs["multi_turn"], kwargs["tools"]) == (3, multi_turn, tools)
 
 
 def test_get_grpo_config_rejects_null_multi_turn(expect_error):
