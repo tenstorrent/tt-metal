@@ -143,6 +143,17 @@ enum class DstTileShape : std::uint8_t
     Tile32x32 = 6
 };
 
+/**
+ * @brief Tag of an SFPU kernel that lays Dest out in 32x32 tiles, whatever tile shape the last math init recorded.
+ *
+ * A kernel written for 32x32 tiles only takes it as its last parameter. Where the caller names no tile shape, the SFPU
+ * params functions then size the Dest indices of the call, and walk its faces, as DstTileShape::Tile32x32 instead of
+ * DstTileShape::Recorded.
+ */
+struct Tile32x32Only
+{
+};
+
 // Tile-shape index (log2 Dest rows per tile) recorded by the last math init (_set_tile_shape_idx_gpr_) and read by the
 // per-tile Dest addressing (_set_dst_write_addr_by_rows_, get_dest_max_tiles, _llk_math_matmul_block_, and the SFPU ops
 // through DstTileShape::Recorded). Starts at the 32x32 stride, so Dest is laid out in 32x32 slots until an init records
@@ -220,9 +231,7 @@ constexpr std::uint32_t get_dest_max_tiles()
 template <ckernel::DstSync SYNC_MODE, bool EN_32BIT_DEST>
 inline std::uint32_t get_dest_max_tiles()
 {
-    constexpr std::uint32_t DEST_REGISTER_SIZE = get_dest_max_tiles<SYNC_MODE, EN_32BIT_DEST, DstTileShape::Tile32x32>()
-                                                 << get_dest_tile_size_log2(DstTileShape::Tile32x32);
-    return DEST_REGISTER_SIZE >> dest_tile_shape_idx;
+    return get_dest_max_tiles<SYNC_MODE, EN_32BIT_DEST, DstTileShape::Recorded>();
 }
 
 /**

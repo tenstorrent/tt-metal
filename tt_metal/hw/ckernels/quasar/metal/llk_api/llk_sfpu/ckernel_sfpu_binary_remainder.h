@@ -146,14 +146,11 @@ sfpi_inline sfpi::vInt compute_unsigned_remainder_int32(const sfpi::vInt& a_sign
 }
 
 // Remainder = a - floor(a / b) * b
-sfpi_inline void calculate_remainder_int32_body(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
-    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
-
+// The operands are Dest offsets in sfpi::dst_reg units; the caller forms them once per call.
+sfpi_inline void calculate_remainder_int32_body(const uint in0_offset, const uint in1_offset, const uint out_offset) {
     // Read inputs
-    sfpi::vInt a_signed = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    sfpi::vInt b_signed = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+    sfpi::vInt a_signed = sfpi::dst_reg[in0_offset];
+    sfpi::vInt b_signed = sfpi::dst_reg[in1_offset];
 
     // Compute unsigned remainder
     sfpi::vInt r = compute_unsigned_remainder_int32(a_signed, b_signed);
@@ -165,7 +162,7 @@ sfpi_inline void calculate_remainder_int32_body(
     v_if(r != 0 && sign < 0) { r += b_signed; }
     v_endif
 
-    sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
+    sfpi::dst_reg[out_offset] = r;
 }
 
 // Unsigned (uint32) remainder. compute_unsigned_remainder_int32() is exact only when both
@@ -178,14 +175,11 @@ sfpi_inline void calculate_remainder_int32_body(
 // (x >=u b) ? x - b : x. The SFPU integer compare only tests sign(x - b), which equals the true
 // unsigned x >=u b except when b >= 2^31 and x < 2^31; a second predicate corrects those lanes
 // (there x < b, so the remainder is x).
-sfpi_inline void calculate_remainder_uint32_body(
-    const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
-    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
-    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
-
+// The operands are Dest offsets in sfpi::dst_reg units; the caller forms them once per call.
+sfpi_inline void calculate_remainder_uint32_body(const uint in0_offset, const uint in1_offset, const uint out_offset) {
     // Load raw 32-bit patterns (interpreted as unsigned)
-    sfpi::vInt a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    sfpi::vInt b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+    sfpi::vInt a = sfpi::dst_reg[in0_offset];
+    sfpi::vInt b = sfpi::dst_reg[in1_offset];
 
     // Call the helper unconditionally (nesting it inside predication crashes the SFPI rvtt_live
     // pass). t = (uint32)a >> 1 is always < 2^31, so the helper sees valid [0, 2^31) operands; rt
@@ -194,7 +188,7 @@ sfpi_inline void calculate_remainder_uint32_body(
     sfpi::vInt rt = compute_unsigned_remainder_int32<false /* numerator_can_be_int_min */>(t, b);
 
     // Reload a from DEST instead of keeping it live across the helper
-    a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+    a = sfpi::dst_reg[in0_offset];
 
     // b < 2^31 uses x = 2*rt + (a & 1); b >= 2^31 keeps x = a
     v_if(b >= 0) { a = rt + rt + (a & 1); }
@@ -209,7 +203,7 @@ sfpi_inline void calculate_remainder_uint32_body(
     v_if(b < 0 && a >= 0) { r = a; }
     v_endif
 
-    sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
+    sfpi::dst_reg[out_offset] = r;
 }
 
 template <bool is_fp32_dest_acc_en>
@@ -264,9 +258,14 @@ sfpi_inline sfpi::vFloat _sfpu_binary_remainder_(sfpi::vFloat in0, sfpi::vFloat 
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_remainder_int32(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
+    const uint in0_offset = dst_index_in0 * dst_tile_size_sfpi;
+    const uint in1_offset = dst_index_in1 * dst_tile_size_sfpi;
+    const uint out_offset = dst_index_out * dst_tile_size_sfpi;
 #pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_remainder_int32_body(dst_index_in0, dst_index_in1, dst_index_out);
+        calculate_remainder_int32_body(in0_offset, in1_offset, out_offset);
         sfpi::dst_reg++;
     }
 }
@@ -276,9 +275,14 @@ sfpi_inline void calculate_remainder_int32(
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 sfpi_inline void calculate_remainder_uint32(
     const uint dst_index_in0, const uint dst_index_in1, const uint dst_index_out) {
+    // Dest tile stride in sfpi::dst_reg units, at the tile shape the last math init recorded
+    const uint dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows();
+    const uint in0_offset = dst_index_in0 * dst_tile_size_sfpi;
+    const uint in1_offset = dst_index_in1 * dst_tile_size_sfpi;
+    const uint out_offset = dst_index_out * dst_tile_size_sfpi;
 #pragma GCC unroll 2
     for (int d = 0; d < ITERATIONS; d++) {
-        calculate_remainder_uint32_body(dst_index_in0, dst_index_in1, dst_index_out);
+        calculate_remainder_uint32_body(in0_offset, in1_offset, out_offset);
         sfpi::dst_reg++;
     }
 }

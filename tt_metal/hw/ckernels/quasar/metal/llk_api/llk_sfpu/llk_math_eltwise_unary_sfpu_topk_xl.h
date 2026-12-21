@@ -41,13 +41,14 @@ inline constexpr bool topk_xl_dest_is_32bit = DST_ACCUM_MODE;
 
 // Every phase runs once on the whole sequence, so it opens the SFPU at dst_index and calls the phase directly: through
 // _llk_math_eltwise_unary_sfpu_params_ it would be called from each face mode's site, which keeps it out of line.
+// The sequence is laid out in 32x32 tiles, so dst_index names a 32x32 slot whatever stride the last math init recorded.
 template <typename Phase>
 inline __attribute__((always_inline)) void topk_xl_run(
     const std::uint32_t dst_index, const Phase& phase, const VectorMode vector_mode = VectorMode::None) {
     static_assert(
         topk_xl_dest_is_32bit<Phase>, "topk_xl: the fused [bf16 | u16] words and INT32 moves need 32-bit Dest");
     LLK_ASSERT(vector_mode == VectorMode::None, "topk_xl: every phase runs once on the whole sequence");
-    _llk_math_eltwise_sfpu_start_(dst_index);
+    _llk_math_eltwise_sfpu_start_<trisc::DstTileShape::Tile32x32>(dst_index);
     phase();
     _llk_math_eltwise_sfpu_done_();
 }

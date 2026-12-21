@@ -13,7 +13,8 @@
 // Quasar keeps the same macro surface as BH/WH.
 //
 // The forms that name no tile shape use DstTileShape::Recorded: a Dest index is sized by the stride the last math init
-// recorded, so it names the tile that copy_tile or an FPU op put there, and RC covers that tile's faces.
+// recorded, so it names the tile that copy_tile or an FPU op put there, and RC covers that tile's faces. A kernel
+// written for 32x32 tiles only takes trisc::Tile32x32Only and keeps the 32x32 size, or its caller names that shape.
 
 namespace ckernel {
 
@@ -51,6 +52,11 @@ inline __attribute__((always_inline)) void _sfpu_check_(std::uint32_t dst_index,
     (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM>(DST_IDX, VECTOR_MODE),                     \
      _llk_math_eltwise_unary_sfpu_params_(::ckernel::sfpu::FN, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
 
+// Non-templated functor in `ckernel::sfpu` on a Dest tile shape named at compile time.
+#define SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(DST_SYNC, DST_ACCUM, TILE_SHAPE, FN, DST_IDX, VECTOR_MODE, ...) \
+    (::ckernel::_sfpu_check_<DST_SYNC, DST_ACCUM, TILE_SHAPE>(DST_IDX, VECTOR_MODE),                               \
+     _llk_math_eltwise_unary_sfpu_params_<TILE_SHAPE>(::ckernel::sfpu::FN, DST_IDX, VECTOR_MODE, ##__VA_ARGS__))
+
 // Init macros take OP first, then the optional init callback and template args.
 
 // Init with an optional non-templated init function.
@@ -87,12 +93,14 @@ inline __attribute__((always_inline)) void _sfpu_unary_on_pack_thread_() {
 #undef SFPU_UNARY_CALL
 #undef SFPU_UNARY_CALL_TINY_TILE
 #undef SFPU_UNARY_CALL_NO_TEMPLATE_ARGS
+#undef SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE
 #undef SFPU_UNARY_INIT
 #undef SFPU_UNARY_INIT_FN
 #undef SFPU_UNARY_INIT_FN_ARGS
 #define SFPU_UNARY_CALL(...) ::ckernel::_sfpu_unary_on_pack_thread_()
 #define SFPU_UNARY_CALL_TINY_TILE(...) ::ckernel::_sfpu_unary_on_pack_thread_()
 #define SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(...) ::ckernel::_sfpu_unary_on_pack_thread_()
+#define SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(...) ::ckernel::_sfpu_unary_on_pack_thread_()
 #define SFPU_UNARY_INIT(...) ::ckernel::_sfpu_unary_on_pack_thread_()
 #define SFPU_UNARY_INIT_FN(...) ::ckernel::_sfpu_unary_on_pack_thread_()
 #define SFPU_UNARY_INIT_FN_ARGS(...) ::ckernel::_sfpu_unary_on_pack_thread_()

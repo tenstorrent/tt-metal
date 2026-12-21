@@ -46,8 +46,13 @@ inline void llk_math_ema_sfpu_tile(const std::uint32_t input_dst_index) {
     LLK_ASSERT(
         input_dst_index + sfpu::EMA_OUTPUT_TILE_DELTA < max_dest_tiles,
         "ema_tile: output tile (input_dst_index + 1) must fit in Dest");
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_ema, input_dst_index, VectorMode::RC_custom);
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
+        calculate_ema,
+        input_dst_index,
+        VectorMode::RC_custom);
 }
 
 }  // namespace ckernel

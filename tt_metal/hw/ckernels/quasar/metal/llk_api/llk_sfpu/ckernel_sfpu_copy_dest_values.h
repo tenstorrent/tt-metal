@@ -86,7 +86,7 @@ inline void copy_dest_value(
     [[maybe_unused]] const std::uint32_t dst_index_unused) {
     // sfpi dst_reg indexes in SFP_ROWS (2) units, so the tile stride is dest-rows / 2
     // (32 for Tile32x32; same as BH/WH 64/SFP_DESTREG_STRIDE).
-    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows<TILE_SHAPE>();
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] =

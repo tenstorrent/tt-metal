@@ -68,20 +68,91 @@ inline void _llk_math_eltwise_sfpu_init_()
 }
 
 /**
+ * @brief Tile shape that sizes the Dest indices and the faces of one SFPU kernel call.
+ *
+ * A kernel that takes @ref ckernel::trisc::Tile32x32Only after KernelArgs is written for 32x32 tiles only, so
+ * DstTileShape::Recorded becomes DstTileShape::Tile32x32 for it. Any other kernel, and a shape the caller names, keep
+ * TILE_SHAPE.
+ *
+ * @tparam TILE_SHAPE: Destination tile shape the caller asked for
+ * @tparam Callable: Type of the SFPU kernel
+ * @tparam KernelArgs: Types of the arguments the kernel is called with, without the tag
+ */
+template <ckernel::trisc::DstTileShape TILE_SHAPE, typename Callable, typename... KernelArgs>
+inline constexpr ckernel::trisc::DstTileShape sfpu_kernel_dst_tile_shape =
+    (TILE_SHAPE == ckernel::trisc::DstTileShape::Recorded && std::is_invocable_v<Callable, KernelArgs..., ckernel::trisc::Tile32x32Only>)
+        ? ckernel::trisc::DstTileShape::Tile32x32
+        : TILE_SHAPE;
+
+/**
+ * @brief Call an SFPU kernel, passing @ref ckernel::trisc::Tile32x32Only to a kernel that takes it.
+ *
+ * @tparam Callable: Type of the SFPU kernel
+ * @tparam Args: Argument types forwarded to the kernel
+ * @param sfpu_func: SFPU kernel to call
+ * @param args: Arguments forwarded to sfpu_func
+ */
+template <typename Callable, typename... Args>
+inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_call_kernel_(Callable&& sfpu_func, Args&&... args)
+{
+    if constexpr (std::is_invocable_v<Callable, Args..., ckernel::trisc::Tile32x32Only>)
+    {
+        sfpu_func(args..., ckernel::trisc::Tile32x32Only {});
+    }
+    else
+    {
+        sfpu_func(args...);
+    }
+}
+
+/// Faces a row or a column vector occupies in a 32x32 tile: one row or one column of its 2x2 faces.
+constexpr std::uint32_t SFPU_VECTOR_FACES = 2;
+
+/**
+ * @brief The faces a face-walking vector mode (RC, R or C) covers in one Dest tile slot.
+ *
+ * A walk runs at least one face. On a slot shorter than one face, where faces is 0, it therefore covers the tile and
+ * the rows that follow it, up to the end of the face.
+ */
+struct SfpuFaceWalk
+{
+    std::uint32_t faces; ///< Faces the kernel runs on; 0 is walked as 1
+    bool select_faces;   ///< R or C on a four-face slot: the walk covers two of the four faces, not the whole slot
+    bool skip_odd_faces; ///< C on a four-face slot: step over the odd face that follows each face walked
+};
+
+/**
+ * @brief Work out the faces a face-walking vector mode covers in one Dest tile slot.
+ *
+ * RC covers every face of the slot. R and C select faces in a four-face slot only (R: faces 0 and 1, C: faces 0 and 2).
+ * A smaller slot holds its faces back to back and its stride does not say which of them a row or column vector
+ * occupies, so it is walked whole.
+ *
+ * @tparam TILE_SHAPE: Destination tile shape that sizes the slot; DstTileShape::Recorded reads the stride the last math
+ *         init recorded.
+ * @param vector_mode: Faces to cover, values = <RC/R/C>
+ * @return The face count and the face selection of the walk.
+ */
+template <ckernel::trisc::DstTileShape TILE_SHAPE>
+inline __attribute__((always_inline)) SfpuFaceWalk _llk_math_eltwise_sfpu_face_walk_(const VectorMode vector_mode)
+{
+    const std::uint32_t slot_faces = _sfpu_dst_tile_faces_<TILE_SHAPE>();
+    const bool select_faces        = vector_mode != VectorMode::RC && slot_faces == NUM_FACES;
+    return {select_faces ? SFPU_VECTOR_FACES : slot_faces, select_faces, select_faces && vector_mode == VectorMode::C};
+}
+
+/**
  * @brief Apply an SFPU op across the dest faces selected by the vector mode.
  *
  * Invokes sfpu_func once per active face and advances the dest face address, walking only the
- * faces the mode covers: RC = every face of the tile's Dest slot, R = faces 0/1 (row vector), C = faces 0/2 (column
- * vector), None = a single call on the current face.
- *
- * R and C select faces in a four-face slot only. A smaller slot holds its faces back to back and its stride does not
- * say which of them a row or column vector occupies, so it is walked whole.
+ * faces the mode covers, see @ref _llk_math_eltwise_sfpu_face_walk_: RC = every face of the tile's Dest slot,
+ * R = faces 0/1 (row vector), C = faces 0/2 (column vector). Any other mode is a single call on the current face.
  *
  * @tparam TILE_SHAPE: Destination tile shape that sizes the slot; DstTileShape::Recorded reads the stride the last math
  *         init recorded.
  * @tparam Callable: Type of the per-face SFPU functor
  * @tparam Args: Argument types forwarded to the functor
- * @param sfpu_func: SFPU op to run on each selected face
+ * @param sfpu_func: SFPU op to run on each selected face, called through @ref _llk_math_eltwise_sfpu_call_kernel_
  * @param vector_mode: Faces to cover, values = <RC/R/C/None>
  * @param args: Arguments forwarded to sfpu_func
  * @todo Revisit vector mode handling — tracked in tt-metal issue #36281.
@@ -91,21 +162,19 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
 {
     if (vector_mode == VectorMode::RC || vector_mode == VectorMode::R || vector_mode == VectorMode::C)
     {
-        const std::uint32_t slot_faces    = _sfpu_dst_tile_faces_<TILE_SHAPE>();
-        const bool select_faces           = vector_mode != VectorMode::RC && slot_faces == NUM_FACES;
-        const bool skip_odd_faces         = select_faces && vector_mode == VectorMode::C;
-        const std::uint32_t faces_to_walk = select_faces ? 2 : slot_faces;
+        const SfpuFaceWalk walk = _llk_math_eltwise_sfpu_face_walk_<TILE_SHAPE>(vector_mode);
+        std::uint32_t face      = 0;
 #pragma GCC unroll 0
-        for (std::uint32_t face = 0; face < faces_to_walk; face++)
+        do
         {
-            sfpu_func(args...);
+            _llk_math_eltwise_sfpu_call_kernel_(sfpu_func, args...);
             _llk_math_eltwise_sfpu_inc_dst_face_addr_();
-            if (skip_odd_faces)
+            if (walk.skip_odd_faces)
             {
                 _llk_math_eltwise_sfpu_inc_dst_face_addr_();
             }
-        }
-        if (select_faces && vector_mode == VectorMode::R)
+        } while (++face < walk.faces);
+        if (walk.select_faces && vector_mode == VectorMode::R)
         {
             // Skip Face2 + Face3
             _llk_math_eltwise_sfpu_inc_dst_face_addr_();
@@ -114,7 +183,7 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_apply_vector_m
     }
     else
     {
-        std::forward<Callable>(sfpu_func)(std::forward<Args>(args)...);
+        _llk_math_eltwise_sfpu_call_kernel_(std::forward<Callable>(sfpu_func), std::forward<Args>(args)...);
     }
 }
 
@@ -155,20 +224,18 @@ inline __attribute__((always_inline)) void _llk_math_eltwise_sfpu_replay_faces_(
     };
     if (vector_mode == VectorMode::RC || vector_mode == VectorMode::R || vector_mode == VectorMode::C)
     {
-        const std::uint32_t slot_faces    = _sfpu_dst_tile_faces_<TILE_SHAPE>();
-        const bool select_faces           = vector_mode != VectorMode::RC && slot_faces == NUM_FACES;
-        const bool skip_odd_faces         = select_faces && vector_mode == VectorMode::C;
-        const std::uint32_t faces_to_walk = select_faces ? 2 : slot_faces;
+        const SfpuFaceWalk walk = _llk_math_eltwise_sfpu_face_walk_<TILE_SHAPE>(vector_mode);
+        std::uint32_t face      = 0;
 #pragma GCC unroll 0
-        for (std::uint32_t face = 0; face < faces_to_walk; face++)
+        do
         {
             replay_face();
-            if (skip_odd_faces)
+            if (walk.skip_odd_faces)
             {
                 _llk_math_eltwise_sfpu_inc_dst_face_addr_();
                 _llk_math_eltwise_sfpu_inc_dst_face_addr_();
             }
-        }
+        } while (++face < walk.faces);
     }
     else
     {

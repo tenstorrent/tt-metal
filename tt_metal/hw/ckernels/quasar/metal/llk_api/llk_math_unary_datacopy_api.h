@@ -73,7 +73,8 @@ inline void llk_math_eltwise_unary_datacopy_init_route(const std::uint32_t opera
 /**
  * @brief Initialize eltwise unary datacopy operations
  *
- * For an unpack-to-dest operand: unpacker writes DEST directly, math has no MOP and math init is skipped
+ * For an unpack-to-dest operand: unpacker writes DEST directly, so math has no MOP. Its init only records the Dest
+ * tile stride of the operand, which the SFPU ops that follow read: do not skip it.
  * For broadcast path: math broadcasts rows in place (MOVD2B / MOVB2D) with mov-ops ALU format state.
  *
  * @tparam type sets which src register to copy from, values = <A2D, B2D>

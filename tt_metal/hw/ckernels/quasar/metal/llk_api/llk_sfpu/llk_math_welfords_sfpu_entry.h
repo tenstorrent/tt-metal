@@ -45,9 +45,10 @@ inline void llk_math_welfords_sfpu_calculate_welfords_tile_(
     const std::uint32_t input_dst_idx,
     const std::uint32_t start_idx,
     const std::array<std::uint32_t, reciprocal_size>& reciprocal_lut) {
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         calculate_welfords,
         (false /*PARTIAL_TILE*/, reciprocal_size),
         input_dst_idx,
@@ -65,9 +66,10 @@ inline void llk_math_welfords_sfpu_calculate_welfords_partial_tile_(
     const std::uint32_t start_row,
     const std::uint32_t num_rows,
     const std::array<std::uint32_t, reciprocal_size>& reciprocal_lut) {
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         calculate_welfords,
         (true /*PARTIAL_TILE*/, reciprocal_size),
         input_dst_idx,
@@ -81,9 +83,10 @@ inline void llk_math_welfords_sfpu_calculate_welfords_partial_tile_(
 /** @brief Save the running mean to this tile and M2 to the next; the group_id overload uses that group slot. */
 inline void llk_math_welfords_sfpu_store_mean_m2_to_dst(const std::uint32_t mean_dst_idx) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         welfords_store_mean_m2_to_dst,
         (false /*GROUPED*/),
         mean_dst_idx,
@@ -94,9 +97,10 @@ inline void llk_math_welfords_sfpu_store_mean_m2_to_dst(const std::uint32_t mean
 inline void llk_math_welfords_sfpu_store_mean_m2_to_dst(
     const std::uint32_t mean_dst_idx, const std::uint32_t group_id) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         welfords_store_mean_m2_to_dst,
         (true /*GROUPED*/),
         mean_dst_idx,
@@ -107,9 +111,10 @@ inline void llk_math_welfords_sfpu_store_mean_m2_to_dst(
 /** @brief Restore the state saved by @ref llk_math_welfords_sfpu_store_mean_m2_to_dst. */
 inline void llk_math_welfords_sfpu_load_mean_m2_from_dst(const std::uint32_t mean_dst_idx) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         welfords_load_mean_m2_from_dst,
         (false /*GROUPED*/),
         mean_dst_idx,
@@ -120,9 +125,10 @@ inline void llk_math_welfords_sfpu_load_mean_m2_from_dst(const std::uint32_t mea
 inline void llk_math_welfords_sfpu_load_mean_m2_from_dst(
     const std::uint32_t mean_dst_idx, const std::uint32_t group_id) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         welfords_load_mean_m2_from_dst,
         (true /*GROUPED*/),
         mean_dst_idx,
@@ -137,9 +143,10 @@ inline void llk_math_welfords_sfpu_store_mean_var_to_dst_row(
     const std::uint32_t scale_idx,
     const std::array<std::uint32_t, reciprocal_size>& reciprocal_lut) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         welfords_store_mean_var_to_dst,
         (sfpu::WelfordsOutputLayout::Row, false /*GROUPED*/, reciprocal_size),
         mean_dst_idx,
@@ -156,9 +163,10 @@ inline void llk_math_welfords_sfpu_store_mean_var_to_dst_raw(
     const std::uint32_t scale_idx,
     const std::array<std::uint32_t, reciprocal_size>& reciprocal_lut) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         welfords_store_mean_var_to_dst,
         (sfpu::WelfordsOutputLayout::Face, false /*GROUPED*/, reciprocal_size),
         mean_dst_idx,
@@ -175,9 +183,10 @@ inline void llk_math_welfords_sfpu_store_mean_var_to_dst_raw(
     const std::uint32_t scale_idx,
     const std::array<std::uint32_t, reciprocal_size>& reciprocal_lut) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         welfords_store_mean_var_to_dst,
         (sfpu::WelfordsOutputLayout::Face, true /*GROUPED*/, reciprocal_size),
         mean_dst_idx,
@@ -211,9 +220,10 @@ inline void llk_math_two_pass_sfpu_clear_stats() { sfpu::_two_pass_clear_stats_(
 template <bool dual_m2>
 inline void llk_math_two_pass_sfpu_update_rows(
     const std::uint32_t input_dst_idx, const std::uint32_t start_row, const std::uint32_t num_rows) {
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_update_rows_,
         (dual_m2),
         input_dst_idx,
@@ -235,9 +245,10 @@ inline void llk_math_two_pass_sfpu_update_rows(
 template <bool accumulate_m2, bool initialize_anchor, bool dual_accumulator>
 inline void llk_math_two_pass_sfpu_update_shifted_rows(
     const std::uint32_t input_dst_idx, const std::uint32_t start_row, const std::uint32_t num_rows) {
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_update_shifted_rows_,
         (accumulate_m2, initialize_anchor, dual_accumulator),
         input_dst_idx,
@@ -285,9 +296,10 @@ inline void llk_math_two_pass_sfpu_finish_mean_offset(const std::uint32_t recipr
  */
 inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(
     const std::uint32_t input_dst_idx, const std::uint32_t num_rows) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_accumulate_anchored_m2_tile_,
         input_dst_idx,
         VectorMode::RC_custom,
@@ -305,9 +317,10 @@ inline void llk_math_two_pass_sfpu_accumulate_anchored_m2_tile(
  */
 inline void llk_math_two_pass_sfpu_fold_accumulator_block(
     const std::uint32_t scratch_dst_idx, const bool first, const bool last) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_fold_accumulator_block_,
         scratch_dst_idx,
         VectorMode::RC_custom,
@@ -325,9 +338,10 @@ inline void llk_math_two_pass_sfpu_fold_accumulator_block(
  */
 template <bool dual_m2>
 inline void llk_math_two_pass_sfpu_store_compact_state(const std::uint32_t state_dst_idx) {
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_store_mean_m2_to_dst_,
         (dual_m2, true /*compact*/),
         state_dst_idx,
@@ -343,8 +357,13 @@ inline void llk_math_two_pass_sfpu_store_compact_state(const std::uint32_t state
  *       @ref llk_math_two_pass_sfpu_finish_mean_offset.
  */
 inline void llk_math_two_pass_sfpu_load_compact_state(const std::uint32_t state_dst_idx) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, _two_pass_load_compact_state_, state_dst_idx, VectorMode::RC_custom);
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
+        _two_pass_load_compact_state_,
+        state_dst_idx,
+        VectorMode::RC_custom);
 }
 
 /**
@@ -356,8 +375,14 @@ inline void llk_math_two_pass_sfpu_load_compact_state(const std::uint32_t state_
 template <bool dual_m2>
 inline void llk_math_two_pass_sfpu_store_mean_m2_to_dst(const std::uint32_t mean_dst_idx) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, _two_pass_store_mean_m2_to_dst_, (dual_m2), mean_dst_idx, VectorMode::RC_custom);
+    SFPU_UNARY_CALL_TINY_TILE(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
+        _two_pass_store_mean_m2_to_dst_,
+        (dual_m2),
+        mean_dst_idx,
+        VectorMode::RC_custom);
 }
 
 /**
@@ -371,9 +396,10 @@ template <bool dual_m2>
 inline void llk_math_two_pass_sfpu_store_split_mean_var_to_dst_row(
     const std::uint32_t mean_dst_idx, const std::uint32_t reciprocal_bits) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_store_split_mean_var_to_dst_row_,
         (dual_m2),
         mean_dst_idx,
@@ -387,8 +413,13 @@ inline void llk_math_two_pass_sfpu_store_split_mean_var_to_dst_row(
  * @param anchor_dst_idx: Destination tile for the anchor.
  */
 inline void llk_math_two_pass_sfpu_store_anchor_to_dst(const std::uint32_t anchor_dst_idx) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, _two_pass_store_anchor_to_dst_, anchor_dst_idx, VectorMode::RC_custom);
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
+        _two_pass_store_anchor_to_dst_,
+        anchor_dst_idx,
+        VectorMode::RC_custom);
 }
 
 /**
@@ -397,8 +428,13 @@ inline void llk_math_two_pass_sfpu_store_anchor_to_dst(const std::uint32_t ancho
  * @param anchor_dst_idx: Source tile containing the anchor.
  */
 inline void llk_math_two_pass_sfpu_load_anchor_from_dst(const std::uint32_t anchor_dst_idx) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, _two_pass_load_anchor_from_dst_, anchor_dst_idx, VectorMode::RC_custom);
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
+        _two_pass_load_anchor_from_dst_,
+        anchor_dst_idx,
+        VectorMode::RC_custom);
 }
 
 /**
@@ -407,8 +443,13 @@ inline void llk_math_two_pass_sfpu_load_anchor_from_dst(const std::uint32_t anch
  * @param mean_dst_idx: Mean-state tile whose raw offset 4 receives the anchor.
  */
 inline void llk_math_two_pass_sfpu_store_anchor_to_state_dst(const std::uint32_t mean_dst_idx) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, _two_pass_store_anchor_to_state_dst_, mean_dst_idx, VectorMode::RC_custom);
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
+        _two_pass_store_anchor_to_state_dst_,
+        mean_dst_idx,
+        VectorMode::RC_custom);
 }
 
 /**
@@ -417,8 +458,13 @@ inline void llk_math_two_pass_sfpu_store_anchor_to_state_dst(const std::uint32_t
  * @param mean_dst_idx: Mean-state tile whose raw offset 4 contains the anchor.
  */
 inline void llk_math_two_pass_sfpu_load_anchor_from_state_dst(const std::uint32_t mean_dst_idx) {
-    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(
-        DST_SYNC_MODE, DST_ACCUM_MODE, _two_pass_load_anchor_from_state_dst_, mean_dst_idx, VectorMode::RC_custom);
+    SFPU_UNARY_CALL_NO_TEMPLATE_ARGS_TINY_TILE(
+        DST_SYNC_MODE,
+        DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
+        _two_pass_load_anchor_from_state_dst_,
+        mean_dst_idx,
+        VectorMode::RC_custom);
 }
 
 /**
@@ -438,9 +484,10 @@ template <bool dual_m2>
 inline void llk_math_two_pass_sfpu_combine_block_to_dst(
     const std::uint32_t mean_dst_idx, const std::uint32_t total_reciprocal_bits, const std::uint32_t block_n_bits) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_combine_block_to_dst_,
         (dual_m2),
         mean_dst_idx,
@@ -461,9 +508,10 @@ template <bool dual_m2, bool store_mean = true>
 inline void llk_math_two_pass_sfpu_store_mean_var_to_dst_row(
     const std::uint32_t mean_dst_idx, const std::uint32_t reciprocal_bits) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_store_mean_var_to_dst_row_,
         (dual_m2, store_mean),
         mean_dst_idx,
@@ -483,9 +531,10 @@ template <bool dual_m2>
 inline void llk_math_two_pass_sfpu_store_mean_var_to_dst_raw(
     const std::uint32_t mean_dst_idx, const std::uint32_t group_id, const std::uint32_t reciprocal_bits) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_store_mean_var_to_dst_raw_group_,
         (dual_m2),
         mean_dst_idx,
@@ -509,9 +558,10 @@ template <bool dual_m2, bool average_variance = true>
 inline void llk_math_two_pass_sfpu_store_combined_mean_var_to_dst_raw(
     const std::uint32_t mean_dst_idx, const std::uint32_t group_id, const std::uint32_t reciprocal_bits) {
     welfords_detail::check_consecutive_dst<welfords_detail::COMBINED_STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_store_combined_mean_var_to_dst_raw_group_,
         (dual_m2, average_variance),
         mean_dst_idx,
@@ -532,9 +582,10 @@ template <bool dual_accumulator>
 inline void llk_math_two_pass_sfpu_switch_group(
     const std::uint32_t mean_dst_idx, const std::uint32_t save_group_id, const std::uint32_t restore_group_id) {
     welfords_detail::check_consecutive_dst<welfords_detail::STATS_TILES>(mean_dst_idx);
-    SFPU_UNARY_CALL(
+    SFPU_UNARY_CALL_TINY_TILE(
         DST_SYNC_MODE,
         DST_ACCUM_MODE,
+        trisc::DstTileShape::Tile32x32,
         _two_pass_switch_group_,
         (dual_accumulator),
         mean_dst_idx,

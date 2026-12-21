@@ -47,7 +47,7 @@ inline void calculate_sfpu_binary_two_row(
     static_assert(
         use_two_row_binary<BINOP, false /*bf16_rounding*/, ITERATIONS>,
         "two rows per iteration: ADD/SUB/MUL over an even row count");
-    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows<TILE_SHAPE>();
     const std::uint32_t off_in0 = dst_index_in0 * dst_tile_size_sfpi;
     const std::uint32_t off_in1 = dst_index_in1 * dst_tile_size_sfpi;
     const std::uint32_t off_out = dst_index_out * dst_tile_size_sfpi;
@@ -134,7 +134,7 @@ inline void calculate_sfpu_binary(
         calculate_sfpu_binary_two_row<BINOP, ITERATIONS, TILE_SHAPE>(dst_index_in0, dst_index_in1, dst_index_out);
         return;
     }
-    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows<TILE_SHAPE>();
     constexpr bool round_div_to_bf16 = BINOP == BinaryOp::DIV && !is_fp32_dest_acc_en;
     [[maybe_unused]] constexpr float nan = std::numeric_limits<float>::quiet_NaN();
     [[maybe_unused]] constexpr std::int32_t kInfBits = 0x7F800000;
@@ -260,7 +260,7 @@ inline void calculate_binary_comp_fp32(
         OP == SfpuType::eq || OP == SfpuType::ne || OP == SfpuType::lt || OP == SfpuType::gt || OP == SfpuType::le ||
             OP == SfpuType::ge,
         "calculate_binary_comp_fp32 supports eq, ne, lt, gt, le and ge");
-    const std::uint32_t dst_tile_size_sfpi = 1U << (trisc::get_dest_tile_size_log2(TILE_SHAPE) - 1);
+    const std::uint32_t dst_tile_size_sfpi = trisc::get_dest_tile_size_sfp_rows<TILE_SHAPE>();
     // gt/ge are lt/le with the operands swapped.
     constexpr bool swap_operands = OP == SfpuType::gt || OP == SfpuType::ge;
     const std::uint32_t idx_a = (swap_operands ? dst_index_in1 : dst_index_in0) * dst_tile_size_sfpi;

@@ -520,7 +520,8 @@ inline void calculate_bitonic_topk_phases_steps(
     const int i_end_phase,
     const int i_start_phase,
     const int i_end_step,
-    const int i_start_step) {
+    const int i_start_step,
+    trisc::Tile32x32Only = {}) {
     static_assert(!STABLE_SORT, "Stable TopK is not supported by the Quasar bitonic TopK path");
     static_assert(!FUSED, "Fused-key TopK is not supported by the Quasar bitonic TopK path");
     static_assert(!RANK_STAMPED, "Rank-stamped stable TopK is not ported to the Quasar bitonic TopK path");
@@ -649,7 +650,7 @@ template <
     bool RANK_STAMPED = false,
     TopkTieOrder TIE_ORDER = TopkTieOrder::Unset,
     std::uint32_t TAG_BITS = 16>
-inline void calculate_bitonic_topk_merge(const int m_iter, const int k) {
+inline void calculate_bitonic_topk_merge(const int m_iter, const int k, trisc::Tile32x32Only = {}) {
     static_assert(!STABLE_SORT, "Stable TopK is not supported by the Quasar bitonic TopK path");
     static_assert(!FUSED, "Fused-key TopK is not supported by the Quasar bitonic TopK path");
     static_assert(!RANK_STAMPED, "Rank-stamped stable TopK is not ported to the Quasar bitonic TopK path");
@@ -722,7 +723,12 @@ template <
     bool RANK_STAMPED = false,
     TopkTieOrder TIE_ORDER = TopkTieOrder::Unset>
 inline void calculate_bitonic_topk_rebuild(
-    const bool initial_sort_dir, const int m_iter, const int k, const int logk, const int skip_second) {
+    const bool initial_sort_dir,
+    const int m_iter,
+    const int k,
+    const int logk,
+    const int skip_second,
+    trisc::Tile32x32Only = {}) {
     static_assert(!STABLE_SORT, "Stable TopK is not supported by the Quasar bitonic TopK path");
     static_assert(!FUSED, "Fused-key TopK is not supported by the Quasar bitonic TopK path");
     static_assert(!RANK_STAMPED, "Rank-stamped stable TopK is not ported to the Quasar bitonic TopK path");

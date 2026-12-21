@@ -31,7 +31,8 @@ namespace ckernel {
  * when using 16 bit formats. This gets reduced to 2 tiles from each operand for 32 bit formats.
  *
  * NOTE: On Quasar a DST index is sized by the tile shape of the last copy or FPU op init, the same as in copy_tile
- * and pack_tile, so idst0, idst1 and odst name the tiles those calls placed, and RC covers the faces of that tile.
+ * and pack_tile, so idst0, idst1 and odst name the tiles those calls placed. See copy_init for the rule, which every
+ * SFPU op follows, and for the faces each vector mode covers on a tile smaller than 32x32.
  *
  * Return value: None
  *

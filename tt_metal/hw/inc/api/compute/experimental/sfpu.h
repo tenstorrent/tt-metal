@@ -109,6 +109,11 @@ struct sfpu_dest_tiles<Dest<FIRST, MORE...>> {
             return sfpu_dest_layout_of<FIRST>();
         }
     }();
+    // DFBs are checked to hold 32x32 tiles, so their Dest stride is a compile-time constant. A layout alone names no
+    // tile shape and takes the stride the last math init recorded.
+    static constexpr trisc::DstTileShape tile_shape = std::is_same_v<decltype(FIRST), sfpi::DataLayout>
+                                                          ? trisc::DstTileShape::Recorded
+                                                          : trisc::DstTileShape::Tile32x32;
 };
 #endif
 
@@ -224,7 +229,7 @@ private:
     static constexpr sfpi::DataLayout layout = detail::sfpu_dest_tiles<DEST>::layout;
     static_assert(sfpu::op_takes_layout<OP, layout>, "this op does not take tiles of this format");
     static constexpr int inputs = sfpu::math_arity<sfpu::math_for_t<OP, layout>>;
-    using Op = sfpu::dest_op_t<OP, layout>;
+    using Op = sfpu::dest_op_t<OP, layout, SFPU_ITERATIONS, detail::sfpu_dest_tiles<DEST>::tile_shape>;
 #endif
 };
 

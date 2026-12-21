@@ -162,7 +162,7 @@ inline void cumsum_init() {
  *       replays.
  */
 template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = 8 /*unused*/>
-inline void calculate_cumsum(const bool first) {
+inline void calculate_cumsum(const bool first, trisc::Tile32x32Only = {}) {
     if (first) {
         // Zero the whole carry bank, not just its last register: SFPTRANSP swizzles lanes across the
         // entire bank, so a non-zero register anywhere in it would surface in the carry's lanes.

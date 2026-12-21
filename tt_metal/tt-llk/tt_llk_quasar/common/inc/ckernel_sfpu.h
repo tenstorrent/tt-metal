@@ -44,10 +44,14 @@ inline void _sfpu_configure_addrmod_()
 }
 
 /**
- * @brief Number of 16-row faces in one Dest tile slot: 4 for a 32x32 tile, 2 for 16x32 or 32x16, 1 for a 16-row slot.
+ * @brief Number of whole 16-row faces in one Dest tile slot: 4 for a 32x32 tile, 2 for 16x32 or 32x16, 1 for a 16-row
+ *        slot.
+ *
+ * It is 0 for a slot shorter than one face. Only a recorded stride gives such a slot: the 8-row slot of a one-face
+ * tile of 8 rows or fewer. The face walkers still run one face on it, see @ref SfpuFaceWalk.
  *
  * @tparam TILE_SHAPE: Destination tile shape; DstTileShape::Recorded reads the stride the last math init recorded.
- * @return Faces the SFPU walks to cover the slot.
+ * @return Whole faces in the slot.
  */
 template <trisc::DstTileShape TILE_SHAPE>
 constexpr std::uint32_t _sfpu_dst_tile_faces_()
@@ -64,7 +68,9 @@ constexpr std::uint32_t _sfpu_dst_tile_faces_()
 template <trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Recorded>
 inline void _llk_math_sfpu_start_(const std::uint32_t tile_index)
 {
-    LLK_ASSERT(_sfpu_dst_tile_faces_<TILE_SHAPE>() != 0, "the SFPU walks 16-row faces: a Dest tile slot shorter than one face is not supported");
+    LLK_ASSERT(
+        _sfpu_dst_tile_faces_<TILE_SHAPE>() != 0,
+        "the SFPU walks whole 16-row faces: on a Dest tile slot shorter than one face it also covers the rows after the tile");
     _set_dst_write_addr_<TILE_SHAPE>(tile_index);
     TTI_STALLWAIT(p_stall::STALL_SFPU, 0, 0, p_stall::MATH);
 }

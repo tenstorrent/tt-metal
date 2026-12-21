@@ -47,7 +47,8 @@ inline void _llk_math_eltwise_ternary_sfpu_init_()
  * A kernel that takes @c VectorMode for any other reason is treated as face-walking.
  *
  * @tparam TILE_SHAPE: Dest tile shape that sizes a tile. The default, DstTileShape::Recorded, is the stride the last math
- *         init recorded. The kernel must turn its indices into offsets with the same shape.
+ *         init recorded. The kernel must turn its indices into offsets with the same shape. A per-face kernel that
+ *         takes @ref ckernel::trisc::Tile32x32Only gets 32x32 tiles instead, see @ref sfpu_kernel_dst_tile_shape.
  * @tparam Callable: Callable type matching one of the two kernel contracts above.
  * @tparam Args: Any extra arguments forwarded verbatim to @p sfpu_func.
  *
@@ -78,7 +79,9 @@ inline void _llk_math_eltwise_ternary_sfpu_params_(
     }
     else
     {
-        _llk_math_eltwise_sfpu_apply_vector_mode_<TILE_SHAPE>(
+        constexpr ckernel::trisc::DstTileShape tile_shape =
+            sfpu_kernel_dst_tile_shape<TILE_SHAPE, Callable, std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, Args...>;
+        _llk_math_eltwise_sfpu_apply_vector_mode_<tile_shape>(
             std::forward<Callable>(sfpu_func), vector_mode, dst_index_in0, dst_index_in1, dst_index_in2, dst_index_out, std::forward<Args>(args)...);
     }
     _llk_math_eltwise_sfpu_done_();

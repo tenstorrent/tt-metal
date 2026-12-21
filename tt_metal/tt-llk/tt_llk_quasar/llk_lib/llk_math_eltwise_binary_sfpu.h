@@ -14,7 +14,8 @@
  * Sets the Dest section base to tile 0; the kernel turns the tile indices into offsets from it.
  *
  * @tparam TILE_SHAPE: Destination tile shape that sizes a tile. The default, DstTileShape::Recorded, is the stride the
- *         last math init recorded. The kernel must turn its indices into offsets with the same shape.
+ *         last math init recorded. The kernel must turn its indices into offsets with the same shape. A kernel that
+ *         takes @ref ckernel::trisc::Tile32x32Only gets 32x32 tiles instead, see @ref sfpu_kernel_dst_tile_shape.
  * @tparam Callable: Type of the per-face SFPU kernel
  * @tparam Args: Argument types forwarded to the kernel
  * @param sfpu_func: SFPU kernel, called once per selected face with the three tile indices
@@ -34,8 +35,9 @@ inline void _llk_math_eltwise_binary_sfpu_params_(
     VectorMode vector_mode = VectorMode::RC,
     Args&&... args)
 {
-    _llk_math_eltwise_sfpu_start_<TILE_SHAPE>(0);
-    _llk_math_eltwise_sfpu_apply_vector_mode_<TILE_SHAPE>(
+    constexpr ckernel::trisc::DstTileShape tile_shape = sfpu_kernel_dst_tile_shape<TILE_SHAPE, Callable, std::uint32_t, std::uint32_t, std::uint32_t, Args...>;
+    _llk_math_eltwise_sfpu_start_<tile_shape>(0);
+    _llk_math_eltwise_sfpu_apply_vector_mode_<tile_shape>(
         std::forward<Callable>(sfpu_func), vector_mode, dst_index_in0, dst_index_in1, dst_index_out, std::forward<Args>(args)...);
     _llk_math_eltwise_sfpu_done_();
 }
