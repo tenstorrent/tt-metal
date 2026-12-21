@@ -651,7 +651,8 @@ def _count_moe_picks(monkeypatch):
 
 
 def _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkeypatch):
-    """All active rows must match the same plan running every row block, even after a longer replay."""
+    """Check the MoE loop bound and the AttnRes width independently after a longer replay."""
+    assert model._compact_attn_res
     layout = stage_layout(mesh_device)
     sp = mesh_device.shape[layout.sp_axis]
     capacity = model.forward_chunks
@@ -666,14 +667,23 @@ def _assert_partial_moe_matches_full(model, caches, mesh_device, streams, monkey
         chunks = [PrefillChunk(0, 0, 705)]
         chunks.extend(PrefillChunk(i, 0, layout.chunk) for i in range(1, active))
         chunks += [PrefillChunk(0, 0, 0)] * (capacity - active)
-        # Both runs start at zero, resetting the slots' carries.
+        # All runs start at zero, resetting the slots' carries.
         small = _forward(model, caches, mesh_device, chunks, streams)
         with monkeypatch.context() as patch:
             patch.setattr(MoEBlock, "__call__", run_all_blocks)
             full = _forward(model, caches, mesh_device, chunks, streams)
+        with monkeypatch.context() as patch:
+            patch.setattr(model, "_compact_attn_res", False)
+            wide = _forward(model, caches, mesh_device, chunks, streams)
         for k, chunk in enumerate(chunks[:active]):
             a, b = (_chunk_rows(out, k, capacity, chunk, sp, layout.chunk) for out in (small, full))
             assert torch.isfinite(a).all() and torch.equal(a, b), f"{active} active chunks, chunk {k} vs full loop"
+            # AttnRes rounds differently across batch shapes, as in the one-chunk comparison above.
+            ref = _chunk_rows(wide, k, capacity, chunk, sp, layout.chunk)
+            assert torch.isfinite(ref).all()
+            pcc = _pcc(a, ref)
+            logger.info(f"[AttnRes] {active} active chunks, chunk {k} vs full width PCC {pcc:.8f}")
+            assert pcc >= PACKED_OUTPUT_PCC, f"{active} active chunks, chunk {k} vs full width PCC {pcc}"
 
 
 def _assert_moe_runs_in_one_call(model, mesh_device, forward_chunks):
@@ -1127,7 +1137,14 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             compiled[0] += mesh_device.num_program_cache_entries() - programs
             if traced and f == handoff_forward:
                 traced_handoff = _handoff_real_rows(mesh_device, out, chunks)
-            act = ttnn.clone(out)  # what the D2D socket delivers
+                # D2D transfers only the live prefix of each plane. Replace the
+                # rest with unrelated values to mimic an earlier, longer input.
+                rows = out.shape[2] // forward_chunks
+                prefix = ttnn.slice(out, [0, 0, 0, 0], [1, out.shape[1], rows, out.shape[3]])
+                act = ttnn.pad(prefix, [(0, 0), (0, 0), (0, out.shape[2] - rows), (0, 0)], 7.0)
+                ttnn.deallocate(prefix)
+            else:
+                act = ttnn.clone(out)
             if not traced:
                 ttnn.deallocate(out)
             programs = mesh_device.num_program_cache_entries()
