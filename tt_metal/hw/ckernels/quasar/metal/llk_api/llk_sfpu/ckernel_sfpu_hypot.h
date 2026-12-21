@@ -24,7 +24,8 @@ namespace ckernel::sfpu {
 // With m = max(|a|, |b|), n = min(|a|, |b|) and e = m's biased exponent, both are scaled by 2^(128 - e), a normal value
 // for every normal m, so m' is in [2, 4) and the scaling is exact (n' may flush to zero, but then n'^2 is below m'^2's
 // ulp). r = sqrt(m'^2 + n'^2) is in [2, 4 * sqrt(2)), and r / 2 times 2^(e - 127), again a normal value, scales it
-// back; past the top of the range that multiply saturates to inf.
+// back; past the top of the range that multiply saturates to inf. The SFPU loads a subnormal operand as zero, so a
+// subnormal n is dropped even when n'^2 would count, and a subnormal m gives 0.
 template <bool is_fp32_dest_acc_en>
 sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     // setsgn rather than abs, which keeps a -NaN's sign and would sort it below every magnitude.
@@ -54,8 +55,10 @@ sfpi_inline sfpi::vFloat _sfpu_hypot_(sfpi::vFloat a, sfpi::vFloat b) {
     if constexpr (is_fp32_dest_acc_en) {
         // The Newton step on the operands rather than on s, which has already rounded away the low bits of ns^2:
         // the residual ms^2 + ns^2 - sy^2 is (ms - sy) * (ms + sy) + ns^2, where ms - sy is exact (sy is within a
-        // factor of 2 of ms). r is then rounded once from a value good to about 2^-39, so only a hypot that close to a
-        // rounding midpoint can round the other way (hypot(FLT_MAX, 0x1p+116) is 1.3e-15 above the overflow one).
+        // factor of 2 of ms). When n << m, r is then rounded once from a value good to about 2^-39, so only a hypot that
+        // close to a rounding midpoint can round the other way (hypot(FLT_MAX, 0x1p+116) is 1.3e-15 above the overflow
+        // one). ns^2 and ms + sy are each rounded before the multiply-add, which for n near m leaves about 2^-25 relative
+        // in r: still faithfully rounded, with a band of about 1e-8 around the overflow threshold.
         r = (ms - sy) * (ms + sy) + ns2;
         r = r * sfpi::addexp(y, -1 /*delta*/) + sy;
     } else {
@@ -90,11 +93,16 @@ inline void calculate_sfpu_hypot(
     }
 }
 
-// The 23-bit sqrt's constants, as the Wormhole and Blackhole sqrt_init load them.
+// The 23-bit sqrt's seed and coefficients: sqrt_23_bit_seed, sqrt_23_bit_c1 and sqrt_23_bit_c2 in the Wormhole and
+// Blackhole ckernel_sfpu_sqrt.h. Quasar's sqrt uses another algorithm, so they are repeated here.
+constexpr std::uint32_t hypot_sqrt_seed = 0x5f1110a0;
+constexpr float hypot_sqrt_c1 = 2.2825186f;
+constexpr float hypot_sqrt_c2 = 2.2533049f;
+
 inline void calculate_sfpu_hypot_init() {
-    sfpi::vConstIntPrgm0 = 0x5f1110a0;
-    sfpi::vConstFloatPrgm1 = 2.2825186f;
-    sfpi::vConstFloatPrgm2 = 2.2533049f;
+    sfpi::vConstIntPrgm0 = hypot_sqrt_seed;
+    sfpi::vConstFloatPrgm1 = hypot_sqrt_c1;
+    sfpi::vConstFloatPrgm2 = hypot_sqrt_c2;
 }
 
 }  // namespace ckernel::sfpu

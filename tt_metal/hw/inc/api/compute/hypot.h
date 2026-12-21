@@ -17,8 +17,9 @@ namespace ckernel {
 /**
  * Performs an elementwise hypot on two inputs: y = sqrt(x0**2 + x1**2), with both operands first scaled by a power of
  * two so that the larger operand's square neither underflows nor overflows (the smaller one's may flush to zero when
- * it is below the larger one's ulp). A result within rounding of the overflow threshold may come out inf where the
- * exact one rounds to the largest finite value, or the other way round. Output overwrites odst in DST.
+ * it is below the larger one's ulp). Subnormal operands are treated as zero. A result within rounding of the overflow
+ * threshold may come out inf where the exact one rounds to the largest finite value, or the other way round. Output
+ * overwrites odst in DST.
  *
  * The DST register buffer must be in acquired state via *acquire_dst* call. This call is blocking and is only available
  * on the compute engine.

@@ -466,6 +466,19 @@ def test_hypot(device):
     assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
 
 
+def test_hypot_bfloat16_to_float32(device):
+    """bfloat16 operands with a float32 output run the fp32 Dest path, whose final Newton step works on the scaled
+    operands: the full grid is within 1 float32 ULP of torch.hypot."""
+    input_a, input_b = pairwise_from_values(binary_grid_values())
+    result = ttnn.to_torch(
+        ttnn.hypot(to_tt_tensor(input_a, device), to_tt_tensor(input_b, device), dtype=ttnn.float32)
+    )
+    assert result.dtype == torch.float32
+    golden = torch.hypot(input_a.double(), input_b.double()).float()
+    _assert_nonfinite_match(golden, result, "hypot to float32")
+    assert_with_ulp(expected_result=golden, actual_result=result, ulp_threshold=1, allow_nonfinite=True)
+
+
 def test_hypot_nonfinite(device):
     """hypot(±inf, x) is +inf for any x, and hypot(0, 0) is 0."""
     inf = float("inf")
@@ -487,26 +500,28 @@ def test_hypot_negative_nan(device):
     assert not torch.isfinite(result[has_nan]).any(), "hypot with a -NaN operand"
 
 
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bfloat8_b", "bfloat4_b"])
 @pytest.mark.parametrize(
-    "dtype, rtol", [(ttnn.bfloat8_b, 2.0**-5), (ttnn.bfloat4_b, 2.0**-1)], ids=["bfloat8_b", "bfloat4_b"]
+    "output_dtype, rtol", [(ttnn.bfloat16, 2.0**-7), (ttnn.float32, 2.0**-22)], ids=["to_bfloat16", "to_float32"]
 )
-def test_hypot_block_float(device, dtype, rtol):
-    """Block-float operands take the same kernel through a bfloat16 unpack. Each row shares one scale, from 2^-120 to
-    2^120, so squares alone would flush or overflow; the result is within one block-float mantissa step of the
-    exact hypot of the values the operands hold."""
+def test_hypot_block_float(device, dtype, output_dtype, rtol):
+    """Block-float operands take the same kernel through an unpack to Dest. Each row shares one scale, from 2^-120 to
+    2^120, so squares alone would flush or overflow. The result is within one output ULP of the exact hypot of the
+    values the operands hold. With b / a in [0.5, 2], hypot is at least 10% above max(|a|, |b|), so the bound tells
+    the two apart."""
     generator = torch.Generator().manual_seed(0)
     scale = torch.exp2(torch.randint(-120, 120, (64, 1), generator=generator).double())
     input_a = ((torch.rand((64, 64), generator=generator).double() * 0.5 + 0.5) * scale).to(torch.bfloat16)
     input_b = ((torch.rand((64, 64), generator=generator).double() * 0.5 + 0.5) * scale).to(torch.bfloat16)
     tt_a = ttnn.from_torch(input_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     tt_b = ttnn.from_torch(input_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
-    result = ttnn.to_torch(ttnn.hypot(tt_a, tt_b)).double()
+    result = ttnn.to_torch(ttnn.hypot(tt_a, tt_b, dtype=output_dtype)).double()
     golden = torch.hypot(ttnn.to_torch(tt_a).double(), ttnn.to_torch(tt_b).double())
     assert (
         (golden < 2.0**-63) | (golden >= 2.0**63)
     ).any(), "expected operands whose squares alone flush or overflow"
     assert torch.isfinite(result).all(), "hypot block float: non-finite result"
-    assert ((result - golden).abs() <= rtol * golden).all(), "hypot block float: beyond one mantissa step"
+    assert ((result - golden).abs() <= rtol * golden).all(), "hypot block float: beyond one output ULP"
 
 
 def test_hypot_mixed_dtype_rejected(device):
