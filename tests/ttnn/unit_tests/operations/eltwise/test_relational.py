@@ -402,7 +402,7 @@ def test_binary_relational_bf16_nan_with_dtype(device, ttnn_function, out_dtype,
 
 @pytest.mark.parametrize("ttnn_function", [ttnn.eq, ttnn.ne, ttnn.lt, ttnn.le, ttnn.gt, ttnn.ge])
 @pytest.mark.parametrize("out_dtype", [ttnn.float32, ttnn.int32, ttnn.uint32])
-@pytest.mark.parametrize("scalar", [0.0, 2.0, float("inf"), float("-inf")])
+@pytest.mark.parametrize("scalar", [0.0, 2.0, float("inf"), float("-inf"), float("nan")])
 def test_binary_relational_bf16_nan_scalar_with_dtype(device, ttnn_function, out_dtype, scalar):
     vals = torch.tensor(BF16_NAN_COMPARE_BITS, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
     torch_a = vals[torch.arange(1024) % len(vals)].reshape(32, 32)
@@ -436,3 +436,26 @@ def test_binary_relational_bf16_nan_preallocated_output(device, ttnn_function, o
     expected = golden_function(torch_a.float(), torch_b if scalar_rhs else torch_b.float())
     wrong = (output.double() != expected.double()).sum().item()
     assert wrong == 0, f"{wrong} of 1024 wrong"
+
+# The compare-then-cast path also runs for sharded outputs and explicit sub_core_grids.
+@pytest.mark.parametrize("ttnn_function", [ttnn.eq, ttnn.ne, ttnn.lt, ttnn.le, ttnn.gt, ttnn.ge])
+@pytest.mark.parametrize("out_dtype", [ttnn.float32, ttnn.int32])
+@pytest.mark.parametrize("route", ["height_sharded", "sub_core_grids"])
+def test_binary_relational_bf16_nan_with_dtype_routes(device, ttnn_function, out_dtype, route):
+    vals = torch.tensor(BF16_NAN_COMPARE_BITS, dtype=torch.int32).to(torch.int16).view(torch.bfloat16)
+    torch_a = vals[torch.arange(256 * 32) % len(vals)].reshape(1, 1, 256, 32)
+    torch_b = vals[(torch.arange(256 * 32) // 7) % len(vals)].reshape(1, 1, 256, 32)
+
+    a = ttnn.from_torch(torch_a, layout=ttnn.TILE_LAYOUT, device=device)
+    b = ttnn.from_torch(torch_b, layout=ttnn.TILE_LAYOUT, device=device)
+    if route == "height_sharded":
+        output = ttnn_function(a, b, dtype=out_dtype, memory_config=ttnn.L1_HEIGHT_SHARDED_MEMORY_CONFIG)
+    else:
+        grids = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 1))})
+        output = ttnn_function(a, b, dtype=out_dtype, sub_core_grids=grids)
+
+    golden_function = ttnn.get_golden_function(ttnn_function)
+    expected = golden_function(torch_a.float(), torch_b.float())
+    wrong = (ttnn.to_torch(output).double() != expected.double()).sum().item()
+    assert wrong == 0, f"{wrong} of {expected.numel()} wrong"
+
