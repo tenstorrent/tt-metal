@@ -8,10 +8,8 @@
 import argparse
 import json
 import logging
-import math
 import os
 
-import ttnn
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root, set_seed
 from ttml.trainers import GRPOTrainer, TrainerCallback, get_grpo_config
@@ -47,32 +45,6 @@ class CompletionsWriter(TrainerCallback):
                     json.dumps({"step": step, "index": i, "reward": reward, "prompt": prompt, "completion": completion})
                     + "\n"
                 )
-
-
-def _to_host(param):
-    return ttnn.to_torch(ttnn.get_device_tensors(param.get_value())[0])
-
-
-class WeightChange(TrainerCallback):
-    """Adds the change of the trainer weights w against the weights w0 at the start of training to the step metrics:
-    weight_rel_change = ||w - w0|| / ||w0||, and weight_frac_changed = the fraction of the weights with w != w0.
-
-    Keeps a host copy of w0 and reads all weights back from the device after each step.
-    """
-
-    def on_train_begin(self, trainer):
-        self.initial = {name: _to_host(p) for name, p in trainer.model.parameters().items()}
-        self.initial_sq = sum(w.float().square().sum().item() for w in self.initial.values())
-        self.count = sum(w.numel() for w in self.initial.values())
-
-    def on_step_end(self, trainer, step, *args, **kwargs):
-        changed, diff_sq = 0, 0.0
-        for name, p in trainer.model.parameters().items():
-            w, w0 = _to_host(p), self.initial[name]
-            changed += (w != w0).sum().item()
-            diff_sq += (w.float() - w0.float()).square().sum().item()
-        trainer.metrics["weight_rel_change"] = math.sqrt(diff_sq / self.initial_sq)
-        trainer.metrics["weight_frac_changed"] = changed / self.count
 
 
 def parse_args():
@@ -112,7 +84,7 @@ if __name__ == "__main__":
         reward_funcs=[correctness_reward, tool_use_reward, no_answer_penalty, repeated_call_penalty],
         optimizer_dict=raw["training_config"]["optimizer"],
         tools=[calculator],
-        callbacks=[CompletionsWriter(grpo_config.output_dir), WeightChange()],
+        callbacks=[CompletionsWriter(grpo_config.output_dir)],
     )
     grpo_trainer.train()
     logging.info("CALC-GSM8K GRPO TRAINING COMPLETE")
