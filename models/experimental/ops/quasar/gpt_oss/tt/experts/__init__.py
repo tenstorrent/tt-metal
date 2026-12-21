@@ -113,7 +113,10 @@ class Experts:
             return False
         if self.mesh_config.get_config(Mode.DECODE).ep != 1:
             return False
-        if self.config.num_experts_per_tok > prefetch._MAX_TILE_INDEX_LIST:
+        if (
+            self.config.num_experts_per_tok > prefetch._MAX_TILE_INDEX_LIST
+            or self.config.num_experts_per_tok >= self.config.num_experts
+        ):
             return False
         if not all(
             prefetch.weight_fits_sparse_prefetch(w)
@@ -208,6 +211,7 @@ class Experts:
         """
         # Determine mode based on sequence length
         if is_decode:
+            use_indexed = self.supports_indexed_decode(hidden_states)
             return decode_forward(
                 hidden_states=hidden_states,
                 routing_weights=topk_expert_weights,
@@ -217,10 +221,10 @@ class Experts:
                 mesh_device=self.mesh_device,
                 ccl_manager=self.ccl_manager,
                 program_config=self.program_config,
-                topk_expert_indices=topk_expert_indices,
-                dummy_sparsity=self._indexed_dummy_sparsity,
-                id_lut_rm=self._indexed_id_lut_rm,
-                bias_rm=self._indexed_bias_rm,
+                topk_expert_indices=topk_expert_indices if use_indexed else None,
+                dummy_sparsity=self._indexed_dummy_sparsity if use_indexed else None,
+                id_lut_rm=self._indexed_id_lut_rm if use_indexed else None,
+                bias_rm=self._indexed_bias_rm if use_indexed else None,
             )
         else:
             return prefill_forward(
