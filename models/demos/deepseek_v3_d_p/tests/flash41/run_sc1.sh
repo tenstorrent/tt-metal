@@ -4,8 +4,12 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run one SC1 item from the root of the integration checkout. Never reuse results.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^(regression|timing|probes|workload)$ || ! $2 =~ ^(eager|trace)$ ]]; then
-    echo "Usage: $0 regression|timing|probes|workload eager|trace NEW_RESULT_DIR" >&2
+if [[ $# != 3 || ! $1 =~ ^(regression|timing|probes|workload|packed)$ || ! $2 =~ ^(eager|trace)$ ]]; then
+    echo "Usage: $0 regression|timing|probes|workload|packed eager|trace NEW_RESULT_DIR" >&2
+    exit 2
+fi
+if [[ $1 == packed && $2 != trace ]]; then
+    echo "The packed trace job runs its own eager comparison" >&2
     exit 2
 fi
 : "${DSV41_HF:?set Flash checkpoint}" "${SC1_CACHE:?set prepared cache}" "${DSV41_GOLDEN_CHUNK:?set reference chunk_10}"

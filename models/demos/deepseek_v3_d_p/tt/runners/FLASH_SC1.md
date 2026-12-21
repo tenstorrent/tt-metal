@@ -1,7 +1,7 @@
 # DeepSeek V4.1 Flash on a single Galaxy
 
 Use `manifests/flash41_sc1.json` with the shared prefill runner. The socket
-receives eight groups of 640 token IDs replicated across four columns. Flash
+receives eight groups of 640 token IDs per chunk replicated across four columns. Flash
 redistributes those IDs into 160 rows on each of 32 chips. The manifest
 selects two slots, a 61,440-token window and traced execution. Environment
 settings override manifest defaults.
@@ -25,7 +25,7 @@ pointing to a directory containing `metadata.json` with 56,320 token IDs.
 Run `python -m models.demos.common.prefill.runners.prefill_producer --manifest "$PREFILL_MANIFEST"`.
 The producer drains host acknowledgements. In traced mode the runner
 synchronizes the entire replay and commits the slot before emitting all 40
-host callbacks. In eager mode it acknowledges logical layers 0–19 as their
+host callbacks. In single-chunk eager mode it acknowledges layers 0–19 as their
 complete blocks publish and 20–39 after the terminal KV projection publishes.
 Decode replays the last incomplete 64-token block. A continuation can start
 at a retained 32-token boundary. Starting at zero replaces that slot’s prefix.
@@ -37,6 +37,21 @@ directly, so it does not exercise the separate producer connection or host
 acknowledgement router. Use the Flash regression job for golden comparisons. The
 generic MLA KV checker does not decode these five record sets.
 
-This manifest covers one text chunk per forward on one stage. Live KV
-migration, multi-stage pipelines, media and speculative decoding are outside
+## Two chunks per forward
+
+The manifest defaults to one 5,120-token text chunk. Set
+`PREFILL_FORWARD_TOKENS_BUDGET=10240` for both runner and producer to pack
+two chunks. They may continue distinct slots at different 32-token boundaries
+or consecutive chunks of the same slot. The last chunk of each slot may be
+partial. Host callbacks for packed forwards arrive after both chunks commit,
+one callback per real chunk on each logical layer.
+
+Each input group carries two 640-token segments. A single trace replay
+processes them in order on the same 160-row stage. A forward with an empty
+tail uses a separate trace containing only the first segment. Both captures
+consume trace memory. The runner logs their sizes per chip. The packed SC1
+test (Blaze selection `flash41_sc1_packed`) compares every forward against direct single-chunk calls, including
+reversed slots and an empty tail, with two 1,049,600-token slots allocated.
+
+Live KV migration, multi-stage pipelines, media and speculative decoding are outside
 this path. Keep migration and the generic MLA output checker disabled.

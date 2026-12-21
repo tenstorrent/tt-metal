@@ -52,6 +52,12 @@ pytestmark = [
 def _memory(mesh, phase):
     grid = mesh.compute_with_storage_grid_size()
     print(f"[SC1] worker_grid={grid.x}x{grid.y} workers_per_chip={grid.x*grid.y}", flush=True)
+    region = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+    print(
+        f"[SC1] {phase} trace_B_per_chip={region.total_bytes_allocated_per_bank * region.num_banks} "
+        f"trace_contiguous_B_per_chip={region.largest_contiguous_bytes_free_per_bank * region.num_banks}",
+        flush=True,
+    )
     view = ttnn.get_memory_view(mesh, ttnn.BufferType.DRAM)
     print(
         f"[SC1] {phase} allocated_B_per_chip={view.total_bytes_allocated_per_bank*view.num_banks} "
@@ -61,7 +67,7 @@ def _memory(mesh, phase):
     )
 
 
-def _prepare(mesh, trace, monkeypatch, capacity=61440, *, defer_capture=False):
+def _prepare(mesh, trace, monkeypatch, capacity=61440, *, defer_capture=False, forward_chunks=1):
     root = Path(os.environ["DSV41_HF"])
     check_flash_reference(root)
     monkeypatch.setenv("PREFILL_HF_MODEL", str(root))
@@ -80,6 +86,7 @@ def _prepare(mesh, trace, monkeypatch, capacity=61440, *, defer_capture=False):
         is_last_rank=True,
         max_seq_len=capacity,
         chunk_size=CHUNK,
+        forward_chunks=forward_chunks,
         num_users=2,
         capacity_factor=1,
         num_links=2,
@@ -405,17 +412,7 @@ def test_stage_probes(mesh_device, trace, monkeypatch, tmp_path):
         runtime.release_trace()
 
 
-def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error):
-    """Check both slots after each call, including decoder-owned pages on every chip."""
-    from dataclasses import replace
-
-    if not trace:
-        pytest.skip("This check runs both modes on one loaded stage, starting with trace")
-    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, defer_capture=True)
-    reader = RecordReader(cache, tmp_path)
-    sink = _Sink()
-    runtime.set_layer_completion_sink(sink)
-
+def _record_digests(reader):
     def decoder():
         # Unpublished decoder pages need not be initialized or agree across chips.
         # Compare each location to its own initial contents.
@@ -443,6 +440,21 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
                     h.update(page)
         return h.digest()
 
+    return decoder, published
+
+
+def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error):
+    """Check both slots after each call, including decoder-owned pages on every chip."""
+    from dataclasses import replace
+
+    if not trace:
+        pytest.skip("This check runs both modes on one loaded stage, starting with trace")
+    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, defer_capture=True)
+    reader = RecordReader(cache, tmp_path)
+    sink = _Sink()
+    runtime.set_layer_completion_sink(sink)
+
+    decoder, published = _record_digests(reader)
     calls = [
         (0, 0, 32),
         (1, 0, 5120),
@@ -460,7 +472,7 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
         # Swap slots for the runner pass so a skipped write in the direct
         # comparison cannot inherit the same bytes at the same positions.
         shared = [(1 - slot, start, end) for slot, start, end in calls[:3]]
-        assert run_shared(runtime, cache, sink, prompts[::-1], shared) == {1: 79, 0: 5120}
+        assert run_shared(runtime, cache, sink, prompts[::-1], [[call] for call in shared]) == {1: 79, 0: 5120}
         assert cache.state.ends == [5120, 64] and cache.state.retained == [5120, 64]
         assert decoder() == protected
         runner_records = {1 - slot: published(slot, end) for slot, end in enumerate(cache.state.ends)}
@@ -510,3 +522,63 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
                 runtime.config = replace(runtime.config, use_trace=False)
     finally:
         runtime.release_trace()
+
+
+def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
+    """One model replay per H2D forward, compared with independent single-chunk execution."""
+    from dataclasses import replace
+
+    if not trace:
+        pytest.skip("The traced test also runs the independent eager reference")
+    capacity = 1049600
+    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, capacity, defer_capture=True, forward_chunks=2)
+    decoder, published = _record_digests(RecordReader(cache, tmp_path))
+    protected = decoder()
+    sink = _Sink()
+    runtime.set_layer_completion_sink(sink)
+    prompts = [ids, ids.flip(0)]
+    # The full continuation starts on a 32-token boundary between 64-token
+    # blocks. Reverse the assignment, keeping each prompt in its own slot.
+    turns = [
+        [(1, 0, 544), (0, 0, 1280)],
+        [(1, 544, 5664), (0, 1280, 1801)],
+        [(0, 1792, 1905)],
+    ]
+    forwards = turns + [[(1 - slot, a, b) for slot, a, b in calls] for calls in turns]
+    forwards.append([(0, 0, 5120), (0, 5120, 5185)])
+    observed = []
+    ends = [0, 0]
+
+    def observe(index):
+        for slot, _, end in forwards[index]:
+            ends[slot] = end
+        assert cache.state.ends == [end // 64 * 64 for end in ends]
+        assert cache.state.retained == [end // 32 * 32 for end in ends]
+        assert decoder() == protected
+        records = [published(slot, end) for slot, end in enumerate(cache.state.ends)]
+        assert records[0] != records[1]
+        for slot in range(2):
+            if all(s != slot for s, _, _ in forwards[index]):
+                assert records[slot] == observed[-1][slot]
+        observed.append(records)
+        _memory(mesh_device, f"packed forward {index+1}")
+
+    try:
+        assert run_shared(runtime, cache, sink, prompts, forwards, observe=observe) == {0: 5664, 1: 5664}
+    finally:
+        runtime.release_trace()
+
+    # Reuse the loaded weights. Start each direct stream at zero in the
+    # opposite slot so omitted writes cannot inherit the expected prompt.
+    runtime.config = replace(runtime.config, use_trace=False, forward_chunks=1)
+    runtime.ids = ttnn.slice(runtime.ids, [0, 0, 0], [1, 1, CHUNK // 8])
+    for slot, prompt in enumerate(prompts):
+        other = 1 - slot
+        for index, calls in enumerate(forwards):
+            for s, start, end in calls:
+                if s == slot:
+                    payload = _payload(mesh_device, prompt, other, start, end, capacity)
+                    _send(runtime, cache, sink, index, payload)
+            assert observed[index][slot] == published(other, cache.state.ends[other]), (index, slot)
+            assert decoder() == protected
+        print(f"[SC1] packed slot {slot} matched independent eager records after all forwards", flush=True)

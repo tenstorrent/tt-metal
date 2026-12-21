@@ -884,7 +884,7 @@ def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor | No
     first rank at one chunk per forward gets the received metadata: the runtime copies its leading chunk record."""
     # The socket record was decoded once on receipt. Some runtimes stage
     # their own ack record from those same validated chunk arguments.
-    if FORWARD_CHUNKS == 1 and getattr(runtime, "stages_chunk_metadata", False):
+    if getattr(runtime, "stages_chunk_metadata", False):
         return None
     if MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and USE_TRACE:
         return sockets.metadata

@@ -48,7 +48,7 @@ case "$1" in
         FLASH_SC1_WORKLOAD=turns bash "$run" workload "$2" "$out/turns"
         FLASH_SC1_WORKLOAD=capacity bash "$run" workload "$2" "$out/capacity"
         ;;
-    regression|timing|probes)
+    regression|timing|probes|packed)
         FLASH_SC1_PRECHECK=1 bash "$run" "$1" "$2" "$out/results"
         ;;
     *) echo "Unknown Flash SC1 suite $1" >&2; exit 2 ;;
