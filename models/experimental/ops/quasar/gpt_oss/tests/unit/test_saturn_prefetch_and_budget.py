@@ -247,18 +247,64 @@ def test_gate_up_output_memory_config_accounts_for_quasar_bf16(monkeypatch):
 
 
 def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
-    """Verify MXFP4 120B expert prefetch rings on 3 nodes fit well inside _RING_BUDGET and 3 MiB L1."""
+    """Verify MXFP4 120B expert prefetch rings on 3 nodes expand to 16 K-blocks and leave >2.5 MiB on Saturn L1."""
     if not hasattr(ttnn, "mxfp4"):
         pytest.skip("ttnn.mxfp4 is not available in this build")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
     monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
     dev_saturn = _fake_device(1, 3, dram_x=8)
     tp1_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 2880), ttnn.mxfp4, dev_saturn))
     tp8_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 384), ttnn.mxfp4, dev_saturn))
-    assert tp1_ring == 2 * 2 * (90 // 3) * 544  # 65,280 B
-    assert tp8_ring == 2 * 2 * (12 // 3) * 544  # 8,704 B
+    assert tp1_ring == 16 * 2 * (90 // 3) * 544  # 522,240 B (510 KiB)
+    assert tp8_ring == 16 * 2 * (12 // 3) * 544  # 69,632 B (68 KiB)
     assert tp1_ring < prefetch._RING_BUDGET
     assert tp8_ring < prefetch._RING_BUDGET
     assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB
+
+
+def test_prefetch_ring_expansion_default_cap_and_override(monkeypatch, expect_error):
+    """Ring sizing expands to 16 even K-blocks within 512 KiB by default, preserves 2-block min, and honors override."""
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+
+    # 120B TP=8 MXFP4 on 2 nodes: 1 K-block = 2 * 6 * 544 = 6,528 B -> 16 blocks = 104,448 B.
+    assert prefetch._ring_bytes_for_block(6528) == 16 * 6528
+    # 120B TP=1 MXFP4 on 2 nodes: 1 K-block = 48,960 B -> capped at 10 even blocks (489,600 B <= 512 KiB).
+    assert prefetch._ring_bytes_for_block(48960) == 10 * 48960
+    assert prefetch._ring_bytes_for_block(48960) <= prefetch._DEFAULT_RING_EXPANSION_CAP
+    # Large BF16 block (300 KiB) stays at the 2-block minimum (600 KiB <= _RING_BUDGET).
+    assert prefetch._ring_bytes_for_block(300 * 1024) == 2 * 300 * 1024
+
+    # Explicit opt-back to 2 K-blocks and deep override up to _RING_BUDGET.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "2")
+    assert prefetch._ring_bytes_for_block(6528) == 2 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "64")
+    assert prefetch._ring_bytes_for_block(6528) == 64 * 6528  # 417,792 B
+    # Override expansion stays within _MAX_DFB_BYTES (1,048,560 B) so BF16 [1024, 512] on 2 nodes
+    # (16,384 B/block) caps at 62 blocks (1,015,808 B) instead of 64 (1,048,576 B > _MAX_DFB_BYTES).
+    assert prefetch._ring_bytes_for_block(16384) == 62 * 16384
+    assert prefetch._ring_bytes_for_block(16384) <= prefetch._MAX_DFB_BYTES
+
+    # Odd target rounds down to an even block count so pusher half_ring is exact.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "9")
+    assert prefetch._ring_bytes_for_block(6528) == 8 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "1")
+    with expect_error(ValueError, ">= 2"):
+        prefetch._ring_bytes_for_block(6528)
+
+    # Cap rounding can make width-1 rings larger than width-2 rings (e.g. MXFP8 N=2880 on 2 nodes:
+    # width 2 -> 4*95040 = 380,160 B vs width 1 -> 10*47520 = 475,200 B); _expert_ring_bytes must
+    # reserve at least the max across every supported K-block width.
+    if hasattr(ttnn, "mxfp8_e4m3"):
+        monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+        monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+        dev_2n = _fake_device(3, 2, dram_x=2)
+        reserved = prefetch._expert_ring_bytes(_fake_weight((1, 32, 2880, 2880), ttnn.mxfp8_e4m3, dev_2n))
+        for k_block in (1, 2):
+            need = prefetch._sparse_ring_bytes(SimpleNamespace(in0_block_w=k_block, per_core_N=45), ttnn.mxfp8_e4m3)
+            assert reserved >= need
+        assert reserved == 475200
 
 
 # ---------------------------------------------------------------------------

@@ -56,6 +56,12 @@ _MAX_TILE_INDEX_LIST = 16  # face_width of a 32x32 tile (sparse_matmul TILE indi
 _TILE = 32
 # Two K-blocks have to sit in the pipe while the matmul still has L1 for its own buffers.
 _RING_BUDGET = 1 << 20
+# Default ring expansion target: 16 K-blocks (capped at 512 KiB by default so 3 MiB Saturn L1 keeps
+# >2.5 MiB headroom) lets the Dispatch-Engine pusher batch multi-block runs (half_ring = 8 vs 1 at 2
+# blocks, measured 1.60x faster / -37.5% cycles on qsr_perf). Override via GPT_OSS_PREFETCH_RING_BLOCKS.
+_RING_BLOCKS_ENV = "GPT_OSS_PREFETCH_RING_BLOCKS"
+_DEFAULT_RING_BLOCKS = 16
+_DEFAULT_RING_EXPANSION_CAP = _RING_BUDGET // 2
 _MAX_IN0_BLOCK_W = 2
 
 _SPARSE_FLAG = "PREFETCH_WITH_SPARSE_MATMUL"
@@ -343,8 +349,10 @@ def sparse_matmul(input_a, input_b, **kwargs):
         caller_config = kwargs.pop("program_config")
         program_config = _sparse_program_config(caller_config, weight)
         _ensure_started(device)
-        pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
         session = _sessions[id(device)]
+        if session.pipes is None:
+            _reserve_ring(device, _expert_ring_bytes(weight))
+        pipes = _ensure_pipes(device, _sparse_ring_bytes(program_config, weight.dtype))
         sparsity = kwargs.pop("sparsity")
         groups = 1
         for i in range(len(input_a.shape) - 2):
@@ -783,13 +791,41 @@ def _in0_block_w(requested: int, k_tiles: int, per_core_n: int, dtype) -> int:
     return block
 
 
+def _ring_blocks_target() -> tuple[int, int]:
+    """Return ``(target_blocks, expansion_cap_bytes)`` for sizing PrefetcherPipe rings."""
+    raw = os.environ.get(_RING_BLOCKS_ENV, "").strip()
+    if not raw:
+        return _DEFAULT_RING_BLOCKS, _DEFAULT_RING_EXPANSION_CAP
+    blocks = int(raw)
+    if blocks < 2:
+        raise ValueError(f"{_RING_BLOCKS_ENV} must be >= 2, got {blocks}")
+    return blocks, min(_RING_BUDGET, _MAX_DFB_BYTES)
+
+
+def _ring_bytes_for_block(block_bytes: int) -> int:
+    """Size a pipe ring to an even multiple of ``block_bytes`` (>= 2 blocks) within the ring cap.
+
+    With only 2 K-blocks, ``tensor_prefetcher_pusher`` clamps ``max_run_blocks = half_ring = 1``
+    and stalls on per-block credit polling. Expanding up to 16 K-blocks (capped at 512 KiB by
+    default, or ``_RING_BUDGET`` when overridden) eliminates that stall without eating into the
+    2-block minimum for large BF16 blocks.
+    """
+    target, cap = _ring_blocks_target()
+    even_blocks = max(2, (min(target, cap // block_bytes) // 2) * 2)
+    return block_bytes * even_blocks
+
+
 def _expert_ring_bytes(weight) -> int:
     nodes = num_prefetch_nodes(weight.device())
     n_tiles = _padded_shape(weight)[-1] // _TILE
     k_tiles = _padded_shape(weight)[-2] // _TILE
     per_core_n = n_tiles // nodes
     block = _in0_block_w(_MAX_IN0_BLOCK_W, k_tiles, per_core_n, weight.dtype)
-    return _block_bytes(block, per_core_n, weight.dtype) * 2
+    return max(
+        _ring_bytes_for_block(_block_bytes(k_block, per_core_n, weight.dtype))
+        for k_block in range(1, block + 1)
+        if k_tiles % k_block == 0
+    )
 
 
 def _l1_budget(device) -> int:
@@ -849,7 +885,7 @@ def _sparse_chunk_tiles(rows_tiles: int, per_core_n: int, c_dtype, partial_tile_
 def _dense_ring_bytes(weight, nodes: int | None = None) -> int:
     n_nodes = num_prefetch_nodes(weight.device()) if nodes is None else nodes
     per_core_n = (_padded_shape(weight)[-1] // _TILE) // n_nodes
-    return _block_bytes(1, per_core_n, weight.dtype) * 2
+    return _ring_bytes_for_block(_block_bytes(1, per_core_n, weight.dtype))
 
 
 def _reserve_ring(device, ring_bytes: int) -> None:
@@ -865,7 +901,7 @@ _MULTI_DEVICE_MESSAGE = "prefetch switches are ignored on a multi-device mesh: w
 
 
 def _sparse_ring_bytes(program_config, dtype) -> int:
-    return _block_bytes(program_config.in0_block_w, program_config.per_core_N, dtype) * 2
+    return _ring_bytes_for_block(_block_bytes(program_config.in0_block_w, program_config.per_core_N, dtype))
 
 
 def _ensure_started(device) -> None:
