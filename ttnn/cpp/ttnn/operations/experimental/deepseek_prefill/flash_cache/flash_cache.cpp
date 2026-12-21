@@ -218,7 +218,8 @@ Tensor publish_flash_cache(
         check(values, DataType::FP8_E4M3, {1, 1, chunk / ratio, 128});
         check(*scales, DataType::FLOAT32, {1, 1, chunk / ratio, 1});
     } else {
-        check(values, bf16, {1, 1, snapshot ? slots * depth : capacity / ratio, 512});
+        const uint32_t kv_rows = ratio == 1 ? chunk : capacity / ratio;
+        check(values, bf16, {1, 1, snapshot ? slots * depth : kv_rows, 512});
     }
     return run(
         {"publish.cpp", {capacity, ratio, bytes, layers, layer, snapshot, slots}, 1088, 2},

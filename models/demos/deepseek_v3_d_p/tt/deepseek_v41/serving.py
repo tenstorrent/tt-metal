@@ -108,9 +108,10 @@ class ServedCache(KvCaches):
             raise ValueError("Only the encoder updates window snapshots")
         self._write(0, layer, metadata, ring)
 
-    def history(self, layer, metadata, active_kv, gathered_keys):
+    def history(self, layer, metadata, kv, gathered_keys):
+        """Publish the pair owner's active KV prefix or the terminal head's current KV chunk."""
         cid = 3 if layer == 20 else 1
-        self._write(cid, layer, metadata, active_kv)
+        self._write(cid, layer, metadata, kv)
         e4m3, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(
             gathered_keys, memory_config=ttnn.DRAM_MEMORY_CONFIG, round_scale_to_power_of_two=False
         )

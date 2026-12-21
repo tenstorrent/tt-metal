@@ -83,14 +83,16 @@ def test_stage_order(monkeypatch):
 
     stage.blocks = [block(i) for i in range(20)]
     stage.head = lambda x, pre, angles, pos: (x, pre)
-    stage.terminal_history = SimpleNamespace(write=lambda kv, keys, meta: keys, active_kv=20)
 
     def history(layer, meta, kv, keys):
-        assert layer == kv == keys == 20
+        assert layer == 20
+        assert kv == (("bfp4", 20), 160, 512)
+        assert keys == (20, 160, 128)
         events.append(("history", layer))
 
     stage.served = SimpleNamespace(window=lambda i, meta, ring: events.append(("snapshot", ring)), history=history)
-    monkeypatch.setattr(S, "bfp4_round_trip", lambda x: x)
+    monkeypatch.setattr(S, "bfp4_round_trip", lambda x: ("bfp4", x))
+    monkeypatch.setattr(S, "gather_projection", lambda x, rows, width: (x, rows, width))
     stage(None, None, on_ready=lambda *ids: events.append(("ack", *ids)))
     assert events == [(op, i) for i in range(20) for op in ("attention", "experts", "snapshot", "ack")] + [
         ("history", 20),
@@ -524,6 +526,7 @@ def test_flash_rotary_table(monkeypatch, factor):
 
 def test_private_slot_storage(monkeypatch, expect_error):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import Window
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 
     allocations = []
@@ -541,7 +544,9 @@ def test_private_slot_storage(monkeypatch, expect_error):
     storage = cache.bind(mesh)
     front = FlashInput(storage, serving=True)
     windows = [Window(storage, layer) for layer in range(20)]
-    histories = {layer: S.History(storage, layer) for layer in (2, 8, 14, 20)}
+    histories = {layer: History(storage, layer) for layer in (2, 8, 14)}
+    with expect_error(ValueError, "pair history owner"):
+        storage.history(20)
     with expect_error(RuntimeError, "already bound"):
         cache.bind(mesh)
 
@@ -555,12 +560,12 @@ def test_private_slot_storage(monkeypatch, expect_error):
         scratch.add(window.indices)
     for layer, history in histories.items():
         assert (history.kv, history.keys) == storage.history(layer)
-        assert history.capacity == (10240 if layer == 20 else 5120)
+        assert history.capacity == 5120
         private.update((history.kv, history.keys))
         scratch.update((history.active_kv, history.active_keys))
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 30 and len(scratch) == 33
-    assert len(allocations) == len(set(exports) | private | scratch) == 68
+    assert len(private) == 28 and len(scratch) == 31
+    assert len(allocations) == len(set(exports) | private | scratch) == 64
 
 
 @pytest.mark.parametrize("end", [32, 64])

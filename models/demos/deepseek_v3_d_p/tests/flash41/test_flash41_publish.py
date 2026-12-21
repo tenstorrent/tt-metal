@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, INDEX_ALIASES
 from models.demos.deepseek_v3_d_p.tests.flash41.records import RecordReader, decode_record
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH
@@ -47,7 +47,7 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
             return host, ttnn.from_torch(host.view(1, 1, rows, width), device=mesh)
 
         ring, ring_device = values(2 * DEPTH, 512)
-        kv = {r: values(capacity // r, 512) for r in (1, 2)}
+        kv = {1: values(CHUNK, 512), 2: values(capacity // 2, 512)}
         keys = {r: values(CHUNK // r, 128) for r in (1, 2)}
 
         def publish():
@@ -69,22 +69,31 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
             assert torch.equal(read(0, 19, 0, 128), expected)
             for cid, layer, ratio in ((1, 8, 2), (3, 20, 1)):
                 a, b = start // ratio, stop // ratio
-                assert torch.equal(read(cid, layer, start, stop), kv[ratio][0][a:b].float())
+                source = 0 if layer == 20 else a
+                assert torch.equal(read(cid, layer, start, stop), kv[ratio][0][source : source + b - a].float())
                 index = read(cid + 1, layer, start, stop)
                 torch.testing.assert_close(index, keys[ratio][0][: b - a].float(), rtol=1e-5, atol=0)
                 if layer == 20:
-                    assert torch.equal(index, read(cid + 1, 36, start, stop))
+                    for alias in INDEX_ALIASES:
+                        assert torch.equal(index, read(cid + 1, alias, start, stop))
+
+        def terminal(slot, lo, hi):
+            return tuple(b"".join(reader.read(cid, 20, slot, lo, hi)) for cid in (3, 4))
 
         with expect_error(RuntimeError, "Invalid encoder export"):
             ttnn.experimental.deepseek_prefill.publish_flash_cache(
                 meta, ring_device, cache.buffers[0], capacity, 20, True
             )
-        return meta, publish, check
+        with expect_error(RuntimeError, "Expected unpadded"):
+            ttnn.experimental.deepseek_prefill.publish_flash_cache(
+                meta, ring_device, cache.buffers[3], capacity, 0, False
+            )
+        return meta, publish, check, terminal
 
     # Keep both allocations live. The second invocation must rebind the source,
     # destination and request addresses without corrupting the first cache.
-    _, first, check_first = make_case(1)
-    meta, second, check_second = make_case(-1)
+    _, first, check_first, _ = make_case(1)
+    meta, second, check_second, terminal = make_case(-1)
     first()
     entries = mesh.num_program_cache_entries()
     second()
@@ -98,12 +107,25 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
     finally:
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
+
+        def replay(slot, start, end):
+            ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            check_second(slot, start, end)
+
         # Cross both 160-token chip stripes and the end of the 5248-row ring.
-        request = (1, 5056, 5379)
-        ttnn.copy_host_to_device_tensor(record(*request), meta)
-        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        check_second(*request)
+        replay(1, 5056, 5379)
+        other = terminal(1, 5056, 5376)
         check_second(0, 0, 64)
+        # Resume on a half-block boundary without overwriting the preceding page.
+        prefix = terminal(0, 0, 32)
+        replay(0, 32, 193)
+        resumed = terminal(0, 32, 192)
+        assert terminal(0, 0, 32) == prefix
+        replay(0, 0, 64)
+        replay(0, 32, 193)
+        assert terminal(0, 32, 192) == resumed
+        assert terminal(1, 5056, 5376) == other
         check_first(0, 0, 64)
     finally:
         ttnn.release_trace(mesh, trace)

@@ -14,7 +14,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConf
 from .attention import FlashAttention
 from .bfp4 import bfp4_round_trip
 from .front import FlashFront
-from .history import History, PairSource
+from .history import PairSource, gather_projection
 from .residual import FlashResidual, TerminalKV
 from .rope import FlashAngles
 from .serving import ServedCache
@@ -52,7 +52,6 @@ class FlashStage:
             experts = SharedFlashExperts(mesh, weights, layer, config, cache)
             self.blocks.append((residual, attention, experts))
         self.head = TerminalKV(mesh, weights, roles[-1], config)
-        self.terminal_history = History(storage, KV_HEAD)
         logger.info("Loaded twenty full Flash blocks and the layer 20 KV head")
 
     def __call__(self, ids, metadata, *, on_ready=None):
@@ -75,9 +74,11 @@ class FlashStage:
             if on_ready is not None:
                 on_ready(layer)
         kv, keys = self.head(streams, pre, self.compressed, positions)
-        history = self.terminal_history
-        gathered = history.write(bfp4_round_trip(kv), keys, metadata)
-        self.served.history(KV_HEAD, metadata, history.active_kv, gathered)
+        # No attention layer consumes a terminal prefix. Publish the current
+        # compute chunk directly, including any carried half-block.
+        kv = gather_projection(bfp4_round_trip(kv), 160, 512)
+        keys = gather_projection(keys, 160, 128)
+        self.served.history(KV_HEAD, metadata, kv, keys)
         if on_ready is not None:
             # The remaining logical layers all become ready at this publication.
             on_ready(KV_HEAD, tuple(range(KV_HEAD + 1, FlashConfig.NUM_LAYERS)))
