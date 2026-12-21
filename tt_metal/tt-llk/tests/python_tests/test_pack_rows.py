@@ -3,12 +3,14 @@
 
 import pytest
 import torch
+from helpers.chip_architecture import ChipArchitecture, get_chip_architecture
 from helpers.format_config import DataFormat
 from helpers.golden_generators import PackRowsGolden, get_golden_generator
 from helpers.llk_params import (
     BlocksCalculationAlgorithm,
     DestAccumulation,
     DestSync,
+    format_tile_sizes,
 )
 from helpers.param_config import (
     get_num_blocks_and_num_tiles_in_block,
@@ -25,10 +27,23 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     generate_input_dim,
 )
+from helpers.unpack import unpack_res_tiles
 from helpers.utils import passed_test, result_tensor
 
 max_tiles = 4
 tile_dim = 32
+
+# The result buffer holds this byte before the kernel runs, so a datum the kernel does not write stays recognizable.
+POISON_BYTE = 0xA5
+
+
+class _PoisonedResultStimuli(StimuliConfig):
+    """StimuliConfig that fills the result buffer with POISON_BYTE right after the inputs are written."""
+
+    def write(self, location="0,0"):
+        super().write(location)
+        self.clear_result_buffer(location, POISON_BYTE)
+
 
 dimension_combinations = [
     [m, n]
@@ -49,7 +64,9 @@ dimension_combinations = [
         same=True,
     ),
     dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    num_rows_to_pack=[1, 16, 50, 64],
+    # 51: the Blackhole row pack reads four rows per PACR, so its last PACR takes three.
+    num_rows_to_pack=[1, 16, 50, 64]
+    + ([51] if get_chip_architecture() == ChipArchitecture.BLACKHOLE else []),
     dimensions=dimension_combinations,
 )
 def test_pack_rows(
@@ -116,7 +133,7 @@ def test_pack_rows(
                 NUM_ROWS_TO_PACK(num_rows_to_pack),
                 TILE_COUNT(tile_cnt_A),
             ],
-            variant_stimuli=StimuliConfig(
+            variant_stimuli=(StimuliConfig if is_perf else _PoisonedResultStimuli)(
                 src_A,
                 formats.input_format,
                 src_B,
@@ -152,3 +169,25 @@ def test_pack_rows(
     assert len(res_tensor_sliced) == len(golden_tensor)
 
     assert passed_test(golden_tensor, res_tensor_sliced, formats.output_format)
+
+    # Nothing past the requested rows of a tile slot is written: the rest of every slot still decodes as the poison (a Bfp8_b slot also holds its exponent section, so it is not checked).
+    slot_elements = 1024
+    poison_tensor = result_tensor(
+        unpack_res_tiles(
+            bytes([POISON_BYTE])
+            * (tile_cnt_A * format_tile_sizes[formats.output_format]),
+            formats.output_format,
+            tile_cnt_A,
+            False,
+            4,
+            16,
+        ),
+        formats.output_format,
+    )
+    for i in range(0 if formats.output_format == DataFormat.Bfp8_b else tile_cnt_A):
+        tail = slice(
+            i * slot_elements + output_elements_per_tile, (i + 1) * slot_elements
+        )
+        assert torch.equal(
+            res_tensor[tail], poison_tensor[tail]
+        ), f"tile {i}: datums past the first {num_rows_to_pack} rows were written"
