@@ -91,15 +91,16 @@ def test_stage_order(monkeypatch):
 
     stage.served = SimpleNamespace(window=lambda i, meta, ring: events.append(("snapshot", ring)), history=history)
     monkeypatch.setattr(S, "bfp4_round_trip", lambda x: x)
-    stage(None, None, on_ready=lambda i: events.append(("ack", i)))
+    stage(None, None, on_ready=lambda *ids: events.append(("ack", *ids)))
     assert events == [(op, i) for i in range(20) for op in ("attention", "experts", "snapshot", "ack")] + [
-        ("history", 20)
-    ] + [("ack", i) for i in range(20, 40)]
+        ("history", 20),
+        ("ack", 20, tuple(range(21, 40))),
+    ]
 
 
 @pytest.mark.parametrize("traced", [False, True])
-@pytest.mark.parametrize("host", [True, False])
-def test_runtime_sequence(monkeypatch, traced, host, expect_error):
+@pytest.mark.parametrize("host,transport", [(True, "sink"), (False, "sink"), (False, "device"), (True, "none")])
+def test_runtime_sequence(monkeypatch, traced, host, transport, expect_error):
     calls = []
     cache = SimpleNamespace(state=SlotState(2, 61440))
 
@@ -107,14 +108,16 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
         served = cache
 
         def __call__(self, ids, record, on_ready):
-            for layer in range(40):
+            if transport == "none" or (traced and transport == "sink"):
+                assert on_ready is None
+                return
+            for layer in range(20):
                 on_ready(layer)
+            on_ready(20, tuple(range(21, 40)))
 
     runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced, forward_chunks=1))
     runtime.stage = Model()
     runtime.ids, runtime.records = SimpleNamespace(buffer_address=lambda: 1), [object()]
-    if traced:
-        runtime.traces[1] = 123
     device_input = SimpleNamespace(buffer_address=lambda: 2)
     device_meta = object()
     monkeypatch.setattr(R.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
@@ -130,9 +133,24 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
     monkeypatch.setattr(R.ttnn, "copy", copy)
     monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: calls.append("sync"))
     monkeypatch.setattr(R.ttnn, "execute_trace", lambda mesh, trace, **kwargs: calls.append(("trace", trace)))
-    runtime.set_layer_completion_sink(
-        SimpleNamespace(layers_completed=lambda i, j, s, a, b: calls.append((i, j, s, a, b)))
+    monkeypatch.setattr(
+        R.ttnn.experimental.deepseek_prefill,
+        "outbound_socket_service_sync",
+        lambda service, metadata: calls.append(("device", service, metadata)),
     )
+    service = object() if transport == "device" else None
+    device_acks = [("device", service, runtime.records[0])] * 40 if service is not None else []
+    if transport != "none":
+        runtime.set_layer_completion_sink(
+            SimpleNamespace(layers_completed=lambda i, j, s, a, b: calls.append((i, j, s, a, b)))
+        )
+    if traced:
+        runtime.set_d2h_ack_service(service)
+        monkeypatch.setattr(R.ttnn, "begin_trace_capture", lambda mesh, cq_id: 123)
+        monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda mesh, trace, cq_id: calls.append(("end", trace)))
+        runtime.capture_trace(cache)
+        assert runtime.warmup_ack_count() == len(device_acks)
+        assert calls == [*device_acks, "sync", *device_acks, ("end", 123)]
     ids = object() if host else device_input
     for slot, start, end in [(0, 0, 5120), (1, 0, 2536), (1, 2496, 6072), (0, 5120, 10240), (1, 0, 31)]:
         calls.clear()
@@ -162,13 +180,17 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
             actual_start=start,
             actual_end=end,
             metadata_msg=(metadata if host else device_meta) if start else None,
+            d2h_service=service,
         )
         assert calls[:2] == [("copy", words, runtime.records[0]), ("copy", ids, runtime.ids)]
-        expected = [(i, i + 1, slot, start, end) for i in range(40)]
+        expected = [(i, i + 1, slot, start, end) for i in range(40)] if transport == "sink" else []
         if traced:
             assert calls[2:] == [("trace", 123), "sync", *expected]
+        elif transport == "sink":
+            blocks = [entry for event in expected[:20] for entry in ("sync", event)]
+            assert calls[2:] == [*blocks, "sync", *expected[20:], "sync"]
         else:
-            assert calls[2:] == [entry for event in expected for entry in ("sync", event)] + ["sync"]
+            assert calls[2:] == [*device_acks, "sync"]
         assert cache.state.ends[slot] == end // 64 * 64
 
 
@@ -178,7 +200,13 @@ def test_packed_requests(monkeypatch, expect_error, traced):
 
     cache = SimpleNamespace(state=SlotState(2, 61440))
     calls = []
-    acks = []
+    commit = cache.state.commit
+
+    def record_commit(chunk):
+        commit(chunk)
+        calls.append(("commit", chunk))
+
+    monkeypatch.setattr(cache.state, "commit", record_commit)
 
     class Model:
         served = cache
@@ -191,7 +219,7 @@ def test_packed_requests(monkeypatch, expect_error, traced):
     runtime.stage = Model()
     runtime.ids = SimpleNamespace(buffer_address=lambda: 1)
     runtime.records = [object(), object()]
-    runtime.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: acks.append(args)))
+    runtime.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: calls.append(args)))
 
     def segment(ids, start, end):
         assert ids is runtime.ids
@@ -229,7 +257,7 @@ def test_packed_requests(monkeypatch, expect_error, traced):
         runtime.prefill_forward(runtime.ids, cache, [prefixes[0], PrefillChunk(0, 1280, 1801)])
     with expect_error(ValueError, "metadata does not match"):
         runtime.prefill_forward(runtime.ids, cache, prefixes, metadata_msg=wire(prefixes[::-1]))
-    assert not calls and not acks and cache.state.retained == [0, 0]
+    assert not calls and cache.state.retained == [0, 0]
 
     for chunks in [
         prefixes,
@@ -241,12 +269,9 @@ def test_packed_requests(monkeypatch, expect_error, traced):
         runtime.prefill_forward(runtime.ids, cache, chunks, metadata_msg=wire(chunks))
         records = [("record", forward_metadata_words([c], 1), runtime.records[i]) for i, c in enumerate(real)]
         compute = [("trace", 11 * len(real))] if traced else stages[: len(real)]
-        assert calls == [*records, *compute, "sync"]
-        assert acks == [
-            (layer, layer + 1, c.slot_id, c.actual_start, c.actual_end) for layer in range(40) for c in real
-        ]
+        acks = [(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end) for layer in range(40) for c in real]
+        assert calls == [*records, *compute, "sync", *(("commit", c) for c in real), *acks]
         calls.clear()
-        acks.clear()
     assert cache.state.retained == [1792, 5120]
     if traced:
         runtime.release_trace()

@@ -11,6 +11,8 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words, validate_chunks
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
+from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
 
 from .stage import FlashStage
 
@@ -38,10 +40,7 @@ class FlashRuntime:
         self.service = service
 
     def warmup_ack_count(self):
-        return 40 if self.config.use_trace and self.service is not None else 0
-
-    def _device_ack(self, layer):
-        ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(self.service, metadata=self.records[0])
+        return FlashConfig.NUM_LAYERS if self.config.use_trace and self.service is not None else 0
 
     def compile(self, kv_cache):
         if self.stage is not None:
@@ -69,7 +68,19 @@ class FlashRuntime:
         """The shared runner drains H2D tokens straight into the captured address."""
         return self.ids
 
-    def _run(self, count, callback=None):
+    def _run(self, count, *, service=None, on_layer_complete=None):
+        def ready(layer, aliases=()):
+            send_layer_ack(
+                mesh_device=self.mesh_device,
+                global_layer_idx=layer,
+                alias_layer_ids=aliases,
+                d2h_service=service,
+                metadata_msg=self.records[0],  # Device ACKs are single-chunk and capture this fixed address.
+                on_layer_complete=on_layer_complete,
+                trace_controller=None,
+            )
+
+        callback = ready if service is not None or on_layer_complete is not None else None
         # Each SP row holds one rotated segment per chunk. Keep the stage's
         # 160-row working set and serialize both segments on the same queue.
         for index in range(count):
@@ -87,10 +98,9 @@ class FlashRuntime:
         self._bound(kv_cache)
         if not self.config.use_trace or self.traces or any(kv_cache.state.ends):
             raise RuntimeError("Capture once on a fresh trace-enabled stage")
-        callback = self._device_ack if self.service is not None else None
         counts = range(1, self.config.forward_chunks + 1)
         for count in counts:
-            self._run(count, callback)
+            self._run(count, service=self.service)
         mesh = self.mesh_device
         ttnn.synchronize_device(mesh)
         try:
@@ -102,7 +112,7 @@ class FlashRuntime:
                 trace = ttnn.begin_trace_capture(mesh, cq_id=0)
                 self.traces[count] = trace
                 try:
-                    self._run(count, callback)
+                    self._run(count, service=self.service)
                 finally:
                     ttnn.end_trace_capture(mesh, trace, cq_id=0)
                 if self.config.forward_chunks > 1:
@@ -197,25 +207,22 @@ class FlashRuntime:
         self._stage_input(input_tensor, self.ids)
         service = self.service if trace else d2h_service
 
-        def ready(layer):
-            if service is not None:
-                ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(service, metadata=self.records[0])
-            elif self.sink is not None:
-                if not trace and width == 1:
-                    ttnn.synchronize_device(self.mesh_device)
-                for c in real:
-                    self.sink.layers_completed(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end)
+        def notify(layer):
+            for c in real:
+                self.sink.layers_completed(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end)
 
         if trace:
             ttnn.execute_trace(self.mesh_device, self.traces[len(real)], cq_id=0, blocking=False)
         else:
-            self._run(len(real), ready if width == 1 else None)
+            eager_sink = notify if width == 1 and self.sink is not None else None
+            self._run(len(real), service=service, on_layer_complete=eager_sink)
         ttnn.synchronize_device(self.mesh_device)
         for c in real:
             state.commit(c)
+        # The full forward is already fenced. Deliver in layer-major order without another sync.
         if (trace or width > 1) and service is None and self.sink is not None:
-            for layer in range(40):
-                ready(layer)
+            for layer in range(FlashConfig.NUM_LAYERS):
+                notify(layer)
 
     def kv_migration_stages(self, kv_cache, first_layer_idx, num_layers):
         from models.demos.common.prefill.runners.migration import KvCacheStage
