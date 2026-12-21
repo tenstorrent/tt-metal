@@ -810,7 +810,10 @@ class FuseTailAR:
         assert T <= 24, T
         # (T > 16: two programs, no prefetch; a job with a core that holds a reducer / comm kernel is dropped, e.g. the router at
         # DSV41_ROUTER_LAYOUT=wide_lo: DSV41_KF_TAIL_RPF wants the rows 0..6 layout 'wide')
-        pf = [j for j in (pf or []) if j is not None and self._pf_cores_ok(j, T)] if len(parts) == 1 else []
+        # DSV41_RFL_CP24PF=1 (default off): at T > 16 the prefetch jobs ride on the last of the two programs (its own reducer / comm cores
+        # are the ones checked), so the next front still finds its weights in L1; the all-reduce / post values do not depend on them
+        pf_T = T if len(parts) == 1 else (parts[-1][1] if os.environ.get("DSV41_RFL_CP24PF", "0") == "1" else None)
+        pf = [j for j in (pf or []) if j is not None and self._pf_cores_ok(j, pf_T)] if pf_T is not None else []
         if pf:
             from models.demos.blackhole.deepseek_v41_flash.tt import kft_fpf
 
@@ -840,16 +843,22 @@ class FuseTailAR:
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + io + fio, mpd)
             self._armed(pf)
             return out
-        if pf:
+        if pf and len(parts) == 1:
             mpd = self._build(
                 part, dict(x=x, comb=comb, post=post, out=out, T=T, base=0, part_off=0, pf=pf, xpack=xpack)
             )
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + fio, mpd)
             self._armed(pf)
             return out
-        for base, n, off in parts:
+        for base, n, off in parts[:-1]:
             mpd = self._build(part, dict(x=x, comb=comb, post=post, out=out, T=n, base=base, part_off=off, xpack=xpack))
             ttnn.generic_op([part, x, comb, post, out, self.recv, self.out], mpd)
+        base, n, off = parts[-1]
+        mpd = self._build(
+            part, dict(x=x, comb=comb, post=post, out=out, T=n, base=base, part_off=off, xpack=xpack, pf=pf)
+        )
+        ttnn.generic_op([part, x, comb, post, out, self.recv, self.out] + fio, mpd)
+        self._armed(pf)
         return out
 
     def _armed(self, pf):
