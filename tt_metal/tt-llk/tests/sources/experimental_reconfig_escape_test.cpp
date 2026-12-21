@@ -74,6 +74,14 @@ static constexpr std::uint32_t NUM_FACES = 4;
 #include "llk_unpack_A.h"
 #include "llk_unpack_AB.h"
 #include "llk_unpack_AB_matmul.h"
+
+// the unpack call of these tests runs the hoisted row body (the lib default is the unhoisted one): <kernel_broadcast_a, kernel_broadcast_b, auto_ttsync,
+// dest_max_tiles, hoist_rows>
+#ifdef ARCH_BLACKHOLE
+#define MATMUL_UNPACK_HOIST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, DEST_NUM_TILES_FP16, true
+#else
+#define MATMUL_UNPACK_HOIST_ARGS
+#endif
 #include "llk_unpack_common.h"
 #include "params.h"
 
@@ -86,7 +94,7 @@ static inline void unpack_experimental_(RUNTIME_PARAMETERS params, [[maybe_unuse
         // (the no-mop MATH replay consumes SrcA/SrcB in the matmul dvalid pattern).
         const std::uint32_t mm_tile_size = FACE_R_DIM * FACE_C_DIM * NUM_FACES / (is_fp32_dest_acc_en ? 1 : 2);
         _llk_unpack_AB_matmul_init_<>(0 /* transpose */, 1 /* ct_dim */, 1 /* rt_dim */, 1 /* kt_dim */);
-        _llk_unpack_AB_matmul_<>(
+        _llk_unpack_AB_matmul_<MATMUL_UNPACK_HOIST_ARGS>(
             L1_ADDRESS(params.buffer_A[0]),
             L1_ADDRESS(params.buffer_B[0]),
             0 /* tile_index_a */,
