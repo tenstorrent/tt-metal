@@ -73,16 +73,11 @@ inline void copy_to_dest(Op src, std::uint32_t start) {
     }
 }
 
-// Drops the waited front of `buf`: Quasar needs an unpack between the wait and the pop, so copy one tile to Dest.
+// Drops `n` tiles from the front of `buf` unread (unpack_nop is the unpack Quasar needs between the wait and the pop).
 template <class Op, class D>
 inline void drop_front(D& buf, std::uint32_t n) {
     buf.wait_front(n);
-    ex::copy_src_to_dest_init(buf.template front<Op>());
-    ckernel::tile_regs_acquire();
-    ex::copy_src_to_dest_tile(buf.template front<Op>(), 0, 0);
-    ckernel::tile_regs_commit();
-    ckernel::tile_regs_wait();
-    ckernel::tile_regs_release();
+    ex::unpack_nop(buf.template front<Op>());
     buf.pop_front(n);
 }
 
