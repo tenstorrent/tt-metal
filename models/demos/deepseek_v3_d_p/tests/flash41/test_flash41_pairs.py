@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, select_pairs
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, select_pairs
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 
 
@@ -20,7 +20,8 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, Slo
 )
 def test_pair_history(mesh_device):
     mesh = mesh_device
-    cache = History(SlotStorage(mesh, 2, 10240), 2)
+    storage = SlotStorage(mesh, 2, 10240)
+    cache = History(storage, 2, HistoryScratch(storage))
 
     def record(slot, start, end):
         return ttnn.from_torch(
@@ -50,6 +51,7 @@ def test_pair_history(mesh_device):
 
     def run():
         cache.write(x, x[..., :128], meta)
+        cache.gather_keys(meta)
         select_pairs(meta, scores, positions, indices, 2)
 
     for _ in range(2):
@@ -71,9 +73,15 @@ def test_pair_history(mesh_device):
             cap = end // 64 * 64
             n = max(0, (cap - start) // 2)
             expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n]
-            for dst, w in ((cache.kv, 512), (cache.keys, 128)):
-                for chip in ttnn.get_device_tensors(ttnn.from_device(dst)):
-                    assert torch.equal(ttnn.to_torch(chip).reshape(2, 5120, w), expected[:, :, :w])
+            for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.scratch.keys, 128)):
+                shards = ttnn.get_device_tensors(ttnn.from_device(dst))
+                assert len(shards) == 32
+                for rank, shard in enumerate(shards):
+                    rows = expected[:, :, :w].reshape(2, -1, 32, 32, w)[:, :, rank]
+                    assert torch.equal(ttnn.to_torch(shard).reshape_as(rows), rows)
+                for replica in ttnn.get_device_tensors(ttnn.from_device(active)):
+                    got = ttnn.to_torch(replica).reshape(-1, w)
+                    assert torch.equal(got[: cap // 2], expected[slot, : cap // 2, :w])
             got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
             col = torch.arange(640)
