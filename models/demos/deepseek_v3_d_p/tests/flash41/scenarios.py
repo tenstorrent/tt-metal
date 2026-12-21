@@ -18,9 +18,7 @@ def _full(n):
 # while the last committed records of slot one must stay intact.
 SCENARIOS = {
     "turns": [(0, 0, 2536), (1, 0, 5120), (0, 2496, 6072), (1, 4032, 8256), (0, 5120, 10240)],
-    "fresh": _full(CHUNK),
     "resumed": _full(148480) + [(0, 145408, 150528), (0, 148480, 153600)],
-    "sustained": _full(153600),
     "limit": _full(LIMIT) + [(0, LIMIT - CHUNK, LIMIT)],
 }
 

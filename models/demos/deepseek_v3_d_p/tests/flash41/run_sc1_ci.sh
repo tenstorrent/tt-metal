@@ -46,7 +46,7 @@ case "$1" in
         ;;
     scenarios)
         bash "$run" capacity "$2" "$out/capacity"
-        for workload in fresh turns resumed sustained limit; do
+        for workload in turns resumed limit; do
             test -s "$out/capacity/$workload-probe.json"
         done
         ;;

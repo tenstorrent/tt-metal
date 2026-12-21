@@ -59,7 +59,9 @@ stage loads, down from ten jobs and twelve loads. The component job loads
 individual components. The packed job, the two serving probes and the two
 capacity jobs each load one stage. The comparison job loads two.
 
-In `flash41_sc1_comparison` the trace process first compares the shared H2D
+The comparison job sets `FLASH_SC1_PRECHECK=1` for both `timing` invocations.
+This runs isolation and the same golden checks as `run_sc1.sh regression`
+before timing, with no second model load. The trace process first compares the shared H2D
 request loop with direct calls. Both trace and eager processes check isolation,
 rejected requests and host completions, then restart both slots at zero with
 different inputs for the golden regression. Each runs ten deterministic
@@ -70,21 +72,19 @@ layer callback. The 65-minute budget allows for two cold regressions
 (about 24 minutes each), isolation and timing. Only the separate long probes
 exercise the external producer and acknowledgement router.
 
-Both 30-minute capacity jobs use one allocation of 1,049,600 tokens per slot.
-Run either mode from the repository root in a prepared environment.
+Both 30-minute capacity jobs run the five interleaved turns, resumed prompt
+and context limit once on one allocation. Each replays its last request to
+verify the published records. The limit prompt already contains the fresh
+5,120-token chunk and the entire 30-chunk sustained sequence. Its per-chunk
+output includes those timings and committed token counts. The serving jobs
+keep their separate GLM probe schedule.
+
+Run from the repository root with a new results directory. Use `eager` in
+place of `trace` for the other mode.
 
 ```bash
 bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh capacity trace NEW_RESULT_DIR
 ```
-
-Use `eager` for the other mode. Five interleaved turns populate both slots.
-A fresh chunk, a resumed prompt, 30 consecutive chunks and the 1,048,576-token
-limit then exercise slot zero while preserving slot one. Each scenario runs
-two warmups and five samples with prebuilt payloads. The final replay and
-record comparisons run outside the timed samples. The per-scenario JSON files
-and `workload.json` report committed throughput, excluding recomputation,
-padding and incomplete blocks. These diagnostic measurements use the same
-maximum allocation throughout. The separate serving jobs own the GLM probes.
 
 ## Two chunks per forward
 

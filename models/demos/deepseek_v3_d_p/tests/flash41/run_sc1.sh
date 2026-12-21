@@ -4,8 +4,8 @@
 # SPDX-License-Identifier: Apache-2.0
 # Run one SC1 item from the root of the integration checkout. Never reuse results.
 set -euo pipefail
-if [[ $# != 3 || ! $1 =~ ^(timing|probes|direct|capacity|packed)$ || ! $2 =~ ^(eager|trace)$ ]]; then
-    echo "Usage: $0 timing|probes|direct|capacity|packed eager|trace NEW_RESULT_DIR" >&2
+if [[ $# != 3 || ! $1 =~ ^(regression|timing|probes|direct|capacity|packed)$ || ! $2 =~ ^(eager|trace)$ ]]; then
+    echo "Usage: $0 regression|timing|probes|direct|capacity|packed eager|trace NEW_RESULT_DIR" >&2
     exit 2
 fi
 if [[ $1 == packed && $2 != trace ]]; then

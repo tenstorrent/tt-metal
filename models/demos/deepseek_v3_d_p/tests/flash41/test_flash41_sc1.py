@@ -249,6 +249,14 @@ def _regression(runtime, cache, ids, golden, tmp_path, *, isolation=None):
             pytest.fail(f"Cross-run mismatch in {len(changed)} groups, first differences {sorted(changed)[:10]}")
 
 
+def test_stage_regression(mesh_device, trace, monkeypatch, tmp_path):
+    runtime, cache, ids, golden = _prepare(mesh_device, trace, monkeypatch)
+    try:
+        _regression(runtime, cache, ids, golden, tmp_path)
+    finally:
+        runtime.release_trace()
+
+
 def test_stage_timing(mesh_device, trace, monkeypatch, tmp_path, expect_error):
     precheck = os.environ.get("FLASH_SC1_PRECHECK") == "1"
     runtime, cache, ids, golden = _prepare(mesh_device, trace, monkeypatch, defer_capture=precheck)
@@ -281,18 +289,18 @@ def test_stage_timing(mesh_device, trace, monkeypatch, tmp_path, expect_error):
 
 @pytest.mark.skipif(not os.getenv("FLASH_SC1_METRICS_DIR"), reason="Select the SC1 capacity run")
 def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
-    """Time all five scenarios on one maximum-capacity stage, then check published records."""
+    """One physical boundary probe per context. Keep these separate from repeated prompt timing."""
     from models.demos.deepseek_v3_d_p.tests.flash41.scenarios import CAPACITY, SCENARIOS, account, summarize
 
+    capacity = CAPACITY
     out = Path(os.environ["FLASH_SC1_METRICS_DIR"])
     source = Path(os.environ["DSV41_GOLDEN_CHUNK"]).parents[1] / "s524288_c2048_o0" / "metadata.json"
     tokens = torch.tensor(json.loads(source.read_text())["token_ids"])
     assert len(tokens) == 524288
     prompt = tokens.repeat(2)
     other = prompt.flip(0)
-    start_time = perf_counter()
-    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, CAPACITY)
-    result = dict(capacity=CAPACITY, trace=trace, source=source.parent.name, preparation_s=perf_counter() - start_time)
+    runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity)
+    result = dict(capacity=capacity, trace=trace, source=source.parent.name, repeated_prompt=True)
     try:
         sink = _Sink()
         runtime.set_layer_completion_sink(sink)
@@ -304,33 +312,24 @@ def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
                 pytest.fail(f"Cache changed at {changed[:10]}")
 
         for name, requests in SCENARIOS.items():
-            begin = perf_counter()
-            records = list(account(CAPACITY, requests))
-            payloads = [_payload(mesh_device, other if s else prompt, s, a, b, CAPACITY) for s, a, b in requests]
-            samples = []
-            for run in range(7):
-                times = [_send(runtime, cache, sink, run * len(requests) + i, p) for i, p in enumerate(payloads)]
-                summary = summarize(records, times)
-                if run >= 2:
-                    samples.append(summary)
-                print(
-                    f"[SC1] {name} {'warmup' if run < 2 else 'sample'} {run} "
-                    f"TTFS_ms={summary['ttfs_ms']:.3f} useful_tokens_per_s={summary['tokens_per_s']:.2f}",
-                    flush=True,
-                )
+            records = list(account(capacity, requests))
+            payloads = [_payload(mesh_device, other if s else prompt, s, a, b, capacity) for s, a, b in requests]
+            times = []
+            for i, payload in enumerate(payloads):
+                times.append(_send(runtime, cache, sink, i, payload))
+                if (i + 1) % 16 == 0 or i + 1 == len(requests):
+                    print(f"[SC1] capacity {name} {i+1}/{len(requests)} requests, end={requests[i][2]}", flush=True)
+            result[name] = summarize(records, times)
+            (out / f"{name}-probe.json").write_text(json.dumps(result[name], allow_nan=False) + "\n")
             if name == "turns":
                 untouched = reader.final_records(1, 8192, 8256)
             else:
                 check(untouched, reader.final_records(1, 8192, 8256))
             slot, start, end = requests[-1]
             last = reader.final_records(slot, start, end)
-            _send(runtime, cache, sink, 7 * len(requests), payloads[-1])
+            _send(runtime, cache, sink, len(requests), payloads[-1])
             check(last, reader.final_records(slot, start, end))
-            result[name] = dict(repeated_prompt=name == "limit", samples=samples, elapsed_s=perf_counter() - begin)
-            (out / f"{name}-probe.json").write_text(json.dumps(result[name], allow_nan=False) + "\n")
-            print(
-                f"[SC1] capacity {name} repeated final records matched in {result[name]['elapsed_s']:.2f}s", flush=True
-            )
+            print(f"[SC1] capacity {name} repeated final records matched", flush=True)
             _memory(mesh_device, name)
         (out / "workload.json").write_text(json.dumps(result, allow_nan=False) + "\n")
     finally:
