@@ -167,6 +167,55 @@ TEST(Routing2DCodec, WidenMapsEveryTwoBitCode) {
     EXPECT_EQ(Codec::widen(Fabric2DAxis::X, Codec::CODE_STOP), 0);
 }
 
+// widen_packed_byte gives every code of every packed byte the action widen gives it, on both axes, with and without
+// express links. Checked at compile time in this one translation unit; the test below repeats it with per-lane output.
+constexpr bool packed_bytes_match_scalar_widen() {
+    for (const auto axis : {Fabric2DAxis::Y, Fabric2DAxis::X}) {
+        for (const bool express : {false, true}) {
+            for (uint32_t byte = 0; byte < 256; ++byte) {
+                const uint32_t actions = Codec::widen_packed_byte(axis, static_cast<uint8_t>(byte), express);
+                for (uint32_t i = 0; i < Codec::ACTIONS_PER_BYTE; ++i) {
+                    const auto code = static_cast<uint8_t>((byte >> (Codec::BITS_PER_ACTION * i)) & 0b11);
+                    const uint32_t expected = code == Codec::CODE_Z && !express ? 0u : Codec::widen(axis, code);
+                    if (((actions >> (8 * i)) & 0xffu) != expected) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+static_assert(
+    packed_bytes_match_scalar_widen(), "Routing2DCodec::widen_packed_byte must widen each code as widen does");
+
+TEST(Routing2DCodec, PackedBytesMatchScalarWiden) {
+    for (const auto axis : {Fabric2DAxis::Y, Fabric2DAxis::X}) {
+        for (const bool express : {false, true}) {
+            for (uint32_t byte = 0; byte < 256; ++byte) {
+                const auto packed = static_cast<uint8_t>(byte);
+                const auto actions = Codec::widen_packed_byte(axis, packed, express);
+                for (uint32_t i = 0; i < Codec::ACTIONS_PER_BYTE; ++i) {
+                    const auto code = Codec::get_action_2bit(&packed, i);
+                    const auto expected = code == Codec::CODE_Z && !express ? 0u : Codec::widen(axis, code);
+                    EXPECT_EQ((actions >> (8 * i)) & 0xffu, expected)
+                        << "axis=" << static_cast<int>(axis) << " express=" << express << " byte=" << byte
+                        << " lane=" << i;
+                }
+            }
+        }
+    }
+}
+
+TEST(Routing2DCodec, ReverseTreeEdgeMatchesScalarWiden) {
+    for (const auto axis : {Fabric2DAxis::Y, Fabric2DAxis::X}) {
+        for (const auto code : {Codec::CODE_STOP, Codec::CODE_DECREASING, Codec::CODE_INCREASING, Codec::CODE_Z}) {
+            const auto edge = Codec::mcast_edge_pack(/*child=*/63, /*parent=*/32, code);
+            EXPECT_EQ(Codec::mcast_edge_action(axis, Codec::mcast_edge_output(edge)), Codec::widen(axis, code));
+        }
+    }
+}
+
 // encode is the inverse of widen on each axis and rejects the other axis's cardinals.
 TEST(Routing2DCodec, EncodeInvertsWidenPerAxis) {
     for (const Fabric2DAxis axis : {Fabric2DAxis::Y, Fabric2DAxis::X}) {

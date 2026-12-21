@@ -80,19 +80,11 @@ FORCE_INLINE void copy_2d_map_to_l1(
     }
 }
 
-// Table byte i of a row as a word of four action bytes, byte i holding code i's action as Fabric2DRoutingConfig::widen
-// gives it (Z only on the express axis).
-template <Fabric2DAxis Axis>
-FORCE_INLINE std::uint32_t row_byte_actions(const std::uint8_t* row, std::uint32_t i) {
-    return Routing2DCodec::widen_codes(
-        Axis, Routing2DCodec::one_code_per_byte(row[i]), Fabric2DRoutingConfig::express_on(Axis));
-}
-
 // The action word of X table byte i, with LOCAL_DELIVER (`deliver`, already shifted to its byte) added when byte i
 // holds the destination's code.
 FORCE_INLINE std::uint32_t x_actions_word(
     const std::uint8_t* x_row, std::uint32_t i, std::uint32_t dst_x_byte, std::uint32_t deliver) {
-    const std::uint32_t actions = row_byte_actions<Fabric2DAxis::X>(x_row, i);
+    const std::uint32_t actions = Fabric2DRoutingConfig::widen_packed_byte(Fabric2DAxis::X, x_row[i]);
     return i == dst_x_byte ? actions | deliver : actions;
 }
 
@@ -102,10 +94,9 @@ FORCE_INLINE std::uint32_t x_actions_word(
 // route_buffer[Y..Y+X), with LOCAL_DELIVER in the destination's X byte. A zero Y action hands decode to X. Shared by
 // worker unicast setup and the intermesh landing.
 //
-// Each table byte becomes one word of four action bytes, written with one word store from the word-aligned
-// route_buffer. The X map follows the Y map directly, so when Y is not a multiple of 4 every X word straddles two
-// stored words: the bytes still pending from before (the Y map's last 1-3) go first, and the rest of the word waits
-// for the next store. The map's last 1-3 bytes are written as a halfword and a byte, so nothing past the map changes.
+// Each full table byte becomes one word of four action bytes, stored whole into the word-aligned route_buffer. The X
+// map can start inside the last Y word, and only the map's last 1-3 bytes use narrower stores, so the bytes after the
+// map are untouched.
 inline void widen_2d_route_to_chip(
     volatile tt_l1_ptr HybridMeshPacketHeader* packet_header,
     const std::uint8_t* route_table,
@@ -115,7 +106,6 @@ inline void widen_2d_route_to_chip(
     ASSERT(dst_dev_id < (uint32_t)mesh_y_size * mesh_x_size);
     ASSERT((uint32_t)mesh_y_size + mesh_x_size <= sizeof(packet_header->route_buffer));
     ASSERT(reinterpret_cast<std::uintptr_t>(packet_header->route_buffer) % sizeof(std::uint32_t) == 0);
-    using route_2d_detail::row_byte_actions;
     using route_2d_detail::x_actions_word;
 
     const std::uint32_t y_size = mesh_y_size;
@@ -126,43 +116,46 @@ inline void widen_2d_route_to_chip(
     const std::uint8_t* x_row = Routing2DCodec::x_row(route_table, y_size, x_size, dst_x);
     auto* out = reinterpret_cast<volatile tt_l1_ptr std::uint32_t*>(packet_header->route_buffer);
 
-    // Y map: whole words straight out.
-    const std::uint32_t y_full_bytes = y_size / Routing2DCodec::ACTIONS_PER_BYTE;
-    for (std::uint32_t i = 0; i < y_full_bytes; ++i) {
-        *out++ = row_byte_actions<Fabric2DAxis::Y>(y_row, i);
+    // Four Y coordinates occupy one packed table byte and one output word.
+    const std::uint32_t y_words = y_size / Routing2DCodec::ACTIONS_PER_BYTE;
+    for (std::uint32_t i = 0; i < y_words; ++i) {
+        *out++ = Fabric2DRoutingConfig::widen_packed_byte(Fabric2DAxis::Y, y_row[i]);
     }
-    // Its last 1-3 actions (bytes past the map cleared) wait to share a word with the X map: every X word goes out
-    // shifted up by `shift` bits, past them.
+
+    // Throughout the X loop, pending holds exactly y_size % 4 valid low bytes.
+    // The next X word fills the remaining bytes and leaves the same number pending.
     const std::uint32_t shift = (y_size % Routing2DCodec::ACTIONS_PER_BYTE) * 8;
     std::uint32_t pending = 0;
     if (shift != 0) {
-        pending = row_byte_actions<Fabric2DAxis::Y>(y_row, y_full_bytes) & ((1u << shift) - 1u);
+        const auto actions = Fabric2DRoutingConfig::widen_packed_byte(Fabric2DAxis::Y, y_row[y_words]);
+        pending = actions & ((1u << shift) - 1u);  // the Y map's last bytes; the rest of the word is padding
     }
 
-    // X map: whole table bytes.
+    // Add LOCAL_DELIVER to the destination byte as we expand its word.
     const std::uint32_t dst_x_byte = dst_x / Routing2DCodec::ACTIONS_PER_BYTE;
     const std::uint32_t deliver = std::uint32_t{Routing2DCodec::ACTION_LOCAL_DELIVER}
                                   << ((dst_x % Routing2DCodec::ACTIONS_PER_BYTE) * 8);
-    const std::uint32_t x_full_bytes = x_size / Routing2DCodec::ACTIONS_PER_BYTE;
+    const std::uint32_t x_words = x_size / Routing2DCodec::ACTIONS_PER_BYTE;
     if (shift == 0) {  // X words line up with stored words (and `actions >> (32 - shift)` below needs shift != 0)
-        for (std::uint32_t i = 0; i < x_full_bytes; ++i) {
+        for (std::uint32_t i = 0; i < x_words; ++i) {
             *out++ = x_actions_word(x_row, i, dst_x_byte, deliver);
         }
     } else {
-        for (std::uint32_t i = 0; i < x_full_bytes; ++i) {
+        for (std::uint32_t i = 0; i < x_words; ++i) {
             const std::uint32_t actions = x_actions_word(x_row, i, dst_x_byte, deliver);
             *out++ = pending | (actions << shift);
             pending = actions >> (32 - shift);
         }
     }
 
-    // The X map's last 1-3 actions join the pending bytes, which may then fill a word.
+    // Up to three pending bytes and three final X bytes can produce at most one full word.
+    // store_last_bytes ignores any padding from the last packed X byte.
     std::uint32_t pending_bytes = shift / 8;
-    const std::uint32_t x_last_codes = x_size % Routing2DCodec::ACTIONS_PER_BYTE;
-    if (x_last_codes != 0) {
-        const std::uint32_t actions = x_actions_word(x_row, x_full_bytes, dst_x_byte, deliver);
+    const std::uint32_t x_tail_bytes = x_size % Routing2DCodec::ACTIONS_PER_BYTE;
+    if (x_tail_bytes != 0) {
+        const std::uint32_t actions = x_actions_word(x_row, x_words, dst_x_byte, deliver);
         pending |= actions << shift;
-        pending_bytes += x_last_codes;
+        pending_bytes += x_tail_bytes;
         if (pending_bytes >= sizeof(std::uint32_t)) {  // only when the Y map left bytes pending, so shift is 8..24
             *out++ = pending;
             pending = actions >> (32 - shift);
