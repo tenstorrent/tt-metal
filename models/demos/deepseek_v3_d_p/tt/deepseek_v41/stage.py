@@ -9,6 +9,7 @@ from loguru import logger
 
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 
 from .attention import FlashAttention
 from .bfp4 import bfp4_round_trip
@@ -78,5 +79,5 @@ class FlashStage:
         gathered = history.write(bfp4_round_trip(kv), keys, metadata)
         self.served.history(KV_HEAD, metadata, history.active_kv, gathered)
         if on_ready is not None:
-            for layer in range(KV_HEAD, 40):
-                on_ready(layer)
+            # The remaining logical layers all become ready at this publication.
+            on_ready(KV_HEAD, tuple(range(KV_HEAD + 1, FlashConfig.NUM_LAYERS)))
