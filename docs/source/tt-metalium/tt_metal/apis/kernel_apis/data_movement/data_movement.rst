@@ -43,6 +43,7 @@ Data Movement APIs
   noc_async_full_barrier
   noc_async_read_barrier_with_trid
   noc_async_write_barrier_with_trid
+  reset_noc_trid_barrier_counter
   noc_async_writes_flushed
   noc_async_write_flushed_with_trid
   noc_async_posted_writes_flushed
