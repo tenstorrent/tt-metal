@@ -306,7 +306,7 @@ def test_sc1_host_probes(mesh_device, monkeypatch):
         elif request >= warmup and (i + 1) % 32 == 0:
             print(f"[SC1] probes {i+1}/{count}", flush=True)
     raw = dict(
-        components=clock.data,
+        components=clock.read(),
         revision=source,
         source=path.name,
         sha256=digest,

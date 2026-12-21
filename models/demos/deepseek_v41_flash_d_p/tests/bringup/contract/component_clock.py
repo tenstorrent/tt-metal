@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Investigation only. Timed spans are synchronized host intervals, including dispatch and exit fence."""
+"""Investigation only. Device wall-clock spans include queue stalls and timestamp marker overhead."""
 
 from contextlib import contextmanager
 from time import perf_counter_ns
@@ -9,10 +9,14 @@ from time import perf_counter_ns
 import pytest
 
 import ttnn
-from models.demos.deepseek_v41_flash_d_p.tt import history_gather, single_gather
+from models.demos.deepseek_v41_flash_d_p.tt import gather_hide, history_gather, single_gather
 from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 PROBES = (0, 9, 19, 50, 101, 203)
+
+
+class Timeline(gather_hide.Stamps):
+    SLOTS = 8192
 
 
 class ComponentClock:
@@ -42,28 +46,48 @@ class ComponentClock:
             },
             "spans": {},
             "host_wait_ms": [],
-            "idle_fences_ns": [],
+            "calibration": [],
         }
         self.in_engine = False
 
-    def fence(self):
+        self.timeline = Timeline(mesh, None)
+        self.mark()  # Compile before warmup.
+        self.calibrate()
+
+    def mark(self):
+        assert self.timeline.n < self.timeline.SLOTS
+        return self.timeline("compute")
+
+    def calibrate(self):
+        # Outside timed submissions. Bound clock conversion against host monotonic time over the run.
         ttnn.synchronize_device(self.mesh)
-        return perf_counter_ns()
+        start = perf_counter_ns()
+        slots = [self.mark() for _ in range(65)]
+        ttnn.synchronize_device(self.mesh)
+        self.data["calibration"].append((start, slots, perf_counter_ns()))
+
+    def read(self):
+        self.calibrate()
+        chips = [row[: self.timeline.n].tolist() for row in self.timeline.read()]
+        assert len(chips) == 32
+        assert all(0 < row[0] and all(a < b for a, b in zip(row, row[1:])) for row in chips)
+        self.data["chip_cycles"] = chips
+        return self.data
 
     def wrap(self, name, fn, *, engine=False):
         def run(*args, **kwargs):
             if self.in_engine:
                 return fn(*args, **kwargs)
-            # Never issue a mesh fence between the live gather engine's launch and STOP.
+            # Never enqueue a marker between the live gather engine's launch and STOP.
             if engine and not args[0].live():
                 return fn(*args, **kwargs)
             self.in_engine = engine
             try:
                 before = perf_counter_ns()
-                start = self.fence()
+                start = self.mark()
                 out = fn(*args, **kwargs)
                 returned = perf_counter_ns()
-                end = self.fence()
+                end = self.mark()
                 self.spans.append((len(self.received), name, before, start, returned, end))
                 return out
             finally:
@@ -75,11 +99,6 @@ class ComponentClock:
     def measure(self, chunk):
         self.spans = []
         self.data["spans"][chunk] = self.spans
-        last = self.fence()
-        for _ in range(16):
-            now = self.fence()
-            self.data["idle_fences_ns"].append(now - last)
-            last = now
         with pytest.MonkeyPatch.context() as patch:
 
             def methods(obj, names, prefix):
@@ -99,7 +118,15 @@ class ComponentClock:
                 full = block.part == "full"
                 steps = block._lean_overrides() if full else block.fns
                 for key, fn in steps.items():
-                    if key not in ("router", "shared_expert", "moe_add", "attn_collapse", "ffn_collapse"):
+                    if key not in (
+                        "router",
+                        "shared_expert",
+                        "moe_add",
+                        "attn_collapse",
+                        "ffn_collapse",
+                        "ffn_hc",
+                        "ffn_norm",
+                    ):
                         patch.setitem(steps, key, self.wrap("step." + key, fn))
                 if full:
                     methods(block.attention, "_window_region _compressed _index_region _q _sdpa _out", "attn.")
