@@ -14,6 +14,8 @@
 #include <algorithm>
 #include <chrono>
 #include <exception>
+#include <filesystem>
+#include <unistd.h>
 #include <limits>
 #include <random>
 #include <stdexcept>
@@ -798,6 +800,22 @@ TEST_F(IdleEthernetHDSocketTest, Loopback) {
     if (!ran) {
         GTEST_SKIP() << "No MMIO device has an idle Ethernet core";
     }
+}
+
+// A descriptor file carries its endpoint's core type to the connector.
+TEST(HDSocketDescriptorTest, CarriesCoreType) {
+    const auto path = std::filesystem::temp_directory_path() / fmt::format("tt_hd_desc_{}.bin", ::getpid());
+    for (const CoreType core_type : {CoreType::WORKER, CoreType::ETH}) {
+        HDSocketDescriptor desc;
+        desc.socket_type = "h2d";
+        desc.core_y = 3;
+        desc.core_type = core_type;
+        desc.write_to_file(path.string());
+        const HDSocketDescriptor read = HDSocketDescriptor::read_from_file(path.string());
+        EXPECT_EQ(read.core_type, core_type);
+        EXPECT_EQ(read.core_y, desc.core_y);
+    }
+    std::filesystem::remove(path);
 }
 
 TEST_F(HDSocketFixture, H2DSocketExternalL1) {
