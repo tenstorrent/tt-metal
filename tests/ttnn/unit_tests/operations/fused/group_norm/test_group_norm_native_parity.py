@@ -760,6 +760,32 @@ def test_sharded_interleaved_fallback_affine(device, shape, G, shard, grid, layo
     )
 
 
+def test_sharded_fallback_extra_width_padding_refused(device, expect_error):
+    """A sharded input may pad its width past its layout's own. The DRAM copy of the interleaved fallback keeps that
+    padding, which the interleaved kernels cannot read, so such an input is refused when it needs the fallback."""
+    torch.manual_seed(0)
+    full = (3 * torch.randn(1, 1, 64, 128) + 5).to(torch.bfloat16)
+    tt_full = ttnn.from_torch(full, dtype=BF16, layout=TILE, device=device)
+    tt_x = ttnn.to_memory_config(tt_full, _rm_shard_config((64, 64), (2, 1), BLOCK))
+    tt_x = ttnn.reshape(tt_x, ttnn.Shape([1, 1, 64, 96]), ttnn.Shape([1, 1, 64, 128]))
+    assert list(tt_x.padded_shape) == [1, 1, 64, 128]
+    x = full[..., :96]
+
+    # 48 groups run on the sharded kernels, which read the padded shard as it is.
+    out = ttnn.group_norm(tt_x, 48, epsilon=EPS, inplace=False)
+    check_output(
+        out,
+        torch_group_norm(x, 48, eps=EPS),
+        shape=[1, 1, 64, 96],
+        dtype=BF16,
+        expected_layout=TILE,
+        tolerance=TOLERANCES[BF16],
+    )
+    # 96 groups put 64 in one shard, more than a statistic unit holds, so the call needs the fallback.
+    with expect_error(ValueError, "width padding"):
+        ttnn.group_norm(tt_x, 96, epsilon=EPS, inplace=False)
+
+
 def test_sharded_fallback_native_call(device):
     """native test_group_norm_channels_not_multiple_of_32[row_major_sharded-4-1], called as native did."""
     C = 4
