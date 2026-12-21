@@ -13,9 +13,6 @@ namespace {
 
 namespace cb = ttml::metal::ops::relay_sdpa_bw::cb;
 using ttml::metal::ops::relay_sdpa_bw::BlockPair;
-using ttml::metal::ops::relay_sdpa_bw::kHeadCarryIn;
-using ttml::metal::ops::relay_sdpa_bw::kHeadCarryOut;
-using ttml::metal::ops::relay_sdpa_bw::kHeadSeeded;
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
 
@@ -165,13 +162,15 @@ void publish_endpoint(uint32_t c, uint32_t t, uint32_t s, uint64_t endpoint_mcas
 }  // namespace
 
 void kernel_main() {
-    constexpr uint32_t kHeadsArg = 5U;
     const uint32_t c = get_arg_val<uint32_t>(0);
     const uint32_t x0 = get_arg_val<uint32_t>(1);
     const uint32_t y0 = get_arg_val<uint32_t>(2);
     const uint32_t x1 = get_arg_val<uint32_t>(3);
     const uint32_t y1 = get_arg_val<uint32_t>(4);
-    const uint32_t heads = get_arg_val<uint32_t>(kHeadsArg);
+    const uint32_t first_kv = get_arg_val<uint32_t>(5);
+    const uint32_t num_kv = get_arg_val<uint32_t>(6);
+    const uint32_t kv_stride = get_arg_val<uint32_t>(7);
+    const uint32_t group_size = get_arg_val<uint32_t>(8);
 
     const auto key = TensorAccessor(kKeyArgs, get_common_arg_val<uint32_t>(0));
     const auto value = TensorAccessor(kValueArgs, get_common_arg_val<uint32_t>(1));
@@ -187,34 +186,33 @@ void kernel_main() {
     init_constant_tiles();
 
     uint32_t s = 0U;
-    for (uint32_t n = 0U; n < heads; ++n) {
-        const uint32_t arg = kHeadsArg + 1U + 3U * n;
-        const uint32_t key_base = get_arg_val<uint32_t>(arg) * kSeqTiles * Wt;
-        const uint32_t grad_base = get_arg_val<uint32_t>(arg + 1U) * kSeqTiles * Wt;
-        const uint32_t flags = get_arg_val<uint32_t>(arg + 2U);
-        const bool seeded = (flags & kHeadSeeded) != 0U;
-        const bool carry_in = (flags & kHeadCarryIn) != 0U;
-        const bool carry_out = (flags & kHeadCarryOut) != 0U;
-        for (uint32_t t = 0U; t <= kSched.last_step(); ++t, ++s) {
-            const BlockPair p = kSched.pair(c, t);
-            const uint32_t column_offset = (p.j - 1U) * kRowTiles;
-            const uint32_t grad_start = grad_base + column_offset;
-            bool pending_seed = false;
-            if ((t == 0U && !carry_in) || kSched.changes_column(c, t)) {
-                load_kv_column(key, value, key_base + column_offset);
-                pending_seed = seeded || kSched.revisits_column(c, t);
-            }
-            prepare_statistics(p.i, t, s, block_base, stats_dram_base);
-            if (pending_seed) {
-                load_grad_seeds(grad_key, grad_value, grad_start);
-            }
-            if (t > 0U && c <= 2U) {
-                publish_endpoint(c, t, s, endpoint_mcast_addr);
-            }
-            if ((t == kSched.last_step() && !carry_out) ||
-                (t < kSched.last_step() && kSched.changes_column(c, t + 1U))) {
-                write_tiles_by_row(cb_grad_value_out, grad_value, grad_start, kRowTiles, grad_bytes, kRowTiles);
-                write_tiles_by_row(cb_grad_key_out, grad_key, grad_start, kRowTiles, grad_bytes, kRowTiles);
+    for (uint32_t r = 0U, kv = first_kv; r < num_kv; ++r, kv += kv_stride) {
+        const uint32_t kv_base = kv * kSeqTiles * Wt;
+        for (uint32_t gi = 0U; gi < group_size; ++gi) {
+            const bool seeded = gi > 0U;
+            const bool carry_in = gi > 0U;
+            const bool carry_out = gi + 1U < group_size;
+            for (uint32_t t = 0U; t <= kSched.last_step(); ++t, ++s) {
+                const BlockPair p = kSched.pair(c, t);
+                const uint32_t column_offset = (p.j - 1U) * kRowTiles;
+                const uint32_t grad_start = kv_base + column_offset;
+                bool pending_seed = false;
+                if ((t == 0U && !carry_in) || kSched.changes_column(c, t)) {
+                    load_kv_column(key, value, grad_start);
+                    pending_seed = seeded || kSched.revisits_column(c, t);
+                }
+                prepare_statistics(p.i, t, s, block_base, stats_dram_base);
+                if (pending_seed) {
+                    load_grad_seeds(grad_key, grad_value, grad_start);
+                }
+                if (t > 0U && c <= 2U) {
+                    publish_endpoint(c, t, s, endpoint_mcast_addr);
+                }
+                if ((t == kSched.last_step() && !carry_out) ||
+                    (t < kSched.last_step() && kSched.changes_column(c, t + 1U))) {
+                    write_tiles_by_row(cb_grad_value_out, grad_value, grad_start, kRowTiles, grad_bytes, kRowTiles);
+                    write_tiles_by_row(cb_grad_key_out, grad_key, grad_start, kRowTiles, grad_bytes, kRowTiles);
+                }
             }
         }
     }

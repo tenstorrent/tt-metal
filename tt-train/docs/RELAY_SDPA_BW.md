@@ -116,10 +116,10 @@ Because groups are axis-aligned rectangles and `find_relay_plan` picks the large
 
 One core group of `C` cores processes one `(batch, query_head)` slice in `T + 1` steps. A real input has `B * H` query heads sharing `B * Hk` KV heads (`group_size = H / Hk`; standard MHA has `Hk = H`), while the chip fits `capacity` independent core groups side by side (§3).
 
-`relay_assign_heads` (`relay_layout.cpp`) handles this in two layers — **parallel across groups, sequential within a group**:
+`relay_assign_groups` (`relay_layout.cpp`) handles this in two layers — **parallel across groups, sequential within a group**:
 
 1. **Across groups (space):** Distribute the `B * Hk` KV heads round-robin across `groups = min(capacity, B * Hk)` core groups, so all active groups run in parallel with zero cross-group communication.
-2. **Within each group (time):** Every KV head assigned to a group brings all `H / Hk` of its query heads with it, placed consecutively in that group's work list. The group loops over its assigned query heads back-to-back inside a single kernel launch.
+2. **Within each group (time):** Each group `g` receives four O(1) strided parameters (`first_kv = g`, `num_kv = ceil((B * Hk - g) / groups)`, `kv_stride = groups`, `group_size = H / Hk`) in its runtime args and loops over `kv = first_kv + r * kv_stride` and `gi ∈ [0, group_size)`, computing `bh = kv * group_size + gi` directly inside the kernels. Because runtime arg count is constant (9 uint32s on reader/writer, 3 on compute), there is no per-group head limit.
 
 For example, with `B = 2, H = 8, Hk = 4` (8 KV heads, 2 query heads each = 16 query heads total) on a grid with `capacity = 3` groups:
 
@@ -133,15 +133,15 @@ Group 2:  [KV 2: Q4, Q5]  →  [KV 5: Q10, Q11]                      (4 heads)
 
 ### 4.2 GQA Without Atomics or Workspace Buffers
 
-In GQA, multiple query heads (`group_size = H / Hk`) share one KV head and must sum their contributions into the same `(dK, dV)` slice. Because `relay_assign_heads` assigns all query heads of a KV head **consecutively to the same core group**, no two core groups ever write the same `(dK, dV)` memory — avoiding both DRAM atomics and post-kernel partial-gradient reductions.
+In GQA, multiple query heads (`group_size = H / Hk`) share one KV head and must sum their contributions into the same `(dK, dV)` slice. Because `relay_assign_groups` assigns all query heads of a KV head **consecutively to the same core group**, no two core groups ever write the same `(dK, dV)` memory — avoiding both DRAM atomics and post-kernel partial-gradient reductions.
 
-Each slot `n` in a group's head list carries three bitflags (`head_flags` in `relay_sdpa_bw_program_factory.cpp`):
+Within each KV head's inner loop `gi ∈ [0, group_size)`, writer and compute derive the three boundary conditions directly from `gi`:
 
-| Flag | Meaning |
-|---|---|
-| `kHeadSeeded` | Not the first query head for this KV head (`gi > 0`): DRAM already holds partial `dK, dV` from earlier query heads. |
-| `kHeadCarryIn` | Slot `n - 1` on this group shares the same KV head (`grad_head`). |
-| `kHeadCarryOut` | Slot `n + 1` on this group shares the same KV head (`grad_head`). |
+| Condition | Expression | Meaning |
+|---|---|---|
+| `seeded` | `gi > 0` | Not the first query head for this KV head: DRAM already holds partial `dK, dV` from earlier query heads. |
+| `carry_in` | `gi > 0` | Previous iteration on this group shared the same KV head. |
+| `carry_out` | `gi + 1 < group_size` | Next iteration on this group shares the same KV head. |
 
 #### In-L1 Boundary Carry-Over
 
@@ -241,7 +241,7 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 | `.../device/relay_schedule.hpp` | Integer-only `constexpr RelaySchedule` shared identically by host and all 3 kernels |
 | `.../device/relay_layout.{hpp,cpp}` | CB inventory & L1 sizing, `Bt` & rectangle planner, serpentine core coordinates, GQA head assignment |
 | `.../device/relay_sdpa_bw_device_operation.{hpp,cpp}` | TTNN device operation validation, output tensor specs (`FLOAT32` `dQ, dK, dV`), launch |
-| `.../device/relay_sdpa_bw_program_factory.{hpp,cpp}` | Program descriptor assembly, per-group runtime args, GQA flags, `override_runtime_arguments` |
+| `.../device/relay_sdpa_bw_program_factory.{hpp,cpp}` | Program descriptor assembly, per-group strided runtime args, `override_runtime_arguments` |
 | `.../device/kernels/dataflow/relay_dataflow_utils.hpp` | Transposed causal mask fill, FP32 → `(hi, lo)` BF16 statistic split/expand, page read/write helpers |
 | `.../device/kernels/dataflow/relay_sdpa_bw_reader.cpp` | `RISCV_1 / NOC_1` row-packet relay, DRAM loads/spills, `E1`/`E2` waits, credit flow control, prefetch |
 | `.../device/kernels/dataflow/relay_sdpa_bw_writer.cpp` | `RISCV_0 / NOC_0` `K/V` loads, stat gather/expand, deferred `dK/dV` seeds, flushes, `E1`/`E2` multicast |
@@ -255,4 +255,3 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 - **Mask:** Causal lower-triangular attention only.
 - **Tensors:** `Q, K, V, dO, O` are BF16 interleaved `TILE` with tile-only padding; `intermediates` (`L`) is FP32 `(B, H, S, 32)`; outputs `dQ, dK, dV` are FP32.
 - **Sequence & head dim:** `d % 32 == 0`, `S = 2 * C * Bt * 32` with `Bt ∈ {1, 2, 4}`, `C ≥ 2`, and `C` factorable into a rectangle fitting the compute grid `(gx, gy)`. This gives a single-pass ceiling of `S ≤ 256 · gx · gy` (`30,720` on `12×10`, `28,160` on `11×10`; `S = 32,768` exceeds single-pass capacity).
-- **Per-group head limit:** Each core group's assigned query heads must satisfy `6 + 3 * heads ≤ max_runtime_args` (writer runtime-arg budget).

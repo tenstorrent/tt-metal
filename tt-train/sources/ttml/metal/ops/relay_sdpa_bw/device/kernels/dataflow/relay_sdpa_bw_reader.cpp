@@ -46,7 +46,6 @@ constexpr uint32_t kStatBlockBytes = relay_dataflow::kStatBlockBytes;
 constexpr RelaySchedule kSchedule(kCores);
 constexpr uint32_t kT = kSchedule.T();
 constexpr uint32_t kLastStep = kSchedule.last_step();
-constexpr uint32_t kHeadsArg = 5U;
 
 constexpr uint32_t ready_sem_id(uint32_t slot) {
     return slot == 0U ? kReady0Sem : kReady1Sem;
@@ -61,6 +60,10 @@ struct Core {
     uint32_t prev_y;
     uint32_t next_x;
     uint32_t next_y;
+    uint32_t first_kv;
+    uint32_t num_kv;
+    uint32_t kv_stride;
+    uint32_t group_size;
     uint32_t last_step;
 };
 
@@ -102,6 +105,10 @@ RowTensors<Q, O, L, D, G> make_row_tensors(Q query, O grad_output, L lse, D row_
 
 Core read_core_args() {
     const uint32_t id = get_arg_val<uint32_t>(0);
+    const uint32_t first_kv = get_arg_val<uint32_t>(5);
+    const uint32_t num_kv = get_arg_val<uint32_t>(6);
+    const uint32_t kv_stride = get_arg_val<uint32_t>(7);
+    const uint32_t group_size = get_arg_val<uint32_t>(8);
     return {
         id,
         kSchedule.prev_neighbor(id),
@@ -109,11 +116,11 @@ Core read_core_args() {
         get_arg_val<uint32_t>(2),
         get_arg_val<uint32_t>(3),
         get_arg_val<uint32_t>(4),
-        get_arg_val<uint32_t>(kHeadsArg) * (kLastStep + 1U) - 1U};
-}
-
-uint32_t query_head(uint32_t n) {
-    return get_arg_val<uint32_t>(kHeadsArg + 1U + n);
+        first_kv,
+        num_kv,
+        kv_stride,
+        group_size,
+        num_kv * group_size * (kLastStep + 1U) - 1U};
 }
 
 Layout capture_layout() {
@@ -345,15 +352,19 @@ void kernel_main() {
 
     bool prefetched = false;
     uint32_t s = 0U;
-    for (uint32_t n = 0U; s <= core.last_step; ++n) {
-        const uint32_t bh = query_head(n);
-        const uint32_t next_bh = s + kLastStep < core.last_step ? query_head(n + 1U) : bh;
-        for (uint32_t t = 0U; t <= kLastStep; ++t, ++s) {
-            const uint32_t i = kSchedule.pair(core.id, t).i;
-            receive_packet(rows, layout, bh, i, t, s, prefetched);
-            prefetched = prefetch_next_packet(rows, core, layout, t, s, t == kLastStep ? next_bh : bh);
-            send_packet(rows, core, layout, bh, i, t, s);
-            release_slot(core, s);
+    for (uint32_t r = 0U, kv = core.first_kv; r < core.num_kv; ++r, kv += core.kv_stride) {
+        for (uint32_t gi = 0U; gi < core.group_size; ++gi) {
+            const uint32_t bh = kv * core.group_size + gi;
+            const uint32_t next_bh =
+                gi + 1U < core.group_size ? bh + 1U
+                                          : (r + 1U < core.num_kv ? (kv + core.kv_stride) * core.group_size : bh);
+            for (uint32_t t = 0U; t <= kLastStep; ++t, ++s) {
+                const uint32_t i = kSchedule.pair(core.id, t).i;
+                receive_packet(rows, layout, bh, i, t, s, prefetched);
+                prefetched = prefetch_next_packet(rows, core, layout, t, s, t == kLastStep ? next_bh : bh);
+                send_packet(rows, core, layout, bh, i, t, s);
+                release_slot(core, s);
+            }
         }
     }
     noc_async_write_barrier();

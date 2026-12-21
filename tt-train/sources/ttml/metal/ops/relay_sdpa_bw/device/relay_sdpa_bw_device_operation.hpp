@@ -13,7 +13,7 @@
 
 namespace ttml::metal::ops::relay_sdpa_bw::device {
 
-// Validates query, key, layout fit, and runtime-arg head load (shared by relay_sdpa_bw and device op).
+// Validates query, key, and layout fit (shared by relay_sdpa_bw and device op).
 void validate_relay_plan_inputs(
     const ttnn::Tensor& query, const ttnn::Tensor& key, std::optional<uint32_t> block_tiles);
 
@@ -33,7 +33,7 @@ struct RelaySDPABackwardDeviceOperation {
 
 namespace ttnn::prim {
 
-// All query heads in one launch, each core group running its assigned KV heads in turn (relay_assign_heads). dK, dV
+// All query heads in one launch, each core group running its assigned KV heads in turn (relay_assign_groups). dK, dV
 // have the shape of key and value, (B, Hk, S, d).
 ttml::metal::ops::relay_sdpa_bw::device::RelaySDPABackwardDeviceOperation::tensor_return_value_t ttml_relay_sdpa_bw(
     const ttnn::Tensor& query,

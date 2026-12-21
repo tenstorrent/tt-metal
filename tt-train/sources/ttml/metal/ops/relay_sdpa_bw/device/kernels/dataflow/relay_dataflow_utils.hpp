@@ -41,7 +41,7 @@ inline uint32_t column0_index(uint32_t r) {
 
 // Compute forms S^T, so the diagonal tile is live where the key index (row) is at most the query index (column).
 inline void fill_transposed_causal_mask_tile(uint32_t l1_addr) {
-    uint16_t* p = reinterpret_cast<uint16_t*>(l1_addr);
+    volatile tt_l1_ptr uint16_t* p = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(l1_addr);
     for (uint32_t face = 0; face < 4U; ++face) {
         const uint32_t row0 = face >= 2U ? kFaceRows : 0U;
         const uint32_t col0 = (face & 1U) != 0U ? kFaceRows : 0U;
@@ -59,7 +59,7 @@ using ttml::metal::ops::relay_sdpa_bw::split_statistic;
 inline void gather_statistic_block(uint32_t seed_l1, uint32_t d_l1, uint32_t block_l1) {
     volatile tt_l1_ptr uint32_t* seed = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(seed_l1);
     volatile tt_l1_ptr uint32_t* d = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(d_l1);
-    uint16_t* h = reinterpret_cast<uint16_t*>(block_l1);
+    volatile tt_l1_ptr uint16_t* h = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(block_l1);
     for (uint32_t r = 0; r < kTileRows; ++r) {
         const uint32_t idx = column0_index(r);
         uint16_t hi = 0U;
@@ -78,14 +78,14 @@ inline void gather_statistic_block(uint32_t seed_l1, uint32_t d_l1, uint32_t blo
 inline void expand_statistic_block(
     uint32_t block_l1, uint32_t seed_hi, uint32_t neg_d_hi, uint32_t seed_lo, uint32_t neg_d_lo) {
     volatile tt_l1_ptr uint32_t* w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(block_l1);
-    uint32_t* sh0 = reinterpret_cast<uint32_t*>(seed_hi);
-    uint32_t* sh1 = sh0 + kFaceElems / 2U;
-    uint32_t* dh0 = reinterpret_cast<uint32_t*>(neg_d_hi);
-    uint32_t* dh1 = dh0 + kFaceElems / 2U;
-    uint32_t* sl0 = reinterpret_cast<uint32_t*>(seed_lo);
-    uint32_t* sl1 = sl0 + kFaceElems / 2U;
-    uint32_t* dl0 = reinterpret_cast<uint32_t*>(neg_d_lo);
-    uint32_t* dl1 = dl0 + kFaceElems / 2U;
+    volatile tt_l1_ptr uint32_t* sh0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(seed_hi);
+    volatile tt_l1_ptr uint32_t* sh1 = sh0 + kFaceElems / 2U;
+    volatile tt_l1_ptr uint32_t* dh0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_d_hi);
+    volatile tt_l1_ptr uint32_t* dh1 = dh0 + kFaceElems / 2U;
+    volatile tt_l1_ptr uint32_t* sl0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(seed_lo);
+    volatile tt_l1_ptr uint32_t* sl1 = sl0 + kFaceElems / 2U;
+    volatile tt_l1_ptr uint32_t* dl0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(neg_d_lo);
+    volatile tt_l1_ptr uint32_t* dl1 = dl0 + kFaceElems / 2U;
     for (uint32_t r = 0; r < kFaceRows / 2U; ++r) {
         sh0[r] = w[r];
         sh1[r] = w[8U + r];

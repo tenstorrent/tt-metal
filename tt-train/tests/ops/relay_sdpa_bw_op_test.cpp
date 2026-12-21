@@ -253,14 +253,28 @@ std::array<RelayError, 3> relay_errors(
     return errors;
 }
 
-std::array<RelayError, 3> relay_expect_close(const HostGrads& got, const std::array<std::vector<double>, 3>& ref) {
+std::array<RelayError, 3> relay_expect_close(
+    const HostGrads& got,
+    const std::array<std::vector<double>, 3>& ref,
+    double max_rel_bar = kMaxRel,
+    double rel_l2_bar = kRelL2) {
     const auto errors = relay_errors(got, ref, "relay");
     for (std::size_t g = 0; g < 3; ++g) {
         EXPECT_TRUE(std::isfinite(errors[g].max_rel) && std::isfinite(errors[g].rel_l2)) << kGradNames[g];
-        EXPECT_LT(errors[g].max_rel, kMaxRel) << kGradNames[g];
-        EXPECT_LT(errors[g].rel_l2, kRelL2) << kGradNames[g];
+        EXPECT_LT(errors[g].max_rel, max_rel_bar) << kGradNames[g];
+        EXPECT_LT(errors[g].rel_l2, rel_l2_bar) << kGradNames[g];
     }
     return errors;
+}
+
+void relay_expect_no_worse_than_sdpa_bw(
+    const std::array<RelayError, 3>& ours, const RelayProblem& problem, const std::array<std::vector<double>, 3>& ref) {
+    const auto base = relay_errors(relay_read(sdpa_bw_run(problem)), ref, "sdpa_bw");
+    for (std::size_t g = 0; g < 3; ++g) {
+        ASSERT_TRUE(std::isfinite(base[g].rel_l2) && std::isfinite(base[g].max_rel)) << kGradNames[g];
+        EXPECT_LE(ours[g].rel_l2, kVsSdpaBw * base[g].rel_l2 + 1e-4) << kGradNames[g];
+        EXPECT_LE(ours[g].max_rel, kVsSdpaBw * base[g].max_rel + 1e-4) << kGradNames[g];
+    }
 }
 
 enum class RelayBar { Fp64, Fp64AndSdpaBw };
@@ -298,12 +312,7 @@ void relay_check_against_fp64(const RelayShape& s, RelayBar bar = RelayBar::Fp64
     if (bar == RelayBar::Fp64) {
         return;
     }
-    const auto base = relay_errors(relay_read(sdpa_bw_run(problem)), ref, "sdpa_bw");
-    for (std::size_t g = 0; g < 3; ++g) {
-        ASSERT_TRUE(std::isfinite(base[g].rel_l2) && std::isfinite(base[g].max_rel)) << kGradNames[g];
-        EXPECT_LE(ours[g].rel_l2, kVsSdpaBw * base[g].rel_l2 + 1e-4) << kGradNames[g];
-        EXPECT_LE(ours[g].max_rel, kVsSdpaBw * base[g].max_rel + 1e-4) << kGradNames[g];
-    }
+    relay_expect_no_worse_than_sdpa_bw(ours, problem, ref);
 }
 
 void relay_expect_bitwise(const HostGrads& expected, const HostGrads& actual, const std::string& label) {
@@ -382,7 +391,7 @@ INSTANTIATE_TEST_SUITE_P(
     [](const ::testing::TestParamInfo<RelayShapeCase>& info) { return info.param.name; });
 
 TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
-    // B = 2, G = 3 exercises batched multi-head GQA with a middle slot (kHeadSeeded | kHeadCarryIn | kHeadCarryOut).
+    // B = 2, G = 3 exercises batched multi-head GQA with a middle query head (gi = 1: seeded, carry_in, carry_out).
     const RelayShape s{.B = 2, .H = 3, .S = 512, .d = 64, .block_tiles = std::nullopt, .Hk = 1};
     const auto& device = ttml::autograd::ctx().get_device();
     const auto pick = [&](uint32_t seq_len, std::optional<uint32_t> head_dim = std::nullopt) {
@@ -413,11 +422,15 @@ TEST_F(RelaySdpaBwTest, ZeroGradOutputAndPeakedScoresMatchFp64) {
     }
 
     // Wider Q/K range produces peaked softmax rows and larger |score_seed| / |D| magnitudes.
+    // Upstream BF16 attn_output quantization and sdpa_fw LSE TF32 truncation add ~3e-3..6e-3 max_rel
+    // floor on peaked rows, so check both an absolute ceiling and parity against sdpa_bw.
     const auto peaked_p = relay_problem(s, kSeed + 7U, /*qk_bound=*/3.0F);
     const auto peaked_grads = relay_run(peaked_p, s.block_tiles);
     const auto peaked_host = relay_read(peaked_grads);
     relay_check_output_contract(peaked_grads, peaked_host, peaked_p);
-    relay_expect_close(peaked_host, relay_reference_fp64(peaked_p));
+    const auto peaked_ref = relay_reference_fp64(peaked_p);
+    const auto peaked_ours = relay_expect_close(peaked_host, peaked_ref, /*max_rel_bar=*/1e-2, /*rel_l2_bar=*/kRelL2);
+    relay_expect_no_worse_than_sdpa_bw(peaked_ours, peaked_p, peaked_ref);
 }
 
 TEST_F(RelaySdpaBwTest, BackToBackLaunchesAreBitwiseIdentical) {
@@ -438,34 +451,38 @@ TEST(RelaySdpaBwAssignmentTest, GqaHeadsNeverRaceAndSeedsComeFromTheSameGroup) {
             for (uint32_t G = 1U; G <= 8U; ++G) {
                 for (uint32_t cap = 1U; cap <= 40U; ++cap) {
                     const uint32_t H = Hk * G;
-                    const auto groups = device::relay_assign_heads(cap, B, H, Hk);
-                    ASSERT_LE(groups.size(), cap);
+                    const auto groups = device::relay_assign_groups(cap, B, H, Hk);
+                    ASSERT_EQ(groups.size(), std::min(cap, B * Hk));
                     std::vector<uint32_t> seen(B * H, 0U);
                     std::vector<uint32_t> owner(B * Hk, std::numeric_limits<uint32_t>::max());
-                    std::size_t rounds = 0U;
                     for (uint32_t g = 0U; g < groups.size(); ++g) {
-                        rounds = std::max(rounds, groups[g].size());
-                        for (const auto& slot : groups[g]) {
-                            ASSERT_EQ(slot.query_head / H, slot.key_head / Hk);
-                            ASSERT_EQ(slot.query_head % H / G, slot.key_head % Hk);
-                            ASSERT_EQ(slot.grad_head, slot.key_head);
-                            ++seen[slot.query_head];
-                            const uint32_t prev = owner[slot.grad_head];
-                            ASSERT_EQ(slot.seeded, prev != std::numeric_limits<uint32_t>::max());
-                            ASSERT_TRUE(!slot.seeded || prev == g);
-                            owner[slot.grad_head] = g;
+                        const auto& grp = groups[g];
+                        ASSERT_EQ(grp.first_kv, g);
+                        ASSERT_EQ(grp.kv_stride, groups.size());
+                        ASSERT_EQ(grp.group_size, G);
+                        ASSERT_GT(grp.num_kv, 0U);
+                        for (uint32_t r = 0U, kv = grp.first_kv; r < grp.num_kv; ++r, kv += grp.kv_stride) {
+                            for (uint32_t gi = 0U; gi < grp.group_size; ++gi) {
+                                const uint32_t bh = kv * grp.group_size + gi;
+                                ASSERT_EQ(bh / H, kv / Hk);
+                                ASSERT_EQ((bh % H) / G, kv % Hk);
+                                ++seen[bh];
+                                const uint32_t prev = owner[kv];
+                                const bool seeded = gi > 0U;
+                                ASSERT_EQ(seeded, prev != std::numeric_limits<uint32_t>::max());
+                                ASSERT_TRUE(!seeded || prev == g);
+                                owner[kv] = g;
+                            }
                         }
                     }
-                    ASSERT_EQ(device::relay_max_group_heads(cap, B, H, Hk), static_cast<uint32_t>(rounds));
                     ASSERT_TRUE(std::all_of(seen.begin(), seen.end(), [](uint32_t n) { return n == 1U; }));
                 }
             }
         }
     }
-    EXPECT_THROW((void)device::relay_assign_heads(0U, 1U, 1U, 1U), std::runtime_error);
-    EXPECT_THROW((void)device::relay_assign_heads(4U, 0U, 1U, 1U), std::runtime_error);
-    EXPECT_THROW((void)device::relay_assign_heads(4U, 1U, 3U, 2U), std::runtime_error);
-    EXPECT_THROW((void)device::relay_max_group_heads(4U, 0U, 2U, 2U), std::runtime_error);
+    EXPECT_THROW((void)device::relay_assign_groups(0U, 1U, 1U, 1U), std::runtime_error);
+    EXPECT_THROW((void)device::relay_assign_groups(4U, 0U, 1U, 1U), std::runtime_error);
+    EXPECT_THROW((void)device::relay_assign_groups(4U, 1U, 3U, 2U), std::runtime_error);
 }
 
 TEST_F(RelaySdpaBwCacheTest, GqaCacheHitAcrossMultiKvRounds) {
@@ -638,7 +655,7 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
         [&] { (void)ttnn::prim::ttml_relay_sdpa_bw(big_q, big_q, big_q, big_q, big_stat, big_stat, 4U); },
         "does not fit block_tiles");
 
-    // Empty batch, host tensor, bad key rank, custom tile padding, and runtime-arg head cap.
+    // Empty batch, host tensor, bad key rank, custom tile padding, and unbounded head count per group.
     const auto valid_q = relay_empty(ttnn::Shape({1U, 1U, 128U, 64U}));
     const auto valid_stat = relay_empty(ttnn::Shape({1U, 1U, 128U, 32U}), tt::tt_metal::DataType::FLOAT32);
     const auto host_q = valid_q.cpu();
@@ -669,15 +686,12 @@ TEST_F(RelaySdpaBwTest, RejectsInvalidShapesAndLayouts) {
         },
         "padded shape");
 
+    // Strided O(1) runtime args impose no per-group head cap (e.g. 256 query heads on a single group).
     const auto auto_plan = device::find_relay_plan(ttml::autograd::ctx().get_device(), 4032U, 64U);
     ASSERT_TRUE(auto_plan.has_value());
-    const uint32_t max_h = auto_plan->capacity * device::kMaxHeadsPerGroup;
-    const auto boundary_q = relay_empty(ttnn::Shape({1U, max_h, 4032U, 64U}));
-    EXPECT_EQ(ttml::metal::relay_sdpa_bw_unsupported_reason(boundary_q, boundary_q, boundary_q), std::nullopt);
-    const auto hq = relay_empty(ttnn::Shape({1U, max_h + 1U, 4032U, 64U}));
-    const auto hs = relay_empty(ttnn::Shape({1U, max_h + 1U, 4032U, 32U}), tt::tt_metal::DataType::FLOAT32);
-    EXPECT_THAT(ttml::metal::relay_sdpa_bw_unsupported_reason(hq, hq, hq).value(), ::testing::HasSubstr("runtime-arg"));
-    expect_throw([&] { (void)ttml::metal::relay_sdpa_bw(hq, hq, hq, hq, hq, hs, auto_plan->block_tiles); }, "runtime args");
+    const auto large_q = relay_empty(ttnn::Shape({1U, 256U, 4032U, 64U}));
+    const auto large_kv = relay_empty(ttnn::Shape({1U, 1U, 4032U, 64U}));
+    EXPECT_EQ(ttml::metal::relay_sdpa_bw_unsupported_reason(large_q, large_kv, large_kv), std::nullopt);
 }
 
 TEST_F(RelaySdpaBwTest, RejectsInvalidDtypesStatsAndPreallocated) {

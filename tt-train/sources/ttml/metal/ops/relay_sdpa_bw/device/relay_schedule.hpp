@@ -44,12 +44,6 @@ constexpr uint32_t kNegDLo = 29U;         // c_29: 2 * Bt bf16 -D lo
 constexpr uint32_t kStatsReady = 31U;     // c_31: 2 token pages (reader -> writer)
 }  // namespace cb
 
-// Flags of a head in a core group's list. Heads that share a dK, dV slice run back to back, and every core ends a head
-// on the column it starts the next one with, so that column's K, V and running dK, dV stay in L1 across the boundary.
-constexpr uint32_t kHeadSeeded = 1U;
-constexpr uint32_t kHeadCarryIn = 2U;
-constexpr uint32_t kHeadCarryOut = 4U;
-
 struct BlockPair {
     uint32_t i;
     uint32_t j;
@@ -62,27 +56,37 @@ public:
     explicit constexpr RelaySchedule(uint32_t cores) : C_(cores) {
     }
 
+    // Number of cores in one relay group (cores are 1-indexed: 1..C).
     constexpr uint32_t C() const {
         return C_;
     }
+    // Number of sequence blocks along both Q and K/V axes (T = 2C, blocks are 1-indexed: 1..T).
     constexpr uint32_t T() const {
         return 2U * C_;
     }
+    // Odd modulus M = 2C + 1 of the schedule arithmetic, and the pair-sum of complementary columns {c, M - c}.
     constexpr uint32_t M() const {
         return 2U * C_ + 1U;
     }
+    // Final timestep index of one head (timesteps run 0..T, i.e. M = T + 1 total steps).
     constexpr uint32_t last_step() const {
         return T();
     }
 
+    // Core owning column j: core c holds complementary columns {c, M - c}, whose causal heights sum to M = T + 1
+    // (balancing every core to 1 block per timestep across all T + 1 steps).
     constexpr uint32_t owner(uint32_t j) const {
         return j < M() - j ? j : M() - j;
     }
 
+    // True on a causal diagonal block (i == j), where upper-triangle entries inside the block are masked out.
     constexpr bool is_masked_diagonal(BlockPair p) const {
         return p.i == p.j;
     }
 
+    // Causal (row i, col j) block pair executed by core c at timestep t.
+    // As t sweeps 0..T, residue m = (t + (C + 1) * c) mod M visits 0..M-1 once: m >= c runs column c (M - c steps)
+    // and m < c runs its complement M - c (c steps), covering 1 <= j <= i <= T with no two cores on the same row.
     constexpr BlockPair pair(uint32_t c, uint32_t t) const {
         const uint32_t m = (t + (C_ + 1U) * c) % M();
         if (m >= c) {
@@ -91,21 +95,24 @@ public:
         return {m + M() - c, M() - c};
     }
 
-    // j(i, t) = 2 (i - t) mod M when that residue is a causal column of row i.
+    // Inverse of pair() for row i: returns the column j hosting row i at timestep t, or kNoColumn if inactive.
+    // Since 2 * (C + 1) == 1 (mod M), solving i == t + (C + 1) * j (mod M) yields j = 2 * (i - t) mod M.
     constexpr uint32_t column_at(uint32_t i, uint32_t t) const {
         const uint32_t j = (2U * ((i + M() - t) % M())) % M();
         return j >= 1U && j <= i ? j : kNoColumn;
     }
 
+    // True if some core processes row i at timestep t.
     constexpr bool is_active(uint32_t i, uint32_t t) const {
         return column_at(i, t) != kNoColumn;
     }
 
+    // True when timestep t begins a contiguous active run ("streak") of row i, so its packet enters from DRAM.
     constexpr bool is_streak_start(uint32_t i, uint32_t t) const {
         return is_active(i, t) && (t == 0U || !is_active(i, t - 1U));
     }
 
-    // t_prev(i, t) = max{t' in A_i : t' < t}.
+    // Most recent active timestep of row i strictly before t: t_prev(i, t) = max{t' in A_i : t' < t}, or kNoTimestep.
     constexpr uint32_t prev_active(uint32_t i, uint32_t t) const {
         for (uint32_t s = t; s > 0U; --s) {
             if (is_active(i, s - 1U)) {
@@ -115,10 +122,14 @@ public:
         return kNoTimestep;
     }
 
+    // True when t starts a second (or later) streak for row i, so partial dQ_i spilled earlier must be reloaded from
+    // DRAM.
     constexpr bool is_later_streak_start(uint32_t i, uint32_t t) const {
         return is_streak_start(i, t) && prev_active(i, t) != kNoTimestep;
     }
 
+    // True if row i is processed again after timestep t (either forwarded at t + 1 or reloaded in a later streak).
+    // False only on row i's final visit, when dQ_i is transposed back to DRAM layout and written out permanently.
     constexpr bool has_later_active(uint32_t i, uint32_t t) const {
         for (uint32_t s = t + 1U; s <= last_step(); ++s) {
             if (is_active(i, s)) {
@@ -128,11 +139,12 @@ public:
         return false;
     }
 
-    // e(i, t): the endpoint whose inter-streak spill a later streak start waits for.
+    // e(i, t): snake endpoint (core 1 or 2) that spilled row i's partial dQ at prev_active(i, t).
     constexpr uint32_t spill_endpoint(uint32_t i, uint32_t t) const {
         return owner(column_at(i, prev_active(i, t)));
     }
 
+    // Minimum value of endpoint counter E_e guaranteeing row i's prior spill is in DRAM before reload.
     // The reload waits for E_e >= t_prev(i, t) + 1, not t: the row is inactive at t - 1.
     constexpr uint32_t endpoint_threshold(uint32_t i, uint32_t t) const {
         return prev_active(i, t) + 1U;
@@ -155,6 +167,7 @@ public:
         return prev == kNoCore ? r : prev;
     }
 
+    // True when core c switches between its two complementary columns {c, M - c} at timestep t.
     constexpr bool changes_column(uint32_t c, uint32_t t) const {
         return t > 0U && pair(c, t).j != pair(c, t - 1U).j;
     }
@@ -173,11 +186,14 @@ public:
     }
 
     // Parity snake: 2, 4, ..., 2 floor(C / 2), then 2 ceil(C / 2) - 1, ..., 3, 1.
+    // Because column_at(i, t) steps j by -2 (mod M) each timestep, consecutive owners along any streak are always
+    // adjacent indices k and k +/- 1 on this ordering (1-hop physical transfers), with cores 1 and 2 at the two ends.
     constexpr uint32_t snake_core_at(uint32_t k) const {
         const uint32_t evens = C_ / 2U;
         return k < evens ? 2U * (k + 1U) : 2U * (C_ - evens) - 1U - 2U * (k - evens);
     }
 
+    // Inverse of snake_core_at(): 0-based position k in [0, C - 1] of core c along the parity snake.
     constexpr uint32_t snake_index_of(uint32_t c) const {
         const uint32_t evens = C_ / 2U;
         return c % 2U == 0U ? c / 2U - 1U : evens + (2U * (C_ - evens) - 1U - c) / 2U;
@@ -195,12 +211,12 @@ public:
     }
 
 private:
-    uint32_t C_;
+    uint32_t C_{};
 };
 
 // Split an fp32 value into two bf16 halves (hi + lo = x to 14 mantissa / 15 significand bits) using integer bit ops.
 // Keeping both halves in bf16 eliminates all FP32<->BF16 SrcB format reconfigs inside compute_scores.
-inline constexpr void split_statistic(uint32_t x, uint16_t& hi, uint16_t& lo) {
+constexpr void split_statistic(uint32_t x, uint16_t& hi, uint16_t& lo) {
     constexpr uint32_t kFp32Sign = 0x80000000U;
     const uint32_t sign = x & kFp32Sign;
     const uint32_t mag = x & ~kFp32Sign;

@@ -2,25 +2,17 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include <api/compute/cb_api.h>
-#include <api/compute/pack.h>
-#include <api/compute/reconfig_data_format.h>
-#include <api/compute/reg_api.h>
-#include <hostdevcommon/kernel_structs.h>
 #include <tensix.h>
 
 #include <cstdint>
 
-#include "api/compute/bcast.h"
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/eltwise_unary/binop_with_scalar.h"
-#include "api/compute/eltwise_unary/exp.h"
 #include "api/compute/matmul.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/transpose.h"
-#include "tt-train/sources/ttml/metal/common/compute_utils.hpp"
 #include "tt-train/sources/ttml/metal/common/sdpa_compute_utils_common.hpp"
 #include "tt-train/sources/ttml/metal/ops/relay_sdpa_bw/device/relay_schedule.hpp"
 
@@ -32,17 +24,22 @@
 #include "ckernel_sfpu_binary.h"
 #endif
 
-// Everything is computed transposed, score tile (b, a) = (key tile, query tile) at index b * Bt + a:
-//   S^T = K Q^T, P'^T = a P^T, dS'^T = P'^T (dP^T - D^T) = a dS^T,
-//   dV_j += P'^T dO_i (short by a, scaled by sqrt(d) at the handover), dK_j += dS'^T Q_i, dQ_i^T += K_j^T dS'^T.
-// score_seed arrives precomputed as -(L + 0.5 * ln(d)) * sqrt(d), so exp(a * (K Q^T + score_seed)) = a * P.
+// FlashAttention-2 backward pass executed in transposed layout over (row i, col j) block pairs of Bt x Wt tiles.
+// Score tiles are indexed by (b, a) = (key tile, query tile) at b * Bt + a:
+//   Stage 0 (on column load): K_j -> K_j^T in (e, b) order
+//   Stage 1 (scores):         S^T   = K_j Q_i^T,   P'^T  = exp(a * (S^T + score_seed)) = a * P^T   (a = 1 / sqrt(d))
+//                             dP^T  = V_j dO_i^T,  dS'^T = P'^T * (dP^T - D_i)         = a * dS^T
+//   Stage 2 (row grad):       dQ_i^T += K_j^T dS'^T              (stays tile-transposed until row i's final visit)
+//   Stage 3 (col grads):      dV_j   += P'^T dO_i                (missing factor sqrt(d), applied once at handover)
+//                             dK_j   += dS'^T Q_i
+//   Stage 4 (col handover):   dV_j *= sqrt(d), flush dV_j and dK_j (+ DRAM seed if revisited or GQA gi > 0)
+//
+// Host precomputes score_seed = -(L + 0.5 * ln(d)) * sqrt(d) so folding a = 1 / sqrt(d) into the SFPU exp constant
+// yields P'^T = a * P^T directly: dQ and dK need no extra scaling, and dV rescales once per column run.
 
 namespace {
 
 namespace cb = ttml::metal::ops::relay_sdpa_bw::cb;
-using ttml::metal::ops::relay_sdpa_bw::kHeadCarryIn;
-using ttml::metal::ops::relay_sdpa_bw::kHeadCarryOut;
-using ttml::metal::ops::relay_sdpa_bw::kHeadSeeded;
 using ttml::metal::ops::relay_sdpa_bw::kNoCore;
 using ttml::metal::ops::relay_sdpa_bw::RelaySchedule;
 
@@ -99,15 +96,16 @@ constexpr uint32_t cb_neg_d_lo = cb::kNegDLo;
 // Orders everything packed so far before the next unpack: packed sums must be in L1 before they are read back,
 // and a DST transpose must not overlap the next matmul's SrcB unpack.
 void unpacker_fence() {
-    cb_reserve_back(cb_fence, onetile);
-    cb_push_back(cb_fence, onetile);
-    cb_wait_front(cb_fence, onetile);
-    cb_pop_front(cb_fence, onetile);
+    cb_reserve_back(cb_fence, 1U);
+    cb_push_back(cb_fence, 1U);
+    cb_wait_front(cb_fence, 1U);
+    cb_pop_front(cb_fence, 1U);
 }
 
-// Each dQ tile transposed within itself, in place, exactly (UNP0 face swap + 32-bit DST transpose, pack).
+// Finalize dQ_i on its last active step: transpose each tile in place from dQ_i^T back to standard DRAM tile layout
+// (UNP0 face swap + 32-bit DST transpose, pack). Runs once per row block, never on intermediate relay hops or spills.
 void transpose_packet_in_place() {
-    reconfig_data_format_srca(cb_grad_scores, cb_grad_query_seed);
+    reconfig_data_format_srca(cb_grad_query_seed);
     transpose_init(cb_grad_query_seed);
     for (uint32_t p = 0; p < kRowTiles; ++p) {
         tile_regs_acquire();
@@ -120,7 +118,9 @@ void transpose_packet_in_place() {
     unpacker_fence();
 }
 
-// K_j^T packed in (e, b) order, tile e * Bt + b.
+// Stage 0: transpose the column-stationary K_j into K_j^T in (e, b) tile order (tile e * Bt + b).
+// Tensix matmul transpose=1 only transposes in1 (SrcB), so K_j needs both orientations: un-transposed for K_j Q_i^T
+// in Stage 1, and pre-transposed here once per column load for K_j^T dS'^T in Stage 2.
 void transpose_key_block() {
     cb_wait_front(cb_key, kRowTiles);
     cb_reserve_back(cb_key_t, kRowTiles);
@@ -141,10 +141,14 @@ void transpose_key_block() {
     cb_wait_front(cb_key_t, kRowTiles);
 }
 
-void hand_over(const uint32_t cb_accum, const uint32_t cb_out, const bool scaled, const bool seeded) {
+// Copy a finished column accumulator (dV_j or dK_j) from cb_accum into the writer's cb_out.
+// For dV_j (scaled=true), multiplies by sqrt(d) (inv_scaler_bits) to undo the 1/sqrt(d) folded into P'^T.
+// When seeded=true (column revisit or GQA gi > 0), cb_out holds the DRAM partial and packer L1_acc adds onto it.
+void hand_over(
+    const uint32_t cb_accum, const uint32_t cb_out, const uint32_t cb_prev_pack, const bool scaled, const bool seeded) {
     cb_wait_front(cb_accum, kRowTiles);
     cb_reserve_back(cb_out, kRowTiles);
-    pack_reconfig_data_format(cb_accum, cb_out);
+    pack_reconfig_data_format(cb_prev_pack, cb_out);
     reconfig_data_format_srca(cb_accum);
     if (seeded) {
         pack_reconfig_l1_acc(1);
@@ -171,14 +175,15 @@ void hand_over(const uint32_t cb_accum, const uint32_t cb_out, const bool scaled
     cb_pop_front(cb_accum, kRowTiles);
 }
 
+// Stage 4: hand off finished column gradients (dV_j, dK_j) to the writer for DRAM flush on column swap / head end.
 // When seeded, the writer's DRAM seed already lies in the out slot, and the packer adds the accumulator onto it.
 void handover_column_gradients(const bool seeded) {
     if (seeded) {
         cb_wait_front(cb_grad_value_seed, kRowTiles);
         cb_wait_front(cb_grad_key_seed, kRowTiles);
     }
-    hand_over(cb_grad_value_accum, cb_grad_value_out, /*scaled=*/true, seeded);
-    hand_over(cb_grad_key_accum, cb_grad_key_out, /*scaled=*/false, seeded);
+    hand_over(cb_grad_value_accum, cb_grad_value_out, cb_grad_key_accum, /*scaled=*/true, seeded);
+    hand_over(cb_grad_key_accum, cb_grad_key_out, cb_grad_value_out, /*scaled=*/false, seeded);
     if (seeded) {
         cb_pop_front(cb_grad_value_seed, kRowTiles);
         cb_pop_front(cb_grad_key_seed, kRowTiles);
@@ -214,6 +219,9 @@ void bcast_row_acc(const uint32_t cb, const uint32_t tile_idx, const uint32_t ds
           /*acc_to_dest=*/true>(dst_idx, cb)));
 }
 
+// Stage 1a: pre-seed FP32 DST before the score matmuls so score_seed and -D are folded in with zero extra add passes:
+//   score_reg(i) = score_seed[a] = -(L_i + 0.5 * ln(d)) * sqrt(d)
+//   grad_reg(i)  = -D_i = -rowsum(dO_i * O_i)
 // Both hi and lo halves are bf16 (same format as K/V/Q/dO), so compute_scores never reconfigures SrcB.
 // DEST is already zeroed by tile_regs_release(), so both halves accumulate directly via B2D ROW ELWADD.
 void broadcast_group_statistics(const uint32_t a, const uint32_t n_live) {
@@ -226,6 +234,10 @@ void broadcast_group_statistics(const uint32_t a, const uint32_t n_live) {
     }
 }
 
+// Stage 1b: accumulate the two score matmuls onto the pre-seeded DST registers for query tile a and key tiles b0..:
+//   score_reg(0..n_live-1) += K_j[b0..] @ Q_i[a]^T    (= S^T + score_seed)
+//   grad_reg(0..n_live-1)  += V_j[b0..] @ dO_i[a]^T   (= dP^T - D_i)
+// On a causal diagonal block, adds the transposed causal mask (-inf on b > a) onto the diagonal tile b == a.
 void score_group_matmuls(const uint32_t a, const uint32_t b0, const uint32_t n_live, const bool masks_tile) {
     matmul_block_init<kRowMop>(cb_key, cb_query, /*transpose=*/1U, /*ct_dim=*/1U, /*rt_dim=*/n_live, /*kt_dim=*/Wt);
     matmul_block_k<kRowMop>(
@@ -302,6 +314,9 @@ void softmax_grad(const uint32_t n_live) {
 }  // namespace pack_sfpu
 #endif
 
+// Stage 1c: run one score group (query tile a vs n_live key tiles starting at b0) through one half-sync DST section:
+//   MATH: pre-seed DST with (score_seed, -D_i) -> FPU matmuls (K Q^T, V dO^T) + optional diagonal mask -> commit
+//   PACK: SFPU P'^T = exp(a * score_reg), dS'^T = P'^T * grad_reg -> pack both into (b, a) score CB slots -> release
 void score_group(const uint32_t a, const uint32_t b0, const uint32_t n_live, const bool masks_tile) {
     tile_regs_acquire();
     broadcast_group_statistics(a, n_live);
@@ -328,6 +343,8 @@ uint32_t live_tiles(const uint32_t a, const uint32_t b0, const bool skip_masked)
     return a + 1U - b0 < kGroup ? a + 1U - b0 : kGroup;
 }
 
+// Stage 1: recompute transposed attention weights P'^T = a * P^T and score gradients dS'^T = a * dS^T into L1 scratch.
+// Sweeps all Bt x Bt score tiles in groups of kGroup <= 2 so each group fits in one half of FP32 DST (4 tiles).
 void compute_scores(const bool diagonal, const bool skip_masked, const bool column_starts) {
     cb_reserve_back(cb_attention_weights, kScoreTiles);
     cb_reserve_back(cb_grad_scores, kScoreTiles);
@@ -351,8 +368,10 @@ void compute_scores(const bool diagonal, const bool skip_masked, const bool colu
     cb_wait_front(cb_grad_scores, kScoreTiles);
 }
 
-// The packet carries dQ^T tile-transposed. A row's first visit overwrites the slot (dQ starts at zero), and only its
-// final spill is transposed back to DRAM's layout; inter-streak spills stay tile-transposed.
+// Stage 2: accumulate row gradient dQ_i^T += K_j^T @ dS'^T into the aliased packet buffer (seed/out share one slot).
+// On a row's first visit (row_seeded=false), L1_acc=0 overwrites the slot; on relayed/reloaded visits (true),
+// L1_acc=1 adds directly onto the running dQ_i^T in L1. Inter-streak spills and relay hops stay tile-transposed; only
+// the row's final visit (!row_continues) transposes dQ_i in place back to DRAM layout before handing off to the reader.
 void update_grad_query(const bool row_seeded, const bool row_continues, const bool skip_masked) {
     cb_wait_front(cb_grad_query_seed, kRowTiles);
     cb_reserve_back(cb_grad_query_out, kRowTiles);
@@ -360,7 +379,9 @@ void update_grad_query(const bool row_seeded, const bool row_continues, const bo
     reconfig_data_format(cb_grad_scores, cb_key_t);
     matmul_block_init<kRowMop>(
         cb_key_t, cb_grad_scores, /*transpose=*/0, /*ct_dim=*/1U, /*rt_dim=*/block_size, /*kt_dim=*/Bt);
-    pack_reconfig_l1_acc(row_seeded ? 1 : 0);
+    if (row_seeded) {
+        pack_reconfig_l1_acc(1);
+    }
     for (uint32_t a = 0; a < Bt; ++a) {
         const uint32_t k_steps = skip_masked ? a + 1U : Bt;
         for (uint32_t k0 = 0; k0 < Wt; k0 += block_size) {
@@ -375,7 +396,9 @@ void update_grad_query(const bool row_seeded, const bool row_continues, const bo
             tile_regs_release();
         }
     }
-    pack_reconfig_l1_acc(0);
+    if (row_seeded) {
+        pack_reconfig_l1_acc(0);
+    }
     if (!row_continues) {
         unpacker_fence();
         transpose_packet_in_place();
@@ -431,6 +454,8 @@ void accumulate_column_gradient(
     cb_push_back(cb_accum, kRowTiles);
 }
 
+// Stage 3: accumulate resident column gradients in FP32 L1 (dV_j += P'^T @ dO_i, then dK_j += dS'^T @ Q_i).
+// accumulate=false on a fresh column start (L1_acc=0 overwrites); true on subsequent rows and GQA carry-ins (L1_acc=1).
 // The conditional reconfigs name what the previous step left: dQ's pack target and dO in SrcA (dV's second operand).
 void update_column_gradients(const bool accumulate, const bool skip_masked) {
     pack_reconfig_data_format(cb_grad_query_out, cb_grad_value_accum);
@@ -446,7 +471,8 @@ void update_column_gradients(const bool accumulate, const bool skip_masked) {
     accumulate_column_gradient(cb_grad_scores, cb_query, cb_grad_key_accum, accumulate, skip_masked);
 }
 
-// A column change releases K_j, V_j and K_j^T; the writer's reserve for the next column waits on these pops.
+// Stage 0 wrapper: release the previous column's K_j, V_j, K_j^T (allowing writer to load the next column), then wait
+// on the new K_j and pre-transpose it to K_j^T while V_j finishes streaming from DRAM on TRID 2.
 void begin_column(const bool releases_previous) {
     if (releases_previous) {
         cb_pop_front(cb_key, kRowTiles);
@@ -456,6 +482,8 @@ void begin_column(const bool releases_previous) {
     transpose_key_block();
 }
 
+// Wait for the reader's row packet (Q_i, dO_i) and the writer's column V_j + expanded (hi, lo) statistics.
+// dQ_i seed is awaited inside update_grad_query so compute_scores can start before a relayed dQ_i arrives.
 void wait_packet() {
     cb_wait_front(cb_query, kRowTiles);
     cb_wait_front(cb_value, kRowTiles);
@@ -477,47 +505,74 @@ void release_packet() {
     cb_pop_front(cb_neg_d_lo, Bt);
     cb_pop_front(cb_attention_weights, kScoreTiles);
     cb_pop_front(cb_grad_scores, kScoreTiles);
-    cb_reserve_back(cb_slot_release, onetile);
-    cb_push_back(cb_slot_release, onetile);
+    cb_reserve_back(cb_slot_release, 1U);
+    cb_push_back(cb_slot_release, 1U);
 }
 
 }  // namespace
 
 void kernel_main() {
     const uint32_t core = get_arg_val<uint32_t>(0);
-    const uint32_t heads = get_arg_val<uint32_t>(1);
+    const uint32_t num_kv = get_arg_val<uint32_t>(1);
+    const uint32_t group_size = get_arg_val<uint32_t>(2);
     constexpr RelaySchedule sched(kCores);
 
     compute_kernel_hw_startup(cb_key, cb_key_t);
     PACK((pack_sfpu::init_exp()));
-    cb_wait_front(cb_attn_mask, onetile);
+    cb_wait_front(cb_attn_mask, 1U);
 
+    // Persists across the head loop: when carry_in skips column_starts at t = 0, the carried column keeps its
+    // column_seeded = true state from the prior head's revisit so its next swap still merges onto DRAM.
     bool column_seeded = false;
-    for (uint32_t n = 0U; n < heads; ++n) {
-        const uint32_t flags = get_arg_val<uint32_t>(2U + n);
-        const bool seeded = (flags & kHeadSeeded) != 0U;
-        const bool carry_in = (flags & kHeadCarryIn) != 0U;
-        const bool carry_out = (flags & kHeadCarryOut) != 0U;
-        for (uint32_t t = 0; t <= sched.last_step(); ++t) {
-            const auto pair = sched.pair(core, t);
-            const bool diagonal = sched.is_masked_diagonal(pair);
-            const bool skip_masked = Bt > 1U && diagonal;
-            const bool column_starts = (t == 0U && !carry_in) || sched.changes_column(core, t);
-            if (column_starts) {
-                begin_column(/*releases_previous=*/n > 0U || t > 0U);
-                column_seeded = seeded || sched.revisits_column(core, t);
+    for (uint32_t r = 0U; r < num_kv; ++r) {
+        // GQA L1 carry-over: all group_size query heads sharing one KV head run back-to-back on this group.
+        // seeded (gi > 0): earlier query heads wrote partial dK/dV -> merge onto DRAM seeds on column handover.
+        // carry_in / carry_out: adjacent head shares this KV head -> keep resident K/V/K^T/dK/dV in L1.
+        for (uint32_t gi = 0U; gi < group_size; ++gi) {
+            const bool seeded = gi > 0U;
+            const bool carry_in = gi > 0U;
+            const bool carry_out = gi + 1U < group_size;
+
+            // Parity-snake relay loop: 1 causal block pair (i, j) per timestep across all T + 1 steps (no barriers).
+            for (uint32_t t = 0; t <= sched.last_step(); ++t) {
+                const auto pair = sched.pair(core, t);
+                const bool diagonal = sched.is_masked_diagonal(pair);
+                const bool skip_masked = Bt > 1U && diagonal;
+
+                // Stage 0: on a fresh column (or swap between complementary columns {c, M-c}), transpose K_j -> K_j^T.
+                const bool column_starts = (t == 0U && !carry_in) || sched.changes_column(core, t);
+                if (column_starts) {
+                    begin_column(/*releases_previous=*/r > 0U || gi > 0U || t > 0U);
+                    // Column needs DRAM seed merge at handover if a prior GQA query head or earlier visit wrote dK/dV.
+                    column_seeded = seeded || sched.revisits_column(core, t);
+                }
+
+                // Stage 1: recompute transposed P'^T = a * P^T and dS'^T = a * dS^T into score scratch CBs.
+                wait_packet();
+                compute_scores(diagonal, skip_masked, column_starts);
+
+                // Stage 2: update row packet's dQ_i^T += K_j^T @ dS'^T (transposing back only on row i's final visit).
+                // row_seeded: packet already holds partial dQ_i from a neighbor or inter-streak DRAM reload.
+                // row_continues: row i will be visited again (forwarded next step or reloaded in a later streak).
+                const bool row_seeded =
+                    sched.prev_consumer(pair.i, t) != kNoCore || sched.is_later_streak_start(pair.i, t);
+                const bool row_continues =
+                    sched.next_consumer(pair.i, t) != kNoCore || sched.has_later_active(pair.i, t);
+                update_grad_query(row_seeded, row_continues, skip_masked);
+
+                // Stage 3: accumulate resident column gradients dV_j += P'^T @ dO_i and dK_j += dS'^T @ Q_i in FP32 L1.
+                update_column_gradients(/*accumulate=*/!column_starts, skip_masked);
+
+                // Stage 4: if leaving this column next step (or finishing the last GQA query head), rescale dV_j and
+                // hand off dV_j, dK_j to the writer for DRAM write-back (merging onto DRAM seed when column_seeded).
+                if ((t == sched.last_step() && !carry_out) ||
+                    (t < sched.last_step() && sched.changes_column(core, t + 1U))) {
+                    handover_column_gradients(column_seeded);
+                }
+
+                // Release the ping-pong row slot so the reader can issue the flow-control credit back to its producer.
+                release_packet();
             }
-            wait_packet();
-            compute_scores(diagonal, skip_masked, column_starts);
-            const bool row_seeded = sched.prev_consumer(pair.i, t) != kNoCore || sched.is_later_streak_start(pair.i, t);
-            const bool row_continues = sched.next_consumer(pair.i, t) != kNoCore || sched.has_later_active(pair.i, t);
-            update_grad_query(row_seeded, row_continues, skip_masked);
-            update_column_gradients(/*accumulate=*/!column_starts, skip_masked);
-            if ((t == sched.last_step() && !carry_out) ||
-                (t < sched.last_step() && sched.changes_column(core, t + 1U))) {
-                handover_column_gradients(column_seeded);
-            }
-            release_packet();
         }
     }
 }
