@@ -1483,24 +1483,10 @@
 
 
 # ===== DeepSeek-V4.1-Flash, one Galaxy ================================================================
-# Manual selection until the calibrated reference and SC1 caches are staged.
-# "flash41_sc1" selects regression, short timing and both full-context probe jobs. The launcher checks prerequisites before taking the device.
-
+# Opt-in until calibrated references and packed weights are staged on the CI pool.
 - name: "(DeepSeek-V4.1-Flash) prefill accuracy + determinism 55k@5k, eager, SC1"
   fabric_profile: torus_xy
-  cmd: |
-    set -euo pipefail
-    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
-    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
-      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
-    fi
-    cd "$TT_METAL_HOME"
-    export DSV41_HF="${DSV41_HF:-/mnt/models/blaze/deepseek-ai/DeepSeek-V4.1-Flash}"
-    root=/mnt/models/blaze/deepseek-ai/blaze-dsv41flash-cache/sc1/52544481
-    export DSV41_GOLDEN_CHUNK="${DSV41_GOLDEN_CHUNK:-$root/s56320_c5120/chunk_10}"
-    export SC1_CACHE="${SC1_CACHE:-$root}"
-    export FLASH_SC1_PRECHECK=1
-    exec bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh regression eager "$(mktemp -d)/results"
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh regression eager
   test_type: flash41_sc1_regression
   test_group: flash41_sc1
   skus:
@@ -1516,19 +1502,7 @@
 
 - name: "(DeepSeek-V4.1-Flash) prefill perf 55k@5k, trace, SC1"
   fabric_profile: torus_xy
-  cmd: |
-    set -euo pipefail
-    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
-    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
-      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
-    fi
-    cd "$TT_METAL_HOME"
-    export DSV41_HF="${DSV41_HF:-/mnt/models/blaze/deepseek-ai/DeepSeek-V4.1-Flash}"
-    root=/mnt/models/blaze/deepseek-ai/blaze-dsv41flash-cache/sc1/52544481
-    export DSV41_GOLDEN_CHUNK="${DSV41_GOLDEN_CHUNK:-$root/s56320_c5120/chunk_10}"
-    export SC1_CACHE="${SC1_CACHE:-$root}"
-    export FLASH_SC1_PRECHECK=1
-    exec bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh timing trace "$(mktemp -d)/results"
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh timing trace
   test_type: flash41_sc1_timing
   test_group: flash41_sc1
   skus:
@@ -1543,18 +1517,7 @@
 
 - name: "(DeepSeek-V4.1-Flash) prefill GLM-5.3 probes 1020k@5k, trace, SC1"
   fabric_profile: torus_xy
-  cmd: |
-    set -euo pipefail
-    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
-    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
-      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
-    fi
-    cd "$TT_METAL_HOME"
-    export DSV41_HF="${DSV41_HF:-/mnt/models/blaze/deepseek-ai/DeepSeek-V4.1-Flash}"
-    root=/mnt/models/blaze/deepseek-ai/blaze-dsv41flash-cache/sc1/52544481
-    export DSV41_GOLDEN_CHUNK="${DSV41_GOLDEN_CHUNK:-$root/s56320_c5120/chunk_10}"
-    export SC1_CACHE="${SC1_CACHE:-$root}"
-    exec bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes trace "$(mktemp -d)/results"
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh probes trace
   test_type: flash41_sc1_probes_trace
   test_group: flash41_sc1
   skus:
@@ -1569,18 +1532,7 @@
 
 - name: "(DeepSeek-V4.1-Flash) prefill GLM-5.3 probes 1020k@5k, eager, SC1"
   fabric_profile: torus_xy
-  cmd: |
-    set -euo pipefail
-    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
-    if [ ! -f "$TT_METAL_HOME/ttnn/ttnn/distributed/ttrun.py" ]; then
-      cp -rn /ci/tt-metal/. "$TT_METAL_HOME/"
-    fi
-    cd "$TT_METAL_HOME"
-    export DSV41_HF="${DSV41_HF:-/mnt/models/blaze/deepseek-ai/DeepSeek-V4.1-Flash}"
-    root=/mnt/models/blaze/deepseek-ai/blaze-dsv41flash-cache/sc1/52544481
-    export DSV41_GOLDEN_CHUNK="${DSV41_GOLDEN_CHUNK:-$root/s56320_c5120/chunk_10}"
-    export SC1_CACHE="${SC1_CACHE:-$root}"
-    exec bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes eager "$(mktemp -d)/results"
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh probes eager
   test_type: flash41_sc1_probes_eager
   test_group: flash41_sc1
   skus:
@@ -1592,6 +1544,86 @@
   team: models
   budget_type: demo
   sp_config: sc1
+
+- name: "(DeepSeek-V4.1-Flash) prefill component accuracy, SC1"
+  fabric_profile: torus_xy
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh components
+  test_type: flash41_sc1_components
+  test_group: flash41_sc1
+  skus:
+    bh_sc1:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(DeepSeek-V4.1-Flash) prefill two-slot isolation, SC1"
+  fabric_profile: torus_xy
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh isolation
+  test_type: flash41_sc1_isolation
+  test_group: flash41_sc1
+  skus:
+    bh_sc1:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(DeepSeek-V4.1-Flash) prefill trace and eager equivalence, SC1"
+  fabric_profile: torus_xy
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh comparison
+  test_type: flash41_sc1_comparison
+  test_group: flash41_sc1
+  skus:
+    bh_sc1:
+      timeout: 50
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(DeepSeek-V4.1-Flash) prefill multi-turn and capacity, trace, SC1"
+  fabric_profile: torus_xy
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh scenarios trace
+  test_type: flash41_sc1_scenarios_trace
+  test_group: flash41_sc1
+  skus:
+    bh_sc1:
+      timeout: 45
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
+- name: "(DeepSeek-V4.1-Flash) prefill multi-turn and capacity, eager, SC1"
+  fabric_profile: torus_xy
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh scenarios eager
+  test_type: flash41_sc1_scenarios_eager
+  test_group: flash41_sc1
+  skus:
+    bh_sc1:
+      timeout: 45
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
 
 # ===== Disaggregated prefill -- keep adjacent; trunk and MTP entries each share a launcher ==========
 
