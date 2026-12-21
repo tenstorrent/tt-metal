@@ -48,6 +48,15 @@ from models.demos.deepseek_v3_d_p.reference.glm_5_4 import damp_gate_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.schedule import pass_schedule, stage_indexer_types
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import model_fabric_payload, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.glm54.accuracy import BARS, check
+from models.demos.deepseek_v3_d_p.tests.glm54.stage_utils import (
+    CHUNK,
+    FORMAT,
+    SEQ,
+    AckSink,
+    raw_shards,
+    stage_metadata,
+    token_rows,
+)
 from models.demos.deepseek_v3_d_p.tests.glm54_weights import (
     GLM54ReducedConfig,
     glm54_moe_impl,
@@ -62,14 +71,9 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_3 import GLM53Adapte
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
-from models.demos.deepseek_v3_d_p.utils.chunk_config import PREFILL_CHUNK_TOKENS_PER_CHIP
-from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import MlaKvCacheFormat, init_kvpe_cache, init_mla_kv_cache
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
 
-SP = 8
-CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
 CHUNKS = [(0, CHUNK), (CHUNK, CHUNK + 3008)]  # (start, end): full, then partial reading the first from cache
-SEQ = 8 * CHUNK  # cache length: a multiple of the chunk and of 8192 (KV slots start on DRAM bank 0)
-FORMAT = MlaKvCacheFormat.SCALED_FP8
 # The runner's L1_SMALL plus 64 B: this test keeps five runtimes (U, G0..G3) on one mesh, each with its own copy of a
 # gate's 16 B/bank collective semaphores, where production holds one runtime a mesh. At GLM54Adapter.l1_small_size the
 # third runtime ran out compiling gate 1's norm all_gather; measured at 16384 B the test peaks at 5824 B a bank
@@ -88,14 +92,6 @@ def _stage(msg: str, t0: float, mesh=None) -> None:
     logger.info(f"[{time.perf_counter() - t0:7.1f}s] {msg}")
 
 
-def _raw(t: ttnn.Tensor) -> list[torch.Tensor]:
-    """Per-device host copies in mesh order, bit-exact. Read through a mesh composer: single-device to_torch rejects
-    FP8 (the KVPE caches)."""
-    mesh = t.device()
-    whole = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(mesh, dim=0))
-    return list(torch.chunk(whole, mesh.get_num_devices(), dim=0))
-
-
 def _bits(t: torch.Tensor) -> torch.Tensor:
     """Bit pattern, so NaN payloads compare too."""
     width = {4: torch.int32, 2: torch.int16}.get(t.element_size(), torch.uint8)
@@ -108,9 +104,9 @@ def _same(a: list, b: list) -> bool:
 
 def _cache_bits(caches: MlaKvCaches, model) -> list[torch.Tensor]:
     """Every device's copy of a stage's caches: KVPE, then the index cache if the stage has one."""
-    bits = _raw(caches.kvpe.storage) + ([] if caches.index is None else _raw(caches.index))
+    bits = raw_shards(caches.kvpe.storage) + ([] if caches.index is None else raw_shards(caches.index))
     if model.shared_window is not None:
-        bits.extend(_raw(model.shared_window.history))
+        bits.extend(raw_shards(model.shared_window.history))
     return bits
 
 
@@ -121,23 +117,6 @@ def _host(mesh_device, t: ttnn.Tensor) -> torch.Tensor:
         t, mesh_composer=ttnn.ConcatMesh2dToTensor(mesh_device, dims=(-2, -1), mesh_shape=tuple(mesh_device.shape))
     )
     return h.reshape(-1, h.shape[-1]).float()
-
-
-def _token_rows(mesh_device, per_dev: list) -> torch.Tensor:
-    """[chunk rows, hidden] fp32 in token order from per-device copies: SP chips hold contiguous row blocks (a chunk is
-    not load-balanced), hidden is split over TP."""
-    rows, cols = mesh_device.shape
-    grid = [torch.cat(per_dev[r * cols : (r + 1) * cols], dim=-1) for r in range(rows)]
-    h = torch.cat(grid, dim=-2)
-    return h.reshape(-1, h.shape[-1]).float()
-
-
-class _AckSink:
-    def __init__(self):
-        self.layers = []
-
-    def layers_completed(self, start, end, *_):
-        self.layers += list(range(start, end))
 
 
 class _Rig:
@@ -218,13 +197,13 @@ class _Rig:
                 ),
             )
             rt.compile(self.caches[name])
-            self.sinks[name] = _AckSink()
+            self.sinks[name] = AckSink()
             rt.set_layer_completion_sink(self.sinks[name])
             if use_trace:
                 rt.capture_trace(self.caches[name])
             else:
                 taps = self.taps[name] = []
-                rt._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, _raw(x)))
+                rt._on_layer_hidden = lambda layer, x, taps=taps: taps.append((layer, raw_shards(x)))
             self.rt[name] = rt
 
     def release(self):
@@ -234,10 +213,6 @@ class _Rig:
         self.rt.clear()
         self.caches.clear()
         gc.collect()
-
-
-def _record(rt, slot, start, end):
-    return rt._meta_words_dev((slot, start, end))
 
 
 def _check_g2_completion(rig):
@@ -320,7 +295,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
                 mesh_device, r._loop_handoff, index_sets=r.model.loop_index_sets, **r._loop_kv_layers
             )
             probe.collect(rig.caches["G2"].kvpe.storage, md)
-            g2_bank_a["before"] = _raw(probe.kvpe_packed)
+            g2_bank_a["before"] = raw_shards(probe.kvpe_packed)
         return g2_forward(*args, **kwargs)
 
     rt["G2"].model.forward = g2_forward_snapshot
@@ -348,22 +323,22 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
             kw = dict(slot_id=0, actual_start=start, actual_end=end)
             rt["U"].prefill_chunk(rt["U"].make_chunk_input(chunk_tokens), rig.caches["U"], **kw)
             x0 = rt["G0"].prefill_chunk(rt["G0"].make_chunk_input(chunk_tokens), rig.caches["G0"], **kw)
-            outs[f"G0.{c}"] = _raw(x0)
+            outs[f"G0.{c}"] = raw_shards(x0)
             x0_host = _host(mesh_device, x0)
             g1 = rt["G1"].prefill_chunk(x0, rig.caches["G1"], **kw)
             x1, kvpe_rows, *sets = g1
-            outs[f"G1.{c}"] = _raw(x1)
-            outs[f"G1.cache.{c}"] = _raw(rig.caches["G1"].kvpe.storage)
-            outs[f"G1.rows.{c}"] = _raw(kvpe_rows)
-            sent_sets.append([_raw(t) for t in sets])
+            outs[f"G1.{c}"] = raw_shards(x1)
+            outs[f"G1.cache.{c}"] = raw_shards(rig.caches["G1"].kvpe.storage)
+            outs[f"G1.rows.{c}"] = raw_shards(kvpe_rows)
+            sent_sets.append([raw_shards(t) for t in sets])
             x1_host = _host(mesh_device, x1)
             md = tuple(rt["G1"]._meta1_dev(v) for v in (0, start, end))
             write_kvpe_copy(shadow.storage, kvpe_rows, md, rt["G1"]._loop_handoff, first_kv_layer=0, num_kv_layers=2)
-            outs[f"shadow.{c}"] = _raw(shadow.storage)
+            outs[f"shadow.{c}"] = raw_shards(shadow.storage)
             x2 = rt["G2"].prefill_chunk(x1, rig.caches["G2"], loop_handoff=[kvpe_rows, *sets], **kw)
             # What G2's pass 2 read: its model's own sets, which the runtime copied the received ones into.
-            got_sets.append([_raw(t) for t in rt["G2"].model.loop_index_sets])
-            outs[f"G2.{c}"] = _raw(x2)
+            got_sets.append([raw_shards(t) for t in rt["G2"].model.loop_index_sets])
+            outs[f"G2.{c}"] = raw_shards(x2)
             x2_host = _host(mesh_device, x2)
             rt["G3"].prefill_chunk(x2, rig.caches["G3"], **kw)
             ttnn.synchronize_device(mesh_device)
@@ -378,7 +353,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
 
     def rig_last_tap_host(rig, name):
         # The stage's last block output (its pass output h_k), from the per-device raw copies.
-        return _token_rows(mesh_device, rig.taps[name][-1][1])
+        return token_rows(mesh_device, rig.taps[name][-1][1])
 
     first = eager_chain("1")
     rt["G2"].model.forward = g2_forward  # one bank-A snapshot (chunk 0) is enough
@@ -463,7 +438,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
             for c, (start, end) in enumerate(CHUNKS):
                 out = step(rig.rt[name], rig.caches[name], c, start, end, rep)
                 if out:
-                    traced[f"{name}.{c}.{rep}"] = _raw(out[0])
+                    traced[f"{name}.{c}.{rep}"] = raw_shards(out[0])
                 if rep == 0:
                     nxt[c] = [ttnn.from_device(t) for t in out]
                 ttnn.synchronize_device(mesh_device)
@@ -477,13 +452,13 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
     def g0_step(r, cache, c, start, end, rep):
         chunk_tokens = tokens[start:end] + [0] * (CHUNK - (end - start))
         x0 = r.prefill_chunk(
-            r.make_chunk_input(chunk_tokens), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
+            r.make_chunk_input(chunk_tokens), cache, None, None, None, metadata_msg=stage_metadata(r, 0, start, end)
         )
         return [x0]
 
     def g1_step(r, cache, c, start, end, rep):
         x1, kvpe_rows, *sets = r.prefill_chunk(
-            _upload(feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
+            _upload(feed[c][0]), cache, None, None, None, metadata_msg=stage_metadata(r, 0, start, end)
         )
         if c == 0 and rep == 0:  # before chunk 1's rows reach the cache
             shadow = init_mla_kv_cache(
@@ -500,7 +475,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
             )
             md = tuple(r._meta1_dev(v) for v in (0, start, end))
             write_kvpe_copy(shadow.storage, kvpe_rows, md, r._loop_handoff, first_kv_layer=0, num_kv_layers=2)
-            if not _same(_raw(shadow.storage), _raw(cache.kvpe.storage)):
+            if not _same(raw_shards(shadow.storage), raw_shards(cache.kvpe.storage)):
                 failures.append(f"traced chunk {c}: G1's traced KVPE send does not rebuild its cache")
             del shadow
         return [x1, kvpe_rows, *sets]
@@ -513,19 +488,19 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
             None,
             None,
             None,
-            metadata_msg=_record(r, 0, start, end),
+            metadata_msg=stage_metadata(r, 0, start, end),
             loop_handoff=[_upload(t) for t in handoff],
         )
         return [x2]
 
     def g3_step(r, cache, c, start, end, rep):
-        r.prefill_chunk(_upload(feed[c][0]), cache, None, None, None, metadata_msg=_record(r, 0, start, end))
+        r.prefill_chunk(_upload(feed[c][0]), cache, None, None, None, metadata_msg=stage_metadata(r, 0, start, end))
         return []  # the last stage's output is its cache
 
     def undivided_step(r, cache, c, start, end, rep):
         chunk_tokens = tokens[start:end] + [0] * (CHUNK - (end - start))
         r.prefill_chunk(
-            r.make_chunk_input(chunk_tokens), cache, None, None, None, metadata_msg=_record(r, 0, start, end)
+            r.make_chunk_input(chunk_tokens), cache, None, None, None, metadata_msg=stage_metadata(r, 0, start, end)
         )
         return []
 
@@ -538,7 +513,7 @@ def test_glm54_stages_on_device(mesh_device, device_params, num_links):
         # traced/eager divergence that the repeat checks cannot see.
         n_valid = CHUNKS[c][1] - CHUNKS[c][0]
         for name in ("G0", "G1", "G2"):
-            got, want = (_token_rows(mesh_device, d)[:n_valid] for d in (traced[f"{name}.{c}.0"], first[f"{name}.{c}"]))
+            got, want = (token_rows(mesh_device, d)[:n_valid] for d in (traced[f"{name}.{c}.0"], first[f"{name}.{c}"]))
             try:
                 assert_equal(want, got, name=f"traced {name} chunk {c} vs eager")
             except AssertionError as error:

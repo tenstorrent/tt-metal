@@ -305,6 +305,13 @@ an all-zero short-circuit. `dst-golden` is not strictly stronger, it is differen
 per-model layout branch, needs the golden on disk, and its PCC is undefined over the pad tail. `both` is
 the honest answer when you want transport and model correctness reported separately.
 
+The byte check compares every chunk that overlaps the requested range, including
+the final block for a partial prompt. GLM-5.4 supports a single rank with the complete
+106-position trunk, scaled FP8 and no MTP or drafter. Use `PREFILL_PRODUCER_CHECK_PCC=0`
+and `--verify-migration=dst-bytes`. The inherited GLM-5.3 reference lacks pass-2 state.
+The MLA and index tables use pass positions 0–53 and 82–105, with index rows only for
+full indexers. Positions 54–81 each publish 128 one-token snapshot rows.
+
 For loopback migrations, both feed the **exit code**, alongside the source `check_pcc`: a driver run that
 migrates and exits 0 has verified the destination unless you passed `off`. Cross-endpoint verification is
 skipped as described below.

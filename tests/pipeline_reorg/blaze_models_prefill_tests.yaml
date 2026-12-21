@@ -1072,6 +1072,7 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py::test_history_rejects" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py::test_history_determinism" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py::test_workspace_writer" \
+          "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_migration.py::test_glm54_window_device_addresses" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_window_perf.py::test_window_allocation" \
           "models/demos/deepseek_v3_d_p/tests/test_mla.py::test_dense_and_history_semaphores" \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_two_bank.py::test_two_bank_index_list[blackhole-8x4-torus-xy]" \

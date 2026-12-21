@@ -5,7 +5,7 @@
 
 * The runner splits the 106 layer passes, and four ranks land on the approved stages G0 L1-26, G1 L27-54 pass 1,
   G2 L27-54 pass 2, G3 L55-78 (with and without the MTP tail); a split cutting a loop pass is rejected. The
-  schedule's generic contracts (rank slices, ack ids, the ack layout, no KV table) are
+  schedule's generic contracts (rank slices, ack ids, the ack layout) are
   common/prefill/tests/test_pass_schedule.py's.
 * G2 builds its loop layers 'shared' (no indexer, no index cache) and injects pass-1 layer L's own top-k set (A5).
 * The glm_5_4 adapter reads GLM-5.3's TTNN cache directory and never creates one of its own.

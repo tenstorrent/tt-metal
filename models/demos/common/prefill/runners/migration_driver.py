@@ -313,13 +313,6 @@ def _cache_plan(table, migrated_layers) -> list:
     head_dim_hook = getattr(adapter, "cache_head_dim", None)
     mc = adapter.model_config
 
-    full_layers = None
-    if table.num_configs() > 1:
-        try:
-            full_layers = producer._full_indexer_layer_indices(num_layers)
-        except Exception as e:
-            logger.debug(f"[migration_driver] no full-indexer layer map available ({e}); DSA convention off")
-
     plan = []
     for cfg_id in range(table.num_configs()):
         cfg = table.config() if cfg_id == 0 else table.config(cfg_id)
@@ -333,8 +326,16 @@ def _cache_plan(table, migrated_layers) -> list:
                 rows, why = {int(l): int(r) for l, r in dict(mapped).items()}, "adapter cache_layer_rows()"
         if rows is None and n_rows >= num_layers:
             rows, why = {l: l for l in range(num_layers)}, "all-layers cache (row == global layer)"
-        if rows is None and full_layers is not None and len(full_layers) == n_rows:
-            rows, why = {lid: r for r, lid in enumerate(full_layers)}, "DSA index cache (row == full-indexer rank)"
+        if rows is None and table.num_configs() > 1:
+            try:
+                full_layers = producer._full_indexer_layer_indices(num_layers)
+            except Exception as e:
+                logger.debug(f"[migration_driver] no full-indexer layer map available ({e}); DSA convention off")
+            else:
+                if full_layers is not None and len(full_layers) == n_rows:
+                    rows, why = {
+                        lid: r for r, lid in enumerate(full_layers)
+                    }, "DSA index cache (row == full-indexer rank)"
         if rows is None:
             why = (
                 f"UNKNOWN axis -- {n_rows} row(s) for {num_layers} layers, no cache_layer_rows() hook, and "
@@ -496,7 +497,7 @@ def _verify_dst_vs_src_bytes(
         )
         return False
 
-    failures, checked, skipped, unpublished, tail_tokens = [], 0, 0, 0, 0
+    failures, checked, skipped, unpublished = [], 0, 0, 0
     for src, dst, real_len in triples:
         for cfg_id, picked in checkable:
             tcfg = table.config() if cfg_id == 0 else table.config(cfg_id)
@@ -507,18 +508,16 @@ def _verify_dst_vs_src_bytes(
             for layer, _ in picked:
                 pos_start, pos_end = producer.ADAPTER.layer_position_range(layer, real_len)
                 pos_end = min(int(pos_end), int(tcfg.max_sequence_length))
-                n_full = pos_start + ((pos_end - pos_start) // stride) * stride
-                tail_tokens += pos_end - n_full
-                spans[layer] = (int(pos_start), n_full)
-            reads = sum((end - start) // stride for start, end in spans.values())
+                # KVM transfers every chunk intersecting [start, end), including a partial last chunk.
+                spans[layer] = range(pos_start // stride * stride, pos_end, stride)
+            reads = sum(map(len, spans.values()))
             logger.info(
                 f"[migration_driver] verify bytes: slot {src} -> {dst} config {cfg_id}: "
                 f"{len(picked)} layer(s), {reads} chunk(s) of {stride} position(s) = {2 * reads} UMD read(s)"
             )
             for layer, row in picked:
-                pos_start, n_full = spans[layer]
                 mismatches_in_layer = 0
-                for pos in range(pos_start, n_full, stride):
+                for pos in spans[layer]:
                     src_loc = table.lookup(row, pos, src, cfg_id)
                     dst_loc = table.lookup(row, pos, dst, cfg_id)
                     if src_loc.size_bytes == 0 and dst_loc.size_bytes == 0:
@@ -551,11 +550,6 @@ def _verify_dst_vs_src_bytes(
                         f"{mismatches_in_layer} chunk(s) differ"
                     )
 
-    if tail_tokens:
-        logger.warning(
-            f"[migration_driver] verify bytes: {tail_tokens} trailing token(s) across all pairs fell in a "
-            "partial chunk and were NOT compared (real_len is not chunk-aligned)."
-        )
     if unpublished:
         logger.info(
             f"[migration_driver] verify bytes: {unpublished} chunk(s) not compared — their table rows are "
@@ -819,6 +813,8 @@ def main() -> None:
     if args.migrations is not None:
         os.environ["PREFILL_MIGRATION_PAIRS"] = args.migrations
     producer._load_env_config()
+    if args.verify_migration in ("both", "dst-golden"):
+        producer._require_golden_support()
 
     if int(os.environ.get("OMPI_COMM_WORLD_SIZE", "1")) > 1:
         logger.info(
