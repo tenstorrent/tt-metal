@@ -240,11 +240,21 @@ void append_fabric_connection_rt_args(
             tt_metal::CreateSemaphore(worker_program_or_desc, {worker_core}, 0, core_type);
     }
 
-    if (core_type == CoreType::WORKER) {
+    // Idle eth kernels read their L1 table; IDLE_ETH muxes don't.
+    if (core_type == CoreType::ETH) {
+        TT_FATAL(
+            fabric_context.get_hal().get_dev_size(
+                tt::tt_metal::HalProgrammableCoreType::IDLE_ETH,
+                tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS) != 0,
+            "This arch's idle Ethernet L1 has no fabric connection table");
+    }
+    if (core_type == CoreType::WORKER || core_type == CoreType::ETH) {
         append_worker_to_fabric_edm_sender_rt_args(
             fabric_router_channel, worker_teardown_semaphore_id, worker_buffer_index_semaphore_id, worker_args);
-        record_worker_fabric_connection_for_emule(
-            src_fabric_node_id, dst_fabric_node_id, worker_core, forwarding_direction.value());
+        if (core_type == CoreType::WORKER) {
+            record_worker_fabric_connection_for_emule(
+                src_fabric_node_id, dst_fabric_node_id, worker_core, forwarding_direction.value());
+        }
     } else {
         // TODO: will be deprecated. currently for ethernet dispatch case
         //       ethernet core need to have same memory mapping as worker
