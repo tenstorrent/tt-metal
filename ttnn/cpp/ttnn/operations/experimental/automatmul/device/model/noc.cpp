@@ -806,7 +806,15 @@ std::vector<double> eth_stream_times(const std::vector<EthStream>& streams, cons
 // Debug hook WRDOOR (_debug.py): "1" prices the DRAM write door by the probe form WR_DOOR_PKT + WR_DOOR_FLIT x flits
 // (PWR, A / B only); default (unset) N14's 45.8 cycles per 2 KB page. DESIGN §2.33 round 16 and the DBK2 note.
 // PIN-1 (noc.hpp at_clock_us): debug hook PIN1=1 scales the µs latencies and floors with the clock
-bool pin1_enabled() { return debug::get_or("PIN1", "") == "1"; }
+bool pin1_enabled() {  // (NOB1, DESIGN.md 2.110: read once per debug::set generation, per thread; a hot path of planning)
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("PIN1", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 
 bool wr_door_legacy() { return debug::get_or("WRDOOR", "") != "1"; }  // PWR held: N14 unless WRDOOR=1
 // AICLK cycles a DRAM door takes to ingest one write packet (one page). Mechanism: a door ingests slower than a link

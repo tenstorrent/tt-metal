@@ -157,8 +157,10 @@ ones this package applies (the ops' arguments):
                       further 1 KiB piece's issue, stateful), RD1_IL=1 (il cross-door tiles split on NoC1, else read
                       on NoC0), RD1_ILX=0 (RD1_IL without the split cross-door term), RD1_ILH=1 (RD1_IL in two
                       halves), RD1_IN0N0=1|2 (the 1D in0 pages on NoC0; 2: bound only)
-  2D_NOB=m[:w[:min]]  C++ (HANG2, DESIGN.md 2.108; PF-7 A / B only): offer up to m output blocks per core along M, w
-                      along N, at least min in all (2:1:2 = PF's nob-2 plan); off (1) by default
+  2D_NOB=m[:w[:min]]  C++ (HANG2 / NOB1, DESIGN.md 2.108 / 2.110): offer up to m output blocks per core along M, w
+                      along N (the nob pass of a multi-chunk plan; 2:1 = PF's nob-2 plan); default 2:3 since NOB1, where
+                      the clock is at the floor or pinned; set, the pass runs on any die (A / B on QB2); 1 = off (the
+                      planner before NOB1)
   CCL_RD1=bytes       C++ (HANG2, X9-4 A / B only): every NoC1 DRAM read of a collective call's kernels in commands of
                       this size (65536: unsplit, as before the KRN fix); refused at launch unless DRAMCHK=0
   CCL_ACKED=1         C++ (HANG2, X9-4 A / B only): the collectives' DRAM writes acked, as before the KRN fix; refused
