@@ -64,12 +64,12 @@ CoreAtNocHops get_closest_worker_to_eth_core(const IDevice& device, const CoreCo
 CoreCoord worker_core_from_logical_core(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord, const CoreCoord& logical_core);
 
-// Idle Ethernet cores free for applications, sorted (y, x).
+// App-usable idle Ethernet cores, sorted (y, x).
 // This API is experimental and may evolve into a stable Device API in the future
 std::vector<CoreCoord> get_available_idle_ethernet_cores(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord);
 
-// Largest free L1 range of an available idle Ethernet core.
+// Largest free idle Ethernet L1 range.
 // This API is experimental and may evolve into a stable Device API in the future
 uint32_t get_idle_ethernet_core_free_l1_size(
     distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord, const CoreCoord& logical_core);

@@ -49,7 +49,7 @@ struct IdleEthCore {
 
 class IdleEthL1Arena;
 
-// One range on a set of cores; freed on destruction.
+// One range on a set of cores; RAII.
 class IdleEthL1Allocation {
 public:
     DeviceAddr addr() const { return base_; }

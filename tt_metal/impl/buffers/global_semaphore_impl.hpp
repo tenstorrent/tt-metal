@@ -42,7 +42,7 @@ public:
         BufferType buffer_type,
         uint64_t address);
 
-    // A semaphore on idle Ethernet cores of `devices` (slow dispatch).
+    // Semaphore on idle Ethernet cores of `devices`.
     GlobalSemaphoreImpl(
         distributed::MeshDevice& device,
         const distributed::MeshCoordinateRange& devices,

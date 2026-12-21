@@ -218,7 +218,7 @@ private:
     // if the MeshDevice closes before their owning pipes are destroyed (mirrors
     // the MeshBuffer / weak_ptr<MeshDevice> pattern).
     std::shared_ptr<::tt::tt_metal::DriscL1Arena> drisc_l1_arena_;
-    // Idle Ethernet L1; root mesh only, submeshes share it.
+    // Idle Ethernet L1, shared with submeshes.
     std::shared_ptr<::tt::tt_metal::IdleEthL1Arena> idle_eth_l1_arena_;
     // Where this mesh runs DRAM-sender endpoints, or nullopt when it runs none. Set by initialize_impl().
     std::optional<::tt::tt_metal::DramSenderPlacement> dram_sender_placement_;

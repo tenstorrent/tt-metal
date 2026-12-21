@@ -56,7 +56,7 @@ public:
 
     RoutingPlaneConnectionManager() : num_active_(0) {}
 
-    // The core this kernel runs on, whose L1 holds its connection table.
+    // Core whose L1 holds the connection table.
 #if defined(COMPILE_FOR_IDLE_ERISC)
     static constexpr ProgrammableCoreType my_core_type = ProgrammableCoreType::IDLE_ETH;
 #else

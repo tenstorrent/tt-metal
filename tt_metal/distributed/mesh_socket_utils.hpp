@@ -104,11 +104,11 @@ bool socket_endpoint_on_idle_eth(const SocketConfig& config, SocketEndpoint sock
 uint32_t socket_config_buffer_size(
     const MeshDevice& device, const SocketConfig& config, SocketEndpoint socket_endpoint);
 
-// `size` bytes of L1 on an idle Ethernet endpoint.
+// `size` bytes of idle Ethernet endpoint L1.
 std::shared_ptr<IdleEthL1Allocation> allocate_idle_eth_socket_l1(
     MeshDevice& device, const MeshCoreCoord& endpoint, uint32_t size);
 
-// Virtual NoC coordinate of a worker or Ethernet core.
+// Virtual NoC coordinate of either core type.
 CoreCoord socket_core_virtual_coord(const MeshDevice& device, const MeshCoreCoord& core);
 
 // Allocates a per-core socket buffer on its endpoint device `device_coord` only and reports it to the Inspector, as

@@ -773,8 +773,7 @@ void test_single_connection_multi_device_socket(
     EXPECT_EQ(src_vec, recv_data_readback);
 }
 
-// Sends data_size bytes over a socket whose two endpoints sit on idle Ethernet cores of md0 and md1, and checks them
-// where the receiver writes them, a Tensix L1 buffer on md1.
+// Socket between idle Ethernet cores of md0, md1.
 void test_single_connection_multi_device_socket_on_idle_ethernet(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md0,
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md1,
@@ -803,7 +802,7 @@ void test_single_connection_multi_device_socket_on_idle_ethernet(
     SocketConfig socket_config({socket_connection}, SocketMemoryConfig(BufferType::L1, socket_fifo_size));
     auto [send_socket, recv_socket] = MeshSocket::create_socket_pair(md0, md1, socket_config);
 
-    // The sender reads its pages from its own L1, which only the idle Ethernet arena hands out.
+    // Sender pages live in its arena L1.
     const auto sender_data = md0->impl().idle_eth_l1_arena().allocate(
         {{.chip = sender_device->id(), .core = sender_core}},
         data_size,

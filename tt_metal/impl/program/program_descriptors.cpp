@@ -98,7 +98,7 @@ ProgramDescriptor merge_program_descriptors(const std::vector<ProgramDescriptor>
 
     // Check all pairs of descriptors for overlapping core ranges
     // (different kernels within a single descriptor can share cores, but
-    // kernels from different descriptors should not overlap). Each core type is compared apart.
+    // kernels from different descriptors should not overlap), per core type.
     for (const CoreType core_type : {CoreType::WORKER, CoreType::ETH}) {
         for (size_t i = 0; i < descriptors.size(); ++i) {
             auto ranges_i = collect_all_kernel_core_ranges(descriptors[i], core_type);

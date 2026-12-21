@@ -410,7 +410,7 @@ MeshDeviceImpl::MeshDeviceImpl(
     const auto& mpi_context = metal_env().get_control_plane().get_distributed_context(view_->mesh_id());
     distributed_context_ =
         mpi_context->split(distributed::multihost::Color(id()), distributed::multihost::Key(*mpi_context->rank()));
-    // Unit-mesh roots are never initialized.
+    // In the ctor: unit-mesh roots skip initialize().
     const auto& hal = metal_env().get_hal();
     if (parent_mesh_ == nullptr && hal.has_programmable_core_type(HalProgrammableCoreType::IDLE_ETH)) {
         idle_eth_l1_arena_ = std::make_shared<::tt::tt_metal::IdleEthL1Arena>(

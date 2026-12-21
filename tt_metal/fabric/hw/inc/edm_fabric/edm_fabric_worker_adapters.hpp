@@ -120,7 +120,7 @@ struct WorkerToFabricEdmSenderBase {
     // the core-specific address space used while resolving runtime arguments.
     // sem_args_are_l1_addresses selects whether the teardown and producer-cursor arguments
     // are program-semaphore IDs (default) or L1 addresses supplied directly.
-    // from_connection_table reads the connection from this core's L1 table, as Tensix workers do.
+    // from_connection_table: read this core's L1 connection table.
     template <
         ProgrammableCoreType my_core_type,
         bool sem_args_are_l1_addresses = false,
