@@ -35,8 +35,8 @@
 void kernel_main() {
     constexpr uint32_t window = get_arg(args::send_window);
     static_assert(window >= 1, "at least one packet on its way");
-    constexpr uint32_t trid = get_arg(args::send_trid);  // the ids are a core's: the reader's reads carry 1
-    static_assert(trid >= 2 && trid <= 5, "a sender's transaction id");
+    constexpr uint32_t trid = get_arg(args::send_trid);  // the ids are a core's: conv2d_lanes.hpp names a stream's
+    static_assert(lanes::is_send_trid(trid), "a sender's transaction id");
     // 0: the core's own reader fills the store, and a slot carries its mark once it is whole here.
     // 1: another core's sender fills it: a slot's mark comes with its packet, and the NEXT slot's mark proves it
     //    whole.

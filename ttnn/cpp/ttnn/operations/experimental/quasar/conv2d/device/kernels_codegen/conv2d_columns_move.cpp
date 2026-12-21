@@ -123,6 +123,28 @@ constexpr uint32_t most_home_pieces(uint32_t first, uint32_t count) {
     return most;
 }
 
+// THE WAY HOME'S TRANSACTION IDS (`home_trids`: a hexadecimal digit a thread of the kernel's cores, thread 0's the
+// lowest). The ids are a core's, and the host deals a way-home thread one that no other hart of its core carries
+// meanwhile: an id of the kernel's own (1 to USER_TXN_ID_MAX), another for each thread, and none that a stream's
+// harts carry on the kernel's cores (`stream_harts`: 2 where the cores inject their columns, a reader and a
+// sender; 1 where they pass a column's stream on, a sender; 0 where they do neither). An id that the band's reads
+// carry may be a way-home thread's: it is the thread's once the band is whole (kernel_main).
+constexpr uint32_t kHomeTrids = get_arg(args::home_trids);
+constexpr uint32_t home_trid(uint32_t thread) { return (kHomeTrids >> (4 * thread)) & 0xF; }
+constexpr bool home_trids_dealt(uint32_t first, uint32_t threads, uint32_t stream_harts) {
+    uint32_t seen = 0;
+    for (uint32_t t = first; t < threads; ++t) {
+        const uint32_t trid = home_trid(t);
+        const bool streams = (stream_harts >= 1 && trid == lanes::kSendTrid0) ||
+                             (stream_harts >= 2 && (trid == lanes::kReadTrid0 || trid == lanes::kReadTrid1));
+        if (trid == 0 || trid > USER_TXN_ID_MAX || ((seen >> trid) & 1) || streams) {
+            return false;
+        }
+        seen |= 1u << trid;
+    }
+    return true;
+}
+
 // (thread 0, stride 2) Fills the core's bands down a chain (columns::chain_band, conv2d_columns_store.hpp): from the
 // holders where `source` is columns::kChainNone, else from the bands of the store's shard `source`; `next` is the
 // shard of the core that copies from this one, and `start` the line's first block of a band.
@@ -220,14 +242,16 @@ void kernel_main() {
     constexpr uint32_t kTableBytes = 768;
     constexpr uint32_t turns = get_arg(args::band_turns);
     constexpr uint32_t cols = get_arg(args::grid_columns);  // the grid's columns: a part's cores
-    // The ids are a core's: a column's reader and sender, where the core is its injector, carry 1 to 5.
-    // (a chain's bands carry columns::kChainTrid0 and kChainTrid1 instead of kBandTrid)
-    constexpr uint32_t kBandTrid = 6;
-    constexpr uint32_t kHomeTrid = 7;  // thread t's requests of the way home carry kHomeTrid + t
-    static_assert(kHomeTrid + threads - 1 <= NOC_MAX_TRANSACTION_ID, "a transaction id a thread");
+    // The ids are a core's. The band's reads carry kBandTrid (a chain's bands columns::kChainTrid0 and kChainTrid1),
+    // and thread t's requests of the way home home_trid(t), as the host deals them (above).
+    constexpr uint32_t kBandTrid = columns::kChainTrid0;
+    // The way home's threads: every thread, or where the bands come down a chain every thread but thread 0, which
+    // the bands take for as long as the stream runs: the way home does not wait for it.
+    constexpr uint32_t kHomeFirst = columns::chain_block_sticks != 0 ? 1 : 0;
+    static_assert(threads > kHomeFirst, "a thread for the way home");
     static_assert(
-        kBandTrid == columns::kChainTrid0 && kHomeTrid + threads - 1 < columns::kChainTrid1,
-        "the band's ids and the way home's are apart");
+        home_trids_dealt(kHomeFirst, threads, get_arg(args::stream_harts)),
+        "the way home's transaction ids: a kernel's own, one a thread, none of a stream's harts on these cores");
     constexpr uint32_t tile_bytes = columns::tile_bytes;
     constexpr uint32_t face_bytes = tile_bytes / 4;
     constexpr uint32_t face_row_bytes = face_bytes / kFace;
@@ -309,12 +333,8 @@ void kernel_main() {
     if (holder == kNoHolder) {
         return;
     }
-    // The way home's threads: every thread, or where the bands come down a chain every thread but thread 0, which
-    // the bands take for as long as the stream runs: the way home does not wait for it. This thread is `mine` of
-    // `home_threads`.
-    constexpr uint32_t kHomeFirst = columns::chain_block_sticks != 0 ? 1 : 0;
+    // The way home's threads (kHomeFirst and up): this thread is `mine` of `home_threads`.
     constexpr uint32_t home_threads = threads - kHomeFirst;
-    static_assert(threads > kHomeFirst, "a thread for the way home");
     if constexpr (kHomeFirst != 0) {
         if (t < kHomeFirst) {
             return;
@@ -380,12 +400,12 @@ void kernel_main() {
     // (an id is a constant where a hart asks for its count)
     auto outstanding = [&]() __attribute__((always_inline)) {
         switch (t) {
-            case 0: return lanes::outstanding(kHomeTrid);
-            case 1: return lanes::outstanding(kHomeTrid + 1);
-            case 2: return lanes::outstanding(kHomeTrid + 2);
-            case 3: return lanes::outstanding(kHomeTrid + 3);
-            case 4: return lanes::outstanding(kHomeTrid + 4);
-            default: return lanes::outstanding(kHomeTrid + 5);
+            case 0: return lanes::outstanding(home_trid(0));
+            case 1: return lanes::outstanding(home_trid(1));
+            case 2: return lanes::outstanding(home_trid(2));
+            case 3: return lanes::outstanding(home_trid(3));
+            case 4: return lanes::outstanding(home_trid(4));
+            default: return lanes::outstanding(home_trid(5));
         }
     };
     static_assert(threads <= 6, "a count by its own id for each thread");
@@ -451,7 +471,15 @@ void kernel_main() {
     constexpr uint32_t early = lanes::usable_mark(lanes::end_slot > kEarlySlots ? lanes::end_slot - kEarlySlots : 0);
     while (*lanes::shared_word(store + lanes::mark_at(0, early)) != lanes::mark_word(nonce, early)) {
     }
-    lanes::read_trid(kHomeTrid + t);
+    // The thread's id. One that the band's reads carry is the thread's once the band is whole, behind which the band
+    // has no request on it: the thread that gathered the band has stored band_ready itself, a thread beside a
+    // chain's waits for the word.
+    const uint32_t my_trid = home_trid(t);
+    if (my_trid == kBandTrid || (columns::chain_block_sticks != 0 && my_trid == columns::kChainTrid1)) {
+        while (*lanes::shared_word(store + columns::Signal::band_ready) != columns::done_word(nonce)) {
+        }
+    }
+    lanes::read_trid(my_trid);
     constexpr uint32_t kInFlight = 24;  // the most requests of the thread on their way
     uint32_t to_ask = 0;                // the thread's columns whose note it has not stored yet
     for (uint32_t c = mine; c < cols; c += home_threads) {

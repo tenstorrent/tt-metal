@@ -48,9 +48,9 @@ struct Place {
 void kernel_main() {
     constexpr uint32_t window = get_arg(args::read_window);
     static_assert(window >= 1, "at least one slot's reads in flight");
-    // This hart's reads, by bank (the ids are a core's: its senders' are 2 and 3). An id is a constant wherever the
-    // hart asks for its count: the count of an id it must compute costs it far more.
-    constexpr uint32_t kReadTrid0 = 1, kReadTrid1 = 4;
+    // This hart's reads, by bank (the ids are a core's: conv2d_lanes.hpp names a stream's). An id is a constant
+    // wherever the hart asks for its count: the count of an id it must compute costs it far more.
+    constexpr uint32_t kReadTrid0 = lanes::kReadTrid0, kReadTrid1 = lanes::kReadTrid1;
     constexpr uint32_t total = lanes::end_slot;  // the slots with tiles
 
     // The first read first: the first run of the first group's bias tiles, with nothing ahead of the read but what

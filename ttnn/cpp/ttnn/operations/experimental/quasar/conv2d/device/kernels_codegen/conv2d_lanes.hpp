@@ -380,6 +380,31 @@ inline uint32_t outstanding(uint32_t trid) {
 // Gives this hart's reads the transaction id `trid` (kept by the command buffer until the kernel ends).
 inline void read_trid(uint32_t trid) { ncrisc_noc_set_transaction_id(noc_index, read_cmd_buf, trid); }
 
+// THE TRANSACTION IDS. An id's count of unacknowledged requests is a core's, so the harts of a core carry different
+// ids, and the runtime leaves a kernel the ids 1 to USER_TXN_ID_MAX. A stream's reader carries kReadTrid0 and
+// kReadTrid1, a bank each. Its senders carry kSendTrid0 and the ids behind it, kSendTrids of them at most (the host
+// numbers a core's senders, `send_trid`: its one sender, or the one sender and its forwarder; the sender of a core
+// that passes a column's stream on carries kSendTrid0 too). A hart that may run beside a stream's harts takes
+// none of these.
+constexpr uint32_t kReadTrid0 = 1, kReadTrid1 = 4;
+constexpr uint32_t kSendTrid0 = 2, kSendTrids = 2;
+constexpr bool is_send_trid(uint32_t trid) { return trid >= kSendTrid0 && trid < kSendTrid0 + kSendTrids; }
+constexpr bool is_stream_trid(uint32_t trid) { return trid == kReadTrid0 || trid == kReadTrid1 || is_send_trid(trid); }
+// Whether the `count` ids from `first` on are a kernel's to take on a core that may also inject a stream.
+constexpr bool free_trids(uint32_t first, uint32_t count) {
+    for (uint32_t trid = first; trid < first + count; ++trid) {
+        if (trid == 0 || trid > USER_TXN_ID_MAX || is_stream_trid(trid)) {
+            return false;
+        }
+    }
+    return true;
+}
+static_assert(
+    kReadTrid0 != 0 && kReadTrid1 != 0 && kReadTrid0 != kReadTrid1 && !is_send_trid(kReadTrid0) &&
+        !is_send_trid(kReadTrid1) && kSendTrid0 != 0 && kReadTrid0 <= USER_TXN_ID_MAX &&
+        kReadTrid1 <= USER_TXN_ID_MAX && kSendTrid0 + kSendTrids - 1 <= USER_TXN_ID_MAX,
+    "a stream's transaction ids are a kernel's own, each another");
+
 // One read of `bytes` from the NoC address `src` into this core's L1 at `dst`.
 // Runtime direct: Noc::async_read with a transaction id sets the id and polls its count at every read.
 inline void read(uint64_t src, uint32_t dst, uint32_t bytes) {

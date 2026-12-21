@@ -270,12 +270,17 @@ ttnn::device_operation::ProgramArtifacts Conv2dCodegenColumnsProgramFactory::cre
         move.hw_config = ttnn::create_writer_datamovement_config();
         move.compiler_options.defines = streams.defines();
         bind_named_tensors(move, {"output", "store"});
+        // The stream's harts on the kernel's cores, whose transaction ids the way home's (home_trids) keep clear of:
+        // an injector's reader and sender (2), or the sender of a core that passes the stream on (1).
+        const i64 stream_harts = injectors ? 2 : static_cast<i64>(cg::column_streams_relay(streams));
         set_named_args(move.compile_time_args, streams.store_args());
         set_named_args(move.compile_time_args, columns_ct);
         set_named_args(
             move.compile_time_args,
             {{"move_threads", threads},
              {"move_thread", first_thread},
+             {"home_trids", injectors ? cg::kColumnsInjectorHomeTrids : cg::kColumnsHomeTrids},
+             {"stream_harts", stream_harts},
              {"band_turns", static_cast<i64>(grid.x)},
              {"grid_columns", static_cast<i64>(grid.x)},
              {"home_first", injectors ? upper_holders : 0},

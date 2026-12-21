@@ -51,14 +51,13 @@ constexpr uint32_t part_of(uint32_t row) {
 void kernel_main() {
     constexpr uint32_t turns = get_arg(args::band_turns);
     constexpr uint32_t grid_columns = get_arg(args::grid_columns);
-    // The ids are a core's: a column's reader and sender, where the core is its injector, carry 1 to 5; the chain's
-    // band carries columns::kChainTrid0 and kChainTrid1.
-    constexpr uint32_t kAskTrid = 6;   // the asks of the way home
-    constexpr uint32_t kHomeTrid = 7;  // the reads of the way home
-    static_assert(kHomeTrid <= NOC_MAX_TRANSACTION_ID, "a transaction id for each kind of read");
-    static_assert(
-        kAskTrid == columns::kChainTrid0 && kHomeTrid < columns::kChainTrid1,
-        "the band's ids and the way home's are apart");
+    // The ids are a core's, and the runtime leaves a kernel those up to USER_TXN_ID_MAX. This hart's are the chain's
+    // two, columns::kChainTrid0 and kChainTrid1, which a stream's harts leave (the core may inject its column or
+    // pass the stream on): the band's reads carry them, and then the way home's, which begins when the band is
+    // whole (columns::chain_band returns behind the last acknowledgement of both).
+    constexpr uint32_t kAskTrid = columns::kChainTrid0;   // the asks of the way home
+    constexpr uint32_t kHomeTrid = columns::kChainTrid1;  // the reads of the way home
+    static_assert(kAskTrid != kHomeTrid, "a transaction id for each kind of read");
     // A chain's block of the band, in sticks, and the blocks of the largest part's band.
     constexpr uint32_t kChainBlock = get_arg(args::chain_block_sticks);
     static_assert(kChainBlock != 0, "the band comes down a chain");

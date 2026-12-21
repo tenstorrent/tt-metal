@@ -188,6 +188,17 @@ inline constexpr i64 kColumnsUnicastSendWindow = 2;
 // relay's), and on an injector those its reader and sender leave.
 inline constexpr i64 kColumnsMoveThreads = 6;
 inline constexpr i64 kColumnsInjectorMoveThreads = 4;
+// The NoC transaction ids of those harts' requests on the way home, a hexadecimal digit a hart from the first one up:
+// of a core that only computes, and of an injector. An id's count of unacknowledged requests is a core's, and the
+// runtime leaves kernels the ids 1 to 7, so the harts of a core take different ones among those, and none that the
+// column's stream takes there (device/kernels_codegen/conv2d_lanes.hpp: its reader 1 and 4, its sender 2, which a
+// core that passes the stream on takes too). The band's reads take 6, a chain's 6 and 7: the hart that gathered the
+// band keeps 6 for its way home, and a hart beside a chain's takes one of the two only once the band is whole.
+// So the harts of a core that only computes take 6, 1, 3, 4, 5 and, where no core passes a stream on and there is a
+// sixth, 2; an injector's take 6, 3, 5 and 7. The movers' kernel checks what it is dealt
+// (device/kernels_codegen/conv2d_columns_move.cpp).
+inline constexpr i64 kColumnsHomeTrids = 0x254316;
+inline constexpr i64 kColumnsInjectorHomeTrids = 0x7536;
 // The most sweeps of a column's engines along K (a pair of the column's channel tiles a sweep).
 inline constexpr i64 kColumnsMostSweeps = 2;
 // COLUMNS at stride 2: the most sweeps of a column's engines along K. A NEO counts the sweeps it has

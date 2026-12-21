@@ -36,14 +36,22 @@
 
 namespace {
 
-// This hart's transaction ids. The ids are a core's: where the core also injects a stream its reader's reads carry 1
-// and 4 and its senders' packets 2 and 3 (conv2d_lanes_read.cpp, conv2d_lanes_send.cpp).
+// This hart's transaction ids. The ids are a core's, and the runtime leaves a kernel those up to USER_TXN_ID_MAX:
+// the hart takes the ids that a stream's harts leave, for the core may inject a stream too (conv2d_lanes.hpp).
 constexpr uint32_t kAskTrid = 5;
-// The reads of a band, or of a group of the way home: so many ids, taken in turn, so that as many bands or groups are
-// in flight with an id each.
-constexpr uint32_t kFirstReadTrid = 6, kReadTrids = 8;
+// The reads of a group of the way home: so many ids behind the asks' one, taken in turn, so that as many groups are in
+// flight with an id each.
+constexpr uint32_t kFirstReadTrid = kAskTrid + 1, kReadTrids = 2;
 inline uint32_t trid_of(uint32_t turn) { return kFirstReadTrid + turn % kReadTrids; }
 inline uint32_t outstanding_of(uint32_t turn) { return lanes::outstanding(trid_of(turn)); }
+// The reads of a band of the seams: the same in turn, and the asks' id with them, for the seams' asks are
+// acknowledged before the first band's reads are issued, and the way home's follow the last band's count.
+constexpr uint32_t kBandTrids = kReadTrids + 1;
+static_assert(lanes_s2p::kBands <= 2 * kBandTrids, "a band's place among the ids without a division");
+inline uint32_t band_trid(uint32_t band) { return kAskTrid + (band < kBandTrids ? band : band - kBandTrids); }
+inline uint32_t band_outstanding(uint32_t band) { return lanes::outstanding(band_trid(band)); }
+static_assert(
+    lanes::free_trids(kAskTrid, kBandTrids), "transaction ids of the hart's own: a stream's harts leave them");
 constexpr uint32_t kMostSources = 3;  // the cores that computed the rows of a shard of the output, at most
 
 // A core's coordinates from a byte each of an argument word, as the lanes' kernels take them: x << 16 | y.
@@ -124,7 +132,7 @@ void kernel_main() {
         volatile uint32_t* const progress = lanes::shared_word(store + lanes_s2p::Words::progress);
         uint32_t counted = 0;
         const auto count_bands = [&](uint32_t issued) __attribute__((noinline)) {
-            while (counted < issued && outstanding_of(counted) == 0) {
+            while (counted < issued && band_outstanding(counted) == 0) {
                 *progress = lanes::count_word(nonce, ++counted);
             }
         };
@@ -190,10 +198,10 @@ void kernel_main() {
         for (uint32_t band = 0; band < lanes_s2p::kBands; ++band) {
             // The NEOs' tiles of the band first: the hart's reads go over them. (And the band that had this band's
             // id is counted before the id carries another band's reads.)
-            while (!written(band) || counted + kReadTrids <= band) {
+            while (!written(band) || counted + kBandTrids <= band) {
                 count_bands(band);
             }
-            lanes::read_trid(trid_of(band));
+            lanes::read_trid(band_trid(band));
             read_band(band);
             count_bands(band + 1);
         }

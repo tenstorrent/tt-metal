@@ -260,9 +260,13 @@ inline void gather(
 }
 
 // A chain's transaction ids on a core: a block's reads carry one of them by turns (and a head's asks of its holders
-// the first, before any block). No other command of the core carries them while the band is filled.
-constexpr uint32_t kChainTrid0 = 6, kChainTrid1 = 13;
-static_assert(kChainTrid1 <= NOC_MAX_TRANSACTION_ID, "a chain's transaction ids");
+// the first, before any block). No other command of the core carries them while the band is filled: a hart takes one
+// of them for other requests only once band_ready is stored, behind which the chain issues none. The runtime leaves
+// a kernel the ids up to USER_TXN_ID_MAX.
+constexpr uint32_t kChainTrid0 = 6, kChainTrid1 = 7;
+static_assert(
+    kChainTrid0 != kChainTrid1 && lanes::free_trids(kChainTrid0, 1) && lanes::free_trids(kChainTrid1, 1),
+    "a chain's transaction ids: a kernel's own, and none of a stream's (a chain's core may inject one)");
 // Where a core has no core before it in its line (a head: it reads the band from the holders), or none after it.
 constexpr uint32_t kChainNone = ~0u;
 

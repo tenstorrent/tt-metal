@@ -77,9 +77,13 @@ void kernel_main() {
     static_assert(lanes::spread, "the mover is a kernel of the spread");
     constexpr uint32_t kRows = 3;  // the foreign rows the kernel has arguments for
     static_assert(lanes::foreign_rows == kRows, "an input page and an output page for each foreign row");
-    // The ids are a core's: a reader's reads carry 1 and 4, its senders' packets 2 and 3.
-    constexpr uint32_t kReadTrid = 8;                   // row j's reads carry kReadTrid + j
-    constexpr uint32_t kWriteTrid = kReadTrid + kRows;  // every write home
+    // The ids are a core's, and the runtime leaves a kernel those up to USER_TXN_ID_MAX: this hart takes the ids
+    // that a stream's harts leave (conv2d_lanes.hpp). Row j's reads carry kReadTrid + j. The writes home carry the
+    // first row's id: the first of them is issued when every read is acknowledged, so the id counts the writes alone
+    // from then on.
+    constexpr uint32_t kReadTrid = 5;
+    constexpr uint32_t kWriteTrid = kReadTrid;
+    static_assert(lanes::free_trids(kReadTrid, kRows), "a transaction id of the hart's own for each row");
     constexpr uint32_t window = get_arg(args::move_window);
     constexpr uint32_t stream_window = get_arg(args::move_stream_window);
     static_assert(window >= 1 && stream_window >= 1, "at least one packet on its way");
@@ -145,7 +149,8 @@ void kernel_main() {
     }
     lanes::read_trid(0);  // the hart goes back with id 0 in its read buffer
 
-    // OUT: a row's tiles of a spread group once every NEO has packed its tiles of them.
+    // OUT: a row's tiles of a spread group once every NEO has packed its tiles of them. (Every turn of every row is
+    // whole here, so no read is unacknowledged and kWriteTrid counts the writes alone.)
     const uint32_t half = get_arg(args::half);  // its one row is a half row
     const uint32_t out_page[kRows] = {get_arg(args::out_page0), get_arg(args::out_page1), get_arg(args::out_page2)};
     const auto acc_out = TensorAccessor(tensor::output);
