@@ -640,7 +640,7 @@ from ttnn._ttnn.operations.experimental import TensorPrefetcherSelectorMode
 
 experimental.TensorPrefetcherSelectorMode = TensorPrefetcherSelectorMode
 
-# Sparse KV dispatch: which of a requester's needed rows a dispatch sends
+# Sparse KV dispatch partition and sliding-window transfer mode
 from ttnn._ttnn.operations.experimental import SparseKvDispatchPart, WindowTransfer
 
 experimental.SparseKvDispatchPart = SparseKvDispatchPart

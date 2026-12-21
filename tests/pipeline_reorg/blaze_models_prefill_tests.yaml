@@ -1061,7 +1061,9 @@
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_weights.py::test_tier1_weights_run_the_reference_stack" \
           "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_counts_non_finite_rows[blackhole-8x4]" \
           "models/demos/deepseek_v3_d_p/tests/test_runner_output_check.py::test_output_check_time_at_the_sc4_request[blackhole-8x4]" \
-          -vvv --tb=short
+          -k "not 4x4-torus-xy" -vvv --tb=short &&
+      models/demos/deepseek_v3_d_p/tests/run_subtorus_4x4_tests.sh --timeout-s 360 --expect 5 \
+          models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_shared_window.py
     '
   test_type: glm54_components_suite
   test_tags: [glm_5_4, mla, block, transformer, determinism]
