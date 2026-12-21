@@ -95,6 +95,11 @@ ERROR = ("", {}, True)
         pytest.param(
             CALC + "\n<tool_call>\n{oops}\n</tool_call><|im_end|>", [CALC_CALL, ERROR], id="good call, then bad call"
         ),
+        pytest.param(
+            '<tool_call>\n{"name": "a", "arguments": ' + "[" * 2000 + "]" * 2000 + "}\n</tool_call><|im_end|>",
+            [ERROR],
+            id="deeply nested arguments",
+        ),
     ],
 )
 def test_qwen3_parse(qwen3_tokenizer, turn_text, expected):
