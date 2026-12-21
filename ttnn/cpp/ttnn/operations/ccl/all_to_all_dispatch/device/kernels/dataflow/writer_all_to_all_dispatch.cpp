@@ -144,10 +144,8 @@ void kernel_main() {
     DataflowBuffer cb_indices(dfb::indices);
     DataflowBuffer cb_mapping(dfb::mapping);
     Scratchpad<uint8_t> send_preparation(scratch::send_preparation);
-
-    uint32_t send_preparation_buffer_address =
-        static_cast<uint32_t>(local_mem::detail::AddressAccess::address(send_preparation.local_mem()));
-    detail::zero_buffer_async(noc, send_preparation, (token_end_idx - token_start_idx) * num_devices * sizeof(uint8_t));
+    const uint32_t send_preparation_bytes = (token_end_idx - token_start_idx) * num_devices * sizeof(uint8_t);
+    detail::zero_buffer_async(noc, send_preparation, send_preparation_bytes);
 
 #ifdef AXIS
     constexpr ReplicateGroup axis = ReplicateGroup(AXIS);
@@ -207,7 +205,8 @@ void kernel_main() {
 
     // Based on the selected experts, we dispatch the input tokens to the corresponding devices
     cb_mapping.wait_front(mapping_pages);
-    uint8_t* send_preparation_buffer = (uint8_t*)send_preparation_buffer_address;
+    // The NoC zeroed the bitmap; the lock drops any stale cached copy of it (Quasar DM cores).
+    const auto send_preparation_lock = send_preparation.scoped_lock(0, send_preparation_bytes);
     for (uint32_t local_token = token_start_idx; local_token < token_end_idx; local_token++) {
         // global_token is the global token index for the current token
         // we need the global token index to write to the output buffer – each global token that could potentially be
@@ -228,8 +227,8 @@ void kernel_main() {
             // if there is no tensor parallelism, then the token will only be sent to one device
             for (uint32_t d = device_begin_idx; d < device_end_idx; d += device_stride) {
                 if (devices_for_expert[d] == 1 &&
-                    send_preparation_buffer[(local_token - token_start_idx) * num_devices + d] == 0) {
-                    send_preparation_buffer[(local_token - token_start_idx) * num_devices + d] = 1;
+                    send_preparation[(local_token - token_start_idx) * num_devices + d] == 0) {
+                    send_preparation[(local_token - token_start_idx) * num_devices + d] = 1;
                     if (d == linearized_mesh_coord) {
                         // if the expert lives on the current device, we dispatch the input token to it
                         detail::dispatch_input_local_device_flushed(
