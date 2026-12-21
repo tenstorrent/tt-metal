@@ -6,8 +6,9 @@
 the stage plan, the noise of a progressive run and the latent re-grid helpers.
 
 Pure torch and stdlib. Besides the C2S maths modules next to it (`c2s_schedule`: stdlib only, `c2s_spectral`:
-torch only, `c2s_channel_handover`: torch and numpy) nothing here imports ttnn or another tt_dit module, so these
-files can be loaded and tested on a machine without a device.
+torch only, `c2s_channel_handover`: torch and numpy) and `packing` (torch, numpy, PIL; the pipeline's row
+layout) nothing here imports ttnn or another tt_dit module, so these files can be loaded and tested on a machine
+without a device.
 
 C2S = "Coarse-to-Sparse Diffusion" (arXiv 2612.10446): early denoise steps on a smaller latent grid, later
 steps with windowed attention. This module holds the grid part and the request's attention-window fields
@@ -41,6 +42,7 @@ from .c2s_spectral import (
     spectral_resize,
     token_band_catchup,
 )
+from .packing import patchify_video_latents, unpatchify_video_tokens
 
 # off: the base pipeline. fixed_grid: the whole request on one smaller grid. stages: a hand-written stage list.
 # c2s: the paper's plan from `c2s_schedule.build_plan`, grown by SPEED's expansion `c2s_spectral.spectral_expand`.
@@ -84,6 +86,120 @@ def dct_resize_latents(latents: torch.Tensor, height: int, width: int) -> torch.
     if (latents.shape[-2], latents.shape[-1]) == (height, width):
         return latents.clone()
     return spectral_resize(latents, (int(height), int(width)))
+
+
+# ---------------------------------------------------------------------------------------------- keyframe anchors
+#
+# FL2VA on the base pipeline (`pipeline_minimax_h3.MiniMaxH3Pipeline.__call__`, steps 3-5): each keyframe is encoded
+# by the video VAE at the request's canvas into one latent frame = `rows_per_frame` packed rows, noise-augmented once
+# (`scheduler.scale_noise(rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)`: 0.999 x clean + 0.001 x noise, the
+# noise being the first draw off the request generator), and packed as one block per anchor between the text and
+# the audio rows (`packing.build_packed_sequence(..., keyframe_anchors)`, anchor time = the text length for "first",
+# the last frame's time for "last"); the base loop never writes those rows and the decode drops them. On a staged
+# request the anchors must exist at every stage grid with the target frames' row rule (`rows_per_frame` follows the
+# grid: 252 rows at 12x21 tokens, 448 at 16x28, 700 at 20x35, 1008 at 24x42 per keyframe), while the keyframe's
+# vision block in the text stream (1016 rows at 1344x768) comes from the conditioner at the full canvas and never
+# changes. The anchors of a stage are the plain full-grid request's rows resized to the stage grid, taken from those
+# full-grid rows at every stage (never from the expanded state of a hand-over).
+
+
+def keyframe_rows_per_frame(grid: Sequence[int], patch_hw: tuple[int, int] = (2, 2)) -> int:
+    """Packed rows of one latent frame at latent `grid` `(H, W)` with the spatial patch `patch_hw` (2x2: H/2 x W/2)."""
+    return (int(grid[0]) // int(patch_hw[0])) * (int(grid[1]) // int(patch_hw[1]))
+
+
+def keyframe_anchor_rows(
+    rows_full: torch.Tensor,
+    count: int,
+    full_grid: Sequence[int],
+    grid: Sequence[int],
+    channels: int,
+    patch_size: tuple[int, int, int],
+) -> torch.Tensor:
+    """The anchor rows of `count` keyframes at latent `grid`, from their rows at `full_grid`.
+
+    `rows_full` holds one block of `rows_per_frame(full_grid)` rows per keyframe in packed order. Per keyframe the
+    block is unpacked to `(1, C, 1, H, W)`, resized with `dct_resize_latents` (the noise-free orthonormal-DCT crop
+    scaled by the square root of the area ratio: the same low block the coupled noise takes from the full-grid noise
+    field, `coupled_initial_noise`, and that the spectral expansion copies back unscaled at a hand-over) and packed
+    again. At the full grid the result is a copy of `rows_full`. Returned in `rows_full`'s dtype.
+    """
+    count = int(count)
+    patch_hw = (int(patch_size[1]), int(patch_size[2]))
+    full_h, full_w = int(full_grid[0]), int(full_grid[1])
+    height, width = int(grid[0]), int(grid[1])
+    per_full = keyframe_rows_per_frame((full_h, full_w), patch_hw)
+    if rows_full.ndim != 2 or rows_full.shape[0] != count * per_full:
+        raise ValueError(
+            f"keyframe rows {tuple(rows_full.shape)} are not {count} blocks of {per_full} rows (grid {full_h}x{full_w})"
+        )
+    if height > full_h or width > full_w or height % patch_hw[0] or width % patch_hw[1]:
+        raise ValueError(f"anchor grid {height}x{width} must fit the full grid {full_h}x{full_w} and the patch {patch_hw}")
+    blocks = []
+    for index in range(count):
+        block = rows_full[index * per_full : (index + 1) * per_full]
+        latent = unpatchify_video_tokens(block, 1, full_h, full_w, int(channels), tuple(patch_size))
+        blocks.append(patchify_video_latents(dct_resize_latents(latent, height, width), tuple(patch_size)))
+    return torch.cat(blocks).to(rows_full.dtype)
+
+
+@dataclass(frozen=True)
+class C2SKeyframeAnchors:
+    """The keyframe anchors of one staged request: the plain full-grid request's rows, re-taken at every stage grid.
+
+    `rows_full` are the rows that request carries (`[count x rows_per_frame(full_grid), C x patch]`: encoded at the
+    full canvas, noise-augmented once with the request's condition noise); `rows_at(grid)` is the anchor block of a
+    stage on `grid`, by `keyframe_anchor_rows` from `rows_full` every time, never from a stage's expanded state.
+    `anchors` is the packed order (`"first"`, `"last"`) the layout is built with (`build_packed_sequence`).
+    """
+
+    anchors: tuple[str, ...]
+    rows_full: torch.Tensor
+    full_grid: tuple[int, int]
+    channels: int
+    patch_size: tuple[int, int, int]
+
+    def __post_init__(self) -> None:
+        if not self.anchors or any(anchor not in ("first", "last") for anchor in self.anchors):
+            raise ValueError(f"keyframe anchors must be 'first' and/or 'last' in packed order, got {self.anchors!r}")
+        expected = self.count * self.rows_per_frame(self.full_grid)
+        if self.rows_full.ndim != 2 or self.rows_full.shape[0] != expected:
+            raise ValueError(
+                f"{self.count} keyframe(s) at grid {self.full_grid} make {expected} rows, got {tuple(self.rows_full.shape)}"
+            )
+
+    @property
+    def count(self) -> int:
+        return len(self.anchors)
+
+    @property
+    def patch_hw(self) -> tuple[int, int]:
+        return (int(self.patch_size[1]), int(self.patch_size[2]))
+
+    def rows_per_frame(self, grid: Sequence[int]) -> int:
+        return keyframe_rows_per_frame(grid, self.patch_hw)
+
+    def num_rows(self, grid: Sequence[int]) -> int:
+        """Anchor rows a layout on `grid` holds: the count the stage's `_denoise` and the decode drop."""
+        return self.count * self.rows_per_frame(grid)
+
+    def rows_at(self, grid: Sequence[int]) -> torch.Tensor:
+        """The anchor block for a stage on `grid` (a copy at the full grid), always from `rows_full`."""
+        return keyframe_anchor_rows(self.rows_full, self.count, self.full_grid, grid, self.channels, self.patch_size)
+
+    def describe(self, stage_grids: Sequence[Sequence[int] | None] = ()) -> dict:
+        """For the report: the anchors, the full-grid rows and the rows per stage grid."""
+        return {
+            "anchors": list(self.anchors),
+            "count": self.count,
+            "full_grid": [int(self.full_grid[0]), int(self.full_grid[1])],
+            "rows_full": int(self.rows_full.shape[0]),
+            "rows_per_stage": [
+                None if grid is None else [[int(grid[0]), int(grid[1])], self.num_rows(grid)] for grid in stage_grids
+            ],
+            "source": "dct_resize_latents of the full-grid rows per stage (a copy at the full grid), "
+            "re-taken from them at every stage",
+        }
 
 
 # ---------------------------------------------------------------------------------------------- re-grid hook

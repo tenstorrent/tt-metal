@@ -46,7 +46,7 @@ class C2SSparseLayout:
     """What a window mask depends on besides the window: the packed layout of one ``_denoise`` call and the shape
     of the mask. Hashable: it is the layout half of the cache key."""
 
-    n_prefix_rows: int  # rows in front of the video rows (text + audio); T2VA has no condition rows
+    n_prefix_rows: int  # rows in front of the target video rows: text, keyframe anchor rows (fl2va), audio
     frames: int  # token grid of the video rows
     h_tok: int
     w_tok: int
@@ -92,14 +92,26 @@ class C2SSparseLayout:
     @classmethod
     def for_packed_sequence(cls, packed, *, grid: Sequence[int], **kwargs) -> "C2SSparseLayout":
         """The same from the pipeline's packed layout (``MiniMaxH3PackedSequence``) and the token grid of its
-        video rows. T2VA only: condition rows would sit between the text and the audio rows, and the window rule
-        knows one prefix and one video grid."""
-        if packed.num_condition_video_rows or packed.num_condition_audio_rows:
-            raise ValueError("a C2S window mask serves T2VA layouts only (no condition rows)")
+        target video rows. T2VA and FL2VA: the keyframe anchor blocks sit with the text ahead of the audio rows
+        (``build_packed_sequence``), so they are prefix rows of the mask, dense both ways, as the model attends
+        them. Ref2VA layouts (condition audio rows, or condition video rows that are not one block ahead of the
+        target rows) are refused: the window rule knows one prefix and one video grid."""
+        if packed.num_condition_audio_rows:
+            raise ValueError("a C2S window mask serves T2VA and FL2VA layouts only (no condition audio rows)")
         frames, h_tok, w_tok = (int(v) for v in grid)
-        n_prefix_rows = int(packed.sequence_length) - frames * h_tok * w_tok
+        video = frames * h_tok * w_tok
+        n_prefix_rows = int(packed.sequence_length) - video
         if n_prefix_rows < 0:
             raise ValueError(f"grid {tuple(grid)} holds more rows than the packed sequence ({packed.sequence_length})")
+        num_cond = int(packed.num_condition_video_rows)
+        if num_cond:
+            # The target rows must be the tail of the sequence, the anchor rows ahead of them inside the prefix.
+            indices = packed.video_indices
+            if int(indices.numel()) != num_cond + video or int(indices[num_cond]) != n_prefix_rows:
+                raise ValueError(
+                    "a C2S window mask needs the keyframe anchor rows ahead of the target video rows "
+                    f"({num_cond} condition rows, target start {int(indices[num_cond])}, prefix {n_prefix_rows})"
+                )
         return cls.for_request(n_prefix_rows=n_prefix_rows, grid=grid, **kwargs)
 
     @property
