@@ -578,6 +578,18 @@ void wait_until_cores_done(
             std::chrono::duration_cast<std::chrono::milliseconds>(rtoptions.get_timeout_duration_for_operations())
                 .count();
     }
+    // On a simulator, an unbounded wait may instead be bounded in simulated cycles: TT_METAL_SIM_CYCLE_TIMEOUT
+    // (unset or 0: wait forever, as before). Wall-clock time says little on a simulator, and its own hang
+    // watchdog does not fire while a data-movement core spins on a buffer. Each poll below is one device read, and
+    // each device read steps the simulator by one clock (UMD TTSimTTDevice::after_read), so the polls count the
+    // simulated cycles spent waiting.
+    uint64_t sim_cycle_budget = 0;
+    uint64_t sim_cycles_waited = 0;
+    if (is_simulator && timeout_ms == 0) {
+        if (const char* budget = std::getenv("TT_METAL_SIM_CYCLE_TIMEOUT")) {
+            sim_cycle_budget = std::strtoull(budget, nullptr, 10);
+        }
+    }
     tt::tt_metal::internal::DeviceErrorWatch error_watch(context, device_id);
     while (!not_done_phys_cores.empty()) {
         throw_if_watcher_tripped_in_test_mode(context, device_id);
@@ -602,6 +614,18 @@ void wait_until_cores_done(
                     timeout_ms,
                     cores);
             }
+        } else if (sim_cycle_budget > 0 && sim_cycles_waited > sim_cycle_budget) {
+            std::string cores = fmt::format("{}", fmt::join(not_done_phys_cores, ", "));
+
+            error_watch.check_now();
+            context.on_dispatch_timeout_detected();
+
+            TT_THROW(
+                "Device {}: Simulator cycle timeout (~{} cycles, budget {}) waiting for physical cores to finish: {}.",
+                device_id,
+                sim_cycles_waited,
+                sim_cycle_budget,
+                cores);
         }
 
 #ifdef DEBUG
@@ -615,6 +639,7 @@ void wait_until_cores_done(
         }
 #endif
 
+        sim_cycles_waited += not_done_phys_cores.size();  // one read, so one simulated clock, per core polled
         for (auto it = not_done_phys_cores.begin(); it != not_done_phys_cores.end();) {
             const auto& phys_core = *it;
 
