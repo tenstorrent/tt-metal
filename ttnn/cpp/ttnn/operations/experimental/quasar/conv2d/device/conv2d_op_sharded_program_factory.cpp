@@ -72,9 +72,6 @@ using ttnn::prim::Conv2dCb;
 using ttnn::prim::get_cb_info;
 using ttnn::prim::get_cb_info_by_name;
 
-// Compute kernel addressing mode divides addresses with 16
-constexpr uint32_t COMPUTE_KERNEL_ADDRESS_DIVISOR = 16;
-
 struct ActivationReuseConfig {
     uint32_t image_width_tiles = 0;
     uint32_t image_width_mod_tile = 0;
@@ -245,6 +242,27 @@ const m2::KernelSpecName KERNEL_OUT_DRAIN{"out_drain"};  // Program A: credit-on
 
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
+
+void to_sfpu_activation_defines(
+    const unary::UnaryWithParam& activation, DataType dtype, std::map<std::string, std::string>& defines) {
+    const auto op = unary::utils::get_quasar_sfpu_op(activation, dtype);
+    TT_FATAL(op.has_value(), "Quasar conv: fused activation {} has no 2.0 SFPU op", activation.op_type);
+    // The arguments of the one call `key` holds, written `name<...>(arguments);`.
+    const auto arguments = [&](const std::string& key) {
+        const std::string call = defines.extract(key).mapped();
+        const auto open = call.find('(');
+        TT_FATAL(open != std::string::npos && call.ends_with(");"), "Expected one call, got \"{}\"", call);
+        return call.substr(open + 1, call.size() - open - 3);
+    };
+    std::string tile_args = arguments("SFPU_OP_FUNC_ACTIVATION");
+    TT_FATAL(tile_args == "i" || tile_args.starts_with("i, "), "Expected a call on tile i, got \"{}\"", tile_args);
+    if (!op->values.empty()) {
+        tile_args += ", " + op->values;
+    }
+    defines["SFPU_ACTIVATION_OP"] = op->tag;
+    defines["SFPU_ACTIVATION_INIT_ARGS"] = arguments("SFPU_OP_INIT_ACTIVATION");
+    defines["SFPU_ACTIVATION_TILE_ARGS"] = tile_args;
+}
 
 // [#48552] Per-kernel runtime-arg population helpers, extracted from create_program_artifacts to keep its
 // clang-tidy cognitive complexity under threshold. Pure code motion: each fills the per-kernel run-args map
@@ -657,7 +675,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     const tt::DataFormat tilized_act_df = tt::tt_metal::datatype_to_dataformat_converter(output.dtype());
 
-    const auto& packer_l1_acc = compute_kernel_config.packer_l1_acc;
     auto& dst_full_sync_en = compute_kernel_config.dst_full_sync_en;
 
     TT_FATAL(
@@ -1180,7 +1197,6 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
 
     const uint32_t tilized_act_tile_size = tt::tile_size(tilized_act_df);
 
-    const bool packer_l1_acc_en = ttnn::prim::determine_packer_l1_acc(packer_l1_acc, has_bias, in0_num_blocks_w);
     const uint32_t batch = sliding_window_config.get_output_shape()[0];
     const uint32_t output_image_width = sliding_window_config.get_output_shape()[2];
     const uint32_t output_image_height = sliding_window_config.get_output_shape()[1];
@@ -1411,6 +1427,9 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
     uint32_t reader_arg_act_block_h_datums = (enable_split_reader ? act_block_h_datums_split : act_block_h_datums);
     TT_FATAL(reader_arg_act_block_h_datums % 2 == 0, "2 Indices are packed in one uint32_t word.");
 
+    // Unused on Quasar today: the split reader and activation reuse are deferred there (both are forced off above),
+    // and the compute kernel reads none of the results below. This host code should be cleaned up or completed by
+    // the op owners; it is outside the Compute 2.0 port.
     ActivationReuseConfig activation_reuse_config;
     if (enable_activation_reuse) {
         activation_reuse_config = calculate_activation_reuse_params(
@@ -1444,6 +1463,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
         // dtype.
         compute_defines.merge(ttnn::operations::unary::utils::get_defines(
             fused_activation.value().op_type, fused_activation.value().params, "ACTIVATION", "i", output.dtype()));
+        to_sfpu_activation_defines(fused_activation.value(), output.dtype(), compute_defines);
     }
     ttnn::operations::compute_throttle_utils::throttle_mm_perf(
         device->arch(), output_cores.num_cores(), compute_defines, ttnn::get_throttle_level(compute_kernel_config));
@@ -2363,30 +2383,7 @@ ttnn::device_operation::ProgramArtifacts Conv2dShardedProgramFactory::create_pro
             {"partials_cb_uses_output", (uint32_t)partials_cb_uses_output},
             {"in0_nblocks_w_tilize", conv_act_c_blocks},
             {"pack_relu", (uint32_t)pack_relu},
-            {"packer_untilize", (uint32_t)(weight_block_w_ntiles <= 8)},
-            {"packer_l1_acc", (uint32_t)packer_l1_acc_en},
-            {"fuse_bias", (uint32_t)has_bias},
-            {"split_reader", (uint32_t)enable_split_reader},
-            {"activation_reuse", (uint32_t)enable_activation_reuse},
         };
-        if (enable_activation_reuse) {
-            compute_kernel_spec.compile_time_args.insert(
-                {"image_width_in_tiles", activation_reuse_config.image_width_tiles});
-            compute_kernel_spec.compile_time_args.insert(
-                {"window_reuse_offset", activation_reuse_config.reuse_window_offset / COMPUTE_KERNEL_ADDRESS_DIVISOR});
-            compute_kernel_spec.compile_time_args.insert(
-                {"tilized_cb_row_offset",
-                 activation_reuse_config.tilized_cb_row_offset / COMPUTE_KERNEL_ADDRESS_DIVISOR});
-            compute_kernel_spec.compile_time_args.insert(
-                {"tilized_cb_second_reader_offset",
-                 activation_reuse_config.tilized_cb_second_reader_offset / COMPUTE_KERNEL_ADDRESS_DIVISOR});
-        } else {
-            compute_kernel_spec.compile_time_args.insert({"image_width_in_tiles", 0u});
-            compute_kernel_spec.compile_time_args.insert({"window_reuse_offset", 0u});
-            compute_kernel_spec.compile_time_args.insert({"tilized_cb_row_offset", 0u});
-            compute_kernel_spec.compile_time_args.insert({"tilized_cb_second_reader_offset", 0u});
-        }
-        compute_kernel_spec.compile_time_args.insert({"split_reader_cb_shared", 0u});
 
         if (has_bias) {
             compute_kernel_spec.compiler_options.defines.insert({"FUSE_BIAS", "1"});
