@@ -133,7 +133,7 @@ inline void _llk_unpack_tilize_strided_mop_config_(
     const std::uint32_t face_column_rows   = tensor_shape.num_faces_r_dim * tensor_shape.face_r_dim;
     const std::uint32_t num_row_groups     = (face_column_rows + GROUP_ROWS - 1) / GROUP_ROWS;
     const std::uint32_t group_l1_rows      = GROUP_ROWS * num_faces_c_dim * full_ct_dim;
-    const std::uint32_t face_column_rewind = (0u - (num_row_groups - 1) * group_l1_rows) & (ckernel::trisc::TILE_SEL_IDX_LIMIT - 1);
+    const std::uint32_t face_column_rewind = (0u - ((num_row_groups - 1) * group_l1_rows)) & (ckernel::trisc::TILE_SEL_IDX_LIMIT - 1);
     LLK_ASSERT(
         tensor_shape.num_faces_r_dim == 1 || (num_faces_c_dim == 1 && tensor_shape.face_r_dim % GROUP_ROWS == 0),
         "Strided unpack tilize reads the second face row in the same face column only when it follows the first in SrcA");
@@ -182,8 +182,8 @@ inline void _llk_unpack_tilize_strided_mop_config_(
             {
                 for (std::uint32_t group = 0; group < num_row_groups; group++)
                 {
-                    const bool last_group   = (group == num_row_groups - 1);
-                    const bool last_of_tile = last_group && (face_column == num_faces_c_dim - 1);
+                    const bool last_group   = (group == (num_row_groups - 1));
+                    const bool last_of_tile = last_group && (face_column == (num_faces_c_dim - 1));
                     TT_INSN(unpack_group(last_of_tile ? 0 : GROUP_ROWS, last_group, last_of_tile));
                     // An INC moves L1 down after every group, and after the last one to the top of the next face column.
                     if (inc_after_group)

@@ -544,7 +544,7 @@ inline void _llk_math_matmul_di_mop_config_(const MathFidelitySchedule fidelity,
 
     constexpr std::uint32_t FACE_PAIRS     = ENABLE_2X_FORMAT ? 4 : 8;
     constexpr std::uint32_t OPS_PER_FACE   = FACE_R_DIM / ELTWISE_MATH_ROWS;
-    constexpr std::uint32_t replay_buf_len = FACE_PAIRS * OPS_PER_FACE - 1;
+    constexpr std::uint32_t replay_buf_len = (FACE_PAIRS * OPS_PER_FACE) - 1;
 
     // The MOP supplies the final row group of the final face pair.
     constexpr std::uint32_t REPLAY_ROWS = FACE_R_DIM - ELTWISE_MATH_ROWS;
@@ -699,7 +699,7 @@ inline void _llk_math_matmul_block_(std::uint8_t ct_dim, std::uint8_t rt_dim)
     const bool reuse_a                    = ct_dim >= rt_dim;
     const std::uint32_t t_dim             = reuse_a ? rt_dim : ct_dim;
     const std::uint32_t rut_dim           = reuse_a ? ct_dim : rt_dim; // reuse-dim
-    const bool strided_dest               = !reuse_a && ct_dim >= 2;
+    const bool strided_dest               = !reuse_a && (ct_dim >= 2);
     const std::uint32_t dst_rows_per_tile = strided_dest ? 1U << ckernel::trisc::dest_tile_shape_idx : 0;
 
     for (std::uint32_t t = 0; t < t_dim; t++)

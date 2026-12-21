@@ -34,7 +34,7 @@ inline void _llk_unpack_binary_broadcast_operands_mop_config_(
     const std::uint32_t MOP_OUTER_LOOP     = num_tiles;
     constexpr std::uint32_t MOP_INNER_LOOP = 1;
     // z_dim is 4 only for a full 32x32 tile. Every other shape is one hardware tile per face.
-    const bool per_face_l1 = num_faces != 1u && num_faces != NUM_FACES;
+    const bool per_face_l1 = (num_faces != 1u) && (num_faces != NUM_FACES);
 
     auto srcb_face_index = [tensor_shape](std::uint32_t face) -> std::uint32_t
     {
@@ -74,7 +74,7 @@ inline void _llk_unpack_binary_broadcast_operands_mop_config_(
                 for (std::uint32_t face = 0; face < srcb_posts; ++face)
                 {
                     const std::uint32_t src_face = srcb_face_index(face);
-                    const std::uint32_t next_src = (face + 1u < srcb_posts) ? srcb_face_index(face + 1u) : num_faces;
+                    const std::uint32_t next_src = ((face + 1u) < srcb_posts) ? srcb_face_index(face + 1u) : num_faces;
                     // Math re-reads SrcB at row 0. The source increment runs after the read and
                     // lands on the next face, or on the next software tile after the last post.
                     TT_UNPACR1_TILE_INC(0 /*Dst Tile Idx*/, next_src - src_face /*Src_Tile_Idx_Inc*/, buf_desc_id_1, 1 /*Set Dvalid*/);
@@ -92,7 +92,7 @@ inline void _llk_unpack_binary_broadcast_operands_mop_config_(
                 TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_unpacr::UNP_A, 0);
                 for (std::uint32_t face = 0; face < num_faces; ++face)
                 {
-                    const bool last_face = face + 1u == num_faces;
+                    const bool last_face = (face + 1u) == num_faces;
                     TT_UNPACR0_TILE_INC(dest_stride, 1 /*Src Tile Idx*/, buf_desc_id_0, last_face ? 1u : 0u /*Set Dvalid*/);
                 }
             });

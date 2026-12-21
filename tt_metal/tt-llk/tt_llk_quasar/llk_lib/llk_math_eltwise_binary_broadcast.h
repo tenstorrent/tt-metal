@@ -121,7 +121,7 @@ inline void _llk_math_eltwise_binary_broadcast_mop_config_(
                 {
                     // First phase overwrites unless this tile folds into the previous dest result.
                     // TTI encodings must be immediates, so the accumulate bit is a literal in each branch.
-                    if (acc_to_dest || i > 0)
+                    if (acc_to_dest || (i > 0))
                     {
                         TTI_ELWMUL(p_elwise::CLR_NONE, 1, SRCB_BROADCAST_TYPE, ADDR_MOD_3, 0);
                     }

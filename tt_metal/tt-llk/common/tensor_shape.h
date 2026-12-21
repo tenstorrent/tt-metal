@@ -76,8 +76,8 @@ static_assert(sizeof(TensorShape) == 4, "TensorShape must be 4 bytes");
 
 constexpr bool operator==(const TensorShape& lhs, const TensorShape& rhs)
 {
-    return lhs.face_r_dim == rhs.face_r_dim && lhs.face_c_dim == rhs.face_c_dim && lhs.num_faces_r_dim == rhs.num_faces_r_dim &&
-           lhs.num_faces_c_dim == rhs.num_faces_c_dim;
+    return (lhs.face_r_dim == rhs.face_r_dim) && (lhs.face_c_dim == rhs.face_c_dim) && (lhs.num_faces_r_dim == rhs.num_faces_r_dim) &&
+           (lhs.num_faces_c_dim == rhs.num_faces_c_dim);
 }
 
 constexpr bool operator!=(const TensorShape& lhs, const TensorShape& rhs)
@@ -95,7 +95,7 @@ constexpr bool operator!=(const TensorShape& lhs, const TensorShape& rhs)
  */
 constexpr std::uint32_t tiny_face_stride(const TensorShape& tensor_shape)
 {
-    return tensor_shape.face_r_dim < MAX_FPU_ROWS ? MAX_FPU_ROWS / tensor_shape.face_r_dim : 1;
+    return (tensor_shape.face_r_dim < MAX_FPU_ROWS) ? (MAX_FPU_ROWS / tensor_shape.face_r_dim) : 1;
 }
 
 /**
@@ -162,7 +162,7 @@ constexpr TensorShape tensor_shape_from_num_faces(const std::uint32_t face_r_dim
 
 constexpr bool is_valid_face_r_dim(const std::uint8_t face_r_dim)
 {
-    return face_r_dim == 1 || face_r_dim == 2 || face_r_dim == 4 || face_r_dim == 8 || face_r_dim == MAX_FACE_R_DIM;
+    return (face_r_dim == 1) || (face_r_dim == 2) || (face_r_dim == 4) || (face_r_dim == 8) || (face_r_dim == MAX_FACE_R_DIM);
 }
 
 // Out of line because C++17 allows no asm (the assert) in a constexpr body.
@@ -186,7 +186,7 @@ constexpr TensorShape tensor_shape_from_tile_dims(const std::uint32_t tile_r_dim
     const std::uint8_t face_r_dim      = static_cast<std::uint8_t>(tile_r_dim > MAX_FACE_R_DIM ? MAX_FACE_R_DIM : tile_r_dim);
     const std::uint8_t num_faces_r_dim = tile_r_dim > MAX_FACE_R_DIM ? MAX_NUM_FACES_R_DIM : 1;
     const std::uint8_t num_faces_c_dim = tile_c_dim > MAX_FACE_C_DIM ? MAX_NUM_FACES_C_DIM : 1;
-    if (!(face_r_dim * num_faces_r_dim == tile_r_dim && MAX_FACE_C_DIM * num_faces_c_dim == tile_c_dim && is_valid_face_r_dim(face_r_dim)))
+    if (!(((face_r_dim * num_faces_r_dim) == tile_r_dim) && ((MAX_FACE_C_DIM * num_faces_c_dim) == tile_c_dim) && is_valid_face_r_dim(face_r_dim)))
     {
         assert_inexact_tile_dims_();
     }
@@ -201,12 +201,12 @@ constexpr TensorShape tensor_shape_from_tile_dims(const std::uint32_t tile_r_dim
  */
 constexpr bool validate_matmul_tensor_shapes_(const TensorShape src_b_shape, const TensorShape src_a_shape)
 {
-    if (src_b_shape.face_c_dim != MAX_FACE_C_DIM || src_a_shape.face_c_dim != MAX_FACE_C_DIM || src_a_shape.face_r_dim != MAX_FACE_R_DIM ||
+    if ((src_b_shape.face_c_dim != MAX_FACE_C_DIM) || (src_a_shape.face_c_dim != MAX_FACE_C_DIM) || (src_a_shape.face_r_dim != MAX_FACE_R_DIM) ||
         !is_valid_face_r_dim(src_b_shape.face_r_dim))
     {
         return false;
     }
-    if (src_b_shape.face_r_dim != MAX_FACE_R_DIM && (src_b_shape.num_faces_r_dim != 1 || src_b_shape.num_faces_c_dim != 2))
+    if ((src_b_shape.face_r_dim != MAX_FACE_R_DIM) && ((src_b_shape.num_faces_r_dim != 1) || (src_b_shape.num_faces_c_dim != 2)))
     {
         return false;
     }
@@ -221,8 +221,8 @@ constexpr bool validate_matmul_tensor_shapes_(const TensorShape src_b_shape, con
     };
     for (const auto& pair : supported_pairs)
     {
-        if (src_b_shape.num_faces_r_dim == pair[0] && src_b_shape.num_faces_c_dim == pair[1] && src_a_shape.num_faces_r_dim == pair[2] &&
-            src_a_shape.num_faces_c_dim == pair[3])
+        if ((src_b_shape.num_faces_r_dim == pair[0]) && (src_b_shape.num_faces_c_dim == pair[1]) && (src_a_shape.num_faces_r_dim == pair[2]) &&
+            (src_a_shape.num_faces_c_dim == pair[3]))
         {
             return true;
         }
@@ -254,8 +254,8 @@ constexpr bool matmul_supports_tensor_shapes(const TensorShape& in0_tensor_shape
     const bool k_dims_match   = in0_tensor_shape.num_faces_c_dim == in1_tensor_shape.num_faces_r_dim;
     const bool in1_full_faces = in1_tensor_shape.face_r_dim == MAX_FACE_R_DIM;
     const bool in1_is_16x16   = (in1_tensor_shape.num_faces_r_dim == 1) && (in1_tensor_shape.num_faces_c_dim == 1);
-    const bool in0_faces_ok =
-        in0_tensor_shape.face_r_dim == MAX_FACE_R_DIM || (in0_tensor_shape.num_faces_r_dim == 1 && in0_tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM);
+    const bool in0_faces_ok   = (in0_tensor_shape.face_r_dim == MAX_FACE_R_DIM) ||
+                              ((in0_tensor_shape.num_faces_r_dim == 1) && (in0_tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM));
     return k_dims_match && in1_full_faces && !in1_is_16x16 && in0_faces_ok;
 }
 
@@ -282,8 +282,8 @@ __attribute__((noinline)) inline bool validate_tensor_shape_tile_dependent_ops_(
     const std::uint8_t num_faces  = tensor_shape.total_num_faces();
     const std::uint8_t face_r_dim = tensor_shape.face_r_dim;
     const std::uint8_t face_c_dim = tensor_shape.face_c_dim;
-    return (num_faces == 1 || num_faces == 2 || num_faces == 4) && is_valid_face_r_dim(face_r_dim) && (face_c_dim == 16) &&
-           (tensor_shape.num_faces_r_dim == 1 || face_r_dim == MAX_FACE_R_DIM);
+    return ((num_faces == 1) || (num_faces == 2) || (num_faces == 4)) && is_valid_face_r_dim(face_r_dim) && (face_c_dim == 16) &&
+           ((tensor_shape.num_faces_r_dim == 1) || (face_r_dim == MAX_FACE_R_DIM));
 }
 
 /**
@@ -300,8 +300,9 @@ __attribute__((noinline)) inline bool validate_tensor_shape_tile_dependent_ops_(
  **/
 constexpr bool validate_tensor_shape_sub_bcast_col_custom_(const TensorShape& tensor_shape)
 {
-    return tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.face_c_dim == MAX_FACE_C_DIM && tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM &&
-           (tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM || tensor_shape.num_faces_r_dim == 1);
+    return (tensor_shape.face_r_dim == MAX_FACE_R_DIM) && (tensor_shape.face_c_dim == MAX_FACE_C_DIM) &&
+           (tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM) &&
+           ((tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM) || (tensor_shape.num_faces_r_dim == 1));
 }
 
 /**
@@ -312,7 +313,7 @@ constexpr bool validate_tensor_shape_sub_bcast_col_custom_(const TensorShape& te
  **/
 constexpr bool is_tensor_shape_2x1_face_grid(const TensorShape& tensor_shape)
 {
-    return tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.total_num_faces() == MAX_NUM_FACES_R_DIM;
+    return (tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM) && (tensor_shape.total_num_faces() == MAX_NUM_FACES_R_DIM);
 }
 
 /**
