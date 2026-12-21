@@ -369,7 +369,9 @@ class TtBottleneck:
             x_identity = ttnn.add(x_identity, 0.0, dtype=ttnn.bfloat8_b)
 
         x = ttnn.to_memory_config(x, ttnn.DRAM_MEMORY_CONFIG)
-        if self.dcn == True:
+        # Match the conv2 choice in __init__: UniAD passes dcn as a config dict,
+        # so `self.dcn == True` skipped DCN's reshape + bn2 + relu.
+        if self.with_dcn:
             x = ttnn.sharded_to_interleaved(x)
             x = ttnn.reshape(x, (6, out_h, out_w, x.shape[3]))
             x, out_h, out_w = self.conv2(x)

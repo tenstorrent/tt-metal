@@ -55,6 +55,19 @@ void kernel_main() {
     // Per row block: qr K-blocks (multicast) with this core's wq_b columns (re-read every block), then rope_hadamard's
     // cos / sin chunks; the rotation and trans_matrix after block 0's K-blocks.
     for (uint32_t b = 0; b < row_blocks; ++b) {
+        if constexpr (get_compile_time_arg_val(ct::SSMAX)) {
+            // Read only this core's columns, in the same order as the SSMax coefficients.
+            // Both factors and projected queries are BF16 tiles interleaved in DRAM.
+            const auto q = TensorAccessor(
+                wqb_args,
+                get_common_arg_val<uint32_t>(indexer_fused::q_reader_common::PROJECTED_Q_ADDR),
+                wqb_tile_bytes);
+            constexpr auto cb = indexer_fused::cb::PROJECTED_Q;
+            cb_reserve_back(cb, Rbp * C);
+            indexer_fused::issue_wqb_block<Rbp, C, Nq_t, wqb_tile_bytes, col_stride>(q, n0, b, get_write_ptr(cb));
+            noc_async_read_barrier();
+            cb_push_back(cb, Rbp * C);
+        }
         const uint32_t base = indexer_fused::qr_block_base(b, num_k_blocks, ncs, rope);
         for (uint32_t kb = 0; kb < num_k_blocks; ++kb) {
             cb_reserve_back(cb_wqb_block, kb_q * C);
