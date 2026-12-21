@@ -87,12 +87,14 @@ def has_tile_padding(tensor, *, dim=None):
     if dim is not None:
         rank = tensor.shape.rank
         dim = dim if dim >= 0 else rank + dim
-        return tensor.shape[dim] != tensor.padded_shape[dim]
+        return tensor.shape[dim] != tensor.padded_shape[dim - rank]
 
     if len(tensor.shape) > 1:
         *_, h, w = tensor.shape
         *_, h_padded, w_padded = tensor.padded_shape
         return h != h_padded or w != w_padded
+    if len(tensor.shape) == 1:
+        return tensor.shape[0] != tensor.padded_shape[-1]
     return False
 
 

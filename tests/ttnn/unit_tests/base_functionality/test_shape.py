@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import torch
 import ttnn
 
 from tests.ttnn.utils_for_testing import assert_with_pcc
@@ -21,3 +22,18 @@ def test_shape_equality_operator():
     assert input_shape_b != input_shape_d
     assert input_shape_d == (1, 2, 32, 32)
     assert (1, 2, 32, 32) == input_shape_d
+
+
+def test_has_tile_padding_rank_1_tile_padded():
+    tensor = ttnn.from_torch(torch.arange(7, dtype=torch.float32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    assert tuple(tensor.shape) == (7,)
+    assert ttnn.has_tile_padding(tensor)
+    assert ttnn.has_tile_padding(tensor, dim=0)
+
+
+def test_has_tile_padding_rank_1_tile_aligned():
+    tensor = ttnn.from_torch(torch.arange(64, dtype=torch.float32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    assert tuple(tensor.shape) == (64,)
+    assert not ttnn.has_tile_padding(tensor)
+    assert not ttnn.has_tile_padding(tensor, dim=0)
+    assert not ttnn.has_tile_padding(tensor, dim=-1)
