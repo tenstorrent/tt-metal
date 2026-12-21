@@ -1098,6 +1098,8 @@ private:
     // intersecting `crs`.
     void set_cb_data_fmt_and_tile(const std::vector<CoreRange>& crs, JitBuildOptions& build_options) const;
 
+    void set_dfb_page_order_define(const std::shared_ptr<Kernel>& kernel) const;
+
     void update_kernel_groups(uint32_t programmable_core_type_index);
 
     uint32_t& get_program_config_size(uint32_t programmable_core_type_index);
