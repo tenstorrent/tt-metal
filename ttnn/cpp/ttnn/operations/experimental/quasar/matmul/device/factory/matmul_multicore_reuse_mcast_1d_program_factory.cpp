@@ -5311,6 +5311,7 @@ m2::KernelSpec make_compute_kernel(
     uint32_t bias_ntiles,
     bool row_broadcast_bias,
     const std::map<std::string, std::string>& mm_kernel_defines,
+    const std::optional<UnaryWithParam>& fused_activation,
     const m2::ComputeHardwareConfig& compute_hw_config) {
     std::vector<m2::DFBBinding> dfb_bindings = {
         m2::DFBBinding{
@@ -5366,6 +5367,14 @@ m2::KernelSpec make_compute_kernel(
     };
     if (has_bias) {
         cta.insert({"row_broadcast_bias", row_broadcast_bias ? 1u : 0u});
+    }
+    if (mm_kernel_defines.contains("SFPU_ACTIVATION")) {
+        using ttnn::operations::experimental::quasar::matmul::utilities::get_activation_params;
+        const auto params = get_activation_params(fused_activation.value());
+        cta.insert({"activation_type", static_cast<uint32_t>(params.type)});
+        cta.insert({"activation_param0", params.param0});
+        cta.insert({"activation_param1", params.param1});
+        cta.insert({"activation_param2", params.param2});
     }
 
     // The matmul compute reads every input it consumes (in0, in1, bias, transposed in0) through SrcA/SrcB.
@@ -5657,11 +5666,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         mm_kernel_in1_sender_writer_defines["FUSE_BIAS"] = "1";
     }
     if (fused_activation.has_value()) {
-        TT_FATAL(
-            fused_activation.value().op_type == UnaryOpType::RELU,
-            "Quasar 1D matmul fused activation only supports RELU (packer); packer-thread SFPU "
-            "activations (SFPU_ACTIVATION) are not supported.");
-        mm_kernel_defines["PACK_RELU"] = "1";
+        if (fused_activation.value().op_type == UnaryOpType::RELU) {
+            mm_kernel_defines["PACK_RELU"] = "1";
+        } else {
+            mm_kernel_defines["SFPU_ACTIVATION"] = "1";
+        }
     }
     if (packer_l1_acc_en) {
         mm_kernel_defines["PACKER_L1_ACC"] = "1";
@@ -6233,6 +6242,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
         in1_per_core_w,
         row_broadcast_bias,
         mm_kernel_defines,
+        fused_activation,
         compute_hw_config));
 
     // ---- Work units ----
@@ -6702,11 +6712,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         mm_kernel_in1_receiver_writer_defines["FUSE_BIAS"] = "1";
     }
     if (fused_activation.has_value()) {
-        TT_FATAL(
-            fused_activation.value().op_type == UnaryOpType::RELU,
-            "Quasar 1D matmul fused activation only supports RELU (packer); packer-thread SFPU "
-            "activations (SFPU_ACTIVATION) are not supported.");
-        mm_kernel_defines["PACK_RELU"] = "1";
+        if (fused_activation.value().op_type == UnaryOpType::RELU) {
+            mm_kernel_defines["PACK_RELU"] = "1";
+        } else {
+            mm_kernel_defines["SFPU_ACTIVATION"] = "1";
+        }
     }
     if (packer_l1_acc_en) {
         mm_kernel_defines["PACKER_L1_ACC"] = "1";
@@ -7212,6 +7222,7 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         in1_per_core_w,
         row_broadcast_bias,
         mm_kernel_defines,
+        fused_activation,
         compute_hw_config));
 
     // ---- Work units ----

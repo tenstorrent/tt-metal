@@ -2,683 +2,353 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Metal 2.0 fork of bmm_large_block_zm_fused_bias_activation.cpp.
+// Fused-bias matmul on the 2.0 compute API (Quasar). Bound by the Quasar mcast_1d, mcast_2d, DRAM-sharded,
+// batched-HS DRAM-sharded and optimized matmul factories.
 //
-// This is a deliberate `_metal2`-suffixed copy of the shared legacy compute kernel
-// (bmm_large_block_zm_fused_bias_activation.cpp), created because the legacy source is still bound by
-// the not-yet-ported factories (mcast_1d / mcast_2d / dram_sharded / batched_hs / sparse) via the
-// ProgramDescriptor KernelDescriptor path, and those cannot co-migrate to Metal 2.0 yet (mcast_1d/2d
-// are still on the imperative host_api.hpp builder; mcast_1d additionally uses GlobalCircularBuffer).
-// See docs/.../metal2_port_patterns.md "Caution: Modifying a shared dataflow kernel" (fork option).
-//
-// The algorithm body is byte-for-byte identical to the legacy kernel. Only the host-binding surface
-// is converted:
-//   - positional get_compile_time_arg_val(N) -> named get_arg(args::name)
-//   - named CB-index CTAs (get_named_compile_time_arg_val("cb_*")) -> dfb::* tokens
-//   - named non-CB CTAs (bias_ntiles, last_subblock_w_valid) -> get_arg(args::name)
-//   - the MATMUL_DRAM_SHARDED worker-core RTA -> get_arg(args::is_worker_core)
-//   - kernel_main-local CircularBuffer wrappers -> DataflowBuffer wrappers
-// The file-scope helper functions still take raw uint32_t cb ids (dfb::* converts implicitly) and
-// construct CircularBuffer wrappers from them, which remains valid Device 2.0 on Gen1.
-//
-// SUNSET: delete this fork when the last legacy consumer of the original kernel ports to Metal 2.0,
-// at which point the original can be Metal-2.0-ified in place and this copy removed.
-// DRIFT: until then, any bug fix to the legacy original must be evaluated for this copy.
+// Per output block, K is split into num_blocks_inner_dim chunks:
+//   - Chunks before the last pack each subblock into the partials DFB. Chunk 0 overwrites, later chunks
+//     L1-accumulate onto the same reserved tiles (no ring rewind, no drain). This is done with or without
+//     PACKER_L1_ACC: the result is the same sum.
+//   - The last chunk seeds Dest with partials + bias (add_tiles_bcast<ROW> or add_tiles; a plain copy without bias),
+//     adds its matmul on top and packs to out. With one chunk the seed is the bias alone. There is no separate bias
+//     pass. Packer ReLU (PACK_RELU) applies to the final pack only, so it sees the full sum.
+//   - Bias is used on the last chunk because the reader pushes it after the block's last in1 chunk.
+//   - untilize_out: the final subblocks are untilized from Dest straight into out.
+//   - SFPU_ACTIVATION: the SFPU thread applies the activation (activation_type, activation_param0..2) to each final
+//     subblock in Dest under a PACK loan, after tile_regs_wait and before the pack, as the legacy kernel did from the
+//     packer. Sigmoid in R or C vector mode is a compile-time error (op::Sigmoid is RC only).
+// Not expressible in 2.0 yet (compile error): batch-from-reader (no DM -> TRISC mailbox on Quasar, as before).
+// Formats are the 2.0 Quasar set: inputs Float16_b / Float32 / MxFp8 / MxInt8, outputs Float16_b (or Float32 at a
+// 32-bit Dest).
 
 #include <cstdint>
 
-#include "api/compute/matmul.h"
-#include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/pack_untilize.h"
-#include "api/compute/tile_move_copy.h"
-#include "api/compute/transpose.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/compute/common.h"
+#include "api/compute/reg_api.h"
+#include "api/compute/experimental/2_0/bcast.h"
+#include "api/compute/experimental/2_0/eltwise_binary.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/matmul.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/compute/experimental/2_0/pack_untilize.h"
+#include "api/compute/experimental/2_0/reg_api.h"
+#include "api/compute/experimental/2_0/sfpu.h"
+#include "api/compute/experimental/2_0/tile_move_copy.h"
+#include "api/compute/experimental/2_0/transpose.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/llk_operand_from_tokens.h"
 #include "experimental/kernel_args.h"
 
-#ifdef SFPU_ACTIVATION
-#include "bmm_fused_activation.hpp"
-#endif
-#include "internal/mod_div_lib.h"
-
-#ifdef FUSE_BIAS
-#include "api/compute/bcast.h"
-#endif
-
-#include "api/compute/eltwise_binary.h"
-
-/**
- * @brief Transposes a block of tiles from one circular buffer to another.
- */
-template <uint32_t in0_block_num_tiles, uint32_t block_size = 4, typename In0TransposeDFB, typename In0DFB>
-FORCE_INLINE void transpose_tile_block(In0TransposeDFB& in0_transpose_cb, In0DFB& in0_cb) {
-    const uint32_t in0_transpose_cb_id = in0_transpose_cb.get_id();
-    const uint32_t in0_cb_id = in0_cb.get_id();
-    constexpr uint32_t num_blocks = in0_block_num_tiles / block_size;
-    constexpr uint32_t last_block_size = in0_block_num_tiles % block_size;
-    // Lets do 2 passes: One loop until last and one last for the left overs
-    for (uint32_t block_idx = 0; block_idx < num_blocks; ++block_idx) {
-        in0_transpose_cb.wait_front(block_size);
-        tile_regs_acquire();
-        for (uint32_t tile_idx = 0; tile_idx < block_size; tile_idx++) {
-            transpose_tile(in0_transpose_cb_id, tile_idx, tile_idx);
-        }
-        tile_regs_commit();
-        in0_transpose_cb.pop_front(block_size);
-
-        in0_cb.reserve_back(block_size);
-        tile_regs_wait();
-        for (uint32_t tile_idx = 0; tile_idx < block_size; tile_idx++) {
-            pack_tile(tile_idx, in0_cb_id);
-        }
-        tile_regs_release();
-        in0_cb.push_back(block_size);
-    }
-
-    if constexpr (last_block_size > 0) {
-        in0_transpose_cb.wait_front(last_block_size);
-        tile_regs_acquire();
-        for (uint32_t tile_idx = 0; tile_idx < last_block_size; tile_idx++) {
-            transpose_tile(in0_transpose_cb_id, tile_idx, tile_idx);
-        }
-        tile_regs_commit();
-        in0_transpose_cb.pop_front(last_block_size);
-
-        in0_cb.reserve_back(last_block_size);
-        tile_regs_wait();
-        for (uint32_t tile_idx = 0; tile_idx < last_block_size; tile_idx++) {
-            pack_tile(tile_idx, in0_cb_id);
-        }
-        tile_regs_release();
-        in0_cb.push_back(last_block_size);
-    }
-}
-
-template <typename MmPartialsDFB>
-FORCE_INLINE void reload_from_cb_to_dst(
-    uint32_t in0_cb_id,
-    uint32_t in1_cb_id,
-    MmPartialsDFB& mm_partials_cb,
-    bool in1_transpose_tile,
-    uint32_t out_subblock_num_tiles,
-    uint32_t out_subblock_w,
-    uint32_t out_subblock_h,
-    uint32_t in0_block_w) {
-    const uint32_t mm_partials_cb_id = mm_partials_cb.get_id();
-    // Undo the MxFp4 2x src format matmul_init latched (see mm_uninit); no-op otherwise.
-    mm_uninit(in0_cb_id, in1_cb_id);
-    // Reconfigure input
-    reconfig_data_format_srca(in1_cb_id, mm_partials_cb_id);
-    copy_init(mm_partials_cb_id);
-    mm_partials_cb.wait_front(out_subblock_num_tiles);
-
-    uint32_t start_dst_index = 0;
-    uint32_t start_tile_index = 0;
-    tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-    copy_block(mm_partials_cb_id, start_tile_index, start_dst_index, out_subblock_num_tiles);
-    tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-
-    mm_partials_cb.pop_front(out_subblock_num_tiles);
-    // Reconfigure srcA back
-    reconfig_data_format_srca(mm_partials_cb_id, in1_cb_id);
-    matmul_block_init(in0_cb_id, in1_cb_id, in1_transpose_tile, out_subblock_w, out_subblock_h, in0_block_w);
-}
-
-template <uint32_t out_subblock_w, uint32_t out_block_w, typename IntermDFB, typename OutDFB>
-inline void reblock_and_untilize(
-    uint32_t num_out_subblocks_in_col,
-    uint32_t out_subblock_num_tiles,
-    uint32_t out_subblock_h,
-    IntermDFB& interm_cb,
-    OutDFB& out_cb) {
-    const uint32_t interm_cb_id = interm_cb.get_id();
-    const uint32_t out_cb_id = out_cb.get_id();
-    uint32_t num_tiles_in_row_of_subblocks = mulsi3(out_subblock_num_tiles, num_out_subblocks_in_col);
-    interm_cb.wait_front(num_tiles_in_row_of_subblocks);
-
-    uint32_t within_block_index = 0;
-    for (uint32_t h = 0; h < out_subblock_h; h++) {
-        uint32_t block_offset = 0;
-
-        out_cb.reserve_back(out_block_w);
-        for (uint32_t n = 0; n < num_out_subblocks_in_col; n++) {
-            tile_regs_acquire();
-            tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
-            for (uint32_t w = 0; w < out_subblock_w; w++) {
-                uint32_t tile_index = block_offset + within_block_index + w;
-                copy_tile(interm_cb_id, tile_index, w);
-            }
-            tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-            tile_regs_commit();
-            tile_regs_wait();
-            pack_untilize_dest<out_subblock_w, out_block_w>(out_cb_id, 1, n);
-            tile_regs_release();
-            block_offset += out_subblock_num_tiles;
-        }
-        out_cb.push_back(out_block_w);
-
-        within_block_index += out_subblock_w;
-    }
-    interm_cb.pop_front(num_tiles_in_row_of_subblocks);
-}
-
-#ifdef ARCH_QUASAR
-// Quasar pack-destination retarget: pack_reconfig_data_format + pack_init after every output switch (the
-// pack BFD is baked at pack_init; pack_reconfig_data_format is gasket-only). Both are ALWI, so inlining them
-// at each switch site duplicates the LLK bodies and can push the pack TRISC's L1 image over budget on large
-// configs (per_core_N=84 overflowed trisc0). noinline+noclone emits the body ONCE; each site becomes a call.
-__attribute__((noinline, noclone)) static void qsr_pack_retarget(uint32_t cb) {
-    pack_reconfig_data_format(cb);
-    pack_init(cb);
-}
-#endif
-
-void kernel_main() {
-// RUNTIME ARGS
-#ifdef MATMUL_DRAM_SHARDED
-    const bool is_worker_core = get_arg(args::is_worker_core) == 1;
-    // if not worker core, skip
-    if (not is_worker_core) {
-        return;
-    }
-#endif
-
-    constexpr uint32_t in0_block_w = get_arg(args::in0_block_w);  // inner block size in tiles
-    constexpr uint32_t in0_num_subblocks =
-        get_arg(args::in0_num_subblocks);  // outer row block size (in inner row blocks)
-    constexpr uint32_t in0_block_num_tiles =
-        get_arg(args::in0_block_num_tiles);  // out_subblock_h*in0_block_w*in0_num_subblocks;
-    constexpr uint32_t in0_subblock_num_tiles = get_arg(args::in0_subblock_num_tiles);  // out_subblock_h*in0_block_w
-    constexpr uint32_t in1_num_subblocks =
-        get_arg(args::in1_num_subblocks);  // outer column block size (in inner column blocks)
-    constexpr uint32_t in1_block_num_tiles =
-        get_arg(args::in1_block_num_tiles);                       // out_subblock_w*in0_block_w* in1_num_subblocks;
-    constexpr uint32_t in1_block_w = get_arg(args::in1_block_w);  // out_subblock_w*in1_num_subblocks
-    constexpr uint32_t num_blocks_inner_dim =
-        get_arg(args::num_blocks_inner_dim);                                // outer inner dim (in inner dim blocks)
-    constexpr uint32_t num_blocks_w_dim = get_arg(args::num_blocks_w_dim);  // outer inner dim (in inner dim blocks)
-    constexpr uint32_t num_blocks_h_dim = get_arg(args::num_blocks_h_dim);  // outer inner dim (in inner dim blocks)
-    constexpr uint32_t out_subblock_h = get_arg(args::out_subblock_h);      // inner row block size in tiles
-    constexpr uint32_t out_subblock_w = get_arg(args::out_subblock_w);      // inner column block size in tiles
-    constexpr uint32_t out_subblock_num_tiles =
-        get_arg(args::out_subblock_num_tiles);                                    // out_subblock_h * out_subblock_w;
-    constexpr uint32_t batch = get_arg(args::batch);                              // batch dim
-    constexpr uint32_t out_block_num_tiles = get_arg(args::out_block_num_tiles);  // number of tiles in out_block
-    constexpr bool untilize_out = get_arg(args::untilize_out);                    // untilize output
-    // This boolean is set when the number of batches is only known at runtime, typically based on a sparsity tensor.
-    constexpr bool get_batch_from_reader = (bool)get_arg(args::get_batch_from_reader);
-    // in0_transpose_tile is carried as the preprocessor define IN0_TRANSPOSE_TILE (not a CTA) so that
-    // the file-scope reference to dfb::cb_in0_transposed below can be gated at the preprocessor level:
-    // that DFB is only bound when the host emits the define, and Metal 2.0 only declares the dfb::
-    // token for bound DFBs (see metal2_port_patterns.md "Conditional / optional DFB bindings").
-#ifdef IN0_TRANSPOSE_TILE_PATH
-    constexpr bool in0_transpose_tile = true;
-#else
-    constexpr bool in0_transpose_tile = false;
-#endif
-
-    constexpr uint32_t out_block_w = out_subblock_w * in1_num_subblocks;
-
-    // CB-index named CTAs become dfb:: tokens. When in0_transpose_tile is set, in0 matmul input comes
-    // from the transposed DFB (dfb::cb_in0_transposed), which is only bound on that compile-time path.
-#ifdef IN0_TRANSPOSE_TILE_PATH
-    constexpr uint32_t in0_cb_id = dfb::cb_in0_transposed;
-#else
-    constexpr uint32_t in0_cb_id = dfb::cb_in0;
-#endif
-    constexpr uint32_t in1_cb_id = dfb::cb_in1;
-    constexpr uint32_t out_cb_id = dfb::cb_out;
-    constexpr uint32_t mm_partials_cb_id = dfb::cb_intermed0;
-    constexpr uint32_t untilize_mode_out_cb_id = untilize_out ? mm_partials_cb_id : out_cb_id;
-    // When in0 needs to be transposed, the original data is read from cb_in0 (in0_transpose_cb_id),
-    // transposed, and the result is written to cb_in0_transposed (in0_cb_id), which is then used
-    // as input for the matmul call.
-    constexpr uint32_t in0_transpose_cb_id = dfb::cb_in0;
-
-    DataflowBuffer in0_cb(in0_cb_id);
-#ifdef IN0_TRANSPOSE_TILE_PATH
-    DataflowBuffer in0_transpose_cb(in0_transpose_cb_id);
-#else
-    auto& in0_transpose_cb = in0_cb;
-#endif
-    DataflowBuffer in1_cb(in1_cb_id);
-    DataflowBuffer mm_partials_cb(mm_partials_cb_id);
-    DataflowBuffer out_cb(out_cb_id);
-    auto& untilize_mode_out_cb = untilize_out ? mm_partials_cb : out_cb;
-
-#ifdef FUSE_BIAS
-    constexpr uint32_t bias_cb_id = dfb::cb_bias;
-    constexpr uint32_t bias_ntiles = get_arg(args::bias_ntiles);
-    constexpr uint32_t mm_out_cb_id = mm_partials_cb_id;
-    // true: row-0 broadcast ([N] / [...,1,N]); false: elementwise add_tiles (bias has multiple M rows).
-    constexpr bool row_broadcast_bias = (bool)get_arg(args::row_broadcast_bias);
-    DataflowBuffer bias_cb(bias_cb_id);
-    auto& mm_out_cb = mm_partials_cb;
-#else
-    constexpr uint32_t mm_out_cb_id = untilize_mode_out_cb_id;
-    auto& mm_out_cb = untilize_mode_out_cb;
-#endif
-
-    // Number of valid in1 columns in the last in1 subblock. For the DRAM-sharded variant the
-    // planner may pad per_core_N_compute beyond per_core_N_in1_sender so that out_subblock_w can be
-    // larger; the reader only pushes per_core_N_in1_sender tiles per block into cb_in1. To avoid
-    // reading those non-existent (padded) cb_in1 tiles, the compute kernel narrows the matmul_block
-    // call on the last in1 subblock to last_subblock_w_valid lanes. When no padding occurs this
-    // equals out_subblock_w and the original full-width path is preserved.
-#ifdef MATMUL_DRAM_SHARDED
-    constexpr uint32_t last_subblock_w_valid = get_arg(args::last_subblock_w_valid);
-#else
-    constexpr uint32_t last_subblock_w_valid = out_subblock_w;
-#endif
-    constexpr bool last_subblock_padded = last_subblock_w_valid < out_subblock_w;
+namespace ex = ckernel::experimental;
 
 #ifdef SFPU_ACTIVATION
-    constexpr KernelActivation activation_type = static_cast<KernelActivation>(get_arg(args::activation_type));
-    constexpr auto activation_param0 = get_arg(args::activation_param0);
-    constexpr auto activation_param1 = get_arg(args::activation_param1);
-    constexpr auto activation_param2 = get_arg(args::activation_param2);
+#include "ttnn/operations/experimental/quasar/matmul/shared_with_host/activation_type.hpp"
+
+// Calls f(op tag, per-tile values...) for the fused activation, with the values the host passes (see
+// matmul::utilities::get_activation_params; they are the legacy *_tile_pack values).
+template <typename F>
+ALWI void with_activation(F f) {
+    using ttnn::operations::experimental::quasar::matmul::KernelActivation;
+    namespace op = ckernel::op;
+    constexpr auto ACT = static_cast<KernelActivation>(get_arg(args::activation_type));
+    constexpr std::uint32_t P0 = get_arg(args::activation_param0);
+    constexpr std::uint32_t P1 = get_arg(args::activation_param1);
+    constexpr std::uint32_t P2 = get_arg(args::activation_param2);
+    static_assert(
+        ACT != KernelActivation::NONE && ACT <= KernelActivation::SOFTPLUS,
+        "2.0 fused-bias matmul: unknown activation_type");
+    static_assert(
+        ACT != KernelActivation::SIGMOID || (P0 != 1 && P0 != 2),
+        "2.0 fused-bias matmul: sigmoid in R or C vector mode (op::Sigmoid is RC only)");
+    if constexpr (ACT == KernelActivation::SILU) {
+        f(op::Silu{});
+    } else if constexpr (ACT == KernelActivation::TANH) {
+        f(op::Tanh{});  // P0 (fast) has no Quasar variant
+    } else if constexpr (ACT == KernelActivation::GELU) {
+        f(op::Gelu < P0 != 0 > {});
+    } else if constexpr (ACT == KernelActivation::RELU6) {
+        f(op::ReluMax{}, P0 != 0 ? P0 : 0x40c00000u);
+    } else if constexpr (ACT == KernelActivation::SIGMOID) {
+        f(op::Sigmoid{});  // P1 (fast) has no Quasar variant
+    } else if constexpr (ACT == KernelActivation::HARDSIGMOID) {
+        f(op::Hardsigmoid{});
+    } else if constexpr (ACT == KernelActivation::HARDTANH) {
+        f(op::Clamp{}, P0, P1);  // min, max
+    } else if constexpr (ACT == KernelActivation::SELU) {
+        f(op::Selu{}, P0, P1);          // scale, alpha
+    } else {                            // SOFTPLUS
+        f(op::Softplus{}, P0, P2, P1);  // beta, 1 / beta, threshold
+    }
+}
 #endif
 
 #ifdef IN1_TRANSPOSE_TILE
-    constexpr uint32_t in1_transpose_tile = true;
+constexpr std::uint32_t IN1_TRANSPOSE = 1;
 #else
-    constexpr uint32_t in1_transpose_tile = false;
+constexpr std::uint32_t IN1_TRANSPOSE = 0;
 #endif
-
-    constexpr bool spill = num_blocks_inner_dim > 1;
-
-    compute_kernel_hw_startup<SrcOrder::Reverse>(in0_cb_id, in1_cb_id, mm_partials_cb_id);
-#ifdef SFPU_ACTIVATION
-    ActivationInitHelper<activation_type, activation_param0, activation_param1>::init();
-#endif
-    matmul_block_init(in0_cb_id, in1_cb_id, in1_transpose_tile, out_subblock_w, out_subblock_h, in0_block_w);
-    for (uint32_t b = 0; b < batch; b++) {
-        if constexpr (get_batch_from_reader) {
-            // Check whether this batch is valid
-#ifndef ARCH_QUASAR
-            bool is_batch_valid = false;
-            UNPACK(is_batch_valid = (bool)mailbox_read(ckernel::ThreadId::BriscThreadId);)
-            MATH(is_batch_valid = (bool)mailbox_read(ckernel::ThreadId::BriscThreadId);)
-            PACK(is_batch_valid = (bool)mailbox_read(ckernel::ThreadId::BriscThreadId);)
-#else
-            // Quasar: ckernel::ThreadId has no BRISC (WH/BH-only); the is_batch_valid writer is a DM RISC
-            // (DM2-7), read via mailbox_read((uint8_t)<dm_thread>). That DM->TRISC handoff is not yet wired
-            // on Quasar (prior bring-up saw the compute read its own slot -> 0x19 loopback), so rather than
-            // silently marking every batch valid (wrong output for a real sparsity caller), fail loudly at
-            // JIT if anyone enables batch-sparsity on Quasar. Wire the DM-thread read here once the DM/LLK
-            // team confirms the correct DM thread id and that the handoff works.
-            static_assert(
-                !get_batch_from_reader,
-                "get_batch_from_reader (batch sparsity) is unsupported on Quasar: it needs the DM->TRISC "
-                "is_batch_valid mailbox handoff, which is not wired yet. Do not enable it on Quasar.");
-            const bool is_batch_valid = true;  // unreachable when the static_assert holds (flag is false)
-#endif
-            if (!is_batch_valid) {
-                continue;
-            }
-        }
-
-        for (uint32_t bh = 0; bh < num_blocks_h_dim; ++bh) {
-            for (uint32_t bw = 0; bw < num_blocks_w_dim; ++bw) {
-                bool enable_reload = false;
-
 #ifdef PACK_RELU
-                // for each batch we start with relu disabled so that intermediate results are not relu'd
-                if constexpr (batch > 1 || num_blocks_h_dim > 1 || num_blocks_w_dim > 1) {
-                    pack_relu_config(ReluConfig::none());
+constexpr ex::Relu RELU = ex::Relu::Zero;
+#else
+constexpr ex::Relu RELU = ex::Relu::None;
+#endif
+
+// Copies an SW x SH block of `src` from tile `start` into Dest slots 0.. (a 32-bit format goes straight to Dest).
+template <std::uint32_t SW, std::uint32_t SH, class Op>
+inline void copy_to_dest(Op src, std::uint32_t start) {
+    if constexpr (ex::llk_direct_path_format<Op::descriptor.format, DST_ACCUM_MODE>()) {
+        ex::copy_direct_to_dest_init(src);
+        ex::tile_regs_borrow<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+        ex::copy_direct_to_dest_block<SW, SH>(src, start);
+        ex::tile_regs_return<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
+    } else {
+        ex::copy_src_to_dest_init(src);
+        ex::copy_src_to_dest_block<SW, SH>(src, start);
+    }
+}
+
+void kernel_main() {
+#ifdef MATMUL_DRAM_SHARDED
+    if (get_arg(args::is_worker_core) != 1) {
+        return;
+    }
+    constexpr std::uint32_t VALID_W = get_arg(args::last_subblock_w_valid);
+#else
+    constexpr std::uint32_t VALID_W = get_arg(args::out_subblock_w);
+#endif
+    constexpr std::uint32_t KT = get_arg(args::in0_block_w);  // K tiles per chunk
+    constexpr std::uint32_t in0_num_subblocks = get_arg(args::in0_num_subblocks);
+    constexpr std::uint32_t in0_block_num_tiles = get_arg(args::in0_block_num_tiles);
+    constexpr std::uint32_t in0_subblock_num_tiles = get_arg(args::in0_subblock_num_tiles);
+    constexpr std::uint32_t in1_num_subblocks = get_arg(args::in1_num_subblocks);
+    constexpr std::uint32_t in1_block_num_tiles = get_arg(args::in1_block_num_tiles);
+    constexpr std::uint32_t in1_block_w = get_arg(args::in1_block_w);
+    constexpr std::uint32_t NUM_K = get_arg(args::num_blocks_inner_dim);
+    constexpr std::uint32_t num_blocks_w_dim = get_arg(args::num_blocks_w_dim);
+    constexpr std::uint32_t num_blocks_h_dim = get_arg(args::num_blocks_h_dim);
+    constexpr std::uint32_t SH = get_arg(args::out_subblock_h);
+    constexpr std::uint32_t SW = get_arg(args::out_subblock_w);
+    constexpr std::uint32_t SUB = get_arg(args::out_subblock_num_tiles);
+    constexpr std::uint32_t batch = get_arg(args::batch);
+    constexpr std::uint32_t OUT_BLK = get_arg(args::out_block_num_tiles);
+    constexpr std::uint32_t OUT_W = SW * in1_num_subblocks;
+    constexpr bool UNTILIZE = get_arg(args::untilize_out);
+    static_assert(
+        !get_arg(args::get_batch_from_reader),
+        "get_batch_from_reader (batch sparsity) is unsupported on Quasar: the DM -> TRISC is_batch_valid mailbox "
+        "handoff is not wired yet.");
+    static_assert(!(UNTILIZE && RELU == ex::Relu::Zero), "2.0 fused-bias matmul: untilize_out with packer ReLU");
+    static_assert(VALID_W >= 1 && VALID_W <= SW);
+
+#ifdef IN0_TRANSPOSE_TILE_PATH
+    // in0 arrives in cb_in0; each chunk is transposed into cb_in0_transposed, which the matmul reads.
+    using In0T = LLKOperandFrom<dfb::cb_in0>;
+    using In0 = LLKOperandFrom<dfb::cb_in0_transposed>;
+    DataflowBuffer in0_t(dfb::cb_in0);
+    DataflowBuffer in0(dfb::cb_in0_transposed);
+#else
+    using In0 = LLKOperandFrom<dfb::cb_in0>;
+    DataflowBuffer in0(dfb::cb_in0);
+#endif
+    using In1 = LLKOperandFrom<dfb::cb_in1>;
+    using Out = LLKOperandFrom<dfb::cb_out>;
+    using Part = LLKOperandFrom<dfb::cb_intermed0>;
+    DataflowBuffer in1(dfb::cb_in1);
+    DataflowBuffer out(dfb::cb_out);
+    DataflowBuffer part(dfb::cb_intermed0);
+
+#ifdef FUSE_BIAS
+    using Bias = LLKOperandFrom<dfb::cb_bias>;
+    constexpr std::uint32_t bias_ntiles = get_arg(args::bias_ntiles);
+    constexpr bool ROW_BIAS = get_arg(args::row_broadcast_bias);  // else elementwise add of a full bias tile
+    DataflowBuffer bias(dfb::cb_bias);
+    constexpr bool FUSE = true;
+#else
+    constexpr bool FUSE = false;
+#endif
+
+    // matmul: in0 -> SrcB, in1 -> SrcA.
+    ckernel::compute_kernel_hw_startup<SrcOrder::Reverse>(in0.front<In0>(), in1.front<In1>(), part.back<Part>());
+    ex::matmul_block_init<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), IN1_TRANSPOSE);
+    // The activation on the final subblock in Dest (no other SFPU init runs, so one init serves every call).
+    const auto activate = [] {
+#ifdef SFPU_ACTIVATION
+        ex::tile_regs_borrow<ckernel::DstClient::PACK, ckernel::DstClient::SFPU>();
+        with_activation([](auto tag, auto... values) {
+            for (std::uint32_t i = 0; i < SUB; ++i) {
+                ex::sfpu_dest_tile<decltype(tag), Out::descriptor.shape>(i, values...);
+            }
+        });
+        ex::tile_regs_return<ckernel::DstClient::PACK, ckernel::DstClient::SFPU>();
+#endif
+    };
+#ifdef SFPU_ACTIVATION
+    with_activation([](auto tag, auto...) { ex::sfpu_dest_init<decltype(tag), Out::descriptor.shape>(); });
+#endif
+
+    for (std::uint32_t b = 0; b < batch; ++b) {
+        for (std::uint32_t bh = 0; bh < num_blocks_h_dim; ++bh) {
+            for (std::uint32_t bw = 0; bw < num_blocks_w_dim; ++bw) {
+                if constexpr (NUM_K > 1) {
+                    part.reserve_back(OUT_BLK);  // chunks pack (and L1-accumulate) onto these tiles
                 }
-#endif
-
-                if constexpr (batch > 1 || num_blocks_h_dim > 1 || num_blocks_w_dim > 1) {
-#ifdef ARCH_QUASAR
-                    // Quasar: retarget the pack dest (BFD baked at pack_init; reconfig is gasket-only) via the
-                    // noinline helper so the reconfig+init body is emitted once, not inlined at each switch.
-                    qsr_pack_retarget(mm_partials_cb_id);
-#else
-                    pack_reconfig_data_format(mm_partials_cb_id);
-#endif
-                }
-
-                for (uint32_t block = 0; block < num_blocks_inner_dim; block++) {
-                    bool last_out = block == (num_blocks_inner_dim - 1);
-
-                    if constexpr (in0_transpose_tile) {
-                        reconfig_data_format_srca(in1_cb_id, in0_transpose_cb_id);
-                        transpose_init(in0_transpose_cb_id);
-#ifdef ARCH_QUASAR
-                        qsr_pack_retarget(in0_cb_id);
-#else
-                        pack_reconfig_data_format(in0_cb_id);
-#endif
-#ifdef PACKER_L1_ACC
-                        pack_reconfig_l1_acc(0);
-#endif
-                        transpose_tile_block<in0_block_num_tiles>(in0_transpose_cb, in0_cb);
-                        reconfig_data_format_srca(in0_transpose_cb_id, in1_cb_id);
-                        matmul_block_init(
-                            in0_cb_id, in1_cb_id, in1_transpose_tile, out_subblock_w, out_subblock_h, in0_block_w);
-#ifdef ARCH_QUASAR
-                        qsr_pack_retarget(mm_partials_cb_id);
-#else
-                        pack_reconfig_data_format(mm_partials_cb_id);
-#endif
+                for (std::uint32_t k = 0; k < NUM_K; ++k) {
+                    const bool last = k == NUM_K - 1;
+                    const bool reload = last && NUM_K > 1;
+#ifdef IN0_TRANSPOSE_TILE_PATH
+                    // Transpose the chunk tile by tile into the matmul's in0 (the transpose is the unpack between
+                    // each wait and pop, its pack the TDMA op between each reserve and push).
+                    ex::transpose_init(in0_t.front<In0T>());
+                    ex::pack_init(in0.back<In0>());
+                    for (std::uint32_t t = 0; t < in0_block_num_tiles; ++t) {
+                        in0_t.wait_front(1);
+                        in0.reserve_back(1);
+                        ckernel::tile_regs_acquire();
+                        ex::transpose_tile(in0_t.front<In0T>(), 0, 0);
+                        ckernel::tile_regs_commit();
+                        ckernel::tile_regs_wait();
+                        ex::pack_tile(in0.back<In0>(), 0, 0);
+                        ckernel::tile_regs_release();
+                        in0.push_back(1);
+                        in0_t.pop_front(1);
                     }
-
-// Enable packer ReLU only after the in0 transpose pack above, so it governs
-// matmul output packs only (not the transpose stage that packs in0_cb).
-#if not defined FUSE_BIAS and defined PACK_RELU
-                    if (last_out) {
-                        pack_relu_config(ReluConfig::zero());
+                    ex::matmul_block_init<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), IN1_TRANSPOSE);
+#endif
+                    in0.wait_front(in0_block_num_tiles);
+                    in1.wait_front(in1_block_num_tiles);
+#ifdef FUSE_BIAS
+                    // Pushed once when num_blocks_w_dim == 1 (resident for every block), else once per block.
+                    if (last && ((b == 0 && bh == 0 && bw == 0) || num_blocks_w_dim > 1)) {
+                        bias.wait_front(bias_ntiles);
                     }
 #endif
-
-                    // [DEBUG mcast2d compute stall] Which input wait does the unpacker (UPMW) block on?
-                    // input waits, so the stall is later (partials reserve/wait, pack, or dest).
-                    in0_cb.wait_front(in0_block_num_tiles);
-                    in1_cb.wait_front(in1_block_num_tiles);
-
-#ifdef ARCH_QUASAR
-                    // Quasar: the final K-block packs into mm_out_cb instead of mm_partials_cb. The pack BFD is
-                    // baked at init (pack_reconfig_data_format alone does not retarget it), so without this the
-                    // final result lands in the partials ring (PCC 0 once cb_out and cb_intermed0 no longer alias).
-                    if (last_out && (mm_out_cb_id != mm_partials_cb_id)) {
-                        qsr_pack_retarget(mm_out_cb_id);
+                    if (reload) {
+                        part.push_back(OUT_BLK);
+                        part.wait_front(OUT_BLK);
                     }
-#endif
+                    if (last) {
+                        if constexpr (UNTILIZE) {
+                            out.reserve_back(OUT_BLK);
+                            ex::pack_untilize_dest_init<SW, OUT_W>(out.back<Out>());
+                        } else {
+                            ex::pack_init<RELU>(out.back<Out>());  // also clears L1 acc
+                        }
+                    } else {
+                        ex::pack_init(part.back<Part>());
+                        ex::pack_reconfig_l1_acc(k > 0);
+                    }
 
-                    int in0_index_subblock_offset = 0;
-                    for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
-                        int in1_index_subblock_offset = 0;
-                        for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
-                            // When last_subblock_padded is true the last in1 subblock has
-                            // (out_subblock_w - last_subblock_w_valid) padded lanes whose cb_in1 tiles were
-                            // never pushed by the reader. Narrow matmul_block so the unpacker only touches
-                            // tiles that exist; the padded dst lanes are left at whatever the previous
-                            // operation wrote there and the output writer (BRISC) drops those columns.
-                            const bool is_last_in1_subblock_padded =
-                                last_subblock_padded && (in1_subblock == in1_num_subblocks - 1);
-                            const uint32_t effective_subblock_w =
-                                is_last_in1_subblock_padded ? last_subblock_w_valid : out_subblock_w;
-
-                            tile_regs_acquire();
-                            if (enable_reload) {
-                                reload_from_cb_to_dst(
-                                    in0_cb_id,
-                                    in1_cb_id,
-                                    mm_partials_cb,
-                                    in1_transpose_tile,
-                                    out_subblock_num_tiles,
-                                    out_subblock_w,
-                                    out_subblock_h,
-                                    in0_block_w);
+                    for (std::uint32_t sh = 0; sh < in0_num_subblocks; ++sh) {
+                        for (std::uint32_t sw = 0; sw < in1_num_subblocks; ++sw) {
+                            const std::uint32_t s = sh * in1_num_subblocks + sw;
+                            const std::uint32_t in0_off = sh * in0_subblock_num_tiles;
+                            const std::uint32_t in1_off = sw * SW;
+                            // DRAM-sharded: the last subblock's lanes past VALID_W have no in1 / bias tiles. They
+                            // read bias tile 0 and get no matmul; the writer drops those columns.
+                            const bool padded = VALID_W < SW && sw == in1_num_subblocks - 1;
+                            ckernel::tile_regs_acquire();
+                            // Seed Dest[r * SW + c] before the last chunk's matmul accumulates on top.
+#ifdef FUSE_BIAS
+                            const auto bias_tile = [&](std::uint32_t i) {
+                                return (padded && i % SW >= VALID_W) ? 0u : in1_off + i % SW;
+                            };
+                            if (reload) {  // partials + bias of output column in1_off + c
+                                const Part pf = part.front<Part>();
+                                const Bias bf = bias.front<Bias>();
+                                if constexpr (ROW_BIAS) {
+                                    ex::bcast_init<EltwiseBinaryType::ELWADD, BroadcastType::ROW>(pf, bf);
+                                    for (std::uint32_t i = 0; i < SUB; ++i) {
+                                        ex::add_tiles_bcast<BroadcastType::ROW>(pf, bf, s * SUB + i, bias_tile(i), i);
+                                    }
+                                } else {
+                                    ex::add_init(pf, bf);
+                                    for (std::uint32_t i = 0; i < SUB; ++i) {
+                                        ex::add_tiles(pf, bf, s * SUB + i, bias_tile(i), i);
+                                    }
+                                }
+                            } else if (last) {  // one chunk: the bias alone
+                                const Bias bf = bias.front<Bias>();
+                                if constexpr (ROW_BIAS) {  // the op reads src tile 0: window the bias per tile
+                                    ex::unary_bcast_init<BroadcastType::ROW>(bf);
+                                    for (std::uint32_t i = 0; i < SUB; ++i) {
+                                        ex::unary_bcast_tile<BroadcastType::ROW>(
+                                            Bias{bf.l1_address, bf.tile(bias_tile(i)), bf.stride_tiles}, i);
+                                    }
+                                } else {
+                                    ex::copy_src_to_dest_init(bf);
+                                    for (std::uint32_t i = 0; i < SUB; ++i) {
+                                        ex::copy_src_to_dest_tile(bf, bias_tile(i), i);
+                                    }
+                                }
                             }
-
+#else
+                            if (reload) {  // partials
+                                copy_to_dest<SW, SH>(part.front<Part>(), s * SUB);
+                            }
+#endif
+                            if (last && (FUSE || reload)) {
+                                ex::matmul_block_init<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), IN1_TRANSPOSE);
+                            }
 #ifndef SKIP_COMPUTE
-                            // Compute output sub-block
-                            uint32_t dst_index =
-                                0;  // start at 0, each call to matmul_block internally increments dst_index
-                            uint32_t in0_index = in0_index_subblock_offset;  // offset into in0 block
-                            uint32_t in1_index = in1_index_subblock_offset;  // offset into in1 block
-                            // inner dim that we accumulate is the inner dim of in0/in1, which is in0_block_w
-                            for (uint32_t inner_dim_idx = 0; inner_dim_idx < in0_block_w; ++inner_dim_idx) {
-                                // matmul outer product of (out_subblock_h x out_subblock_w) tiles that fill dst
-                                // accumulation is done by iterating matmul_block across inner dim
-                                // in0_block_w is passed as innder dim (kt) to matmul_block, internally used to stride
-                                // in0
-                                matmul_block(
-                                    in0_cb_id,
-                                    in1_cb_id,
-                                    in0_index,
-                                    in1_index,
-                                    dst_index,
-                                    in1_transpose_tile,
-                                    effective_subblock_w,
-                                    out_subblock_h,
-                                    in0_block_w);
-                                in0_index++;               // stride right by 1
-                                in1_index += in1_block_w;  // to stride down by 1 need to stride by in_per_core_w
-                                                           // (should be called in1_block_w)
-                            }
-
-#endif  // SKIP_COMPUTE
-
-                            if (last_out) {
-                                tile_regs_commit();
-                                mm_out_cb.reserve_back(out_subblock_num_tiles);
-#if defined SFPU_ACTIVATION and not defined FUSE_BIAS
-                                apply_activation_from_pack<
-                                    activation_type,
-                                    activation_param0,
-                                    activation_param1,
-                                    activation_param2>(out_subblock_num_tiles);
-#else
-                                tile_regs_wait();
-#endif
-
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                                pack_reconfig_data_format(mm_out_cb_id);
-#endif
-
-#ifdef PACKER_L1_ACC
-#ifdef FUSE_BIAS
-                                if (block == 0) {  // no accumulation for first iteration
-                                    pack_reconfig_l1_acc(0);
+                            for (std::uint32_t kt = 0; kt < KT; ++kt) {
+                                const std::uint32_t i0 = in0_off + kt;
+                                const std::uint32_t i1 = in1_off + kt * in1_block_w;
+                                if (padded) {
+                                    ex::matmul_block<VALID_W, SH, KT>(in0.front<In0>(), in1.front<In1>(), i0, i1, 0);
                                 } else {
-                                    pack_reconfig_l1_acc(1);
+                                    ex::matmul_block<SW, SH, KT>(in0.front<In0>(), in1.front<In1>(), i0, i1, 0);
                                 }
-#else
-                                pack_reconfig_l1_acc(0);
+                            }
 #endif
-#endif
-                                uint32_t start_dst_index = 0;
-                                pack_block(start_dst_index, mm_out_cb_id, out_subblock_num_tiles);
-
-                                tile_regs_release();
-                                mm_out_cb.push_back(out_subblock_num_tiles);
-
+                            ckernel::tile_regs_commit();
+                            if (!last) {
+                                ckernel::tile_regs_wait();
+                                ex::pack_block<SW, SH>(part.back<Part>(), 0, s * SUB);
+                                ckernel::tile_regs_release();
+                            } else if constexpr (UNTILIZE) {
+                                // Row r of the subblock goes to output tile row sh * SH + r, column block sw.
+                                const Out ob = out.back<Out>();
+                                ckernel::tile_regs_wait();
+                                activate();
+                                for (std::uint32_t r = 0; r < SH; ++r) {
+                                    ex::pack_untilize_dest_block<SW, OUT_W>(
+                                        Out{ob.l1_address, ob.tile((sh * SH + r) * OUT_W), ob.stride_tiles},
+                                        sw,
+                                        r * SW);
+                                }
+                                ckernel::tile_regs_release();
                             } else {
-                                tile_regs_commit();
-                                // [DEBUG mm_partials TILE_COUNTERS localization] which producer step faults?
-                                mm_partials_cb.reserve_back(out_subblock_num_tiles);
-                                tile_regs_wait();
-
-#ifdef PACKER_L1_ACC
-                                if (block == 0) {  // no accumulation for first iteration
-                                    pack_reconfig_l1_acc(0);
-                                } else if (block == 1) {
-                                    pack_reconfig_l1_acc(1);
-                                } else if (in0_transpose_tile) {
-                                    // For each block, l1_acc would have been enabled during the
-                                    // transpose stage. So let us put it back here.
-                                    pack_reconfig_l1_acc(1);
-                                }
-#endif
-
-                                uint32_t start_dst_index = 0;
-                                pack_block(start_dst_index, mm_partials_cb_id, out_subblock_num_tiles);
-
-                                tile_regs_release();
-                                mm_partials_cb.push_back(out_subblock_num_tiles);
-                            }
-
-                            in1_index_subblock_offset += out_subblock_w;
-                        }
-                        in0_index_subblock_offset += in0_subblock_num_tiles;
-                    }
-
-#ifdef PACKER_L1_ACC
-#ifdef FUSE_BIAS
-                    if (block < num_blocks_inner_dim - 1) {
-                        // TEN-4746 (#48552): drain mm_partials without consuming it. dummy_unpack() orders the
-                        // POP after the WAIT via an UNPACR_NOP (required on Quasar, no-op on WH/BH);
-                        // it reads nothing, so PACKER_L1_ACC is undisturbed.
-                        for (uint32_t s = 0; s < out_block_num_tiles; s += out_subblock_num_tiles) {
-                            mm_partials_cb.wait_front(out_subblock_num_tiles);
-                            dummy_unpack(mm_partials_cb_id);
-                            mm_partials_cb.pop_front(out_subblock_num_tiles);
-                        }
-                    }
-                    // never reload when with bias, bias uses interm buffer
-                    enable_reload = false;
-#else
-                    // Last iteration does spill and reload to output buffer
-                    if (block < num_blocks_inner_dim - 2) {
-                        // TEN-4746 (#48552): drain mm_partials without consuming it (see the FUSE_BIAS drain above).
-                        for (uint32_t s = 0; s < out_block_num_tiles; s += out_subblock_num_tiles) {
-                            mm_partials_cb.wait_front(out_subblock_num_tiles);
-                            dummy_unpack(mm_partials_cb_id);
-                            mm_partials_cb.pop_front(out_subblock_num_tiles);
-                        }
-                    }
-                    if (block == num_blocks_inner_dim - 2) {
-                        enable_reload = true;
-                    }  // reload when last iteration
-#endif
-#else
-                    if constexpr (spill) {
-                        enable_reload = true;
-                    }
-#endif
-
-                    in0_cb.pop_front(in0_block_num_tiles);
-                    in1_cb.pop_front(in1_block_num_tiles);
-                }
-
-#ifdef FUSE_BIAS
-#ifdef PACK_RELU
-                // if last block we pack the final result with relu enabled
-                pack_relu_config(ReluConfig::zero());
-#endif
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                pack_reconfig_data_format(out_cb_id);
-#endif
-#ifdef ARCH_QUASAR
-                qsr_pack_retarget(untilize_mode_out_cb_id);
-#endif
-#ifdef PACKER_L1_ACC
-                pack_reconfig_l1_acc(0);
-#endif
-                // Undo the MxFp4 2x src format matmul_init latched (see mm_uninit); no-op otherwise.
-                mm_uninit(in0_cb_id, in1_cb_id);
-                reconfig_data_format(in1_cb_id, mm_partials_cb_id, in0_cb_id, bias_cb_id);
-                if constexpr (row_broadcast_bias) {
-                    add_bcast_rows_init(mm_partials_cb_id, bias_cb_id);
-                } else {
-                    add_init(mm_partials_cb_id, bias_cb_id);
-                }
-                // Reader only pushes bias once when num_blocks_w_dim == 1;
-                // the tiles stay in the CB for reuse across bh/batch iterations.
-                if ((b == 0 && bh == 0) || num_blocks_w_dim > 1) {
-                    bias_cb.wait_front(bias_ntiles);
-                }
-                for (uint32_t in0_subblock = 0; in0_subblock < in0_num_subblocks; in0_subblock++) {
-                    int in1_index_subblock_offset = 0;
-                    for (uint32_t in1_subblock = 0; in1_subblock < in1_num_subblocks; in1_subblock++) {
-                        // See matmul stage: the last in1 subblock has padded lanes whose bias tile was
-                        // never pushed by the reader. Redirect those out-of-range bias_tile_idx reads to
-                        // tile 0 of cb_bias to keep them in-bounds; the resulting padded output columns
-                        // are dropped by the writer.
-                        const bool is_last_in1_subblock_padded =
-                            last_subblock_padded && (in1_subblock == in1_num_subblocks - 1);
-                        // Redundant wait since we know data was just pushed
-                        mm_partials_cb.wait_front(out_subblock_num_tiles);
-                        tile_regs_acquire();
-                        for (uint32_t i = 0, j = 0; j < out_subblock_h; j++) {
-                            uint32_t bias_tile_idx = in1_index_subblock_offset;
-                            for (uint32_t k = 0; k < out_subblock_w; k++, i++) {
-                                const uint32_t safe_bias_tile_idx =
-                                    (is_last_in1_subblock_padded && k >= last_subblock_w_valid)
-                                        ? 0u              // Padded output columns with tile 0 of cb_bias added are
-                                        : bias_tile_idx;  // dropped by the writer.
-
-                                if constexpr (row_broadcast_bias) {
-                                    add_tiles_bcast_rows(mm_partials_cb_id, bias_cb_id, i, safe_bias_tile_idx, i);
-                                } else {
-                                    add_tiles(mm_partials_cb_id, bias_cb_id, i, safe_bias_tile_idx, i);
-                                }
-                                bias_tile_idx++;
+                                out.reserve_back(SUB);
+                                ckernel::tile_regs_wait();
+                                activate();
+                                ex::pack_block<SW, SH>(out.back<Out>(), 0);
+                                ckernel::tile_regs_release();
+                                out.push_back(SUB);
                             }
                         }
-                        tile_regs_commit();
-
-                        mm_partials_cb.pop_front(out_subblock_num_tiles);
-
-                        // Pack out to output buffer
-                        untilize_mode_out_cb.reserve_back(out_subblock_num_tiles);
-#ifdef SFPU_ACTIVATION
-                        apply_activation_from_pack<
-                            activation_type,
-                            activation_param0,
-                            activation_param1,
-                            activation_param2>(out_subblock_num_tiles);
-#else
-                        tile_regs_wait();
-#endif
-                        for (uint32_t i = 0; i < out_subblock_num_tiles; i++) {
-                            pack_tile(i, untilize_mode_out_cb_id);
-                        }
-                        tile_regs_release();
-                        untilize_mode_out_cb.push_back(out_subblock_num_tiles);
-
-                        in1_index_subblock_offset += out_subblock_w;
                     }
+                    if constexpr (UNTILIZE) {
+                        if (last) {
+                            out.push_back(OUT_BLK);
+                        }
+                    }
+                    in0.pop_front(in0_block_num_tiles);
+                    in1.pop_front(in1_block_num_tiles);
                 }
+                if constexpr (NUM_K > 1) {
+                    part.pop_front(OUT_BLK);  // the reload unpacks are the TDMA ops between wait and pop
+                }
+#ifdef FUSE_BIAS
                 if constexpr (num_blocks_w_dim > 1) {
-                    bias_cb.pop_front(bias_ntiles);
+                    bias.pop_front(bias_ntiles);
                 }
-#endif  // FUSE_BIAS
-                if constexpr (untilize_out) {
-#ifdef PACK_RELU
-                    pack_relu_config(ReluConfig::none());
-#endif  // PACK_RELU
-#ifndef FUSE_BIAS
-                    // Undo the MxFp4 2x src format matmul_init latched (see mm_uninit); no-op otherwise.
-                    mm_uninit(in0_cb_id, in1_cb_id);
-                    reconfig_data_format_srca(in1_cb_id, mm_partials_cb_id);
-#if defined FP32_DEST_ACC_EN or defined PACKER_L1_ACC
-                    pack_reconfig_data_format(out_cb_id);
 #endif
-#ifdef ARCH_QUASAR
-                    qsr_pack_retarget(out_cb_id);
-#endif
-#ifdef PACKER_L1_ACC
-                    pack_reconfig_l1_acc(0);
-#endif
-#endif  // FUSE_BIAS
-                    pack_untilize_dest_init<out_subblock_w, out_block_w>(out_cb_id);
-                    copy_init(mm_partials_cb_id);
-                    for (uint32_t in0_subblock_i = 0; in0_subblock_i < in0_num_subblocks; ++in0_subblock_i) {
-                        reblock_and_untilize<out_subblock_w, out_block_w>(
-                            in1_num_subblocks, out_subblock_num_tiles, out_subblock_h, mm_partials_cb, out_cb);
-                    }
-                    pack_untilize_uninit(mm_partials_cb_id);
-                }
-                if constexpr (batch > 1 || num_blocks_w_dim > 1 || num_blocks_h_dim > 1) {
-#ifdef FUSE_BIAS
-                    // reconfigure unpacker df for src A and src B
-                    reconfig_data_format(mm_partials_cb_id, in1_cb_id, bias_cb_id, in0_cb_id);
-#else
-                    // reconfigure unpacker df for src A
-                    reconfig_data_format_srca(mm_partials_cb_id, in1_cb_id);
-#endif
-                    // reconfigure init for matmul
-                    matmul_block_init(
-                        in0_cb_id, in1_cb_id, in1_transpose_tile, out_subblock_w, out_subblock_h, in0_block_w);
-                }
             }
         }
     }
 #ifdef FUSE_BIAS
-    // For num_blocks_w_dim == 1 the reader pushes bias once and the kernel holds it resident,
-    // reusing it across all batch/bh/block iterations without popping. Pop it once here, after the
-    // last use, so the CB is balanced. (For num_blocks_w_dim > 1 the per-block pop above already
-    // balances each re-pushed bias block.)
     if constexpr (num_blocks_w_dim == 1) {
-        bias_cb.pop_front(bias_ntiles);
+        bias.pop_front(bias_ntiles);
     }
 #endif
-    // [#48552] Compute-side finish() REMOVED: it wedged on PACK (TRISC2 stuck at "MMC bias", never reached
-    // "MMC end") — finish() across UNPACK/MATH/PACK isn't well-defined for a role that doesn't drive that CB's
-    // balance, and untilize_mode_out_cb.finish() waits on the output writer. Credit drain-on-exit is kept only
-    // on the DM producer/consumer kernels.
 }

@@ -313,10 +313,6 @@ static ttnn::device_operation::ProgramArtifacts create_program_batch_sharded_spe
         if (fused_activation.value().op_type == UnaryOpType::RELU) {
             mm_kernel_defines["PACK_RELU"] = "1";
         } else {
-            TT_FATAL(
-                device.arch() != tt::ARCH::QUASAR,
-                "Quasar batched DRAM-sharded matmul fused activation only supports RELU (packer); packer-thread SFPU "
-                "activations (SFPU_ACTIVATION) are not supported.");
             mm_kernel_defines["SFPU_ACTIVATION"] = "1";
         }
     }
