@@ -1165,8 +1165,8 @@ inline void noc_async_write_clear_pcie_state(uint8_t noc = noc_index, uint8_t cm
  * accepts a PCIe-routed address and already sets NOC_RET_ADDR_MID. It exists so that the PCIe setup and
  * its teardown, \a noc_async_write_clear_pcie_state, read as a pair.
  *
- * Always follow a batch with \a noc_async_write_clear_pcie_state. NOC_RET_ADDR_MID is sticky, so if it is
- * left set the next ordinary on-chip write on write_cmd_buf is misrouted to host memory.
+ * Always follow a batch with \a noc_async_write_clear_pcie_state. On Blackhole, NOC_RET_ADDR_MID is sticky, so if
+ * it is left set the next ordinary on-chip write on write_cmd_buf is misrouted to host memory.
  *
  *     noc_async_write_set_pcie_state(pcie_dst_noc_addr);
  *     for (...) { noc_async_write_with_state(l1_src, dst_lo, size); }
