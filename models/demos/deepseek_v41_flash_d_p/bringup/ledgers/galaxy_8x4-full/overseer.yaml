@@ -1702,6 +1702,18 @@ notes:
     the 1M packed cell (e.g. 4x2k|1024000) and also assert record_copies rose for those cells under bfp4_rows (an engine
     still packing bf16 rows would pass today); run it with KC1_N=1 KC1_SIDES=off. Your code change itself looks right; keep
     it. Then finish as briefed.'
+- id: OV-163
+  tasks:
+  - KC.1
+  status: open
+  t: '2026-12-21T13:06:37'
+  text: 'Owner 2026-12-21: reuse measurements of the ''off'' side (A = stock compressor + COMPRESS_KV_SERVED=bfp4_rows).
+    RG.1 measured A by hand on the same model code (tt/ unchanged since b1b3053db7d; NP.1 only added the op): results/RG.1_report.md,
+    cells single 8192 / single5k 5120 / 4x2k at 131072, 4x2k and single 8192 at 1024000 (sync wall, device begin->end, bit-identical
+    repeats, 0 builds). Your model probe measures ONLY the ''on'' side (B) at those same cells, same method and env (tests/perf/test_kc1_model_probe.py
+    KC1_SIDES=on), and compares against RG.1''s numbers; re-measure A only for a cell RG.1 did not cover or if you can show
+    the A path''s code changed. Write the probe verdict honestly: with probe_no_gain: owner a no_gain result goes to the
+    owner, nothing is reverted.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
