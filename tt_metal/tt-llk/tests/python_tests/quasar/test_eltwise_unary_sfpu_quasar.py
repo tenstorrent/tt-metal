@@ -4201,12 +4201,18 @@ _UINT8_EDGE_GROUPS = (
 
 
 def _run_fp32_to_int_edge_case(
-    dest_sync, out_format, groups, label, src_format=DataFormat.Float32
+    dest_sync,
+    out_format,
+    groups,
+    label,
+    src_format=DataFormat.Float32,
+    dest_acc=None,
 ):
     """Run one float -> integer edge tile. `groups` is (name, [(input, expected), ...]).
 
     The cases are repeated across the tile. The count stays coprime with the face row so each
     case lands on a different lane; a clamp that is wrong on only some lanes still shows up.
+    `dest_acc` picks the route for a pair that resolves more than one; None expects a single route.
     """
     cases = tuple(case for _, group in groups for case in group)
     assert (
@@ -4215,6 +4221,8 @@ def _run_fp32_to_int_edge_case(
 
     formats = InputOutputFormat(src_format, out_format)
     variants = generate_quasar_sfpu_format_variants(MathOperation.Typecast, [formats])
+    if dest_acc is not None:
+        variants = [v for v in variants if v.dest_acc == dest_acc]
     assert (
         len(variants) == 1
     ), f"expected exactly one {label} Quasar variant, got {len(variants)}: {variants}"
@@ -4420,15 +4428,22 @@ def test_typecast_fp16b_to_int8_edge_cases_quasar(dest_sync):
 
 
 @pytest.mark.quasar
-@parametrize(dest_sync=[DestSync.Half, DestSync.Full])
-def test_typecast_fp16b_to_uint8_edge_cases_quasar(dest_sync):
-    """Float16_b -> UInt8 clamps negatives to 0 and saturates at 255."""
+@parametrize(
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+)
+def test_typecast_fp16b_to_uint8_edge_cases_quasar(dest_sync, dest_acc):
+    """Float16_b -> UInt8 clamps negatives to 0 and saturates at 255.
+
+    Runs in a 16-bit Dest and in the 32-bit Dest tt-metal uses (SrcA widening, Int32 pack source).
+    """
     _run_fp32_to_int_edge_case(
-        dest_sync[0],
+        dest_sync,
         DataFormat.UInt8,
         _FP16B_UINT8_EDGE_GROUPS,
-        "Float16_b -> UInt8",
+        f"Float16_b -> UInt8, dest_acc={dest_acc.name}",
         DataFormat.Float16_b,
+        dest_acc=dest_acc,
     )
 
 

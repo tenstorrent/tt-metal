@@ -81,13 +81,17 @@ UNPACK_TILIZE_FLOAT32_LOSSLESS_FORMATS = [
     InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b),
 ]
 
-# The 32-bit Dest shapes plus rt/ct up to 8 tiles. Past one half of a 32-bit Dest the kernel
-# tilizes into Dest in several blocks.
+# The 32-bit Dest shapes plus the rest of the rt/ct grid over 1, 2, 4 and 8 tiles. Past one half
+# of a 32-bit Dest the kernel tilizes into Dest in several blocks.
+_UNPACK_TILIZE_FLOAT32_LOSSLESS_GRID = [1, 2, 4, 8]
 UNPACK_TILIZE_FLOAT32_LOSSLESS_INPUT_DIMENSIONS = (
     UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS
     + [
-        [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]]
-        for rt_dim, ct_dim in [(2, 4), (4, 2), (4, 4), (8, 1), (1, 8), (8, 8)]
+        dims
+        for rt_dim in _UNPACK_TILIZE_FLOAT32_LOSSLESS_GRID
+        for ct_dim in _UNPACK_TILIZE_FLOAT32_LOSSLESS_GRID
+        if (dims := [rt_dim * TILE_DIMENSIONS[0], ct_dim * TILE_DIMENSIONS[1]])
+        not in UNPACK_TILIZE_32BIT_DEST_INPUT_DIMENSIONS
     ]
 )
 
