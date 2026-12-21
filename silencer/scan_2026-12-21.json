@@ -1,0 +1,1 @@
+{"note":"2026-12-21: Phase A no-op (2 in-flight branches have no PR). Scanned models-t2-unit-tests run 50706348457 job 156470144412 (Gemma-4-31B wh_llmbox, 5000-line tail): 8 JIT -Wunused-but-set-variable sites in binary_ng kernels (~45 lines); opened PR silencer/unused-var-binary-ng-cb-post.","date":"2026-12-21"}
