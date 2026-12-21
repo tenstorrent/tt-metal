@@ -5,21 +5,23 @@
 
 Run with DSV41_HF, DSV41_GOLDEN_CHUNK and SC1_CACHE set. Use --pack with a
 single writer to prepare a dedicated cache per checkpoint. To adopt trusted
-legacy files or revalidate after a move, set SC1_CACHE to a new directory and
-pass --adopt FROM. This samples every layer against the source and links the
-originals read-only. It does not verify every byte. Keep the originals immutable.
+legacy Engram files, set SC1_CACHE to a new directory and
+pass --adopt FROM. This samples Engram against the source and links the
+originals read-only. Both modes build fresh routed experts on a mock Galaxy. Keep the originals immutable.
 Use --cache-only for startup checks without a golden reference.
 """
 
 import argparse
 import json
 import os
+from contextlib import ExitStack
 from pathlib import Path
 
 from safetensors import safe_open
 
+import ttnn
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram_cache import engram_artifact, prepare
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import SHAPES, expert_artifact, pack_experts
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import MESH, expert_cache, pack_experts
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 
 
@@ -49,20 +51,27 @@ def check(root, chunk, cache, pack=False, adopt=None):
     ck = FlashCheckpoint(root)
     if chunk is not None:
         check_reference(chunk, ck.roles)
-    if adopt is not None:
-        cache.mkdir(parents=True, exist_ok=False)
-    size = 0
-    for role in ck.roles:
-        layer = role.layer_id
-        if role.engram:
-            if pack or adopt is not None:
-                prepare(ck, cache, layer, adopt=adopt)
-            size += engram_artifact(ck, cache, layer).verify().stat().st_size
-        if not role.kv_only:
-            if pack or adopt is not None:
-                pack_experts(ck, cache, layer, adopt=adopt)
-            for key in SHAPES:
-                size += expert_artifact(ck, cache, layer, key).verify().stat().st_size
+    with ExitStack() as stack:
+        mesh = None
+        if pack or adopt is not None:
+            if not os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+                raise ValueError("Set TT_METAL_MOCK_CLUSTER_DESC_PATH to blackhole_galaxy.yaml")
+            mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH))
+            stack.callback(ttnn.close_mesh_device, mesh)
+        if adopt is not None:
+            cache.mkdir(parents=True, exist_ok=False)
+        size = 0
+        for role in ck.roles:
+            layer = role.layer_id
+            if role.engram:
+                if mesh is not None:
+                    prepare(ck, cache, layer, adopt=adopt)
+                size += engram_artifact(ck, cache, layer).verify().stat().st_size
+            if not role.kv_only:
+                if mesh is not None:
+                    pack_experts(ck, cache, layer, mesh)
+                root = expert_cache(ck, cache, layer)
+                size += sum(path.stat().st_size for path in root.glob("*.tensorbin"))
     print(f"Flash SC1 ready on host, {size} packed bytes", flush=True)
 
 

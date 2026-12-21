@@ -1,84 +1,82 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Prepare Flash routed weights one expert at a time outside the device lock."""
+"""Build the Flash MoE block's routed tensorbins offline on a mock Galaxy."""
 
 import argparse
-from dataclasses import replace
+import json
+import os
+from collections.abc import Sequence
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
-import torch
+import ttnn
+from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 
-from .identity import EXPERTS, HIDDEN, INNER, FlashCheckpoint, PackedArtifact
+from .identity import EXPERTS, HIDDEN, INNER, FlashCheckpoint, _generation
 from .schedule import KV_HEAD
 
-SHAPES = {"gate_up": (HIDDEN, 2 * INNER), "down": (INNER, HIDDEN)}
+MESH = (8, 4)
+LOCAL = EXPERTS // 32
 
 
-def _view(path, shape, *, write=False):
-    size = EXPERTS * shape[0] * shape[1]
-    if not write and path.stat().st_size != 2 * size:
-        raise ValueError(f"Invalid expert cache length for {path}")
-    return torch.from_file(str(path), shared=write, size=size, dtype=torch.bfloat16).view(EXPERTS, *shape)
+class _Experts(Sequence):
+    """Decode only the expert requested by the shared builder's per-slot gather."""
+
+    def __init__(self, checkpoint, layer):
+        self.checkpoint = checkpoint
+        self.layer = layer
+
+    def __len__(self):
+        return EXPERTS
+
+    def __getitem__(self, i):
+        if not 0 <= i < EXPERTS:
+            raise IndexError(i)
+        prefix = f"layers.{self.layer}.ffn.experts.{i}."
+        keys = [prefix + f"w{j}.weight" for j in (1, 2, 3)]
+        tensors = self.checkpoint.load(*keys)
+        gate, down, up = (tensors[k].bfloat16() for k in keys)
+        if gate.shape != (INNER, HIDDEN) or up.shape != gate.shape or down.shape != (HIDDEN, INNER):
+            raise ValueError(f"Invalid expert geometry for {prefix}")
+        return {"gate_proj": gate, "up_proj": up, "down_proj": down}
 
 
-def expert_artifact(checkpoint: FlashCheckpoint, cache: Path, layer: int, key: str) -> PackedArtifact:
-    if not 0 <= layer < KV_HEAD:
-        raise ValueError("Expected a full Flash block")
-    # Bump when FP4 decoding, transposition or gate/up concatenation changes.
-    return PackedArtifact(
-        cache / f"experts_{layer:02d}" / key, checkpoint.identity, layer, f"bf16-{key}-v1", (EXPERTS, *SHAPES[key]), 2
-    )
+def _record(source, root, layer):
+    prefix = f"layer_{layer}.routed_expert"
+    files = {}
+    for slot in range(LOCAL):
+        for proj in ("gate", "up", "down"):
+            name = f"{prefix}.local_{slot}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+            files[name] = _generation(root / name)
+    return dict(source=source, layer=layer, format="bfp4-b-8x4-sp0-v1", files=files)
 
 
-def _projections(checkpoint, layer, i):
-    prefix = f"layers.{layer}.ffn.experts.{i}."
-    keys = [prefix + f"w{j}.weight" for j in (1, 2, 3)]
-    tensors = checkpoint.load(*keys)
-    gate, down, up = (tensors[k].T for k in keys)
-    if gate.shape != (HIDDEN, INNER) or up.shape != gate.shape or down.shape != (INNER, HIDDEN):
-        raise ValueError(f"Invalid expert geometry for {prefix}")
-    return gate, down, up
+def expert_cache(checkpoint: FlashCheckpoint, cache: Path, layer: int) -> Path:
+    root = cache / f"routed_{layer:02d}"
+    manifest = root / "manifest.json"
+    if not manifest.is_file() or json.loads(manifest.read_text()) != _record(checkpoint.identity, root, layer):
+        raise ValueError(f"Missing or incompatible Flash routed cache at {root}")
+    return root
 
 
-def pack_experts(checkpoint: FlashCheckpoint, cache: Path, layer: int, *, adopt: Path | None = None):
-    """One writer owns each layer. Unfinished experts are always overwritten in full."""
-    artifacts = {key: expert_artifact(checkpoint, cache, layer, key) for key in SHAPES}
-    target = artifacts["down"].path.parent
+def pack_experts(checkpoint: FlashCheckpoint, cache: Path, layer: int, mesh):
+    """Publish one complete layer atomically. Never reuse partial tensorbins."""
+    if not 0 <= layer < KV_HEAD or tuple(mesh.shape) != MESH:
+        raise ValueError("Expected a full Flash block on an 8 by 4 Galaxy")
+    target = cache / f"routed_{layer:02d}"
     if target.exists():
-        for artifact in artifacts.values():
-            artifact.verify()
-        return
-    tmp = target.with_suffix(".partial")
-    tmp.mkdir(parents=True, exist_ok=True)
-    if adopt is not None:
-        for key in SHAPES:
-            (tmp / key).symlink_to((adopt / target.name / key).resolve(strict=True))
-    elif any((tmp / key).is_symlink() for key in SHAPES):
-        raise ValueError("Cannot pack into an unfinished adoption")
-    arrays = {key: _view(tmp / key, shape, write=adopt is None) for key, shape in SHAPES.items()}
-    for i in range(EXPERTS) if adopt is None else (0, EXPERTS // 2, EXPERTS - 1):
-        gate, down, up = _projections(checkpoint, layer, i)
-        for actual, expected in (
-            (arrays["gate_up"][i, :, :INNER], gate),
-            (arrays["gate_up"][i, :, INNER:], up),
-            (arrays["down"][i], down),
-        ):
-            if adopt is None:
-                actual.copy_(expected)
-            elif not torch.equal(actual, expected.bfloat16()):
-                raise ValueError(f"Expert sample mismatch at layer {layer}, expert {i}")
-        if (i + 1) % 32 == 0:
-            print(f"Flash block {layer}: checked expert {i+1}/{EXPERTS}", flush=True)
-    del arrays
-    for key in SHAPES:
-        replace(artifacts[key], path=tmp / key).publish()
-    tmp.rename(target)
-
-
-def load_experts(checkpoint: FlashCheckpoint, cache: Path, layer: int, key: str):
-    path = expert_artifact(checkpoint, cache, layer, key).verify()
-    return _view(path, SHAPES[key]).unsqueeze(0)
+        return expert_cache(checkpoint, cache, layer)
+    source = checkpoint.identity
+    cache.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=cache, prefix=target.name + ".") as tmp:
+        root = Path(tmp)
+        TtRoutedExpert.build_ttnn_cache(
+            _Experts(checkpoint, layer), LOCAL, mesh, ttnn.bfloat4_b, root, f"layer_{layer}.routed_expert"
+        )
+        (root / "manifest.json").write_text(json.dumps(_record(source, root, layer), sort_keys=True))
+        root.rename(target)
+    return target
 
 
 if __name__ == "__main__":
@@ -87,6 +85,12 @@ if __name__ == "__main__":
     parser.add_argument("cache", type=Path)
     parser.add_argument("layers", type=int, nargs="+")
     args = parser.parse_args()
+    if not os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
+        parser.error("Set TT_METAL_MOCK_CLUSTER_DESC_PATH to blackhole_galaxy.yaml")
     checkpoint = FlashCheckpoint(args.checkpoint)
-    for layer in args.layers:
-        pack_experts(checkpoint, args.cache, layer)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH))
+    try:
+        for layer in args.layers:
+            print(pack_experts(checkpoint, args.cache, layer, mesh), flush=True)
+    finally:
+        ttnn.close_mesh_device(mesh)

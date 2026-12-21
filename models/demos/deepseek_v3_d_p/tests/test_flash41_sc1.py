@@ -23,6 +23,7 @@ from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload
 from models.demos.deepseek_v3_d_p.tests.flash41.records import RecordReader, comparison_errors, decode_record
 from models.demos.deepseek_v3_d_p.tests.flash41.runner import run_shared
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import expert_cache
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK, RECORDS
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
@@ -96,8 +97,7 @@ def _prepare(mesh, trace, monkeypatch, capacity=61440, *, defer_capture=False, f
         use_trace=trace,
     )
     for i in range(20):
-        for part in ("gate_up", "down"):
-            assert (params.weight_cache_path / f"experts_{i:02d}" / part).is_file()
+        expert_cache(config, params.weight_cache_path, i)
     runtime = adapter.build_runtime(mesh_device=mesh, hf_config=config, params=params)
     kv = adapter.allocate_kv_cache(mesh_device=mesh, hf_config=config, params=params)
     _memory(mesh, "storage")

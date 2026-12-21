@@ -6,7 +6,8 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-from .expert_cache import EXPERTS, HIDDEN, INNER, load_experts
+from .expert_cache import expert_cache
+from .identity import EXPERTS, HIDDEN, INNER
 from .norm import TtLocalRmsNorm
 
 
@@ -20,25 +21,6 @@ def _exchange(tensor, source, target):
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
         cluster_axis=1,
     )
-
-
-def _state(weights, layer, cache):
-    prefix = f"layers.{layer}.ffn."
-    names = ["gate.weight", "gate.bias", *(f"shared_experts.w{i}.weight" for i in (1, 2, 3))]
-    values = weights.load(*(prefix + name for name in names))
-    gate, bias, w1, w2, w3 = (values[prefix + name] for name in names)
-    # The common packer expects checkpoint orientation. Views avoid copying
-    # the complete set of 384 host experts when constructing each layer.
-    gu = load_experts(weights, cache, layer, "gate_up")[0]
-    down = load_experts(weights, cache, layer, "down")[0]
-    return {
-        "gate_weights": {"weight": gate, "e_score_correction_bias": bias},
-        "shared_expert_weights": {"gate_proj": w1, "down_proj": w2, "up_proj": w3},
-        "routed_expert_weights": [
-            {"gate_proj": gu[i, :, :INNER].T, "up_proj": gu[i, :, INNER:].T, "down_proj": down[i].T}
-            for i in range(EXPERTS)
-        ],
-    }
 
 
 class SharedFlashExperts:
@@ -72,7 +54,8 @@ class SharedFlashExperts:
             mesh,
             FlashConfig,
             layer,
-            state_dict=_state(weights, layer, cache),
+            hf_config=weights,
+            cache_path=expert_cache(weights, cache, layer),
             options=MoEBlockFfnOptions(combine_snap=2.0**-15),
         )
 

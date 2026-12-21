@@ -12,6 +12,7 @@ This module provides shared helper functions used across MoE tests including:
 - Fabric configuration helpers (create_fabric_router_config)
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import torch
@@ -187,7 +188,7 @@ class ExpertMapping:
 
     @staticmethod
     def gather_weights_for_mesh_distribution(
-        torch_weights: list[dict],
+        torch_weights: Sequence[dict],
         local_expert_idx: int,
         mesh_rows: int,
         mesh_cols: int,
@@ -235,9 +236,10 @@ class ExpertMapping:
                     num_dispatch_groups=num_dispatch_groups,
                     is_col_major=is_col_major,
                 )
-                gate_weights.append(torch_weights[global_idx]["gate_proj"])
-                up_weights.append(torch_weights[global_idx]["up_proj"])
-                down_weights.append(torch_weights[global_idx]["down_proj"])
+                expert = torch_weights[global_idx]
+                gate_weights.append(expert["gate_proj"])
+                up_weights.append(expert["up_proj"])
+                down_weights.append(expert["down_proj"])
 
         return gate_weights, up_weights, down_weights
 
