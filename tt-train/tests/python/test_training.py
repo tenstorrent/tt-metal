@@ -64,12 +64,10 @@ def registries():
     data = importlib.import_module("ttml.training.data")
     sft = importlib.import_module("ttml.training.sft")
     plugins = importlib.import_module("ttml.training.plugins")
-    from_hf = importlib.import_module("ttml.models.from_hf")
     saved = [
         (model._MODEL_PROVIDERS._factories, dict(model._MODEL_PROVIDERS._factories)),
         (data._DATASET_PROVIDERS._factories, dict(data._DATASET_PROVIDERS._factories)),
         (sft._LOSSES._factories, dict(sft._LOSSES._factories)),
-        (from_hf._ARCHITECTURES, dict(from_hf._ARCHITECTURES)),
         (plugins._loaded, dict(plugins._loaded)),
         (ttml.optimizers._py_optimizer_registry, dict(ttml.optimizers._py_optimizer_registry)),
     ]
@@ -752,20 +750,8 @@ import ttml
 from ttml.training import InMemoryProvider, register_dataset_provider, register_model_provider
 from ttml.training.model import HfModelProvider
 from ttml.training.sft import register_loss
-from ttml.models import HfArchitecture, hf_architecture, register_hf_model
 
 calls = []
-
-# A HuggingFace model type ttml doesn't build: Llama's pieces under another name, loaded by the shared loader.
-llama = hf_architecture("llama")
-register_hf_model(
-    "bringup_llama",
-    HfArchitecture(
-        config=lambda hf_config, max_len, **overrides: llama.config({**hf_config, "model_type": "llama"}, max_len),
-        model=llama.model,
-        spec=llama.spec,
-    ),
-)
 
 
 class Store(HfModelProvider):
@@ -830,8 +816,6 @@ def test_a_bring_ups_plugin_provides_the_model_the_data_the_loss_and_the_optimiz
     store of the bring-up's, trains on its data with its loss and optimizer, and saves a PEFT adapter."""
     store = tmp_path / "store"
     shutil.copytree(hf_dir, store / "tiny")
-    hf_config = json.loads((store / "tiny" / "config.json").read_text())
-    (store / "tiny" / "config.json").write_text(json.dumps({**hf_config, "model_type": "bringup_llama"}))
     name = plugin(PLUGIN)
     monkeypatch.setenv("TTML_TRAINING_PLUGINS", name)
     config = {
