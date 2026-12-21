@@ -1798,6 +1798,15 @@ notes:
     copy). SR.1 (before you) removes it. Your attempt-4 edits were taken out of the tree: re-apply /scratch/dnijemcevic/kc1/kc1_attempt4.patch
     and /scratch/dnijemcevic/kc1/test_kc1_op_probe.attempt4.py on top of SR.1, re-run your probe (A and B interleaved, 4x2k
     at 1M first), then the gate; no other change.'
+- id: OV-172
+  tasks:
+  - SR.1
+  status: open
+  t: '2026-12-21T16:29:09'
+  text: 'The overseer stopped attempt 1 (fix): Overseer (owner 2026-12-21): the brief''s line ''no 4-core ops on the serving
+    path'' is withdrawn, it was an arbitrary number. The requirement is speed: the gather (and anything it still needs)
+    must be at least as fast as the 16-bit path it replaced, measured (4x2k and single at 1M against IX.7''s sections),
+    using whatever cores make it fastest. Continue from your edits in the tree.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

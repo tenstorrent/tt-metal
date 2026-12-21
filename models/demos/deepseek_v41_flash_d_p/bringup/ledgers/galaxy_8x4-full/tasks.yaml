@@ -4757,10 +4757,10 @@ tasks:
       uint8 ROW_MAJOR in DRAM, shard [1, 1, 32 / r, 320] (one 32-token record), ROUND_ROBIN_1D over every DRAM bank (tt/served.py alloc_served; serving contract).
       OWNER: no copy. Make the owned send and the gather engine read the 4-bit records DIRECTLY from the served slab (their readers address the ND-sharded tensor:
       row -> shard -> bank / offset, e.g. TensorAccessor over the slab; the (slot, layer) batch row and the history range are runtime args, never part of a program
-      key), and remove _copy_records and the local record buffers for record caches. The bytes every gather delivers must be identical to today''s. Whatever data
-      movement remains runs on the cores the 16-bit path used (no 4-core ops on the serving path; at most 110 cores of a chip on matmul at once, nothing else capped).
-      COMPRESS_KV_SERVED=bf16 (switch value) stays byte-identical. Every op change is native C++ (forks ttnn/ttnn/bringup/ds41, latest main + thin delta; NATIVE_PORT_RULES.md);
-      no Python-built programs.
+      key), and remove _copy_records and the local record buffers for record caches. The bytes every gather delivers must be identical to today''s. The gather must
+      be at least as fast as the 16-bit path it replaced, measured, using whatever cores make it fastest (at most 110 cores of a chip on matmul at once, nothing else
+      capped). COMPRESS_KV_SERVED=bf16 (switch value) stays byte-identical. Every op change is native C++ (forks ttnn/ttnn/bringup/ds41, latest main + thin delta;
+      NATIVE_PORT_RULES.md); no Python-built programs.
 
       PROBE FIRST (core.probe write): one load, 4x2k at 1024000 and single 8192 at 1024000, attention section device ms and chunk wall/device, before (today''s HEAD)
       and after; the target is the 16-bit numbers (IX.7: 4x2k@1M attention 28.16, device 93.26, wall 106.8) or better. Record it in results/SR.1_report.md with every
