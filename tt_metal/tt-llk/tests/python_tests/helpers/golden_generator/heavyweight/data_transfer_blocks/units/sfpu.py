@@ -244,6 +244,39 @@ def _mad(
     return flush_to_zero(_to_fp32(total))
 
 
+def nonlinear_relu(x: torch.Tensor) -> torch.Tensor:
+    """SFPNONLINEAR's ReLU: zero for a negative input, -0.0 included. A NaN
+    passes."""
+    return torch.where(torch.signbit(x) & ~x.isnan(), 0.0, x)
+
+
+def nonlinear_recip(x: torch.Tensor) -> torch.Tensor:
+    """SFPNONLINEAR's reciprocal, as 1/x rounded to fp32.
+
+    The hardware reads it from a table with 7 mantissa bits, which is not
+    modelled. A zero or denormal gives the infinity of its sign, and an
+    infinity or a magnitude of 2**126 or more a zero of its sign. A NaN passes.
+    """
+    sign = torch.where(torch.signbit(x), -1.0, 1.0).to(torch.float64)
+    magnitude = x.abs()
+    value = _to_fp32(1.0 / x)
+    value = torch.where(magnitude >= 2.0**126, sign * 0.0, value)
+    return torch.where(magnitude < _MIN_NORMAL, sign * float("inf"), value)
+
+
+def nonlinear_exp(x: torch.Tensor) -> torch.Tensor:
+    """SFPNONLINEAR's exponential, as e**x rounded to fp32.
+
+    The hardware reads it from a table with 12 mantissa bits, which is not
+    modelled. Below 2**-10 in magnitude the result is 1.0. From 128 up it is
+    infinite, from -128 down zero, and a result below the normal range is zero.
+    A NaN passes.
+    """
+    value = flush_to_zero(_to_fp32(torch.exp(x)))
+    value = torch.where(x.abs() >= 128.0, torch.where(x > 0, float("inf"), 0.0), value)
+    return torch.where(x.abs() < 2.0**-10, 1.0, value).to(torch.float64)
+
+
 def _wrap_int32(values: torch.Tensor) -> torch.Tensor:
     """An integer as a 32-bit two's complement register keeps it."""
     return torch.remainder(values + 2.0**31, 2.0**32) - 2.0**31
@@ -771,12 +804,19 @@ class VectorUnit:
     # ------------------------------------------------------------------
 
     def sfpnonlinear(self, vc: int, vd: int, mod1: NonlinearMod1) -> None:
-        """SFPNONLINEAR. Only the ReLU is modelled, which a NaN passes."""
+        """SFPNONLINEAR: the ReLU, reciprocal and exponential as
+        `nonlinear_relu`, `nonlinear_recip` and `nonlinear_exp` give them."""
         mode = NonlinearMod1(mod1)
-        if mode != NonlinearMod1.RELU:
-            raise ValueError(f"SFPNONLINEAR {mode.name} is not modelled")
         x = self.lreg[vc]
-        self._write(vd, torch.where(x < 0, 0.0, x), self.lane_enabled())
+        if mode == NonlinearMod1.RELU:
+            value = nonlinear_relu(x)
+        elif mode == NonlinearMod1.RECIP:
+            value = nonlinear_recip(x)
+        elif mode == NonlinearMod1.EXP:
+            value = nonlinear_exp(x)
+        else:
+            raise ValueError(f"SFPNONLINEAR {mode.name} is not modelled")
+        self._write(vd, value, self.lane_enabled())
 
     def sfpcast(self, vc: int, vd: int, mod1: CastMod1) -> None:
         """SFPCAST between integers and fp32.
