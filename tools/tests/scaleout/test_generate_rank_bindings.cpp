@@ -7,7 +7,11 @@
 #include <chrono>
 #include <filesystem>
 #include <fstream>
+#include <iterator>
+#include <map>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <unistd.h>
 
@@ -37,6 +41,11 @@ RankBindingConfig make_binding(
     b.slot = slot;
     b.psd_mpi_rank = psd_mpi_rank;
     return b;
+}
+
+std::string read_file(const std::filesystem::path& path) {
+    std::ifstream in(path.string());
+    return std::string(std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>());
 }
 
 }  // namespace
@@ -117,6 +126,84 @@ TEST(GenerateRankBindingsHelpersTest, WriteRankfile_MockClusterUsesLocalhost) {
             << "Mock rankfile line should target localhost: " << line;
     }
     EXPECT_EQ(line_count, 2);
+}
+
+TEST(GenerateRankBindingsHelpersTest, SplitCoresAmongRanks_ContiguousRunsWithTheRemainderFirst) {
+    const std::vector<int> cores = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+    const auto runs = split_cores_among_ranks(cores, 3);
+    ASSERT_EQ(runs.size(), 3u);
+    EXPECT_EQ(runs[0], (std::vector<int>{0, 1, 2, 3, 4, 5}));
+    EXPECT_EQ(runs[1], (std::vector<int>{6, 7, 8, 9, 10}));
+    EXPECT_EQ(runs[2], (std::vector<int>{11, 12, 13, 14, 15}));
+    EXPECT_EQ(split_cores_among_ranks(cores, 1), (std::vector<std::vector<int>>{cores}));
+}
+
+TEST(GenerateRankBindingsHelpersTest, SplitCoresAmongRanks_NothingBelowTwoCoresPerRank) {
+    EXPECT_TRUE(split_cores_among_ranks({0, 1, 2}, 2).empty());
+    EXPECT_TRUE(split_cores_among_ranks({0}, 1).empty());
+    EXPECT_TRUE(split_cores_among_ranks({0, 1}, 0).empty());
+}
+
+TEST(GenerateRankBindingsHelpersTest, FormatCoreList_CollapsesRuns) {
+    EXPECT_EQ(format_core_list({0, 1, 2, 3, 8, 10, 11}), "0-3,8,10-11");
+    EXPECT_EQ(format_core_list({5}), "5");
+    EXPECT_EQ(format_core_list({}), "");
+}
+
+TEST(GenerateRankBindingsHelpersTest, WriteRankfile_GivesEachRankItsOwnCoresPerHost) {
+    const auto path = make_temp_dir("rankfile_cores") / "rankfile";
+    const std::vector<RankBindingConfig> bindings = {
+        make_binding(0, 0, 0, "host-a", 0),
+        make_binding(1, 0, 1, "host-a", 1),
+        make_binding(2, 1, 0, "host-b", 0),
+    };
+    const std::map<std::string, std::vector<int>> host_cores = {
+        {"host-a", {0, 1, 2, 3, 4, 5, 6, 7}}, {"host-b", {2, 3, 4, 5}}};
+
+    write_rankfile(bindings, path.string(), false, host_cores);
+
+    EXPECT_EQ(read_file(path), "rank 0=host-a slot=0-3\nrank 1=host-a slot=4-7\nrank 2=host-b slot=2-5\n");
+}
+
+TEST(GenerateRankBindingsHelpersTest, WriteRankfile_KeepsIndexesWhenAHostIsShortOfCores) {
+    const auto path = make_temp_dir("rankfile_short") / "rankfile";
+    const std::vector<RankBindingConfig> bindings = {
+        make_binding(0, 0, 0, "host-a", 0),
+        make_binding(1, 0, 1, "host-a", 1),
+        make_binding(2, 1, 0, "host-b", 0),
+    };
+    const std::map<std::string, std::vector<int>> host_cores = {{"host-a", {0, 1, 2}}, {"host-b", {0, 1, 2, 3}}};
+
+    write_rankfile(bindings, path.string(), false, host_cores);
+
+    EXPECT_EQ(read_file(path), "rank 0=host-a slot=0\nrank 1=host-a slot=1\nrank 2=host-b slot=0\n");
+}
+
+TEST(GenerateRankBindingsHelpersTest, WriteRankfile_AHostWithoutCoresThrowsUnlessOffline) {
+    const auto path = make_temp_dir("rankfile_missing_host") / "rankfile";
+    const std::vector<RankBindingConfig> bindings = {
+        make_binding(0, 0, 0, "host-a", 0),
+        make_binding(1, 1, 0, "host-b", 0),
+    };
+    const std::map<std::string, std::vector<int>> host_cores = {{"host-a", {0, 1, 2, 3}}};
+
+    EXPECT_THROW(write_rankfile(bindings, path.string(), false, host_cores), std::runtime_error);
+
+    write_rankfile(bindings, path.string(), false, host_cores, /*every_host_reported=*/false);
+    EXPECT_EQ(read_file(path), "rank 0=host-a slot=0\nrank 1=host-b slot=0\n");
+}
+
+TEST(GenerateRankBindingsHelpersTest, WriteRankfile_MockClusterUsesThisHostsCores) {
+    const auto path = make_temp_dir("rankfile_mock_cores") / "rankfile";
+    const std::vector<RankBindingConfig> bindings = {
+        make_binding(0, 0, 0, "mock-host-a", 0),
+        make_binding(1, 1, 0, "mock-host-b", 0),
+    };
+    const std::map<std::string, std::vector<int>> host_cores = {{get_actual_hostname("localhost"), {0, 1, 2, 3}}};
+
+    write_rankfile(bindings, path.string(), /*mock_cluster_rankfile=*/true, host_cores);
+
+    EXPECT_EQ(read_file(path), "rank 0=localhost slot=0-1\nrank 1=localhost slot=2-3\n");
 }
 
 TEST(GenerateRankBindingsHelpersTest, WritePhase2MockMapping_WritesRankToClusterDesc) {

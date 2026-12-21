@@ -7,6 +7,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/scratchpad.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/operations/data_movement/common/kernels/common.hpp"
@@ -42,40 +43,41 @@ void kernel_main() {
 
     Noc noc;
     DataflowBuffer input_dfb(dfb::input_tensor);
-    DataflowBuffer input_index_dfb(dfb::input_index_tensor);
+    // Holds this core's slice of one index stick.
+    Scratchpad<volatile tt::data_movement::common::ByteSizeAddressType<input_index_tensor_data_format_size>::type>
+        input_index_scratch(scratch::input_index_tensor);
     DataflowBuffer output_dfb(dfb::output_tensor);
 
     for (uint32_t h = 0; h < H; h++) {
-        input_index_dfb.reserve_back(one_stick);
         tt::data_movement::common::noc_async_read_sharded(
             noc,
-            input_index_dfb.get_write_ptr(),
+            input_index_scratch.local_mem(),
             input_index_accessor,
             /*src_id=*/h,
             /*offset=*/input_index_byte_offset,
             /*size=*/input_index_slice_bytes);
         noc.async_read_barrier();
-        input_index_dfb.push_back(one_stick);
 
         input_dfb.wait_front(one_stick);
         output_dfb.reserve_back(one_stick);
 
         const uint32_t input_l1_read_addr = input_dfb.get_read_ptr();
-        const uint32_t input_index_l1_read_addr = input_index_dfb.get_read_ptr();
         const uint32_t output_l1_write_addr = output_dfb.get_write_ptr();
+
+        // On Quasar, the NoC writes the new index slice to SRAM, but the cache of this core can still hold the previous
+        // index slice. scoped_lock invalidates the cached index slice, so the reads below get the new index slice.
+        const auto input_index_lock = input_index_scratch.scoped_lock(0, w_per_core);
 
         // Linear gather over this core's slice: output[w] = input[index[w]] for
         // w in [0, w_per_core). The full input row is in input_dfb so any index is valid.
         for (uint32_t w_local = 0; w_local < w_per_core; w_local++) {
-            const uint32_t global_index =
-                get_value_from_stick(input_index_l1_read_addr, w_local, input_index_tensor_data_format_size);
+            const uint32_t global_index = input_index_scratch[w_local];
             const uint32_t value =
                 get_value_from_stick(input_l1_read_addr, global_index, input_tensor_data_format_size);
             write_value_to_stick(output_l1_write_addr, w_local, output_tensor_data_format_size, value);
         }
 
         output_dfb.push_back(one_stick);
-        input_index_dfb.pop_front(one_stick);
         input_dfb.pop_front(one_stick);
     }
 }

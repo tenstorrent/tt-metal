@@ -27,6 +27,8 @@ public:
     virtual bool carries(const Port& port, uint32_t vc) const = 0;
     virtual bool has_worker(const Port& port, uint32_t vc) const = 0;
     virtual bool has_receiver(const Port&, uint32_t) const { return true; }
+    // a VC0 sender for the host_rdma service (TT_METAL_ENABLE_FABRIC_HOST_RDMA), besides the worker
+    virtual bool has_host_rdma(const Port&) const { return false; }
     // does the receiver on `ingress` feed the router on `egress`?
     virtual bool wires(const Port& ingress, const Port& egress, uint32_t vc) const = 0;
     // 1D on a wrap-around mesh: a chip with two non-opposite directions turns between them
@@ -49,6 +51,13 @@ inline EdgeCapability stock_capability(EdgeCapability c, RoutingDirection direct
         return direction == RoutingDirection::Z ? EdgeCapability::INTERMESH : EdgeCapability::INTRAMESH_CARDINAL;
     }
     return c;
+}
+
+// An inter-domain router on a Z port reuses the stock inter-mesh boundary router (stock_capability above). That router
+// needs VC1 for traffic arriving from another mesh, or intermesh_vc_disabled to carry it on VC0 (router_vc_shape). A
+// fabric with neither (one mesh per domain) can't build it.
+inline bool stock_z_boundary_router_fits(const IntermeshVCConfig& vc_config) {
+    return vc_config.requires_vc1 || vc_config.intermesh_vc_disabled;
 }
 
 // Same routers, VCs and turns as the stock builder: the turn sets come from turn_set_for_router.

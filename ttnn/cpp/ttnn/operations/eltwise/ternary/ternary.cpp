@@ -11,6 +11,7 @@
 #include <utility>
 #include <variant>
 #include <cstdint>
+#include <mutex>
 
 #include <enchantum/enchantum.hpp>
 #include <fmt/ranges.h>
@@ -173,6 +174,26 @@ void validate_where_scalar_for_integer_tensor(float scalar, DataType tensor_dtyp
         tensor_dtype);
 }
 
+// A where with one scalar, float values and an integer output: select in floating point, then convert into the
+// caller's buffer, as TTT does. The select runs in FLOAT32 so a scalar the value dtype cannot hold (257 in BFLOAT16)
+// still reaches the conversion unchanged.
+template <operations::binary::BinaryOpType where_op>
+Tensor select_in_float32_then_cast(
+    const Tensor& predicate,
+    const Tensor& values,
+    float scalar,
+    const Tensor& output,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    const auto to_float32 = [&](const Tensor& tensor) {
+        return tensor.dtype() == DataType::FLOAT32
+                   ? tensor
+                   : ttnn::typecast(tensor, DataType::FLOAT32, std::nullopt, std::nullopt, sub_core_grids);
+    };
+    auto selected = operations::binary::where_operation_with_scalar<where_op>(
+        to_float32(predicate), to_float32(values), scalar, output.memory_config(), std::nullopt, sub_core_grids);
+    return ttnn::typecast(selected, output.dtype(), output.memory_config(), output, sub_core_grids);
+}
+
 // TTT: tensor, tensor, tensor
 Tensor invoke_impl(
     const Tensor& predicate,
@@ -225,12 +246,16 @@ Tensor invoke_impl(
     const std::optional<CoreRangeSet>& sub_core_grids) {
     validate_dtypes(TernaryOpType::WHERE, {predicate.dtype(), t_true.dtype()}, output);
     validate_where_scalar_for_integer_tensor(scalar_false, t_true.dtype());
+    if (output.has_value() && is_floating_point(t_true.dtype()) && !is_floating_point(output->dtype())) {
+        return select_in_float32_then_cast<operations::binary::BinaryOpType::WHERE_TTS>(
+            predicate, t_true, scalar_false, *output, sub_core_grids);
+    }
+
     Tensor condition = predicate;
     bool typecast_needed = ternary_utils::typecast_predicate(predicate, t_true);
     if (typecast_needed) {
         condition = ttnn::typecast(predicate, t_true.dtype(), std::nullopt, std::nullopt, sub_core_grids);
     }
-
     return operations::binary::where_operation_with_scalar<operations::binary::BinaryOpType::WHERE_TTS>(
         condition,
         t_true,
@@ -250,12 +275,16 @@ Tensor invoke_impl(
     const std::optional<CoreRangeSet>& sub_core_grids) {
     validate_dtypes(TernaryOpType::WHERE, {predicate.dtype(), t_false.dtype()}, output);
     validate_where_scalar_for_integer_tensor(scalar_true, t_false.dtype());
+    if (output.has_value() && is_floating_point(t_false.dtype()) && !is_floating_point(output->dtype())) {
+        return select_in_float32_then_cast<operations::binary::BinaryOpType::WHERE_TST>(
+            predicate, t_false, scalar_true, *output, sub_core_grids);
+    }
+
     Tensor condition = predicate;
     bool typecast_needed = ternary_utils::typecast_predicate(predicate, t_false);
     if (typecast_needed) {
         condition = ttnn::typecast(predicate, t_false.dtype(), std::nullopt, std::nullopt, sub_core_grids);
     }
-
     return operations::binary::where_operation_with_scalar<operations::binary::BinaryOpType::WHERE_TST>(
         condition,
         t_false,
@@ -494,12 +523,42 @@ Tensor addcdiv(
         std::nullopt);
 }
 
+namespace {
+// The composite fallback has no fast_interpolate kernel; it ignores the flag with a one-time warning.
+void warn_lerp_fast_interpolate_fallback(const bool fast_interpolate) {
+    if (fast_interpolate) {
+        static std::once_flag flag;
+        std::call_once(flag, [] {
+            log_warning(
+                tt::LogOp,
+                "lerp: fast_interpolate is not supported by the composite fallback (INT32, invalid broadcast, or "
+                "block float with a sub-tile broadcast); ignored, using the default computation");
+        });
+    }
+}
+
+// fast_interpolate has a kernel on Blackhole only; elsewhere it is ignored with a one-time warning.
+bool resolve_lerp_fast_interpolate(const Tensor& input, const bool fast_interpolate) {
+    if (fast_interpolate && input.device()->arch() != tt::ARCH::BLACKHOLE) {
+        static std::once_flag flag;
+        std::call_once(flag, [] {
+            log_warning(
+                tt::LogOp,
+                "lerp: fast_interpolate is implemented on Blackhole only; ignored, using the default kernel");
+        });
+        return false;
+    }
+    return fast_interpolate;
+}
+}  // namespace
+
 Tensor lerp(
     const Tensor& input,
     const Tensor& end,
     float weight,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output) {
+    const std::optional<Tensor>& output,
+    const bool fast_interpolate) {
     validate_dtypes(TernaryOpType::LERP, {input.dtype(), end.dtype()}, output);
     auto broadcast_type = get_broadcast_type(input.logical_shape(), end.logical_shape());
 
@@ -511,6 +570,7 @@ Tensor lerp(
 
     if (is_invalid_bcast(broadcast_type) || (is_any_input_block_format && is_subtile_bcast) || is_input_int32) {
         log_debug(tt::LogOp, "Lerp Fallback - TTS (scalar weight)");
+        warn_lerp_fast_interpolate_fallback(fast_interpolate);
         return _lerp_overload(input, end, weight, memory_config, output);
     }
 
@@ -523,7 +583,8 @@ Tensor lerp(
         ternary_utils::determine_output_dtype(output, input.dtype()),
         ternary_utils::determine_memory_config(memory_config, input.memory_config()),
         output,
-        std::nullopt);
+        std::nullopt,
+        resolve_lerp_fast_interpolate(input, fast_interpolate));
 }
 
 Tensor lerp(
@@ -531,7 +592,8 @@ Tensor lerp(
     const Tensor& end,
     const Tensor& weight,
     const std::optional<MemoryConfig>& memory_config,
-    const std::optional<Tensor>& output) {
+    const std::optional<Tensor>& output,
+    const bool fast_interpolate) {
     validate_dtypes(TernaryOpType::LERP, {input.dtype(), end.dtype(), weight.dtype()}, output);
     auto broadcast_type = get_broadcast_type(input.logical_shape(), end.logical_shape(), weight.logical_shape());
 
@@ -545,6 +607,7 @@ Tensor lerp(
 
     if (is_invalid_bcast(broadcast_type) || (is_any_input_block_format && is_subtile_bcast) || is_input_int32) {
         log_debug(tt::LogOp, "Lerp Fallback - TTT (tensor weight)");
+        warn_lerp_fast_interpolate_fallback(fast_interpolate);
         return _lerp(input, end, weight, memory_config, output);
     }
 
@@ -557,7 +620,8 @@ Tensor lerp(
         ternary_utils::determine_output_dtype(output, input.dtype()),
         ternary_utils::determine_memory_config(memory_config, input.memory_config()),
         output,
-        std::nullopt);
+        std::nullopt,
+        resolve_lerp_fast_interpolate(input, fast_interpolate));
 }
 
 Tensor snake_beta(

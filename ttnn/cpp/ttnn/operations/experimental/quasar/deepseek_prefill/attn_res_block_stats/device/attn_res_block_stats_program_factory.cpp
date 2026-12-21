@@ -219,20 +219,20 @@ ProgramDescriptor build_descriptor_at(
     };
 
     std::vector<uint32_t> reader_ct_args;
-    TensorAccessorArgs(*first.buffer()).append_to(reader_ct_args);
-    TensorAccessorArgs(*tensor_args.queries.buffer()).append_to(reader_ct_args);
+    TensorAccessorArgs(first.mesh_tensor()).append_to(reader_ct_args);
+    TensorAccessorArgs(tensor_args.queries.mesh_tensor()).append_to(reader_ct_args);
 
     std::vector<uint32_t> writer_ct_args;
-    TensorAccessorArgs(*tensor_return_value.buffer()).append_to(writer_ct_args);
+    TensorAccessorArgs(tensor_return_value.mesh_tensor()).append_to(writer_ct_args);
 
     // Each candidate is a (snapshot address, first page) pair: the snapshot that holds it and
     // the offset of its plane there. The snapshots share one accessor configuration, which
     // the device operation checks, so the address is all that differs between them.
     KernelDescriptor::RTArgList reader_common;
-    reader_common.push_back(tensor_args.queries.buffer());
+    reader_common.push_back(tensor_args.queries.mesh_tensor());
     for (const auto& snapshot : tensor_args.sealed) {
         for (uint32_t plane = 0; plane < snapshot.padded_shape()[1]; ++plane) {
-            reader_common.push_back(snapshot.buffer());
+            reader_common.push_back(snapshot.mesh_tensor());
             reader_common.push_back(plane * Ht * Wt);
         }
     }
@@ -240,7 +240,7 @@ ProgramDescriptor build_descriptor_at(
     // This chip's rank and its gather cores, then where rows are cut, each row's leader — its
     // chunk 0 core — that the row's runs send to. Cores go as (x << 16) | y.
     KernelDescriptor::RTArgList writer_common;
-    writer_common.push_back(tensor_return_value.buffer());
+    writer_common.push_back(tensor_return_value.mesh_tensor());
     writer_common.push_back(rank);
     for (const auto& core : gather_cores) {
         const auto physical = device->worker_core_from_logical_core(core);
@@ -314,7 +314,7 @@ ProgramDescriptor build_descriptor_at(
             mesh_coord, forward, backward, forward_targets, backward_targets, device);
 
         std::vector<uint32_t> gather_ct_args;
-        TensorAccessorArgs(*tensor_return_value.buffer()).append_to(gather_ct_args);
+        TensorAccessorArgs(tensor_return_value.mesh_tensor()).append_to(gather_ct_args);
         KernelDescriptor gather;
         gather.kernel_source = std::string(kKernelDir) + "gather_attn_res_block_stats.cpp";
         gather.source_type = KernelDescriptor::SourceType::FILE_PATH;

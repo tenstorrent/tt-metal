@@ -52,11 +52,12 @@ void kernel_main() {
     problem.
 
     However, if there was no previous read for the appropriate stick, the memory in that location is invalid, and could
-    include NaN and Inf values. For that reason we zero out the input_dfb at the start.
+    include NaN and Inf values. For that reason we zero out the input_dfb (and the scalar_dfb, whose pages we only
+    partly write) at the start.
     */
     DataflowBuffer input_dfb(dfb::in);
     DataflowBuffer scalar_dfb(dfb::scalar);
-    zero_out_input_dfb(noc, input_dfb);
+    zero_out_input_and_scalar_dfbs(noc, input_dfb, scalar_dfb);
 
     // Calculate starting batch from starting spatial position (avoid division in loop)
     uint32_t curr_batch = start_page_id / output_hw_size;

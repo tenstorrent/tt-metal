@@ -20,17 +20,20 @@
 #include "device/device_manager.hpp"
 #include "firmware_capability.hpp"
 #include "get_platform_architecture.hpp"
+#include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/drisc_service/seat_lock.hpp"
 #include "impl/profiler/profiler_state_manager.hpp"
 #include "tt_metal/llrt/tt_cluster.hpp"
 #include "tt_metal/llrt/hal.hpp"
+#include "tt_metal/llrt/hal/tt-2xx/quasar/qa_emulator_models.hpp"
 #include "tt_metal/llrt/rtoptions.hpp"
 #include "tt_metal/common/tt_backend_api_types.hpp"
 #include <tt-logger/tt-logger.hpp>
 #include <utility>
 
-#include <experimental/fabric/control_plane.hpp>
-#include <experimental/fabric/mesh_graph.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
+#include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/discovery/system_mesh.hpp>
 #include "fabric/fabric_host_utils.hpp"
@@ -193,6 +196,21 @@ std::optional<std::string> hold_dram_core_seats(
     return std::nullopt;
 }
 
+// Narrows the DRAM cores metal takes, on every chip, to the seats TT_METAL_DRAM_KERNEL_SEATS names. Throws when a seat
+// names a bank the chip does not have.
+void reserve_dram_kernel_seats(Cluster& cluster, const std::vector<std::pair<uint32_t, uint32_t>>& seats) {
+    for (const ChipId chip : cluster.all_chip_ids()) {
+        const metal_SocDescriptor& soc_desc = cluster.get_soc_desc(chip);
+        std::vector<CoreCoord> reserved;
+        reserved.reserve(seats.size());
+        for (const auto& [bank, noc] : seats) {
+            reserved.push_back(
+                soc_desc.get_physical_dram_core_from_logical(dram_seat_logical_core(soc_desc, bank, noc, chip)));
+        }
+        cluster.restrict_metal_dram_cores(chip, reserved);
+    }
+}
+
 // The qsr.s1 emulator model only routes device NoC traffic through the boot-programmed
 // address-translation tables, so tt-metal defaults it to the grendel_qsr1 ATT map.
 // Set the qsr.s1 ATT default from the simulator path alone. Only called when the user did not set
@@ -207,6 +225,27 @@ void default_quasar_noc_att_from_path(llrt::RunTimeOptions& rtoptions) {
         "TT_METAL_NOC_ATT defaulted to grendel_qsr1 for the qsr.s1 simulator '{}' (set TT_METAL_NOC_ATT=off to opt "
         "out)",
         rtoptions.get_simulator_name());
+}
+
+// A listed emulator model whose soc descriptor declares the full DRAM tile backs all of it, so an ATT run of
+// quasar_aether_2x3 (64 MiB DRAM window) moves to quasar_aether_2x3_uncapped, whose DRAM window covers the tile.
+void switch_quasar_noc_att_for_full_dram(const Cluster& cluster, llrt::RunTimeOptions& rtoptions) {
+    const std::set<ChipId> chips = cluster.all_chip_ids();
+    if (rtoptions.get_noc_att_map() != "quasar_aether_2x3" || chips.empty() ||
+        quasar_emu::find_model(rtoptions.get_simulator_name()) == nullptr) {
+        return;
+    }
+    const uint64_t declared_dram_size = cluster.get_soc_desc(*chips.begin()).dram_bank_size;
+    if (!quasar_emu::backs_declared_dram(declared_dram_size)) {
+        return;
+    }
+    rtoptions.set_noc_att_map("quasar_aether_2x3_uncapped");
+    log_info(
+        tt::LogMetal,
+        "Quasar emulator model '{}' backs its full {} MiB DRAM tile: TT_METAL_NOC_ATT map quasar_aether_2x3 switched "
+        "to quasar_aether_2x3_uncapped",
+        rtoptions.get_simulator_name(),
+        declared_dram_size >> 20);
 }
 
 }  // namespace
@@ -232,6 +271,9 @@ void MetalEnvImpl::initialize_base_objects() {
     }
 
     cluster_ = std::make_unique<Cluster>(*this->rtoptions_);
+    if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_simulator_enabled()) {
+        switch_quasar_noc_att_for_full_dram(*cluster_, *this->rtoptions_);
+    }
     this->verify_fw_capabilities();
 
     if (platform_arch == tt::ARCH::QUASAR && this->rtoptions_->get_fast_dispatch()) {
@@ -249,6 +291,17 @@ void MetalEnvImpl::initialize_base_objects() {
     const bool is_base_routing_fw_enabled = cluster_->is_base_routing_fw_enabled();
     const auto dram_cores_override = this->rtoptions_->get_blackhole_dram_programmable_cores_override();
     bool enable_dram_cores = should_enable_blackhole_dram_programmable_cores(*this->cluster_, *this->rtoptions_);
+    const bool dram_kernel_seats_named = !this->rtoptions_->get_dram_kernel_seats().empty();
+    if (dram_kernel_seats_named) {
+        TT_FATAL(
+            platform_arch == tt::ARCH::BLACKHOLE && cluster_->get_target_device_type() == tt::TargetDevice::Silicon,
+            "TT_METAL_DRAM_KERNEL_SEATS names DRAM cores of Blackhole silicon");
+        TT_FATAL(
+            enable_dram_cores,
+            "TT_METAL_DRAM_KERNEL_SEATS needs the DRAM programmable cores, which are off: the firmware is older than "
+            "19.12.0.0, or TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0");
+        reserve_dram_kernel_seats(*this->cluster_, this->rtoptions_->get_dram_kernel_seats());
+    }
     if (!enable_dram_cores) {
         dram_cores_off_reason_ = dram_cores_override.has_value()
                                      ? "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=0"
@@ -256,6 +309,10 @@ void MetalEnvImpl::initialize_base_objects() {
     } else if (
         platform_arch == tt::ARCH::BLACKHOLE && cluster_->get_target_device_type() == tt::TargetDevice::Silicon) {
         if (auto reason = hold_dram_core_seats(*this->cluster_, this->dram_core_seat_locks_)) {
+            TT_FATAL(
+                !dram_kernel_seats_named,
+                "TT_METAL_DRAM_KERNEL_SEATS is set, but {}, so metal cannot take the seats it names",
+                *reason);
             TT_FATAL(
                 !dram_cores_override.has_value(),
                 "TT_METAL_ENABLE_BLACKHOLE_DRAM_PROGRAMMABLE_CORES=1, but {}, so metal cannot safely turn its DRAM "
@@ -857,6 +914,15 @@ uint32_t MetalDeviceProperties::node_local_mem_size() const {
 uint32_t MetalDeviceProperties::dram_alignment() const { return impl_->get_hal().get_alignment(HalMemType::DRAM); }
 uint32_t MetalDeviceProperties::node_local_mem_alignment() const {
     return impl_->get_hal().get_alignment(HalMemType::L1);
+}
+uint32_t MetalDeviceProperties::alignment(BufferType buffer_type) const {
+    switch (buffer_type) {
+        case BufferType::DRAM:
+        case BufferType::TRACE: return dram_alignment();
+        case BufferType::L1:
+        case BufferType::L1_SMALL: return node_local_mem_alignment();
+        default: TT_THROW("No alignment for buffer type {}", enchantum::to_string(buffer_type));
+    }
 }
 uint32_t MetalDeviceProperties::num_dataflow_buffers() const { return impl_->get_hal().get_num_dataflow_buffers(); }
 uint32_t MetalDeviceProperties::max_worker_node_local_mem_unreserved_size() const {

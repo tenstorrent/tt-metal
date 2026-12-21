@@ -5,53 +5,48 @@
 #include <stdint.h>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/circular_buffer.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
     Noc noc;
 
-    uint32_t src_addr = get_arg_val<uint32_t>(0);
-    uint32_t cos_addr = get_arg_val<uint32_t>(1);
-    uint32_t sin_addr = get_arg_val<uint32_t>(2);
-    uint32_t num_rows = get_arg_val<uint32_t>(3);
-    uint32_t start_id = get_arg_val<uint32_t>(4);
-    uint32_t start_row_id = get_arg_val<uint32_t>(5);
-    uint32_t cos_sin_start_id = get_arg_val<uint32_t>(6);
+    uint32_t num_rows = get_arg(args::num_rows);
+    uint32_t start_id = get_arg(args::start_id);
+    uint32_t start_row_id = get_arg(args::start_row_id);
+    uint32_t cos_sin_start_id = get_arg(args::cos_sin_start_id);
 
-    constexpr uint32_t input_cb_id = get_compile_time_arg_val(0);
-    constexpr uint32_t rotated_input_cb_id = get_compile_time_arg_val(1);
-    constexpr uint32_t cos_cb_id = get_compile_time_arg_val(2);
-    constexpr uint32_t sin_cb_id = get_compile_time_arg_val(3);
-    constexpr uint32_t scalar_cb_id = get_compile_time_arg_val(4);
-    constexpr uint16_t scalar_value = get_compile_time_arg_val(5);
-    constexpr uint32_t Ht = get_compile_time_arg_val(6);
-    constexpr uint32_t Wt = get_compile_time_arg_val(7);
-    constexpr uint32_t HtWt = get_compile_time_arg_val(8);
-    constexpr uint32_t half_Wt = get_compile_time_arg_val(9);
-    constexpr auto src_args = TensorAccessorArgs<10>();
-    constexpr auto cos_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
-    constexpr auto sin_args = TensorAccessorArgs<cos_args.next_compile_time_args_offset()>();
+    constexpr uint32_t input_cb_id = dfb::input;
+    constexpr uint32_t rotated_input_cb_id = dfb::rotated_input;
+    constexpr uint32_t cos_cb_id = dfb::cos;
+    constexpr uint32_t sin_cb_id = dfb::sin;
+    constexpr uint32_t scalar_cb_id = dfb::scalar;
+    constexpr uint16_t scalar_value = get_arg(args::scalar_value);
+    constexpr uint32_t Ht = get_arg(args::Ht);
+    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t HtWt = get_arg(args::HtWt);
+    constexpr uint32_t half_Wt = get_arg(args::half_Wt);
+
+    DataflowBuffer cb_input(input_cb_id);
+    DataflowBuffer cb_rotated_input(rotated_input_cb_id);
+    DataflowBuffer cb_cos(cos_cb_id);
+    DataflowBuffer cb_sin(sin_cb_id);
+    DataflowBuffer cb_scalar(scalar_cb_id);
 
     constexpr uint32_t onetile = 1;
-    const uint32_t input_tile_bytes = get_tile_size(input_cb_id);
-    const auto s0 = TensorAccessor(src_args, src_addr, input_tile_bytes);
+    const uint32_t input_tile_bytes = cb_input.get_tile_size();
+    const auto s0 = TensorAccessor(tensor::input);
 
-    const uint32_t cos_tile_bytes = get_tile_size(cos_cb_id);
-    const auto s1 = TensorAccessor(cos_args, cos_addr, cos_tile_bytes);
+    const uint32_t cos_tile_bytes = cb_cos.get_tile_size();
+    const auto s1 = TensorAccessor(tensor::cos);
 
-    const uint32_t sin_tile_bytes = get_tile_size(sin_cb_id);
-    const auto s2 = TensorAccessor(sin_args, sin_addr, sin_tile_bytes);
-
-    CircularBuffer cb_input(input_cb_id);
-    CircularBuffer cb_rotated_input(rotated_input_cb_id);
-    CircularBuffer cb_cos(cos_cb_id);
-    CircularBuffer cb_sin(sin_cb_id);
-    CircularBuffer cb_scalar(scalar_cb_id);
+    const uint32_t sin_tile_bytes = cb_sin.get_tile_size();
+    const auto s2 = TensorAccessor(tensor::sin);
 
     // Fill tile with scalar value (-1)
-    const uint32_t scalar_tile_bytes = get_tile_size(scalar_cb_id);
+    const uint32_t scalar_tile_bytes = cb_scalar.get_tile_size();
     cb_scalar.reserve_back(onetile);
     uint32_t l1_zeros_addr_in_scalar = cb_scalar.get_write_ptr();
     volatile tt_l1_ptr uint16_t* scalar_buffer =
@@ -64,7 +59,7 @@ void kernel_main() {
     uint32_t cos_sin_curr_id = cos_sin_start_id;
     uint32_t ht = start_row_id;
 
-    // read a ublock of tiles from src to CB, and then push the ublock to unpacker
+    // read a ublock of tiles from src to DFB, and then push the ublock to unpacker
     for (uint32_t i = 0; i < num_rows; ++i) {
         for (uint32_t j = 0; j < Wt; ++j) {
             cb_rotated_input.reserve_back(onetile);
