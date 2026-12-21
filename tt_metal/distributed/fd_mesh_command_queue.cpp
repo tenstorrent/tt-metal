@@ -1122,10 +1122,10 @@ void FDMeshCommandQueue::read_shard_from_device(
     if (tt::tt_metal::GraphTracker::instance().hook_read_from_device(&buffer)) {
         return;
     }
-    // A mock has no device to answer a read: nothing would drain its read descriptors, and once their queue is full
-    // the next read waits for ever. Its destination is left as it is, as for a core read
+    // Without dispatch firmware no device answers a read: nothing would drain its read descriptors, and once their
+    // queue is full the next read waits for ever. Its destination is left as it is, as for a core read
     // (enqueue_read_shard_from_core).
-    if (this->get_target_device_type() == tt::TargetDevice::Mock) {
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
 
@@ -1220,9 +1220,8 @@ void FDMeshCommandQueue::submit_core_data_memcpy_request(
     const MeshCoordinate& device_coord,
     bool blocking,
     ttsl::Span<const SubDeviceId> sub_device_ids) {
-    // As in submit_memcpy_request: nothing drains the queue on a mock or emulated device.
-    const auto target = this->get_target_device_type();
-    if (target == tt::TargetDevice::Mock || target == tt::TargetDevice::Emule) {
+    // As in submit_memcpy_request: without dispatch firmware no completion reader drains these descriptors.
+    if (!this->runs_dispatch_firmware()) {
         return;
     }
     completion_queue_reads_.push(std::make_shared<MeshCompletionReaderVariant>(
