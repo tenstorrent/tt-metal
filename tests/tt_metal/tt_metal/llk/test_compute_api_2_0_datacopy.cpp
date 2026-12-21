@@ -21,8 +21,14 @@
 // thread fills (Scratchpad::operand as the unpack source). Both Quasar-only.
 // _mix: S7 at 32-bit Dest, in0 Float32 (unpack-to-dest, packed to Float16_b, low halves zero so it is exact) then in1
 // Float16_b (SrcA path) after a startup that set the SrcB unpacker to Float32. Quasar-only.
+// _bfp8b: S2 with Bfp8_b L1 in and out: every section copies and packs a multi-tile window of block-float tiles, so
+// tiles 1.. of a window are right only if the operand's tile stride counts the shared-exponent section. Checked
+// against the source floats within the Bfp8 requantization. Blackhole-only: the Quasar Src path takes Float16_b only.
 
 #include "compute_api_2_0_test_common.hpp"
+
+#include <tt-metalium/data_formats/bfloat8.hpp>
+#include "tt_metal/test_utils/comparison.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -39,6 +45,7 @@ struct CopyCase {
     bool loop = false;       // through a compute self-loop DFB (kernel mode 30)
     bool scratch = false;    // source: a compute Scratchpad (no in DFB)
     bool mix = false;        // S7 at 32-bit Dest with in0 Float32 (unpack-to-dest) and in1 Float16_b (SrcA)
+    bool bfp8 = false;       // Bfp8_b L1 in and out (Blackhole only)
     int family = -1;         // >= 0: a topology case FAMILIES[family] with threads r / c / w (S is unused)
     std::uint8_t r = 1, c = 1, w = 1;
 };
@@ -70,6 +77,8 @@ std::string copy_case_name(const ::testing::TestParamInfo<CopyCase>& info) {
     std::string name = "S" + std::to_string(c.s) + (c.full_sync ? "_full" : "_half");
     if (c.fp32_in) {
         name += "_fp32in";
+    } else if (c.bfp8) {
+        name += "_bfp8b";
     } else if (c.fp32) {
         name += "_fp32";
     } else {
@@ -136,7 +145,33 @@ std::vector<CopyCase> bh_copy_cases() {
             cases.push_back(c);
         }
     }
+    cases.push_back({.s = 2, .full_sync = false, .fp32 = false, .bfp8 = true});
     return cases;
+}
+
+// Random floats in [-10, 10) as Bfp8_b tiles: the uint16 halves of the L1 words.
+Tiles bfp8_tiles(const std::vector<float>& vals) {
+    Tiles t;
+    for (std::uint32_t w :
+         pack_as_bfp8_tiles(ttsl::make_const_span(vals), /*row_major_input=*/true, /*is_exp_a=*/false)) {
+        t.push_back(w & 0xFFFF);
+        t.push_back(w >> 16);
+    }
+    return t;
+}
+
+// A copied Bfp8_b stream against its source floats, within the Bfp8 requantization.
+void expect_bfp8_close(const Tiles& got, const std::vector<float>& want) {
+    std::vector<std::uint32_t> words(got.size() / 2);
+    for (std::size_t i = 0; i < words.size(); ++i) {
+        words[i] = got[2 * i] | (static_cast<std::uint32_t>(got[2 * i + 1]) << 16);
+    }
+    const std::vector<float> floats =
+        unpack_bfp8_tiles_into_float_vec(ttsl::make_const_span(words), /*row_major_output=*/true, /*is_exp_a=*/false);
+    ASSERT_EQ(floats.size(), want.size());
+    EXPECT_TRUE(tt::test_utils::is_close_vectors<float>(
+        want, floats, [](float a, float b) { return tt::test_utils::is_close(a, b, /*rtol=*/0.3f, /*atol=*/0.3f); }));
+    EXPECT_TRUE(tt::test_utils::check_pcc(want, floats, /*min_pcc=*/0.9999));
 }
 
 void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
@@ -226,6 +261,8 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         io.mid_depth = c.loop ? tps : 0;
         io.scratch_tiles = c.scratch ? n : 0;
         io.fp32_in_mask = c.mix ? 1 : 0;
+        io.l1_format = c.bfp8 ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
+        std::vector<float> bfp8_src;  // bfp8: the source floats
         // uint16 halves per element of input p
         auto halves = [&](std::uint32_t p) -> std::uint32_t { return c.fp32_in || (c.mix && p == 0) ? 2 : 1; };
         if (fam) {
@@ -258,6 +295,15 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
             if (c.scratch) {
                 continue;  // no in DFB: the kernel fills the scratchpad
             }
+            if (c.bfp8) {
+                std::mt19937 gen(42);
+                std::uniform_real_distribution<float> dist(-10.0f, 10.0f);
+                bfp8_src.resize(in_tiles * TILE_ELEMS);
+                std::generate(bfp8_src.begin(), bfp8_src.end(), [&] { return dist(gen); });
+                io.inputs.push_back(bfp8_tiles(bfp8_src));
+                io.in_depth.push_back(2 * tps);
+                continue;
+            }
             io.inputs.push_back(random_tiles(halves(p) * in_tiles, 100 * c.s + 10 * run + p));
             if (c.mix && p == 0) {
                 // Float32 in -> Float16_b out: zero low halves make the packer's narrowing exact.
@@ -269,6 +315,10 @@ void run_copy_case(distributed::MeshDevice& device, const CopyCase& c) {
         }
         const std::vector<Tiles> outs = run_program(device, io);
         if (skip != 0) {
+            continue;
+        }
+        if (c.bfp8) {
+            expect_bfp8_close(outs[0], bfp8_src);
             continue;
         }
         if (c.scratch) {

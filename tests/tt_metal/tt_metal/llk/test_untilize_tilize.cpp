@@ -2216,8 +2216,8 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeDestIdFreeGolden) {
 // only 2.0 kernel exercising the block>1 window: it reads 4 tiled input tiles in ONE pack_untilize_block<4,4>
 // call at in.l1_address + c * tile_stride_words(...) and writes one row-major row 4 tiles wide at the
 // full_ct_dim * tile_stride_words(...) output stride. Validated against gold_standard_untilize for a 1x4 tile
-// block (exact). (The partial block-float per-tile stride is covered separately by the copy_block Bfp8 partial-
-// tile test in test_copy_block_matmul_partials.cpp.)
+// block (exact). (The block-float per-tile stride is covered separately by the Blackhole2_0Datacopy S2_half_bfp8b
+// case.)
 TEST_F(LLKBlackholeSingleCardFixture, TensixPackUntilizeBlock4IdFreeGolden) {
     constexpr std::uint32_t num_tiles = 4;  // one 1x4 pack_untilize_block<4,4> window
     auto src = create_random_vector_of_bfloat16(

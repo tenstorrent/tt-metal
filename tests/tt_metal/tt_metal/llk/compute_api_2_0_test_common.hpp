@@ -134,6 +134,7 @@ struct ProgramIo {
     bool full_sync = false;
     bool fp32_l1 = false;  // every DFB Float32 (needs fp32_dest); Tiles hold (lo, hi) 16-bit halves per element
     std::uint32_t fp32_in_mask = 0;  // input DFBs (bit i = in<i>) that are Float32 even without fp32_l1
+    tt::DataFormat l1_format = tt::DataFormat::Float16_b;  // every DFB's L1 format, unless overridden here
     bool lta = false;  // operands are resident L1 tensors (LocalTensorAccessor), not DFBs fed by DM kernels
     // DFB topology: compute / reader / writer threads per DFB; the compute side's pattern on in<i> (pattern) and out<i>
     // (out_pattern), the DM readers' on in<i>, the DM writers' on out<i>; every BLOCKED side's block. A DM call moves
@@ -160,9 +161,9 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
         if (i < io.in_formats.size()) {
             return io.in_formats[i];
         }
-        return io.fp32_l1 || ((io.fp32_in_mask >> i) & 1) ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+        return io.fp32_l1 || ((io.fp32_in_mask >> i) & 1) ? tt::DataFormat::Float32 : io.l1_format;
     };
-    const tt::DataFormat out_format = io.fp32_l1 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+    const tt::DataFormat out_format = io.fp32_l1 ? tt::DataFormat::Float32 : io.l1_format;
     auto tile_halves = [](tt::DataFormat f) { return tt::tile_size(f) / 2; };  // uint16 per tile
 
     auto make_buffer = [&](std::uint32_t tiles, tt::DataFormat f) {
