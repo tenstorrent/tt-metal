@@ -12,6 +12,7 @@
 #include "cmath_common.h"
 #include "llk_assert.h"
 #include "llk_math_common.h"
+#include "llk_matmul_forms.h"
 #include "tensor_shape.h"
 #include "tensor_shape_coverage_math.h"
 
@@ -526,6 +527,15 @@ inline void matmul_configure_mop(
         }
     }
     tmp.program();
+}
+
+// Whether the default math path should run the row form (tile_mop false) for the keys a kernel fixes at compile time;
+// see @ref matmul_default_form.
+template <MathFidelity math_fidelity, DstSync dst_sync, bool fp32_dest, std::uint32_t kt_per_section, DataFormat out_format>
+constexpr bool matmul_math_row_form()
+{
+    constexpr char form = matmul_default_form<math_fidelity, dst_sync, fp32_dest, kt_per_section, out_format>();
+    return form == 'r' || form == 'R';
 }
 
 /**
