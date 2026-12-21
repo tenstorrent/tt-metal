@@ -72,7 +72,7 @@ __attribute__((noinline)) void restart_worker_channels(
     for_each_index<NUM_SENDER_CHANNELS>([&](auto i) {
         constexpr size_t CH = decltype(i)::value;
         if constexpr (is_sender_channel_serviced[CH] && is_sender_channel_worker[CH]) {
-            reset_connection<CH>(connection_semaphores, producer_cursors);
+            reset_connection(CH, connection_semaphores, producer_cursors);
             init_ptr_val<SenderChannel<CH>::free_slots_stream>(SENDER_NUM_BUFFERS_ARRAY[CH]);
             SenderChannelInterfaces::start_one<CH>(connection_semaphores);
         }

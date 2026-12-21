@@ -595,59 +595,112 @@ struct DownstreamConnections {
 // Init (out of line, once)
 // ---------------------------------------------------------------------------------------------------------------------
 
-// Before the Ethernet handshake: zero the teardown semaphores, set the local credit copies to the ring size, fill the
-// links and the progress.
-template <size_t VC, size_t CREDIT_VC>
-__attribute__((noinline)) void init_downstreams(Downstreams<VC, CREDIT_VC>& downstreams, const DownstreamArgs& args) {
-    using Traits = DownstreamTraits<VC, CREDIT_VC>;
-    auto& links = downstreams.links;
+// Build the stream pairs at compile time, keeping the placement checks in forwarding_position.
+// Share the two setup walks across VCs. The packet path still specializes on each entry.
+struct CreditStreams {
+    uint8_t local;
+    uint8_t remote;
+};
+
+template <typename Traits>
+inline constexpr auto setup_streams = []<size_t... I>(std::index_sequence<I...>) {
+    return std::array<CreditStreams, Traits::count>{
+        CreditStreams{Traits::template local_credit_stream<I>, Traits::template remote_credit_stream<I>}...};
+}(std::make_index_sequence<Traits::count>{});
+
+// Before the handshake: initialize links and credits, keeping the sparse entry order.
+__attribute__((noinline, noclone, optimize("Os"))) void init_downstream_links(
+    DownstreamLink* links,
+    DownstreamSenderChannelProgress* progress,
+    const DownstreamArgs& args,
+    const CreditStreams* streams,
+    size_t count,
+    uint32_t slots) {
     uint32_t dense = 0;
-    for_each_index<Traits::count>([&](auto entry_constant) {
-        constexpr size_t entry = decltype(entry_constant)::value;
+    for (size_t entry = 0; entry < count; ++entry) {
         links[entry] = {0, 0, 0};
         if ((args.entries >> entry) & 1u) {
             *reinterpret_cast<volatile uint32_t*>(args.teardown_sems[dense]) = 0;
-            init_ptr_val<Traits::template local_credit_stream<entry>>(Traits::num_slots);
+            init_ptr_val(streams[entry].local, slots);
             const uint32_t x = dense_noc_x(args, dense);
             const uint32_t y = dense_noc_y(args, dense);
             links[entry].first_slot_addr = args.first_slot_addrs[dense];
             links[entry].noc_coord = static_cast<uint32_t>(get_noc_addr(x, y, 0) >> NOC_ADDR_COORD_SHIFT);
             links[entry].credit_noc_addr = get_noc_addr(
-                x, y, get_stream_reg_write_addr(Traits::template remote_credit_stream<entry>), Traits::noc);
+                x, y, get_stream_reg_write_addr(streams[entry].remote), tt::tt_fabric::edm_to_downstream_noc);
             dense++;
         }
-        downstreams.progress[entry] = {/*free_slots=*/0, /*next_slot_addr=*/links[entry].first_slot_addr};
+        progress[entry] = {/*free_slots=*/0, /*next_slot_addr=*/links[entry].first_slot_addr};
+    }
+}
+
+template <size_t VC, size_t CREDIT_VC>
+FORCE_INLINE void init_downstreams(Downstreams<VC, CREDIT_VC>& downstreams, const DownstreamArgs& args) {
+    using Traits = DownstreamTraits<VC, CREDIT_VC>;
+    static_assert(Traits::noc == tt::tt_fabric::edm_to_downstream_noc);
+    init_downstream_links(
+        downstreams.links.data(),
+        downstreams.progress.data(),
+        args,
+        setup_streams<Traits>.data(),
+        Traits::count,
+        Traits::num_slots);
+    for_each_index<Traits::count>([&](auto entry_constant) {
+        constexpr size_t entry = decltype(entry_constant)::value;
         progress_log::log_downstream_next_slot<VC, entry>(downstreams.progress[entry].next_slot_addr);
     });
 }
 
+// One inline NoC write of the connection open, as connection::open_start and open_finish issue it (L1 destination,
+// posted except on Blackhole, the worker handshake NoC). Out of line and never cloned: open_downstream's four writes
+// share one body instead of inlining four.
+__attribute__((noinline, noclone, optimize("Os"))) void open_write(uint64_t addr, uint32_t value) {
+    constexpr bool posted = !is_blackhole_arch;
+    noc_inline_dw_write<InlineWriteDst::L1, posted>(addr, value, 0xf, tt::tt_fabric::worker_handshake_noc);
+}
+
 // Opens the connection at dense index `dense` of `args`: registers this router with the downstream as its producer,
 // its credits to go to `credit_register` (this router's local copy of the downstream's free slots). One body for every
-// connection.
-__attribute__((noinline)) void open_downstream(const DownstreamArgs& args, uint32_t dense, uint32_t credit_register) {
-    // Blackhole opens router-to-router connections with non-posted writes.
-    constexpr bool posted = !is_blackhole_arch;
+// connection. It is connection::open_start then open_finish (adapters/fabric_adapter_utils.hpp), write for write, in
+// their order, and must stay in step with them: the credit address, the teardown address and this core's NoC XY to the
+// downstream's worker location info, a read barrier, then the registration word, and finally the local teardown
+// semaphore cleared.
+__attribute__((noinline, optimize("Os"))) void open_downstream(
+    const DownstreamArgs& args, uint32_t dense, uint32_t credit_register) {
     const uint32_t x = dense_noc_x(args, dense);
     const uint32_t y = dense_noc_y(args, dense);
     const uint32_t teardown_sem = args.teardown_sems[dense];
-    tt::tt_fabric::connection::open_start</*SEND_CREDIT_ADDR=*/false, posted, tt::tt_fabric::worker_handshake_noc>(
-        args.location_info_addrs[dense], credit_register, teardown_sem, x, y);
-    tt::tt_fabric::connection::open_finish<posted, tt::tt_fabric::worker_handshake_noc>(
-        args.registration_addrs[dense], reinterpret_cast<volatile uint32_t*>(teardown_sem), x, y);
+    const size_t location_info = args.location_info_addrs[dense];
+    const uint64_t coord = get_noc_addr(x, y, 0);
+    const auto* info = reinterpret_cast<tt::tt_fabric::EDMChannelWorkerLocationInfo*>(location_info);
+    open_write(
+        coord | (location_info + offsetof(tt::tt_fabric::EDMChannelWorkerLocationInfo, worker_semaphore_address)),
+        credit_register);
+    open_write(coord | reinterpret_cast<uint64_t>(&info->worker_teardown_semaphore_address), teardown_sem);
+    open_write(
+        coord | reinterpret_cast<uint64_t>(&info->worker_xy), tt::tt_fabric::WorkerXY(my_x[0], my_y[0]).to_uint32());
+    noc_async_read_barrier(tt::tt_fabric::worker_handshake_noc);
+    open_write(
+        get_noc_addr(x, y, args.registration_addrs[dense]), tt::tt_fabric::connection_interface::open_connection_value);
+    *reinterpret_cast<volatile uint32_t*>(teardown_sem) = 0;
 }
 
 // After the handshake: open each connection.
-template <size_t VC, size_t CREDIT_VC = VC>
-__attribute__((noinline)) void open_downstreams(const DownstreamArgs& args) {
-    using Traits = DownstreamTraits<VC, CREDIT_VC>;
+__attribute__((noinline, noclone, optimize("Os"))) void open_downstream_links(
+    const DownstreamArgs& args, const CreditStreams* streams, size_t count) {
     uint32_t dense = 0;
-    for_each_index<Traits::count>([&](auto entry_constant) {
-        constexpr size_t entry = decltype(entry_constant)::value;
+    for (size_t entry = 0; entry < count; ++entry) {
         if ((args.entries >> entry) & 1u) {
-            open_downstream(args, dense, get_stream_reg_write_addr(Traits::template local_credit_stream<entry>));
+            open_downstream(args, dense, get_stream_reg_write_addr(streams[entry].local));
             dense++;
         }
-    });
+    }
+}
+
+template <size_t VC, size_t CREDIT_VC = VC>
+FORCE_INLINE void open_downstreams(const DownstreamArgs& args) {
+    using Traits = DownstreamTraits<VC, CREDIT_VC>;
+    open_downstream_links(args, setup_streams<Traits>.data(), Traits::count);
 }
 
 // UDM: the relay connection as the runtime args give it (hostdevcommon/fabric_router_runtime_args.h).
