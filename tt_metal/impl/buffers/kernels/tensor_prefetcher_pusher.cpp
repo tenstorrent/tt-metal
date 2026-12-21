@@ -206,19 +206,33 @@ struct Run {
     uint32_t pushed = 0;
 };
 
-// A write's flush-tagged last packet, held back so the rest of its payload streams while the pusher credits and plans
-// (PrefetcherPipe::issue_flush_tagged says why the tag goes on a transfer of its own).
-struct HeldTail {
-    uint64_t dst = 0;
-    uint32_t src = 0;
-    uint32_t len = 0;
-    uint32_t trid = 0;
-    bool pending = false;
-};
+// Packets the pusher has written and not yet added to the NoC write counters (count_writes).
+uint32_t uncounted_write_packets = 0;
 
-// Sets the write command buffer's registers that are the same for every write_with_trid: the transaction type and
-// the request and response VCs. They hold until another write on this buffer sets them, and in the pusher only
-// write_with_trid writes on it, so push_tensor sets them once per tensor and each write sets only what changes.
+// Notes a write of `len` bytes for the NoC write counters. The counters are firmware data, one copy for every
+// data-movement core of the engine, in a cache line with the read counter and the bank offsets that the reader uses
+// for every read. A pusher that added to them per write would take that line from the reader once per run, and the
+// reader would take it back, so the pusher counts in a word of its own.
+FORCE_INLINE void count_write(uint32_t len) {
+    uncounted_write_packets += (len + NOC_OVERLAY_MAX_BYTES_IN_PACKET - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET;
+}
+
+// Brings the NoC write counters up to date, both together as for any write that carries a transaction id. The
+// barriers the pusher's writes are waited on with ask the RoCC what is outstanding and do not read the counters, but
+// they stay the NoC API's totals of writes issued, so the pusher calls this wherever it stops writing: at the end of
+// a tensor, at termination, and when it has waited a while. (With NOC_API_V1 each write counts itself.)
+FORCE_INLINE void count_writes() {
+    if (uncounted_write_packets != 0) {
+        noc_nonposted_writes_num_issued[noc_index] += uncounted_write_packets;
+        noc_nonposted_writes_acked[noc_index] += uncounted_write_packets;
+        uncounted_write_packets = 0;
+    }
+}
+
+// Sets the write command buffer's registers that are the same for every write of the pusher: the transaction type
+// and the request and response VCs. They hold until another write on this buffer sets them, and in the pusher only
+// write_with_trid and write_rest_of_run write on it, so push_tensor sets them once per tensor and each write sets only
+// what changes.
 FORCE_INLINE void prepare_writes() {
 #if !defined(NOC_API_V1)
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
@@ -259,9 +273,32 @@ FORCE_INLINE void write_with_trid(uint32_t src, uint64_t dst, uint32_t len, uint
     __builtin_riscv_ttrocc_cmdbuf_wr_reg(
         write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len);
     __builtin_riscv_ttrocc_cmdbuf_issue_trans(write_cmd_buf);
-    const uint32_t num_packets = (len + NOC_OVERLAY_MAX_BYTES_IN_PACKET - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET;
-    noc_nonposted_writes_num_issued[noc_index] += num_packets;
-    noc_nonposted_writes_acked[noc_index] += num_packets;
+    count_write(len);
+#endif
+}
+
+// The `len` bytes that follow what the last write_with_trid moved, to the same core with the same id. Only the source,
+// the address in that core and the length differ, and the command buffer keeps its other registers from that write.
+FORCE_INLINE void write_rest_of_run(uint32_t src, uint64_t dst, uint32_t len, [[maybe_unused]] uint32_t trid) {
+#if defined(NOC_API_V1)
+    write_with_trid(src, dst, len, trid);
+#else
+    DEBUG_SANITIZE_NOC_WRITE_TRANSACTION(noc_index, dst, src, len);
+#if defined(NOC_API_V3)
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, noc_v3_local_operand(src));
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, dst);
+#else
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_SRC_ADDR_REG_OFFSET / 8, src);
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8, static_cast<uint32_t>(dst));
+#endif
+    __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+        write_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len);
+    __builtin_riscv_ttrocc_cmdbuf_issue_trans(write_cmd_buf);
+    count_write(len);
 #endif
 }
 
@@ -314,8 +351,6 @@ public:
             }
             // As many blocks as the first kernel planned, which a group selector may make fewer than the tensor holds.
             uint32_t blocks = 0;
-            prepare_writes();
-            issue_tail();
             if (!tensor_prefetcher::wait_for_tensor_blocks(requests, slot, e, blocks, [&] { return credit_sent(); })) {
                 abandon();
                 return false;
@@ -347,8 +382,6 @@ public:
     // Credits every run in flight and closes the pipes, which persists their cursors. False if termination was
     // requested first.
     [[gnu::cold, gnu::noinline]] bool finish(const FifoConsumer& requests) {
-        prepare_writes();
-        issue_tail();
         WAYPOINT("TPFW");
         while (queue_.in_flight > 0) {
             if (!credit_sent() && requests.terminate_requested()) {
@@ -363,8 +396,7 @@ public:
 
     // At termination: waits for every write to leave and closes the pipes without crediting what is in flight.
     [[gnu::cold, gnu::noinline]] void abandon() {
-        prepare_writes();
-        issue_tail();
+        count_writes();
         for (uint32_t k = 0; k < kMaxRuns; ++k) {
             noc_async_write_flushed_with_trid(kTrids[k]);
         }
@@ -378,9 +410,7 @@ private:
     // the run before the credit. Leaving L1 is also what frees the run's stage bytes. Returns whether any was credited.
     [[gnu::hot, gnu::noinline]] bool credit_sent() {
         bool credited = false;
-        // The newest run waits for its held-back last packet (issue_tail) before it can leave.
-        const uint32_t held_back = tail_.pending ? 1 : 0;
-        while (queue_.in_flight > held_back &&
+        while (queue_.in_flight > 0 &&
                ncrisc_noc_nonposted_write_with_transaction_id_sent(noc_index, kTrids[queue_.oldest])) {
             const Run& run = runs_[queue_.oldest];
             Rx& x = rx_[run.receiver];
@@ -405,16 +435,6 @@ private:
             credited = true;
         }
         return credited;
-    }
-
-    // Issues the newest run's flush-tagged last packet, if it is still held back.
-    void issue_tail() {
-        if (tail_.pending) {
-            noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/true);
-            write_with_trid(tail_.src, tail_.dst, tail_.len, tail_.trid);
-            noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/false);
-            tail_.pending = false;
-        }
     }
 
     // The most blocks, up to `want`, of `entry_size` bytes that one write to receiver `x` can carry now: before the
@@ -506,6 +526,11 @@ private:
         }
         // The receiver a scan for new runs starts from, which moves on every scan.
         uint32_t first_receiver = 0;
+        // Passes in a row that neither credited nor wrote, and how many of them bring the write counters up to date:
+        // far more than the two or so between the runs of a tensor that is streaming, so the counters' cache line is
+        // not taken from the reader while it is.
+        uint32_t idle_passes = 0;
+        constexpr uint32_t kIdlePassesBeforeCount = 32;
         WAYPOINT("TPPW");
         while (to_write > 0) {
             bool progressed = credit_sent();
@@ -538,23 +563,15 @@ private:
                 }
                 const uint32_t slot = queue_.next();
                 const uint32_t trid = kTrids[slot];
-                // The previous run's last packet goes out now, so its payload streamed while this run was planned.
-                issue_tail();
                 const uint32_t len = num_blocks * entry_size;
                 const uint32_t src = stage_ring_base + i * share_bytes + x.run_at;
                 const uint64_t dst = x.ring_noc_addr + x.next_offset;
                 // Every whole packet but the last (the overlay cuts a transfer into NOC_OVERLAY_MAX_BYTES_IN_PACKET
-                // packets from its start): the last goes later, with the flush tag.
+                // packets from its start): the last goes below, with the flush tag.
                 const uint32_t head = (len - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET * NOC_OVERLAY_MAX_BYTES_IN_PACKET;
                 if (head != 0) {
                     write_with_trid(src, dst, head, trid);
                 }
-                // Field by field: an aggregate assignment here compiles to byte stores.
-                tail_.dst = dst + head;
-                tail_.src = src + head;
-                tail_.len = len - head;
-                tail_.trid = trid;
-                tail_.pending = true;
                 // A write that reaches the ring's end is credited the gap after it, and the next starts at the base.
                 uint32_t units = num_blocks * units_per_block;
                 const uint32_t end = x.next_offset + len;
@@ -579,14 +596,19 @@ private:
                     blocks - blocks_sent[i]);
                 to_write -= num_blocks;
                 progressed = true;
+                // The run's last packet, with the flush tag (PrefetcherPipe::issue_flush_tagged says why the tag goes
+                // on a transfer of its own). The core cannot issue it until the command buffer has taken the head's
+                // packets, so it goes after the run is booked, not straight after the head.
+                noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/true);
+                if (head != 0) {
+                    write_rest_of_run(src + head, dst + head, len - head, trid);
+                } else {
+                    write_with_trid(src, dst, len, trid);
+                }
+                noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/false);
             }
             first_receiver = first_receiver + 1 == num_receivers ? 0 : first_receiver + 1;
             if (!progressed) {
-                if (tail_.pending) {
-                    // Nothing else to do: finish the newest run, so it can be credited.
-                    issue_tail();
-                    continue;
-                }
                 // Nothing to credit or write. The waypoint says whether writes in flight are what is left (TPPF), a
                 // staged block waits for its receiver to free ring space (TPPC), or every unfinished receiver with a
                 // free run slot waits for the reader to stage its next block (TPPR).
@@ -597,16 +619,20 @@ private:
                 } else {
                     WAYPOINT("TPPR");
                 }
+                if (++idle_passes == kIdlePassesBeforeCount) {
+                    count_writes();
+                }
                 if (requests.terminate_requested()) {
                     abandon();
                     return false;
                 }
                 continue;
             }
+            idle_passes = 0;
             WAYPOINT("TPPW");
         }
-        // The last run's last packet goes out now: the next tensor may be a while coming.
-        issue_tail();
+        // The next tensor may be a while coming.
+        count_writes();
         WAYPOINT("TPPD");
         return true;
     }
@@ -648,9 +674,6 @@ private:
     // The runs in flight, slot k's writes carrying kTrids[k].
     Run runs_[kMaxRuns] = {};
     TridQueue queue_;
-    // The newest run's flush-tagged last packet, not issued yet. It goes out before the next write, so the run's
-    // payload streams while the pusher credits and plans.
-    HeldTail tail_;
 };
 
 // kernel_main keeps the Pusher on its stack, which shares the dispatch data-movement core's local memory
