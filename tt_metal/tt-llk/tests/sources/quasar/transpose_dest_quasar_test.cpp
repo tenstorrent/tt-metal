@@ -224,9 +224,12 @@ inline void run_datacopy_transpose_loop(
             else if constexpr (TRANSPOSE_REINIT != 0)
             {
                 // transpose_init per DEST section (convert_to_hwc.cpp); mode 2 first runs another op's ALU init on odd sections.
-                if (TRANSPOSE_REINIT == 2 && (block & 1))
+                if constexpr (TRANSPOSE_REINIT == 2)
                 {
-                    _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+                    if (block & 1)
+                    {
+                        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+                    }
                 }
                 // No datacopy init for an operand that fits unpack-to-dest: transpose_dest_init sets the ALU config.
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);

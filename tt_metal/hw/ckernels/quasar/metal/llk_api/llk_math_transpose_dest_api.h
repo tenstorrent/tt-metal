@@ -52,9 +52,10 @@ inline void llk_math_transpose_dest(const std::uint32_t dst_index) {
  * @tparam transpose_of_faces Transpose faces as well.
  * @tparam EN_32BIT_DEST True if dest is in 32-bit mode.
  * @param operand Logical dataflow buffer id whose dest data format programs the transpose ALU config.
+ * @note Kept out of line, one copy per kernel, to save TRISC1 .text space in kernels with several transpose_init calls.
  */
 template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
-inline void llk_math_transpose_dest_init_cfg(const std::uint32_t operand) {
+NOINLINE NOCLONE void llk_math_transpose_dest_init_cfg(const std::uint32_t operand) {
     const std::uint32_t operand_id = get_operand_id(operand);
     const DataFormat operand_format = static_cast<DataFormat>(get_operand_dst_format(operand_id));
     _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, EN_32BIT_DEST>(operand_format, operand_format);
@@ -63,6 +64,9 @@ inline void llk_math_transpose_dest_init_cfg(const std::uint32_t operand) {
 
 /**
  * @brief Loads the transpose MOP and replay that @ref llk_math_transpose_dest_init_cfg left pending; no-op otherwise.
+ *
+ * @tparam transpose_of_faces Transpose faces as well; must match @ref llk_math_transpose_dest_init_cfg.
+ * @tparam EN_32BIT_DEST True if dest is in 32-bit mode; must match @ref llk_math_transpose_dest_init_cfg.
  */
 template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
 inline void llk_math_transpose_dest_load_mop() {
