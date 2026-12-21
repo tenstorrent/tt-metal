@@ -1380,7 +1380,9 @@ def test_multidevice_tp8_prefetch_native_load_and_relayout(monkeypatch):
             update_tensor_topology=lambda topo: updated_topologies.append(topo),
         )
 
-    monkeypatch.setattr(ttnn, "get_device_tensors", lambda w: shards)
+    from_device_calls = []
+    monkeypatch.setattr(ttnn, "from_device", lambda w: (from_device_calls.append(w), ("host", w))[-1])
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda h: shards if h[0] == "host" else [])
     monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
     monkeypatch.setattr(ttnn, "ShardTensorToMesh", lambda dev, dim: ("shard_mesh", dev, dim))
     monkeypatch.setattr(ttnn, "as_tensor", _fake_as_tensor)
@@ -1404,6 +1406,7 @@ def test_multidevice_tp8_prefetch_native_load_and_relayout(monkeypatch):
     assert captured_as_tensor["tensor"].shape == (8 * 64, 128)
     assert captured_as_tensor["kwargs"]["mesh_mapper"] == ("shard_mesh", dev_1x8, 0)
     assert updated_topologies == [orig_topology]
+    assert from_device_calls == [dram_router_w]
     for rank in range(8):
         assert torch.all(captured_as_tensor["tensor"][rank * 64 : (rank + 1) * 64] == float(rank))
 

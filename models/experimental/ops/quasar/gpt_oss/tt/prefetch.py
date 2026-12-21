@@ -696,7 +696,7 @@ def _relayout(weight, *, grouped: bool):
     device = weight.device()
     padded_shape = tuple(int(d) for d in _padded_shape(weight))
     if _multi_device(device):
-        shards = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(weight)]
+        shards = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(ttnn.from_device(weight))]
         stacked = torch.cat(shards, dim=0)
         relaid = ttnn.as_tensor(
             stacked,
