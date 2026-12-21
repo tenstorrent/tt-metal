@@ -459,9 +459,11 @@ inline void calculate_gelu_tanh() {
     }
 }
 
-// The two destinations read disjoint state: the BF16 kernel (ckernel_sfpu_gelu_tanh_bf16.h) reads none of
-// what _init_tanh_fp32_accurate_ writes, so each arm programs all of the constant registers it needs.
-template <bool is_fp32_dest_acc_en = true>
+// The two arms share the constant registers and fill them with different values: _init_tanh_fp32_accurate_
+// writes Prgm0-2 with tanh coefficients, and the BF16 kernel (ckernel_sfpu_gelu_tanh_bf16.h) reads Prgm0-3
+// as its own. So calculate_gelu_tanh<D> is correct only after gelu_tanh_init<D>. The parameter has no default
+// for that reason: a mismatched pair must fail to compile rather than quietly read the wrong coefficients.
+template <bool is_fp32_dest_acc_en>
 inline void gelu_tanh_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
     if constexpr (is_fp32_dest_acc_en) {
@@ -608,14 +610,15 @@ sfpi_inline sfpi::vFloat calculate_gelu_derivative_simple(sfpi::vFloat x) {
     // is odd and can be written as x * h(x²). Degree-8 in u=x² (~12 ops vs ~32).
     v_elseif(x >= -3.0f) {
         sfpi::vFloat u = is_fp32_dest_acc_en ? x2 : x * x;
-        // The first three coefficients come from the constant registers gelu_derivative_polynomial_init
-        // programs; the rest are literals, as there is no register left to hold them.
+        // The lowest coefficients come from the constant registers gelu_derivative_polynomial_init
+        // programs; the rest are literals, as there is no register left to hold them. The exact path
+        // spends Prgm0 on the reciprocal's Newton constant, so only the approximation gets a fourth.
         sfpi::vFloat h = PolynomialEvaluator::eval(
             u,
             sfpi::vConstFloatPrgm1,
             sfpi::vConstFloatPrgm2,
             sfpi::vConstFloatPrgm3,
-            GELU_DERIV_H3,
+            APPROXIMATION_MODE ? sfpi::vFloat(sfpi::vConstFloatPrgm0) : sfpi::vFloat(GELU_DERIV_H3),
             GELU_DERIV_H4,
             GELU_DERIV_H5,
             GELU_DERIV_H6,
@@ -680,10 +683,13 @@ inline void gelu_derivative_polynomial_init() {
         // _sfpu_reciprocal_<N> reads. Not keyed on is_fp32_dest_acc_en: N only selects the
         // Newton step count (2 for FP32, 1 for BF16).
         _init_reciprocal_<false>();
+    } else {
+        // The approximation never reaches _sfpu_reciprocal_, so Prgm0 is free on this path and
+        // takes the fourth coefficient the exact path has to leave as a literal.
+        sfpi::vConstFloatPrgm0 = GELU_DERIV_H3;
     }
-    // The three lowest h coefficients, which the core region reads on every row. Each costs two
-    // SFPLOADIs as a literal, where a constant register costs nothing; Prgm0 is the only one the
-    // body otherwise uses, and that only on the reciprocal path.
+    // The lowest h coefficients, which the core region reads on every row. Each costs two SFPLOADIs
+    // as a literal, where a constant register costs nothing.
     sfpi::vConstFloatPrgm1 = GELU_DERIV_H0;
     sfpi::vConstFloatPrgm2 = GELU_DERIV_H1;
     sfpi::vConstFloatPrgm3 = GELU_DERIV_H2;
