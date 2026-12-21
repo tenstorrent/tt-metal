@@ -70,7 +70,7 @@ void kernel_main() {
     constexpr uint32_t hpc = units ? flat_options::gate_up_units_h_tiles : np;  // h tiles a row
     // h: NCC cores x NP K-tiles (or x units / 2), MT rows
     // (LAB K-split: a down core's h buffer holds its slice: h_gather_slices gate/up cores' tiles)
-    constexpr uint32_t h_all_tiles = units ? ncc * units_per_core * mt / 2 : flat_options::h_gather_slices * np * mt;
+    constexpr uint32_t h_all_tiles = units ? flat_options::h_gather_slices * units_per_core * mt / 2 : flat_options::h_gather_slices * np * mt;
     static_assert(!units || (ncc * units_per_core) % 2 == 0);
     static_assert(!units || h_tile_bytes == 2048 || h_tile_bytes == 1088, "16-column units: bf16 or bfp8 h tiles");
     auto write_h = [](uint32_t src, uint64_t dst, uint32_t bytes) {

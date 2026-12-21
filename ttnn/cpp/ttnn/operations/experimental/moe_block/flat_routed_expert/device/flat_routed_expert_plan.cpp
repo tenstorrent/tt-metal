@@ -769,8 +769,10 @@ FlatRoutedExpertPlan make_plan(
     if (p.down_ksplit > 1) {
         const uint32_t ks = p.down_ksplit, kc = env_u("FLAT_DN_KCOLS", 8);
         const uint32_t teams = p.hidden_tiles / kc;
+        const bool kimi = ks == 2 && kc == 7 && p.hidden_tiles == 112 && p.intermediate_tiles == 96 &&
+                          p.units_per_core == 3 && p.column_groups == 64;
         TT_FATAL(
-            p.hidden_tiles % kc == 0 && kc % ks == 0 && p.intermediate_tiles % ks == 0 && p.units_per_core == 0 &&
+            p.hidden_tiles % kc == 0 && (kimi || (kc % ks == 0 && p.units_per_core == 0)) && p.intermediate_tiles % ks == 0 &&
                 p.down_k_tiles % p.h_tiles_per_core == 0 && p.column_groups % ks == 0 &&
                 all_down.size() >= teams * ks,
             "flat_routed_expert LAB K-split: k {} columns {} (H tiles {}, It {}, {} column groups, {} free cores)",
@@ -783,9 +785,9 @@ FlatRoutedExpertPlan make_plan(
         p.down_cores.assign(all_down.begin(), all_down.begin() + teams * ks);
         ND = p.down_cores.size();
         p.down_owners = env_u("FLAT_DN_OWNERS", ks);
-        TT_FATAL(p.down_owners >= 1 && p.down_owners <= ks && kc % p.down_owners == 0,
+        TT_FATAL(p.down_owners >= 1 && p.down_owners <= ks && (kimi || kc % p.down_owners == 0),
                  "flat_routed_expert LAB K-split: {} owners of {} columns, {} members", p.down_owners, kc, ks);
-        p.down_out_columns = kc / p.down_owners;
+        p.down_out_columns = (kc + p.down_owners - 1) / p.down_owners;
         p.down_columns_per_core.assign(ND, kc);
         p.down_first_columns.assign(ND, 0);
         p.down_slice_chains = std::max(1u, env_u("FLAT_DN_SLICE_CHAINS", 1));
@@ -937,7 +939,7 @@ FlatRoutedExpertPlan make_plan(
         for (uint32_t r = 0; r < n_slots; ++r) {
             for (uint32_t j = 0; j < p.gate_up_cores_per_weight_slot; ++j) {
                 const uint32_t cg = r * p.column_groups_per_weight_slot + j;
-                const uint32_t s = cg * p.h_tiles_per_core / p.down_k_tiles;
+                const uint32_t s = cg / (p.column_groups / ks);
                 const Core c = p.gate_up_cores[p.gate_up_core_index(r, j)];
                 cx[s] += c.x;
                 cy[s] += c.y;

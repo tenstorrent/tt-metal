@@ -85,23 +85,25 @@ FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
 // LAB K-split: the owned columns of one sub-block = the sum of the k members' partials (CB 18: k slots of
 // row_tiles x down_out_columns bf16 tiles), packed to out_cb.
 FORCE_INLINE void reduce_sub_block(uint32_t token_rows) {
-    constexpr uint32_t n = row_tiles * flat_options::down_out_columns, chunk = 8;
+    constexpr uint32_t n = row_tiles * flat_options::down_out_columns, chunk = (8 / flat_options::down_out_columns) * flat_options::down_out_columns;
     LAB_WAIT(lab_wr, cb_wait_front(red_cb, ksplit * n));
     if constexpr (!flat_options::y_row_major) {
         LAB_WAIT(lab_wo, cb_reserve_back(out_cb, n));
     }
-    reconfig_data_format(red_cb, red_cb);
+    reconfig_data_format(red_cb, part_cb);
     pack_reconfig_data_format(out_cb);
     constexpr uint32_t ow = flat_options::down_out_columns;
     if constexpr (flat_options::y_row_major) {
         pack_untilize_dest_init<ow, ow>(out_cb);
     }
-    for (uint32_t t0 = 0; t0 < n; t0 += chunk) {
-        const uint32_t m = n - t0 < chunk ? n - t0 : chunk;
+    const uint32_t active = flat_options::y_row_major ? token_rows * ow : n;
+    for (uint32_t t0 = 0; t0 < active; t0 += chunk) {
+        const uint32_t m = active - t0 < chunk ? active - t0 : chunk;
         tile_regs_acquire();
-        add_init(red_cb, red_cb);
+        add_init(red_cb, part_cb);
         for (uint32_t i = 0; i < m; ++i) {
-            add_tiles(red_cb, red_cb, t0 + i, n + t0 + i, i);
+            const uint32_t local_col = ow == 4 ? 0 : 4;
+            add_tiles(red_cb, part_cb, t0 + i, ((t0 + i) / ow) * 7 + local_col + (t0 + i) % ow, i);
         }
         if constexpr (ksplit > 2) {
             add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb);
@@ -130,6 +132,7 @@ FORCE_INLINE void reduce_sub_block(uint32_t token_rows) {
         }
         tile_regs_release();
     }
+    cb_pop_front(part_cb, row_tiles * columns);
     cb_pop_front(red_cb, ksplit * n);
     if constexpr (flat_options::y_row_major) {
         pack_untilize_uninit(out_cb);

@@ -711,13 +711,14 @@ FlatProgramHandles add_flat_routed_expert_program(
     // down cores, one kernel set per column width
     std::map<uint32_t, std::vector<uint32_t>> dgroups;
     for (uint32_t d = 0; d < ND; ++d) {
-        dgroups[p.down_columns_per_core[d] | (p.down_is_owner(d) ? 0u : 1u << 16)].push_back(d);  // (LAB: owners first)
+        const bool narrow = KS == 2 && p.down_owners == 2 && p.down_columns_per_core[d] == 7 && p.down_member[d] == 1;
+        dgroups[p.down_columns_per_core[d] | (p.down_is_owner(d) ? 0u : 1u << 16) | (narrow ? 1u << 17 : 0u)].push_back(d);  // (LAB: owners first)
     }
     for (const auto& [gk, ds] : dgroups) {
         const uint32_t pw = gk & 0xFFFFu;
-        const bool owner = (gk >> 16) == 0;  // (LAB K-split: the cores that own columns and write y)
+        const bool owner = (gk & (1u << 16)) == 0;  // (LAB K-split: the cores that own columns and write y)
         const uint32_t kd = FlatRoutedExpertPlan::down_k_block_tiles(pw, Ks), nblk = Ks / kd, slot = kd * pw;
-        const uint32_t ow = KS > 1 ? p.down_out_columns : pw;  // (the columns this core writes)
+        const uint32_t ow = KS > 1 ? p.down_out_columns - (gk >> 17) : pw;  // (the columns this core writes)
         const uint32_t ring = static_cast<uint32_t>(std::nearbyint(p.down_weight_ring_experts * nblk)), out = MT * ow;
         std::vector<CoreCoord> cores;
         for (uint32_t d : ds) {
@@ -913,7 +914,7 @@ FlatProgramHandles add_flat_routed_expert_program(
             cores.push_back(p.down_cores[d]);
         }
         arena_cb(1, 0, ring * kd * pw * w_tile, cores, wf, w_tile);
-        const uint32_t ow = KS > 1 ? p.down_out_columns : pw;
+        const uint32_t ow = KS > 1 ? p.down_out_columns - (gk >> 17) : pw;
         out_cb(cores, ow, 2 * MT * ow * kBfp8TileBytes);
         if (KS > 1) {  // (LAB K-split: partials of the team's columns, the reduce landing of k slots)
             const auto bf16 = p.down_part_tile_bytes == kBfp8TileBytes ? tt::DataFormat::Bfp8_b : tt::DataFormat::Float16_b;
@@ -1016,7 +1017,9 @@ std::vector<tt::tt_metal::CoreCoord> flat_y_writers(const FlatRoutedExpertPlan& 
     std::map<uint32_t, std::vector<uint32_t>> dgroups;  // (as the factory groups them; LAB K-split: owners only)
     for (uint32_t d = 0; d < plan.down_cores.size(); ++d) {
         if (plan.down_is_owner(d)) {
-            dgroups[plan.down_columns_per_core[d]].push_back(d);
+            const bool narrow = plan.down_ksplit == 2 && plan.down_owners == 2 &&
+                                plan.down_columns_per_core[d] == 7 && plan.down_member[d] == 1;
+            dgroups[plan.down_columns_per_core[d] | (narrow ? 1u << 17 : 0u)].push_back(d);
         }
     }
     std::vector<tt::tt_metal::CoreCoord> out;
