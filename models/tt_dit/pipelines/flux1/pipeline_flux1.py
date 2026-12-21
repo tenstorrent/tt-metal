@@ -34,6 +34,7 @@ if TYPE_CHECKING:
 
 _VAE_SCALE_FACTOR = 16
 
+# Flux1's pipeline config per chip type and mesh shape, every key on every row.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (1, 2): {
         "sp": (1, 0),
