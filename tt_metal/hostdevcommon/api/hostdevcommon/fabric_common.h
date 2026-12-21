@@ -384,9 +384,15 @@ struct Routing2DCodec {
     }
 
     // ---- Widen (2-bit -> one-hot action byte) -----------------------------------
+    //   code            Y action    X action
+    //   00 STOP         0           0
+    //   01 DECREASING   NORTH 0x04  WEST 0x02
+    //   10 INCREASING   SOUTH 0x08  EAST 0x01
+    //   11 Z            Z 0x10      Z 0x10
     // STOP widens to 0; the caller pokes ACTION_LOCAL_DELIVER at its own coordinate afterwards.
-    // Format-level: Z widens on either axis. Device code that knows the express axis at compile time
-    // goes through Fabric2DRoutingConfig::widen, which masks Z off the other axis.
+    // Format-level: Z widens on either axis. Fabric2DRoutingConfig::widen masks it off the axis that
+    // carries no chords in a build; a static_assert in fabric_2d_route_interface.h holds the device's
+    // unicast encoder to that.
     static constexpr uint8_t widen(Fabric2DAxis axis, uint8_t code) {
         switch (code) {
             case CODE_DECREASING: return action_bit(decreasing_direction(axis));
@@ -694,8 +700,8 @@ struct Fabric2DRoutingConfig {
 // allocation, and no Z-neighbor lookup, since a reverse-tree edge carries both endpoints and the
 // parent's command.
 
-// A set of rows of one axis (at most 64), one bit per row: rows 0-31 in `lo`, rows 32-63 in `hi`. Two words passed by
-// value, so the encoder keeps a set in registers rather than indexing an array per row.
+// A set of rows of one axis (at most 64), one bit per row: rows 0-31 in `lo`, rows 32-63 in `hi`. Ranges of rows are
+// built from masks, and the encoder needs no per-row array of its own.
 struct McastRowSet {
     std::uint32_t lo = 0;
     std::uint32_t hi = 0;
@@ -764,7 +770,7 @@ inline void mcast_for_each_row(McastRowSet rows, F&& f) {
 // (north or west) and inc_hops toward increasing rows. Only a walk of axis_len steps or more comes back to the root.
 inline constexpr McastRowSet mcast_rows_reached(
     std::uint32_t axis_len, std::uint32_t root, std::uint32_t dec_hops, std::uint32_t inc_hops) {
-    if (dec_hops == 0 && inc_hops == 0) {
+    if (dec_hops == 0 && inc_hops == 0) {  // shortcut: the arc below would be the root alone, then cleared
         return McastRowSet{};
     }
     if (dec_hops >= axis_len || inc_hops >= axis_len) {
@@ -805,9 +811,9 @@ inline bool mcast_axis_has_transit_chord(const std::uint8_t* tree_region, std::u
 // The canonical tree cannot represent the even-ring tie chip on the decreasing side: at distance
 // axis/2 it always steps toward increasing coordinates, so pruning that tree ORs the opposite
 // direction onto the root. A single connection can inject only one eth output, and the hop count
-// means "walk this way". A step that lands back on the root (a full cycle) is delivery only.
-// Marks each row the walk steps out of with direction_bit, starting at the root, and returns the rows it reaches. At
-// most axis_len - 1 rows are marked: the last row before the root steps back onto it, and that step only delivers.
+// means "walk this way".
+// Marks each row the walk steps out of with direction_bit, starting at the root, and returns the rows it reaches. A
+// step back onto the root (a full cycle) only delivers, so at most axis_len - 1 rows are marked.
 inline McastRowSet mcast_walk_direction(
     std::uint8_t* out_actions,
     std::uint32_t axis_len,
@@ -829,13 +835,8 @@ inline McastRowSet mcast_walk_direction(
                       : mcast_rows_reached(axis_len, root, 0, num_hops);
 }
 
-// A reverse-tree edge's output code as its action, as Routing2DCodec::widen gives it (Z on either axis), computed
-// rather than looked up:
-//   code            Y action    X action
-//   00 STOP         0           0
-//   01 DECREASING   NORTH 0x04  WEST 0x02    Y: the code moves up two bits
-//   10 INCREASING   SOUTH 0x08  EAST 0x01    X: the code's two bits swap
-//   11 Z            Z 0x10      Z 0x10
+// A reverse-tree edge's output code as its action, as Routing2DCodec::widen gives it (table there; Z on either axis):
+// on Y the code moves up two bits, on X its two bits swap.
 inline constexpr std::uint8_t mcast_edge_action(Fabric2DAxis axis, std::uint8_t code) {
     if (code == Routing2DCodec::CODE_Z) {
         return Routing2DCodec::ACTION_Z;
@@ -1123,8 +1124,8 @@ inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t*
     //   hops 0 .. forward_end - 1          FORWARD_ONLY
     //   hops forward_end .. last_hop - 1   WRITE_AND_FORWARD
     //   hop last_hop                       WRITE_ONLY, ORed onto the field there (with range_hops == 0, last_hop is
-    //                                      the last FORWARD_ONLY hop, and the per-hop encoding ORed the two)
-    // Word w holds hops 16w .. 16w + 15. It is built from masks of hops rather than one field at a time.
+    //                                      the last FORWARD_ONLY hop, so its field is 0b11)
+    // Word w holds hops 16w .. 16w + 15, and is built from masks of its hops.
     const int forward_end = static_cast<int>(start_hop) - 1;
     for (uint32_t w = 0; w < num_words; ++w) {
         const int first = static_cast<int>(w * LowLatencyFields::BASE_HOPS);
@@ -1133,7 +1134,8 @@ inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t*
             buffer[w] = 0;
             continue;
         }
-        if (last < forward_end && (last_hop < first || last_hop > last)) {  // forwarding only, last_hop elsewhere
+        // Shortcut for a word of forwarding only: all its hops before forward_end, and last_hop not among them.
+        if (last < forward_end && (last_hop < first || last_hop > last)) {
             buffer[w] = LowLatencyFields::FWD_ONLY_FIELD;
             continue;
         }

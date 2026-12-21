@@ -55,6 +55,7 @@ private:
 // the naturally aligned route_buffer base; exact halfword/byte tails avoid touching following fields.
 FORCE_INLINE void copy_2d_map_to_l1(
     volatile tt_l1_ptr std::uint8_t* output, const std::uint32_t* input_words, std::uint32_t map_bytes) {
+    ASSERT(reinterpret_cast<std::uintptr_t>(output) % sizeof(std::uint32_t) == 0);
     auto* output_words = reinterpret_cast<volatile tt_l1_ptr std::uint32_t*>(output);
     const std::uint32_t full_words = map_bytes / sizeof(std::uint32_t);
     for (std::uint32_t i = 0; i < full_words; ++i) {
@@ -78,14 +79,8 @@ FORCE_INLINE void copy_2d_map_to_l1(
 
 // ---- Widening a route-table byte ------------------------------------------------------------------------------------
 // A route-table byte packs four 2-bit codes, code i in bits 2i..2i+1. The packet's map holds one action byte per code.
-// Instead of looking each code up (Fabric2DRoutingConfig::widen), the helpers below turn a whole table byte into a word
-// of four action bytes, byte i holding code i's action, with a few ALU operations:
-//
-//   code            Y action    X action
-//   00 STOP         0           0
-//   01 DECREASING   NORTH 0x04  WEST 0x02
-//   10 INCREASING   SOUTH 0x08  EAST 0x01
-//   11 Z            Z 0x10 on the express axis, 0 on the other axis
+// The helpers below turn a whole table byte into a word of four action bytes, byte i holding code i's action as
+// Fabric2DRoutingConfig::widen gives it: the table at Routing2DCodec::widen, with Z only on the express axis.
 
 constexpr std::uint32_t LOW_BIT_OF_EACH_BYTE = 0x01010101u;
 constexpr std::uint32_t LOW_2_BITS_OF_EACH_BYTE = 0x03030303u;
@@ -97,7 +92,7 @@ constexpr FORCE_INLINE std::uint32_t one_code_per_byte(std::uint32_t table_byte)
     return (table_byte | table_byte << 6 | table_byte << 12 | table_byte << 18) & LOW_2_BITS_OF_EACH_BYTE;
 }
 
-// Each byte's code (from one_code_per_byte) replaced by its action, per the table above.
+// Each byte's code (from one_code_per_byte) replaced by its action.
 template <Fabric2DAxis Axis>
 constexpr FORCE_INLINE std::uint32_t codes_to_actions(std::uint32_t codes) {
     // 1 in the low bit of every byte whose code is Z (both bits set).
@@ -158,10 +153,10 @@ inline void widen_2d_route_to_chip(
     uint8_t mesh_x_size) {
     ASSERT(dst_dev_id < (uint32_t)mesh_y_size * mesh_x_size);
     ASSERT((uint32_t)mesh_y_size + mesh_x_size <= sizeof(packet_header->route_buffer));
+    ASSERT(reinterpret_cast<std::uintptr_t>(packet_header->route_buffer) % sizeof(std::uint32_t) == 0);
     using route_2d_detail::codes_to_actions;
     using route_2d_detail::one_code_per_byte;
     using route_2d_detail::x_actions_word;
-    constexpr std::uint32_t CODES_PER_BYTE = Routing2DCodec::ACTIONS_PER_BYTE;
 
     const std::uint32_t y_size = mesh_y_size;
     const std::uint32_t x_size = mesh_x_size;
@@ -172,23 +167,24 @@ inline void widen_2d_route_to_chip(
     auto* out = reinterpret_cast<volatile tt_l1_ptr std::uint32_t*>(packet_header->route_buffer);
 
     // Y map: whole words straight out.
-    const std::uint32_t y_full_bytes = y_size / CODES_PER_BYTE;
+    const std::uint32_t y_full_bytes = y_size / Routing2DCodec::ACTIONS_PER_BYTE;
     for (std::uint32_t i = 0; i < y_full_bytes; ++i) {
         *out++ = codes_to_actions<Fabric2DAxis::Y>(one_code_per_byte(y_row[i]));
     }
     // Its last 1-3 actions (bytes past the map cleared) wait to share a word with the X map: every X word goes out
     // shifted up by `shift` bits, past them.
-    const std::uint32_t shift = (y_size % CODES_PER_BYTE) * 8;
+    const std::uint32_t shift = (y_size % Routing2DCodec::ACTIONS_PER_BYTE) * 8;
     std::uint32_t pending = 0;
     if (shift != 0) {
         pending = codes_to_actions<Fabric2DAxis::Y>(one_code_per_byte(y_row[y_full_bytes])) & ((1u << shift) - 1u);
     }
 
     // X map: whole table bytes.
-    const std::uint32_t dst_x_byte = dst_x / CODES_PER_BYTE;
-    const std::uint32_t deliver = std::uint32_t{Routing2DCodec::ACTION_LOCAL_DELIVER} << ((dst_x % CODES_PER_BYTE) * 8);
-    const std::uint32_t x_full_bytes = x_size / CODES_PER_BYTE;
-    if (shift == 0) {
+    const std::uint32_t dst_x_byte = dst_x / Routing2DCodec::ACTIONS_PER_BYTE;
+    const std::uint32_t deliver = std::uint32_t{Routing2DCodec::ACTION_LOCAL_DELIVER}
+                                  << ((dst_x % Routing2DCodec::ACTIONS_PER_BYTE) * 8);
+    const std::uint32_t x_full_bytes = x_size / Routing2DCodec::ACTIONS_PER_BYTE;
+    if (shift == 0) {  // X words line up with stored words (and `actions >> (32 - shift)` below needs shift != 0)
         for (std::uint32_t i = 0; i < x_full_bytes; ++i) {
             *out++ = x_actions_word(x_row, i, dst_x_byte, deliver);
         }
@@ -202,15 +198,15 @@ inline void widen_2d_route_to_chip(
 
     // The X map's last 1-3 actions join the pending bytes, which may then fill a word.
     std::uint32_t pending_bytes = shift / 8;
-    const std::uint32_t x_last_codes = x_size % CODES_PER_BYTE;
+    const std::uint32_t x_last_codes = x_size % Routing2DCodec::ACTIONS_PER_BYTE;
     if (x_last_codes != 0) {
         const std::uint32_t actions = x_actions_word(x_row, x_full_bytes, dst_x_byte, deliver);
         pending |= actions << shift;
         pending_bytes += x_last_codes;
-        if (pending_bytes >= CODES_PER_BYTE) {  // only when the Y map left bytes pending, so shift is 8..24
+        if (pending_bytes >= sizeof(std::uint32_t)) {  // only when the Y map left bytes pending, so shift is 8..24
             *out++ = pending;
             pending = actions >> (32 - shift);
-            pending_bytes -= CODES_PER_BYTE;
+            pending_bytes -= sizeof(std::uint32_t);
         }
     }
 
