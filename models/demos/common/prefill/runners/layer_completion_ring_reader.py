@@ -286,7 +286,7 @@ def scheduler_shm_name(service_id: str) -> str:
 
 
 def default_layer_completion_ring_base() -> str:
-    """Per-user default so a stale ring left by another user in /dev/shm cannot block us."""
+    """Per-user base name for stage and mirror rings."""
     uid = os.getuid() if hasattr(os, "getuid") else os.getpid()
     return f"/tt_prefill_layer_completion_ring_{uid}"
 
@@ -300,7 +300,7 @@ def unlink_stale_shm(name: str) -> None:
         return
     except PermissionError as err:
         try:
-            owner = os.stat(path).st_uid
+            owner = os.lstat(path).st_uid
         except FileNotFoundError:
             return
         raise RuntimeError(f"cannot remove stale shm {path} owned by uid {owner}; remove it as that user") from err

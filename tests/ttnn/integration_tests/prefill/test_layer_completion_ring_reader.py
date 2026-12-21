@@ -8,7 +8,6 @@ identity, eviction and reuse, span summing, side-queue work conservation, produc
 detection and the teardown invariant.
 """
 
-import os
 import threading
 import time
 from collections import deque
@@ -303,7 +302,7 @@ def test_unlink_stale_shm_permission_error_names_owner(monkeypatch, expect_error
     def deny(path):
         raise PermissionError(1, "Operation not permitted", path)
 
-    fake_os = SimpleNamespace(remove=deny, stat=lambda path: SimpleNamespace(st_uid=0))
+    fake_os = SimpleNamespace(remove=deny, lstat=lambda path: SimpleNamespace(st_uid=0))
     monkeypatch.setattr(reader, "os", fake_os)
-    with expect_error(RuntimeError, "owned by uid 0"):
+    with expect_error(RuntimeError, "/dev/shm/tt_prefill_layer_completion_ring_0 owned by uid 0"):
         reader.unlink_stale_shm("/tt_prefill_layer_completion_ring_0")
