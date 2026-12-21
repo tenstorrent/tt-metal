@@ -640,9 +640,13 @@ AgPlan plan_fused_ag(
     // X9 (X8-3): the gather workers placed by choose_workers with the gather's loops (distinct rows + NoC0 senders
     // where the plan leaves a free column)
     // GCL3: the loops at the plan's packet size and x's tile bytes (the price's placement)
-    const auto pl = choose_workers(ring, geo, used_of(p->chunks), ring.L, fused_ag_loops(pr.tpp, hw::dt_tile_bytes(epi.idt, 32), &ring));  // (GCL6: price_ag's)
+    // GCL14 (DESIGN.md 2.109): the mixed sender NoCs as price_ag offers them (store-and-forward, full interleave)
+    LoopCosts lcw = fused_ag_loops(pr.tpp, hw::dt_tile_bytes(epi.idt, 32), &ring);  // (GCL6: price_ag's)
+    lcw.xnoc = lcw.xnoc && !pr.mc && ilv == 2;
+    const auto pl = choose_workers(ring, geo, used_of(p->chunks), ring.L, lcw);
     out.cores = pl.cores;
     out.noc = pl.noc;
+    out.fsplit = pl.fsplit;
     out.t_pkt = pl.t_pair;
     out.place_table = pl.table;
     const uint32_t Mt = S / 32;
@@ -905,6 +909,12 @@ std::vector<CclLaunch> build_fused_ag(
             // workers of direction d send on NoC0 (reader NoC1), the other direction's on NoC1 (reader NoC0); CCL_FSPLIT=n
             // the forward chain forwards n / 256 of the far slice (xag_common.h XAG_FSPLIT)
             if (!spec.gen && !spec.mc && !(spec.mode & (4 | 4096))) {
+                // GCL14 (DESIGN.md 2.109): the priced mixed placement (choose_workers noc 2 + d): direction d's workers
+                // send on NoC0, the other direction's on NoC1; the forward chain forwards fsplit / 256 of the far slice
+                if (place_mixed(plan.noc)) {
+                    spec.xnoc = plan.noc - 2;
+                    spec.fsplit = plan.fsplit;
+                }
                 if (const auto h = debug::get("CCL_XNOC")) {
                     spec.xnoc = std::stoi(*h) ? 1 : 0;
                 }

@@ -238,6 +238,10 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     // gather's M1 avoidance rule (fused_ag_loops sets it on a Galaxy group). A plan with no other placement gets
     // t_pair = +inf (not placeable); the debug hooks XRD_NOC / XRD_PLACE still force any placement
     bool no_shared = false;
+    // GCL14 (DESIGN.md 2.109): also offer the mixed sender NoCs (PlaceRow::noc 2 + d: direction d's senders on NoC0, the
+    // other direction's on NoC1) with the far slice split between the directions by their packet times (fsplit): the
+    // fused store-and-forward gather on QB2's 4-die ring at 2 tiles per packet, full interleave (fused_ag_loops)
+    bool xnoc = false;
 };
 // GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag, ranked by the
 // packet time fused_of charges (the 2-tile reader's NoC1 split, gather_rd_us; NoC1 senders against the incoming payload
@@ -247,17 +251,33 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
 LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring = nullptr);
 struct PlaceRow {
     std::string place;  // "row" | "rows"
-    int noc = 0;
+    int noc = 0;  // the senders' NoC; GCL14: 2 + d = mixed (direction d's senders on NoC0, the other's on NoC1)
     double t_pkt = 0, t_pair = 0, hook = 0;  // rounded to 4 places, as the Python table
     bool shared = false;
     std::vector<Core> cores;
+    // GCL14 (DESIGN.md 2.109), mixed rows only: the forward chain's far-slice share / 256 (xag_common.h XAG_FSPLIT) and
+    // each direction's packet time (us at the loops' clock); t_pair is then the busier direction's time per packet of
+    // the even split's sequence (1.5 slices / L)
+    uint32_t fsplit = 0;
+    std::array<double, 2> td{0.0, 0.0};
 };
 struct Placement {
     std::vector<Core> cores;
     int noc = 1;
     double t_pair = 0;
     std::vector<PlaceRow> table;
+    uint32_t fsplit = 0;                  // GCL14: PlaceRow::fsplit of the chosen row (0: the even split)
+    std::array<double, 2> td{0.0, 0.0};   // GCL14: PlaceRow::td of the chosen row
 };
+// GCL14 (DESIGN.md 2.109): a mixed-NoC placement (PlaceRow::noc 2 / 3) and the direction whose senders use NoC0
+inline bool place_mixed(int noc) { return noc >= 2; }
+// GCL14: the far-slice share of the forward chain that balances the directions' packet times a0 (forward) and a1:
+// a0 (1 + f) = a1 (2 - f), in 1 / 256 steps within [1, 255]
+uint32_t xsplit_of(double a0, double a1);
+// GCL14: the packets of each direction's worker sequence (link 0, the busier) over the call under the far split fs / 256
+// (0: the even split): row chunks ends (cumulative Mt), Ktl, sub-blocks per chunk (1, or the K blocks nkb), L, tpp
+std::array<uint32_t, 2> xsplit_seq(
+    const std::vector<uint32_t>& ends, uint32_t Ktl, uint32_t nsub, uint32_t L, uint32_t tpp, uint32_t fs);
 // exclude: (place, noc) pairs never chosen (no debug hooks in the C++ op)
 // f_ghz: the AICLK the Ethernet streams' link rates are taken at: F_MAX, or the pinned clock (CLK, DESIGN §2.47)
 Placement choose_workers(
@@ -306,6 +326,10 @@ uint32_t gather_stream_packets(uint32_t Mt, uint32_t Ktl, uint32_t L, uint32_t t
 std::vector<uint32_t> gate_arrivals(
     uint32_t Ktl, uint32_t kbw, uint32_t ilv, uint32_t rows0, uint32_t L, std::optional<uint32_t> segk = std::nullopt,
     uint32_t tpp = 2);
+// GCL14 (DESIGN.md 2.109): gate_arrivals of the full interleave (ilv 2) under the far split fs / 256, per direction: each
+// event's count on the forward (first) and the backward (second) worker's sequence that completes it (0: none)
+std::vector<std::array<uint32_t, 2>> gate_arrivals_x(
+    uint32_t Ktl, uint32_t kbw, uint32_t rows0, uint32_t L, std::optional<uint32_t> segk, uint32_t tpp, uint32_t fs);
 double tt_rs_us(uint32_t S);
 double split_us(double t_amm, uint32_t S);
 std::pair<uint64_t, uint64_t> rs_phase_bytes(const WeightLayout& w, uint32_t Nb, uint32_t Mt, bool stash, uint32_t rs_reads = 3);

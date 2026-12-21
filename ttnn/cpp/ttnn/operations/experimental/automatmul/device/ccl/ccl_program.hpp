@@ -133,6 +133,7 @@ struct AgPlan {  // FusedAG.__init__
     bool mc = false;   // GCL7 (DESIGN.md 2.83): the multicast gather (price_ag's choice)
     int segk = -1;     // GCL12 (DESIGN.md 2.100): the forwarding granularity price_ag chose (-1: Spec's rule)
     uint32_t kbw = 0;  // GCL13 (DESIGN.md 2.109): the gather K block width price_ag priced (build_fused_ag's kbw)
+    uint32_t fsplit = 0;  // GCL14 (DESIGN.md 2.109): a mixed-NoC placement's far split (Placement::fsplit; 0: even)
 };
 // priced: the call's own price_ag result (same weight, epilogue, kbw, ilv, S, group, geometry, output) when the caller
 // already priced the call (GCL6: the op's path choice; planning it twice doubled the call's planning time)

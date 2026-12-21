@@ -336,6 +336,75 @@ Placement choose_workers(
             out.table.push_back(PlaceRow{name, nc, cost::py_round(t, 4), cost::py_round(t_pair, 4),
                                          cost::py_round(worst, 4), shared, cores});
         }
+        // GCL14 (DESIGN.md 2.109): mixed sender NoCs (noc 2 + xd: direction xd's senders on NoC0, reader on NoC1 with
+        // its 1 KiB split; the other direction's senders on NoC1 beside the incoming payload writes, reader on NoC0).
+        // Each direction's packet time as above, from its own streams (max-min over every stream and the payload
+        // writes, one die at a time; T_PKT_US where its routes are shared); the far slice split to balance them
+        // (xsplit_of); t_pair = the busier direction's time over the even split's 1.5 slices / L
+        for (int xd = 0; lc.xnoc && xd < 2; ++xd) {
+            std::array<double, 2> worst{0.0, 0.0};
+            std::array<bool, 2> shd{false, false};
+            auto nc_of = [&](uint32_t d) { return int(d) == xd ? 0 : 1; };
+            for (uint32_t r = 0; r < g.n * g.groups; ++r) {
+                std::vector<noc::EthStream> streams;
+                std::vector<uint32_t> sd;
+                for (uint32_t d = 0; d < 2; ++d) {
+                    for (uint32_t l = 0; l < L; ++l) {
+                        if (g.eth.count({r, d, l})) {
+                            streams.push_back({phys[d * L + l], g.eth.at({r, d, l}), nc_of(d), loop_us});
+                            sd.push_back(d);
+                        }
+                    }
+                }
+                noc::Flows rx;
+                if (lc.rx_wr_flits > 0) {  // (the NoC1 direction's links carry the incoming payload writes)
+                    const double cap = double(lc.rx_wr_flits * noc::FLIT) / (loop_us * 1e3 * f_ghz) / 8.0;
+                    for (uint32_t d = 0; d < 2; ++d) {
+                        for (uint32_t l = 0; l < L; ++l) {
+                            if (g.eth.count({r, d, l})) {
+                                for (const auto& door : noc::EP_NOC1) {
+                                    rx.push_back({noc::route(1, noc::eth_core(g.eth.at({r, d, l})), door), cap});
+                                }
+                            }
+                        }
+                    }
+                }
+                const auto ts = noc::eth_stream_times(streams, rx, f_ghz, 4096, lc.pkt_flits);
+                // a stream's route shared with another stream's or (NoC1) the payload writes'
+                const auto rxl = rx_door_links(g, r);
+                std::vector<std::set<noc::Link>> ls;
+                for (const auto& s : streams) {
+                    const auto rt = noc::route(s.noc, s.worker, noc::eth_core(s.ch));
+                    ls.emplace_back(rt.begin() + 1, rt.end() - 1);
+                }
+                for (size_t i = 0; i < streams.size(); ++i) {
+                    bool sh = false;
+                    for (const auto& k : ls[i]) {
+                        sh = sh || (streams[i].noc == 1 && rxl.count(k));
+                        for (size_t j = 0; j < streams.size() && !sh; ++j) {
+                            sh = j != i && ls[j].count(k);
+                        }
+                        if (sh) {
+                            break;
+                        }
+                    }
+                    shd[sd[i]] = shd[sd[i]] || sh;
+                    worst[sd[i]] = pmax(worst[sd[i]], ts[i]);
+                }
+            }
+            std::array<double, 2> a{0.0, 0.0};
+            for (uint32_t d = 0; d < 2; ++d) {
+                const double t = shd[d] ? pmax(worst[d], T_PKT_US) : worst[d];
+                a[d] = pmax(pmax(t, lc.snd_us), lc.rd_us + lc.ret_us[1 - nc_of(d)]);
+            }
+            const uint32_t fs = xsplit_of(a[0], a[1]);
+            const double t_pair = pmax(a[0] * (256.0 + fs), a[1] * (512.0 - fs)) / 384.0;
+            PlaceRow row{name, 2 + xd, cost::py_round(pmax(worst[0], worst[1]), 4), cost::py_round(t_pair, 4),
+                         cost::py_round(pmax(worst[0], worst[1]), 4), shd[0] || shd[1], cores};
+            row.fsplit = fs;
+            row.td = a;
+            out.table.push_back(row);
+        }
     }
     // debug hooks XRD_PLACE / XRD_NOC force the placement / sender NoC (then the exclusions do not apply)
     const auto fp = debug::get("XRD_PLACE"), fn = debug::get("XRD_NOC");
@@ -368,6 +437,8 @@ Placement choose_workers(
     out.cores = best->cores;
     out.noc = best->noc;
     out.t_pair = best->t_pair;
+    out.fsplit = best->fsplit;  // (GCL14: a mixed row's split and per-direction times)
+    out.td = best->td;
     return out;
 }
 
@@ -667,6 +738,11 @@ LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring) {
         }
         c.rx_wr_flits = int(tpp) * int(noc::wr_flits(double(tb)));
     }
+    // GCL14 (DESIGN.md 2.109): the mixed sender NoCs with the far split, on QB2's ring at 2 tiles per packet (the callers
+    // drop it for the multicast gather and any interleave but the full one: XAG_FSPLIT's scope). Debug hook CCL_XMIX=0:
+    // not offered (A / B)
+    c.xnoc = on && tpp == 2 && ring != nullptr && ring4(*ring) && !ring->galaxy && !ring->f2d &&
+             debug::get_or("CCL_XMIX", "1") != "0";
     return c;
 }
 
@@ -731,6 +807,68 @@ std::vector<uint32_t> gate_arrivals(
     }
     for (int64_t i = 0; i < nkb; ++i) {
         push(na + nb);
+    }
+    return out;
+}
+
+uint32_t xsplit_of(double a0, double a1) {
+    const double f = (2.0 * a1 - a0) / (a0 + a1);
+    return uint32_t(std::clamp(std::lround(256.0 * f), 1L, 255L));
+}
+
+std::array<uint32_t, 2> xsplit_seq(
+    const std::vector<uint32_t>& ends, uint32_t Ktl, uint32_t nsub, uint32_t L, uint32_t tpp, uint32_t fs) {
+    // xag_common.h: sub-block i of chunk c has s_np = (RE[c + 1] - RE[c]) Ktl / nsub / TPP packets from s_p0; link 0's
+    // share of a span [b0, b1) is lc(b1) - lc(b0) (link_count, ceil(b / L)); the forward worker forwards the first
+    // s_split(np) of them (fs / 256 rounded up; 0: (np + 1) / 2), the backward worker the rest
+    const int64_t LL = L;
+    auto lc = [&](int64_t b) -> int64_t { return b > 0 ? floordiv(b + LL - 1, LL) : 0; };
+    auto split = [&](int64_t np) -> int64_t { return fs == 0 ? floordiv(np + 1, 2) : floordiv(np * fs + 255, 256); };
+    int64_t s0 = 0, s1 = 0, re = 0;
+    for (const uint32_t e : ends) {
+        const int64_t np = (int64_t(e) - re) * Ktl / nsub / tpp;
+        for (uint32_t i = 0; i < nsub; ++i) {
+            const int64_t p0 = re * Ktl / tpp + int64_t(i) * np;
+            const int64_t na = lc(p0 + np) - lc(p0), nl = lc(p0 + split(np)) - lc(p0);
+            s0 += na + nl;
+            s1 += na + (na - nl);
+        }
+        re = e;
+    }
+    return {uint32_t(s0), uint32_t(s1)};
+}
+
+std::vector<std::array<uint32_t, 2>> gate_arrivals_x(
+    uint32_t Ktl, uint32_t kbw, uint32_t rows0, uint32_t L, std::optional<uint32_t> segk_, uint32_t tpp, uint32_t fs) {
+    // gate_arrivals' ilv 2 events per K block (slice 1: the forward worker's own segment, G block 1; slice 2: the
+    // backward worker's, block 2; slice 3: both forwarded shares, block 3), on each direction's own sequence
+    const int64_t LL = L, TP = tpp;
+    auto lc = [&](int64_t b) -> int64_t { return b > 0 ? floordiv(b + LL - 1, LL) : 0; };
+    auto split = [&](int64_t np) -> int64_t { return fs == 0 ? floordiv(np + 1, 2) : floordiv(np * fs + 255, 256); };
+    const int64_t nkb = Ktl / kbw;
+    const uint32_t segk = segk_.has_value() ? *segk_ : (int64_t(rows0) * kbw / (TP * LL) >= SEGK_MIN_PKTS ? 0 : 1);
+    std::vector<std::array<uint32_t, 2>> out;
+    auto push = [&](int64_t a, int64_t b) { out.push_back({uint32_t(a), uint32_t(b)}); };
+    if (segk == 1) {
+        const int64_t np_ = int64_t(rows0) * Ktl / TP, ppb = int64_t(rows0) * kbw / TP;
+        const int64_t na = lc(np_), h0 = lc(split(np_));
+        for (int64_t kb = 0; kb < nkb; ++kb) {
+            push(lc((kb + 1) * ppb), 0);
+            push(0, lc((kb + 1) * ppb));
+            push(na + h0, na + (na - h0));
+        }
+        return out;
+    }
+    const int64_t nps = int64_t(rows0) * kbw / TP;
+    int64_t q0 = 0, q1 = 0;
+    for (int64_t kb = 0; kb < nkb; ++kb) {
+        const int64_t na = lc((kb + 1) * nps) - lc(kb * nps);
+        const int64_t h0 = lc(kb * nps + split(nps)) - lc(kb * nps);
+        push(q0 + na, 0);
+        push(0, q1 + na);
+        push(q0 + na + h0, q1 + na + (na - h0));
+        q0 += na + h0;
+        q1 += na + (na - h0);
     }
     return out;
 }
@@ -1063,22 +1201,37 @@ AgPrice price_ag(
             }
         }
         double tp = pkt_t(tpp_f, kb);  // X9: the FusedAG placement's packet time; offline the standalone form
+        // GCL14 (DESIGN.md 2.109): a mixed-NoC placement: each direction's packet time and the far split
+        bool xm = false;
+        std::array<double, 2> tdx{0.0, 0.0};
+        uint32_t fsx = 0;
         if (ring != nullptr && geo != nullptr) {
             uint32_t gx = 0, gy = 0;
             for (const auto& c : chunks) {
                 gx = std::max(gx, c.cfg.grid_x);
                 gy = std::max(gy, c.cfg.grid_y);
             }
-            const LoopCosts lc = fused_ag_loops(tpp_f, tb, ring);  // (GCL6: the consistent ranking on the 4-die ring)
+            LoopCosts lc = fused_ag_loops(tpp_f, tb, ring);  // (GCL6: the consistent ranking on the 4-die ring)
+            lc.xnoc = lc.xnoc && !mc && ilv == 2;  // GCL14: XAG_FSPLIT's scope (plan_fused_ag: the same)
             const auto pl_w = choose_workers(*ring, *geo, {gx, gy}, ring->L, lc);
             if (!(pl_w.t_pair < INF)) {  // GCL8 (DESIGN.md 2.80): no placement the Galaxy rule allows: not a fused plan
                 o.fused = INF;
                 return;
             }
             tp = pl_w.t_pair;
-            // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
-            // included (gather_rd_us); the placement choice itself is unchanged
-            tp = pmax(tp, gather_rd_us(tpp_f, tb, 1 - pl_w.noc, gather_row4(tpp_f, kb), gather_row2(ring, tpp_f, mc)));
+            if (place_mixed(pl_w.noc)) {
+                // GCL14: each direction's reader at its counted cost on its own NoC (NoC1 where its senders use NoC0)
+                xm = true;
+                fsx = pl_w.fsplit;
+                for (uint32_t d = 0; d < 2; ++d) {
+                    const int rn = int(d) == pl_w.noc - 2 ? 1 : 0;
+                    tdx[d] = pmax(pl_w.td[d], gather_rd_us(tpp_f, tb, rn, false, gather_row2(ring, tpp_f, mc)));
+                }
+            } else {
+                // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
+                // included (gather_rd_us); the placement choice itself is unchanged
+                tp = pmax(tp, gather_rd_us(tpp_f, tb, 1 - pl_w.noc, gather_row4(tpp_f, kb), gather_row2(ring, tpp_f, mc)));
+            }
         }
         const uint32_t rows0 = (chunks.size() > 1 && chunks[0].nt0 == 0 && chunks[0].mt0 == 0) ? chunks[0].Mt : Mt;
         const uint32_t nkb = Ktl / kb;
@@ -1144,6 +1297,18 @@ AgPrice price_ag(
                         stall = pmax(stall, v);
                     }
                 }
+            } else if (xm) {
+                // GCL14 (DESIGN.md 2.109): mixed NoCs: each event at the later of its directions' counts, each direction
+                // at its own packet time (the link law per direction)
+                const double lkt = (FAB_LINK_C0 + FAB_LINK_CPB * double(pkt_b)) / (f * 1e3);
+                const double te0 = pmax(tdx[0] * sc, lkt), te1 = pmax(tdx[1] * sc, lkt);
+                const auto arr = gate_arrivals_x(Ktl, kb, rows0, 2, skv, tpp_f, fsx);
+                for (size_t j = 0; j < arr.size(); ++j) {
+                    const double nb = bub > 0.0 ? double(j / 3 + (j % 3 == 2 ? 1 : 0)) : 0.0;
+                    const double v = T0_US * sc + pmax(arr[j][0] * te0, arr[j][1] * te1) + nb * bub -
+                                     t0 * double(nkb + j) / double(4 * nkb);
+                    stall = pmax(stall, v);
+                }
             } else {
                 const auto arr = gate_arrivals(Ktl, kb, ilv, rows0, 2, skv, tpp_f);
                 for (size_t j = 0; j < arr.size(); ++j) {
@@ -1155,7 +1320,15 @@ AgPrice price_ag(
                     stall = pmax(stall, v);
                 }
             }
-            const double g = (gm || lk ? T0_US * sc + npk_f * tpe : (T0_US + npk_f * tp) * sc) + double(nkb * nfw) * bub;
+            double g = (gm || lk ? T0_US * sc + npk_f * tpe : (T0_US + npk_f * tp) * sc) + double(nkb * nfw) * bub;
+            if (xm) {  // GCL14: the busier direction's whole sequence
+                const double lkt = (FAB_LINK_C0 + FAB_LINK_CPB * double(pkt_b)) / (f * 1e3);
+                const uint32_t sg = skv ? *skv : (int64_t(rows0) * kb / (int64_t(tpp_f) * 2) >= SEGK_MIN_PKTS ? 0u : 1u);
+                const auto sq = xsplit_seq((ok && at == Mt && ends.size() <= 4) ? ends : std::vector<uint32_t>{Mt}, Ktl,
+                                           sg == 1 ? 1u : nkb, 2, tpp_f, fsx);
+                g = T0_US * sc + pmax(sq[0] * pmax(tdx[0] * sc, lkt), sq[1] * pmax(tdx[1] * sc, lkt)) +
+                    double(nkb * nfw) * bub;
+            }
             const double tot = pmax(t0 + stall, g) + (t_red - t0);
             // GCL3 (DESIGN.md 2.55): the TDP contour's clock at the matmul's busy core-cycles over the whole fused span
             // (a gather-bound call's matmul cores wait at their gates: the call's average activity, not the matmul's)
