@@ -562,13 +562,25 @@ std::optional<ResolvedCall> resolve_attempt(
         call.sharded_fallback = ShardedFallback::GroupLanes;
     }
     if (call.sharded_fallback.has_value()) {
+        // The DRAM copy keeps the input's padded width, while the interleaved kernels assume their layout's own.
+        const uint32_t C = input.logical_shape()[-1];
+        const uint32_t own_width = input.layout() == Layout::TILE ? tt::round_up(C, tt::constants::TILE_WIDTH) : C;
+        if (input.padded_shape()[-1] != own_width) {
+            throw std::invalid_argument(fmt::format(
+                "group_norm: this sharded input runs through a DRAM interleaved copy, which needs the width padding of "
+                "its layout only (logical C {}, padded width {}, expected {})",
+                C,
+                input.padded_shape()[-1],
+                own_width));
+        }
         // The prim below never sees a caller's output_tensor (the result is copied into it), so it is checked here
         // against the sharded call's own output spec.
         if (output_tensor.has_value()) {
             GroupNormDeviceOperation::validate_on_program_cache_miss(call.params, tensors);
         }
-        // The interleaved run on the input's DRAM copy: check_support on that copy passes whatever the sharded input
-        // passed. A caller's output_tensor stays live while that run's CBs are placed.
+        // The interleaved run on the input's DRAM copy: with the width padding checked above, check_support on that
+        // copy passes whatever the sharded input passed. A caller's output_tensor stays live while that run's CBs are
+        // placed.
         call.params.in_place = false;
         call.params.output_memory_config = ttnn::DRAM_MEMORY_CONFIG;
         call.params.out_l1 = false;
