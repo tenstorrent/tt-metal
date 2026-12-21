@@ -17,9 +17,8 @@ from loguru import logger
 from PIL import Image
 
 import ttnn
-from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.pipelines.events import log_event_section
-from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline, WanPipelineConfig
+from models.tt_dit.pipelines.wan.pipeline_wan import WanPipeline
 from models.tt_dit.pipelines.wan.pipeline_wan_i2v import ImagePrompt, WanPipelineI2V
 from models.tt_dit.pipelines.wan.quant_config import QuantConfig, set_quant_config
 from models.tt_dit.tests.dataset_eval.clip_encoder import CLIPEncoder
@@ -27,9 +26,10 @@ from models.tt_dit.utils import vbench_bundle
 from models.tt_dit.utils.vbench import assert_vbench_quality
 
 from ....utils.test import (
+    REQ_EXACT,
     line_params_req_exact_devices,
+    preset_row,
     ring_params_8k_req_exact_devices,
-    ring_params_req_exact_devices,
     skip_if_unsupported_num_links,
 )
 from .common import DEMO_PROMPT, check_first_frame_matches_seed, check_output_sanity, demo_image, vbench_scorer
@@ -117,26 +117,116 @@ VBENCH_THRESHOLDS = {
     [{"1": True, "0": False}.get(os.environ.get("NO_PROMPT"), False)],
 )
 @pytest.mark.parametrize(
-    "mesh_device, mesh_shape, sp_axis, tp_axis, num_links, dynamic_load, device_params, topology, is_fsdp, quant_config_name",
+    "mesh_device, device_params, pipeline_config, quant_config_name",
     [
-        [(2, 2), (2, 2), 0, 1, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, None],
-        [(2, 4), (2, 4), 1, 0, 2, True, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [(4, 8), (4, 8), 1, 0, 4, False, ring_params_req_exact_devices, ttnn.Topology.Ring, True, None],
-        [(4, 8), (4, 8), 1, 0, 2, False, line_params_req_exact_devices, ttnn.Topology.Linear, False, None],
-        [(4, 8), (4, 8), 1, 0, 2, False, ring_params_req_exact_devices, ttnn.Topology.Ring, False, None],
-        [(4, 32), (4, 32), 1, 0, 2, False, ring_params_8k_req_exact_devices, ttnn.Topology.Ring, False, None],
-        [(2, 4), (2, 4), 0, 1, 1, True, line_params_req_exact_devices, ttnn.Topology.Linear, True, "all_bf8_lofi"],
-    ],
-    ids=[
-        "2x2sp0tp1nl2_linear_is_fsdp1",
-        "2x4sp0tp1nl1_linear_is_fsdp1",
-        "2x4sp1tp0nl2_linear_is_fsdp0",  # BH on 2x4 with dynamic_load to avoid init-time DRAM OOM
-        "4x8sp1tp0nl4_ring_is_fsdp1",  # WH (ring) on 4x8
-        "4x8sp1tp0nl2_linear_is_fsdp0",  # BH (linear) on 4x8
-        "4x8sp1tp0nl2_ring_is_fsdp0",  # BH (ring) on 4x8
-        "4x32sp1tp0nl2_ring_is_fsdp0",  # BH (ring) on 4x32 quad galaxy
-        "2x4sp0tp1nl1_linear_is_fsdp1_bf8_lofi",  # FSDP on 2x4 with bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA
+        preset_row(WanPipeline, (2, 2), device=REQ_EXACT, extra=(None,), id="2x2sp0tp1nl2_linear_is_fsdp1"),
+        preset_row(
+            WanPipeline,
+            (2, 4),
+            device=REQ_EXACT,
+            config={
+                "sp_axis": 0,
+                "tp_axis": 1,
+                "num_links": 1,
+                "topology": ttnn.Topology.Linear,
+                "is_fsdp": True,
+                "dynamic_load": True,
+            },
+            extra=(None,),
+            id="2x4sp0tp1nl1_linear_is_fsdp1",
+        ),
+        # BH on 2x4 with dynamic_load to avoid init-time DRAM OOM
+        preset_row(
+            WanPipeline,
+            (2, 4),
+            device=REQ_EXACT,
+            config={
+                "sp_axis": 1,
+                "tp_axis": 0,
+                "num_links": 2,
+                "topology": ttnn.Topology.Linear,
+                "is_fsdp": False,
+                "dynamic_load": True,
+            },
+            extra=(None,),
+            id="2x4sp1tp0nl2_linear_is_fsdp0",
+        ),
+        preset_row(
+            WanPipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            config={
+                "sp_axis": 1,
+                "tp_axis": 0,
+                "num_links": 4,
+                "topology": ttnn.Topology.Ring,
+                "is_fsdp": True,
+                "dynamic_load": False,
+            },
+            extra=(None,),
+            id="4x8sp1tp0nl4_ring_is_fsdp1",
+        ),
+        preset_row(
+            WanPipeline,
+            (4, 8),
+            device=line_params_req_exact_devices,
+            config={
+                "sp_axis": 1,
+                "tp_axis": 0,
+                "num_links": 2,
+                "topology": ttnn.Topology.Linear,
+                "is_fsdp": False,
+                "dynamic_load": False,
+            },
+            extra=(None,),
+            id="4x8sp1tp0nl2_linear_is_fsdp0",
+        ),
+        preset_row(
+            WanPipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            config={
+                "sp_axis": 1,
+                "tp_axis": 0,
+                "num_links": 2,
+                "topology": ttnn.Topology.Ring,
+                "is_fsdp": False,
+                "dynamic_load": False,
+            },
+            extra=(None,),
+            id="4x8sp1tp0nl2_ring_is_fsdp0",
+        ),
+        preset_row(
+            WanPipeline,
+            (4, 32),
+            device=ring_params_8k_req_exact_devices,
+            config={
+                "sp_axis": 1,
+                "tp_axis": 0,
+                "num_links": 2,
+                "topology": ttnn.Topology.Ring,
+                "is_fsdp": False,
+                "dynamic_load": False,
+            },
+            extra=(None,),
+            id="4x32sp1tp0nl2_ring_is_fsdp0",
+        ),
+        # FSDP on 2x4 with bf8 weights+activations, LoFi linear, bf8 HiFi2 SDPA
+        preset_row(
+            WanPipeline,
+            (2, 4),
+            device=REQ_EXACT,
+            config={
+                "sp_axis": 0,
+                "tp_axis": 1,
+                "num_links": 1,
+                "topology": ttnn.Topology.Linear,
+                "is_fsdp": True,
+                "dynamic_load": True,
+            },
+            extra=("all_bf8_lofi",),
+            id="2x4sp0tp1nl1_linear_is_fsdp1_bf8_lofi",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -155,21 +245,19 @@ VBENCH_THRESHOLDS = {
 def test_pipeline_inference(
     vbench_after_device: list,  # first, so it is torn down after mesh_device
     mesh_device,
-    mesh_shape,
-    sp_axis,
-    tp_axis,
-    num_links,
-    dynamic_load,
-    topology,
+    pipeline_config,
     width,
     height,
-    is_fsdp,
     quant_config_name,
     model_type,
     no_prompt,
     request,
     tmp_path,
 ):
+    mesh_shape = tuple(mesh_device.shape)
+    topology = pipeline_config["topology"]
+    is_fsdp = pipeline_config["is_fsdp"]
+
     # The BH 4x8 ring and the bf8 LoFi rows were only brought up for T2V.
     if model_type == "i2v" and (
         quant_config_name is not None or (mesh_shape == (4, 8) and topology == ttnn.Topology.Ring and not is_fsdp)
@@ -179,7 +267,7 @@ def test_pipeline_inference(
     parent_mesh = mesh_device
     mesh_device = parent_mesh.create_submesh(ttnn.MeshShape(*mesh_shape))
 
-    skip_if_unsupported_num_links(mesh_device, num_links)
+    skip_if_unsupported_num_links(mesh_device, pipeline_config["num_links"])
 
     if (not is_fsdp) and (not ttnn.device.is_blackhole()):
         pytest.skip("FSDP=False unsupported on non-blackhole systems due to memory constraints")
@@ -211,31 +299,15 @@ def test_pipeline_inference(
         sampler_kwargs = {}
         default_seed = 42
 
-    h_factor = tuple(mesh_device.shape)[tp_axis]
-    w_factor = tuple(mesh_device.shape)[sp_axis]
-    parallel_config = DiTParallelConfig.from_tuples(cfg=(1, 0), sp=(w_factor, sp_axis), tp=(h_factor, tp_axis))
-    vae_parallel_config = VaeHWParallelConfig.from_tuples(height=(h_factor, tp_axis), width=(w_factor, sp_axis))
-    encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
-
-    pipeline = pipeline_cls(
-        device=mesh_device,
-        config=WanPipelineConfig.default(
-            mesh_shape=mesh_device.shape,
-            dit_parallel_config=parallel_config,
-            vae_parallel_config=vae_parallel_config,
-            encoder_parallel_config=encoder_parallel_config,
-            num_links=num_links,
-            dynamic_load=dynamic_load,
-            topology=topology,
-            is_fsdp=is_fsdp,
-            model_type=model_type,
-            checkpoint_name=(
-                "Wan-AI/Wan2.2-I2V-A14B-Diffusers" if model_type == "i2v" else "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
-            ),
-            height=height,
-            width=width,
-            num_frames=num_frames,
+    pipeline = pipeline_cls.create_pipeline(
+        mesh_device=mesh_device,
+        checkpoint_name=(
+            "Wan-AI/Wan2.2-I2V-A14B-Diffusers" if model_type == "i2v" else "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
         ),
+        height=height,
+        width=width,
+        num_frames=num_frames,
+        pipeline_config=pipeline_config,
     )
 
     if quant_config_name is not None:

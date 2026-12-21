@@ -22,7 +22,7 @@ from models.tt_dit.models.vae.vae_wan2_1 import WanVAEDecoderAdapter
 from models.tt_dit.parallel.config import DiTParallelConfig, EncoderParallelConfig, VaeHWParallelConfig
 from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.events import DenoiseStep, PipelineEventCallback, SectionEnd, SectionStart, null_callback
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin
+from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from models.tt_dit.pipelines.wan.dbcache import ExpertCacheRunner, WanDBCacheConfig
 from models.tt_dit.pipelines.wan.policy import served_resolutions
 from models.tt_dit.pipelines.wan.text_encoder import TextEncoder
@@ -50,72 +50,52 @@ _DEFAULT_CHECKPOINT = "Wan-AI/Wan2.2-T2V-A14B-Diffusers"
 _SPATIAL_BUCKETS_PER_FRAME = (1560, 3600)
 
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
-    (2, 4): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "num_links": 1,
-        "dynamic_load": True,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": True,
-    },
-    (4, 8): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 4,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Ring,
-        "is_fsdp": True,
-    },
+    (2, 2): dict(sp_axis=0, tp_axis=1, num_links=2, dynamic_load=False, topology=ttnn.Topology.Linear, is_fsdp=True),
+    (2, 4): dict(sp_axis=0, tp_axis=1, num_links=1, dynamic_load=True, topology=ttnn.Topology.Linear, is_fsdp=True),
+    (4, 8): dict(sp_axis=1, tp_axis=0, num_links=4, dynamic_load=False, topology=ttnn.Topology.Ring, is_fsdp=True),
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    (1, 4): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "num_links": 2,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": True,
-    },
-    (2, 2): {
-        "sp_axis": 0,
-        "tp_axis": 1,
-        "num_links": 2,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": True,
-        "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
-    },
-    (2, 4): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 2,
-        "dynamic_load": True,
-        "topology": ttnn.Topology.Linear,
-        "is_fsdp": False,
-        "vae_t_chunk_size": 7,
-    },
-    (4, 8): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 2,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Ring,
-        "is_fsdp": False,
-        "vae_t_chunk_size": None,  # full-T
-        "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
-    },
-    (4, 32): {
-        "sp_axis": 1,
-        "tp_axis": 0,
-        "num_links": 2,
-        "dynamic_load": False,
-        "topology": ttnn.Topology.Ring,
-        "is_fsdp": False,
-        "vae_t_chunk_size": None,
-        "spatial_buckets_per_frame": _SPATIAL_BUCKETS_PER_FRAME,
-        "sdpa_t_fracture_w_only": True,
-    },
+    (1, 4): dict(sp_axis=0, tp_axis=1, num_links=2, dynamic_load=False, topology=ttnn.Topology.Linear, is_fsdp=True),
+    (2, 2): dict(
+        sp_axis=0,
+        tp_axis=1,
+        num_links=2,
+        dynamic_load=False,
+        topology=ttnn.Topology.Linear,
+        is_fsdp=True,
+        served_spatial_buckets_per_frame=_SPATIAL_BUCKETS_PER_FRAME,
+    ),
+    (2, 4): dict(
+        sp_axis=1,
+        tp_axis=0,
+        num_links=2,
+        dynamic_load=True,
+        topology=ttnn.Topology.Linear,
+        is_fsdp=False,
+        vae_t_chunk_size=7,
+    ),
+    (4, 8): dict(
+        sp_axis=1,
+        tp_axis=0,
+        num_links=2,
+        dynamic_load=False,
+        topology=ttnn.Topology.Ring,
+        is_fsdp=False,
+        vae_t_chunk_size=None,  # full-T
+        served_spatial_buckets_per_frame=_SPATIAL_BUCKETS_PER_FRAME,
+    ),
+    (4, 32): dict(
+        sp_axis=1,
+        tp_axis=0,
+        num_links=2,
+        dynamic_load=False,
+        topology=ttnn.Topology.Ring,
+        is_fsdp=False,
+        vae_t_chunk_size=None,
+        served_spatial_buckets_per_frame=_SPATIAL_BUCKETS_PER_FRAME,
+        sdpa_t_fracture_w_only=True,
+    ),
 }
 
 
@@ -159,38 +139,39 @@ class WanPipelineConfig:
         cls,
         *,
         mesh_shape: ttnn.MeshShape,
-        topology: ttnn.Topology | None = None,
-        num_links: int | None = None,
+        sp_axis: int,
+        tp_axis: int,
+        topology: ttnn.Topology,
+        num_links: int,
         dit_parallel_config: DiTParallelConfig | None = None,
         encoder_parallel_config: EncoderParallelConfig | None = None,
         vae_parallel_config: VaeHWParallelConfig | None = None,
         boundary_ratio: float | None = None,
         expand_timesteps: bool = False,
-        dynamic_load: bool | None = None,
-        is_fsdp: bool | None = None,
+        dynamic_load: bool,
+        is_fsdp: bool,
         model_type: str = "t2v",
         vae_dtype: ttnn.DataType = ttnn.bfloat16,
-        vae_t_chunk_size: object = _UNSET,
-        sdpa_t_fracture_w_only: bool | None = None,
+        vae_t_chunk_size: int | None = 1,
+        sdpa_t_fracture_w_only: bool = False,
         height: int | None = None,
         width: int | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
         spatial_buckets_per_frame: Sequence[int] | None = None,
+        served_spatial_buckets_per_frame: Sequence[int] = (),
         num_frames: int = 81,
         cfg_enabled: bool = True,
         max_sequence_length: int = 512,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
         cache_config: WanDBCacheConfig | DBCacheConfig | None = _UNSET,
     ) -> WanPipelineConfig:
-        """The preset for ``mesh_shape``.
+        """The config from the settings `WanPipeline.get_pipeline_config` gives for ``mesh_shape``.
 
         ``height`` and ``width`` configure that single size, and ``resolutions`` a list of
         (width, height); otherwise the sizes `policy.served_resolutions` gives for the mesh apply.
-        The spatial buckets default to the preset's when those sizes apply, and to none otherwise.
+        The spatial buckets default to ``served_spatial_buckets_per_frame`` when those sizes apply, and to none
+        otherwise.
         """
-        preset_dict = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
-        preset = preset_dict.get(tuple(mesh_shape), {})
-
         if (height is None) != (width is None):
             msg = "pass both height and width, or neither"
             raise ValueError(msg)
@@ -202,7 +183,7 @@ class WanPipelineConfig:
         if resolutions is None:
             resolutions = served_resolutions(mesh_shape)
             if spatial_buckets_per_frame is None:
-                spatial_buckets_per_frame = preset.get("spatial_buckets_per_frame", ())
+                spatial_buckets_per_frame = served_spatial_buckets_per_frame
         if spatial_buckets_per_frame is None:
             spatial_buckets_per_frame = ()
         if not resolutions:
@@ -222,8 +203,6 @@ class WanPipelineConfig:
             boundary_ratio = 0.9 if model_type == "i2v" else 0.875
 
         if dit_parallel_config is None or vae_parallel_config is None or encoder_parallel_config is None:
-            sp_axis = preset["sp_axis"]
-            tp_axis = preset["tp_axis"]
             h_factor = tuple(mesh_shape)[tp_axis]
             w_factor = tuple(mesh_shape)[sp_axis]
             if dit_parallel_config is None:
@@ -237,27 +216,20 @@ class WanPipelineConfig:
             if encoder_parallel_config is None:
                 encoder_parallel_config = EncoderParallelConfig.from_tuple((h_factor, tp_axis))
 
-        if vae_t_chunk_size is _UNSET:
-            vae_t_chunk_size = preset.get("vae_t_chunk_size", 1)
-
         return cls(
-            topology=topology if topology is not None else preset["topology"],
-            num_links=num_links if num_links is not None else preset["num_links"],
+            topology=topology,
+            num_links=num_links,
             dit_parallel_config=dit_parallel_config,
             encoder_parallel_config=encoder_parallel_config,
             vae_parallel_config=vae_parallel_config,
             boundary_ratio=boundary_ratio,
             expand_timesteps=expand_timesteps,
-            dynamic_load=dynamic_load if dynamic_load is not None else preset["dynamic_load"],
-            is_fsdp=is_fsdp if is_fsdp is not None else preset["is_fsdp"],
+            dynamic_load=dynamic_load,
+            is_fsdp=is_fsdp,
             model_type=model_type,
             vae_dtype=vae_dtype,
             vae_t_chunk_size=vae_t_chunk_size,
-            sdpa_t_fracture_w_only=(
-                sdpa_t_fracture_w_only
-                if sdpa_t_fracture_w_only is not None
-                else preset.get("sdpa_t_fracture_w_only", False)
-            ),
+            sdpa_t_fracture_w_only=sdpa_t_fracture_w_only,
             resolutions=tuple((w, h) for w, h in resolutions),
             spatial_buckets_per_frame=tuple(spatial_buckets_per_frame),
             num_frames=num_frames,
@@ -321,11 +293,25 @@ class WanPipeline(PipelineAPIMixin):
     """
 
     @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's settings for `WanPipelineConfig.default`, with `overrides` on top."""
+        presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        if tuple(mesh_shape) not in presets:
+            raise ValueError(f"{cls.__name__} has no preset for a {tuple(mesh_shape)} mesh")
+        return {**presets[tuple(mesh_shape)], **overrides}
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        # The presets run Ring on 4x8 and 4x32 and Linear on every other shape.
+        topology = ttnn.Topology.Ring if tuple(mesh_shape) in ((4, 8), (4, 32)) else ttnn.Topology.Linear
+        return with_device_overrides(fabric_params(mesh_shape, topology), overrides)
+
+    @classmethod
     def _config_overrides(cls) -> dict[str, object]:
         """`WanPipelineConfig.default` fields this variant pins, keyed by argument name.
 
         A variant overrides this instead of reimplementing `create_pipeline`, and layers on
-        top via ``{**super()._config_overrides(), ...}``. A caller's `config_overrides` wins
+        top via ``{**super()._config_overrides(), ...}``. The caller's `pipeline_config` wins
         over anything returned here.
         """
         return {"model_type": "t2v", "checkpoint_name": _DEFAULT_CHECKPOINT}
@@ -342,15 +328,19 @@ class WanPipeline(PipelineAPIMixin):
         num_frames: int = 81,
         cfg_enabled: bool = True,
         max_sequence_length: int = 512,
+        pipeline_config: dict | None = None,
         config_overrides: dict[str, object] | None = None,
     ) -> WanPipelineConfig:
-        """The config this variant runs by default, with `config_overrides` layered on top.
+        """The config this variant runs: `_config_overrides`, then `pipeline_config`, then `config_overrides`.
 
-        `config_overrides` takes any `WanPipelineConfig.default` keyword. Pair this with a
-        direct constructor call to build a variant whose `__init__` takes more than the
-        arguments `create_pipeline` knows about.
+        `pipeline_config` is `get_pipeline_config(mesh_shape)` unless given; any other `WanPipelineConfig.default`
+        keyword goes in it or in `config_overrides` (main's keyword, which callers such as the server still pass).
+        Pair this with a direct constructor call to build a variant whose `__init__` takes more than the arguments
+        `create_pipeline` knows about.
         """
-        overrides = {**cls._config_overrides(), **(config_overrides or {})}
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
+        overrides = {**cls._config_overrides(), **pipeline_config, **(config_overrides or {})}
         if checkpoint_name is not None:
             overrides["checkpoint_name"] = checkpoint_name
         return WanPipelineConfig.default(
@@ -376,6 +366,7 @@ class WanPipeline(PipelineAPIMixin):
         num_frames: int = 81,
         cfg_enabled: bool = True,
         max_sequence_length: int = 512,
+        pipeline_config: dict | None = None,
         config_overrides: dict[str, object] | None = None,
         scheduler: SchedulerMixin | None = None,
         run_warmup: bool = True,
@@ -395,6 +386,7 @@ class WanPipeline(PipelineAPIMixin):
             num_frames=num_frames,
             cfg_enabled=cfg_enabled,
             max_sequence_length=max_sequence_length,
+            pipeline_config=pipeline_config,
             config_overrides=config_overrides,
         )
         return pipeline_class_(
