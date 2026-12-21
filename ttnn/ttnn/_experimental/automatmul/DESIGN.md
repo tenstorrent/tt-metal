@@ -18037,6 +18037,8 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     p5i4: 35.59 / 35.59 against BANDS 42.26 / 42.26 (0.842), the head's p5i1 44.93 / 44.93 (0.792). The six cover cells
     where only the free variant moves measure the same configuration in new and old at 0.988-1.011 (one pass up to 1.011):
     the run-to-run spread of the m256 bf4 16-row class, the size of ABBA #1's free-slice over (1.008).
+    Power-sampler lock check (QB2 sustained periods can lock to k x 250.2 us): no arm of the probe or either ABBA (354
+    values >= 150 us) nor REL4Q's two cells lies within 0.4 sqrt(k) us of a multiple, so the sustained times compare.
   - **Galaxy ABBA 300739 (b984041ef41, 32 moves) and the exabox fw 19.17 two-cell run 300831: pending (scratchpad/tiny18/HANDOFF.md).**
   - **Gates (head 1128c01761e vs b984041ef41; scratchpad/tiny18/gates_t18d.log, audits_t18d.log).** 332 / 498: 0 moves,
     determinism 0 / 0, planning <= 0.074 s warm / 0.0725 s cold single-thread (head 0.0708; machine load ~20), the moved
