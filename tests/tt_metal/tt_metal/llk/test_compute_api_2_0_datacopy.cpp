@@ -22,12 +22,12 @@
 // _mix: S7 at 32-bit Dest, in0 Float32 (unpack-to-dest, packed to Float16_b, low halves zero so it is exact) then in1
 // Float16_b (SrcA path) after a startup that set the SrcB unpacker to Float32. Quasar-only.
 
-#include "quasar_2_0_test_common.hpp"
+#include "compute_api_2_0_test_common.hpp"
 
 namespace tt::tt_metal {
 namespace {
 
-using namespace quasar_2_0;
+using namespace compute_api_2_0;
 
 struct CopyCase {
     std::uint32_t s;  // sync case S1..S8; S12-S14 early returns

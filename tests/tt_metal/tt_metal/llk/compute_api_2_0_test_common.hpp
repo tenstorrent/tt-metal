@@ -7,7 +7,7 @@
 // Float16_b 32x32 tiles (Float32 with ProgramIo::fp32_l1).
 // Outputs are pre-filled with a sentinel so a skipped section shows as a wrong tile. ProgramIo::threads / pattern /
 // readers / writers set multi-thread DFB topologies. It also drives the Blackhole 2.0 datacopy suite
-// (test_quasar_2_0_datacopy.cpp).
+// (test_compute_api_2_0_datacopy.cpp).
 // ProgramIo::lta: no DM kernels and no DFBs; every input and output is a resident L1 tensor (one shard on the node)
 // bound to the compute kernel as tensor::in<i> / tensor::out<i>, read through LocalTensorAccessor::operand<>().
 // ProgramIo::mid_depth: a compute self-loop DFB `mid` (pack -> unpack inside the compute kernel), bound as producer
@@ -37,7 +37,7 @@
 #include "impl/program/program_impl.hpp"
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
-namespace tt::tt_metal::quasar_2_0 {
+namespace tt::tt_metal::compute_api_2_0 {
 
 constexpr std::uint32_t TILE_ELEMS = 1024;
 constexpr std::uint32_t TILE_BYTES = TILE_ELEMS * 2;  // Float16_b
@@ -370,4 +370,4 @@ inline std::uint32_t dest_capacity(bool full_sync, bool fp32_dest) {
     return (full_sync ? 16 : 8) / (fp32_dest ? 2 : 1);
 }
 
-}  // namespace tt::tt_metal::quasar_2_0
+}  // namespace tt::tt_metal::compute_api_2_0
