@@ -1,0 +1,94 @@
+main 82007d7cce7  ubb_layout col  init_helpers crosscheck {'create_gate_weights_256_9012': True, 'create_gate_weights_896_6079': True, 'create_gate_weights_896_6081': True, 'global_expert_idx_table_8x4_256': True, 'global_expert_idx_table_8x4_896': True, 'global_expert_idx_table_4x4_896': True, 'imported': True, 'block_order_perm_8x4_256': True, 'block_order_perm_8x4_896': True, 'block_order_perm_4x4_896': True}
+
+### glm53_l6: E=256 top-k=8 n_group=1 topk_group=1 sigmoid route_scale=2.5
+crosscheck vs repo gate: {'normal/zero_bias': (True, 100.0), 'normal/repo_bias': (True, 100.0), 'normal/hot_chip7_2xmin': (True, 100.0), 'rmsnorm/zero_bias': (True, 100.0), 'rmsnorm/repo_bias': (True, 100.0), 'rmsnorm/hot_chip7_2xmin': (True, 100.0)} imported True
+
+glm53_l6 8x4 (chunk 5120, 8 experts/chip, capacity 5120)
+shape           B used  contain%  chip max/mean  max exp load/cap               weights  verdict
+------------------------------------------------------------------------------------------------
+avg/normal           0         -          1.066          203/5120             bias-free  5 seeds, worst; per-UBB max/mean 1.039
+avg/rmsnorm          0         -          1.352          492/5120             bias-free  5 seeds, worst; per-UBB max/mean 1.075
+hot-chip0        1.894     100.0          1.000         5120/5120    sum=2.50 max=0.967  PASS (B*=0.947, rows on chip 40960)
+hot-chip7        1.929     100.0          1.000         5120/5120    sum=2.50 max=0.921  PASS (B*=0.965, rows on chip 40960)
+hot-chip31       1.908     100.0          1.000         5120/5120    sum=2.50 max=0.932  PASS (B*=0.954, rows on chip 40960)
+hot-ubb0         0.652     100.0          1.019          700/5120    sum=2.50 max=0.413  PASS (B*=0.326, rows on chip 5219)
+hot-ubb3         0.699     100.0          1.025          692/5120    sum=2.50 max=0.397  PASS (B*=0.349, rows on chip 5247)
+in-hot-set fidelity (token picks == router's own top-k inside the hot set, %; device / bf16), hot-chip0 normal:
+   B=2xmin: 100.0/100.0 (unused 0/0)  B=1.0: 100.0/100.0 (unused 0/0)  B=2.0: 100.0/100.0 (unused 0/0)  B=16.0: 100.0/100.0 (unused 0/0)  B=1024.0: 100.0/100.0 (unused 0/0)
+   per-token control: {'bias_on_chips': [0, 31], 'tokens_all_on_chip_a_pct': 0.0, 'tokens_all_on_chip_b_pct': 0.0, 'tokens_split_pct': 100.0}
+
+glm53_l6 4x4 (chunk 2560, 16 experts/chip, capacity 2560)
+shape           B used  contain%  chip max/mean  max exp load/cap               weights  verdict
+------------------------------------------------------------------------------------------------
+avg/normal           0         -          1.066          108/2560             bias-free  5 seeds, worst; per-UBB max/mean 1.040
+avg/rmsnorm          0         -          1.229          286/2560             bias-free  5 seeds, worst; per-UBB max/mean 1.080
+hot-chip0        1.344     100.0          1.043         1335/2560    sum=2.50 max=0.526  PASS (B*=0.672, rows on chip 20480)
+hot-chip7        1.332     100.0          1.038         1329/2560    sum=2.50 max=0.549  PASS (B*=0.666, rows on chip 20480)
+hot-chip15       1.396     100.0          1.044         1336/2560    sum=2.50 max=0.553  PASS (B*=0.698, rows on chip 20480)
+hot-ubb0         0.637     100.0          1.004          350/2560    sum=2.50 max=0.413  PASS (B*=0.318, rows on chip 5139)
+hot-ubb3         0.699     100.0          1.017          354/2560    sum=2.50 max=0.397  PASS (B*=0.349, rows on chip 5208)
+in-hot-set fidelity (token picks == router's own top-k inside the hot set, %; device / bf16), hot-chip0 normal:
+   B=2xmin: 100.0/94.5 (unused 0/0)  B=1.0: 100.0/94.5 (unused 0/0)  B=2.0: 100.0/90.5 (unused 0/0)  B=16.0: 99.7/45.6 (unused 0/0)  B=1024.0: 82.1/0.0 (unused 0/6)
+   per-token control: {'bias_on_chips': [0, 15], 'tokens_all_on_chip_a_pct': 0.078125, 'tokens_all_on_chip_b_pct': 0.1171875, 'tokens_split_pct': 99.8046875}
+
+### k31_l1: E=896 top-k=16 n_group=1 topk_group=1 sigmoid route_scale=1.0
+crosscheck vs repo gate: {'normal/zero_bias': (True, 100.0), 'normal/repo_bias': (True, 100.0), 'normal/hot_chip7_2xmin': (True, 100.0), 'rmsnorm/zero_bias': (True, 98.4), 'rmsnorm/repo_bias': (True, 99.2), 'rmsnorm/hot_chip7_2xmin': (True, 100.0)} imported True
+
+k31_l1 8x4 (chunk 5120, 28 experts/chip, capacity 5120)
+shape           B used  contain%  chip max/mean  max exp load/cap               weights  verdict
+------------------------------------------------------------------------------------------------
+avg/normal           0         -          1.060          134/5120             bias-free  5 seeds, worst; per-UBB max/mean 1.011
+avg/rmsnorm          0         -          1.358          829/5120             bias-free  5 seeds, worst; per-UBB max/mean 1.058
+hot-chip0        1.381     100.0          1.023         2993/5120    sum=1.00 max=0.111  PASS (B*=0.691, rows on chip 81920)
+hot-chip7        1.443     100.0          1.019         2981/5120    sum=1.00 max=0.113  PASS (B*=0.721, rows on chip 81920)
+hot-chip31       1.371     100.0          1.018         2979/5120    sum=1.00 max=0.113  PASS (B*=0.685, rows on chip 81920)
+hot-ubb0         0.493     100.0          1.023          419/5120    sum=1.00 max=0.073  PASS (B*=0.246, rows on chip 10471)
+hot-ubb3         0.489     100.0          1.015          426/5120    sum=1.00 max=0.074  PASS (B*=0.245, rows on chip 10396)
+in-hot-set fidelity (token picks == router's own top-k inside the hot set, %; device / bf16), hot-chip0 normal:
+   B=2xmin: 99.8/91.1 (unused 0/0)  B=1.0: 99.8/91.2 (unused 0/0)  B=2.0: 99.7/84.2 (unused 0/0)  B=16.0: 98.0/27.8 (unused 0/0)  B=1024.0: 26.4/0.0 (unused 0/9)
+   per-token control: {'bias_on_chips': [0, 31], 'tokens_all_on_chip_a_pct': 0.0, 'tokens_all_on_chip_b_pct': 0.0, 'tokens_split_pct': 100.0}
+
+k31_l1 4x4 (chunk 2560, 56 experts/chip, capacity 2560)
+shape           B used  contain%  chip max/mean  max exp load/cap               weights  verdict
+------------------------------------------------------------------------------------------------
+avg/normal           0         -          1.048           74/2560             bias-free  5 seeds, worst; per-UBB max/mean 1.015
+avg/rmsnorm          0         -          1.234          397/2560             bias-free  5 seeds, worst; per-UBB max/mean 1.069
+hot-chip0        0.915     100.0          1.066          780/2560    sum=1.00 max=0.092  PASS (B*=0.458, rows on chip 40960)
+hot-chip7        0.945     100.0          1.061          776/2560    sum=1.00 max=0.089  PASS (B*=0.473, rows on chip 40960)
+hot-chip15       1.007     100.0          1.094          800/2560    sum=1.00 max=0.091  PASS (B*=0.504, rows on chip 40960)
+hot-ubb0         0.474     100.0          1.011          216/2560    sum=1.00 max=0.073  PASS (B*=0.237, rows on chip 10354)
+hot-ubb3         0.465     100.0          1.008          213/2560    sum=1.00 max=0.074  PASS (B*=0.232, rows on chip 10320)
+in-hot-set fidelity (token picks == router's own top-k inside the hot set, %; device / bf16), hot-chip0 normal:
+   B=2xmin: 99.6/80.2 (unused 0/0)  B=1.0: 99.6/81.8 (unused 0/0)  B=2.0: 99.4/71.2 (unused 0/0)  B=16.0: 95.0/11.6 (unused 0/0)  B=1024.0: 14.1/0.0 (unused 0/38)
+   per-token control: {'bias_on_chips': [0, 15], 'tokens_all_on_chip_a_pct': 0.0, 'tokens_all_on_chip_b_pct': 0.0, 'tokens_split_pct': 100.0}
+
+### k31_l3: E=896 top-k=16 n_group=1 topk_group=1 sigmoid route_scale=1.0
+crosscheck vs repo gate: {'normal/zero_bias': (True, 100.0), 'normal/repo_bias': (True, 98.4), 'normal/hot_chip7_2xmin': (True, 100.0), 'rmsnorm/zero_bias': (True, 98.4), 'rmsnorm/repo_bias': (True, 100.0), 'rmsnorm/hot_chip7_2xmin': (True, 100.0)} imported True
+
+k31_l3 8x4 (chunk 5120, 28 experts/chip, capacity 5120)
+shape           B used  contain%  chip max/mean  max exp load/cap               weights  verdict
+------------------------------------------------------------------------------------------------
+avg/normal           0         -          1.050          129/5120             bias-free  5 seeds, worst; per-UBB max/mean 1.011
+avg/rmsnorm          0         -          1.296          523/5120             bias-free  5 seeds, worst; per-UBB max/mean 1.053
+hot-chip0        1.392     100.0          1.030         3013/5120    sum=1.00 max=0.114  PASS (B*=0.696, rows on chip 81920)
+hot-chip7        1.418     100.0          1.024         2996/5120    sum=1.00 max=0.113  PASS (B*=0.709, rows on chip 81920)
+hot-chip31       1.408     100.0          1.029         3010/5120    sum=1.00 max=0.114  PASS (B*=0.704, rows on chip 81920)
+hot-ubb0         0.494     100.0          1.010          426/5120    sum=1.00 max=0.074  PASS (B*=0.247, rows on chip 10348)
+hot-ubb3         0.464     100.0          1.008          421/5120    sum=1.00 max=0.073  PASS (B*=0.232, rows on chip 10319)
+in-hot-set fidelity (token picks == router's own top-k inside the hot set, %; device / bf16), hot-chip0 normal:
+   B=2xmin: 99.9/90.5 (unused 0/0)  B=1.0: 99.9/90.6 (unused 0/0)  B=2.0: 99.8/83.1 (unused 0/0)  B=16.0: 98.0/26.7 (unused 0/0)  B=1024.0: 26.8/0.0 (unused 0/9)
+   per-token control: {'bias_on_chips': [0, 31], 'tokens_all_on_chip_a_pct': 0.0, 'tokens_all_on_chip_b_pct': 0.0, 'tokens_split_pct': 100.0}
+
+k31_l3 4x4 (chunk 2560, 56 experts/chip, capacity 2560)
+shape           B used  contain%  chip max/mean  max exp load/cap               weights  verdict
+------------------------------------------------------------------------------------------------
+avg/normal           0         -          1.043           71/2560             bias-free  5 seeds, worst; per-UBB max/mean 1.020
+avg/rmsnorm          0         -          1.179          319/2560             bias-free  5 seeds, worst; per-UBB max/mean 1.065
+hot-chip0        1.034     100.0          1.064          778/2560    sum=1.00 max=0.089  PASS (B*=0.517, rows on chip 40960)
+hot-chip7        0.919     100.0          1.054          771/2560    sum=1.00 max=0.087  PASS (B*=0.460, rows on chip 40960)
+hot-chip15       0.945     100.0          1.050          768/2560    sum=1.00 max=0.088  PASS (B*=0.472, rows on chip 40960)
+hot-ubb0         0.450     100.0          1.022          231/2560    sum=1.00 max=0.074  PASS (B*=0.225, rows on chip 10464)
+hot-ubb3         0.456     100.0          1.012          229/2560    sum=1.00 max=0.073  PASS (B*=0.228, rows on chip 10361)
+in-hot-set fidelity (token picks == router's own top-k inside the hot set, %; device / bf16), hot-chip0 normal:
+   B=2xmin: 99.7/80.9 (unused 0/0)  B=1.0: 99.6/80.9 (unused 0/0)  B=2.0: 99.2/70.6 (unused 0/0)  B=16.0: 95.8/11.1 (unused 0/0)  B=1024.0: 13.9/0.0 (unused 0/38)
+   per-token control: {'bias_on_chips': [0, 15], 'tokens_all_on_chip_a_pct': 0.0, 'tokens_all_on_chip_b_pct': 0.0, 'tokens_split_pct': 100.0}
