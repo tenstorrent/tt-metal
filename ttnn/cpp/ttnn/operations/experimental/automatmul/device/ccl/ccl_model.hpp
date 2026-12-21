@@ -96,6 +96,8 @@ inline constexpr double XAG_RD_INS4R = 199, XAG_RD_CMD_INS4R = 14.75;
 // worker's 2 own : 1 forwarded packets: 124.3 / 156.3 of 163 = 130), and each further NoC1 command per tile as before
 // (the two forms count the same 35 per packet for the 2 extra commands)
 inline constexpr double XAG_RD_INS2R = 130, XAG_RD_CMD_INS2R = 25;
+// GCL13 (DESIGN.md 2.109): price_ag's in0 K block search bound under kbw_free (tiles; the weight's kbw is always searched)
+inline constexpr uint32_t KFREE_IBW_MAX = 16;
 
 // the gather's tiles per packet: 4 where 4 x-tiles fit the payload (bf8_b, bf4_b), every sub-block's tile count is a
 // multiple of 4 (each row chunk's rows x kbw) and the gather is store-and-forward (the multicast gather keeps 2: its
@@ -282,6 +284,9 @@ struct Plan2DArgs {
     // and the gather's gate cores in row 0 of a transposed grid)
     bool tr = false;
     bool tr_only = false;  // GCL6: transposed candidates only (CandKw::tr_only; none where tr is refused)
+    // GCL13 (DESIGN.md 2.109): plan_2d_multi only: this args' plan is args alias_of's searches restricted to this args'
+    // ibws (a subset of alias_of's), chosen by the same rule; no search of its own (-1: searched)
+    int alias_of = -1;
 };
 std::optional<Plan2D> plan_2d(const WeightLayout& w, const cost::CostEpi& epi, uint32_t S, const Plan2DArgs& a);
 // GCL8 (DESIGN.md 2.80): plan_2d for several args at once, every (args, ibw) search on its own thread (up to

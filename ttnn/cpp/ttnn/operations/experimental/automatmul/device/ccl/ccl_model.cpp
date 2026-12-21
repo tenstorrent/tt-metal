@@ -464,6 +464,9 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
     };
     std::vector<Job> jobs;
     for (size_t i = 0; i < as.size(); ++i) {
+        if (as[i].alias_of >= 0) {
+            continue;  // GCL13: chosen from its alias's searches below
+        }
         const auto kw = plan_kw(w, epi, as[i]);
         if (!kw) {
             continue;
@@ -526,23 +529,33 @@ std::vector<std::optional<Plan2D>> plan_2d_multi(
         x.join();
     }
     std::vector<std::optional<Plan2D>> out(as.size());
-    for (auto& j : jobs) {
-        auto& best = out[j.i];
-        const auto& r = j.r;
-        if (!r) {
-            continue;
-        }
-        if (as[j.i].min_blocks >= 3) {
-            bool all = true;
-            for (const auto& c : r->second) {
-                all = all && c.cfg.l1acc;
-            }
-            if (!all) {
+    for (size_t i = 0; i < as.size(); ++i) {
+        // GCL13: an alias takes its source's jobs whose ibw it lists, in the same order and by the same rule
+        const int src = as[i].alias_of >= 0 ? as[i].alias_of : int(i);
+        auto& best = out[i];
+        for (auto& j : jobs) {
+            if (int(j.i) != src) {
                 continue;
             }
-        }
-        if (!best || r->first < best->t) {
-            best = Plan2D{r->first, r->second};
+            if (as[i].alias_of >= 0 && std::find(as[i].ibws.begin(), as[i].ibws.end(), j.ibw) == as[i].ibws.end()) {
+                continue;
+            }
+            const auto& r = j.r;
+            if (!r) {
+                continue;
+            }
+            if (as[i].min_blocks >= 3) {
+                bool all = true;
+                for (const auto& c : r->second) {
+                    all = all && c.cfg.l1acc;
+                }
+                if (!all) {
+                    continue;
+                }
+            }
+            if (!best || r->first < best->t) {
+                best = Plan2D{r->first, r->second};
+            }
         }
     }
     return out;
@@ -889,7 +902,9 @@ AgPrice price_ag(
                        debug::get_or("CCL_KBWF", "1") != "0";
     std::vector<uint32_t> ibws;
     for (uint32_t d : divisors(kfree ? Ktl : kbw)) {
-        if ((kfree ? Ktl : kbw) % d == 0) {
+        // GCL13: under kfree every in0 K block of the slice up to max(KFREE_IBW_MAX, kbw) tiles (planning time: each
+        // ibw is one cost2d search per orientation)
+        if ((kfree ? Ktl : kbw) % d == 0 && (!kfree || d <= std::max(KFREE_IBW_MAX, kbw))) {
             ibws.push_back(d);
         }
     }
@@ -912,6 +927,24 @@ AgPrice price_ag(
         at.tr_only = true;
         as.push_back(at);
     }
+    // GCL13 (DESIGN.md 2.109): under kfree the weight's own ibws (divisors of kbw) are priced too, before the full set:
+    // the same searches restricted (plan_2d_multi alias_of, no search of their own), so the head's plans and kbw stay
+    // candidates (the fused price never above the head's) and a tie keeps them
+    const size_t nas = as.size();
+    if (kfree) {
+        std::vector<uint32_t> hib;
+        for (uint32_t d : divisors(kbw)) {
+            if (kbw % d == 0) {
+                hib.push_back(d);
+            }
+        }
+        for (size_t i = 0; i < nas; ++i) {
+            Plan2DArgs h = as[i];
+            h.ibws = hib;
+            h.alias_of = int(i);
+            as.push_back(h);
+        }
+    }
     double t_full = INF;
     auto ps = plan_2d_multi(w, epi, S, as, [&] {
         try {
@@ -924,6 +957,14 @@ AgPrice price_ag(
     std::optional<Plan2D> p_tr;
     if (tr_ok) {
         p_tr = std::move(ps[1]);
+    }
+    // GCL13: the head-ibw plans (kfree), each orientation's
+    std::optional<Plan2D> p_hb, p_ht;
+    if (kfree) {
+        p_hb = std::move(ps[nas]);
+        if (tr_ok) {
+            p_ht = std::move(ps[nas + 1]);
+        }
     }
     // GCL5-FB (device checks): CCL_TR=2 prices the transposed plan only where one exists (the untransposed otherwise)
     if (tr_ok && p_tr && debug::get_or("CCL_TR", "1") == "2") {
@@ -1142,8 +1183,51 @@ AgPrice price_ag(
         const Plan2D* p;
         bool one;
     };
-    const std::vector<Cand> cands{{&*p_best, false}, {p_tr ? &*p_tr : nullptr, false}, {p_one ? &*p_one : nullptr, true},
-                                  {p_one_t ? &*p_one_t : nullptr, true}};
+    // GCL13 (DESIGN.md 2.109): under kfree the head-ibw plans first (a tie keeps them); a plan equal to one already
+    // listed is not priced twice. Their one-chunk plans are not searched (the full set's are)
+    std::vector<Cand> cands;
+    auto same = [](const Plan2D& x, const Plan2D& y) {
+        if (x.t != y.t || x.chunks.size() != y.chunks.size()) {
+            return false;
+        }
+        for (size_t i = 0; i < x.chunks.size(); ++i) {
+            const auto &a1 = x.chunks[i].cfg, &b1 = y.chunks[i].cfg;
+            if (a1.ibw != b1.ibw || a1.tr != b1.tr || a1.grid_x != b1.grid_x || a1.grid_y != b1.grid_y ||
+                x.chunks[i].Mt != y.chunks[i].Mt || x.chunks[i].Nt != y.chunks[i].Nt) {
+                return false;
+            }
+        }
+        return true;
+    };
+    auto add_cand = [&](const std::optional<Plan2D>& p, bool one) {
+        const Plan2D* q = p ? &*p : nullptr;
+        if (q != nullptr) {
+            for (const auto& c : cands) {
+                if (c.p != nullptr && same(*c.p, *q)) {
+                    q = nullptr;
+                    break;
+                }
+            }
+        }
+        cands.push_back({q, one});
+    };
+    // (CCL_TR=2 / the untransposed fallback moved p_tr into p_best above: the head-ibw plans follow the same moves)
+    if (kfree && tr_ok && p_ht && debug::get_or("CCL_TR", "1") == "2") {
+        p_hb = std::move(p_ht);
+        p_ht.reset();
+    }
+    if (kfree && !p_hb) {
+        p_hb = p_ht;
+        p_ht.reset();
+    }
+    if (kfree) {
+        add_cand(p_hb, false);
+        add_cand(p_ht, false);
+    }
+    add_cand(p_best, false);
+    add_cand(p_tr, false);
+    add_cand(p_one, true);
+    add_cand(p_one_t, true);
     std::vector<bool> mcs;
     for (const bool mc : {false, true}) {
         if (mc ? kinds.mc : kinds.sf) {
