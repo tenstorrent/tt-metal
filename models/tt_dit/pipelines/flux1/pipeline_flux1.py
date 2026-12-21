@@ -51,11 +51,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
     (4, 8): dict(sp=(4, 0), tp=(8, 1), encoder_tp=(4, 0), vae_tp=(4, 0), num_links=2, topology=ttnn.Topology.Linear),
 }
 
-# The trace region tt-inference-server opens each served mesh with (34541598 is its default); other shapes get the
-# tests' 50 MB. Blackhole 2x2 is served as P300X2 (51 MB) and P150X4 (34541598); this takes the larger.
-_TRACE_REGION_WH = {(2, 4): 34541598, (4, 8): 34541598}
-_TRACE_REGION_BH = {(1, 2): 51000000, (2, 2): 51000000, (2, 4): 34541598}
-
 
 @dataclass(frozen=True, kw_only=True)
 class Flux1PipelineConfig:
@@ -122,10 +117,9 @@ class Flux1Pipeline(PipelineAPIMixin):
     def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None) -> dict:
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_shape)
-        trace_regions = _TRACE_REGION_BH if ttnn.device.is_blackhole() else _TRACE_REGION_WH
         return {
             "l1_small_size": 32768,
-            "trace_region_size": trace_regions.get(tuple(mesh_shape), 50000000),
+            "trace_region_size": 50_000_000,
             **fabric_params(mesh_shape, pipeline_config["topology"]),
         }
 
