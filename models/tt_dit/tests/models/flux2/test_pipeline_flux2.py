@@ -26,23 +26,50 @@ from ....utils.test import REQ_EXACT, preset_row, skip_if_unsupported_num_links
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_config, variant, num_inference_steps, traced",
     [
-        preset_row(Flux2Pipeline, (2, 2), device=REQ_EXACT, extra=("dev", 12, False)),
-        preset_row(Flux2Pipeline, (1, 8), device=REQ_EXACT, extra=("dev", 12, False)),
+        preset_row(
+            Flux2Pipeline,
+            (2, 2),
+            device=REQ_EXACT,
+            extra=("dev", 12, False),
+            id="dev-2x2sp0tp1vaetp1nl2_linear_is_fsdp1",
+        ),
+        preset_row(
+            Flux2Pipeline,
+            (1, 8),
+            device=REQ_EXACT,
+            extra=("dev", 12, False),
+            id="dev-1x8sp0tp1vaetp1nl1_linear_is_fsdp0",
+        ),
         # Four links (the preset has two) and FSDP.
         preset_row(
-            Flux2Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 4, "is_fsdp": True}, extra=("dev", 12, True)
+            Flux2Pipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            config={"num_links": 4, "is_fsdp": True},
+            extra=("dev", 12, True),
+            id="dev-4x8sp0tp1vaetp0nl4_linear_is_fsdp1",
         ),
-        preset_row(Flux2Pipeline, (4, 8), device=REQ_EXACT, extra=("dev", 12, True)),
-        preset_row(Flux2KleinPipeline, (2, 2), device=REQ_EXACT, extra=("klein-4B", 4, True)),
-        preset_row(Flux2KleinPipeline, (4, 8), device=REQ_EXACT, extra=("klein-4B", 4, True)),
-    ],
-    ids=[
-        "dev-2x2sp0tp1vaetp1nl2_linear_is_fsdp1",
-        "dev-1x8sp0tp1vaetp1nl1_linear_is_fsdp0",
-        "dev-4x8sp0tp1vaetp0nl4_linear_is_fsdp1",
-        "dev-4x8sp0tp1vaetp0nl2_linear_is_fsdp0",
-        "klein-4B-2x2sp0tp1vaetp1nl2_linear_is_fsdp0",
-        "klein-4B-4x8sp0tp1vaetp0nl2_linear_is_fsdp0",
+        preset_row(
+            Flux2Pipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            extra=("dev", 12, True),
+            id="dev-4x8sp0tp1vaetp0nl2_linear_is_fsdp0",
+        ),
+        preset_row(
+            Flux2KleinPipeline,
+            (2, 2),
+            device=REQ_EXACT,
+            extra=("klein-4B", 4, True),
+            id="klein-4B-2x2sp0tp1vaetp1nl2_linear_is_fsdp0",
+        ),
+        preset_row(
+            Flux2KleinPipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            extra=("klein-4B", 4, True),
+            id="klein-4B-4x8sp0tp1vaetp0nl2_linear_is_fsdp0",
+        ),
     ],
     indirect=["mesh_device", "device_params"],
 )
@@ -121,11 +148,10 @@ def test_pipeline(
     "mesh_device, device_params, pipeline_config",
     [
         # The trace region holds every default size with and without a reference image, and the VAE's traces.
-        preset_row(Flux2KleinPipeline, (2, 4), device={**REQ_EXACT, "trace_region_size": 50_000_000}),
-        preset_row(Flux2KleinPipeline, (2, 2), device={**REQ_EXACT, "trace_region_size": 50_000_000}),
-        preset_row(Flux2KleinPipeline, (4, 8), device={**REQ_EXACT, "trace_region_size": 50_000_000}),
+        preset_row(Flux2KleinPipeline, (2, 4), device={**REQ_EXACT, "trace_region_size": 50_000_000}, id="2x4"),
+        preset_row(Flux2KleinPipeline, (2, 2), device={**REQ_EXACT, "trace_region_size": 50_000_000}, id="2x2"),
+        preset_row(Flux2KleinPipeline, (4, 8), device={**REQ_EXACT, "trace_region_size": 50_000_000}, id="4x8"),
     ],
-    ids=["2x4", "2x2", "4x8"],
     indirect=["mesh_device", "device_params"],
 )
 def test_pipeline_sizes_and_editing(

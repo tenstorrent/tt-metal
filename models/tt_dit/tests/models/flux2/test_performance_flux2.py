@@ -69,22 +69,31 @@ _STEP_TO_METRIC = {
     "mesh_device, device_params, pipeline_config",
     [
         # FSDP and per-stage loading (the 2x2 preset): without dynamic_load the encoder OOMs during weight conversion.
-        preset_row(Flux2Pipeline, (2, 2), device=REQ_EXACT),
+        preset_row(Flux2Pipeline, (2, 2), device=REQ_EXACT, id="bh_qb"),
         # The Blackhole layout on both chip types (the Wormhole 2x4 preset swaps the axes and has one link).
         preset_row(
             Flux2Pipeline,
             (2, 4),
             device=REQ_EXACT,
             config={"sp": (2, 0), "tp": (4, 1), "vae_tp": (4, 1), "vae_h_axis": 0, "num_links": 2},
+            id="bh_lb",
         ),
-        preset_row(Flux2Pipeline, (4, 8), device=REQ_EXACT, marks=[_BH_ONLY]),
-        preset_row(Flux2Pipeline, (4, 8), device=REQ_EXACT, config={"topology": ttnn.Topology.Ring}, marks=[_BH_ONLY]),
+        preset_row(Flux2Pipeline, (4, 8), device=REQ_EXACT, id="bh_glx_linear", marks=[_BH_ONLY]),
+        preset_row(
+            Flux2Pipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            config={"topology": ttnn.Topology.Ring},
+            id="bh_glx_ring_sp0tp1_nofsdp",
+            marks=[_BH_ONLY],
+        ),
         # Sequence parallel on mesh axis 1 and tensor parallel on axis 0, the preset's axes swapped.
         preset_row(
             Flux2Pipeline,
             (4, 8),
             device=REQ_EXACT,
             config={"topology": ttnn.Topology.Ring, "sp": (8, 1), "tp": (4, 0)},
+            id="bh_glx_ring_sp1tp0",
             marks=[_BH_ONLY],
         ),
         preset_row(
@@ -92,16 +101,9 @@ _STEP_TO_METRIC = {
             (4, 8),
             device=REQ_EXACT,
             config={"topology": ttnn.Topology.Ring, "is_fsdp": True},
+            id="bh_glx_ring_sp0tp1_fsdp",
             marks=[_BH_ONLY],
         ),
-    ],
-    ids=[
-        "bh_qb",
-        "bh_lb",
-        "bh_glx_linear",
-        "bh_glx_ring_sp0tp1_nofsdp",
-        "bh_glx_ring_sp1tp0",
-        "bh_glx_ring_sp0tp1_fsdp",
     ],
     indirect=["mesh_device", "device_params"],
 )
