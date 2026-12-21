@@ -269,39 +269,9 @@ def filter_params_with_constraints(all_params):
             # when unpack_to_dest=True. Block this combination.
             continue
 
-        # Block Float16/Float16_b transpose combinations that produce garbage values on CI runners
-        if (
-            formats.input_format in (DataFormat.Float16_b, DataFormat.Float16)
-            and broadcast_none
-            and acc_to_dest
-            and (reuse_none or reuse_dest == EltwiseBinaryReuseDestType.DEST_TO_SRCA)
-            and transpose_of_faces == Transpose.Yes
-            and within_face_16x16_transpose == Transpose.Yes
-        ):
-            continue
-
-        full_tiles = (input_dimensions[0] * input_dimensions[1]) >= ELEMENTS_PER_TILE
-
-        # Block Bfp8_b transpose with acc_to_dest + DEST_TO_SRCA (hardware mismatch) (see #1348 issue in tt-llk).
-        if (
-            formats.input_format == DataFormat.Bfp8_b
-            and acc_to_dest
-            and reuse_dest == EltwiseBinaryReuseDestType.DEST_TO_SRCA
-            and transpose_of_faces == Transpose.Yes
-            and within_face_16x16_transpose == Transpose.Yes
-            and full_tiles
-        ):
-            continue
-
-        # Block Bfp8_b transpose with acc_to_dest + reuse NONE (hardware mismatch) (see #1348 issue in tt-llk).
-        if (
-            formats.input_format == DataFormat.Bfp8_b
-            and acc_to_dest
-            and reuse_dest == EltwiseBinaryReuseDestType.NONE
-            and transpose_of_faces == Transpose.Yes
-            and within_face_16x16_transpose == Transpose.Yes
-            and full_tiles
-        ):
+        # _llk_unpack_A_init_ rejects transpose_of_faces with acc_to_dest for BroadcastType::NONE: the transpose
+        # MOP reads only SrcA, so acc_to_dest and dest reuse have no effect and only misroute the operand address.
+        if acc_to_dest and transpose_of_faces == Transpose.Yes:
             continue
 
         # All constraints passed, add to valid params

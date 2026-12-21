@@ -269,6 +269,7 @@ inline void _llk_unpack_A_mop_config_(
  *       because unpacker X counters are reprogrammed by init.
  * @note For BType != NONE, pass the same acc_to_dest as @ref _llk_math_eltwise_unary_datacopy_init_ and
  *       @ref _llk_math_eltwise_unary_datacopy_ on the math thread; a mismatch drops the accumulation or hangs on SrcA.
+ * @note For BType NONE, transpose_of_faces is not supported with acc_to_dest: the transpose MOP reads only SrcA.
  * @ref _llk_unpack_A_ is the matching execute call.
  * @ref _llk_math_eltwise_unary_datacopy_init_ is the matching init on the math thread (datacopy/transpose consumer).
  */
@@ -290,6 +291,11 @@ inline void _llk_unpack_A_init_(
     LLK_ASSERT(BType != BroadcastType::COL || num_faces == 4, "Unary Broadcast Column requires num_faces == 4 (32x32 only)");
     LLK_ASSERT(transpose_of_faces == 0 || face_r_dim == 16, "Partial faces are not supported for transpose datacopy, face_r_dim must be 16 rows");
     LLK_ASSERT(transpose_of_faces == 0 || num_faces == 4 || num_faces == 1, "Transpose requires num_faces == 4 or 1 (32x32 and 16x16 only)");
+    // The transpose MOP reads the operand only into SrcA (SrcB gets a ZEROSRC NOP) and ignores acc_to_dest and dest reuse,
+    // while acc_to_dest with reuse NONE/DEST_TO_SRCA routes the operand address to unpacker B, so SrcA would read a stale one.
+    LLK_ASSERT(
+        !(BType == BroadcastType::NONE && acc_to_dest && transpose_of_faces != 0),
+        "transpose_of_faces is not supported with acc_to_dest for BroadcastType::NONE");
     LLK_ASSERT(
         is_unpacker_format_conversion_supported_dest(static_cast<DataFormat>(unpack_src_format), static_cast<DataFormat>(unpack_dst_format), unpack_to_dest),
         "Unsupported unpacker format conversion.");
