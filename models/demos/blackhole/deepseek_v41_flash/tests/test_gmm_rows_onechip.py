@@ -29,6 +29,8 @@ def test_gmm_rows_onechip(mesh_device):
         print(f"GR rows {name} ok", flush=True)
     n = int(os.environ.get("GMM_ROWS_LOOP", "2000"))
     if n:
-        T.check_rows(md, 1, 1280, 4096, 1024, 512, 4, 4, (11, 10), 10, reps=n)
-        print(f"GR loop {n} ok", flush=True)
+        # GMM_ROWS_LOOP_CFG = "block_w,depth,row_split,wsplit" (the served shape's config under test)
+        bw, depth, rs, ws = (int(v) for v in os.environ.get("GMM_ROWS_LOOP_CFG", "4,4,10,0").split(","))
+        T.check_rows(md, 1, 1280, 4096, 1024, 512, bw, depth, (11, 10), rs, reps=n, wsplits=(bool(ws),))
+        print(f"GR loop {n} bw {bw} depth {depth} R {rs} wsplit {ws} ok", flush=True)
     print("GR_DONE", flush=True)

@@ -161,10 +161,10 @@ def test_grouped_matmul_row_split(mesh, case):
     check_rows(mesh, *case)
 
 
-def check_rows(mesh, G, M, K, N, k0, bw, depth, grid, rs, reps=3):
+def check_rows(mesh, G, M, K, N, k0, bw, depth, grid, rs, reps=3, wsplits=(False, True)):
     """row_split: == row_split 1 bit for bit (every output tile from the same K blocks, DST sums and packer additions), every chip
     equal, repeated calls equal (the weight / x multicast handshakes), refused where G x row_split exceeds the grid rows or
-    row_split does not divide M / 32."""
+    row_split does not divide M / 32; with the weight half on the reader RISC and on the writer RISC (wsplit)."""
     g = torch.Generator().manual_seed(G * 13 + M + rs)
     xt = torch.randn(1, G, M, K, generator=g)
     wt = torch.randn(1, G, k0 + K, N, generator=g) / K**0.5
@@ -180,15 +180,16 @@ def check_rows(mesh, G, M, K, N, k0, bw, depth, grid, rs, reps=3):
         assert not supported(tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, ttnn.bfloat8_b, mesh, mg, bw, k0, bad)
     kw = dict(dtype=ttnn.bfloat8_b, compute_kernel_config=_ckc(mesh), max_grid=mg, block_w=bw, depth=depth, w_k0=k0)
     ref = _chip(ttnn.bringup.grouped_matmul(x, w, **kw))
-    for _ in range(reps):
-        y = ttnn.bringup.grouped_matmul(x, w, row_split=rs, **kw)
-        got = _chip(y)
-        d = (got - ref).abs()
-        assert torch.equal(
-            got, ref
-        ), f"row_split {rs}: {int((d > 0).sum())} of {d.numel()} differ, max {float(d.max()):.3e}"
-        for i in range(1, len(ttnn.get_device_tensors(y))):
-            assert torch.equal(_chip(y, i), got)
-    print(
-        f"[gmm rows] G{G} M{M} K{K} N{N} k0 {k0} bw{bw} d{depth} grid{grid} R{rs}: == row_split 1 bit for bit x{reps}"
-    )
+    for ws in wsplits:
+        for _ in range(reps):
+            y = ttnn.bringup.grouped_matmul(x, w, row_split=rs, wsplit=ws, **kw)
+            got = _chip(y)
+            d = (got - ref).abs()
+            assert torch.equal(
+                got, ref
+            ), f"row_split {rs} wsplit {ws}: {int((d > 0).sum())} of {d.numel()} differ, max {float(d.max()):.3e}"
+            for i in range(1, len(ttnn.get_device_tensors(y))):
+                assert torch.equal(_chip(y, i), got)
+        print(
+            f"[gmm rows] G{G} M{M} K{K} N{N} k0 {k0} bw{bw} d{depth} grid{grid} R{rs} wsplit {ws}: == row_split 1 x{reps}"
+        )

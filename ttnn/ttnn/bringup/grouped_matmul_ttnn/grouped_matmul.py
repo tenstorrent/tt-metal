@@ -124,14 +124,16 @@ def max_row_split(x_shape, device, max_grid=None) -> int:
     return max([r for r in range(1, max(1, min(cap, mt)) + 1) if mt % r == 0])
 
 
-def program(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1, w_k0=0, row_split=1) -> ttnn.ProgramDescriptor:
+def program(
+    x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1, w_k0=0, row_split=1, wsplit=False
+) -> ttnn.ProgramDescriptor:
     dev = x.device()
     p = plan(tuple(x.shape), tuple(w.shape), x.dtype, w.dtype, out.dtype, dev, max_grid, block_w, w_k0, row_split)
     assert p is not None, f"grouped_matmul: no layout for {tuple(x.shape)} x {tuple(w.shape)} (row_split {row_split})"
     G, MT, KT, NT, GX, pns, BW, mts = p
     R = len(mts)
     if R > 1:
-        return _program_rows(x, w, out, ckc, p, depth, rt, w_k0)
+        return _program_rows(x, w, out, ckc, p, depth, rt, w_k0, wsplit)
     n0s = [sum(pns[:i]) for i in range(GX)]
     a, b, o = _tile_bytes(x.dtype), _tile_bytes(w.dtype), _tile_bytes(out.dtype)
     pn_max = max(pns)
@@ -236,10 +238,12 @@ def _compute_cfg(ckc, rt, pn_max):
     return cfg
 
 
-def _program_rows(x, w, out, ckc, p, depth, rt, w_k0) -> ttnn.ProgramDescriptor:
+def _program_rows(x, w, out, ckc, p, depth, rt, w_k0, wsplit=False) -> ttnn.ProgramDescriptor:
     """row_split R > 1: grid row g R + r holds row tiles [m0(r), m0(r) + mts[r]) of group g. Kernels built with GMM_ROWS
     (reader: x rows from the core's row base, the weight block multicast down the column from the group's first row;
-    writer: output rows from the row base); the compute kernel is the R = 1 one with the core's row tile count."""
+    writer: output rows from the row base); the compute kernel is the R = 1 one with the core's row tile count. ``wsplit``
+    (GMM_WSPLIT): the weight half (read, column multicast) runs on the writer RISC / NoC 1, beside the reader's x half.
+    """
     dev = x.device()
     G, MT, KT, NT, GX, pns, BW, mts = p
     R = len(mts)
@@ -277,7 +281,8 @@ def _program_rows(x, w, out, ckc, p, depth, rt, w_k0) -> ttnn.ProgramDescriptor:
         for r, mt in enumerate(mts):
             groups.setdefault((pn, mt), []).append((cx, r))
     kernels = []
-    defines = [("GMM_ROWS", str(R))] + ([("GMM_W_K0T", str(w_k0 // 32))] if w_k0 else [])
+    split = [("GMM_WSPLIT", "1")] if wsplit else []
+    defines = [("GMM_ROWS", str(R))] + ([("GMM_W_K0T", str(w_k0 // 32))] if w_k0 else []) + split
     for (pn, mt), cells in groups.items():
         crs = ttnn.CoreRangeSet(
             [
@@ -304,7 +309,11 @@ def _program_rows(x, w, out, ckc, p, depth, rt, w_k0) -> ttnn.ProgramDescriptor:
                     + mc
                     + [s.x, s.y, rb, 1 if r == 0 else 0, wlo.x, wlo.y, whi.y, ws.x, ws.y]
                 )
-                wr[cx][gy] = [rb, n0s[cx]]
+                wa = [rb, n0s[cx]]
+                if wsplit:  # (NoC 1 walks the grid the other way: its multicast rectangle comes end first)
+                    w_row0 = g * (KT + w_k0 // 32) * NT + (w_k0 // 32) * NT + n0s[cx]
+                    wa += [1 if r == 0 else 0, whi.x, whi.y, wlo.x, wlo.y, ws.x, ws.y, w_row0]
+                wr[cx][gy] = wa
                 cp[cx][gy] = []
         kernels += [
             ttnn.KernelDescriptor(
@@ -319,11 +328,13 @@ def _program_rows(x, w, out, ckc, p, depth, rt, w_k0) -> ttnn.ProgramDescriptor:
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "gmm_writer.cpp"),
                 core_ranges=crs,
-                compile_time_args=[mt, NT, pn, CB_OUT, o] + y_ct,
+                compile_time_args=[mt, NT, pn, CB_OUT, o]
+                + y_ct
+                + ([KT, BW, pn_max, CB_IN1, b, R] + w_ct if wsplit else []),
                 runtime_args=wr,
-                common_runtime_args=[out.buffer_address()],
+                common_runtime_args=[out.buffer_address()] + ([w.buffer_address()] if wsplit else []),
                 config=ttnn.WriterConfigDescriptor(),
-                defines=[("GMM_ROWS", str(R))],
+                defines=[("GMM_ROWS", str(R))] + split,
             ),
             ttnn.KernelDescriptor(
                 kernel_source=str(KERNELS / "gmm_compute.cpp"),
@@ -340,7 +351,7 @@ def _ckc_key(ckc):
     return tuple(str(getattr(ckc, k, None)) for k in ("math_fidelity", "fp32_dest_acc_en", "math_approx_mode"))
 
 
-def _prepared(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1, w_k0=0, row_split=1):
+def _prepared(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1, w_k0=0, row_split=1, wsplit=False):
     mesh = x.device()
     mg = None if max_grid is None else ((max_grid.x, max_grid.y) if hasattr(max_grid, "x") else tuple(max_grid))
     key = (
@@ -359,18 +370,18 @@ def _prepared(x, w, out, ckc, max_grid=None, block_w=None, depth=2, rt=1, w_k0=0
         rt,
         _ckc_key(ckc),
         w_k0,
-    ) + ((row_split,) if row_split != 1 else ())
+    ) + ((row_split, bool(wsplit)) if row_split != 1 else ())
     hit = _PREPARED.get(key)
     if hit is not None:
         _PREPARED.move_to_end(key)
         return hit[1]
-    desc = program(x, w, out, ckc, max_grid, block_w, depth, rt, w_k0, row_split)
+    desc = program(x, w, out, ckc, max_grid, block_w, depth, rt, w_k0, row_split, wsplit)
     shape = mesh.shape
     md = ttnn.MeshProgramDescriptor()
     md[ttnn.MeshCoordinateRange(ttnn.MeshCoordinate(0, 0), ttnn.MeshCoordinate(shape[0] - 1, shape[1] - 1))] = desc
     pp = ttnn.bringup.prepare_program(md, [x, w, out])
-    # the three common address slots of each kernel group (x, w: reader; y: writer); anything else matched a frozen value
-    want = 3 * (len(desc.kernels) // 3)
+    # the common address slots of each kernel group (x, w: reader; y (+ w with wsplit): writer); anything else matched a frozen value
+    want = (4 if (wsplit and row_split != 1) else 3) * (len(desc.kernels) // 3)
     assert pp.patch_count == want, f"grouped_matmul: {pp.patch_count} patched slots, {want} expected"
     if len(_PREPARED) >= _PREPARED_CAP:
         _PREPARED.popitem(last=False)
@@ -392,6 +403,7 @@ def grouped_matmul(
     rt: int = 1,
     w_k0: int = 0,
     row_split: int = 1,
+    wsplit: bool = False,
 ) -> ttnn.Tensor:
     """x [1, G, M, K] @ w [1, G, K, N] -> [1, G, M, N] (TILE, DRAM interleaved; any tile dtypes, e.g. bfloat8_b
     operands and output). ``dtype`` (default x's): the output dtype. ``compute_kernel_config``: its math fidelity,
@@ -403,8 +415,8 @@ def grouped_matmul(
     32): w is [1, G, w_k0 + K, N] and its first w_k0 rows of each group are skipped (y[g] = x[g] @ w[g, w_k0:]: a
     weight with leading rows the input has no columns for, e.g. zeros, read in place). ``row_split`` (default 1): grid
     rows a group, its M rows split over them and its weight blocks multicast down each column (``max_row_split``: the
-    most a call can take); the same output bits as row_split 1. Needs G x row_split <= the grid's rows (``supported``).
-    """
+    most a call can take); the same output bits as row_split 1. ``wsplit`` (row_split > 1): the weight half on the writer
+    RISC (NoC 1) beside the x half. Needs G x row_split <= the grid's rows (``supported``)."""
     for t in (x, w):
         assert t.layout == ttnn.TILE_LAYOUT, t.layout
         mc = t.memory_config()
@@ -419,6 +431,6 @@ def grouped_matmul(
         o = output_tensor
         assert o.dtype == odt and o.layout == ttnn.TILE_LAYOUT and list(o.shape) == shape, (o.dtype, o.shape)
         assert o.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED, o.memory_config()
-    pp = _prepared(x, w, output_tensor, compute_kernel_config, max_grid, block_w, depth, rt, w_k0, row_split)
+    pp = _prepared(x, w, output_tensor, compute_kernel_config, max_grid, block_w, depth, rt, w_k0, row_split, wsplit)
     ttnn.bringup.run_prepared(pp, [x, w, output_tensor])
     return output_tensor

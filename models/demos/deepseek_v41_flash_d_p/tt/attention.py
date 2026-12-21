@@ -2017,6 +2017,13 @@ def _tp_gmm_fit(mesh, x, w, ydt, grid, bw: int, depth: int, rows: int = 1):
         depth,
     )
     _TP_GMM_FIT[key] = (mesh, fit)
+    if (
+        os.environ.get("DSV41_RFP_LOG") == "1"
+    ):  # (which wo_a program the TP layers run at this B's L1: one line a shape)
+        print(
+            f"RFP tp_gmm_fit x {tuple(x.shape)} rows {rows} grid x {gx} budget {budget} bw0 {bw} depth0 {depth} -> {fit}",
+            flush=True,
+        )
     return fit
 
 

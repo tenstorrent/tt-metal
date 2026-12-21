@@ -11,7 +11,8 @@
 //        receivers credit the sender's READY semaphore once their slot is reserved and wait for VALID.
 // Every semaphore wait is bounded (WAIT_LIMIT polls): a lost credit gives a wrong result, never a hang.
 // (A version reading DEPTH - 1 blocks ahead under NoC transaction ids measured slower on the 8x4: 0.143 vs 0.133 ms.)
-// GMM_ROWS (= R > 1, the group's M split over R grid rows): x rows start at the core's row base (MT = this core's row
+// GMM_ROWS (= R > 1, the group's M split over R grid rows; GMM_WSPLIT: the writer RISC runs the weight half, here x
+// only): x rows start at the core's row base (MT = this core's row
 //   tiles); the weight block is read by the column's core in the group's first row and multicast down the column
 //   (W_READY / W_VALID, semaphores 2 / 3). Every core posts its credits before it waits on anything (no cycle).
 // compile-time args: MT, KT, NT, BW, PN, GX, CB_IN0, CB_IN1, IN0_TB, IN1_TB, PNX, x accessor, w accessor
@@ -88,9 +89,11 @@ void kernel_main() {
     const uint32_t w_valid_addr = get_semaphore(3);
     volatile tt_l1_ptr uint32_t* w_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_ready_addr);
     volatile tt_l1_ptr uint32_t* w_valid = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(w_valid_addr);
+#ifndef GMM_WSPLIT
     if (w_sender) {
         *w_valid = 1;
     }
+#endif
     const uint32_t x_row0 = row_base * KT;
 #else
     const uint32_t x_row0 = g * MT * KT;
@@ -99,11 +102,18 @@ void kernel_main() {
     const uint32_t w_row0 = g * (KT + GMM_W_K0T) * NT + GMM_W_K0T * NT + n0;
 
 #ifdef GMM_ROWS
+#ifdef GMM_WSPLIT
+    constexpr bool kW = false;  // (the writer RISC feeds CB_IN1)
+#else
+    constexpr bool kW = true;
+#endif
     for (uint32_t kb = 0; kb < NBLK; ++kb) {
         cb_reserve_back(CB_IN0, IN0_PAGES);
-        cb_reserve_back(CB_IN1, IN1_PAGES);
+        if constexpr (kW) {
+            cb_reserve_back(CB_IN1, IN1_PAGES);
+        }
         const uint32_t a = get_write_ptr(CB_IN0);
-        const uint32_t bw = get_write_ptr(CB_IN1);
+        const uint32_t bw = kW ? get_write_ptr(CB_IN1) : 0;
         if (sender) {
             uint32_t l1 = a;
             for (uint32_t m = 0; m < MT; ++m) {
@@ -114,7 +124,7 @@ void kernel_main() {
                 }
             }
         }
-        if (w_sender) {
+        if (kW && w_sender) {
             for (uint32_t k = 0; k < BW; ++k) {
                 const uint32_t p0 = w_row0 + (kb * BW + k) * NT;
                 for (uint32_t j = 0; j < PN; ++j) {
@@ -129,7 +139,7 @@ void kernel_main() {
                 noc_semaphore_inc(get_noc_addr(sender_x, sender_y, ready_addr), 1);
             }
         }
-        if (!w_sender) {
+        if (kW && !w_sender) {
             noc_semaphore_set(w_valid, 0);
             noc_semaphore_inc(get_noc_addr(w_sender_x, w_sender_y, w_ready_addr), 1);
         }
@@ -143,7 +153,7 @@ void kernel_main() {
                     valid_addr, get_noc_multicast_addr(mc_x0, mc_y, mc_x1, mc_y, valid_addr), GX - 1);
             }
         }
-        if (w_sender) {
+        if (kW && w_sender) {
             wait_ge(w_ready, R - 1);
             noc_semaphore_set(w_ready, 0);
             noc_async_write_multicast(bw, get_noc_multicast_addr(wmc_x, wmc_y0, wmc_x, wmc_y1, bw), IN1_BLOCK, R - 1);
@@ -155,11 +165,13 @@ void kernel_main() {
                 wait_ge(valid, 1);
             }
         }
-        if (!w_sender) {
+        if (kW && !w_sender) {
             wait_ge(w_valid, 1);
         }
         cb_push_back(CB_IN0, IN0_PAGES);
-        cb_push_back(CB_IN1, IN1_PAGES);
+        if constexpr (kW) {
+            cb_push_back(CB_IN1, IN1_PAGES);
+        }
     }
 #else
     for (uint32_t kb = 0; kb < NBLK; ++kb) {
