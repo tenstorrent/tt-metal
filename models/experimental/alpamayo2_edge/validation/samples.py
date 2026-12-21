@@ -3,9 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """Driving samples in the official format, for the scripts in the capture environment: the seeded synthetic sample
-of the capture, and camera frames read from disk for `prepare_inputs.py`. Free of the official package, so tt-metal's
-environment tests it."""
+of the capture, and camera frames read from disk for `prepare_inputs.py`; and prepared inputs as a stream's prompts
+(`stream_tick`), for the demo and the tests. Free of the official package, so tt-metal's environment tests it."""
 
+import dataclasses
 import re
 import sys
 from collections import Counter
@@ -14,6 +15,8 @@ from pathlib import Path
 import numpy as np
 import torch
 from PIL import Image
+
+from models.experimental.alpamayo2_edge.common.inputs import ModelInputs
 
 # Frames per camera id of the driving profile: 5 from the front and telephoto cameras, 3 from the other four.
 CAMERA_FRAME_COUNTS = {0: 3, 1: 5, 2: 3, 3: 3, 5: 3, 6: 5}
@@ -84,3 +87,24 @@ def read_frames(directory: Path) -> tuple[torch.Tensor, torch.Tensor, torch.Tens
         torch.tensor(cameras, dtype=torch.int64),
         torch.tensor(timestamps_us, dtype=torch.int64),
     )
+
+
+def stream_tick(inputs: ModelInputs, tick: int) -> tuple[ModelInputs, list[tuple[int, int]]]:
+    """``inputs`` as a stream's prompt at ``tick``, with a (camera index, capture) key per frame.
+
+    The inputs list each camera's frames together, in ``CAMERA_FRAME_COUNTS`` order, at one grid per camera; the
+    prompt keeps its text and grids. At each tick every camera's frames move one capture on, so a tick after the
+    first brings one new frame per camera. Each capture gets its own random pixels, at the inputs' scale and drawn
+    from its key, so a key always names the same pixels and no capture resembles the one whose slot it takes.
+    """
+    grids = inputs.image_grid_thw.split(list(CAMERA_FRAME_COUNTS.values()))
+    assert all((g == g[0]).all() for g in grids), "the inputs list each camera's frames together"
+    mean, std = inputs.patches.mean(), inputs.patches.std()
+    frames, keys = [], []
+    for camera_index, (grid, count) in enumerate(zip(grids, CAMERA_FRAME_COUNTS.values())):
+        shape = (int(grid[0].prod()), inputs.patches.shape[-1])
+        for capture in range(tick, tick + count):
+            generator = torch.Generator().manual_seed(camera_index * 1_000_003 + capture)
+            frames.append(torch.randn(shape, generator=generator, dtype=inputs.patches.dtype) * std + mean)
+            keys.append((camera_index, capture))
+    return dataclasses.replace(inputs, patches=torch.cat(frames)), keys

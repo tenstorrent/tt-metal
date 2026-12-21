@@ -50,7 +50,7 @@ $VENV_DIR/alpamayo-official/bin/python -m models.experimental.alpamayo2_edge.val
 python models/experimental/alpamayo2_edge/demo/demo.py --inputs inputs.pt --seed 0
 ```
 
-`prepare_inputs` assumes a straight 10 m/s history (`--speed`); `--ego-history history.npz` with `xyz` [20, 3] and `rot` [20, 3, 3] gives a real one. The waypoints are in meters, in the ego frame at the latest frame, 0.1 s apart. The demo times `--runs` runs (default 3) after two warmup runs that compile the programs and capture the traces.
+`prepare_inputs` assumes a straight 10 m/s history (`--speed`); `--ego-history history.npz` with `xyz` [20, 3] and `rot` [20, 3, 3] gives a real one. The waypoints are in meters, in the ego frame at the latest frame, 0.1 s apart. The demo times a stream: the input's prompt at successive ticks with a key per frame, so from the second tick on the frame store keeps the frames seen before and each tick encodes one new frame per camera, 6 of the 22. It times `--runs` ticks (default 3) after three warmup ticks that compile the programs and capture the traces. The ticks' frames are random pixels at the input's scale, so a tick's CoT, and with it its decode steps, can differ from the input's; the prediction shown is the input's own, every frame encoded.
 
 ## Performance
 

@@ -15,10 +15,10 @@ import pytest
 import torch
 from loguru import logger
 
-from models.experimental.alpamayo2_edge.tests._util import stream_tick, traced_model
+from models.experimental.alpamayo2_edge.tests._util import traced_model
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.validation import cases
-from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS
+from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS, stream_tick
 
 UNTIMED_RUNS = 2
 TIMED_RUNS = 3

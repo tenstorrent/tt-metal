@@ -10,6 +10,11 @@ writes the file `--inputs` takes. `--synthetic` runs the tests' input instead, t
 22 seeded uniform-noise frames, a straight 10 m/s history and "Continue straight.", as a smoke run that needs no
 images.
 
+The latency is a stream's: the inputs' prompt at successive ticks (`stream_tick`), each with a key per frame, so the
+frame store keeps the frames seen before and a tick after the first encodes one new frame per camera, 6 of the 22.
+The ticks' frames are random pixels at the inputs' scale; the prediction shown is the inputs' own, every frame
+encoded.
+
     python models/experimental/alpamayo2_edge/demo/demo.py --inputs inputs.pt
     python models/experimental/alpamayo2_edge/demo/demo.py --synthetic
 """
@@ -29,10 +34,12 @@ from models.experimental.alpamayo2_edge.common.inputs import inputs_from, load_i
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
 from models.experimental.alpamayo2_edge.tt.model_config import TRACE_REGION_SIZE
 from models.experimental.alpamayo2_edge.validation import cases
+from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS, stream_tick
 
-# The first run compiles every program and captures the decode step's trace, the second captures the prefill's and
-# the flow's; later runs replay all three.
-WARMUP_RUNS = 2
+# The first tick encodes every frame, compiles every program and captures the decode step's trace; the second
+# compiles the prefill for one new frame per camera and the third captures its trace and the flow's. Later ticks
+# replay all three.
+WARMUP_TICKS = 3
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -41,7 +48,7 @@ def main(argv: list[str] | None = None) -> None:
     source.add_argument("--inputs", type=Path, help="ModelInputs file from validation/prepare_inputs.py")
     source.add_argument("--synthetic", action="store_true", help="the official capture's uniform-noise sample")
     parser.add_argument("--seed", type=int, default=0, help="seeds the CoT sampling and the flow noise")
-    parser.add_argument("--runs", type=int, default=3, help="timed runs after the untimed warmup runs")
+    parser.add_argument("--runs", type=int, default=3, help="timed stream ticks after the untimed warmup ticks")
     args = parser.parse_args(argv)
     if args.runs < 1:
         parser.error("--runs must be at least 1")
@@ -58,21 +65,20 @@ def main(argv: list[str] | None = None) -> None:
 
     device = ttnn.open_device(device_id=0, trace_region_size=TRACE_REGION_SIZE)
     try:
-        # Every run takes the same input and seed; the last one's prediction is shown.
         with Alpamayo2EdgeTT.from_pretrained(device, cfg) as model:
-            for _ in range(WARMUP_RUNS):
-                model.infer(inputs, seed=args.seed)
-            ttnn.synchronize_device(device)
             latencies = []
-            for _ in range(args.runs):
+            for tick in range(WARMUP_TICKS + args.runs):
+                tick_inputs, keys = stream_tick(inputs, tick)
                 start = time.perf_counter()
-                prediction = model.infer(inputs, seed=args.seed)
+                model.infer(tick_inputs, seed=args.seed, frame_keys=keys)
                 ttnn.synchronize_device(device)
-                latencies.append(time.perf_counter() - start)
+                if tick >= WARMUP_TICKS:
+                    latencies.append(time.perf_counter() - start)
+            prediction = model.infer(inputs, seed=args.seed)
         mean = statistics.mean(latencies)
         print(
-            f"Latency over {args.runs} warm runs: mean {mean * 1e3:.1f} ms, "
-            f"p50 {statistics.median(latencies) * 1e3:.1f} ms ({1 / mean:.2f} FPS)",
+            f"Stream latency over {args.runs} warm ticks, {len(CAMERA_FRAME_COUNTS)} new frames each: "
+            f"mean {mean * 1e3:.1f} ms, p50 {statistics.median(latencies) * 1e3:.1f} ms ({1 / mean:.2f} FPS)",
             flush=True,
         )
     finally:

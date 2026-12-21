@@ -14,9 +14,9 @@ import pytest
 import torch
 from loguru import logger
 
-from models.experimental.alpamayo2_edge.tests._util import PRECISION, full_depth_only, pcc, stream_tick, traced_model
+from models.experimental.alpamayo2_edge.tests._util import PRECISION, full_depth_only, pcc, traced_model
 from models.experimental.alpamayo2_edge.tt.model import Alpamayo2EdgeTT
-from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS
+from models.experimental.alpamayo2_edge.validation.samples import CAMERA_FRAME_COUNTS, stream_tick
 from models.tt_dit.utils.check import assert_quality
 
 TICKS = 4
