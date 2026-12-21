@@ -36,6 +36,29 @@ def test_output_projection_weights():
     assert not output.compute.packer_l1_acc
 
 
+def test_grouped_inverse_output(device):
+    """Read both ends of every head through WO-A and an identity WO-B."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import get_rot_transformation_mat
+
+    def upload(x):
+        return ttnn.from_torch(x, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    # Alternate identity and quarter turns so row order and inverse direction matter.
+    sin = (torch.arange(160) % 2).float().reshape(1, 1, 160, 1).expand(1, 1, 160, 64)
+    rope = TtV41RoPE(upload(torch.cat([1 - sin, sin], dim=-1)), upload(get_rot_transformation_mat()))
+    x = (torch.arange(4 * 160 * 512) % 251 + 1).reshape(1, 4, 160, 512).bfloat16()
+    pick = torch.cat([torch.arange(16), torch.arange(496, 512)])
+    projection = torch.eye(1024)[torch.cat([pick, 512 + pick])]
+    op = TtV41Output(device, wo_a=projection.repeat(2, 1), wo_b=torch.eye(128), o_groups=2)
+    actual = ttnn.to_torch(op(upload(x), rope))
+
+    want = x[..., pick]
+    want[:, :, 1::2, 16::2] = x[:, :, 1::2, 497::2]
+    want[:, :, 1::2, 17::2] = -x[:, :, 1::2, 496::2]
+    assert torch.equal(actual, want.transpose(1, 2).reshape(1, 1, 160, 128))
+
+
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
