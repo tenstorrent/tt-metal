@@ -93,12 +93,17 @@ def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
     return StimuliSpec.uniform(low=-bound, high=bound)
 
 
-def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
-    # Besides the dest-full row and column, time the 2x2-tile block models untilize.
+def pack_untilize_block_dimensions(tile_shape):
+    # The 2x2-tile block: two tile rows run both SyncHalf banks, and it models untilize.
     # The functional sweep already runs it (generate_unary_input_dimensions).
+    return [2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]
+
+
+def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
+    # Besides the dest-full row and column, time the block.
     return generate_perf_input_dimensions(
         dest_acc, dest_sync, tile_shape, use_largest_fallback=True
-    ) + [[2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]]
+    ) + [pack_untilize_block_dimensions(tile_shape)]
 
 
 def generate_pack_untilize_combinations(
@@ -372,16 +377,13 @@ def test_pack_untilize_float32_quasar(
 
 
 # The perf builds time the pack kernel with the tile shape compiled in; these rows check its results.
-# Two tile rows run the first and the second SyncHalf bank.
+# One row per tile shape: the block of the Float16_b, 16-bit Dest, SyncHalf rows of the functional sweep.
 PACK_UNTILIZE_COMPILE_TIME_SHAPE_COMBINATIONS = [
     (
         InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
         DestAccumulation.No,
         DestSync.Half,
-        [
-            2 * construct_tile_shape(tile_dims).total_row_dim(),
-            2 * construct_tile_shape(tile_dims).total_col_dim(),
-        ],
+        pack_untilize_block_dimensions(construct_tile_shape(tile_dims)),
         tile_dims,
     )
     for tile_dims in PACK_UNTILIZE_TILE_SIZES
@@ -404,6 +406,6 @@ def test_pack_untilize_compile_time_shape_quasar(
         input_dimensions,
         tile_dimensions,
         [PerfRunType.L1_TO_L1],
-        1,
+        loop_factor=1,
         pack_shape_at_compile_time=True,
     )
