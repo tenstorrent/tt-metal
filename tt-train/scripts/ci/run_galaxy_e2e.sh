@@ -24,7 +24,10 @@ rc=0
 mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
   ./tt-train/scripts/setup_pth.sh
   ${RUN_MODELS}
+  echo "After RUN_MODELS"
 " || rc=$?
+
+pkill -f '^/usr/bin/ssh .*/prted ' || true
 
 if [ -s "${SUMMARY}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   cat "${SUMMARY}" >> "${GITHUB_STEP_SUMMARY}"

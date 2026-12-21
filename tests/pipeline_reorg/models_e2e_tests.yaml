@@ -2161,6 +2161,17 @@
   cmd: |
     export HF_HUB_OFFLINE=1
     tt-train/scripts/ci/run_galaxy_e2e.sh llama_70b_tp8_fsdp4_shakespeare
+    echo "After running run_galaxy_e2e.sh"
+    sleep 5
+    me=$(readlink /proc/$$/fd/1)
+    echo "Processes still holding step stdout/stderr ($me):"
+    for p in /proc/[0-9]*; do
+      pid=${p#/proc/}; [ "$pid" = "$$" ] && continue
+      if [ "$(readlink $p/fd/1 2>/dev/null)" = "$me" ] || [ "$(readlink $p/fd/2 2>/dev/null)" = "$me" ]; then
+        echo "  pid=$pid ppid=$(awk '{print $4}' $p/stat 2>/dev/null) cmd=$(tr '\0' ' ' < $p/cmdline 2>/dev/null)"
+      fi
+    done
+    ps -eo pid,ppid,pgid,etime,cmd --forest | tail -50
   model: "[tt-train] llama_70b_tp8_fsdp4"
   skus:
     bh_sc1_high_power:
