@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""L1 tensors and socket buffers at caller-given addresses, under the HYBRID allocator."""
+"""L1 and DRAM tensors and socket buffers at caller-given addresses. L1 needs the HYBRID allocator; DRAM does not."""
 
 import pytest
 import torch
@@ -26,6 +26,17 @@ def _spec(per_core):
     return ttnn.from_torch(data, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=mem_config).spec
 
 
+def _dram_spec(sharded):
+    if sharded:
+        banks = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))])
+        shard_spec = ttnn.ShardSpec(banks, [1, SHARD_BYTES], ttnn.ShardOrientation.ROW_MAJOR)
+        mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.DRAM, shard_spec)
+    else:
+        mem_config = ttnn.DRAM_MEMORY_CONFIG
+    data = torch.zeros(2, SHARD_BYTES, dtype=torch.uint8)
+    return ttnn.from_torch(data, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, memory_config=mem_config).spec
+
+
 @requires_hybrid_allocator
 def test_lockstep_tensor_at_address(device, expect_error):
     spec = _spec(per_core=False)
@@ -36,6 +47,24 @@ def test_lockstep_tensor_at_address(device, expect_error):
     tensor = ttnn.allocate_tensor_on_device(spec, device, address=address)
     assert tensor.buffer_address() == address
     with expect_error(RuntimeError, rf"Held by: buffer \d+ at \[{address:#x}"):
+        ttnn.allocate_tensor_on_device(spec, device, address=address)
+
+    ttnn.deallocate(tensor)
+    again = ttnn.allocate_tensor_on_device(spec, device, address=address)
+    assert again.buffer_address() == address
+    ttnn.deallocate(again)
+
+
+@pytest.mark.parametrize("sharded", [False, True], ids=["dram_interleaved", "dram_sharded"])
+def test_dram_tensor_at_address(device, sharded, expect_error):
+    spec = _dram_spec(sharded)
+    probe = ttnn.allocate_tensor_on_device(spec, device)
+    address = probe.buffer_address()
+    ttnn.deallocate(probe)
+
+    tensor = ttnn.allocate_tensor_on_device(spec, device, address=address)
+    assert tensor.buffer_address() == address
+    with expect_error(RuntimeError, rf"Held by: buffer {tensor.buffer_unique_id()} at \[{address:#x}"):
         ttnn.allocate_tensor_on_device(spec, device, address=address)
 
     ttnn.deallocate(tensor)

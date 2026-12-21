@@ -2,8 +2,8 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// L1 allocation at caller-given addresses (experimental::addressed_allocation). Needs a device in slow dispatch; the
-// fixture opens it with the HYBRID allocator.
+// L1 and DRAM allocation at caller-given addresses (experimental::addressed_allocation). Needs a device in slow
+// dispatch; the fixture opens it with the HYBRID allocator.
 
 #include <algorithm>
 #include <array>
@@ -22,6 +22,7 @@
 #include <utility>
 #include <vector>
 
+#include <enchantum/enchantum.hpp>
 #include <gtest/gtest.h>
 
 #include <tt-metalium/experimental/addressed_allocation/buffer.hpp>
@@ -151,6 +152,44 @@ DeviceAddr pipe_space_l1(distributed::MeshDevice& mesh) {
     const DeviceAddr alignment =
         std::max(mesh.allocator()->get_alignment(BufferType::L1), mesh.allocator()->get_alignment(BufferType::DRAM));
     return tt::align(DeviceAddr{pipe_space_on(mesh).buffer_address()}, alignment);
+}
+
+// One page on each of DRAM banks 0 and 1.
+BufferShardingArgs two_bank_args() {
+    return BufferShardingArgs(
+        ShardSpecBuffer(
+            CoreRangeSet(CoreRange(CoreCoord(0, 0), CoreCoord(1, 0))),
+            {32, 32},
+            ShardOrientation::ROW_MAJOR,
+            {32, 32},
+            {2, 1}),
+        TensorMemoryLayout::HEIGHT_SHARDED);
+}
+
+BufferShardingArgs with_address(BufferShardingArgs args, std::optional<DeviceAddr> address) {
+    if (address.has_value()) {
+        addressed::set_allocation_address(args, *address);
+    }
+    return args;
+}
+
+// Interleaved DRAM of `pages` pages on every bank of a device, at `address` when given.
+std::shared_ptr<Buffer> dram_on(IDevice* device, uint32_t pages, std::optional<DeviceAddr> address = std::nullopt) {
+    const DeviceAddr size = DeviceAddr{pages} * device->allocator()->get_num_banks(BufferType::DRAM) * kPage;
+    return BufferImpl::create(device, size, kPage, BufferType::DRAM, with_address(BufferShardingArgs(), address));
+}
+
+// The same as a MeshBuffer.
+std::shared_ptr<distributed::MeshBuffer> dram_on(
+    distributed::MeshDevice& mesh, uint32_t pages, std::optional<DeviceAddr> address = std::nullopt) {
+    const DeviceAddr size = DeviceAddr{pages} * mesh.allocator()->get_num_banks(BufferType::DRAM) * kPage;
+    return distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = size},
+        distributed::DeviceLocalBufferConfig{
+            .page_size = kPage,
+            .buffer_type = BufferType::DRAM,
+            .sharding_args = with_address(BufferShardingArgs(), address)},
+        &mesh);
 }
 
 constexpr int kConcurrentRounds = 200;
@@ -468,6 +507,126 @@ TEST_F(AddressedAllocationTest, BuffersWithoutAddressesUseFirstFit) {
         first_fit = probe->address();
     }
     EXPECT_EQ(create(device, args, 2)->address(), first_fit);
+}
+
+// DRAM at a given address, interleaved and sharded, on a device and on a mesh.
+TEST_F(AddressedAllocationTest, DramBuffersTakeTheGivenAddress) {
+    auto& mesh = *this->devices_[0];
+    auto* device = mesh.impl().get_devices()[0];
+    {
+        const DeviceAddr base = dram_on(device, 4)->address();
+        auto interleaved = dram_on(device, 1, base + kPage);
+        EXPECT_EQ(interleaved->address(), base + kPage);
+        auto sharded = BufferImpl::create(
+            device, 2 * kPage, kPage, BufferType::DRAM, with_address(two_bank_args(), base + 3 * kPage));
+        EXPECT_EQ(sharded->address(), base + 3 * kPage);
+    }
+
+    const DeviceAddr base = dram_on(mesh, 4)->address();
+    auto interleaved = dram_on(mesh, 1, base + kPage);
+    EXPECT_EQ(interleaved->address(), base + kPage);
+    EXPECT_EQ(interleaved->get_device_buffer(kDevice)->address(), base + kPage);
+    auto sharded = distributed::MeshBuffer::create(
+        distributed::ReplicatedBufferConfig{.size = 2 * kPage},
+        distributed::DeviceLocalBufferConfig{
+            .page_size = kPage,
+            .buffer_type = BufferType::DRAM,
+            .sharding_args = with_address(two_bank_args(), base + 3 * kPage)},
+        &mesh);
+    EXPECT_EQ(sharded->address(), base + 3 * kPage);
+    EXPECT_EQ(sharded->get_device_buffer(kDevice)->address(), base + 3 * kPage);
+}
+
+// A refused DRAM request names what holds the range, at its address or overlapping it, and allocates nothing; the range
+// is free again once its holder is.
+TEST_F(AddressedAllocationTest, DramRefusalNamesTheOccupantAndAllocatesNothing) {
+    auto* device = this->devices_[0]->impl().get_devices()[0];
+    const DeviceAddr base = dram_on(device, 4)->address();
+    auto occupant = dram_on(device, 1, base + kPage);
+    const std::string held_by =
+        fmt::format("Held by: buffer {} at [{:#x}, {:#x})", occupant->unique_id(), base + kPage, base + 2 * kPage);
+    const auto before = device->allocator_impl()->get_dram_allocations();
+
+    const std::string same_address = error_of([&] { dram_on(device, 1, base + kPage); });
+    EXPECT_TRUE(contains(same_address, "Cannot allocate DRAM buffer")) << same_address;
+    EXPECT_TRUE(contains(same_address, held_by)) << same_address;
+    const std::string overlapping = error_of([&] { dram_on(device, 2, base); });
+    EXPECT_TRUE(contains(overlapping, held_by)) << overlapping;
+    EXPECT_EQ(device->allocator_impl()->get_dram_allocations(), before);
+
+    occupant.reset();
+    EXPECT_EQ(dram_on(device, 2, base)->address(), base);
+}
+
+TEST_F(AddressedAllocationTest, DramRefusesAddressesItCannotTake) {
+    auto* device = this->devices_[0]->impl().get_devices()[0];
+    const DeviceAddr base = dram_on(device, 1)->address();
+    const DeviceAddr alignment = device->allocator()->get_alignment(BufferType::DRAM);
+    const DeviceAddr top = tt::align(
+        device->allocator_impl()->get_base_allocator_addr(HalMemType::DRAM) +
+            device->allocator_impl()->get_bank_size(BufferType::DRAM),
+        alignment);
+
+    EXPECT_TRUE(contains(error_of([&] { dram_on(device, 1, base + alignment / 2); }), "is not a multiple of"));
+    EXPECT_TRUE(contains(error_of([&] { dram_on(device, 1, top); }), "Nothing is allocated there"));
+
+    auto per_core = two_bank_args();
+    addressed::set_per_core_allocation_addresses(per_core, {{CoreCoord(0, 0), base}, {CoreCoord(1, 0), base}});
+    EXPECT_TRUE(contains(
+        error_of([&] { BufferImpl::create(device, 2 * kPage, kPage, BufferType::DRAM, per_core); }),
+        "A DRAM buffer takes one address on every bank"));
+}
+
+// Each of a chip's allocators (its own, and every mesh's spanning it) keeps its DRAM apart, and first fit in one does
+// not look at the others. A placement at a given address through any of them is refused where another holds DRAM.
+TEST_F(AddressedAllocationTest, DramPlacementAvoidsAnotherAllocatorsDram) {
+    auto& mesh = *this->devices_[0];
+    auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
+    auto* device = mesh.impl().get_devices()[0];
+    const DeviceAddr base = dram_on(mesh, 1)->address();
+    ASSERT_EQ(dram_on(*submesh, 1)->address(), base);
+    ASSERT_EQ(dram_on(device, 1)->address(), base);
+
+    {
+        auto held = dram_on(device, 1, base);
+        const std::string held_by = fmt::format("buffer {} at [{:#x}", held->unique_id(), base);
+        const std::string mesh_error = error_of([&] { dram_on(mesh, 1, base); });
+        EXPECT_TRUE(contains(mesh_error, held_by)) << mesh_error;
+        const std::string submesh_error = error_of([&] { dram_on(*submesh, 1, base); });
+        EXPECT_TRUE(contains(submesh_error, held_by)) << submesh_error;
+    }
+    {
+        auto held = dram_on(*submesh, 1, base);
+        const std::string held_by = fmt::format("buffer {} at [{:#x}", held->unique_id().value(), base);
+        const std::string mesh_error = error_of([&] { dram_on(mesh, 1, base); });
+        EXPECT_TRUE(contains(mesh_error, held_by)) << mesh_error;
+        EXPECT_TRUE(contains(mesh_error, fmt::format("on every bank of mesh {}", submesh->id()))) << mesh_error;
+        const std::string device_error = error_of([&] { dram_on(device, 1, base); });
+        EXPECT_TRUE(contains(device_error, held_by)) << device_error;
+    }
+    {
+        auto held = dram_on(mesh, 1, base);
+        const std::string held_by = fmt::format("buffer {} at [{:#x}", held->unique_id().value(), base);
+        const std::string submesh_error = error_of([&] { dram_on(*submesh, 1, base); });
+        EXPECT_TRUE(contains(submesh_error, held_by)) << submesh_error;
+    }
+    EXPECT_EQ(dram_on(device, 1, base)->address(), base);
+    EXPECT_EQ(dram_on(*submesh, 1, base)->address(), base);
+    EXPECT_EQ(dram_on(mesh, 1, base)->address(), base);
+}
+
+TEST_F(AddressedAllocationTest, ConcurrentDramPlacementsTakeARangeOnce) {
+    auto& mesh = *this->devices_[0];
+    auto submesh = mesh.create_submesh(distributed::MeshShape(1, 1));
+    auto* device = mesh.impl().get_devices()[0];
+    const auto crowded = crowded_mesh_over(mesh, [](IDevice* on) { return dram_on(on, 1); });
+    const DeviceAddr base = dram_on(*crowded.mesh, 1)->address();
+
+    const auto on_mesh = [&] { return dram_on(static_cast<IDevice*>(&mesh), 1, base); };
+    const auto on_submesh = [&] { return dram_on(static_cast<IDevice*>(submesh.get()), 1, base); };
+    const auto on_device = [&] { return dram_on(device, 1, base); };
+    EXPECT_EQ(place_concurrently(on_mesh, on_submesh), kOneEachRound);
+    EXPECT_EQ(place_concurrently(on_mesh, on_device), kOneEachRound);
 }
 
 namespace {
@@ -829,7 +988,8 @@ private:
 std::array<bool, 2> place_on_both_coowners(
     const std::array<distributed::MeshDevice*, 2>& meshes,
     const std::array<BufferShardingArgs, 2>& args,
-    uint32_t num_cores) {
+    uint32_t num_pages,
+    BufferType buffer_type = BufferType::L1) {
     SimulatedCoOwners owners;
     const std::vector<int> ranks{0, 1};
     std::array<bool, 2> placed{};
@@ -838,10 +998,10 @@ std::array<bool, 2> place_on_both_coowners(
         const SimulatedCoOwners::Context context(owners, rank);
         const distributed::MeshCoOwners coowners{ranks, context};
         const distributed::DeviceLocalBufferConfig config{
-            .page_size = kPage, .buffer_type = BufferType::L1, .sharding_args = args[rank]};
+            .page_size = kPage, .buffer_type = buffer_type, .sharding_args = args[rank]};
         try {
             placed[rank] = distributed::allocate_lockstep_backing_buffer(
-                               *meshes[rank], config, kPage * num_cores, &coowners) != nullptr;
+                               *meshes[rank], config, kPage * num_pages, &coowners) != nullptr;
         } catch (const std::exception& e) {
             errors[rank] = e.what();
         }
@@ -854,15 +1014,19 @@ std::array<bool, 2> place_on_both_coowners(
     for (int rank : ranks) {
         EXPECT_EQ(owners.returned(rank), 1) << "co-owner " << rank;
         if (!errors[rank].empty()) {
-            EXPECT_TRUE(contains(errors[rank], "Cannot allocate L1")) << "co-owner " << rank << ": " << errors[rank];
+            EXPECT_TRUE(contains(errors[rank], fmt::format("Cannot allocate {}", enchantum::to_string(buffer_type))))
+                << "co-owner " << rank << ": " << errors[rank];
         }
     }
     return placed;
 }
 
 std::array<bool, 2> place_on_both_coowners(
-    const std::array<distributed::MeshDevice*, 2>& meshes, const BufferShardingArgs& args, uint32_t num_cores) {
-    return place_on_both_coowners(meshes, {args, args}, num_cores);
+    const std::array<distributed::MeshDevice*, 2>& meshes,
+    const BufferShardingArgs& args,
+    uint32_t num_pages,
+    BufferType buffer_type = BufferType::L1) {
+    return place_on_both_coowners(meshes, {args, args}, num_pages, buffer_type);
 }
 
 }  // namespace
@@ -916,6 +1080,27 @@ TEST_F(AddressedAllocationTest, CoOwnersAgreeOnAPlacementAtAGivenAddress) {
         addressed::set_allocation_address(range_lockstep, address);
         EXPECT_EQ(place_on_both_coowners(meshes, range_lockstep, 2), both);
     }
+}
+
+// Co-owners agree on a DRAM placement at a given address as on an L1 one: DRAM one of them holds on its device refuses
+// it on both.
+TEST_F(AddressedAllocationTest, CoOwnersAgreeOnADramPlacementAtAGivenAddress) {
+    if (this->devices_.size() < 2) {
+        GTEST_SKIP() << "Needs two devices, one for each simulated co-owner";
+    }
+    const std::array<distributed::MeshDevice*, 2> meshes{this->devices_[0].get(), this->devices_[1].get()};
+    IDevice* device_a = meshes[0]->impl().get_devices()[0];
+    const DeviceAddr address = dram_on(*meshes[0], 1)->address();
+    ASSERT_EQ(dram_on(*meshes[1], 1)->address(), address);
+    const uint32_t num_pages = meshes[0]->allocator()->get_num_banks(BufferType::DRAM);
+    const BufferShardingArgs args = with_address(BufferShardingArgs(), address);
+
+    {
+        auto held = dram_on(device_a, 1, address);
+        EXPECT_EQ(
+            place_on_both_coowners(meshes, args, num_pages, BufferType::DRAM), (std::array<bool, 2>{false, false}));
+    }
+    EXPECT_EQ(place_on_both_coowners(meshes, args, num_pages, BufferType::DRAM), (std::array<bool, 2>{true, true}));
 }
 
 // The device opened without HYBRID mode, whatever an earlier test left set.
@@ -1017,6 +1202,18 @@ TEST_F(AddressedAllocationLockstepModeTest, ConcurrentPlacementsTakeARangeOnce) 
     const auto on_mesh = [&] { return l1_at(static_cast<IDevice*>(&mesh), base); };
     const auto on_submesh = [&] { return l1_at(static_cast<IDevice*>(submesh.get()), base); };
     EXPECT_EQ(place_concurrently(on_mesh, on_submesh), kOneEachRound);
+}
+
+// DRAM at a given address needs no HYBRID mode.
+TEST_F(AddressedAllocationLockstepModeTest, DramBufferTakesTheGivenAddress) {
+    auto& mesh = *this->devices_[0];
+    ASSERT_NE(mesh.allocator_impl()->get_config().allocator_mode, AllocatorMode::HYBRID);
+    const DeviceAddr base = dram_on(mesh, 2)->address();
+    auto held = dram_on(mesh, 1, base + kPage);
+    EXPECT_EQ(held->address(), base + kPage);
+
+    const std::string error = error_of([&] { dram_on(mesh, 2, base); });
+    EXPECT_TRUE(contains(error, fmt::format("buffer {} at [{:#x}", held->unique_id().value(), base + kPage))) << error;
 }
 
 // One MeshDevice over every chip of the system mesh, with the HYBRID allocator.

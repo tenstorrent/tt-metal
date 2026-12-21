@@ -604,14 +604,17 @@ void BufferImpl::validate_requested_addresses(
         "A buffer at {:#x} over memory it does not own is not allocated, so it cannot be allocated at a given address",
         view_address.value_or(0));
     TT_FATAL(
-        buffer_type == BufferType::L1,
-        "Allocation at a given address is only supported for L1 buffers, but this buffer is {}",
+        buffer_type == BufferType::L1 || buffer_type == BufferType::DRAM,
+        "Allocation at a given address is only supported for L1 and DRAM buffers, but this buffer is {}",
         enchantum::to_string(buffer_type));
+    TT_FATAL(
+        buffer_type == BufferType::L1 || lockstep_request,
+        "A DRAM buffer takes one address on every bank (set_allocation_address), not one per core");
     TT_FATAL(
         experimental::per_core_allocation::is_per_core_allocation(sharding_args) != lockstep_request,
         "A per-core buffer takes an address per core (set_per_core_allocation_addresses), and a lockstep buffer one "
         "address (set_allocation_address)");
-    TT_FATAL(size != 0, "A buffer of size 0 takes no L1, so it cannot be allocated at a given address");
+    TT_FATAL(size != 0, "A buffer of size 0 takes no memory, so it cannot be allocated at a given address");
 }
 
 std::shared_ptr<Buffer> BufferImpl::create_owning(
@@ -761,9 +764,9 @@ void BufferImpl::allocate_impl(Buffer& self) {
         validate_sub_device_manager_id(sub_device_manager_id_, device_);
 
         if (requested_address_.has_value() || !requested_per_core_addresses_.empty()) {
-            // The chips' L1 is also tracked by the other allocators over it (the chips' own, every MeshDevice spanning
-            // them), which this allocator does not see, so pass them in. Sub-device allocators own L1 none of them
-            // reports, so a placement cannot be checked while a sub-device manager is loaded.
+            // The chips' memory is also tracked by the other allocators over it (the chips' own, every MeshDevice
+            // spanning them), whose L1 and DRAM this allocator does not hold, so pass them in. Sub-device allocators
+            // own L1 none of them reports, so a placement cannot be checked while a sub-device manager is loaded.
             TT_FATAL(
                 device_->get_active_sub_device_manager_id() == device_->get_default_sub_device_manager_id(),
                 "Allocation at a given address does not support a loaded sub-device manager");

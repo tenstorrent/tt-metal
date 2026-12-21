@@ -84,10 +84,10 @@ struct SocketMemoryConfig {
     // (device, core). Needs L1 storage and TT_METAL_ALLOCATOR_MODE_HYBRID=1 set before the device is opened, and the
     // rank that builds a per-core endpoint must drive that endpoint's device.
     bool per_core_allocation = false;
-    // Where the socket's L1 buffers go instead of where first fit puts them (experimental/addressed_allocation): the
-    // receiver's FIFO, and each endpoint's config buffer. Each is the buffer's address on every core it takes, or on
-    // its endpoint core when allocated per core. Set on the side that makes the buffer; the peer learns its addresses
-    // in the handshake.
+    // Where the socket's buffers go instead of where first fit puts them (experimental/addressed_allocation): the
+    // receiver's FIFO, in L1 or DRAM (socket_storage_type), and each endpoint's config buffer, in L1. Each is the
+    // buffer's address on every bank it takes, or on its endpoint core when allocated per core. Set on the side that
+    // makes the buffer; the peer learns its addresses in the handshake.
     std::optional<DeviceAddr> fifo_address = std::nullopt;
     std::optional<DeviceAddr> sender_config_address = std::nullopt;
     std::optional<DeviceAddr> receiver_config_address = std::nullopt;
