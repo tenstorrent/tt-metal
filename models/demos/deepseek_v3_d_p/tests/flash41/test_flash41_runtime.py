@@ -557,15 +557,18 @@ def test_private_slot_storage(monkeypatch, expect_error):
     for layer, window in enumerate(windows):
         assert window.cache is storage.ring(layer)
         private.add(window.cache)
-        scratch.add(window.indices)
+        if layer < 2:
+            scratch.add(window.indices)
+        else:
+            assert window.indices is None
     for layer, history in histories.items():
         assert (history.kv, history.keys) == storage.history(layer)
         assert history.capacity == 5120
         private.update((history.kv, history.keys))
         scratch.update((history.active_kv, history.active_keys))
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 28 and len(scratch) == 31
-    assert len(allocations) == len(set(exports) | private | scratch) == 64
+    assert len(private) == 28 and len(scratch) == 13
+    assert len(allocations) == len(set(exports) | private | scratch) == 46
 
 
 @pytest.mark.parametrize("end", [32, 64])

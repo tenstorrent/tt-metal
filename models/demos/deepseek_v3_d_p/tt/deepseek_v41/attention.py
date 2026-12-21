@@ -16,15 +16,17 @@ class Window:
 
     Input is a validated single-user record. The runner must never resume
     further than one chunk behind the previous end without replaying the prefix.
-    Both the indices and the cache are borrowed until the next invocation.
+    Only the two local layers need indices here. Compressed layers already
+    include the same window prefix in their selected pair indices.
     """
 
     def __init__(self, storage, layer):
-        mesh = storage.mesh
         self.cache = storage.ring(layer)
-        self.indices = ttnn.allocate_tensor_on_device(
-            ttnn.Shape([1, 1, 160, 128]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
-        )
+        self.indices = None
+        if layer < 2:
+            self.indices = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, 160, 128]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, storage.mesh, ttnn.DRAM_MEMORY_CONFIG
+            )
 
     def __call__(self, kv, metadata):
         # The column varies fastest in the logical token numbering.

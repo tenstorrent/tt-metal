@@ -26,8 +26,9 @@ Tensor prepare_flash_input(
     const Tensor& expert_span,
     bool serving);
 
-// Update the selected 5248-row BF16 ring and write local causal indices.
-Tensor update_flash_window(const Tensor& record, const Tensor& values, const Tensor& ring, const Tensor& indices);
+// Update the selected 5248-row BF16 ring. Return local causal indices if supplied, otherwise the ring.
+Tensor update_flash_window(
+    const Tensor& record, const Tensor& values, const Tensor& ring, std::optional<Tensor> indices);
 
 // Update the requested slot and stage its BF16 KV or index prefix.
 Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active);
