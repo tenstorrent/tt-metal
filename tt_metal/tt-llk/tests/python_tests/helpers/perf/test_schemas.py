@@ -2357,7 +2357,7 @@ PERF_TEST_SCHEMAS = {
         "test_name_aliases": {"perf_unpack_transpose": "perf_unpack_transpose"},
     },
     "perf_custom_mm": {
-        "version": 4,
+        "version": 5,
         "columns": [
             "c_dimm",
             "clear_src",
@@ -2379,6 +2379,7 @@ PERF_TEST_SCHEMAS = {
             "k_dimm",
             "loop_factor",
             "marker",
+            "math_fidelity",
             "num_calls",
             "num_faces",
             "num_faces_A",

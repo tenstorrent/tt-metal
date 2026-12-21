@@ -82,14 +82,15 @@ constexpr bool custom_mm_legal_in1_shape(const TensorShape shape)
 
 // Math replay length of one output tile (MOVD2Bs doubled for 8-row in0 faces):
 // full: 4 MVMUL + 2 MOVD2B + ZEROSRC + 2 ELWADD = 9 (11); narrow: 2 MVMUL + 1 MOVD2B + ZEROSRC + 1 ELWADD = 5 (6).
+// HiFi2 (full in1 only) records the 4 MVMULs once per fidelity phase: 13 (15).
 // Keep in sync with the replay recordings in llk_math_custom_mm.h.
-constexpr std::uint32_t custom_mm_replay_buf_len(const std::uint32_t operandB_face_r_dim, const std::uint32_t in1_num_faces)
+constexpr std::uint32_t custom_mm_replay_buf_len(const std::uint32_t operandB_face_r_dim, const std::uint32_t in1_num_faces, const bool hifi2 = false)
 {
     if (custom_mm_narrow(in1_num_faces))
     {
         return operandB_face_r_dim == 8 ? 6 : 5;
     }
-    return operandB_face_r_dim == 8 ? 11 : 9;
+    return (operandB_face_r_dim == 8 ? 11 : 9) + (hifi2 ? 4 : 0);
 }
 
 // Widest ct_dim the unpack MOP covers: the full unpack and 8 reuses, two more runs of 8 reuses, then 9 reuses ending
