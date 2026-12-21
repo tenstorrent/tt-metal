@@ -377,11 +377,11 @@ inline void row_pass_tile_end_slots()
  * with acc_to_dest False. Row broadcast passes the two faces of a face column (0 and 2 on the first post, 1 and 3 on the second), then releases the last two
  * posts, which repeat the first two, unread.
  *
- * The pass records its replay body at the top of replay bank 0 (@ref broadcast_replay_base): column GROUPS 1 slots 28 to 30, column GROUPS 2 slots 24 to 30 (23
- * to 30 with LATE_SWITCH), row slots 19 to 30 (4 for phase 0, 3 for a later phase, @ref ROW_PASS_TILE_END_LEN for the end of the tile). An SFPU op that records
- * a body into those slots and the pass overwrite each other: gcd (slots 0 to 28) overlaps every pass, lcm (0 to 27) every pass but column GROUPS 1, and a body
- * that ends below slot 19 (tanh, gelu, mac, the quant family 0 to 18, ...) overlaps none of them. A flow that runs such an op and this multiply with one init
- * each loses whichever recorded first: run the init of the one that ran first again before its next use (the lcm init has the same note).
+ * The pass records its replay body at the top of replay bank 0 (@ref broadcast_replay_base): column GROUPS 1 slots 28 to 30, column GROUPS 2 slots 24 to 30 (8
+ * slots, 23 to 30, with LATE_SWITCH), row slots 19 to 30 (4 for phase 0, 3 for a later phase, @ref ROW_PASS_TILE_END_LEN for the end of the tile). An SFPU op
+ * that records a body into those slots and the pass overwrite each other: gcd (slots 0 to 28) overlaps every pass, lcm (0 to 27) every pass but column GROUPS
+ * 1, and a body that ends below slot 19 (tanh, gelu, mac, the quant family 0 to 18, ...) overlaps none of them. A flow that runs such an op and this multiply
+ * with one init each loses whichever recorded first: run the init of the one that ran first again before its next use (the lcm init has the same note).
  *
  * Only ELWMUL has a fidelity above LoFi (init static_asserts it), so the gate that reaches this function is false for ELWADD and ELWSUB.
  *
