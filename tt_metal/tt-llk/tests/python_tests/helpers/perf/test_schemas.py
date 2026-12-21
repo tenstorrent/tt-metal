@@ -2896,7 +2896,7 @@ PERF_TEST_SCHEMAS_QSR = {
         },
     },
     "perf_eltwise_binary_sfpu_quasar": {
-        "version": 8,
+        "version": 9,
         "columns": [
             "approx_mode",
             "data_copy_type",
@@ -2922,6 +2922,7 @@ PERF_TEST_SCHEMAS_QSR = {
             "num_faces_A",
             "num_faces_B",
             "output_format",
+            "quant_scale_bits",
             "sfpu_bcast_dim",
             "sign_magnitude",
             "src0_tile_idx",
@@ -2941,7 +2942,9 @@ PERF_TEST_SCHEMAS_QSR = {
             "perf_eltwise_binary_sfpu_quasar": "perf_eltwise_binary_sfpu_quasar"
         },
         # A baseline without the column ran VectorMode.RC, so the perf gate matches it there.
-        "column_defaults": {"vector_mode": "VectorMode.RC"},
+        # Likewise, every config predating quant_scale_bits read the scale from operand B,
+        # which the harness records as 0.
+        "column_defaults": {"vector_mode": "VectorMode.RC", "quant_scale_bits": 0},
     },
     "perf_eltwise_unary_datacopy_quasar": {
         "version": 7,

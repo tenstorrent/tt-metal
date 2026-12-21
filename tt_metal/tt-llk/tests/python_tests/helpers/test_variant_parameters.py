@@ -2386,10 +2386,12 @@ class SCALE(RuntimeParameter):
     """fp32 bit-pattern of the quant family's per-tensor scale, parked by the *_SCALAR
     inits instead of being read from operand B. Ignored by every other binary op."""
 
-    scale_bits: int = 0
+    # Not scale_bits: MOE_GATE_NORMALIZE_PARAMS already uses that field name, and
+    # test_parameter_field_names_are_globally_unique requires one owner per name.
+    quant_scale_bits: int = 0
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr std::uint32_t SCALE = {self.scale_bits}u;"
+        return f"constexpr std::uint32_t SCALE = {self.quant_scale_bits}u;"
 
     def convert_to_struct_fields(self) -> tuple[str, str]:
         return "std::uint32_t SCALE;", "I"

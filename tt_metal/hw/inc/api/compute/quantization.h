@@ -404,12 +404,13 @@ ALWI void dequant_int8_tile_init(const uint32_t zero_point) {
     MATH((SFPU_BINARY_INIT_FN_ARGS(dequant_int32, sfpu::dequant_init, (APPROX, false, true), zero_point)));
 }
 
-#ifdef ARCH_QUASAR
 // The per-tensor scale is the same number for every element, so the init parks it in an LREG and the
 // per-row operand-B load disappears from the inner loop. The caller supplies the scale instead of a
-// second tile, which also means the tile never has to be built. Int32 output only, and Quasar only:
-// Blackhole and Wormhole have no parked-scale path in their ckernel_sfpu_quant.h. Use the operand-B
-// forms above whenever the scale varies across the tensor, as in per-channel quantization.
+// second tile, which also means the tile never has to be built. Use the operand-B forms above
+// whenever the scale varies across the tensor, as in per-channel quantization.
+//
+// No 8-bit output variants: quant and requant write Int32 here, dequant writes fp32.
+#ifdef ARCH_QUASAR
 
 // clang-format off
 /**
@@ -498,10 +499,10 @@ ALWI void dequant_scalar_tile(uint32_t idst0, uint32_t odst) {
  *
  * Return value: None
  *
- * | Argument   | Description                              | Data type | Valid range         | Required |
- * |------------|------------------------------------------|-----------|---------------------|----------|
- * | zero_point | z_out, as an fp32 bit pattern            | uint32_t  | |z_out| <= 2^24     | Yes      |
- * | scale      | The per-tensor scale, as an fp32 pattern | uint32_t  | Any number          | Yes      |
+ * | Argument   | Description                              | Data type | Valid range              | Required |
+ * |------------|------------------------------------------|-----------|--------------------------|----------|
+ * | zero_point | The output zero point, as fp32 bits      | uint32_t  | Integer in [-2^24, 2^24] | Yes      |
+ * | scale      | The per-tensor scale, as an fp32 pattern | uint32_t  | Any number               | Yes      |
  * */
 // clang-format on
 ALWI void quant_scalar_tile_init(const uint32_t zero_point, const uint32_t scale) {
@@ -518,15 +519,17 @@ ALWI void quant_scalar_tile_init(const uint32_t zero_point, const uint32_t scale
  * Initialize the sfpu for requantize with a per-tensor scale. Must be called before requant_scalar_tile.
  * To be called once at beginning of a kernel.
  *
- * All arguments are fp32 bit patterns. scale may be a runtime value.
+ * All arguments are fp32 bit patterns. As with requant_tile_init, zero_point is the folded input
+ * offset, precomputed by the caller as -z_in * (s_in / s_out); out_zero_point carries z_out. scale
+ * may be a runtime value.
  *
  * Return value: None
  *
- * | Argument       | Description                              | Data type | Valid range         | Required |
- * |----------------|------------------------------------------|-----------|---------------------|----------|
- * | zero_point     | z_out, as an fp32 bit pattern            | uint32_t  | |z_out| <= 2^24     | Yes      |
- * | scale          | The per-tensor scale, as an fp32 pattern | uint32_t  | Any number          | Yes      |
- * | out_zero_point | Added after rounding, fp32 bit pattern   | uint32_t  | |value| <= 2^24     | No       |
+ * | Argument       | Description                                    | Data type | Valid range              | Required |
+ * |----------------|------------------------------------------------|-----------|--------------------------|----------|
+ * | zero_point     | -z_in * (s_in / s_out), as an fp32 bit pattern | uint32_t  | Any number               | Yes      |
+ * | scale          | The per-tensor scale, as an fp32 pattern       | uint32_t  | Any number               | Yes      |
+ * | out_zero_point | The output zero point, as an fp32 bit pattern  | uint32_t  | Integer in [-2^24, 2^24] | No       |
  * */
 // clang-format on
 ALWI void requant_scalar_tile_init(const uint32_t zero_point, const uint32_t scale, const uint32_t out_zero_point = 0) {
@@ -535,8 +538,8 @@ ALWI void requant_scalar_tile_init(const uint32_t zero_point, const uint32_t sca
         sfpu::requant_scalar_init,
         (APPROX, false /*SIGN_MAGNITUDE_FORMAT*/, DataFormat::Int32, false /*INT8_INPUT*/),
         zero_point,
-        out_zero_point,
-        scale)));
+        scale,
+        out_zero_point)));
 }
 
 // clang-format off
@@ -563,6 +566,46 @@ ALWI void dequant_scalar_tile_init(const uint32_t zero_point, const uint32_t sca
         zero_point,
         scale)));
 }
+
+#else
+// Blackhole and Wormhole have no parked-scale path in their ckernel_sfpu_quant.h, but the Compute
+// API keeps one signature per entry point on every architecture. The wrappers are templates so the
+// static_assert fires only when one is called, the same shape as the UInt32 stubs in
+// compute_kernel_api.h.
+
+template <bool scalar_scale_unsupported = false>
+ALWI void quant_scalar_tile([[maybe_unused]] uint32_t idst0, [[maybe_unused]] uint32_t odst) {
+    static_assert(scalar_scale_unsupported, "quant_scalar_tile is only supported on Quasar");
+}
+
+template <bool scalar_scale_unsupported = false>
+ALWI void requant_scalar_tile([[maybe_unused]] uint32_t idst0, [[maybe_unused]] uint32_t odst) {
+    static_assert(scalar_scale_unsupported, "requant_scalar_tile is only supported on Quasar");
+}
+
+template <bool scalar_scale_unsupported = false>
+ALWI void dequant_scalar_tile([[maybe_unused]] uint32_t idst0, [[maybe_unused]] uint32_t odst) {
+    static_assert(scalar_scale_unsupported, "dequant_scalar_tile is only supported on Quasar");
+}
+
+template <bool scalar_scale_unsupported = false>
+ALWI void quant_scalar_tile_init([[maybe_unused]] const uint32_t zero_point, [[maybe_unused]] const uint32_t scale) {
+    static_assert(scalar_scale_unsupported, "quant_scalar_tile_init is only supported on Quasar");
+}
+
+template <bool scalar_scale_unsupported = false>
+ALWI void requant_scalar_tile_init(
+    [[maybe_unused]] const uint32_t zero_point,
+    [[maybe_unused]] const uint32_t scale,
+    [[maybe_unused]] const uint32_t out_zero_point = 0) {
+    static_assert(scalar_scale_unsupported, "requant_scalar_tile_init is only supported on Quasar");
+}
+
+template <bool scalar_scale_unsupported = false>
+ALWI void dequant_scalar_tile_init([[maybe_unused]] const uint32_t zero_point, [[maybe_unused]] const uint32_t scale) {
+    static_assert(scalar_scale_unsupported, "dequant_scalar_tile_init is only supported on Quasar");
+}
+
 #endif  // ARCH_QUASAR
 
 }  // namespace ckernel

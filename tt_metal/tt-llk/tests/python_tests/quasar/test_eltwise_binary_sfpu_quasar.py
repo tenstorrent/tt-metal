@@ -2454,8 +2454,10 @@ def test_eltwise_binary_sfpu_quant_api_special_quasar(binary_op):
     )
 
 
-# A scale the init can park exactly, one from each end of the sweep set plus unity.
-_QAPI_SCALAR_SCALES = [0.125, 1.0, 4.0]
+# One scale from each end of the sweep set plus unity. 0.1 is the one that matters most: the
+# other three have zero low 16 bits, so only 0.1 exercises the lower half of the pair of
+# SFPLOADIs that parks the scale.
+_QAPI_SCALAR_SCALES = [0.125, 1.0, 4.0, 0.1]
 
 
 @pytest.mark.quasar
@@ -2463,17 +2465,26 @@ _QAPI_SCALAR_SCALES = [0.125, 1.0, 4.0]
 @pytest.mark.parametrize("scale", _QAPI_SCALAR_SCALES)
 def test_eltwise_binary_sfpu_quant_api_scalar_scale_quasar(binary_op, scale):
     """A per-tensor scale parked by the init gives the same words as the same scale riding
-    operand B, which is what the dropped per-row SFPLOAD used to fetch."""
+    operand B, which is what the dropped per-row SFPLOAD used to fetch.
+
+    The parked run is handed the sweep's *varying* per-lane scales in operand B while the
+    twin gets the uniform one. Both must still agree: operand B is what the kernel no longer
+    reads, so staging the correct scale there would let a kernel that quietly kept the load
+    pass anyway. Eight tile pairs, so the parked LREG1 also has to survive across calls.
+    """
     twin = _QAPI_SCALAR_TWIN[binary_op]
     generator = np.random.default_rng(7)
-    in0, sc, zp = _qapi_sweep_stimuli(twin, MAX_TILE_ELEMENTS, generator)
+    in0, decoy, zp = _qapi_sweep_stimuli(
+        twin, _QAPI_SWEEP_PAIRS * MAX_TILE_ELEMENTS, generator
+    )
     scale_bits = int(np.uint32(_qapi_f32_bits([scale])[0]))
-    sc = np.full(sc.size, np.int32(scale_bits), dtype=np.int32)
+    sc = np.full(decoy.size, np.int32(scale_bits), dtype=np.int32)
+    assert (decoy != sc).any(), "decoy operand B must differ from the parked scale"
 
     expected, defined, tie = _qapi_golden(twin, in0, sc, zp)
     out_format = _qapi_output_format(twin)
     scalar = _run_quant_api_words(
-        binary_op, in0, sc, zp, out_format, scale_bits=scale_bits
+        binary_op, in0, decoy, zp, out_format, scale_bits=scale_bits
     )
     operand_b = _run_quant_api_words(twin, in0, sc, zp, out_format)
 
@@ -2484,7 +2495,8 @@ def test_eltwise_binary_sfpu_quant_api_scalar_scale_quasar(binary_op, scale):
     assert not mismatch.any(), (
         f"{binary_op} at scale {scale} differs from {twin} on the same uniform scale "
         f"in {int(mismatch.sum())} lanes: parked {_qapi_hex(scalar[mismatch][:8])} "
-        f"vs operand B {_qapi_hex(operand_b[mismatch][:8])}"
+        f"vs operand B {_qapi_hex(operand_b[mismatch][:8])}. A per-lane spread points at "
+        f"the decoy operand B being read instead of the parked scale."
     )
 
 

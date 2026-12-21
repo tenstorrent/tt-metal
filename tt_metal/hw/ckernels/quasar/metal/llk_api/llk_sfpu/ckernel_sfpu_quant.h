@@ -467,18 +467,22 @@ inline void quant_init(const std::uint32_t zero_point) {
  * so adding one silently breaks every existing call site.
  *
  * @tparam APPROXIMATION_MODE: Unused.
- * @tparam SIGN_MAGNITUDE_FORMAT: Int32 / UInt8 output is stored as sign-magnitude; no effect on Int8.
- * @tparam OUTPUT_FORMAT: values = <Int32: [-128, 127], UInt8: [0, 255], Int8: the two's-complement byte>
+ * @tparam SIGN_MAGNITUDE_FORMAT: Must be false; the parameter is kept to mirror @ref quant_init.
+ * @tparam OUTPUT_FORMAT: Must be Int32. The 8-bit and sign-magnitude parked-scale combinations have
+ *         no caller and no test, so a static_assert rejects them rather than shipping them untested.
  * @param zero_point: fp32 bit pattern of an integer zero point, |zero_point| <= 2^24.
  * @param scale: fp32 bit pattern of the per-tensor scale. May be a runtime value.
- * @note Call before @ref calculate_quant_int32 or @ref calculate_quant_int32_int8_pack with
- *       SCALAR_SCALE set. Clobbers LREG1-7 and RG13.
+ * @note Call before @ref calculate_quant_int32 with SCALAR_SCALE set. Clobbers LREG1-7 and RG13.
  */
 template <
     bool APPROXIMATION_MODE /*unused*/,
     bool SIGN_MAGNITUDE_FORMAT = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32>
 inline void quant_scalar_init(const std::uint32_t zero_point, const std::uint32_t scale) {
+    static_assert(
+        OUTPUT_FORMAT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT,
+        "quant_scalar_init covers Int32 output only: the 8-bit and sign-magnitude parked-scale "
+        "combinations have no caller and no test");
     quant_family_init<
         QuantVariant::Quant,
         SIGN_MAGNITUDE_FORMAT,
@@ -516,15 +520,16 @@ inline void requant_init(const std::uint32_t zero_point, const std::uint32_t out
  *        why this is a separate entry point rather than a defaulted argument.
  *
  * @tparam APPROXIMATION_MODE: Unused.
- * @tparam SIGN_MAGNITUDE_FORMAT: Int32 Dest values are sign-magnitude; no effect on an int8 input
- *         or an Int8 output.
- * @tparam OUTPUT_FORMAT: values = <Int32: [-128, 127], UInt8: [0, 255], Int8: the two's-complement byte>
- * @tparam INT8_INPUT: Operand A is the UInt8-unpacked int8 byte; zero_point carries the -128 * scale fold.
- * @param zero_point: fp32 bit pattern added before rounding.
+ * @tparam SIGN_MAGNITUDE_FORMAT: Must be false; the parameter is kept to mirror @ref requant_init.
+ * @tparam OUTPUT_FORMAT: Must be Int32, and @p INT8_INPUT false. As with @ref quant_scalar_init, the
+ *         other combinations have no caller and no test, so a static_assert rejects them.
+ * @tparam INT8_INPUT: Must be false.
+ * @param zero_point: fp32 bit pattern added before rounding; the folded input offset, as for
+ *        @ref requant_init.
+ * @param scale: fp32 bit pattern of the per-tensor scale. May be a runtime value. Second, matching
+ *        the Compute API wrapper, so a swapped forward does not compile silently.
  * @param out_zero_point: fp32 bit pattern of an integer added after rounding, |out_zero_point| <= 2^24.
- * @param scale: fp32 bit pattern of the per-tensor scale. May be a runtime value.
- * @note Call before @ref calculate_requant_int32 or @ref calculate_requant_int32_int8_pack with the
- *       same INT8_INPUT and SCALAR_SCALE set. Clobbers LREG1-7 and RG13.
+ * @note Call before @ref calculate_requant_int32 with SCALAR_SCALE set. Clobbers LREG1-7 and RG13.
  */
 template <
     bool APPROXIMATION_MODE /*unused*/,
@@ -532,7 +537,11 @@ template <
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
     bool INT8_INPUT = false>
 inline void requant_scalar_init(
-    const std::uint32_t zero_point, const std::uint32_t out_zero_point, const std::uint32_t scale) {
+    const std::uint32_t zero_point, const std::uint32_t scale, const std::uint32_t out_zero_point) {
+    static_assert(
+        OUTPUT_FORMAT == DataFormat::Int32 && !SIGN_MAGNITUDE_FORMAT && !INT8_INPUT,
+        "requant_scalar_init covers Int32 in and out only: the 8-bit and sign-magnitude parked-scale "
+        "combinations have no caller and no test");
     quant_family_init<QuantVariant::Requant, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT, true /*SCALAR_SCALE*/>(
         zero_point, out_zero_point, scale);
 }
@@ -558,17 +567,26 @@ inline void dequant_init(const std::uint32_t zero_point) {
  *        why this is a separate entry point rather than a defaulted argument.
  *
  * @tparam APPROXIMATION_MODE: Unused.
- * @tparam SIGN_MAGNITUDE_FORMAT: Operand A is sign-magnitude int32; no effect on an int8 input.
- * @tparam INT8_INPUT: Operand A is the UInt8-unpacked int8 byte.
- * @param zero_point: fp32 bit pattern of -z_in (-(z_in + 128) for an int8 input); the caller negates.
+ * @tparam SIGN_MAGNITUDE_FORMAT: Must be false; the parameter is kept to mirror @ref dequant_init.
+ * @tparam INT8_INPUT: Must be false. As with @ref quant_scalar_init, the int8-input and
+ *         sign-magnitude parked-scale combinations have no caller and no test.
+ * @param zero_point: fp32 bit pattern of -z_in; the caller negates.
  * @param scale: fp32 bit pattern of the per-tensor scale. May be a runtime value.
- * @note Call before @ref calculate_dequant_int32 with the same SIGN_MAGNITUDE_FORMAT / INT8_INPUT and
- *       SCALAR_SCALE set. Clobbers LREG1, LREG2 and LREG7.
+ * @note Call before @ref calculate_dequant_int32 with SCALAR_SCALE set. Clobbers LREG1, LREG2
+ *       and LREG7.
  */
 template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void dequant_scalar_init(const std::uint32_t zero_point, const std::uint32_t scale) {
-    quant_family_init<QuantVariant::Dequant, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, INT8_INPUT, true>(
-        zero_point, 0 /*out_zero_point*/, scale);
+    static_assert(
+        !SIGN_MAGNITUDE_FORMAT && !INT8_INPUT,
+        "dequant_scalar_init covers Int32 input only: the int8-input and sign-magnitude parked-scale "
+        "combinations have no caller and no test");
+    quant_family_init<
+        QuantVariant::Dequant,
+        SIGN_MAGNITUDE_FORMAT,
+        DataFormat::Int32,
+        INT8_INPUT,
+        true /*SCALAR_SCALE*/>(zero_point, 0 /*out_zero_point*/, scale);
 }
 
 /**
@@ -577,10 +595,12 @@ inline void dequant_scalar_init(const std::uint32_t zero_point, const std::uint3
  * @tparam APPROXIMATION_MODE: Unused.
  * @tparam ITERATIONS: Rows per face.
  * @tparam SIGN_MAGNITUDE_FORMAT: Must match @ref quant_init.
- * @tparam SCALAR_SCALE: Must match @ref quant_init; dst_index_in1 is then ignored.
+ * @tparam SCALAR_SCALE: Set when the init was @ref quant_scalar_init rather than
+ *         @ref quant_init; dst_index_in1 is then ignored.
  * @tparam TILE_SHAPE: Dest tile shape. Last, so SFPU_BINARY_CALL_TINY_TILE can append it.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
- * @note Call @ref quant_init with OUTPUT_FORMAT Int32 or UInt8 first.
+ * @note Call @ref quant_init with OUTPUT_FORMAT Int32 or UInt8 first, or @ref quant_scalar_init
+ *       under SCALAR_SCALE, which is Int32 only.
  */
 template <
     bool APPROXIMATION_MODE /*unused*/,
@@ -612,10 +632,12 @@ inline void calculate_quant_int32(
  * @tparam ITERATIONS: Rows per face.
  * @tparam SIGN_MAGNITUDE_FORMAT: Must match @ref requant_init.
  * @tparam INT8_INPUT: Must match @ref requant_init.
- * @tparam SCALAR_SCALE: Must match @ref requant_init; dst_index_in1 is then ignored.
+ * @tparam SCALAR_SCALE: Set when the init was @ref requant_scalar_init rather than
+ *         @ref requant_init; dst_index_in1 is then ignored.
  * @tparam TILE_SHAPE: Dest tile shape. Last, so SFPU_BINARY_CALL_TINY_TILE can append it.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
- * @note Call @ref requant_init with OUTPUT_FORMAT Int32 or UInt8 first.
+ * @note Call @ref requant_init with OUTPUT_FORMAT Int32 or UInt8 first, or @ref requant_scalar_init
+ *       under SCALAR_SCALE, which is Int32 only.
  */
 template <
     bool APPROXIMATION_MODE /*unused*/,
@@ -647,10 +669,11 @@ inline void calculate_requant_int32(
  * @tparam ITERATIONS: Rows per face.
  * @tparam SIGN_MAGNITUDE_FORMAT: Must match @ref dequant_init.
  * @tparam INT8_INPUT: Must match @ref dequant_init.
- * @tparam SCALAR_SCALE: Must match @ref dequant_init; dst_index_in1 is then ignored.
+ * @tparam SCALAR_SCALE: Set when the init was @ref dequant_scalar_init rather than
+ *         @ref dequant_init; dst_index_in1 is then ignored.
  * @tparam TILE_SHAPE: Dest tile shape. Last, so SFPU_BINARY_CALL_TINY_TILE can append it.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
- * @note Call @ref dequant_init first.
+ * @note Call @ref dequant_init, or @ref dequant_scalar_init under SCALAR_SCALE, first.
  */
 template <
     bool APPROXIMATION_MODE /*unused*/,
@@ -676,11 +699,11 @@ inline void calculate_dequant_int32(
  *
  * @tparam APPROXIMATION_MODE: Unused.
  * @tparam ITERATIONS: Rows per face.
- * @tparam SCALAR_SCALE: Must match @ref quant_init; dst_index_in1 is then ignored.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
- * @note Call @ref quant_init with OUTPUT_FORMAT Int8 first; pack the result as UInt8.
+ * @note Call @ref quant_init with OUTPUT_FORMAT Int8 first; pack the result as UInt8. No parked-scale
+ *       form: the scalar inits are Int32-output only.
  */
-template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS, bool SCALAR_SCALE = false>
+template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_quant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     quant_family<
@@ -690,7 +713,7 @@ inline void calculate_quant_int32_int8_pack(
         trisc::DstTileShape::Tile32x32,
         DataFormat::Int8,
         false /*INT8_INPUT*/,
-        SCALAR_SCALE>(dst_index_in0, dst_index_in1, dst_index_out);
+        false /*SCALAR_SCALE*/>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 /**
@@ -699,15 +722,11 @@ inline void calculate_quant_int32_int8_pack(
  * @tparam APPROXIMATION_MODE: Unused.
  * @tparam ITERATIONS: Rows per face.
  * @tparam INT8_INPUT: Must match @ref requant_init.
- * @tparam SCALAR_SCALE: Must match @ref requant_init; dst_index_in1 is then ignored.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
- * @note Call @ref requant_init with OUTPUT_FORMAT Int8 first; pack the result as UInt8.
+ * @note Call @ref requant_init with OUTPUT_FORMAT Int8 first; pack the result as UInt8. No parked-scale
+ *       form: the scalar inits are Int32-output only.
  */
-template <
-    bool APPROXIMATION_MODE /*unused*/,
-    int ITERATIONS = SFPU_ITERATIONS,
-    bool INT8_INPUT = false,
-    bool SCALAR_SCALE = false>
+template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS, bool INT8_INPUT = false>
 inline void calculate_requant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     quant_family<
@@ -717,7 +736,7 @@ inline void calculate_requant_int32_int8_pack(
         trisc::DstTileShape::Tile32x32,
         DataFormat::Int8,
         INT8_INPUT,
-        SCALAR_SCALE>(dst_index_in0, dst_index_in1, dst_index_out);
+        false /*SCALAR_SCALE*/>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 }  // namespace ckernel::sfpu
