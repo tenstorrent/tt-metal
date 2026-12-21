@@ -6335,10 +6335,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                                   : lat + double(B) * Kt * Nt / double(std::max<uint32_t>(1, kw.l1b)) *
                                                               (double(noc::T_SVC_L1) + fw) + tail;
                         double tc = std::max({core, dram_c, serve});
-                        // (PV6: the lazy link terms are skipped only for a candidate that cannot be taken: the tie band included,
-                        // since a candidate within 1 + TIE of the best is taken on more cores or a better rank below; a
-                        // floor-only price there took QB2 Q K^T 8 heads S 256 d 128 at 2.252 us, priced in full 2.279)
-                        if (!best || batched_period(tc, fk, uint32_t(cores), 4) <= best->first * (1 + TIE)) {
+                        if (!best || batched_period(tc, fk, uint32_t(cores), 4) < best->first * (1 - TIE)) {
                             // (SPLIT's odd tiles, (k mod ibw) pcn + n odd, depend on ibw only when pcn and ibw are both odd)
                             const auto key = std::make_tuple(pcn, G, (v_split && pcn % 2 && ibw % 2) ? ibw : 0, v_split, v_in,
                                                              v_n0, v_dg, v_st);
@@ -6365,7 +6362,7 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                             // it and the last block's compute after it (it replaces the fitted L1_SAT stream rate)
                             // (lazily: only while it can still win; the plain link load is its floor)
                             if (lk.wh < 0.0 && (!best || batched_period(std::max(tc, lat + lk.all + comp), fk,
-                                                                        uint32_t(cores), 4) <= best->first * (1 + TIE))) {
+                                                                        uint32_t(cores), 4) < best->first * (1 - TIE))) {
                                 lk.wh = l1_wormhole(lk.flows);
                             }
                             tc = std::max(tc, lat + std::max(lk.wh, lk.all) + comp);
