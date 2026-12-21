@@ -1657,6 +1657,27 @@ notes:
   closed: '2026-12-16T15:18:23'
   why_closed: 'Attempt 4 had already marked test_serving_load ISOLATION_TEST (byte identity of every served write, slim
     vs full load, and the refusals): accepted by the overseer after a test-reviewer pass; the gate re-runs that unit traced.'
+- id: OV-159
+  tasks:
+  - KC.1
+  status: open
+  t: '2026-12-21T11:22:45'
+  text: 'Owner chose option A (2026-12-21): RG.1 (before you) makes the packed / owned history gather and the gather engine
+    move the served 4-bit records as they are, and its report (results/RG.1_report.md) says whether the stock compressor
+    with COMPRESS_KV_SERVED=bfp4_rows now runs single 8192 / 5120 and 4x2k packed. Step 0 is then answered by RG.1: do not
+    repeat it unless RG.1''s report shows a failure. Start from your own draft /scratch/dnijemcevic/kc1/kc1_integration_wip.patch
+    (never run): apply, then the op probe and the model probe (KC1_SIDES=off,on), time host enqueue first (the op builds
+    its program descriptor in Python every call), and only with verdict pays go on to the gate. Report in results/KC.1_report.md
+    exactly which writes take the op''s records (aligned single) and which take latent + stock rope + pack (unaligned, replay,
+    packed).'
+- id: OV-160
+  tasks:
+  - RG.1
+  status: open
+  t: '2026-12-21T11:23:15'
+  text: 'Mark the new owned-gather / gather-engine byte-identity cases in test_compress_kv_served.py as ISOLATION_TEST (ISOLATION_TEST
+    = (<their test names>,)): they check that each segment''s buffer holds only its own history, and the gate''s reach check
+    (F339) must trace owned_prepare and the engine pack through them; without it the gate fails on ''no isolation unit''.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

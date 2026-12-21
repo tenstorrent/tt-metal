@@ -4564,6 +4564,46 @@ tasks:
       scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_serving_load.py
       && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
       scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+- id: RG.1
+  title: 'OWNER 2026-12-21: the packed / owned history gather and the gather engine move the served 4-bit records as they are under COMPRESS_KV_SERVED=bfp4_rows (as
+    the single-request gathers already do); needed before the fused compressor''s packed gate'
+  step: fix
+  role: fix
+  device: true
+  precheck: false
+  deps:
+  - DL.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py
+  - models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/RG.1_report.md
+  brief:
+    details: 'OWNER 2026-12-21 (option A): under COMPRESS_KV_SERVED=bfp4_rows the served compressed-KV slab already holds the 320 B bfloat4_b row records, and the
+      single-request gathers move them as they are (history_gather.gather / _full / _tail check _served_records, history_gather.py:270-338, 494, 582). The packed
+      / owned history gather and the gather engine do NOT: history_gather.owned_prepare / owned_tails_prepare / _owned_one -> _pack_targets -> ds41.ckv_bfp4_rows_targets
+      (history_gather.py ~884-966) and single_gather.py:222-234 (_pack -> history_gather._pack) read the slab as bf16 rows, so a 4x2k packed chunk fails before layer
+      0 (KC.1 step 0, results/KC.1_report.md: AssertionError on uint8 [12,1,16384,320]). Make them do what _full / _tail do: when the slab holds records, the gather
+      source is the slab''s records as they are (no pack). Off (COMPRESS_KV_SERVED=bf16, the default) stays byte for byte as today: guard every change on _served_records.
+      Do not merge jazpur/dsv41-ckv-bfp4-records-only (owner); you may read it for reference. Do not touch the packed served WRITES (lanes_ok excluding record caches
+      stays) or the MoE.
+
+      TEST (the overseer reviews it before the gate): extend tests/test_compress_kv_served.py (mesh, no model load) with the owned / packed gather (owned_prepare
+      + owned_tails_prepare, several segments at different histories) and the gather engine''s pack path: a served-records cache S and a bf16 cache U get the same
+      writes; the record buffer the gather fills from S equals, byte for byte, the one U''s pack fills. One small case each, no sweeps. Then the model check by hand,
+      not in the gate: KC.1''s step-0 probe (tests/perf/test_kc1_model_probe.py KC1_SIDES=off) on the stock compressor with bfp4_rows: single 8192, single 5120 and
+      4x2k packed now run, the same chunk twice bit-identical; also one long-history packed chunk at 1024000 so the gather engine path runs (assert it ran). Record
+      the result in results/RG.1_report.md. The full model-level gating of bfp4_rows on the packed path is KC.1''s gate (every packed unit runs with it). Never tt-smi
+      -r. Rule 25. Run only the tests you add and that probe; no fork suites. NON-MODEL CHANGES: none expected. Stop the resident runner (python -m models.demos.common.bringup.resident
+      stop --spec <spec>) when you are done with the device.'
+    prior_work: KC.1 step 0 (results/KC.1_report.md), history_gather._full / _tail under _served_records
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.history_gather:owned_prepare
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py
+    metrics: {}
 - id: KC.1
   title: 'OWNER 2026-12-21: the fused KV compressor op (pool + bf16 + norm + rope + 4-bit records in one op, branch ds41_kv_compressor_fused) behind a new switch
     COMPRESSOR_FUSED (needs COMPRESS_KV_SERVED=bfp4_rows; default off), A/B vs the stock compressor'
@@ -4572,7 +4612,7 @@ tasks:
   device: true
   precheck: false
   deps:
-  - DL.1
+  - RG.1
   ab:
     env:
       COMPRESSOR_FUSED: 'off'

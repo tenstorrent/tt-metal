@@ -852,3 +852,34 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
 - Uncommitted overseer records kept in the tree (dashboard, supervision.md, results/*.json from earlier sessions).
 - Owner task today: queue ONE perf pick: the fused KV compressor op (branch dnijemcevic/ds41_kv_compressor_fused @
   f5bc86643e3) behind a new switch COMPRESSOR_FUSED (needs COMPRESS_KV_SERVED=bfp4_rows); report at its gate.
+- 10:5x test-reviewer on KC.1's draft gate: CUT the op's precision_baseline test (repeats the acceptance asserts) and
+  the deep isolation sweep (the packed served write still packs, so the sweep cannot reach the op; re-add only if the
+  agent shows the packed write takes the op's records); SLIM the 8k profile to one position (131072) and
+  test_history_bfp4 to a bfp4-served mode at one point (as is it would raise under bfp4_rows); ADD
+  test_long_paths_consistency (first model run of served records through the gather engine), a model-level
+  records == encode_rows(latent) check, and per-unit op-reach counts. Kept the op unit tests on one card (owner's
+  word; reviewer flagged the single-card reset risk on the 8x4). A/B off side = stock compressor + bfp4_rows.
+- 10:5x KC.1 queued (492c785e6cd); the op's files are taken by `git checkout f5bc86643e3 -- <files>` (agents do not
+  commit; same tree as the merge, no merge parent). resume --until KC.1 in tmux orch; agent attempt 1 started 10:48.
+  Host RAM available 304 GB at start. Heartbeat cron every 15 min; watch armed.
+- 11:03 KC.1 attempt 1 STOPPED at its step 0 (as briefed), WAITING FOR A PERSON (no probe, no switch added; tt/
+  unchanged; report results/KC.1_report.md). Measured (one serving load, layers 0-20, 8x4, stock compressor,
+  COMPRESS_KV_SERVED=bfp4_rows, history 131072): single 8192-token chunk runs (wall 83.0 ms, device 81.2 ms, repeat
+  bit-identical, 0 builds); single 5120 runs (91.8 / 90.2 ms); 4x2k packed FAILS before layer 0: the owned history
+  gather's pack (history_gather.owned_prepare -> _pack_targets -> ds41.ckv_bfp4_rows_targets) reads the served slab as
+  bf16 rows, under bfp4_rows it holds uint8 records (assert on [12,1,16384,320] uint8). The gather engine's pack
+  (single_gather.py:222-234) is the same gap. So every packed unit would fail on BOTH A/B sides. Classification: input
+  (the owner's known 4-bit gap, remark 5: not to be closed in this task). Agent's inventory: no consumer needs bf16
+  ckv values; the op's records can go straight to the served cache only on aligned single writes; unaligned /
+  replay / packed writes would use the op's latent + stock rope + pack (op saves pool + norm there). The op refuses
+  the smaller boxes' rows at 5120 (1280 / 2560 a chip). Draft integration (never run) kept outside the tree:
+  /scratch/dnijemcevic/kc1/kc1_integration_wip.patch. Brought to the owner; run idle.
+- 11:06 heartbeat: KC.1's step-0 probe had started the resident runner (10:56, serving model layers 0-20, chunk 8192;
+  host RAM in use 291 GiB, 81 GiB available while held) and it stayed up holding all 32 chips after the stop. Not
+  reusable (KC.1's next step adds ttnn Python: a new process). Stopped with `resident stop` 11:07: chip locks free,
+  host RAM back to 283 GiB available (no leak). Box idle; waiting for the owner on KC.1 (options A / B / C).
+- 11:3x OWNER: option A. Queued RG.1 (the packed / owned history gather and the gather engine move the served 4-bit
+  records as they are under COMPRESS_KV_SERVED=bfp4_rows, guarded so the default bf16 path is byte-identical; gate:
+  test_compress_kv_served extended with owned-gather + engine byte-identity cases marked ISOLATION_TEST (OV-160); the
+  stock-compressor model probe incl. 4x2k and a 1M packed chunk by the agent, in its report). KC.1 now depends on RG.1;
+  OV-159 tells KC.1 to start from its draft patch and probe first. resume --until KC.1.
