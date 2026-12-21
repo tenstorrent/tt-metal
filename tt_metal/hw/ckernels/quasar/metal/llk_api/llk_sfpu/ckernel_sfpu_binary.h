@@ -182,51 +182,49 @@ inline void calculate_sfpu_binary(
             sfpi::vFloat log_in1 =
                 calculate_log_body<false /*FAST_APPROX*/, false /*HAS_BASE_SCALING*/, true /*is_fp32_dest_acc_en*/>(
                     in1, 0 /*log_base_scale_factor*/);
-            result = log_in1 * in0;
+            sfpi::vFloat log_product = log_in1 * in0;
             // NaN for a negative in1 and for a NaN in1, as on Blackhole. The log body already returns NaN
             // there, but it flushes a negative denormal to +0 (-inf); this guard reads in1's own sign. The
             // NaN test is on the bit pattern rather than `in1 == nan`, which sfpi lowers to an fp32 compare.
-            // Flat v_ifs, not one `||` condition.
-            v_if(in1 < 0.0f) { result = nan; }
-            v_endif;
-            v_if(sfpi::as<sfpi::vInt>(sfpi::setsgn(in1, 0 /*sign*/)) > kInfBits) { result = nan; }
+            // Written as the product under the two good conditions rather than NaN under the two bad ones:
+            // nested v_ifs are an AND, which the CC does natively, where the OR of the bad conditions would
+            // need both of them materialized. Inside the first the sign bit is known clear, so the NaN test
+            // needs no magnitude of its own.
+            result = nan;
+            v_if(in1 >= 0.0f) {
+                v_if(sfpi::as<sfpi::vInt>(in1) <= kInfBits) { result = log_product; }
+                v_endif;
+            }
             v_endif;
         } else if constexpr (BINOP == BinaryOp::NEXTAFTER || BINOP == BinaryOp::NEXTAFTER_BF16) {
-            // Step in0 one representable value toward in1 on its bit pattern: consecutive floats of one
-            // sign are consecutive integers, so that is one ULP at in0's own magnitude. bfloat16 keeps its
-            // mantissa in the top 16 bits of the fp32 register, so one of its ULPs is 0x10000 there.
+            // One ULP at in0's own magnitude is one step of its bit pattern; bfloat16 keeps its mantissa in
+            // the top 16 bits of the fp32 register, so one of its ULPs is 0x10000 there.
             constexpr int kUlpStep = (BINOP == BinaryOp::NEXTAFTER_BF16) ? 0x10000 : 1;
-            // Flat v_ifs, every value declared up front: the predication pass does not survive nesting here.
-            sfpi::vInt bits = sfpi::as<sfpi::vInt>(in0);
+            // A float's bits read as sign-magnitude, so SFPCAST to two's complement gives a key that is
+            // monotonic in the value: one step of the key is one step toward in1 whatever in0's sign, and
+            // the zero crossing (-0 up to +ULP, +0 down to -ULP) falls out of the arithmetic.
+            sfpi::vInt key_in0 = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(in0));
+            // The direction is read off the operands rather than off their keys: the difference of two
+            // keys of opposite sign overflows int32 (nextafter(-3, 5) alone does), and a NaN operand
+            // leaves both compares false, which is the no-step the NaN guard below then overwrites.
             sfpi::vInt step = 0;  // in0 == in1 keeps in0
-            // The pattern grows away from zero for either sign, so the direction depends on in0's sign too.
-            v_if(in0 < in1 && in0 >= 0.0f) { step = kUlpStep; }
+            v_if(in0 < in1) { step = kUlpStep; }
             v_endif;
-            v_if(in0 < in1 && in0 < 0.0f) { step = -kUlpStep; }
+            v_if(in1 < in0) { step = -kUlpStep; }
             v_endif;
-            // in1 < in0 rather than in0 > in1: the < form is the one known false for two equal infinities.
-            v_if(in1 < in0 && in0 > 0.0f) { step = -kUlpStep; }
+            result = sfpi::as<sfpi::vFloat>(sfpi::convert<sfpi::vSMag>(key_in0 + step));
+            // Only a zero result needs a sign of its own: it keeps in0's, except from a zero in0, where
+            // both the step out of zero and nextafter(+0, -0) = -0 take in1's. Every other result already
+            // carries in0's sign, so the copy is unconditional. The zero test is on the magnitude, so
+            // that -0.0 follows the same path as +0.0.
+            sfpi::vFloat mag_in0 = sfpi::abs(in0);
+            sfpi::vFloat sign_src = in0;
+            v_if(mag_in0 == 0.0f) { sign_src = in1; }
             v_endif;
-            v_if(in1 < in0 && in0 <= 0.0f) { step = kUlpStep; }
-            v_endif;
-            result = sfpi::as<sfpi::vFloat>(bits + step);
-            // Zeros: neither zero reaches its neighbour by stepping its own pattern, and the answer's sign
-            // comes from in1. Tested on the magnitudes so that -0.0 takes the same path as +0.0.
-            sfpi::vFloat mag_a = sfpi::setsgn(in0, 0 /*sign*/);
-            sfpi::vFloat mag_b = sfpi::setsgn(in1, 0 /*sign*/);
-            sfpi::vFloat tiny = sfpi::as<sfpi::vFloat>(sfpi::vInt(kUlpStep));
-            v_if(mag_a == 0.0f && in1 > 0.0f) { result = tiny; }
-            v_endif;
-            v_if(mag_a == 0.0f && in1 < 0.0f) { result = -tiny; }
-            v_endif;
-            // Equal zeros return in1's zero: nextafter(+0, -0) is -0.
-            v_if(mag_a == 0.0f && mag_b == 0.0f) { result = in1; }
-            v_endif;
-            // A NaN operand propagates; classified on the magnitude's integer pattern (exponent all ones,
-            // non-zero mantissa), last so it wins over the direction and zero arms.
-            v_if(sfpi::as<sfpi::vInt>(mag_a) > kInfBits) { result = nan; }
-            v_endif;
-            v_if(sfpi::as<sfpi::vInt>(mag_b) > kInfBits) { result = nan; }
+            result = sfpi::copysgn(result, sign_src);
+            // A NaN operand propagates. Both magnitudes are non-negative, so their sum overflows to
+            // infinity at worst and is NaN exactly when one of the operands is.
+            v_if(sfpi::as<sfpi::vInt>(mag_in0 + sfpi::abs(in1)) > kInfBits) { result = nan; }
             v_endif;
         }
 
