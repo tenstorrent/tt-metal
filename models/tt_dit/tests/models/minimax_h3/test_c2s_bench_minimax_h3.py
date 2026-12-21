@@ -25,11 +25,29 @@ dump_states; `dump_states` writes the kept states into <job>/states/) and the ha
     clip          score CLIP prompt alignment on 8 frames (as the e2e test does for run 0)
     note          free text, copied into the row
 
+A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `image` / `last_image` (keyframes,
+fl2va) or `references` (a list of `{"image": name}`, `{"video": name, "with_audio": bool}`, `{"audio": name}`;
+ref2va), resolved against `assets_dir`. They are loaded as the repo's flash and PDD benches load them (PIL
+images, `reference_from_video_file`, `decode_reference_audio`) and passed to the pipeline with the job's height
+and width and no `aspect_ratio` (the pipeline's rule with a keyframe). A C2S mode other than `off` still serves
+t2va only (the pipeline refuses the inputs); mode off runs every task.
+
 `defaults["pipeline"]` picks the pipeline of the process (one per process): `class` base | turbo | hyperflow |
-fast, `lora_path` and `lora_strength` for the adapter classes, `vsa_sparsity` for fast (0 = dense), and the
+fast | flash | pdd, `task` (t2va serves t2va and fl2va jobs, ref2va the references jobs; left out it follows the
+jobs, and a file mixing the two families is refused), `lora_path` and `lora_strength` for the adapter classes,
+`vsa_sparsity` for fast (0 = dense), `flash_path` (flash: the hub snapshot holding `fl2va_bf16` / `ref2va_bf16`),
+`pdd_export_dir` (pdd, ref2va only), `env` (variables set before the build, e.g. MINIMAX_H3_DIT_FSDP), and the
 `create_pipeline` kwargs `sol_config`, `bucket_ladder`, `dynamic_length`, `trace_denoise`, `bucket_denoise`,
-`max_sequence_length` (`_pipeline_spec`). Every row records what the pipeline resolved to (`pipeline`: class,
-adapter path and digest, VSA / Sol configs, the sigma grid of the default step count).
+`max_sequence_length`, `dit_fsdp`, `coresident`, `warmup` (`_pipeline_spec`). flash and pdd run mode off only
+(the pipeline code has no C2S class for them yet; the loader refuses other modes).
+
+Before the pipeline is built the harness names the converted-weight cache entry the class will look up
+(`c2s_bench_jobs.cache_check`: task, FSDP, adapter / partition / export digest, VSA) and fails unless it is
+complete, because a miss converts the transformer (tens of GB) into the shared cache folder; the pipeline block's
+`allow_cache_miss: true` overrides that. The key, the entry path and hit / miss go into every row's `pipeline`
+record, with what the built pipeline keyed itself as. Every row records what the pipeline resolved to
+(`pipeline`: class, task, adapter path and digest, Flash / PDD facts, VSA / Sol configs, the sigma grid of the
+default step count) and, per job, the task and the conditioning inputs it was given.
 
 A failing job is recorded (traceback in its row) and the next job runs; the test fails at the very end, after
 the pipeline is released, so the mesh is always closed by the fixture.
@@ -52,6 +70,7 @@ from pathlib import Path
 
 import pytest
 from loguru import logger
+from PIL import Image
 
 import ttnn
 from models.common.utility_functions import is_blackhole
@@ -62,17 +81,47 @@ from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.c2s_channel_handover import file_sha256
 from ....pipelines.minimax_h3.c2s_minimax_h3 import summarize_times
 from ....pipelines.minimax_h3.packing import resolve_canvas_size
+from ....pipelines.minimax_h3.packing_ref2va import (
+    MiniMaxH3Reference,
+    decode_reference_audio,
+    reference_from_video_file,
+)
+from ....pipelines.minimax_h3.pipeline_minimax_h3 import MODEL_NAME, resolve_mesh_preset
 from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import (
     MiniMaxH3C2SFastPipeline,
     MiniMaxH3C2SHyperFlowPipeline,
+    MiniMaxH3C2SMixin,
     MiniMaxH3C2SPipeline,
     MiniMaxH3C2STurboPipeline,
 )
+from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
+    FLASH_DEFAULT_FORWARDS,
+    FLASH_SUBFOLDERS,
+    MiniMaxH3FlashPipeline,
+)
+from ....pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
 from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV
+from . import c2s_bench_jobs
+from .c2s_bench_jobs import (
+    CACHE_DIR_ENV,
+    DIT_FSDP_ENV,
+    DYNAMIC_LENGTH_ENV,
+    ConditioningSpec,
+    PipelineSpec,
+    cache_check,
+    conditioning_spec,
+    pipeline_spec,
+)
 from .common import GALAXY_MESHES
 from .common_av import CALIBRATED_FOX_PROMPT, clip_prompt_alignment, frames_for_export, is_host, weights_dir, write_wav
 from .test_e2e_wall_minimax_h3 import mux_mp4, rgb_frames_from_y4m, write_y4m_wav
+
+# The job-file side (keys, pipeline block, conditioning, cache key) lives in `c2s_bench_jobs`, which imports no
+# device code; the literals below stay here for the tools that read this file's key sets from its source.
+assert c2s_bench_jobs.FLASH_SUBFOLDERS == FLASH_SUBFOLDERS, "c2s_bench_jobs.FLASH_SUBFOLDERS is out of date"
+assert c2s_bench_jobs.MODEL_NAME == MODEL_NAME, "c2s_bench_jobs.MODEL_NAME is out of date"
+assert c2s_bench_jobs.VSA_SPARSITY_ENV == VSA_SPARSITY_ENV, "c2s_bench_jobs.VSA_SPARSITY_ENV is out of date"
 
 _JOB_KEYS = {
     "name",
@@ -115,16 +164,54 @@ _JOB_KEYS = {
     # calls of one job.
     "pipeline",
     "sol_density",
+    # Conditioning inputs by asset file name (`c2s_bench_jobs.conditioning_spec`).
+    "image",
+    "last_image",
+    "references",
+    "assets_dir",
 }
+assert _JOB_KEYS == set(c2s_bench_jobs.JOB_KEYS), "the harness and c2s_bench_jobs disagree on the job keys"
 # `create_pipeline` kwargs a jobs file may set in its defaults["pipeline"] (besides the keys `_pipeline_spec` handles).
-_PIPELINE_PLAIN_KEYS = ("dynamic_length", "trace_denoise", "bucket_denoise", "max_sequence_length")
+_PIPELINE_PLAIN_KEYS = (
+    "dynamic_length",
+    "trace_denoise",
+    "bucket_denoise",
+    "max_sequence_length",
+    "dit_fsdp",
+    "coresident",
+    "warmup",
+)
+assert _PIPELINE_PLAIN_KEYS == c2s_bench_jobs.PIPELINE_PLAIN_KEYS, "c2s_bench_jobs.PIPELINE_PLAIN_KEYS is out of date"
+
+
+class MiniMaxH3C2SFlashBenchPipeline(MiniMaxH3C2SMixin, MiniMaxH3FlashPipeline):
+    """`MiniMaxH3FlashPipeline` (the HyperFlow H3 Flash checkpoint: 7 sigma points = its 6-forward grid, its own
+    partition per task) with the C2S hooks for the time marks and the report. Mode off only: the pipeline code has
+    no C2S class for it, so the job loader refuses the other modes (`c2s_bench_jobs.C2S_CLASSES`)."""
+
+    def _c2s_default_num_inference_steps(self) -> int:
+        return FLASH_DEFAULT_FORWARDS + 1
+
+
+class MiniMaxH3C2SPDDBenchPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
+    """`MiniMaxH3PDDPipeline` (a FastVideo PDD ref2va student: the export's forwards + 1 sigma points, its own
+    `transformer_ref`, VSA from its contract) with the C2S hooks for the time marks and the report. Mode off only,
+    as for Flash."""
+
+    def _c2s_default_num_inference_steps(self) -> int:
+        return self.pdd.num_forwards + 1
+
+
 # The pipeline class per defaults["pipeline"]["class"]; the adapter classes take "lora_path" and "lora_strength".
 _PIPELINE_CLASSES = {
     "base": MiniMaxH3C2SPipeline,
     "turbo": MiniMaxH3C2STurboPipeline,
     "hyperflow": MiniMaxH3C2SHyperFlowPipeline,
     "fast": MiniMaxH3C2SFastPipeline,
+    "flash": MiniMaxH3C2SFlashBenchPipeline,
+    "pdd": MiniMaxH3C2SPDDBenchPipeline,
 }
+assert tuple(_PIPELINE_CLASSES) == c2s_bench_jobs.PIPELINE_CLASSES, "c2s_bench_jobs.PIPELINE_CLASSES is out of date"
 _C2S_KEYS = (
     "spatial",
     "delta",
@@ -172,67 +259,38 @@ def _mem_available_kb() -> int | None:
 
 
 def load_jobs(path: str | os.PathLike) -> tuple[dict, list[dict]]:
-    """`(defaults, jobs)` of a jobs file, with the defaults merged into every job and the names checked."""
-    spec = json.loads(Path(path).read_text())
-    if isinstance(spec, list):
-        spec = {"jobs": spec}
-    defaults = dict(spec.get("defaults") or {})
-    jobs = [{**defaults, **job} for job in spec.get("jobs") or []]
-    if not jobs:
-        raise ValueError(f"{path}: no jobs")
-    names = [job.get("name") for job in jobs]
-    for job in jobs:
-        name = job.get("name")
-        if not name or not isinstance(name, str) or "/" in name or name.startswith("."):
-            raise ValueError(f"{path}: every job needs a plain 'name', got {name!r}")
-        unknown = set(job) - _JOB_KEYS
-        if unknown:
-            raise ValueError(f"{path}: job {name!r} has unknown keys {sorted(unknown)}")
-    if len(set(names)) != len(names):
-        raise ValueError(f"{path}: job names must be unique, got {names}")
-    return defaults, jobs
+    """`(defaults, jobs)` of a jobs file, with the defaults merged into every job and the names, keys and
+    conditioning inputs checked (`c2s_bench_jobs.load_jobs`)."""
+    return c2s_bench_jobs.load_jobs(path)
+
+
+def _pipeline_build(defaults: dict, jobs: list[dict] | None = None) -> tuple[PipelineSpec, type, dict, dict]:
+    """`(spec, pipeline class, create_pipeline kwargs, environment)` from defaults["pipeline"] and, when given, the
+    file's jobs (`c2s_bench_jobs.pipeline_spec` resolves the task and checks the jobs against the class):
+
+    - "class": "base" (default) | "turbo" | "hyperflow" | "fast" | "flash" | "pdd" (`_PIPELINE_CLASSES`), "task";
+    - "lora_path", "lora_strength": the adapter of a turbo / hyperflow / fast pipeline (refused for the others;
+      left out, the class falls back to MINIMAX_H3_LORA_PATH and 1.0);
+    - "vsa_sparsity" (fast only): the student's VSA sparsity, 0 = dense; set through MINIMAX_H3_VSA_SPARSITY, which
+      the Fast class reads when it builds (the only way to build it dense);
+    - "flash_path" (flash), "pdd_export_dir" (pdd), "env" (set before the build), "allow_cache_miss";
+    - "sol_config" (a dict of MiniMaxH3SolConfig fields, {} = the class defaults; null = no Sol-Attn) becomes the
+      config, "bucket_ladder" a tuple of ints, the plain keys pass through. Anything else is refused."""
+    spec = pipeline_spec(defaults, jobs)
+    kwargs: dict = {}
+    for key, value in spec.kwargs.items():
+        if key == "sol_config":
+            kwargs[key] = MiniMaxH3SolConfig(**value)
+        elif key == "bucket_ladder":
+            kwargs[key] = tuple(int(rung) for rung in value)
+        else:
+            kwargs[key] = value
+    return spec, _PIPELINE_CLASSES[spec.class_name], kwargs, dict(spec.env)
 
 
 def _pipeline_spec(defaults: dict) -> tuple[type, dict, dict]:
-    """`(pipeline class, create_pipeline kwargs, environment)` from defaults["pipeline"]:
-
-    - "class": "base" (default) | "turbo" | "hyperflow" | "fast" (`_PIPELINE_CLASSES`);
-    - "lora_path", "lora_strength": the adapter of a turbo / hyperflow / fast pipeline (refused for base; left out,
-      the class falls back to MINIMAX_H3_LORA_PATH and 1.0);
-    - "vsa_sparsity" (fast only): the student's VSA sparsity, 0 = dense; set through MINIMAX_H3_VSA_SPARSITY, which
-      the Fast class reads when it builds (the only way to build it dense);
-    - "sol_config" (a dict of MiniMaxH3SolConfig fields, {} = the class defaults; null = no Sol-Attn) becomes the
-      config, "bucket_ladder" a tuple of ints, the plain keys pass through. Anything else is refused."""
-    spec = defaults.get("pipeline") or {}
-    name = spec.get("class", "base")
-    if name not in _PIPELINE_CLASSES:
-        raise ValueError(f"defaults['pipeline']['class'] must be one of {sorted(_PIPELINE_CLASSES)}, got {name!r}")
-    cls = _PIPELINE_CLASSES[name]
-    kwargs: dict = {}
-    env: dict = {}
-    for key, value in spec.items():
-        if key == "class":
-            continue
-        if key == "sol_config":
-            if value is not None:
-                kwargs[key] = MiniMaxH3SolConfig(**value)
-        elif key == "bucket_ladder":
-            kwargs[key] = tuple(int(rung) for rung in value)
-        elif key in ("lora_path", "lora_strength"):
-            if name == "base":
-                raise ValueError(f"defaults['pipeline'] key {key!r} needs an adapter class, not 'base'")
-            if value is not None:
-                kwargs[key] = str(value) if key == "lora_path" else float(value)
-        elif key == "vsa_sparsity":
-            if name != "fast":
-                raise ValueError("defaults['pipeline'] key 'vsa_sparsity' belongs to the 'fast' class")
-            if value is not None:
-                env[VSA_SPARSITY_ENV] = str(float(value))
-        elif key in _PIPELINE_PLAIN_KEYS:
-            kwargs[key] = value
-        else:
-            raise ValueError(f"defaults['pipeline'] key {key!r} is not one this harness passes")
-    return cls, kwargs, env
+    """`(pipeline class, create_pipeline kwargs, environment)` from defaults["pipeline"] alone (`_pipeline_build`)."""
+    return _pipeline_build(defaults)[1:]
 
 
 def _pipeline_kwargs(defaults: dict) -> dict:
@@ -240,17 +298,108 @@ def _pipeline_kwargs(defaults: dict) -> dict:
     return _pipeline_spec(defaults)[1]
 
 
-def _pipeline_record(pipeline, kwargs: dict, env: dict | None = None) -> dict:
+def _conditioning_inputs(spec: ConditioningSpec) -> dict:
+    """The call kwargs of a job's keyframes or references, built as the repo benches build them
+    (`test_bench_flash_minimax_h3._conditioning`, `test_pdd_bench_samples_minimax_h3._references`): PIL images in
+    RGB, `reference_from_video_file` with the soundtrack unless the entry declines it, `decode_reference_audio`
+    waveforms at their own rate. The pipeline's resize mode stays its served default (`match`) and no
+    `aspect_ratio` goes with a keyframe: the canvas is the job's height x width, as in the flash bench."""
+    assets = Path(spec.assets_dir)
+    if spec.task == "fl2va":
+        inputs = {}
+        if spec.image:
+            inputs["image"] = Image.open(assets / spec.image).convert("RGB")
+        if spec.last_image:
+            inputs["last_image"] = Image.open(assets / spec.last_image).convert("RGB")
+        return inputs
+    references = []
+    for reference in spec.references:
+        if reference.kind == "image":
+            references.append(MiniMaxH3Reference(image=Image.open(assets / reference.name).convert("RGB")))
+        elif reference.kind == "video":
+            references.append(reference_from_video_file(assets / reference.name, with_audio=reference.carries_audio))
+        else:
+            waveform, sample_rate = decode_reference_audio(assets / reference.name)
+            references.append(MiniMaxH3Reference(audio=waveform, sample_rate=sample_rate))
+    return {"references": references}
+
+
+def _media_record(inputs: dict) -> dict:
+    """What was decoded: keyframe sizes; per reference its kind, whether it carries audio (a silent file carries
+    none whatever the entry asked), frames and fps, samples and rate; the audio count the reference limits see."""
+    record: dict = {}
+    for key in ("image", "last_image"):
+        if key in inputs:
+            record[key] = {"size": list(inputs[key].size)}
+    if "references" in inputs:
+        entries = []
+        for reference in inputs["references"]:
+            entry: dict = {"kind": reference.kind, "has_audio": reference.audio is not None}
+            if reference.image is not None:
+                entry["size"] = list(reference.image.size)
+            if reference.video is not None:
+                entry["frames"] = int(len(reference.video))
+                entry["fps"] = reference.fps
+            if reference.audio is not None:
+                entry["samples"] = int(reference.audio.shape[-1])
+                entry["sample_rate"] = reference.sample_rate
+            entries.append(entry)
+        record["references"] = entries
+        record["audio_references"] = sum(1 for reference in inputs["references"] if reference.audio is not None)
+    return record
+
+
+def _pipeline_record(
+    pipeline, kwargs: dict, env: dict | None = None, spec: PipelineSpec | None = None, cache: dict | None = None
+) -> dict:
     """What the pipeline was built with and resolved to (for the row): the denoise path, the attention backends,
-    the class and its adapter, and the sigma grid a request without `num_inference_steps` runs on."""
+    the class and its adapter, the task and the converted-cache entry, and the sigma grid a request without
+    `num_inference_steps` runs on."""
     steps = pipeline._c2s_default_num_inference_steps()
     video_scheduler, audio_scheduler = pipeline._build_schedulers(steps)
     hyperflow = getattr(pipeline, "hyperflow", None)
     lora_path = getattr(pipeline, "lora_path", None)
+    flash_layout = getattr(pipeline, "flash_layout", None)
+    pdd = getattr(pipeline, "pdd", None)
     return {
         "kwargs": {key: (asdict(value) if key == "sol_config" else value) for key, value in kwargs.items()},
         # What the harness set for the build (MINIMAX_*) plus the chip power limit the process runs under.
-        "env": {**(env or {}), "TT_METAL_TDP_LIMIT_WATTS": os.environ.get("TT_METAL_TDP_LIMIT_WATTS")},
+        "env": {
+            **(env or {}),
+            "TT_METAL_TDP_LIMIT_WATTS": os.environ.get("TT_METAL_TDP_LIMIT_WATTS"),
+            DIT_FSDP_ENV: os.environ.get(DIT_FSDP_ENV),
+            DYNAMIC_LENGTH_ENV: os.environ.get(DYNAMIC_LENGTH_ENV),
+        },
+        "spec": None if spec is None else spec.record(),
+        "task": pipeline.task,
+        "transformer_subfolder": pipeline.transformer_subfolder,
+        "dit_fsdp": pipeline.dit_fsdp,
+        "coresident": pipeline.coresident,
+        "cache": cache,
+        "flash": None
+        if flash_layout is None
+        else {
+            "dir": str(pipeline.flash_dir),
+            "subfolder": pipeline.flash_subfolder,
+            "digest": pipeline._flash_digest[:12],
+            "gate": flash_layout.gate,
+            "dropped_blocks": list(flash_layout.dropped_blocks),
+            "layers_kept": len(flash_layout.kept_blocks),
+        },
+        "pdd": None
+        if pdd is None
+        else {
+            "export_dir": str(pipeline.pdd_export_dir),
+            "digest": pipeline._pdd_digest[:12],
+            "num_forwards": pdd.num_forwards,
+            "pdd_steps": pdd.pdd_steps,
+            "step_indices": list(pdd.step_indices),
+            "video_shift": pdd.video_shift,
+            "audio_shift": pdd.audio_shift,
+            "vsa_sparsity": pdd.vsa_sparsity,
+            "vsa_tile_size": pdd.vsa_tile_size,
+            "vsa_ref_keep_rate": pdd.vsa_ref_keep_rate,
+        },
         "class": f"{type(pipeline).__module__}.{type(pipeline).__name__}",
         "mro": [base.__name__ for base in type(pipeline).__mro__ if base.__name__.startswith("MiniMaxH3")],
         "dynamic_length": pipeline.dynamic_length,
@@ -412,6 +561,7 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
         gen["num_inference_steps"] = steps
     request = _c2s_request(job)
     dump_latents = bool(job.get("dump_latents", False))
+    conditioning = conditioning_spec(job)
     row.update(
         {
             "mode": request["mode"],
@@ -424,8 +574,20 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             "frames": expected_frames,
             "canvas": f"{width}x{height}",
             "request": request,
+            # The job's task and its conditioning inputs (names, soundtrack flags, counts); `loaded` says what the
+            # decoders gave (a silent video carries no audio whatever the entry asked).
+            "task": "t2va" if conditioning is None else conditioning.task,
+            "conditioning": None if conditioning is None else conditioning.record(),
         }
     )
+    if conditioning is not None:
+        t_media = time.perf_counter()
+        inputs = _conditioning_inputs(conditioning)
+        row["conditioning"]["loaded"] = _media_record(inputs)
+        row["conditioning"]["decode_s"] = round(time.perf_counter() - t_media, 3)
+        # Height and width name the canvas and no aspect_ratio goes with a keyframe (the pipeline's rule).
+        row["conditioning"]["aspect_ratio_arg"] = None
+        gen.update(inputs)
 
     warm = job.get("warm", False)
     if warm:
@@ -468,6 +630,11 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
         output = pipeline(prompt, on_event=sections, c2s={**request, "return_latents": dump_latents}, **gen)
     ttnn.synchronize_device(pipeline.mesh_device)
     t_generated = time.perf_counter()
+    # The packed length of the measured request (the base pipeline's own record: reference and keyframe rows are
+    # inside the logical count; it reports no per-reference row counts).
+    seq_len = pipeline.last_seq_len
+    row["seq_logical"] = None if seq_len is None else int(seq_len.logical)
+    row["seq_padded_pipeline"] = None if seq_len is None else int(seq_len.padded)
 
     paths: dict[str, Path] = {}
     video = None
@@ -650,21 +817,56 @@ def test_c2s_bench(mesh_device, reset_seeds):
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     label = os.environ.get("C2S_TAG", out_root.name)
-    weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
-    pipeline_cls, pipeline_kwargs, pipeline_env = _pipeline_spec(defaults)
+    spec, pipeline_cls, pipeline_kwargs, pipeline_env = _pipeline_build(defaults, jobs)
     os.environ.update(pipeline_env)
-    logger.info(
-        f"C2S_BENCH pipeline {pipeline_cls.__name__} from the jobs file: kwargs {pipeline_kwargs}, env {pipeline_env}"
+    # The base partitions the class reads for the task (Flash and PDD bring their own transformer).
+    weights = weights_dir(*pipeline_cls._base_partitions(spec.task))
+    # The converted-weight cache entry the class will look up, named before anything is built: a miss converts the
+    # transformer (tens of GB) into the shared cache folder, which only the block's allow_cache_miss permits.
+    preset = resolve_mesh_preset(tuple(mesh_device.shape))
+    cache = cache_check(
+        spec,
+        cache_root=os.environ.get(CACHE_DIR_ENV),
+        mesh_shape=tuple(mesh_device.shape),
+        tp_axis=preset["tp_axis"],
+        sp_axis=preset["sp_axis"],
+        preset_dynamic_length=preset.get("dynamic_length", False),
+        preset_dit_fsdp=preset.get("dit_fsdp"),
     )
+    logger.info(
+        f"C2S_BENCH pipeline {pipeline_cls.__name__} task {spec.task} ({spec.task_source}) from the jobs file: "
+        f"kwargs {pipeline_kwargs}, env {pipeline_env}; converted cache {json.dumps(cache)}"
+    )
+    if not cache["hit"] and not spec.allow_cache_miss:
+        pytest.fail(
+            f"no complete converted-weight cache entry for key {cache['key']!r} (entry {cache['entry']}): building "
+            "would convert the transformer into the shared cache; check the key (task, FSDP, adapter, flash_path, "
+            "VSA) or set defaults.pipeline.allow_cache_miss",
+            pytrace=False,
+        )
 
     t_create = time.perf_counter()
     init_warmup = os.environ.get("H3_E2E_INIT_WARMUP", "1") == "1"
+    warmup = pipeline_kwargs.pop("warmup", init_warmup)
     pipeline = pipeline_cls.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights, vae_output_type="yuv420", warmup=init_warmup, **pipeline_kwargs
+        mesh_device=mesh_device,
+        weights_dir=weights,
+        vae_output_type="yuv420",
+        warmup=warmup,
+        task=spec.task,
+        **pipeline_kwargs,
     )
     ttnn.synchronize_device(pipeline.mesh_device)
     create_s = time.perf_counter() - t_create
-    pipeline_record = _pipeline_record(pipeline, pipeline_kwargs, pipeline_env)
+    built_key = pipeline._transformer_spec()["subfolder"]
+    cache["key_after_build"] = built_key
+    cache["key_confirmed"] = built_key == cache["key"]
+    cache["warmup"] = warmup
+    if not cache["key_confirmed"]:
+        logger.error(
+            f"C2S_BENCH the pipeline keyed its transformer as {built_key!r}; the pre-build check said {cache['key']!r}"
+        )
+    pipeline_record = _pipeline_record(pipeline, pipeline_kwargs, pipeline_env, spec=spec, cache=cache)
     logger.info(
         f"C2S_BENCH pipeline ready in {create_s:.1f} s, {mesh_device.num_program_cache_entries()} programs cached, "
         f"{len(jobs)} jobs: {[job['name'] for job in jobs]}; pipeline {json.dumps(pipeline_record)}"
