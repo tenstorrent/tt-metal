@@ -116,14 +116,25 @@ template <
     bool typed_bf16_store = false,
     std::uint32_t INPUT_SCALE = add_rsqrt_unit_scale_bits>
 inline void calculate_add_rsqrt(const std::uint32_t param0) {
+    // The loop is fully unrolled, so anything left inside is re-materialized once per row. The
+    // addend is the costliest: it is a run-time argument, so it takes a half-word pair rather than
+    // the single SFPLOADI a literal does. Binding it here spends the one spare LREG the unrolled
+    // body leaves; the body's own two literals (+inf and the NaN) stay inside, since hoisting
+    // either as well runs the allocator out of registers.
+    const sfpi::vFloat addend = Converter::as_float(param0);
+    // Unassigned, and unread, at the default scale, where there is no multiply.
+    sfpi::vFloat input_scale;
+    if constexpr (INPUT_SCALE != add_rsqrt_unit_scale_bits) {
+        input_scale = Converter::as_float(INPUT_SCALE);
+    }
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         sfpi::vFloat x = sfpi::dst_reg[0];
         sfpi::vFloat x_plus_addend;
         if constexpr (INPUT_SCALE == add_rsqrt_unit_scale_bits) {
-            x_plus_addend = x + Converter::as_float(param0);
+            x_plus_addend = x + addend;
         } else {
-            x_plus_addend = x * Converter::as_float(INPUT_SCALE) + Converter::as_float(param0);
+            x_plus_addend = x * input_scale + addend;
         }
 
         sfpi::vFloat y = _add_rsqrt_body_<APPROXIMATION_MODE, FAST_APPROX>(x_plus_addend);
