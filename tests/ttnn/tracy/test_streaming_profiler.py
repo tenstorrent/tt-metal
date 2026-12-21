@@ -60,6 +60,8 @@ CAPTURE_FILE = ARTIFACTS / "streaming_profiler_zones.tracy"
 GRID_X, GRID_Y = 2, 2
 SMOKE_ITERS = 20
 CAPTURE_ITERS = 50
+ETH_ITERS = 20
+ETH_RISCS = 2
 
 # Complete commands, fixed at import. A caller picks one by key; no caller-supplied value is ever spliced into
 # an argument list, which keeps the set of programs and arguments this module can run closed and reviewable.
@@ -86,6 +88,19 @@ COMMANDS = {
         str(CAPTURE_ITERS),
         "--markers",
         "1",
+    ],
+    "workload-eth": [
+        str(TOOLS["workload"]),
+        "--gx",
+        str(GRID_X),
+        "--gy",
+        str(GRID_Y),
+        "--iters",
+        str(SMOKE_ITERS),
+        "--markers",
+        "1",
+        "--eth",
+        str(ETH_ITERS),
     ],
 }
 
@@ -144,10 +159,11 @@ def _device_zone_rows() -> list[dict]:
 # The workload's own subscriber counts every record the host decoded, which is the only place events and
 # timestamped data are observable end to end: tracy-csvexport can export zones (-u/-g), messages (-m) and
 # plots (-p), but not GPU markers, so the Tracy capture alone cannot prove the point-marker wire paths.
-def _subscriber_totals(log: str) -> tuple[int, int, int]:
-    m = re.search(r"subscriber saw (\d+) zones, (\d+) points, (\d+) stalls", log)
+def _subscriber_totals(log: str) -> tuple[int, int, int, int, int]:
+    """Zones, points, stalls, dropped bytes and the --eth core's zones the subscriber counted."""
+    m = re.search(r"subscriber saw (\d+) zones, (\d+) points, (\d+) stalls, (\d+) dropped bytes, (\d+) eth zones", log)
     assert m, f"workload printed no subscriber totals:\n{log[-2000:]}"
-    return int(m.group(1)), int(m.group(2)), int(m.group(3))
+    return tuple(int(group) for group in m.groups())
 
 
 # 10 named zones per iteration per RISC, plus the one firmware wrapper zone each RISC opens per launch.
@@ -192,8 +208,9 @@ def test_streaming_profiler_workload(gx, gy, iters):
     _skip_unless_streaming_started(log)
     assert rc == 0, f"workload failed (rc={rc}):\n{log[-2000:]}"
 
-    zones, points, stalls = _subscriber_totals(log)
+    zones, points, stalls, dropped_bytes, _ = _subscriber_totals(log)
     assert stalls == 0, f"producers stalled ({stalls}); the relays are not keeping up:\n{log[-2000:]}"
+    assert dropped_bytes == 0, f"the host dropped {dropped_bytes} bytes:\n{log[-2000:]}"
     assert zones == _expected_zones(
         gx, gy, iters
     ), f"zone records lost: got {zones}, want {_expected_zones(gx, gy, iters)}"
@@ -255,11 +272,37 @@ def test_streaming_profiler_zones_capture(gx, gy, iters):
 
     # Events and timestamped data are GPU markers, which tracy-csvexport cannot export; the subscriber's
     # own totals are where the point-marker paths are observable.
-    zones, points, stalls = _subscriber_totals(log)
+    zones, points, stalls, dropped_bytes, _ = _subscriber_totals(log)
     assert stalls == 0, f"producers stalled ({stalls})"
+    assert dropped_bytes == 0, f"the host dropped {dropped_bytes} bytes"
     assert zones == _expected_zones(
         gx, gy, iters
     ), f"zone records lost: got {zones}, want {_expected_zones(gx, gy, iters)}"
     assert points == _expected_points(
         gx, gy, iters
     ), f"point records (events + timestamped data) lost: got {points}, want {_expected_points(gx, gy, iters)}"
+
+
+@pytest.mark.parametrize("gx,gy,iters,eth_iters", [(GRID_X, GRID_Y, SMOKE_ITERS, ETH_ITERS)])
+def test_streaming_profiler_idle_eth_workload(gx, gy, iters, eth_iters):
+    """An idle Ethernet core the workload holds L1 on stays a producer: its zones reach the host, exactly."""
+    assert WORKLOAD_BIN.exists(), f"workload not built: {WORKLOAD_BIN} (build target test_streaming_profiler_zones)"
+
+    # Global semaphores on idle Ethernet cores need slow dispatch.
+    rc, log = _run_workload("workload-eth", {"TT_METAL_SLOW_DISPATCH_MODE": "1"})
+    _skip_unless_streaming_started(log)
+    if "--eth needs" in log:
+        pytest.skip("device 0 has no idle Ethernet core free of the profiler")
+    assert rc == 0, f"workload failed (rc={rc}):\n{log[-2000:]}"
+
+    zones, points, stalls, dropped_bytes, eth_zones = _subscriber_totals(log)
+    assert stalls == 0, f"producers stalled ({stalls})"
+    assert dropped_bytes == 0, f"the host dropped {dropped_bytes} bytes"
+    assert zones == _expected_zones(
+        gx, gy, iters
+    ), f"zone records lost: got {zones}, want {_expected_zones(gx, gy, iters)}"
+    assert points == _expected_points(
+        gx, gy, iters
+    ), f"point records lost: got {points}, want {_expected_points(gx, gy, iters)}"
+    want_eth = ETH_RISCS * (ZONES_PER_ITER * eth_iters + 1)
+    assert eth_zones == want_eth, f"eth zone records lost: got {eth_zones}, want {want_eth}"
