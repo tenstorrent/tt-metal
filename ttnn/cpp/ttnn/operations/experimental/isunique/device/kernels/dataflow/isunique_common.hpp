@@ -24,7 +24,9 @@ constexpr uint32_t segment = get_compile_time_arg_val(9);
 constexpr uint32_t chunk = get_compile_time_arg_val(10);
 constexpr uint32_t block_stride = get_compile_time_arg_val(11);
 constexpr uint32_t align_bytes = get_compile_time_arg_val(12);
-constexpr auto input_args = TensorAccessorArgs<13>();
+constexpr uint32_t in_page_w = get_compile_time_arg_val(13);
+constexpr uint32_t in_pages_per_row = get_compile_time_arg_val(14);
+constexpr auto input_args = TensorAccessorArgs<15>();
 constexpr auto output_args = TensorAccessorArgs<input_args.next_compile_time_args_offset()>();
 
 constexpr uint32_t segments_per_page = (out_w + segment - 1) / segment;

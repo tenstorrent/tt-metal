@@ -95,28 +95,41 @@ struct Reader {
     CircularBuffer chunk_b{cb_chunk_b};
     CircularBuffer staging{cb_staging};
 
-    // Copies values [g, g + n) of the flattened input into dst. Reads start on an aligned offset of each page and
-    // land on an aligned staging address, then the wanted values are copied out.
-    void load_values(Ptr dst, uint32_t g, uint32_t n) {
+    // Copies n values of input row `row`, starting at column `col`, into dst. Reads start on an aligned offset of
+    // each page and land on an aligned staging address, then the wanted values are copied out.
+    void load_span(Ptr dst, uint32_t row, uint32_t col, uint32_t n) {
         const uint32_t staging_base = align_power_of_2(staging.get_write_ptr(), align_bytes);
         while (n > 0) {
-            const uint32_t page = g / in_w;
-            const uint32_t col = g - page * in_w;
-            const uint32_t take = in_w - col < n ? in_w - col : n;
-            const uint32_t byte_offset = col * ELEM;
+            const uint32_t page_in_row = col / in_page_w;
+            const uint32_t page_col = col - page_in_row * in_page_w;
+            const uint32_t take = in_page_w - page_col < n ? in_page_w - page_col : n;
+            const uint32_t byte_offset = page_col * ELEM;
             const uint32_t aligned_offset = byte_offset & ~(align_bytes - 1);
             const uint32_t skew = byte_offset - aligned_offset;
             noc.async_read(
                 input,
                 staging,
                 skew + take * ELEM,
-                {.page_id = page, .offset_bytes = aligned_offset},
+                {.page_id = row * in_pages_per_row + page_in_row, .offset_bytes = aligned_offset},
                 {.offset_bytes = staging_base - staging.get_write_ptr()});
             noc.async_read_barrier();
             Ptr src = reinterpret_cast<Ptr>(staging_base + skew);
             for (uint32_t i = 0; i < take; ++i) {
                 dst[i] = canonical(src[i]);
             }
+            dst += take;
+            col += take;
+            n -= take;
+        }
+    }
+
+    // Copies values [g, g + n) of the flattened input into dst.
+    void load_values(Ptr dst, uint32_t g, uint32_t n) {
+        while (n > 0) {
+            const uint32_t row = g / in_w;
+            const uint32_t col = g - row * in_w;
+            const uint32_t take = in_w - col < n ? in_w - col : n;
+            load_span(dst, row, col, take);
             dst += take;
             g += take;
             n -= take;
@@ -144,26 +157,12 @@ struct Reader {
         return true;
     }
 
-    // Column mode: reads columns [col, col + len) of the pages for k indices [k0, k0 + n) into slots of cb.
+    // Column mode: reads columns [col, col + len) of the rows for k indices [k0, k0 + n) into slots of cb.
     void load_block(
         CircularBuffer& cb, uint32_t outer, uint32_t inner, uint32_t col, uint32_t len, uint32_t k0, uint32_t n) {
         const uint32_t base = align_power_of_2(cb.get_write_ptr(), align_bytes);
         for (uint32_t i = 0; i < n; ++i) {
-            noc.async_read(
-                input,
-                cb,
-                len * ELEM,
-                {.page_id = ((outer * k) + k0 + i) * m + inner, .offset_bytes = col * ELEM},
-                {.offset_bytes = base - cb.get_write_ptr() + i * block_stride});
-        }
-        noc.async_read_barrier();
-        if constexpr (B::is_float) {
-            for (uint32_t i = 0; i < n; ++i) {
-                Ptr slot = reinterpret_cast<Ptr>(base + i * block_stride);
-                for (uint32_t c = 0; c < len; ++c) {
-                    slot[c] = canonical(slot[c]);
-                }
-            }
+            load_span(reinterpret_cast<Ptr>(base + i * block_stride), ((outer * k) + k0 + i) * m + inner, col, len);
         }
     }
 
