@@ -96,6 +96,14 @@ inline constexpr double XAG_RD_INS4R = 199, XAG_RD_CMD_INS4R = 14.75;
 // worker's 2 own : 1 forwarded packets: 124.3 / 156.3 of 163 = 130), and each further NoC1 command per tile as before
 // (the two forms count the same 35 per packet for the 2 extra commands)
 inline constexpr double XAG_RD_INS2R = 130, XAG_RD_CMD_INS2R = 25;
+// GCL14 (DESIGN.md 2.109): the mixed sender NoCs' two per-direction packet times, measured [M] (QB2 J1b
+// t20261221T074726_GCL14, qb2-120-p02t03, flux_o bf16 S 8192, zone xe0 = rows + CCL_XNOC=0, even split; AICLK cycles,
+// 4 dies x 2 workers each): the direction whose senders use NoC0 runs its row-form reader on NoC1 with the 1 KiB split
+// at 261.8-263.2 cycles per packet (counted form 306: the stamp's cycles per instruction over-charge the split's
+// commands); the direction whose two senders share an Ethernet-row route with each other and the router's NoC1 door
+// writes (one stream fewer than X8-1's M1 trigger, so not T_PKT_US's 306) at 267.8-271.1; at the one-column placement
+// (zone xa0: row + CCL_XNOC=0) the two NoC0 senders sharing their route at 275.6-279.8 (X3's cap is 3-4 streams)
+inline constexpr double XAG_MIX_RD1_CYC = 262.6, XAG_MIX_S1_CYC = 269.8, XAG_MIX_S0_CYC = 277.7;
 // GCL13 (DESIGN.md 2.109): price_ag's in0 K block search bound under kbw_free (tiles; the weight's kbw is always searched)
 inline constexpr uint32_t KFREE_IBW_MAX = 16;
 
@@ -242,6 +250,7 @@ struct LoopCosts {  // choose_workers' snd_us / rd_us / ret_us (defaults: the de
     // other direction's on NoC1) with the far slice split between the directions by their packet times (fsplit): the
     // fused store-and-forward gather on QB2's 4-die ring at 2 tiles per packet, full interleave (fused_ag_loops)
     bool xnoc = false;
+    double mix_rd1_us = 0.0;  // GCL14: the mixed form's NoC1 row-form reader (XAG_MIX_RD1_CYC; 0: the counted form)
 };
 // GCL6 (DESIGN.md 2.80): the fused gather's loops for its placement (choose_workers): LoopCosts::ag, ranked by the
 // packet time fused_of charges (the 2-tile reader's NoC1 split, gather_rd_us; NoC1 senders against the incoming payload
@@ -271,9 +280,6 @@ struct Placement {
 };
 // GCL14 (DESIGN.md 2.109): a mixed-NoC placement (PlaceRow::noc 2 / 3) and the direction whose senders use NoC0
 inline bool place_mixed(int noc) { return noc >= 2; }
-// GCL14: the far-slice share of the forward chain that balances the directions' packet times a0 (forward) and a1:
-// a0 (1 + f) = a1 (2 - f), in 1 / 256 steps within [1, 255]
-uint32_t xsplit_of(double a0, double a1);
 // GCL14: the packets of each direction's worker sequence (link 0, the busier) over the call under the far split fs / 256
 // (0: the even split): row chunks ends (cumulative Mt), Ktl, sub-blocks per chunk (1, or the K blocks nkb), L, tpp
 std::array<uint32_t, 2> xsplit_seq(

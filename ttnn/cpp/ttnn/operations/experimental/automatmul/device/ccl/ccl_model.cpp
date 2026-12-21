@@ -338,9 +338,13 @@ Placement choose_workers(
         }
         // GCL14 (DESIGN.md 2.109): mixed sender NoCs (noc 2 + xd: direction xd's senders on NoC0, reader on NoC1 with
         // its 1 KiB split; the other direction's senders on NoC1 beside the incoming payload writes, reader on NoC0).
-        // Each direction's packet time as above, from its own streams (max-min over every stream and the payload
-        // writes, one die at a time; T_PKT_US where its routes are shared); the far slice split to balance them
-        // (xsplit_of); t_pair = the busier direction's time over the even split's 1.5 slices / L
+        // Each direction's packet time from its own streams (max-min over every stream and the payload writes, one
+        // die at a time); a direction's shared route (its two streams) at XAG_MIX_S1_CYC / _S0_CYC (below M1's and X3's
+        // 3-4 stream caps), the
+        // NoC1 reader at XAG_MIX_RD1_CYC where measured (the row form). The even split (J1b: the per-direction times
+        // within 3 %, the 72 / 256 split slower: 606-618 against 592-600 us); t_pair = the busier direction. A tie
+        // between the two orientations keeps xd 0 (J1b: xd 0 592-600, xd 1 644 us; the model does not separate them,
+        // §4 GCL14-1)
         for (int xd = 0; lc.xnoc && xd < 2; ++xd) {
             std::array<double, 2> worst{0.0, 0.0};
             std::array<bool, 2> shd{false, false};
@@ -394,11 +398,14 @@ Placement choose_workers(
             }
             std::array<double, 2> a{0.0, 0.0};
             for (uint32_t d = 0; d < 2; ++d) {
-                const double t = shd[d] ? pmax(worst[d], T_PKT_US) : worst[d];
-                a[d] = pmax(pmax(t, lc.snd_us), lc.rd_us + lc.ret_us[1 - nc_of(d)]);
+                const bool s1 = nc_of(d) == 1;
+                const double t =
+                    shd[d] ? pmax(worst[d], (s1 ? XAG_MIX_S1_CYC : XAG_MIX_S0_CYC) / (F_LOOP_GHZ * 1e3)) : worst[d];
+                const double rd = (!s1 && lc.mix_rd1_us > 0.0) ? lc.mix_rd1_us : lc.rd_us + lc.ret_us[1 - nc_of(d)];
+                a[d] = pmax(pmax(t, lc.snd_us), rd);
             }
-            const uint32_t fs = xsplit_of(a[0], a[1]);
-            const double t_pair = pmax(a[0] * (256.0 + fs), a[1] * (512.0 - fs)) / 384.0;
+            const uint32_t fs = 0;  // the even split
+            const double t_pair = pmax(a[0], a[1]);
             PlaceRow row{name, 2 + xd, cost::py_round(pmax(worst[0], worst[1]), 4), cost::py_round(t_pair, 4),
                          cost::py_round(pmax(worst[0], worst[1]), 4), shd[0] || shd[1], cores};
             row.fsplit = fs;
@@ -733,6 +740,7 @@ LoopCosts fused_ag_loops(uint32_t tpp, uint32_t tb, const RingGeo* ring) {
             const bool r2 = gather_row2(ring, tpp, false);
             if (r2) {
                 c.rd_us = gather_rd_us(2, tb, 0, false, true);
+                c.mix_rd1_us = XAG_MIX_RD1_CYC / (F_LOOP_GHZ * 1e3);  // GCL14: measured in the mixed form
             }
             c.ret_us = {0.0, gather_rd_us(2, tb, 1, false, r2) - gather_rd_us(2, tb, 0, false, r2)};
         }
@@ -809,11 +817,6 @@ std::vector<uint32_t> gate_arrivals(
         push(na + nb);
     }
     return out;
-}
-
-uint32_t xsplit_of(double a0, double a1) {
-    const double f = (2.0 * a1 - a0) / (a0 + a1);
-    return uint32_t(std::clamp(std::lround(256.0 * f), 1L, 255L));
 }
 
 std::array<uint32_t, 2> xsplit_seq(
@@ -1220,13 +1223,10 @@ AgPrice price_ag(
             }
             tp = pl_w.t_pair;
             if (place_mixed(pl_w.noc)) {
-                // GCL14: each direction's reader at its counted cost on its own NoC (NoC1 where its senders use NoC0)
+                // GCL14: each direction's packet time as choose_workers priced it (its reader included)
                 xm = true;
                 fsx = pl_w.fsplit;
-                for (uint32_t d = 0; d < 2; ++d) {
-                    const int rn = int(d) == pl_w.noc - 2 ? 1 : 0;
-                    tdx[d] = pmax(pl_w.td[d], gather_rd_us(tpp_f, tb, rn, false, gather_row2(ring, tpp_f, mc)));
-                }
+                tdx = pl_w.td;
             } else {
                 // GCL3 (DESIGN.md 2.55): the chosen placement's reader at its counted cost on its NoC, the KRN NoC1 split
                 // included (gather_rd_us); the placement choice itself is unchanged
