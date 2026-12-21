@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "global_semaphore_impl.hpp"
+#include <tt-metalium/experimental/idle_ethernet_global_semaphore.hpp>
 #include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "impl/allocator/allocator.hpp"
 #include "impl/dispatch/host_device_transfer.hpp"

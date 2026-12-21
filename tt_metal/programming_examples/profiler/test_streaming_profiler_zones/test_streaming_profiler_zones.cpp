@@ -40,7 +40,7 @@
 #include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/streaming_profiler.hpp>
-#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
+#include <tt-metalium/experimental/idle_ethernet_global_semaphore.hpp>
 #include <internal/mesh_device.hpp>
 
 using namespace tt;

@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/forge_backdoor/global_semaphore.hpp>
+#include <tt-metalium/experimental/idle_ethernet_global_semaphore.hpp>
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <vector>

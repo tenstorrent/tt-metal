@@ -23,14 +23,6 @@ GlobalSemaphore create_global_semaphore(
         buffer_type);
 }
 
-GlobalSemaphore create_idle_ethernet_global_semaphore(
-    MeshDevice* mesh_device,
-    const tt::tt_metal::distributed::MeshCoordinateRange& devices,
-    const CoreRangeSet& cores,
-    uint32_t initial_value) {
-    return tt::tt_metal::experimental::CreateIdleEthernetGlobalSemaphore(*mesh_device, devices, cores, initial_value);
-}
-
 tt::tt_metal::DeviceAddr get_global_semaphore_address(const GlobalSemaphore& global_semaphore) {
     return global_semaphore.address();
 }

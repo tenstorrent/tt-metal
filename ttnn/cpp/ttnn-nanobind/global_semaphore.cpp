@@ -13,6 +13,7 @@
 #include "ttnn/global_semaphore.hpp"
 #include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/experimental/forge_backdoor/global_semaphore.hpp>
+#include <tt-metalium/experimental/idle_ethernet_global_semaphore.hpp>
 #include <nanobind/stl/optional.h>
 
 namespace ttnn::global_semaphore {
@@ -63,8 +64,8 @@ void py_module(nb::module_& mod) {
             )doc");
 
     mod.def(
-        "create_idle_ethernet_global_semaphore",
-        &ttnn::global_semaphore::create_idle_ethernet_global_semaphore,
+        "experimental_create_idle_ethernet_global_semaphore",
+        &tt::tt_metal::experimental::CreateIdleEthernetGlobalSemaphore,
         nb::arg("mesh_device"),
         nb::arg("devices"),
         nb::arg("cores"),
