@@ -40,9 +40,10 @@ from models.demos.deepseek_v3_d_p.reference.mhc.mhc_reference import (
 )
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
-from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
+from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate, assert_equal
+from models.demos.deepseek_v3_d_p.tests.measure.trace import TracedStep
 from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
-from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCHead, TtMHCWrap
+from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import TtMHCHead, TtMHCWrap, mhc_collapse
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand as tt_mhc_expand
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 
@@ -404,15 +405,62 @@ def test_v41_pre_handoff(device, expect_error):
         logits = F.linear(F.rms_norm(flat, (flat.shape[-1],), eps=cfg.norm_eps), fn)
         next_pre, post, comb = parametrize(logits, scale, base, cfg)
         collapsed = torch.einsum("ti,tih->th", pre, x)
-        x = torch.einsum("tij,tih->tjh", comb, x) + post.unsqueeze(-1) * collapsed.unsqueeze(1)
+        _v41_check(f"{step}.terminal", collapsed, mhc_collapse(streams, carry, cfg.n))
+        x = torch.einsum("tij,tih->tjh", comb, x) - post.unsqueeze(-1) * collapsed.unsqueeze(1)
         pre = next_pre
         for name, ref, got in zip(("pre", "post", "comb"), (pre, post, comb), wrap.hc_mixes(streams)):
             _v41_check(f"{step}.{name}", ref, got)
-        streams, carry = wrap.forward_with_pre(streams, carry, lambda h: h)
+        streams, carry = wrap.forward_with_pre(streams, carry, ttnn.neg)
         _v41_check(f"{step}.streams", x, streams)
         _v41_check(f"{step}.carry", pre, carry)
     with expect_error(ValueError, "one pre coefficient"):
         wrap.forward_with_pre(streams, streams, lambda h: h)
+
+    wrong = _up(device, torch.ones(1, 1, 32, 2))
+    with expect_error(ValueError, "one pre coefficient"):
+        wrap.forward_with_pre(streams, wrong, ttnn.neg)
+    with expect_error(ValueError, "one pre coefficient"):
+        mhc_collapse(streams, wrong, cfg.n)
+
+
+def test_v41_trace_handoff(device):
+    """Rebind every operand on a cache hit, then replay against two different payloads."""
+    cfg = MHCConfig(dim=5120, norm_eps=1e-20)
+    rng = torch.Generator().manual_seed(41)
+
+    def make(seed):
+        wrap = TtMHCWrap(device, cfg, *_params(cfg, 0.1, seed))
+        x = _up(device, torch.randn(1, 1, 160, cfg.n * cfg.dim, generator=rng))
+        pre = _up(device, torch.rand(1, 1, 160, cfg.n, generator=rng))
+        return wrap, x, pre
+
+    first = make(10)
+    second = make(20)
+
+    def step(args):
+        wrap, x, pre = args
+        return wrap.forward_with_pre(x, pre, ttnn.neg)
+
+    def host(output):
+        return [ttnn.to_torch(t) for t in output]
+
+    a, b = host(step(first)), host(step(second))
+    rebound = host(step((first[0], *second[1:])))
+    for x, y in zip(a, b, strict=True):
+        assert not torch.equal(x, y)
+    # Keep both weights and both inputs alive. Rebind the first after running
+    # the second, then exercise repeated traces with a changed input buffer.
+    with TracedStep(device, lambda: step(first)) as trace:
+        trace.capture()
+        for payload in (first, second):
+            if payload is second:
+                for src, dst in zip(second[1:], first[1:], strict=True):
+                    ttnn.copy(src, dst)
+            expected = a if payload is first else rebound
+            for _ in range(3):
+                trace.replay()
+                for name, ref, got in zip(("streams", "carry"), expected, host(trace.output), strict=True):
+                    assert_equal(ref, got, name=name, bitwise=True)
 
 
 def test_v41_checkpoint_handoff(device):
