@@ -245,6 +245,7 @@ def patch_llama_weight_loading(monkeypatch, tmp_path_factory):
 )
 def test_grpo_trainer_one_step_smoke(
     patch_llama_weight_loading,
+    monkeypatch,
     tmp_path,
     lr_scheduler_type,
     warmup_steps,
@@ -278,7 +279,16 @@ def test_grpo_trainer_one_step_smoke(
         lr_scheduler_type=lr_scheduler_type,
         use_clip_grad_norm=use_clip_grad_norm,
         importance_sampling=importance_sampling,
+        loss_type="dr_grpo" if importance_sampling == "decoupled-tis" else "grpo",
     )
+    loss_kwargs = []
+    compute_grpo_loss = GRPOTrainer._compute_grpo_loss
+
+    def spy_compute_grpo_loss(self, *args, **kwargs):
+        loss_kwargs.append(kwargs)
+        return compute_grpo_loss(self, *args, **kwargs)
+
+    monkeypatch.setattr(GRPOTrainer, "_compute_grpo_loss", spy_compute_grpo_loss)
 
     tokenizer = AutoTokenizer.from_pretrained(HF_MODEL_ID)
     user_prompts = ["What is 1+1?", "Name a color.", "Name a fruit.", "What is 2+2?"]
@@ -376,6 +386,10 @@ def test_grpo_trainer_one_step_smoke(
     ):
         assert key in metrics, f"missing metric {key}"
         assert np.isfinite(metrics[key]), f"metric {key} is not finite: {metrics[key]}"
+    assert loss_kwargs, "_compute_grpo_loss was never called"
+    for kwargs in loss_kwargs:
+        assert kwargs.get("loss_type") == grpo_cfg.loss_type
+        assert (kwargs.get("tis_weights") is not None) == (importance_sampling == "decoupled-tis")
     if importance_sampling == "decoupled-tis":
         assert recorder.first_step_metrics["clip_frac"] == 0.0
         assert abs(recorder.first_step_metrics["ppo_kl"]) < 1e-2
