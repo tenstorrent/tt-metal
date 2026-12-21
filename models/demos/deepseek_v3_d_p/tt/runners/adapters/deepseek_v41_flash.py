@@ -45,6 +45,8 @@ class FlashAdapter(PrefillModelAdapter):
     hf_repo_id = FlashConfig.HF_ID
     l1_small_size = 24576
     pipeline_activation_emb_tp_sharded = False
+    supports_packed_forward = True
+    supports_packed_forward_trace = True
 
     def load_hf_config(self):
         if not self.hf_model_path:
@@ -70,13 +72,15 @@ class FlashAdapter(PrefillModelAdapter):
             or params.first_layer_idx != 0
             or params.num_layers != 40
             or params.chunk_size != 5120
-            or params.forward_chunks != 1
+            or params.forward_chunks not in (1, 2)
             or params.media_max_refs
             or params.mtp_levels
             or params.dflash_enabled
             or params.loop_passes
         ):
-            raise ValueError("Flash SC1 requires one 5120-token text chunk and all 40 logical layers on one Galaxy")
+            raise ValueError(
+                "Flash SC1 requires one or two 5120-token text chunks and all 40 logical layers on one Galaxy"
+            )
 
     def cache_kind(self, config_id):
         from ...deepseek_v41.schedule import RECORDS

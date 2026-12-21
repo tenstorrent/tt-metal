@@ -72,11 +72,11 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
             for layer in range(40):
                 on_ready(layer)
 
-    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced, forward_chunks=1))
     runtime.stage = Model()
-    runtime.ids, runtime.record = SimpleNamespace(buffer_address=lambda: 1), object()
+    runtime.ids, runtime.records = SimpleNamespace(buffer_address=lambda: 1), [object()]
     if traced:
-        runtime.trace = 123
+        runtime.traces[1] = 123
     device_input = SimpleNamespace(buffer_address=lambda: 2)
     device_meta = object()
     monkeypatch.setattr(R.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
@@ -84,7 +84,7 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
     monkeypatch.setattr(R.ttnn, "from_device", lambda src: metadata)
 
     def copy(src, dst):
-        if dst is runtime.record:
+        if dst is runtime.records[0]:
             src = R.ttnn.to_torch(src).flatten().tolist()
         calls.append(("copy", src, dst))
 
@@ -125,7 +125,7 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
             actual_end=end,
             metadata_msg=(metadata if host else device_meta) if start else None,
         )
-        assert calls[:2] == [("copy", words, runtime.record), ("copy", ids, runtime.ids)]
+        assert calls[:2] == [("copy", words, runtime.records[0]), ("copy", ids, runtime.ids)]
         expected = [(i, i + 1, slot, start, end) for i in range(40)]
         if traced:
             assert calls[2:] == [("trace", 123), "sync", *expected]
@@ -134,7 +134,89 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
         assert cache.state.ends[slot] == end // 64 * 64
 
 
-def test_runner_selection(tmp_path, monkeypatch, expect_error):
+@pytest.mark.parametrize("traced", [False, True])
+def test_packed_requests(monkeypatch, expect_error, traced):
+    from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk, forward_metadata_words
+
+    cache = SimpleNamespace(state=SlotState(2, 61440))
+    calls = []
+    acks = []
+
+    class Model:
+        served = cache
+
+        def __call__(self, ids, record, on_ready):
+            assert on_ready is None
+            calls.append(("stage", ids, record))
+
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced, forward_chunks=2))
+    runtime.stage = Model()
+    runtime.ids = SimpleNamespace(buffer_address=lambda: 1)
+    runtime.records = [object(), object()]
+    runtime.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: acks.append(args)))
+
+    def segment(ids, start, end):
+        assert ids is runtime.ids
+        assert start[:2] == [0, 0] and end[:2] == [8, 1]
+        return (start[2], end[2])
+
+    def copy(src, dst):
+        calls.append(("record", R.ttnn.to_torch(src).flatten().tolist(), dst))
+
+    monkeypatch.setattr(R.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
+    monkeypatch.setattr(R.ttnn, "is_tensor_storage_on_device", lambda src: src is runtime.ids)
+    monkeypatch.setattr(R.ttnn, "copy_host_to_device_tensor", copy)
+    monkeypatch.setattr(R.ttnn, "slice", segment)
+    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: calls.append("sync"))
+    monkeypatch.setattr(R.ttnn, "execute_trace", lambda mesh, trace, **kwargs: calls.append(("trace", trace)))
+    monkeypatch.setattr(R.ttnn, "release_trace", lambda mesh, trace: calls.append(("release", trace)))
+    stages = [("stage", (i * 640, (i + 1) * 640), record) for i, record in enumerate(runtime.records)]
+    if traced:
+        handles = iter([11, 22])
+        monkeypatch.setattr(R.ttnn, "begin_trace_capture", lambda mesh, cq_id: next(handles))
+        monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda mesh, trace, cq_id: calls.append(("end", trace)))
+        region = SimpleNamespace(
+            total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=1, num_banks=8
+        )
+        monkeypatch.setattr(R.ttnn, "get_memory_view", lambda *args: region)
+        runtime.capture_trace(cache)
+        assert calls == [stages[0], *stages, "sync", stages[0], ("end", 11), *stages, ("end", 22)]
+        calls.clear()
+
+    def wire(chunks):
+        return R.ttnn.from_torch(torch.tensor(forward_metadata_words(chunks, 2)).view(1, 1, 1, -1), dtype=R.ttnn.uint32)
+
+    prefixes = [PrefillChunk(1, 0, 544), PrefillChunk(0, 0, 1280)]
+    with expect_error(ValueError, "Missing window history"):
+        runtime.prefill_forward(runtime.ids, cache, [prefixes[0], PrefillChunk(0, 1280, 1801)])
+    with expect_error(ValueError, "metadata does not match"):
+        runtime.prefill_forward(runtime.ids, cache, prefixes, metadata_msg=wire(prefixes[::-1]))
+    assert not calls and not acks and cache.state.retained == [0, 0]
+
+    for chunks in [
+        prefixes,
+        [PrefillChunk(1, 544, 5664), PrefillChunk(0, 1280, 1801)],
+        [PrefillChunk(0, 1792, 1793), EMPTY_CHUNK],
+        [PrefillChunk(1, 0, 5120), PrefillChunk(1, 5120, 5121)],
+    ]:
+        real = [c for c in chunks if not c.is_empty]
+        runtime.prefill_forward(runtime.ids, cache, chunks, metadata_msg=wire(chunks))
+        records = [("record", forward_metadata_words([c], 1), runtime.records[i]) for i, c in enumerate(real)]
+        compute = [("trace", 11 * len(real))] if traced else stages[: len(real)]
+        assert calls == [*records, *compute, "sync"]
+        assert acks == [
+            (layer, layer + 1, c.slot_id, c.actual_start, c.actual_end) for layer in range(40) for c in real
+        ]
+        calls.clear()
+        acks.clear()
+    assert cache.state.retained == [1792, 5120]
+    if traced:
+        runtime.release_trace()
+        assert calls == ["sync", ("release", 11), ("release", 22)]
+
+
+@pytest.mark.parametrize("width", [1, 2])
+def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
     from contextlib import nullcontext
     from dataclasses import replace
     from unittest.mock import Mock
@@ -158,7 +240,7 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
     path.write_text(json.dumps({"text_config": text}))
     # Exercise main's real manifest, rank slicing, parameter construction and
     # adapter dispatch without allocating model weights or opening a mesh.
-    with flash_runner() as (runner, producer):
+    with flash_runner(width) as (runner, producer):
         adapter = runner.ADAPTER
         assert producer.ADAPTER.name == adapter.name == "deepseek_v41_flash_d_p"
         assert producer._completion_layers_per_chunk(None) == 40
@@ -186,6 +268,8 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
         params = runtime.config
         assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
         assert params.use_trace and params.is_last_rank
+        assert params.forward_chunks == runner.FORWARD_CHUNKS == producer.FORWARD_CHUNKS == width
+        assert not runner.PER_CHUNK_FORWARDS
         assert runner._TRACE_REGION_SIZE == 512 << 20
         assert [role.layer_id for role in checkpoint.roles if not role.kv_only] == list(range(20))
         assert checkpoint.roles[-1].kv_only and checkpoint.roles[-1].layer_id == 20
@@ -194,7 +278,7 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
     with expect_error(ValueError, "Unexpected Flash KV"):
         adapter.load_hf_config()
     assert runtime.config.weight_cache_path == checkpoint.root == tmp_path
-    for bad in (dict(num_layers=21), dict(forward_chunks=2), dict(chunk_size=4096), dict(mesh_shape=(32, 1))):
+    for bad in (dict(num_layers=21), dict(forward_chunks=3), dict(chunk_size=4096), dict(mesh_shape=(32, 1))):
         with expect_error(ValueError, "Flash SC1"):
             adapter.build_runtime(mesh_device=None, hf_config=None, params=replace(params, **bad))
 

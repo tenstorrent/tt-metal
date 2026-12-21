@@ -20,12 +20,14 @@ def _load(name):
 
 
 @contextmanager
-def flash_runner():
+def flash_runner(width=1):
     with patch.dict(os.environ):
         for key in list(os.environ):
             if key.startswith("PREFILL_") and key not in ("PREFILL_HF_MODEL", "PREFILL_TTNN_CACHE"):
                 del os.environ[key]
         os.environ["PREFILL_MANIFEST"] = str(MANIFEST)
+        if width > 1:
+            os.environ["PREFILL_FORWARD_TOKENS_BUDGET"] = str(width * 5120)
         runner = _load("prefill_runner")
         producer = _load("prefill_producer")
         yield runner, producer

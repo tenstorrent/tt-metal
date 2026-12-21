@@ -6,10 +6,12 @@
 from pathlib import Path
 
 import torch
+from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words, validate_chunks
 
+from .schedule import CHUNK
 from .stage import FlashStage
 
 
@@ -20,7 +22,7 @@ class FlashRuntime:
         self.mesh_device = mesh
         self.config = params
         self.checkpoint = checkpoint
-        self.trace = None
+        self.traces = {}
         self.sink = None
         self.service = None
         self.stage = None
@@ -29,37 +31,53 @@ class FlashRuntime:
         self.sink = sink
 
     def set_d2h_ack_service(self, service):
-        if self.trace is not None:
+        if self.traces:
             raise RuntimeError("Acknowledgement service is fixed for the captured trace")
+        if service is not None and self.config.forward_chunks > 1:
+            raise ValueError("Packed Flash uses host acknowledgements")
         self.service = service
 
     def warmup_ack_count(self):
         return 40 if self.config.use_trace and self.service is not None else 0
 
     def _device_ack(self, layer):
-        ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(self.service, metadata=self.record)
+        ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(self.service, metadata=self.records[0])
 
     def compile(self, kv_cache):
         if self.stage is not None:
             raise RuntimeError("Flash runtime already bound")
         mesh = self.mesh_device
         self.stage = FlashStage(mesh, self.checkpoint, Path(self.config.weight_cache_path), kv_cache)
+        width = self.config.forward_chunks
         self.ids = ttnn.from_torch(
-            torch.zeros(8, 1, 640, dtype=torch.int32),
+            torch.zeros(8, 1, width * (CHUNK // 8), dtype=torch.int32),
             dtype=ttnn.uint32,
             device=mesh,
             mesh_mapper=ttnn.create_mesh_mapper(
                 mesh, ttnn.MeshMapperConfig(placements=[ttnn.PlacementShard(0), ttnn.PlacementReplicate()])
             ),
         )
-        self.record = ttnn.from_torch(torch.tensor([0, 0, 5120]).view(1, 1, 1, 3), dtype=ttnn.uint32, device=mesh)
+        self.records = [
+            ttnn.from_torch(torch.tensor([0, 0, CHUNK]).view(1, 1, 1, 3), dtype=ttnn.uint32, device=mesh)
+            for _ in range(width)
+        ]
         for _ in range(2):
-            self.stage(self.ids, self.record)
+            self._run(width)
         ttnn.synchronize_device(mesh)
 
     def claim_persistent_input(self) -> ttnn.Tensor:
         """The shared runner drains H2D tokens straight into the captured address."""
         return self.ids
+
+    def _run(self, count, callback=None):
+        # Each SP row holds one rotated segment per chunk. Keep the stage's
+        # 160-row working set and serialize both segments on the same queue.
+        for index in range(count):
+            ids = self.ids
+            if self.config.forward_chunks > 1:
+                rows = CHUNK // 8
+                ids = ttnn.slice(ids, [0, 0, index * rows], [8, 1, (index + 1) * rows])
+            self.stage(ids, self.records[index], on_ready=callback)
 
     def _bound(self, kv_cache):
         if self.stage is None or self.stage.served is not kv_cache:
@@ -67,27 +85,47 @@ class FlashRuntime:
 
     def capture_trace(self, kv_cache):
         self._bound(kv_cache)
-        if not self.config.use_trace or self.trace is not None or any(kv_cache.state.ends):
+        if not self.config.use_trace or self.traces or any(kv_cache.state.ends):
             raise RuntimeError("Capture once on a fresh trace-enabled stage")
         callback = self._device_ack if self.service is not None else None
-        self.stage(self.ids, self.record, on_ready=callback)
-        ttnn.synchronize_device(self.mesh_device)
-        trace = ttnn.begin_trace_capture(self.mesh_device, cq_id=0)
+        counts = range(1, self.config.forward_chunks + 1)
+        for count in counts:
+            self._run(count, callback)
+        mesh = self.mesh_device
+        ttnn.synchronize_device(mesh)
         try:
-            try:
-                self.stage(self.ids, self.record, on_ready=callback)
-            finally:
-                ttnn.end_trace_capture(self.mesh_device, trace, cq_id=0)
+            # A padded final forward replays only the first segment. No
+            # placeholder slot can be safely written for an empty chunk.
+            for count in counts:
+                if self.config.forward_chunks > 1:
+                    before = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+                trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+                self.traces[count] = trace
+                try:
+                    self._run(count, callback)
+                finally:
+                    ttnn.end_trace_capture(mesh, trace, cq_id=0)
+                if self.config.forward_chunks > 1:
+                    after = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
+                    size = (
+                        after.total_bytes_allocated_per_bank - before.total_bytes_allocated_per_bank
+                    ) * after.num_banks
+                    room = after.largest_contiguous_bytes_free_per_bank * after.num_banks
+                    logger.info(f"Flash trace chunks={count} bytes_per_chip={size} contiguous_free={room}")
+                    # The second capture repeats the same stage twice. A failed
+                    # allocation can be fatal, so check before starting it.
+                    if count == 1 and room < 2 * size:
+                        raise RuntimeError("Increase PREFILL_TRACE_REGION_SIZE for two packed Flash chunks")
         except Exception:
-            ttnn.release_trace(self.mesh_device, trace)
+            self.release_trace()
             raise
-        self.trace = trace
 
     def release_trace(self):
-        if self.trace is not None:
+        if self.traces:
             ttnn.synchronize_device(self.mesh_device)
-            ttnn.release_trace(self.mesh_device, self.trace)
-            self.trace = None
+            for trace in self.traces.values():
+                ttnn.release_trace(self.mesh_device, trace)
+            self.traces.clear()
         self.service = None
 
     @staticmethod
@@ -113,49 +151,69 @@ class FlashRuntime:
         metadata_msg=None,
     ):
         """Take a single server payload. The host and wire bounds must describe the same request."""
+        chunk = PrefillChunk(slot_id, actual_start, actual_end)
+        self.prefill_forward(
+            input_tensor, kv_cache, [chunk], request_id=request_id, d2h_service=d2h_service, metadata_msg=metadata_msg
+        )
+
+    def prefill_forward(self, input_tensor, kv_cache, chunks, *, request_id=0, d2h_service=None, metadata_msg=None):
+        """Admit the entire forward before staging any record. Replay once per forward."""
         self._bound(kv_cache)
         trace = self.config.use_trace
-        if trace and self.trace is None:
-            raise RuntimeError("Trace must be captured before the first request")
+        width = self.config.forward_chunks
+        if width > 1 and d2h_service is not None:
+            raise ValueError("Packed Flash uses host acknowledgements")
         if trace and d2h_service is not None and d2h_service is not self.service:
             raise ValueError("Unexpected service for captured trace")
-        chunk = PrefillChunk(slot_id, actual_start, actual_end)
-        kv_cache.state.validate(chunk)
-        words = forward_metadata_words([chunk], 1)
+        state = kv_cache.state
+        validate_chunks(
+            chunks, chunk_size=CHUNK, forward_chunks=width, num_users=len(state.ends), max_seq_len=state.max_seq_len
+        )
+        real = [c for c in chunks if not c.is_empty]
+        if trace and len(real) not in self.traces:
+            raise RuntimeError("Trace must be captured before the first request")
+        # validate_chunks guarantees one consecutive run per slot. Only
+        # the first chunk of a run needs history from a previous forward.
+        for i, c in enumerate(real):
+            if not i or real[i - 1].slot_id != c.slot_id:
+                state.validate(c)
         if metadata_msg is not None:
-            # Direct callers can supply a redundant record. Check every replica
-            # before staging anything. The runner passes only the decoded fields.
+            # Direct callers can supply a redundant record. The shared runner
+            # passes only the decoded fields. Compare uint32 empty sentinels too.
+            words = [w & 0xFFFFFFFF for w in forward_metadata_words(chunks, width)]
             if ttnn.is_tensor_storage_on_device(metadata_msg):
                 metadata_msg = ttnn.from_device(metadata_msg)
             replicas = ttnn.get_device_tensors(metadata_msg)
             if not replicas or any(ttnn.to_torch(replica).flatten().tolist() != words for replica in replicas):
-                raise ValueError(f"Flash metadata does not match {chunk}")
+                raise ValueError(f"Flash metadata does not match {chunks}")
 
-        # Only the admitted chunk drives KV writes, state and acknowledgements.
-        host = ttnn.from_torch(
-            torch.tensor(words).view(1, 1, 1, 3),
-            dtype=ttnn.uint32,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-        )
-        ttnn.copy_host_to_device_tensor(host, self.record)
+        for index, c in enumerate(real):
+            host = ttnn.from_torch(
+                torch.tensor(forward_metadata_words([c], 1)).view(1, 1, 1, 3),
+                dtype=ttnn.uint32,
+                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+            )
+            ttnn.copy_host_to_device_tensor(host, self.records[index])
         self._stage_input(input_tensor, self.ids)
         service = self.service if trace else d2h_service
 
         def ready(layer):
             if service is not None:
-                ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(service, metadata=self.record)
+                ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(service, metadata=self.records[0])
             elif self.sink is not None:
-                if not trace:
+                if not trace and width == 1:
                     ttnn.synchronize_device(self.mesh_device)
-                self.sink.layers_completed(layer, layer + 1, slot_id, actual_start, actual_end)
+                for c in real:
+                    self.sink.layers_completed(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end)
 
         if trace:
-            ttnn.execute_trace(self.mesh_device, self.trace, cq_id=0, blocking=False)
+            ttnn.execute_trace(self.mesh_device, self.traces[len(real)], cq_id=0, blocking=False)
         else:
-            self.stage(self.ids, self.record, on_ready=ready)
+            self._run(len(real), ready if width == 1 else None)
         ttnn.synchronize_device(self.mesh_device)
-        kv_cache.state.commit(chunk)
-        if trace and service is None and self.sink is not None:
+        for c in real:
+            state.commit(c)
+        if (trace or width > 1) and service is None and self.sink is not None:
             for layer in range(40):
                 ready(layer)
 
