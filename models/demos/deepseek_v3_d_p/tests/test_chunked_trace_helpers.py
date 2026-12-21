@@ -2,11 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host-only coverage for the chunked-prefill trace plumbing the standalone runner depends on:
 resolve_trace_dir (descend into the vllm run-hash subdir), load_trace_token_ids, and the
-format-aware golden loader (_load_golden_kv_post) that reassembles both the DeepSeek single-file
-golden and the Kimi vllm row-sharded layout into one [seq, 576] tensor.
-
-Device-level chunked correctness (full transformer, both variants) is covered by the standalone
-runner's KV-cache PCC; this only guards the trace-format handling so a layout change is caught in CI."""
+format-aware golden loader that reassembles GLM row shards into one [seq, 576] tensor."""
 
 import json
 from pathlib import Path
@@ -32,14 +28,14 @@ def _trace_or_skip(variant_name):
     return resolve_trace_dir(trace)
 
 
-@pytest.mark.parametrize("variant_name", ["deepseek_v3_d_p", "kimi_k2_7"])
+@pytest.mark.parametrize("variant_name", ["glm_5_3"])
 def test_resolve_trace_dir_has_metadata(variant_name):
-    """resolve_trace_dir lands on a dir with metadata.json (descending the vllm hash subdir for Kimi)."""
+    """resolve_trace_dir lands on a dir with metadata.json (descending the vllm hash subdir for GLM)."""
     trace = _trace_or_skip(variant_name)
     assert (trace / "metadata.json").exists(), trace
 
 
-@pytest.mark.parametrize("variant_name", ["deepseek_v3_d_p", "kimi_k2_7"])
+@pytest.mark.parametrize("variant_name", ["glm_5_3"])
 def test_load_trace_token_ids(variant_name):
     """token_ids load, truncate to the requested length, and span >= one production chunk."""
     trace = _trace_or_skip(variant_name)
@@ -47,10 +43,10 @@ def test_load_trace_token_ids(variant_name):
     assert len(load_trace_token_ids(trace)) >= PREFILL_CHUNK_TOKENS
 
 
-@pytest.mark.parametrize("variant_name", ["deepseek_v3_d_p", "kimi_k2_7"])
-@pytest.mark.parametrize("layer", [0, 60])
+@pytest.mark.parametrize("variant_name", ["glm_5_3"])
+@pytest.mark.parametrize("layer", [0, 30])
 def test_golden_kv_post_shape(variant_name, layer):
-    """Both formats reassemble to [total_len, 576], finite — DS single-file and Kimi row-shards alike."""
+    """Reassemble finite KV rows from the GLM trace."""
     import torch
 
     trace = _trace_or_skip(variant_name)
@@ -62,11 +58,11 @@ def test_golden_kv_post_shape(variant_name, layer):
 
 
 def test_golden_row_shard_concat_is_contiguous():
-    """Kimi row-shards concatenate in start-row order (no gaps/overlaps): a longer slice strictly
+    """GLM row-shards concatenate in start-row order (no gaps/overlaps): a longer slice strictly
     extends the shorter one row-for-row."""
     import torch
 
-    trace = _trace_or_skip("kimi_k2_7")
+    trace = _trace_or_skip("glm_5_3")
     short = _load_golden_kv_post(trace, 0, 4096)
     long = _load_golden_kv_post(trace, 0, 8192)
     assert torch.equal(short, long[:4096])
@@ -120,3 +116,56 @@ def test_sharded_read_partly_past_the_end_raises(tmp_path, expect_error):
     trace = _write_windowed_trace(tmp_path, capture_rows=(0, 256))
     with expect_error(FileNotFoundError, "cover only 56 of rows"):
         _load_golden_kv_post(trace, 0, 64, start=200)
+
+
+@pytest.mark.parametrize(
+    "load, path, key",
+    [
+        (_load_golden_kv_post, "kv_cache/layer_0.safetensors", "kv_post_transform_layer_0"),
+        (_load_golden_index_k, "indexer/indexer_k_layer_0.safetensors", "indexer_k_layer_0"),
+    ],
+)
+def test_single_file_read_past_the_end_raises(tmp_path, expect_error, load, path, key):
+    """The single-file layout (DeepSeek's kv_cache, Kimi-K3.1's indexer key) refuses a short read as the shards do."""
+    import torch
+    from safetensors.torch import save_file
+
+    (tmp_path / path).parent.mkdir(parents=True)
+    save_file({key: torch.arange(256, dtype=torch.float32).unsqueeze(1).expand(256, 8).contiguous()}, tmp_path / path)
+    assert torch.equal(load(tmp_path, 0, 16, start=240)[:, 0], torch.arange(240, 256, dtype=torch.float32))
+    with expect_error(FileNotFoundError, "covers only 56 of rows"):
+        load(tmp_path, 0, 64, start=200)
+
+
+@pytest.mark.parametrize("position0", [0, 65536])
+def test_index_k_rope_rebase_uses_absolute_position(tmp_path, position0):
+    """A half-split tail golden re-bases to the device's interleaved pairing at its own prompt
+    positions: row r of a window starting at ``position0`` was roped at ``position0 + r``, not r."""
+    import torch
+    from safetensors.torch import save_file
+
+    from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import glm_5_3_hf_config
+    from models.demos.deepseek_v3_d_p.tt.mla.rope import get_cos_sin_matrix
+
+    hf_config = glm_5_3_hf_config(max_seq=4096)
+    n, d = 64, hf_config.qk_rope_head_dim
+
+    def rope(x, interleave):
+        cos, sin = get_cos_sin_matrix(hf_config, interleave=interleave, num_positions=position0 + n)
+        cos, sin = cos[0, 0, position0:].float(), sin[0, 0, position0:].float()
+        pe = x[:, :d]
+        if interleave:
+            y = pe.reshape(n, d // 2, 2)
+            rot = torch.stack([-y[:, :, 1], y[:, :, 0]], dim=-1).reshape(n, d)
+        else:
+            rot = torch.cat([-pe[:, d // 2 :], pe[:, : d // 2]], dim=-1)
+        return torch.cat([pe * cos + rot * sin, x[:, d:]], dim=-1)
+
+    key = torch.randn(n, 2 * d, generator=torch.Generator().manual_seed(0))
+    (tmp_path / "dsa" / "indexer_k_layer_0").mkdir(parents=True)
+    save_file(
+        {"indexer_k_layer_0": rope(key, interleave=False)},
+        str(tmp_path / "dsa" / "indexer_k_layer_0" / f"rows_00000000_{n:08d}.safetensors"),
+    )
+    g = _load_golden_index_k(tmp_path, 0, n, rope_layout="half_split", hf_config=hf_config, position0=position0)
+    torch.testing.assert_close(g, rope(key, interleave=True), rtol=1e-4, atol=1e-4)

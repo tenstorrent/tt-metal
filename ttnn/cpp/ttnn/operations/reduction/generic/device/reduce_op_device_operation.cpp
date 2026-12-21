@@ -3,10 +3,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "reduce_op_device_operation.hpp"
+#include "ttnn/operations/reduction/reduce_op_validation.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/reduction/generic/device/common.hpp"
-#include <tt-metalium/work_split.hpp>
+#include <tt-metalium/utils/work_split.hpp>
 
 namespace ttnn::prim {
 
@@ -29,14 +30,15 @@ ReduceDeviceOperation::program_factory_t ReduceDeviceOperation::select_program_f
 
 void ReduceDeviceOperation::validate_on_program_cache_miss(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
+    ttnn::prim::validate_reduce_op_default_tile(tensor_args, "Reduce", "the input");
     using namespace tt::tt_metal;
     TT_FATAL(
         tensor_args.storage_type() == StorageType::DEVICE,
         "Operands to reduce need to be on device! Got storage type: {}",
         tensor_args.storage_type());
-    TT_FATAL(tensor_args.buffer() != nullptr, "Operands to reduce need to be allocated in buffers on device!");
-    // Dense RM path is only selected on the host for ttnn.mean-style dispatch (AVG over W/H on 4D BF16/FLOAT32,
-    // interleaved I/O). It is lowered to PoolType::SUM + scaler before launch; see reduce_op.cpp.
+    TT_FATAL(tensor_args.is_allocated(), "Operands to reduce need to be allocated in buffers on device!");
+    // The host selects the dense RM path for SUM/AVG/MAX/MIN over W/H on 4D BF16/FLOAT32 with interleaved I/O.
+    // AVG is lowered to PoolType::SUM + scaler before launch; see reduce_op.cpp.
     TT_FATAL(
         !(operation_attributes.row_major_w_dense_path && operation_attributes.row_major_h_dense_path),
         "Only one of row_major_w_dense_path / row_major_h_dense_path may be set");
@@ -90,7 +92,7 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
             operation_attributes.math_op == tt::tt_metal::ReduceOpMath::SUM ||
                 operation_attributes.math_op == tt::tt_metal::ReduceOpMath::MAX ||
                 operation_attributes.math_op == tt::tt_metal::ReduceOpMath::MIN,
-            "{}: math_op must be SUM (mean lowered from AVG), or MAX/MIN as the TILE H-split's stage 2, got {}",
+            "{}: math_op must be SUM (mean lowered from AVG), MAX or MIN, got {}",
             path_name,
             operation_attributes.math_op);
         TT_FATAL(
@@ -131,17 +133,26 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
                 static_cast<int>(operation_attributes.output_mem_config.memory_layout()));
             TT_FATAL(!operation_attributes.negate, "TILE H-axis split does not support negate (min-reduce)");
         }
-        // INT32 MIN/MAX/SUM is supported via the SFPU reduce path (format deduced from the input CB
+        // INT32/UINT32 MIN/MAX/SUM are supported via the SFPU reduce path (format deduced from the input CB
         // in compute_kernel_lib::reduce). See common.hpp.
-        const bool is_int32_sfpu_reduce = tensor_args.dtype() == DataType::INT32 &&
-                                          use_sfpu_reduce_path(tensor_args.dtype(), operation_attributes.math_op);
+        const bool is_int_sfpu_reduce = is_int_reduce_dtype(tensor_args.dtype()) &&
+                                        use_sfpu_reduce_path(tensor_args.dtype(), operation_attributes.math_op);
+        // MX (Quasar): the unpacker expands MX tiles to Float16_b, the FPU reduces them like bf16, and the packer
+        // converts back for an MX output; the scaler ring stays Float16_b.
         TT_FATAL(
             tensor_args.dtype() == DataType::BFLOAT16 || tensor_args.dtype() == DataType::FLOAT32 ||
-                tensor_args.dtype() == DataType::BFLOAT8_B || tensor_args.dtype() == DataType::UINT32 ||
-                is_int32_sfpu_reduce,
-            "Only FLOAT32, BFLOAT16, BFLOAT8_B, and UINT32 are supported for generic reduction "
-            "(INT32 is supported for MAX/MIN/SUM) - got {}.",
+                tensor_args.dtype() == DataType::BFLOAT8_B || is_mx(tensor_args.dtype()) || is_int_sfpu_reduce,
+            "Only FLOAT32, BFLOAT16, BFLOAT8_B and the MX formats are supported for generic reduction "
+            "(INT32 and UINT32 are supported for MAX/MIN/SUM) - got {}.",
             tensor_args.dtype());
+        TT_FATAL(
+            !(tensor_args.dtype() == DataType::UINT32 && tensor_args.device()->arch() == tt::ARCH::QUASAR),
+            "UINT32 reduce is not supported on Quasar, which has no UInt32 format - got {}.",
+            tensor_args.dtype());
+        TT_FATAL(
+            !(is_mx(tensor_args.dtype()) && operation_attributes.negate),
+            "MIN reduce (-MAX(-x)) is not supported for MX inputs: the fused-negate kernels copy tiles back out of a "
+            "bf16 scratch ring, which packs zeros for MX on Quasar (issue #62742)");
     }
     validate_reduce_sharded_buffer_types(tensor_args.memory_config(), operation_attributes.output_mem_config, "reduce");
     const auto device_grid_size = tensor_args.device()->compute_with_storage_grid_size();
@@ -193,8 +204,12 @@ void ReduceDeviceOperation::validate_on_program_cache_miss(
             tile_width);
     }
 
-    if (operation_attributes.output_mem_config.nd_shard_spec().has_value()) {
+    if (operation_attributes.output_mem_config.is_sharded()) {
         const auto out_spec = compute_output_specs(operation_attributes, tensor_args);
+        TT_FATAL(
+            out_spec.memory_config().nd_shard_spec().has_value(),
+            "Sharded reduce output spec must have an nd_shard_spec (output memory layout {})",
+            operation_attributes.output_mem_config.memory_layout());
         const auto& output_nd_shard_spec = *out_spec.memory_config().nd_shard_spec();
         const auto& output_shard_grid = output_nd_shard_spec.grid;
         const uint32_t output_tile_height = out_spec.tile().get_height();
@@ -270,6 +285,7 @@ ReduceDeviceOperation::spec_return_value_t ReduceDeviceOperation::compute_output
             output_shape[2] = 1;
             output_shape[3] = 1;
             break;
+        default: TT_THROW("Unsupported reduce dimension");
     }
 
     return build_reduce_output_tensor_spec(

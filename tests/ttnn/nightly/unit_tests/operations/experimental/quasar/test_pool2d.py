@@ -8,24 +8,26 @@ Quasar pool coverage sweeps — one device session per test, many cases, per-cas
 test_qpool_c_sweep : channel-width ladder (sub-face .. 768, partial-tile combos), the DEST-width
 regimes from WH/BH testing practice. C > 256 exercises the wide reduction (in_nblocks_c > 1).
 
+test_qpool_dram_sliced : DRAM-interleaved input pooled slice by slice (height / width slices, ROW_MAJOR
+and TILE input), the path pools take when the input does not fit in L1.
+
 test_qpool_matrix  : kernel sizes (2x2 .. 9x9 — 7/8/9 are chunked large kernels, 9x9 = 3 chunks),
 stride 1, batch 2, tall/wide inputs, a natural wide-reduction case (C=280 = 9 tiles -> three
 3-tile c-blocks via largest_uniform_block_width), avg pool (basic + chunked large kernel), and
 block/width sharding. A craq-sim-sized subset of the WH/BH nightly pool coverage.
 
 Case constraints (asserted per case): N*H*W % 32 == 0; torch golden needs padding <= kernel/2
-(num_threads is always 4 on Quasar: sticks are dealt round-robin to lanes and each compute lane
-derives its own share, so any per-core count is legal — see the stick*/sticks* unit cases, which
-pin remainders and idle lanes); total volume is kept
+(Quasar runs 4 lanes unless a core's output shard is under 16 B per lane: sticks are dealt round-robin
+to lanes and each compute lane derives its own share, so any per-core count is legal — see the
+stick*/sticks* unit cases, which cover remainders and idle lanes); total volume is kept
 <= ~16KB to dodge the open craq-sim halo corruption class (large kernels run single-core: halo
 exchange scales with kernel size). Cases print their banner BEFORE running so a hang names the
 case in flight; OOM/ERROR are caught per-case.
 
 Cases tagged sim_skip=... are auto-skipped when TT_METAL_SIMULATOR is set (craq-sim AND the ZeBu
-emulator both set it); the tag text records the evidence. Three classes exist: craq-sim artifacts
-(fail/hang on the sim only, exact on RTL), craq-sim ISA gaps (UnimplementedFunctionality), and
-REAL Quasar bugs that pre-date this branch (the <= 8-row-window cases: identical mismatch on sim,
-RTL, T=1/T=4 and main). QPOOL_NO_SIM_SKIP=1 forces them all to run -- do that on the emulator.
+emulator both set it); the tag text records the evidence: craq-sim artifacts (fail/hang on the sim
+only, exact on RTL) and unsupported formats. QPOOL_NO_SIM_SKIP=1 forces them all to run -- do that
+on the emulator.
 
 Run via plain pytest. QPOOL_ONLY=name1,name2 runs a subset. The suite also passes on WH silicon
 (the quasar op runs there), which serves as the cross-check leg.
@@ -72,6 +74,11 @@ def _run_case(
     count_include_pad=None,  # avg only; None = op default (True). False -> per-stick scalars (config DFB)
     dtype="bf16",  # "bf16" | "bf8b" (bf8b forces TILE layout; golden runs on the quantized input)
     out_layout="rm",  # "rm" | "tile" output layout (tiled output runs single-lane by policy)
+    dram_slice=None,  # None = sharded L1 input; ("height" | "width", n) = DRAM input, n slices; ("auto",) = DRAM
+    # input with no slice config (the op picks the slicing)
+    rm_input=False,  # force ROW_MAJOR input even when C % 32 == 0
+    tile_input=False,  # force TILE input even when C % 32 != 0 (channels padded to the tile width)
+    shard_scheme=None,  # applied_shard_scheme: None = the op's choice | "height" | "width" | "block"
 ):
     pattern = pattern or PATTERN
     kernel, stride, padding, dilation = list(kernel), list(stride), list(padding), list(dilation)
@@ -79,7 +86,7 @@ def _run_case(
     out_w = (in_w - kernel[1] + 2 * padding[1]) // stride[1] + 1
     tensor_height = batch * in_h * in_w
     assert tensor_height % 32 == 0, f"N*H*W={tensor_height} must be a multiple of 32"
-    tiled_input = channels % 32 == 0 or dtype == "bf8b"
+    tiled_input = (channels % 32 == 0 and not rm_input) or dtype == "bf8b" or tile_input
 
     x_nhwc = _build_input(pattern, batch, in_h, in_w, channels, SEED, 0).to(torch.bfloat16)
     if dtype == "bf8b":
@@ -113,7 +120,14 @@ def _run_case(
     golden = golden_nchw.permute(0, 2, 3, 1).reshape(batch * out_h * out_w, channels).contiguous()
 
     grid = device.compute_with_storage_grid_size()
-    if shard == "height":
+    dram_slice_config = None
+    if dram_slice is not None:
+        mem_config = ttnn.DRAM_MEMORY_CONFIG
+        if dram_slice[0] != "auto":
+            slice_type = {"height": ttnn.Op2DDRAMSliceHeight, "width": ttnn.Op2DDRAMSliceWidth}[dram_slice[0]]
+            dram_slice_config = ttnn.Op2DSliceConfig(num_slices=dram_slice[1], slice_type=slice_type)
+        core_desc = f"DRAM-sliced {'x'.join(map(str, dram_slice))}" + (f" {shard_scheme}" if shard_scheme else "")
+    elif shard == "height":
         height_tiles = tensor_height // 32
         num_cores = cores or max(c for c in range(1, grid.x * grid.y + 1) if height_tiles % c == 0)
         shard_height = (height_tiles // num_cores) * 32
@@ -169,6 +183,12 @@ def _run_case(
             output_layout=ttnn.TILE_LAYOUT if out_layout == "tile" else ttnn.ROW_MAJOR_LAYOUT,
             **(dict(dilation=dilation) if pool == "max" else {}),  # avg_pool2d takes no dilation
             **({} if count_include_pad is None else dict(count_include_pad=count_include_pad)),
+            **({} if dram_slice_config is None else dict(dram_slice_config=dram_slice_config)),
+            **(
+                {}
+                if shard_scheme is None
+                else dict(applied_shard_scheme=getattr(ttnn.TensorMemoryLayout, f"{shard_scheme.upper()}_SHARDED"))
+            ),
         )
         ttnn.synchronize_device(device)
         return out
@@ -241,15 +261,18 @@ MATRIX_CASES = [
     # kernel-size ladder @ C=64 (7/8/9 are chunked large kernels; single-core to bound halo volume).
     # sim_skip cases fail identically at num_threads=1 on craq-sim but pass exact-PCC on WH
     # silicon (verified 2026-09-01, full matrix) — same open sim bug class as the C>=384 sweep skips.
+    # Windows of <= 8 sticks with more than 16 channels (k2x2_s2 and the two cases after it): on Quasar a face
+    # shorter than 16 rows loses channels 16..31 of every 32-channel tile.
     (
         "k2x2_s2",
         dict(
             kernel=(2, 2),
             stride=(2, 2),
             padding=(0, 0),
-            sim_skip="Quasar pool bug, windows <= 8 rows: identical MISMATCH on craq-sim AND ZeBu RTL, at T=1 and T=4, and on main (merge-base bc294789ec3) -- pre-existing, not a sim artifact; WH silicon passes (different LLK path)",
         ),
     ),
+    ("k1x1_s1_c64", dict(channels=64, in_h=8, in_w=8, kernel=(1, 1), stride=(1, 1), padding=(0, 0))),
+    ("avg_k2x2_s2_c64", dict(pool="avg", channels=64, kernel=(2, 2), stride=(2, 2), padding=(0, 0))),
     ("k3x3_s1", dict(in_h=8, in_w=8, kernel=(3, 3), stride=(1, 1), padding=(1, 1))),
     ("k5x5_s2", dict(kernel=(5, 5), stride=(2, 2), padding=(2, 2))),
     ("k7x7_s2_large", dict(kernel=(7, 7), stride=(2, 2), padding=(3, 3), cores=1)),
@@ -336,7 +359,6 @@ UNIT_CASES = [
             stride=(1, 1),
             padding=(0, 0),
             cores=1,
-            sim_skip="Quasar pool bug, windows <= 8 rows: identical MISMATCH on craq-sim AND ZeBu RTL, at T=1 and T=4, and on main (merge-base bc294789ec3) -- pre-existing, not a sim artifact; WH silicon passes (different LLK path)",
         ),
     ),
     (
@@ -348,11 +370,11 @@ UNIT_CASES = [
             stride=(1, 1),
             padding=(0, 0),
             cores=1,
-            sim_skip="Quasar pool bug, windows <= 8 rows: identical MISMATCH on craq-sim AND ZeBu RTL, at T=1 and T=4, and on main (merge-base bc294789ec3) -- pre-existing, not a sim artifact; WH silicon passes (different LLK path)",
         ),
     ),
     ("c24_k3x3", dict(channels=24, cores=1)),
-    # Lane policy (pool_utils get_factory_parameters): num_threads is always 4; the reader deals
+    # Lane policy (pool_utils get_factory_parameters): num_threads is 4 (1 when the output shard is
+    # under 16 B per lane, see the factory); the reader deals
     # sticks round-robin (stick i -> lane i % 4) and each compute lane takes quotient (+1 for the
     # first sticks % 4 lanes). The matrix/sweep cases all have stick counts divisible by 4; these
     # pin the remainder paths: 1 stick (lanes 1..3 idle), 2 and 3 sticks (idle tail lanes), 6 and
@@ -414,6 +436,55 @@ UNIT_CASES = [
     # scratch DFB, the reader writes DFB_OUT_SHARD), so the factory gives it raw-view geometry. Found
     # by gap_b1_width_max_1stick on the ZeBu emulator (1 stick x 2 faces -> TT_FATAL at T=4).
     ("sticks2_c48_2cores", dict(channels=48, in_h=8, in_w=8, stride=(4, 4), cores=2)),
+    # 1 output stick of a 16-channel width shard is 32 B, too small for 4 lanes x 16 B raw-view entries:
+    # the factory runs it on one lane.
+    (
+        "stick1_c16_width_1x2",
+        dict(
+            channels=32,
+            in_h=4,
+            in_w=8,
+            kernel=(4, 8),
+            stride=(1, 1),
+            padding=(0, 0),
+            shard="width",
+            grid_yx=(1, 2),
+            rm_input=True,
+        ),
+    ),
+    # Large avg window (5x7 = 35 sticks -> 32 + 3) on a 16-channel c-block, run right after a max pool of the
+    # same geometry: each chunk fills only half of its 32-wide in_cb entry, so the reader must clear the ring at
+    # start or the max pool's -inf leaks into the average (#66262). This relies on the two pools placing their
+    # in_cb at the same L1 address, so keep the pair together and in this order.
+    (
+        "max_k5x7_s4x6_c16_width",
+        dict(
+            channels=32,
+            in_h=16,
+            in_w=16,
+            kernel=(5, 7),
+            stride=(4, 6),
+            padding=(0, 0),
+            shard="width",
+            grid_yx=(1, 2),
+            rm_input=True,
+        ),
+    ),
+    (
+        "avg_k5x7_s4x6_c16_width_after_max",
+        dict(
+            pool="avg",
+            channels=32,
+            in_h=16,
+            in_w=16,
+            kernel=(5, 7),
+            stride=(4, 6),
+            padding=(0, 0),
+            shard="width",
+            grid_yx=(1, 2),
+            rm_input=True,
+        ),
+    ),
     # width-sharded twin: 32 channels per core = 2 faces x 3 sticks (stride 6 keeps NHW % 32 == 0)
     (
         "sticks3_c64_width_1x2_s6",
@@ -457,13 +528,12 @@ UNIT_CASES = [
     # TILE output layout runs single-lane by policy (the tiled-output path is not lane-aware: at
     # num_threads=4 DFB_FAST_TILIZE has in_ntiles_c entries -> TT_FATAL for C<128, hang at C=128;
     # found by resnet50/quasar/tests/ops/test_max_pool2d_correctness.py on the ZeBu emulator).
-    # NOTE: even at T=1 the tiled-output path is WRONG on Quasar RTL (pcc ~0 for C=64), identically
-    # on main -- a pre-existing Quasar bug; these cases are exact on WH silicon.
+    # The tiled-output path packs a full 32x32 untilized tile per stick: the Quasar 1x32 pack_untilize
+    # reads DEST as tiny tiles, not the 32x32 tiles the reduce leaves, and packed the wrong rows.
     (
         "tiled_out_max_k3x3_T1",
         dict(
             out_layout="tile",
-            sim_skip="craq-sim UnimplementedFunctionality: tensix_execute_pacr_stride (tiled-output pack); on ZeBu RTL the tiled-output path MISMATCHES identically on main (merge-base bc294789ec3) and this branch at T=1 -- pre-existing Quasar bug; WH silicon exact",
         ),
     ),
     (
@@ -473,7 +543,6 @@ UNIT_CASES = [
             in_h=8,
             in_w=4,
             out_layout="tile",
-            sim_skip="craq-sim UnimplementedFunctionality: tensix_execute_pacr_stride (tiled-output pack); on ZeBu RTL the tiled-output path MISMATCHES identically on main (merge-base bc294789ec3) and this branch at T=1 -- pre-existing Quasar bug; WH silicon exact",
         ),
     ),
     (
@@ -482,8 +551,9 @@ UNIT_CASES = [
             pool="avg",
             stride=(1, 1),
             padding=(0, 0),
+            # one core: its 84 output sticks run two full pre_tilize rounds and a partial one
+            cores=1,
             out_layout="tile",
-            sim_skip="craq-sim UnimplementedFunctionality: tensix_execute_pacr_stride (tiled-output pack); on ZeBu RTL the tiled-output path MISMATCHES identically on main (merge-base bc294789ec3) and this branch at T=1 -- pre-existing Quasar bug; WH silicon exact",
         ),
     ),
     (
@@ -495,7 +565,6 @@ UNIT_CASES = [
             padding=(0, 0),
             cores=1,
             out_layout="tile",
-            sim_skip="craq-sim UnimplementedFunctionality: tensix_execute_pacr_stride (tiled-output pack); on ZeBu RTL the tiled-output path MISMATCHES identically on main (merge-base bc294789ec3) and this branch at T=1 -- pre-existing Quasar bug; WH silicon exact",
         ),
     ),
     ("bf8b_k3x3", dict(dtype="bf8b", cores=1, sim_skip="Metal-2.0 DFB bfp8 unsupported (program_spec.cpp:1731)")),
@@ -511,6 +580,78 @@ UNIT_CASES = [
         ),
     ),
 ]
+
+
+# DRAM-interleaved input, pooled slice by slice. Each slice is gathered with padded_slice and written
+# back with slice_write; on Quasar those must be the quasar Metal-2 ops (the shared ones build kernels
+# Quasar rejects: "ComputeKernel is not supported on Quasar").
+DRAM_SLICED_CASES = [
+    # ROW_MAJOR input, and TILE input, which the pool untilizes before slicing
+    ("max_k3x3_s2_h2_rm", dict(channels=32, in_h=16, in_w=16, rm_input=True, dram_slice=("height", 2))),
+    ("max_k3x3_s2_h2_tile", dict(channels=32, in_h=16, in_w=16, dram_slice=("height", 2))),
+    ("max_k3x3_s2_w2_tile", dict(channels=32, in_h=16, in_w=16, dram_slice=("width", 2))),
+    # TILE input with C % 32 != 0, height-sharded: the slices are gathered ROW_MAJOR, so they are 40 channels
+    # wide, not the tile-padded 64
+    (
+        "max_k3x3_s2_h2_tile_c40",
+        dict(channels=40, in_h=16, in_w=16, tile_input=True, shard_scheme="height", dram_slice=("height", 2)),
+    ),
+    # C % 8 != 0: the ROW_MAJOR shard row is wider than the slice row (36 -> 40), so padded_slice
+    # zero-pads each row's tail
+    ("max_k3x3_s2_h2_rm_c36", dict(channels=36, in_h=16, in_w=16, dram_slice=("height", 2))),
+    # 60 -> 64 channels: a 128-byte row, so the pad runs on the DRAM-aligned path (the 80-byte rows of
+    # 36/40 channels take the non-aligned one when the DRAM alignment is 32 or 64 bytes)
+    ("max_k3x3_s2_h2_rm_c60", dict(channels=60, in_h=16, in_w=16, dram_slice=("height", 2))),
+    (
+        "max_k3x3_s2_h2_tile_c36",
+        dict(channels=36, in_h=16, in_w=16, tile_input=True, shard_scheme="height", dram_slice=("height", 2)),
+    ),
+    # width-sharded slices: ROW_MAJOR output runs them block-sharded (slice_write takes only sharded input and
+    # no width-sharded ROW_MAJOR one); TILE output keeps them width-sharded
+    ("max_k3x3_s2_h2_width_rm", dict(channels=64, in_h=16, in_w=16, shard_scheme="width", dram_slice=("height", 2))),
+    (
+        "max_k3x3_s2_h2_width_tile_out",
+        dict(
+            channels=64,
+            in_h=16,
+            in_w=16,
+            shard_scheme="width",
+            out_layout="tile",
+            dram_slice=("height", 2),
+        ),
+    ),
+    # BFLOAT8_B TILE input, untilized to BFLOAT16 before slicing
+    (
+        "max_k3x3_s2_h2_bf8b",
+        dict(
+            channels=32,
+            in_h=16,
+            in_w=16,
+            dtype="bf8b",
+            dram_slice=("height", 2),
+            sim_skip="Metal-2.0 DFB bfp8 unsupported (dfb.cpp:111 is_data_format_supported), as bf8b_k3x3",
+        ),
+    ),
+    # DRAM input with no slice config: the op picks the slicing (one slice at this size -> the L1 path)
+    ("max_k3x3_s2_auto", dict(channels=32, in_h=16, in_w=16, dram_slice=("auto",))),
+    (
+        "avg_k2x2_s2_h2_tile",
+        dict(
+            pool="avg",
+            channels=32,
+            in_h=16,
+            in_w=16,
+            kernel=(2, 2),
+            padding=(0, 0),
+            dram_slice=("height", 2),
+        ),
+    ),
+]
+
+
+@pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)
+def test_qpool_dram_sliced(device):
+    _run_cases(device, DRAM_SLICED_CASES)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 24576}], indirect=True)

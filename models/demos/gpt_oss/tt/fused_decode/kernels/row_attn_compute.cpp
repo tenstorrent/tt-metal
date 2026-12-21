@@ -54,7 +54,7 @@ void kernel_main() {
     cb_wait_front(cb_q, 2);
     // Qs = Q * scale
     tile_regs_acquire();
-    copy_tile_init(cb_q);
+    copy_init(cb_q);
     copy_tile(cb_q, 0, 0);
     copy_tile(cb_q, 1, 1);
     binop_with_scalar_tile_init();
@@ -93,7 +93,7 @@ void kernel_main() {
     }
     compute_kernel_hw_startup(cb_aux, cb_aux, cb_s);
     tile_regs_acquire();
-    copy_tile_init(cb_aux);
+    copy_init(cb_aux);
     copy_tile(cb_aux, 5, 0);
     binop_with_scalar_tile_init();
     mul_unary_tile(0, scale_bits);
@@ -106,9 +106,10 @@ void kernel_main() {
     cb_push_back(cb_s, nk + 1);
     cb_pop_front(cb_k, 2 * nk);
 
-    // m = rowmax (a MAX row reduce unpacks the data to SrcA, the scaler to SrcB: only SUM / AVG row reduces swap them)
+    // m = rowmax (a MAX row reduce unpacks the data to SrcA, the scaler to SrcB: only SUM / AVG row reduces swap them,
+    // so the SrcA format here is cb_s's)
     cb_wait_front(cb_s, nk + 1);
-    compute_kernel_hw_startup(cb_aux, cb_s, cb_m);
+    compute_kernel_hw_startup(cb_s, cb_aux, cb_m);
     tile_regs_acquire();
     reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(cb_s, cb_aux, cb_m);
     for (uint32_t j = 0; j <= nk; ++j) {

@@ -77,7 +77,9 @@ def run_reference_moe(
             cfg.routed_expert_hidden_size = routed_expert_weights[0]["gate_proj"].shape[1]
     if hidden_act is not None:
         cfg.hidden_act = hidden_act
-    moe = variant.reference_moe_cls(cfg)
+    # Meta + assign=True skips a throwaway random fp32 init of every expert (36 GiB for GLM).
+    with torch.device("meta"):
+        moe = variant.reference_moe_cls(cfg)
     # The shared expert reads hidden_act off the config object it was handed, so giving it a copy
     # with a different activation retargets that half only.
     if shared_hidden_act is not None and shared_hidden_act != cfg.hidden_act:
@@ -90,7 +92,10 @@ def run_reference_moe(
     moe.load_state_dict(
         _pack_reference_moe_state_dict(moe, gate_weights, routed_expert_weights, shared_expert_weights, latent_weights),
         strict=True,
+        assign=True,
     )
+    unloaded = [n for n, t in [*moe.named_parameters(), *moe.named_buffers()] if t.is_meta]
+    assert not unloaded, f"reference MoE tensors not in the state dict, still on meta: {unloaded}"
     moe = moe.eval().to(torch.bfloat16)
     with torch.no_grad():
         return moe(x.to(torch.bfloat16))
@@ -166,11 +171,11 @@ def _pack_reference_moe_state_dict(moe, gate_weights, routed_expert_weights, sha
         "shared_experts.up_proj.weight": shared_expert_weights["up_proj"],
         "shared_experts.down_proj.weight": shared_expert_weights["down_proj"],
     }
-    # Softmax-router models (Mistral) have no correction bias; a strict load rejects the extra key.
+    # Softmax-router models have no correction bias; a strict load rejects the extra key.
     if hasattr(getattr(moe, "gate", None), "e_score_correction_bias"):
         sd["gate.e_score_correction_bias"] = gate_weights["e_score_correction_bias"]
     if hasattr(moe.experts, "gate_up_proj"):
-        # Stacked experts (Mistral): one [n_experts, 2 * moe_intermediate, hidden] tensor with gate
+        # Stacked experts: one [n_experts, 2 * moe_intermediate, hidden] tensor with gate
         # in the first half and up in the second, plus [n_experts, hidden, moe_intermediate] down.
         sd["experts.gate_up_proj"] = torch.stack(
             [torch.cat([w["gate_proj"], w["up_proj"]], dim=0) for w in routed_expert_weights]

@@ -6,6 +6,7 @@
 
 #include <numbers>
 #include <cstdint>
+#include <fmt/format.h>
 #include "ttnn/operations/eltwise/unary/unary.hpp"
 
 #include "ttnn/operations/data_movement/slice/slice.hpp"
@@ -47,6 +48,65 @@ void preallocated_tensors_check(
     if (required_outputs[1] && !other_grad.has_value()) {
         other_grad = ttnn::empty_like(other, std::nullopt, std::nullopt, std::nullopt, memory_config);
     }
+}
+
+// addalpha_bw/subalpha_bw fill the first required gradient with ttnn::assign and concat_bw with
+// ttnn::slice before the op that fills the second gradient (multiply / neg / slice) validates it,
+// so a caller error in the second preallocated grad used to raise only after the first grad was
+// already overwritten. Validate every caller-supplied preallocated grad up front instead, the way
+// add_bw/sub_bw/rsub_bw do via hard_invariants_reason.
+// Only caller-supplied tensors are checked (auto-allocated ones are built to match by
+// preallocated_tensors_check), and layout/dtype only where the op that fills the tensor enforces
+// them: multiply (addalpha's second grad) and the converting assign/unary writers accept layout or
+// dtype mismatches, while slice (concat_bw) requires dtype and page layout to match its spec.
+std::optional<std::string> preallocated_grad_reject_reason(
+    std::string_view op_name,
+    const std::optional<Tensor>& grad,
+    const ttnn::Shape& expected_shape,
+    const Tensor& spec_reference,
+    std::string_view role,
+    bool check_layout,
+    bool check_dtype) {
+    if (!grad.has_value()) {
+        return std::nullopt;
+    }
+    const auto& out = grad.value();
+    if (out.storage_type() != StorageType::DEVICE) {
+        return fmt::format(
+            "{} requires the preallocated {} to be on device, got storage_type={}", op_name, role, out.storage_type());
+    }
+    if (!out.is_allocated()) {
+        return fmt::format(
+            "{} requires the preallocated {} to be allocated in a buffer on the device; buffer is null", op_name, role);
+    }
+    if (out.device() != spec_reference.device()) {
+        return fmt::format("{} requires the preallocated {} to be on the same device as the gradient", op_name, role);
+    }
+    if (out.logical_shape() != expected_shape) {
+        return fmt::format(
+            "{} requires the preallocated {} logical shape to be {} (the gradient shape the op writes), got {}",
+            op_name,
+            role,
+            expected_shape,
+            out.logical_shape());
+    }
+    if (check_layout && out.layout() != spec_reference.layout()) {
+        return fmt::format(
+            "{} requires the preallocated {} layout {} to match the gradient tensor's {}",
+            op_name,
+            role,
+            out.layout(),
+            spec_reference.layout());
+    }
+    if (check_dtype && out.dtype() != spec_reference.dtype()) {
+        return fmt::format(
+            "{} requires the preallocated {} dtype {} to match the gradient tensor's {}",
+            op_name,
+            role,
+            out.dtype(),
+            spec_reference.dtype());
+    }
+    return std::nullopt;
 }
 
 // Sum-reduce broadcast axes back to operand shape (mirrors tt-train unbroadcast_grad).
@@ -155,6 +215,33 @@ std::vector<std::optional<Tensor>> addalpha_bw(
     std::optional<Tensor> other_grad) {
     std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};
 
+    // Both grads come from grad_tensor's spec here (assign/multiply write grad_tensor-shaped
+    // results; broadcast reduction is tracked in #64859), so a preallocated grad must match
+    // grad_tensor. Validate before any write so a bad second grad cannot leave the first
+    // overwritten.
+    if (auto reason = operations::binary_backward::detail::preallocated_grad_reject_reason(
+            "addalpha_bw",
+            are_required_outputs[0] ? input_grad : std::nullopt,
+            grad_tensor.logical_shape(),
+            grad_tensor,
+            "input_a_grad",
+            /*check_layout=*/true,
+            /*check_dtype=*/false);
+        reason.has_value()) {
+        TT_FATAL(!reason.has_value(), "{}", reason.value_or(std::string{}));
+    }
+    if (auto reason = operations::binary_backward::detail::preallocated_grad_reject_reason(
+            "addalpha_bw",
+            are_required_outputs[1] ? other_grad : std::nullopt,
+            grad_tensor.logical_shape(),
+            grad_tensor,
+            "input_b_grad",
+            /*check_layout=*/false,
+            /*check_dtype=*/false);
+        reason.has_value()) {
+        TT_FATAL(!reason.has_value(), "{}", reason.value_or(std::string{}));
+    }
+
     operations::binary_backward::detail::preallocated_tensors_check(
         input_grad, other_grad, input_a, other, {are_required_outputs[0], are_required_outputs[1]}, output_mem_config);
 
@@ -179,6 +266,30 @@ std::vector<std::optional<Tensor>> subalpha_bw(
     std::optional<Tensor> input_grad,
     std::optional<Tensor> other_grad) {
     std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};
+    // See addalpha_bw: validate before any write; neg additionally rejects a layout that differs
+    // from grad_tensor's, so the second grad's layout is checked here too.
+    if (auto reason = operations::binary_backward::detail::preallocated_grad_reject_reason(
+            "subalpha_bw",
+            are_required_outputs.at(0) ? input_grad : std::nullopt,
+            grad_tensor.logical_shape(),
+            grad_tensor,
+            "input_grad",
+            /*check_layout=*/true,
+            /*check_dtype=*/false);
+        reason.has_value()) {
+        TT_FATAL(!reason.has_value(), "{}", reason.value_or(std::string{}));
+    }
+    if (auto reason = operations::binary_backward::detail::preallocated_grad_reject_reason(
+            "subalpha_bw",
+            are_required_outputs.at(1) ? other_grad : std::nullopt,
+            grad_tensor.logical_shape(),
+            grad_tensor,
+            "other_grad",
+            /*check_layout=*/true,
+            /*check_dtype=*/false);
+        reason.has_value()) {
+        TT_FATAL(!reason.has_value(), "{}", reason.value_or(std::string{}));
+    }
     operations::binary_backward::detail::preallocated_tensors_check(
         input_grad, other_grad, input_a, other, {are_required_outputs[0], are_required_outputs[1]}, output_mem_config);
     if (are_required_outputs.at(0)) {
@@ -210,22 +321,90 @@ std::vector<std::optional<Tensor>> add_bw(
 }
 
 std::vector<std::optional<Tensor>> add_bw(
-    const Tensor& grad_tensor,
-    const Tensor& input_a,
-    const Tensor& other,
+    const Tensor& grad_tensor_arg,
+    const Tensor& input_tensor_arg,
+    const Tensor& other_tensor_arg,
     const std::vector<bool>& are_required_outputs,
     const std::optional<MemoryConfig>& output_mem_config,
     std::optional<Tensor> input_grad,
     std::optional<Tensor> other_grad) {
+    // Drop preallocated grads for masked-off slots so the fused op never validates or
+    // threads a spec it won't emit (compute_output_specs returns preallocated->spec() as-is).
+    if (!are_required_outputs.at(0)) {
+        input_grad.reset();
+    }
+    if (!are_required_outputs.at(1)) {
+        other_grad.reset();
+    }
+    const auto hard = operations::binary_backward::BinaryBackwardDeviceOperation::hard_invariants_reason(
+        operations::binary_backward::BinaryBackwardOpType::ADD_BW,
+        grad_tensor_arg,
+        input_tensor_arg,
+        other_tensor_arg,
+        input_grad,
+        other_grad);
+    TT_FATAL(!hard.has_value(), "{}", hard.value_or(std::string{}));
+    const auto soft = operations::binary_backward::BinaryBackwardDeviceOperation::soft_fallback_reason(
+        operations::binary_backward::BinaryBackwardOpType::ADD_BW,
+        grad_tensor_arg,
+        input_tensor_arg,
+        other_tensor_arg,
+        {output_mem_config.value_or(input_tensor_arg.memory_config()),
+         output_mem_config.value_or(other_tensor_arg.memory_config())},
+        {are_required_outputs.at(0), are_required_outputs.at(1)},
+        input_grad,
+        other_grad);
+    if (!soft.has_value()) {
+        auto outs = operations::binary_backward::launch_binary_backward(
+            operations::binary_backward::BinaryBackwardOpType::ADD_BW,
+            grad_tensor_arg,
+            input_tensor_arg,
+            other_tensor_arg,
+            tt::tt_metal::DataType::INVALID,
+            {output_mem_config.value_or(input_tensor_arg.memory_config()),
+             output_mem_config.value_or(other_tensor_arg.memory_config())},
+            {are_required_outputs.at(0), are_required_outputs.at(1)},
+            input_grad,
+            other_grad);
+        return {
+            are_required_outputs.at(0) ? std::optional<Tensor>{outs[0]} : std::nullopt,
+            are_required_outputs.at(1) ? std::optional<Tensor>{outs[1]} : std::nullopt};
+    }
+
     std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};
     operations::binary_backward::detail::preallocated_tensors_check(
-        input_grad, other_grad, input_a, other, {are_required_outputs[0], are_required_outputs[1]}, output_mem_config);
+        input_grad,
+        other_grad,
+        input_tensor_arg,
+        other_tensor_arg,
+        {are_required_outputs[0], are_required_outputs[1]},
+        output_mem_config);
+
+    // d(a+b)/da = grad, d(a+b)/db = grad. Both slots reduce back to operand shape when
+    // the forward broadcast, so grads always match operand.shape.
+    const auto input_needs_reduce = operations::binary_backward::is_broadcasted_over(
+        input_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+    const auto other_needs_reduce = operations::binary_backward::is_broadcasted_over(
+        other_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+
     if (are_required_outputs.at(0)) {
-        ttnn::assign(grad_tensor, input_grad.value());
+        if (input_needs_reduce) {
+            Tensor grad_a = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                grad_tensor_arg, input_tensor_arg.logical_shape(), output_mem_config);
+            ttnn::assign(grad_a, input_grad.value());
+        } else {
+            ttnn::assign(grad_tensor_arg, input_grad.value());
+        }
         result[0] = input_grad;
     }
     if (are_required_outputs.at(1)) {
-        ttnn::multiply(grad_tensor, 1.0f, std::nullopt, output_mem_config, other_grad);
+        if (other_needs_reduce) {
+            Tensor grad_b = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                grad_tensor_arg, other_tensor_arg.logical_shape(), output_mem_config);
+            ttnn::assign(grad_b, other_grad.value());
+        } else {
+            ttnn::assign(grad_tensor_arg, other_grad.value());
+        }
         result[1] = other_grad;
     }
     return result;
@@ -266,15 +445,93 @@ std::vector<std::optional<Tensor>> sub_bw(
 }
 
 std::vector<std::optional<Tensor>> sub_bw(
-    const Tensor& grad_tensor,
-    const Tensor& input_a,
-    const Tensor& other,
+    const Tensor& grad_tensor_arg,
+    const Tensor& input_tensor_arg,
+    const Tensor& other_tensor_arg,
     const std::vector<bool>& are_required_outputs,
     const std::optional<MemoryConfig>& output_mem_config,
-    const std::optional<Tensor>& input_grad,
-    const std::optional<Tensor>& other_grad) {
-    return ttnn::subalpha_bw(
-        grad_tensor, input_a, other, 1.0f, are_required_outputs, output_mem_config, input_grad, other_grad);
+    const std::optional<Tensor>& input_grad_in,
+    const std::optional<Tensor>& other_grad_in) {
+    std::optional<Tensor> input_grad = input_grad_in;
+    std::optional<Tensor> other_grad = other_grad_in;
+    if (!are_required_outputs.at(0)) {
+        input_grad.reset();
+    }
+    if (!are_required_outputs.at(1)) {
+        other_grad.reset();
+    }
+    const auto hard = operations::binary_backward::BinaryBackwardDeviceOperation::hard_invariants_reason(
+        operations::binary_backward::BinaryBackwardOpType::SUB_BW,
+        grad_tensor_arg,
+        input_tensor_arg,
+        other_tensor_arg,
+        input_grad,
+        other_grad);
+    TT_FATAL(!hard.has_value(), "{}", hard.value_or(std::string{}));
+    const auto soft = operations::binary_backward::BinaryBackwardDeviceOperation::soft_fallback_reason(
+        operations::binary_backward::BinaryBackwardOpType::SUB_BW,
+        grad_tensor_arg,
+        input_tensor_arg,
+        other_tensor_arg,
+        {output_mem_config.value_or(input_tensor_arg.memory_config()),
+         output_mem_config.value_or(other_tensor_arg.memory_config())},
+        {are_required_outputs.at(0), are_required_outputs.at(1)},
+        input_grad,
+        other_grad);
+    if (!soft.has_value()) {
+        auto outs = operations::binary_backward::launch_binary_backward(
+            operations::binary_backward::BinaryBackwardOpType::SUB_BW,
+            grad_tensor_arg,
+            input_tensor_arg,
+            other_tensor_arg,
+            tt::tt_metal::DataType::INVALID,
+            {output_mem_config.value_or(input_tensor_arg.memory_config()),
+             output_mem_config.value_or(other_tensor_arg.memory_config())},
+            {are_required_outputs.at(0), are_required_outputs.at(1)},
+            input_grad,
+            other_grad);
+        return {
+            are_required_outputs.at(0) ? std::optional<Tensor>{outs[0]} : std::nullopt,
+            are_required_outputs.at(1) ? std::optional<Tensor>{outs[1]} : std::nullopt};
+    }
+
+    std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};
+    operations::binary_backward::detail::preallocated_tensors_check(
+        input_grad,
+        other_grad,
+        input_tensor_arg,
+        other_tensor_arg,
+        {are_required_outputs[0], are_required_outputs[1]},
+        output_mem_config);
+
+    // d(a-b)/da = grad, d(a-b)/db = -grad. Broadcast reduce writes grads at operand shape.
+    const auto input_needs_reduce = operations::binary_backward::is_broadcasted_over(
+        input_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+    const auto other_needs_reduce = operations::binary_backward::is_broadcasted_over(
+        other_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+
+    if (are_required_outputs.at(0)) {
+        if (input_needs_reduce) {
+            Tensor grad_a = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                grad_tensor_arg, input_tensor_arg.logical_shape(), output_mem_config);
+            ttnn::assign(grad_a, input_grad.value());
+        } else {
+            ttnn::assign(grad_tensor_arg, input_grad.value());
+        }
+        result[0] = input_grad;
+    }
+    if (are_required_outputs.at(1)) {
+        if (other_needs_reduce) {
+            Tensor grad_b = ttnn::neg(grad_tensor_arg, output_mem_config);
+            grad_b = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                grad_b, other_tensor_arg.logical_shape(), output_mem_config);
+            ttnn::assign(grad_b, other_grad.value());
+        } else {
+            ttnn::neg(grad_tensor_arg, output_mem_config, other_grad);
+        }
+        result[1] = other_grad;
+    }
+    return result;
 }
 
 std::vector<ComplexTensor> sub_bw(
@@ -385,9 +642,17 @@ std::vector<Tensor> ldexp_bw(
     const Tensor& other,
     const std::optional<MemoryConfig>& output_mem_config) {
     std::vector<Tensor> grad;
+    using ttnn::operations::unary::EltwiseUnaryWithParam;
+    using ttnn::operations::unary::UnaryOpType;
     auto output_memory_config = output_mem_config.value_or(input_a.memory_config());
+
+    // The 2^b is the right operand of the multiply that reads it, so it needs no
+    // dispatch of its own. The scaling by ln2 stays a multiply: as an SFPU
+    // activation on bfloat16 the constant is rounded into the operand and the
+    // answer moves.
+    const std::array two_to_the = {EltwiseUnaryWithParam{UnaryOpType::RPOW, 2.0f}};
     Tensor tpow_o =
-        ttnn::multiply(grad_tensor, ttnn::rpow(other, 2.0f, output_memory_config), std::nullopt, output_memory_config);
+        ttnn::multiply(grad_tensor, other, std::nullopt, output_memory_config, std::nullopt, {}, {}, two_to_the);
     grad.emplace_back(tpow_o);
     Tensor result = ttnn::multiply(
         input_a,
@@ -409,21 +674,31 @@ std::vector<Tensor> logaddexp_bw(
         "BFLOAT8_B/BFLOAT4_B dtypes are not supported !!");
 
     std::vector<Tensor> grad;
+    using ttnn::operations::unary::EltwiseUnaryWithParam;
+    using ttnn::operations::unary::UnaryOpType;
+
+    // The exp is the subtract's post-activation and the reciprocal is the right
+    // operand of the multiply that reads it, so neither needs a dispatch. The
+    // add of 1 stays a binary op: as an SFPU activation on bfloat16 the constant
+    // is rounded into the operand and the answer moves.
+    const std::array to_exp = {EltwiseUnaryWithParam{UnaryOpType::EXP, 0.0f}};
+    const std::array reciprocal_it = {EltwiseUnaryWithParam{UnaryOpType::RECIP}};
+
     Tensor opexp = ttnn::add(
-        ttnn::exp(ttnn::subtract(other, input_a, std::nullopt, output_mem_config), false, output_mem_config),
+        ttnn::subtract(other, input_a, std::nullopt, output_mem_config, std::nullopt, to_exp),
         1,
         std::nullopt,
         output_mem_config);
     Tensor grad_a =
-        ttnn::multiply(grad_tensor, ttnn::reciprocal(opexp, output_mem_config), std::nullopt, output_mem_config);
+        ttnn::multiply(grad_tensor, opexp, std::nullopt, output_mem_config, std::nullopt, {}, {}, reciprocal_it);
     grad.emplace_back(grad_a);
     opexp = ttnn::add(
-        ttnn::exp(ttnn::subtract(input_a, other, std::nullopt, output_mem_config), false, output_mem_config),
+        ttnn::subtract(input_a, other, std::nullopt, output_mem_config, std::nullopt, to_exp),
         1,
         std::nullopt,
         output_mem_config);
     Tensor grad_b =
-        ttnn::multiply(grad_tensor, ttnn::reciprocal(opexp, output_mem_config), std::nullopt, output_mem_config);
+        ttnn::multiply(grad_tensor, opexp, std::nullopt, output_mem_config, std::nullopt, {}, {}, reciprocal_it);
     grad.emplace_back(grad_b);
     return grad;
 }
@@ -439,22 +714,31 @@ std::vector<Tensor> logaddexp2_bw(
         "BFLOAT8_B/BFLOAT4_B dtypes are not supported !!");
 
     std::vector<Tensor> grad;
+    using ttnn::operations::unary::EltwiseUnaryWithParam;
+    using ttnn::operations::unary::UnaryOpType;
     auto output_memory_config = output_mem_config.value_or(input_a.memory_config());
+
+    // 2 to the difference is the subtract's post-activation and the reciprocal is the right
+    // operand of the multiply that reads it. The add of 1 stays a binary op: as an SFPU
+    // activation on bfloat16 the constant is rounded into the operand and the answer moves.
+    const std::array to_two_to_the = {EltwiseUnaryWithParam{UnaryOpType::RPOW, 2.0f}};
+
     Tensor oppow = ttnn::add(
-        ttnn::rpow(ttnn::subtract(other, input_a, std::nullopt, output_memory_config), 2, output_memory_config),
+        ttnn::subtract(other, input_a, std::nullopt, output_memory_config, std::nullopt, to_two_to_the),
         1,
         std::nullopt,
         output_memory_config);
+    const std::array reciprocal_it = {EltwiseUnaryWithParam{UnaryOpType::RECIP}};
     Tensor grad_a =
-        ttnn::multiply(grad_tensor, ttnn::reciprocal(oppow, output_memory_config), std::nullopt, output_memory_config);
+        ttnn::multiply(grad_tensor, oppow, std::nullopt, output_memory_config, std::nullopt, {}, {}, reciprocal_it);
     grad.emplace_back(grad_a);
     oppow = ttnn::add(
-        ttnn::rpow(ttnn::subtract(input_a, other, std::nullopt, output_memory_config), 2, output_memory_config),
+        ttnn::subtract(input_a, other, std::nullopt, output_memory_config, std::nullopt, to_two_to_the),
         1,
         std::nullopt,
         output_memory_config);
     Tensor grad_b =
-        ttnn::multiply(grad_tensor, ttnn::reciprocal(oppow, output_memory_config), std::nullopt, output_memory_config);
+        ttnn::multiply(grad_tensor, oppow, std::nullopt, output_memory_config, std::nullopt, {}, {}, reciprocal_it);
     grad.emplace_back(grad_b);
     return grad;
 }
@@ -582,6 +866,39 @@ std::vector<std::optional<Tensor>> concat_bw(
     // Accept negative dims like the forward concat does.
     dim = grad_tensor_arg.logical_shape().get_normalized_index(dim);
 
+    // The first slice writes input_a_grad before the second slice validates input_b_grad, so both
+    // caller-supplied grads are validated here, before any device op runs. Each grad must match the
+    // region its slice writes: grad_tensor's shape cut down to input_tensor_a's extent along dim,
+    // and the remainder for the second grad. Slice requires the destination's dtype and page layout
+    // to match the spec it computes from grad_tensor, so both are checked.
+    if (are_required_outputs[0]) {
+        auto reason = operations::binary_backward::detail::preallocated_grad_reject_reason(
+            "concat_bw",
+            input_grad,
+            input_tensor_a_arg.logical_shape(),
+            grad_tensor_arg,
+            "input_a_grad",
+            /*check_layout=*/true,
+            /*check_dtype=*/true);
+        TT_FATAL(!reason.has_value(), "{}", reason.value_or(std::string{}));
+    }
+    if (are_required_outputs[1]) {
+        ttsl::SmallVector<uint32_t> second_grad_shape(grad_tensor_arg.logical_shape().rank());
+        for (uint32_t d = 0; d < grad_tensor_arg.logical_shape().rank(); ++d) {
+            second_grad_shape[d] = grad_tensor_arg.logical_shape()[d];
+        }
+        second_grad_shape[dim] -= input_tensor_a_arg.logical_shape()[dim];
+        auto reason = operations::binary_backward::detail::preallocated_grad_reject_reason(
+            "concat_bw",
+            other_grad,
+            ttnn::Shape(second_grad_shape),
+            grad_tensor_arg,
+            "input_b_grad",
+            /*check_layout=*/true,
+            /*check_dtype=*/true);
+        TT_FATAL(!reason.has_value(), "{}", reason.value_or(std::string{}));
+    }
+
     operations::binary_backward::detail::preallocated_tensors_check(
         input_grad,
         other_grad,
@@ -629,28 +946,88 @@ std::vector<std::optional<Tensor>> concat_bw(
 }
 
 std::vector<std::optional<Tensor>> rsub_bw(
-    const Tensor& grad_tensor,
-    const Tensor& /*input_a*/,
-    const Tensor& /*other*/,
+    const Tensor& grad_tensor_arg,
+    const Tensor& input_tensor_arg,
+    const Tensor& other_tensor_arg,
     const std::vector<bool>& are_required_outputs,
     const std::optional<MemoryConfig>& output_mem_config,
     std::optional<Tensor> input_grad,
     std::optional<Tensor> other_grad) {
-    std::vector<std::optional<ttnn::Tensor>> result = {std::nullopt, std::nullopt};
+    if (!are_required_outputs.at(0)) {
+        input_grad.reset();
+    }
+    if (!are_required_outputs.at(1)) {
+        other_grad.reset();
+    }
+    const auto hard = operations::binary_backward::BinaryBackwardDeviceOperation::hard_invariants_reason(
+        operations::binary_backward::BinaryBackwardOpType::RSUB_BW,
+        grad_tensor_arg,
+        input_tensor_arg,
+        other_tensor_arg,
+        input_grad,
+        other_grad);
+    TT_FATAL(!hard.has_value(), "{}", hard.value_or(std::string{}));
+    const auto soft = operations::binary_backward::BinaryBackwardDeviceOperation::soft_fallback_reason(
+        operations::binary_backward::BinaryBackwardOpType::RSUB_BW,
+        grad_tensor_arg,
+        input_tensor_arg,
+        other_tensor_arg,
+        {output_mem_config.value_or(input_tensor_arg.memory_config()),
+         output_mem_config.value_or(other_tensor_arg.memory_config())},
+        {are_required_outputs.at(0), are_required_outputs.at(1)},
+        input_grad,
+        other_grad);
+    if (!soft.has_value()) {
+        auto outs = operations::binary_backward::launch_binary_backward(
+            operations::binary_backward::BinaryBackwardOpType::RSUB_BW,
+            grad_tensor_arg,
+            input_tensor_arg,
+            other_tensor_arg,
+            tt::tt_metal::DataType::INVALID,
+            {output_mem_config.value_or(input_tensor_arg.memory_config()),
+             output_mem_config.value_or(other_tensor_arg.memory_config())},
+            {are_required_outputs.at(0), are_required_outputs.at(1)},
+            input_grad,
+            other_grad);
+        return {
+            are_required_outputs.at(0) ? std::optional<Tensor>{outs[0]} : std::nullopt,
+            are_required_outputs.at(1) ? std::optional<Tensor>{outs[1]} : std::nullopt};
+    }
 
+    std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};
     operations::binary_backward::detail::preallocated_tensors_check(
         input_grad,
         other_grad,
-        grad_tensor,
-        grad_tensor,
+        input_tensor_arg,
+        other_tensor_arg,
         {are_required_outputs[0], are_required_outputs[1]},
         output_mem_config);
+
+    // rsub(a,b) = b - a  =>  d/da = -grad, d/db = grad. Mirror of sub_bw with swapped roles.
+    const auto input_needs_reduce = operations::binary_backward::is_broadcasted_over(
+        input_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+    const auto other_needs_reduce = operations::binary_backward::is_broadcasted_over(
+        other_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+
     if (are_required_outputs.at(0)) {
-        ttnn::neg(grad_tensor, output_mem_config, input_grad);
+        if (input_needs_reduce) {
+            Tensor grad_a = ttnn::neg(grad_tensor_arg, output_mem_config);
+            grad_a = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                grad_a, input_tensor_arg.logical_shape(), output_mem_config);
+            ttnn::assign(grad_a, input_grad.value());
+        } else {
+            ttnn::neg(grad_tensor_arg, output_mem_config, input_grad);
+        }
         result[0] = input_grad;
     }
     if (are_required_outputs.at(1)) {
-        ttnn::assign(grad_tensor, other_grad.value());
+        if (other_needs_reduce) {
+            Tensor grad_b = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                grad_tensor_arg, other_tensor_arg.logical_shape(), output_mem_config);
+            ttnn::assign(grad_b, other_grad.value());
+        } else {
+            ttnn::assign(grad_tensor_arg, other_grad.value());
+        }
         result[1] = other_grad;
     }
     return result;
@@ -768,55 +1145,134 @@ std::vector<std::optional<Tensor>> div_bw(
 }
 
 std::vector<std::optional<Tensor>> div_bw(
-    const Tensor& grad_tensor,
-    const Tensor& input_a,
-    const Tensor& other,
+    const Tensor& grad_tensor_arg,
+    const Tensor& input_tensor_arg,
+    const Tensor& other_tensor_arg,
     const std::optional<std::string>& rounding_mode,
     const std::vector<bool>& are_required_outputs,
     const std::optional<MemoryConfig>& output_mem_config,
     std::optional<Tensor> input_grad,
     std::optional<Tensor> other_grad) {
-    std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};
-    operations::binary_backward::detail::preallocated_tensors_check(
-        input_grad, other_grad, input_a, other, {are_required_outputs[0], are_required_outputs[1]}, output_mem_config);
     TT_FATAL(
         (rounding_mode == std::nullopt || rounding_mode == "trunc" || rounding_mode == "floor"),
         "Incorrect rounding mode (expected None, 'trunc', or 'floor')");
 
+    // Only the None rounding-mode branch has non-zero gradients worth fusing. 'trunc'/'floor'
+    // return zero grads (see below), so let them keep the trivial existing composite.
     if (rounding_mode == std::nullopt) {
+        if (!are_required_outputs.at(0)) {
+            input_grad.reset();
+        }
+        if (!are_required_outputs.at(1)) {
+            other_grad.reset();
+        }
+        const auto hard = operations::binary_backward::BinaryBackwardDeviceOperation::hard_invariants_reason(
+            operations::binary_backward::BinaryBackwardOpType::DIV_BW,
+            grad_tensor_arg,
+            input_tensor_arg,
+            other_tensor_arg,
+            input_grad,
+            other_grad);
+        TT_FATAL(!hard.has_value(), "{}", hard.value_or(std::string{}));
+        const auto soft = operations::binary_backward::BinaryBackwardDeviceOperation::soft_fallback_reason(
+            operations::binary_backward::BinaryBackwardOpType::DIV_BW,
+            grad_tensor_arg,
+            input_tensor_arg,
+            other_tensor_arg,
+            {output_mem_config.value_or(input_tensor_arg.memory_config()),
+             output_mem_config.value_or(other_tensor_arg.memory_config())},
+            {are_required_outputs.at(0), are_required_outputs.at(1)},
+            input_grad,
+            other_grad);
+        if (!soft.has_value()) {
+            auto outs = operations::binary_backward::launch_binary_backward(
+                operations::binary_backward::BinaryBackwardOpType::DIV_BW,
+                grad_tensor_arg,
+                input_tensor_arg,
+                other_tensor_arg,
+                tt::tt_metal::DataType::INVALID,
+                {output_mem_config.value_or(input_tensor_arg.memory_config()),
+                 output_mem_config.value_or(other_tensor_arg.memory_config())},
+                {are_required_outputs.at(0), are_required_outputs.at(1)},
+                input_grad,
+                other_grad);
+            return {
+                are_required_outputs.at(0) ? std::optional<Tensor>{outs[0]} : std::nullopt,
+                are_required_outputs.at(1) ? std::optional<Tensor>{outs[1]} : std::nullopt};
+        }
+    }
+
+    std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};
+    operations::binary_backward::detail::preallocated_tensors_check(
+        input_grad,
+        other_grad,
+        input_tensor_arg,
+        other_tensor_arg,
+        {are_required_outputs[0], are_required_outputs[1]},
+        output_mem_config);
+
+    if (rounding_mode == std::nullopt) {
+        // d(a/b)/da = grad/b; d(a/b)/db = -grad*a/b². Compute at grad shape (broadcast(a,b))
+        // then sum-reduce along axes where operand was expanded.
+        const auto input_needs_reduce = operations::binary_backward::is_broadcasted_over(
+            input_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+        const auto other_needs_reduce = operations::binary_backward::is_broadcasted_over(
+            other_tensor_arg.logical_shape(), grad_tensor_arg.logical_shape());
+
         if (are_required_outputs.at(0)) {
-            ttnn::multiply(
-                grad_tensor, ttnn::reciprocal(other, output_mem_config), std::nullopt, output_mem_config, input_grad);
+            Tensor grad_a = ttnn::multiply(
+                grad_tensor_arg,
+                ttnn::reciprocal(other_tensor_arg, output_mem_config),
+                std::nullopt,
+                output_mem_config);
+            if (input_needs_reduce) {
+                grad_a = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                    grad_a, input_tensor_arg.logical_shape(), output_mem_config);
+            }
+            ttnn::assign(grad_a, input_grad.value());
             result[0] = input_grad;
         }
         if (are_required_outputs.at(1)) {
             // -grad * input_a / other^2, evaluated as -grad * ((input_a / other) / other).
-            // Squaring first loses the answer at both ends -- infinity below
-            // |other| = 1.0842e-19, zero above 2^63; see the note in rdiv_bw. The op count is
-            // unchanged: one reciprocal and two multiplies either way.
-            Tensor recip_other = ttnn::reciprocal(other, output_mem_config);
-            ttnn::multiply(
-                ttnn::neg(grad_tensor, output_mem_config),
-                (ttnn::multiply(
-                    ttnn::multiply(input_a, recip_other, std::nullopt, output_mem_config),
+            // Squaring loses the answer at both ends; see rdiv_bw.
+            Tensor recip_other = ttnn::reciprocal(other_tensor_arg, output_mem_config);
+            Tensor grad_b = ttnn::multiply(
+                ttnn::neg(grad_tensor_arg, output_mem_config),
+                ttnn::multiply(
+                    ttnn::multiply(input_tensor_arg, recip_other, std::nullopt, output_mem_config),
                     recip_other,
                     std::nullopt,
-                    output_mem_config)),
+                    output_mem_config),
                 std::nullopt,
-                output_mem_config,
-                other_grad);
+                output_mem_config);
             recip_other.deallocate();
+            if (other_needs_reduce) {
+                grad_b = operations::binary_backward::detail::reduce_grad_to_operand_shape(
+                    grad_b, other_tensor_arg.logical_shape(), output_mem_config);
+            }
+            ttnn::assign(grad_b, other_grad.value());
             result[1] = other_grad;
         }
     } else {
+        // rounding_mode 'trunc'/'floor': gradients are zero at every non-boundary point.
         if (are_required_outputs.at(0)) {
             ttnn::zeros_like(
-                grad_tensor, grad_tensor.dtype(), grad_tensor.layout(), std::nullopt, output_mem_config, input_grad);
+                grad_tensor_arg,
+                grad_tensor_arg.dtype(),
+                grad_tensor_arg.layout(),
+                std::nullopt,
+                output_mem_config,
+                input_grad);
             result[0] = input_grad;
         }
         if (are_required_outputs.at(1)) {
             ttnn::zeros_like(
-                grad_tensor, grad_tensor.dtype(), grad_tensor.layout(), std::nullopt, output_mem_config, other_grad);
+                grad_tensor_arg,
+                grad_tensor_arg.dtype(),
+                grad_tensor_arg.layout(),
+                std::nullopt,
+                output_mem_config,
+                other_grad);
             result[1] = other_grad;
         }
     }
@@ -909,6 +1365,12 @@ std::vector<std::optional<Tensor>> mul_bw(
     const std::optional<MemoryConfig>& output_mem_config,
     std::optional<Tensor> input_grad,
     std::optional<Tensor> other_grad) {
+    if (!are_required_outputs.at(0)) {
+        input_grad.reset();
+    }
+    if (!are_required_outputs.at(1)) {
+        other_grad.reset();
+    }
     // Hard invariants raise (caller errors); soft reasons drop to composite.
     const auto hard = operations::binary_backward::BinaryBackwardDeviceOperation::hard_invariants_reason(
         operations::binary_backward::BinaryBackwardOpType::MUL_BW,
@@ -923,7 +1385,8 @@ std::vector<std::optional<Tensor>> mul_bw(
         grad_tensor_arg,
         input_tensor_arg,
         other_tensor_arg,
-        output_mem_config,
+        {output_mem_config.value_or(input_tensor_arg.memory_config()),
+         output_mem_config.value_or(other_tensor_arg.memory_config())},
         {are_required_outputs.at(0), are_required_outputs.at(1)},
         input_grad,
         other_grad);
@@ -934,11 +1397,14 @@ std::vector<std::optional<Tensor>> mul_bw(
             input_tensor_arg,
             other_tensor_arg,
             tt::tt_metal::DataType::INVALID,
-            output_mem_config.value_or(input_tensor_arg.memory_config()),
-            {true, true},
+            {output_mem_config.value_or(input_tensor_arg.memory_config()),
+             output_mem_config.value_or(other_tensor_arg.memory_config())},
+            {are_required_outputs.at(0), are_required_outputs.at(1)},
             input_grad,
             other_grad);
-        return {outs[0], outs[1]};
+        return {
+            are_required_outputs.at(0) ? std::optional<Tensor>{outs[0]} : std::nullopt,
+            are_required_outputs.at(1) ? std::optional<Tensor>{outs[1]} : std::nullopt};
     }
 
     std::vector<std::optional<Tensor>> result = {std::nullopt, std::nullopt};

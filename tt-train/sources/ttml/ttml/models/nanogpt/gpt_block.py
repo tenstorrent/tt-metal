@@ -98,15 +98,13 @@ class GPTBlock(AbstractModuleBase):
         Returns:
             Output tensor after transformer block
         """
-        # Pre-norm attention with residual (matching C++)
-        # residual = input; x = (*ln1)(input); x = (*attention)(x, mask); x = ops::add(x, residual)
+        # Pre-norm attention with residual
         residual = x
         x = self.ln1(x)
         x = self.attention(x, mask)
         x = ttml.ops.binary.add(x, residual)
 
-        # Pre-norm MLP with residual (matching C++)
-        # residual = x; x = (*ln2)(x); x = (*mlp)(x); x = ops::add(x, residual)
+        # Pre-norm MLP with residual
         residual = x
         x = self.ln2(x)
         x = self.mlp(x)

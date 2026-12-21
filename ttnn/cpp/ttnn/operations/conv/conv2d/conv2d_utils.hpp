@@ -39,7 +39,8 @@ uint32_t get_input_channels_alignment(
     Layout input_tensor_layout,
     bool sliced_op,
     bool is_mm_conv,
-    const std::optional<MemoryConfig>& input_memory_config);
+    const std::optional<MemoryConfig>& input_memory_config,
+    uint32_t l1_alignment);
 
 CoreCoord get_output_compute_grid_size(
     const CoreCoord& device_compute_grid_size,
@@ -70,7 +71,8 @@ bool should_coalesce_1d_depthwise_conv_reads(
     uint32_t input_channels_padded,
     uint32_t kernel_width,
     uint32_t dilation_w,
-    DataType input_datatype);
+    DataType input_datatype,
+    tt::ARCH arch);
 
 struct SkipMcast {
     bool skip_activation_mcast;
@@ -104,6 +106,14 @@ sliding_window::ParallelConfig determine_output_parallel_config(
 // Both are used as host divisors, so a zero (or, for the override, a non-tile multiple) must be rejected
 // before any division.
 void validate_stride(const std::array<uint32_t, 2>& stride);
+// Rejects zero channels, batch, kernel size, stride or groups, which the conv setup divides by.
+void validate_conv_params(
+    uint32_t in_channels,
+    uint32_t out_channels,
+    uint32_t batch_size,
+    const std::array<uint32_t, 2>& kernel_size,
+    const std::array<uint32_t, 2>& stride,
+    uint32_t groups);
 void validate_act_block_h_override(uint32_t act_block_h_override);
 
 std::tuple<uint32_t, uint32_t> calculate_output_image_size(
@@ -187,6 +197,7 @@ std::tuple<ttnn::Shape, ttnn::MemoryConfig> determine_input_memory_config(
     CoreCoord compute_grid_size,
     Layout input_tensor_layout,
     BufferType input_tensor_buffer_type,
+    uint32_t l1_alignment,
     const std::optional<sliding_window::ParallelConfig>& input_tensor_parallel_config = std::nullopt,
     std::optional<uint32_t> act_block_h_override = std::nullopt,
     bool enable_channels_padding = true,
@@ -206,6 +217,7 @@ struct core_count_and_size {
 };
 
 core_count_and_size calculate_L1_usage_for_conv_op(
+    const MeshDevice& device,
     uint32_t batch_size,
     uint32_t in_channels,
     uint32_t out_channels,
@@ -230,6 +242,7 @@ core_count_and_size calculate_L1_usage_for_conv_op(
     const std::optional<ttnn::MemoryConfig>& _halo_input_memory_config = std::nullopt);
 
 Conv2dConfig determine_conv_config_for_auto_shard(
+    const MeshDevice& device,
     const Conv2dConfig& conv_config_,
     bool is_mm_conv,
     uint32_t batch_size,

@@ -2,11 +2,11 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "clone/clone.hpp"
+#include "ttnn/operations/core/to_memory_config/to_memory_config_op.hpp"
 #include "ttnn/common/constants.hpp"
 #include "ttnn/operation.hpp"
 #include "reshape.hpp"
-#include <tt-metalium/constants.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
 #include <ttnn/operations/functions.hpp>
 #include "ttnn/tensor/host_buffer/functions.hpp"
 #include "ttnn/tensor/tensor_utils.hpp"
@@ -15,6 +15,7 @@
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/data_movement/reshape_view/reshape_common.hpp"
 #include <tt-metalium/experimental/distributed_tensor/distributed_tensor_apis.hpp>
+#include <tt-metalium/experimental/tensor_layout_apis_with_custom_alignment.hpp>
 
 namespace ttnn::operations::data_movement::detail {
 
@@ -33,7 +34,7 @@ static Tensor manual_insertion(
     auto cpu_tensor = input_tensor.cpu();
     auto output_spec = tt::tt_metal::TensorSpec(
         logical_shape,
-        TensorLayout::fromPaddedShape(
+        tt::tt_metal::experimental::tensor_layout_from_padded_shape(
             DataType::BFLOAT16, PageConfig(Layout::ROW_MAJOR), MemoryConfig{}, logical_shape, padded_shape));
     auto output = Tensor(tt::tt_metal::host_tensor_from_buffer_with_topology(
                              cpu_tensor.host_storage().buffer(), std::move(output_spec), cpu_tensor.tensor_topology()))
@@ -60,15 +61,22 @@ ttnn::Tensor reshape_on_device(
          padded_output_shape[3] == input_tensor.padded_shape()[3])) {
         // Don't need to do a check here to see the H and W both divisible by 32
         // since handled within the tensor reshape method
-        return ttnn::experimental::view(input_tensor, logical_output_shape, padded_output_shape);
+        auto viewed = ttnn::experimental::view(input_tensor, logical_output_shape, padded_output_shape);
+        if (memory_config_arg.has_value() && viewed.memory_config() != output_mem_config) {
+            TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
+            return ttnn::to_memory_config(viewed, output_mem_config, std::nullopt);
+        }
+        return viewed;
     }
-    TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
     if (input_tensor.padded_shape() == padded_output_shape) {
-        if (input_tensor.memory_config() != output_mem_config) {
-            return ttnn::clone(input_tensor, std::nullopt, output_mem_config, std::nullopt);
+        if (memory_config_arg.has_value() && input_tensor.memory_config() != output_mem_config) {
+            TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
+            return ttnn::to_memory_config(input_tensor, output_mem_config, std::nullopt);
         }
         return input_tensor;
     }
+    // The remaining branches move data, so they need a device tensor.
+    TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "Input tensor must be on device");
     uint32_t ROW_MAJOR_WIDTH = 8;
     if (input_tensor.layout() == Layout::ROW_MAJOR &&
         (input_tensor.padded_shape()[3] % ROW_MAJOR_WIDTH != 0 || padded_output_shape[3] % ROW_MAJOR_WIDTH != 0) &&

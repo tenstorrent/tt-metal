@@ -1,20 +1,24 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
-import struct
 
 import pytest
 import torch
 from helpers.chip_architecture import ChipArchitecture
+from helpers.constraints import skip_if_32bit_input_without_dest_acc
 from helpers.format_config import DataFormat
 from helpers.golden_generators import ScalarBinopGolden, get_golden_generator
 from helpers.llk_params import (
     ApproximationMode,
     DestAccumulation,
     MathOperation,
+    PerfRunType,
+    Transpose,
+    VectorMode,
     format_dict,
 )
 from helpers.param_config import input_output_formats, parametrize
+from helpers.perf.core import create_test_or_perf_config
 from helpers.sfpu_accuracy_budget import assert_against_contract
 from helpers.sfpu_domains import (
     SPECIALS_READY_OPS,
@@ -23,18 +27,26 @@ from helpers.sfpu_domains import (
     specials_safe,
 )
 from helpers.stimuli_config import StimuliConfig
-from helpers.stimuli_generator import StimuliSpec, generate_stimuli
+from helpers.stimuli_generator import (
+    StimuliSpec,
+    calculate_tile_and_face_counts,
+    generate_stimuli,
+)
 from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     APPROX_MODE,
+    ITERATIONS,
+    LOOP_FACTOR,
+    NUM_FACES,
     SFPU_BINOP_MODE,
     SFPU_UNARY_SCALAR,
+    TILE_COUNT,
+    UNPACK_TRANS_FACES,
+    UNPACK_TRANS_WITHIN_FACE,
+    VECTOR_MODE,
+    fp32_bits,
 )
-
-
-def _bits(value: float) -> int:
-    return struct.unpack("<I", struct.pack("<f", value))[0]
-
+from helpers.tile_constants import MAX_FACE_ELEMENTS, MAX_TILE_ELEMENTS
 
 # The scalar is a swept axis: zero, unity, a sign flip, a large multiplier, and a value
 # small enough to matter against the tolerance. Kept deliberately small -- inputs are
@@ -64,13 +76,27 @@ _ZERO_DIVISOR_UNREACHABLE = (
 def _scalar_bits_for(mathop, scalar):
     """The 32-bit pattern the kernel is given for *mathop* at *scalar*."""
     if mathop == MathOperation.ScalarDiv:
-        return _bits(1.0 / scalar)
-    return _bits(scalar)
+        return fp32_bits(1.0 / scalar)
+    return fp32_bits(scalar)
 
 
 # Keep inputs small and bounded so the bf16 result stays accurate across all five scalar
 # ops (add/sub/mul/div/rsub) and both dest-accumulation modes.
 _DEFAULT_TENSOR_SPEC = StimuliSpec.uniform(low=-1.0, high=1.0)
+
+# The faces each VectorMode makes the SFPU dispatch process. The other faces keep
+# the datacopied input.
+_PROCESSED_FACES = {
+    VectorMode.R: (0, 1),
+    VectorMode.C: (0, 2),
+    VectorMode.RC: (0, 1, 2, 3),
+}
+
+
+def _processed_mask(vector_mode, num_elements):
+    """Bool mask over the flat, tile- and face-ordered operand: True where the op ran."""
+    face = (torch.arange(num_elements) % MAX_TILE_ELEMENTS) // MAX_FACE_ELEMENTS
+    return torch.isin(face, torch.tensor(_PROCESSED_FACES[vector_mode]))
 
 
 def _run_sfpu_binop_scalar(
@@ -80,57 +106,98 @@ def _run_sfpu_binop_scalar(
     scalar=_PRESUBMIT_SCALAR,
     input_dimensions=[32, 32],
     spec_A=None,
+    vector_mode=VectorMode.RC,
+    *,
+    is_perf=False,
+    perf_report=None,
+    run_types=None,
+    loop_factor=1,
+    iterations=8,
 ):
     """Drive one scalar binop variant.
 
-    *spec_A* overrides the tensor operand. The scalar axis has been swept since the
-    presubmit/nightly split, but the tensor operand had no knob at all and was pinned to
-    the default above, so the only way to reach an edge on it was to edit this function.
+    Functional runs use ``spec_A`` (or the default bounded tensor), generate a golden,
+    and check the full result. Perf runs require ``perf_report`` and skip stimuli,
+    golden generation, and result checks, so ``spec_A`` is ignored.
+
+    ``vector_mode`` selects the faces the op runs on; the other faces must come back
+    as the datacopied input. ``input_dimensions`` and ``loop_factor`` set the shared
+    kernel's tile and outer loops. ``run_types`` selects measured perf paths. ``iterations`` is a catalog
+    placeholder; the SFPU operation itself uses eight iterations per face.
     """
-    torch.manual_seed(0)
+    if is_perf and perf_report is None:
+        raise ValueError("perf_report must be provided when is_perf=True")
+    if run_types is None:
+        run_types = [PerfRunType.L1_TO_L1]
+
     scalar_bits = _scalar_bits_for(mathop, scalar)
-
-    spec_a = _DEFAULT_TENSOR_SPEC if spec_A is None else spec_A
-
-    src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
-        stimuli_format_A=formats.input_format,
-        input_dimensions_A=input_dimensions,
-        stimuli_format_B=formats.input_format,
-        input_dimensions_B=input_dimensions,
-        spec_A=spec_a,
+    tile_cnt_A, tile_cnt_B, faces_to_generate = calculate_tile_and_face_counts(
+        input_dimensions, input_dimensions, face_r_dim=16, num_faces=4
     )
 
-    generate_golden = get_golden_generator(ScalarBinopGolden)
-    golden = generate_golden(
-        mathop, src_A, scalar_bits, formats.output_format, dest_acc
-    )
+    src_A = src_B = golden = None
+    if not is_perf:
+        torch.manual_seed(0)
+        spec_a = _DEFAULT_TENSOR_SPEC if spec_A is None else spec_A
 
-    configuration = TestConfig(
-        "sources/sfpu_binop_scalar_test.cpp",
-        formats,
-        templates=[
-            SFPU_BINOP_MODE(mathop),
-            SFPU_UNARY_SCALAR(scalar_bits),
-            APPROX_MODE(_APPROX_MODE),
-        ],
-        runtimes=[],
-        variant_stimuli=StimuliConfig(
-            src_A.flatten(),
+        src_A, tile_cnt_A, src_B, tile_cnt_B = generate_stimuli(
+            stimuli_format_A=formats.input_format,
+            input_dimensions_A=input_dimensions,
+            stimuli_format_B=formats.input_format,
+            input_dimensions_B=input_dimensions,
+            spec_A=spec_a,
+        )
+
+        generate_golden = get_golden_generator(ScalarBinopGolden)
+        golden = generate_golden(
+            mathop, src_A, scalar_bits, formats.output_format, dest_acc
+        )
+
+    templates = [
+        SFPU_BINOP_MODE(mathop),
+        SFPU_UNARY_SCALAR(scalar_bits),
+        VECTOR_MODE(vector_mode),
+        APPROX_MODE(_APPROX_MODE),
+        ITERATIONS(iterations),
+        TILE_COUNT(tile_cnt_A),
+        LOOP_FACTOR(loop_factor),
+        NUM_FACES(num_faces=faces_to_generate),
+        UNPACK_TRANS_FACES(Transpose.No),
+        UNPACK_TRANS_WITHIN_FACE(Transpose.No),
+    ]
+
+    test_config_kwargs = {
+        "test_name": "sources/sfpu_binop_scalar_test.cpp",
+        "formats": formats,
+        "templates": templates,
+        "runtimes": [],
+        "variant_stimuli": StimuliConfig(
+            None if src_A is None else src_A.flatten(),
             formats.input_format,
-            src_B.flatten(),
+            None if src_B is None else src_B.flatten(),
             formats.input_format,
             formats.output_format,
             tile_count_A=tile_cnt_A,
             tile_count_B=tile_cnt_B,
             tile_count_res=tile_cnt_A,
         ),
-        unpack_to_dest=formats.input_format.is_32_bit(),
-        dest_acc=dest_acc,
-        compile_time_formats=True,
+        # Perf retains Float32 with a 16-bit Dest, which must unpack directly to Dest;
+        # the functional sweep skips that unsupported comparison pipeline.
+        "unpack_to_dest": formats.input_format.is_32_bit(),
+        "dest_acc": dest_acc,
+        "compile_time_formats": True,
+    }
+    configuration = create_test_or_perf_config(
+        is_perf=is_perf,
+        run_types=run_types,
+        test_config_kwargs=test_config_kwargs,
     )
+    if is_perf:
+        configuration.run(perf_report)
+        return
 
     res_from_L1 = configuration.run().result
-    res_from_L1 = res_from_L1[:1024]
+    res_from_L1 = res_from_L1[: len(golden)]
 
     assert len(res_from_L1) == len(
         golden
@@ -139,6 +206,11 @@ def _run_sfpu_binop_scalar(
     torch_format = format_dict[formats.output_format]
     golden_tensor = torch.tensor(golden, dtype=torch_format).flatten()
     res_tensor = torch.tensor(res_from_L1, dtype=torch_format).flatten()
+    # Faces the vector mode skips hold the datacopied input, which is exact in both formats.
+    skipped = ~_processed_mask(vector_mode, golden_tensor.numel())
+    golden_tensor[skipped] = src_A.flatten()[: golden_tensor.numel()].to(torch_format)[
+        skipped
+    ]
 
     # The whole contract, step budget included, as the binary and ternary drivers gate:
     # every Scalar* row was measured over this driver's own variants. The mode the
@@ -169,10 +241,33 @@ _SCALAR_OPS = [
     MathOperation.ScalarRsub,
 ]
 
+_SFPU_BINOP_SCALAR_BASE_SWEEP = dict(
+    formats=_SCALAR_FORMATS,
+    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
+    mathop=_SCALAR_OPS,
+)
+
+# Production passes VectorMode.C / R only to add_unary_tile and mul_unary_tile
+# (sdpa LSE sigmoid_sub, bge_m3 encoder sdpa); the other ops run RC only.
+_PARTIAL_VECTOR_MODE_OPS = (MathOperation.ScalarAdd, MathOperation.ScalarMul)
+
+
+def _vector_modes(mathop):
+    if mathop in _PARTIAL_VECTOR_MODE_OPS:
+        return [VectorMode.RC, VectorMode.R, VectorMode.C]
+    return [VectorMode.RC]
+
+
+# Shared with perf_sfpu_binop_scalar.py. The nightly variants below keep the base
+# sweep: they vary the scalar or the tensor stimuli, not the face selection.
+SFPU_BINOP_SCALAR_SWEEP = dict(
+    **_SFPU_BINOP_SCALAR_BASE_SWEEP,
+    vector_mode=_vector_modes,
+)
+
 
 def _skip_unsupported(formats, dest_acc, mathop, scalar):
-    if formats.input_format == DataFormat.Float32 and dest_acc == DestAccumulation.No:
-        pytest.skip("Float32 inputs with dest_acc=No are not supported")
+    skip_if_32bit_input_without_dest_acc(formats, dest_acc)
     if (
         formats.input_format == DataFormat.Float16_b
         and dest_acc == DestAccumulation.Yes
@@ -182,21 +277,42 @@ def _skip_unsupported(formats, dest_acc, mathop, scalar):
         pytest.skip(_ZERO_DIVISOR_UNREACHABLE)
 
 
-@parametrize(
-    formats=_SCALAR_FORMATS,
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    mathop=_SCALAR_OPS,
-)
-def test_sfpu_binop_scalar(formats, dest_acc, mathop):
+@parametrize(**SFPU_BINOP_SCALAR_SWEEP)
+def test_sfpu_binop_scalar(formats, dest_acc, mathop, vector_mode):
     _skip_unsupported(formats, dest_acc, mathop, _PRESUBMIT_SCALAR)
-    _run_sfpu_binop_scalar(formats, dest_acc, mathop, scalar=_PRESUBMIT_SCALAR)
+    _run_sfpu_binop_scalar(
+        formats,
+        dest_acc,
+        mathop,
+        scalar=_PRESUBMIT_SCALAR,
+        vector_mode=vector_mode,
+    )
 
 
 @pytest.mark.nightly
 @parametrize(
-    formats=_SCALAR_FORMATS,
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    mathop=_SCALAR_OPS,
+    **_SFPU_BINOP_SCALAR_BASE_SWEEP,
+    input_dimensions=[[96, 96]],
+    loop_factor=[4],
+)
+def test_sfpu_binop_scalar_multi_tile(
+    formats, dest_acc, mathop, input_dimensions, loop_factor
+):
+    """Check full and partial DEST blocks across repeated functional tile loops."""
+    _skip_unsupported(formats, dest_acc, mathop, _PRESUBMIT_SCALAR)
+    _run_sfpu_binop_scalar(
+        formats,
+        dest_acc,
+        mathop,
+        scalar=_PRESUBMIT_SCALAR,
+        input_dimensions=input_dimensions,
+        loop_factor=loop_factor,
+    )
+
+
+@pytest.mark.nightly
+@parametrize(
+    **_SFPU_BINOP_SCALAR_BASE_SWEEP,
     scalar=list(_NIGHTLY_SCALARS),
 )
 def test_sfpu_binop_scalar_values(formats, dest_acc, mathop, scalar):
@@ -221,13 +337,9 @@ def test_sfpu_binop_scalar_values(formats, dest_acc, mathop, scalar):
 #
 # Still out of scope, and both need a per-op tolerance first -- the default bf16 tolerance is
 # only meaningful while the result stays in range: |scalar| > 8, and +/-tiny / +/-large on the
-# tensor operand. That is the pattern sfpu_accuracy_budget.yaml uses for pow and xlogy.
+# tensor operand. That is the pattern sfpu_accuracy_budget_*.yaml uses for pow and xlogy.
 @pytest.mark.nightly
-@parametrize(
-    formats=_SCALAR_FORMATS,
-    dest_acc=[DestAccumulation.No, DestAccumulation.Yes],
-    mathop=_SCALAR_OPS,
-)
+@parametrize(**_SFPU_BINOP_SCALAR_BASE_SWEEP)
 def test_sfpu_binop_scalar_edges(formats, dest_acc, mathop):
     """Drive IEEE specials through the tensor operand of each scalar binop."""
     _skip_unsupported(formats, dest_acc, mathop, _PRESUBMIT_SCALAR)

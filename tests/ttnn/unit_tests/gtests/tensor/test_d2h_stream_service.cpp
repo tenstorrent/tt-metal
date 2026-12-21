@@ -19,12 +19,13 @@
 
 #include <tt_stl/assert.hpp>
 
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
 #include <ttnn/distributed/distributed_configs.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <internal/mesh_device.hpp>
 
 #include "tt_metal/tt_metal/common/multi_device_fixture.hpp"
 
@@ -94,7 +95,7 @@ void write_worker_metadata(
     const std::vector<uint8_t>& metadata) {
     const uint32_t worker_metadata_addr = static_cast<uint32_t>(service.get_worker_metadata_addr());
     for (const auto& coord : service.get_backing_tensor().tensor_topology().mesh_coords()) {
-        auto* device = mesh_device->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh_device, coord);
         for (uint32_t y = worker_cores.start_coord.y; y <= worker_cores.end_coord.y; ++y) {
             for (uint32_t x = worker_cores.start_coord.x; x <= worker_cores.end_coord.x; ++x) {
                 tt::tt_metal::detail::WriteToDeviceL1(
@@ -136,12 +137,12 @@ tt::tt_metal::distributed::MeshWorkload build_d2h_worker_workload(
 
     tt::tt_metal::distributed::MeshWorkload workloads;
     for (const auto& coord : coords) {
-        auto* device = mesh_device->get_device(coord);
+        auto* device = tt::tt_metal::internal::get_device(*mesh_device, coord);
         const tt::tt_metal::CoreCoord service_logical = service.get_service_core(coord);
         const tt::tt_metal::CoreCoord service_phys = device->worker_core_from_logical_core(service_logical);
         const uint32_t write_ack_counter_addr = static_cast<uint32_t>(service.get_write_ack_counter_addr(coord));
 
-        auto program = tt::tt_metal::CreateProgram();
+        auto program = tt::tt_metal::CreateProgram(*mesh_device);
         auto cb_cfg = tt::tt_metal::CircularBufferConfig(page_size, {{scratch_cb_index, tt::DataFormat::UInt32}})
                           .set_page_size(scratch_cb_index, page_size);
         tt::tt_metal::CreateCircularBuffer(program, tt::tt_metal::CoreRangeSet(worker_cores), cb_cfg);
@@ -246,12 +247,12 @@ void run_d2h_worker_sync_case(
         }
 
         tt::tt_metal::distributed::EnqueueMeshWorkload(
-            mesh_device->mesh_command_queue(), worker_workload, /*blocking=*/false);
+            mesh_device->mesh_command_queue(0), worker_workload, /*blocking=*/false);
         std::vector<std::byte> out(service.payload_size_bytes());
         std::vector<std::byte> metadata_out(metadata_size_bytes);
         service.read_from_tensor(out, metadata_out);
         service.barrier();
-        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
         std::vector<uint32_t> read_vec(out.size() / sizeof(uint32_t));
         std::memcpy(read_vec.data(), out.data(), out.size());
         EXPECT_EQ(read_vec, expected) << "worker-sync read mismatch";
@@ -311,14 +312,14 @@ void run_d2h_worker_sync_case_per_shard(
         }
 
         tt::tt_metal::distributed::EnqueueMeshWorkload(
-            mesh_device->mesh_command_queue(), worker_workload, /*blocking=*/false);
+            mesh_device->mesh_command_queue(0), worker_workload, /*blocking=*/false);
 
         auto read_host = distribute_tensor(
             Tensor::from_vector<uint32_t>(std::vector<uint32_t>(global_volume, 0), global_spec), *read_mapper);
         std::vector<std::byte> metadata_out(metadata_size_bytes);
         service.read_from_tensor(read_host, metadata_out);
         service.barrier();
-        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
 
         const auto& read_buf = read_host.host_storage().host_tensor().buffer();
         for (const auto& coord : service.get_backing_tensor().tensor_topology().mesh_coords()) {
@@ -401,7 +402,7 @@ void run_d2h_stream_service_case(
         auto host_src = distribute_tensor(Tensor::from_vector<uint32_t>(src, global_spec), *mapper);
         auto& backing = const_cast<Tensor&>(service.get_backing_tensor());
         ttnn::copy_to_device(host_src, backing);
-        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
 
         if (output_path == OutputPath::Tensor) {
             auto read_host = distribute_tensor(
@@ -473,7 +474,7 @@ void run_d2h_metadata_only_case(
         std::vector<std::byte> out(metadata_size_bytes);
         service.read_metadata(out);
         service.barrier();  // drain the socket before flushing the CQ / reusing record_dev
-        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+        tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
 
         std::vector<uint8_t> got(metadata_size_bytes);
         std::memcpy(got.data(), out.data(), metadata_size_bytes);
@@ -538,7 +539,7 @@ void run_layer_ack_service_case(
         ttnn::experimental::outbound_socket_service_sync(service, /*input=*/std::nullopt, /*metadata=*/record_dev);
     }
     // Ensure every device op has executed and pushed its record to the socket.
-    tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue());
+    tt::tt_metal::distributed::Finish(mesh_device->mesh_command_queue(0));
 
     // The reader pushes asynchronously; poll the ring until every record is out (bounded, so a
     // stuck reader fails the test instead of hanging it). Records arrive in FIFO order from the

@@ -22,19 +22,14 @@ SKIPPED_OPS = [
     "ttnn.composite_example",  # Example operation.
     "ttnn.composite_example_multiple_return",  # Example operation.
     "ttnn.fused_rms_minimal",  # Internal operation only.
-    "ttnn.index_fill_new",  # Phase 1 descriptor-migration twin of ttnn.index_fill; deleted in Phase 3 (#42392).
     "ttnn.matmul_batched_weights",  # Internal operation only.
     "ttnn.moreh_abs_pow",  # Moreh operation.
     "ttnn.moreh_adam",  # Moreh operation.
     "ttnn.moreh_adamw",  # Moreh operation.
     "ttnn.moreh_arange",  # Moreh operation.
-    "ttnn.moreh_bmm",  # Moreh operation.
     "ttnn.moreh_bmm_backward",  # Moreh operation.
     "ttnn.moreh_clip_grad_norm",  # Moreh operation.
-    "ttnn.moreh_cumsum",  # Moreh operation.
     "ttnn.moreh_cumsum_backward",  # Moreh operation.
-    "ttnn.moreh_dot",  # Moreh operation.
-    "ttnn.moreh_dot_backward",  # Moreh operation.
     "ttnn.moreh_fold",  # Moreh operation.
     "ttnn.moreh_full",  # Moreh operation.
     "ttnn.moreh_full_like",  # Moreh operation.

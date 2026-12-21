@@ -822,9 +822,16 @@ constants.
     Vec subvec_shflror1(Vec& v)
     Vec subvec_shflshr1(Vec& v)
 
+Two sets of 4 vectors may be transposed as by the ``sfptransp``
+instruction. These routines use __all__ the available LRegs, and thus
+there must be no other live values. Compilation will fail if that is
+not true.
+
 .. code-block:: c++
 
-    void subvec_transp(Vec& A, Vec& B, Vec& C, Vec& D)
+    void subvec_transp(vFloat& a, vFloat& b, vFloat& c, vFloat& d, vFloat &e, vFloat &f, vFloat &g, vFloat &h)
+    void subvec_transp(vInt& a, vInt& b, vInt& c, vInt& d, vInt &e, vInt &f, vInt &g, vInt &h)
+    void subvec_transp(vUInt& a, vUInt& b, vUInt& c, vUInt& d, vUInt &e, vUInt &f, vUInt &g, vUInt &h)
 
 Assigning and Using Constant Registers
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
@@ -906,10 +913,9 @@ example:
 
 loads dst_reg[0] and dst_reg[1] into temporary LREGs (as expected).
 
-The compiler cannot spill registers (there is no hardware mechanism to
-do so).  Exceeding the number of registers available will result in
-the cryptic: ``error: cannot store SFPU register (register spill?) -
-exiting!`` without a line number.
+The compiler does not spill registers (there is no hardware mechanism to
+do so).  Exceeding the number of registers available results in:
+``error: there are too few lregs to hold live values``.
 
 The compiler does a reasonable job with lifetime analysis when assigning
 variables to registers.  Reloading or recalculating results helps the compiler
@@ -1018,7 +1024,7 @@ Register Spilling
 
 The compiler does not implement register spilling.  Since there are only 8 general purpose
 LRegs, running out of registers is not an uncommon occurrence.  If you see the
-following: ``error: cannot store SFPU register (register spill?) - exiting!``
+following: ``error: there are too few lregs to hold live values``
 you have most likely run out of registers.
 
 You can potentially spill registers by storing values to ``l_reg[]`` and
@@ -1039,5 +1045,5 @@ Limitations
   * ``return`` inside a ``v_if`` is not a per-lane early out; it exits the whole function and skips ``v_endif``
   * Mixing SFPI with raw ``TTI_*`` / ``TT_*`` macros in the same live region is undefined (compiler-allocated LRegs and CC vs numbered registers the compiler cannot see)
   * In general, incorrect use of vector operations (e.g., accidentally using a scalar argument instead of a vector) results in warnings/errors within the wrapper rather than in the calling code
-  * Keeping too many variables alive at once requires register spilling which is not implemented and causes a compiler abort
+  * Keeping too many variables alive at once requires register spilling which is not implemented and causes a compiler error (``there are too few lregs to hold live values``)
   * The gcc compiler occasionally moves a value from one register to another for no apparent reason.  At this point it appears there is nothing that can be done about this besides hoping that the issue is fixed in a future version of gcc.

@@ -29,6 +29,8 @@ Usage (capture once, replay many) — the forward runs ONCE during capture; this
 
 Boundary tensors (produced in one segment, read by the next) stay valid because the forward keeps them
 referenced across the end/begin split; trace replay reproduces them at the same addresses.
+
+`CapturedCall` below applies the same idea to a single call: one region, one trace id.
 """
 
 import ttnn
@@ -77,17 +79,45 @@ class SubDeviceTraceController:
         """Open the first trace segment. The next forward() will be recorded and auto-split."""
         assert not self._capturing, "already capturing"
         self._program = []
-        self._capturing = True
         self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
+        self._capturing = True
 
     def end_capture(self):
         """Close the final trace segment."""
         assert self._capturing, "begin_capture() was not called"
-        if self._current_tid is not None:
-            ttnn.end_trace_capture(self.mesh_device, self._current_tid, cq_id=self.cq_id)
-            self._program.append((self._TRACE, self._current_tid))
-        self._current_tid = None
+        self._end_segment()
         self._capturing = False
+
+    def _end_segment(self):
+        """Ends the open segment, recorded first (the device registers its id even when ending it raises) and no longer
+        current (never ended twice, e.g. by abort_capture)."""
+        tid, self._current_tid = self._current_tid, None
+        if tid is not None:
+            self._program.append((self._TRACE, tid))
+            ttnn.end_trace_capture(self.mesh_device, tid, cq_id=self.cq_id)
+
+    def abort_capture(self):
+        """Closes the segment a failed forward left open and clears a manager it left loaded, so release(), which
+        starts from the default manager, frees every segment under its owner. No-op when idle."""
+        if not self._capturing:
+            return
+        self._capturing = False
+        try:
+            self._end_segment()
+        finally:
+            if self._manager_left_loaded(self._program):
+                self.mesh_device.clear_loaded_sub_device_manager()
+
+    def _manager_left_loaded(self, program) -> bool:
+        """Whether `program`'s last manager transition, in capture order (a failed variant's included), is a load."""
+        loaded = False
+        for kind, payload in program:
+            if kind in (self._LOAD, self._CLEAR):
+                loaded = kind == self._LOAD
+            elif kind == self._VARIANTS:
+                for sub in payload.values():
+                    loaded = self._manager_left_loaded(sub) or loaded
+        return loaded
 
     # ----------------------------------------------------- MoE-facing hooks
     def sub_device_load(self, sd_manager_id):
@@ -141,26 +171,25 @@ class SubDeviceTraceController:
         if not self._capturing:
             variants[names[0]]()
             return
-        ttnn.end_trace_capture(self.mesh_device, self._current_tid, cq_id=self.cq_id)
-        self._program.append((self._TRACE, self._current_tid))
+        self._end_segment()
         outer, recorded = self._program, {}
-        for name in names:
-            self._program = []
-            self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
-            variants[name]()
-            ttnn.end_trace_capture(self.mesh_device, self._current_tid, cq_id=self.cq_id)
-            self._program.append((self._TRACE, self._current_tid))
-            recorded[name] = self._program
-        self._program = outer
-        self._program.append((self._VARIANTS, recorded))
-        self._current_tid = None
+        try:
+            for name in names:
+                self._program = recorded[name] = []
+                self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
+                variants[name]()
+                self._end_segment()
+        finally:
+            # Keep even a failed variant reachable so release() visits its manager transitions before the
+            # open segment that abort_capture() closes.
+            self._program = outer
+            outer.append((self._VARIANTS, recorded))
 
     def _split(self, kind, payload):
         # Close the current segment, perform the real host action (load/clear only; ACK has no
         # capture-time action), open the next segment.
         assert self._current_tid is not None, "device work after capture_variants(): it must end the capture"
-        ttnn.end_trace_capture(self.mesh_device, self._current_tid, cq_id=self.cq_id)
-        self._program.append((self._TRACE, self._current_tid))
+        self._end_segment()
         if kind == self._LOAD:
             self.mesh_device.load_sub_device_manager(payload)
         elif kind == self._CLEAR:
@@ -170,7 +199,7 @@ class SubDeviceTraceController:
         self._current_tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
 
     # ------------------------------------------------------------------ replay
-    def replay(self, variant=None):
+    def replay(self, variant=None, sync=True):
         """Run the whole segmented forward: execute each trace, load/clear between segments.
 
         Segments are enqueued NON-blocking on one CQ: the device runs them in enqueue order, and the
@@ -179,13 +208,15 @@ class SubDeviceTraceController:
         to have finished on device. We force a device sync in only two places:
           - BEFORE each per-layer migration ack — the migration worker reads the just-written KV over NoC,
             out-of-band from the CQ, so that segment's writes must be on-device first; and
-          - ONCE after the last segment — so the chunk's KV is fully written before replay() returns.
+          - ONCE after the last segment — so the chunk's KV is fully written before replay() returns. With
+            ``sync=False`` that last sync is left to the caller (for back-to-back replays on the same CQ).
         ``variant`` picks which capture of each capture_variants() region runs.
         This replaces the old block-every-segment (which serialized dispatch for no reason but the ack)."""
         assert not self._capturing, "still capturing"
         assert self._program, "nothing captured"
         self._replay_steps(self._program, variant)
-        ttnn.synchronize_device(self.mesh_device)
+        if sync:
+            ttnn.synchronize_device(self.mesh_device)
 
     def _replay_steps(self, program, variant):
         for kind, payload in program:
@@ -251,3 +282,39 @@ class SubDeviceTraceController:
             if manager_loaded:
                 self.mesh_device.clear_loaded_sub_device_manager()
             self._program = []
+
+
+class CapturedCall:
+    """A single device call recorded as its own ttnn trace, so it can be replayed instead of
+    dispatched again."""
+
+    def __init__(self, mesh_device, cq_id=0):
+        self.mesh_device = mesh_device
+        self.cq_id = cq_id
+        self._tid = None
+
+    def capture(self, fn):
+        """Record `fn`'s device work as a trace instead of running it now."""
+        assert self._tid is None, "already captured"
+        tid = ttnn.begin_trace_capture(self.mesh_device, cq_id=self.cq_id)
+        try:
+            try:
+                fn()
+            finally:
+                ttnn.end_trace_capture(self.mesh_device, tid, cq_id=self.cq_id)
+        except BaseException:
+            # Nothing owns `tid` once this propagates -- self._tid stays None, so release() would not
+            # reach it and the trace would sit on the device until teardown.
+            ttnn.release_trace(self.mesh_device, tid)
+            raise
+        self._tid = tid
+
+    def replay(self):
+        assert self._tid is not None, "nothing captured"
+        ttnn.execute_trace(self.mesh_device, self._tid, cq_id=self.cq_id, blocking=False)
+
+    def release(self):
+        """Release the captured trace. Safe to call repeatedly."""
+        if self._tid is not None:
+            ttnn.release_trace(self.mesh_device, self._tid)
+            self._tid = None

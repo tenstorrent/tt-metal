@@ -21,19 +21,31 @@ set(UNIT_TESTS_DEBUG_TOOLS_SRC
     device_print/test_print_tiles_multiple.cpp
     device_print/test_checkpoint.cpp
     device_print/test_cb_hash.cpp
+    l1_ecc_halt/test_arc_pmm_core_types.cpp
+    l1_ecc_halt/test_l1_ecc_halt.cpp
     watcher/test_assert.cpp
     watcher/test_link_training.cpp
     watcher/test_mcast_wrap_around.cpp
     watcher/test_mcast_wrap_around_device.cpp
     watcher/test_noc_sanitize_delays.cpp
+    watcher/test_quasar_errata.cpp
+    watcher/test_quasar_wide_register_access.cpp
     watcher/test_sanitize.cpp
+    watcher/test_sanitize_multicast_dataflow_buffer_semaphore.cpp
+    watcher/test_sanitize_multicast_node_set.cpp
+    watcher/test_sanitize_shared_noc.cpp
     watcher/test_pause.cpp
+    watcher/test_quasar_trisc_instrn_cache.cpp
     watcher/test_ringbuf.cpp
     watcher/test_stack_usage.cpp
     watcher/test_waypoint.cpp
     watcher/test_runtime_args_known_garbage.cpp
     watcher/test_tile_counters_log.cpp
+    watcher/test_trisc_irq_mret_alias.cpp
     watcher/test_zero_mode_guard.cpp
 )
 
-set(UNIT_TESTS_INSPECTOR_SRC inspector/test_rpc_startup.cpp)
+set(UNIT_TESTS_INSPECTOR_SRC
+    inspector/test_rpc_startup.cpp
+    inspector/test_session_per_context.cpp
+)

@@ -31,6 +31,8 @@ live case: the PR gate charges llk.pr_gate and sanity-tests charges llk.sanity f
 the same tests, deliberately, so that widening one pipeline's pytest markers cannot
 silently eat the other's allowance.
 
+A sku entry with `tier: deprecated` never runs and is not charged.
+
 Tiers: when a sku entry carries `tier: n`, the key becomes "<budget_type>_tier<n>"
 IF the team declares that key, otherwise the plain "<budget_type>" key is used and
 the tiers are pooled. That keeps the split a property of the budget file: to break
@@ -52,6 +54,9 @@ import sys
 from collections import defaultdict
 
 import yaml
+
+# Deprecated legs never run, so they spend no budget.
+DEPRECATED_TIER = "deprecated"
 
 REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..", ".."))
 # When this action is invoked pinned to a ref (owner/repo/path@ref), GITHUB_ACTION_PATH --
@@ -165,6 +170,18 @@ def collect(tests_dir, budgets, problems):
                 continue
 
             team, skus = test["team"], test["skus"]
+            if not isinstance(team, str) or not team:
+                problems.append(
+                    problem(
+                        "bad_team",
+                        f"{label} has an invalid 'team'; expected a non-empty string.",
+                        yaml=basename,
+                        test=name,
+                        found=repr(team),
+                    )
+                )
+                continue
+
             if not isinstance(skus, dict) or not skus:
                 problems.append(
                     problem(
@@ -193,6 +210,8 @@ def collect(tests_dir, budgets, problems):
             gated = [b for b in budget_types if b in GATE_BUDGET_TYPES]
 
             for sku, config in skus.items():
+                if isinstance(config, dict) and config.get("tier") == DEPRECATED_TIER:
+                    continue
                 if not isinstance(config, dict) or "timeout" not in config:
                     problems.append(
                         problem(
@@ -438,6 +457,11 @@ PROBLEM_KINDS = (
         "Every SKU under `skus` needs a `timeout` in minutes — that is the number charged against the budget.",
     ),
     (
+        "bad_team",
+        "Invalid `team`",
+        f"`team` must be a non-empty string naming a team in {BUDGET_FILE_LINK}.",
+    ),
+    (
         "bad_budget_type",
         "Invalid `budget_type`",
         "`budget_type` must be a string, or a list of strings when one yaml is run by two "
@@ -538,7 +562,7 @@ def comment_body(problems):
                 lines.append(f"- {yaml_link(item['yaml'])} → **{item['test']}** — missing {keys}")
             elif kind == "missing_timeout":
                 lines.append(f"- {yaml_link(item['yaml'])} → **{item['test']}** — SKU `{item['sku']}` has no `timeout`")
-            elif kind == "bad_budget_type":
+            elif kind in ("bad_team", "bad_budget_type"):
                 lines.append(f"- {yaml_link(item['yaml'])} → **{item['test']}** — got `{item['found']}`")
             else:
                 lines.append(f"- {yaml_link(item['yaml'])} → **{item['test']}**")

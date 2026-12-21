@@ -5,8 +5,11 @@
 #include "ttnn/device.hpp"
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/cluster.hpp>
-#include <tt-metalium/hal.hpp>
+#include <tt-metalium/discovery/cluster.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/discovery/hal.hpp>
+
+#include "ttnn/compiled_program.hpp"
 
 namespace ttnn {
 
@@ -85,11 +88,23 @@ void enable_program_cache(MeshDevice& device) { device.enable_program_cache(); }
 
 void disable_and_clear_program_cache(MeshDevice& device) { device.disable_and_clear_program_cache(); }
 
-void close_device(MeshDevice& device) { device.close(); }
+void close_device(MeshDevice& device) {
+    const int device_id = device.id();
+    device.close();
+    ttnn::device_operation::detail::clear_compiled_workloads(device_id);
+}
 
 bool is_wormhole_or_blackhole(tt::ARCH arch) { return arch == tt::ARCH::WORMHOLE_B0 or arch == tt::ARCH::BLACKHOLE; }
 
-void deallocate_buffers(MeshDevice* device) { device->allocator()->deallocate_buffers(); }
+void deallocate_buffers(MeshDevice* device) {
+    // Queued work may still read the buffers and cached kernel binaries freed below.
+    tt::tt_metal::distributed::Synchronize(*device, std::nullopt);
+    // Cached programs own their kernel-binary buffers; drop them while the allocator still tracks those
+    // addresses, or a later program could be loaded over a binary the cache still dispatches.
+    device->clear_program_cache();
+    ttnn::device_operation::detail::clear_compiled_workloads(device->id());
+    device->allocator()->deallocate_buffers();
+}
 
 // Device management for auto-formatting
 // Note: This functionality is planned for deprecation in the future.

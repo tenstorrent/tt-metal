@@ -10,7 +10,7 @@
 #pragma once
 
 #include "api/dataflow/dataflow_api.h"
-#include <tt-metalium/constants.hpp>
+#include "api/tile_constants.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/tensor/noc_traits.h"
@@ -128,30 +128,32 @@ inline void compute_single_stage_noc_addrs(
     uint32_t start_core_y,
     uint32_t num_cores_x,
     uint32_t num_cores_y) {
-    uint32_t x = start_core_x;
-    uint32_t y = start_core_y;
+    // Non-rectangular shard grids fill a prefix of their bounding box in shard order.
+    // Rotate over the active workers, not the whole box, to avoid reading idle cores.
+    uint32_t worker = row_major ? start_core_y * num_cores_x + start_core_x : start_core_x * num_cores_y + start_core_y;
     for (uint32_t i = 0; i < num_remote_workers; ++i) {
+        const uint32_t x = row_major ? worker % num_cores_x : worker / num_cores_y;
+        const uint32_t y = row_major ? worker / num_cores_x : worker % num_cores_y;
         remote_coords[i] = {p_remote_noc_x[x], p_remote_noc_y[y]};
-        if constexpr (row_major) {
-            ++x;
-            if (x == num_cores_x) {
-                x = 0;
-                ++y;
-                if (y == num_cores_y) {
-                    y = 0;
-                }
-            }
-        } else {
-            ++y;
-            if (y == num_cores_y) {
-                y = 0;
-                ++x;
-                if (x == num_cores_x) {
-                    x = 0;
-                }
-            }
+        if (++worker == num_remote_workers) {
+            worker = 0;
         }
     }
+}
+
+/**
+ * @brief The block of the first remote coordinate compute_single_stage_noc_addrs or the first stage of
+ *        compute_two_stage_noc_addrs produces. Both start the walk at this core's own block, so remote
+ *        coordinate k belongs to block (first + k) % N, N the number of first-stage remote workers (for
+ *        the two-stage reduce, the length of the row or column the first stage walks).
+ */
+template <bool row_major, bool use_two_stage_reduce>
+inline uint32_t first_remote_block(
+    uint32_t start_core_x, uint32_t start_core_y, uint32_t num_cores_x, uint32_t num_cores_y) {
+    if constexpr (use_two_stage_reduce) {
+        return row_major ? start_core_x : start_core_y;
+    }
+    return row_major ? start_core_y * num_cores_x + start_core_x : start_core_x * num_cores_y + start_core_y;
 }
 
 /**
@@ -237,7 +239,7 @@ inline void write_row_major_block_from_dfb(
     const Block& block) {
     // Compute produces block_size tiles (full_block_size) in dfb_out_rm; the last block
     // may have fewer valid tiles (block.size() <= blk), but blk slots are reserved.
-    dfb_out_rm.wait_front(block.full_block_size());
+    dfb_out_rm.wait_front(static_cast<uint16_t>(block.full_block_size()));
 
     // Column byte offset in the output row where this block starts.
     const uint32_t col_byte_offset = block.start() * tile_width_bytes;
@@ -253,7 +255,7 @@ inline void write_row_major_block_from_dfb(
             {.page_id = abs_row_base + r, .offset_bytes = col_byte_offset});
     }
     noc.async_write_barrier();
-    dfb_out_rm.pop_front(block.full_block_size());
+    dfb_out_rm.pop_front(static_cast<uint16_t>(block.full_block_size()));
 }
 
 /**

@@ -27,16 +27,18 @@
 #include <optional>
 #include <vector>
 
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/shape.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/vocabulary/shape.hpp>
 #include "smoke_test_utils.hpp"
 #include "ttnn/device.hpp"
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/normalization/batch_norm/batch_norm.hpp"
 #include "ttnn/operations/normalization/batch_norm/device/running_statistics_device_operation.hpp"
+#include "ttnn/operations/normalization/groupnorm/device/groupnorm_device_operation.hpp"
 #include "ttnn/operations/normalization/groupnorm/groupnorm.hpp"
 #include "ttnn/operations/normalization/layernorm/layernorm.hpp"
+#include "ttnn/operations/normalization/layernorm_distributed/device/layernorm_post_all_gather_device_operation.hpp"
 #include "ttnn/operations/normalization/layernorm_distributed/layernorm_post_all_gather.hpp"
 #include "ttnn/operations/normalization/layernorm_distributed/layernorm_pre_all_gather.hpp"
 #include "ttnn/operations/normalization/rmsnorm/rmsnorm.hpp"
@@ -597,7 +599,7 @@ TEST_F(NormalizationSmoke, RmsNormSharded1x1) {
 
 // LayerNormMultiCoreProgramFactory with FLOAT32 input -- the fp32-accumulation precision
 // class tracked in #48824. The default compute config (layernorm_default_compute_config:
-// HiFi4, approx off, fp32_acc=true) enables fp32_dest_acc_en, so the whole reduction and
+// HiFi4 / HiFi3 on WH, approx off, fp32_acc=true) enables fp32_dest_acc_en, so the whole reduction and
 // float32_reduction path stay in fp32. Tight tolerance is the point of this cell: a
 // silent fall-back to bf16 intermediates would miss atol=1e-3 by an order of magnitude
 // (one bf16 ulp at 1.0 is 2^-7 ~= 0.0078). Same exact +-1 pattern: mean 0 / var 1 are
@@ -867,6 +869,39 @@ TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford) {
     detail::expect_close(detail::to_float_vector(out), x_data, 0.0f, 0.03f);
 }
 
+TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford2DGridRejected) {
+    // LayerNormPostAllGatherWelfordProgramFactory has no 2D work split, so the prim must reject
+    // use_2d_core_grid with Welford, as the pre-all-gather validator already does. The public
+    // ttnn::layer_norm_post_all_gather never forwards use_2d_core_grid, hence the prim call.
+    auto& device = *device_;
+    const ttnn::Shape shape({1, 1, 32, 64});
+    const auto x_data = detail::norm_alternating(32 * 64, 1.0f, -1.0f);
+    auto x = detail::make_device_tensor(device, shape, x_data, DataType::BFLOAT16, Layout::TILE);
+
+    const auto grid = device.compute_with_storage_grid_size();
+    const CoreRangeSet full_grid(CoreRange(CoreCoord{0, 0}, CoreCoord{grid.x - 1, grid.y - 1}));
+    const auto recip = detail::norm_welford_recip_lut(device, full_grid, 64);
+    const ttnn::prim::LayerNormProgramConfig cfg = ttnn::prim::LayerNormDefaultProgramConfig{.use_welford = true};
+    auto stats =
+        ttnn::layer_norm_pre_all_gather(x, DataType::BFLOAT16, std::nullopt, std::nullopt, cfg, std::nullopt, recip);
+    const auto kernel_config = ttnn::init_device_compute_kernel_config(
+        device.arch(), std::nullopt, tt::tt_metal::MathFidelity::HiFi4, true, false, false);
+    EXPECT_THROW(
+        ttnn::prim::layer_norm_post_all_gather(
+            x,
+            stats,
+            ttnn::prim::LayerNormDistributedType::LAYERNORM,
+            1e-6f,
+            std::nullopt,
+            std::nullopt,
+            x.memory_config(),
+            kernel_config,
+            std::nullopt,
+            /*use_2d_core_grid=*/true,
+            cfg),
+        std::exception);
+}
+
 // ---------------------------------------------------------------------------
 // GROUPNORM cells
 // Entry point: ttnn::group_norm (groupnorm/groupnorm.hpp) -- note num_groups
@@ -1119,6 +1154,44 @@ TEST_F(NormalizationSmoke, GroupNormWelfordInterleaved) {
         /*negative_mask=*/std::nullopt,
         /*use_welford=*/true);
     detail::expect_close(detail::to_float_vector(out), detail::gn_golden_expected(32, 1.0f, 0.0f), 0.0f, 0.03f);
+}
+
+TEST_F(NormalizationSmoke, GroupNormWelfordAutoNumOutBlocksPlan) {
+    // GroupNormDeviceOperation::select_interleaved_plan only, no kernel runs: Welford, DRAM input,
+    // 128 channels, 32 groups, 2x2 grid. The heuristic picks 8 blocks for 128x128 and 32 for 256x256.
+    auto& device = *device_;
+    const auto plan_for = [&](uint32_t hw, int num_out_blocks) {
+        const ttnn::prim::GroupNormParams params{
+            .num_groups = 32,
+            .program_config =
+                ttnn::prim::GroupNormMultiCoreProgramConfig{
+                    .compute_with_storage_grid_size = {2, 2},
+                    .im_data_format = DataType::BFLOAT16,
+                    .out_data_format = DataType::BFLOAT16,
+                    .num_out_blocks = num_out_blocks},
+            .compute_kernel_config = ttnn::init_device_compute_kernel_config(
+                device.arch(), std::nullopt, tt::tt_metal::MathFidelity::HiFi4, true, true),
+            .use_welford = true,
+        };
+        const TensorSpec spec(
+            ttnn::Shape({1, 1, hw, 128}),
+            TensorLayout(DataType::BFLOAT16, PageConfig(Layout::TILE), ttnn::test_utils::dram_interleaved()));
+        return ttnn::prim::GroupNormDeviceOperation::select_interleaved_plan(
+            params, {.input = ttnn::create_device_tensor(spec, &device)});
+    };
+
+    // 128x128: a core's 1 MB of input does not fit in L1 with 8 blocks, so -1 picks more and keeps it in L1.
+    const auto auto_plan = plan_for(128 * 128, -1);
+    EXPECT_GT(auto_plan.num_out_blocks.value_or(0), 8u);
+    EXPECT_TRUE(auto_plan.replay_group_1);
+
+    // An explicit count is kept.
+    EXPECT_EQ(plan_for(128 * 128, 1).num_out_blocks.value_or(0), 1u);
+
+    // 256x256: a core's 4 MB of input never fits, so -1 keeps the heuristic count.
+    const auto no_fit_plan = plan_for(256 * 256, -1);
+    EXPECT_EQ(no_fit_plan.num_out_blocks.value_or(0), 32u);
+    EXPECT_FALSE(no_fit_plan.replay_group_1);
 }
 
 TEST_F(NormalizationSmoke, DISABLED_GroupNormInputMask) {

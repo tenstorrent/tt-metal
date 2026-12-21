@@ -7,10 +7,15 @@
 #pragma once
 
 #include <optional>
+#include <string_view>
 #include <variant>
 
-#include <tt-metalium/host_api.hpp>
+#include <tt_stl/fmt.hpp>
+
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "ttnn/tensor/tensor.hpp"
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 
 namespace ttnn::operations {
 
@@ -55,6 +60,17 @@ inline bool is_same_shape(const Tensor& tensor_a, const Tensor& tensor_b) {
     return (tensor_a_shape == tensor_b_shape);
 }
 
+// Moreh ops deref `tensor.device()->arch()` while building op attributes, before the device op validates.
+inline void check_tensor_on_device(const Tensor& tensor, std::string_view op_name, std::string_view tensor_name) {
+    TT_FATAL(
+        tensor.storage_type() == StorageType::DEVICE,
+        "{}: {} must be on device, got storage type: {}",
+        op_name,
+        tensor_name,
+        tensor.storage_type());
+    TT_FATAL(tensor.is_allocated(), "{}: {} is not allocated", op_name, tensor_name);
+}
+
 std::tuple<CoreRangeSet, CoreRangeSet, CoreRangeSet> add_core_offset(
     const CoreRangeSet& all_cores,
     const CoreRangeSet& core_group_1,
@@ -67,6 +83,7 @@ std::tuple<uint32_t, CoreRangeSet, CoreRangeSet, CoreRangeSet, uint32_t, uint32_
 
 [[maybe_unused]] KernelHandle CreateReadKernel(
     Program& program,
+    tt::ARCH arch,
     const std::string& file_name,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const std::vector<uint32_t>& compile_args = {},
@@ -74,6 +91,7 @@ std::tuple<uint32_t, CoreRangeSet, CoreRangeSet, CoreRangeSet, uint32_t, uint32_
 
 [[maybe_unused]] KernelHandle CreateWriteKernel(
     Program& program,
+    tt::ARCH arch,
     const std::string& file_name,
     const std::variant<CoreCoord, CoreRange, CoreRangeSet>& core_spec,
     const std::vector<uint32_t>& compile_args = {},
@@ -192,11 +210,11 @@ auto create_override_runtime_arguments_callback(
                 uint32_t rt_idx = 0;
                 auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
                 for (const auto& input_tensor : input_tensors) {
-                    runtime_args[rt_idx++] = input_tensor.buffer()->address();
+                    runtime_args[rt_idx++] = input_tensor.mesh_buffer().address();
                 }
                 for (const auto& optional_input_tensor : optional_input_tensors) {
                     runtime_args[rt_idx++] =
-                        optional_input_tensor.has_value() ? optional_input_tensor.value().buffer()->address() : 0;
+                        optional_input_tensor.has_value() ? optional_input_tensor.value().mesh_buffer().address() : 0;
                 }
             }
 
@@ -204,7 +222,7 @@ auto create_override_runtime_arguments_callback(
             {
                 auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
                 for (uint32_t idx = 0; idx < output_tensors.size(); idx++) {
-                    runtime_args[idx] = output_tensors.at(idx).buffer()->address();
+                    runtime_args[idx] = output_tensors.at(idx).mesh_buffer().address();
                 }
             }
         }
@@ -233,12 +251,12 @@ auto create_override_runtime_arguments_callback(
             {
                 auto& runtime_args = GetRuntimeArgs(program, reader_kernel_id, core);
                 for (const auto& pair : arg_map.input) {
-                    runtime_args[pair.first] = input_tensors.at(pair.second).buffer()->address();
+                    runtime_args[pair.first] = input_tensors.at(pair.second).mesh_buffer().address();
                 }
                 for (const auto& pair : arg_map.optional_input) {
                     const auto& optional_input_tensor = optional_input_tensors.at(pair.second);
                     runtime_args[pair.first] =
-                        optional_input_tensor.has_value() ? optional_input_tensor.value().buffer()->address() : 0;
+                        optional_input_tensor.has_value() ? optional_input_tensor.value().mesh_buffer().address() : 0;
                 }
             }
 
@@ -246,7 +264,7 @@ auto create_override_runtime_arguments_callback(
             {
                 auto& runtime_args = GetRuntimeArgs(program, writer_kernel_id, core);
                 for (const auto& pair : arg_map.output) {
-                    runtime_args[pair.first] = output_tensors.at(pair.second).buffer()->address();
+                    runtime_args[pair.first] = output_tensors.at(pair.second).mesh_buffer().address();
                 }
             }
         }
@@ -261,6 +279,10 @@ uint32_t compute_outer(const ttnn::Shape& shape, uint32_t dim);
 
 void expand_to_max_dim(ttsl::SmallVector<uint32_t>& dim, const ttnn::Shape& shape);
 
+inline uint32_t get_ht_need_bcast(const ttsl::SmallVector<uint32_t>& need_bcast_dim) {
+    return need_bcast_dim.size() > 1 ? need_bcast_dim[1] : 0u;
+}
+
 void validate_input_with_dim(const Tensor& input, const int64_t& dim);
 
 void validate_output_with_keepdim(const Tensor& input, const Tensor& output, const int64_t& dim, const bool& keepdim);
@@ -269,6 +291,16 @@ void initialize_dims_with_range(ttsl::SmallVector<int64_t>& dims, uint32_t input
 
 ttsl::SmallVector<int64_t> get_dim(
     const std::optional<std::variant<int64_t, ttsl::SmallVector<int64_t>>>& dim, uint32_t input_rank);
+
+// ttnn::sum with moreh_sum's output shape: with keepdim=false, reduced H/W dims stay as size 1 and other reduced dims
+// are removed. A preallocated output receives the result reshaped to its own shape.
+Tensor sum_with_moreh_shape(
+    const Tensor& input,
+    const ttsl::SmallVector<int64_t>& dims,
+    bool keepdim,
+    const std::optional<Tensor>& output,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config);
 
 std::tuple<uint32_t, uint32_t, uint32_t> extract_spatial_dims(const ttnn::Shape& shape);
 

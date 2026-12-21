@@ -26,7 +26,9 @@ import pytest
 import torch
 
 import ttnn
-from tests.ttnn.utils_for_testing import assert_numeric_metrics
+from tests.ttnn.utils_for_testing import assert_numeric_metrics, merge_gate_subset
+from tests.ttnn.unit_tests.operations.reduce.reduction_graph_utils import assert_width_shard_placement
+from tt_py_test_utils_common.utility_functions import is_blackhole, is_wormhole_b0
 
 
 @pytest.fixture
@@ -304,7 +306,15 @@ def test_reduce_cache_miss_sub_core_grids(device, isolate_program_cache):
 # =============================================================================
 
 
-@pytest.mark.parametrize("op", [ttnn.sum, ttnn.max, ttnn.min, ttnn.mean])
+@pytest.mark.parametrize(
+    "op",
+    [
+        pytest.param(ttnn.sum, marks=pytest.mark.merge_gate),
+        ttnn.max,
+        ttnn.min,
+        pytest.param(ttnn.mean, marks=pytest.mark.merge_gate),
+    ],
+)
 @pytest.mark.parametrize("dim", [-1, -2])
 def test_reduce_cache_reuse_across_scalars(device, isolate_program_cache, op, dim):
     """Different scalar values -> 1 cache entry, and each result is correct."""
@@ -326,6 +336,7 @@ def test_reduce_cache_reuse_across_scalars(device, isolate_program_cache, op, di
     assert device.cache_entries_counter.total == 1
 
 
+@pytest.mark.merge_gate
 @pytest.mark.parametrize("dim", [-2, -1], ids=["H", "W"])
 def test_reduce_cache_reuse_across_scalars_two_core_groups(device, isolate_program_cache, dim):
     """Uneven core split -> compute_g2 exists, and its scalar must be re-stamped on a cache hit.
@@ -355,6 +366,7 @@ def test_reduce_cache_reuse_across_scalars_two_core_groups(device, isolate_progr
     assert device.cache_entries_counter.total == 1
 
 
+@pytest.mark.merge_gate
 def test_reduce_cache_reuse_across_scalars_h_axis_split(device, isolate_program_cache):
     """H-axis split (num_h_slices > 1): both stages must survive a scalar change on a cache hit.
 
@@ -406,10 +418,19 @@ def test_reduce_cache_reuse_across_scalar_signs_hw(device, isolate_program_cache
     assert device.cache_entries_counter.total == 1
 
 
-@pytest.mark.parametrize("op", [ttnn.std, ttnn.var])
-@pytest.mark.parametrize("dim", [-1, -2, [-2, -1]], ids=["W", "H", "HW"])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
-@pytest.mark.parametrize("two_core_groups", [False, True])
+@pytest.mark.parametrize(
+    *merge_gate_subset(
+        {
+            "two_core_groups": [False, True],
+            "dtype": [torch.bfloat16, torch.float32],
+            "dim": {"W": -1, "H": -2, "HW": [-2, -1]},
+            "op": [ttnn.std, ttnn.var],
+        },
+        keep=lambda two_core_groups, dtype, dim, op: two_core_groups
+        and dtype == torch.float32
+        and ((dim == -1 and op == ttnn.var) or (dim == [-2, -1] and op == ttnn.std)),
+    )
+)
 def test_welford_cache_reuse_across_scalars(device, isolate_program_cache, op, dim, dtype, two_core_groups):
     """Welford std/var: distinct scalars share one program, per correction setting.
 
@@ -437,3 +458,19 @@ def test_welford_cache_reuse_across_scalars(device, isolate_program_cache, op, d
             )
 
     assert device.cache_entries_counter.total == 2
+
+
+@pytest.mark.merge_gate
+@pytest.mark.skipif(not (is_blackhole() or is_wormhole_b0()), reason="Width sharding runs on Blackhole and Wormhole")
+@pytest.mark.parametrize("width", [2048, 2049])
+def test_var_width_shard_cache_reuse_across_scalars(device, isolate_program_cache, width):
+    # Only the extra column at width 2049 requires a second accumulation block on the last shard.
+    values = torch.randn((32, width), generator=torch.Generator().manual_seed(69121))
+    reference = values.double().var(dim=-1, keepdim=True, correction=0)
+    tensor = ttnn.from_torch(values, layout=ttnn.TILE_LAYOUT, device=device)
+    for scalar in (1.0, -2.5, 0.0):
+        with device.cache_entries_counter.measure():
+            result = ttnn.var(tensor, dim=-1, keepdim=True, correction=False, scalar=scalar)
+        torch.testing.assert_close(ttnn.to_torch(result).double(), reference * scalar**2, rtol=1e-5, atol=1e-7)
+    assert device.cache_entries_counter.total == 1
+    assert_width_shard_placement(device, tensor, 8, ttnn.var)

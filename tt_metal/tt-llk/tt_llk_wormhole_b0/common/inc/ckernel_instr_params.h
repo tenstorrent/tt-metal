@@ -94,17 +94,17 @@ struct p_srcb
     constexpr static std::uint32_t BACKWARD_PASS = 0x1;
 };
 
-constexpr static std::uint32_t SETADC_CH0(std::uint32_t cnt)
+constexpr std::uint32_t SETADC_CH0(std::uint32_t cnt)
 {
     return cnt;
 }
 
-constexpr static std::uint32_t SETADC_CH1(std::uint32_t cnt)
+constexpr std::uint32_t SETADC_CH1(std::uint32_t cnt)
 {
     return cnt << 2;
 }
 
-constexpr static std::uint32_t SETADC_CH01(std::uint32_t cnt)
+constexpr std::uint32_t SETADC_CH01(std::uint32_t cnt)
 {
     return cnt << 2 | cnt;
 }
@@ -272,9 +272,6 @@ struct p_zeroacc
     constexpr static std::uint32_t CLR_ALL      = 0b011;
     constexpr static std::uint32_t CLR_HALF_32B = 0b110;
     constexpr static std::uint32_t CLR_ALL_32B  = 0b111;
-    // Value for the row-select operand -- `where` on Blackhole, `dst` on Wormhole -- that clears nothing,
-    // leaving the instruction a no-op apart from applying its AddrMode to the address counters.
-    constexpr static std::uint32_t WHERE_NOP = 0xff;
 };
 
 struct p_zerosrc
@@ -360,6 +357,7 @@ struct p_sfpu
     constexpr static std::uint32_t LTILEID = 15;
 
     constexpr static std::uint32_t kCONST_1_FP16B  = 0x3F80;
+    constexpr static std::uint32_t kCONST_1_FP32   = 0x3F800000;
     constexpr static std::uint32_t kCONST_1_FP16A  = 0x3C00;
     constexpr static std::uint32_t kCONST_0        = 0x0000;
     constexpr static std::uint32_t kCONST_Exp_8Bit = 0;
@@ -417,7 +415,7 @@ struct p_adddmareg
     constexpr static std::uint32_t REG_PLUS_IMM = 1;
 };
 
-constexpr static std::uint32_t REG2FLOP_FLOP_INDEX(std::uint32_t addr)
+constexpr std::uint32_t REG2FLOP_FLOP_INDEX(std::uint32_t addr)
 {
     return addr - THCON_CFGREG_BASE_ADDR32;
 }
