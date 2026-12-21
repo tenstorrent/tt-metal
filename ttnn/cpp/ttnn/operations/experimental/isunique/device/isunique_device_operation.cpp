@@ -71,7 +71,6 @@ void IsUniqueDeviceOperation::validate_on_program_cache_miss(
         "isunique: input may be padded only in the last dim, logical shape {} padded shape {}",
         input.logical_shape(),
         input.padded_shape());
-    TT_FATAL(!args.output_memory_config.is_sharded(), "isunique: sharded output is not supported");
     if (args.dim.has_value()) {
         TT_FATAL(
             *args.dim >= 0 && static_cast<size_t>(*args.dim) < input.logical_shape().rank(),
@@ -103,9 +102,9 @@ IsUniqueDeviceOperation::tensor_return_value_t IsUniqueDeviceOperation::create_o
     TT_FATAL(
         out.dtype() == OUTPUT_DTYPE, "isunique: out dtype must be UINT32, got {}", enchantum::to_string(out.dtype()));
     TT_FATAL(out.layout() == Layout::ROW_MAJOR, "isunique: out must be ROW_MAJOR");
-    TT_FATAL(!out.is_sharded(), "isunique: sharded out is not supported");
     TT_FATAL(
-        out.logical_shape() == spec.logical_shape() && out.padded_shape() == spec.logical_shape(),
+        out.logical_shape() == spec.logical_shape() &&
+            is_padded_in_last_dim_only(out.logical_shape(), out.padded_shape()),
         "isunique: out shape must be {}, got logical {} padded {}",
         spec.logical_shape(),
         out.logical_shape(),

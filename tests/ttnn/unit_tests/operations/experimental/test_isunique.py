@@ -223,6 +223,89 @@ def test_isunique_sharded_tile_input(shape, memory_config, dim, device):
     check(out, reference(x, dim, False))
 
 
+# (output shape, memory config). width_wide_uneven pads 250 to 300, so the second segment of its last page is padding.
+SHARDED_OUTPUTS = {
+    "height": ((64, 64), legacy_sharded(HEIGHT, core_range(4, 1), [16, 64])),
+    "height_dram": ((64, 64), legacy_sharded(HEIGHT, core_range(4, 1), [16, 64], DRAM)),
+    "width": ((64, 64), legacy_sharded(WIDTH, core_range(4, 1), [64, 16])),
+    "width_uneven": ((32, 250), legacy_sharded(WIDTH, core_range(4, 1), [32, 64])),
+    "width_wide_uneven": ((32, 250), legacy_sharded(WIDTH, core_range(3, 1), [32, 100])),
+    "width_1d": ((64,), legacy_sharded(WIDTH, core_range(4, 1), [1, 16])),
+    "block": ((64, 256), legacy_sharded(BLOCK, core_range(4, 2), [32, 64])),
+    "block_uneven": ((60, 250), legacy_sharded(BLOCK, core_range(4, 2), [32, 64])),
+    "nd": ((2, 30, 100), nd_sharded(core_range(4, 2), [1, 16, 32])),
+    "nd_dram": ((2, 30, 100), nd_sharded(core_range(6, 1), [1, 16, 32], DRAM)),
+}
+
+
+def input_for_output(out_shape, mode):
+    """Row mode checks a trailing dim of 20 values; column mode checks a leading dim of 3."""
+    if mode == "row":
+        return make_input(out_shape + (20,), -1, ttnn.int32), -1
+    return make_input((3,) + out_shape, 0, ttnn.int32), 0
+
+
+def check_sharded(out, memory_config, expected):
+    assert out.memory_config().memory_layout == memory_config.memory_layout
+    assert out.memory_config().buffer_type == memory_config.buffer_type
+    check(out, expected)
+
+
+@pytest.mark.parametrize("mode", ["row", "column"])
+@pytest.mark.parametrize("case", list(SHARDED_OUTPUTS))
+def test_isunique_sharded_output(case, mode, device):
+    out_shape, memory_config = SHARDED_OUTPUTS[case]
+    x, dim = input_for_output(out_shape, mode)
+    out = run(x, ttnn.int32, device, dim, memory_config=memory_config)
+    check_sharded(out, memory_config, reference(x, dim, False))
+
+
+@pytest.mark.parametrize("mode", ["row", "column"])
+@pytest.mark.parametrize("case", ["height", "width_wide_uneven", "block_uneven", "nd"])
+def test_isunique_sharded_preallocated_out(case, mode, device):
+    out_shape, memory_config = SHARDED_OUTPUTS[case]
+    x, dim = input_for_output(out_shape, mode)
+    out = ttnn.from_torch(
+        torch.zeros(out_shape, dtype=torch.int64),
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=device,
+        memory_config=memory_config,
+    )
+    result = run(x, ttnn.int32, device, dim, out=out)
+    check_sharded(out, memory_config, reference(x, dim, False))
+    check_sharded(result, memory_config, reference(x, dim, False))
+
+
+def test_isunique_sharded_input_and_output(device):
+    x = make_input((3, 32, 250), 0, ttnn.int32)
+    input_memory_config = legacy_sharded(BLOCK, core_range(4, 3), [32, 64])
+    out_shape, memory_config = SHARDED_OUTPUTS["width_uneven"]
+    out = run(x, ttnn.int32, device, 0, input_memory_config=input_memory_config, memory_config=memory_config)
+    check_sharded(out, memory_config, reference(x, 0, False))
+
+
+@pytest.mark.parametrize("side", ["input", "output"])
+def test_isunique_sharded_program_cache(side, device):
+    config_a = legacy_sharded(HEIGHT, core_range(4, 1), [16, 64])
+    config_b = legacy_sharded(HEIGHT, core_range(2, 1), [32, 64])
+
+    def run_with(config, seed):
+        if side == "input":
+            x = make_input((64, 64), 1, ttnn.int32, seed=seed)
+            check(run(x, ttnn.int32, device, 1, input_memory_config=config), reference(x, 1, False))
+        else:
+            x = make_input((3, 64, 64), 0, ttnn.int32, seed=seed)
+            check(run(x, ttnn.int32, device, 0, memory_config=config), reference(x, 0, False))
+
+    run_with(config_a, 0)
+    entries = device.num_program_cache_entries()
+    run_with(config_a, 1)
+    assert device.num_program_cache_entries() == entries
+    run_with(config_b, 2)
+    assert device.num_program_cache_entries() == entries + 1
+
+
 @pytest.mark.parametrize(
     "shape, dim, keepdim",
     [((3, 0), 1, False), ((3, 0), None, False), ((0, 4), 0, False), ((0, 4), 1, False), ((3, 0), 1, True)],
