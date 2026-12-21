@@ -85,15 +85,18 @@ inline void copy_dest_row(
     const std::uint32_t ti = to_row % 4;
     const int ti_i = static_cast<int>(ti);
     if (fi == ti) {
+        // One lane mask for all four vectors, and the stores carry it: a masked SFPSTORE leaves the
+        // other lane groups unread and unwritten, so the target's other rows keep their bits without
+        // being loaded back and merged.
+        const sfpi::vInt sub = sfpi::vConstTileId >> 4;
+        v_if(sub == ti_i) {
 #pragma GCC unroll 4
-        for (std::uint32_t i = 0; i < 4; i++) {
-            const sfpi::vUInt x = sfpi::dst_reg[s.v[i]].mode<L>();
-            sfpi::vUInt y = sfpi::dst_reg[d.v[i]].mode<L>();
-            const sfpi::vInt sub = sfpi::vConstTileId >> 4;
-            v_if(sub == ti_i) { y = x; }
-            v_endif;
-            sfpi::dst_reg[d.v[i]].mode<L>() = y;
+            for (std::uint32_t i = 0; i < 4; i++) {
+                const sfpi::vUInt x = sfpi::dst_reg[s.v[i]].mode<L>();
+                sfpi::dst_reg[d.v[i]].mode<L>() = x;
+            }
         }
+        v_endif;
         return;
     }
 #pragma GCC unroll 2
@@ -138,16 +141,13 @@ inline void copy_dest_row(
                 rb = b3;
                 break;
         }
-        sfpi::vUInt y0 = sfpi::dst_reg[d.v[2 * p]].mode<L>();
-        sfpi::vUInt y1 = sfpi::dst_reg[d.v[2 * p + 1]].mode<L>();
+        // Masked stores rather than a load-merge-store, as in the same-group path above.
         const sfpi::vInt sub = sfpi::vConstTileId >> 4;
         v_if(sub == ti_i) {
-            y0 = ra;
-            y1 = rb;
+            sfpi::dst_reg[d.v[2 * p]].mode<L>() = ra;
+            sfpi::dst_reg[d.v[2 * p + 1]].mode<L>() = rb;
         }
         v_endif;
-        sfpi::dst_reg[d.v[2 * p]].mode<L>() = y0;
-        sfpi::dst_reg[d.v[2 * p + 1]].mode<L>() = y1;
     }
 }
 

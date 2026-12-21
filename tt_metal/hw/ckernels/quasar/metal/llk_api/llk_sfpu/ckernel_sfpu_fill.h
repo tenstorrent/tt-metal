@@ -107,18 +107,26 @@ sfpi_inline void _fill_rows_band_ct_(const sfpi::vFloat fill_val) {
     if constexpr (lo < hi) {
         constexpr std::uint32_t left = 8 * (2 * (BAND / 4)) + 2 * (BAND % 4);
         constexpr std::uint32_t vecs[4] = {left, left + 1, left + 8, left + 9};
-        if constexpr (lo == 0 && hi == 4) {
+        const auto store_band = [&] {
             sfpi::dst_reg[vecs[0]] = fill_val;
             sfpi::dst_reg[vecs[1]] = fill_val;
             sfpi::dst_reg[vecs[2]] = fill_val;
             sfpi::dst_reg[vecs[3]] = fill_val;
+        };
+        // Predicated stores, as in the run-time form: lanes outside the range are left untouched. Only the
+        // ends the range actually cuts are tested; a band is open at its other end whenever the range runs
+        // past it, which is every cut band but one wholly inside a single band.
+        if constexpr (lo == 0 && hi == 4) {
+            store_band();
+        } else if constexpr (lo == 0) {
+            v_if(sfpi::vConstTileId < static_cast<int>(16 * hi)) { store_band(); }
+            v_endif;
+        } else if constexpr (hi == 4) {
+            v_if(sfpi::vConstTileId >= static_cast<int>(16 * lo)) { store_band(); }
+            v_endif;
         } else {
-            // Predicated stores, as in the run-time form: lanes outside the range are left untouched.
             v_if(sfpi::vConstTileId >= static_cast<int>(16 * lo) && sfpi::vConstTileId < static_cast<int>(16 * hi)) {
-                sfpi::dst_reg[vecs[0]] = fill_val;
-                sfpi::dst_reg[vecs[1]] = fill_val;
-                sfpi::dst_reg[vecs[2]] = fill_val;
-                sfpi::dst_reg[vecs[3]] = fill_val;
+                store_band();
             }
             v_endif;
         }
