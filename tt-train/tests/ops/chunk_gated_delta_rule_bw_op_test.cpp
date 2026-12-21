@@ -38,7 +38,7 @@ constexpr auto kBF16 = ttnn::DataType::BFLOAT16;
 constexpr auto kF32 = ttnn::DataType::FLOAT32;
 
 // Gradients are accumulated in fp32 and rounded once to bf16 on the way out; the worst relative error of this suite
-// is 7.5e-3 (dg of the one-head accuracy case; 6.2e-3 for the TP4 nightly case).
+// is 7.8e-3 (dg of the one-head accuracy case; 6.3e-3 for the TP4 nightly case).
 constexpr float kMaxRelativeL2 = 2e-2F;
 
 struct Dims {

@@ -65,7 +65,7 @@ constexpr uint32_t max_of(uint32_t a, uint32_t b) {
 // The uniform push size of every CB whose block is not a plain product of the block extents.  A CB pushed with two
 // different sizes would wrap its fifo, so where a stage needs fewer tiles than the block it leaves the tail unused.
 struct CbBlocks {
-    uint32_t nconst;    // cb_const: the masks, then the scale and zero tiles
+    uint32_t nconst;    // cb_const: the masks, then the scale, -1, identity and zero tiles
     uint32_t maxv;      // cb_vin
     uint32_t lvb;       // cb_load_vb
     uint32_t litem;     // cb_load_item
@@ -75,7 +75,7 @@ struct CbBlocks {
 
 constexpr CbBlocks cb_blocks(uint32_t Ct, uint32_t Kt, uint32_t Vb) {
     return {
-        kNumConstMasks * Ct * Ct + 2,
+        kNumConstMasks * Ct * Ct + 4,
         max_of(Ct, Kt) * Vb,
         max_of(
             2 * Ct * Kt + Ct * Vb + Kt * Vb + 1,  // stage-S reverse step
@@ -89,23 +89,23 @@ constexpr CbBlocks cb_blocks(uint32_t Ct, uint32_t Kt, uint32_t Vb) {
 // Tiles per work item of each block the backward keeps in its fp32 DRAM scratch.  Tinv, S_i and v_new are not among
 // them: they are the saved forward's A, h and v_new.
 struct ItemTiles {
-    uint32_t kcdt, p, vec, u, c, ds, dvnew;
+    uint32_t nkcdt, p, vec, u, c, ds, dvnew;
 };
 
 constexpr ItemTiles item_tiles(uint32_t Ct, uint32_t Kt, uint32_t Vt) {
-    return {Ct * Kt, Ct * Kt, 4 * Ct /* g, beta, Gamma, w */, Ct * Vt, Kt * Vt, Kt * Vt, Ct * Vt};
+    return {Ct * Kt, Ct * Kt, 4 * Ct /* g, beta, Gamma * I, w */, Ct * Vt, Kt * Vt, Kt * Vt, Ct * Vt};
 }
 
 // Tile index of each block's first item in the scratch, laid out block after block over the NI items, and its size.
 struct ScratchLayout {
-    uint32_t kcdt, p, vec, u, c, ds, dvnew, tiles;
+    uint32_t nkcdt, p, vec, u, c, ds, dvnew, tiles;
 };
 
 constexpr ScratchLayout scratch_layout(uint32_t NI, uint32_t Ct, uint32_t Kt, uint32_t Vt) {
     const ItemTiles item = item_tiles(Ct, Kt, Vt);
     ScratchLayout s{};
-    s.kcdt = 0;
-    s.p = s.kcdt + NI * item.kcdt;
+    s.nkcdt = 0;
+    s.p = s.nkcdt + NI * item.nkcdt;
     s.vec = s.p + NI * item.p;
     s.u = s.vec + NI * item.vec;
     s.c = s.u + NI * item.u;

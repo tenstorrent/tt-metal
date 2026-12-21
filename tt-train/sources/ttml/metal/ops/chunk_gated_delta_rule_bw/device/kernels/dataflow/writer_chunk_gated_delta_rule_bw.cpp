@@ -162,7 +162,7 @@ void kernel_main() {
     for (uint32_t p = 0; p < num_items; ++p) {
         const uint32_t wi = item_start + p;
 
-        write_tiles_by_row(cb_egr, sc_acc, SC_KCDT + wi * ST_KCDT, ST_KCDT, f32_tile, MAXBLK);
+        write_tiles_by_row(cb_egr, sc_acc, SC_NKCDT + wi * ST_NKCDT, ST_NKCDT, f32_tile, MAXBLK);
         write_tiles_by_row(cb_egr, sc_acc, SC_P + wi * ST_P, ST_P, f32_tile, MAXBLK);
         write_tiles_by_row(cb_egr, sc_acc, SC_VEC + wi * ST_VEC, ST_VEC, f32_tile, MAXBLK);
 

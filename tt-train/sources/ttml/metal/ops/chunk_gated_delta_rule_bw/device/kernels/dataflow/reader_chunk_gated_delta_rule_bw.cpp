@@ -27,9 +27,9 @@ constexpr auto strict_ones = [](uint32_t r, uint32_t, uint32_t& lo, uint32_t& hi
 constexpr auto upper_ones = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r, hi = n; };       // c >= r
 constexpr auto supper_ones = [](uint32_t r, uint32_t n, uint32_t& lo, uint32_t& hi) { lo = r + 1, hi = n; };  // c > r
 
-// The first cb_const block (the masks of stages P and S, then the scale and zero tiles), then the column-of-ones
-// tile.  build_cc zero-fills each mask block over the NoC; the single tiles get the same fill here, then only the
-// non-zero lanes are written.
+// The first cb_const block (the masks of stages P and S, then the scale, -1, identity and zero tiles), then the
+// column-of-ones tile.  build_cc zero-fills each mask block over the NoC; the single tiles get the same fill here,
+// then only the non-zero lanes are written.
 void build_early_constants(uint32_t scale_bits) {
     using chunk_gated_delta_rule_common::build_cc;
     constexpr uint32_t f32_tile = 32 * 32 * 4;
@@ -44,12 +44,19 @@ void build_early_constants(uint32_t scale_bits) {
     build_cc(cb_const, CST_SLT, Ct, strict_ones);
     build_cc(cb_const, CST_SUT, Ct, supper_ones);
 
-    // Scale tile: column 0 only, consumed as a stride-0 COL-broadcast vector so the compute kernel
+    // Scale and -1 tiles: column 0 only, consumed as stride-0 COL-broadcast vectors so the compute kernel
     // instantiates a single broadcast flavour.
     {
-        volatile tt_l1_ptr uint32_t* p = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbase + CST_SCALE * f32_tile);
+        const auto tile = [&](uint32_t idx) {
+            return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cbase + idx * f32_tile);
+        };
+        volatile tt_l1_ptr uint32_t* scale = tile(CST_SCALE);
+        volatile tt_l1_ptr uint32_t* neg_one = tile(CST_NEG_ONE);
+        volatile tt_l1_ptr uint32_t* ident = tile(CST_IDENT);
         for (uint32_t r = 0; r < 32; ++r) {
-            p[get_tilized_idx(r, 0)] = scale_bits;
+            scale[get_tilized_idx(r, 0)] = scale_bits;
+            neg_one[get_tilized_idx(r, 0)] = FP32_NEG_ONE_BITS;
+            ident[get_tilized_idx(r, r)] = FP32_ONE_BITS;
         }
     }
     cb_push_back(cb_const, NCONST_EARLY);
@@ -264,12 +271,12 @@ void kernel_main() {
                         sc_acc, dst, SC_U + wi * ST_U + vb * Vb, Vt, Ct, Vb, Ct, Vb, f32_tile);
                     dst += CtVb * f32_tile;
                     read_batched_rows_with_padding<false>(
-                        sc_acc, dst, SC_KCDT + wi * ST_KCDT, Ct, Kt, Ct, Kt, Ct, f32_tile);
+                        sc_acc, dst, SC_NKCDT + wi * ST_NKCDT, Ct, Kt, Ct, Kt, Ct, f32_tile);
                     dst += CtKt * f32_tile;
                     read_batched_rows_with_padding<false>(
                         sc_acc, dst, SC_C + wi * ST_C + vb * Vb, Vt, Kt, Vb, Kt, Vb, f32_tile);
                     dst += KtVb * f32_tile;
-                    noc_async_read(sc_acc.get_noc_addr(SC_VEC + wi * ST_VEC + 2 * Ct), dst, f32_tile);
+                    noc_async_read(sc_acc.get_noc_addr(SC_VEC + wi * ST_VEC + 2 * Ct), dst, f32_tile);  // Gamma * I
                     noc_async_read_barrier();
                     cb_push_back(cb_load_vb, LVB);
                 }

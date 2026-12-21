@@ -195,6 +195,53 @@ static __attribute__((noipa)) void mm_accum(
     }
 }
 
+// OUT[Mt,Nt] = X @ D + Y @ I + A[Mt,Kd] @ B[Kd,Nt], summed in DEST (a matmul adds into DEST; only the packer clears
+// it) and packed once.  D is one diagonal tile applied to every tile of the [Mt,Nt] block X, so X @ D scales X's
+// columns.  X and Y are in0 (SrcB), the side whose mantissa HiFi4 keeps whole; there is no packed intermediate.
+// The caller reserves OUT.
+static __attribute__((noipa)) void mm_sum(
+    uint32_t cbx,
+    uint32_t x0,
+    uint32_t cbd,
+    uint32_t d0,
+    uint32_t cby,
+    uint32_t y0,
+    uint32_t cba,
+    uint32_t a0,
+    uint32_t cbb,
+    uint32_t b0,
+    uint32_t cbo,
+    uint32_t Mt,
+    uint32_t Kd,
+    uint32_t Nt) {
+    reconfig_data_format(cbb, cba);
+    matmul_block_init(cba, cbb, 0, 1, 1, 1);
+    const uint32_t n = Mt * Nt;
+    for (uint32_t i = 0; i < n; i += DEST_LIMIT) {
+        uint32_t m = n - i;
+        if (m > DEST_LIMIT) {
+            m = DEST_LIMIT;
+        }
+        tile_regs_acquire();
+        for (uint32_t j = 0; j < m; ++j) {
+            const uint32_t t = i + j;
+            const uint32_t r = t / Nt;
+            const uint32_t c = t % Nt;
+            matmul_block(cbx, cbd, x0 + t, d0, j, 0, 1, 1, 1);
+            matmul_block(cby, cb_const, y0 + t, CST_IDENT, j, 0, 1, 1, 1);
+            for (uint32_t k = 0; k < Kd; ++k) {
+                matmul_block(cba, cbb, a0 + r * Kd + k, b0 + k * Nt + c, j, 0, 1, 1, 1);
+            }
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t j = 0; j < m; ++j) {
+            pack_tile<true>(j, cbo, i + j);
+        }
+        tile_regs_release();
+    }
+}
+
 // ---- elementwise blocks -------------------------------------------------
 // ONE function for all three binary ops (op: 0 = mul, 1 = add, 2 = sub).  The
 // op is a runtime argument on purpose: three template instantiations cost three
@@ -394,15 +441,21 @@ static __attribute__((noipa)) void egress_tr(uint32_t cbi, uint32_t i0, uint32_t
     tr_blk(cbi, cb_egr, i0, 0, Rt, Nt);
     cb_push_back(cb_egr, MAXBLK);
 }
-// The prep vector block: the g column at (cbg, g0), then beta, Gamma = exp(dc1)
-// and w out of cb_veca, gathered into one egress block in ST_VEC order.
+// The prep vector block: the g column at (cbg, g0), then beta, Gamma and w out of cb_veca, gathered into one egress
+// block in ST_VEC order.  Gamma's slot holds Gamma * I, the scan's block-diagonal decay operand, then zero tiles;
+// exp(dc1) passes through cb_sa, whose uniform push size is KtVb.
 static __attribute__((noipa)) void egress_vec4(uint32_t cbg, uint32_t g0) {
+    p_copy(cb_veca, cb_sa, VA_DC1, 1, 1, 1, KtVb, KtVb);  // Gamma = exp(dc1), in column 0
     cb_reserve_back(cb_egr, MAXBLK);
     COPY_BLK(cbg, cb_egr, g0, 0, Ct);
     COPY_BLK(cb_veca, cb_egr, VA_BETA, Ct, Ct);
-    EXP_BLK(cb_veca, cb_egr, VA_DC1, 2 * Ct, Ct);
+    mul_bcol(cb_const, cb_sa, cb_egr, CST_IDENT, 0, 2 * Ct, 1, 1, 0);
+    if constexpr (Ct > 1) {
+        ZERO_BLK(cb_egr, 2 * Ct + 1, Ct - 1);
+    }
     COPY_BLK(cb_veca, cb_egr, VA_W, 3 * Ct, Ct);
     cb_push_back(cb_egr, MAXBLK);
+    cb_pop_front(cb_sa, KtVb);
 }
 // dq / dk leave through cb_dqk: in the input dtype, or as fp32 planes under DQK_F32 (G > 1) that the host sums
 // before rounding once.  dg, dbeta and dh0 leave as exact fp32 through cb_egr (egress_f32): the writer rounds
@@ -483,15 +536,16 @@ void kernel_main() {
         build_L(cb_vecc, 0);
 
         // ---- Tinv ------------------------------------------------------
-        // The forward's A = (I + N)^-1, built there by its blocked inverse: read, never rebuilt.
+        // The forward's A = (I + N)^-1, built there by its blocked inverse: read, never rebuilt.  Negated, so the
+        // scan's dS update reads -kcd^T and sums all three of its terms in one DEST pass.
         p_mbc(cb_kb, cb_veca, cb_kc, 0, VA_BETA, Ct, Kt, 1, CtKt);
         cb_wait_front(cb_load_item, LITEM);
-        PCOPY(cb_load_item, cb_ca, 0, CtCt, CtCt);
+        p_mbc(cb_load_item, cb_const, cb_ca, 0, CST_NEG_ONE, Ct, Ct, 0, CtCt);  // -Tinv
         cb_pop_front(cb_load_item, LITEM);
 
         // ---- chunk_prep_products_block ---------------------------------
         p_mbc(cb_kc, cb_veca, cb_kc, 0, VA_GAMMA, Ct, Kt, 1, 0);
-        mm(cb_ca, cb_kc, cb_kd, 0, 0, Ct, Ct, Kt);  // kcd = Tinv @ U
+        mm(cb_ca, cb_kc, cb_kd, 0, 0, Ct, Ct, Kt);  // -kcd = -Tinv @ U
 
         // ---- intra_attn_block ------------------------------------------
         mmT(cb_ka, cb_kb, cb_cc, 0, 0, Ct, Kt, Ct);
@@ -505,7 +559,7 @@ void kernel_main() {
 
         // ---- store_prep_block ------------------------------------------
         // kcd^T and Gamma depend only on the item: stage them once here, not on every scan step.
-        egress_tr(cb_kd, 0, Ct, Kt);  // kcd^T
+        egress_tr(cb_kd, 0, Ct, Kt);  // -kcd^T
         egress_f32(cb_kb, 0, CtKt);   // P
         egress_vec4(cb_vecc, 0);      // g, beta, Gamma, w
         cb_pop_front(cb_vecc, 2 * Ct);
@@ -556,23 +610,23 @@ void kernel_main() {
             for (uint32_t i = 0; i < NC; ++i) {
                 constexpr uint32_t L_P = 0;
                 constexpr uint32_t L_U = CtKt;
-                constexpr uint32_t L_KCDT = CtKt + CtVb;
+                constexpr uint32_t L_NKCDT = CtKt + CtVb;
                 constexpr uint32_t L_C = 2 * CtKt + CtVb;
-                constexpr uint32_t L_GAMMA = 2 * CtKt + CtVb + KtVb;
+                constexpr uint32_t L_GAMMA_I = 2 * CtKt + CtVb + KtVb;
+                egress_f32(cb_sb, 0, KtVb);  // dS_{i+1}, which needs none of this step's loads
                 cb_wait_front(cb_load_vb, LVB);
-                egress_f32(cb_sb, 0, KtVb);  // dS_{i+1}
+                // dv_new = U + P @ dS.  Summed in DEST as U @ I + P @ dS it measured about 4% less accurate.
                 mm(cb_load_vb, cb_sb, cb_va, L_P, 0, Ct, Kt, Vb);
-                PADD(cb_load_vb, cb_va, cb_vb, L_U, 0, CtVb, CtVb);  // dv_new
-                egress_f32(cb_vb, 0, CtVb);
-                mm(cb_load_vb, cb_vb, cb_sa, L_KCDT, 0, Kt, Ct, Vb);
-                p_mbc(cb_sb, cb_load_vb, cb_sb, 0, L_GAMMA, Kt, Vb, 0, 0);
-                PADD(cb_sb, cb_load_vb, cb_sb, 0, L_C, KtVb, 0);
-                PSUB(cb_sb, cb_sa, cb_sb, 0, 0, KtVb, 0);
-
+                PADD(cb_load_vb, cb_va, cb_vb, L_U, 0, CtVb, CtVb);
                 cb_pop_front(cb_va, CtVb);
-                cb_pop_front(cb_vb, CtVb);
-                cb_pop_front(cb_sa, KtVb);
+                egress_f32(cb_vb, 0, CtVb);
+                // dS = dS @ (Gamma I) + C @ I + (-kcd^T) @ dv_new, in place
+                cb_reserve_back(cb_sb, KtVb);
+                mm_sum(
+                    cb_sb, 0, cb_load_vb, L_GAMMA_I, cb_load_vb, L_C, cb_load_vb, L_NKCDT, cb_vb, 0, cb_sb, Kt, Ct, Vb);
                 cb_pop_front(cb_load_vb, LVB);
+                blk_end(cb_sb, KtVb, 0);
+                cb_pop_front(cb_vb, CtVb);
             }
 
             if constexpr (HAS_H0) {

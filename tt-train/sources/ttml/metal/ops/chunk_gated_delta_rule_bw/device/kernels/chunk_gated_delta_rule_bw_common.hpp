@@ -74,7 +74,7 @@ constexpr uint32_t MAXBLK_G = kBlocks.maxblk_g;
 
 // Per-item strides of the scratch blocks, and of the saved forward's A / h / v_new.
 constexpr ItemTiles kItem = item_tiles(Ct, Kt, Vt);
-constexpr uint32_t ST_KCDT = kItem.kcdt;
+constexpr uint32_t ST_NKCDT = kItem.nkcdt;
 constexpr uint32_t ST_P = kItem.p;
 constexpr uint32_t ST_VEC = kItem.vec;
 constexpr uint32_t ST_U = kItem.u;
@@ -87,7 +87,7 @@ constexpr uint32_t ST_VNEW = CtVt;
 
 // Tile-index bases of the per-item blocks inside the f32 scratch tensor.
 constexpr ScratchLayout kScratch = scratch_layout(gB * gH * NC, Ct, Kt, Vt);
-constexpr uint32_t SC_KCDT = kScratch.kcdt;
+constexpr uint32_t SC_NKCDT = kScratch.nkcdt;
 constexpr uint32_t SC_P = kScratch.p;
 constexpr uint32_t SC_VEC = kScratch.vec;
 constexpr uint32_t SC_U = kScratch.u;
@@ -101,11 +101,13 @@ constexpr uint32_t DQK_BLK = DQK_F32 ? MAXBLK : MAXBLK_G;
 
 // cb_const block offsets (tiles).  The reader pushes two blocks: first the masks of stages P and S and the single
 // tiles, then the two masks only stage G reads, built after the reader has issued its stage-P loads.
-constexpr uint32_t CST_LT = 0;                // lower-triangular ones, diagonal included
-constexpr uint32_t CST_SLT = CtCt;            // strictly-lower ones (the decay-span operand of L)
-constexpr uint32_t CST_SUT = 2 * CtCt;        // strictly-upper ones (exclusive reverse cumsum)
-constexpr uint32_t CST_SCALE = 3 * CtCt;      // column 0 == scale (stride-0 COL vector)
-constexpr uint32_t CST_ZERO = CST_SCALE + 1;  // all zeros
+constexpr uint32_t CST_LT = 0;                   // lower-triangular ones, diagonal included
+constexpr uint32_t CST_SLT = CtCt;               // strictly-lower ones (the decay-span operand of L)
+constexpr uint32_t CST_SUT = 2 * CtCt;           // strictly-upper ones (exclusive reverse cumsum)
+constexpr uint32_t CST_SCALE = 3 * CtCt;         // column 0 == scale (stride-0 COL vector)
+constexpr uint32_t CST_NEG_ONE = CST_SCALE + 1;  // column 0 == -1 (stride-0 COL vector)
+constexpr uint32_t CST_IDENT = CST_SCALE + 2;    // the identity tile
+constexpr uint32_t CST_ZERO = CST_SCALE + 3;     // all zeros
 constexpr uint32_t NCONST_EARLY = CST_ZERO + 1;
 constexpr uint32_t CST_NSTRICT = NCONST_EARLY;    // -1 on the strictly-lower triangle
 constexpr uint32_t CST_UT = NCONST_EARLY + CtCt;  // upper-triangular ones, diagonal included
@@ -117,7 +119,7 @@ constexpr uint32_t VA_DECAY = 0;
 constexpr uint32_t VA_GAMMA = Ct;
 constexpr uint32_t VA_W = 2 * Ct;
 constexpr uint32_t VA_BETA = 3 * Ct;
-constexpr uint32_t VA_DC1 = 4 * Ct;  // stage P: dc1, every element log(Gamma); stage G: Gamma itself
+constexpr uint32_t VA_DC1 = 4 * Ct;  // stage P: dc1, column 0 log(Gamma); stage G: Gamma * I, then zero tiles
 static_assert(kNumVecASlots == 5, "cb_veca slot layout above assumes five column slots");
 
 // cb_vecb: the stage-G column accumulators, same wrap rule as cb_veca.
