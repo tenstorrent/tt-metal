@@ -1,0 +1,86 @@
+{
+ "used": [
+  {
+   "id": "K-83",
+   "how": "the rt profiler's gather_engine bookings on the gather sub-device are not timing: the engine's exposure was taken from device-clock stamps; SR.1's 'drain' numbers explained as this misbooking",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-331",
+   "how": "engine timeline from gather_hide.Stamps (history_gather.TRACE) instead of the rt profiler's sub-device records",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-596",
+   "how": "the test body lives in sr2_lib.py and is importlib.reload-ed by a thin test, so edits ran in the held process without a fresh load",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-598",
+   "how": "the record copy on dm_grid (SR.1's fix) measured again: 0.818 ms vs the 16-bit pack 1.441 at 4x2k@1M, as recorded",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-388",
+   "how": "per-op host ns taken as medians of 12 profiled runs, not one run",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-582",
+   "how": "paired, interleaved A/B (A B / B A by round) and IQR of the paired differences, not a single cell's verdict",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-289",
+   "how": "explained the 400 vs 480 slab rows (own slabs rounded to lcm(32, stripe / r)) behind the gate unit's failure; test fixed per side",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the rt profiler's per-call host bookkeeping paces the device: stamps taken inside profiled runs inflate gather-engine exposure ~4.6x (added DS41-602)",
+  "a 'single 8192' cell is ChunkDescriptor.single under PACKED=off; a one-segment GluedChunk under PACKED=on is a different path (SR.1's 1x8k)",
+  "ttnn.mesh_partition costs 0.20-0.27 ms host a call on the 8x4 (4 calls a packed chunk under bfp4_rows)",
+  "tests run by one gate at BRINGUP_CHUNK=8192 can hide chunk-size dependent geometry; the next gate ran them at the spec's 5120 (DS41-603)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no kernel / fork / padding change in SR.2: measurement only (results/SR.2_report.md section 7)"
+  }
+ ],
+ "cited_only": [
+  "DS41-602",
+  "DS41-603"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SR.2",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T21:02:28",
+  "head": "435f498381d",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.2.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.2_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SR.2.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/sr2_analyze.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/sr2_lib.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sr2_forensic.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py"
+  ]
+ }
+}

@@ -284,7 +284,7 @@ def test_owned_gather_served(mesh_device, monkeypatch):
     starts = [2 * chunk, 0, 3 * chunk]
     max_seq = 5 * chunk
     gen = torch.Generator().manual_seed(91)
-    S, U, locs = [], [], []
+    S, U, locs_of = [], [], {}
     slots, layers, row = [2, 0, 1], 2, 1  # (SR.1: every segment its own slot of one slab, a nonzero layer row)
     big = _slab(mesh, tables, max_seq, monkeypatch, len(starts), layers)
     try:
@@ -293,11 +293,14 @@ def test_owned_gather_served(mesh_device, monkeypatch):
             S.append(s)
             U.append(u)
             _fill(mesh, s, u, chunk, st + chunk, gen)  # (the history and the chunk's own write)
-        R = int(S[0].slab.rows)
-        locs = [history_gather.HistoryBuffer(mesh, R, None, True) for _ in starts]
+        # SR.2: each side's own slab rows. S binds an engine-style slab of crows rows; U's own slab is rounded up to
+        # lcm(32, stripe / r) rows (compressor.TtServedRows, DS41-289): 400 vs 480 at a 5120 chunk, equal at 8192
+        Rs = {"S": int(S[0].slab.rows), "U": int(U[0].slab.rows)}
+        locs_of = {t: [history_gather.HistoryBuffer(mesh, r, None, True) for _ in starts] for t, r in Rs.items()}
         own = [c.slab.host_rows() for c in S]  # [segment][owner q] -> [R, 320] records
         seen = {}
         for tag, caches in (("S", S), ("U", U)):
+            R, locs = Rs[tag], locs_of[tag]
             history_gather.new_chunk()
             for b in locs + [history_gather._buffer(mesh, caches[0].history_key)]:
                 _zero(b)  # (OV-162: nothing of the other side's records left)
@@ -318,7 +321,7 @@ def test_owned_gather_served(mesh_device, monkeypatch):
             assert torch.equal(a, b), f"owned: chip {d}: the history differs between served formats"
         print(f"[compress_kv_served] owned gather: {len(starts)} segments, {n} chips, S == U byte for byte, isolated")
     finally:
-        for b in locs:
+        for b in [b for ls in locs_of.values() for b in ls]:
             b.free()
         for c in S + U:
             c.free()
@@ -369,11 +372,11 @@ def test_engine_gather_served(mesh_device, monkeypatch):
                 d.write(t, a, a + chunk)
                 ttnn.deallocate(t)
         _fill(mesh, s, u, chunk, start + chunk, gen)
-        R = int(s.slab.rows)
         h = (start // chunk) * (s.stripe // RATIO)
         own = [s.slab.host_rows()]
         seen = {}
         for tag, c in (("S", s), ("U", u)):
+            R = int(c.slab.rows)  # (SR.2: each side's own slab rows, as the owned case: 400 vs 480 at a 5120 chunk)
             history_gather.new_chunk()
             single_gather.finish()
             for b in (single_gather._loc(mesh, R, 0), history_gather._buffer(mesh, c.history_key)):

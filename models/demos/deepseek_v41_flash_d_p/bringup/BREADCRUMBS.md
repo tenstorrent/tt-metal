@@ -1438,3 +1438,34 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - Fix (test only): `slab = c.served if c.fp8 else (c.slab or c.served)`. The bfp4 branch still decodes the records with
   bfp4_rows_decode. No model code changed, and no per-chunk value is touched.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SR.1L --spec $BRINGUP_SPEC --check`.
+
+## SR.2 (fix, attempt 1, 2026-12-21): forensic 4-bit vs 16-bit served compressed KV, measured; nothing changed
+- Verdict (results/SR.2_report.md): 4-bit is at parity or faster in every cell, so no model change (brief).
+  - Device is faster in all 5 cells (-0.36..-1.37 ms).
+  - Wall is faster beyond the spread at single@131k and 8x1k@1M, and at parity (0 inside the paired IQR) elsewhere.
+- Harness: tests/perf/test_sr2_forensic.py (thin; the body is sr2_lib.py, reloaded every run: DS41-596).
+  - Both formats' KV caches and states are allocated once, each in its switch, and run interleaved A B / B A.
+  - Program-cache misses are refused in the measured rounds.
+  - Wrappers note the record copy / 16-bit pack rows and label the gather_engine launches (region / drain / signal /
+    ready / derive).
+  - SR2_STAMPS adds the device-clock stamps pass (history_gather.TRACE + gather_hide.Stamps).
+  - SR2_STAMP_PROF=0 runs it without the profiler (DS41-602).
+  - Host analysis: tests/perf/sr2_analyze.py <dir> --stamps <dir>.
+- "Single 8192" here is ChunkDescriptor.single with PACKED=off (the single_gather path). SR.1's "1x8k" was a
+  one-segment GluedChunk on the packed path.
+- SR.1's "drain 1.23 vs 0.63" was the rt profiler's history_gather booking of gather_engine region programs (K-83:
+  layer 0's region reads 0.001-0.68 ms in either format). Stamped drains: 0.014 ms each at 4x2k@1M, both formats.
+- The one 4-bit-only cost: host time of ttnn.mesh_partition in packed_glued.GluedCall._compress (1.02 ms host a packed
+  chunk, 4 calls). Reported, not changed.
+- Raw data: /scratch/dnijemcevic/sr2/{base,stamps,stamps_noprof}; env /scratch/dnijemcevic/sr2/env.txt.
+- Per-chunk values (rule 20): none touched (no model code changed).
+- Re-run: `CMD="$(cat /scratch/dnijemcevic/sr2/env.txt) SR2_POS=131072,1024000
+  SR2_CELLS=4x2k|1024000,single|1024000,8x1k|1024000,4x2k|131072,single|131072 SR2_RUNS=12 SR2_WALLS=12
+  SR2_DIR=<dir> scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_sr2_forensic.py"` through `resident submit`; the stamps pass
+  adds SR2_RUNS=0 SR2_WALLS=0 SR2_STAMPS=12 SR2_STAMP_PROF=0. Gate: `PYTHONPATH=$PWD python -m
+  models.demos.common.bringup gate SR.2 --spec $BRINGUP_SPEC --check`.
+- Gate unit SR.2 (test_compress_kv_served at the spec's 5120 chunk, a fresh process) failed in two tests SR.1 had
+  only run at BRINGUP_CHUNK=8192 (DS41-603). Fix, test only: test_owned_gather_served and test_engine_gather_served
+  check each side (S engine slab, U own slab) with its own slab rows and its own record buffers. The comparison is
+  unchanged (S == U byte for byte on rows [0, h) of every owner). Unit: PASS (9 tests, 92 s).
