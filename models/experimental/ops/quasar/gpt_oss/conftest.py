@@ -120,6 +120,12 @@ def quasar_ops(monkeypatch):
         (ttnn.transformer, "scaled_dot_product_attention", quasar.transformer, "scaled_dot_product_attention"),
         (
             ttnn.transformer,
+            "chunked_scaled_dot_product_attention",
+            quasar.transformer,
+            "chunked_scaled_dot_product_attention",
+        ),
+        (
+            ttnn.transformer,
             "scaled_dot_product_attention_decode",
             quasar.transformer,
             "scaled_dot_product_attention_decode",

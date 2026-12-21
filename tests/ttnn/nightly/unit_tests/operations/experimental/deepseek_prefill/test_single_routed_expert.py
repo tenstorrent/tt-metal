@@ -18,13 +18,13 @@ from tracy import signpost
 import ttnn
 from tt_py_test_utils_common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.reference.deepseek_v3_config import DeepSeekV3Config
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_flash_config import DeepSeekV4FlashConfig
-from models.demos.deepseek_v3_d_p.reference.deepseek_v4_pro_config import DeepSeekV4ProConfig
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import FlashShape
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import ProShape
 from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.gpt_oss_120b_config import GptOss120BConfig
-from models.demos.deepseek_v3_d_p.reference.kimi_k2_7_config import KimiK27Config
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import Moe7168x2048
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
-from models.demos.deepseek_v3_d_p.reference.minimax_m2_7_config import MiniMaxM27Config
+from models.demos.deepseek_v3_d_p.tests.operator_shapes import Moe3072x1536
 from models.demos.deepseek_v3_d_p.reference.tt.moe.expert import (
     ACTIVATION_CLAMPED_SILU_GLU,
     ACTIVATION_SILU,
@@ -350,12 +350,12 @@ def to_dram_nd_sharded(tensor, mesh_device):
 # `extended` is retained for callers that still gate on it; the tests here run every model.
 SINGLE_EXPERT_MODELS = [
     ("dsv3", DeepSeekV3Config, False),
-    ("minimax_m27", MiniMaxM27Config, True),
+    ("moe_3072x1536", Moe3072x1536, True),
     ("glm_53", GLM53Config, True),
-    ("dsv4_pro", DeepSeekV4ProConfig, True),
-    ("dsv4_flash", DeepSeekV4FlashConfig, True),
+    ("dsv4_pro", ProShape, True),
+    ("dsv4_flash", FlashShape, True),
     ("gptoss_120b", GptOss120BConfig, True),
-    ("kimi_k2_7", KimiK27Config, True),
+    ("moe_7168x2048", Moe7168x2048, True),
 ]
 # Kimi K3 is deliberately absent: _isl_params below takes config.EMB_SIZE as the routed-expert K
 # axis, which holds only for models with no pre-projection. K3's LatentMoE projects 7168 -> 3584
@@ -397,7 +397,7 @@ _ISL_FUNCTIONAL_SWEEP = [251, 768, 3001]
 
 # Exhaustive sweep: the full range from empty to fully-packed
 _ISL_EXHAUSTIVE_SWEEP = [0, 128, 256, 512, 768, 1024, 2048, 4096, 5120]
-_ISL_EXHAUSTIVE_MODELS = ("kimi_k2_7", "glm_53")
+_ISL_EXHAUSTIVE_MODELS = ("moe_7168x2048", "glm_53")
 
 # Perf sweep: the exhaustive sweep plus 32/64/96 -- one to three tile-rows, below its first live
 # count -- so the perf gates also cover an expert that receives only a handful of tokens.
@@ -579,12 +579,12 @@ _DSV4_FLASH_DEEP_CAP_FRAC = (0.12, 0.12)
 # dropped-clamp perturbation at the partial scale, so bf4 runs only at the deep scale where
 # clamping dominates.
 _DSV4_CLAMP_CASES = [
-    pytest.param(DeepSeekV4ProConfig, 0.06, ttnn.bfloat8_b, 0.998, _DSV4_PARTIAL_CAP_FRAC, id="pro_partial-bf8"),
-    pytest.param(DeepSeekV4FlashConfig, 0.08, ttnn.bfloat8_b, 0.998, _DSV4_PARTIAL_CAP_FRAC, id="flash_partial-bf8"),
-    pytest.param(DeepSeekV4ProConfig, 0.12, ttnn.bfloat8_b, 0.99, _DSV4_PRO_DEEP_CAP_FRAC, id="pro_deep-bf8"),
-    pytest.param(DeepSeekV4FlashConfig, 0.15, ttnn.bfloat8_b, 0.99, _DSV4_FLASH_DEEP_CAP_FRAC, id="flash_deep-bf8"),
-    pytest.param(DeepSeekV4ProConfig, 0.12, ttnn.bfloat4_b, 0.97, _DSV4_PRO_DEEP_CAP_FRAC, id="pro_deep-bf4"),
-    pytest.param(DeepSeekV4FlashConfig, 0.15, ttnn.bfloat4_b, 0.97, _DSV4_FLASH_DEEP_CAP_FRAC, id="flash_deep-bf4"),
+    pytest.param(ProShape, 0.06, ttnn.bfloat8_b, 0.998, _DSV4_PARTIAL_CAP_FRAC, id="pro_partial-bf8"),
+    pytest.param(FlashShape, 0.08, ttnn.bfloat8_b, 0.998, _DSV4_PARTIAL_CAP_FRAC, id="flash_partial-bf8"),
+    pytest.param(ProShape, 0.12, ttnn.bfloat8_b, 0.99, _DSV4_PRO_DEEP_CAP_FRAC, id="pro_deep-bf8"),
+    pytest.param(FlashShape, 0.15, ttnn.bfloat8_b, 0.99, _DSV4_FLASH_DEEP_CAP_FRAC, id="flash_deep-bf8"),
+    pytest.param(ProShape, 0.12, ttnn.bfloat4_b, 0.97, _DSV4_PRO_DEEP_CAP_FRAC, id="pro_deep-bf4"),
+    pytest.param(FlashShape, 0.15, ttnn.bfloat4_b, 0.97, _DSV4_FLASH_DEEP_CAP_FRAC, id="flash_deep-bf4"),
 ]
 
 _DSV4_CLAMP_TOKENS = 512
@@ -637,7 +637,7 @@ _OVER_CAPACITY_OVERSHOOTS = [1, 100, 100_000]
 
 
 @pytest.mark.parametrize("count_overshoot", _OVER_CAPACITY_OVERSHOOTS, ids=lambda o: f"over-{o}")
-@pytest.mark.parametrize("model_name", ["glm_53", "kimi_k2_7"])
+@pytest.mark.parametrize("model_name", ["glm_53", "moe_7168x2048"])
 @pytest.mark.skipif(not is_blackhole(), reason="device-side count-aware sparsity is Blackhole-only")
 def test_single_routed_expert_over_capacity_count(device, model_name: str, count_overshoot: int):
     config = {name: cfg for name, cfg, _ in SINGLE_EXPERT_MODELS}[model_name]
