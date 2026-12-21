@@ -70,11 +70,7 @@ CASES = [
                 "mem": {"layout": "INTERLEAVED", "buffer": "DRAM", "shard": None},
             }
         ],
-        "notes": (
-            "GroupNorm3D: grid from determine_expected_group_norm_dram_grid_size (nvc=8); no "
-            "input_mask | QUASAR: group_norm use_welford TT_FATALs (groupnorm_device_operatio"
-            "n.cpp:191)"
-        ),
+        "notes": ("GroupNorm3D: grid from determine_expected_group_norm_dram_grid_size (nvc=8); no " "input_mask"),
         "id": "00_1x1x64x32_bf16_i-dram_e5b16b",
         "kernel_key": ["GroupNormMcastProgramFactory", False, False, True, True, False, False, True, True, True],
         "covers": {"models": ["ltx-2.3"], "merged_calls": 2, "sources": ["models/tt_dit/layers/normalization.py:1067"]},
