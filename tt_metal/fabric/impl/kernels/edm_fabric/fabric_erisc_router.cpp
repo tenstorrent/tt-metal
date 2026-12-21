@@ -171,6 +171,12 @@ and `router/router_receiver.hpp`.
 // role does its own part, and the ERISCs meet at the phase's end. The supported configurations are listed in
 // router/router_common.hpp; others fail to compile there.
 
+// A router runs from fabric bring-up to teardown, after the streaming profiler has stopped draining, so the
+// ERISC-KERNEL zone active_erisck.cc wraps around kernel_main would never reach a trace. Leaving it out saves 896 B in
+// the largest profiled router. The zone stays for every other active-ETH kernel, and for routers under the device
+// profiler.
+#define ACTIVE_ERISC_NO_STREAMING_KERNEL_ZONE
+
 #include "api/dataflow/dataflow_api.h"
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/router/router_init.hpp"
