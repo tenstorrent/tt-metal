@@ -177,7 +177,7 @@ FORCE_INLINE void prefetcher_finalize_block(PipeSender& snd, uint32_t bytes_per_
     snd.fifo_wr_ptr = next_wr_ptr;
 }
 
-#ifdef TT_TP_XPIPE
+#if defined(TT_TP_XPIPE) || defined(TT_TP_XPLANT)
 // (automatmul GCB11 prototype, host env TT_TP_XPIPE: pipelining across rounds) prefetcher_finalize_block in two
 // halves. The bookkeeping half (local SENT counters, the write cursor) runs at the round's end, so the next round's
 // poll sees this round's entries as taken (conservative: nothing is credited yet); the credit half (the remote
@@ -788,6 +788,11 @@ void kernel_main() {
                             }
                         };
 
+#ifdef TT_TP_XPLANT
+                        // (GCB11 race plant, host env TT_TP_XPLANT=1, never for use: this round is credited before
+                        // any of its data is written; the receivers' race check must fail)
+                        prefetcher_credit_block(snd, prefetcher_advance_block(snd, B * t_page_bytes_per_recv), noc_index);
+#endif
                         // Prologue: prime the pipe with the first up-to-2 chunk DMAs.
                         for (uint32_t c = 0; c < 2u && c < total_chunks_round; ++c) {
                             PROF_DECL_TS(t_p0);
@@ -892,6 +897,11 @@ void kernel_main() {
                             }
                         }
 
+#ifdef TT_TP_XPLANT
+                        noc_async_posted_writes_flushed();
+                        pages_sent_global += B;
+                        continue;
+#endif
 #ifdef TT_TP_XPIPE
                         xg += total_chunks_round;
                         if (total_chunks_round <= 2u && pages_sent_global + B < t_block_count) {

@@ -887,6 +887,9 @@ void TensorPrefetcherManager::build_and_launch_programs(
             if (const char* e = std::getenv("TT_TP_XPIPE"); e != nullptr && std::string(e) == "1") {
                 tp_defines.emplace("TT_TP_XPIPE", "1");
             }
+            if (const char* e = std::getenv("TT_TP_XPLANT"); e != nullptr && std::string(e) == "1") {
+                tp_defines.emplace("TT_TP_XPLANT", "1");  // (GCB11 race plant: credits ahead of the data)
+            }
             if (const char* e = std::getenv("TT_TP_PROF"); e != nullptr) {
                 uint32_t dst = 0, px = 0, py = 0;
                 TT_FATAL(std::sscanf(e, "%u,%u,%u", &dst, &px, &py) == 3, "TT_TP_PROF is dst_addr,x,y");
