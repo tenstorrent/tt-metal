@@ -10,14 +10,12 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/types.hpp"
 
-// The host plan of all_to_all_matmul: ring or line topology, geometry, send schedule, tail split and per-mesh
-// resources. Two memoized layers, each returned by const&:
+// The host plan of all_to_all_matmul: ring or line topology, geometry, send schedule and tail split. Two memoized layers, each returned by const&:
 //   mesh_topology   per (mesh id, mesh shape, cluster_axis, num_links, ring, core grid): routes, links, port cores
 //   solve_plan      per (topology, PlanInputs): geometry, send lists, slot work of every core of every chip
 namespace ttnn::operations::experimental::all_to_all_matmul {
@@ -39,7 +37,7 @@ constexpr uint32_t kTailMsplitHeads = 4;                // grouped path only (el
 constexpr uint32_t kTailMsplitPieces = 3;
 constexpr uint32_t kTailMsplitPrefetch = 2;
 constexpr uint32_t kASlotBudgetBytes = 384 * 1024;  // L1 for one compute core's landed head slots
-constexpr uint32_t kMaxHeadsPerCore = 8;            // arrival counters per compute core
+constexpr uint32_t kMaxHeadsPerCore = 8;            // head slots (arrival counters) per compute core
 constexpr uint32_t kMaxMatmulCores = 110;  // matmul di/dt cap per chip: head cores + idle cores taken as helpers
 constexpr uint32_t kMaxPacketHeaders = 12;          // packet header pool per data-movement RISC
 constexpr uint32_t kRopeStageTiles = 16;            // q-stem: compute cores' local rope copy, tiles per chunk
@@ -194,25 +192,7 @@ struct Plan {
 // than kMaxPacketHeaders, and on internal inconsistencies.
 const Plan& solve_plan(const MeshTopology& topology, const PlanInputs& inputs);
 
-// The caller-owned global semaphores a plan needs (all_to_all_matmul_resources makes them; zero-initialised): arrival
-// counters on topology.compute_cores, one per head slot; ready counters on the port cores, one per destination of a
-// port; and, in q-stem mode, one rope arrival counter on the port cores.
-struct ForwardSemaphoreCounts {
-    uint32_t arrival = 0;
-    uint32_t ready = 0;
-    uint32_t rope = 0;
-};
-ForwardSemaphoreCounts forward_semaphore_counts(const Plan& plan);
-// The port cores of every chip (topology.port_cells as merged rectangles).
+// The port cores of every chip (topology.port_cells as merged rectangles): the caller's ready_semaphore must cover them.
 tt::tt_metal::CoreRangeSet port_cores(const MeshTopology& topology);
-
-struct MeshSemaphoreAddrs {
-    uint32_t freed_addr = 0;  // row blocks: the port cores' "slots freed" counter (0 = one block)
-    std::vector<uint32_t> arrival_addrs;
-    std::vector<uint32_t> ready_addrs;
-    uint32_t rope_addr = 0;
-};
-// Splits AllToAllMatmulParams::semaphore_addresses (arrival, ready, then rope) by the plan's counts.
-MeshSemaphoreAddrs forward_semaphore_addrs(const std::vector<uint32_t>& addresses, const Plan& plan);
 
 }  // namespace ttnn::operations::experimental::all_to_all_matmul

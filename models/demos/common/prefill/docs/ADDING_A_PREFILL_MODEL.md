@@ -57,7 +57,7 @@ class MyModelAdapter(PrefillModelAdapter):
     l1_small_size: int = 0     # L1_SMALL carve-out at mesh-open (only if an op routes semaphores there)
     supports_dflash: bool = False  # may PREFILL_DFLASH=1 attach the DFlash drafter to this model? The
                                # drafter is a separate checkpoint targeting ONE architecture (today only
-                               # Kimi-K2.7), so leave it False unless a matching drafter exists.
+                               # Kimi-K3 with DSpark), so leave it False unless a matching drafter exists.
     supports_packed_forward: bool = False  # does the runtime implement prefill_forward (section 2.1)? Without
                                # it, a forward of several chunks runs prefill_chunk once per chunk.
     passes_indexer_indices: bool = False  # can a pipeline split hand indexer indices between ranks? Unless
@@ -332,13 +332,12 @@ lazily, so the common module never imports your model at load):
 
 ```python
 ADAPTER_PATHS = {
-    "deepseek_v3_d_p": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v3:DeepSeekV3Adapter",
-    "kimi_k2_7": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k2_7:KimiK27Adapter",
+    "kimi_k3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3:KimiK3Adapter",
     "my_model": "models.demos.my_model.tt.runners.adapters.my_model:MyModelAdapter",
 }
 ```
 
-`PREFILL_MODEL` selects it (default `deepseek_v3_d_p`). Under `tt-run` (which does not
+Set `PREFILL_MODEL` explicitly or through a manifest. Under `tt-run` (which does not
 propagate shell `PREFILL_*`), set it in the binding YAML's `global_env`. The same
 registry feeds the pytest `variant` fixture (`tests/conftest.py`), so the adapter is
 the single source of truth for both the runner and the tests.
