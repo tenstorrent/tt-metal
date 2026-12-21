@@ -241,6 +241,11 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
     kw.ochunk = epi_.ochunk;  // GCL4 (C8)
+    // NOB1 (DESIGN.md 2.110): no interleaved output blocks where build_mm2d_program refuses them: transpose_a (nob runs
+    // automatmul's in0 sender, transpose_a needs tt-metal's) and output chunks (one output block per core); as the bias
+    if (kw.tra || kw.ochunk) {
+        kw.nob = kw.nobw = kw.nob_min = 1;
+    }
     if (epi_.rm) {  // NAT12b: a row-major output: one output block per core, whole subblocks (pack_untilize_dest)
         kw.nob = kw.nob_min = kw.nobw = 1;
         kw.rem = false;
