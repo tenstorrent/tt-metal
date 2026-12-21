@@ -10,7 +10,9 @@ optionally wraps the model with LoRA adapters using :func:`ttml.formats.peft.lor
 projection on fused layers, as PEFT expects).
 
 ``check_hf`` runs every check that needs no device so a run fails fast on a bad request before opening hardware.
-``from_hf`` runs ``check_hf``, builds the model, loads its weights, and applies LoRA when requested.
+``from_hf`` validates arguments, ``config.json``, tensor-parallel constraints, and LoRA targets, builds the model,
+delegates safetensors validation and streaming weight placement to :func:`ttml.formats.hf.load`, and applies LoRA
+when requested.
 
     spec = ttml.models.check_hf(path, max_sequence_length=1024, lora=ttml.models.HfLora(("q_proj", "v_proj")))
     built = ttml.models.from_hf(path, max_sequence_length=1024, lora=...)   # after opening the device
@@ -129,23 +131,23 @@ def read_hf_config(hf_dir: str | os.PathLike) -> dict[str, Any]:
 def _llama_config(
     hf_config: Mapping[str, Any],
     max_sequence_length: int,
+    overrides: Mapping[str, Any] | None = None,
     *,
     override_model_type: bool = False,
-    **overrides: Any,
 ):
     from .llama import LlamaConfig
 
     if override_model_type:
         hf_config = {**hf_config, "model_type": "llama"}
-    return LlamaConfig.from_hf(hf_config, max_position_embeddings=max_sequence_length, **overrides)
+    return LlamaConfig.from_hf(hf_config, max_position_embeddings=max_sequence_length, **(overrides or {}))
 
 
 def _qwen3_config(
     hf_config: Mapping[str, Any],
     max_sequence_length: int,
+    overrides: Mapping[str, Any] | None = None,
     *,
     override_model_type: bool = False,
-    **overrides: Any,
 ):
     from .qwen3 import create_qwen3_config_from_hf
 
@@ -157,7 +159,7 @@ def _qwen3_config(
         fields["num_key_value_heads"] = fields["num_attention_heads"]
     if fields.get("rms_norm_eps") is None:
         fields["rms_norm_eps"] = 1e-6
-    return replace(create_qwen3_config_from_hf(SimpleNamespace(**fields), max_sequence_length), **overrides)
+    return replace(create_qwen3_config_from_hf(SimpleNamespace(**fields), max_sequence_length), **(overrides or {}))
 
 
 def _builtins() -> dict[str, _BuiltinHfModel]:
@@ -200,13 +202,14 @@ def _resolve_spec(
     tp_size: int | None = None,
     lora: HfLora | None = None,
     model_type: str | None = None,
+    overrides: Mapping[str, Any] | None = None,
     resolve_live_tp: bool = False,
     check_checkpoint: bool = True,
-    **overrides: Any,
 ) -> HfModelSpec:
     from ttml.formats import hf as hf_format, validate_positive_int
     from ttml.parallel import TPStrategy
 
+    overrides = overrides or {}
     validate_positive_int(max_sequence_length, what="max_sequence_length")
     if "max_position_embeddings" in overrides:
         raise ValueError("pass max_sequence_length instead of max_position_embeddings")
@@ -241,8 +244,8 @@ def _resolve_spec(
     config = entry.config(
         hf_config,
         max_sequence_length,
+        config_overrides,
         override_model_type=model_type is not None,
-        **config_overrides,
     )
     if tensor_parallel:
         if resolve_live_tp:
@@ -279,9 +282,9 @@ def check_hf(
         tp_size=tp_size,
         lora=lora,
         model_type=model_type,
+        overrides=overrides,
         resolve_live_tp=False,
         check_checkpoint=True,
-        **overrides,
     )
 
 
@@ -311,9 +314,9 @@ def from_hf(
         tp_strategy=tp_strategy,
         lora=lora,
         model_type=model_type,
+        overrides=overrides,
         resolve_live_tp=True,
         check_checkpoint=False,
-        **overrides,
     )
     entry = _builtins()[spec.model_type]
     base = entry.model(spec.config)
