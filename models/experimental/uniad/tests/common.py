@@ -3,9 +3,25 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import math
 import os
 import torch
+import torch.nn.functional as F
 from collections import OrderedDict
+
+# Correlation length of random BEV features, in cells (BEVFormer's tests use the same value,
+# models/experimental/bevformer/tests/common.py). Real BEV features are spatially smooth; with
+# white noise every bf16 error in a deformable-attention sample position becomes an O(1) change in
+# the sampled value, so the PCC measures the noise rather than the port.
+FEATURE_CELLS = 4
+
+
+def random_bev(bev_h=50, bev_w=50, batch_size=1, channels=256):
+    """A unit-variance BEV map ``(bev_h * bev_w, bs, C)``, smooth over ``FEATURE_CELLS`` cells, for
+    tests whose deformable attention samples a BEV embedding. Mirrors BEVFormer's ``random_bev``."""
+    coarse = torch.randn(batch_size, channels, math.ceil(bev_h / FEATURE_CELLS), math.ceil(bev_w / FEATURE_CELLS))
+    bev = F.interpolate(coarse, size=(bev_h, bev_w), mode="bilinear", align_corners=False)
+    return (bev / bev.std()).flatten(2).permute(2, 0, 1).contiguous()
 
 
 def load_torch_model(torch_model, layer="", model_location_generator=None):
