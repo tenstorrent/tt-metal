@@ -11,17 +11,8 @@
 //  - waits on helper arrivals (sems 4 / 7), on the head's freed word (bumped by gate_up_x_forwarder), and returns
 //    freed landing slots to the helper (flat_options::x_credit_sem there)
 
-// Flat expert x injector writer (an x primary relay's NCRISC). Its source is the helpers' tilized super-blocks (XR row
-// tiles x super_block_tiles K tiles, row tile major) in its landing rings (x read once by the helper relays:
-// super-block b from helper b % kXnh, x_injector_helper_writer.cpp): each of a super-block's x blocks ([XR x KBLK]
-// tiles, row tile major in the gate/up cores' x ring) goes out as XR unicast pieces into the rectangle's snake head,
-// once the whole super-block's ring slots are free there (the head's freed word); the gate/up cores forward it along
-// the snake (gate_up_core_reader.cpp / gate_up_x_forwarder.cpp). The head's XARR moves by a batch's pieces once its
-// writes are acknowledged. Named CT args (flat_options): XR = x_row_tiles (an x block's row tiles), TILE_BYTES =
-// x_tile_bytes, X_SLOTS = x_ring_xblocks, XARR_SEM = x_arrived_sem, KBLK = x_block_k_tiles, NUM_E = local_experts, NSB
-// = super_blocks_per_sub_block RT: 0 x ring address, 1 snake head xy, 2 the head's freed word address (here), 3 helper
-// 0 xy, 4 landing rings
-//     address, 5 landing slots, 6 helper 1 xy, 7.. the expert_schedule.hpp args
+// Runtime args: x ring address, snake head xy, freed word address, helper 0 xy,
+// landing ring address, slots per ring, helper 1 xy, then the expert schedule.
 #include "ttnn/cpp/ttnn/operations/experimental/moe_block/common/kernels/moe_block_args.hpp"
 #include <stdint.h>
 constexpr uint32_t kXnh = 2;  // the helper relays feeding a primary
