@@ -86,7 +86,10 @@ std::string scope_refusal(const Conv2dCall& call);
 // size less the reserve (l1_budgets), not the largest free block at the call: the two agree while L1 holds nothing
 // else, and the route does not depend on what is allocated when it is asked. A plan whose clusters would pack the
 // output into other shards than the native op returns it in is not the call's: the choice then has no plan and its
-// refusal says so (the ops that read a conv2d output take its shards for the native op's).
+// refusal says so (the ops that read a conv2d output take its shards for the native op's). Nor is a plan whose
+// kernels tell a launch's words in L1 from an earlier launch's by a nonce the call's while its launch is recorded
+// for replay (a trace being captured on the device, a command list being recorded): the host renews the nonce at
+// every launch it makes, and a replay is none of its own.
 PlanChoice plan_of_call(const Conv2dCall& call);
 
 // The static scope: the codegen conv2d takes the call and has a plan for it (every design has a program factory

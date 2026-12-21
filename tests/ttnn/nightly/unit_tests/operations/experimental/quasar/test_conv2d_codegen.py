@@ -1262,6 +1262,60 @@ def test_route_refuses_an_input_with_padded_channels(device):
     assert route["routes"], route
 
 
+RECORDED_LAUNCH = "the plan tells its launches apart by a nonce the host renews, and this launch is recorded for replay"
+# A call of each plan whose kernels read the launch's nonce, and the design the route gives it.
+NONCE_PLAN_CASES = {
+    "resnet50_layer1_conv3_b16": "LanesPlan",
+    "spans_in_place_4x4_16_64_19x51_b16": "SpansPlan",
+    "columns_two_sweeps_3x3_128_1024_7_b16": "ColumnsPlan",
+    "row_pass_3x3_128_128_28_b16_32x13": "PadPlan",
+}
+
+
+@quasar_only
+@pytest.mark.parametrize("name", list(NONCE_PLAN_CASES))
+def test_route_gives_a_recorded_launch_no_plan_with_a_nonce(device, name):
+    """A replay launches recorded commands with the runtime arguments of the recording, the launch's nonce among
+    them, so the words that one replay left in L1 would pass for the next one's. While a command list is recorded
+    the route gives a call whose plan carries a nonce no plan (the call is the native op's), and gives it its plan
+    again once the recording has ended."""
+    skip_unless_device_of(name)
+    design = NONCE_PLAN_CASES[name]
+
+    def route_of():
+        arguments, *_ = build(name, device)
+        route = codegen_route(**query_arguments(arguments))
+        free_input(arguments)
+        return route
+
+    route = route_of()
+    assert route["routes"] and route["design"] == design, route
+    builder = ttnn.CommandListBuilder(device)
+    try:
+        with builder:
+            recorded = route_of()
+    finally:
+        builder.deallocate()
+    assert not recorded["routes"] and recorded["design"] is None, recorded
+    assert recorded["scope_refusal"] == "" and recorded["plan_refusal"] == RECORDED_LAUNCH, recorded
+    route = route_of()
+    assert route["routes"] and route["design"] == design, route
+
+
+@quasar_only
+def test_route_keeps_a_plan_without_a_nonce_for_a_recorded_launch(device):
+    """A plan whose kernels read no nonce is the call's while a command list is recorded too."""
+    route = codegen_route(**_small_call(device))
+    assert route["routes"] and route["design"] == "Plan", route
+    builder = ttnn.CommandListBuilder(device)
+    try:
+        with builder:
+            recorded = codegen_route(**_small_call(device))
+    finally:
+        builder.deallocate()
+    assert recorded["routes"] and recorded["design"] == "Plan", recorded
+
+
 @quasar_only
 def test_route_refuses_a_window_wider_than_the_padded_input(device):
     """A 3x3 window at stride 2 over a 2x2 input without padding has no output, not one cropped window: the call stays

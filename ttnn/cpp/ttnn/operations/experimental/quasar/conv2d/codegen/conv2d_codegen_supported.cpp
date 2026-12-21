@@ -10,6 +10,7 @@
 
 #include <tt-metalium/data_formats/bfloat16.hpp>
 #include <tt-metalium/data_formats/data_format.hpp>
+#include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/memory/tensor/tensor_types.hpp>
@@ -19,6 +20,7 @@
 #include <fmt/format.h>
 #include <tt-logger/tt-logger.hpp>
 
+#include "ttnn/device_operation_detail.hpp"
 #include "ttnn/operations/conv/conv2d/conv2d_utils.hpp"
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/core/to_dtype/to_dtype_op.hpp"
@@ -868,6 +870,40 @@ PlanChoice with_the_native_output(const Conv2dCall& c, PlanChoice choice) {
     return choice;
 }
 
+// Whether what the device launches now is recorded to be launched again: a trace is being captured on one of the
+// device's command queues, or a command list is being recorded on this thread. A replay launches the recorded
+// commands as they are, so every kernel gets the runtime arguments of the recording again.
+bool launch_is_recorded(tt::tt_metal::distributed::MeshDevice& device) {
+    if (ttnn::device_operation::detail::is_recording_command_list()) {
+        return true;
+    }
+    for (std::uint8_t cq = 0; cq < device.num_hw_cqs(); ++cq) {
+        if (device.mesh_command_queue(cq).trace_id().has_value()) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// A plan whose kernels tell a launch's words in L1 from an earlier launch's by the launch's nonce: the marks of a
+// stream and the ready words and counts beside it (LANES, SPANS, COLUMNS), and the ready words of PADGRID's row pass.
+bool carries_launch_nonce(const Plan& plan) {
+    return plan.kind == PlanKind::Lanes || plan.kind == PlanKind::Spans || plan.kind == PlanKind::Columns ||
+           (plan.kind == PlanKind::Pad && plan.geo.in_untilize);
+}
+
+// Such a plan is no plan of a launch that is recorded: the host renews the nonce at every launch it makes, and a
+// replay is none of its own. The words that one replay left in L1 would pass for the next one's: a ready word ahead
+// of the rows it stands for, a mark ahead of its tiles. The call is the native op's.
+constexpr const char* kLaunchRecorded =
+    "the plan tells its launches apart by a nonce the host renews, and this launch is recorded for replay";
+PlanChoice for_this_launch(const Conv2dCall& c, PlanChoice choice) {
+    if (choice.plan.has_value() && carries_launch_nonce(*choice.plan) && launch_is_recorded(*call_device(c))) {
+        return {std::nullopt, kLaunchRecorded};
+    }
+    return choice;
+}
+
 // The plan the rule gives the call for the L1 that is free below the tensors L1 holds now, before the op puts its own
 // there, among the plans of a smaller footprint than `route_plan`: the rule's footprint counts the op's own tensors,
 // so such a plan's program ends below them wherever the allocator puts them.
@@ -878,12 +914,14 @@ PlanChoice plan_below_l1_tensors(const Conv2dCall& c, const Plan& route_plan) {
     const i64 budget = std::min(l1_below_tensors(call_device(c)) + input_bytes, route_plan.footprint_bytes() - 1);
     inputs.l1_budget = std::min(inputs.l1_budget, budget);
     inputs.host_l1_budget = std::min(inputs.host_l1_budget, budget);
-    return with_the_native_output(c, plan_of(inputs));
+    return for_this_launch(c, with_the_native_output(c, plan_of(inputs)));
 }
 
 }  // namespace
 
-PlanChoice plan_of_call(const Conv2dCall& c) { return with_the_native_output(c, plan_of(plan_inputs_of(c))); }
+PlanChoice plan_of_call(const Conv2dCall& c) {
+    return for_this_launch(c, with_the_native_output(c, plan_of(plan_inputs_of(c))));
+}
 
 bool supported_by_codegen(const Conv2dCall& call) {
     if (!scope_refusal(call).empty()) {
