@@ -199,7 +199,7 @@ tt::umd::SocDescriptor with_dram_harvesting_mask(const metal_SocDescriptor& live
     chip_info.harvesting_masks = live.harvesting_masks;
     chip_info.harvesting_masks.dram_harvesting_mask = dram_harvesting_mask;
     return tt::umd::SocDescriptor(
-        std::make_shared<const tt::umd::SocArchDescriptor>(live.device_descriptor_file_path), chip_info);
+        std::make_shared<const tt::umd::SocArchDescriptor>(live.get_dram_metadata_yaml_path()), chip_info);
 }
 
 }  // namespace
@@ -287,7 +287,7 @@ TEST_F(DramSubchannelHelperFixture, MpfePortFollowsPhysicalChannelWhenDramIsHarv
     chip_info.harvesting_masks = soc_desc.harvesting_masks;
     chip_info.harvesting_masks.dram_harvesting_mask = 0x2;
     const tt::umd::SocDescriptor harvested_umd(
-        std::make_shared<tt::umd::SocArchDescriptor>(soc_desc.device_descriptor_file_path), chip_info);
+        std::make_shared<tt::umd::SocArchDescriptor>(soc_desc.get_dram_metadata_yaml_path()), chip_info);
     const metal_SocDescriptor harvested(harvested_umd, tt::BoardType::UNKNOWN, kPreRelocationTelemetry);
 
     // MPFE port of logical y = 0, 1, 2 per bank. Pre-relocation, y = 0, 1, 2 are subchannels 2, 1, 0 on channels 0

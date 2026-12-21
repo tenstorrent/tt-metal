@@ -3,7 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """DeepSeek-V4 Heavily Compressed Attention (TTNN prefill).
-Mirrors ``DeepseekV4Attention`` in ``reference/deepseek_v4/modeling_deepseek_v4.py``.
+Mirrors ``DeepseekV4Attention`` in ``reference/attention_ops.py``.
 
 The attention core it runs on lives in ``v4_attention_base.py``; what is here is HCA's own compressed-cache
 append, which has to place entries at offsets that are not tile-aligned."""
