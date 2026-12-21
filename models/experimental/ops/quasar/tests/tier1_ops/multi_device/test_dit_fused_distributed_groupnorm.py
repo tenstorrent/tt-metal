@@ -79,11 +79,12 @@ CASES = [
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
             "efault 1e-5 | shrink: mesh [1, 4] -> [1, 2], ring 4 -> 2 (ring size is a numeric"
-            " CT arg) | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm welf"
-            "ord TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no Qua"
-            "sar guard. fp32_dest_acc_en=true is required (factory :188) | multi-device: stat"
-            "s all-gather over fabric (ring>1); needs persistent_output_buffer from create_st"
-            "ats_buffer"
+            " CT arg) | QUASAR: not ported. It builds legacy DataMovementKernels, which Quasa"
+            "r refuses, and its compute kernel welford_groupnorm.cpp has no Quasar fixes (ttn"
+            "n.group_norm welford runs welford_groupnorm_metal2.cpp / welford_groupnorm_shard"
+            "ed_v2.cpp). fp32_dest_acc_en=true is required (factory :188) | multi-device: sta"
+            "ts all-gather over fabric (ring>1); needs persistent_output_buffer from create_s"
+            "tats_buffer"
         ),
         "id": "00_1x1x64x32_bf16_i-dram_mesh1x2_bb6b70",
         "kernel_key": ["DitFusedDistributedGroupnormProgramFactory", True, True, True, True, True, True, False, "silu"],
@@ -152,11 +153,12 @@ CASES = [
         "notes": (
             "DistributedGroupNorm fused path (H sharded on cluster_axis); eps assumed torch d"
             "efault 1e-5 | shrink: mesh [1, 4] -> [1, 2], ring 4 -> 2 (ring size is a numeric"
-            " CT arg) | QUASAR RISK: reuses stock welford_groupnorm.cpp (ttnn.group_norm welf"
-            "ord TT_FATALs on Quasar, groupnorm_device_operation.cpp:191); this op has no Qua"
-            "sar guard. fp32_dest_acc_en=true is required (factory :188) | multi-device: stat"
-            "s all-gather over fabric (ring>1); needs persistent_output_buffer from create_st"
-            "ats_buffer"
+            " CT arg) | QUASAR: not ported. It builds legacy DataMovementKernels, which Quasa"
+            "r refuses, and its compute kernel welford_groupnorm.cpp has no Quasar fixes (ttn"
+            "n.group_norm welford runs welford_groupnorm_metal2.cpp / welford_groupnorm_shard"
+            "ed_v2.cpp). fp32_dest_acc_en=true is required (factory :188) | multi-device: sta"
+            "ts all-gather over fabric (ring>1); needs persistent_output_buffer from create_s"
+            "tats_buffer"
         ),
         "id": "01_1x1x64x32_bf16_i-dram_mesh1x2_02aade",
         "kernel_key": ["DitFusedDistributedGroupnormProgramFactory", True, True, True, True, True, True, False, None],
