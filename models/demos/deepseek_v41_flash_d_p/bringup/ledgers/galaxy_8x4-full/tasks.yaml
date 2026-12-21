@@ -4896,6 +4896,7 @@ tasks:
       lgp_paths_on: == 1
       lgp_bsel_mismatches: == 0
   ab_off: measure
+  ab_mode: full
 - id: KC.2
   title: 'OWNER 2026-12-21: the fused KV compressor at the 5120 chunk: the last accuracy rung and the decode contract with COMPRESSOR_FUSED on (KC.1''s gate covers
     the 8192 chunk; one load per chunk, F283)'
