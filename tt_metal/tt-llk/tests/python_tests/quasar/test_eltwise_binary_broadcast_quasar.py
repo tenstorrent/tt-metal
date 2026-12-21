@@ -363,6 +363,10 @@ def test_eltwise_binary_broadcast_quasar(
     ), "Assert against golden failed"
 
 
+# The compile-time build changes the tile shape, not the input size, so the first input dimensions of each tile shape are enough.
+MATH_TILE_SHAPE_INPUT_DIMS = 3
+
+
 @pytest.mark.quasar
 @parametrize(
     formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float32)],
@@ -374,21 +378,17 @@ def test_eltwise_binary_broadcast_quasar(
         for fidelity in binary_broadcast_math_fidelities(formats, mathop)
         if fidelity in (MathFidelity.LoFi, MathFidelity.HiFi3)
     ],
-    dest_sync=[DestSync.Half],
-    unpack_to_dest=[False],
     tile_dimensions=lambda formats, broadcast_type: binary_broadcast_tile_dimensions(
         formats, broadcast_type, is_perf=False
     ),
     input_dimensions=runtime(
-        lambda dest_acc, dest_sync, tile_dimensions: binary_broadcast_input_dimensions(
-            dest_acc, dest_sync, tile_dimensions, is_perf=False
-        )[:3]
+        lambda dest_acc, tile_dimensions: binary_broadcast_input_dimensions(
+            dest_acc, DestSync.Half, tile_dimensions, is_perf=False
+        )[:MATH_TILE_SHAPE_INPUT_DIMS]
     ),
     acc_to_dest=lambda input_dimensions, tile_dimensions: binary_broadcast_acc_to_dest_modes(
         input_dimensions, tile_dimensions
     ),
-    run_types=[[PerfRunType.L1_TO_L1]],
-    loop_factor=[1],
 )
 def test_eltwise_binary_broadcast_math_tile_shape_quasar(
     formats,
@@ -396,13 +396,9 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
     mathop,
     broadcast_type,
     math_fidelity,
-    dest_sync,
-    unpack_to_dest,
     tile_dimensions,
     input_dimensions,
     acc_to_dest,
-    run_types,
-    loop_factor,
 ):
     """The functional test with the math thread's tile shape built in at compile time, as the perf builds do, checked against the same golden."""
     test_eltwise_binary_broadcast_quasar(
@@ -411,12 +407,12 @@ def test_eltwise_binary_broadcast_math_tile_shape_quasar(
         mathop,
         broadcast_type,
         math_fidelity,
-        dest_sync,
-        unpack_to_dest,
-        tile_dimensions,
-        input_dimensions,
-        acc_to_dest,
-        run_types,
-        loop_factor,
+        dest_sync=DestSync.Half,
+        unpack_to_dest=False,
+        tile_dimensions=tile_dimensions,
+        input_dimensions=input_dimensions,
+        acc_to_dest=acc_to_dest,
+        run_types=[PerfRunType.L1_TO_L1],
+        loop_factor=1,
         compile_time_math_shape=True,
     )
