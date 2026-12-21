@@ -93,8 +93,10 @@ inline void llk_unpack_AB_reduce_uninit(const std::uint32_t operandA) {
  * @tparam reduce_dim: Sets the reduce dimension, values = [REDUCE_ROW, REDUCE_COL, REDUCE_SCALAR]
  * @param operandA: The srcA operand circular buffer identifier
  * @param operandB: The srcB operand circular buffer identifier
- * @param tile_index_a: The L1 index in the input DFB to read from, tile_index_a -> UNPACKER0 -> SRCA
- * @param tile_index_b: The L1 index in the input DFB to read from, tile_index_b -> UNPACKER1 -> SRCB
+ * @param tile_index_a: Position of the tile within this consumer's operandA batch; scaled by the ring stride.
+ *        tile_index_a -> UNPACKER0 -> SRCA
+ * @param tile_index_b: Position of the tile within this consumer's operandB batch; scaled by the ring stride.
+ *        tile_index_b -> UNPACKER1 -> SRCB
  *        (for REDUCE_ROW SUM/AVG the operands are swapped, see @ref reduce_swaps_operands:
  *        tile_index_a -> UNPACKER1 -> SRCB, tile_index_b -> UNPACKER0 -> SRCA)
  *
@@ -128,12 +130,16 @@ inline void llk_unpack_AB_reduce(
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_a, "unpack_AB_reduce operandA");
     LLK_DFB_ASSERT_MY_CONSUMER(local_dfb_interface_b, "unpack_AB_reduce operandB");
 
+    // Consecutive tiles of a batch are stride_size_tiles entries apart, as in llk_unpack_AB and llk_unpack_A: on a
+    // STRIDED ring read by several compute threads, the next tile of this thread is that many entries on.
     const std::uint32_t l1_tile_index_a = dfb_ring_entry(
         local_dfb_interface_a,
-        local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx + tile_index_a);
+        local_dfb_interface_a.tc_slots[local_dfb_interface_a.tc_idx].rd_entry_idx +
+            tile_index_a * local_dfb_interface_a.stride_size_tiles);
     const std::uint32_t l1_tile_index_b = dfb_ring_entry(
         local_dfb_interface_b,
-        local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx + tile_index_b);
+        local_dfb_interface_b.tc_slots[local_dfb_interface_b.tc_idx].rd_entry_idx +
+            tile_index_b * local_dfb_interface_b.stride_size_tiles);
 
     WAYPOINT("UABW");
     _llk_unpack_reduce_<pool_type, reduce_dim>(l1_tile_index_a, l1_tile_index_b, tensor_shape);
