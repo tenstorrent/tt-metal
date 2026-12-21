@@ -29,8 +29,9 @@ A job may carry conditioning inputs by asset file name (`c2s_bench_jobs`): `imag
 fl2va) or `references` (a list of `{"image": name}`, `{"video": name, "with_audio": bool}`, `{"audio": name}`;
 ref2va), resolved against `assets_dir`. They are loaded as the repo's flash and PDD benches load them (PIL
 images, `reference_from_video_file`, `decode_reference_audio`) and passed to the pipeline with the job's height
-and width and no `aspect_ratio` (the pipeline's rule with a keyframe). A C2S mode other than `off` still serves
-t2va only (the pipeline refuses the inputs); mode off runs every task.
+and width and no `aspect_ratio` (the pipeline's rule with a keyframe). A C2S mode other than `off` serves t2va
+and fl2va (the keyframe anchors ride along at every stage grid; the pipeline refuses references and keyframes in
+mode `fixed_grid`); mode off runs every task.
 
 `defaults["pipeline"]` picks the pipeline of the process (one per process): `class` base | turbo | hyperflow |
 fast | flash | pdd, `task` (t2va serves t2va and fl2va jobs, ref2va the references jobs; left out it follows the
@@ -38,8 +39,9 @@ jobs, and a file mixing the two families is refused), `lora_path` and `lora_stre
 `vsa_sparsity` for fast (0 = dense), `flash_path` (flash: the hub snapshot holding `fl2va_bf16` / `ref2va_bf16`),
 `pdd_export_dir` (pdd, ref2va only), `env` (variables set before the build, e.g. MINIMAX_H3_DIT_FSDP), and the
 `create_pipeline` kwargs `sol_config`, `bucket_ladder`, `dynamic_length`, `trace_denoise`, `bucket_denoise`,
-`max_sequence_length`, `dit_fsdp`, `coresident`, `warmup` (`_pipeline_spec`). flash and pdd run mode off only
-(the pipeline code has no C2S class for them yet; the loader refuses other modes).
+`max_sequence_length`, `dit_fsdp`, `coresident`, `warmup` (`_pipeline_spec`). pdd runs mode off only (the
+pipeline code has no C2S class for it yet; the loader refuses other modes); flash runs every mode through
+`MiniMaxH3C2SFlashPipeline`.
 
 Before the pipeline is built the harness names the converted-weight cache entry the class will look up
 (`c2s_bench_jobs.cache_check`: task, FSDP, adapter / partition / export digest, VSA) and fails unless it is
@@ -89,16 +91,13 @@ from ....pipelines.minimax_h3.packing_ref2va import (
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import MODEL_NAME, resolve_mesh_preset
 from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import (
     MiniMaxH3C2SFastPipeline,
+    MiniMaxH3C2SFlashPipeline,
     MiniMaxH3C2SHyperFlowPipeline,
     MiniMaxH3C2SMixin,
     MiniMaxH3C2SPipeline,
     MiniMaxH3C2STurboPipeline,
 )
-from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import (
-    FLASH_DEFAULT_FORWARDS,
-    FLASH_SUBFOLDERS,
-    MiniMaxH3FlashPipeline,
-)
+from ....pipelines.minimax_h3.pipeline_minimax_h3_flash import FLASH_SUBFOLDERS
 from ....pipelines.minimax_h3.pipeline_minimax_h3_pdd import MiniMaxH3PDDPipeline
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
 from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV
@@ -184,31 +183,24 @@ _PIPELINE_PLAIN_KEYS = (
 assert _PIPELINE_PLAIN_KEYS == c2s_bench_jobs.PIPELINE_PLAIN_KEYS, "c2s_bench_jobs.PIPELINE_PLAIN_KEYS is out of date"
 
 
-class MiniMaxH3C2SFlashBenchPipeline(MiniMaxH3C2SMixin, MiniMaxH3FlashPipeline):
-    """`MiniMaxH3FlashPipeline` (the HyperFlow H3 Flash checkpoint: 7 sigma points = its 6-forward grid, its own
-    partition per task) with the C2S hooks for the time marks and the report. Mode off only: the pipeline code has
-    no C2S class for it, so the job loader refuses the other modes (`c2s_bench_jobs.C2S_CLASSES`)."""
-
-    def _c2s_default_num_inference_steps(self) -> int:
-        return FLASH_DEFAULT_FORWARDS + 1
-
-
 class MiniMaxH3C2SPDDBenchPipeline(MiniMaxH3C2SMixin, MiniMaxH3PDDPipeline):
     """`MiniMaxH3PDDPipeline` (a FastVideo PDD ref2va student: the export's forwards + 1 sigma points, its own
-    `transformer_ref`, VSA from its contract) with the C2S hooks for the time marks and the report. Mode off only,
-    as for Flash."""
+    `transformer_ref`, VSA from its contract) with the C2S hooks for the time marks and the report. Mode off only:
+    the pipeline code has no C2S class for it, so the job loader refuses the other modes
+    (`c2s_bench_jobs.C2S_CLASSES`)."""
 
     def _c2s_default_num_inference_steps(self) -> int:
         return self.pdd.num_forwards + 1
 
 
 # The pipeline class per defaults["pipeline"]["class"]; the adapter classes take "lora_path" and "lora_strength".
+# Flash is the pipeline module's own C2S class (7 sigma points = the 6-forward grid, its partition per task).
 _PIPELINE_CLASSES = {
     "base": MiniMaxH3C2SPipeline,
     "turbo": MiniMaxH3C2STurboPipeline,
     "hyperflow": MiniMaxH3C2SHyperFlowPipeline,
     "fast": MiniMaxH3C2SFastPipeline,
-    "flash": MiniMaxH3C2SFlashBenchPipeline,
+    "flash": MiniMaxH3C2SFlashPipeline,
     "pdd": MiniMaxH3C2SPDDBenchPipeline,
 }
 assert tuple(_PIPELINE_CLASSES) == c2s_bench_jobs.PIPELINE_CLASSES, "c2s_bench_jobs.PIPELINE_CLASSES is out of date"
