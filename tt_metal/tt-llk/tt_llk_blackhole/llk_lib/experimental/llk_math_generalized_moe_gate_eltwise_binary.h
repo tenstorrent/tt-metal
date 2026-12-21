@@ -30,7 +30,7 @@ namespace hal_lib
 {
 namespace generalized_moe_gate
 {
-// Replay range of the DEST -> SrcA face reload (production: replay_buf_offset, 5).
+// Replay range of the DEST -> SrcA face reload: one stall and four four-row MOVD2A.
 inline constexpr hal::replay::BufferRange REPLAY_RELOAD {ckernel::math::replay_buf_offset, 5};
 
 // Eight SrcA rows into Dest, the MOP's copy op.
@@ -113,7 +113,7 @@ inline void generalized_moe_gate_eltwise_binary_configure_mop(const std::uint32_
 
     // TODO: Probably not worth it to use a replay buffer/mop for this
     // Just hardcode the math ops in _llk_math_generalized_moe_gate_eltwise_binary_ since we only have 1 face
-    // TT_OP_ELW{ADD,SUB,MUL}(0, acc_to_dest (0 for ELWMUL), p_elwise::SRCB_NO_BCAST, addr_mod, dst_math_offset)
+    // The MOP's math op: ELWADD, ELWSUB or ELWMUL into Dest at dst_math_offset, no SrcB broadcast, sources kept.
     static_assert(
         (eltwise_binary_type == EltwiseBinaryType::ELWADD) || (eltwise_binary_type == EltwiseBinaryType::ELWSUB) ||
             (eltwise_binary_type == EltwiseBinaryType::ELWMUL),
@@ -122,7 +122,7 @@ inline void generalized_moe_gate_eltwise_binary_configure_mop(const std::uint32_
     constexpr fpu::EltwiseOperation operation = (eltwise_binary_type == EltwiseBinaryType::ELWADD)   ? fpu::EltwiseOperation::Add
                                                 : (eltwise_binary_type == EltwiseBinaryType::ELWSUB) ? fpu::EltwiseOperation::Subtract
                                                                                                      : fpu::EltwiseOperation::Multiply;
-    // acc_to_dest is the raw ELW dest-accumulate bit (0/1, asserted above), as production passes it; ELWMUL passes 0.
+    // acc_to_dest is the one-bit ELW dest-accumulate field (asserted above); ELWMUL always overwrites Dest.
     const fpu::DestWriteMode dest_write =
         (eltwise_binary_type == EltwiseBinaryType::ELWMUL) ? fpu::DestWriteMode::Overwrite : static_cast<fpu::DestWriteMode>(acc_to_dest);
     const std::uint32_t math_op = fpu::MatrixUnit.operation().eltwise(fpu::Eltwise {

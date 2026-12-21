@@ -55,7 +55,7 @@ inline void _llk_pack_rows_mop_config_(const std::uint32_t num_rows)
     constexpr std::uint32_t last_row = packer.transfer(hal::pack::Transfer {
         .address_modifier = hal::AddressModifier::AddrMod1, .interfaces = hal::pack::ReadInterfaces::Row0, .boundary = hal::pack::TileBoundary::Last});
 
-    // Outer count is 1, so the last-inner op is never issued (production leaves it equal to the loop op).
+    // Outer count is 1, so the last-inner op is never issued and is left equal to the loop op.
     hal::mop::program(hal::mop::loop(MOP_OUTER_LOOP, hal::mop::loop(MOP_INNER_LOOP, row)).patch(hal::mop::last_outer, last_row));
 }
 

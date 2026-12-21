@@ -68,7 +68,7 @@ inline void _llk_set_fp32_dest_acc_(const bool enable)
         LLK_ASSERT(pack_ready == fp32_dest_acc::PACK_READY, "Unexpected dest-acc message from pack thread.");
 
         namespace cfg = hal::cfg;
-        // Fp32_enabled and SFPU_Fp32_enabled share ALU_ACC_CTRL byte 3 (production: two RMWs).
+        // Fp32_enabled and SFPU_Fp32_enabled share ALU_ACC_CTRL byte 3, so one write sets both.
         cfg::write<cfg::Access::TensixCfgUnit>(
             cfg::set<cfg::AluAccCtrl::Fp32_enabled, cfg::Sec::S0>(enable), cfg::set<cfg::AluAccCtrl::SFPU_Fp32_enabled, cfg::Sec::S0>(enable));
         cfg::write<cfg::Access::TensixCfgUnit, cfg::PckDestRdCtrl::Read_32b_data, cfg::Sec::S0>(enable);

@@ -60,7 +60,7 @@ inline void sdpa_custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim
 {
     namespace fpu = hal::fpu;
 
-    // load_replay_buf(replay_buf_offset, 3, ...): record only.
+    // Record the three MVMULs of one K step for the MOP to replay; they do not execute while recording.
     hal::replay::record<hal_lib::sdpa_custom_mm_replay>(
         []
         {
@@ -97,7 +97,6 @@ inline void _llk_math_sdpa_custom_mm_init_(const std::uint32_t operandB_face_r_d
     sdpa_custom_mm_configure_addrmod<transpose>();
     sdpa_custom_mm_configure_mop(operandB_face_r_dim, ct_dim);
 
-    // math::reset_counters(p_setrwc::SET_ABD_F)
     hal_lib::reset_counters_abd_f();
 
     // A preceding datacopy leaves the Src zero flag at keep; MVMUL needs the operand-driven value.

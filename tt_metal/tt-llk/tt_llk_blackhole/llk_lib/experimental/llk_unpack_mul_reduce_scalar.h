@@ -38,6 +38,6 @@ inline void _llk_unpack_mul_reduce_scalar_switch_to_reduce_()
     // not MatrixUnit.Src?Bank, which is a different bank once double-buffering reaches steady state.
     hal::unpack::Unpacker0.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
     hal::unpack::Unpacker1.clear<hal::unpack::Clear {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid}>();
-    // t6_semaphore_get(semaphore::UNPACK_SYNC)
+    // Release the unpack context: consume one UNPACK_SYNC post.
     hal::sync::semaphore::get<hal_lib::UNPACK_SYNC_SEM>();
 }

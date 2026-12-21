@@ -89,7 +89,7 @@ inline void _llk_unpack_hadamard_h128_init_(const std::uint32_t h16_address)
     adc::set<adc::AddrCounter {.channel0 = {.z = 0, .w = 0}, .channel1 = {.z = 0, .w = 0}}.for_clients<adc::Client::Unpacker0, adc::Client::Unpacker1>()>();
 
     // Full single-face span for srcA (input/h16) and srcB (h16)
-    // Compile-time span: production's TT_ form with a constexpr value.
+    // Compile-time span, set with immediate instructions.
     constexpr adc::AddrCounter face_span {.channel0 = {.x = 0}, .channel1 = {.x = kFaceXEnd}};
     adc::set<face_span.for_clients<adc::Client::Unpacker0>()>();
     adc::set<face_span.for_clients<adc::Client::Unpacker1>()>();

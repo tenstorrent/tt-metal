@@ -181,7 +181,7 @@ constexpr auto _llk_math_face_compressed_mm_one_l2_table_ = hal_lib::code_seq::m
         switch ((hdr << 1) | face4)
         {
             case 0b000:
-                return TT_OP_ADDRMOD_ONLY(ADDR_MOD_1); // endIncB zero face4 (i); SFPLOAD, kept as production
+                return TT_OP_ADDRMOD_ONLY(ADDR_MOD_1); // endIncB zero face4 (i); an SFPLOAD no HAL encoder builds
             case 0b001:
                 return find("I"); // endIncB data face4 (I)
             case 0b010:
@@ -267,7 +267,7 @@ inline void _llk_math_face_compressed_mm_mop_config_(const std::uint32_t face_r_
     // One instruction per code-sequence character. Lower case means no data for this face, so it is
     // skipped: the counters advance via SFPLOAD or SETRWC without multiplying. Upper case multiplies it
     // in. The ADDR_MOD then picks what advances afterwards -- see _llk_math_face_compressed_mm_addrmod_config_.
-    // The MVMULs carry the runtime broadcast bit, so they go through the instruction buffer, as production's TT_MVMUL.
+    // The MVMULs carry the runtime broadcast bit, so they go through the instruction buffer.
     auto instr_for_code = [mvmul_single_row](char code)
     {
         switch (code)
@@ -340,8 +340,8 @@ inline void _llk_math_face_compressed_mm_mop_config_(const std::uint32_t face_r_
         op0m != 0 && op0M != 0 && op0s != 0 && op1s != 0 && op0S != 0 && op1S != 0,
         "face_compressed_mm (math): a MOP operand fragment is not a substring of the code sequence");
 
-    // ckernel_unpack_template(unpackB = ct_dim == 1, unpackHalo = false, A, A1-3 = NOP, skipA, B = op1s, skipB = op1S).
-    // The HAL leaves the words the expander does not read unwritten: InsnA1-3 always, InsnB/SkipB when ct_dim != 1.
+    // Template 0 without halo, with B only for ct_dim == 1. The words the expander does not read stay unwritten:
+    // InsnA1-3 always, InsnB/SkipB when ct_dim != 1.
     if constexpr (ct_dim == 1)
     {
         hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(op0s, op1s), hal::mop::otherwise(op0S, op1S)));
@@ -371,7 +371,6 @@ inline void _llk_math_face_compressed_mm_init_(const std::uint32_t face_r_dim)
     _llk_math_face_compressed_mm_addrmod_config_(face_r_dim);
     _llk_math_face_compressed_mm_mop_config_<ct_dim>(face_r_dim);
 
-    // math::reset_counters(p_setrwc::SET_ABD_F)
     hal_lib::reset_counters_abd_f();
 }
 
@@ -448,8 +447,8 @@ inline void _llk_math_face_compressed_mm_(
     constexpr const std::uint32_t* l1_table = tables[0];
     constexpr const std::uint32_t* l2_table = tables[1];
 
-    // HAL-GAP: the decode tables hold production's SFPLOAD (ADDRMOD_ONLY) word, which no HAL encoder builds, so they
-    // cannot be hal::Operation tables for hal::run; TT_INSN kept as production.
+    // HAL-GAP: the decode tables hold an SFPLOAD (ADDRMOD_ONLY) word, which no HAL encoder builds, so they cannot be
+    // hal::Operation tables for hal::run; they are issued with TT_INSN.
     for (std::uint32_t i = 0; i < full_iters; ++i)
     {
         std::uint32_t meta = meta_ptr[i];

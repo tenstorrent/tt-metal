@@ -23,8 +23,8 @@ using namespace ckernel;
 
 namespace hal_lib::bcast_dest_reuse
 {
-// TT_OP_ELW{ADD,SUB,MUL}(clear_dvalid, acc_to_dest, SRCB_BCAST_{ALL,COL}, addr_mod, 0). acc_to_dest is a runtime
-// argument of the MOP config, as in production.
+// ELWADD, ELWSUB or ELWMUL with a column or scalar SrcB broadcast at Dest row offset 0. acc_to_dest is a runtime
+// argument of the MOP config.
 template <EltwiseBinaryType eltwise_binary_type, BroadcastType bcast_type, hal::fpu::SourceRelease release, hal::AddressModifier addr_mod>
 inline __attribute__((always_inline)) std::uint32_t elw(const std::uint32_t acc_to_dest)
 {
@@ -83,7 +83,7 @@ inline void bcast_dest_reuse_configure_mop(const std::uint32_t num_faces = 4, co
         {
             auto mop = hal::mop::loop(num_faces, phases)
                            .patch(hal::mop::last_outer, bdr::elw<eltwise_binary_type, bcast_type, Release::SrcA, AddrMod::AddrMod4>(0 /*acc_to_dest*/));
-            // With one outer iteration (num_faces == 1) the last_inner op is never issued (production still stores it there).
+            // With one outer iteration (num_faces == 1) the last_inner op is never issued.
             if (num_faces > 1)
             {
                 mop = mop.patch(hal::mop::last_inner, last_face);
@@ -103,7 +103,7 @@ inline void bcast_dest_reuse_configure_mop(const std::uint32_t num_faces = 4, co
                            bdr::elw<eltwise_binary_type, bcast_type, Release::None, AddrMod::AddrMod0>(acc),
                            bdr::elw<eltwise_binary_type, bcast_type, Release::SrcA, AddrMod::AddrMod2>(acc)))
                        .patch(hal::mop::last_outer, last);
-        // With one outer iteration the last_inner op is never issued (production still stores it there).
+        // With one outer iteration the last_inner op is never issued.
         if constexpr (num_tiles > 1)
         {
             mop = mop.patch(hal::mop::last_inner, last);
@@ -294,7 +294,7 @@ inline void _llk_math_bcast_dest_reuse_init_(const ckernel::TensorShape tensor_s
 
     hal_lib::enable_src_dvalid_clear();
 
-    hal_lib::reset_counters_abd_f(); // math::reset_counters(p_setrwc::SET_ABD_F)
+    hal_lib::reset_counters_abd_f();
 
     // ELWADD/ELWMUL/ELWSUB read the Src zero-substitution flag and the addr-mod/MOP setup above does not touch
     // it, so re-establish the operand-driven DEFAULT here -- otherwise a preceding copy_init/datacopy op that

@@ -82,7 +82,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_mop_config_(const std:
         .handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid,
     };
 
-    // load_replay_buf(0, 30, ...): record only.
+    // Record the unpack sequence the MOP replays; it does not execute while recording.
     hal::replay::record<hal::replay::BufferRange {0, SDPA_CUSTOM_MM_REUSE_REPLAY_BUF_LEN}>(
         []
         {
@@ -112,7 +112,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_mop_config_(const std:
     // nt_dim >= 2: Halo-mode (A0, A1, A2, A3), alternating first_half/second_half
     //
     // The HAL writes only the MopCfg words the selected mode reads: B-mode leaves InsnA1-3 unwritten, halo mode leaves
-    // InsnB and SkipB unwritten. The skip words production does write hold 0, as here.
+    // InsnB and SkipB unwritten. The skip words it writes hold 0.
     if (nt_dim == 1)
     {
         // For nt_dim == 1: only inner_increment block is needed, use B-mode
@@ -120,7 +120,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_mop_config_(const std:
         // but we use the inner_increment block (last 3 insns) for correctness
         constexpr std::uint32_t single_tile = hal::replay::get_operation<hal::replay::BufferRange {
             SDPA_CUSTOM_MM_REUSE_REPLAY_BUF_LEN - SDPA_CUSTOM_MM_REUSE_BLOCK_LEN, SDPA_CUSTOM_MM_REUSE_BLOCK_LEN}>();
-        // ckernel_unpack_template(unpackB = true, unpackHalo = false, A0 = single_tile, skipA = 0, B = single_tile, skipB = 0)
+        // B-mode: A0 = B = single_tile, both skip words 0.
         hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(single_tile, single_tile), hal::mop::otherwise(0, 0)));
     }
     else
@@ -133,7 +133,7 @@ inline void _llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_mop_config_(const std:
         const std::uint32_t first_half      = hal::replay::get_operation(hal::replay::BufferRange {0, first_half_len});
         const std::uint32_t second_half =
             hal::replay::get_operation(hal::replay::BufferRange {SDPA_CUSTOM_MM_REUSE_REPLAY_BUF_LEN - second_half_len, second_half_len});
-        // ckernel_unpack_template(unpackB = false, unpackHalo = true, A0-3 = first/second/first/second, skipA = 0)
+        // Halo mode: A0-3 = first/second/first/second half, skipA = 0.
         hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(first_half, second_half, first_half, second_half), hal::mop::otherwise(0)));
     }
 
@@ -147,7 +147,7 @@ __attribute__((always_inline)) inline void _llk_unpack_AB_sdpa_custom_mm_reuse_d
     namespace cfg = hal::cfg;
     namespace adc = hal::counters::adc;
 
-    // cfg_reg_rmw_tensix<THCON_SEC0_REG2_Haloize_mode_RMW>(0)
+    // No within-face transpose.
     cfg::write<cfg::Access::TensixCfgUnit, cfg::Thcon[cfg::Reg2].Haloize_mode, cfg::Sec::S0, 0>();
 
     const std::uint32_t unpA_x_end = unpA_num_faces * unpA_face_r_dim * FACE_C_DIM - 1;

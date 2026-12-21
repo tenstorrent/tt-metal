@@ -13,8 +13,8 @@
 #include "hal/replay.h"
 
 // The code-sequence helper the face-compressed kernels use (the HAL form of ckernel_code_sequence.h): the replay
-// handles are encoded with hal::replay::get_operation and the sequence is recorded with hal::replay::record (record
-// only, as ckernel::load_replay_buf<NoExec>).
+// handles are encoded with hal::replay::get_operation and the sequence is recorded with hal::replay::record, without
+// executing it.
 
 namespace hal_lib
 {

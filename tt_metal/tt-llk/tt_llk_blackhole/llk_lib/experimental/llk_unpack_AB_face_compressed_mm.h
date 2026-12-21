@@ -34,8 +34,8 @@ namespace hal_lib
 // Thread 2 ADC mutex.
 inline constexpr hal::sync::Mutex THREAD2_ADC_MUTEX = hal::sync::Mutex::M3;
 
-// Unpacker 0 tile descriptor Z dim, low byte only: production's cfg_reg_rmw_tensix<TileDescriptor_ADDR32 + 1, 16, 0xFF0000>
-// touches byte 2 alone (one RMWCIB), while the HAL's 16-bit TileDescriptor.ZDim would also rewrite byte 3.
+// Unpacker 0 tile descriptor Z dim, low byte only: a write through this field touches byte 2 alone (one RMWCIB),
+// while the HAL's 16-bit TileDescriptor.ZDim would also rewrite byte 3.
 inline constexpr hal::cfg::Field face_compressed_zdim_lo8 {hal::cfg::RegisterScope::State, 32, 64, 1, 16, 8, 2, 1536};
 
 // A Template 0 run handle for the decode tables.
@@ -207,8 +207,8 @@ inline void _llk_unpack_AB_face_compressed_mm_mop_config_()
     constexpr std::uint32_t op0 = _llk_unpack_AB_face_compressed_mm_seq_.fragment("0");
     constexpr std::uint32_t op1 = _llk_unpack_AB_face_compressed_mm_seq_.fragment("1");
 
-    // ckernel_unpack_template(unpackB = true, unpackHalo = false, A = SB, A1-3 = NOP, skipA = SB, B = op0, skipB = op1).
-    // The HAL leaves the unused InsnA1-3 words unwritten (the expander does not read them without unpackHalo).
+    // Template 0 with B, without halo: A = skipA = SB, B = op0, skipB = op1. The unused InsnA1-3 words stay unwritten;
+    // the expander does not read them without unpackHalo.
     hal::mop::program(hal::mop::foreach_mask_bit(hal::mop::if_clear(SB, op0), hal::mop::otherwise(SB, op1)));
 }
 
@@ -261,7 +261,7 @@ inline void _llk_unpack_AB_face_compressed_mm_init_(const std::uint32_t unpB_fac
 
     // Replicate onto cntx2/3 what hw_configure programs for cntx0/1, the only contexts used before. Both
     // values come from there: the x_dim through the same canonical helper, the dest address as a literal.
-    // Each word packs the cntx2 value low and the cntx3 value high (whole-word RMWCIB, as production).
+    // Each word packs the cntx2 value low and the cntx3 value high (whole-word RMWCIB).
     constexpr std::uint32_t canonical_x_dim_cntx = canonical_unpA_tile_x_dim_cntx(FACE_R_DIM);
     cfg::write<cfg::Access::TensixCfgUnit>(
         cfg::set<R5.Tile_x_dim_cntx2, cfg::Sec::S0, (canonical_x_dim_cntx & 0xffff)>(),
