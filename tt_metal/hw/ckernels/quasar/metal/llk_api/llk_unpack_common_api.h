@@ -177,7 +177,7 @@ inline void llk_unpack_reconfig_data_format(
 inline void llk_unpack_set_unp1_format(const std::uint32_t operand_id) {
     if constexpr (DST_ACCUM_MODE && UnpackToDestEn) {
         const auto fmt = static_cast<DataFormat>(unpack_dst_format[operand_id]);
-        if (fmt != DataFormat::Float32 && fmt != DataFormat::Int32) {
+        if ((fmt != DataFormat::Float32) && (fmt != DataFormat::Int32)) {
             _llk_unpack_reconfig_data_format_src_<p_unpacr::UNP_B, DST_ACCUM_MODE>(
                 unpack_src_format[operand_id], unpack_dst_format[operand_id]);
         }
