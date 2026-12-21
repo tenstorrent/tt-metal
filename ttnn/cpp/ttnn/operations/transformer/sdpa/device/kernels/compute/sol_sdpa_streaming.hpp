@@ -18,6 +18,7 @@
 #endif
 #include "api/compute/bcast.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/eltwise_unary/binop_with_scalar.h"
 #include "api/dataflow/circular_buffer.h"
 
 #ifdef ARCH_BLACKHOLE
@@ -296,6 +297,7 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
     if (st.uu > 0) {
         tile_regs_commit();
         tile_regs_wait();
+#if EXP_APPROX_MODE
         PACK((llk_pack_relu_config(ReluConfig::zero())));
         constexpr int iterations = 32;
         constexpr VectorMode vector_mode_exp = VectorMode::None;
@@ -305,6 +307,13 @@ static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, k
         PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
         sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
         PACK((llk_pack_relu_config(ReluConfig::none())));
+#else
+        for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+            exp_packthread_tile<false, false, InputClamping::None, 8>(i, VectorMode::RC);
+        }
+        PACK(TTI_STALLWAIT(p_stall::STALL_PACK, p_stall::WAIT_SFPU));
+        sol_pack_units<Sq_chunk_t, cb_qkt_im>(st.unit_g, st.unit_c0, st.unit_cw, st.uu, st.off, st.W, st.pk_w);
+#endif
         if (st.batch_completes) {
             PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
         }
@@ -493,6 +502,9 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     {
         CircularBuffer(cb_max_scratch).reserve_back(kStatsCap);
         configure_single_tile_pack(cb_max_scratch);
+        constexpr float kLogBlockOverScale = 4.1588830833596715f / kScale;
+        constexpr uint32_t kLogBlockOverScaleBits = __builtin_bit_cast(uint32_t, kLogBlockOverScale);
+        constexpr uint32_t kNegLogBlockOverScaleBits = __builtin_bit_cast(uint32_t, -kLogBlockOverScale);
         uint32_t last_w = 0;
         for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
             const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
@@ -515,6 +527,20 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                         copy_tile(cb_max_in, slots[g0 + gg] * Sq_chunk_t + r, gg * Sq_chunk_t + r);
                     }
                 }
+                if (apply_col_bias) {
+                    // Convert stored unified max m_eff -> unshifted S_tilde units (m_eff - ln(64)/scale) in FP32
+                    // before merging with unshifted S_tilde row max.
+                    binop_with_scalar_tile_init();
+                    for (uint32_t gg = 0; gg < n_g; ++gg) {
+                        if (!slot_init(g0 + gg)) {
+                            continue;
+                        }
+                        for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                            add_unary_tile(gg * Sq_chunk_t + r, kNegLogBlockOverScaleBits, VectorMode::C);
+                        }
+                    }
+                    MATH(TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU));
+                }
             }
             for (uint32_t gg = 0; gg < n_g; ++gg) {
                 const uint32_t w = W[g0 + gg];
@@ -528,6 +554,15 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                     reduce_block_max_row_runtime(
                         cb_qkt_im, cb_identity_scale_in, sidx(g0 + gg, r, 0), gg * Sq_chunk_t + r, false, false);
+                }
+            }
+            if (apply_col_bias) {
+                // Shift merged max back to unified m_eff units (+ln(64)/scale) in FP32.
+                binop_with_scalar_tile_init();
+                for (uint32_t gg = 0; gg < n_g; ++gg) {
+                    for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                        add_unary_tile(gg * Sq_chunk_t + r, kLogBlockOverScaleBits, VectorMode::C);
+                    }
                 }
             }
             tile_regs_commit();
@@ -698,7 +733,42 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         }
     }
 
-    // ---- S5 + S6: interleaved pack-thread exp2 (kExpOctaves=28 headroom) + P@V ----
+    // ---- S5 + S6: interleaved pack-thread exp + P@V ----
+    if (apply_col_bias) {
+        // Compute m_for_approx = cb_max_in - ln(64)/scale in FP32 into cb_max_scratch so S5 subtracts
+        // O(1) values directly from unshifted S_tilde (zero BF16 mantissa loss from +ln(64)/scale).
+        constexpr float kNegLogBlockOverScale = -4.1588830833596715f / kScale;
+        constexpr uint32_t kNegLogBlockOverScaleBits = __builtin_bit_cast(uint32_t, kNegLogBlockOverScale);
+        configure_single_tile_pack(cb_max_scratch);
+        for (uint32_t g0 = 0; g0 < n_slots; g0 += stat_slots_per_acq) {
+            const uint32_t n_g = n_slots - g0 < stat_slots_per_acq ? n_slots - g0 : stat_slots_per_acq;
+            tile_regs_acquire();
+            copy_init(cb_max_in);
+            for (uint32_t gg = 0; gg < n_g; ++gg) {
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    copy_tile(cb_max_in, slots[g0 + gg] * Sq_chunk_t + r, gg * Sq_chunk_t + r);
+                }
+            }
+            binop_with_scalar_tile_init();
+            for (uint32_t gg = 0; gg < n_g; ++gg) {
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    add_unary_tile(gg * Sq_chunk_t + r, kNegLogBlockOverScaleBits, VectorMode::C);
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t gg = 0; gg < n_g; ++gg) {
+                for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
+                    sdpa_pack_tile_ooo(gg * Sq_chunk_t + r, cb_max_scratch, slots[g0 + gg] * Sq_chunk_t + r);
+                }
+            }
+            tile_regs_release();
+        }
+        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+        UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+        UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+    }
+
     SolStepState<kDst, kMaxResidentSlots> st{};
     st.slots = slots;
     st.run_cols = run_cols;
@@ -709,6 +779,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     st.initialized_mask = initialized_mask;
     st.v_wait_tiles = kKvSlotTiles;
 
+#if EXP_APPROX_MODE
     exp_packthread_tile_init<true, scale_fp32, InputClamping::None>();
     PACK({
         constexpr uint32_t kExpOctaves = 28;
@@ -718,6 +789,19 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
         TTI_SFPLOADI(0, 0x8, exp_c_bits >> 16);
         TTI_SFPCONFIG(0, 13, 0);
     })
+#else
+    exp_packthread_tile_init<false, scale_fp32, InputClamping::None>();
+    PACK({
+        // Program LREG12 = scale * (1 / ln2) in full FP32 so exact exp_21f_bf16 computes exp(val * scale)
+        // directly on the pack thread with <1 BF16 ULP accuracy.
+        constexpr float log2e_scaled = kScale * 1.4426950408889634f;
+        constexpr uint32_t log2e_bits = __builtin_bit_cast(uint32_t, log2e_scaled);
+        TTI_SFPLOADI(0, 0xA, log2e_bits & 0xFFFF);
+        TTI_SFPLOADI(0, 0x8, log2e_bits >> 16);
+        TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
+    })
+#endif
+    const uint32_t cb_max_s5 = apply_col_bias ? cb_max_scratch : cb_max_in;
     CircularBuffer(cb_sum_identity).wait_front(1);
     {
         constexpr auto s5_flush = sol_s5_flush<
@@ -743,7 +827,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                         sdpa_maybe_reconfig_data_format<cb_v_in, cb_qkt_im, cb_qkt_im, cb_qkt_im>();
                         st.mm_fmt = false;
                     }
-                    sub_bcast_cols_init_short_custom(cb_qkt_im, cb_max_in, cw);
+                    sub_bcast_cols_init_short_custom(cb_qkt_im, cb_max_s5, cw);
                     st.init_cw = cw;
                     st.pv_stride = 0;
                 }
@@ -752,7 +836,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
                 }
                 for (uint32_t r = 0; r < Sq_chunk_t; ++r) {
                     sub_tiles_bcast_cols_custom(
-                        cb_qkt_im, cb_max_in, sidx(g, r, c0), slots[g] * Sq_chunk_t + r, st.uu_tiles + r * cw, cw);
+                        cb_qkt_im, cb_max_s5, sidx(g, r, c0), slots[g] * Sq_chunk_t + r, st.uu_tiles + r * cw, cw);
                 }
                 st.unit_g[st.uu] = static_cast<uint8_t>(g);
                 st.unit_c0[st.uu] = static_cast<uint8_t>(c0);

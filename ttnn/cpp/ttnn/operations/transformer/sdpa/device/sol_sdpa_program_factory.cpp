@@ -462,8 +462,13 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         };
         constexpr float kBiasNeg = -30000.0f;
         for (uint32_t len = 0; len <= kSolBlockTokens + 1; ++len) {
+            // Bias relative to full block (64): 0 for full blocks (preserves full BF16 precision in S_tilde),
+            // ln(len / 64) / scale for partial tail blocks, -30000 for exact/padding blocks.
+            // The shared +ln(64)/scale offset is folded in exact FP32 on the per-row running max only.
             const float val =
-                (len == 0 || len > kSolBlockTokens) ? kBiasNeg : (std::log(static_cast<float>(len)) / scale_value);
+                (len == 0 || len > kSolBlockTokens)
+                    ? kBiasNeg
+                    : (std::log(static_cast<float>(len) / static_cast<float>(kSolBlockTokens)) / scale_value);
             pooled_bias_table[len / 2] |= f2bf(val) << (16u * (len % 2u));
         }
     }
