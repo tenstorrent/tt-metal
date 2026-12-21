@@ -29,6 +29,7 @@
 #include "router_downstream.hpp"
 #include "router_init.hpp"
 #include "router_local_delivery.hpp"
+#include "router_progress_log.hpp"
 #include "router_round.hpp"
 #include "router_route_decode.hpp"
 #include "router_telemetry.hpp"
@@ -288,6 +289,7 @@ FORCE_INLINE bool accumulate_first_level_acks(ReceiverChannelProgress& progress,
         index = index_add<ReceiverChannel<VC>::num_slots>(index, 1);
     }
     progress.packets_ready += arrived;
+    progress_log::log_packets_ready<ReceiverChannel<VC>::rx>(progress.packets_ready);
     return true;
 }
 
@@ -306,6 +308,10 @@ FORCE_INLINE void retire(ReceiverChannelProgress& progress, SlotSourcesOf<VC>& s
         increment_local_update_ptr_val<ReceiverChannel<VC>::packets_received_stream>(-1);
     }
     advance<VC>(progress);
+    progress_log::log_retired<ReceiverChannel<VC>::rx>(progress.next_index, progress.uncredited);
+    if constexpr (ReceiverChannel<VC>::first_level_ack) {
+        progress_log::log_packets_ready<ReceiverChannel<VC>::rx>(progress.packets_ready);
+    }
 }
 
 // Channel-trimming capture and telemetry: a packet of `size` bytes (header included) taken on VC's channel. Telemetry
@@ -541,6 +547,41 @@ FORCE_INLINE bool handle(
     return true;
 }
 
+// An inter-domain router's VC2 channel, from a peer domain with larger packets: the slot's header asks for more payload
+// than a slot holds, so its packet came split (router_inter_domain_split.hpp), its pieces in this and the next slots,
+// every one with the packet's header as it was and its share of the payload. Each piece's header becomes its own
+// packet's: its payload size, its write's NoC address advanced by the bytes before it, a plain write but for the last
+// (a fused write's atomic increment once, after all of it). Rewritten once, at the first piece: afterwards every header
+// fits its slot. All the pieces are here once the first is counted: the sender counts them in with one update, after
+// them, and packets_ready is the register's whole count. Returns the first piece's header word (load_word) as
+// rewritten.
+template <size_t VC>
+__attribute__((noinline, cold)) uint32_t
+normalize_split(const ReceiverChannelProgress& progress, uint32_t header_word) {
+    constexpr uint32_t slot_payload = channel_buffer_size - sizeof(PACKET_HEADER_TYPE);
+    uint32_t remaining = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word).payload_size_bytes;
+    const auto* first = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
+    const tt::tt_fabric::NocSendType type = first->noc_send_type;
+    // unicast_write and unicast_seminc_fused share the write's address
+    uint64_t noc_address = first->command_fields.unicast_write.noc_address;
+    uint32_t index = progress.next_index;
+    while (true) {
+        auto* header = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ReceiverChannel<VC>::slot_addr(index));
+        header->command_fields.unicast_write.noc_address = noc_address;
+        if (remaining <= slot_payload) {
+            header->payload_size_bytes = static_cast<uint16_t>(remaining);
+            header->noc_send_type = type;
+            break;
+        }
+        header->payload_size_bytes = static_cast<uint16_t>(slot_payload);
+        header->noc_send_type = tt::tt_fabric::NocSendType::NOC_UNICAST_WRITE;
+        remaining -= slot_payload;
+        noc_address += slot_payload;
+        index = ReceiverChannel<VC>::index_after(index);
+    }
+    return PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(first);
+}
+
 // Handles one packet when one is ready: acked under first-level acks, else counted in `arrived` (the register's count
 // at pass start). Returns whether it handled one.
 template <size_t VC, typename Connections>
@@ -563,7 +604,14 @@ FORCE_INLINE bool receive(
     }
     auto* const header = reinterpret_cast<tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
     // Payload size, send type and source channel in one load, kept packed until the packet is handled.
-    const uint32_t header_word = PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(header);
+    uint32_t header_word = PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(header);
+    if constexpr (VC == 2 && is_inter_domain_router) {
+        constexpr uint32_t slot_payload = channel_buffer_size - sizeof(PACKET_HEADER_TYPE);
+        const uint32_t payload = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word).payload_size_bytes;
+        if (__builtin_expect(payload > slot_payload, 0)) {
+            header_word = normalize_split<VC>(progress, header_word);
+        }
+    }
     uint32_t route_word = 0;
     if constexpr (ReceiverChannel<VC>::forwards && !(VC == 2 && is_inter_domain_rx_relay)) {
         route_word = ReceiverChannel<VC>::Routing::read(header, my_chip);
@@ -722,6 +770,7 @@ FORCE_INLINE bool credit_completions(
     }
     accumulate_completion_credits<completion_group_size>(sources, first, count, credits);
     progress.uncredited = waiting - count;
+    progress_log::log_uncredited<ReceiverChannel<VC>::rx>(progress.uncredited);
     return true;
 }
 
@@ -882,10 +931,17 @@ FORCE_INLINE void pass(
 // ---------------------------------------------------------------------------------------------------------------------
 
 // Before the Ethernet handshake and the ERISCs' first sync, so before the remote sender can increment them: every
-// receiver channel's packets-received register at 0, serviced or not.
+// receiver channel's packets-received register at 0, serviced or not. With the channel progress log on, each channel
+// this ERISC services also logs its starting progress: the values its state starts from.
 __attribute__((noinline)) void init_channel_streams() {
-    for_each_index<NUM_RECEIVER_CHANNELS>(
-        [](auto rx) { init_stream_if_used<to_receiver_packets_sent_streams[decltype(rx)::value]>(0); });
+    for_each_index<NUM_RECEIVER_CHANNELS>([](auto rx) {
+        constexpr size_t RX = decltype(rx)::value;
+        init_stream_if_used<to_receiver_packets_sent_streams[RX]>(0);
+        if constexpr (ENABLE_CHANNEL_PROGRESS_LOG && is_receiver_channel_serviced[RX]) {
+            constexpr ReceiverChannelProgress start = progress_start<vc_of_receiver_channel(RX)>();
+            progress_log::log_receiver_record<RX>(start.next_index, start.uncredited, start.packets_ready);
+        }
+    });
 }
 
 // A single-ERISC router's loop takes them whatever channel trimming left it (empty without a receiver channel).
@@ -999,8 +1055,22 @@ __attribute__((noinline)) void run(DownstreamConnections& downstreams) {
         if constexpr (telemetry::any_option) {
             telemetry::round_start</*SENDER=*/false>();
         }
-        for (size_t n = 0; n < iterations_between_ctx_switch_and_teardown_checks; n++) {
-            pass(loop_copy, credit_frame_due, states, credits, downstreams, my_chip);
+        constexpr size_t passes_per_check =
+            std::min(iterations_between_ctx_switch_and_teardown_checks, FOLLOW_POLL_PASSES);
+        constexpr bool check_within_round =
+            follows_within_round && passes_per_check < iterations_between_ctx_switch_and_teardown_checks;
+        for (size_t c = 0; c < iterations_between_ctx_switch_and_teardown_checks / passes_per_check; c++) {
+            for (size_t n = 0; n < passes_per_check; n++) {
+                pass(loop_copy, credit_frame_due, states, credits, downstreams, my_chip);
+            }
+            if constexpr (check_within_round) {
+                if (context_switch_requested()) [[unlikely]] {
+                    break;
+                }
+            }
+#if defined(PROFILE_STREAMING) && defined(ARCH_BLACKHOLE)
+            link_sync::RouterHook::poll();  // the streaming profiler's clock sync port (link_sync.hpp)
+#endif
         }
         end_round(round, true);
         if constexpr (telemetry::any_option) {

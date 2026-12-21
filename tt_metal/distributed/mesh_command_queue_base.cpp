@@ -132,6 +132,12 @@ tt::TargetDevice MeshCommandQueueBase::get_target_device_type() const {
         .get_target_device_type();
 }
 
+bool MeshCommandQueueBase::runs_dispatch_firmware() const {
+    return tt::tt_metal::MetalContext::instance(this->device()->impl().get_context_id())
+        .get_cluster()
+        .runs_dispatch_firmware();
+}
+
 void MeshCommandQueueBase::write_sharded_buffer(const MeshBuffer& buffer, const void* src) {
     auto global_buffer_shape = buffer.global_shard_spec().global_buffer_shape;
 
@@ -380,7 +386,17 @@ void MeshCommandQueueBase::enqueue_write_shards_nolock(
     std::vector<uint32_t> local_shards;
     std::vector<uint32_t> device_ids;
     for (std::size_t shard_idx = 0; shard_idx < shard_data_transfers.size(); shard_idx++) {
-        auto shard_coord = shard_data_transfers[shard_idx].shard_coord();
+        const auto& shard_data_transfer = shard_data_transfers[shard_idx];
+        const uint64_t host_page_stride = experimental::ShardDataTransferGetHostPageStride(shard_data_transfer);
+        TT_FATAL(
+            host_page_stride == 0 || (!is_sharded(buffer.device_local_config().sharding_args.buffer_layout()) &&
+                                      experimental::ShardDataTransferGetPinnedMemory(shard_data_transfer) == nullptr &&
+                                      host_page_stride >= buffer.page_size()),
+            "A host page stride is supported for unpinned writes to interleaved buffers, and must be at least the page "
+            "size {}; got {}",
+            buffer.page_size(),
+            host_page_stride);
+        auto shard_coord = shard_data_transfer.shard_coord();
         if (mesh_device_->impl().is_local(shard_coord)) {
             local_shards.push_back(static_cast<uint32_t>(shard_idx));
             device_ids.push_back(mesh_device_->impl().get_device(shard_coord)->id());

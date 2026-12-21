@@ -532,6 +532,12 @@ class DummyGoldenGenerator:
     def __call__(self, *args, **kwargs):
         return _dummy_zeros(*args, **kwargs)
 
+    def transpose_faces(self, *args, **kwargs):
+        return _dummy_zeros(*args, **kwargs)
+
+    def transpose_within_faces(self, *args, **kwargs):
+        return _dummy_zeros(*args, **kwargs)
+
     def transpose_faces_multi_tile(self, *args, **kwargs):
         return _dummy_zeros(*args, **kwargs)
 
@@ -1474,6 +1480,8 @@ class MatmulGolden(FidelityMasking):
             tilize,
             input_A_format,
             input_B_format,
+            math_format,
+            dest_acc,
         )
 
     # Integer matmul is LoFi-only on Quasar.
@@ -1519,8 +1527,12 @@ class MatmulGolden(FidelityMasking):
         tilize: bool,
         input_A_format: DataFormat,
         input_B_format: DataFormat,
+        math_format: Optional[DataFormat],
+        dest_acc: Optional[DestAccumulation],
     ):
         torch_format = format_dict[data_format]
+        math_format = math_format or data_format
+        math_torch_format = format_dict[math_format]
 
         operand1, operand2 = self._convert_block_float_inputs(
             operand1,
@@ -1547,11 +1559,31 @@ class MatmulGolden(FidelityMasking):
                 operand1, operand2, data_format, fidelity_iter
             )
             t1, t2 = t1.view(M, K1), t2.view(K2, N)
-            partial = (
-                torch.matmul(t1, t2)
-                .view(output_dimensions[0] * output_dimensions[1])
-                .to(torch_format)
-            )
+            if dest_acc == DestAccumulation.No and math_format in (
+                DataFormat.Float16,
+                DataFormat.Float16_b,
+            ):
+                # Quasar stores the accumulator at Dest width between K tiles.
+                # Model that boundary explicitly; one fp32 torch.matmul over a
+                # deep K otherwise hides the rounding exercised by the kernel.
+                # The product and the add stay wide and round once, as the
+                # heavyweight Dest model does.
+                partial = torch.zeros((M, N), dtype=math_torch_format)
+                for k0 in range(0, K1, TILE_DIM):
+                    product = torch.matmul(
+                        t1[:, k0 : k0 + TILE_DIM].to(torch.float64),
+                        t2[k0 : k0 + TILE_DIM, :].to(torch.float64),
+                    )
+                    partial = (partial.to(torch.float64) + product).to(
+                        math_torch_format
+                    )
+                partial = partial.flatten().to(torch_format)
+            else:
+                partial = (
+                    torch.matmul(t1, t2)
+                    .view(output_dimensions[0] * output_dimensions[1])
+                    .to(torch_format)
+                )
             if res is None:
                 res = partial
             else:
@@ -1858,9 +1890,8 @@ class TypecastGolden:
     block-float (Bfp8_b / Bfp4_b) source/destination dtypes:
       * block-float input round-trips through ``quantize_input_to_unpack_format``, matching
         what the SFPU sees;
-      * float/int -> integer: truncate toward zero for int32/uint32, round-to-nearest for
-        uint16/uint8 (whole-number stimuli make both exact); UInt8 keeps the low byte, others
-        clamp to the dest range;
+      * float/int -> integer: truncate toward zero for every integer destination; UInt8 keeps
+        the low byte, others clamp to the dest range;
       * -> plain float: value-preserving cast;
       * -> block-float: tilized into 16-element BFP blocks, through the packer's
         shared-exponent quantization, untilized back to row-major (as DataCopyGolden).
@@ -1889,8 +1920,7 @@ class TypecastGolden:
             if input_format.is_integer():
                 values = operand.to(torch.int64)
             else:
-                # int32/uint32 truncate; uint16/uint8 round. Whole-number
-                # stimuli make trunc == round, so trunc models both exactly.
+                # Every integer destination truncates toward zero.
                 values = torch.trunc(operand.float()).to(torch.int64)
             result = self._to_integer(values, output_format)
         elif output_format in self._BLOCK_FLOAT_FORMATS:
@@ -4386,7 +4416,17 @@ class EltwiseBinaryGolden(FidelityMasking):
         # Compute in float32 to match the SFPU divide path, with the final cast modelling the
         # rounding on store to Dest. IEEE 754 division already produces the special-case
         # results the SFPU helper branches on (0/0 -> NaN, x/0 -> +/-inf, x/x -> 1.0).
-        return (t1.to(torch.float32) / t2.to(torch.float32)).to(t1.dtype)
+        # The SFPU divides through a multiply that reads a subnormal as zero, so flush
+        # subnormal operands to a signed zero: a subnormal over a zero divisor gives NaN.
+        tiny = torch.finfo(torch.float32).tiny
+
+        def flush(t):
+            f = t.to(torch.float32)
+            return torch.where(
+                f.abs() < tiny, torch.copysign(torch.zeros_like(f), f), f
+            )
+
+        return (flush(t1) / flush(t2)).to(t1.dtype)
 
     def _gt_int(self, t1, t2):
         return (t1 > t2).to(torch.int32)
@@ -5282,7 +5322,10 @@ class ReduceGolden:
         reduce_to_one=False,
         tile_shape=None,
         input_format=None,
+        accumulate_fp32=False,
     ):
+        """``accumulate_fp32`` pools the quantized input in float32, as a 32-bit Dest does;
+        otherwise a Float16_b input is summed in bfloat16."""
         if tile_shape is None:
             tile_shape = construct_tile_shape()
 
@@ -5293,6 +5336,8 @@ class ReduceGolden:
         # else output format (callers that omit input_format typically use matching I/O).
         fmt_for_plain = input_format if input_format is not None else data_format
         operand = self._quantize_reduce_input(operand, input_format, fmt_for_plain)
+        if accumulate_fp32 and operand.is_floating_point():
+            operand = operand.to(torch.float32)
 
         if reduce_to_one:
             # Accumulate all tiles into a single result
@@ -6675,3 +6720,59 @@ class RopeGolden:
                     sin * x_even + cos * x_odd
                 )
         return golden
+
+
+@register_golden
+class SfpuBcastColGolden:
+    """Golden for the Quasar SFPU column-broadcast and fused-normalisation kernels of
+    ``ckernel_sfpu_binary_bcast.h``, in row-major tile space.
+
+    *dest* is the four 32x32 tiles staged into Dest 0..3, in the slot order
+    ``sources/quasar/sfpu_binary_bcast_quasar_test.cpp`` lists for *kernel*; the return value
+    is those four tiles after the kernel runs, so the caller can check the one it packed and
+    confirm the rest are untouched. Only column 0 of a column-vector tile is read (element
+    [0, 0] for ``normalize_scalar``), and the broadcast masks the other columns bitwise, so a
+    nonfinite value outside the read column cannot reach the result.
+
+    Every kernel keeps its intermediates in FP32 LREGs and rounds only on the store, so this
+    reference computes in fp32 and casts once.
+    """
+
+    _BINOPS: ClassVar[dict] = {"add": torch.add, "sub": torch.sub, "mul": torch.mul}
+
+    def __call__(
+        self,
+        kernel: str,
+        dest,
+        data_format: DataFormat,
+        *,
+        binop: Optional[str] = None,
+        data_band: int = 0,
+        bcast_band: int = 0,
+    ):
+        tiles = [tile.to(torch.float32).reshape(32, 32) for tile in dest]
+        out = [tile.clone() for tile in tiles]
+
+        if kernel in ("col_full", "col_rows_0_15", "col_band"):
+            op = self._BINOPS[binop]
+            if kernel == "col_band":
+                data_rows = slice(4 * data_band, 4 * data_band + 4)
+                bcast_rows = slice(4 * bcast_band, 4 * bcast_band + 4)
+            else:
+                rows = 16 if kernel == "col_rows_0_15" else 32
+                data_rows = bcast_rows = slice(0, rows)
+            out[0][data_rows] = op(tiles[0][data_rows], tiles[1][bcast_rows, 0:1])
+        elif kernel == "normalize_col":
+            out[0] = (tiles[0] - tiles[1][:, 0:1]) * tiles[2][:, 0:1]
+        elif kernel == "normalize_col_two_tiles":
+            mean, inv_std = tiles[2][:, 0:1], tiles[3][:, 0:1]
+            out[0] = (tiles[0] - mean) * inv_std
+            out[1] = (tiles[1] - mean) * inv_std
+        elif kernel == "residual_normalize_col":
+            out[0] = (tiles[0] + tiles[1] - tiles[2][:, 0:1]) * tiles[3][:, 0:1]
+        elif kernel == "normalize_scalar":
+            out[0] = (tiles[0] - tiles[1][0, 0]) * tiles[2][0, 0]
+        else:
+            raise ValueError(f"Unsupported SFPU bcast kernel: {kernel}")
+
+        return [tile.to(format_dict[data_format]) for tile in out]
