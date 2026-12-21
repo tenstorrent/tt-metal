@@ -15,6 +15,10 @@ one request at a time, no decode in between. Scenarios (PF_SCEN, comma list):
   hit_l     : f32k's prompt + 4,200 tokens at the hit (suffix > 2688: the classes the boot does not capture);
   f128k     : a cold 131,000-token prompt; its final piece is the one near 128k;
   long      : a cold PF_LONG-token prompt (527,000); its non-final pieces at PF_LONG_AT (0, 30720, 128000, 522240) and its final piece.
+  hit_s_eager : hit_s with its chunk forced eager (PF_FORCE_EAGER for this request only: the served eager hit final);
+  img_s / img_l : a cold prompt of 50 text tokens + one image (560 x 420 / 1120 x 840 random pixels) + 150 text tokens (tower + image chunk).
+PF_MOE_GRID=x,y: the MoE block's grid (set_max_grid) held at x by y while DS41_MAX_WORKER_CORES / DS41_NONMM_MAX_CORES cap every other P op
+(core-count scaling of the non-MoE ops; the routed-expert plan needs >= 10 columns).
 Every piece is timed: host time inside prefill_forward (call), the device drain after it (sync), the driver's step dict (enqueue / sync / waits).
 ``long`` also runs its pieces back to back without a sync (``pipe``: the served continuation) for the per-piece wall.
 
@@ -69,6 +73,12 @@ CPROF_ONLY_LOGITS = (
 AB = os.environ.get("PF_AB", "")
 AB_REPS = int(os.environ.get("PF_AB_REPS", "2"))
 LOGITS = [False]
+# PF_REPS=n: the scenario list n times, each pass with its own prompts (seed offset; images too), so every pass meets the same APC state.
+# PF_LOGITS_PASS=1: one more pass with host logits (argmax + sha1 of the first token's fp32 logits): two boots that run the same passes
+# meet the same APC state there, so their logits compare request by request (a flag set at boot, traced classes included).
+REPS = int(os.environ.get("PF_REPS", "1"))
+LOGITS_PASS = os.environ.get("PF_LOGITS_PASS", "0") == "1"
+SEED_OFF = [0]
 
 
 def _params():
@@ -165,6 +175,12 @@ class Book:
         for nm in ("chunk", "carries", "_final", "_tail_finish", "_bind_store", "_engram", "_input"):
             wrap(PW.PoneBackend, nm, lambda a, k, nm=nm: f"W.{nm}")
         wrap(PT.PTail, "finish", lambda a, k: "T.finish")
+        try:
+            from models.demos.blackhole.deepseek_v41_flash.tt import p_vision as PVM
+
+            wrap(PVM, "prepare_step", lambda a, k: "V.prepare")
+        except Exception:  # noqa: BLE001 - no vision module: text scenarios only
+            pass
         from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter as RA
 
         f_key = RA.DS41PrefillRuntime._ptrace_key
@@ -223,7 +239,7 @@ def _first_of(out):
 
 
 def _ids(n, seed):
-    g = torch.Generator().manual_seed(seed)
+    g = torch.Generator().manual_seed(seed + SEED_OFF[0])
     return torch.randint(100, 120000, (n,), generator=g, dtype=torch.int64).tolist()
 
 
@@ -246,7 +262,7 @@ class Driver:
     def _sync(self):
         ttnn.synchronize_device(self.md)
 
-    def piece(self, tag, slot, ids, rid, lo, hi, total, prof=False, sync=True):
+    def piece(self, tag, slot, ids, rid, lo, hi, total, prof=False, sync=True, mm=None):
         md, m = self.md, self.m
         toks = torch.tensor(ids, dtype=torch.int32).reshape(
             1, -1
@@ -276,6 +292,7 @@ class Driver:
             prefill_final=[hi >= total],
             prefill_total=[total],
             request_ids=[rid],
+            **(mm or {}),
         )
         t1 = time.perf_counter()
         if cp is not None:
@@ -342,7 +359,7 @@ class Driver:
         arm("0", False)
         return out
 
-    def _request(self, name, slot, ids, start=0, prof=None, pipe=False):
+    def _request(self, name, slot, ids, start=0, prof=None, pipe=False, mm=None):
         """every piece of [start, len(ids)) as the plugin cuts them (pone_wire.piece_ends); ``prof``: the piece starts to profile ('final' =
         the final piece); ``pipe``: no sync between non-final pieces (a second, unprofiled pass)"""
         from models.demos.blackhole.deepseek_v41_flash.tt import p_tail as PT
@@ -353,19 +370,59 @@ class Driver:
         self.rid += 1
         rid = f"pfint-{name}-{self.rid}"
         lo = start
-        prof = set(prof or ())
+        prof = set(prof or ()) if SEED_OFF[0] == 0 and not LOGITS[0] else set()
         out = []
         tw = time.perf_counter()
         for hi in ends:
             p = PROF and ((hi >= total and "final" in prof) or lo in prof)
             out.append(
-                self.piece(f"{name}@{lo}", slot, ids, rid, lo, hi, total, prof=p, sync=(not pipe) or hi >= total)
+                self.piece(f"{name}@{lo}", slot, ids, rid, lo, hi, total, prof=p, sync=(not pipe) or hi >= total, mm=mm)
             )
             lo = hi
         wall = round(1e3 * (time.perf_counter() - tw), 1)
         self.m.release_request(slot)
         _log(f"PF_REQ {name} {rid} start {start} total {total} pieces {len(ends)} wall {wall} ms pipe {pipe}")
         return out, wall
+
+
+def _image_prompt(m, sc):
+    """(token ids, start 0, mm kwargs) of 50 text tokens + one image + 150 text tokens, as the plugin passes them (test_vision_server_like's image)"""
+    import numpy as np
+    from PIL import Image
+
+    from models.demos.blackhole.deepseek_v41_flash.tt import vision_prompt as VP
+
+    va = m.vision.a
+    wh = (560, 420) if sc == "img_s" else (1120, 840)
+    rng = np.random.RandomState((1 if sc == "img_s" else 2) + SEED_OFF[0])
+    im = Image.fromarray(rng.randint(0, 255, (wh[1], wh[0], 3)).astype(np.uint8))
+    patches, n_h, n_w, h, w = VP.patchify_pil(im, va)
+    span = h * (w + 1) + 2
+    text = _ids(200, 77 if sc == "img_s" else 78)
+    ids = text[:50] + [int(va.image_token_id)] * span + text[50:]
+    mm = dict(
+        pixel_values=[[patches.reshape(n_h * n_w, -1)]],
+        image_grid_thw=[[torch.tensor([1, n_h, n_w])]],
+        mm_placeholder_offsets=[[50]],
+        mm_placeholder_lengths=[[span]],
+        mm_identifiers=[[f"pfimg-{sc}-{SEED_OFF[0]}"]],
+    )
+    _log(f"PF_IMAGE {sc} {wh[0]}x{wh[1]} vit {n_h}x{n_w} llm {h}x{w} span {span} tokens {len(ids)}")
+    return ids, mm
+
+
+def _moe_grid():
+    """PF_MOE_GRID=x,y: the MoE block adapters' max_grid held at x by y (the other P ops follow DS41_MAX_WORKER_CORES)"""
+    g = os.environ.get("PF_MOE_GRID", "")
+    if not g:
+        return
+    x, y = (int(v) for v in g.split(","))
+    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_main_adapter as MA
+    from models.demos.deepseek_v41_flash_d_p.tt import moe_block_v2_adapter as MV
+
+    for mod in (MA, MV):
+        mod.max_grid = lambda dev=None, x=x, y=y: ttnn.CoreCoord(x, y)
+    _log(f"PF_MOE_GRID {x}x{y}")
 
 
 def _mb_a2a(md):
@@ -423,6 +480,7 @@ def test_pf_step_prof(mesh_device):
     os.makedirs(OUT, exist_ok=True)
     md = mesh_device
     SL._stub_plugin()
+    _moe_grid()
     BOOK.install()
     T0 = time.time()
     m = DeepseekV41ForCausalLM.initialize_vllm_model(SL._hf_config(), md, B, CTX)
@@ -431,24 +489,51 @@ def test_pf_step_prof(mesh_device):
     BOOK.tag = "idle"
     d = Driver(md, m)
     reqs = {}
-    s32 = _ids(33000, 32)
-    s128 = _ids(131000, 128)
+    passes = [(r, False) for r in range(REPS)] + ([(REPS, True)] if LOGITS_PASS else [])
     try:
-        for sc in SCEN:
+        for p_i, p_logits in passes:
+            SEED_OFF[0] = 1000003 * p_i
+            LOGITS[0] = p_logits
+            _log(f"PF_PASS {p_i} logits {p_logits}")
+            s32 = _ids(33000, 32)
+            s128 = _ids(131000, 128)
+            _scen_pass(
+                d, md, m, reqs, s32, s128, sfx="" if p_i == 0 and not p_logits else ("#L" if p_logits else f"#{p_i}")
+            )
+        LOGITS[0] = False
+    finally:
+        _finish(d, reqs, boot_s)
+
+
+def _scen_pass(d, md, m, reqs, s32, s128, sfx):
+    if True:
+        for sc0 in SCEN:
+            sc = sc0
             t = time.time()
+            nm = sc0 + sfx
             try:
                 if sc == "cold_lane":
-                    reqs[sc] = d.request(sc, 0, _ids(300, 3), prof={0})
+                    reqs[nm] = d.request(nm, 0, _ids(300, 3), prof={0})
                 elif sc == "cold_one":
-                    reqs[sc] = d.request(sc, 0, _ids(2900, 29), prof={0})
+                    reqs[nm] = d.request(nm, 0, _ids(2900, 29), prof={0})
                 elif sc == "f32k":
-                    reqs[sc] = d.request(sc, 0, s32, prof={"final"})
+                    reqs[nm] = d.request(nm, 0, s32, prof={"final"})
                 elif sc in ("hit_lane", "hit_s", "hit_m", "hit_l"):
                     extra = {"hit_lane": 300, "hit_s": 2000, "hit_m": 3000, "hit_l": 4200}[sc]
                     ids = s32 + _ids(extra, 40 + extra)
-                    reqs[sc] = d.request(sc, 0, ids, start=32768, prof={32768, "final"})
+                    reqs[nm] = d.request(nm, 0, ids, start=32768, prof={32768, "final"})
+                elif sc == "hit_s_eager":
+                    ids = s32 + _ids(2000, 2040)
+                    os.environ["PF_FORCE_EAGER"] = "1"
+                    try:
+                        reqs[nm] = d._request(nm, 0, ids, start=32768, prof={32768, "final"})
+                    finally:
+                        os.environ["PF_FORCE_EAGER"] = "0"
+                elif sc in ("img_s", "img_l"):
+                    ids, mm = _image_prompt(m, sc)
+                    reqs[nm] = d._request(nm, 0, ids, start=0, prof={0, "final"}, mm=mm)
                 elif sc == "f128k":
-                    reqs[sc] = d.request(sc, 0, s128, prof={"final"} | set(F128_AT))
+                    reqs[nm] = d.request(nm, 0, s128, prof={"final"} | set(F128_AT))
                 elif sc in (
                     "cold_s",
                     "hit_lane_s",
@@ -456,32 +541,35 @@ def test_pf_step_prof(mesh_device):
                 ):  # (short-context hits: the prompt 2,000 tokens, its APC tip at 1,536)
                     s2 = _ids(2000, 22)
                     if sc == "cold_s":
-                        reqs[sc] = d.request(sc, 0, s2, prof={"final"})
+                        reqs[nm] = d.request(nm, 0, s2, prof={"final"})
                     else:
                         extra = 500 if sc == "hit_lane_s" else 2000
-                        reqs[sc] = d.request(sc, 0, s2 + _ids(extra, 60 + extra), start=1536, prof={1536, "final"})
+                        reqs[nm] = d.request(nm, 0, s2 + _ids(extra, 60 + extra), start=1536, prof={1536, "final"})
                 elif sc == "mb_a2a":
                     _mb_a2a(md)
                 elif sc == "hit128":
-                    reqs[sc] = d.request(sc, 0, s128 + _ids(2000, 2128), start=130560, prof={130560, "final"})
+                    reqs[nm] = d.request(nm, 0, s128 + _ids(2000, 2128), start=130560, prof={130560, "final"})
                 elif sc == "long":
                     ids = _ids(LONG, 527)
-                    reqs[sc] = d.request(sc, 0, ids, prof=set(LONG_AT) | {"final"})
+                    reqs[nm] = d.request(nm, 0, ids, prof=set(LONG_AT) | {"final"})
                     if PIPE:
-                        reqs[sc + "_pipe"] = d.request(sc + "_pipe", 0, ids, pipe=True)
+                        reqs[nm + "_pipe"] = d.request(nm + "_pipe", 0, ids, pipe=True)
                 else:
                     _log(f"PF unknown scenario {sc}")
                     continue
             except Exception as e:  # noqa: BLE001 - a failing scenario is a finding; the next one still runs
                 import traceback
 
-                _log(f"PF_SCEN_ERROR {sc}: {type(e).__name__}: {e}\n{traceback.format_exc()[-3000:]}")
+                _log(f"PF_SCEN_ERROR {nm}: {type(e).__name__}: {e}\n{traceback.format_exc()[-3000:]}")
                 try:
                     m.release_request(0)
                 except Exception:  # noqa: BLE001
                     pass
-            _log(f"PF_SCEN_DONE {sc} {round(time.time() - t, 1)} s")
-    finally:
+            _log(f"PF_SCEN_DONE {nm} {round(time.time() - t, 1)} s")
+
+
+def _finish(d, reqs, boot_s):
+    if True:
         json.dump(d.steps, open(os.path.join(OUT, "steps.json"), "w"), indent=0)
         json.dump(BOOK.replays, open(os.path.join(OUT, "replays.json"), "w"))
         json.dump(
