@@ -961,3 +961,18 @@ def test_unary_chain_relu_typecast(device):
 
     assert result.dtype == torch.bfloat16, f"expected bfloat16 output, got {result.dtype}"
     assert_equal(torch.relu(input_tensor).to(torch.bfloat16), result)
+
+
+def test_unary_chain_round_decimals(device):
+    """unary_chain([ROUND(2)]) must keep the decimals parameter in the golden."""
+    input_tensor = torch.linspace(-2.0, 2.0, 1024).reshape(1, 1, 32, 32)
+    tt_in = to_float32_tt_tensor(input_tensor, device)
+    ops_chain = [ttnn.UnaryWithParam(ttnn.UnaryOpType.ROUND, 2)]
+
+    golden_function = ttnn.get_golden_function(ttnn.unary_chain)
+    golden = golden_function(input_tensor, ops_chain)
+    result = ttnn.to_torch(ttnn.unary_chain(tt_in, ops_chain))
+
+    expected = torch.round(input_tensor, decimals=2)
+    assert_equal(expected, golden)
+    assert_with_ulp(expected_result=expected, actual_result=result, ulp_threshold=1)

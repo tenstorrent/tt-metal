@@ -1134,6 +1134,7 @@ def _unary_chain_torch_ops():
         ttnn.UnaryOpType.SUB_UNARY_SFPU: _unary_chain_word_op(lambda x, p: x - p, lambda a, s: a - s),
         ttnn.UnaryOpType.MUL_UNARY_SFPU: _unary_chain_word_op(lambda x, p: x * p, _mul_words),
         ttnn.UnaryOpType.DIV_UNARY_SFPU: lambda x, p: x / p,
+        ttnn.UnaryOpType.ROUND: lambda x, p: torch.round(x, decimals=int(p)),
         ttnn.UnaryOpType.RSUB: lambda x, p: p - x,
         ttnn.UnaryOpType.RDIV: lambda x, p: p / x,
         ttnn.UnaryOpType.POWER: lambda x, p: torch.pow(x, p),
