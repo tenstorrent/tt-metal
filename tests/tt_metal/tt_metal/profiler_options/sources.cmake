@@ -8,4 +8,5 @@ set(UNIT_TESTS_PROFILER_OPTIONS_SRC
     test_noc_counters_option.cpp
     test_riscv_pmc_option.cpp
     test_router_counters_option.cpp
+    test_streaming_profiler_clock_cores.cpp
 )

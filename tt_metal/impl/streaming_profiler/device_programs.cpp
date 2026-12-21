@@ -40,6 +40,7 @@
 #include "context/metal_context.hpp"
 #include "dispatch/dispatch_core_manager.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "impl/kernels/kernel.hpp"
 #include "impl/program/slow_dispatch.hpp"
 #include "llrt/metal_soc_descriptor.hpp"
@@ -166,6 +167,43 @@ std::vector<CoreCoord> sorted_yx(const std::unordered_set<CoreCoord>& cores) {
     std::vector<CoreCoord> out(cores.begin(), cores.end());
     std::ranges::sort(out, {}, [](const CoreCoord& core) { return std::pair(core.y, core.x); });
     return out;
+}
+
+std::pair<CoreCoords, std::optional<CoreCoords>> reserve_clock_cores(
+    IdleEthL1Arena& arena,
+    uint32_t chip,
+    std::span<const CoreCoords> idle_eth,
+    bool sync_check,
+    std::vector<std::shared_ptr<IdleEthL1Allocation>>& reservations) {
+    const auto at = [&](const CoreCoords& core) {
+        return IdleEthCore{.chip = static_cast<ChipId>(chip), .core = core.logical};
+    };
+    const auto is_free = [&](const CoreCoords& core) { return arena.is_free(at(core)); };
+    const auto wall_clock = std::ranges::find_if(idle_eth, is_free);
+    TT_FATAL(
+        wall_clock != idle_eth.end(),
+        "streaming profiler: device {} has {} idle ethernet cores and applications hold L1 on all of them; the "
+        "wall-clock core needs one",
+        chip,
+        idle_eth.size());
+    reservations.push_back(arena.reserve(at(*wall_clock), "streaming profiler"));
+    if (!sync_check) {
+        return {*wall_clock, std::nullopt};
+    }
+    auto free = idle_eth | std::views::filter(is_free);
+    const CoreCoord& target = wall_clock->phys;
+    const auto check = std::ranges::min_element(free, {}, [&](const CoreCoords& other) {
+        return std::abs(static_cast<int>(other.phys.x) - static_cast<int>(target.x)) +
+               std::abs(static_cast<int>(other.phys.y) - static_cast<int>(target.y));
+    });
+    TT_FATAL(
+        check != free.end(),
+        "streaming profiler: device {} has {} idle ethernet cores and none besides the wall-clock core is free of "
+        "application L1; the check core needs one",
+        chip,
+        idle_eth.size());
+    reservations.push_back(arena.reserve(at(*check), "streaming profiler"));
+    return {*wall_clock, *check};
 }
 
 DevicePrograms::DeviceCtx::DeviceCtx(distributed::MeshDevice& mesh, const distributed::MeshCoordinate& coord) :
@@ -576,24 +614,15 @@ void DevicePrograms::enumerate_eth_cores(DeviceCtx& ctx) {
     std::ranges::transform(idle, std::back_inserter(idle_eth), [&](const CoreCoord& logical) {
         return locate_core(cluster, chip, logical, CoreType::ETH);
     });
+    const auto [wall_clock_core, check_core] = reserve_clock_cores(
+        ctx.mesh->impl().idle_eth_l1_arena(), chip, idle_eth, capture_.sync_check, ctx.eth_reservations);
     ctx.wall_clock = {
-        .core = idle_eth.front(),
+        .core = wall_clock_core,
         .name = "wall clock",
         .ctrl = eth_l1_.ctrl,
         .stale_l1 = L1Range{.addr = eth_l1_.sample_ring, .bytes = offsetof(kernel_profiler::SyncSampleRing, samples)}};
-    if (capture_.sync_check) {
-        const CoreCoord& target = ctx.wall_clock.core.phys;
-        auto others = idle_eth | std::views::drop(1);
-        const auto check = std::ranges::min_element(others, {}, [&](const CoreCoords& other) {
-            return std::abs(static_cast<int>(other.phys.x) - static_cast<int>(target.x)) +
-                   std::abs(static_cast<int>(other.phys.y) - static_cast<int>(target.y));
-        });
-        TT_FATAL(
-            check != others.end(),
-            "streaming profiler: device {} has {} idle ethernet cores; the check core needs a second",
-            chip,
-            idle_eth.size());
-        ctx.check = ResidentCore{.core = *check, .name = "sync check", .ctrl = eth_l1_.ctrl};
+    if (check_core) {
+        ctx.check = ResidentCore{.core = *check_core, .name = "sync check", .ctrl = eth_l1_.ctrl};
     }
     const uint64_t idle_eth_control_vector_l1 =
         hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::PROFILER);
@@ -610,7 +639,7 @@ void DevicePrograms::enumerate_eth_cores(DeviceCtx& ctx) {
             zero_profiler_control(cluster, chip, producer.virt, producer.control_vector_l1);
         }
     }
-    // Every other idle eth core is a producer.
+    // App-held cores too; their rings skip the arena.
     for (const CoreCoords& idle_core : idle_eth) {
         if (idle_core.phys != ctx.wall_clock.core.phys && (!ctx.check || idle_core.phys != ctx.check->core.phys)) {
             const Producer& producer = add_producer(ctx, idle_core, CoreType::ETH, idle_eth_control_vector_l1);

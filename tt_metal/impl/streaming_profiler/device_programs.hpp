@@ -11,6 +11,7 @@
 #include <span>
 #include <string>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -27,6 +28,9 @@ class RunTimeOptions;
 }
 
 namespace tt::tt_metal {
+
+class IdleEthL1Arena;
+class IdleEthL1Allocation;
 
 namespace distributed {
 class MeshDevice;
@@ -51,6 +55,14 @@ struct CoreCoords {
 };
 CoreCoords locate_core(tt::Cluster& cluster, uint32_t chip, const CoreCoord& logical, CoreType type);
 
+// Picks and reserves the free clock cores.
+std::pair<CoreCoords, std::optional<CoreCoords>> reserve_clock_cores(
+    IdleEthL1Arena& arena,
+    uint32_t chip,
+    std::span<const CoreCoords> idle_eth,
+    bool sync_check,
+    std::vector<std::shared_ptr<IdleEthL1Allocation>>& reservations);
+
 void zero_l1(tt::Cluster& cluster, uint32_t chip, const CoreCoord& virt, uint64_t addr, uint32_t bytes);
 void zero_profiler_control(tt::Cluster& cluster, uint32_t chip, const CoreCoord& virt, uint64_t addr);
 
@@ -72,9 +84,9 @@ using RelayStateFn = std::function<void(uint32_t device_index, uint32_t socket_i
 // Runs a capture's resident kernels on each chip. Relays on DRAM cores ship the worker cores' profiler rings to the
 // host. On an idle eth core, the wall-clock core measures the chip's wall clock against its refclk. The relay nearest
 // it also ships the eth cores' profiler rings and the clock sync's records. With the sync check on, a second idle eth
-// core, the check core, samples both clocks to measure the sync's accuracy. The active eth cores on the two sides of a
-// synced link run its link sync ports. Destroying a DevicePrograms stops these kernels and closes their sockets, so it
-// must be destroyed while its mesh is open.
+// core, the check core, samples both clocks to measure the sync's accuracy. Both are reserved in the idle eth arena.
+// The active eth cores on the two sides of a synced link run its link sync ports. Destroying a DevicePrograms stops
+// these kernels and closes their sockets, so it must be destroyed while its mesh is open.
 class DevicePrograms {
 public:
     DevicePrograms();
@@ -142,6 +154,8 @@ private:
         ResidentCore wall_clock;
         // Index of the eth-draining relay in relays.
         std::optional<uint32_t> eth_relay;
+        // Arena holds on the clock cores.
+        std::vector<std::shared_ptr<IdleEthL1Allocation>> eth_reservations;
 
         const Producer& wall_clock_producer() const { return producers[worker_count]; }
         std::span<const Producer> eth_producers() const { return std::span(producers).subspan(worker_count); }
