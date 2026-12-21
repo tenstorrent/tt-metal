@@ -135,7 +135,7 @@ def postprocess_unet_output_tensor(x):
 
 The sliding window ops support HEIGHT, BLOCK, and WIDTH sharding, which have different benefits depending on the types of convolutions present in your specific model architecture.
 
-An overview of the sliding window TT-NN operations (such as `ttnn.conv2d`, `ttnn.maxpool2d`) can be found here: [link](./ttcnn.md).
+An overview of the sliding window TT-NN operations (such as `ttnn.conv2d`, `ttnn.max_pool2d`) can be found here: [link](./ttcnn.md).
 
 ## Optimizations
 
@@ -176,7 +176,7 @@ Tracing is a feature that allows you to reduce the op-to-op latency (i.e. the ti
 
 TT-Metal/TT-NN also supports multiple command queues so that commands can be dispatched to the device in parallel. Each command queue supports writing/reading buffers and launching programs (i.e. operations). Ultamitely the goal of this feature is to "pipeline" subsequent model invocations together by overlapping data transfers and op execution. There are several configurations that can be used for a model, depending on whether the model is I/O bound or operation bound.
 
-For our UNet model, we find that a configuration where one queue is responsible for doing I/O, and one queue is responsible for enqueuing op execution is best. This is because the input and output tensors for this model are large and have more host overhead and long data transfer times. This is described in detail [here](../AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels.md#232-ops-on-cq-0-input-writes-and-output-readback-on-cq-1).
+For our UNet model, we find that a configuration where one queue is responsible for doing I/O, and one queue is responsible for enqueuing op execution is best. This is because the input and output tensors for this model are large and have more host overhead and long data transfer times. This is described in detail [here](../AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels.md#233-ops-on-cq0-input-writes-and-output-readback-on-cq1).
 
 Combining these two features should For more details on tracing and multi-CQs, check out the [Advanced Performance Optimizations for Models](./../AdvancedPerformanceOptimizationsForModels/AdvancedPerformanceOptimizationsForModels.md) guide.
 
