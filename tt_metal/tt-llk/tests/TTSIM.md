@@ -154,6 +154,8 @@ one, add its row here. A row can go once ttsim closes that gap.
 | No Quasar bank-1 semaphore reads (barrier semaphores 8–11) | `barrier.h` `reset_semaphores()` | The reset of the profiler-barrier semaphores (8–11) is skipped in `LLK_PROFILER` builds. |
 | No debug feature disable register | `counters.h` `clear_debug_features()` | The clear is skipped. |
 | Blackhole `PACK_GLOBAL_CFG_CTL`: any access aborts | `tt_llk_blackhole/common/inc/cpack_common.h` (production LLK), `tt_metal/llrt/hal/tt-1xx/blackhole/bh_hal.cpp` (tt-metal JIT builds) | The fast tile end drain write for L1 accumulate is skipped. |
+| Blackhole packer DEST offset register: the cfg read of `RMWCIB` aborts | `tt_llk_blackhole/llk_lib/llk_pack_common.h` `llk_pack_offset_rmw_modeled` (`_llk_pack_dest_section_done_`) | The early next half offset is written from the GPRs (`WRCFG`), the form fast untilize uses on silicon. The `RMWCIB` form runs only on silicon. |
+| Blackhole packer channel-1 W offset (`PCK0_ADDR_CTRL_ZW_REG_1_Wstride`, the ch1 W counter) | `tt_metal/hw/ckernels/blackhole/metal/llk_api/llk_pack_block.h` `llk_pack_ch1_w_modeled` | The closed and W offset block pack forms pack per tile. The W form runs only on silicon. |
 | No timing of the Wormhole L1 port that TRISC1 and TRISC2 fetch through | `brisc.cpp` | TRISC1 is not released first. |
 | BRISC resets the TRISCs as soon as their L1 mailboxes read complete | `trisc.cpp` `_start` | Coverage builds write the mailbox after `gcov_dump`. |
 | No simulation server (ttsim runs in process) | `llk_pytest_plugin.py` | ttsim is initialized when the plugin is imported, and `--reset-simulator-per-test` is rejected. |
