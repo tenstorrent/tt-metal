@@ -32,3 +32,21 @@ ALWI void counters_only_pop(std::uint32_t dfb_id) {
     dummy_unpack(dfb_id);
 #endif
 }
+
+// copy_tile that takes a loan of the Dest section from MATH when the DFB unpacks straight to Dest, as Quasar
+// requires. Whether it does is fixed by the DFB's format (the check bcast.h makes): a DFB read through SrcA takes no
+// loan. WH/BH need no loan.
+ALWI void copy_tile_with_dest_loan(std::uint32_t dfb_id, std::uint32_t tile, std::uint32_t dst) {
+#if defined(ARCH_QUASAR) && (defined(TRISC_UNPACK) || defined(TRISC_MATH))
+    const bool to_dest = UnpackToDestEn && operand_fits_unpack_to_dest(get_operand_id(dfb_id));
+    if (to_dest) {
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    }
+    copy_tile(dfb_id, tile, dst);
+    if (to_dest) {
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+    }
+#else
+    copy_tile(dfb_id, tile, dst);
+#endif
+}
