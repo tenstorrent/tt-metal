@@ -5,6 +5,9 @@
 
 import importlib.util
 import os
+import subprocess
+import sys
+import uuid
 from contextlib import contextmanager
 from pathlib import Path
 from unittest.mock import patch
@@ -20,12 +23,13 @@ def _load(name):
 
 
 @contextmanager
-def flash_runner(width=1, capacity=None):
+def flash_runner(width=1, capacity=None, *, trace=True):
     with patch.dict(os.environ):
         for key in list(os.environ):
             if key.startswith("PREFILL_") and key not in ("PREFILL_HF_MODEL", "PREFILL_TTNN_CACHE"):
                 del os.environ[key]
         os.environ["PREFILL_MANIFEST"] = str(MANIFEST)
+        os.environ["PREFILL_USE_TRACE"] = str(int(trace))
         if capacity is not None:
             os.environ["PREFILL_MAX_SEQ_LEN"] = str(capacity)
         if width > 1:
@@ -109,3 +113,61 @@ def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None):
             return extents
         finally:
             sockets.release_traces()
+
+
+def serve_probes(runtime, cache, prompt_dir, logs):
+    """Run the production single-stage service and its device-less producer on separate processes."""
+    from .metrics import PROBE_COUNT, WARMUP_CHUNKS
+
+    cfg = runtime.config
+    with flash_runner(capacity=cfg.max_seq_len, trace=cfg.use_trace) as (runner, _):
+        ttnn = runner.ttnn
+        if not ttnn.distributed_context_is_initialized():
+            ttnn.init_distributed_context()
+        assert ttnn.distributed_context_get_size() == 1
+        assert runner.NUM_USERS == cfg.num_users == 2 and runner.FORWARD_CHUNKS == cfg.forward_chunks == 1
+        layout = runner.StageLayout.from_env(1)
+        service_id = f"flash_{uuid.uuid4().hex}"
+        os.environ.update(
+            PREFILL_H2D_SERVICE_ID=service_id,
+            PREFILL_LAYER_COMPLETION_RING=f"/tt_{service_id}",
+            PREFILL_MIGRATION_TABLE_PATH=str(prompt_dir / "table.pb"),
+            PREFILL_MIGRATION_DEVICE_MAP_PATH=str(prompt_dir / "map.json"),
+        )
+        env = dict(
+            os.environ,
+            PREFILL_NUM_USERS="1",  # One active slot, as in GLM's single-request perf leg.
+            PREFILL_TRACE_DIR=str(prompt_dir),
+            PREFILL_PRODUCER_CHUNKS=str(PROBE_COUNT),
+            PREFILL_PRODUCER_WARMUP_CHUNKS=str(WARMUP_CHUNKS),
+            PREFILL_PRODUCER_MAX_REQUESTS="1",
+            PREFILL_PRODUCER_DRAIN_ACKS="1",
+            PREFILL_H2D_CONNECT_TIMEOUT="120",
+            PREFILL_SEND_SHUTDOWN="1",
+        )
+        # The runner normally waits indefinitely for clients. Bound a blocked socket read
+        # even if the producer fails before issuing a shutdown sentinel.
+        mesh = runtime.mesh_device
+        saved = ttnn.device.GetOperationTimeoutSeconds(mesh)
+        runner.CHUNK_TIMEOUT_SECONDS = 0
+        runner._armed_op_timeout_seconds = saved or 180
+        logs.mkdir()
+        with (logs / "producer.log").open("x") as output:
+            command = [
+                sys.executable,
+                "-m",
+                "models.demos.common.prefill.runners.prefill_producer",
+                "--manifest",
+                str(MANIFEST),
+            ]
+            proc = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT)
+            try:
+                ttnn.device.SetOperationTimeoutSeconds(mesh, runner._armed_op_timeout_seconds)
+                runner._serve_request(runtime, cache, mesh, runtime.checkpoint, layout, 0, True)
+                if proc.wait(timeout=60):
+                    raise subprocess.CalledProcessError(proc.returncode, command)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait(timeout=10)
+                ttnn.device.SetOperationTimeoutSeconds(mesh, saved)

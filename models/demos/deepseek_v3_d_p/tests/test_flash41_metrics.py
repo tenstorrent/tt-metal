@@ -129,3 +129,87 @@ def test_prompt_gate(trace, monkeypatch, tmp_path, capsys):
     for invalid in [0, 1, float("nan")]:
         margins["@1020k"]["throughput_tok_s"] = invalid
         assert gate() == 1
+
+
+@pytest.mark.parametrize("trace", [True, False])
+def test_shared_probe_clock(trace, tmp_path, expect_error):
+    from models.demos.deepseek_v3_d_p.tests.flash41.metrics import serving_metrics
+
+    path = tmp_path / "producer.log"
+    layers = ",".join(f"{i}-{i+1}@{i:.1f}" for i in range(40))
+    rows = []
+    for warmup, n in [(1, 10), (0, 204)]:
+        for i in range(n):
+            end = 1 + (len(rows) + 1) * 0.2
+            rows.append(
+                f"[producer] CHUNK_RETIRE slot=0 start={i*5120} end={(i+1)*5120} "
+                f"first={end-0.04:.6f} retire={end:.6f} warmup={warmup} acks=40 layers={layers}\n"
+            )
+    rows.append("[producer] first_push=3.01\n")
+    path.write_text("".join(rows))
+    rec = serving_metrics(tmp_path, trace)
+    assert rec["ttfs_ms"] == pytest.approx(190)
+    assert rec["throughput_tok_s"] == pytest.approx(measure(_rows(200, 204), trace, probes=True)["throughput_tok_s"])
+    assert bool(rec["ttft_s"]) == (not trace)
+    assert rec["num_chunks"] == 204
+    for bad, reason in [
+        (rows[:-1], "first measured push"),
+        (rows[1:], "Incomplete"),
+        ([*rows[:10], *rows[11:13], rows[10], *rows[13:]], "Wrong SC1 retirement"),
+        ([rows[0].replace("0-1@", "1-2@"), *rows[1:]], "40 ordered"),
+    ]:
+        path.write_text("".join(bad))
+        with expect_error(ValueError, reason):
+            serving_metrics(tmp_path, trace)
+
+
+@pytest.mark.parametrize("fail", [False, True])
+def test_serving_launch(tmp_path, monkeypatch, expect_error, fail):
+    import os
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    from models.demos.deepseek_v3_d_p.tests.flash41 import runner as launch
+
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(max_seq_len=1049600, num_users=2, forward_chunks=1, use_trace=True),
+        mesh_device=object(),
+        checkpoint=object(),
+    )
+    original = launch._load
+    proc = Mock()
+    proc.wait.return_value = 0
+    proc.poll.return_value = None if fail else 0
+    popen = Mock(return_value=proc)
+    monkeypatch.setattr(launch.subprocess, "Popen", popen)
+
+    def serve(*args):
+        assert args[:4] == (runtime, cache, runtime.mesh_device, runtime.checkpoint)
+        assert args[-2:] == (0, True)
+        env = popen.call_args.kwargs["env"]
+        assert env["PREFILL_H2D_SERVICE_ID"] == os.environ["PREFILL_H2D_SERVICE_ID"]
+        assert env["PREFILL_NUM_USERS"] == "1" and os.environ["PREFILL_NUM_USERS"] == "2"
+        assert env["PREFILL_PRODUCER_CHUNKS"] == "204" and env["PREFILL_PRODUCER_WARMUP_CHUNKS"] == "10"
+        assert env["PREFILL_SEND_SHUTDOWN"] == env["PREFILL_PRODUCER_DRAIN_ACKS"] == "1"
+        if fail:
+            raise RuntimeError("runner failed")
+
+    def load(name):
+        module = original(name)
+        if name == "prefill_runner":
+            module._serve_request = serve
+            module.ttnn = Mock(distributed_context_get_size=lambda: 1)
+        return module
+
+    monkeypatch.setattr(launch, "_load", load)
+    cache = object()
+    args = runtime, cache, tmp_path, tmp_path / "logs"
+    if fail:
+        with expect_error(RuntimeError, "runner failed"):
+            launch.serve_probes(*args)
+        proc.kill.assert_called_once()
+        proc.wait.assert_called_once_with(timeout=10)
+    else:
+        launch.serve_probes(*args)
+        proc.kill.assert_not_called()
+        proc.wait.assert_called_once_with(timeout=60)

@@ -61,10 +61,26 @@ this path. Keep migration and the generic MLA output checker disabled.
 Run `models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes trace RESULT_DIR`
 from the repository root for one local development pass. Replace `trace`
 with `eager` for the eager leg. After ten warmup chunks, measure one
-1,044,480-token prompt. Flash has one 5,120-token chunk in flight at a
-time (204 chunks). The GLM-5.3 `sc1_4x4_mtp_kv_share` reference has two
+1,044,480-token prompt. Flash runs one stage, one active request and one
+5,120-token chunk per forward (204 chunks), with two slots allocated. The GLM-5.3 `sc1_4x4_mtp_kv_share` reference has two
 pipeline stages with two 2,560-token chunks in flight (408 chunks).
 The different chunk boundaries give different probe labels.
+
+The probes job uses the shared runner's single-stage service on the pytest
+mesh. A separate prefill producer pushes through H2D and drains the shared
+completion channel. The producer can queue work ahead of the active forward.
+The shared CI summary computes rates over up to eight forward retirement
+intervals on the producer clock. Time starts at the retirement on the
+left of each window. TTFS starts before the first measured payload is
+built and ends when the producer sees all 40 layer completions. Warmup,
+compilation, capture and the final native record checks are outside timing.
+The result directory retains `ranklogs/producer.log` and the mode JSON.
+
+For an integration comparison on the same Galaxy and checkout, run
+`models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh direct trace DIRECT_DIR`
+with the same inputs. This diagnostic submits prebuilt payloads in process
+and times local callbacks. Compare the final record digests and the six
+rates against the shared run. Only the shared path uses CI baselines.
 
 The Flash gate requires complete retirement and finite positive throughput
 at @5k, @50k, @100k, @255k, @510k and @1020k. Time from first submission
