@@ -26,6 +26,7 @@ import numpy as np
 import ttnn
 
 import ttml.init
+from dcp_test_helpers import per_shard_fused as per_shard_fused
 from ttml.distributed_checkpointing._boxes import Box
 from ttml.distributed_checkpointing._errors import TopologyError
 from ttml.distributed_checkpointing._index import (
@@ -66,9 +67,6 @@ def label_local_shape(label: Label, global_shape) -> tuple[int, ...]:
 def world(placements, dist_shape, mesh_shape=None) -> Label:
     """A label whose distribution coordinates are the row-major walk of ``mesh_shape`` (``dist_shape`` by default)."""
     return Label(tuple(placements), tuple(dist_shape), tuple(dist_coords(mesh_shape or dist_shape)))
-
-
-from dcp_test_helpers import per_shard_fused
 
 
 def arange(shape) -> np.ndarray:

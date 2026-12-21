@@ -7,10 +7,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from itertools import product
 from types import SimpleNamespace
 from typing import Any
 
-import ml_dtypes
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
@@ -62,21 +62,27 @@ def stub_canonical_model(
 ) -> StubModelHarness:
     """Patch ``_canonical``'s model/device hooks once for device-free canonical assign and format tests."""
     from ttml.distributed_checkpointing import _canonical as canonical_mod
-    from ttml.distributed_checkpointing._state_dict import LiveTensor
+    from ttml.distributed_checkpointing._state_dict import LOGICAL_DTYPES, LiveTensor
+
+    if has_hf_spec and spec_fn is None and live_tensors is None:
+        raise ValueError("pass spec_fn when has_hf_spec=True")
 
     placed: dict[str, np.ndarray] = {}
     reshard_calls = [0]
     cached_shards: dict[str, object] = {"dummy": object()}
     fsdp_state = SimpleNamespace(_cached_shards=cached_shards)
+    mesh_coords = [tuple(c) for c in product(*(range(d) for d in mesh_shape))]
 
     if live_tensors is None:
         assert param_shapes is not None, "pass param_shapes or live_tensors"
-        label = dcp.Label.normalized(
-            [dcp.Placement.replicate()] * len(mesh_shape), list(mesh_shape), [tuple(0 for _ in mesh_shape)], rank=4
-        )
         built_live = []
-        alias_entries = []
         for name, shape in param_shapes.items():
+            label = dcp.Label.normalized(
+                [dcp.Placement.replicate()] * len(mesh_shape),
+                list(mesh_shape),
+                mesh_coords,
+                rank=len(shape),
+            )
             dt = (dtypes or {}).get(name, "F32")
             aliases = (tied_aliases or {}).get(name, ())
             live_keys = tuple(sorted({f"model/{name}", *(f"model/{a}" for a in aliases)}))
@@ -92,13 +98,13 @@ def stub_canonical_model(
                 live_keys=live_keys,
             )
             built_live.append(LiveTensor(key=f"model/{name}", tensor=None, info=tinfo, fused_name=False))
-            alias_entries.append((f"model/{name}", live_keys, name))
         live_tensors = built_live
-        param_names_tuple = tuple(param_shapes)
-        name_to_primary = dcp.alias_map(alias_entries, "model/")
-        monkeypatch.setattr(
-            canonical_mod, "collect_model_names", lambda _m, include_buffers=False: (param_names_tuple, name_to_primary)
-        )
+
+    def fake_collect_names(_m, include_buffers: bool = False):
+        selected = [lt for lt in live_tensors if include_buffers or lt.info.role == "param"]
+        primaries = tuple(lt.key[len("model/") :] for lt in selected)
+        entries = [(lt.key, lt.info.live_keys, lt.key[len("model/") :]) for lt in selected]
+        return primaries, dcp.alias_map(entries, "model/")
 
     def fake_reshard(_m):
         reshard_calls[0] += 1
@@ -106,10 +112,11 @@ def stub_canonical_model(
 
     def default_place(lt, shards, _dev, _loc):
         carrier_arr = next(iter(shards.values()))
-        logical = ml_dtypes.bfloat16 if lt.info.dtype == "BF16" else np.float32
+        logical = LOGICAL_DTYPES[lt.info.dtype]
         placed[lt.key[len("model/") :]] = carrier_arr.view(logical).copy()
 
-    local = coords if coords is not None else [tuple(0 for _ in mesh_shape)]
+    local = coords if coords is not None else mesh_coords
+    monkeypatch.setattr(canonical_mod, "collect_model_names", fake_collect_names)
     monkeypatch.setattr(canonical_mod, "reshard_fsdp_modules", fake_reshard)
     monkeypatch.setattr(canonical_mod, "collect_model", lambda _m: live_tensors)
     monkeypatch.setattr(canonical_mod, "mesh_device", lambda: SimpleNamespace(shape=mesh_shape))
@@ -117,7 +124,7 @@ def stub_canonical_model(
     monkeypatch.setattr(canonical_mod, "_place", place_fn or default_place)
     monkeypatch.setattr(canonical_mod, "check_label_unchanged", lambda lt, when: None)
 
-    if has_hf_spec:
+    if has_hf_spec and spec_fn is not None:
 
         class StubModel:
             def __init__(self):

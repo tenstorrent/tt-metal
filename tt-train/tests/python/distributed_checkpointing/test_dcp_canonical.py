@@ -809,7 +809,9 @@ def test_assign_canonical_converts_one_parameter_at_a_time(monkeypatch):
 
 def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error, monkeypatch):
     """Blocked float32 range checks for bfloat16 match direct min/max across block boundaries, extremes,
-    ``-0.0``, NaN/Inf in any block, and non-contiguous views."""
+    ``-0.0``, non-finite skipping, and non-contiguous views; also verifies shared ``validate_names`` and
+    ``classify_canonical_shape`` edge cases."""
+    import warnings
     from ttml.common import utils as common_utils
 
     monkeypatch.setattr(common_utils, "FINITE_RANGE_BLOCK", 5)
@@ -820,46 +822,21 @@ def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error,
         [-0.0, 1.0, -2.5, 0.5, 3.0, -bf16_max, 0.25, 4.0, -1.0, 2.0, 0.0, bf16_max, -0.5],
         dtype=ml_dtypes.bfloat16,
     )
-    lo, hi = common_utils.finite_range(vals, widen_f32=True, stop_on_nonfinite=True)
+    lo, hi = common_utils.finite_range(vals, widen_f32=True)
     assert lo == np.float32(-bf16_max) and hi == np.float32(bf16_max)
-    canonical_module._check_assign_dtype("w", vals, "BF16")
-    canonical_module._check_assign_dtype("w", vals, "F32")
-
-    # Non-finite values in first, middle, and partial tail blocks are all refused.
-    for bad_val in (np.nan, np.inf, -np.inf):
-        for idx in (0, 7, 12):
-            bad = vals.copy()
-            bad[idx] = ml_dtypes.bfloat16(bad_val)
-            with expect_error(CheckpointError, "non-finite"):
-                canonical_module._check_assign_dtype("w", bad, "BF16")
 
     # F-contiguous and non-contiguous strided views spanning multiple blocks.
     grid = np.arange(-12, 12, dtype=ml_dtypes.bfloat16).reshape(4, 6)
     f_contig = np.asfortranarray(grid)
     assert f_contig.flags.f_contiguous and not f_contig.flags.c_contiguous
-    assert common_utils.finite_range(f_contig, widen_f32=True, stop_on_nonfinite=True) == (
-        np.float32(-12.0),
-        np.float32(11.0),
-    )
+    assert common_utils.finite_range(f_contig, widen_f32=True) == (np.float32(-12.0), np.float32(11.0))
 
     strided = np.arange(-24, 24, dtype=ml_dtypes.bfloat16).reshape(6, 8)[::2, ::2]
     assert not strided.flags.c_contiguous and not strided.flags.f_contiguous
-    assert common_utils.finite_range(strided, widen_f32=True, stop_on_nonfinite=True) == (
-        np.float32(-24.0),
-        np.float32(14.0),
-    )
-    canonical_module._check_assign_dtype("w", strided, "BF16")
+    assert common_utils.finite_range(strided, widen_f32=True) == (np.float32(-24.0), np.float32(14.0))
 
-    strided_bad = np.arange(48, dtype=ml_dtypes.bfloat16).reshape(6, 8)
-    strided_bad[4, 6] = ml_dtypes.bfloat16(np.nan)
-    with expect_error(CheckpointError, "non-finite"):
-        canonical_module._check_assign_dtype("w", strided_bad[::2, ::2], "BF16")
-
-    # Direct helper boundaries: iter_bounded_chunks chunk sizes & C-order reconstruction, explicit block_elems,
-    # invalid block_elems <= 0 / bool, all-NaN non-contiguous skip vs stop_on_nonfinite short-circuit, and
-    # range_fits_dtype warning-free overflow check outside np.errstate.
-    import warnings
-
+    # Direct helper boundaries: iter_bounded_chunks, explicit block_elems, invalid block_elems, all-NaN skip,
+    # range_fits_dtype warning-free overflow check, validate_names, and classify_canonical_shape.
     nc_4d = np.arange(96, dtype=np.float32).reshape(1, 1, 8, 12)[:, :, ::2, ::3]
     chunks = list(common_utils.iter_bounded_chunks(nc_4d, 5))
     assert chunks and all(chunk.size <= 5 for chunk in chunks)
@@ -877,19 +854,28 @@ def test_bf16_range_blocks_handles_extremes_non_finite_and_strided(expect_error,
 
     assert common_utils.finite_range(nc_4d, block_elems=5) == (np.float32(0.0), np.float32(81.0))
     all_nan_nc = np.full((6, 6), np.nan, dtype=ml_dtypes.bfloat16)[::2, ::2]
-    assert common_utils.finite_range(all_nan_nc, widen_f32=True, stop_on_nonfinite=False, block_elems=3) == (None, None)
-    lo_stop, hi_stop = common_utils.finite_range(
-        np.array([np.nan, 1.0, 2.0, 3.0, 4.0, 5.0], dtype=ml_dtypes.bfloat16),
-        widen_f32=True,
-        stop_on_nonfinite=True,
-        block_elems=2,
-    )
-    assert not (np.isfinite(lo_stop) and np.isfinite(hi_stop))
+    assert common_utils.finite_range(all_nan_nc, widen_f32=True, block_elems=3) == (None, None)
+    mixed_nan = np.array([np.nan, -2.0, np.inf, 3.0, -np.inf], dtype=ml_dtypes.bfloat16)
+    assert common_utils.finite_range(mixed_nan, widen_f32=True, block_elems=2) == (np.float32(-2.0), np.float32(3.0))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         assert common_utils.range_fits_dtype(np.float32(-1e5), np.float32(1e5), np.dtype(np.float16)) is False
         assert common_utils.range_fits_dtype(np.float32(-100.0), np.float32(100.0), np.dtype(np.float16)) is True
     assert not caught, f"range_fits_dtype emitted unexpected warnings: {caught}"
+
+    assert common_utils.validate_names(["b", "a", "b"], deduplicate=True) == ("b", "a")
+    with expect_error(TypeError, "must be an iterable"):
+        common_utils.validate_names(42)
+    with expect_error(TypeError, "ordered iterable"):
+        common_utils.validate_names(frozenset({"a"}), reject_unordered_set=True)
+    with expect_error(ValueError, "non-empty strings"):
+        common_utils.validate_names([""])
+
+    assert common_utils.classify_canonical_shape((2, 4, 2), (2, 1, 1, 4, 2)) == "exact"
+    assert common_utils.classify_canonical_shape((2, 4, 2), (2, 2, 4, 2)) == "mismatch"
+    assert common_utils.classify_canonical_shape((1, 6, 4), (1, 1, 8, 4), allow_row_padding=True) == "pad_rows"
+    assert common_utils.classify_canonical_shape((8, 4), (1, 1, 8, 4), allow_row_padding=True) == "exact"
+    assert common_utils.classify_canonical_shape((2, 6, 4), (1, 1, 8, 4), allow_row_padding=True) == "mismatch"
 
 
 def test_yield_aliases_releases_array_reference_before_next_yield():
@@ -1162,64 +1148,68 @@ def test_assign_canonical_stream_padding_dtype_and_partial_failure(monkeypatch, 
 
 
 def test_f16_nonfinite_fast_path_and_reshape_canonical_array_edges(monkeypatch, expect_error):
-    # F16 and BF16 bit-tests accept finite extremes (including big-endian and strided views) and reject NaN/+Inf/-Inf.
+    # F16 and BF16 bit-tests accept finite extremes (including big-endian F16, F-contiguous, and strided views)
+    # and reject NaN/+Inf/-Inf across chunk boundaries.
     finite = np.array([-65504.0, -6.1035e-5, -0.0, 0.0, 1.5, 65504.0], dtype=np.float16)
-    canonical_module._check_assign_dtype("w", finite, "BF16")
-    canonical_module._check_assign_dtype("w", finite, "F32")
-    canonical_module._check_assign_dtype("w", finite.astype(">f2"), "BF16")
+    bf16_max = ml_dtypes.finfo(ml_dtypes.bfloat16).max
+    bf16_finite = np.array([-bf16_max, -1.17549435e-38, -0.0, 0.0, 1.5, bf16_max], dtype=ml_dtypes.bfloat16)
+    for arr in (finite, finite.astype(">f2"), bf16_finite):
+        canonical_module._check_assign_dtype("w", arr, "BF16")
+        canonical_module._check_assign_dtype("w", arr, "F32")
 
-    bf16_finite = np.array([-3.38953139e38, -1.17549435e-38, -0.0, 0.0, 1.5, 3.38953139e38], dtype=ml_dtypes.bfloat16)
-    canonical_module._check_assign_dtype("w", bf16_finite, "BF16")
-    canonical_module._check_assign_dtype("w", bf16_finite, "F32")
-    for bad_bf16 in (np.nan, np.inf, -np.inf):
-        with expect_error(CheckpointError, "non-finite"):
-            canonical_module._check_assign_dtype("w", np.array([1.0, bad_bf16], dtype=ml_dtypes.bfloat16), "BF16")
-        b4_bf16 = np.zeros((1, 1, 6, 6), dtype=ml_dtypes.bfloat16)
-        b4_bf16[0, 0, 4, 4] = ml_dtypes.bfloat16(bad_bf16)
-        with expect_error(CheckpointError, "non-finite"):
-            canonical_module._check_assign_dtype("w", b4_bf16[:, :, :, ::2], "F32")
-    strided_2d = np.arange(64, dtype=np.float16).reshape(8, 8).T[:, ::2]
-    assert not strided_2d.flags.c_contiguous and not strided_2d.flags.f_contiguous
-    canonical_module._check_assign_dtype("w", strided_2d, "BF16")
-    strided_1d = np.arange(16, dtype=np.float16)[::2]
-    assert not strided_1d.flags.c_contiguous and not strided_1d.flags.f_contiguous
-    canonical_module._check_assign_dtype("w", strided_1d, "BF16")
-    strided_4d = np.arange(64, dtype=np.float16).reshape(1, 1, 8, 8)[:, :, :, ::2]
-    assert not strided_4d.flags.c_contiguous and not strided_4d.flags.f_contiguous
-    canonical_module._check_assign_dtype("w", strided_4d, "BF16")
+    for dt in (np.float16, ml_dtypes.bfloat16):
+        f_contig = np.asfortranarray(np.arange(-12, 12, dtype=dt).reshape(4, 6))
+        assert f_contig.flags.f_contiguous and not f_contig.flags.c_contiguous
+        canonical_module._check_assign_dtype("w", f_contig, "BF16")
+        strided_2d = np.arange(64, dtype=dt).reshape(8, 8).T[:, ::2]
+        assert not strided_2d.flags.c_contiguous and not strided_2d.flags.f_contiguous
+        canonical_module._check_assign_dtype("w", strided_2d, "BF16")
+        strided_1d = np.arange(16, dtype=dt)[::2]
+        assert not strided_1d.flags.c_contiguous and not strided_1d.flags.f_contiguous
+        canonical_module._check_assign_dtype("w", strided_1d, "BF16")
+        strided_4d = np.arange(64, dtype=dt).reshape(1, 1, 8, 8)[:, :, :, ::2]
+        assert not strided_4d.flags.c_contiguous and not strided_4d.flags.f_contiguous
+        canonical_module._check_assign_dtype("w", strided_4d, "BF16")
 
-    # Crosses the 1M-element chunk boundary cleanly.
-    big = np.zeros(canonical_module._CHUNK_BLOCK_ELEMS + 17, dtype=np.float16)
-    canonical_module._check_assign_dtype("w", big, "BF16")
-    big[-1] = np.float16(np.inf)
-    with expect_error(CheckpointError, "non-finite"):
+        # Crosses the 1M-element chunk boundary cleanly.
+        big = np.zeros(canonical_module._CHUNK_BLOCK_ELEMS + 17, dtype=dt)
         canonical_module._check_assign_dtype("w", big, "BF16")
+        big[-1] = dt(np.inf)
+        with expect_error(CheckpointError, "non-finite"):
+            canonical_module._check_assign_dtype("w", big, "BF16")
 
-    # Exercise multi-chunk bounded stepping on truly non-contiguous 1-D, 2-D, and 4-D (1, 1, R, C) views.
+    # Exercise multi-chunk bounded stepping on contiguous, F-contiguous, and non-contiguous 1-D/2-D/4-D views.
     monkeypatch.setattr(canonical_module, "_CHUNK_BLOCK_ELEMS", 4)
     for bad_val in (np.nan, np.inf, -np.inf):
-        for dt in (np.float16, ">f2"):
-            arr = np.array([1.0, bad_val, 2.0], dtype=dt)
-            with expect_error(CheckpointError, "non-finite"):
-                canonical_module._check_assign_dtype("w", arr, "BF16")
+        for dt, scalar_cls in (
+            (np.float16, np.float16),
+            (">f2", np.float16),
+            (ml_dtypes.bfloat16, ml_dtypes.bfloat16),
+        ):
+            for idx in (0, 6, 12):
+                arr = np.zeros(13, dtype=dt)
+                arr[idx] = scalar_cls(bad_val)
+                with expect_error(CheckpointError, "non-finite"):
+                    canonical_module._check_assign_dtype("w", arr, "BF16")
             b1 = np.zeros(12, dtype=dt)
-            b1[10] = np.float16(bad_val)
+            b1[10] = scalar_cls(bad_val)
             v1 = b1[::2]
             assert not v1.flags.c_contiguous and not v1.flags.f_contiguous
             with expect_error(CheckpointError, "non-finite"):
                 canonical_module._check_assign_dtype("w", v1, "BF16")
-        b2 = np.zeros((6, 6), dtype=np.float16)
-        b2[4, 4] = np.float16(bad_val)
-        v2 = b2[::2, ::2]
-        assert not v2.flags.c_contiguous and not v2.flags.f_contiguous
-        with expect_error(CheckpointError, "non-finite"):
-            canonical_module._check_assign_dtype("w", v2, "BF16")
-        b4 = np.zeros((1, 1, 6, 6), dtype=np.float16)
-        b4[0, 0, 4, 4] = np.float16(bad_val)
-        v4 = b4[:, :, :, ::2]
-        assert not v4.flags.c_contiguous and not v4.flags.f_contiguous
-        with expect_error(CheckpointError, "non-finite"):
-            canonical_module._check_assign_dtype("w", v4, "BF16")
+        for dt in (np.float16, ml_dtypes.bfloat16):
+            b2 = np.zeros((6, 6), dtype=dt)
+            b2[4, 4] = dt(bad_val)
+            v2 = b2[::2, ::2]
+            assert not v2.flags.c_contiguous and not v2.flags.f_contiguous
+            with expect_error(CheckpointError, "non-finite"):
+                canonical_module._check_assign_dtype("w", v2, "BF16")
+            b4 = np.zeros((1, 1, 6, 6), dtype=dt)
+            b4[0, 0, 4, 4] = dt(bad_val)
+            v4 = b4[:, :, :, ::2]
+            assert not v4.flags.c_contiguous and not v4.flags.f_contiguous
+            with expect_error(CheckpointError, "non-finite"):
+                canonical_module._check_assign_dtype("w", v4, "BF16")
 
     # _update_array_crc matches contiguous CRC32 on non-contiguous 1-D/2-D/4-D (f32/bf16), empty, object, non-ASCII.
     for raw_arr in (

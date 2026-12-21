@@ -10,7 +10,6 @@ import json
 import os
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 import ml_dtypes
 import numpy as np
@@ -59,7 +58,6 @@ from ttml.formats import hf as hf_format
 from ttml.formats import _spec as formats_spec_mod
 from ttml.formats.hf import (
     HfCheckpoint,
-    HfLoadPlan,
     HfSpec,
     LoadResult,
     check_fused_layout,
@@ -628,10 +626,12 @@ def expected_value(param: str, hf: dict[str, np.ndarray], tp_size: int, tied: bo
     sources = [hf[name] for name in hf_sources(param, tied)]
     if param.endswith("qkv_linear/weight"):
         q, k, v = sources
-        return fuse_qkv(q, k, v, N_HEADS, N_KV_HEADS, tp_size)
+        canonical = np.concatenate([unpermute_proj_rows(q, N_HEADS), unpermute_proj_rows(k, N_KV_HEADS), v], axis=0)
+        return per_shard_fused(canonical, [q.shape[0], k.shape[0], v.shape[0]], tp_size, dim=0)
     if param.endswith("w_gate_up/weight"):
         gate, up = sources
-        return fuse_gate_up(gate, up, tp_size)
+        canonical = np.concatenate([gate, up], axis=0)
+        return per_shard_fused(canonical, [gate.shape[0], up.shape[0]], tp_size, dim=0)
     (single,) = sources
     return single.reshape(1, -1) if single.ndim == 1 else single
 

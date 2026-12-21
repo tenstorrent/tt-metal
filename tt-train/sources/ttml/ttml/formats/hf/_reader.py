@@ -24,9 +24,12 @@ import numpy as np
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES
 from ttml.formats import (
+    AddOffset,
     CustomTransform,
     PathLike,
+    RopePermute,
     TensorTransform,
+    Transpose,
     WeightRule,
     apply_to_ttml,
     check_canonical_shape,
@@ -307,8 +310,16 @@ def _fn_sig(fn: Any) -> Any:
     )
 
 
+_BUILTIN_TRANSFORMS = (Transpose, RopePermute, AddOffset)
+
+
 def _transform_sig(tr: TensorTransform) -> Any:
-    """Process-stable signature for rank agreement; post-placement CRC32 backstops ``CustomTransform`` closures."""
+    """Process-stable signature for rank agreement; post-placement CRC32 backstops custom transform behavior."""
+    if isinstance(tr, _BUILTIN_TRANSFORMS):
+        return (
+            type(tr).__qualname__,
+            [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
+        )
     if isinstance(tr, CustomTransform):
         return (
             type(tr).__qualname__,
@@ -317,10 +328,7 @@ def _transform_sig(tr: TensorTransform) -> Any:
             _fn_sig(tr.shape_to_ttml),
             _fn_sig(tr.shape_to_target),
         )
-    return (
-        type(tr).__qualname__,
-        [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
-    )
+    return (type(tr).__module__, type(tr).__qualname__)
 
 
 def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:

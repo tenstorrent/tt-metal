@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import dataclasses
-import functools
 import threading
 from types import SimpleNamespace
 
@@ -22,12 +21,15 @@ from ttml.common.utils import unpermute_proj_rows
 from ttml.distributed_checkpointing import _canonical as canonical_mod
 from ttml.distributed_checkpointing._coordinator import Group, LoopbackTransport
 from ttml.formats import (
+    AddOffset,
     CustomTransform,
     GroupLayout,
     RopePermute,
     TensorRef,
+    TensorTransform,
     Transpose,
     WeightRule,
+    check_canonical_shape,
     hf as hf_format,
 )
 from ttml.formats.hf import HfCheckpoint, HfLoadPlan, HfSpec, _reader as reader_mod
@@ -562,47 +564,77 @@ def test_multirank_hf_load_same_path_divergent_bytes_caught_by_crc(multirank_hf_
     ), crc_err
 
 
-def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backstop(multirank_hf_env):
+def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backstop(multirank_hf_env, expect_error):
     env = multirank_hf_env
 
-    # Built-in transforms sign their fields; CustomTransform signs type/qualname without ASLR addresses.
+    # Built-in transforms sign their fields; distinct named CustomTransform functions sign distinct qualnames.
     r_rope_2 = WeightRule.one_to_one("p1", "a", (8, 2), transforms=(RopePermute(2),))
     r_rope_4 = WeightRule.one_to_one("p1", "a", (8, 2), transforms=(RopePermute(4),))
     assert reader_mod._rule_agreement_sig(r_rope_2) != reader_mod._rule_agreement_sig(r_rope_4)
+    assert reader_mod._transform_sig(AddOffset(1.0)) != reader_mod._transform_sig(AddOffset(2.0))
+    assert reader_mod._transform_sig(Transpose()) == ("Transpose", [])
 
-    def scale_fn(factor, x):
-        return x * factor
+    def fn_a(x):
+        return x * 2.0
 
-    def inv_fn(factor, x):
-        return x / factor
+    def fn_b(x):
+        return x * 3.0
 
-    r_ct_a = WeightRule.one_to_one(
-        "p1",
-        "a",
-        (4, 2),
-        transforms=(CustomTransform(functools.partial(scale_fn, 2.0), functools.partial(inv_fn, 2.0)),),
-    )
-    r_ct_b = WeightRule.one_to_one(
-        "p1",
-        "a",
-        (4, 2),
-        transforms=(CustomTransform(functools.partial(scale_fn, 2.0), functools.partial(inv_fn, 2.0)),),
-    )
-    assert reader_mod._rule_agreement_sig(r_ct_a) == reader_mod._rule_agreement_sig(r_ct_b)
-    assert "0x" not in str(reader_mod._rule_agreement_sig(r_ct_a))
+    r_fn_a = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(CustomTransform(fn_a, fn_a),))
+    r_fn_b = WeightRule.one_to_one("p1", "a", (4, 2), transforms=(CustomTransform(fn_b, fn_b),))
+    assert reader_mod._rule_agreement_sig(r_fn_a) != reader_mod._rule_agreement_sig(r_fn_b)
+    assert "0x" not in str(reader_mod._rule_agreement_sig(r_fn_a))
 
-    # Matching CustomTransform succeeds across ranks.
-    def run_matching_custom(group, _fake):
-        env.tls.rank = group.rank
-        env.tls.group = group
-        ct = CustomTransform(functools.partial(scale_fn, 2.0), functools.partial(inv_fn, 2.0))
-        ct_spec = HfSpec(
-            rules=(WeightRule.one_to_one("p1", "a", (4, 2), transforms=(ct,)), WeightRule.one_to_one("p2", "b", (4, 2)))
-        )
-        return hf_format.load(env.model, env.d1, spec=ct_spec)
+    # Non-dataclass TensorTransform and dataclass TensorTransform holding a callable both work on 1-rank & 2-rank hf.load.
+    class _PlainTransform(TensorTransform):
+        def forward_shape(self, shape):
+            return shape
 
-    ct_res, ct_err = run_ranks(2, run_matching_custom)
-    assert not ct_err and all(val.loaded == ("p1", "p2") for val in ct_res.values()), (ct_res, ct_err)
+        def inverse_shape(self, shape):
+            return shape
+
+        def forward_np(self, x):
+            return x
+
+        def inverse_np(self, x):
+            return x
+
+    @dataclasses.dataclass(frozen=True)
+    class _DcTransform(TensorTransform):
+        fn: object
+
+        def forward_shape(self, shape):
+            return shape
+
+        def inverse_shape(self, shape):
+            return shape
+
+        def forward_np(self, x):
+            return self.fn(x)
+
+        def inverse_np(self, x):
+            return self.fn(x)
+
+    assert reader_mod._transform_sig(_PlainTransform()) == reader_mod._transform_sig(_PlainTransform())
+    assert "0x" not in str(reader_mod._transform_sig(_DcTransform(fn_a)))
+
+    def run_custom_subclass(tr):
+        def body(group, _fake):
+            env.tls.rank = group.rank
+            env.tls.group = group
+            spec = HfSpec(
+                rules=(
+                    WeightRule.one_to_one("p1", "a", (4, 2), transforms=(tr,)),
+                    WeightRule.one_to_one("p2", "b", (4, 2)),
+                )
+            )
+            return hf_format.load(env.model, env.d1, spec=spec)
+
+        return run_ranks(2, body)
+
+    for tr in (_PlainTransform(), _DcTransform(fn_a)):
+        ok_res, ok_err = run_custom_subclass(tr)
+        assert not ok_err and all(val.loaded == ("p1", "p2") for val in ok_res.values()), (ok_res, ok_err)
 
     # Divergent CustomTransform closure values (same type/qualname) are caught by post-placement CRC32.
     @dataclasses.dataclass(frozen=True)
@@ -631,6 +663,13 @@ def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backsto
     assert set(div_err) == {0, 1} and all(
         isinstance(v, dcp.CheckpointError) and "streamed tensor contents" in str(v) for v in div_err.values()
     ), div_err
+
+    # 3-D stacked check_canonical_shape refuses leading-1 shapes like (1, D, rows, cols).
+    check_canonical_shape("s", (8, 64, 128), (8, 1, 64, 128))
+    with expect_error(RuntimeError, "does not match expected stacked"):
+        check_canonical_shape("s", (8, 64, 128), (1, 8, 64, 128))
+    with expect_error(RuntimeError, "does not match expected stacked"):
+        check_canonical_shape("s", (8, 64, 128), (1, 1, 8, 64, 128))
 
 
 def test_multirank_hf_load_prepare_failure_and_mid_placement_partial_note(multirank_hf_env, monkeypatch):

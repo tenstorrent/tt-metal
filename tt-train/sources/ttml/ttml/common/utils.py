@@ -131,14 +131,13 @@ def finite_range(
     arr: np.ndarray,
     *,
     widen_f32: bool = False,
-    stop_on_nonfinite: bool = False,
     block_elems: int | None = None,
 ) -> tuple[Any, Any]:
-    """Compute ``(min, max)`` of a non-empty float array in bounded blocks to cap temporary memory.
+    """Compute ``(min, max)`` of the finite elements of a non-empty float array in bounded blocks to cap temporary
+    memory.
 
     *widen_f32* casts each block to ``float32`` before reducing (exact and ~25x faster than unvectorised NumPy
-    reductions on ``ml_dtypes.bfloat16``). When *stop_on_nonfinite* is True, returns ``(blo, bhi)`` immediately on the
-    first block containing NaN/Inf; otherwise skips non-finite elements and returns ``(None, None)`` if none are finite.
+    reductions on ``ml_dtypes.bfloat16``). Skips non-finite elements and returns ``(None, None)`` if none are finite.
     """
     step = FINITE_RANGE_BLOCK if block_elems is None else validate_int_arg(block_elems, "block_elems")
     if step <= 0:
@@ -154,8 +153,6 @@ def finite_range(
         with np.errstate(invalid="ignore"):
             blo, bhi = blk.min(), blk.max()
         if not (np.isfinite(blo) and np.isfinite(bhi)):
-            if stop_on_nonfinite:
-                return blo, bhi
             finite = blk[np.isfinite(blk)]
             if finite.size == 0:
                 continue

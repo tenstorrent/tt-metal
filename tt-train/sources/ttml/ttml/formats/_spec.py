@@ -582,7 +582,7 @@ def check_canonical_shape(
     if ndim == 3:
         if allow_row_padding:
             raise ValueError(f"{name}: allow_row_padding is not supported for 3-D stacked tensors")
-        if _classify_canonical_shape(expected, shape) == "mismatch":
+        if len(shape) < 3 or shape[0] != expected[0] or _classify_canonical_shape(expected, shape) == "mismatch":
             depth, rows, cols = expected
             raise RuntimeError(
                 f"{name}: canonical shape {shape} does not match expected stacked ({depth}, ..., {rows}, {cols})"

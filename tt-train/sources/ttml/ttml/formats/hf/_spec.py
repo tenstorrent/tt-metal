@@ -28,7 +28,6 @@ from ttml.formats import (
     WeightRule,
     validate_positive_int,
     validate_rules,
-    validate_str_iterable,
 )
 
 if TYPE_CHECKING:
