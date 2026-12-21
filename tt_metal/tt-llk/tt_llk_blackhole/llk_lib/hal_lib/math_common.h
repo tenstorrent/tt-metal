@@ -119,10 +119,9 @@ template <hal::AddressModifier addrmod>
 inline void move_d2a_fixed_face()
 {
     namespace move = hal::move;
-    // Wait until the Matrix Unit owns the bank MOVD2A writes. No Matrix Unit drain: when the instruction that released
-    // SrcA (ELW or SETRWC with CLR_A) is still in the unit, the condition waits for the bank it moves to (MOVD2A.md).
-    // Dst reads by MOVD2A are interlocked against earlier Matrix Unit writes (Dst.md).
-    sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::SrcAValid>();
+    // Drain preceding math instructions so their source-bank release is visible before testing the DVALID of the bank
+    // MOVD2A writes (#52256, #55107). Dst reads by MOVD2A are interlocked against earlier Matrix Unit writes (Dst.md).
+    sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle | sync::StallCondition::SrcAValid>();
     hal_lib::move<move::Span<move::Dst, move::SrcA> {
         .from_row = move::face(0).row(0), .to_row = move::face(0).row(0), .rows = move::rows::Face, .address_modifier = addrmod}>();
 }
@@ -132,7 +131,8 @@ template <hal::AddressModifier addrmod>
 inline void move_d2b_fixed_face()
 {
     namespace move = hal::move;
-    // Keeps the Matrix Unit drain: MOVD2B.md, unlike MOVD2A.md, does not say the SrcB-valid wait follows an in-flight release.
+    // Drain preceding math instructions so their source-bank release is visible before testing the DVALID of the bank
+    // MOVD2B writes.
     sync::wait::stall<sync::StallTarget::Math, sync::StallCondition::MathIdle | sync::StallCondition::SrcBValid>();
     hal_lib::move<move::Span<move::Dst, move::SrcB> {
         .from_row = move::face(0).row(0), .to_row = move::face(0).row(0), .rows = move::rows::Face, .address_modifier = addrmod}>();
