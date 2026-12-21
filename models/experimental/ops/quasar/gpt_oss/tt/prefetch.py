@@ -694,33 +694,35 @@ def _as_grouped_weight(weight):
 
 def _relayout(weight, *, grouped: bool):
     device = weight.device()
+    padded_shape = tuple(int(d) for d in _padded_shape(weight))
     if _multi_device(device):
         shards = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(weight)]
-        per_device_shape = tuple(int(d) for d in shards[0].shape)
         stacked = torch.cat(shards, dim=0)
-        return ttnn.as_tensor(
+        relaid = ttnn.as_tensor(
             stacked,
             device=device,
             dtype=weight.dtype,
             layout=ttnn.TILE_LAYOUT,
             mesh_mapper=ttnn.ShardTensorToMesh(device, dim=0),
-            memory_config=_weight_memory_config(device, per_device_shape, grouped=grouped),
+            memory_config=_weight_memory_config(device, padded_shape, grouped=grouped),
         )
+        relaid.update_tensor_topology(weight.tensor_topology())
+        return relaid
     host = ttnn.to_torch(weight)
     return ttnn.as_tensor(
         host,
         device=device,
         dtype=weight.dtype,
         layout=ttnn.TILE_LAYOUT,
-        memory_config=_weight_memory_config(device, host.shape, grouped=grouped),
+        memory_config=_weight_memory_config(device, padded_shape, grouped=grouped),
     )
 
 
 def _weight_memory_config(device, shape, *, grouped: bool, nodes: int | None = None):
     n_nodes = num_prefetch_nodes(device) if nodes is None else nodes
     banks = _dram_banks(device, nodes=n_nodes)
-    k = int(shape[-2])
-    n = int(shape[-1])
+    k = -(-int(shape[-2]) // _TILE) * _TILE
+    n = -(-int(shape[-1]) // _TILE) * _TILE
     n_per_node = n // n_nodes
     dram_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(banks - 1, 0))})
     shard_shape = (

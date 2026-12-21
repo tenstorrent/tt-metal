@@ -1369,11 +1369,16 @@ def test_multidevice_tp8_prefetch_native_load_and_relayout(monkeypatch):
 
     shards = [torch.full((64, 128), float(rank), dtype=torch.bfloat16) for rank in range(8)]
     captured_as_tensor = {}
+    updated_topologies = []
 
     def _fake_as_tensor(tensor, **kwargs):
         captured_as_tensor["tensor"] = tensor
         captured_as_tensor["kwargs"] = kwargs
-        return SimpleNamespace(shape=(64, 128), memory_config=lambda: kwargs["memory_config"])
+        return SimpleNamespace(
+            shape=tensor.shape,
+            memory_config=lambda: kwargs["memory_config"],
+            update_tensor_topology=lambda topo: updated_topologies.append(topo),
+        )
 
     monkeypatch.setattr(ttnn, "get_device_tensors", lambda w: shards)
     monkeypatch.setattr(ttnn, "to_torch", lambda t: t)
@@ -1385,21 +1390,58 @@ def test_multidevice_tp8_prefetch_native_load_and_relayout(monkeypatch):
         lambda dev, shape, *, grouped, nodes=None: SimpleNamespace(nd_shard_spec=("nd", shape, grouped)),
     )
 
+    orig_topology = ("orig_topology", "Shard(-1)")
     dram_router_w = SimpleNamespace(
         shape=(64, 128),
         padded_shape=(64, 128),
         dtype=ttnn.bfloat16,
         device=lambda: dev_1x8,
         memory_config=lambda: SimpleNamespace(nd_shard_spec=None),
+        tensor_topology=lambda: orig_topology,
     )
     relaid = prefetch._relayout(dram_router_w, grouped=False)
     assert relaid.memory_config().nd_shard_spec == ("nd", (64, 128), False)
     assert captured_as_tensor["tensor"].shape == (8 * 64, 128)
     assert captured_as_tensor["kwargs"]["mesh_mapper"] == ("shard_mesh", dev_1x8, 0)
+    assert updated_topologies == [orig_topology]
     for rank in range(8):
         assert torch.all(captured_as_tensor["tensor"][rank * 64 : (rank + 1) * 64] == float(rank))
 
+    # 2b. Fallback relayout preserves padded dimensions (e.g. BF16 TP=8 gate/up logical N=360, padded N=384)
+    # and restores original mesh topology.
+    padded_shards = [torch.zeros((1, 2, 64, 360), dtype=torch.bfloat16) for _ in range(8)]
+    monkeypatch.setattr(ttnn, "get_device_tensors", lambda w: padded_shards)
+    updated_topologies.clear()
+    padded_gate_w = SimpleNamespace(
+        shape=(1, 2, 64, 360),
+        padded_shape=(1, 2, 64, 384),
+        dtype=ttnn.bfloat16,
+        device=lambda: dev_1x8,
+        memory_config=lambda: SimpleNamespace(nd_shard_spec=None),
+        tensor_topology=lambda: ("gate_topology", "Shard(-1)"),
+    )
+    relaid_gate = prefetch._relayout(padded_gate_w, grouped=True)
+    assert relaid_gate.memory_config().nd_shard_spec == ("nd", (1, 2, 64, 384), True)
+    assert updated_topologies == [("gate_topology", "Shard(-1)")]
+
+    # 2c. Non-MX TP=8 down_proj (logical K=360, N=2880) tile-aligns K to 384 in _weight_memory_config.
+    monkeypatch.undo()
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_DRAM_BANKS", raising=False)
+    captured_shard_shapes = []
+    monkeypatch.setattr(ttnn, "Shape", lambda s: (captured_shard_shapes.append(list(s)), s)[-1])
+    monkeypatch.setattr(ttnn, "NdShardSpec", lambda shape, grid, orient, strat: ("nd_spec", shape))
+    monkeypatch.setattr(ttnn, "MemoryConfig", lambda buf, spec: SimpleNamespace(nd_shard_spec=spec))
+    monkeypatch.setattr(ttnn, "CoreCoord", lambda x, y: (x, y))
+    monkeypatch.setattr(ttnn, "CoreRange", lambda a, b: (a, b))
+    monkeypatch.setattr(ttnn, "CoreRangeSet", lambda s: s)
+    down_cfg = prefetch.weight_memory_config_for_load(dev_1x8, (1, 128, 360, 2880), ttnn.bfloat16, grouped=True)
+    assert down_cfg != ttnn.DRAM_MEMORY_CONFIG
+    assert captured_shard_shapes == [[128, 384, 1440]]
+
     # 3. Persistent DRAM mask slots replicate across all 8 devices via ReplicateTensorToMesh.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "2")
     mask_mappers = []
     monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda dev: ("replicate_mesh", dev))
     monkeypatch.setattr(
