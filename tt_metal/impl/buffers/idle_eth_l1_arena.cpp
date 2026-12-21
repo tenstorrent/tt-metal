@@ -6,8 +6,14 @@
 
 #include <algorithm>
 
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
+
+#include "distributed/mesh_device_impl.hpp"
+#include "impl/context/metal_env_impl.hpp"
+#include "llrt/rtoptions.hpp"
 
 namespace tt::tt_metal {
 
@@ -132,6 +138,27 @@ IdleEthL1Allocation::~IdleEthL1Allocation() {
     if (auto arena = arena_.lock()) {
         arena->release(base_, cores_);
     }
+}
+
+void validate_idle_eth_slow_dispatch(const llrt::RunTimeOptions& rtoptions) {
+    TT_FATAL(
+        !rtoptions.get_fast_dispatch(),
+        "Idle Ethernet kernels, sockets and global semaphores need slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1)");
+}
+
+IDevice* get_idle_eth_device(
+    distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& coord,
+    const std::vector<CoreCoord>& cores) {
+    auto& mesh_device_impl = mesh_device.impl();
+    validate_idle_eth_slow_dispatch(mesh_device_impl.metal_env().get_rtoptions());
+    TT_FATAL(mesh_device_impl.is_local(coord), "MeshCoordinate {} maps to a device this rank does not drive", coord);
+    IDevice* device = mesh_device_impl.get_device(coord);
+    const auto idle_cores = device->get_inactive_ethernet_cores();
+    for (const CoreCoord& core : cores) {
+        TT_FATAL(idle_cores.contains(core), "{} is not an idle Ethernet core of device {}", core.str(), device->id());
+    }
+    return device;
 }
 
 }  // namespace tt::tt_metal

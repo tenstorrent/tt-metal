@@ -23,7 +23,17 @@
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
+namespace tt::llrt {
+class RunTimeOptions;
+}
+
 namespace tt::tt_metal {
+
+class IDevice;
+namespace distributed {
+class MeshCoordinate;
+class MeshDevice;
+}  // namespace distributed
 
 using DeviceAddr = std::uint64_t;
 
@@ -103,5 +113,14 @@ private:
     std::map<IdleEthCore, std::vector<LiveRange>> live_;
     mutable std::mutex mutex_;
 };
+
+// Fails unless slow dispatch, which application idle Ethernet use needs.
+void validate_idle_eth_slow_dispatch(const llrt::RunTimeOptions& rtoptions);
+
+// The local device at `coord`, whose idle Ethernet `cores` an application uses.
+IDevice* get_idle_eth_device(
+    distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& coord,
+    const std::vector<CoreCoord>& cores);
 
 }  // namespace tt::tt_metal

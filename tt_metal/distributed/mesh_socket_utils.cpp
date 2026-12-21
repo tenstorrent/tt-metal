@@ -360,22 +360,11 @@ uint32_t socket_config_buffer_size(
 
 std::shared_ptr<IdleEthL1Allocation> allocate_idle_eth_socket_l1(
     MeshDevice& device, const MeshCoreCoord& endpoint, uint32_t size) {
-    auto& env = device.impl().metal_env();
-    TT_FATAL(
-        !env.get_rtoptions().get_fast_dispatch(),
-        "Socket endpoints on idle Ethernet cores need slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1)");
-    TT_FATAL(
-        device.is_local(endpoint.device_coord),
-        "Socket endpoint {} on an idle Ethernet core is on a device this rank does not drive",
-        endpoint.device_coord);
-    const IDevice* local_device = internal::get_device(device, endpoint.device_coord);
-    TT_FATAL(
-        local_device->get_inactive_ethernet_cores().contains(endpoint.core_coord),
-        "Socket endpoint core {} is not an idle Ethernet core of device {}",
-        endpoint.core_coord.str(),
-        local_device->id());
+    const IDevice* local_device = get_idle_eth_device(device, endpoint.device_coord, {endpoint.core_coord});
     return device.impl().idle_eth_l1_arena().allocate(
-        {{.chip = local_device->id(), .core = endpoint.core_coord}}, size, env.get_hal().get_alignment(HalMemType::L1));
+        {{.chip = local_device->id(), .core = endpoint.core_coord}},
+        size,
+        device.impl().metal_env().get_hal().get_alignment(HalMemType::L1));
 }
 
 CoreCoord socket_core_virtual_coord(const MeshDevice& device, const MeshCoreCoord& core) {

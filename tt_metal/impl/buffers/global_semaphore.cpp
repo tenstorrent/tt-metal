@@ -57,28 +57,15 @@ GlobalSemaphoreImpl::GlobalSemaphoreImpl(
     uint32_t initial_value) :
     device_{&device}, cores_{std::move(cores)}, idle_eth_devices_(devices.begin(), devices.end()) {
     TT_FATAL(cores_.num_cores() > 0, "CoreRangeSet must have at least one core");
-    auto& env = device.impl().metal_env();
-    TT_FATAL(
-        !env.get_rtoptions().get_fast_dispatch(),
-        "Global semaphores on idle Ethernet cores need slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1)");
+    const std::vector<CoreCoord> cores_list = corerange_to_cores(cores_);
     std::vector<IdleEthCore> eth_cores;
     for (const distributed::MeshCoordinate& coord : idle_eth_devices_) {
-        TT_FATAL(
-            device.is_local(coord),
-            "Global semaphore on idle Ethernet cores of device {}, which this rank does not drive",
-            coord);
-        const IDevice* local_device = device.impl().get_device(coord);
-        const auto inactive = local_device->get_inactive_ethernet_cores();
-        for (const CoreCoord& core : corerange_to_cores(cores_)) {
-            TT_FATAL(
-                inactive.contains(core),
-                "Global semaphore core {} is not an idle Ethernet core of device {}",
-                core.str(),
-                local_device->id());
+        const IDevice* local_device = get_idle_eth_device(device, coord, cores_list);
+        for (const CoreCoord& core : cores_list) {
             eth_cores.push_back({.chip = local_device->id(), .core = core});
         }
     }
-    const uint32_t alignment = env.get_hal().get_alignment(HalMemType::L1);
+    const uint32_t alignment = device.impl().metal_env().get_hal().get_alignment(HalMemType::L1);
     idle_eth_l1_ = device.impl().idle_eth_l1_arena().allocate(std::move(eth_cores), sizeof(uint32_t), alignment);
     this->reset_semaphore_value(initial_value, device.mesh_command_queue(0));
 }

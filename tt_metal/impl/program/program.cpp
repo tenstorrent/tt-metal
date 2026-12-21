@@ -51,6 +51,7 @@
 #include "tt-metalium/workload/legacy/circular_buffer_constants.h"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include "impl/context/metal_context.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "context/metal_env_accessor.hpp"
 #include "impl/context/context_types.hpp"
 #include <tt-metalium/vocabulary/hal_types.hpp>
@@ -642,6 +643,7 @@ void Program::populate_from_descriptor(const ProgramDescriptor& descriptor) {
                 },
                 [&](const EthernetConfigDescriptor& eth_descriptor)
                     -> std::variant<DataMovementConfig, ComputeConfig, EthernetConfig> {
+                    validate_idle_eth_slow_dispatch(MetalContext::instance(internal_->get_context_id()).rtoptions());
                     return EthernetConfig{
                         .eth_mode = Eth::IDLE,
                         .noc = eth_descriptor.noc,
