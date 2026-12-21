@@ -2,10 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// A column broadcast with unpack to dest leaves the math DEST offset at the broadcast tile (dst_index << 6 plus the bank base). A plain
-// unpack to dest copy that follows in the same section clears its DEST zero flags with an index that is absolute within the bank, so it relies
-// on the broadcast having restored the bank base. Per section (full sync, 32-bit DEST: 8 tiles), from DEST tile 4: for each pair, the column
-// broadcast of a tile of A to slot 4 + 2 * pair, then a plain copy of a tile of B to the next slot. The whole of [4, 4 + 2 * pairs) is packed.
+// A broadcast (BROADCAST_TYPE: column, row or scalar) with unpack to dest runs under the math DEST offset of the broadcast tile (dst_index << 6 plus
+// the bank base). A plain unpack to dest copy that follows in the same section clears its DEST zero flags with an index that is absolute within
+// the bank, so it relies on the broadcast having restored the bank base. Per section (full sync, 32-bit DEST: 8 tiles), from DEST tile 4: for each
+// pair, the broadcast of a tile of A to slot 4 + 2 * pair, then a plain copy of a tile of B to the next slot. The whole of [4, 4 + 2 * pairs) is packed.
 
 #include <cstdint>
 
@@ -21,7 +21,7 @@ std::uint32_t math_sync_tile_dst_index = 0;
 static_assert(unpack_to_dest, "This test covers unpack to dest");
 static_assert(is_fp32_dest_acc_en, "Unpack to dest of 32-bit data needs the 32-bit DEST");
 
-// First DEST tile of the pairs: in the upper half of the 32-bit full sync section, where the column moves leave an offset of 256 and more
+// First DEST tile of the pairs: in the upper half of the 32-bit full sync section, where the broadcast leaves an offset of 256 and more
 constexpr std::uint32_t FIRST_DEST_TILE = 4;
 
 #ifdef LLK_TRISC_UNPACK
@@ -58,7 +58,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         for (std::uint32_t pair = 0; pair < NUM_PAIRS; ++pair)
         {
             const std::uint32_t tile = block * NUM_PAIRS + pair;
-            unpack_tile<ckernel::BroadcastType::COL>(tensor_shape, L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
+            unpack_tile<BROADCAST_TYPE>(tensor_shape, L1_ADDRESS(buffer_A[tile]), formats.unpack_A_src, formats.unpack_A_dst);
             unpack_tile<ckernel::BroadcastType::NONE>(tensor_shape, L1_ADDRESS(buffer_B[tile]), formats.unpack_A_src, formats.unpack_A_dst);
         }
     }
@@ -103,7 +103,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             LLK_ASSERT(
                 (FIRST_DEST_TILE + 2 * NUM_PAIRS <= get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, DstTileShape::Tile32x32>()),
                 "The pairs exceed the destination register sync region");
-            copy_tile<BroadcastType::COL>(tensor_shape, FIRST_DEST_TILE + 2 * pair, formats.math);
+            copy_tile<BROADCAST_TYPE>(tensor_shape, FIRST_DEST_TILE + 2 * pair, formats.math);
             copy_tile<BroadcastType::NONE>(tensor_shape, FIRST_DEST_TILE + 2 * pair + 1, formats.math);
         }
         _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
