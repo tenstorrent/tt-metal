@@ -22,7 +22,7 @@ from models.tt_dit.parallel.manager import CCLManager
 from models.tt_dit.pipelines.cfg import CFGCombiner, create_submeshes, distribute_cfg
 from models.tt_dit.pipelines.events import PipelineEventCallback, SectionEnd, SectionStart, null_callback
 from models.tt_dit.pipelines.flux1.text_encoder import TextEncoder
-from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, build_device_params, build_pipeline_config
+from models.tt_dit.pipelines.pipeline_api import PipelineAPIMixin, fabric_params
 from models.tt_dit.solvers import EulerSolver, calculate_shift
 from models.tt_dit.utils.tensor import from_torch_to_devices
 from models.tt_dit.utils.tracing import Tracer
@@ -178,17 +178,20 @@ class Flux1PipelineConfig:
 class Flux1Pipeline(PipelineAPIMixin):
     @classmethod
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        """The shape's settings for `Flux1PipelineConfig.default`, with `overrides` on top."""
-        return build_pipeline_config(
-            mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline=cls, consumer=Flux1PipelineConfig.default
-        )
+        presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        if tuple(mesh_shape) not in presets:
+            raise ValueError(f"{cls.__name__} has no preset for a {tuple(mesh_shape)} mesh")
+        return {**presets[tuple(mesh_shape)], **overrides}
 
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None) -> dict:
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_shape)
-        params = {"l1_small_size": 32768, "trace_region_size": 50_000_000}
-        return build_device_params(mesh_shape, pipeline_config, params, overrides)
+        return {
+            "l1_small_size": 32768,
+            "trace_region_size": 50_000_000,
+            **fabric_params(mesh_shape, pipeline_config["topology"]),
+        }
 
     @classmethod
     def create_pipeline(

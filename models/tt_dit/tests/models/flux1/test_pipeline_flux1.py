@@ -32,19 +32,12 @@ from ....utils.test import REQ_EXACT, preset_row
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_config",
     [
-        preset_row(Flux1Pipeline, (1, 2), device=REQ_EXACT, device_id="device_params0"),
-        preset_row(Flux1Pipeline, (2, 2), device=REQ_EXACT, device_id="device_params0"),
-        # One link on both chip types (the Blackhole preset has two).
-        preset_row(Flux1Pipeline, (2, 4), device=REQ_EXACT, config={"num_links": 1}, device_id="device_params0"),
-        # Four links on both chip types (the Blackhole preset has two).
-        preset_row(Flux1Pipeline, (4, 8), device=REQ_EXACT, config={"num_links": 4}, device_id="device_params0"),
-        # The preset's axes swapped (sequence parallel on mesh axis 1), four links on both chip types.
+        preset_row(Flux1Pipeline, (1, 2), id="1x2sp0tp1", device=REQ_EXACT),
+        preset_row(Flux1Pipeline, (2, 2), id="2x2sp0tp1", device=REQ_EXACT),
+        preset_row(Flux1Pipeline, (2, 4), id="2x4sp0tp1", device=REQ_EXACT, config={"num_links": 1}),
+        preset_row(Flux1Pipeline, (4, 8), id="4x8sp0tp1", device=REQ_EXACT, config={"num_links": 4}),
         preset_row(
-            Flux1Pipeline,
-            (4, 8),
-            device=REQ_EXACT,
-            config={"sp": (8, 1), "tp": (4, 0), "num_links": 4},
-            device_id="device_params0",
+            Flux1Pipeline, (4, 8), id="4x8sp1tp0", device=REQ_EXACT, config={"sp": (8, 1), "tp": (4, 0), "num_links": 4}
         ),
     ],
     indirect=["mesh_device", "device_params"],
