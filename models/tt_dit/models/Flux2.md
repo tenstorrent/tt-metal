@@ -47,7 +47,7 @@ The initial noise is drawn as diffusers draws it, so the same seed gives the sam
 `Flux2Pipeline.create_pipeline` takes the parallel layout as `pipeline_config=`, by default
 `Flux2Pipeline.get_pipeline_config(mesh_shape)`: the mesh shape's entry in the chip type's table (a shape it has no
 entry for raises). A different layout is
-`pipeline_config=Flux2Pipeline.get_pipeline_config(mesh_shape, sp=..., ...)`, and
+`pipeline_config=Flux2Pipeline.get_pipeline_config(mesh_shape, sp_axis=..., ...)`, and
 `Flux2Pipeline.get_device_params(mesh_shape, pipeline_config)` opens the mesh with the fabric its topology needs:
 
 | Mesh                | Transformer | VAE       |
@@ -61,10 +61,9 @@ entry for raises). A different layout is
 | BH 2x4 (LoudBox)    | SP 2, TP 4  | TP 4, H 2 |
 | BH 4x8 (Galaxy)     | SP 4, TP 8  | TP 4, H 8 |
 
-The prompt is sharded across the SP devices (`shard_prompt=True`). The config also sets the weight placement
-FLUX.2-dev needs: `is_fsdp` and `dynamic_load` on 2x2, `dynamic_load` on 1x8. `Flux2KleinPipeline` runs Klein with
-both off. With `dynamic_load`, reloading a component releases the traces that depend on it, so they are captured again
-on the next traced call.
+The prompt is sharded across the SP devices (`shard_prompt=True`). FLUX.2-dev on a 2x2 mesh needs
+`is_fsdp` and `dynamic_load`; with `dynamic_load`, reloading a component releases the traces that
+depend on it, so they are captured again on the next traced call.
 
 ## Trace region
 

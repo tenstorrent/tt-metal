@@ -10,8 +10,10 @@ fabric/topology base dicts in ``models/tt_dit/utils/test.py`` plus the knobs Flu
 VAE conv2d and a trace region for the transformer denoising loop.
 """
 
-from ....utils.test import REQ_EXACT, line_params_req_exact_devices, ring_params_8k
+from ....utils.test import line_params_req_exact_devices, ring_params_8k
 
+# Applied to a row so it self-skips unless the mesh it asks for is exactly what the machine has.
+REQ_EXACT = {"require_exact_physical_num_devices": True}
 # The Flux2 VAE uses conv2d, which needs L1_SMALL buffers on every mesh.
 L1_SMALL_SIZE = 65536
 # The transformer traces the denoising loop.

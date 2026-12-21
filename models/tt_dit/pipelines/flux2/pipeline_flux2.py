@@ -40,134 +40,87 @@ if TYPE_CHECKING:
 # server offers. Other aspect ratios would need padding the latents to whole tiles per device.
 _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 
-# FLUX.2's pipeline config per chip type and mesh shape, every key on every row.
+# The parallel layout per mesh shape: the DiT's SP and TP axes, the text encoder's TP axis, the VAE's
+# channel (TP) and row (H) axes, and the CCL links and topology.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 2): dict(
-        sp=(2, 0),
-        tp=(2, 1),
-        encoder_tp=(2, 1),
-        vae_tp=(2, 1),
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
         vae_h_axis=0,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        is_fsdp=True,
-        dynamic_load=True,
     ),
     (1, 8): dict(
-        sp=(1, 0),
-        tp=(8, 1),
-        encoder_tp=(8, 1),
-        vae_tp=(8, 1),
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
         vae_h_axis=0,
         num_links=1,
         topology=ttnn.Topology.Linear,
-        is_fsdp=False,
-        dynamic_load=True,
     ),
     # SP4/TP2 denoised Klein 1% faster than SP2/TP4 at 1024². TP2 + H4 decoded faster than H2xW4 or H4xW2
     # without TP (0.47 s against 0.78 and 0.56).
     (2, 4): dict(
-        sp=(4, 1),
-        tp=(2, 0),
-        encoder_tp=(4, 1),
-        vae_tp=(2, 0),
+        sp_axis=1,
+        tp_axis=0,
+        encoder_tp_axis=1,
+        vae_tp_axis=0,
         vae_h_axis=1,
         num_links=1,
         topology=ttnn.Topology.Linear,
-        is_fsdp=False,
-        dynamic_load=False,
     ),
     (4, 8): dict(
-        sp=(4, 0),
-        tp=(8, 1),
-        encoder_tp=(8, 1),
-        vae_tp=(4, 0),
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=0,
         vae_h_axis=1,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        is_fsdp=False,
-        dynamic_load=False,
     ),
 }
 
 _PRESETS_BH: dict[tuple[int, ...], dict] = {
-    # The 32B transformer, the 24B encoder and the VAE fit on 4 chips only with FSDP and per-stage loading.
     (2, 2): dict(
-        sp=(2, 0),
-        tp=(2, 1),
-        encoder_tp=(2, 1),
-        vae_tp=(2, 1),
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
         vae_h_axis=0,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        is_fsdp=True,
-        dynamic_load=True,
     ),
     (1, 8): dict(
-        sp=(1, 0),
-        tp=(8, 1),
-        encoder_tp=(8, 1),
-        vae_tp=(8, 1),
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
         vae_h_axis=0,
         num_links=1,
         topology=ttnn.Topology.Linear,
-        is_fsdp=False,
-        dynamic_load=True,
     ),
     (2, 4): dict(
-        sp=(2, 0),
-        tp=(4, 1),
-        encoder_tp=(4, 1),
-        vae_tp=(4, 1),
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=1,
         vae_h_axis=0,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        is_fsdp=False,
-        dynamic_load=False,
     ),
     (4, 8): dict(
-        sp=(4, 0),
-        tp=(8, 1),
-        encoder_tp=(8, 1),
-        vae_tp=(4, 0),
+        sp_axis=0,
+        tp_axis=1,
+        encoder_tp_axis=1,
+        vae_tp_axis=0,
         vae_h_axis=1,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        is_fsdp=False,
-        dynamic_load=False,
     ),
 }
-
-
-def _parallel_layout(
-    mesh_device: ttnn.MeshDevice,
-    /,
-    *,
-    sp: tuple[int, int],
-    tp: tuple[int, int],
-    encoder_tp: tuple[int, int],
-    vae_tp: tuple[int, int],
-    vae_h_axis: int,
-    num_links: int,
-    topology: ttnn.Topology,
-    is_fsdp: bool = False,
-    dynamic_load: bool = False,
-) -> dict:
-    """The parallel configs, CCL settings and weight placement a pipeline config gives `__init__`."""
-    return {
-        "parallel_config": DiTGParallelConfigNoCFG(
-            tensor_parallel=ParallelFactor(*tp), sequence_parallel=ParallelFactor(*sp)
-        ),
-        "encoder_parallel_config": EncoderParallelConfig(tensor_parallel=ParallelFactor(*encoder_tp)),
-        "vae_parallel": Flux2VaeParallelConfig(
-            tp_parallel=ParallelFactor(*vae_tp),
-            h_parallel=ParallelFactor(int(mesh_device.shape[vae_h_axis]), vae_h_axis),
-        ),
-        "num_links": num_links,
-        "topology": topology,
-        "is_fsdp": is_fsdp,
-        "dynamic_load": dynamic_load,
-    }
 
 
 class Flux2TransformerState:
@@ -198,8 +151,6 @@ class _DenoiseState:
 
 
 class Flux2Pipeline(PipelineAPIMixin):
-    _DEFAULT_CHECKPOINT = "black-forest-labs/FLUX.2-dev"
-
     @classmethod
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
         presets = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
@@ -220,7 +171,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         self,
         *,
         mesh_device: ttnn.MeshDevice,
-        checkpoint_name: str | None = None,
+        checkpoint_name: str = "black-forest-labs/FLUX.2-dev",
         parallel_config: DiTGParallelConfigNoCFG,
         encoder_parallel_config: EncoderParallelConfig,
         vae_parallel: Flux2VaeParallelConfig,
@@ -272,8 +223,6 @@ class Flux2Pipeline(PipelineAPIMixin):
 
         logger.info("loading models...")
 
-        if checkpoint_name is None:
-            checkpoint_name = self._DEFAULT_CHECKPOINT
         self.checkpoint_name = checkpoint_name
 
         self._torch_transformer = diffusers.Flux2Transformer2DModel.from_pretrained(
@@ -484,36 +433,61 @@ class Flux2Pipeline(PipelineAPIMixin):
         self.residency.load(self._vae_decoder)
         ttnn.synchronize_device(self._mesh_device)
 
-    @classmethod
+    @staticmethod
     def create_pipeline(
-        cls,
         *,
         mesh_device: ttnn.MeshDevice,
         pipeline_config: dict | None = None,
         width: int = 1024,
         height: int = 1024,
         resolutions: Sequence[tuple[int, int]] = _DEFAULT_RESOLUTIONS,
+        is_fsdp: bool = False,
+        dynamic_load: bool = False,
         trace_warmup: bool = True,
-        checkpoint_name: str | None = None,
+        checkpoint_name: str = "black-forest-labs/FLUX.2-dev",
         vae_use_conv3d: bool = False,
         shard_prompt: bool = True,
     ) -> Flux2Pipeline:
         """Build a pipeline with the layout of ``pipeline_config`` (`get_pipeline_config`), by default the mesh's.
 
-        The presets set ``is_fsdp`` and ``dynamic_load`` for FLUX.2-dev; `Flux2KleinPipeline` runs with both off.
+        The presets do not set ``is_fsdp`` or ``dynamic_load``: FLUX.2-dev needs both on 2x2, Klein neither.
 
         With ``dynamic_load``, loading a component releases the traces that depend on the weights it
         evicts, and the next traced call captures them again, so serving should run without it.
         """
         if pipeline_config is None:
-            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
-        return cls(
+            pipeline_config = Flux2Pipeline.get_pipeline_config(mesh_device.shape)
+        sp_axis = pipeline_config["sp_axis"]
+        tp_axis = pipeline_config["tp_axis"]
+        encoder_tp_axis = pipeline_config["encoder_tp_axis"]
+
+        dit_parallel_config = DiTGParallelConfigNoCFG(
+            tensor_parallel=ParallelFactor(factor=int(mesh_device.shape[tp_axis]), mesh_axis=tp_axis),
+            sequence_parallel=ParallelFactor(factor=int(mesh_device.shape[sp_axis]), mesh_axis=sp_axis),
+        )
+        encoder_parallel_config = EncoderParallelConfig(
+            tensor_parallel=ParallelFactor(factor=int(mesh_device.shape[encoder_tp_axis]), mesh_axis=encoder_tp_axis)
+        )
+        vae_parallel = Flux2VaeParallelConfig.from_axes(
+            mesh_device,
+            tp_axis=pipeline_config["vae_tp_axis"],
+            h_axis=pipeline_config["vae_h_axis"],
+            w_axis=pipeline_config.get("vae_w_axis"),
+        )
+
+        return Flux2Pipeline(
             mesh_device=mesh_device,
             checkpoint_name=checkpoint_name,
-            **_parallel_layout(mesh_device, **pipeline_config),
+            parallel_config=dit_parallel_config,
+            encoder_parallel_config=encoder_parallel_config,
+            vae_parallel=vae_parallel,
+            topology=pipeline_config["topology"],
+            num_links=pipeline_config["num_links"],
             width=width,
             height=height,
             resolutions=resolutions,
+            is_fsdp=is_fsdp,
+            dynamic_load=dynamic_load,
             trace_warmup=trace_warmup,
             vae_use_conv3d=vae_use_conv3d,
             shard_prompt=shard_prompt,
@@ -900,14 +874,3 @@ def _prepare_ids(*, height: int = 1, width: int = 1, text_sequence_length: int =
     s = torch.arange(text_sequence_length)
 
     return torch.cartesian_prod(t, h, w, s)
-
-
-class Flux2KleinPipeline(Flux2Pipeline):
-    """FLUX.2 Klein: the same pipeline, with every component resident on every mesh (no FSDP or per-stage loading)."""
-
-    _DEFAULT_CHECKPOINT = "black-forest-labs/FLUX.2-klein-4B"
-
-    @classmethod
-    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        """FLUX.2's settings without FSDP or per-stage loading: the 4B model fits without either."""
-        return super().get_pipeline_config(mesh_shape, **{"is_fsdp": False, "dynamic_load": False, **overrides})
