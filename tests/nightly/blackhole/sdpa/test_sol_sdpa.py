@@ -60,7 +60,7 @@ def _make_compute_config(device, *, lofi: bool = False):
         device.arch(),
         math_fidelity=ttnn.MathFidelity.LoFi if lofi else ttnn.MathFidelity.HiFi2,
         math_approx_mode=False,
-        fp32_dest_acc_en=False,
+        fp32_dest_acc_en=not lofi,
         packer_l1_acc=False,
     )
 

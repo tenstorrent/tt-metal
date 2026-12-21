@@ -287,6 +287,7 @@ template <
     uint32_t Sq_chunk_t,
     uint32_t DHt,
     uint32_t pv_w,
+    uint32_t scale_fp32,
     uint32_t kRunStride,
     uint32_t kDst,
     uint32_t kMaxMembers,
@@ -295,6 +296,15 @@ template <
     uint32_t cb_prev_out>
 static __attribute__((noinline, noclone)) void sol_s5_flush(SolStepState<kDst, kMaxMembers>& st, const bool final) {
     if (st.uu > 0) {
+#if !EXP_APPROX_MODE
+        if constexpr (DST_ACCUM_MODE) {
+            // Exact FP32 exp (_sfpu_exp_fp32_accurate_tti_) expects pre-scaled logits in FP32 DEST.
+            binop_with_scalar_tile_init();
+            for (uint32_t i = 0; i < st.uu_tiles; ++i) {
+                mul_unary_tile(i, scale_fp32);
+            }
+        }
+#endif
         tile_regs_commit();
         tile_regs_wait();
 #if EXP_APPROX_MODE
@@ -792,15 +802,17 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
     })
 #else
     exp_packthread_tile_init<false, scale_fp32, InputClamping::None>();
-    PACK({
-        // Program LREG12 = scale * (1 / ln2) in full FP32 so exact exp_21f_bf16 computes exp(val * scale)
-        // directly on the pack thread with <1 BF16 ULP accuracy.
-        constexpr float log2e_scaled = kScale * 1.4426950408889634f;
-        constexpr uint32_t log2e_bits = __builtin_bit_cast(uint32_t, log2e_scaled);
-        TTI_SFPLOADI(0, 0xA, log2e_bits & 0xFFFF);
-        TTI_SFPLOADI(0, 0x8, log2e_bits >> 16);
-        TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
-    })
+    if constexpr (!DST_ACCUM_MODE) {
+        PACK({
+            // Program LREG12 = scale * (1 / ln2) in full FP32 so exact exp_21f_bf16 computes exp(val * scale)
+            // directly on the pack thread with <1 BF16 ULP accuracy.
+            constexpr float log2e_scaled = kScale * 1.4426950408889634f;
+            constexpr uint32_t log2e_bits = __builtin_bit_cast(uint32_t, log2e_scaled);
+            TTI_SFPLOADI(0, 0xA, log2e_bits & 0xFFFF);
+            TTI_SFPLOADI(0, 0x8, log2e_bits >> 16);
+            TTI_SFPCONFIG(0, p_sfpu::LREG12, 0);
+        })
+    }
 #endif
     const uint32_t cb_max_s5 = apply_col_bias ? cb_max_scratch : cb_max_in;
     CircularBuffer(cb_sum_identity).wait_front(1);
@@ -809,6 +821,7 @@ static __attribute__((noinline, noclone)) void sol_softmax_pv_from_qkt(
             Sq_chunk_t,
             DHt,
             pv_w,
+            scale_fp32,
             kRunStride,
             kDst,
             kMaxResidentSlots,
@@ -1078,7 +1091,8 @@ void sol_process_pooled_chunk(
     constexpr uint32_t kKvSlotTiles = kMaxExactTiles * DHt;
     constexpr uint32_t kStatsCap = resident_slots * Sq_chunk_t;
     constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
-    static_assert(Sq_chunk_t * C_t <= kDst, "S_tilde[g] must fit in one DEST acquire");
+    constexpr uint32_t max_stilde_cols = kDst / Sq_chunk_t;
+    static_assert(max_stilde_cols >= 1 && C_t <= kDst, "S_tilde slice and proxy row must fit DEST");
 
     const uint32_t blk_start = pc * kC;
     const uint32_t rem_blocks = nb - blk_start;
@@ -1094,20 +1108,25 @@ void sol_process_pooled_chunk(
     for (uint32_t g = 0; g < n_res; ++g) {
         // 1a. S_tilde[g] = Q[g] @ KC^T -> cb_qkt_im at g * Sq_chunk_t * active_t
         sdpa_maybe_reconfig_data_format<cb_qkt_im, cb_kt_in, cb_qkt_im, cb_q_in>();
-        sol_mm_init(cb_q_in, cb_kt_in, true, active_t, Sq_chunk_t, DHt);
-        tile_regs_acquire();
-        uint32_t in0 = g * q_chunk_tiles;
-        uint32_t in1 = 0;
-        for (uint32_t d = 0; d < DHt; ++d) {
-            sol_matmul_block(cb_q_in, cb_kt_in, in0, in1, 0, true, active_t, Sq_chunk_t, DHt);
-            in0++;
-            in1 += active_t;
+        for (uint32_t c0 = 0; c0 < active_t; c0 += max_stilde_cols) {
+            const uint32_t cw = (active_t - c0 < max_stilde_cols) ? (active_t - c0) : max_stilde_cols;
+            sol_mm_init(cb_q_in, cb_kt_in, true, cw, Sq_chunk_t, DHt);
+            tile_regs_acquire();
+            uint32_t in0 = g * q_chunk_tiles;
+            uint32_t in1 = c0;
+            for (uint32_t d = 0; d < DHt; ++d) {
+                sol_matmul_block(cb_q_in, cb_kt_in, in0, in1, 0, true, cw, Sq_chunk_t, DHt);
+                in0++;
+                in1 += active_t;
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            pack_contiguous_rows(cb_qkt_im, g * Sq_chunk_t, Sq_chunk_t, active_t, c0, cw);
+            if (c0 + cw >= active_t) {
+                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+            }
+            tile_regs_release();
         }
-        tile_regs_commit();
-        tile_regs_wait();
-        pack_contiguous_rows(cb_qkt_im, g * Sq_chunk_t, Sq_chunk_t, active_t, 0, active_t);
-        PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
-        tile_regs_release();
 
         // 1b. proxy_scores[g] = q_avg_row[g] @ S_tilde[g] -> cb_proxy_scores (fixed C_t slot)
         UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));

@@ -144,9 +144,6 @@ void SolSDPADeviceOperation::validate_on_program_cache_miss(
         "SolSDPA scale must be finite and positive, got {}",
         args.scale.value_or(0.0f));
     TT_FATAL(
-        !get_fp32_dest_acc_en(args.compute_kernel_config),
-        "SolSDPA requires streaming compute with fp32_dest_acc_en=false");
-    TT_FATAL(
         args.sink_ranges_flat.size() % 2 == 0 && args.num_sinks() <= sol_sdpa_detail::kSolMaxSinkRanges,
         "SolSDPA supports at most {} sink_ranges, got {}",
         sol_sdpa_detail::kSolMaxSinkRanges,
