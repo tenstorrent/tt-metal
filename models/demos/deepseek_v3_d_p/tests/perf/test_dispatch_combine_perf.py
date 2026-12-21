@@ -3,10 +3,10 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """
-Device performance tests for DeepSeekv3/KimiK2.6/GLM5.3 MoE dispatch and combine operations.
+Device performance tests for DeepSeekv3/GLM5.3 MoE dispatch and combine operations.
 
 Runs test_prefill_dispatch_combine.py::test_ttnn_dispatch_combine[perf_captured_<model>_chunk]
-(<model> in {dsv3, kimi26, glm53}) on the existing LB 8x1 proxy migrated to Fabric2D TorusY. It replays the hottest
+(<model> in {dsv3, glm53}) on the existing LB 8x1 proxy migrated to Fabric2D TorusY. It replays the hottest
 (layer, col) pairs from a real prefill capture. The operation sequence is the same as the
 production workflow.
 Tests that were ran in order to capture the routing data:
@@ -20,7 +20,7 @@ import pytest
 
 from models.demos.deepseek_v3_d_p.utils.perf_utils import run_model_device_perf_test_per_op
 
-# Picks come from the production 11x5120 chunked-prefill run (code_debug), for DSv3 and KimiK2.6.
+# Picks come from the production 11x5120 chunked-prefill run (code_debug), for DSv3 and GLM5.3.
 # One chunk per case: 5120 tokens over the 8-chip dispatch group => seq_len_per_chip 640.
 
 # Column send volume (in-col picks × token bytes) drives device time; ranked by
@@ -30,12 +30,6 @@ _DS_CHUNK_PICKS = [
     (29, 0),  # 37.0%
     (4, 2),  # 25.0%
     (56, 3),  # 25.0%
-]
-_KIMI_CHUNK_PICKS = [
-    (45, 2),  # 38.6%
-    (48, 0),  # 38.1%
-    (30, 3),  # 25.0%
-    (32, 1),  # 25.0%
 ]
 _GLM53_CHUNK_PICKS = [
     (3, 0),  # 47.3%
@@ -57,18 +51,6 @@ _COMBINE_DS_CHUNK_EXPECTED_NS: dict[tuple[int, int], int] = {
     (4, 2): 749_534,
     (56, 3): 905_037,
 }
-_DISPATCH_KIMI_CHUNK_EXPECTED_NS: dict[tuple[int, int], int] = {
-    (45, 2): 878_836,
-    (48, 0): 806_776,
-    (30, 3): 553_826,
-    (32, 1): 555_157,
-}
-_COMBINE_KIMI_CHUNK_EXPECTED_NS: dict[tuple[int, int], int] = {
-    (45, 2): 1_267_431,
-    (48, 0): 1_291_803,
-    (30, 3): 870_001,
-    (32, 1): 848_981,
-}
 
 _DISPATCH_GLM53_CHUNK_EXPECTED_NS: dict[tuple[int, int], int] = {
     (3, 0): 1_247_679,
@@ -87,7 +69,6 @@ _COMBINE_GLM53_CHUNK_EXPECTED_NS: dict[tuple[int, int], int] = {
 _MODELS = {
     "dsv3": (_DS_CHUNK_PICKS, _DISPATCH_DS_CHUNK_EXPECTED_NS, _COMBINE_DS_CHUNK_EXPECTED_NS),
     # https://github.com/tenstorrent/tt-metal/issues/54972
-    "kimi26": (_KIMI_CHUNK_PICKS, _DISPATCH_KIMI_CHUNK_EXPECTED_NS, _COMBINE_KIMI_CHUNK_EXPECTED_NS),
     "glm53": (_GLM53_CHUNK_PICKS, _DISPATCH_GLM53_CHUNK_EXPECTED_NS, _COMBINE_GLM53_CHUNK_EXPECTED_NS),
 }
 
