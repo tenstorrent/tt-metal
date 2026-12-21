@@ -691,7 +691,8 @@ __attribute__((noinline)) static void demote() {
 
 // A staged slot is its frame's wire image, so a frame is one write or one DMA; the trailing page fill is
 // never written, the host reads past it.
-static FORCE_INLINE void emit_slots(SpoolPump& pump, SocketSenderInterface& sender, uint32_t base, uint32_t count) {
+static __attribute__((noinline)) void emit_slots(
+    SpoolPump& pump, SocketSenderInterface& sender, uint32_t base, uint32_t count) {
     // Frames occupy whole pages on the wire, so the FIFO write pointer and the spool offset advance in lockstep.
     const uint32_t raw0 = frame_bytes(base);
     const uint32_t len0 = page_round(raw0);
@@ -965,7 +966,8 @@ void kernel_main() {
         if constexpr (kSpool) {
             const bool cadence = (sweeps & (kIdlePumpStride - 1u)) == 0;
             if (pump.level >= SpoolPump::kLevelEverySweep || cadence || relieved == relieved_at_sweep_start) {
-                pump.pass();
+                // Out of line: the DRISC code window is tight.
+                pump.pass_cold();
                 refresh_first_batch();
                 pump.notify();
             }
