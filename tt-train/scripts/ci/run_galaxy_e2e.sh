@@ -24,7 +24,16 @@ rc=0
 mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" bash -lc "
   ./tt-train/scripts/setup_pth.sh
   ${RUN_MODELS}
+  echo "After RUN_MODELS"
 " || rc=$?
+
+sleep 2
+echo "[ssh-report] runner address: $(hostname -I || true)"
+if pgrep -f '^/usr/bin/ssh .*/prted ' >/dev/null; then
+  timeout 60 python3 "$(dirname "$0")/inspect_leftover_ssh.py" || true
+  echo "Killing ssh left behind by mpirun"
+  pkill -f '^/usr/bin/ssh .*/prted ' || true
+fi
 
 if [ -s "${SUMMARY}" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
   cat "${SUMMARY}" >> "${GITHUB_STEP_SUMMARY}"
