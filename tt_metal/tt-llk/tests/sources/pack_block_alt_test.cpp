@@ -197,12 +197,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 constexpr std::uint32_t PAGE_BYTES_FLOAT32  = 4096;
 constexpr std::uint32_t PAGE_BYTES_BFP8_B   = 1088;
 constexpr std::uint32_t PAGE_BYTES_FLOAT16B = 2048;
+constexpr std::uint32_t PAGE_BYTES_FP8      = 1024; // Lf8 and Fp8_e4m3
 
 static inline std::uint32_t alt_page_bytes(const std::uint32_t fmt)
 {
-    return fmt == static_cast<std::uint32_t>(DataFormat::Float32)
-               ? PAGE_BYTES_FLOAT32
-               : (fmt == static_cast<std::uint32_t>(DataFormat::Bfp8_b) ? PAGE_BYTES_BFP8_B : PAGE_BYTES_FLOAT16B);
+    const bool bfp8 = fmt == static_cast<std::uint32_t>(DataFormat::Bfp8_b) || fmt == static_cast<std::uint32_t>(DataFormat::Bfp8);
+    const bool fp8  = fmt == static_cast<std::uint32_t>(DataFormat::Lf8) || fmt == static_cast<std::uint32_t>(DataFormat::Fp8_e4m3);
+    return fmt == static_cast<std::uint32_t>(DataFormat::Float32) ? PAGE_BYTES_FLOAT32 : (bfp8 ? PAGE_BYTES_BFP8_B : (fp8 ? PAGE_BYTES_FP8 : PAGE_BYTES_FLOAT16B));
 }
 
 // llk_pack_block's block forms write the destination by bytes under full sync (llk_pack_rmw_tile), its per-tile packs
@@ -231,9 +232,47 @@ constexpr char alt_reconf_form[2][3][4][17] = {
     },
 };
 
+#if !defined(RUNTIME_FORMATS)
+// The production reconfigure of a constant output (llk_pack_reconfig_data_format_ct) for outputs A and B; the third entry
+// is the init's strides, which take output A's format as the packer input.
+constexpr unsigned char alt_imm_src[3]   = {static_cast<unsigned char>(formats.pack_src), static_cast<unsigned char>(formats.pack_src),
+                                            static_cast<unsigned char>(formats.pack_dst)};
+constexpr unsigned char alt_imm_dst[3]   = {static_cast<unsigned char>(formats.pack_dst), static_cast<unsigned char>(alt_pack_dst),
+                                            static_cast<unsigned char>(formats.pack_dst)};
+constexpr unsigned char alt_imm_faces[3] = {4, 4, 4};
+constexpr unsigned char alt_imm_part[3]  = {0, 0, 0};
+constexpr ckernel::packer::llk_pack_reconfig_imm_t alt_imm =
+    ckernel::packer::llk_pack_reconfig_imm<is_fp32_dest_acc_en, dest_sync>(alt_imm_src, alt_imm_dst, alt_imm_faces, alt_imm_part);
+
+// The pairs that exist for the immediate writes of the exponent threshold, the Lf8 exponent bit and the section word must give the kernel
+// those masks, or the writes would not run here: Bfp8 (A format) under a 32 bit DEST sets the threshold mask, Fp8_e4m3 the lf8 mask, Lf8
+// the section mask.
+static_assert(alt_pack_dst != DataFormat::Bfp8 || !is_fp32_dest_acc_en || alt_imm.threshold != 0, "a Bfp8 output under a 32 bit DEST must give the threshold mask");
+static_assert(alt_pack_dst != DataFormat::Fp8_e4m3 || alt_imm.lf8 != 0, "an Fp8_e4m3 output must give the lf8 mask");
+static_assert(alt_pack_dst != DataFormat::Lf8 || alt_imm.section != 0, "an Lf8 output must give the section mask");
+
+template <std::uint32_t dst>
+inline void alt_reconfig_imm()
+{
+    ckernel::packer::reconfig_packer_data_format_imm_and_state<
+        is_fp32_dest_acc_en,
+        alt_imm.strides_full,
+        alt_imm.format,
+        alt_imm.section,
+        alt_imm.lf8,
+        alt_imm.threshold,
+        alt_imm.dstacc,
+        alt_imm.ystride,
+        alt_imm.zwstride,
+        static_cast<std::uint32_t>(formats.pack_src),
+        dst,
+        4>();
+}
+#endif
+
 inline std::uint32_t alt_form(const std::uint32_t fmt, const std::uint32_t ntiles, const std::uint32_t head, const bool src32)
 {
-    const bool bfp = fmt == static_cast<std::uint32_t>(DataFormat::Bfp8_b);
+    const bool bfp = fmt == static_cast<std::uint32_t>(DataFormat::Bfp8_b) || fmt == static_cast<std::uint32_t>(DataFormat::Bfp8);
     const bool wide = fmt == static_cast<std::uint32_t>(DataFormat::Float32);
     const std::uint32_t column = (dest_sync == DstSync::SyncFull ? 2 : 0) + (is_fp32_dest_acc_en ? 1 : 0);
     if (!head || alt_reconf_form[src32 ? 1 : 0][bfp ? 0 : (wide ? 1 : 2)][column][(ntiles < 16 ? ntiles : 16) - 1] == 'T')
@@ -302,6 +341,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     const std::uint32_t page = out ? page_b : page_a;
                     if (out != cur)
                     {
+#if !defined(RUNTIME_FORMATS)
+                        if (alt_imm.ok && num_faces == 4)
+                        {
+                            if (out)
+                            {
+                                alt_reconfig_imm<static_cast<std::uint32_t>(alt_pack_dst)>();
+                            }
+                            else
+                            {
+                                alt_reconfig_imm<static_cast<std::uint32_t>(formats.pack_dst)>();
+                            }
+                        }
+                        else
+#endif
                         {
                             _llk_pack_reconfig_data_format_wrapper_<is_fp32_dest_acc_en>(formats.pack_src, fmt, page);
                         }
