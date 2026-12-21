@@ -130,7 +130,7 @@ inline void _llk_unpack_matmul_tilize_in0_rewrite_in1_init_()
 
 /**
  * @brief Hands the SrcA bank that the math thread released last back to it, with the input 1 tile the bank holds, by
- * unpacking the first row of that tile into it again.
+ * unpacking the first row of that tile's first face into it again.
  *
  * SrcA has two banks, and the hand-back relies on a released bank keeping its tile until an unpack or a clear writes
  * it. Two input 1 tiles that the products take in turn, e.g. the two weight tiles of one K step, are therefore

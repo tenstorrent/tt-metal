@@ -14,12 +14,12 @@
  * LLK DEST TILE CHAIN: Dest handed from thread to thread a tile at a time
  *************************************************************************/
 
-// The Dest synchronization of _llk_math_dest_section_done_ / _llk_pack_dest_section_done_ hands a whole Dest section
-// from the math thread to the pack thread and back. The chain hands over single Dest tiles instead, so that the
+// The Dest synchronization of _llk_math_dest_section_done_ / _llk_pack_dest_semaphore_section_done_ hands a whole Dest
+// section from the math thread to the pack thread and back. The chain hands over single Dest tiles instead, so that the
 // threads work on tiles of one section at the same time: a tile goes from the thread that computes it to the packer,
-// from the packer to the thread that writes its next start value (e.g. a bias row copied down the tile), and from
-// there back to the thread that computes. The hand-overs are counts in three semaphores; a unit of each is one step of
-// one tile, and the tiles of a section are taken in the same order by every thread.
+// from the packer to the thread that writes its next start value (e.g. a bias row copied down the tile), and from there
+// back to the thread that computes. The hand-overs are counts in three semaphores; a unit of each is one step of one
+// tile, and the tiles of a section are taken in the same order by every thread.
 //
 // A thread that posts a semaphore initializes it ahead of its first post (_llk_dest_tile_chain_init_). Every unit
 // posted is taken, so the semaphores are back at zero when the operation ends.

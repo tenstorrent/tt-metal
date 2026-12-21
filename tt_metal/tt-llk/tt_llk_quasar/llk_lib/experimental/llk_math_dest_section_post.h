@@ -28,8 +28,8 @@
  *         itself: the post stands behind an instruction that a wait for the math unit holds, or behind enough later
  *         FPU instructions of this thread for the last result to be written.
  * @note Pair with @ref _llk_math_wait_for_dest_available_ ahead of the first instruction on the next section, and with
- *       @ref _llk_packer_wait_for_math_done_ and @ref _llk_pack_dest_section_done_ on the pack thread (T2), which
- *       moves the packer from half to half of Dest: the sections are the halves in turn, from the first.
+ *       @ref _llk_packer_wait_for_math_done_ and @ref _llk_pack_dest_semaphore_section_done_ on the pack thread (T2),
+ *       which moves the packer from half to half of Dest: the sections are the halves in turn, from the first.
  */
 template <bool DRAIN>
 inline void _llk_math_dest_section_post_()
