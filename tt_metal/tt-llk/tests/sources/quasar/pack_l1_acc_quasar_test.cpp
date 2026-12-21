@@ -240,6 +240,51 @@ inline bool l1_acc_on_block(const int l1_acc, const std::uint32_t block)
     return l1_acc != 0 && block != 0;
 }
 
+constexpr bool same_tile = L1_ACC_DST == PackL1AccDst::SameTile;
+
+// L1_ACC value last written to PACK0; run_kernel resets it with _llk_pack_hw_configure_, which writes false.
+bool l1_acc_current = false;
+
+// _llk_pack_set_l1_acc_ is a bare cfg_rmw: drain PACK0 first so a PACR still in flight does not see
+// the new L1_ACC value, as WH/BH reconfigure_packer_l1_acc does. Skipped when the value is unchanged,
+// so per-tile runs with L1_ACC=0 never stall.
+inline void set_l1_acc_drained(const bool l1_acc_en)
+{
+    if (l1_acc_en == l1_acc_current)
+    {
+        return;
+    }
+    TTI_STALLWAIT(p_stall::STALL_CFG, 0, 0, p_stall::PACK0);
+    _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_en);
+    l1_acc_current = l1_acc_en;
+}
+
+// PerTile: Dest tile t of every block packs into L1 tile t. SameTile is SDPA's reduce sequence: block b's
+// first Dest tile overwrites L1 tile b and its other tiles accumulate into it, whatever L1_ACC says.
+inline void pack_l1_acc_block(const int l1_acc, const std::uint32_t block, const std::uint32_t tiles_in_block)
+{
+    if constexpr (same_tile)
+    {
+        set_l1_acc_drained(false /*l1_acc_en*/);
+        for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
+        {
+            if (tile == 1)
+            {
+                set_l1_acc_drained(true /*l1_acc_en*/);
+            }
+            _llk_pack_(tile, block, ckernel::DEFAULT_TENSOR_SHAPE);
+        }
+    }
+    else
+    {
+        set_l1_acc_drained(l1_acc_on_block(l1_acc, block) /*l1_acc_en*/);
+        for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
+        {
+            _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);
+        }
+    }
+}
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -279,6 +324,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             ckernel::tensor_shape_from_num_faces(TEST_FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
         constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
         _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+        l1_acc_current                        = false;
         const ckernel::ReluConfig relu_config = ckernel::ReluConfig::from_packed(RELU_CONFIG);
         _llk_pack_init_(bfd_pack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles_per_pack*/);
         _llk_pack_relu_config_<p_pacr::PACK0, is_fp32_dest_acc_en>(relu_config);
@@ -299,11 +345,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
-                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_on_block(L1_ACC, block) /*l1_acc_en*/);
-                    for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
-                    {
-                        _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);
-                    }
+                    pack_l1_acc_block(L1_ACC, block, output_tiles_in_block);
                 }
             }
         }
@@ -313,16 +355,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
-                    _llk_pack_set_l1_acc_<p_pacr::PACK0>(l1_acc_on_block(L1_ACC, block) /*l1_acc_en*/);
-                    for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
-                    {
-                        _llk_pack_(tile, tile, ckernel::DEFAULT_TENSOR_SHAPE);
-                    }
+                    pack_l1_acc_block(L1_ACC, block, output_tiles_in_block);
                     _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
                 }
             }
         }
-        _llk_pack_set_l1_acc_<p_pacr::PACK0>(false /*l1_acc_en*/);
+        set_l1_acc_drained(false /*l1_acc_en*/);
         PROFILER_SYNC();
     }
 }
