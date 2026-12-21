@@ -333,6 +333,13 @@ bool socket_is_fully_per_core(const SocketConfig& config) {
 
 bool socket_endpoint_on_idle_eth(const SocketConfig& config, SocketEndpoint socket_endpoint) {
     const auto cores = socket_endpoint_cores(config, socket_endpoint);
+    for (const MeshCoreCoord& core : cores) {
+        TT_FATAL(
+            core.core_type == CoreType::WORKER || core.core_type == CoreType::ETH,
+            "Socket endpoint core {} on device {} must be a WORKER or ETH core",
+            core.core_coord.str(),
+            core.device_coord);
+    }
     const auto eth_cores = std::ranges::count(cores, CoreType::ETH, &MeshCoreCoord::core_type);
     if (eth_cores == 0) {
         return false;
