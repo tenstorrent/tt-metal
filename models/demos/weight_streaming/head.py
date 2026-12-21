@@ -24,8 +24,8 @@ DRAM reads on NOC0 (the exchange's scratch on NOC1), DRAM writes posted on NOC1 
 group's rectangle, a chip-wide barrier before the exchange's cross-group traffic."""
 
 import torch
-
 import ttnn
+
 from models.demos.weight_streaming.common import (
     cb,
     crs,
@@ -138,6 +138,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     assert K <= 16
     if lc.lingbot_groups:
         assert (NE, K, lc.score) == (128, 8, "sigmoid")
+    ep_mode = "route_pieces" in outs
     per_core = 2 if lc.lingbot_groups else 1
     group_defs = [("HEAD_LINGBOT", "1")] if lc.lingbot_groups else []
     grp, GS = router_groups(mesh, NET)
@@ -164,7 +165,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     gring = tl(NG * GS * per_core, ttnn.float32)  # gather ring (CB 5)
     idl1 = tl(EPC, ttnn.uint16)  # id tiles (CB 6)
     bufs = dict(
-        wst=w16(32 * 16),
+        wst=w16(32 * (34 if ep_mode else 16)),
         rec=w16(rcsrc),
         hist=w16(NOWN * EPOP),
         starts=w16(NE),
@@ -192,6 +193,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     xy = lambda c: noc(mesh, *c)[0] | noc(mesh, *c)[1] << 8
     all_xy = [xy(c) for c in cores]
     rd_rt, cp_rt, rt_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
+    route_words = {}
     me = 0
     for g, (R0, n) in zip(grp, rng):
         rs = noc_rects(mesh, g)
@@ -207,7 +209,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
                 mxy[h],
             ]
             cp_rt[x][y] = [n, c, st.buffer_address()]
-            rt_rt[x][y] = (
+            rt_rt[x][y] = route_words[x, y] = (
                 [me, R0, n, c, T]
                 + [outs[k].buffer_address() for k in ("w", "idx_t", "dest_t", "counts_t", "fence_t")]
                 + [st.buffer_address(), logd.buffer_address()]
@@ -243,7 +245,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     route_defs = lambda m: mclink_defines() + (
         [] if m is None else [("HEAD_EAST_LANES", str(m)), ("HEAD_G", str(lc.G))]
     )
-    kernels = lambda m: [
+    kernels = lambda m, route_rt=rt_rt: [
         ttnn.KernelDescriptor(
             kernel_source=kernel("head_reader.cpp"),
             core_ranges=cset,
@@ -282,10 +284,19 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
             + [bufs[k].buffer_address() for k in ("rflags", "rgrant")]
             + ta(logd),
             defines=route_defs(m)
+            + (
+                [
+                    ("LINGBOT_SP", str(lc.SP)),
+                    ("LB_C", str(lc.C)),
+                    ("LB_RW", str(1 if mesh.get_num_devices() == 4 else 2)),
+                ]
+                if ep_mode
+                else []
+            )
             + group_defs
             + [(d, "1") for d in _E.get("WS_HEAD_KO", "").split(",") if d]
             + ([("HEAD_TAP", _E["WS_HEAD_TAP"])] if _E.get("WS_HEAD_TAP") else []),  # (scratch)
-            runtime_args=rt_rt,
+            runtime_args=route_rt,
             config=dm(1),
         ),
     ]
@@ -301,7 +312,19 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
         cb(8, ttnn.float32, 1, cset),
     ]
     sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=cset, initial_value=0) for s in range(7)]
-    if east is None:
+    if ep_mode:
+        assert tuple(mesh.shape) in ((1, 4), (8, 4)) and lc.C in (4, 8) and lc.SP % 32 == 0
+        mpd = ttnn.MeshProgramDescriptor()
+        pieces = [piece.buffer_address() for piece in outs["route_pieces"]]
+        for chip in range(mesh.get_num_devices()):
+            at = ttnn.MeshCoordinate(*divmod(chip, 4))
+            args = ttnn.RuntimeArgs()
+            for (x, y), words in route_words.items():
+                args[x][y] = words + [chip] + pieces
+            mpd[ttnn.MeshCoordinateRange(at, at)] = ttnn.ProgramDescriptor(
+                kernels=kernels(None, args), semaphores=sems, cbs=cbs
+            )
+    elif east is None:
         mpd = mesh_program(mesh, ttnn.ProgramDescriptor(kernels=kernels(None), semaphores=sems, cbs=cbs))
     else:
         mpd = ttnn.MeshProgramDescriptor()
@@ -310,7 +333,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
             mpd[ttnn.MeshCoordinateRange(at, at)] = ttnn.ProgramDescriptor(kernels=kernels(m), semaphores=sems, cbs=cbs)
     io = [x_rm, wrT, ids_t, wl1, ring, relay, xst, gring, idl1, st] + list(bufs.values())
     io += [outs[k] for k in ("w", "idx_t", "dest_t", "counts_t", "fence_t", "rscr")]
-    return mpd, io, st
+    return mpd, io + outs.get("route_pieces", []), st
 
 
 def head_span_us(st, ci, clk):

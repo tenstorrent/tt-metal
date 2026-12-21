@@ -80,7 +80,13 @@ void kernel_main() {
     constexpr uint32_t relay_flags = get_compile_time_arg_val(ct0 + 15);
     constexpr uint32_t relay_grant = get_compile_time_arg_val(ct0 + 16);
     constexpr auto logits_args = TensorAccessorArgs<ct0 + 17>();
+#ifdef LINGBOT_SP
+    constexpr uint32_t W_ROW_BYTES = 128, W_PAGE_BYTES = 4096;
+    constexpr uint32_t rstage = w_staging + 32 * W_ROW_BYTES;
+    const uint32_t chip = get_arg_val<uint32_t>(19 + GS + NC);
+#else
     constexpr uint32_t W_ROW_BYTES = 64, W_PAGE_BYTES = 64;
+#endif
     constexpr uint32_t NP = KT / BK, BF16_TILE = 2048, FP32_TILE = 4096;
     constexpr uint32_t x_ring_cb = tt::CBIndex::c_1, run_cb = tt::CBIndex::c_4;
     constexpr uint32_t gather_cb = tt::CBIndex::c_5, keys_cb = tt::CBIndex::c_7, exp_cb = tt::CBIndex::c_8;
@@ -347,6 +353,31 @@ void kernel_main() {
                 for (uint32_t k = 0; k < K; ++k) {
                     w_row[slot[k]] = exps[at(k, col)];
                 }
+#ifdef LINGBOT_SP
+                uint32_t mask = 0;
+                for (uint32_t k = 0; k < K; ++k) {
+                    const uint32_t e = keys[at(k, col)] & id_mask;
+                    w_row[16 + k] = e;
+                    // Each EP4 replica is one row. EP8 splits the four logical expert groups along a column.
+                    const uint32_t dst = LB_C == 4 ? (chip & ~3u) + e / 32 : (chip & 3u) + 4 * (e / 16);
+                    if (dst != chip) {
+                        mask |= 1u << dst;
+                    }
+                }
+                for (uint32_t k = 24; k < 32; ++k) {
+                    w_row[k] = 0;
+                }
+                w_row[28] = mask;
+                w_row[29] = (t & 1) << 1;
+#if LB_RW == 1
+                p<uint32_t>(rstage)[col] = mask | ((t & 1) << 17);
+#else
+                p<uint32_t>(rstage)[2 * col] = mask;
+                p<uint32_t>(rstage)[2 * col + 1] = w_row[29];
+#endif
+                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
+                    w_staging + col * W_ROW_BYTES, w_out.get_noc_addr(r, col * W_ROW_BYTES), W_ROW_BYTES);
+#else
                 noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
                     w_staging + col * W_ROW_BYTES,
                     w_out.get_noc_addr(t * W_ROW_BYTES / W_PAGE_BYTES, t * W_ROW_BYTES % W_PAGE_BYTES),
@@ -354,9 +385,21 @@ void kernel_main() {
                 for (uint32_t k = 0; k < K; ++k) {
                     p<uint32_t>(records)[n_records++] = t | slot[k] << 16 | (keys[at(k, col)] & id_mask) << 20;
                 }
+#endif
             }
             w_col = col_end;
             if (w_col == 32 || r * 32 + w_col >= T) {
+#ifdef LINGBOT_SP
+                for (uint32_t col = T - r * 32; col < 32; ++col) {
+                    for (uint32_t j = 0; j < LB_RW; ++j) {
+                        p<uint32_t>(rstage)[LB_RW * col + j] = 0;
+                    }
+                }
+                const auto rs = TensorAccessor(
+                    w_args, get_arg_val<uint32_t>(20 + GS + NC + r * 32 / LINGBOT_SP), LINGBOT_SP * 4 * LB_RW);
+                noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
+                    rstage, rs.get_noc_addr(0, (r * 32 % LINGBOT_SP) * 4 * LB_RW), 128 * LB_RW);
+#endif
                 noc_async_posted_writes_flushed();  // (the w staging rows are rewritten for the next row tile)
                 cb_pop_front(keys_cb, 1);
                 cb_pop_front(exp_cb, 1);
@@ -399,6 +442,7 @@ void kernel_main() {
     }
     flag_word(relay_grant, 0) = 0;
 
+#ifndef LINGBOT_SP
     exchange(
         me,
         n_records,
@@ -411,4 +455,5 @@ void kernel_main() {
         get_arg_val<uint32_t>(17 + GS + NC),
         get_arg_val<uint32_t>(18 + GS + NC),
         stamps);
+#endif
 }

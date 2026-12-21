@@ -12,8 +12,8 @@ from dataclasses import replace
 
 import pytest
 import torch
-
 import ttnn
+
 from models.demos.weight_streaming import common, layer
 from models.demos.weight_streaming.config import LayerConfig, chip_stream, ring_stream, torus_stream
 from models.demos.weight_streaming.tests.test_layer import GALAXY, QB_RING
@@ -50,10 +50,13 @@ def stream_config(mesh, bits):
     return replace(sc, **json.loads(os.getenv("WS_SC", "{}")))
 
 
-def timed(mesh, tid):
+def timed(mesh, tid, execute=None):
     def replay(n):
         for _ in range(n):
-            ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            if execute is None:
+                ttnn.execute_trace(mesh, tid, cq_id=0, blocking=False)
+            else:
+                execute(tid)
         ttnn.synchronize_device(mesh)
 
     samples = []

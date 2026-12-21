@@ -24,9 +24,9 @@ import statistics
 import time
 
 import torch
+import ttnn
 from loguru import logger
 
-import ttnn
 from models.demos.weight_streaming import common
 from models.demos.weight_streaming.common import aiclk_mhz, crs, first_visible, kernel, pcc, quantize, sharded_l1
 from models.demos.weight_streaming.config import FENCE_ROWS, LayerConfig, StreamConfig, fit_l1, group_config
@@ -225,9 +225,14 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     bits = 8 if lc.matched and lc.w_dt == ttnn.bfloat8_b else 4
     w1, w3, w2 = (exact_weights(*shape, gen=gen, bits=bits) for shape in [(H, lc.IS), (H, lc.IS), (lc.IS, H)])
     pools = exact_weights(N, POOL_TILES * 32, 32, gen=gen, bits=8 if lc.w_dt == ttnn.bfloat8_b else 4)
+    stationary = getattr(lc, "C", 1) in (4, 8)
     if sc.replicas:
-        ring = 1 if sc.replicas == "chip" else tuple(mesh.shape)[1]
-        pools = pools[:ring].repeat(N // ring, 1, 1)
+        if stationary:
+            rank = [i % 4 if lc.C == 4 else i // 4 for i in range(N)]
+            pools = pools[rank]
+        else:
+            ring = 1 if sc.replicas == "chip" else tuple(mesh.shape)[1]
+            pools = pools[:ring].repeat(N // ring, 1, 1)
     # (the shared x ring: 9 blocks at H 3840, fewer for bigger H; past 4608 one tilized x row at the hub - its x
     # staging, CB 7 / 8, grows with H)
     # (and the clusters: GC the largest divisor of the shared pairs <= 46 - IS 2944: 46, IS 768: 24; x blocks of 24 K tiles,
@@ -243,6 +248,11 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
         scfg.fidelity = rcfg.math_fidelity
         if bits == 8:
             scfg.x_dt = scfg.h_dt = rcfg.x_dt = rcfg.h_dt = ttnn.bfloat16
+    if stationary:
+        assert sc.replicas == "chip"
+        rcfg.nexp = lc.EPC
+        rcfg.T = rcfg.MMAX = lc.C * lc.TX
+        scfg.S, scfg.KSH = lc.C + 1, lc.C
     sc = fit_l1(rcfg, sc)  # (bigger experts: fewer x ring rows / weight slots)
     rtb = make_tables(tuple(mesh.shape), rcfg, sc)
     n_own = {len(o) for o in rtb["own"]}
@@ -259,7 +269,8 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     st = dict(x_rm=ttnn.from_torch(x.reshape(-1, H), dtype=ttnn.bfloat16, layout=rm, device=mesh, mesh_mapper=shard))
     st.update(rcfg=rcfg, rlc=sc, rtb=rtb, tab_t=tables_tensor(mesh, rtb["tabs"]))
     st["ws_t"] = expert_slices(mesh, pools, expert_pages(rcfg, sc, n_own.pop()), rcfg.w_dt)
-    st["res_t"] = result_buffer(mesh, lc)
+    if not stationary:
+        st["res_t"] = result_buffer(mesh, lc)
     st["y_t"] = ttnn.empty([lc.T, H], dtype=ttnn.bfloat16, layout=rm, device=mesh, memory_config=dram)
     st["scfg"] = scfg
     st["w13_t"], st["w2s_t"] = shared_weights(mesh, scfg, w1, w3, w2)
@@ -271,6 +282,8 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     st["hout"] = head_outputs(mesh, lc)
     st["wrT_t"], st["ids_t"] = router_inputs(mesh, wr)
     owner = {e: (X, i) for X, own in enumerate(rtb["own"]) for i, e in enumerate(own)}
+    if stationary:
+        owner = {rank[X] * lc.EPC + e: (X, i) for X, own in enumerate(rtb["own"]) for i, e in enumerate(own)}
     return st, dict(x=x, wr=wr, w1=w1, w3=w3, w2=w2, pools=pools, owner=owner)
 
 

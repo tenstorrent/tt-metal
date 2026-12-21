@@ -34,8 +34,8 @@ the 64-B aligned base, for the DRAM reads) and only the ring and small state are
 from dataclasses import dataclass
 
 import torch
-
 import ttnn
+
 from models.demos.weight_streaming.common import (
     TILE_BYTES,
     activation_named_args,
@@ -77,6 +77,7 @@ class SharedConfig:
     h_dt: object = ttnn.bfloat8_b  # (bf16: twice the h multicast bytes, about 1.2x the time)
     out_dt: object = ttnn.bfloat16
     fidelity: object = ttnn.MathFidelity.LoFi
+    avoid: tuple = ()
     row0: int = 2  # the clusters' first row (rows 0 and 1 are the end pass's)
 
     KT = property(lambda s: s.H // 32)
@@ -97,6 +98,9 @@ def clusters(mesh, cfg: SharedConfig):
     h = -(-(cfg.GC + 1) // g.x)
     starts, y0 = [], cfg.row0
     while y0 + h <= g.y and len(starts) < cfg.NCL:
+        if any(y0 <= y < y0 + h for _, y in cfg.avoid):
+            y0 += 1
+            continue
         starts.append(y0)
         y0 += h
     assert len(starts) == cfg.NCL, f"{len(starts)} bands of {h} rows"
@@ -162,6 +166,9 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
         geo.append((rows, rows * cfg.NB, sub, len(rect), fxy))
     kernels = []
     xy = lambda c: noc(mesh, *c)[0] | noc(mesh, *c)[1] << 8
+    standalone = fold is None
+    if standalone:
+        fold = dict(master=xy(feeders[0]), ends=[[] for _ in cl], ring=0, flags=0)
     master = fold["master"]
     # the x feeders: gather (BRISC, NOC0), tilize (compute), multicasts (NCRISC, NOC1; the hub also the h rows)
     h_rt = [ttnn.RuntimeArgs() for _ in range(3)]
@@ -177,10 +184,12 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
                 + r1[0]
                 + [hst.buffer_address(), int(f == 0), len(r1)]
                 + sum(r1[1:], [])
-                + [
-                    master,
-                    0,
-                ]
+                + [master, int(standalone and (x, y) == feeders[0])]
+                + (
+                    [len(active + feeders)] + [xy(m) for m in active + feeders]
+                    if standalone and (x, y) == feeders[0]
+                    else []
+                )
             )
     fset = crs(feeders)
     kernels += [
@@ -246,9 +255,14 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
                 + [hring.buffer_address(), hflags.buffer_address(), hcnt.buffer_address(), htile]
                 + [cfg.S, cfg.KSH, cfg.H * 2, cfg.NCL, KT]
                 + list(ttnn.TensorAccessorArgs(res_t).get_compile_time_args())
-                + [len(fold["ends"][0]), fold["ring"], fold["flags"], fold["fcred"].buffer_address()]
-                + [fold["fscr"].buffer_address(), GC],
-                defines=[],
+                + [
+                    len(fold["ends"][0]),
+                    fold["ring"],
+                    fold["flags"],
+                    0 if standalone else fold["fcred"].buffer_address(),
+                ]
+                + [0 if standalone else fold["fscr"].buffer_address(), GC],
+                defines=[("EP_SHARED", "1")] if standalone else [],
                 runtime_args=rd_rt,
                 config=dm(1),
             ),
@@ -283,7 +297,10 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
     # (0, 1 here; 2, 3 - the start barrier - on the end cores too: build_fold)
     sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=crs(active + feeders), initial_value=0) for s in range(2)]
     io = [x_t, w13_t, w2_t, xring, hring, xflags, xprog, hflags, hcnt, ysh, st, hst]
-    io += [fold["fcred"], fold["fscr"]]
+    if standalone:
+        sems += [ttnn.SemaphoreDescriptor(id=i, core_ranges=crs(active + feeders), initial_value=0) for i in (2, 3)]
+    else:
+        io += [fold["fcred"], fold["fscr"]]
     return dict(
         kernels=kernels,
         cbs=cbs,

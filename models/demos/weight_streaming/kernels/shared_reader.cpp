@@ -191,6 +191,18 @@ void kernel_main() {
         }
         const uint32_t row_tile = CL + NCL * y_sent;
         uint32_t src = get_read_ptr(y_cb);
+#ifdef EP_SHARED
+        constexpr uint32_t S = get_compile_time_arg_val(12);
+        constexpr uint32_t shared = get_compile_time_arg_val(13);
+        const auto partial = TensorAccessor(unused_args, get_arg_val<uint32_t>(5), RB);
+        for (uint32_t i = 0; i < 32 && row_tile * 32 + i < T; ++i) {
+            noc_async_write(
+                src + i * y_row_bytes, partial.get_noc_addr((row_tile * 32 + i) * S + shared, C0 * 64), y_row_bytes);
+        }
+        noc_async_write_barrier();
+        cb_pop_front(y_cb, DC);
+        ++y_sent;
+#else
         const uint32_t end = y_sent % NE, half = 2 * (y_sent / NE) + y_half;
         invalidate_l1_cache();
         if (half >= 2 && state_word(end_credits, end) < half - 1) {
@@ -207,6 +219,7 @@ void kernel_main() {
         noc_async_write<NOC_MAX_BURST_SIZE + 1, true, true>(
             flag_scratch, get_noc_addr(end_x, end_y, end_flags + (y_half * GC + J) * 16), 4);
         y_in_flight = true;
+#endif
         return true;
     };
 
