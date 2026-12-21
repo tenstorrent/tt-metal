@@ -1082,7 +1082,8 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(
         .size_per_bank = ref_buffer->aligned_size_per_bank(),
         .buffer_id = mesh_buffer.unique_id(),
         .sub_device_id = local_cfg.sub_device_id,
-        .device_ranges = device_ranges};
+        .device_ranges = device_ranges,
+        .per_core_allocation = ref_buffer->impl().per_core_allocation_};
     if (const auto* owned = std::get_if<distributed::MeshBuffer::OwnedBufferState>(&mesh_buffer.state_);
         owned != nullptr && owned->backing_buffer != nullptr && owned->backing_buffer->impl().allocator_ != nullptr) {
         footprint.allocated_size_per_bank =
@@ -1145,16 +1146,7 @@ detail::BoundTensorFootprint detail::make_bound_buffer_footprint(
         }
         if (target_alloc != nullptr) {
             const auto& alloc_cfg = target_alloc->get_config();
-            if (local_cfg.buffer_type == BufferType::L1 &&
-                (alloc_cfg.allocator_mode == AllocatorMode::HYBRID || ref_buffer->impl().per_core_allocation_)) {
-                const uint32_t num_banks = is_sharded(ref_buffer->buffer_layout())
-                                               ? ref_buffer->num_cores().value()
-                                               : target_alloc->get_num_banks(BufferType::L1);
-                footprint.allocated_size_per_bank = calculate_bank_size_spread(
-                    ref_buffer->aligned_size(), ref_buffer->aligned_page_size(), num_banks, alloc_cfg.dram_alignment);
-            } else {
-                footprint.allocated_size_per_bank = tt::align(footprint.size_per_bank, alloc_cfg.dram_alignment);
-            }
+            footprint.allocated_size_per_bank = tt::align(footprint.size_per_bank, alloc_cfg.dram_alignment);
         }
     }
     return footprint;

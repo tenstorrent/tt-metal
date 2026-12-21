@@ -263,8 +263,12 @@ void EphemeralL1Footprints::deduplicate() {
 RecordedCoreUsage make_recorded_core_usage(
     const distributed::MeshCoordinateRange& device_range, const ProgramImpl& program) {
     RecordedCoreUsage usage{.device_range = device_range, .logical_cores = {}};
-    for (const auto& per_type : program.logical_cores()) {
-        usage.logical_cores.insert(usage.logical_cores.end(), per_type.begin(), per_type.end());
+    const auto& hal = MetalContext::instance(program.get_context_id()).hal();
+    const uint32_t tensix_index = hal.get_programmable_core_type_index(HalProgrammableCoreType::TENSIX);
+    const auto logical_cores = program.logical_cores();
+    if (tensix_index < logical_cores.size()) {
+        const auto& tensix_cores = logical_cores[tensix_index];
+        usage.logical_cores.insert(usage.logical_cores.end(), tensix_cores.begin(), tensix_cores.end());
     }
     for (const auto& range : program.circular_buffers_unique_coreranges()) {
         for (const auto& core : range) {
@@ -621,7 +625,7 @@ void verify_bound_tensor_footprints(
         const auto space_name = buffer_type_name(region.buffer_type);
 
         // Per-core HYBRID L1 allocation: each (device, core) holds its own address on that device's allocator.
-        if (region.buffer_type == BufferType::L1 && !region.per_core_ranges.empty()) {
+        if (region.buffer_type == BufferType::L1 && (region.per_core_allocation || !region.per_core_ranges.empty())) {
             const DeviceAddr expected_lockstep_alloc_size = region.allocated_size_per_bank.value_or(
                 tt::align(region.size_per_bank, mesh_allocator->get_config().dram_alignment));
             for (const auto& entry : region.per_core_ranges) {

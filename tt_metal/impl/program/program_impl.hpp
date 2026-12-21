@@ -232,8 +232,8 @@ struct BoundTensorFootprint {
     BufferType buffer_type = BufferType::DRAM;
     DeviceAddr address = 0;
     DeviceAddr size_per_bank = 0;
-    // Allocator-reserved block size per bank (may exceed size_per_bank due to DRAM-alignment padding or HYBRID
-    // per-page alignment). When unset, verification rounds size_per_bank up to the allocator's dram_alignment.
+    // Allocator-reserved block size per bank (may exceed size_per_bank due to DRAM-alignment padding). When unset,
+    // verification rounds size_per_bank up to the allocator's dram_alignment.
     std::optional<DeviceAddr> allocated_size_per_bank;
     // MeshBuffer::unique_id() of the tensor's allocation when it was bound. Empty when the tensor does not own its
     // allocation.
@@ -245,7 +245,10 @@ struct BoundTensorFootprint {
     std::optional<CoreRangeSet> cores;
     // Mesh coordinates that access this buffer (nullopt means all local devices in the mesh).
     std::optional<distributed::MeshCoordinateRangeSet> device_ranges;
-    // Non-empty for per-core HYBRID L1 allocations, where each (device, core) has its own address.
+    // True when backed by a per-core HYBRID L1 allocation, even if per_core_ranges is empty after filtering to local
+    // coordinates or program device_ranges.
+    bool per_core_allocation = false;
+    // Per-(device, core) addresses for per-core HYBRID L1 allocations within the local/scoped device_ranges.
     std::vector<PerCoreTensorRange> per_core_ranges;
 };
 
