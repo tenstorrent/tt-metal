@@ -106,7 +106,7 @@ def test_ids_sort_bm(device, R, max_id):
 
 
 @pytest.mark.parametrize("device_params", TRACE, indirect=True)
-@pytest.mark.parametrize("U,n", [(2, 4), (2, 6), (1, 4), (4, 2)])
+@pytest.mark.parametrize("U,n", [(2, 4), (2, 6), (1, 4), (4, 2), (4, 4), (4, 6)])
 def test_key_rows(device, U, n):
     """key_rows (fp4 + per-block-index update tiles in one program) vs pad / fp4_fused / slice / to_layout(RM) / per-j slice, to_layout(TILE), to_memory_config(kcfg)"""
     from models.demos.blackhole.deepseek_v41_flash.tt import ol_idx
@@ -193,7 +193,7 @@ def _rope_tables(R, seed=3):
 
 
 @pytest.mark.parametrize("device_params", TRACE, indirect=True)
-@pytest.mark.parametrize("R", [8, 12])
+@pytest.mark.parametrize("R", [8, 12, 16, 24])
 def test_idx_qpost(device, R):
     """idx_qpost (reshape + RoPE in one program) vs the stock chain reshape / multiply / matmul(P) / addcmul"""
     from models.demos.blackhole.deepseek_v41_flash.tt import ol_idx

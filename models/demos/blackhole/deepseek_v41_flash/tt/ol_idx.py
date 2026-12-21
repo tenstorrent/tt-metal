@@ -41,13 +41,18 @@ def _kern(path, core_set, ct, rt, cfg, common):
 PFDIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "pf_kernels")
 
 
+def _rows_max(flag):
+    # flag=1 (default off): up to 32 rows (one tile row; the kernels address rows 16..31 in faces 2 / 3), for T=24 (B=16 k=5)
+    return 32 if os.environ.get(flag, "0") == "1" else 16
+
+
 def keyrows_ok(k, U, n, kcfg):
     return (
         k.dtype == ttnn.bfloat16
         and k.layout == ttnn.TILE_LAYOUT
         and int(k.shape[-1]) == 128
         and int(k.shape[-2]) == U * n
-        and U * n <= 16
+        and U * n <= _rows_max("DSV41_RFL_T24KR")
         and U <= 8
         and kcfg is not None
     )
@@ -196,7 +201,7 @@ def qpost_ok(qlin, C, S, R):
         and qlin.layout == ttnn.TILE_LAYOUT
         and int(qlin.shape[-1]) == 4096
         and int(qlin.shape[-2]) == R
-        and R <= 16
+        and R <= _rows_max("DSV41_RFL_T24QP")
     )
 
 
