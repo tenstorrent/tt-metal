@@ -65,10 +65,6 @@ void kernel_main() {
     compute_kernel_hw_startup(cb_logits, cb_scores);
     copy_init(cb_logits);
 
-    if constexpr (do_gumbel_noise) {
-        rand_keyed_tile_init();
-    }
-
     // Reader, compute and writer derive `current` identically and stay in lockstep.
     for (uint32_t t = 0U; t < num_tiles; t += block_size) {
         const uint32_t remaining = num_tiles - t;
@@ -87,6 +83,8 @@ void kernel_main() {
                 tile_regs_acquire();
 
                 if constexpr (do_gumbel_noise) {
+                    // The previous batch's SFPU inits ran since the last draw.
+                    rand_keyed_tile_init();
                     // Pass 1: uniform draws, all up front -- rand_keyed_tile owns the mutable LREGs and
                     // replay slots, so nothing may interleave with it.
                     for (uint32_t i = 0U; i < batch; ++i) {

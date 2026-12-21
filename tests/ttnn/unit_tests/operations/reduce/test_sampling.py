@@ -328,3 +328,32 @@ def test_sampling_subcores_callback(shape, k, p, seed, k_dtype, device, sub_core
 
     logger.info(f"cache_entries_counter.total={device.cache_entries_counter.total}")
     assert device.cache_entries_counter.total > 0
+
+
+@pytest.mark.parametrize("seed", [2024, 7])
+def test_sampling_seeded_output_is_independent_of_the_core_grid(seed, device):
+    """A nonzero seed draws a keyed uniform that does not depend on the core a user runs on, so
+    the same inputs and seed sample the same tokens on different core grids."""
+    grid = device.compute_with_storage_grid_size()
+    if grid.x < 8 or grid.y < 8:
+        pytest.skip("needs two disjoint 8x4 core grids")
+    torch.manual_seed(0)
+    shape = [1, 1, 32, 32 * 2]
+    input_values = torch.randn(shape)
+    input_indices = torch.arange(0, shape[-1], dtype=torch.int32).expand(shape)
+    values = ttnn.from_torch(input_values, device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    indices = ttnn.from_torch(input_indices, device=device, dtype=ttnn.int32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    # top-p keeps several candidates per user, so the pick depends on the uniform.
+    k = ttnn.from_torch(torch.full([32], 32), device=device, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    p = ttnn.from_torch(torch.full([32], 0.9), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    temp = ttnn.from_torch(torch.ones(32), device=device, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+
+    def sample(sub_core_grids):
+        output = ttnn.sampling(values, indices, k=k, p=p, temp=temp, seed=seed, sub_core_grids=sub_core_grids)
+        return ttnn.to_torch(output)
+
+    top = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(7, 3))})
+    bottom = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 4), ttnn.CoreCoord(7, 7))})
+    expected = sample(top)
+    assert torch.equal(expected, sample(bottom))
+    assert torch.equal(expected, sample(None))

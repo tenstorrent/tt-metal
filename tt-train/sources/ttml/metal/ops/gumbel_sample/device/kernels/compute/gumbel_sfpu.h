@@ -24,9 +24,9 @@
  * it, and the score overwrites U in place. The caller's rand bounds keep U strictly inside (0, 1).
  *
  * Register discipline: the pass reads its log constants from the programmable const registers,
- * programmed by gumbel_score_tile_init(). rand_tile is the only clobberer of those registers, so
- * the init must run after the LAST rand_tile it is meant to survive -- which is what lets the
- * kernel draw a whole DST batch of noise first and cover it with one init.
+ * programmed by gumbel_score_tile_init(). rand_keyed_tile reprograms all three of them on Wormhole
+ * (LREG12-LREG14), so the init must run after the LAST rand_keyed_tile it is meant to survive --
+ * which is what lets the kernel draw a whole DST batch of noise first and cover it with one init.
  */
 
 namespace ttml::metal::sfpu {
@@ -101,8 +101,8 @@ inline void _calculate_gumbel_score_(const std::uint32_t inv_temperature_bits) {
  */
 ALWI void gumbel_score_tile_init() {
     MATH(SFPU_UNARY_INIT(unused));
-    // After the llk init (so nothing it resets clobbers them) and after the batch's last rand_tile
-    // (which reprograms two of the three Prgm slots on Wormhole).
+    // After the llk init (so nothing it resets clobbers them) and after the batch's last rand_keyed_tile
+    // (which reprograms all three Prgm slots on Wormhole).
     MATH((ttml::metal::sfpu::gumbel_score_constants_init()));
 }
 
