@@ -39,6 +39,8 @@ from helpers.test_variant_parameters import (
     generate_input_dim,
 )
 from helpers.tile_constants import (
+    DEFAULT_TILE_C_DIM,
+    DEFAULT_TILE_R_DIM,
     MX_SUPPORTED_TILE_SIZES,
     SUPPORTED_TILE_SIZES,
     is_mx_unsupported_tile_dims,
@@ -46,17 +48,50 @@ from helpers.tile_constants import (
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
-# Full format and dimension sweep. Every other supported tile shape runs the reduced sweep below.
-PACK_UNTILIZE_FULL_SWEEP_TILE_SIZES = [(32, 32), (1, 32), (2, 32)]
+PACK_UNTILIZE_FORMATS = input_output_formats(
+    [
+        DataFormat.Float16_b,
+        DataFormat.Int8,
+        DataFormat.Int16,
+        DataFormat.Int32,
+        DataFormat.MxFp4,
+        DataFormat.MxInt8,
+        DataFormat.MxInt4,
+        DataFormat.MxInt2,
+    ],
+) + [InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16)]
+# Float32 unpacks straight to a 32-bit Dest, then packs untilized to Float32 or Float16_b.
+_PACK_UNTILIZE_FLOAT32_FORMATS = [
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
+    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
+]
+
+# Full format and dimension sweep: the 32-column shapes with 1, 2 or a full tile of rows.
+# Every other supported tile shape runs the reduced sweep below.
+PACK_UNTILIZE_FULL_SWEEP_ROWS = (1, 2, DEFAULT_TILE_R_DIM)
+PACK_UNTILIZE_FULL_SWEEP_TILE_SIZES = [
+    (rows, cols)
+    for rows, cols in SUPPORTED_TILE_SIZES
+    if cols == DEFAULT_TILE_C_DIM and rows in PACK_UNTILIZE_FULL_SWEEP_ROWS
+]
 
 # Reduced sweep: one float, one narrow-integer and one Int8 to Int32 pair, Float32 (unpack to Dest,
-# which runs on 16x16 only), Half dest sync, and the reduced input dimensions.
-PACK_UNTILIZE_REDUCED_SWEEP_FORMATS = (
-    (DataFormat.Float16_b, DataFormat.Float16_b),
-    (DataFormat.Int8, DataFormat.Int8),
-    (DataFormat.Int8, DataFormat.Int32),
-    (DataFormat.Float32, DataFormat.Float32),
-)
+# which runs on 16x16 only among these shapes, see MX_SUPPORTED_TILE_SIZES), Half dest sync, and
+# the reduced input dimensions. The pairs are looked up in the format lists above, so a pair
+# dropped from them fails at import.
+_PACK_UNTILIZE_FORMATS_BY_PAIR = {
+    (fmt.input_format, fmt.output_format): fmt
+    for fmt in PACK_UNTILIZE_FORMATS + _PACK_UNTILIZE_FLOAT32_FORMATS
+}
+PACK_UNTILIZE_REDUCED_SWEEP_FORMATS = [
+    _PACK_UNTILIZE_FORMATS_BY_PAIR[pair]
+    for pair in (
+        (DataFormat.Float16_b, DataFormat.Float16_b),
+        (DataFormat.Int8, DataFormat.Int8),
+        (DataFormat.Int8, DataFormat.Int32),
+        (DataFormat.Float32, DataFormat.Float32),
+    )
+]
 
 # Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
 INT16_FORMATS = (DataFormat.Int16, DataFormat.UInt16)
@@ -99,13 +134,21 @@ def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
     return StimuliSpec.uniform(low=-bound, high=bound)
 
 
+# Tiles per side of the block the perf sweep times.
+PACK_UNTILIZE_BLOCK_TILES = 2
+
+
 def pack_untilize_block_dimensions(tile_shape):
-    return [2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]
+    return [
+        PACK_UNTILIZE_BLOCK_TILES * tile_shape.total_row_dim(),
+        PACK_UNTILIZE_BLOCK_TILES * tile_shape.total_col_dim(),
+    ]
 
 
 def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
     # Besides the dest-full row and column, time the 2x2-tile block models untilize.
-    # The functional sweep already runs it (generate_unary_input_dimensions).
+    # The functional sweeps run it too: generate_unary_input_dimensions for the full-sweep shapes,
+    # pack_untilize_reduced_input_dimensions for the others.
     return generate_perf_input_dimensions(
         dest_acc, dest_sync, tile_shape, use_largest_fallback=True
     ) + [pack_untilize_block_dimensions(tile_shape)]
@@ -180,7 +223,7 @@ def generate_pack_untilize_combinations(
                 for tile_dims in tile_sizes:
                     reduced = tile_dims not in PACK_UNTILIZE_FULL_SWEEP_TILE_SIZES
                     if reduced and (
-                        (in_fmt, out_fmt) not in PACK_UNTILIZE_REDUCED_SWEEP_FORMATS
+                        fmt not in PACK_UNTILIZE_REDUCED_SWEEP_FORMATS
                         or dest_sync != DestSync.Half
                     ):
                         continue
@@ -217,18 +260,6 @@ def generate_pack_untilize_combinations(
     return combinations
 
 
-PACK_UNTILIZE_FORMATS = input_output_formats(
-    [
-        DataFormat.Float16_b,
-        DataFormat.Int8,
-        DataFormat.Int16,
-        DataFormat.Int32,
-        DataFormat.MxFp4,
-        DataFormat.MxInt8,
-        DataFormat.MxInt4,
-        DataFormat.MxInt2,
-    ],
-) + [InputOutputFormat(DataFormat.UInt16, DataFormat.UInt16)]
 # Column names of the tuples ``generate_pack_untilize_combinations`` returns.
 PACK_UNTILIZE_FLAT_NAMES = (
     "formats",
@@ -244,11 +275,6 @@ PERF_PACK_UNTILIZE_COMBINATIONS = generate_pack_untilize_combinations(
     PACK_UNTILIZE_FORMATS,
     is_perf=True,
 )
-# Float32 unpacks straight to a 32-bit Dest, then packs untilized to Float32 or Float16_b.
-_PACK_UNTILIZE_FLOAT32_FORMATS = [
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float32),
-    InputOutputFormat(DataFormat.Float32, DataFormat.Float16_b),
-]
 PERF_PACK_UNTILIZE_FLOAT32_COMBINATIONS = generate_pack_untilize_combinations(
     _PACK_UNTILIZE_FLOAT32_FORMATS, is_perf=True
 )
