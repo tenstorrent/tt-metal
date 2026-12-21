@@ -119,7 +119,7 @@ from ...models.transformers.minimax_h3.length_classes import length_class
 from ...utils import dram_probe
 from ..events import DenoiseStep, null_callback
 from .c2s_channel_handover import make_coupled_expand_clean
-from .c2s_mask import normalise_window, quantise_windows
+from .c2s_mask import mask_bytes_per_chip, mask_cache_entries, normalise_window, quantise_windows
 from .c2s_minimax_h3 import (
     C2SKeyframeAnchors,
     C2SPlannedStage,
@@ -167,9 +167,13 @@ from .policy import MINIMAX_H3_DEFAULT_ASPECT_RATIO
 from .references import reference_condition_shapes, resolve_num_frames
 from .scheduler import MiniMaxH3Scheduler
 
-# Window masks kept on the device at most (29.4 MB per chip each at 14 heads; least recently used freed first). All
-# the distinct windows of a planned request must stay resident from its warm pass to the next pass.
+# Window masks kept on the device at most (least recently used freed first), and the per-chip DRAM they may take
+# together (`c2s_mask.mask_cache_entries`): at 14 heads a t2va mask (capacity 120,320 rows, nb_pad 256) is 29.4 MB,
+# so 32 fit the budget as before; a ref2va mask (capacity 326,656 rows, nb_pad 640) is 183.5 MB, so 5 do. All the
+# distinct windows of a planned request should stay resident from its warm pass to the next pass (`max_masks` on
+# the request rounds the planned windows up to that many).
 C2S_MAX_CACHED_MASKS = 32
+C2S_MASK_CACHE_BUDGET_BYTES = 960_000_000
 
 #: The base `MiniMaxH3Pipeline.__call__`'s default number of sigma points.
 BASE_NUM_GRID_POINTS = 50
@@ -569,8 +573,13 @@ class MiniMaxH3C2SMixin:
     # ------------------------------------------------------------------ attention windows (never in mode off)
 
     def _window_mask_cache(self) -> C2SWindowMaskCache:
+        """The mask cache of this pipeline, made on first use; its entry count follows the mask size at the pipeline's
+        capacity (`max_sequence_length`), so the resident masks stay inside `C2S_MASK_CACHE_BUDGET_BYTES` per chip."""
         if self._c2s_mask_cache is None:
-            self._c2s_mask_cache = C2SWindowMaskCache(self.mesh_device, self.sp_axis, max_entries=C2S_MAX_CACHED_MASKS)
+            heads = self.transformer_config["num_attention_heads"] // self.tp_factor
+            per_mask = mask_bytes_per_chip(self.max_sequence_length, self.sp_factor, heads)
+            entries = mask_cache_entries(per_mask, C2S_MASK_CACHE_BUDGET_BYTES, C2S_MAX_CACHED_MASKS)
+            self._c2s_mask_cache = C2SWindowMaskCache(self.mesh_device, self.sp_axis, max_entries=entries)
         return self._c2s_mask_cache
 
     def _request_windows(self, ctx: _C2SContext, stages: list[C2SPlannedStage]) -> list | None:

@@ -246,7 +246,7 @@ def test_c2s_module_source_claims():
     jobs = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = jobs
     spec.loader.exec_module(jobs)
-    assert "flash" in jobs.C2S_CLASSES and "pdd" not in jobs.C2S_CLASSES and jobs.C2S_TASKS == ("t2va", "fl2va")
+    assert "flash" in jobs.C2S_CLASSES and "pdd" not in jobs.C2S_CLASSES and jobs.C2S_TASKS == ("t2va", "fl2va", "ref2va")
     c2s_job = [{"name": "c", "mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002}]
     assert jobs.pipeline_spec({"pipeline": {"class": "flash"}}, c2s_job).class_name == "flash"
     raises(lambda: jobs.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**c2s_job[0], "assets_dir": "/a", "references": [{"image": "x.jpg"}]}]), match="mode off only")
@@ -409,7 +409,8 @@ def test_condition_noise_is_drawn_first_at_the_full_grid():
 
 def test_sparse_layout_takes_keyframe_anchor_rows_as_prefix():
     """The window-mask layout from a packed fl2va layout: the anchor rows join the text and the audio in the prefix;
-    a layout with condition audio rows (ref2va) is refused."""
+    a ref2va-like layout (condition audio rows, several condition blocks) is taken the same way, everything ahead of
+    the target video rows being prefix; condition rows without `video_indices` are refused."""
     _need_torch()
     _need_ttnn()
     sparse = _load("c2s_sparse_minimax_h3")
@@ -425,8 +426,16 @@ def test_sparse_layout_takes_keyframe_anchor_rows_as_prefix():
             )  # fmt: skip
             assert made.n_prefix_rows == int(tags.numel()) + layout.num_condition_video_rows + 2 * audio
             assert made.logical_rows == layout.sequence_length
-    ref_like = types.SimpleNamespace(sequence_length=10000, num_condition_video_rows=0, num_condition_audio_rows=80, video_indices=None)
-    raises(lambda: sparse.C2SSparseLayout.for_packed_sequence(ref_like, grid=(5, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=120320, heads=14), match="condition audio")
+    # A ref2va-like layout: 2016 reference video rows and 80 condition audio rows ahead of the target; the target
+    # video (5 x 12 x 21 = 1260 rows) is the tail, so the prefix is everything else.
+    ref_like = types.SimpleNamespace(
+        sequence_length=10000, num_condition_video_rows=2016, num_condition_audio_rows=80,
+        video_indices=torch.cat([torch.arange(100, 2116), torch.arange(10000 - 1260, 10000)]),
+    )  # fmt: skip
+    ref_made = sparse.C2SSparseLayout.for_packed_sequence(ref_like, grid=(5, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=326656, heads=14)
+    assert ref_made.n_prefix_rows == 10000 - 1260 and ref_made.nb_pad == 640 and ref_made.mask_bytes_per_chip == 183_500_800
+    no_indices = types.SimpleNamespace(sequence_length=10000, num_condition_video_rows=2016, num_condition_audio_rows=80)
+    raises(lambda: sparse.C2SSparseLayout.for_packed_sequence(no_indices, grid=(5, 12, 21), padded_rows=10240, sp_factor=8, max_sequence_length=120320, heads=14), match="video_indices")
     layout = packing.build_packed_sequence(_text_tags(1), frames, 24, 42, audio, PATCH, ("first",))
     shifted_layout = types.SimpleNamespace(
         sequence_length=layout.sequence_length, num_condition_video_rows=layout.num_condition_video_rows,

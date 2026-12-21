@@ -17,6 +17,9 @@ Conditioning keys of a job (all names are plain file names, resolved against `as
     references    [{"image": name} | {"video": name, "with_audio": bool} | {"audio": name}, ...] in the order the
                   model reads them (ref2va); with_audio defaults to true (the file's soundtrack is a reference
                   of its own, as `reference_from_video_file` does); a silent file carries none either way
+    ref_pool      "stage" (default) | "none": how the reference blocks ride through the coarse stages of a C2S
+                  request (`C2SRequest.ref_pool`); vsa_coarse: VSA on the coarse stages of a VSA pipeline (default
+                  false). Both are request keys of every mode but off.
 
 Pipeline block keys (besides the ones the harness documents): "task" (t2va | ref2va; left out, it follows the
 jobs: any references job makes it ref2va), "flash_path" (flash; the hub snapshot holding the task's partition),
@@ -80,15 +83,20 @@ JOB_KEYS = frozenset(
         "last_image",
         "references",
         "assets_dir",
+        # Request keys of the reference path (`C2SRequest`): the pooling of the reference blocks, VSA on the coarse stages.
+        "ref_pool",
+        "vsa_coarse",
     }
 )
 
 PIPELINE_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
 ADAPTER_CLASSES = ("turbo", "hyperflow", "fast")
 # The pipeline code has a C2S class for these (`pipeline_minimax_h3_c2s`); pdd runs mode off only. A C2S mode other
-# than off serves t2va and fl2va jobs; the pipeline refuses references (ref2va) in those modes.
+# than off serves t2va and fl2va jobs on every C2S class, and ref2va jobs (mode c2s) on the classes whose student
+# serves the task (`C2S_REFERENCE_CLASSES`, the mixin's `c2s_references`); the Fast and Turbo classes take none.
 C2S_CLASSES = ("base", "turbo", "hyperflow", "fast", "flash")
-C2S_TASKS = ("t2va", "fl2va")
+C2S_TASKS = ("t2va", "fl2va", "ref2va")
+C2S_REFERENCE_CLASSES = ("base", "hyperflow", "flash")
 TASKS = ("t2va", "ref2va")
 # `create_pipeline` kwargs the pipeline block passes through unchanged.
 PIPELINE_PLAIN_KEYS = (
@@ -385,7 +393,8 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
     - one pipeline per process serves one task: `t2va` (t2va and fl2va jobs) or `ref2va` (references jobs); a mix is
       refused, and so is a job of the other family;
     - `fast` takes no keyframes (the class refuses them); `pdd` is ref2va only and runs mode off only (the pipeline
-      code has no C2S class for it); `flash` runs every mode (`MiniMaxH3C2SFlashPipeline`);
+      code has no C2S class for it); `flash` runs every mode (`MiniMaxH3C2SFlashPipeline`); references in a C2S
+      mode run on `C2S_REFERENCE_CLASSES` only (the mixin refuses them on the Fast and Turbo classes);
     - a `flash_path` other than `FLASH_SNAPSHOT_DIR` needs `allow_cache_miss` (it keys a different cache entry)."""
     block = defaults.get("pipeline") or {}
     if not isinstance(block, dict):
@@ -434,6 +443,17 @@ def pipeline_spec(defaults: dict, jobs=None) -> PipelineSpec:
             modes = [job.get("name") for job in jobs if job.get("mode", "off") != "off"]
             if modes:
                 raise ValueError(f"the {name!r} class runs mode off only (no C2S class for it yet): jobs {modes}")
+        if name not in C2S_REFERENCE_CLASSES:
+            with_references = [
+                job.get("name")
+                for job in jobs
+                if job.get("mode", "off") != "off" and job_tasks[job.get("name")] == "ref2va"
+            ]
+            if with_references:
+                raise ValueError(
+                    f"the {name!r} class takes no references in a C2S mode (references run on {C2S_REFERENCE_CLASSES}): "
+                    f"jobs {with_references}"
+                )
 
     spec = PipelineSpec(class_name=name, task=task, task_source=source)
     for key, value in block.items():
@@ -680,6 +700,7 @@ def cache_check(
 __all__ = [
     "ADAPTER_CLASSES",
     "C2S_CLASSES",
+    "C2S_REFERENCE_CLASSES",
     "C2S_TASKS",
     "CACHE_DICT_FILE",
     "CACHE_DIR_ENV",

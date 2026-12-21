@@ -30,8 +30,12 @@ fl2va) or `references` (a list of `{"image": name}`, `{"video": name, "with_audi
 ref2va), resolved against `assets_dir`. They are loaded as the repo's flash and PDD benches load them (PIL
 images, `reference_from_video_file`, `decode_reference_audio`) and passed to the pipeline with the job's height
 and width and no `aspect_ratio` (the pipeline's rule with a keyframe). A C2S mode other than `off` serves t2va
-and fl2va (the keyframe anchors ride along at every stage grid; the pipeline refuses references and keyframes in
-mode `fixed_grid`); mode off runs every task.
+and fl2va (the keyframe anchors ride along at every stage grid; the pipeline refuses keyframes in mode
+`fixed_grid`) and, in mode `c2s` on the classes with references (`c2s_bench_jobs.C2S_REFERENCE_CLASSES`), ref2va:
+the reference blocks ride along pooled to the stage grid (`ref_pool: "stage"`, the default) or at their own grid
+(`"none"`); `vsa_coarse` runs a VSA pipeline's VSA on the coarse stages too. Mode off runs every task. Every row
+records the condition video and audio rows of each stage, the `ref_pool` switch and the pipeline's `references`
+report.
 
 `defaults["pipeline"]` picks the pipeline of the process (one per process): `class` base | turbo | hyperflow |
 fast | flash | pdd, `task` (t2va serves t2va and fl2va jobs, ref2va the references jobs; left out it follows the
@@ -168,6 +172,10 @@ _JOB_KEYS = {
     "last_image",
     "references",
     "assets_dir",
+    # The reference path's request keys (every mode but off): the pooling of the reference blocks, VSA on the
+    # coarse stages of a VSA pipeline.
+    "ref_pool",
+    "vsa_coarse",
 }
 assert _JOB_KEYS == set(c2s_bench_jobs.JOB_KEYS), "the harness and c2s_bench_jobs disagree on the job keys"
 # `create_pipeline` kwargs a jobs file may set in its defaults["pipeline"] (besides the keys `_pipeline_spec` handles).
@@ -219,6 +227,8 @@ _C2S_KEYS = (
 )
 # A given start state and the hand-over state dumps: every mode but off.
 _STATE_KEYS = ("start", "dump_states")
+# The reference path's switches (`C2SRequest.ref_pool`, `vsa_coarse`): every mode but off.
+_REFERENCE_KEYS = ("ref_pool", "vsa_coarse")
 # Attention windows: every mode but off. "window" is one of them when it is a list ([wt, wh, ww]) and a mode
 # c2s setting when it is a dict; the request class tells them apart.
 _ATTENTION_KEYS = ("window", "attn_window", "attn_windows", "windows", "attn_force_sparse", "attn_dense_above")
@@ -503,11 +513,17 @@ def _c2s_request(job: dict) -> dict:
             request["decode"] = job["decode"]
         if "audio_noise" in job:
             request["audio_noise"] = job["audio_noise"]
-        for key in _ATTENTION_KEYS + _STATE_KEYS:
+        for key in _ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS:
             if key in job:
                 request[key] = job[key]
-    elif any(job.get(key) is not None for key in _ATTENTION_KEYS) or any(job.get(key) for key in _STATE_KEYS):
-        raise ValueError(f"job {job.get('name')!r}: {list(_ATTENTION_KEYS + _STATE_KEYS)} do not go with mode 'off'")
+    elif (
+        any(job.get(key) is not None for key in _ATTENTION_KEYS)
+        or any(job.get(key) for key in _STATE_KEYS)
+        or any(job.get(key) is not None for key in _REFERENCE_KEYS)
+    ):
+        raise ValueError(
+            f"job {job.get('name')!r}: {list(_ATTENTION_KEYS + _STATE_KEYS + _REFERENCE_KEYS)} do not go with mode 'off'"
+        )
     return request
 
 
@@ -710,6 +726,15 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             ],
             "stage_forward_sum_s": [round(sum(stage["forward_s"]), 3) for stage in report["stages"]],
             "stage_preamble_s": [stage["preamble_s"] for stage in report["stages"]],
+            # Per stage: the condition video rows (keyframe anchors or reference blocks at that grid) and the
+            # condition audio rows (reference soundtracks and audio references) the call's layout held; the
+            # reference path's switches and the pipeline's own description of the blocks it carried (None without).
+            "condition_rows_per_stage": [stage.get("condition_rows") for stage in report["stages"]],
+            "condition_audio_rows_per_stage": [stage.get("condition_audio_rows") for stage in report["stages"]],
+            "ref_pool": report.get("ref_pool"),
+            "vsa_coarse": report.get("vsa_coarse"),
+            "references": report.get("references"),
+            "keyframes": report.get("keyframes"),
             "transitions": report.get("transitions"),
             "transitions_total_s": round(sum(t["total_s"] for t in report.get("transitions") or []), 3),
             "c2s_plan": report.get("c2s_plan"),

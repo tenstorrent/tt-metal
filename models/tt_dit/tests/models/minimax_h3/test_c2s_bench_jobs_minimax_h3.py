@@ -118,10 +118,11 @@ def _ref_job(name: str, references: list, **extra) -> dict:
 
 def test_job_keys_hold_the_old_set_and_the_conditioning_keys():
     assert _OLD_JOB_KEYS <= set(J.JOB_KEYS)
-    assert set(J.JOB_KEYS) - _OLD_JOB_KEYS == {"image", "last_image", "references", "assets_dir"}
+    assert set(J.JOB_KEYS) - _OLD_JOB_KEYS == {"image", "last_image", "references", "assets_dir", "ref_pool", "vsa_coarse"}
     assert J.PIPELINE_CLASSES == ("base", "turbo", "hyperflow", "fast", "flash", "pdd")
     assert set(J.C2S_CLASSES) == {"base", "turbo", "hyperflow", "fast", "flash"}
-    assert J.C2S_TASKS == ("t2va", "fl2va")
+    assert J.C2S_TASKS == ("t2va", "fl2va", "ref2va")
+    assert set(J.C2S_REFERENCE_CLASSES) == {"base", "hyperflow", "flash"} and set(J.C2S_REFERENCE_CLASSES) <= set(J.C2S_CLASSES)
     assert set(J.PIPELINE_PLAIN_KEYS) <= set(J.PIPELINE_BLOCK_KEYS)
 
 
@@ -335,6 +336,15 @@ def test_pipeline_block_rules():
     assert J.pipeline_spec({"pipeline": {"class": "flash"}}, c2s).class_name == "flash"
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "pdd"}}, [{**ref[0], **c2s[0]}]), match="mode off only")
     assert J.pipeline_spec({"pipeline": {"class": "base"}}, c2s).task == "t2va"
+    # References in a C2S mode: the classes with references load (with the ref_pool switch), Fast and Turbo refuse.
+    c2s_ref = [{**ref[0], **c2s[0], "ref_pool": "none"}]
+    for name in ("base", "hyperflow", "flash"):
+        block = {"class": name, **({"lora_path": HF_ADAPTER} if name == "hyperflow" else {})}
+        assert J.pipeline_spec({"pipeline": block}, c2s_ref).task == "ref2va"
+    raises(lambda: J.pipeline_spec({"pipeline": {"class": "fast", "lora_path": "/a.safetensors"}}, c2s_ref), match="takes no references")
+    raises(lambda: J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, c2s_ref), match="takes no references")
+    assert J.pipeline_spec({"pipeline": {"class": "turbo", "lora_path": "/a.safetensors"}}, ref).task == "ref2va"  # mode off: fine
+    assert "ref_pool" in J.JOB_KEYS and "vsa_coarse" in J.JOB_KEYS
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "other"}}), match="class")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "tdp_watts": 160}}), match="not ones the harness passes")
     raises(lambda: J.pipeline_spec({"pipeline": {"class": "base", "lora_path": "/a"}}), match="adapter class")
