@@ -208,7 +208,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             THROTTLE_LEVEL,
             matmul_row_mop,
             !matmul_row_mop && !matmul_rows_form /* tile_mop */,
-            0 /* in1_order */,
+            matmul_in1_order,
             matmul_rows_form /* tiny_16_rows */,
             false /* end_fold */,
             0 /* reuse_dir */,

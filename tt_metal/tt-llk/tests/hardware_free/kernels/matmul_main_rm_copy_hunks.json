@@ -62,12 +62,12 @@
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
-     "original_first_line": "",
+     "original_first_line": " * @tparam in1_order: 1 alternates the four DEST row groups of the 8 MVMUL body of in1 32x16 tiles (ADDR_MOD_1 and 2 then step srcb by 40 and 24);",
      "copy_first_line": " * @tparam ROW_MOP: True to program the address mods of the row MOP (@ref matmul_runs_row_mop): ADDR_MOD_5 and 3.",
-     "original_lines": 0,
+     "original_lines": 2,
      "copy_lines": 1,
-     "sha256": "6f05f51a31e438d6",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "eda45f80ef83204c",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool row_form = false, int in1_order = 0, bool skip_mod5 = false, bool bias_write = false>",
@@ -84,6 +84,14 @@
      "copy_lines": 1,
      "sha256": "78a5cb0f9d541480",
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "    static_assert(in1_order == 0 || in1_order == 1, \"in1_order is 0 (pair order) or 1 (alternating DEST row groups)\");",
+     "copy_first_line": "",
+     "original_lines": 3,
+     "copy_lines": 0,
+     "sha256": "e08b034513a34011",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "        .set_with_bias<bias_write>(ADDR_MOD_0);",
@@ -126,6 +134,14 @@
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
+     "original_first_line": "        if (in1_alt)",
+     "copy_first_line": "        if (is_in1_32x16)",
+     "original_lines": 11,
+     "copy_lines": 1,
+     "sha256": "f3c457fc33b1deba",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
+    },
+    {
      "original_first_line": "                .set_with_bias<bias_write>(ADDR_MOD_1);",
      "copy_first_line": "                .set(ADDR_MOD_1);",
      "original_lines": 1,
@@ -164,6 +180,14 @@
      "copy_lines": 1,
      "sha256": "61a1a75f28735984",
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+    },
+    {
+     "original_first_line": "    if (in1_alt)",
+     "copy_first_line": "    if (is_in1_32x16)",
+     "original_lines": 11,
+     "copy_lines": 1,
+     "sha256": "9edaa08b2fc41b4f",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "                    .set_with_bias<bias_write>(ADDR_MOD_2);",
@@ -270,12 +294,20 @@
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
-     "original_first_line": "            .set_with_bias<bias_write>(ADDR_MOD_4);",
-     "copy_first_line": "            .set(ADDR_MOD_4);",
+     "original_first_line": "    else if (is_in1_32x16 && !in1_alt)",
+     "copy_first_line": "    else if (is_in1_32x16)",
      "original_lines": 1,
      "copy_lines": 1,
-     "sha256": "2b53e92937c8b0ed",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "a752efaf318a3a8e",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
+    },
+    {
+     "original_first_line": "            .set_with_bias<bias_write>(ADDR_MOD_4);",
+     "copy_first_line": "            .set(ADDR_MOD_4);",
+     "original_lines": 5,
+     "copy_lines": 1,
+     "sha256": "6cf8d80bd62b24bc",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "                .set_with_bias<bias_write>(ADDR_MOD_4);",
@@ -302,12 +334,12 @@
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
     },
     {
-     "original_first_line": "",
+     "original_first_line": " * @tparam in1_order: 1 records the alternating body of in1 32x16 tiles (the four DEST row groups in turn, so a group is rewritten four MVMULs later",
      "copy_first_line": " * @tparam ROW_MOP: Build the per-reuse-row MOP of @ref matmul_runs_row_mop; the tile's last MVMUL is loop_op1 / the",
-     "original_lines": 0,
+     "original_lines": 3,
      "copy_lines": 2,
-     "sha256": "df1fbec21b9e475a",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "a81f52fd9fbefdad",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "template <MathFidelity math_fidelity, int in1_order = 0, bool load_only = false, bool end_fold = false, std::uint32_t reuse_dir = 0>",
@@ -332,6 +364,30 @@
      "copy_lines": 1,
      "sha256": "acec2fcba5892e8d",
      "reason": "[LLK][BH][MATMUL] Reuse direction fixed at init, asserted at call: the init programs the tile and throttled MOPs for the reuse direction (matmul_reuse_a<reuse_dir>) and the run computes it from the held operand (matmul_call_reuse_a). Every init records the direction it programmed (matmul_init_reuse_a, llk_matmul_forms.h), a reuse_dir 0 call runs that direction, and under LLK asserts every call also checks the direction its own ct_dim >= rt_dim picks against it."
+    },
+    {
+     "original_first_line": "    static_assert(in1_order == 0 || in1_order == 1, \"in1_order is 0 (pair order) or 1 (alternating DEST row groups)\");",
+     "copy_first_line": "",
+     "original_lines": 3,
+     "copy_lines": 0,
+     "sha256": "9e4255e2021f3e40",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
+    },
+    {
+     "original_first_line": "        [high_fidelity, reuse_a, partial_face, is_in1_32x16, in1_alt, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]",
+     "copy_first_line": "        [high_fidelity, reuse_a, partial_face, is_in1_32x16, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]",
+     "original_lines": 1,
+     "copy_lines": 1,
+     "sha256": "d4eb0c725dc4f7da",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
+    },
+    {
+     "original_first_line": "                }",
+     "copy_first_line": "",
+     "original_lines": 12,
+     "copy_lines": 0,
+     "sha256": "c23488e05641d6f7",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "                else if constexpr (matmul_two_row<reuse_dir>())",
@@ -378,8 +434,8 @@
      "copy_first_line": "",
      "original_lines": 373,
      "copy_lines": 0,
-     "sha256": "be8c49d9494af587",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "0639e66c3a1ed820",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "namespace ckernel::math",
@@ -440,10 +496,10 @@
     {
      "original_first_line": " * @param held_a: The operand a reuse_dir 3 block holds, 0 in1 (SrcA) or 1 in0 (SrcB); read only with reuse_dir 3. It is kept for this",
      "copy_first_line": "",
-     "original_lines": 11,
+     "original_lines": 13,
      "copy_lines": 0,
-     "sha256": "7761cdd31249a94d",
-     "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3)."
+     "sha256": "b12a256024445e33",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": " * @note @ref _llk_math_matmul_ runs the configured matmul with matching template args.",
@@ -476,6 +532,14 @@
      "copy_lines": 0,
      "sha256": "aff7909954f5a4bc",
      "reason": "[LLK][BH][MATMUL] Row MOP: one MOP per reuse row: the default form runs one MOP per reuse row for full 32x32 tiles wherever the front end picks the row form (above LoFi; LoFi half sync from kt 3).; the init of the original takes the operand a reuse_dir 3 block holds as held_a and keeps it for the thread's calls (matmul_init_held_a); the copy has no reuse_dir"
+    },
+    {
+     "original_first_line": "    LLK_ASSERT(",
+     "copy_first_line": "",
+     "original_lines": 4,
+     "copy_lines": 0,
+     "sha256": "995ccbeb95ef366c",
+     "reason": "[LLK][BH][MATMUL] in1 32x16 DEST row-group alternation: in1_order 1 runs the 8-MVMUL in1 32x16 body through the four DEST row groups in turn, so a row group is rewritten 4 MVMULs later instead of 2 (in0 other than 16x32). Its address modes land with it; the comment of the SrcB step from row 40 states that 40 + 40 wraps modulo 64 to row 16, as main's step of 48 from cr 32 does."
     },
     {
      "original_first_line": "",
