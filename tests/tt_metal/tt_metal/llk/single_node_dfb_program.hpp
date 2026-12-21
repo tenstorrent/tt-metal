@@ -54,6 +54,7 @@ struct Config {
     Output output;
     std::string compute_kernel;
     KernelSpec::CompileTimeArgs compile_time_args;
+    KernelSpec::CompileTimeArrayArgs compile_time_array_args;
     ComputeHardwareConfig hw_config;
 };
 
@@ -83,6 +84,7 @@ inline std::vector<std::uint32_t> run(distributed::MeshDevice& mesh_device, cons
         .source = p.compute_kernel,
         .num_threads = 1,
         .compile_time_args = p.compile_time_args,
+        .compile_time_array_args = p.compile_time_array_args,
         .hw_config = p.hw_config,
     };
     std::vector<KernelSpecName> readers;
