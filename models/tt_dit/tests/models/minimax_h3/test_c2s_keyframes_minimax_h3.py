@@ -231,12 +231,15 @@ def test_c2s_module_source_claims():
     exported = next(node for node in tree.body if isinstance(node, ast.Assign) and node.targets[0].id == "__all__")
     assert "MiniMaxH3C2SFlashPipeline" in ast.literal_eval(exported.value)
     source = _source("pipeline_minimax_h3_c2s")
-    assert "serves t2va and fl2va only (no references)" in source
+    # References run in mode c2s only, on the classes with `c2s_references`; keyframes stay refused in fixed_grid.
+    assert "references run in mode 'c2s' (or 'off')" in source and "takes no references in c2s mode" in source
     assert "c2s mode 'fixed_grid' serves t2va only" in source
     assert "aspect_ratio must not be set with a keyframe" in source
-    # The baseline draw takes the keyframe condition shapes, the stage layouts the anchors, the decode the count.
+    # The baseline draw takes the keyframe condition shapes; the stage layouts and rows come from the blocks object
+    # (`layout_at`, `rows_at`, `num_rows` per grid: the anchors for fl2va), the decode drops its count.
     assert "condition_latent_shapes=((1, ctx.full_grid[0], ctx.full_grid[1]),) * len(ctx.keyframe_anchors)" in source
-    assert source.count("ctx.keyframe_anchors,\n") >= 1 and "keyframes.num_rows(grid)" in source
+    assert "blocks.layout_at(stage_grid, text_token_tags, num_latent_frames, num_audio_latents)" in source
+    assert "blocks.rows_at(grid), video_rows" in source and "blocks.num_rows(grid)" in source
     assert "C2SKeyframeAnchors(ctx.keyframe_anchors, rows_full, ctx.full_grid, channels, patch)" in source
     # The bench job module (plain Python): Flash runs C2S modes, PDD mode off only, C2S serves t2va and fl2va.
     spec = importlib.util.spec_from_file_location("c2s_bench_jobs_for_keyframes", HERE / "c2s_bench_jobs.py")
@@ -671,8 +674,10 @@ def test_mixin_stand_in_run_with_keyframes():
         base = stand_in.make_pipeline(mod.MiniMaxH3C2SPipeline)
         image = _keyframe_images(1)[0]
 
-        # ---- refusals (before any base work)
-        raises(lambda: flash("p", references=[object()], c2s={"mode": "c2s"}, num_frames=124), match="no references")
+        # ---- refusals (before any base work): references in a mode other than c2s, and on a student without them
+        raises(lambda: flash("p", references=[object()], c2s={"mode": "stages", "stages": [{"grid": [48, 84], "base_range": [0, 6]}]}, num_frames=124), match="references run in mode 'c2s'")
+        fast = stand_in.make_pipeline(mod.MiniMaxH3C2SFastPipeline)
+        raises(lambda: fast("p", references=[object()], c2s=clean, num_frames=124), match="takes no references")
         raises(lambda: flash("p", image=image, c2s={"mode": "fixed_grid", "grid": [24, 42]}, num_frames=124), match="fixed_grid")
         raises(lambda: flash("p", image=image, aspect_ratio=(16, 9), c2s=clean, num_frames=124), match="aspect_ratio must not")
 
