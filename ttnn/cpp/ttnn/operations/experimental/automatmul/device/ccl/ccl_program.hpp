@@ -196,6 +196,9 @@ CclLaunch build_all_gather(
     uint32_t S, uint32_t K, uint32_t kbw, uint32_t ilv, uint32_t L, const CclEnv& env, uint32_t x_addr,
     uint32_t g_addr, uint32_t tb = 2048, bool nat = false);
 
+// HANG2 (DESIGN.md 2.108, X9-4 A / B only): debug hook CCL_ACKED=1 builds the collectives' DRAM writes acked, as
+// before the KRN fix (DESIGN.md 2.41): the launch check refuses those programs unless DRAMCHK=0
+bool ccl_acked();
 // The collectives' 2D programs carry no in1 request-VC map (R2D6's AMM_IN1_VCMAP, mm2d Mm2dExtra::collective): its VCs
 // are chosen against the matmul's own streams only, never against the gather / RS workers' and the fabric's. Throws on a
 // collective program that has one (the launch check, ccl_ops convert; krn audit)

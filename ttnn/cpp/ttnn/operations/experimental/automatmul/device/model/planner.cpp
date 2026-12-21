@@ -180,6 +180,20 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
     kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
     kw.nobw = 1;
+    // HANG2 (DESIGN.md 2.108, PF-7 A / B only): debug hook 2D_NOB=m[:w[:min]] re-offers up to m output blocks along M,
+    // w along N, at least min in all (2:1:2 = PF's nob-2 plan, 2:3 = PF's NOB_MAX 2 / NOBW_MAX 3)
+    if (const auto h = debug::get("2D_NOB")) {
+        std::vector<uint32_t> v;
+        size_t a = 0;
+        while (a <= h->size()) {
+            const size_t b = std::min(h->find(':', a), h->size());
+            v.push_back(uint32_t(std::stoul(h->substr(a, b - a))));
+            a = b + 1;
+        }
+        kw.nob = v.at(0);
+        kw.nobw = v.size() > 1 ? v[1] : 1;
+        kw.nob_min = v.size() > 2 ? v[2] : 1;
+    }
     {  // ISR-7: the DRAM output's write routes need the die's columns and the output column permutation
         const auto g = cost::geometry(w_);
         kw.out_px.assign(g.phys_x.begin(), g.phys_x.begin() + std::min<size_t>(g.phys_x.size(), w_.gx));

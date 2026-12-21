@@ -19,6 +19,8 @@
 
 namespace ttnn::experimental::prim::automatmul::ccl {
 
+bool ccl_acked() { return debug::get_or("CCL_ACKED", "0") == "1"; }
+
 using namespace tt::tt_metal;
 
 namespace {
@@ -118,7 +120,7 @@ KernelDescriptor kd(
     k.source_type = KernelDescriptor::SourceType::FILE_PATH;
     k.core_ranges = one_each({core});
     k.compile_time_args = ct;
-    if (b == "xag_wr.cpp") {
+    if (b == "xag_wr.cpp" && !ccl_acked()) {
         // KRN (DESIGN.md 2.41, the collectives fix): the local copy into G (DRAM) posted, fenced at the kernel end
         k.defines.emplace_back("AMM_OUT_POSTED", "1");
     }
@@ -408,7 +410,7 @@ Prog2D program_2d(
     // KRN (DESIGN.md 2.41, the collectives fix): the DRAM output written posted, each writer fencing its own; under
     // XRS_SIG the writer fences each phase before its signal (mm2d_in1_sender_writer.cpp, xrs_in1_receiver_writer.cpp),
     // the fence reads landing in FENCE_CB (128 B on every core: the out CB may hold the next phase's tiles by then)
-    ex.posted = true;
+    ex.posted = !ccl_acked();
     ex.collective = true;  // no R2D6 in1 VC map in a collective (built posted: extra.posted no longer excludes it)
     Prog2D out{mm2d::build_mm2d_program(w, epi, io, env.w_accessor_ct, k, ex), {}};
     {
@@ -1469,9 +1471,16 @@ std::vector<CclLaunch> build_fused_rsd(
             k.source_type = KernelDescriptor::SourceType::FILE_PATH;
             k.core_ranges = one_each({core});
             k.compile_time_args = args;
-            if (kind == "wr" || kind == "fin") {
+            if ((kind == "wr" || kind == "fin") && !ccl_acked()) {
                 // KRN (DESIGN.md 2.41, the collectives fix): the output pairs posted, fenced at the kernel end
                 k.defines.emplace_back("AMM_OUT_POSTED", "1");
+            }
+            if (kind == "rd" || kind == "frd") {
+                // HANG2 (DESIGN.md 2.108, X9-4 A / B only): XRD_RDVC=v issues the readers' requests on static VC v
+                // (2: the fabric routers' write class)
+                if (const auto h = debug::get("XRD_RDVC")) {
+                    k.defines.emplace_back("XRD_RD_VC", *h);
+                }
             }
             if (rt) {
                 k.runtime_args.emplace_back(CoreCoord{core.first, core.second}, *rt);

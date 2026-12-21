@@ -157,6 +157,17 @@ ones this package applies (the ops' arguments):
                       further 1 KiB piece's issue, stateful), RD1_IL=1 (il cross-door tiles split on NoC1, else read
                       on NoC0), RD1_ILX=0 (RD1_IL without the split cross-door term), RD1_ILH=1 (RD1_IL in two
                       halves), RD1_IN0N0=1|2 (the 1D in0 pages on NoC0; 2: bound only)
+  2D_NOB=m[:w[:min]]  C++ (HANG2, DESIGN.md 2.108; PF-7 A / B only): offer up to m output blocks per core along M, w
+                      along N, at least min in all (2:1:2 = PF's nob-2 plan); off (1) by default
+  CCL_RD1=bytes       C++ (HANG2, X9-4 A / B only): every NoC1 DRAM read of a collective call's kernels in commands of
+                      this size (65536: unsplit, as before the KRN fix); refused at launch unless DRAMCHK=0
+  CCL_ACKED=1         C++ (HANG2, X9-4 A / B only): the collectives' DRAM writes acked, as before the KRN fix; refused
+                      at launch unless DRAMCHK=0
+  XRD_RDVC=v          C++ (HANG2, X9-4 A / B only): the decoupled RS readers' requests on static VC v (2: the fabric
+                      routers' write class)
+  DRAMCHK=0           C++ (HANG2, A / B of a known hang only): skip the DRAM door / response-VC lock / fence launch check
+                      (with OUT_POSTED=0 or XRD_RD1): a reproduction under the hang rules (watchdog, kill, reset), never
+                      otherwise
   CCL_DEPTH=n         C++: the gathers' packets of reads in flight per worker (default 8, <= 15; A / B only)
   CCL_ROW4=0          C++: the 4-tile gather reader without its row form (per-tile cursor; A / B, priced as such)
   CCL_SEGK=0|1        C++: the gathers forward per K block (0) or per row chunk (1) (A / B only)
@@ -294,7 +305,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
                    "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
                    "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "PK_DOOR", "PK_D8", "PK_NBMIN", "PK_CB", "PK_REP", "TH_P1", "BANDS_PO", "XP_KEEP", "1D_I0ISS",
-                   "1D_I0BLK", "1D_I0DOOR"})
+                   "1D_I0BLK", "1D_I0DOOR", "2D_NOB", "CCL_RD1", "CCL_ACKED", "XRD_RDVC", "DRAMCHK"})
 
 
 def _check(names, where):
