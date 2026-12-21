@@ -52,7 +52,6 @@ void py_module(nb::module_& mod) {
         nb::arg("cores"),
         nb::arg("initial_value"),
         nb::arg("buffer_type") = nb::cast(tt::tt_metal::BufferType::L1),
-        nb::arg("core_type") = nb::cast(tt::CoreType::WORKER),
         R"doc(
             Create a GlobalSemaphore Object on a device.
 
@@ -61,8 +60,24 @@ void py_module(nb::module_& mod) {
                 cores (CoreRangeSet): The cores on which the global semaphore will be used for synchronization.
                 initial_value (int): The initial value of the global semaphore.
                 buffer_type (BufferType): The type of buffer to use for the global semaphore.
-                core_type (CoreType): ``CoreType.WORKER``, or ``CoreType.ETH`` for idle Ethernet cores (slow
-                    dispatch only).
+            )doc");
+
+    mod.def(
+        "create_idle_ethernet_global_semaphore",
+        &ttnn::global_semaphore::create_idle_ethernet_global_semaphore,
+        nb::arg("mesh_device"),
+        nb::arg("devices"),
+        nb::arg("cores"),
+        nb::arg("initial_value"),
+        R"doc(
+            Create a GlobalSemaphore on idle Ethernet cores, in the idle Ethernet L1 that sockets on those cores also
+            use. Slow dispatch only.
+
+            Args:
+                mesh_device (MeshDevice): The mesh device on which to create the global semaphore.
+                devices (MeshCoordinateRange): Devices holding the semaphore; this rank must drive each.
+                cores (CoreRangeSet): Logical idle Ethernet cores using the semaphore on each of those devices.
+                initial_value (int): The initial value of the global semaphore.
             )doc");
 
     mod.def(

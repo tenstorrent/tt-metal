@@ -50,15 +50,24 @@ GlobalSemaphoreImpl::GlobalSemaphoreImpl(
     this->setup_buffer(initial_value, buffer_type, address, mesh_cq);
 }
 
-GlobalSemaphoreImpl::GlobalSemaphoreImpl(distributed::MeshDevice& device, CoreRangeSet cores, uint32_t initial_value) :
-    device_{&device}, cores_{std::move(cores)} {
+GlobalSemaphoreImpl::GlobalSemaphoreImpl(
+    distributed::MeshDevice& device,
+    const distributed::MeshCoordinateRange& devices,
+    CoreRangeSet cores,
+    uint32_t initial_value) :
+    device_{&device}, cores_{std::move(cores)}, idle_eth_devices_(devices.begin(), devices.end()) {
     TT_FATAL(cores_.num_cores() > 0, "CoreRangeSet must have at least one core");
     auto& env = device.impl().metal_env();
     TT_FATAL(
         !env.get_rtoptions().get_fast_dispatch(),
         "Global semaphores on idle Ethernet cores need slow dispatch (TT_METAL_SLOW_DISPATCH_MODE=1)");
     std::vector<IdleEthCore> eth_cores;
-    for (IDevice* local_device : device.get_devices()) {
+    for (const distributed::MeshCoordinate& coord : idle_eth_devices_) {
+        TT_FATAL(
+            device.is_local(coord),
+            "Global semaphore on idle Ethernet cores of device {}, which this rank does not drive",
+            coord);
+        const IDevice* local_device = device.impl().get_device(coord);
         const auto inactive = local_device->get_inactive_ethernet_cores();
         for (const CoreCoord& core : corerange_to_cores(cores_)) {
             TT_FATAL(
@@ -94,7 +103,8 @@ void GlobalSemaphoreImpl::reset_semaphore_value(uint32_t reset_value, distribute
     TT_FATAL(mesh_cq.device() == &mesh_device, "MeshCommandQueue belongs to a different MeshDevice");
     if (idle_eth_l1_) {
         std::vector<uint32_t> word = {reset_value};
-        for (IDevice* local_device : mesh_device.get_devices()) {
+        for (const distributed::MeshCoordinate& coord : idle_eth_devices_) {
+            IDevice* local_device = mesh_device.impl().get_device(coord);
             for (const CoreCoord& core : corerange_to_cores(cores_)) {
                 detail::WriteToDeviceL1(local_device, core, idle_eth_l1_->addr(), word, CoreType::ETH);
             }
@@ -172,8 +182,11 @@ GlobalSemaphore CreateGlobalSemaphore(
 }
 
 GlobalSemaphore CreateIdleEthernetGlobalSemaphore(
-    distributed::MeshDevice& device, const CoreRangeSet& cores, uint32_t initial_value) {
-    return GlobalSemaphore{GlobalSemaphoreImpl{device, cores, initial_value}};
+    distributed::MeshDevice& device,
+    const distributed::MeshCoordinateRange& devices,
+    const CoreRangeSet& cores,
+    uint32_t initial_value) {
+    return GlobalSemaphore{GlobalSemaphoreImpl{device, devices, cores, initial_value}};
 }
 }  // namespace experimental
 

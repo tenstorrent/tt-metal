@@ -6,6 +6,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <vector>
 
 #include <tt-metalium/memory/buffer/buffer_types.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
@@ -41,8 +42,12 @@ public:
         BufferType buffer_type,
         uint64_t address);
 
-    // A semaphore on idle Ethernet cores (slow dispatch).
-    GlobalSemaphoreImpl(distributed::MeshDevice& device, CoreRangeSet cores, uint32_t initial_value);
+    // A semaphore on idle Ethernet cores of `devices` (slow dispatch).
+    GlobalSemaphoreImpl(
+        distributed::MeshDevice& device,
+        const distributed::MeshCoordinateRange& devices,
+        CoreRangeSet cores,
+        uint32_t initial_value);
 
     // Copy/move semantics
     GlobalSemaphoreImpl(const GlobalSemaphoreImpl&) = default;
@@ -74,6 +79,8 @@ private:
     std::shared_ptr<IdleEthL1Allocation> idle_eth_l1_;
     distributed::MeshDevice* device_;
     CoreRangeSet cores_;
+    // The devices holding idle_eth_l1_.
+    std::vector<distributed::MeshCoordinate> idle_eth_devices_;
 };
 
 }  // namespace tt::tt_metal
