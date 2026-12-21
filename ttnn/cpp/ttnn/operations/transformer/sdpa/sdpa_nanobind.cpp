@@ -11,10 +11,12 @@
 
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
+#include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/vector.h>
 
 #include "sdpa.hpp"
+#include "sol_sdpa.hpp"
 #include "sparse_sdpa.hpp"
 #include "sparse_sdpa_msa.hpp"
 #include "sparse_ring_sdpa.hpp"
@@ -225,6 +227,109 @@ ttnn::Tensor sparse_ring_sdpa_wrapper(
         q_blocks_per_pass,
         block_counts,
         logical_n_tensor);
+}
+
+ttnn::Tensor sol_sdpa_wrapper(
+    const ttnn::Tensor& input_tensor_q,
+    const ttnn::Tensor& input_tensor_k,
+    const ttnn::Tensor& input_tensor_v,
+    float tau,
+    const std::string& thresh_type,
+    std::optional<float> scale,
+    std::optional<std::size_t> logical_n,
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    int32_t band,
+    uint32_t sink_tokens,
+    const std::optional<std::vector<std::pair<uint32_t, uint32_t>>>& sink_ranges,
+    bool dense_prefix_queries,
+    const std::optional<ttnn::Tensor>& exact_block_mask,
+    uint32_t block_size,
+    const std::optional<SDPAProgramConfig>& program_config,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<ttnn::Tensor>& density_stats) {
+    return ttnn::transformer::sol_sdpa(
+        input_tensor_q,
+        input_tensor_k,
+        input_tensor_v,
+        tau,
+        thresh_type,
+        scale,
+        logical_n,
+        logical_n_tensor,
+        band,
+        sink_tokens,
+        sink_ranges,
+        dense_prefix_queries,
+        exact_block_mask,
+        block_size,
+        program_config,
+        compute_kernel_config,
+        memory_config,
+        density_stats);
+}
+
+ttnn::Tensor sol_ring_sdpa_wrapper(
+    const ttnn::Tensor& input_tensor_q,
+    const ttnn::Tensor& input_tensor_k,
+    const ttnn::Tensor& input_tensor_v,
+    ttnn::Tensor& persistent_output_buffer_k,
+    ttnn::Tensor& persistent_output_buffer_v,
+    std::size_t logical_n,
+    const SDPAProgramConfig& program_config,
+    std::optional<float> scale,
+    std::optional<DeviceComputeKernelConfig> compute_kernel_config,
+    int32_t dim,
+    const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
+    uint32_t num_links,
+    uint32_t cluster_axis,
+    const MeshDevice& mesh_device,
+    ttnn::ccl::Topology topology,
+    std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
+    CoreCoord ccl_core_grid_offset,
+    bool use_column_major_ccl,
+    float tau,
+    const std::string& thresh_type,
+    int32_t band,
+    uint32_t sink_tokens,
+    const std::optional<std::vector<std::pair<uint32_t, uint32_t>>>& sink_ranges,
+    bool dense_prefix_queries,
+    const std::optional<ttnn::Tensor>& exact_block_mask,
+    const std::optional<ttnn::Tensor>& logical_n_tensor,
+    uint32_t block_size,
+    const std::optional<std::vector<GlobalSemaphore>>& pooled_ag_semaphores,
+    const std::optional<ttnn::Tensor>& density_stats) {
+    return ttnn::transformer::sol_ring_sdpa(
+        input_tensor_q,
+        input_tensor_k,
+        input_tensor_v,
+        persistent_output_buffer_k,
+        persistent_output_buffer_v,
+        logical_n,
+        program_config,
+        dim,
+        multi_device_global_semaphore,
+        num_links,
+        cluster_axis,
+        mesh_device,
+        topology,
+        subdevice_id,
+        ccl_core_grid_offset,
+        scale,
+        compute_kernel_config,
+        use_column_major_ccl ? ttnn::ccl::CoreAllocationStrategy::COL_MAJOR
+                             : ttnn::ccl::CoreAllocationStrategy::ROW_MAJOR,
+        tau,
+        thresh_type,
+        band,
+        sink_tokens,
+        sink_ranges,
+        dense_prefix_queries,
+        exact_block_mask,
+        logical_n_tensor,
+        block_size,
+        pooled_ag_semaphores,
+        density_stats);
 }
 
 std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> exp_ring_joint_scaled_dot_product_attention_wrapper(
@@ -996,6 +1101,71 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("q_blocks_per_pass") = nb::none(),
         nb::arg("block_counts").noconvert() = nb::none(),
         nb::arg("logical_n_tensor").noconvert() = nb::none());
+
+    ttnn::bind_function<"sol_sdpa", "ttnn.transformer.">(
+        mod,
+        R"doc(
+        Unified single-device Sol-Attn (arXiv:2607.24027v1, Algorithm 1): on-the-fly block-sparse
+        attention with proxy-score reuse and zero O(N_b^2) DRAM mask materialization.
+        )doc",
+        &sol_sdpa_wrapper,
+        nb::arg("input_tensor_q").noconvert(),
+        nb::arg("input_tensor_k").noconvert(),
+        nb::arg("input_tensor_v").noconvert(),
+        nb::kw_only(),
+        nb::arg("tau") = 1.0f,
+        nb::arg("thresh_type") = "diag",
+        nb::arg("scale") = nb::none(),
+        nb::arg("logical_n") = nb::none(),
+        nb::arg("logical_n_tensor").noconvert() = nb::none(),
+        nb::arg("band") = 1,
+        nb::arg("sink_tokens") = 0,
+        nb::arg("sink_ranges") = nb::none(),
+        nb::arg("dense_prefix_queries") = false,
+        nb::arg("exact_block_mask").noconvert() = nb::none(),
+        nb::arg("block_size") = 64,
+        nb::arg("program_config").noconvert() = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("density_stats").noconvert() = nb::none());
+
+    ttnn::bind_function<"sol_ring_sdpa", "ttnn.transformer.">(
+        mod,
+        R"doc(
+        Unified sequence-parallel ring Sol-Attn (arXiv:2607.24027v1, Algorithm 1) with fused K/V
+        ring all-gather, on-the-fly routing, proxy-score reuse, and zero O(N_b^2) DRAM block_mask.
+        )doc",
+        &sol_ring_sdpa_wrapper,
+        nb::arg("input_tensor_q").noconvert(),
+        nb::arg("input_tensor_k").noconvert(),
+        nb::arg("input_tensor_v").noconvert(),
+        nb::kw_only(),
+        nb::arg("persistent_output_buffer_k").noconvert(),
+        nb::arg("persistent_output_buffer_v").noconvert(),
+        nb::arg("logical_n"),
+        nb::arg("program_config").noconvert(),
+        nb::arg("scale") = nb::none(),
+        nb::arg("compute_kernel_config") = nb::none(),
+        nb::arg("dim"),
+        nb::arg("multi_device_global_semaphore"),
+        nb::arg("num_links"),
+        nb::arg("cluster_axis"),
+        nb::arg("mesh_device"),
+        nb::arg("topology"),
+        nb::arg("subdevice_id") = nb::none(),
+        nb::arg("ccl_core_grid_offset"),
+        nb::arg("use_column_major_ccl") = false,
+        nb::arg("tau") = 1.0f,
+        nb::arg("thresh_type") = "diag",
+        nb::arg("band") = 1,
+        nb::arg("sink_tokens") = 0,
+        nb::arg("sink_ranges") = nb::none(),
+        nb::arg("dense_prefix_queries") = false,
+        nb::arg("exact_block_mask").noconvert() = nb::none(),
+        nb::arg("logical_n_tensor").noconvert() = nb::none(),
+        nb::arg("block_size") = 64,
+        nb::arg("pooled_ag_semaphores") = nb::none(),
+        nb::arg("density_stats").noconvert() = nb::none());
 
     const auto* const ring_mla_doc = R"doc(
         Causal Ring MLA attention over a single KV tensor.

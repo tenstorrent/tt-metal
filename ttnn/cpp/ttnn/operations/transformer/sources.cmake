@@ -45,6 +45,13 @@ set(TTNN_OP_TRANSFORMER_SRCS
     sdpa/sparse_ring_sdpa.cpp
     sdpa/device/sparse_ring_sdpa_device_operation.cpp
     sdpa/device/sparse_ring_sdpa_program_factory.cpp
+    sdpa/sol_sdpa.cpp
+    sdpa/device/sol_pool_device_operation.cpp
+    sdpa/device/sol_pool_program_factory.cpp
+    sdpa/device/sol_threshold_device_operation.cpp
+    sdpa/device/sol_threshold_program_factory.cpp
+    sdpa/device/sol_sdpa_device_operation.cpp
+    sdpa/device/sol_sdpa_program_factory.cpp
 )
 
 # Registered on the shared `ttnn` Python module target from
