@@ -145,15 +145,20 @@ def bfp2b_to_float16b(operand: torch.Tensor, dimensions=None) -> torch.Tensor:
 
 
 def _quantize_bfp_a(operand: torch.Tensor, magnitude_bits: int) -> torch.Tensor:
-    """BFP{8,4,2} with an A exponent (5-bit shared exponent, bias 15) pack/unpack round trip, same rounding and truncation as the B formats."""
+    """BFP{8,4,2} with an A exponent (5-bit shared exponent, bias 15) pack/unpack round trip, rounded and truncated as the packer does (see below)."""
     flat = operand.flatten().to(torch.float16)
     n = flat.numel()
     bits = flat.view(torch.int16).to(torch.int32) & 0xFFFF
     signs = bits >> 15
     exps = (bits >> 10) & 0x1F
-    mants = torch.where(exps != 0, ((bits & 0x3FF) >> 4) | 0x40, torch.zeros_like(bits))
-    shared_exps, bfp8_mants = _bfp8_mantissas_per_block(
-        mants.view(-1, BFP_BLOCK), exps.view(-1, BFP_BLOCK)
+    # The packer rounds the 11 bit significand to 7 bits, to nearest and ties away, aligned to the shared exponent, for every element
+    # (also one with the shared exponent itself), and saturates at 127; the BFP4 and BFP2 mantissas then drop the low bits.
+    sig = torch.where(exps != 0, (bits & 0x3FF) | 0x400, torch.zeros_like(bits))
+    exps_blocks = exps.view(-1, BFP_BLOCK)
+    shared_exps = exps_blocks.max(dim=1, keepdim=True).values
+    shifts = (shared_exps - exps_blocks + 4).clamp(max=12)
+    bfp8_mants = ((sig.view(-1, BFP_BLOCK) + (1 << (shifts - 1))) >> shifts).clamp(
+        max=0x7F
     )
     trunc_mants = bfp8_mants >> (7 - magnitude_bits)
     values = trunc_mants.float() * torch.exp2(
