@@ -178,10 +178,13 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     // KRN RD1_SPLIT (study): the transposed program reads its weight on NoC1: not offered. FAB (DESIGN.md 2.41 item 4):
     // under the fabric bit it is offered with its weight reads split to <= 1 KiB (priced in cost2d In1Pre)
     kw.tr = !rd1_split() || rd1_tr_reorient() || fabric_bit();
-    kw.nob = 1;  // _mm2d.NOB_MAX / NOBW_MAX (1: off since exabox 237696; DESIGN §2.4 PF "Off by default")
-    kw.nobw = 1;
-    // HANG2 (DESIGN.md 2.108, PF-7 A / B only): debug hook 2D_NOB=m[:w[:min]] re-offers up to m output blocks along M,
-    // w along N, at least min in all (2:1:2 = PF's nob-2 plan, 2:3 = PF's NOB_MAX 2 / NOBW_MAX 3)
+    // HANG2 (DESIGN.md 2.108): the interleaved output blocks offered again, PF's NOB_MAX 2 / NOBW_MAX 3. Off since exabox
+    // 237696 for PF-7's wedge: acked output writes inside the K loop next to long strip reads (the response-VC lock), which
+    // the posted writers + fence (KRN, 2.41) remove; Galaxy 299557 / 299645: race clean, ABBA new <= old <= tt
+    kw.nob = 2;
+    kw.nobw = 3;
+    // debug hook 2D_NOB=m[:w[:min]]: up to m output blocks along M, w along N, at least min in all (1: off, the planner
+    // before NOB1; 2:1:2 = PF's nob-2 plan)
     if (const auto h = debug::get("2D_NOB")) {
         std::vector<uint32_t> v;
         size_t a = 0;
@@ -211,6 +214,9 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.atb = hw::dt_tile_bytes(epi_.idt, 32);  // the activation's bytes per page (NAT)
     kw.tt_only = tt_only;
     kw.bias = epi_.bias && (!hw::is_pair(epi_.act) || debug::get_or("SWIGLU_BIAS", "") != "0");
+    if (kw.bias) {  // HANG2: build_mm2d_program takes a fused bias with one output block per core only (TT_FATAL)
+        kw.nob = kw.nobw = kw.nob_min = 1;
+    }
     // (GCL4 debug hook 2D_TR=0: no transposed grid, the F22 A / B)
     if (debug::get("2D_TR") == std::optional<std::string>("0")) {
         kw.tr = false;
@@ -235,6 +241,11 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     kw.l1shc = w_.l1_shc;
     kw.tra = epi_.tra;     // NAT-4: transpose_a (tt sender, the in0 transpose pass)
     kw.ochunk = epi_.ochunk;  // GCL4 (C8)
+    // NOB1 (DESIGN.md 2.110): no interleaved output blocks where build_mm2d_program refuses them: transpose_a (nob runs
+    // automatmul's in0 sender, transpose_a needs tt-metal's) and output chunks (one output block per core); as the bias
+    if (kw.tra || kw.ochunk) {
+        kw.nob = kw.nobw = kw.nob_min = 1;
+    }
     if (epi_.rm) {  // NAT12b: a row-major output: one output block per core, whole subblocks (pack_untilize_dest)
         kw.nob = kw.nob_min = kw.nobw = 1;
         kw.rem = false;
@@ -256,6 +267,7 @@ std::optional<PlanC> Planner::plan_sparse(uint32_t M, const cost2d::SparseShape&
     const uint32_t th = sp.th ? sp.th : 32;  // SPM2: tt-metal's tiny tiles (the activation's tile height)
     const uint32_t Mt = (M + th - 1) / th;
     cost2d::CandKw kw = cand_kw(false);
+    kw.nob = kw.nobw = kw.nob_min = 1;  // HANG2: sparse keeps one output block per core (as before; nob untested there)
     kw.dst16 = false;  // SPM: build_sparse_program's compute always accumulates in an fp32 Dst
     if (th != 32) {    // SPM2: th-row activation and output pages (64 B-aligned CB slots, build_sparse_program)
         kw.atb = (hw::dt_tile_bytes(epi_.idt, th) + 63) / 64 * 64;
