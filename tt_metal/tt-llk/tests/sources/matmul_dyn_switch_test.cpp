@@ -151,11 +151,21 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 #include "llk_math_common.h"
 #include "llk_math_matmul.h"
+#ifdef MATMUL_ROW_END_FOLD
+constexpr bool matmul_row_end_fold_k = true;
+#else
 constexpr bool matmul_row_end_fold_k = false;
+#endif
+// the tile MOP's end fold (end_fold of the init), on both sides of the throttle switch
+#ifdef MATMUL_END_FOLD
+constexpr bool matmul_end_fold_k = true;
+#else
+constexpr bool matmul_end_fold_k = false;
+#endif
 #define MATMUL_DEST_DONE_ARGS dest_sync, is_fp32_dest_acc_en
 #ifdef ARCH_BLACKHOLE
 #define MATMUL_MATH_DEFAULT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, matmul_reuse_dir_k, matmul_row_end_fold_k
-#define MATMUL_MATH_DEFAULT_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, 0, false, false, matmul_reuse_dir_k, matmul_row_end_fold_k
+#define MATMUL_MATH_DEFAULT_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL, false, true, 0, false, matmul_end_fold_k, matmul_reuse_dir_k, matmul_row_end_fold_k
 #else
 #define MATMUL_MATH_DEFAULT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL
 #define MATMUL_MATH_DEFAULT_INIT_ARGS MATMUL_FIDELITY, THROTTLE_LEVEL
@@ -181,7 +191,7 @@ constexpr bool matmul_row_end_fold_k = false;
 #endif
 // throttle level of the odd steps, which run the throttled tile MOP
 constexpr int DYN_THROTTLE = 5;
-#define DYN_TINIT_ARGS MATMUL_FIDELITY, DYN_THROTTLE, false /*row_mop*/, true /*tile_mop*/, 0, false, false, matmul_reuse_dir_k, false
+#define DYN_TINIT_ARGS MATMUL_FIDELITY, DYN_THROTTLE, false /*row_mop*/, true /*tile_mop*/, 0, false, matmul_end_fold_k, matmul_reuse_dir_k, false
 #define DYN_TCALL_ARGS MATMUL_FIDELITY, DYN_THROTTLE, false /*row_mop*/, true /*tile_mop*/, matmul_reuse_dir_k
 static std::uint32_t dyn_status = 0;
 #define DYN_MATMUL(j)                                                                                                                             \

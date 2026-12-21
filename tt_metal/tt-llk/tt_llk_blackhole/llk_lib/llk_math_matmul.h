@@ -354,12 +354,18 @@ inline void matmul_set_clear_all_addrmod(const std::uint8_t index = ADDR_MOD_6)
  * @brief Build the matmul MOP: records the per-tile MVMUL sequence into the replay buffer and wraps it in a ckernel_template.
  *
  * The recorded MVMUL order depends on the in0/in1 face geometry; the inner loop count is the number of fidelity
- * phases. For high fidelity the end op clears the reused source register (SrcA or SrcB).
+ * phases. For high fidelity the end op (end_fold false) or the MVMUL the fold ends on (end_fold true) clears the source the tile consumes: SrcA when
+ * reuse_a, else SrcB. That is the streamed operand; the held one is freed by the caller once per reuse row.
  *
  * @tparam math_fidelity: Math fidelity for controlling precision, values = <LoFi/HiFi2/HiFi3/HiFi4>
  * @tparam in1_order: 1 records the alternating body of in1 32x16 tiles (the four DEST row groups in turn, so a group is rewritten four MVMULs later
  *         instead of two); 0 keeps the pair order. Takes effect only for in1 32x16 with in0 other than 16x32, and needs the address mods of
  *         @ref matmul_configure_addrmod with the same value.
+ * @tparam load_only: Record the replay buffer only and return before programming the MOP (and before the end fold writes ADDR_MOD_3); the buffer
+ *         holds the whole MVMUL sequence, for a caller that builds the MOP itself.
+ * @tparam end_fold: With high fidelity, ends the last phase of a tile on a MVMUL that clears the consumed source (SrcA when reuse_a, else SrcB)
+ *         and resets the fidelity phase through ADDR_MOD_3, which this call writes: the MOP has no end op and the replay is one MVMUL shorter.
+ * @tparam reuse_dir: The reuse direction of the block (see llk_matmul_forms.h); the two-row directions (4 and 6) are LoFi only.
  * @param ct_dim: Number of column tiles in the output block.
  * @param rt_dim: Number of row tiles in the output block.
  * @param in0_tile_r_dim: Row dimension of an in0 tile.
@@ -386,9 +392,6 @@ inline void matmul_configure_mop(
     // Col major layout in dest only impacts destination address increment
     // if col major layout faces are ordered as f0,f2,f1,f3
     constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
-    // main's ROW_MOP is fixed false here and its arms below are compiled out: the row MOP of this stack is built by matmul_configure_row_mop and
-    // matmul_configure_mop_rows_tiny (load_only), which direct callers of the LLK reach through the row_mop and tile_mop template arguments of the init
-    constexpr bool ROW_MOP = false;
     static_assert(!matmul_two_row<reuse_dir>() || !high_fidelity, "the two-row scheme is LoFi");
 
     const bool reuse_a        = matmul_reuse_a<reuse_dir>(ct_dim, rt_dim);
@@ -399,17 +402,23 @@ inline void matmul_configure_mop(
     const bool is_in0_32x16 = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim <= FACE_C_DIM);
     const bool is_in1_16x32 = (in1_tile_r_dim <= FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
 
-    // The row MOP issues the tile's last MVMUL itself (loop_op1 or a last-loop instruction), so it is not replayed
-    const std::uint32_t replay_buf_len =
-        ((is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16)) -
-        (ROW_MOP ? 1 : 0);
     static_assert(in1_order == 0 || in1_order == 1, "in1_order is 0 (pair order) or 1 (alternating DEST row groups)");
     // the alternating body exists for in1 32x16 with in0 other than 16x32 only, as in matmul_configure_addrmod
     const bool in1_alt = in1_order == 1 && is_in1_32x16 && !is_in0_16x32;
 
+    const std::uint32_t replay_buf_len =
+        (is_in0_16x32 && is_in1_32x16) ? 4 : ((is_in0_16x32 || is_in1_32x16 || is_in0_32x16 || is_in1_16x32) ? (partial_face ? 4 : 8) : 16);
+
+    // The last phase ends on a MVMUL that clears the source the tile consumes (SrcA when reuse_a, else SrcB) and resets the fidelity phase
+    // through ADDR_MOD_3, so the MOP needs no end op slot.
+    constexpr bool endfold = high_fidelity && !load_only && end_fold;
+    if constexpr (endfold)
+    {
+        matmul_set_clear_all_addrmod(ADDR_MOD_3);
+    }
     load_replay_buf(
         ckernel::math::replay_buf_offset,
-        replay_buf_len,
+        endfold ? replay_buf_len - 1 : replay_buf_len,
         // Lambda function to load reply buffer
         [high_fidelity, reuse_a, partial_face, is_in1_32x16, in1_alt, is_in0_16x32, is_in0_32x16, is_in1_16x32, t_dim]
         {
@@ -492,40 +501,50 @@ inline void matmul_configure_mop(
                 }
             }
 
-            // With ROW_MOP the tile's last MVMUL (B3A3) is loop_op1 / a last-loop op of the MOP, not replayed
-            if constexpr (!ROW_MOP)
+            if constexpr (high_fidelity)
             {
-                if constexpr (high_fidelity)
+                // with end_fold the MOP issues the tile's last MVMUL through ADDR_MOD_3 (see endfold above), so the replay ends one MVMUL early
+                if constexpr (!endfold)
                 {
                     TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // B3A3 or B3A2 // reset srca/srcb/dest, increment phase (addr_mod_5)
                 }
-                else if constexpr (matmul_two_row<reuse_dir>())
+            }
+            else if constexpr (matmul_two_row<reuse_dir>())
+            {
+                // the streamed tile is multiplied twice; _llk_math_matmul_ clears the sources
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0);
+            }
+            else
+            {
+                if (reuse_a)
                 {
-                    // the streamed tile is multiplied twice; _llk_math_matmul_ clears the sources
-                    TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0);
+                    TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0); // B3A3 or B3A2 // reset srca/srcb/dest, increment phase (addr_mod_5), clear src A
                 }
                 else
                 {
-                    if (reuse_a)
-                    {
-                        TTI_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_5, 0); // B3A3 or B3A2 // reset srca/srcb/dest, increment phase (addr_mod_5), clear src A
-                    }
-                    else
-                    {
-                        TTI_MVMUL(p_setrwc::CLR_B, 0, ADDR_MOD_5, 0); // B3A3 or B2A1 // reset srca/srcb/dest, increment phase (addr_mod_5), clear src A
-                    }
+                    TTI_MVMUL(p_setrwc::CLR_B, 0, ADDR_MOD_5, 0); // B3A3 or B2A1 // reset srca/srcb/dest, increment phase (addr_mod_5), clear src A
                 }
             }
         });
-
-    // TODO: can we commonize this?
-    constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
 
     if constexpr (load_only)
     {
         return;
     }
 
+    // TODO: can we commonize this?
+    constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
+    if constexpr (endfold)
+    {
+        ckernel_template tmp(
+            1 /* outer loop */,
+            inner_loops,
+            TT_OP_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len - 1, 0, 0),
+            TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0));
+        tmp.set_last_outer_loop_instr(TT_OP_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_3, 0));
+        tmp.program();
+        return;
+    }
     ckernel_template tmp(1 /* outer loop */, inner_loops, TT_OP_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0));
 
     if constexpr (high_fidelity)
@@ -636,7 +655,7 @@ inline void matmul_load_row_replay([[maybe_unused]] const bool reuse_a = true)
         });
 }
 
-// The row builders (matmul_configure_row_mop, matmul_configure_mop_rows, matmul_configure_mop_rows_tiny and the two _switch copies) repeat the
+// The row builders (matmul_configure_row_mop, matmul_configure_mop_rows, matmul_configure_mop_rows_tiny) repeat the
 // tile end source word and the MOP setup: a change to one of them (the row end fold of the reuse_b rows, for example) is made in every copy.
 // Build the matmul MOP for a whole reuse row of full 32x32 tiles, the opt-in form of @ref matmul_configure_mop.
 template <MathFidelity math_fidelity, int in1_order = 0>
@@ -1178,6 +1197,12 @@ inline void matmul_configure_mop_throttled(
  * @tparam tile_mop: True (the default, main's form): one MOP and one DEST offset write per output tile. False opts into the default row form,
  *         one MOP per reuse row for full 32x32 tiles at THROTTLE_LEVEL 0; _llk_math_matmul_ must pass the same value.
  * @tparam tiny_16_rows: Lets the row form serve 16 row in0 tiles (8 rows and fewer always); false at DestSync.Half with a 32-bit DEST, where it is slower.
+ * @tparam end_fold: Ends a high fidelity tile MOP on the MVMUL that clears the source the tile consumes (SrcA when reuse_a, else SrcB), one issue
+ *         slot less per tile. The last MVMUL of every tile then runs through ADDR_MOD_3, which the init programs: another math init that writes
+ *         ADDR_MOD_3 (eltwise binary, reduce, datacopy, transpose) between this init and its calls leaves the fidelity phase unreset and the next
+ *         tile on the wrong phase, so a matmul init must follow it.
+ *         The metal init passes true at DestSync.Full with block keys, and wherever its half_end_fold cell holds (a HiFi2
+ *         half sync cell needs no block keys); freeing the source a cycle earlier never slows those blocks.
  * @tparam row_end_fold: Ends each row of the default row form with reuse_b (rt_dim > ct_dim) on a MVMUL that frees both sources and clears
  *         the counters through ADDR_MOD_6, one SETRWC less per row; the matmul call programs ADDR_MOD_6 and restores its invariant.
  * @tparam in1_order: For in1 32x16 tiles, 1 alternates the DEST row groups and 0 keeps the pair order; 1 needs in1 32x16 and
@@ -1217,6 +1242,7 @@ inline void _llk_math_matmul_init_(
     LLK_ASSERT(reuse_dir != 3 || held_a <= 1, "matmul: a reuse_dir 3 init is given the held operand as held_a (0 holds in1, 1 holds in0)");
     matmul_init_held_a<reuse_dir>(held_a);
     // the block keys, when given, fold the dimension dependent work of the init (strides, MOP words) into constants
+    // a 1x1 block runs without the end fold: the fold's ADDR_MOD_3 write costs more than the slot it saves when the block is re-initialised
     constexpr bool run_end_fold = end_fold && !(key_ct == 1 && key_rt == 1);
     constexpr bool fold_keys   = key_ct != 0 && key_rt != 0 && !(key_ct == 1 && key_rt == 1);
     const std::uint32_t blk_ct = fold_keys ? key_ct : ct_dim;
@@ -1296,7 +1322,7 @@ inline void _llk_math_matmul_init_(
             matmul_configure_addrmod<math_fidelity, THROTTLE_LEVEL, false /*row_form*/, in1_order, false /*skip_mod5*/, bias_write>(
                 transpose, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
             matmul_rows_dest_stride = 0;
-            matmul_configure_mop<math_fidelity, in1_order, false /*load_only*/, false /*end_fold*/, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
+            matmul_configure_mop<math_fidelity, in1_order, false /*load_only*/, run_end_fold, reuse_dir>(blk_ct, blk_rt, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
         }
     }
     if constexpr (THROTTLE_LEVEL == 0)
@@ -1332,121 +1358,6 @@ __attribute__((always_inline, flatten)) inline void _llk_math_matmul_init_rows_(
     LLK_ASSERT_BLOCK(math_matmul_init_reuse_a = matmul_reuse_a<0>(blk_ct, blk_rt));
     math::reset_counters(p_setrwc::SET_ABD_F);
     math::_configure_default_zero_flag_state_();
-}
-
-// The throttle switch of a running kernel (matmul_block_math_dynamic_throttle) re-programs only what the throttled MOP changes. The
-// throttled and the other form share ADDR_MOD_0, 1, 2 and 4 and the zero flag state, and the throttled MOP leaves ADDR_MOD_3 and 7, so
-// the switch writes ADDR_MOD_5, the replay buffer and the MOP (ADDR_MOD_6 is the matmul call's). Only the throttle switch calls these;
-// the inits above are unchanged.
-
-// ADDR_MOD_5 of matmul_configure_addrmod
-template <MathFidelity math_fidelity, int THROTTLE_LEVEL, bool row_form>
-inline void matmul_configure_addrmod_switch()
-{
-    constexpr std::uint32_t fidelity_increment = is_high_fidelity(math_fidelity) ? 1 : 0;
-    if constexpr (!row_form)
-    {
-        addr_mod_t {
-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
-            .dest     = {.incr = 0, .clr = 1, .cr = 1},
-            .fidelity = {.incr = fidelity_increment, .clr = 0},
-        }
-            .set_no_bias(ADDR_MOD_5);
-    }
-    else if constexpr (is_high_fidelity(math_fidelity))
-    {
-        addr_mod_t {
-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
-            .dest     = {.incr = 0, .clr = 0, .cr = 1},
-            .fidelity = {.incr = 1, .clr = 0},
-        }
-            .set_no_bias(ADDR_MOD_5);
-    }
-}
-
-// matmul_configure_row_mop without the source and bias words of ADDR_MOD_3, which the init left; the DEST word is written again, since the
-// trackers record the stride it carries. The fidelity step ADDR_MOD_5 is written again (the throttled form uses it)
-template <MathFidelity math_fidelity, int in1_order = 0>
-inline void matmul_configure_row_mop_switch(
-    const std::uint32_t ct_dim,
-    const std::uint32_t rt_dim,
-    const std::uint32_t in0_tile_r_dim,
-    const std::uint32_t in0_tile_c_dim,
-    const std::uint32_t in1_tile_r_dim,
-    const std::uint32_t in1_tile_c_dim,
-    const bool partial_face)
-{
-    const bool full_tiles = (in0_tile_r_dim > FACE_R_DIM) && (in0_tile_c_dim > FACE_C_DIM) && (in1_tile_r_dim > FACE_R_DIM) && (in1_tile_c_dim > FACE_C_DIM);
-    if (!full_tiles)
-    {
-        matmul_configure_row_mop<math_fidelity, in1_order>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
-        return;
-    }
-    constexpr bool high_fidelity = is_high_fidelity(math_fidelity);
-    const bool reuse_a           = ct_dim >= rt_dim;
-    matmul_set_row_tile_end_dest(matmul_row_dest_stride(ct_dim, rt_dim));
-    if constexpr (high_fidelity)
-    {
-        addr_mod_t {
-            .srca     = {.incr = 0, .clr = 1, .cr = 1},
-            .srcb     = {.incr = 0, .clr = 1, .cr = 1},
-            .dest     = {.incr = 0, .clr = 0, .cr = 1},
-            .fidelity = {.incr = 1, .clr = 0},
-        }
-            .set_no_bias(ADDR_MOD_5);
-    }
-    matmul_load_row_replay();
-    constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
-    ckernel_template tmp(
-        reuse_a ? ct_dim : rt_dim, inner_loops, TT_OP_REPLAY(ckernel::math::replay_buf_offset, 15, 0, 0), TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0));
-    tmp.set_last_inner_loop_instr(TT_OP_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_3, 0));
-    tmp.set_last_outer_loop_instr(TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_6, 0));
-    tmp.program();
-    matmul_row_mop_dims = matmul_block_dims(ct_dim, rt_dim);
-}
-
-// matmul_configure_mop_rows without the source word of ADDR_MOD_3, which the init left; the DEST word is written again, since
-// matmul_rows_dest_stride records the stride it carries
-template <MathFidelity math_fidelity, bool row_end_fold = false>
-inline void matmul_configure_mop_rows_switch(const std::uint32_t ct_dim, const std::uint32_t rt_dim)
-{
-    constexpr bool high_fidelity    = is_high_fidelity(math_fidelity);
-    const bool reuse_a              = ct_dim >= rt_dim;
-    const std::uint32_t dest_stride = matmul_row_dest_stride(ct_dim, rt_dim);
-    matmul_set_row_tile_end_dest(dest_stride);
-    matmul_load_row_replay();
-
-    constexpr std::uint32_t inner_loops = high_fidelity ? to_underlying(math_fidelity) : 1;
-    const std::uint32_t tile_end        = TT_OP_MVMUL(reuse_a ? p_setrwc::CLR_A : p_setrwc::CLR_B, 0, ADDR_MOD_3, 0);
-    ckernel_template tmp(
-        reuse_a ? ct_dim : rt_dim, inner_loops, TT_OP_REPLAY(ckernel::math::replay_buf_offset, 15, 0, 0), TT_OP_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0));
-    tmp.set_last_inner_loop_instr(tile_end);
-    const bool fold   = reuse_a && high_fidelity;
-    const bool fold_b = row_end_fold && !reuse_a;
-    tmp.set_last_outer_loop_instr(
-        fold ? TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0) : fold_b ? TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_6, 0) : tile_end);
-    tmp.program();
-    matmul_rows_dest_stride = dest_stride;
-    if constexpr (high_fidelity)
-    {
-        matmul_rows_fold = fold;
-    }
-}
-
-// matmul_configure_mop with the end fold's ADDR_MOD_3 left as the last init set it
-template <MathFidelity math_fidelity, int in1_order, bool end_fold, std::uint32_t reuse_dir>
-inline void matmul_configure_mop_switch(
-    const std::uint32_t ct_dim,
-    const std::uint32_t rt_dim,
-    const std::uint32_t in0_tile_r_dim,
-    const std::uint32_t in0_tile_c_dim,
-    const std::uint32_t in1_tile_r_dim,
-    const std::uint32_t in1_tile_c_dim,
-    const bool partial_face)
-{
-    matmul_configure_mop<math_fidelity, in1_order, false, end_fold, reuse_dir>(ct_dim, rt_dim, in0_tile_r_dim, in0_tile_c_dim, in1_tile_r_dim, in1_tile_c_dim, partial_face);
 }
 
 /**
