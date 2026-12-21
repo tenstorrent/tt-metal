@@ -145,6 +145,8 @@ struct BroadcastConfig {
     std::uint32_t bcast_row_idx = 0;
     // Tiles processed under one init; the compute kernel reads tile i of both inputs at index i.
     std::uint32_t num_tiles = 1;
+    // Float32 runs the operands through the 32-bit Dest and the SrcA/SrcB unpack path.
+    tt::DataFormat data_format = tt::DataFormat::Float16_b;
 };
 
 void mask_src_b_for_broadcast(
@@ -273,7 +275,8 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
         log_info(tt::LogTest, "Tile shape is {{{}, {}}}", tile_height, tile_width);
     }
 
-    std::uint32_t single_tile_size = tile_width * tile_height * sizeof(bfloat16);
+    const bool is_fp32 = test_config.data_format == tt::DataFormat::Float32;
+    std::uint32_t single_tile_size = tile_width * tile_height * (is_fp32 ? sizeof(float) : sizeof(bfloat16));
     const std::uint32_t num_tiles = test_config.num_tiles;
     const std::uint32_t buffer_size = single_tile_size * num_tiles;
 
@@ -343,7 +346,7 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
             .unique_id = name,
             .entry_size = single_tile_size,
             .num_entries = num_tiles,
-            .data_format_metadata = tt::DataFormat::Float16_b,
+            .data_format_metadata = test_config.data_format,
             .tile_format_metadata = tile_dims,
         };
     };
@@ -390,6 +393,13 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
     };
 
     ComputeHardwareConfig compute_hw_config = make_compute_hw_config(mesh_device, test_config.math_fidelity);
+    if (is_fp32) {
+        compute_hw_config.enable_32_bit_dest = true;
+        compute_hw_config.unpack_modes = {
+            {INP0_DFB, tt::tt_metal::UnpackMode::UnpackToSrc},
+            {INP1_DFB, tt::tt_metal::UnpackMode::UnpackToSrc},
+        };
+    }
 
     KernelSpec compute_spec{
         .unique_id = COMPUTE,
@@ -461,8 +471,58 @@ void run_single_core_broadcast(distributed::MeshDevice& mesh_device, const Broad
     };
     program_run.set_program_run_args(params);
 
-    // The tiles form a column, so tile t is the contiguous row-major slice [t * tile_elems, (t + 1) * tile_elems).
     const std::uint32_t tile_elems = tile_height * tile_width;
+    if (is_fp32) {
+        // The operands are generated in face order, so no tilize is needed: element (r, c) of a tile sits at
+        // face (r / 16) * (tile_width / 16) + c / 16, row r % 16, column c % 16 of that face.
+        const std::uint32_t faces_per_row = tile_width / 16;
+        auto tiled_index = [&](std::uint32_t tile, std::uint32_t r, std::uint32_t c) {
+            const std::uint32_t face = ((r / 16) * faces_per_row) + (c / 16);
+            return (tile * tile_elems) + (face * 256) + ((r % 16) * 16) + (c % 16);
+        };
+        auto packed_a =
+            generate_packed_uniform_random_vector<std::uint32_t, float>(-1.0f, 1.0f, tile_elems * num_tiles, 0);
+        auto packed_b =
+            generate_packed_uniform_random_vector<std::uint32_t, float>(-1.0f, 1.0f, tile_elems * num_tiles, 1);
+        std::vector<float> golden_fp32(tile_elems * num_tiles);
+        for (std::uint32_t t = 0; t < num_tiles; t++) {
+            for (std::uint32_t r = 0; r < tile_height; r++) {
+                for (std::uint32_t c = 0; c < tile_width; c++) {
+                    TT_FATAL(
+                        test_config.eltwise_op == EltwiseOp::MUL && test_config.broadcast_dim == BroadcastDim::ROW,
+                        "The Float32 golden covers the row broadcast multiply only");
+                    golden_fp32[tiled_index(t, r, c)] =
+                        std::bit_cast<float>(packed_a[tiled_index(t, r, c)]) *
+                        std::bit_cast<float>(packed_b[tiled_index(t, test_config.bcast_row_idx, c)]);
+                }
+            }
+        }
+        distributed::WriteShard(cq, src_a_dram_buffer, packed_a, zero_coord);
+        distributed::WriteShard(cq, src_b_dram_buffer, packed_b, zero_coord);
+        distributed::EnqueueMeshWorkload(cq, workload, is_quasar);
+        distributed::Finish(cq);
+
+        std::vector<std::uint32_t> result_fp32;
+        distributed::ReadShard(cq, result_fp32, dst_dram_buffer, zero_coord);
+        ASSERT_EQ(result_fp32.size(), golden_fp32.size());
+        // The FPU multiplies the Tf32 source registers (10 explicit mantissa bits), so each operand loses below 2^-10
+        // of its value and the product below 2^-9, at every fidelity. HiFi3 also drops the phase that multiplies the
+        // two low 3-bit mantissa fields, below 2^-14 more; HiFi4 keeps it. A result held in a 16-bit Dest (7 explicit
+        // mantissa bits) misses these bounds, so the bfloat16 k_broadcast_rtol and the default atol are not used here.
+        const float fp32_rtol = 0x1p-9f + (test_config.math_fidelity == MathFidelity::HiFi3 ? 0x1p-14f : 0.0f);
+        constexpr float k_fp32_atol = 1e-10f;
+        std::uint32_t mismatches = 0;
+        for (std::size_t i = 0; i < golden_fp32.size(); i++) {
+            if (!is_close(std::bit_cast<float>(result_fp32[i]), golden_fp32[i], fp32_rtol, k_fp32_atol)) {
+                mismatches++;
+            }
+        }
+        EXPECT_EQ(mismatches, 0u) << "Float32 row broadcast multiply: " << mismatches << " of " << golden_fp32.size()
+                                  << " elements differ from the host golden";
+        return;
+    }
+
+    // The tiles form a column, so tile t is the contiguous row-major slice [t * tile_elems, (t + 1) * tile_elems).
     std::vector<bfloat16> input0 = generate_uniform_random_vector<bfloat16>(
         -1.0f, 1.0f, tile_elems * num_tiles, std::chrono::system_clock::now().time_since_epoch().count());
 
@@ -922,6 +982,39 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeBinaryBroadcastQuasarD
             }
         }
     }
+}
+
+// Production Compute API path: mul_bcast_rows_init / mul_tiles_bcast_rows (SHORT_BOTH) on a full 32x32 tile, built
+// through the Metal JIT with the fidelity of the compute config. One configuration per test: back to back tests are
+// not supported on Quasar (#38092).
+static void run_quasar_mul_bcast_rows(
+    distributed::MeshDevice& device, MathFidelity math_fidelity, tt::DataFormat data_format) {
+    unit_tests::compute::broadcast::BroadcastConfig cfg = {
+        .api_convention = ApiConvention::SHORT_BOTH,
+        .eltwise_op = EltwiseOp::MUL,
+        .broadcast_dim = BroadcastDim::ROW,
+        .tile_shape = TileShape::FULL_TILE,
+        .math_fidelity = math_fidelity,
+        .bcast_row_idx = 0,
+        .data_format = data_format,
+    };
+    unit_tests::compute::broadcast::run_single_core_broadcast(device, cfg);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeMulBcastRowsQuasarHiFi3Float16b) {
+    run_quasar_mul_bcast_rows(this->device(), MathFidelity::HiFi3, tt::DataFormat::Float16_b);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeMulBcastRowsQuasarHiFi4Float16b) {
+    run_quasar_mul_bcast_rows(this->device(), MathFidelity::HiFi4, tt::DataFormat::Float16_b);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeMulBcastRowsQuasarHiFi3Float32) {
+    run_quasar_mul_bcast_rows(this->device(), MathFidelity::HiFi3, tt::DataFormat::Float32);
+}
+
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeMulBcastRowsQuasarHiFi4Float32) {
+    run_quasar_mul_bcast_rows(this->device(), MathFidelity::HiFi4, tt::DataFormat::Float32);
 }
 
 // 16x32 tiles unpack one face per L1 hardware tile, so llk_unpack_AB must use the operand's tile shape in both
