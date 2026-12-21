@@ -113,20 +113,35 @@ def _runtime(mesh_device, adapter, params, online_expert_swaps=True, expert_repl
 
 
 def _free(kv) -> None:
-    """Deallocate every KV tensor: each cache's K/V and sliding slabs, and the window rings."""
+    """Deallocate every KV tensor: each cache's K/V and sliding slabs, a pool's table and scalars, and the rings."""
     rings = getattr(kv, "rings", None)
-    held = [t for cache in kv.caches for t in (cache.k, cache.v, cache.k_sliding, cache.v_sliding)]
+    held = [
+        t
+        for cache in kv.caches
+        for t in (
+            cache.k,
+            cache.v,
+            cache.k_sliding,
+            cache.v_sliding,
+            cache.page_table,
+            cache.block_id,
+            cache.block_start,
+        )
+    ]
     held += [rings.k, rings.v, rings.index, rings.mask] if rings is not None else []
     for t in held:
         if t is not None:
             t.deallocate(True)
 
 
-def _chunk(runtime, window, start, end, slot, kv, skip_lm_head=True):
-    """One chunk of ``window`` (natural order, padded to the chunk) at ``start``, rotated as the H2D connector does."""
+def _chunk(runtime, window, start, end, slot, kv, skip_lm_head=True, **request):
+    """One chunk of ``window`` (natural order, padded to the chunk) at ``start``, rotated as the H2D connector does;
+    ``request`` carries the runner's per-request arguments (a paged pool's ``block_table_row``)."""
     window = window + [0] * (CHUNK_SIZE - len(window))
     inp = runtime.make_chunk_input(rotate_chunk_tokens(window, start, MESH_SHAPE[0]))
-    return runtime.prefill_chunk(inp, kv, slot_id=slot, actual_start=start, actual_end=end, skip_lm_head=skip_lm_head)
+    return runtime.prefill_chunk(
+        inp, kv, slot_id=slot, actual_start=start, actual_end=end, skip_lm_head=skip_lm_head, **request
+    )
 
 
 def _scan(mesh_device, adapter, hf_config, params) -> tuple[int, list]:
