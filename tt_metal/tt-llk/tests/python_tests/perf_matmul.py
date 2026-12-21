@@ -32,6 +32,7 @@ from helpers.matmul_sweep import (
     matmul_config_columns,
     matmul_config_from_axes,
     matmul_fits_l1,
+    matmul_pack_form,
     matmul_tile_count,
     mid_fill_rt_ct_pairs,
     skip_matmul_combination,
@@ -52,11 +53,20 @@ from helpers.test_variant_parameters import (
     IN_TILE_DIMS,
     LOOP_FACTOR,
     MATH_FIDELITY,
+    MATMUL_FORM_KEYS,
     MATMUL_IN1_ALT,
+    MATMUL_K_LOOP,
     MATMUL_MAIN_ROW_MOP,
     MATMUL_MATH_HARNESS,
     MATMUL_ONE_STALL_END,
+    MATMUL_PACK_BLOCK,
+    MATMUL_PHASE_ELIDE,
+    MATMUL_REUSE_DIR,
+    MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
+    MATMUL_STREAM_NARROW,
+    MATMUL_STREAM_Z,
+    MATMUL_UNPACK_TTSYNC,
     NUM_BLOCKS,
     NUM_FACES,
     NUM_TILES_IN_BLOCK,
@@ -65,6 +75,7 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACK_TRANS_FACES,
     UNPACK_TRANS_WITHIN_FACE,
+    matmul_two_row_off,
 )
 
 # Long K: test_perf_math_matmul times kt 1 and 4 (and 2 on Blackhole) through the same kernel. kt=32 is
@@ -137,20 +148,35 @@ def matmul_combos(
 MATMUL_AXIS_NAMES = ("formats", "dest_acc", "dest_sync", "ct_dim", "rt_dim", "kt_dim")
 
 
+# The block sweeps keep the K values and shapes of the sweep they were written against (K 1, 2, 4 and 32, every dest corner shape): main's perf_matmul now
+# times K 1 and 4 in perf_math_matmul and drops the shapes that do not fit L1, so the block sweeps do not take their combinations from matmul_combos.
+# A shape that does not fit L1 keeps its id and skips at run time (matmul_fits_l1).
+SWEEP_KT_DIMS = [1, 2, 4, 32]
+
+
 def matmul_block_combos(formats, dest_acc):
-    """matmul_combos as (formats, dest_acc, dest_sync, (in0 dims, in1 dims)), the shape the Blackhole block sweeps name their ids by."""
-    return [
-        (
-            fmt,
-            acc,
-            sync,
-            (
-                [rt_dim * TILE_DIM, kt_dim * TILE_DIM],
-                [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
-            ),
+    """(formats, dest_acc, dest_sync, (in0 dims, in1 dims)), the shape the Blackhole block sweeps name their ids by."""
+
+    def acc_modes(fmt):
+        return dest_acc(fmt) if callable(dest_acc) else dest_acc
+
+    def max_tiles(fmt, acc, sync):
+        return max_dest_tiles(
+            is_dest_acc_needed(fmt) or acc == DestAccumulation.Yes, sync
         )
-        for fmt, acc, sync, ct_dim, rt_dim, kt_dim in matmul_combos(formats, dest_acc)
-    ]
+
+    corners = {}
+    out = []
+    for fmt in formats:
+        for acc in acc_modes(fmt):
+            for sync in DEST_SYNC_MODES:
+                tiles = max_tiles(fmt, acc, sync)
+                if tiles not in corners:
+                    corners[tiles] = generate_dest_corner_combinations(
+                        tiles, kt_dims=SWEEP_KT_DIMS
+                    )
+                out += [(fmt, acc, sync, (a, b)) for a, b in corners[tiles]]
+    return out
 
 
 PERF_MATMUL_COMBOS = matmul_combos(
@@ -281,6 +307,21 @@ def _perf_matmul(
             [kt_dim * TILE_DIM, ct_dim * TILE_DIM],
         )
     )
+
+    two_row_off = matmul_two_row_off(
+        formats,
+        dest_sync,
+        matmul_dims.kt_dim,
+        k_loop=MATMUL_K_LOOP.for_block(
+            formats,
+            dest_acc,
+            math_fidelity,
+            matmul_dims.ct_dim,
+            matmul_dims.rt_dim,
+            matmul_dims.kt_dim,
+        ),
+    )
+
     # Parameters with one value per variant are templates.
     configuration = PerfConfig(
         "sources/matmul_test.cpp",
@@ -288,10 +329,86 @@ def _perf_matmul(
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
             MATH_FIDELITY(math_fidelity),
+            *MATMUL_PHASE_ELIDE.for_block(formats, math_fidelity, dest_acc, 0),
             DEST_SYNC(dest_sync),
             THROTTLE_LEVEL(),
             *([MATMUL_ONE_STALL_END()] if one_stall_end else []),
-            MATMUL_ROW_MOP(),
+            *MATMUL_STREAM_NARROW.for_block(
+                formats,
+                dest_acc,
+                dest_sync,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                math_fidelity=math_fidelity,
+            ),
+            *MATMUL_REUSE_DIR.for_block(
+                formats,
+                math_fidelity,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                dest_sync,
+                two_row_off,
+            ),
+            *MATMUL_STREAM_Z.for_block(
+                formats,
+                dest_acc,
+                dest_sync,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                math_fidelity=math_fidelity,
+                kt_dim=matmul_dims.kt_dim,
+                two_row_off=two_row_off,
+            ),
+            *MATMUL_UNPACK_TTSYNC.for_block(
+                formats,
+                dest_acc,
+                math_fidelity,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                matmul_dims.kt_dim,
+                dest_sync,
+                two_row_off,
+            ),
+            *MATMUL_K_LOOP.for_block(
+                formats,
+                dest_acc,
+                math_fidelity,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                matmul_dims.kt_dim,
+            ),
+            *MATMUL_ROW_END_FOLD.for_block(matmul_dims.ct_dim, matmul_dims.rt_dim),
+            *MATMUL_ROW_MOP.for_block(
+                formats,
+                dest_acc,
+                math_fidelity,
+                dest_sync,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                matmul_dims.kt_dim,
+                two_row_off=two_row_off,
+            ),
+            *MATMUL_FORM_KEYS.for_block(
+                formats,
+                matmul_dims.kt_dim,
+                matmul_dims.ct_dim,
+                matmul_dims.rt_dim,
+                math_fidelity=math_fidelity,
+                dest_sync=dest_sync,
+                dest_acc=dest_acc,
+                unfuse_one_tile=True,
+                two_row_off=two_row_off,
+            ),
+            MATMUL_PACK_BLOCK(
+                matmul_pack_form(
+                    formats,
+                    dest_sync,
+                    math_fidelity,
+                    matmul_dims.rt_dim,
+                    matmul_dims.ct_dim,
+                    matmul_dims.kt_dim,
+                )
+            ),
             LOOP_FACTOR(64),
             UNPACK_TRANS_FACES(Transpose.No),
             NUM_FACES(),
@@ -591,6 +708,15 @@ def test_perf_math_matmul(
         kt_dim,
         unpack_transpose_faces,
     )
+    run_perf_math_matmul(
+        math_fidelity, matmul_config, throttle, num_blocks, row_mop, perf_report
+    )
+
+
+def run_perf_math_matmul(
+    math_fidelity, matmul_config, throttle, num_blocks, row_mop, perf_report
+):
+    formats = matmul_config.formats
     in0_dimensions = matmul_config.tile_dimensions.in0_dimensions
     in1_dimensions = matmul_config.tile_dimensions.in1_dimensions
     transpose = matmul_config.face_layout_config.unpack_transpose_faces
@@ -601,14 +727,169 @@ def test_perf_math_matmul(
     if is_dest_acc_needed(formats) and matmul_config.dest_acc == DestAccumulation.No:
         pytest.skip("Dest accumulation must be enabled for this format")
 
+    k_loop = MATMUL_K_LOOP.for_block(
+        formats,
+        matmul_config.dest_acc,
+        math_fidelity,
+        matmul_config.tile_dimensions.ct_dim,
+        matmul_config.tile_dimensions.rt_dim,
+        matmul_config.tile_dimensions.kt_dim,
+        matmul_config.tile_dimensions.in0_tile_r_dim,
+        matmul_config.tile_dimensions.in0_tile_c_dim,
+        matmul_config.tile_dimensions.in1_tile_r_dim,
+        matmul_config.tile_dimensions.in1_tile_c_dim,
+        dest_sync=matmul_config.dest_sync,
+        throttle=throttle,
+    )
+    two_row_off = matmul_two_row_off(
+        formats,
+        matmul_config.dest_sync,
+        matmul_config.tile_dimensions.kt_dim,
+        throttle,
+        (
+            matmul_config.tile_dimensions.in0_tile_r_dim,
+            matmul_config.tile_dimensions.in0_tile_c_dim,
+            matmul_config.tile_dimensions.in1_tile_r_dim,
+            matmul_config.tile_dimensions.in1_tile_c_dim,
+        ),
+        k_loop,
+    )
+
     configuration = PerfConfig(
         "sources/matmul_test.cpp",
         formats,
         run_types=ALL_PERF_RUN_TYPES,
         templates=[
             MATH_FIDELITY(math_fidelity),
+            # the main row MOP slice runs main's unpack and math, which read none of the stream, phase, fold and row form knobs below (the unpack,
+            # math and pack ELFs of a row MOP cell are identical with and without each of them); REUSE_DIR is skipped the same way
+            *(
+                []
+                if row_mop
+                else MATMUL_PHASE_ELIDE.for_block(
+                    formats,
+                    math_fidelity,
+                    matmul_config.dest_acc,
+                    throttle,
+                    matmul_config.face_layout_config.unpack_transpose_faces,
+                    MATMUL_PHASE_ELIDE.keeps_requested(
+                        matmul_config.tile_dimensions,
+                        matmul_config.dest_sync,
+                        math_fidelity,
+                    ),
+                )
+            ),
             DEST_SYNC(matmul_config.dest_sync),
             THROTTLE_LEVEL(throttle),
+            *(
+                []
+                if row_mop
+                else MATMUL_STREAM_NARROW.for_block(
+                    formats,
+                    matmul_config.dest_acc,
+                    matmul_config.dest_sync,
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.rt_dim,
+                    matmul_config.tile_dimensions.in0_tile_r_dim,
+                    math_fidelity=math_fidelity,
+                )
+            ),
+            # under the main row MOP slice the unpack and math run main's code, which takes no reuse direction
+            *(
+                []
+                if row_mop
+                else MATMUL_REUSE_DIR.for_block(
+                    formats,
+                    math_fidelity,
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.rt_dim,
+                    matmul_config.dest_sync,
+                    two_row_off,
+                )
+            ),
+            *(
+                []
+                if row_mop
+                else MATMUL_STREAM_Z.for_block(
+                    formats,
+                    matmul_config.dest_acc,
+                    matmul_config.dest_sync,
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.rt_dim,
+                    matmul_config.tile_dimensions.in0_tile_r_dim,
+                    math_fidelity=math_fidelity,
+                    in1_faces=num_faces_in1,
+                    in1_partial=matmul_config.face_layout_config.partial_face_in1,
+                    kt_dim=matmul_config.tile_dimensions.kt_dim,
+                    throttle=throttle,
+                    two_row_off=two_row_off,
+                )
+            ),
+            *k_loop,
+            *(
+                []
+                if row_mop
+                else MATMUL_ROW_END_FOLD.for_block(
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.rt_dim,
+                )
+            ),
+            *(
+                []
+                if row_mop
+                else MATMUL_ROW_MOP.for_block(
+                    formats,
+                    matmul_config.dest_acc,
+                    math_fidelity,
+                    matmul_config.dest_sync,
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.rt_dim,
+                    matmul_config.tile_dimensions.kt_dim,
+                    num_blocks,
+                    two_row_off=two_row_off,
+                )
+            ),
+            *MATMUL_FORM_KEYS.for_block(
+                formats,
+                matmul_config.tile_dimensions.kt_dim,
+                matmul_config.tile_dimensions.ct_dim,
+                matmul_config.tile_dimensions.rt_dim,
+                math_fidelity=math_fidelity,
+                dest_sync=matmul_config.dest_sync,
+                in0_r_dim=matmul_config.tile_dimensions.in0_tile_r_dim,
+                unfuse_cells=True,
+                dest_acc=matmul_config.dest_acc,
+                throttle=throttle,
+                sections=num_blocks,
+                two_row_off=two_row_off,
+            ),
+            *(
+                []
+                if row_mop
+                else MATMUL_IN1_ALT.for_tiles(
+                    formats,
+                    matmul_config.dest_acc,
+                    math_fidelity,
+                    matmul_config.tile_dimensions.in0_tile_r_dim,
+                    matmul_config.tile_dimensions.in0_tile_c_dim,
+                    matmul_config.tile_dimensions.in1_tile_r_dim,
+                    matmul_config.tile_dimensions.in1_tile_c_dim,
+                )
+            ),
+            MATMUL_PACK_BLOCK(
+                matmul_pack_form(
+                    formats,
+                    matmul_config.dest_sync,
+                    math_fidelity,
+                    matmul_config.tile_dimensions.rt_dim,
+                    matmul_config.tile_dimensions.ct_dim,
+                    matmul_config.tile_dimensions.kt_dim,
+                    matmul_config.tile_dimensions.in0_tile_r_dim,
+                    matmul_config.tile_dimensions.in1_tile_c_dim,
+                    throttle,
+                    dense_pages=True,
+                )
+            ),
             MATMUL_MAIN_ROW_MOP(row_mop),
             MATMUL_MATH_HARNESS(),
             *MATMUL_IN1_ALT.for_tiles(
