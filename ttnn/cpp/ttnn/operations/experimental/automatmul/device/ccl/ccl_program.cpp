@@ -737,8 +737,9 @@ RsPlan plan_fused_rsd(const WeightLayout& w, uint32_t Nb, uint32_t S, const Ring
     out.t_step = p->t;
     out.chunks = p->chunks;
     for (const auto& c : p->chunks) {
-        // X8: never the free row with NoC0 senders (the X8-4 stall)
-        const auto pl = choose_workers(ring, geo, {c.cfg.grid_x, c.cfg.grid_y}, ring.L, LoopCosts{}, {{"row", 0}});
+        // HANG2 (DESIGN.md 2.108): the free row with NoC0 senders allowed again (X8 excluded it for the X8-4 / X9-4 stall:
+        // the pre-KRN response-VC lock, gone with posted writes + fence and NoC1 reads <= 1 KiB)
+        const auto pl = choose_workers(ring, geo, {c.cfg.grid_x, c.cfg.grid_y}, ring.L, LoopCosts{});
         out.cores.push_back(pl.cores);
         out.noc.push_back(pl.noc);
         out.t_pkt.push_back(pl.t_pair);
