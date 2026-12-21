@@ -673,9 +673,8 @@ void kernel_main() {
             };
             // The weight slice lies in its ring until the kernel's end: the hand-back of a weight's bank unpacks the
             // tile's first row again.
-            // LLK direct, missing: mm_tilize_in0_keep_in1, in1's register handed back with the tile it holds.
             const auto keep_weight = [&](uint32_t k, uint32_t d) __attribute__((always_inline)) {
-                llk_unpack_matmul_tilize_in0_rewrite_in1(dfb::cb_weight, weight_front + (k * N_b + d) * s_wt);
+                mm_tilize_in0_keep_in1(dfb::cb_weight, weight_front + (k * N_b + d) * s_wt);
             };
             const auto band_there = []([[maybe_unused]] uint32_t k) __attribute__((always_inline)) {};
             const auto load_window = [&](uint32_t k, uint32_t i) __attribute__((always_inline)) {

@@ -316,7 +316,7 @@ void kernel_main() {
             _llk_unpack_matmul_tilize_in0_load_in1_(ckernel::trisc::BFD_ID_UNP0, sp::weight_tile(d, k));
         };
         // (a weight tile stays in the store for the call: the hand-back of its bank unpacks its first row again)
-        // LLK direct: no compute-API call hands a source register back with the tile it holds.
+        // LLK direct: mm_tilize_in0_keep_in1 names a dataflow buffer; the store is a region of L1 with no buffer.
         const auto keep_weight = [&](uint32_t k, uint32_t d) __attribute__((always_inline)) {
             _llk_unpack_matmul_tilize_in0_rewrite_in1_(ckernel::trisc::BFD_ID_UNP0, sp::weight_tile(d, k));
         };

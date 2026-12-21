@@ -269,7 +269,7 @@ ALWI void sweep_loads_of(
     // (the sweep's channel tile d is the store's tile lead ^ d of the K tile's two, from its first tile w0 on)
     const auto load_weight_of = [lead](uint32_t w0, uint32_t d)
                                     __attribute__((always_inline)) { load_weight(w0 + (lead ^ d)); };
-    // LLK direct: no compute-API call hands a source register back without unpacking a whole tile into it.
+    // LLK direct: mm_tilize_in0_keep_in1 names a dataflow buffer; the store is a region of L1 with no buffer.
     const auto keep_weight_of = [lead](uint32_t w0, uint32_t d) __attribute__((always_inline)) {
         _llk_unpack_matmul_tilize_in0_rewrite_in1_(ckernel::trisc::BFD_ID_UNP0, w0 + (lead ^ d));
     };

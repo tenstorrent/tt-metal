@@ -36,9 +36,6 @@
 #ifdef TRISC_MATH
 #include "experimental/llk_math_matmul_reuse.h"
 #endif
-#ifdef TRISC_UNPACK
-#include "experimental/llk_unpack_matmul_tilize_in0.h"
-#endif
 
 namespace conv2d_sweep {
 
@@ -97,7 +94,7 @@ struct KTile {
 #ifdef TRISC_UNPACK
 // Clears unpacker 0's counters for the hand-backs: once ahead of a pass's loads (loads_of takes them clear; loads
 // does it).
-ALWI void loads_start() { _llk_unpack_matmul_tilize_in0_rewrite_in1_init_(); }
+ALWI void loads_start() { mm_tilize_in0_keep_in1_init(); }
 
 // The loads of a sweep of `rows` tile-rows (and with `one` the one accumulator of the tile-row after them) over
 // k_tiles K tiles. What the kernel gives:
