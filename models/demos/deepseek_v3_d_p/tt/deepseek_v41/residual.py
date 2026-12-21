@@ -69,11 +69,12 @@ class TerminalKV:
         if not role.kv_only:
             raise ValueError("Expected the KV-only head")
         name = f"layers.{role.layer_id}.attn_norm.weight"
+        self.n = text_config["hc_mult"]
         self.norm = TtLocalRmsNorm(
             mesh, weight=checkpoint.load(name)[name].bfloat16(), norm_eps=text_config["rms_norm_eps"]
         )
         self.projection = HistoryProjection(mesh, checkpoint, role, text_config)
 
     def __call__(self, streams, pre, angles, positions):
-        x = self.norm(ttnn.typecast(mhc_collapse(streams, pre), ttnn.bfloat16))
+        x = self.norm(ttnn.typecast(mhc_collapse(streams, pre, self.n), ttnn.bfloat16))
         return self.projection(x, angles, positions)
