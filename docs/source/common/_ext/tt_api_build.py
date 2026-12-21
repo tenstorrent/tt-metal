@@ -119,7 +119,8 @@ def _shape_param_tables(doctree: nodes.document) -> int:
 
     Breathe emits parameters as a two- or three-column table. Reshaping it here
     keeps the C++ pages visually consistent with the Python ones without the
-    browser having to read a table back into a list.
+    browser having to read a table back into a list. A header row (Breathe puts
+    it in a ``thead``) labels the columns, so it does not become a parameter row.
     """
     count = 0
     for desc in doctree.findall(addnodes.desc):
@@ -132,6 +133,8 @@ def _shape_param_tables(doctree: nodes.document) -> int:
 
             container = nodes.container(classes=["tt-api-param-list"])
             for row in rows:
+                if isinstance(row.parent, nodes.thead):
+                    continue
                 cells = list(row.findall(nodes.entry))
                 if len(cells) < 2:
                     continue
