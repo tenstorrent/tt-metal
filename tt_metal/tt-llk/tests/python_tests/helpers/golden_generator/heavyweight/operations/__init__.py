@@ -51,6 +51,7 @@ from .pipelines.sfpu import (
     SfpuOp,
     SnakeBeta,
     Square,
+    Swiglu,
     Typecast,
     Where,
 )
@@ -112,6 +113,7 @@ __all__ = [
     "SfpuModel",
     "SfpuOp",
     "Square",
+    "Swiglu",
     "Slot",
     "SrcS",
     "Op",

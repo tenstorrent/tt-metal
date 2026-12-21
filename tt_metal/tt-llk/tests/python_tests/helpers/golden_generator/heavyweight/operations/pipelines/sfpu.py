@@ -54,6 +54,9 @@ from ...data_transfer_blocks.units.sfpu import (
     SrcSBank,
     StochRndMod1,
     VectorUnit,
+    nonlinear_exp,
+    nonlinear_recip,
+    nonlinear_relu,
     to_fp16_toward_zero,
 )
 from ..chain import Chain, Dest, In, Out, Reg, Registers, Slot, SrcS, Step
@@ -1082,6 +1085,98 @@ class Mac:
         _round_to_dest(vu, _L0, dest_format)
         vu.sfpstore(_L0, mode, addr(0))
         return _read_dest_tile(dst, dest_format, 0)
+
+
+# The constants `_init_swiglu_` loads: the clamp limit, twice it, and alpha as
+# the fp32 0x3FD9DB23.
+_SWIGLU_LIMIT = 7.0
+_SWIGLU_ALPHA = struct.unpack("<f", struct.pack("<I", 0x3FD9DB23))[0]
+_L4, _L5, _L6, _L7 = 4, 5, 6, 7
+
+
+@dataclass(frozen=True)
+class Swiglu:
+    """``_calculate_swiglu_``: (clip(up, -7, 7) + 1) * g * sigmoid(1.702 * g)
+    with g = min(gate, 7), from gate in Dest tile 0 and up in tile 1 into
+    tile 2.
+
+    The clamps are ReLUs between SFPMADs, each rounded to fp32, so a small
+    gate comes back as 7 - (7 - gate), not exactly. The sigmoid is the
+    reciprocal of 1 + exp(-alpha * g), with the SFPNONLINEAR estimators taken
+    as exact. The result is stored with no rounding first, so a 16-bit Dest
+    truncates it.
+    """
+
+    inputs: ClassVar[int] = 2
+    out_tile: ClassVar[int] = 2
+
+    def operand_dest_format(self, operand: int, dest_format: DataFormat) -> DataFormat:
+        """Every operand lands in the Dest format."""
+        return dest_format
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The result stays in the Dest format."""
+        return dest_format
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        operands: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """Tile 2, once swiglu has run on Dest tiles holding `operands` in
+        `dest_format`."""
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(f"swiglu on a {dest_format} Dest is not modelled")
+        if model == SfpuModel.Simplified:
+            _check_32x32(geometry, "swiglu")
+            return _simplified_store(self._simplified(*operands), dest_format)
+        dst, vu, addr = _start_dest_tiles(
+            blocks, operands, dest_format, geometry, "swiglu"
+        )
+        vu.sfploadi(_L4, _SWIGLU_LIMIT)
+        vu.sfploadi(_L5, 2 * _SWIGLU_LIMIT)
+        vu.sfploadi(_L6, _SWIGLU_ALPHA)
+        vu.sfpload(_L0, Mod0.SRCB, addr(0))
+        vu.sfpload(_L1, Mod0.SRCB, addr(1))
+        relu, exp, recip = (
+            NonlinearMod1.RELU,
+            NonlinearMod1.EXP,
+            NonlinearMod1.RECIP,
+        )
+        # The kernel's order, which interleaves the gate and up chains.
+        vu.sfpmad(_ONE, _L0, _L4, _L3, MadMod1.NEGATE_VA)
+        vu.sfpmad(_ONE, _L1, _L4, _L2, MadMod1(0))
+        vu.sfpnonlinear(_L3, _L3, relu)
+        vu.sfpnonlinear(_L2, _L2, relu)
+        vu.sfpmad(_ONE, _L3, _L4, _L0, MadMod1.NEGATE_VA)
+        vu.sfpmad(_ONE, _L2, _L5, _L2, MadMod1.NEGATE_VA)
+        vu.sfpmul(_L6, _L0, _ZERO, _L3, MadMod1(0))
+        vu.sfpnonlinear(_L2, _L2, relu)
+        vu.sfpmov(_L3, _L7, MovMod1.NEGATE)
+        vu.sfpmad(_ONE, _L2, _L4, _L1, MadMod1.NEGATE_VA)
+        vu.sfpnonlinear(_L7, _L3, exp)
+        vu.sfpadd(_ONE, _L1, _ONE, _L2, MadMod1(0))
+        vu.sfpadd(_ONE, _L3, _ONE, _L7, MadMod1(0))
+        vu.sfpnonlinear(_L7, _L3, recip)
+        vu.sfpmul(_L0, _L3, _ZERO, _L7, MadMod1(0))
+        vu.sfpmul(_L2, _L7, _ZERO, _L0, MadMod1(0))
+        vu.sfpstore(_L0, Mod0.SRCB, addr(self.out_tile))
+        return _read_dest_tile(dst, dest_format, self.out_tile)
+
+    @staticmethod
+    def _simplified(gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        """The kernel's chain on the whole tile, each step rounded to fp32."""
+        gate, up = (_flush(x.to(torch.float64)) for x in (gate, up))
+        limit = _SWIGLU_LIMIT
+        gate = _to_fp32(limit - nonlinear_relu(_to_fp32(limit - gate)))
+        up = nonlinear_relu(_to_fp32(2 * limit - nonlinear_relu(_to_fp32(up + limit))))
+        up = _to_fp32(limit - up)
+        exp = nonlinear_exp(-_to_fp32(_SWIGLU_ALPHA * gate))
+        sigmoid = nonlinear_recip(_to_fp32(exp + 1.0))
+        return _to_fp32(_to_fp32(up + 1.0) * _to_fp32(gate * sigmoid))
 
 
 class _FloatTernary:
