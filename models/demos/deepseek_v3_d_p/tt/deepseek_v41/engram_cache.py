@@ -19,6 +19,7 @@ Build once on the CPU, outside the device lock. Keep caches separate for each ch
 
 import json
 import stat
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -130,12 +131,47 @@ def engram_artifact(checkpoint: FlashCheckpoint, cache: Path, layer: int) -> Pac
     )
 
 
+def _resume(progress: PackedArtifact, verify_bytes) -> tuple[int, int]:
+    """Return the committed row count and actual byte count, including any verified partial block."""
+    path = progress.path
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        if progress.manifest.exists():
+            raise ValueError(f"Invalid incomplete table {path}") from None
+        return 0, 0
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise ValueError(f"Invalid incomplete table {path}")
+    size = info.st_size
+    if not progress.manifest.is_file():
+        if size:
+            raise ValueError(f"Missing or incompatible Flash cache manifest for {path}")
+        return 0, 0
+
+    saved = json.loads(progress.manifest.read_text())
+    shape = saved.get("shape") if isinstance(saved, dict) else None
+    if not isinstance(shape, list) or len(shape) != 2 or not isinstance(shape[0], int):
+        raise ValueError(f"Invalid incomplete table {path}")
+    rows = shape[0]
+    count, width = progress.shape
+    if not 0 <= rows <= count or (rows != count and rows % BLOCK_ROWS):
+        raise ValueError(f"Invalid incomplete table {path}")
+    prefix = replace(progress, shape=(rows, width))
+    if size == rows * width:
+        prefix.verify()
+    elif rows * width < size <= min(count, rows + BLOCK_ROWS) * width:
+        # At most one append can be ahead of the last published manifest.
+        prefix.check_recovery(saved)
+        verify_bytes(path, size)
+    else:
+        raise ValueError(f"Invalid incomplete table {path}")
+    return rows, size
+
+
 def prepare(
     checkpoint: FlashCheckpoint, cache: Path, layer: int, threads: int = 12, *, adopt: Path | None = None
 ) -> Path:
     """Resume only complete, identified blocks. One writer owns a table."""
-    from dataclasses import replace
-
     root = checkpoint.root
     artifact = engram_artifact(checkpoint, cache, layer)
     target = artifact.path
@@ -147,7 +183,7 @@ def prepare(
     if renamed:
         if partial.exists() or not progress.manifest.is_file():
             raise ValueError(f"Missing or incompatible Flash cache manifest for {target}")
-        artifact.check_rename(progress.manifest)
+        artifact.check_recovery(json.loads(progress.manifest.read_text()))
     index = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
     name = f"layers.{layer}.engram.embed"
     weight, scale = (name + suffix for suffix in (".weight", ".scale"))
@@ -164,14 +200,22 @@ def prepare(
             pack_into(w[lo:hi].view(torch.uint8), s[lo:hi].view(torch.uint8), out, threads)
             return out
 
-        if renamed:
-            # A rename changes ctime. Only a byte-for-byte comparison against
-            # the original checkpoint can certify this unpublished generation.
-            data = np.memmap(target, mode="r", dtype=np.uint8, shape=artifact.shape)
+        def verify_bytes(path, size):
+            # After an interrupted append or rename, only a byte comparison
+            # against the checkpoint can certify the changed file generation.
+            data = np.memmap(path, mode="r", dtype=np.uint8)
+            if len(data) != size:
+                raise ValueError(f"Invalid packed length for {path}")
             for lo in range(0, count, BLOCK_ROWS):
+                if lo * 272 >= size:
+                    break
                 hi = min(count, lo + BLOCK_ROWS)
-                if not np.array_equal(data[lo:hi], packed(lo, hi)):
-                    raise ValueError(f"Missing or incompatible Flash cache data for {target}")
+                prefix = data[lo * 272 : hi * 272]
+                if not np.array_equal(prefix, packed(lo, hi).ravel()[: len(prefix)]):
+                    raise ValueError(f"Missing or incompatible Flash cache data for {path}")
+
+        if renamed:
+            verify_bytes(target, count * 272)
         elif adopt is not None:
             source = (adopt / target.name).resolve(strict=True)
             data = np.memmap(source, mode="r", dtype=np.uint8, shape=artifact.shape)
@@ -181,25 +225,16 @@ def prepare(
             target.symlink_to(source)
         else:
             block = BLOCK_ROWS
-            restart = 0
-            try:
-                info = partial.lstat()
-            except FileNotFoundError:
-                if progress.manifest.exists():
-                    raise ValueError(f"Invalid incomplete table {partial}") from None
-            else:
-                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                    raise ValueError(f"Invalid incomplete table {partial}")
-                restart = info.st_size // 272
-                if restart > count or (restart != count and restart % block):
-                    raise ValueError(f"Invalid incomplete table {partial}")
-                # The first pack may have failed just after opening an empty file.
-                if info.st_size or progress.manifest.exists():
-                    replace(progress, shape=(restart, 272)).verify()
+            restart, size = _resume(progress, verify_bytes)
             with partial.open("ab") as out:
+                if not progress.manifest.exists():
+                    # Identify the empty inode before the first append.
+                    replace(progress, shape=(0, 272)).publish()
                 for lo in range(restart, count, block):
                     hi = min(count, lo + block)
-                    packed(lo, hi).tofile(out)
+                    # Complete even a torn row without truncating verified bytes.
+                    if size < hi * 272:
+                        packed(lo, hi).ravel()[max(0, size - lo * 272) :].tofile(out)
                     out.flush()
                     replace(progress, shape=(hi, 272)).publish()
                     if lo % (16 * block) == 0 or hi == count:
