@@ -19,7 +19,14 @@
 # Several users can share a node, and /tmp is sticky with fs.protected_regular set, so opening another user's file
 # there with O_CREAT (exec 9>file) fails even when the file is world-writable. Every lock file is created
 # world-writable only when missing and opened read-only (flock needs no write access).
-# tt_device_reset        tt-smi -r of this run's boards
+# tt_device_reset        tt-smi -r of this run's boards. When they are linked by Ethernet to chips outside the run, a
+#                        reset of only these breaks those links, so it resets every board instead. Under
+#                        TT_VISIBLE_DEVICES it first takes /tmp/tt-device.lock exclusively, as a whole-host run does,
+#                        so it resets no chip another run is using: it unlocks its chips, waits for every other run on
+#                        the host to end, resets, then takes its shared lock and its chips back. It holds no chip
+#                        while it waits, so two runs that reset cannot deadlock, but a run on an overlapping chip set
+#                        can start on these chips before the reset. The links come from UMD topology discovery
+#                        (tt_umd of the active python3); if they cannot be read, every board is reset.
 
 tt_device_lock_setup() {
     TT_DEVICE_LOCK_FILE="/tmp/tt-device.lock"
@@ -69,6 +76,33 @@ tt_device_lock_chips() {
     done
 }
 
+# Succeeds only when UMD reads the links and no chip of this run is linked to a chip outside it.
+_tt_device_chips_isolated() {
+    env -u TT_VISIBLE_DEVICES timeout 120 python3 - "${TT_DEVICE_CHIPS[@]}" > /dev/null 2>&1 << 'EOF'
+import sys, tt_umd
+mine = {int(c) for c in sys.argv[1:]}
+links = tt_umd.TopologyDiscovery.create_cluster_descriptor().get_ethernet_connections()
+sys.exit(any((c in mine) != (p in mine) for c, ch in links.items() for p, _ in ch.values()))
+EOF
+}
+
 tt_device_reset() {
-    env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
+    local fd rc host_chips
+    host_chips=$(ls -d /dev/tenstorrent/[0-9]* 2> /dev/null | wc -l)
+    if (( ${#TT_DEVICE_CHIPS[@]} == 0 || ${#TT_DEVICE_CHIPS[@]} >= host_chips )); then
+        env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
+        return
+    fi
+    for (( fd = 20; fd < 20 + ${#TT_DEVICE_CHIPS[@]}; fd++ )); do flock -u "$fd"; done
+    echo "tt-device-lock: waiting for the other runs on this host to end, to reset" >&2
+    flock -x 9
+    if _tt_device_chips_isolated; then
+        env -u TT_VISIBLE_DEVICES tt-smi -r "${TT_SMI_RESET_TARGETS[@]}"
+    else
+        echo "tt-device-lock: chips ${TT_DEVICE_CHIPS[*]} are linked to other chips (or the links could not be read); resetting every board" >&2
+        env -u TT_VISIBLE_DEVICES tt-smi -r
+    fi
+    rc=$?
+    flock -s 9 && tt_device_lock_chips || return 1
+    return $rc
 }
