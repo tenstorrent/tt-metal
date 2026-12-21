@@ -274,9 +274,11 @@ def test_ag_options(mesh_device, device_params, axis, path, opt):
 @pytest.mark.parametrize("opt", ["inplace", "prep", "bias", "odt_bf8", "x_bf8", "l1", "untransposed"])
 def test_ag_transposed(mesh_device, device_params, axis, opt):
     """GCL6 (DESIGN.md 2.80): the fused path on a transposed 2D plan (the in0 senders and the gather's gate cores in row
-    0, M across the columns): a flux_o-shaped call (K 3072, N' 768, S 2048) whose fused plan is transposed on QB2 and on
-    either Galaxy axis (asserted through the price's "tr"), with a ttnn weight read in place or a prepared one, a fused
-    bias, a bf8_b output, a bf8_b x, an L1 output; "untransposed" (CCL_TR=0) runs the same call on the column-0 plan"""
+    0, M across the columns): a flux_o-shaped call (K 3072, N' 768, S 2048) on its transposed fused plan (asserted
+    through the price's "tr"), with a ttnn weight read in place or a prepared one, a fused bias, a bf8_b output, a bf8_b
+    x, an L1 output; "untransposed" (CCL_TR=0) runs the same call on the column-0 plan. GCL15: the transposed plan is
+    forced (CCL_TR=2, transposed only): since GCL14's mixed sender NoCs the planner's own pick for this call on QB2 is
+    untransposed, so the default no longer exercised the transposed path this test covers"""
     n = ngroups(axis)[1]
     S, K, Nn = 2048, 3072, 768
     torch.manual_seed(0)
@@ -298,9 +300,7 @@ def test_ag_transposed(mesh_device, device_params, axis, opt):
         kw["dtype"] = ttnn.bfloat8_b
     if opt == "l1":
         kw["memory_config"] = ttnn.L1_MEMORY_CONFIG
-    hooks = {"AG_PATH": "fused"}
-    if opt == "untransposed":
-        hooks["CCL_TR"] = "0"
+    hooks = {"AG_PATH": "fused", "CCL_TR": "0" if opt == "untransposed" else "2"}
     for i in range(2):  # the second call reuses the programs and the gather buffer
         with forced(**hooks):
             y = amm().all_gather_matmul(x, wt, cluster_axis=axis, **kw)
