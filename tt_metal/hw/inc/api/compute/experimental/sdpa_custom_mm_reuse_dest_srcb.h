@@ -53,12 +53,12 @@ ALWI void sdpa_custom_mm_reuse_dest_srcb_block_init(
     UNPACK((llk_unpack_AB_sdpa_custom_mm_reuse_dest_srcb_init(in0_cb_id, in1_cb_id, transpose, nt_dim)));
 
     MATH((llk_math_sdpa_custom_mm_reuse_dest_srcb_init<MATH_FIDELITY>(in0_cb_id, in1_cb_id, transpose, kt_dim)));
-    MATH((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
+    MATH_SYNC((llk_math_pack_sync_init<DST_ACCUM_MODE>()));
     MATH((llk_math_hw_configure<DST_ACCUM_MODE>(in0_cb_id, in1_cb_id)));
 
     PACK((llk_pack_hw_configure<DST_ACCUM_MODE>(out_cb_id)));
     PACK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
-    PACK((llk_pack_dest_init<DST_ACCUM_MODE, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_SYNC((llk_pack_dest_init<DST_ACCUM_MODE, ckernel::PackMode::Default>(out_cb_id)));
 }
 
 ALWI void sdpa_custom_mm_reuse_dest_srcb_block_init_short(

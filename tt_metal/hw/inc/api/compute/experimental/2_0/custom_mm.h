@@ -67,13 +67,13 @@ ALWI void custom_mm_block_init(
     UNPACK((_llk_unpack_AB_custom_mm_init_<transpose, clear_src>(
         S0.face_r_dim, static_cast<std::uint32_t>(in1_register_format), ct_dim, S1.total_num_faces())));
 
-    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH_SYNC((llk_math_pack_sync_init<fp32_dest_acc_en>()));
     // Match the unpacker's physical ordering, including the source-format
     // caches maintained by current Metal: weights -> SrcA, activations -> SrcB.
     MATH((llk_math_hw_configure<fp32_dest_acc_en, in1_descriptor, in0_descriptor>()));
     MATH((_llk_math_custom_mm_init_<transpose, layout, clear_src>(S0.face_r_dim, ct_dim, S1.total_num_faces())));
 
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
     PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
     PACK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
     PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));
@@ -126,7 +126,7 @@ ALWI void custom_mm_block_init(
             get_operand_face_r_dim(in0_id), ct_dim, S1.total_num_faces());
     }));
 
-    PACK((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
+    PACK_SYNC((llk_pack_dest_init<fp32_dest_acc_en, ckernel::PackMode::Default>(out_cb_id)));
     PACK((llk_pack_hw_configure<fp32_dest_acc_en>(out_cb_id)));
     PACK((llk_pack_init<ckernel::PackMode::Default, false>(out_cb_id)));
     PACK((_llk_pack_custom_mm_init_<layout>(pack_src_format[get_output_id(out_cb_id)])));

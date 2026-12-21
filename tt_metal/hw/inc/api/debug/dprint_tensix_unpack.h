@@ -205,7 +205,7 @@ DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_unpack_tile_descriptor_hel
 // Choose which register you want (1-2). 0 for both.
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_unpack_tile_descriptor(uint reg_id = 0) {
     std::array<ckernel::unpacker::unpack_tile_descriptor_t, ckernel::unpacker::NUM_UNPACKERS> tile_descriptor_vec;
-    UNPACK(
+    UNPACK_SYNC(
         tile_descriptor_vec = ckernel::unpacker::read_unpack_tile_descriptor();
         if (reg_id >= 1 && reg_id <= ckernel::unpacker::NUM_UNPACKERS) {
             DPRINT("REG_ID: {}\n", reg_id);
@@ -273,7 +273,7 @@ inline void dprint_tensix_unpack_config_helper(const ckernel::unpacker::unpack_c
 // Choose which register you want (1-2). 0 for both.
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_unpack_config(uint reg_id = 0) {
     std::array<ckernel::unpacker::unpack_config_t, ckernel::unpacker::NUM_UNPACKERS> config_vec;
-    UNPACK(
+    UNPACK_SYNC(
         config_vec = ckernel::unpacker::read_unpack_config();
         if (reg_id >= 1 && reg_id <= ckernel::unpacker::NUM_UNPACKERS) {
             DPRINT("REG_ID: {}\n", reg_id);
@@ -356,7 +356,7 @@ inline void dprint_tensix_alu_config_alu_acc_ctrl_int8_math_enabled(const ckerne
 
 // Print content of the register field by field.
 DEVICE_PRINT_FORCE_NOINLINE inline void dprint_tensix_alu_config() {
-    MATH(ckernel::unpacker::alu_config_t config = ckernel::unpacker::read_alu_config();
+    MATH_SYNC(ckernel::unpacker::alu_config_t config = ckernel::unpacker::read_alu_config();
 
          DPRINT("ALU_ROUNDING_MODE_Fpu_srnd_en: ");
          dprint_tensix_alu_config_alu_rounding_mode_fpu_srnd_en(config);

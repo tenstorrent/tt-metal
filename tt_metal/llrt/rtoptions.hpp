@@ -290,6 +290,9 @@ class RunTimeOptions {
     // should remain the same size as normal, unlike with null_kernels.
     bool kernels_early_return = false;
 
+    std::string llk_null_regex;
+    std::string llk_null_skip_regex;
+
     // Temporary: rdcycle DFB init timing in device firmware. Deprecate once profiler covers this.
     bool measure_dfb_init_time_enabled = false;
 
@@ -785,6 +788,9 @@ public:
             compile_hash_str += "_att:";
             compile_hash_str += noc_att_map_;
         }
+        if (!llk_null_regex.empty()) {
+            compile_hash_str += "_llk_null:" + llk_null_regex + ":" + llk_null_skip_regex;
+        }
         // The selects are compile-time constants, so runs with different selects need separate builds.
         if (profiler_riscv_pmc_enabled) {
             compile_hash_str += fmt::format("_pmc{:x}_{:x}", profiler_riscv_pmc_event3, profiler_riscv_pmc_event4);
@@ -892,6 +898,8 @@ public:
 
     void set_kernels_early_return(bool v) { kernels_early_return = v; }
     bool get_kernels_early_return() const { return kernels_early_return; }
+    const std::string& get_llk_null_regex() const { return llk_null_regex; }
+    const std::string& get_llk_null_skip_regex() const { return llk_null_skip_regex; }
 
     bool get_measure_dfb_init_time_enabled() const { return measure_dfb_init_time_enabled; }
 

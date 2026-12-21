@@ -335,7 +335,7 @@ inline void dprint_tensix_dest_row(DataFormat data_format, uint32_t row) {
 // waits until unpack has taken MATH_UNPACK back (its last step after the drain) before it reads DEST.
 inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
     if constexpr (UnpackToDestEn) {
-        MATH(ckernel::tensix_sync());
+        MATH_SYNC(ckernel::tensix_sync());
         MATH(while (ckernel::semaphore_read(ckernel::trisc::semaphore::MATH_UNPACK) != 0){});
     } else {
         UNPACK(ckernel::dbg_thread_halt<ckernel::ThreadId::UnpackThreadId>());
@@ -388,7 +388,7 @@ inline void dprint_tensix_dest_reg(DataFormat data_format, int tile_id = 0) {
 template <bool print_by_face = false>
 void dprint_tensix_dest_reg(int tile_id = 0) {
     dbg_halt();
-    MATH({
+    MATH_SYNC({
         // Determine the format of the data in the destination register
         uint32_t data_format_reg_field_value = READ_HW_CFG_0_REG_FIELD(ALU_FORMAT_SPEC_REG2_Dstacc);
 

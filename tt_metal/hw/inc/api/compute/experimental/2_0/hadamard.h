@@ -41,7 +41,7 @@ ALWI void hadamard_h128_init(
         llk_unpack_hadamard_h128_init<h16_descriptor>(h16.l1_address);
     }));
 
-    MATH((llk_math_pack_sync_init<fp32_dest_acc_en>()));
+    MATH_SYNC((llk_math_pack_sync_init<fp32_dest_acc_en>()));
     MATH((llk_math_hw_configure<fp32_dest_acc_en, h16_descriptor, h16_descriptor>()));
     MATH((llk_math_hadamard_h128_init<MATH_FIDELITY, normalize>()));
 

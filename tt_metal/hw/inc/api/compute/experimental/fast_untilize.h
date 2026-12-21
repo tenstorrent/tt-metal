@@ -61,8 +61,8 @@ ALWI void fast_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
     // bias pack_tile into the same CB). Re-enter a known math/pack sync
     // contract so stale dest offset/semaphore state cannot leak into the fast
     // packer.
-    MATH((_llk_math_pack_sync_init_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
-    PACK((_llk_pack_dest_init_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+    MATH_SYNC((_llk_math_pack_sync_init_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+    PACK_SYNC((_llk_pack_dest_init_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
     UNPACK((llk_unpack_fast_untilize_init<is_fp32_dest_acc_en>(icb, first_unit_dim)));
     if constexpr (configure_remap) {
         MATH((llk_math_fast_untilize_init()));
@@ -71,7 +71,7 @@ ALWI void fast_untilize_init_impl(uint32_t icb, uint32_t ocb, uint32_t call_line
     }
     PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(ocb)));
     PACK((llk_pack_fast_untilize_init<FAST_UNTILIZE_MAX_UNIT_DIM, full_ct_dim>(ocb)));
-    PACK((_llk_init_packer_dest_offset_registers_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>()));
+    PACK_SYNC((_llk_init_packer_dest_offset_registers_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>()));
 #else
     if constexpr (configure_remap) {
         pack_untilize_init<full_ct_dim, full_ct_dim, is_fp32_dest_acc_en>(icb, ocb, call_line);
@@ -110,14 +110,14 @@ ALWI void fast_untilize_block(
     if constexpr (full_ct_dim <= FAST_UNTILIZE_MAX_UNIT_DIM) {
         constexpr std::uint32_t unit_dim = full_ct_dim;
 
-        MATH((_llk_math_wait_for_dest_available_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>()));
+        MATH_SYNC((_llk_math_wait_for_dest_available_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>()));
         UNPACK((llk_unpack_fast_untilize_block(icb, input_tile_index, unit_dim)));
         MATH((llk_math_fast_untilize_block<is_fp32_dest_acc_en>(0, unit_dim)));
-        MATH((_llk_math_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+        MATH_SYNC((_llk_math_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
 
-        PACK((llk_packer_wait_for_math_done()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
         PACK((llk_pack_fast_untilize_block<FAST_UNTILIZE_MAX_UNIT_DIM>(ocb, output_tile_index, unit_dim)));
-        PACK((_llk_pack_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+        PACK_SYNC((_llk_pack_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
     } else {
         std::uint32_t tiles_done = 0;
         constexpr std::uint32_t first_unpack_unit_dim = fast_untilize_next_unit_dim(full_ct_dim);
@@ -128,16 +128,16 @@ ALWI void fast_untilize_block(
             const std::uint32_t remaining_tiles = full_ct_dim - tiles_done;
             const std::uint32_t unit_dim = fast_untilize_next_unit_dim(remaining_tiles);
 
-            MATH((_llk_math_wait_for_dest_available_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>()));
+            MATH_SYNC((_llk_math_wait_for_dest_available_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE>()));
             UNPACK((llk_unpack_fast_untilize_block<is_fp32_dest_acc_en>(
                 icb, input_tile_index + tiles_done, unit_dim, prev_unpack_unit_dim)));
             MATH((llk_math_fast_untilize_block<is_fp32_dest_acc_en>(0, unit_dim)));
-            MATH((_llk_math_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+            MATH_SYNC((_llk_math_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
 
-            PACK((llk_packer_wait_for_math_done()));
+            PACK_SYNC((llk_packer_wait_for_math_done()));
             PACK((llk_pack_fast_untilize_block_strided<FAST_UNTILIZE_MAX_UNIT_DIM, full_ct_dim>(
                 ocb, output_tile_index, tiles_done, unit_dim, prev_pack_unit_dim)));
-            PACK((_llk_pack_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+            PACK_SYNC((_llk_pack_dest_section_done_<FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE, is_fp32_dest_acc_en>()));
 
             tiles_done += unit_dim;
         }
@@ -166,9 +166,9 @@ ALWI void fast_untilize_uninit(uint32_t ocb) {
     // Leave the math/pack semaphore in the mode requested by the kernel so
     // a following LLK does not inherit fast-untilize's private half-sync.
     if constexpr (DST_SYNC_MODE != FAST_UNTILIZE_INTERNAL_DST_SYNC_MODE) {
-        MATH((_llk_math_pack_sync_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>()));
+        MATH_SYNC((_llk_math_pack_sync_init_<DST_SYNC_MODE, is_fp32_dest_acc_en>()));
     }
-    PACK((llk_init_packer_dest_offset_registers<PackMode::Default>(ocb)));
+    PACK_SYNC((llk_init_packer_dest_offset_registers<PackMode::Default>(ocb)));
     PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(ocb)));
     PACK((llk_pack_init(ocb)));
     PACK((llk_pack_fast_untilize_uninit(ocb)));

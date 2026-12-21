@@ -131,7 +131,7 @@ ALWI void latent_slabs(uint32_t row_tile0, uint32_t num_slabs) {
     MATH((math_init()));
 
     uint32_t base_a = 0, base_b = 0, page_b = 0;
-    UNPACK(base_a = get_local_cb_interface(cb_packed).fifo_rd_ptr - 1;
+    UNPACK_SYNC(base_a = get_local_cb_interface(cb_packed).fifo_rd_ptr - 1;
            base_b = get_local_cb_interface(cb_scale).fifo_rd_ptr - 1;
            page_b = get_local_cb_interface(cb_scale).fifo_page_size;);
     // A slab is 32 packed rows of latent_physical_ct * 32 bytes, in 16-byte L1 address units.

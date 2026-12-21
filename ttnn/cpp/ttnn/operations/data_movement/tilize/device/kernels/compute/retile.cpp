@@ -24,7 +24,7 @@ namespace {
 template <typename DFB>
 ALWI void fill_zeros_pages(DFB& dfb, uint32_t num_pages, uint32_t page_size) {
     dfb.reserve_back(num_pages);
-    PACK({
+    PACK_SYNC({
         const uint32_t dst_addr = dfb.get_write_ptr() << cb_addr_shift;
         volatile tt_l1_ptr uint32_t* dst_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(dst_addr);
         const uint32_t num_words = (num_pages * page_size) / sizeof(uint32_t);
@@ -114,7 +114,7 @@ void kernel_main() {
 
         mid.wait_front(block_pages);
         uint32_t block_rd_ptr = 0;
-        UNPACK({ block_rd_ptr = mid.get_read_ptr(); })
+        UNPACK_SYNC({ block_rd_ptr = mid.get_read_ptr(); })
 
         // dfb::mid_view aliases the dfb::mid L1 region but has no producer of its own, and its output
         // tile-rows sit at non-page-aligned byte offsets within the block that pops can't express.

@@ -52,7 +52,7 @@ ALWI void triangle_solve_tile(
     static_assert(is_fp32_dest_acc_en, "triangle_solve_tile needs 32-bit destination accumulation (fp32_dest_acc_en)");
     // The MATH RISC reads a full 32x32 tile with L_FORMAT's element size straight from L1, so the CB's data
     // format must be L_FORMAT, its tiles 32x32, and the tile must lie within the CB.
-    UNPACK({
+    UNPACK_SYNC({
         const uint32_t operand_id = get_operand_id(cb_l);
         LLK_ASSERT(
             get_operand_src_format(operand_id) == static_cast<uint32_t>(L_FORMAT),
@@ -67,7 +67,7 @@ ALWI void triangle_solve_tile(
     MATH((llk_math_triangle_solve_sfpu_tile<L_FORMAT, L_NEGATED, L_CACHED>(l1_base, idst_in, idst_out)));
     // MATH loads L from L1 itself; UNPACK pops cb_l after this call. Problem: the pop can precede MATH's last load.
     // Solution: the MATH entry posts a release when its loads have returned; UNPACK consumes it before returning.
-    UNPACK((llk_unpack_triangle_solve_wait_l_released()));
+    UNPACK_SYNC((llk_unpack_triangle_solve_wait_l_released()));
 }
 
 /**

@@ -22,6 +22,7 @@
 #include <fstream>
 #include <sstream>
 #include <ranges>
+#include <regex>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -986,6 +987,16 @@ void jit_build_genfiles_triscs_src(
     }
     // trisck.cc includes this ahead of the firmware headers, and chlkc_*.cpp include it again.
     gen_defines_file << "#pragma once\n";
+    const auto& llk_null = env.get_rtoptions().get_llk_null_regex();
+    if (!llk_null.empty()) {
+        const auto& skip = env.get_rtoptions().get_llk_null_skip_regex();
+        const std::string& name = settings.get_full_kernel_name();
+        if (std::regex_search(name, std::regex(llk_null)) &&
+            (skip.empty() || !std::regex_search(name, std::regex(skip)))) {
+            gen_defines_file << "#define LLK_NULL_WORK 1\n";
+            log_info(tt::LogBuildKernels, "TT_METAL_LLK_NULL: {}", name);
+        }
+    }
     settings.process_defines([&gen_defines_file](const string& define, const string& value) {
         gen_defines_file << "#define " << define << " " << value << endl;
     });

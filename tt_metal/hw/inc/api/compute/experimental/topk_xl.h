@@ -704,7 +704,7 @@ ALWI void topk_large_indices_move_segment_result_at_split() {
 }
 
 // Accumulator handover between segments. Each is one thread's half, so a caller needs no thread guard.
-ALWI void topk_xl_split_release_accumulator() { MATH((topk_xl_split::release_accumulator())); }
+ALWI void topk_xl_split_release_accumulator() { MATH_SYNC((topk_xl_split::release_accumulator())); }
 
 template <typename MoveAcc>
 ALWI void topk_xl_split_hold_accumulator(MoveAcc&& move_acc) {
@@ -718,13 +718,13 @@ ALWI void topk_xl_split_hold_accumulator(MoveAcc&& move_acc) {
 // 1. Every begin needs an end on every exit path, or the next op on this core inherits max-15 semaphores.
 ALWI void topk_xl_split_begin() { MATH((topk_xl_split::start())); }
 
-ALWI void topk_xl_split_wait_start() { PACK((topk_xl_split::wait_start())); }
+ALWI void topk_xl_split_wait_start() { PACK_SYNC((topk_xl_split::wait_start())); }
 
 ALWI void topk_xl_split_end() { MATH((topk_xl_split::finish())); }
 
 template <bool fp32_dest_acc>
 ALWI void topk_xl_split_release_dest_bank0() {
-    PACK((topk_xl_split::release_dest_bank0<fp32_dest_acc>()));
+    PACK_SYNC((topk_xl_split::release_dest_bank0<fp32_dest_acc>()));
 }
 #endif  // ARCH_BLACKHOLE
 

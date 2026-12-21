@@ -83,7 +83,7 @@ inline uint16_t DataflowBuffer::get_consumer_stride_tiles() const { return 1; }
 
 inline void DataflowBuffer::reserve_back_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    PACK((llk_wait_for_free_tiles<false, false, false>(logical_dfb_id_, num_entries)));
+    PACK_SYNC((llk_wait_for_free_tiles<false, false, false>(logical_dfb_id_, num_entries)));
 #else
     cb_reserve_back(logical_dfb_id_, num_entries);
 #endif
@@ -91,7 +91,7 @@ inline void DataflowBuffer::reserve_back_impl(uint16_t num_entries) {
 
 inline void DataflowBuffer::push_back_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    PACK((llk_push_tiles<false, false>(logical_dfb_id_, num_entries)));
+    PACK_SYNC((llk_push_tiles<false, false>(logical_dfb_id_, num_entries)));
 #else
     cb_push_back(logical_dfb_id_, num_entries);
 #endif
@@ -99,7 +99,7 @@ inline void DataflowBuffer::push_back_impl(uint16_t num_entries) {
 
 inline void DataflowBuffer::wait_front_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    UNPACK((llk_wait_tiles(logical_dfb_id_, num_entries)));
+    UNPACK_SYNC((llk_wait_tiles(logical_dfb_id_, num_entries)));
 #else
     cb_wait_front(logical_dfb_id_, num_entries);
 #endif
@@ -107,7 +107,7 @@ inline void DataflowBuffer::wait_front_impl(uint16_t num_entries) {
 
 inline void DataflowBuffer::pop_front_impl(uint16_t num_entries) {
 #ifdef COMPILE_FOR_TRISC
-    UNPACK((llk_pop_tiles(logical_dfb_id_, num_entries)));
+    UNPACK_SYNC((llk_pop_tiles(logical_dfb_id_, num_entries)));
 #else
     cb_pop_front(logical_dfb_id_, num_entries);
 #endif
@@ -150,7 +150,7 @@ inline void DataflowBuffer::evil_set_read_ptr(uint32_t addr) {
 inline uint32_t DataflowBuffer::get_tile_address(uint32_t tile_index) {
     uint32_t address = 0;
 
-    UNPACK({
+    UNPACK_SYNC({
         uint32_t base_address = local_dfb_interface_.fifo_rd_ptr;
         uint32_t offset_address = local_dfb_interface_.fifo_page_size * tile_index;
         address = (base_address + offset_address) << 4;  // Convert to byte address
@@ -159,8 +159,8 @@ inline uint32_t DataflowBuffer::get_tile_address(uint32_t tile_index) {
         mailbox_write(ckernel::ThreadId::PackThreadId, address);
     })
 
-    MATH(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    PACK(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    MATH_SYNC(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK_SYNC(address = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
 
     return address;
 }
@@ -174,7 +174,7 @@ T DataflowBuffer::read_tile_value(uint32_t tile_index, uint32_t element_offset) 
 
     T value = T{};
 
-    UNPACK({
+    UNPACK_SYNC({
         const uint32_t base_address = local_dfb_interface_.fifo_rd_ptr;
         const uint32_t offset_address = local_dfb_interface_.fifo_page_size * tile_index;
         const uint32_t byte_address = (base_address + offset_address) << 4;
@@ -185,8 +185,8 @@ T DataflowBuffer::read_tile_value(uint32_t tile_index, uint32_t element_offset) 
         mailbox_write(ckernel::ThreadId::PackThreadId, static_cast<uint32_t>(value));
     })
 
-    MATH(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
-    PACK(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
+    MATH_SYNC(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
+    PACK_SYNC(value = static_cast<T>(mailbox_read(ckernel::ThreadId::UnpackThreadId));)
 
     return value;
 }

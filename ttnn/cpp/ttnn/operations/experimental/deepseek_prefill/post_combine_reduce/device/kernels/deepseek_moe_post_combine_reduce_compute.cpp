@@ -31,7 +31,7 @@ constexpr bool use_dispatch_table_skip = get_compile_time_arg_val(3) != 0;
 ALWI uint32_t read_tile_value_uint16(uint32_t cb_id, uint32_t tile_index, uint32_t element_offset) {
 #ifndef ARCH_QUASAR
     uint32_t value = 0;
-    UNPACK({
+    UNPACK_SYNC({
         uint32_t operand_id = get_operand_id(cb_id);
         uint32_t base_address = get_local_cb_interface(operand_id).fifo_rd_ptr;
         uint32_t offset_address = get_local_cb_interface(operand_id).fifo_page_size * tile_index;
@@ -40,8 +40,8 @@ ALWI uint32_t read_tile_value_uint16(uint32_t cb_id, uint32_t tile_index, uint32
         mailbox_write(ckernel::ThreadId::MathThreadId, value);
         mailbox_write(ckernel::ThreadId::PackThreadId, value);
     })
-    MATH(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
-    PACK(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    MATH_SYNC(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
+    PACK_SYNC(value = mailbox_read(ckernel::ThreadId::UnpackThreadId);)
     return value;
 #else
     ASSERT(false && "read_tile_value_uint16 is not implemented for ARCH_QUASAR");

@@ -42,7 +42,7 @@ ALWI void pack_untilize_dest_init_impl(uint32_t ocb, uint32_t call_line = __buil
     PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(ocb)));
     PACK((
         llk_pack_untilize_init<block_ct_dim, full_ct_dim, false /*diagonal*/, narrow_row, row_num_datums, dense>(ocb)));
-    PACK((llk_init_packer_dest_offset_registers<PackMode::Untilize, false /*diagonal*/>(ocb)));
+    PACK_SYNC((llk_init_packer_dest_offset_registers<PackMode::Untilize, false /*diagonal*/>(ocb)));
 #else
     static_assert(narrow_row == false, "non-default narrow_row not supported on Quasar");
     static_assert(row_num_datums == TILE_C_DIM, "non-default row_num_datums not supported on Quasar");
@@ -255,7 +255,7 @@ template <uint32_t block_ct_dim = 8, uint32_t full_ct_dim = block_ct_dim, bool i
 ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb, uint32_t block_c_index = 0) {
     LLK_SAN_FUNCTION();
     for (uint32_t r = 0; r < block_rt_dim; ++r) {
-        MATH((llk_math_wait_for_dest_available()));
+        MATH_SYNC((llk_math_wait_for_dest_available()));
         tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
         for (uint32_t c = 0; c < block_ct_dim; ++c) {
 #ifndef ARCH_QUASAR
@@ -281,10 +281,10 @@ ALWI void pack_untilize_block(uint32_t icb, uint32_t block_rt_dim, uint32_t ocb,
 #endif
         }
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
-        MATH((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
-        PACK((llk_packer_wait_for_math_done()));
+        MATH_SYNC((llk_math_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_packer_wait_for_math_done()));
         PACK((llk_pack_untilize<block_ct_dim, full_ct_dim>(1 /*num_blocks*/, ocb, block_c_index)));
-        PACK((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
+        PACK_SYNC((llk_pack_dest_section_done<is_fp32_dest_acc_en>()));
     }
 }
 
@@ -380,7 +380,7 @@ ALWI void pack_untilize_uninit(uint32_t ocb) {
     // Init is called to ensure special untilize init overrides are cleaned up.
     {
         LLK_SAN_SILENT_ZONE();
-        PACK((llk_init_packer_dest_offset_registers<PackMode::Default>(ocb)));
+        PACK_SYNC((llk_init_packer_dest_offset_registers<PackMode::Default>(ocb)));
         PACK((llk_pack_reconfig_data_format<is_fp32_dest_acc_en>(ocb)));
         PACK((llk_pack_init(ocb)));
     }
