@@ -112,11 +112,16 @@ def sample_top_p(probs, p):
 def extract_images_from_messages(messages):
     images = []
     for message in messages:
-        if "content" in message:
-            contents = message["content"]
-            for content in contents:
-                if (content["type"] == "image") and ("image" in content):
-                    images.append(content["image"])
+        if "content" not in message:
+            continue
+        contents = message["content"]
+        if contents is None or isinstance(contents, (str, bytes)):
+            continue
+        if isinstance(contents, dict):
+            contents = [contents]
+        for content in contents:
+            if isinstance(content, dict) and content.get("type") == "image" and "image" in content:
+                images.append(content["image"])
     return images
 
 
