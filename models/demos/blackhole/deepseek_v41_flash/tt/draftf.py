@@ -130,6 +130,8 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
     assert C >= U
     # DSV41_RFL_FSTEP_ROOTS=1 (call time, default off): one merge level per user (root core u = core u), fstep_writer.cpp FS_ROOTS
     roots = flag("DSV41_RFL_FSTEP_ROOTS") and C <= 128 and U <= 4
+    # DSV41_RFL_FSTEP_SORTASC=1 (call time, default off): the scans' heap sorted ascending, copied out reversed (fstep_common.hpp FS_SORTASC)
+    sasc = [("FS_SORTASC", "1")] if flag("DSV41_RFL_FSTEP_SORTASC") else []
     lead_xy = [v for u in range(U) for v in (noc[u].x, noc[u].y)]
     for c, (cx, cy) in enumerate(cores):
         n0 = c * NT
@@ -188,6 +190,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
             bufs.par.buffer_address(),
             bufs.store.buffer_address(),
         ],
+        sasc,
     )
     writer = _kernel(
         f"{KDIR}/fstep_writer.cpp",
@@ -196,7 +199,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
         rt_w,
         ttnn.WriterConfigDescriptor(),
         [head_m.buffer_address(), out.buffer_address()],
-        [("FS_ROOTS", "1")] if roots else [],
+        ([("FS_ROOTS", "1")] if roots else []) + sasc,
     )
     cc = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -218,6 +221,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
     prog.custom_program_hash = _hash(
         0xDF1,
         int(roots),
+        len(sasc),
         dbg_bits(),
         i,
         U,

@@ -46,6 +46,21 @@ inline void sort_desc(uint32_t* a) {
     }
 }
 
+// FS_SORTASC (DSV41_RFL_FSTEP_SORTASC): the min-heap array is close to ascending, so an ascending insertion sort moves
+// far fewer words; the block is then copied out reversed. The keys are distinct (and the empty word 0 is one value),
+// so the descending list is the same either way.
+inline void sort_asc(uint32_t* a) {
+    for (uint32_t i = 1; i < 32; ++i) {
+        const uint32_t x = a[i];
+        uint32_t j = i;
+        while (j > 0 && a[j - 1] > x) {
+            a[j] = a[j - 1];
+            --j;
+        }
+        a[j] = x;
+    }
+}
+
 template <uint32_t U>
 struct Scan {
     uint32_t max_val[U], max_idx[U], cnt[U];
@@ -101,10 +116,17 @@ struct Scan {
             for (uint32_t i = cnt[u]; i < 32; ++i) {
                 hp[i] = 0;
             }
+#ifdef FS_SORTASC
+            sort_asc(hp);
+            for (uint32_t i = 0; i < 32; ++i) {
+                out[u * 32 + i] = hp[31 - i];
+            }
+#else
             sort_desc(hp);
             for (uint32_t i = 0; i < 32; ++i) {
                 out[u * 32 + i] = hp[i];
             }
+#endif
             out[U * 32 + 2 * u] = max_val[u];
             out[U * 32 + 2 * u + 1] = max_idx[u];
         }

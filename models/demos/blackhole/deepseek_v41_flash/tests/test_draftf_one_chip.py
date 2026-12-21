@@ -327,6 +327,15 @@ def case_time(md):
     return True
 
 
+STRICT_FLAGS = ("DSV41_RFL_FSTEP_ROOTS", "DSV41_RFL_FSTEP_SORTASC")
+STRICT_ARMS = [
+    ("off", ()),
+    ("roots", ("DSV41_RFL_FSTEP_ROOTS",)),
+    ("sortasc", ("DSV41_RFL_FSTEP_SORTASC",)),
+    ("both", STRICT_FLAGS),
+]
+
+
 def case_strict(md):
     """rf-lat DSV41_RFL_FSTEP_ROOTS: the fused chain with the flag off vs on on the same inputs, every output compared bit for bit (the 5U drafts,
     me_all, every step tile of every column, the store rows), U x cases x draft modes; and fstep ms per call off / on (U > 1, device only).
@@ -342,24 +351,28 @@ def case_strict(md):
                 modes = [0] * U if mix == "greedy" else ([1] * U if mix == "sampled" else [u % 2 for u in range(U)])
                 par = torch.tensor(_params(U, modes, gen))
                 res = {}
-                for arm, v in (("off", "0"), ("on", "1")):
-                    os.environ["DSV41_RFL_FSTEP_ROOTS"] = v
+                for arm, flags in STRICT_ARMS:
+                    for f_ in STRICT_FLAGS:
+                        os.environ[f_] = "1" if f_ in flags else "0"
                     b = S2D.Spec2Buffers(md, U)
                     b.upload(par)
                     dr, me, steps = _fused(md, d, U, R, b)
                     st = D2._host(b.store).reshape(5 * U, S.ST_W).long() & 0xFFFFFFFF
                     res[arm] = (dr.long(), D2._bits(me), [torch.stack([x.long() for x in sc]) for sc in steps], st)
-                os.environ["DSV41_RFL_FSTEP_ROOTS"] = "0"
-                a, b_ = res["off"], res["on"]
-                same = dict(
-                    drafts=torch.equal(a[0], b_[0]),
-                    me_all=torch.equal(a[1], b_[1]),
-                    steps=all(torch.equal(x, y) for x, y in zip(a[2], b_[2])),
-                    store=torch.equal(a[3], b_[3]),
-                )
-                ok = all(same.values())
-                ok_all &= ok
-                _save("strict", dict(U=U, case=case, mix=mix, ok=ok, **same))
+                for f_ in STRICT_FLAGS:
+                    os.environ[f_] = "0"
+                a = res["off"]
+                for arm, _ in STRICT_ARMS[1:]:
+                    b_ = res[arm]
+                    same = dict(
+                        drafts=torch.equal(a[0], b_[0]),
+                        me_all=torch.equal(a[1], b_[1]),
+                        steps=all(torch.equal(x, y) for x, y in zip(a[2], b_[2])),
+                        store=torch.equal(a[3], b_[3]),
+                    )
+                    ok = all(same.values())
+                    ok_all &= ok
+                    _save("strict", dict(U=U, case=case, mix=mix, arm=arm, ok=ok, **same))
     if not SIM:
         for U in [u for u in US if u > 1]:
             T = 5 * U
@@ -371,12 +384,14 @@ def case_strict(md):
             drafts, me_all = DF.mchain_alloc(md, U, T)
             fg = _gather_u32(md, [F.fstep(0, d["tok"], lr, hd, em, SHARD, COLS, U, T, drafts, me_all, bufs)] * COLS)
             row = dict(U=U)
-            for arm, v in (("off", "0"), ("on", "1")):
-                os.environ["DSV41_RFL_FSTEP_ROOTS"] = v
+            for arm, flags in STRICT_ARMS:
+                for f_ in STRICT_FLAGS:
+                    os.environ[f_] = "1" if f_ in flags else "0"
                 row[f"fstep_{arm}_ms"], _ = D2._trace_ms(
                     md, lambda: F.fstep(1, fg, lr, hd, em, SHARD, COLS, U, T, drafts, me_all, bufs)
                 )
-            os.environ["DSV41_RFL_FSTEP_ROOTS"] = "0"
+            for f_ in STRICT_FLAGS:
+                os.environ[f_] = "0"
             _save("strict_time", row)
     return ok_all
 
