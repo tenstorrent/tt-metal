@@ -379,9 +379,12 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
     const bool has_meta = tensor_args.has_valid_length_metadata();
     // A two-level program's compute reads its bounds and mode from the reader's mailbox in scalar mode too.
     const bool compute_mailbox = has_meta || two_level;
+    const uint32_t causal_rows = operation_attributes.causal_ratio ? num_rows : 0;
     if (compute_mailbox) {
-        auto meta_cb_config =
-            tt::tt_metal::CircularBufferConfig(64, {{cb_meta, tt::DataFormat::UInt32}}).set_page_size(cb_meta, 64);
+        // The reader retains the query positions beyond the single 64-byte mailbox.
+        const uint32_t meta_bytes = 64 + tt::round_up(causal_rows * 4, 64);
+        auto meta_cb_config = tt::tt_metal::CircularBufferConfig(meta_bytes, {{cb_meta, tt::DataFormat::UInt32}})
+                                  .set_page_size(cb_meta, meta_bytes);
         tt::tt_metal::CreateCircularBuffer(program, all_cores, meta_cb_config);
     }
 
@@ -496,7 +499,10 @@ TopkLargeIndicesProgramFactory::cached_program_t TopkLargeIndicesProgramFactory:
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1,
             .noc = reader_noc,
             .compile_args = reader_compile_args,
-            .named_compile_args = {{"row_split", row_split}}});
+            .named_compile_args = {
+                {"row_split", row_split},
+                {"causal_rows", causal_rows},
+                {"causal_ratio", operation_attributes.causal_ratio}}});
 
     const auto body_mode = compute_body_mode(k, input_width);
     const bool rows_are_multi_chunk = multi_chunk_rows(k, input_width);
