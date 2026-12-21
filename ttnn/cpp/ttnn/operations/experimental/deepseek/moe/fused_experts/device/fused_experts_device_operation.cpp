@@ -272,11 +272,12 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
         // step: each row scored, ranked and top-k'd on its own, router_topk.cpp).
         const bool router_rows_ok =
             batch == 1 || (attributes.persistent.has_value() && fused_experts_persistent_rows_ok(batch)) ||
-            (batch == 2 && x.layout() == tt::tt_metal::Layout::TILE && x.tensor_spec().tile().get_height() == batch);
+            ((batch == 2 || batch == 4 || batch == 8) && x.layout() == tt::tt_metal::Layout::TILE &&
+             x.tensor_spec().tile().get_height() == batch);
         TT_FATAL(
             router_rows_ok,
-            "fused_experts: router_weight runs on one token row, two as one [2, 32] TILE row block, or (the "
-            "persistent op) 1, 2, 4 or 8; got {} rows ({}, {})",
+            "fused_experts: router_weight runs on one token row, 2, 4 or 8 as one [rows, 32] TILE row block, or "
+            "(the persistent op) 1, 2, 4 or 8; got {} rows ({}, {})",
             batch,
             x.layout(),
             x.memory_config());

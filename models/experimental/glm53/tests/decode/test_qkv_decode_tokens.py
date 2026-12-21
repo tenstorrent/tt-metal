@@ -58,6 +58,14 @@ def _trans() -> torch.Tensor:
     return r
 
 
+@pytest.fixture(autouse=True)
+def _drop_programs(column):
+    """Each cached qkv_decode program holds its row landing area in L1 (persistent, ~45 KB on core 0 at 8 tokens):
+    the many configurations here would crowd later tests' circular buffers, so the cache goes after each test."""
+    yield
+    column.clear_program_cache()
+
+
 class _Layer:
     """One attention layer's qkv_decode inputs on a TP stage (random weights) and fresh caches / outputs per run."""
 
@@ -198,16 +206,19 @@ def _check(name: str, got: torch.Tensor, want: torch.Tensor) -> None:
 
 @pytest.mark.parametrize("pos", [5, 63, 2046], ids=["p5", "p63_page", "p2046"])
 @pytest.mark.parametrize("indexer", [True, False], ids=["full", "shared"])
-def test_qkv_decode_two_tokens(column, indexer, pos) -> None:
+@pytest.mark.parametrize("T", [2, 4, 8], ids=["t2", "t4", "t8"])
+def test_qkv_decode_tokens(column, indexer, pos, T) -> None:
+    """T tokens at pos .. pos + T - 1 in one call vs each alone (8 tokens: the MQA query spans two tile rows, a
+    chip's row run two fabric packets)."""
     ctx = TPContext(column)
     layer = _Layer(ctx, indexer)
     torch.manual_seed(pos)
-    x = torch.randn(2, K)
+    x = torch.randn(T, K)
 
     _, two = layer.run(x, pos)
     one = []
     caches = None
-    for t in range(2):  # token t alone at pos + t, into shared caches (the second sees the first's rows)
+    for t in range(T):  # token t alone at pos + t, into shared caches (the second sees the first's rows)
         _, o = layer.run(x[t : t + 1], pos + t, caches)
         caches = {k: o[k] for k in ("kv", "ik") if k in o}
         one.append(o)
@@ -215,29 +226,29 @@ def test_qkv_decode_two_tokens(column, indexer, pos) -> None:
     h = layer.h
     q1 = [_chips(o["q"]) for o in one]
     for c, q2 in enumerate(_chips(two["q"])):
-        for t in range(2):
+        for t in range(T):
             _check(f"chip {c} q token {t}", q2[0, 0, t * h : (t + 1) * h], q1[t][c][0, 0, :h])
     kv2, kv1 = _chips(two["kv"]), _chips(caches["kv"])
     for c in range(len(kv2)):
-        for t in range(2):
+        for t in range(T):
             _check(f"chip {c} kv row {pos + t}", kv2[c][0, 0, pos + t], kv1[c][0, 0, pos + t])
-        others = torch.cat([kv2[c][0, 0, :pos], kv2[c][0, 0, pos + 2 :]])
-        assert others.abs().sum() == 0, "kv rows outside pos, pos + 1 were written"
+        others = torch.cat([kv2[c][0, 0, :pos], kv2[c][0, 0, pos + T :]])
+        assert others.abs().sum() == 0, f"kv rows outside pos .. pos + {T - 1} were written"
     if indexer:
         pt = ttnn.to_torch(ttnn.get_device_tensors(layer.page_table)[0])[0]
         ik2, ik1 = _chips(two["ik"]), _chips(caches["ik"])
         for c in range(len(ik2)):
-            for t in range(2):
+            for t in range(T):
                 p = pos + t
                 page, r = int(pt[p // BLOCK]), p % BLOCK
                 _check(f"chip {c} key row {p}", ik2[c][page, 0, r], ik1[c][page, 0, r])
-            assert (ik2[c] != 0).sum() == 2 * DI, "key rows outside pos, pos + 1 were written"
+            assert (ik2[c] != 0).sum() == T * DI, f"key rows outside pos .. pos + {T - 1} were written"
         for c, (w2, r2) in enumerate(zip(_chips(two["w"]), _chips(two["rep"]))):
             w1 = [_chips(o["w"])[c] for o in one]
             r1 = [_chips(o["rep"])[c] for o in one]
             assert torch.equal(w2, w2[:1].expand_as(w2)), f"chip {c}: the cores' head weights differ"
             assert torch.equal(r2, r2[:1].expand_as(r2)), f"chip {c}: the cores' query replicas differ"
-            for t in range(2):
+            for t in range(T):
                 # the head weights are copied, never normalized: exact
                 assert torch.equal(w2[:, 0, t], w1[t][:, 0, 0]), f"chip {c} token {t}: head weights differ"
                 _check(f"chip {c} idx query token {t}", r2[0, t * HI : (t + 1) * HI], r1[t][0])
@@ -255,7 +266,7 @@ def test_qkv_decode_two_tokens_time(column, indexer) -> None:
     logger.info(f"qkv_decode TP{ctx.tp} {'full' if indexer else 'shared'}: 2 tokens {t2:.1f} us, 1 token {t1:.1f} us")
 
 
-@pytest.mark.parametrize("tokens", [1, 2], ids=["t1", "t2"])
+@pytest.mark.parametrize("tokens", [1, 2, 8], ids=["t1", "t2", "t8"])
 @pytest.mark.parametrize("indexer", [True, False], ids=["full", "shared"])
 def test_qkv_decode_core_sharded_weights(column, indexer, tokens) -> None:
     ctx = TPContext(column)

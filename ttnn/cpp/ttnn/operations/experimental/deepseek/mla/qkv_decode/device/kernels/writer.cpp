@@ -167,6 +167,9 @@ void kernel_main() {
     constexpr uint32_t ring_size = get_named_compile_time_arg_val("idx_ring_size");
     constexpr uint32_t row_sem = get_named_compile_time_arg_val("row_sem");
     constexpr uint32_t per_t = get_named_compile_time_arg_val("per_t");
+    // a chip's run of per_t row tiles crosses the fabric in row_packets packets (a packet's payload is bounded)
+    constexpr uint32_t tiles_per_packet = get_named_compile_time_arg_val("row_tiles_per_packet");
+    constexpr uint32_t row_packets = (per_t + tiles_per_packet - 1) / tiles_per_packet;
     size_t garg = core_xy_arg + 2 * n_cores;
     const uint32_t rep_addr = get_arg_val<uint32_t>(garg++);
     const uint32_t head_base = get_arg_val<uint32_t>(garg++);
@@ -191,17 +194,24 @@ void kernel_main() {
         starts[0] = starts[1];
         ranges[0] = ranges[1];
     }
-    // this chip's run [src, src + bytes) to `dst` on core 0 of every other chip, + 1 on their `sem`
+    // this chip's run [src, src + bytes) to `dst` on core 0 of every other chip, + 1 on their `sem`. One route (its
+    // headers) for every send: the pool holds 8 headers a RISC, fewer than the sends of a multi-token step; a header is
+    // rewritten only after the previous send's NoC writes left L1.
+    int route = -1;
     auto send_run = [&](uint32_t src, uint32_t dst, uint32_t bytes, uint32_t sem) {
         if (!fabric_open) {
             size_t fab_arg = garg;
             open_connections(fabric, num_connections, fab_arg);
             fabric_open = true;
         }
-        const auto route = PacketHeaderPool::allocate_header_n(num_connections);
+        if (route < 0) {
+            route = PacketHeaderPool::allocate_header_n(num_connections);
+        } else {
+            noc_async_writes_flushed();
+        }
         fabric_multicast_noc_fused_unicast_with_atomic_inc(
             fabric,
-            route,
+            static_cast<uint8_t>(route),
             src,
             bytes,
             NocUnicastAtomicIncFusedCommandHeader{
@@ -329,17 +339,20 @@ void kernel_main() {
             if (!sent && *own >= per_t) {
                 // this chip's run (contiguous in the root's row: the owners' unicasts landed before their row_sem
                 // increments) to every other chip's landing area, + 1 on its flag for this chip there
-                send_run(
-                    row + col_base * kRowTileBytes,
-                    row_landing + col_base * kRowTileBytes,
-                    per_t * kRowTileBytes,
-                    get_arg_val<uint32_t>(row_flags_arg + me));
+                for (uint32_t t0 = 0; t0 < per_t; t0 += tiles_per_packet) {
+                    const uint32_t n = t0 + tiles_per_packet <= per_t ? tiles_per_packet : per_t - t0;
+                    send_run(
+                        row + (col_base + t0) * kRowTileBytes,
+                        row_landing + (col_base + t0) * kRowTileBytes,
+                        n * kRowTileBytes,
+                        get_arg_val<uint32_t>(row_flags_arg + me));
+                }
                 sent = true;
             }
             if (m + 1 < ring_size) {
                 const uint32_t c = (me + 1 + m) % ring_size;
                 auto* flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(row_flags_arg + c));
-                if (*flag != 0) {
+                if (*flag >= row_packets) {  // every packet of chip c's run landed
                     *flag = 0;
                     forward(row_landing + c * per_t * kRowTileBytes, c, ++m);
                 }

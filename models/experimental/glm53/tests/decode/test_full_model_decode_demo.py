@@ -70,6 +70,14 @@ MTP, VERIFY = MTP_MODE != "0", MTP_MODE == "1"
 # the model's last stage. GLM53_MODEL_STAGES: the model's layers over this many stages, balanced (in place of
 # GLM53_LAYERS_PER_STAGE); the MTP stage comes on top. GLM53_STAGE_RANKS: every stage's rank (see assign_stages).
 MTP_STAGE = os.environ.get("GLM53_MTP_STAGE", "0") == "1"
+# GLM53_BLOCK: the block verify step with that many tokens a step (2 .. 8; 8 for DFlash 2's bonus + 7 drafts) instead
+# of the MTP's; the prompt goes in that many tokens a step. Without a drafter its drafts are 0 (verified as any draft).
+BLOCK = int(os.environ.get("GLM53_BLOCK", "0"))
+assert not BLOCK or not MTP, "GLM53_BLOCK replaces the MTP head (GLM53_MTP=0)"
+# GLM53_DRAFTER=dflash2: the block step's drafts from DFlash 2 (incoai/GLM-5.3-DFlash2) on a stage of its own after
+# the model's (as the MTP stage; GLM53_BLOCK=8). Every model stage adds its target layers' taps to the drafter's input.
+DRAFTER = os.environ.get("GLM53_DRAFTER", "")
+assert DRAFTER in ("", "dflash2") and (not DRAFTER or BLOCK == 8), "GLM53_DRAFTER=dflash2 needs GLM53_BLOCK=8"
 assert not MTP_STAGE or MTP, "GLM53_MTP_STAGE=1 needs the MTP head (GLM53_MTP=1 or score)"
 MODEL_STAGES = int(os.environ.get("GLM53_MODEL_STAGES", 0))
 STAGE_RANKS = os.environ.get("GLM53_STAGE_RANKS")
@@ -104,7 +112,7 @@ def test_full_model_decode_demo(request) -> None:
             t0 = time.perf_counter()
             gen = dec.generate(MAX_NEW, ahead=ahead)
             dt = time.perf_counter() - t0
-            if VERIFY and getattr(dec, "seconds_to_n", None):
+            if (VERIFY or BLOCK) and getattr(dec, "seconds_to_n", None):
                 dt = dec.seconds_to_n  # several ranks post a fixed step count: the time to the MAX_NEW-th token
             if not is_last:  # this rank only posted its stages' steps
                 continue
@@ -117,7 +125,18 @@ def test_full_model_decode_demo(request) -> None:
             if ahead == AHEAD:
                 logger.info(f"GENERATED ({N_LAYERS} of {cfg.num_hidden_layers} layers): {tok.decode([first] + gen)!r}")
                 logger.info(f"GENERATED IDS: {[first] + gen}")
-        if is_last and VERIFY:
+        if is_last and BLOCK:
+            steps, acc = dec.verify_steps, dec.verify_accepted
+            logger.info(
+                f"block verify ({BLOCK} tokens a step): {acc} drafts accepted over {steps} steps, "
+                f"{(steps + acc) / max(steps, 1):.2f} tokens / step"
+            )
+            h = dec.accept_hist[:BLOCK]
+            logger.info(f"block steps by drafts accepted (0..{BLOCK - 1}): {h}")
+            for k in range(1, BLOCK):  # had the step verified only the first k drafts
+                tps = sum(c * (min(n, k) + 1) for n, c in enumerate(h)) / max(sum(h), 1)
+                logger.info(f"  verifying {k} draft(s) (T={k + 1}) would commit {tps:.2f} tokens / step")
+        elif is_last and VERIFY:
             steps, acc = dec.verify_steps, dec.verify_accepted
             logger.info(
                 f"MTP speculative: {acc}/{steps} drafts accepted ({acc / max(steps, 1):.1%}), "
@@ -133,10 +152,11 @@ def test_full_model_decode_demo(request) -> None:
             )
         if is_last:
             mtp = ", MTP speculative" if VERIFY else (", MTP head on" if MTP else "")
+            mtp = f", block verify T={BLOCK}{' + ' + DRAFTER if DRAFTER else ''}" if BLOCK else mtp
             hosts = f", {len(set(stage_ranks))} ranks (stage ranks {stage_ranks})" if len(set(stage_ranks)) > 1 else ""
             logger.info(
                 f"SUMMARY: TP{TP}, {N_LAYERS} layers, {n_stages} stages ({'/'.join(str(len(l)) for l in split)} layers"
-                f"{' + MTP' if MTP_STAGE else ''}){hosts}{mtp}: {results[AHEAD][0]:.2f} "
+                f"{' + MTP' if MTP_STAGE else ''}{' + ' + DRAFTER if DRAFTER else ''}){hosts}{mtp}: {results[AHEAD][0]:.2f} "
                 f"tok/s ({results[AHEAD][1]:.2f} ms/token) with {AHEAD} ahead vs {results[1][0]:.2f} tok/s one at a time"
             )
     finally:
@@ -154,9 +174,9 @@ def build_decoder(stages, max_seq: int = MAX_SEQ) -> SimpleNamespace:
     from models.experimental.glm53.tt.weights import LayerSource, ModelSource
 
     cfg = Glm53Config.from_json(SNAPSHOT)
-    split = stage_layers(cfg, N_LAYERS, PER_STAGE, VERIFY)
+    split = stage_layers(cfg, N_LAYERS, PER_STAGE, VERIFY or bool(BLOCK))
     n_model = len(split)  # the model's stages; the MTP stage, if any, after them
-    n_stages = n_model + MTP_STAGE
+    n_stages = n_model + MTP_STAGE + bool(DRAFTER)
     stage_ranks, rank = assign_stages(n_stages, len(stages))
     mine = [s for s, r in enumerate(stage_ranks) if r == rank]
     headers = shard_headers(SNAPSHOT)
@@ -165,9 +185,17 @@ def build_decoder(stages, max_seq: int = MAX_SEQ) -> SimpleNamespace:
     t0 = time.perf_counter()
     pipe = []
     mtp_src = lambda: LayerSource(cfg.mtp_layer_idx, SNAPSHOT, headers)
+    if DRAFTER:
+        from models.experimental.glm53.tt.decode.dflash2 import DFlash2Drafter, DFlash2Taps
+        from models.experimental.glm53.tt.decode.model import GLM53DFlashStage
+
+        dcfg, dw = DFlash2Drafter.load_weights()
     for k, s in enumerate(mine):
         ts = time.perf_counter()
-        if s == n_model:  # the MTP stage
+        if s == n_model and DRAFTER:  # the drafter stage
+            layer_ids = []
+            pipe.append(GLM53DFlashStage(TPContext(stages[k]), cfg, model_src, PP_CACHE, max_seq=max_seq, block=BLOCK))
+        elif s == n_model:  # the MTP stage
             layer_ids = [cfg.mtp_layer_idx]
             pipe.append(
                 GLM53MTPStage(TPContext(stages[k]), cfg, mtp_src(), model_src, PP_CACHE, max_seq=max_seq, verify=VERIFY)
@@ -189,6 +217,9 @@ def build_decoder(stages, max_seq: int = MAX_SEQ) -> SimpleNamespace:
                     mtp_src=mtp_src() if MTP and last and not MTP_STAGE else None,
                     verify=VERIFY,
                     mtp_next=last and MTP_STAGE,
+                    block=BLOCK,
+                    taps=DFlash2Taps(TPContext(stages[k]), dcfg, dw, layer_ids, PP_CACHE) if DRAFTER else None,
+                    drafter_next=last and bool(DRAFTER),
                 )
             )
         used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9

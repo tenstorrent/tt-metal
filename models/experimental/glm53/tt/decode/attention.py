@@ -463,7 +463,7 @@ class GLM53MLADecode:
         *,
         max_seq: int,
         indexer_source: Optional["GLM53MLADecode | IndexerState"] = None,
-        verify: bool = False,
+        verify: "bool | int" = False,
     ):
         self.ctx, self.cfg = ctx, cfg
         tp = ctx.tp
@@ -645,8 +645,10 @@ class GLM53MLADecode:
         self.sdpa_program = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=grid, q_chunk_size=0, k_chunk_size=32, exp_approx_mode=False
         )
+        # verify: False, True (VERIFY_TOKENS rows a step) or the step's token count
+        self.verify_tokens = 0 if not verify else VERIFY_TOKENS if verify is True else int(verify)
         if verify:
-            self._init_verify()
+            self._init_verify(self.verify_tokens)
 
     def _init_verify(self, tokens: int = VERIFY_TOKENS) -> None:
         """The verify step's weights and buffers (see forward_verify)."""
@@ -655,7 +657,7 @@ class GLM53MLADecode:
             "the verify step runs the default decode path: in-op qkv projection (GLM_QKV_INOP), in-op absorb "
             "(GLM_QKV_ABSORB), flash_mqa (GLM_FLASH_MQA) and the grouped W_uv (GLM_UV_GROUPED)"
         )
-        assert tokens * self.heads <= TILE, "the MQA query keeps every token's heads in one tile row"
+        assert tokens * self.heads <= 2 * TILE, "the MQA query holds every token's heads in at most two tile rows"
         if self.own_indexer:
             assert (
                 self.idx_q_split and IDX_GATHER and not self.idx_select_fused
