@@ -5,6 +5,7 @@
 #include "impl/buffers/idle_eth_l1_arena.hpp"
 
 #include <algorithm>
+#include <optional>
 
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -12,6 +13,7 @@
 #include <tt_stl/assert.hpp>
 
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/buffers/l1_first_fit.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include "llrt/rtoptions.hpp"
 
@@ -50,17 +52,9 @@ std::shared_ptr<IdleEthL1Allocation> IdleEthL1Arena::allocate(
         }
     }
     std::ranges::sort(taken, {}, &LiveRange::base);
-    DeviceAddr candidate = tt::align(base_, alignment);
-    for (const LiveRange& range : taken) {
-        if (range.base >= candidate + aligned_size) {
-            break;
-        }
-        if (candidate < range.base + range.size) {
-            candidate = tt::align(range.base + range.size, alignment);
-        }
-    }
+    const std::optional<DeviceAddr> fit = l1_first_fit(taken, base_, base_ + size_, aligned_size, alignment);
     TT_FATAL(
-        candidate + aligned_size <= base_ + size_,
+        fit.has_value(),
         "Idle Ethernet L1 full: {} B (aligned {} B) on {} core(s) of chip {} do not fit in [0x{:x}, 0x{:x})",
         size,
         aligned_size,
@@ -68,6 +62,7 @@ std::shared_ptr<IdleEthL1Allocation> IdleEthL1Arena::allocate(
         cores.front().chip,
         base_,
         base_ + size_);
+    const DeviceAddr candidate = *fit;
     for (const IdleEthCore& core : cores) {
         auto& ranges = live_[core];
         ranges.insert(std::ranges::lower_bound(ranges, candidate, {}, &LiveRange::base), {candidate, aligned_size, {}});

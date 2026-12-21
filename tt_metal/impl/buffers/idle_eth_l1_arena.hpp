@@ -21,6 +21,7 @@
 #include <vector>
 
 #include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-umd/types/cluster_descriptor_types.hpp>
 
 namespace tt::llrt {
@@ -34,8 +35,6 @@ namespace distributed {
 class MeshCoordinate;
 class MeshDevice;
 }  // namespace distributed
-
-using DeviceAddr = std::uint64_t;
 
 // A logical idle Ethernet core of one chip.
 struct IdleEthCore {

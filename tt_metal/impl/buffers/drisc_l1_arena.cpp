@@ -5,10 +5,13 @@
 #include "impl/buffers/drisc_l1_arena.hpp"
 
 #include <algorithm>
+#include <optional>
+#include <ranges>
 
 #include <tt-metalium/utils/math.hpp>
 #include <tt_stl/assert.hpp>
 
+#include "impl/buffers/l1_first_fit.hpp"
 #include "impl/context/metal_context.hpp"
 #include "impl/context/metal_env_accessor.hpp"
 
@@ -52,29 +55,21 @@ std::shared_ptr<DriscL1Allocation> DriscL1Arena::allocate_on(const CoreCoord& co
 
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // First-fit over the ranges on this core; ranges on other cores may share addresses. live_ is
-    // sorted ascending by base, so a single forward pass that steps past every overlap lands on the
-    // lowest free candidate.
-    DeviceAddr candidate = tt::align(zone_begin, alignment);
-    for (const LiveRange& range : live_) {
-        if (!same_l1(range.core, core)) {
-            continue;
-        }
-        if (range.base >= candidate + aligned_size) {
-            break;  // sorted: this and every later range start above the candidate window
-        }
-        if (candidate < range.base + range.size) {
-            candidate = tt::align(range.base + range.size, alignment);
-        }
-    }
-    if (candidate + aligned_size <= zone_end) {
+    // First-fit over the ranges on this core; ranges on other cores may share addresses.
+    const std::optional<DeviceAddr> candidate = l1_first_fit(
+        live_ | std::views::filter([&](const LiveRange& range) { return same_l1(range.core, core); }),
+        zone_begin,
+        zone_end,
+        aligned_size,
+        alignment);
+    if (candidate.has_value()) {
         auto insert_it =
-            std::lower_bound(live_.begin(), live_.end(), candidate, [](const LiveRange& range, DeviceAddr val) {
+            std::lower_bound(live_.begin(), live_.end(), *candidate, [](const LiveRange& range, DeviceAddr val) {
                 return range.base < val;
             });
-        live_.insert(insert_it, LiveRange{candidate, aligned_size, core});
+        live_.insert(insert_it, LiveRange{*candidate, aligned_size, core});
         return std::shared_ptr<DriscL1Allocation>(
-            new DriscL1Allocation(weak_from_this(), candidate, aligned_size, core));
+            new DriscL1Allocation(weak_from_this(), *candidate, aligned_size, core));
     }
 
     TT_THROW(
