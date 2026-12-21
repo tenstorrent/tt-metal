@@ -5,7 +5,9 @@
 #pragma once
 
 #include <map>
+#include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
@@ -49,7 +51,21 @@ std::vector<PerimeterPort> perimeter_ports(
     const MeshGraph& mesh_graph,
     Topology topology);
 
-std::vector<Port> ports_from_perimeter(const std::vector<PerimeterPort>& perimeter);
+// Renumbers each side's perimeter planes: its live links first, in channel order, then its down ones. An inter-domain
+// link's plane isn't fixed by the hardware, so a down link never holds a plane below a live one. The result is sorted by
+// (node, direction, plane).
+void number_live_planes_first(std::vector<PerimeterPort>& perimeter);
+
+// Each down perimeter link's relay plane, (node, direction, plane) -> plane: on each side, the down planes in order
+// relay into the live ones in order, and once each live one takes a relay, into the down ones that relay before them
+// (a chain that ends at a live link). A side with no live link has none.
+std::map<std::tuple<FabricNodeId, RoutingDirection, uint32_t>, uint32_t> relay_planes(
+    const std::vector<PerimeterPort>& perimeter);
+
+// A port for each perimeter link, live or relaying (Z excluded). With domain_ports, a down link on a plane its chip
+// doesn't route on is left out.
+std::vector<Port> ports_from_perimeter(
+    const std::vector<PerimeterPort>& perimeter, const std::vector<Port>& domain_ports = {});
 
 // A port the control plane does not know, and its eth channel.
 struct ChannelPort {
@@ -61,9 +77,15 @@ struct ChannelPort {
 std::vector<ChannelPort> ports_from_domain_links(
     const std::vector<DomainLink>& links, const std::vector<Port>& ports, const MeshGraph& mesh_graph);
 
-// Stops when a chip has more routing planes toward one domain neighbour than another: VC2 needs a router on every plane
-// in each of its directions (a plane-count mismatch is the routing-plane-mismatch feature's).
-void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain);
+// The ports, less any on a domain edge beyond the first `planes`: VC2 routes the domain on the control plane's routing
+// planes, and a link beyond them (an untrimmed Z) carries nothing. Without a count (no N/S/E/W router) all stay.
+std::vector<Port> on_vc2_planes(
+    const std::vector<Port>& ports, const InterDomainMesh& domain, std::optional<size_t> planes);
+
+// Stops unless every chip has planes 0..planes-1, and no others, in each of its domain directions: VC2 routes the
+// domain on the control plane's routing planes, so every one needs a router that way. Without a count, a chip needs
+// the same number of planes in each of its domain directions.
+void check_vc2_planes(const std::vector<Port>& ports, const InterDomainMesh& domain, std::optional<size_t> planes);
 
 // Each port on one of the domain's edges, by its direction in the domain: where VC2 forwards.
 std::map<std::pair<FabricNodeId, RoutingDirection>, RoutingDirection> vc2_directions(

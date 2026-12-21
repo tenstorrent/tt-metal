@@ -15,6 +15,7 @@
 namespace ckernel {
 namespace sfpu {
 
+template <bool HANDLE_ZERO = true>
 sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
     // Normalize base to calculation range
     sfpi::vFloat x = setexp(base, 127);  // set exp to exp bias (put base in range of 1-2)
@@ -31,8 +32,10 @@ sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
     sfpi::vFloat log_result = expf * vConstLn2 + series_result;  // exp correction: ln(1+x) + exp*ln(2)
 
     // Base case when input is 0. ln(0) = -inf
-    v_if(base == 0.0f) { log_result = -std::numeric_limits<float>::infinity(); }
-    v_endif;
+    if constexpr (HANDLE_ZERO) {
+        v_if(base == 0.0f) { log_result = -std::numeric_limits<float>::infinity(); }
+        v_endif;
+    }
 
     return log_result;
 }

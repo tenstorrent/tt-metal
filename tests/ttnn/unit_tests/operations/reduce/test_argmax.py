@@ -622,6 +622,26 @@ def test_argmax_nan_and_signed_zero_matches_torch(device, values, dtype, layout,
 
 @pytest.mark.merge_gate
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("layout", [ttnn.ROW_MAJOR_LAYOUT, ttnn.TILE_LAYOUT])
+@pytest.mark.parametrize("shape, dim", [((40, 33), -2), ((40, 64), -2), ((3, 40, 64), 0), ((2, 5, 32, 64), 1)])
+def test_argmax_nan_matches_torch_on_every_path(device, shape, dim, layout, dtype):
+    """A NaN wins and the first NaN wins, whichever path (NC or last-two-dims) the shape and layout pick."""
+    x = torch.rand(shape, generator=torch.Generator().manual_seed(0)).to(dtype)
+    xm = x.movedim(dim, 0)
+    col = lambda j: (0,) * (xm.dim() - 2) + (j,)  # output element [0, ..., 0, j]
+    xm[(1, *col(0))] = float("nan")
+    xm[(2, *col(1))] = float("nan")
+    xm[(1, *col(2))] = float("nan")
+    xm[(-1, *col(0))] = float("nan")  # a later NaN must not replace the first
+
+    ttnn_t = ttnn.from_torch(x, device=device, layout=layout)
+    got = ttnn.to_torch(ttnn.from_device(ttnn.argmax(ttnn_t, dim=dim))).to(torch.int32)
+    ref = torch.argmax(x, dim=dim)
+    assert_equal(ref, got.reshape(ref.shape))
+
+
+@pytest.mark.merge_gate
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("early, late", [(16, 64), (32, 64)])
 @pytest.mark.parametrize("base, lo, hi", [("1.0", "-nan", "+nan"), ("-1.0", "-0", "+0")])
 def test_argmax_reduce_all_first_index_wins_across_cores(device, dtype, early, late, base, lo, hi):

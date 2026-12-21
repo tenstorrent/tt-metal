@@ -5,7 +5,7 @@
 combine_snap 2^-14 (the combine's sum is order-independent, so a token's rows are bit-comparable across routings).
 
 A padded chunk comes as main's chunked-prefill metadata scalars (actual_start, actual_end) and is laid out as main's
-KV-pad-aware rotated layout over the SP rows (moe_padding_config's writer): main_row_real below is a host port of its
+KV-pad-aware rotated layout over the SP rows. main_row_real below is a host port of the planner’s
 closed form, checked against the layout's positions. Each SP row's real rows are a prefix; TP chip p of the row owns
 its rows p S ... Padding rows are one repeated row (decode via prefill / the last chunk: every padding row is the same
 token's embedding, so all of them pick the same experts). With (actual_start, actual_end), chunk aligned or not:
@@ -26,8 +26,6 @@ median of op_checks.PERF_RUNS (5) replays, the forward and each program against 
 PADDING_US (a run without its baselines logs its numbers with a reminder to add them)."""
 
 import os
-import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -36,9 +34,7 @@ from loguru import logger
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe_block.flat_gather import flat_weights_module
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import MoEBlock, MoEBlockWeights
-
-sys.path.insert(0, str(Path(__file__).resolve().parents[5] / "tests/ttnn/unit_tests/operations/experimental/moe_block"))
-from op_checks import PERF_RUNS, assert_no_perf_failures, perf_failure  # noqa: E402
+from tt_py_test_utils_common.moe_block_op_checks import PERF_RUNS, assert_no_perf_failures, perf_failure
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -168,7 +164,7 @@ def _x(mesh, rows, host=False):
 
 
 def main_row_real(start, end, sp, tpc, my):
-    """moe_padding_config's writer (origin/main): SP row my's real rows under the KV-pad-aware rotated layout"""
+    """SP row my's real rows under the KV-pad-aware rotated layout"""
     pc = lambda e, b, n: 0 if e <= b else min(e - b, n)  # noqa: E731
     chunk = sp * tpc
     slab, bchip, boff = start // chunk, (start // tpc) % sp, start % tpc
