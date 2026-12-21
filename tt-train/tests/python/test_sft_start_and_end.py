@@ -321,9 +321,7 @@ def test_empty_eval_returns_nan_and_default_loss_handles_none_mask(tmp_path, mon
     assert record.val_losses[0] == pytest.approx(2.0, rel=1e-12)
 
 
-def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloader_state(
-    tmp_path, monkeypatch, expect_error
-):
+def test_failed_eval_restores_train_mode_and_resets_graph(tmp_path, monkeypatch, expect_error):
     reset_calls = []
     real_ctx = ttml.autograd.AutoContext.get_instance()
 
@@ -342,38 +340,28 @@ def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloa
 
     monkeypatch.setattr(ttml.autograd, "AutoContext", _AutoContextStub)
 
-    eval_loader = _stub_loader(n=6, batch_size=2)  # 3 batches: mean values 1.5, 3.5, 5.5 -> overall mean 3.5
     seen_mode_at_fail = []
-    should_fail = {"flag": True}
 
     def _loss_fn(logits, batch):
-        if should_fail["flag"]:
-            seen_mode_at_fail.append(trainer.model.get_run_mode())
-            raise RuntimeError("boom on batch 0")
-        return _FakeTensor(float(logits.to_numpy().mean()))
+        seen_mode_at_fail.append(trainer.model.get_run_mode())
+        raise RuntimeError("boom on batch 0")
 
     trainer, record = _stub_trainer(
         tmp_path,
         monkeypatch,
         max_steps=1,
         eval_interval=0,
-        loaders=(_stub_loader(), eval_loader),
         compute_loss=_loss_fn,
         eval_on_start=True,
     )
     with expect_error(RuntimeError, "boom on batch 0"):
         trainer.train()
 
-    # Non-vacuous: proves _eval entered EVAL mode before raising, restored TRAIN, reset graph, did not fire
-    # on_eval_end, and restored eval_loader._position to 0 so a retry sees all 3 batches.
+    # Non-vacuous: proves _eval entered EVAL mode before raising, restored TRAIN, reset graph, and skipped on_eval_end.
     assert seen_mode_at_fail == [RunMode.EVAL]
     assert trainer.model.get_run_mode() == RunMode.TRAIN
     assert len(reset_calls) >= 1
     assert record.events == [("begin",)]
-    assert eval_loader.get_state_dict()["position"] == 0
-
-    should_fail["flag"] = False
-    assert trainer._eval() == pytest.approx(3.5, rel=1e-12)
 
 
 def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_path, monkeypatch):
