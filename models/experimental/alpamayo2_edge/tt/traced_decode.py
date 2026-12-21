@@ -7,7 +7,6 @@ import torch
 import ttnn
 from models.experimental.alpamayo2_edge.tt.positions import TtDecodePositions
 from models.experimental.alpamayo2_edge.tt.text.model import TtLanguageModel
-from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_MEMORY_CONFIG
 from models.experimental.alpamayo2_edge.tt.text.rope import TtDecodeRope
 from models.experimental.alpamayo2_edge.tt.text.sampling import TtTokenSampler
 from models.experimental.alpamayo2_edge.tt.trace import PendingTokens, StepOutputs, TtTrace
@@ -38,7 +37,7 @@ class TtTracedDecode:
         self.trace = TtTrace(device, self._step)
 
     def _step(self) -> StepOutputs:
-        x = self.model.embed(self.sampler.token, DECODE_MEMORY_CONFIG)
+        x = self.model.embed(self.sampler.token, self.model.residual_memory_config)
         positions = self.positions
         logits = self.model.decode(x, *self.rope.decode_tables(positions.rope_position), positions.cache_index)
         at_anchor = positions.at_anchor()

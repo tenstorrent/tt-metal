@@ -19,6 +19,7 @@ from models.experimental.alpamayo2_edge.tt.model_config import (
     TILE,
     MatmulPrecision,
     largest_divisor,
+    matmul_compute_config,
     sdpa_program_config,
     sharded_norm_program_config,
 )
@@ -46,6 +47,8 @@ SDPA_PREFILL_K_CHUNK = 256
 # Rows per page when the chunked SDPA reads a layer's contiguous cache as a paged one
 # (``TtLayerKVCache``): one KV head's run of rows, so the cache length must be a multiple of it.
 KV_PAGE_ROWS = 256
+# The decode attention's key chunk over a bf8 cache; the cache length must be a multiple of it.
+SDPA_DECODE_BF8_K_CHUNK = 512
 
 
 def prefill_chunk_rows(prefill: MatmulPrecision) -> int:
@@ -121,13 +124,13 @@ DECODE_MLP_CORES = 32
 DECODE_QKV_MATMUL = DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=4, in0_block_w=2)
 DECODE_O_PROJ_MATMUL = DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=2, in0_block_w=2)
 DECODE_FC1_MATMUL = DecodeMatmulConfig(
-    input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=4, in0_block_w=1, output_cores=DECODE_MLP_CORES
+    input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=4, in0_block_w=2, output_cores=DECODE_MLP_CORES
 )
 
 
 def decode_fc2_matmul(weights: ttnn.DataType) -> DecodeMatmulConfig:
     if weights == ttnn.bfloat4_b:
-        # Measured fastest reading the intermediate from the residual's cores, at LoFi with bf16 accumulation.
+        # Measured fastest reading the intermediate from the residual's cores, at LoFi.
         return DecodeMatmulConfig(input_cores=DECODE_RESIDUAL_CORES, workers_per_bank=2, in0_block_w=4)
     return DecodeMatmulConfig(
         input_cores=DECODE_MLP_CORES, workers_per_bank=3, in0_block_w=2, output_cores=DECODE_RESIDUAL_CORES
@@ -198,21 +201,38 @@ def sdpa_prefill_program_config(device, exp_approx: bool):
     return sdpa_program_config(device, SDPA_PREFILL_Q_CHUNK, SDPA_PREFILL_K_CHUNK, exp_approx=exp_approx)
 
 
-def decode_heads_memory_config(head_dim: int):
+def decode_heads_memory_config(head_dim: int, core: tuple[int, int] = (0, 0)):
     """One token's heads ``[1, 1, padded heads, head_dim]``, height-sharded on one core, as the decode
     head, rotary and cache-update ops take them."""
-    return ttnn.create_sharded_memory_config(
-        shape=(TILE, head_dim),
-        core_grid=ttnn.CoreGrid(y=1, x=1),
-        strategy=ttnn.ShardStrategy.HEIGHT,
-        orientation=ttnn.ShardOrientation.ROW_MAJOR,
-        use_height_and_width_as_shard_shape=True,
+    x, y = core
+    return ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+        ttnn.BufferType.L1,
+        ttnn.ShardSpec(
+            ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(x, y), ttnn.CoreCoord(x, y))}),
+            (TILE, head_dim),
+            ttnn.ShardOrientation.ROW_MAJOR,
+        ),
     )
+
+
+def decode_fc1_output_dtype(decode: MatmulPrecision) -> ttnn.DataType:
+    """The decode MLP intermediate's dtype: bf8 at bf16 accumulation, which halves what each of fc2's DRAM-bank
+    workers reads of it; bf16 otherwise."""
+    return ttnn.bfloat16 if decode.fp32_accumulation else ttnn.bfloat8_b
+
+
+def decode_linear_compute_config(device, decode: MatmulPrecision):
+    """The decode matmuls accumulate in fp32 at either accumulation setting: bound by reading their weights, they
+    measure faster with it on a P100 than without."""
+    return matmul_compute_config(device, decode.fidelity, fp32_accumulation=True)
 
 
 def sdpa_decode_program_config(device, cache_dtype: ttnn.DataType, exp_approx: bool):
     if cache_dtype == ttnn.bfloat8_b:
-        # Measured faster on a P100 than the op's own choice over a bf8 cache.
-        return sdpa_program_config(device, 0, 256, exp_approx=exp_approx)
+        # Measured fastest on a P100 over a bf8 cache.
+        return sdpa_program_config(
+            device, 0, SDPA_DECODE_BF8_K_CHUNK, exp_approx=exp_approx, max_cores_per_head_batch=4
+        )
     # Zero chunk sizes let the op pick them for the cache length.
     return sdpa_program_config(device, 0, 0, exp_approx=exp_approx)

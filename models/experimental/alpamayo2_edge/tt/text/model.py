@@ -18,6 +18,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_MEMORY_CONFIG,
     LM_HEAD_CHUNKS,
     PREFILL_MEMORY_CONFIG,
+    SDPA_DECODE_BF8_K_CHUNK,
     decode_norm_kwargs,
     decode_residual_memory_config,
     lm_head_matmul,
@@ -67,6 +68,10 @@ class TtLanguageModel(LightweightModule):
             )
             for i in range(LM_HEAD_CHUNKS)
         ]
+        assert precision.kv_cache != ttnn.bfloat8_b or max_cache_len % SDPA_DECODE_BF8_K_CHUNK == 0, (
+            f"a {max_cache_len}-row bf8 cache does not split into the decode attention's "
+            f"{SDPA_DECODE_BF8_K_CHUNK}-row key chunks"
+        )
         self.caches = [TtLayerKVCache(device, config, max_cache_len, precision.kv_cache) for _ in range(config.layers)]
         self.chunk_rows = prefill_chunk_rows(precision.prefill)
         # Converted on the host first: ``as_tensor`` straight to the device stalls on a row-major table this large.
@@ -136,16 +141,12 @@ class TtLanguageModel(LightweightModule):
         rows = []
         for chunk in self.lm_head:
             logits = chunk(sharded)
-            interleaved = ttnn.sharded_to_interleaved(logits, DECODE_MEMORY_CONFIG)
-            ttnn.deallocate(logits)
             rows.append(
                 ttnn.untilize_with_unpadding(
-                    interleaved,
-                    output_tensor_end=(0, 0, logit_rows - 1, chunk.n - 1),
-                    memory_config=DECODE_MEMORY_CONFIG,
+                    logits, output_tensor_end=(0, 0, logit_rows - 1, chunk.n - 1), memory_config=DECODE_MEMORY_CONFIG
                 )
             )
-            ttnn.deallocate(interleaved)
+            ttnn.deallocate(logits)
         ttnn.deallocate(sharded)
         row = ttnn.concat(rows, dim=-1, memory_config=ttnn.DRAM_MEMORY_CONFIG)
         for chunk_row in rows:
@@ -194,12 +195,17 @@ class TtLanguageModel(LightweightModule):
         return self._head_logits(last_sharded, logit_rows)
 
     def decode(self, x, cos, sin, trans_mat, cache_index) -> ttnn.Tensor:
-        """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]`` at ``cache_index``. Consumes ``x``.
+        """Writes the token in row 0 of ``x`` ``[1, 1, DECODE_ROWS, hidden]``, L1 interleaved or sharded as
+        ``residual_memory_config``, at ``cache_index``. Consumes ``x``.
 
         Returns the logits after the token, ``[1, 1, 1, vocab]`` row-major in DRAM.
         """
-        residual = ttnn.interleaved_to_sharded(x, self.residual_memory_config)
-        ttnn.deallocate(x)
+        if x.is_sharded():
+            assert x.memory_config() == self.residual_memory_config, f"input sharded as {x.memory_config()}"
+            residual = x
+        else:
+            residual = ttnn.interleaved_to_sharded(x, self.residual_memory_config)
+            ttnn.deallocate(x)
         for layer, cache in zip(self.layers, self.caches):
             residual = layer.forward_decode(residual, cos, sin, trans_mat, cache_index, cache)
         return self._head_logits(residual)

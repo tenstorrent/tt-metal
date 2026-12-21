@@ -131,7 +131,8 @@ class TtDecodeRope:
         return ttnn.from_torch(torch.full((1, DECODE_ROWS), position, dtype=torch.int32), dtype=ttnn.uint32)
 
     def rows(self, positions: ttnn.Tensor, memory_config=None) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """``cos``, ``sin`` ``[1, 1, n, head_dim]`` of uint32 ``positions`` ``[1, n]``, interleaved."""
+        """``cos``, ``sin`` ``[1, 1, n, head_dim]`` of uint32 ``positions`` ``[1, n]``, in ``memory_config``,
+        interleaved by default."""
 
         def lookup(table):
             rows = ttnn.embedding(positions, table, layout=ttnn.TILE_LAYOUT, memory_config=memory_config)
@@ -142,8 +143,5 @@ class TtDecodeRope:
     def decode_tables(self, position: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor, ttnn.Tensor]:
         """``cos``, ``sin`` ``[1, 1, DECODE_ROWS, head_dim]`` of ``host_position``'s layout, sharded like the
         decode heads, and ``decode_trans_mat``."""
-        sharded = []
-        for rows in self.rows(position):
-            sharded.append(ttnn.to_memory_config(rows, decode_heads_memory_config(self.head_dim)))
-            ttnn.deallocate(rows)
-        return (*sharded, self.decode_trans_mat)
+        cos, sin = self.rows(position, decode_heads_memory_config(self.head_dim))
+        return cos, sin, self.decode_trans_mat

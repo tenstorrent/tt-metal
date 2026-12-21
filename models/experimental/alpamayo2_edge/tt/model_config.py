@@ -54,8 +54,10 @@ class Precision:
 
     The text prefill's and the expert's fidelity also sets their attention's. A block's accumulation also sets its
     rotary's and the vision tower's LayerNorms'; the text prefill's and decode step's sets whether their attention
-    takes the approximate exponential (at bf16 accumulation), and the prefill's picks the dtype of fc1's and the
-    output projection's outputs (``prefill_output_dtype``).
+    takes the approximate exponential (at bf16 accumulation), the prefill's picks the dtype of fc1's and the
+    output projection's outputs (``prefill_output_dtype``) and the decode step's that of fc1's output
+    (``decode_fc1_output_dtype``). The decode step's matmuls themselves accumulate in fp32 at either setting
+    (``decode_linear_compute_config``).
 
     bf16 accumulation doubles the output tiles the destination register holds and, with bf8 activations, halves
     the matmuls' buffers, so each block's model_config picks larger blocks for it.
@@ -177,13 +179,18 @@ def largest_divisor(n: int, limit: int) -> int:
     return max(d for d in range(1, limit + 1) if n % d == 0)
 
 
-def sdpa_program_config(device, q_chunk: int, k_chunk: int, exp_approx: bool = False) -> ttnn.SDPAProgramConfig:
-    """On the whole grid; zero chunk sizes let the decode op pick them for the cache length."""
+def sdpa_program_config(
+    device, q_chunk: int, k_chunk: int, exp_approx: bool = False, max_cores_per_head_batch: int = 16
+) -> ttnn.SDPAProgramConfig:
+    """On the whole grid; zero chunk sizes let the decode op pick them for the cache length.
+    ``max_cores_per_head_batch`` bounds the decode op's cores that split one KV head's cache rows; 16 is the op's
+    default."""
     return ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
         q_chunk_size=q_chunk,
         k_chunk_size=k_chunk,
         exp_approx_mode=exp_approx,
+        max_cores_per_head_batch=max_cores_per_head_batch,
     )
 
 

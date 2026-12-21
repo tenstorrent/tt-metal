@@ -20,8 +20,16 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import DECODE_ROWS,
 
 
 class TtDecodeLinear(LightweightModule):
-    def __init__(self, device, weight, config: DecodeMatmulConfig, dtype: ttnn.DataType, compute_config):
-        """``weight`` is ``[in, out]``, stored in ``dtype``."""
+    def __init__(
+        self,
+        device,
+        weight,
+        config: DecodeMatmulConfig,
+        dtype: ttnn.DataType,
+        compute_config,
+        output_dtype: ttnn.DataType = ttnn.bfloat16,
+    ):
+        """``weight`` is ``[in, out]``, stored in ``dtype``; the output is ``output_dtype``."""
         super().__init__()
         self.k, self.n = weight.shape
         output_cores = config.output_cores or config.input_cores
@@ -49,6 +57,7 @@ class TtDecodeLinear(LightweightModule):
         self.input_memory_config = width_sharded_memory_config(device, self.k, config.input_cores)
         self.program_config = config.program_config(DECODE_ROWS, self.n)
         self.compute_config = compute_config
+        self.output_dtype = output_dtype
 
     def forward(self, x):
         """``x`` ``[1, 1, DECODE_ROWS, in]``, L1 interleaved or already sharded as ``input_memory_config``;
@@ -66,6 +75,7 @@ class TtDecodeLinear(LightweightModule):
             memory_config=ttnn.L1_WIDTH_SHARDED_MEMORY_CONFIG,
             program_config=self.program_config,
             compute_kernel_config=self.compute_config,
+            dtype=self.output_dtype,
         )
         if sharded is not x:
             ttnn.deallocate(sharded)

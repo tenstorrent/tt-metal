@@ -10,7 +10,9 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     DECODE_FC1_MATMUL,
     PREFILL_MEMORY_CONFIG,
     check_fc1_pass_fits,
+    decode_fc1_output_dtype,
     decode_fc2_matmul,
+    decode_linear_compute_config,
     prefill_fc1_matmul,
     prefill_fc2_matmul,
     prefill_grid,
@@ -31,9 +33,16 @@ class TtTextMLP(LightweightModule):
         # Prefill and decode each keep their own copy of the weights, as in TtTextAttention.
         self.fc1 = as_weight(fc1, device)
         self.fc2 = as_weight(fc2, device)
-        decode_compute = precision.decode.compute_config(device)
+        decode_compute = decode_linear_compute_config(device, precision.decode)
+        self.fc1_decode = TtDecodeLinear(
+            device,
+            fc1,
+            DECODE_FC1_MATMUL,
+            precision.decode_weights,
+            decode_compute,
+            output_dtype=decode_fc1_output_dtype(precision.decode),
+        )
         fc2_config = decode_fc2_matmul(precision.decode_weights)
-        self.fc1_decode = TtDecodeLinear(device, fc1, DECODE_FC1_MATMUL, precision.decode_weights, decode_compute)
         self.fc2_decode = TtDecodeLinear(device, fc2, fc2_config, precision.decode_weights, decode_compute)
         # fc1 writes the intermediate on DECODE_FC1_MATMUL's output cores; fc2 may read it from others.
         self.reshard_fc2_input = fc2_config.input_cores != DECODE_FC1_MATMUL.output_cores

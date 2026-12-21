@@ -17,6 +17,7 @@ from models.experimental.alpamayo2_edge.tt.text.model_config import (
     PREFILL_O_PROJ_MATMUL,
     PREFILL_QKV_MATMUL,
     decode_heads_memory_config,
+    decode_linear_compute_config,
     sdpa_decode_program_config,
     prefill_grid,
     prefill_output_dtype,
@@ -50,7 +51,7 @@ class TtTextAttention(LightweightModule):
         o_proj = linear_weight(state_dict, f"{prefix}o_proj")
         self.qkv = as_weight(qkv, device)
         self.o_proj = as_weight(o_proj, device)
-        decode_compute = precision.decode.compute_config(device)
+        decode_compute = decode_linear_compute_config(device, precision.decode)
         self.qkv_decode = TtDecodeLinear(device, qkv, DECODE_QKV_MATMUL, precision.decode_weights, decode_compute)
         self.o_proj_decode = TtDecodeLinear(
             device, o_proj, DECODE_O_PROJ_MATMUL, precision.decode_weights, decode_compute
@@ -136,9 +137,7 @@ class TtTextAttention(LightweightModule):
         """``x`` ``[1, 1, DECODE_ROWS, hidden]`` holds the token in row 0, sharded as the decode residual, as is
         the output; ``cos``, ``sin``, ``trans_mat`` from ``TtDecodeRope.decode_tables``; ``cache_index`` is an
         int32 device tensor ``[1]``. Does not consume ``x``."""
-        qkv_sharded = self.qkv_decode(x)
-        qkv = ttnn.sharded_to_interleaved(qkv_sharded, DECODE_MEMORY_CONFIG)
-        ttnn.deallocate(qkv_sharded)
+        qkv = self.qkv_decode(x)
         # One user: the decode head ops treat rows as users.
         qkv = ttnn.reshape(qkv, (1, 1, 1, qkv.shape[-1]), (1, 1, qkv.shape[-2], qkv.shape[-1]))
         heads_memory_config = decode_heads_memory_config(self.head_dim)
@@ -154,10 +153,14 @@ class TtTextAttention(LightweightModule):
         )
         ttnn.deallocate(q)
         ttnn.deallocate(k)
-        ttnn.experimental.paged_update_cache(cache.keys, k_rot, update_idxs_tensor=cache_index)
-        ttnn.experimental.paged_update_cache(cache.values, v, update_idxs_tensor=cache_index)
-        ttnn.deallocate(k_rot)
+        # The fused update writes both caches in one op and takes the keys and values from different cores.
+        v_moved = ttnn.to_memory_config(v, decode_heads_memory_config(self.head_dim, core=(1, 0)))
         ttnn.deallocate(v)
+        ttnn.experimental.paged_fused_update_cache(
+            cache.keys, k_rot, cache.values, v_moved, update_idxs_tensor=cache_index
+        )
+        ttnn.deallocate(k_rot)
+        ttnn.deallocate(v_moved)
         attn = ttnn.transformer.scaled_dot_product_attention_decode(
             q_rot,
             cache.keys,
@@ -174,8 +177,8 @@ class TtTextAttention(LightweightModule):
         ttnn.deallocate(attn)
         concat = ttnn.experimental.nlp_concat_heads_decode(attn_sharded, num_heads=self.num_heads)
         ttnn.deallocate(attn_sharded)
-        concat_interleaved = ttnn.sharded_to_interleaved(concat, DECODE_MEMORY_CONFIG)
+        o_proj_input = ttnn.to_memory_config(concat, self.o_proj_decode.input_memory_config)
         ttnn.deallocate(concat)
-        out = self.o_proj_decode(concat_interleaved)
-        ttnn.deallocate(concat_interleaved)
+        out = self.o_proj_decode(o_proj_input)
+        ttnn.deallocate(o_proj_input)
         return out
