@@ -40,11 +40,17 @@ class Reduce:
     Wt: int = 1
     units: int = 4  # a multiple of threads
     post: object = None  # None, ("mul", factor) or "recip"
+    unpack_to_dest: bool = False  # float32 input only: unpack `in` straight to DEST rather than to the source registers
 
     @property
     def sfpu_path(self):
-        """Whether the helper reduces on the SFPU: on Quasar, bfloat16 MIN over rows or columns."""
-        return self.dim != "REDUCE_SCALAR" and self.dtype == ttnn.bfloat16 and self.pool == "MIN"
+        """Whether the helper reduces on the SFPU: on Quasar, bfloat16 MIN, and float32 SUM, MAX or MIN in Accurate mode,
+        over rows or columns."""
+        if self.dim == "REDUCE_SCALAR":
+            return False
+        if self.dtype == ttnn.bfloat16:
+            return self.pool == "MIN"
+        return self.fp32_mode == "Accurate" and self.pool in ("SUM", "MAX", "MIN")
 
     @property
     def col_chunk(self):
@@ -159,8 +165,12 @@ def run(device, case, x):
         hw_config=E.ComputeHardwareConfig(
             enable_32_bit_dest=True,
             double_buffer_dest=True,
-            # A float32 ring needs an explicit choice; the reduce unpacks its input to the source registers.
-            unpack_modes={"in": E.UnpackMode.UnpackToSrc} if case.dtype == ttnn.float32 else {},
+            # A float32 ring needs an explicit choice. Only the SFPU path's copies can take it straight to DEST.
+            unpack_modes=(
+                {"in": E.UnpackMode.UnpackToDest if case.unpack_to_dest else E.UnpackMode.UnpackToSrc}
+                if case.dtype == ttnn.float32
+                else {}
+            ),
         ),
         num_threads=threads,
         compiler_options=E.KernelSpec.CompilerOptions(defines=compute_defines),

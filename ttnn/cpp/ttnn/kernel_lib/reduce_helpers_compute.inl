@@ -90,18 +90,13 @@ ALWI void sfpu_reduce_min_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
 }
 
 // SFPU cross-tile add. Int32 and UInt32 use add_int_tile; Float32 uses add_binary_tile for
-// accurate fp32 accumulation. add_binary_tile is unavailable on Quasar, so guard
-// it with ARCH_QUASAR to avoid template lookup failures.
+// accurate fp32 accumulation.
 template <DataFormat format>
 ALWI void sfpu_reduce_sum_fold_init() {
     if constexpr (is_int_reduce_format(format)) {
         add_int_tile_init();
     } else {
-#ifndef ARCH_QUASAR
         add_binary_tile_init();
-#else
-        static_assert(is_int_reduce_format(format), "Accurate fp32 SFPU reduce is not supported on Quasar");
-#endif
     }
 }
 
@@ -110,11 +105,7 @@ ALWI void sfpu_reduce_sum_fold_tile(uint32_t a, uint32_t b, uint32_t out) {
     if constexpr (is_int_reduce_format(format)) {
         add_int_tile<format>(a, b, out);
     } else {
-#ifndef ARCH_QUASAR
         add_binary_tile(a, b, out);
-#else
-        static_assert(is_int_reduce_format(format), "Accurate fp32 SFPU reduce is not supported on Quasar");
-#endif
     }
 }
 
@@ -131,15 +122,35 @@ ALWI void sfpu_reduce_fold_init() {
     }
 }
 
+// copy_tile for the helper's copies into DST. On Quasar a kernel with an operand unpacked to Dest (UnpackToDestEn)
+// sends the copy of an operand that fits (llk_operands.h operand_fits_unpack_to_dest) straight to Dest, and that copy
+// needs a loan of the Dest section from MATH, or math reads Dest before the unpack lands. This is how an accurate
+// Float32 reduce reads its input without truncating it to tf32 in SrcA. The unpack dst-format table is generated for
+// the UNPACK and MATH TRISCs only; the loan does nothing on PACK.
+ALWI void reduce_copy_tile(uint32_t cb_id, uint32_t tile_idx, uint32_t dst_idx) {
+#if defined(ARCH_QUASAR) && (defined(TRISC_UNPACK) || defined(TRISC_MATH))
+    const bool unpacks_to_dest = UnpackToDestEn && operand_fits_unpack_to_dest(cb_id);
+#else
+    constexpr bool unpacks_to_dest = false;
+#endif
+    if (unpacks_to_dest) {
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>();
+    }
+    copy_tile(cb_id, tile_idx, dst_idx);
+    if (unpacks_to_dest) {
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
+    }
+}
+
 // Copy one input tile into DST and fold into the running accumulator (first tile seeds dst_idx
 // directly). Fold op is selected by pool_type: MAX -> running max, MIN -> running min, SUM -> running sum.
 template <PoolType pool_type, DataFormat format>
 ALWI void sfpu_copy_and_fold(
     uint32_t input_cb_id, uint32_t tile_idx, uint32_t dst_idx, uint32_t work_dst, bool is_first_tile) {
     if (is_first_tile) {
-        copy_tile(input_cb_id, tile_idx, dst_idx);
+        reduce_copy_tile(input_cb_id, tile_idx, dst_idx);
     } else {
-        copy_tile(input_cb_id, tile_idx, work_dst);
+        reduce_copy_tile(input_cb_id, tile_idx, work_dst);
         if constexpr (pool_type == PoolType::SUM) {
             sfpu_reduce_sum_fold_tile<format>(dst_idx, work_dst, dst_idx);
         } else if constexpr (pool_type == PoolType::MIN) {
@@ -268,7 +279,7 @@ ALWI void reload_accumulator_if_needed(
                 /*transpose_of_faces=*/0,
                 /*transpose_within_16x16_face=*/reload_within_face_transpose ? 1u : 0u);
             for (uint32_t tile = 0; tile < dest_chunk_size; ++tile) {
-                copy_tile(accumulate.config.cb_accumulator, tile, accumulate.config.dst_index + tile);
+                detail::reduce_copy_tile(accumulate.config.cb_accumulator, tile, accumulate.config.dst_index + tile);
             }
             accumulate.config.pop_front(dest_chunk_size);
 
@@ -304,7 +315,7 @@ ALWI void fold_deferred_accumulator(
     copy_init(accumulate.config.cb_accumulator);
     detail::sfpu_reduce_fold_init<reduce_type, reduce_format>();
     for (uint32_t k = 0; k < count; ++k) {
-        copy_tile(accumulate.config.cb_accumulator, k, work_dst);
+        detail::reduce_copy_tile(accumulate.config.cb_accumulator, k, work_dst);
         if constexpr (reduce_type == PoolType::MIN) {
             detail::sfpu_reduce_min_fold_tile<reduce_format>(dst_base + k, work_dst, dst_base + k);
         } else {
@@ -464,6 +475,11 @@ ALWI void reduce(
     }
     scaler_dfb.wait_front(1);  // Wait for scaler tile
     if constexpr (is_sfpu) {
+#ifdef ARCH_QUASAR
+        // The SFPU path never unpacks the scaler, and on Quasar the caller's pop_front of it needs an unpacker op after
+        // this wait, or the pop can retire before the tile is there (TEN-4746).
+        dummy_unpack(scaler_dfb_id);
+#endif
         PACK((llk_pack_reduce_mask_config<reduce_dim, PackMode::Default>(output_dfb_id)));
     }
 

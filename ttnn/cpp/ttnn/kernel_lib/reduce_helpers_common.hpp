@@ -14,6 +14,10 @@
  * Fast keeps fp32 on the FPU/GMPOOL path (inputs truncated to tf32 — faster, lossy); Accurate
  * routes fp32 through the SFPU at full fp32. Only affects Float32; Int32, UInt32 and bf16 MIN use the SFPU
  * regardless of this mode.
+ *
+ * On Quasar the input reaches DEST at full fp32 only when the kernel unpacks its DataflowBuffer to Dest
+ * (UnpackMode::UnpackToDest); unpacked to the source registers it is still truncated to tf32 on the way, and only
+ * the accumulation is at full fp32.
  */
 enum class ReduceFp32Mode : uint8_t { Fast, Accurate };
 
@@ -45,17 +49,19 @@ template <
     ReduceFp32Mode fp32_mode = ReduceFp32Mode::Fast>
 constexpr bool is_sfpu_reduce_path() {
 #ifdef ARCH_QUASAR
-    // On Quasar only bf16 MIN takes the SFPU path. The integer and accurate Float32 reduces that need the
-    // SFPU on WH/BH are rejected at compile time rather than silently run on the FPU.
-    constexpr bool requires_sfpu =
-        (reduce_dim == ckernel::ReduceDim::REDUCE_ROW || reduce_dim == ckernel::ReduceDim::REDUCE_COL) &&
-        ((is_int_reduce_format(data_format) &&
-          (pool_type == ckernel::PoolType::MAX || pool_type == ckernel::PoolType::SUM)) ||
-         (data_format == DataFormat::Float32 && fp32_mode == ReduceFp32Mode::Accurate &&
-          (pool_type == ckernel::PoolType::SUM || pool_type == ckernel::PoolType::MAX)));
-    static_assert(!requires_sfpu, "SFPU reduce path is not supported on Quasar");
-    return (reduce_dim == ckernel::ReduceDim::REDUCE_ROW || reduce_dim == ckernel::ReduceDim::REDUCE_COL) &&
-           data_format == DataFormat::Float16_b && pool_type == ckernel::PoolType::MIN;
+    // On Quasar bf16 MIN and accurate Float32 MAX, MIN and SUM take the SFPU path, as on WH/BH. The integer
+    // reduces that need the SFPU on WH/BH are rejected at compile time rather than silently run on the FPU.
+    constexpr bool row_or_col =
+        reduce_dim == ckernel::ReduceDim::REDUCE_ROW || reduce_dim == ckernel::ReduceDim::REDUCE_COL;
+    constexpr bool sfpu_pool = pool_type == ckernel::PoolType::MAX || pool_type == ckernel::PoolType::SUM ||
+                               pool_type == ckernel::PoolType::MIN;
+    static_assert(
+        !(row_or_col && is_int_reduce_format(data_format) &&
+          (pool_type == ckernel::PoolType::MAX || pool_type == ckernel::PoolType::SUM)),
+        "Integer SFPU reduce is not supported on Quasar");
+    return row_or_col && sfpu_pool &&
+           ((data_format == DataFormat::Float16_b && pool_type == ckernel::PoolType::MIN) ||
+            (data_format == DataFormat::Float32 && fp32_mode == ReduceFp32Mode::Accurate));
 #else
     if constexpr (
         pool_type != ckernel::PoolType::MAX && pool_type != ckernel::PoolType::SUM &&
