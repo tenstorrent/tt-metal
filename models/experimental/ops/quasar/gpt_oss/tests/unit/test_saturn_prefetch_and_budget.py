@@ -247,18 +247,64 @@ def test_gate_up_output_memory_config_accounts_for_quasar_bf16(monkeypatch):
 
 
 def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
-    """Verify MXFP4 120B expert prefetch rings on 3 nodes fit well inside _RING_BUDGET and 3 MiB L1."""
+    """Verify MXFP4 120B expert prefetch rings on 3 nodes expand to 16 K-blocks and leave >2.5 MiB on Saturn L1."""
     if not hasattr(ttnn, "mxfp4"):
         pytest.skip("ttnn.mxfp4 is not available in this build")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
     monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
     dev_saturn = _fake_device(1, 3, dram_x=8)
     tp1_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 2880), ttnn.mxfp4, dev_saturn))
     tp8_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 384), ttnn.mxfp4, dev_saturn))
-    assert tp1_ring == 2 * 2 * (90 // 3) * 544  # 65,280 B
-    assert tp8_ring == 2 * 2 * (12 // 3) * 544  # 8,704 B
+    assert tp1_ring == 16 * 2 * (90 // 3) * 544  # 522,240 B (510 KiB)
+    assert tp8_ring == 16 * 2 * (12 // 3) * 544  # 69,632 B (68 KiB)
     assert tp1_ring < prefetch._RING_BUDGET
     assert tp8_ring < prefetch._RING_BUDGET
     assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB
+
+
+def test_prefetch_ring_expansion_default_cap_and_override(monkeypatch, expect_error):
+    """Ring sizing expands to 16 even K-blocks within 512 KiB by default, preserves 2-block min, and honors override."""
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+
+    # 120B TP=8 MXFP4 on 2 nodes: 1 K-block = 2 * 6 * 544 = 6,528 B -> 16 blocks = 104,448 B.
+    assert prefetch._ring_bytes_for_block(6528) == 16 * 6528
+    # 120B TP=1 MXFP4 on 2 nodes: 1 K-block = 48,960 B -> capped at 10 even blocks (489,600 B <= 512 KiB).
+    assert prefetch._ring_bytes_for_block(48960) == 10 * 48960
+    assert prefetch._ring_bytes_for_block(48960) <= prefetch._DEFAULT_RING_EXPANSION_CAP
+    # Large BF16 block (300 KiB) stays at the 2-block minimum (600 KiB <= _RING_BUDGET).
+    assert prefetch._ring_bytes_for_block(300 * 1024) == 2 * 300 * 1024
+
+    # Explicit opt-back to 2 K-blocks and deep override up to _RING_BUDGET.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "2")
+    assert prefetch._ring_bytes_for_block(6528) == 2 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "64")
+    assert prefetch._ring_bytes_for_block(6528) == 64 * 6528  # 417,792 B
+    # Override expansion stays within _MAX_DFB_BYTES (1,048,560 B) so BF16 [1024, 512] on 2 nodes
+    # (16,384 B/block) caps at 62 blocks (1,015,808 B) instead of 64 (1,048,576 B > _MAX_DFB_BYTES).
+    assert prefetch._ring_bytes_for_block(16384) == 62 * 16384
+    assert prefetch._ring_bytes_for_block(16384) <= prefetch._MAX_DFB_BYTES
+
+    # Odd target rounds down to an even block count so pusher half_ring is exact.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "9")
+    assert prefetch._ring_bytes_for_block(6528) == 8 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "1")
+    with expect_error(ValueError, ">= 2"):
+        prefetch._ring_bytes_for_block(6528)
+
+    # Cap rounding can make width-1 rings larger than width-2 rings (e.g. MXFP8 N=2880 on 2 nodes:
+    # width 2 -> 4*95040 = 380,160 B vs width 1 -> 10*47520 = 475,200 B); _expert_ring_bytes must
+    # reserve at least the max across every supported K-block width.
+    if hasattr(ttnn, "mxfp8_e4m3"):
+        monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+        monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+        dev_2n = _fake_device(3, 2, dram_x=2)
+        reserved = prefetch._expert_ring_bytes(_fake_weight((1, 32, 2880, 2880), ttnn.mxfp8_e4m3, dev_2n))
+        for k_block in (1, 2):
+            need = prefetch._sparse_ring_bytes(SimpleNamespace(in0_block_w=k_block, per_core_N=45), ttnn.mxfp8_e4m3)
+            assert reserved >= need
+        assert reserved == 475200
 
 
 # ---------------------------------------------------------------------------
@@ -1155,3 +1201,108 @@ def test_zero_sync_prefetch_multi_group_per_group_staging(monkeypatch):
     ]
     assert all(not t.is_allocated() for t in temps)
     assert all(s.is_allocated() for s in allocated_slots)
+
+
+def test_indexed_decode_topk_signal_and_single_wait_contract(monkeypatch):
+    """W4.1b contract: topk raises op signal 0 once; gate waits once; up & down reuse indices cleanly."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "1")
+
+    events = []
+
+    def _forbid(name):
+        def _fn(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called in indexed decode path")
+
+        return _fn
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_sparse_mm(a, b, *, sparsity, indices=None, **kwargs):
+        assert "nnz" not in kwargs, "nnz must not be passed together with indices"
+        events.append(("sparse_mm", b.name, indices is not None, kwargs.get("is_input_a_sparse", False)))
+        return SimpleNamespace(shape=a.shape)
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(prefetch, "is_quasar", lambda: True)
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid("synchronize_device"))
+    monkeypatch.setattr(ttnn, "copy", _forbid("copy"))
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    assert prefetch.indexed_decode_enabled() is True
+
+    act = SimpleNamespace(shape=(1, 1, 1, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    w_gate = SimpleNamespace(
+        name="gate", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_up = SimpleNamespace(
+        name="up", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_down = SimpleNamespace(
+        name="down", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    dummy_mask = SimpleNamespace(shape=(1, 1, 1, 32), dtype=ttnn.bfloat16)
+    ids = SimpleNamespace(shape=(1, 4), dtype="uint16")
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    # 1. topk-signaled path: gate waits once (no extra signal_tensor_prefetcher); up and down skip wait & signal.
+    prefetch.mark_indices_signaled(dev, ids, signal_id=0)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, nnz=4, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(
+        act, w_up, sparsity=dummy_mask, indices=ids, nnz=None, program_config=pc, dtype=ttnn.bfloat16
+    )
+    prefetch.sparse_matmul(
+        act,
+        w_down,
+        sparsity=dummy_mask,
+        indices=ids,
+        is_input_a_sparse=True,
+        program_config=pc,
+        dtype=ttnn.bfloat16,
+    )
+    prefetch.clear_indices_state(dev, ids)
+
+    assert events == [
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("sparse_mm", "up", True, False),
+        ("sparse_mm", "down", True, True),
+    ]
+    assert not session.signaled_indices
+    assert not session.ready_indices
+
+    # 2. Standalone caller (no mark_indices_signaled): emits signal + wait on every call (safe for in-place reuse).
+    events.clear()
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    assert events == [
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+    ]
+
+    # 3. Opt-out flag cleanly disables indexed decode.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "0")
+    assert prefetch.indexed_decode_enabled() is False
