@@ -39,7 +39,7 @@ constexpr const char* kOp = "chunk_gated_delta_rule_bw";
 // blocks instead is 7-9% slower at BH = 1 and 2, keeping BH * NVB within the grid is 13-18% slower at BH = 12 and 24.
 constexpr uint32_t kMaxScanUnits = 24U;
 
-constexpr uint32_t kBlockDepth = 1U;   // a resident block CB
+constexpr uint32_t kBlockDepth = 1U;   // a block CB whose every push follows the previous block's pop
 constexpr uint32_t kAccumDepth = 2U;   // a block CB updated in place (push the new block, pop the old)
 constexpr uint32_t kEgressDepth = 2U;  // blocks in flight to the writer
 
@@ -68,17 +68,19 @@ std::array<uint32_t, kNumCbs> cb_pages(uint32_t Ct, uint32_t Kt, uint32_t Vb, ui
     pages[cb_gatein] = kBlockDepth * 2U * Ct;
     pages[cb_load_item] = blk.litem;
     pages[cb_load_vb] = load_vb_depth * blk.lvb;
-    for (const uint32_t cb : {cb_ka, cb_kb, cb_kc, cb_kd, cb_ke, cb_kf, cb_ktr}) {
+    for (const uint32_t cb : {cb_ka, cb_kb, cb_kc, cb_kd, cb_kf, cb_ktr}) {
         pages[cb] = kAccumDepth * Ct * Kt;
     }
-    for (const uint32_t cb : {cb_va, cb_vb, cb_vc}) {
+    pages[cb_ke] = kBlockDepth * Ct * Kt;
+    pages[cb_va] = kBlockDepth * Ct * Vb;
+    for (const uint32_t cb : {cb_vb, cb_vc}) {
         pages[cb] = kAccumDepth * Ct * Vb;
     }
     for (const uint32_t cb : {cb_ca, cb_cc, cb_cd, cb_ce}) {
         pages[cb] = kAccumDepth * Ct * Ct;
     }
     pages[cb_cbL] = Ct * Ct;  // L is never updated in place
-    pages[cb_sa] = kAccumDepth * Kt * Vb;
+    pages[cb_sa] = kBlockDepth * Kt * Vb;
     pages[cb_sb] = kAccumDepth * Kt * Vb;
     pages[cb_veca] = kNumVecASlots * Ct;
     pages[cb_vecb] = kNumVecBSlots * Ct;
