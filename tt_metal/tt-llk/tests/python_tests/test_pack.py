@@ -71,6 +71,7 @@ from ttexalens.tt_exalens_lib import read_from_device, write_to_device
 PACK_BLOCK_MIN_TILES = 2
 
 # PACK_BLOCK mode codes (helpers/test_variant_parameters.py PACK_BLOCK)
+PACK_BLOCK_CALLS = 2  # the block calls llk_pack_block makes
 PACK_BLOCK_PLAIN = 5  # the plain and closed blocks that program the output (the first block of an output)
 
 # bytes of one tile of a plain output format in L1
@@ -570,4 +571,75 @@ def test_pack_tf32_output(
         relu_type,
         dest_sync,
         dest_index,
+    )
+
+
+@pytest.mark.nightly
+@pytest.mark.llk_sweep  # study sweep: LLK_SWEEP_ALL=1 or LLK_SWEEP_STRIDE=n runs it
+@skip_for_wormhole
+@parametrize(
+    formats=PACK_FORMATS,
+    dest_acc=get_valid_dest_accumulation_modes,
+    input_dimensions=[[96, 128], [160, 32], [224, 32]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0, 1, 3],
+    block_tiles=[2, 3, 5, 6, 7],
+    pack_block=[PACK_BLOCK_PLAIN],
+)
+def test_pack_block_tiles(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    pack_block,
+):
+    """Blocks of 2 to 7 tiles from dest index 0, 1 and 3 (a two tile block of tiles 3 and 4 straddles a four tile boundary of DEST), the plain and closed blocks (5)."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=pack_block,
+        block_tiles=block_tiles,
+    )
+
+
+@skip_for_wormhole
+@parametrize(
+    formats=input_output_formats([DataFormat.Float16_b, DataFormat.Float32])
+    + [InputOutputFormat(DataFormat.Float32, DataFormat.Bfp8_b)],
+    dest_acc=[DestAccumulation.Yes],
+    input_dimensions=[[96, 128], [224, 32]],
+    relu_type=[PackerReluType.NoRelu],
+    dest_sync=[DestSync.Half, DestSync.Full],
+    dest_index=[0, 3],
+    block_tiles=[2, 3, 7],
+    pack_block=[PACK_BLOCK_PLAIN],
+)
+def test_pack_block_tiles_smoke(
+    formats,
+    dest_acc,
+    input_dimensions,
+    relu_type,
+    dest_sync,
+    dest_index,
+    block_tiles,
+    pack_block,
+):
+    """A fixed slice of test_pack_block_tiles that runs without LLK_SWEEP_ALL: blocks of 2, 3 and 7 tiles from dest index 0 and 3, both syncs, Float16_b and Float32 with an FP32 DEST, and Float32 to Bfp8_b (the block float outputs take the closed block form)."""
+    test_pack(
+        formats,
+        dest_acc,
+        input_dimensions,
+        relu_type,
+        dest_sync,
+        dest_index,
+        pack_block=pack_block,
+        block_tiles=block_tiles,
     )

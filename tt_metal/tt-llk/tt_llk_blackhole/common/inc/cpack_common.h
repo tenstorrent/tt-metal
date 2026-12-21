@@ -396,12 +396,37 @@ inline void pack_ch1_w_stride_set(const std::uint32_t tile_stride)
 // other, byte 1 a pack-thread SFPU init ran (sticky).
 // One per translation unit (one per TRISC kernel binary): it is not shared across kernels or with firmware code.
 [[maybe_unused]] alignas(2) static std::uint8_t pack_ctx[2] = {0, 0};
+/**
+ * @brief Stores the pack math context that the block pack forms read.
+ *
+ * @tparam size: True in a kernel bound by the kernel config buffer (LLK_SIZE_MODE): it stores no context, its llk_pack_block packs
+ *               per tile and never reads it.
+ * @param context: 1 for matmul math, 0 for other math.
+ * @note Only the compute API's math inits mark it. A kernel whose math init is called without the mark (an eltwise init called directly,
+ *       as kernel_lib's chain does) keeps the previous mark, so the forms read a stale context. The context only picks among the forms
+ *       T, B and W of a cell, and every form packs the bytes of the per tile pack (test_pack_api.py checks the arms 0, T, B, W and M against
+ *       the golden, and the production cells with the matmul marks), so a stale context can change the speed of a pack, not its result.
+ */
+template <bool size = false>
 inline void llk_pack_math_context(const std::uint8_t context)
 {
-    (void)context;
+    if constexpr (!size)
+    {
+        pack_ctx[0] = context;
+    }
 }
+/**
+ * @brief Marks that a pack thread SFPU init ran (sticky), which the block pack forms read as part of the context.
+ *
+ * @tparam size: True in a kernel bound by the kernel config buffer (LLK_SIZE_MODE): it stores nothing.
+ */
+template <bool size = false>
 inline void llk_pack_sfpu_context()
 {
+    if constexpr (!size)
+    {
+        pack_ctx[1] = 1;
+    }
 }
 
 // Specialized by each matmul API header with its own id, 1 to llk_pack_matmul_api_ids: a kernel that includes one is a matmul kernel.
