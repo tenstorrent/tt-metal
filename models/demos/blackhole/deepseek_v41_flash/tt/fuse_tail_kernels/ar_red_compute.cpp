@@ -48,9 +48,9 @@ void kernel_main() {
     cb_wait_front(CB_OWN, Q);
     cb_wait_front(CB_RECV, NR * Q);
 #if defined(FT_RED_BATCH) && defined(FT_RED_FAST) && FT_RED_FAST == 2
-    // 24 rows (DSV41_RFL_CP24ONE): Q = 6 tiny tiles need 2 Q DEST tiles, more than fp32 DEST holds: the same adds in
-    // batches of FT_RED_BATCH tiles (every element still gets own + slot 0 .. slot NR-1 in order, one rounding at the
-    // pack)
+    // 24 rows (DSV41_RFL_CP24ONE): Q = 6 tiny tiles need 2 Q DEST tiles, more than one half of the half-sync fp32 DEST
+    // (4 tiles; a batch past it would write the half the packer is still reading): the same adds in batches of
+    // FT_RED_BATCH = 2 tiles (every element still gets own + slot 0 .. slot NR-1 in order, one rounding at the pack)
     static_assert(MODE == 1 && Q % FT_RED_BATCH == 0);
     constexpr uint32_t B = FT_RED_BATCH;
     for (uint32_t b0 = 0; b0 < Q; b0 += B) {

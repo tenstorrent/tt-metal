@@ -461,6 +461,15 @@ def test_fuse_tail_post24(mesh_device):
         res["two_repeat_equal_chips"] = sum(int(torch.equal(a, b)) for a, b in zip(bufs["two"], bufs["two2"]))
         res["one_repeat_equal_chips"] = sum(int(torch.equal(a, b)) for a, b in zip(bufs["one"], bufs["one2"]))
         res["one_pcc_min"] = min(pcc(t[:, 0].float(), ref_for(gold[i // 8])) for i, t in enumerate(bufs["one"]))
+        # where one and two differ (chip 0): token rows, streams, 32-column tiles
+        a, b = bufs["one"][0][:, 0].float(), bufs["two"][0][:, 0].float()  # [T, 4, D]
+        dif = (a - b).abs() > 0
+        res["diff_rows"] = [int(r) for r in torch.nonzero(dif.any(-1).any(-1)).flatten()]
+        res["diff_streams"] = [int(r) for r in torch.nonzero(dif.any(-1).any(0)).flatten()]
+        res["diff_coltiles"] = [
+            int(c) for c in torch.nonzero(dif.reshape(T, 4, D // 32, 32).any(-1).any(0).any(0)).flatten()
+        ][:40]
+        res["two_pcc_min"] = min(pcc(t[:, 0].float(), ref_for(gold[i // 8])) for i, t in enumerate(bufs["two"]))
         if "time" in JOBS:
             for arm, flag in (("two", "0"), ("one", "1")):
                 os.environ["DSV41_RFL_CP24ONE"] = flag

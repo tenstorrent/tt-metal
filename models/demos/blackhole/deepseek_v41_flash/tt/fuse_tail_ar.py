@@ -387,8 +387,8 @@ class FuseTailAR:
                             else []
                         )
                         + (
-                            [("FT_RED_BATCH", "3")] if RQ > 4 else []
-                        ),  # (24 rows: 6 tiny tiles, two batches of 3 in DEST)
+                            [("FT_RED_BATCH", "2")] if RQ > 4 else []
+                        ),  # (24 rows: 6 tiny tiles, three batches of 2: 4 fp32 DEST tiles, one half of the half-sync DEST)
                         config=ttnn.ComputeConfigDescriptor(
                             math_fidelity=ttnn.MathFidelity.HiFi4,
                             fp32_dest_acc_en=os.environ.get("DSV41_FUSE_TAIL_FP32ACC", "1") == "1",
