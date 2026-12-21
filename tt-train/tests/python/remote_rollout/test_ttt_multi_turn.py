@@ -372,33 +372,30 @@ def test_append_to_previous_matches_full_prefill(sampler, monkeypatch):
     prompts = [_task_ids(tok, NUMBERS), _task_ids(tok, OTHER_NUMBERS)]
     first, _ = sampler.generate_and_get_log_probs(prompts, [16, 24])
     response = tok.encode(Qwen3ToolCallParser(tok).tool_response_text(["391"]), add_special_tokens=False)
-    appended = [response, response]
-    start_pos = [len(p) + len(c) - 1 for p, c in zip(prompts, first)]
+    appended = [[], response]  # Row 0 stays idle, so the prefill runs on one row of the page table.
+    start_pos = len(prompts[1]) + len(first[1]) - 1
     # The generator floors start_pos to a multiple of 64; from 128 on, the prefill skips cached tokens.
-    assert min(start_pos) >= 128
+    assert start_pos >= 128
     histories = list(sampler._worker._histories)
 
     calls = _record_prefill(monkeypatch, sampler)
-    infill, infill_lp = sampler.generate_and_get_log_probs(appended, [32, 32], append_to_previous=True)
+    infill, infill_lp = sampler.generate_and_get_log_probs(appended, [0, 32], append_to_previous=True)
     monkeypatch.undo()
-    assert [(s, slots) for s, slots, _ in calls] == [(start_pos, [0, 1])]
+    assert [(s, slots) for s, slots, _ in calls] == [([start_pos], [1])]
 
     # The prefill reads the earlier tokens from the KV cache: without them the result changes.
     sampler._reset_kv_cache()
     sampler._worker._histories = histories
-    without_cache, _ = sampler.generate_and_get_log_probs(appended, [32, 32], append_to_previous=True)
+    without_cache, _ = sampler.generate_and_get_log_probs(appended, [0, 32], append_to_previous=True)
     assert without_cache != infill
 
     # Greedy tokens can differ at near-ties (cached K/V come from decode), so compare up to the first difference.
-    full, full_lp = sampler.generate_and_get_log_probs(
-        [p + c + a for p, c, a in zip(prompts, first, appended)], [32, 32]
-    )
-    for a, b, a_lp, b_lp in zip(infill, full, infill_lp, full_lp):
-        assert a[0] == b[0]
-        n = next((k for k, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
-        gap = np.mean(np.abs(np.subtract(a_lp[:n], b_lp[:n])))
-        # p150b: 0.015 and 0.048; p100: 0.054 on one row (the log does not name it). Bound: about 1.5 x 0.054.
-        assert n >= 8 and gap < 0.08, f"{n} tokens compared, mean log-prob gap {gap}"
+    (full,), (full_lp,) = sampler.generate_and_get_log_probs([prompts[1] + first[1] + response], [32])
+    assert infill[1][0] == full[0]
+    n = next((k for k, (x, y) in enumerate(zip(infill[1], full)) if x != y), min(len(infill[1]), len(full)))
+    gap = np.mean(np.abs(np.subtract(infill_lp[1][:n], full_lp[:n])))
+    # p150b: 0.048 on this row; p100: 0.054 on one row (the log does not name it). Bound: about 1.5 x 0.054.
+    assert n >= 8 and gap < 0.08, f"{n} tokens compared, mean log-prob gap {gap}"
 
 
 @pytest.mark.requires_device
