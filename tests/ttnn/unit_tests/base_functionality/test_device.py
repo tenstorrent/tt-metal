@@ -196,13 +196,30 @@ def _assert_memory_block_table(view, buffer_type):
     )
 
 
+def _assert_allocator_statistics(view, buffer_type, device):
+    """ttnn.get_allocator_statistics must give the MemoryView totals (the same allocator query, no block table)."""
+    stats = ttnn.get_allocator_statistics(device, buffer_type)
+    pairs = {
+        "total_allocatable_size_bytes": view.total_bytes_per_bank,
+        "total_allocated_bytes": view.total_bytes_allocated_per_bank,
+        "total_free_bytes": view.total_bytes_free_per_bank,
+        "largest_free_block_bytes": view.largest_contiguous_bytes_free_per_bank,
+    }
+    for field, expected in pairs.items():
+        assert (
+            getattr(stats, field) == expected
+        ), f"{buffer_type} {field}={getattr(stats, field)}, MemoryView {expected}"
+
+
 def test_memory_view_block_table(device):
-    """Reading MemoryView.block_table must not raise, and must match the allocator totals."""
+    """Reading MemoryView.block_table must not raise, and must match the allocator totals; the allocator statistics
+    give the same totals."""
     for buffer_type in (ttnn.BufferType.DRAM, ttnn.BufferType.L1):
         view = ttnn.get_memory_view(device, buffer_type)
         assert view.num_banks > 0, f"{buffer_type} num_banks is {view.num_banks}"
         assert view.total_bytes_per_bank > 0, f"{buffer_type} total_bytes_per_bank is {view.total_bytes_per_bank}"
         _assert_memory_block_table(view, buffer_type)
+        _assert_allocator_statistics(view, buffer_type, device)
     # L1 small can be a single unallocated zero-size block when that region is unused.
     l1_small = ttnn.BufferType.L1_SMALL
     _assert_memory_block_table(ttnn.get_memory_view(device, l1_small), l1_small)
@@ -217,6 +234,7 @@ def test_memory_view_block_table(device):
     )
     after = ttnn.get_memory_view(device, ttnn.BufferType.DRAM)
     _assert_memory_block_table(after, ttnn.BufferType.DRAM)
+    _assert_allocator_statistics(after, ttnn.BufferType.DRAM, device)
     assert after.total_bytes_allocated_per_bank > before.total_bytes_allocated_per_bank, (
         f"DRAM allocated bytes did not grow after allocation: "
         f"before={before.total_bytes_allocated_per_bank} after={after.total_bytes_allocated_per_bank}"

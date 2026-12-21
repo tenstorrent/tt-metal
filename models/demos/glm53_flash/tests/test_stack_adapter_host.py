@@ -6364,6 +6364,12 @@ def _vision_encoder_child():
         return [torch.zeros(2, 4) for _ in items]
 
     enc.runtime = SimpleNamespace(traces=traces, encode=encode, capture_traces=capture_traces)
+    # the guard's reading: the allocator statistics of DRAM, then L1 (no memory view: its block table is slow)
+    stats = {tt.BufferType.DRAM: SimpleNamespace(total_allocated_bytes=100, largest_free_block_bytes=500),
+             tt.BufferType.L1: SimpleNamespace(total_allocated_bytes=10, largest_free_block_bytes=50)}  # fmt: skip
+    tt.get_allocator_statistics.side_effect = lambda dev, bt: stats[bt]
+    tt.get_memory_view.reset_mock()
+    assert enc._mem() == (100, 10, 500, 50) and not tt.get_memory_view.called
     mem = [(100, 10, 500, 50)]  # (DRAM, L1) bytes allocated per bank, (DRAM, L1) largest free block
     enc._mem = lambda: mem[0]
     item = SimpleNamespace(kind="image")

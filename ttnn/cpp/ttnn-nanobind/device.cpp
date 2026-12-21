@@ -212,6 +212,16 @@ void py_device_module_types(nb::module_& m_device) {
             "largest_contiguous_bytes_free_per_bank",
             &tt::tt_metal::detail::MemoryView::largest_contiguous_bytes_free_per_bank)
         .def_ro("block_table", &tt::tt_metal::detail::MemoryView::block_table);
+
+    nb::class_<tt::tt_metal::Statistics>(
+        m_device,
+        "AllocatorStatistics",
+        "Per-bank allocator statistics of one buffer type (dram, l1, l1 small, trace): the totals of MemoryView "
+        "without its block table.")
+        .def_ro("total_allocatable_size_bytes", &tt::tt_metal::Statistics::total_allocatable_size_bytes)
+        .def_ro("total_allocated_bytes", &tt::tt_metal::Statistics::total_allocated_bytes)
+        .def_ro("total_free_bytes", &tt::tt_metal::Statistics::total_free_bytes)
+        .def_ro("largest_free_block_bytes", &tt::tt_metal::Statistics::largest_free_block_bytes);
 }
 
 void device_module(nb::module_& m_device) {
@@ -671,6 +681,33 @@ void device_module(nb::module_& m_device) {
         nb::arg("device").noconvert(),
         nb::arg("buffer_type").noconvert(),
         get_allocator_base_address_doc.data());
+
+    constexpr std::string_view get_allocator_statistics_doc = R"doc(
+        Return the allocator's per-bank statistics for the given buffer type: allocatable, allocated and free
+        bytes, and the largest free block. These are the totals of :py:func:`ttnn.get_memory_view` without its
+        block table, which lists every block, so the call stays cheap when the device holds many buffers.
+
+        +------------------+----------------------------------+-----------------------+-------------+----------+
+        | Argument         | Description                      | Data type             | Valid range | Required |
+        +==================+==================================+=======================+=============+==========+
+        | device           | Device to query                  | ttnn.Device           |             | Yes      |
+        | buffer_type      | Type of buffer                   | ttnn.BufferType       |             | Yes      |
+        +------------------+----------------------------------+-----------------------+-------------+----------+
+    )doc";
+    m_device.def(
+        "GetAllocatorStatistics",
+        [](IDevice* device, const BufferType& buffer_type) { return device->allocator()->get_statistics(buffer_type); },
+        nb::arg("device").noconvert(),
+        nb::arg("buffer_type").noconvert(),
+        get_allocator_statistics_doc.data());
+    m_device.def(
+        "GetAllocatorStatistics",
+        [](MeshDevice* device, const BufferType& buffer_type) {
+            return device->allocator()->get_statistics(buffer_type);
+        },
+        nb::arg("device").noconvert(),
+        nb::arg("buffer_type").noconvert(),
+        get_allocator_statistics_doc.data());
 
     constexpr std::string_view get_l1_occupied_ranges_doc = R"doc(
         Experimental. Return the occupied L1 ``(start, end)`` byte ranges (end exclusive) on one device of the mesh:

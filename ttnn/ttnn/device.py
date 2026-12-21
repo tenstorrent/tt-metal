@@ -250,6 +250,17 @@ def get_allocator_base_address(device, buffer_type):
     return ttnn._ttnn.device.GetAllocatorBaseAddress(device, buffer_type)
 
 
+def get_allocator_statistics(device, buffer_type):
+    """Return the allocator's per-bank statistics for ``buffer_type`` (``ttnn._ttnn.device.AllocatorStatistics``:
+    ``total_allocatable_size_bytes``, ``total_allocated_bytes``, ``total_free_bytes`` and
+    ``largest_free_block_bytes``).
+
+    These are the totals of :func:`get_memory_view` without its block table, so the call stays cheap
+    when the device holds many buffers.
+    """
+    return ttnn._ttnn.device.GetAllocatorStatistics(device, buffer_type)
+
+
 def experimental_get_l1_occupied_ranges(mesh_device, device_coord, core=None):
     """Occupied L1 ``(start, end)`` ranges on ``core`` of one mesh device, or a dict over every L1-bank core.
 
