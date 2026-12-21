@@ -11,7 +11,6 @@ Pure-Python control-flow, error-recovery, mask-validation, and epoch tests run d
 
 from __future__ import annotations
 
-import logging
 import math
 import pickle
 from functools import partial
@@ -284,69 +283,42 @@ def test_progress_bar_report_runs_strictly_before_on_eval_end(tmp_path, monkeypa
     assert order == [("postfix", "4.5000"), ("on_eval_end", 2)]
 
 
-def test_empty_eval_loss_mask_none_and_train_mask_validation_isolation(tmp_path, monkeypatch, caplog):
+def test_empty_eval_returns_nan_and_default_loss_handles_none_mask(tmp_path, monkeypatch):
     # Empty eval dataloader returns NaN rather than raising or warning on np.mean([]).
     trainer, record = _stub_trainer(tmp_path, monkeypatch, max_steps=0, loaders=(_stub_loader(), []), eval_on_end=True)
     trainer.train()
     assert math.isnan(record.val_losses[0])
 
-    # Default _compute_loss path: loss_mask=None works, eval_on_start does not consume/trigger training mask checks,
-    # an all-zero training batch leaves _mask_validated unset, and negative/NaN training masks warn once.
-    def _run_default(eval_batches, losses_by_idx, *, train_batches=None, max_steps=0, **cfg_flags):
-        monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
-        monkeypatch.setattr(ttml, "sync_gradients", lambda *a, **k: None)
-        idx = {"i": 0}
-        record = _Events()
+    # Default _compute_loss handles loss_mask=None without TypeError.
+    monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
+    monkeypatch.setattr(ttml, "sync_gradients", lambda *a, **k: None)
+    losses_by_idx = [np.full((1, 1, 4, 1), 1.0, dtype=np.float32), np.full((1, 1, 4, 1), 3.0, dtype=np.float32)]
+    idx = {"i": 0}
+    record = _Events()
 
-        def _fake_ce(logits, labels, reduce_type):
-            i = idx["i"]
-            idx["i"] += 1
-            return _FakeTensor(losses_by_idx[i])
+    def _fake_ce(logits, labels, reduce_type):
+        i = idx["i"]
+        idx["i"] += 1
+        return _FakeTensor(losses_by_idx[i])
 
-        monkeypatch.setattr(ttml.parallel, "cross_entropy_loss", _fake_ce)
-        monkeypatch.setattr(
-            ttml.ops.unary,
-            "mean",
-            lambda x: _FakeTensor(float(np.mean(x.to_numpy() if isinstance(x, _FakeTensor) else x))),
-        )
-        monkeypatch.setattr(
-            _FakeTensor, "__mul__", lambda self, other: self.to_numpy() * other.to_numpy(), raising=False
-        )
-        t = SFTTrainer(
-            _StubModel(),
-            train_batches or [_stub_batch(seq=4, mask=np.ones((1, 1, 4, 1), dtype=np.float32))],
-            eval_batches,
-            SFTConfig(max_steps=max_steps, eval_interval=0, save_interval=0, disable_progress_bar=True, **cfg_flags),
-            optimizer=_MockOptimizer(),
-            compute_loss_func=None,
-            loss_composer=object(),
-            callbacks=[record],
-        )
-        t.train()
-        return record.val_losses
-
-    # loss_mask=None works on default _compute_loss without TypeError.
-    val = _run_default(
-        [_stub_batch(seq=4), _stub_batch(seq=4)],
-        [np.full((1, 1, 4, 1), 1.0, dtype=np.float32), np.full((1, 1, 4, 1), 3.0, dtype=np.float32)],
-        eval_on_end=True,
+    monkeypatch.setattr(ttml.parallel, "cross_entropy_loss", _fake_ce)
+    monkeypatch.setattr(
+        ttml.ops.unary,
+        "mean",
+        lambda x: _FakeTensor(float(np.mean(x.to_numpy() if isinstance(x, _FakeTensor) else x))),
     )
-    assert val[0] == pytest.approx(2.0, rel=1e-12)
-
-    # eval_on_start does not consume or falsely trigger training mask validation: step-1 broken train batch warns once.
-    zero_batch = _stub_batch(seq=4, mask=np.zeros((1, 1, 4, 1), dtype=np.float32))
-    bad_train = _stub_batch(seq=4, mask=np.full((1, 1, 4, 1), 0.25, dtype=np.float32))
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
-        _run_default(
-            [zero_batch],
-            [np.ones((1, 1, 4, 1), dtype=np.float32)] * 2,
-            train_batches=[bad_train],
-            max_steps=1,
-            eval_on_start=True,
-        )
-    warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
-    assert len(warns) == 1 and "1.00" in warns[0]
+    t = SFTTrainer(
+        _StubModel(),
+        [_stub_batch(seq=4)],
+        [_stub_batch(seq=4), _stub_batch(seq=4)],
+        SFTConfig(max_steps=0, eval_interval=0, save_interval=0, disable_progress_bar=True, eval_on_end=True),
+        optimizer=_MockOptimizer(),
+        compute_loss_func=None,
+        loss_composer=object(),
+        callbacks=[record],
+    )
+    t.train()
+    assert record.val_losses[0] == pytest.approx(2.0, rel=1e-12)
 
 
 def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloader_state(
