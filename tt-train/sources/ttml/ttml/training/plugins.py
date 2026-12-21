@@ -103,7 +103,6 @@ def loaded_plugins() -> dict[str, str]:
 def registered_components() -> dict[str, list[str]]:
     """What a config can name now, by the field that names it: for a service's log, say."""
     import ttml
-    from ttml.models import hf_model_types
 
     from . import sft
     from .data import dataset_provider_names
@@ -111,7 +110,6 @@ def registered_components() -> dict[str, list[str]]:
 
     return {
         "training_config.sft_config.model.provider": model_provider_names(),
-        "transformer_config.model_type (hf provider)": hf_model_types(),
         "training_config.sft_config.data.provider": dataset_provider_names(),
         "training_config.sft_config.loss.type": sft.loss_names(),
         "training_config.optimizer.type": list(ttml.optimizers.registered_optimizer_types()),
