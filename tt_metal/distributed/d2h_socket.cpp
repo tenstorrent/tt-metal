@@ -948,9 +948,6 @@ HDSocketDescriptor D2HSocket::populate_descriptor() const {
     // could not rebuild the device side. Checked here rather than in export_descriptor()
     // so the D2HSocketService aggregation path is covered too.
     TT_FATAL(!is_l2cpu_, "Descriptor export is not supported for L2CPU D2H sockets.");
-    // The descriptor names a Tensix core only.
-    TT_FATAL(
-        sender_core_.core_type != CoreType::ETH, "Descriptor export is not supported for idle Ethernet D2H sockets.");
     TT_FATAL(shm_ && shm_->is_open(), "Cannot populate descriptor: shared memory is not initialized.");
 
     HDSocketDescriptor desc;
@@ -977,7 +974,9 @@ std::unique_ptr<D2HSocket> D2HSocket::connect_from_descriptor(const HDSocketDesc
         desc.mesh_coord.empty()
             ? MeshCoordinate(0, 0)
             : MeshCoordinate(ttsl::SmallVector<uint32_t>(desc.mesh_coord.begin(), desc.mesh_coord.end()));
-    socket->sender_core_ = MeshCoreCoord(device_coord, CoreCoord(desc.core_x, desc.core_y));
+    socket->sender_core_ = MeshCoreCoord(device_coord, CoreCoord(desc.core_x, desc.core_y), desc.core_type);
+    socket->sender_core_type_ =
+        desc.core_type == CoreType::ETH ? HalProgrammableCoreType::IDLE_ETH : HalProgrammableCoreType::TENSIX;
     socket->bytes_acked_device_offset_ = desc.bytes_acked_device_offset;
 
     socket->shm_ = std::make_unique<NamedShm>(NamedShm::open(desc.shm_name, desc.shm_size));
