@@ -48,9 +48,11 @@ NUM_PREFETCH_NODES = 2
 _NODES_ENV = "GPT_OSS_PREFETCH_NODES"
 _DRAM_BANKS_ENV = "GPT_OSS_PREFETCH_DRAM_BANKS"
 _ZERO_SYNC_ENV = "GPT_OSS_PREFETCH_ZERO_SYNC"
+_INDEXED_DECODE_ENV = "GPT_OSS_PREFETCH_INDEXED_DECODE"
 _MASK_SLOTS_ENV = "GPT_OSS_PREFETCH_MASK_SLOTS"
 _DEFAULT_MASK_RING_SLOTS = 128
 _OP_SIGNAL_ID = 0
+_MAX_TILE_INDEX_LIST = 16  # face_width of a 32x32 tile (sparse_matmul TILE indices limit)
 _TILE = 32
 # Two K-blocks have to sit in the pipe while the matmul still has L1 for its own buffers.
 _RING_BUDGET = 1 << 20
@@ -101,6 +103,63 @@ def zero_sync_enabled() -> bool:
     return hasattr(ttnn.experimental, "signal_tensor_prefetcher") and hasattr(
         ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal"
     )
+
+
+def indexed_decode_enabled() -> bool:
+    """Whether B=1 MoE decode routes via ``ttnn.topk(..., prefetcher_signal_id=...)`` + ``INDEX_LIST``.
+
+    Enabled by default on Quasar when sparse prefetch and zero-sync op signals are active so B=1
+    decode skips mask staging/scatter and runs compact ``[1, k, ...]`` expert tensors.
+    Set ``GPT_OSS_PREFETCH_INDEXED_DECODE=0`` to fall back to mask-mode decode.
+    """
+    raw = os.environ.get(_INDEXED_DECODE_ENV, "").strip().lower()
+    if raw in {"0", "false", "no"}:
+        return False
+    return is_quasar() and sparse_matmul_prefetch_enabled() and zero_sync_enabled()
+
+
+def index_signal_id() -> int:
+    """Op signal id raised by ``ttnn.topk(..., prefetcher_signal_id=...)`` for indexed decode."""
+    return _OP_SIGNAL_ID
+
+
+def ensure_started(device) -> bool:
+    """Ensure the Tensor prefetcher is running on ``device`` (needed before ``topk(prefetcher_signal_id=...)``)."""
+    if _multi_device(device):
+        return False
+    _ensure_started(device)
+    return True
+
+
+def weight_fits_sparse_prefetch(weight) -> bool:
+    """True when ``weight`` can run over sparse prefetcher pipes on a single device."""
+    if not sparse_matmul_prefetch_enabled():
+        return False
+    device = weight.device()
+    if _multi_device(device):
+        return False
+    if weight.memory_config().nd_shard_spec is not None:
+        return True
+    return _width_fits(weight, nodes=num_prefetch_nodes(device))
+
+
+def mark_indices_signaled(device, indices, signal_id: int = _OP_SIGNAL_ID) -> None:
+    """Record that ``indices`` was written by an op (e.g. ``ttnn.topk``) that already raised ``signal_id``."""
+    session = _sessions.get(id(device))
+    if session is None:
+        session = _Session(device)
+        _sessions[id(device)] = session
+    session.ready_indices.pop(id(indices), None)
+    session.signaled_indices[id(indices)] = (indices, signal_id)
+
+
+def clear_indices_state(device, indices) -> None:
+    """Drop pending/ready signal state for ``indices`` after its MoE decode projections finish."""
+    session = _sessions.get(id(device))
+    if session is None:
+        return
+    session.signaled_indices.pop(id(indices), None)
+    session.ready_indices.pop(id(indices), None)
 
 
 def _mask_ring_slots() -> int:
@@ -180,6 +239,8 @@ class _Session:
         self.grid: tuple[int, int] = (1, 1)
         self.mask_rings: dict[tuple[tuple[int, ...], object], list] = {}
         self.mask_cursors: dict[tuple[tuple[int, ...], object], int] = {}
+        self.signaled_indices: dict[int, tuple[object, int]] = {}
+        self.ready_indices: dict[int, object] = {}
 
     def next_mask_slot(self, shape: tuple[int, ...], dtype):
         """Return the next persistent DRAM ROW_MAJOR mask slot for ``(shape, dtype)``.
@@ -215,6 +276,8 @@ class _Session:
                     slot.deallocate(True)
         self.mask_rings.clear()
         self.mask_cursors.clear()
+        self.signaled_indices.clear()
+        self.ready_indices.clear()
 
 
 def _stage_mask_zero_sync(device, session: _Session, mask):
@@ -225,6 +288,28 @@ def _stage_mask_zero_sync(device, session: _Session, mask):
     ttnn.experimental.signal_tensor_prefetcher(device, _OP_SIGNAL_ID)
     ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, _OP_SIGNAL_ID, capture_into_trace=True)
     return slot
+
+
+def _order_indices_zero_sync(device, session: _Session, indices) -> None:
+    """Order an ``INDEX_LIST`` prefetch request behind the op that wrote ``indices``, with zero host sync.
+
+    - If ``mark_indices_signaled`` was called (e.g. ``ttnn.topk(..., prefetcher_signal_id=s)``), the first
+      projection queues a single ``queue_tensor_prefetcher_wait_for_signal(s, capture_into_trace=True)``
+      and marks ``indices`` ready; subsequent projections reusing the same unmodified ``indices`` buffer
+      skip both signal and wait because the prefetcher FIFO executes strictly in order.
+    - Otherwise (standalone caller), emits ``signal_tensor_prefetcher`` + ``wait_for_signal``.
+    """
+    key = id(indices)
+    if session.ready_indices.get(key) is indices:
+        return
+    pending = session.signaled_indices.get(key)
+    if pending is not None and pending[0] is indices:
+        _, sig_id = session.signaled_indices.pop(key)
+        ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, sig_id, capture_into_trace=True)
+        session.ready_indices[key] = indices
+        return
+    ttnn.experimental.signal_tensor_prefetcher(device, _OP_SIGNAL_ID)
+    ttnn.experimental.queue_tensor_prefetcher_wait_for_signal(device, _OP_SIGNAL_ID, capture_into_trace=True)
 
 
 def _align_mxfp4_input_a(input_a, weight, kwargs):
@@ -266,6 +351,13 @@ def sparse_matmul(input_a, input_b, **kwargs):
             groups *= input_a.shape[i]
 
         if zero_sync_enabled():
+            indices = kwargs.get("indices")
+            if indices is not None:
+                kwargs.pop("nnz", None)
+                _order_indices_zero_sync(device, session, indices)
+                return _sparse_matmul_in_row_chunks(
+                    input_a, weight, sparsity, caller_config, program_config, pipes, device, kwargs
+                )
             if groups == 1 or kwargs.get("is_input_a_sparse", False):
                 staged = _stage_mask_zero_sync(device, session, sparsity)
                 return _sparse_matmul_in_row_chunks(
@@ -298,10 +390,13 @@ def sparse_matmul(input_a, input_b, **kwargs):
 
         # Legacy host-sync fallback (GPT_OSS_PREFETCH_ZERO_SYNC=0 or older runtime without op signals).
         temporaries = []
-        moved = _dram_mask(sparsity)
-        if moved is not sparsity:
-            temporaries.append(moved)
-        sparsity = moved
+        if kwargs.get("indices") is not None:
+            kwargs.pop("nnz", None)
+        else:
+            moved = _dram_mask(sparsity)
+            if moved is not sparsity:
+                temporaries.append(moved)
+            sparsity = moved
         ttnn.synchronize_device(device)
         if groups == 1 or kwargs.get("is_input_a_sparse", False):
             out = _sparse_matmul_in_row_chunks(
