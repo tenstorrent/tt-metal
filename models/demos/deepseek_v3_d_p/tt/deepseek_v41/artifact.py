@@ -26,8 +26,7 @@ class PackedArtifact:
     def manifest(self) -> Path:
         return self.path.with_name(self.path.name + ".json")
 
-    def _record(self) -> dict:
-        generation = file_generation(self.path)
+    def _record(self, generation) -> dict:
         if generation[-1] != prod(self.shape) * self.itemsize:
             raise ValueError(f"Invalid packed length for {self.path}")
         return dict(
@@ -41,25 +40,28 @@ class PackedArtifact:
 
     def publish(self) -> None:
         tmp = self.manifest.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._record(), sort_keys=True))
+        tmp.write_text(json.dumps(self._record(file_generation(self.path)), sort_keys=True))
         tmp.replace(self.manifest)
 
-    def check_rename(self, previous_manifest: Path) -> None:
-        """Check the source and inode after rename. The caller must still compare all bytes."""
-        old = json.loads(previous_manifest.read_text())
-        current = self._record()
+    def check_recovery(self, old: dict) -> None:
+        """Append and rename change ctime. Match the prior source and inode before comparing all bytes."""
         generation = old.get("generation") if isinstance(old, dict) else None
-        if isinstance(generation, list) and len(generation) == 4 and isinstance(generation[2], int):
-            # Rename changes ctime but preserves device, inode and length.
-            generation[2] = current["generation"][2]
-        if old != current:
+        current = file_generation(self.path)
+        if not (
+            isinstance(generation, list)
+            and len(generation) == 4
+            and all(isinstance(x, int) for x in generation)
+            and current[:2] == generation[:2]
+            and current[-1] >= generation[-1]
+            and old == self._record(generation)
+        ):
             raise ValueError(f"Missing or incompatible Flash cache manifest for {self.path}")
 
     def verify(self) -> Path:
         if (
             not self.path.is_file()
             or not self.manifest.is_file()
-            or json.loads(self.manifest.read_text()) != self._record()
+            or json.loads(self.manifest.read_text()) != self._record(file_generation(self.path))
         ):
             raise ValueError(f"Missing or incompatible Flash cache manifest for {self.path}")
         return self.path

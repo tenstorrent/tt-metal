@@ -505,6 +505,73 @@ def test_engram_retry_before_first_block(tmp_path, monkeypatch, engram_checkpoin
     assert tables.engram_artifact(ck, tmp_path, 1).verify() == path
 
 
+@pytest.mark.parametrize("block,short", [(1, False), (2, False), (1, True), (2, True)])
+def test_engram_retry_unpublished_append(tmp_path, engram_checkpoint, monkeypatch, expect_error, block, short):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    ck = engram_checkpoint
+    target = tables.engram_artifact(ck, tmp_path, 1).path
+    partial = target.with_suffix(".partial")
+    publish = tables.PackedArtifact.publish
+
+    def interrupt(self):
+        if self.path == partial and self.shape[0] == block * 32:
+            if short:
+                # Leave part of the last row in the newly appended block.
+                with partial.open("r+b") as out:
+                    out.truncate(block * 32 * 272 - 19)
+            raise RuntimeError("lost progress")
+        publish(self)
+
+    monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(7))
+    with monkeypatch.context() as patch:
+        patch.setattr(tables.PackedArtifact, "publish", interrupt)
+        with expect_error(RuntimeError, "lost progress"):
+            tables.prepare(ck, tmp_path, 1)
+    assert not target.exists()
+    assert partial.stat().st_size == block * 32 * 272 - (19 if short else 0)
+    ck.identity = {"revision": "other"}
+    with expect_error(ValueError, "incompatible Flash"):
+        tables.prepare(ck, tmp_path, 1)
+    ck.identity = {"revision": "a"}
+    assert tables.prepare(ck, tmp_path, 1) == target
+    assert target.read_bytes() == bytes([7]) * (64 * 272)
+    assert tables.engram_artifact(ck, tmp_path, 1).verify() == target
+
+
+@pytest.mark.parametrize("damage", ["replace", "overwrite"])
+def test_engram_rejects_substituted_append(tmp_path, engram_checkpoint, monkeypatch, expect_error, damage):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    ck = engram_checkpoint
+    target = tables.engram_artifact(ck, tmp_path, 1).path
+    partial = target.with_suffix(".partial")
+
+    def fail(w, s, out, threads):
+        if partial.stat().st_size:
+            raise RuntimeError("lost progress")
+        out.fill(7)
+
+    monkeypatch.setattr(tables, "pack_into", fail)
+    with expect_error(RuntimeError, "lost progress"):
+        tables.prepare(ck, tmp_path, 1)
+    monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(7))
+    # A valid-looking partial second block must not hide a changed prefix.
+    with partial.open("ab") as out:
+        out.write(bytes([7]) * 100)
+    if damage == "replace":
+        other = tmp_path / "other"
+        other.write_bytes(partial.read_bytes())
+        other.replace(partial)
+    else:
+        with partial.open("r+b") as out:
+            out.write(b"x")
+    before = partial.read_bytes()
+    with expect_error(ValueError, "incompatible Flash"):
+        tables.prepare(ck, tmp_path, 1)
+    assert partial.read_bytes() == before and not target.exists()
+
+
 def test_engram_rejects_shared_partial(tmp_path, engram_checkpoint, expect_error):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
 
