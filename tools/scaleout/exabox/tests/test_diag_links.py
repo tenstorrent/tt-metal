@@ -481,6 +481,48 @@ class TestPairTest(unittest.TestCase):
                 self.assertIn(named, c.data["setup_error"])
                 self.assertEqual(c.data["failed"], [])
 
+    def pairs_stopping(self, beat, rcs, err="sfpi not found at /opt/venv/sfpi"):
+        """Every pair writes *beat* and a TT_THROW *err* log; *rcs* maps a label to its exit code (default 1)."""
+        log = (
+            f"2026-12-21 10:06:31.605 | critical |          Always | TT_THROW: {err}\n"
+            "Traceback (most recent call last):\nRuntimeError: TT_THROW @ build.cpp:290: tt::exception\n"
+        )
+
+        def start(d, lab, idx, seconds, tt_metal):
+            (d / f"{lab}.log").write_text(log)
+            (d / f"{lab}.beat").write_text(beat)
+            return FakeProc(rcs.get(lab, 1))
+
+        phase = Phase(name="links")
+        with mock.patch.object(links, "_start_pair", start):
+            failed = pair_test(phase, self.out, LINKS_PAIR, 10, disc(), Path("/tt"), sys_root=self.sys)
+        return phase.checks[0], failed
+
+    def test_every_pair_stopping_before_its_mesh_opens_is_a_setup_error_with_the_first_error(self):
+        c, failed = self.pairs_stopping("open 1797847591", {})
+        self.assertFalse(failed)
+        self.assertEqual((c.status, c.parts), (SKIP, []))
+        self.assertEqual(c.data["setup_error"], "TT_THROW: sfpi not found at /opt/venv/sfpi")
+        self.assertNotIn("channels", c.details)
+
+    def test_one_pair_stopping_before_its_mesh_opens_is_still_a_link_fault(self):
+        c, failed = self.pairs_stopping("open 1797847591", {"01:00.0-02:00.0": 0, "03:00.0-04:00.0": 0})
+        self.assertTrue(failed)
+        self.assertEqual(c.status, FAIL)
+        self.assertNotIn("setup_error", c.data)
+
+    def test_every_pair_failing_on_a_fabric_error_while_opening_is_a_link_fault(self):
+        c, failed = self.pairs_stopping("open 1797847591", {}, err="fabric router sync timeout on chip 0")
+        self.assertTrue(failed)
+        self.assertEqual(c.status, FAIL)
+        self.assertNotIn("setup_error", c.data)
+
+    def test_every_pair_failing_after_its_first_launch_is_a_link_fault(self):
+        c, failed = self.pairs_stopping("launch 3", {})
+        self.assertTrue(failed)
+        self.assertEqual(c.status, FAIL)
+        self.assertNotIn("setup_error", c.data)
+
     def test_a_ccl_error_beside_a_setup_line_is_still_a_link_fault(self):
         log = "ModuleNotFoundError: No module named 'extra'\nTimed out while waiting for active ethernet core"
 
@@ -666,7 +708,8 @@ class TestStartPair(unittest.TestCase):
     def test_pair_runs_from_the_wheel_not_the_tree_without_kernel_sources(self):
         """As 66874 did: this python, cwd = galaxy/, the wheel's own kernels; a tree with no kernel sources is unused."""
         tree = Path(tempfile.mkdtemp())  # a checkout with no router_init.hpp anywhere
-        call = self.start({"TT_METAL_HOME": str(tree), "TT_METAL_RUNTIME_ROOT": str(tree)}, tree)
+        with mock.patch.object(links, "_sfpi_without_tree", return_value=True):
+            call = self.start({"TT_METAL_HOME": str(tree), "TT_METAL_RUNTIME_ROOT": str(tree)}, tree)
         kw, argv = call.kwargs, call.args[0]
         self.assertEqual(list(tree.rglob("router_init.hpp")), [])
         self.assertEqual(kw["cwd"], str(links.GALAXY_DIR))
@@ -675,6 +718,12 @@ class TestStartPair(unittest.TestCase):
         self.assertNotIn("TT_METAL_HOME", kw["env"])
         self.assertNotIn("TT_METAL_RUNTIME_ROOT", kw["env"])
         self.assertEqual(kw["env"]["TT_VISIBLE_DEVICES"], "3,5")
+
+    def test_a_wheel_without_its_own_sfpi_builds_from_the_tree(self):
+        tree = Path(tempfile.mkdtemp())
+        with mock.patch.object(links, "_sfpi_without_tree", return_value=False):
+            env = self.start({"TT_METAL_HOME": str(tree), "TT_METAL_RUNTIME_ROOT": str(tree)}, tree).kwargs["env"]
+        self.assertEqual((env["TT_METAL_HOME"], env["TT_METAL_RUNTIME_ROOT"]), (str(tree), str(tree)))
 
     def test_an_installed_runtime_root_is_kept(self):
         tree, wheel = Path(tempfile.mkdtemp()), Path(tempfile.mkdtemp())

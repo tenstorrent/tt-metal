@@ -27,6 +27,7 @@ from __future__ import annotations
 import json
 import importlib.util
 import os
+import re
 import socket
 import subprocess
 import sys
@@ -34,7 +35,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from .busbar import GALAXY_DIR, SETUP_ERR, STOP_GRACE_S, hardware_error
+from .busbar import CCL_ERR, GALAXY_DIR, SETUP_ERR, STOP_GRACE_S, hardware_error
 from .common import emit_result, emit_running, kill_process_group, log
 from .galaxy import UBB_ETH_PORT_OF, UBB_ETH_PORTS, format_bdf, parse_bdf_physical
 from .model import FAIL, PASS, SETUP_ERROR, SKIP, WARN, Check, Phase
@@ -44,6 +45,7 @@ LINKS_PAIR, LINKS_SWEEP = "links_pair", "links_sweep"
 SETUP_S = 60
 PAIR_S, SWEEP_S, OP_TIMEOUT_S, COMPILE_S = 10, 300, 30, 60  # a round waits PAIR_S + OP_TIMEOUT_S + COMPILE_S at most
 DATA_MISMATCH_RC = 4  # fabric_repro's exit code for a bit-for-bit mismatch
+FIRST_ERR = re.compile(r"(?:TT_THROW|\b\w+(?:Error|Exception)): [^\n]*")
 DISCOVER = """import json, tt_umd as u
 cd = u.TopologyDiscovery.create_cluster_descriptor()
 print(json.dumps({"bdfs": {int(k): v for k, v in cd.get_chip_pci_bdfs().items()},
@@ -293,14 +295,28 @@ def cable_check(disc: dict, layouts: list[dict]) -> Check:
     )
 
 
+def _sfpi_without_tree() -> bool:
+    """True when this python's ttnn finds its kernel compiler without a tree: its own runtime/sfpi or the system's."""
+    spec = importlib.util.find_spec("ttnn")
+    own = bool(spec and spec.origin) and (Path(spec.origin).parent / "runtime" / "sfpi").is_dir()
+    return own or Path("/opt/tenstorrent/sfpi").is_dir()
+
+
+def _first_error(text: str) -> str | None:
+    """The first TT_THROW or Python exception line of a pair's log, from the error on."""
+    m = FIRST_ERR.search(text)
+    return m.group(0)[:200] if m else None
+
+
 def _start_pair(d: Path, lab: str, idx: list[int], seconds: int, tt_metal: Path) -> subprocess.Popen:
     """The 2-chip all-gather of the chips at UMD indices *idx*, logging to <d>/<lab>.log."""
     # A whole-box TT_MESH_GRAPH_DESC_PATH (torus-cabled units) would replace the pair's own discovered 2-chip topology.
     env = {k: v for k, v in os.environ.items() if k != "TT_MESH_GRAPH_DESC_PATH"}
     # The pair runs from the installed wheel or the bundle, as the suite itself does: this python, cwd = galaxy/, and
     # the wheel's own kernels. A source tree's sources (a checkout without the fabric router headers) never JIT-build it.
+    # A wheel without its own sfpi (an image that keeps the compiler in the tree's runtime/) builds from the tree.
     for k in ("TT_METAL_HOME", "TT_METAL_RUNTIME_ROOT"):
-        if Path(env.get(k, "/")).resolve() == tt_metal.resolve():
+        if Path(env.get(k, "/")).resolve() == tt_metal.resolve() and _sfpi_without_tree():
             del env[k]
     env.update(TT_VISIBLE_DEVICES=",".join(map(str, idx)), TT_METAL_OPERATION_TIMEOUT_SECONDS=str(OP_TIMEOUT_S))
     argv = [sys.executable, str(GALAXY_DIR / "fabric_repro.py"), "--n", "2", "--seconds", str(seconds)]
@@ -337,9 +353,17 @@ def _round(d: Path, r: list, disc: dict, seconds: int, tt_metal: Path, sys_root:
                 # A kernel build error or a missing option is a gap in the install, not a fault of the pair's links,
                 # unless the log also shows an ethernet timeout or a hang error (a traceback comes with a setup error too).
                 text = "" if rc == DATA_MISMATCH_RC else (d / f"{fail['pair']}.log").read_text(errors="replace")
-                m = None if hardware_error(text.splitlines()) else SETUP_ERR.search(text)
+                hw = hardware_error(text.splitlines())
+                m = None if hw else SETUP_ERR.search(text)
                 why = "data mismatch" if rc == DATA_MISMATCH_RC else f"rc {rc}"
-                failed.append({**fail, "why": why, **({"setup": m.group(0)[:200]} if m else {})})
+                extra = {"setup": m.group(0)[:200]} if m else {}
+                # Its beat never got past "open" (fabric_repro writes it before the mesh opens) and its first error is
+                # not a fabric or ethernet one (link bring-up is part of the open): no launch, no traffic.
+                beat = d / f"{fail['pair']}.beat"
+                err = None if hw else _first_error(text)
+                if err and not CCL_ERR.search(err) and (not beat.is_file() or beat.read_text().startswith("open")):
+                    extra["unopened"] = err
+                failed.append({**fail, "why": why, **extra})
     finally:
         for _, p in jobs:
             if p.poll() is None:
@@ -419,6 +443,10 @@ def pair_test(
 
     cabled_note = source if cabled is None else f"not cabled in {source}"
     pair_list = [{"ends": link_ends(disc, a, b, ch), "channels": ch} for r in rounds for a, b, ch in r]
+    # Every pair that ran stopped before its mesh opened, none on a link error: the test could not run (no sfpi, say).
+    if failed and len(failed) == n - len(missed) and all("unopened" in f for f in failed):
+        for f in failed:
+            f.setdefault("setup", f["unopened"])
     setup = sorted({f["setup"] for f in failed if "setup" in f})
     failed = [f for f in failed if "setup" not in f]
     lost: dict[tuple, list[int]] = {}
