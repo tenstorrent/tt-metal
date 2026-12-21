@@ -1232,6 +1232,37 @@ def test_route_refuses_tiles_other_than_32x32(device):
 
 
 @quasar_only
+def test_route_refuses_an_input_with_padded_channels(device):
+    """The kernels step through a tiled input by the tiles its channels fill. An input laid out with more padded
+    channels than that (64 channels in tile-rows of three tiles) lies at another pitch: the call stays native, and
+    the same call on the input as its channels lay it out is the route's."""
+    n, h, w, c_in, c_out = 1, 8, 8, 64, 64
+    x, weight, bias = random_values(n, h, w, c_in, c_out, (1, 1))
+    rows = x.shape[2]
+    wide = torch.cat([x, torch.zeros(1, 1, rows, TILE, dtype=x.dtype)], dim=3)
+
+    def route_of(values, padded_channels):
+        tensor = ttnn.from_torch(
+            values, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG
+        )
+        tensor = ttnn.experimental.quasar.reshape(
+            tensor, ttnn.Shape([1, 1, rows, c_in]), ttnn.Shape([1, 1, rows, padded_channels])
+        )
+        assert list(tensor.padded_shape) == [1, 1, rows, padded_channels], tensor.padded_shape
+        arguments = call_arguments(
+            device, tensor, weight, bias, n, h, w, compute_config=device_config(device, compute_config(False))
+        )
+        route = codegen_route(**query_arguments(arguments))
+        free_input(arguments)
+        return route
+
+    route = route_of(wide, c_in + TILE)
+    assert not route["routes"] and route["scope_refusal"] == "input_shape: channels padded past the call's", route
+    route = route_of(x, c_in)
+    assert route["routes"], route
+
+
+@quasar_only
 def test_route_refuses_a_window_wider_than_the_padded_input(device):
     """A 3x3 window at stride 2 over a 2x2 input without padding has no output, not one cropped window: the call stays
     native, which reports it."""

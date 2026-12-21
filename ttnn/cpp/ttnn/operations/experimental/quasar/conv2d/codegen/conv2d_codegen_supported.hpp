@@ -78,7 +78,8 @@ bool supported_execution_controls(const Conv2dCall& call);
 // on the device only in the layout this route prepares them in (a [1, 1, K, W] tensor of 32x32 tiles in DRAM whose
 // rows are the call's window in one of its two forms, and a [1, 1, 1, W] bias of 32x32 tiles). The planner and the
 // kernels read 32x32 tiles only, and the program runs on the input's device, so a tiled input of other tiles, or a
-// weight or bias on another device, also stays native.
+// weight or bias on another device, also stays native. So does an input laid out with more padded channels than the
+// call's fill (a tile-row of more tiles, a wider stick): the kernels step through an input by the call's channels.
 std::string scope_refusal(const Conv2dCall& call);
 
 // The plan plan_of gives the call (or its refusal). The L1 budget of an input the op uploads into L1 is the bank's

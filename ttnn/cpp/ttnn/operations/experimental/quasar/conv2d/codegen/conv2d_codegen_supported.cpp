@@ -607,6 +607,14 @@ std::string scope_refusal(const Conv2dCall& c) {
     if (!tiles_32x32(c.input)) {
         return "tile: not 32x32";
     }
+    // The kernels step through an input by the call's channels: stick by stick of a row-major one, and over the tiles
+    // that the channels fill of a tile-row of a tiled one. An input laid out with more padded channels than that lies
+    // at another pitch.
+    const std::uint32_t laid_channels =
+        c.input.layout() == Layout::TILE ? static_cast<std::uint32_t>(route_ceil32(c.in_channels)) : c.in_channels;
+    if (c.input.padded_shape()[-1] != laid_channels) {
+        return "input_shape: channels padded past the call's";
+    }
     if (!on_host(c.input)) {
         const auto& config = c.input.memory_config();
         const auto layout = config.memory_layout();
