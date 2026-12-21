@@ -107,8 +107,7 @@ void kernel_main() {
             if (waiting & 2u) {
                 ask(after_xy, lanes_s2p::Words::ready1, 1);
             }
-            while (lanes::outstanding(kAskTrid) != 0) {
-            }
+            noc_async_read_barrier_with_trid(kAskTrid);
             for (uint32_t slot = 0; slot < 2; ++slot) {
                 volatile uint64_t* const answer = lanes::shared_doubleword(store + lanes_s2p::Words::ask(slot));
                 if ((waiting & (1u << slot)) && answer[0] == done2 && answer[1] == done2) {
@@ -357,8 +356,7 @@ void kernel_main() {
                         ask(source_xy[k], lanes::Signal::packed, 2 + k);
                     }
                 }
-                while (lanes::outstanding(kAskTrid) != 0) {
-                }
+                noc_async_read_barrier_with_trid(kAskTrid);
                 for (uint32_t k = 0; k < n_sources; ++k) {
                     const uint32_t source_round = round < groups[k].rounds() ? round : groups[k].rounds() - 1;
                     if ((waiting & (1u << k)) && lanes::all_packed(

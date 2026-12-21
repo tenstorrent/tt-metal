@@ -196,6 +196,5 @@ void kernel_main() {
             }
         }
     }
-    while (lanes::outstanding(kWriteTrid) != 0) {
-    }
+    noc_async_write_barrier_with_trid(kWriteTrid);
 }

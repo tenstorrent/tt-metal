@@ -160,7 +160,6 @@ void kernel_main() {
                 columns_s2::sweep_tiles * tile_bytes);
         }
     }
-    while (lanes::outstanding(kHomeTrid) != 0) {
-    }
+    noc_async_read_barrier_with_trid(kHomeTrid);
     lanes::read_trid(0);  // the hart goes back with id 0 in its read buffer
 }

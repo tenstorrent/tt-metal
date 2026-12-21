@@ -71,8 +71,7 @@ inline __attribute__((always_inline)) void ask_ready(const Sources& sources, uin
 // Whether every source's READY word of this launch has been seen here. What the reads on their way bring is looked
 // at once they are acknowledged; a source without its word is asked again.
 __attribute__((noinline)) bool all_ready(Sources& sources, uint32_t store, uint32_t nonce) {
-    while (lanes::outstanding(kReadyTrid) != 0) {
-    }
+    noc_async_read_barrier_with_trid(kReadyTrid);
     for (uint32_t t = 0; t < sources.count; ++t) {
         if (sources.waiting & (1u << t)) {
             if (*lanes::shared_word(store + lanes_s2::Words::ready_of(t)) == lanes_s2::ready_word(nonce)) {

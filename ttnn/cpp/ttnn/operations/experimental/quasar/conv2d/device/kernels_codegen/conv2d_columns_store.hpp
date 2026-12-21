@@ -253,8 +253,7 @@ inline void gather(
             to + at * stick_bytes,
             sticks * stick_bytes);
     });
-    while (lanes::outstanding(trid) != 0) {
-    }
+    noc_async_read_barrier_with_trid(trid);
     *lanes::shared_word(store + Signal::band_ready) = ready;
     lanes::read_trid(0);  // the hart goes back with id 0 in its read buffer
 }

@@ -125,6 +125,5 @@ void kernel_main() {
             send(mark, mark, slot == lanes::end_slot ? lanes::mark_bytes : lanes::packet_bytes);
         }
     }
-    while (lanes::outstanding(trid) != 0) {
-    }
+    noc_async_write_barrier_with_trid(trid);
 }
