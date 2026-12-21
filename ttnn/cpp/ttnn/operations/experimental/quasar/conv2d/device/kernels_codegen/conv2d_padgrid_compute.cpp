@@ -409,13 +409,10 @@ void kernel_main() {
         // tiles wide).
         mm_tilize_in0_init(dfb::cb_band, dfb::cb_weight, C_in_t * FACE_ROWS_A_TILE_ROW);
 #ifdef CONV2D_PADGRID_BLOCKS
-        // The bias rows' buffer on its own descriptor, as mm_tilize_in0_bcast_row_init gives it one, and the sweep's
-        // set-up on the math thread: the modifier that closes a block's last product, and the two rows' copies.
-        // LLK direct: the unpack thread's half of mm_tilize_in0_bcast_row_init, by its LLK-API name. That call also
-        // sets the one-row broadcast up on the math thread, and mm_tilize_in0_bcast_rows_init takes no buffer.
-        UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_init(dfb::cb_bias)));
+        // The sweep's set-up: the modifier that closes a block's last product, and the two rows' copies with the bias
+        // rows' buffer on a descriptor of its own.
         mm_tilize_in0_block_init();
-        mm_tilize_in0_bcast_rows_init();
+        mm_tilize_in0_bcast_rows_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
 #elif defined(CONV2D_HAS_BIAS)
         mm_tilize_in0_bcast_row_init(dfb::cb_band, dfb::cb_weight, dfb::cb_bias);
 #endif
