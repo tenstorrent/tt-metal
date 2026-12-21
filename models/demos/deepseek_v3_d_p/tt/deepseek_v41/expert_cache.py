@@ -17,6 +17,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import (
     file_generation,
 )
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
+from models.demos.deepseek_v3_d_p.tt.moe.routed_cache import bfp4_tile_name, routed_expert_stems
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
 
 MESH = (8, 4)
@@ -49,9 +50,12 @@ def _record(source, root, layer):
     prefix = f"layer_{layer}.routed_expert"
     files = {}
     for slot in range(LOCAL):
-        for proj in ("gate", "up", "down"):
-            name = f"{prefix}.local_{slot}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
-            files[name] = file_generation(root / name)
+        for stem in routed_expert_stems(prefix, slot):
+            name = bfp4_tile_name(stem)
+            path = root / name
+            if not path.is_file() or not path.stat().st_size:
+                raise ValueError(f"Missing or empty routed expert file: {path}")
+            files[name] = file_generation(path)
     return dict(source=source, layer=layer, format="bfp4-b-8x4-sp0-v1", files=files)
 
 
