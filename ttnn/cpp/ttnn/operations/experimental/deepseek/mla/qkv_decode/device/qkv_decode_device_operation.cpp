@@ -99,11 +99,12 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             x,
             t.x.tensor_spec().tile().get_tile_shape());
         TT_FATAL(
-            tokens * a.num_heads <= kTileDim,
-            "mla.qkv_decode: the MQA query keeps every token's heads in one tile row: {} tokens x {} heads > {}",
+            tokens * a.num_heads <= 2 * kTileDim,
+            "mla.qkv_decode: the MQA query holds every token's heads in at most two tile rows: {} tokens x {} heads > "
+            "{}",
             tokens,
             a.num_heads,
-            kTileDim);
+            2 * kTileDim);
         TT_FATAL(
             a.idx_q_heads == 0 || (a.idx_gather && a.idx_key),
             "mla.qkv_decode: num_tokens > 1 runs the fused indexer only with idx_key and idx_q_replica");
@@ -164,11 +165,10 @@ void QkvDecodeDeviceOperation::validate_on_program_cache_miss(const operation_at
             "mla.qkv_decode: the {}-tile row does not fit the grid",
             ring * wa[-1] / kTileDim);
         TT_FATAL(
-            wa[-1] / kTileDim * 64 * tokens <= tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
-            "mla.qkv_decode: a chip's {} row tiles x {} tokens ({} B) must fit one fabric packet ({} B)",
-            wa[-1] / kTileDim,
+            64 * tokens <= tt::tt_fabric::get_tt_fabric_max_payload_size_bytes(),
+            "mla.qkv_decode: a [{}, 32] row tile ({} B) must fit one fabric packet ({} B)",
             tokens,
-            wa[-1] / kTileDim * 64 * tokens,
+            64 * tokens,
             tt::tt_fabric::get_tt_fabric_max_payload_size_bytes());
     } else if (!a.precomputed_qkv_a) {
         require_weight_or_core_sharded(*t.w_qkv_a, "w_qkv_a");

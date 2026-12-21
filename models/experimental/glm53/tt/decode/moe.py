@@ -368,11 +368,15 @@ class GLM53MoE:
         layout; the caller all-reduces it). Each row is routed by the op's own router on its own."""
         assert self.single_op, "decode_rows runs the single-op MoE (GLM_MOE_SINGLE_OP)"
         t = x.shape[-2]
+        # more than two rows: the experts' activations go through L1 top_k at a time (all of up to top_k * t at
+        # once, in [t, 32] tiles, crowd out the stage's L1-resident weights)
+        block = 0 if t <= 2 else int(os.environ.get("GLM53_MOE_EXPERTS_BLOCK", self.top_k))
         return ttnn.experimental.deepseek.moe.fused_experts(
             x,
             gate_up_weights=self.fused.gate_up,
             down_weights=self.fused.down,
             num_experts=self.top_k * t,  # an upper bound of the rows' union
+            experts_block_size=block,
             intermediate_size=self.inter,
             swiglu_limit=self.limit,
             top_k=self.top_k,

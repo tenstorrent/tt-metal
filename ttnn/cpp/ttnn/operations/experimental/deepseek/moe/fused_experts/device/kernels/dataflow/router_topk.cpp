@@ -35,7 +35,7 @@
 //   13: gate_in_dram   14: piece_tiles    15: gate tile bytes
 //   16: sem_input (bumped by {1,0}'s broadcast of the row into cb_rin, which is then cb_input; unused
 //       with INPUT_REPLICATED)
-//   17: rows (token rows, 1 or 2: the tiles are (rows x 32), every row scored, ranked and top-k'd on its own --
+//   17: rows (token rows, 1, 2, 4 or 8: the tiles are (rows x 32), every row scored, ranked and top-k'd on its own --
 //       row b's candidates go to triplets [b * top_k, (b + 1) * top_k) of the slot)
 //   18+: TensorAccessorArgs(bias), then TensorAccessorArgs(gate)
 //

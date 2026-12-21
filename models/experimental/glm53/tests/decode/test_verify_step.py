@@ -1,11 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
-"""The MTP verify step (two tokens per step) on a TP8 stage.
+"""The speculative verify step (T tokens per step: 2 for MTP, 8 for DFlash 2) on a TP8 stage.
 
 * ``test_verify_step_from_packet``: the step's position inputs built on device from a packet
   (``VerifyStep.from_packet``, what the traced pipeline runs) equal the host-built ``VerifyStep.make``.
-* ``test_moe_two_rows``: the single-op MoE (``fused_experts`` with its in-op router) on both tokens at once, as
-  one [2, 32]-tile row block written straight into the verify residual layout, against the one-token op per row.
+* ``test_moe_rows``: the single-op MoE (``fused_experts`` with its in-op router) on T tokens at once, as
+  one [T, 32]-tile row block written straight into the verify residual layout, against the one-token op per row.
 
     pytest models/experimental/glm53/tests/decode/test_verify_step.py
 """
@@ -28,15 +28,16 @@ def _host(t: ttnn.Tensor) -> torch.Tensor:
     return ttnn.to_torch(ttnn.get_device_tensors(t)[0])
 
 
+@pytest.mark.parametrize("T", [2, 8], ids=["t2", "t8"])
 @pytest.mark.parametrize("pos", [0, 5, 63, 2046, 4000])
-def test_verify_step_from_packet(column, pos) -> None:
+def test_verify_step_from_packet(column, pos, T) -> None:
     ctx = TPContext(column)
     cfg = Glm53Config.from_json(SNAPSHOT)
     tables = DecodeStep.rope_tables(ctx, cfg, MAX_SEQ)
     pkt = torch.zeros(1, 1, 1, 16, dtype=torch.int32)
     pkt[..., 0], pkt[..., 1], pkt[..., 2] = 7, pos, 9
-    got = VerifyStep.from_packet(cfg, ctx.upload(pkt, ttnn.int32, RM), tables)
-    want = VerifyStep.make(ctx, cfg, pos)
+    got = VerifyStep.from_packet(cfg, ctx.upload(pkt, ttnn.int32, RM), tables, tokens=T)
+    want = VerifyStep.make(ctx, cfg, pos, tokens=T)
     for name in ("pos", "cur_pos", "num_keys", "valid", "lengths", "cos_rows", "sin_rows"):
         g, w = _host(getattr(got, name)), _host(getattr(want, name))
         assert g.dtype == w.dtype, f"{name}: dtype {g.dtype} != {w.dtype}"
@@ -46,7 +47,10 @@ def test_verify_step_from_packet(column, pos) -> None:
 
 
 @CHECKPOINT_SKIP
-def test_moe_two_rows(column) -> None:
+@pytest.mark.parametrize("T", [2, 4, 8], ids=["t2", "t4", "t8"])
+def test_moe_rows(column, T) -> None:
+    """T token rows (one [T, 32]-tile row block; the in-op router scores, ranks and top-k's each row on its own)
+    against the one-row op per row."""
     from models.experimental.glm53.reference.checkpoint import shard_headers
     from models.experimental.glm53.tt.decode.moe import GLM53MoE
     from models.experimental.glm53.tt.weights import LayerSource
@@ -61,26 +65,26 @@ def test_moe_two_rows(column) -> None:
     assert moe.single_op, "the verify MoE is the single-op fused_experts"
     d = cfg.hidden_size
     torch.manual_seed(0)
-    x = torch.randn(1, 1, 2, d)
+    x = torch.randn(1, 1, T, d)
     grid = ttnn.num_cores_to_corerangeset(64, dev.compute_with_storage_grid_size(), row_wise=True)
     vmem = ttnn.MemoryConfig(
         ttnn.TensorMemoryLayout.WIDTH_SHARDED,
         ttnn.BufferType.L1,
-        ttnn.ShardSpec(grid, [2, d // 64], ttnn.ShardOrientation.ROW_MAJOR),
+        ttnn.ShardSpec(grid, [T, d // 64], ttnn.ShardOrientation.ROW_MAJOR),
     )
     x2 = ttnn.from_torch(
         x,
         dtype=ttnn.bfloat16,
         layout=TL,
-        tile=ttnn.Tile([2, 32]),
+        tile=ttnn.Tile([T, 32]),
         device=dev,
         memory_config=DRAM,
         mesh_mapper=ctx.replicate(),
     )
     got = moe.decode_rows(x2, vmem)
-    assert tuple(got.shape) == (1, 1, 2, d) and got.get_tile().tile_shape == [2, 32], (got.shape, got.get_tile())
-    got_c = [ttnn.to_torch(t).float().reshape(2, d) for t in ttnn.get_device_tensors(got)]
-    for b in range(2):
+    assert tuple(got.shape) == (1, 1, T, d) and got.get_tile().tile_shape == [T, 32], (got.shape, got.get_tile())
+    got_c = [ttnn.to_torch(t).float().reshape(T, d) for t in ttnn.get_device_tensors(got)]
+    for b in range(T):
         xr = ctx.upload(x[:, :, b : b + 1], ttnn.bfloat16, RM)
         want_c = [ttnn.to_torch(t).float().reshape(d) for t in ttnn.get_device_tensors(moe.decode_row(xr))]
         for c in range(ctx.tp):
@@ -89,7 +93,8 @@ def test_moe_two_rows(column) -> None:
 
 
 @CHECKPOINT_SKIP
-def test_dense_mlp_two_rows(column) -> None:
+@pytest.mark.parametrize("T", [2, 8], ids=["t2", "t8"])
+def test_dense_mlp_rows(column, T) -> None:
     """The dense MLP (layer 0) on both tokens: gate / up with the SwiGLU fused into the matmul, then down reading that
     output in place, from x written in the norm's output layout; each chip's partial sum against torch on the same
     bf8 weights."""
@@ -102,7 +107,7 @@ def test_dense_mlp_two_rows(column) -> None:
     cfg = Glm53Config.from_json(SNAPSHOT)
     src = LayerSource(0, SNAPSHOT, shard_headers(SNAPSHOT))
     mlp = GLM53MLP(ctx, src, "mlp", WeightLoader(ctx, PP_CACHE, "L0"), cfg.swiglu_limit, "mlp")
-    d, t = cfg.hidden_size, 2
+    d, t = cfg.hidden_size, T
     torch.manual_seed(0)
     x = torch.randn(1, 1, t, d)
     xt = ttnn.from_torch(

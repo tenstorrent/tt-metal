@@ -42,7 +42,7 @@ class GLM53DecoderLayer:
         *,
         max_seq: int,
         indexer_source: Optional["GLM53DecoderLayer | IndexerState"] = None,
-        verify: bool = False,
+        verify: "bool | int" = False,  # True: VERIFY_TOKENS rows a verify step; an int: that many
     ):
         self.ctx, self.cfg, self.layer_idx = ctx, cfg, layer_idx
         assert (indexer_source is None) == cfg.owns_indexer(layer_idx), (

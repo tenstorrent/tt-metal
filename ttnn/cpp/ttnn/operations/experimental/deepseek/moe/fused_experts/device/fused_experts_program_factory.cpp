@@ -2595,7 +2595,7 @@ ProgramDescriptor build_program_descriptor(
         router_compute_desc.source_type = KernelDescriptor::SourceType::FILE_PATH;
         router_compute_desc.core_ranges = router_cores;
         router_compute_desc.compile_time_args = {
-            cb_rin, k_tiles, cb_rw, cb_rbias, router_tiles, cb_rout, num_router_cores, router_piece_tiles};
+            cb_rin, k_tiles, cb_rw, cb_rbias, router_tiles, cb_rout, num_router_cores, router_piece_tiles, batch};
         // custom_mm, as in matmul_decode: LoFi only, and its split_acc finalization assumes a 16-bit DEST.
         // router_precise: HiFi4 and an fp32 DEST (see its definition).
         router_compute_desc.config = ComputeConfigDescriptor{

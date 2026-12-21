@@ -3,7 +3,7 @@
 """Device-profile whole decoder layers per op on one stage: ``forward_row`` (the decode step's residual-row path) of
 the layers ``GLM53_PROFILE_LAYER_IDS`` (default ``2,6``: the dense layer 2 and the MoE layer 6, both running their own
 indexer) at position ``GLM53_PROFILE_POS`` (default 4095: sparse, 4096 keys scored, index_topk rows attended; with ``GLM53_PROFILE_VERIFY=1`` the MTP verify
-step's ``forward_verify`` on two token rows at ``POS - 1, POS``), on a TP8
+step's ``forward_verify`` on two token rows at ``POS - 1, POS``; ``=8`` the block step's eight, ending at ``POS``), on a TP8
 column (``GLM53_PROFILE_TP=8``, default) or a TP4 row. Caches are empty: timing only.
 
 Markers as ``profile_decode.py`` (``summarize_decode_profile.py`` reads them): NEG starts a step, ABS a layer, LOG / SIN
@@ -34,7 +34,10 @@ LAYER_IDS = [int(i) for i in os.environ.get("GLM53_PROFILE_LAYER_IDS", "2,6").sp
 POS = int(os.environ.get("GLM53_PROFILE_POS", 4095))
 STEPS = int(os.environ.get("GLM53_PROFILE_STEPS", 4))
 MAX_SEQ = int(os.environ.get("GLM53_PROFILE_MAX_SEQ", 8192))
-VERIFY = os.environ.get("GLM53_PROFILE_VERIFY", "0") == "1"  # the MTP verify step: forward_verify on two token rows
+# the verify step: forward_verify on T token rows (1: the MTP step's two; N > 1: N, e.g. 8 for the DFlash2 block step)
+_V = int(os.environ.get("GLM53_PROFILE_VERIFY", "0"))
+VERIFY_T = 2 if _V == 1 else _V
+VERIFY = VERIFY_T > 0
 
 
 def main():
@@ -61,21 +64,21 @@ def main():
             LayerSource(i, SNAPSHOT, headers),
             WeightLoader(ctx, PP_CACHE, f"L{i}"),
             max_seq=MAX_SEQ,
-            verify=VERIFY,
+            verify=VERIFY_T or False,
             indexer_source=None if cfg.owns_indexer(i) else built[cfg.indexer_source(i)],
         )
     layers = [built[i] for i in LAYER_IDS]
     print(f"built layers {LAYER_IDS} ({', '.join('MoE' if l.is_moe else 'dense' for l in layers)}) on TP{TP}")
     d = cfg.hidden_size
-    if VERIFY:  # rows POS - 1, POS: the same keys as the one-token step at POS
-        step = VerifyStep.make(ctx, cfg, POS - 1)
+    if VERIFY:  # rows POS - T + 1 .. POS: the last row sees the same keys as the one-token step at POS
+        step = VerifyStep.make(ctx, cfg, POS - VERIFY_T + 1, VERIFY_T)
         x = ttnn.from_torch(
-            torch.randn(1, 1, 2, d) * 0.1,
+            torch.randn(1, 1, VERIFY_T, d) * 0.1,
             dtype=ttnn.bfloat16,
             layout=TL,
-            tile=ttnn.Tile([2, 32]),
+            tile=ttnn.Tile([VERIFY_T, 32]),
             device=dev,
-            memory_config=verify_mem(ctx, d, 2),
+            memory_config=verify_mem(ctx, d, VERIFY_T),
             mesh_mapper=ctx.replicate(),
         )
     else:
@@ -118,7 +121,9 @@ def main():
             mark(ttnn.abs)
             (layer.forward_verify if VERIFY else layer.forward_row)(x, None, step)
         ttnn.synchronize_device(dev)
-    print(f"profiled TP{TP} {'verify' if VERIFY else 'one-token'} layers {LAYER_IDS}, {STEPS} steps at position {POS}")
+    print(
+        f"profiled TP{TP} {f'verify T={VERIFY_T}' if VERIFY else 'one-token'} layers {LAYER_IDS}, {STEPS} steps at position {POS}"
+    )
     ttnn.ReadDeviceProfiler(dev)
     time.sleep(2)
     os._exit(0)  # closing the mesh with the device profiler on hangs; the data is on disk (mid-run dump)

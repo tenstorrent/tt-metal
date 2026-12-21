@@ -407,6 +407,12 @@ tt::tt_metal::ProgramDescriptor build_descriptor(
         {"row_wait", a.qkv_a_split ? gather->ring_size : n1},
         {"row_sem", kRowSem},
         {"per_t", per_t},
+        // qkv_a_split: a chip's run goes out in fabric packets of at most this many [T, 32] row tiles
+        {"row_tiles_per_packet",
+         std::clamp<uint32_t>(
+             static_cast<uint32_t>(tt::tt_fabric::get_tt_fabric_max_payload_size_bytes()) / (64 * a.num_tokens),
+             1u,
+             std::max<uint32_t>(per_t, 1u))},
         {"p2_gate", a.qkv_a_split ? 1u : per_t},
         // q_a reaches the q matmul a chip's run at a time (in the order core 0 forwards them)
         {"qa_stream", a.qkv_a_split && wqb_chunks == 1 ? 1u : 0u},

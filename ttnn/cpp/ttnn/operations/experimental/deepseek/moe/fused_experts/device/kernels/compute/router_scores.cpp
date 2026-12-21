@@ -26,6 +26,7 @@
 // Compile-time args:
 //   0: cb_rin   1: k_tiles   2: cb_rw   3: cb_rbias   4: bias_tiles   5: cb_rout   6: col_stride
 //   7: piece_tiles (the K tiles per weight piece the reader pushes; k_tiles for an L1 gate)
+//   8: rows (token rows, the tile height: 1, 2, 4 or 8)
 //
 // Runtime args:
 //   0: first_tile (this core's first tile column)   1: n_tiles
@@ -35,7 +36,6 @@
 namespace {
 constexpr uint32_t kOneBits = 0x3f800000u;        // softplus beta and 1/beta: 1.0f
 constexpr uint32_t kThresholdBits = 0x41a00000u;  // 20.0f, ttnn.softplus's default threshold
-constexpr int kTinyTileIterations = 2;            // a 1x32 tile's rows of a face
 }  // namespace
 
 void kernel_main() {
@@ -47,6 +47,10 @@ void kernel_main() {
     constexpr uint32_t cb_rout_id = get_compile_time_arg_val(5);
     constexpr uint32_t col_stride = get_compile_time_arg_val(6);
     constexpr uint32_t piece_tiles = get_compile_time_arg_val(7);
+    constexpr uint32_t rows = get_compile_time_arg_val(8);
+    // SFPU iterations over a face's rows: 2 cover a 1x32 (or 2x32) tile's; taller tiles take the whole face (the
+    // rows past `rows` are padding), as router_reduce.cpp
+    constexpr int kTinyTileIterations = rows <= 2u ? 2 : 8;
 
     const uint32_t first_tile = get_arg_val<uint32_t>(0);
     const uint32_t n_tiles = get_arg_val<uint32_t>(1);
