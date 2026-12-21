@@ -7,6 +7,7 @@
 #include <cstdint>
 #include "api/compute/common_globals.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
+#include "experimental/2_0/llk_formats.h"  // per-arch operand legality (llk_*_format)
 
 #ifdef TRISC_MATH
 #include "experimental/2_0/llk_math_unary_datacopy.h"
@@ -19,7 +20,7 @@
 // =====================================================================================================
 // Id-free (2.0) transpose: transposes one input tile into DST through SrcA (the unpacker transposes faces and
 // within each face, then an FPU A2D datacopy; 8-bit integer formats use the int-FPU reconstruct). Takes a single
-// input LLKOperand (format + tile geometry as NTTPs). Blackhole only.
+// input LLKOperand (format + tile geometry as NTTPs). Legal formats come from the arch's llk_src_path_format.
 //
 // A 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA. For it, unpack to
 // Dest under one borrow, then transpose in Dest with the legacy Dest-only op (api/compute/transpose_dest.h):
@@ -35,8 +36,9 @@ namespace experimental {
 
 namespace detail {
 
-// Legality, from the BH LLK: SrcA is 19 bits wide, so a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32)
-// cannot take this path. The unpacker transposes only 16-row faces, 1 or 4 per tile (_llk_unpack_A_init_).
+// Legality: only a SrcA-path format (llk_src_path_format) can take this path; SrcA is 19 bits wide, so a 32-bit
+// register format (Float32 at fp32 Dest, Int32, UInt32) cannot. The unpacker transposes only 16-row faces, 1 or 4 per
+// tile (_llk_unpack_A_init_).
 template <DataFormat Format, TensorShape Shape>
 constexpr void transpose_check() {
     static_assert(
@@ -44,7 +46,7 @@ constexpr void transpose_check() {
             (Shape.total_num_faces() == 1 || Shape.total_num_faces() == 4),
         "transpose: the unpacker transposes only 16x16 faces, 1 or 4 per tile (32x32 or 16x16 tiles).");
     static_assert(
-        !is_unpack_to_dest<Format, DST_ACCUM_MODE>(),
+        llk_src_path_format<Format, DST_ACCUM_MODE>(),
         "transpose: a 32-bit register format (Float32 at fp32 Dest, Int32, UInt32) does not fit the 19-bit SrcA; "
         "use copy_direct_to_dest_block under one experimental::tile_regs_borrow, then transpose_dest "
         "(api/compute/transpose_dest.h).");
@@ -68,11 +70,11 @@ constexpr void transpose_check() {
  * |------------|---------------------|--------------------------------------------------------------|-------------|----------------------------|----------|
  * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument) | DataFormat  | Register format not 32-bit | True     |
  * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)         | TensorShape | 32x32, 16x16               | True     |
- * | Function   | src                 | The source L1 operand (format + shape; address unused here)  | LLKOperand  | N/A                        | True     |
+ * | Function   | src                 | The source L1 operand (format + shape + base address)        | LLKOperand  | N/A                        | True     |
  */
 // clang-format on
 template <DataFormat Format, TensorShape Shape>
-ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
+ALWI void transpose_init(LLKOperand<Format, Shape> src) {
     detail::transpose_check<Format, Shape>();
     // Low-nibble compare intentionally matches both signed Int8 (14) and unsigned UInt8 (30 -> low nibble
     // 0xE): both 8-bit integer formats need the int-FPU (ELWADD) A2D reconstruct path.
@@ -83,7 +85,8 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
             DST_ACCUM_MODE,
             BroadcastType::NONE,
             false /*acc_to_dest*/,
-            EltwiseBinaryReuseDestType::NONE>(true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/)));
+            EltwiseBinaryReuseDestType::NONE>(
+        true /*transpose_of_faces*/, true /*within_face_16x16_transpose*/, src.l1_address)));
     MATH((llk_math_eltwise_unary_datacopy_init<
           LLKOperand<Format, Shape>::descriptor,
           DataCopyType::A2D,
@@ -102,7 +105,7 @@ ALWI void transpose_init(LLKOperand<Format, Shape> /*src*/) {
  * |------------|---------------------|---------------------------------------------------------------|-------------|------------------------------------------------|----------|
  * | Template   | Format              | Buffer L1 data format (deduced from the LLKOperand argument)  | DataFormat  | Register format not 32-bit                     | True     |
  * | Template   | Shape               | Tile geometry (deduced from the LLKOperand argument)          | TensorShape | 32x32, 16x16                                   | True     |
- * | Function   | src                 | The source L1 operand (format + shape + base address)         | LLKOperand  | N/A                                            | True     |
+ * | Function   | src                 | The source L1 operand (format + shape + base address)        | LLKOperand  | N/A                                            | True     |
  * | Function   | itile               | Index of the tile A within `src`, relative to its base address| uint32_t    | N/A                                            | True     |
  * | Function   | idst                | Index of the tile in DST REG for the result B                 | uint32_t    | Must be less than the acquired size of DST REG | True     |
  */
