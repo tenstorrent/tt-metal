@@ -18,7 +18,7 @@ from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionSink
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, SlotState
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tests.flash41.metrics import measure, report
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload
@@ -537,15 +537,27 @@ def _isolation(runtime, cache, ids, tmp_path, expect_error):
     return manifest
 
 
+def _eager_chunk(mesh, stage, state, payload):
+    """Run one validated request with its own input buffers and admission state."""
+    chunk, tokens, record = payload
+    state.validate(chunk)
+    ids = ttnn.to_device(tokens, mesh)
+    metadata = ttnn.to_device(record, mesh)
+    ready = []
+    stage(ids, metadata, on_ready=lambda layer, aliases=(): ready.extend((layer, *aliases)))
+    ttnn.synchronize_device(mesh)
+    assert ready == list(range(FlashConfig.NUM_LAYERS))
+    state.commit(chunk)
+
+
 def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
     """One model replay per H2D forward, compared with independent single-chunk execution."""
-    from dataclasses import replace
-
     if not trace:
         pytest.skip("The traced test also runs the independent eager reference")
     capacity = 1049600
     start_time = perf_counter()
     runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, capacity, defer_capture=True, forward_chunks=2)
+    packed_address = runtime.claim_persistent_input().buffer_address()
     print(f"[SC1] packed model preparation_s={perf_counter()-start_time:.3f}", flush=True)
     # Seed the replicated snapshot before capture. Only the encoder half may change.
     window = cache.buffers[0]
@@ -614,20 +626,22 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
     )
     decoder_s = published_s = 0.0
     begin = perf_counter()
-    # Reuse the loaded weights. Start each direct stream at zero in the
-    # opposite slot so omitted writes cannot inherit the expected prompt.
-    runtime.config = replace(runtime.config, use_trace=False, forward_chunks=1)
-    runtime.ids = ttnn.slice(runtime.ids, [0, 0, 0], [1, 1, CHUNK // 8])
+    # Retire the packed binding after trace release. The eager stage reuses its
+    # weights and storage, so the packed host state no longer describes the
+    # device after these requests. Starting at zero resets each opposite slot.
+    stage = runtime.stage
+    state = SlotState(2, capacity)
     for slot, prompt in enumerate(prompts):
         other = 1 - slot
         for index, calls in enumerate(forwards):
             for s, start, end in calls:
                 if s == slot:
                     payload = _payload(mesh_device, prompt, other, start, end, capacity)
-                    _send(runtime, cache, sink, index, payload)
-            assert observed[index][slot] == published(other, cache.state.ends[other]), (index, slot)
+                    _eager_chunk(mesh_device, stage, state, payload)
+            assert observed[index][slot] == published(other, state.ends[other]), (index, slot)
             assert decoder() == protected
         print(f"[SC1] packed slot {slot} matched independent eager records after all forwards", flush=True)
+    assert runtime.claim_persistent_input().buffer_address() == packed_address
     print(
         f"[SC1] direct reference including verification_s={perf_counter()-begin:.3f} decoder_s={decoder_s:.3f} published_s={published_s:.3f}",
         flush=True,
