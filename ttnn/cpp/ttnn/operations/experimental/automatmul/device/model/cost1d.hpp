@@ -167,6 +167,7 @@ struct CandKw {
     std::vector<bool> corners{true};
     std::optional<uint32_t> ibw_only, ns1_only;
     std::optional<std::pair<uint32_t, uint32_t>> sub_only;
+    std::optional<uint32_t> pcn_only;  // TINY18: one slice width only (PK_CALL: the passing PK pick's slice)
     std::vector<Place> places{Place::Blind, Place::Near, Place::Rows};
     bool w_interleaved = false, pair = false;
     bool il = false, trb = false;  // NAT: WeightLayout::il / trb (the read's bank map)

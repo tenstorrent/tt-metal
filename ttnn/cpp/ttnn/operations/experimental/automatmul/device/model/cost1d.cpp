@@ -1391,6 +1391,9 @@ std::vector<Cfg> candidates(int64_t Mt, int64_t Kt, int64_t Nt, const std::strin
         if (pcn_only && *pcn_only && std::stoll(pcn_only) != pcn) {
             continue;
         }
+        if (kw.pcn_only && int64_t(*kw.pcn_only) != pcn) {
+            continue;
+        }
         if (kw.th != 32 && pcn == 1 && debug::get_or("TH_P1", "1") == "0") {
             continue;  // TINY17 A / B only (DESIGN.md 2.97 TINY17, rule B): the th-row 1D held from pcn 1
         }
@@ -4487,16 +4490,25 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         const auto pb = best ? std::optional<double>(bound ? std::min(*bound, best->t) : best->t) : bound;
         auto p = choose(cdiv(Mt, kwp->pk), w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity),
                         Io{!in_l1, !out_l1}, {w.gx, w.gy}, budget, w.tb, pb, acy, *kwp);
-        // TINY18 (DESIGN.md 2.97 TINY18): TINY16's test is the call's (does PK's compute bind), not each block depth's.
-        // Per candidate it is not monotone in ibw: a shallow block's compute holds its per-block cost (the 1 x 1
-        // subblock's pack with L1 accumulation each K block: 86 / 43 cycles a tile at ibw 1 / 2 against 23 at 8), so the
-        // shallow, slower depths pass and the deeper, faster ones fail (QB2 300121: g_t16_m192_k8192_n16384_bf4 p5i2
-        // 335.8 us over tt's ibw 8 323.5; g_t8_m128_k512_n16384_bf4 p5i1 44.93 over BANDS 42.19). So where a candidate
-        // passes (PK takes the call, as before), every PK candidate is priced without the test (Cfg::pk_rep) and the
-        // cheaper taken. Debug hook PK_CALL=0: the per-candidate test (TINY16-17; A / B only)
-        if (p && !kwp->pk_rep && debug::get_or("PK_CALL", "1") != "0") {
+        // TINY18 (DESIGN.md 2.97 TINY18): TINY16's test is the call's in the block depth too (TINY16 made it the call's in
+        // the slice width: pk_pcn0). Per candidate it is not monotone in ibw: a shallow block's compute holds its
+        // per-block cost (the 1 x 1 subblock's pack with L1 accumulation each K block: 86 / 43 cycles a tile at ibw 1 / 2
+        // against 23-25 at 4-16), so the shallow, slower depths pass and the deeper, faster ones fail (QB2 300121:
+        // g_t16_m192_k8192_n16384_bf4 p5i2 335.8 us over tt's ibw 8 323.5; g_t8_m128_k512_n16384_bf4 p5i1 44.93 over
+        // BANDS 42.19). So where a candidate passes (PK takes the call, as before), PK's pick keeps its slice (pcn,
+        // subblock: the test's choice) and every block depth of that slice is priced without the test (Cfg::pk_rep), the
+        // cheaper taken. Debug hooks PK_CALL=0: the per-candidate test (TINY16-17); PK_CALL=free: every slice too (A / B
+        // only: the 1 x 1 subblock's compute is priced above the wider subblocks' where the time is flat in the shape,
+        // TINY16 298801, so a slice change on a few % of price is a close call: QB2 g_t16_m256_k512_n16384_bf4 p5i4 ->
+        // p6i4 1 x 2 priced 0.976, measured 1.008)
+        const std::string pkc = debug::get_or("PK_CALL", "1");
+        if (p && !kwp->pk_rep && pkc != "0") {
             auto kwc = *kwp;
             kwc.pk_rep = true;
+            if (pkc != "free") {
+                kwc.pcn_only = uint32_t(p->cfg.pcn);
+                kwc.sub_only = std::make_pair(uint32_t(p->cfg.sh), uint32_t(p->cfg.sw));
+            }
             auto q = choose(cdiv(Mt, kwc.pk), w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity),
                             Io{!in_l1, !out_l1}, {w.gx, w.gy}, budget, w.tb, pb, acy, kwc);
             if (q && q->t < p->t) {
