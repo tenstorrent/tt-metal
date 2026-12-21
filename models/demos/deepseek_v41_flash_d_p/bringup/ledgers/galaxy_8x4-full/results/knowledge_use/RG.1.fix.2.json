@@ -1,0 +1,57 @@
+{
+ "used": [
+  {
+   "id": "DS41-594",
+   "how": "named the exact gap (owned_prepare / _pack_targets / single_gather._pack ignore _served_records); fixed it there and updated the entry to the fix",
+   "traced": true,
+   "cited": true
+  },
+  {
+   "id": "DS41-487",
+   "how": "kept the copy's rows and count as runtime values (page_copy_many), never a program-key attribute, so fresh packed chunks build nothing (probe: 0 builds)",
+   "traced": false,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the record buffer (interleaved [1,1,R,320]) rather than the ND-sharded slab is what the owned send and the engine read, so records must be copied into it, not aliased"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; the copy moves exactly the rows the pack would have"
+  },
+  {
+   "id": "OV-160",
+   "answer": "done",
+   "evidence": "tests/test_compress_kv_served.py ISOLATION_TEST = (test_owned_gather_served, test_engine_gather_served); gate --unit RG.1 PASS with the isolation reach recorded"
+  },
+  {
+   "id": "OV-162",
+   "answer": "done",
+   "evidence": "(1) _zero() on the record buffers and history buffer before each side; (2) host_rows read once and passed to _check_rows; (3) KC1_EXPECT_ENGINE=4x2k|1024000,single|1024000 plus the record_copies assertion under bfp4_rows; ran with KC1_N=1 KC1_SIDES=off: 1 passed (resident log 20261221-114550.run0.log)"
+  }
+ ],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "RG.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T12:03:50",
+  "head": "cc857efb649",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/RG.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/RG.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/RG.1.fix.2.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py"
+  ]
+ }
+}

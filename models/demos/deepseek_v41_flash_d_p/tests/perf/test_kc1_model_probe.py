@@ -17,7 +17,10 @@ Per cell and side:
 - walls: KC1_N rounds, each side once a round in a seeded random order: sync wall (entry -> sync) and the device-clock
   span (begin -> end, worst chip), median;
 - builds: program-cache entries added after warm-up (must be 0);
-- reach: fused op calls and records-served writes a timed chunk (tt/compressor.FUSED_STATS).
+- reach: fused op calls and records-served writes a timed chunk (tt/compressor.FUSED_STATS); RG.1: the gather
+  engine's chunks (packed gather_hide.STATS engine_chunks + single_gather.STATS chunks) and the served records copied
+  into record buffers (history_gather.STATS record_copies) over the determinism runs; KC1_EXPECT_ENGINE (cells, comma
+  separated): cells that must run the gather engine (asserted).
 Writes KC1_OUT (json, default /scratch/$USER/kc1/model_probe.json) and prints a line a cell.
 
     BRINGUP_CHUNK=8192 DS41_COMPRESS_KV_SERVED=bfp4_rows <the gate's packed env> \\
@@ -48,7 +51,7 @@ CHUNK, packed = _pc.CHUNK, _pc.packed
 
 S = spec()
 BATCH_SHARED = True
-BATCH_ITEM_VARS = ("KC1_CELLS", "KC1_N", "KC1_OUT", "KC1_SEED", "KC1_SIDES")
+BATCH_ITEM_VARS = ("KC1_CELLS", "KC1_N", "KC1_OUT", "KC1_SEED", "KC1_SIDES", "KC1_EXPECT_ENGINE")
 BATCH_LAYERS = "executed"
 CELLS = ("single|131072", "single5k|131072", "4x2k|131072")
 KEY = "COMPRESSOR_FUSED"
@@ -124,7 +127,7 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
     from models.demos.deepseek_v41_flash_d_p.tests.packed import test_packed_walls as W
     from models.demos.deepseek_v41_flash_d_p.tests.perf import test_section_jitter as SJ
     from models.demos.deepseek_v41_flash_d_p.tt import compressor as CMP
-    from models.demos.deepseek_v41_flash_d_p.tt import gather_hide
+    from models.demos.deepseek_v41_flash_d_p.tt import gather_hide, history_gather, single_gather
     from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
     choices = settings.table[KEY].choices if KEY in settings.table else ("off",)
@@ -176,6 +179,15 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
             json.dump(report, f, default=str)
 
     nondet, builds, unreached = 0, 0, 0
+    expect_engine = set(P._env_list("KC1_EXPECT_ENGINE", ()))
+    no_engine = []
+
+    def eng_count():  # RG.1: gather-engine chunks (packed + single) and served-record copies so far
+        return (
+            gather_hide.STATS.get("engine_chunks", 0) + single_gather.STATS["chunks"],
+            history_gather.STATS.get("record_copies", 0),
+        )
+
     t_all = time.time()
     try:
         for name in cells:
@@ -193,6 +205,7 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
                         warm_up(mesh_device, lambda: round(P._timed(cell, ws, "sync")["wall"], 1))
                         P._timed(cell, ws, "sync", st=sr)
                 dig, last, reach = {}, {}, {}
+                g0 = eng_count()
                 for side in sides:
                     with _pc.switch(KEY, side):
                         a0 = dict(CMP.FUSED_STATS) if hasattr(CMP, "FUSED_STATS") else {}
@@ -204,6 +217,12 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
                         nondet += nd
                         dig[side], last[side] = d1, t1
                         report.setdefault(name, {})[f"nondet_{side}"] = nd
+                g1 = eng_count()
+                report.setdefault(name, {}).update(engine_chunks=g1[0] - g0[0], record_copies=g1[1] - g0[1])
+                if name in expect_engine and g1[0] == g0[0]:
+                    no_engine.append(name)
+                if name in expect_engine and CMP.compress_kv_served_bfp4() and g1[1] == g0[1]:
+                    no_engine.append(f"{name} (no served-record copies under bfp4_rows)")  # OV-162: no bf16 pack
                 if "on" in sides and not reach["on"].get("calls"):
                     unreached += 1
                 e0 = cache_entries(mesh_device)
@@ -256,3 +275,4 @@ def test_kc1_model_probe(mesh_device, monkeypatch):
     assert nondet == 0, f"KC.1: {nondet} layer outputs differ between two runs of the same chunk and side"
     assert builds <= 0, f"program builds after warm-up: {builds}"
     assert unreached == 0, f"KC.1: {unreached} cells never called the fused op on the on side"
+    assert not no_engine, f"RG.1: cells that never ran the gather engine: {no_engine}"

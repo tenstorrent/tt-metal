@@ -1118,5 +1118,8 @@
  },
  "ND.1": {
   "determinism_max_abs_diff": 0.0
+ },
+ "RG.1": {
+  "determinism_max_abs_diff": 0.0
  }
 }

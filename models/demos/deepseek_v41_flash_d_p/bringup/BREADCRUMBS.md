@@ -1266,3 +1266,15 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - The integration draft (never run on device) is reverted from the tree and saved in /scratch/dnijemcevic/kc1/kc1_integration_wip.patch. Its design: one MeshProgramDescriptor range a SP row for a per-chip `valid`; records straight into the slab at start % S == 0 (the write_local order); stock RoPE of the op's latent elsewhere, because ds41.embedding takes bf16 weights only. Details: results/KC.1_report.md.
 - Per-chunk values: none changed (no model code in the tree).
 - Re-run STEP 0: `BRINGUP_CHUNK=8192 DS41_COMPRESS_KV_SERVED=bfp4_rows <the gate's packed env> KC1_SIDES=off KC1_N=2 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py` (resident submit).
+
+## RG.1 (fix, attempt 2, 2026-12-21): served 4-bit records through the owned gather and the gather engine
+- DS41-594 fixed. `history_gather._copy_records` copies the records the slab already holds into the record buffer as
+  they are (one page_copy_many), and does no pack. `_pack` (gather engine) and `_pack_targets` (owned_prepare,
+  owned tails) take it when `_served_records`. The bf16 default is unchanged.
+- Per-chunk values (rule 20): the source row (slab.batch*R + a), the destination row a and the row count are runtime
+  values of page_copy_many (device data). No program key holds them.
+- Tests: test_compress_kv_served.py `test_owned_gather_served` and `test_engine_gather_served` (ISOLATION_TEST,
+  OV-160). They zero the shared record / history buffers between the S and U sides (OV-162).
+- Probe test_kc1_model_probe.py: KC1_EXPECT_ENGINE asserts that the engine ran and, under bfp4_rows, that records were
+  copied. Measured: all 5 cells run, deterministic, 0 builds; 4x2k@1M: engine 4, copies 96 (results/RG.1_report.md).
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate RG.1 --spec $BRINGUP_SPEC --check`.

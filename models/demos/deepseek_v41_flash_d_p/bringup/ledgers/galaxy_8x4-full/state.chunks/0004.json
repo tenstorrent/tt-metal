@@ -2620,6 +2620,64 @@
   },
   "waiting": null
  },
+ "KC.1": {
+  "ab_pending": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KC.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/conftest.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/ds41_kvc_reference.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_perf.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_precision_baseline.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/__init__.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/changelog.md",
+   "ttnn/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor_program_descriptor.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/golden/FUSED_COMPRESSOR_SPEC.md",
+   "ttnn/ttnn/operations/ds41_kv_compressor/golden/ds41_kv_compressor.txt",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_gather.hpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_compute.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_reader.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_writer.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_records.hpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/op_design.md"
+  ],
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "daa032f5-a996-41ee-a0d6-0daef03cd81e"
+  },
+  "attempt": 1,
+  "history": [
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-21T11:24:36"
+   }
+  ],
+  "role": "perf",
+  "status": "TODO",
+  "waiting": "no A/B: no probe record (/home/dnijemcevic/repos/tt-metal/models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/KC.1.json). probe first (owner 2026-12-05, F340): time the changed op / section on and off at the model's real shapes (one load, the call-time switch), then 2-3 ladder cells' steady wall and device time on and off (one load), and record it: `python -m models.demos.common.bringup.core.probe write --task KC.1 --spec models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml --verdict pays|no_gain --evidence ... --op ... --cell ...`. Accuracy runs, gate --check and the A/B start only after a probe with verdict pays; no_gain ends the pick (the change reverted, REJECTED, no A/B); then resume"
+ },
  "LC.1": {
   "agent": {
    "defs": {
@@ -4284,6 +4342,74 @@
    "RB.1#test_determinism": "PASS",
    "RB.1#test_packed_walls": "PASS",
    "RB.1#test_skip_positions": "PASS"
+  },
+  "waiting": null
+ },
+ "RG.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "21b09882-57eb-4d5d-b972-6d319717b6f0"
+  },
+  "attempt": 2,
+  "attempts": 0,
+  "duration_s": 8.0,
+  "history": [
+   {
+    "status": "ABORTED",
+    "t": "2026-12-21T11:37:46",
+    "why": "Overseer test review of your test_compress_kv_served additions (keep both tests, small fixes before the gate): (1) test_owned_gather_served and test_engine_gather_served: S and U share the same record buffers (locs / single_gather._loc(mesh, R, 0)) and S runs first, so U's side passes on S's leftover records even if U's pack did nothing: give U fresh buffers or zero them between the sides. (2) _check_rows: read the S slabs' host_rows() once and pass them in. (3) test_kc1_model_probe.py (by hand): set KC1_CELLS / KC1_EXPECT_ENGINE to include the 1M packed cell (e.g. 4x2k|1024000) and also assert record_copies rose for those cells under bfp4_rows (an engine still packing bf16 rows would pass today); run it with KC1_N=1 KC1_SIDES=off. Your code change itself looks right; keep it. Then finish as briefed."
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-21T11:38:29"
+   },
+   {
+    "reused": [
+     "RG.1#test_determinism",
+     "RG.1"
+    ],
+    "s": 8.0,
+    "status": "PASS",
+    "t": "2026-12-21T12:04:29"
+   }
+  ],
+  "last_run": "2026-12-21T12:04:25",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/RG.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [
+    "RG.1#test_determinism",
+    "RG.1"
+   ],
+   "units": {
+    "RG.1": "6c2ca697af2f2653",
+    "RG.1#test_determinism": "1f05a0adc8666d0e"
+   }
+  },
+  "started": "2026-12-21T12:04:17",
+  "status": "PASS",
+  "units": {
+   "RG.1": "PASS",
+   "RG.1#test_determinism": "PASS"
   },
   "waiting": null
  },

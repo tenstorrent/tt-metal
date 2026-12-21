@@ -12,6 +12,13 @@ records a decoder's split BFP4 cache stores, tt-blaze blaze/kv_bfp4_rows.py), ``
 the history gather (HISTORY_FORMAT=bfp4) of S moves those records into the same buffer bytes U's per-chunk pack
 produces. A host load (``load_host``, a migrated prefix) stores the same records. A reused slot: a fresh cache on S's
 engine slab reads S's records.
+
+RG.1 (OWNER 2026-12-21): the packed chunk's owned history gather (history_gather.owned_prepare + owned_range +
+owned_tails_prepare + owned_tails_send, several segments at different histories, each to its own chips) and the
+single chunk's gather engine (single_gather.SingleEngine: its pack into the record buffer the engine walks, then the
+drain) move S's served records as they are (no pack): every chip's rows of the history buffer equal byte for byte
+the ones U's packs produce, and each chip holds only its own segment's history (isolation: the owners' records of
+that segment's cache, nothing of another segment's).
 """
 
 import pytest
@@ -27,6 +34,8 @@ from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 WIDTH = 512
 BATCH_SHARED = True  # (mesh only: runs on the resident runner's open mesh, no model of its own)
+# F339 / OV-160: the owned / engine cases check that each segment's buffer rows hold only its own history
+ISOLATION_TEST = ("test_owned_gather_served", "test_engine_gather_served")
 
 
 def _set(monkeypatch, **kw):
@@ -155,3 +164,181 @@ def test_compress_kv_served(mesh_device, monkeypatch):
         finally:
             s.free()
             u.free()
+
+
+# ---------------------------------------------------------------------------------------------- RG.1: owned / engine
+RATIO = 2
+
+
+def _pair(mesh, tables, max_seq, monkeypatch, layer_s: int, layer_u: int):
+    """A served-records cache S and a bf16 cache U of one geometry, each holding its source's history buffer (P.75's
+    key (rows, layer): S and U each their own buffer, so nothing either leaves behind can satisfy the other's check)."""
+    _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows")
+    s = C.TtServedRows(mesh, tables, max_seq, WIDTH, RATIO, dedup=True, attn_table=True, bfp4_served=True)
+    _set(monkeypatch, COMPRESS_KV_SERVED="bf16")
+    u = C.TtServedRows(mesh, tables, max_seq, WIDTH, RATIO, dedup=True, attn_table=True)
+    assert s.bfp4_served and not u.bfp4_served
+    s.hold_history(True, layer=layer_s)
+    u.hold_history(True, layer=layer_u)
+    assert isinstance(s.history_key, tuple) and isinstance(u.history_key, tuple), (s.history_key, u.history_key)
+    return s, u
+
+
+def _fill(mesh, s, u, chunk: int, end: int, gen) -> None:
+    """The same chunk writes [0, end) (chunk by chunk, random rows) into S and U."""
+    for a in range(0, end, chunk):
+        rows = (torch.randn(chunk // RATIO, WIDTH, generator=gen) * 3.0).to(torch.bfloat16).float()
+        t = _rows(mesh, rows)
+        s.write(t, a, a + chunk)
+        u.write(t, a, a + chunk)
+        ttnn.deallocate(t)
+
+
+def _common(mesh_device, monkeypatch):
+    if mesh_device is None:
+        pytest.skip("device test")
+    if settings.get("STATIC_TABLES") != "off" or settings.get("HISTORY_GATHER") != "rows":
+        pytest.skip("needs STATIC_TABLES=off HISTORY_GATHER=rows (load-time)")
+    from models.demos.deepseek_v41_flash_d_p.tt import cores
+    from models.demos.deepseek_v41_flash_d_p.tt.attention import WindowTables
+
+    cores.init_caps(mesh_device)
+    _set(monkeypatch, HISTORY_FORMAT="bfp4", HISTORY_GATHER_HIDE="on")
+    chunk = int(spec().get("target.chunk"))
+    return chunk, WindowTables(mesh_device, chunk)
+
+
+def _zero(buf) -> None:
+    """OV-162: a record / history buffer zeroed between the S and the U side, so U's side cannot pass on S's leftovers."""
+    z = torch.zeros(list(buf.tensor.shape), dtype=torch.uint8)
+    host = ttnn.from_torch(
+        z, dtype=ttnn.uint8, layout=ttnn.ROW_MAJOR_LAYOUT, mesh_mapper=ttnn.ReplicateTensorToMesh(buf.mesh)
+    )
+    ttnn.copy_host_to_device_tensor(host, buf.tensor)
+
+
+def _check_rows(tag, buf, R, own, dest, rows_of):
+    """Every chip d: rows [q S, q S + rows_of[k]) of ``buf`` (k = dest[d]) == owner q's served records of segment k's
+    cache S_k (``own[k]``: S_k.slab.host_rows(), read once), for every owner q. Returns those rows a chip (to compare
+    U's buffer with)."""
+    St = history_gather.stride(buf, R)
+    chips = _chips(buf.tensor, history_gather.REC)
+    out = []
+    for d, k in enumerate(dest):
+        n = rows_of[k]
+        got = torch.cat([chips[d][q * St : q * St + n] for q in range(len(own[k]))])
+        want = torch.cat([own[k][q][:n].to(torch.uint8) for q in range(len(own[k]))])
+        bad = (got != want).any(dim=-1).nonzero().flatten()
+        assert not bad.numel(), (
+            f"{tag}: chip {d} (segment {k}): {bad.numel()} of {want.shape[0]} history rows are not its own segment's "
+            f"served records, first {bad[:4].tolist()}"
+        )
+        out.append(got.clone())
+    return out
+
+
+@mesh_parametrize
+def test_owned_gather_served(mesh_device, monkeypatch):
+    """The packed chunk's owned gather (PB.HG): three segments at histories 2, 0 and 3 chunks (a prefetch + tail, a
+    tail only, a longer prefetch + tail), each to its own chips; S's records as they are vs U's packs."""
+    chunk, tables = _common(mesh_device, monkeypatch)
+    mesh = mesh_device
+    n = mesh.shape[0] * mesh.shape[1]
+    sizes = [n // 2, n // 4, n - n // 2 - n // 4]
+    dest = []
+    for k, m in enumerate(sizes):
+        dest += [k] * m
+    starts = [2 * chunk, 0, 3 * chunk]
+    max_seq = 5 * chunk
+    gen = torch.Generator().manual_seed(91)
+    S, U, locs = [], [], []
+    try:
+        for st in starts:
+            s, u = _pair(mesh, tables, max_seq, monkeypatch, 2, 8)
+            S.append(s)
+            U.append(u)
+            _fill(mesh, s, u, chunk, st + chunk, gen)  # (the history and the chunk's own write)
+        R = int(S[0].slab.rows)
+        locs = [history_gather.HistoryBuffer(mesh, R, None, True) for _ in starts]
+        own = [c.slab.host_rows() for c in S]  # [segment][owner q] -> [R, 320] records
+        seen = {}
+        for tag, caches in (("S", S), ("U", U)):
+            history_gather.new_chunk()
+            for b in locs + [history_gather._buffer(mesh, caches[0].history_key)]:
+                _zero(b)  # (OV-162: nothing of the other side's records left)
+            copies = history_gather.STATS.get("record_copies", 0)
+            group = history_gather.OwnedGroup(int(caches[0].history_key[1]), caches, starts, dest)
+            plan = history_gather.owned_prepare(group, chunk, locs)
+            assert plan is not None
+            history_gather.owned_range(plan, 0)
+            history_gather.owned_mark(plan)
+            tplan = history_gather.owned_tails_prepare(group, chunk, locs)
+            history_gather.owned_tails_send(tplan)
+            ran = history_gather.STATS.get("record_copies", 0) - copies
+            assert ran == (5 if tag == "S" else 0), (tag, "record copies", ran)  # (2 prefetches + 3 tails)
+            rows_of = [-(-(st + chunk) // chunk) * (c.stripe // RATIO) for st, c in zip(starts, caches)]
+            buf = history_gather._buffer(mesh, caches[0].history_key)
+            seen[tag] = _check_rows(f"owned {tag}", buf, R, own, dest, rows_of)
+        for d, (a, b) in enumerate(zip(seen["S"], seen["U"])):
+            assert torch.equal(a, b), f"owned: chip {d}: the history differs between served formats"
+        print(f"[compress_kv_served] owned gather: {len(starts)} segments, {n} chips, S == U byte for byte, isolated")
+    finally:
+        for b in locs:
+            b.free()
+        for c in S + U:
+            c.free()
+        history_gather.new_chunk()
+
+
+class _Model:
+    def __init__(self, mesh, chunk):
+        self.mesh, self.chunk = mesh, int(chunk)
+
+
+@mesh_parametrize
+def test_engine_gather_served(mesh_device, monkeypatch):
+    """The single chunk's gather engine (GS.1): its pack of the history [0, h) into the record buffer it walks and the
+    drain into the source's history buffer; S's records as they are vs U's pack, on every chip."""
+    chunk, tables = _common(mesh_device, monkeypatch)
+    from models.demos.deepseek_v41_flash_d_p.tt import single_gather
+    from models.demos.deepseek_v41_flash_d_p.tt.gather_hide import Split
+
+    mesh = mesh_device
+    if Split.of(mesh) is None:
+        pytest.skip("no free gather column on this mesh (the engine's single path does not run here)")
+    n = mesh.shape[0] * mesh.shape[1]
+    start = 3 * chunk
+    gen = torch.Generator().manual_seed(93)
+    s, u = _pair(mesh, tables, 5 * chunk, monkeypatch, 2, 8)
+    try:
+        _fill(mesh, s, u, chunk, start + chunk, gen)
+        R = int(s.slab.rows)
+        h = (start // chunk) * (s.stripe // RATIO)
+        own = [s.slab.host_rows()]
+        seen = {}
+        for tag, c in (("S", s), ("U", u)):
+            history_gather.new_chunk()
+            single_gather.finish()
+            for b in (single_gather._loc(mesh, R, 0), history_gather._buffer(mesh, c.history_key)):
+                _zero(b)  # (OV-162: the record buffer S and U share starts empty on each side)
+            copies = history_gather.STATS.get("record_copies", 0)
+            drains = single_gather.STATS["drains"]
+            e = single_gather.SingleEngine(_Model(mesh, chunk), start, [(int(c.history_key[1]), c)])
+            e.close()
+            assert single_gather.STATS["drains"] == drains + 1, "the engine did not drain"
+            ran = history_gather.STATS.get("record_copies", 0) - copies
+            assert ran == (1 if tag == "S" else 0), (tag, "record copies", ran)
+            buf = history_gather._buffer(mesh, c.history_key)
+            assert buf.pre == (id(c), start, c.version, h), buf.pre
+            loc = single_gather._loc(mesh, R, 0)
+            rec = [x[:h].clone() for x in _chips(loc.tensor, history_gather.REC)]
+            seen[tag] = (_check_rows(f"engine {tag}", buf, R, own, [0] * n, [h]), rec)
+        for d in range(n):
+            assert torch.equal(seen["S"][0][d], seen["U"][0][d]), f"engine: chip {d}: the history differs"
+            assert torch.equal(seen["S"][1][d], seen["U"][1][d]), f"engine: chip {d}: the record buffer differs"
+        print(f"[compress_kv_served] gather engine: h {h}, {n} chips, S == U byte for byte (record buffer, history)")
+    finally:
+        single_gather.finish()
+        s.free()
+        u.free()
+        history_gather.new_chunk()

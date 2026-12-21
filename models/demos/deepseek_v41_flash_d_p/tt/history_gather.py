@@ -392,6 +392,8 @@ def _pack(ckv_cache, lo: int, hi: int, loc: HistoryBuffer | None = None) -> ttnn
     if loc is None:  # (PB.3H: a caller's own record buffer of the slab's rows, else the shared one)
         loc = _buffer(ckv_cache.mesh, ("loc", R))
     assert loc is not None and loc.bfp4 and loc.rows == R, ("P.77: no local record buffer", R)
+    if _served_records(ckv_cache):  # RG.1: the slab holds the records already: copied as they are, no pack
+        return _copy_records([(ckv_cache, lo, hi, loc)])
     a = lo // 32 * 32
     b = min(-(-hi // (PACK_BUCKET if a == 0 else 32)) * (PACK_BUCKET if a == 0 else 32), R)
     assert 0 <= a < b <= R and (b - a) % 32 == 0, (lo, hi, a, b, R)
@@ -426,6 +428,34 @@ def _pack_rows(ckv_cache, loc: HistoryBuffer, a: int, b: int) -> ttnn.Tensor:
     return loc.tensor
 
 
+def _copy_records(entries: list) -> ttnn.Tensor:
+    """RG.1 (OWNER 2026-12-21, COMPRESS_KV_SERVED=bfp4_rows): ``_pack``'s rows [lo // 32 x 32, hi rounded up to 32) of
+    every entry [(ckv, lo, hi, loc)] whose slab already holds the 320 B records (tt/compressor.TtServedRows
+    ``bfp4_served``): those records copied as they are into the same rows of its record buffer ``loc`` (ONE
+    page_copy_many for all; the source row, the record row and the count are runtime values, rule 20). No pack: the
+    bytes the off path's pack writes from the bf16 rows of the same writes (a record is a function of its row alone;
+    the served write packed it with the same rounding). The record buffer, not the slab, is what the owned send and the
+    gather engine read: they address an interleaved [1, 1, R, 320] buffer, the slab is ND-sharded. Returns the last
+    entry's record buffer."""
+    from .page_copy import page_copy_many
+
+    segs = []
+    for ckv, lo, hi, loc in entries:
+        slab = ckv.slab
+        R = slab.rows
+        assert _served_records(ckv) and slab.width == REC and slab.tensor.dtype == ttnn.uint8, (slab.width, ckv)
+        assert loc is not None and loc.bfp4 and loc.rows == R, ("RG.1: no local record buffer", R)
+        a = lo // 32 * 32
+        b = min(-(-hi // 32) * 32, R)
+        assert 0 <= a < b <= R, (lo, hi, a, b, R)
+        segs.append((slab.tensor, loc.tensor, slab.batch * R + a, a, b - a))
+    page_copy_many(segs)
+    for ckv, lo, hi, loc in entries:
+        loc.tensor.update_tensor_topology(_topology(ckv))  # (host metadata, as _pack)
+    STATS["record_copies"] = STATS.get("record_copies", 0) + len(entries)
+    return entries[-1][3].tensor
+
+
 def _pack_targets(entries: list) -> None:
     """PF.4 (PACKED_SEG_WRITES=multi): ``_pack(ckv, lo, hi, loc)`` for every entry [(ckv, lo, hi, loc)] of an owned
     group (one per segment) in ONE fork call where every pack takes ``_pack_rows`` (dyn("hist"), each loc its own
@@ -434,6 +464,13 @@ def _pack_targets(entries: list) -> None:
     entry, as before."""
     from .page_copy import dyn
 
+    rec = [e for e in entries if _served_records(e[0])]
+    if rec:  # RG.1 (COMPRESS_KV_SERVED=bfp4_rows): the slabs' records copied as they are, no pack
+        with _Traced("pack", rec[0][0], -1):
+            _copy_records(rec)
+        entries = [e for e in entries if not _served_records(e[0])]
+        if not entries:
+            return
     multi = settings.get("PACKED_SEG_WRITES") == "multi" and dyn("hist") and len(entries) > 1
     multi = multi and all(e[3] is not None for e in entries)
     if multi:  # (one accessor each: every slab of one spec, every record buffer of one spec)

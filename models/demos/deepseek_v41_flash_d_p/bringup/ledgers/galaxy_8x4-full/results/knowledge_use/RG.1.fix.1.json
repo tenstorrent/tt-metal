@@ -1,0 +1,22 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "RG.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T11:37:48",
+  "head": "ce7def11448",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/RG.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/history_gather.py"
+  ]
+ }
+}

@@ -1,0 +1,70 @@
+{
+ "used": [
+  {
+   "id": "K-52",
+   "how": "the STEP 0 model probe ran with --no-precompile (model-sized test, one real pass)",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-295",
+   "how": "located where the per-chunk history pack reads the served slab (history_gather._pack), which led to the owned-pack failure path in STEP 0's trace",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "COMPRESS_KV_SERVED=bfp4_rows had never run a packed chunk: the owned / engine history packs read the records slab as bf16 rows (now DS41-594)",
+  "ds41.embedding (the served writes' server-order row gather) takes BFLOAT16 weights only, so 320 B uint8 records cannot take it (embedding_device_operation.cpp:40)",
+  "generic_op with a MeshProgramDescriptor gives per-mesh-row runtime values (e.g. a per-chip valid) with one program hash: runtime-arg values are not hashed (generic_op_device_operation.cpp:52-140)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding anywhere: the draft (/scratch/dnijemcevic/kc1/kc1_integration_wip.patch) refuses at build a chip row count outside the op's {256, 512, 640, 1024} (galaxy_4x4 / 2x4 / 2x2 at 5120) instead of padding; nothing was merged since STEP 0 stopped the task"
+  }
+ ],
+ "nonmodel": "NON-MODEL CHANGE: ttnn/ttnn/operations/_op_contract.py, ttnn/ttnn/operations/ds41_kv_compressor/*, tests/ttnn/unit_tests/operations/ds41_kv_compressor/*: the fused op checked out unchanged from f5bc86643e3 as the brief says (no model code calls it; listed in results/NONMODEL_inventory.md); upstream PR none",
+ "cited_only": [
+  "DS41-594"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "KC.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T11:03:56",
+  "head": "492c785e6cd",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KC.1.perf.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/conftest.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/ds41_kvc_reference.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_perf.py",
+   "tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor_precision_baseline.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/__init__.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/changelog.md",
+   "ttnn/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/ds41_kv_compressor_program_descriptor.py",
+   "ttnn/ttnn/operations/ds41_kv_compressor/golden/FUSED_COMPRESSOR_SPEC.md",
+   "ttnn/ttnn/operations/ds41_kv_compressor/golden/ds41_kv_compressor.txt",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_gather.hpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_compute.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_reader.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_kv_compressor_writer.cpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/kernels/ds41_records.hpp",
+   "ttnn/ttnn/operations/ds41_kv_compressor/op_design.md"
+  ]
+ }
+}

@@ -895,3 +895,4 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   tree, valid per chip as a runtime arg of the native op.
 - 11:36 heartbeat: RG.1 agent's model probe holds the mesh (resident runner pid 1309312, serving model): host RAM 287 GiB used, 84 GiB available. Agent changed tt/history_gather.py, test_compress_kv_served.py, the KC.1 probe test; test-reviewer started on the test diff. (Times above corrected: orch relaunched 11:24.)
 - 11:4x test-reviewer on RG.1's tests: keep both new cases; the bf16 side shared S's record buffers (could pass on leftovers), the by-hand 1M check did not assert the engine moved records. Aborted RG.1 attempt 1 with the fixes as note OV-162 (edits kept in the tree). At that pause: NP.1 (C++ port) applied to tasks.yaml (RG.1 -> NP.1 -> KC.1). Resume --until KC.1.
+- 11:51 heartbeat: RG.1 attempt 2 working (transcript live); its model check holds the mesh (pid 1351074): host RAM 295 GiB used, 77 GiB available.
