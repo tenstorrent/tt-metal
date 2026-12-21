@@ -517,6 +517,10 @@ SFPU_OP_DFB_TEST(SfpuOpSrcsExp, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, exp_of_in,
 SFPU_OP_DFB_TEST(SfpuOpSrcsExpRingPressure, "sfpu_exp_srcs_dfb_quasar.cpp", Srcs, exp_of_in, 2, 16)
 // Two inputs from L1 on SrcS: trisc3 unpacks dfb_in and dfb_in1 and adds them.
 SFPU_OP_DFB_TEST(SfpuOpSrcsAdd, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, in_plus_in1, 8, 8)
+// The same two-input add on Float32 tiles (the 32-bit SrcS layout) with rings of two entries and 16 tiles, so both
+// input slots and the output slot are recycled many times: a slot freed or posted early shows up as a wrong sum.
+SFPU_OP_DFB_TEST_DATA(
+    SfpuOpSrcsAddFloat32RingPressure, "sfpu_add_srcs_dfb_quasar.cpp", SrcsTwoInputs, Float32, in_plus_in1, 2, 16)
 // Two-input SrcS op: input 0 is the FPU result, read straight from Dest; input 1 is a tile trisc3 unpacks from L1.
 SFPU_OP_DFB_TEST(
     SfpuOpSrcsAddDestAndL1Inputs, "fpu_add_sfpu_add_srcs_quasar.cpp", FpuDestAndL1ToSrcs, two_in_plus_in1, 8, 8)

@@ -54,6 +54,8 @@ constexpr uint32_t h_tile_bytes = get_named_compile_time_arg_val("h_tile_bytes")
 // ---- x ----
 // K tiles of an x super-block (a row-major chunk of x is super_block_tiles x 32 columns)
 constexpr uint32_t super_block_tiles = get_named_compile_time_arg_val("super_block_tiles");
+// The combined expert reads BFP8 rows from dispatch. Standalone inputs are BF16.
+constexpr bool x_packed = get_named_compile_time_arg_val("x_packed") != 0;
 // x is read through a token index (x row token_index[r] for flat row r) instead of row by row
 constexpr bool x_indexed = get_named_compile_time_arg_val("x_indexed") != 0;
 // super-blocks of a sub-block (a sub-block's K tiles are that many super_block_tiles)
