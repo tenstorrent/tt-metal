@@ -144,6 +144,11 @@ struct WorkerToFabricEdmSenderBase {
         // TODO: https://github.com/tenstorrent/tt-metal/issues/24959
         // remove redundant nested constructor to avoid copy
         if constexpr (from_connection_table && VC_ID == 0) {
+#if !defined(MEM_IERISC_FABRIC_CONNECTIONS_BASE)
+            static_assert(
+                my_core_type != ProgrammableCoreType::IDLE_ETH,
+                "This arch's idle Ethernet L1 has no fabric connection table");
+#endif
             // VC0: connection info is populated into the L1 conn table by device-init;
             // read it by eth channel index.
             tt_l1_ptr tensix_fabric_connections_l1_info_t* connection_info =
