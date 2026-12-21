@@ -104,8 +104,8 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
     if (num_outer_loops == 1)
     {
         // One outer loop: the next call sets both tile indices before any PACR, so only the row index needs a reset.
-        // The last PACR resets it (row increment 0), as the last PACR of the 32x32 MOP does, so no op runs before the first PACR.
-        temp.set_last_outer_loop_instr(pack_face_rows(0));
+        // The last PACR resets it with a row step of 0 and still advances the L1 tile index, so no op runs before the first PACR.
+        temp.set_last_outer_loop_instr(pack_face_rows(0 /*dest_rows_to_next_face*/));
     }
     else
     {
