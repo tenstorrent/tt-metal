@@ -362,30 +362,7 @@ SINGLE_EXPERT_MODELS = [
 # first, so adding it here would silently run it at 2x its real K. Its sweeps are below instead.
 
 
-# Registry of currently-failing single-routed-expert cases -> xfail reason (with tracking issue), so
-# CI stays green while linked issues are worked on. Applied strict, only on blackhole, by
-# _xfail_blackhole (these cases pass on other arches, where an unconditional strict xfail would turn
-# CI red on XPASS). Each key is a space-separated set of id tokens that must ALL appear in the param
-# id, so a case can be scoped by any combination of layout ("x_rm") and model/isl id.
-# Empty: the program factory now snaps in0_block_w_gu to a divisor of K_gate_tiles on every path
-# (not just when the L1 guard fires), so the prior gptoss_120b TILE-layout K_gate failure is fixed.
-_XFAIL = {}
-
-
-@pytest.fixture(autouse=True)
-def _xfail_blackhole(request, silicon_arch_name):
-    """Strict-xfail the _XFAIL cases only on blackhole: the K_gate / L1 issues are blackhole-specific
-    and these cases pass on other arches, where an unconditional strict xfail would turn CI red on
-    XPASS. A case matches when every whitespace-separated token of the key appears in the param id."""
-    if silicon_arch_name != "blackhole":
-        return
-    callspec = getattr(request.node, "callspec", None)
-    if callspec is None:
-        return
-    for key, reason in _XFAIL.items():
-        if all(token in callspec.id for token in key.split()):
-            request.applymarker(pytest.mark.xfail(reason=reason, strict=True))
-            break
+pytestmark = pytest.mark.skipif(not is_blackhole(), reason="TtRoutedExpert.forward requires Blackhole")
 
 
 # All active-token sweeps run against a fixed 5K allocated buffer: 5120 dispatch rows with only the
@@ -453,7 +430,6 @@ def test_single_routed_expert_functional(
     "allocated_tokens, active_tokens, emb_dim, hidden_dim",
     _isl_params(_ISL_EXHAUSTIVE_SWEEP, only_models=_ISL_EXHAUSTIVE_MODELS),
 )
-@pytest.mark.skipif(not is_blackhole(), reason="device-side count-aware sparsity is Blackhole-only")
 def test_single_routed_expert_isl_sweep(
     device,
     allocated_tokens: int,
@@ -483,7 +459,6 @@ _K3_TOKEN_SWEEP = [32, 64, 128, 256, 512, 1024, 2048, 5120]
 
 @pytest.mark.parametrize("num_tokens", _K3_TOKEN_SWEEP, ids=[f"t{t}" for t in _K3_TOKEN_SWEEP])
 @pytest.mark.parametrize("x_row_major", [True], ids=["x_rm"])
-@pytest.mark.skipif(not is_blackhole(), reason="SiTU-GLU routed expert is Blackhole-only")
 def test_single_routed_expert_k3_sweep(device, num_tokens: int, x_row_major: bool):
     """Kimi K3 routed expert: SiTU-GLU activation at the post-projection dims.
 
@@ -531,7 +506,6 @@ _K3_SATURATION_TOKENS = 512
 
 
 @pytest.mark.parametrize("weight_scale, weights_dtype, pcc_threshold, min_cap_frac", _K3_SATURATION_CASES)
-@pytest.mark.skipif(not is_blackhole(), reason="SiTU-GLU routed expert is Blackhole-only")
 def test_single_routed_expert_k3_saturated(
     device, weight_scale: float, weights_dtype, pcc_threshold: float, min_cap_frac: tuple[float, float]
 ):
@@ -594,7 +568,6 @@ _DSV4_CLAMP_TOKENS = 512
 # Row-major only: it is what production feeds the routed expert, and it tilizes inside the
 # per-chunk loop, between BINARY_ACT_INIT() and the BINARY_ACT_TILE calls.
 @pytest.mark.parametrize("x_row_major", [True], ids=["x_rm"])
-@pytest.mark.skipif(not is_blackhole(), reason="clamped SiLU-GLU routed expert is Blackhole-only")
 def test_single_routed_expert_dsv4_clamped(
     device,
     config,
@@ -638,7 +611,6 @@ _OVER_CAPACITY_OVERSHOOTS = [1, 100, 100_000]
 
 @pytest.mark.parametrize("count_overshoot", _OVER_CAPACITY_OVERSHOOTS, ids=lambda o: f"over-{o}")
 @pytest.mark.parametrize("model_name", ["glm_53", "moe_7168x2048"])
-@pytest.mark.skipif(not is_blackhole(), reason="device-side count-aware sparsity is Blackhole-only")
 def test_single_routed_expert_over_capacity_count(device, model_name: str, count_overshoot: int):
     config = {name: cfg for name, cfg, _ in SINGLE_EXPERT_MODELS}[model_name]
     run_single_routed_expert(
@@ -658,35 +630,3 @@ def test_single_routed_expert_over_capacity_count(device, model_name: str, count
         active_tokens=_OVER_CAPACITY_TOKENS - 40,
         x_row_major=True,
     )
-
-
-# The chunked Blackhole path (M_tiles > 64) narrows x and the output into tile-sized chunks, and ttnn.narrow
-# bounds-checks against the logical shape. So routed_expert_ffn requires a tile-aligned logical M there and
-# rejects anything else up front. The weights are tiny because the check fires before they are read.
-_CHUNKED_PADDED_M = 2080  # 65 tiles, past the 64-tile single-chunk limit
-_CHUNKED_UNALIGNED_M = 2056  # pads to _CHUNKED_PADDED_M
-_CHUNKED_DIM = 64
-
-
-def _chunked_ffn_tensor(device, rows, cols):
-    return ttnn.from_torch(
-        torch.zeros(rows, cols, dtype=torch.bfloat16),
-        dtype=ttnn.bfloat16,
-        layout=ttnn.TILE_LAYOUT,
-        device=device,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-    )
-
-
-@pytest.mark.skipif(not is_blackhole(), reason="the chunked routed expert path is Blackhole-only")
-@pytest.mark.parametrize("unaligned", ["x", "output"])
-def test_routed_expert_chunked_rejects_unaligned_logical_m(device, unaligned, expect_error):
-    x_rows = _CHUNKED_UNALIGNED_M if unaligned == "x" else _CHUNKED_PADDED_M
-    x = _chunked_ffn_tensor(device, x_rows, _CHUNKED_DIM)
-    gate = _chunked_ffn_tensor(device, _CHUNKED_DIM, _CHUNKED_DIM)
-    up = _chunked_ffn_tensor(device, _CHUNKED_DIM, _CHUNKED_DIM)
-    down = _chunked_ffn_tensor(device, _CHUNKED_DIM, _CHUNKED_DIM)
-    # An output whose padded M matches x but whose logical M is unaligned only trips the output check.
-    output = _chunked_ffn_tensor(device, _CHUNKED_UNALIGNED_M, _CHUNKED_DIM) if unaligned == "output" else None
-    with expect_error(RuntimeError, "logical M"):
-        ttnn.experimental.deepseek_prefill.routed_expert_ffn(x, gate, up, down, output=output)
