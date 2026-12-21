@@ -3,8 +3,10 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "dit_fused_distributed_groupnorm_device_operation.hpp"
+#include "ttnn/operations/common/hash_without_rows.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 
 #include "ttnn/device.hpp"
@@ -53,16 +55,17 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
     TT_FATAL(args.num_groups >= 1, "num_groups must be >= 1");
     TT_FATAL(C % args.num_groups == 0, "C ({}) must be divisible by num_groups ({})", C, args.num_groups);
     TT_FATAL(C % TILE_WIDTH == 0, "C ({}) must be divisible by TILE_WIDTH ({})", C, TILE_WIDTH);
-    // The welford compute accumulates every one of the 32 rows in each tile; the per-group count is
-    // derived from the (padded) HW. Require tile-aligned H*W so the padded HW equals the logical HW
-    // (padded_HW == true count) — there is no row mask.
+    // H*W need not be whole tiles. The readers zero the padding rows of the
+    // last tile row, and the statistics, which cover the padded H*W, are
+    // corrected for those zeros. Every device of the mesh must hold the same
+    // H*W, which the even spatial split guarantees. Only the last tile row may
+    // hold padding, as the kernels zero padding rows in that row only.
     TT_FATAL(
-        shape[2] % TILE_HEIGHT == 0,
-        "H*W ({}) must be divisible by TILE_HEIGHT ({}) so there are no padded rows inflating "
-        "the per-group count; got H*W={}.",
-        shape[2],
+        input.padded_shape()[2] == tt::round_up(shape[2], TILE_HEIGHT),
+        "H*W is padded to {} rows, but only padding up to the next multiple of {} ({}) is supported",
+        input.padded_shape()[2],
         TILE_HEIGHT,
-        shape[2]);
+        tt::round_up(shape[2], TILE_HEIGHT));
     // The reused welford GroupNorm kernels require an input_mask to zero sub-tile group padding.
     TT_FATAL(
         tensor_args.input_mask.has_value(),
@@ -122,13 +125,22 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
         TT_FATAL(gamma->layout() == beta->layout(), "Weight and bias must have the same layout");
     }
 
-    TT_FATAL(args.ring_size >= 1, "ring_size must be >= 1");
-    TT_FATAL(args.cluster_axis < 2, "cluster_axis must be 0 or 1");
-    if (args.ring_size > 1) {
-        TT_FATAL(
-            !args.multi_device_global_semaphore.empty(),
-            "multi_device_global_semaphore must be non-empty when ring_size > 1");
+    TT_FATAL(args.gathers.size() <= 2, "at most two gathers, got {}", args.gathers.size());
+    for (const auto& gather : args.gathers) {
+        TT_FATAL(gather.cluster_axis < 2, "cluster axes must be 0 or 1, got {}", gather.cluster_axis);
+        TT_FATAL(gather.ring_size > 1, "a gather needs a ring wider than 1, got {}", gather.ring_size);
     }
+    if (args.gathers.size() == 2) {
+        TT_FATAL(
+            args.gathers[0].cluster_axis != args.gathers[1].cluster_axis,
+            "the two gathers must run over different axes, both are over {}",
+            args.gathers[0].cluster_axis);
+    }
+    TT_FATAL(
+        args.multi_device_global_semaphore.size() >= args.gathers.size(),
+        "one global semaphore per gather: {} gathers, {} semaphores",
+        args.gathers.size(),
+        args.multi_device_global_semaphore.size());
 
     const auto sizing = compute_sizing(args, input);
     if (!sizing.is_local) {
@@ -136,7 +148,7 @@ void DitFusedDistributedGroupnormDeviceOperation::validate_on_program_cache_miss
         const auto& e_shape = expected_spec.logical_shape();
         TT_FATAL(
             tensor_args.persistent_output_buffer.has_value(),
-            "persistent_output_buffer is required for ring_size > 1. "
+            "persistent_output_buffer is required when there are gathers. "
             "Allocate via dit_fused_distributed_groupnorm_create_stats_buffer "
             "(shape [1, 1, {}, {}], dtype=FLOAT32, layout=ROW_MAJOR, DRAM INTERLEAVED).",
             e_shape[2],
@@ -187,7 +199,8 @@ DitFusedDistributedGroupnormDeviceOperation::create_output_tensors(
     tensors.push_back(create_device_tensor(specs[0], mesh_device));
     if (specs.size() > 1) {
         TT_FATAL(
-            tensor_args.persistent_output_buffer.has_value(), "persistent_output_buffer is required for ring_size > 1");
+            tensor_args.persistent_output_buffer.has_value(),
+            "persistent_output_buffer is required when there are gathers");
         tensors.push_back(tensor_args.persistent_output_buffer.value());
     }
     return tensors;
@@ -199,6 +212,12 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
     auto* mesh_device = tensor_args.input.device();
     auto sd_id = args.sub_device_id.value_or(mesh_device->get_sub_device_ids().at(0));
     auto subdevice_core_range_set = mesh_device->worker_cores(tt::tt_metal::HalProgrammableCoreType::TENSIX, sd_id);
+    // The key leaves out the input's spatial size, except through the reduction grid.
+    const auto& input = tensor_args.input;
+    const auto grid = gn_choose_grid(args, input);
+    const auto spec_of = [](const std::optional<Tensor>& t) -> std::optional<TensorSpec> {
+        return t.has_value() ? std::optional<TensorSpec>(t->tensor_spec()) : std::nullopt;
+    };
     return tt::tt_metal::operation::hash_operation<DitFusedDistributedGroupnormDeviceOperation>(
         args.num_groups,
         args.eps,
@@ -207,12 +226,18 @@ ttsl::hash::hash_t DitFusedDistributedGroupnormDeviceOperation::compute_program_
         // cache and the second call silently reuses the first call's compiled program.
         args.fused_activation,
         args.output_mem_config,
-        args.cluster_axis,
-        args.ring_size,
-        args.topology,
+        args.gathers,
         args.compute_kernel_config,
         subdevice_core_range_set,
-        tensor_args);
+        input.storage_type(),
+        ttnn::operations::common::hash_spec_row_width(input),
+        grid.num_virtual_rows,
+        grid.num_actual_rows,
+        grid.col_replication,
+        spec_of(tensor_args.gamma),
+        spec_of(tensor_args.beta),
+        spec_of(tensor_args.input_mask),
+        spec_of(tensor_args.persistent_output_buffer));
 }
 
 }  // namespace ttnn::experimental::prim
@@ -223,7 +248,7 @@ Tensor dit_fused_distributed_groupnorm(
     const Tensor& input_tensor,
     int num_groups,
     float epsilon,
-    uint32_t cluster_axis,
+    const std::vector<uint32_t>& cluster_axes,
     const MeshDevice& mesh_device,
     const std::vector<GlobalSemaphore>& multi_device_global_semaphore,
     ttnn::ccl::Topology topology,
@@ -246,22 +271,13 @@ Tensor dit_fused_distributed_groupnorm(
     auto kernel_config_val =
         init_device_compute_kernel_config(arch, compute_kernel_config, math_fidelity, false, true, false);
 
-    const auto& mesh_view = mesh_device.get_view();
-    const std::size_t num_devices = (cluster_axis == 0) ? mesh_view.num_rows() : mesh_view.num_cols();
-
-    tt::tt_fabric::Topology topology_ = (num_devices > 1)
-                                            ? ::ttnn::ccl::get_usable_topology(input_tensor, topology, cluster_axis)
-                                            : tt::tt_fabric::Topology::Linear;
-
     auto operation_attributes = OperationType::operation_attributes_t{
         .eps = epsilon,
         .num_groups = static_cast<uint32_t>(num_groups),
         .output_mem_config = memory_config.value_or(input_tensor.memory_config()),
         .compute_kernel_config = kernel_config_val,
         .fused_activation = fused_activation,
-        .cluster_axis = cluster_axis,
-        .ring_size = static_cast<uint32_t>(num_devices),
-        .topology = topology_,
+        .gathers = ttnn::experimental::prim::gn_make_gathers(input_tensor, cluster_axes, topology),
         .multi_device_global_semaphore = multi_device_global_semaphore,
         .sub_device_id = subdevice_id,
     };
