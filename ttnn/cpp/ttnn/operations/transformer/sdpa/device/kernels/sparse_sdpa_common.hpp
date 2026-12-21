@@ -23,12 +23,23 @@ using tt::div_up;
 #endif
 
 // Uniform dispatch values precede tensor-accessor metadata in each kernel's common arguments.
+// For a nonzero window_rows compile argument, KV_ADDRESS and HISTORY_ADDRESS are independent
+// interleaved buffers. Otherwise only KV_ADDRESS is used.
 namespace reader_common_arg {
 // KV_ROWS: kv's row count (its T), which bounds the KV staging (see kv_stage).
-enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, KV_ROWS, END };
+enum : uint32_t { Q_ADDRESS, KV_ADDRESS, INDICES_ADDRESS, KV_BATCH_PAGE_OFFSET, KV_ROWS, HISTORY_ADDRESS, END };
 }  // namespace reader_common_arg
 namespace writer_common_arg {
-enum : uint32_t { OUTPUT_ADDRESS, KV_ADDRESS, KV_BATCH_PAGE_OFFSET, ATTENTION_SINK_ADDRESS, Q_ADDRESS, KV_ROWS, END };
+enum : uint32_t {
+    OUTPUT_ADDRESS,
+    KV_ADDRESS,
+    KV_BATCH_PAGE_OFFSET,
+    ATTENTION_SINK_ADDRESS,
+    Q_ADDRESS,
+    KV_ROWS,
+    HISTORY_ADDRESS,
+    END
+};
 }
 
 constexpr uint32_t INDEX_SENTINEL = 0xFFFFFFFFu;  // an unused top-k slot (sentinels are a contiguous tail)

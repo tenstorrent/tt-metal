@@ -157,10 +157,12 @@ template <
     uint32_t ShardStrideGap,
     uint32_t SlabStrideGap,
     uint32_t RingDepth,
+    uint32_t WindowRows = 0,
     typename Accessor>
 FORCE_INLINE void trid_ring_gather(
     Noc& noc,
     const Accessor& kv,
+    const Accessor& history,
     uint32_t dst_l1,
     volatile tt_l1_ptr uint32_t* idx_ptr,
     uint32_t base,
@@ -181,7 +183,16 @@ FORCE_INLINE void trid_ring_gather(
         const uint32_t page =
             tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(
                 idx_ptr[base + p]);
-        noc.async_read(kv, local_l1, k_row_bytes, {.page_id = page_offset + page}, {.addr = dst_l1 + p * k_row_bytes});
+        // Each interleaved allocation starts its own bank rotation at page zero. Keep the destination
+        // in pick order even when adjacent picks switch sources. Single-source kernels fold this away.
+        const bool from_history = WindowRows != 0 && page >= WindowRows;
+        const uint32_t source_page = from_history ? page - WindowRows : page_offset + page;
+        noc.async_read(
+            from_history ? history : kv,
+            local_l1,
+            k_row_bytes,
+            {.page_id = source_page},
+            {.addr = dst_l1 + p * k_row_bytes});
     }
     const uint32_t to_drain = (cnt < D) ? cnt : D;
     for (uint32_t d = 0; d < to_drain; ++d) {
@@ -389,7 +400,7 @@ FORCE_INLINE void gather_scaled_rows(
             LatentRowBytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
     } else {
         trid_ring_gather<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap, tuning::SCALED_K_TRID_RING>(
-            noc, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
+            noc, kv, kv, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
         scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
             dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
     }

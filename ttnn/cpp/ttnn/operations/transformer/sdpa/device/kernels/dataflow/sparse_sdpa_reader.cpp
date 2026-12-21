@@ -93,6 +93,8 @@ constexpr uint32_t cb_kreq = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg
 constexpr uint32_t cb_kack = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_KACK);
 constexpr uint32_t stage_pages = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_PAGES);
 constexpr bool staging = stage_pages > 0;
+constexpr uint32_t window_rows = get_named_compile_time_arg_val("window_rows");
+static_assert(window_rows == 0 || (!staging && !scaled_kv && !block_cyclic && kv_elem_bytes == sizeof(uint16_t)));
 constexpr uint32_t stage_num_cores = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_CORES);
 constexpr uint32_t cb_stage = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::CB_STAGE);
 constexpr uint32_t stage_num_banks = get_compile_time_arg_val(sparse_sdpa::reader_ct_arg::STAGE_NUM_BANKS);
@@ -303,6 +305,10 @@ void kernel_main() {
     experimental::CB scale_bcast_cb(cb_k_scale_bcast);
     const auto q = TensorAccessor(q_args, q_addr);
     const auto kv = TensorAccessor(kv_args, kv_addr);
+    const auto history =
+        window_rows == 0
+            ? kv
+            : TensorAccessor(kv_args, get_common_arg_val<uint32_t>(sparse_sdpa::reader_common_arg::HISTORY_ADDRESS));
     const auto idx = TensorAccessor(idx_args, idx_addr);
     // Reader-internal scratch for one token's index row (reserved once, reused).
     idx_cb.reserve_back(1);
@@ -441,8 +447,9 @@ void kernel_main() {
                     bc_sp,
                     bc_shard_stride_gap,
                     bc_slab_stride_gap,
-                    sparse_sdpa::tuning::K_TRID_RING>(
-                    noc, kv, k_write_ptr, idx_ptr, base, half, valid, k_row_bytes, kv_batch_page_offset);
+                    sparse_sdpa::tuning::K_TRID_RING,
+                    window_rows>(
+                    noc, kv, history, k_write_ptr, idx_ptr, base, half, valid, k_row_bytes, kv_batch_page_offset);
                 kack_cb.wait_front(1);  // writer's half landed in cb_k_rm L1
                 kack_cb.pop_front(1);
                 // Zero-fill the sentinel suffix: masked-key scores become a defined 0 (compute adds -inf).
