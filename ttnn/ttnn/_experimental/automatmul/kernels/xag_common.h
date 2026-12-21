@@ -136,7 +136,18 @@ constexpr uint32_t s_np(uint32_t i) { return RS ? Mt * Ktl / 2 : (RE[s_ch(i) + 1
 constexpr uint32_t s_p0(uint32_t i) { return RS ? 0 : RE[s_ch(i)] * Ktl / TPP + (i % SEGK) * s_np(i); }
 constexpr uint32_t s_na(uint32_t i) { return link_count(s_p0(i) + s_np(i)) - link_count(s_p0(i)); }
 // received packets of sub-block i (in the A order) in its first half (forwarded by the forward worker)
-constexpr uint32_t s_nlow(uint32_t i) { return link_count(s_p0(i) + (s_np(i) + 1) / 2) - link_count(s_p0(i)); }
+#ifdef XAG_FSPLIT
+// GCL13 (DESIGN.md 2.109, debug hook CCL_FSPLIT, the 4-die ring only): the forward chain carries XAG_FSPLIT / 256 of each
+// sub-block's far-slice packets, the backward chain the rest (a slower direction forwards less)
+#if defined(XAG_GEN) || defined(XAG_MC)
+#error "XAG_FSPLIT: the 4-die ring's store-and-forward gather only"
+#endif
+static_assert(XAG_FSPLIT >= 1 && XAG_FSPLIT <= 255 && !RS && !PROBE, "GCL13: the 4-die ring's far split");
+constexpr uint32_t s_split(uint32_t np) { return (np * XAG_FSPLIT + 255) / 256; }
+#else
+constexpr uint32_t s_split(uint32_t np) { return (np + 1) / 2; }
+#endif
+constexpr uint32_t s_nlow(uint32_t i) { return link_count(s_p0(i) + s_split(s_np(i))) - link_count(s_p0(i)); }
 // this direction's half of sub-block i (ring: the last forward segment carries the forward half or the backward half)
 constexpr uint32_t s_nh(uint32_t i) { return DIR == 0 ? s_nlow(i) : s_na(i) - s_nlow(i); }
 constexpr uint32_t s_qb0(uint32_t i) { return DIR == 0 ? 0 : s_nlow(i); }  // first forwarded index into A_i

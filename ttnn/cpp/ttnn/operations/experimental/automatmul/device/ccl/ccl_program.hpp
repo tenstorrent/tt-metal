@@ -84,6 +84,8 @@ struct Spec {
     std::function<std::array<uint32_t, 4>(uint32_t d)> strides;
     uint32_t segk = 0;
     bool swap = false;
+    int xnoc = -1;        // GCL13 debug hook CCL_XNOC: the direction whose workers send on NoC0 (-1: swap for all)
+    uint32_t fsplit = 0;  // GCL13 debug hook CCL_FSPLIT: the forward chain's far-slice share / 256 (0: half)
     // GCL: the group (ring_of the mesh axis): n dies; gen = the general gather kernels (XAG_GEN), every group but the
     // 4-die ring. set_group sets both and the gather strides (G rows of n slices).
     uint32_t n = N;

@@ -227,7 +227,12 @@ std::vector<ProgramDescriptor> die_programs(
                     ra.push_back(nd[0]);
                     ra.push_back(nd[1]);
                 }
-                rd.push_back(kd(kdir + "/xag_rd.cpp", s.cores[i], s.ct_args(link, d), ra, false, s.swap));
+                // GCL13 debug hook CCL_XNOC (s.xnoc >= 0): direction xnoc's workers send on NoC0, the other's on NoC1
+                const bool swd = s.xnoc >= 0 ? int(d) == s.xnoc : s.swap;
+                rd.push_back(kd(kdir + "/xag_rd.cpp", s.cores[i], s.ct_args(link, d), ra, false, swd));
+                if (s.fsplit > 0) {  // GCL13 debug hook CCL_FSPLIT (xag_common.h XAG_FSPLIT)
+                    rd.back().defines.emplace_back("XAG_FSPLIT", std::to_string(s.fsplit));
+                }
                 if (f2d) {
                     rd.back().defines.emplace_back("XAG_F2D", "1");
                     rd.back().defines.emplace_back("XAG_F2D_DIR", std::to_string(nd[2]));
@@ -275,7 +280,11 @@ std::vector<ProgramDescriptor> die_programs(
                     const uint32_t i = d * s.L + link;
                     auto a = wr_args[i];
                     a.insert(a.end(), extra[i].begin(), extra[i].end());
-                    v.push_back(kd(kdir + "/xag_wr.cpp", s.cores[i], s.ct_args(link, d), a, true, s.swap));
+                    v.push_back(kd(kdir + "/xag_wr.cpp", s.cores[i], s.ct_args(link, d), a, true,
+                                   s.xnoc >= 0 ? int(d) == s.xnoc : s.swap));  // (GCL13: CCL_XNOC)
+                    if (s.fsplit > 0) {
+                        v.back().defines.emplace_back("XAG_FSPLIT", std::to_string(s.fsplit));
+                    }
                     if (s.gen) {
                         const auto gd = gen_defines(g, r, d, s.mc, cnt);
                         v.back().defines.insert(v.back().defines.end(), gd.begin(), gd.end());
@@ -888,6 +897,17 @@ std::vector<CclLaunch> build_fused_ag(
             }
             if (const auto h = debug::get("CCL_SDLY")) {
                 spec.delay = uint32_t(std::stoul(*h));
+            }
+            // GCL13 debug hooks (A / B probes on the 4-die ring's store-and-forward gather, not priced): CCL_XNOC=d the
+            // workers of direction d send on NoC0 (reader NoC1), the other direction's on NoC1 (reader NoC0); CCL_FSPLIT=n
+            // the forward chain forwards n / 256 of the far slice (xag_common.h XAG_FSPLIT)
+            if (!spec.gen && !spec.mc && !(spec.mode & (4 | 4096))) {
+                if (const auto h = debug::get("CCL_XNOC")) {
+                    spec.xnoc = std::stoi(*h) ? 1 : 0;
+                }
+                if (const auto h = debug::get("CCL_FSPLIT")) {
+                    spec.fsplit = std::clamp<uint32_t>(uint32_t(std::stoul(*h)), 1, 255);
+                }
             }
             const Other o{ks, prog.cbs, sems_};
             const RingGeo& g = env.ring;
