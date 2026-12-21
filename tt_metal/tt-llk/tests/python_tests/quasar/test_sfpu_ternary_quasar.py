@@ -36,6 +36,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
+    SFPU_TERNARY_SCALAR,
     TEST_FACE_DIMS,
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
@@ -129,6 +130,9 @@ SFPU_WHERE_INPUT_DIMENSIONS = [[64, 64], [128, 64]]
 
 # Dest tile (relative to DST_INDEX) that where writes and PACK reads when it is not in0.
 SFPU_WHERE_SEPARATE_OUT_TILE = 3
+# where ignores the addcmul/addcdiv scalar. It is the float ternary rows' 2.0f (fp32 bits), so the
+# where and float ternary perf rows of perf_sfpu_ternary_quasar.py share one CSV schema.
+_SFPU_TERNARY_SCALAR_BITS = 0x40000000
 
 
 @dataclass
@@ -243,6 +247,7 @@ def _run_where_quasar(
             DEST_SYNC(),
             VECTOR_MODE(vector_mode),
             SFPU_WHERE_OUT_TILE(out_tile),
+            SFPU_TERNARY_SCALAR(_SFPU_TERNARY_SCALAR_BITS),
         ],
         "runtimes": [
             # Result tiles: perf normalizes per result tile, as on Wormhole/Blackhole.
