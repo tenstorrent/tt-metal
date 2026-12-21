@@ -170,6 +170,9 @@ private:
     // Set only when recv_core_ is a claimed service core; the dtor releases them to the per-core allocator.
     std::optional<DeviceAddr> svc_config_l1_addr_;
     std::optional<DeviceAddr> svc_data_l1_addr_;
+    // Config and FIFO L1 on an idle Ethernet receiver.
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_config_;
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_data_;
     MeshCoreCoord recv_core_;
     BufferType buffer_type_ = BufferType::L1;
     uint32_t fifo_size_ = 0;

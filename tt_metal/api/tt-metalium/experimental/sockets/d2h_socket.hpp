@@ -511,6 +511,8 @@ private:
     volatile uint32_t* hugepage_bytes_sent_host_ptr_ = nullptr;
 
     std::optional<DeviceAddr> svc_config_l1_addr_;
+    // Config L1 on an idle Ethernet sender.
+    std::shared_ptr<IdleEthL1Allocation> idle_eth_config_;
 
     // True when the sender is an L2CPU tile. Selects the L2CPU code paths in
     // init_sender_tlb() / write_socket_metadata() and blocks descriptor export.

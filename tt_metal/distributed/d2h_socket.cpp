@@ -6,6 +6,7 @@
 #include <internal/service/service_core_manager.hpp>
 #include <internal/l1_ecc_halt.hpp>
 #include "tt_metal/distributed/mesh_socket_utils.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "distributed/mesh_device_impl.hpp"
 #include "impl/context/metal_env_impl.hpp"
 #include <tt-metalium/experimental/sockets/named_shm.hpp>
@@ -207,6 +208,15 @@ void D2HSocket::init_config_buffer(const std::shared_ptr<MeshDevice>& mesh_devic
     const SocketSenderSize sender_size(mesh_device->impl().metal_env().get_hal().get_alignment(HalMemType::L1));
     uint32_t config_buffer_size = sender_size.md_size_bytes + sender_size.ack_size_bytes + sender_size.enc_size_bytes;
 
+    if (sender_core_.core_type == CoreType::ETH) {
+        sender_core_type_ = HalProgrammableCoreType::IDLE_ETH;
+        if (rank_owns_endpoint_) {
+            idle_eth_config_ = allocate_idle_eth_socket_l1(*mesh_device, sender_core_, config_buffer_size);
+            config_buffer_address_ = static_cast<uint32_t>(idle_eth_config_->addr());
+        }
+        return;
+    }
+
     auto shard_params = ShardSpecBuffer(
         CoreRangeSet(CoreRange(sender_core_.core_coord)), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
 
@@ -293,8 +303,8 @@ void D2HSocket::write_socket_metadata(
 }
 
 CoreCoord D2HSocket::sender_virtual_core(const MeshDevice& mesh_device, ChipId device_id) const {
-    if (sender_core_type_ == HalProgrammableCoreType::TENSIX) {
-        return mesh_device.worker_core_from_logical_core(sender_core_.core_coord);
+    if (sender_core_type_ == HalProgrammableCoreType::TENSIX || sender_core_.core_type == CoreType::ETH) {
+        return socket_core_virtual_coord(mesh_device, sender_core_);
     }
     return mesh_device.impl().metal_env().get_cluster().get_virtual_coordinate_from_physical_coordinates(
         device_id, sender_core_.core_coord);
