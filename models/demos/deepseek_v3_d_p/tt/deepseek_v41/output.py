@@ -60,15 +60,13 @@ class TtV41Output(LightweightModule):
             raise ValueError(f"Expected BF16 [1, {self.heads}, tokens, 512] SDPA output")
         rows = x.shape[2]
         tuned = rows == 160 and tuple(self.wo_a.shape) == (1, 8, 4096, 1024) and tuple(self.wo_b.shape) == (8192, 5120)
-        tokens = ttnn.transpose(rope.inverse(x), 1, 2)
-        grouped = ttnn.reshape(tokens, (1, rows, self.groups, self.wo_a.shape[-2]))
+        # Treat each WO-A group as a batch so only heads within a group are joined.
+        heads = ttnn.reshape(rope.inverse(x), (self.groups, self.heads // self.groups, rows, 512))
+        grouped = ttnn.reshape(ttnn.experimental.nlp_concat_heads(heads), (1, self.groups, rows, self.wo_a.shape[-2]))
         latent = ttnn.matmul(
-            ttnn.transpose(grouped, 1, 2),
-            self.wo_a,
-            program_config=_WO_A_160 if tuned else None,
-            compute_kernel_config=self.compute,
+            grouped, self.wo_a, program_config=_WO_A_160 if tuned else None, compute_kernel_config=self.compute
         )
-        merged = ttnn.reshape(ttnn.transpose(latent, 1, 2), (1, 1, rows, self.wo_b.shape[0]))
+        merged = ttnn.experimental.nlp_concat_heads(latent)
         return ttnn.matmul(
             merged, self.wo_b, program_config=_WO_B_160 if tuned else None, compute_kernel_config=self.compute
         )
