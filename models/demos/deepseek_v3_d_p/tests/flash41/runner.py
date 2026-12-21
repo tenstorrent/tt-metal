@@ -124,7 +124,7 @@ def serve_probes(runtime, cache, prompt_dir, logs):
         ttnn = runner.ttnn
         if not ttnn.distributed_context_is_initialized():
             ttnn.init_distributed_context()
-        assert ttnn.distributed_context_get_size() == 1
+        assert int(ttnn.distributed_context_get_size()) == 1
         assert runner.NUM_USERS == cfg.num_users == 2 and runner.FORWARD_CHUNKS == cfg.forward_chunks == 1
         layout = runner.StageLayout.from_env(1)
         service_id = f"flash_{uuid.uuid4().hex}"

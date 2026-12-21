@@ -198,7 +198,8 @@ def test_serving_launch(tmp_path, monkeypatch, expect_error, fail):
         module = original(name)
         if name == "prefill_runner":
             module._serve_request = serve
-            module.ttnn = Mock(distributed_context_get_size=lambda: 1)
+            size = module.ttnn.Size(1)
+            module.ttnn = Mock(distributed_context_get_size=lambda: size)
         return module
 
     monkeypatch.setattr(launch, "_load", load)
