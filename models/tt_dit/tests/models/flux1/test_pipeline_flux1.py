@@ -16,6 +16,9 @@ from ....pipelines.events import profiler_event_callback
 from ....pipelines.flux1.pipeline_flux1 import Flux1Pipeline
 from ....utils.test import REQ_EXACT, preset_row
 
+# main's device params for this test, on top of the pipeline's.
+DEVICE = {**REQ_EXACT, "trace_region_size": 50000000}
+
 
 @pytest.mark.parametrize(
     "no_prompt",
@@ -32,12 +35,12 @@ from ....utils.test import REQ_EXACT, preset_row
 @pytest.mark.parametrize(
     "mesh_device, device_params, pipeline_config",
     [
-        preset_row(Flux1Pipeline, (1, 2), id="1x2sp0tp1", device=REQ_EXACT),
-        preset_row(Flux1Pipeline, (2, 2), id="2x2sp0tp1", device=REQ_EXACT),
-        preset_row(Flux1Pipeline, (2, 4), id="2x4sp0tp1", device=REQ_EXACT, config={"num_links": 1}),
-        preset_row(Flux1Pipeline, (4, 8), id="4x8sp0tp1", device=REQ_EXACT, config={"num_links": 4}),
+        preset_row(Flux1Pipeline, (1, 2), id="1x2sp0tp1", device=DEVICE),
+        preset_row(Flux1Pipeline, (2, 2), id="2x2sp0tp1", device=DEVICE),
+        preset_row(Flux1Pipeline, (2, 4), id="2x4sp0tp1", device=DEVICE, config={"num_links": 1}),
+        preset_row(Flux1Pipeline, (4, 8), id="4x8sp0tp1", device=DEVICE, config={"num_links": 4}),
         preset_row(
-            Flux1Pipeline, (4, 8), id="4x8sp1tp0", device=REQ_EXACT, config={"sp": (8, 1), "tp": (4, 0), "num_links": 4}
+            Flux1Pipeline, (4, 8), id="4x8sp1tp0", device=DEVICE, config={"sp": (8, 1), "tp": (4, 0), "num_links": 4}
         ),
     ],
     indirect=["mesh_device", "device_params"],

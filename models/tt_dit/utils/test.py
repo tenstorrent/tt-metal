@@ -47,8 +47,9 @@ WH_ONLY = pytest.mark.skipif(ttnn.device.is_blackhole(), reason="Wormhole-only m
 def preset_row(pipeline, mesh_shape, *, id, config=None, device=None, extra=(), marks=()):
     """A test row `(mesh_shape, device params, pipeline config, *extra)` from the pipeline's presets.
 
-    `config` goes on top of `get_pipeline_config` and `device` on top of `get_device_params`. A `ValueError` from
-    `get_pipeline_config` (no preset for the shape on this chip type) skips the row, so the test module still collects.
+    `config` goes on top of `get_pipeline_config` and `device` on top of `get_device_params`; a None in `device` removes
+    the key, so the opener's default applies. A `ValueError` from `get_pipeline_config` (no preset for the shape on
+    this chip type) skips the row, so the test module still collects.
     """
     try:
         pipeline_config = pipeline.get_pipeline_config(mesh_shape, **(config or {}))
@@ -56,6 +57,7 @@ def preset_row(pipeline, mesh_shape, *, id, config=None, device=None, extra=(), 
         skip = pytest.mark.skip(reason=str(error))
         return pytest.param(mesh_shape, None, None, *extra, id=id, marks=[*marks, skip])
     device_params = {**pipeline.get_device_params(mesh_shape, pipeline_config), **(device or {})}
+    device_params = {key: value for key, value in device_params.items() if value is not None}
     return pytest.param(mesh_shape, device_params, pipeline_config, *extra, id=id, marks=marks)
 
 
