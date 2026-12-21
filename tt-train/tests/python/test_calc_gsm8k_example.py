@@ -1,25 +1,33 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""calc-gsm8k example: calculator, tool schema and rewards. Needs only the Qwen3 tokenizer."""
+"""calc-gsm8k example: calculator, tool schema and rewards. Needs the Qwen3 tokenizer, no device."""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import os
+import sys
+from types import SimpleNamespace
 
 import pytest
 from transformers import AutoTokenizer
 from transformers.utils import get_json_schema
 from ttml.trainers.grpo_trainer.tool_calling import Qwen3ToolCallParser, ToolCall, run_tool_calls
 
-_UTILS = os.path.join(
-    os.path.dirname(__file__), "..", "..", "sources", "examples", "grpo", "calc_gsm8k", "calc_gsm8k_utils.py"
-)
-_spec = importlib.util.spec_from_file_location("calc_gsm8k_utils", _UTILS)
-calc = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(calc)
+_DIR = os.path.join(os.path.dirname(__file__), "..", "..", "sources", "examples", "grpo", "calc_gsm8k")
+
+
+def _load(name):
+    spec = importlib.util.spec_from_file_location(name, os.path.join(_DIR, f"{name}.py"))
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+calc = _load("calc_gsm8k_utils")
 
 
 @pytest.mark.parametrize(
@@ -57,6 +65,14 @@ def test_float_gold():
     assert calc.float_gold(1600.0) == "1600"
     assert calc.float_gold(3244047.0999999996) == "3244047.1"
     assert calc.float_gold(-0.5) == "-0.5"
+
+
+def test_completions_writer_creates_the_output_dir(tmp_path):
+    writer = _load("calc_gsm8k_grpo").CompletionsWriter(str(tmp_path / "run"))
+    assert not (tmp_path / "run").exists()
+    writer.on_train_begin(None)
+    writer.on_step_end(SimpleNamespace(metrics={}), 1)
+    assert (tmp_path / "run" / "completions.jsonl").exists()
 
 
 @pytest.fixture(scope="module")

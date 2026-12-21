@@ -33,7 +33,11 @@ class CompletionsWriter(TrainerCallback):
     """
 
     def __init__(self, output_dir):
+        self.output_dir = output_dir
         self.path = os.path.join(output_dir, "completions.jsonl")
+
+    def on_train_begin(self, trainer):
+        os.makedirs(self.output_dir, exist_ok=True)
 
     def on_step_end(self, trainer, step, *args, **kwargs):
         metrics = trainer.metrics
