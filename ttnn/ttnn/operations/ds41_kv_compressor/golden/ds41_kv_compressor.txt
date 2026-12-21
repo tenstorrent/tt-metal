@@ -1,0 +1,216 @@
+# golden: ds41_kv_compressor
+Single-chip fused KV compressor of DeepSeek-V4.1-Flash prefill (one chip of a
+Blackhole Galaxy 8x4, per-chip view). From the compressor's projection output
+it computes, in ONE fused op, the compressed-KV latent and the compressed KV
+itself as 320-byte bfloat4_b row records, the format the served KV cache and
+decode use.
+
+The op is hyper-specialized for this one model: one input dtype, fixed widths
+(512 values per compressed row), compression ratio 1 or 2, and the per-chip row
+counts listed below. It is NOT a general op.
+
+## Math
+
+Let `bf16(t)` = round fp32 to bfloat16 to nearest, ties to EVEN
+(`t.to(torch.bfloat16)`). All arithmetic below is fp32 unless it says bf16.
+
+Input per call: `p`, the projection output of this chip's `rows` tokens in
+natural order (adjacent rows are adjacent tokens).
+
+1. Pool (ratio 2 only). `p` is `[rows, 1024]` = `[kv | gate]` per token,
+   kv = p[:, 0:512], gate = p[:, 512:1024]. Tokens 2j and 2j+1 form group j.
+   Per group j and per channel c (each of the 512 channels independently):
+
+       m      = max(gate[2j, c], gate[2j+1, c])
+       e0     = exp(gate[2j, c]   - m)
+       e1     = exp(gate[2j+1, c] - m)
+       pooled[j, c] = kv[2j, c] * (e0 / (e0 + e1)) + kv[2j+1, c] * (e1 / (e0 + e1))
+
+   i.e. `(kv.view(-1, 2, 512) * gate.view(-1, 2, 512).softmax(dim=1)).sum(dim=1)`.
+   Ratio 1: `p` is `[rows, 512]` and `pooled = p` (one group per token).
+   Output rows `n = rows / ratio`.
+
+2. Round:            `x = bf16(pooled)`                                  [n, 512]
+
+3. RMSNorm (fp32 math on the bf16 values x):
+       `y = x * rsqrt(mean(x * x, over the 512 values of the row) + eps)`
+       `latent = bf16(norm_weight * y)`                                  [n, 512]   <- OUTPUT 1
+
+4. RoPE on the last 64 values (columns 448..511) of each row; columns 0..447
+   are copied unchanged. Pair i = columns (448 + 2i, 449 + 2i), i = 0..31,
+   a = latent[r, 448 + 2i], b = latent[r, 449 + 2i], c = cos[r, 2i], s = sin[r, 2i]
+   (the pair tables hold each angle twice: cos[r, 2i] == cos[r, 2i + 1],
+   sin[r, 2i] == sin[r, 2i + 1]):
+
+       ckv[r, 448 + 2i] = bf16( fp32(a * c) - fp32(b * s) )
+       ckv[r, 449 + 2i] = bf16( fp32(a * s) + fp32(b * c) )
+
+   a, b, c, s are bf16 values, so each product is exact in fp32; the sum or
+   difference rounds once in fp32 (to nearest even), then once to bf16.
+   `ckv[r, 0:448] = latent[r, 0:448]`.
+   This is DeepSeek's RoPE (exact fp32, one RNE rounding). The stock
+   `ttnn.experimental.deepseek_prefill.rotary_embedding_indexed` differs (three
+   ties-away bf16 roundings) and is NOT the reference.
+
+5. Rows at or past `valid` are zero: `ckv[valid:, :] = 0`.
+
+6. 4-bit records (OUTPUT 2), one 320-byte record per row of ckv, byte for byte
+   the host rule `encode_rows` of tt-metal's DeepSeek-V4.1 bfp pack reference
+   (branch dnijemcevic/model_bringup,
+   ttnn/ttnn/bringup/ds41/bfp_pack/tests/reference.py; the same rule as
+   models/demos/deepseek_v41_flash_d_p/reference/ds41_ref.py bfp_round(t, 3,
+   "even")):
+   - the 512 values form 32 groups of 16 consecutive values;
+   - per group: the shared exponent E = the group's largest biased fp32
+     exponent; each value is rounded to nearest, ties to even, onto the grid
+     `q * 2^(E - 127 - 2)`, `|q| <= 7` (clamped); a group whose largest
+     magnitude is below 2^-126 is all zeros with exponent byte 0;
+   - nibble = sign bit (bit 3) | |q| (bits 0..2); a zero value has sign 0;
+   - record = bytes 0..31: the 32 exponent bytes (group order), bytes 32..63:
+     the same 32 bytes again, bytes 64..319: the 512 nibbles, two per byte,
+     value 2k in the LOW nibble of byte 64 + k.
+   The op MUST follow this host rule, including its small-group threshold: the
+   existing SFPU bfloat4_b rounding (ttnn/ttnn/bringup/ds41/common/kernels/
+   ckv_round_bfp4.hpp) writes 0 for a group whose largest magnitude is below
+   2^-124, where the host rule keeps groups down to 2^-126.
+
+## Shapes (per chip)
+
+`rows` in {256, 512, 640, 1024} (chunks of 2048, 4096, 5120, 8192 tokens
+over 8 chips); ratio 2 for KV source layers 2, 8, 14; ratio 1 for layer 20.
+
+    p            [1, 1, rows, 1024]  float32   TILE, DRAM interleaved   (ratio 2)
+                 [1, 1, rows, 512]   float32   TILE, DRAM interleaved   (ratio 1)
+    norm_weight  [1, 1, 1, 512]      bfloat16  ROW_MAJOR, DRAM interleaved
+    cos, sin     [1, 1, n, 64]       bfloat16  TILE, DRAM interleaved   (n = rows / ratio)
+    latent       [1, 1, n, 512]      bfloat16  TILE, DRAM interleaved   (OUTPUT 1)
+    records      [1, 1, n, 320]      uint8     ROW_MAJOR, DRAM interleaved, one record per page   (OUTPUT 2)
+
+The ratio is derived from p's width (1024 -> 2, 512 -> 1); it is not an
+argument.
+
+Function signature must be exactly:
+
+    from ttnn.operations.ds41_kv_compressor import ds41_kv_compressor
+
+    ds41_kv_compressor(
+        p: ttnn.Tensor,                                              # [1, 1, rows, 1024 | 512] float32
+        norm_weight: ttnn.Tensor,                                    # [1, 1, 1, 512] bfloat16
+        cos: ttnn.Tensor,                                            # [1, 1, n, 64] bfloat16
+        sin: ttnn.Tensor,                                            # [1, 1, n, 64] bfloat16
+        *,
+        valid: int,                                                  # complete groups, 0 <= valid <= n
+        eps: float,                                                  # RMSNorm epsilon (an input: the model passes
+                                                                     # its config norm_eps, 1e-20; the golden tests
+                                                                     # pass 1e-6 to the op and the reference alike)
+        bf16_rounding: str = "rne",                                  # "rne" (only value for now)
+        compute_kernel_config: ttnn.ComputeConfigDescriptor = None,  # keyword-only
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]                             # (latent, records)
+
+This supports these call patterns:
+- latent, records = ds41_kv_compressor(p, w, cos, sin, valid=n, eps=eps)      # every group complete
+- latent, records = ds41_kv_compressor(p, w, cos, sin, valid=v, eps=eps)      # v < n: rows >= v are zero records;
+                                                                              # latent rows >= v: any content
+- ds41_kv_compressor(..., compute_kernel_config=ttnn.ComputeConfigDescriptor(
+      math_fidelity=ttnn.MathFidelity.HiFi2, fp32_dest_acc_en=True))
+
+`valid` and the tensor addresses change from call to call; the op must not need
+a new program per `valid` value.
+
+The op MUST follow the registry model (see eval/op_template.py):
+
+- Declare INPUT_TAGGERS, SUPPORTED, EXCLUSIONS inline in the op file.
+  INPUT_TAGGERS: `ratio` (from p's last dim: 1024 -> 2, 512 -> 1, any other
+  width -> 0) and `rows` (p's row count). Both taggers are total: they return a
+  value for any shape and never raise; a value outside SUPPORTED (ratio 0, rows
+  768, ...) is refused by validate(). EXCLUSIONS = [].
+  Do NOT declare INVALID — it lives in feature_spec.py.
+- Implement validate() that raises the typed support refusal
+  `UnsupportedAxisValue` from ttnn.operations._op_contract (a NotImplementedError)
+  for cells outside SUPPORTED: p's dtype, layout, memory layout / buffer type,
+  width (ratio) and row count (rows), fp32_dest_acc_en, bf16_rounding.
+- The public entry point calls validate() as its first line.
+
+Phase 0 SUPPORTED is the whole TARGET:
+
+- dtype:            float32       (p)
+- layout:           TILE_LAYOUT
+- memory_layout:    INTERLEAVED
+- buffer_type:      DRAM
+- fp32_dest_acc_en: True
+- bf16_rounding:    rne
+- ratio:            1, 2
+- rows:             256, 512, 640, 1024
+- tail:             full, partial  (valid == n, valid < n)
+
+INVALID: none (`INVALID = []`).
+
+## Precision
+
+Every rounding point is specified exactly (steps 2, 3, 4, 6), so the checks
+separate what is computed approximately from what must be exact:
+
+- Pool and RMSNorm (exp, divide, rsqrt) are approximate on the device. OUTPUT
+  1 (latent) rows < valid are compared with the torch reference of steps 1-3
+  computed from the SAME fp32 input p, within the thresholds in feature_spec.py
+  CHECK_DEFAULTS / LOOSE_CASES extras (bf16 ulp distance and the fraction of
+  values that differ). OUTPUT 1 rows >= valid are not checked (any content).
+- RoPE from the op's own latent is exact: the ckv rows the op encodes must
+  equal step 4 applied to OUTPUT 1 bit for bit (checked through OUTPUT 2).
+- OUTPUT 2 (records) must equal `encode_rows` of (step 4 + step 5 applied to
+  the op's own OUTPUT 1) byte for byte, every row, including the rows >= valid.
+- Determinism: two calls on the same inputs give byte-identical OUTPUT 2 and
+  byte-identical OUTPUT 1 rows < valid.
+
+Define the default config (HiFi2, fp32_dest_acc_en=True, math_approx_mode=False)
+in one exported `default_compute_kernel_config()` and resolve `None` through
+it; the golden axis-tagger reads the same factory.
+
+## Rules
+
+- When rounding fp32 to bf16 (steps 2, 3 and 4): MUST round to nearest, ties
+  to even, in the SFPU (the integer sequence of tt-metal's
+  `float32_to_bf16_rne`, ckernel_sfpu_conversions.h: lsb = (bits >> 16) & 1;
+  bits += 0x7fff + lsb; bits &= 0xffff0000). MUST NOT rely on the packer's
+  fp32 -> bf16 conversion for these values (it rounds ties away from zero) for
+  rounding; packing values that are already bf16 is fine.
+- When rounding onto the bfloat4_b grid (step 6): MUST round to nearest even
+  per the host rule; the device packer alone rounds differently, so the values
+  MUST be on the grid before the packer writes them. MUST follow the host rule's
+  small-group threshold (2^-126), not the 2^-124 of ckv_round_bfp4.hpp.
+- When computing step 3's norm_weight * y and step 4's products and sum: MUST
+  be done on the SFPU in fp32 (exact products, one fp32 rounding for the sum).
+- When summing x * x for the RMSNorm: MUST accumulate in fp32 with the SFPU
+  (an FPU reduce reads fp32 operands at about TF32 precision).
+- When computing exp, divide and rsqrt: MUST NOT use approximate modes
+  (math_approx_mode=False).
+- When any step uses the FPU: math fidelity HiFi2, fp32 DEST (this is the rule
+  for FPU steps; it does not move the SFPU steps above to the FPU).
+- The op MUST be fused: its own dataflow and compute kernels on device.
+  MUST NOT write any intermediate (pooled, x, y, ckv) to DRAM; DRAM traffic
+  is p, norm_weight, cos, sin in and the two outputs out. MUST NOT call
+  ttnn compute ops (ttnn.exp, ttnn.rms_norm, ttnn.experimental.rotary_embedding*,
+  typecast, ...) from Python.
+- When placing work on cores: MUST derive the grid and core coordinates from
+  the device. The work split, core grid, L1 use and data movement are the
+  implementer's choice.
+- When the work split makes several cores contribute to one row (e.g. the
+  RMS sum): the result MUST NOT depend on timing; repeated calls give
+  bit-identical outputs.
+
+## Validation
+
+Registry axes (p's dtype, layout, memory layout, buffer type, width -> ratio,
+row count -> rows; fp32_dest_acc_en; bf16_rounding) outside SUPPORTED: validate()
+raises UnsupportedAxisValue (ttnn.operations._op_contract, a NotImplementedError),
+e.g. p bfloat16, p 768 wide (ratio 0), rows 768.
+
+validate() (or the entry point) must raise ValueError or RuntimeError for the
+other contract violations (not registry axes):
+- p not rank 4 [1, 1, rows, width]
+- norm_weight not [1, 1, 1, 512] bfloat16
+- cos / sin not [1, 1, rows / ratio, 64] bfloat16 TILE
+- valid outside [0, rows / ratio]
+
+Output: (latent [1, 1, n, 512] bfloat16 TILE DRAM interleaved,
+records [1, 1, n, 320] uint8 ROW_MAJOR DRAM interleaved, one record per page).
