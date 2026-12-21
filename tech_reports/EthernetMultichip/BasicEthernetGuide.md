@@ -526,6 +526,9 @@ for (std::size_t i = sender_channels_start;
      i++
 ) {
     while(not eth_is_receiver_channel_send_done(i)) {
+        // Re-read bytes_sent from L1 on the next check (needed on Blackhole,
+        // where ERISC L1 reads are cached)
+        invalidate_l1_cache();
         // For better performance, don’t call this every iteration. Instead,
         // consider calling after after a large number of idle loop iterations
         // are completed, due to large performance overhead of the run_routing()
