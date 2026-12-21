@@ -202,6 +202,7 @@ def test_perf_matmul(
             tile_count_res=matmul_dims.output_tile_cnt,
         ),
         dest_acc=dest_acc,
+        uses_pack_api_shim=True,
     )
 
     configuration.run(perf_report)
@@ -498,6 +499,7 @@ def test_perf_math_matmul(
             tile_count_res=matmul_config.tile_dimensions.output_tile_cnt * num_blocks,
         ),
         dest_acc=matmul_config.dest_acc,
+        uses_pack_api_shim=True,
     )
 
     configuration.run(perf_report)
