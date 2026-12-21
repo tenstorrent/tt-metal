@@ -378,7 +378,7 @@ inline uint32_t outstanding(uint32_t trid) {
 }
 
 // Gives this hart's reads the transaction id `trid` (kept by the command buffer until the kernel ends).
-inline void read_trid(uint32_t trid) { ncrisc_noc_set_transaction_id(noc_index, read_cmd_buf, trid); }
+inline void read_trid(uint32_t trid) { noc_async_read_set_trid(trid); }
 
 // THE TRANSACTION IDS. An id's count of unacknowledged requests is a core's, so the harts of a core carry different
 // ids, and the runtime leaves a kernel the ids 1 to USER_TXN_ID_MAX. A stream's reader carries kReadTrid0 and
