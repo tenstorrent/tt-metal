@@ -58,13 +58,14 @@
 // LLK direct, each for the lack of a compute-API call that works on a region of L1 without a dataflow buffer: the
 // formats and buffer descriptors of both unpackers and the packer, the product's set-up, the loads of the bias rows
 // and of the products' tiles, the packs. (compute_kernel_hw_startup, mm_tilize_in0_init, mm_tilize_in0_bcast_rows,
-// pack_init and pack_tile take dataflow buffers.) And with the tile chain: its hand-overs (tile_regs_acquire,
-// tile_regs_commit, tile_regs_wait and tile_regs_release hand a section over) and the fourth thread's row broadcast
-// (the compute API has no call for that thread but SfpuOp's, on dataflow buffers).
+// pack_init and pack_tile take dataflow buffers.) And of the tile chain, whose other calls are dest_tile_chain.h's:
+// the pack thread's packs and hand-ons, and the fourth thread's set-up and load of the bias rows, which take the
+// store's address and the rows' places in it.
 
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/dest_tile_chain.h"
 #include "api/compute/experimental/matmul_tilize_in0.h"
 #include "api/compute/experimental/wait_drained.h"
 #include "api/compute/pack.h"
@@ -80,7 +81,6 @@
 #include "risc_common.h"
 #endif
 #ifdef TRISC_MATH
-#include "experimental/llk_math_dest_tiles.h"
 #include "llk_math_common.h"
 #endif
 #ifdef TRISC_PACK
@@ -112,8 +112,7 @@ constexpr bool kTileChain = true;
 //     unpackers start on them while the pass before still runs (the thread's TRISC is ahead of its thread by then
 //     and has issued them behind that pass's last loads). The engine's first pass has no pass before it: its first
 //     loads are the sweep's own.
-// Without the chain the post is mm_tilize_in0_block_commit. LLK direct: the chain's hand-overs, which have no
-// compute-API call.
+// The posts are dest_tile_chain.h's with the chain and mm_tilize_in0_block_commit without it.
 //
 // The accumulators of a pass's last two tile-rows (the tile chain) are handed over with ONE unit for all of them,
 // and no wait for the math unit. The unit follows the pass's last product in the thread's order. The first of these
@@ -257,7 +256,7 @@ void kernel_main() {
 #endif
 #ifdef TRISC_MATH
     if constexpr (tile_chain) {
-        _llk_math_dest_tiles_init_();
+        dest_tile_chain_math_init();
     } else {
         _llk_math_pack_sync_init_<DST_SYNC_MODE>();
     }
@@ -363,20 +362,17 @@ void kernel_main() {
             mm_tilize_in0_block_at(dest_row);
             if (pass != 0) {
                 if constexpr (tile_chain) {
-                    _llk_math_dest_tiles_post_();
+                    dest_tile_chain_commit();
                 } else {
                     mm_tilize_in0_block_commit();
                 }
             }
 #endif
             if constexpr (tile_chain) {
-#ifdef TRISC_MATH
                 // (the first pass's section is free, and its start values are the math thread's own copies)
-                // LLK direct: tile_regs_acquire waits for a section that the pack thread released.
                 if (pass != 0) {
-                    _llk_math_dest_tiles_start_();
+                    dest_tile_chain_acquire();
                 }
-#endif
             } else {
                 tile_regs_acquire();
             }
@@ -438,16 +434,16 @@ void kernel_main() {
                         _llk_sfpu_bcast_rows_load_(lead_row, lead_row + right, other_row, other_row + right);
                         loaded = u;
                     }
-                    _llk_sfpu_bcast_rows_start_(section * section_tiles);
+                    dest_tile_chain_bcast_rows_start(section * section_tiles);
                     for (uint32_t q = 0; q < tiles; ++q) {
                         // (the load's row 0 is the lead channel tile's, whose accumulators are the Dest tiles q of
                         // channel_of(q, lead) == lead)
-                        _llk_sfpu_bcast_rows_tile_(channel_of(q, 0), q < packed[section]);
+                        dest_tile_chain_bcast_rows_tile(channel_of(q, 0), q < packed[section]);
                     }
-                    _llk_sfpu_bcast_rows_done_();
+                    dest_tile_chain_bcast_rows_done();
                     // The units of the tiles that the section's pass before had beyond this pass's.
                     for (uint32_t q = tiles; q < packed[section]; ++q) {
-                        _llk_sfpu_bcast_rows_skip_tile_();
+                        dest_tile_chain_skip_tile();
                     }
                 }
                 packed[section] = tiles;
@@ -613,7 +609,7 @@ void kernel_main() {
             // last tile a pack of one row into the store's signal page (Signal::pack_end), since the next pass's
             // accumulators may still be being summed. With the seam's one unit for the pass's last two tile-rows
             // a unit is taken for the first accumulator of those, and for each one before them.
-            // LLK direct: tile_regs_wait and tile_regs_release take and release a section.
+            // LLK direct: the chain's packs name the packer's buffer descriptors, which are on regions of L1.
             const uint32_t section = pass % 2;
             for (uint32_t q = 0; q < pass_rows * lanes_walk::kCols; ++q) {
                 const uint32_t i = q / lanes_walk::kCols, d = channel_of(q, lead);
@@ -649,7 +645,7 @@ void kernel_main() {
     // The seam: what is owed for the last pass.
     if (pass != 0) {
         if constexpr (tile_chain) {
-            _llk_math_dest_tiles_post_();
+            dest_tile_chain_commit();
         } else {
             mm_tilize_in0_block_commit();
         }
@@ -659,7 +655,7 @@ void kernel_main() {
     if constexpr (tile_chain) {
         // The units of the last passes' tiles, which no start value follows.
         for (uint32_t q = 0; q < packed[0] + packed[1]; ++q) {
-            _llk_sfpu_bcast_rows_skip_tile_();
+            dest_tile_chain_skip_tile();
         }
     }
 #endif

@@ -28,10 +28,10 @@
 #include <cstdint>
 
 #include "api/compute/common.h"
+#include "api/compute/experimental/dest_tile_chain.h"
 #include "api/compute/experimental/matmul_tilize_in0.h"
 #include "ttnn/cpp/ttnn/operations/experimental/quasar/conv2d/device/kernels_codegen/conv2d_sweep.hpp"
 #ifdef TRISC_MATH
-#include "experimental/llk_dest_tile_chain.h"
 #include "experimental/llk_math_matmul_reuse.h"
 #endif
 #ifdef TRISC_UNPACK
@@ -373,10 +373,9 @@ ALWI void sweep_bias_tiles(uint32_t products) {
 // The products of a sweep of `rows` tile-rows (and with `one` the one accumulator of the tile-row after them): a
 // tile-row's first product releases the weight, its second the input, the K tile's last both.
 // `handed`: the accumulators, from the first, that the thread hands to the pack thread itself as their last products
-// are issued, in the sweep's last K tile (the Dest tile chain, llk_dest_tile_chain.h): a unit of ACC_DONE each, issued
+// are issued, in the sweep's last K tile (the Dest tile chain, dest_tile_chain.h): a unit of ACC_DONE each, issued
 // behind the closing instruction of the NEXT product, so that the accumulator's last result is written when the pack
 // thread learns of it. Each is one instruction of the thread between two products.
-// LLK direct: the tile chain's hand-overs have no compute-API call.
 ALWI void sweep_products_at(
     uint32_t rows, bool one, uint32_t k_tiles, DataFormat format, uint32_t dest_row, bool closes, uint32_t handed) {
     for (uint32_t k = 0; k < k_tiles; ++k) {
@@ -385,7 +384,7 @@ ALWI void sweep_products_at(
             _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(
                 format, format, ckernel::p_setrwc::CLR_A, false /*block_done*/);
             if (kCols * i <= hand && i != 0) {
-                _llk_dest_tile_chain_post_<ckernel::dest_tile_chain::ACC_DONE>();
+                dest_tile_chain_tile_done();
             }
             if (one || i + 1 != rows) {
                 _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(
@@ -394,7 +393,7 @@ ALWI void sweep_products_at(
                 _llk_math_matmul_reuse_next_tile_<MATH_FIDELITY>(format, format, ckernel::p_setrwc::CLR_AB, closes);
             }
             if (kCols * i < hand) {
-                _llk_dest_tile_chain_post_<ckernel::dest_tile_chain::ACC_DONE>();
+                dest_tile_chain_tile_done();
             }
         }
         if (one) {
