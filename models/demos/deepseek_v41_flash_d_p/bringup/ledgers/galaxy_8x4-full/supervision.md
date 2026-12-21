@@ -832,3 +832,23 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   under the isolation tracer (~10.5 min; host RAM available 330.2 GB at the load).
 - 15:26 heartbeat: test_serving_load (traced) at 7 min, host RAM available 133.9 GB mid-test (both loads in one process).
 - 15:31 DL.1 PASS -> 04d53257cf8 (test_serving_load traced 623 s; determinism and no-rebuild kept). Freed 8.77 GiB a chip after load (19.24 -> 10.47 GiB), 10.0 GiB at the chunk peak; free a chip with 8 slots at 1M: 12.6 -> 21.4 GiB (peak 10.6 -> 20.6); 8 slots fit ~4.25M -> ~9.1M tokens each (linear). Run stopped at --until DL.1; waiting for the owner (push on their word).
+- 15:3x owner: push. Pushed 587d3d77312..554541d6bae (DL.1 + records). Box idle: no orchestrator, no device job, no chip held. Waiting: the packed 4x2k device check (goldens from bgdepyc01 ~09:00 tomorrow), the 10k-chunk option (owner's go).
+
+## 2026-12-21 session start (infrastructure)
+
+- 2026-12-16 ~16:00 -> 2026-12-21 09:54: another user held this node (Slurm job 299280, hy4-galaxy). Treated as an
+  unknown box. Re-reserved for the owner: Slurm job 300194 since 2026-12-21 09:54 UTC, no time limit.
+- 10:35 box check: no chip-in-use lock held (no CHIP_IN_USE files in /dev/shm), no other user's device process; 33
+  /dev/tenstorrent; uptime 4d19h (no reboot since 12-16). recover-hosts (skip mpi stress / reset / sys-triage) OK,
+  all links healthy (its S3 upload of the health record failed: no uploader agent on this node; not ours).
+  test_box on the spec's 8x4 PASS (9 s).
+- Host RAM baseline: total 405.1 GB, free 241.4 GB, available 304.8 GB (12-16 after reboot: 353.1 GB available;
+  -48 GB, driver memory not returned across the other user's tenancy + DL.1's 4.2 GB; hugepages 1412 x 2 MB all used).
+  The serving load needs ~248 GB: still fits; a full-model load next to it may not (watch it).
+- Build: 2026-12-16 04:39 (_ttnn.so), commits after it are Python only; no rebuild.
+- In place: weight cache /scratch/.../tt_cache (570 GB), goldens mirror golden_full (84 GB), checkpoint hf_full
+  (-> /data, 45 safetensors). The 4x2k 512k goldens (s524288_c2048_o0/8192/16384/24576, 16 GB) are on /data:
+  mirror sync started 10:4x (idle I/O, nice 19).
+- Uncommitted overseer records kept in the tree (dashboard, supervision.md, results/*.json from earlier sessions).
+- Owner task today: queue ONE perf pick: the fused KV compressor op (branch dnijemcevic/ds41_kv_compressor_fused @
+  f5bc86643e3) behind a new switch COMPRESSOR_FUSED (needs COMPRESS_KV_SERVED=bfp4_rows); report at its gate.

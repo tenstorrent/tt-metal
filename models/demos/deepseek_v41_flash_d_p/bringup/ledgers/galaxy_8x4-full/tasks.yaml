@@ -4564,3 +4564,136 @@ tasks:
       scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_serving_load.py
       && NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
       scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py
+- id: KC.1
+  title: 'OWNER 2026-12-21: the fused KV compressor op (pool + bf16 + norm + rope + 4-bit records in one op, branch ds41_kv_compressor_fused) behind a new switch
+    COMPRESSOR_FUSED (needs COMPRESS_KV_SERVED=bfp4_rows; default off), A/B vs the stock compressor'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  deps:
+  - DL.1
+  ab:
+    env:
+      COMPRESSOR_FUSED: 'off'
+      COMPRESS_KV_SERVED: bfp4_rows
+    change:
+      COMPRESSOR_FUSED: 'on'
+      COMPRESS_KV_SERVED: bfp4_rows
+    keep_default: true
+  ab_positions:
+  - 51200
+  - 512000
+  paths:
+  - ttnn/ttnn/operations/ds41_kv_compressor
+  - ttnn/ttnn/operations/_op_contract.py
+  - tests/ttnn/unit_tests/operations/ds41_kv_compressor
+  - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/repo_map.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/TESTS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
+  brief:
+    details: 'OWNER 2026-12-21: integrate the fused KV compressor op behind a new model switch. SOURCE: branch dnijemcevic/ds41_kv_compressor_fused @ f5bc86643e3
+      (local branch; ONE commit on 05a10441d31, the main commit model_bringup is based on; all new files). Take its files AS THEY ARE, change nothing in them: `git
+      checkout f5bc86643e3 -- <every file of git diff --name-only 05a10441d31 f5bc86643e3>` (agents do not commit; the gate commit carries them and names f5bc86643e3).
+      No rebuild needed unless you find C++ (it is a Python program descriptor + JIT kernels); say if you rebuild.
+
+      THE OP: ttnn.operations.ds41_kv_compressor.ds41_kv_compressor(p, norm_weight, cos, sin, *, valid, eps) -> (latent, records), per chip: pair_pool (ratio 2) ->
+      bf16 -> rms_norm (bf16 latent, out 1) -> rope on the last 64 -> zero rows >= valid -> ckv_bfp4 (320 B bfloat4_b row records, out 2). p [1,1,rows,1024] (ratio
+      2) / [1,1,rows,512] (ratio 1) fp32 TILE DRAM, rows in {256,512,640,1024}. Only KV source layers 2, 8, 14 (ratio 2) and 20 (ratio 1). Read ttnn/ttnn/operations/ds41_kv_compressor/golden/FUSED_COMPRESSOR_SPEC.md
+      (math, rounding points, D1-D5) first.
+
+      THE CHANGE: a Setting COMPRESSOR_FUSED in tt/settings.py (''off'' default, choices off/on; owner decision text). It REQUIRES COMPRESS_KV_SERVED=bfp4_rows: with
+      it off, the model refuses to start (raise with a clear message at build, never a fallback). Under it, TtCompressor (tt/compressor.py) computes latent + records
+      with the op; the served write takes the op''s records instead of packing (ckv_records). The projection matmul, the index-key branch (wk, k_norm, k rope), the
+      SP gathers and the served writes otherwise stay as they are. Off = the stock path, unchanged byte for byte.
+
+      STEP 0 (before any op work, minutes): COMPRESS_KV_SERVED=bfp4_rows has never run at model level. Check the stock compressor with bfp4_rows ON runs the gate''s
+      model configurations (one quick load: a 5k chunk and an 8k packed chunk). If bfp4_rows itself fails on the stock path, STOP and report (do not fix: that is
+      a 4-bit gap outside this task).
+
+      STEP 1, INVENTORY (owner remark 4): every consumer of today''s bf16 ckv rows (gathers, attention table, window, load_host, golden tests, decode contract). If
+      one still needs bf16 ckv under the switch, STOP and report; do NOT add a second output to the op.
+
+      KNOWN 4-BIT GAPS (owner remark 5; do NOT close them, REPORT how the op changes each): single_gather.py:222-234 always packs; the packed / owned gathers and
+      the packed served writes still pack (lanes_ok excludes record caches, compressor.py ~:839). Do not merge jazpur/dsv41-ckv-bfp4-records-only. If the packed path
+      cannot use the op''s records (one `valid` per call vs per-segment), say exactly what runs there (latent only? records packed after?).
+
+      PRECISION (owner, binding): the op computes the DeepSeek way on purpose (SFPU fp32->bf16 round to nearest even, owner D1; exact RoPE, fp32 products, one rounding).
+      Expect small byte differences vs the stock path: the accuracy limits judge them, never byte equality with the old path. HiFi2 where the FPU is used (ATTN_FIDELITY,
+      never HiFi3), fp32 DEST, no approx modes, the norm reads bf16. DETERMINISM FIRST: same path bit-identical across repeated runs (latent and records).
+
+      TESTS YOU ADD / CHANGE (the overseer''s test-reviewer reviews them before the gate): (a) test_compress_kv_served: a mesh case through TtCompressor with the
+      switch on for one ratio-2 and the ratio-1 source shape: on every chip, the op''s records equal encode_rows(rope''d latent) with rows >= valid zeroed, byte for
+      byte, and two calls byte-identical (one chunk, one readback per source). (b) test_history_bfp4: today its bf16 side sets HISTORY_FORMAT=bf16 (raises under bfp4_rows)
+      and _check_records reads the served slab as bf16; give it a bfp4-served mode: the gather buffer''s records byte-equal the served records, hide side only, ONE
+      point at 1024000 (no 4-case x 3-side sweep under the switch). (c) REACH: record per gate unit how many op calls ran and whether its records were served (metrics
+      compressor_fused_calls_<unit> and compressor_fused_records_served_<unit>), and list them in the report; a unit meant to reach the op that shows 0 is a failure,
+      not a pass. Nothing else new.
+
+      SPEED: perf pick order (owner): probe first (core.probe write): the op vs today''s separate ops at the model''s real shapes (5k and 8k chunks, both ratios),
+      then 2-3 cells on/off (one load each). Owner''s single-card numbers (device kernel time, separate ops -> fused): 5k r2 118.3 -> 18.2 us; 5k r1 45.8 -> 14.1;
+      8k r2 152.4 -> 29.9; 8k r1 51.6 -> 23.1: in the model, measure, do not assume. If the op is slower in the model or a check fails, the switch stays off; report
+      numbers; no padding or workarounds around a kernel limit (owner remark 6). The orchestrator measures the A/B (off side = stock compressor WITH COMPRESS_KV_SERVED=bfp4_rows,
+      so the served format is not charged to the op).
+
+      RULES: do NOT touch the MoE. No fork regression suites on the 8x4. The op''s own unit tests on one card only via the gate''s --device auto unit (owner''s word);
+      no other single-card job. Galaxy core rule: at most 110 cores on matmul at once. Serving never rebuilds (valid / start are runtime args; test_no_rebuild 0 builds);
+      no per-chunk host derivation. tt-d-gen contract unchanged. NON-MODEL CHANGES: the branch adds ttnn/ttnn/operations/_op_contract.py and the op under ttnn/ttnn/operations
+      (not the ds41 fork folder): list both in results/NONMODEL_inventory.md; report any other change outside the model as NON-MODEL CHANGE. Never tt-smi -r. Wait
+      on rc files or pids, never pgrep/pkill -f your own pattern (rule 25). Write results/KC.1_report.md: inventory, gaps, reach per unit, probe table, numbers.'
+    prior_work: tt/compressor.py (TtCompressor, ckv_records, TtServedRows), COMPRESS_KV_SERVED / HISTORY_FORMAT settings, tests/test_compress_kv_served.py, tests/test_history_bfp4.py,
+      ttnn.bringup.ds41.bfp_pack.tests.reference.encode_rows; the op's FUSED_COMPRESSOR_SPEC.md, op_design.md, changelog.md
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.compressor:TtCompressor.__call__
+  gate:
+    cmd: scripts/run_safe_pytest.sh --device auto --run-all --no-precompile tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor.py && DS41_COMPRESS_KV_SERVED=bfp4_rows
+      DS41_COMPRESSOR_FUSED=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py && DS41_COMPRESS_KV_SERVED=bfp4_rows
+      DS41_COMPRESSOR_FUSED=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_history_bfp4.py && DS41_COMPRESS_KV_SERVED=bfp4_rows
+      DS41_COMPRESSOR_FUSED=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_determinism.py && DS41_COMPRESS_KV_SERVED=bfp4_rows
+      DS41_COMPRESSOR_FUSED=on BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py && DS41_COMPRESS_KV_SERVED=bfp4_rows
+      DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=8192 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=8192 BRINGUP_POS=131072 BRINGUP_PROFILE_HOST=1 scripts/run_safe_pytest.sh --run-all
+      --no-precompile models/demos/common/bringup/tests/test_profile.py && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=8192 DS41_PACKED=on
+      DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on
+      DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py && DS41_COMPRESS_KV_SERVED=bfp4_rows
+      DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py
+      && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on
+      DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=8192
+      DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on
+      DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_forced_reference.py
+      && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py
+      && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on
+      DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on
+      DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=131072,1024000 LADDER_CASES=1x8k scripts/run_safe_pytest.sh
+      --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on
+      BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode LADDER_POS=131072,1024000 LADDER_CASES=4x2k scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      determinism_max_abs_diff*: == 0
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      err_lf_seg*_final_hidden: <= limit
+      err_lf_seg*_layer_L*: <= limit
+      top5_overlap_lf_seg*: '>= limit'
+      lc_*_paths_on: == 1
+      ladder_lanes*_tok_s_p*: '> 0'
+      steady_tok_s_p*: '> 0'
+      resumed_tok_s_p*: '> 0'
