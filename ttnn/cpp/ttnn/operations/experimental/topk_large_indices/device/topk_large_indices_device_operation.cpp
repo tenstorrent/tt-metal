@@ -339,8 +339,8 @@ TopkLargeIndicesDeviceOperation::invoke(
         "topk_large_indices non-default key compression requires query_positions and a positive ratio");
     if (query_positions) {
         TT_FATAL(
-            !valid_length && !valid_length_tensor && !valid_end_tensor && !valid_length_offset && !block_max_tensor,
-            "topk_large_indices query_positions cannot be combined with other bounds or two-level selection");
+            !valid_length && !valid_length_tensor && !valid_end_tensor && !valid_length_offset,
+            "topk_large_indices query_positions cannot be combined with other bounds");
     }
     return {
         operation_attributes_t{
