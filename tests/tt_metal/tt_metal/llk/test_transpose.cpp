@@ -557,7 +557,9 @@ TEST_F(LLKBlackholeSingleCardFixture, TensixTransposeIdFreeGoldenFloat32) {
         src,
         num_tiles,
         /*fp32_dest_acc_en=*/true,
-        "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp");
+        "tests/tt_metal/tt_metal/test_kernels/compute/transpose_2_0.cpp",
+        /*cb_depth_tiles=*/1,
+        /*unpack_to_dest_fp32=*/true);
     unit_tests::compute::transpose::validate_transpose_wh(src, shape, result, tt::DataFormat::Float32);
 }
 
