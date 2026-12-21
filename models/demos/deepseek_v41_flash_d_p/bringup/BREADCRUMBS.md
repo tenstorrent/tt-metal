@@ -1429,3 +1429,12 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
 - Gate unit SR.1#test_compress_kv_served: PASS (9 tests, test_page_copy_many_grids on 32 chips). No code change
   in this attempt; no per-chunk value touched beyond attempt 5's list.
 - Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SR.1 --spec $BRINGUP_SPEC --check`.
+
+## SR.1L (fix, attempt 1, 2026-12-21): the consistency test read the 4-bit served cache from `served` (None)
+- Failure: test_long_paths_consistency `_chunk_rows` raised AttributeError: 'NoneType' has no `slice_rows` at the
+  first compressed-cache read (p 262144). LF.1 wrote it before PW.1. It took `c.served` when `c.bfp4_served`. Under
+  COMPRESS_KV_SERVED=bfp4_rows (the default since PW.1) the 320-byte records are in `c.slab`. `served` is set only for
+  fp8 index keys (compressor.TtServedRows.__init__, the same pick as `_owner_shards`).
+- Fix (test only): `slab = c.served if c.fp8 else (c.slab or c.served)`. The bfp4 branch still decodes the records with
+  bfp4_rows_decode. No model code changed, and no per-chunk value is touched.
+- Re-run: `PYTHONPATH=$PWD python -m models.demos.common.bringup gate SR.1L --spec $BRINGUP_SPEC --check`.

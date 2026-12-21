@@ -1,0 +1,48 @@
+{
+ "used": [
+  {
+   "id": "DS41-596",
+   "how": "checked whether the resident runner would rerun the old test module after the test edit; the gate's run restarted the process (1 resident restart, 1 load), so no yield was needed",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-594",
+   "how": "confirmed that bfp4_served caches keep their records in the slab (uint8 320-byte rows), which is how the test bug was found",
+   "traced": false,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "host-side readers of TtServedRows (tests) must pick the slab the way _owner_shards does; added as DS41-601"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only fix of the slab pick in _chunk_rows; nothing padded or inflated"
+  }
+ ],
+ "cited_only": [
+  "DS41-499",
+  "DS41-601"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "SR.1L",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T20:05:17",
+  "head": "6c3e5d75ba9",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.1L.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/SR.1L.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py"
+  ]
+ }
+}

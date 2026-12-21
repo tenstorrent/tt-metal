@@ -258,7 +258,8 @@ def _chunk_rows(c, p0: int, p1: int):
     import ttnn
 
     CMP = sys.modules[type(c).__module__]
-    slab = c.served if (c.fp8 or c.bfp4_served) else (c.slab if c.slab is not None else c.served)
+    # (fp8: the served 192-byte rows; bfp4_served, PW.1: ``slab`` holds the 320-byte records, ``served`` is None)
+    slab = c.served if c.fp8 else (c.slab if c.slab is not None else c.served)
     r = int(c.ratio)
     hs = int(c.stripe) // r
     per = int(c.owners) * hs
