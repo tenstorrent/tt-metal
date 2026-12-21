@@ -145,20 +145,22 @@ void run_matmul_tilize_in0(distributed::MeshDevice& mesh_device, const MatmulTil
 // out = row + in0 x in1: every accumulator starts from the first row of its column's tile of a third buffer, copied
 // down its 32 rows by mm_tilize_in0_bcast_row under the matmul's set-up. The buffer's other rows have the other sign,
 // and its tiles lie in reverse column order, so a copy of another row, of another tile or into another accumulator
-// shows.
+// shows. own_loads: the kernel sets the broadcast up and copies the rows by the forms of the calls that name no
+// buffer, and loads the rows itself (see matmul_tilize_in0_bcast_row_quasar.cpp).
 void run_matmul_tilize_in0_bcast_row(
-    distributed::MeshDevice& mesh_device, const MatmulTilizeIn0Case& tc, bool enable_32_bit_dest) {
+    distributed::MeshDevice& mesh_device, const MatmulTilizeIn0Case& tc, bool enable_32_bit_dest, bool own_loads) {
     namespace single_node_dfb = tt::tt_metal::unit_tests::llk::single_node_dfb;
     const std::uint32_t m = tc.rt_dim * TILE;
     const std::uint32_t k = tc.kt_dim * TILE;
     const std::uint32_t n = tc.ct_dim * TILE;
     log_info(
         tt::LogTest,
-        "matmul_tilize_in0 bcast_row rt_dim={} ct_dim={} kt_dim={} 32-bit dest={}",
+        "matmul_tilize_in0 bcast_row rt_dim={} ct_dim={} kt_dim={} 32-bit dest={} own_loads={}",
         tc.rt_dim,
         tc.ct_dim,
         tc.kt_dim,
-        enable_32_bit_dest);
+        enable_32_bit_dest,
+        own_loads);
 
     // Products of values in [-1, 1); the rows in [2, 6): the broadcast row positive, the tile's other rows negative.
     const std::vector<bfloat16> a = create_random_vector_of_bfloat16_native(m * k * sizeof(bfloat16), 2.0f, 7, -1.0f);
@@ -209,7 +211,8 @@ void run_matmul_tilize_in0_bcast_row(
               .accessor = "out",
               .num_entries = 2 * SECTION_ROWS * tc.ct_dim},
          .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_tilize_in0_bcast_row_quasar.cpp",
-         .compile_time_args = {{"rt_dim", tc.rt_dim}, {"ct_dim", tc.ct_dim}, {"kt_dim", tc.kt_dim}},
+         .compile_time_args =
+             {{"rt_dim", tc.rt_dim}, {"ct_dim", tc.ct_dim}, {"kt_dim", tc.kt_dim}, {"own_loads", own_loads ? 1u : 0u}},
          .hw_config = ComputeHardwareConfig{.enable_32_bit_dest = enable_32_bit_dest}});
 
     const std::vector<float> got = tt::test_utils::bf16_to_floats(result);
@@ -546,7 +549,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0) {
 
 // The row broadcast under the matmul's set-up, on both DEST widths. A 16-bit DEST holds 8 accumulators a section
 // (ct_dim up to 4), a 32-bit one 4 (ct_dim up to 2). One column first, then several columns over two sections: the
-// second section's broadcast follows products with no init in between.
+// second section's broadcast follows products with no init in between. The last case of each width makes the
+// broadcast's math half by the forms of the calls that name no buffer.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0BcastRow) {
     const std::vector<MatmulTilizeIn0Case> cases_16_bit_dest = {
         {.rt_dim = 2, .ct_dim = 1, .kt_dim = 1},
@@ -554,15 +558,19 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0BcastRow) {
         {.rt_dim = 4, .ct_dim = 4, .kt_dim = 2},
     };
     for (const auto& tc : cases_16_bit_dest) {
-        run_matmul_tilize_in0_bcast_row(*this->devices_.at(0), tc, /*enable_32_bit_dest=*/false);
+        run_matmul_tilize_in0_bcast_row(*this->devices_.at(0), tc, /*enable_32_bit_dest=*/false, /*own_loads=*/false);
     }
+    run_matmul_tilize_in0_bcast_row(
+        *this->devices_.at(0), cases_16_bit_dest.back(), /*enable_32_bit_dest=*/false, /*own_loads=*/true);
     const std::vector<MatmulTilizeIn0Case> cases_32_bit_dest = {
         {.rt_dim = 2, .ct_dim = 1, .kt_dim = 1},
         {.rt_dim = 4, .ct_dim = 2, .kt_dim = 2},
     };
     for (const auto& tc : cases_32_bit_dest) {
-        run_matmul_tilize_in0_bcast_row(*this->devices_.at(0), tc, /*enable_32_bit_dest=*/true);
+        run_matmul_tilize_in0_bcast_row(*this->devices_.at(0), tc, /*enable_32_bit_dest=*/true, /*own_loads=*/false);
     }
+    run_matmul_tilize_in0_bcast_row(
+        *this->devices_.at(0), cases_32_bit_dest.back(), /*enable_32_bit_dest=*/true, /*own_loads=*/true);
 }
 
 // The waits of wait_drained.h in the places hardware needs them: the unpack thread's ahead of a second set-up of the

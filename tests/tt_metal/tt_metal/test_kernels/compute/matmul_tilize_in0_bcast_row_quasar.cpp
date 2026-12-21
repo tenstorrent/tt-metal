@@ -10,6 +10,9 @@
 // A section is two tile-rows. It begins with the broadcast (mm_tilize_in0_bcast_row_begin, one mm_tilize_in0_bcast_row
 // a column for the accumulators of both tile-rows, mm_tilize_in0_bcast_row_end) and goes on to the products with no
 // init in between: the product and the broadcast are set up once, before the first section.
+// With own_loads the kernel makes the broadcast's two halves apart, as a kernel does whose rows lie in a region of L1
+// with no dataflow buffer: the math thread's by the forms of mm_tilize_in0_bcast_row_init and mm_tilize_in0_bcast_row
+// that name no buffer, the unpack thread's by the LLK-API calls those forms leave out.
 
 #include <cstdint>
 
@@ -36,6 +39,7 @@ void kernel_main() {
     constexpr std::uint32_t rt = get_arg(args::rt_dim);
     constexpr std::uint32_t ct = get_arg(args::ct_dim);
     constexpr std::uint32_t kt = get_arg(args::kt_dim);
+    constexpr bool own_loads = get_arg(args::own_loads) != 0;
     constexpr std::uint32_t rows = 2;  // tile-rows a section
     static_assert(rt % rows == 0, "whole sections");
     constexpr std::uint32_t blk = rows * ct;
@@ -50,7 +54,13 @@ void kernel_main() {
     // Matmul maps in0 to SrcB and in1 to SrcA.
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::in0, dfb::in1, dfb::out);
     mm_tilize_in0_init(dfb::in0, dfb::in1, row_pitch_faces);
-    mm_tilize_in0_bcast_row_init(dfb::in0, dfb::in1, dfb::row);
+    if constexpr (own_loads) {
+        // LLK direct: the compute API gives the rows' buffer its descriptor together with the math thread's set-up.
+        UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_init(dfb::row)));
+        mm_tilize_in0_bcast_row_init();
+    } else {
+        mm_tilize_in0_bcast_row_init(dfb::in0, dfb::in1, dfb::row);
+    }
 
     row.wait_front(ct);                           // the rows stay resident for every section
     unpack_wait_front_stream(dfb::in1, kt * ct);  // and so does in1
@@ -61,7 +71,13 @@ void kernel_main() {
         mm_tilize_in0_bcast_row_begin(dfb::row);
         for (std::uint32_t c = 0; c < ct; ++c) {
             // column c: DST tiles c and ct + c, from the row's tile ct - 1 - c
-            mm_tilize_in0_bcast_row(dfb::row, ct - 1 - c, c, ct, rows);
+            if constexpr (own_loads) {
+                // LLK direct: the compute API loads a row together with its copies.
+                UNPACK((llk_unpack_matmul_tilize_in0_load_bcast_row(dfb::row, ct - 1 - c)));
+                mm_tilize_in0_bcast_row(c, ct, rows);
+            } else {
+                mm_tilize_in0_bcast_row(dfb::row, ct - 1 - c, c, ct, rows);
+            }
         }
         mm_tilize_in0_bcast_row_end(dfb::in0);
 

@@ -71,7 +71,9 @@ namespace ckernel {
  * onto them. It runs under the matmul's set-up: after mm_tilize_in0_bcast_row_init, once, a kernel brackets the
  * broadcasts of a block with mm_tilize_in0_bcast_row_begin and mm_tilize_in0_bcast_row_end and goes on with the
  * block's loads and products, with no init in between. unary_bcast<BroadcastType::ROW> gives the same DST tiles, one
- * load and one init of its own for every tile, and the matmul's init again after it.
+ * load and one init of its own for every tile, and the matmul's init again after it. A kernel whose rows lie in a
+ * region of L1 that no dataflow buffer describes loads them itself and calls, for the math thread's half, the forms of
+ * mm_tilize_in0_bcast_row_init and mm_tilize_in0_bcast_row that name no buffer.
  *
  * A block of two tile columns whose accumulators lie in consecutive DST tiles (mm_tilize_in0_math_next) takes both
  * columns' rows from ONE load: mm_tilize_in0_bcast_rows loads the first rows of two tiles of the third buffer, and the
@@ -381,6 +383,18 @@ ALWI void mm_tilize_in0_bcast_row_init(uint32_t in0_cb, uint32_t in1_cb, uint32_
 
 // clang-format off
 /**
+ * Initializes the row broadcast on the math thread as mm_tilize_in0_bcast_row_init(in0_cb, in1_cb, row_cb) does,
+ * without naming the buffers: for a kernel whose rows lie in a region of L1 that no dataflow buffer describes, and
+ * which gives that region its buffer descriptor itself. It leaves out the check, made with LLK asserts on, that the
+ * rows unpack to the register format of in0 and in1. Math thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+ALWI void mm_tilize_in0_bcast_row_init() { MATH((llk_math_matmul_reuse_bcast_row_init())); }
+
+// clang-format off
+/**
  * Opens the mm_tilize_in0_bcast_row calls of a block, up to mm_tilize_in0_bcast_row_end. No in0 load in between.
  * Unpack thread only.
  *
@@ -415,6 +429,26 @@ ALWI void mm_tilize_in0_bcast_row_begin(uint32_t row_cb) {
 ALWI void mm_tilize_in0_bcast_row(
     uint32_t row_cb, uint32_t row_tile, uint32_t idst, uint32_t idst_step, uint32_t num_dst) {
     UNPACK((llk_unpack_matmul_tilize_in0_load_bcast_row(row_cb, row_tile)));
+    MATH((llk_math_matmul_reuse_bcast_row(idst, idst_step, num_dst)));
+}
+
+// clang-format off
+/**
+ * Copies the row that the source register holds down the 32 rows of num_dst DST tiles: idst, idst + idst_step, ...
+ * These are the copies of mm_tilize_in0_bcast_row(row_cb, row_tile, idst, idst_step, num_dst) without its load: for a
+ * kernel that loads the row itself, from a region of L1 that no dataflow buffer describes. DST must be acquired. Math
+ * thread only.
+ *
+ * Return value: None
+ *
+ * | Argument  | Description                                                    | Type     | Valid Range                                    | Required |
+ * |-----------|----------------------------------------------------------------|----------|------------------------------------------------|----------|
+ * | idst      | The index of the first tile in DST REG the row is copied into  | uint32_t | Must be less than the acquired size of DST REG | True     |
+ * | idst_step | The distance between consecutive tiles in DST REG              | uint32_t | Every tile within the acquired size of DST REG | True     |
+ * | num_dst   | The number of tiles in DST REG the row is copied into          | uint32_t | 1 to the acquired size of DST REG              | True     |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_bcast_row(uint32_t idst, uint32_t idst_step, uint32_t num_dst) {
     MATH((llk_math_matmul_reuse_bcast_row(idst, idst_step, num_dst)));
 }
 

@@ -185,6 +185,17 @@ inline void llk_math_matmul_reuse_bcast_row_init(
 }
 
 /**
+ * @brief Initializes the row broadcast as the overload that names the operands does, without its checks of them: for a
+ * kernel whose rows lie in a region of L1 that no dataflow buffer describes.
+ *
+ * @note Call it once, with @ref llk_math_matmul_reuse_init in either order. Always inlined: a call compiles to exactly
+ *       the code of the LLK call it makes.
+ */
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_row_init() {
+    _llk_math_matmul_reuse_bcast_row_init_<DST_ACCUM_MODE>();
+}
+
+/**
  * @brief Copies the first row of the tile in SrcB down every row of num_tiles DEST tiles, dst_step apart from
  * dst_index on, then releases SrcB (and, with a 32-bit DEST, the zeroed SrcA).
  *
