@@ -157,7 +157,6 @@ private:
         // Arena holds on the clock cores.
         std::vector<std::shared_ptr<IdleEthL1Allocation>> eth_reservations;
 
-        const Producer& wall_clock_producer() const { return producers[worker_count]; }
         std::span<const Producer> eth_producers() const { return std::span(producers).subspan(worker_count); }
 
         DeviceCtx(distributed::MeshDevice& mesh, const distributed::MeshCoordinate& coord);
