@@ -9,6 +9,7 @@ Every layer still gets a completion, including layers with no writes.
 """
 
 import hashlib
+import os
 from pathlib import Path
 from time import perf_counter_ns
 
@@ -32,7 +33,7 @@ def _check_instance(runtime, layers):
     assert {i: b.part for i, b in model.blocks.items()} == {**dict.fromkeys(range(20), "full"), 20: "kv"}
 
 
-def _prepare(mesh_device, monkeypatch):
+def _prepare(mesh_device, monkeypatch, *, capacity=61440):
     if mesh_device is None:
         pytest.skip("device test")
     import json
@@ -49,8 +50,8 @@ def _prepare(mesh_device, monkeypatch):
     ids = golden.tokens().numpy()
     assert len(ids) == 56320 and R.CHUNK == 5120
     # Ratio-two compression over 32 owners requires a multiple of 2048 tokens.
-    # Reserve one extra chunk to give each owner whole 32-row tiles.
-    monkeypatch.setattr(R, "MAX_SEQ", 61440)
+    # The short fixture reserves one extra chunk to give each owner whole 32-row tiles.
+    monkeypatch.setattr(R, "MAX_SEQ", capacity)
     monkeypatch.setattr(R, "GOLDEN_RUNG", "s56320")
     layers = C.served_prefix()
     _, runtime, kv = C.build(mesh_device, layers, 2)
@@ -241,3 +242,76 @@ def test_sc1_host_timing(mesh_device, monkeypatch):
             f"chunk_ms={[round((c-a)/1e6,3) for a,_,c in samples]}",
             flush=True,
         )
+
+
+@pytest.mark.skipif("DS41_PROBE_RAW" not in os.environ, reason="Dedicated eager SC1 benchmark")
+@mesh_parametrize
+def test_sc1_host_probes(mesh_device, monkeypatch):
+    """Run the same 204 full chunks as Flash SC1 and preserve the raw producer clock for its reducer."""
+    import json
+    import subprocess
+
+    from safetensors.torch import load
+
+    import ttnn
+
+    destination = Path(os.environ["DS41_PROBE_RAW"])
+    assert not destination.exists()
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    path = Path(os.environ["FLASH_SC1_PROBE_IDS"])
+    blob = path.read_bytes()
+    digest = hashlib.sha256(blob).hexdigest()
+    assert digest == "8dc397f07678eaa1e530718d09fcd6653e7fc0c2d0ca227e245870c5dda194e7"
+    # Both the adapter's whole-chunk bound and the compressor's 2048-token
+    # alignment hold at exactly 204 chunks. A capacity of 1,048,576 splits a chunk.
+    count, warmup = 204, 10
+    capacity = count * R.CHUNK
+    assert capacity == 1044480 and capacity % 2048 == 0
+    ids = load(blob)["token_ids"][:capacity].numpy()
+    assert ids.shape == (capacity,) and ids.min() >= 0 and ids.max() < 129280
+    _, _, layers, runtime, kv = _prepare(mesh_device, monkeypatch, capacity=capacity)
+    assert runtime.config.max_seq_len == capacity and runtime.config.num_users == 2
+    assert not runtime.config.use_trace and runtime.direct is None
+    payloads = [R.server_payload(ids[a : a + R.CHUNK], a, a + R.CHUNK) for a in range(0, capacity, R.CHUNK)]
+    received = []
+
+    class Sink(LayerCompletionSink):
+        def chunk_failed(self, *args, **kwargs):
+            pytest.fail(f"chunk failed {args} {kwargs}")
+
+        def layers_completed(self, layer_start, layer_end, slot_id, pos_start, pos_end):
+            received.append((perf_counter_ns(), layer_start, layer_end, slot_id, pos_start, pos_end))
+
+    runtime.set_layer_completion_sink(Sink())
+    ttnn.synchronize_device(mesh_device)
+    samples = []
+    for request in range(warmup + count):
+        i = request if request < warmup else request - warmup
+        a, b = i * R.CHUNK, (i + 1) * R.CHUNK
+        received.clear()
+        submit = perf_counter_ns()
+        inp = C.payload_tensor(mesh_device, payloads[i])
+        runtime.prefill_chunk(
+            inp, kv, slot_id=0, actual_start=a, actual_end=b, request_id=request, last=False, global_write_start=a
+        )
+        assert [r[1:] for r in received] == [(k, k + 1, 0, a, b) for k in layers]
+        samples.append((submit, [r[0] for r in received]))
+        if request + 1 == warmup:
+            print(f"[SC1] Excluding {warmup} warmup chunks, restarting at zero", flush=True)
+        elif request >= warmup and (i + 1) % 32 == 0:
+            print(f"[SC1] probes {i+1}/{count}", flush=True)
+    raw = dict(
+        revision=source,
+        source=path.name,
+        sha256=digest,
+        chunk_size=R.CHUNK,
+        max_seq_len=capacity,
+        num_users=runtime.config.num_users,
+        trace=runtime.config.use_trace,
+        warmup_chunks=warmup,
+        warmup_ns=samples[:warmup],
+        producer_ns=samples[warmup:],
+    )
+    with destination.open("x") as f:
+        json.dump(raw, f, allow_nan=False)
+        f.write("\n")
