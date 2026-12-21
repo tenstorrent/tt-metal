@@ -956,3 +956,4 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
 - 22:51 heartbeat: KC.1 attempt 5 gate check, full load running: host RAM 325 GiB used, 47 GiB available.
 - 23:21 heartbeat: KC.1 attempt 5 gate check batch; host RAM 336 GiB used, 35 GiB available (driver leak 82.8 GB used by no process).
 - 23:4x KC.1 attempt 5 finished (probe pays, gate check passed); its A/B still carried the 40-layer profile unit and ab_positions (owner: useless, removal promised but not done): removed both from KC.1, killed the orchestrator's process group and stopped the runner mid-off-side; resume measures only the missing items (walls / served isolation / no-rebuild both sides).
+- 23:5x F372: A/B refused (probe keyed on ab_positions); probe key = brief + switch (selftests 69 pass); KC.1 probe re-recorded with identical content under the new key. Resume --until LD.3.

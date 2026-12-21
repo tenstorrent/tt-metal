@@ -65,6 +65,16 @@ def pick_key(task: dict) -> str:
     return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
 
 
+def probe_key(task: dict) -> str:
+    """F372 (DeepSeek-V4.1 KC.1, 2026-12-21): what a probe is about: the change (brief and switch). Where the
+    orchestrator's A/B measures (ab_rungs, ab_positions, ab_nonlast) does not change what the probe measured, so
+    dropping a position no longer voids a probe that pays (it did: the A/B refused to start)."""
+    keep = {k: task.get(k) for k in ("brief", "ab")}
+    if isinstance(keep["ab"], dict) and "keep_default" in keep["ab"]:
+        keep["ab"] = {k: v for k, v in keep["ab"].items() if k != "keep_default"}
+    return hashlib.sha256(json.dumps(keep, sort_keys=True, default=str).encode()).hexdigest()[:16]
+
+
 def path(led, tid: str) -> Path:
     return Path(led.results_dir) / PROBE_DIR / f"{tid}.json"
 
@@ -169,7 +179,7 @@ def current(spec, led, task: dict) -> tuple[dict | None, str]:
         return None, f"the probe record {where} is not valid: " + "; ".join(bad)
     if rec["task"] != tid:
         return None, f"the probe record {where} is for {rec['task']}"
-    if rec["key"] != pick_key(task):
+    if rec["key"] not in (probe_key(task), pick_key(task)):  # F372: either key (records before it: pick_key)
         return None, f"the probe record {where} is for an earlier brief or switch of {tid} (tasks.yaml changed)"
     want = attempt_of(led, tid)
     if rec["attempt"] != want:
@@ -236,7 +246,7 @@ def write(
     rec = {
         "task": tid,
         "attempt": attempt_of(led, tid),
-        "key": pick_key(task),
+        "key": probe_key(task),
         "verdict": verdict,
         "evidence": evidence,
         "op": list(ops),

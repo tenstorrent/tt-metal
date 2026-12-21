@@ -221,3 +221,25 @@ def test_owner_held_no_gain_waits_with_the_change_kept(mk, sandbox):
     assert (sandbox.repo / "src/impl.txt").read_text() != "hifi4\n"  # the change is kept
     assert o.led.status("X.3") != "PASS"  # nothing after it runs
     assert not any("NO GAIN AT PROBE" in x for x in mk.lines)
+
+
+def test_dropping_an_ab_position_keeps_the_probe(mk):
+    """F372 (DeepSeek-V4.1 KC.1): the probe is about the change; the orchestrator's measuring positions are not part of
+    it. Dropping ab_positions kept the brief and switch but voided a probe that pays, and the A/B refused to start."""
+    o = mk([pick(ab_positions=[51200, 512000]), after()], CHANGE)
+    t = o.led.task("P.1")
+    probe.write(
+        o.spec,
+        o.led,
+        t,
+        "pays",
+        "faster at every shape",
+        [probe.op_row("op 128", 1.1, 1.0)],
+        cells=[probe.model_cell("4x2k|1024000", 101.0, 100.0, 99.0, 98.0)],
+    )
+    t2 = dict(t)
+    t2.pop("ab_positions")
+    rec, why = probe.current(o.spec, o.led, t2)
+    assert rec is not None and rec["verdict"] == "pays", why
+    t3 = dict(t2, brief={"details": "another change"})
+    assert probe.current(o.spec, o.led, t3)[0] is None  # a new brief still voids it

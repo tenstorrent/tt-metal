@@ -3647,3 +3647,11 @@ attribute. Selftest: test_resident.test_purge_drops_the_package_attribute_so_fro
 into the 8 dirs s524288_c2048_o{0,8192,16384,24576}(-official) on /data. The check never needed it (mirror_problem
 compares the mirror's mirror.json with a live listing of the shared copy). sync now computes the listing in memory and
 writes it into the mirror only. Selftest: test_golden_mirror.test_sync_never_writes_into_the_shared_copy.
+
+## F372: dropping an A/B measuring position voided a probe that pays (2026-12-21, DeepSeek-V4.1 KC.1)
+The probe record was keyed on pick_key (brief, ab, ab_rungs, ab_positions). Removing KC.1's ab_positions (40-layer
+position runs the owner called useless) made the A/B refuse to start ("probe for an earlier brief or switch"). A probe
+measures the change, not where the A/B measures: probe_key = brief + ab switch (keep_default dropped); records keyed
+with pick_key are still accepted. KC.1's probe (pays, attempt 5) was re-recorded with identical content under the new
+key (copy of the old record: /scratch/dnijemcevic/kc1/probe_KC.1_before_F372.json). Selftest:
+test_perf_probe.test_dropping_an_ab_position_keeps_the_probe.
