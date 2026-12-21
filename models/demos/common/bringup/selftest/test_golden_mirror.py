@@ -161,3 +161,14 @@ def test_orchestrator_syncs_a_stale_mirror(gm):
     os.utime(shared / "metadata.json", ns=(1, 1))
     o.sync_goldens(always=False)
     assert GD.mirror_problem(shared, mirror) is None and len(lines) == n + 1
+
+
+def test_sync_never_writes_into_the_shared_copy(gm):
+    """F371 (owner 2026-12-21, DeepSeek-V4.1: /data is read only): sync wrote mirror.json into every shared golden dir
+    it synced (8 dirs on /data). It now only reads the shared copy; the listing goes into the mirror alone."""
+    shared, mirror = _dirs(gm)
+    (shared / GD.MIRROR).unlink()  # a shared dir generated elsewhere, without a manifest
+    before = {p: p.stat().st_mtime_ns for p in shared.rglob("*")}
+    assert GD.sync(gm)["s256_c64"].startswith("synced")
+    assert not (shared / GD.MIRROR).exists() and {p: p.stat().st_mtime_ns for p in shared.rglob("*")} == before
+    assert Golden.for_rung(gm, "s256").dir == mirror and GD.sync(gm)["s256_c64"] == "in sync"

@@ -204,7 +204,9 @@ def sync(spec: Spec, rungs: list[str] | None = None, *, echo=print) -> dict[str,
             continue
         t0 = time.time()
         try:
-            man = write_manifest(s)
+            # F371 (owner 2026-12-21: /data read only): the shared copy is only read; its listing is computed here and
+            # written into the mirror alone (generate_golden / handoff, the writers of the shared copy, write theirs)
+            man = manifest_of(s)
             if mirror_problem(s, m) is None:
                 out[name] = "in sync"
             else:

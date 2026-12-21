@@ -3641,3 +3641,9 @@ DS41-599: after a tt/packed_glued.py edit the resident runner logged "reloaded",
 `from ...tt import packed_glued as PG`) ran the old code. testing/resident.purge dropped sys.modules["pkg.mod"] but the
 package kept the old module as its attribute, which `from pkg import mod` reads first. purge now also deletes that
 attribute. Selftest: test_resident.test_purge_drops_the_package_attribute_so_from_imports_reload.
+
+## F371: golden sync wrote mirror.json into the shared copy (2026-12-21, DeepSeek-V4.1; owner: /data read only)
+`reference.golden sync` called write_manifest on every shared golden dir it synced: on 2026-12-21 it wrote mirror.json
+into the 8 dirs s524288_c2048_o{0,8192,16384,24576}(-official) on /data. The check never needed it (mirror_problem
+compares the mirror's mirror.json with a live listing of the shared copy). sync now computes the listing in memory and
+writes it into the mirror only. Selftest: test_golden_mirror.test_sync_never_writes_into_the_shared_copy.
