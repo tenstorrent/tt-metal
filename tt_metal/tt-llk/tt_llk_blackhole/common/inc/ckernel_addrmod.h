@@ -9,6 +9,7 @@
 
 #include "cfg_defines.h"
 #include "ckernel_ops.h"
+#include "llk_assert.h"
 
 namespace ckernel
 {
@@ -142,6 +143,32 @@ struct addr_mod_t
         TTI_SETC16(addr_mod_src_reg_addr[mod_index], srca.val() | (srcb.val() << 8));
         TTI_SETC16(addr_mod_dest_reg_addr[mod_index], dest.val() | (fidelity.val() << 13));
         TTI_SETC16(addr_mod_bias_reg_addr[mod_index], bias.val());
+    }
+
+    // Program source and dest registers, not the bias register. Blackhole's ApplyAddrMod does not read the ADDR_MOD_BIAS_SEC fields
+    // (the ISA documentation, TensixTile/TensixCoprocessor/RWCs.md, reads them on Wormhole only), so the word that is not written
+    // here does not change any address, whatever it holds. Only valid for a mod whose bias increment is 0: no Blackhole code sets a
+    // nonzero one (the only mention is the commented-out `.bias = {.incr = 1}` in llk_math_matmul_custom_no_mop.h), and the assert
+    // below keeps it that way.
+    __attribute__((always_inline)) inline void set_no_bias(const std::uint8_t mod_index) const
+    {
+        LLK_ASSERT(bias.val() == 0, "set_no_bias drops the bias increment, which must be 0");
+        TTI_SETC16(addr_mod_src_reg_addr[mod_index], srca.val() | (srcb.val() << 8));
+        TTI_SETC16(addr_mod_dest_reg_addr[mod_index], dest.val() | (fidelity.val() << 13));
+    }
+
+    // write_bias true is set(), which also writes the bias register; false is set_no_bias(), only valid while the mod's bias is 0.
+    template <bool write_bias>
+    __attribute__((always_inline)) inline void set_with_bias(const std::uint8_t mod_index) const
+    {
+        if constexpr (write_bias)
+        {
+            set(mod_index);
+        }
+        else
+        {
+            set_no_bias(mod_index);
+        }
     }
 };
 
