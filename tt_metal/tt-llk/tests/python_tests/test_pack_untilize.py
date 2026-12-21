@@ -10,7 +10,7 @@ from helpers.data_format_inference import (
     infer_data_formats,
     unpacks_to_dest,
 )
-from helpers.format_config import DataFormat
+from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import (
     UntilizeGolden,
     get_golden_generator,
@@ -337,3 +337,82 @@ def test_pack_untilize(
     assert passed_test(
         golden_tensor, res_tensor, formats.output_format
     ), "Assert against golden failed"
+
+
+# (input, output, Dest accumulation, Dest sync, tiles per row, tiles per block) around the
+# 512 B block row past which Wormhole waits for each row to drain before moving the packers'
+# L1 destination: 4- and 8-tile rows of 512 B run unsynced, wider ones synced.
+PACK_UNTILIZE_ROW_SYNC_CASES = [
+    (
+        DataFormat.Float16_b,
+        DataFormat.Float32,
+        DestAccumulation.No,
+        DestSync.Half,
+        8,
+        4,
+    ),
+    (
+        DataFormat.Float16_b,
+        DataFormat.Float32,
+        DestAccumulation.No,
+        DestSync.Half,
+        16,
+        4,
+    ),
+    (
+        DataFormat.Float16_b,
+        DataFormat.Float32,
+        DestAccumulation.No,
+        DestSync.Half,
+        10,
+        5,
+    ),
+    (
+        DataFormat.Float16_b,
+        DataFormat.Float16_b,
+        DestAccumulation.No,
+        DestSync.Full,
+        16,
+        8,
+    ),
+    (
+        DataFormat.Float16_b,
+        DataFormat.Float32,
+        DestAccumulation.No,
+        DestSync.Full,
+        16,
+        8,
+    ),
+    (
+        DataFormat.Float32,
+        DataFormat.Float32,
+        DestAccumulation.Yes,
+        DestSync.Full,
+        16,
+        8,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    "input_format, output_format, dest_acc, dest_sync, full_ct_dim, block_ct_dim",
+    PACK_UNTILIZE_ROW_SYNC_CASES,
+    ids=[
+        f"{i.name}->{o.name}-dest_acc:{a.name}-{s.name}-{b}_of_{f}"
+        for i, o, a, s, f, b in PACK_UNTILIZE_ROW_SYNC_CASES
+    ],
+)
+def test_pack_untilize_row_sync_threshold(
+    input_format, output_format, dest_acc, dest_sync, full_ct_dim, block_ct_dim
+):
+    if get_chip_architecture() != ChipArchitecture.WORMHOLE:
+        pytest.skip("The row sync threshold is Wormhole's")
+    test_pack_untilize(
+        InputOutputFormat(input_format, output_format),
+        dest_acc,
+        PACK_UNTILIZE_FULL_TILE,
+        [64, full_ct_dim * 32],
+        dest_sync,
+        tile_dst_ct_offset=0,
+        block_ct_dim=block_ct_dim,
+    )

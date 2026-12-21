@@ -19,11 +19,16 @@ using namespace ckernel;
 using namespace ckernel::packer;
 
 /**
- * @brief Whether a partial-block untilize waits for each row to drain before moving the packers' L1 destination.
+ * @brief Whether an untilize waits for the packers to drain before moving their L1 destination.
  *
- * The row replay rewrites the L1 destination with REG2FLOP, which does not wait for the row's PACRs. A row of more than
- * 512 B (more than 4 Float32 tiles, so only a Float32 pack from a 16-bit Dest) can still be in flight then, and some of
- * its datums come out wrong (tt-llk#1405). Only those rows pay for the stall, which costs about as much as their pack.
+ * An untilized row is one output stream over the block's PACRs, and its tail is still being written after the closing
+ * PACR issues. REG2FLOP does not wait for it, so a row of more than 512 B (more than 4 Float32 tiles, or more than 8
+ * 16-bit ones) can still be in flight when the next row's or the next call's destination is written, and some of its
+ * datums come out wrong. Only those rows pay for the stall, which costs about as much as their pack.
+ *
+ * @param pack_dst_format: Output data format.
+ * @param block_ct_dim: Tiles per block row.
+ * @return True when a block row is more than 512 B.
  */
 inline bool _llk_pack_untilize_syncs_row_address_(const std::uint32_t pack_dst_format, const std::uint32_t block_ct_dim)
 {
@@ -31,7 +36,12 @@ inline bool _llk_pack_untilize_syncs_row_address_(const std::uint32_t pack_dst_f
     return SCALE_DATUM_SIZE(pack_dst_format, block_ct_dim * TILE_C_DIM) > max_unsynced_row_bytes;
 }
 
-// Length of the row replay recorded by _llk_pack_untilize_mop_config_: one more with the row stall.
+/**
+ * @brief Length of the row replay that @ref _llk_pack_untilize_mop_config_ records.
+ *
+ * @param sync_row_address: Whether the replay waits for the row to drain (see @ref _llk_pack_untilize_syncs_row_address_).
+ * @return 11 with the wait, 10 without.
+ */
 inline std::uint32_t _llk_pack_untilize_row_replay_len_(const bool sync_row_address)
 {
     return sync_row_address ? 11 : 10;
@@ -280,8 +290,14 @@ inline void _llk_pack_untilize_(
 {
     static_assert(full_ct_dim % block_ct_dim == 0, "full_ct_dim must be divisible by block_ct_dim");
 
+    const bool sync_row_address = _llk_pack_untilize_syncs_row_address_(pack_dst_format, block_ct_dim);
+    if (sync_row_address)
+    {
+        // The previous call's last row may still be in flight.
+        TTI_STALLWAIT(p_stall::STALL_THCON, p_stall::PACK);
+    }
     program_packer_untilized_destination<block_ct_dim, full_ct_dim, diagonal, row_num_datums>(address, pack_dst_format);
-    const std::uint32_t row_replay_len = _llk_pack_untilize_row_replay_len_(_llk_pack_untilize_syncs_row_address_(pack_dst_format, block_ct_dim));
+    const std::uint32_t row_replay_len = _llk_pack_untilize_row_replay_len_(sync_row_address);
 
     if constexpr (narrow_row)
     {
