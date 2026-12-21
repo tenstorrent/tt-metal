@@ -29,9 +29,15 @@ BROWS = 32
 
 
 def mode() -> str:
-    """'0' off, '1' on, 'check' (both paths at every ask, compared on the host, the stock rows kept)"""
+    """'0' off; '1' one send a layer; '2' one multi-layer send for the asked layers (snapshot_send_ml.SnapshotSendML; '1' where the
+    layers' block codes differ); 'check' / 'check2' = '1' / '2' with the stock path too at every ask, compared bit for bit on the host,
+    the stock rows kept"""
     m = os.environ.get("DSV41_RFP2_APC_HALO", "0")
-    return m if m in ("1", "check") else "0"
+    return m if m in ("1", "2", "check", "check2") else "0"
+
+
+def is_check(m: str) -> bool:
+    return m.startswith("check")
 
 
 def blocks_of(ring, at: int, ring_rows: int):
@@ -128,6 +134,57 @@ class HaloSend:
         self.stats["rfp2_halo_send"] += 1
         return out
 
+    def batch(self, wins: dict, layers, at: int, epoch, select) -> dict:
+        """mode 2: {layer: rows} of the asked layers the send can serve, by ONE multi-layer send when every served layer has the same
+        block pattern (else per layer, try_rows); ``select(wc)`` -> True where pone_wire takes its select_carry branch. Layers left
+        out take the per-layer path / the stock path in the caller."""
+        from models.demos.deepseek_v41_flash_d_p.tt.attention import RING
+        from models.demos.deepseek_v41_flash_d_p.tt.page_copy import on as pos_dynamic
+        from models.demos.deepseek_v41_flash_d_p.tt.page_copy import page_copy
+
+        if epoch != self.epoch:
+            self.epoch, self.used = epoch, set()
+        if not pos_dynamic():
+            return {}
+        cand = []
+        for L in layers:
+            wc = wins[int(L)]
+            k = self.k.get(int(L))
+            if (
+                k is None
+                or k in self.used
+                or getattr(getattr(wc, "tables", None), "snapshot_send", lambda: None)() is None
+            ):
+                continue
+            ring = source_ring(wc, at, "select" if select(wc) else "tap")
+            blocks = None if ring is None else blocks_of(ring, at, RING)
+            if blocks is not None:
+                cand.append((int(L), k, ring, blocks))
+        if len(cand) < 2:
+            return {}
+        pat = cand[0][3]
+        cand = [x for x in cand if x[3] == pat]
+        if len(cand) < 2:
+            return {}
+        ml = self._ml_send()
+        ml([x[2].t for x in cand], self.scratch, [x[1] * WINDOW for x in cand], pat)
+        out = {}
+        for L, k, _, _ in cand:
+            self.used.add(k)
+            o = self._out()
+            page_copy(self.scratch, o, k * WINDOW, 0, WINDOW)
+            out[L] = o
+        self.stats["rfp2_halo_ml"] = self.stats.get("rfp2_halo_ml", 0) + 1
+        self.stats["rfp2_halo_send"] += len(out)
+        return out
+
+    def _ml_send(self):
+        if getattr(self, "_ml", None) is None:
+            from models.demos.deepseek_v41_flash_d_p.tt.snapshot_send_ml import SnapshotSendML
+
+            self._ml = SnapshotSendML(self.md, len(self.k))
+        return self._ml
+
     def warm(self, wc):
         """build the send into the scratch's geometry and the scratch -> rows page copy before rel7's captures (junk rows, freed)"""
         import ttnn
@@ -140,6 +197,16 @@ class HaloSend:
         out = self._out()
         page_copy(self.scratch, out, 0, 0, WINDOW)
         ttnn.deallocate(out)
+        if mode() in (
+            "2",
+            "check2",
+        ):  # (the multi-layer program: its semaphores + table at boot, built before rel7's captures)
+            self._ml_send()(
+                [wc.ring.t, wc.ring.t],
+                self.scratch,
+                [0, WINDOW],
+                [("local", 0), ("local", 32), ("local", 64), ("local", 96)],
+            )
         self.epoch, self.used = None, set()
         return True
 

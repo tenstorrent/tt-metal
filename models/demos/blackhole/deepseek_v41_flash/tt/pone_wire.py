@@ -2345,21 +2345,37 @@ class PoneBackend:
         hs = self.halo_send  # (DSV41_RFP2_APC_HALO: the owner-only send where it serves, the stock path elsewhere)
         hmode = apc_halo_send_mode() if hs is not None else "0"
         epoch = self.stats.get("chunks", 0)
+        pre = {}
+        if hmode in ("2", "check2"):  # (one multi-layer send for every layer it serves; the rest per layer below)
+            pre = hs.batch(
+                wins,
+                layers,
+                at,
+                epoch,
+                lambda wc: getattr(wc, "ring", None) is not None
+                and not getattr(wc, "carry_masked", lambda a: False)(at)
+                and at >= WINDOW
+                and wc.ring.holds(at - WINDOW, at),
+            )
         for L in layers:
             wc = wins[int(L)]
             ring = getattr(wc, "ring", None)
             masked = getattr(wc, "carry_masked", lambda a: False)(at)
             if ring is not None and not masked and at >= WINDOW and ring.holds(at - WINDOW, at):
-                got = hs.try_rows(wc, int(L), at, "select", epoch) if hmode != "0" else None
-                if got is not None and hmode == "check":
+                got = pre.pop(int(L), None)
+                if got is None and hmode != "0":
+                    got = hs.try_rows(wc, int(L), at, "select", epoch)
+                if got is not None and hmode in ("check", "check2"):
                     ref = store_api.select_carry(wc, at, self.store)
                     hs.check(int(L), at, got, ref)
                     halo_tap.free(wins, {int(L): got})
                     got = ref
                 out[int(L)] = got if got is not None else store_api.select_carry(wc, at, self.store)
             else:
-                got = hs.try_rows(wc, int(L), at, "tap", epoch) if hmode != "0" else None
-                if got is not None and hmode == "check":
+                got = pre.pop(int(L), None)
+                if got is None and hmode != "0":
+                    got = hs.try_rows(wc, int(L), at, "tap", epoch)
+                if got is not None and hmode in ("check", "check2"):
                     ref = halo_tap.rows(wins, at, [int(L)])[int(L)]
                     hs.check(int(L), at, got, ref)
                     halo_tap.free(wins, {int(L): got})
