@@ -67,3 +67,24 @@ def test_an_adapter_that_does_not_pack_keeps_num_users(monkeypatch):
     adapter = GLM53Adapter()
     monkeypatch.setattr(adapter, "supports_packed_forward", False)
     assert adapter.kv_cache_slots(_params(2, True)) == NUM_USERS
+
+
+def test_packed_ack_records_reuse_addresses_and_skip_empty_slots(monkeypatch):
+    from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, INVALID_SLOT, PrefillChunk
+    from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as runtime
+
+    model = runtime.TtPrefillRuntime.__new__(runtime.TtPrefillRuntime)
+    model.mesh_device = None
+    model.config = SimpleNamespace(forward_chunks=2)
+    model._packed_ack_records = None
+    monkeypatch.setattr(runtime, "device_record", lambda words, mesh: words.clone())
+    monkeypatch.setattr(runtime, "fill_record", lambda record, words: record.copy_(words))
+    model._ensure_packed_ack_records()
+    records = model._packed_ack_records
+    empty = [INVALID_SLOT, 0, 0]
+    assert [r.flatten().tolist() for r in records] == [empty, empty]
+    model._write_packed_ack_records([PrefillChunk(7, 0, 5120), PrefillChunk(7, 5120, 5216)])
+    assert [r.flatten().tolist() for r in records] == [[7, 0, 5120], [7, 5120, 5216]]
+    model._ensure_packed_ack_records()
+    model._write_packed_ack_records([PrefillChunk(2, 32, 256), EMPTY_CHUNK])
+    assert [r.flatten().tolist() for r in records] == [[2, 32, 256], empty]

@@ -102,10 +102,14 @@ def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None, poison=
 
         def checked_forward(*args, **kwargs):
             nonlocal index
-            with patch.object(runner.ttnn, "execute_trace", wraps=runner.ttnn.execute_trace) as replay:
+            calls = forwards[index]
+            selected = runtime.traces[len(calls)]
+            with patch.object(selected, "replay", wraps=selected.replay) as replay, patch.object(
+                runner.ttnn, "execute_trace", wraps=runner.ttnn.execute_trace
+            ) as execute:
                 forward(*args, **kwargs)
-                calls = forwards[index]
-                replay.assert_called_once_with(mesh, runtime.traces[len(calls)], cq_id=0, blocking=False)
+                replay.assert_called_once_with()
+                execute.assert_called_once()
             assert [event[1:] for event in sink.events] == [
                 (layer, layer + 1, slot, start, end)
                 for layer in range(producer.NUM_ACK_LAYERS)

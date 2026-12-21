@@ -117,7 +117,7 @@ def test_runtime_sequence(monkeypatch, traced, host, transport, expect_error):
 
     runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced, forward_chunks=1))
     runtime.stage = Model()
-    runtime.ids, runtime.records = SimpleNamespace(buffer_address=lambda: 1), [object()]
+    runtime.ids, runtime.records = SimpleNamespace(buffer_address=lambda: 1), [SimpleNamespace(device=lambda: None)]
     device_input = SimpleNamespace(buffer_address=lambda: 2)
     device_meta = object()
     monkeypatch.setattr(R.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
@@ -217,11 +217,12 @@ def test_packed_requests(monkeypatch, expect_error, traced):
 
     runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced, forward_chunks=2))
     runtime.stage = Model()
-    runtime.ids = SimpleNamespace(buffer_address=lambda: 1)
-    runtime.records = [object(), object()]
+    runtime.ids = SimpleNamespace(buffer_address=lambda: 1, shape=(1, 1, 1280))
+    runtime.records = [SimpleNamespace(device=lambda: None) for _ in range(2)]
     runtime.set_layer_completion_sink(SimpleNamespace(layers_completed=lambda *args: calls.append(args)))
 
-    def segment(ids, start, end):
+    def segment(ids, start, end, *, memory_config):
+        assert memory_config == R.ttnn.DRAM_MEMORY_CONFIG
         assert ids is runtime.ids
         assert start[:2] == [0, 0] and end[:2] == [1, 1]
         return (start[2], end[2])
@@ -577,3 +578,46 @@ def test_warmup_and_capture_require_fresh_cache(end, expect_error):
         runtime.capture_trace(cache)
     assert cache.state.retained == [0, end]
     assert cache.state.ends == [0, end // 64 * 64]
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_packed_capture_rollback(monkeypatch, expect_error, low_memory):
+    cache = SimpleNamespace(state=SlotState(2, 10240))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=True, forward_chunks=2))
+    runtime.stage = SimpleNamespace(served=cache)
+    events = []
+    region = SimpleNamespace(total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=1, num_banks=8)
+    handles = iter([11, 22])
+
+    def begin(mesh, cq_id):
+        handle = next(handles)
+        events.append(("begin", handle))
+        return handle
+
+    def run(count, *, service):
+        if events and events[-1] == ("begin", 22):
+            assert count == 2
+            raise KeyboardInterrupt("interrupted second capture")
+
+    def memory(*args):
+        if low_memory and events and events[-1] == ("end", 11):
+            return SimpleNamespace(
+                total_bytes_allocated_per_bank=1, largest_contiguous_bytes_free_per_bank=1, num_banks=8
+            )
+        return region
+
+    monkeypatch.setattr(runtime, "_run", run)
+    monkeypatch.setattr(R.ttnn, "get_memory_view", memory)
+    monkeypatch.setattr(R.ttnn, "begin_trace_capture", begin)
+    monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda mesh, trace, cq_id: events.append(("end", trace)))
+    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: events.append("sync"))
+    monkeypatch.setattr(R.ttnn, "release_trace", lambda mesh, trace: events.append(("release", trace)))
+    error = (
+        (RuntimeError, "Increase PREFILL_TRACE_REGION_SIZE") if low_memory else (KeyboardInterrupt, "second capture")
+    )
+    with expect_error(*error):
+        runtime.capture_trace(cache)
+    assert not runtime.traces
+    runtime.release_trace()
+    second = [] if low_memory else [("begin", 22), ("end", 22), ("release", 22)]
+    assert events == ["sync", ("begin", 11), ("end", 11), *second, "sync", ("release", 11)]

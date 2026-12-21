@@ -25,6 +25,10 @@ from models.demos.common.prefill.adapter import (
     selected_adapter,
     validate_manifest_model,
 )
+from models.demos.common.prefill.input_staging import chunk_record_words
+from models.demos.common.prefill.input_staging import chunk_rows as _chunk_rows
+from models.demos.common.prefill.input_staging import device_record as _device_record
+from models.demos.common.prefill.input_staging import fill_record as _fill_record
 from models.demos.common.prefill.prefill_chunk import CHUNK_BYTES
 from models.demos.common.prefill.prefill_chunk import SHUTDOWN_WORD as SHUTDOWN_METADATA_WORD
 from models.demos.common.prefill.prefill_chunk import WARMUP_WORD as WARMUP_METADATA_WORD
@@ -858,19 +862,6 @@ def _metadata_record_words(meta: dict) -> torch.Tensor:
     return torch.tensor(words, dtype=torch.int32).reshape(1, 1, 1, -1)
 
 
-def _device_record(words: torch.Tensor, dev) -> ttnn.Tensor:
-    return ttnn.from_torch(
-        words,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=dev,
-        memory_config=ttnn.DRAM_MEMORY_CONFIG,
-        mesh_mapper=ttnn.create_mesh_mapper(
-            dev, ttnn.MeshMapperConfig(placements=[ttnn.PlacementReplicate(), ttnn.PlacementReplicate()])
-        ),
-    )
-
-
 def _send_metadata_record(outbound, meta: dict) -> ttnn.Tensor:
     return _device_record(_metadata_record_words(meta), outbound.get_backing_tensor().device())
 
@@ -882,8 +873,8 @@ def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor | No
     chunk. A traced packed first rank with media refs (SocketBuffers' pre-allocated ack_record) gets the forward's chunk
     metadata without the refs instead: the traced runtime copies metadata_msg into its persistent record. A traced
     first rank at one chunk per forward gets the received metadata: the runtime copies its leading chunk record."""
-    # The socket record was decoded once on receipt. Some runtimes stage
-    # their own ack record from those same validated chunk arguments.
+    # Opt-in runtimes receive decoded chunk fields only. They build their own
+    # 12-byte device records after admission, without copying a packed header.
     if getattr(runtime, "stages_chunk_metadata", False):
         return None
     if MEDIA_MAX_REFS and FORWARD_CHUNKS == 1 and USE_TRACE:
@@ -902,16 +893,6 @@ def _ack_metadata(runtime, sockets, meta: dict, d2h_service) -> ttnn.Tensor | No
     else:
         sockets.ack_record = _device_record(words, runtime.mesh_device)
     return sockets.ack_record
-
-
-def _fill_record(record: ttnn.Tensor, words: torch.Tensor) -> None:
-    src = ttnn.from_torch(
-        words,
-        dtype=ttnn.uint32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        mesh_mapper=ttnn.ReplicateTensorToMesh(record.device()),
-    )
-    ttnn.copy_host_to_device_tensor(src, record)
 
 
 def _fill_send_record(record: ttnn.Tensor, meta: dict) -> None:
@@ -1134,14 +1115,6 @@ def _with_warmup_timeout(mesh_device):
         ttnn.device.SetOperationTimeoutSeconds(mesh_device, saved)
 
 
-def _chunk_rows(inp: ttnn.Tensor, k: int, rows: int) -> ttnn.Tensor:
-    """Chunk k's rows; dim 2 is the sequence for both token rows and activations."""
-    start = [0] * len(inp.shape)
-    end = list(inp.shape)
-    start[2], end[2] = k * rows, (k + 1) * rows
-    return ttnn.slice(inp, start, end, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-
-
 class PerChunkBuffers:
     """The device tensors a forward run chunk by chunk reuses across forwards: chunk k's 12 B record and, on a
     non-last rank, the forward-size output each chunk's activation is written into."""
@@ -1155,7 +1128,7 @@ class PerChunkBuffers:
 
 
 def _chunk_record(bufs: PerChunkBuffers, k: int, chunk, dev) -> ttnn.Tensor:
-    words = torch.tensor(forward_metadata_words([chunk], 1), dtype=torch.int32).reshape(1, 1, 1, -1)
+    words = chunk_record_words(chunk)
     record = bufs.records.get(k)
     # A runtime may free the record it was handed (Gemma4 does).
     if record is not None and record.is_allocated():

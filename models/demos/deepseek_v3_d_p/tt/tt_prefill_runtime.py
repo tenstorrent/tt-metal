@@ -17,8 +17,9 @@ from transformers.configuration_utils import PretrainedConfig
 
 import ttnn
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens
+from models.demos.common.prefill.input_staging import chunk_record_words, device_record, fill_record
 from models.demos.common.prefill.prefill_chunk import (
-    INVALID_SLOT,
+    EMPTY_CHUNK,
     PrefillChunk,
     forward_metadata_words,
     metadata_size_bytes,
@@ -1909,17 +1910,13 @@ class TtPrefillRuntime:
             union.deallocate()
         return None if cfg.is_last_rank else out
 
-    def _ack_record_words(self, chunk) -> torch.Tensor:
-        """A chunk position's ack record; an empty position names no chunk: (INVALID_SLOT, 0, 0)."""
-        words = (INVALID_SLOT, 0, 0) if chunk.is_empty else (chunk.slot_id, chunk.actual_start, chunk.actual_end)
-        return torch.tensor(words, dtype=torch.int64).reshape(1, 1, 1, 3)
-
     def _ensure_packed_ack_records(self) -> None:
         """Allocate the per-position D2H ack records once. Before any capture: a buffer allocated after one can
         land on the trace's freed intermediates."""
         if self._packed_ack_records is None:
             self._packed_ack_records = [
-                self._meta_words_dev((INVALID_SLOT, 0, 0)) for _ in range(self.config.forward_chunks)
+                device_record(chunk_record_words(EMPTY_CHUNK), self.mesh_device)
+                for _ in range(self.config.forward_chunks)
             ]
 
     def _write_packed_ack_records(self, chunks: list) -> None:
@@ -1927,13 +1924,7 @@ class TtPrefillRuntime:
         position's record names no chunk (slot INVALID_SLOT), for a traced capture that still runs and acks it (MTP
         levels, the full-capture fallback); the LayerAckService skips those records."""
         for record, chunk in zip(self._packed_ack_records, chunks):
-            host = ttnn.from_torch(
-                self._ack_record_words(chunk),
-                dtype=ttnn.uint32,
-                layout=ttnn.ROW_MAJOR_LAYOUT,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-            )
-            ttnn.copy_host_to_device_tensor(host, record)
+            fill_record(record, chunk_record_words(chunk))
 
     def _packed_ack_count(self) -> int:
         """D2H ack records a packed forward sends per non-empty chunk on this rank (layer_ack_layers)."""

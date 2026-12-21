@@ -9,10 +9,13 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.input_staging import chunk_record_words, chunk_rows, device_record, fill_record
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words, validate_chunks
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
+from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
 
 from .stage import FlashStage
 
@@ -50,18 +53,10 @@ class FlashRuntime:
         mesh = self.mesh_device
         self.stage = FlashStage(mesh, self.checkpoint, Path(self.config.weight_cache_path), kv_cache)
         width = self.config.forward_chunks
-        self.ids = ttnn.from_torch(
-            torch.zeros(8, 1, width * (CHUNK // 8), dtype=torch.int32),
-            dtype=ttnn.uint32,
-            device=mesh,
-            mesh_mapper=ttnn.create_mesh_mapper(
-                mesh, ttnn.MeshMapperConfig(placements=[ttnn.PlacementShard(0), ttnn.PlacementReplicate()])
-            ),
-        )
-        self.records = [
-            ttnn.from_torch(torch.tensor([0, 0, CHUNK]).view(1, 1, 1, 3), dtype=ttnn.uint32, device=mesh)
-            for _ in range(width)
-        ]
+        rows = torch.zeros(8, 1, width * (CHUNK // 8), dtype=torch.int32)
+        self.ids = _upload_ids(rows, mesh, mesh_shape=(8, 4), sp_axis=0)
+        warm = chunk_record_words(PrefillChunk(0, 0, CHUNK))
+        self.records = [device_record(warm, mesh) for _ in range(width)]
         for _ in range(2):
             self._run(width)
         ttnn.synchronize_device(mesh)
@@ -88,8 +83,7 @@ class FlashRuntime:
         for index in range(count):
             ids = self.ids
             if self.config.forward_chunks > 1:
-                rows = CHUNK // 8
-                ids = ttnn.slice(ids, [0, 0, index * rows], [1, 1, (index + 1) * rows])
+                ids = chunk_rows(ids, index, CHUNK // 8)
             self.stage(ids, self.records[index], on_ready=callback)
 
     def _bound(self, kv_cache):
@@ -111,12 +105,8 @@ class FlashRuntime:
             for count in counts:
                 if self.config.forward_chunks > 1:
                     before = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
-                trace = ttnn.begin_trace_capture(mesh, cq_id=0)
-                self.traces[count] = trace
-                try:
-                    self._run(count, service=self.service)
-                finally:
-                    ttnn.end_trace_capture(mesh, trace, cq_id=0)
+                trace = self.traces[count] = CapturedCall(mesh)
+                trace.capture(lambda count=count: self._run(count, service=self.service))
                 if self.config.forward_chunks > 1:
                     after = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
                     size = (
@@ -128,7 +118,7 @@ class FlashRuntime:
                     # allocation can be fatal, so check before starting it.
                     if count == 1 and room < 2 * size:
                         raise RuntimeError("Increase PREFILL_TRACE_REGION_SIZE for two packed Flash chunks")
-        except Exception:
+        except BaseException:
             self.release_trace()
             raise
 
@@ -136,7 +126,7 @@ class FlashRuntime:
         if self.traces:
             ttnn.synchronize_device(self.mesh_device)
             for trace in self.traces.values():
-                ttnn.release_trace(self.mesh_device, trace)
+                trace.release()
             self.traces.clear()
         self.service = None
 
@@ -200,12 +190,7 @@ class FlashRuntime:
                 raise ValueError(f"Flash metadata does not match {chunks}")
 
         for index, c in enumerate(real):
-            host = ttnn.from_torch(
-                torch.tensor(forward_metadata_words([c], 1)).view(1, 1, 1, 3),
-                dtype=ttnn.uint32,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-            )
-            ttnn.copy_host_to_device_tensor(host, self.records[index])
+            fill_record(self.records[index], chunk_record_words(c))
         self._stage_input(input_tensor, self.ids)
         service = self.service if trace else d2h_service
 
@@ -214,7 +199,7 @@ class FlashRuntime:
                 self.sink.layers_completed(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end)
 
         if trace:
-            ttnn.execute_trace(self.mesh_device, self.traces[len(real)], cq_id=0, blocking=False)
+            self.traces[len(real)].replay()
         else:
             eager_sink = notify if width == 1 and self.sink is not None else None
             self._run(len(real), service=service, on_layer_complete=eager_sink)

@@ -231,6 +231,12 @@ instead. At F > 1 the runner refuses a runtime whose `prefill_forward` does not 
         for `prefill_chunk`."""
 ```
 
+A runtime can set `stages_chunk_metadata = True` if it needs only the decoded chunk arguments.
+The runner then passes `metadata_msg=None` to its single and packed entry points. The runtime must
+validate the entire forward before refilling any device records. Allocate each captured record before warmup
+and reuse its address. Each chunk uses a 12-byte record without the packed header. The producer wire
+format is unchanged.
+
 Metadata (`prefill_chunk`), little-endian uint32: at F = 1 today's 12 B `(slot_id, actual_start, actual_end)`
 record; at F > 1 tt-d-gen's `PrefillBatchMetadata`, 8 + 12 * F B: `{num_chunks, 0}` then F records, those
 past `num_chunks` set to `(0xFFFFFFFF, 0, 0)`. `num_chunks` (1..F) is the forward's non-empty chunk count; the
