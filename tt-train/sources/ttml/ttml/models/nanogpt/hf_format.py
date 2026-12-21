@@ -32,7 +32,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "load_from_safetensors",
-    "load_gpt2_from_safetensors",
     "patch_hf_config",
 ]
 
@@ -63,20 +62,21 @@ def _build_rules_for_root(
     vocab_size: int | None = None,
 ) -> tuple[WeightRule, ...]:
     from ttml.formats import Transpose, WeightRule
-    from ttml.formats.hf import resolve_tied_name
+    from ttml.formats.hf import embedding_rules
 
     pos_type = _validate_pos_type(config)
     n = config.n_embd
     vocab = config.vocab_size if vocab_size is None else vocab_size
     tr_t = (Transpose(),)
 
-    rules: list[WeightRule] = []
-    if config.weight_tying == WeightTyingType.Enabled:
-        tied = resolve_tied_name(resolved_root, names)
-        rules.append(WeightRule.one_to_one(tied, f"{_PREFIX}wte.weight", (vocab, n)))
-    else:
-        rules.append(WeightRule.one_to_one(f"{resolved_root}/tok_emb/weight", f"{_PREFIX}wte.weight", (vocab, n)))
-        rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", (vocab, n)))
+    rules: list[WeightRule] = embedding_rules(
+        resolved_root,
+        names,
+        vocab_size=vocab,
+        hidden_size=n,
+        tied=config.weight_tying == WeightTyingType.Enabled,
+        hf_embed=f"{_PREFIX}wte.weight",
+    )
     if pos_type == "trainable":
         rules.append(
             WeightRule.one_to_one(f"{resolved_root}/pos_emb/weight", f"{_PREFIX}wpe.weight", (config.block_size, n))
@@ -125,27 +125,19 @@ def _build_rules(
     return _build_rules_for_root(config, resolved_root, names, vocab_size=vocab_size)
 
 
-def _reject_fixed_pos_export() -> None:
-    raise ValueError(
-        "HF GPT2LMHeadModel has no fixed sinusoidal positional embedding mode; "
-        "cannot export NanoGPT with positional_embedding_type='fixed'"
-    )
-
-
-def _reject_bias_false_export() -> None:
-    raise ValueError("HF GPT2LMHeadModel requires LayerNorm biases; cannot export NanoGPT with bias=False")
-
-
 def _check_export_compat(config: NanoGPTConfig) -> None:
     if _validate_pos_type(config) == "fixed":
-        _reject_fixed_pos_export()
+        raise ValueError(
+            "HF GPT2LMHeadModel has no fixed sinusoidal positional embedding mode; "
+            "cannot export NanoGPT with positional_embedding_type='fixed'"
+        )
     if not config.bias:
-        _reject_bias_false_export()
+        raise ValueError("HF GPT2LMHeadModel requires LayerNorm biases; cannot export NanoGPT with bias=False")
 
 
 def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
     """Keep a copied GPT-2 ``config.json`` consistent with the exported NanoGPT weights."""
-    from ttml.formats.hf import sync_tie_word_embeddings
+    from ttml.formats.hf import sync_hf_fields, sync_tie_word_embeddings
 
     _check_export_compat(config)
     src_vocab = hf_config.get("vocab_size")
@@ -157,18 +149,19 @@ def patch_hf_config(config: NanoGPTConfig, hf_config: dict[str, Any]) -> None:
         )
     # GPT-2 defaults tie_word_embeddings=True when omitted.
     sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config, default=True)
-    if hf_config.get("n_positions", 1024) != config.block_size:
-        hf_config["n_positions"] = config.block_size
+    sync_hf_fields(
+        hf_config,
+        {
+            "n_positions": config.block_size,
+            "vocab_size": config.vocab_size,
+            "n_embd": config.n_embd,
+            "n_layer": config.n_layer,
+            "n_head": config.n_head,
+        },
+        defaults={"n_positions": 1024},
+    )
     if "n_ctx" in hf_config and hf_config["n_ctx"] != config.block_size:
         hf_config["n_ctx"] = config.block_size
-    for key, value in (
-        ("vocab_size", config.vocab_size),
-        ("n_embd", config.n_embd),
-        ("n_layer", config.n_layer),
-        ("n_head", config.n_head),
-    ):
-        if hf_config.get(key) != value:
-            hf_config[key] = value
     if hf_config.get("n_inner") not in (None, 4 * config.n_embd):
         hf_config["n_inner"] = 4 * config.n_embd
 
@@ -249,8 +242,7 @@ def _build_hf_spec(
     from ttml.formats.hf import HfSpec
 
     wte_name = f"{_PREFIX}wte.weight"
-    pos_type = _validate_pos_type(config)
-    check_export = partial(_check_export_compat, config) if (pos_type == "fixed" or not config.bias) else None
+    _validate_pos_type(config)
     return HfSpec(
         rules=_build_rules(config, parameter_names, root=root),
         patch_hf_config=partial(patch_hf_config, config),
@@ -259,7 +251,7 @@ def _build_hf_spec(
         aliases={"lm_head.weight": wte_name},
         tied_embeddings=(wte_name, "lm_head.weight"),
         prepare_load=partial(_prepare_load, config, root),
-        check_export=check_export,
+        check_export=partial(_check_export_compat, config),
     )
 
 
@@ -279,6 +271,3 @@ def load_from_safetensors(
     if config is None:
         return hf.load(model, safetensors_path, ranks=ranks)
     return hf.load(model, safetensors_path, spec=partial(_build_hf_spec, config), ranks=ranks)
-
-
-load_gpt2_from_safetensors = load_from_safetensors

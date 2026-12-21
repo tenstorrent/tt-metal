@@ -184,9 +184,8 @@ class HfCheckpoint:
 class LoadResult:
     """Summary returned by :func:`load`.
 
-    * ``loaded``: primary model parameter and mapped buffer names assigned from the checkpoint.
-    * ``left_at_init``: primary model parameters (``role == "param"``) not mapped by the spec (kept at their existing
-      values); unmapped internal buffers are omitted.
+    * ``loaded``: primary model parameter names assigned from the checkpoint.
+    * ``left_at_init``: primary model parameters not mapped by the spec (kept at their existing values).
     * ``unused``: checkpoint tensor names not consumed by any rule (excluding ``ignored_key_suffixes``).
     """
 
@@ -400,7 +399,7 @@ def load(
         )
         caller_slice_rows = validate_str_collection(slice_rows, source="slice_rows") if slice_rows is not None else None
 
-        param_names, pre_by_name = dcp.model_parameter_aliases(model, include_buffers=True)
+        param_names, pre_by_name = dcp.model_parameter_aliases(model)
         resolved = resolve_spec(spec, param_names, model=model)
         resolved_canon = canonical_name if canonical_name is not None else resolved.canonical_name
 
@@ -563,7 +562,7 @@ def load(
     loaded = dcp.assign_canonical_stream(
         model,
         prepare,
-        roles=("param", "buffer"),
+        roles=("param",),
         wording=_LOAD_WORDING,
         ranks=ranks,
     )

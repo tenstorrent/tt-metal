@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import warnings
 
-from .hf_format import load_from_safetensors, load_gpt2_from_safetensors, patch_hf_config
+from .hf_format import load_from_safetensors, patch_hf_config
+
+load_gpt2_from_safetensors = load_from_safetensors
 
 warnings.warn(
     "ttml.models.nanogpt.safetensors_loader is deprecated; import from ttml.models.nanogpt.hf_format "

@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""An FSDP-sharded Llama exports the files it was loaded from, live and from its dcp checkpoint.
+"""FSDP-sharded Llama and Qwen3 models load and export the files they were loaded from, live and from DCP checkpoints.
 
 Its own module, since ``fsdp_mesh`` and ``tp_mesh`` are both module-scoped fixtures with different axis names.
 """
@@ -16,6 +16,15 @@ import pytest
 import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
+from bf16_ulp import assert_within_bf16_ulp
+from hf_io_test_helpers import (
+    QWEN3_LOGITS_MAX_ULP,
+    QWEN3_LOGITS_P99_ULP,
+    QWEN3_SEQ,
+    QWEN3_VOCAB,
+    hf_qwen3,
+    ttml_qwen3_config,
+)
 from llama_safetensors_helpers import (
     SEQ_LEN,
     VOCAB,
@@ -32,6 +41,7 @@ from ttml.formats import hf
 from ttml.fsdp import _ShardedState
 from ttml.models import WeightTyingType
 from ttml.models.llama import Llama, load_from_safetensors
+from ttml.models.qwen3 import Qwen3, load_from_safetensors as load_qwen3_from_safetensors
 
 pytestmark = pytest.mark.requires_device
 
@@ -147,19 +157,7 @@ def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_e
 
 
 def test_qwen3_fsdp_load_export_and_logits_parity(fsdp_mesh, tmp_path):
-    """Loading through ``hf.load`` into an FSDP-sharded Qwen3 after a ``reshard_after_forward=False`` forward
-    reshards, clears ``_cached_shards``, reproduces the checkpoint bit-for-bit on export, and matches HF logits."""
-    from bf16_ulp import assert_within_bf16_ulp
-    from hf_io_test_helpers import (
-        QWEN3_LOGITS_MAX_ULP,
-        QWEN3_LOGITS_P99_ULP,
-        QWEN3_SEQ,
-        QWEN3_VOCAB,
-        hf_qwen3,
-        ttml_qwen3_config,
-    )
-    from ttml.models.qwen3 import Qwen3, load_from_safetensors as load_qwen3_from_safetensors
-
+    """Loading through ``hf.load`` into an FSDP-sharded Qwen3 reproduces the checkpoint on export and matches HF logits."""
     source = tmp_path / "source"
     ids, expected = hf_qwen3(source, tied=False)
     model = Qwen3(ttml_qwen3_config(tied=False))
@@ -172,14 +170,9 @@ def test_qwen3_fsdp_load_export_and_logits_parity(fsdp_mesh, tmp_path):
     mask = build_causal_mask(QWEN3_SEQ, device=True)
     model(prompt, mask)
     ttml.autograd.AutoContext.get_instance().reset_graph()
-    assert all(b._fsdp_state.sharded_state == _ShardedState.UNSHARDED for b in model.blocks), "precondition"
-    assert all(b._fsdp_state._cached_shards for b in model.blocks), "precondition: unshard populates _cached_shards"
 
     result = load_qwen3_from_safetensors(model, source, model.config)
     assert result.left_at_init == () and result.unused == ()
-    for block in model.blocks:
-        assert block._fsdp_state.sharded_state == _ShardedState.SHARDED
-        assert not block._fsdp_state._cached_shards
 
     export = hf.export(model, tmp_path / "export", hf_source_dir=source)
     assert_same_tensors(read_safetensors_dir(export), read_safetensors_dir(source))

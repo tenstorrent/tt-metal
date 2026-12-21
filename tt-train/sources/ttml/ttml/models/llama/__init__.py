@@ -181,20 +181,10 @@ class LlamaConfig:
         if head_dim * num_heads != hidden_size:
             raise ValueError(f"head_dim {head_dim} * num_attention_heads {num_heads} != hidden_size {hidden_size}")
 
-        # transformers v5 writes rope_theta and the scaling as rope_parameters; v4 as rope_theta and rope_scaling.
-        rope = hf_config.get("rope_parameters") or hf_config.get("rope_scaling") or {}
-        rope_type = rope.get("rope_type", rope.get("type", "default"))
-        if rope_type == "llama3":
-            rope_scaling = LlamaRopeScalingConfig(
-                scaling_factor=rope["factor"],
-                high_freq_factor=rope["high_freq_factor"],
-                low_freq_factor=rope["low_freq_factor"],
-                original_context_length=rope["original_max_position_embeddings"],
-            )
-        elif rope_type == "default":
-            rope_scaling = LlamaRopeScalingConfig()
-        else:
-            raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
+        from ttml.formats.hf import parse_rope_config
+
+        rope_theta, llama3 = parse_rope_config(hf_config, default_theta=10000.0)
+        rope_scaling = LlamaRopeScalingConfig(**llama3) if llama3 is not None else LlamaRopeScalingConfig()
 
         architecture = dict(
             hidden_size=hidden_size,
@@ -204,7 +194,7 @@ class LlamaConfig:
             num_key_value_heads=hf_config.get("num_key_value_heads", num_heads),
             vocab_size=hf_config["vocab_size"],
             max_position_embeddings=max_position_embeddings,
-            rope_theta=rope.get("rope_theta", hf_config.get("rope_theta", 10000.0)),
+            rope_theta=rope_theta,
             rms_norm_eps=hf_config.get("rms_norm_eps", 1e-6),  # HF's default
             weight_tying=(
                 WeightTyingType.Enabled if hf_config.get("tie_word_embeddings", False) else WeightTyingType.Disabled

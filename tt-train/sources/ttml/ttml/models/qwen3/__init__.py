@@ -14,10 +14,13 @@ Implements the Qwen3 architecture:
 
 from __future__ import annotations
 
+import json
 import math
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Optional
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Optional
 
 if TYPE_CHECKING:
     from ttml.formats.hf import HfSpec
@@ -63,96 +66,100 @@ def _is_positive_finite_number(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
 
 
-def create_qwen3_config_from_hf(
-    hf_config,
-    max_sequence_length: int,
-    runner_type: RunnerType = RunnerType.Default,
+def _read_qwen3_hf_config(path: str | os.PathLike) -> Mapping[str, Any]:
+    p = Path(path)
+    if p.is_dir():
+        p = p / "config.json"
+    with open(p, encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data, Mapping):
+        raise ValueError(f"{p} must contain a JSON object, got {type(data).__name__}")
+    return data
+
+
+def _qwen3_from_hf(
+    cls: type[Qwen3Config],
+    hf_config: str | os.PathLike | Mapping[str, Any] | Any,
+    max_position_embeddings: int,
+    **overrides: Any,
 ) -> Qwen3Config:
-    """Create a Qwen3Config from a HuggingFace config object."""
-    if (hidden_act := getattr(hf_config, "hidden_act", "silu")) != "silu":
+    """The architecture of a HuggingFace Qwen3 checkpoint (directory, ``config.json``, mapping, or ``AutoConfig``)."""
+    from ttml.formats.hf import parse_rope_config
+
+    if isinstance(hf_config, (str, os.PathLike)):
+        hf_config = _read_qwen3_hf_config(hf_config)
+    if isinstance(hf_config, Mapping):
+        get = hf_config.get
+        req = lambda k: hf_config[k]
+    else:
+        get = lambda k, d=None: getattr(hf_config, k, d)
+        req = lambda k: getattr(hf_config, k)
+
+    if (model_type := get("model_type", "qwen3")) != "qwen3":
+        raise ValueError(f"model_type {model_type!r} is not a Qwen3 checkpoint")
+    if (quantization := get("quantization_config", None)) is not None:
+        method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
+        raise ValueError(f"quantized checkpoints ({method}) are not supported")
+    if (hidden_act := get("hidden_act", "silu")) != "silu":
         raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
-    raw_layer_types = getattr(hf_config, "layer_types", None)
-    if getattr(hf_config, "use_sliding_window", False) or (
+    raw_layer_types = get("layer_types", None)
+    if get("use_sliding_window", False) or (
         isinstance(raw_layer_types, Iterable)
         and not isinstance(raw_layer_types, (str, bytes))
         and "sliding_attention" in raw_layer_types
     ):
         raise ValueError("sliding-window attention is not supported by TTML Qwen3")
 
-    raw_rope_scaling = getattr(hf_config, "rope_scaling", None)
-    raw_rope_params = getattr(hf_config, "rope_parameters", None)
-    for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
-        if val is not None and not isinstance(val, Mapping):
-            raise TypeError(f"{field_name} must be a mapping or None, got {type(val).__name__}")
-    # transformers v5 prefers a non-empty rope_scaling dict over rope_parameters when both are present.
-    rope_params: Mapping = raw_rope_scaling or raw_rope_params or {}
-    raw_rope_type = rope_params.get("rope_type")
-    if raw_rope_type is None:
-        raw_rope_type = rope_params.get("type")
-    if raw_rope_type is None and any(k not in ("rope_theta", "rope_type", "type") for k in rope_params):
-        raise ValueError(f"unrecognized rope scaling config {dict(rope_params)!r} is not supported")
-    rope_type = "default" if raw_rope_type is None else raw_rope_type
-    if rope_type == "llama3":
-        factor = rope_params.get("factor")
-        orig_len = rope_params.get("original_max_position_embeddings")
-        if (
-            not _is_positive_finite_number(factor)
-            or isinstance(orig_len, bool)
-            or not isinstance(orig_len, int)
-            or orig_len <= 0
-        ):
+    rope_theta, llama3 = parse_rope_config(hf_config, default_theta=1000000.0)
+    rope_scaling = Qwen3RopeScalingConfig(**llama3) if llama3 is not None else Qwen3RopeScalingConfig()
+
+    hidden_size = req("hidden_size")
+    num_heads = req("num_attention_heads")
+    raw_kv_heads = get("num_key_value_heads", None)
+    num_kv_heads = num_heads if raw_kv_heads is None else raw_kv_heads
+    raw_head_dim = get("head_dim", None)
+    if raw_head_dim is None:
+        if hidden_size % num_heads != 0:
             raise ValueError(
-                "llama3 rope scaling requires positive 'factor' and positive int 'original_max_position_embeddings' "
-                f"(got factor={factor!r}, original_max_position_embeddings={orig_len!r})"
+                f"hidden_size {hidden_size} must be divisible by num_attention_heads {num_heads} when head_dim is omitted"
             )
-        raw_high = rope_params.get("high_freq_factor")
-        raw_low = rope_params.get("low_freq_factor")
-        high_freq = 4.0 if raw_high is None else raw_high
-        low_freq = 1.0 if raw_low is None else raw_low
-        if (
-            not (_is_positive_finite_number(high_freq) and _is_positive_finite_number(low_freq))
-            or low_freq >= high_freq
-        ):
-            raise ValueError(
-                "llama3 rope scaling requires positive finite low_freq_factor < high_freq_factor "
-                f"(got low_freq_factor={low_freq!r}, high_freq_factor={high_freq!r})"
-            )
-        rope_scaling = Qwen3RopeScalingConfig(
-            scaling_factor=float(factor),
-            original_context_length=orig_len,
-            high_freq_factor=float(high_freq),
-            low_freq_factor=float(low_freq),
-        )
-    elif rope_type == "default":
-        rope_scaling = Qwen3RopeScalingConfig()
+        head_dim = hidden_size // num_heads
     else:
-        raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
-    raw_theta = rope_params.get("rope_theta")
-    if raw_theta is None:
-        raw_theta = getattr(hf_config, "rope_theta", None)
-    rope_theta = 1000000.0 if raw_theta is None else raw_theta
+        head_dim = raw_head_dim
 
-    raw_head_dim = getattr(hf_config, "head_dim", None)
-    head_dim = hf_config.hidden_size // hf_config.num_attention_heads if raw_head_dim is None else raw_head_dim
+    raw_eps = get("rms_norm_eps", None)
+    rms_norm_eps = 1e-6 if raw_eps is None else raw_eps
+    if not _is_positive_finite_number(rms_norm_eps):
+        raise ValueError(f"rms_norm_eps must be a finite positive number, got {rms_norm_eps!r}")
 
-    return Qwen3Config(
-        vocab_size=hf_config.vocab_size,
-        hidden_size=hf_config.hidden_size,
-        intermediate_size=hf_config.intermediate_size,
-        num_hidden_layers=hf_config.num_hidden_layers,
-        num_attention_heads=hf_config.num_attention_heads,
-        num_key_value_heads=hf_config.num_key_value_heads,
+    architecture = dict(
+        vocab_size=req("vocab_size"),
+        hidden_size=hidden_size,
+        intermediate_size=req("intermediate_size"),
+        num_hidden_layers=req("num_hidden_layers"),
+        num_attention_heads=num_heads,
+        num_key_value_heads=num_kv_heads,
         head_dim=head_dim,
-        max_position_embeddings=max_sequence_length,
-        rms_norm_eps=hf_config.rms_norm_eps,
-        attention_bias=bool(getattr(hf_config, "attention_bias", False)),
+        max_position_embeddings=max_position_embeddings,
+        rms_norm_eps=float(rms_norm_eps),
+        attention_bias=bool(get("attention_bias", False)),
         rope_theta=rope_theta,
-        runner_type=runner_type,
-        weight_tying=(
-            WeightTyingType.Enabled if getattr(hf_config, "tie_word_embeddings", False) else WeightTyingType.Disabled
-        ),
+        weight_tying=WeightTyingType.Enabled if get("tie_word_embeddings", False) else WeightTyingType.Disabled,
         rope_scaling=rope_scaling,
     )
+    return cls(**{**architecture, **overrides})
+
+
+Qwen3Config.from_hf = classmethod(_qwen3_from_hf)  # type: ignore[attr-defined]
+
+
+def create_qwen3_config_from_hf(
+    hf_config,
+    max_sequence_length: int,
+    runner_type: RunnerType = RunnerType.Default,
+) -> Qwen3Config:
+    """Create a Qwen3Config from a HuggingFace config object (delegates to :meth:`Qwen3Config.from_hf`)."""
+    return Qwen3Config.from_hf(hf_config, max_sequence_length, runner_type=runner_type)
 
 
 class Qwen3(AbstractModuleBase):

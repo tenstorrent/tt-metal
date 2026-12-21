@@ -69,27 +69,47 @@ def _prepare_load(
     from ttml.formats.hf import check_parameter_coverage
 
     _check_checkpoint(checkpoint, config)
+    if not config.attention_bias:
+        shipped_attn_biases = sorted(
+            name
+            for name in checkpoint.names
+            if name.endswith(
+                (
+                    ".self_attn.q_proj.bias",
+                    ".self_attn.k_proj.bias",
+                    ".self_attn.v_proj.bias",
+                    ".self_attn.o_proj.bias",
+                )
+            )
+        )
+        if shipped_attn_biases:
+            raise RuntimeError(
+                f"Qwen3 has attention_bias=False, but the checkpoint ships {len(shipped_attn_biases)} "
+                f"attention bias tensor(s) (e.g. {shipped_attn_biases[0]}); set attention_bias=True to load it."
+            )
     check_parameter_coverage(parameter_names, spec.rules, model_name="Qwen3")
 
 
 def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
     """Keep a copied Qwen3 ``config.json`` consistent with the exported model weights."""
-    from ttml.formats.hf import sync_rope_config, sync_tie_word_embeddings
+    from ttml.formats.hf import sync_hf_fields, sync_rope_config, sync_tie_word_embeddings
 
     sync_tie_word_embeddings(config.weight_tying == WeightTyingType.Enabled, hf_config)
-    for key, value in (
-        ("vocab_size", config.vocab_size),
-        ("hidden_size", config.hidden_size),
-        ("intermediate_size", config.intermediate_size),
-        ("num_hidden_layers", config.num_hidden_layers),
-        ("num_attention_heads", config.num_attention_heads),
-        ("num_key_value_heads", config.num_key_value_heads),
-        ("head_dim", config.head_dim),
-    ):
-        if hf_config.get(key) != value:
-            hf_config[key] = value
-    if hf_config.get("attention_bias", False) != config.attention_bias:
-        hf_config["attention_bias"] = config.attention_bias
+    sync_hf_fields(
+        hf_config,
+        {
+            "vocab_size": config.vocab_size,
+            "hidden_size": config.hidden_size,
+            "intermediate_size": config.intermediate_size,
+            "num_hidden_layers": config.num_hidden_layers,
+            "num_attention_heads": config.num_attention_heads,
+            "num_key_value_heads": config.num_key_value_heads,
+            "head_dim": config.head_dim,
+            "attention_bias": config.attention_bias,
+            "rms_norm_eps": config.rms_norm_eps,
+        },
+        defaults={"attention_bias": False, "rms_norm_eps": 1e-6},
+    )
     if "hidden_act" in hf_config and hf_config["hidden_act"] != "silu":
         hf_config["hidden_act"] = "silu"
     if hf_config.get("use_sliding_window"):
@@ -98,8 +118,6 @@ def patch_hf_config(config: Qwen3Config, hf_config: dict[str, Any]) -> None:
         len(hf_config["layer_types"]) != config.num_hidden_layers or "sliding_attention" in hf_config["layer_types"]
     ):
         del hf_config["layer_types"]
-    if hf_config.get("rms_norm_eps", 1e-6) != config.rms_norm_eps:
-        hf_config["rms_norm_eps"] = config.rms_norm_eps
     sync_rope_config(config, hf_config)
     # transformers' Qwen3Config defaults rope_theta to 10_000.0 (both v4 and v5), whereas TTML's Qwen3Config defaults
     # to 1_000_000.0 (matching released checkpoints); write rope_theta explicitly under the legacy schema.
@@ -116,7 +134,7 @@ def _build_hf_spec(
 ) -> HfSpec:
     """Build the declarative HuggingFace conversion spec for a Qwen3 configured by *config*."""
     from ttml.formats import RopePermute, TensorRef, WeightRule, resolve_root
-    from ttml.formats.hf import HfSpec, resolve_tied_name
+    from ttml.formats.hf import HfSpec, embedding_rules
 
     resolved_root, names = resolve_root(parameter_names, root, anchor="/ln_fc/weight", default="Qwen3")
     hidden = config.hidden_size
@@ -128,15 +146,14 @@ def _build_hf_spec(
     k_rope = RopePermute(config.num_key_value_heads)
     norm_rope = RopePermute(1)
 
-    rules: list[WeightRule] = []
-    if config.weight_tying == WeightTyingType.Enabled:
-        tied = resolve_tied_name(resolved_root, names)
-        rules.append(WeightRule.one_to_one(tied, "model.embed_tokens.weight", (vocab, hidden)))
-    else:
-        rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", (vocab, hidden)))
-        rules.append(
-            WeightRule.one_to_one(f"{resolved_root}/tok_emb/weight", "model.embed_tokens.weight", (vocab, hidden))
-        )
+    rules: list[WeightRule] = embedding_rules(
+        resolved_root,
+        names,
+        vocab_size=vocab,
+        hidden_size=hidden,
+        tied=config.weight_tying == WeightTyingType.Enabled,
+        head_first=True,
+    )
     rules.append(WeightRule.one_to_one(f"{resolved_root}/ln_fc/weight", "model.norm.weight", (hidden,)))
 
     proj_specs = [("weight", (q_dim, hidden), (kv_dim, hidden), (hidden, q_dim))]

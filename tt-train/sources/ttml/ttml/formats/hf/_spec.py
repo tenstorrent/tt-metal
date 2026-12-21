@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence, Set as AbstractSet
 from dataclasses import dataclass, field, replace
 from types import MappingProxyType
@@ -221,6 +222,94 @@ def sync_tie_word_embeddings(tied: bool, hf_config: dict[str, Any], *, default: 
         hf_config["tie_word_embeddings"] = False
 
 
+def sync_hf_fields(
+    hf_config: dict[str, Any],
+    values: Mapping[str, Any],
+    *,
+    defaults: Mapping[str, Any] = MappingProxyType({}),
+) -> None:
+    """Update *hf_config* entries in *values* only when they differ from the stored value (or *defaults* when absent)."""
+    for key, value in values.items():
+        cur = hf_config.get(key, defaults[key]) if key in defaults else hf_config.get(key)
+        if cur != value or (isinstance(cur, bool) != isinstance(value, bool)):
+            hf_config[key] = value
+
+
+def _is_positive_finite(value: object) -> bool:
+    return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value) and value > 0
+
+
+def parse_rope_config(
+    raw_cfg: Any,
+    *,
+    default_theta: float = 10000.0,
+) -> tuple[float, dict[str, Any] | None]:
+    """Parse ``rope_theta`` and optional Llama-3 RoPE scaling from an HF config mapping or attribute object.
+
+    Supports both ``transformers`` v4 (``rope_theta`` + ``rope_scaling``) and v5 (``rope_parameters``), preferring a
+    non-empty ``rope_scaling`` over ``rope_parameters`` when both are present (matching ``transformers`` v5). Rejects
+    contradictory ``rope_type`` / ``type`` keys, unexpected scaling keys on ``default``, unsupported rope types, and
+    non-positive / non-finite parameters. Returns ``(rope_theta, llama3_kwargs_or_none)``.
+    """
+    get = raw_cfg.get if isinstance(raw_cfg, Mapping) else lambda k, d=None: getattr(raw_cfg, k, d)
+    raw_rope_scaling = get("rope_scaling", None)
+    raw_rope_params = get("rope_parameters", None)
+    for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
+        if val is not None and not isinstance(val, Mapping):
+            raise TypeError(f"{field_name} must be a mapping or None, got {type(val).__name__}")
+
+    rope_params: Mapping[str, Any] = raw_rope_scaling or raw_rope_params or {}
+    rt_v5 = rope_params.get("rope_type")
+    rt_v4 = rope_params.get("type")
+    if rt_v5 is not None and rt_v4 is not None and rt_v5 != rt_v4:
+        raise ValueError(f"conflicting rope_type {rt_v5!r} and type {rt_v4!r} in rope scaling config")
+    raw_rope_type = rt_v5 if rt_v5 is not None else rt_v4
+    rope_type = "default" if raw_rope_type is None else raw_rope_type
+
+    llama3: dict[str, Any] | None = None
+    if rope_type == "llama3":
+        factor = rope_params.get("factor")
+        orig_len = rope_params.get("original_max_position_embeddings")
+        if (
+            not _is_positive_finite(factor)
+            or isinstance(orig_len, bool)
+            or not isinstance(orig_len, int)
+            or orig_len <= 0
+        ):
+            raise ValueError(
+                "llama3 rope scaling requires positive 'factor' and positive int 'original_max_position_embeddings' "
+                f"(got factor={factor!r}, original_max_position_embeddings={orig_len!r})"
+            )
+        raw_high = rope_params.get("high_freq_factor")
+        raw_low = rope_params.get("low_freq_factor")
+        high_freq = 4.0 if raw_high is None else raw_high
+        low_freq = 1.0 if raw_low is None else raw_low
+        if not (_is_positive_finite(high_freq) and _is_positive_finite(low_freq)) or low_freq >= high_freq:
+            raise ValueError(
+                "llama3 rope scaling requires positive finite low_freq_factor < high_freq_factor "
+                f"(got low_freq_factor={low_freq!r}, high_freq_factor={high_freq!r})"
+            )
+        llama3 = {
+            "scaling_factor": float(factor),
+            "original_context_length": orig_len,
+            "high_freq_factor": float(high_freq),
+            "low_freq_factor": float(low_freq),
+        }
+    elif rope_type == "default":
+        if any(k not in ("rope_theta", "rope_type", "type") for k in rope_params):
+            raise ValueError(f"unrecognized rope scaling config {dict(rope_params)!r} is not supported")
+    else:
+        raise ValueError(f"rope type {rope_type!r} is not supported, only 'llama3' and 'default'")
+
+    raw_theta = rope_params.get("rope_theta")
+    if raw_theta is None:
+        raw_theta = get("rope_theta", None)
+    rope_theta = default_theta if raw_theta is None else raw_theta
+    if not _is_positive_finite(rope_theta):
+        raise ValueError(f"rope_theta must be a finite positive number, got {rope_theta!r}")
+    return float(rope_theta), llama3
+
+
 def _llama3_fields(rs: Any) -> dict[str, Any]:
     return {
         "factor": rs.scaling_factor,
@@ -230,17 +319,13 @@ def _llama3_fields(rs: Any) -> dict[str, Any]:
     }
 
 
-def sync_rope_config(config: Any, hf_config: dict[str, Any], *, clear_scaling: bool = False) -> None:
+def sync_rope_config(config: Any, hf_config: dict[str, Any]) -> None:
     """Keep RoPE fields (``rope_theta``, ``rope_parameters``, ``rope_scaling``) consistent with *config* across
-    ``transformers`` v4 and v5 schemas.
-
-    When *config* has no ``rope_scaling`` attribute (``None``), existing scaling entries are preserved unless
-    *clear_scaling* is True (for architectures such as DeepSeek that only implement unscaled RoPE).
-    """
+    ``transformers`` v4 and v5 schemas."""
     rs = getattr(config, "rope_scaling", None)
     has_llama3 = has_rope_scaling(rs)
     llama3 = _llama3_fields(rs) if has_llama3 else None
-    is_unscaled = not has_llama3 and (clear_scaling or rs is not None)
+    is_unscaled = not has_llama3 and rs is not None
     has_rope_params = isinstance(hf_config.get("rope_parameters"), dict)
     if has_rope_params:
         cur = hf_config["rope_parameters"]
@@ -482,31 +567,29 @@ def check_fused_layout(rule: WeightRule, transform: Any, tp_split: Sequence[int]
         )
 
 
-def resolve_tied_name(
+def embedding_rules(
     root: str,
-    names: Iterable[str] | None,
-    candidates: Sequence[str] = ("fc/weight", "tok_emb/weight"),
-) -> str:
-    """Return the first ``f"{root}/{suffix}"`` present in *names*, defaulting to ``candidates[0]``."""
-    if not isinstance(root, str):
-        raise TypeError(f"root must be str, got {type(root).__name__}")
-    if not root.strip("/") or root.endswith("/"):
-        raise ValueError("root must be a non-empty string without a trailing '/'")
-    if isinstance(candidates, _NON_SEQ_ITERABLES) or not isinstance(candidates, Sequence):
-        raise TypeError(f"candidates must be a sequence of candidate suffixes, got {type(candidates).__name__}")
-    validated = validate_str_collection(candidates, source="candidates", item_desc="candidate suffixes")
-    if not validated:
-        raise ValueError("candidates must be non-empty")
-    for suffix in validated:
-        if not suffix.strip("/") or suffix.startswith("/") or suffix.endswith("/"):
-            raise ValueError(f"candidates elements must not start or end with '/', got {suffix!r}")
-    if names is not None:
-        name_set = set(validate_str_collection(names, source="names"))
-        for suffix in validated:
-            cand = f"{root}/{suffix}"
-            if cand in name_set:
-                return cand
-    return f"{root}/{validated[0]}"
+    names: AbstractSet[str] | None,
+    *,
+    vocab_size: int,
+    hidden_size: int,
+    tied: bool,
+    hf_embed: str = "model.embed_tokens.weight",
+    hf_head: str = "lm_head.weight",
+    head_first: bool = False,
+) -> list[WeightRule]:
+    """Build the 1 tied or 2 untied token-embedding / LM-head rules for a causal LM under *root*."""
+    shape = (vocab_size, hidden_size)
+    head_name = f"{root}/fc/weight"
+    embed_name = f"{root}/tok_emb/weight"
+    if tied:
+        survivor = embed_name if (names is not None and head_name not in names and embed_name in names) else head_name
+        return [WeightRule.one_to_one(survivor, hf_embed, shape)]
+    pair = [
+        WeightRule.one_to_one(embed_name, hf_embed, shape),
+        WeightRule.one_to_one(head_name, hf_head, shape),
+    ]
+    return [pair[1], pair[0]] if head_first else pair
 
 
 def check_parameter_coverage(
@@ -514,12 +597,11 @@ def check_parameter_coverage(
     rules: Sequence[WeightRule],
     *,
     model_name: str,
+    exempt: Collection[str] = (),
+    extra_lines: Sequence[tuple[str, str]] = (),
+    hint: str | None = None,
 ) -> None:
-    """Refuse a load when *rules* leaves any model parameter (``role == 'param'``) uncovered.
-
-    Unknown rule targets (including mapped ``role == 'buffer'`` entries) are checked separately against the full
-    parameter + buffer alias table by :func:`~ttml.formats.hf.load`.
-    """
+    """Refuse a load when *rules* leaves any non-exempt model parameter uncovered or names a parameter the model lacks."""
     if not isinstance(model_name, str):
         raise TypeError(f"model_name must be str, got {type(model_name).__name__}")
     if not model_name.strip():
@@ -527,9 +609,14 @@ def check_parameter_coverage(
     names = set(validate_str_collection(parameter_names, source="parameter_names"))
     validated_rules = validate_rules(rules, source="rules")
     targets = {ref.name for rule in validated_rules for ref in rule.ttml.tensors}
-    if uncovered := sorted(names - targets):
-        detail = "".join(f"\n  {'no rule feeds':<20}{name}" for name in uncovered)
-        raise RuntimeError(
-            f"the loader and this {model_name} disagree about its parameters:{detail}\n"
-            f"Update {model_name}.hf_spec() (or pass a matching config) to match the model."
-        )
+    uncovered = sorted(names - targets - set(exempt))
+    unknown = sorted(targets - names)
+    if not uncovered and not unknown and not extra_lines:
+        return
+    detail = "".join(f"\n  {'no rule feeds':<20}{name}" for name in uncovered)
+    detail += "".join(f"\n  {'no such parameter':<20}{name}" for name in unknown)
+    detail += "".join(f"\n  {label:<20}{name}" for label, name in extra_lines)
+    footer = (
+        hint if hint is not None else f"Update {model_name}.hf_spec() (or pass a matching config) to match the model."
+    )
+    raise RuntimeError(f"the loader and this {model_name} disagree about its parameters:{detail}\n{footer}")

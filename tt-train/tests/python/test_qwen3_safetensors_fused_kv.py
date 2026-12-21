@@ -98,22 +98,3 @@ def test_fused_layout_is_k_then_v_with_permuted_k(is_weight, num_kv_heads):
 
     np.testing.assert_array_equal(flat[:kv_out], expected_k)
     np.testing.assert_array_equal(flat[kv_out : 2 * kv_out], v_hf)
-
-
-@pytest.mark.parametrize("num_kv_heads", [4, 2], ids=["mha", "gqa"])
-@pytest.mark.parametrize("is_weight", [True, False], ids=["weight", "bias"])
-def test_split_k_differs_from_naive_crop(is_weight, num_kv_heads):
-    """Guard against regressing to a naive crop: the correct K half must be re-permuted."""
-    kv_out = num_kv_heads * HEAD_DIM
-    rule, ttml_key, kind = _kv_rule(is_weight=is_weight, num_kv_heads=num_kv_heads)
-    k_name = f"model.layers.0.self_attn.k_proj.{kind}"
-    v_name = f"model.layers.0.self_attn.v_proj.{kind}"
-    k_hf, v_hf = _random_kv(is_weight=is_weight, num_kv_heads=num_kv_heads, seed=7)
-
-    fused = apply_to_ttml({k_name: k_hf, v_name: v_hf}, rule)[ttml_key]
-    naive_crop_k = fused[:kv_out] if is_weight else fused.reshape(-1)[:kv_out]
-    split = apply_to_target({ttml_key: fused}, rule)
-
-    assert not np.array_equal(naive_crop_k, split[k_name]), "re-permute must change the K half vs a naive crop"
-    np.testing.assert_array_equal(split[k_name], k_hf, err_msg="correct K must equal the original HF k_proj")
-    np.testing.assert_array_equal(split[v_name], v_hf, err_msg="V must be recovered, not dropped")

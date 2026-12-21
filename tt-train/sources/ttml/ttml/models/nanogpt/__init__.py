@@ -28,7 +28,9 @@ from ttml.modules import (
 from .. import RunnerType, WeightTyingType, memory_efficient_runner
 from .pos_embedding import PositionalEmbedding, TrainablePositionalEmbedding
 from .gpt_block import GPTBlock
-from .hf_format import _build_hf_spec, load_from_safetensors, load_gpt2_from_safetensors, patch_hf_config
+from .hf_format import _build_hf_spec, load_from_safetensors, patch_hf_config
+
+load_gpt2_from_safetensors = load_from_safetensors
 
 if TYPE_CHECKING:
     from ttml.formats.hf import HfSpec, LoadResult

@@ -720,3 +720,74 @@ def test_multirank_hf_load_single_rank_subset_does_not_block_peer(multirank_hf_e
 
     grpo_res, grpo_err = run_ranks(2, grpo_remote_rollout)
     assert not grpo_err and grpo_res == {0: ("p1", "p2"), 1: b"ready"}, (grpo_res, grpo_err)
+
+
+# ---------------------------------------------------------------------------
+# Shared formats.hf helpers: coverage, embedding_rules, check_export, RoPE & field sync
+# ---------------------------------------------------------------------------
+
+
+def test_check_parameter_coverage_and_embedding_rules(expect_error):
+    from ttml.formats.hf import check_parameter_coverage, embedding_rules
+
+    tied = embedding_rules("M", {"M/tok_emb/weight"}, vocab_size=32, hidden_size=16, tied=True)
+    assert len(tied) == 1 and tied[0].ttml.tensors[0].name == "M/tok_emb/weight"
+    tied_fc = embedding_rules("M", {"M/fc/weight"}, vocab_size=32, hidden_size=16, tied=True)
+    assert tied_fc[0].ttml.tensors[0].name == "M/fc/weight"
+    untied = embedding_rules("M", None, vocab_size=32, hidden_size=16, tied=False, head_first=True)
+    assert [r.ttml.tensors[0].name for r in untied] == ["M/fc/weight", "M/tok_emb/weight"]
+
+    r = WeightRule.one_to_one("M/w", "w", (4, 2))
+    check_parameter_coverage(["M/w", "M/b"], [r], model_name="Stub", exempt=("M/b",))
+    with expect_error(RuntimeError, "no rule feeds.*M/extra"):
+        check_parameter_coverage(["M/w", "M/extra"], [r], model_name="Stub")
+    with expect_error(RuntimeError, "no such parameter.*M/w"):
+        check_parameter_coverage(["M/other"], [r], model_name="Stub")
+    with expect_error(TypeError, "model_name must be str"):
+        check_parameter_coverage(["M/w"], [r], model_name=123)  # type: ignore[arg-type]
+    with expect_error(ValueError, "non-empty str"):
+        check_parameter_coverage(["M/w"], [r], model_name="  ")
+
+
+def test_parse_rope_config_sync_hf_fields_and_check_export(tmp_path, expect_error):
+    from ttml.formats.hf import parse_rope_config, sync_hf_fields
+
+    assert parse_rope_config({"rope_theta": 500000.0}, default_theta=10000.0) == (500000.0, None)
+    assert parse_rope_config({}, default_theta=1000000.0) == (1000000.0, None)
+    theta, llama3 = parse_rope_config(
+        {
+            "rope_parameters": {
+                "rope_type": "llama3",
+                "rope_theta": 500000.0,
+                "factor": 8.0,
+                "original_max_position_embeddings": 8192,
+            }
+        }
+    )
+    assert theta == 500000.0 and llama3 == {
+        "scaling_factor": 8.0,
+        "original_context_length": 8192,
+        "high_freq_factor": 4.0,
+        "low_freq_factor": 1.0,
+    }
+    with expect_error(ValueError, "conflicting rope_type"):
+        parse_rope_config({"rope_scaling": {"rope_type": "default", "type": "yarn", "factor": 4.0}})
+    with expect_error(ValueError, "unrecognized rope scaling config"):
+        parse_rope_config({"rope_scaling": {"rope_type": "default", "factor": 40.0}})
+    with expect_error(ValueError, "rope_theta must be a finite positive"):
+        parse_rope_config({"rope_theta": 0.0})
+
+    cfg: dict[str, object] = {"a": 1, "b": True}
+    sync_hf_fields(cfg, {"a": 1, "b": 1, "c": False, "d": 2}, defaults={"c": False})
+    assert cfg == {"a": 1, "b": 1, "d": 2} and type(cfg["b"]) is int and "c" not in cfg
+
+    def _forbid():
+        raise ValueError("cannot export this config")
+
+    spec = HfSpec(rules=(WeightRule.one_to_one("p", "w", (4, 2)),), check_export=_forbid)
+    out = tmp_path / "blocked"
+    with expect_error(ValueError, "cannot export this config"):
+        hf_format.write([], spec, out, dtype=np.float32)
+    assert not out.exists()
+    with expect_error(TypeError, "check_export must be callable or None"):
+        HfSpec(rules=(WeightRule.one_to_one("p", "w", (4, 2)),), check_export="bad")  # type: ignore[arg-type]
