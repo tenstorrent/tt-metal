@@ -11,6 +11,9 @@
 //     then TensorAccessorArgs(y), TensorAccessorArgs(fence).
 // RT: 0 y address, 1 c, 2 e, 3 stamps (5: cycles waiting for a packed row, 6: for the writes to leave), 4 fence
 //     address.
+#ifndef FOLD_TPR
+#define FOLD_TPR 4  // tile slots a row (H / 1024 rounded up)
+#endif
 #include "api/dataflow/dataflow_api.h"
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
@@ -24,7 +27,7 @@ void kernel_main() {
     constexpr uint32_t out_cb = get_compile_time_arg_val(5);
     constexpr auto y_args = TensorAccessorArgs<6>();
     constexpr auto fence_args = TensorAccessorArgs<y_args.next_compile_time_args_offset()>();
-    constexpr uint32_t TPR = 4;  // tiles a row
+    constexpr uint32_t TPR = FOLD_TPR;  // tiles a row
     const uint32_t c = get_arg_val<uint32_t>(1), e = get_arg_val<uint32_t>(2);
     const auto y = TensorAccessor(y_args, get_arg_val<uint32_t>(0), row_bytes);
     const auto fence = TensorAccessor(fence_args, get_arg_val<uint32_t>(4), 64);

@@ -24,7 +24,10 @@ FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISC
 void kernel_main() {
     constexpr uint32_t S = get_compile_time_arg_val(0);
     constexpr uint32_t rows_cb = WE_ROWS_CB, w_cb = WE_W_CB, out_cb = WE_OUT_CB;
-    constexpr uint32_t TPR = 4;  // tiles a row
+#ifndef FOLD_TPR
+#define FOLD_TPR 4
+#endif
+    constexpr uint32_t TPR = FOLD_TPR;  // tiles a row (H / 1024 rounded up)
     const uint32_t n_tokens = get_arg_val<uint32_t>(0);
     volatile tt_l1_ptr uint32_t* stamps = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(1));
     UNPACK(stamps[0] = wall());
@@ -36,23 +39,27 @@ void kernel_main() {
         cb_wait_front(rows_cb, S * TPR);
         cb_wait_front(w_cb, S);
         t_in += wall() - a;
-        tile_regs_acquire();
-        for (uint32_t k = 0; k < S; ++k) {
-            for (uint32_t i = 0; i < TPR; ++i) {
-                mul_tiles_bcast_scalar(rows_cb, w_cb, k * TPR + i, k, i);
-            }
-        }
-        tile_regs_commit();
-        cb_pop_front(rows_cb, S * TPR);
-        cb_pop_front(w_cb, S);
         a = wall();
         cb_reserve_back(out_cb, TPR);
         t_out += wall() - a;
-        tile_regs_wait();
-        for (uint32_t i = 0; i < TPR; ++i) {
-            pack_tile(i, out_cb, i);
+        // (DEST in blocks of 4 fp32 tiles: H past 4096 takes more than one)
+        for (uint32_t i0 = 0; i0 < TPR; i0 += 4) {
+            const uint32_t n = TPR - i0 < 4 ? TPR - i0 : 4;
+            tile_regs_acquire();
+            for (uint32_t k = 0; k < S; ++k) {
+                for (uint32_t i = 0; i < n; ++i) {
+                    mul_tiles_bcast_scalar(rows_cb, w_cb, k * TPR + i0 + i, k, i);
+                }
+            }
+            tile_regs_commit();
+            tile_regs_wait();
+            for (uint32_t i = 0; i < n; ++i) {
+                pack_tile(i, out_cb, i0 + i);
+            }
+            tile_regs_release();
         }
-        tile_regs_release();
+        cb_pop_front(rows_cb, S * TPR);
+        cb_pop_front(w_cb, S);
         cb_push_back(out_cb, TPR);
     }
     UNPACK(stamps[1] = t_in);

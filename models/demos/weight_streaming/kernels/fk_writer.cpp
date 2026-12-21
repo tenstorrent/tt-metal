@@ -60,7 +60,22 @@ void kernel_main() {
     constexpr auto xargs = TensorAccessorArgs<34>();
     constexpr auto iargs = TensorAccessorArgs<xargs.next_compile_time_args_offset()>();
     constexpr auto wargs = TensorAccessorArgs<iargs.next_compile_time_args_offset()>();
-    constexpr uint32_t NR = 5, NCOL = 5, NOWN = 4, PC = 4, NH = NOWN * NCOL, GC = NR * NCOL, HUB = GC - 1;
+#ifndef FK_NOWN
+#define FK_NOWN 4  // (owner rows: 5 when PAIRS > 20 - row 4 owns pairs too; GroupConfig.fk_nown)
+#endif
+    constexpr uint32_t NR = 5, NCOL = 5, NOWN = FK_NOWN, PC = 4, NH = NOWN * NCOL, GC = NR * NCOL, HUB = GC - 1;
+    // (GroupConfig.fk: BKT this core's x block tiles - the last block's are fewer; NOWNERS the owners = h tiles a row,
+    // ND the cores with down columns = the h rows' consumers)
+#ifndef FK_BKT
+#define FK_BKT BK
+#endif
+#ifndef FK_NOWNERS
+#define FK_NOWNERS NH
+#endif
+#ifndef FK_ND
+#define FK_ND (GC - 1)
+#endif
+    constexpr uint32_t BKT = FK_BKT, NOWNERS = FK_NOWNERS, ND = FK_ND;
     constexpr uint32_t XRT = XB * BK;  // an x row's tiles
     constexpr uint32_t GU_PK = WGU / CHT, PK = (WGU + WDN) / CHT;
     constexpr uint32_t GTRID = 15;  // (NOC0 transaction ids: own chunks 1 .. RD, the x gather)
@@ -126,7 +141,7 @@ void kernel_main() {
                     return false;
                 }
                 invalidate_l1_cache();
-                cb_reserve_back(xrm_cb, BK);
+                cb_reserve_back(xrm_cb, BKT);
                 g_l1 = get_write_ptr(xrm_cb);
             }
             volatile tt_l1_ptr uint32_t* idx = W(idx_l1);
@@ -135,16 +150,16 @@ void kernel_main() {
             while (g_i < 32 && NOC_MAX_TRANSACTION_ID_COUNT - noc_available_transactions(noc_index, GTRID) < XWJ) {
                 const uint32_t off = blk(g_b) * BK * 64;
 #if defined(FK_KO) && (FK_KO & 1)
-                noc_async_read(get_noc_addr(my_x[noc_index], my_y[noc_index], g_l1), g_l1, BK * 64);  // (scratch)
+                noc_async_read(get_noc_addr(my_x[noc_index], my_y[noc_index], g_l1), g_l1, BKT * 64);  // (scratch)
 #else
 #ifndef WS_RVC_W
                 ws_rvc::before(idx[g_i]);
 #else
                 ws_rvc::set(1);
 #endif
-                noc_async_read(xs.get_noc_addr(idx[g_i]) + off, g_l1, BK * 64);
+                noc_async_read(xs.get_noc_addr(idx[g_i]) + off, g_l1, BKT * 64);
 #endif
-                g_l1 += BK * 64;
+                g_l1 += BKT * 64;
                 ++g_i;
                 did = true;
             }
@@ -159,7 +174,7 @@ void kernel_main() {
             if (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, GTRID)) {
                 return false;
             }
-            cb_push_back(xrm_cb, BK);
+            cb_push_back(xrm_cb, BKT);
             if (++g_b == NBK) {
                 g_b = 0;
                 ++g_r;
@@ -179,7 +194,7 @@ void kernel_main() {
             ++g_r;
             ++g_q;
         }
-        if (g_n >= nexp_g || !cb_pages_reservable_at_back(xrm_cb, BK)) {
+        if (g_n >= nexp_g || !cb_pages_reservable_at_back(xrm_cb, BKT)) {
             return false;
         }
         noc_async_read_set_trid(GTRID);
@@ -197,7 +212,7 @@ void kernel_main() {
             if (!ncrisc_noc_nonposted_writes_sent(noc_index)) {
                 return false;
             }
-            cb_pop_front(xst_cb, BK);
+            cb_pop_front(xst_cb, BKT);
             if (++f_b == NBK) {
                 f_b = 0;
                 f_q += FSTEP;
@@ -205,7 +220,7 @@ void kernel_main() {
             f_out = false;
             return true;
         }
-        if (f_q >= total_rows || !cb_pages_available_at_front(xst_cb, BK)) {
+        if (f_q >= total_rows || !cb_pages_available_at_front(xst_cb, BKT)) {
             return false;
         }
         if (f_seen != f_q) {
@@ -220,7 +235,7 @@ void kernel_main() {
         }
         const uint32_t b = (f_q % NXR) * XB + blk(f_b);
         *W(scr + 7 * 16) = f_q + 1;
-        noc_async_write(get_read_ptr(xst_cb), get_noc_addr(hx, hy, xring + b * BK * xtile), BK * xtile);
+        noc_async_write(get_read_ptr(xst_cb), get_noc_addr(hx, hy, xring + b * BK * xtile), BKT * xtile);
         noc_async_write(scr + 7 * 16, get_noc_addr(hx, hy, xfun + b * 16), 4);
         RTS(1, f_q);
         f_out = true;
@@ -232,7 +247,9 @@ void kernel_main() {
     // one linked chain at a time (BH-85); QZ frees rows = min(multicast, consumed here: scratch word 12) -> HCRED of
     // the 20 owners (east / south).
     McastGate mgate;
-    const uint64_t all = get_noc_multicast_addr(cx[0], ry[0], cx[NCOL - 1], ry[NR - 1], 0);
+    const bool split_h = cx[1] != cx[0] + 1;
+    const uint64_t all = get_noc_multicast_addr(cx[0], ry[0], cx[split_h ? 0 : NCOL - 1], ry[NR - 1], 0);
+    const uint32_t local_h = split_h ? NR : GC;
     uint32_t m_h = 0;
 #ifdef FK_FEED
     constexpr bool HHUB0 = false;  // (the feeder multicasts the h rows)
@@ -246,12 +263,12 @@ void kernel_main() {
         }
         const uint32_t s = m_h % NS;
         invalidate_l1_cache();
-        for (uint32_t i = 0; i < NH; ++i) {
+        for (uint32_t i = 0; i < NOWNERS; ++i) {
             if (*W(hflags + (s * NH + i) * 16) < m_h + 1) {
                 return false;
             }
         }
-        if (*W(hcnt + s * 16) < (GC - 1) * (m_h / NS)) {  // (24 consumers: the x hub runs no downs)
+        if (*W(hcnt + s * 16) < ND * (m_h / NS)) {  // (the cores with down columns: never the x hub)
             return false;
         }
         RTS(12, m_h);
@@ -259,11 +276,19 @@ void kernel_main() {
         const uint32_t slot = hring + s * KTD * htile;
         noc_async_writes_flushed();  // (nothing else of this RISC's in flight during the linked chain)
 #if defined(FK_KO) && (FK_KO & 32)
-        noc_async_write_multicast_loopback_src(slot, all | slot, 64, GC, WS_MC_LINKED);  // (scratch)
+        constexpr uint32_t hbytes = 64;
 #else
-        noc_async_write_multicast_loopback_src(slot, all | slot, KTD * htile, GC, WS_MC_LINKED);
+        constexpr uint32_t hbytes = KTD * htile;
 #endif
-        noc_async_write_multicast_loopback_src(scr + 2 * 16, all | (hcolf + s * NCOL * 16), 4, GC, false);
+        if (split_h) {
+            const uint64_t east = get_noc_multicast_addr(cx[1], ry[0], cx[NCOL - 1], ry[NR - 1], 0);
+            noc_async_write_multicast(slot, east | slot, hbytes, GC - NR, WS_MC_LINKED);
+            noc_async_write_multicast(scr + 2 * 16, east | (hcolf + s * NCOL * 16), 4, GC - NR, false);
+            mgate.issued(noc_index);
+            mgate.wait(noc_index);
+        }
+        noc_async_write_multicast_loopback_src(slot, all | slot, hbytes, local_h, WS_MC_LINKED);
+        noc_async_write_multicast_loopback_src(scr + 2 * 16, all | (hcolf + s * NCOL * 16), 4, local_h, false);
         mgate.issued(noc_index);
         RTS(13, m_h);
         ++m_h;
@@ -275,9 +300,19 @@ void kernel_main() {
             return false;
         }
         invalidate_l1_cache();
-        uint32_t f = *W(scr + 12 * 16);  // (the hub's own consumed h rows)
-        if (m_h < f) {
-            f = m_h;
+#ifndef FK_HHUB_DN
+#define FK_HHUB_DN 1
+#endif
+        uint32_t f = m_h;
+        if constexpr (FK_HHUB_DN) {
+            f = *W(scr + 12 * 16);  // (the hub's own consumed h rows: owners overwrite its slot, its CB 2's rows)
+            if (m_h < f) {
+                f = m_h;
+            }
+        } else {
+            // (a hub without down columns consumes no h row: a slot is free once its multicast has left L1 - the
+            // consumers' copies are only rewritten by the next multicast, gated on HCNT)
+            noc_async_writes_flushed();
         }
         if (f <= z_sent) {
             return false;

@@ -53,7 +53,6 @@ from models.demos.weight_streaming.common import (
 # one NOC1 multicast over each band's bounding box (the DRAM / L2CPU columns inside it are skipped): 9.62 -> 9.36 ms
 # on QB (400G) against two multicasts a block, one each side of the DRAM column
 GAPMC = __import__("os").environ.get("WS_FOLD_GAPMC", "1") == "1"
-TPR = 4  # tile slots a row (3840 = 3.75 x 1024 elements)
 CB_ROWS, CB_W, CB_OUT = 20, 21, 22  # (the end pass's CBs, beside the shared expert's)
 
 
@@ -272,8 +271,15 @@ def shared_parts(mesh, cfg: SharedConfig, x_t, w13_t, w2_t, res_t, fold):
         cb(7, ttnn.bfloat16, cfg.XRM * KT, fset),  # (row tiles of 32 token rows)
         cb(8, cfg.x_dt, cfg.XST * KT, fset),
         cb(16, cfg.h_dt, 2 * NPAIR, aset),
-        ttnn.cb_descriptor_from_sharded_tensor(17, ysh),
     ]
+    # CB 17: two row tiles of the core's own DC (a ring of 2 dcmax pages would wrap a DC 3 push when dcmax is 4)
+    for DC in sorted({dc_of(j) for j in range(GC)}):
+        dcs_ = crs([xy for _, act, _ in cl for j, xy in enumerate(act) if dc_of(j) == DC])
+        cbs.append(
+            ttnn.cb_descriptor_from_sharded_tensor(
+                17, ysh, total_size=2 * DC * TILE_BYTES[cfg.out_dt], core_ranges=dcs_
+            )
+        )
     # (0, 1 here; 2, 3 - the start barrier - on the end cores too: build_fold)
     sems = [ttnn.SemaphoreDescriptor(id=s, core_ranges=crs(active + feeders), initial_value=0) for s in range(2)]
     io = [x_t, w13_t, w2_t, xring, hring, xflags, xprog, hflags, hcnt, ysh, st, hst]
@@ -313,6 +319,8 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
     ecores = [c for e in ends for c in e]
     NE, NCL, GC, T, H = len(ends[0]), cfg.NCL, cfg.GC, cfg.T, cfg.H
     R, S, rowb = cfg.R, K + 1, H * 2
+    TPR = -(-H // 1024)  # tile slots a row (3840 = 3.75 x 1024 elements: 4)
+    tpr_defs = [("FOLD_TPR", str(TPR))]
     ering = sharded_l1(mesh, ecores, [2 * 16, H], ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)  # 2 slots of 16 rows
     eflags = sharded_l1(mesh, ecores, [2 * GC, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     fcred = sharded_l1(mesh, active, [NE, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
@@ -371,7 +379,8 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
                 [("FOLD_ABL", __import__("os").environ["WS_FABL"])] if __import__("os").environ.get("WS_FABL") else []
             )
             + [("FOLD_PW", __import__("os").environ.get("WS_FOLD_PW", str(pw)))]
-            + [("WS_RVC", __import__("os").environ.get("WS_FOLD_RVC", "0"))],  # (scratch: read_vc.hpp)
+            + [("WS_RVC", __import__("os").environ.get("WS_FOLD_RVC", "0"))]  # (scratch: read_vc.hpp)
+            + tpr_defs,
             runtime_args=rd_rt,
             config=dm(1, 0),
         ),
@@ -379,6 +388,7 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
             kernel_source=kernel("fold_writer.cpp"),
             core_ranges=eset,
             compile_time_args=[rowb, NE, NCL, R, T, CB_OUT] + ta(y_t) + ta(fence_t),
+            defines=tpr_defs,
             runtime_args=wr_rt,
             config=dm(0, 1),
         ),
@@ -386,7 +396,7 @@ def build_fold(mesh, cfg: SharedConfig, K, x_t, w13_t, w2_t, rows_t, w_t, y_t, f
             kernel_source=kernel("fold_compute.cpp"),
             core_ranges=eset,
             compile_time_args=[S],
-            defines=[("WE_ROWS_CB", str(CB_ROWS)), ("WE_W_CB", str(CB_W)), ("WE_OUT_CB", str(CB_OUT))],
+            defines=[("WE_ROWS_CB", str(CB_ROWS)), ("WE_W_CB", str(CB_W)), ("WE_OUT_CB", str(CB_OUT))] + tpr_defs,
             runtime_args=cp_rt,
             config=ttnn.ComputeConfigDescriptor(math_fidelity=fidelity, fp32_dest_acc_en=True),
         ),

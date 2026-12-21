@@ -38,9 +38,11 @@ from models.demos.weight_streaming.common import (
 )
 
 EPC = 2  # expert tiles a core (the pair the network sorts in DEST)
-BK = 12  # K tiles an x piece
+BK = 12  # K tiles an x piece (build_head: 16 when KT is no multiple of 12)
 _E = __import__("os").environ
 NX = int(_E.get("WS_HEAD_NX", "20"))  # x ring pieces (scratch override)
+HEAD_L1 = 1_200_000  # the head's W_r^T slice, x ring, relay and CB 3 a core (B)
+BF16_TILE = 2048
 NR = int(_E.get("WS_HEAD_NR", "6"))  # hub relay slots (pieces) (scratch override)
 NT2 = int(_E.get("WS_HEAD_CB2", "3"))  # tilized pieces a core (CB 2) (scratch override)
 NT3 = int(_E.get("WS_HEAD_CB3", "2"))  # row-major pieces a core (CB 3) (scratch override)
@@ -131,8 +133,13 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     each expert's result rows then on its lane's half's DRAM banks."""
     K, NE, S, T, H = lc.K, lc.nexp, lc.S, lc.T, lc.H
     NET, KT = NE // 32, H // 32
+    BK = next(b for b in (12, 16, 8, 4) if KT % b == 0)  # (x piece: 12 K tiles; H 2048: 16)
     NB = KT // BK
-    assert KT % BK == 0 and K <= 16
+    assert K <= 16
+    if lc.lingbot_groups:
+        assert (NE, K, lc.score) == (128, 8, "sigmoid")
+    per_core = 2 if lc.lingbot_groups else 1
+    group_defs = [("HEAD_LINGBOT", "1")] if lc.lingbot_groups else []
     grp, GS = router_groups(mesh, NET)
     cores = [c for g in grp for c in g]
     NC = len(cores)
@@ -148,10 +155,13 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
     w16 = lambda words: sharded_l1(mesh, cores, [-(-words // 16), 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     tl = lambda tiles, dt: sharded_l1(mesh, cores, [tiles * 32, 32], dt, ttnn.TILE_LAYOUT)
     wl1 = tl(EPC * KT, ttnn.bfloat16)  # W_r^T slice (CB 0); after the barrier the exchange's buffers
-    ring = tl(NX * BK, ttnn.bfloat16)  # x ring (CB 1)
+    # x ring pieces: NX, fewer when H's W_r^T slice leaves no room (H 3840: 20; H 6144: the W_r slice 768 KB, 10)
+    nx = min(NX, (HEAD_L1 - (EPC * KT + (NR + NT3) * BK) * BF16_TILE) // (BK * BF16_TILE))
+    assert nx >= 4, f"H {H}: the head's x ring {nx} pieces"
+    ring = tl(nx * BK, ttnn.bfloat16)  # x ring (CB 1)
     relay = tl(NR * BK, ttnn.bfloat16)  # the hub's relay ring
     xst = tl(NT3 * BK, ttnn.bfloat16)  # x's row-major pieces (CB 3; DRAM reads: 64 B aligned)
-    gring = tl(NG * GS, ttnn.float32)  # gather ring (CB 5)
+    gring = tl(NG * GS * per_core, ttnn.float32)  # gather ring (CB 5)
     idl1 = tl(EPC, ttnn.uint16)  # id tiles (CB 6)
     bufs = dict(
         wst=w16(32 * 16),
@@ -165,7 +175,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
         go_out=w16(4 * NC),
         go_in=w16(4),
         wtab=w16(2 * (NE + 16)),
-        xflags=w16(4 * NX),
+        xflags=w16(4 * nx),
         xprog=w16(4 * GS),
         gcred=w16(4 * GS),
         garr=w16(4),
@@ -250,7 +260,14 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
             kernel_source=kernel("head_compute.cpp"),
             core_ranges=cset,
             compile_time_args=[KT, BK, EPC, GS, K, LAG, NET],
-            defines=[(d, "1") for d in _E.get("WS_HEAD_KO", "").split(",") if d]
+            defines=group_defs
+            + ([("HEAD_SIGMOID", "1")] if lc.score == "sigmoid" else [])
+            + (
+                [("HEAD_WSCALE", hex(torch.tensor([lc.route_scale]).view(torch.int32).item() >> 16))]
+                if lc.route_scale != 1.0
+                else []
+            )
+            + [(d, "1") for d in _E.get("WS_HEAD_KO", "").split(",") if d]
             + ([("HEAD_TA", _E["WS_HEAD_TA"])] if _E.get("WS_HEAD_TA") else []),  # (scratch)
             runtime_args=cp_rt,
             config=ccfg,
@@ -259,12 +276,13 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
             kernel_source=kernel("head_route.cpp"),
             core_ranges=cset,
             compile_time_args=exch_ct
-            + [BK, NX, KT, GS, NG, ring.buffer_address(), bufs["xflags"].buffer_address()]
+            + [BK, nx, KT, GS, NG, ring.buffer_address(), bufs["xflags"].buffer_address()]
             + [bufs[k].buffer_address() for k in ("xprog", "gcred", "garr")]
             + [gring.buffer_address(), idm, RTX, NR, relay.buffer_address()]
             + [bufs[k].buffer_address() for k in ("rflags", "rgrant")]
             + ta(logd),
             defines=route_defs(m)
+            + group_defs
             + [(d, "1") for d in _E.get("WS_HEAD_KO", "").split(",") if d]
             + ([("HEAD_TAP", _E["WS_HEAD_TAP"])] if _E.get("WS_HEAD_TAP") else []),  # (scratch)
             runtime_args=rt_rt,
@@ -276,7 +294,7 @@ def build_head(mesh, lc, x_rm, wrT, ids_t, outs, east=None):
         ttnn.cb_descriptor_from_sharded_tensor(1, ring),
         cb(2, ttnn.bfloat16, NT2 * BK, cset),
         ttnn.cb_descriptor_from_sharded_tensor(3, xst),
-        cb(4, ttnn.float32, 2, cset),
+        cb(4, ttnn.float32, 2 * per_core, cset),
         ttnn.cb_descriptor_from_sharded_tensor(5, gring),
         ttnn.cb_descriptor_from_sharded_tensor(6, idl1),
         cb(7, ttnn.float32, 1, cset),

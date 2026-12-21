@@ -29,7 +29,7 @@ from loguru import logger
 import ttnn
 from models.demos.weight_streaming import common
 from models.demos.weight_streaming.common import aiclk_mhz, crs, first_visible, kernel, pcc, quantize, sharded_l1
-from models.demos.weight_streaming.config import FENCE_ROWS, LayerConfig, StreamConfig, group_config
+from models.demos.weight_streaming.config import FENCE_ROWS, LayerConfig, StreamConfig, fit_l1, group_config
 from models.demos.weight_streaming.fold import SharedConfig, build_fold, fold_span_us, shared_weights
 from models.demos.weight_streaming.head import (
     build_head,
@@ -122,9 +122,9 @@ def expert_weights(rcfg, sc: StreamConfig, pools, chip, i):
         pages = ((q // 8) * sc.CHT * 8 + q % 8).unsqueeze(1) + 8 * torch.arange(sc.CHT).unsqueeze(0)
         tiles = pool[pages.flatten() % POOL_TILES]
         g0, ng = rcfg.gu_cols(j)
-        ngu = ksl * ng
+        ngu, ngu_p, ndn, _ = rcfg.slice_tiles(j, sc.CHT)
         gu[k0 : k0 + ksl, g0 : g0 + ng] = tiles[:ngu].reshape(ksl, ng, 32, 32)
-        dn[:, ds : ds + dc] = tiles[ngu:].reshape(KTD, dc, 32, 32)
+        dn[:, ds : ds + dc] = tiles[ngu_p : ngu_p + ndn].reshape(KTD, dc, 32, 32)
     gu = gu.permute(0, 2, 1, 3).reshape(KT * 32, P, 2, 32)  # (common.interleave_gu: 32-column tiles g0 u0 g1 u1 ..)
     wd = dn.permute(0, 2, 1, 3).reshape(KTD * 32, HT * 32)
     return gu[:, :, 0].reshape(KT * 32, -1).float(), gu[:, :, 1].reshape(KT * 32, -1).float(), wd.float()
@@ -222,10 +222,28 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     H, E = lc.H, lc.nexp
     dram, rm = ttnn.DRAM_MEMORY_CONFIG, ttnn.ROW_MAJOR_LAYOUT
     wr = (torch.randn(H, E, generator=gen) / H**0.5).to(torch.bfloat16)
-    w1, w3, w2 = exact_weights(H, lc.IS, gen=gen), exact_weights(H, lc.IS, gen=gen), exact_weights(lc.IS, H, gen=gen)
+    bits = 8 if lc.matched and lc.w_dt == ttnn.bfloat8_b else 4
+    w1, w3, w2 = (exact_weights(*shape, gen=gen, bits=bits) for shape in [(H, lc.IS), (H, lc.IS), (lc.IS, H)])
     pools = exact_weights(N, POOL_TILES * 32, 32, gen=gen, bits=8 if lc.w_dt == ttnn.bfloat8_b else 4)
-    scfg = SharedConfig(T=lc.T, H=H, IS=lc.IS, S=lc.S, KSH=lc.K)
-    rcfg = group_config(E, lc.G, lc.T, lc.w_dt, lc.fidelity)
+    if sc.replicas:
+        ring = 1 if sc.replicas == "chip" else tuple(mesh.shape)[1]
+        pools = pools[:ring].repeat(N // ring, 1, 1)
+    # (the shared x ring: 9 blocks at H 3840, fewer for bigger H; past 4608 one tilized x row at the hub - its x
+    # staging, CB 7 / 8, grows with H)
+    # (and the clusters: GC the largest divisor of the shared pairs <= 46 - IS 2944: 46, IS 768: 24; x blocks of 24 K tiles,
+    # else 16 / 12 / 8 - H 2048: 16, its ring <= 2 NB - 1 blocks)
+    sp = lc.IS // 32
+    sgc = max(d for d in range(1, 47) if sp % d == 0)
+    sbk = next(b for b in (24, 16, 12, 8) if (H // 32) % b == 0)
+    snx = min(max(3, min(9, 9 * 3840 // H)), 2 * (H // 32 // sbk) - 1)
+    scfg = SharedConfig(T=lc.T, H=H, IS=lc.IS, S=lc.S, KSH=lc.K, GC=sgc, BK=sbk, NX=snx, XST=2 if H <= 4608 else 1)
+    rcfg = group_config(E, lc.G, lc.T, lc.w_dt, lc.fidelity, H=H, I=lc.I)
+    if lc.matched:
+        scfg.w_dt = rcfg.w_dt
+        scfg.fidelity = rcfg.math_fidelity
+        if bits == 8:
+            scfg.x_dt = scfg.h_dt = rcfg.x_dt = rcfg.h_dt = ttnn.bfloat16
+    sc = fit_l1(rcfg, sc)  # (bigger experts: fewer x ring rows / weight slots)
     rtb = make_tables(tuple(mesh.shape), rcfg, sc)
     n_own = {len(o) for o in rtb["own"]}
     assert len(n_own) == 1, "every chip owns as many experts"
@@ -245,7 +263,9 @@ def make_layer(mesh, lc: LayerConfig, sc: StreamConfig, seed=0):
     st["y_t"] = ttnn.empty([lc.T, H], dtype=ttnn.bfloat16, layout=rm, device=mesh, memory_config=dram)
     st["scfg"] = scfg
     st["w13_t"], st["w2s_t"] = shared_weights(mesh, scfg, w1, w3, w2)
-    if N > 1:  # (the device barrier's tensor: a tiny tensor a chip, gathered along each torus axis)
+    if (
+        N > 1 and sc.replicas != "chip"
+    ):  # (the device barrier's tensor: a tiny tensor a chip, gathered along each torus axis)
         st["bar_t"] = ttnn.zeros([1, 1, 32, 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)
         device_barrier(st)  # (its semaphores in place before any stream is built)
     st["hout"] = head_outputs(mesh, lc)
@@ -592,11 +612,20 @@ def check_chip(lc: LayerConfig, ref: Ref, c, hd, st, ntok, tag, full=False):
     w = window_rows(hd["w"], c, wins).float()[:, :K]
     lg_ref = X @ ref.h["wr"].float()
     sc_ref = torch.softmax(lg_ref, -1) if lc.score == "softmax" else torch.sigmoid(lg_ref)
-    kth = sc_ref.topk(K, -1).values[:, -1:]
+    ranked = sc_ref
+    if lc.lingbot_groups:
+        allowed = sc_ref.reshape(-1, 4, 32).topk(2).values.sum(2).topk(2).indices
+        mask = torch.zeros(len(toks), 4, dtype=torch.bool).scatter_(1, allowed, True)
+        ranked = sc_ref.masked_fill(~mask.repeat_interleave(32, 1), -torch.inf)
+        assert (torch.nn.functional.one_hot(top // 32, 4).sum(1).gt(0).sum(1) <= 2).all()
+        assert (top.sort(1).values.diff(dim=1) > 0).all()
+    kth = ranked.topk(K, -1).values[:, -1:]
     picked = sc_ref.gather(1, top[toks])
-    same = int((torch.sort(top[toks], 1).values == torch.sort(sc_ref.topk(K, -1).indices, 1).values).all(1).sum())
+    same = int((torch.sort(top[toks], 1).values == torch.sort(ranked.topk(K, -1).indices, 1).values).all(1).sum())
+    if lc.lingbot_groups:
+        assert same >= 0.90 * len(toks), same
     worst_pick = float((picked - kth).min() / kth.mean())  # < 0: a pick below torch's K-th score (near ties)
-    w_ref = picked / picked.sum(1, keepdim=True)
+    w_ref = picked / picked.sum(1, keepdim=True) * lc.route_scale
     eo = ref.routed(X, top[toks])  # [n, K, H]
     res = window_rows(st["res_t"], c, wins, S).float().reshape(len(toks), S, lc.H)
     yd = window_rows(st["y_t"], c, wins).float()
@@ -613,6 +642,14 @@ def check_chip(lc: LayerConfig, ref: Ref, c, hd, st, ntok, tag, full=False):
         y_pcc=pcc(yd, yr),
         y_max_rel=float((yd - yr).abs().max() / yr.abs().max()),
     )
+    if os.environ.get("WS_YDIAG"):  # (scratch: y's bad columns / tokens, and y less the routed part vs the shared)
+        bad = ~torch.isfinite(yd) | ((yd - yr).abs() > 0.05 * yr.abs().max())
+        cols = bad.any(0).nonzero().flatten()
+        logger.info(
+            f"WSY ydiag: bad tokens {int(bad.any(1).sum())}/{len(toks)}, cols {len(cols)}: "
+            f"{cols[:8].tolist()} .. {cols[-8:].tolist()}; nan {int((~torch.isfinite(yd)).sum())}; "
+            f"shared pcc {pcc(yd - (w.unsqueeze(2) * eo).sum(1), ref.shared(X))}"
+        )
     logger.info(f"WSY {tag} chip {c} check ({len(toks)} tokens): {out}")
     return out, counts
 
@@ -759,7 +796,7 @@ def run_trace(mesh, lc: LayerConfig, sc: StreamConfig, tag, chips, ntok, warm, m
         s1 = snap(hd)
         same = {k: all(torch.equal(a, b) for a, b in zip(s0[k], s1[k])) for k in names}
         check_counts(hd)
-        res = [check_chip(lc, ref, c, hd, st, ntok, f"{tag} trace")[0] for c in chips]
+        res = [check_chip(lc, ref, c, hd, st, ntok, f"{tag} trace", full=True)[0] for c in chips]
         ttnn.release_trace(mesh, tid)
     finally:
         common.DEVICE_ZERO = False

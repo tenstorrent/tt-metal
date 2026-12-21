@@ -248,6 +248,16 @@ def lanes(shape, sc: StreamConfig):
     """Lane g: (cycle as a list of mesh coordinates, link index); direction 0 follows the list, 1 goes back. One-way
     lanes: each (cycle, link) twice, the second on the reversed cycle."""
     R, Cn = shape
+    if sc.replicas:
+        assert sc.replicas in ("chip", "row") and sc.oneway and not sc.striped
+        # The same expert-to-position mapping in each independent ring.
+        rings = (
+            [[(r, c)] for r in range(R) for c in range(Cn)]
+            if sc.replicas == "chip"
+            else [[(r, c) for c in range(Cn)] for r in range(R)]
+        )
+        reverse = [[cyc[0]] + cyc[1:][::-1] for cyc in rings]
+        return [(group[0], link, group) for link in range(sc.NL) for group in (rings, reverse)]
     every = sorted((r, c) for r in range(R) for c in range(Cn))
     rev = lambda c: [c[0]] + c[1:][::-1]  # (the same cycle the other way round)
     cycles = [list(c) for c in (sc.cycles or [snake(shape)])]
@@ -261,14 +271,17 @@ def lanes(shape, sc: StreamConfig):
 
 def lane_cycles(lane):
     """The cycles of a lane (one)."""
-    return [lane[0]]
+    return lane[2] if len(lane) == 3 else [lane[0]]
 
 
 def slot_packets(cfg: GroupConfig, sc: StreamConfig):
     """(gate / up packets, packets) a slot as the schedule model times it: 2 KT gate/up tiles and an owner's PAIRS x
     DCOLS down tiles (5 x 5 groups: 12 / 16 packets; the cores' slices are 10 + 4 (owners) and 8 + 8 (row 4) packets,
     the model's 16 is the larger one's)."""
-    WGU, WDN = 2 * cfg.KT, cfg.PAIRS * (cfg.row_geom(0)[2] if cfg.fk else cfg.DCOLS)  # (full K: an owner's 12 + 3)
+    if cfg.fk:  # (full K: the largest slice, each part padded to whole packets - GroupConfig.slice_tiles)
+        gu, tot = max((t[1], t[1] + t[3]) for t in (cfg.slice_tiles(j, sc.CHT) for j in range(cfg.GC)))
+        return gu // sc.CHT, tot // sc.CHT
+    WGU, WDN = 2 * cfg.KT, cfg.PAIRS * cfg.DCOLS
     assert WGU % sc.CHT == 0 and WDN % sc.CHT == 0
     return WGU // sc.CHT, (WGU + WDN) // sc.CHT
 

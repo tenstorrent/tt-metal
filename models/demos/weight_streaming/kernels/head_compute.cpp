@@ -40,6 +40,12 @@
 #include "api/compute/eltwise_unary/fill.h"
 #include "api/compute/eltwise_unary/exp.h"
 
+#ifdef HEAD_LINGBOT
+#include "lingbot.hpp"
+constexpr uint32_t runs = 2;
+#else
+constexpr uint32_t runs = 1;
+#endif
 constexpr uint32_t KT = get_compile_time_arg_val(0);
 constexpr uint32_t BK = get_compile_time_arg_val(1);
 constexpr uint32_t EPC = get_compile_time_arg_val(2);
@@ -137,6 +143,10 @@ inline void normalize_picks() {
         TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG2, 0);
         TTI_SFPMOV(0, p_sfpu::LREG0, p_sfpu::LREG3, 0);
         TTI_SFPTRANSP(0, 0, 0, 0);
+#ifdef HEAD_WSCALE  // (LayerConfig.route_scale, bf16 bits: the gate weights x the routed scaling factor)
+        TT_SFPLOADI(p_sfpu::LREG2, 0 /* FLOATB */, HEAD_WSCALE);
+        TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);
+#endif
         for (uint32_t b = 0; b < K / 4; ++b) {
             TT_SFPLOAD(p_sfpu::LREG1, InstrModLoadStore::FP32, ADDR_MOD_7, base + 4 * b);
             TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
@@ -211,6 +221,12 @@ void router_row_tile(bool first) {
     }
     const uint32_t a1 = wall();
     t_mm += a1 - a0;
+#ifdef HEAD_LINGBOT
+    static_assert(GS == 2 && top_k == 8);
+    sigmoid_tile_init();
+    sigmoid_tile(0);
+    sigmoid_tile(1);
+#endif
     // the keys: the id tiles into DEST 2, 3
     reconfig_data_format_srca(id_cb);
     copy_init(id_cb);
@@ -220,14 +236,22 @@ void router_row_tile(bool first) {
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::router_topk_key<id_mask>, 0, VectorMode::RC_custom)));
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::router_topk_key<id_mask>, 1, VectorMode::RC_custom)));
     ckernel::topk_tile_init<true, false>();
+#ifdef HEAD_LINGBOT
+    // Keep each half separately sorted until all group scores are available.
+    ckernel::topk_local_sort<false, DST_ACCUM_MODE, true, false, tie_order>(0, 0, 4);
+#else
     pair_best_run();
+#endif
     tile_regs_commit();
-    cb_reserve_back(run_cb, 1);
+    cb_reserve_back(run_cb, runs);
     tile_regs_wait();
     pack_reconfig_data_format(run_cb);
     pack_tile(0, run_cb);
+    if constexpr (runs == 2) {
+        pack_tile(1, run_cb);
+    }
     tile_regs_release();
-    cb_push_back(run_cb, 1);
+    cb_push_back(run_cb, runs);
     t_ks += wall() - a1;
 }
 
@@ -235,9 +259,18 @@ void router_row_tile(bool first) {
 void owner_merge() {
     constexpr uint32_t run_tiles = GS;
     const uint32_t a = wall();
-    cb_wait_front(gather_cb, GS);
+    cb_wait_front(gather_cb, GS * runs);
     t_gw += wall() - a;
     tile_regs_acquire();
+#ifdef HEAD_LINGBOT
+#ifdef TRISC_UNPACK
+    lingbot::select(reinterpret_cast<volatile uint32_t*>(get_tile_l1_byte_address(get_operand_id(gather_cb), 0)));
+#endif
+    reconfig_data_format_srca(gather_cb);
+    copy_init(gather_cb);
+    copy_tile(gather_cb, 0, 0);
+    copy_dest_values_init();
+#else
     if constexpr (run_tiles == 1) {  // (one run tile: the column's other half is -inf keys)
         fill_tile_init();
         fill_tile_int<DataFormat::Int32>(0, 0xFF800000u);
@@ -286,11 +319,19 @@ void owner_merge() {
                 copy_dest_values<DataFormat::Int32>(0, 2);
             }
         }
+#endif
     // DEST 1: the picks' logits (ids cleared), then exp
     copy_dest_values<DataFormat::Int32>(0, 1);
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::key_to_logit<id_mask>, 1, VectorMode::RC_custom)));
+#ifdef HEAD_LINGBOT
+    // Already sigmoid. The selected keys only need their ID bits cleared.
+#elif defined(HEAD_SIGMOID)  // (LayerConfig.score "sigmoid": the picks' sigmoid scores, normalized over the K picks)
+    sigmoid_tile_init();
+    sigmoid_tile(1);
+#else  // (softmax: exp, normalized over the K picks - the softmax over every expert's renormalized share of them)
     exp_tile_init();
     exp_tile(1);
+#endif
     MATH((_llk_math_eltwise_unary_sfpu_params_(ckernel::sfpu::normalize_picks<top_k>, 1, VectorMode::RC_custom)));
     tile_regs_commit();
     cb_reserve_back(keys_cb, 1);
@@ -302,7 +343,7 @@ void owner_merge() {
     tile_regs_release();
     cb_push_back(keys_cb, 1);
     cb_push_back(exp_cb, 1);
-    cb_pop_front(gather_cb, GS);
+    cb_pop_front(gather_cb, GS * runs);
     t_om += wall() - a;
 }
 

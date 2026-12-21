@@ -10,9 +10,9 @@
 // - down of the previous row: the whole h row (h ring CB 2, KTD tiles) against the core's DC down columns ->
 //   pack-untilized into CB 17 (32 rows x DC * 32 columns, row after row) for the NCRISC's row writes to the end cores.
 // The down lags one row (the h ring holds NS rows), so a row's h tiles go out before the core waits on its h row.
-// CT: 0 KT (x row tiles), 1 NPAIR, 2 BK (x block tiles), 3 KTD (h row tiles), 4 DC (<= 4).
-// RT: 0 stamps (0: start, 63: end, 41: cycles waiting for x blocks, 42: for h rows), 1 the cluster's row tiles.
-// Defines: WC_GLU (the GLU's mode + 1, glu.hpp), EXPERT_ACTIVATION_* (expert_activation.hpp).
+// CT: 0 KT (x row tiles), 1 NPAIR, 2 BK (x block tiles), 3 KTD (h row tiles), 4 DC (<= 8; the down in DEST blocks of
+// DCB <= 4). RT: 0 stamps (0: start, 63: end, 41: cycles waiting for x blocks, 42: for h rows), 1 the cluster's row
+// tiles. Defines: WC_GLU (the GLU's mode + 1, glu.hpp), EXPERT_ACTIVATION_* (expert_activation.hpp).
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -40,7 +40,9 @@ constexpr uint32_t KTD = get_compile_time_arg_val(3);
 constexpr uint32_t DC = get_compile_time_arg_val(4);
 constexpr uint32_t GW = 2 * NPAIR;  // gate/up tile columns (gate and up interleaved)
 constexpr uint32_t NB = KT / BK;    // x blocks a row
-static_assert(KT % BK == 0 && GW <= 4 && DC <= 4);
+// the down in DEST blocks of DCB columns (H past 5888: DC 5 on some cores), pack-untilized into CB 17's full DC width
+constexpr uint32_t DCB = DC % 4 == 0 ? 4 : DC % 3 == 0 ? 3 : DC % 2 == 0 ? 2 : 1;
+static_assert(KT % BK == 0 && GW <= 4 && DC <= 8 && DCB <= 4);
 
 FORCE_INLINE uint32_t wall() { return *reinterpret_cast<volatile uint32_t*>(RISCV_DEBUG_REG_WALL_CLOCK_L); }
 
@@ -55,16 +57,18 @@ FORCE_INLINE void down_row() {
         t_h_wait += wall() - a;
     }
     cb_reserve_back(y_cb, DC);
-    matmul_block_init(h_ring_cb, down_cb, false, DC, 1, KTD);
-    pack_untilize_dest_init<DC, DC, false, TILE_C_DIM, false, false /*configure_remap*/>(y_cb);
-    tile_regs_acquire();
-    for (uint32_t k = 0; k < KTD; ++k) {
-        matmul_block(h_ring_cb, down_cb, k, k * DC, 0, false, DC, 1, KTD);
+    matmul_block_init(h_ring_cb, down_cb, false, DCB, 1, KTD);
+    pack_untilize_dest_init<DCB, DC, false, TILE_C_DIM, false, false /*configure_remap*/>(y_cb);
+    for (uint32_t c = 0; c < DC / DCB; ++c) {
+        tile_regs_acquire();
+        for (uint32_t k = 0; k < KTD; ++k) {
+            matmul_block(h_ring_cb, down_cb, k, k * DC + c * DCB, 0, false, DCB, 1, KTD);
+        }
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_untilize_dest<DCB, DC>(y_cb, 1, c);
+        tile_regs_release();
     }
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_untilize_dest<DC, DC>(y_cb, 1, 0);
-    tile_regs_release();
     pack_untilize_uninit(y_cb);
     pack_reconfig_data_format(h_cb);  // (the uninit leaves the packer at y's format; h may differ)
     cb_pop_front(h_ring_cb, KTD);

@@ -71,6 +71,8 @@ def _assert_ok(res):
     """Every checked chip's head exact and its routed rows and y against torch (nothing with WS_CHECK=0)."""
     assert all(r["counts"] and r["lists"] is not False and r["dests"] for r in res)
     assert not res or (min(r["y_pcc"] for r in res) > 0.999 and min(r["rows_pcc"] for r in res) > 0.999)
+    # (the gate weights too: y's reference takes the device's weights, so a wrong scoring - w pcc 0.89 - passed)
+    assert not res or min(r["w_pcc"] for r in res) > 0.9999
 
 
 def _ovr(obj, var):

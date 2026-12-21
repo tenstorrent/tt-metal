@@ -30,6 +30,9 @@
 // RT: 0 routed rows address, 1 w address, 2 c, 3 e, 4 stamps (3: cycles waiting on the reads, 4: for CB space, 7: for
 //     the slots' flags), 5 + j: writer j's NoC x | y << 8 (GC of them), then the master's, then (the master only) the
 //     barrier's member count and every member's NoC x | y << 8.
+#ifndef FOLD_TPR
+#define FOLD_TPR 4  // tile slots a row (H / 1024 rounded up)
+#endif
 #include "api/dataflow/dataflow_api.h"
 #include "read_vc.hpp"
 
@@ -63,7 +66,8 @@ void kernel_main() {
     constexpr auto rows_args = TensorAccessorArgs<15>();
     constexpr auto w_args = TensorAccessorArgs<rows_args.next_compile_time_args_offset()>();
     // S rows a token (K routed + the shared), TPR tile slots a row
-    constexpr uint32_t S = K + 1, TPR = 4, tile_bytes = 2048, tok_pages = S * TPR, tok_bytes = tok_pages * tile_bytes;
+    constexpr uint32_t S = K + 1, TPR = FOLD_TPR, tile_bytes = 2048, tok_pages = S * TPR,
+                       tok_bytes = tok_pages * tile_bytes;
     static_assert(row_bytes <= TPR * tile_bytes && NBUF >= 1 && NBUF < 16);
 
     const uint32_t c = get_arg_val<uint32_t>(2), e = get_arg_val<uint32_t>(3);

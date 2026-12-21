@@ -55,7 +55,7 @@ from models.demos.weight_streaming.common import (
     sharded_l1,
     stamps_tensor,
 )
-from models.demos.weight_streaming.config import FK_BK, NCOL, NR, NW, OWN_ROWS, PAYLOAD, GroupConfig, StreamConfig
+from models.demos.weight_streaming.config import NCOL, NR, NW, OWN_ROWS, PAYLOAD, GroupConfig, StreamConfig
 from models.demos.weight_streaming.schedule import lanes
 from models.demos.weight_streaming.weights import chunk_base
 
@@ -141,7 +141,7 @@ def fit_mux_rows(mesh, sc: StreamConfig):
     if sc.mux_rows_fit == "off" or R * Cn == 1:  # (one chip: no muxes)
         return sc
     bad = dram_noc1_rows(mesh)
-    nmux = 1 if sc.oneway else 2
+    nmux = 1 if sc.oneway and not sc.striped else 2
     rows = [list(r) for r in sc.mux_rows]
     used = [(q, d) for q in range(len(rows)) for d in range(nmux)]
     hits = [(q, d) for q, d in used if rows[q][d] in bad]
@@ -183,16 +183,23 @@ def place_lanes(mx, ex):
 
 def lane_neighbours(ln, g, rc):
     """Lane g's next chip from rc in direction 0, direction 1 (ln: schedule.lanes)."""
-    cyc = [tuple(v) for v in ln[g][0]]
+    from .schedule import lane_cycles
+
+    cyc = next([tuple(v) for v in c] for c in lane_cycles(ln[g]) if rc in c)
     i = cyc.index(rc)
     return cyc[(i + 1) % len(cyc)], cyc[(i - 1) % len(cyc)]
+
+
+def mux_route(sc, neighbours, link, port):
+    """Use the same destination and link for port placement and program creation."""
+    return (neighbours[0], port) if sc.striped else (neighbours[port], link)
 
 
 def lane_placement(mesh, cfg: GroupConfig, sc: StreamConfig):
     """Chip rc -> perm: lane g's cores on rc are rectangle perm[g] (group_cores(sc, perm[g])); place_lanes, or the
     identity without sc.place. The head (head.py side_rows) places result rows by it too."""
     R, Cn = tuple(mesh.shape)
-    G, nmux = cfg.G, 1 if sc.oneway else 2
+    G, nmux = cfg.G, 1 if sc.oneway and not sc.striped else 2
     ln = lanes((R, Cn), sc)
     chips = [(r, c) for r in range(R) for c in range(Cn)]
     perm = {rc: tuple(range(G)) for rc in chips}
@@ -209,7 +216,8 @@ def lane_placement(mesh, cfg: GroupConfig, sc: StreamConfig):
         mx = [[noc(mesh, sc.mux_cols[q], sc.mux_rows[q][d])[0] for d in range(nmux)] for q in range(G)]
         for rc in chips:
             ex = [
-                [eth_x(mesh, mcfg, rc, lane_neighbours(ln, g, rc)[d], ln[g][1]) for d in range(nmux)] for g in range(G)
+                [eth_x(mesh, mcfg, rc, *mux_route(sc, lane_neighbours(ln, g, rc), ln[g][1], d)) for d in range(nmux)]
+                for g in range(G)
             ]
             perm[rc] = place_lanes(mx, ex)
     return perm
@@ -236,7 +244,9 @@ def build_stream(
     G, GC = cfg.G, cfg.GC
     assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
     ln = lanes((R, Cn), sc)
-    nofab = R * Cn == 1  # (config.chip_stream: every expert the chip's own, nothing forwarded, no muxes)
+    nofab = (
+        R * Cn == 1 or sc.replicas == "chip"
+    )  # (config.chip_stream: every expert the chip's own, nothing forwarded, no muxes)
     assert nofab or len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
     # (one-way lanes: group g's packets on its own mux (direction 0), its credits on header-only channels of its
     # partner g ^ 1's mux - the partner's direction 0 is g's direction 1; one mux a group)
@@ -543,7 +553,7 @@ def build_stream_fk(
 ):
     """build_stream for full-K groups (GroupConfig.fk; kernels fk_writer.cpp, fk_reader.cpp, fk_compute.cpp): owner
     (c, r < 4) computes pair 4 c + r over the whole K and applies SwiGLU itself, row 4 runs only downs. Core (c, r)
-    Core (c, r) gathers and tilizes K block r (FK_BK tiles) of the rows q with q % 5 == c (the K split's gather) and
+    Core (c, r) gathers and tilizes K block r (GroupConfig.fk_bk tiles, fk_bkl the last) of the rows q with q % 5 == c (the K split's gather) and
     sends it into the hub's x ring. The NoC layout is WS_NOCSWAP's: every DRAM read and every send to the hub (core 24,
     east / south of every core) from the BRISC on NOC0; the hub's NCRISC multicasts each x row to the 20 owners and
     each h row to the group on NOC1, from that NoC's start corner - the group's only multicaster, each tree inside its
@@ -551,36 +561,49 @@ def build_stream_fk(
     increments. Weights, lanes, muxes and the result rows as build_stream."""
     R, Cn = tuple(mesh.shape)
     G, GC = cfg.G, cfg.GC
-    assert GC == NR * NCOL and cfg.PAIRS == OWN_ROWS * NCOL and cfg.KT == 120 and cfg.HT == 120
-    BK, XB = FK_BK, cfg.KT // FK_BK
+    # any KT, HT and PAIRS <= 20 on the 5 x 5 group (GroupConfig.fk_bk / fk_bkl / fk_owner / fk_downs)
+    BK, XB, BKL = cfg.fk_bk, NR, cfg.fk_bkl
+    NOWN = cfg.fk_nown  # (owner rows: 5 when PAIRS > 20)
+    assert GC == NR * NCOL and 1 <= BKL <= BK, (GC, cfg.PAIRS, BK, BKL)
     ln = lanes((R, Cn), sc)
-    nofab = R * Cn == 1
+    nofab = R * Cn == 1 or sc.replicas == "chip"
     assert nofab or len(ln[0][0]) >= 3, "lanes need cycles of 3+ chips"
     oneway = sc.oneway
-    nmux = 1 if oneway else 2
+    nmux = 1 if oneway and not sc.striped else 2
     rects = [group_cores(sc, q) for q in range(G)]
     C = [c for gr in rects for c in gr]
     muxes = [(sc.mux_cols[q], sc.mux_rows[q][d]) for q in range(G) for d in range(nmux)]
     assert not set(muxes) & set(C)
-    KTD, NS, NH, NXR = cfg.PAIRS, cfg.NS, OWN_ROWS * NCOL, sc.fk_x_ring
+    KTD, NS, NH, NXR = cfg.PAIRS, cfg.NS, NOWN * NCOL, sc.fk_x_ring
     # (fk_feed: rectangle q's feeder, the mux column's core on the rectangle's top row; the state it shares with the
     # group - h ring and its words, XCNT, scratch, counts, table, lists - is allocated on it too, same address)
     feed = sc.fk_feed
     spares = [(sc.mux_cols[q], sc.origins[q][1]) for q in range(G)] if feed else []
     assert not set(spares) & set(C + muxes), "a feeder on a group or mux core"
-    assert not feed or (sc.fk_t4 and 1 <= sc.fk_feed_xa < cfg.KT // FK_BK)
+    assert not feed or (sc.fk_t4 and 1 <= sc.fk_feed_xa < XB and BKL == BK and NOWN < NR)
     CS = C + spares
     assert NS >= cfg.dn_lag + 1, "h ring below DN_LAG + 1 rows"
     K, E, TLW = T["K"], T["E"], T["TLW"]
     wtile, htile, xtile = (TILE_BYTES[d] for d in (cfg.w_dt, cfg.h_dt, cfg.x_dt))
-    # roles: 1 owners (rows 0-3), 0 row 4's down cores, 2 the x hub (core 24: no weights, no downs)
-    ROLES = (1, 0, 2)
-    role = lambda j: 1 if j % NR < OWN_ROWS else (2 if j == GC - 1 else 0)
+    # a core's role, the key its kernels are built for: (owner, down columns, the tiles of the x block it tilizes, the
+    # x hub) - the x hub (core GC - 1) holds no weights and runs no downs. H 3840, I 640: owners (1, 3, 24), row 4
+    # (0, 15, 24), the hub (0, 0, 24, True)
+    dcs = cfg.fk_downs()
+
+    def til_w(j):  # (fk_t4: core (c, 4) tilizes block c; else core (c, r) block r)
+        c, r = j // NR, j % NR
+        b = (c if r == NR - 1 else -1) if sc.fk_t4 else r
+        return BKL if b == XB - 1 else BK
+
+    role = lambda j: (int(cfg.fk_owner(j)), dcs[j], til_w(j), j == GC - 1)
+    ROLES = sorted({role(j) for j in range(GC)})
+    assert all(cfg.fk_owner(j) or dcs[j] for j in range(GC - 1)), f"a core with no work: {dcs}"
     jof = {own: next(j for j in range(GC) if role(j) == own) for own in ROLES}
-    geo = {own: (0, cfg.core_geom(jof[own])[3], cfg.core_geom(jof[own])[5]) for own in ROLES}  # (K0, K tiles, columns)
-    wgu = {own: geo[own][1] * 2 for own in ROLES}
-    wdn = {own: KTD * geo[own][2] for own in ROLES}
+    wgu = {own: cfg.slice_tiles(jof[own], sc.CHT)[1] for own in ROLES}  # (a slot's tiles, padded to whole packets)
+    wdn = {own: cfg.slice_tiles(jof[own], sc.CHT)[3] for own in ROLES}
     SLOT_MAX = max(wgu[o] + wdn[o] for o in ROLES)
+    ND = sum(1 for d in dcs if d)  # (the h rows' consumers)
+    grp_defs = [("FK_NOWNERS", str(cfg.PAIRS)), ("FK_ND", str(ND)), ("FK_NOWN", str(NOWN))]
     assert sc.CHT * wtile <= PAYLOAD, f"a packet ({sc.CHT} x {wtile} B) past the router's payload (config.bfp8_stream)"
 
     w16 = lambda n: sharded_l1(mesh, C, [n, 4], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)  # 16-B words
@@ -597,8 +620,11 @@ def build_stream_fk(
     xflags, xfun, xcnt, xc0 = w16(NXR), w16(NXR * XB), w16s(NXR), w16(1)
     xflags2 = w16(NXR) if feed else None  # (the feeder's multicast flag a ring row)
     scr = w16s(20)
-    YD = 15 * max(2, -(-8 * sc.y_ring // 15))  # CB 17 tiles a core: whole down row tiles of 3 (owners) / 15 (row 4)
-    ysh = sharded_l1(mesh, C, [YD * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)
+    # CB 17 tiles a core: whole down row tiles of its dc columns, ~YDT tiles (H 3840, I 640: 30, 10 owners' rows / 2
+    # of row 4's)
+    YDT = 15 * max(2, -(-8 * sc.y_ring // 15))
+    ydep = lambda dc: dc * max(2, -(-YDT // dc)) if dc else 0
+    ysh = sharded_l1(mesh, C, [max(ydep(d) for d in dcs) * 32, 32], cfg.out_dt, ttnn.TILE_LAYOUT)
     counts_l1 = sharded_l1(mesh, CS, [1, 32 + max(4, cfg.nexp)], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     idx_l1 = sharded_l1(mesh, CS, [8, 32], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
     table_l1 = sharded_l1(mesh, CS, [1, TLW + 16], ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, torch.int32)
@@ -666,10 +692,14 @@ def build_stream_fk(
             cx = [noc(mesh, *gr[NR * k])[0] for k in range(NCOL)]
             ry = [noc(mesh, *gr[k])[1] for k in range(NR)]
             (hx0, hy0), (hx1, hy1) = noc(mesh, *gr[0]), noc(mesh, *gr[-1])
-            assert (hx1 - hx0, hy1 - hy0) == (NCOL - 1, NR - 1), "a group rectangle NoC contiguous"
+            # On a fast-dispatch QuietBox the eastern five columns span
+            # one west column and four east columns. Both hubs split their sends.
+            assert hy1 - hy0 == NR - 1 and (
+                hx1 - hx0 == NCOL - 1 or (cx[1] > cx[0] + 1 and cx[-1] - cx[1] == NCOL - 2 and not feed)
+            )
             for own in ROLES:
                 sub = [(j, xy) for j, xy in enumerate(gr) if role(j) == own]
-                dc = geo[own][2]
+                dc = own[1]
                 wr_rt, rd_rt = ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
                 for j, (x, y) in sub:
                     _, _, k0, _, ds, _, _ = cfg.core_geom(j)
@@ -692,7 +722,7 @@ def build_stream_fk(
                         compile_time_args=[NXR, xring.buffer_address(), xfun.buffer_address(), xc0.buffer_address()]
                         + [xtile, scr.buffer_address(), KTD, NS, hring.buffer_address(), hflags.buffer_address()]
                         + [hcred.buffer_address(), hcnt.buffer_address(), xcnt.buffer_address(), htile, cnt_base]
-                        + [tab_base, BK, XB, int(own == 1), K, wring.buffer_address(), warr.buffer_address()]
+                        + [tab_base, BK, XB, own[0], K, wring.buffer_address(), warr.buffer_address()]
                         + [freew.buffer_address(), sc.CHT, wtile, PKE, sc.own_reads, cfg.RMAX, cfg.H * 2, idx_addr]
                         + [sc.fk_x_reads, wgu[own], wdn[own], hcolf.buffer_address()]
                         + [a for t in (x_t, idx_t, ws_t) for a in accessor_ct(t)],
@@ -701,6 +731,8 @@ def build_stream_fk(
                         + dbg_defs
                         + xw0_defs
                         + t4_defs
+                        + grp_defs
+                        + [("FK_BKT", str(own[2])), ("FK_HHUB_DN", str(int(dcs[0] > 0)))]
                         + [("WS_RVC", os.environ.get("WS_RVC", "0"))]
                         + [
                             (d, "1") for d in os.environ.get("WS_RVC_ONLY", "").split(",") if d
@@ -713,7 +745,7 @@ def build_stream_fk(
                     ttnn.KernelDescriptor(
                         kernel_source=kernel("fk_reader.cpp"),
                         core_ranges=cs,
-                        compile_time_args=[dc, int(own == 1), NXR, xring.buffer_address(), xflags.buffer_address()]
+                        compile_time_args=[dc, own[0], NXR, xring.buffer_address(), xflags.buffer_address()]
                         + [xfun.buffer_address(), xtile, scr.buffer_address(), KTD, NS, hring.buffer_address()]
                         + [hflags.buffer_address(), hcolf.buffer_address(), hcred.buffer_address()]
                         + [hcnt.buffer_address(), htile, K, wring.buffer_address(), warr.buffer_address()]
@@ -722,7 +754,7 @@ def build_stream_fk(
                         + [BK, XB, wgu[own], xcnt.buffer_address(), xc0.buffer_address()]
                         + [a for t in (out_t, counts_t, tab_t, dest_t) for a in accessor_ct(t)],
                         runtime_args=rd_rt,
-                        defines=reader_defs,
+                        defines=reader_defs + grp_defs + [("FK_WDN", str(wdn[own]))],
                         config=dm(1),
                     )
                 )
@@ -734,14 +766,14 @@ def build_stream_fk(
         sh = ttnn.cb_descriptor_from_sharded_tensor
         for own in ROLES:
             cs = crs(own_sets[own])
-            dc = geo[own][2]
+            dc = own[1]
             DB = next(d for d in (4, 3, 2, 1) if dc % d == 0)
             kernels.append(
                 ttnn.KernelDescriptor(
                     kernel_source=kernel("fk_compute.cpp"),
                     core_ranges=cs,
                     compile_time_args=[
-                        int(own == 1),
+                        own[0],
                         KTD,
                         dc,
                         DB,
@@ -751,25 +783,30 @@ def build_stream_fk(
                         cfg.dn_lag,
                         BK,
                         XB,
-                        XST * BK,
+                        XST * own[2],  # (CB 8 pages: whole blocks of this core's BKT)
                     ],
                     named_compile_time_args=activation_named_args(),
                     runtime_args=cp_rt[own],
-                    defines=prof_defs + t4_defs + [("FK_ROWMOP", os.environ.get("WS_FK_ROWMOP", "1"))],
+                    defines=prof_defs
+                    + t4_defs
+                    + [("FK_ROWMOP", os.environ.get("WS_FK_ROWMOP", "1"))]
+                    + [("FK_BKT", str(own[2])), ("FK_BKL", str(BKL))]
+                    + [("FK_WGU", str(wgu[own])), ("FK_WDN", str(wdn[own]))],
                     config=ccfg,
                 )
             )
             if dc:
-                assert YD % dc == 0
                 cbs += [
                     sh(3, wring, address_offset=K * wgu[own] * wtile, total_size=K * wdn[own] * wtile, core_ranges=cs),
-                    sh(17, ysh, total_size=YD * TILE_BYTES[cfg.out_dt], core_ranges=cs),
+                    sh(17, ysh, total_size=ydep(dc) * TILE_BYTES[cfg.out_dt], core_ranges=cs),
                 ]
-            if own == 1:
+            if own[0]:
                 cbs.append(sh(1, wring, total_size=K * wgu[own] * wtile, core_ranges=cs))
         cset = crs(C)
         cbs += [sh(2, hring, core_ranges=cset), cb(16, cfg.h_dt, 2, cset)]
-        n7, n8 = sc.fk_xrm * BK * TILE_BYTES[ttnn.bfloat16], XST * BK * xtile
+        # CB 7 / 8: whole x blocks of the core's own block width (fk_bkl for the last block's tilizers)
+        n78 = lambda w: (sc.fk_xrm * w * TILE_BYTES[ttnn.bfloat16], XST * w * xtile)
+        n7, n8 = n78(BK)
         if sc.fk_t4:
             # row 4 tilizes, the owners do not: row 4's gather / tilize CBs live in its x ring (row 4 takes no x rows),
             # the hub's in its weight ring (it holds no weights), so neither is in the static CB region
@@ -780,12 +817,17 @@ def build_stream_fk(
                 ]
                 return d
 
-            r4, hub = crs(own_sets[0]), crs(own_sets[2])
-            assert n7 + n8 <= NXR * XB * BK * xtile, "row 4's CB 7 / 8 past its x ring"
+            at = lambda f: [xy for gr in rects for j, xy in enumerate(gr) if f(j)]
+            r4, hub = crs(at(lambda j: j % NR == NR - 1 and j != GC - 1)), crs(at(lambda j: j == GC - 1))
             assert n7 + n8 <= K * SLOT_MAX * wtile, "the hub's CB 7 / 8 past its weight ring"
-            cbs += [sh(0, xring, core_ranges=crs(own_sets[1] + own_sets[2]))]
-            cbs += [alias(7, xring, 0, ttnn.bfloat16, n7, r4), alias(8, xring, n7, cfg.x_dt, n8, r4)]
-            cbs += [alias(7, wring, 0, ttnn.bfloat16, n7, hub), alias(8, wring, n7, cfg.x_dt, n8, hub)]
+            cbs += [sh(0, xring, core_ranges=crs(at(lambda j: cfg.fk_owner(j) or j == GC - 1)))]
+            if NOWN < NR:
+                assert n7 + n8 <= NXR * XB * BK * xtile, "row 4's CB 7 / 8 past its x ring"
+                cbs += [alias(7, xring, 0, ttnn.bfloat16, n7, r4), alias(8, xring, n7, cfg.x_dt, n8, r4)]
+            else:  # (row 4 owns pairs: its x ring takes x rows, so its CB 7 / 8 are static)
+                cbs += [cb(7, ttnn.bfloat16, sc.fk_xrm * BK, r4), cb(8, cfg.x_dt, XST * BK, r4)]
+            h7, h8 = n78(BKL)  # (the hub tilizes the last block)
+            cbs += [alias(7, wring, 0, ttnn.bfloat16, h7, hub), alias(8, wring, h7, cfg.x_dt, h8, hub)]
             if feed:  # (the feeders' gather / tilize CBs at the weight ring's address: allocated on every core, used
                 # only on the group's)
                 sp = crs(spares)
@@ -838,51 +880,80 @@ def build_stream_fk(
                     )
                 )
         else:
-            cbs += [sh(0, xring), cb(7, ttnn.bfloat16, sc.fk_xrm * BK, cset), cb(8, cfg.x_dt, XST * BK, cset)]
+            cbs += [sh(0, xring)]
+            for w in sorted({o[2] for o in ROLES}):
+                cw = crs([xy for o in ROLES if o[2] == w for xy in own_sets[o]])
+                cbs += [cb(7, ttnn.bfloat16, sc.fk_xrm * w, cw), cb(8, cfg.x_dt, XST * w, cw)]
         sems = [ttnn.SemaphoreDescriptor(id=s_, core_ranges=cset, initial_value=0) for s_ in range(4)]
         p = ttnn.ProgramDescriptor(kernels=kernels, semaphores=sems, cbs=cbs)
         if not nofab:
-            mc2 = mux2.Config(
-                mesh_device=mesh,
-                num_channels=GC,
-                num_buffers_per_channel=sc.nbuf,
-                channel_buffer_size_bytes=mux_buf,
-                base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
-                num_header_only_channels=GC if oneway else 0,
-            )
+            if sc.striped:
+                assert oneway and GC == 25 and sc.NL == 1
+            # (striped: the group's cores alternate between two muxes, each with half the channels)
+            widths = ((GC + 1) // 2, GC // 2) if sc.striped else (GC,)
+            configs = [
+                mux2.Config(
+                    mesh_device=mesh,
+                    num_channels=count,
+                    num_buffers_per_channel=sc.nbuf,
+                    channel_buffer_size_bytes=mux_buf,
+                    base_l1_address=ttnn.get_allocator_base_address(mesh, ttnn.BufferType.L1),
+                    num_header_only_channels=count if oneway else 0,
+                )
+                for count in widths
+            ]
             for g in range(G):
-                for d in range(nmux):
+                if oneway:
+                    assert ln[g ^ 1][1] == ln[g][1] and nxt[g ^ 1][0] == nxt[g][1]
+                for port in range(nmux):
+                    dst, link = mux_route(sc, nxt[g], ln[g][1], port)
                     mux2.add_to_program(
                         mesh_device=mesh,
                         program_descriptor=p,
-                        config=mc2,
-                        mux_logical_core=ttnn.CoreCoord(*mux_at(g, d)),
+                        config=configs[port if sc.striped else 0],
+                        mux_logical_core=ttnn.CoreCoord(*mux_at(g, port)),
                         source_node_id=node(mesh, me_rc),
-                        destination_node_id=node(mesh, nxt[g][d]),
-                        link_index=ln[g][1],
+                        destination_node_id=node(mesh, dst),
+                        link_index=link,
                         forwarder_noc=ttnn.NOC.RISCV_0_default,
                     )
             for g in range(G):
-                if oneway:
-                    assert ln[g ^ 1][1] == ln[g][1], "partner lanes on one link"
-                conns = [(mux_at(g, 0), 0), (mux_at(g ^ 1, 0), GC) if oneway else (mux_at(g, 1), 0)]
                 for j, (x, y) in enumerate(gl[g]):
+                    channel, port = divmod(j, len(widths))
+                    # direction 0 through this lane's mux; direction 1 (one-way: the credits) through the partner lane's
+                    conns = [mux_at(g, port), mux_at(g ^ 1, port) if oneway else mux_at(g, 1)]
                     rt = p.kernels[rd_idx[(g, role(j))]].runtime_args[x][y]
-                    for d, (m, ch0_) in enumerate(conns):
+                    for d, m in enumerate(conns):
                         rt.extend(
                             mux2.client_runtime_args(
-                                config=mc2,
+                                config=configs[port],
                                 mux_virtual_core=mesh.worker_core_from_logical_core(ttnn.CoreCoord(*m)),
-                                logical_channel_id=ch0_ + j,
+                                # (one-way: the partner's header-only channels follow its full-size ones)
+                                logical_channel_id=channel + (widths[port] if oneway and d else 0),
                                 flow_control_semaphore_id=2 * d,
                                 teardown_semaphore_id=2 * d + 1,
                             )
                         )
+
         mc = ttnn.MeshCoordinate(*me_rc)
         mpd[ttnn.MeshCoordinateRange(mc, mc)] = p
     io = [x_t, idx_t, counts_t, ws_t, tab_t, wring, warr, cred, freew, hring, hflags, hcolf, hcred, xring, xflags]
     io += [xfun, xcnt, xc0, scr, counts_l1, idx_l1, table_l1, st, out_t, hcnt, ysh, dest_t]
     io += [xflags2, fst] if feed else []
+    if dbg_path:  # (WS_DBG: the debug words' address and each chip's group cores, for a hang dump)
+        import json
+
+        a = lambda t: int(t.buffer_address())
+        dm_ = {"dbg": a(dbg_l1), "hcnt": a(hcnt), "xcnt": a(xcnt), "hflags": a(hflags), "scr": a(scr), "NS": NS}
+        dm_["cores"] = [
+            [int(mesh.get_device_id(ttnn.MeshCoordinate(*rc))), g, j, x, y]
+            for rc in chips
+            for g, gr in enumerate([rects[perm[rc][g]] for g in range(G)])
+            for j, (x, y) in enumerate(gr)
+        ]
+        dm_["roles"] = {str(j): list(role(j)) for j in range(GC)}
+        with open(dbg_path, "w") as f:
+            json.dump(dm_, f)
     if dbg_path:
         io.append(dbg_l1)
     return mpd, io, st

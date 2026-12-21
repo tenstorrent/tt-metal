@@ -12,7 +12,7 @@ gate/up tile pairs (I / 32), RMAX an expert's most row tiles."""
 from dataclasses import dataclass, replace
 
 import ttnn
-from models.demos.weight_streaming.common import torus_cycles
+from models.demos.weight_streaming.common import TILE_BYTES, torus_cycles
 
 
 @dataclass
@@ -26,7 +26,10 @@ class LayerConfig:
     K: int = 12  # routed experts a token
     IS: int = 2944  # shared expert inner dim
     G: int = 4  # expert groups a chip (= lanes of the stream)
+    lingbot_groups: bool = False
+    matched: bool = False  # Match shared weights and fidelity. Use BF16 X and H at BFP8.
     score: str = "softmax"  # or "sigmoid"
+    route_scale: float = 1.0  # the gate weights' factor after normalizing over the K picks (LingBot / DeepSeek: 2.5)
     w_dt: object = ttnn.bfloat4_b  # the routed experts' weights: bfp4, or bfp8 (with bfp8_stream's stream)
     fidelity: object = None  # the stream's math fidelity (None: GroupConfig.math_fidelity's default)
     side_rows: bool = False  # the head puts each expert's result rows on DRAM banks of the chip half its lane runs on
@@ -52,11 +55,11 @@ FENCE_ROWS = 16
 NR, NCOL = 5, 5  # rows, columns of a group
 OWN_ROWS = 4  # the rows that own a pair
 NW = 8  # partial tiles a core and row (its column's 4 pairs x gate / up)
-# Full K (GroupConfig.fk): owner (c, r < 4) computes pair 4 c + r over the whole K (240 gate/up tiles a row), applies
-# SwiGLU itself and runs FK_DC_OWN down columns; row 4 runs FK_DC_ROW4 down columns only. x: core (c, r) gathers,
-# tilizes and multicasts to the group K block r (FK_BK tiles) of the rows q with q % 5 == c.
-FK_BK = 24
-FK_DC_OWN, FK_DC_ROW4 = 3, 15  # (row 4: columns 0-3; core 24, the x hub, runs no downs)
+# Full K (GroupConfig.fk): owner (c, r < 4, pair p = 4 c + r < PAIRS) computes pair p over the whole K and applies
+# SwiGLU itself; the down columns go to every core but the x hub (core 24) by GroupConfig.fk_downs, which balances each
+# core's weight tiles (= its tile products a row: 2 KT a pair's gate/up, PAIRS a down column). x: 5 K blocks a row,
+# fk_bk = ceil(KT / 5) tiles each but the last (fk_bkl = KT - 4 fk_bk): the x ring keeps fk_bk-tile slots, the last
+# partly used. H 3840, I 640: blocks 24, owners 3 down columns, row 4 15.
 
 
 @dataclass
@@ -94,22 +97,66 @@ class GroupConfig:
             return self.fidelity
         return ttnn.MathFidelity.LoFi if self.w_dt == ttnn.bfloat4_b else ttnn.MathFidelity.HiFi2
 
+    # ---- full K (fk): any KT, HT, PAIRS <= 24 on the 5 x 5 group
+    @property
+    def fk_nown(self):
+        """owner rows: 4 (pair 4 c + r), or 5 when PAIRS > 20 (pair 5 c + r: every core but the x hub can own one)."""
+        assert (
+            self.PAIRS <= NR * NCOL - 1
+        ), f"full K: {self.PAIRS} pairs past the group's 24 owners (a K split / bigger group)"
+        return OWN_ROWS if self.PAIRS <= OWN_ROWS * NCOL else NR
+
+    @property
+    def fk_bk(self):
+        """x block tiles (the x ring's slot a block)."""
+        return -(-self.KT // NR)
+
+    @property
+    def fk_bkl(self):
+        """the last x block's tiles."""
+        return self.KT - (NR - 1) * self.fk_bk
+
+    def fk_owner(self, j):
+        """core j owns pair fk_nown c + r (rows 0 .. fk_nown - 1, the pairs in order)."""
+        c, r, n = j // NR, j % NR, self.fk_nown
+        return r < n and n * c + r < self.PAIRS
+
+    def fk_downs(self):
+        """[down columns of core j]: HT columns over every core but the x hub (core GC - 1), each column to the core
+        whose weight tiles (2 KT an owner's gate/up + PAIRS a down column) stay the lowest (ties: the lower j)."""
+        key = (self.KT, self.HT, self.PAIRS)
+        if getattr(self, "_fk_downs_key", None) != key:
+            load = [2 * self.KT if self.fk_owner(j) else 0 for j in range(self.GC)]
+            dc = [0] * self.GC
+            for _ in range(self.HT):
+                j = min(range(self.GC - 1), key=lambda i: (load[i], i))
+                dc[j] += 1
+                load[j] += self.PAIRS
+            self._fk_downs, self._fk_downs_key = dc, key
+        return self._fk_downs
+
+    def slice_tiles(self, j, CHT):
+        """(gate/up tiles, padded, down tiles, padded) of core j's slice: each part padded to whole CHT-tile packets
+        (zero tiles past the real ones)."""
+        _, _, _, ksl, _, dc, _ = self.core_geom(j)
+        gu, dn = ksl * self.gu_cols(j)[1], self.PAIRS * dc
+        pad = lambda n: -(-n // CHT) * CHT
+        return gu, pad(gu), dn, pad(dn)
+
     def row_geom(self, r):
-        """(K offset, K tiles, down columns) of row r."""
-        if self.fk:
-            return (0, self.KT, FK_DC_OWN) if r < OWN_ROWS else (0, 0, FK_DC_ROW4)
+        """(K offset, K tiles, down columns) of row r (the K split's)."""
+        assert not self.fk, "full K: core_geom / fk_downs (per core)"
         big = 25
         return (big * r, big, 4) if r < OWN_ROWS else (OWN_ROWS * big, self.KT - OWN_ROWS * big, 8)
 
     def core_geom(self, j):
         """(c, r, K offset, K tiles, first down column, down columns, owner) of core j = 5 c + r."""
         c, r = j // NR, j % NR
-        k0, ksl, dc = self.row_geom(r)
         if self.fk:
-            if r == OWN_ROWS and c == NCOL - 1:
-                dc = 0
-            ds = (OWN_ROWS * c + r) * dc if r < OWN_ROWS else OWN_ROWS * NCOL * FK_DC_OWN + FK_DC_ROW4 * c
-            return c, r, k0, ksl, ds, dc, r < OWN_ROWS
+            dcs = self.fk_downs()
+            own = self.fk_owner(j)
+            return c, r, 0, self.KT if own else 0, sum(dcs[:j]), dcs[j], own
+        k0, ksl, dc = self.row_geom(r)
         ds = (self.PAIRS // NCOL * c + r) * dc if r < OWN_ROWS else OWN_ROWS * 4 * NCOL + dc * c
         return c, r, k0, ksl, ds, dc, r < OWN_ROWS
 
@@ -118,12 +165,13 @@ class GroupConfig:
         full K its own pair (row 4 none)."""
         c, r = j // NR, j % NR
         if self.fk:
-            return (2 * (OWN_ROWS * c + r), 2) if r < OWN_ROWS else (0, 0)
+            return (2 * (self.fk_nown * c + r), 2) if self.fk_owner(j) else (0, 0)
         return NW * c, NW
 
 
-def group_config(nexp, G, T, w_dt=ttnn.bfloat4_b, fidelity=None, fk=None):
-    """The layer's group geometry: G groups computing nexp experts on T tokens a chip (an expert takes up to all T)."""
+def group_config(nexp, G, T, w_dt=ttnn.bfloat4_b, fidelity=None, fk=None, H=3840, I=640):
+    """The layer's group geometry: G groups computing nexp experts (H x I) on T tokens a chip (an expert takes up to
+    all T)."""
     import json
     import os
 
@@ -131,7 +179,7 @@ def group_config(nexp, G, T, w_dt=ttnn.bfloat4_b, fidelity=None, fk=None):
     if fk is None:
         fk = os.environ.get("WS_FK") == "1"  # (full K: GroupConfig.fk)
     gc.setdefault("fk", fk)
-    return GroupConfig(nexp=nexp, G=G, T=T, MMAX=T, w_dt=w_dt, fidelity=fidelity, **gc)
+    return GroupConfig(H=H, I=I, nexp=nexp, G=G, T=T, MMAX=T, w_dt=w_dt, fidelity=fidelity, **gc)
 
 
 @dataclass
@@ -139,6 +187,8 @@ class StreamConfig:
     """The expert stream (stream.py): lanes, weight slots, the groups' rings and the core layout."""
 
     CHT: int = 20  # tiles a packet (20 x 576 B bfp4 = 11.5 KB): an owner's slice 10 gate/up + 4 down, row 4's 8 + 8
+    replicas: str = ""  # "chip" holds all experts locally, "row" repeats the ring on each mesh row.
+    striped: bool = False  # Partner lanes share the two physical links in each direction.
     NL: int = 2  # links a cycle edge (lanes = cycles x links, x 2 with one-way lanes)
     cycles: tuple = None  # Hamiltonian cycles (mesh coordinates in order)
     nbuf: int = 2  # mux buffers a channel
@@ -232,6 +282,54 @@ def chip_stream(**kw):
     kw.setdefault("own_reads", 2)
     kw.setdefault("y_ring", 3)
     return StreamConfig(cycles=[[(0, 0)]], oneway=True, place=False, **kw)
+
+
+L1_BANK = 1460288  # a Blackhole worker's L1 past the allocator base (B)
+L1_SPARE = 48 * 1024  # (the stream's small buffers, words and alignment)
+
+
+def fk_l1(cfg: GroupConfig, sc: StreamConfig):
+    """A full-K group core's stream L1 (B): weight slots, x ring, h ring, CB 17, the static CBs."""
+    from models.demos.weight_streaming.schedule import slot_types
+
+    tb = lambda dt: TILE_BYTES[dt]
+    slot = max(sum(cfg.slice_tiles(j, sc.CHT)[1::2]) for j in range(25))
+    YDT = 15 * max(2, -(-8 * sc.y_ring // 15))
+    yd = max(d * max(2, -(-YDT // d)) for d in cfg.fk_downs() if d)
+    n = len(slot_types(sc.slots)) * slot * tb(cfg.w_dt) + sc.fk_x_ring * 5 * cfg.fk_bk * tb(cfg.x_dt)
+    n += cfg.NS * cfg.PAIRS * tb(cfg.h_dt) + yd * tb(cfg.out_dt) + 2 * tb(cfg.h_dt)
+    if not sc.fk_t4 or cfg.fk_nown == NR:  # (CB 7 / 8 static; fk_t4 aliases them into the rings unless row 4 owns)
+        n += cfg.fk_bk * (sc.fk_xrm * tb(ttnn.bfloat16) + sc.fk_xst * tb(cfg.x_dt))
+    return n + L1_SPARE
+
+
+def fit_l1(cfg: GroupConfig, sc: StreamConfig):
+    """sc for cfg's shape: the tilize on every core when row 4 owns pairs; then fitting a core's L1 (bigger H / I than
+    3840 x 640): the x ring down to 2 rows, then the weight slots down to 2 (dropping "any" slots first), then the x
+    staging; unchanged if it already fits."""
+    if not cfg.fk:
+        return sc
+    if cfg.fk_nown == NR and sc.fk_t4:  # (row 4 owns pairs: it cannot also tilize for the group - LingBot QB 400G:
+        sc = replace(sc, fk_t4=False)  # every core tilizing its share 8.82 ms, row 4 tilizing 10.85)
+    while fk_l1(cfg, sc) > L1_BANK:
+        sl = sc.slots.split(",")
+        if sc.fk_x_ring > 2:
+            sc = replace(sc, fk_x_ring=sc.fk_x_ring - 1)
+        elif len(sl) > 2:
+            i = max(i for i, t in enumerate(sl) if t == "any") if "any" in sl[1:] else len(sl) - 1
+            sc = replace(sc, slots=",".join(sl[:i] + sl[i + 1 :]), keep=min(sc.keep, len(sl) - 2))
+        elif (not sc.fk_t4 or cfg.fk_nown == NR) and sc.fk_xst > 2:
+            sc = replace(sc, fk_xst=sc.fk_xst // 2)
+        else:
+            raise AssertionError(f"H {cfg.H}, I {cfg.I}: the group's L1 {fk_l1(cfg, sc)} B past {L1_BANK}")
+    if (
+        sc.fk_t4 and cfg.fk_nown < NR
+    ):  # (row 4's CB 7 / 8 live in its x ring: tilized rows ahead as many as the ring leaves room for)
+        xt, rm = TILE_BYTES[cfg.x_dt], TILE_BYTES[ttnn.bfloat16]
+        xst = (sc.fk_x_ring * 5 * xt - sc.fk_xrm * rm) // xt
+        assert xst >= 2, f"H {cfg.H}: row 4's x staging in a {sc.fk_x_ring}-row x ring"
+        sc = replace(sc, fk_xst=min(sc.fk_xst, xst))
+    return sc
 
 
 def bfp8_stream(sc: StreamConfig):

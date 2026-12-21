@@ -84,6 +84,11 @@ void kernel_main() {
     constexpr uint32_t NP = KT / BK, BF16_TILE = 2048, FP32_TILE = 4096;
     constexpr uint32_t x_ring_cb = tt::CBIndex::c_1, run_cb = tt::CBIndex::c_4;
     constexpr uint32_t gather_cb = tt::CBIndex::c_5, keys_cb = tt::CBIndex::c_7, exp_cb = tt::CBIndex::c_8;
+#ifdef HEAD_LINGBOT
+    constexpr uint32_t runs = 2;
+#else
+    constexpr uint32_t runs = 1;
+#endif
     constexpr uint32_t RUN_TRID = 0xC;  // (the run tile writes' transaction id)
 
     const uint32_t me = get_arg_val<uint32_t>(0), first_row_tile = get_arg_val<uint32_t>(1);
@@ -248,20 +253,23 @@ void kernel_main() {
         if (run_in_flight) {
             if (ncrisc_noc_nonposted_write_with_transaction_id_flushed(noc_index, RUN_TRID)) {
                 noc_semaphore_inc(group_noc_addr(run_sent % GS, gather_arrivals), 1);
-                cb_pop_front(run_cb, 1);
+                cb_pop_front(run_cb, runs);
                 ++run_sent;
                 run_in_flight = false;
             }
-        } else if (run_sent < n && cb_pages_available_at_front(run_cb, 1)) {
+        } else if (run_sent < n && cb_pages_available_at_front(run_cb, runs)) {
             const uint32_t owner = run_sent % GS, owned_index = run_sent / GS;
             invalidate_l1_cache();
             run_credit_wait = flag_word(gather_credits, owner) < owned_index + 1;
             if (!run_credit_wait) {
-                noc_async_write_one_packet_with_trid(
-                    get_read_ptr(run_cb),
-                    group_noc_addr(owner, gather_ring + ((owned_index % NG) * GS + c) * FP32_TILE),
-                    FP32_TILE,
-                    RUN_TRID);
+                for (uint32_t part = 0; part < runs; ++part) {
+                    const auto tile = ((owned_index % NG) * GS + c) * runs + part;
+                    noc_async_write_one_packet_with_trid(
+                        get_read_ptr(run_cb) + part * FP32_TILE,
+                        group_noc_addr(owner, gather_ring + tile * FP32_TILE),
+                        FP32_TILE,
+                        RUN_TRID);
+                }
                 noc_async_write_set_trid(0);
                 run_in_flight = true;
             }
@@ -271,7 +279,7 @@ void kernel_main() {
             const uint16_t a = (uint16_t)reg_read(gather_acked_reg);
             gather_popped += (uint16_t)(a - gather_acked);
             gather_acked = a;
-            while (gather_credited < n_owned && gather_credited < gather_popped / GS + NG) {
+            while (gather_credited < n_owned && gather_credited < gather_popped / (GS * runs) + NG) {
                 for (uint32_t m = 0; m < GS; ++m) {
                     noc_inline_dw_write(group_noc_addr(m, gather_credits + c * 16), gather_credited + 1);
                 }
@@ -280,8 +288,8 @@ void kernel_main() {
             if (gather_pushed < gather_credited) {
                 invalidate_l1_cache();
                 if (flag_word(gather_arrivals, 0) >= GS * (gather_pushed + 1)) {
-                    cb_reserve_back(gather_cb, GS);
-                    cb_push_back(gather_cb, GS);
+                    cb_reserve_back(gather_cb, GS * runs);
+                    cb_push_back(gather_cb, GS * runs);
                     ++gather_pushed;
                 }
             }

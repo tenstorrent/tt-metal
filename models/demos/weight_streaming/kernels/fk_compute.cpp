@@ -53,7 +53,20 @@ constexpr uint32_t BK = get_compile_time_arg_val(8);
 constexpr uint32_t XB = get_compile_time_arg_val(9);
 constexpr uint32_t XSTP = get_compile_time_arg_val(10);  // CB 8 pages
 constexpr uint32_t NTR = 5;  // x rows are dealt q % 5 to the group's columns (core (c, r): K block r)
+// any KT (GroupConfig.fk_bk / fk_bkl): x blocks of BK tiles (the x ring's slots), the last block BKL; a tilizer's own
+// block BKT; a slot's gate/up and down tiles WGU / WDN, padded to whole packets (GroupConfig.slice_tiles)
+#ifndef FK_BKL
+#define FK_BKL BK
+#endif
+#ifndef FK_BKT
+#define FK_BKT BK
+#endif
+constexpr uint32_t BKL = FK_BKL, BKT = FK_BKT;
+#ifdef FK_WGU
+constexpr uint32_t WGU = FK_WGU, WDN = FK_WDN;
+#else
 constexpr uint32_t WGU = OWN ? 2 * BK * XB : 0, WDN = ktd * dcols;
+#endif
 constexpr bool DN = dcols > 0;  // (the x hub, core 24, runs no downs: it only tilizes)
 #ifndef FK_ROWMOP
 #define FK_ROWMOP 1
@@ -94,12 +107,14 @@ FORCE_INLINE void use_slot(uint32_t cb, uint32_t s, uint32_t tiles) {
 }
 
 uint32_t mst = 2;  // the matmul configured for: 0 gate/up, 1 down, 2 neither (needs a full init)
-// x block kb (BK tiles at CB 0's front) x the pair's gate / up tiles of that block -> DEST 0 / 1
+// x block kb (BK tiles at CB 0's front, the last block's first BKL real) x the pair's gate / up tiles of that block
+// -> DEST 0 / 1
 FORCE_INLINE void mm_gu(uint32_t kb) {
+    const uint32_t kt = kb == XB - 1 ? BKL : BK;
     if constexpr (ROW_MOP) {
-        matmul_block_k<true>(xr_cb, w_cb, 0, kb * BK * 2, 0, false, 2, 1, BK, BK, 2);
+        matmul_block_k<true>(xr_cb, w_cb, 0, kb * BK * 2, 0, false, 2, 1, BK, kt, 2);
     } else {
-        for (uint32_t k = 0; k < BK; ++k) {
+        for (uint32_t k = 0; k < kt; ++k) {
             matmul_block(xr_cb, w_cb, k, (kb * BK + k) * 2, 0, false, 2, 1, BK);
         }
     }
@@ -268,9 +283,9 @@ void kernel_main() {
         if (wb > fb) {
             UNPACK(({
                 const uint16_t rec7 = (uint16_t)reg_read((uint32_t)get_cb_tiles_received_ptr(xrm_cb));
-                const uint32_t in7 = (uint16_t)(rec7 - (uint16_t)get_local_cb_interface(xrm_cb).tiles_acked) / BK;
+                const uint32_t in7 = (uint16_t)(rec7 - (uint16_t)get_local_cb_interface(xrm_cb).tiles_acked) / BKT;
                 const uint16_t ack8 = (uint16_t)reg_read((uint32_t)get_cb_tiles_acked_ptr(xst_cb));
-                const uint32_t fr8 = (XSTP - (uint16_t)(x_iss - ack8)) / BK;
+                const uint32_t fr8 = (XSTP - (uint16_t)(x_iss - ack8)) / BKT;
                 uint32_t a = in7 < fr8 ? in7 : fr8;
                 a = a < wb ? a : wb;
                 nb = a > fb ? a : fb;
@@ -281,8 +296,8 @@ void kernel_main() {
             PACK((nb = mailbox_read(ckernel::ThreadId::UnpackThreadId)));
         }
         if (nb) {
-            ZW(5, compute_kernel_lib::tilize<BK, xrm_cb, xst_cb>(xrm_dfb, xst_dfb, nb));
-            UNPACK(x_iss += nb * BK);
+            ZW(5, compute_kernel_lib::tilize<BKT, xrm_cb, xst_cb>(xrm_dfb, xst_dfb, nb));
+            UNPACK(x_iss += nb * BKT);
             mst = 2;
             tb += nb;
         }
