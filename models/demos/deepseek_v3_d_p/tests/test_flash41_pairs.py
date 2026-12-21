@@ -9,7 +9,7 @@ import torch
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, select_pairs
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -29,7 +29,13 @@ def test_pair_history(mesh_device):
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
+    def addresses(start, end):
+        rows = torch.arange(start, start + 5120).reshape(1, -1)
+        rows[rows >= end // 64 * 64] = 2**32 - 1
+        return ttnn.from_torch(rows, dtype=ttnn.uint32, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+
     meta = ttnn.to_device(record(0, 0, 5120), mesh)
+    positions = ttnn.to_device(addresses(0, 5120), mesh)
 
     def payload(seed):
         x = torch.randn(1, 1, 2560, 512, generator=torch.Generator().manual_seed(seed)).bfloat16()
@@ -44,7 +50,7 @@ def test_pair_history(mesh_device):
 
     def run():
         cache.write(x, x[..., :128], meta)
-        ttnn.experimental.deepseek_prefill.select_flash_pairs(meta, scores, indices, 2)
+        select_pairs(meta, scores, positions, indices, 2)
 
     for _ in range(2):
         run()
@@ -60,6 +66,7 @@ def test_pair_history(mesh_device):
             values, host = payload(seed + 1)
             ttnn.copy_host_to_device_tensor(host, x)
             ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
+            ttnn.copy_host_to_device_tensor(addresses(start, end), positions)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             cap = end // 64 * 64
             n = max(0, (cap - start) // 2)
@@ -86,8 +93,9 @@ def test_pair_history(mesh_device):
     fresh_scores = ttnn.from_torch(row.expand(1, 1, 160, -1).contiguous(), device=mesh)
     fresh_indices = ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     fresh_meta = ttnn.to_device(record(1, 0, 5120), mesh)
+    fresh_positions = ttnn.to_device(addresses(0, 5120), mesh)
     entries = mesh.num_program_cache_entries()
-    ttnn.experimental.deepseek_prefill.select_flash_pairs(fresh_meta, fresh_scores, fresh_indices, 2)
+    select_pairs(fresh_meta, fresh_scores, fresh_positions, fresh_indices, 2)
     assert entries > 0 and mesh.num_program_cache_entries() == entries
     selected = read_shards(fresh_indices).reshape(5120, 640)[-1]
     expected = row[:2560].argsort(descending=True, stable=True)[:512].sort().values

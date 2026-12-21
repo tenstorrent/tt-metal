@@ -177,16 +177,20 @@ Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Ten
         {"history.cpp", {slots, capacity, ratio, 2 * width}, 16448, 3}, record, {record, values, storage, active});
 }
 
-Tensor select_flash_pairs(const Tensor& record, const Tensor& scores, const Tensor& indices, uint32_t slots) {
+Tensor compose_flash_indices(
+    const Tensor& record, const Tensor& scores, const Tensor& ranked, const Tensor& indices, uint32_t slots) {
     TT_FATAL(slots && scores.logical_shape().rank() == 4, "Expected slots and rank-four scores");
     const uint32_t width = scores.logical_shape()[-1];
     TT_FATAL(width >= chunk + chunk / 2 && width % 32 == 0, "Expected aligned pair scores with guard rows");
     const uint32_t capacity = width - chunk;
     check(scores, bf16, {1, 1, 160, width});
+    TT_FATAL(capacity <= (1u << 24), "Flash pair positions must fit in 24 bits");
+    check(ranked, u32, {1, 1, 160, 1024});
     check(indices, u32, {1, 1, 160, 640});
-    // BF16 scores, 640 indices, 256 histogram bins and alignment space.
+    // Two 1024-index buffers, output, histogram, score block and alignment.
+    constexpr uint32_t scratch = (2 * 1024 + 640 + 256) * 4 + 512 + 64;
     return run(
-        {"select_pairs.cpp", {capacity, slots * depth}, 2 * capacity + 3648, 2}, record, {record, scores, indices});
+        {"compose_indices.cpp", {capacity, slots * depth}, scratch, 3}, record, {record, scores, ranked, indices});
 }
 
 Tensor publish_flash_cache(

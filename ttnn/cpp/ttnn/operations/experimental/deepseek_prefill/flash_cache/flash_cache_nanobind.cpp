@@ -41,14 +41,15 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("values").noconvert(),
         nb::arg("storage").noconvert(),
         nb::arg("active").noconvert());
-    ttnn::bind_function<"select_flash_pairs", "ttnn.experimental.deepseek_prefill.">(
+    ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Write local attention indices in window order then pair-position order. "
+        "Compose the window and 512 pairs from 1024 ranked indices returned by topk_large_indices over finite scores. "
         "Before dispatch or replay, validate the device record [slot, start, end] against score capacity and "
         "the allocated window count slots (0 <= slot < slots). The slot is used directly as an offset.",
-        &select_flash_pairs,
+        &compose_flash_indices,
         nb::arg("record").noconvert(),
         nb::arg("scores").noconvert(),
+        nb::arg("ranked").noconvert(),
         nb::arg("indices").noconvert(),
         nb::arg("slots"));
     ttnn::bind_function<"publish_flash_cache", "ttnn.experimental.deepseek_prefill.">(
