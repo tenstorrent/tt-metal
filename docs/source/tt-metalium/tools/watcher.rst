@@ -27,9 +27,14 @@ Enable the Watcher by setting the following environment variables:
 
 .. code-block::
 
-   export TT_METAL_WATCHER=120        # the number of seconds between Watcher updates (longer is less invasive)
-   export TT_METAL_WATCHER_APPEND=1   # optional: append to the end of the existing log file (vs creating a new file)
-   export TT_METAL_WATCHER_DUMP_ALL=1 # optional: dump all state including unsafe state
+   export TT_METAL_WATCHER=120            # the number of seconds between Watcher updates (longer is less invasive)
+   export TT_METAL_WATCHER_APPEND=1       # optional: append to the end of the existing log file (vs creating a new file)
+   export TT_METAL_WATCHER_DUMP_ALL=1     # optional: dump all state including unsafe state
+   export TT_METAL_WATCHER_TEXT_START=1   # optional: log per-RISC kernel text start addresses (worker cores only)
+   export TT_METAL_WATCHER_SKIP_LOGGING=1 # optional: write the log to /dev/null instead of the log file
+
+A ``TT_METAL_WATCHER`` value that contains ``ms`` (for example ``TT_METAL_WATCHER=500ms``) is in milliseconds; any
+other value is in seconds.
 
 Note that ``TT_METAL_WATCHER_DUMP_ALL`` dumps state that can lead to a hang when a kernel is running.  Only set this if
 needed and use a time interval large enough to ensure the kernel is stopped when the Watcher polls.
@@ -49,6 +54,10 @@ Watcher features can be disabled individually using the following environment va
    export TT_METAL_WATCHER_DISABLE_STACK_USAGE=1
    export TT_METAL_WATCHER_DISABLE_ETH_LINK_STATUS=1
    export TT_METAL_WATCHER_DISABLE_CB_SANITIZE=1
+
+   # These two are parsed, but no kernel code checks them yet, so they have no effect today
+   export TT_METAL_WATCHER_DISABLE_SANITIZE_READ_ONLY_L1=1
+   export TT_METAL_WATCHER_DISABLE_SANITIZE_WRITE_ONLY_L1=1
 
    # This feature is opt-in, set the env var to enable it
    export TT_METAL_WATCHER_ENABLE_NOC_SANITIZE_LINKED_TRANSACTION=1
