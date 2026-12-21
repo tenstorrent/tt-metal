@@ -249,7 +249,8 @@ def _pipeline_record(pipeline, kwargs: dict, env: dict | None = None) -> dict:
     lora_path = getattr(pipeline, "lora_path", None)
     return {
         "kwargs": {key: (asdict(value) if key == "sol_config" else value) for key, value in kwargs.items()},
-        "env": dict(env or {}),
+        # What the harness set for the build (MINIMAX_*) plus the chip power limit the process runs under.
+        "env": {**(env or {}), "TT_METAL_TDP_LIMIT_WATTS": os.environ.get("TT_METAL_TDP_LIMIT_WATTS")},
         "class": f"{type(pipeline).__module__}.{type(pipeline).__name__}",
         "mro": [base.__name__ for base in type(pipeline).__mro__ if base.__name__.startswith("MiniMaxH3")],
         "dynamic_length": pipeline.dynamic_length,
