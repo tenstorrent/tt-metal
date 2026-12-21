@@ -22,7 +22,7 @@ from models.demos.weight_streaming.rows import ep
 from models.demos.weight_streaming.tests import test_lingbot_ws as ws
 
 
-def launch_combine(mesh, build, counters, bar, axis):
+def launch_combine(mesh, build, counters, bar, bar_out, axis):
     with programs.allocations() as pending:
         b = build()
     programs.zero_pending(pending)
@@ -34,8 +34,7 @@ def launch_combine(mesh, build, counters, bar, axis):
     addresses = [t.buffer_address() for t in held]
     programs.free_l1(b[1], held)
     del b
-    out = ttnn.all_gather(bar, 3, cluster_axis=axis, num_links=1, topology=ttnn.Topology.Ring)
-    ttnn.deallocate(out)
+    ttnn.all_gather(bar, 3, cluster_axis=axis, num_links=1, topology=ttnn.Topology.Ring, output_tensor=bar_out)
     programs.free_l1(held, [counters])
     b = build()
     assert [t.buffer_address() for t in state(b[1])] == addresses
@@ -120,7 +119,17 @@ def bench(mesh, T):
     clocks = layer.dram_clocks(mesh, 9)
     common.zero_pending()
     bar = ttnn.zeros([1, 1, 32, 32], dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=mesh)
-    ttnn.deallocate(ttnn.all_gather(bar, 3, cluster_axis=axis, num_links=1, topology=ttnn.Topology.Ring))
+    # Keep a dedicated output for the barrier until every trace using its address has been released.
+    # Freeing it inside capture lets a later input reuse the pages the earlier trace still writes.
+    bar_out = ttnn.empty(
+        [1, 1, 32, 32 * C],
+        dtype=ttnn.bfloat16,
+        layout=ttnn.TILE_LAYOUT,
+        device=mesh,
+        memory_config=ttnn.DRAM_MEMORY_CONFIG,
+    )
+    # Warm the exact same output_tensor variant before planning combine L1. It caches its own semaphores.
+    ttnn.all_gather(bar, 3, cluster_axis=axis, num_links=1, topology=ttnn.Topology.Ring, output_tensor=bar_out)
     overlap = os.getenv("LB_OVERLAP", "0") == "1"
     mgr = None
     sh.NCL = int(os.getenv("LB_CLUSTERS", "2"))
@@ -235,7 +244,7 @@ def bench(mesh, T):
         build = lambda: ep.build_combine(
             mesh, lc, res, lo, o, partial, counters, fence, sides, (hout["w"], lo["rcounts"], y)
         )
-        launch_combine(mesh, build, counters, bar, axis)
+        launch_combine(mesh, build, counters, bar, bar_out, axis)
         point(8, "combine")
         end()
         return traces
