@@ -121,7 +121,7 @@
             "chunk_time_ms": 241
           },
           "@252k": {
-            "throughput_tok_s": 69609,
+            "throughput_tok_s": 68067,
             "ttft_s": 3.63,
             "chunk_time_ms": 263
           },
@@ -1170,7 +1170,7 @@
         "probe": "@1020k",
         "14kw": {
           "throughput_tok_s": 11394,
-          "ttft_s": 72.36,
+          "ttft_s": 71.90,
           "chunk_time_ms": 455
         }
       }

@@ -51,8 +51,9 @@ from tt_py_test_utils_common.perf.cpu_clock import hold_full_cpu_clock
 from tt_py_test_utils_common.realtime_profiler_utils import profile_realtime_program_merged, require_realtime_profiler
 
 CASE = {role: f"glm_5_4-two_bank_mla_{role}" for role in (*ROLES, "full")}
-# Untraced targets average 14 kW CI runs 50446638906 and 50583871904, except full at 512k.
-# Traced full L58-median 512k also averages those runs.
+# Untraced targets (except full at 512k) and traced full L58-median 512k average runs 50446638906 and 50583871904.
+# Include 50732453735 in the averages for untraced full L58-median 512k and traced L42-max
+# full 64k and first_full 512k.
 # The original targets use midpoints between the two-run local baseline and CI run 49600765254.
 # Traced full L42-max 512k averages CI runs 49773298944 and 49980542065.
 # Traced shared_last uses CI run 50085819330 for warm and 49773298944 for L42-max 512k.
@@ -65,9 +66,9 @@ _TARGETS_MS = {
 }
 # Skip the untraced L42 shared_last target at 512k because earlier runs differed by 10.7%.
 _REAL_TARGETS_MS = {
-    CASE["first_full"]: {"L58-median": (6.209, 1.913, 6.379, 2.291), "L42-max": (6.18, 2.051, 7.736, 3.601)},
+    CASE["first_full"]: {"L58-median": (6.209, 1.913, 6.379, 2.291), "L42-max": (6.18, 2.051, 7.736, 3.5)},
     CASE["shared_last"]: {"L58-median": (2.359, 1.072, 2.385, 1.066), "L42-max": (2.371, 1.082, None, 1.139)},
-    CASE["full"]: {"L58-median": (3.281, 1.551, 3.486, 1.879), "L42-max": (3.429, 1.696, 4.777, 3.151)},
+    CASE["full"]: {"L58-median": (3.281, 1.551, 3.666, 1.879), "L42-max": (3.429, 1.654, 4.777, 3.151)},
 }
 PERF_TARGETS_MS = {
     (case, box, scenario, mode): ms
