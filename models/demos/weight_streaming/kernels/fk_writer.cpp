@@ -455,6 +455,11 @@ void kernel_main() {
         dbg[9] = total_rows;
         dbg[10] = J;
         dbg[11] = o_busy;
+        dbg[12] = XWJ;
+        dbg[13] = g_i;
+        dbg[14] = g_r;
+        dbg[15] = NOC_MAX_TRANSACTION_ID_COUNT - noc_available_transactions(noc_index, GTRID);
+        dbg[16] = counts[0];
         dbg[33] = noc_nonposted_writes_num_issued[noc_index];
         dbg[34] = noc_nonposted_writes_acked[noc_index];
 #endif

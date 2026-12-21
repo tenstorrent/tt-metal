@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Stationary EP4 for LingBot. Each mesh row runs an independent video sequence shard."""
+"""Stationary LingBot EP4 and EP8 on Blackhole.
+
+LB_SOAK=N adds N full-layer replays and checks every chip against eager every 512 calls.
+LB_DIRTY=1 prefills worker L1 before the first expert launch. WS_DBG=/path/to/map.json
+records full-K queue state on that launch and writes a sibling .pt file on success.
+"""
 
 import json
 import os
@@ -164,12 +169,46 @@ def bench(mesh, T):
         point(5, "shared+dispatch" if overlap else "shared")
         programs.submit(ep.build_lists(mesh, lc, grp, pos_t, lo))
         point(6, "lists")
+        if debug and os.getenv("LB_DIRTY") == "1":
+            # Cover the FK state and rings with nonzero words before the normal zeroing pass.
+            size = [8192, 32]
+            cores = [xy for group in range(lc.G) for xy in stream.group_cores(sc, group)]
+            mem = ttnn.MemoryConfig(
+                ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+                ttnn.BufferType.L1,
+                ttnn.ShardSpec(common.crs(cores), size, ttnn.ShardOrientation.ROW_MAJOR),
+            )
+            dirty = ttnn.from_torch(
+                torch.full([len(cores) * size[0], size[1]], 0x56789ABC, dtype=torch.int32),
+                dtype=ttnn.uint32,
+                device=mesh,
+                memory_config=mem,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+            )
+            ttnn.synchronize_device(mesh)
+            print("LB_DIRTY", dirty.buffer_address(), flush=True)
+            ttnn.deallocate(dirty)
         rx = ttnn.reshape(xbuf, [xbuf.shape[-2], lc.H])
         b = stream.build_stream_fk(
             mesh, rc, sc, rx, lo["idx"], lo["counts"], st["ws_t"], o, st["tab_t"], st["rtb"], lo["dest"], ep.o_pages(lc)
         )
         common.zero_pending()
-        programs.submit(b)
+        if debug and os.getenv("WS_DBG"):
+            ttnn.generic_op(b[1], b[0])
+            ttnn.synchronize_device(mesh)
+            # build_stream_fk appends the debug tensor only when WS_DBG is set.
+            dump = torch.stack([get(b[1][-1], c).reshape(-1, 256).long() for c in range(N)])
+            torch.save(dump, os.environ["WS_DBG"] + ".pt")
+            # BRISC and NCRISC must agree on total rows and core index.
+            budgets = dump[:, :, 12]
+            print("LB_DBG", torch.unique(budgets, return_counts=True), dump[:, :, 9].min().item(), flush=True)
+            assert budgets.min() > 0
+            assert (dump[:, :, 9] == dump[:, :, 144]).all()
+            assert (dump[:, :, 10] == dump[:, :, 145]).all()
+            assert (dump[:, :, 3] == 0).all()
+            programs.free_l1(b[1])
+        else:
+            programs.submit(b)
         point(7, "experts")
         build = lambda: ep.build_combine(
             mesh, lc, res, lo, o, partial, counters, fence, sides, (hout["w"], lo["rcounts"], y)
@@ -186,6 +225,9 @@ def bench(mesh, T):
 
     run(True, True)
     before = [get(y, c) for c in chips]
+    goal = int(os.getenv("LB_SOAK", "0"))
+    if goal:
+        all_before = [get(y, c) for c in range(N)]
 
     def capture(mark):
         run(marked=mark)
@@ -216,6 +258,17 @@ def bench(mesh, T):
     tid = capture(False)
     try:
         metric = ws.timed(mesh, tid, execute)
+        # Keep an eager baseline on every chip, compare all outputs at block boundaries.
+        if goal:
+            for start in range(0, goal, 512):
+                stop = min(start + 512, goal)
+                for _ in range(start, stop):
+                    execute(tid)
+                ttnn.synchronize_device(mesh)
+                print("LB_REPLAY", T, stop, layer.chip_aiclks(), flush=True)
+                for c, previous in enumerate(all_before):
+                    assert torch.equal(get(y, c), previous), (T, stop, c)
+                print("LB_SOAK_EQUAL", T, stop, len(all_before), flush=True)
     finally:
         execute(tid, True)
         if mgr is not None:
