@@ -143,8 +143,7 @@ def _edit_spatial_buckets(resolutions: Sequence[tuple[int, int]], max_images: in
     return tuple(-(-tokens * (k + 1) // 128) * 128 for k in range(1, max_images + 1))
 
 
-# The parallel layout per chip type and mesh shape: the CFG split, the DiT's SP and TP, the text encoder's TP and FSDP,
-# the CCL links and topology, and on WH 2x4 the warm-up resolutions and the vision-tower offload.
+# Qwen-Image's pipeline config per chip type and mesh shape, every key on every row.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 4): {
         "cfg": (1, 0),
@@ -156,6 +155,7 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "topology": ttnn.Topology.Linear,
         "resolutions": ((1024, 1024),),
         "offload_vision_tower": True,
+        "edit": False,
     },
     (4, 8): {
         "cfg": (2, 1),
@@ -165,6 +165,9 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "encoder_fsdp": (4, 0),
         "num_links": 4,
         "topology": ttnn.Topology.Linear,
+        "resolutions": None,
+        "offload_vision_tower": False,
+        "edit": False,
     },
 }
 
@@ -177,6 +180,9 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "encoder_fsdp": None,
         "num_links": 2,
         "topology": ttnn.Topology.Linear,
+        "resolutions": None,
+        "offload_vision_tower": False,
+        "edit": False,
     },
     (2, 4): {
         "cfg": (2, 0),
@@ -186,6 +192,9 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "encoder_fsdp": None,
         "num_links": 2,
         "topology": ttnn.Topology.Linear,
+        "resolutions": None,
+        "offload_vision_tower": False,
+        "edit": False,
     },
     (4, 8): {
         "cfg": (2, 1),
@@ -195,6 +204,9 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "encoder_fsdp": None,
         "num_links": 2,
         "topology": ttnn.Topology.Linear,
+        "resolutions": None,
+        "offload_vision_tower": False,
+        "edit": False,
     },
 }
 
