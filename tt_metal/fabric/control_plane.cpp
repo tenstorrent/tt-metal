@@ -2993,6 +2993,21 @@ void ControlPlane::write_fabric_connections_to_tensix_cores(MeshId mesh_id, Chip
             sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
             tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
             physical_chip_id);
+        // Idle Ethernet kernels open connections as a plain worker does, where their L1 has a table.
+        if (this->hal_.get().get_dev_size(
+                tt::tt_metal::HalProgrammableCoreType::IDLE_ETH,
+                tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS) != 0) {
+            write_to_all_cores(
+                *this,
+                this->cluster_,
+                this->hal_,
+                fabric_tensix_config == tt::tt_fabric::FabricTensixConfig::DISABLED ? &fabric_worker_connections
+                                                                                    : &fabric_tensix_connections,
+                sizeof(tt::tt_fabric::tensix_fabric_connections_l1_info_t),
+                tt::tt_metal::HalL1MemAddrType::TENSIX_FABRIC_CONNECTIONS,
+                physical_chip_id,
+                tt::tt_metal::HalProgrammableCoreType::IDLE_ETH);
+        }
     }
 }
 
