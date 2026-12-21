@@ -59,12 +59,21 @@ this path. Keep migration and the generic MLA output checker disabled.
 ## Probe performance
 
 Run `models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes trace RESULT_DIR`
-from the repository root, replacing `trace` with `eager` for
-the eager leg. Local calibration validates 204 completed chunks, all six
-positive finite throughput probes and time from first submission to first
-full chunk completion (TTFS). The CI wrapper also requires a power-specific
-`flash41/sc1_trace` or `flash41/sc1_eager` baseline in the shared
-`perf_baselines.json`. It gates `throughput_tok_s` at @1020k and
-`ttfs_ms` at @5k in both directions. TTFS measures prefill retirement.
-It does not measure the first generated token. Short timing runs check
-both available probes and TTFS without using long-prompt targets.
+from the repository root for one local development pass. Replace `trace`
+with `eager` for the eager leg. After ten warmup chunks, measure one
+1,044,480-token prompt. Flash has one 5,120-token chunk in flight at a
+time (204 chunks). The GLM-5.3 `sc1_4x4_mtp_kv_share` reference has two
+pipeline stages with two 2,560-token chunks in flight (408 chunks).
+The different chunk boundaries give different probe labels.
+
+The Flash gate requires complete retirement and finite positive throughput
+at @5k, @50k, @100k, @255k, @510k and @1020k. Time from first submission
+to first full chunk completion (TTFS) is a required diagnostic. Trace
+replay retires all layers together and supplies no layer TTFT.
+
+Calibrate on Rev C CI only. The CI wrapper reports all probes and fails
+if the shared `perf_baselines.json` lacks a power-specific
+`flash41/sc1_trace` or `flash41/sc1_eager` entry. Configure a two-sided
+throughput target at each Flash probe using the GLM-5.3 per-probe margin
+of 5%. Additional metrics are checked when configured. Short timing runs
+check both available probes and TTFS without using long-prompt targets.
