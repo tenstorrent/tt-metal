@@ -205,6 +205,8 @@ This configures the project with `compile_commands.json` export enabled, generat
 
 We use `codespell` to automatically fix common spelling errors in our codebase and documentation. It runs on every commit and also checks commit messages for typos.
 
+Use US English spelling (for example behavior, color, initialize, artifact) in documentation, comments and identifiers.
+
 If `codespell` reports a false positive (a word that is correctly spelled but not in its dictionary), you can add it to our project's ignore list.
 
 **How to Add a Word to the Ignore List:**

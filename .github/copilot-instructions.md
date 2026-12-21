@@ -62,6 +62,7 @@ Respond in **English**. Be terse. Use code blocks for every actionable diff.
 
 ### 🟢 SUGGESTION (Non-blocking)
 - **Naming and readability**: names that don't match surrounding conventions
+- **Spelling**: British spellings (behaviour, colour, initialise, artefact) in new or changed documentation, comments or identifiers; suggest the US English form
 - **Simplification**: complex logic that could be expressed more clearly
 
 ## Code Quality Principles
