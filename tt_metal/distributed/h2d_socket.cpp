@@ -1051,6 +1051,9 @@ HDSocketDescriptor H2DSocketImpl::populate_descriptor() const {
     // could not rebuild the device side. Checked here rather than in export_descriptor()
     // so the H2DSocketService aggregation path is covered too.
     TT_FATAL(!is_l2cpu_, "Descriptor export is not supported for L2CPU H2D sockets.");
+    // The descriptor names a Tensix core only.
+    TT_FATAL(
+        recv_core_type_ != RecvCoreType::IdleEth, "Descriptor export is not supported for idle Ethernet H2D sockets.");
     TT_FATAL(shm_ && shm_->is_open(), "Cannot populate descriptor: shared memory is not initialized.");
 
     HDSocketDescriptor desc;

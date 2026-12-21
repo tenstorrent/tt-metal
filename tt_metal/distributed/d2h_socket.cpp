@@ -948,6 +948,9 @@ HDSocketDescriptor D2HSocket::populate_descriptor() const {
     // could not rebuild the device side. Checked here rather than in export_descriptor()
     // so the D2HSocketService aggregation path is covered too.
     TT_FATAL(!is_l2cpu_, "Descriptor export is not supported for L2CPU D2H sockets.");
+    // The descriptor names a Tensix core only.
+    TT_FATAL(
+        sender_core_.core_type != CoreType::ETH, "Descriptor export is not supported for idle Ethernet D2H sockets.");
     TT_FATAL(shm_ && shm_->is_open(), "Cannot populate descriptor: shared memory is not initialized.");
 
     HDSocketDescriptor desc;
