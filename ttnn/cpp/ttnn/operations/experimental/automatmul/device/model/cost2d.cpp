@@ -1672,6 +1672,42 @@ double bias_sub_cycles(double tiles) { return tiles * (43.3 + 59.0 + 16.0) + 370
 double tern_sub_cycles(double tiles, bool scalar) {
     return tiles * (43.3 + 59.0 + 16.0 + 16.0 + (scalar ? 210.0 : 0.0)) + 370.0;
 }
+// NAT27 (DESIGN.md 2.110): the 2D row-major last block, measured in place (QB2 TTOP 2026-12-21 job t20261221T120951,
+// mm2d_compute with last-block markers, HiFi2 fp32 Dst, bf8 weight, bf16 output; sub86o / sub84 at pc 4,11 / 6,8 /
+// 4,16, 1 x 1 and 1 x 4 subblocks, kd 4 / 8 / 16). Per subblock the reload of its fp32 partials into Dst (copy_block
+// with its two source reconfigurations and the matmul re-init) runs before the subblock's matmul on the same Dst
+// acquire, so it is serial with the pairs: the unpack thread's subblock period is R(t) + pairs x pair, R(t) =
+// C_RLD_SB + C_RLD_TILE t (1 tile 327, 4 tiles 716-725); bf16 partials (dst16) RELOAD_D16_SAVE less per tile [M,
+// ISR-7]. Per subblock row the fast untilize (amm_rm::untilize_rows) and the matmul's re-init after it add
+// C_RMU2_CALL + C_RMU2_TILE W to the row period (W 8 / 11 / 16: 763 / 901 / 1106-1119). Five row periods (W 8 / 11 /
+// 11 / 16 / 16; 4261, 10130, 7324, 8079, 6022) within 0.5 %. The tiled output's reload (reload_cycles, MEAS_cp s4 /
+// s12) and the other families' untilize (RM_U_*: BANDS / 1D zones) are not re-measured here and stay.
+constexpr double C_RLD_SB = 130.0, C_RLD_TILE = 197.0, C_RMU2_CALL = 420.0, C_RMU2_TILE = 43.0;
+double rm2d_reload_cycles(int64_t nsub, int64_t tiles, bool dst16) {
+    return C_RLD_SB * double(nsub) + (C_RLD_TILE - (dst16 ? C::RELOAD_D16_SAVE : 0.0)) * double(tiles);
+}
+// HELD (NAT27, DESIGN.md 2.110): default off, debug hook 2D_RMBLK=1 opts in (A / B): alone it moves 48 of the 332
+// set's row-major picks (unmeasured); it lands with the busiest-door term of NoC1's row writes (NAT21-1). Read once per
+// debug::set generation, per thread
+bool rm2d_measured() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_RMBLK", "") == "1";
+        gen = g;
+    }
+    return on;
+}
+// NAT27: the busiest-bank door term off for NoC0 row writers (debug hook RM_GD0=0: on for both NoCs, as before)
+bool rm_noc0_nobank() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("RM_GD0", "") != "0";
+        gen = g;
+    }
+    return on;
+}
 double rm_untilize_cycles(int64_t W, int64_t rows, bool fast, bool mm) {
     return RM_U_CALL + (mm ? RM_U_REINIT : 0.0) + double(W * rows) * (fast ? RM_U_TILE : RM_U_TILE_COPY);
 }
@@ -1736,9 +1772,15 @@ double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int
     memo.emplace(key, v);
     return v;
 }
-double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm) {
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm,
+                           bool bank) {
     // NAT21: each request's door time is at least its share of the busiest GDDR bank's row cycles (rm_bank_conflict_ns)
-    const double gd = rm_bank_conflict_ns(rows, Nt, pcn, ob, regions, perm) * f;
+    // NAT27: not for NoC0 writers (bank = false): NAT21-1's NoC0 probes (Galaxy 296670 / 297321) and QB2's sub86o pc
+    // 6,8 (t20261221T115108: 4 MB in 6 compute-paced rows, each row's writes issued in 2.08 k cycles and the last one
+    // fenced 3.2 k after its start, under 18.7 cycles a 512 B request a door where the bank term prices 27.4) hold
+    // the writers' own issue rate: the premise (a full row cycle per request in a bank with two rows open) is
+    // refuted (GDDR1 296529); on NoC1 the term stays until the busiest door-column link term lands (NAT21-1)
+    const double gd = bank ? rm_bank_conflict_ns(rows, Nt, pcn, ob, regions, perm) * f : 0.0;
     if (perm) {
         return double(internal::cdiv(rows, int64_t(8))) * double(Nt) *
                std::max(rm_door_seg_cycles(32.0 * ob, regions, f), gd);
@@ -2008,6 +2050,9 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     p.tra_cyc = cfg.tra ? tra_pass_cycles(double(pcm * ibw)) : 0.0;
     b.nsub = n_subblocks(cfg);
     b.rl_cyc = nb >= 2 ? reload_cycles(pcm * pcn, cfg.dst16) : 0.0;
+    if (cfg.rm && nb >= 2 && rm2d_measured()) {  // NAT27: the row-major last block's reload, measured (held: 2D_RMBLK=1)
+        b.rl_cyc = rm2d_reload_cycles(b.nsub, pcm * pcn, cfg.dst16);
+    }
     b.nbt = nob * nb;
     b.tiles = double(sh * sw);
     b.osc = cfg.osc();
@@ -2050,6 +2095,9 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
         b.rm_nsr = pcm / sh;
         const bool fast = b.osc <= 1.0 && pcn >= 2 && (sh == 1 || sw == pcn);
         p.rm_uc = rm_untilize_cycles(pcn, sh, fast, true);
+        if (fast && rm2d_measured()) {  // NAT27: the 2D fast untilize's share of the row period, measured (held)
+            p.rm_uc = C_RMU2_CALL + C_RMU2_TILE * double(pcn * sh);
+        }
         // NAT23 probe (DESIGN.md 2.99.3, debug hook 2D_RMU="A:B"): mm2d_compute's untilize per subblock row priced as
         // A + B per tile instead (the BANDS-measured RM_U_* constants; Galaxy 298223 q27_o_p512 zones C_RMR 2D W 14:
         // 868 / 1284 / 1162 cycles on TRISC 0 / 1 / 2 against 3190 priced); A / B only until the 2D fit lands
@@ -2176,7 +2224,9 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     b.fence = p.fencec / fk;
     if (b.rm) {  // NAT20: the untilize and the row segments' busiest door (DRAM output; L1 rows have no door)
         b.rm_u = p.rm_uc / fk;
-        b.out_door = b.dout ? rm_door_rows_cycles(b.Mt * 32, b.Nt, b.pcn, 2.0 * b.osc, b.nby, f, b.rm_wb > 1) / fk : 0.0;
+        // NAT27: the writers' NoC (mm2d_program: the in1 sender / receiver-writers on NoC1 transposed, else NoC0)
+        b.out_door = b.dout ? rm_door_rows_cycles(b.Mt * 32, b.Nt, b.pcn, 2.0 * b.osc, b.nby, f, b.rm_wb > 1,
+                                                  b.tr || b.rm_wb > 1 || !rm_noc0_nobank()) / fk : 0.0;
     }
     // res: the multicast's first packet; pages landing after it slow the rest (mc_pend in simple_span)
     b.res = b.nbx > 1 ? std::min(b.mc0, p.resc / fk) : 0.0;

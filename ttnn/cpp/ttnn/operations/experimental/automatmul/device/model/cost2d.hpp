@@ -227,7 +227,9 @@ double door_loc_cyc(double req_bytes, int64_t regions, bool write, double f);
 // datum, the rows over the eight
 // banks round robin (row d in bank d % 8): ceil(rows / 8) rows' segments
 // perm: the writer's AMM_OUT_PERM_WB column map: every tile its own run (Nt requests of 32 datums per row)
-double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm);
+// NAT27: bank = false leaves out the busiest-GDDR-bank term (NoC0 row writers)
+double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, double f, bool perm,
+                           bool bank = true);
 // NAT21 (DESIGN.md 2.82 "Price"): a request's share of the busiest GDDR bank, ns, when the writing regions' first tile
 // rows are in flight together (2D: one per block row; 1D 1): each datum row's page (one row of a bank pair per 8 KB)
 // split in its segments (perm: one per tile; else per column block), counted per GDDR bank (noc::gddr::touched). A bank
