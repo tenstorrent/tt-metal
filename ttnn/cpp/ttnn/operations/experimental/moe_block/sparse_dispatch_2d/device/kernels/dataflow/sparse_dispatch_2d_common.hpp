@@ -6,47 +6,109 @@
 // args (sparse_dispatch_2d_names.hpp):
 //   mesh_rows, mesh_columns    mesh rows / columns
 //   rows_per_chip              own rows a chip
-//   last_generation            (C - 1) + (R - 1) - 1: the last END generation
+//   x_hops, y_hops         longest arm for each axis
 //   route_words                route words per own row (1: mask | order << 16 | link << 17;
 //                              2: mask, order | link << 1)
 //   wrap_x, wrap_y             0 / 1: the axis is a ring
-// and the two ring span tables as defines (comma lists, which initialise the arrays below):
-//   SPARSE_DISPATCH_XRING, SPARSE_DISPATCH_YRING   ring_table(C, wrap_x), ring_table(R, wrap_y)
+// The two compact ring tables precede the tensor accessors in the positional arguments.
 //
-// Manifest entries are 16 bytes: word 0 = slot, hops left, generation, order (or END and the generation), word 1 = the
+// Manifest entries are 16 bytes: word 0 = slot, hops left, order (or END and phase), word 1 = the
 // destination mask (sparse_dispatch_2d_layout.hpp has the fields). A port core's semaphore words (`words`, 16 B apart):
 // the rings' three entry counters, then the neighbour fence's ready word.
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/sparse_dispatch_2d_layout.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/sparse_dispatch_2d_names.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/kernels/sparse_dispatch_2d_transport.hpp"
 
 namespace sparse_dispatch {
+constexpr uint32_t x_hops = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kXHops);
+constexpr uint32_t y_hops = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kYHops);
+constexpr bool WRAP_X = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapX) != 0;
+constexpr bool WRAP_Y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapY) != 0;
+constexpr uint32_t worker_x = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerX);
+constexpr uint32_t worker_y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWorkerY);
+static_assert(waves <= codec::kMaxWaves && worker_pages <= codec::kMaxPages && wire <= NOC_MAX_BURST_SIZE);
 
-namespace lay = sparse_dispatch_2d_layout;
+constexpr uint32_t relay_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelaySem);
+constexpr uint32_t relay_read_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRelayReadSem);
+constexpr uint32_t wave_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWaveSem);
+constexpr uint32_t wave_read_sem = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWaveReadSem);
+
+// One semaphore per owner wave in the first two contiguous worker columns.
+FORCE_INLINE uint64_t wave_counter(uint32_t wave) {
+    return get_noc_addr(worker_x + wave / relay::kHeight, worker_y + wave % relay::kHeight, get_semaphore(wave_sem));
+}
+
+// Encoder and destination use the same worker permutation. Each worker holds only
+// complete waves, one landing page per (source chip, wave, piece).
+FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, uint32_t piece, uint32_t row_offset) {
+    // Manifest slots retain the full chip stride. Only L1 pages are pass-relative.
+    const uint32_t t = slot % S - row_offset;
+    const uint32_t worker = t % relay::kWorkers;
+    const uint32_t x = relay::x(worker);
+    const uint32_t wave = t / relay::kWorkers;
+    // Owner pages immediately follow the landing pages in the same arena.
+    const uint32_t page = (local ? worker_pages : (slot / S) * waves) + wave;
+    return get_noc_addr(
+        worker_x + relay::virtual_x_offset(x),
+        worker_y + relay::y(worker),
+        base + (page * pieces + piece) * landing_stride);
+}
+// Use distinct workers for readiness and completion. All counters accumulate across passes.
+// A sender cannot start the next peer handshake before every local landing area is clear.
+FORCE_INLINE uint64_t ready_counter() { return get_noc_addr(worker_x, worker_y + 1, get_semaphore(relay_sem)); }
+FORCE_INLINE uint64_t relay_counter() { return get_noc_addr(worker_x, worker_y, get_semaphore(relay_sem)); }
+
+FORCE_INLINE uint32_t poll_counter() {
+    noc_async_read_barrier();
+    invalidate_l1_cache();
+    return *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(relay_read_sem));
+}
+
+// Each packet arrives through four independently ordered 16-byte NoC streams.
+// The final bytes are BFP8_b mantissas. The packer always encodes zero
+// magnitude with a clear sign, so 0x80 cannot occur in a complete packet.
+constexpr uint32_t kEmptyWord = 0x80808080u;
+constexpr uint32_t kNocStreams = 4;
+constexpr uint32_t kStreamBytes = 16;
+constexpr uint32_t kStreamWords = kStreamBytes / sizeof(uint32_t);
+FORCE_INLINE volatile tt_l1_ptr uint32_t* last_words(uint32_t src) {
+    const uint32_t last_beat = src + wire - kNocStreams * kStreamBytes;
+    return reinterpret_cast<volatile tt_l1_ptr uint32_t*>(last_beat + kStreamBytes - sizeof(uint32_t));
+}
+FORCE_INLINE bool complete_piece(uint32_t src) {
+    // Keep the four polls explicit. The RISC-V compiler leaves a loop on this hot path.
+    static_assert(kNocStreams == 4);
+    auto* p = last_words(src);
+    return p[0] != kEmptyWord && p[kStreamWords] != kEmptyWord && p[2 * kStreamWords] != kEmptyWord &&
+           p[3 * kStreamWords] != kEmptyWord;
+}
 
 // A port core of another chip only (one program for the mesh, common/chip_program.hpp): the reader's direction arg
 // or the sender's ready x is this, and the kernel returns.
 constexpr uint32_t IDLE_PORT = lay::kIdlePort;
 
-constexpr uint32_t R = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMeshRows);
-constexpr uint32_t C = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kMeshColumns);
-constexpr uint32_t S = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRowsPerChip);
-constexpr uint32_t GMAX = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kLastGeneration);
-constexpr bool WRAP_X = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapX) != 0;
-constexpr bool WRAP_Y = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kWrapY) != 0;
 // ring spans by the destination mask rotated to the position (a ring looks the same from every chip: 2^n x 2 bytes, not
 // n x 2^n x 2, which an 8-ring would put at 4 KB of the RISC's local memory); a line's span needs no table
-constexpr uint8_t XRING[WRAP_X ? (1u << C) * 2 : 1] = {SPARSE_DISPATCH_XRING};
-constexpr uint8_t YRING[WRAP_Y ? (1u << R) * 2 : 1] = {SPARSE_DISPATCH_YRING};
+template <uint32_t size>
+constexpr auto read_ring(uint32_t offset) {
+    std::array<uint8_t, size> table{};
+    for (uint32_t i = 0; i < size; ++i) {
+        table[i] = kernel_compile_time_args[offset + i];
+    }
+    return table;
+}
+constexpr auto XRING = read_ring<WRAP_X ? (2u << C) : 1>(0);
+constexpr auto YRING = read_ring<WRAP_Y ? (2u << R) : 1>(XRING.size());
+constexpr uint32_t accessor_offset = XRING.size() + YRING.size();
 constexpr uint32_t END = lay::kEndBit;
 constexpr uint32_t SKIP = lay::kSkipBit;
 constexpr uint32_t META_WORDS = lay::kEntryWords;
-constexpr uint32_t SEM_STRIDE = 16;  // bytes between the semaphore words
-constexpr uint32_t READY_SEM = 3;    // the fence's ready word (after the three ring counters)
+constexpr uint32_t SEM_STRIDE = lay::kSemaphoreStride;  // bytes between the semaphore words
+constexpr uint32_t READY_SEM = lay::kStreamCount;       // the fence's ready word (after the three ring counters)
 
 constexpr uint32_t RW = get_named_compile_time_arg_val(sparse_dispatch_2d_names::kRouteWords);
 FORCE_INLINE uint32_t route_mask(const uint32_t* w, uint32_t t) {
@@ -70,8 +132,12 @@ FORCE_INLINE uint32_t span_of(const uint8_t* ring, uint32_t pos, uint32_t m, uin
         return lay::span_byte(hi > pos ? hi - pos : 0, lo < pos ? pos - lo : 0);
     }
 }
-FORCE_INLINE uint32_t xspan(uint32_t pos, uint32_t cm, uint32_t t) { return span_of<C, WRAP_X>(XRING, pos, cm, t); }
-FORCE_INLINE uint32_t yspan(uint32_t pos, uint32_t rm, uint32_t t) { return span_of<R, WRAP_Y>(YRING, pos, rm, t); }
+FORCE_INLINE uint32_t xspan(uint32_t pos, uint32_t cm, uint32_t t) {
+    return span_of<C, WRAP_X>(XRING.data(), pos, cm, t);
+}
+FORCE_INLINE uint32_t yspan(uint32_t pos, uint32_t rm, uint32_t t) {
+    return span_of<R, WRAP_Y>(YRING.data(), pos, rm, t);
+}
 // columns holding a destination (any row)
 FORCE_INLINE uint32_t cols_of(uint32_t m) {
     uint32_t cm = 0;
