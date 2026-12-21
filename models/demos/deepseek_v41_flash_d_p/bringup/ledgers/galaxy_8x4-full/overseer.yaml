@@ -1816,6 +1816,44 @@ notes:
     (the copy on 4 cores). The gather engine uses 4 cores for its collectives on purpose, overlapped with matmuls. Brief
     corrected: first find WHERE the +3 ms goes with a per-op profile, then fix that. Keep your edits only if the profile
     supports them.'
+- id: OV-174
+  tasks:
+  - SR.1
+  status: open
+  t: '2026-12-21T16:32:01'
+  text: 'The overseer stopped attempt 3 (fix): Owner 2026-12-21, read this first: a read-convert-write of the same rows
+    cannot be slower than a plain copy of them, so if the 4-bit path is slower than the 16-bit one, something in the new
+    path is wrong; find what. And the copy should not exist at all: the owned send and the gather engine read the records
+    straight from the served cache. Do not add any core-count rule or threshold, and do not change anything that already
+    works (the gather engine''s 4-core collectives overlapped with matmuls stay as they are). Continue from your edits.'
+- id: OV-175
+  tasks:
+  - SR.1
+  status: open
+  t: '2026-12-21T17:37:15'
+  text: 'The overseer stopped attempt 4 (fix): Overseer test review (keep both gather tests; your fix stands): add ONE case
+    to tests/test_compress_kv_served.py (mesh, no model load) that calls page_copy_many directly against a torch reference,
+    for grid=None (the other callers: attention window carry, compressor rotation) AND the new grid: n=1; totals 1, 7, 33
+    rows (fewer than the cores); 3 segments of 1, 31 and 100 rows; grid (12, 10) and a gather-hide region''s (x, y) from
+    dm_grid. Bytes must match exactly on every chip. Then finish as before (your probe numbers are kept).'
+- id: OV-176
+  tasks:
+  - SR.1
+  status: open
+  t: '2026-12-21T19:20:43'
+  text: 'The overseer stopped attempt 5 (fix): Overseer: stop measuring. Your remaining job is ONLY OV-175''s page_copy_many
+    case in tests/test_compress_kv_served.py (run that unit once), fix the known_issues link the orchestrator flagged (DS41-598
+    points at a missing section of known_issues_detail.md), then finish. No ladders, no new perf tests (delete tests/perf/test_sr1_ladder_ops.py
+    if you added it): the thorough 4-bit vs 16-bit measurement is task SR.2, right after you. Your measured fix numbers
+    stay in your report.'
+- id: OV-177
+  tasks:
+  - SR.1
+  status: open
+  t: '2026-12-21T19:36:36'
+  text: 'The overseer stopped attempt 7 (fix): Overseer: the gate failure was mine, not your code: test_long_paths_forced_reference
+    needs all 40 layers and the gate ran it under the serving load (DECODER_SKIP=decode -> SERVING_LOAD=prefill since DL.1).
+    I fix the gate and run only the remaining units. Do nothing.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
