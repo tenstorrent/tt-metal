@@ -68,3 +68,21 @@ constexpr bool llk_int32_cbs(const T (&formats)[n]) {
 }
 
 }  // namespace ckernel
+
+namespace ckernel {
+
+/**
+ * @brief Whether any CB of the kernel holds integer data: Int32, UInt32, UInt16, UInt8 or Int8.
+ */
+template <std::size_t n, typename T>
+constexpr bool llk_int_cbs(const T (&formats)[n]) {
+    for (std::size_t i = 0; i < n; i++) {
+        if (llk_int32_format(formats[i]) || llk_format_is(formats[i], DataFormat::UInt16) ||
+            llk_format_is(formats[i], DataFormat::UInt8) || llk_format_is(formats[i], DataFormat::Int8)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+}  // namespace ckernel
