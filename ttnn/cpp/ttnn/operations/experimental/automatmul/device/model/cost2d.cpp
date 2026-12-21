@@ -6428,21 +6428,20 @@ std::optional<std::pair<double, Chunk>> plan_batched(
                                 }
                             }
                             // PV2: the pipe on column-major cores only (where it was measured); not row-major
-                            // PV6 (DESIGN 2.107): on row-major cores the NoC-swap twins (the same reads on the other
-                            // NoCs, BL1_N0) are decided by the measured order, not by the bound: the heavier reader on
-                            // NoC0 (SPLIT: the in0 RISC, activation + odd tiles, on NoC0 = 23 over 7; TT2: the in1 RISC
-                            // on NoC0 = 3 over 19). Every measured twin pair goes that way (GDN B384 Galaxy 299379,
-                            // stamped: 23 / 7 0.914 fp32, 0.957 bf16; 3 / 19 0.972; P V, QB2 L1SAT probes: 0.41-0.77),
-                            // while the bound priced GDN's 7 2.0 % under 23: it puts the same flows on swapped
-                            // NoCs and separates them only to within its own accuracy. Zones (299379, fp32): the in0
-                            // RISC's half binds SPLIT's block (the in1 RISC waits for it 6554 cycles per core with it on
-                            // NoC1, 3910 on NoC0; its own barrier 12686 vs 10152); on row-major cores NoC1's last leg
-                            // runs along the reader's row, 12 readers wide, NoC0's down its column, 8 deep (NWT-3b)
+                            // PV6 (DESIGN 2.107): on row-major cores SPLIT's NoC-swap twins (the same reads on the
+                            // other NoCs, BL1_N0) are decided by the measured order, not by the bound: the in0 RISC's
+                            // half (the activation and the odd tiles, the heavier) binds SPLIT's block and runs faster
+                            // on NoC0, so 23 over 7. Every measured pair goes that way (GDN B384 Galaxy, stamped: 23 /
+                            // 7 0.914 fp32, 0.957 bf16, 299379; P V, QB2 L1SAT probes 0.50 / 0.77), while the bound
+                            // priced GDN's 7 2.0 % under 23: it puts the same flows on swapped NoCs and separates them
+                            // only to within its own accuracy. Zones (299379, fp32, per core): the in1 RISC waits for
+                            // the in0 RISC's half 6554 cycles with it on NoC1, 3910 on NoC0; its barrier 12686 vs
+                            // 10152; the even half the same on either NoC. (TT2's twins 3 / 19 stay priced: QB2 Q K^T 8
+                            // heads S 256 d 64 without 19 measured 1.019 on a Galaxy die, 299474.)
                             int k = 0;
                             for (int i = 0; i < nv; ++i) {
                                 const uint32_t w = vs[i];
-                                const bool twin_out = !(w & BL1_COL) && (((w & BL1_SPLIT) && !(w & BL1_N0)) ||
-                                                                         (!(w & BL1_SPLIT) && (w & BL1_TT2) && (w & BL1_N0)));
+                                const bool twin_out = !(w & BL1_COL) && (w & BL1_SPLIT) && !(w & BL1_N0);
                                 if (!twin_out && ((w & (BL1_TT2 | BL1_SPLIT)) || (w & BL1_COL))) {
                                     vs[k++] = w;
                                 }
