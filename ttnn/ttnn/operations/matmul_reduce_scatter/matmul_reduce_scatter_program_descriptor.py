@@ -159,7 +159,8 @@ RING, LINE = "RING", "LINE"
 
 # Private knob pins for perf work: keys "C", "kb", "orientation", "a_mode", "w_mode", "sender_placement",
 # "round_tiles", "async_mcast", "d_stage", "port_read_depth", "stage_batch", "flush_group", "port_rows", "port_noc",
-# "line_order", "dest_sync", "line_rotate", "d_fin", "l1_acc", "pack".
+# "line_order", "dest_sync", "line_rotate", "d_fin", "l1_acc", "pack",
+# "kb_rule".
 _PLAN_OVERRIDES: dict = {}
 # perf work only: TT_MRS_OVERRIDES='{"C": 1}' pins knobs from the environment (merged in at import)
 _PLAN_OVERRIDES.update(json.loads(os.environ.get("TT_MRS_OVERRIDES") or "{}"))
@@ -476,6 +477,9 @@ def _choose_residency(plan, schedule):
     return False
 
 
+KB_SPLIT_C1 = True  # see _tune_plan
+
+
 def _tune_plan(plan, schedule):
     """Two measured refinements on top of the largest K-block that fits (eval/ccl_perf, fastest chip, LoudBox 1x4,
     2026-12-15/16; each change only where it keeps the plan inside the L1 budget):
@@ -492,6 +496,22 @@ def _tune_plan(plan, schedule):
         kb = plan.kb
         half = max(d for d in range(1, plan.Kt // 2 + 1) if plan.Kt % d == 0)
         if not _with_modes(plan, schedule, plan.a_mode, plan.w_mode, half):
+            _with_modes(plan, schedule, plan.a_mode, plan.w_mode, kb)
+    # Ring, one chunk (an item is a whole owner block), two K-blocks, >= 6 output tiles per core: four K-blocks.
+    # The first matmul waits for a whole first window and C = 1 has no smaller item to hide it; with packer L1 acc
+    # the extra boundaries are cheap. kb / 2 measured (a05u28, 2026-12-21): glm53_dense_ffn_down -5.6%, mimo
+    # mlp_down -6.5%, glm53_o_proj -3.5%, mimo o_proj -2.8%; the same cut where C = 2 or P = 3: +1.6% to +4.4%.
+    if (
+        _PLAN_OVERRIDES.get("kb_rule", KB_SPLIT_C1)
+        and schedule == RING
+        and plan.C == 1
+        and plan.nkb == 2
+        and plan.P >= 6
+        and plan.Kt >= 4
+    ):
+        kb = plan.kb
+        quarter = max(d for d in range(1, plan.kb // 2 + 1) if plan.Kt % d == 0)
+        if not _with_modes(plan, schedule, plan.a_mode, plan.w_mode, quarter):
             _with_modes(plan, schedule, plan.a_mode, plan.w_mode, kb)
     if schedule == LINE and plan.d_fin < LINE_D_FIN:
         d_fin = plan.d_fin
