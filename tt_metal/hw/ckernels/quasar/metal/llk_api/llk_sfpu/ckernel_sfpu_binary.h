@@ -28,8 +28,8 @@ sfpi_inline sfpi::vInt sfpu_binary_magnitude_bits(const sfpi::vFloat x) {
  *
  * @note DIV special cases (IEEE 754 for NaN and inf; zero results are always +0):
  *   - ±0 / ±0, ±inf / ±inf and any NaN operand -> NaN
- *   - x / ±0 and ±inf / x -> ±inf, sign of x XOR sign of the divisor
- *   - x / x -> 1.0 for finite nonzero x (forced exact, regardless of reciprocal rounding)
+ *   - x / ±0 and ±inf / x -> ±inf, sign of the dividend XOR sign of the divisor
+ *   - x / ±x -> ±1.0 for finite nonzero x (forced exact, regardless of reciprocal rounding)
  *   - x / ±inf and ±0 / x -> +0, as in0 * recip(in1) gives (IEEE gives -0 for opposite signs)
  *
  * @tparam APPROXIMATION_MODE: unused, preserved to match the BH metal signature
@@ -84,20 +84,21 @@ inline void calculate_sfpu_binary(
                 constexpr std::int32_t inf_bits = 0x7F800000;
                 const sfpi::vInt mag0 = sfpu_binary_magnitude_bits(in0);
                 const sfpi::vInt mag1 = sfpu_binary_magnitude_bits(in1);
+                const sfpi::vFloat sign = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(in0) ^ sfpi::as<sfpi::vInt>(in1));
 
                 // The reciprocal flushes to ±0 for |in1| >= 2**126, so route an inf dividend here
                 // rather than let inf * recip(in1) become NaN.
                 v_if(mag1 == 0 || mag0 == inf_bits) {
-                    const sfpi::vInt sign = sfpi::as<sfpi::vInt>(in0) ^ sfpi::as<sfpi::vInt>(in1);
-                    result = sfpi::copysgn(
-                        sfpi::vFloat(std::numeric_limits<float>::infinity()), sfpi::as<sfpi::vFloat>(sign));
+                    result = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), sign);
                 }
-                v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
+                // Compare magnitudes so x / -x also takes the shortcut; the sign comes from the operands.
+                v_elseif(mag0 == mag1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), sign); }
                 v_endif;
 
-                // 0 / 0, inf / inf and NaN operands; overrides both shortcuts above. On sign-cleared
-                // magnitudes, (mag0 & mag1) >= inf_bits only when both operands are inf or NaN.
-                v_if((mag0 | mag1) == 0 || (mag0 & mag1) >= inf_bits || mag0 > inf_bits || mag1 > inf_bits) {
+                // 0 / 0, inf / inf and NaN operands; overrides both shortcuts above. vInt min_max compares
+                // as two's complement on Quasar, so a denormal magnitude sorts above 0 and a NaN above inf.
+                const auto [mag_lo, mag_hi] = sfpi::min_max(mag0, mag1);
+                v_if(mag_hi == 0 || mag_lo >= inf_bits || mag_hi > inf_bits) {
                     result = std::numeric_limits<float>::quiet_NaN();
                 }
                 v_endif;

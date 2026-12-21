@@ -123,7 +123,7 @@ def _run_sfpu_binary_llk_golden(
     ``prepare_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop)``
     returns ``(src_A, tile_cnt_A, src_B)``; both operands live in ``src_A`` at
     tiles ``src0_idx`` / ``src1_idx``. ``post_check(res_tensor)`` is an optional
-    extra assertion (e.g. div's NaN, ±inf, +0 and x/x special-case lanes). ``broadcast_type``
+    extra assertion (e.g. div's NaN, ±inf, +0 and x/±x special-case lanes). ``broadcast_type``
     broadcasts the ``src1_idx`` tile in the golden.
     """
     src0_idx, src1_idx, dst_idx = tile_indices
@@ -396,6 +396,8 @@ _DIV_SPECIAL_CASE_LANES = [
     (25, 1.5, -_INF, "zero"),
     (26, 0.0, -1.5, "zero"),
     (27, -0.0, 1.5, "zero"),
+    # x / -x takes the exact-quotient shortcut too; only the sign differs from x / x.
+    (28, 2.7, -2.7, "neg_one"),
 ]
 
 
@@ -459,8 +461,9 @@ _DIV_SPECIAL_CASE_CHECKS = {
     "neg_inf": lambda v: v == -_INF,
     # Every zero quotient is +0, IEEE's -0 for opposite signs included: SFPMUL adds +0.0.
     "zero": lambda v: v == 0.0 and math.copysign(1.0, v) > 0,
-    # The x/x branch forces an exact 1.0 regardless of reciprocal rounding.
+    # The x/±x branch forces an exact ±1.0 regardless of reciprocal rounding.
     "one": lambda v: v == 1.0,
+    "neg_one": lambda v: v == -1.0,
 }
 
 
