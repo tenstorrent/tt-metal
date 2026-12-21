@@ -265,8 +265,21 @@ double pack_sub_cycles(int64_t tiles, bool dst16);
 // FIT2 piece 13: the 1-tile FASTBLK block at its stamped 95 by default (2D_CBLK unset / "0"): alone it moves two picks,
 // both measured faster (Galaxy tra_m128_k4096 prep 1 x 1 -> 1 x 3 pad, exabox 290811: 25.881 -> 25.766 us; QB2
 // trb_m1024 in place 1 x 1 pcn 5 -> 1 x 3 pcn 6, 290810 d0: 155.23 -> 154.57); "old" prices it at MEAS_cp s10's 60 too
-bool cblk_measured() { return debug::get_or("2D_CBLK", "0") == "1"; }
-double cblk_fb1() { return debug::get_or("2D_CBLK", "0") == "old" ? C::C_BLK_FB_1_OLD : C::C_BLK_FB_1; }
+// NOB1 (DESIGN.md 2.110, planning time): 2D_CBLK read once per debug::set generation, per thread (as out_links); the
+// grid bounds called these per grid (a hook map lookup each)
+namespace {
+const std::string& cblk_hook() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local std::string v;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        v = debug::get_or("2D_CBLK", "0");
+        gen = g;
+    }
+    return v;
+}
+}  // namespace
+bool cblk_measured() { return cblk_hook() == "1"; }
+double cblk_fb1() { return cblk_hook() == "old" ? C::C_BLK_FB_1_OLD : C::C_BLK_FB_1; }
 double rem_switch() { return cblk_measured() ? C::C_REM_SWITCH : C::C_REM_SWITCH_OLD; }
 // the least FASTBLK block over subblock sizes (the lower bounds' c_blk)
 double cblk_fb_min() {
@@ -356,7 +369,15 @@ double unpack_pair_cycles(int64_t sh, int64_t sw, uint32_t w_tb, bool mmb) {
 }
 // HELD (coordinator, 2026-12-18): default off; debug hook 2D_BLKMAX=1 opts in (A / B). It lands jointly with the misses
 // the old constants carried (DESIGN.md section 4 FIT4-1)
-bool blkmax_enabled() { return debug::get_or("2D_BLKMAX", "") == "1"; }
+bool blkmax_enabled() {  // (NOB1: read once per debug::set generation, per thread)
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = false;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_BLKMAX", "") == "1";
+        gen = g;
+    }
+    return on;
+}
 bool cmo_enabled();
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
                    bool mmb, uint32_t th, int64_t tw);
@@ -4460,6 +4481,7 @@ ForceFilter force_filter() {
 
 std::vector<Grid> grids_of(int64_t Mt, int64_t Nt, std::pair<uint32_t, uint32_t> grid, const CandKw& kw) {
     std::vector<Grid> out;
+    out.reserve(size_t(2) * std::max<uint32_t>(1, kw.nob) * std::max<uint32_t>(1, kw.nobw) * grid.first * grid.second);
     const std::vector<bool> orients = kw.tr_only ? std::vector<bool>{true} : (kw.tr ? std::vector<bool>{false, true}
                                                                                    : std::vector<bool>{false});
     uint32_t order = 0;
@@ -4756,14 +4778,33 @@ struct GridLB {
     }
 };
 
-GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const std::string& fid, const Io& io,
-               uint32_t w_tb, const CandKw& kw, const Grid& G, int64_t Nt_full, int64_t nt0, uint32_t perm, bool dst16,
-               const std::vector<int64_t>& kdivs, const std::vector<double>& knots, const std::vector<double>& knot_k) {
-    GridLB b;
-    const int64_t pcm = G.pcm, pcn = G.pcn;
-    const int64_t nob = G.nob * G.nobw;
-    const int64_t nbx = cdiv(Nt, pcn * G.nobw), nby = cdiv(Mt, pcm * G.nob);
-    const int64_t cores = nbx * nby;
+// NOB1 (DESIGN.md 2.110, planning time): the grid bound's per-block part. The subblocks' least pair cycles at the
+// largest K block, the block count, the reload and the duty-weighted busy cycles per core depend on the block (pcm, pcn)
+// and the chunk's width (its last block's columns) only, not on the grid's core counts, orientation or output blocks.
+// One plan call (both nob passes, every chunk shape) computes each once (PcMemo, keyed (Nt, pcm, pcn); everything else
+// they read is fixed for the call: Kt, dtype, fidelity, w_tb, the candidate filters, dst16). Same values, bit for bit.
+struct PcPart {
+    bool none = true;  // no configuration (no subblock, or no K block under the cap)
+    int64_t nb_lo = 1;
+    double cyc = 0.0, rl = 0.0, g = 0.0;
+};
+struct PcMemo {
+    std::unordered_map<uint64_t, PcPart> m;
+};
+// the grid bounds' call-wide constants (debug hooks and the contour's activity weights), read once per chunk shape
+// instead of once per grid (NOB1; the same values)
+struct LbConst {
+    bool blkmax = false;
+    double fb_min = 0.0, iss0pg = 0.0, in0k = 1.0, kd = 0.0, kn = 0.0;
+    explicit LbConst(const CandKw& kw)
+        : blkmax(blkmax_enabled()), fb_min(cblk_fb_min()), iss0pg(C::C_ISS0_PG()),
+          in0k(clk::in0_k(double(kw.atb) / 1024.0)), kd(clk::k_dram_b()), kn(clk::k_noc_b()) {}
+};
+
+PcPart pc_part(int64_t Kt, int64_t Nt, int64_t pcm, int64_t pcn, const std::string& dt, const std::string& fid,
+               uint32_t w_tb, const CandKw& kw, bool dst16, const std::vector<int64_t>& kdivs,
+               const std::vector<double>& knots, const std::vector<double>& knot_k) {
+    PcPart r;
     const auto subs = grid_subs(pcm, pcn, Nt, fid, kw);
     const int64_t cap = grid_cap(pcm, pcn, Kt);
     int64_t ibw_max = 0;
@@ -4773,12 +4814,9 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
         }
     }
     if (subs.empty() || ibw_max == 0) {
-        return b;  // no configuration
+        return r;  // no configuration
     }
-    b.none = false;
-    b.dt = &dt;
-    b.fid = &fid;
-    b.dst16 = dst16;
+    r.none = false;
     double cyc = std::numeric_limits<double>::infinity();
     for (const auto& so : subs) {
         Cfg c;
@@ -4795,6 +4833,55 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
         }
         cyc = std::min(cyc, cfg_pair_cycles(dt, c, fid, w_tb, ibw_max));
     }
+    r.cyc = cyc;
+    const int64_t nb_lo = Kt / ibw_max;
+    r.nb_lo = nb_lo;
+    const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16) : 0.0;
+    r.rl = rl;
+    // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms): the per-core busy cycles at the least duty_k
+    const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (cblk_fb_min() + C::C_NOCW) + rl;
+    const double cc = double(mv_pair_cycles(fid, kw.th, kw.tw) * pcm * pcn * Kt);  // NAT14 / NAT8: th 8 / 16 or tw 16: 8 MVMULs
+    // (TINY4: th < 32: the least over the subblock classes, the configurations' subblocks being unknown here)
+    double g = u_lo * clk::duty_k_th_min(dt, fid, cc / u_lo, kw.th, false);
+    for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
+        const double d = knots[i];
+        if (d > 0 && cc / d > u_lo) {
+            g = std::min(g, (cc / d) * knot_k[i]);
+        }
+    }
+    r.g = g;
+    return r;
+}
+
+GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const std::string& fid, const Io& io,
+               uint32_t w_tb, const CandKw& kw, const Grid& G, int64_t Nt_full, int64_t nt0, uint32_t perm, bool dst16,
+               const std::vector<int64_t>& kdivs, const std::vector<double>& knots, const std::vector<double>& knot_k,
+               PcMemo* memo, const LbConst& K) {
+    GridLB b;
+    const int64_t pcm = G.pcm, pcn = G.pcn;
+    const int64_t nob = G.nob * G.nobw;
+    const int64_t nbx = cdiv(Nt, pcn * G.nobw), nby = cdiv(Mt, pcm * G.nob);
+    const int64_t cores = nbx * nby;
+    PcPart own;
+    const PcPart* pp = &own;
+    if (memo && Nt < (int64_t(1) << 21) && pcm < (int64_t(1) << 21) && pcn < (int64_t(1) << 21)) {
+        const uint64_t key = (uint64_t(Nt) << 42) | (uint64_t(pcm) << 21) | uint64_t(pcn);
+        auto [it, fresh] = memo->m.try_emplace(key);
+        if (fresh) {
+            it->second = pc_part(Kt, Nt, pcm, pcn, dt, fid, w_tb, kw, dst16, kdivs, knots, knot_k);
+        }
+        pp = &it->second;
+    } else {
+        own = pc_part(Kt, Nt, pcm, pcn, dt, fid, w_tb, kw, dst16, kdivs, knots, knot_k);
+    }
+    if (pp->none) {
+        return b;  // no configuration
+    }
+    b.none = false;
+    b.dt = &dt;
+    b.fid = &fid;
+    b.dst16 = dst16;
+    const double cyc = pp->cyc;
     b.cores = cores;
     b.nob = nob;
     b.nby = nby;
@@ -4803,18 +4890,18 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
     b.Kt = Kt;
     b.tr = G.tr;
     b.din = io.din;
-    const int64_t nb_lo = Kt / ibw_max;
+    const int64_t nb_lo = pp->nb_lo;
     b.nb_lo = nb_lo;
-    const double nocw = blkmax_enabled() ? 0.0 : (cores > 1 ? C::C_NOCW : 0.0);  // (FIT4: may hide in the unpack's slack)
-    const double fbm = blkmax_enabled() ? 0.0 : cblk_fb_min();
+    const double nocw = K.blkmax ? 0.0 : (cores > 1 ? C::C_NOCW : 0.0);  // (FIT4: may hide in the unpack's slack)
+    const double fbm = K.blkmax ? 0.0 : K.fb_min;
     const double tra = kw.tra ? tra_pass_cycles(double(pcm)) : 0.0;
-    const double rl = nb_lo >= 2 ? reload_cycles(pcm * pcn, dst16) : 0.0;
+    const double rl = pp->rl;
     b.comp = double(nob) * (double(Kt * pcm * pcn) * cyc + double(nb_lo) * (fbm + nocw + tra) + rl);
     b.blk = double(pcm * pcn) * cyc + fbm + nocw + tra;
     b.atb = double(kw.atb);
     b.L0 = io.din ? C::L_PAGE_DRAM : C::L_PAGE_L1;
     b.cap0 = in0_cap_bclk(nby, G.tr);
-    b.iss0pg = C::C_ISS0_PG();
+    b.iss0pg = K.iss0pg;
     const int64_t cover = kw.il ? std::numeric_limits<int64_t>::max() : (perm ? 8 * int64_t(perm) : Nt_full);
     int64_t wsum = 0, wmax = 0;
     for (int64_t x = 0; x < nbx; ++x) {
@@ -4831,26 +4918,17 @@ GridLB grid_lb(int64_t Mt, int64_t Kt, int64_t Nt, const std::string& dt, const 
         b.s1_mc = double(nb_lo) * C::MC_COL_A +
                   double(Kt * pcn * w_tb) / 16384 * (C::MC_COL_PKT + C::MC_PKT_DEST * double(nby - 1 - 7));
     }
-    // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms)
-    const double u_lo = double(pcm * pcn * Kt) * cyc + double(nb_lo) * (cblk_fb_min() + C::C_NOCW) + rl;
-    const double cc = double(mv_pair_cycles(fid, kw.th, kw.tw) * pcm * pcn * Kt);  // NAT14 / NAT8: th 8 / 16 or tw 16: 8 MVMULs
-    // (TINY4: th < 32: the least over the subblock classes, the configurations' subblocks being unknown here)
-    double g = u_lo * clk::duty_k_th_min(dt, fid, cc / u_lo, kw.th, false);
-    for (size_t i = 0; i < knots.size(); ++i) {  // (P7: duty_k at the knots once per chunk shape: knot_k)
-        const double d = knots[i];
-        if (d > 0 && cc / d > u_lo) {
-            g = std::min(g, (cc / d) * knot_k[i]);
-        }
-    }
+    // busy_lo (lower_bound's busy: nob kernel_busy + the grid's byte terms; g: pc_part's per-core busy cycles)
+    const double g = pp->g;
     const int64_t nobm = G.nob, nobw = G.nobw;
     const double osc = kw.oscale;
     const double A_b = double(nobw * Mt * Kt) * b.atb, W_b = double(nobm * Kt * Nt * w_tb),
                  O_b = double(Mt * Nt * 2048) * osc;
     const bool din = io.din, dout = io.dout;
-    const double gk = g * clk::in0_k(b.atb / 1024.0);  // CAL2 (own statement: the sum below keeps its form)
+    const double gk = g * K.in0k;  // CAL2 (own statement: the sum below keeps its form)
     b.busy_lo = double(nob) * double(cores) * gk +
-                clk::k_dram_b() * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
-                clk::k_noc_b() * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
+                K.kd * ((kw.l1b ? 0.0 : W_b) + (din ? A_b : 0.0) + (dout ? O_b : 0.0)) +
+                K.kn * ((nbx > 1 ? A_b : 0.0) + (nby > 1 ? W_b : 0.0) + (din ? 0.0 : A_b) +
                                     (dout ? 0.0 : O_b) + (kw.l1b ? W_b : 0.0));
     b.busy_lo *= 1.0 - 1e-9;
     return b;
@@ -4880,7 +4958,7 @@ struct ChunkState {
     const CandKw* kw;
     ForceFilter ff;
     std::vector<int64_t> kdivs;
-    std::vector<Grid> grids;  // by (gb, order)
+    std::vector<Grid> grids;  // in grids_of's order (NOB1: visited in bound order through at())
     std::vector<GridLB> glb;
     std::vector<double> gbc;                 // the clocked grid bound (NaN: not computed yet)
     std::vector<std::vector<Ent>> ents;      // per grid, by (lb, j); empty until expanded
@@ -4888,9 +4966,11 @@ struct ChunkState {
     std::vector<std::unique_ptr<LbGrid>> lbg;  // P7: per expanded grid, its bound terms
     double gb_min = std::numeric_limits<double>::infinity();
     std::optional<double> lb_min;
+    bool sorted = false;
+    // memo: the plan call's per-block bound parts (NOB1, pc_part); nullptr: computed here
     ChunkState(int64_t Mt_, int64_t Kt_, int64_t Nt_, const std::string& dtype_, const std::string& fid_, Io io_,
                std::pair<uint32_t, uint32_t> grid, uint32_t budget_, uint32_t w_tb_, int64_t Nt_full_, int64_t nt0_,
-               const CandKw& kw_)
+               const CandKw& kw_, PcMemo* memo = nullptr)
         : Mt(Mt_), Kt(Kt_), Nt(Nt_), Nt_full(Nt_full_ ? Nt_full_ : Nt_), nt0(nt0_), dtype(dtype_), fid(fid_), io(io_),
           w_tb(w_tb_), budget(budget_), kw(&kw_), ff(force_filter()), kdivs(divs(Kt_)) {
         grids = grids_of(Mt, Nt, grid, kw_);
@@ -4901,27 +4981,45 @@ struct ChunkState {
         for (double d : knots) {
             knot_k.push_back(d > 0 ? clk::duty_k_th_min(dt_eff, fid, d, kw_.th, false) : 0.0);
         }
-        std::vector<GridLB> lbs;
-        lbs.reserve(grids.size());
+        glb.reserve(grids.size());
+        const LbConst lk(kw_);
         for (auto& G : grids) {
-            lbs.push_back(
-                grid_lb(Mt, Kt, Nt, dt_eff, fid, io, w_tb, kw_, G, Nt_full, nt0, perm, kw_.dst16, kdivs, knots, knot_k));
-            G.gb = lbs.back().unclocked();
+            glb.push_back(grid_lb(Mt, Kt, Nt, dt_eff, fid, io, w_tb, kw_, G, Nt_full, nt0, perm, kw_.dst16, kdivs, knots,
+                                  knot_k, memo, lk));
+            G.gb = glb.back().unclocked();
             gb_min = std::min(gb_min, G.gb);
         }
-        std::vector<size_t> idx(grids.size());
-        std::iota(idx.begin(), idx.end(), 0);
-        std::stable_sort(idx.begin(), idx.end(), [&](size_t a, size_t b) { return grids[a].gb < grids[b].gb; });
-        std::vector<Grid> g2;
-        for (size_t i : idx) {
-            g2.push_back(grids[i]);
-            glb.push_back(std::move(lbs[i]));
+    }
+    // NOB1 (DESIGN.md 2.110, planning time): the grids are visited in the order of their bound, (gb, place in grids_of)
+    // (the former stable sort's order), produced lazily: a heap is built on the first use past gb_min (a split rejected
+    // on its chunks' gb_min never orders them) and popped as far as a walk reaches (most stop after a few grids). A
+    // grid's index g stays its place in grids_of; at(pos) is the grid at position pos of the order.
+    std::vector<uint32_t> ord;                     // the order's positions popped so far
+    std::vector<std::pair<double, uint32_t>> hp;  // the rest, a min-heap on (gb, index)
+    static bool hp_after(const std::pair<double, uint32_t>& a, const std::pair<double, uint32_t>& b) { return a > b; }
+    void sort_grids() {
+        if (sorted) {
+            return;
         }
-        grids.swap(g2);
+        sorted = true;
+        hp.resize(grids.size());
+        for (size_t i = 0; i < grids.size(); ++i) {
+            hp[i] = {grids[i].gb, uint32_t(i)};
+        }
+        std::make_heap(hp.begin(), hp.end(), hp_after);
+        ord.reserve(std::min<size_t>(grids.size(), 64));
         gbc.assign(grids.size(), std::numeric_limits<double>::quiet_NaN());
         ents.resize(grids.size());
         expanded.assign(grids.size(), 0);
         lbg.resize(grids.size());
+    }
+    size_t at(size_t pos) {  // (pos < grids.size(); after sort_grids)
+        while (ord.size() <= pos) {
+            std::pop_heap(hp.begin(), hp.end(), hp_after);
+            ord.push_back(hp.back().second);
+            hp.pop_back();
+        }
+        return ord[pos];
     }
     double clocked_bound(size_t g) {
         if (std::isnan(gbc[g])) {
@@ -4971,10 +5069,11 @@ struct ChunkState {
     // the least bound of all configurations (bounded_candidates' first); nullopt: none
     std::optional<double> min_lb() {
         if (!lb_min) {
+            sort_grids();
             double m = std::numeric_limits<double>::infinity();
             bool any = false;
-            for (size_t g = 0; g < grids.size() && grids[g].gb <= m; ++g) {
-                const auto& es = expand(g);
+            for (size_t pos = 0; pos < grids.size() && grids[at(pos)].gb <= m; ++pos) {
+                const auto& es = expand(at(pos));
                 if (!es.empty()) {
                     any = true;
                     m = std::min(m, es.front().lb);
@@ -5008,7 +5107,7 @@ struct Walk {
     bool any = false;
     double last_lb = -std::numeric_limits<double>::infinity();
     uint32_t last_order = 0, last_j = 0;
-    explicit Walk(ChunkState& s) : st(s) {}
+    explicit Walk(ChunkState& s) : st(s) { st.sort_grids(); }
     static bool after(const Head& a, const Head& b) { return std::tie(a.lb, a.order, a.j) > std::tie(b.lb, b.order, b.j); }
     void push(size_t g, size_t p) {
         const auto& es = st.ents[g];
@@ -5022,12 +5121,12 @@ struct Walk {
     const ChunkState::Ent* pop(double thr) {
         for (;;) {
             const double top = heap.empty() ? INF : heap.front().lb;
-            const double ng = next < st.grids.size() ? st.grids[next].gb : INF;
+            const double ng = next < st.grids.size() ? st.grids[st.at(next)].gb : INF;
             if (std::min(top, ng) >= thr) {
                 return nullptr;
             }
             if (next < st.grids.size() && ng <= top) {
-                const size_t g = next++;
+                const size_t g = st.at(next++);
                 if (st.clocked_bound(g) >= thr) {
                     passed.push_back(g);
                 } else {
@@ -5674,7 +5773,7 @@ namespace {
 std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     uint32_t K, uint32_t N, uint32_t M, const std::string& dtype, const std::string& fid, Io io,
     std::pair<uint32_t, uint32_t> grid, uint32_t budget, uint32_t w_tb, std::optional<double> bound, double act_cyc,
-    uint32_t m_mult, const CandKw& kw) {
+    uint32_t m_mult, const CandKw& kw, PcMemo* pc_memo) {
     const int64_t Mt = cdiv(M, 32), Nt = cdiv(N, 32), Kt = K / 32;
     if (Mt % m_mult) {
         return std::nullopt;
@@ -5686,7 +5785,7 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan_one(
     auto state = [&](int64_t mt, int64_t nt, int64_t n0) -> ChunkState& {
         auto& p = states[Key{mt, nt, n0}];
         if (!p) {
-            p = std::make_unique<ChunkState>(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, kw);
+            p = std::make_unique<ChunkState>(mt, Kt, nt, dtype, fid, io, grid, budget, w_tb, Nt, n0, kw, pc_memo);
         }
         return *p;
     };
@@ -5893,14 +5992,33 @@ std::optional<std::pair<double, std::vector<Chunk>>> plan(
     kw.nob = 1;
     kw.nobw = 1;
     kw.nob_min = 1;
-    auto best = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, bound, act_cyc, m_mult, kw);
-    if ((nob > 1 || nobw > 1) && best) {
+    PcMemo memo;  // NOB1: the per-block bound parts, shared by both passes (they differ in nob / nobw / nob_min only)
+    auto best = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, bound, act_cyc, m_mult, kw, &memo);
+    // NOB1 (DESIGN.md 2.110): the nob pass only where the clock is not power-bound: every chunk of the nob-1 best priced at
+    // the firmware floor F_MIN (the 75 W Galaxy), or a pinned clock. There the clock cannot drop for nob's extra traffic
+    // (the weight read nobm x, the activation nobw x), so its priced gain is a time gain (Galaxy 300297: new/old
+    // 0.896-0.991). Above the floor (QB2's TDP-bound clock) the comparison rides on the power model, which misses these
+    // shapes' nob-1 plans (priced 0.91-0.96 GHz, run 0.95-1.17) while it prices the nob plans' clock right: QB2 300296
+    // measured every priced nob gain (2-4 %) as a sustained loss of 0-19 % (§4 NOB1-1).
+    // (debug hook 2D_NOB set: the pass runs wherever the hook offers nob, for A / B on a TDP-bound die)
+    auto power_free = [&](const std::vector<Chunk>& ch) {
+        if (clk::flat_pin() || debug::get("2D_NOB")) {
+            return true;
+        }
+        for (const auto& c : ch) {
+            if (!(c.terms.f <= clk::F_MIN + 1e-9)) {
+                return false;
+            }
+        }
+        return true;
+    };
+    if ((nob > 1 || nobw > 1) && best && power_free(best->second)) {
         if (best->second.size() > 1) {
             CandKw k2 = kw;
             k2.nob = nob;
             k2.nobw = nobw;
             k2.nob_min = 2;
-            auto r = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, best->first, act_cyc, m_mult, k2);
+            auto r = plan_one(K, N, M, dtype, fid, io, grid, budget, w_tb, best->first, act_cyc, m_mult, k2, &memo);
             if (r && r->first < best->first) {
                 best = r;
             }
