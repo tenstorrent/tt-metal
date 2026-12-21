@@ -187,10 +187,14 @@ public:
     // co-owner has nothing to reserve. One needing lockstep buffers is rejected instead.
     MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketConfig& config);
     // Sockets can only be created in sender/receiver pairs.
+    // With fifo_of, the receiver reuses that receiver socket's FIFO: same mesh device, receiver cores and storage, and
+    // a fifo_size no larger than its. Both keep their own config buffers. The caller guarantees the two sockets never
+    // hold pages at the same time.
     static std::pair<MeshSocket, MeshSocket> create_socket_pair(
         const std::shared_ptr<MeshDevice>& sender,
         const std::shared_ptr<MeshDevice>& receiver,
-        const SocketConfig& base_config);
+        const SocketConfig& base_config,
+        const MeshSocket* fifo_of = nullptr);
     // Access the data-buffer associated with the socket on the receiver mesh. Can only be queried for receiver sockets.
     std::shared_ptr<MeshBuffer> get_data_buffer() const;
     // Access the config buffer associated with this socket.
@@ -221,11 +225,16 @@ public:
     auto attribute_values() const { return std::forward_as_tuple(config_, socket_endpoint_type_, fabric_node_id_map_); }
 
 private:
-    // One endpoint of a socket pair.
+    // One endpoint of a socket pair; a receiver may reuse fifo_of's FIFO.
     MeshSocket(
-        const std::shared_ptr<MeshDevice>& device, const SocketConfig& config, SocketEndpoint socket_endpoint_type);
-    // Allocates the config buffer and receiver FIFO.
-    void allocate_buffers(const std::shared_ptr<MeshDevice>& device);
+        const std::shared_ptr<MeshDevice>& device,
+        const SocketConfig& config,
+        SocketEndpoint socket_endpoint_type,
+        const MeshSocket* fifo_of = nullptr);
+    // Allocates the config buffer and receiver FIFO, or takes fifo_of's FIFO.
+    void allocate_buffers(const std::shared_ptr<MeshDevice>& device, const MeshSocket* fifo_of = nullptr);
+    // Takes fifo_of's receiver FIFO instead of allocating one.
+    void share_fifo(const MeshDevice& device, const MeshSocket& fifo_of);
     void process_host_ranks(const tt::tt_fabric::ControlPlane& control_plane);
     void process_mesh_ids(const tt::tt_fabric::ControlPlane& control_plane);
     static SocketConfig populate_mesh_ids(

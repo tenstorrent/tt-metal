@@ -293,26 +293,57 @@ MeshSocket::MeshSocket(const std::shared_ptr<MeshDevice>& device, const SocketCo
 }
 
 MeshSocket::MeshSocket(
-    const std::shared_ptr<MeshDevice>& device, const SocketConfig& config, SocketEndpoint socket_endpoint_type) :
+    const std::shared_ptr<MeshDevice>& device,
+    const SocketConfig& config,
+    SocketEndpoint socket_endpoint_type,
+    const MeshSocket* fifo_of) :
     mesh_device_(device), config_(config), socket_endpoint_type_(socket_endpoint_type) {
-    this->allocate_buffers(device);
+    this->allocate_buffers(device, fifo_of);
 }
 
-void MeshSocket::allocate_buffers(const std::shared_ptr<MeshDevice>& device) {
+void MeshSocket::allocate_buffers(const std::shared_ptr<MeshDevice>& device, const MeshSocket* fifo_of) {
     const bool is_receiver = socket_endpoint_type_ == SocketEndpoint::RECEIVER;
+    TT_FATAL(is_receiver || fifo_of == nullptr, "Only a receiver socket can reuse another socket's FIFO.");
+    if (fifo_of != nullptr) {
+        this->share_fifo(*device, *fifo_of);
+    }
     if (socket_endpoint_on_idle_eth(config_, socket_endpoint_type_)) {
         const MeshCoreCoord endpoint = *socket_endpoint_cores(config_, socket_endpoint_type_).begin();
         idle_eth_config_ = allocate_idle_eth_socket_l1(
             *device, endpoint, socket_config_buffer_size(*device, config_, socket_endpoint_type_));
-        if (is_receiver) {
+        if (is_receiver && fifo_of == nullptr) {
             idle_eth_data_ = allocate_idle_eth_socket_l1(*device, endpoint, config_.socket_mem_config.fifo_size);
         }
         return;
     }
     config_buffer_ = create_socket_config_buffer(device, config_, socket_endpoint_type_);
-    if (is_receiver) {
+    if (is_receiver && fifo_of == nullptr) {
         data_buffer_ = create_socket_data_buffer(device, config_);
     }
+}
+
+void MeshSocket::share_fifo(const MeshDevice& device, const MeshSocket& fifo_of) {
+    const auto& owner_mem_config = fifo_of.config_.socket_mem_config;
+    const auto& mem_config = config_.socket_mem_config;
+    TT_FATAL(
+        fifo_of.socket_endpoint_type_ == SocketEndpoint::RECEIVER && (fifo_of.data_buffer_ || fifo_of.idle_eth_data_),
+        "fifo_of must be a receiver socket that holds a FIFO.");
+    TT_FATAL(fifo_of.mesh_device_.lock().get() == &device, "fifo_of must be on the receiver's mesh device.");
+    TT_FATAL(
+        socket_endpoint_cores(fifo_of.config_, SocketEndpoint::RECEIVER) ==
+            socket_endpoint_cores(config_, SocketEndpoint::RECEIVER),
+        "fifo_of must have the same receiver cores.");
+    TT_FATAL(
+        owner_mem_config.socket_storage_type == mem_config.socket_storage_type &&
+            owner_mem_config.per_core_allocation == mem_config.per_core_allocation,
+        "fifo_of must use the same socket storage and per-core allocation.");
+    TT_FATAL(
+        mem_config.fifo_size <= owner_mem_config.fifo_size,
+        "A {} B FIFO does not fit in fifo_of's {} B FIFO.",
+        mem_config.fifo_size,
+        owner_mem_config.fifo_size);
+    data_buffer_ = fifo_of.data_buffer_;
+    idle_eth_data_ = fifo_of.idle_eth_data_;
 }
 
 void MeshSocket::connect_with_peer(const std::shared_ptr<multihost::DistributedContext>& context) {
@@ -407,7 +438,8 @@ void MeshSocket::connect_with_peer(const std::shared_ptr<multihost::DistributedC
 std::pair<MeshSocket, MeshSocket> MeshSocket::create_socket_pair(
     const std::shared_ptr<MeshDevice>& sender,
     const std::shared_ptr<MeshDevice>& receiver,
-    const SocketConfig& base_config) {
+    const SocketConfig& base_config,
+    const MeshSocket* fifo_of) {
     TT_FATAL(!base_config.socket_connection_config.empty(), "Socket connection config cannot be empty.");
     TT_FATAL(
         &sender->impl().metal_env() == &receiver->impl().metal_env(),
@@ -416,7 +448,7 @@ std::pair<MeshSocket, MeshSocket> MeshSocket::create_socket_pair(
 
     auto config = populate_mesh_ids(sender, receiver, base_config);
     auto sender_socket = MeshSocket(sender, config, SocketEndpoint::SENDER);
-    auto receiver_socket = MeshSocket(receiver, config, SocketEndpoint::RECEIVER);
+    auto receiver_socket = MeshSocket(receiver, config, SocketEndpoint::RECEIVER, fifo_of);
 
     auto send_peer_descriptor = generate_local_endpoint_descriptor(sender_socket);
     auto recv_peer_descriptor = generate_local_endpoint_descriptor(receiver_socket);

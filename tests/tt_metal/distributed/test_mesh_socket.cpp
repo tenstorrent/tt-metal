@@ -766,21 +766,17 @@ void test_single_connection_multi_device_socket(
     EXPECT_EQ(src_vec, recv_data_readback);
 }
 
-// Socket between idle Ethernet cores of md0, md1.
-void test_single_connection_multi_device_socket_on_idle_ethernet(
+// Sends data_size bytes over a socket between idle Ethernet cores of md0, md1.
+void send_over_idle_ethernet_socket(
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md0,
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md1,
-    std::size_t socket_fifo_size,
+    const MeshSocket& send_socket,
+    const MeshSocket& recv_socket,
     std::size_t page_size,
     std::size_t data_size) {
     const MeshCoordinate coord(0, 0);
-    const auto sender_cores = experimental::Device::get_available_idle_ethernet_cores(*md0, coord);
-    const auto recv_cores = experimental::Device::get_available_idle_ethernet_cores(*md1, coord);
-    if (sender_cores.empty() || recv_cores.empty()) {
-        GTEST_SKIP() << "Both devices need an idle Ethernet core";
-    }
-    const CoreCoord sender_core = sender_cores.front();
-    const CoreCoord recv_core = recv_cores.front();
+    const CoreCoord sender_core = send_socket.get_active_cores().front().core_coord;
+    const CoreCoord recv_core = recv_socket.get_active_cores().front().core_coord;
     const CoreCoord recv_data_core(0, 0);
     const auto recv_data_virtual_coord = md1->worker_core_from_logical_core(recv_data_core);
 
@@ -789,11 +785,6 @@ void test_single_connection_multi_device_socket_on_idle_ethernet(
     const auto sender_fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(sender_device->id());
     const auto recv_fabric_node_id =
         control_plane.get_fabric_node_id_from_physical_chip_id(md1->impl().get_device(coord)->id());
-
-    SocketConnection socket_connection(
-        MeshCoreCoord(coord, sender_core, CoreType::ETH), MeshCoreCoord(coord, recv_core, CoreType::ETH));
-    SocketConfig socket_config({socket_connection}, SocketMemoryConfig(BufferType::L1, socket_fifo_size));
-    auto [send_socket, recv_socket] = MeshSocket::create_socket_pair(md0, md1, socket_config);
 
     // Sender pages live in its arena L1.
     const auto sender_data = md0->impl().idle_eth_l1_arena().allocate(
@@ -863,6 +854,59 @@ void test_single_connection_multi_device_socket_on_idle_ethernet(
     std::vector<uint32_t> recv_data_readback;
     ReadShard(md1->mesh_command_queue(0), recv_data_readback, recv_data_buffer, coord);
     EXPECT_EQ(src_vec, recv_data_readback);
+}
+
+// The first available idle Ethernet core of md0 to that of md1, if both have one.
+std::optional<SocketConnection> idle_ethernet_connection(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md0,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md1) {
+    const MeshCoordinate coord(0, 0);
+    const auto sender_cores = experimental::Device::get_available_idle_ethernet_cores(*md0, coord);
+    const auto recv_cores = experimental::Device::get_available_idle_ethernet_cores(*md1, coord);
+    if (sender_cores.empty() || recv_cores.empty()) {
+        return std::nullopt;
+    }
+    return SocketConnection(
+        MeshCoreCoord(coord, sender_cores.front(), CoreType::ETH),
+        MeshCoreCoord(coord, recv_cores.front(), CoreType::ETH));
+}
+
+// Socket between idle Ethernet cores of md0, md1.
+void test_single_connection_multi_device_socket_on_idle_ethernet(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md0,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md1,
+    std::size_t socket_fifo_size,
+    std::size_t page_size,
+    std::size_t data_size) {
+    const auto connection = idle_ethernet_connection(md0, md1);
+    if (!connection) {
+        GTEST_SKIP() << "Both devices need an idle Ethernet core";
+    }
+    SocketConfig socket_config({*connection}, SocketMemoryConfig(BufferType::L1, socket_fifo_size));
+    auto [send_socket, recv_socket] = MeshSocket::create_socket_pair(md0, md1, socket_config);
+    send_over_idle_ethernet_socket(md0, md1, send_socket, recv_socket, page_size, data_size);
+}
+
+// Two sockets into one idle Ethernet receiver FIFO, used one after the other.
+void test_shared_fifo_sockets_on_idle_ethernet(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md0,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md1) {
+    const auto connection = idle_ethernet_connection(md0, md1);
+    if (!connection) {
+        GTEST_SKIP() << "Both devices need an idle Ethernet core";
+    }
+    auto [send_a, recv_a] =
+        MeshSocket::create_socket_pair(md0, md1, SocketConfig({*connection}, SocketMemoryConfig(BufferType::L1, 4096)));
+    auto [send_b, recv_b] = MeshSocket::create_socket_pair(
+        md0, md1, SocketConfig({*connection}, SocketMemoryConfig(BufferType::L1, 1024)), &recv_a);
+    EXPECT_EQ(recv_a.get_data_buffer_address(), recv_b.get_data_buffer_address());
+    EXPECT_NE(recv_a.get_config_buffer_address(), recv_b.get_config_buffer_address());
+    EXPECT_THROW(
+        MeshSocket::create_socket_pair(
+            md0, md1, SocketConfig({*connection}, SocketMemoryConfig(BufferType::L1, 8192)), &recv_a),
+        std::exception);
+    send_over_idle_ethernet_socket(md0, md1, send_a, recv_a, 1088, 9792);
+    send_over_idle_ethernet_socket(md0, md1, send_b, recv_b, 64, 2048);
 }
 
 void test_single_connection_multi_device_socket_with_workers(
@@ -1735,6 +1779,14 @@ void run_single_connection_multi_device_socket_on_idle_ethernet(FixtureT* fixtur
 }
 
 template <typename FixtureT>
+void run_shared_fifo_sockets_on_idle_ethernet(FixtureT* fixture) {
+    auto [coord0, coord1] = get_random_mesh_coordinates(fixture->get_mesh_device()->shape());
+    auto md0 = fixture->get_mesh_device()->create_submesh(MeshShape(1, 1), coord0);
+    auto md1 = fixture->get_mesh_device()->create_submesh(MeshShape(1, 1), coord1);
+    test_shared_fifo_sockets_on_idle_ethernet(md0, md1);
+}
+
+template <typename FixtureT>
 void run_single_connection_multi_device_socket_with_cbs(FixtureT* fixture) {
     constexpr auto tile_size_bytes = tile_size(tt::DataFormat::UInt32);
     auto [coord0, coord1] = get_random_mesh_coordinates(fixture->get_mesh_device()->shape());
@@ -2345,6 +2397,8 @@ TEST_F(IdleEthernetMeshSocketTest, SingleConnectionMultiDeviceSocket) {
     run_single_connection_multi_device_socket_on_idle_ethernet(this);
 }
 
+TEST_F(IdleEthernetMeshSocketTest, SharedFifoSockets) { run_shared_fifo_sockets_on_idle_ethernet(this); }
+
 TEST_F(MeshSocketTest2DFabric, SingleConnectionMultiDeviceSocketWithCBs) {
     run_single_connection_multi_device_socket_with_cbs(this);
 }
@@ -2479,6 +2533,24 @@ TEST_F(MeshSocketTest, PerCoreAllocationRequiresHybridMode) {
     SocketConfig socket_config({connection}, mem_config);
     // Device opened in LOCKSTEP mode => per-core allocation must fail fast.
     EXPECT_THROW(MeshSocket::create_socket_pair(md0, md0, socket_config), std::exception);
+}
+
+TEST_F(MeshSocketTest, SharedFifoReusesReceiverFifo) {
+    auto md0 = mesh_device_->create_submesh(MeshShape(1, 1), MeshCoordinate(0, 0));
+    const MeshCoreCoord sender(MeshCoordinate(0, 0), CoreCoord(0, 0));
+    const MeshCoreCoord receiver(MeshCoordinate(0, 0), CoreCoord(0, 1));
+    auto config = [](const MeshCoreCoord& from, const MeshCoreCoord& to, uint32_t fifo_size) {
+        return SocketConfig({SocketConnection(from, to)}, SocketMemoryConfig(BufferType::L1, fifo_size));
+    };
+    auto [send_a, recv_a] = MeshSocket::create_socket_pair(md0, md0, config(sender, receiver, 2048));
+    auto [send_b, recv_b] = MeshSocket::create_socket_pair(md0, md0, config(sender, receiver, 1024), &recv_a);
+    EXPECT_EQ(recv_a.get_data_buffer_address(), recv_b.get_data_buffer_address());
+    EXPECT_NE(recv_a.get_config_buffer_address(), recv_b.get_config_buffer_address());
+    EXPECT_THROW(MeshSocket::create_socket_pair(md0, md0, config(sender, receiver, 4096), &recv_a), std::exception);
+    const MeshCoreCoord other_receiver(MeshCoordinate(0, 0), CoreCoord(0, 2));
+    EXPECT_THROW(
+        MeshSocket::create_socket_pair(md0, md0, config(sender, other_receiver, 1024), &recv_a), std::exception);
+    EXPECT_THROW(MeshSocket::create_socket_pair(md0, md0, config(sender, receiver, 1024), &send_a), std::exception);
 }
 
 TEST_F(MeshSocketTest, PerCoreAllocationRejectsDramStorage) {

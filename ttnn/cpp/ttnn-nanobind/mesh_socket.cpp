@@ -249,6 +249,7 @@ void py_module(nb::module_& mod) {
         nb::arg("sender_mesh_device"),
         nb::arg("receiver_mesh_device"),
         nb::arg("socket_config"),
+        nb::arg("fifo_of").none() = nb::none(),
         R"doc(
             Create a pair of sockets between two mesh devices.
 
@@ -256,6 +257,9 @@ void py_module(nb::module_& mod) {
                 sender_mesh_device (MeshDevice): The mesh device on which to create the sender socket.
                 receiver_mesh_device (MeshDevice): The mesh device on which to create the receiver socket.
                 socket_config (SocketConfig): The config of the socket pair.
+                fifo_of (MeshSocket, optional): A receiver socket whose FIFO the new receiver reuses. It must be on
+                    the same mesh device and receiver cores, use the same storage and have a FIFO at least as large.
+                    The two sockets must never hold pages at the same time.
 
             Returns:
                 Tuple[MeshSocket, MeshSocket]: The pair of sockets.
