@@ -12,17 +12,20 @@ from transformers import AutoTokenizer
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 
-from .checkpoint import PrefillCheckpoint
 from .engram import EngramLookup
+from .identity import FlashCheckpoint
 from .input import FlashInput
 from .ngram import EngramHasher
 
 
-def checkpoint_hasher(checkpoint: Path) -> EngramHasher:
-    config = json.loads((checkpoint / "inference" / "config.json").read_text())
-    tokenizer = AutoTokenizer.from_pretrained(checkpoint, local_files_only=True)
+def checkpoint_hasher(checkpoint: FlashCheckpoint) -> EngramHasher:
+    config = json.loads((checkpoint.root / "inference" / "config.json").read_text())
+    tokenizer = AutoTokenizer.from_pretrained(checkpoint.root, local_files_only=True)
     hasher = EngramHasher.build(config, tokenizer)
-    if hasher.layer_ids != (1, 14) or hasher.primes.sum(dim=(1, 2)).tolist() != config["engram_num_embeddings"]:
+    if (
+        hasher.layer_ids != tuple(checkpoint.text["engram_layer_ids"])
+        or hasher.primes.sum(dim=(1, 2)).tolist() != checkpoint.text["engram_num_embeddings"]
+    ):
         raise ValueError("Incompatible Flash Engram table geometry")
     return hasher
 
@@ -34,10 +37,10 @@ class FlashFront:
     The first four-stream mix selects stream zero with a read-only one-hot vector.
     """
 
-    def __init__(self, mesh, checkpoint: Path, cache: Path, *, num_users: int, max_seq_len: int):
+    def __init__(self, mesh, checkpoint: FlashCheckpoint, cache: Path, *, num_users: int, max_seq_len: int):
         self.input = FlashInput(mesh, num_users, max_seq_len, serving=True)
-        self.lookup = EngramLookup.from_cache(self.input, checkpoint_hasher(checkpoint), cache)
-        weight = PrefillCheckpoint(checkpoint).load("embed.weight")["embed.weight"]
+        self.lookup = EngramLookup.from_cache(self.input, checkpoint_hasher(checkpoint), cache, checkpoint)
+        weight = checkpoint.load("embed.weight")["embed.weight"]
         if weight.shape[1] != 5120 or weight.dtype != torch.bfloat16:
             raise ValueError("Expected native Flash BF16 embeddings of width 5120")
         self.vocab = weight.shape[0]

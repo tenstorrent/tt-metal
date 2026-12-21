@@ -63,13 +63,15 @@ class PrefillCheckpoint:
     """
 
     def __init__(self, checkpoint_dir: Path):
-        self._root = checkpoint_dir
+        self.root = checkpoint_dir
         config = json.loads((checkpoint_dir / "config.json").read_text())["text_config"]
+        self.text = config
+        self.roles = prefill_roles(config)
         experts = config["n_routed_experts"]
         if type(experts) is not int or experts <= 0:
             raise ValueError("expected a positive n_routed_experts")
         self.names = frozenset(
-            f"layers.{role.layer_id}.{name}" for role in prefill_roles(config) for name in _layer_names(role, experts)
+            f"layers.{role.layer_id}.{name}" for role in self.roles for name in _layer_names(role, experts)
         ) | {"embed.weight"}
 
     def load(self, *names: str) -> dict[str, torch.Tensor]:
@@ -89,7 +91,7 @@ class PrefillCheckpoint:
                 if scale in self.names:
                     partners[name] = scale
 
-        tensors = load_checkpoint_tensors(self._root, [*dict.fromkeys(names), *partners.values()])
+        tensors = load_checkpoint_tensors(self.root, [*dict.fromkeys(names), *partners.values()])
         for weight, scale in partners.items():
             decode = dequant_fp4 if ".ffn.experts." in weight else dequant_fp8
             tensors[weight] = decode(tensors[weight], tensors.pop(scale))

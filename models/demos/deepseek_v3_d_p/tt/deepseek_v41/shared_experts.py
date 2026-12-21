@@ -29,8 +29,8 @@ def _state(weights, layer, cache):
     gate, bias, w1, w2, w3 = (values[prefix + name] for name in names)
     # The common packer expects checkpoint orientation. Views avoid copying
     # the complete set of 384 host experts when constructing each layer.
-    gu = load_experts(cache, layer, "gate_up")[0]
-    down = load_experts(cache, layer, "down")[0]
+    gu = load_experts(weights, cache, layer, "gate_up")[0]
+    down = load_experts(weights, cache, layer, "down")[0]
     return {
         "gate_weights": {"weight": gate, "e_score_correction_bias": bias},
         "shared_expert_weights": {"gate_proj": w1, "down_proj": w2, "up_proj": w3},

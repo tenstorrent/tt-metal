@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Host checks of Flash sequencing. No assertions about numerical device results."""
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -70,7 +71,7 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
             for layer in range(40):
                 on_ready(layer)
 
-    runtime = R.FlashRuntime(None, ".", SimpleNamespace(use_trace=traced))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced))
     runtime.stage = Model()
     runtime.ids, runtime.record = object(), object()
     if traced:
@@ -155,15 +156,35 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
         kv_only_last_layer=False,
         weight_cache_path=adapter.weight_cache_path((8, 4)),
     )
-    runtime = adapter.build_runtime(mesh_device=None, hf_config=None, params=params)
-    assert runtime.config.weight_cache_path == runtime.root == tmp_path
+    text = dict(
+        model_type="deepseek_v41_text",
+        num_hidden_layers=40,
+        num_nextn_predict_layers=3,
+        candidate_source_layer_id=20,
+        compress_ratios=[0, 0] + [2] * 18 + [1] * 20 + [0] * 3,
+        kv_source_layer_ids=[2, 8, 14, 20],
+        index_source_layer_ids=[2, 8, 14, 20, 24, 28, 32, 36],
+        engram_layer_ids=[1, 14],
+        hidden_size=5120,
+        moe_intermediate_size=2304,
+        n_routed_experts=384,
+    )
+    path = tmp_path / "config.json"
+    path.write_text(json.dumps({"text_config": text}))
+    checkpoint = adapter.load_hf_config()
+    text["index_source_layer_ids"].pop()
+    path.write_text(json.dumps({"text_config": text}))
+    with expect_error(ValueError, "Unexpected Flash KV"):
+        adapter.load_hf_config()
+    runtime = adapter.build_runtime(mesh_device=None, hf_config=checkpoint, params=params)
+    assert runtime.checkpoint is checkpoint
+    assert runtime.config.weight_cache_path == checkpoint.root == tmp_path
     for bad in (dict(num_layers=21), dict(forward_chunks=2), dict(chunk_size=4096), dict(mesh_shape=(32, 1))):
         with expect_error(ValueError, "Flash SC1"):
             adapter.build_runtime(mesh_device=None, hf_config=None, params=replace(params, **bad))
 
 
 def test_native_cache_comparison():
-    import json
     import os
     from pathlib import Path
 
@@ -195,3 +216,74 @@ def test_native_cache_comparison():
                 got = _decode(raw.numpy().tobytes(), kind == "index_k")
                 assert not list(_check(root, drift, layer, kind, got, 0, end))
                 assert len(list(_check(root, drift, layer, kind, -got, 0, end))) == 2
+
+
+def test_expert_cache_rejects_substitution(tmp_path, monkeypatch, expect_error):
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import expert_cache as experts
+
+    monkeypatch.setattr(experts, "EXPERTS", 2)
+    monkeypatch.setattr(experts, "HIDDEN", 4)
+    monkeypatch.setattr(experts, "INNER", 2)
+    monkeypatch.setattr(experts, "SHAPES", {"gate_up": (4, 4), "down": (2, 4)})
+
+    def source(revision, value):
+        def load(gate, down, up):
+            return {gate: torch.full((2, 4), value), down: torch.ones(4, 2), up: torch.ones(2, 4)}
+
+        return SimpleNamespace(identity={"revision": revision}, load=load)
+
+    a, b = source("a", 1), source("b", 2)
+    cache = tmp_path / "a"
+    other = tmp_path / "b"
+    experts.pack_experts(a, cache, 0)
+    experts.pack_experts(b, other, 0)
+    assert torch.all(experts.load_experts(a, cache, 0, "gate_up") == 1)
+    with expect_error(ValueError, "incompatible Flash"):
+        experts.pack_experts(b, cache, 0)
+    with expect_error(ValueError, "Expert sample mismatch"):
+        experts.pack_experts(b, tmp_path / "adopt", 0, adopt=cache)
+    target = cache / "experts_00" / "gate_up"
+    target.write_bytes((other / "experts_00" / "gate_up").read_bytes())
+    with expect_error(ValueError, "incompatible Flash"):
+        experts.load_experts(a, cache, 0, "gate_up")
+
+
+def test_engram_cache_resume(tmp_path, monkeypatch, expect_error):
+    from safetensors.torch import save_file
+
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram_cache as tables
+
+    name = "layers.1.engram.embed"
+    source = {
+        name + ".weight": torch.ones(64, 256, dtype=torch.uint8),
+        name + ".scale": torch.ones(64, 8, dtype=torch.uint8),
+    }
+    save_file(source, tmp_path / "table")
+    (tmp_path / "model.safetensors.index.json").write_text(json.dumps({"weight_map": dict.fromkeys(source, "table")}))
+    ck = SimpleNamespace(
+        root=tmp_path, identity={"revision": "a"}, text={"engram_num_embeddings": [64], "engram_layer_ids": [1]}
+    )
+    monkeypatch.setattr(tables, "BLOCK_ROWS", 32)
+
+    def interrupt(w, s, out, threads):
+        if partial.exists() and partial.stat().st_size:
+            raise RuntimeError("interrupted")
+        out.fill(1)
+
+    partial = tmp_path / (name + ".partial")
+    monkeypatch.setattr(tables, "pack_into", interrupt)
+    with expect_error(RuntimeError, "interrupted"):
+        tables.prepare(ck, tmp_path, 1)
+    ck.identity = {"revision": "b"}
+    with expect_error(ValueError, "incompatible Flash"):
+        tables.prepare(ck, tmp_path, 1)
+    ck.identity = {"revision": "a"}
+    monkeypatch.setattr(tables, "pack_into", lambda w, s, out, threads: out.fill(2))
+    path = tables.prepare(ck, tmp_path, 1)
+    assert path.read_bytes() == bytes([1]) * (32 * 272) + bytes([2]) * (32 * 272)
+    manifest = path.with_name(path.name + ".json")
+    record = json.loads(manifest.read_text())
+    for change in ({"layer": 14}, {"format": "old"}, {"shape": [32, 544]}):
+        manifest.write_text(json.dumps(record | change))
+        with expect_error(ValueError, "incompatible Flash"):
+            tables.prepare(ck, tmp_path, 1)

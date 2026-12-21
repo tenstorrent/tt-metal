@@ -13,9 +13,9 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tests.test_flash41_input import CHUNK, _read, _request
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.front import FlashFront
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 
 
 def _host(tensor):
@@ -33,12 +33,11 @@ def test_flash_front(mesh_device):
     if not os.getenv("SC1_CACHE"):
         pytest.skip("Requires prepared SC1_CACHE, DSV41_HF and DSV41_GOLDEN_CHUNK")
     root = Path(os.environ["DSV41_HF"])
-    check_flash_reference(root)
     chunk = Path(os.environ["DSV41_GOLDEN_CHUNK"])
     tokens = torch.tensor(json.loads((chunk.parent / "metadata.json").read_text())["token_ids"])
     assert len(tokens) == 11 * CHUNK and chunk.name == "chunk_10"
     mesh = mesh_device
-    front = FlashFront(mesh, root, Path(os.environ["SC1_CACHE"]), num_users=2, max_seq_len=len(tokens))
+    front = FlashFront(mesh, FlashCheckpoint(root), Path(os.environ["SC1_CACHE"]), num_users=2, max_seq_len=len(tokens))
 
     def request(slot, start, end):
         return _request(mesh, PrefillChunk(slot, start, end), 0, prompt=tokens, capacity=len(tokens))[:2]

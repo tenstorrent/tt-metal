@@ -27,6 +27,7 @@ import torch
 
 import ttnn
 
+from .engram_cache import engram_artifact
 from .input import FlashInput
 
 ROW = 272  # packed bfloat8_b table row
@@ -81,9 +82,9 @@ class DeviceTable:
         self.load_s = None
 
     @classmethod
-    def from_cache(cls, mesh, cache: Path, layer: int, num_rows: int):
+    def from_cache(cls, mesh, cache: Path, layer: int, num_rows: int, checkpoint):
         """Load one prepared table, with no numerical conversion inside the device lock."""
-        path = cache / f"layers.{layer}.engram.embed.bfp8"
+        path = engram_artifact(checkpoint, cache, layer).verify()
         if path.stat().st_size != num_rows * ROW:
             raise ValueError(f"Incorrect packed table size for {path}")
         packed = np.memmap(path, mode="r", dtype=np.uint8, shape=(num_rows, ROW))
@@ -216,10 +217,10 @@ class EngramLookup:
     """
 
     @classmethod
-    def from_cache(cls, stage: FlashInput, hasher, cache: Path):
+    def from_cache(cls, stage: FlashInput, hasher, cache: Path, checkpoint):
         tables = {}
         for i, layer in enumerate(hasher.layer_ids):
-            tables[layer] = DeviceTable.from_cache(stage.mesh, cache, layer, int(hasher.primes[i].sum()))
+            tables[layer] = DeviceTable.from_cache(stage.mesh, cache, layer, int(hasher.primes[i].sum()), checkpoint)
         return cls(stage, hasher, tables)
 
     def __init__(self, stage: FlashInput, hasher, tables: dict):
