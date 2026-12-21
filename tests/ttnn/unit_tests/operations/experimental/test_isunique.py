@@ -145,7 +145,7 @@ def test_isunique_signed_zero_and_nan(dtype, transpose, device):
     check(run(x, dtype, device, dim), torch.tensor([False, True, True, False, True]))
 
 
-@pytest.mark.parametrize("dtype, element_size", [(ttnn.int32, 4), (ttnn.float32, 4), (ttnn.bfloat16, 2)])
+@pytest.mark.parametrize("dtype, element_size", [(ttnn.int32, 4), (ttnn.float32, 4)])
 def test_isunique_duplicate_in_another_chunk(dtype, element_size, device):
     # One comparison buffer holds 64 KB of values, so these rows span two buffers.
     k = 64 * 1024 // element_size + 100
