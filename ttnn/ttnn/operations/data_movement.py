@@ -414,7 +414,9 @@ def _parse_fold_padding(padding):
     return tuple(padding)
 
 
-def _golden_function_fold_transposed(input_tensor, stride_h, stride_w, padding, collapse_output, input_is_sharded):
+def _golden_function_fold_transposed(
+    input_tensor, stride_h, stride_w, padding, collapse_output, input_is_sharded, output_shape=None
+):
     import torch
 
     # The transpose-based device path consumes NCHW and emits NHWC. It keeps only pad_top, pad_left, and
@@ -425,7 +427,11 @@ def _golden_function_fold_transposed(input_tensor, stride_h, stride_w, padding, 
         input_tensor = torch.nn.functional.pad(
             input_tensor, (pad_front_w, pad_left, pad_front_h, pad_top, 0, pad_c_back), value=0.0
         )
-    return _fold_nhwc(input_tensor.permute(0, 2, 3, 1), stride_h, stride_w, collapse_output)
+    output_tensor = _fold_nhwc(input_tensor.permute(0, 2, 3, 1), stride_h, stride_w, collapse_output)
+    if output_shape is not None:
+        n, h, w, c = output_shape
+        output_tensor = output_tensor[:n, :h, :w, :c]
+    return output_tensor
 
 
 def _preprocess_fold_golden_inputs(function_args, function_kwargs):
@@ -445,6 +451,7 @@ def _golden_function(
     stride_w,
     *args,
     padding=(0, 0),
+    output_shape=None,
     collapse_output=False,
     use_transpose_as_fold=False,
     _ttnn_input_is_sharded=False,
@@ -454,7 +461,7 @@ def _golden_function(
 
     if use_transpose_as_fold:
         return _golden_function_fold_transposed(
-            input, stride_h, stride_w, padding, collapse_output, _ttnn_input_is_sharded
+            input, stride_h, stride_w, padding, collapse_output, _ttnn_input_is_sharded, output_shape
         )
 
     pad_top, pad_bottom, pad_left, pad_right, pad_c_front, pad_c_back = _parse_fold_padding(padding)
