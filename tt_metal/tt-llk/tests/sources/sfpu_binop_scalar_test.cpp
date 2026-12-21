@@ -106,15 +106,15 @@ void run_kernel(RUNTIME_PARAMETERS)
 
     auto run_scalar_binop = [](std::uint32_t dst_index)
     {
-        // VectorMode::RC drives four faces (eight rows each), matching the
-        // production add_unary_tile / sub_unary_tile / ... APIs.
+        // VECTOR_MODE selects the faces, as the production add_unary_tile / mul_unary_tile
+        // vector_mode argument does: RC all four, R faces 0 and 1, C faces 0 and 2.
         SFPU_UNARY_CALL(
             DST_SYNC_MODE,
             is_fp32_dest_acc_en,
             calculate_binop_with_scalar,
             (APPROX_MODE, SFPU_BINOP_MODE, 8 /* ITERATIONS */, is_fp32_dest_acc_en),
             dst_index,
-            VectorMode::RC,
+            VECTOR_MODE,
             SFPU_UNARY_SCALAR);
     };
 

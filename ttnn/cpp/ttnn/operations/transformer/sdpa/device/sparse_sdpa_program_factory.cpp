@@ -5,8 +5,10 @@
 #include "ttnn/operations/transformer/sdpa/device/sparse_sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 #include "ttnn/operations/data_movement/common/common.hpp"
+#include <algorithm>
+#include <iterator>
 #include <tt-metalium/mesh/allocator.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>  // preferred_noc_for_dram_read
 #include "ttnn/kernel_lib/mcast/host/mcast.hpp"
 #include <tt-metalium/memory/buffer/buffer.hpp>
@@ -235,8 +237,9 @@ tt::tt_metal::ProgramDescriptor::CBDescriptors make_cbs(
 }
 
 // The KV staging layout's alignments (kv_stage::Alignment), also passed to the reader and writer.
-::sparse_sdpa::kv_stage::Alignment stage_alignment() {
-    return {tt::tt_metal::hal::get_l1_alignment(), tt::tt_metal::hal::get_dram_alignment()};
+::sparse_sdpa::kv_stage::Alignment stage_alignment(const tt::tt_metal::distributed::MeshDevice& device) {
+    const auto props = tt::tt_metal::experimental::get_device_properties(device);
+    return {props.node_local_mem_alignment(), props.dram_alignment()};
 }
 
 // CB bytes of a program, each CB rounded up as ProgramImpl::allocate_circular_buffers places it (at the DRAM
@@ -253,6 +256,10 @@ uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
 // the program, a cache key, unchanged when that tensor moves a little).
 constexpr uint64_t STAGE_L1_HEADROOM_BYTES = 16 * 1024;
 constexpr uint32_t STAGE_PAGE_STEP = 32;
+// Staged rows worth a shallower K FIFO: misses stall the gathers far more than a shallower FIFO costs.
+constexpr uint32_t STAGE_MIN_ROWS = 16 * 1024;
+// A cache this many times longer than the staged rows favors a shallower K FIFO staging twice the blocks.
+constexpr uint32_t LONG_CACHE_FACTOR = 8;
 
 }  // namespace
 
@@ -298,48 +305,83 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     // The free L1 already excludes an L1 output: the op's outputs are allocated before its program is hashed or built.
     const uint64_t free_l1 = ttnn::operations::data_movement::get_max_l1_space(t.q);
     const uint64_t cb_align = t.q.device()->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
-    const auto fits = [&](bool split_k, uint32_t k_slabs) {
-        return cb_footprint(make_cbs(attrs, t, split_k, k_slabs), cb_align) <= free_l1;
+    const auto footprint = [&](bool split_k, uint32_t k_slabs) {
+        return cb_footprint(make_cbs(attrs, t, split_k, k_slabs), cb_align);
     };
     // Scaled KV needs at least two 32-row slabs for double buffering.
     const uint32_t min_slabs = attrs.has_scaled_kv() ? ::sparse_sdpa::CB_DOUBLE_BUFFER_DEPTH : 0u;
     // Keep the whole-token split when the merge CBs do not fit in the free L1 (e.g. large H with large k_chunk).
-    if (plan.split_k && !fits(true, min_slabs)) {
+    if (plan.split_k && footprint(true, min_slabs) > free_l1) {
         plan = Plan{.split_k = false, .num_used = num_cores};
     }
     plan.k_slabs = min_slabs;
-    const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
-    if (attrs.has_scaled_kv()) {
-        // Keep as much of a large chunk resident as fits alongside Q and output in L1.
-        // A whole number of rings per chunk keeps every dequant group contiguous at wrap.
-        for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
-            if (chunk_slabs % slabs == 0 && fits(plan.split_k, slabs)) {
-                plan.k_slabs = slabs;
-                break;
-            }
-        }
+    if (!attrs.has_scaled_kv()) {
+        return plan;
     }
     // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
     // the picks' logical rows, so block-cyclic caches stage too). The copy reads runs of one DRAM bank's consecutive
-    // pages, so kv must be interleaved; staging is skipped when the L1 holds no whole block, or when the grid is more
-    // worker rectangles than one hardware multicast covers (the staging plan is multicast to every core).
-    if (attrs.has_scaled_kv() && !t.kv.memory_config().is_sharded() &&
-        attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES) {
-        namespace ks = ::sparse_sdpa::kv_stage;
-        const bool bc = attrs.has_block_cyclic();
-        const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
-        const uint32_t banks = t.kv.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
-        const uint64_t used = cb_footprint(make_cbs(attrs, t, plan.split_k, plan.k_slabs), cb_align);
-        const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
+    // pages, so kv must be interleaved; staging is skipped when the cache or the L1 holds no whole block, or when the
+    // grid is more worker rectangles than one hardware multicast covers (the staging plan is multicast to every core).
+    namespace ks = ::sparse_sdpa::kv_stage;
+    const bool bc = attrs.has_block_cyclic();
+    const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
+    const uint32_t banks = t.kv.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
+    // kv's rows: the cache, or a dispatch buffer's capacity (at least the rows the picks span).
+    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    const uint32_t shift = ks::block_shift(kv_rows);
+    const bool can_stage =
+        !t.kv.memory_config().is_sharded() &&
+        attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
+        ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
+    const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
+    const uint32_t run = ks::run_rows(bc, chunk_local, banks);
+    const auto stage_align = stage_alignment(*t.q.device());
+    const auto blocks_for = [&](uint32_t stage_pages) {
+        return ks::cap_blocks(stage_pages, slot_bytes, num_cores, run, stage_align, shift);
+    };
+    // Staging pages beside a K FIFO whose plan has this L1 footprint (0: no staging).
+    const auto stage_pages_for = [&](uint64_t used) {
         const uint64_t reserved = used + STAGE_L1_HEADROOM_BYTES + cb_align;
         const auto pages = static_cast<uint32_t>(free_l1 > reserved ? (free_l1 - reserved) / slot_bytes : 0);
         const uint32_t stage_pages = pages / STAGE_PAGE_STEP * STAGE_PAGE_STEP;
-        if (ks::supported(bc, chunk_local, banks) &&
-            ks::cap_blocks(
-                stage_pages, slot_bytes, num_cores, ks::run_rows(bc, chunk_local, banks), stage_alignment()) > 0) {
-            plan.stage_pages = stage_pages;
+        return can_stage && blocks_for(stage_pages) > 0 ? stage_pages : 0u;
+    };
+    // Staged blocks worth a shallower K FIFO: STAGE_MIN_ROWS (at least one block), or every block of a smaller cache
+    // (none when the cache cannot be staged).
+    const uint32_t want = can_stage ? std::min(std::max(STAGE_MIN_ROWS >> shift, 1u), kv_rows >> shift) : 0u;
+    // The K FIFO depths that fit beside Q and output, deepest first, with the staging beside each: the halvings of the
+    // chunk that divide it, then min_slabs (also the fallback when no deeper FIFO fits). The dequant group divides both
+    // chunk and FIFO depth.
+    struct Depth {
+        uint32_t slabs, stage_pages, blocks;
+    };
+    std::vector<Depth> depths;
+    const auto add_depth = [&](uint32_t slabs, bool fallback) {
+        const uint64_t used = footprint(plan.split_k, slabs);
+        if (fallback || used <= free_l1) {
+            const uint32_t stage_pages = stage_pages_for(used);
+            depths.push_back({slabs, stage_pages, blocks_for(stage_pages)});
+        }
+    };
+    const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
+    for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
+        if (chunk_slabs % slabs == 0) {
+            add_depth(slabs, false);
         }
     }
+    add_depth(min_slabs, true);
+    // The deepest FIFO, unless a shallower one stages `want` blocks. On a long cache a FIFO with room for few staged
+    // blocks loses to the next shallower one with room for at least twice as many: step once when the cache is over
+    // LONG_CACHE_FACTOR times the rows it stages.
+    const auto met = std::find_if(depths.begin(), depths.end(), [&](const Depth& d) { return d.blocks >= want; });
+    auto chosen = met != depths.end() ? met : depths.begin();
+    if (met != depths.end() && std::next(met) != depths.end() && met->blocks > 0 &&
+        std::next(met)->blocks >= 2 * met->blocks && kv_rows > LONG_CACHE_FACTOR * (met->blocks << shift)) {
+        chosen = std::next(met);
+    }
+    plan.k_slabs = chosen->slabs;
+    plan.stage_pages = chosen->stage_pages;
+    plan.block_shift = plan.stage_pages > 0 ? shift : 0u;
     return plan;
 }
 
@@ -377,21 +419,21 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     }
     if (stage_pages > 0) {
         for (const uint32_t id :
-             {::sparse_sdpa::kv_stage::SAMPLES_SEMAPHORE_ID,
-              ::sparse_sdpa::kv_stage::STAGED_SEMAPHORE_ID,
-              ::sparse_sdpa::kv_stage::WRITER_SEMAPHORE_ID}) {
+             {::sparse_sdpa::kv_stage::COUNT_SEMAPHORE_ID, ::sparse_sdpa::kv_stage::WRITER_SEMAPHORE_ID}) {
             desc.semaphores.push_back(tt::tt_metal::SemaphoreDescriptor{
                 .id = id, .core_type = tt::CoreType::WORKER, .core_ranges = core_grid, .initial_value = 0});
         }
     }
     // KV staging (kv_stage): staged rows sit in slots of the kv page stride (DRAM-aligned, like the source).
+    const auto stage_align = stage_alignment(*device);
     const std::vector<uint32_t> stage_ct = {
         stage_pages,
         num_cores,
         cb_stage,
         static_cast<uint32_t>(device->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM)),
-        stage_alignment().l1,
-        stage_alignment().dram};
+        stage_align.l1,
+        stage_align.dram,
+        plan.block_shift};
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source). Each block's
@@ -431,14 +473,15 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
     // kv (the K cache) uses a RUNTIME tensor shape: its T dimension (the cache length) is passed as common
-    // runtime args, NOT compile-time args, so changing T reuses the same program (no recompile). q/indices
+    // runtime args, NOT compile-time args, so changing T alone does not recompile (unless it changes the plan: see
+    // compute_program_hash). q/indices
     // stay compile-time — their dims define the program. The accessor's runtime metadata is the same on
     // every core, so it rides on the kernel's common (not per-core) runtime args.
     std::vector<uint32_t> reader_crt;
-    tt::tt_metal::TensorAccessorArgs(t.q.buffer()).append_to(reader_ct, reader_crt);
-    tt::tt_metal::TensorAccessorArgs(t.kv.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(t.q.mesh_tensor()).append_to(reader_ct, reader_crt);
+    tt::tt_metal::TensorAccessorArgs(t.kv.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(reader_ct, reader_crt);
-    tt::tt_metal::TensorAccessorArgs(t.indices.buffer()).append_to(reader_ct, reader_crt);
+    tt::tt_metal::TensorAccessorArgs(t.indices.mesh_tensor()).append_to(reader_ct, reader_crt);
 
     // The writer is the lighter dataflow kernel, so it builds the three persistent compute-input tiles.
     std::vector<uint32_t> writer_ct = {H, S, vDHt, cb_out_rm, cb_scale, cb_col_identity, cb_neginf, out_elem_bytes};
@@ -464,12 +507,12 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");
     std::vector<uint32_t> writer_crt;
-    tt::tt_metal::TensorAccessorArgs(output.buffer()).append_to(writer_ct, writer_crt);
-    tt::tt_metal::TensorAccessorArgs(t.kv.buffer(), tensor_accessor::ArgConfig::RuntimeTensorShape)
+    tt::tt_metal::TensorAccessorArgs(output.mesh_tensor()).append_to(writer_ct, writer_crt);
+    tt::tt_metal::TensorAccessorArgs(t.kv.mesh_tensor(), tensor_accessor::ArgConfig::RuntimeTensorShape)
         .append_to(writer_ct, writer_crt);
     tt::tt_metal::TensorAccessorArgs(d.use_attention_sink ? t.attention_sink->buffer() : nullptr)
         .append_to(writer_ct, writer_crt);
-    tt::tt_metal::TensorAccessorArgs(t.q.buffer()).append_to(writer_ct, writer_crt);  // half of each Q block
+    tt::tt_metal::TensorAccessorArgs(t.q.mesh_tensor()).append_to(writer_ct, writer_crt);  // half of each Q block
 
     // packer_l1_acc has no ComputeConfigDescriptor field (this op does no L1 packer accumulation).
     [[maybe_unused]] auto [math_fidelity, math_approx, fp32_acc, packer_l1_acc, dst_full_sync] =
@@ -589,7 +632,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
     const uint32_t kv_batch_page_offset = attrs.cache_batch_idx.value_or(0) * t.kv.logical_shape()[2];
     const uint32_t kv_rows = t.kv.logical_shape()[2];
     reader_desc.emplace_common_runtime_args(
-        {t.q.buffer(), t.kv.buffer(), t.indices.buffer(), kv_batch_page_offset, kv_rows});
+        {t.q.mesh_tensor(), t.kv.mesh_tensor(), t.indices.mesh_tensor(), kv_batch_page_offset, kv_rows});
     writer_desc.emplace_common_runtime_args(
         {output.buffer(),
          t.kv.buffer(),

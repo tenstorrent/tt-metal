@@ -14,7 +14,8 @@ loads the weights, compiles and captures the trace, sends 10 untimed warmup chun
 | Metric | Definition |
 |---|---|
 | `ttft` | request's first layer ack → the probe chunk's last layer ack (producer clock) |
-| `throughput` | tokens / wall time over a window of about 8 chunk retires centred on the probe; when packed, the window widens to whole forwards (12 chunks at 4 a forward) |
+| `throughput` | Tokens retired over eight forward intervals centred on the probe. If another packed probe would start at the same forward as the first chunk, the first probe uses six intervals. Packed windows shift inward at either edge and use all available intervals for short requests. A partial last forward contributes its actual tokens. Unpacked windows clip at the edges as before. |
+| `pre_drain_throughput_tok_s` | For packed requests with layer acknowledgements, the last eight complete intervals ending by the first layer acknowledgement of the final forward. This diagnostic requires a full window and has no gate. |
 | `chunk_time` | the stages' working times summed: each stage's first → last layer ack, scaled to all its layers; median of the probe's forward and 4 either side. Hand-offs and queueing between stages are excluded, and a stage spanning two ranks counts once |
 | per-stage table | each stage's time a chunk at every probe, ms a layer and share of `chunk_time` at the deepest probe. The last stage includes its auxiliary tail (the MTP level): trunk's last ack → the tail's last ack |
 | `queued`, `latency` | per forward: the waits between stages (not before stage 0), and first → last layer ack over all stages |

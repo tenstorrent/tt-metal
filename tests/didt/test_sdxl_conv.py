@@ -89,7 +89,7 @@ class SdxlConvTest(OpTestBase):
         pass
 
     def run_device_operation(self):
-        [tt_output_tensor_on_device, [_, _], [self.inputs[0], self.inputs[1]]] = ttnn.conv2d(
+        [tt_output_tensor_on_device, [out_h, out_w], [self.inputs[0], self.inputs[1]]] = ttnn.conv2d(
             input_tensor=self.activations,
             weight_tensor=self.inputs[0],
             in_channels=self.input_channels,
@@ -110,6 +110,7 @@ class SdxlConvTest(OpTestBase):
             return_weights_and_bias=True,
             slice_config=self.slice_config,
         )
+        self.nd_conv_out_hw = (out_h, out_w)  # ND attribution reads the conv's own output size
         return tt_output_tensor_on_device
 
 
@@ -397,8 +398,10 @@ def test_sdxl_conv(mesh_device, didt_workload_iterations, determinism_check_inte
         slice_config=slice_config,
     )
 
-    # No ND core attribution: conv2d picks its shard layout (and DRAM slices) at run time and writes the output to
-    # DRAM interleaved, so the output does not say which core wrote what. ND is reported per device.
+    # ND core attribution: conv2d picks its DRAM slicing and shard layout at run time, so the reference run is observed
+    # (graph capture) and its slices map the output to cores; check iterations reuse that map, uncaptured. The output
+    # size comes from conv2d itself (run_device_operation).
+    sdxlConvTest.nd_core_capture = "conv2d"
     sdxlConvTest.run_op_test()
 
 

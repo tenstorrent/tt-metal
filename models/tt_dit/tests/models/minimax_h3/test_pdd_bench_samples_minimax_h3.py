@@ -53,6 +53,9 @@ CASES = {
         prompt="prompt_std.txt",
         images=["img_std_city_skyline.jpg", "img_std_old_man_portrait.jpg", "img_std_three_people.jpg"],
         videos=["vid_min_2s_city_skyline.mp4", "vid_std_5s_man_talking.mp4"],
+        # Both videos carry soundtracks, which the reference limits count as audio (#67999): with the two audio files
+        # that is 4 > 3, so the second video is loaded without its soundtrack.
+        video_audio=[True, False],
         audios=["aud_min_2s_score.wav", "aud_std_5s_score.wav"],
     ),
     "REF2VA-H": dict(
@@ -77,7 +80,10 @@ CASES = {
 
 def _references(assets: Path, case: dict) -> list[MiniMaxH3Reference]:
     references = [MiniMaxH3Reference(image=Image.open(assets / name).convert("RGB")) for name in case["images"]]
-    references += [reference_from_video_file(assets / name) for name in case["videos"]]
+    with_audio = case.get("video_audio", [True] * len(case["videos"]))
+    references += [
+        reference_from_video_file(assets / name, with_audio=a) for name, a in zip(case["videos"], with_audio)
+    ]
     for name in case["audios"]:
         waveform, sample_rate = decode_reference_audio(assets / name)
         references.append(MiniMaxH3Reference(audio=waveform, sample_rate=sample_rate))
