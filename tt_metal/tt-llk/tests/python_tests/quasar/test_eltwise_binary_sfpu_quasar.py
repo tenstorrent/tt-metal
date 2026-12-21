@@ -60,6 +60,7 @@ from helpers.test_variant_parameters import (
     LOOP_FACTOR,
     MATH_OP,
     NUM_FACES,
+    SCALE,
     SFPU_BCAST_DIM,
     SFPU_COMPUTE_API_KERNELS,
     SFPU_DST_ROUNDING_MODE,
@@ -260,6 +261,7 @@ def _run_sfpu_binary_llk_golden(
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
             ZERO_POINT(0),
+            SCALE(0),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -1602,6 +1604,7 @@ def _run_max_min(
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
             ZERO_POINT(0),
+            SCALE(0),
         ],
         "variant_stimuli": StimuliConfig(
             buffer_A_combined,
@@ -1882,6 +1885,7 @@ def _run_quant(
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
             ZERO_POINT(zp_bits),
+            SCALE(0),
         ],
         "variant_stimuli": StimuliConfig(
             buffer_A,
@@ -2011,9 +2015,16 @@ _QAPI_BYTE_OPS = [
     "DEQUANT_INT8",
 ]
 _QAPI_ALL_OPS = _QAPI_INT32_OPS + _QAPI_BYTE_OPS
+# The per-tensor-scale ids, each paired with the operand-B id it must agree with bit for bit.
+_QAPI_SCALAR_TWIN = {
+    "QUANT_SCALAR": "QUANT",
+    "REQUANT_SCALAR": "REQUANT",
+    "DEQUANT_SCALAR": "DEQUANT",
+}
+_QAPI_SCALAR_OPS = list(_QAPI_SCALAR_TWIN)
 
 # Operand-0 width and result width of each entry point.
-_QAPI_FP32_IN = frozenset({"QUANT", "QUANT_UINT8", "QUANT_INT8"})
+_QAPI_FP32_IN = frozenset({"QUANT", "QUANT_UINT8", "QUANT_INT8", "QUANT_SCALAR"})
 _QAPI_INT8_IN = frozenset(
     {
         "REQUANT_INT8_IN",
@@ -2026,7 +2037,7 @@ _QAPI_INT8_OUT = frozenset({"QUANT_INT8", "REQUANT_INT8", "REQUANT_INT8_IN_INT8_
 _QAPI_UINT8_OUT = frozenset(
     {"QUANT_UINT8", "REQUANT_UINT8", "REQUANT_INT8_IN_UINT8_OUT"}
 )
-_QAPI_FP32_OUT = frozenset({"DEQUANT", "DEQUANT_INT8"})
+_QAPI_FP32_OUT = frozenset({"DEQUANT", "DEQUANT_INT8", "DEQUANT_SCALAR"})
 
 
 def _qapi_mathop(binary_op) -> MathOperation:
@@ -2061,6 +2072,7 @@ def _run_quant_api_words(
     tile_indices=DEFAULT_SFPU_BINARY_TILE_INDICES,
     sign_magnitude=False,
     pack_format=None,
+    scale_bits=0,
 ):
     """Run *binary_op* on (in0, in1) tile pairs of raw 32-bit words; return the result words.
 
@@ -2123,6 +2135,7 @@ def _run_quant_api_words(
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
             ZERO_POINT(zero_point_bits),
+            SCALE(scale_bits),
         ],
         "variant_stimuli": StimuliConfig(
             buffer_A,
@@ -2441,6 +2454,40 @@ def test_eltwise_binary_sfpu_quant_api_special_quasar(binary_op):
     )
 
 
+# A scale the init can park exactly, one from each end of the sweep set plus unity.
+_QAPI_SCALAR_SCALES = [0.125, 1.0, 4.0]
+
+
+@pytest.mark.quasar
+@pytest.mark.parametrize("binary_op", _QAPI_SCALAR_OPS)
+@pytest.mark.parametrize("scale", _QAPI_SCALAR_SCALES)
+def test_eltwise_binary_sfpu_quant_api_scalar_scale_quasar(binary_op, scale):
+    """A per-tensor scale parked by the init gives the same words as the same scale riding
+    operand B, which is what the dropped per-row SFPLOAD used to fetch."""
+    twin = _QAPI_SCALAR_TWIN[binary_op]
+    generator = np.random.default_rng(7)
+    in0, sc, zp = _qapi_sweep_stimuli(twin, MAX_TILE_ELEMENTS, generator)
+    scale_bits = int(np.uint32(_qapi_f32_bits([scale])[0]))
+    sc = np.full(sc.size, np.int32(scale_bits), dtype=np.int32)
+
+    expected, defined, tie = _qapi_golden(twin, in0, sc, zp)
+    out_format = _qapi_output_format(twin)
+    scalar = _run_quant_api_words(
+        binary_op, in0, sc, zp, out_format, scale_bits=scale_bits
+    )
+    operand_b = _run_quant_api_words(twin, in0, sc, zp, out_format)
+
+    _qapi_assert_lanes(
+        binary_op, in0, sc, scalar, expected, defined, tie, f"parked scale {scale}"
+    )
+    mismatch = scalar != operand_b
+    assert not mismatch.any(), (
+        f"{binary_op} at scale {scale} differs from {twin} on the same uniform scale "
+        f"in {int(mismatch.sum())} lanes: parked {_qapi_hex(scalar[mismatch][:8])} "
+        f"vs operand B {_qapi_hex(operand_b[mismatch][:8])}"
+    )
+
+
 # The 8-bit outputs end to end: the Int32 Dest word packed by the Int32 -> UInt8 packer. Int8
 # output takes this path too (the two's complement byte rides in [0, 255]), as on Blackhole.
 _QAPI_BYTE_OUT_OPS = sorted(_QAPI_UINT8_OUT | _QAPI_INT8_OUT, key=_QAPI_BYTE_OPS.index)
@@ -2570,6 +2617,7 @@ def _run_mul_int_sm_shift23(
             DEST_INDEX(0),
             SFPU_TILE_INDICES(src0_idx, src1_idx, dst_idx),
             ZERO_POINT(0),
+            SCALE(0),
         ],
         "variant_stimuli": StimuliConfig(
             buffer_A,

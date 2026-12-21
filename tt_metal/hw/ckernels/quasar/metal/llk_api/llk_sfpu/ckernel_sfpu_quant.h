@@ -70,7 +70,8 @@ inline constexpr bool quant_unhandled_variant = false;
 // Shared LREG layout. Each init must run before the first call to its kernel; the
 // constants below are shared, so mixing ops means re-running the matching init.
 //   LREG0 = operand A / running value / result
-//   LREG1 = operand B (fp32 scale). Also scratch while an init builds the RNE constants.
+//   LREG1 = operand B (fp32 scale), or the scale itself under SCALAR_SCALE. Also scratch
+//           while an init builds the RNE constants.
 //   LREG2 = the fp32 zero point added before the round (requant's input zp, or dequant's
 //           negated zp). Quant's zero point rides the bias instead, so quant leaves this free.
 //   LREG3 = per-iteration scratch for the lower clamp (holds the min after SFPSWAP)
@@ -91,6 +92,10 @@ inline constexpr bool quant_unhandled_variant = false;
 // OUTPUT_FORMAT picks the clamp range of quant / requant (Int32 and Int8: [-128, 127],
 // UInt8: [0, 255]); Int8 then biases the result by 128 and XORs the sign bit, giving the
 // two's-complement byte. INT8_INPUT makes requant / dequant unbias a UInt8-unpacked byte.
+//
+// SCALAR_SCALE is for a per-tensor scale, which is the same value in every lane of every row.
+// The init parks it in LREG1 and the loop drops its operand-B load, saving one Tensix op per
+// row. The recorded body is unchanged: it already reads the scale from LREG1.
 //
 // The init records the register-only middle once; the kernel replays it around the
 // runtime-address loads and the store. Slots are non-overlapping and sized to the
@@ -164,17 +169,20 @@ inline constexpr std::uint32_t quant_replay_len() {
     }
 }
 
-// Key of the body a quant_family_init records: its length plus which input and output fixup it holds. The
-// length alone misses swaps of same-size fixups (int8-input SFPXOR vs input cast, Int8-output SFPXOR vs
-// output cast). UInt8 and Int32 output record the same body, so they share a key.
-template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT, DataFormat OUTPUT_FORMAT, bool INT8_INPUT>
+// Key of the init/call contract: the recorded body's length plus which input and output fixup it holds,
+// and the operand convention the loop has to match. The length alone misses swaps of same-size fixups
+// (int8-input SFPXOR vs input cast, Int8-output SFPXOR vs output cast). UInt8 and Int32 output record the
+// same body, so they share a key. SCALAR_SCALE leaves the body alone but decides whether LREG1 is loaded
+// per row or parked by the init, so a mismatch there is as wrong as a mismatched body.
+template <QuantVariant OP, bool SIGN_MAGNITUDE_FORMAT, DataFormat OUTPUT_FORMAT, bool INT8_INPUT, bool SCALAR_SCALE>
 inline constexpr std::uint32_t quant_body_key() {
     return quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>() |
            (static_cast<std::uint32_t>(INT8_INPUT) << 8) |
            (static_cast<std::uint32_t>(quant_casts_input<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>())
             << 9) |
            (static_cast<std::uint32_t>(OUTPUT_FORMAT == DataFormat::Int8) << 10) |
-           (static_cast<std::uint32_t>(quant_casts_output<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT>()) << 11);
+           (static_cast<std::uint32_t>(quant_casts_output<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT>()) << 11) |
+           (static_cast<std::uint32_t>(SCALAR_SCALE) << 12);
 }
 
 // Body key each OP's last quant_family_init recorded, so quant_family can assert it replays that body.
@@ -261,17 +269,22 @@ __attribute__((always_inline)) inline void _quant_clamp_body_() {
  *         the input cast. No effect on an int8 input or an Int8 output.
  * @tparam OUTPUT_FORMAT: Quant / Requant result, values = <Int32/UInt8/Int8>; Dequant takes Int32.
  * @tparam INT8_INPUT: Requant / Dequant operand A is a UInt8-unpacked int8 byte.
+ * @tparam SCALAR_SCALE: The scale is per-tensor, so it is parked here instead of being read from
+ *         operand B. @ref quant_family then takes no operand B.
  * @param zero_point: fp32 bit-pattern of the zero-point (Dequant expects the bits of -zero_point).
  * @param out_zero_point: fp32 bit-pattern of Requant's output zero-point; ignored by Quant/Dequant.
+ * @param scale: fp32 bit-pattern of the per-tensor scale; read only under SCALAR_SCALE.
  * @note Call once before @ref quant_family with the same OP / SIGN_MAGNITUDE_FORMAT / OUTPUT_FORMAT /
- *       INT8_INPUT.
+ *       INT8_INPUT / SCALAR_SCALE.
  */
 template <
     QuantVariant OP,
     bool SIGN_MAGNITUDE_FORMAT = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
-    bool INT8_INPUT = false>
-inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_t out_zero_point = 0) {
+    bool INT8_INPUT = false,
+    bool SCALAR_SCALE = false>
+inline void quant_family_init(
+    const std::uint32_t zero_point, const std::uint32_t out_zero_point = 0, const std::uint32_t scale = 0) {
     static_assert(
         OUTPUT_FORMAT == DataFormat::Int32 || OUTPUT_FORMAT == DataFormat::UInt8 || OUTPUT_FORMAT == DataFormat::Int8,
         "quant_family_init: OUTPUT_FORMAT must be Int32, UInt8 or Int8");
@@ -302,10 +315,16 @@ inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_
         _quant_load_imm32_(p_sfpu::LREG2, zero_point);
     }
 
+    // After _rne_clamp_init_, which uses LREG1 as scratch. The recorded body only reads LREG1, so the
+    // parked value survives every iteration.
+    if constexpr (SCALAR_SCALE) {
+        _quant_load_imm32_(p_sfpu::LREG1, scale);
+    }
+
     constexpr std::uint32_t slot = quant_replay_slot<OP>();
     constexpr std::uint32_t len = quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
     [[maybe_unused]] constexpr std::uint32_t body_key =
-        quant_body_key<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
+        quant_body_key<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT, SCALAR_SCALE>();
     LLK_ASSERT_BLOCK(quant_assert_body_key[static_cast<std::uint32_t>(OP)] = body_key);
     load_replay_buf<slot, len, /*exec_while_loading=*/false>([] {
         if constexpr (INT8_INPUT) {
@@ -352,9 +371,11 @@ inline void quant_family_init(const std::uint32_t zero_point, const std::uint32_
  * @tparam TILE_SHAPE: Dest tile shape used to scale the tile indices into row offsets.
  * @tparam OUTPUT_FORMAT: Must match the value passed to @ref quant_family_init.
  * @tparam INT8_INPUT: Must match the value passed to @ref quant_family_init.
+ * @tparam SCALAR_SCALE: Must match the value passed to @ref quant_family_init. The scale is already in
+ *         LREG1, so no operand B is loaded and dst_index_in1 is ignored.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tile indices of operand A, operand B, and the result.
- * @note Call @ref quant_family_init with the same OP / SIGN_MAGNITUDE_FORMAT / OUTPUT_FORMAT / INT8_INPUT
- *       before this.
+ * @note Call @ref quant_family_init with the same OP / SIGN_MAGNITUDE_FORMAT / OUTPUT_FORMAT / INT8_INPUT /
+ *       SCALAR_SCALE before this.
  */
 template <
     QuantVariant OP,
@@ -362,16 +383,18 @@ template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32,
-    bool INT8_INPUT = false>
+    bool INT8_INPUT = false,
+    bool SCALAR_SCALE = false>
 inline void quant_family(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t slot = quant_replay_slot<OP>();
     constexpr std::uint32_t len = quant_replay_len<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
     [[maybe_unused]] constexpr std::uint32_t body_key =
-        quant_body_key<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT>();
+        quant_body_key<OP, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT, SCALAR_SCALE>();
     LLK_ASSERT(
         quant_assert_body_key[static_cast<std::uint32_t>(OP)] == body_key,
-        "quant_family: SIGN_MAGNITUDE_FORMAT / OUTPUT_FORMAT / INT8_INPUT disagree with quant_family_init");
+        "quant_family: SIGN_MAGNITUDE_FORMAT / OUTPUT_FORMAT / INT8_INPUT / SCALAR_SCALE disagree with "
+        "quant_family_init");
     // An int8 input reaches Dest as a UInt8 datum (Quasar unpacks UInt8 L1 only to UInt8), so it loads as UINT8.
     constexpr auto A_FORMAT = (OP == QuantVariant::Quant) ? p_sfpu::sfpmem::FP32
                               : INT8_INPUT                ? p_sfpu::sfpmem::UINT8
@@ -380,14 +403,16 @@ inline void quant_family(
 
     constexpr std::uint32_t tile_stride = 1U << trisc::get_dest_tile_size_log2(TILE_SHAPE);
     const std::uint32_t in0_offset = dst_index_in0 * tile_stride;
-    const std::uint32_t in1_offset = dst_index_in1 * tile_stride;
+    [[maybe_unused]] const std::uint32_t in1_offset = dst_index_in1 * tile_stride;
     const std::uint32_t out_offset = dst_index_out * tile_stride;
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         TT_SFPLOAD(p_sfpu::LREG0, A_FORMAT, ADDR_MOD_7, 0, in0_offset + (d << 1));  // operand A
-        TT_SFPLOAD(
-            p_sfpu::LREG1, p_sfpu::sfpmem::FP32, ADDR_MOD_7, 0, in1_offset + (d << 1));  // operand B (fp32 scale)
+        if constexpr (!SCALAR_SCALE) {
+            TT_SFPLOAD(
+                p_sfpu::LREG1, p_sfpu::sfpmem::FP32, ADDR_MOD_7, 0, in1_offset + (d << 1));  // operand B (fp32 scale)
+        }
 
         TTI_REPLAY(
             slot,
@@ -430,7 +455,36 @@ template <
     bool SIGN_MAGNITUDE_FORMAT = false,
     DataFormat OUTPUT_FORMAT = DataFormat::Int32>
 inline void quant_init(const std::uint32_t zero_point) {
-    quant_family_init<QuantVariant::Quant, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT>(zero_point);
+    quant_family_init<QuantVariant::Quant, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, false /*INT8_INPUT*/>(
+        zero_point, 0 /*out_zero_point*/);
+}
+
+/**
+ * @brief Set up quant with a per-tensor scale parked by the init, so the body never loads operand B.
+ *
+ * A separate entry point rather than a defaulted @p scale on @ref quant_init: every caller reaches
+ * these inits through a function reference (SFPU_BINARY_INIT_FN_ARGS), which drops default arguments,
+ * so adding one silently breaks every existing call site.
+ *
+ * @tparam APPROXIMATION_MODE: Unused.
+ * @tparam SIGN_MAGNITUDE_FORMAT: Int32 / UInt8 output is stored as sign-magnitude; no effect on Int8.
+ * @tparam OUTPUT_FORMAT: values = <Int32: [-128, 127], UInt8: [0, 255], Int8: the two's-complement byte>
+ * @param zero_point: fp32 bit pattern of an integer zero point, |zero_point| <= 2^24.
+ * @param scale: fp32 bit pattern of the per-tensor scale. May be a runtime value.
+ * @note Call before @ref calculate_quant_int32 or @ref calculate_quant_int32_int8_pack with
+ *       SCALAR_SCALE set. Clobbers LREG1-7 and RG13.
+ */
+template <
+    bool APPROXIMATION_MODE /*unused*/,
+    bool SIGN_MAGNITUDE_FORMAT = false,
+    DataFormat OUTPUT_FORMAT = DataFormat::Int32>
+inline void quant_scalar_init(const std::uint32_t zero_point, const std::uint32_t scale) {
+    quant_family_init<
+        QuantVariant::Quant,
+        SIGN_MAGNITUDE_FORMAT,
+        OUTPUT_FORMAT,
+        false /*INT8_INPUT*/,
+        true /*SCALAR_SCALE*/>(zero_point, 0 /*out_zero_point*/, scale);
 }
 
 /**
@@ -458,6 +512,32 @@ inline void requant_init(const std::uint32_t zero_point, const std::uint32_t out
 }
 
 /**
+ * @brief Set up requant with a per-tensor scale parked by the init. See @ref quant_scalar_init for
+ *        why this is a separate entry point rather than a defaulted argument.
+ *
+ * @tparam APPROXIMATION_MODE: Unused.
+ * @tparam SIGN_MAGNITUDE_FORMAT: Int32 Dest values are sign-magnitude; no effect on an int8 input
+ *         or an Int8 output.
+ * @tparam OUTPUT_FORMAT: values = <Int32: [-128, 127], UInt8: [0, 255], Int8: the two's-complement byte>
+ * @tparam INT8_INPUT: Operand A is the UInt8-unpacked int8 byte; zero_point carries the -128 * scale fold.
+ * @param zero_point: fp32 bit pattern added before rounding.
+ * @param out_zero_point: fp32 bit pattern of an integer added after rounding, |out_zero_point| <= 2^24.
+ * @param scale: fp32 bit pattern of the per-tensor scale. May be a runtime value.
+ * @note Call before @ref calculate_requant_int32 or @ref calculate_requant_int32_int8_pack with the
+ *       same INT8_INPUT and SCALAR_SCALE set. Clobbers LREG1-7 and RG13.
+ */
+template <
+    bool APPROXIMATION_MODE /*unused*/,
+    bool SIGN_MAGNITUDE_FORMAT = false,
+    DataFormat OUTPUT_FORMAT = DataFormat::Int32,
+    bool INT8_INPUT = false>
+inline void requant_scalar_init(
+    const std::uint32_t zero_point, const std::uint32_t out_zero_point, const std::uint32_t scale) {
+    quant_family_init<QuantVariant::Requant, SIGN_MAGNITUDE_FORMAT, OUTPUT_FORMAT, INT8_INPUT, true /*SCALAR_SCALE*/>(
+        zero_point, out_zero_point, scale);
+}
+
+/**
  * @brief Set up dequant: out = (A + zero_point) * B in fp32.
  *
  * @tparam APPROXIMATION_MODE: Unused.
@@ -469,7 +549,26 @@ inline void requant_init(const std::uint32_t zero_point, const std::uint32_t out
  */
 template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
 inline void dequant_init(const std::uint32_t zero_point) {
-    quant_family_init<QuantVariant::Dequant, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, INT8_INPUT>(zero_point);
+    quant_family_init<QuantVariant::Dequant, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, INT8_INPUT>(
+        zero_point, 0 /*out_zero_point*/);
+}
+
+/**
+ * @brief Set up dequant with a per-tensor scale parked by the init. See @ref quant_scalar_init for
+ *        why this is a separate entry point rather than a defaulted argument.
+ *
+ * @tparam APPROXIMATION_MODE: Unused.
+ * @tparam SIGN_MAGNITUDE_FORMAT: Operand A is sign-magnitude int32; no effect on an int8 input.
+ * @tparam INT8_INPUT: Operand A is the UInt8-unpacked int8 byte.
+ * @param zero_point: fp32 bit pattern of -z_in (-(z_in + 128) for an int8 input); the caller negates.
+ * @param scale: fp32 bit pattern of the per-tensor scale. May be a runtime value.
+ * @note Call before @ref calculate_dequant_int32 with the same SIGN_MAGNITUDE_FORMAT / INT8_INPUT and
+ *       SCALAR_SCALE set. Clobbers LREG1, LREG2 and LREG7.
+ */
+template <bool APPROXIMATION_MODE /*unused*/, bool SIGN_MAGNITUDE_FORMAT = false, bool INT8_INPUT = false>
+inline void dequant_scalar_init(const std::uint32_t zero_point, const std::uint32_t scale) {
+    quant_family_init<QuantVariant::Dequant, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, INT8_INPUT, true>(
+        zero_point, 0 /*out_zero_point*/, scale);
 }
 
 /**
@@ -478,7 +577,8 @@ inline void dequant_init(const std::uint32_t zero_point) {
  * @tparam APPROXIMATION_MODE: Unused.
  * @tparam ITERATIONS: Rows per face.
  * @tparam SIGN_MAGNITUDE_FORMAT: Must match @ref quant_init.
- * @tparam TILE_SHAPE: Dest tile shape.
+ * @tparam SCALAR_SCALE: Must match @ref quant_init; dst_index_in1 is then ignored.
+ * @tparam TILE_SHAPE: Dest tile shape. Last, so SFPU_BINARY_CALL_TINY_TILE can append it.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
  * @note Call @ref quant_init with OUTPUT_FORMAT Int32 or UInt8 first.
  */
@@ -486,6 +586,7 @@ template <
     bool APPROXIMATION_MODE /*unused*/,
     int ITERATIONS = SFPU_ITERATIONS,
     bool SIGN_MAGNITUDE_FORMAT = false,
+    bool SCALAR_SCALE = false,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void calculate_quant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
@@ -494,8 +595,14 @@ inline void calculate_quant_int32(
         quant_replay_len<QuantVariant::Quant, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, false>() ==
             quant_replay_len<QuantVariant::Quant, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8, false>(),
         "calculate_quant_int32 replays one length for the Int32 and UInt8 inits");
-    quant_family<QuantVariant::Quant, ITERATIONS, SIGN_MAGNITUDE_FORMAT, TILE_SHAPE>(
-        dst_index_in0, dst_index_in1, dst_index_out);
+    quant_family<
+        QuantVariant::Quant,
+        ITERATIONS,
+        SIGN_MAGNITUDE_FORMAT,
+        TILE_SHAPE,
+        DataFormat::Int32,
+        false /*INT8_INPUT*/,
+        SCALAR_SCALE>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 /**
@@ -505,7 +612,8 @@ inline void calculate_quant_int32(
  * @tparam ITERATIONS: Rows per face.
  * @tparam SIGN_MAGNITUDE_FORMAT: Must match @ref requant_init.
  * @tparam INT8_INPUT: Must match @ref requant_init.
- * @tparam TILE_SHAPE: Dest tile shape.
+ * @tparam SCALAR_SCALE: Must match @ref requant_init; dst_index_in1 is then ignored.
+ * @tparam TILE_SHAPE: Dest tile shape. Last, so SFPU_BINARY_CALL_TINY_TILE can append it.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
  * @note Call @ref requant_init with OUTPUT_FORMAT Int32 or UInt8 first.
  */
@@ -514,6 +622,7 @@ template <
     int ITERATIONS = SFPU_ITERATIONS,
     bool SIGN_MAGNITUDE_FORMAT = false,
     bool INT8_INPUT = false,
+    bool SCALAR_SCALE = false,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void calculate_requant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
@@ -521,8 +630,14 @@ inline void calculate_requant_int32(
         quant_replay_len<QuantVariant::Requant, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, INT8_INPUT>() ==
             quant_replay_len<QuantVariant::Requant, SIGN_MAGNITUDE_FORMAT, DataFormat::UInt8, INT8_INPUT>(),
         "calculate_requant_int32 replays one length for the Int32 and UInt8 inits");
-    quant_family<QuantVariant::Requant, ITERATIONS, SIGN_MAGNITUDE_FORMAT, TILE_SHAPE, DataFormat::Int32, INT8_INPUT>(
-        dst_index_in0, dst_index_in1, dst_index_out);
+    quant_family<
+        QuantVariant::Requant,
+        ITERATIONS,
+        SIGN_MAGNITUDE_FORMAT,
+        TILE_SHAPE,
+        DataFormat::Int32,
+        INT8_INPUT,
+        SCALAR_SCALE>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 /**
@@ -532,7 +647,8 @@ inline void calculate_requant_int32(
  * @tparam ITERATIONS: Rows per face.
  * @tparam SIGN_MAGNITUDE_FORMAT: Must match @ref dequant_init.
  * @tparam INT8_INPUT: Must match @ref dequant_init.
- * @tparam TILE_SHAPE: Dest tile shape.
+ * @tparam SCALAR_SCALE: Must match @ref dequant_init; dst_index_in1 is then ignored.
+ * @tparam TILE_SHAPE: Dest tile shape. Last, so SFPU_BINARY_CALL_TINY_TILE can append it.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
  * @note Call @ref dequant_init first.
  */
@@ -541,11 +657,18 @@ template <
     int ITERATIONS = SFPU_ITERATIONS,
     bool SIGN_MAGNITUDE_FORMAT = false,
     bool INT8_INPUT = false,
+    bool SCALAR_SCALE = false,
     trisc::DstTileShape TILE_SHAPE = trisc::DstTileShape::Tile32x32>
 inline void calculate_dequant_int32(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
-    quant_family<QuantVariant::Dequant, ITERATIONS, SIGN_MAGNITUDE_FORMAT, TILE_SHAPE, DataFormat::Int32, INT8_INPUT>(
-        dst_index_in0, dst_index_in1, dst_index_out);
+    quant_family<
+        QuantVariant::Dequant,
+        ITERATIONS,
+        SIGN_MAGNITUDE_FORMAT,
+        TILE_SHAPE,
+        DataFormat::Int32,
+        INT8_INPUT,
+        SCALAR_SCALE>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 /**
@@ -553,10 +676,11 @@ inline void calculate_dequant_int32(
  *
  * @tparam APPROXIMATION_MODE: Unused.
  * @tparam ITERATIONS: Rows per face.
+ * @tparam SCALAR_SCALE: Must match @ref quant_init; dst_index_in1 is then ignored.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
  * @note Call @ref quant_init with OUTPUT_FORMAT Int8 first; pack the result as UInt8.
  */
-template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS>
+template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS, bool SCALAR_SCALE = false>
 inline void calculate_quant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     quant_family<
@@ -564,7 +688,9 @@ inline void calculate_quant_int32_int8_pack(
         ITERATIONS,
         false /*SIGN_MAGNITUDE_FORMAT*/,
         trisc::DstTileShape::Tile32x32,
-        DataFormat::Int8>(dst_index_in0, dst_index_in1, dst_index_out);
+        DataFormat::Int8,
+        false /*INT8_INPUT*/,
+        SCALAR_SCALE>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 /**
@@ -573,10 +699,15 @@ inline void calculate_quant_int32_int8_pack(
  * @tparam APPROXIMATION_MODE: Unused.
  * @tparam ITERATIONS: Rows per face.
  * @tparam INT8_INPUT: Must match @ref requant_init.
+ * @tparam SCALAR_SCALE: Must match @ref requant_init; dst_index_in1 is then ignored.
  * @param dst_index_in0,dst_index_in1,dst_index_out: Dest tiles of A, B and the result.
  * @note Call @ref requant_init with OUTPUT_FORMAT Int8 first; pack the result as UInt8.
  */
-template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = SFPU_ITERATIONS, bool INT8_INPUT = false>
+template <
+    bool APPROXIMATION_MODE /*unused*/,
+    int ITERATIONS = SFPU_ITERATIONS,
+    bool INT8_INPUT = false,
+    bool SCALAR_SCALE = false>
 inline void calculate_requant_int32_int8_pack(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     quant_family<
@@ -585,7 +716,8 @@ inline void calculate_requant_int32_int8_pack(
         false /*SIGN_MAGNITUDE_FORMAT*/,
         trisc::DstTileShape::Tile32x32,
         DataFormat::Int8,
-        INT8_INPUT>(dst_index_in0, dst_index_in1, dst_index_out);
+        INT8_INPUT,
+        SCALAR_SCALE>(dst_index_in0, dst_index_in1, dst_index_out);
 }
 
 }  // namespace ckernel::sfpu
