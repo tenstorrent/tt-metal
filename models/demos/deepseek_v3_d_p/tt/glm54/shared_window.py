@@ -11,6 +11,7 @@ Consecutive pass-2 layers share one SAVE_RESTORE transfer. On a 12x10 grid
 it runs alongside SDPA, before any bank A pre-send.
 """
 
+import os
 from dataclasses import dataclass
 
 import ttnn
@@ -28,8 +29,11 @@ class WindowLayout:
     chunk: int
     chips: int = 32
     window: int = 128
+    placement: str = "paired"
 
     def __post_init__(self):
+        if self.placement not in ("paired", "replica", "direct", "sharded"):
+            raise ValueError(self.placement)
         if self.slots < 1 or self.layers < 1 or self.chips != 32 or self.window != 128:
             raise ValueError(f"Unsupported history geometry {self}")
         if self.chunk % (32 * self.chips) or self.chunk < self.window * self.chips:
@@ -38,24 +42,37 @@ class WindowLayout:
     @property
     def slot_stride(self) -> int:
         """Physical entries per slot. KVM slot copies require the same owner chip at both ends."""
+        if self.placement in ("replica", "sharded"):
+            return self.layers
         return -(-self.layers // self.chips) * self.chips
 
     @property
     def history_rows(self) -> int:
-        return self.slots * (self.slot_stride // self.chips) * self.window
+        if self.placement == "replica":
+            return self.slots * self.layers * self.window
+        return -(-(self.slots * self.slot_stride) // self.chips) * self.window
 
     def entry(self, slot, layer):
         if not (0 <= slot < self.slots and 0 <= layer < self.layers):
             raise IndexError((slot, layer))
+        if self.placement == "sharded":
+            raise ValueError("A sharded window has one owner per four rows")
+        if self.placement == "replica":
+            return 0, (slot * self.layers + layer) * self.window
         local, owner = divmod(slot * self.slot_stride + layer, self.chips)
         return owner, local * self.window
 
     def snapshot_rows(self, slot: int, layer: int, *, banks: int, address: int, stride: int):
         """One migration row per ring position. DRAM banks rotate every 32 rows."""
-        owner, base = self.entry(slot, layer)
         size = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
         for pos in range(self.window):
-            stripe, row = divmod(base + pos, size)
+            if self.placement == "sharded":
+                owner, lane = divmod(pos, 4)
+                page = (slot * self.slot_stride + layer) * 4 + lane
+            else:
+                owner, base = self.entry(slot, layer)
+                page = base + pos
+            stripe, row = divmod(page, size)
             offset, bank = divmod(stripe, banks)
             yield pos, owner, bank, address + (offset * size + row) * stride
 
@@ -71,7 +88,9 @@ class SharedWindow:
             mla.active_seq_len,
             mesh.get_num_devices(),
             config.loop_window_size,
+            placement=os.getenv("TT_GLM54_HISTORY", "paired"),
         )
+        self.gathered = None
         self.sp_axis = mla.sp_axis
         if mla.tp_shard_kv_axis is None:
             raise ValueError("Shared window requires TP-deduplicated KV")
@@ -97,9 +116,46 @@ class SharedWindow:
         grid = mesh.compute_with_storage_grid_size()
         self.overlap = (grid.x, grid.y) == (12, 10)
 
+    @property
+    def direct(self):
+        return self.layout.placement in ("direct", "sharded")
+
+    def gather(self, values, cache):
+        # Preserve the projected rows until after the TP-deduplicated workspace write.
+        if isinstance(values, tuple):
+            latent, rope = values
+            rope_dram = ttnn.to_memory_config(rope, ttnn.DRAM_MEMORY_CONFIG)
+            if self.history.dtype == ttnn.bfloat16:
+                latent = ttnn.to_memory_config(latent, ttnn.DRAM_MEMORY_CONFIG)
+            packed = cache.pack(latent, rope_dram)
+        else:
+            packed = values
+        if self.gathered is None:
+            shape = [1, 1, self.layout.chunk, packed.shape[-1]]
+            self.gathered = ttnn.empty(
+                shape,
+                dtype=packed.dtype,
+                layout=packed.layout,
+                device=packed.device(),
+                memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            )
+        ttnn.experimental.high_bw_all_gather(
+            packed, dim=2, cluster_axis=self.sp_axis, output_tensor=self.gathered, num_links=2
+        )
+        return packed
+
     def save(self, metadata, layer: int, prepare_next: bool) -> None:
         mode = ttnn.experimental.WindowTransfer
-        self.transfer(metadata, layer, mode.SAVE_RESTORE if prepare_next else mode.SAVE)
+        if self.direct:
+            self.transfer(
+                metadata, layer, mode.SAVE_SHARDED if self.layout.placement == "sharded" else mode.SAVE_DIRECT
+            )
+        elif self.layout.placement == "replica":
+            self.transfer(metadata, layer, mode.SAVE_REPLICA)
+            if prepare_next:
+                self.transfer(metadata, layer + 1, mode.RESTORE_REPLICA)
+        else:
+            self.transfer(metadata, layer, mode.SAVE_RESTORE if prepare_next else mode.SAVE)
 
     def populate_snapshot(self, table, config_id: int, layer_ids: tuple[int, ...], mesh_device) -> None:
         """Publish one aligned row per ring position, preserving the physical 32-row bank stripes."""
@@ -132,7 +188,7 @@ class SharedWindow:
         if layer < 0 or next_layer >= self.layout.layers:
             raise IndexError(next_layer)
         ttnn.experimental.window_history_transfer(
-            self.workspace,
+            self.gathered if mode == ttnn.experimental.WindowTransfer.SAVE_REPLICA else self.workspace,
             self.history,
             *metadata[:3],
             mode=mode,

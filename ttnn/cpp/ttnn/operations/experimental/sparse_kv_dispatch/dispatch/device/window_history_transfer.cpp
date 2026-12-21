@@ -31,7 +31,7 @@ struct Inputs {
 };
 
 auto& destination(const Params& p, const Inputs& t) {
-    return p.mode == WindowTransfer::RESTORE ? t.workspace : t.history;
+    return (p.mode == WindowTransfer::RESTORE || p.mode == WindowTransfer::RESTORE_REPLICA) ? t.workspace : t.history;
 }
 
 struct Factory {
@@ -57,9 +57,13 @@ struct Factory {
         }
         const uint32_t stride = t.workspace.buffer()->aligned_page_size();
         k.named_compile_time_args = {
-            {"save", p.mode != WindowTransfer::RESTORE},
+            {"save", p.mode != WindowTransfer::RESTORE && p.mode != WindowTransfer::RESTORE_REPLICA},
+            {"replica", p.mode == WindowTransfer::SAVE_REPLICA || p.mode == WindowTransfer::RESTORE_REPLICA},
+            {"sharded", p.mode == WindowTransfer::SAVE_SHARDED},
+            {"sp", mesh.shape()[p.sp_axis]},
             {"paired", p.mode == WindowTransfer::SAVE_RESTORE},
-            {"stripe", t.workspace.logical_shape()[2] / 2},
+            {"save_direct", p.mode == WindowTransfer::SAVE_DIRECT || p.mode == WindowTransfer::SAVE_SHARDED},
+            {"stripe", t.workspace.logical_shape()[2] / (p.mode == WindowTransfer::SAVE_REPLICA ? chips : 2u)},
             {"stride", stride},
             {"rows_per_packet", std::min<uint32_t>(32, tt::tt_fabric::get_tt_fabric_max_payload_size_bytes() / stride)},
             {"payload", t.workspace.logical_shape()[3] * t.workspace.element_size()},
@@ -198,6 +202,15 @@ struct Operation {
             }
             if (x == &t.workspace || x == &t.history) {
                 buffers.push_back(b);
+                if (x == &t.workspace && p.mode == WindowTransfer::SAVE_REPLICA) {
+                    TT_FATAL(
+                        x->memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+                            x->logical_shape().rank() == 4 && x->logical_shape()[0] == 1 &&
+                            x->logical_shape()[1] == 1 && x->logical_shape()[2] == b->num_pages() &&
+                            x->logical_shape()[2] % (chips * 32) == 0 && x->logical_shape()[2] >= chips * window,
+                        "Expected a full gathered chunk in DRAM");
+                    continue;
+                }
                 // The kernel groups adjacent pages within a physical DRAM shard.
                 const auto& nd = x->memory_config().nd_shard_spec();
                 TT_FATAL(
@@ -247,7 +260,10 @@ struct Operation {
             "Expected GLM scaled FP8 or BF16 rows");
         TT_FATAL(
             p.slots > 0 && uint64_t{p.layers} * p.slots <= UINT32_MAX / window &&
-                h.logical_shape()[2] == window * ((p.slots * p.layers + chips - 1) / chips) &&
+                h.logical_shape()[2] ==
+                    window * ((p.mode == WindowTransfer::SAVE_REPLICA || p.mode == WindowTransfer::RESTORE_REPLICA)
+                                  ? p.slots * p.layers
+                                  : ((p.slots * p.layers + chips - 1) / chips)) &&
                 w.logical_shape()[2] >= 2 * window && w.logical_shape()[2] % 64 == 0,
             "Invalid packed history or workspace capacity");
         TT_FATAL(

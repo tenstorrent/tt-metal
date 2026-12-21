@@ -8,7 +8,15 @@
 
 namespace ttnn::operations::experimental::sparse_kv_dispatch {
 
-enum class WindowTransfer : uint32_t { RESTORE, SAVE, SAVE_RESTORE };
+enum class WindowTransfer : uint32_t {
+    RESTORE,
+    SAVE,
+    SAVE_RESTORE,
+    SAVE_DIRECT,
+    SAVE_SHARDED,
+    SAVE_REPLICA,
+    RESTORE_REPLICA
+};
 
 Tensor window_history_transfer(
     const Tensor& workspace,

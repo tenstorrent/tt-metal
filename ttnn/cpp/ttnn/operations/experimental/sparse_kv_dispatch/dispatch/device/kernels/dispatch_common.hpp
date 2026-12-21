@@ -44,7 +44,11 @@ struct DispatchRuntimeArgs {
         rank_table,
         replay_buffer,
         replay_generation,
-        workspace
+        workspace,
+        history,
+        window_start,
+        history_layers,
+        history_layer
     };
 };
 

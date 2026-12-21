@@ -111,6 +111,23 @@ class TtGlm54LoopMLA(ttMLA):
             chunk_start_tensor=None,
         )
 
+    def _pass2_slot(self, storage, cache_batch_idx, metadata):
+        """Physical sources for an ALL or REST dispatch. PREFIX only reads bank A."""
+        slot = self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata)
+        if self._window.direct:
+            # The same virtual IDs and compact ranks work across layers. Only the source changes.
+            if "batch_index_tensor" not in slot:
+                slot = dict(batch_index_tensor=metadata[0], batch_slot_num_layers=1, batch_slot_layer_idx=0)
+            slot.update(
+                sharded_history=self._window.layout.placement == "sharded",
+                history=self._window.history,
+                window_start=metadata[1],
+                history_layers=self._window.layout.slot_stride,
+                history_layer=self.layer_idx - self.config.loop_first_layer,
+                tp_sharded_queries=self._needs_head_to_seq_reshard,
+            )
+        return slot
+
     def _kv_send(self, storage, output, plan, part, slot):
         # Pass 1 on SC1 still uses the physical cache alone.
         if plan.max_rows > self.max_seq_len:
@@ -180,11 +197,16 @@ class TtGlm54LoopMLA(ttMLA):
                 for value in (cache_user_id, start, end)
             ]
         local_layer = self.layer_idx - self.config.loop_first_layer
-        if not window_prepared:
-            self._window.transfer(metadata, local_layer, ttnn.experimental.WindowTransfer.RESTORE)
+        replica = self._window.layout.placement == "replica"
+        if not window_prepared and not self._window.direct:
+            transfer = ttnn.experimental.WindowTransfer
+            self._window.transfer(metadata, local_layer, transfer.RESTORE_REPLICA if replica else transfer.RESTORE)
+        rows = self._window.gather(tt_kvpe, kvpe_cache) if replica else tt_kvpe
         if writer_metadata is None:
             writer_metadata = index.workspace_metadata(metadata)
-        self._window.write(tt_kvpe, writer_metadata, self.tp_shard_kv_axis)
+        self._window.write(rows, writer_metadata, self.tp_shard_kv_axis)
+        if rows is not tt_kvpe:
+            ttnn.deallocate(rows)
         for value in tt_kvpe if isinstance(tt_kvpe, tuple) else (tt_kvpe,):
             ttnn.deallocate(value)
 
@@ -212,7 +234,7 @@ class TtGlm54LoopMLA(ttMLA):
             self._pass2_buffer(parity),
             plan,
             part,
-            self._sparse_dispatch_slot_kwargs(storage, cache_batch_idx, metadata),
+            self._pass2_slot(storage, cache_batch_idx, metadata),
         )
         prefetch = self._pass2_presend(
             next_step,

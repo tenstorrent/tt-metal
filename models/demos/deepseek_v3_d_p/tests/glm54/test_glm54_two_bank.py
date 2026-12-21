@@ -327,7 +327,14 @@ class _Stage:
         slices = []
         for slot in range(NUM_SLOTS):
             for layer in range(len(LOOP_LAYERS)):
+                if state.layout.placement == "sharded":
+                    base = (slot * 2 + layer) * 4
+                    slices.append(raw[:, base : base + 4].reshape(128, -1))
+                    continue
                 owner, base = state.layout.entry(slot, layer)
+                if state.layout.placement == "replica":
+                    copies = _byte_rows(raw[:, base : base + 128])
+                    assert torch.equal(copies, copies[:1].expand_as(copies))
                 slices.append(raw[owner, base : base + 128])
         return torch.stack(slices).view(NUM_SLOTS, len(LOOP_LAYERS), 128, -1)
 
@@ -642,6 +649,28 @@ def test_two_bank_traced(mesh_device, window_format):
         for mla in stage.pass2.values():
             mla.set_trace_controller(controller)
 
+    # Match the full padded output and persistent logical bytes against the paired path first.
+    if stage.window.layout.placement != "paired":
+        import os
+        from unittest.mock import patch
+
+        from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import SharedWindow
+
+        candidate = stage.window
+        with patch.dict(os.environ, TT_GLM54_HISTORY="paired"):
+            stage.window = SharedWindow(stage.pass2[layers[0]])
+        for mla in stage.pass2.values():
+            mla._window = stage.window
+        stage.poison_window(HISTORY_SENTINEL_BYTE)
+        reference = []
+        for slot, start, end in schedule:
+            sets = stage.pass1_chunk(slot, start, end)
+            metadata = [replicated_uint32_scalar(mesh_device, v) for v in (slot, start, end)]
+            outputs = forward(sets, inputs(slot, start, end), metadata)
+            reference.append(([stage.output_to_torch(t, start) for t in outputs], _byte_rows(stage.history_rows())))
+        stage.window = candidate
+        for mla in stage.pass2.values():
+            mla._window = candidate
     stage.poison_window(HISTORY_SENTINEL_BYTE)
     eager = []
     for slot, start, end in schedule:
@@ -649,6 +678,13 @@ def test_two_bank_traced(mesh_device, window_format):
         metadata = [replicated_uint32_scalar(mesh_device, v) for v in (slot, start, end)]
         outputs = forward(sets, inputs(slot, start, end), metadata)
         eager.append([stage.output_to_torch(t, start) for t in outputs])
+        if stage.window.layout.placement != "paired":
+            expected, history = reference[len(eager) - 1]
+            actual = _byte_rows(stage.history_rows())
+            assert torch.equal(actual, history), (slot, start, (actual != history).nonzero()[:8])
+            for got, ref in zip(eager[-1], expected, strict=True):
+                assert torch.equal(got, ref), (slot, start, (got != ref).nonzero()[:8])
+            print("MATCH paired", stage.window.layout.placement, window_format, slot, start, end, flush=True)
     ttnn.synchronize_device(mesh_device)
     eager_cache = _byte_rows(stage.persistent_cache())
     assert (eager_cache[:, :, MAX_POSITIONS:] != HISTORY_SENTINEL_BYTE).any(), "the eager schedule wrote no history"
@@ -750,3 +786,53 @@ def test_two_bank_presend_matches_inline_dispatch(mesh_device):
             ), f"pass-2 output {k} of the pre-sent layer L{layer} differs from the in-line dispatch"
         else:
             assert not failures, failures
+
+
+@pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Direct dispatch requires a Blackhole Galaxy")
+@pytest.mark.timeout(0)
+def test_direct_history_dispatch(mesh_device):
+    """Inspect the compact rows themselves, including a padded query just past an SP boundary."""
+    from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SparseKvDispatchPart as Part
+
+    stage = _Stage(mesh_device, "bf16")
+    stage.poison_window(0xA5)
+    assert stage.window.direct
+    h = stage.window.history
+    seed = torch.zeros(32, h.shape[2], h.shape[3], dtype=torch.bfloat16)
+    seed[..., 0] = torch.arange(32).unsqueeze(1) + 1
+    seed[..., 1] = torch.arange(h.shape[2]) % 128
+    stage.reset_history(stage.history_input(_byte_rows(seed).reshape(1, 1, -1, 2 * h.shape[3])))
+    first, second = (stage.pass2[layer] for layer in LOOP_LAYERS)
+    storage = stage.cache.storage
+    index = first._two_bank
+    topk = ttnn.from_torch(
+        torch.zeros(first.indexer_indices_shape(), dtype=torch.int32),
+        device=mesh_device,
+        dtype=ttnn.uint32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh_device),
+    )
+    # First SP shard has 32 valid rows left. The next shard's first (padded) query
+    # still requests 95 old rows. Slot 0, layer 0 also exercises an on-owner copy.
+    for slot, start, end in [(0, 608, 640), (1, 608, 736), (0, 5088, 5216), (1, 96, 129)]:
+        meta = [replicated_uint32_scalar(mesh_device, v) for v in (slot, start, end)]
+        index.start_chunk(meta[1], meta[2])
+        joint, _ = index.joint_for(0, topk)
+        first._dispatch.invalidate()
+        plan = first._pass2_plan(joint)
+        ranks = stage.per_chip(plan.compact_indices).long()
+        for i, mla in enumerate((first, second)):
+            kwargs = mla._pass2_slot(storage, mla._cache_batch_idx(slot, i), meta)
+            out = mla._kv_send(storage, mla._pass2_buffer(None), plan, Part.REST if i else Part.ALL, kwargs)
+            for offset in [0] if start == 96 else [0, 32]:
+                sp = (start + offset) % CHUNK // 640
+                chip = sp * 4
+                pages = ttnn.to_torch(ttnn.get_device_tensors(out)[chip])[0, 0]
+                old = torch.arange(max(0, start + offset - 127), start)
+                got = pages[ranks[sp, 0, 0, : len(old)]]
+                if stage.window.layout.placement == "sharded":
+                    expected = seed[(old % 128) // 4, slot * 8 + i * 4 + old % 4]
+                else:
+                    expected = seed[i, slot * 128 + old % 128]
+                assert torch.equal(got, expected), (slot, start, i, chip)

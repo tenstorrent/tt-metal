@@ -36,6 +36,54 @@ void kernel_main() {
         noc_async_read(meta.get_noc_addr(0), scalars + i * 64, 4);
     }
     const uint32_t me = get_arg_val<uint32_t>(0);
+    // Replication only uses local DRAM. The all-gather already completed on this chip.
+    if constexpr (get_named_compile_time_arg_val("replica")) {
+        noc_async_read_barrier();
+        const uint32_t slot = *addr_to_l1_ptr(scalars);
+        const uint32_t start = *addr_to_l1_ptr(scalars + 64);
+        const uint32_t end = *addr_to_l1_ptr(scalars + 128);
+        if (slot >= slots || end < start || end - start > chunk) {
+            return;
+        }
+        const uint32_t base = (slot * layers + get_common_arg_val<uint32_t>(5)) * window;
+        const uint32_t n = first_save ? std::min(window, end - start) : std::min(window - 1, start);
+        const uint32_t first = (first_save ? end : start) - n;
+        if (!first_save && !start) {
+            for (uint32_t i = 0; i < stride / 4; ++i) {
+                addr_to_l1_ptr(outgoing)[i] = 0;
+            }
+            for (uint32_t i = 0; i < window; ++i) {
+                noc_async_write(outgoing, hist.get_noc_addr(base + i), stride);
+            }
+        }
+        constexpr uint32_t local = chunk / get_named_compile_time_arg_val("sp");
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t pos = first + i;
+            if constexpr (first_save) {
+                const uint32_t rank = pos % chunk / local;
+                const uint32_t offset = rank == start % chunk / local ? start % local : 0;
+                const uint32_t page = rank * local + (pos + local - offset) % local;
+                noc_async_read(ws.get_noc_addr(page), outgoing + i * stride, payload);
+            } else if (pos % chunk / stripe == me) {
+                noc_async_read(hist.get_noc_addr(base + pos % window), outgoing + i * stride, stride);
+            }
+        }
+        noc_async_read_barrier();
+        for (uint32_t i = 0; i < n; ++i) {
+            const uint32_t pos = first + i;
+            if constexpr (first_save) {
+                for (uint32_t j = payload / 4; j < stride / 4; ++j) {
+                    addr_to_l1_ptr(outgoing + i * stride)[j] = 0;
+                }
+                noc_async_write(outgoing + i * stride, hist.get_noc_addr(base + pos % window), stride);
+            } else if (pos % chunk / stripe == me) {
+                const uint32_t page = (start % chunk < start - pos ? stripe : 0) + pos % stripe;
+                noc_async_write(outgoing + i * stride, ws.get_noc_addr(page), stride);
+            }
+        }
+        noc_async_write_barrier();
+        return;
+    }
     const uint32_t count = get_arg_val<uint32_t>(1);
     size_t routes = 2;
     tt::tt_fabric::RoutingPlaneConnectionManager connections;
@@ -102,27 +150,37 @@ void kernel_main() {
     // while the save owner is still waiting, even to that same owner.
     barrier();
     const auto transfer = [&](bool save, uint32_t index, uint32_t incoming, uint32_t arrived) {
+        constexpr bool sharded = get_named_compile_time_arg_val("sharded");
         const uint32_t owner = index % chips;
-        const uint32_t base = index / chips * window;
+        const uint32_t base = sharded ? index * 4 : index / chips * window;
         const uint32_t n = save ? std::min(window, end - start) : std::min(window - 1, start);
         const uint32_t first = (save ? end : start) - n;
         // Chunk, stripe, ring and history boundaries are multiples of 32, so
         // both physical spans share the low five bits of the absolute position.
         constexpr uint32_t packet = get_named_compile_time_arg_val("rows_per_packet");
-        const auto span = [&](uint32_t i) { return std::min(packet, std::min(n - i, 32u - (first + i) % 32u)); };
+        const auto span = [&](uint32_t i) {
+            return std::min(packet, std::min(n - i, sharded ? 4u - (first + i) % 4u : 32u - (first + i) % 32u));
+        };
         const uint32_t offset = (start % chunk + 2 * chunk + first - start) % (2 * chunk);
         const auto row = [&](uint32_t i) { return (offset + i) % (2 * chunk); };
         const auto chip = [&](uint32_t i) { return row(i) / stripe % chips; };
         const auto page = [&](uint32_t i) { return row(i) / chunk * stripe + row(i) % stripe; };
-        const auto history = [&](uint32_t i) { return base + (first + i) % window; };
+        const auto history = [&](uint32_t i) { return base + (first + i) % (sharded ? 4 : window); };
         const auto src = [&](uint32_t i) { return save ? chip(i) : owner; };
-        const auto dst = [&](uint32_t i) { return save ? owner : chip(i); };
-        if (!save && !start && me == owner) {
+        const auto dst = [&](uint32_t i) { return sharded ? ((first + i) % window) / 4 : (save ? owner : chip(i)); };
+        // Without a RESTORE the first partial SAVE also initializes unused rows on slot reuse.
+        constexpr bool save_direct = get_named_compile_time_arg_val("save_direct");
+        if (!start && (!save || (save_direct && n < window)) && (sharded || me == owner)) {
             for (uint32_t i = 0; i < stride / 4; ++i) {
                 addr_to_l1_ptr(outgoing)[i] = 0;
             }
-            for (uint32_t i = 0; i < window; ++i) {
-                noc_async_write(outgoing, hist.get_noc_addr(base + i), stride);
+            for (uint32_t i = save ? n : 0; i < window; ++i) {
+                if (!sharded || i / 4 == me) {
+                    noc_async_write(outgoing, hist.get_noc_addr(base + (sharded ? i % 4 : i)), stride);
+                }
+            }
+            if constexpr (save_direct) {
+                noc_async_write_barrier();  // SAVE may immediately refill outgoing.
             }
         }
         uint32_t expected = 0;

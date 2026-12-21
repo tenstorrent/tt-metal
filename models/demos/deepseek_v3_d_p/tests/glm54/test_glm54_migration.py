@@ -212,6 +212,10 @@ def _history(runtime, slot):
     raw = cache_bytes(window.history, runtime.mesh_device)
     rows = []
     for ordinal in range(28):
+        if window.layout.placement == "sharded":
+            base = slot * 112 + ordinal * 4
+            rows.append(raw[:, base : base + 4].reshape(128, -1))
+            continue
         owner, base = window.layout.entry(slot, ordinal)
         rows.append(raw[owner, base : base + 128])
     return torch.stack(rows)
@@ -417,9 +421,22 @@ def test_glm54_window_device_addresses(mesh_device, device_params):
     for layer in (54, 58, 81):
         for slot in (0, 1):
             locs = [table.lookup(layer, pos, slot, 0) for pos in range(128)]
-            (node,) = table.get_device_group(locs[0].device_group_index).fabric_node_ids
-            uid = ttnn.cluster.get_chip_unique_id_from_fabric_node_id(mesh_device, int(node.mesh_id), int(node.chip_id))
-            rows = d.read_dram_umd_batch([uid] * 128, [loc.noc_addr for loc in locs], [loc.size_bytes for loc in locs])
+            uids = []
+            for loc in locs:
+                (node,) = table.get_device_group(loc.device_group_index).fabric_node_ids
+                uids.append(
+                    ttnn.cluster.get_chip_unique_id_from_fabric_node_id(
+                        mesh_device, int(node.mesh_id), int(node.chip_id)
+                    )
+                )
+            rows = d.read_dram_umd_batch(uids, [loc.noc_addr for loc in locs], [loc.size_bytes for loc in locs])
             actual = torch.frombuffer(bytearray(rows), dtype=torch.uint8).view(128, -1)
-            expected = raw[layer - 54, slot * 128 : (slot + 1) * 128]
+            if window.layout.placement == "sharded":
+                base = slot * 112 + (layer - 54) * 4
+                expected = raw[:, base : base + 4].reshape(128, -1)
+            elif window.layout.placement == "replica":
+                base = (slot * 28 + layer - 54) * 128
+                expected = raw[0, base : base + 128]
+            else:
+                expected = raw[layer - 54, slot * 128 : (slot + 1) * 128]
             assert torch.equal(actual[:, : expected.shape[-1]], expected)

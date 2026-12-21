@@ -60,6 +60,10 @@ struct SparseKvDispatchParams {
     // ports on chips whose Ethernet cores are elsewhere. Falls back to a program per chip when the chips' cores do not
     // fit one placement. Hashed.
     bool single_program = false;
+    uint32_t history_layers = 0;
+    uint32_t history_layer = 0;
+    bool tp_sharded_queries = false;
+    bool sharded_history = false;
 };
 
 // Reserve space for the largest set of recorder streams the factory can place.
@@ -86,6 +90,8 @@ struct SparseKvDispatchInputs {
     std::optional<Tensor> replay_buffer;
     // Optional suffix of the virtual cache, shared by all slots (batch zero).
     std::optional<Tensor> workspace;
+    std::optional<Tensor> history;
+    std::optional<Tensor> window_start;
 };
 
 }  // namespace ttnn::operations::experimental::sparse_kv_dispatch

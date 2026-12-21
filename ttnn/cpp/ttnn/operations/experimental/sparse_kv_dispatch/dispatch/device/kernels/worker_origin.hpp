@@ -44,6 +44,8 @@ struct alignas(64) OriginRoutingParameters {
     uint32_t units_by_trisc[kRoutingTriscs];
     uint32_t replay;
     uint32_t lines_ready;
+    uint32_t history_start;
+    uint32_t history_entry;
     uint32_t owned_words_by_chip[kPlanTableMaxDevices];
 };
 
@@ -63,7 +65,7 @@ struct alignas(64) ReplayHeader {
     uint32_t link_count;
     uint32_t active_port_mask;
     uint32_t format_tag;
-    uint32_t reserved;
+    uint32_t direct_history;
     uint32_t generation;
 };
 
@@ -79,6 +81,8 @@ constexpr uint32_t kReplayPageBytes = 4096;
 constexpr uint32_t kReplayEntriesPerPage = kReplayPageBytes / sizeof(OriginEntry);
 constexpr uint32_t kRecorderSlots = (kReplayPageBytes - sizeof(ReplayHeader)) / sizeof(RecorderSummary);
 constexpr uint32_t kRecordBatchEntries = 64;
+// A transient local_row with this bit holds the virtual global row, even for local copies.
+constexpr uint32_t kHistoryRow = 1u << 31;
 constexpr uint32_t kOriginPortMask = 0xff;
 constexpr uint32_t kRecorderOverflow = UINT32_MAX;
 

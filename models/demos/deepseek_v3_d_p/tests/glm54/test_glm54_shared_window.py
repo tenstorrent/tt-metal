@@ -379,3 +379,45 @@ def test_history_determinism(mesh_device, fmt):
     assert failure is None, failure
     assert_equal(expected_history, cache_bytes(history, mesh), name=f"{fmt} paired history")
     assert_equal(expected_workspace, cache_bytes(workspace, mesh), name=f"{fmt} paired workspace")
+
+
+@pytest.mark.parametrize("mesh_device, device_params", window_mesh_params(), indirect=True)
+@pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
+@pytest.mark.timeout(300)
+def test_history_scatter(mesh_device, monkeypatch):
+    """One trace, including a split sender, partial four-row groups, a wrap and a reused slot."""
+    monkeypatch.setenv("TT_GLM54_HISTORY", "sharded")
+    state = window_state(mesh_device, slots=2)
+    reset_rows(state.history, seeded_rows(state.history, 201))
+    expected = cache_bytes(state.history, mesh_device)
+    meta = [replicated_uint32_scalar(mesh_device, v) for v in (0, 0, 0)]
+    layer = 27
+    with TracedStep(mesh_device, lambda: state.save(meta, layer, False)) as trace:
+        trace.capture()
+        expected[:, 108:112] = 0
+        for seed, (slot, start, end) in enumerate(
+            [
+                (0, 0, 5120),
+                (1, 0, 96),
+                (0, 5120, 5184),
+                (0, 5184, 5344),
+                (1, 96, 5216),
+                (0, 5344, 5471),
+                (1, 5216, 5345),
+                (0, 0, 1),
+                (1, 0, 128),
+                (1, 128, 259),
+            ]
+        ):
+            reset_rows(state.workspace, seeded_rows(state.workspace, seed))
+            before = cache_bytes(state.workspace, mesh_device)
+            for target, v in zip(meta, (slot, start, end), strict=True):
+                ttnn.copy(replicated_uint32_scalar(mesh_device, v), target)
+            trace.replay()
+            base = slot * 112 + layer * 4
+            if not start:
+                expected[:, base : base + 4] = 0
+            pos = torch.arange(max(start, end - 128), end)
+            expected[pos % 128 // 4, base + pos % 4] = before[workspace_rows(start, pos)]
+            assert torch.equal(expected, cache_bytes(state.history, mesh_device)), (slot, start, end)
+            assert torch.equal(before, cache_bytes(state.workspace, mesh_device))
