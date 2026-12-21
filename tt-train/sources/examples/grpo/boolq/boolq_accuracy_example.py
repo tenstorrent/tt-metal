@@ -11,11 +11,10 @@ from pathlib import Path
 from typing import Any, Iterator, Sequence
 
 from datasets import load_dataset
-from huggingface_hub import snapshot_download
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
 from ttml.common.utils import get_tt_metal_runtime_root
-from ttml.trainers.grpo_trainer.grpo_ttml_model import setup_ttml_model
+from ttml.trainers.grpo_trainer.grpo_ttml_model import resolve_model_source, setup_ttml_model
 from ttml.trainers.grpo_trainer.ttml_rollout_sampler import TTMLRolloutSampler
 
 SYSTEM_PROMPT = "You are a concise assistant that outputs short sentences. Print Yes or No in the first sentence. Make sure your Yes/No answer is factually correct."
@@ -60,11 +59,8 @@ def compare_boolq_answers(completion, golden_answer) -> tuple[bool, str]:
 
 
 if __name__ == "__main__":
-    model_source = _RAW_CONFIG["training_config"]["model_source"]
-    model_revision = _RAW_CONFIG["training_config"].get("model_revision")
-    if model_revision and not os.path.isdir(model_source):
-        # Fetch the pinned snapshot once; the tokenizer, the config and the weights then all load from it.
-        model_source = snapshot_download(model_source, revision=model_revision)
+    # Download once (at the pin, for repos in PINNED_REVISIONS); the tokenizer, config and weights all load from it.
+    model_source = resolve_model_source(_RAW_CONFIG["training_config"]["model_source"])
     tokenizer = AutoTokenizer.from_pretrained(model_source)
 
     def format_boolq(example):
