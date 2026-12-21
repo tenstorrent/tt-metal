@@ -28,9 +28,39 @@ def ensure_mol1_src_on_path() -> Path:
     """Locate upstream molence/Mol-1 source checkout and add to sys.path.
 
     Checks MOL1_SRC_DIR env var first, then standard run / localdev locations.
-    Sets LAYERNORM_TYPE=torch so upstream uses pure-PyTorch OpenFoldLayerNorm on CPU.
+    Sets LAYERNORM_TYPE=torch so upstream uses pure-PyTorch OpenFoldLayerNorm on CPU,
+    and installs pure-PyTorch shims for optional host-featurization packages (optree, rdkit)
+    if they are absent from the TTNN Python environment.
     """
     os.environ.setdefault("LAYERNORM_TYPE", "torch")
+    if "optree" not in sys.modules:
+        try:
+            import optree  # noqa: F401
+        except ModuleNotFoundError:
+            import types
+            import torch.utils._pytree as _pytree
+
+            shim = types.ModuleType("optree")
+            shim.tree_map = _pytree.tree_map
+            shim.tree_flatten = _pytree.tree_flatten
+            sys.modules["optree"] = shim
+    if "rdkit" not in sys.modules:
+        try:
+            import rdkit  # noqa: F401
+        except ModuleNotFoundError:
+            import types
+
+            rdkit_mod = types.ModuleType("rdkit")
+            chem_mod = types.ModuleType("rdkit.Chem")
+
+            class _DummyPeriodicTable:
+                def GetElementSymbol(self, atomic_num: int) -> str:
+                    return f"E{atomic_num}"
+
+            chem_mod.GetPeriodicTable = lambda: _DummyPeriodicTable()
+            rdkit_mod.Chem = chem_mod
+            sys.modules["rdkit"] = rdkit_mod
+            sys.modules["rdkit.Chem"] = chem_mod
     candidates = []
     if os.environ.get("MOL1_SRC_DIR"):
         candidates.append(Path(os.environ["MOL1_SRC_DIR"]))
