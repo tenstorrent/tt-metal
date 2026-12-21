@@ -4728,7 +4728,7 @@ tasks:
     cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py && scripts/run_safe_pytest.sh --run-all
       --no-precompile models/demos/deepseek_v41_flash_d_p/tests/bringup/contract/test_kv_layout.py
     metrics: {}
-- id: GS.1
+- id: SR.1
   title: 'OWNER 2026-12-21: the owned send and the gather engine read the 4-bit records straight from the ND-sharded served cache; the 4-core whole-history copy (_copy_records)
     goes'
   step: fix
@@ -4746,7 +4746,7 @@ tasks:
   - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
   - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
   - models/demos/deepseek_v41_flash_d_p/bringup/TESTS.md
-  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/GS.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SR.1_report.md
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
   brief:
     details: 'OWNER 2026-12-21: the 4-bit served KV is SLOWER than the 16-bit path at 4x2k / 1M (attention section 28.16 -> 31.21 ms device; KC.1 A/B off side 2026-12-21
@@ -4763,7 +4763,7 @@ tasks:
       no Python-built programs.
 
       PROBE FIRST (core.probe write): one load, 4x2k at 1024000 and single 8192 at 1024000, attention section device ms and chunk wall/device, before (today''s HEAD)
-      and after; the target is the 16-bit numbers (IX.7: 4x2k@1M attention 28.16, device 93.26, wall 106.8) or better. Record it in results/GS.1_report.md with every
+      and after; the target is the 16-bit numbers (IX.7: 4x2k@1M attention 28.16, device 93.26, wall 106.8) or better. Record it in results/SR.1_report.md with every
       section.
 
       TESTS: extend tests/test_compress_kv_served.py''s owned / engine cases (mesh): the gathered buffers equal today''s byte for byte, and 0 record copies (STATS)
@@ -4813,7 +4813,7 @@ tasks:
   device: true
   precheck: false
   deps:
-  - GS.1
+  - SR.1
   probe_no_gain: owner
   ab:
     env:
