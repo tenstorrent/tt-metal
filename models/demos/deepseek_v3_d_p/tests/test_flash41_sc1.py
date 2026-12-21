@@ -20,10 +20,11 @@ from models.demos.common.prefill.runners.layer_completion_ring_writer import Lay
 from models.demos.deepseek_v3_d_p.tests.flash41.metrics import measure, report
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload
 from models.demos.deepseek_v3_d_p.tests.flash41.records import RecordReader, comparison_errors, decode_record
+from models.demos.deepseek_v3_d_p.tests.flash41.runner import run_shared
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK, RECORDS
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v41_flash import FlashConfig
 
 pytestmark = [
     pytest.mark.skipif(
@@ -60,7 +61,7 @@ def _memory(mesh, phase):
     )
 
 
-def _prepare(mesh, trace, monkeypatch, capacity=61440):
+def _prepare(mesh, trace, monkeypatch, capacity=61440, *, defer_capture=False):
     root = Path(os.environ["DSV41_HF"])
     check_flash_reference(root)
     monkeypatch.setenv("PREFILL_HF_MODEL", str(root))
@@ -95,7 +96,7 @@ def _prepare(mesh, trace, monkeypatch, capacity=61440):
     _memory(mesh, "storage")
     runtime.compile(kv)
     _memory(mesh, "warm")
-    if trace:
+    if trace and not defer_capture:
         runtime.capture_trace(kv)
         _memory(mesh, "captured")
     return runtime, kv, ids, golden
@@ -421,7 +422,7 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
 
     if not trace:
         pytest.skip("This check runs both modes on one loaded stage, starting with trace")
-    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch)
+    runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, defer_capture=True)
     reader = RecordReader(cache, tmp_path)
     sink = _Sink()
     runtime.set_layer_completion_sink(sink)
@@ -467,6 +468,13 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
     reference = []
     try:
         protected = decoder()
+        # Swap slots for the runner pass so a skipped write in the direct
+        # comparison cannot inherit the same bytes at the same positions.
+        shared = [(1 - slot, start, end) for slot, start, end in calls[:3]]
+        assert run_shared(runtime, cache, sink, prompts[::-1], shared) == {1: 79, 0: 5120}
+        assert cache.state.ends == [5120, 64] and cache.state.retained == [5120, 64]
+        assert decoder() == protected
+        runner_records = {1 - slot: published(slot, end) for slot, end in enumerate(cache.state.ends)}
         for mode in ("trace", "eager"):
             ends = {}
             previous = {}
@@ -479,6 +487,8 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
                 for s in previous:
                     if s != slot:
                         assert previous[s] == actual[s], f"Inactive slot {s} changed at {mode} request {i}"
+                if i == len(shared) - 1:
+                    assert actual == runner_records, f"Shared runner differs from direct {mode}"
                 if mode == "trace":
                     reference.append(actual)
                 else:

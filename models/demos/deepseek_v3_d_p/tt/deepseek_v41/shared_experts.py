@@ -5,7 +5,7 @@
 import ttnn
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
-from .adapter import FlashMoEDims
+from ..runners.adapters.deepseek_v41_flash import FlashMoEDims
 from .expert_cache import EXPERTS, HIDDEN, INNER, load_experts
 from .norm import TtLocalRmsNorm
 

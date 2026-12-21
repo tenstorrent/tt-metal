@@ -12,10 +12,10 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.adapter import FlashMoEDims
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import INNER, load_experts
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
+from models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v41_flash import FlashMoEDims
 
 
 def _source():

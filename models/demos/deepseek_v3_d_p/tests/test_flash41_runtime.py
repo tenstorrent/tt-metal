@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.deepseek_v3_d_p.tests.flash41.runner import flash_runner
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import runtime as R
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
@@ -73,10 +74,10 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
 
     runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=traced))
     runtime.stage = Model()
-    runtime.ids, runtime.record = object(), object()
+    runtime.ids, runtime.record = SimpleNamespace(buffer_address=lambda: 1), object()
     if traced:
         runtime.trace = 123
-    device_input = object()
+    device_input = SimpleNamespace(buffer_address=lambda: 2)
     device_meta = object()
     monkeypatch.setattr(R.ttnn, "ReplicateTensorToMesh", lambda mesh: None)
     monkeypatch.setattr(R.ttnn, "is_tensor_storage_on_device", lambda src: src is device_input or src is device_meta)
@@ -134,28 +135,12 @@ def test_runtime_sequence(monkeypatch, traced, host, expect_error):
 
 
 def test_runner_selection(tmp_path, monkeypatch, expect_error):
+    from contextlib import nullcontext
     from dataclasses import replace
+    from unittest.mock import Mock
 
-    from models.demos.common.prefill.adapter import PrefillRunParams, get_adapter
-
-    adapter = get_adapter("deepseek_v41_flash_d_p")
     monkeypatch.setenv("SC1_CACHE", str(tmp_path))
     monkeypatch.setenv("PREFILL_HF_MODEL", str(tmp_path))
-    params = PrefillRunParams(
-        mesh_shape=(8, 4),
-        num_layers=40,
-        first_layer_idx=0,
-        is_first_rank=True,
-        is_last_rank=True,
-        max_seq_len=61440,
-        chunk_size=5120,
-        num_users=2,
-        capacity_factor=1,
-        num_links=2,
-        gate_mode_name="DEVICE_FP32",
-        kv_only_last_layer=False,
-        weight_cache_path=adapter.weight_cache_path((8, 4)),
-    )
     text = dict(
         model_type="deepseek_v41_text",
         num_hidden_layers=40,
@@ -171,13 +156,43 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error):
     )
     path = tmp_path / "config.json"
     path.write_text(json.dumps({"text_config": text}))
-    checkpoint = adapter.load_hf_config()
+    # Exercise main's real manifest, rank slicing, parameter construction and
+    # adapter dispatch without allocating model weights or opening a mesh.
+    with flash_runner() as (runner, producer):
+        adapter = runner.ADAPTER
+        assert producer.ADAPTER.name == adapter.name == "deepseek_v41_flash_d_p"
+        assert producer._completion_layers_per_chunk(None) == 40
+        monkeypatch.setattr(runner, "signal", Mock())
+        monkeypatch.setattr(runner, "install_crash_diagnostics", lambda: None)
+        monkeypatch.setattr(runner, "_runner_mesh", lambda rank, size: nullcontext(None))
+        monkeypatch.setattr(runner, "is_blackhole", lambda: True)
+        monkeypatch.setattr(runner, "_with_warmup_timeout", lambda mesh: nullcontext())
+        monkeypatch.setattr(runner.ttnn.device, "GetOperationTimeoutSeconds", lambda mesh: 0)
+        monkeypatch.setattr(runner.ttnn, "distributed_context_is_initialized", lambda: True)
+        monkeypatch.setattr(runner.ttnn, "distributed_context_get_rank", lambda: 0)
+        monkeypatch.setattr(runner.ttnn, "distributed_context_get_size", lambda: 1)
+        monkeypatch.setattr(runner.ttnn, "distributed_context_barrier", lambda: None)
+        cache = object()
+        monkeypatch.setattr(adapter, "allocate_kv_cache", lambda **kwargs: cache)
+        compile_stage = Mock()
+        monkeypatch.setattr(R.FlashRuntime, "compile", compile_stage)
+        serve = Mock()
+        monkeypatch.setattr(runner, "_serve_request", serve)
+        runner.main()
+        compile_stage.assert_called_once_with(cache)
+        runtime, served, _, checkpoint, _, rank, first = serve.call_args.args
+        assert served is cache and rank == 0 and first
+        assert runtime.checkpoint is checkpoint
+        params = runtime.config
+        assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
+        assert params.use_trace and params.is_last_rank
+        assert runner._TRACE_REGION_SIZE == 512 << 20
+        assert [role.layer_id for role in checkpoint.roles if not role.kv_only] == list(range(20))
+        assert checkpoint.roles[-1].kv_only and checkpoint.roles[-1].layer_id == 20
     text["index_source_layer_ids"].pop()
     path.write_text(json.dumps({"text_config": text}))
     with expect_error(ValueError, "Unexpected Flash KV"):
         adapter.load_hf_config()
-    runtime = adapter.build_runtime(mesh_device=None, hf_config=checkpoint, params=params)
-    assert runtime.checkpoint is checkpoint
     assert runtime.config.weight_cache_path == checkpoint.root == tmp_path
     for bad in (dict(num_layers=21), dict(forward_chunks=2), dict(chunk_size=4096), dict(mesh_shape=(32, 1))):
         with expect_error(ValueError, "Flash SC1"):
