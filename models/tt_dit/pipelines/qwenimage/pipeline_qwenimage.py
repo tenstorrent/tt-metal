@@ -254,7 +254,6 @@ class QwenImagePipelineConfig:
         encoder_fsdp: tuple[int, int] | None,
         num_links: int,
         topology: ttnn.Topology,
-        edit: bool = False,
         use_torch_text_encoder: bool = False,
         use_torch_vae_decoder: bool = False,
         use_torch_vae_encoder: bool = False,
@@ -271,8 +270,7 @@ class QwenImagePipelineConfig:
         """The config for a mesh shape's settings (`QwenImagePipeline.get_pipeline_config`).
 
         Resolutions, buckets and ``max_images`` default to the ones of the checkpoint's kind:
-        text-to-image, Qwen-Image-Edit, or Edit-2509 and 2511. ``edit`` says the config is for an edit checkpoint (its
-        device params reserve the edit trace region), so it must match the checkpoint.
+        text-to-image, Qwen-Image-Edit, or Edit-2509 and 2511.
         """
         mode = _mode(checkpoint_name)
         dit_parallel_config = DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp)
@@ -280,9 +278,6 @@ class QwenImagePipelineConfig:
         if resolutions is None:
             resolutions = mode.resolutions
 
-        if edit != (mode.max_images > 0):
-            msg = f"edit={edit} does not match {checkpoint_name}"
-            raise ValueError(msg)
         if max_images is None:
             max_images = mode.max_images
         if max_images > mode.max_images:
@@ -412,8 +407,9 @@ class QwenImagePipeline(PipelineAPIMixin):
     ) -> QwenImagePipeline:
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_device.shape, edit=_mode(checkpoint_name).max_images > 0)
+        # `edit` only sizes the trace region in get_device_params.
         config = QwenImagePipelineConfig.default(
-            **pipeline_config,
+            **{key: value for key, value in pipeline_config.items() if key != "edit"},
             cfg_enabled=cfg_enabled,
             dbcache=dbcache,
             checkpoint_name=checkpoint_name,
