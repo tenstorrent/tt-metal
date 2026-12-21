@@ -9,6 +9,8 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 
+from .projection import projection_compute_config, upload_projection
+
 
 class TtEngram(LightweightModule):
     """Local row projection, followed by one signed square-root gate per token and stream."""
@@ -19,14 +21,12 @@ class TtEngram(LightweightModule):
         if k_weight.shape != q_weight.shape or wkv.shape[0] != (self.n + 1) * self.dim:
             raise ValueError("Expected one key per stream and one shared value")
         self.eps = norm_eps
-        self.wkv = ttnn.from_torch(wkv.T.contiguous(), device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.bfloat16)
+        self.wkv = upload_projection(device, wkv)
         self.weights = [
             ttnn.from_torch(w[None, None, None, :], device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32)
             for w in (q_weight.float() * k_weight.float())
         ]
-        self.compute = ttnn.types.BlackholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
-        )
+        self.compute = projection_compute_config()
 
     def project(self, rows: ttnn.Tensor) -> ttnn.Tensor:
         """BF16 [tokens, width] to FP32 [1,1,tokens,(n+1)*dim], keys first."""

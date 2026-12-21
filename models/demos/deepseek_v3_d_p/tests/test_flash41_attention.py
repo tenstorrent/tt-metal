@@ -18,7 +18,23 @@ from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_re
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
+
+
+def test_output_projection_weights():
+    wo_a = torch.linspace(-1, 1, 64 * 512).reshape(64, 512)
+    wo_b = torch.linspace(-1, 1, 96 * 64).reshape(96, 64)
+    output = TtV41Output(None, wo_a=wo_a, wo_b=wo_b, o_groups=2)
+    grouped = wo_a.reshape(1, 2, 32, 512).transpose(-2, -1)
+    for weight, expected in ((output.wo_a, grouped), (output.wo_b, wo_b.T)):
+        assert weight.dtype == ttnn.bfloat16 and weight.layout == ttnn.TILE_LAYOUT
+        assert torch.equal(ttnn.to_torch(weight), expected.bfloat16())
+    assert isinstance(output.compute, ttnn.types.BlackholeComputeKernelConfig)
+    assert output.compute.math_fidelity == ttnn.MathFidelity.HiFi4
+    assert not output.compute.math_approx_mode
+    assert output.compute.fp32_dest_acc_en
+    assert not output.compute.packer_l1_acc
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
