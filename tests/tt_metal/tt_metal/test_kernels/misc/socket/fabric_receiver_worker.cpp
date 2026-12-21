@@ -17,7 +17,8 @@ void kernel_main() {
 
     size_t rt_args_idx = 0;
     tt::tt_fabric::WorkerToFabricEdmSender fabric_connection =
-        tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(rt_args_idx);
+        tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<static_cast<ProgrammableCoreType>(
+            PROGRAMMABLE_CORE_TYPE)>(rt_args_idx);
     fabric_connection.open_start();
     auto* socket_packet_header_addr = PacketHeaderPool::allocate_header();
 

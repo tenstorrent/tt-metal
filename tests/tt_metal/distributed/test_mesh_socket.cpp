@@ -33,12 +33,33 @@
 #include <cstring>
 #include <tt-metalium/utils/math.hpp>
 #include <distributed/mesh_device_impl.hpp>
+#include <tt-metalium/experimental/device.hpp>
+#include "impl/buffers/idle_eth_l1_arena.hpp"
+#include "impl/kernels/kernel.hpp"
+#include <tt-metalium/execution/slow_dispatch.hpp>
 
 namespace tt::tt_metal::distributed {
 
 using MeshSocketTest = MeshDevice2x4Fixture;
 using MeshSocketTest1DFabric = MeshDevice2x4Fabric1DFixture;
 using MeshSocketTest2DFabric = MeshDevice2x4Fabric2DFixture;
+
+// Idle Ethernet cores run kernels only under slow dispatch.
+class IdleEthernetMeshSocketTest : public MeshDeviceFixtureBase {
+protected:
+    IdleEthernetMeshSocketTest() :
+        MeshDeviceFixtureBase(Config{
+            .mesh_shape = MeshShape{2, 4},
+            .fabric_config = tt_fabric::FabricConfig::FABRIC_2D,
+            .allow_slow_dispatch = true}) {}
+
+    void SetUp() override {
+        if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
+            GTEST_SKIP() << "Idle Ethernet cores run kernels only under slow dispatch";
+        }
+        MeshDeviceFixtureBase::SetUp();
+    }
+};
 
 struct SocketCoreMapping {
     CoreCoord sender_core;
@@ -749,6 +770,106 @@ void test_single_connection_multi_device_socket(
     EnqueueMeshWorkload(md1->mesh_command_queue(0), recv_mesh_workload, false);
     std::vector<uint32_t> recv_data_readback;
     ReadShard(md1->mesh_command_queue(0), recv_data_readback, recv_data_buffer, MeshCoordinate(0, 0));
+    EXPECT_EQ(src_vec, recv_data_readback);
+}
+
+// Sends data_size bytes over a socket whose two endpoints sit on idle Ethernet cores of md0 and md1, and checks them
+// where the receiver writes them, a Tensix L1 buffer on md1.
+void test_single_connection_multi_device_socket_on_idle_ethernet(
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md0,
+    const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& md1,
+    std::size_t socket_fifo_size,
+    std::size_t page_size,
+    std::size_t data_size) {
+    const MeshCoordinate coord(0, 0);
+    const auto sender_cores = experimental::Device::get_available_idle_ethernet_cores(*md0, coord);
+    const auto recv_cores = experimental::Device::get_available_idle_ethernet_cores(*md1, coord);
+    if (sender_cores.empty() || recv_cores.empty()) {
+        GTEST_SKIP() << "Both devices need an idle Ethernet core";
+    }
+    const CoreCoord sender_core = sender_cores.front();
+    const CoreCoord recv_core = recv_cores.front();
+    const CoreCoord recv_data_core(0, 0);
+    const auto recv_data_virtual_coord = md1->worker_core_from_logical_core(recv_data_core);
+
+    auto& control_plane = tt::tt_metal::MetalContext::instance().get_control_plane();
+    IDevice* sender_device = md0->impl().get_device(coord);
+    const auto sender_fabric_node_id = control_plane.get_fabric_node_id_from_physical_chip_id(sender_device->id());
+    const auto recv_fabric_node_id =
+        control_plane.get_fabric_node_id_from_physical_chip_id(md1->impl().get_device(coord)->id());
+
+    SocketConnection socket_connection(
+        MeshCoreCoord(coord, sender_core, CoreType::ETH), MeshCoreCoord(coord, recv_core, CoreType::ETH));
+    SocketConfig socket_config({socket_connection}, SocketMemoryConfig(BufferType::L1, socket_fifo_size));
+    auto [send_socket, recv_socket] = MeshSocket::create_socket_pair(md0, md1, socket_config);
+
+    // The sender reads its pages from its own L1, which only the idle Ethernet arena hands out.
+    const auto sender_data = md0->impl().idle_eth_l1_arena().allocate(
+        {{.chip = sender_device->id(), .core = sender_core}},
+        data_size,
+        tt::tt_metal::MetalContext::instance().hal().get_alignment(HalMemType::L1));
+    std::vector<uint32_t> src_vec(data_size / sizeof(uint32_t));
+    std::iota(src_vec.begin(), src_vec.end(), 0);
+    tt::tt_metal::detail::WriteToDeviceL1(sender_device, sender_core, sender_data->addr(), src_vec, CoreType::ETH);
+
+    const DeviceLocalBufferConfig recv_device_local_config{
+        .page_size = data_size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(
+            ShardSpecBuffer(CoreRangeSet(recv_data_core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED),
+        .bottom_up = false};
+    auto recv_data_buffer =
+        MeshBuffer::create(ReplicatedBufferConfig{.size = data_size}, recv_device_local_config, md1.get());
+
+    auto sender_program = CreateProgram(*md0);
+    auto sender_kernel = CreateKernel(
+        sender_program,
+        "tests/tt_metal/tt_metal/test_kernels/misc/socket/fabric_sender.cpp",
+        sender_core,
+        EthernetConfig{
+            .eth_mode = Eth::IDLE,
+            .noc = NOC::NOC_0,
+            .compile_args =
+                {static_cast<uint32_t>(send_socket.get_config_buffer_address()),
+                 static_cast<uint32_t>(sender_data->addr()),
+                 static_cast<uint32_t>(page_size),
+                 static_cast<uint32_t>(data_size)},
+            .defines = {
+                {"FABRIC_MAX_PACKET_SIZE", std::to_string(tt_fabric::get_tt_fabric_max_payload_size_bytes())}}});
+    std::vector<uint32_t> sender_rtas;
+    tt_fabric::append_fabric_connection_rt_args(
+        *md0, sender_fabric_node_id, recv_fabric_node_id, 0, sender_program, sender_core, sender_rtas, CoreType::ETH);
+    tt_metal::SetRuntimeArgs(sender_program, sender_kernel, sender_core, sender_rtas);
+
+    auto recv_program = CreateProgram(*md1);
+    auto recv_kernel = CreateKernel(
+        recv_program,
+        "tests/tt_metal/tt_metal/test_kernels/misc/socket/fabric_receiver_worker.cpp",
+        recv_core,
+        EthernetConfig{
+            .eth_mode = Eth::IDLE,
+            .noc = NOC::NOC_0,
+            .compile_args = {
+                static_cast<uint32_t>(recv_socket.get_config_buffer_address()),
+                static_cast<uint32_t>(page_size),
+                static_cast<uint32_t>(data_size),
+                static_cast<uint32_t>(recv_data_virtual_coord.x),
+                static_cast<uint32_t>(recv_data_virtual_coord.y),
+                static_cast<uint32_t>(recv_data_buffer->address())}});
+    std::vector<uint32_t> recv_rtas;
+    tt_fabric::append_fabric_connection_rt_args(
+        *md1, recv_fabric_node_id, sender_fabric_node_id, 0, recv_program, recv_core, recv_rtas, CoreType::ETH);
+    tt_metal::SetRuntimeArgs(recv_program, recv_kernel, recv_core, recv_rtas);
+
+    auto sender_mesh_workload = MeshWorkload();
+    sender_mesh_workload.add_program(MeshCoordinateRange(md0->shape()), std::move(sender_program));
+    auto recv_mesh_workload = MeshWorkload();
+    recv_mesh_workload.add_program(MeshCoordinateRange(md1->shape()), std::move(recv_program));
+    EnqueueMeshWorkload(md0->mesh_command_queue(0), sender_mesh_workload, false);
+    EnqueueMeshWorkload(md1->mesh_command_queue(0), recv_mesh_workload, false);
+    std::vector<uint32_t> recv_data_readback;
+    ReadShard(md1->mesh_command_queue(0), recv_data_readback, recv_data_buffer, coord);
     EXPECT_EQ(src_vec, recv_data_readback);
 }
 
@@ -1613,6 +1734,15 @@ void run_single_connection_multi_device_socket(FixtureT* fixture) {
 }
 
 template <typename FixtureT>
+void run_single_connection_multi_device_socket_on_idle_ethernet(FixtureT* fixture) {
+    auto [coord0, coord1] = get_random_mesh_coordinates(fixture->get_mesh_device()->shape());
+    auto md0 = fixture->get_mesh_device()->create_submesh(MeshShape(1, 1), coord0);
+    auto md1 = fixture->get_mesh_device()->create_submesh(MeshShape(1, 1), coord1);
+    test_single_connection_multi_device_socket_on_idle_ethernet(md0, md1, 1024, 64, 2048);
+    test_single_connection_multi_device_socket_on_idle_ethernet(md0, md1, 4096, 1088, 9792);
+}
+
+template <typename FixtureT>
 void run_single_connection_multi_device_socket_with_cbs(FixtureT* fixture) {
     constexpr auto tile_size_bytes = tile_size(tt::DataFormat::UInt32);
     auto [coord0, coord1] = get_random_mesh_coordinates(fixture->get_mesh_device()->shape());
@@ -2218,6 +2348,10 @@ TEST_F(MeshSocketTest2DFabric, SingleConnectionMultiDeviceSocketWithWorkers) {
 }
 
 TEST_F(MeshSocketTest2DFabric, SingleConnectionMultiDeviceSocket) { run_single_connection_multi_device_socket(this); }
+
+TEST_F(IdleEthernetMeshSocketTest, SingleConnectionMultiDeviceSocket) {
+    run_single_connection_multi_device_socket_on_idle_ethernet(this);
+}
 
 TEST_F(MeshSocketTest2DFabric, SingleConnectionMultiDeviceSocketWithCBs) {
     run_single_connection_multi_device_socket_with_cbs(this);

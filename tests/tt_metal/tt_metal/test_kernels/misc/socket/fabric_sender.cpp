@@ -40,7 +40,8 @@ void kernel_main() {
     // Setup Fabric Headers and Connections
     size_t rt_args_idx = 0;
     tt::tt_fabric::WorkerToFabricEdmSender fabric_connection =
-        tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<ProgrammableCoreType::TENSIX>(rt_args_idx);
+        tt::tt_fabric::WorkerToFabricEdmSender::build_from_args<static_cast<ProgrammableCoreType>(
+            PROGRAMMABLE_CORE_TYPE)>(rt_args_idx);
 
     // This kernel relies on two fabric headers stored in fabric_packet_header_cb:
     //  - data_packet_header: Used for issuing writes to downstream data cores
