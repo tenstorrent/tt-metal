@@ -313,14 +313,14 @@ inline void _llk_math_transpose_dest_(const std::uint32_t tile_idx)
     else if constexpr (transpose_dest_faces_no_from_risc_mode<TRANSPOSE_OF_FACES, EN_32BIT_DEST>())
     {
         // F0/F1, then F2/F3: each pair reads both faces into SrcB before writing them back, at fixed Dest rows through ADDR_MOD_1, so no counter moves.
-        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
-        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
-        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
-        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
-        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
-        _llk_math_transpose_dest_emit_face_read_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
-        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
-        _llk_math_transpose_dest_emit_face_write_<true /*EN_32BIT_DEST*/>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 0 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 16 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_read_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(0 /*srcb_row_base*/, 32 /*dest_row_base*/);
+        _llk_math_transpose_dest_emit_face_write_<EN_32BIT_DEST>(32 /*srcb_row_base*/, 48 /*dest_row_base*/);
         TTI_CLEARDVALID(
             p_cleardvalid::CLR_SRCB_VLD,
             0 /*cleardvalid_S*/,
