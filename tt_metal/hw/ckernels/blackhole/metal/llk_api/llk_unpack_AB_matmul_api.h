@@ -17,18 +17,31 @@
 // matmul_kernel_ttsync of the kernel's JIT inputs
 constexpr bool llk_unpack_AB_matmul_kernel_ttsync() {
     // a kernel bound by the kernel config buffer keeps the polling unpack at LoFi (the ttsync unpack is larger); a LoFi
-    // half-sync kernel of long-K one-tile calls takes it (its poll binds the call)
+    // half-sync kernel of long-K one-tile calls takes it (its poll binds the call). The chunk gated delta kernels
+    // (32 or 33 CBs at HiFi4 with a 32-bit DEST: chunk_gdn_prep, prepare_chunk_recurrence) sit under 4 KB from the
+    // kernel config buffer limit and keep it at any fidelity.
     return (matmul_kernel_ttsync(
                 MATH_FIDELITY, DST_SYNC_MODE == DstSync::SyncFull, DST_ACCUM_MODE, unpack_src_format) ||
             (MATH_FIDELITY == MathFidelity::LoFi && DST_SYNC_MODE == DstSync::SyncHalf &&
              llk_unpack_AB_matmul_named_1x1_long_k())) &&
-           !(MATH_FIDELITY == MathFidelity::LoFi && LLK_SIZE_MODE);
+           !(MATH_FIDELITY == MathFidelity::LoFi && LLK_SIZE_MODE) &&
+           !(MATH_FIDELITY == MathFidelity::HiFi4 && DST_ACCUM_MODE &&
+             (::ckernel::llk_configured_cbs(unpack_src_format) == ::ckernel::llk_size_mode_gdn_cbs ||
+              ::ckernel::llk_configured_cbs(unpack_src_format) == ::ckernel::llk_size_mode_gdn_cbs + 1));
 }
 
 // Unified cores, shared by the CB-id API below and the LLKOperand API (experimental/2_0/). Matmul unpack is
 // FORMAT-FREE at the op level (src/dst formats are programmed at compute_kernel_hw_startup<SrcOrder::Reverse>),
 // so the cores take only the in0/in1 tile shapes + runtime addresses + per-tile sizes. The LLK maps
 // in0 -> SrcB and in1 -> SrcA.
+
+// Whether the last matmul unpack init turned Auto TTSync on (0 or 1; 2: no init has run). A call that takes the ttsync rows needs an init that did:
+// that init orders the unpack config stores once (the rows have no per row stall for them). A polling call after an init that turned it on is
+// fine: its per row stall orders them again. The state exists only with ENABLE_LLK_ASSERT, so release kernels carry neither the store nor the check.
+#ifdef ENABLE_LLK_ASSERT
+inline std::uint32_t llk_unpack_AB_matmul_init_ttsync = 2;
+#endif
+
 template <
     std::uint32_t auto_ttsync = false,
     bool stream_narrow = false,
@@ -42,11 +55,18 @@ inline void llk_unpack_AB_matmul_init_impl(
     const ckernel::TensorShape in0_tensor_shape,
     const ckernel::TensorShape in1_tensor_shape,
     const matmul_held_a_arg<reuse_dir> held_a = {}) {
+    static_assert(
+        auto_ttsync != 2 && (auto_ttsync == 0 || auto_ttsync == 3 || llk_unpack_AB_matmul_kernel_ttsync()),
+        "only a kernel the firmware restores may turn Auto TTSync on, and metal never takes the value 2 (no "
+        "UNPACK_SYNC post)");
+#ifdef ENABLE_LLK_ASSERT
+    llk_unpack_AB_matmul_init_ttsync = auto_ttsync != 0 ? 1 : 0;
+#endif
     // a kernel bound by the kernel config buffer (LLK_SIZE_MODE) keeps main's per-call direction at reuse_dir 0
     // (matmul_lib_reuse_dir): its init records none and its calls hold the operand their own ct_dim >= rt_dim picks, so
     // its code stays main's
     constexpr std::uint32_t lib_dir = matmul_lib_reuse_dir<reuse_dir, LLK_SIZE_MODE>;
-    _llk_unpack_AB_matmul_init_<0, 0, 0, stream_narrow, stream_z, lib_dir>(
+    _llk_unpack_AB_matmul_init_<0, 0, auto_ttsync, stream_narrow, stream_z, lib_dir>(
         transpose, ct_dim, rt_dim, kt_dim, in0_tensor_shape, in1_tensor_shape, matmul_held_a_arg<lib_dir>(held_a));
 }
 
@@ -73,11 +93,20 @@ inline void llk_unpack_AB_matmul_impl(
     const std::uint32_t rt_dim,
     const std::uint32_t kt_dim,
     const std::uint32_t held_a = matmul_held_a_init) {
+    static_assert(
+        auto_ttsync != 2 && (auto_ttsync == 0 || auto_ttsync == 3 || llk_unpack_AB_matmul_kernel_ttsync()),
+        "the ttsync matmul unpack runs only where every matmul init turns it on, and metal never takes the value 2 (no "
+        "UNPACK_SYNC post)");
+    #ifdef ENABLE_LLK_ASSERT
+    LLK_ASSERT(
+        llk_unpack_AB_matmul_init_ttsync == 2 || llk_unpack_AB_matmul_init_ttsync == 1 || auto_ttsync == 0,
+        "matmul unpack: a call that takes the Auto TTSync rows follows an init that polls; the init orders the unpack config stores once for those rows");
+#endif
     WAYPOINT("UPMW");
     _llk_unpack_AB_matmul_<
         0,
         0,
-        0,
+        auto_ttsync,
         get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>(),
         false,
         // max_row_tiles: the DEST capacity, so a row of 9 to 16 tiles gets the full context 1 mask

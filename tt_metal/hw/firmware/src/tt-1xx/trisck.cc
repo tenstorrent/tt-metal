@@ -64,6 +64,15 @@ volatile tt_reg_ptr uint* PTR_CONST mailbox_base[4] = {
 #undef PTR_CONST
 }  // namespace ckernel
 
+// Hooks around run_kernel(): a header the kernel includes defines them to run code before and after the kernel (the
+// matmul API of Blackhole does, for Auto TTSync); they are empty otherwise.
+#ifndef LLK_KERNEL_ENTER
+#define LLK_KERNEL_ENTER()
+#endif
+#ifndef LLK_KERNEL_EXIT
+#define LLK_KERNEL_EXIT()
+#endif
+
 extern "C" [[gnu::section(".start")]]
 uint32_t _start() {
     // Enable GPREL optimizations.
@@ -93,7 +102,9 @@ uint32_t _start() {
     EARLY_RETURN_FOR_DEBUG
     WAYPOINT("K");
     RiscvPmcBegin();
+    LLK_KERNEL_ENTER();
     run_kernel();
+    LLK_KERNEL_EXIT();
     RiscvPmcEnd();
     WAYPOINT("KD");
     EARLY_RETURN_FOR_DEBUG_EXIT;
