@@ -99,10 +99,10 @@ ones this package applies (the ops' arguments):
                       the other modes' price), PK replaces it below its price without PK_CB's test (the terms they share:
                       sender pages, il read, writer pages); 0 = PK_CB's test always (TINY16; A / B only)
   TH_P1=0             C++ (TINY17): the 1D on th-row tiles not offered at one slice per core (pcn 1; rule B; A / B only)
-  PK_CALL=0|free      C++ (TINY18, DESIGN.md 2.97 TINY18): default on: PK_CB's test is the call's in the block depth: where a PK
-                      candidate passes it, every block depth of that pick's slice (pcn, subblock) is priced without it and
-                      the cheaper taken; 0 = the test per candidate (TINY16-17: only the passing, often shallow, blocks);
-                      free = every slice too (A / B only)
+  PK_CALL=0|glx|free  C++ (TINY18, DESIGN.md 2.97 TINY18): default on (on a Galaxy only with a pinned clock, section 4
+                      TINY18-1): PK_CB's test is the call's in the block depth: where a PK candidate passes it, every block
+                      depth of that pick's slice (pcn, subblock) is priced without it and the cheaper taken; 0 = the test
+                      per candidate (TINY16-17); glx = on a Galaxy unpinned too; free = every slice too, everywhere (A / B)
   BANDS_PO=0          C++ (TINY16, DESIGN.md 2.97 TINY16): the BANDS spill pack priced serially after the math (default: overlapped
                       with the next subblock's math, + C_PACK_HO a subblock; cross re-price on th-row tiles only; A / B only)
   XP_KEEP=1           C++ (TINY15): the chosen BANDS plan keeps its BANDS-scope price in the cross-mode comparison (no TINY12

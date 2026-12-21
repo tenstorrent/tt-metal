@@ -4500,9 +4500,15 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         // cheaper taken. Debug hooks PK_CALL=0: the per-candidate test (TINY16-17); PK_CALL=free: every slice too (A / B
         // only: the 1 x 1 subblock's compute is priced above the wider subblocks' where the time is flat in the shape,
         // TINY16 298801, so a slice change on a few % of price is a close call: QB2 g_t16_m256_k512_n16384_bf4 p5i4 ->
-        // p6i4 1 x 2 priced 0.976, measured 1.008)
+        // p6i4 1 x 2 priced 0.976, measured 1.008). Galaxy (section 4 TINY18-1): the Galaxy contour is the 75 W one on
+        // every Galaxy, while bh_110a_sc16 now mixes TDP limits (6 h max chip power 54-195 W); at ~160 W (a07u20) the
+        // price's clock is ~0.8 GHz against ~1.2, so a deeper block's saving is over-valued (300739:
+        // g_t16_m192_k2048_n8192_bf16 p3i2 -> p3i8 1.045 of the head there, 0.877 on a 75 W node). So on a Galaxy the
+        // rule applies only with a pinned clock (every die: the price's clock is the real one); hook PK_CALL=glx: on a
+        // Galaxy unpinned too (A / B only)
         const std::string pkc = debug::get_or("PK_CALL", "1");
-        if (p && !kwp->pk_rep && pkc != "0") {
+        const bool pk_call_here = !cost::galaxy() || clk::flat_pin().has_value() || pkc == "glx" || pkc == "free";
+        if (p && !kwp->pk_rep && pkc != "0" && pk_call_here) {
             auto kwc = *kwp;
             kwc.pk_rep = true;
             if (pkc != "free") {

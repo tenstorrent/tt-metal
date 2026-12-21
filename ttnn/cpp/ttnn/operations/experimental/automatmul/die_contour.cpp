@@ -576,6 +576,9 @@ std::pair<std::optional<std::string>, bool> new_device(tt::tt_metal::distributed
             rebuild(e);
             log_model(e, device, "");
             const char* wl = std::getenv("AMM_GLX_WLAT");
+            if (is_galaxy()) {
+                prim::cost::set_galaxy(true);  // TINY18 (DESIGN.md 2.97 TINY18): PK_CALL's depth rule is QB2's (TINY18-1)
+            }
             if (is_galaxy() && !(wl && std::string(wl) == "0")) {
                 // GLX: the BANDS first fill's door wait at busy fraction 1 (DESIGN.md 2.21; AMM_GLX_WLAT=0: off)
                 prim::cost::set_wlat_start(true);

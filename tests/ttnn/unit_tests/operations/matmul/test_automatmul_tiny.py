@@ -238,18 +238,23 @@ def test_tiny_pk_rep(device):
 
 
 def test_tiny_pk_call(device):
-    """TINY18 (DESIGN.md 2.97 TINY18): TINY16's PK test is the call's. M 192 K 2048 N 16384 bf16 on 16-row tiles: PK's
-    compute binds at the shallow block depths only (ibw 1: its per-block pack in the block), so the per-candidate test
-    (PK_CALL=0) leaves PK at ibw 1; by default PK takes the call there and every block depth competes by price (a deeper
-    block, cheaper)."""
+    """TINY18 (DESIGN.md 2.97 TINY18): TINY16's PK test is the call's in the block depth. M 192 K 2048 N 16384 bf16 on
+    16-row tiles: PK's compute binds at the shallow block depths only (ibw 1: its per-block pack in the block), so the
+    per-candidate test (PK_CALL=0) leaves PK at ibw 1; with the rule the pick's slice is kept and a deeper block of it is
+    taken (cheaper). On a Galaxy the rule applies only with a pinned clock (section 4 TINY18-1), so the planner's clock is
+    pinned here (amm.set_clock: planning only, the device's clock is not changed) and cleared after."""
     from ttnn._experimental.automatmul import _debug
 
-    info = run(device, 192, 2048, 16384, 16, fid="HiFi4")
-    assert info.get("mode") == "1D" and str(info.get("in0")) == "pk2", info
-    with _debug.force(PK_CALL="0"):
-        info0 = run(device, 192, 2048, 16384, 16, fid="HiFi4")
-    assert info0.get("mode") == "1D" and str(info0.get("in0")) == "pk2", info0
-    assert int(info["ibw"]) > int(info0["ibw"]) and float(info["t_us"]) < float(info0["t_us"]), (info, info0)
+    amm.set_clock(device, 1000)
+    try:
+        info = run(device, 192, 2048, 16384, 16, fid="HiFi4")
+        assert info.get("mode") == "1D" and str(info.get("in0")) == "pk2", info
+        with _debug.force(PK_CALL="0"):
+            info0 = run(device, 192, 2048, 16384, 16, fid="HiFi4")
+        assert info0.get("mode") == "1D" and str(info0.get("in0")) == "pk2", info0
+        assert int(info["ibw"]) > int(info0["ibw"]) and float(info["t_us"]) < float(info0["t_us"]), (info, info0)
+    finally:
+        amm.set_clock(device, None)
 
 
 # PK (DESIGN.md 2.103): 8 / 16-row calls computed on 32-row tiles in the 1D program: the amm in0 sender stacks 32 / th
