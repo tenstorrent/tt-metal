@@ -276,6 +276,19 @@ def experimental_get_l1_allocations(mesh_device, device_coord, core=None):
     return ttnn._ttnn.device.ExperimentalGetL1Allocations(mesh_device, device_coord, core)
 
 
+ExperimentalDramAllocation = ttnn._ttnn.device.ExperimentalDramAllocation
+
+
+def experimental_get_dram_allocations(mesh_device, device_coord):
+    """Allocated DRAM ranges of one mesh device, sorted by start.
+
+    Each is an :class:`ExperimentalDramAllocation`: its ``[start, end)``, taken on every DRAM bank, the ``mesh_id`` of
+    the MeshDevice whose allocator holds it (None for the device's own allocator) and the ``buffer_id`` of its buffer.
+    Reads the device's allocator and that of every MeshDevice spanning the device; needs no HYBRID allocator.
+    """
+    return ttnn._ttnn.device.ExperimentalGetDramAllocations(mesh_device, device_coord)
+
+
 SubDevice = ttnn._ttnn.device.SubDevice
 SubDeviceId = ttnn._ttnn.device.SubDeviceId
 SubDeviceManagerId = ttnn._ttnn.device.SubDeviceManagerId

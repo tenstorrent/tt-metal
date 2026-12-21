@@ -366,6 +366,8 @@ from ttnn.device import (
     experimental_get_l1_allocations,
     ExperimentalL1Allocation,
     ExperimentalL1AllocationKind,
+    experimental_get_dram_allocations,
+    ExperimentalDramAllocation,
     get_max_worker_l1_unreserved_size,
     get_dram_alignment,
     get_l1_alignment,

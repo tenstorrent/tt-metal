@@ -123,6 +123,23 @@ def test_l1_allocations_name_their_allocator_and_buffer(device):
     assert not at(CORE1, per_core_address)
 
 
+def test_dram_allocations_name_their_allocator_and_buffer(device):
+    coord = ttnn.MeshCoordinate(0, 0)
+
+    def at(start):
+        return [a for a in ttnn.experimental_get_dram_allocations(device, coord) if a.start == start]
+
+    tensor = ttnn.allocate_tensor_on_device(_dram_spec(sharded=False), device)
+    address = tensor.buffer_address()
+    (entry,) = at(address)
+    assert entry.end > address
+    assert entry.mesh_id == device.id()
+    assert entry.buffer_id == tensor.buffer_unique_id()
+
+    ttnn.deallocate(tensor)
+    assert not at(address)
+
+
 def test_socket_memory_config_addresses():
     mem_config = ttnn.SocketMemoryConfig(ttnn.BufferType.L1, 1024)
     assert mem_config.fifo_address is None

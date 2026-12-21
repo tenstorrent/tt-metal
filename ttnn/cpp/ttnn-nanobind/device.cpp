@@ -51,6 +51,7 @@
 #include <tt-metalium/execution/mesh_command_queue.hpp>
 #include <tt-metalium/experimental/kernel_cache.hpp>
 #include <tt-metalium/experimental/operation_timeout.hpp>
+#include <tt-metalium/experimental/addressed_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/per_core_allocation/allocator_state.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
@@ -245,6 +246,24 @@ void py_device_module_types(nb::module_& m_device) {
             "The holding buffer's ID, as Tensor.buffer_unique_id() gives it; for a MESH_BUFFER_MIRROR, the "
             "MeshBuffer's. None for PERSISTENT, and for a LOCKSTEP range held without a buffer, as synchronizing an "
             "allocator with its submeshes leaves them.");
+
+    using tt::tt_metal::experimental::addressed_allocation::DramAllocation;
+    nb::class_<DramAllocation>(
+        m_device,
+        "ExperimentalDramAllocation",
+        "Experimental. One allocated DRAM ``[start, end)`` byte range of one device, taken on every DRAM bank, and "
+        "what holds it.")
+        .def_ro("start", &DramAllocation::start)
+        .def_ro("end", &DramAllocation::end)
+        .def_ro(
+            "mesh_id",
+            &DramAllocation::mesh_id,
+            "The MeshDevice whose allocator holds it, as its id() gives it; None for the device's own allocator.")
+        .def_ro(
+            "buffer_id",
+            &DramAllocation::buffer_id,
+            "The holding buffer's ID, as Tensor.buffer_unique_id() gives it. None for a range held without a buffer, "
+            "as synchronizing an allocator with its submeshes leaves them.");
 }
 
 void device_module(nb::module_& m_device) {
@@ -754,6 +773,21 @@ void device_module(nb::module_& m_device) {
         nb::arg("mesh_device").noconvert(),
         nb::arg("device_coord"),
         get_l1_allocations_doc.data());
+
+    constexpr std::string_view get_dram_allocations_doc = R"doc(
+        Experimental. Return the allocated DRAM ranges of one device of the mesh, each an ExperimentalDramAllocation
+        naming the MeshDevice whose allocator holds it and the buffer, sorted by start, one per allocation. Each
+        range is taken on every DRAM bank. Reads the device's own allocator and that of every MeshDevice spanning
+        the device; works in either allocator mode.
+    )doc";
+    m_device.def(
+        "ExperimentalGetDramAllocations",
+        [](const MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord) {
+            return tt::tt_metal::experimental::addressed_allocation::get_dram_allocations(mesh_device, device_coord);
+        },
+        nb::arg("mesh_device").noconvert(),
+        nb::arg("device_coord"),
+        get_dram_allocations_doc.data());
 
     constexpr std::string_view synchronize_device_doc = R"doc(
                 Synchronize the device with host by waiting for all operations to complete.

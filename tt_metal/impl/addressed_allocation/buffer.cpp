@@ -97,6 +97,29 @@ std::vector<std::shared_ptr<const distributed::MeshDevice>> meshes_spanning_devi
     return meshes;
 }
 
+AllocatorsOverChip allocators_over_chip(
+    const distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& device_coord,
+    std::string_view query) {
+    // is_local bounds-checks through a noexcept contains(), which terminates rather than throws on a rank mismatch.
+    TT_FATAL(
+        device_coord.dims() == mesh_device.shape().dims(),
+        "{}: device {} has {} dimensions, but mesh shape {} has {}",
+        query,
+        device_coord,
+        device_coord.dims(),
+        mesh_device.shape(),
+        mesh_device.shape().dims());
+    TT_FATAL(mesh_device.impl().is_local(device_coord), "{}: device {} is not local", query, device_coord);
+    IDevice* device = mesh_device.impl().get_device(device_coord);
+    AllocatorsOverChip over{
+        .meshes = meshes_spanning_device(mesh_device, device, query), .allocators = {device->allocator_impl().get()}};
+    for (const auto& mesh : over.meshes) {
+        over.allocators.push_back(mesh->allocator_impl().get());
+    }
+    return over;
+}
+
 CrossAllocatorPlacement::CrossAllocatorPlacement(
     IDevice& device, const AllocatorImpl* own, std::optional<std::string_view> what) :
     lock_(cross_allocator_placement_mutex()) {

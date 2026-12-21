@@ -20,38 +20,16 @@ namespace {
 
 // L1 on a chip is tracked by the chip's own allocator and by the allocator of every MeshDevice spanning
 // it (the root mesh and its submeshes), which holds mesh-level persistent L1 (e.g. PrefetcherPipe) and
-// buffers created directly on that MeshDevice. The chip's own allocator comes first in `allocators`;
-// `meshes` keeps the MeshDevices, and so their allocators, alive while a query reads them.
-struct HybridAllocators {
-    std::vector<std::shared_ptr<const distributed::MeshDevice>> meshes;
-    std::vector<const AllocatorImpl*> allocators;
-};
-
-HybridAllocators hybrid_allocators(
+// buffers created directly on that MeshDevice.
+AllocatorsOverChip hybrid_allocators(
     const distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinate& device_coord,
     std::string_view query) {
-    // is_local bounds-checks through a noexcept contains(), which terminates rather than throws on a rank mismatch.
-    TT_FATAL(
-        device_coord.dims() == mesh_device.shape().dims(),
-        "{}: device {} has {} dimensions, but mesh shape {} has {}",
-        query,
-        device_coord,
-        device_coord.dims(),
-        mesh_device.shape(),
-        mesh_device.shape().dims());
-    TT_FATAL(mesh_device.impl().is_local(device_coord), "{}: device {} is not local", query, device_coord);
-    IDevice* device = mesh_device.impl().get_device(device_coord);
-    HybridAllocators spanning{.allocators = {device->allocator_impl().get()}};
+    AllocatorsOverChip spanning = allocators_over_chip(mesh_device, device_coord, query);
     TT_FATAL(
         spanning.allocators.front()->get_config().allocator_mode == AllocatorMode::HYBRID,
         "{} requires AllocatorMode::HYBRID when opening the device",
         query);
-
-    spanning.meshes = meshes_spanning_device(mesh_device, device, query);
-    for (const auto& mesh : spanning.meshes) {
-        spanning.allocators.push_back(mesh->allocator_impl().get());
-    }
     return spanning;
 }
 
@@ -187,13 +165,13 @@ AddressRanges get_l1_occupied_ranges(
     const distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinate& device_coord,
     const CoreCoord& core) {
-    const HybridAllocators spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_occupied_ranges");
+    const AllocatorsOverChip spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_occupied_ranges");
     return occupied_ranges(spanning.allocators, lockstep_ranges(spanning.allocators), core);
 }
 
 std::unordered_map<CoreCoord, AddressRanges> get_l1_occupied_ranges(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord) {
-    const HybridAllocators spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_occupied_ranges");
+    const AllocatorsOverChip spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_occupied_ranges");
     const auto& allocators = spanning.allocators;
     const std::vector<AddressRanges> lockstep = lockstep_ranges(allocators);
     const AllocatorImpl& device_allocator = *allocators.front();
@@ -211,13 +189,13 @@ std::vector<L1Allocation> get_l1_allocations(
     const distributed::MeshDevice& mesh_device,
     const distributed::MeshCoordinate& device_coord,
     const CoreCoord& core) {
-    const HybridAllocators spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_allocations");
+    const AllocatorsOverChip spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_allocations");
     return allocations(spanning.allocators, lockstep_occupants(spanning.allocators), core);
 }
 
 std::unordered_map<CoreCoord, std::vector<L1Allocation>> get_l1_allocations(
     const distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& device_coord) {
-    const HybridAllocators spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_allocations");
+    const AllocatorsOverChip spanning = hybrid_allocators(mesh_device, device_coord, "get_l1_allocations");
     const auto& allocators = spanning.allocators;
     const auto lockstep = lockstep_occupants(allocators);
     const AllocatorImpl& device_allocator = *allocators.front();
