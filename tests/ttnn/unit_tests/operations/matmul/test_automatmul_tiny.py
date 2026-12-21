@@ -237,6 +237,21 @@ def test_tiny_pk_rep(device):
     assert float(info["t_us"]) < float(info0["t_us"]), (info, info0)
 
 
+def test_tiny_pk_call(device):
+    """TINY18 (DESIGN.md 2.97 TINY18): TINY16's PK test is the call's. M 192 K 2048 N 16384 bf16 on 16-row tiles: PK's
+    compute binds at the shallow block depths only (ibw 1: its per-block pack in the block), so the per-candidate test
+    (PK_CALL=0) leaves PK at ibw 1; by default PK takes the call there and every block depth competes by price (a deeper
+    block, cheaper)."""
+    from ttnn._experimental.automatmul import _debug
+
+    info = run(device, 192, 2048, 16384, 16, fid="HiFi4")
+    assert info.get("mode") == "1D" and str(info.get("in0")) == "pk2", info
+    with _debug.force(PK_CALL="0"):
+        info0 = run(device, 192, 2048, 16384, 16, fid="HiFi4")
+    assert info0.get("mode") == "1D" and str(info0.get("in0")) == "pk2", info0
+    assert int(info["ibw"]) > int(info0["ibw"]) and float(info["t_us"]) < float(info0["t_us"]), (info, info0)
+
+
 # PK (DESIGN.md 2.103): 8 / 16-row calls computed on 32-row tiles in the 1D program: the amm in0 sender stacks 32 / th
 # pages of a K column into one 32-row tile (one read per page), the row MOP reads the stacked 8-row pages with its own SrcB
 # walk (16-row pages are the 32x32 face layout already), the writer splits each 32-row output tile back into th-row pages

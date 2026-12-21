@@ -4487,6 +4487,22 @@ std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std:
         const auto pb = best ? std::optional<double>(bound ? std::min(*bound, best->t) : best->t) : bound;
         auto p = choose(cdiv(Mt, kwp->pk), w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity),
                         Io{!in_l1, !out_l1}, {w.gx, w.gy}, budget, w.tb, pb, acy, *kwp);
+        // TINY18 (DESIGN.md 2.97 TINY18): TINY16's test is the call's (does PK's compute bind), not each block depth's.
+        // Per candidate it is not monotone in ibw: a shallow block's compute holds its per-block cost (the 1 x 1
+        // subblock's pack with L1 accumulation each K block: 86 / 43 cycles a tile at ibw 1 / 2 against 23 at 8), so the
+        // shallow, slower depths pass and the deeper, faster ones fail (QB2 300121: g_t16_m192_k8192_n16384_bf4 p5i2
+        // 335.8 us over tt's ibw 8 323.5; g_t8_m128_k512_n16384_bf4 p5i1 44.93 over BANDS 42.19). So where a candidate
+        // passes (PK takes the call, as before), every PK candidate is priced without the test (Cfg::pk_rep) and the
+        // cheaper taken. Debug hook PK_CALL=0: the per-candidate test (TINY16-17; A / B only)
+        if (p && !kwp->pk_rep && debug::get_or("PK_CALL", "1") != "0") {
+            auto kwc = *kwp;
+            kwc.pk_rep = true;
+            auto q = choose(cdiv(Mt, kwc.pk), w.Kt, w.Nt, cost::dtype_name(w), cost::fid_name(w.fidelity),
+                            Io{!in_l1, !out_l1}, {w.gx, w.gy}, budget, w.tb, pb, acy, kwc);
+            if (q && q->t < p->t) {
+                p = std::move(q);
+            }
+        }
         if (p && (!best || p->t < best->t)) {
             best = std::move(p);
         }
