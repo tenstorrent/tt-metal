@@ -327,8 +327,6 @@ FlatProgramHandles add_flat_routed_expert_program(
     // Restrict alternating loads to the 16-chip streaming layout. The schedule checks the
     // actual work per call, since a short replay can share a plan with a full chunk.
     options["alternate_unpinned_loads"] = fused_bfp4 && mesh_device.num_devices() == 16 && MT == 2 && E >= 16;
-    const bool limit_start = fused_bfp4 && cfg.hidden == 5120 && cfg.intermediate == 2304 && E == 12 &&
-                             cfg.num_global_experts == 384 && cfg.max_tokens == 8192;
     options["schedule_scratch_bytes"] = dyn_half;
     options["is_schedule_leader"] = 0;
     options["schedule_leader_xy"] = pk(p.x_feeder_cores[0]);
@@ -381,8 +379,7 @@ FlatProgramHandles add_flat_routed_expert_program(
     // reader lifts it early when its x ring holds fewer than K blocks: gate_up_core_reader.cpp.) On a P150, against no
     // cap: GLM-5.3 4x4 10240 -1.4%, 8x4 10240 -1.6%, K2.7 -1.2%; GLM-5.3-Flash's 16-block loads +1.8% at 8.
     constexpr uint32_t kStartCapMinBlocks = 24, kStartCapSlots = 8;
-    const uint32_t start_slots = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
-    options["gate_up_w_start"] = limit_start ? 4u : start_slots;
+    options["gate_up_w_start"] = p.gate_up_k_blocks >= kStartCapMinBlocks ? kStartCapSlots : 0u;
     // the h exchange: the gate/up cores' slices into the down chain heads' buffers (one gather semaphore a buffer), go
     options["gate_up_core_count"] = ngu;
     options["gate_up_tile_pairs"] = NP;
