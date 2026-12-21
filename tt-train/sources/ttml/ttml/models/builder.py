@@ -126,20 +126,37 @@ def read_hf_config(hf_dir: str | os.PathLike) -> dict[str, Any]:
     return dict(data)
 
 
-def _llama_config(hf_config: Mapping[str, Any], max_sequence_length: int, **overrides: Any):
+def _llama_config(
+    hf_config: Mapping[str, Any],
+    max_sequence_length: int,
+    *,
+    override_model_type: bool = False,
+    **overrides: Any,
+):
     from .llama import LlamaConfig
 
+    if override_model_type:
+        hf_config = {**hf_config, "model_type": "llama"}
     return LlamaConfig.from_hf(hf_config, max_position_embeddings=max_sequence_length, **overrides)
 
 
-def _qwen3_config(hf_config: Mapping[str, Any], max_sequence_length: int, **overrides: Any):
+def _qwen3_config(
+    hf_config: Mapping[str, Any],
+    max_sequence_length: int,
+    *,
+    override_model_type: bool = False,
+    **overrides: Any,
+):
     from .qwen3 import create_qwen3_config_from_hf
 
+    del override_model_type
     fields = dict(hf_config)
-    fields.setdefault("attention_bias", False)
-    if "num_attention_heads" in fields:
-        fields.setdefault("num_key_value_heads", fields["num_attention_heads"])
-    fields.setdefault("rms_norm_eps", 1e-6)
+    if fields.get("attention_bias") is None:
+        fields["attention_bias"] = False
+    if "num_attention_heads" in fields and fields.get("num_key_value_heads") is None:
+        fields["num_key_value_heads"] = fields["num_attention_heads"]
+    if fields.get("rms_norm_eps") is None:
+        fields["rms_norm_eps"] = 1e-6
     return replace(create_qwen3_config_from_hf(SimpleNamespace(**fields), max_sequence_length), **overrides)
 
 
@@ -175,7 +192,7 @@ def _build_lora_config(hf_spec: HfSpec, lora: HfLora):
     )
 
 
-def check_hf(
+def _resolve_spec(
     hf_dir: str | os.PathLike,
     *,
     max_sequence_length: int,
@@ -183,12 +200,25 @@ def check_hf(
     tp_size: int | None = None,
     lora: HfLora | None = None,
     model_type: str | None = None,
+    resolve_live_tp: bool = False,
+    check_checkpoint: bool = True,
     **overrides: Any,
 ) -> HfModelSpec:
-    """Check, with no device, that the HF checkpoint at *hf_dir* builds a supported ttml model and loads into it."""
     from ttml.formats import hf as hf_format, validate_positive_int
+    from ttml.parallel import TPStrategy
 
     validate_positive_int(max_sequence_length, what="max_sequence_length")
+    if "max_position_embeddings" in overrides:
+        raise ValueError("pass max_sequence_length instead of max_position_embeddings")
+    if tp_strategy is not None and not isinstance(tp_strategy, TPStrategy):
+        raise TypeError(f"tp_strategy must be a TPStrategy or None, got {type(tp_strategy).__name__}")
+    if lora is not None and not isinstance(lora, HfLora):
+        raise TypeError(f"lora must be an HfLora or None, got {type(lora).__name__}")
+
+    tensor_parallel = bool(tp_strategy is not None and tp_strategy.tensor_parallel)
+    if not tensor_parallel and tp_size is not None:
+        raise ValueError("tp_size requires a tensor-parallel tp_strategy")
+
     hf_config = read_hf_config(hf_dir)
     if (quantization := hf_config.get("quantization_config")) is not None:
         method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
@@ -200,21 +230,59 @@ def check_hf(
     if entry is None:
         raise ValueError(f"model_type {resolved_type!r} is not supported; from_hf builds {sorted(builtins)}")
 
-    tensor_parallel = bool(tp_strategy is not None and tp_strategy.tensor_parallel)
-    config = entry.config(hf_config, max_sequence_length, **overrides)
+    if tensor_parallel and entry.check_tensor_parallel is None:
+        raise ValueError(
+            f"the {resolved_type} model runs on one device per data-parallel replica; it has no tensor parallel"
+        )
+
+    config_overrides = dict(overrides)
+    if tp_strategy is not None and entry.check_tensor_parallel is not None:
+        config_overrides["tp_strategy"] = tp_strategy
+    config = entry.config(
+        hf_config,
+        max_sequence_length,
+        override_model_type=model_type is not None,
+        **config_overrides,
+    )
     if tensor_parallel:
-        if entry.check_tensor_parallel is None:
-            raise ValueError(
-                f"the {resolved_type} model runs on one device per data-parallel replica; it has no tensor parallel"
-            )
-        # Validate tp_size-independent constraints (e.g. tied embeddings + VocabParallel) even when tp_size is omitted.
-        entry.check_tensor_parallel(config, 1 if tp_size is None else tp_size)
+        if resolve_live_tp:
+            import ttml
+
+            effective_tp_size = ttml.mesh().axis_size("tp")
+        else:
+            effective_tp_size = 1 if tp_size is None else tp_size
+        entry.check_tensor_parallel(config, effective_tp_size)
 
     hf_spec = entry.model.hf_spec(config)
-    hf_format.check(hf_dir, hf_spec)
+    if check_checkpoint:
+        hf_format.check(hf_dir, hf_spec)
 
     lora_config = _build_lora_config(hf_spec, lora) if lora is not None else None
     return HfModelSpec(resolved_type, entry.model, config, hf_spec, lora_config, lora, tp_strategy)
+
+
+def check_hf(
+    hf_dir: str | os.PathLike,
+    *,
+    max_sequence_length: int,
+    tp_strategy: Any = None,
+    tp_size: int | None = None,
+    lora: HfLora | None = None,
+    model_type: str | None = None,
+    **overrides: Any,
+) -> HfModelSpec:
+    """Check, with no device, that the HF checkpoint at *hf_dir* builds a supported ttml model and loads into it."""
+    return _resolve_spec(
+        hf_dir,
+        max_sequence_length=max_sequence_length,
+        tp_strategy=tp_strategy,
+        tp_size=tp_size,
+        lora=lora,
+        model_type=model_type,
+        resolve_live_tp=False,
+        check_checkpoint=True,
+        **overrides,
+    )
 
 
 def from_hf(
@@ -230,26 +298,24 @@ def from_hf(
     """Build the ttml model the HF checkpoint at *hf_dir* describes, load its weights through
     :func:`ttml.formats.hf.load`, and wrap it with LoRA adapters on *lora*'s targets (all base weights frozen).
 
-    Runs :func:`check_hf` first; needs an open device. In multi-rank ``tt-run`` jobs, *hf_dir* must be identically
-    readable on every participating rank (pass *ranks* when only a subset of ranks owns the model)."""
-    import ttml
+    Validates arguments, ``config.json``, tensor-parallel constraints, and LoRA targets before allocating device
+    tensors, then lets :func:`ttml.formats.hf.load` perform safetensors validation and streaming weight placement
+    collectively. In multi-rank ``tt-run`` jobs, *hf_dir* must be identically readable on every participating rank
+    (pass *ranks* when only a subset of ranks owns the model)."""
     from ttml.formats import hf as hf_format
     from ttml.modules import LoraModel
 
-    tensor_parallel = bool(tp_strategy is not None and tp_strategy.tensor_parallel)
-    live_tp_size = ttml.mesh().axis_size("tp") if tensor_parallel else None
-    spec = check_hf(
+    spec = _resolve_spec(
         hf_dir,
         max_sequence_length=max_sequence_length,
         tp_strategy=tp_strategy,
-        tp_size=live_tp_size,
         lora=lora,
         model_type=model_type,
+        resolve_live_tp=True,
+        check_checkpoint=False,
         **overrides,
     )
     entry = _builtins()[spec.model_type]
-    if tp_strategy is not None and entry.check_tensor_parallel is not None:
-        spec = replace(spec, config=replace(spec.config, tp_strategy=tp_strategy))
     base = entry.model(spec.config)
     live_hf_spec = entry.model.hf_spec(spec.config, base.parameters())
     loaded = hf_format.load(base, hf_dir, spec=live_hf_spec, ranks=ranks)
@@ -263,3 +329,13 @@ def from_hf(
     spec = replace(spec, hf_spec=live_hf_spec, lora_config=lora_config)
     model = LoraModel(base, spec.lora_config) if spec.lora_config is not None else base
     return HfModel(model, base, spec, loaded)
+
+
+__all__ = [
+    "HfLora",
+    "HfModel",
+    "HfModelSpec",
+    "check_hf",
+    "from_hf",
+    "read_hf_config",
+]
