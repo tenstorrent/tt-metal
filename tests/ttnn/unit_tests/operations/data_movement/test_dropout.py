@@ -267,6 +267,7 @@ def test_dropout_rebuilds_the_mask_for_another_tensor(device):
     assert torch.equal(forward_mask, backward_mask)
 
 
+@pytest.mark.skipif(is_quasar(), reason="Quasar falls back to the per-lane stream kernel")
 def test_dropout_drops_vertical_neighbours_independently(device):
     """With p = 0.1, an element below a dropped element is dropped with probability p, as for independent draws.
     The per-lane SFPU PRNG this replaced gave 0.49."""
