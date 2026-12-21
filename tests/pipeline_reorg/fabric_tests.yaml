@@ -129,7 +129,7 @@
   cmd: |
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="Fabric2D*Fixture.*"
     ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="FabricTrafficGeneratorKernelIntegrationTest.*"
-    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdmaFabric2DFixture.*"
+    ./build/test/tt_metal/tt_fabric/fabric_unit_tests --gtest_filter="HostRdmaFabric2DFixture.*:HostRdmaServicesFixture.*:HostRdmaCompletions.*:HostRdmaClient.*"
   skus:
     bh_loudbox:
       timeout: 15
@@ -137,6 +137,17 @@
     #   timeout: 15
     bh_quietbox_2:
       timeout: 15
+  team: scaleout
+  budget_type: unit
+  owner_id: U06US5C7M7X # Sean Nijjar
+
+- name: BH host RDMA Python binding tests
+  cmd: TT_METAL_ENABLE_FABRIC_HOST_RDMA=1 pytest -q tests/ttnn/unit_tests/test_host_rdma_services.py
+  skus:
+    bh_loudbox:
+      timeout: 5
+    bh_quietbox_2:
+      timeout: 5
   team: scaleout
   budget_type: unit
   owner_id: U06US5C7M7X # Sean Nijjar

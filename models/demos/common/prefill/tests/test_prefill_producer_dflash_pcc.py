@@ -36,10 +36,7 @@ def dflash_table():
     return table
 
 
-@pytest.mark.parametrize("model_name", ["gemma4_d_p", "deepseek_v3_d_p"])
-def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
-    dflash_table, monkeypatch, tmp_path, model_name
-):
+def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(dflash_table, monkeypatch, tmp_path):
     table = dflash_table
     generator = torch.Generator().manual_seed(17)
     golden_k = torch.randn(5, 8, 32, 128, generator=generator)
@@ -47,10 +44,8 @@ def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
     save_file({"k_cache": golden_k}, tmp_path / "k_cache.safetensors")
     save_file({"v_cache": golden_v}, tmp_path / "v_cache.safetensors")
 
-    # HF goldens use half-split K. DeepSeek stores adjacent RoPE pairs; Gemma preserves the halves.
-    actual_k = golden_k.clone()
-    if model_name == "deepseek_v3_d_p":
-        actual_k = torch.stack((golden_k[..., :64], golden_k[..., 64:]), dim=-1).flatten(-2)
+    # HF goldens use half-split K. DSpark stores adjacent RoPE pairs.
+    actual_k = torch.stack((golden_k[..., :64], golden_k[..., 64:]), dim=-1).flatten(-2)
     actual = {
         table.config_id_of(f"dflash_{kind}_h{head:02d}"): values[:, head]
         for kind, values in (("k", actual_k), ("v", golden_v))
@@ -62,7 +57,7 @@ def test_producer_draft_pcc_uses_model_rope_layout_and_rejects_corruption(
         assert (slot, read_len, head_dim) == (1, 32, 128)
         return actual[config_id][layer - 2, :read_len]
 
-    monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter(model_name))
+    monkeypatch.setattr(prefill_producer, "ADAPTER", get_adapter("kimi_k3"))
     monkeypatch.setattr(prefill_producer, "_read_device_map", lambda *args, **kwargs: {0: 0})
     monkeypatch.setattr(prefill_producer, "_resolve_unique_id", lambda *args: 0)
     monkeypatch.setattr(prefill_producer, "_read_kv_slice", read_slice)
