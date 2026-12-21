@@ -7,10 +7,16 @@ table CoreCoord {
     y: uint32;
 }
 
+// Worker is the default, so a peer without the field reads Worker.
+enum SocketCoreType : uint8 {
+    Worker = 0,
+    Eth    = 1,
+}
+
 table MeshCoreCoord {
     device_coord: MeshCoordinate;
     core_coord: CoreCoord;
-    core_type: uint32;  // enum as uint32
+    core_type: SocketCoreType;
 }
 
 table SocketConnection {
