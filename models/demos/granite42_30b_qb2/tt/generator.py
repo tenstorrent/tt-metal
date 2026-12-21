@@ -36,6 +36,7 @@ class DecodeState:
     model_trace: int | None = None
     sample_trace: int | None = None
     argmax_trace: int | None = None
+    grammar_sample_trace: int | None = None
 
 
 class GraniteGenerator:
@@ -199,13 +200,14 @@ class GraniteGenerator:
         )
         ttnn.copy(logits, self.prefill_output)
 
-    def _sample_step(self, s, argmax=False):
+    def _sample_step(self, s: DecodeState, argmax: bool = False, *, apply_grammar: bool = False) -> None:
+        """Sample the live rows and update device feedback, seeds and history."""
         sampler = self.samplers[argmax]
         sampler.seeds_tt_tensor = ttnn.typecast(s.seeds, ttnn.uint32)
         # The common sampler operates on a full tile. Only the live bucket rows
         # feed back into decode; the remaining rows cannot affect those draws.
         logits = ttnn.pad(s.logits, [(0, 0), (0, 0), (0, 32 - s.batch), (0, 0)], value=0)
-        sampler(logits, tt_out_tok=self.sampling_output)
+        sampler(logits, tt_out_tok=self.sampling_output, apply_grammar=apply_grammar)
         tokens = ttnn.slice(self.sampling_output, [0, 0, 0, 0], [1, 1, 1, s.batch])
         ttnn.copy(tokens, s.tokens)
         # The next non-greedy draw must use new device RNG state without host reseeding.
@@ -251,12 +253,15 @@ class GraniteGenerator:
                 del y
             if self.trace_prefill:
                 self._prefill_step(n)
-        for b, s in self.states.items():
+        sampling_variants = {"sample_trace": {}, "argmax_trace": {"argmax": True}}
+        if self.samplers[False].grammar_bitmask_tensor is not None:
+            sampling_variants["grammar_sample_trace"] = {"apply_grammar": True}
+        for s in self.states.values():
             self._assemble_prefill(s)
             # Inactive cache updates avoid overwriting a caller's real requests.
             self._model_step(s)
-            for argmax in (False, True):
-                self._sample_step(s, argmax)
+            for options in sampling_variants.values():
+                self._sample_step(s, **options)
         self._clear_owned_cache()
         if saved:
             for cache, backup in zip((c for pair in self.kv_cache for c in pair), saved):
@@ -281,9 +286,9 @@ class GraniteGenerator:
             self._model_step(s)
             ttnn.end_trace_capture(self.mesh, s.model_trace, cq_id=0)
             self.counters["model_captures"] += 1
-            for name, argmax in (("sample_trace", False), ("argmax_trace", True)):
+            for name, options in sampling_variants.items():
                 tid = ttnn.begin_trace_capture(self.mesh, cq_id=0)
-                self._sample_step(s, argmax)
+                self._sample_step(s, **options)
                 ttnn.end_trace_capture(self.mesh, tid, cq_id=0)
                 setattr(s, name, tid)
                 self.counters["sampling_captures"] += 1
@@ -708,11 +713,11 @@ class GraniteGenerator:
             self.counters["teardown_releases"] += 1
         self.prefill_traces.clear()
         for s in self.states.values():
-            for tid in (s.model_trace, s.sample_trace, s.argmax_trace):
+            for tid in (s.model_trace, s.sample_trace, s.argmax_trace, s.grammar_sample_trace):
                 if tid is not None:
                     ttnn.release_trace(self.mesh, tid)
                     self.counters["teardown_releases"] += 1
-            s.model_trace = s.sample_trace = s.argmax_trace = None
+            s.model_trace = s.sample_trace = s.argmax_trace = s.grammar_sample_trace = None
 
     teardown = close
 

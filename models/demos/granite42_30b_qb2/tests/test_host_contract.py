@@ -18,14 +18,14 @@ from ..tt.checkpoint import MODEL_ID, REVISION, resolve_checkpoint
 from ..tt.precision import load_precision
 
 
-def adapter_class():
+def adapter_class(*, model=object, generator=object):
     name = "models.demos.granite42_30b_qb2.tt.generator_vllm"
     spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "tt/generator_vllm.py")
     module = importlib.util.module_from_spec(spec)
     stubs = {
         "ttnn": SimpleNamespace(FabricConfig=SimpleNamespace(FABRIC_1D_RING=object())),
-        name.rsplit(".", 1)[0] + ".generator": SimpleNamespace(GraniteGenerator=object),
-        name.rsplit(".", 1)[0] + ".model": SimpleNamespace(GraniteModel=object),
+        name.rsplit(".", 1)[0] + ".generator": SimpleNamespace(GraniteGenerator=generator),
+        name.rsplit(".", 1)[0] + ".model": SimpleNamespace(GraniteModel=model),
     }
     with patch.dict(sys.modules, stubs):
         spec.loader.exec_module(module)
@@ -41,6 +41,23 @@ class TestServingContract(unittest.TestCase):
 
     def test_adapter_declares_prefix_cache_support(self):
         self.assertTrue(self.adapter.model_capabilities["supports_prefix_caching"])
+
+    def test_grammar_activation_precedes_generator_construction(self) -> None:
+        """Only requested grammar allocates a mask before the first prefill warmup."""
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                samplers = {False: Mock(), True: Mock()}
+                generator = Mock(samplers=samplers)
+                cls = adapter_class(model=Mock(), generator=Mock(return_value=generator))
+                adapter = cls.initialize_vllm_model(None, object(), 16, 131072)
+                if enabled:
+                    adapter.enable_device_grammar()
+                self.assertEqual(adapter.device_grammar_enabled, enabled)
+                cache = adapter.allocate_kv_cache((64, 2, 32, 128), None, 1)
+                self.assertEqual(samplers[False].enable_device_grammar.call_count, int(enabled))
+                samplers[True].enable_device_grammar.assert_not_called()
+                adapter.warmup_model_prefill(cache)
+                generator.prepare.assert_called_once_with()
 
     def test_real_vllm_generation_protocol_selects_tt_bridge(self):
         from vllm.model_executor.models.interfaces_base import is_text_generation_model

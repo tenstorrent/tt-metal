@@ -56,7 +56,13 @@ class GraniteForCausalLM:
         self.max_seq_len = max_seq_len
         self.model = GraniteModel(mesh_device)
         self.generator = None
+        self.device_grammar_enabled = False
         return self
+
+    def enable_device_grammar(self) -> bool:
+        """Record the plugin's request until KV allocation constructs the sampler."""
+        self.device_grammar_enabled = True
+        return self.device_grammar_enabled
 
     def allocate_kv_cache(self, kv_cache_shape, dtype, num_layers):
         pages, heads, block, dim = kv_cache_shape
@@ -72,6 +78,8 @@ class GraniteForCausalLM:
             batch_buckets=(1, 8, 16),
             trace_prefill=os.environ.get("GRANITE_VLLM_TRACE_PREFILL", "1") != "0",
         )
+        if self.device_grammar_enabled:
+            self.generator.samplers[False].enable_device_grammar()
         return [cache]
 
     def warmup_model_prefill(self, kv_cache, **kwargs):
