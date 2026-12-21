@@ -136,6 +136,147 @@ void kernel_main() {
         merge2(hs, own);
     }
 
+#ifdef FS_ROOTS
+    // DSV41_RFL_FSTEP_ROOTS (default off): one merge level per user instead of the two-level tree. Core u < U is the
+    // root of user u: every core sends its user-u sub-block (32 keys + (max, index)) to slot c of root u's receive
+    // area, root u merges the C sorted lists (the top 32 of distinct keys and their order are unique, so any exact
+    // merge gives the tree's list) and takes the argmax over the C partials in core order (first maximum, as the tree:
+    // groups are contiguous in core order); it writes its user's rows of the step tile pair, core 0 the zero bytes of
+    // the other rows.
+    {
+        constexpr uint32_t UB = 144;                 // 34 words, 16 B aligned
+        constexpr uint32_t RS0 = (G + NG + 4) * BB;  // receive area: C sub-blocks of UB bytes
+        static_assert(U * UB <= BB, "staging of the U sub-blocks in one slot");
+        uint32_t* stg = slot(S_OWN_G);  // (unused in this mode)
+        for (uint32_t u = 0; u < U; ++u) {
+            for (uint32_t k = 0; k < 32; ++k) {
+                stg[u * 36 + k] = own[u * 32 + k];
+            }
+            stg[u * 36 + 32] = own[U * 32 + 2 * u];
+            stg[u * 36 + 33] = own[U * 32 + 2 * u + 1];
+            stg[u * 36 + 34] = 0;
+            stg[u * 36 + 35] = 0;
+        }
+        const uint32_t sem0_addr_r = get_semaphore(0);
+        for (uint32_t u = 0; u < U; ++u) {
+            const uint32_t rx = get_arg_val<uint32_t>(8 + 2 * u), ry = get_arg_val<uint32_t>(9 + 2 * u);
+            noc_async_write(
+                reinterpret_cast<uint32_t>(stg) + u * UB, get_noc_addr(rx, ry, part_base + RS0 + c * UB), UB);
+        }
+        noc_async_write_barrier();
+        for (uint32_t u = 0; u < U; ++u) {
+            const uint32_t rx = get_arg_val<uint32_t>(8 + 2 * u), ry = get_arg_val<uint32_t>(9 + 2 * u);
+            noc_semaphore_inc(get_noc_addr(rx, ry, sem0_addr_r), 1);
+        }
+        noc_async_atomic_barrier();
+        if (c >= U) {
+            return;
+        }
+        volatile tt_l1_ptr uint32_t* sem0r = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem0_addr_r);
+        noc_semaphore_wait(sem0r, C);
+        *sem0r = 0;
+        invalidate_l1_cache();
+        const uint32_t* blk = reinterpret_cast<const uint32_t*>(part_base + RS0);
+        // (block k of the receive area: words k * 36 .. k * 36 + 33)
+        uint32_t fin[34];
+        if constexpr ((DBG & 4) == 0) {
+            // max-heap of the C list heads (C <= 128): 32 pops
+            uint8_t hk[128];
+            uint8_t hp[128];  // read position in list k
+            uint32_t n = C;
+            auto key = [&](uint32_t k) -> uint32_t { return hp[k] < 32 ? blk[k * 36 + hp[k]] : 0u; };
+            auto sift = [&](uint32_t i) {
+                const uint8_t x = hk[i];
+                const uint32_t xv = key(x);
+                while (true) {
+                    uint32_t ch = 2 * i + 1;
+                    if (ch >= n) {
+                        break;
+                    }
+                    if (ch + 1 < n && key(hk[ch + 1]) > key(hk[ch])) {
+                        ++ch;
+                    }
+                    if (key(hk[ch]) <= xv) {
+                        break;
+                    }
+                    hk[i] = hk[ch];
+                    i = ch;
+                }
+                hk[i] = x;
+            };
+            for (uint32_t k = 0; k < C; ++k) {
+                hk[k] = (uint8_t)k;
+                hp[k] = 0;
+            }
+            for (int32_t i = (int32_t)C / 2 - 1; i >= 0; --i) {
+                sift((uint32_t)i);
+            }
+            for (uint32_t o = 0; o < 32; ++o) {
+                const uint8_t top = hk[0];
+                fin[o] = key(top);  // (equal heads are only the empty word 0: the same output word)
+                ++hp[top];
+                sift(0);
+            }
+        } else {
+            for (uint32_t o = 0; o < 32; ++o) {
+                fin[o] = 0;
+            }
+        }
+        uint32_t mv = NEG_INF_FLOAT32, mi = 0;
+        for (uint32_t k = 0; k < C; ++k) {
+            const uint32_t pv = blk[k * 36 + 32];
+            if (argmax_float32_greater(pv, mv)) {
+                mv = pv;
+                mi = blk[k * 36 + 33];
+            }
+        }
+        fin[32] = mv;
+        fin[33] = mi;
+        // rows of user c: page p face 0 row c (64 B at 64 c), face 1 row c (64 B at 1024 + 64 c)
+        cbout.reserve_back(1);
+        const uint32_t out_base = cbout.get_write_ptr();
+        noc.async_write_zeros(cbout, 8192, {.offset_bytes = 0});
+        noc.write_zeros_l1_barrier();
+        volatile tt_l1_ptr uint32_t* o = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(out_base);
+        const uint32_t u = c;
+        o[u * 16] = fin[32];
+        o[1024 + u * 16] = u32_to_f32_bits(fin[33]);
+        for (uint32_t w = 0; w < 16; ++w) {
+            const uint32_t a = fin[2 * w], b = fin[2 * w + 1];
+            o[256 + u * 16 + w] = fstep::unkey16(a >> 16) | (fstep::unkey16(b >> 16) << 16);
+            o[1024 + 256 + u * 16 + w] = (0xFFFFu - (a & 0xFFFFu)) | ((0xFFFFu - (b & 0xFFFFu)) << 16);
+        }
+        for (uint32_t pg = 0; pg < 2; ++pg) {
+            noc.async_write(
+                cbout, o_acc, 64, {.offset_bytes = pg * 4096 + u * 64}, {.page_id = pg, .offset_bytes = u * 64});
+            noc.async_write(
+                cbout,
+                o_acc,
+                64,
+                {.offset_bytes = pg * 4096 + 1024 + u * 64},
+                {.page_id = pg, .offset_bytes = 1024 + u * 64});
+            if (c == 0) {
+                // the other rows (all zero): face 0 / 1 rows U .. 31 and faces 2 / 3
+                noc.async_write(
+                    cbout,
+                    o_acc,
+                    1024 - U * 64,
+                    {.offset_bytes = pg * 4096 + U * 64},
+                    {.page_id = pg, .offset_bytes = U * 64});
+                noc.async_write(
+                    cbout,
+                    o_acc,
+                    1024 - U * 64,
+                    {.offset_bytes = pg * 4096 + 1024 + U * 64},
+                    {.page_id = pg, .offset_bytes = 1024 + U * 64});
+                noc.async_write(
+                    cbout, o_acc, 2048, {.offset_bytes = pg * 4096 + 2048}, {.page_id = pg, .offset_bytes = 2048});
+            }
+        }
+        noc.async_write_barrier();
+        return;
+    }
+#endif
     // 3. tree: members -> leader (slot 1 + c - leader), leaders -> core 0 (slot G + 1 + group)
     const uint32_t sem0_addr = get_semaphore(0);
     const uint32_t sem1_addr = get_semaphore(1);

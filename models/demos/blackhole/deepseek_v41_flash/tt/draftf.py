@@ -128,6 +128,8 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
     noc = [mesh.worker_core_from_logical_core(ttnn.CoreCoord(cx, cy)) for cx, cy in cores]
     rt_r, rt_w, rt_c = ttnn.RuntimeArgs(), ttnn.RuntimeArgs(), ttnn.RuntimeArgs()
     assert C >= U
+    # DSV41_RFL_FSTEP_ROOTS=1 (call time, default off): one merge level per user (root core u = core u), fstep_writer.cpp FS_ROOTS
+    roots = flag("DSV41_RFL_FSTEP_ROOTS") and C <= 128 and U <= 4
     lead_xy = [v for u in range(U) for v in (noc[u].x, noc[u].y)]
     for c, (cx, cy) in enumerate(cores):
         n0 = c * NT
@@ -135,7 +137,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
         lead = (c // G) * G
         gsize = min(G, C - lead) if c == lead else 0
         rt_r[cx][cy] = [n0, nt, int(c == 0), i * U, (i - 1) * U if i > 0 else 0, c] + lead_xy
-        rt_w[cx][cy] = [n0, nt, c, noc[lead].x, noc[lead].y, noc[0].x, noc[0].y, gsize]
+        rt_w[cx][cy] = [n0, nt, c, noc[lead].x, noc[lead].y, noc[0].x, noc[0].y, gsize] + (lead_xy if roots else [])
         rt_c[cx][cy] = [nt]
     IN0, W, LG, MM, SUM, PART, OUT, SCR = 0, 1, 2, 3, 4, 5, 6, 7
     blk = _blk(U)
@@ -145,7 +147,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
         _cb(core_set, LG, NT, 4096, ttnn.float32),
         _cb(core_set, MM, 2, 4096, ttnn.float32),
         _cb(core_set, SUM, NT, 4096, ttnn.float32),
-        _cb(core_set, PART, 1, (G + NG + 4) * blk, ttnn.uint32),
+        _cb(core_set, PART, 1, (G + NG + 4) * blk + (C * 144 if roots else 0), ttnn.uint32),
         _cb(core_set, OUT, 1, 8192, ttnn.float32),
         _cb(core_set, SCR, 1, _up64(_scr_bytes(U, cols, pslot, sslot)), ttnn.uint32),
     ]
@@ -194,6 +196,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
         rt_w,
         ttnn.WriterConfigDescriptor(),
         [head_m.buffer_address(), out.buffer_address()],
+        [("FS_ROOTS", "1")] if roots else [],
     )
     cc = ttnn.ComputeConfigDescriptor(
         math_fidelity=ttnn.MathFidelity.HiFi4, fp32_dest_acc_en=True, math_approx_mode=False
@@ -214,6 +217,7 @@ def fstep(i, src, lrm, head_m, embed_m, shard, cols, U, T, drafts, me_all, bufs,
     )
     prog.custom_program_hash = _hash(
         0xDF1,
+        int(roots),
         dbg_bits(),
         i,
         U,
