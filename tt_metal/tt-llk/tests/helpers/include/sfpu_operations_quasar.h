@@ -1989,7 +1989,7 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
             if constexpr (scalar_scale)
             {
                 requant_scalar_init<APPROXIMATION_MODE, SIGN_MAGNITUDE_FORMAT, DataFormat::Int32, false /*INT8_INPUT*/>(
-                    zero_point, 0u /*out_zero_point*/, scale);
+                    zero_point, scale, 0u /*out_zero_point*/);
             }
             else
             {
