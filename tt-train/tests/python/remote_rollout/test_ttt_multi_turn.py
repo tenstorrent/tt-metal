@@ -112,6 +112,8 @@ def test_qwen3_tool_response_text(qwen3_tokenizer):
         "\n<|im_start|>user\n<tool_response>\n1\n</tool_response>\n<tool_response>\n2\n</tool_response>"
         "<|im_end|>\n<|im_start|>assistant\n"
     )
+    no_thinking = Qwen3ToolCallParser(qwen3_tokenizer, chat_template_kwargs={"enable_thinking": False})
+    assert no_thinking.tool_response_text(["391"]).endswith("<|im_start|>assistant\n<think>\n\n</think>\n\n")
 
 
 def test_qwen3_tool_response_text_matches_chat_template(qwen3_tokenizer):
@@ -453,13 +455,15 @@ class _CallEachTurn(Qwen3ToolCallParser):
 @pytest.mark.timeout(600)
 def test_generate_masks_each_tool_response(sampler, monkeypatch):
     tok = sampler.tokenizer
-    monkeypatch.setattr(sampler._worker, "_tool_call_parser", _CallEachTurn(tok))
+    no_thinking = {"enable_thinking": False}
+    parser = _CallEachTurn(tok, chat_template_kwargs=no_thinking)
+    monkeypatch.setattr(sampler._worker, "_tool_call_parser", parser)
     calls = _record_prefill(monkeypatch, sampler)
-    batch = sampler.generate([_task_ids(tok, NUMBERS, enable_thinking=False)])
+    batch = sampler.generate([_task_ids(tok, NUMBERS, **no_thinking)])
     monkeypatch.undo()
 
     completion = batch.completions[0]
-    response = tok.encode(Qwen3ToolCallParser(tok).tool_response_text(["391"]), add_special_tokens=False)
+    response = tok.encode(parser.tool_response_text(["391"]), add_special_tokens=False)
     starts = [i for i in range(len(completion)) if completion[i : i + len(response)] == response]
     assert len(starts) == 2, "max_turns 3 gives 2 tool responses"
     assert len(calls) == 3 and all(s[0] > 0 for s, _, _ in calls[1:]), "each tool-response turn must be infilled"

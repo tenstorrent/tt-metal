@@ -27,8 +27,9 @@ class ToolCall:
 class ToolCallParser(ABC):
     """Tool-call protocol of one model family."""
 
-    def __init__(self, tokenizer: Any) -> None:
+    def __init__(self, tokenizer: Any, chat_template_kwargs: Optional[Mapping[str, Any]] = None) -> None:
         self.tokenizer = tokenizer
+        self.chat_template_kwargs = dict(chat_template_kwargs or {})
 
     @abstractmethod
     def parse(self, turn_ids: List[int]) -> List[ToolCall]:
@@ -44,8 +45,8 @@ class Qwen3ToolCallParser(ToolCallParser):
 
     _CALL = re.compile(r"<tool_call>\s*(.*?)\s*</tool_call>", re.DOTALL)
 
-    def __init__(self, tokenizer: Any) -> None:
-        super().__init__(tokenizer)
+    def __init__(self, tokenizer: Any, chat_template_kwargs: Optional[Mapping[str, Any]] = None) -> None:
+        super().__init__(tokenizer, chat_template_kwargs)
         self._end_of_turn_id = tokenizer.convert_tokens_to_ids("<|im_end|>")
 
     def parse(self, turn_ids: List[int]) -> List[ToolCall]:
@@ -75,10 +76,13 @@ class Qwen3ToolCallParser(ToolCallParser):
             {"role": "user", "content": "x"},
             {"role": "assistant", "content": "<think>\nr\n</think>\n\n", "tool_calls": [call]},
         ]
-        prefix = self.tokenizer.apply_chat_template(turn, tokenize=False)
+        prefix = self.tokenizer.apply_chat_template(turn, tokenize=False, **self.chat_template_kwargs)
         prefix = prefix[: prefix.rindex("<|im_end|>") + len("<|im_end|>")]
         full = self.tokenizer.apply_chat_template(
-            turn + [{"role": "tool", "content": r} for r in results], add_generation_prompt=True, tokenize=False
+            turn + [{"role": "tool", "content": r} for r in results],
+            add_generation_prompt=True,
+            tokenize=False,
+            **self.chat_template_kwargs,
         )
         if not full.startswith(prefix):
             raise ValueError("the chat template renders the turn differently before the tool messages")
