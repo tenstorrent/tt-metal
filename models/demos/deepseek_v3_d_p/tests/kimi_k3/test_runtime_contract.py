@@ -604,6 +604,7 @@ def _k31_stub(forward_chunks=2, has_indexer=True, num_mla_layers=1):
         media_refs_hook=None,
         is_balanced=False,
         moe_is_block=True,
+        _compact_attn_res=True,
         forward_chunks=forward_chunks,
         has_indexer=has_indexer,
         schedule=SimpleNamespace(num_mla_layers=num_mla_layers),

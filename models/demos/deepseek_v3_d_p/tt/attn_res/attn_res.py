@@ -335,6 +335,15 @@ class TtAttnRes(LightweightModule):
             )
         return self._exchange_sem
 
+    def prepare_packed_exchange(self, rows_per_chunk, forward_chunks):
+        """Reserve the partial shapes before the runner's cross-host startup barrier.
+
+        A peer can write the exchange before this process executes its first merge.
+        Initializing that scratch during warmup could overwrite the peer's statistics.
+        """
+        for live in range(1, forward_chunks):
+            self._exchange_stats(live * rows_per_chunk)
+
     def _exchange_stats(self, num_tokens):
         """Scratch for one read's statistics, this rank's plane and its peers'.
 

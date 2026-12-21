@@ -304,18 +304,17 @@ class TtKimiK3Block(LightweightModule):
         zero_pad: bool = False,
         d2h_service=None,
         ack_records: Optional[list] = None,
+        residual_chunks: Optional[int] = None,
     ) -> None:
-        """One layer of a packed forward, folded into `residual`: ``len(ctxs)`` chunks back to back on each SP
-        chip, ``rows // len(ctxs)`` rows each.
+        """Fold a packed layer into the residual. Each SP chip holds consecutive chunk shards.
+        ``residual_chunks`` is the number of shards retained in the residual, including a partial final shard.
 
         The attention (attn_norm, MLA with its KV write and pad-zero, or KDA with its slot's carry) runs once per
         non-empty chunk on that chunk's rows with that chunk's context. On K3.1 the MLA is Gated DSA: each chunk also
         writes its index keys to its slot of ``ctx.index_kv_cache`` and runs its own top-k over that slot's prefix
-        (TtK3MlaAttention.forward, as in forward()), so nothing indexer-related crosses chunks. An empty chunk
-        contributes zeros, so its rows pass through the residual unchanged. The FFN (ffn_norm, MoE or dense FFN)
-        runs once. FFN norm sees the full pack. MoE can skip whole trailing chunks and uses ``packed_padding_config``
-        to exclude individual pad rows from routing. AttnRes reduces over the hidden dimension only, so
-        one walk serves every chunk's rows.
+        (TtK3MlaAttention.forward, as in forward()), so nothing indexer-related crosses chunks. Both norms
+        operate on the residual stream, which can hold just the live prefix. The FFN runs once at capacity.
+        MoE can skip trailing chunks and uses ``packed_padding_config`` to exclude individual pad rows from routing.
 
         on_layer_complete: ``(global layer index, k)`` once per non-empty chunk k, after its attention (and, on an
             MLA layer, its KV write and pad-zero).
@@ -333,18 +332,22 @@ class TtKimiK3Block(LightweightModule):
         if attn_input_tap is not None:
             attn_input_tap(self.local_idx, hidden)
         normed = self.attn_norm(hidden)
-        rows = normed.shape[2] // n
-        assert rows * n == normed.shape[2], f"{normed.shape[2]} rows do not split into {n} chunks"
+        count = n if residual_chunks is None else residual_chunks
+        assert 1 <= count <= n and all(empty[count:])
+        rows = normed.shape[2] // count
+        assert rows * count == normed.shape[2], f"{normed.shape[2]} rows do not split into {count} chunks"
         width = normed.shape[-1]
 
         outs = []
-        for k, ctx in enumerate(ctxs):
+        for k in range(count):
+            ctx = ctxs[k]
             if empty[k]:
                 outs.append(None)
                 continue
-            normed_k = ttnn.slice(normed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, width))
+            normed_k = normed if count == 1 else ttnn.slice(normed, (0, 0, k * rows, 0), (1, 1, (k + 1) * rows, width))
             out_k = self.attention.forward(normed_k, ctx)
-            ttnn.deallocate(normed_k)
+            if normed_k is not normed:
+                ttnn.deallocate(normed_k)
             ack = None if on_layer_complete is None else (lambda layer, _k=k: on_layer_complete(layer, _k))
             record = None if d2h_service is None else ack_records[k]
             if self.attention.writes_kv:
@@ -397,7 +400,7 @@ class TtKimiK3Block(LightweightModule):
         if any(out is None for out in outs):
             zero = ttnn.zeros_like(next(out for out in outs if out is not None))
             outs = [zero if out is None else out for out in outs]
-        if n == 1:
+        if count == 1:
             attn_out = outs[0]  # the one chunk is real: nothing to concatenate and no zero block
         else:
             attn_out = ttnn.concat(outs, dim=2)
@@ -411,6 +414,12 @@ class TtKimiK3Block(LightweightModule):
 
         pre_ffn = residual.read()
         ffn_norm_out = self.ffn_norm(pre_ffn)
+        # Only the FFN plan needs the capacity shape. Keep residuals, attention
+        # assembly and both norms compact across layers, including on replay.
+        if count < n:
+            compact = ffn_norm_out
+            ffn_norm_out = ttnn.pad(compact, [(0, 0), (0, 0), (0, (n - count) * rows), (0, 0)], 0.0)
+            ttnn.deallocate(compact)
         ffn_out = self._ffn_path(
             ffn_norm_out,
             actual_isl=None,
@@ -421,6 +430,10 @@ class TtKimiK3Block(LightweightModule):
             packed_padding_config=packed_padding_config,
         )
         ttnn.deallocate(ffn_norm_out)
+        if count < n:
+            padded = ffn_out
+            ffn_out = ttnn.slice(padded, (0, 0, 0, 0), (1, 1, count * rows, width))
+            ttnn.deallocate(padded)
         residual.write(ffn_out)
         residual.release(pre_ffn)
 
