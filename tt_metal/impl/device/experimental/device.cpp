@@ -2,7 +2,10 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <algorithm>
 #include <limits>
+#include <utility>
+#include <vector>
 
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
@@ -11,6 +14,7 @@
 #include <tt_stl/assert.hpp>
 #include "tt_metal/impl/device/device_impl.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include "tt_metal/impl/buffers/idle_eth_l1_arena.hpp"
 
 namespace tt::tt_metal::experimental::Device {
 
@@ -119,6 +123,37 @@ CoreCoord worker_core_from_logical_core(
         "local devices.",
         mesh_coord);
     return mesh_device_impl.get_device(mesh_coord)->worker_core_from_logical_core(logical_core);
+}
+
+std::vector<CoreCoord> get_available_idle_ethernet_cores(
+    distributed::MeshDevice& mesh_device, const distributed::MeshCoordinate& mesh_coord) {
+    auto& mesh_device_impl = mesh_device.impl();
+    TT_FATAL(
+        mesh_device_impl.is_local(mesh_coord),
+        "get_available_idle_ethernet_cores: MeshCoordinate {} maps to a device this rank does not drive",
+        mesh_coord);
+    const IDevice* device = mesh_device_impl.get_device(mesh_coord);
+    const auto& arena = mesh_device_impl.idle_eth_l1_arena();
+    std::vector<CoreCoord> cores;
+    for (const CoreCoord& core : device->get_inactive_ethernet_cores()) {
+        if (!arena.is_reserved({.chip = device->id(), .core = core})) {
+            cores.push_back(core);
+        }
+    }
+    std::ranges::sort(cores, {}, [](const CoreCoord& core) { return std::pair(core.y, core.x); });
+    return cores;
+}
+
+CoreCoord ethernet_core_from_logical_core(
+    distributed::MeshDevice& mesh_device,
+    const distributed::MeshCoordinate& mesh_coord,
+    const CoreCoord& logical_core) {
+    const auto& mesh_device_impl = mesh_device.impl();
+    TT_FATAL(
+        mesh_device_impl.is_local(mesh_coord),
+        "ethernet_core_from_logical_core: MeshCoordinate {} maps to a device this rank does not drive",
+        mesh_coord);
+    return mesh_device_impl.get_device(mesh_coord)->ethernet_core_from_logical_core(logical_core);
 }
 
 }  // namespace tt::tt_metal::experimental::Device

@@ -57,6 +57,7 @@
 #include "impl/streaming_profiler/receiver.hpp"
 #include "impl/buffers/tensor_prefetcher_manager.hpp"
 #include "impl/buffers/drisc_l1_arena.hpp"
+#include "impl/buffers/idle_eth_l1_arena.hpp"
 #include "impl/buffers/dram_sender_topology.hpp"
 #include "impl/dispatch/dispatch_mem_map.hpp"
 #include "impl/internal/service/service_core_manager_impl.hpp"
@@ -1282,6 +1283,7 @@ bool MeshDeviceImpl::close_impl(MeshDevice* pimpl_wrapper) {
     // allocation handles have already been released (pipes are user-owned and the
     // user's invariant is to destroy them before close).
     drisc_l1_arena_.reset();
+    idle_eth_l1_arena_.reset();
 
     if (is_initialized()) {
         // Do not clear the program cache here. Destroying cached programs while the devices are
@@ -1959,6 +1961,13 @@ bool MeshDeviceImpl::initialize_impl(
             layout.sender_state_zone_bytes());
     }
 
+    const auto& hal = metal_env().get_hal();
+    if (parent_mesh_ == nullptr && hal.has_programmable_core_type(HalProgrammableCoreType::IDLE_ETH)) {
+        idle_eth_l1_arena_ = std::make_shared<::tt::tt_metal::IdleEthL1Arena>(
+            hal.get_dev_addr(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED),
+            hal.get_dev_size(HalProgrammableCoreType::IDLE_ETH, HalL1MemAddrType::UNRESERVED));
+    }
+
     is_internal_state_initialized = true;
     return true;
 }
@@ -2001,6 +2010,14 @@ RealtimeProfilerManager* MeshDeviceImpl::get_realtime_profiler() const { return 
         "DriscL1Arena not constructed; programmable DRAM cores auto-enable on Blackhole with firmware "
         ">= 19.12.0.0");
     return *drisc_l1_arena_;
+}
+
+::tt::tt_metal::IdleEthL1Arena& MeshDeviceImpl::idle_eth_l1_arena() const {
+    if (parent_mesh_ != nullptr) {
+        return parent_mesh_->impl().idle_eth_l1_arena();
+    }
+    TT_FATAL(idle_eth_l1_arena_ != nullptr, "This mesh has no idle Ethernet cores, or it is closed");
+    return *idle_eth_l1_arena_;
 }
 
 TensorPrefetcherManager& MeshDeviceImpl::tensor_prefetcher(MeshDevice* mesh_device) {
