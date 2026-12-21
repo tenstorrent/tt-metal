@@ -119,7 +119,9 @@ def _shape_param_tables(doctree: nodes.document) -> int:
 
     Breathe emits parameters as a two- or three-column table. Reshaping it here
     keeps the C++ pages visually consistent with the Python ones without the
-    browser having to read a table back into a list.
+    browser having to read a table back into a list. Columns after the
+    description (such as a kernel API table's data type, valid range and
+    required flag) are kept on a line of their own, each with its header label.
     """
     count = 0
     for desc in doctree.findall(addnodes.desc):
@@ -131,6 +133,7 @@ def _shape_param_tables(doctree: nodes.document) -> int:
                 continue
 
             container = nodes.container(classes=["tt-api-param-list"])
+            labels = _header_labels(table)
             for row in rows:
                 cells = list(row.findall(nodes.entry))
                 if len(cells) < 2:
@@ -140,12 +143,42 @@ def _shape_param_tables(doctree: nodes.document) -> int:
                 paragraph = nodes.paragraph(classes=["tt-api-param-row"])
                 paragraph += nodes.inline("", "", *_detached(name_cell), classes=["tt-api-param-name"])
                 paragraph += nodes.inline("", "", *_detached(desc_cell), classes=["tt-api-param-desc"])
+                if not isinstance(row.parent, nodes.thead):
+                    extra = _extra_columns(cells[2:], labels[2:])
+                    if extra is not None:
+                        paragraph += extra
                 container += paragraph
                 count += 1
 
             if len(container.children):
                 table.replace_self(container)
     return count
+
+
+def _header_labels(table: nodes.table) -> list[str]:
+    """The text of each cell of the table's header row, or an empty list when it has none."""
+    thead = table.next_node(nodes.thead)
+    header = thead.next_node(nodes.row) if thead is not None else None
+    if header is None:
+        return []
+    return [cell.astext().strip() for cell in header.findall(nodes.entry)]
+
+
+def _extra_columns(cells: list[nodes.Element], labels: list[str]):
+    """One inline element with every non-empty cell after the description, as "Label: value", or None."""
+    out: list[nodes.Node] = []
+    for index, cell in enumerate(cells):
+        if not cell.astext().strip():
+            continue
+        if out:
+            out.append(nodes.Text(" · "))
+        label = labels[index] if index < len(labels) else ""
+        if label:
+            out.append(nodes.Text(f"{label[:1].upper()}{label[1:]}: "))
+        out.extend(_detached(cell))
+    if not out:
+        return None
+    return nodes.inline("", "", *out, classes=["tt-api-param-desc", "tt-api-param-meta"])
 
 
 def _detached(cell: nodes.Element) -> list[nodes.Node]:
