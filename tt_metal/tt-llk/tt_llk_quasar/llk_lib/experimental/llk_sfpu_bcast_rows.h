@@ -111,8 +111,8 @@ inline void record_face()
  * @param l1_base_addr_16B: The buffer's address in L1, in units of 16 bytes. The rows that
  *        @ref _llk_sfpu_bcast_rows_load_ names are counted from it.
  * @note Call it once on the SFPU thread (TRISC3). It takes the thread's ADDR_MOD_0 and ADDR_MOD_1, its whole replay
- *       buffer, unpacker 2 with its first buffer descriptor, and all eight SFPU registers. The thread initializes
- *       HALF_READY here, as the thread that posts it.
+ *       buffer, unpacker 2 with its first buffer descriptor, and all eight SFPU registers, and puts the thread's Dest
+ *       section base at the register's start. The thread initializes HALF_READY here, as the thread that posts it.
  */
 inline void _llk_sfpu_bcast_rows_init_(const DataFormat format, const std::uint32_t l1_base_addr_16B)
 {
@@ -120,6 +120,11 @@ inline void _llk_sfpu_bcast_rows_init_(const DataFormat format, const std::uint3
     LLK_ASSERT(format == DataFormat::Float16_b, "the row broadcast copies 16-bit cells: Float16_b in L1 and in Dest");
 
     _llk_dest_tile_chain_init_<ckernel::dest_tile_chain::HALF_READY>();
+
+    // The thread names its tiles in the whole of Dest (_llk_sfpu_bcast_rows_start_): its Dest section base goes to the
+    // register's start, wherever an earlier SFPU operation on Dest left it.
+    ckernel::trisc::_reset_dest_register_offset_();
+    ckernel::trisc::_set_dest_section_base_<ckernel::TRISC_ID>(ckernel::trisc::_get_dest_buffer_base_());
 
     // Unpacker 2: one instruction a load, a "tile" of one row of 16 datums.
     _llk_unpack_configure_unary_<ckernel::p_unpacr::UNP_S>(format);

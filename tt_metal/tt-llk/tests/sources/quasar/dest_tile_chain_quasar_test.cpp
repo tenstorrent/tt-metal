@@ -304,10 +304,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const Operand& buffer_C               = params.buffer_C;
 #endif
 
-    // The row broadcast names Dest tiles from the register's start and leaves the thread's Dest section base as it
-    // finds it. The conv2d kernels run it on a thread that no operation has moved; here another test's SFPU stage
-    // may have.
-    ckernel::trisc::_set_dest_section_base_<ckernel::TRISC_ID>(0 /*base_addr*/);
+    // The thread as an SFPU operation on Dest can leave it, on the second half of Dest: the row broadcast names its
+    // tiles in the whole register, so its init has to bring the thread's Dest section base back to the start.
+    ckernel::trisc::_update_dest_register_offset_<is_fp32_dest_acc_en>();
+    ckernel::trisc::_set_dest_section_base_<ckernel::TRISC_ID>(ckernel::trisc::_get_dest_buffer_base_());
 
     _llk_sfpu_bcast_rows_init_(static_cast<DataFormat>(formats.unpack_A_src), L1_ADDRESS(buffer_C[0]));
 

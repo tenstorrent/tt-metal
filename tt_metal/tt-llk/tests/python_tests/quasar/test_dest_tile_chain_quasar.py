@@ -37,9 +37,8 @@ Buffer C holds the start rows and, in its last tile, what the test reads back be
     posts a unit into each semaphore, calls the chain's init on it and reads zero: the threads' own inits find their
     semaphores at zero, so the run itself shows nothing of what they set.
 
-Each thread first leaves its Dest addressing as another operation can: the math thread and the packer on the second
-half of Dest, which the chain's inits undo. The fourth thread's init leaves its Dest section base alone, so the kernel
-sets it to the register's start, where the conv2d kernels find it.
+Each thread first leaves its Dest addressing as another operation can: the math thread, the packer and the fourth
+thread on the second half of Dest, which the chain's inits undo.
 
 The cases (CHAIN_CASES) are passes of the kernels' shapes (two accumulators a tile-row, those of the last two
 tile-rows handed over with one unit) over one to seven passes, with both sections full, and with passes that shrink
