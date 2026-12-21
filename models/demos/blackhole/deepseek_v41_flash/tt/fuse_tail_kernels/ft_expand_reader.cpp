@@ -55,8 +55,7 @@ void kernel_main() {
         get_compile_time_arg_val(10);  // passes: this core serves token groups g, g + NGRP, ... (T > 12)
     constexpr auto x_args = TensorAccessorArgs<11>();
     constexpr uint32_t TILE = 4096;
-    constexpr uint32_t G = P;              // B tiles per column tile: one per pass
-    constexpr uint32_t YR0 = 4 * TG - 16;  // first y row inside face 2 / 3 of the B tile (rows 4 TG ..)
+    constexpr uint32_t G = P;  // B tiles per column tile: one per pass
 
     const uint32_t j0 = get_arg_val<uint32_t>(0);
     const uint32_t g0 = get_arg_val<uint32_t>(1);  // this core's first token group
@@ -79,10 +78,33 @@ void kernel_main() {
 
     // pass p serves token group g0 + NGRP p (B tile gi * P + p); a group past the last token (nv = 0) leaves its zero
     // tile
+#ifdef FT_MIX24
+    // DSV41_RFL_CP24ONE (T 17..24 in one program): the token groups of the two-program path, so every token sits at the
+    // same row / K position of its B tile as there: rows 0..15 in groups of 6 ([0, 6), [6, 12), [12, 16)), rows 16..23
+    // in groups of 4 ([16, 20), [20, 24)); group gg = g0 + NGRP p
+    auto group_tb = [&](uint32_t p) -> uint32_t {
+        const uint32_t gg = g0 + NGRP * p;
+        return gg < 3 ? 6 * gg : 16 + 4 * (gg - 3);
+    };
+    auto group_tg = [&](uint32_t p) -> uint32_t { return (g0 + NGRP * p) < 3 ? 6u : 4u; };
     auto group_nv = [&](uint32_t p) -> uint32_t {
-        const uint32_t tb_p = TG * (g0 + NGRP * p);
+        const uint32_t gg = g0 + NGRP * p;
+        if (gg >= 5) {
+            return 0;
+        }
+        const uint32_t tb_p = group_tb(p);
+        const uint32_t end = gg < 3 ? (gg == 2 ? 16u : tb_p + 6) : tb_p + 4;
+        const uint32_t e = end < T ? end : T;
+        return tb_p >= e ? 0 : e - tb_p;
+    };
+#else
+    auto group_tb = [&](uint32_t p) -> uint32_t { return TG * (g0 + NGRP * p); };
+    auto group_tg = [&](uint32_t) -> uint32_t { return TG; };
+    auto group_nv = [&](uint32_t p) -> uint32_t {
+        const uint32_t tb_p = group_tb(p);
         return tb_p >= T ? 0 : ((T - tb_p) < TG ? (T - tb_p) : TG);
     };
+#endif
 #ifdef KFT_PF
     auto kft_pf = [&]() {
         // DSV41_KF_TAIL_FPF / _RPF: weight blocks of the NEXT programs (the mHC front's projection block, the router's
@@ -131,14 +153,14 @@ void kernel_main() {
     for (uint32_t gi = 0; gi < NG; ++gi) {
         const uint32_t j = j0 + gi;
         for (uint32_t p = 0; p < P; ++p) {
-            const uint32_t tb_p = TG * (g0 + NGRP * p);
+            const uint32_t tb_p = group_tb(p);
             const uint32_t nv_p = group_nv(p);
             const uint32_t bt = (gi * P + p) * TILE;
 #ifdef KFT_XPACK
             // DSV41_KF_TAIL_XPACK (kf_attn/P1B_LAYOUT.md): x is the packed stream, tile (p, j) row 4 (t % 8) + i =
             // token 8 p + t % 8, stream i. An aligned group of 4 tokens is half (t / 4) % 2 of tile t / 8: two
             // contiguous 1 KiB runs, the same bytes the per-token reads below place at the same L1 offsets
-            if (TG == 4 && nv_p == 4 && (tb_p & 3) == 0) {
+            if (group_tg(p) == 4 && nv_p == 4 && (tb_p & 3) == 0) {
                 const uint32_t pg = (tb_p >> 3) * NT + j, src = ((tb_p >> 2) & 1) * 2048;
                 noc.async_read(x_acc, cbb, 1024, {.page_id = pg, .offset_bytes = src}, {.offset_bytes = bt});
                 noc.async_read(
@@ -223,12 +245,12 @@ void kernel_main() {
         const uint32_t* Y = reinterpret_cast<const uint32_t*>(y_l1);
         for (uint32_t gi = 0; gi < NG; ++gi) {
             for (uint32_t p = 0; p < P; ++p) {
-                const uint32_t tb_p = TG * (g0 + NGRP * p);
+                const uint32_t tb_p = group_tb(p);
                 const uint32_t nv_p = group_nv(p);
                 uint32_t* Bt = B + (gi * P + p) * (TILE / 4);
                 for (uint32_t h = 0; h < 2; ++h) {
                     const uint32_t* src = Y + gi * (YB / 4) + h * (YB / 8) + tb_p * 8;
-                    uint32_t* dst = Bt + 512 + 256 * h + YR0 * 16;
+                    uint32_t* dst = Bt + 512 + 256 * h + (4 * group_tg(p) - 16) * 16;
                     for (uint32_t m = 0; m < nv_p; ++m) {
                         uint32_t w[8];
                         // 24 rows (YB 1536): three 8-row tiny tiles per column tile, [left 8 rows | right 8 rows] each
@@ -256,14 +278,15 @@ void kernel_main() {
         volatile tt_l1_ptr uint32_t* Y = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(y_l1);
         for (uint32_t gi = 0; gi < NG; ++gi) {
             for (uint32_t p = 0; p < P; ++p) {
-                const uint32_t tb_p = TG * (g0 + NGRP * p);
+                const uint32_t tb_p = group_tb(p);
                 const uint32_t nv_p = group_nv(p);
                 volatile tt_l1_ptr uint32_t* Bt = B + (gi * P + p) * (TILE / 4);
                 for (uint32_t h = 0; h < 2; ++h) {
                     volatile tt_l1_ptr uint32_t* src =
                         Y + gi * (YB / 4) + h * (YB / 8) + tb_p * 8;  // YB B per tile, YB / 2 per face, 32 B per row
                     volatile tt_l1_ptr uint32_t* dst =
-                        Bt + 512 + 256 * h + YR0 * 16;  // y row m at row 4 TG + m (face 2 / 3, 64 B per row)
+                        Bt + 512 + 256 * h +
+                        (4 * group_tg(p) - 16) * 16;  // y row m at row 4 TG + m (face 2 / 3, 64 B per row)
                     for (uint32_t m = 0; m < nv_p; ++m) {
                         // 24 rows (YB 1536): three 8-row tiny tiles per column tile, [left 8 rows | right 8 rows] each
                         volatile tt_l1_ptr uint32_t* srow =

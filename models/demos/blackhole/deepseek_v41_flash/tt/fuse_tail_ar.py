@@ -619,6 +619,11 @@ class FuseTailAR:
         nt = RING * NT
         TG = V["TG"]
         G = (T + TG - 1) // TG
+        mix24 = V["TILEB"] == 1536 and T > 16
+        if (
+            mix24
+        ):  # DSV41_RFL_CP24ONE: the token groups of the two-program path, 3 of 6 rows + 2 of 4 (ft_expand_reader FT_MIX24)
+            G = 5
         GC = min(G, 2)  # core groups
         P = (G + GC - 1) // GC  # passes per core (token group g + GC p in pass p)
         gpc = QL
@@ -697,6 +702,9 @@ class FuseTailAR:
         c_ct = [CB_A, CB_B, CB_O, T, P, gpc]
         r_def = [("FT_ER_FAST", "1")] if os.environ.get("DSV41_FT_ER_FAST", "0") == "1" else []
         w_def = []
+        if mix24:
+            r_def += [("FT_MIX24", "1")]
+            w_def += [("FT_MIX24", "1")]
         if xpack:
             assert tail is None, "DSV41_KF_TAIL_XPACK: not with the TAR writer"
             r_def += [("KFT_XPACK", "1")]

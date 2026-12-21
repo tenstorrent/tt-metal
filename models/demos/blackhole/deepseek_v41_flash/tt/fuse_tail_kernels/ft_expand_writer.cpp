@@ -51,11 +51,32 @@ void kernel_main() {
     cba.reserve_back(G);
     // pass p serves token group g0 + NGRP p (nv_p = 0 past the last token: its A tile stays zero, its output is
     // dropped)
+#ifdef FT_MIX24
+    // DSV41_RFL_CP24ONE: the token groups of the two-program path (as ft_expand_reader.cpp): [0, 6), [6, 12), [12, 16)
+    // of 6, [16, 20), [20, 24) of 4; group gg = g0 + NGRP p
+    auto group_tb = [&](uint32_t p) -> uint32_t {
+        const uint32_t gg = g0 + NGRP * p;
+        return gg < 3 ? 6 * gg : 16 + 4 * (gg - 3);
+    };
+    auto group_tg = [&](uint32_t p) -> uint32_t { return (g0 + NGRP * p) < 3 ? 6u : 4u; };
+    auto group_nv = [&](uint32_t p) -> uint32_t {
+        const uint32_t gg = g0 + NGRP * p;
+        if (gg >= 5) {
+            return 0;
+        }
+        const uint32_t tb_p = group_tb(p);
+        const uint32_t end = gg < 3 ? (gg == 2 ? 16u : tb_p + 6) : tb_p + 4;
+        const uint32_t e = end < T ? end : T;
+        return tb_p >= e ? 0 : e - tb_p;
+    };
+#else
     auto group_tb = [&](uint32_t p) -> uint32_t { return TG * (g0 + NGRP * p); };
+    auto group_tg = [&](uint32_t) -> uint32_t { return TG; };
     auto group_nv = [&](uint32_t p) -> uint32_t {
         const uint32_t tb_p = group_tb(p);
         return tb_p >= T ? 0 : ((T - tb_p) < TG ? (T - tb_p) : TG);
     };
+#endif
     noc.async_write_zeros(cba, G * TILE, {.offset_bytes = 0});
     noc.write_zeros_l1_barrier();
     volatile tt_l1_ptr uint32_t* A0 = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cba.get_write_ptr());
@@ -82,10 +103,10 @@ void kernel_main() {
                 for (uint32_t i = 0; i < 4; ++i) {
                     A[aidx(r, 4 * tl + i)] = sc[i * 16 + j];
                 }
-                A[aidx(r, 4 * TG + tl)] =
+                A[aidx(r, 4 * group_tg(p) + tl)] =
                     sp[j * 16];  // y column of token tl (the B tile holds the y rows after the 4 TG x rows)
                 if (HAS_Y2) {
-                    A[aidx(r, 4 * TG + 4 + tl)] = sp[j * 16];
+                    A[aidx(r, 4 * group_tg(p) + 4 + tl)] = sp[j * 16];
                 }
             }
         }
@@ -110,7 +131,7 @@ void kernel_main() {
                 // DSV41_KF_TAIL_XPACK (kf_attn/P1B_LAYOUT.md): the packed stream; an aligned group of 4 tokens is one
                 // half of packed tile tb_p / 8, two contiguous 1 KiB runs (the same bytes as the per-token pieces
                 // below)
-                if (TG == 4 && nv_p == 4 && (tb_p & 3) == 0) {
+                if (group_tg(p) == 4 && nv_p == 4 && (tb_p & 3) == 0) {
                     const uint32_t ob = (q * G + p) * TILE, pg = (tb_p >> 3) * NT + j, dst = ((tb_p >> 2) & 1) * 2048;
                     noc.async_write(out, o_acc, 1024, {.offset_bytes = ob}, {.page_id = pg, .offset_bytes = dst});
                     noc.async_write(
