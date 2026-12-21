@@ -21,7 +21,6 @@
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/compute/matmul.h"
 #include "api/compute/pack.h"
-#include "api/compute/tile_move_copy.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/eltwise_binary.h"
 #include "api/compute/reconfig_data_format.h"
@@ -83,58 +82,59 @@ FORCE_INLINE uint32_t slot_tile_offset(uint32_t slot) {
            block_tiles;
 }
 
-// One reducer per team column. Members 0..3 own even columns and write Y.
-// Members 4..7 send the odd columns to their respective partners through CB16.
+// LAB K-split: the owned columns of one sub-block = the sum of the k members' partials (CB 18: k slots of
+// row_tiles x down_out_columns bf16 tiles), packed to out_cb.
 FORCE_INLINE void reduce_sub_block(uint32_t token_rows) {
-    constexpr bool writer = flat_options::down_rs_owner;
-    constexpr uint32_t half = ksplit * row_tiles;
-    static_assert(ksplit == 8 && row_tiles == 4 && flat_options::down_out_columns == 2);
-    LAB_WAIT(lab_wr, cb_wait_front(red_cb, writer ? half : 2 * half));
-    if constexpr (!writer) {
-        LAB_WAIT(lab_wo, cb_reserve_back(out_cb, row_tiles));
+    constexpr uint32_t n = row_tiles * flat_options::down_out_columns, chunk = 8;
+    LAB_WAIT(lab_wr, cb_wait_front(red_cb, ksplit * n));
+    if constexpr (!flat_options::y_row_major) {
+        LAB_WAIT(lab_wo, cb_reserve_back(out_cb, n));
     }
     reconfig_data_format(red_cb, red_cb);
     pack_reconfig_data_format(out_cb);
-    if constexpr (writer) {
-        pack_untilize_dest_init<2, 2>(out_cb);
+    constexpr uint32_t ow = flat_options::down_out_columns;
+    if constexpr (flat_options::y_row_major) {
+        pack_untilize_dest_init<ow, ow>(out_cb);
     }
-    tile_regs_acquire();
-    constexpr uint32_t stride = writer ? 2 : 1;
-    add_init(red_cb, red_cb);
-    for (uint32_t i = 0; i < token_rows; ++i) {
-        add_tiles(red_cb, red_cb, i, row_tiles + i, stride * i);
-    }
-    add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb);
-    for (uint32_t q = 2; q < ksplit; ++q) {
-        for (uint32_t i = 0; i < token_rows; ++i) {
-            add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb, q * row_tiles + i, stride * i);
+    for (uint32_t t0 = 0; t0 < n; t0 += chunk) {
+        const uint32_t m = n - t0 < chunk ? n - t0 : chunk;
+        tile_regs_acquire();
+        add_init(red_cb, red_cb);
+        for (uint32_t i = 0; i < m; ++i) {
+            add_tiles(red_cb, red_cb, t0 + i, n + t0 + i, i);
         }
-    }
-    if constexpr (writer) {
-        copy_init(red_cb);
-        LAB_WAIT(lab_wr, cb_wait_front(red_cb, 2 * half));
-        for (uint32_t i = 0; i < token_rows; ++i) {
-            copy_tile(red_cb, half + i, 2 * i + 1);
+        if constexpr (ksplit > 2) {
+            add_reuse_dest_init<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb);
+            for (uint32_t q = 2; q < ksplit; ++q) {
+                for (uint32_t i = 0; i < m; ++i) {
+                    add_reuse_dest_tiles<EltwiseBinaryReuseDestType::DEST_TO_SRCA>(red_cb, q * n + t0 + i, i);
+                }
+            }
         }
-    }
-    tile_regs_commit();
-    tile_regs_wait();
-    if constexpr (writer) {
-        for (uint32_t i = 0; i < token_rows; ++i) {
-            LAB_WAIT(lab_wo, cb_reserve_back(out_cb, 2));
-            pack_untilize_dest<2, 2>(out_cb, 1, 0, 2 * i);
-            cb_push_back(out_cb, 2);
+        tile_regs_commit();
+        tile_regs_wait();
+        if constexpr (flat_options::y_row_major) {
+            static_assert(chunk % ow == 0, "a chunk holds whole row tiles");
+            for (uint32_t r = 0; r < m / ow; ++r) {
+                if (t0 / ow + r >= token_rows) {  // (row-major y: the row tiles holding tokens only)
+                    break;
+                }
+                cb_reserve_back(out_cb, ow);
+                pack_untilize_dest<ow, ow>(out_cb, 1, 0, r * ow);
+                cb_push_back(out_cb, ow);
+            }
+        } else {
+            for (uint32_t i = 0; i < m; ++i) {
+                pack_tile<true>(i, out_cb, t0 + i);
+            }
         }
-    } else {
-        for (uint32_t i = 0; i < token_rows; ++i) {
-            pack_tile<true>(i, out_cb, i);
-        }
-        cb_push_back(out_cb, row_tiles);
+        tile_regs_release();
     }
-    tile_regs_release();
-    cb_pop_front(red_cb, 2 * half);
-    if constexpr (writer) {
+    cb_pop_front(red_cb, ksplit * n);
+    if constexpr (flat_options::y_row_major) {
         pack_untilize_uninit(out_cb);
+    } else {
+        cb_push_back(out_cb, n);
     }
 }
 
@@ -304,9 +304,7 @@ void compute_schedule() {
                 } else {
                     for (uint32_t r = 0; r < row_batch; ++r) {
                         for (uint32_t column = 0; column < width; ++column) {
-                            const uint32_t c = first_column + column;
-                            const uint32_t reducer = c / 2 + (c % 2) * 4;
-                            pack_tile<true>(r * width + column, mm_out_cb, reducer * row_tiles + row + r);
+                            pack_tile<true>(r * width + column, mm_out_cb, (row + r) * columns + first_column + column);
                         }
                     }
                 }
@@ -321,7 +319,7 @@ void compute_schedule() {
         if constexpr (!mm_rm) {
             cb_push_back(mm_out_cb, row_tiles * columns);
         }
-        if constexpr (ksplit > 1) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
+        if constexpr (ksplit > 1 && flat_options::down_rs_owner) {  // (the previous sub-block's reduce: its partials had a sub-block to travel)
             pending_rows[done % 4] = rows;
             if (done + 1 >= flat_options::reduce_depth) {  // (reduce lags the matmul by depth - 1 sub-blocks)
                 LAB_WAIT(lab_tred, (reduce_sub_block(pending_rows[(done + 1 - flat_options::reduce_depth) % 4]), restore_matmul()));
@@ -333,7 +331,7 @@ void compute_schedule() {
             read_entry();
         }
     }
-    if constexpr (ksplit > 1) {
+    if constexpr (ksplit > 1 && flat_options::down_rs_owner) {
         constexpr uint32_t lag = flat_options::reduce_depth - 1;
         const uint32_t left = total_sub_blocks < lag ? total_sub_blocks : lag;
         for (uint32_t i = 0; i < left; ++i) {
