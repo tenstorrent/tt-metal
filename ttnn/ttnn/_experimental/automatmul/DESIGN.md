@@ -16233,6 +16233,82 @@ other senders read; tt-metal's structure reproduced (no pick moves yet).**
   - Its price needs the other senders' release spread against the critical sender's read window. plan_pipe does not
     model the dram_prefetcher's sender contention.
 
+**Round 5 (GCB10, 2026-12-20; branch `tcheda/automatmul-gcb10`): availability order, by price wherever it applies.**
+- **The form (round 4's open item).** gather_in0 K order over a ring that holds the layer, an unspilled output block
+  (SPILL 0), no padded K. Each core looks once at its pipe when pipe_in1 starts (kernels/amm_pipe_peek.h: the
+  PrefetcherPipe constructor's own slot lookup and setup_prefetcher_pipe_interface into a local copy, then the two
+  credit words wait_front compares; loads only, no NoC):
+  - the whole layer has landed: ring order, as GCB8's RKO (its own K block first, no gather wait; the layer handed back
+    when compute is done), so every pre-landed core releases its sender's layer-end barrier one resident matmul after
+    the start, all together (round 4's (B));
+  - else (the critical sender's receivers: the layer streams): K order, the head's loop (one block of compute after
+    the last landing; round 4's (A)).
+  The choice goes to compute as one word in a 1-entry DFB "ord" written before anything is published; compute reads it
+  on the unpacker and hands it to math / pack (read_tile_value). The activation shards sit in K-order slots and land in
+  ring order from the core's own (gcb_in0.cpp AMM_IN0_AVO, either gather), so compute waits for K block k's landing
+  position (k - ring) mod R + 1 in either order. The look only steers the order: every block is still waited for
+  before it is published, so a wrong look costs time, never data. Files: pipe_in1.cpp AMM_PIPE_AVO, compute.cpp
+  AMM_AVO, gcb_in0.cpp AMM_IN0_AVO; PipePlan in1_avo / avo_mode / in0_ring.
+- **Price (plan_pipe).** Per core it is the earlier end of the two orders for the layer it gets (ring order's for a
+  landed layer, K order's for a streaming one), so it is taken wherever it applies. Its resident term is the expected
+  order's: the dram_prefetcher (worker senders) pushes layers ahead, so all but the critical sender's receivers start
+  with the layer landed (ring order); the tensor prefetcher (DRAM senders) serves each call's request with the call
+  (K order). Ring order: the gather with the earlier resident matmul (the neighbour ring, own shard first and one hop
+  a step, against the direct reads' start-of-call burst; ties to the direct reads). K order: the head's direct reads
+  (every core's resident matmul sits under the stream there, so the resident time does not separate the gathers, and
+  the ring makes ring core 1 wait R - 1 hops for shard 0 while the layer streams; measured below). Picks: tg_* the
+  ring, tp_*_r64 the direct reads (their K-order programs are then the head's but for the per-landing pushes). The
+  stream term is unchanged. Not priced: when the released senders read their next layer against the critical sender's reads (the
+  dram_prefetcher's sender contention; section 4 GCB10-1); the pick does not need it (the form is per-core dominant).
+- **Hooks.** PIPE_AVO=0 (the head's K order) / 1 / ring / k (every core in that order), PIPE_AVOG=0|1 (the gather),
+  PIPE_OWN=0|1 (the own shard read in place from a DFB borrowed from the activation tensor, as tt-metal's ring gather;
+  availability order and ring order), race plants PIPE_AVOPLANT=w (ring order, each block published before it lands)
+  / a (compute waits for the first shard only).
+- **Galaxy 298911 (a09u08, tree 45cdd6d93c7).** Races of 100k producer calls, 0 bad, 11 / 11: tg_qkv and tg_ff2 shapes
+  (two activations and two weights alternating), consumer NoC0 and PIPE_SWAP, the direct gather (+ swap), every core
+  ring / K order, PIPE_OWN (+ swap), tp_layer (o_proj_r64's layer ring, DRAM senders) by price and ring order.
+  Plants caught: w 4990 / 4989 (swap) / 4990 (tp_layer); a 3713 / 4990 (swap); a with every core in ring order 0 (the
+  neighbour ring lands each shard, ~0.3 k cycles a hop, before compute reaches it, ~0.9 k a block: the early read
+  never meets a stale slot there; the by-price plant covers the wait). test_automatmul_pipe 69 / 69 as built and with
+  PIPE_AVO=ring / k / PIPE_OWN=1 / PIPE_AVOG=0; test_automatmul_gcb 27 / 27.
+  ABBA, 8 rounds of tt / new / head / head / new / tt (head = PIPE_AVO=0), medians of per-round ratios:
+
+  | cell | new / tt (rounds) | new / head | head / tt |
+  |---|---|---|---|
+  | tg_ff2 | **0.9879** (0.9862-0.9888) | 0.9742 | 1.0138 |
+  | tg_ff1 | 0.9976 (0.9964-0.9993) | 0.9974 | 0.9997 |
+  | tg_qkv | 0.9589 (0.9528-0.9636) | 0.9743 | 0.9834 |
+  | o_proj_r64 (the ring gather) | 0.9740 | **1.0059** | 0.9685 |
+  | qkv_r64 (the ring gather) | 0.9960 | 0.9978 | 0.9981 |
+  | ff1_r64 (the ring gather) | 0.9939 | 0.9993 | 0.9945 |
+
+  A/B arms (5 rounds, new / tt, new / head): the direct gather tg_ff2 1.0108 / 0.9959, tg_ff1 1.0107 / 1.0104, tg_qkv
+  0.9567 / 0.9749, ff1_r64 0.9950 / 1.0001; PIPE_OWN tg_ff2 0.9888, tg_ff1 0.9981 (no gain: hook only); matmul_block
+  (PIPE_FASTMM=0) tg_ff2 0.9998, tg_ff1 1.0051, tg_qkv 0.9571 (the row loop stays); every core in ring order tg_ff2
+  1.0097, every core in K order 1.0130 (the head): the gain is the mix, (A) and (B) together, as round 4 predicted
+  (the K-order tail on the critical sender, ~1.6 % below tt-metal's ring order). o_proj_r64 lost 0.6 % to the ring
+  gather (its layers stream: K order, ring core 1 waits R - 1 = 63 hops for shard 0). A first rule (3b17cd261b6:
+  the K-order resident matmul of each gather) still priced the ring there (the direct reads' busiest-link term
+  outweighs 63 hops on paper) and measured the same, below; the rule now keeps the head's direct reads under K order.
+- **Galaxy 299281 (a09u08, tree 3b17cd261b6, head 15cbc2c2059 merged).** ABBA 8 rounds, new / tt (rounds), new / head:
+  tg_ff2 **0.9887** (0.9865-0.9892) / 0.9750; tg_ff1 0.9975 (0.9953-0.9987) / 0.9970; tg_qkv 0.9590 / 0.9767;
+  o_proj_r64 0.9746 / **1.0057** (still the ring); qkv_r64 0.9962 / 0.9983; ff1_r64 0.9943 / 0.9996. Unchanged pipe
+  cells (5 rounds, new / tt): ff1_r64_stream 0.9449, mcast_pcn2 0.6762, wk_mcast_r2 0.9934. Races (100k, 0 bad):
+  tp_layer (ring gather), tg_ff2, ring order with PIPE_OWN (tp_stream, tp_ff1, tp_ff1 + PIPE_RING). test_pipe 69 / 69,
+  test_gcb 27 / 27. With PIPE_OWN forced, 7 / 69 failed: every spilled case (ring32_bf8_spill x 6,
+  untilize_spill_square): the own block is read in place only by the unspilled loop; PIPE_OWN now needs SPILL 0
+  (3e548c3ef3a). A race of tp_layer with PIPE_SWAP hung its harness: the op refuses PIPE_SWAP with DRAM senders
+  (their credits only return from a NoC0 consumer), but the harness had already queued the tensor prefetcher's
+  request, and stop_tensor_prefetcher waits for its delivery (killed, reset at once; an invalid race configuration).
+- **ring32_stream (GCB7-2, not touched by availability order).** 298911, 16 rounds: 1.0031 (rounds 0.9979-1.0079,
+  13 of 16 above 1); PIPE_FASTMM=0 1.0049, PIPE_RING=1 1.0049 (8 rounds). Real, ~0.3 %. GCB9's stamps (298616):
+  the critical core's landing period (the DRISC round) is ~0.5 % longer under our consumer (1594 vs 1586 cycles);
+  the consumer's own segments (start to first landing, last landing to end) are equal or shorter. tt-metal's ring
+  order is the unpaced neighbour ring with the own shard borrowed in place and matmul_block. 299281, 8 rounds each:
+  as built 1.0040 (0.9991-1.0102), PIPE_OWN 1.0046, PIPE_OWN + PIPE_RING 1.0053, PIPE_OWN + PIPE_RING + PIPE_FASTMM=0
+  (tt-metal's consumer structure) 1.0045, PIPE_PACE=2 1.0035. With tt-metal's own structure it stays 0.4 % over: the
+  gap is not the consumer's form (section 4 GCB10-2). Open.
+
 **Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
 call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
 consumers pay it, and the window choice does not move it.
@@ -17838,8 +17914,19 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   refill queue (+2.2 k at rpb 8, +1.0 k at rpb 4). WIN 1: ff1_r64_stream 0.9471 of tt-metal (median of 5 rounds) vs
   WIN 2 1.0013; ring32_stream 1.0195 vs 1.0064. Next: price the pusher's per-entry service and its queue in
   plan_pipe's turn, so the window pick takes WIN 1 at rpb 8 and WIN 2 at rpb 4 from the closed form.
+- **GCB10-1 (2026-12-20, §2.95 round 5): the dram_prefetcher's sender contention is not priced.** The critical sender's
+  DRAM reads crawl (~0.4 k -> ~6 k cycles a block) while the other senders read their next layer (GCB9's stamps); when
+  they read depends on when their layer-end barriers release (availability order: all pre-landed receivers together,
+  one resident matmul in). plan_pipe's stream for tg_ff2 is 19.4 us against 57.5 us measured. Availability order is
+  taken where it applies without it (per core it is the earlier of the two orders); a price of the stream needs the
+  sender cores' shared read path (routes, doors, arbitration) and is open.
+- **GCB10-2 (2026-12-21): ring32_stream 1.003-1.005 of tt-metal with every consumer form.** 298911 (16 rounds) 1.0031,
+  299281 1.0040; tt-metal's consumer structure (unpaced neighbour ring, own shard in place, matmul_block) 1.0045; the
+  DRISC round is ~0.5 % longer under our consumer (GCB9 stamps). Not the gather, window, compute or own-shard copy.
+  Candidates left: program-level (launch / dispatch of our kernel set, binaries), L1 port contention of the receivers'
+  other traffic against the DRISC's writes. Not a pick question (no form of ours is under 1.003).
 - **GCB7-1 (2026-12-19, §2.95): tg_ff2 1.0141 (Galaxy 297599): our gather's start-of-call burst slows tt-metal's
-  producer.** GCB8 (§2.95 round 3): the gather is ~0.45 % of it (the null gather 1.0094); with tt-metal's own
+  producer.** CLOSED by GCB10 (§2.95 round 5): availability order, tg_ff2 0.9879 / 0.9887 of tt-metal. GCB8 (§2.95 round 3): the gather is ~0.45 % of it (the null gather 1.0094); with tt-metal's own
   structure (PIPE_RKO: neighbour ring, ring-order compute, the layer held to the end) 1.0092, and with matmul_block
   besides (RKO + PIPE_FASTMM=0) 1.0008 (Galaxy 298187); no compute at all does not close it (SKIPMM 1.0149, RKO +
   SKIPMM 1.0048). Open: the ~0.9 % that stays without any gather traffic; candidates left: the consumer's interplay
