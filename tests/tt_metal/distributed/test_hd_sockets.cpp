@@ -253,7 +253,7 @@ void test_d2h_socket(
 }
 
 // Adds the loopback kernel on `core` to `program`: it copies num_iterations * data_size bytes, a page at a time,
-// from `input_socket` to `output_socket`. Returns the kernel's L1 scratch page, which must outlive the kernel.
+// from `input_socket` to `output_socket`. Returns its L1 scratch page (null on idle Ethernet), which must outlive it.
 std::shared_ptr<MeshBuffer> add_loopback_kernel(
     Program& program,
     const std::shared_ptr<tt::tt_metal::distributed::MeshDevice>& mesh_device,
@@ -265,55 +265,51 @@ std::shared_ptr<MeshBuffer> add_loopback_kernel(
     uint32_t num_iterations,
     H2DMode h2d_mode,
     CoreType core_type = CoreType::WORKER) {
-    if (core_type == CoreType::ETH) {
-        // HOST_PUSH lands pages in the core's own FIFO, so no scratch page.
-        TT_FATAL(h2d_mode == H2DMode::HOST_PUSH, "An idle Ethernet loopback reads a HOST_PUSH socket");
-        CreateKernel(
-            program,
-            "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_loopback.cpp",
-            core,
-            EthernetConfig{
-                .eth_mode = Eth::IDLE,
-                .noc = NOC::NOC_0,
-                .compile_args = {
-                    static_cast<uint32_t>(input_socket.get_config_buffer_address()),
-                    static_cast<uint32_t>(output_socket.get_config_buffer_address()),
-                    static_cast<uint32_t>(page_size),
-                    static_cast<uint32_t>(data_size),
-                    static_cast<uint32_t>(num_iterations),
-                    false,
-                    0}});
-        return nullptr;
-    }
+    TT_FATAL(
+        core_type == CoreType::WORKER || h2d_mode == H2DMode::HOST_PUSH,
+        "An idle Ethernet loopback reads a HOST_PUSH socket");
     // DEVICE_PULL landing slot (CT arg 6): the H2D FIFO lives in pinned host memory, so the
     // loopback kernel needs a page of local L1 to pull into before writing back to the D2H socket.
-    const ReplicatedBufferConfig scratch_buffer_config{.size = page_size};
-    auto scratch_shard_params =
-        ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
-    const DeviceLocalBufferConfig scratch_device_local_config{
-        .page_size = page_size,
-        .buffer_type = BufferType::L1,
-        .sharding_args = BufferShardingArgs(scratch_shard_params, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = false,
-    };
-    auto scratch_buffer = MeshBuffer::create(scratch_buffer_config, scratch_device_local_config, mesh_device.get());
+    std::shared_ptr<MeshBuffer> scratch_buffer;
+    if (core_type == CoreType::WORKER) {
+        const ReplicatedBufferConfig scratch_buffer_config{.size = page_size};
+        auto scratch_shard_params =
+            ShardSpecBuffer(CoreRangeSet(core), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+        const DeviceLocalBufferConfig scratch_device_local_config{
+            .page_size = page_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(scratch_shard_params, TensorMemoryLayout::HEIGHT_SHARDED),
+            .bottom_up = false,
+        };
+        scratch_buffer = MeshBuffer::create(scratch_buffer_config, scratch_device_local_config, mesh_device.get());
+    }
 
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_loopback.cpp",
-        core,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = {
-                static_cast<uint32_t>(input_socket.get_config_buffer_address()),
-                static_cast<uint32_t>(output_socket.get_config_buffer_address()),
-                static_cast<uint32_t>(page_size),
-                static_cast<uint32_t>(data_size),
-                static_cast<uint32_t>(num_iterations),
-                h2d_mode == H2DMode::DEVICE_PULL,
-                static_cast<uint32_t>(scratch_buffer->address()),
-            }});
+    const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_loopback.cpp";
+    const std::vector<uint32_t> compile_args = {
+        static_cast<uint32_t>(input_socket.get_config_buffer_address()),
+        static_cast<uint32_t>(output_socket.get_config_buffer_address()),
+        static_cast<uint32_t>(page_size),
+        static_cast<uint32_t>(data_size),
+        static_cast<uint32_t>(num_iterations),
+        h2d_mode == H2DMode::DEVICE_PULL,
+        scratch_buffer ? static_cast<uint32_t>(scratch_buffer->address()) : 0,
+    };
+    if (core_type == CoreType::ETH) {
+        CreateKernel(
+            program,
+            kernel_path,
+            core,
+            EthernetConfig{.eth_mode = Eth::IDLE, .noc = NOC::NOC_0, .compile_args = compile_args});
+    } else {
+        CreateKernel(
+            program,
+            kernel_path,
+            core,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+                .compile_args = compile_args});
+    }
     return scratch_buffer;
 }
 
