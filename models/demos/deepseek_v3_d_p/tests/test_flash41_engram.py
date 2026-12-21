@@ -4,6 +4,8 @@
 """Exercise the production Galaxy lookup with small, fully populated tables."""
 
 import shutil
+import time
+from pathlib import Path
 
 import pytest
 import torch
@@ -11,7 +13,6 @@ import torch
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, build_payload
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import DeviceTable, EngramLookup
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ngram import EngramHasher, bucket_primes, hash_multipliers
@@ -50,11 +51,11 @@ def _reference_rows(hasher: EngramHasher, tokens: torch.Tensor, layer: int) -> t
     return torch.cat(rows, dim=1) + hasher.offsets[i]
 
 
-def _tables(mesh, hasher):
+def _tables(mesh, hasher, seed=0):
     tables, reference = {}, {}
     for index, layer in enumerate(LAYERS):
         count = int(hasher.primes[index].sum())
-        generator = torch.Generator().manual_seed(layer)
+        generator = torch.Generator().manual_seed(layer + seed)
         # Exact BFP8 values: exponent 127 and magnitudes in [64, 127].
         # Vary sign, row and column so permutation and padding bugs are visible.
         data = torch.randint(64, 128, (count, 256), generator=generator, dtype=torch.uint8)
@@ -83,14 +84,30 @@ def _shards(tensor):
     [dict(l1_small_size=24576, trace_region_size=32 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-def test_engram_galaxy(mesh_device, monkeypatch, tmp_path):
+def test_engram_galaxy(mesh_device, monkeypatch, tmp_path, expect_error):
     """Compare both layers on all chips with whole-sequence hashes, including slot reuse."""
     mesh = mesh_device
     hasher = _hasher()
     tables, reference = _tables(mesh, hasher)
     stage = FlashInput(mesh, 2, CAPACITY)
     lookup = EngramLookup(stage, hasher, tables)
-    assert lookup.cores == 81
+    op = ttnn.experimental.deepseek_prefill
+    with expect_error(RuntimeError, "Engram upload exceeds table capacity"):
+        op.upload_engram_table(tables[1].tensor, tables[1].tensor, 1)
+    with expect_error(RuntimeError, "Engram outputs must be distinct"):
+        op.engram_lookup(
+            stage.tokens,
+            stage.preceding,
+            lookup.tmap,
+            tables[1].tensor,
+            tables[14].tensor,
+            lookup.out[1],
+            lookup.out[1],
+            VOCAB,
+            hasher.pad_id,
+            lookup.primes,
+            lookup.multipliers,
+        )
     first = PrefillChunk(0, 0, CHUNK)
     host_ids, host_meta, _ = build_payload(mesh, first, 0, VOCAB)
     ids, meta = ttnn.to_device(host_ids, mesh), ttnn.to_device(host_meta, mesh)
@@ -107,7 +124,9 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path):
         if trace is None:
             run()
         else:
+            start_time = time.monotonic()
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            elapsed = time.monotonic() - start_time
         slot, start = chunk.slot_id, chunk.actual_start
         streams[slot] = torch.cat((streams[slot][:start], values)) if start else values
         for layer in LAYERS:
@@ -115,6 +134,9 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path):
             actual = torch.stack(_shards(lookup.out[layer])).reshape(CHUNK, 24, 256)
             torch.testing.assert_close(actual[: len(values)], reference[layer][indices[start:]], rtol=0, atol=0)
             assert not torch.count_nonzero(actual[len(values) :])
+
+        if trace is not None:
+            return elapsed
 
     def capture():
         trace = ttnn.begin_trace_capture(mesh, cq_id=0)
@@ -127,31 +149,50 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path):
     check(first, 0)
     check(first, 1)
 
-    # Stall owner zero before sending any data in each wave, beyond the former
-    # 2**22 poll budget. Use the same inbox, counters and outputs throughout.
-    kernels = tmp_path / "delayed"
-    shutil.copytree(engram._KERNELS, kernels)
-    sender = kernels / "send.cpp"
+    # Keep the old allocations live. Change all addresses and the table
+    # contents, token map and payload while retaining the program key.
+    previous = lookup
+    hasher.token_map = hasher.token_map.flip(0)
+    entries = mesh.num_program_cache_entries()
+    tables, reference = _tables(mesh, hasher, seed=100)
+    assert entries > 0 and mesh.num_program_cache_entries() == entries
+    stage = FlashInput(mesh, 2, CAPACITY)
+    lookup = EngramLookup(stage, hasher, tables)
+    assert previous.tokens.buffer_address() != lookup.tokens.buffer_address()
+    for layer in LAYERS:
+        assert previous.out[layer].buffer_address() != lookup.out[layer].buffer_address()
+    stage(ids, meta)
+    entries = mesh.num_program_cache_entries()
+    check(first, 40)
+    assert mesh.num_program_cache_entries() == entries
+
+    # Request a new specialization by changing the pad ID. The JIT resolves
+    # kernel sources relative to the working directory first. Stall owner zero
+    # in both waves beyond the old poll budget, without a production debug API.
+    kernels = Path("ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/engram_lookup/device/kernels/dataflow")
+    shutil.copytree(kernels, tmp_path / kernels)
+    sender = tmp_path / kernels / "send.cpp"
     source = sender.read_text()
     loop = "for (uint32_t wave = 0; wave < 2u; ++wave) {"
     assert source.count(loop) == 1
     sender.write_text(source.replace(loop, loop + " if (my_q == 0) { riscv_wait(500000000u); }"))
-    normal = lookup.program
     with monkeypatch.context() as patch:
-        patch.setattr(engram, "_KERNELS", kernels)
-        lookup.program = lookup._plan.build(lookup, lookup.io)
-    check(first, 41)
-    delayed = capture()
-    try:
-        check(first, 42, delayed)
-    finally:
-        ttnn.release_trace(mesh, delayed)
+        patch.chdir(tmp_path)
+        patch.setattr(hasher, "pad_id", 3)
+        patch.setattr(lookup, "pad_id", 3)
+        check(first, 41)
+        delayed = capture()
+        try:
+            # Two 500M-cycle waits exceed half a second on Blackhole.
+            assert check(first, 42, delayed) > 0.5
+            check(first, 43, delayed)
+        finally:
+            ttnn.release_trace(mesh, delayed)
 
-    lookup.program = normal
-    check(first, 43)
+    check(first, 44)
     trace = capture()
     try:
-        check(first, 44, trace)
+        check(first, 45, trace)
         for seed, bounds in enumerate(((1, 0, 67), (0, 32, 5152), (1, 64, 225), (0, 5120, 5121), (1, 0, 1))):
             check(PrefillChunk(*bounds), seed + 2, trace)
         for _ in range(10):
