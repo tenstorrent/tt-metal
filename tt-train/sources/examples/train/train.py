@@ -471,6 +471,17 @@ def _resolve_data_path(training_cfg: TrainingConfig) -> str:
     raise FileNotFoundError(f"No data_path set and shakespeare.txt not found in any of: {candidates}")
 
 
+def _apply_sdpa_backward_override(model_cfg: ModelConfig, sdpa_backward: str | None) -> None:
+    if sdpa_backward is None:
+        return
+    if not isinstance(model_cfg.spec, LlamaSpec):
+        raise SystemExit("error: --sdpa-backward is only supported for model_type=llama")
+    try:
+        model_cfg.spec.sdpa_backward = ttml.ops.attention.SDPABackward.from_string(sdpa_backward)
+    except ValueError as e:
+        raise SystemExit(f"error: {e}")
+
+
 def run_training(
     args: argparse.Namespace,
     yaml_config: dict,
@@ -502,6 +513,7 @@ def run_training(
             resume_step, model_cfg = peek_checkpoint(resume_path)
         except Exception:
             resume_path = None
+    _apply_sdpa_backward_override(model_cfg, args.sdpa_backward)
     if device_cfg.enable_cp:
         init_context_parallel(device_cfg, model_cfg.model_type)
 
@@ -883,6 +895,8 @@ def main() -> None:
                 "(enable_tp); the embedding table is only sharded under TP."
             )
         model_cfg.spec.embedding_placement = placement
+
+    _apply_sdpa_backward_override(model_cfg, args.sdpa_backward)
 
     if args.checkpoint_dir:
         os.makedirs(args.checkpoint_dir, exist_ok=True)

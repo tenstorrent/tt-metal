@@ -5,7 +5,12 @@
 #include "scaled_dot_product_attention.hpp"
 
 #include <cmath>
+#include <mutex>
 #include <stdexcept>
+#include <string>
+#include <tt_stl/assert.hpp>
+#include <ttnn/operations/copy/typecast/typecast.hpp>
+#include <unordered_set>
 
 #include "autograd/auto_context.hpp"
 #include "autograd/graph_utils.hpp"
@@ -239,13 +244,89 @@ autograd::TensorPtr scaled_dot_product_attention_composite(
     return out;
 }
 
+namespace {
+
+void warn_relay_fallback_once(const std::string& reason) {
+    static std::mutex mutex;
+    static std::unordered_set<std::string> warned_reasons;
+    std::lock_guard lock(mutex);
+    if (warned_reasons.insert(reason).second) {
+        log_warning(tt::LogAlways, "scaled_dot_product_attention: relay backward runs the default one, as {}", reason);
+    }
+}
+
+bool use_relay_backward(
+    SDPABackward backward,
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    bool has_mask,
+    float dropout_probability,
+    bool has_gate) {
+    if (backward != SDPABackward::Relay) {
+        return false;
+    }
+    TT_FATAL(
+        !has_mask,
+        "scaled_dot_product_attention: relay backward does not support an explicit attention mask");
+    TT_FATAL(
+        dropout_probability == 0.0F,
+        "scaled_dot_product_attention: relay backward does not support dropout, got dropout_probability={}",
+        dropout_probability);
+    if (autograd::ctx().get_gradient_mode() == autograd::GradMode::DISABLED ||
+        !autograd::any_requires_grad(query, key, value)) {
+        return false;
+    }
+    std::optional<std::string> reason;
+    if (has_gate) {
+        reason = "a gate is given";
+    } else {
+        reason = metal::relay_sdpa_bw_unsupported_reason(query->get_value(), key->get_value(), value->get_value());
+    }
+    if (!reason.has_value()) {
+        return true;
+    }
+    warn_relay_fallback_once(*reason);
+    return false;
+}
+
+bool relay_grad_output_supported(const ttnn::Tensor& grad_output, const ttnn::Tensor& query) {
+    return grad_output.storage_type() == ttnn::StorageType::DEVICE && grad_output.is_allocated() &&
+           grad_output.device() == query.device() && grad_output.dtype() == ttnn::DataType::BFLOAT16 &&
+           grad_output.layout() == ttnn::Layout::TILE &&
+           grad_output.memory_config().memory_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
+           grad_output.logical_shape() == query.logical_shape() &&
+           grad_output.padded_shape() == grad_output.logical_shape();
+}
+
+void relay_backward(
+    const autograd::TensorPtr& query,
+    const autograd::TensorPtr& key,
+    const autograd::TensorPtr& value,
+    const ttnn::Tensor& grad_output,
+    const ttnn::Tensor& attn_output,
+    const ttnn::Tensor& intermediates) {
+    auto [dL_dQ, dL_dK, dL_dV] = metal::relay_sdpa_bw(
+        grad_output, attn_output, query->get_value(), key->get_value(), value->get_value(), intermediates);
+    const auto dtype = query->get_value().dtype();
+    query->add_grad(ttnn::typecast(dL_dQ, dtype));
+    dL_dQ.deallocate();
+    key->add_grad(ttnn::typecast(dL_dK, dtype));
+    dL_dK.deallocate();
+    value->add_grad(ttnn::typecast(dL_dV, dtype));
+    dL_dV.deallocate();
+}
+
+}  // namespace
+
 autograd::TensorPtr scaled_dot_product_attention(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
     const autograd::TensorPtr& value,
     const std::optional<autograd::TensorPtr>& mask,
     float dropout_probability,
-    const std::optional<autograd::TensorPtr>& gate) {
+    const std::optional<autograd::TensorPtr>& gate,
+    SDPABackward backward) {
     validate_qkv_shapes(query, key, value);
 
     // Kernels take a (1, 1, Sq, Sk) mask - the same mask for all batches/heads
@@ -263,6 +344,9 @@ autograd::TensorPtr scaled_dot_product_attention(
     if (gate_ptr) {
         gate_tensor = gate_ptr->get_value();
     }
+
+    const bool use_relay = use_relay_backward(
+        backward, query, key, value, mask_tensor.has_value(), dropout_probability, gate_ptr != nullptr);
 
     // ========== Forward Pass using sdpa_fw kernel ==========
     auto fw_result = ttml::metal::sdpa_fw(
@@ -293,7 +377,8 @@ autograd::TensorPtr scaled_dot_product_attention(
                                          saved_attn_output = std::optional<ttnn::Tensor>(attn_output),
                                          intermediates,
                                          dropout_probability,
-                                         gate_ptr]() mutable {
+                                         gate_ptr,
+                                         use_relay]() mutable {
         const bool compute_grad_q = query->get_requires_grad();
         const bool compute_grad_k = key->get_requires_grad();
         const bool compute_grad_v = value->get_requires_grad();
@@ -312,6 +397,21 @@ autograd::TensorPtr scaled_dot_product_attention(
         }
 
         auto grad_output = out->get_grad();
+        if (use_relay) {
+            if (!compute_grad_q || !compute_grad_k || !compute_grad_v) {
+                warn_relay_fallback_once("at least one of query, key, value has requires_grad=false");
+            } else if (relay_grad_output_supported(grad_output, query->get_value())) {
+                relay_backward(query, key, value, grad_output, attn_output, intermediates);
+                return;
+            } else if (
+                grad_output.storage_type() == ttnn::StorageType::DEVICE && grad_output.is_allocated() &&
+                grad_output.device() == query->get_value().device() &&
+                grad_output.dtype() == tt::tt_metal::DataType::BFLOAT16 &&
+                grad_output.layout() == tt::tt_metal::Layout::TILE &&
+                grad_output.logical_shape() == query->get_value().logical_shape()) {
+                warn_relay_fallback_once("grad_output is not interleaved with tile-only padding");
+            }
+        }
 
         // Call sdpa_bw kernel - returns [grad_Q, grad_K, grad_V, grad_gate]
         // dL_dQ: (B, H, S, D)
