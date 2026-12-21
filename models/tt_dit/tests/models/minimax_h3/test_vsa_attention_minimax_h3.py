@@ -4,6 +4,9 @@
 
 """VSA attention on device vs the torch VSA oracle, in a 4x8 ladder rung.
 
+Every VSA case runs at 64- and 128-token tiles (``block_size`` 64 and 128), and the region cases route each
+reference video by its own top-k (``REF_KEEP_RATE``).
+
 `test_vsa_fine_attention`: `ttnn.transformer.sparse_ring_sdpa` computes exactly the blocks the VSA pre-pass selects.
 Synthetic Q/K/V (pad rows repeat a real row of their tile, as in the model), the device VSAPrepass mask, and the op
 without pooled K/V (exact step only) at `logical_n` = rung, against the torch block-sparse reference fed the same mask.
@@ -24,6 +27,12 @@ reports three numbers:
   keeps the same block as the oracle's fp32 top-k. Exempt and pad blocks are forced on both sides, so excluded.
   Near-ties at the k-th score flip between bf16 device scores and fp32 oracle scores; this bounds how many.
 - `pcc_independent` (logged only): module output vs the reference with the oracle's own selection, i.e. both effects.
+
+`test_vsa_attention_dynamic_length`: the same checks with `dynamic_length` for two requests, each padded to its own
+VSA length, through one module and one pre-pass built at a capacity; the second request compiles nothing.
+
+`test_vsa_attention_k_chunk_split`: dynamic_length VSA for two production-size requests on either side of the rows
+the smallest K chunk covers, checked against the ladder module on device; each compiles nothing on its second call.
 """
 
 from __future__ import annotations
@@ -43,12 +52,13 @@ from tracy import signpost
 
 import ttnn
 
-from ....models.transformers.minimax_h3.attention_minimax_h3 import (
-    MiniMaxH3Attention,
-    prepare_rope_tables,
-    vsa_k_chunk_size,
+from ....models.transformers.minimax_h3.attention_minimax_h3 import MiniMaxH3Attention, prepare_rope_tables
+from ....models.transformers.minimax_h3.vsa_prepass import (
+    MiniMaxH3VSAConfig,
+    VSAPrepass,
+    compute_topk,
+    region_sparsities,
 )
-from ....models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass, compute_topk
 from ....parallel.config import DiTParallelConfig, ParallelFactor
 from ....parallel.manager import CCLManager
 from ....pipelines.minimax_h3.packing import padded_sequence_length
@@ -56,12 +66,16 @@ from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER_4X8,
     MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8,
 )
-from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS, build_vsa_geometry, vsa_min_padded_len
+from ....pipelines.minimax_h3.vsa_geometry import VSA_BLOCK_ROWS, Segment, build_vsa_geometry, vsa_min_padded_len
 from ....utils.tensor import bf16_tensor_2dshard, from_torch
 from .common import (
     _BH_ONLY,
     GALAXY_RING,
     REAL_BLOCK_CONFIG,
+    REF2VA_H_15S_REGIONS,
+    REF2VA_H_15S_SEGMENTS,
+    REF2VA_M_10S_REGIONS,
+    REF2VA_M_10S_SEGMENTS,
     ROPE_FREQ_DIM,
     ROPE_THETA,
     _ring_8k,
@@ -78,6 +92,7 @@ from .vsa_oracle import VSA_INDEX_SENTINEL, coarse_output, coarse_scores, fine_a
 MIN_PCC_GIVEN_MASK = 0.999
 MIN_SELECTION_AGREEMENT = 0.998
 SPARSITY = 0.9
+REF_KEEP_RATE = 0.1
 NUM_HEADS = REAL_BLOCK_CONFIG["num_attention_heads"]
 HEAD_DIM = REAL_BLOCK_CONFIG["attention_head_dim"]
 HIDDEN_SIZE = REAL_BLOCK_CONFIG["hidden_size"]
@@ -94,17 +109,27 @@ OMNI_CLASH_CB_END = 1532480
 OMNI_CLASH_L1_TOP = 1531648
 # kL1Headroom in sparse_ring_sdpa_program_factory.cpp.
 SDPA_L1_HEADROOM = 4096
-# A request the in-place check swaps in: 128 candidates, so a different top-k k than either case.
-SWAPPED_IN = ((300, 0, 200), (8, 32, 32))
-# Omni benchmark prefixes whose rungs exceed 64 K pieces of 256 rows per device, so k_chunk grows to 320 and 512.
-REF2VA_M_10S_SEGMENTS = (
-    6, 1010, 6, 1010, 6, 1010, 17, 1010, 6, 1010, 17, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 123, 3024, 162, 12096,
-    402, 32256, 1370,
-)  # fmt: skip
-REF2VA_H_15S_SEGMENTS = (
-    6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 12, 1010, 6, 1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6,
-    1010, 12, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 6, 1010, 1533, 97776, 2330,
-)  # fmt: skip
+# Requests the in-place check swaps in, one per region count (a traced pre-pass keeps its count of route passes):
+# 128 target candidates at 64-token tiles, so a different top-k k than any case.
+SWAPPED_IN = {1: (300, 0, 200, (8, 32, 32)), 2: (300, (4, 16, 16), 200, (8, 32, 32))}
+# A small request whose reference video is a region of its own.
+QUICK_REGIONS = (70, 5, (5, 12, 14), 130, (9, 10, 13))
+
+
+def _rows(segments) -> int:
+    return sum(math.prod(s) if isinstance(s, tuple) else s for s in segments)
+
+
+def _config(tile_size: int) -> MiniMaxH3VSAConfig:
+    return MiniMaxH3VSAConfig(sparsity=SPARSITY, tile_size=tile_size, ref_keep_rate=REF_KEEP_RATE)
+
+
+def _fitting_rung(rung: int, segments: tuple[Segment, ...], sp: int, tile_size: int) -> int:
+    """The case's rung, or the smallest 4x8 rung the request's tiles fit in: larger tiles pad each region further."""
+    need = vsa_min_padded_len(segments, sp, tile_size)
+    if rung >= need:
+        return rung
+    return min(r for r in (*MINIMAX_H3_BUCKET_LADDER_4X8, *MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8) if r >= need)
 
 
 def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -112,15 +137,15 @@ def _pcc(a: torch.Tensor, b: torch.Tensor) -> float:
     return torch.corrcoef(torch.stack([a, b]))[0, 1].item()
 
 
-def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int) -> torch.Tensor:
-    """[H, S * nb_pad, S * nb_pad] 0/1 (local Q block rows per shard, padded global columns) -> [H, n_blocks,
-    n_blocks] bool in global block ids: the blocks the op attends, i.e. a dense row's real blocks only."""
-    slot = torch.arange(geometry.sp_factor * nb_pad)
-    real_slot = (slot % nb_pad) < geometry.blocks_per_shard
+def mask_to_kept(mask: torch.Tensor, geometry, nt_pad: int) -> torch.Tensor:
+    """[H, S * nt_pad, S * nt_pad] 0/1 (local Q tile rows per shard, padded global tile columns) -> [H, n_tiles,
+    n_tiles] bool in global tile slots: the tiles the op attends, i.e. a dense row's real tiles only."""
+    slot = torch.arange(geometry.sp_factor * nt_pad)
+    real_slot = (slot % nt_pad) < geometry.tiles_per_shard
     rows = mask[:, real_slot] != 0
     dense = geometry.is_exempt
-    pad = geometry.valid_counts == 0
-    assert bool(rows[:, dense].all()), "a prefix query row is not dense"
+    pad = geometry.tile_counts == 0
+    assert bool(rows[:, dense][:, :, real_slot].all()), "a prefix query row is not dense"
     assert not bool(rows[:, ~dense][:, :, ~real_slot].any()), "a sparse row selects a padding column"
     kept = rows[:, :, real_slot]
     assert not bool(kept[:, ~dense][:, :, pad].any()), "a sparse row selects a pad block"
@@ -129,7 +154,7 @@ def mask_to_kept(mask: torch.Tensor, geometry, nb_pad: int) -> torch.Tensor:
 
 
 def kept_to_indices(kept: torch.Tensor) -> torch.Tensor:
-    """[H, n_blocks, n_blocks] bool -> oracle index rows [1, H, n_blocks, n_blocks], sentinel-tailed."""
+    """[H, n_tiles, n_tiles] bool -> oracle index rows [1, H, n_tiles, n_tiles], sentinel-tailed."""
     heads, n_tiles, _ = kept.shape
     indices = torch.full((1, heads, n_tiles, n_tiles), VSA_INDEX_SENTINEL, dtype=torch.int64)
     for h in range(heads):
@@ -140,7 +165,7 @@ def kept_to_indices(kept: torch.Tensor) -> torch.Tensor:
 
 
 def _torch_reference(torch_model, x, rope_cos, rope_sin, geometry, gate_weight):
-    """The oracle's own selection, [H, n_blocks, n_blocks] bool, and `output(kept)`: the attention output for a
+    """The oracle's own selection, [H, n_tiles, n_tiles] bool, and `output(kept)`: the attention output for a
     given selection (fine attention over `kept`, coarse branch, gate, `to_out`), in packed order."""
     with torch.no_grad():
         heads = lambda t: t.unflatten(-1, (NUM_HEADS, HEAD_DIM))
@@ -153,11 +178,11 @@ def _torch_reference(torch_model, x, rope_cos, rope_sin, geometry, gate_weight):
         qt, kt, vt, gt = (to_device_order(t) for t in (q, k, v, gate))
 
         scores = coarse_scores(qt, kt, geometry)
-        indices, _ = select_index_rows(scores, geometry, SPARSITY, with_sets=False)
+        indices, _ = select_index_rows(scores, geometry, SPARSITY, REF_KEEP_RATE, with_sets=False)
         listed = indices[0].long()
-        n_blocks = geometry.n_blocks
-        kept = torch.zeros(NUM_HEADS, n_blocks, n_blocks + 1, dtype=torch.bool)
-        kept.scatter_(-1, torch.where(listed == VSA_INDEX_SENTINEL, n_blocks, listed), True)
+        n_tiles = geometry.n_tiles
+        kept = torch.zeros(NUM_HEADS, n_tiles, n_tiles + 1, dtype=torch.bool)
+        kept.scatter_(-1, torch.where(listed == VSA_INDEX_SENTINEL, n_tiles, listed), True)
 
     def output(selection: torch.Tensor) -> torch.Tensor:
         with torch.no_grad():
@@ -166,7 +191,7 @@ def _torch_reference(torch_model, x, rope_cos, rope_sin, geometry, gate_weight):
             out = geometry.unpack_rows((fine + gt * coarse)[0].permute(1, 0, 2))
             return torch_model.to_out[0](out.reshape(1, -1, NUM_HEADS * HEAD_DIM))[0]
 
-    return kept[..., :n_blocks], output
+    return kept[..., :n_tiles], output
 
 
 # The A/B case times captured traces, which need a trace region; GALAXY_RING's 4x8 row has none.
@@ -260,16 +285,20 @@ def _traced_replay_ms(mesh_device, fn) -> list[float]:
 
 @FINE_RING
 @pytest.mark.parametrize(
-    ("prefix_segments", "grid", "rung"),
+    ("segments", "rung"),
     [
-        pytest.param((512, 0, 0), (8, 16, 16), 18944, id="quick-aligned"),
-        pytest.param((70, 5, 130), (9, 10, 13), 20224, id="quick-ragged-straggler"),
-        pytest.param((39, 0, 414), (37, 24, 42), 45312, id="5s-1344x768"),
-        pytest.param(REF2VA_M_10S_SEGMENTS, (72, 24, 42), 147712, id="ref2va-m-10s"),
-        pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 240640, id="ref2va-h-15s"),
-        pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 326656, id="ref2va-top"),
+        pytest.param((512, 0, 0, (8, 16, 16)), 18944, id="quick-aligned"),
+        pytest.param((70, 5, 130, (9, 10, 13)), 20224, id="quick-ragged-straggler"),
+        pytest.param(QUICK_REGIONS, 20224, id="quick-regions"),
+        pytest.param((39, 0, 414, (37, 24, 42)), 45312, id="5s-1344x768"),
+        pytest.param((*REF2VA_M_10S_SEGMENTS, (72, 24, 42)), 147712, id="ref2va-m-10s"),
+        pytest.param(REF2VA_M_10S_REGIONS, 147712, id="ref2va-m-10s-regions"),
+        pytest.param((*REF2VA_H_15S_SEGMENTS, (107, 24, 42)), 240640, id="ref2va-h-15s"),
+        pytest.param(REF2VA_H_15S_REGIONS, 240640, id="ref2va-h-15s-regions"),
+        pytest.param((*REF2VA_H_15S_SEGMENTS, (107, 24, 42)), 326656, id="ref2va-top"),
     ],
 )
+@pytest.mark.parametrize("tile_size", [64, 128])
 @pytest.mark.parametrize("case", ["check", "logical_n_ab"])
 def test_vsa_fine_attention(
     mesh_device,
@@ -278,26 +307,26 @@ def test_vsa_fine_attention(
     num_links,
     topology,
     is_fsdp,
-    prefix_segments,
-    grid,
+    segments,
     rung,
+    tile_size,
     case,
     reset_seeds,
 ) -> None:
     ab = case == "logical_n_ab"
-    if ab and rung not in (20224, 45312):
+    if ab and (rung not in (20224, 45312) or segments == QUICK_REGIONS):
         pytest.skip("the A/B shapes are the ragged straggler and 5 s")
     if not ab and rung == 45312:
         pytest.skip("5 s runs the A/B case only")
     sp = tuple(mesh_device.shape)[sp_axis]
     heads = NUM_HEADS // tuple(mesh_device.shape)[tp_axis] if ab else FINE_NUM_HEADS
     assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 + MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8
-    assert rung >= vsa_min_padded_len(prefix_segments, grid, sp)
-    geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
-    ragged = bool((geometry.valid_counts[geometry.valid_counts > 0] < VSA_TILE_TOKENS).any())
+    rung = _fitting_rung(rung, segments, sp, tile_size)
+    geometry = build_vsa_geometry(segments, sp_factor=sp, padded_len=rung, tile_size=tile_size)
+    ragged = bool((geometry.valid_counts[geometry.valid_counts > 0] < VSA_BLOCK_ROWS).any())
     logger.info(
-        f"{geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung} "
-        f"({geometry.rows_per_shard} rows/device), ragged={ragged}, {heads} heads"
+        f"{geometry.n_regions} regions, {geometry.n_real_tiles} {tile_size}-token tiles in {geometry.n_blocks} blocks "
+        f"at rung {rung} ({geometry.rows_per_shard} rows/device), ragged={ragged}, {heads} heads"
     )
 
     torch.manual_seed(0)
@@ -318,7 +347,7 @@ def test_vsa_fine_attention(
         return VSAPrepass(
             rung=rung,
             sp_factor=sp,
-            sparsity=SPARSITY,
+            config=_config(tile_size),
             num_heads=heads,
             head_dim=FINE_HEAD_DIM,
             mesh_device=mesh_device,
@@ -334,8 +363,8 @@ def test_vsa_fine_attention(
     grid_size = mesh_device.compute_with_storage_grid_size()
     program_config = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(grid_size.x - 1, grid_size.y),
-        q_chunk_size=VSA_TILE_TOKENS,
-        k_chunk_size=vsa_k_chunk_size(rows),
+        q_chunk_size=VSA_BLOCK_ROWS,
+        k_chunk_size=None,
         exp_approx_mode=False,
     )
     compute_config = ttnn.init_device_compute_kernel_config(
@@ -367,6 +396,7 @@ def test_vsa_fine_attention(
             ccl_core_grid_offset=(grid_size.x - 1, 0),
             use_column_major_ccl=True,
             block_counts=routing["block_counts"] if with_counts else None,
+            block_size=geometry.tile_size,
         )
 
     def run(logical_n: int = rung, with_counts: bool = True) -> torch.Tensor:
@@ -387,10 +417,11 @@ def test_vsa_fine_attention(
     out = run()
     assert torch.equal(out, run()), "the cached program (rebound buffers) must reproduce the first call"
     pcc = _pcc(out[:, :, real_rows], reference[:, :, real_rows])
-    density = (indices[0] != VSA_INDEX_SENTINEL).sum().item() / (heads * geometry.n_blocks**2)
-    k = compute_topk(SPARSITY, int(geometry.is_candidate.sum()))
+    density = (indices[0] != VSA_INDEX_SENTINEL).sum().item() / (heads * geometry.n_tiles**2)
+    target = geometry.region_of_tile == geometry.n_regions - 1
+    k = compute_topk(SPARSITY, int(target.sum()))
     # The prefix rows are dense rows of the op and a few percent of all rows, so they get their own PCC.
-    prefix_rows = real_rows & geometry.is_exempt[geometry.block_of_row]
+    prefix_rows = real_rows & geometry.is_exempt[geometry.tile_of_row]
     pcc_prefix = _pcc(out[:, :, prefix_rows], reference[:, :, prefix_rows])
     logger.info(
         f"kept density {density:.3f}, k={k} of top-k width {prepass.k_max}: PCC with block counts {pcc:.6f}, "
@@ -412,9 +443,12 @@ def test_vsa_fine_attention(
         return out
 
     first = routed_mask(prepass, (tq, tk, tv))
-    other = build_vsa_geometry(*SWAPPED_IN, sp_factor=sp, padded_len=rung)
-    other_k = compute_topk(SPARSITY, int(other.is_candidate.sum()))
-    assert other_k != k, "the swapped-in request must change k"
+    other = build_vsa_geometry(SWAPPED_IN[geometry.n_regions], sp_factor=sp, padded_len=rung, tile_size=tile_size)
+    other_ks = [
+        compute_topk(s, int((other.region_of_tile == r).sum()))
+        for r, s in enumerate(region_sparsities(other.n_regions, SPARSITY, REF_KEEP_RATE))
+    ]
+    assert other_ks[-1] != k, "the swapped-in request must change the routing"
     # Its own Q/K/V in its own layout, as a real request has: distinct pooled keys, so no ties at the threshold.
     other_qkv = tuple(
         upload(other.permute_metadata(torch.randn(other.seq_len, heads, FINE_HEAD_DIM)).permute(1, 0, 2).unsqueeze(0))
@@ -427,9 +461,10 @@ def test_vsa_fine_attention(
     assert torch.equal(other_mask, routed_mask(fresh, other_qkv)), "an in-place update must route as a fresh pre-pass"
     assert not torch.equal(other_mask, first), "the other geometry must change the routing"
     other_kept = mask_to_kept(other_mask[0, :heads], other, prepass.nb_pad)
-    scored_rows = (other.valid_counts > 0) & ~other.is_exempt
-    kept_candidates = other_kept[:, scored_rows][:, :, other.is_candidate].sum(dim=-1)
-    assert bool((kept_candidates == other_k).all()), "each scored row keeps exactly the request's k candidates"
+    scored_rows = (other.tile_counts > 0) & ~other.is_exempt
+    for r, other_k in enumerate(other_ks):
+        kept_candidates = other_kept[:, scored_rows][:, :, other.region_of_tile == r].sum(dim=-1)
+        assert bool((kept_candidates == other_k).all()), f"each scored row keeps exactly region {r}'s k candidates"
     prepass.update(geometry, traced=True)
     assert torch.equal(routed_mask(prepass, (tq, tk, tv)), first), "updating back in place must restore the routing"
 
@@ -450,17 +485,17 @@ def test_vsa_fine_attention(
 
 @OMNI_RING
 @pytest.mark.parametrize(
-    ("prefix_segments", "grid", "rung"),
+    ("segments", "rung"),
     [
-        pytest.param(REF2VA_M_10S_SEGMENTS, (37, 24, 42), 106496, id="ref2va-m-5s"),
-        pytest.param(REF2VA_M_10S_SEGMENTS, (72, 24, 42), 147712, id="ref2va-m-10s"),
-        pytest.param(REF2VA_M_10S_SEGMENTS, (107, 24, 42), 204544, id="ref2va-m-15s"),
-        pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 240640, id="ref2va-h-15s"),
-        pytest.param(REF2VA_H_15S_SEGMENTS, (107, 24, 42), 326656, id="ref2va-top"),
+        pytest.param((*REF2VA_M_10S_SEGMENTS, (37, 24, 42)), 106496, id="ref2va-m-5s"),
+        pytest.param((*REF2VA_M_10S_SEGMENTS, (72, 24, 42)), 147712, id="ref2va-m-10s"),
+        pytest.param((*REF2VA_M_10S_SEGMENTS, (107, 24, 42)), 204544, id="ref2va-m-15s"),
+        pytest.param((*REF2VA_H_15S_SEGMENTS, (107, 24, 42)), 240640, id="ref2va-h-15s"),
+        pytest.param((*REF2VA_H_15S_SEGMENTS, (107, 24, 42)), 326656, id="ref2va-top"),
     ],
 )
 def test_sparse_ring_sdpa_l1_top(
-    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, prefix_segments, grid, rung, reset_seeds
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, segments, rung, reset_seeds
 ) -> None:
     """`sparse_ring_sdpa` sizes its Q-block slots to the L1 top it is built under, and the top is not in the program
     hash. Part 1 (rung 147712): built fresh at each top around the omni pipeline's clash, the CBs must fit. Part 2:
@@ -468,7 +503,7 @@ def test_sparse_ring_sdpa_l1_top(
     still fit. The pipeline's heads per device; Q/K/V values do not matter here."""
     sp = tuple(mesh_device.shape)[sp_axis]
     heads = NUM_HEADS // tuple(mesh_device.shape)[tp_axis]
-    geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+    geometry = build_vsa_geometry(segments, sp_factor=sp, padded_len=rung)
     rows = geometry.rows_per_shard
     tq, tk, tv = (
         from_torch(
@@ -483,7 +518,7 @@ def test_sparse_ring_sdpa_l1_top(
     prepass = VSAPrepass(
         rung=rung,
         sp_factor=sp,
-        sparsity=SPARSITY,
+        config=MiniMaxH3VSAConfig(sparsity=SPARSITY),
         num_heads=heads,
         head_dim=HEAD_DIM,
         mesh_device=mesh_device,
@@ -497,8 +532,8 @@ def test_sparse_ring_sdpa_l1_top(
     grid_size = mesh_device.compute_with_storage_grid_size()
     program_config = ttnn.SDPAProgramConfig(
         compute_with_storage_grid_size=ttnn.CoreCoord(grid_size.x - 1, grid_size.y),
-        q_chunk_size=VSA_TILE_TOKENS,
-        k_chunk_size=vsa_k_chunk_size(rows),
+        q_chunk_size=VSA_BLOCK_ROWS,
+        k_chunk_size=None,
         exp_approx_mode=False,
     )
     compute_config = ttnn.init_device_compute_kernel_config(
@@ -596,13 +631,13 @@ def _logical_n_ab(mesh_device, op, run, geometry, compared_rows: torch.Tensor) -
     assert worst <= 2.0**-7, worst
 
 
-# The cases where VSA must beat dense, per (arch, mesh shape), keyed by the case's prefix_segments parameter: the
+# The cases where VSA must beat dense, per (arch, mesh shape), keyed by the case's segments parameter: the
 # minimum speedup 1 - VSA / dense that `test_vsa_attention[vsa_vs_dense]` checks. Set well under the measured margins
 # (BH 4x8, one node, 130 W / 160 W: 15s-1344x768 -59 % / -53 %, ref2va-l-15s -39 % / -31 %), so only a regression in
 # the sparse path trips them. VSA_ATTENTION_MIN_SPEEDUP overrides the bar.
 VSA_MIN_SPEEDUP = {
     ("blackhole", (4, 8)): {
-        (39, 0, 1206): 0.15,  # 15s-1344x768
+        (39, 0, 1206, (107, 24, 42)): 0.15,  # 15s-1344x768
         CampaignCase("REF2VA-L", 15): 0.15,  # ref2va-l-15s
     },
 }
@@ -610,17 +645,19 @@ VSA_MIN_SPEEDUP = {
 
 @GALAXY_RING
 @pytest.mark.parametrize(
-    ("prefix_segments", "grid", "rung"),
+    ("segments", "rung"),
     [
-        pytest.param((512, 0, 0), (8, 16, 16), 18944, id="quick-aligned"),
-        pytest.param((70, 5, 130), (9, 10, 13), 20224, id="quick-ragged-straggler"),
-        pytest.param((39, 0, 414), (37, 24, 42), 45312, id="5s-1344x768"),
-        pytest.param((39, 0, 1206), (107, 24, 42), 120320, id="15s-1344x768"),
+        pytest.param((512, 0, 0, (8, 16, 16)), 18944, id="quick-aligned"),
+        pytest.param((70, 5, 130, (9, 10, 13)), 20224, id="quick-ragged-straggler"),
+        pytest.param(QUICK_REGIONS, 20224, id="quick-regions"),
+        pytest.param((39, 0, 414, (37, 24, 42)), 45312, id="5s-1344x768"),
+        pytest.param((39, 0, 1206, (107, 24, 42)), 120320, id="15s-1344x768"),
         # The FastH3-Omni campaign: every H3 benchmark request at 5 / 10 / 15 s, its layout rebuilt from the request's
         # input files (vsa_campaign.campaign_layout) and each arm padded as the pipeline pads it.
-        *[pytest.param(case, None, None, id=f"{case.name.lower()}-{case.seconds}s") for case in CAMPAIGN_CASES],
+        *[pytest.param(case, None, id=f"{case.name.lower()}-{case.seconds}s") for case in CAMPAIGN_CASES],
     ],
 )
+@pytest.mark.parametrize("tile_size", [64, 128])
 @pytest.mark.parametrize("perf_only", [False, True], ids=["check", "perf_only"])
 @pytest.mark.parametrize("attention", ["dense", "vsa", "vsa_vs_dense"])
 def test_vsa_attention(
@@ -630,9 +667,9 @@ def test_vsa_attention(
     num_links,
     topology,
     is_fsdp,
-    prefix_segments,
-    grid,
+    segments,
     rung,
+    tile_size,
     attention,
     perf_only,
     reset_seeds,
@@ -649,9 +686,9 @@ def test_vsa_attention(
         num_links,
         topology,
         is_fsdp,
-        prefix_segments,
-        grid,
+        segments,
         rung,
+        tile_size=tile_size,
         perf_only=perf_only,
         monkeypatch=monkeypatch,
         request=request,
@@ -660,7 +697,7 @@ def test_vsa_attention(
         run(attention=attention)
         return
     arch = str(mesh_device.arch()).split(".")[-1].lower()
-    min_speedup = VSA_MIN_SPEEDUP.get((arch, tuple(mesh_device.shape)), {}).get(prefix_segments)
+    min_speedup = VSA_MIN_SPEEDUP.get((arch, tuple(mesh_device.shape)), {}).get(segments)
     if not perf_only or min_speedup is None:
         pytest.skip("vsa_vs_dense runs perf only, on the cases VSA_MIN_SPEEDUP lists for this arch and mesh")
     min_speedup = float(os.environ.get("VSA_ATTENTION_MIN_SPEEDUP") or min_speedup)
@@ -682,10 +719,10 @@ def _time_attention(
     num_links,
     topology,
     is_fsdp,
-    prefix_segments,
-    grid,
+    segments,
     rung,
     *,
+    tile_size,
     attention,
     perf_only,
     monkeypatch,
@@ -703,25 +740,30 @@ def _time_attention(
     vsa = attention == "vsa"
     sp = tuple(mesh_device.shape)[sp_axis]
     tp = tuple(mesh_device.shape)[tp_axis]
-    if isinstance(prefix_segments, CampaignCase):
-        case = prefix_segments
+    if isinstance(segments, CampaignCase):
+        case = segments
         if not perf_only:
             pytest.skip("campaign cases are perf only; test_vsa_fine_attention checks correctness at these lengths")
         assets, weights = os.environ.get("H3BENCH_ASSETS"), os.environ.get("MINIMAX_H3_MODEL_PATH")
         if assets and weights:
             if (rejection := campaign_request_rejection(case.name, assets=assets, weights=weights)) is not None:
                 pytest.skip(f"the pipeline rejects {case.name}: {rejection}")
-            prefix_segments, grid = campaign_layout(case.name, case.seconds, assets=assets, weights=weights)
+            segments, _ = campaign_layout(case.name, case.seconds, assets=assets, weights=weights)
         else:
-            prefix_segments, grid = LOGGED_LAYOUTS[(case.name, case.seconds)]
-    seq_len = sum(prefix_segments) + math.prod(grid)
+            prefix, grid = LOGGED_LAYOUTS[(case.name, case.seconds)]
+            segments = (*prefix, grid)
+    if not vsa and tile_size != 64:
+        pytest.skip("dense attention has no tiles")
+    seq_len = _rows(segments)
+    prefix_rows = seq_len - math.prod(segments[-1])
     if rung is None:  # campaign case: the pipeline pads VSA to its tiles' minimum, dense to the packed length
-        rung = padded_sequence_length(vsa_min_padded_len(prefix_segments, grid, sp) if vsa else seq_len, sp)
+        rung = padded_sequence_length(vsa_min_padded_len(segments, sp, tile_size) if vsa else seq_len, sp)
     else:
-        assert rung in MINIMAX_H3_BUCKET_LADDER_4X8 and rung >= vsa_min_padded_len(prefix_segments, grid, sp)
+        assert rung in MINIMAX_H3_BUCKET_LADDER_4X8
+        rung = _fitting_rung(rung, segments, sp, tile_size)
     logger.info(
-        f"case: {seq_len} rows, {sum(prefix_segments)} prefix ({100 * sum(prefix_segments) / seq_len:.1f} %), "
-        f"{attention} padded to {rung}"
+        f"case: {seq_len} rows, {prefix_rows} prefix ({100 * prefix_rows / seq_len:.1f} %), "
+        f"{attention} padded to {rung}" + (f" in {tile_size}-token tiles" if vsa else "")
     )
 
     torch.manual_seed(0)
@@ -738,6 +780,7 @@ def _time_attention(
     rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
     rope_cos, rope_sin = rope(grid_position_ids(seq_len))
     x = torch.randn(1, seq_len, HIDDEN_SIZE)
+    vsa_config = _config(tile_size)
 
     ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
     parallel_config = DiTParallelConfig(
@@ -755,17 +798,17 @@ def _time_attention(
         ccl_manager=ccl_manager,
         parallel_config=parallel_config,
         is_fsdp=is_fsdp,
-        vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY) if vsa else None,
+        vsa_config=vsa_config if vsa else None,
     )
     tt_model.load_torch_state_dict(state)
 
     host_ms = {}
     if vsa:
-        geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+        geometry = build_vsa_geometry(segments, sp_factor=sp, padded_len=rung, tile_size=tile_size)
         prepass = VSAPrepass(
             rung=rung,
             sp_factor=sp,
-            sparsity=SPARSITY,
+            config=vsa_config,
             num_heads=NUM_HEADS // tp,
             head_dim=HEAD_DIM,
             mesh_device=mesh_device,
@@ -785,16 +828,16 @@ def _time_attention(
             sparse_attention = tt_model._sparse_attention
 
             # The forward deallocates the mask after the fine op, so copy it to host on the way in.
-            def capture_mask(q, k, v, routing):
+            def capture_mask(q, k, v, routing, logical_n):
                 device_masks.append(ttnn.to_torch(routing["block_mask"], mesh_composer=mask_composer))
-                return sparse_attention(q, k, v, routing)
+                return sparse_attention(q, k, v, routing, logical_n)
 
             monkeypatch.setattr(tt_model, "_sparse_attention", capture_mask)
 
         # Timed again once warm.
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
-        geometry = build_vsa_geometry(prefix_segments, grid, sp_factor=sp, padded_len=rung)
+        geometry = build_vsa_geometry(segments, sp_factor=sp, padded_len=rung, tile_size=tile_size)
         host_ms["build_vsa_geometry"] = (time.perf_counter() - t0) * 1e3
         ttnn.synchronize_device(mesh_device)
         t0 = time.perf_counter()
@@ -877,10 +920,10 @@ def _time_attention(
 
         routing = tt_model.vsa_prepass(*qkv)
         ttnn.deallocate(prepass_only())
-        ttnn.deallocate(tt_model._sparse_attention(*qkv, routing))
+        ttnn.deallocate(tt_model._sparse_attention(*qkv, routing, tt_logical_n))
         breakdown = (
             f" prepass_ms={timed(prepass_only):.3f}"
-            f" sparse_op_ms={timed(lambda: tt_model._sparse_attention(*qkv, routing)):.3f}"
+            f" sparse_op_ms={timed(lambda: tt_model._sparse_attention(*qkv, routing, tt_logical_n)):.3f}"
         )
         for tensor in (*qkv, routing["block_mask"], routing["coarse_out"]):
             ttnn.deallocate(tensor)
@@ -888,8 +931,8 @@ def _time_attention(
     mesh = f"{'x'.join(map(str, tuple(mesh_device.shape)))}_sp{sp_axis}_tp{tp_axis}_nl{num_links}_fsdp{int(is_fsdp)}"
     logger.info(
         f"VSA_ATTENTION_RESULT arch={str(mesh_device.arch()).split('.')[-1].lower()} mesh={mesh} "
-        f"id={request.node.callspec.id} arm={attention} rows={seq_len} prefix_rows={sum(prefix_segments)} "
-        f"prefix_pct={100 * sum(prefix_segments) / seq_len:.1f} padded={rung} "
+        f"id={request.node.callspec.id} arm={attention} rows={seq_len} prefix_rows={prefix_rows} "
+        f"prefix_pct={100 * prefix_rows / seq_len:.1f} padded={rung} "
         f"tdp_w={os.environ.get('TT_METAL_TDP_LIMIT_WATTS', 'default')} n={len(times)} "
         f"median_ms={statistics.median(times):.3f} min_ms={min(times):.3f} max_ms={max(times):.3f}{breakdown}"
     )
@@ -906,7 +949,7 @@ def _time_attention(
     out = geometry.unpack_rows(out.reshape(geometry.padded_len, HIDDEN_SIZE).float())
 
     device_kept = mask_to_kept(device_masks[-1][0], geometry, prepass.nb_pad)
-    scored_rows = (geometry.valid_counts > 0) & ~geometry.is_exempt
+    scored_rows = (geometry.tile_counts > 0) & ~geometry.is_exempt
     # Unscored rows (exempt and pad query blocks) keep the oracle's dense rows; the module computes the exempt rows
     # densely outside the fine op.
     given_kept = oracle_kept.clone()
@@ -939,7 +982,273 @@ def test_campaign_layout_from_inputs(case, seconds) -> None:
         pytest.skip(f"the pipeline rejects {case}: {rejection}")
     segments, grid = campaign_layout(case, seconds, assets=assets, weights=weights)
     want_segments, want_grid = LOGGED_LAYOUTS[(case, seconds)]
-    assert grid == want_grid, (grid, want_grid)
+    assert grid == want_grid == segments[-1], (grid, want_grid, segments[-1])
+    # The pipeline logged reference videos as plain runs; each is now a region of its own.
+    regions = [s for s in segments[:-1] if isinstance(s, tuple)]
+    flat = tuple(math.prod(s) if isinstance(s, tuple) else s for s in segments[:-1])
+    assert all(s[1:] == grid[1:] for s in regions), regions
     assert (
-        segments == want_segments
-    ), f"{len(segments)} segments summing to {sum(segments)}, logged {len(want_segments)} / {sum(want_segments)}"
+        flat == want_segments
+    ), f"{len(flat)} segments summing to {sum(flat)}, logged {len(want_segments)} / {sum(want_segments)}"
+
+
+# Three requests of the short length class, each padded to its own VSA length, served at a 5 s capacity. The
+# two-region request goes first: its extra route pass is a program of its own, compiled on first use.
+DYNAMIC_REQUESTS = [QUICK_REGIONS, (512, 0, 0, (8, 16, 16)), (70, 5, 130, (9, 10, 13))]
+DYNAMIC_CAPACITY = 45312
+
+
+@GALAXY_RING
+@pytest.mark.parametrize("tile_size", [64, 128])
+def test_vsa_attention_dynamic_length(
+    mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, tile_size, reset_seeds, monkeypatch
+) -> None:
+    """dynamic_length VSA: one MiniMaxH3Attention and one VSAPrepass built at DYNAMIC_CAPACITY serve two requests
+    of different padded lengths. Each is checked as test_vsa_attention's check case (the module against the oracle
+    driven by the device's own selection, and the selection against the oracle's); the second request's calls
+    compile no program."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    tp = tuple(mesh_device.shape)[tp_axis]
+    lengths = [vsa_min_padded_len(segments, sp, tile_size) for segments in DYNAMIC_REQUESTS]
+    assert max(lengths) <= DYNAMIC_CAPACITY, lengths
+
+    torch.manual_seed(0)
+    torch_model = TorchMiniMaxH3Attention(
+        hidden_size=HIDDEN_SIZE, heads=NUM_HEADS, dim_head=HEAD_DIM, qk_norm_eps=QK_NORM_EPS
+    ).to(torch.float32)
+    randomize_norm_weights(torch_model)
+    torch_model.eval()
+    gate_weight = 0.02 * torch.randn(NUM_HEADS * HEAD_DIM, HIDDEN_SIZE)
+    state = dict(torch_model.state_dict())
+    state["to_gate_compress.weight"] = gate_weight
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    parallel_config = DiTParallelConfig(
+        tensor_parallel=ParallelFactor(mesh_axis=tp_axis, factor=tp),
+        sequence_parallel=ParallelFactor(mesh_axis=sp_axis, factor=sp),
+        cfg_parallel=None,
+    )
+    rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
+    rotary_dim = rope(grid_position_ids(1))[0].shape[-1]
+    tt_model = MiniMaxH3Attention(
+        hidden_size=HIDDEN_SIZE,
+        num_heads=NUM_HEADS,
+        head_dim=HEAD_DIM,
+        rotary_dim=rotary_dim,
+        qk_norm_eps=QK_NORM_EPS,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        parallel_config=parallel_config,
+        is_fsdp=is_fsdp,
+        kv_gather_capacity=DYNAMIC_CAPACITY,
+        dynamic_length=True,
+        norm_row_capacity=DYNAMIC_CAPACITY // sp,
+        vsa_config=_config(tile_size),
+    )
+    tt_model.load_torch_state_dict(state)
+    prepass = VSAPrepass(
+        rung=DYNAMIC_CAPACITY,
+        sp_factor=sp,
+        config=_config(tile_size),
+        num_heads=NUM_HEADS // tp,
+        head_dim=HEAD_DIM,
+        mesh_device=mesh_device,
+        ccl_manager=ccl_manager,
+        sp_axis=sp_axis,
+    )
+    tt_model.set_vsa_prepass(prepass)
+
+    mask_dims = [None, None]
+    mask_dims[sp_axis] = 2
+    mask_dims[tp_axis] = 1
+    mask_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=mask_dims, mesh_shape=tuple(mesh_device.shape))
+    device_masks = []
+    sparse_attention = tt_model._sparse_attention
+
+    def capture_mask(q, k, v, routing, logical_n):
+        device_masks.append(ttnn.to_torch(routing["block_mask"], mesh_composer=mask_composer))
+        return sparse_attention(q, k, v, routing, logical_n)
+
+    monkeypatch.setattr(tt_model, "_sparse_attention", capture_mask)
+    out_dims = [None, None]
+    out_dims[sp_axis] = 2
+    out_dims[tp_axis] = 3
+    out_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=out_dims, mesh_shape=tuple(mesh_device.shape))
+
+    for i, (segments, padded_len) in enumerate(zip(DYNAMIC_REQUESTS, lengths)):
+        seq_len = _rows(segments)
+        geometry = build_vsa_geometry(segments, sp_factor=sp, padded_len=padded_len, tile_size=tile_size)
+        prepass.update(geometry, traced=False)
+        rope_cos, rope_sin = rope(grid_position_ids(seq_len))
+        x = torch.randn(1, seq_len, HIDDEN_SIZE)
+        oracle_kept, reference = _torch_reference(torch_model, x, rope_cos, rope_sin, geometry, gate_weight)
+
+        to_rows = geometry.permute_metadata
+        cos_t, sin_t = prepare_rope_tables(to_rows(rope_cos), to_rows(rope_sin), HEAD_DIM)
+        tt_cos, tt_sin = upload_rope(cos_t, sin_t, mesh_device=mesh_device, sp_axis=sp_axis)
+        tt_x = bf16_tensor_2dshard(
+            to_rows(x[0]).reshape(1, 1, padded_len, HIDDEN_SIZE),
+            device=mesh_device,
+            shard_mapping={sp_axis: 2, tp_axis: 3},
+        )
+        tt_logical_n = logical_length_tensor(mesh_device, geometry.logical_n)
+        ttnn.synchronize_device(mesh_device)
+        before = mesh_device.num_program_cache_entries()
+        tt_out = tt_model(tt_x, logical_n=tt_logical_n, rope_cos=tt_cos, rope_sin=tt_sin)
+        ttnn.synchronize_device(mesh_device)
+        compiled = mesh_device.num_program_cache_entries() - before
+        label = (
+            f"request {i} ({geometry.n_regions} regions) at padded length {padded_len} ({padded_len // sp} rows/device)"
+        )
+        logger.info(f"{label}: {compiled} programs compiled")
+
+        out = ttnn.to_torch(tt_out, mesh_composer=out_composer)
+        out = geometry.unpack_rows(out.reshape(padded_len, HIDDEN_SIZE).float())
+        device_kept = mask_to_kept(device_masks[-1][0], geometry, prepass.nb_pad)
+        scored_rows = (geometry.tile_counts > 0) & ~geometry.is_exempt
+        given_kept = oracle_kept.clone()
+        given_kept[:, scored_rows] = device_kept[:, scored_rows]
+        pcc_given_mask = _pcc(out, reference(given_kept))
+        flips = (
+            device_kept[:, scored_rows][:, :, geometry.is_candidate]
+            != oracle_kept[:, scored_rows][:, :, geometry.is_candidate]
+        )
+        selection_agreement = 1.0 - flips.float().mean().item()
+        logger.info(
+            f"{label}: pcc_given_mask {pcc_given_mask:.6f}, selection_agreement {selection_agreement:.6f}, "
+            f"pcc_independent {_pcc(out, reference(oracle_kept)):.6f}"
+        )
+        assert pcc_given_mask >= MIN_PCC_GIVEN_MASK, pcc_given_mask
+        assert selection_agreement >= MIN_SELECTION_AGREEMENT, selection_agreement
+        assert i == 0 or compiled == 0, f"{label}: compiled {compiled} programs on the dynamic-length path"
+
+
+# A REF2VA-M 15 s request (21824 rows/device) and a REF2VA-H one with a 131-frame target (33024), on either side of
+# 32768 rows/device, whose derived K chunks differ (256, 320), at the top rung's capacity of 40832 rows/device (ceiling
+# 320).
+K_SPLIT_REQUESTS = [(*REF2VA_M_10S_SEGMENTS, (107, 24, 42)), (*REF2VA_H_15S_SEGMENTS, (131, 24, 42))]
+K_SPLIT_CAPACITY = 326656
+MIN_PCC_LADDER = 0.999
+
+
+def _derived_k_chunk(rows_per_device: int) -> int:
+    """The op's K chunk for unset k_chunk_size (sparse_ring_k_chunk.hpp): 128 pieces per shard, 64-row blocks,
+    >= 256."""
+    return max(256, -(-rows_per_device // (128 * VSA_BLOCK_ROWS)) * VSA_BLOCK_ROWS)
+
+
+@GALAXY_RING
+def test_vsa_attention_k_chunk_split(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, reset_seeds) -> None:
+    """dynamic_length VSA, device only (the torch oracle is too slow at these lengths): one module built at
+    K_SPLIT_CAPACITY serves two requests whose derived K chunks differ on one sparse-attention program. Only the first
+    request's first call compiles; each output matches the ladder module (no dynamic_length, its own program per
+    padded length) at MIN_PCC_LADDER."""
+    sp = tuple(mesh_device.shape)[sp_axis]
+    tp = tuple(mesh_device.shape)[tp_axis]
+    lengths = [vsa_min_padded_len(segments, sp) for segments in K_SPLIT_REQUESTS]
+    assert lengths[1] <= K_SPLIT_CAPACITY, lengths
+    expected_k_chunks = [_derived_k_chunk(n // sp) for n in lengths]
+    assert expected_k_chunks[0] != expected_k_chunks[1], expected_k_chunks
+
+    torch.manual_seed(0)
+    torch_model = TorchMiniMaxH3Attention(
+        hidden_size=HIDDEN_SIZE, heads=NUM_HEADS, dim_head=HEAD_DIM, qk_norm_eps=QK_NORM_EPS
+    ).to(torch.float32)
+    randomize_norm_weights(torch_model)
+    state = dict(torch_model.state_dict())
+    state["to_gate_compress.weight"] = 0.02 * torch.randn(NUM_HEADS * HEAD_DIM, HIDDEN_SIZE)
+
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    parallel_config = DiTParallelConfig(
+        tensor_parallel=ParallelFactor(mesh_axis=tp_axis, factor=tp),
+        sequence_parallel=ParallelFactor(mesh_axis=sp_axis, factor=sp),
+        cfg_parallel=None,
+    )
+    rope = MiniMaxH3RotaryPosEmbed(rope_freq_dim=ROPE_FREQ_DIM, rope_theta=ROPE_THETA)
+    dynamic_kwargs = dict(
+        kv_gather_capacity=K_SPLIT_CAPACITY, dynamic_length=True, norm_row_capacity=K_SPLIT_CAPACITY // sp
+    )
+
+    def attention(dynamic: bool) -> MiniMaxH3Attention:
+        model = MiniMaxH3Attention(
+            hidden_size=HIDDEN_SIZE,
+            num_heads=NUM_HEADS,
+            head_dim=HEAD_DIM,
+            rotary_dim=rope(grid_position_ids(1))[0].shape[-1],
+            qk_norm_eps=QK_NORM_EPS,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            parallel_config=parallel_config,
+            is_fsdp=is_fsdp,
+            vsa_config=MiniMaxH3VSAConfig(sparsity=SPARSITY),
+            **(dynamic_kwargs if dynamic else {}),
+        )
+        model.load_torch_state_dict(state)
+        return model
+
+    def prepass_at(rung: int) -> VSAPrepass:
+        return VSAPrepass(
+            rung=rung,
+            sp_factor=sp,
+            config=MiniMaxH3VSAConfig(sparsity=SPARSITY),
+            num_heads=NUM_HEADS // tp,
+            head_dim=HEAD_DIM,
+            mesh_device=mesh_device,
+            ccl_manager=ccl_manager,
+            sp_axis=sp_axis,
+        )
+
+    dynamic, ladder = attention(True), attention(False)
+    dynamic_prepass = prepass_at(K_SPLIT_CAPACITY)
+    dynamic.set_vsa_prepass(dynamic_prepass)
+    out_dims = [None, None]
+    out_dims[sp_axis] = 2
+    out_dims[tp_axis] = 3
+    out_composer = ttnn.ConcatMesh2dToTensor(mesh_device, dims=out_dims, mesh_shape=tuple(mesh_device.shape))
+
+    assert dynamic._vsa_program_config().k_chunk_size == 0, "k_chunk_size unset: the op derives it"
+    for request, (segments, padded_len, k_chunk) in enumerate(zip(K_SPLIT_REQUESTS, lengths, expected_k_chunks)):
+        rows = padded_len // sp
+        seq_len = _rows(segments)
+        geometry = build_vsa_geometry(segments, sp_factor=sp, padded_len=padded_len)
+        rope_cos, rope_sin = rope(grid_position_ids(seq_len))
+        to_rows = geometry.permute_metadata
+        cos_t, sin_t = prepare_rope_tables(to_rows(rope_cos), to_rows(rope_sin), HEAD_DIM)
+        tt_cos, tt_sin = upload_rope(cos_t, sin_t, mesh_device=mesh_device, sp_axis=sp_axis)
+        tt_x = bf16_tensor_2dshard(
+            to_rows(torch.randn(seq_len, HIDDEN_SIZE)).reshape(1, 1, padded_len, HIDDEN_SIZE),
+            device=mesh_device,
+            shard_mapping={sp_axis: 2, tp_axis: 3},
+        )
+        tt_logical_n = logical_length_tensor(mesh_device, geometry.logical_n)
+
+        dynamic_prepass.update(geometry, traced=False)
+        compiled = []
+        for call in range(2):
+            ttnn.synchronize_device(mesh_device)
+            before = mesh_device.num_program_cache_entries()
+            tt_out = dynamic(tt_x, logical_n=tt_logical_n, rope_cos=tt_cos, rope_sin=tt_sin)
+            ttnn.synchronize_device(mesh_device)
+            compiled.append(mesh_device.num_program_cache_entries() - before)
+            if call == 0:
+                ttnn.deallocate(tt_out)
+        out = ttnn.to_torch(tt_out, mesh_composer=out_composer).float()
+        ttnn.deallocate(tt_out)
+
+        ladder_prepass = prepass_at(padded_len)
+        ladder_prepass.update(geometry, traced=False)
+        ladder.set_vsa_prepass(ladder_prepass)
+        tt_ladder = ladder(tt_x, logical_n=tt_logical_n, rope_cos=tt_cos, rope_sin=tt_sin)
+        ladder_out = ttnn.to_torch(tt_ladder, mesh_composer=out_composer).float()
+        ttnn.deallocate(tt_ladder)
+
+        real = geometry.unpack_rows(out.reshape(padded_len, HIDDEN_SIZE))
+        pcc = _pcc(real, geometry.unpack_rows(ladder_out.reshape(padded_len, HIDDEN_SIZE)))
+        label = f"request at padded length {padded_len} ({rows} rows/device, k_chunk {k_chunk})"
+        logger.info(
+            f"{label}: {compiled} programs compiled per call, pcc vs ladder {pcc:.6f}, output std {real.std():.4f}"
+        )
+        assert torch.isfinite(real).all() and real.std() > 0, label
+        assert compiled[1] == 0, f"{label}: compiled {compiled} programs on the dynamic-length path"
+        assert request == 0 or compiled[0] == 0, f"{label}: compiled {compiled}: expected one program for both chunks"
+        assert pcc >= MIN_PCC_LADDER, f"{label}: pcc vs ladder {pcc}"
