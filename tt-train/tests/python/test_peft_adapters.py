@@ -21,10 +21,9 @@ import pytest
 import ttnn
 import ttml
 import ttml.distributed_checkpointing as dcp
+from dcp_test_helpers import make_fake_dcp_entry, make_fake_tensor_info
 from hf_io_test_helpers import (
     hf_qwen3,
-    make_fake_dcp_entry,
-    make_fake_tensor_info,
     ttml_causal_logits,
     ttml_qwen3_config,
 )

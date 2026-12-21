@@ -15,7 +15,63 @@ import numpy as np
 
 import ttml.distributed_checkpointing as dcp
 
-__all__ = ["StubModelHarness", "per_shard_fused", "stub_canonical_model"]
+__all__ = [
+    "StubModelHarness",
+    "make_fake_dcp_entry",
+    "make_fake_tensor_info",
+    "per_shard_fused",
+    "stub_canonical_model",
+]
+
+
+def make_fake_tensor_info(
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    dtype: str = "F32",
+    role: str = "param",
+    live_keys: tuple[str, ...] | None = None,
+) -> dcp.TensorInfo:
+    """Build a replicated host-side ``dcp.TensorInfo`` for device-free format tests."""
+    label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=len(shape))
+    prefixed = key if key.startswith("model/") else f"model/{key}"
+    return dcp.TensorInfo(
+        key=prefixed,
+        role=role,
+        dtype=dtype,
+        layout="TILE",
+        label=label,
+        local_shape=shape,
+        transform=dcp.Identity(),
+        live_keys=(prefixed,) if live_keys is None else live_keys,
+        tp_split=(1,) * len(shape),
+    )
+
+
+def make_fake_dcp_entry(
+    key: str,
+    shape: tuple[int, ...],
+    *,
+    dtype: str = "F32",
+    role: str = "param",
+    live_keys: tuple[str, ...] | None = None,
+    chunks: list[dcp.Chunk] | None = None,
+) -> dcp.Entry:
+    """Build a replicated ``dcp.Entry`` whose *key* is already full (e.g. ``"model/M/w"`` or ``"optimizer/..."``)."""
+    label = dcp.Label.normalized([dcp.Placement.replicate()], [1], [(0,)], rank=len(shape))
+    return dcp.Entry(
+        key=key,
+        role=role,
+        dtype=dtype,
+        layout="TILE",
+        global_shape=shape,
+        canonical_shape=shape,
+        transform=dcp.Identity(),
+        label=label,
+        tp_split=(1,) * len(shape),
+        chunks=[] if chunks is None else chunks,
+        live_keys=(key,) if live_keys is None else live_keys,
+    )
 
 
 def per_shard_fused(canonical: np.ndarray, sizes, shards: int, dim: int) -> np.ndarray:
