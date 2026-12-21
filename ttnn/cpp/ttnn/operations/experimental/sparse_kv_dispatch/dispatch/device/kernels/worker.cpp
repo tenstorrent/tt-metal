@@ -25,7 +25,7 @@
 #include "dispatch_common.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/local_semaphore.hpp"
 #include "worker_origin.hpp"
-#include "ttnn/cpp/ttnn/operations/experimental/sparse_kv_dispatch/common/kernels/sparse_kv_plan_constants.hpp"
+#include "ttnn/operations/experimental/sparse_kv_dispatch/common/kernels/sparse_kv_plan_constants.hpp"
 
 #include <algorithm>
 #include <cstdint>
