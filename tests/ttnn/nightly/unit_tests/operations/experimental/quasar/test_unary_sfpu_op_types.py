@@ -18,15 +18,16 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     INSPECTOR_YAML,
     bound_kernel_sources,
 )
-from tests.ttnn.utils_for_testing import assert_with_pcc
+from tests.ttnn.unit_tests.operations.eltwise.eltwise_test_utils import MAX_BF16, generate_bfloat16_bits_in_range
+from tests.ttnn.utils_for_testing import assert_equal, assert_with_ulp
 
 QUASAR_ONLY = "SFPU op types run on Quasar only"
 
 _TORCH_DTYPE = {ttnn.bfloat16: torch.bfloat16, ttnn.float32: torch.float32}
 _DTYPES = [ttnn.bfloat16, ttnn.float32]
 _DTYPE_IDS = ["bf16", "fp32"]
-# Many tiles, and one tile.
-_SHAPES = [(1, 1, 256, 320), (1, 1, 32, 32)]
+_SHAPE = (1, 1, 256, 320)
+_TILE_VALUES = 32 * 32
 
 
 def _input(shape, dtype, low, high):
@@ -35,17 +36,25 @@ def _input(shape, dtype, low, high):
     return values.to(torch.bfloat16).to(_TORCH_DTYPE[dtype])
 
 
+def _all_bfloat16(low, high, one_tile):
+    """Every bfloat16 value in [low, high] (subnormals as zero) in whole tiles, or one tile of them, evenly spaced."""
+    values = generate_bfloat16_bits_in_range(low, high, dtype=torch.float32)
+    if one_tile:
+        values = values.flatten()
+        values = values[:: values.numel() // _TILE_VALUES][:_TILE_VALUES].reshape(32, 32)
+    return values.reshape(1, 1, *values.shape)
+
+
 def _to_device(values, dtype, device, memory_config=None):
     memory_config = memory_config or ttnn.DRAM_MEMORY_CONFIG
     return ttnn.from_torch(values, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config)
 
 
-def _check(golden, result, rtol):
+def _check(golden, result, rtol, atol=1e-6):
     result = ttnn.to_torch(result).to(torch.float32)
     golden = golden.to(torch.float32)
     assert torch.isfinite(result).all(), "the op returned a non-finite value for a finite golden"
-    assert_with_pcc(golden, result, 0.999)
-    torch.testing.assert_close(result, golden, rtol=rtol, atol=1e-6)
+    torch.testing.assert_close(result, golden, rtol=rtol, atol=atol)
 
 
 def _kernels_logged():
@@ -82,30 +91,56 @@ def _l1_block_sharded(device, shape):
 # ---- a lone op on interleaved tensors of one dtype: the SrcS route ----
 
 
-@pytest.mark.parametrize("shape", _SHAPES)
+@pytest.mark.parametrize("one_tile", [False, True], ids=["all_values", "one_tile"])
 @pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
 @pytest.mark.parametrize("fast", [False, True], ids=["accurate", "fast"])
-def test_exp(device, shape, dtype, fast):
+def test_exp(device, one_tile, dtype, fast):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
-    torch.manual_seed(0)
-    values = _input(shape, dtype, -8.0, 8.0)
+    # Accurate exp on a 16-bit register is the same hardware table as the fast mode.
+    if fast or dtype == ttnn.bfloat16:
+        # exp(-8) = 3.4e-4: the absolute tolerance never decides on this range.
+        values = _all_bfloat16(-8.0, 8.0, one_tile)
+        rtol, atol = 0.05, 1e-6
+    else:
+        # The whole finite range of exp, with a relative bound only.
+        values = _all_bfloat16(-87.0, 88.5, one_tile)
+        rtol, atol = 0.01, 0.0
     tensor = _to_device(values, dtype, device)
     result = _run_on(device, "SrcS", lambda: ttnn.exp(tensor, fast_and_approximate_mode=fast))
-    # Accurate exp on a 16-bit register is the same hardware table as the fast mode.
-    _check(torch.exp(values.float()), result, rtol=0.05 if fast or dtype == ttnn.bfloat16 else 0.01)
+    _check(torch.exp(values), result, rtol=rtol, atol=atol)
 
 
-@pytest.mark.parametrize("shape", _SHAPES)
-@pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
-def test_square(device, shape, dtype):
+def test_exp_fp32_accurate_underflow(device):
+    """Accurate exp on a 32-bit result is exactly 0 below its finite range, down to -inf."""
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
-    torch.manual_seed(0)
-    values = _input(shape, dtype, -100.0, 100.0)
+    values = generate_bfloat16_bits_in_range(-MAX_BF16, -87.5, dtype=torch.float32)
+    values = torch.cat([values, torch.full((32, 32), float("-inf"))])
+    tensor = _to_device(values.reshape(1, 1, *values.shape), ttnn.float32, device)
+    result = _run_on(device, "SrcS", lambda: ttnn.exp(tensor, fast_and_approximate_mode=False))
+    assert torch.all(ttnn.to_torch(result) == 0.0), "exp of a large negative input is not exactly 0"
+
+
+@pytest.mark.parametrize("one_tile", [False, True], ids=["all_values", "one_tile"])
+@pytest.mark.parametrize("dtype", _DTYPES, ids=_DTYPE_IDS)
+def test_square(device, one_tile, dtype):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip(QUASAR_ONLY)
+    values = _all_bfloat16(-100.0, 100.0, one_tile)
+    # A square below the smallest normal number is left out: such an input becomes zero.
+    values[values.abs() < 2.0**-62] = 0.0
     tensor = _to_device(values, dtype, device)
-    result = _run_on(device, "SrcS", lambda: ttnn.square(tensor))
-    _check(torch.square(values.float()), result, rtol=0.01)
+    result = ttnn.to_torch(_run_on(device, "SrcS", lambda: ttnn.square(tensor)))
+    golden = torch.square(values)
+    if dtype == ttnn.float32:
+        # The square of a bfloat16 value has at most 16 significant bits: it is exact in 32 bits.
+        assert_equal(golden, result)
+    else:
+        # The exact square stored in 16 bits: within one step of the rounded golden.
+        assert_with_ulp(
+            expected_result=golden.to(torch.bfloat16), actual_result=result.to(torch.bfloat16), ulp_threshold=1
+        )
 
 
 def test_program_cache_reuse(device):
@@ -114,7 +149,7 @@ def test_program_cache_reuse(device):
     torch.manual_seed(0)
     entries = []
     for _ in range(2):
-        values = _input(_SHAPES[0], ttnn.bfloat16, -8.0, 8.0)
+        values = _input(_SHAPE, ttnn.bfloat16, -8.0, 8.0)
         result = ttnn.exp(_to_device(values, ttnn.bfloat16, device), fast_and_approximate_mode=True)
         _check(torch.exp(values.float()), result, rtol=0.05)
         entries.append(device.num_program_cache_entries())
@@ -126,8 +161,8 @@ def test_square_fp32_to_bf16_output(device):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
-    values = _input(_SHAPES[0], ttnn.float32, -100.0, 100.0)
-    output = _to_device(torch.zeros(_SHAPES[0]), ttnn.bfloat16, device)
+    values = _input(_SHAPE, ttnn.float32, -100.0, 100.0)
+    output = _to_device(torch.zeros(_SHAPE), ttnn.bfloat16, device)
     tensor = _to_device(values, ttnn.float32, device)
     _run_on(device, "SrcS", lambda: ttnn.square(tensor, output_tensor=output))
     _check(torch.square(values.float()), output, rtol=0.01)
@@ -142,7 +177,7 @@ def test_sigmoid_chain(device, dtype):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
-    values = _input(_SHAPES[0], dtype, -8.0, 8.0)
+    values = _input(_SHAPE, dtype, -8.0, 8.0)
     tensor = _to_device(values, dtype, device)
     result = _run_on(device, "Dest", lambda: ttnn.sigmoid(tensor, mode=ttnn.SigmoidMode.AccurateWithFastExp))
     _check(torch.sigmoid(values.float()), result, rtol=0.05)
@@ -155,7 +190,7 @@ def test_exp_then_square(device, dtype, fast):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
-    values = _input(_SHAPES[0], dtype, -4.0, 4.0)
+    values = _input(_SHAPE, dtype, -4.0, 4.0)
     chain = [
         ttnn.UnaryWithParam(ttnn.UnaryOpType.EXP, float(fast)),
         ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE),
@@ -171,7 +206,7 @@ def test_square_then_recip_then_exp(device, dtype):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
-    values = _input(_SHAPES[0], dtype, 0.5, 4.0)
+    values = _input(_SHAPE, dtype, 0.5, 4.0)
     chain = [
         ttnn.UnaryWithParam(ttnn.UnaryOpType.SQUARE),
         ttnn.UnaryWithParam(ttnn.UnaryOpType.RECIP),
@@ -205,8 +240,8 @@ def test_square_bf16_to_fp32_output(device):
     if device.arch() != ttnn.device.Arch.QUASAR:
         pytest.skip(QUASAR_ONLY)
     torch.manual_seed(0)
-    values = _input(_SHAPES[0], ttnn.bfloat16, -100.0, 100.0)
-    output = _to_device(torch.zeros(_SHAPES[0]), ttnn.float32, device)
+    values = _input(_SHAPE, ttnn.bfloat16, -100.0, 100.0)
+    output = _to_device(torch.zeros(_SHAPE), ttnn.float32, device)
     tensor = _to_device(values, ttnn.bfloat16, device)
     _run_on(device, "Dest", lambda: ttnn.square(tensor, output_tensor=output))
     _check(torch.square(values.float()), output, rtol=0.01)
