@@ -29,7 +29,7 @@ from ...utils import cache
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
 from ...utils.tracing import StateTensor, Tracer
-from ..pipeline_api import PipelineAPIMixin
+from ..pipeline_api import PipelineAPIMixin, build_device_params, build_pipeline_config
 from .prompt_encoder import PromptEncoder
 
 if TYPE_CHECKING:
@@ -40,9 +40,9 @@ if TYPE_CHECKING:
 # server offers. Other aspect ratios would need padding the latents to whole tiles per device.
 _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 
-# What differs per mesh shape from BASE_PIPELINE_CONFIG_WH / _BH: the text encoder's TP, the VAE's channel (TP)
-# and row (H) splits, where the DiT's SP and TP are not the base's, and the weight placement FLUX.2-dev (the default
-# checkpoint) needs on the smaller meshes.
+# The parallel layout per chip type and mesh shape: the DiT's SP and TP, the text encoder's TP, the VAE's channel (TP)
+# and row (H) splits, the CCL links and topology, and the weight placement FLUX.2-dev (the default checkpoint) needs on
+# the smaller meshes.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 2): {
         "sp": (2, 0),
@@ -55,16 +55,6 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         "is_fsdp": True,
         "dynamic_load": True,
     },
-    (1, 8): {"encoder_tp": (8, 1), "vae_tp": (8, 1), "vae_h_axis": 0, "dynamic_load": True},
-    # SP4/TP2 denoised Klein 1% faster than SP2/TP4 at 1024². TP2 + H4 decoded faster than H2xW4 or H4xW2
-    # without TP (0.47 s against 0.78 and 0.56).
-    (2, 4): {"sp": (4, 1), "tp": (2, 0), "encoder_tp": (4, 1), "vae_tp": (2, 0), "vae_h_axis": 1},
-    (4, 8): {"sp": (4, 0), "tp": (8, 1), "encoder_tp": (8, 1), "vae_tp": (4, 0), "vae_h_axis": 1, "num_links": 2},
-}
-
-_PRESETS_BH: dict[tuple[int, ...], dict] = {
-    # The 32B transformer, the 24B encoder and the VAE fit on 4 chips only with FSDP and per-stage loading.
-    (2, 2): {"encoder_tp": (2, 1), "vae_tp": (2, 1), "vae_h_axis": 0, "is_fsdp": True, "dynamic_load": True},
     (1, 8): {
         "sp": (1, 0),
         "tp": (8, 1),
@@ -75,8 +65,69 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "topology": ttnn.Topology.Linear,
         "dynamic_load": True,
     },
-    (2, 4): {"encoder_tp": (4, 1), "vae_tp": (4, 1), "vae_h_axis": 0},
-    (4, 8): {"sp": (4, 0), "tp": (8, 1), "encoder_tp": (8, 1), "vae_tp": (4, 0), "vae_h_axis": 1},
+    # SP4/TP2 denoised Klein 1% faster than SP2/TP4 at 1024². TP2 + H4 decoded faster than H2xW4 or H4xW2
+    # without TP (0.47 s against 0.78 and 0.56).
+    (2, 4): {
+        "sp": (4, 1),
+        "tp": (2, 0),
+        "encoder_tp": (4, 1),
+        "vae_tp": (2, 0),
+        "vae_h_axis": 1,
+        "num_links": 1,
+        "topology": ttnn.Topology.Linear,
+    },
+    (4, 8): {
+        "sp": (4, 0),
+        "tp": (8, 1),
+        "encoder_tp": (8, 1),
+        "vae_tp": (4, 0),
+        "vae_h_axis": 1,
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+    },
+}
+
+_PRESETS_BH: dict[tuple[int, ...], dict] = {
+    # The 32B transformer, the 24B encoder and the VAE fit on 4 chips only with FSDP and per-stage loading.
+    (2, 2): {
+        "sp": (2, 0),
+        "tp": (2, 1),
+        "encoder_tp": (2, 1),
+        "vae_tp": (2, 1),
+        "vae_h_axis": 0,
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+        "is_fsdp": True,
+        "dynamic_load": True,
+    },
+    (1, 8): {
+        "sp": (1, 0),
+        "tp": (8, 1),
+        "encoder_tp": (8, 1),
+        "vae_tp": (8, 1),
+        "vae_h_axis": 0,
+        "num_links": 1,
+        "topology": ttnn.Topology.Linear,
+        "dynamic_load": True,
+    },
+    (2, 4): {
+        "sp": (2, 0),
+        "tp": (4, 1),
+        "encoder_tp": (4, 1),
+        "vae_tp": (4, 1),
+        "vae_h_axis": 0,
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+    },
+    (4, 8): {
+        "sp": (4, 0),
+        "tp": (8, 1),
+        "encoder_tp": (8, 1),
+        "vae_tp": (4, 0),
+        "vae_h_axis": 1,
+        "num_links": 2,
+        "topology": ttnn.Topology.Linear,
+    },
 }
 
 
@@ -139,16 +190,27 @@ class _DenoiseState:
 
 
 class Flux2Pipeline(PipelineAPIMixin):
-    CONFIG = _parallel_layout
-    PRESETS = {"wh": _PRESETS_WH, "bh": _PRESETS_BH}
-    DEVICE_PARAMS = {"l1_small_size": 65536}  # the VAE's conv2d needs L1_SMALL buffers
     _DEFAULT_CHECKPOINT = "black-forest-labs/FLUX.2-dev"
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """The shape's settings for `create_pipeline(pipeline_config=)`, with `overrides` on top."""
+        return build_pipeline_config(
+            mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline=cls, consumer=_parallel_layout
+        )
+
+    @classmethod
+    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None, **overrides) -> dict:
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_shape)
+        params = {"l1_small_size": 65536}  # the VAE's conv2d needs L1_SMALL buffers
+        return build_device_params(mesh_shape, pipeline_config, params, overrides)
 
     def __init__(
         self,
         *,
         mesh_device: ttnn.MeshDevice,
-        checkpoint_name: str = "black-forest-labs/FLUX.2-dev",
+        checkpoint_name: str = _DEFAULT_CHECKPOINT,
         parallel_config: DiTGParallelConfigNoCFG,
         encoder_parallel_config: EncoderParallelConfig,
         vae_parallel: Flux2VaeParallelConfig,
@@ -831,4 +893,8 @@ class Flux2KleinPipeline(Flux2Pipeline):
     """FLUX.2 Klein: the same pipeline, with every component resident on every mesh (no FSDP or per-stage loading)."""
 
     _DEFAULT_CHECKPOINT = "black-forest-labs/FLUX.2-klein-4B"
-    PRESET_CHANGES = {"is_fsdp": False, "dynamic_load": False}  # the 4B model fits without either
+
+    @classmethod
+    def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        """FLUX.2's settings without FSDP or per-stage loading: the 4B model fits without either."""
+        return super().get_pipeline_config(mesh_shape, **{"is_fsdp": False, "dynamic_load": False, **overrides})
