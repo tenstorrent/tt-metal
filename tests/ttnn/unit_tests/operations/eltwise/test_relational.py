@@ -437,6 +437,7 @@ def test_binary_relational_bf16_nan_preallocated_output(device, ttnn_function, o
     wrong = (output.double() != expected.double()).sum().item()
     assert wrong == 0, f"{wrong} of 1024 wrong"
 
+
 # The compare-then-cast path also runs for sharded outputs and explicit sub_core_grids.
 @pytest.mark.parametrize("ttnn_function", [ttnn.eq, ttnn.ne, ttnn.lt, ttnn.le, ttnn.gt, ttnn.ge])
 @pytest.mark.parametrize("out_dtype", [ttnn.float32, ttnn.int32])
@@ -458,4 +459,3 @@ def test_binary_relational_bf16_nan_with_dtype_routes(device, ttnn_function, out
     expected = golden_function(torch_a.float(), torch_b.float())
     wrong = (ttnn.to_torch(output).double() != expected.double()).sum().item()
     assert wrong == 0, f"{wrong} of {expected.numel()} wrong"
-
