@@ -5,14 +5,6 @@
 import pytest
 
 
-def _skip_unless_chips(n):
-    import ttnn
-    from ttnn.device import is_blackhole
-
-    if not is_blackhole() or len(ttnn.get_device_ids()) < n:
-        pytest.skip(f"needs {n} Blackhole chips")
-
-
 def _run(monkeypatch, mesh_shape, seed):
     """Two generate calls. Returns the completions, the seed lists sent to each prefill, and the seeds that the
     SeedManager of each submesh holds after it."""
@@ -40,8 +32,8 @@ def _run(monkeypatch, mesh_shape, seed):
 
 @pytest.mark.requires_device
 @pytest.mark.timeout(600)
-def test_seed_makes_sampling_repeatable(monkeypatch):
-    _skip_unless_chips(1)
+def test_seed_makes_sampling_repeatable(monkeypatch, skip_if_host_too_small):
+    skip_if_host_too_small((1, 1), "the seeded sampler")
     first = _run(monkeypatch, (1, 1), seed=7)
     assert first == _run(monkeypatch, (1, 1), seed=7)
     assert first[0] != _run(monkeypatch, (1, 1), seed=8)[0]
@@ -51,8 +43,8 @@ def test_seed_makes_sampling_repeatable(monkeypatch):
 @pytest.mark.requires_device
 @pytest.mark.timeout(600)
 @pytest.mark.parametrize("mesh_shape", [(1, 1), pytest.param((1, 2), marks=pytest.mark.multi_device)])
-def test_seed_gives_each_call_and_slot_its_own_seed(monkeypatch, mesh_shape):
-    _skip_unless_chips(mesh_shape[0] * mesh_shape[1])
+def test_seed_gives_each_call_and_slot_its_own_seed(monkeypatch, skip_if_host_too_small, mesh_shape):
+    skip_if_host_too_small(mesh_shape, "the seeded sampler")
     _, sent, held = _run(monkeypatch, mesh_shape, seed=7)
     assert held == sent, "each submesh must get its part of the seed list"
     assert len({tuple(seeds) for seeds in sent}) == len(sent), "each call needs new seeds"
