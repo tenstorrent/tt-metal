@@ -3,9 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Build the Flash MoE block's routed tensorbins offline on a mock Galaxy."""
 
-import argparse
 import json
-import os
 from collections.abc import Sequence
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -77,20 +75,3 @@ def pack_experts(checkpoint: FlashCheckpoint, cache: Path, layer: int, mesh):
         (root / "manifest.json").write_text(json.dumps(_record(source, root, layer), sort_keys=True))
         root.rename(target)
     return target
-
-
-if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("checkpoint", type=Path)
-    parser.add_argument("cache", type=Path)
-    parser.add_argument("layers", type=int, nargs="+")
-    args = parser.parse_args()
-    if not os.getenv("TT_METAL_MOCK_CLUSTER_DESC_PATH"):
-        parser.error("Set TT_METAL_MOCK_CLUSTER_DESC_PATH to blackhole_galaxy.yaml")
-    checkpoint = FlashCheckpoint(args.checkpoint)
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH))
-    try:
-        for layer in args.layers:
-            print(pack_experts(checkpoint, args.cache, layer, mesh), flush=True)
-    finally:
-        ttnn.close_mesh_device(mesh)
