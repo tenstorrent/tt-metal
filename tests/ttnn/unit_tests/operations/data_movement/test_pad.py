@@ -1054,6 +1054,51 @@ def test_pad_tile_block_float_nonzero_fill_memory_config(dtype, placement, devic
     assert torch.equal(ttnn.to_torch(output), torch_output)
 
 
+@pytest.mark.parametrize(
+    "shape, extra_cores, pad_hw",
+    [
+        ((1, 1, 1, 33), (1, 1), (40, 0)),
+        ((1, 1, 1, 33), (1, 1), (31, 31)),
+        ((1, 1, 1, 33), (0, 0), (31, 31)),
+        ((1, 1, 33, 1), (0, 0), (31, 31)),
+    ],
+    ids=[
+        "1x2_shards_with_empty_cores_pad_h40",
+        "1x2_shards_with_empty_cores_pad_h31_w31",
+        "1x2_shards_pad_h31_w31",
+        "2x1_shards_pad_h31_w31",
+    ],
+)
+@pytest.mark.parametrize(
+    "orientation", [ttnn.ShardOrientation.ROW_MAJOR, ttnn.ShardOrientation.COL_MAJOR], ids=["row_major", "col_major"]
+)
+def test_pad_tile_block_sharded_orientations(device, shape, extra_cores, pad_hw, orientation):
+    """ttnn.pad first fills a TILE input's tile padding with the pad value, in place; the padded output then exposes it.
+    Two [32, 32] block shards in both shard orientations: COL_MAJOR places shard (row r, column c) on core (r, c),
+    ROW_MAJOR on core (c, r). extra_cores widens the grid by cores that hold no shard."""
+    shard_counts = (math.ceil(shape[-2] / 32), math.ceil(shape[-1] / 32))
+    x, y = shard_counts if orientation == ttnn.ShardOrientation.COL_MAJOR else shard_counts[::-1]
+    grid_x, grid_y = x + extra_cores[0], y + extra_cores[1]
+    grid_size = device.compute_with_storage_grid_size()
+    if grid_size.x < grid_x or grid_size.y < grid_y:
+        pytest.skip(f"needs a worker grid of at least {grid_x}x{grid_y}")
+    # Multiples of 1/8 are exact in bfloat16.
+    torch_input = ((torch.arange(math.prod(shape)) % 17 - 8) / 8).reshape(shape).to(torch.bfloat16)
+    shard_grid = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid_x - 1, grid_y - 1))})
+    memory_config = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED, ttnn.BufferType.L1, ttnn.ShardSpec(shard_grid, [32, 32], orientation)
+    )
+    input_tensor = ttnn.from_torch(
+        torch_input, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device, memory_config=memory_config
+    )
+    pad_h, pad_w = pad_hw
+
+    output = ttnn.pad(input_tensor, [[0, 0], [0, 0], [0, pad_h], [0, pad_w]], -3.0)
+
+    expected = torch.nn.functional.pad(torch_input, (0, pad_w, 0, pad_h), value=-3.0)
+    assert torch.equal(ttnn.to_torch(output), expected)
+
+
 def pad_reference(input_torch, padded_shape, input_tensor_start, pad_value):
     """PyTorch reference for ttnn.pad using shape-based API."""
     rank = len(padded_shape)
