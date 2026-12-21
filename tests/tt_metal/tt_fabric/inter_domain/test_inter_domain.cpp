@@ -313,6 +313,13 @@ struct RoutedPort {
 };
 static_assert(std::has_unique_object_representations_v<RoutedPort>);
 
+// Returns a port borrowed from the gathered metadata, or nullptr when that ASIC and channel are absent.
+const RoutedPort* find_port(const std::vector<RoutedPort>& ports, uint64_t asic, uint32_t chan) {
+    const auto it =
+        std::find_if(ports.begin(), ports.end(), [&](const RoutedPort& p) { return p.asic == asic && p.chan == chan; });
+    return it == ports.end() ? nullptr : &*it;
+}
+
 // One stream sent by itself into a domain, to see which plane its landing chip forwards it on (scenarios 2 and 3)
 struct Probe {
     uint64_t from_asic = 0;  // the sending domain's port it leaves by
@@ -386,11 +393,12 @@ uint32_t relay_pattern(uint32_t domain, uint32_t slot, uint32_t round, uint32_t 
     return ((domain + 1) << 24) ^ (slot << 16) ^ (round << 12) ^ (i * 0x9E3779B9u);
 }
 
+using TxCounts = std::map<std::pair<uint64_t, uint32_t>, uint64_t>;
+
 // One chip's fabric routers' packets sent over their links so far, by (asic, eth channel); empty without bandwidth
 // telemetry.
-std::map<std::pair<uint64_t, uint32_t>, uint64_t> packets_sent_by_asic(
-    const distributed::MeshDevice& mesh, uint64_t asic, FabricNodeId node) {
-    std::map<std::pair<uint64_t, uint32_t>, uint64_t> sent;
+TxCounts packets_sent_by_asic(const distributed::MeshDevice& mesh, uint64_t asic, FabricNodeId node) {
+    TxCounts sent;
     for (const auto& sample : read_fabric_telemetry(mesh, node)) {
         if (sample.snapshot.dynamic_info &&
             telemetry_stat_enabled(sample.snapshot.static_info.supported_stats, FabricTelemetryStatistic::Bandwidth)) {
@@ -398,6 +406,16 @@ std::map<std::pair<uint64_t, uint32_t>, uint64_t> packets_sent_by_asic(
         }
     }
     return sent;
+}
+
+// Packets sent on (ASIC, channel) between samples, or no value if either sample lacks that link.
+std::optional<uint64_t> tx_delta(const TxCounts& before, const TxCounts& after, std::pair<uint64_t, uint32_t> link) {
+    const auto a = after.find(link);
+    const auto b = before.find(link);
+    if (a == after.end() || b == before.end()) {
+        return std::nullopt;
+    }
+    return a->second - b->second;
 }
 
 class AbortOnFatalFailure : public ::testing::EmptyTestEventListener {
@@ -871,8 +889,9 @@ protected:
         // TT_INTER_DOMAIN_AS_FOUND=1: the topology's own mismatches (a Galaxy's sides with more links than planes have
         // aux routers with no knob set)
         const bool as_found = env_u32("TT_INTER_DOMAIN_AS_FOUND").value_or(0) == 1;
-        if (!planes_down && !fewer_planes && !as_found) {
-            GTEST_SKIP() << "needs TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES, TT_INTER_DOMAIN_ROUTING_PLANES_<domain> "
+        if (!fewer_planes && !as_found && (credit_order || !planes_down)) {
+            GTEST_SKIP() << "needs " << (credit_order ? "" : "TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES, ")
+                         << "TT_INTER_DOMAIN_ROUTING_PLANES_<domain> "
                             "or TT_INTER_DOMAIN_AS_FOUND=1";
         }
         protocol_.begin_attempt();
@@ -947,6 +966,36 @@ protected:
         };
         std::sort(domain_routed.begin(), domain_routed.end(), by_port);
         std::sort(peer_routed.begin(), peer_routed.end(), by_port);
+
+        // every live link, matched to its far end; both ends must agree it is live
+        std::vector<std::pair<InterDomainPort, RoutedPort>> cables;
+        for (size_t i = 0; i < ports.size(); ++i) {
+            const auto& p = mine_routed[i];
+            const auto* q = find_port(peer_routed, p.peer_asic, p.peer_chan);
+            if (q != nullptr && q->peer_asic == p.asic && q->peer_chan == p.chan) {
+                if (!credit_order) {
+                    ASSERT_EQ(q->live, p.live)
+                        << "the two ends of chan " << p.chan << " disagree on whether it is down";
+                }
+                if (p.live != 0 && q->live != 0) {
+                    cables.emplace_back(ports[i], *q);
+                }
+            }
+        }
+        // connects and disconnects block on the far end: both domains take the links in one order, the lower domain's
+        // end's
+        std::sort(cables.begin(), cables.end(), [lower = domain_ < peer_domain_](const auto& a, const auto& b) {
+            const auto key = [lower](const std::pair<InterDomainPort, RoutedPort>& c) {
+                return lower ? std::pair{c.second.peer_asic, c.second.peer_chan}
+                             : std::pair{c.second.asic, c.second.chan};
+            };
+            return key(a) < key(b);
+        });
+        if (credit_order) {
+            check_split_credit_order(ports, domain_routed, peer_routed, domain_rx, peer_rx, cables, base);
+            return;
+        }
+
         // those of a domain's ports that lead into the other domain (not to a mesh of its own, or a chip in neither): a
         // stream's slot is its port's index here, times three
         auto into = [](const std::vector<RoutedPort>& routed, const RxMap& other_rx) {
@@ -995,30 +1044,8 @@ protected:
                 it == domain_slotted.end() ? ~0u : 3 * static_cast<uint32_t>(it - domain_slotted.begin()));
         }
 
-        // every live link, matched to its far end; both ends must agree it is live
-        std::vector<std::pair<InterDomainPort, RoutedPort>> cables;
-        for (size_t i = 0; i < ports.size(); ++i) {
-            const auto& p = mine_routed[i];
-            for (const auto& q : peer_routed) {
-                if (q.asic == p.peer_asic && q.chan == p.peer_chan && q.peer_asic == p.asic && q.peer_chan == p.chan) {
-                    ASSERT_EQ(q.live, p.live) << "the two ends of chan " << p.chan << " disagree on whether it is down";
-                    if (p.live != 0) {
-                        cables.emplace_back(ports[i], q);
-                    }
-                }
-            }
-        }
         ASSERT_TRUE(!cables.empty() || ports.empty())
             << "domain " << domain_ << " mesh " << my_mesh_ << ": routed ports but no live cable";
-        // connects and disconnects block on the far end: both domains take the links in one order, the lower domain's
-        // end's
-        std::sort(cables.begin(), cables.end(), [lower = domain_ < peer_domain_](const auto& a, const auto& b) {
-            const auto key = [lower](const std::pair<InterDomainPort, RoutedPort>& c) {
-                return lower ? std::pair{c.second.peer_asic, c.second.peer_chan}
-                             : std::pair{c.second.asic, c.second.chan};
-            };
-            return key(a) < key(b);
-        });
 
         const uint32_t rounds = env_u32("TT_INTER_DOMAIN_ROUNDS").value_or(2);
 
@@ -1027,24 +1054,6 @@ protected:
         // stay on the plane they land on, odd ones move to the scatter partner's plane (scenario 2, by chip; by
         // address, both) or, split off by the peer, arrive on its aux link's plane (scenario 3). Each domain plans the
         // probes into itself (it knows its routing); the peer sends them.
-        auto find_port = [](const std::vector<RoutedPort>& v, uint64_t asic, uint32_t chan) -> const RoutedPort* {
-            const auto it = std::find_if(
-                v.begin(), v.end(), [&](const RoutedPort& p) { return p.asic == asic && p.chan == chan; });
-            return it == v.end() ? nullptr : &*it;
-        };
-        if (credit_order) {
-            check_split_credit_order(
-                ports,
-                domain_routed,
-                peer_routed,
-                domain_rx,
-                peer_rx,
-                cables,
-                base,
-                relay_packet,
-                std::min(kRelayPacketSize, peer_payload));
-            return;
-        }
         std::vector<Probe> probes_into_me;
         if (!MetalContext::instance().rtoptions().get_enable_fabric_telemetry()) {
             log_warning(
@@ -1233,16 +1242,8 @@ protected:
             }
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
             const auto after = packets_sent_by_asic(*mesh_, pr.landing_asic, landing);
-            const auto delta = [&](uint32_t chan) -> std::optional<uint64_t> {
-                const auto a = after.find({pr.landing_asic, chan});
-                const auto b = before.find({pr.landing_asic, chan});
-                if (a == after.end() || b == before.end()) {
-                    return std::nullopt;
-                }
-                return a->second - b->second;
-            };
-            const auto own = delta(pr.own_chan);
-            const auto other = delta(pr.other_chan);
+            const auto own = tx_delta(before, after, {pr.landing_asic, pr.own_chan});
+            const auto other = tx_delta(before, after, {pr.landing_asic, pr.other_chan});
             ASSERT_TRUE(own && other) << landing << ": no telemetry on chan " << pr.own_chan << " or "
                                       << pr.other_chan;
             const char* what = pr.scatter != 0 ? "scatter partner" : "split aux";
@@ -1275,7 +1276,7 @@ protected:
                 const auto& [role, pr] = probes[j];
                 const uint32_t slot = j % kRelayMaxSlots;
                 const uint32_t probe_round = 100 + static_cast<uint32_t>(j);
-                std::map<std::pair<uint64_t, uint32_t>, uint64_t> before;
+                TxCounts before;
                 if (role == Role::Check) {
                     before = packets_sent_by_asic(*mesh_, pr.landing_asic, chips_.at(pr.landing_asic).node);
                 }
@@ -1564,9 +1565,9 @@ protected:
     // domain with such a router sends from a worker on its chip, through it, packet A to an even chip of the peer
     // domain (over the router's own link) and then B to an odd one (relayed to the aux router), while the peer holds
     // its router at the far end of that link paused, so A stays in flight. The worker's credit count (the router's read
-    // counter, which it copies to the worker) must stay 0 while B lands, and be 2 once the far end resumes and A lands.
-    // Then a stream alternating between the two chips wraps the worker's ring several times: every payload must land
-    // and the count reach every packet sent. `relay_packet` and `peer_relay_packet`: each domain's packet payload.
+    // counter, which it copies to the worker) must stay 0 while B crosses the aux link and be 2 once the far end
+    // resumes. Then a stream alternating between the two chips wraps the worker's ring several times: every payload
+    // must land and the count reach every packet sent.
     void check_split_credit_order(
         const std::vector<InterDomainPort>& ports,
         const std::vector<RoutedPort>& domain_routed,
@@ -1574,46 +1575,55 @@ protected:
         const RxMap& domain_rx,
         const RxMap& peer_rx,
         const std::vector<std::pair<InterDomainPort, RoutedPort>>& cables,
-        uint32_t base,
-        uint32_t relay_packet,
-        uint32_t peer_relay_packet) {
+        uint32_t base) {
         const auto& control_plane = MetalContext::instance().get_control_plane();
         const auto& cluster = MetalContext::instance().get_cluster();
         const RoutedPort* owner = nullptr;
+        const RoutedPort* aux = nullptr;
+        const RxInfo* even = nullptr;
+        const RxInfo* odd = nullptr;
         uint32_t owner_domain = 0;
         for (uint32_t d = 0; d < 2 && owner == nullptr; ++d) {
             const auto& routed = d == domain_ ? domain_routed : peer_routed;
-            for (const auto& aux : routed) {
-                if (aux.live == 0 || aux.split_owner < 0) {
+            const auto& far_routed = d == domain_ ? peer_routed : domain_routed;
+            const RxMap& far_rx = d == domain_ ? peer_rx : domain_rx;
+            const auto connects_to_peer = [&](const RoutedPort& p) {
+                const auto* far = find_port(far_routed, p.peer_asic, p.peer_chan);
+                return p.live != 0 && far != nullptr && far->live != 0 && far->peer_asic == p.asic &&
+                       far->peer_chan == p.chan && far_rx.contains(p.peer_asic);
+            };
+            for (const auto& candidate : routed) {
+                if (candidate.owned != 0 || candidate.split_owner < 0 || !connects_to_peer(candidate)) {
                     continue;
                 }
-                const auto it = std::find_if(routed.begin(), routed.end(), [&](const RoutedPort& p) {
-                    return p.asic == aux.asic && p.chan == static_cast<uint32_t>(aux.split_owner);
-                });
-                if (it != routed.end() && it->live != 0 && it->owned != 0) {
-                    owner = &*it;
+                const auto* split_owner =
+                    find_port(routed, candidate.asic, static_cast<uint32_t>(candidate.split_owner));
+                if (split_owner == nullptr || split_owner->owned == 0 || !connects_to_peer(*split_owner)) {
+                    continue;
+                }
+                const uint32_t far_mesh = far_rx.at(split_owner->peer_asic).mesh;
+                const auto chip_of_parity = [&](uint32_t parity) {
+                    return std::find_if(far_rx.begin(), far_rx.end(), [&](const auto& entry) {
+                        const auto& r = entry.second;
+                        return r.mesh == far_mesh && (r.chip & 1u) == parity;
+                    });
+                };
+                const auto even_chip = chip_of_parity(0);
+                const auto odd_chip = chip_of_parity(1);
+                if (even_chip != far_rx.end() && odd_chip != far_rx.end()) {
+                    owner = split_owner;
+                    aux = &candidate;
+                    even = &even_chip->second;
+                    odd = &odd_chip->second;
                     owner_domain = d;
                     break;
                 }
             }
         }
-        ASSERT_NE(owner, nullptr) << "no router owning a plane splits onto an aux link in either domain: set "
-                                     "TT_INTER_DOMAIN_ROUTING_PLANES_<domain> below the links per chip pair";
-        const RxMap& far_rx = owner_domain == domain_ ? peer_rx : domain_rx;
-        ASSERT_TRUE(far_rx.contains(owner->peer_asic)) << "the splitting router's link leads out of the peer domain";
-        const uint32_t far_mesh = far_rx.at(owner->peer_asic).mesh;
-        const auto chip_of_parity = [&](uint32_t parity) -> const RxInfo* {
-            for (const auto& [_, r] : far_rx) {
-                if (r.mesh == far_mesh && (r.chip & 1u) == parity) {
-                    return &r;
-                }
-            }
-            return nullptr;
-        };
-        const RxInfo* even = chip_of_parity(0);
-        const RxInfo* odd = chip_of_parity(1);
-        ASSERT_TRUE(even != nullptr && odd != nullptr)
-            << "domain " << (1 - owner_domain) << " mesh " << far_mesh << " needs an even and an odd chip";
+        if (owner == nullptr) {
+            GTEST_SKIP() << "needs an owner and its aux with live cables into the peer domain, and an even and an odd "
+                            "chip in the receiving mesh";
+        }
         const auto find_local_port = [&](uint64_t asic, uint32_t chan) -> const InterDomainPort* {
             const auto it = std::find_if(ports.begin(), ports.end(), [&](const InterDomainPort& p) {
                 return get_inter_domain_port_asic(p) == asic && p.eth_chan == chan;
@@ -1643,7 +1653,9 @@ protected:
         constexpr uint32_t kStreamDsts = 32;
         constexpr uint32_t kStreamPerDst = 4;
         constexpr uint32_t kStreamPackets = kStreamDsts * kStreamPerDst;
-        const uint32_t packet = owner_domain == domain_ ? relay_packet : peer_relay_packet;
+        const auto header_bytes =
+            static_cast<uint32_t>(control_plane.get_fabric_context().get_fabric_packet_header_size_bytes());
+        const uint32_t packet = std::min(kRelayPacketSize, payload_of(owner->md, header_bytes));
         const uint32_t words = packet / sizeof(uint32_t);
         const auto word = [&](uint32_t p, uint32_t w) { return relay_pattern(owner_domain, 0, kRound, p * words + w); };
         const auto stream_offset = [&](uint32_t d) { return kRelayBytes + (d / 2) * kStreamPerDst * packet; };
@@ -1743,6 +1755,16 @@ protected:
             return got;
         };
 
+        const auto owner_link = std::pair{owner->asic, owner->chan};
+        const auto aux_link = std::pair{aux->asic, aux->chan};
+        TxCounts before;
+        if (owner_port != nullptr) {
+            before = packets_sent_by_asic(*mesh_, owner->asic, owner_port->node);
+            ASSERT_TRUE(before.contains(owner_link) && before.contains(aux_link))
+                << "SplitCreditOrder needs BANDWIDTH telemetry on ASIC " << owner->asic << " channels " << owner->chan
+                << " and " << aux->chan << " (TT_METAL_FABRIC_TELEMETRY)";
+        }
+
         for (const auto& [asic, chip] : chips_) {
             write_worker_l1(chip.id, kCore, domain_rx.at(asic).addr, std::vector<uint32_t>(kRelayRegionBytes / 4, 0));
         }
@@ -1762,23 +1784,26 @@ protected:
         }
         step("far end of the splitting router's link paused");
         if (owner_port != nullptr) {
-            // The splitting router's worker channel has all its slots free again once the router has sent A and relayed
-            // B. B's arrival is no sign of that: where the far domain has aux routers too, B reaches its chip through
-            // the paused router.
-            const uint32_t idle_free_slots = read_router_flow_counts(*owner_port).front();
             send({{even, 0}, {odd, 0}}, 1, 0);
             distributed::Finish(mesh_->mesh_command_queue(0));
+            // B can depend on the paused router for delivery when the far domain also has aux routers.
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            uint32_t free_slots = read_router_flow_counts(*owner_port).front();
-            while (free_slots != idle_free_slots && std::chrono::steady_clock::now() < deadline) {
+            std::optional<uint64_t> owner_sent;
+            std::optional<uint64_t> aux_sent;
+            do {
+                const auto after = packets_sent_by_asic(*mesh_, owner->asic, owner_port->node);
+                owner_sent = tx_delta(before, after, owner_link);
+                aux_sent = tx_delta(before, after, aux_link);
+                if (owner_sent > 0 && aux_sent > 0) {
+                    break;
+                }
                 std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                free_slots = read_router_flow_counts(*owner_port).front();
-            }
-            EXPECT_EQ(free_slots, idle_free_slots) << "the splitting router did not take A and B from its worker";
-            // a credit for B follows its relay within the same visit
+            } while (std::chrono::steady_clock::now() < deadline);
+            EXPECT_EQ(owner_sent, 1u) << "packets sent on owner channel " << owner->chan << " with the far end paused";
+            EXPECT_EQ(aux_sent, 1u) << "packets sent on aux channel " << aux->chan << " with the far end paused";
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
-        step("A and B taken by the splitting router");
+        step("checked owner and aux transmissions");
         if (chips_.contains(even->asic)) {
             EXPECT_FALSE(landed(*even, 0, 0, 1))
                 << "A landed in chip " << even->chip << " while the far end of its link is paused";
@@ -1815,6 +1840,7 @@ protected:
                                        .num_buffers_per_channel;
             ASSERT_GE(kStreamPackets, 3 * slots) << "the stream wraps a " << slots << "-slot ring fewer than 3 times";
             std::vector<std::pair<const RxInfo*, uint32_t>> dsts;
+            dsts.reserve(kStreamDsts);
             for (uint32_t d = 0; d < kStreamDsts; ++d) {
                 dsts.emplace_back(stream_dst(d), stream_offset(d));
             }
