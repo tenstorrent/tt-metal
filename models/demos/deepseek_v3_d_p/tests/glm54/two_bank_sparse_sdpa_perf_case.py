@@ -39,11 +39,11 @@ from models.demos.deepseek_v3_d_p.tests.sparse_mla.perf_cases import (
     prefix_chunk_input,
 )
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
-from models.demos.deepseek_v3_d_p.tt.glm54.shared_window import StageWindow
+from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.mla import ttMLA
 from models.demos.deepseek_v3_d_p.tt.mla.rope import RotarySetup
 from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep, SparseKvDispatchPart
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import per_axis_topology
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_kvpe_cache, init_mla_kv_cache
@@ -241,7 +241,7 @@ class TwoBankSparseSdpaPerfCase:
         self.config.loop_window_format = KV_FORMAT
         self.cache_layers = CACHE_LAYERS
         topology = per_axis_topology(ttnn.FabricConfig.FABRIC_2D_TORUS_XY)
-        self.stage_window = StageWindow()
+        self.window = None
         self.common = dict(
             seq_len=self.capacity,
             sp_axis=SP_AXIS,
@@ -263,7 +263,12 @@ class TwoBankSparseSdpaPerfCase:
         factory = module_factory or (
             lambda layer, w, case: (
                 TtGlm54LoopMLA(
-                    case.p2, w, mesh_device, layer_idx=layer, window_factory=case.stage_window, **case.common
+                    case.p2,
+                    w,
+                    mesh_device,
+                    layer_idx=layer,
+                    get_sliding_window_cache=case.get_sliding_window_cache,
+                    **case.common,
                 ),
                 None,
             )
@@ -305,7 +310,6 @@ class TwoBankSparseSdpaPerfCase:
             self.hidden = self._chunk_input(timed_data, prior)
         self.hidden_raw = self._raw_chunk_input(timed_data, prior) if raw_input else None
         t0 = time.perf_counter()
-        self.window = self.mla_by_layer[self.ids[0]]._window
         # Accuracy-only mirror for an independent dense gather. Preserve the
         # exact bank-A bytes as they are seeded, then append each layer's
         # workspace before the next layer reuses it.
@@ -567,7 +571,6 @@ class TwoBankSparseSdpaPerfCase:
         layer = {"first_full": first, "full": self.groups[-1][0]}.get(role, shared)
         mla = self.mla_by_layer[layer]
         index = mla._two_bank
-        mode = ttnn.experimental.WindowTransfer
         initial = role == "first_full"
         self.reset_history()
         extent = None
@@ -581,7 +584,7 @@ class TwoBankSparseSdpaPerfCase:
         def prepare():
             self.reset_history()
             if not initial:
-                self.window.transfer(self.metadata, layer - self.config.loop_first_layer, mode.RESTORE)
+                self.window.restore(self.metadata, layer - self.config.loop_first_layer)
 
         def step():
             if entry is not None:
@@ -653,7 +656,11 @@ class TwoBankSparseSdpaPerfCase:
             patch.object(index, "joint_for", recording_joint_for),
             patch.object(index, "start_chunk", wraps=index.start_chunk) as start_chunk,
             patch.object(index, "workspace_metadata", wraps=index.workspace_metadata) as writer,
-            patch.object(self.window, "transfer", wraps=self.window.transfer) as transfer,
+            patch.object(
+                ttnn.experimental,
+                "transfer_sliding_window_kv_cache",
+                wraps=ttnn.experimental.transfer_sliding_window_kv_cache,
+            ) as transfer,
         ):
             result = step()
         ttnn.synchronize_device(self.mesh)
@@ -661,13 +668,18 @@ class TwoBankSparseSdpaPerfCase:
         local = layer - self.config.loop_first_layer
         expected = [(local, mode.RESTORE)] if role == "first_full" else []
         expected.append((local, mode.SAVE if role == "shared_last" else mode.SAVE_RESTORE))
-        assert [call.args[1:] for call in transfer.call_args_list] == expected, role
+        assert [(call.kwargs["layer"], call.kwargs["mode"]) for call in transfer.call_args_list] == expected, role
         assert writer.call_count == int(role == "first_full"), role
         assert start_chunk.call_count == int(role == "first_full"), f"{role}: {start_chunk.call_count} chunk starts"
         print(f"production path {role} (layer {layer}): sends {parts}, joint list built {built}")
         assert (parts, built) == want, f"{role}: got {(parts, built)}, expected {want}"
 
         return result
+
+    def get_sliding_window_cache(self, mla: TtGlm54LoopMLA) -> SlidingWindowCache:
+        if self.window is None:
+            self.window = SlidingWindowCache(mla)
+        return self.window
 
     def attach(self, controller) -> None:
         """Register MLA Blocks that switch sub-device managers during a pre-send."""

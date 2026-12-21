@@ -20,7 +20,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import (
     window_config,
     window_state,
 )
-from models.demos.deepseek_v3_d_p.tt.mla.two_bank import WINDOW_FORMATS
+from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import get_num_dram_banks, init_mla_kv_cache
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import require_high_power
