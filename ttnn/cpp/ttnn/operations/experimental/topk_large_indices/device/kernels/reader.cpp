@@ -623,11 +623,8 @@ void kernel_main() {
                 const uint32_t length = row_lengths[row];
                 const uint32_t stop = active_chunk_bytes / element_bytes;
                 if (length < first + stop) {
-                    auto* data = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(input_cb.get_write_ptr());
-                    for (uint32_t i = length > first ? length - first : 0; i < stop; ++i) {
-                        data[i] = neginf_bf16;
-                    }
-                    topk_two_level::wait_l1_store(reinterpret_cast<uint32_t>(&data[(stop - 1) & ~1u]));
+                    const uint32_t start = length > first ? length - first : 0;
+                    topk_two_level::wait_l1_store(fill_neginf(input_cb.get_write_ptr() + 2 * start, stop - start));
                 }
             }
             input_cb.push_back(tiles_per_chunk);

@@ -2266,12 +2266,33 @@ def test_topk_large_indices_query_positions(device, k, expect_error):
     def query(values):
         return ttnn.from_torch(torch.tensor([values]), dtype=ttnn.uint32, device=device)
 
-    a, b = query(positions), query(positions[::-1])
-    for pos, values in ((a, positions), (b, positions[::-1])):
-        actual = ttnn.experimental.topk_large_indices(data, k=k, query_positions=pos, key_compression_ratio=2)
-        got = ttnn.to_torch(actual).long()
+    def select(metadata):
+        return ttnn.experimental.topk_large_indices(data, k=k, query_positions=metadata, key_compression_ratio=2)
+
+    def check(actual, values):
+        got = ttnn.to_torch(actual, dtype=torch.uint32).long()
         for row, p, ids in zip(scores, values, got, strict=True):
             assert_topk_exact(row, ids, 0 if p == pad else (p + 1) // 2, k=k)
+
+    device.enable_program_cache()
+    empty = [pad] * len(positions)
+    a, b = query(positions), query(empty)
+    check(select(a), positions)
+    entries = device.num_program_cache_entries()
+    check(select(b), empty)
+    assert entries > 0 and device.num_program_cache_entries() == entries
+
+    trace = ttnn.begin_trace_capture(device, cq_id=0)
+    traced = select(b)
+    ttnn.end_trace_capture(device, trace, cq_id=0)
+    try:
+        for values in (empty, positions[::-1], list(range(len(positions)))):
+            host = ttnn.from_torch(torch.tensor([values]), dtype=ttnn.uint32)
+            ttnn.copy_host_to_device_tensor(host, b)
+            ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
+            check(traced, values)
+    finally:
+        ttnn.release_trace(device, trace)
     with expect_error(RuntimeError, "query_positions cannot be combined"):
         ttnn.experimental.topk_large_indices(data, k=k, query_positions=a, valid_length=1)
     with expect_error(RuntimeError, "one packed row"):
