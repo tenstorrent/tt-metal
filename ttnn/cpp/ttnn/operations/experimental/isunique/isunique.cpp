@@ -27,7 +27,6 @@ Tensor isunique(
             dtype == DataType::UINT32 || dtype == DataType::UINT16 || dtype == DataType::UINT8,
         "isunique: input dtype must be BFLOAT16, FLOAT32, INT32, UINT32, UINT16 or UINT8, got {}",
         enchantum::to_string(dtype));
-    TT_FATAL(!input.is_sharded(), "isunique: sharded input is not supported");
     if (input.layout() == Layout::TILE) {
         // to_layout(ROW_MAJOR) gives wrong values or fails for other tile shapes.
         const auto& tile = input.tensor_spec().tile();
@@ -49,8 +48,12 @@ Tensor isunique(
     }
 
     const Tensor row_major = input.layout() == Layout::ROW_MAJOR ? input : ttnn::to_layout(input, Layout::ROW_MAJOR);
+    // The input's shard spec does not fit the reduced output shape.
+    const auto input_memory_config = input.is_sharded()
+                                         ? MemoryConfig{TensorMemoryLayout::INTERLEAVED, input.memory_config().buffer_type()}
+                                         : input.memory_config();
     const auto output_memory_config =
-        memory_config.value_or(out.has_value() ? out->memory_config() : input.memory_config());
+        memory_config.value_or(out.has_value() ? out->memory_config() : input_memory_config);
     return prim::isunique(row_major, normalized_dim, keepdim, output_memory_config, out);
 }
 

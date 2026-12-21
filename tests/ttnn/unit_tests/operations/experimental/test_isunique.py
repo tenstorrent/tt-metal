@@ -80,8 +80,10 @@ def make_input(shape, dim, dtype, seed=0):
     return out.reshape(shape) if dim is None else out.movedim(-1, work_dim).contiguous()
 
 
-def run(x, dtype, device, dim, keepdim=False, layout=ttnn.ROW_MAJOR_LAYOUT, **kwargs):
-    x_tt = ttnn.from_torch(x.to(TORCH_DTYPE[dtype]), dtype=dtype, layout=layout, device=device)
+def run(x, dtype, device, dim, keepdim=False, layout=ttnn.ROW_MAJOR_LAYOUT, input_memory_config=None, **kwargs):
+    x_tt = ttnn.from_torch(
+        x.to(TORCH_DTYPE[dtype]), dtype=dtype, layout=layout, device=device, memory_config=input_memory_config
+    )
     out = ttnn.experimental.isunique(x_tt, dim, keepdim=keepdim, **kwargs)
     return out
 
@@ -145,14 +147,80 @@ def test_isunique_signed_zero_and_nan(dtype, transpose, device):
     check(run(x, dtype, device, dim), torch.tensor([False, True, True, False, True]))
 
 
+@pytest.mark.parametrize("memory_config", [ttnn.DRAM_MEMORY_CONFIG, ttnn.L1_MEMORY_CONFIG], ids=["dram", "l1"])
 @pytest.mark.parametrize("dtype, element_size", [(ttnn.int32, 4), (ttnn.float32, 4)])
-def test_isunique_duplicate_in_another_chunk(dtype, element_size, device):
+def test_isunique_duplicate_in_another_chunk(dtype, element_size, memory_config, device):
     # One comparison buffer holds 64 KB of values, so these rows span two buffers.
     k = 64 * 1024 // element_size + 100
     pool = value_pool(dtype, include_subnormals=True)
     x = pool[torch.randperm(len(pool), generator=torch.Generator().manual_seed(1))[:k]].repeat(2, 1)
     x[1, k - 50] = x[1, 5]
-    check(run(x, dtype, device, -1), torch.tensor([True, False]))
+    check(run(x, dtype, device, -1, input_memory_config=memory_config), torch.tensor([True, False]))
+
+
+def core_range(x, y):
+    return ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(x - 1, y - 1))})
+
+
+def legacy_sharded(layout, grid, shard_shape, buffer_type=ttnn.BufferType.L1):
+    spec = ttnn.ShardSpec(grid, shard_shape, ttnn.ShardOrientation.ROW_MAJOR)
+    return ttnn.MemoryConfig(layout, buffer_type, spec)
+
+
+def nd_sharded(grid, shard_shape, buffer_type=ttnn.BufferType.L1):
+    return ttnn.MemoryConfig(buffer_type, ttnn.NdShardSpec(ttnn.Shape(shard_shape), grid))
+
+
+HEIGHT, WIDTH, BLOCK = (
+    ttnn.TensorMemoryLayout.HEIGHT_SHARDED,
+    ttnn.TensorMemoryLayout.WIDTH_SHARDED,
+    ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+)
+DRAM = ttnn.BufferType.DRAM
+
+# (shape, memory config); uneven cases leave a partial last shard, and width/block/ND then pad the last dim.
+SHARDED_INPUTS = {
+    "height": ((64, 64), legacy_sharded(HEIGHT, core_range(4, 1), [16, 64])),
+    "height_uneven": ((60, 64), legacy_sharded(HEIGHT, core_range(4, 1), [16, 64])),
+    "height_dram": ((64, 64), legacy_sharded(HEIGHT, core_range(4, 1), [16, 64], DRAM)),
+    "width": ((32, 256), legacy_sharded(WIDTH, core_range(4, 1), [32, 64])),
+    "width_uneven": ((32, 250), legacy_sharded(WIDTH, core_range(4, 1), [32, 64])),
+    "width_narrow": ((32, 40), legacy_sharded(WIDTH, core_range(4, 1), [32, 10])),
+    "width_dram": ((32, 256), legacy_sharded(WIDTH, core_range(4, 1), [32, 64], DRAM)),
+    "block": ((64, 256), legacy_sharded(BLOCK, core_range(4, 2), [32, 64])),
+    "block_uneven": ((60, 250), legacy_sharded(BLOCK, core_range(4, 2), [32, 64])),
+    "nd": ((2, 30, 100), nd_sharded(core_range(4, 2), [1, 16, 32])),
+    "nd_dram": ((2, 30, 100), nd_sharded(core_range(6, 1), [1, 16, 32], DRAM)),
+}
+
+
+@pytest.mark.parametrize("dtype", [ttnn.int32, ttnn.bfloat16, ttnn.uint8])
+@pytest.mark.parametrize("dim", [None, 0, -1])
+@pytest.mark.parametrize("case", list(SHARDED_INPUTS))
+def test_isunique_sharded_input(case, dim, dtype, device):
+    shape, memory_config = SHARDED_INPUTS[case]
+    x = make_input(shape, dim, dtype)
+    out = run(x, dtype, device, dim, input_memory_config=memory_config)
+    assert out.memory_config().memory_layout == ttnn.TensorMemoryLayout.INTERLEAVED
+    assert out.memory_config().buffer_type == memory_config.buffer_type
+    check(out, reference(x, dim, False))
+
+
+@pytest.mark.parametrize("dim", [None, 0, -1])
+@pytest.mark.parametrize(
+    "shape, memory_config",
+    [
+        ((64, 64), legacy_sharded(HEIGHT, core_range(2, 1), [32, 64])),
+        ((32, 256), legacy_sharded(WIDTH, core_range(4, 1), [32, 64])),
+        ((64, 256), legacy_sharded(BLOCK, core_range(4, 2), [32, 64])),
+        ((2, 64, 96), nd_sharded(core_range(4, 2), [1, 32, 32])),
+    ],
+    ids=["height", "width", "block", "nd"],
+)
+def test_isunique_sharded_tile_input(shape, memory_config, dim, device):
+    x = make_input(shape, dim, ttnn.int32)
+    out = run(x, ttnn.int32, device, dim, layout=ttnn.TILE_LAYOUT, input_memory_config=memory_config)
+    check(out, reference(x, dim, False))
 
 
 @pytest.mark.parametrize(
@@ -253,18 +321,3 @@ def test_isunique_rejects_dim_out_of_range(dim, device, expect_error):
     )
     with expect_error(RuntimeError, "isunique: dim .* out of range"):
         ttnn.experimental.isunique(x, dim)
-
-
-def test_isunique_rejects_sharded_input(device, expect_error):
-    memory_config = ttnn.create_sharded_memory_config(
-        (32, 32), ttnn.CoreGrid(y=1, x=1), ttnn.ShardStrategy.HEIGHT, use_height_and_width_as_shard_shape=True
-    )
-    x = ttnn.from_torch(
-        torch.zeros(32, 32, dtype=torch.int64),
-        dtype=ttnn.int32,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=device,
-        memory_config=memory_config,
-    )
-    with expect_error(RuntimeError, "isunique: sharded input is not supported"):
-        ttnn.experimental.isunique(x, 1)

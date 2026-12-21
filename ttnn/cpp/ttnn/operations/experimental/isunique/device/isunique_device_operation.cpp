@@ -7,6 +7,8 @@
 #include <enchantum/enchantum.hpp>
 #include "ttnn/device_operation.hpp"
 
+#include <algorithm>
+
 namespace ttnn::experimental::prim {
 
 namespace {
@@ -37,6 +39,20 @@ Shape output_shape(const Shape& input_shape, std::optional<int32_t> dim, bool ke
     return Shape(dims);
 }
 
+// Row-major width, block and ND sharding pad the last dim up to a whole number of shards.
+bool is_padded_in_last_dim_only(const Shape& logical, const Shape& padded) {
+    const auto dim_or_one = [](const Shape& shape, int i) {
+        return -i <= static_cast<int>(shape.rank()) ? shape[i] : 1u;
+    };
+    const int rank = static_cast<int>(std::max(logical.rank(), padded.rank()));
+    for (int i = -rank; i < -1; ++i) {
+        if (dim_or_one(logical, i) != dim_or_one(padded, i)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 }  // namespace
 
 void IsUniqueDeviceOperation::validate_on_program_cache_miss(
@@ -50,10 +66,9 @@ void IsUniqueDeviceOperation::validate_on_program_cache_miss(
         "isunique: input dtype must be BFLOAT16, FLOAT32, INT32, UINT32, UINT16 or UINT8, got {}",
         enchantum::to_string(input.dtype()));
     TT_FATAL(input.layout() == Layout::ROW_MAJOR, "isunique: device operation expects a ROW_MAJOR input");
-    TT_FATAL(!input.is_sharded(), "isunique: sharded input is not supported");
     TT_FATAL(
-        input.logical_shape().volume() == input.padded_shape().volume(),
-        "isunique: input must not be padded, logical shape {} padded shape {}",
+        is_padded_in_last_dim_only(input.logical_shape(), input.padded_shape()),
+        "isunique: input may be padded only in the last dim, logical shape {} padded shape {}",
         input.logical_shape(),
         input.padded_shape());
     TT_FATAL(!args.output_memory_config.is_sharded(), "isunique: sharded output is not supported");

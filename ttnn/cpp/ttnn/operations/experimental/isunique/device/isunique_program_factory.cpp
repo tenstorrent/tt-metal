@@ -56,8 +56,8 @@ ProgramDescriptor IsUniqueProgramFactory::create_descriptor(
     const uint32_t elem = input.element_size();
     const uint32_t align = std::max(hal::get_dram_alignment(), hal::get_l1_alignment());
 
-    // The input is viewed as [outer, K, M, W] over row-major pages of W values. Row mode checks K consecutive values
-    // of the flattened input per flag; column mode checks, for each (outer, m, w), the K values strided M pages apart.
+    // The input is viewed as [outer, K, M, W] over rows of W values. Row mode checks K consecutive values
+    // of the flattened input per flag; column mode checks, for each (outer, m, w), the K values strided M rows apart.
     const uint32_t in_w = rank == 0 ? 1 : in_shape[-1];
     const bool row_mode = !args.dim.has_value() || rank == 0 || static_cast<uint32_t>(*args.dim) == rank - 1;
     uint32_t k = 0;
@@ -77,7 +77,7 @@ ProgramDescriptor IsUniqueProgramFactory::create_descriptor(
     const uint32_t segments_per_page = tt::div_up(out_w, SEGMENT);
     const uint32_t num_units = out_pages * segments_per_page;
 
-    // Row mode: chunk = values per comparison buffer. Column mode: chunk = input pages per buffer, each a slot of
+    // Row mode: chunk = values per comparison buffer. Column mode: chunk = input rows per buffer, each a slot of
     // block_stride bytes holding one segment of SEGMENT columns.
     uint32_t chunk = 0;
     uint32_t block_stride = 0;
@@ -91,11 +91,17 @@ ProgramDescriptor IsUniqueProgramFactory::create_descriptor(
         block_stride = tt::round_up(SEGMENT * elem, align);
         chunk = std::clamp(k, 1u, CHUNK_BYTES / block_stride);
         chunk_buffer_bytes = chunk * block_stride + align;
+        staging_bytes = SEGMENT * elem + 2 * align;
     }
     const uint32_t output_page_bytes = SEGMENT * sizeof(uint32_t) + align;
 
     auto* input_buffer = input.buffer();
     auto* output_buffer = output_tensor.buffer();
+
+    // A row-major page holds one row, or one shard width of a row; the padded row is a whole number of pages.
+    const uint32_t in_page_w = static_cast<uint32_t>(input_buffer->page_size()) / elem;
+    const uint32_t in_padded_w = rank == 0 ? 1 : input.padded_shape()[-1];
+    const uint32_t in_pages_per_row = in_padded_w / in_page_w;
 
     auto* device = input.device();
     const auto grid = device->compute_with_storage_grid_size();
@@ -122,7 +128,9 @@ ProgramDescriptor IsUniqueProgramFactory::create_descriptor(
         SEGMENT,
         chunk,
         block_stride,
-        align};
+        align,
+        in_page_w,
+        in_pages_per_row};
     TensorAccessorArgs(*input_buffer).append_to(compile_time_args);
     TensorAccessorArgs(*output_buffer).append_to(compile_time_args);
 
