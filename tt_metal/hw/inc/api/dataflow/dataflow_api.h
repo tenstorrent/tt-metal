@@ -1618,6 +1618,7 @@ FORCE_INLINE void noc_async_write_page(
  * | s                          | TensorAccessor object                            | TensorAccessor | Any TensorAccessor object, refer to \a tensor_accessor.h | True     |
  * | dst_local_l1_addr          | Destination address in local L1 memory           | uint32_t       | 0..1MB                                                   | True     |
  * | noc                        | Which NOC to use for the transaction             | uint8_t        | 0 or 1                                                   | False    |
+ * | DSpec (template parameter) | DistributionSpec type                            | typename       | Deduced from s                                           | False    |
  */
 // clang-format on
 template <typename DSpec>
