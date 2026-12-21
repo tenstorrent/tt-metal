@@ -191,6 +191,14 @@ ones this package applies (the ops' arguments):
                       every core (no per-block rotation; amm_rm.h AMM_RM_NOROT): the probe's A / B only
   WREQ=0              C++ (NAT25, DESIGN.md 2.99.4): the TDP activity without the DRAM write requests' term
                       (clk::k_wreq): the A / B only
+  RM_LINK=0           C++ (NAT22 / NAT26, DESIGN.md 2.99.5): a 2D row-major output priced as before the link price
+                      (NAT21's busiest-GDDR-bank term, no NoC1 link term): the A / B only
+  2D_SPLIT_ASC=1      C++ (NAT26, DESIGN.md 2.99.5): a two-part 2D M split kept in the walk's order (smaller part
+                      first) instead of larger first: the A / B only
+  HIFI1X1=0           C++ (NAT26, DESIGN.md 2.99.5): a 2D 1x1 subblock at HiFi2 / HiFi4 priced by MB-1a's table (before
+                      the unpack-chain form with the activation's re-unpack): the A / B only
+  BIAS_SER=0          C++ (NAT26, DESIGN.md 2.99.5): the 2D fused bias pass priced as overlapping the later subblocks'
+                      matmuls (before: not serial on the math path): the A / B only
   2D_ILREQ=0          C++ (NAT23, DESIGN.md 2.99.3): a 2D weight read tile by tile (il, natural-order natw) priced with
                       the strip request chain (C_REQ1_ALONE per request) instead of its issue chain (A / B only)
   2D_RMU=A:B          C++ (NAT23 probe, DESIGN.md 2.99.3): a 2D row-major output's untilize per subblock row priced as A
@@ -258,7 +266,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "RM_LINK", "2D_SPLIT_ASC", "HIFI1X1", "BIAS_SER", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R"})
 
 
 def _check(names, where):
