@@ -376,10 +376,7 @@ void kernel_main() {
                 }
 #endif
             } else {
-#ifdef TRISC_MATH
-                // LLK direct: tile_regs_acquire, by its LLK name beside the post above.
-                _llk_math_wait_for_dest_available_();
-#endif
+                tile_regs_acquire();
             }
             // The bias row of each of the pass's channel tiles, broadcast down the 32 rows of its accumulators of every
             // tile-row (and in a spread pass of the half row, where the NEO has that channel tile of it): an exact

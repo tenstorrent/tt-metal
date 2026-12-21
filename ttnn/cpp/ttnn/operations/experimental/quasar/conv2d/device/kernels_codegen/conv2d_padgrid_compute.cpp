@@ -359,7 +359,7 @@ void kernel_main() {
                 4,
             static_cast<uint32_t>(pack_dst_format[get_output_id(dfb::cb_out_tiles)]))));
         for (uint32_t y0 = neo; y0 < shard_tile_rows; y0 += C * batch) {
-            MATH((llk_math_wait_for_dest_available()));
+            tile_regs_acquire();
             _llk_tile_regs_borrow_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
             for (uint32_t b = 0; b < batch; ++b) {
                 const uint32_t y = y0 + b * C;
@@ -370,8 +370,8 @@ void kernel_main() {
                 }
             }
             _llk_tile_regs_return_<ckernel::DstClient::MATH, ckernel::DstClient::UNPACK>();
-            MATH((llk_math_dest_section_done<DST_ACCUM_MODE>()));
-            PACK((llk_packer_wait_for_math_done()));
+            tile_regs_commit();
+            tile_regs_wait();
             for (uint32_t b = 0; b < batch; ++b) {
                 const uint32_t y = y0 + b * C;
                 if (y < shard_tile_rows) {
@@ -379,7 +379,7 @@ void kernel_main() {
                     PACK((_llk_pack_untilize_(b * C_in_t, y * 32 * C_in_t, ckernel::DEFAULT_TENSOR_SHAPE)));
                 }
             }
-            PACK((llk_pack_dest_section_done<DST_ACCUM_MODE>()));
+            tile_regs_release();
         }
 #ifdef TRISC_PACK
         {
