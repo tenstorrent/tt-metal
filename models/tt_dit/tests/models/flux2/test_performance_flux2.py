@@ -15,12 +15,11 @@ from models.perf.benchmarking_utils import BenchmarkData, BenchmarkProfiler
 from models.tt_dit.pipelines.events import profiler_event_callback
 
 from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
-from ....utils.test import REQ_EXACT, create_fabric_router_config, preset_row
+from ....utils.test import REQ_EXACT, preset_row
 
 # The Galaxy rows send 8 KB packets: the Blackhole base already does, and on Wormhole, whose packets are smaller,
 # the rows skip.
-_GLX_8K = {**REQ_EXACT, "fabric_router_config": create_fabric_router_config()}
-_RING = {"topology": ttnn.Topology.Ring}
+_BH_ONLY = pytest.mark.skipif(not is_blackhole(), reason="Blackhole-only mesh configuration")
 
 NUM_INFERENCE_STEPS = 50
 NUM_PERF_RUNS = 3
@@ -78,11 +77,23 @@ _STEP_TO_METRIC = {
             device=REQ_EXACT,
             config={"sp": (2, 0), "tp": (4, 1), "vae_tp": (4, 1), "vae_h_axis": 0, "num_links": 2},
         ),
-        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K),
-        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K, config=_RING),
+        preset_row(Flux2Pipeline, (4, 8), device=REQ_EXACT, marks=[_BH_ONLY]),
+        preset_row(Flux2Pipeline, (4, 8), device=REQ_EXACT, config={"topology": ttnn.Topology.Ring}, marks=[_BH_ONLY]),
         # Sequence parallel on mesh axis 1 and tensor parallel on axis 0, the preset's axes swapped.
-        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K, config={**_RING, "sp": (8, 1), "tp": (4, 0)}),
-        preset_row(Flux2Pipeline, (4, 8), device=_GLX_8K, config={**_RING, "is_fsdp": True}),
+        preset_row(
+            Flux2Pipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            config={"topology": ttnn.Topology.Ring, "sp": (8, 1), "tp": (4, 0)},
+            marks=[_BH_ONLY],
+        ),
+        preset_row(
+            Flux2Pipeline,
+            (4, 8),
+            device=REQ_EXACT,
+            config={"topology": ttnn.Topology.Ring, "is_fsdp": True},
+            marks=[_BH_ONLY],
+        ),
     ],
     ids=[
         "bh_qb",
