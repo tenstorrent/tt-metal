@@ -38,6 +38,7 @@ from ttml.formats import (
 from ._spec import (
     HF_FLOAT_DTYPES,
     HfLoadPlan,
+    HfSpec,
     HfSpecLike,
     check_fused_layout,
     check_spec_kind,
@@ -340,6 +341,81 @@ def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
     )
 
 
+def _validate_checkpoint_sources(
+    ckpt: HfCheckpoint,
+    rules: Sequence[WeightRule],
+    source: Callable[[str], str | None],
+    *,
+    target_slices: Mapping[str, int] = (),
+    tied_embeddings: tuple[str, str] | None = None,
+) -> dict[str, str]:
+    """Validate that *ckpt* holds every float tensor required by *rules* with matching shape (and tied-embedding
+    equality when *tied_embeddings* is set), returning the resolved ``{hf_name: checkpoint_key}`` map."""
+    resolved_sources = _check_missing_sources(rules, source, tied_embeddings=tied_embeddings)
+    for rule in rules:
+        for ref in rule.target.tensors:
+            src = resolved_sources[ref.name]
+            _check_stored_dtype(src, ckpt.dtype(src), _DEFAULT_ALLOWED_DTYPES)
+            shape = ckpt.shape(src)
+            if ref.name in target_slices:
+                n_rows = target_slices[ref.name]
+                if len(shape) != 2 or shape[0] < n_rows or shape[1] != ref.shape[1]:
+                    raise RuntimeError(
+                        f"{src}: has shape {list(shape)}; " f"the model's config implies [>= {n_rows}, {ref.shape[1]}]"
+                    )
+            elif shape != ref.shape:
+                raise RuntimeError(f"{src}: has shape {list(shape)}; the model's config implies {list(ref.shape)}")
+    if tied_embeddings is not None:
+        _check_tied_embeddings(ckpt, rules, tied_embeddings, source=source)
+    return resolved_sources
+
+
+def check(directory: PathLike | HfCheckpoint, spec: HfSpec) -> None:
+    """Validate on the host (with no device) that *directory* holds every float tensor *spec* requires with matching
+    shapes, aliases, ``prepare_load`` plans, and tied-embedding equality."""
+    if not isinstance(spec, HfSpec):
+        raise TypeError(f"spec must be an HfSpec, got {type(spec).__name__}")
+    with ExitStack() as stack:
+        ckpt = (
+            directory
+            if isinstance(directory, HfCheckpoint)
+            else stack.enter_context(HfCheckpoint(directory, spec.canonical_name))
+        )
+        active_rules = spec.rules
+        plan_aliases: Mapping[str, str] = {}
+        plan_slices: tuple[str, ...] = ()
+        if spec.prepare_load is not None:
+            load_plan = spec.prepare_load(ckpt, frozenset(spec.ttml_names), spec)
+            if load_plan is not None:
+                if not isinstance(load_plan, HfLoadPlan):
+                    raise TypeError(f"prepare_load must return an HfLoadPlan or None, got {type(load_plan).__name__}")
+                if load_plan.rules is not None:
+                    active_rules = load_plan.rules
+                plan_aliases = load_plan.aliases
+                plan_slices = tuple(load_plan.slice_rows)
+        merged_aliases = {**spec.aliases, **plan_aliases}
+        ttml_to_rule = {ref.name: rule for rule in active_rules for ref in rule.ttml.tensors}
+        target_slices: dict[str, int] = {}
+        for name in plan_slices:
+            if name in ttml_to_rule:
+                target_ref = ttml_to_rule[name].target.tensors[0]
+                target_slices[target_ref.name] = target_ref.shape[0]
+
+        def source(name: str) -> str | None:
+            if name in ckpt.names:
+                return name
+            alias = merged_aliases.get(name)
+            return alias if alias in ckpt.names else None
+
+        _validate_checkpoint_sources(
+            ckpt,
+            active_rules,
+            source,
+            target_slices=target_slices,
+            tied_embeddings=spec.tied_embeddings,
+        )
+
+
 def load(
     model: Any,
     directory: PathLike | HfCheckpoint,
@@ -475,28 +551,14 @@ def load(
             alias = merged_aliases.get(name)
             return alias if alias in ckpt.names else None
 
-        resolved_sources = _check_missing_sources(active_rules, source, tied_embeddings=resolved.tied_embeddings)
-
-        # Map target tensor name -> spec rows when its 1-to-1 TTML parameter requests row slicing.
         target_slices = {ttml_to_rule[name][0].target.tensors[0].name: n_rows for name, n_rows in row_slices.items()}
-
-        for rule in active_rules:
-            for ref in rule.target.tensors:
-                src = resolved_sources[ref.name]
-                _check_stored_dtype(src, ckpt.dtype(src), _DEFAULT_ALLOWED_DTYPES)
-                shape = ckpt.shape(src)
-                if ref.name in target_slices:
-                    n_rows = target_slices[ref.name]
-                    if len(shape) != 2 or shape[0] < n_rows or shape[1] != ref.shape[1]:
-                        raise RuntimeError(
-                            f"{src}: has shape {list(shape)}; "
-                            f"the model's config implies [>= {n_rows}, {ref.shape[1]}]"
-                        )
-                elif shape != ref.shape:
-                    raise RuntimeError(f"{src}: has shape {list(shape)}; the model's config implies {list(ref.shape)}")
-
-        if resolved.tied_embeddings is not None:
-            _check_tied_embeddings(ckpt, active_rules, resolved.tied_embeddings, source=source)
+        resolved_sources = _validate_checkpoint_sources(
+            ckpt,
+            active_rules,
+            source,
+            target_slices=target_slices,
+            tied_embeddings=resolved.tied_embeddings,
+        )
 
         agreement_state = (
             ckpt._directory,

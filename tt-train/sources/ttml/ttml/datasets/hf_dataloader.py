@@ -146,6 +146,8 @@ def sft_collate_fn(
         max_seq_len,
     )
     if pad_to is not None:
+        if pad_to <= 0:
+            raise ValueError(f"sft_collate_fn: pad_to must be positive, got {pad_to}")
         if pad_to > max_seq_len:
             raise ValueError(f"sft_collate_fn: pad_to={pad_to} is longer than max_seq_len={max_seq_len}")
         if pad_to < seq_len:
