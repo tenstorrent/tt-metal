@@ -46,7 +46,7 @@
 template <VectorMode vector_mode>
 constexpr uint32_t fpu_dst_index(uint32_t sfpu_dst_index) {
 #ifdef ARCH_QUASAR
-    return vector_mode == VectorMode::R ? 2 * sfpu_dst_index : sfpu_dst_index;
+    return (vector_mode == VectorMode::R) ? (2 * sfpu_dst_index) : sfpu_dst_index;
 #else
     return sfpu_dst_index;
 #endif
@@ -325,7 +325,7 @@ void reduce_c(
         tile_regs_acquire();
         reduce_init<pool_type, reduce_dim>(in0_dfb, scale_dfb, out_dfb);
         for (uint32_t j = 0; j < cols; j++) {
-            reduce_tile<pool_type, reduce_dim>(in0_dfb, scale_dfb, i * cols + j, 0, reduce_dst_idx);
+            reduce_tile<pool_type, reduce_dim>(in0_dfb, scale_dfb, (i * cols) + j, 0, reduce_dst_idx);
         }
         reduce_uninit();
         if (do_eltwise_max) {
@@ -502,7 +502,7 @@ void sub_exp_block_bcast_cols_inplace(
                 }
                 for (uint32_t j = 0; j < dst_tiles; ++j) {
                     pack_tile<true>(j, dfb_reduce.get_id(), i);
-                    if (u == 0 && j == 0) {
+                    if ((u == 0) && (j == 0)) {
                         // If this was the first tile of a row, start accumulating
                         PACK((llk_pack_reconfig_l1_acc(1)));
                     }
@@ -978,7 +978,8 @@ void correction_block(
     constexpr uint32_t dst_reg_4 = 4;  // worker_sum in the five-tile layout
     // #56171: FP32 half-sync only has slots 0..3. Reuse the cur_max output
     // slot for worker_sum, which the SFPU loads before writing cur_max.
-    constexpr uint32_t worker_sum_dst = (DST_ACCUM_MODE && DST_SYNC_MODE == DstSync::SyncHalf) ? dst_reg_2 : dst_reg_4;
+    constexpr uint32_t worker_sum_dst =
+        (DST_ACCUM_MODE && (DST_SYNC_MODE == DstSync::SyncHalf)) ? dst_reg_2 : dst_reg_4;
     static_assert(
         worker_sum_dst < compute_kernel_lib::DEST_AUTO_LIMIT,
         "correction_block DST layout exceeds DEST capacity for this sync/accum mode");
@@ -1489,7 +1490,7 @@ template <uint32_t dst_batch>
 void stamp_tile_range_l1_acc(
     uint32_t src_dfb, uint32_t src_tile_idx, uint32_t out_dfb, uint32_t out_offset, uint32_t count) {
     for (uint32_t base = 0; base < count; base += dst_batch) {
-        uint32_t batch = (count - base < dst_batch) ? (count - base) : dst_batch;
+        uint32_t batch = ((count - base) < dst_batch) ? (count - base) : dst_batch;
         tile_regs_acquire();
         for (uint32_t i = 0; i < batch; i++) {
             copy_tile(src_dfb, src_tile_idx, i);
@@ -1521,7 +1522,7 @@ void apply_padded_mask_lightweight_runtime(
 
     for (uint32_t row = 0; row < num_rows; row++) {
         stamp_tile_range_l1_acc<dst_batch>(
-            neginf_dfb, neginf_tile_idx, out_dfb, (row_base + row) * num_cols + start, num_padded);
+            neginf_dfb, neginf_tile_idx, out_dfb, ((row_base + row) * num_cols) + start, num_padded);
     }
 
     PACK((llk_pack_reconfig_l1_acc(0)));
@@ -1556,7 +1557,7 @@ void apply_partial_mask_lightweight(
         copy_tile(mask_dfb, partial_tile_idx, 0);
         tile_regs_commit();
         tile_regs_wait();
-        pack_tile<true>(0, out_dfb, (row_base + row) * num_cols + boundary_col);
+        pack_tile<true>(0, out_dfb, ((row_base + row) * num_cols) + boundary_col);
         tile_regs_release();
     }
 
@@ -1688,19 +1689,19 @@ struct LightweightMaskContext {
         out_boundary_col = 0;
         out_partial_tile_idx = 0;
 
-        if (ring_iter_needs_global_n_mask && k_chunk == global_n_mask_chunk_id) {
+        if (ring_iter_needs_global_n_mask && (k_chunk == global_n_mask_chunk_id)) {
             out_num_padded = global_n_padded_tiles;
             out_has_partial = (global_n_partial_col > 0);
             out_boundary_col = Sk_chunk_t - out_num_padded - (out_has_partial ? 1 : 0);
             out_partial_tile_idx = global_n_partial_tile_idx;
-        } else if (local_n_needs_masking && k_chunk == local_n_mask_chunk_id) {
+        } else if (local_n_needs_masking && (k_chunk == local_n_mask_chunk_id)) {
             out_num_padded = local_n_padded_tiles;
-        } else if (ring_iter_needs_joint_n_mask && (k_chunk - num_local_k_chunks) == joint_n_mask_chunk_id) {
+        } else if (ring_iter_needs_joint_n_mask && ((k_chunk - num_local_k_chunks) == joint_n_mask_chunk_id)) {
             out_num_padded = joint_n_padded_tiles;
             out_has_partial = (joint_l_partial_col > 0);
             out_boundary_col = Sk_chunk_t - out_num_padded - (out_has_partial ? 1 : 0);
             out_partial_tile_idx = joint_l_partial_tile_idx;
-        } else if (straddle_num_padded_tiles > 0 && k_chunk == straddle_mask_chunk_id) {
+        } else if ((straddle_num_padded_tiles > 0) && (k_chunk == straddle_mask_chunk_id)) {
             out_num_padded = straddle_num_padded_tiles;
         }
     }
@@ -2017,7 +2018,7 @@ void sdpa_inner_loop(
                 q_start_tile = q_chunk * Sq_chunk_t;
                 causal_k_limit = (q_start_tile + Sq_chunk_t + Sk_chunk_t - 1) / Sk_chunk_t;
             }
-            if (is_balanced && (q_chunk < q_num_chunks / 2)) {
+            if (is_balanced && (q_chunk < (q_num_chunks / 2))) {
                 continue;
             }
         }  // If ring attention
@@ -2065,7 +2066,7 @@ void sdpa_inner_loop(
                         kv_global_tile_for_local<true, 0, chunked_chunk_size_t, chunked_q_local_padded_Nt>(
                             ring_id, k_chunk * Sk_chunk_t);
                 } else {
-                    kv_global_start_tile = local_padded_Nt * ring_id + k_chunk * Sk_chunk_t;
+                    kv_global_start_tile = (local_padded_Nt * ring_id) + (k_chunk * Sk_chunk_t);
                 }
                 if (!kv_chunk_is_joint && (kv_global_start_tile >= logical_nt)) {
                     // This is a KV chunk on spatial input beyond the logical N, and not joint KV. Skip it.
@@ -2077,7 +2078,7 @@ void sdpa_inner_loop(
 
             // Chunked-prefill: never take this skip (local-frame causal_k_limit doesn't apply —
             // the diag stamp uses absolute coords every k_chunk instead).
-            if (sdpa_type == RING && !chunked_enabled && k_chunk >= causal_k_limit && is_causal) {
+            if ((sdpa_type == RING) && !chunked_enabled && (k_chunk >= causal_k_limit) && is_causal) {
                 dfb_k_in_obj.wait_front(k_chunk_tiles);
                 dfb_v_in_obj.wait_front(v_chunk_tiles);
                 // these bare wait_front->pop_front drains (this K/V chunk is skipped, no
@@ -2123,17 +2124,17 @@ void sdpa_inner_loop(
             bool apply_mask = false;
             bool needs_padding_mask =
                 (sdpa_type == RING) &&
-                ((ring_iter_needs_global_n_mask && k_chunk == global_n_mask_chunk_id) ||
-                 (local_n_needs_masking && k_chunk == local_n_mask_chunk_id) ||
-                 (ring_iter_needs_joint_n_mask && (k_chunk - num_local_k_chunks) == joint_n_mask_chunk_id) ||
-                 (lw_mask.straddle_num_padded_tiles > 0 && k_chunk == lw_mask.straddle_mask_chunk_id));
-            if (sdpa_type == RING && !is_causal) {
+                ((ring_iter_needs_global_n_mask && (k_chunk == global_n_mask_chunk_id)) ||
+                 (local_n_needs_masking && (k_chunk == local_n_mask_chunk_id)) ||
+                 (ring_iter_needs_joint_n_mask && ((k_chunk - num_local_k_chunks) == joint_n_mask_chunk_id)) ||
+                 ((lw_mask.straddle_num_padded_tiles > 0) && (k_chunk == lw_mask.straddle_mask_chunk_id)));
+            if ((sdpa_type == RING) && !is_causal) {
                 apply_mask = needs_padding_mask;
-            } else if (is_causal || sliding_window_size > 0) {
+            } else if (is_causal || (sliding_window_size > 0)) {
                 // Chunked-prefill (RING): use abs K so the causal-overlap test matches the diag stamp's frame.
                 uint32_t k_low_idx;
                 uint32_t k_high_idx;
-                if constexpr (sdpa_type == RING && chunked_enabled) {
+                if constexpr ((sdpa_type == RING) && chunked_enabled) {
                     k_low_idx = kv_global_start_tile;
                     k_high_idx = k_low_idx + Sk_chunk_t;
                     // Straddle: chunk crosses a per-chunk slab boundary in the local cache. The
@@ -2142,8 +2143,8 @@ void sdpa_inner_loop(
                     if (chunked_q_local_padded_Nt > 0) {
                         const uint32_t local_start = k_chunk * Sk_chunk_t;
                         const uint32_t slab_end_local =
-                            (local_start / chunked_q_local_padded_Nt + 1) * chunked_q_local_padded_Nt;
-                        if (local_start + Sk_chunk_t > slab_end_local) {
+                            ((local_start / chunked_q_local_padded_Nt) + 1) * chunked_q_local_padded_Nt;
+                        if ((local_start + Sk_chunk_t) > slab_end_local) {
                             k_high_idx += (chunked_chunk_size_t - chunked_q_local_padded_Nt);
                         }
                     }
@@ -2157,7 +2158,7 @@ void sdpa_inner_loop(
                 apply_mask = true;
             } else if constexpr (use_padded_mask) {
                 // Apply mask only on the last K chunk
-                apply_mask = (k_chunk == iter_k_chunk_end - 1);
+                apply_mask = (k_chunk == (iter_k_chunk_end - 1));
             } else if constexpr (use_joint_mask) {
                 // Apply mask for specific chunk combinations
                 apply_mask = (k_chunk == mask_chunk_0) || (k_chunk == mask_chunk_1);
@@ -2187,7 +2188,7 @@ void sdpa_inner_loop(
                     uint32_t k_start_tile_for_mask;
                     uint32_t lw_straddle_col = 0;
                     uint32_t lw_straddle_jump = 0;
-                    if constexpr (sdpa_type == RING && chunked_enabled) {
+                    if constexpr ((sdpa_type == RING) && chunked_enabled) {
                         k_start_tile_for_mask = kv_global_start_tile;
                         // Chunked-prefill straddle: a K-chunk can begin in one per-chunk K
                         // region and end in the next when k_chunk_size does not divide
@@ -2199,8 +2200,8 @@ void sdpa_inner_loop(
                         if (chunked_q_local_padded_Nt > 0) {
                             const uint32_t local_start = k_chunk * Sk_chunk_t;
                             const uint32_t slab_end_local =
-                                (local_start / chunked_q_local_padded_Nt + 1) * chunked_q_local_padded_Nt;
-                            if (local_start + Sk_chunk_t > slab_end_local) {
+                                ((local_start / chunked_q_local_padded_Nt) + 1) * chunked_q_local_padded_Nt;
+                            if ((local_start + Sk_chunk_t) > slab_end_local) {
                                 lw_straddle_col = slab_end_local - local_start;
                                 lw_straddle_jump = chunked_chunk_size_t - chunked_q_local_padded_Nt;
                             }
@@ -2459,7 +2460,7 @@ void sdpa_inner_loop(
 
         // When q_per_core == 1, Q is identical across ring iterations so we keep it
         // fronted in the DFB and only pop on the last iteration to avoid redundant DRAM re-reads.
-        if (q_per_core > 1 || is_last_ring_iter) {
+        if ((q_per_core > 1) || is_last_ring_iter) {
             dfb_q_in_obj.pop_front(q_chunk_tiles);
         }
 
@@ -2472,7 +2473,7 @@ void sdpa_inner_loop(
     }
 
     if constexpr (sdpa_type == RING) {
-        if (KV_chunks_processed_in_iter % 2 == 0) {
+        if ((KV_chunks_processed_in_iter % 2) == 0) {
             dfb_k_in_obj.wait_front(k_chunk_tiles);
             dfb_v_in_obj.wait_front(v_chunk_tiles);
             // bare wait_front->pop_front drains (nothing consumes these K/V tiles) would

@@ -73,7 +73,7 @@ private:
 
     template <typename U, typename Coefficient0, typename... OtherCoefficients>
     sfpi_inline static constexpr auto horner(U x, Coefficient0 coeff0, OtherCoefficients... other_coefficients) {
-        return coeff0 + x * horner(x, other_coefficients...);
+        return coeff0 + (x * horner(x, other_coefficients...));
     }
 
     // Even/odd split evaluated in y = x^2. Peels two coefficients per step (one even, one odd) and
@@ -97,8 +97,8 @@ private:
     sfpi_inline static constexpr auto split(
         U y, Coefficient0 coeff0, Coefficient1 coeff1, OtherCoefficients... other_coefficients) {
         auto rest = split(y, other_coefficients...);
-        auto even = coeff0 + y * rest.even;
-        auto odd = coeff1 + y * rest.odd;
+        auto even = coeff0 + (y * rest.even);
+        auto odd = coeff1 + (y * rest.odd);
         return EvenOdd<decltype(even), decltype(odd)>{even, odd};
     }
 
@@ -120,7 +120,7 @@ public:
             // P(x) = E(x^2) + x * O(x^2), with E and O evaluated as independent (interleavable) chains.
             U x2 = x * x;
             auto parts = split(x2, coefficients...);
-            return parts.even + x * parts.odd;
+            return parts.even + (x * parts.odd);
         } else {
             return horner(x, coefficients...);
         }

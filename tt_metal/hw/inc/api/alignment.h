@@ -19,7 +19,7 @@ __attribute__((always_inline)) constexpr auto div_up(A a, B b) noexcept -> std::
     const T quotient = numerator / denominator;
     const T remainder = numerator % denominator;
     if constexpr (std::is_signed_v<T>) {
-        return quotient + static_cast<T>(remainder != 0 && (remainder > 0) == (denominator > 0));
+        return quotient + static_cast<T>((remainder != 0) && ((remainder > 0) == (denominator > 0)));
     }
     return quotient + static_cast<T>(remainder != 0);
 }
@@ -32,4 +32,4 @@ __attribute__((always_inline)) constexpr uint32_t align(uint32_t addr, uint32_t 
     return div_up(addr, alignment) * alignment;
 }
 
-__attribute__((always_inline)) constexpr bool is_power_of_2(uint32_t n) { return (n != 0) && (n & (n - 1)) == 0; }
+__attribute__((always_inline)) constexpr bool is_power_of_2(uint32_t n) { return (n != 0) && ((n & (n - 1)) == 0); }

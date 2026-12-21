@@ -70,7 +70,7 @@ sfpi_inline sfpi::vFloat softplus_exp2_bf16(sfpi::vFloat y) {
         k = k - 1;
         f = f + 1.0f;
     }
-    v_endif;
+    v_endif
     sfpi::vFloat p =
         PolynomialEvaluator::eval(f, SOFTPLUS_BF16_P0, sfpi::vConstFloatPrgm1, SOFTPLUS_BF16_P2, SOFTPLUS_BF16_P3);
     return sfpi::setexp(p, k);
@@ -81,14 +81,14 @@ sfpi_inline sfpi::vFloat softplus_exp2_bf16(sfpi::vFloat y) {
 // instead of being clamped to 0. Returns beta_reciprocal * softplus(t), rounded to bf16.
 sfpi_inline sfpi::vFloat softplus_bf16_eval(sfpi::vFloat t, const float beta_reciprocal) {
     sfpi::vFloat a = sfpi::setsgn(t, 0);
-    sfpi::vFloat y = a * sfpi::vConstFloatPrgm0 + SOFTPLUS_BF16_EXP_BIAS;
+    sfpi::vFloat y = (a * sfpi::vConstFloatPrgm0) + SOFTPLUS_BF16_EXP_BIAS;
     sfpi::vFloat sp = sfpi::max(t, 0.0f);
     y = sfpi::max(y, 0.0f);
     sfpi::vFloat u = softplus_exp2_bf16(y);
     sfpi::vFloat h = PolynomialEvaluator::eval(
         u, SOFTPLUS_BF16_H0, sfpi::vConstFloatPrgm2, SOFTPLUS_BF16_H2, SOFTPLUS_BF16_H3, SOFTPLUS_BF16_H4);
-    sfpi::vFloat q = u * h + 1.0f;
-    sp = u * q + sp;
+    sfpi::vFloat q = (u * h) + 1.0f;
+    sp = (u * q) + sp;
     // SFPSTORE defaults to truncation.
     return sfpi::convert<sfpi::vFloat16b>(beta_reciprocal * sp, sfpi::RoundMode::Nearest);
 }
@@ -117,9 +117,9 @@ sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_re
             // Tail for a > 5: f(a) ~ exp(-a) via 3-term Taylor ln(1+e) = e*(1 + e*(-1/2 + e/3)).
             v_if(a > SOFTPLUS_POLY_BOUNDARY) {
                 sfpi::vFloat e = _sfpu_exp_fp32_accurate_(sfpi::setsgn(a, 1));
-                residual = e * (1.0f + e * (-0.5f + e * 0.333333343f));
+                residual = e * (1.0f + (e * (-0.5f + (e * 0.333333343f))));
             }
-            v_endif;
+            v_endif
 
             t = sfpi::max(t, 0.0f);
             sfpi::dst_reg[0] = beta_reciprocal * (t + residual);
@@ -128,7 +128,7 @@ sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_re
             sfpi::dst_reg[0] = softplus_bf16_eval(t, beta_reciprocal);
         }
     }
-    v_endif;
+    v_endif
 
     sfpi::dst_reg++;
 }

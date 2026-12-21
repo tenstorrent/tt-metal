@@ -32,7 +32,7 @@ FORCE_INLINE uint32_t linear_to_zigzag(uint32_t linear_flat, uint32_t num_q_chun
     const uint32_t pos_in_head = linear_flat % num_q_chunks;
 
     uint32_t q_chunk;
-    if (pos_in_head % 2 == 0) {
+    if ((pos_in_head % 2) == 0) {
         // Even positions: forward from start
         q_chunk = pos_in_head / 2;
     } else {
@@ -40,7 +40,7 @@ FORCE_INLINE uint32_t linear_to_zigzag(uint32_t linear_flat, uint32_t num_q_chun
         q_chunk = num_q_chunks - 1 - (pos_in_head / 2);
     }
 
-    return head_idx * num_q_chunks + q_chunk;
+    return (head_idx * num_q_chunks) + q_chunk;
 }
 
 /**

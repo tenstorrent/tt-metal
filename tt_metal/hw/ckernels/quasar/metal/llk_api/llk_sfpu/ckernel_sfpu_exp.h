@@ -83,7 +83,7 @@ constexpr float EXP_21F_BF16_C2 = 4.791750143340323e-15f;
 template <bool is_fp32_dest_acc_en, typename C0, typename C1, typename C2>
 sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, C0 c0, C1 c1, C2 c2) {
     constexpr float ONE_LN2 = 1.4426950216293334961f;
-    sfpi::vFloat xlog2 = (val * ONE_LN2 + 127.f);
+    sfpi::vFloat xlog2 = ((val * ONE_LN2) + 127.f);
 
     sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
 
@@ -146,7 +146,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
     //
     // In our case, we will let the multiplication by 2^23 be done implicitly in _float_to_int32_exp21f_ function
     constexpr float ONE_LN2 = 1.4426950216293334961f;
-    sfpi::vFloat xlog2 = (val * ONE_LN2 + 127.f);
+    sfpi::vFloat xlog2 = ((val * ONE_LN2) + 127.f);
 
     // Intermediary values can overflow in xlog2 is outside of [0, 256[ which leads to invalid results instead of 0
     // (when input < -88.5) and +inf (when input > 88.5)
@@ -172,7 +172,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_(sfpi::vFloat val) {
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(exponential_part >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -238,17 +238,17 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
         j = _sfpu_round_to_nearest_int32_(1.442695f * a, i);
 
         // f = a - j*ln2 (two-part Cody-Waite).
-        f = j * -6.93145752e-1f + a;
-        f = j * -1.42860677e-6f + f;
+        f = (j * -6.93145752e-1f) + a;
+        f = (j * -1.42860677e-6f) + f;
     }
 
     // r = exp(f) on [-ln2/2, ln2/2] via a degree-6 minimax polynomial in Horner form.
-    r = r * f + 8.37312452e-3f;  // 0x1.125edcp-7
-    r = r * f + 4.16695364e-2f;  // 0x1.555b5ap-5
-    r = r * f + 1.66664720e-1f;  // 0x1.555450p-3
-    r = r * f + 4.99999851e-1f;  // 0x1.fffff6p-2
-    r = r * f + 1.0f;
-    r = r * f + 1.0f;
+    r = (r * f) + 8.37312452e-3f;  // 0x1.125edcp-7
+    r = (r * f) + 4.16695364e-2f;  // 0x1.555b5ap-5
+    r = (r * f) + 1.66664720e-1f;  // 0x1.555450p-3
+    r = (r * f) + 4.99999851e-1f;  // 0x1.fffff6p-2
+    r = (r * f) + 1.0f;
+    r = (r * f) + 1.0f;
 
     // exp(a) = 2^i * exp(f) (2^a = 2^i * exp(f) for base_two), applied via the result's biased
     // exponent e. The legal IEEE-754 range is 1..254, and i pushes e outside it for |a| beyond ~88
@@ -276,9 +276,9 @@ sfpi_inline sfpi::vFloat _sfpu_exp_fp32_accurate_(sfpi::vFloat a) {
     v_if(e < 255) {
         y = sfpi::setexp(r, e);
         v_if(e < 1) { y = 0.0f; }  // underflow, incl. subnormals
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
     return y;
 }
 

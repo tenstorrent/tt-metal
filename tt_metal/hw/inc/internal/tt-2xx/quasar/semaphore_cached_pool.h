@@ -53,7 +53,7 @@ __attribute__((always_inline)) inline void seed_cached_row(const CachedSemaphore
 
 __attribute__((always_inline)) inline void restore_cached_row(const CachedSemaphore& sem) {
     auto* row = cached_pool_row(sem.id);
-    if (((__atomic_fetch_add(row + 1, 0x10000u, __ATOMIC_ACQ_REL) >> 16) & 0x7FFFu) == sem.binder_harts - 1u) {
+    if (((__atomic_fetch_add(row + 1, 0x10000u, __ATOMIC_ACQ_REL) >> 16) & 0x7FFFu) == (sem.binder_harts - 1u)) {
         __atomic_store_n(row + 1, 0u, __ATOMIC_RELEASE);
     }
 }

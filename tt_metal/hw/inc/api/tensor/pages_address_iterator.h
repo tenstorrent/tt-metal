@@ -38,7 +38,7 @@ public:
         if (current_page_id < accessor.dspec().tensor_volume()) {
             // Pages per step within a run; 0 disables the fast path.
             const uint32_t page_stride = accessor.contiguous_page_stride();
-            run_pages_per_step_ = (stride_ % page_stride == 0) ? stride_ / page_stride : 0;
+            run_pages_per_step_ = ((stride_ % page_stride) == 0) ? (stride_ / page_stride) : 0;
             set_noc_addr(start_page_id);
             set_run_pages_left(start_page_id);
             update_current_page();
@@ -68,7 +68,7 @@ public:
         }
 
         // Inside a run the address just walks forward, no lookup needed.
-        if (run_pages_per_step_ != 0 && run_pages_per_step_ < run_pages_left_) {
+        if ((run_pages_per_step_ != 0) && (run_pages_per_step_ < run_pages_left_)) {
             run_pages_left_ -= run_pages_per_step_;
             current_noc_addr += accessor.get_bank_page_stride() * run_pages_per_step_;
         } else {
@@ -128,7 +128,7 @@ public:
 
     bool operator>(const PagesAddressIteratorSharded& other) const { return other < *this; }
 
-    bool operator<=(const PagesAddressIteratorSharded& other) const { return *this < other || *this == other; }
+    bool operator<=(const PagesAddressIteratorSharded& other) const { return (*this < other) || (*this == other); }
 
     bool operator>=(const PagesAddressIteratorSharded& other) const { return !(*this < other); }
 
@@ -253,7 +253,7 @@ public:
 
     bool operator>(const PagesAddressIteratorInterleaved& other) const { return other < *this; }
 
-    bool operator<=(const PagesAddressIteratorInterleaved& other) const { return *this < other || *this == other; }
+    bool operator<=(const PagesAddressIteratorInterleaved& other) const { return (*this < other) || (*this == other); }
 
     bool operator>=(const PagesAddressIteratorInterleaved& other) const { return !(*this < other); }
 

@@ -43,28 +43,28 @@ sfpi_inline sfpi::vFloat _sfpu_tanh_fp32_accurate_(sfpi::vFloat x) {
     j = sfpi::convert<sfpi::vFloat>(m, sfpi::RoundMode::Nearest);
 
     a = sfpi::setsgn(a, 0);
-    f = j * sfpi::vConstFloatPrgm1 + a;  // f = a - j * ln(2)
+    f = (j * sfpi::vConstFloatPrgm1) + a;  // f = a - j * ln(2)
 
     // expm1(f)
     r = 1.974105835e-04f;
-    r = r * f + 1.393318176e-3f;
-    r = r * f + 8.331298828e-3f;
-    r = r * f + 4.166680202e-2f;
+    r = (r * f) + 1.393318176e-3f;
+    r = (r * f) + 8.331298828e-3f;
+    r = (r * f) + 4.166680202e-2f;
     s = f * f;  // hide SFPMAD latency
-    r = r * f + sfpi::vConstFloatPrgm2;
+    r = (r * f) + sfpi::vConstFloatPrgm2;
     w = 0.5f;
     r = __builtin_rvtt_sfpmad(r.get(), f.get(), w.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
 
     e = i + 126;
-    r = r * s + f;
+    r = (r * s) + f;
     scale = sfpi::setexp(sfpi::vFloat(0.0f), e);
     bias0 = scale - w;
 
     // If a=±inf, converts to a finite value, otherwise if a=±NaN, converts to ±inf or ±NaN.
     // This gives y = <finite value> * 0.0 + 1.0 = 1.0 for non-NaN x, otherwise y = NaN.
     a = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(a) - 1);
-    x0 = r * scale + bias0;
-    y = a * 0.0f + 1.0f;
+    x0 = (r * scale) + bias0;
+    y = (a * 0.0f) + 1.0f;
     x1 = x0 + 1.0f;
 
     // `i` is round(abs(2*x/log(2))). For i >= 61, |x| is about 21 or larger,
@@ -73,20 +73,20 @@ sfpi_inline sfpi::vFloat _sfpu_tanh_fp32_accurate_(sfpi::vFloat x) {
     v_if(i < 61) {
         // computes x0/x1 via reciprocal and residual correction
         rcp = sfpi::approx_recip(x1);
-        t = -x1 * rcp + 1.0f;
+        t = (-x1 * rcp) + 1.0f;
         y = x;
-        rcp = rcp * t + rcp;
+        rcp = (rcp * t) + rcp;
         y0 = x0 * rcp;
         x_exp = sfpi::exexp(x, sfpi::ExponentMode::Biased);
-        t = -x1 * y0 + x0;
+        t = (-x1 * y0) + x0;
 
         // For tiny inputs, tanh(x) rounds to x in fp32. `x_exp` is biased, so
         // 115 is 127 - 12; keep y=x for |x| < 2^-12 and use the corrected
         // ratio otherwise.
-        v_if(x_exp >= 115) { y = t * rcp + y0; }
-        v_endif;
+        v_if(x_exp >= 115) { y = (t * rcp) + y0; }
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return sfpi::copysgn(y, x);
 }

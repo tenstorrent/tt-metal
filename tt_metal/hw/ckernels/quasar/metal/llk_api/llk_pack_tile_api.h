@@ -190,7 +190,7 @@ inline void llk_pack_block(std::uint32_t start_tile_index, std::uint32_t pack_ou
     }
 
     // The configured MOP advances L1 by one hardware tile, so retain per-tile packing for strided DFBs.
-    for (std::uint32_t tile_index = start_tile_index; tile_index < start_tile_index + ntiles; tile_index++) {
+    for (std::uint32_t tile_index = start_tile_index; tile_index < (start_tile_index + ntiles); tile_index++) {
         std::uint32_t l1_tile_index = get_output_tile_index<false /* out_of_order_output */, false /* untilize */>(
             output_id, 0 /* output_tile_index */);
 

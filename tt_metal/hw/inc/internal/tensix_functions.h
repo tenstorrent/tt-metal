@@ -318,7 +318,7 @@ inline void execute_kernel_loop(std::uint32_t kernel_count, std::uint32_t loop_c
 
 inline void execute_kernel_sync(vptr_pc_buf pc_buf, vptr_mailbox mailbox) {
 #ifndef MODELT
-    volatile std::uint32_t foo = 0xdeadbeef;
+    volatile std::uint32_t foo = 0xdeadbeefU;
     volatile std::uint32_t* fooptr = &foo;
     clobber_all_memory();
 

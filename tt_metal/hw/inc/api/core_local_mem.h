@@ -125,9 +125,9 @@ public:
         return tmp;
     }
 
-    CoreLocalMem operator+(difference_type offset) const { return CoreLocalMem(address_ + offset * sizeof(T)); }
+    CoreLocalMem operator+(difference_type offset) const { return CoreLocalMem(address_ + (offset * sizeof(T))); }
 
-    CoreLocalMem operator-(difference_type offset) const { return CoreLocalMem(address_ - offset * sizeof(T)); }
+    CoreLocalMem operator-(difference_type offset) const { return CoreLocalMem(address_ - (offset * sizeof(T))); }
 
     difference_type operator-(const CoreLocalMem& other) const {
         difference_type byte_diff =

@@ -30,7 +30,7 @@ void tiled_prod_init();
 template <SfpuType sfpu_op>
 inline void llk_math_eltwise_unary_sfpu_init() {
     _llk_math_eltwise_sfpu_init_();
-    if constexpr (sfpu_op == SfpuType::abs || sfpu_op == SfpuType::abs_int32) {
+    if constexpr ((sfpu_op == SfpuType::abs) || (sfpu_op == SfpuType::abs_int32)) {
         // calculate_abs_int32 advances Dest through the ADDR_MOD_6 abs_init programs (ttnn reaches it
         // through abs_tile_init).
         sfpu::abs_init();
@@ -53,8 +53,8 @@ inline void llk_math_eltwise_unary_sfpu_init() {
     } else if constexpr (sfpu_op == SfpuType::i0) {
         sfpu::i0_init();
     } else if constexpr (
-        sfpu_op == SfpuType::isinf || sfpu_op == SfpuType::isposinf || sfpu_op == SfpuType::isneginf ||
-        sfpu_op == SfpuType::isnan || sfpu_op == SfpuType::isfinite) {
+        (sfpu_op == SfpuType::isinf) || (sfpu_op == SfpuType::isposinf) || (sfpu_op == SfpuType::isneginf) ||
+        (sfpu_op == SfpuType::isnan) || (sfpu_op == SfpuType::isfinite)) {
         // _calculate_sfpu_isinf_isnan_ advances Dest through the ADDR_MOD_6 isinf_isnan_init programs.
         sfpu::isinf_isnan_init();
     } else if constexpr (sfpu_op == SfpuType::power) {

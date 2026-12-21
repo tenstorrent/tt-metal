@@ -398,7 +398,7 @@ private:
         }
         ShapeStatic shard_grid = {};
         for (int i = rank_ct - 1; i >= 0; --i) {
-            shard_grid[i] = (tensor_shape[i] - 1) / shard_shape[i] + 1;  // div_up
+            shard_grid[i] = ((tensor_shape[i] - 1) / shard_shape[i]) + 1;  // div_up
         }
         return shard_grid;
     }
@@ -409,7 +409,7 @@ private:
         uint32_t stride = 1;
         for (int i = rank_ct - 1; i >= 0; --i) {
             shard_grid_strides[i] = stride;
-            stride *= (tensor_shape[i] - 1) / shard_shape[i] + 1;  // div_up
+            stride *= ((tensor_shape[i] - 1) / shard_shape[i]) + 1;  // div_up
         }
         return shard_grid_strides;
     }
@@ -447,7 +447,7 @@ private:
     void compute_shard_grid_and_strides_rt(const TensorShape& tensor_shape, const ShardShape& shard_shape) {
         uint32_t stride = 1;
         for (int i = rank() - 1; i >= 0; --i) {
-            shard_grid_rt[i] = (tensor_shape[i] - 1) / shard_shape[i] + 1;  // div_up
+            shard_grid_rt[i] = ((tensor_shape[i] - 1) / shard_shape[i]) + 1;  // div_up
             shard_grid_strides_rt[i] = stride;
             stride *= shard_grid_rt[i];
         }

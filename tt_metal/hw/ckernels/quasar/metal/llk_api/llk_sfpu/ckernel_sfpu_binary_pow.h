@@ -61,7 +61,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     sfpi::vFloat x = sfpi::setexp(absbase, 127);  // set exp to exp bias (put base in range of 1-2)
 
     // 3rd order polynomial approx - determined using rminimax over [1,2]
-    sfpi::vFloat series_result = x * (x * (x * 0x2.44734p-4f - 0xd.e712ap-4f) + 0x2.4f5388p+0f) - 0x1.952992p+0f;
+    sfpi::vFloat series_result = (x * ((x * ((x * 0x2.44734p-4f) - 0xd.e712ap-4f)) + 0x2.4f5388p+0f)) - 0x1.952992p+0f;
 
     // Convert exponent to float
     auto exp = sfpi::convert<sfpi::vSMag>(sfpi::exexp(base));
@@ -69,7 +69,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
 
     // De-normalize to original range
     const sfpi::vFloat vConst1Ln2 = sfpi::vConstFloatPrgm0;           // vConst1Ln2 = 1.4426950408889634f;
-    sfpi::vFloat log2_result = exp_f32 + series_result * vConst1Ln2;  // exp correction: ln(1+x) + exp*ln(2)
+    sfpi::vFloat log2_result = exp_f32 + (series_result * vConst1Ln2);  // exp correction: ln(1+x) + exp*ln(2)
 
     // Step 2: Compute base**pow = 2**(pow * log2(base))
     // If (base, exponent) => (0, +inf) or (base, exponent) => (N, -inf) then output should be 0
@@ -79,7 +79,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     sfpi::vFloat z_f32 = pow * log2_result;
     const sfpi::vFloat low_threshold = sfpi::vConstFloatPrgm1;
     v_if(z_f32 < low_threshold) { z_f32 = low_threshold; }
-    v_endif;
+    v_endif
 
     // The paper relies on the following formula (c.f. Sections 1 and 5):
     // z = (bias + x * log2(a)) * N_m; where:
@@ -122,7 +122,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(sfpi::exexp(y, sfpi::ExponentMode::Biased) >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     // Post-processing: ensure that special values (e.g. 0**0, -1**0.5, ...) are handled correctly
     // Check valid base range
@@ -139,9 +139,9 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
         v_if(pow_rounded != pow) {  // negative base and non-integer power => set to NaN
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the negative-base branch: SFPU `<` is sign-bit based, so
@@ -157,9 +157,9 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_21f_(sfpi::vFloat base, sfpi::vFloat
             v_and(pow < 0.f);
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         // LRegs work on float32 data. If DST is bfloat16 then SFPSTORE will truncate it.
@@ -225,19 +225,19 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
         m = m * 0.5f;
         exp = exp + 1;
     }
-    v_endif;
+    v_endif
 
     // Transform to z = (m - 1) / (m + 1)
     sfpi::vFloat m_plus_1 = m + 1.0f;  // t in [1.707, 2.414] since m in [sqrt(2)/2, sqrt(2)]
     // 1/t: initial guess 1.0f - 0.2426406871192851f*t (linear interp on [1.7,2.4]), then Newton-Raphson y = y*(2 -
     // t*y).
-    sfpi::vFloat recip = 1.0f - 0.2426406871192851f * m_plus_1;
-    recip = recip * (2.0f - m_plus_1 * recip);  // 1st NR
-    recip = recip * (2.0f - m_plus_1 * recip);  // 2nd NR
+    sfpi::vFloat recip = 1.0f - (0.2426406871192851f * m_plus_1);
+    recip = recip * (2.0f - (m_plus_1 * recip));  // 1st NR
+    recip = recip * (2.0f - (m_plus_1 * recip));  // 2nd NR
     // 3rd NR: two NR iterations leave a ~2 ULP reciprocal residual that, after the
     // atanh(z) log series and pow*log2 multiply, is the floor keeping 2.5 at 4 ULP.
     // One more quadratically-convergent step drives 1/(m+1) to full fp32 precision.
-    recip = recip * (2.0f - m_plus_1 * recip);  // 3rd NR for float32
+    recip = recip * (2.0f - (m_plus_1 * recip));  // 3rd NR for float32
     // z = (m-1)*recip. The subtract is kept separate rather than folded into a multiply-add:
     // the range reduction above leaves m in [sqrt(2)/2, sqrt(2)], which is inside [0.5, 2], so
     // Sterbenz's lemma makes m - 1 exact for every representable m and the only rounding left is
@@ -280,7 +280,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
     sfpi::vFloat pow_lo = pow - pow_hi;
 
     sfpi::vFloat z_hi = pow_hi * exp_f32;
-    sfpi::vFloat z_lo = pow_lo * exp_f32 + pow * (ln_m * vConst1Ln2);
+    sfpi::vFloat z_lo = (pow_lo * exp_f32) + (pow * (ln_m * vConst1Ln2));
 
     // Dekker FastTwoSum so k=round(z) sees the true integer part while the residual e
     // keeps the dropped tail. Exact under the precondition |z_hi| >= |z_lo| or z_hi == 0:
@@ -295,7 +295,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
         s = sfpi::vConstFloatPrgm1;
         e = 0.0f;
     }
-    v_endif;
+    v_endif
 
     sfpi::vInt k_int;
     sfpi::vFloat k = _sfpu_round_to_nearest_int32_(s, k_int);
@@ -315,7 +315,7 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
     sfpi::vInt out_exp = sfpi::exexp(y, sfpi::ExponentMode::Biased) + k_int;
     y = sfpi::setexp(y, out_exp);
     v_if(out_exp >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     // |pow| removes a -0 exponent: convert<vSMag16> would round trip that back to something the
     // bit-exact compare below reports as non-integer (on BH, not on WH) and gives NaN instead of 1
@@ -340,9 +340,9 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
         v_if(pow_rounded != abs_pow) {  // negative base and non-integer power => set to NaN
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     // setexp/exexp map 0 to log2 = -127, so 0**p evaluates as 2**(-127p).
     // Must follow the negative-base branch: SFPU `<` is sign-bit based, so
@@ -364,15 +364,15 @@ sfpi_inline sfpi::vFloat _sfpu_binary_power_f32_(sfpi::vFloat base, sfpi::vFloat
             v_and(pow < 0.f);
             y = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), y);
         }
-        v_endif;
+        v_endif
         // Quasar: sfpi::is_nan spelled out. SFPI lowers its nearby() compare to a CC-only SFPIADD into
         // read-only LREG8, which leaves the lane mask unchanged on Quasar.
-        v_if(sfpi::exexp(pow, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(pow) != 0) {
+        v_if((sfpi::exexp(pow, sfpi::ExponentMode::Biased) >= 255) && (sfpi::exman(pow) != 0)) {
             y = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return y;
 }

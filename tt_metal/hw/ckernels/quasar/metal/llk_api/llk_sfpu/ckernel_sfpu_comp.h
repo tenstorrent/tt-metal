@@ -103,7 +103,7 @@ struct zero_comp_traits {
  */
 template <SfpuType COMP_MODE>
 inline constexpr bool _zero_comp_tests_negative_() {
-    return COMP_MODE == SfpuType::less_than_zero || COMP_MODE == SfpuType::greater_than_equal_zero;
+    return (COMP_MODE == SfpuType::less_than_zero) || (COMP_MODE == SfpuType::greater_than_equal_zero);
 }
 
 /**
@@ -139,7 +139,7 @@ inline __attribute__((always_inline)) sfpi::vBool _zero_comp_pred_(sfpi::vInt v,
         "_zero_comp_pred_: COMP_MODE must be equal_zero, not_equal_zero, less_than_zero or greater_than_equal_zero "
         "(greater_than_zero/less_than_equal_zero take the lane-mask path of calculate_zero_comp)");
 
-    if constexpr (COMP_MODE == SfpuType::equal_zero || COMP_MODE == SfpuType::not_equal_zero) {
+    if constexpr ((COMP_MODE == SfpuType::equal_zero) || (COMP_MODE == SfpuType::not_equal_zero)) {
         // Clear bit 31 (sign) -> magnitude (±0 -> 0) in a single SFPSETSGN; the vInt<->vSMag
         // reinterprets are free (no instruction).
         const sfpi::vSMag mag = sfpi::setsgn(sfpi::as<sfpi::vSMag>(v), 0);
@@ -172,7 +172,7 @@ inline constexpr bool _zero_comp_writes_zero_() {
  */
 template <SfpuType COMP_MODE>
 inline constexpr bool _zero_comp_is_single_compare_() {
-    return COMP_MODE == SfpuType::greater_than_zero || COMP_MODE == SfpuType::less_than_equal_zero;
+    return (COMP_MODE == SfpuType::greater_than_zero) || (COMP_MODE == SfpuType::less_than_equal_zero);
 }
 
 /**
@@ -219,10 +219,10 @@ inline void init_zero_comp() {
  */
 template <bool APPROXIMATION_MODE, DataFormat FMT, SfpuType COMP_MODE, int ITERATIONS = SFPU_ITERATIONS>
 inline void calculate_zero_comp() {
-    constexpr bool is_int_fmt = FMT == DataFormat::Int32 || FMT == DataFormat::Int16 || FMT == DataFormat::Int8 ||
-                                FMT == DataFormat::UInt16 || FMT == DataFormat::UInt8;
+    constexpr bool is_int_fmt = (FMT == DataFormat::Int32) || (FMT == DataFormat::Int16) || (FMT == DataFormat::Int8) ||
+                                (FMT == DataFormat::UInt16) || (FMT == DataFormat::UInt8);
     constexpr bool is_float_fmt =
-        FMT == DataFormat::Float32 || FMT == DataFormat::Float16 || FMT == DataFormat::Float16_b;
+        (FMT == DataFormat::Float32) || (FMT == DataFormat::Float16) || (FMT == DataFormat::Float16_b);
     static_assert(
         is_int_fmt || is_float_fmt,
         "calculate_zero_comp: unsupported FMT (expected an integer format or an IEEE float width)");
@@ -261,7 +261,7 @@ inline void calculate_zero_comp() {
 
             traits::template store<false /*INCR*/>(default_result);
             v_if(_zero_comp_pred_<COMP_MODE>(bits, neg_zero)) { traits::store(taken_result); }
-            v_endif;
+            v_endif
         }
     }
 }
@@ -279,31 +279,31 @@ inline __attribute__((always_inline)) sfpi::vInt _int32_scalar_comp_(sfpi::vInt 
     const sfpi::vInt s = scalar;
     sfpi::vInt result = 0;
     if constexpr (COMP_MODE == SfpuType::unary_eq) {
-        v_if(x <= s && x >= s) { result = 1; }
-        v_endif;
+        v_if((x <= s) && (x >= s)) { result = 1; }
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_ne) {
-        v_if(x < s || x > s) { result = 1; }
-        v_endif;
+        v_if((x < s) || (x > s)) { result = 1; }
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_gt) {
-        v_if(x >= 0 && s < 0) { result = 1; }
-        v_elseif(x < 0 && s >= 0) { result = 0; }
+        v_if((x >= 0) && (s < 0)) { result = 1; }
+        v_elseif((x < 0) && (s >= 0)) { result = 0; }
         v_elseif(x > s) { result = 1; }
-        v_endif;
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_ge) {
-        v_if(x >= 0 && s < 0) { result = 1; }
-        v_elseif(x < 0 && s >= 0) { result = 0; }
+        v_if((x >= 0) && (s < 0)) { result = 1; }
+        v_elseif((x < 0) && (s >= 0)) { result = 0; }
         v_elseif(x >= s) { result = 1; }
-        v_endif;
+        v_endif
     } else if constexpr (COMP_MODE == SfpuType::unary_lt) {
-        v_if(x >= 0 && s < 0) { result = 0; }
-        v_elseif(x < 0 && s >= 0) { result = 1; }
+        v_if((x >= 0) && (s < 0)) { result = 0; }
+        v_elseif((x < 0) && (s >= 0)) { result = 1; }
         v_elseif(x < s) { result = 1; }
-        v_endif;
+        v_endif
     } else {  // unary_le
-        v_if(x >= 0 && s < 0) { result = 0; }
-        v_elseif(x < 0 && s >= 0) { result = 1; }
+        v_if((x >= 0) && (s < 0)) { result = 0; }
+        v_elseif((x < 0) && (s >= 0)) { result = 1; }
         v_elseif(x <= s) { result = 1; }
-        v_endif;
+        v_endif
     }
     return result;
 }

@@ -119,7 +119,7 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
                     for (const auto row : fpu_row_offsets<FACE_R_DIM>())
                     {
                         // Advance from F0 to F2 after the final MOV.
-                        const std::uint8_t last_addr_mod = row + ELTWISE_MATH_ROWS == FACE_R_DIM ? ADDR_MOD_3 : ADDR_MOD_4;
+                        const std::uint8_t last_addr_mod = ((row + ELTWISE_MATH_ROWS) == FACE_R_DIM) ? ADDR_MOD_3 : ADDR_MOD_4;
                         TTI_MOVB2D(p_mov::DEST_NORM, row, ADDR_MOD_4, FPU_MOV_ROWS, p_movb2d::BCAST_ON, row);
                         TTI_MOVB2D(p_mov::DEST_NORM, row, EN_32BIT_DEST ? ADDR_MOD_4 : last_addr_mod, FPU_MOV_ROWS, p_movb2d::BCAST_ON, FACE_R_DIM + row);
                         if constexpr (EN_32BIT_DEST)
@@ -140,7 +140,7 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
             const std::uint32_t face_rows       = padded_face_rows(tensor_shape);
             const std::uint32_t face_below_step = tensor_shape.num_faces_c_dim * face_rows;
             const std::uint32_t num_faces_r     = tensor_shape.num_faces_r_dim;
-            const std::uint32_t replay_buf_len  = READ_MOVS + PLANES * num_faces_r * (face_rows / ELTWISE_MATH_ROWS);
+            const std::uint32_t replay_buf_len  = READ_MOVS + (PLANES * num_faces_r * (face_rows / ELTWISE_MATH_ROWS));
             // One run per face column: cache the column's top-face source rows, then broadcast row 0 down the column.
             load_replay_buf(
                 0u,
@@ -165,10 +165,10 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
                     // The last write moves Dest to the next face column.
                     for (std::uint32_t row = 0; row < face_rows; row += ELTWISE_MATH_ROWS)
                     {
-                        const bool last_row = row + ELTWISE_MATH_ROWS == face_rows;
+                        const bool last_row = (row + ELTWISE_MATH_ROWS) == face_rows;
                         for (std::uint32_t face_r = 0; face_r < num_faces_r; ++face_r)
                         {
-                            const bool last = !EN_32BIT_DEST && last_row && face_r == num_faces_r - 1;
+                            const bool last = !EN_32BIT_DEST && last_row && (face_r == (num_faces_r - 1));
                             TT_MOVB2D(
                                 p_mov::DEST_NORM, 0, last ? ADDR_MOD_3 : ADDR_MOD_4, FPU_MOV_ROWS, p_movb2d::BCAST_OFF, face_r * face_below_step + row + 1);
                         }
@@ -176,7 +176,7 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
                         {
                             for (std::uint32_t face_r = 0; face_r < num_faces_r; ++face_r)
                             {
-                                const bool last = last_row && face_r == num_faces_r - 1;
+                                const bool last = last_row && (face_r == (num_faces_r - 1));
                                 TT_MOVB2D(
                                     p_mov::DEST_32B_LOW,
                                     SOURCE_ROWS,
@@ -235,9 +235,9 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
         const std::uint32_t num_faces     = static_cast<std::uint32_t>(tensor_shape.total_num_faces());
         // Faces shorter than 8 rows still fill an 8-row Dest slot (sparse layout), so they take one 8-row instruction.
         const std::uint32_t rows_per_face = padded_face_rows(tensor_shape) >> rows_log2(ELTWISE_MATH_ROWS);
-        const std::uint32_t outer         = (use_elwadd || BROADCAST_TYPE != BroadcastType::SCALAR) ? num_faces : 1U;
-        const std::uint32_t inner         = (use_elwadd || BROADCAST_TYPE != BroadcastType::SCALAR) ? rows_per_face : num_faces * rows_per_face;
-        const bool wait_srcb_per_face     = BROADCAST_TYPE != BroadcastType::SCALAR && tensor_shape.face_r_dim < FACE_R_DIM;
+        const std::uint32_t outer         = (use_elwadd || (BROADCAST_TYPE != BroadcastType::SCALAR)) ? num_faces : 1U;
+        const std::uint32_t inner         = (use_elwadd || (BROADCAST_TYPE != BroadcastType::SCALAR)) ? rows_per_face : (num_faces * rows_per_face);
+        const bool wait_srcb_per_face     = (BROADCAST_TYPE != BroadcastType::SCALAR) && (tensor_shape.face_r_dim < FACE_R_DIM);
 
         if constexpr (use_elwadd)
         {
@@ -306,8 +306,8 @@ inline void _llk_math_eltwise_unary_broadcast_mop_config_(const TensorShape& ten
 template <BroadcastType BROADCAST_TYPE, bool EN_32BIT_DEST, bool unpack_to_dest, bool acc_to_dest = false>
 inline void _llk_math_eltwise_unary_broadcast_init_(const TensorShape tensor_shape, [[maybe_unused]] const DataFormat src_format)
 {
-    const bool full_tile =
-        tensor_shape.face_r_dim == MAX_FACE_R_DIM && tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM && tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM;
+    const bool full_tile = (tensor_shape.face_r_dim == MAX_FACE_R_DIM) && (tensor_shape.num_faces_r_dim == MAX_NUM_FACES_R_DIM) &&
+                           (tensor_shape.num_faces_c_dim == MAX_NUM_FACES_C_DIM);
     LLK_ASSERT(BROADCAST_TYPE != BroadcastType::COL || full_tile, "Unary column broadcast requires 32x32 tiles");
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_unary_broadcast_init_", tensor_shape);
     if constexpr (acc_to_dest)

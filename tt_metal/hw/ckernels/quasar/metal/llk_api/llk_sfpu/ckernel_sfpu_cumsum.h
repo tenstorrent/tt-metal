@@ -184,7 +184,7 @@ inline void calculate_cumsum(const bool first) {
         // Each replay runs two quads, one per LREG bank; Dest auto-increment walks them down the face.
         for (std::uint32_t replay = 0; replay < CUMSUM_REPLAYS_PER_FACE_PAIR; replay++) {
             const bool last_replay =
-                (face_pair == CUMSUM_FACE_PAIRS - 1) && (replay == CUMSUM_REPLAYS_PER_FACE_PAIR - 1);
+                (face_pair == (CUMSUM_FACE_PAIRS - 1)) && (replay == (CUMSUM_REPLAYS_PER_FACE_PAIR - 1));
             if (last_replay) {
                 // `last` flips the read ID back to bank 0 for everyone else.
                 TTI_REPLAY(

@@ -217,7 +217,7 @@ public:
 
         // The shard is one page wide after d, so the walk starts at d. Dividing by stride drops the dims after d;
         // skip it when d is the last dim (stride 1), so runtime shapes don't pay for a divide.
-        uint32_t coords = (d == static_cast<int>(dspec().rank()) - 1) ? page_id : page_id / stride;
+        uint32_t coords = (d == static_cast<int>(dspec().rank()) - 1) ? page_id : (page_id / stride);
 
         uint32_t run = 1;
         uint32_t block = 1;  // run entries per step of dim i
@@ -227,7 +227,7 @@ public:
             const uint32_t page_coord = coords % extent;
             coords /= extent;
 
-            const uint32_t to_shard_edge = shard_extent - page_coord % shard_extent;
+            const uint32_t to_shard_edge = shard_extent - (page_coord % shard_extent);
             const uint32_t to_tensor_edge = extent - page_coord;
             run += ((to_shard_edge < to_tensor_edge ? to_shard_edge : to_tensor_edge) - 1) * block;
 
@@ -239,7 +239,7 @@ public:
         }
 
         // end_page_id is in page ids, the run steps by stride.
-        const uint32_t room = (end_page_id - page_id - 1) / stride + 1;
+        const uint32_t room = ((end_page_id - page_id - 1) / stride) + 1;
         return run < room ? run : room;
     }
 
@@ -607,7 +607,7 @@ struct TensorAccessor<tensor_accessor::DistributionSpec<
             return 1;
         }
         const uint32_t stride = contiguous_page_stride();
-        return (end_page_id - page_id - 1) / stride + 1;
+        return ((end_page_id - page_id - 1) / stride) + 1;
     }
 
     // Locality APIs

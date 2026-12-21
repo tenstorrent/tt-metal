@@ -62,10 +62,11 @@ inline void _calculate_silu_group_() {
             j * ckernel::math::SFP_ROWS);
     });
     _for_each_pair_<N>([&](int j) {
-        TT_SFPMOV(p_sfpu::LREG0 + REGS_PER_PAIR * j, p_sfpu::LREG1 + REGS_PER_PAIR * j, 1 /*instr_mod1*/);
+        TT_SFPMOV(p_sfpu::LREG0 + (REGS_PER_PAIR * j), p_sfpu::LREG1 + (REGS_PER_PAIR * j), 1 /*instr_mod1*/);
     });
     _for_each_pair_<N>([&](int j) {
-        TT_SFPNONLINEAR(p_sfpu::LREG1 + REGS_PER_PAIR * j, p_sfpu::LREG2 + REGS_PER_PAIR * j, p_sfpnonlinear::EXP_MODE);
+        TT_SFPNONLINEAR(
+            p_sfpu::LREG1 + (REGS_PER_PAIR * j), p_sfpu::LREG2 + (REGS_PER_PAIR * j), p_sfpnonlinear::EXP_MODE);
     });
     _for_each_pair_<N>([&](int j) {
         TT_SFPADD(
@@ -111,10 +112,10 @@ inline void _calculate_silu_() {
 #else
     constexpr int GROUP = 2;
 #pragma GCC unroll 4
-    for (int d = 0; d < ITERATIONS / GROUP; d++) {
+    for (int d = 0; d < (ITERATIONS / GROUP); d++) {
         _calculate_silu_group_<GROUP>();
     }
-    if constexpr (ITERATIONS % GROUP != 0) {
+    if constexpr ((ITERATIONS % GROUP) != 0) {
         _calculate_silu_group_<1>();
     }
 #endif

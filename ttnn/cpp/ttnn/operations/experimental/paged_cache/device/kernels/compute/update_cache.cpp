@@ -17,7 +17,7 @@ constexpr uint32_t compute_num_blocks_per_col(uint32_t per_core_block_tile_cnt) 
     const uint32_t max_bct = DST_ACCUM_MODE ? 4 : 8;
 
     for (uint32_t bct = max_bct; bct >= 1; --bct) {
-        if (per_core_block_tile_cnt % bct == 0) {
+        if ((per_core_block_tile_cnt % bct) == 0) {
             return per_core_block_tile_cnt / bct;
         }
     }

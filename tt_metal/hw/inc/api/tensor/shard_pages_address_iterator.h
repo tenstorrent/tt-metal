@@ -44,7 +44,7 @@ public:
         auto inside_tensor = calculate_current_location(shard_id, start_page_offset);
 
         // If starting page is outside logical tensor bounds, advance to next valid page
-        if (current_page_id_in_shard < end_page_id_in_shard && !inside_tensor) {
+        if ((current_page_id_in_shard < end_page_id_in_shard) && !inside_tensor) {
             // Starting page is invalid, advance to next valid page or end
             do {
                 current_page_id_in_shard++;
@@ -155,7 +155,7 @@ public:
 
     bool operator>(const ShardPagesAddressIterator& other) const { return other < *this; }
 
-    bool operator<=(const ShardPagesAddressIterator& other) const { return *this < other || *this == other; }
+    bool operator<=(const ShardPagesAddressIterator& other) const { return (*this < other) || (*this == other); }
 
     bool operator>=(const ShardPagesAddressIterator& other) const { return !(*this < other); }
 
@@ -187,7 +187,7 @@ private:
     bool update_global_page_coord() {
         const auto& dspec = accessor.dspec();
         for (uint32_t i = 0; i < dspec.rank(); ++i) {
-            global_page_coord[i] = shard_coord[i] * dspec.shard_shape()[i] + local_page_coord[i];
+            global_page_coord[i] = (shard_coord[i] * dspec.shard_shape()[i]) + local_page_coord[i];
             // Check bounds - some shards at edges might have fewer pages (in case of padding)
             if (global_page_coord[i] >= dspec.tensor_shape()[i]) {
                 return false;  // Page is outside logical tensor bounds
@@ -243,7 +243,7 @@ private:
         const auto& dspec = accessor.dspec();
 
         uint32_t carry = step;
-        for (int i = dspec.rank() - 1; i >= 0 && carry > 0; --i) {
+        for (int i = dspec.rank() - 1; (i >= 0) && (carry > 0); --i) {
             uint32_t new_coord = local_page_coord[i] + carry;
             local_page_coord[i] = new_coord % dspec.shard_shape()[i];
             carry = new_coord / dspec.shard_shape()[i];

@@ -21,7 +21,7 @@ sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
     sfpi::vFloat x = setexp(base, 127);  // set exp to exp bias (put base in range of 1-2)
 
     // 3rd order polynomial approx - determined using rminimax over [1,2]
-    sfpi::vFloat series_result = x * (x * (x * 0x2.44734p-4f - 0xd.e712ap-4f) + 0x2.4f5388p+0f) - 0x1.952992p+0f;
+    sfpi::vFloat series_result = (x * ((x * ((x * 0x2.44734p-4f) - 0xd.e712ap-4f)) + 0x2.4f5388p+0f)) - 0x1.952992p+0f;
 
     // Convert exponent to float
     auto exp = sfpi::convert<sfpi::vSMag>(sfpi::exexp(base));
@@ -29,12 +29,12 @@ sfpi_inline sfpi::vFloat _calculate_log_body_no_init_(sfpi::vFloat base) {
 
     // De-normalize to original range
     sfpi::vFloat vConstLn2 = 0.69314718f;
-    sfpi::vFloat log_result = expf * vConstLn2 + series_result;  // exp correction: ln(1+x) + exp*ln(2)
+    sfpi::vFloat log_result = (expf * vConstLn2) + series_result;  // exp correction: ln(1+x) + exp*ln(2)
 
     // Base case when input is 0. ln(0) = -inf
     if constexpr (HANDLE_ZERO) {
         v_if(base == 0.0f) { log_result = -std::numeric_limits<float>::infinity(); }
-        v_endif;
+        v_endif
     }
 
     return log_result;
@@ -49,7 +49,7 @@ sfpi_inline sfpi::vFloat calculate_log_body(
         // normalise a (-0.0 and subnormals become +0.0). This must run before
         // the exponent read below so that -0.0 follows the same path as +0.0
         // and log(±0.0) returns -inf, matching torch.
-        a = a * 1.0f + 0.0f;
+        a = (a * 1.0f) + 0.0f;
     }
 
     sfpi::vFloat three_quarters = 0.75f;
@@ -81,22 +81,22 @@ sfpi_inline sfpi::vFloat calculate_log_body(
         sfpi::vFloat s = m * m;
         if constexpr (is_fp32_dest_acc_en) {
             r = -0x1.92cp-5f;
-            r = r * m + 0x1.b84p-4f;
-            r = r * m + -0x1.0c4p-3f;
-            r = r * m + 0x1.274p-3f;
-            r = r * m + -0x1.55p-3f;
-            r = r * m + 0x1.998p-3f;
-            r = r * m + sfpi::vConstFloatPrgm1;
-            r = r * m + sfpi::vConstFloatPrgm2;
+            r = (r * m) + 0x1.b84p-4f;
+            r = (r * m) + -0x1.0c4p-3f;
+            r = (r * m) + 0x1.274p-3f;
+            r = (r * m) + -0x1.55p-3f;
+            r = (r * m) + 0x1.998p-3f;
+            r = (r * m) + sfpi::vConstFloatPrgm1;
+            r = (r * m) + sfpi::vConstFloatPrgm2;
             sfpi::vFloat neg_half = -0.5f;
             r = __builtin_rvtt_sfpmad(r.get(), m.get(), neg_half.get(), sfpi::SFPMAD_MOD1_OFFSET_NONE);
         } else {
             sfpi::vFloat neg_quarter = -0.25f;
-            r = neg_quarter * m + sfpi::vConstFloatPrgm1;
-            r = r * m + sfpi::vConstFloatPrgm2;
+            r = (neg_quarter * m) + sfpi::vConstFloatPrgm1;
+            r = (r * m) + sfpi::vConstFloatPrgm2;
         }
 
-        r = r * s + m;
+        r = (r * s) + m;
         if constexpr (IS_BASE_TWO) {
             // log2 takes an exact path.  Scaling the finished natural-log sum, as
             // result *= 1/ln(2), also scales the exponent contribution by
@@ -114,16 +114,16 @@ sfpi_inline sfpi::vFloat calculate_log_body(
             // constant is log10(2) * 2^-23, which is not exactly representable, and
             // folding it in measured worse than the existing path.
             constexpr float TWO_TO_M23 = 1.19209290e-7f;  // 0x1.0p-23
-            result = e_float * TWO_TO_M23 + r * sfpi::vConstFloatPrgm3;
+            result = (e_float * TWO_TO_M23) + (r * sfpi::vConstFloatPrgm3);
         } else {
-            result = e_float * sfpi::vConstFloatPrgm0 + r;
+            result = (e_float * sfpi::vConstFloatPrgm0) + r;
 
             if constexpr (HAS_BASE_SCALING) {
                 result *= sfpi::vConstFloatPrgm3;
             }
         }
     }
-    v_endif;
+    v_endif
 
     return result;
 }

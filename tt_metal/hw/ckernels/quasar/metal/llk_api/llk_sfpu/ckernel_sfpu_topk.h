@@ -154,7 +154,7 @@ inline void bitonic_topk_load8(std::uint32_t offset, std::uint32_t dist) {
     constexpr std::uint32_t instr_mod_index = is_fp32_dest_acc_en ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::UINT16;
 
     std::uint32_t face_offset = offset >> 4;
-    std::uint32_t ld_offset = (offset & 0xF) + face_offset * 32;
+    std::uint32_t ld_offset = (offset & 0xF) + (face_offset * 32);
 
     // Values
     TT_SFPLOAD(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, 0, ld_offset);
@@ -173,7 +173,7 @@ inline void bitonic_topk_store8(std::uint32_t offset, std::uint32_t dist) {
     constexpr std::uint32_t instr_mod_index = is_fp32_dest_acc_en ? p_sfpu::sfpmem::INT32 : p_sfpu::sfpmem::UINT16;
 
     std::uint32_t face_offset = offset >> 4;
-    std::uint32_t ld_offset = (offset & 0xF) + face_offset * 32;
+    std::uint32_t ld_offset = (offset & 0xF) + (face_offset * 32);
 
     // Values
     TT_SFPSTORE(p_sfpu::LREG0, instr_mod_value, ADDR_MOD_7, 0, ld_offset);
@@ -404,10 +404,10 @@ inline void bitonic_topk_ph0_to_3_group_body(bool sort_dir) {
     if constexpr (PH_LO == 0) {
         bitonic_topk_ph0_st1_to_1<(PH_HI == 0) /* TRAIL_TRANSP */>();
     }
-    if constexpr (PH_LO <= 1 && PH_HI >= 1) {
+    if constexpr ((PH_LO <= 1) && (PH_HI >= 1)) {
         bitonic_topk_ph1_st2_to_1<(PH_LO != 0) /* LEAD_TRANSP */>();
     }
-    if constexpr (PH_LO <= 2 && PH_HI >= 2) {
+    if constexpr ((PH_LO <= 2) && (PH_HI >= 2)) {
         bitonic_topk_ph2_st3_to_1();
     }
     if constexpr (PH_HI == 3) {
@@ -538,7 +538,7 @@ inline void calculate_bitonic_topk_phases_steps(
             bool sort_dir = initial_sort_dir;
             int phase = i_start_phase;
 
-            if (phase <= LAST_FUSED_PHASE && phase <= i_end_phase) {
+            if ((phase <= LAST_FUSED_PHASE) && (phase <= i_end_phase)) {
                 const int ph_hi = (i_end_phase < LAST_FUSED_PHASE) ? i_end_phase : LAST_FUSED_PHASE;
                 if (phase == 0) {
                     // Phases 0..ph_hi run back to back in LREGs per 16-datum group
@@ -661,7 +661,7 @@ inline void calculate_bitonic_topk_merge(const int m_iter, const int k) {
 
             int k_max = k > 32 ? 32 : k;
             std::uint32_t inner_iter_count = k_max >> 2;  // inner-loop comparisons to sort a length-K sequence
-            std::uint32_t total_datums_to_compare = ((64 >> m_iter) < 2 * k_max) ? 2 * k_max : (64 >> m_iter);
+            std::uint32_t total_datums_to_compare = ((64 >> m_iter) < (2 * k_max)) ? (2 * k_max) : (64 >> m_iter);
             std::uint32_t dist = (k_max << m_iter) > 32 ? 32 : (k_max << m_iter);
             std::uint32_t ld_dist = (dist < 16) ? dist : 2 * dist;  // accounts for face offsets within a tile
             std::uint32_t datums_compared = 0;
@@ -730,14 +730,14 @@ inline void calculate_bitonic_topk_rebuild(
     // Per-call constants (don't depend on face/col) — hoisted out of the (face, col) sweep.
     const std::uint32_t total_datums_shift = (skip_second & 0x1);
     const std::uint32_t rebuild_m = m_iter + 1;
-    std::uint32_t total_datums_to_compare = ((64 >> rebuild_m) < 2 * k) ? 2 * k : (64 >> rebuild_m);
+    std::uint32_t total_datums_to_compare = ((64 >> rebuild_m) < (2 * k)) ? (2 * k) : (64 >> rebuild_m);
     total_datums_to_compare >>= total_datums_shift;
     const std::uint32_t dist = (k << rebuild_m) > 32 ? 32 : (k << rebuild_m);
-    const std::uint32_t ld_offset = (dist >> 4) * 32 + (dist & 0xF);
+    const std::uint32_t ld_offset = ((dist >> 4) * 32) + (dist & 0xF);
     std::uint32_t ld_dist = 0;
     const int phase = logk - 1;
 
-    if (phase == 1 && m_iter < 2) {
+    if ((phase == 1) && (m_iter < 2)) {
         ld_dist = (ld_offset < 16) ? 4 * ld_offset : 2 * ld_offset;
     }
 

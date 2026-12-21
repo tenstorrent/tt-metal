@@ -352,7 +352,7 @@ inline void _llk_unpack_unary_operand_init_(const std::uint32_t buf_desc_id, con
     }
     else
     {
-        if (tensor_shape.total_num_faces() == NUM_FACES || tensor_shape.total_num_faces() == 1) // Using regular tile dimensions
+        if ((tensor_shape.total_num_faces() == NUM_FACES) || (tensor_shape.total_num_faces() == 1)) // Using regular tile dimensions
         {
             _llk_unpack_unary_operand_mop_config_<UNP_SEL, EN_32BIT_DEST>(buf_desc_id, num_tiles);
         }

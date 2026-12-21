@@ -31,21 +31,21 @@ sfpi_inline sfpi::vFloat _sfpu_reciprocal_(const sfpi::vFloat x) {
         // Normally, t = 2.0 - x * y, but we negate this (and negate again using y = y * -t later).
         // When x=0 and y=infinity (and vice versa), t=+NaN regardless of the operand signs.
         // Negating the meaning of t makes it easier to detect NaN using a trivial sign check t>=0.
-        sfpi::vFloat t = x * y - sfpi::vConstFloatPrgm0;
+        sfpi::vFloat t = (x * y) - sfpi::vConstFloatPrgm0;
 
         if constexpr (max_iter == 2) {
-            sfpi::vFloat y1 = y * -t - 0.0f;
+            sfpi::vFloat y1 = (y * -t) - 0.0f;
             // If t=NaN, then t>=0.  This check consumes the SFPNOP slot of the preceding SFPMAD.
             v_if(t < 0) {
-                t = x * y1 - sfpi::vConstFloatPrgm0;
-                y = y1 * -t - 0.0f;
+                t = (x * y1) - sfpi::vConstFloatPrgm0;
+                y = (y1 * -t) - 0.0f;
             }
-            v_endif;
+            v_endif
         } else {
             // If t=NaN, then t>=0.  This check cannot be hidden in a SFPNOP slot as it depends on the result of the
             // preceding SFPMAD.
-            v_if(t < 0) { y = y * -t - 0.0f; }
-            v_endif;
+            v_if(t < 0) { y = (y * -t) - 0.0f; }
+            v_endif
         }
     }
 

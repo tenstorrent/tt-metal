@@ -42,7 +42,7 @@ inline void _llk_math_transpose_dest_addrmod_()
 
     // ADDR_MOD_2 (dest - MAX_FACE_R_DIM) is the lo16 final addr mod of the 32-bit faces-No mop and is read by the 4-row issue-from-RISC swap;
     // the 8-row 32-bit faces-Yes paired mop uses ADDR_MOD_0 and ADDR_MOD_1 only.
-    if constexpr (EN_32BIT_DEST && (!TRANSPOSE_OF_FACES || ELTWISE_MATH_ROWS == 4))
+    if constexpr (EN_32BIT_DEST && (!TRANSPOSE_OF_FACES || (ELTWISE_MATH_ROWS == 4)))
     {
         addr_mod_t {
             .srca = {.incr = 0},
@@ -71,7 +71,7 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_re
 #pragma GCC unroll 4
         for (const auto row : ckernel::math::fpu_row_offsets<ckernel::FACE_R_DIM>())
         {
-            const std::uint8_t addr_mod = (row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? low_final_addr_mod : ADDR_MOD_1;
+            const std::uint8_t addr_mod = ((row + ELTWISE_MATH_ROWS) == ckernel::FACE_R_DIM) ? low_final_addr_mod : ADDR_MOD_1;
             TTI_MOVD2B(
                 p_mov::DEST_32B_LOW,
                 srcb_row_base + ckernel::FACE_R_DIM + row,
@@ -91,7 +91,7 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_wr
 #pragma GCC unroll 4
     for (const auto row : ckernel::math::fpu_row_offsets<ckernel::FACE_R_DIM>())
     {
-        const std::uint8_t addr_mod = (!EN_32BIT_DEST && row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? final_addr_mod : ADDR_MOD_1;
+        const std::uint8_t addr_mod = (!EN_32BIT_DEST && ((row + ELTWISE_MATH_ROWS) == ckernel::FACE_R_DIM)) ? final_addr_mod : ADDR_MOD_1;
         TTI_MOVB2D(p_mov::DEST_NORM, srcb_row_base + row, addr_mod, ckernel::math::FPU_MOV_ROWS, p_movb2d::BCAST_OFF, dest_row_base + row);
     }
 
@@ -100,7 +100,7 @@ inline __attribute__((always_inline)) void _llk_math_transpose_dest_emit_face_wr
 #pragma GCC unroll 4
         for (const auto row : ckernel::math::fpu_row_offsets<ckernel::FACE_R_DIM>())
         {
-            const std::uint8_t addr_mod = (row + ELTWISE_MATH_ROWS == ckernel::FACE_R_DIM) ? final_addr_mod : ADDR_MOD_1;
+            const std::uint8_t addr_mod = ((row + ELTWISE_MATH_ROWS) == ckernel::FACE_R_DIM) ? final_addr_mod : ADDR_MOD_1;
             TTI_MOVB2D(
                 p_mov::DEST_32B_LOW,
                 srcb_row_base + ckernel::FACE_R_DIM + row,
@@ -129,7 +129,7 @@ constexpr std::uint32_t TRANSPOSE_DEST_BANK0_FREE_SLOTS   = TRANSPOSE_DEST_REPLA
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 constexpr bool transpose_dest_issue_from_risc_mode()
 {
-    return TRANSPOSE_OF_FACES && EN_32BIT_DEST && TRANSPOSE_DEST_PAIRED_FACE_GROUPS * TRANSPOSE_DEST_FACE_BLOCK_LEN > TRANSPOSE_DEST_BANK0_FREE_SLOTS;
+    return TRANSPOSE_OF_FACES && EN_32BIT_DEST && ((TRANSPOSE_DEST_PAIRED_FACE_GROUPS * TRANSPOSE_DEST_FACE_BLOCK_LEN) > TRANSPOSE_DEST_BANK0_FREE_SLOTS);
 }
 
 // Set by init when the 32-bit face transpose is issued from the RISC (4-row arch only).

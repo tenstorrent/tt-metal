@@ -310,11 +310,11 @@ struct TileSlice : TileSliceHostDev<MAX_BYTES> {
             uint32_t face_idx_r = h / tile_info.face_dim_r;
             uint32_t face_idx_c = w / tile_info.face_dim_c;
             uint32_t num_faces_c = tile_info.tile_dim_c / tile_info.face_dim_c;
-            uint32_t face_idx = face_idx_r * num_faces_c + face_idx_c;
-            return face_idx * tile_info.face_dim_r * tile_info.face_dim_c + row_in_face * tile_info.face_dim_c +
+            uint32_t face_idx = (face_idx_r * num_faces_c) + face_idx_c;
+            return (face_idx * tile_info.face_dim_r * tile_info.face_dim_c) + (row_in_face * tile_info.face_dim_c) +
                    col_in_face;
         } else {
-            return w + h * tile_info.tile_dim_r;
+            return w + (h * tile_info.tile_dim_r);
         }
     }
     static inline uint32_t get_exponent_index(tile_info_t& tile_info, uint32_t h, uint32_t w, bool untilize) {
@@ -324,11 +324,11 @@ struct TileSlice : TileSliceHostDev<MAX_BYTES> {
             uint32_t face_idx_r = h / tile_info.face_dim_r;
             uint32_t face_idx_c = w / tile_info.face_dim_c;
             uint32_t num_faces_c = tile_info.tile_dim_c / tile_info.face_dim_c;
-            uint32_t face_idx = face_idx_r * num_faces_c + face_idx_c;
-            return face_idx * tile_info.face_dim_r + row_in_face;
+            uint32_t face_idx = (face_idx_r * num_faces_c) + face_idx_c;
+            return (face_idx * tile_info.face_dim_r) + row_in_face;
         } else {
             // For already untilized data, exponents are in order of row appearance
-            return (w + h * tile_info.tile_dim_r) / tile_info.face_dim_c;
+            return (w + (h * tile_info.tile_dim_r)) / tile_info.face_dim_c;
         }
     }
 

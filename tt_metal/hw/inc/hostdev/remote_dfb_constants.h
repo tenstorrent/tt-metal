@@ -38,7 +38,7 @@ inline constexpr uint32_t PREFETCHER_PIPE_SLOT_CREDIT_LANES_MASK = 0xFFu;
 constexpr uint32_t pack_prefetcher_pipe_slot_relay_word(uint32_t relay_dfb_id, uint32_t num_credit_lanes) {
     // P == 1 encodes as 0 so a single-lane slot is bit-identical to one without the field.
     return (relay_dfb_id & REMOTE_DFB_SLOT_RELAY_ID_MASK) |
-           ((num_credit_lanes > 1 ? num_credit_lanes & PREFETCHER_PIPE_SLOT_CREDIT_LANES_MASK : 0u)
+           (((num_credit_lanes > 1) ? (num_credit_lanes & PREFETCHER_PIPE_SLOT_CREDIT_LANES_MASK) : 0u)
             << PREFETCHER_PIPE_SLOT_CREDIT_LANES_SHIFT);
 }
 
@@ -56,5 +56,5 @@ constexpr uint32_t prefetcher_pipe_slot_credit_lanes(uint32_t relay_word) {
 inline constexpr uint32_t REMOTE_DFB_REGION_HEADER_WORDS = 1;
 
 constexpr uint32_t remote_dfb_config_region_words(uint32_t num_slots) {
-    return REMOTE_DFB_REGION_HEADER_WORDS + num_slots * UINT32_WORDS_PER_REMOTE_DFB_CONFIG;
+    return REMOTE_DFB_REGION_HEADER_WORDS + (num_slots * UINT32_WORDS_PER_REMOTE_DFB_CONFIG);
 }

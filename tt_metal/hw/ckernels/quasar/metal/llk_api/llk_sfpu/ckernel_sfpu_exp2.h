@@ -34,17 +34,17 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
     // Interleaved with calculation of the overflow case y = y * inf, giving inf or NaN.
     // Interleaved with calculation of abs_x = abs(x), which is >= 0.0 unless x is -NaN.
     r = 0x1.41cp-13f;
-    r = r * f + 0x1.5f4p-10f;
-    r = r * f + 0x1.3b4p-7f;
+    r = (r * f) + 0x1.5f4p-10f;
+    r = (r * f) + 0x1.3b4p-7f;
     // Quasar: the Blackhole abs + copysgn pair relies on Blackhole's sign-magnitude integer behaviour.
     // j is an integer-valued float in [-32767, 32767], so take i from j instead.
     _sfpu_round_to_nearest_int32_(j, i);
-    y = r * f + sfpi::vConstFloatPrgm2;
-    r = y * f + sfpi::vConstFloatPrgm1;
+    y = (r * f) + sfpi::vConstFloatPrgm2;
+    r = (y * f) + sfpi::vConstFloatPrgm1;
     y *= std::numeric_limits<float>::infinity();
-    r = r * f + sfpi::vConstFloatPrgm0;
+    r = (r * f) + sfpi::vConstFloatPrgm0;
     abs_x = sfpi::abs(x);
-    r = r * f + 1.0f;
+    r = (r * f) + 1.0f;
 
     // Exclude -NaN: abs(-NaN) remains negative.
     v_if(abs_x >= 0.0f) {
@@ -58,11 +58,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_fp32_accurate_(sfpi::vFloat x) {
                 // Underflow, including subnormals.
                 y = 0.0f;
             }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 
     return y;
 }
@@ -112,7 +112,7 @@ sfpi_inline sfpi::vFloat _sfpu_exp2_bf16_(sfpi::vFloat x, C0 c0, C1 c1, C2 c2) {
     // +inf. Blackhole's final bf16 rounding (SFPSTOCHRND) turns that NaN into +inf; Quasar's SFP_STOCH_RND
     // keeps the NaN, so saturate explicitly.
     v_if(exponential_part >= 255) { y = std::numeric_limits<float>::infinity(); }
-    v_endif;
+    v_endif
 
     // SFPSTORE truncates fp32→bf16; round explicitly so the bf16 result matches
     // a faithful nearest-even rounding of the fp32 mathematical value, and so

@@ -30,18 +30,18 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
     //
     // Quasar: sfpi::is_finite spelled out. SFPI lowers its nearby() compare to a CC-only SFPIADD into read-only
     // LREG8, which leaves the lane mask unchanged on Quasar.
-    v_if(val != 0.0f && sfpi::exexp(val, sfpi::ExponentMode::Biased) < 255) {
+    v_if((val != 0.0f) && (sfpi::exexp(val, sfpi::ExponentMode::Biased) < 255)) {
         // Fast inverse square-root seed + Newton-Raphson refinements.
         sfpi::vUInt magic = sfpi::as<sfpi::vUInt>(sfpi::vFloat(sfpi::sFloat16b(0x5f37)));
         sfpi::vFloat approx = sfpi::as<sfpi::vFloat>(magic - (sfpi::as<sfpi::vUInt>(val) >> 1));
         sfpi::vFloat neg_half_val = val * -0.5f;
 #pragma GCC unroll 2
         for (int i = 0; i < NEWTON_ITERATIONS; i++) {
-            approx = ((approx * approx) * neg_half_val + 1.5f) * approx;
+            approx = (((approx * approx) * neg_half_val) + 1.5f) * approx;
         }
         out = approx * val;
     }
-    v_endif;
+    v_endif
 
     // IEEE sqrt(-inf) = NaN, where the pass-through above yields -inf. Opt-in because it is not
     // free (always-on costs erfinv ~1.13x) and no production consumer can reach a -inf; only the
@@ -52,7 +52,7 @@ sfpi_inline sfpi::vFloat sfpu_sqrt_custom(sfpi::vFloat in) {
     if constexpr (NEGATIVE_INFINITY_SAFE) {
         constexpr std::int32_t negative_infinity_bits = static_cast<std::int32_t>(0xFF800000);
         v_if(sfpi::as<sfpi::vInt>(val) == negative_infinity_bits) { out = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
     }
     return out;
 }

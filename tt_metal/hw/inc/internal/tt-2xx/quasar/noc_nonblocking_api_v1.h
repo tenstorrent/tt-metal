@@ -140,7 +140,7 @@ inline __attribute__((always_inline)) uint32_t get_noc_counter_address(uint32_t 
 
     constexpr uint32_t noc_stride = sizeof(decltype(std::declval<NocBarrierCounter>().noc[0]));
 
-    return base + noc * noc_stride + compile_time_offset;
+    return base + (noc * noc_stride) + compile_time_offset;
 }
 
 // noc_nonposted_writes_acked
@@ -320,7 +320,7 @@ inline __attribute__((always_inline)) void noc_cmd_buf_set_targ_addr_coordinate(
 
 inline __attribute__((always_inline)) void noc_cmd_buf_set_targ_addr(
     uint32_t noc, uint32_t cmd_buf, uint64_t targ_addr) {
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(targ_addr & 0xFFFFFFFF));
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(targ_addr & 0xFFFFFFFFU));
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, (uint32_t)(targ_addr >> 32) & NOC_PCIE_MASK);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_COORDINATE, (uint32_t)(targ_addr >> NOC_ADDR_COORD_SHIFT));
 }
@@ -331,7 +331,7 @@ inline __attribute__((always_inline)) void noc_cmd_buf_set_ret_addr_coordinate(
 }
 
 inline __attribute__((always_inline)) void noc_cmd_buf_set_ret_addr(uint32_t noc, uint32_t cmd_buf, uint64_t ret_addr) {
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_LO, (uint32_t)(ret_addr & 0xFFFFFFFF));
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_LO, (uint32_t)(ret_addr & 0xFFFFFFFFU));
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_MID, (uint32_t)(ret_addr >> 32) & NOC_PCIE_MASK);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_COORDINATE, (uint32_t)(ret_addr >> NOC_ADDR_COORD_SHIFT));
 }
@@ -356,13 +356,13 @@ inline __attribute__((always_inline)) uint32_t noc_get_interim_inline_value_addr
 #elif defined(COMPILE_FOR_ERISC)
     uintptr_t src_addr = MEM_AERISC_L1_INLINE_BASE + (2 * MEM_L1_INLINE_SIZE_PER_NOC) * proc_type;
 #else
-    uintptr_t src_addr = MEM_L1_INLINE_BASE + (2 * MEM_L1_INLINE_SIZE_PER_NOC) * proc_type;
+    uintptr_t src_addr = MEM_L1_INLINE_BASE + ((2 * MEM_L1_INLINE_SIZE_PER_NOC) * proc_type);
 #endif
 
 #ifdef COMPILE_FOR_TRISC
     ASSERT(0);  // we do not have L1 space for inline values for TRISCs.
 #endif
-    src_addr += noc * MEM_L1_INLINE_SIZE_PER_NOC + offset;
+    src_addr += (noc * MEM_L1_INLINE_SIZE_PER_NOC) + offset;
     return src_addr;
 }
 
@@ -434,7 +434,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write(
     NocCmdBufLock lock(cmd_buf);
     while (!noc_cmd_buf_ready(noc, cmd_buf)) {
     }
-    if constexpr (update_counter && noc_mode == DM_DYNAMIC_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DYNAMIC_NOC)) {
         if (posted) {
             inc_noc_counter_val<proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc, 1);
         } else {
@@ -459,7 +459,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write(
     NOC_CMD_BUF_WRITE_REG(
         noc, cmd_buf, NOC_RET_ADDR_COORDINATE, (uint32_t)(dest_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_AT_LEN, len_bytes);
-    if constexpr (update_counter && noc_mode == DM_DEDICATED_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DEDICATED_NOC)) {
         if (posted) {
             __atomic_fetch_add(&noc_posted_writes_num_issued[noc], 1, __ATOMIC_RELAXED);
         } else {
@@ -615,7 +615,7 @@ inline __attribute__((always_inline)) void noc_init(uint32_t atomic_ret_val) {
             (uint32_t)(xy_local_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
 
         uint64_t atomic_ret_addr = NOC_XY_ADDR(my_x, my_y, atomic_ret_val);
-        NOC_CMD_BUF_WRITE_REG(noc, NCRISC_AT_CMD_BUF, NOC_RET_ADDR_LO, (uint32_t)(atomic_ret_addr & 0xFFFFFFFF));
+        NOC_CMD_BUF_WRITE_REG(noc, NCRISC_AT_CMD_BUF, NOC_RET_ADDR_LO, (uint32_t)(atomic_ret_addr & 0xFFFFFFFFU));
         NOC_CMD_BUF_WRITE_REG(noc, NCRISC_AT_CMD_BUF, NOC_RET_ADDR_MID, 0x0);
         NOC_CMD_BUF_WRITE_REG(
             noc,
@@ -926,14 +926,14 @@ inline __attribute__((always_inline)) void noc_fast_atomic_increment(
     }
     while (!noc_cmd_buf_ready(noc, cmd_buf)) {
     }
-    if constexpr (noc_mode == DM_DYNAMIC_NOC || program_ret_addr == true) {
+    if constexpr ((noc_mode == DM_DYNAMIC_NOC) || (program_ret_addr == true)) {
         uint32_t noc_id_reg = NOC_CMD_BUF_READ_REG(noc, 0, NOC_NODE_ID);
         uint32_t my_x = noc_id_reg & NOC_NODE_ID_MASK;
         uint32_t my_y = (noc_id_reg >> NOC_ADDR_NODE_ID_BITS) & NOC_NODE_ID_MASK;
         uint64_t atomic_ret_addr = NOC_XY_ADDR(my_x, my_y, atomic_ret_val);
-        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_LO, (uint32_t)(atomic_ret_addr & 0xFFFFFFFF));
+        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_LO, (uint32_t)(atomic_ret_addr & 0xFFFFFFFFU));
     }
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(addr & 0xFFFFFFFF));
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(addr & 0xFFFFFFFFU));
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, (uint32_t)(addr >> 32) & NOC_PCIE_MASK);
     NOC_CMD_BUF_WRITE_REG(
         noc, cmd_buf, NOC_TARG_ADDR_COORDINATE, (uint32_t)(addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
@@ -987,9 +987,9 @@ inline __attribute__((always_inline)) void noc_fast_multicast_atomic_increment(
         uint32_t my_x = noc_id_reg & NOC_NODE_ID_MASK;
         uint32_t my_y = (noc_id_reg >> NOC_ADDR_NODE_ID_BITS) & NOC_NODE_ID_MASK;
         uint64_t atomic_ret_addr = NOC_XY_ADDR(my_x, my_y, atomic_ret_val);
-        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_LO, (uint32_t)(atomic_ret_addr & 0xFFFFFFFF));
+        NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_LO, (uint32_t)(atomic_ret_addr & 0xFFFFFFFFU));
     }
-    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(addr & 0xFFFFFFFF));
+    NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, (uint32_t)(addr & 0xFFFFFFFFU));
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_MID, (uint32_t)(addr >> 32) & NOC_PCIE_MASK);
     NOC_CMD_BUF_WRITE_REG(
         noc, cmd_buf, NOC_TARG_ADDR_COORDINATE, (uint32_t)(addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
@@ -1022,7 +1022,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_read_with_transaction
     uint32_t noc, uint32_t cmd_buf, uint32_t src_base_addr, uint32_t src_addr, uint32_t dest_addr, uint32_t trid) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
     NocCmdBufLock lock(cmd_buf);
-    if constexpr (noc_mode == DM_DYNAMIC_NOC && !skip_ptr_update) {
+    if constexpr ((noc_mode == DM_DYNAMIC_NOC) && !skip_ptr_update) {
         inc_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc, 1);
     }
     uint32_t src_addr_;
@@ -1039,7 +1039,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_read_with_transaction
 
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_RET_ADDR_LO, dest_addr);
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_TARG_ADDR_LO, src_addr_);  // (uint32_t)src_addr
-    if constexpr (noc_mode == DM_DEDICATED_NOC && !skip_ptr_update) {
+    if constexpr ((noc_mode == DM_DEDICATED_NOC) && !skip_ptr_update) {
         __atomic_fetch_add(&noc_reads_num_issued[noc], 1, __ATOMIC_RELAXED);
     }
     noc_io_fence();
@@ -1145,7 +1145,7 @@ template <uint8_t noc_mode = DM_DEDICATED_NOC, bool inc_num_issued = true, bool 
 inline __attribute__((always_inline)) void ncrisc_noc_read_with_state(
     uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
-    if constexpr (inc_num_issued && noc_mode == DM_DYNAMIC_NOC) {
+    if constexpr (inc_num_issued && (noc_mode == DM_DYNAMIC_NOC)) {
         inc_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc, 1);
     }
 
@@ -1159,7 +1159,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_read_with_state(
     }
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
 
-    if constexpr (inc_num_issued && noc_mode == DM_DEDICATED_NOC) {
+    if constexpr (inc_num_issued && (noc_mode == DM_DEDICATED_NOC)) {
         noc_reads_num_issued[noc] += 1;
     }
 }
@@ -1274,7 +1274,7 @@ template <uint8_t noc_mode = DM_DEDICATED_NOC, bool posted = false, bool update_
 inline __attribute__((always_inline)) void ncrisc_noc_write_with_state(
     uint32_t noc, uint32_t cmd_buf, uint32_t src_local_addr, uint32_t dst_local_addr, uint32_t len_bytes = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
-    if constexpr (update_counter && noc_mode == DM_DYNAMIC_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DYNAMIC_NOC)) {
         if constexpr (posted) {
             inc_noc_counter_val<proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc, 1);
         } else {
@@ -1293,7 +1293,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_write_with_state(
     }
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
 
-    if constexpr (update_counter && noc_mode == DM_DEDICATED_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DEDICATED_NOC)) {
         if constexpr (posted) {
             noc_posted_writes_num_issued[noc] += 1;
         } else {
@@ -1432,7 +1432,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_with_state(
     uint32_t noc, uint32_t cmd_buf, uint32_t val = 0, uint64_t dest_addr = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
     static_assert("Error: Only High or Low address update is supported" && (update_addr_lo && update_addr_hi) == 0);
-    if constexpr (update_counter && noc_mode == DM_DYNAMIC_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DYNAMIC_NOC)) {
         if constexpr (posted) {
             inc_noc_counter_val<proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc, 1);
         } else {
@@ -1454,7 +1454,7 @@ inline __attribute__((always_inline)) void noc_fast_write_dw_inline_with_state(
     }
     NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CTRL_LO, NOC_CTRL_SEND_REQ);
 
-    if constexpr (update_counter && noc_mode == DM_DEDICATED_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DEDICATED_NOC)) {
         if constexpr (posted) {
             noc_posted_writes_num_issued[noc] += 1;
         } else {
@@ -1624,7 +1624,7 @@ template <
 inline __attribute__((always_inline)) void noc_read_with_state(
     uint32_t noc, uint64_t src_addr, uint32_t dst_addr, uint32_t size) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
-    if constexpr (send && noc_mode == DM_DYNAMIC_NOC) {
+    if constexpr (send && (noc_mode == DM_DYNAMIC_NOC)) {
         inc_noc_counter_val<proc_type, NocBarrierType::READS_NUM_ISSUED>(noc, 1);
     }
 
@@ -1654,7 +1654,7 @@ inline __attribute__((always_inline)) void noc_read_with_state(
     // Only a call that issues a transaction has a response to account for. ncrisc_noc_reads_flushed() compares this
     // counter against NIU_MST_RD_RESP_RECEIVED, so counting a call that merely programs state would leave
     // noc_async_read_barrier() waiting on a response that was never requested.
-    if constexpr (send && noc_mode == DM_DEDICATED_NOC) {
+    if constexpr (send && (noc_mode == DM_DEDICATED_NOC)) {
         noc_reads_num_issued[noc] += 1;
     }
 }
@@ -1731,7 +1731,7 @@ template <
 inline __attribute__((always_inline)) void noc_write_with_state(
     uint32_t noc, uint32_t src_addr, uint64_t dst_addr, uint32_t size = 0, uint32_t ndests = 1) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
-    if constexpr (update_counter && noc_mode == DM_DYNAMIC_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DYNAMIC_NOC)) {
         if constexpr (posted) {
             inc_noc_counter_val<proc_type, NocBarrierType::POSTED_WRITES_NUM_ISSUED>(noc, 1);
         } else {
@@ -1764,7 +1764,7 @@ inline __attribute__((always_inline)) void noc_write_with_state(
         NOC_CMD_BUF_WRITE_REG(noc, cmd_buf, NOC_CMD_CTRL, NOC_CTRL_SEND_REQ);
     }
 
-    if constexpr (update_counter && noc_mode == DM_DEDICATED_NOC) {
+    if constexpr (update_counter && (noc_mode == DM_DEDICATED_NOC)) {
         if constexpr (posted) {
             noc_posted_writes_num_issued[noc] += 1;
         } else {

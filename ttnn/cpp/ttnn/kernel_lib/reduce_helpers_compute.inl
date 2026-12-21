@@ -154,7 +154,7 @@ ALWI void sfpu_copy_and_fold(
 template <typename AccumulateT>
 ALWI bool sfpu_is_first_tile(uint32_t axis_index, const AccumulateT& accumulate) {
     if constexpr (is_accumulate_v<AccumulateT>) {
-        return axis_index == 0 && accumulate.is_first();
+        return (axis_index == 0) && accumulate.is_first();
     }
     return axis_index == 0;
 }
@@ -184,11 +184,11 @@ ALWI void reduce_post_mul_tile(uint32_t dst, uint32_t scaler_bits) {
 // =============================================================================
 
 constexpr bool reconfig_input(ReduceDataFormatReconfigMode mode) {
-    return mode == ReduceDataFormatReconfigMode::INPUT || mode == ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT;
+    return (mode == ReduceDataFormatReconfigMode::INPUT) || (mode == ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT);
 }
 
 constexpr bool reconfig_output(ReduceDataFormatReconfigMode mode) {
-    return mode == ReduceDataFormatReconfigMode::OUTPUT || mode == ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT;
+    return (mode == ReduceDataFormatReconfigMode::OUTPUT) || (mode == ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT);
 }
 
 // =============================================================================
@@ -200,7 +200,7 @@ constexpr bool waits_bulk(ReduceInputPolicy p) { return p == ReduceInputPolicy::
 constexpr bool waits_upfront(ReduceInputPolicy p) { return p == ReduceInputPolicy::WaitUpfrontNoPop; }
 constexpr bool no_wait(ReduceInputPolicy p) { return p == ReduceInputPolicy::NoWaitNoPop; }
 constexpr bool should_pop(ReduceInputPolicy p) {
-    return p == ReduceInputPolicy::WaitAndPopPerTile || p == ReduceInputPolicy::BulkWaitBulkPop;
+    return (p == ReduceInputPolicy::WaitAndPopPerTile) || (p == ReduceInputPolicy::BulkWaitBulkPop);
 }
 constexpr bool manages_cb(ReduceInputPolicy p) {
     // Returns true if the reduce function manages CB wait/reserve/push (not preloaded)
@@ -260,7 +260,7 @@ ALWI void reload_accumulator_if_needed(
             // of that face, restoring the exact layout GMPOOL expects. The SFPU path never runs
             // GMPOOL — its running max is a plain full-tile value — so it must not transpose.
             constexpr bool reload_within_face_transpose =
-                (reduce_type == PoolType::MAX && reduce_dim == ReduceDim::REDUCE_ROW && !is_sfpu);
+                ((reduce_type == PoolType::MAX) && (reduce_dim == ReduceDim::REDUCE_ROW) && !is_sfpu);
 
             reconfig_data_format_srca(prev_srca_cb, accumulate.config.cb_accumulator);
             copy_init(
@@ -508,11 +508,11 @@ ALWI void reduce(
                         input_dfb.pop_front(onetile);
                     } else if constexpr (waits_bulk(input_policy)) {
                         // BulkWaitBulkPop: use indexed access
-                        uint32_t tile_idx = ht * stride + wt;
+                        uint32_t tile_idx = (ht * stride) + wt;
                         reduce_tile<reduce_type, reduce_dim>(
                             input_dfb_id, scaler_dfb_id, tile_idx, 0, dst_idx);
                     } else {  // PreloadedPolicy or PersistentPolicy: indexed access
-                        uint32_t tile_idx = batch_offset + ht * stride + wt;
+                        uint32_t tile_idx = batch_offset + (ht * stride) + wt;
                         reduce_tile<reduce_type, reduce_dim>(
                             input_dfb_id, scaler_dfb_id, tile_idx, 0, dst_idx);
                     }
@@ -571,7 +571,7 @@ ALWI void reduce(
                 }
                 if constexpr (is_sfpu) {
                     // Fold needed if the axis has >1 tile, or Accumulate reloaded a result into DST.
-                    if (Wt > 1 || (!defer_acc && !detail::sfpu_is_first_tile(0, accumulate))) {
+                    if ((Wt > 1) || (!defer_acc && !detail::sfpu_is_first_tile(0, accumulate))) {
                         detail::sfpu_reduce_fold_init<reduce_type, reduce_format>();
                     }
                 }
@@ -668,7 +668,7 @@ ALWI void reduce(
         uint32_t batch_offset = 0;
         for (uint32_t nc = 0; nc < num_batches; ++nc) {
             for (uint32_t wt = 0; wt < Wt; wt += chunk_size) {
-                uint32_t chunk_end = (wt + chunk_size < Wt) ? (wt + chunk_size) : Wt;
+                uint32_t chunk_end = ((wt + chunk_size) < Wt) ? (wt + chunk_size) : Wt;
                 uint32_t current_chunk = chunk_end - wt;
                 uint32_t tiles_in_chunk = Ht * current_chunk;
 
@@ -686,7 +686,7 @@ ALWI void reduce(
                 }
                 if constexpr (is_sfpu) {
                     // Fold needed if the axis has >1 tile, or Accumulate reloaded a result into DST.
-                    if (Ht > 1 || (!defer_acc && !detail::sfpu_is_first_tile(0, accumulate))) {
+                    if ((Ht > 1) || (!defer_acc && !detail::sfpu_is_first_tile(0, accumulate))) {
                         detail::sfpu_reduce_fold_init<reduce_type, reduce_format>();
                     }
                 }
@@ -705,11 +705,11 @@ ALWI void reduce(
                                     input_dfb_id, 0, dst_idx, sfpu_work_dst, is_first_tile);
                                 input_dfb.pop_front(onetile);
                             } else if constexpr (waits_bulk(input_policy)) {
-                                const uint32_t tile_idx = ht * current_chunk + (i - wt);
+                                const uint32_t tile_idx = (ht * current_chunk) + (i - wt);
                                 detail::sfpu_copy_and_fold<reduce_type, reduce_format>(
                                     input_dfb_id, tile_idx, dst_idx, sfpu_work_dst, is_first_tile);
                             } else {
-                                const uint32_t tile_idx = batch_offset + ht * stride + i;
+                                const uint32_t tile_idx = batch_offset + (ht * stride) + i;
                                 detail::sfpu_copy_and_fold<reduce_type, reduce_format>(
                                     input_dfb_id, tile_idx, dst_idx, sfpu_work_dst, is_first_tile);
                             }
@@ -721,11 +721,11 @@ ALWI void reduce(
                             input_dfb.pop_front(onetile);
                         } else if constexpr (waits_bulk(input_policy)) {
                             // BulkWaitBulkPop: use indexed access
-                            uint32_t tile_idx = ht * current_chunk + (i - wt);
+                            uint32_t tile_idx = (ht * current_chunk) + (i - wt);
                             reduce_tile<reduce_type, reduce_dim>(
                                 input_dfb_id, scaler_dfb_id, tile_idx, 0, dst_idx);
                         } else {  // PreloadedPolicy or PersistentPolicy: indexed access
-                            uint32_t tile_idx = batch_offset + ht * stride + i;
+                            uint32_t tile_idx = batch_offset + (ht * stride) + i;
                             reduce_tile<reduce_type, reduce_dim>(
                                 input_dfb_id, scaler_dfb_id, tile_idx, 0, dst_idx);
                         }

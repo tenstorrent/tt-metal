@@ -39,7 +39,7 @@ struct ChunkedContext {
 
 constexpr uint32_t chunks_until_next_multiple(uint32_t processed_chunks, uint32_t alignment) {
     const uint32_t remainder = processed_chunks % alignment;
-    return remainder == 0 ? 0 : alignment - remainder;
+    return (remainder == 0) ? 0 : (alignment - remainder);
 }
 
 // Single source of truth for the in-place latent-V predicate, derived identically by the
@@ -83,7 +83,7 @@ struct RotatedQSlots {
     }
 
     constexpr uint32_t at(uint32_t slot) const {
-        return slot < base_count ? base_start + slot : remainder_start + slot - base_count;
+        return (slot < base_count) ? (base_start + slot) : (remainder_start + slot - base_count);
     }
 };
 
@@ -94,14 +94,14 @@ template <bool Rotated>
 constexpr uint32_t padded_slot_flat_q(
     const RotatedQSlots& slots, uint32_t flat_start, uint32_t owned_count, uint32_t q_iter, uint32_t unit_chunks) {
     if constexpr (Rotated) {
-        return slots.at(owned_count - unit_chunks + q_iter % unit_chunks);
+        return slots.at(owned_count - unit_chunks + (q_iter % unit_chunks));
     } else {
         return flat_start + q_iter;
     }
 }
 
 constexpr uint32_t rotated_iter_base(uint32_t args_base, uint32_t iter_stride, uint32_t ordinal) {
-    return args_base + ordinal * iter_stride;
+    return args_base + (ordinal * iter_stride);
 }
 
 // Ordinal of `ring_iter` within the ACTIVE subsequence. All three kernels index the schedule by
@@ -167,7 +167,8 @@ constexpr uint32_t dummy_kv_chunks_for_phase_alignment(uint32_t processed_chunks
  */
 inline uint32_t chunked_kv_global_tile_for_local(
     uint32_t ring_id, uint32_t local_tile_idx, uint32_t chunk_size_t, uint32_t kv_region_Nt) {
-    return (local_tile_idx / kv_region_Nt) * chunk_size_t + ring_id * kv_region_Nt + (local_tile_idx % kv_region_Nt);
+    return ((local_tile_idx / kv_region_Nt) * chunk_size_t) + (ring_id * kv_region_Nt) +
+           (local_tile_idx % kv_region_Nt);
 }
 
 template <uint32_t chunk_size_t, uint32_t kv_region_Nt>
@@ -186,7 +187,7 @@ inline uint32_t kv_global_tile_for_local(
     if constexpr (chunked_enabled) {
         return chunked_kv_global_tile_for_local(ring_id, local_tile_idx, chunk_size_t, kv_region_Nt);
     } else {
-        return ring_id * kv_local_padded_Nt + local_tile_idx;
+        return (ring_id * kv_local_padded_Nt) + local_tile_idx;
     }
 }
 
@@ -249,7 +250,7 @@ inline uint32_t chunked_q_global_end_tile(
         }
         return q_pre_wrap_start_tile + q_pre_wrap_tile_count;
     } else {
-        return logical_nt - q_local_padded_Nt * ring_size + (ring_index + 1) * q_local_padded_Nt;
+        return logical_nt - (q_local_padded_Nt * ring_size) + ((ring_index + 1) * q_local_padded_Nt);
     }
 }
 
@@ -322,8 +323,8 @@ inline uint32_t geometric_len(uint32_t shard_tokens, uint32_t logical_n, uint32_
     if (b >= nb) {
         return 0;
     }
-    const uint32_t start = s * shard_tokens + b * kBlockTokens;
-    const uint32_t end = std::min({start + kBlockTokens, s * shard_tokens + shard_tokens, logical_n});
-    return end > start ? end - start : 0;
+    const uint32_t start = (s * shard_tokens) + (b * kBlockTokens);
+    const uint32_t end = std::min({start + kBlockTokens, (s * shard_tokens) + shard_tokens, logical_n});
+    return (end > start) ? (end - start) : 0;
 }
 }  // namespace sparse_blocks

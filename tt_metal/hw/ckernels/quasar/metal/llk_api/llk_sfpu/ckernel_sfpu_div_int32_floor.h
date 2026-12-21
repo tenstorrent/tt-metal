@@ -31,26 +31,26 @@ sfpi_inline void calculate_div_int32_body(
     // Convert to floats, but check for the edge case mentioned above.
     sfpi::vFloat b_f = sfpi::convert<sfpi::vFloat>(b, sfpi::RoundMode::Nearest);
     v_if(b_f < 0.0f) { b_f = 0x1.0p31f; }
-    v_endif;
+    v_endif
 
     // Compute 1/b accurate to ~22 bits of precision via Halley's Method.
     // Since the inputs can be as large as 2**31-1, this only gives us an
     // initial approximation.
     // We interleave SFPMAD with the loading and conversion of `a`.
     sfpi::vFloat inv_b_f = sfpi::approx_recip(b_f);
-    sfpi::vFloat e = -inv_b_f * b_f + 1.0f;
+    sfpi::vFloat e = (-inv_b_f * b_f) + 1.0f;
     sfpi::vInt a_orig = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-    e = e * e + e;
+    e = (e * e) + e;
     sfpi::vMag a = sfpi::abs(a_orig);
-    inv_b_f = e * inv_b_f + inv_b_f;
+    inv_b_f = (e * inv_b_f) + inv_b_f;
     sfpi::vFloat a_f = sfpi::convert<sfpi::vFloat>(a, sfpi::RoundMode::Nearest);
     v_if(a_f < 0.0f) { a_f = 0x1.0p31f; }
-    v_endif;
+    v_endif
 
     // Initial approximation q = a * 1/b.
     // We add a special mantissa alignment factor 2.0f**(23+10), which shifts
     // the mantissa so that we extract the top 22 bits of the result.
-    sfpi::vFloat q_f = a_f * inv_b_f + sfpi::vConstFloatPrgm0;
+    sfpi::vFloat q_f = (a_f * inv_b_f) + sfpi::vConstFloatPrgm0;
     sfpi::vMag q_m = sfpi::exman(q_f);
 
     // Compute qb = q * b.  This tells us how close our approximation `q` is to
@@ -97,11 +97,11 @@ sfpi_inline void calculate_div_int32_body(
     // positive magnitude 2**31 rather than a negative remainder.
     // Normalize the correction's sign so q and r can be updated unconditionally.
     sfpi::vInt cor = correction;
-    v_if(r < 0 && q != 0) {
+    v_if((r < 0) && (q != 0)) {
         tmp = -tmp;
         cor = -cor;
     }
-    v_endif;
+    v_endif
     // Keep this operand order with the sign updates above: it avoids an extra
     // move in current Blackhole SFPI allocation. Recheck both rounding modes.
     q = cor + q;
@@ -119,7 +119,7 @@ sfpi_inline void calculate_div_int32_body(
         q += 1;
         r = r_minus_b;
     }
-    v_endif;
+    v_endif
 
     sfpi::vInt result = q;
 
@@ -140,10 +140,10 @@ sfpi_inline void calculate_div_int32_body(
 
         if constexpr (floor) {
             v_if(r != 0) { result -= 1; }
-            v_endif;
+            v_endif
         }
     }
-    v_endif;
+    v_endif
 
     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
 }

@@ -30,7 +30,8 @@
 void kernel_main() {
     const uint32_t num_threads = get_num_threads();
     const uint32_t total_tiles = get_arg(args::num_tiles);
-    const uint32_t num_tiles = total_tiles / num_threads + (get_my_thread_id() < total_tiles % num_threads ? 1u : 0u);
+    const uint32_t num_tiles =
+        (total_tiles / num_threads) + ((get_my_thread_id() < (total_tiles % num_threads)) ? 1u : 0u);
 
     DataflowBuffer dfb_in(dfb::in);
     DataflowBuffer dfb_out(dfb::out);

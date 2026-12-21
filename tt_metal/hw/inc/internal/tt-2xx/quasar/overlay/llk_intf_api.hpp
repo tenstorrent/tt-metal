@@ -88,67 +88,67 @@ inline uint64_t fast_llk_reg_read(uint64_t addr) {
 // -----------------------------------------------------------------------------
 
 inline __attribute__((always_inline)) void llk_intf_reset(uint64_t llk_if, uint64_t counter) {
-    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                           counter * COUNTER_REG_SIZE +
+    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                           (counter * COUNTER_REG_SIZE) +
                            TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__RESET_REG_OFFSET)) = 1;
 }
 
 inline __attribute__((always_inline)) void llk_intf_inc_posted(uint64_t llk_if, uint64_t counter, uint64_t inc) {
-    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                           counter * COUNTER_REG_SIZE +
+    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                           (counter * COUNTER_REG_SIZE) +
                            TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__POSTED_REG_OFFSET)) = inc;
 }
 
 inline __attribute__((always_inline)) void llk_intf_inc_acked(uint64_t llk_if, uint64_t counter, uint64_t inc) {
-    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                           counter * COUNTER_REG_SIZE +
+    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                           (counter * COUNTER_REG_SIZE) +
                            TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__ACKED_REG_OFFSET)) = inc;
 }
 
 inline __attribute__((always_inline)) uint64_t llk_intf_get_occupancy(uint64_t llk_if, uint64_t counter) {
     return *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR +
-                                  llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+                                  (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
                                   TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__POSTED_REG_OFFSET));
 }
 
 inline __attribute__((always_inline)) uint64_t llk_intf_get_free_space(uint64_t llk_if, uint64_t counter) {
     return *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR +
-                                  llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+                                  (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
                                   TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__ACKED_REG_OFFSET));
 }
 
 inline __attribute__((always_inline)) void llk_intf_set_capacity(uint64_t llk_if, uint64_t counter, uint64_t cap) {
-    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                           counter * COUNTER_REG_SIZE +
+    *((volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                           (counter * COUNTER_REG_SIZE) +
                            TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__BUFFER_CAPACITY_REG_OFFSET)) =
         cap;
 }
 
 inline __attribute__((always_inline)) uint64_t llk_intf_get_capacity(uint64_t llk_if, uint64_t counter) {
     return *((
-        volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                            counter * COUNTER_REG_SIZE +
+        volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                            (counter * COUNTER_REG_SIZE) +
                             TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__BUFFER_CAPACITY_REG_OFFSET));
 }
 
 inline __attribute__((always_inline)) uint64_t llk_intf_get_posted(uint64_t llk_if, uint64_t counter) {
     return *(
-        (volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                             counter * COUNTER_REG_SIZE +
+        (volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                             (counter * COUNTER_REG_SIZE) +
                              TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__READ_POSTED_REG_OFFSET));
 }
 
 inline __attribute__((always_inline)) uint64_t llk_intf_get_acked(uint64_t llk_if, uint64_t counter) {
     return *(
-        (volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                             counter * COUNTER_REG_SIZE +
+        (volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                             (counter * COUNTER_REG_SIZE) +
                              TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__READ_ACKED_REG_OFFSET));
 }
 
 inline __attribute__((always_inline)) uint64_t llk_intf_get_error(uint64_t llk_if, uint64_t counter) {
     return *(
-        (volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + llk_if * LLK_REG_SIZE +
-                             counter * COUNTER_REG_SIZE +
+        (volatile uint32_t*)(TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_REG_MAP_BASE_ADDR + (llk_if * LLK_REG_SIZE) +
+                             (counter * COUNTER_REG_SIZE) +
                              TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__ERROR_STATUS_REG_OFFSET));
 }
 
@@ -160,65 +160,65 @@ inline __attribute__((always_inline)) uint64_t llk_intf_get_error(uint64_t llk_i
 
 inline __attribute__((always_inline)) void fast_llk_intf_reset(uint64_t llk_if, uint64_t counter) {
     fast_llk_reg_write(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
             TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__RESET_REG_ADDR,
         1);
 }
 
 inline __attribute__((always_inline)) void fast_llk_intf_inc_posted(uint64_t llk_if, uint64_t counter, uint64_t inc) {
     fast_llk_reg_write(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
             TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__POSTED_REG_ADDR,
         inc);
 }
 
 inline __attribute__((always_inline)) void fast_llk_intf_inc_acked(uint64_t llk_if, uint64_t counter, uint64_t inc) {
     fast_llk_reg_write(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
             TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__ACKED_REG_ADDR,
         inc);
 }
 
 inline __attribute__((always_inline)) uint64_t fast_llk_intf_get_occupancy(uint64_t llk_if, uint64_t counter) {
     return fast_llk_reg_read(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
         TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__POSTED_REG_ADDR);
 }
 
 inline __attribute__((always_inline)) uint64_t fast_llk_intf_get_free_space(uint64_t llk_if, uint64_t counter) {
     return fast_llk_reg_read(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
         TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__ACKED_REG_ADDR);
 }
 
 inline __attribute__((always_inline)) void fast_llk_intf_set_capacity(uint64_t llk_if, uint64_t counter, uint64_t cap) {
     fast_llk_reg_write(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
             TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__BUFFER_CAPACITY_REG_ADDR,
         cap);
 }
 
 inline __attribute__((always_inline)) uint64_t fast_llk_intf_get_capacity(uint64_t llk_if, uint64_t counter) {
     return fast_llk_reg_read(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
         TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__BUFFER_CAPACITY_REG_ADDR);
 }
 
 inline __attribute__((always_inline)) uint16_t fast_llk_intf_read_posted(uint64_t llk_if, uint64_t counter) {
     return fast_llk_reg_read(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
         TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__READ_POSTED_REG_ADDR);
 }
 
 inline __attribute__((always_inline)) uint16_t fast_llk_intf_read_acked(uint64_t llk_if, uint64_t counter) {
     return fast_llk_reg_read(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
         TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__READ_ACKED_REG_ADDR);
 }
 
 inline __attribute__((always_inline)) uint16_t fast_llk_intf_read_error(uint64_t llk_if, uint64_t counter) {
     return fast_llk_reg_read(
-        llk_if * LLK_REG_SIZE + counter * COUNTER_REG_SIZE +
+        (llk_if * LLK_REG_SIZE) + (counter * COUNTER_REG_SIZE) +
         TT_OVERLAY_LLK_TILE_COUNTERS_TT_LLK_INTERFACE_TILE_COUNTERS_0__ERROR_STATUS_REG_ADDR);
 }
 

@@ -60,7 +60,7 @@ ALWI uint32_t get_full_tile_size(DataFormat format) {
 }
 
 ALWI constexpr bool is_block_float_format(uint32_t format) {
-    return format == 2 || format == 3 || format == 11 || format == 6 || format == 7 || format == 15;
+    return (format == 2) || (format == 3) || (format == 11) || (format == 6) || (format == 7) || (format == 15);
 }
 
 // Returns the DFB's capacity in entries (pages) — used by the debug capacity ASSERTs in the
@@ -122,7 +122,7 @@ constexpr bool dfb_has_32x32_tiles() {
     constexpr uint32_t tile_r_dim = unpack_tile_r_dim[dfb_id];
     constexpr uint32_t tile_c_dim = unpack_tile_c_dim[dfb_id];
 #endif
-    return tile_r_dim == 32 && tile_c_dim == 32;
+    return (tile_r_dim == 32) && (tile_c_dim == 32);
 }
 
 }  // namespace compute_kernel_lib

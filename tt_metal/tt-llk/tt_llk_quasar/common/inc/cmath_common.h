@@ -51,21 +51,21 @@ constexpr MathFidelitySchedule math_fidelity_schedule(const DataFormat src_a_for
     constexpr std::uint32_t requested_phases = math_fidelity_phase_count(fidelity);
 
     const auto has_low_mantissa = [](const DataFormat format)
-    { return format == DataFormat::Float16 || format == DataFormat::Tf32 || format == DataFormat::Float32; };
+    { return (format == DataFormat::Float16) || (format == DataFormat::Tf32) || (format == DataFormat::Float32); };
 
     const bool wide_a = has_low_mantissa(src_a_format);
     const bool wide_b = has_low_mantissa(src_b_format);
 
     std::uint8_t phases = 1;
-    if (wide_a && requested_phases > 1)
+    if (wide_a && (requested_phases > 1))
     {
         phases++;
     }
-    if (wide_b && requested_phases > 2)
+    if (wide_b && (requested_phases > 2))
     {
         phases++;
     }
-    if (wide_a && wide_b && requested_phases > 3)
+    if (wide_a && wide_b && (requested_phases > 3))
     {
         phases++;
     }
@@ -82,7 +82,7 @@ constexpr MathFidelitySchedule math_fidelity_schedule(const DataFormat src_a_for
 template <bool EN_32BIT_DEST>
 constexpr DataFormat dest_src_format(const DataFormat dest_format)
 {
-    return EN_32BIT_DEST && dest_format == DataFormat::Float16_b ? DataFormat::Tf32 : dest_format;
+    return (EN_32BIT_DEST && (dest_format == DataFormat::Float16_b)) ? DataFormat::Tf32 : dest_format;
 }
 
 // Rows one FPU instruction covers: 8 on the base Quasar part, 4 on the narrow one.
@@ -337,7 +337,7 @@ inline void _set_dst_write_addr_by_rows_(const std::uint32_t tile_index)
  */
 constexpr bool face_row_group_present(const std::uint32_t row, const std::uint32_t face_dest_rows)
 {
-    return row < MAX_FPU_ROWS || row < face_dest_rows;
+    return (row < MAX_FPU_ROWS) || (row < face_dest_rows);
 }
 
 /**
