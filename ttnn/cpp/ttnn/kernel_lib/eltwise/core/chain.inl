@@ -2940,7 +2940,7 @@ template <
 struct ComputeFacts {};
 
 ALWI void elem_apply_compute(
-    UnselectedElement, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+    UnselectedElement, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 
 template <
     class ElemT,
@@ -2961,7 +2961,10 @@ ALWI void elem_apply_compute(
     [[maybe_unused]] uint32_t block_sync_count,
     [[maybe_unused]] uint32_t chain_lane_width,
     [[maybe_unused]] uint32_t Ht,
-    [[maybe_unused]] uint32_t Wt) {
+    [[maybe_unused]] uint32_t Wt,
+    // First DEST slot of the block, in tiles: 0 when the chain owns the window (slots are block-relative),
+    // i_flat when it joined a caller's window (tile k uses slot k). See DestWindow.
+    [[maybe_unused]] uint32_t window_base) {
     const ElemT& elem = selected.value;
     // Per-block streaming: pass chunk-local index `j` to exec so Block
     // returns the local CB-front offset (the just-waited window).
@@ -2971,7 +2974,7 @@ ALWI void elem_apply_compute(
         // and its other elements emit nothing.
         if constexpr (!eltwise_chain_skip_compute_v || eltwise_chain_skip_orders_tdma_v) {
             elem.template apply<SlotBase, PrevA, PrevB, PrevP, PackHetero>(
-                i_flat, ht, wt, inner_count, chain_lane_width, Ht, Wt);
+                i_flat, ht, wt, inner_count, chain_lane_width, Ht, Wt, window_base);
         }
     } else if constexpr (is_cb_reader_op_v<ElemT>) {
         // Per-block-iteration input waits — mutually exclusive by policy (Streaming forces
@@ -3020,10 +3023,10 @@ ALWI void elem_apply_compute(
                         ht,
                         /*wt_local=*/j,
                         /*wt_abs=*/(wt + j),
-                        SlotBase + j * chain_lane_width);
+                        SlotBase + (window_base + j) * chain_lane_width);
                 } else {
                     const uint32_t i_arg = use_local_idx ? j : (i_flat + j);
-                    elem.exec(i_arg, ht, wt + j, SlotBase + j * chain_lane_width);
+                    elem.exec(i_arg, ht, wt + j, SlotBase + (window_base + j) * chain_lane_width);
                 }
             }
         } else if constexpr (eltwise_chain_skip_orders_tdma_v) {
@@ -3058,7 +3061,7 @@ ALWI void elem_apply_compute(
             elem.init();  // instance dispatch (see convention note above)
         }
         for (uint32_t j = 0; j < inner_count; ++j) {
-            elem.exec(i_flat + j, SlotBase + j * chain_lane_width);
+            elem.exec(i_flat + j, SlotBase + (window_base + j) * chain_lane_width);
         }
     }
 }
@@ -3067,7 +3070,7 @@ template <bool AnyPackRelu, uint32_t PrevPack, uint32_t LastPackCb, bool PackHet
 struct PackFacts {};
 
 ALWI void elem_apply_pack(
-    UnselectedElement, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
+    UnselectedElement, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t) {}
 
 template <class ElemT, bool AnyPackRelu, uint32_t PrevPack, uint32_t LastPackCb, bool PackHetero, bool PackDfbsConsistent>
 ALWI void elem_apply_pack(
@@ -3079,7 +3082,8 @@ ALWI void elem_apply_pack(
     [[maybe_unused]] uint32_t block_sync_count,
     [[maybe_unused]] uint32_t chain_lane_width,
     [[maybe_unused]] uint32_t Ht,
-    [[maybe_unused]] uint32_t Wt) {
+    [[maybe_unused]] uint32_t Wt,
+    [[maybe_unused]] uint32_t window_base) {  // as in elem_apply_compute
     const ElemT& elem = selected.value;
     [[maybe_unused]] constexpr bool use_local_idx = element_uses_per_block_index_v<ElemT>;
     // upfront reserve is emitted once before the loop (see eltwise_chain_impl)
@@ -3106,7 +3110,7 @@ ALWI void elem_apply_pack(
 #pragma GCC unroll 0
         for (uint32_t j = 0; j < inner_count; ++j) {
             const uint32_t i_arg = use_local_idx ? j : (i_flat + j);
-            elem.exec(i_arg, ht, wt + j, j * chain_lane_width);
+            elem.exec(i_arg, ht, wt + j, (window_base + j) * chain_lane_width);
         }
     } else if constexpr (eltwise_chain_skip_orders_tdma_v) {
 #pragma GCC unroll 0
@@ -3281,7 +3285,13 @@ ALWI void emit_push_per_outer(SelectedElement<E> selected, uint32_t count) {
 // InitReconfigOwner::Caller skips ALL of it: the caller emitted the chain's whole one-time setup itself,
 // once, before its own loop, so this call is pure per-tile compute. InitReconfigOwner is about WHO emits
 // the hoistable setup — it never changes which init is hoistable (that's deduced from uniformity).
-template <InitReconfigOwner Owner = InitReconfigOwner::Chain, std::size_t... Is, class... Es>
+// DestWindow::Chain (default) owns the DEST window per block; Join / JoinAndPack compute in a window the
+// caller acquired, with tile k in slot k (see the DestWindow enum doc in chain.hpp).
+template <
+    InitReconfigOwner Owner = InitReconfigOwner::Chain,
+    DestWindow Window = DestWindow::Chain,
+    std::size_t... Is,
+    class... Es>
 ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices, IterationShape shape, Es... elts) {
     using Chain = EltwiseChain<Es...>;
     static_assert(
@@ -3374,10 +3384,42 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
         Owner == InitReconfigOwner::Chain || ((!is_runtime_conditional_op_v<Es>) && ...),
         "InitReconfigOwner::Caller cannot be used with runtime-conditional elements because their "
         "selected init must execute inside each chain invocation.");
+    // A joined chain lays tile k of the walk in DEST slot k, the caller's layout, so it cannot use the
+    // lane-width, accumulation or per-outer machinery of the chain-owned window.
+    constexpr bool joined = Window != DestWindow::Chain;
+    static_assert(
+        !joined || chain_lane_width_v<Chain> == 1,
+        "eltwise_chain: DestWindow::Join/JoinAndPack requires lane width 1 (every element on Dst::D0): "
+        "tile k of the walk uses DEST slot k, the caller's layout.");
+    static_assert(
+        !joined || !detail::ChainTraits<Es...>::any_dest_accumulation,
+        "eltwise_chain: DestWindow::Join/JoinAndPack cannot be combined with DEST accumulation: the joined "
+        "window is the accumulator.");
+    static_assert(
+        !joined || !detail::ChainTraits<Es...>::any_l1_accumulation,
+        "eltwise_chain: DestWindow::Join/JoinAndPack cannot be combined with L1 accumulation.");
+    static_assert(
+        Window != DestWindow::Join || detail::ChainTraits<Es...>::pack_writer_count == 0,
+        "eltwise_chain: DestWindow::Join cannot contain a PackTile: the caller still holds DEST and has not "
+        "committed it. Use DestWindow::JoinAndPack to pack and release the window.");
+    static_assert(
+        Window != DestWindow::JoinAndPack || detail::ChainTraits<Es...>::pack_writer_count >= 1,
+        "eltwise_chain: DestWindow::JoinAndPack requires at least one PackTile.");
+    static_assert(
+        !joined || !(false || ... || (detail::ChainTraits<Es...>::d[Is].reserve_per_outer ||
+                                      detail::ChainTraits<Es...>::d[Is].push_per_outer)),
+        "eltwise_chain: DestWindow::Join/JoinAndPack does not support a PerOuter output reserve or push: "
+        "the pack walk is separate from the compute walk.");
     // An empty walk is a valid no-op.  Return before any init or DFB lifecycle operation: an
     // upfront wait/reserve for zero tiles is not merely redundant, it can consume a caller-owned
     // window that the chain was asked not to touch.
     if (shape.Ht == 0 || shape.Wt == 0) {
+        if constexpr (Window == DestWindow::JoinAndPack) {
+            // JoinAndPack always closes the caller's window, even with nothing to pack.
+            tile_regs_commit();
+            tile_regs_wait();
+            tile_regs_release();
+        }
         return;
     }
     if constexpr ((detail::reserves_upfront_pushes_per_block<Es>() || ...)) {
@@ -3444,6 +3486,10 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
 
     const uint32_t Ht = shape.Ht;
     const uint32_t Wt = shape.Wt;
+    if constexpr (joined) {
+        // Joined, the slot follows the tile, so the whole shape must fit in the caller's window.
+        ASSERT(Ht * Wt * chain_lane_w <= DEST_AUTO_LIMIT);
+    }
 
     (detail::emit_wait_upfront(detail::select_element<detail::waits_upfront<Es>()>(elts), Ht, Wt), ...);
     (detail::emit_reserve_upfront(detail::select_element<detail::reserves_upfront<Es>()>(elts), Ht, Wt), ...);
@@ -3478,7 +3524,7 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
             const uint32_t inner_count = (wt_base + block_size <= Wt) ? block_size : (Wt - wt_base);
             const uint32_t block_sync_count = synchronize_full_blocks ? block_size : inner_count;
             const uint32_t i_flat = row_base + wt_base;
-            if constexpr (!dest_accumulation) {
+            if constexpr (!dest_accumulation && !joined) {
                 tile_regs_acquire();
             }
             (detail::elem_apply_compute(
@@ -3499,9 +3545,10 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
                  block_sync_count,
                  chain_lane_w,
                  Ht,
-                 Wt),
+                 Wt,
+                 joined ? i_flat : 0),
              ...);
-            if constexpr (!dest_accumulation) {
+            if constexpr (!dest_accumulation && !joined) {
                 tile_regs_commit();
                 tile_regs_wait();
                 if constexpr (detail::ChainTraits<Es...>::any_seed_first_l1_accumulation) {
@@ -3532,7 +3579,8 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
                          block_sync_count,
                          chain_lane_w,
                          Ht,
-                         Wt),
+                         Wt,
+                         0),
                      ...);
                 }
                 tile_regs_release();
@@ -3558,7 +3606,8 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
                  1,
                  0,
                  Ht,
-                 Wt),
+                 Wt,
+                 0),
              ...);
             tile_regs_release();
             (detail::emit_push_per_outer(
@@ -3573,6 +3622,41 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
              detail::select_element < detail::ChainTraits<Es...>::d[Is].pop_a_per_row ||
              detail::ChainTraits<Es...>::d[Is].pop_b_per_row > (elts)),
          ...);
+    }
+    if constexpr (Window == DestWindow::JoinAndPack) {
+        // The caller's window now holds every tile of the shape, tile k in slot k. Close it and pack it
+        // with a second walk over the same blocks, so per-tile and per-block output lifecycles match Chain.
+        tile_regs_commit();
+        tile_regs_wait();
+        for (uint32_t ht = 0; ht < Ht; ++ht) {
+            const uint32_t row_base = ht * Wt;
+            for (uint32_t wt_base = 0; wt_base < Wt;) {
+                const uint32_t inner_count = (wt_base + block_size <= Wt) ? block_size : (Wt - wt_base);
+                const uint32_t block_sync_count = synchronize_full_blocks ? block_size : inner_count;
+                const uint32_t i_flat = row_base + wt_base;
+                (detail::elem_apply_pack(
+                     detail::select_element<
+                         is_pack_tile_op_v<Es>,
+                         detail::PackFacts<
+                             detail::ChainTraits<Es...>::any_pack_relu,
+                             detail::ChainTraits<Es...>::prev.pack[Is],
+                             detail::ChainTraits<Es...>::last_pack_cb,
+                             detail::ChainTraits<Es...>::pack_hetero,
+                             detail::ChainTraits<Es...>::pack_dfbs_consistent>>(elts),
+                     i_flat,
+                     ht,
+                     wt_base,
+                     inner_count,
+                     block_sync_count,
+                     chain_lane_w,
+                     Ht,
+                     Wt,
+                     i_flat),
+                 ...);
+                wt_base += inner_count;
+            }
+        }
+        tile_regs_release();
     }
     if constexpr (whole_shape_dest_accumulation) {
         tile_regs_commit();
@@ -3593,7 +3677,8 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
              1,
              0,
              Ht,
-             Wt),
+             Wt,
+             0),
          ...);
         tile_regs_release();
     }
@@ -3625,11 +3710,12 @@ ALWI void eltwise_chain_impl([[maybe_unused]] std::index_sequence<Is...> indices
 
 // Public entry. `InitReconfigOwner Owner` (default Chain) says who emits the chain's one-time setup:
 // Chain = this call emits it; Caller = the caller emitted it once, outside its loop (see the
-// InitReconfigOwner enum doc). It never changes which init is hoistable. (default lives on the
+// InitReconfigOwner enum doc). It never changes which init is hoistable. `DestWindow Window` (default
+// Chain) says who owns the DEST window (see the DestWindow enum doc). (Defaults live on the
 // declaration in chain.hpp.)
-template <InitReconfigOwner Owner, class... Es>
+template <InitReconfigOwner Owner, DestWindow Window, class... Es>
 ALWI void eltwise_chain(IterationShape shape, Es... elts) {
-    eltwise_chain_impl<Owner>(std::index_sequence_for<Es...>{}, shape, elts...);
+    eltwise_chain_impl<Owner, Window>(std::index_sequence_for<Es...>{}, shape, elts...);
 }
 
 // =============================================================================

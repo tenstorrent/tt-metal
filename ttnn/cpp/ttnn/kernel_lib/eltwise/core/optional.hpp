@@ -147,7 +147,8 @@ struct RuntimeConditionalSequence
         uint32_t inner_count,
         uint32_t chain_lane_width,
         uint32_t Ht,
-        uint32_t Wt) const;
+        uint32_t Wt,
+        uint32_t window_base) const;
 
 private:
     template <
@@ -164,7 +165,8 @@ private:
         uint32_t inner_count,
         uint32_t chain_lane_width,
         uint32_t Ht,
-        uint32_t Wt) const;
+        uint32_t Wt,
+        uint32_t window_base) const;
 };
 
 /// Open ordered conditional. It is already a valid chain element with an implicit

@@ -46,7 +46,8 @@ ALWI void apply_runtime_branch(
     uint32_t inner_count,
     uint32_t chain_lane_width,
     uint32_t Ht,
-    uint32_t Wt) {
+    uint32_t Wt,
+    uint32_t window_base) {
     // Runtime sequences cannot be boot-hoisted: the selected branch owns each
     // element's transition + init immediately before that element executes. ChainTraits
     // computes the branch-local previous-CB table once; a missing branch-local predecessor
@@ -72,7 +73,8 @@ ALWI void apply_runtime_branch(
          inner_count,
          chain_lane_width,
          Ht,
-         Wt),
+         Wt,
+         window_base),
      ...);
 }
 
@@ -92,8 +94,10 @@ ALWI void RuntimeConditionalSequence<Branches...>::apply(
     uint32_t inner_count,
     uint32_t chain_lane_width,
     uint32_t Ht,
-    uint32_t Wt) const {
-    apply_selected<0, SlotBase, PrevA, PrevB, PrevP, PackHetero>(i_flat, ht, wt, inner_count, chain_lane_width, Ht, Wt);
+    uint32_t Wt,
+    uint32_t window_base) const {
+    apply_selected<0, SlotBase, PrevA, PrevB, PrevP, PackHetero>(
+        i_flat, ht, wt, inner_count, chain_lane_width, Ht, Wt, window_base);
 }
 
 template <class... Branches>
@@ -105,7 +109,8 @@ ALWI void RuntimeConditionalSequence<Branches...>::apply_selected(
     uint32_t inner_count,
     uint32_t chain_lane_width,
     uint32_t Ht,
-    uint32_t Wt) const {
+    uint32_t Wt,
+    uint32_t window_base) const {
     if constexpr (BranchIndex < sizeof...(Branches)) {
         if (selected_branch == BranchIndex) {
             const auto& branch = std::get<BranchIndex>(branches);
@@ -118,10 +123,11 @@ ALWI void RuntimeConditionalSequence<Branches...>::apply_selected(
                 inner_count,
                 chain_lane_width,
                 Ht,
-                Wt);
+                Wt,
+                window_base);
         } else {
             apply_selected<BranchIndex + 1, SlotBase, PrevA, PrevB, PrevP, PackHetero>(
-                i_flat, ht, wt, inner_count, chain_lane_width, Ht, Wt);
+                i_flat, ht, wt, inner_count, chain_lane_width, Ht, Wt, window_base);
         }
     }
 }

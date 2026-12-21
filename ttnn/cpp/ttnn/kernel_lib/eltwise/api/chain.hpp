@@ -13,7 +13,8 @@
  * `IterationShape::tiles(num_tiles)`).
  *
  * The chain owns, per call:
- *   - the dst-sync window (`tile_regs_acquire/commit/wait/release`);
+ *   - the dst-sync window (`tile_regs_acquire/commit/wait/release`), unless the call joins a
+ *     window the caller holds (`DestWindow::Join` / `JoinAndPack`);
  *   - per-element init and exec dispatch;
  *   - CB lifecycle (input wait/pop, output reserve/push), selected by each element's policy enums;
  *   - input- and pack-side dtype reconfig, compile-time-elided when the previous CB on that side
@@ -189,6 +190,43 @@ struct IterationShape {
 enum class InitReconfigOwner {
     Chain,   // this eltwise_chain call emits the one-time setup (init + reconfig)
     Caller,  // the caller emitted it once, outside the loop — the chain emits none of it here
+};
+
+/// Who owns the DEST window (`tile_regs_acquire/commit/wait/release`) — the second template arg to
+/// `eltwise_chain`, after `InitReconfigOwner`.
+///
+///   Chain        default: the chain acquires DEST per block (or per row / once for DEST
+///                accumulation), computes, commits, packs and releases. Tile j of a block uses
+///                DEST slot j * lane_width + Dst.
+///   Join         the caller has acquired DEST and keeps it. The chain only computes in it: no
+///                acquire, commit, wait or release, and no PackTile (a compile error).
+///   JoinAndPack  the caller has acquired DEST, and may have filled it. The chain computes, then
+///                commits, waits, runs a second walk over the shape that only packs (reserve,
+///                pack, push), and releases. At least one PackTile is required. An empty shape
+///                still commits and releases the caller's window.
+///
+/// Joined, tile k of the walk (k = row * Wt + col) uses DEST slot k + Dst, the layout a caller
+/// gets from e.g. `matmul_tiles(..., k)` or an `out_subblock_h x out_subblock_w` sub-block, so
+/// the whole shape must fit in DEST (`Ht * Wt <= DEST_AUTO_LIMIT`, checked by ASSERT).
+///
+///   tile_regs_acquire();
+///   for (uint32_t k = 0; k < n; ++k) { matmul_tiles(in0, in1, k, k, k); }   // the caller's products
+///   eltwise_chain<InitReconfigOwner::Chain, DestWindow::JoinAndPack>(
+///       IterationShape::tiles(n), Relu<>{}, PackTile<output(dfb::out)>{out});  // relu, pack, release
+///
+/// Joined-chain restrictions (static_asserts): lane width 1 (every element on Dst::D0), no DEST
+/// or L1 accumulation (so no OneUpfront / OneAtEnd output either), and no PerOuter output reserve
+/// or push (the pack walk is separate from the compute walk). Input lifecycles and block sizes
+/// behave as with Chain; the block size no longer bounds DEST use, since the slot follows the tile.
+///
+/// Inits: the chain still emits its own inits (InitReconfigOwner decides who). A chain that ran
+/// in the caller's window between two of the caller's own ops leaves the unpacker and math
+/// programmed for its elements, so the caller re-inits its op after it (e.g. `mm_init_short`
+/// after a Join chain that preloaded a bias).
+enum class DestWindow : uint8_t {
+    Chain,        // the chain acquires, commits, packs and releases DEST
+    Join,         // the caller holds DEST; the chain only computes in it
+    JoinAndPack,  // the caller holds DEST; the chain computes, commits, packs and releases it
 };
 
 // -----------------------------------------------------------------------------
@@ -623,7 +661,8 @@ using PackTile = detail::PackTileImpl<
 /// Row / Col / Scalar pick the per-iter tile index; input policies that own a staged CB
 /// window take the upfront-block path; chains with per-tile input or output lifecycles clamp block_size to 1.
 /// `BlockTailSync` affects only per-block-size synchronization counts. Row/Col need a non-streaming policy.
-template <InitReconfigOwner Owner = InitReconfigOwner::Chain, class... Es>
+/// `Window` (see DestWindow) lets the chain join a DEST window the caller acquired.
+template <InitReconfigOwner Owner = InitReconfigOwner::Chain, DestWindow Window = DestWindow::Chain, class... Es>
 ALWI void eltwise_chain(IterationShape shape, Es... elts);
 
 }  // namespace compute_kernel_lib
