@@ -65,16 +65,17 @@ FORCE_INLINE void read_row(Noc& noc, DFB& dfb, const T& src, uint32_t tile_bytes
             pushed_tiles += block_size;
         }
         if (b < num_blocks) {
-            noc_async_read_set_trid(trid_base + (b % depth), noc.get_noc_id());
+            const uint32_t trid = trid_base + (b % depth);
             const uint32_t start = b * block_size;
             const uint32_t end = start + block_size < Wt ? start + block_size : Wt;
             for (uint32_t i = start; i < end; ++i) {
-                noc.async_read(
+                noc.async_read<NocOptions::TXN_ID>(
                     src,
                     dfb,
                     tile_bytes,
                     {.page_id = first_page + i},
-                    {.offset_bytes = (i - pushed_tiles) * tile_bytes});
+                    {.offset_bytes = (i - pushed_tiles) * tile_bytes},
+                    {.trid = trid});
             }
         }
     }
