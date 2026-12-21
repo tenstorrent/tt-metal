@@ -162,13 +162,25 @@ inline void llk_unpack_matmul_tilize_in0_load_in1(const std::uint32_t operandB, 
 }
 
 /**
+ * @brief Clears UNPACKER0's tile, face and row counters for the hand-backs of
+ * @ref llk_unpack_matmul_tilize_in0_rewrite_in1, which take them clear.
+ *
+ * @note Call it before the first hand-back of a walk; the loads of @ref llk_unpack_matmul_tilize_in0_load_in1 leave
+ *       the face and row counters as they are. Always inlined: a call compiles to exactly the code of the LLK call
+ *       it makes.
+ */
+TT_ALWAYS_INLINE void llk_unpack_matmul_tilize_in0_rewrite_in1_init() {
+    _llk_unpack_matmul_tilize_in0_rewrite_in1_init_();
+}
+
+/**
  * @brief Hands the SrcA bank that the math thread released last back to it, with the input 1 tile it holds, by
  * unpacking the first row of that tile into it again.
  *
  * @param operandB: Input 1 dataflow buffer.
  * @param in1_tile: Tile index from the start of the ring of the tile the released bank holds, as
  *        @ref llk_unpack_matmul_tilize_in0_load_in1 took it: the tile must still lie there.
- * @note Call @ref llk_unpack_matmul_tilize_in0_init first, and _llk_unpack_matmul_tilize_in0_rewrite_in1_init_
+ * @note Call @ref llk_unpack_matmul_tilize_in0_init first, and @ref llk_unpack_matmul_tilize_in0_rewrite_in1_init
  *       before the first hand-back.
  */
 inline void llk_unpack_matmul_tilize_in0_rewrite_in1(const std::uint32_t operandB, const std::uint32_t in1_tile) {

@@ -51,6 +51,14 @@ namespace ckernel {
  * section's first tile; mm_tilize_in0_math and mm_tilize_in0_bcast_row move it, so a kernel runs its products the one
  * way or the other.
  *
+ * Two in1 tiles that the products of a K step take in turn, e.g. down the tile-rows of a block of two tile columns,
+ * are loaded once each. The source register of in1 has two banks: a product that releases in1 (MatmulRelease::In1)
+ * moves the math thread on to the other bank, which holds the other tile, and mm_tilize_in0_keep_in1 hands the
+ * released bank back with the tile it still holds, for the product that takes that tile again. A hand-back unpacks
+ * the first row of the tile's first face over itself where mm_tilize_in0_unpack_in1 would unpack the whole tile; it
+ * waits for its release as a load does, so the unpack thread issues the hand-backs among its loads in the order of the
+ * releases, after mm_tilize_in0_keep_in1_init.
+ *
  * Only 32x32 tiles. The unpacker data formats are not changed: configure them for in0 and in1 (e.g.
  * reconfig_data_format<SrcOrder::Reverse>(in0_cb, in1_cb)) before the init.
  *
@@ -208,6 +216,39 @@ ALWI void mm_tilize_in0_unpack_in0(uint32_t in0_cb, uint32_t in0_row) {
 // clang-format on
 ALWI void mm_tilize_in0_unpack_in1(uint32_t in1_cb, uint32_t in1_tile) {
     UNPACK((llk_unpack_matmul_tilize_in0_load_in1(in1_cb, in1_tile)));
+}
+
+// clang-format off
+/**
+ * Clears the counters of in1's unpacker for the hand-backs of mm_tilize_in0_keep_in1, which take them clear. Call it
+ * before the first hand-back of a walk, after mm_tilize_in0_init; the loads of mm_tilize_in0_unpack_in1 leave what it
+ * clears as it is. Unpack thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+ALWI void mm_tilize_in0_keep_in1_init() { UNPACK((llk_unpack_matmul_tilize_in0_rewrite_in1_init())); }
+
+// clang-format off
+/**
+ * Hands the bank of in1's source register that the math thread released last back to it, with the in1 tile the bank
+ * holds, for a product that takes that tile again: it unpacks the first row of the tile's first face over itself,
+ * where mm_tilize_in0_unpack_in1 would unpack the whole tile. One hand-back follows every release of in1
+ * (MatmulRelease::In1) whose tile a later product takes again, in the order of the releases, and the loads of the
+ * next in1 tiles come behind the last of them: the unpacker's bank and the math thread's then stay in step. The tile
+ * must still lie in in1's buffer where mm_tilize_in0_unpack_in1 loaded it from. Call mm_tilize_in0_keep_in1_init
+ * first. Unpack thread only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                                                                        | Type     | Valid Range             | Required |
+ * |----------|----------------------------------------------------------------------------------------------------|----------|-------------------------|----------|
+ * | in1_cb   | The identifier of the tiled in1 buffer                                                             | uint32_t | 0 to 31                 | True     |
+ * | in1_tile | Tile index from the start of in1's buffer of the tile the released bank holds, as it was loaded    | uint32_t | Within the waited tiles | True     |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_keep_in1(uint32_t in1_cb, uint32_t in1_tile) {
+    UNPACK((llk_unpack_matmul_tilize_in0_rewrite_in1(in1_cb, in1_tile)));
 }
 
 // clang-format off

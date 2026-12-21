@@ -9,8 +9,10 @@
 // matmul_tilize_in0_bcast_row_quasar.cpp); the same matmul with the unpackers set up twice and the ReLU switched at
 // once, each behind its wait of wait_drained.h (see matmul_tilize_in0_wait_drained_quasar.cpp); the same matmul with a
 // section's products as a block of consecutive DST tiles (mm_tilize_in0_math_next and the mm_tilize_in0_block calls,
-// see matmul_tilize_in0_block_quasar.cpp); and that matmul by blocks added onto rows that are broadcast two to a load
-// (mm_tilize_in0_bcast_rows and the mm_tilize_in0_bcast_rows calls, see matmul_tilize_in0_bcast_rows_quasar.cpp).
+// see matmul_tilize_in0_block_quasar.cpp); that matmul by blocks added onto rows that are broadcast two to a load
+// (mm_tilize_in0_bcast_rows and the mm_tilize_in0_bcast_rows calls, see matmul_tilize_in0_bcast_rows_quasar.cpp); and
+// the matmul of two tile columns whose in1 tiles are loaded once a K step and handed back to the products that take
+// them again (mm_tilize_in0_keep_in1, see matmul_tilize_in0_keep_in1_quasar.cpp).
 
 #include "llk_device_fixture.hpp"
 #include "single_node_dfb_program.hpp"
@@ -453,6 +455,73 @@ void run_matmul_tilize_in0_bcast_rows(
     // taken from elsewhere, is off by 2 or more.
     expect_tiles_match(result, golden, m, n, tc.kt_dim);
 }
+
+// How matmul_tilize_in0_keep_in1_quasar.cpp runs its matmul of two tile columns: in passes of pass_rows tile-rows, a
+// K step's first product of the output column `lead`, the products each at the DST tile they name or, with
+// block_walk, one behind the other in a block.
+struct MatmulTilizeIn0KeepIn1Case {
+    std::uint32_t rt_dim;
+    std::uint32_t kt_dim;
+    std::uint32_t pass_rows;
+    std::uint32_t lead;
+    bool block_walk;
+};
+
+// out = in0 x in1 of two tile columns by a kernel that loads a K step's two in1 tiles once and hands a released one
+// back for every tile-row of a pass behind its first (see matmul_tilize_in0_keep_in1_quasar.cpp). A hand-back unpacks
+// the first row of the tile it names over the first row of the released source register: one that names another
+// tile, or another row, leaves that row of the tile wrong for the products that take it.
+void run_matmul_tilize_in0_keep_in1(distributed::MeshDevice& mesh_device, const MatmulTilizeIn0KeepIn1Case& kc) {
+    namespace single_node_dfb = tt::tt_metal::unit_tests::llk::single_node_dfb;
+    constexpr std::uint32_t ct_dim = 2;  // the two in1 tiles of a K step
+    const std::uint32_t m = kc.rt_dim * TILE;
+    const std::uint32_t k = kc.kt_dim * TILE;
+    const std::uint32_t n = ct_dim * TILE;
+    log_info(
+        tt::LogTest,
+        "matmul_tilize_in0 keep_in1 rt_dim={} kt_dim={} pass_rows={} lead={} block_walk={}",
+        kc.rt_dim,
+        kc.kt_dim,
+        kc.pass_rows,
+        kc.lead,
+        kc.block_walk);
+
+    // Values in [-1, 1).
+    const std::vector<bfloat16> a = create_random_vector_of_bfloat16_native(m * k * sizeof(bfloat16), 2.0f, 7, -1.0f);
+    const std::vector<bfloat16> b = create_random_vector_of_bfloat16_native(k * n * sizeof(bfloat16), 2.0f, 11, -1.0f);
+    const std::vector<float> golden = matmul_golden(a, b, m, k, n);
+
+    // A pass is pass_rows tile-rows: in0's ring holds two, and a pass's entries never run across its end.
+    const std::uint32_t in0_entries = 2 * kc.pass_rows * kc.kt_dim;
+    std::vector<std::uint32_t> result = single_node_dfb::run(
+        mesh_device,
+        {.name = "matmul_tilize_in0_keep_in1",
+         .inputs =
+             {{.data = pack_bfloat16_vec_into_uint32_vec(a),
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = kc.rt_dim * kc.kt_dim,
+               .accessor = "in0",
+               .num_entries = in0_entries},
+              {.data = pack_bfloat16_vec_into_uint32_vec(to_tiles(b, k, n)),
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = kc.kt_dim * ct_dim,
+               .accessor = "in1",
+               .num_entries = kc.kt_dim * ct_dim}},
+         .output =
+             {.format = tt::DataFormat::Float16_b,
+              .num_tiles = kc.rt_dim * ct_dim,
+              .accessor = "out",
+              .num_entries = 2 * kc.pass_rows * ct_dim},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_tilize_in0_keep_in1_quasar.cpp",
+         .compile_time_args = {
+             {"rt_dim", kc.rt_dim},
+             {"kt_dim", kc.kt_dim},
+             {"pass_rows", kc.pass_rows},
+             {"lead", kc.lead},
+             {"block_walk", kc.block_walk ? 1u : 0u}}});
+
+    expect_tiles_match(result, golden, m, n, kc.kt_dim);
+}
 }  // namespace
 
 // Ordered so the first failure localises: one section of one column (in0 releases only), then K accumulation, then
@@ -554,5 +623,22 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0BcastRows) {
     };
     for (const auto& bc : cases) {
         run_matmul_tilize_in0_bcast_rows(*this->devices_.at(0), bc.dims, bc.block_rows, bc.block_at_row);
+    }
+}
+
+// The hand-back of an in1 tile. One pass of two tile-rows and one K step (one hand-back), then passes of two, three
+// and four tile-rows over several K steps, either output column first; then the same sweep with the products one
+// behind the other in a block, as the conv2d codegen kernels run it.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0KeepIn1) {
+    const std::vector<MatmulTilizeIn0KeepIn1Case> cases = {
+        {.rt_dim = 2, .kt_dim = 1, .pass_rows = 2, .lead = 0, .block_walk = false},
+        {.rt_dim = 4, .kt_dim = 2, .pass_rows = 2, .lead = 1, .block_walk = false},
+        {.rt_dim = 6, .kt_dim = 3, .pass_rows = 3, .lead = 0, .block_walk = false},
+        {.rt_dim = 8, .kt_dim = 2, .pass_rows = 4, .lead = 1, .block_walk = false},
+        {.rt_dim = 4, .kt_dim = 3, .pass_rows = 2, .lead = 0, .block_walk = true},
+        {.rt_dim = 8, .kt_dim = 2, .pass_rows = 4, .lead = 1, .block_walk = true},
+    };
+    for (const auto& kc : cases) {
+        run_matmul_tilize_in0_keep_in1(*this->devices_.at(0), kc);
     }
 }
