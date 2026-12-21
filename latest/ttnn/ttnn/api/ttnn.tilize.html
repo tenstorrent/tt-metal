@@ -384,10 +384,16 @@
 <p>A ROW_MAJOR input’s last dimension must be a multiple of 32 and its second-to-last dimension a multiple of the
 tile height. <code class="docutils literal notranslate"><span class="pre">ttnn.tilize_with_val_padding</span></code> pads other shapes.</p>
 <p>A <code class="docutils literal notranslate"><span class="pre">BFLOAT16</span></code>, <code class="docutils literal notranslate"><span class="pre">FLOAT32</span></code>, <code class="docutils literal notranslate"><span class="pre">INT32</span></code>, <code class="docutils literal notranslate"><span class="pre">UINT32</span></code> or <code class="docutils literal notranslate"><span class="pre">UINT16</span></code> TILE input whose tile height differs from that of
-<code class="docutils literal notranslate"><span class="pre">tile</span></code> is re-tiled into <code class="docutils literal notranslate"><span class="pre">tile</span></code>. One of the two tile heights must divide the other, and an input whose
-second-to-last dimension is not a multiple of both tile heights must hold one matrix: every dimension before the
-last two is 1. An interleaved input needs an interleaved output. A sharded input must be in L1, with shard heights
-that are multiples of both tile heights, and <code class="docutils literal notranslate"><span class="pre">sub_core_grids</span></code> set to <cite>None</cite>.</p>
+<code class="docutils literal notranslate"><span class="pre">tile</span></code> is re-tiled into <code class="docutils literal notranslate"><span class="pre">tile</span></code>. One of the two tile heights must divide the other.</p>
+<ul class="simple">
+<li><p>Interleaved input: the output must be interleaved too.</p></li>
+<li><p>Sharded input: the input must be in L1, with shard heights that are multiples of both tile heights, and
+<code class="docutils literal notranslate"><span class="pre">sub_core_grids</span></code> must be <cite>None</cite>. The output must be in L1, sharded with the input’s memory layout or, for a
+HEIGHT_SHARDED input, interleaved. For an input of shape <code class="docutils literal notranslate"><span class="pre">[...,</span> <span class="pre">H,</span> <span class="pre">W]</span></code> whose dimensions before <code class="docutils literal notranslate"><span class="pre">H</span></code>
+multiply to more than 1, let <code class="docutils literal notranslate"><span class="pre">P</span></code> be <code class="docutils literal notranslate"><span class="pre">H</span></code> rounded up to the input tile height: a sharded output needs <code class="docutils literal notranslate"><span class="pre">P</span></code>
+to be a multiple of the output tile height, and an interleaved output needs <code class="docutils literal notranslate"><span class="pre">H</span></code> rounded up to the output
+tile height to equal <code class="docutils literal notranslate"><span class="pre">P</span></code>.</p></li>
+</ul>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span>
 </dt>
