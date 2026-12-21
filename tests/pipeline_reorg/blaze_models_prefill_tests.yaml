@@ -1584,6 +1584,23 @@
   sp_config: sc1
 
 
+- name: "(DeepSeek-V4.1-Flash) prefill packed two-slot trace accuracy, SC1"
+  fabric_profile: torus_xy
+  cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh packed trace
+  test_type: flash41_sc1_packed
+  test_group: flash41_sc1
+  opt_in: true
+  skus:
+    bh_sc1:
+      timeout: 25
+      tier: 3
+      release_ready: false
+  owner_id: U0A5RDWPYF5 # Momcilo Vasilijevic
+  team: models
+  budget_type: demo
+  sp_config: sc1
+
+
 - name: "(DeepSeek-V4.1-Flash) prefill trace and eager equivalence, SC1"
   fabric_profile: torus_xy
   cmd: bash models/demos/deepseek_v3_d_p/tests/flash41/run_sc1_ci.sh comparison
