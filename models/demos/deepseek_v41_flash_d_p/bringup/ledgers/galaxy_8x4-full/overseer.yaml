@@ -1789,6 +1789,15 @@ notes:
     decisions)) or when a due call was not packed (any(x[''due''] and not x[''packed''] for x in decisions)). Its limits
     stay as they are; if err_state_compress_kv_L02_r* or lg_chunk_err_compress_kv_L02_r* trips, report it with the numbers
     (likely the 4-bit format, not the op); never loosen a limit.'
+- id: OV-171
+  tasks:
+  - KC.1
+  status: open
+  t: '2026-12-21T16:24:26'
+  text: 'Owner 2026-12-21: KC.1''s A/B was stopped (the 4-bit path was slower than 16-bit at 4x2k/1M: a 4-core whole-history
+    copy). GS.1 (before you) removes it. Your attempt-4 edits were taken out of the tree: re-apply /scratch/dnijemcevic/kc1/kc1_attempt4.patch
+    and /scratch/dnijemcevic/kc1/test_kc1_op_probe.attempt4.py on top of GS.1, re-run your probe (A and B interleaved, 4x2k
+    at 1M first), then the gate; no other change.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
