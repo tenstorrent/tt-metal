@@ -24,7 +24,7 @@ case "$1" in
         "$out/select_pairs"
         # Stage tests need their own mode, prompt and results directory.
         files=()
-        for file in "$tests"/test_flash41_*.py; do
+        for file in "$tests/flash41"/test_flash41_*.py; do
             case "${file##*/}" in
                 test_flash41_sc1.py|test_flash41_schedule.py|test_flash41_metrics.py|test_flash41_scenarios.py) ;;
                 test_flash41_roles.py) files+=("$file::test_checkpoint_schedule") ;;

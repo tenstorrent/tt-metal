@@ -3,7 +3,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Local Flash compressed KV and index outputs at both compression ratios."""
 
-import json
 import os
 from pathlib import Path
 
@@ -12,9 +11,7 @@ import torch
 from safetensors import safe_open
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.checkpoint import PrefillCheckpoint
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.roles import prefill_roles
-from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.compression import HistoryProjection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.residual import FlashResidual, TerminalKV
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
@@ -30,13 +27,12 @@ def test_history_projection(mesh_device):
     """Screen unencoded outputs against the quantized reference for both compression ratios."""
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and native last chunk")
-    root = Path(os.environ["DSV41_HF"])
-    check_flash_reference(root)
+    weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    weights.verify_revision()
     d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
     assert d.name == "chunk_10"
-    config = json.loads((root / "config.json").read_text())["text_config"]
+    config = weights.text
     mesh = mesh_device
-    checkpoint = PrefillCheckpoint(root)
     angles = FlashAngles(mesh, 56320, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])
     mapper = ttnn.ShardTensorToMesh(mesh, dim=2)
 
@@ -49,8 +45,8 @@ def test_history_projection(mesh_device):
 
     positions = ttnn.to_device(position(0), mesh)
     for layer in (2, 20):
-        role = prefill_roles(config)[layer]
-        op = (TerminalKV if role.kv_only else HistoryProjection)(mesh, checkpoint, role, config)
+        role = weights.roles[layer]
+        op = (TerminalKV if role.kv_only else HistoryProjection)(mesh, weights, role, config)
         with safe_open(d / f"layer_{layer:02d}.safetensors", framework="pt") as f:
             inputs = (
                 f.get_tensor("in").split([20480, 4], dim=-1)
@@ -100,13 +96,12 @@ def test_engram_residual(mesh_device, layers):
     """Exercise both Engram blocks and carry the first result through the following block."""
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and native last chunk")
-    root = Path(os.environ["DSV41_HF"])
-    check_flash_reference(root)
+    weights = FlashCheckpoint(Path(os.environ["DSV41_HF"]))
+    weights.verify_revision()
     d = Path(os.environ["DSV41_GOLDEN_CHUNK"])
-    config = json.loads((root / "config.json").read_text())["text_config"]
+    config = weights.text
     mesh = mesh_device
-    weights = PrefillCheckpoint(root)
-    roles = prefill_roles(config)
+    roles = weights.roles
 
     def put(t, dtype=ttnn.float32):
         return ttnn.from_torch(

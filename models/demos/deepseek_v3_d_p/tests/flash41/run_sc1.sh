@@ -40,7 +40,7 @@ fi
 if [[ $1 == workload && ${FLASH_SC1_WORKLOAD:-} == capacity ]]; then
     case_name=capacity
 fi
-item="$tests/test_flash41_sc1.py::test_stage_${case_name}[blackhole-mesh_device0-device_params0-${2}]"
+item="$tests/flash41/test_flash41_sc1.py::test_stage_${case_name}[blackhole-mesh_device0-device_params0-${2}]"
 mkdir -- "$3"
 export FLASH_SC1_METRICS_DIR
 FLASH_SC1_METRICS_DIR=$(realpath "$3")
