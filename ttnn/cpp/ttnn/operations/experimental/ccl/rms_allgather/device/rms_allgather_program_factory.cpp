@@ -81,17 +81,14 @@ const m2::GlobalSemaphoreParamName OUT_READY{"out_ready"};
 const m2::experimental::FabricConnectionsSpecName FORWARD{"forward"};
 const m2::experimental::FabricConnectionsSpecName BACKWARD{"backward"};
 
-// The fabric target of the route to `peer`. Same resolution as legacy append_fabric_connection_rt_args
-// (tt_metal/fabric/fabric.cpp): on a 2D fabric the peer itself; on a 1D fabric the first direction, in the order
-// N, S, E, W, Z, in which the peer is an immediate neighbour.
+// The fabric target of the route to `peer` on a 1D fabric, resolved like legacy append_fabric_connection_rt_args
+// (tt_metal/fabric/fabric.cpp): the first direction, in the order N, S, E, W, Z, in which the peer is an immediate
+// neighbour.
 m2::experimental::FabricTargets fabric_target(
     const tt::tt_metal::distributed::MeshDevice& mesh_device,
     tt::tt_fabric::FabricNodeId self,
     tt::tt_fabric::FabricNodeId peer) {
     using tt::tt_fabric::RoutingDirection;
-    if (tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh_device))) {
-        return m2::experimental::Fabric2DTargets{peer};
-    }
     for (const auto direction :
          {RoutingDirection::N, RoutingDirection::S, RoutingDirection::E, RoutingDirection::W, RoutingDirection::Z}) {
         const auto neighbours = tt::tt_fabric::pipeline_get_chip_neighbors(mesh_device, self, direction);
@@ -162,6 +159,10 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_rms_allgath
     const auto mesh_view = mesh_device->get_view();
     TT_FATAL(
         mesh_view.is_mesh_2d(), "all-gather invoked with cluster_axis API on >2D mesh, which is currently unsupported");
+    // The writer multicasts the stats with 1D (linear) fabric routes.
+    TT_FATAL(
+        !tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(*mesh_device)),
+        "rms_allgather needs a 1D fabric");
     const uint32_t coord_index = mesh_coord[operation_attributes.cluster_axis];
     const auto fabric_node_ids = (operation_attributes.cluster_axis == 0)
                                      ? mesh_view.get_fabric_node_ids_on_column(mesh_coord[1])
