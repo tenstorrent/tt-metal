@@ -1678,6 +1678,30 @@ notes:
   text: 'Mark the new owned-gather / gather-engine byte-identity cases in test_compress_kv_served.py as ISOLATION_TEST (ISOLATION_TEST
     = (<their test names>,)): they check that each segment''s buffer holds only its own history, and the gate''s reach check
     (F339) must trace owned_prepare and the engine pack through them; without it the gate fails on ''no isolation unit''.'
+- id: OV-161
+  tasks:
+  - KC.1
+  status: open
+  t: '2026-12-21T11:33:16'
+  text: 'Owner 2026-12-21: NP.1 (before you) takes the op''s files from f5bc86643e3 into the tree and ports the op to a
+    native C++ TTNN op (results/NP.1_layer.md). Do NOT check the branch out again: integrate the op as it is in the tree
+    (ttnn.operations.ds41_kv_compressor.ds41_kv_compressor, now the C++ op). Your draft patch''s MeshProgramDescriptor-per-SP-row
+    design was for the Python generic route; with the C++ op, valid per chip must be a runtime argument of the native op
+    (one program for every value, no rebuild): if NP.1''s op cannot take a per-chip valid, stop and report, do not go back
+    to the Python route.'
+- id: OV-162
+  tasks:
+  - RG.1
+  status: open
+  t: '2026-12-21T11:37:45'
+  text: 'The overseer stopped attempt 1 (fix): Overseer test review of your test_compress_kv_served additions (keep both
+    tests, small fixes before the gate): (1) test_owned_gather_served and test_engine_gather_served: S and U share the same
+    record buffers (locs / single_gather._loc(mesh, R, 0)) and S runs first, so U''s side passes on S''s leftover records
+    even if U''s pack did nothing: give U fresh buffers or zero them between the sides. (2) _check_rows: read the S slabs''
+    host_rows() once and pass them in. (3) test_kc1_model_probe.py (by hand): set KC1_CELLS / KC1_EXPECT_ENGINE to include
+    the 1M packed cell (e.g. 4x2k|1024000) and also assert record_copies rose for those cells under bfp4_rows (an engine
+    still packing bf16 rows would pass today); run it with KC1_N=1 KC1_SIDES=off. Your code change itself looks right; keep
+    it. Then finish as briefed.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

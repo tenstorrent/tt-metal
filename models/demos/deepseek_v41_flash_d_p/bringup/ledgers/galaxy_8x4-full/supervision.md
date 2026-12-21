@@ -878,8 +878,20 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   host RAM in use 291 GiB, 81 GiB available while held) and it stayed up holding all 32 chips after the stop. Not
   reusable (KC.1's next step adds ttnn Python: a new process). Stopped with `resident stop` 11:07: chip locks free,
   host RAM back to 283 GiB available (no leak). Box idle; waiting for the owner on KC.1 (options A / B / C).
-- 11:3x OWNER: option A. Queued RG.1 (the packed / owned history gather and the gather engine move the served 4-bit
+- 11:2x OWNER: option A. Queued RG.1 (the packed / owned history gather and the gather engine move the served 4-bit
   records as they are under COMPRESS_KV_SERVED=bfp4_rows, guarded so the default bf16 path is byte-identical; gate:
   test_compress_kv_served extended with owned-gather + engine byte-identity cases marked ISOLATION_TEST (OV-160); the
   stock-compressor model probe incl. 4x2k and a 1M packed chunk by the agent, in its report). KC.1 now depends on RG.1;
   OV-159 tells KC.1 to start from its draft patch and probe first. resume --until KC.1.
+- 11:2x Before the launch: KC.1 attempt 1 had left the op's files staged (its git checkout); kept out of the ledger
+  commit and removed from the tree (KC.1 attempt 2 takes them again from f5bc86643e3). ttnn/ttnn/operations/_op_contract.py
+  is already tracked on model_bringup (0b051f98951), identical to the branch's: not a new non-model file. I removed it
+  by mistake and restored it from HEAD at once. Committed ce7def11448 (RG.1 queue, notes, KC.1 attempt-1 records).
+  resume --until KC.1 in tmux orch: RG.1 fix attempt 1 started. Watch armed.
+- 11:3x OWNER: port the fused compressor op to a native C++ op BEFORE integrating it. Pause requested (takes effect
+  after RG.1); ledger patch ready at /scratch/dnijemcevic/pending/np1_apply.py (dry run OK): NP.1 (native_migrate in a
+  short-lived worktree, removed at the end; kernels unchanged; op-level mesh test C++ vs Python route: mismatch 0,
+  repeat 0, no cache growth, host / device us), deps RG.1; KC.1 deps -> NP.1. Note OV-161 to KC.1: use the op in the
+  tree, valid per chip as a runtime arg of the native op.
+- 11:36 heartbeat: RG.1 agent's model probe holds the mesh (resident runner pid 1309312, serving model): host RAM 287 GiB used, 84 GiB available. Agent changed tt/history_gather.py, test_compress_kv_served.py, the KC.1 probe test; test-reviewer started on the test diff. (Times above corrected: orch relaunched 11:24.)
+- 11:4x test-reviewer on RG.1's tests: keep both new cases; the bf16 side shared S's record buffers (could pass on leftovers), the by-hand 1M check did not assert the engine moved records. Aborted RG.1 attempt 1 with the fixes as note OV-162 (edits kept in the tree). At that pause: NP.1 (C++ port) applied to tasks.yaml (RG.1 -> NP.1 -> KC.1). Resume --until KC.1.

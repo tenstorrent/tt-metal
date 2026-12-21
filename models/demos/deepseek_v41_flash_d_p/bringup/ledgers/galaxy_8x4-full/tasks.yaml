@@ -4604,6 +4604,68 @@ tasks:
   gate:
     cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py
     metrics: {}
+- id: NP.1
+  title: 'OWNER 2026-12-21: port the fused KV compressor op (branch ds41_kv_compressor_fused, a Python generic op) to a native C++ TTNN op with native_migrate, before
+    it is integrated'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  ab_mode: none
+  deps:
+  - RG.1
+  paths:
+  - ttnn/ttnn/operations/ds41_kv_compressor
+  - tests/ttnn/unit_tests/operations/ds41_kv_compressor
+  - ttnn/cpp/ttnn/operations/ds41_kv_compressor
+  - ttnn/cpp/ttnn/operations/CMakeLists.txt
+  - ttnn/cpp/ttnn-nanobind
+  - ttnn/CMakeLists.txt
+  - models/demos/deepseek_v41_flash_d_p/tests/kvc
+  - models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NP.1_layer.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
+  brief:
+    details: 'OWNER 2026-12-21: port the fused KV compressor op to a native C++ TTNN device op BEFORE it is integrated (KC.1). Owner standing rule: every Python-built
+      program the model runs is a native C++ TTNN op; NATIVE_PORT_RULES.md (models/demos/deepseek_v41_flash_d_p/bringup/) applies, read it first.
+
+      SOURCE: branch dnijemcevic/ds41_kv_compressor_fused @ f5bc86643e3 (one commit on 05a10441d31; all new files except ttnn/ttnn/operations/_op_contract.py, which
+      this branch already tracks identically). Take its files as they are: `git checkout f5bc86643e3 -- <git diff --name-only 05a10441d31 f5bc86643e3, minus _op_contract.py>`
+      (agents do not commit; the gate commit carries them and names f5bc86643e3). The op: ttnn.operations.ds41_kv_compressor.ds41_kv_compressor(p, norm_weight, cos,
+      sin, *, valid, eps) -> (latent, records), a ttnn.generic_op whose program descriptor is built in Python every call (ds41_kv_compressor_program_descriptor.py)
+      + three JIT kernels; spec golden/FUSED_COMPRESSOR_SPEC.md.
+
+      TOOL: tt_ops_code_gen native_migrate (~/repos/tt_ops_code_gen/native_migrate/README.md): `native-migrate init --op ds41_kv_compressor --checkout <dir>` then
+      `run`. Run it in a SHORT-LIVED separate checkout of this branch at HEAD + the op''s files (a git worktree under /scratch/dnijemcevic/native/, its own build
+      there); remove the worktree and any branch the tool cut when the task ends (owner: one folder, one branch; nothing lingers). Lessons from NC.1 in NATIVE_PORT_RULES.md
+      (no --unit-test-dir, export BRINGUP_SPEC, the port venv''s clang-tidy). The kernels stay as they are (the port is the host side: device operation, program factory
+      returning the ProgramDescriptor, binding); a kernel change needs a reason in the report. Bring the result into this tree as is (resolve only real conflicts),
+      rebuild (cmake --build build --target install). ttnn.operations.ds41_kv_compressor.ds41_kv_compressor stays the entry the model will call (it now calls the
+      C++ op); keep the Python generic route reachable for the op-level test only.
+
+      DEVICE: the tool''s acceptance / golden runs are single-card jobs: run them only through scripts/run_safe_pytest.sh --device auto, one at a time, never while
+      a mesh job runs (owner''s yes for this op''s single-card tests); a hung single-card job: stop and report, never reset anything. Never tt-smi -r. Rule 25.
+
+      OP-LEVEL TEST (NATIVE_PORT_RULES; BATCH_SHARED = True, BATCH_LAYERS = "none": the resident runner''s mesh, no model load): models/demos/deepseek_v41_flash_d_p/tests/kvc/test_kvc_native_layer.py:
+      at the model''s real per-chip shapes (ratio 2 and ratio 1; rows 640 (5120 chunk) and 1024 (8192 chunk); valid = full and a partial last group), on every chip:
+      C++ op vs the Python generic route, latent and records max abs diff / byte mismatches (must be 0), repeats on fresh buffers (0), program-cache entries after
+      warm-up with new valid / data (no growth: valid is a runtime arg), host us a warm call per route, device us per route (real-time profiler). Record kvc_native_mismatch_<case>,
+      kvc_native_repeat_<case>, kvc_native_cache_growth_<case>, kvc_native_host_us_<route>_<case>, kvc_native_device_us_<route>_<case>. Report results/NP.1_layer.md
+      (one row per case: host us before / after, device us, calls a chunk = 4 sources). Run only the tests you add plus the gate; no fork regression suites on the
+      8x4.
+
+      NON-MODEL CHANGES (expected: the C++ op under ttnn/cpp, its CMake and nanobind lines, the Python op folder under ttnn/ttnn/operations): list every one in results/NONMODEL_inventory.md;
+      anything else outside the model and the op: say NON-MODEL CHANGE in the report.'
+    prior_work: 'NC.1 (grouped_matmul native port, b10e845af78, results/NC.1_layer.md), NATIVE_PORT_RULES.md, KC.1 attempt 1 (results/KC.1_report.md: the op builds
+      its descriptor in Python every call)'
+  gate:
+    cmd: scripts/run_safe_pytest.sh --device auto --run-all --no-precompile tests/ttnn/unit_tests/operations/ds41_kv_compressor/pre_migration/test_acceptance.py tests/ttnn/unit_tests/operations/ds41_kv_compressor/test_ds41_kv_compressor.py
+      && scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/kvc/test_kvc_native_layer.py
+    metrics:
+      kvc_native_mismatch_*: == 0
+      kvc_native_repeat_*: == 0
+      kvc_native_cache_growth_*: == 0
 - id: KC.1
   title: 'OWNER 2026-12-21: the fused KV compressor op (pool + bf16 + norm + rope + 4-bit records in one op, branch ds41_kv_compressor_fused) behind a new switch
     COMPRESSOR_FUSED (needs COMPRESS_KV_SERVED=bfp4_rows; default off), A/B vs the stock compressor'
@@ -4612,7 +4674,7 @@ tasks:
   device: true
   precheck: false
   deps:
-  - RG.1
+  - NP.1
   ab:
     env:
       COMPRESSOR_FUSED: 'off'
