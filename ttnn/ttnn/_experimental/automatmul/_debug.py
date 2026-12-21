@@ -179,6 +179,8 @@ ones this package applies (the ops' arguments):
                       DESIGN.md 2.80 GCL8; A / B only: the GCL6 picks)
   CCL_TR=0            C++: the fused all_gather_matmul's 2D plan untransposed only (GCL6's transposed plans off;
                       priced as such; DESIGN.md 2.80; A / B only)
+  CCL_TRS=0           C++ (GCL15, DESIGN.md 2.111): QB2's 4-die ring fused all_gather_matmul with S > N without its
+                      transposed-first rule (the untransposed plans priced too, as before; A / B only)
   CCL_TPP=2           C++: the gathers keep 2-tile packets for a bf8_b / bf4_b x (GCL3's 4-tile packets off; priced as
                       such; DESIGN.md 2.55; A / B only)
   IL_DOORSLOT=1       C++ (KRN study): the 1D il door slots counted per door, not pooled per bank
@@ -314,7 +316,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "PIPE_HOLD", "PIPE_HOLDR", "PIPE_OWN", "PIPE_AVO", "PIPE_AVOG", "PIPE_AVOPLANT", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "CCL_TR", "CCL_TRS", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
                    "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "PK_DOOR", "PK_D8", "PK_NBMIN", "PK_CB", "PK_REP", "TH_P1", "BANDS_PO", "XP_KEEP", "1D_I0ISS",
                    "1D_I0BLK", "1D_I0DOOR", "2D_NOB", "CCL_RD1", "CCL_ACKED", "XRD_RDVC", "DRAMCHK"})
 
