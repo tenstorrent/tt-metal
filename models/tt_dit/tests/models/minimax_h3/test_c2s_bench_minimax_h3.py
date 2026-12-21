@@ -12,18 +12,24 @@ file named by `C2S_JOBS` and every job writes its own folder under `C2S_OUT`:
 
 The jobs file is `{"defaults": {...}, "jobs": [{...}, ...]}` (or a bare list). A job holds the request's keys
 (`c2s_minimax_h3.C2SRequest` documents them: mode, grid, stages, spatial, delta, grids, noise, eta, temporal,
-window, apply_windows, max_masks, handover, stage_forwards, the attn_* keys, decode, audio_noise, start,
+window, apply_windows, max_masks, handover, stage_forwards, retime, the attn_* keys, decode, audio_noise, start,
 dump_states; `dump_states` writes the kept states into <job>/states/) and the harness's own keys:
 
     name          folder name, unique in the file
     prompt        text, or "CALIBRATED_FOX_PROMPT" for the calibrated fox prompt (the default)
-    seed, steps, duration_s, aspect ([16, 9])
+    seed, steps, duration_s, aspect ([16, 9]); no steps = the pipeline class's own sigma points
     warm          false | true (the same request once, quietly, first) | N (the same request at N sigma points;
                   not for "stages" and "c2s", whose stage list depends on the sigma list)
     dump_latents  write video_latents.npy and audio_latents.npy
     delete_y4m    remove video.y4m after the mp4 and the hashes are written
     clip          score CLIP prompt alignment on 8 frames (as the e2e test does for run 0)
     note          free text, copied into the row
+
+`defaults["pipeline"]` picks the pipeline of the process (one per process): `class` base | turbo | hyperflow |
+fast, `lora_path` and `lora_strength` for the adapter classes, `vsa_sparsity` for fast (0 = dense), and the
+`create_pipeline` kwargs `sol_config`, `bucket_ladder`, `dynamic_length`, `trace_denoise`, `bucket_denoise`,
+`max_sequence_length` (`_pipeline_spec`). Every row records what the pipeline resolved to (`pipeline`: class,
+adapter path and digest, VSA / Sol configs, the sigma grid of the default step count).
 
 A failing job is recorded (traceback in its row) and the next job runs; the test fails at the very end, after
 the pipeline is released, so the mesh is always closed by the fixture.
@@ -40,6 +46,7 @@ import os
 import statistics
 import time
 import traceback
+from dataclasses import asdict
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -50,12 +57,19 @@ import ttnn
 from models.common.utility_functions import is_blackhole
 from models.perf.benchmarking_utils import BenchmarkProfiler
 
+from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
 from ....pipelines.events import profiler_event_callback
 from ....pipelines.minimax_h3.c2s_channel_handover import file_sha256
 from ....pipelines.minimax_h3.c2s_minimax_h3 import summarize_times
 from ....pipelines.minimax_h3.packing import resolve_canvas_size
-from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import MiniMaxH3C2SPipeline
+from ....pipelines.minimax_h3.pipeline_minimax_h3_c2s import (
+    MiniMaxH3C2SFastPipeline,
+    MiniMaxH3C2SHyperFlowPipeline,
+    MiniMaxH3C2SPipeline,
+    MiniMaxH3C2STurboPipeline,
+)
 from ....pipelines.minimax_h3.policy import align_num_frames, get_num_frames
+from ....pipelines.minimax_h3.weights_minimax_h3 import VSA_SPARSITY_ENV
 from .common import GALAXY_MESHES
 from .common_av import CALIBRATED_FOX_PROMPT, clip_prompt_alignment, frames_for_export, is_host, weights_dir, write_wav
 from .test_e2e_wall_minimax_h3 import mux_mp4, rgb_frames_from_y4m, write_y4m_wav
@@ -93,8 +107,23 @@ _JOB_KEYS = {
     "attn_dense_above",
     "handover",
     "stage_forwards",
+    "retime",
     "start",
     "dump_states",
+    # Bench-only keys: "pipeline" (defaults only) = which pipeline class to build and its create_pipeline kwargs
+    # (`_pipeline_spec`); "sol_density" = the kept-fraction readback of the Sol pre-pass on chosen (forward, layer)
+    # calls of one job.
+    "pipeline",
+    "sol_density",
+}
+# `create_pipeline` kwargs a jobs file may set in its defaults["pipeline"] (besides the keys `_pipeline_spec` handles).
+_PIPELINE_PLAIN_KEYS = ("dynamic_length", "trace_denoise", "bucket_denoise", "max_sequence_length")
+# The pipeline class per defaults["pipeline"]["class"]; the adapter classes take "lora_path" and "lora_strength".
+_PIPELINE_CLASSES = {
+    "base": MiniMaxH3C2SPipeline,
+    "turbo": MiniMaxH3C2STurboPipeline,
+    "hyperflow": MiniMaxH3C2SHyperFlowPipeline,
+    "fast": MiniMaxH3C2SFastPipeline,
 }
 _C2S_KEYS = (
     "spatial",
@@ -107,6 +136,7 @@ _C2S_KEYS = (
     "max_masks",
     "handover",
     "stage_forwards",
+    "retime",
 )
 # A given start state and the hand-over state dumps: every mode but off.
 _STATE_KEYS = ("start", "dump_states")
@@ -163,6 +193,156 @@ def load_jobs(path: str | os.PathLike) -> tuple[dict, list[dict]]:
     return defaults, jobs
 
 
+def _pipeline_spec(defaults: dict) -> tuple[type, dict, dict]:
+    """`(pipeline class, create_pipeline kwargs, environment)` from defaults["pipeline"]:
+
+    - "class": "base" (default) | "turbo" | "hyperflow" | "fast" (`_PIPELINE_CLASSES`);
+    - "lora_path", "lora_strength": the adapter of a turbo / hyperflow / fast pipeline (refused for base; left out,
+      the class falls back to MINIMAX_H3_LORA_PATH and 1.0);
+    - "vsa_sparsity" (fast only): the student's VSA sparsity, 0 = dense; set through MINIMAX_H3_VSA_SPARSITY, which
+      the Fast class reads when it builds (the only way to build it dense);
+    - "sol_config" (a dict of MiniMaxH3SolConfig fields, {} = the class defaults; null = no Sol-Attn) becomes the
+      config, "bucket_ladder" a tuple of ints, the plain keys pass through. Anything else is refused."""
+    spec = defaults.get("pipeline") or {}
+    name = spec.get("class", "base")
+    if name not in _PIPELINE_CLASSES:
+        raise ValueError(f"defaults['pipeline']['class'] must be one of {sorted(_PIPELINE_CLASSES)}, got {name!r}")
+    cls = _PIPELINE_CLASSES[name]
+    kwargs: dict = {}
+    env: dict = {}
+    for key, value in spec.items():
+        if key == "class":
+            continue
+        if key == "sol_config":
+            if value is not None:
+                kwargs[key] = MiniMaxH3SolConfig(**value)
+        elif key == "bucket_ladder":
+            kwargs[key] = tuple(int(rung) for rung in value)
+        elif key in ("lora_path", "lora_strength"):
+            if name == "base":
+                raise ValueError(f"defaults['pipeline'] key {key!r} needs an adapter class, not 'base'")
+            if value is not None:
+                kwargs[key] = str(value) if key == "lora_path" else float(value)
+        elif key == "vsa_sparsity":
+            if name != "fast":
+                raise ValueError("defaults['pipeline'] key 'vsa_sparsity' belongs to the 'fast' class")
+            if value is not None:
+                env[VSA_SPARSITY_ENV] = str(float(value))
+        elif key in _PIPELINE_PLAIN_KEYS:
+            kwargs[key] = value
+        else:
+            raise ValueError(f"defaults['pipeline'] key {key!r} is not one this harness passes")
+    return cls, kwargs, env
+
+
+def _pipeline_kwargs(defaults: dict) -> dict:
+    """The `create_pipeline` kwargs of `_pipeline_spec` (kept for the Sol-Attn tooling that reads only those)."""
+    return _pipeline_spec(defaults)[1]
+
+
+def _pipeline_record(pipeline, kwargs: dict, env: dict | None = None) -> dict:
+    """What the pipeline was built with and resolved to (for the row): the denoise path, the attention backends,
+    the class and its adapter, and the sigma grid a request without `num_inference_steps` runs on."""
+    steps = pipeline._c2s_default_num_inference_steps()
+    video_scheduler, audio_scheduler = pipeline._build_schedulers(steps)
+    hyperflow = getattr(pipeline, "hyperflow", None)
+    lora_path = getattr(pipeline, "lora_path", None)
+    return {
+        "kwargs": {key: (asdict(value) if key == "sol_config" else value) for key, value in kwargs.items()},
+        "env": dict(env or {}),
+        "class": f"{type(pipeline).__module__}.{type(pipeline).__name__}",
+        "mro": [base.__name__ for base in type(pipeline).__mro__ if base.__name__.startswith("MiniMaxH3")],
+        "dynamic_length": pipeline.dynamic_length,
+        "bucket_denoise": pipeline.bucket_denoise,
+        "trace_denoise": pipeline.trace_denoise,
+        "trace_audio": pipeline.trace_audio,
+        "bucket_ladder": list(pipeline.bucket_ladder),
+        "max_sequence_length": pipeline.max_sequence_length,
+        "sol_config": None if pipeline.sol_config is None else asdict(pipeline.sol_config),
+        "vsa_config": None if pipeline.vsa_config is None else asdict(pipeline.vsa_config),
+        "video_shift": pipeline.video_shift,
+        "audio_shift": pipeline.audio_shift,
+        "lora_path": None if lora_path is None else str(lora_path),
+        "lora_strength": getattr(pipeline, "lora_strength", None),
+        "lora_digest": getattr(pipeline, "_lora_digest", None),
+        "merged_targets": getattr(pipeline, "merged_targets", None),
+        "hyperflow": None
+        if hyperflow is None
+        else {
+            "version": hyperflow.version,
+            "gate": hyperflow.gate,
+            "raw_sigmas": list(hyperflow.sigmas),
+            "num_forwards": hyperflow.num_forwards,
+        },
+        "default_num_inference_steps": steps,
+        "video_sigmas": [float(s) for s in video_scheduler.sigmas],
+        "audio_sigmas": [float(s) for s in audio_scheduler.sigmas],
+    }
+
+
+class _SolDensityProbe:
+    """Reads the Sol pre-pass's kept fraction (`SolPrepass.last_density`, a host readback of the routed mask) on
+    chosen calls of one job. The transformer's layers share one pre-pass, called once per layer per forward in
+    layer order, so call index = forward * layers + layer. `layers` are probed at every forward and every layer at
+    the `all_layers_forwards`."""
+
+    def __init__(self, pipeline, spec: dict) -> None:
+        transformer = pipeline._transformer
+        if getattr(transformer, "sol_prepass", None) is None:
+            raise ValueError("sol_density needs a pipeline built with sol_config")
+        self.prepass = transformer.sol_prepass
+        self.layers_per_forward = len(transformer.transformer_blocks)
+        self.layers = {int(layer) for layer in spec.get("layers") or ()}
+        self.all_layers_forwards = {int(forward) for forward in spec.get("all_layers_forwards") or ()}
+        self.calls = 0
+        self.records: list[list] = []  # [forward, layer, kept fraction]
+        self.probed_s = 0.0
+
+    def __enter__(self) -> "_SolDensityProbe":
+        prepass = self.prepass
+        original = prepass.forward
+
+        def forward(q, k, v, *, scale, report_density=False):
+            index = self.calls
+            self.calls += 1
+            forward_index, layer = divmod(index, self.layers_per_forward)
+            probe = layer in self.layers or forward_index in self.all_layers_forwards
+            t0 = time.perf_counter()
+            out = original(q, k, v, scale=scale, report_density=report_density or probe)
+            if probe:
+                self.probed_s += time.perf_counter() - t0
+                self.records.append([forward_index, layer, prepass.last_density])
+            return out
+
+        prepass.forward = forward  # instance attribute: shadows the class method until deleted
+        return self
+
+    def __exit__(self, *exc) -> bool:
+        del self.prepass.forward
+        return False
+
+    def summary(self) -> dict:
+        values = [record[2] for record in self.records if record[2] is not None]
+        by_forward: dict[int, list] = {}
+        for forward_index, _layer, density in self.records:
+            if density is not None:
+                by_forward.setdefault(forward_index, []).append(density)
+        return {
+            "calls": self.calls,
+            "layers_per_forward": self.layers_per_forward,
+            "forwards_seen": -(-self.calls // self.layers_per_forward) if self.layers_per_forward else None,
+            "probe_layers": sorted(self.layers),
+            "all_layers_forwards": sorted(self.all_layers_forwards),
+            "readbacks": len(self.records),
+            "probed_calls_s": round(self.probed_s, 3),
+            "kept_mean": round(sum(values) / len(values), 6) if values else None,
+            "kept_min": min(values) if values else None,
+            "kept_max": max(values) if values else None,
+            "per_forward_mean": [[f, round(sum(v) / len(v), 6)] for f, v in sorted(by_forward.items())],
+            "records": [[f, l, None if d is None else round(d, 6)] for f, l, d in self.records],
+        }
+
+
 def _c2s_request(job: dict) -> dict:
     mode = job.get("mode", "off")
     request: dict = {"mode": mode}
@@ -217,13 +397,18 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     if prompt == "CALIBRATED_FOX_PROMPT":
         prompt = CALIBRATED_FOX_PROMPT
     seed = int(job.get("seed", 0))
-    steps = int(job.get("steps", 50))
+    # No "steps" (or null): the class's own sigma points (base 50, HyperFlow its header's 9, Fast 5); the key is
+    # then left out of the call, so mode off runs exactly what the plain class runs by default.
+    steps = job.get("steps")
+    steps = pipeline._c2s_default_num_inference_steps() if steps is None else int(steps)
     duration_s = float(job.get("duration_s", 15))
     aspect = tuple(job.get("aspect", (16, 9)))
     height, width = resolve_canvas_size(*aspect)
     num_frames = get_num_frames(duration_s)
     expected_frames = align_num_frames(num_frames)
-    gen = dict(num_frames=num_frames, height=height, width=width, seed=seed, num_inference_steps=steps)
+    gen = dict(num_frames=num_frames, height=height, width=width, seed=seed)
+    if job.get("steps") is not None:
+        gen["num_inference_steps"] = steps
     request = _c2s_request(job)
     dump_latents = bool(job.get("dump_latents", False))
     row.update(
@@ -232,6 +417,8 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             "prompt": prompt,
             "seed": seed,
             "steps": steps,
+            "steps_from": "job" if job.get("steps") is not None else "pipeline class default",
+            "retime": request.get("retime", True) if request["mode"] == "c2s" else None,
             "duration_s": duration_s,
             "frames": expected_frames,
             "canvas": f"{width}x{height}",
@@ -270,7 +457,13 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
     sections = profiler_event_callback(profiler, 0)
     row["utc_generate_start"] = _utc()
     t0 = time.perf_counter()
-    output = pipeline(prompt, on_event=sections, c2s={**request, "return_latents": dump_latents}, **gen)
+    if job.get("sol_density"):
+        # Readbacks inside the forwards: this pass measures the kept fraction, its times are not clean.
+        with _SolDensityProbe(pipeline, job["sol_density"]) as probe:
+            output = pipeline(prompt, on_event=sections, c2s={**request, "return_latents": dump_latents}, **gen)
+        row["sol_density"] = probe.summary()
+    else:
+        output = pipeline(prompt, on_event=sections, c2s={**request, "return_latents": dump_latents}, **gen)
     ttnn.synchronize_device(pipeline.mesh_device)
     t_generated = time.perf_counter()
 
@@ -451,22 +644,28 @@ def test_c2s_bench(mesh_device, reset_seeds):
     out_dir = os.environ.get("C2S_OUT")
     if not jobs_path or not out_dir:
         pytest.skip("set C2S_JOBS (a jobs file) and C2S_OUT (an output folder)")
-    _, jobs = load_jobs(jobs_path)
+    defaults, jobs = load_jobs(jobs_path)
     out_root = Path(out_dir)
     out_root.mkdir(parents=True, exist_ok=True)
     label = os.environ.get("C2S_TAG", out_root.name)
     weights = weights_dir("transformer", "text_encoder", "vae", "audio_vae")
+    pipeline_cls, pipeline_kwargs, pipeline_env = _pipeline_spec(defaults)
+    os.environ.update(pipeline_env)
+    logger.info(
+        f"C2S_BENCH pipeline {pipeline_cls.__name__} from the jobs file: kwargs {pipeline_kwargs}, env {pipeline_env}"
+    )
 
     t_create = time.perf_counter()
     init_warmup = os.environ.get("H3_E2E_INIT_WARMUP", "1") == "1"
-    pipeline = MiniMaxH3C2SPipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights, vae_output_type="yuv420", warmup=init_warmup
+    pipeline = pipeline_cls.create_pipeline(
+        mesh_device=mesh_device, weights_dir=weights, vae_output_type="yuv420", warmup=init_warmup, **pipeline_kwargs
     )
     ttnn.synchronize_device(pipeline.mesh_device)
     create_s = time.perf_counter() - t_create
+    pipeline_record = _pipeline_record(pipeline, pipeline_kwargs, pipeline_env)
     logger.info(
         f"C2S_BENCH pipeline ready in {create_s:.1f} s, {mesh_device.num_program_cache_entries()} programs cached, "
-        f"{len(jobs)} jobs: {[job['name'] for job in jobs]}"
+        f"{len(jobs)} jobs: {[job['name'] for job in jobs]}; pipeline {json.dumps(pipeline_record)}"
     )
 
     failed: list[str] = []
@@ -485,6 +684,7 @@ def test_c2s_bench(mesh_device, reset_seeds):
             "utc_start": _utc(),
             "create_s": round(create_s, 1),
             "programs_before": mesh_device.num_program_cache_entries(),
+            "pipeline": pipeline_record,
         }
         logger.info(f"C2S_JOB_START {index + 1}/{len(jobs)} {name}: {json.dumps(job)[:600]}")
         t_job = time.perf_counter()
