@@ -16326,6 +16326,80 @@ other senders read; tt-metal's structure reproduced (no pick moves yet).**
   (tt-metal's consumer structure) 1.0045, PIPE_PACE=2 1.0035. With tt-metal's own structure it stays 0.4 % over: the
   gap is not the consumer's form (section 4 GCB10-2). Open.
 
+**Round 6 (GCB11, 2026-12-21; branch `tcheda/automatmul-gcb11`): ring32_stream bisected against tt-metal's own
+program; the bound is the shared tensor prefetcher; ACCEPTED by the user (section 4 GCB10-2).**
+- **Hook PIPE_TTPROG (measurement only, on the branch, not landed).** It builds tt-metal's own gather_in0 stream_in1
+  program inside automatmul's op:
+  - tt-metal's three kernels, its DFBs (in0 borrowed from the activation, in2, the in1 relay, out borrowed from the
+    output, intermed0), its semaphore, named args and RISC / NoC pinning, copied from
+    matmul_multicore_reuse_mcast_1d_program_factory.cpp create_program_gather_in0_artifacts.
+  - A '+'-joined set (in0 / in1 / cmp) puts automatmul's kernel in that program instead: gcb_in0's neighbour ring with
+    the own shard in place, pipe_in1, compute.cpp. gcb_in0 and compute run under AMM_TTL, tt-metal's buffer layout.
+  - The mock JIT gives the same binaries as tt-metal's for TTPROG=1. Kernel text: tt-metal 9416 B, automatmul as built
+    7220 B, ours in tt-metal's structure 8900 B. ttnn.graph shows one device op per call on both sides.
+- **Galaxy 299634 (a09u08, tree 952eb7d8d7d), 12 rounds of tt / amm / amm / tt.** The "amm" slot runs the arm.
+
+  | arm | amm / tt | replay 1 / 2 / 3 |
+  |---|---|---|
+  | as built | 1.0033 | 1.0097 / 1.0021 / 1.0028 |
+  | TTNULL (tt-metal in both slots: the null) | 1.0000 (rounds 0.9953-1.0043) | 1.0003 / 0.9987 / 1.0003 |
+  | TTPROG=1 (tt-metal's exact program inside automatmul) | 1.0021 | 1.0085 / 1.0012 / 1.0012 |
+  | TTPROG=in1 | 1.0019 | 1.0055 / 1.0005 / 1.0025 |
+  | TTPROG=in0 | 1.0031 | 1.0064 / 1.0011 / 1.0009 |
+  | TTPROG=cmp | 1.0038 | 1.0052 / 1.0026 / 1.0035 |
+  | TTPROG=in0+in1+cmp | 1.0040 | 1.0065 / 1.0028 / 1.0059 |
+
+  - tt-metal's own kernels and spec inside our op are still ~0.2 % over. So most of the residual is op-level, outside
+    the program's kernels; compute.cpp may add ~0.15 %, within the noise.
+  - Every arm that goes through automatmul's op carries +0.5-0.9 % on the first replay after capture; the null carries
+    none.
+  - One replay is 200 calls (8 ms, host-timed), so a fixed ~10 us per replay reads as 0.12 %.
+  - Telemetry (tt_aiclk) stays at 1350 MHz in every window; it does not split the residual.
+  - Follow-ups that were queued and cancelled by the user's decision (job 299691): 1000-call replays, tt-metal timed
+    in a process that had run automatmul once, and the DRISC counters per call on both sides.
+  - Job 299627 (the first attempt) was cancelled while pending.
+- **The bound (both sides): the tensor prefetcher's DRISC round.** ring32 is DRAM-bound: 13.37 MB at 8 x 63.3 GB/s is
+  26.4 us, and both sides measure ~39.6-39.75 us (0.66 of the roofline). Per round on the critical DRISC (rpb 4, two
+  DRISCs per bank, entry 13056 B, a 3-entry ring, WIN 2, B = 1; cycles at 1.35 GHz; priced with the constants above;
+  measured from GCB9's stamps):
+
+  | part of the round | cycles |
+  |---|---|
+  | the GDDR channel: the bank's 4 entries, 52224 B / 46.9 B a cycle | 1114 |
+  | the first chunk's DMA (DOOR_LAT_CYC) | 144 |
+  | the last chunk's posted writes draining before the final flush (chunk / LINK_B) | 204 |
+  | the credit atomics (2 x C_ATOM_ISS) | 50 |
+  | the poll (C_ISS_FLOOR) | 32 |
+  | priced T(1) | 1544 |
+  | measured round (tt-metal 1553-1622, automatmul 1562-1611) | ~1590 |
+
+  A call is 32 rounds plus ~1-2 k cycles at the request boundary (52-53 k cycles against 35.6 k of channel time).
+- **Producer-side options (not taken):**
+  - A deeper window needs a ring the model does not allocate (4 entries: B = 2, 1329 cycles a block, -16 %). WIN 1
+    leaves B1 = 1 (GCB7).
+  - Prefetching the next call already happens: the manager hands the DRISC every captured request at replay start.
+  - No automatmul-only path beats ~39.6 us with native I/O: the model's request delivers all 32 entries per receiver,
+    and they must be drained.
+  - Pipelining across rounds is the lever: see the prototype below.
+- **Prototype, default off, on the branch only (user, 2026-12-21: not run further).**
+  - Files: tt_metal/impl/buffers/kernels/tensor_prefetcher.cpp and tensor_prefetcher_manager.{cpp,hpp}, the
+    "tensor prefetcher (GCB11 ...)" commits on `tcheda/automatmul-gcb11` (on top of this section's docs commit).
+  - env TT_TP_XPIPE=1: a receiver-contiguous round of at most two chunks leaves its final flush and credits to the next
+    round, which first issues its own chunk-0 DMA into the third stage slot. That slot is free: its last writes were
+    flushed a round earlier. prefetcher_finalize_block is split into bookkeeping (local SENT counters and the write
+    cursor, at the round's end, so the next poll is conservative) and credits (after the flush, as before). Chunk slots
+    count on across rounds. The tensor's last round finalizes as before.
+  - env TT_TP_PROF=dst,x,y: the kernel's PROF_* counters, summed per sender in 64 B at the end of the DRISC L1 region
+    and posted to a worker core after each request.
+  - env TT_TP_XPLANT=1: a race plant that credits each round before its data.
+  - DRAM rules hold: posted writes, the flush before every credit, the same doors and NoC.
+  - Status: built and started / stopped on the device in all five env forms (299691 step tpc). No race, plant or timing
+    was run.
+  - Estimate: it hides the door latency, the drain and the poll behind the next round's DMA. The round goes from ~1590
+    to ~1150-1200 cycles (-25 %), and a call to ~39-40 k cycles (~29-30 us, ~0.88-0.9 of the roofline), for
+    tt-metal's matmul and automatmul alike. tt-metal can take it if it wants. It needs the 100k races with the plant
+    caught before any use.
+
 **Not priced: the gap between calls.** The ZACK stamps show ~32 k cycles (ff1_r64_stream) and 6-8 k (ring32) from a
 call's last ack to the next call's first landing. The DRISC refills the ring for the next request in that gap. Both
 consumers pay it, and the window choice does not move it.
@@ -18046,7 +18120,18 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   one resident matmul in). plan_pipe's stream for tg_ff2 is 19.4 us against 57.5 us measured. Availability order is
   taken where it applies without it (per core it is the earlier of the two orders); a price of the stream needs the
   sender cores' shared read path (routes, doors, arbitration) and is open.
-- **GCB10-2 (2026-12-21): ring32_stream 1.003-1.005 of tt-metal with every consumer form.** 298911 (16 rounds) 1.0031,
+- **GCB10-2 (2026-12-21): ring32_stream 1.003-1.005 of tt-metal with every consumer form.** **ACCEPTED (user,
+  2026-12-21): shared tensor-prefetcher bound; ours 1.003-1.005 of tt; not a release blocker.**
+  - GCB11's bisect (§2.95 round 6; job 299627 cancelled while pending, Galaxy 299634, 12 rounds): tt-metal's own program
+    inside automatmul's op measures 1.0021 against a null of 1.0000. Ours swapped in kernel by kernel: in1 1.0019, in0
+    1.0031, cmp 1.0038, all three 1.0040; as built 1.0033.
+  - So the residual is mostly op-level (outside the kernels; +0.5-0.9 % on the first replay after capture), not the
+    consumer's form.
+  - Both sides sit at 0.66 of the DRAM roofline, bound by the tensor prefetcher's per-round overhead (430 of 1544
+    cycles priced).
+  - A default-off producer prototype (TT_TP_XPIPE, estimated -25 % per round for both sides) is on the GCB11 branch,
+    not landed.
+  - Earlier text: 298911 (16 rounds) 1.0031,
   299281 1.0040; tt-metal's consumer structure (unpaced neighbour ring, own shard in place, matmul_block) 1.0045; the
   DRISC round is ~0.5 % longer under our consumer (GCB9 stamps). Not the gather, window, compute or own-shard copy.
   Candidates left: program-level (launch / dispatch of our kernel set, binaries), L1 port contention of the receivers'
