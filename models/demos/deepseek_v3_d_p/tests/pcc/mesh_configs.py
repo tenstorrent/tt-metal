@@ -7,10 +7,7 @@
 import pytest
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
-    fabric2d_device_params,
-    torus_xy_device_params,
-)
+from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params, torus_xy_device_params
 
 # (shape, device_params, topology) for the V4 attention blocks -- HCA and CSA, PCC and perf.
 # Blackhole runs a mesh config only when it uses every chip, so one shape per box class.

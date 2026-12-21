@@ -10,11 +10,7 @@ import torch
 
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import fabric2d_device_params
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_gate_weights
-from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import (
-    TtMoEGateConfig,
-    TtMoEGatePrefill,
-    centre_gate_bias,
-)
+from models.demos.deepseek_v3_d_p.tt.moe.tt_moe_gate_prefill import TtMoEGateConfig, TtMoEGatePrefill, centre_gate_bias
 from models.demos.deepseek_v3_d_p.utils.fast_cache_checker import init_checker, report_and_clear
 from models.demos.deepseek_v3_d_p.utils.test_utils import adjust_shapes_for_testing
 
