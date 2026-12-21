@@ -458,8 +458,9 @@ def _build_hf_spec(
     head_dim = hidden // config.num_attention_heads
     q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
     intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(hidden)
-    q_rope = RopePermute(config.num_attention_heads)
-    k_rope = RopePermute(config.num_key_value_heads)
+    qkv_rows = {"q": q_rows, "k": kv_rows, "v": kv_rows}
+    # V is not rotated.
+    rope = {"q": RopePermute(config.num_attention_heads), "k": RopePermute(config.num_key_value_heads)}
 
     for layer in range(config.num_hidden_layers):
         param, hf = f"{resolved_root}/blocks/{layer}", f"model.layers.{layer}"
@@ -467,14 +468,17 @@ def _build_hf_spec(
         rules.append(
             WeightRule.one_to_one(f"{param}/mlp_norm/gamma", f"{hf}.post_attention_layernorm.weight", (hidden,))
         )
-        # Block order is the contract with heads_creation, which reads [Q | K | V].
+        # Blocks in the order the layer declares its segments, the order heads_creation reads them in.
         rules.append(
             WeightRule.fuse(
                 f"{param}/attention/qkv_linear/weight",
-                (
-                    TensorRef(f"{hf}.self_attn.q_proj.weight", (q_rows, hidden), transforms=(q_rope,)),
-                    TensorRef(f"{hf}.self_attn.k_proj.weight", (kv_rows, hidden), transforms=(k_rope,)),
-                    TensorRef(f"{hf}.self_attn.v_proj.weight", (kv_rows, hidden)),
+                tuple(
+                    TensorRef(
+                        f"{hf}.self_attn.{p}_proj.weight",
+                        (qkv_rows[p], hidden),
+                        transforms=(rope[p],) if p in rope else (),
+                    )
+                    for p in QKV_SEGMENTS
                 ),
             )
         )
@@ -483,14 +487,11 @@ def _build_hf_spec(
                 f"{param}/attention/out_linear/weight", f"{hf}.self_attn.o_proj.weight", (hidden, q_rows)
             )
         )
-        # Block order is the contract with swiglu_packed, which reads [gate | up].
+        # Blocks in the order the layer declares its segments, the order swiglu_packed reads them in.
         rules.append(
             WeightRule.fuse(
                 f"{param}/mlp/w_gate_up/weight",
-                (
-                    TensorRef(f"{hf}.mlp.gate_proj.weight", (intermediate_size, hidden)),
-                    TensorRef(f"{hf}.mlp.up_proj.weight", (intermediate_size, hidden)),
-                ),
+                tuple(TensorRef(f"{hf}.mlp.{p}_proj.weight", (intermediate_size, hidden)) for p in GATE_UP_SEGMENTS),
             )
         )
         rules.append(
