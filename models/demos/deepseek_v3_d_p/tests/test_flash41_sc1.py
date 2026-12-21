@@ -547,9 +547,17 @@ def test_stage_isolation(mesh_device, trace, monkeypatch, tmp_path, expect_error
             ):
                 with expect_error(ValueError, reason):
                     runtime.prefill_chunk(payload[1], cache, slot_id=bad_slot, actual_start=start, actual_end=stop)
+            # A valid slot-0 rewrite with changed tokens must never reach the
+            # device if any one of the admitted fields disagrees with it.
+            _, tokens, metadata = _payload(mesh_device, prompts[1], 0, 64, 640)
+            for slot, start, stop in ((1, 64, 640), (0, 32, 640), (0, 64, 576)):
+                with expect_error(ValueError, "metadata does not match"):
+                    runtime.prefill_chunk(
+                        tokens, cache, slot_id=slot, actual_start=start, actual_end=stop, metadata_msg=metadata
+                    )
             assert not sink.events and cache.state.ends == [ends[0], ends[1]]
             assert decoder() == protected and previous == {s: published(s, end) for s, end in ends.items()}
-            print(f"[SC1] {mode} refused five bad requests without changes", flush=True)
+            print(f"[SC1] {mode} refused eight bad requests without changes", flush=True)
             if mode == "trace":
                 runtime.release_trace()
                 runtime.config = replace(runtime.config, use_trace=False)
