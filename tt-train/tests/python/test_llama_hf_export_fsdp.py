@@ -120,9 +120,14 @@ def test_fsdp_load_reshards_gathered_model_clears_cache_and_preserves_state_on_e
         assert mod._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
         assert mod._fsdp_state._cached_shards, "precondition: gathered module should hold cached shards"
 
-    # A failing load must not reshard the gathered FSDP modules or clear their cached shards.
-    with expect_error(FileNotFoundError, "does not exist"):
-        load_from_safetensors(model, tmp_path / "missing")
+    # A failing load (missing tensor checked after opening safetensors) must not reshard gathered FSDP modules.
+    bad_source = tmp_path / "missing_tensor"
+    bad_source.mkdir()
+    incomplete = dict(hf_b)
+    del incomplete["model.layers.0.mlp.down_proj.weight"]
+    write_hf_checkpoint(bad_source, incomplete)
+    with expect_error(RuntimeError, "model.layers.0.mlp.down_proj.weight"):
+        load_from_safetensors(model, bad_source)
     for mod in sharded_modules:
         assert mod._fsdp_state.sharded_state == _ShardedState.UNSHARDED
         assert mod._fsdp_state._cached_shards

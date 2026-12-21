@@ -20,7 +20,6 @@ from .. import WeightTyingType
 from . import LlamaConfig, compute_swiglu_intermediate_size
 
 __all__ = [
-    "LoadResult",
     "load_from_safetensors",
     "patch_hf_config",
 ]
@@ -217,15 +216,3 @@ def load_from_safetensors(
     from ttml.formats import hf as hf_format
 
     return hf_format.load(model, safetensors_path, ranks=ranks)
-
-
-def __getattr__(name: str) -> Any:
-    if name == "LoadResult":
-        from ttml.formats.hf import LoadResult
-
-        return LoadResult
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def __dir__() -> list[str]:
-    return sorted({*globals(), *__all__})

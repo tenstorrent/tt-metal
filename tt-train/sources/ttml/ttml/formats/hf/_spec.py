@@ -14,7 +14,12 @@ from typing import TYPE_CHECKING, Any, Protocol
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import BF16_DTYPE as _BF16, NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES, has_rope_scaling
+from ttml.common.utils import (
+    BF16_DTYPE as _BF16,
+    NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
+    has_rope_scaling,
+    validate_names as _validate_names,
+)
 from ttml.formats import (
     AddOffset,
     FormatSpec,
@@ -59,9 +64,7 @@ def validate_aliases(aliases: Any, *, source: str) -> dict[str, str]:
 
 def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
     """Validate *values* as a non-mapping iterable of non-empty ``str`` items (rejecting ``str``/``bytes``/``memoryview``/``Mapping``)."""
-    if isinstance(values, _NON_SEQ_ITERABLES):
-        raise TypeError(f"{source} must be an iterable of {item_desc}, not {type(values).__name__}")
-    return validate_str_iterable(values, source=source, item_desc=item_desc)
+    return _validate_names(values, source=source, item_desc=item_desc, reject_non_seq=True)
 
 
 @dataclass(frozen=True)

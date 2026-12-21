@@ -34,6 +34,7 @@ import ttnn
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import (
     BF16_DTYPE as _BF16,
+    STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES,
     finite_range,
     native_dtype as _native_dtype,
     range_fits_dtype,
@@ -72,10 +73,7 @@ WEIGHTS_NAME = "model.safetensors"
 WEIGHTS_INDEX_NAME = "model.safetensors.index.json"
 
 _MODEL_PREFIX = "model/"
-_STORED_DTYPE_NAMES: Mapping[str, np.dtype] = {
-    "BF16": _BF16,
-    "F32": np.dtype(np.float32),
-}
+_STORED_DTYPE_NAMES: Mapping[str, np.dtype] = {tag: HF_FLOAT_DTYPES[tag] for tag in _STORED_FLOAT_DTYPES}
 _SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = {dt: tag for tag, dt in HF_FLOAT_DTYPES.items()}
 _EXPORT_DTYPES = frozenset(HF_FLOAT_DTYPES.values())
 _INT_RE = re.compile(r"([0-9]+)")

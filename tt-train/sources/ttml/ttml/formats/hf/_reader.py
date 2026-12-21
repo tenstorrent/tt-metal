@@ -12,12 +12,7 @@ coordination.
 from __future__ import annotations
 
 import dataclasses
-import functools
-import json
-import operator
 import os
-import types
-import zlib
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass, replace
@@ -27,6 +22,7 @@ from typing import Any
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
+from ttml.common.utils import STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES
 from ttml.formats import (
     CustomTransform,
     PathLike,
@@ -52,7 +48,6 @@ SliceKey = slice | int | tuple[slice | int, ...]
 
 _TIED_CHECK_CHUNK_ROWS = 4096
 _DEFAULT_ALLOWED_DTYPES = tuple(HF_FLOAT_DTYPES)
-_STORED_FLOAT_DTYPES = frozenset({"BF16", "F32"})
 _UINT_BY_ITEMSIZE = {2: np.uint16, 4: np.uint32}
 _LOAD_WORDING = dcp.AssignWording(
     op="hf.load",
@@ -302,93 +297,9 @@ def _check_missing_sources(
     return resolved
 
 
-def _sig_sort_key(item: Any) -> str:
-    return json.dumps(item, sort_keys=True, separators=(",", ":"))
-
-
-def _dataclass_sig(value: Any, _seen: frozenset[int]) -> Any:
-    obj_id = id(value)
-    if obj_id in _seen:
-        return ("cycle", type(value).__qualname__)
-    next_seen = _seen | {obj_id}
-    return (
-        "dataclass",
-        type(value).__module__,
-        type(value).__qualname__,
-        [(f.name, _arg_sig(getattr(value, f.name), next_seen)) for f in dataclasses.fields(value)],
-    )
-
-
-def _arg_sig(value: Any, _seen: frozenset[int] = frozenset()) -> Any:
-    if isinstance(value, np.ndarray):
-        crc = (
-            0
-            if (value.size == 0 or value.dtype.hasobject)
-            else zlib.crc32(np.ascontiguousarray(value).reshape(-1).view(np.uint8))
-        )
-        return ("ndarray", list(value.shape), str(value.dtype), crc)
-    if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return _dataclass_sig(value, _seen)
-    if isinstance(value, types.SimpleNamespace):
-        obj_id = id(value)
-        if obj_id in _seen:
-            return ("cycle", "SimpleNamespace")
-        next_seen = _seen | {obj_id}
-        return (
-            "SimpleNamespace",
-            sorted((k, _arg_sig(v, next_seen)) for k, v in vars(value).items()),
-        )
-    if callable(value):
-        return _callable_sig(value, _seen)
-    if isinstance(value, (list, tuple, set, frozenset, Mapping)):
-        obj_id = id(value)
-        if obj_id in _seen:
-            return ("cycle", type(value).__name__)
-        next_seen = _seen | {obj_id}
-        if isinstance(value, (list, tuple)):
-            return (type(value).__name__, [_arg_sig(v, next_seen) for v in value])
-        if isinstance(value, (set, frozenset)):
-            return (type(value).__name__, sorted((_arg_sig(v, next_seen) for v in value), key=_sig_sort_key))
-        return (
-            "mapping",
-            sorted(((_arg_sig(k, next_seen), _arg_sig(v, next_seen)) for k, v in value.items()), key=_sig_sort_key),
-        )
-    if type(value).__repr__ is object.__repr__:
-        return ("object", type(value).__module__, type(value).__qualname__)
-    return repr(value)
-
-
-def _callable_sig(fn: Any, _seen: frozenset[int] = frozenset()) -> Any:
-    """Process-stable identifier for a callable (avoids ASLR memory addresses from default ``repr``)."""
+def _fn_sig(fn: Any) -> Any:
     if fn is None:
         return None
-    if isinstance(fn, functools.partial):
-        obj_id = id(fn)
-        if obj_id in _seen:
-            return ("cycle", "partial")
-        next_seen = _seen | {obj_id}
-        return (
-            "partial",
-            _callable_sig(fn.func, next_seen),
-            [_arg_sig(a, next_seen) for a in fn.args],
-            sorted((k, _arg_sig(v, next_seen)) for k, v in (fn.keywords or {}).items()),
-        )
-    if dataclasses.is_dataclass(fn) and not isinstance(fn, type):
-        return _dataclass_sig(fn, _seen)
-    if isinstance(fn, types.MethodType):
-        if id(fn.__self__) in _seen:
-            return ("cycle", "method")
-        return (
-            "method",
-            getattr(fn.__func__, "__module__", None),
-            getattr(fn.__func__, "__qualname__", None) or getattr(fn.__func__, "__name__", None),
-            _arg_sig(fn.__self__, _seen),
-        )
-    if isinstance(fn, (operator.itemgetter, operator.attrgetter, operator.methodcaller)):
-        obj_id = id(fn)
-        if obj_id in _seen:
-            return ("cycle", type(fn).__qualname__)
-        return ("operator", type(fn).__qualname__, _arg_sig(fn.__reduce__(), _seen | {obj_id}))
     return (
         getattr(fn, "__module__", None),
         getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
@@ -397,15 +308,19 @@ def _callable_sig(fn: Any, _seen: frozenset[int] = frozenset()) -> Any:
 
 
 def _transform_sig(tr: TensorTransform) -> Any:
+    """Process-stable signature for rank agreement; post-placement CRC32 backstops ``CustomTransform`` closures."""
     if isinstance(tr, CustomTransform):
         return (
             type(tr).__qualname__,
-            _callable_sig(tr.to_ttml),
-            _callable_sig(tr.to_target),
-            _callable_sig(tr.shape_to_ttml),
-            _callable_sig(tr.shape_to_target),
+            _fn_sig(tr.to_ttml),
+            _fn_sig(tr.to_target),
+            _fn_sig(tr.shape_to_ttml),
+            _fn_sig(tr.shape_to_target),
         )
-    return _arg_sig(tr)
+    return (
+        type(tr).__qualname__,
+        [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
+    )
 
 
 def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:

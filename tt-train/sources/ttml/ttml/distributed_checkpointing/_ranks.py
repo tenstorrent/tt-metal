@@ -8,11 +8,11 @@ per-rank state by the position in that group."""
 
 from __future__ import annotations
 
-import operator
 from collections.abc import Mapping, Sequence, Set as AbstractSet
 
-import numpy as np
 import ttnn
+
+from ttml.common.utils import validate_int_arg
 
 
 def context_rank_and_size() -> tuple[int, int]:
@@ -47,12 +47,7 @@ def group_members(ranks: Sequence[int] | None, rank: int, size: int) -> tuple[in
     if not isinstance(ranks, Sequence):
         raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}")
     try:
-        members_list: list[int] = []
-        for r in ranks:
-            if isinstance(r, (bool, np.bool_)):
-                raise TypeError("bool is not a rank int")
-            members_list.append(operator.index(r))
-        members = tuple(members_list)
+        members = tuple(validate_int_arg(r, "rank") for r in ranks)
     except TypeError:
         raise TypeError(f"ranks must be a list of int ranks, got {ranks!r}") from None
     if not members:

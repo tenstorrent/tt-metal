@@ -25,7 +25,7 @@ from __future__ import annotations
 import json
 import os
 import zlib
-from collections.abc import Callable, Iterable, Iterator, KeysView, Mapping, Sequence, Set as AbstractSet
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import ExitStack
 from dataclasses import dataclass
 from math import prod
@@ -36,11 +36,14 @@ import ttnn
 
 from ttml.common.utils import (
     BF16_DTYPE as _BF16_DTYPE,
+    FLOAT_INPUT_DTYPES as _FLOAT_INPUT_DTYPES,
     NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
-    finite_range,
+    STORED_FLOAT_DTYPES as _FLOAT_DTYPES,
+    classify_canonical_shape as _classify_canonical_shape,
     iter_bounded_chunks as _iter_bounded_chunks,
     native_dtype,
     range_fits_dtype,
+    validate_names as _validate_common_names,
 )
 
 from ._boxes import Box
@@ -88,9 +91,7 @@ from ._state_dict import (
 )
 from ._topology import Chunk, chunk_boxes
 
-_CHUNK_BLOCK_ELEMS = 1024 * 1024  # 1M elements (bounded temporary for F16 scan & non-contiguous CRC)
-_FLOAT_DTYPES = frozenset({"BF16", "F32"})
-_FLOAT_INPUT_DTYPES = frozenset({_BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
+_CHUNK_BLOCK_ELEMS = 1024 * 1024  # 1M elements (bounded temporary for F16/BF16 scan & non-contiguous CRC)
 _VALID_ROLES = frozenset({"param", "buffer", "optimizer_state"})
 _MODEL_ROLES = frozenset({"param", "buffer"})
 
@@ -193,19 +194,16 @@ def _validate_roles(
 def _validate_names(names: Iterable[str] | None, *, preserve_order: bool = False) -> list[str] | None:
     if names is None:
         return None
-    if isinstance(names, (str, bytes, bytearray)):
-        raise TypeError(f"names must be an iterable of parameter names, not {type(names).__name__}")
-    if preserve_order and isinstance(names, AbstractSet) and not isinstance(names, KeysView):
-        raise TypeError("preserve_order=True requires an ordered iterable of names, not an unordered set")
-    ordered: list[str] = []
-    seen: set[str] = set()
-    for name in names:
-        if not isinstance(name, str):
-            raise TypeError(f"names must contain only str parameter names, not {type(name).__name__}")
-        if name not in seen:
-            seen.add(name)
-            ordered.append(name)
-    return ordered
+    return list(
+        _validate_common_names(
+            names,
+            source="names",
+            allow_empty=True,
+            deduplicate=True,
+            reject_unordered_set=preserve_order,
+            reject_non_seq=False,
+        )
+    )
 
 
 def inspect_model(model, *, roles: Iterable[str] | None = ("param",)) -> dict[str, TensorInfo]:
@@ -414,15 +412,16 @@ def from_canonical(canonical: np.ndarray, transform, global_shape) -> np.ndarray
     return out
 
 
-def _has_nonfinite_f16(arr: np.ndarray) -> bool:
-    """Fast NaN/Inf check for float16 via uint16 exponent-all-ones test in bounded blocks.
+_F16_EXP_MASK = 0x7C00
+_BF16_EXP_MASK = 0x7F80
 
-    NumPy reduces float16 ``min()``/``max()`` via a slow scalar loop (~80 Melem/s); checking the IEEE 754 binary16
-    exponent mask (``0x7C00``) directly is ~80x faster and handles big-endian ``>f2`` and strided views cleanly.
-    """
+
+def _has_nonfinite_u16(arr: np.ndarray, exp_mask: int) -> bool:
+    """Fast NaN/Inf check for 16-bit floats (float16 ``0x7C00``, bfloat16 ``0x7F80``) via uint16 exponent-all-ones
+    test in bounded blocks, without widening to float32. Handles big-endian and strided views cleanly."""
     u16 = np.dtype(np.uint16).newbyteorder(arr.dtype.byteorder)
     raw = arr.view(u16)
-    mask = np.uint16(0x7C00)
+    mask = np.uint16(exp_mask)
     if raw.flags.c_contiguous or raw.flags.f_contiguous:
         flat = raw.ravel(order="K")
         for s in range(0, raw.size, _CHUNK_BLOCK_ELEMS):
@@ -452,17 +451,17 @@ def _check_assign_dtype(name: str, arr: np.ndarray, target_dtype: str, *, op_nam
                 )
             raise DtypeMismatchError(f"{name}: cannot convert array of dtype {arr.dtype} to {target_dtype}")
         if arr.size > 0:
-            # Finite float16 (max 65504) cannot overflow BF16 or F32, so only non-finites need checking.
+            # Finite float16 (max 65504) and bfloat16 both fit BF16 and F32, so only non-finites need checking.
             if native == np.dtype(np.float16):
-                if _has_nonfinite_f16(arr):
+                if _has_nonfinite_u16(arr, _F16_EXP_MASK):
+                    raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
+                return
+            if native == _BF16_DTYPE:
+                if _has_nonfinite_u16(arr, _BF16_EXP_MASK):
                     raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
                 return
             with np.errstate(over="ignore", invalid="ignore"):
-                lo, hi = (
-                    finite_range(arr, widen_f32=True, stop_on_nonfinite=True)
-                    if native == _BF16_DTYPE
-                    else (arr.min(), arr.max())
-                )
+                lo, hi = arr.min(), arr.max()
                 if not (np.isfinite(lo) and np.isfinite(hi)):
                     raise CheckpointError(f"{name}: array contains non-finite values (NaN or Inf)")
                 if native != target and not range_fits_dtype(lo, hi, target):
@@ -523,22 +522,10 @@ def _check_canonical_shape_compat(
     Returns ``False`` when *shape* reshapes directly into *canonical_shape* (omitted leading unit dims or 3-D stacked
     interior unit dims), and ``True`` when trailing rows must be zero-padded up to *canonical_shape*.
     """
-    ndim = len(shape)
-    if ndim <= len(canonical_shape) and (1,) * (len(canonical_shape) - ndim) + shape == canonical_shape:
-        return False
-    if (
-        ndim == 3
-        and len(canonical_shape) >= 3
-        and shape[0] == canonical_shape[0]
-        and all(d == 1 for d in canonical_shape[1:-2])
-        and shape[1:] == canonical_shape[-2:]
-    ):
-        return False
-    if allow_row_padding and len(canonical_shape) >= 2 and all(d == 1 for d in canonical_shape[:-2]):
-        if 2 <= ndim <= len(canonical_shape) and all(d == 1 for d in shape[:-2]):
-            if 0 < shape[-2] < canonical_shape[-2] and shape[-1] == canonical_shape[-1]:
-                return True
-    raise ShapeMismatchError(f"{name}: a {list(shape)} array for a canonical {list(canonical_shape)}")
+    match = _classify_canonical_shape(shape, canonical_shape, allow_row_padding=allow_row_padding)
+    if match == "mismatch":
+        raise ShapeMismatchError(f"{name}: a {list(shape)} array for a canonical {list(canonical_shape)}")
+    return match == "pad_rows"
 
 
 def _reshape_canonical_array(
@@ -696,35 +683,6 @@ class RankAgreement:
         _require_non_empty_str(self.what, what="RankAgreement.what")
 
 
-def _validate_plan_names(
-    values: Any,
-    *,
-    field_name: str,
-    reject_duplicates: bool,
-    reject_unordered_set: bool = False,
-) -> tuple[str, ...]:
-    if isinstance(values, _NON_SEQ_ITERABLES) or not isinstance(values, Iterable):
-        raise TypeError(
-            f"CanonicalAssignPlan.{field_name} must be an iterable of parameter names, not {type(values).__name__}"
-        )
-    if reject_unordered_set and isinstance(values, AbstractSet) and not isinstance(values, KeysView):
-        raise TypeError(f"CanonicalAssignPlan.{field_name} requires an ordered iterable, not an unordered set")
-    out: list[str] = []
-    seen: set[str] = set()
-    for item in values:
-        if not isinstance(item, str):
-            raise TypeError(f"CanonicalAssignPlan.{field_name} elements must be str, not {type(item).__name__}")
-        if not item:
-            raise ValueError(f"CanonicalAssignPlan.{field_name} elements must be non-empty strings")
-        if item in seen:
-            if reject_duplicates:
-                raise ValueError(f"CanonicalAssignPlan.{field_name} contains duplicate name {item!r}")
-            continue
-        seen.add(item)
-        out.append(item)
-    return tuple(out)
-
-
 @dataclass(frozen=True)
 class CanonicalAssignPlan:
     """Validated plan returned by a streaming loader's ``prepare`` callback for :func:`assign_canonical_stream`.
@@ -747,8 +705,11 @@ class CanonicalAssignPlan:
         object.__setattr__(
             self,
             "target_names",
-            _validate_plan_names(
-                self.target_names, field_name="target_names", reject_duplicates=True, reject_unordered_set=True
+            _validate_common_names(
+                self.target_names,
+                source="CanonicalAssignPlan.target_names",
+                reject_duplicates=True,
+                reject_unordered_set=True,
             ),
         )
         if not callable(self.stream):
@@ -760,7 +721,11 @@ class CanonicalAssignPlan:
         object.__setattr__(
             self,
             "allow_row_padding",
-            _validate_plan_names(self.allow_row_padding, field_name="allow_row_padding", reject_duplicates=False),
+            _validate_common_names(
+                self.allow_row_padding,
+                source="CanonicalAssignPlan.allow_row_padding",
+                deduplicate=True,
+            ),
         )
         if self.agreement is not None and not isinstance(self.agreement, RankAgreement):
             raise TypeError(
@@ -775,15 +740,10 @@ def _assign_canonical_stream(
     roles: Iterable[str] | None,
     wording: AssignWording | None,
     ranks: Sequence[int] | None,
-    preserve_single_errors: bool,
-    prevalidated: bool,
-    verify_stream_crc: bool,
-    prepare_phase_name: str | None = None,
-    validate_phase_name: str | None = None,
-    place_phase_name: str | None = None,
+    streaming: bool,
     group: Group | None = None,
 ) -> tuple[str, ...]:
-    resolved_group = _resolve_group(ranks, preserve_single_errors=preserve_single_errors) if group is None else group
+    resolved_group = _resolve_group(ranks, preserve_single_errors=streaming) if group is None else group
     initial_op = wording.op if isinstance(wording, AssignWording) else "assign_canonical"
 
     with ExitStack() as stack:
@@ -805,13 +765,13 @@ def _assign_canonical_stream(
 
         resolved_wording, allowed_roles, plan, agree_hash, holding = _run_phase(
             resolved_group,
-            prepare_phase_name or f"preparing {initial_op}",
+            f"preparing {initial_op}",
             prepare_and_check,
-            preserve_single_errors=preserve_single_errors,
+            preserve_single_errors=streaming,
         )
         resolved_group.require_whole_meshes(holding)
-        val_phase = validate_phase_name or f"validating the model for {resolved_wording.op}"
-        plc_phase = place_phase_name or f"placing weights for {resolved_wording.op}"
+        val_phase = f"validating the model for {resolved_wording.op}"
+        plc_phase = f"placing weights for {resolved_wording.op}"
 
         if resolved_group.size > 1:
             roles_mode = (sorted(allowed_roles), plan.agreement is not None, plan.validate_model is not None)
@@ -874,7 +834,7 @@ def _assign_canonical_stream(
             return fsdp_states, infos, by_name, target_live, pad_primaries, matched_bytes
 
         fsdp_states, infos, by_name, target_live, pad_primaries, matched_bytes = _run_phase(
-            resolved_group, val_phase, collect_and_validate, preserve_single_errors=preserve_single_errors
+            resolved_group, val_phase, collect_and_validate, preserve_single_errors=streaming
         )
 
         if resolved_group.size > 1:
@@ -912,13 +872,13 @@ def _assign_canonical_stream(
                 resolved_group,
                 val_phase,
                 lambda: plan.validate_model(infos),
-                preserve_single_errors=preserve_single_errors,
+                preserve_single_errors=streaming,
             )
 
         declared_targets = frozenset(plan.target_names)
         seen_placed: set[str] = set()
         stream_crc = [0]
-        check_stream_crc = resolved_group.size > 1 and verify_stream_crc
+        check_stream_crc = resolved_group.size > 1 and streaming
 
         def resolved_stream() -> Iterator[tuple[str, LiveTensor, np.ndarray]]:
             it = iter(plan.stream())
@@ -967,10 +927,10 @@ def _assign_canonical_stream(
             group=resolved_group,
             wording=resolved_wording,
             phase_name=plc_phase,
-            preserve_single_errors=preserve_single_errors,
-            validate_and_reshape=None if prevalidated else validate_and_reshape,
+            preserve_single_errors=streaming,
+            validate_and_reshape=validate_and_reshape if streaming else None,
             on_complete=check_complete,
-            drain_when_empty=verify_stream_crc,
+            drain_when_empty=streaming,
         )
         if check_stream_crc:
             # 31-bit non-negative CRC, matching crc31.
@@ -1013,9 +973,7 @@ def assign_canonical_stream(
         roles=roles,
         wording=wording,
         ranks=ranks,
-        preserve_single_errors=True,
-        prevalidated=False,
-        verify_stream_crc=True,
+        streaming=True,
     )
 
 
@@ -1087,12 +1045,7 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray], *, ranks: Sequence
         roles=("param",),
         wording=_DEFAULT_ASSIGN_WORDING,
         ranks=None,
-        preserve_single_errors=False,
-        prevalidated=True,
-        verify_stream_crc=False,
-        prepare_phase_name="checking the arrays",
-        validate_phase_name="validating the arrays against the model",
-        place_phase_name="placing the parameters",
+        streaming=False,
         group=group,
     )
 

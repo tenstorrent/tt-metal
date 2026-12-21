@@ -30,6 +30,10 @@ __all__ = [
 
 
 def __getattr__(name: str) -> Any:
+    if name == "LoadResult":
+        from ttml.formats.hf import LoadResult
+
+        return LoadResult
     if name in __all__:
         return getattr(hf_format, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

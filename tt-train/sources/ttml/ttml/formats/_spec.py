@@ -29,18 +29,20 @@ import numpy as np
 
 from ttml.common.utils import (
     BF16_DTYPE as _BF16,
+    FLOAT_INPUT_DTYPES as _FLOAT_DTYPES,
     NON_SEQ_ITERABLES as _NON_SEQ_ITERABLES,
+    classify_canonical_shape as _classify_canonical_shape,
     native_dtype as _native_dtype,
     permute_proj_rows,
     unpermute_proj_rows,
     validate_int_arg,
+    validate_names as _validate_names,
     validate_rope_shape,
 )
 
 PathLike = str | os.PathLike[str]
 CombineKind = Literal["single", "concat_rows", "concat_cols", "stack_dim0"]
 _COMBINE_KINDS: frozenset[str] = frozenset({"single", "concat_rows", "concat_cols", "stack_dim0"})
-_FLOAT_DTYPES = frozenset({np.dtype(np.float32), _BF16, np.dtype(np.float16)})
 
 
 def _require_iterable(values: Any, *, what: str) -> None:
@@ -58,18 +60,7 @@ def validate_positive_int(value: Any, *, what: str) -> int:
 
 def validate_str_iterable(values: Any, *, source: str, item_desc: str = "strings") -> tuple[str, ...]:
     """Validate *values* as an iterable of non-empty ``str`` items (rejecting bare ``str``/``bytes``)."""
-    if isinstance(values, (str, bytes, bytearray)):
-        raise TypeError(f"{source} must be an iterable of {item_desc}, not {type(values).__name__}")
-    if not isinstance(values, Iterable):
-        raise TypeError(f"{source} must be an iterable of {item_desc}, got {type(values).__name__}")
-    result: list[str] = []
-    for item in values:
-        if not isinstance(item, str):
-            raise TypeError(f"{source} elements must be str, got {type(item).__name__}")
-        if not item:
-            raise ValueError(f"{source} elements must be non-empty strings")
-        result.append(item)
-    return tuple(result)
+    return _validate_names(values, source=source, item_desc=item_desc, reject_non_seq=False)
 
 
 def resolve_root(
@@ -591,8 +582,8 @@ def check_canonical_shape(
     if ndim == 3:
         if allow_row_padding:
             raise ValueError(f"{name}: allow_row_padding is not supported for 3-D stacked tensors")
-        depth, rows, cols = expected
-        if len(shape) < 3 or shape[0] != depth or any(d != 1 for d in shape[1:-2]) or shape[-2:] != (rows, cols):
+        if _classify_canonical_shape(expected, shape) == "mismatch":
+            depth, rows, cols = expected
             raise RuntimeError(
                 f"{name}: canonical shape {shape} does not match expected stacked ({depth}, ..., {rows}, {cols})"
             )
@@ -600,17 +591,13 @@ def check_canonical_shape(
     expected_2d = (1, expected[0]) if ndim == 1 else expected
     if len(shape) < 2:
         raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
-    if len(shape) > 2:
-        if any(dim != 1 for dim in shape[:-2]):
-            raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
-        shape_2d = shape[-2:]
-    else:
-        shape_2d = shape
-    if ndim == 1 or not allow_row_padding:
-        if shape_2d != expected_2d:
-            raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
-    elif expected_2d[0] > shape_2d[0] or expected_2d[1] != shape_2d[1]:
-        raise RuntimeError(f"{name}: canonical shape {shape} cannot hold expected 2-D {expected_2d}")
+    if len(shape) > 2 and any(dim != 1 for dim in shape[:-2]):
+        raise RuntimeError(f"{name}: the leading dims of {shape} must be 1")
+    can_pad = ndim == 2 and allow_row_padding
+    if _classify_canonical_shape(expected_2d, shape, allow_row_padding=can_pad) == "mismatch":
+        if can_pad:
+            raise RuntimeError(f"{name}: canonical shape {shape} cannot hold expected 2-D {expected_2d}")
+        raise RuntimeError(f"{name}: canonical shape {shape} does not match expected 2-D {expected_2d}")
 
 
 def _promoted_dtype(blocks: list[np.ndarray]) -> np.dtype | None:

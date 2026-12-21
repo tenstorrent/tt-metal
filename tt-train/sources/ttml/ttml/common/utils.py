@@ -9,9 +9,9 @@ from __future__ import annotations
 import operator
 import os
 import random
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, KeysView, Mapping, Set as AbstractSet
 from contextlib import contextmanager
-from typing import Any
+from typing import Any, Literal
 
 import ml_dtypes
 import numpy as np
@@ -19,8 +19,76 @@ import ttnn
 import ttml
 
 BF16_DTYPE = np.dtype(ml_dtypes.bfloat16)
+STORED_FLOAT_DTYPES: frozenset[str] = frozenset({"BF16", "F32"})
+FLOAT_INPUT_DTYPES: frozenset[np.dtype] = frozenset({BF16_DTYPE, np.dtype(np.float16), np.dtype(np.float32)})
 FINITE_RANGE_BLOCK = 2 * 1024 * 1024  # 2M elements (8 MiB float32 temporary)
 NON_SEQ_ITERABLES = (str, bytes, bytearray, memoryview, Mapping)
+
+
+def validate_names(
+    values: Any,
+    *,
+    source: str = "names",
+    item_desc: str = "parameter names",
+    allow_empty: bool = False,
+    deduplicate: bool = False,
+    reject_duplicates: bool = False,
+    reject_unordered_set: bool = False,
+    reject_non_seq: bool = True,
+) -> tuple[str, ...]:
+    """Validate *values* as an iterable of ``str`` names with configurable set/duplicate/empty guards."""
+    blocked = NON_SEQ_ITERABLES if reject_non_seq else (str, bytes, bytearray)
+    if isinstance(values, blocked):
+        raise TypeError(f"{source} must be an iterable of {item_desc}, not {type(values).__name__}")
+    if not isinstance(values, Iterable):
+        raise TypeError(f"{source} must be an iterable of {item_desc}, got {type(values).__name__}")
+    if reject_unordered_set and isinstance(values, AbstractSet) and not isinstance(values, KeysView):
+        raise TypeError(f"{source} requires an ordered iterable, not an unordered set")
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in values:
+        if not isinstance(item, str):
+            raise TypeError(f"{source} elements must be str, not {type(item).__name__}")
+        if not allow_empty and not item:
+            raise ValueError(f"{source} elements must be non-empty strings")
+        if reject_duplicates or deduplicate:
+            if item in seen:
+                if reject_duplicates:
+                    raise ValueError(f"{source} contains duplicate name {item!r}")
+                continue
+            seen.add(item)
+        out.append(item)
+    return tuple(out)
+
+
+def classify_canonical_shape(
+    shape: tuple[int, ...],
+    canonical_shape: tuple[int, ...],
+    *,
+    allow_row_padding: bool = False,
+) -> Literal["exact", "pad_rows", "mismatch"]:
+    """Classify whether *shape* reshapes directly into *canonical_shape* (``"exact"``), needs trailing 2-D row
+    zero-padding (``"pad_rows"``), or is incompatible (``"mismatch"``).
+
+    Supports omitted leading size-1 dims, 3-D stacked ``(D, rows, cols)`` arrays matching ``(D, 1, ..., rows, cols)``,
+    and optional 2-D row padding (``0 < shape[-2] < canonical_shape[-2]`` with matching column count and leading 1s).
+    """
+    ndim = len(shape)
+    if ndim <= len(canonical_shape) and (1,) * (len(canonical_shape) - ndim) + shape == canonical_shape:
+        return "exact"
+    if (
+        ndim == 3
+        and len(canonical_shape) >= 3
+        and shape[0] == canonical_shape[0]
+        and all(d == 1 for d in canonical_shape[1:-2])
+        and shape[1:] == canonical_shape[-2:]
+    ):
+        return "exact"
+    if allow_row_padding and len(canonical_shape) >= 2 and all(d == 1 for d in canonical_shape[:-2]):
+        if 2 <= ndim <= len(canonical_shape) and all(d == 1 for d in shape[:-2]):
+            if 0 < shape[-2] < canonical_shape[-2] and shape[-1] == canonical_shape[-1]:
+                return "pad_rows"
+    return "mismatch"
 
 
 def native_dtype(dt: np.dtype) -> np.dtype:
