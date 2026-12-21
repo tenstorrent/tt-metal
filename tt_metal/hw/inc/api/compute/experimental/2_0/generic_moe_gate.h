@@ -23,6 +23,7 @@ namespace ckernel {
 template <DataFormat F1, TensorShape S1>
 ALWI void generic_moe_gate_init(const std::uint32_t icb0, experimental::LLKOperand<F1, S1> /*bias*/) {
     SAN_HOOK(unsupported());
+    PACK_MATH_CONTEXT(false /*matmul*/);
     UNPACK(({
         const auto in0_id = get_operand_id(icb0);
         LLK_ASSERT(
