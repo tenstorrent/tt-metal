@@ -31,6 +31,7 @@ class LingBot:
 
 MODEL = bc.BlockModel("lingbot", LingBot, None, None, pcc=0.98)
 
+UNIQUE = os.getenv("LB_UNIQUE", "0") == "1"
 GROUPED = os.getenv("LB_GROUPED", "1") == "1"
 R = int(os.getenv("LB_ROWS", "1"))
 MESH = (R, 4)
@@ -154,6 +155,20 @@ def test_lingbot(mesh_device, device_params, chunk, host_weights, monkeypatch):
             return ttnn.to_torch(ttnn.from_torch(w, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT)).bfloat16()
 
         monkeypatch.setattr(bs, "_q4", q8)
+    if UNIQUE:
+        # Build all expert weights once. The fast fixture normally repeats one
+        # shard so it cannot detect delivery to the wrong chip's local slot.
+        build = bs.HostWeights.build
+        flat = bs.fw.FlatRoutedExpert
+
+        def distinct(mesh, weights, **kwargs):
+            all_experts = weights[0]
+            assert len(all_experts) == 128
+            shard = 128 // len(weights)
+            return flat(mesh, [all_experts[i : i + shard] for i in range(0, 128, shard)], **kwargs)
+
+        monkeypatch.setattr(bs.HostWeights, "build", staticmethod(lambda case, d, n: build(case, d, 128)))
+        monkeypatch.setattr(bs.fw, "FlatRoutedExpert", distinct)
     bf16 = os.getenv("LB_BF16", "0") == "1"
     layout = bs.moe_block_utils.FlatLayoutOptions(x_bf16=True, h_bf16=True) if bf16 else None
     meshes = mesh_device.create_submeshes(ttnn.MeshShape(*MESH)) if "LB_DP" in os.environ else [mesh_device]
@@ -199,6 +214,7 @@ def test_lingbot(mesh_device, device_params, chunk, host_weights, monkeypatch):
                     dp=DP,
                     chunk=chunk * DP,
                     actual=actual * DP,
+                    distinct=UNIQUE,
                     routed_bits=bits,
                     bf16_xh=bf16,
                     acc=stages[0].block.accumulators,
@@ -222,6 +238,10 @@ def validate(st, y, route, actual, chunk):
     ids, ws, x, _, _, top, scores = route
     assert torch.isfinite(y).all()
     sample = torch.linspace(0, actual - 1, 128).long()
+    if UNIQUE:
+        # The reference indexes by id modulo EPC. It now has every global id.
+        st = copy.copy(st)
+        st.EPC = st.E
     routed = st.reference(ids[sample], ws[sample], x[sample])
     gate, up, down = [ttnn.to_torch(t).float() for t in st.hw.head[:3]]
     xx = st.hw.x.reshape(chunk, -1)[sample].float()

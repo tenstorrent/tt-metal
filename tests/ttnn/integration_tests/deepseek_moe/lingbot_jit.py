@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 
 def run():
@@ -29,12 +30,23 @@ def run():
     start = overlay.index(hook) + len(hook)
     end = overlay.index("            }  // (live)", start)
     overlay = overlay[:start] + "\n            if (live) {\n                lingbot_top8();\n" + overlay[end:]
-    try:
-        kernel.write_text(overlay)
-        return subprocess.call(sys.argv[1:], env=env)
-    finally:
-        if kernel.read_text() == overlay:
-            kernel.write_text(src)
+    # Give the subprocess a private JIT source tree. Only the router is new.
+    # Symlink each sibling on the way down to the router so the original checkout
+    # remains untouched, even if the experiment is killed during compilation.
+    with tempfile.TemporaryDirectory(prefix="lingbot-jit-") as tmp:
+        src_dir = Path(os.environ["TT_METAL_HOME"])
+        dst = Path(tmp)
+        for name in kernel.relative_to(src_dir).parts:
+            for sibling in src_dir.iterdir():
+                if sibling.name != name:
+                    (dst / sibling.name).symlink_to(sibling.absolute())
+            dst = dst / name
+            src_dir = src_dir / name
+            if src_dir != kernel:
+                dst.mkdir()
+        dst.write_text(overlay)
+        env.update(TT_METAL_RUNTIME_ROOT=tmp, TT_METAL_HOME=tmp)
+        return subprocess.call(sys.argv[1:], env=env, cwd=tmp)
 
 
 if __name__ == "__main__":
