@@ -18123,8 +18123,8 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     (36 in the cover), new / old geomean 0.912, median 0.939; 0 over tt; tiny 232 / 232, 1d 82 / 82. Three cells over the
     head in both passes:** g_t16_m192_k2048_n8192_bf16 p3i2 -> p3i8 1.045 (1.044 / 1.047), g_t16_m192_k512_n16384_bf8
     p5i2 -> p5i4 1.005 (1.004 / 1.006), g_t16_m192_k1024_n16384_bf8 p5i2 -> p5i4 1.001 (1.000 / 1.001). The last two are
-    inside the run-to-run spread the no-move cells show on the same job (same configuration in new and old: 0.994-1.013
-    a pass). The first is the clock: a07u20 is not one of the 75 W Galaxies the Galaxy contour describes (the a09 nodes
+    inside the run-to-run spread the no-move cells show on the same job (same configuration in new and old, a pass:
+    0.988-1.013). The first is the clock: a07u20 is not one of the 75 W Galaxies the Galaxy contour describes (the a09 nodes
     have left bh_110a_sc16). Its times are ~1.5x the 75 W Galaxies' (this cell: p3i2 92.1 us here against 136.6 in TINY16's
     298876 on a 75 W node; tt's best 121.9 against 182-186), so its clock is ~1.2 GHz where the price takes the 0.8 GHz
     floor. At the priced clock the compute is ~1.4x too long per K block (measured slope 41.3 / 35.5 us per 1024 K for
