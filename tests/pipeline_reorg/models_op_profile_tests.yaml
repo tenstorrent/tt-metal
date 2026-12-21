@@ -1,0 +1,485 @@
+# Profiled passes of the Tier-1 models, for per-op runtime shares.
+#
+# NOT FOR MERGE. This registry replaces models_e2e_tests.yaml on the op-profile branch only: the
+# (Tier 1) Models End-To-End workflow, dispatched from that branch, builds with Tracy, runs these legs
+# and uploads each leg's ops_perf_results CSV (one row per dispatched device program: op code,
+# attributes, input and output shapes, device kernel duration) as an artifact named op-profile-*.
+#
+# Format as in models_e2e_tests.yaml. The `model` field starts with a stage, which is what the
+# workflow's `model` input selects (substring match):
+#   stage0  tests that already run under the op profiler in the device-perf workflow; only the upload
+#           of the per-op CSV is new
+#   stage1  a short pass of the CI test under tests/scripts/run_op_profile.sh; the pass is short enough
+#           to fit the device profiler buffer
+#   stage2  long tests that cannot be shortened by a flag; tests/scripts/op_profile_plugin.py reads the
+#           profiler during the run and stops the test after three replays of a trace
+#   stage3  single-Galaxy legs on the supercluster pools (multihost implementation, one MPI rank)
+#
+# A leg's test may fail its own perf or accuracy assertions under the profiler: the pass is slower and
+# often shorter than the real leg. The wrapper records the pytest verdict in manifest.json and fails
+# the job only when no profile was written.
+#
+# Not covered here:
+#   * the disaggregated prefill models (GLM-5.3-744B, GLM-5.4-744B, Mistral-Large-4, Kimi-K3, Kimi-K3.1):
+#     their legs run in the Blaze prefill workflow, which sets up the fabric profile they need
+#   * the GLM-5.3-Flash megakernel path: the op profiler sees one row per kernel launch
+#   * vLLM legs: the model runs inside a server process
+
+# ===== stage0: already profiled, upload only =========================================================
+
+- name: "Op profile s0 Llama 3.1-8B device perf"
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_MODEL={hf_model}
+    export TT_CACHE_PATH={tt_cache_path}
+    pytest --timeout 600 models/ttt_compat/tests/test_device_perf.py -k "prefill-llama3_8b-2-131072-2-2-1-1-False"
+    pytest --timeout 600 models/ttt_compat/tests/test_device_perf.py -k "decode-llama3_8b-2-131072-2-10-1-1-False"
+  model: stage0/llama3.1-8b
+  skus:
+    wh_n150:
+      timeout: 30
+      tier: 1
+      tt_cache_path: /mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
+      hf_model: meta-llama/Llama-3.1-8B-Instruct
+    bh_p150:
+      timeout: 30
+      tier: 1
+      tt_cache_path: /mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
+      hf_model: meta-llama/Llama-3.1-8B-Instruct
+    bh_quietbox_2:
+      timeout: 20
+      tier: 1
+      tt_cache_path: /mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
+      hf_model: meta-llama/Llama-3.1-8B-Instruct
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s0 Llama 3.3-70B device perf"
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_MODEL=meta-llama/Llama-3.3-70B-Instruct
+    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
+    pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "prefill-llama3_70b-2-131072-2-2-1-1-False"
+    pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "decode-llama3_70b-2-131072-2-10-1-1-False"
+  model: stage0/llama3.3-70b
+  skus:
+    bh_quietbox_2:
+      timeout: 30
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s0 Qwen3-32B device perf"
+  cmd: |
+    export TT_METAL_PROFILER_PROGRAM_SUPPORT_COUNT=10000
+    export HF_MODEL=Qwen/Qwen3-32B
+    export TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B
+    pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "prefill-qwen3_32b-2-32768-2-2-1-1-False"
+    pytest --timeout 900 models/ttt_compat/tests/test_device_perf.py -k "decode-qwen3_32b-2-32768-2-10-1-1-False"
+  model: stage0/qwen3-32b
+  skus:
+    bh_quietbox_2:
+      timeout: 30
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s0 ResNet-50 device perf"
+  cmd: |
+    pytest --timeout {pytest_timeout} models/demos/vision/classification/resnet50/{arch_dir}/tests/test_perf_device_resnet50.py -m models_device_performance_bare_metal
+  model: stage0/resnet50
+  skus:
+    bh_p150b_civ2:
+      timeout: 14
+      tier: 1
+      pytest_timeout: 360
+      arch_dir: blackhole
+    wh_n150:
+      timeout: 10
+      tier: 1
+      pytest_timeout: 540
+      arch_dir: wormhole
+  team: ttnn
+  budget_type: device_perf
+
+- name: "Op profile s0 Stable Diffusion XL device perf"
+  cmd: |
+    export HF_HUB_OFFLINE=0
+    pytest models/demos/stable_diffusion_xl_base/tests/test_sdxl_perf.py -m models_device_performance_bare_metal
+  model: stage0/sdxl
+  skus:
+    bh_p150:
+      timeout: 45
+      tier: 1
+  team: shield
+  budget_type: device_perf
+
+- name: "Op profile s0 DeepSeek-V3 decode device perf (Galaxy)"
+  cmd: |
+    export MESH_DEVICE=TG
+    # Device timings come from CSV; omit the large device-event stream from Tracy.
+    export TT_METAL_PROFILER_DISABLE_PUSH_TO_TRACY=1
+    uv pip install -r models/demos/deepseek_v3/reference/deepseek/requirements.txt
+    pytest --timeout=1200 models/demos/deepseek_v3/demo/test_decode_demo_perf.py
+  model: stage0/deepseek-v3-tg
+  skus:
+    wh_galaxy_perf:
+      timeout: 20
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# ===== stage1: short passes ===========================================================================
+
+# One CI case of the Whisper demo (distil-large-v3, greedy), batch 1 and 2: about 16k programs.
+- name: "Op profile s1 Whisper"
+  cmd: |
+    export HF_HUB_OFFLINE=0 HF_HOME=/mnt/MLPerf/huggingface HF_HUB_CACHE=/mnt/MLPerf/huggingface/hub HF_DATASETS_CACHE=/tmp/huggingface/datasets
+    unset CI
+    bash tests/scripts/run_op_profile.sh whisper 20000 "pytest --timeout=600 models/demos/audio/whisper/demo/demo.py --input-path=models/demos/audio/whisper/demo/dataset/conditional_generation -k 'test_demo_for_conditional_generation and not dataset and distil-large-v3-1-2 and True-False-None-False-0.0-None-None-None-False'"
+  model: stage1/whisper
+  skus:
+    bh_p150:
+      timeout: 25
+      tier: 1
+    wh_n150:
+      timeout: 30
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# The e2e eval case with 32 users, cut to 4 layers and 3 new tokens: about 9.5k programs. Layers are
+# identical, so 4 of 32 give the per-layer ops.
+- name: "Op profile s1 Llama 3.1-8B e2e (32 users)"
+  cmd: |
+    export HF_MODEL=meta-llama/Llama-3.1-8B-Instruct TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.1-8B-Instruct
+    bash tests/scripts/run_op_profile.sh llama3.1-8b-e2e 14000 "pytest models/ttt_compat/demo/simple_text_demo.py -k 'performance-ci-eval-32' --repeat_batches 1 --max_generated_tokens 3 --num_layers 4 --skip_perf_report --timeout 900"
+  model: stage1/llama3.1-8b
+  skus:
+    bh_p150:
+      timeout: 30
+      tier: 1
+    wh_n150:
+      timeout: 35
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# The CI prefill_128 case with 8 new tokens instead of 200: 12k-20k programs.
+- name: "Op profile s1 Gemma-4-31B"
+  cmd: |
+    uv pip install -r models/demos/gemma4/requirements.txt
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-31B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-31B-it
+    export CI=true GEMMA4_MAX_NEW_TOKENS=8
+    bash tests/scripts/run_op_profile.sh gemma-4-31b 26000 "pytest -s --timeout 3000 models/demos/gemma4/demo/text_demo.py::test_demo -k prefill_128"
+  model: stage1/gemma-4-31b
+  skus:
+    bh_quietbox_2:
+      timeout: 50
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s1 Gemma-4-12B"
+  cmd: |
+    uv pip install -r models/demos/gemma4/requirements.txt
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-12B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-12B-it
+    export CI=true GEMMA4_MAX_NEW_TOKENS=8
+    bash tests/scripts/run_op_profile.sh gemma-4-12b 22000 "pytest -s --timeout 3000 models/demos/gemma4/demo/text_demo.py::test_demo -k prefill_128"
+  model: stage1/gemma-4-12b
+  skus:
+    bh_quietbox_2:
+      timeout: 45
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s1 Gemma-4-26B-A4B"
+  cmd: |
+    uv pip install -r models/demos/gemma4/requirements.txt
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=google/gemma-4-26B-A4B-it TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/google--gemma-4-26B-A4B-it
+    export CI=true GEMMA4_MAX_NEW_TOKENS=8
+    bash tests/scripts/run_op_profile.sh gemma-4-26b-a4b 18000 "pytest -s --timeout 3000 models/demos/gemma4/demo/text_demo.py::test_demo -k prefill_128"
+  model: stage1/gemma-4-26b-a4b
+  skus:
+    bh_quietbox_2:
+      timeout: 45
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# Untraced pipeline run with the encoders on the device: about 25k programs.
+- name: "Op profile s1 Flux.1-schnell"
+  cmd: |
+    unset HF_HUB_OFFLINE
+    export NO_PROMPT=1
+    bash tests/scripts/run_op_profile.sh flux.1-schnell 32000 "pytest --timeout 10000 models/tt_dit/tests/models/flux1/test_pipeline_flux1.py -k 'flux_schnell and 2x2sp0tp1 and not_traced and encoder_device and yes_use_cache'"
+  model: stage1/flux.1-schnell
+  skus:
+    bh_quietbox_2:
+      timeout: 45
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# One transformer forward (the denoise step): about 3.3k programs. Text encoders and VAE are those of
+# Flux.1-schnell.
+- name: "Op profile s1 Flux.1-dev transformer"
+  cmd: |
+    unset HF_HUB_OFFLINE
+    export NO_PROMPT=1
+    bash tests/scripts/run_op_profile.sh flux.1-dev 6000 "pytest --timeout 10000 models/tt_dit/tests/models/flux1/test_transformer_flux1.py::test_transformer -k 'flux_dev and 2x2sp0tp1'"
+  model: stage1/flux.1-dev
+  skus:
+    bh_quietbox_2:
+      timeout: 35
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s1 Flux.2-dev"
+  cmd: |
+    unset TT_METAL_WATCHER  # blocked by #50886
+    unset HF_HUB_OFFLINE
+    export NO_PROMPT=1
+    export TT_DIT_CACHE_DIR=/mnt/MLPerf/huggingface/tt_dit_cache/black-forest-labs/FLUX.2-dev
+    bash tests/scripts/run_op_profile.sh flux.2-dev 28000 "pytest --timeout 1800 -rs models/tt_dit/tests/models/flux2/test_pipeline_flux2.py::test_pipeline -k '2x2 and not klein'"
+  model: stage1/flux.2-dev
+  skus:
+    bh_quietbox_2:
+      timeout: 80
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# 480p, 2 denoise steps instead of the full schedule: about 30k programs.
+- name: "Op profile s1 Wan2.2-T2V-A14B"
+  cmd: |
+    export NO_PROMPT=1 TT_DIT_CACHE_DIR=/tmp/TT_DIT_CACHE
+    export WAN_RES_EXACT=832x480 WAN_RES_STEPS=2
+    bash tests/scripts/run_op_profile.sh wan-2.2-t2v 38000 "pytest --timeout 3500 models/tt_dit/tests/models/wan2_2/test_pipeline_wan_resolutions.py -k 't2v and bh_2x2sp0tp1nl2_linear'"
+  model: stage1/wan-2.2-t2v
+  skus:
+    bh_quietbox_2:
+      timeout: 75
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# The three component tests (text encoder, one transformer forward, VAE) instead of the 8-step
+# pipeline: about 12k programs with the same op shapes.
+- name: "Op profile s1 Z-Image-Turbo components"
+  cmd: |
+    unset HF_HUB_OFFLINE
+    bash tests/scripts/run_op_profile.sh z-image-turbo 16000 "pytest --timeout 600 models/demos/z_image_turbo/tests/test_text_encoder.py models/demos/z_image_turbo/tests/test_dit.py models/demos/z_image_turbo/tests/test_vae.py"
+  model: stage1/z-image-turbo
+  skus:
+    bh_quietbox_2:
+      timeout: 40
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# MiniMax-M3 has no e2e leg. This is the largest composed forward its unit tests run on the Galaxy:
+# two dense layers at a 1024-token chunk.
+- name: "Op profile s1 MiniMax-M3 dense layers (BH Galaxy 8x4)"
+  cmd: |
+    export TT_METAL_WATCHER=30
+    export TT_MESH_GRAPH_DESC_PATH=$TT_METAL_HOME/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_mesh_graph_descriptor.textproto
+    bash tests/scripts/run_op_profile.sh minimax-m3 2000 "pytest --timeout 900 models/demos/minimax_m3/tests/unit/test_model_sp_vs_ref.py -k 'test_model_sp_dense_vs_ref and 8x4'"
+  model: stage1/minimax-m3
+  skus:
+    bh_galaxy:
+      timeout: 25
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# ===== stage2: long tests, with the flush plugin ======================================================
+
+# The demo has no switch for fewer tokens (200 decode steps of about 2.8k programs each). The plugin
+# reads the profiler every 400 op calls and stops the test before the fourth replay of the decode trace.
+- name: "Op profile s2 GPT-OSS 120B"
+  cmd: |
+    export HF_MODEL=openai/gpt-oss-120b TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/openai--gpt-oss-120b/ TT_MM_THROTTLE_PERF=2
+    export OP_PROFILE_FLUSH_EVERY=400 OP_PROFILE_MAX_REPLAYS=3
+    unset CI
+    bash tests/scripts/run_op_profile.sh gpt-oss-120b 12000 "pytest models/demos/gpt_oss/demo/text_demo.py -k '{mesh_case} and prefill_128 and not prefill_128k' --timeout 1500 --skip-model-load"
+  model: stage2/gpt-oss-120b
+  skus:
+    bh_quietbox_2:
+      timeout: 60
+      tier: 1
+      mesh_case: 1x4
+    bh_galaxy:
+      timeout: 60
+      tier: 1
+      mesh_case: 4x8
+  team: models
+  budget_type: device_perf
+
+# 49 replays of a 4.5k-program decode trace after a 45k-program warm-up; no switch to shorten it.
+- name: "Op profile s2 Qwen3.8-27B"
+  cmd: |
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.8-27B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.8-27B MESH_DEVICE=P150x4
+    export QWEN36_SPEC=0
+    export OP_PROFILE_FLUSH_EVERY=400 OP_PROFILE_MAX_REPLAYS=3
+    bash tests/scripts/run_op_profile.sh qwen3.8-27b 14000 "pytest --timeout 2400 models/demos/blackhole/qwen36/demo/text_demo.py -k 'traced_128 and not traced_128k'"
+  model: stage2/qwen3.8-27b
+  skus:
+    bh_quietbox_2:
+      timeout: 80
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s2 Qwen3.6-35B-A3B"
+  cmd: |
+    export HF_HOME=/mnt/MLPerf/huggingface HF_MODEL=Qwen/Qwen3.6-35B-A3B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3.6-35B-A3B MESH_DEVICE=P150x4
+    export OP_PROFILE_FLUSH_EVERY=400 OP_PROFILE_MAX_REPLAYS=3
+    bash tests/scripts/run_op_profile.sh qwen3.6-35b-a3b 14000 "pytest --timeout 1800 models/demos/blackhole/qwen36/demo/text_demo.py -k 'traced_128 and not traced_128k'"
+  model: stage2/qwen3.6-35b-a3b
+  skus:
+    bh_quietbox_2:
+      timeout: 80
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# 8 new tokens instead of 500. The warm-up before the first prompt still dispatches tens of thousands
+# of programs, hence the plugin.
+- name: "Op profile s2 Llama 3.3-70B (Galaxy)"
+  cmd: |
+    export HF_MODEL=meta-llama/Llama-3.3-70B-Instruct TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/meta-llama/Llama-3.3-70B-Instruct
+    export OP_PROFILE_FLUSH_EVERY=400
+    bash tests/scripts/run_op_profile.sh llama3.3-70b-galaxy 12000 "pytest --timeout 3000 models/demos/llama3_70b_galaxy/demo/text_demo.py -k 'ci-token-matching' --max_generated_tokens 8"
+  model: stage2/llama3.3-70b-galaxy
+  skus:
+    wh_galaxy_perf:
+      timeout: 75
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s2 Qwen3-32B (Galaxy)"
+  cmd: |
+    export HF_MODEL=Qwen/Qwen3-32B TT_CACHE_PATH=/mnt/MLPerf/huggingface/tt_cache/Qwen/Qwen3-32B
+    export QWEN_BH_PREFETCHER=1
+    export OP_PROFILE_FLUSH_EVERY=400
+    bash tests/scripts/run_op_profile.sh qwen3-32b-galaxy 12000 "pytest --timeout 3000 models/demos/llama3_70b_galaxy/demo/text_qwen_demo.py -k 'ci-token-matching' --max_generated_tokens 8"
+  model: stage2/qwen3-32b-galaxy
+  skus:
+    bh_galaxy:
+      timeout: 60
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# The mesh-model path of GLM-5.3-Flash (ttnn ops and model-local generic ops), through the model's own
+# full-model decode profile test, which reads the profiler itself. About 100 minutes on a Galaxy.
+- name: "Op profile s2 GLM-5.3-Flash mesh model decode"
+  cmd: |
+    export HF_MODEL=zai-org/GLM-5.3-Flash HF_HOME=/mnt/models/huggingface HF_HUB_CACHE=/mnt/models/huggingface/hub
+    export TT_CACHE_PATH=/mnt/models/huggingface/tt_cache/zai-org/GLM-5.3-Flash
+    export GLM53_MESH_CACHE=$TT_CACHE_PATH/glm53_mesh GLM53_MESH_SHAPE=8,4 GLM53_MODEL_B=4 GLM53_FULL_POS=64 GLM53_FULL_MAX_SEQ_LEN=1024
+    bash tests/scripts/run_op_profile.sh glm-5.3-flash-mesh 20000 "pytest --timeout 7200 -s models/demos/glm53_flash/tests/test_perf_full_mesh.py::test_full_model_decode_profile"
+  model: stage2/glm53-flash
+  skus:
+    bh_galaxy:
+      timeout: 150
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# ===== stage3: single-Galaxy legs on the supercluster pools ===========================================
+# These run in the multihost implementation as one MPI rank, like the e2e legs they shorten.
+
+# One denoise step instead of 30, and a prompt that is not in the embedding cache so that the text
+# encoder runs: about 36k programs.
+- name: "Op profile s3 LTX-2.3 Pro T2V"
+  cmd: |
+    export NO_PROMPT=1
+    export HF_HUB_OFFLINE=1
+    export HF_HOME=/mnt/weka/model-weights/video/huggingface
+    export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video
+    export TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
+    export TT_MESH_ID=0
+    export TT_MESH_HOST_RANK=0
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export TT_MESH_GRAPH_DESC_PATH="${TT_METAL_HOME}/models/tt_dit/tests/models/ltx/scaleout_configs/single_galaxy/mesh_graph_descriptor.textproto"
+    export NUM_STEPS=1 PROMPT="op profile ${GITHUB_RUN_ID:-0}: a red fox runs through fresh snow at dawn"
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      bash tests/scripts/run_op_profile.sh ltx-2.3-pro-t2v 44000 "pytest --timeout 3600 models/tt_dit/tests/models/ltx/test_pipeline_ltx_one_stage.py::test_pipeline_one_stage -k 4x8sp1tp0nl2_ring_is_fsdp0"
+  model: stage3/ltx-2.3-pro-t2v
+  skus:
+    bh_sc1:
+      timeout: 75
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+- name: "Op profile s3 Ideogram 4"
+  cmd: |
+    unset TT_METAL_WATCHER  # blocked by #50886
+    export NO_PROMPT=1
+    export HF_HOME=/mnt/models/huggingface HF_HUB_OFFLINE=1
+    export IDEOGRAM4_WEIGHTS=ideogram-ai/ideogram-4-fp8
+    export TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
+    export TT_MESH_ID=0
+    export TT_MESH_HOST_RANK=0
+    export TT_MESH_GRAPH_DESC_PATH="${TT_METAL_HOME}/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto"
+    export IDEOGRAM_SERVE_SIZES=2048x2048 IDEOGRAM_SERVE_PRESETS=V4_TURBO_12
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      bash tests/scripts/run_op_profile.sh ideogram-4 48000 "pytest --timeout 3600 -rs models/tt_dit/tests/models/ideogram4/test_serving_ideogram4.py -k bh_galaxy_sp8tp4"
+  model: stage3/ideogram-4
+  skus:
+    bh_sc1:
+      timeout: 90
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# 720p with the DBCache schedule cut to 8 steps: about 26k programs.
+- name: "Op profile s3 Wan2.2-I2V-A14B (single Galaxy)"
+  cmd: |
+    export HF_HUB_OFFLINE=1
+    export NO_PROMPT=1
+    export TT_DIT_CACHE_DIR="$HOME/.cache/tt-dit"
+    export HF_HOME=/mnt/weka/model-weights/video/huggingface
+    export TT_DIT_LOCAL_WEIGHTS_ROOT=/mnt/weka/model-weights/video
+    export TT_MESH_ID=0
+    export TT_MESH_HOST_RANK=0
+    export TT_METAL_SHM_TRACKING_DISABLED=1
+    export TT_MESH_GRAPH_DESC_PATH="${TT_METAL_HOME}/tt_metal/fabric/mesh_graph_descriptors/single_bh_galaxy_torus_xy_graph_descriptor.textproto"
+    export WAN_DBCACHE_STEPS=8 WAN_DBCACHE_RUNS="custom:rdt=100"
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      bash tests/scripts/run_op_profile.sh wan-2.2-i2v 32000 "pytest --timeout 3000 models/tt_dit/tests/models/wan2_2/test_pipeline_wan_i2v_dbcache.py -k 'bh_4x8sp1tp0nl2_ring and 720p'"
+  model: stage3/wan-2.2-i2v
+  skus:
+    bh_sc1_high_power:
+      timeout: 90
+      tier: 1
+  team: models
+  budget_type: device_perf
+
+# MiniMax-H3 has no e2e leg: the two-layer transformer forward of its component tests.
+- name: "Op profile s3 MiniMax-H3 transformer (2 layers)"
+  cmd: |
+    export NO_PROMPT=1
+    export TT_MESH_ID=0
+    export TT_MESH_HOST_RANK=0
+    export TT_MESH_GRAPH_DESC_PATH="${TT_METAL_HOME}/models/tt_dit/tests/models/ltx/scaleout_configs/single_galaxy/mesh_graph_descriptor.textproto"
+    # The MiniMax-H3 torch reference is only in this diffusers commit (models/tt_dit/models/MiniMaxH3.md).
+    H3_DIFFUSERS="${PIPELINE_DIR:?CI staging directory required}/.h3_diffusers"
+    UV_CACHE_DIR="$PIPELINE_DIR/.uv-cache" uv pip install --no-deps --target "$H3_DIFFUSERS" \
+      "diffusers @ git+https://github.com/huggingface/diffusers@abc5e9bf71fd38f53cd471bc3acaa84bc5ecbfdc" || exit 1
+    export PYTHONPATH="$H3_DIFFUSERS${PYTHONPATH:+:$PYTHONPATH}"
+    mpirun -np 1 --bind-to none --tag-output --wdir "${TT_METAL_HOME}" \
+      bash tests/scripts/run_op_profile.sh minimax-h3 4000 "pytest --timeout 1800 models/tt_dit/tests/models/minimax_h3/test_transformer_minimax_h3.py -k '4x8sp1tp0nl2_ring_is_fsdp0 and small_s2048 and test_minimax_h3_transformer and not int32 and not prompt_cap'"
+  model: stage3/minimax-h3
+  skus:
+    bh_sc1:
+      timeout: 45
+      tier: 1
+  team: models
+  budget_type: device_perf

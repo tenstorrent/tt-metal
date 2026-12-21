@@ -80,7 +80,8 @@ jobs:
       matrix: ${{ steps.apply-filters.outputs.matrix }}
       matrix_multihost: ${{ steps.apply-filters.outputs.matrix_multihost }}
     env:
-      TESTS_YAML_PATH: ./tests/pipeline_reorg/models_e2e_tests.yaml
+      # Op-profile branch: profiled passes of the Tier-1 models instead of the e2e legs.
+      TESTS_YAML_PATH: ./tests/pipeline_reorg/models_op_profile_tests.yaml
     steps:
       - name: Checkout the repository
         if: ${{ inputs.matrix == '' }}
@@ -283,34 +284,20 @@ jobs:
             # step below; the in-test checks are warning-only, so the tests write
             # complete benchmark JSON before validation runs.
             ${{ matrix.test-group.cmd }}
-      - name: Save environment data
-        id: save-environment-data
+      # Op-profile branch: a profiled pass is slower than the real leg, so its numbers must not
+      # reach the benchmark database and must not be checked against the perf targets. The
+      # benchmark upload and the target validation of the e2e legs are left out here; the per-op
+      # reports are uploaded as an artifact instead.
+      - name: Upload per-op profiler reports
         if: ${{ !cancelled() }}
-        shell: bash
-        run: |
-          if [ -d "generated/benchmark_data" ]; then
-            echo "has_benchmark_data=true" >> $GITHUB_OUTPUT
-            python3 .github/scripts/data_analysis/create_benchmark_with_environment_json.py "${{ matrix.test-group.sku }}"
-          else
-            echo "::warning::Benchmark data directory 'generated/benchmark_data' does not exist"
-            echo "has_benchmark_data=false" >> $GITHUB_OUTPUT
-          fi
-      - name: Upload benchmark data
-        if: ${{ !cancelled() && steps.save-environment-data.conclusion == 'success' && steps.save-environment-data.outputs.has_benchmark_data == 'true' }}
-        uses: tenstorrent/tt-metal/.github/actions/upload-data-via-sftp@main
+        timeout-minutes: 10
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
-          ssh-private-key: ${{ secrets.SFTP_BENCHMARK_WRITER_KEY }}
-          sftp-batchfile: .github/actions/upload-data-via-sftp/benchmark_data_batchfile.txt
-          path: /work
-          username: ${{ secrets.SFTP_BENCHMARK_WRITER_USERNAME }}
-          hostname: ${{ secrets.SFTP_BENCHMARK_WRITER_HOSTNAME }}
-      - name: Report and Validate Perf and Accuracy targets
-        if: ${{ !cancelled() && steps.save-environment-data.conclusion == 'success' && steps.save-environment-data.outputs.has_benchmark_data == 'true' }}
-        shell: bash
-        run: |
-          python3 .github/scripts/utils/validate_perf_targets.py \
-            --path-profile repo-root \
-            --sku "${{ matrix.test-group.sku }}"
+          name: op-profile-${{ matrix.test-group.sku }}-${{ strategy.job-index }}
+          path: |
+            /work/generated/op_profile/
+            /work/generated/profiler/**/ops_perf_results_*.csv
+          if-no-files-found: warn
       - uses: tenstorrent/tt-metal/.github/actions/upload-artifact-with-job-uuid@main
         timeout-minutes: 10
         if: ${{ !cancelled() }}

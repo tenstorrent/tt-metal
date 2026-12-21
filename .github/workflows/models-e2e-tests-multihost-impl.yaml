@@ -177,6 +177,18 @@ jobs:
           retention-days: 14
           path: ${{ env.PIPELINE_DIR }}/
 
+      # Op-profile branch: the per-op reports written by tests/scripts/run_op_profile.sh.
+      - name: Upload per-op profiler reports
+        if: ${{ !cancelled() }}
+        timeout-minutes: 10
+        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+        with:
+          name: op-profile-${{ matrix.test-group.sku }}-multihost-${{ strategy.job-index }}
+          path: |
+            /home/user/tt-metal/generated/op_profile/
+            /home/user/tt-metal/generated/profiler/**/ops_perf_results_*.csv
+          if-no-files-found: warn
+
       - name: 📈 Publish tt-train metrics
         timeout-minutes: 5
         if: ${{ !cancelled() && matrix.test-group.team == 'train' }}
@@ -242,8 +254,5 @@ jobs:
           rm -rf "$TRIAGE_OUTPUT_DIR"
           rmdir --ignore-fail-on-non-empty "$(dirname "$TRIAGE_OUTPUT_DIR")" 2>/dev/null || true
 
-      - uses: ./.github/actions/slack-report
-        if: ${{ failure() }}
-        with:
-          slack_webhook_url: ${{ secrets.SLACK_METAL_INFRA_PIPELINE_STATUS_ALERT }}
-          owner: ${{ matrix.test-group.owner_id }}
+      # Op-profile branch: no Slack report. A profiled pass that fails is this branch's business,
+      # not the leg owner's.
