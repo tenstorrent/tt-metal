@@ -5,7 +5,8 @@
 import pytest
 
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import RECORDS, SlotState
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import SlotState
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.records import RECORDS
 
 
 @pytest.mark.parametrize("records", RECORDS, ids=lambda r: r.name)

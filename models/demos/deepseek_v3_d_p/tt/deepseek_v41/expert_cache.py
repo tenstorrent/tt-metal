@@ -9,10 +9,15 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import (
+    EXPERTS,
+    HIDDEN,
+    INNER,
+    FlashCheckpoint,
+    file_generation,
+)
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
 from models.demos.deepseek_v3_d_p.tt.moe.tt_routed_expert import TtRoutedExpert
-
-from .identity import EXPERTS, HIDDEN, INNER, FlashCheckpoint, _generation
-from .schedule import KV_HEAD
 
 MESH = (8, 4)
 LOCAL = EXPERTS // 32
@@ -46,7 +51,7 @@ def _record(source, root, layer):
     for slot in range(LOCAL):
         for proj in ("gate", "up", "down"):
             name = f"{prefix}.local_{slot}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
-            files[name] = _generation(root / name)
+            files[name] = file_generation(root / name)
     return dict(source=source, layer=layer, format="bfp4-b-8x4-sp0-v1", files=files)
 
 

@@ -10,8 +10,8 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import EMPTY_CHUNK, PrefillChunk
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import SlotState
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import runtime as R
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)

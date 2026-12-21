@@ -7,9 +7,8 @@ import os
 from pathlib import Path
 
 from models.demos.common.prefill.adapter import PrefillModelAdapter
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
-
-from ...deepseek_v41.identity import FlashCheckpoint
 
 
 class FlashAdapter(PrefillModelAdapter):
@@ -71,7 +70,7 @@ class FlashAdapter(PrefillModelAdapter):
             )
 
     def cache_kind(self, config_id):
-        from ...deepseek_v41.schedule import RECORDS
+        from ...deepseek_v41.records import RECORDS
 
         return RECORDS[config_id].name
 

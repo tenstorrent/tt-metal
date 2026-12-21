@@ -10,12 +10,12 @@ import torch
 from transformers import AutoTokenizer
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.ngram import EngramHasher
 from models.demos.deepseek_v3_d_p.tt.mhc.tt_mhc import mhc_expand
 
 from .engram import EngramLookup
-from .identity import FlashCheckpoint
 from .input import FlashInput
-from .ngram import EngramHasher
 
 
 def checkpoint_hasher(checkpoint: FlashCheckpoint) -> EngramHasher:

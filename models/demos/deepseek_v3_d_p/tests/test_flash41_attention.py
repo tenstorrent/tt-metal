@@ -13,10 +13,10 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, gather_rows, read_shards
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, FlashAttention
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 
@@ -101,8 +101,8 @@ def test_layer_zero_attention(mesh_device):
 )
 def test_sparse_owner_and_consumer(mesh_device):
     """Use the saved prefix only. Layer 3 must read the current layer 2 selection and pair history."""
+    from models.demos.deepseek_v3_d_p.reference.deepseek_v41.roles import prefill_roles
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import PairSource
-    from models.demos.deepseek_v3_d_p.tt.deepseek_v41.roles import prefill_roles
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
 
     if not os.environ.get("DSV41_GOLDEN_CHUNK"):

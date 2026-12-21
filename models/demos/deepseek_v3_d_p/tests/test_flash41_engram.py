@@ -12,10 +12,10 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.ngram import EngramHasher, bucket_primes, hash_multipliers
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, build_payload
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import DeviceTable, EngramLookup
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ngram import EngramHasher, bucket_primes, hash_multipliers
 
 CHUNK = 5120
 LAYERS = (1, 14)

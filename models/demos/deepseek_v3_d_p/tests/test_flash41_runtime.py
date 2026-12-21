@@ -9,10 +9,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import SlotState
 from models.demos.deepseek_v3_d_p.tests.flash41.runner import flash_runner
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import runtime as R
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
 
 
 def test_flash_moe_config(monkeypatch, tmp_path):

@@ -7,14 +7,15 @@ from pathlib import Path
 
 from loguru import logger
 
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
+
 from .attention import FlashAttention
 from .bfp4 import bfp4_round_trip
 from .front import FlashFront
 from .history import History, PairSource
-from .identity import FlashCheckpoint
 from .residual import FlashResidual, TerminalKV
 from .rope import FlashAngles
-from .schedule import KV_HEAD
 from .serving import ServedCache
 from .shared_experts import SharedFlashExperts
 

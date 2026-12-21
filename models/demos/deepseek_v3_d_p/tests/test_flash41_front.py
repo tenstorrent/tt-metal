@@ -13,9 +13,9 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import CHUNK, build_payload, gather_rows, read_shards
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.front import FlashFront
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 
 
 @pytest.mark.timeout(1800)

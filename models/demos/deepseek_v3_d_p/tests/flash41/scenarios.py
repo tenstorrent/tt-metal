@@ -4,7 +4,7 @@
 """Additional Flash workloads. Account for committed positions separately from padded compute."""
 
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK, SlotState
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, SlotState
 
 
 def plan(name):

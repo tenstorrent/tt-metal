@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.roles import PrefillRole, prefill_roles
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.roles import PrefillRole, prefill_roles
 
 
 @pytest.fixture

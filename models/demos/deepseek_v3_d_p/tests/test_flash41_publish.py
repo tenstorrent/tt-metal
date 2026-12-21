@@ -7,9 +7,9 @@ import pytest
 import torch
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 from models.demos.deepseek_v3_d_p.tests.flash41.records import RecordReader, decode_record
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
 
 

@@ -8,7 +8,7 @@ import torch
 import ttnn
 from models.demos.common.prefill.chunk_layout import rotate_chunk_tokens
 from models.demos.common.prefill.prefill_chunk import forward_metadata_words, validate_chunks
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 
 CAPACITY = 3 * CHUNK
 PAD = 2**32 - 1

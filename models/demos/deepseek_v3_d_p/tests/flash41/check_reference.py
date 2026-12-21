@@ -9,7 +9,7 @@ from pathlib import Path
 
 from safetensors import safe_open
 
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 
 
 def check_reference(chunk, roles):

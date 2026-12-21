@@ -10,8 +10,8 @@ from loguru import logger
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words, validate_chunks
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 
-from .schedule import CHUNK
 from .stage import FlashStage
 
 
