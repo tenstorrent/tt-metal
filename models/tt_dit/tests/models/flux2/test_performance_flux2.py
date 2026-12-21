@@ -17,8 +17,7 @@ from models.tt_dit.pipelines.events import profiler_event_callback
 from ....pipelines.flux2.pipeline_flux2 import Flux2Pipeline
 from ....utils.test import REQ_EXACT, preset_row
 
-# The Galaxy rows send 8 KB packets: the Blackhole base already does, and on Wormhole, whose packets are smaller,
-# the rows skip.
+# The Galaxy rows send 8 KB packets, which Blackhole's device params set; Wormhole's packets are smaller, so they skip.
 _BH_ONLY = pytest.mark.skipif(not is_blackhole(), reason="Blackhole-only mesh configuration")
 
 NUM_INFERENCE_STEPS = 50
