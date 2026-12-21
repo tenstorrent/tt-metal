@@ -446,8 +446,10 @@ def test_v41_trace_handoff(device):
 
     a, b = host(step(first)), host(step(second))
     rebound = host(step((first[0], *second[1:])))
-    for x, y in zip(a, b, strict=True):
-        assert not torch.equal(x, y)
+    # Hold one side constant in each comparison to catch stale weights and inputs independently.
+    for reference in (a, b):
+        for x, y in zip(reference, rebound, strict=True):
+            assert not torch.equal(x, y)
     # Keep both weights and both inputs alive. Rebind the first after running
     # the second, then exercise repeated traces with a changed input buffer.
     with TracedStep(device, lambda: step(first)) as trace:
