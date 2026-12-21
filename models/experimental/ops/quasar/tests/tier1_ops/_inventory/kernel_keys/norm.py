@@ -1707,9 +1707,9 @@ def quasar_notes(record) -> list:
         out.append("multi-device: fused all-gather of stats (ring>1) needs fabric; not single-device")
     if op in DIT_GN_OPS:
         out.append(
-            "QUASAR RISK: reuses stock welford_groupnorm.cpp, which has no Quasar fixes (ttnn.group_norm welford runs "
-            "welford_groupnorm_metal2.cpp / welford_groupnorm_sharded_v2.cpp); this op has no Quasar guard. "
-            "fp32_dest_acc_en=true is required (factory :188)"
+            "QUASAR: not ported. It builds legacy DataMovementKernels, which Quasar refuses, and its compute kernel "
+            "welford_groupnorm.cpp has no Quasar fixes (ttnn.group_norm welford runs welford_groupnorm_metal2.cpp / "
+            "welford_groupnorm_sharded_v2.cpp). fp32_dest_acc_en=true is required (factory :188)"
         )
         if key[1]:
             out.append(
