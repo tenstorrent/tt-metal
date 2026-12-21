@@ -443,7 +443,8 @@ def _run_job(pipeline, job: dict, directory: Path, row: dict, off_denoise: dict)
             )
         ttnn.synchronize_device(pipeline.mesh_device)
         row["warmup_s"] = round(time.perf_counter() - t_warm, 3)
-        row["warm_steps"] = warm_gen["num_inference_steps"]
+        # A job without `steps` leaves the key out of the call (the class's own grid): record the resolved count.
+        row["warm_steps"] = warm_gen.get("num_inference_steps", steps)
         row["warm_cache_misses"] = dict(pipeline.last_program_cache_misses)
         row["warm_stage_cache_misses"] = [stage["program_cache_misses"] for stage in warm_output.c2s["stages"]]
         row["warm_decode_mode"] = warm_output.c2s["decode_mode"]
