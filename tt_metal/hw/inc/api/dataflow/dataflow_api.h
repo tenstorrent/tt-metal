@@ -2649,15 +2649,19 @@ void noc_async_read_barrier_with_trid(uint32_t trid, uint8_t noc = noc_index) {
  * Initiates an asynchronous write for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size)
  * with a transaction ID. Refer to \a noc_async_write_one_packet for more details.
  *
- * Extra arguments:
+ * Return value: None
  *
- * | Argument                           | Description                                        | Type     | Valid Range       | Required |
- * |------------------------------------|----------------------------------------------------|----------|-------------------|----------|
- * | trid                               | Transaction ID to be used for the write operation  | uint32_t | 0-15              | True     |
- * | cmd_buf                            | Command buffer to use for the transaction          | uint8_t  | 0-3               | False    |
- * | vc                                 | VC to use for the transaction                      | uint8_t  | 0-3 (Unicast VCs) | False    |
- * | update_counter (template argument) | Whether to update write counters or not            | bool     | true or false     | False    |
- * | posted (template argument)         | Whether the write is posted (i.e. ack requirement) | bool     | true or false     | False    |
+ * | Argument                           | Description                                            | Type     | Valid Range                      | Required |
+ * |------------------------------------|--------------------------------------------------------|----------|----------------------------------|----------|
+ * | src_local_l1_addr                  | Source address in local L1 memory                      | uint32_t | 0..L1 size                       | True     |
+ * | dst_noc_addr                       | Encoding of the destination NOC location (x,y)+address | uint64_t | Results of \a get_noc_addr calls | True     |
+ * | size                               | Size of data transfer in bytes                         | uint32_t | 0..NOC_MAX_BURST_SIZE            | True     |
+ * | trid                               | Transaction ID to be used for the write operation      | uint32_t | 0-15                             | True     |
+ * | cmd_buf                            | Command buffer to use for the transaction              | uint8_t  | 0-3                              | False    |
+ * | noc                                | Which NOC to use for the transaction                   | uint8_t  | 0 to NUM_NOCS - 1                | False    |
+ * | vc                                 | VC to use for the transaction                          | uint8_t  | 0-3 (Unicast VCs)                | False    |
+ * | update_counter (template argument) | Whether to update write counters (always on Blackhole) | bool     | true or false                    | False    |
+ * | posted (template argument)         | Whether the write is posted (i.e. ack requirement)     | bool     | true or false                    | False    |
  */
 // clang-format on
 template <bool update_counter = true, bool posted = false>
