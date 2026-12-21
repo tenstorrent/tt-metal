@@ -741,6 +741,11 @@ void create_program_mcast_in0_in1_descriptor(
     KernelDescriptor in0_receiver_other_kernel_desc;
     bool has_in0_receiver_other_kernel = false;
 
+    // The output writers signal the reduce-scatter, so this does not depend on in0's layout.
+    if (fuse_op && fused_op_signaler->is_reduce_scatter()) {
+        fused_op_signaler->init_fused_op(desc, &device, all_cores, cores);
+    }
+
     if (in0_block_sharded) {
         in0_sender_kernel_desc.kernel_source =
             "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
@@ -778,15 +783,9 @@ void create_program_mcast_in0_in1_descriptor(
                 DataMovementConfigDescriptor{.processor = tt_metal::DataMovementProcessor::RISCV_1, .noc = in0_noc};
         }
     } else {
-        if (fuse_op) {
-            if (fused_op_signaler->is_all_gather()) {
-                // Create semaphores
-                fused_op_signaler->init_fused_op(desc, &device, CoreRangeSet(in0_sender_interleaved));
-            } else if (fused_op_signaler->is_reduce_scatter()) {
-                fused_op_signaler->init_fused_op(desc, &device, all_cores, cores);
-            } else {
-                TT_FATAL(false, "Fused operation must be either all_gather or reduce_scatter.");
-            }
+        if (fuse_op && fused_op_signaler->is_all_gather()) {
+            // Create semaphores
+            fused_op_signaler->init_fused_op(desc, &device, CoreRangeSet(in0_sender_interleaved));
         }
 
         in0_sender_kernel_desc.kernel_source =
