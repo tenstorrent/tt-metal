@@ -14,7 +14,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConf
 from .attention import FlashAttention
 from .bfp4 import bfp4_round_trip
 from .front import FlashFront
-from .history import PairSource, gather_projection
+from .history import HistoryScratch, PairSource, gather_projection
 from .residual import FlashResidual, TerminalKV
 from .rope import FlashAngles
 from .serving import ServedCache
@@ -40,12 +40,13 @@ class FlashStage:
             mesh, capacity, theta=config["compress_rope_theta"], scaling=config["rope_scaling"]
         )
         self.blocks = []
+        scratch = HistoryScratch(storage)
         pairs = {}
         for role in roles[:-1]:
             layer = role.layer_id
             logger.info("Loading Flash prefill block {}", layer)
             if role.runs_indexer:
-                pairs[layer] = PairSource(mesh, weights, role, config, served)
+                pairs[layer] = PairSource(mesh, weights, role, config, served, scratch)
             source = None if role.topk_source is None else pairs[role.topk_source]
             attention = FlashAttention(mesh, weights, layer, storage, pairs=source, owner=role.runs_indexer)
             residual = FlashResidual(mesh, weights, role, config)

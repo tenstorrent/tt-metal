@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "flash_cache.hpp"
+#include "device/kernels/dataflow/history_layout.hpp"
 
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
@@ -19,7 +20,7 @@ constexpr uint32_t depth = chunk + 128;
 constexpr auto u32 = DataType::UINT32;
 constexpr auto bf16 = DataType::BFLOAT16;
 
-// All five kernels operate on existing buffers. Only structural parameters enter
+// All kernels operate on existing buffers. Only structural parameters enter
 // the program key. Per-request decisions use the device record on every replay.
 struct FlashProgram {
     std::string kernel;
@@ -165,21 +166,43 @@ Tensor update_flash_window(
         {record, values, ring, indices.value_or(record)});
 }
 
-Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active) {
+Tensor stage_flash_history(
+    const Tensor& record,
+    const Tensor& values,
+    const Tensor& storage,
+    const Tensor& shard,
+    const Tensor& prefix,
+    uint32_t capacity) {
     constexpr uint32_t pairs = chunk / 2;
     TT_FATAL(rows(values) == pairs, "Expected {} paired history rows", pairs);
     const uint32_t width = values.logical_shape()[-1];
     TT_FATAL(width == 128 || width == 512, "Expected 128 index or 512 KV channels");
+    TT_FATAL(capacity >= pairs && capacity <= (1u << 24) && capacity % 32 == 0, "Invalid pair capacity");
+    const uint32_t stride = flash_pairs::stride(capacity);
+    TT_FATAL(storage.logical_shape().rank() == 4, "Expected rank-four pair storage");
+    const uint32_t slots = storage.logical_shape()[0];
+    TT_FATAL(slots && slots <= UINT32_MAX / stride, "Invalid history slot count");
+    check(values, bf16, {1, 1, pairs, width});
+    check(shard, bf16, {1, 1, stride, width});
+    check(storage, bf16, {slots, 1, stride, width});
+    check(prefix, u32, {1, 1, 1, 1});
+    return run(
+        {"history.cpp", {slots, capacity, 2 * width}, 16448, 3}, record, {record, values, storage, shard, prefix});
+}
+
+Tensor restore_flash_history(const Tensor& record, const Tensor& gathered, const Tensor& active) {
+    const uint32_t extent = rows(active);
+    const uint32_t width = active.logical_shape()[-1];
+    TT_FATAL(width == 128 || width == 512, "Expected 128 index or 512 KV channels");
     // The index scorer needs a chunk of extra rows for its built-in mask.
     const uint32_t guard = width == 128 ? chunk : 0;
-    TT_FATAL(rows(active) >= guard + pairs, "Insufficient active history capacity");
-    const uint32_t capacity = rows(active) - guard;
-    const uint32_t slots = rows(storage) / capacity;
-    TT_FATAL(slots, "Expected at least one history slot");
-    check(values, bf16, {1, 1, pairs, width});
-    check(active, bf16, {1, 1, capacity + guard, width});
-    check(storage, bf16, {1, 1, slots * capacity, width});
-    return run({"history.cpp", {slots, capacity, 2 * width}, 16448, 3}, record, {record, values, storage, active});
+    TT_FATAL(extent >= guard + chunk / 2, "Insufficient active history capacity");
+    const uint32_t capacity = extent - guard;
+    TT_FATAL(capacity <= (1u << 24) && capacity % 32 == 0, "Invalid pair capacity");
+    const uint32_t stride = flash_pairs::stride(capacity);
+    check(gathered, bf16, {1, 1, stride * 32, width});
+    check(active, bf16, {1, 1, extent, width});
+    return run({"restore_history.cpp", {capacity, 2 * width}, 16448, 2}, record, {record, gathered, active});
 }
 
 Tensor compose_flash_indices(

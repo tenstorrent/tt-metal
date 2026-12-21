@@ -34,11 +34,21 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("indices").noconvert() = nb::none());
     ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
         mod,
-        "Stage paired BF16 KV or index history from 2560 rows and update the selected slot.",
+        "Commit 2560 incoming BF16 pair rows by stripe and stage the selected slot's local prefix. "
+        "Capacity counts logical pairs. Prefix is a device scalar for high_bw_all_gather.",
         &stage_flash_history,
         nb::arg("record").noconvert(),
         nb::arg("values").noconvert(),
         nb::arg("storage").noconvert(),
+        nb::arg("shard").noconvert(),
+        nb::arg("prefix").noconvert(),
+        nb::arg("capacity"));
+    ttnn::bind_function<"restore_flash_history", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Restore a gathered chip-major prefix to natural pair order through the committed end.",
+        &restore_flash_history,
+        nb::arg("record").noconvert(),
+        nb::arg("gathered").noconvert(),
         nb::arg("active").noconvert());
     ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
