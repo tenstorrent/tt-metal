@@ -81,9 +81,12 @@ def test_rflat_t24qk():
             base_pool = (torch.randn(1, 1, NPAGES * P.PAGE_ROWS + U * RING, 512, generator=g) * 0.5).to(
                 torch.float8_e4m3fn
             )
-            pt = up(
-                torch.randint(0, NPAGES, (U, MAXP), generator=g, dtype=torch.int32), ttnn.int32, ttnn.ROW_MAJOR_LAYOUT
+            # disjoint physical pages per user (user u owns pages 2u, 2u + 1): two users never write one pool row, so the arms' different
+            # KV-step core splits cannot order colliding writes differently (a random table shared pages: a test artifact, not a served case)
+            pt_h = torch.tensor(
+                [[(2 * u + (j % 2)) % NPAGES for j in range(MAXP)] for u in range(U)], dtype=torch.int32
             )
+            pt = up(pt_h, ttnn.int32, ttnn.ROW_MAJOR_LAYOUT)
             y = up(
                 (torch.randn(1, 1, T, Q_LORA + HEAD_DIM, generator=g) * 3).to(torch.bfloat16),
                 ttnn.bfloat16,
