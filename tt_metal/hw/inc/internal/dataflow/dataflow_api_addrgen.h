@@ -186,7 +186,7 @@ inline constexpr bool has_required_addrgen_traits_v =
  * | noc_y_start | Physical y coordinate of the start core                | uint32_t  | WH: 0-11, BH: 0-11 | True     |
  * | noc_x_end   | Physical x coordinate of the end core                  | uint32_t  | WH: 0-9, BH: 0-16  | True     |
  * | noc_y_end   | Physical y coordinate of the end core                  | uint32_t  | WH: 0-11, BH: 0-11 | True     |
- * | addr        | L1 memory write address local to the destination core. | uint32_t  | 0..1MB             | True     |
+ * | addr        | L1 memory write address local to the destination core. | uint32_t  | 0..L1 size         | True     |
  * | noc         | Which NOC to use for the transaction                   | uint8_t   | 0 to NUM_NOCS - 1  | False    |
  */
 // clang-format on
