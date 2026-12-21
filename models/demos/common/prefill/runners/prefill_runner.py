@@ -1778,10 +1778,7 @@ def main() -> None:
     positions = ""
     acks = ""
     if PASS_SCHEDULE is not None:
-        # The ids its trunk positions ack under, in run order (pass_schedule.loop_ack_id): a later loop pass acks
-        # past the model's layers, so the CI summary times this rank's stage by these, not by its layers.
-        ack_runs = PASS_SCHEDULE.ack_ranges(first_layer_idx, num_my_layers)
-        acks = "acks=" + "+".join(f"[{lo}, {hi})" for lo, hi in ack_runs) + " "
+        acks = f"acks=[{first_layer_idx}, {first_layer_idx + num_my_layers}) "
         # The rank's pass positions -> the blocks it builds and the loop passes it runs them in.
         first_pos, num_pos = first_layer_idx, num_my_layers
         rank_slice = PASS_SCHEDULE.rank_slice(first_pos, num_pos)
