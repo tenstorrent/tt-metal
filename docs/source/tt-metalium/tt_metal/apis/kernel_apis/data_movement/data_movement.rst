@@ -32,6 +32,7 @@ Data Movement APIs
   noc_async_write_page
   noc_async_write_shard
   noc_async_write_pcie
+  noc_async_write_clear_pcie_state
 
   noc_inline_dw_write
   noc_inline_dw_write_set_state
