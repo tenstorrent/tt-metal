@@ -260,7 +260,9 @@ CallPlan plan_call_one(
         pl16.bound0 = bound;  // (NAT19: the row-major call's bounded tiled route; nullopt otherwise)
         try {
             auto p16 = pl16.plan(M, 16, std::monostate{}, in_l1, out_l1).first;
-            if (!r0 || p16.t_us < r0->plan.t_us) {
+            // TINY12 (DESIGN.md 2.97): two BANDS plans compare at their BANDS-scope prices, else the cross-mode ones
+            const bool bb = r0 && p16.mode == "BANDS" && r0->plan.mode == "BANDS";
+            if (!r0 || (bb ? bands_price(p16) < bands_price(r0->plan) : p16.t_us < r0->plan.t_us)) {
                 r0 = CallPlan{p16, true};
             }
         } catch (const std::invalid_argument&) {
@@ -383,7 +385,7 @@ L1sChoice l1s_choice(
     } else if (ov.empty() && !force.has_value() && out.P == 1 && out.cs == 1 && out.ks == 1 && Mt == 1 &&
                w.Kt % 2 == 0 && wmax <= 2) {
         auto e2 = pl.bands().estimate5(M, 1, th, 1, 2, in_l1, out_l1);
-        if (e2 && e2->th == th && e2->t_us < p->t_us) {
+        if (e2 && e2->th == th && e2->t_us < bands_price(*p)) {  // (TINY12: BANDS vs BANDS, the BANDS scope's)
             out.ks = 2;
         }
     }
@@ -423,7 +425,9 @@ MlpChoice mlp_price(
     Planner pa(gu, ea, room), pb(dn, eb, room);
     const auto sA = pa.plan(M, th, std::monostate{}, in_l1, true).first;
     const auto sB = pb.plan(M, th, std::monostate{}, true, out_l1).first;
-    r.split_us = sA.t_us + sB.t_us;
+    // TINY12 (DESIGN.md 2.97): the fused chain is priced from estimate5 (the BANDS scope), so the split at the same
+    // pricing (a BANDS pick's t_bands; a 1D / 2D pick's own price)
+    r.split_us = bands_price(sA) + bands_price(sB);
     const bool fusable = M <= 32 && gu.fidelity == dn.fidelity && !gu.out_perm && !dn.out_perm;
     if (!fusable) {
         return r;

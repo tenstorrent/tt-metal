@@ -103,6 +103,7 @@ struct Cfg {
     // trb: stored [N, K], tile (k, n) at page n Kt + k)
     bool il = false, trb = false;
     bool mmb = false;  // NWT R2: transposed-tile storage (WeightLayout::ttr): matmul_block runs, priced as such
+    uint32_t th = 32;  // NAT7: the activation / output tile's rows (8 / 16: tt-metal's tiny tiles; matmul_block)
     uint32_t kt = 0;
     // BLK (DESIGN.md 2.46): q of the [N, K] weight's K-strip read (AMM_IN1_TRB8; 0: tile by tile), trb8_q
     uint32_t trb8 = 0;
@@ -134,6 +135,18 @@ struct Cfg {
     // NAT8 (DESIGN §2.73): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: 8 MVMULs and half the
     // SrcA datums per pair, [32, 16] output / partials tiles; cost2d's mm_pair_cycles tw)
     uint32_t tw = 32;
+    // PK (DESIGN.md 2.103): a th-row call (th = 32 / pk) computed on 32-row tiles (0: off). Mt, th, atb, ocb and the
+    // subblocks are the 32-row compute's; pk_mt is the tensor's th-row tile rows, pk_pb / pk_ob an activation / output
+    // page's bytes: the amm sender reads pk_mt x ibw pages a block (in0_pages), the multicast carries the block's 32-row
+    // tiles (in0_mc_bytes), the writer writes pk_mt x pcn pages (in pieces of half a page at th 8)
+    uint32_t pk = 0, pk_mt = 0, pk_pb = 0, pk_ob = 0;
+    // TINY16 (DESIGN.md 2.97 TINY16): the finest slice width the grid allows (cdiv(Nt, its cores)): PK's compute test is
+    // taken at that split, so a wider slice (fewer cores, longer blocks) does not make a call compute-bound
+    uint32_t pk_pcn0 = 0;
+    // TINY17 (DESIGN.md 2.97 TINY17): PK in place of the th-row program's pick (cost1d::plan): the th-row 1D took the
+    // call on the terms PK shares with it (the sender's th-row pages, the il weight read, the writer's th-row pages), so
+    // PK's compute test (pk_pcn0) is not taken; PK is priced against the th-row program's price only
+    bool pk_rep = false;
 };
 
 struct Terms {
@@ -158,6 +171,7 @@ struct CandKw {
     bool w_interleaved = false, pair = false;
     bool il = false, trb = false;  // NAT: WeightLayout::il / trb (the read's bank map)
     bool mmb = false;              // NWT R2: WeightLayout::ttr: matmul_block priced
+    uint32_t th = 32;              // NAT7: tiny activation tiles (atb / ocb / oscale th-row; mmb; the tt sender)
     bool trb8 = false;             // BLK: trb8_weight(w)
     double oscale = 1.0;
     uint32_t ocb = 2048;
@@ -177,6 +191,8 @@ struct CandKw {
     bool dst16 = false;  // ISR-7
     bool ded = false;    // FAB: offer the dedicated in0 sender (Cfg::ded): the fabric bit with a DRAM activation
     uint32_t tw = 32;    // NAT8: WeightLayout::tw (Cfg::tw)
+    uint32_t pk = 0, pk_mt = 0, pk_pb = 0, pk_ob = 0;  // PK (DESIGN.md 2.103): Cfg's (candidates on 32-row tiles)
+    bool pk_rep = false;  // TINY17: Cfg::pk_rep
 };
 
 // ---- geometry
@@ -206,6 +222,8 @@ Segs weight_segments(const WeightLayout& w);
 double ch_blind(double req_bytes, const std::vector<std::pair<double, double>>& pts);
 double req_occ(double nbytes, double chb);
 double in0_l1_page_cyc(const Cfg& cfg);
+// TINY13 (DESIGN.md 2.97): the tt in0 sender's DRAM page issue cycles by page bytes
+double in0_tt_page_cyc(double page_bytes);
 double in0_page_cyc(const Cfg& cfg);
 // {bank: slowdown} of the doors whose responses share a link with another door's (cost1d_kresp.cpp); in the order
 // the Python dict has (first flow of each coupled bank)
@@ -320,8 +338,11 @@ bool enabled();
 // _mode1d.plan's search for weight w at M (the cache lives in the Planner): -> the pick or nullopt (outside Mt 2..16,
 // nothing fits, or nothing under `bound`). w_interleaved: an in-place tt-metal interleaved weight read tile by tile
 // (WeightLayout carries no layout kind: the planner passes false).
+// NAT7: th: the activation's tile height (8 / 16: Mt counts th-row tiles, the tt sender, matmul_block); in_sharded:
+// an L1-sharded input (the tt sender's TensorAccessor; no amm / dedicated sender)
 std::optional<Choice> plan(const WeightLayout& w, const cost::CostEpi& epi, std::optional<uint32_t> cb_room,
                            uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound,
-                           bool w_interleaved = false);
+                           bool w_interleaved = false, uint32_t th = 32, bool in_sharded = false,
+                           unsigned tiny = 1);  // PK (DESIGN.md 2.103): th < 32: 1 th-row tiles, 2 on 32-row tiles
 
 }  // namespace ttnn::experimental::prim::automatmul::cost1d

@@ -152,6 +152,22 @@ void kernel_main() {
 #else
     const uint32_t tb = get_tile_size(cb_in0);
 #endif
+#ifdef AMM_IN0_PK
+    // PK (DESIGN.md 2.103): an activation in th-row tiles (tt-metal's tiny tiles, th = 32 / AMM_IN0_PK) computed on
+    // 32-row tiles. The CB's tiles are 32x32 (tb); each holds AMM_IN0_PK th-row pages of one K column stacked in page
+    // order: page row h of K column w lands at 32-row tile (h / PK, w), byte (h % PK) x PB. One read per page as before
+    // (rtb = PB bytes, the DRAM page stride); the compute's row MOP reads the stacked layout (mm_fast.h AMM_IN0_PK). The
+    // host's bh (ct 5) and rows (rt 6) count th-row pages; block_tiles (ct 6) counts 32-row tiles.
+#if defined(AMM_IN0_ACC) || defined(AMM_IN0_KSPL) || defined(AMM_SPARSE) || defined(AMM_IN1_SPLIT)
+#error "AMM_IN0_PK: one dense interleaved activation (no accessor, K split, sparse or in1 split)"
+#endif
+    static_assert(AMM_IN0_PK == 2 || AMM_IN0_PK == 4, "AMM_IN0_PK: 16- or 8-row pages");
+    constexpr uint32_t rtb = AMM_IN0_PKPB;
+    constexpr uint32_t dstep = AMM_IN0_PK * AMM_IN0_PKPB;  // the next K column's 32-row tile
+#else
+    const uint32_t rtb = tb;
+    const uint32_t dstep = tb;
+#endif
 #ifdef AMM_IN0_ACC
     // NAT-13 (the batched mode): a sharded activation read in place through its TensorAccessor (args from ct 29)
     constexpr auto in0_acc_args = TensorAccessorArgs<29>();
@@ -221,6 +237,12 @@ void kernel_main() {
 #ifndef IN0_PFWAIT
 #define IN0_PFWAIT 0
 #endif
+    // TINY15 (DESIGN.md 2.97 TINY15, hook TINY_PKK=p): AMM_IN0_PF2: the prefetch of block k + 1 with two slots (PK's
+    // two-block calls): the same check as with three (the own slot of block k + 1 free: every earlier block popped by
+    // this core's compute, cb_pages_reservable_at_back of both slots), the same flush of that slot's earlier multicast
+#ifndef AMM_IN0_PF2
+#define AMM_IN0_PF2 0
+#endif
     constexpr uint32_t PFCAP = IN0_DRAM == 1 ? IN0_PFCAP : 0;
     constexpr uint32_t PFMIN = IN0_PFMIN;
     // pages of global K block g (output block g / nblocks, K block g % nblocks): rows past the tensor are not read
@@ -251,6 +273,39 @@ void kernel_main() {
         uint32_t prow = tile0 + (g / nblocks / AMM_NOBW) * bh * Kt + blk * ibw + h0 * Kt;
 #endif
         uint32_t dst = l1 + p0 * tb;
+#if defined(AMM_IN0_PK) && defined(AMM_IN0_PKST)
+        // TINY15 (DESIGN.md 2.97 TINY15, hook TINY_PKK=s): the stacked th-row pages issued bank by bank on the read
+        // command buffer's sticky state: per bank the door's NoC coordinate and the page size once (set_state), per
+        // page only the source offset, the destination and the send (noc_async_read writes the coordinate and the size
+        // on every page). The same requests (address, size, NoC, static VC, transaction id) in a bank-major order;
+        // pages of at most 1 KiB, so no AMM_RD1 split applies. Whole rows only (p0 on a row start), else the loop below
+        if constexpr (IN0_DRAM == 1 && rtb <= 1024) {
+            if (p0 % ibw == 0) {
+                const uint32_t trid = (g % 15) + 1;
+                for (uint32_t b = 0; b < NB; ++b) {
+                    const uint64_t ba = get_noc_addr_from_bank_id<true>(b, 0);
+                    noc_async_read_one_packet_set_state(ba, rtb);
+                    noc_async_read_set_trid(trid);
+                    const uint32_t blo = static_cast<uint32_t>(ba) + AMM_IN0_BASE;
+                    uint32_t pr = prow;  // row h's first page
+                    for (uint32_t h = h0; h < h1; ++h) {
+                        const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
+                        uint32_t w = (b + NB - pr % NB) % NB;  // the row's first column in bank b
+                        uint32_t page = pr + w;
+                        uint32_t d = l1 + ((h / AMM_IN0_PK) * ibw * AMM_IN0_PK + w * AMM_IN0_PK + h % AMM_IN0_PK) * rtb;
+                        for (; w < wh; w += NB) {
+                            noc_async_read_one_packet_with_state<true>(blo + (page / NB) * rtb, d);
+                            page += NB;
+                            d += NB * dstep;
+                        }
+                        pr += AMM_IN0_RSTRIDE;
+                    }
+                }
+                noc_async_read_set_trid(0);
+                return;
+            }
+        }
+#endif
         for (uint32_t h = h0; h < h1; ++h) {
             const uint32_t wl = h == h0 ? p0 - h0 * ibw : 0;
             const uint32_t wh = (h + 1) * ibw <= p1 ? ibw : p1 - h * ibw;
@@ -269,17 +324,20 @@ void kernel_main() {
                 dst += tb;
             }
 #else
-            uint32_t bank = page % NB, off = AMM_IN0_BASE + (page / NB) * tb;
+#ifdef AMM_IN0_PK
+            dst = l1 + ((h / AMM_IN0_PK) * ibw * AMM_IN0_PK + wl * AMM_IN0_PK + h % AMM_IN0_PK) * rtb;  // (PK: shifts)
+#endif
+            uint32_t bank = page % NB, off = AMM_IN0_BASE + (page / NB) * rtb;
             for (uint32_t w = wl; w < wh; ++w) {
                 if constexpr (IN0_DRAM == 1) {
-                    AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, tb);
+                    AMM_IN0_RD(get_noc_addr_from_bank_id<true>(bank, off), dst, rtb);
                 } else {
-                    noc_async_read(get_noc_addr_from_bank_id<false>(bank, off), dst, tb);
+                    noc_async_read(get_noc_addr_from_bank_id<false>(bank, off), dst, rtb);
                 }
-                dst += tb;
+                dst += dstep;
                 if (++bank == NB) {
                     bank = 0;
-                    off += tb;
+                    off += rtb;
                 }
             }
 #endif
@@ -371,7 +429,7 @@ void kernel_main() {
 #if IN0_PFWAIT
         // the prefetch of block blk + 1 if the own slot is free now (and not issued yet in this iteration)
         auto try_pf = [&]() {
-            if constexpr (IN0_NSLOT > 2) {
+            if constexpr (IN0_NSLOT > 2 || AMM_IN0_PF2) {
                 if (!prefetched && blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
                     noc_async_writes_flushed();  // that slot's earlier multicast has left
                     next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
@@ -410,7 +468,7 @@ void kernel_main() {
         }
 #endif
 #else
-        if constexpr (IN0_NSLOT > 2) {
+        if constexpr (IN0_NSLOT > 2 || AMM_IN0_PF2) {
             // only if the next slot is already free (the sender's own compute has released block blk + 1 - IN0_NSLOT):
             // waiting for it here would hold block blk's multicast, which the whole row waits for, on this core
             if (blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {

@@ -44,6 +44,9 @@ namespace ttnn::experimental::prim::automatmul::cost {
 struct PlanC {
     std::string mode;  // "BANDS" | "2D" | "ROWS" | "1D"
     double t_us = 0;
+    // TINY12 (DESIGN.md 2.97): a BANDS plan's price in the BANDS scope (hw::BandsHeadScope), for the comparisons of one
+    // BANDS plan with another (t_us is its cross-mode price: re-priced outside the scope on th-row tiles); < 0: t_us
+    double t_bands = -1;
     uint32_t tile_h = 32, Mt = 0, blocks = 1, P = 1, cs = 1, ks = 1;
     std::optional<BandsVariant> variant;
     std::vector<cost2d::Chunk> chunks;  // 2D
@@ -52,6 +55,8 @@ struct PlanC {
     // mode: README "Logging, stats and last_info"); reported only, never read by the planner
     std::vector<std::pair<std::string, double>> terms;
 };
+// TINY12: the price a BANDS-vs-BANDS comparison reads (t_bands where set, else t_us)
+inline double bands_price(const PlanC& p) { return p.t_bands >= 0 ? p.t_bands : p.t_us; }
 // USE2: a 2D chunk's / a 1D choice's reported terms (name prefix: "" for one chunk, "chunk<i>." for several)
 void add_terms(std::vector<std::pair<std::string, double>>& out, const cost2d::Terms& t, const std::string& prefix = "");
 void add_terms(std::vector<std::pair<std::string, double>>& out, const cost1d::Terms& t);
@@ -72,7 +77,19 @@ public:
     std::optional<PlanC> plan2d_sharded(uint32_t M, bool out_l1, uint32_t in_mh, uint32_t in_kw);
     std::optional<PlanC> rows(uint32_t M, bool in_l1, bool out_l1);
     // _mode1d.plan (cached as the Python caches it in w._plans): the 1D candidate or nullopt
-    std::optional<PlanC> plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound);
+    // TINY10 (NAT7's 1D, DESIGN.md 2.97): th, the activation's tile height (8 / 16: tt-metal's tiny tiles, tiny1d_ok)
+    std::optional<PlanC> plan1d(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, uint32_t th = 32);
+    // TINY10: the 1D program on th-row tiles (8 / 16) for this weight and epilogue: whole 64 B pages (bf16 / fp32
+    // activation and output), an 8-row tile with a bf16 / fp32 weight (tt-metal's 1D), no bias / SwiGLU / transpose_a /
+    // row-major output / fused addcmul / two-tensor input / batched weight / 32x16 weight; 8-row tiles (hook TINY_1D=16:
+    // 16-row too, A / B); debug hook TINY_1D=0: none
+    bool tiny1d_ok(uint32_t th) const;
+    // PK (DESIGN.md 2.103): the 1D on th-row tiles (8 / 16) computed on 32-row tiles (cost1d Cfg::pk): bf16 / fp32
+    // activation and output in whole 64 B pages, a 32x32-tile weight, no bias / SwiGLU / transpose_a / row-major output /
+    // fused addcmul / two-tensor input / column offset / batched weight (a DRAM output: plan1d). Debug hook TINY_PK=0:
+    // not offered (A / B), TINY_PK=force: the only 1D on th-row tiles where it applies (device checks)
+    bool pk_ok(uint32_t th) const;
+    bool tiny1d_any(uint32_t th) const { return tiny1d_ok(th) || pk_ok(th); }
     // optional replacement of the 1D candidate in plan_others: (M, in_l1, out_l1, bound) -> plan or nullopt
     std::function<std::optional<PlanC>(uint32_t, bool, bool, std::optional<double>)> one_d;
     BandsPlanner& bands() { return bp_; }
@@ -93,7 +110,8 @@ private:
     CostEpi epi_;
     std::optional<uint32_t> cb_room_;
     BandsPlanner bp_;
-    std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_, plans1d_;
+    std::map<std::tuple<uint32_t, bool, bool>, std::optional<PlanC>> plans2d_;
+    std::map<std::tuple<uint32_t, bool, bool, uint32_t>, std::optional<PlanC>> plans1d_;  // (TINY10: + th)
     std::map<std::tuple<uint32_t, bool, uint32_t, uint32_t>, std::optional<PlanC>> plans2d_sh_;
     cost2d::CandKw cand_kw(bool tt_only) const;
     std::optional<PlanC> plan2d_kw(uint32_t M, bool in_l1, bool out_l1, std::optional<double> bound, bool tt_only,

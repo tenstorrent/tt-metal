@@ -19,20 +19,25 @@ double reload_cycles(int64_t tiles, bool dst16 = false);  // ISR-7 dst16: bf16 p
 // fixed cycles per K block by subblock size (nb > 2: FASTBLK; power: the TDP activity's cycles)
 double c_blk(int64_t tiles_per_sub, int64_t nb, bool power);
 int phases(const std::string& fid);  // _cost2d.PHASES
+// NAT14: MVMUL cycles per tile pair by the in0 tile's rows: 16 x phases (32 rows), 8 x phases (th 8 / 16, the 16x32 class)
+int mv_pair_cycles(const std::string& fid, uint32_t th, int64_t tw = 32);
 // mmb (NWT R2): the compute runs matmul_block (transposed in1 tiles), not the row loop: its per-call cost
+// th (NAT7): the activation tile's rows; below 32 (tt-metal's tiny tiles) matmul_block on th-row tiles,
+// hw::mm_pair_cycles(th, ...) (the BANDS / sparse tiny-tile pair: the weight unpack or the th / 8 MVMUL row groups)
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                   int64_t kdepth, bool mmb = false, int64_t tw = 32);  // NAT8: tw, the weight tile's width
+                   int64_t kdepth, bool mmb = false, uint32_t th = 32, int64_t tw = 32);  // NAT8: tw, the weight tile's width
 // CMO (DESIGN.md 2.32): the pack thread per subblock, the subblock period max(math, pack), per pair, and the 1D
 // partials handshake's exposed pops per block
 double pack_sub_cycles(int64_t tiles, bool dst16);
 double sub_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
-                  bool dst16, bool mmb = false, int64_t tw = 32);
+                  bool dst16, bool mmb = false, uint32_t th = 32, int64_t tw = 32);
 // FIT4 (DESIGN.md 2.48, FIT2-2): a K block's compute: max(math chain, unpack chain + the per-block fixed work) where the
 // math binds and on (debug hooks 2D_BLKMAX / 1D_BLKMAX = 1), else pairs x cyc + fixed
 double blk_compute_cycles(const std::string& dtype, int64_t pairs, double cyc, int64_t sh, int64_t sw, const std::string& fid,
-                          uint32_t w_tb, int64_t kdepth, bool dst16, bool mmb, double fixed, bool on, int64_t tw = 32);
+                          uint32_t w_tb, int64_t kdepth, bool dst16, bool mmb, double fixed, bool on,
+                          uint32_t th = 32, int64_t tw = 32);  // (NAT7: th, the tiny tiles' pair and pack, as eff_pair_cycles)
 double eff_pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
-                       int64_t kdepth, bool dst16, bool mmb = false, int64_t tw = 32);
+                       int64_t kdepth, bool dst16, bool mmb = false, uint32_t th = 32, int64_t tw = 32);
 double handshake_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb,
                         int64_t kdepth, int64_t nsub, bool dst16, bool mmb = false, int64_t tw = 32);
 // cycles per subblock of st pages from the writer tables (MEAS_dm s1); col "max" | "n0" | "n1"

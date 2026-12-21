@@ -59,7 +59,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, rm, rm_wb, mmb, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tw, tern, ta_tb, tbb, tern_s1] = c;
+           tra, rm, rm_wb, mmb, th, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tw, tern, ta_tb, tbb, tern_s1] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -98,6 +98,7 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("rm", rm);  // NAT12b
     fn("rm_wb", rm_wb);  // NAT20
     fn("mmb", mmb);
+    fn("th", th);  // NAT7: tiny activation tiles
     fn("bl1", bl1);
     fn("sp_res", sp_res);  // SPM: sparse_matmul's resident activation
     fn("sp_s1", sp_s1);  // SPM2: its weight read-ahead slots
@@ -140,7 +141,8 @@ void fields(cost1d::Geo& g, F&& fn) {
 template <class F>
 void fields(cost1d::Cfg& c, F&& fn) {
     auto& [pcn, n, bbox, ibw, sh, sw, pad, in0_amm, corner, nslot0, nslot1, Mt, Nt, place, w_interleaved, il, trb, mmb,
-           kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, rm, rm_wb, l1b, l1shr, l1shc, subdev, fence_early, ded, tw] = c;
+           th, kt, trb8, geo, oscale, ocb, dst16, atb, bias, tra, rm, rm_wb, l1b, l1shr, l1shc, subdev, fence_early, ded, tw,
+           pk, pk_mt, pk_pb, pk_ob, pk_pcn0, pk_rep] = c;
     fn("pcn", pcn);
     fn("n", n);
     fn("bbox", bbox);
@@ -159,6 +161,7 @@ void fields(cost1d::Cfg& c, F&& fn) {
     fn("il", il);
     fn("trb", trb);
     fn("mmb", mmb);
+    fn("th", th);  // NAT7
     fn("kt", kt);
     fn("trb8", trb8);
     fn("geo", geo);
@@ -177,6 +180,12 @@ void fields(cost1d::Cfg& c, F&& fn) {
     fn("fence_early", fence_early);
     fn("ded", ded);
     fn("tw", tw);  // NAT8: the weight's tile width
+    fn("pk", pk);  // PK (DESIGN.md 2.103)
+    fn("pk_mt", pk_mt);
+    fn("pk_pb", pk_pb);
+    fn("pk_ob", pk_ob);
+    fn("pk_pcn0", pk_pcn0);  // TINY16: PK's compute test at the finest slice width
+    fn("pk_rep", pk_rep);    // TINY17: PK in place of the th-row program's pick (no compute test)
 }
 
 template <class F>
@@ -191,7 +200,8 @@ void fields(BandsVariant& v, F&& fn) {
 
 template <class F>
 void fields(PlanC& p, F&& fn) {
-    auto& [mode, t_us, tile_h, Mt, blocks, P, cs, ks, variant, chunks, cfg1d, terms] = p;
+    auto& [mode, t_us, t_bands, tile_h, Mt, blocks, P, cs, ks, variant, chunks, cfg1d, terms] = p;
+    (void)t_bands;  // TINY12: planning only (the BANDS-vs-BANDS price), not part of a stored plan
     fn("mode", mode);
     fn("t_us", t_us);
     fn("tile_h", tile_h);
@@ -352,8 +362,9 @@ void dec(const json& j, T& v, const std::string& at) {
         fields(v, [&j, &at](const char* n, auto& x) {
             const auto it = j.find(n);
             if (it == j.end()) {
-                // R2D5: a plan exported before BandsVariant::snd (default 0); NAT8: before Cfg::tw (32x32 tiles)
-                if (std::string_view(n) == "snd" || std::string_view(n) == "tw") {
+                // R2D5: a plan exported before BandsVariant::snd (default 0); NAT8: before Cfg::tw (32x32 tiles);
+                // PK: before Cfg::pk* (0: off)
+                if (std::string_view(n) == "snd" || std::string_view(n) == "tw" || std::string_view(n).starts_with("pk")) {
                     return;
                 }
                 bad(at + "." + n);
