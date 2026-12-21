@@ -391,8 +391,7 @@ struct Routing2DCodec {
     //   11 Z            Z 0x10      Z 0x10
     // STOP widens to 0; the caller pokes ACTION_LOCAL_DELIVER at its own coordinate afterwards.
     // Format-level: Z widens on either axis. Fabric2DRoutingConfig::widen masks it off the axis that
-    // carries no chords in a build; a static_assert in fabric_2d_route_interface.h holds the device's
-    // unicast encoder to that.
+    // carries no chords in a build, as widen_codes does with z_widens false.
     static constexpr uint8_t widen(Fabric2DAxis axis, uint8_t code) {
         switch (code) {
             case CODE_DECREASING: return action_bit(decreasing_direction(axis));
@@ -401,6 +400,28 @@ struct Routing2DCodec {
             default: return 0;
         }
     }
+
+    // widen for four codes at once, one code in the low two bits of each byte of `codes`, without a branch per code.
+    // widen_directions is the cardinal part (codes 00, 01, 10): on Y a code moves up two bits (01 -> NORTH, 10 ->
+    // SOUTH), on X its two bits swap (01 -> WEST, 10 -> EAST). widen_codes first clears each Z code (11), which then
+    // widens to ACTION_Z when z_widens and to 0 otherwise (an axis without chords).
+    static constexpr uint32_t LOW_BIT_OF_EACH_BYTE = 0x01010101u;
+    static constexpr uint32_t LOW_2_BITS_OF_EACH_BYTE = 0x03030303u;
+    __attribute__((always_inline)) static constexpr uint32_t widen_directions(Fabric2DAxis axis, uint32_t codes) {
+        return axis == Fabric2DAxis::Y ? codes << 2 : ((codes << 1) | (codes >> 1)) & LOW_2_BITS_OF_EACH_BYTE;
+    }
+    __attribute__((always_inline)) static constexpr uint32_t widen_codes(
+        Fabric2DAxis axis, uint32_t codes, bool z_widens) {
+        const uint32_t is_z = codes & (codes >> 1) & LOW_BIT_OF_EACH_BYTE;  // 1 in the low bit of each Z byte
+        const uint32_t actions = widen_directions(axis, codes ^ (is_z | is_z << 1));
+        return z_widens ? actions | is_z * ACTION_Z : actions;
+    }
+    // A packed row byte's four codes, code i (bits 2i..2i+1) moved to the low two bits of byte i:
+    //   row byte  dd cc bb aa  ->  word  000000dd 000000cc 000000bb 000000aa   (aa is code 0)
+    __attribute__((always_inline)) static constexpr uint32_t one_code_per_byte(uint32_t row_byte) {
+        return (row_byte | row_byte << 6 | row_byte << 12 | row_byte << 18) & LOW_2_BITS_OF_EACH_BYTE;
+    }
+
     // Inverse of widen for the directions an axis can encode; INVALID_CODE for any other direction.
     static constexpr uint8_t INVALID_CODE = 0xFF;
     static constexpr uint8_t encode(Fabric2DAxis axis, eth_chan_directions dir) {
@@ -618,6 +639,28 @@ struct Routing2DCodec {
     }
 };
 
+// widen_codes gives each code of every row byte the action widen gives it, on both axes, with Z widened or not.
+constexpr bool routing_2d_widen_codes_matches_widen() {
+    for (const Fabric2DAxis axis : {Fabric2DAxis::Y, Fabric2DAxis::X}) {
+        for (const bool z_widens : {false, true}) {
+            for (uint32_t row_byte = 0; row_byte < 256; ++row_byte) {
+                const uint32_t actions =
+                    Routing2DCodec::widen_codes(axis, Routing2DCodec::one_code_per_byte(row_byte), z_widens);
+                for (uint32_t i = 0; i < Routing2DCodec::ACTIONS_PER_BYTE; ++i) {
+                    const auto code = static_cast<uint8_t>((row_byte >> (Routing2DCodec::BITS_PER_ACTION * i)) & 0b11);
+                    const uint8_t expected =
+                        code == Routing2DCodec::CODE_Z && !z_widens ? 0 : Routing2DCodec::widen(axis, code);
+                    if (((actions >> (8 * i)) & 0xFF) != expected) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    return true;
+}
+static_assert(routing_2d_widen_codes_matches_widen(), "Routing2DCodec::widen_codes must widen each code as widen does");
+
 // Action bits 0..4 must line up with eth_chan_directions (E=0..Z=4): direction -> bit is (1 << dir).
 static_assert(
     Routing2DCodec::action_bit(eth_chan_directions::EAST) == Routing2DCodec::ACTION_EAST,
@@ -714,10 +757,6 @@ struct McastRowSet {
             hi |= 1u << (row - 32);
         }
     }
-    constexpr void merge(McastRowSet other) {
-        lo |= other.lo;
-        hi |= other.hi;
-    }
     constexpr void clear(std::uint32_t row) {
         if (row < 32) {
             lo &= ~(1u << row);
@@ -725,7 +764,6 @@ struct McastRowSet {
             hi &= ~(1u << (row - 32));
         }
     }
-    constexpr McastRowSet minus(McastRowSet other) const { return McastRowSet{lo & ~other.lo, hi & ~other.hi}; }
     // Rows 0 .. n - 1 (n <= 64). Each word gets its own 32-bit mask: a 64-bit shift by a variable is a long sequence
     // on RV32.
     static constexpr McastRowSet rows_before(std::uint32_t n) {
@@ -733,19 +771,13 @@ struct McastRowSet {
         const std::uint32_t hi_mask = n <= 32 ? 0u : (n >= 64 ? ~0u : (1u << (n - 32)) - 1u);
         return McastRowSet{lo_mask, hi_mask};
     }
-    // `count` rows from `first` on (first < axis_len), continuing at row 0 after row axis_len - 1; every row once
-    // count >= axis_len.
-    static constexpr McastRowSet wrapping_range(std::uint32_t axis_len, std::uint32_t first, std::uint32_t count) {
-        if (count >= axis_len) {
-            return rows_before(axis_len);
-        }
-        const std::uint32_t end = first + count;
-        if (end <= axis_len) {
-            return rows_before(end).minus(rows_before(first));  // first .. end - 1
-        }
-        McastRowSet rows = rows_before(end - axis_len);               // 0 .. the last row after the wrap
-        rows.merge(rows_before(axis_len).minus(rows_before(first)));  // first .. axis_len - 1
-        return rows;
+    // Rows first .. end - 1 (first <= end <= 64).
+    static constexpr McastRowSet rows_between(std::uint32_t first, std::uint32_t end) {
+        const McastRowSet below_end = rows_before(end), below_first = rows_before(first);
+        return McastRowSet{below_end.lo & ~below_first.lo, below_end.hi & ~below_first.hi};
+    }
+    friend constexpr McastRowSet operator|(McastRowSet a, McastRowSet b) {
+        return McastRowSet{a.lo | b.lo, a.hi | b.hi};
     }
 };
 
@@ -778,9 +810,11 @@ inline constexpr McastRowSet mcast_rows_reached(
     }
     // The walks meet: every row. Otherwise they cover one arc, root - dec_hops .. root + inc_hops.
     McastRowSet rows = McastRowSet::rows_before(axis_len);
-    if (dec_hops + inc_hops + 1 < axis_len) {
+    if (dec_hops + inc_hops + 1 < axis_len) {  // continuing at row 0 after row axis_len - 1
         const std::uint32_t first = root >= dec_hops ? root - dec_hops : root + axis_len - dec_hops;
-        rows = McastRowSet::wrapping_range(axis_len, first, dec_hops + inc_hops + 1);
+        const std::uint32_t end = first + dec_hops + inc_hops + 1;
+        rows = end <= axis_len ? McastRowSet::rows_between(first, end)
+                               : McastRowSet::rows_before(end - axis_len) | McastRowSet::rows_between(first, axis_len);
     }
     rows.clear(root);  // neither walk comes back to it
     return rows;
@@ -835,26 +869,11 @@ inline McastRowSet mcast_walk_direction(
                       : mcast_rows_reached(axis_len, root, 0, num_hops);
 }
 
-// A reverse-tree edge's output code as its action, as Routing2DCodec::widen gives it (table there; Z on either axis):
-// on Y the code moves up two bits, on X its two bits swap.
+// A reverse-tree edge's output code as its action, as Routing2DCodec::widen gives it (Z on either axis).
 inline constexpr std::uint8_t mcast_edge_action(Fabric2DAxis axis, std::uint8_t code) {
-    if (code == Routing2DCodec::CODE_Z) {
-        return Routing2DCodec::ACTION_Z;
-    }
-    return axis == Fabric2DAxis::Y ? static_cast<std::uint8_t>(code << 2)
-                                   : static_cast<std::uint8_t>(((code << 1) | (code >> 1)) & 0b11);
+    return code == Routing2DCodec::CODE_Z ? Routing2DCodec::ACTION_Z
+                                          : static_cast<std::uint8_t>(Routing2DCodec::widen_directions(axis, code));
 }
-static_assert(
-    [] {
-        for (std::uint8_t code = 0; code < 4; ++code) {
-            if (mcast_edge_action(Fabric2DAxis::Y, code) != Routing2DCodec::widen(Fabric2DAxis::Y, code) ||
-                mcast_edge_action(Fabric2DAxis::X, code) != Routing2DCodec::widen(Fabric2DAxis::X, code)) {
-                return false;
-            }
-        }
-        return true;
-    }(),
-    "mcast_edge_action must give every code the action Routing2DCodec::widen gives it");
 
 // One axis of the reverse pass. Edges are stored descendants before ancestors, so selecting a needed
 // child marks its parent in time for the parent's edge later in this same pass. `needed` therefore
