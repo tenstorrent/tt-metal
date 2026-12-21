@@ -179,6 +179,21 @@ class ConfigMod1(IntFlag):
     IMM16_IS_LANE_MASK = 8
 
 
+class SwapMod1(IntEnum):
+    """SFPSWAP's modes. Only the two that act the same in every lane are
+    modelled."""
+
+    SWAP = 0
+    VEC_MIN_MAX = 1
+
+
+class Shft2Mod1(IntEnum):
+    """SFPSHFT2's modes. Only the rotate within each row of 8 lanes is
+    modelled."""
+
+    SUBVEC_SHFLROR1 = 3
+
+
 #: The Dest format each load and store mode reads or writes. SRCB takes the
 #: format Dest holds.
 _MODE_FORMAT = {
@@ -798,6 +813,39 @@ class VectorUnit:
             self._write(vd, torch.where(smaller, -1.0, 0.0), lanes)
         if mod1 & GtMod1.SET_CC:
             self.lane_flags = torch.where(lanes, smaller, self.lane_flags)
+
+    def sfpswap(self, imm12: int, vc: int, vd: int, mod1: SwapMod1) -> None:
+        """SFPSWAP: swap LReg[VC] and LReg[VD], or with VEC_MIN_MAX leave the
+        larger in VC and the smaller in VD. Bit 0 of `imm12` compares as fp32
+        rather than as two's complement, which on values is the same
+        comparison: a NaN is unordered, so it never moves, and -0 equals +0."""
+        mode = SwapMod1(mod1)
+        c, d = self.lreg[vc].clone(), self.lreg[vd].clone()
+        lanes = self.lane_enabled()
+        if mode == SwapMod1.VEC_MIN_MAX:
+            lanes = lanes & (c < d)
+        self._write(vc, d, lanes)
+        self._write(vd, c, lanes)
+
+    def sfptransp(self) -> None:
+        """SFPTRANSP: in LReg[0..3] and in LReg[4..7], row i of register j
+        trades places with row j of register i, column by column."""
+        lanes = self.lane_enabled()
+        for base in (0, 4):
+            block = self.lreg[base : base + 4].clone().reshape(4, self.passes, 4, 8)
+            moved = block.transpose(0, 2).reshape(4, self.passes, LANES)
+            for i in range(4):
+                self._write(base + i, moved[i], lanes)
+
+    def sfpshft2(self, imm12: int, vc: int, vd: int, mod1: Shft2Mod1) -> None:
+        """SFPSHFT2: LReg[VD] = LReg[VC] with each row of 8 lanes rotated one
+        lane right, the last lane wrapping to the first."""
+        mode = Shft2Mod1(mod1)
+        if mode != Shft2Mod1.SUBVEC_SHFLROR1:
+            raise ValueError(f"SFPSHFT2 in mode {mode.name} is not modelled")
+        rows = self.lreg[vc].reshape(self.passes, 4, 8)
+        rotated = torch.roll(rows, shifts=1, dims=2).reshape(self.passes, LANES)
+        self._write(vd, rotated, self.lane_enabled())
 
     # ------------------------------------------------------------------
     # Arithmetic

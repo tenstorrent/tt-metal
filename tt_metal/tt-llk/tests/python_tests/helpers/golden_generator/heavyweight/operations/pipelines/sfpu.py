@@ -17,6 +17,7 @@ from typing import (
     TYPE_CHECKING,
     Callable,
     ClassVar,
+    List,
     Optional,
     Protocol,
     Sequence,
@@ -1287,8 +1288,30 @@ class MultiDestOp(Protocol):
         """The out tile, in the format `dest_format_after` gives."""
 
 
+@runtime_checkable
+class DestBlockOp(Protocol):
+    """An op on a block of Dest tiles at once, each holding one tile of the
+    operand, which it leaves in place."""
+
+    def block_tiles(self, tiles: int, dest_format: DataFormat) -> int:
+        """How many of the run's `tiles` sit in Dest together."""
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest holds once the op has run on `dest_format`."""
+
+    def apply_block(
+        self,
+        blocks: "DataTransferBlocks",
+        tiles: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> List[torch.Tensor]:
+        """The block's tiles, in the format `dest_format_after` gives."""
+
+
 #: An op `SfpuGolden` runs on each tile in Dest.
-SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Add, MultiDestOp]
+SfpuOp = Union[Typecast, Fill, Square, BinopWithScalar, Add, MultiDestOp, DestBlockOp]
 
 #: The ops `SfpuGolden` runs on SrcS and the ones it runs on one Dest tile.
 #: Any `MultiDestOp` runs on several Dest tiles.
@@ -1322,7 +1345,7 @@ class SfpuGolden(Golden):
         if unpack_to_srcs:
             modelled = isinstance(op, _SRCS_OPS)
         else:
-            modelled = isinstance(op, _DEST_OPS) or isinstance(op, MultiDestOp)
+            modelled = isinstance(op, (_DEST_OPS, MultiDestOp, DestBlockOp))
         if not modelled:
             where = "SrcS" if unpack_to_srcs else "Dest"
             raise ValueError(f"{type(op).__name__} on {where} is not modelled")
@@ -1353,6 +1376,8 @@ class SfpuGolden(Golden):
             return self._srcs_chain(cfg)
         if isinstance(self.op, MultiDestOp):
             return self._multi_dest_chain(cfg)
+        if isinstance(self.op, DestBlockOp):
+            return self._dest_block_chain(cfg)
         # The packer reads what the op leaves in Dest.
         pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
         chain = Chain()
@@ -1412,6 +1437,43 @@ class SfpuGolden(Golden):
             chain.then(Step(name, run, reads=operands, writes=(out,)))
             chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=out))
         return chain
+
+    def _dest_block_chain(self, cfg: OpConfig) -> Chain:
+        """Per block of the op's size, its tiles copied to Dest tiles 0 on,
+        the op on all of them, and the pack of each."""
+        size = self.op.block_tiles(cfg.output_tiles, cfg.dest_format)
+        pack_cfg = replace(cfg, dest_format=self.op.dest_format_after(cfg.dest_format))
+        chain = Chain()
+        for start in range(0, cfg.output_tiles, size):
+            tiles = range(start, min(start + size, cfg.output_tiles))
+            slots = tuple(Dest(k) for k in range(len(tiles)))
+            for tile, slot in zip(tiles, slots):
+                self._copy_to_dest(chain, cfg, In(0, tile), slot)
+            chain.then(self.sfpu_on_dest_block(cfg, slots))
+            for tile, slot in zip(tiles, slots):
+                chain.then(self.dest_to_l1(pack_cfg, into=Out(tile), source=slot))
+        return chain
+
+    def sfpu_on_dest_block(self, cfg: OpConfig, slots: Tuple[Slot, ...]) -> Step:
+        """The op, in place on the Dest tiles `slots`."""
+
+        def run(regs: Registers) -> None:
+            results = self.op.apply_block(
+                self.blocks,
+                [regs[slot] for slot in slots],
+                cfg.dest_format,
+                cfg.geometry,
+                cfg.sfpu_model,
+            )
+            for slot, values in zip(slots, results):
+                regs[slot] = values
+
+        return Step(
+            f"{type(self.op).__name__.lower()}({len(slots)} tiles)",
+            run,
+            reads=slots,
+            writes=slots,
+        )
 
     def sfpu_on_dest(self, cfg: OpConfig, slot: Slot) -> Step:
         """The op, in place on the Dest tile `slot`."""
@@ -1473,6 +1535,7 @@ class SfpuGolden(Golden):
 __all__ = [
     "Add",
     "BinopWithScalar",
+    "DestBlockOp",
     "Fill",
     "Lerp",
     "Mac",
