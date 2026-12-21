@@ -12,6 +12,8 @@ namespace ttnn::experimental::prim {
 namespace {
 
 constexpr auto OUTPUT_DTYPE = DataType::UINT32;
+// The kernels index the input with 32-bit offsets, which must not wrap when a chunk length is added.
+constexpr uint64_t MAX_INPUT_VOLUME = uint64_t{1} << 31;
 
 bool is_supported_dtype(DataType dtype) {
     return dtype == DataType::BFLOAT16 || dtype == DataType::FLOAT32 || dtype == DataType::INT32 ||
@@ -49,6 +51,12 @@ void IsUniqueDeviceOperation::validate_on_program_cache_miss(
         is_supported_dtype(input.dtype()),
         "isunique: input dtype must be BFLOAT16, FLOAT32, INT32, UINT32, UINT16 or UINT8, got {}",
         enchantum::to_string(input.dtype()));
+    TT_FATAL(
+        args.value_dtype == input.dtype() ||
+            (args.value_dtype == DataType::BFLOAT16 && input.dtype() == DataType::UINT16),
+        "isunique: cannot compare a {} input as {}",
+        enchantum::to_string(input.dtype()),
+        enchantum::to_string(args.value_dtype));
     TT_FATAL(input.layout() == Layout::ROW_MAJOR, "isunique: device operation expects a ROW_MAJOR input");
     TT_FATAL(!input.is_sharded(), "isunique: sharded input is not supported");
     TT_FATAL(
@@ -56,6 +64,11 @@ void IsUniqueDeviceOperation::validate_on_program_cache_miss(
         "isunique: input must not be padded, logical shape {} padded shape {}",
         input.logical_shape(),
         input.padded_shape());
+    TT_FATAL(
+        input.logical_shape().volume() <= MAX_INPUT_VOLUME,
+        "isunique: input has {} values, more than the supported {}",
+        input.logical_shape().volume(),
+        MAX_INPUT_VOLUME);
     TT_FATAL(!args.output_memory_config.is_sharded(), "isunique: sharded output is not supported");
     if (args.dim.has_value()) {
         TT_FATAL(
@@ -90,6 +103,11 @@ IsUniqueDeviceOperation::tensor_return_value_t IsUniqueDeviceOperation::create_o
     TT_FATAL(out.layout() == Layout::ROW_MAJOR, "isunique: out must be ROW_MAJOR");
     TT_FATAL(!out.is_sharded(), "isunique: sharded out is not supported");
     TT_FATAL(
+        out.memory_config() == args.output_memory_config,
+        "isunique: memory_config {} does not match the memory config {} of out",
+        args.output_memory_config,
+        out.memory_config());
+    TT_FATAL(
         out.logical_shape() == spec.logical_shape() && out.padded_shape() == spec.logical_shape(),
         "isunique: out shape must be {}, got logical {} padded {}",
         spec.logical_shape(),
@@ -103,11 +121,13 @@ Tensor isunique(
     std::optional<int32_t> dim,
     bool keepdim,
     const tt::tt_metal::MemoryConfig& output_memory_config,
-    const std::optional<Tensor>& optional_output) {
+    const std::optional<Tensor>& optional_output,
+    DataType value_dtype) {
     const auto operation_attributes = IsUniqueParams{
         .dim = dim,
         .keepdim = keepdim,
         .output_memory_config = output_memory_config,
+        .value_dtype = value_dtype,
     };
     const auto tensor_args = IsUniqueInputs{
         .input_tensor = input,

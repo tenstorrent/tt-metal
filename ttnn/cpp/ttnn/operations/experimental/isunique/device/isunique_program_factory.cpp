@@ -102,7 +102,7 @@ ProgramDescriptor IsUniqueProgramFactory::create_descriptor(
     const auto [num_cores, all_cores, core_group_1, core_group_2, units_per_core_1, units_per_core_2] =
         split_work_to_cores(grid, num_units);
 
-    const auto in_format = datatype_to_dataformat_converter(input.dtype());
+    const auto in_format = datatype_to_dataformat_converter(args.value_dtype);
     ProgramDescriptor desc;
     desc.cbs.push_back(make_cb(IsUniqueCB::CHUNK_A, in_format, all_cores, chunk_buffer_bytes, 1));
     desc.cbs.push_back(make_cb(IsUniqueCB::CHUNK_B, in_format, all_cores, chunk_buffer_bytes, 1));

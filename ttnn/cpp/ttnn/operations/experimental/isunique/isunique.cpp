@@ -7,6 +7,7 @@
 #include "device/isunique_device_operation.hpp"
 
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 
 #include <enchantum/enchantum.hpp>
 
@@ -48,10 +49,17 @@ Tensor isunique(
         }
     }
 
-    const Tensor row_major = input.layout() == Layout::ROW_MAJOR ? input : ttnn::to_layout(input, Layout::ROW_MAJOR);
+    Tensor row_major = input;
+    if (input.layout() == Layout::TILE) {
+        // Untilizing BFLOAT16 turns NaN into Inf and subnormals into zero; untilizing the same bits as UINT16 keeps
+        // them, and the device op still compares them as BFLOAT16.
+        row_major = dtype == DataType::BFLOAT16
+                        ? ttnn::to_layout(ttnn::bitcast(input, DataType::UINT16), Layout::ROW_MAJOR)
+                        : ttnn::to_layout(input, Layout::ROW_MAJOR);
+    }
     const auto output_memory_config =
         memory_config.value_or(out.has_value() ? out->memory_config() : input.memory_config());
-    return prim::isunique(row_major, normalized_dim, keepdim, output_memory_config, out);
+    return prim::isunique(row_major, normalized_dim, keepdim, output_memory_config, out, dtype);
 }
 
 }  // namespace ttnn::experimental
