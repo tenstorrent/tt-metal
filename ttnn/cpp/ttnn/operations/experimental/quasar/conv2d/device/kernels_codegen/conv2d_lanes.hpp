@@ -405,11 +405,9 @@ static_assert(
         kReadTrid1 <= USER_TXN_ID_MAX && kSendTrid0 + kSendTrids - 1 <= USER_TXN_ID_MAX,
     "a stream's transaction ids are a kernel's own, each another");
 
-// One read of `bytes` from the NoC address `src` into this core's L1 at `dst`.
-// Runtime direct: Noc::async_read with a transaction id sets the id and polls its count at every read.
-inline void read(uint64_t src, uint32_t dst, uint32_t bytes) {
-    ncrisc_noc_fast_read<noc_mode>(noc_index, read_cmd_buf, src, dst, bytes);
-}
+// One read of `bytes` from the NoC address `src` into this core's L1 at `dst`. It carries the id that read_trid gave
+// the hart's reads. (Not Noc::async_read with a transaction id: that sets the id and polls its count at every read.)
+inline void read(uint64_t src, uint32_t dst, uint32_t bytes) { noc_async_read(src, dst, bytes); }
 
 // A run of `count` reads of `bytes` each, one packet at most, from one NoC endpoint: read i (0 .. count - 1) from
 // `src_of(i)` there into `dst_of(i)` here. The endpoint and the length go into the read buffer once for the run, and
