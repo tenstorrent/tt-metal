@@ -83,9 +83,9 @@ def run_bernoulli(
     # --- Statistical Hypothesis Test (Binomial Test) ---
     # H₀ (Null Hypothesis): The hardware sampler is fair and produces '1's with the expected probability (p_value).
     # H₁ (Alternative Hypothesis): The sampler is biased and produces '1's with a different probability.
-    # 0.01 split over the 28 cases in this file. Pinned seeds give the same result on every run, so a failure is
+    # 0.01 split over all the cases in this file. Pinned seeds give the same result on every run, so a failure is
     # not a flake. A change to the random stream (new seeds, a kernel change) fails a fair sampler at most ~1% of runs.
-    alpha = 0.01 / 28
+    alpha = 0.01 / NUM_CASES
 
     # The binomial test calculates the probability of observing a result this extreme
     # (or more extreme), assuming the null hypothesis is true.
@@ -102,26 +102,24 @@ def run_bernoulli(
     ), f"P-value ({p_value_from_test:.6f}) is less than alpha ({alpha}). Rejecting H₀: The sampler appears to be biased."
 
 
+SHAPES = [[2003], [500, 500], [1, 512, 2, 256]]
+DTYPES = ["bfloat16", "float32"]
+IS_OUT_ALLOC = [True, False]
+KERNEL_OPTIONS_SHAPES = [[512, 512], [5, 8, 70, 40]]
+# Every test case below; run_bernoulli splits its significance level over them.
+NUM_CASES = len(SHAPES) * len(DTYPES) ** 2 * len(IS_OUT_ALLOC) + len(KERNEL_OPTIONS_SHAPES) * len(compute_kernel_options)
+
+
 @pytest.mark.parametrize("p_value", [0.5])
-@pytest.mark.parametrize(
-    "shape",
-    [
-        [2003],
-        [500, 500],
-        [1, 512, 2, 256],
-    ],
-)
-@pytest.mark.parametrize("in_dtype", ["bfloat16", "float32"])
-@pytest.mark.parametrize("out_dtype", ["bfloat16", "float32"])
-@pytest.mark.parametrize("is_out_alloc", [True, False])
+@pytest.mark.parametrize("shape", SHAPES)
+@pytest.mark.parametrize("in_dtype", DTYPES)
+@pytest.mark.parametrize("out_dtype", DTYPES)
+@pytest.mark.parametrize("is_out_alloc", IS_OUT_ALLOC)
 def test_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc, p_value):
     run_bernoulli(shape, in_dtype, out_dtype, device, is_out_alloc=is_out_alloc, p_value=p_value)
 
 
-@pytest.mark.parametrize(
-    "shape",
-    [[512, 512], [5, 8, 70, 40]],
-)
+@pytest.mark.parametrize("shape", KERNEL_OPTIONS_SHAPES)
 @pytest.mark.parametrize("in_dtype", ["float32"])
 @pytest.mark.parametrize("out_dtype", ["float32"])
 @pytest.mark.parametrize("seed", [1408])
