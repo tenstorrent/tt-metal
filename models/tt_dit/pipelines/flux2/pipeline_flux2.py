@@ -40,9 +40,7 @@ if TYPE_CHECKING:
 # server offers. Other aspect ratios would need padding the latents to whole tiles per device.
 _DEFAULT_RESOLUTIONS = ((1024, 1024), (2048, 2048))
 
-# The parallel layout per chip type and mesh shape: the DiT's SP and TP, the text encoder's TP, the VAE's channel (TP)
-# and row (H) splits, the CCL links and topology, and the weight placement FLUX.2-dev (the default checkpoint) needs on
-# the smaller meshes.
+# FLUX.2's pipeline config per chip type and mesh shape, every key on every row.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 2): {
         "sp": (2, 0),
@@ -204,7 +202,7 @@ class Flux2Pipeline(PipelineAPIMixin):
 
     @classmethod
     def get_pipeline_config(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
-        """The shape's settings for `create_pipeline(pipeline_config=)`, with `overrides` on top."""
+        """The shape's settings for `_parallel_layout`, with `overrides` on top."""
         return build_pipeline_config(
             mesh_shape, overrides, wh=_PRESETS_WH, bh=_PRESETS_BH, pipeline=cls, consumer=_parallel_layout
         )
@@ -220,7 +218,7 @@ class Flux2Pipeline(PipelineAPIMixin):
         self,
         *,
         mesh_device: ttnn.MeshDevice,
-        checkpoint_name: str = _DEFAULT_CHECKPOINT,
+        checkpoint_name: str | None = None,
         parallel_config: DiTGParallelConfigNoCFG,
         encoder_parallel_config: EncoderParallelConfig,
         vae_parallel: Flux2VaeParallelConfig,
@@ -272,6 +270,8 @@ class Flux2Pipeline(PipelineAPIMixin):
 
         logger.info("loading models...")
 
+        if checkpoint_name is None:
+            checkpoint_name = self._DEFAULT_CHECKPOINT
         self.checkpoint_name = checkpoint_name
 
         self._torch_transformer = diffusers.Flux2Transformer2DModel.from_pretrained(
@@ -503,11 +503,12 @@ class Flux2Pipeline(PipelineAPIMixin):
         With ``dynamic_load``, loading a component releases the traces that depend on the weights it
         evicts, and the next traced call captures them again, so serving should run without it.
         """
-        config = pipeline_config if pipeline_config is not None else cls.get_pipeline_config(mesh_device.shape)
+        if pipeline_config is None:
+            pipeline_config = cls.get_pipeline_config(mesh_device.shape)
         return cls(
             mesh_device=mesh_device,
-            checkpoint_name=checkpoint_name if checkpoint_name is not None else cls._DEFAULT_CHECKPOINT,
-            **_parallel_layout(mesh_device, **config),
+            checkpoint_name=checkpoint_name,
+            **_parallel_layout(mesh_device, **pipeline_config),
             width=width,
             height=height,
             resolutions=resolutions,
