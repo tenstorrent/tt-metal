@@ -44,8 +44,9 @@ FORCE_INLINE uint64_t wave_counter(uint32_t wave) {
 
 // Encoder and destination use the same worker permutation. Each worker holds only
 // complete waves, one landing page per (source chip, wave, piece).
-FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, uint32_t piece) {
-    const uint32_t t = slot % S;
+FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, uint32_t piece, uint32_t row_offset) {
+    // Manifest slots retain the full chip stride. Only L1 pages are pass-relative.
+    const uint32_t t = slot % S - row_offset;
     const uint32_t worker = t % relay::kWorkers;
     const uint32_t x = relay::x(worker);
     const uint32_t wave = t / relay::kWorkers;
@@ -56,7 +57,9 @@ FORCE_INLINE uint64_t packet_address(uint32_t base, uint32_t slot, bool local, u
         worker_y + relay::y(worker),
         base + (page * pieces + piece) * landing_stride);
 }
-// The mesh launches a single merged program with the same semaphore offsets on every chip.
+// Use distinct workers for readiness and completion. All counters accumulate across passes.
+// A sender cannot start the next peer handshake before every local landing area is clear.
+FORCE_INLINE uint64_t ready_counter() { return get_noc_addr(worker_x, worker_y + 1, get_semaphore(relay_sem)); }
 FORCE_INLINE uint64_t relay_counter() { return get_noc_addr(worker_x, worker_y, get_semaphore(relay_sem)); }
 
 FORCE_INLINE uint32_t poll_counter() {

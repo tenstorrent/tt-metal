@@ -190,7 +190,7 @@ def test_combine_subdevice_placement(
     )
 
     # --- Torch inputs (isolate combine via the torch dispatch reference) ---
-    x, weights, indices = initialize_test_inputs(
+    x, _, indices = initialize_test_inputs(
         dispatch_group_size,
         SEQ_LEN_PER_CHIP,
         EMB_DIM,
@@ -229,7 +229,7 @@ def test_combine_subdevice_placement(
         num_dispatch_groups=num_dispatch_groups,
         expert_dispatch_table=expert_dispatch_table,
     )
-    dispatched_buffer, dispatched_metadata = torch_dispatch_module(x, weights, indices, expert_offsets)
+    dispatched_buffer, dispatched_metadata = torch_dispatch_module(x, indices, expert_offsets)
 
     # --- Host -> device ---
     mesh_mapper = get_ep_mesh_mapper(mesh_device)
