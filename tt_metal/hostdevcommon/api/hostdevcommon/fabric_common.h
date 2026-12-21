@@ -694,8 +694,8 @@ struct Fabric2DRoutingConfig {
 // allocation, and no Z-neighbor lookup, since a reverse-tree edge carries both endpoints and the
 // parent's command.
 
-// A set of rows of one axis at the Y <= 64 bound: rows 0-31 in `lo`, rows 32-63 in `hi`. A value of two words, so the
-// encoder passes and returns row sets rather than indexing an array per row.
+// A set of rows of one axis (at most 64), one bit per row: rows 0-31 in `lo`, rows 32-63 in `hi`. Two words passed by
+// value, so the encoder keeps a set in registers rather than indexing an array per row.
 struct McastRowSet {
     std::uint32_t lo = 0;
     std::uint32_t hi = 0;
@@ -720,22 +720,25 @@ struct McastRowSet {
         }
     }
     constexpr McastRowSet minus(McastRowSet other) const { return McastRowSet{lo & ~other.lo, hi & ~other.hi}; }
-    // Rows 0 .. n - 1 (n <= 64), in 32-bit words: a 64-bit shift by a variable is a long sequence on RV32.
-    static constexpr McastRowSet below(std::uint32_t n) {
-        return McastRowSet{n >= 32 ? ~0u : (1u << n) - 1u, n <= 32 ? 0u : (n >= 64 ? ~0u : (1u << (n - 32)) - 1u)};
+    // Rows 0 .. n - 1 (n <= 64). Each word gets its own 32-bit mask: a 64-bit shift by a variable is a long sequence
+    // on RV32.
+    static constexpr McastRowSet rows_before(std::uint32_t n) {
+        const std::uint32_t lo_mask = n >= 32 ? ~0u : (1u << n) - 1u;
+        const std::uint32_t hi_mask = n <= 32 ? 0u : (n >= 64 ? ~0u : (1u << (n - 32)) - 1u);
+        return McastRowSet{lo_mask, hi_mask};
     }
-    // Rows first, first + 1, ..., first + count - 1, wrapping at axis_len (first < axis_len); every row of the axis
-    // once count >= axis_len.
-    static constexpr McastRowSet modular_range(std::uint32_t axis_len, std::uint32_t first, std::uint32_t count) {
+    // `count` rows from `first` on (first < axis_len), continuing at row 0 after row axis_len - 1; every row once
+    // count >= axis_len.
+    static constexpr McastRowSet wrapping_range(std::uint32_t axis_len, std::uint32_t first, std::uint32_t count) {
         if (count >= axis_len) {
-            return below(axis_len);
+            return rows_before(axis_len);
         }
         const std::uint32_t end = first + count;
         if (end <= axis_len) {
-            return below(end).minus(below(first));
+            return rows_before(end).minus(rows_before(first));  // first .. end - 1
         }
-        McastRowSet rows = below(end - axis_len);
-        rows.merge(below(axis_len).minus(below(first)));
+        McastRowSet rows = rows_before(end - axis_len);               // 0 .. the last row after the wrap
+        rows.merge(rows_before(axis_len).minus(rows_before(first)));  // first .. axis_len - 1
         return rows;
     }
 };
@@ -757,24 +760,23 @@ inline void mcast_for_each_row(McastRowSet rows, F&& f) {
     }
 }
 
-// The rows walks of single steps from `root` reach, dec_hops of them toward decreasing rows (north or west) and
-// inc_hops toward increasing rows, wrapping at axis_len. A walk of axis_len steps or more comes back to the root, and
-// every row is reached. Otherwise the root is not, and the two walks cover one arc, root - dec_hops .. root + inc_hops,
-// until they meet and cover every other row.
+// The rows reached by two walks from `root` around a ring of axis_len rows: dec_hops steps toward decreasing rows
+// (north or west) and inc_hops toward increasing rows. Only a walk of axis_len steps or more comes back to the root.
 inline constexpr McastRowSet mcast_rows_reached(
     std::uint32_t axis_len, std::uint32_t root, std::uint32_t dec_hops, std::uint32_t inc_hops) {
     if (dec_hops == 0 && inc_hops == 0) {
         return McastRowSet{};
     }
     if (dec_hops >= axis_len || inc_hops >= axis_len) {
-        return McastRowSet::below(axis_len);
+        return McastRowSet::rows_before(axis_len);  // a walk goes all the way round: every row, the root too
     }
-    McastRowSet rows = McastRowSet::below(axis_len);
+    // The walks meet: every row. Otherwise they cover one arc, root - dec_hops .. root + inc_hops.
+    McastRowSet rows = McastRowSet::rows_before(axis_len);
     if (dec_hops + inc_hops + 1 < axis_len) {
         const std::uint32_t first = root >= dec_hops ? root - dec_hops : root + axis_len - dec_hops;
-        rows = McastRowSet::modular_range(axis_len, first, dec_hops + inc_hops + 1);
+        rows = McastRowSet::wrapping_range(axis_len, first, dec_hops + inc_hops + 1);
     }
-    rows.clear(root);
+    rows.clear(root);  // neither walk comes back to it
     return rows;
 }
 
@@ -804,9 +806,8 @@ inline bool mcast_axis_has_transit_chord(const std::uint8_t* tree_region, std::u
 // axis/2 it always steps toward increasing coordinates, so pruning that tree ORs the opposite
 // direction onto the root. A single connection can inject only one eth output, and the hop count
 // means "walk this way". A step that lands back on the root (a full cycle) is delivery only.
-// Every row the walk reaches is a target (returned), and every row it steps out of gets direction_bit: the root and
-// the next min(num_hops, axis_len - 1) - 1 rows the walk's way (never the row just before the root, whose step lands
-// on the root).
+// Marks each row the walk steps out of with direction_bit, starting at the root, and returns the rows it reaches. At
+// most axis_len - 1 rows are marked: the last row before the root steps back onto it, and that step only delivers.
 inline McastRowSet mcast_walk_direction(
     std::uint8_t* out_actions,
     std::uint32_t axis_len,
@@ -814,9 +815,9 @@ inline McastRowSet mcast_walk_direction(
     std::uint32_t num_hops,
     bool decreasing,
     std::uint8_t direction_bit) {
-    const std::uint32_t leaving = num_hops < axis_len - 1 ? num_hops : axis_len - 1;
+    const std::uint32_t rows_to_mark = num_hops < axis_len - 1 ? num_hops : axis_len - 1;
     std::uint32_t row = root;
-    for (std::uint32_t j = 0; j < leaving; ++j) {
+    for (std::uint32_t j = 0; j < rows_to_mark; ++j) {
         out_actions[row] |= direction_bit;
         if (decreasing) {
             row = row == 0 ? axis_len - 1 : row - 1;
@@ -828,15 +829,19 @@ inline McastRowSet mcast_walk_direction(
                       : mcast_rows_reached(axis_len, root, 0, num_hops);
 }
 
-// A reverse-tree edge's output code as an action byte: Routing2DCodec::widen (Z on either axis) with no lookup.
+// A reverse-tree edge's output code as its action, as Routing2DCodec::widen gives it (Z on either axis), computed
+// rather than looked up:
+//   code            Y action    X action
+//   00 STOP         0           0
+//   01 DECREASING   NORTH 0x04  WEST 0x02    Y: the code moves up two bits
+//   10 INCREASING   SOUTH 0x08  EAST 0x01    X: the code's two bits swap
+//   11 Z            Z 0x10      Z 0x10
 inline constexpr std::uint8_t mcast_edge_action(Fabric2DAxis axis, std::uint8_t code) {
     if (code == Routing2DCodec::CODE_Z) {
         return Routing2DCodec::ACTION_Z;
     }
-    // Y: DECREASING -> NORTH, INCREASING -> SOUTH, the code shifted up two bits. X: DECREASING -> WEST, INCREASING ->
-    // EAST, the code's two bits swapped. STOP stays 0.
     return axis == Fabric2DAxis::Y ? static_cast<std::uint8_t>(code << 2)
-                                   : static_cast<std::uint8_t>(((code << 1) | (code >> 1)) & 0x3u);
+                                   : static_cast<std::uint8_t>(((code << 1) | (code >> 1)) & 0b11);
 }
 static_assert(
     [] {
@@ -848,7 +853,7 @@ static_assert(
         }
         return true;
     }(),
-    "mcast_edge_action must widen every code as Routing2DCodec::widen does");
+    "mcast_edge_action must give every code the action Routing2DCodec::widen gives it");
 
 // One axis of the reverse pass. Edges are stored descendants before ancestors, so selecting a needed
 // child marks its parent in time for the parent's edge later in this same pass. `needed` therefore
@@ -1114,35 +1119,37 @@ inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t*
     //              (3-1) + 2 - 1 = 3, simplified: (start_hop + range_hops) - 2
     const int last_hop = static_cast<int>(start_hop + range_hops) - 2;
 
-    // Each word holds hops 16 * w .. 16 * w + 15 and is built from masks, not one field at a time: FORWARD_ONLY for
-    // hops 0 .. start_hop - 2, WRITE_AND_FORWARD from there to last_hop - 1, WRITE_ONLY at last_hop. The fields are
-    // ORed, as the per-hop encoding did: with range_hops == 0, last_hop is the final FORWARD_ONLY hop. last_hop is the
-    // last hop with a field (never before start_hop - 2), so words past it are empty, and a word of the prefix alone is
-    // all FORWARD_ONLY.
-    const int forward_end = static_cast<int>(start_hop) - 1;  // FORWARD_ONLY hops: [0, forward_end)
+    // The fields by hop:
+    //   hops 0 .. forward_end - 1          FORWARD_ONLY
+    //   hops forward_end .. last_hop - 1   WRITE_AND_FORWARD
+    //   hop last_hop                       WRITE_ONLY, ORed onto the field there (with range_hops == 0, last_hop is
+    //                                      the last FORWARD_ONLY hop, and the per-hop encoding ORed the two)
+    // Word w holds hops 16w .. 16w + 15. It is built from masks of hops rather than one field at a time.
+    const int forward_end = static_cast<int>(start_hop) - 1;
     for (uint32_t w = 0; w < num_words; ++w) {
         const int first = static_cast<int>(w * LowLatencyFields::BASE_HOPS);
         const int last = first + static_cast<int>(LowLatencyFields::BASE_HOPS) - 1;
-        if (first > last_hop) {
+        if (last_hop < first) {  // past the route
             buffer[w] = 0;
             continue;
         }
-        if (last < forward_end && (last_hop < first || last_hop > last)) {
+        if (last < forward_end && (last_hop < first || last_hop > last)) {  // forwarding only, last_hop elsewhere
             buffer[w] = LowLatencyFields::FWD_ONLY_FIELD;
             continue;
         }
-        // The fields of this word's hops before `hop`.
-        auto fields_before = [first](int hop) -> uint32_t {
+        // Both bits of the fields of this word's hops before `hop`.
+        auto hops_before = [first](int hop) -> uint32_t {
             const int n = hop - first;
             return n <= 0 ? 0u
                    : n >= static_cast<int>(LowLatencyFields::BASE_HOPS)
                        ? ~0u
                        : (1u << (n * LowLatencyFields::FIELD_WIDTH)) - 1u;
         };
-        const uint32_t forward = fields_before(forward_end);
-        // WRITE_AND_FORWARD is both bits of each field
-        uint32_t word = (LowLatencyFields::FWD_ONLY_FIELD & forward) | (fields_before(last_hop) & ~forward);
-        if (last_hop >= first && last_hop <= last) {
+        const uint32_t forward_only_hops = hops_before(forward_end);
+        const uint32_t write_and_forward_hops = hops_before(last_hop) & ~forward_only_hops;
+        // WRITE_AND_FORWARD is 0b11, both bits of its field
+        uint32_t word = (LowLatencyFields::FWD_ONLY_FIELD & forward_only_hops) | write_and_forward_hops;
+        if (last_hop >= first && last_hop <= last) {  // the word holds last_hop
             word |= LowLatencyFields::WRITE_ONLY
                     << (static_cast<uint32_t>(last_hop - first) * LowLatencyFields::FIELD_WIDTH);
         }
