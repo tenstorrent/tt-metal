@@ -380,7 +380,6 @@ def test_grpo_trainer_one_step_smoke(
         assert recorder.first_step_metrics["clip_frac"] == 0.0
         assert abs(recorder.first_step_metrics["ppo_kl"]) < 1e-2
         assert 0.0 < metrics["tis_weight_mean"] <= grpo_cfg.tis_cap
-        assert metrics["prox_time_s"] > 0.0
 
     step_time_s = recorder.final_step_time_s
     assert step_time_s is not None, "missing metric step_time_s"
@@ -1430,7 +1429,6 @@ def test_build_lr_scheduler_trajectory(lr_scheduler_type, warmup_steps, total_st
 
 
 _GENERATE_TIME_S = 1.0
-_PROX_TIME_S = 0.5
 _SAVE_CHECKPOINT_TIME_S = 4.0
 _ON_SAVE_TIME_S = 2.0
 _WEIGHT_SYNC_TIME_S = 8.0
@@ -1447,12 +1445,6 @@ class _FakeModel:
     def get_run_mode(self):
         return self.mode
 
-    def set_run_mode(self, mode):
-        self.mode = mode
-
-    def modules(self):
-        return [self]
-
 
 def _host_scored_batch(version=0, rollouts_dropped=0):
     """A scored batch of 2 prompts x 2 generations, as _run_train_loop_on_host trains on."""
@@ -1467,7 +1459,7 @@ def _host_scored_batch(version=0, rollouts_dropped=0):
     )
 
 
-def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, dropout=0.0, **config_overrides):
+def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, **config_overrides):
     """Run ``GRPOTrainer.train()`` on host fakes: ``num_batches`` scored batches of 2 prompts x 2 generations,
     ``num_iterations=2``, a checkpoint every step. The fake scheduler halves the LR each step."""
     from ttml.trainers import GRPOMonitor
@@ -1541,7 +1533,6 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, dropout=0.0
 
     def fake_build_policy(self, transformer_config, device_config, dataset_func):
         self.model = _FakeModel()
-        self.model.config = SimpleNamespace(attention_dropout=dropout)
         self.tokenizer = _IdsTokenizer()
         self._batch_layout = SimpleNamespace(
             fsdp_enabled=False, ddp_context_enabled=False, ddp_enabled=False, composer=None
@@ -1564,16 +1555,15 @@ def _run_train_loop_on_host(monkeypatch, num_batches=1, source=None, dropout=0.0
 
     def fake_policy_nlog_probs(self, inputs, targets):
         grad_mode = ttml.autograd.AutoContext.get_instance().get_gradient_mode()
+        value = 0.1 * len(run.forward_modes)
         run.forward_modes.append((self.model.get_run_mode(), grad_mode))
-        if self.model.get_run_mode() == RunMode.EVAL:
-            run.clock += _PROX_TIME_S
-        return SimpleNamespace(to_numpy=lambda *a, **k: np.zeros(inputs.shape, np.float32))
+        return SimpleNamespace(to_numpy=lambda *a, **k: np.full(inputs.shape, value, np.float32))
 
     monkeypatch.setattr(GRPOTrainer, "_compute_policy_nlog_probs", fake_policy_nlog_probs)
     monkeypatch.setattr(grpo_trainer_module, "save_checkpoint", fake_save_checkpoint)
 
     GRPOTrainer(
-        transformer_config=SimpleNamespace(model_type="llama"),
+        transformer_config=SimpleNamespace(model_type="llama", dropout_prob=0.0),
         device_config=SimpleNamespace(enable_fsdp=False),
         model_source=HF_MODEL_ID,
         dataset_func=lambda: None,
@@ -1593,24 +1583,46 @@ def test_train_loop_reuses_pi_old_across_mini_epochs(monkeypatch):
     np.testing.assert_array_equal(mini_epoch_1_pi_old, mini_epoch_2_pi_old)
 
 
-@pytest.mark.parametrize("dropout, eval_passes", [(0.0, 0), (0.1, 2)])
-def test_train_loop_decoupled_tis_recomputes_prox_once_per_batch(monkeypatch, dropout, eval_passes):
+def test_train_loop_decoupled_tis_recomputes_prox_once_per_batch(monkeypatch):
     run = _run_train_loop_on_host(
         monkeypatch,
         num_batches=2,
-        dropout=dropout,
         rollout_backend="ttt_remote_sync",
         remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=1, max_seq_len=64),
         importance_sampling="decoupled-tis",
     )
-    # Without dropout, pi_prox is the forward pass of the first mini-epoch: no extra pass.
-    eval_forwards = [mode for mode in run.forward_modes if mode != (RunMode.TRAIN, ttml.autograd.GradMode.ENABLED)]
-    assert eval_forwards == [(RunMode.EVAL, ttml.autograd.GradMode.DISABLED)] * eval_passes
-    assert len(run.forward_modes) == eval_passes + 4
-    (old_1, w_1), (old_2, w_2) = run.pi_old[:2]
+    # pi_prox is the forward pass of the first mini-epoch of each batch: no extra pass.
+    assert run.forward_modes == [(RunMode.TRAIN, ttml.autograd.GradMode.ENABLED)] * 4
+    (old_1, w_1), (old_2, w_2), (old_3, _), (old_4, _) = run.pi_old
     np.testing.assert_array_equal(old_1, old_2)
     np.testing.assert_array_equal(w_1, w_2)
-    assert [m["prox_time_s"] for m in run.metrics_by_step.values()] == [_PROX_TIME_S if eval_passes else 0.0, 0.0] * 2
+    np.testing.assert_array_equal(old_3, old_4)
+    assert old_1.max() == 0.0 and old_3.max() == pytest.approx(0.2)
+
+
+@pytest.mark.parametrize(
+    "model_type, importance_sampling, dropout_prob, rejected",
+    [
+        ("llama", "decoupled-tis", 0.1, True),
+        ("llama", "decoupled-tis", 0.0, False),
+        ("llama", "ppo-is", 0.1, False),
+        ("qwen3", "decoupled-tis", 0.2, False),  # Qwen3 has no dropout; 0.2 is the TransformerConfig default.
+    ],
+)
+def test_validate_remote_inputs_rejects_decoupled_tis_with_dropout(
+    expect_error, model_type, importance_sampling, dropout_prob, rejected
+):
+    args = (
+        _remote_grpo_config(importance_sampling=importance_sampling),
+        SimpleNamespace(model_type=model_type, dropout_prob=dropout_prob),
+        SimpleNamespace(enable_fsdp=False),
+        HF_MODEL_ID,
+    )
+    if rejected:
+        with expect_error(ValueError, "'decoupled-tis' does not support a model with dropout"):
+            grpo_trainer_module._validate_remote_inputs(*args)
+    else:
+        grpo_trainer_module._validate_remote_inputs(*args)
 
 
 def test_train_loop_updates_weights_once_per_batch_except_the_last(monkeypatch):

@@ -32,11 +32,9 @@ from ttml.common.utils import (
     create_optimizer,
     deallocate_tensors,
     get_tt_metal_runtime_root,
-    no_grad,
     resolve_pad_token_id,
     resolve_stop_token_ids,
     round_up_to_tile,
-    run_mode,
     validate_precision,
 )
 from ttml.modules import RunMode
@@ -1169,11 +1167,6 @@ def save_checkpoint(
         f.write(datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC\n"))
 
 
-def _has_dropout(model: Any) -> bool:
-    config = getattr(model, "config", None)
-    return any(getattr(config, name, 0.0) > 0.0 for name in ("attention_dropout", "mlp_dropout"))
-
-
 def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_config: Any, model_source: str) -> None:
     if config.backend.sampler == "ttt" and transformer_config.model_type not in ("llama", "qwen3"):
         raise ValueError(
@@ -1185,6 +1178,13 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
             "GRPOTrainer: grpo_config.multi_turn supports Qwen3 models only, "
             f"got model_type={transformer_config.model_type!r}."
         )
+    # Only Llama reads dropout_prob; Qwen3 has no dropout.
+    if (
+        config.importance_sampling == "decoupled-tis"
+        and transformer_config.model_type == "llama"
+        and transformer_config.dropout_prob > 0.0
+    ):
+        raise ValueError("GRPOTrainer: importance_sampling='decoupled-tis' does not support a model with dropout.")
     if config.backend.in_process:
         return
     if getattr(device_config, "enable_fsdp", False):
@@ -1779,18 +1779,6 @@ class GRPOTrainer:
             self.model, inputs, targets, mapper=self._batch_layout.mapper, temperature=self.config.temperature
         )
 
-    def _compute_prox_nlog_probs(self, batch: RolloutBatch) -> List[np.ndarray]:
-        """``-log pi`` of each micro-batch at the current weights, with no gradient: ``pi_prox`` of decoupled TIS."""
-        prox_nlogs = []
-        with run_mode(self.model, RunMode.EVAL), no_grad():
-            for p, c in iter_micro_batch(batch.prompts, batch.completions, self._completions_per_microbatch):
-                inputs, targets, _, _ = layout_microbatch(p, c, self._pad_token)
-                nlog = self._compute_policy_nlog_probs(inputs, targets)
-                prox_nlogs.append(nlog.to_numpy(ttnn.DataType.FLOAT32, composer=self._batch_layout.composer))
-                deallocate_tensors([nlog])
-                ttml.autograd.AutoContext.get_instance().reset_graph()
-        return prox_nlogs
-
     def _compute_loss_and_backward(
         self,
         nlog_new: ttml.autograd.Tensor,
@@ -1975,12 +1963,8 @@ class GRPOTrainer:
                 self._update_rollout_weights()
             for batch_idx, scored in enumerate(self._iter_scored_batches()):
                 advantages_np = self._compute_advantages(scored.rewards)
-                prox_start = time.perf_counter()
-                prox_nlogs = None
-                if self.config.importance_sampling == "decoupled-tis":
-                    # Without dropout, the forward pass of the first mini-epoch gives pi_prox.
-                    prox_nlogs = self._compute_prox_nlog_probs(scored.rollout) if _has_dropout(self.model) else []
-                self.metrics["prox_time_s"] = time.perf_counter() - prox_start
+                # The forward pass of the first mini-epoch gives pi_prox.
+                prox_nlogs = [] if self.config.importance_sampling == "decoupled-tis" else None
                 batch_metrics = dict(self.metrics)
                 for mini_epoch in range(self.config.num_iterations):
                     if mini_epoch > 0:
@@ -1992,7 +1976,6 @@ class GRPOTrainer:
                             "rollout_wait_s": 0.0,
                             "weight_sync_time_s": 0.0,
                             "rollouts_dropped": 0,
-                            "prox_time_s": 0.0,
                         }
                         self._step_start_time = time.perf_counter()
                     staleness = self.global_step - scored.rollout.weight_version
