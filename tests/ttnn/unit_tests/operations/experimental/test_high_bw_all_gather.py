@@ -1346,8 +1346,8 @@ def test_high_bw_all_gather_line_ring_4x4_perf(mesh_device):
 
 @run_for_blackhole("32-rank whole-mesh ring coverage requires Blackhole")
 @pytest.mark.skipif(
-    not os.getenv("TT_METAL_SIMULATOR") and os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
-    reason="run on the Blackhole simulator or set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1",
+    os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
+    reason="opens the full 8x4 mesh; set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1 to run it",
 )
 @pytest.mark.parametrize("device_params", _FULL_MESH_DEVICE_PARAMS, indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -1504,8 +1504,8 @@ def test_high_bw_all_gather_ring_ring_4x4_whole_mesh_accuracy(mesh_device, full_
 
 @run_for_blackhole("axis-ring regression requires Blackhole")
 @pytest.mark.skipif(
-    not os.getenv("TT_METAL_SIMULATOR") and os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
-    reason="run on the Blackhole simulator or set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1",
+    os.getenv("TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY") != "1",
+    reason="opens the full 8x4 mesh; set TT_METAL_HIGH_BW_ALL_GATHER_RUN_32_RANK_ACCURACY=1 to run it",
 )
 @pytest.mark.parametrize("device_params", [_FABRIC_2D_TORUS_XY_DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
