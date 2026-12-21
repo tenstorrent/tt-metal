@@ -48,7 +48,7 @@ include(project_options)
 #
 # Flags already provided by CMake defaults and therefore omitted here:
 #   Debug:          -O0 -g
-#   RelWithDebInfo: -O2 -g -DNDEBUG  (we keep -O3 below to preserve existing behavior)
+#   RelWithDebInfo: -O2 -g -DNDEBUG  (we keep -O3 below to preserve existing behaviour)
 add_compile_options(
     # Richer debug info: include macro definitions and use GNU pubnames for faster GDB lookup
     "$<$<CONFIG:Debug,RelWithDebInfo>:-g3>"
@@ -57,12 +57,12 @@ add_compile_options(
     "$<$<CONFIG:Debug,RelWithDebInfo>:-fno-omit-frame-pointer>"
     "$<$<BOOL:${ENABLE_TRACY}>:-fno-omit-frame-pointer>"
     # Non-standard DEBUG macro (CMake convention is absence of NDEBUG, but this preserves
-    # existing behavior for code that gates on #ifdef DEBUG).
+    # existing behaviour for code that gates on #ifdef DEBUG).
     # Restricted to CXX: the original set(CMAKE_CXX_FLAGS_DEBUG …) never applied to C, and
     # some C sources in third_party redefine DEBUG as a function-like macro which would
     # conflict with -DDEBUG=1 and produce a -Wmacro-redefined error.
     "$<$<AND:$<CONFIG:Debug,RelWithDebInfo>,$<COMPILE_LANGUAGE:CXX>>:-DDEBUG>"
-    # RelWithDebInfo: restore -O3 to match previous behavior (CMake default is -O2)
+    # RelWithDebInfo: restore -O3 to match previous behaviour (CMake default is -O2)
     "$<$<CONFIG:RelWithDebInfo>:-O3>"
 )
 
