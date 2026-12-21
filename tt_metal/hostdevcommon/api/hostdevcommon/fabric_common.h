@@ -1100,10 +1100,6 @@ inline void encode_1d_unicast(uint8_t num_hops, uint32_t* buffer, uint32_t num_w
 inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t* buffer, uint32_t num_words) {
     using LowLatencyFields = RoutingFieldsConstants::LowLatency;
 
-    for (uint32_t i = 0; i < num_words; i++) {
-        buffer[i] = 0;
-    }
-
     // Last hop in the multicast range (inclusive, may be negative if range_hops == 0)
     //
     // Multicast pattern (start_hop=3, range_hops=2 example):
@@ -1118,29 +1114,39 @@ inline void encode_1d_multicast(uint8_t start_hop, uint8_t range_hops, uint32_t*
     //              (3-1) + 2 - 1 = 3, simplified: (start_hop + range_hops) - 2
     const int last_hop = static_cast<int>(start_hop + range_hops) - 2;
 
-    auto set_hop_field = [&](uint32_t hop_index, uint32_t field_value) {
-        const uint32_t word_idx = hop_index / LowLatencyFields::BASE_HOPS;
-
-        // Bounds check (replaces constexpr check from original method)
-        if (word_idx < num_words) {
-            const uint32_t bit_pos = (hop_index % LowLatencyFields::BASE_HOPS) * LowLatencyFields::FIELD_WIDTH;
-            buffer[word_idx] |= (field_value << bit_pos);
+    // Each word holds hops 16 * w .. 16 * w + 15 and is built from masks, not one field at a time: FORWARD_ONLY for
+    // hops 0 .. start_hop - 2, WRITE_AND_FORWARD from there to last_hop - 1, WRITE_ONLY at last_hop. The fields are
+    // ORed, as the per-hop encoding did: with range_hops == 0, last_hop is the final FORWARD_ONLY hop. last_hop is the
+    // last hop with a field (never before start_hop - 2), so words past it are empty, and a word of the prefix alone is
+    // all FORWARD_ONLY.
+    const int forward_end = static_cast<int>(start_hop) - 1;  // FORWARD_ONLY hops: [0, forward_end)
+    for (uint32_t w = 0; w < num_words; ++w) {
+        const int first = static_cast<int>(w * LowLatencyFields::BASE_HOPS);
+        const int last = first + static_cast<int>(LowLatencyFields::BASE_HOPS) - 1;
+        if (first > last_hop) {
+            buffer[w] = 0;
+            continue;
         }
-    };
-
-    // 1. Prefix: Forward to start
-    for (int hop = 0; hop < static_cast<int>(start_hop) - 1; hop++) {
-        set_hop_field(hop, LowLatencyFields::FORWARD_ONLY);
-    }
-
-    // 2. Range: Write & Forward (for range_hops - 1 hops)
-    for (int hop = static_cast<int>(start_hop) - 1; hop < last_hop; hop++) {
-        set_hop_field(hop, LowLatencyFields::WRITE_AND_FORWARD);
-    }
-
-    // 3. Tail: Write Only (only if we have a valid last hop)
-    if (last_hop >= 0) [[likely]] {
-        set_hop_field(last_hop, LowLatencyFields::WRITE_ONLY);
+        if (last < forward_end && (last_hop < first || last_hop > last)) {
+            buffer[w] = LowLatencyFields::FWD_ONLY_FIELD;
+            continue;
+        }
+        // The fields of this word's hops before `hop`.
+        auto fields_before = [first](int hop) -> uint32_t {
+            const int n = hop - first;
+            return n <= 0 ? 0u
+                   : n >= static_cast<int>(LowLatencyFields::BASE_HOPS)
+                       ? ~0u
+                       : (1u << (n * LowLatencyFields::FIELD_WIDTH)) - 1u;
+        };
+        const uint32_t forward = fields_before(forward_end);
+        // WRITE_AND_FORWARD is both bits of each field
+        uint32_t word = (LowLatencyFields::FWD_ONLY_FIELD & forward) | (fields_before(last_hop) & ~forward);
+        if (last_hop >= first && last_hop <= last) {
+            word |= LowLatencyFields::WRITE_ONLY
+                    << (static_cast<uint32_t>(last_hop - first) * LowLatencyFields::FIELD_WIDTH);
+        }
+        buffer[w] = word;
     }
 }
 

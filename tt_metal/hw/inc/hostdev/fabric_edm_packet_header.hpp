@@ -1069,8 +1069,7 @@ struct LowLatencyRoutingFieldsT {
         }
         return result;
     }
-
-} __attribute__((packed));
+};
 
 // Partial specialization for 16-hop mode
 template <>
@@ -1095,7 +1094,13 @@ struct LowLatencyRoutingFieldsT<0> {
         result.value = buffer[0];
         return result;
     }
-} __attribute__((packed));
+};
+// Whole words, word-aligned: not packed, so a header's routing words are written and read as words. A packed type has
+// alignment 1, and a volatile store to it is a byte load and a byte store per byte, in L1.
+static_assert(
+    alignof(LowLatencyRoutingFieldsT<0>) == alignof(uint32_t) &&
+    alignof(LowLatencyRoutingFieldsT<3>) == alignof(uint32_t));
+static_assert(sizeof(LowLatencyRoutingFieldsT<0>) == 4 && sizeof(LowLatencyRoutingFieldsT<3>) == 16);
 
 // Temporary template function used to restrict sparse multicast to 1D LowLatency Packet headers with ExtensionWords = 0
 // Sparse multicast has not yet been implemented for ExtensionWords > 0
