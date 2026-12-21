@@ -5,7 +5,6 @@
 
 import ttnn
 
-from .attention import DEPTH, run_workers
 from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
 from .index_query import TtV41IndexQuery
@@ -43,12 +42,7 @@ class History:
             gathered = ttnn.all_gather(row, dim=2, cluster_axis=0)
             if dst is self.keys:
                 current_keys = gathered
-            run_workers(
-                "history.cpp",
-                [metadata, gathered, dst, live],
-                [self.slots, self.capacity, self.ratio, 2 * dst.shape[-1]],
-                16448,
-            )
+            ttnn.experimental.deepseek_prefill.stage_flash_history(metadata, gathered, dst, live)
         return current_keys
 
 
@@ -83,18 +77,7 @@ class PairSource:
         scores = ttnn.experimental.indexer_score_dsa(
             q, keys, weights, chunk_start_idx=capacity, key_compression_ratio=1
         )
-        if (
-            tuple(scores.shape) != (1, 1, 160, capacity + 5120)
-            or scores.layout != ttnn.ROW_MAJOR_LAYOUT
-            or scores.dtype != ttnn.bfloat16
-        ):
-            raise ValueError("Expected row-major BF16 pair scores for all 160 local queries")
-        run_workers(
-            "select_pairs.cpp",
-            [metadata, scores, self.selected],
-            [capacity, self.history.slots * DEPTH],
-            2 * capacity + 3648,
-        )
+        ttnn.experimental.deepseek_prefill.select_flash_pairs(metadata, scores, self.selected, self.history.slots)
 
     def extend(self, table):
         return ttnn.concat([table, self.history.active_kv], dim=2), self.selected

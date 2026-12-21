@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, run_workers
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History
 
 
@@ -44,7 +44,7 @@ def test_pair_history(mesh_device):
 
     def run():
         cache.write(x, x[..., :128], meta)
-        run_workers("select_pairs.cpp", [meta, scores, indices], [5120, 2 * DEPTH], 2 * 5120 + 3648)
+        ttnn.experimental.deepseek_prefill.select_flash_pairs(meta, scores, indices, 2)
 
     for _ in range(2):
         run()

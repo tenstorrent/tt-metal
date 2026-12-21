@@ -1,0 +1,48 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#pragma once
+
+#include <optional>
+#include "ttnn/tensor/tensor.hpp"
+
+namespace ttnn::operations::experimental::deepseek_prefill {
+
+// All buffers are caller-owned. Each operation consumes one validated device record
+// [slot, start, end] on an 8x4 mesh and writes the indicated outputs in place.
+
+// Restore rotated input groups and update history, local IDs, positions, prefix, compute record and expert span in
+// place.
+Tensor prepare_flash_input(
+    const Tensor& groups,
+    const Tensor& record,
+    const Tensor& history,
+    const Tensor& tokens,
+    const Tensor& positions,
+    const Tensor& preceding,
+    const Tensor& compute_record,
+    const Tensor& committed,
+    const Tensor& expert_span,
+    bool serving);
+
+// Update the selected 5248-row BF16 ring and write local causal indices.
+Tensor update_flash_window(const Tensor& record, const Tensor& values, const Tensor& ring, const Tensor& indices);
+
+// Update the requested slot and stage its BF16 KV or index prefix.
+Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active);
+
+// Write local attention indices in window order then pair-position order.
+Tensor select_flash_pairs(const Tensor& record, const Tensor& scores, const Tensor& indices, uint32_t slots);
+
+// Write decoder snapshots or striped KV and FP8 index records to caller-owned pages.
+Tensor publish_flash_cache(
+    const Tensor& record,
+    const Tensor& values,
+    const Tensor& pages,
+    uint32_t capacity,
+    uint32_t layer,
+    bool snapshot,
+    std::optional<Tensor> scales);
+
+}  // namespace ttnn::operations::experimental::deepseek_prefill

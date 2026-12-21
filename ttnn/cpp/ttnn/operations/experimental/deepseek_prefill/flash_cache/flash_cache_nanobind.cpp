@@ -1,0 +1,65 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "flash_cache_nanobind.hpp"
+#include "flash_cache.hpp"
+#include <nanobind/stl/optional.h>
+#include "ttnn-nanobind/bind_function.hpp"
+
+namespace ttnn::operations::experimental::deepseek_prefill::detail {
+
+void bind_flash_cache(nb::module_& mod) {
+    ttnn::bind_function<"prepare_flash_input", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Restore rotated input groups and update history, local IDs, positions, prefix, compute record and expert span "
+        "in place.",
+        &prepare_flash_input,
+        nb::arg("groups").noconvert(),
+        nb::arg("record").noconvert(),
+        nb::arg("history").noconvert(),
+        nb::arg("tokens").noconvert(),
+        nb::arg("positions").noconvert(),
+        nb::arg("preceding").noconvert(),
+        nb::arg("compute_record").noconvert(),
+        nb::arg("committed").noconvert(),
+        nb::arg("expert_span").noconvert(),
+        nb::arg("serving"));
+    ttnn::bind_function<"update_flash_window", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Update the selected 5248-row BF16 ring and write local causal indices.",
+        &update_flash_window,
+        nb::arg("record").noconvert(),
+        nb::arg("values").noconvert(),
+        nb::arg("ring").noconvert(),
+        nb::arg("indices").noconvert());
+    ttnn::bind_function<"stage_flash_history", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Update the requested slot and stage its BF16 KV or index prefix.",
+        &stage_flash_history,
+        nb::arg("record").noconvert(),
+        nb::arg("values").noconvert(),
+        nb::arg("storage").noconvert(),
+        nb::arg("active").noconvert());
+    ttnn::bind_function<"select_flash_pairs", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Write local attention indices in window order then pair-position order.",
+        &select_flash_pairs,
+        nb::arg("record").noconvert(),
+        nb::arg("scores").noconvert(),
+        nb::arg("indices").noconvert(),
+        nb::arg("slots"));
+    ttnn::bind_function<"publish_flash_cache", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        "Write decoder snapshots or striped KV and FP8 index records to caller-owned pages.",
+        &publish_flash_cache,
+        nb::arg("record").noconvert(),
+        nb::arg("values").noconvert(),
+        nb::arg("pages").noconvert(),
+        nb::arg("capacity"),
+        nb::arg("layer"),
+        nb::arg("snapshot"),
+        nb::arg("scales") = nb::none());
+}
+
+}  // namespace ttnn::operations::experimental::deepseek_prefill::detail

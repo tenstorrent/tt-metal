@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-#include "../../tt/deepseek_v41/select_pairs.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/flash_cache/device/kernels/dataflow/select_pairs.hpp"
 
 #include <algorithm>
 #include <array>

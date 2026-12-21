@@ -115,6 +115,7 @@
 #include "ttnn/operations/experimental/deepseek_prefill/insert/insert_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/moe_grouped_topk/moe_grouped_topk_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/moe_hash_gate/moe_hash_gate_nanobind.hpp"
+#include "ttnn/operations/experimental/deepseek_prefill/flash_cache/flash_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/update_padded_kv_cache/update_padded_kv_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/zero_padded_kv_cache/zero_padded_kv_cache_nanobind.hpp"
 #include "ttnn/operations/experimental/deepseek_prefill/rotary_embedding_indexed/rotary_embedding_indexed_nanobind.hpp"
@@ -265,6 +266,7 @@ void py_module(nb::module_& mod) {
     deepseek_prefill::detail::bind_hybrid_routed_expert_ffn(mod);
     deepseek_prefill::detail::bind_extract(mod);
     deepseek_prefill::detail::bind_insert(mod);
+    deepseek_prefill::detail::bind_flash_cache(mod);
     deepseek_prefill::detail::bind_update_padded_kv_cache(mod);
     deepseek_prefill::detail::bind_zero_padded_kv_cache(mod);
     deepseek_prefill::detail::bind_rotary_embedding_indexed(mod);

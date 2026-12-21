@@ -12,7 +12,8 @@ constexpr uint32_t layer = get_compile_time_arg_val(4);
 constexpr bool snapshot = get_compile_time_arg_val(5);
 constexpr bool index_key = bytes == 192;
 constexpr uint32_t rows = 32 / ratio;
-constexpr auto meta_args = TensorAccessorArgs<6>();
+constexpr uint32_t slots = get_compile_time_arg_val(6);
+constexpr auto meta_args = TensorAccessorArgs<7>();
 constexpr auto src_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto dst_args = TensorAccessorArgs<src_args.next_compile_time_args_offset()>();
 constexpr auto scale_args = TensorAccessorArgs<dst_args.next_compile_time_args_offset()>();
@@ -28,6 +29,9 @@ void kernel_main() {
     noc_async_read(meta.get_noc_addr(0), buf, 12);
     noc_async_read_barrier();
     const uint32_t slot = data[0], start = data[1], end = data[2] / 64 * 64;
+    if (slot >= slots || start % 32 || start > capacity - 5120 || end > start + 5120) {
+        return;
+    }
     const uint32_t base = (slot * layers + layer) * (snapshot ? 4 : capacity / 1024);
     if constexpr (snapshot) {
         // Four 32-row pages in the decoder's modulo-128 order on every chip.

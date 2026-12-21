@@ -8,7 +8,6 @@ import socket
 import ttnn
 from models.demos.common.prefill.adapter import KvCaches
 
-from .attention import run_workers
 from .schedule import RECORDS, SlotState
 
 
@@ -89,9 +88,8 @@ class ServedCache(KvCaches):
 
     def _write(self, cid, layer, metadata, src, scale=None):
         r = RECORDS[cid]
-        args = [self.max_seq_len, r.ratio, r.row_bytes, len(r.layers), r.layers.index(layer), int(r.snapshot)]
-        run_workers(
-            "publish.cpp", [metadata, src, self.buffers[cid], scale if scale is not None else metadata], args, 1088
+        ttnn.experimental.deepseek_prefill.publish_flash_cache(
+            metadata, src, self.buffers[cid], self.max_seq_len, r.layers.index(layer), r.snapshot, scale
         )
 
     def window(self, layer, metadata, ring):
