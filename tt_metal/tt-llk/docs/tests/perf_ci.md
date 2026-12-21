@@ -139,7 +139,7 @@ Stage 2 runs inside each measuring leg, after the leg has uploaded its stage-1 d
 3. measures the regressed tests at every code position on the head, then on the base,
 4. writes `stage2.json` with the outcome of each regression.
 
-It stops measuring 5 minutes before the leg timeout. Whatever it did not measure is `unmeasured`. If the base pins a different SFPI version than the head, stage 2 does not run in that leg, and the gate counts the leg as missing.
+It stops measuring 5 minutes before the leg timeout. Whatever it did not measure is `unmeasured`. If the base pins a different SFPI version than the head, each side builds with the version it pins: the base's is installed into the base tree first, and the leg counts as missing if that install fails.
 
 The gate job (`llk-perf-gate-impl.yaml`) then collects the stage-2 results of every leg (`placement_check.py gate`). When stage 1 found regressions, stage 2 decides the verdict, and it blocks if:
 - an outcome is `regression`, `review` or `unmeasured`,
