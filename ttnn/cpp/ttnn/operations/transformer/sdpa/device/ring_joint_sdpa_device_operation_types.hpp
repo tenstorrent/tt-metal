@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <functional>
 #include <optional>
 #include <tuple>
@@ -198,6 +199,10 @@ struct RingJointSDPAInputs {
     // Global real-token count (metadata path only); attention stops at the tile holding the last real token.
     std::optional<Tensor> kv_valid_end;
 
+    // Paged KV (metadata path only): int32 [slots, max_blocks] DRAM table. K/V are then block pools
+    // [pool_blocks * kv_cache_num_layers, heads, block_rows, D]; slot s reads logical block b from row s, entry b.
+    std::optional<Tensor> page_table;
+
     bool has_metadata() const { return slot_id.has_value() && kv_actual_isl.has_value(); }
 
     bool has_logical_n_tensor() const { return logical_n_tensor.has_value(); }
@@ -206,9 +211,29 @@ struct RingJointSDPAInputs {
 
     bool has_kv_valid_end() const { return kv_valid_end.has_value(); }
 
+    bool has_page_table() const { return page_table.has_value(); }
+
+    // Rows of one pool block (the pool's sequence dim); the whole cache when unpaged.
+    uint32_t kv_block_rows() const { return static_cast<uint32_t>(input_k.logical_shape()[2]); }
+
     // Chunked-prefill is signalled implicitly by Q being shorter than the per-device K shard:
     // Q is the latest slab, K is the populated prefix from chunk 0 through the current chunk.
-    uint32_t local_kv_seq_len() const { return static_cast<uint32_t>(input_k.logical_shape()[2]); }
+    // A paged slot's shard spans max_blocks pool blocks.
+    uint32_t local_kv_seq_len() const {
+        return has_page_table() ? static_cast<uint32_t>(page_table->logical_shape()[-1]) * kv_block_rows()
+                                : kv_block_rows();
+    }
+
+    // Logical cache batch the (slot, layer) fold indexes: table rows times layers when paged.
+    uint32_t kv_cache_batch_extent(uint32_t kv_cache_num_layers) const {
+        if (has_page_table()) {
+            return static_cast<uint32_t>(page_table->logical_shape()[0]) * kv_cache_num_layers;
+        }
+        return std::min(
+            static_cast<uint32_t>(input_k.logical_shape()[0]),
+            input_v.has_value() ? static_cast<uint32_t>(input_v->logical_shape()[0])
+                                : static_cast<uint32_t>(input_k.logical_shape()[0]));
+    }
 
     // Split KV is block-cyclic from depth one, even when local K is shorter than Q.
     bool is_chunked(uint32_t kv_stripe_split = 1) const {

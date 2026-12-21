@@ -9,6 +9,7 @@
 #include "api/dataflow/endpoints.h"
 #include "api/core_local_mem.h"
 #include "dataflow_common.hpp"
+#include "paged_kv_pool.hpp"
 #include "chunked_prefill_utils.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_mla_packing_plan.hpp"
 #include "ring_joint_kv_pad_derivation.hpp"
@@ -375,8 +376,18 @@ void kernel_main() {
     constexpr uint32_t logical_l_args_offset =
         has_logical_length_tensor ? logical_n_args.next_compile_time_args_offset() : logical_n_args_offset;
     constexpr auto logical_l_args = TensorAccessorArgs<logical_l_args_offset>();
-    constexpr uint32_t chains_base_offset =
+    constexpr uint32_t post_logical_length_args_offset =
         has_logical_length_tensor ? logical_l_args.next_compile_time_args_offset() : post_meta_args_offset;
+    // Paged KV: local K/V are block pools read through the slot's page-table row.
+    constexpr uint32_t paged_kv_block_t = get_named_compile_time_arg_val("paged_kv_block_t");
+    constexpr bool paged_kv = paged_kv_block_t > 0;
+    constexpr uint32_t paged_kv_pool_blocks = get_named_compile_time_arg_val("paged_kv_pool_blocks");
+    constexpr uint32_t cb_page_table = get_named_compile_time_arg_val("cb_page_table");
+    static_assert(!paged_kv || (slot_from_metadata && !has_sliding_window), "paged KV: metadata path, global only");
+    constexpr uint32_t page_table_args_offset = paged_kv ? post_logical_length_args_offset : kFirstAccessorArgOffset;
+    constexpr auto page_table_args = TensorAccessorArgs<page_table_args_offset>();
+    constexpr uint32_t chains_base_offset =
+        paged_kv ? page_table_args.next_compile_time_args_offset() : post_logical_length_args_offset;
 
     const ring_joint::LocalNGeometry local_n =
         dynamic_local_n ? ring_joint::derive_local_n_geometry(
@@ -569,6 +580,9 @@ void kernel_main() {
     // follows the metadata block.
     static_assert(!has_kv_valid_end || !has_logical_length_tensor);
     [[maybe_unused]] constexpr uint32_t kv_valid_end_common_arg = logical_length_common_arg_base;
+    // Paged KV: table address and row bytes follow the logical-length pair and kv_valid_end.
+    [[maybe_unused]] constexpr uint32_t page_table_common_arg =
+        logical_length_common_arg_base + (has_logical_length_tensor ? 2 : 0) + (has_kv_valid_end ? 1 : 0);
 
     [[maybe_unused]] uint32_t global_n_partial_col_live = 0;
     [[maybe_unused]] uint32_t joint_l_partial_col_live = 0;
@@ -831,14 +845,47 @@ void kernel_main() {
     const auto joint_q_input_tile_logical = TensorTileShape(B, NH, Lt_local, DHt);
 
     const auto q_generator = PaddedAddrGenerator(q_reader, input_q_tile_logical);
-    const auto local_k_generator = PaddedAddrGenerator(local_k_reader, input_k_tile_logical);
+    // Paged KV: one row read serves K and V; reads split at block edges.
+    [[maybe_unused]] paged_kv::BlockMap k_block_map{};
+    if constexpr (paged_kv) {
+        const uint32_t num_layers = get_common_arg_val<uint32_t>(metadata_common_arg_base + 1);
+        k_block_map = paged_kv::read_block_map(
+            Noc{},
+            cb_page_table,
+            kv_cache_batch_idx / num_layers,
+            page_table_args,
+            get_common_arg_val<uint32_t>(page_table_common_arg),
+            get_common_arg_val<uint32_t>(page_table_common_arg + 1),
+            get_common_arg_val<uint32_t>(metadata_common_arg_base + 2),
+            num_layers,
+            paged_kv_pool_blocks,
+            paged_kv_block_t,
+            NHK,
+            k_row_Wt);
+    }
+    const auto local_k_generator = [&]() {
+        if constexpr (paged_kv) {
+            return paged_kv::PagedAddrGenerator(local_k_reader, k_block_map, kv_local_padded_Nt);
+        } else {
+            return PaddedAddrGenerator(local_k_reader, input_k_tile_logical);
+        }
+    }();
     const auto gathered_k_generator = PaddedAddrGenerator(gathered_k_reader, gathered_k_input_tile_logical);
     const auto local_v_reader = TensorAccessor(v_args, v_addr);
     const auto input_v_tile_logical = TensorTileShape(kv_batch_dim, NHV, kv_local_padded_Nt, v_row_Wt);
     const auto gathered_v_reader = TensorAccessor(gathered_v_args, gathered_v_addr);
     const auto gathered_v_input_tile_logical =
         TensorTileShape(gathered_kv_batch_dim, NHV, gathered_padded_Nt, v_row_Wt);
-    const auto local_v_generator = PaddedAddrGenerator(local_v_reader, input_v_tile_logical);
+    const auto local_v_generator = [&]() {
+        if constexpr (paged_kv) {
+            paged_kv::BlockMap v_block_map = k_block_map;
+            v_block_map.heads = NHV;
+            v_block_map.Wt = v_row_Wt;
+            return paged_kv::PagedAddrGenerator(local_v_reader, v_block_map, kv_local_padded_Nt);
+        } else {
+            return PaddedAddrGenerator(local_v_reader, input_v_tile_logical);
+        }
+    }();
     const auto gathered_v_generator = PaddedAddrGenerator(gathered_v_reader, gathered_v_input_tile_logical);
     [[maybe_unused]] const auto v_generators =
         VSourceGenerators<decltype(local_v_generator), decltype(gathered_v_generator)>{

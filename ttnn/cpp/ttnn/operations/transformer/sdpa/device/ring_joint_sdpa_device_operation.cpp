@@ -253,6 +253,47 @@ void validate_metadata_tensors(const RingJointSDPAInputs& tensor_args, uint32_t 
     }
 }
 
+// Paged KV: the indexed metadata path over block pools, global attention only.
+void validate_paged_kv_cache(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
+    if (!tensor_args.has_page_table()) {
+        return;
+    }
+    const Tensor& page_table = tensor_args.page_table.value();
+    TT_FATAL(tensor_args.has_metadata(), "page_table needs the slot_id / kv_actual_isl_tensor metadata path");
+    TT_FATAL(
+        !args.has_sliding_window() && !args.circular_kv_cache,
+        "page_table pages global attention only (no sliding window, no circular cache)");
+    TT_FATAL(!args.dynamic_local_n, "page_table does not support dynamic_local_n");
+    TT_FATAL(page_table.storage_type() == StorageType::DEVICE, "page_table must be on device");
+    TT_FATAL(page_table.is_allocated(), "page_table must be allocated on device");
+    TT_FATAL(page_table.device() == tensor_args.input_q.device(), "page_table must be on the same device as Q");
+    TT_FATAL(page_table.dtype() == DataType::INT32, "page_table must be int32");
+    TT_FATAL(page_table.layout() == Layout::ROW_MAJOR, "page_table must be row major");
+    TT_FATAL(
+        page_table.memory_config().buffer_type() == tt::tt_metal::BufferType::DRAM &&
+            page_table.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
+        "page_table must be DRAM interleaved");
+    TT_FATAL(page_table.logical_shape().rank() == 2, "page_table must be [slots, max_blocks]");
+    TT_FATAL(
+        page_table.mesh_buffer().aligned_page_size() % 32 == 0,
+        "page table page size in bytes must be a multiple of 32 due to address alignment");
+    const auto& k_shape = tensor_args.input_k.logical_shape();
+    TT_FATAL(k_shape[2] % tt::constants::TILE_HEIGHT == 0, "pool block rows ({}) must be tile aligned", k_shape[2]);
+    TT_FATAL(
+        k_shape[0] % args.kv_cache_num_layers == 0,
+        "pool batch ({}) must hold whole blocks of kv_cache_num_layers={}",
+        k_shape[0],
+        args.kv_cache_num_layers);
+    if (tensor_args.input_v.has_value()) {
+        const auto& v_shape = tensor_args.input_v->logical_shape();
+        TT_FATAL(
+            v_shape[0] == k_shape[0] && v_shape[2] == k_shape[2],
+            "K and V pools must have the same blocks; got K {} and V {}",
+            k_shape,
+            v_shape);
+    }
+}
+
 // Everything the program hash does not key, so it runs on every dispatch (miss and hit): the host scalars
 // kv_cache_batch_idx / logical_n / kv_actual_isl, the host/tensor exclusivity, and the (user, layer) fold bounds.
 void validate_runtime_patched_scalars(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
@@ -470,6 +511,7 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
     const auto& gathered_input_tensor_k = tensor_args.gathered_k;
 
     validate_metadata_tensors(tensor_args, args.kv_stripe_split);
+    validate_paged_kv_cache(args, tensor_args);
 
     // The sliding-window halo and the per-device slab checks below divide by the chunk sizes.
     TT_FATAL(
@@ -1358,6 +1400,7 @@ ttsl::hash::hash_t RingJointSDPADeviceOperation::compute_program_hash(
         optional_spec(tensor_args.logical_n_tensor),
         optional_spec(tensor_args.logical_l_tensor),
         optional_spec(tensor_args.kv_valid_end),
+        optional_spec(tensor_args.page_table),
         // The layer fold is baked into kernel runtime args only on the metadata path; the host path re-patches
         // the folded index per dispatch, so keying the factors there would only multiply programs per layer.
         tensor_args.has_metadata() ? args.kv_cache_num_layers : 0u,
@@ -1506,7 +1549,8 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
     const std::optional<ttnn::Tensor>& logical_n_tensor,
     const std::optional<ttnn::Tensor>& logical_l_tensor,
     const std::optional<ttnn::Tensor>& kv_valid_end_tensor,
-    const bool dynamic_local_n) {
+    const bool dynamic_local_n,
+    const std::optional<ttnn::Tensor>& page_table) {
     using OperationType = ttnn::prim::RingJointSDPADeviceOperation;
 
     ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
@@ -1753,7 +1797,8 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
         .kv_actual_isl = kv_actual_isl_tensor,
         .logical_n_tensor = logical_n_tensor,
         .logical_l_tensor = logical_l_tensor,
-        .kv_valid_end = kv_valid_end_tensor};
+        .kv_valid_end = kv_valid_end_tensor,
+        .page_table = page_table};
 
     return ttnn::device_operation::launch<OperationType>(operation_attributes, tensor_args);
 }

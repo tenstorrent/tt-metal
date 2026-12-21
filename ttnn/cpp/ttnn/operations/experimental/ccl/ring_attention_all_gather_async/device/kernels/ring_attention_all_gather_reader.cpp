@@ -11,6 +11,7 @@
 #include "cpp/ttnn/operations/ccl/kernel_common/worker_sync_utils.hpp"
 #include "cpp/ttnn/operations/ccl/ccl_host_types.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/metadata_scalar_read.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/paged_kv_pool.hpp"
 #include "ring_attention_all_gather_metadata.hpp"
 #include "ring_attention_rank_mapping.hpp"
 #include "ring_attention_prefetch_utils.hpp"
@@ -79,6 +80,12 @@ constexpr bool partial_readiness_enabled = get_compile_time_arg_val(kPartialRead
 constexpr bool output_bank_owned_schedule = get_compile_time_arg_val(kOutputBankOwnedSchedule);
 constexpr uint32_t num_dram_banks = get_compile_time_arg_val(kNumDramBanks);
 constexpr bool has_slot_metadata = get_compile_time_arg_val(kHasSlotMetadata);
+// Paged KV: block rows in tiles, 0 when the inputs are plain caches.
+constexpr uint32_t paged_kv_block_t = get_named_compile_time_arg_val("paged_kv_block_t");
+constexpr bool paged_kv = paged_kv_block_t > 0;
+constexpr uint32_t paged_kv_pool_blocks = get_named_compile_time_arg_val("paged_kv_pool_blocks");
+constexpr uint32_t cb_page_table = get_named_compile_time_arg_val("cb_page_table");
+static_assert(!paged_kv || has_slot_metadata, "a paged gather reads its slot from metadata");
 
 static_assert(!partial_readiness_enabled || num_inputs == 1, "partial readiness requires one gathered input");
 static_assert(
@@ -90,14 +97,15 @@ static_assert(
 // CB depth must be >= 2 * prefetch_packets * packet_size_in_pages (see program_factory cb_num_pages).
 constexpr uint32_t prefetch_packets = get_compile_time_arg_val(kPrefetchPackets);
 
-template <bool physically_contiguous, typename Accessor>
+// page_of maps a page offset within the slice to its accessor page.
+template <bool physically_contiguous, typename Accessor, typename PageOf>
 FORCE_INLINE void prefetch_bank_owned_slices(
     const Noc& noc,
     CircularBuffer& cb_output,
     uint32_t cb_fifo_limit,
     uint32_t cb_fifo_size,
     const Accessor& accessor,
-    uint32_t accessor_page_base,
+    const PageOf& page_of,
     uint32_t output_page_base,
     uint32_t valid_pages,
     uint32_t first_bank,
@@ -107,14 +115,20 @@ FORCE_INLINE void prefetch_bank_owned_slices(
     const auto next_packet = [&](uint32_t& pages_to_read) {
         uint32_t first_page_offset = 0;
         schedule.next_packet(first_page_offset, pages_to_read);
-        return accessor_page_base + first_page_offset;
+        return first_page_offset;
     };
     if constexpr (physically_contiguous) {
         prefetch_batch_read_physically_contiguous_packets<
             input_tensor_page_size,
             packet_size_in_pages,
             prefetch_packets>(
-            noc, cb_output, schedule.packets_remaining, cb_fifo_limit, cb_fifo_size, accessor, next_packet);
+            noc,
+            cb_output,
+            schedule.packets_remaining,
+            cb_fifo_limit,
+            cb_fifo_size,
+            accessor,
+            [&](uint32_t& pages_to_read) { return page_of(next_packet(pages_to_read)); });
     } else {
         prefetch_batch_read_packets<input_tensor_page_size, packet_size_in_pages, prefetch_packets>(
             noc,
@@ -124,7 +138,9 @@ FORCE_INLINE void prefetch_bank_owned_slices(
             cb_fifo_size,
             accessor,
             next_packet,
-            [](uint32_t first_page_id, uint32_t page) { return first_page_id + page * num_dram_banks; });
+            [&](uint32_t first_page_offset, uint32_t page) {
+                return page_of(first_page_offset + page * num_dram_banks);
+            });
     }
 }
 
@@ -170,6 +186,8 @@ void kernel_main() {
     // Phase-1 input page base: nonzero only for single-slot gather (skip to the sliced input slot).
     // The slice is always emitted into output slot 0, whatever the output batch size.
     std::array<uint32_t, num_inputs> input_batch_base;
+    // Paged KV: each input's slot row, bound to its layer.
+    [[maybe_unused]] std::array<paged_kv::BlockMap, num_inputs> block_maps{};
 
     for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
         input_tensor_Wt[input_idx] = get_arg_val<uint32_t>(arg_idx++);
@@ -206,6 +224,12 @@ void kernel_main() {
         const uint32_t chunk_local_tiles = get_arg_val<uint32_t>(arg_idx++);
         const uint32_t kv_cache_num_layers = get_arg_val<uint32_t>(arg_idx++);
         const uint32_t kv_cache_layer_idx = get_arg_val<uint32_t>(arg_idx++);
+        [[maybe_unused]] uint32_t page_table_addr = 0;
+        [[maybe_unused]] uint32_t page_table_stick_size = 0;
+        if constexpr (paged_kv) {
+            page_table_addr = get_arg_val<uint32_t>(arg_idx++);
+            page_table_stick_size = get_arg_val<uint32_t>(arg_idx++);
+        }
         Noc meta_noc;
         // Use the data CB as temporary metadata scratch. It is empty at this point and avoids
         // a separate tiny-CB read race on the all-gather worker cores.
@@ -220,8 +244,25 @@ void kernel_main() {
             for (uint32_t input_idx = 0; input_idx < num_inputs; input_idx++) {
                 const uint32_t cache_batch_idx = trace_metadata::bounded_cache_batch_idx(
                     slot_id, kv_cache_num_layers, kv_cache_layer_idx, input_cache_batch_extent[input_idx]);
-                input_batch_base[input_idx] = cache_batch_idx * input_batch_head_count[input_idx] *
-                                              input_tensor_Ht[input_idx] * input_tensor_Wt[input_idx];
+                if constexpr (paged_kv) {
+                    constexpr auto page_table_args = TensorAccessorArgs<kv_meta_args.next_compile_time_args_offset()>();
+                    block_maps[input_idx] = paged_kv::read_block_map(
+                        meta_noc,
+                        cb_page_table,
+                        cache_batch_idx / kv_cache_num_layers,
+                        page_table_args,
+                        page_table_addr,
+                        page_table_stick_size,
+                        kv_cache_layer_idx,
+                        kv_cache_num_layers,
+                        paged_kv_pool_blocks,
+                        paged_kv_block_t,
+                        input_batch_head_count[input_idx],
+                        input_tensor_Wt[input_idx]);
+                } else {
+                    input_batch_base[input_idx] = cache_batch_idx * input_batch_head_count[input_idx] *
+                                                  input_tensor_Ht[input_idx] * input_tensor_Wt[input_idx];
+                }
             }
         }
         const uint32_t kv_actual = trace_metadata::read_metadata_scalar_u32(
@@ -263,6 +304,13 @@ void kernel_main() {
         if constexpr (output_bank_owned_schedule) {
             for (uint32_t bh_idx = 0; bh_idx < input_batch_head_count[input_idx]; ++bh_idx) {
                 const uint32_t input_page_base = input_batch_base[input_idx] + bh_idx * input_pages_per_batch_head;
+                const auto input_page_of = [&](uint32_t offset) {
+                    if constexpr (paged_kv) {
+                        return block_maps[input_idx].page(bh_idx, offset);
+                    } else {
+                        return input_page_base + offset;
+                    }
+                };
                 const uint32_t output_page_base =
                     bh_idx * output_pages_per_batch_head + my_tensor_rank * input_pages_per_batch_head;
                 if constexpr (partial_readiness_enabled) {
@@ -274,7 +322,7 @@ void kernel_main() {
                         cb_fifo_limit,
                         cb_fifo_size,
                         input_tensor_addrgens[input_idx],
-                        input_page_base,
+                        input_page_of,
                         output_page_base,
                         first_pages,
                         worker_link[input_idx],
@@ -285,7 +333,7 @@ void kernel_main() {
                         cb_fifo_limit,
                         cb_fifo_size,
                         input_tensor_addrgens[input_idx],
-                        input_page_base + first_pages,
+                        [&](uint32_t offset) { return input_page_of(first_pages + offset); },
                         output_page_base + first_pages,
                         input_valid_pages[input_idx] - first_pages,
                         worker_link[input_idx],
@@ -297,7 +345,7 @@ void kernel_main() {
                         cb_fifo_limit,
                         cb_fifo_size,
                         input_tensor_addrgens[input_idx],
-                        input_page_base,
+                        input_page_of,
                         output_page_base,
                         input_valid_pages[input_idx],
                         worker_link[input_idx],
@@ -322,7 +370,13 @@ void kernel_main() {
                     cb_fifo_limit,
                     cb_fifo_size,
                     input_tensor_addrgens[input_idx],
-                    [&](uint32_t tr) { return input_page_base + tr; });
+                    [&](uint32_t tr) {
+                        if constexpr (paged_kv) {
+                            return block_maps[input_idx].page(bh_idx, tr);
+                        } else {
+                            return input_page_base + tr;
+                        }
+                    });
                 tiles_read = input_tile_id_start[input_idx];
                 tiles_to_read = input_tile_id_end[input_idx];
                 input_page_base += input_pages_per_batch_head;
@@ -437,7 +491,7 @@ void kernel_main() {
                                 cb_fifo_limit,
                                 cb_fifo_size,
                                 output_tensor_addrgens[input_idx],
-                                output_page_base,
+                                [&](uint32_t offset) { return output_page_base + offset; },
                                 output_page_base,
                                 first_pages,
                                 first_bank,
@@ -448,7 +502,7 @@ void kernel_main() {
                                 cb_fifo_limit,
                                 cb_fifo_size,
                                 output_tensor_addrgens[input_idx],
-                                output_page_base + first_pages,
+                                [&](uint32_t offset) { return output_page_base + first_pages + offset; },
                                 output_page_base + first_pages,
                                 input_valid_pages[input_idx] - first_pages,
                                 first_bank,
@@ -460,7 +514,7 @@ void kernel_main() {
                                 cb_fifo_limit,
                                 cb_fifo_size,
                                 output_tensor_addrgens[input_idx],
-                                output_page_base,
+                                [&](uint32_t offset) { return output_page_base + offset; },
                                 output_page_base,
                                 input_valid_pages[input_idx],
                                 first_bank,

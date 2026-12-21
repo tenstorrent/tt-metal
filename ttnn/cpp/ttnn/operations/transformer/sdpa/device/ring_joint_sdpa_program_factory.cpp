@@ -621,12 +621,12 @@ std::optional<uint32_t> compute_gather_valid_Ht(
         //
         // The device value is authoritative here, so bound to the full per-device K extent and let
         // the on-device recompute do the narrowing.
-        return tensor_args.input_k.padded_shape()[2] / tt::constants::TILE_HEIGHT;
+        return tensor_args.local_kv_seq_len() / tt::constants::TILE_HEIGHT;
     }
     const uint32_t valid_slabs = (static_cast<uint32_t>(args.logical_n) + chunk_global - 1) / chunk_global;
     return std::min(
         valid_slabs * (kv_region / tt::constants::TILE_HEIGHT),
-        tensor_args.input_k.padded_shape()[2] / tt::constants::TILE_HEIGHT);
+        tensor_args.local_kv_seq_len() / tt::constants::TILE_HEIGHT);
 }
 
 std::optional<ring_joint::ChunkedSlidingHaloLayout> build_runtime_halo_layout(
@@ -2270,6 +2270,10 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         TensorAccessorArgs(has_logical_l_tensor ? tensor_args.logical_l_tensor->buffer() : nullptr)
             .append_to(reader_compile_time_args);
     }
+    // Paged KV: the page table's accessor follows the logical-length pair.
+    if (tensor_args.has_page_table()) {
+        TensorAccessorArgs(tensor_args.page_table->buffer()).append_to(reader_compile_time_args);
+    }
 
     /**
      * Create semaphores used for L1-L1 store-and-forward of KV between cores.
@@ -2667,6 +2671,11 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         use_streaming_compute ? allocate_cb(signal_page_size, 1, tt::DataFormat::UInt16) : inactive_cb;
     // Reader-to-compute mailbox for the metadata-derived logical geometry.
     const uint32_t cb_kv_pad_derived = allocate_cb(64, 1, tt::DataFormat::UInt32);
+    // Paged KV: the slot's page-table row, read once by the reader.
+    const uint32_t page_table_stick_size =
+        tensor_args.has_page_table() ? tensor_args.page_table->mesh_buffer().aligned_page_size() : 0;
+    const uint32_t cb_page_table =
+        tensor_args.has_page_table() ? allocate_cb(page_table_stick_size, 1, tt::DataFormat::Int32) : inactive_cb;
 
     const std::vector<uint32_t> cb_compile_time_args = {
         cb_q_in,     cb_k_in,     cb_v_in,         cb_mask_in,       cb_scale_in,     cb_identity_scale_in,
@@ -3347,15 +3356,17 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             reader_common_args.push_back(tensor_args.slot_id->buffer());
             reader_common_args.push_back(args.kv_cache_num_layers);
             reader_common_args.push_back(args.kv_cache_layer_idx);
-            reader_common_args.push_back(std::min(
-                tensor_args.input_k.logical_shape()[0],
-                tensor_args.input_v.has_value() ? tensor_args.input_v->logical_shape()[0]
-                                                : tensor_args.input_k.logical_shape()[0]));
+            reader_common_args.push_back(tensor_args.kv_cache_batch_extent(args.kv_cache_num_layers));
             reader_common_args.push_back(tensor_args.kv_actual_isl->buffer());
         }
         append_logical_length_common_args(reader_common_args);
         if (tensor_args.has_kv_valid_end()) {
             reader_common_args.push_back(tensor_args.kv_valid_end->buffer());
+        }
+        // Validation keeps paged KV off dynamic_local_n, whose word must stay last.
+        if (tensor_args.has_page_table()) {
+            reader_common_args.push_back(tensor_args.page_table->buffer());
+            reader_common_args.push_back(page_table_stick_size);
         }
         if (dynamic_local_n) {
             reader_common_args.push_back(q_local_padded_Nt);
@@ -3430,6 +3441,15 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         "k_row_Wt", input_tensor_k.padded_shape()[3] / tt::constants::TILE_WIDTH);
     reader_kernel.named_compile_time_args.emplace_back(
         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
+    // Paged KV: rows per block in tiles (0 = unpaged), pool blocks and the table row's CB.
+    reader_kernel.named_compile_time_args.emplace_back(
+        "paged_kv_block_t",
+        tensor_args.has_page_table() ? tensor_args.kv_block_rows() / tt::constants::TILE_HEIGHT : 0u);
+    reader_kernel.named_compile_time_args.emplace_back(
+        "paged_kv_pool_blocks",
+        tensor_args.has_page_table() ? input_tensor_k.logical_shape()[0] / args.kv_cache_num_layers : 0u);
+    reader_kernel.named_compile_time_args.emplace_back(
+        "cb_page_table", tensor_args.has_page_table() ? cb_page_table : 0u);
     compute_kernel.defines = kernel_defines;
     compute_kernel.config = ComputeConfigDescriptor{
         .math_fidelity = math_fidelity,
@@ -4025,7 +4045,9 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
             // consumer implements the second-half wait.
             sdpa_fused_op_signaler->split_forwarding_enabled,
             /*partial_readiness_enabled=*/false,
-            rank_mapping);
+            rank_mapping,
+            /*balance=*/nullptr,
+            tensor_args.page_table);
     }
 
     return desc;
