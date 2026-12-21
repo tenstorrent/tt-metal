@@ -74,6 +74,7 @@ from helpers.test_variant_parameters import (
     MATMUL_END_FOLD,
     MATMUL_IN1_ALT,
     MATMUL_LLK_ROW,
+    MATMUL_ONE_TILE_CALLS,
     MATMUL_PHASE_ELIDE,
     MATMUL_ROW_END_FOLD,
     MATMUL_ROW_MOP,
@@ -166,6 +167,7 @@ def test_matmul(
     llk_row=False,
     end_fold=False,
     unpack_ttsync=False,
+    one_tile_calls=False,
 ):
     torch_format = format_dict[formats.output_format]
 
@@ -228,6 +230,7 @@ def test_matmul(
             *([MATMUL_LLK_ROW()] if llk_row else []),
             *([MATMUL_END_FOLD()] if end_fold else []),
             *([MATMUL_UNPACK_TTSYNC()] if unpack_ttsync else []),
+            *([MATMUL_ONE_TILE_CALLS()] if one_tile_calls else []),
             *MATMUL_STREAM_NARROW.for_block(
                 formats,
                 dest_acc,
@@ -439,6 +442,57 @@ def test_matmul_unpack_ttsync_all_combinations(
         rt_dim,
         kt_dim,
         unpack_ttsync=True,
+    )
+
+
+# The direct UNPACR of a 1x1 block (one_tile_calls of _llk_unpack_AB_matmul_, matmul_test.cpp): the 1x1 cells of the test_matmul sweep, over K, against the
+# golden. The next test crosses it with the ttsync unpack.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=ALL_MATH_FIDELITIES,
+    **flat_axes(
+        MATMUL_AXIS_NAMES,
+        [c for c in ALL_MATMUL_COMBINATIONS if c[2] == 1 and c[3] == 1],
+    ),
+)
+def test_matmul_one_tile_calls(
+    math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim
+):
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        one_tile_calls=True,
+    )
+
+
+# The same 1x1 cells with the ttsync unpack (auto_ttsync 1 on the init and the call): the direct UNPACR of a one-tile row follows the row's base
+# address write through the GPRs and WRCFG, so a stale base would show against the golden.
+@pytest.mark.nightly
+@blackhole_only
+@parametrize(
+    math_fidelity=ALL_MATH_FIDELITIES,
+    **flat_axes(
+        MATMUL_AXIS_NAMES,
+        [c for c in ALL_MATMUL_COMBINATIONS if c[2] == 1 and c[3] == 1],
+    ),
+)
+def test_matmul_one_tile_calls_ttsync(
+    math_fidelity, formats, dest_acc, ct_dim, rt_dim, kt_dim
+):
+    test_matmul(
+        math_fidelity,
+        formats,
+        dest_acc,
+        ct_dim,
+        rt_dim,
+        kt_dim,
+        unpack_ttsync=True,
+        one_tile_calls=True,
     )
 
 

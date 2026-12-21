@@ -33,7 +33,7 @@ constexpr std::uint32_t matmul_reuse_dir_k = 0;
 // the DEST capacity of the sync and accumulation mode, which picks the context 1 zmask of Blackhole's unpack as the compute API's unpack does
 static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest_sync, is_fp32_dest_acc_en, ckernel::DstTileShape::Tile32x32>();
 #ifdef ARCH_BLACKHOLE
-#define MATMUL_UNPACK_DEST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, MAX_TILES_DEST, true
+#define MATMUL_UNPACK_DEST_ARGS 0, 0, LLK_UNPACK_AUTO_TTSYNC_OFF, MAX_TILES_DEST
 #else
 #define MATMUL_UNPACK_DEST_ARGS
 #endif
@@ -42,7 +42,7 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 // the kernel and off after it, as the TRISC wrapper does for a kernel of the compute API
 #if defined(ARCH_BLACKHOLE) && defined(MATMUL_UNPACK_TTSYNC)
 #define MATMUL_UNPACK_TTSYNC_ARGS 0, 0, 1
-#define MATMUL_UNPACK_TTSYNC_CALL_ARGS 0, 0, 1, MAX_TILES_DEST, true
+#define MATMUL_UNPACK_TTSYNC_CALL_ARGS 0, 0, 1, MAX_TILES_DEST
 #define MATMUL_TTSYNC_ENABLE()    _llk_unpack_AB_matmul_ttsync_enable_()
 #define MATMUL_TTSYNC_RESTORE()   _llk_unpack_AB_matmul_ttsync_restore_()
 #else
@@ -50,6 +50,19 @@ static constexpr std::uint32_t MAX_TILES_DEST = ckernel::get_dest_max_tiles<dest
 #define MATMUL_UNPACK_TTSYNC_CALL_ARGS MATMUL_UNPACK_DEST_ARGS
 #define MATMUL_TTSYNC_ENABLE()
 #define MATMUL_TTSYNC_RESTORE()
+#endif
+
+// MATMUL_ONE_TILE_CALLS (Blackhole): the call passes one_tile_calls, the direct UNPACR of a 1x1 block (the other arguments are the defaults, and
+// auto_ttsync 1 when MATMUL_UNPACK_TTSYNC is defined too: the direct UNPACR after the row's GPR and WRCFG base write)
+#if defined(ARCH_BLACKHOLE) && defined(MATMUL_ONE_TILE_CALLS)
+#ifdef MATMUL_UNPACK_TTSYNC
+#define MATMUL_ONE_TILE_AUTO_TTSYNC 1
+#else
+#define MATMUL_ONE_TILE_AUTO_TTSYNC LLK_UNPACK_AUTO_TTSYNC_OFF
+#endif
+#define MATMUL_UNPACK_CALL_ARGS 0, 0, MATMUL_ONE_TILE_AUTO_TTSYNC, MAX_TILES_DEST, true, MAX_TILES_DEST, 0, 0, true
+#else
+#define MATMUL_UNPACK_CALL_ARGS MATMUL_UNPACK_TTSYNC_CALL_ARGS
 #endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -117,7 +130,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t j = 0; j < KT_DIM; j++)
                     {
                         // the DEST capacity of the sync and accumulation mode picks the context 1 zmask, as the compute API's unpack does
-                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_TTSYNC_CALL_ARGS>(
+                        _llk_unpack_AB_matmul_<MATMUL_UNPACK_CALL_ARGS>(
                             addr_a,
                             addr_b,
                             j /*tile_index_a*/,
