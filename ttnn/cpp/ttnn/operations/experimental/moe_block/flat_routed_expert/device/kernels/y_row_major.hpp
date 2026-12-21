@@ -219,7 +219,9 @@ struct RowMajorYWriter {
         const uint32_t first_row = schedule.first_row[issue_entry] + entry_row;
         if constexpr (hands_off) {
             const uint32_t lab_t0 = flat_options::lab_prof ? lab_prof::clk() : 0;
-            const UnitIssued unit = issue_handoff_unit(source, first_row, rows);
+            const UnitIssued unit = issue_handoff_unit(
+                source, first_row, rows, tokens_left > 32 ? first_row / 32 + 1 :
+                issue_entry + 1 < schedule.entries ? schedule.first_row[issue_entry + 1] / 32 : 0xFFFFFFFFu);
             if constexpr (flat_options::lab_prof) {
                 const uint32_t lab_t1 = lab_prof::clk();
                 if (unit == UnitIssued::None) {
@@ -309,7 +311,7 @@ private:
     enum class UnitIssued { None, PartOfTile, WholeTile };
 
     // The L1 hand-off of the current row tile's next unit: its next rows while their destinations have granted slots.
-    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows) {
+    UnitIssued issue_handoff_unit(uint32_t source, uint32_t first_row, uint32_t rows, uint32_t next_page) {
         namespace fmt = combine_formats;
         using namespace combine_handoff;
         auto& state = handoff;
@@ -338,11 +340,12 @@ private:
             }
             state.table_cur ^= 1;
             state.cached_table_page = page;
-            // the next page ahead, into the other buffer
-            noc_async_read_set_trid(kTableReadTrid, y_noc);
-            noc_async_read(table.get_noc_addr(page + 1), state.table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
-            noc_async_read_set_trid(0, y_noc);
-            state.table_prefetched = page + 1;
+            if (next_page != 0xFFFFFFFFu) {
+                noc_async_read_set_trid(kTableReadTrid, y_noc);
+                noc_async_read(table.get_noc_addr(next_page), state.table_buf[state.table_cur ^ 1], kTablePageBytes, y_noc);
+                noc_async_read_set_trid(0, y_noc);
+            }
+            state.table_prefetched = next_page;
             if constexpr (flat_options::lab_prof) { lab_y_table += lab_prof::clk() - lab_tt; }
         }
         const uint32_t table_l1 = state.table_buf[state.table_cur];

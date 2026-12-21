@@ -111,7 +111,7 @@ void kernel_main() {
     }
     auto poll_y = [&]() {
         if constexpr (ks > 1) {
-            rs.poll();
+            rs.poll(schedule);
         }
         if constexpr (writes_y) {
             y_writer.issue(schedule);
@@ -153,7 +153,7 @@ void kernel_main() {
         noc_async_read_barrier();
         cb_push_back(in1_cb, count * block_tiles);
         if constexpr (ks > 1) {
-            rs.poll();
+            rs.poll(schedule);
         }
         block += count;
     }
