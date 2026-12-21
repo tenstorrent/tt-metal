@@ -865,10 +865,7 @@ GroupNormDeviceOperation::GroupNormMcastProgramFactory::create_program_artifacts
              ? "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/welford_groupnorm_metal2.cpp"
              : "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/compute/groupnorm.cpp");
 
-    // The legacy API built a compute kernel with no explicit level at O3. On Quasar, groupnorm.cpp at O3 overflows
-    // TRISC0's 0x6000-byte code region (tenstorrent/tt-metal#70589); at O2 it fits.
-    const KernelBuildOptLevel compute_opt_level =
-        device->arch() == tt::ARCH::QUASAR ? KernelBuildOptLevel::O2 : KernelBuildOptLevel::O3;
+    const KernelBuildOptLevel compute_opt_level = groupnorm_compute_opt_level(device->arch());
 
     KernelSpec compute_sender_spec{
         .unique_id = COMPUTE_SENDER,
