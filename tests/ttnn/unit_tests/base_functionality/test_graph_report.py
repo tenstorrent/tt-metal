@@ -5804,6 +5804,67 @@ class TestReportVersion:
         assert report["version"] == ttnn.graph.REPORT_VERSION
 
 
+class TestReportIndexes:
+    """``import_report`` indexes the tables ttnn-visualizer reads by key (ttnn-visualizer#2779)."""
+
+    # Pinned rather than read from ``REPORT_INDEXES_SQL``, so dropping or renaming one fails here.
+    EXPECTED_INDEXES = {
+        ("idx_buffers_operation_address", "buffers"),
+        ("idx_buffers_address_operation", "buffers"),
+        ("idx_buffer_chunks_operation", "buffer_chunks"),
+        ("idx_input_tensors_tensor", "input_tensors"),
+        ("idx_output_tensors_tensor", "output_tensors"),
+        ("idx_device_tensors_tensor", "device_tensors"),
+    }
+
+    @staticmethod
+    def _plan(cursor, query, params=()):
+        return " | ".join(row[-1] for row in cursor.execute(f"EXPLAIN QUERY PLAN {query}", params))
+
+    def test_import_creates_the_indexes(self, tmp_path, single_relu_mock_graph):
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            indexes = set(
+                cursor.execute(
+                    "SELECT name, tbl_name FROM sqlite_master WHERE type = 'index' AND name LIKE 'idx_%'"
+                ).fetchall()
+            )
+        finally:
+            conn.close()
+        assert self.EXPECTED_INDEXES <= indexes
+
+    def test_visualizer_lookups_use_an_index(self, tmp_path, single_relu_mock_graph):
+        """The shapes of ttnn-visualizer's per-request queries search an index rather than scan the table or build
+        a temporary one."""
+        conn, cursor = _import_to_db(_make_report(single_relu_mock_graph), tmp_path)
+        try:
+            chunks = self._plan(cursor, "SELECT * FROM buffer_chunks WHERE operation_id = ? AND rank = ?", (1, 0))
+            next_buffer = self._plan(
+                cursor,
+                "SELECT * FROM buffers WHERE address = ? AND operation_id > ? AND rank = ? ORDER BY operation_id",
+                (0, 1, 0),
+            )
+            # As ttnn-visualizer's ``query_tensors`` joins a tensor to its buffer, through the operations using it.
+            tensor = self._plan(
+                cursor,
+                "SELECT t.tensor_id, b.max_size_per_bank, GROUP_CONCAT(dt.address) FROM tensors t "
+                "LEFT JOIN input_tensors it ON it.tensor_id = t.tensor_id AND it.rank = t.rank "
+                "LEFT JOIN output_tensors ot ON ot.tensor_id = t.tensor_id AND ot.rank = t.rank "
+                "LEFT JOIN buffers b ON b.operation_id = COALESCE(it.operation_id, ot.operation_id) "
+                "AND t.address = b.address AND t.device_id = b.device_id AND b.rank = t.rank "
+                "LEFT JOIN device_tensors dt ON dt.tensor_id = t.tensor_id AND dt.rank = t.rank "
+                "WHERE t.tensor_id IN (?) AND t.rank = ? GROUP BY t.tensor_id, t.rank",
+                (101, 0),
+            )
+        finally:
+            conn.close()
+        assert "idx_buffer_chunks_operation" in chunks
+        assert "idx_buffers_address_operation" in next_buffer
+        for index in ("idx_buffers_operation_address", "idx_output_tensors_tensor", "idx_device_tensors_tensor"):
+            assert index in tensor, tensor
+        assert "AUTOMATIC" not in tensor, tensor
+
+
 class TestBufferChunksSchemaAndAggregation:
     """Schema, version, and per-(op, device, addr, bank, core) aggregation tests
     for the ``buffer_chunks`` table that replaced the legacy ``buffer_pages``.

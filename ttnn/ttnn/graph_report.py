@@ -1173,6 +1173,33 @@ def _prepare_stack_traces_with_source_refs(
     return source_files_batch, stack_rows
 
 
+# The lookups ttnn-visualizer makes on every request: without them SQLite builds a temporary index over the whole
+# table each time (all of ``buffers`` to find one tensor's size) or scans it (all of ``buffer_chunks`` for one
+# operation). Created once every row is in, by ``create_report_indexes``: building an index over loaded rows costs
+# less than updating it on each insert. The database is built offline from the capture, so the model run pays nothing.
+# Columns with a handful of distinct values (``device_id``, ``buffer_type``) are left unindexed: no lookup narrows on
+# them alone. ttnn-visualizer#2779.
+REPORT_INDEXES_SQL = (
+    # A tensor's size and an operation's buffers: ``operation_id`` with ``address`` and ``device_id``.
+    "CREATE INDEX IF NOT EXISTS idx_buffers_operation_address ON buffers (operation_id, address, device_id)",
+    # The next allocation at an address after an operation.
+    "CREATE INDEX IF NOT EXISTS idx_buffers_address_operation ON buffers (address, operation_id)",
+    # One operation's chunks. ``address`` is left out: it narrows a few thousand rows to a few, and would add a third
+    # to the index's size.
+    "CREATE INDEX IF NOT EXISTS idx_buffer_chunks_operation ON buffer_chunks (operation_id)",
+    # Joins from a tensor to the operations that read and write it, and to its device addresses.
+    "CREATE INDEX IF NOT EXISTS idx_input_tensors_tensor ON input_tensors (tensor_id)",
+    "CREATE INDEX IF NOT EXISTS idx_output_tensors_tensor ON output_tensors (tensor_id)",
+    "CREATE INDEX IF NOT EXISTS idx_device_tensors_tensor ON device_tensors (tensor_id)",
+)
+
+
+def create_report_indexes(cursor: sqlite3.Cursor) -> None:
+    """Index the tables ttnn-visualizer reads by key. Call after the rows are inserted; see ``REPORT_INDEXES_SQL``."""
+    for statement in REPORT_INDEXES_SQL:
+        cursor.execute(statement)
+
+
 def create_database_schema(cursor: sqlite3.Cursor) -> None:
     """Create the full ttnn-visualizer SQLite database schema."""
 
@@ -3233,6 +3260,7 @@ def _import_report(report_path: Path, output_dir: Path, db_path: Path, generate_
             "INSERT OR REPLACE INTO report_metadata VALUES (?, ?)",
             (_YAML_FILES_METADATA_KEY, json.dumps(staged.yaml_names())),
         )
+        create_report_indexes(cursor)
         conn.commit()
         imported = True
         summary = [f"Imported {total_stats['files']} report(s) into {db_path}"]
