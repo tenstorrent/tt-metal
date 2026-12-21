@@ -15,7 +15,7 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import SlotState
 
 
-def test_flash_moe_config(monkeypatch):
+def test_flash_moe_config(monkeypatch, tmp_path):
     from models.demos.common.prefill.adapter import get_adapter
     from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
     from models.demos.deepseek_v3_d_p.tests.moe_block.block_cases import MODELS
@@ -35,11 +35,12 @@ def test_flash_moe_config(monkeypatch):
     )
     weights = SimpleNamespace(load=lambda name: {name: torch.ones(5120)})
     monkeypatch.setattr(shared_experts, "TtLocalRmsNorm", lambda *args, **kwargs: None)
-    monkeypatch.setattr(shared_experts, "_state", lambda *args: {"routed_expert_weights": []})
+    monkeypatch.setattr(shared_experts, "expert_cache", lambda *args: tmp_path)
     block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, None).ffn
     adapter = get_adapter("deepseek_v41_flash_d_p")
     assert adapter.model_config is FlashConfig
     assert block.adapter is adapter
+    assert block.host_sd is None and block.cache == tmp_path and block.hf_config is weights
 
     monkeypatch.delenv("MOE_BLOCK_SPLIT_ROWS", raising=False)
     assert moe_block_fabric_payload_size(FlashConfig, 0, "block") == adapter.fabric_payload_size() == 6208
@@ -377,31 +378,24 @@ def test_native_cache_comparison(expect_error):
 def test_expert_cache_rejects_substitution(tmp_path, monkeypatch, expect_error):
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import expert_cache as experts
 
-    monkeypatch.setattr(experts, "EXPERTS", 2)
-    monkeypatch.setattr(experts, "HIDDEN", 4)
-    monkeypatch.setattr(experts, "INNER", 2)
-    monkeypatch.setattr(experts, "SHAPES", {"gate_up": (4, 4), "down": (2, 4)})
+    def build(weights, local, mesh, dtype, cache, prefix):
+        for i in range(local):
+            for proj in ("gate", "up", "down"):
+                (cache / f"{prefix}.local_{i}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin").write_bytes(b"data")
 
-    def source(revision, value):
-        def load(gate, down, up):
-            return {gate: torch.full((2, 4), value), down: torch.ones(4, 2), up: torch.ones(2, 4)}
-
-        return SimpleNamespace(identity={"revision": revision}, load=load)
-
-    a, b = source("a", 1), source("b", 2)
-    cache = tmp_path / "a"
-    other = tmp_path / "b"
-    experts.pack_experts(a, cache, 0)
-    experts.pack_experts(b, other, 0)
-    assert torch.all(experts.load_experts(a, cache, 0, "gate_up") == 1)
+    monkeypatch.setattr(experts.TtRoutedExpert, "build_ttnn_cache", build)
+    a, b = (SimpleNamespace(identity={"revision": r}) for r in ("a", "b"))
+    mesh = SimpleNamespace(shape=(8, 4))
+    root = experts.pack_experts(a, tmp_path, 0, mesh)
+    assert experts.expert_cache(a, tmp_path, 0) == root
     with expect_error(ValueError, "incompatible Flash"):
-        experts.pack_experts(b, cache, 0)
-    with expect_error(ValueError, "Expert sample mismatch"):
-        experts.pack_experts(b, tmp_path / "adopt", 0, adopt=cache)
-    target = cache / "experts_00" / "gate_up"
-    target.write_bytes((other / "experts_00" / "gate_up").read_bytes())
+        experts.pack_experts(b, tmp_path, 0, mesh)
+    target = next(root.glob("*.tensorbin"))
+    replacement = tmp_path / "replacement"
+    replacement.write_bytes(b"bad!")
+    replacement.replace(target)
     with expect_error(ValueError, "incompatible Flash"):
-        experts.load_experts(a, cache, 0, "gate_up")
+        experts.expert_cache(a, tmp_path, 0)
 
 
 def test_engram_cache_resume(tmp_path, monkeypatch, expect_error):

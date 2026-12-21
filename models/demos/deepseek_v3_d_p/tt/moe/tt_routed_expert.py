@@ -12,6 +12,7 @@ Unlike TtSharedExpert, this module:
 - Each device holds weights for `experts_per_chip` local experts
 """
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional
 
@@ -162,7 +163,7 @@ class TtRoutedExpert(LightweightModule):
 
     @staticmethod
     def _convert_and_cache_expert_weights(
-        torch_weights: list[dict] | None,
+        torch_weights: Sequence[dict] | None,
         experts_per_chip: int,
         mesh_device: ttnn.MeshDevice,
         weights_dtype: ttnn.DataType,
@@ -343,7 +344,7 @@ class TtRoutedExpert(LightweightModule):
 
     @staticmethod
     def build_ttnn_cache(
-        torch_weights: list[dict],
+        torch_weights: Sequence[dict],
         experts_per_chip: int,
         mesh_device: ttnn.MeshDevice,
         weights_dtype: ttnn.DataType,

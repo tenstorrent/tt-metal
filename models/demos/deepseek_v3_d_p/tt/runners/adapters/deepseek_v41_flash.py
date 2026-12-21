@@ -30,6 +30,17 @@ class FlashAdapter(PrefillModelAdapter):
             raise ValueError("Set PREFILL_HF_MODEL to a verified Flash 1017 checkpoint")
         return FlashCheckpoint(Path(self.hf_model_path))
 
+    def moe_block_nonrouted_weights(self, layer_idx: int, hf_config=None) -> dict:
+        """The shared block permutes both router tensors to match its routed tensorbins."""
+        checkpoint = hf_config if hf_config is not None else self.load_hf_config()
+        prefix = f"layers.{layer_idx}.ffn."
+        names = ["gate.weight", "gate.bias", *(f"shared_experts.w{i}.weight" for i in (1, 2, 3))]
+        values = checkpoint.load(*(prefix + name for name in names))
+        return {
+            key: values[prefix + name].float()
+            for key, name in zip(("router_weight", "router_bias", "gate", "down", "up"), names, strict=True)
+        }
+
     def weight_cache_path(self, mesh_shape, sp_axis=0):
         if tuple(mesh_shape) != (8, 4) or sp_axis != 0:
             raise ValueError("Flash SC1 expects an 8 x 4 mesh with eight input groups")

@@ -5,6 +5,8 @@
 
 import os
 from pathlib import Path
+from time import perf_counter
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -13,7 +15,7 @@ from safetensors import safe_open
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import INNER, load_experts
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import LOCAL, MESH, expert_cache
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
@@ -39,14 +41,33 @@ def _routing_metrics(got, expected):
 
 def test_flash_expert_cache():
     ck, cache, source = _source()
-    gu = load_experts(ck, cache, 0, "gate_up")[0]
-    down = load_experts(ck, cache, 0, "down")[0]
-    for i in (0, 11, 12, 383):
-        for key, packed in enumerate((gu[i, :, :INNER], down[i], gu[i, :, INNER:]), 1):
-            name = f"layers.0.ffn.experts.{i}.w{key}.weight"
-            assert torch.equal(packed, ck.load(name)[name].T.bfloat16())
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import block_order_perm, host_weights
+    from models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v41_flash import FlashAdapter
+
+    root = expert_cache(ck, cache, 0)
+    mesh = SimpleNamespace(shape=MESH)
+    perm = block_order_perm(mesh, LOCAL)
+    assert torch.equal(perm.sort().values, torch.arange(384))
+    for slot in (0, LOCAL - 1):
+        for proj, native in (("gate", "w1"), ("up", "w3"), ("down", "w2")):
+            path = root / f"layer_0.routed_expert.local_{slot}_{proj}_dtype_BFLOAT4_B_layout_TILE.tensorbin"
+            shards = ttnn.get_device_tensors(ttnn.load_tensor(str(path)))
+            assert len(shards) == 32
+            for chip, shard in enumerate(shards):
+                expert = int(perm[chip * LOCAL + slot])
+                name = f"layers.0.ffn.experts.{expert}.{native}.weight"
+                # Match the old per-chip host conversion, including its BF16 intermediate.
+                matrix = ck.load(name)[name].bfloat16().T.contiguous()
+                expected = ttnn.from_torch(matrix, dtype=ttnn.bfloat4_b, layout=ttnn.TILE_LAYOUT)
+                assert torch.equal(ttnn.to_torch(shard).reshape(matrix.shape), ttnn.to_torch(expected)), name
+    host = host_weights(mesh, SimpleNamespace(num_experts=384), 0, FlashAdapter(), ck)
+    for i, key in enumerate(("gate", "down", "up"), 1):
+        name = f"layers.0.ffn.shared_experts.w{i}.weight"
+        assert torch.equal(host[key], ck.load(name)[name].float())
     gate, bias = ("layers.0.ffn.gate." + k for k in ("weight", "bias"))
     w = ck.load(gate, bias)
+    assert torch.equal(host["router_weight"], w[gate].float()[perm])
+    assert torch.equal(host["router_bias"], w[bias].float()[perm])
     with safe_open(source, framework="pt") as f:
         x = f.get_tensor("ffn_norm")
         scores = torch.nn.functional.softplus(x.float() @ w[gate].float().T).sqrt()
@@ -75,7 +96,10 @@ def test_shared_flash_experts(mesh_device):
 
     ck, cache, source = _source()
     mesh = mesh_device
+    started = perf_counter()
     op = SharedFlashExperts(mesh, ck, 0, ck.text, cache)
+    assert op.ffn.host_sd is None
+    setup = perf_counter() - started
     with safe_open(source, framework="pt") as f:
         x = ttnn.from_torch(
             f.get_tensor("ffn_norm").bfloat16().reshape(1, 1, 5120, 5120),
@@ -95,9 +119,14 @@ def test_shared_flash_experts(mesh_device):
     def run():
         return op.normalized(x, span)
 
-    for _ in range(2):
-        initial = run()
+    ttnn.synchronize_device(mesh)
+    started = perf_counter()
+    initial = run()
+    ttnn.synchronize_device(mesh)
+    first = perf_counter() - started
+    print(f"[SC1] expert setup {setup:.3f}s first forward {first:.3f}s total {setup + first:.3f}s", flush=True)
     baseline = gather_rows(initial).float()
+    assert torch.equal(gather_rows(run()).float(), baseline)
     error = (baseline - target).norm() / target.norm()
     corr = torch.corrcoef(torch.stack([baseline.flatten(), target.flatten()]))[0, 1]
     print(f"[SC1] shared expert PCC {corr.item()} relative L2 {error.item()}", flush=True)

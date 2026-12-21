@@ -16,8 +16,22 @@ before device work.
 export HF_HUB_OFFLINE=1 TT_METAL_HOME="$PWD" PYTHONPATH="$PWD"
 export PREFILL_MANIFEST="$PWD/models/demos/deepseek_v3_d_p/tt/runners/manifests/flash41_sc1.json"
 export DSV41_HF="$PREFILL_HF_MODEL" SC1_CACHE="${SC1_CACHE:-$PREFILL_TTNN_CACHE}"
+# For an existing cache, skip this subshell.
+(
+    export TT_METAL_MOCK_CLUSTER_DESC_PATH="$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml"
+    export OMP_NUM_THREADS=6
+    seq 0 19 | xargs -P 8 -n 1 python -m models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache "$DSV41_HF" "$SC1_CACHE"
+    python models/demos/deepseek_v3_d_p/tests/flash41/prepare.py --pack --cache-only
+)
 python models/demos/deepseek_v3_d_p/tests/flash41/prepare.py --cache-only
 ```
+
+Choose a fresh cache directory for a new checkpoint generation. The mock
+cluster builds standard BFP4 routed tensorbins (about 143 GiB for all 20
+layers) on the host. Reduce `-P` on smaller hosts. Each process decodes
+one slot of 32 experts at a time. The final `--pack` step verifies published
+layers and builds missing Engram tables. Keep the source files and cache
+immutable. Old BF16 expert files are ignored.
 
 The shared entrypoint is `python -m models.demos.common.prefill.runners.prefill_runner`.
 Use the same environment in a producer process, with `PREFILL_TRACE_DIR`
