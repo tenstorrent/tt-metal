@@ -76,49 +76,53 @@ Call the local halves chunk 0 (block d) and chunk 1 (block 2N-1-d). At a ring st
 | Q chunk 1 × K/V chunk 1 | fully visible if src > d, else fully masked |
 | Q chunk 0 × K/V chunk 1 | never visible |
 
-So at every step >= 1 every device computes exactly two unmasked half × half blocks: the cross block plus one of the
-two diagonal pairs. Step 0 is one causal call over the local sequence on every device. No device ever idles, and no
-block needs a mask other than "none" or "causal".
+So at every step >= 1 the two visible half × half blocks share either `Q` (`src > d`) or `K/V` (`src < d`), and
+collapse into one unmasked rectangular SDPA call per device:
 
-What each device does at each ring step, N = 4 (`cross` = Q chunk 1 × K/V chunk 0; `c0` / `c1` = the diagonal pair
-`get_ring_step_work` picks):
+- `c0` (`src < d`): full `Q` × `K/V` chunk 0 (covers both `Q chunk 0 × K/V chunk 0` and `Q chunk 1 × K/V chunk 0`)
+- `c1` (`src > d`): `Q` chunk 1 × full `K/V` (covers both `Q chunk 1 × K/V chunk 0` and `Q chunk 1 × K/V chunk 1`)
+
+Step 0 is one causal call over the local sequence on every device. No device ever idles, and no block needs a mask
+other than "none" or "causal".
+
+What each device does at each ring step, N = 4 (`c0` / `c1` = the rectangular chunk `get_ring_step_work` picks):
 
 | step | device 0 | device 1 | device 2 | device 3 |
 |---|---|---|---|---|
 | 0 | causal, full local | causal, full local | causal, full local | causal, full local |
-| 1 | cross + c1 | cross + c1 | cross + c1 | cross + c0 |
-| 2 | cross + c1 | cross + c1 | cross + c0 | cross + c0 |
-| 3 | cross + c1 | cross + c0 | cross + c0 | cross + c0 |
+| 1 | c1 | c1 | c1 | c0 |
+| 2 | c1 | c1 | c0 | c0 |
+| 3 | c1 | c0 | c0 | c0 |
 
 Per device, the attention work becomes N/2 full-block units instead of up to N - 1/2 on the busiest contiguous device,
 so the compute-bound ceiling on the attention speedup is (2N - 1) / N: 1.5x at CP2, 1.88x at CP8.
 
-### 2.2 Why two calls per step
+### 2.2 One call per step
 
-ttml's SDPA kernels need Sq == Sk, so one call cannot cover "Q full × K/V half". Two half × half calls cover the two
-visible blocks with the existing kernels. One call per step needs a kernel change.
+Each device runs `c0` or `c1` inside a single `ring_sdpa_fw` / `ring_sdpa_bw` call. `SDPASequenceRange` limits
+the K/V length for `c0` or starts Q halfway through the tensor for `c1`. Readers and writers address the full
+tensors directly. K and V travel around the ring as full tensors, with the same total payload as shifting both halves.
+
+In forward, each device runs `c1` steps before `c0` steps. The untouched first half of the step's logsumexp
+stays at `-inf` until the first `c0` step, so those rows get zero weight in the merge. Backward visits steps in
+reverse: the second half of `dK` and `dV` stays zero until `c1`, and we clear `dQ` between steps so `c1` cannot
+reuse stale first-half gradients from `c0`.
 
 ## 3. Costs
 
 | Cost | Contiguous | Zig-zag |
 |---|---|---|
-| SDPA calls per ring step >= 1 (fw; bw is the same) | 1 | 2 |
-| ring_shift dispatches per step (K, V) | 2 full tensors | 4 half tensors (same bytes) |
-| Online-softmax merges per step (fw) | 1 | 3 (one on half the rows has weight 0 on each device) |
-| Extra device memory while a layer runs | none | half-size buffers for the cross and the two chunk calls: outputs and intermediates in the forward, dQ/dK/dV in the backward |
+| SDPA calls per ring step >= 1 (fw; bw is the same) | 1 | 1 (`c0`: full Q × half K/V; `c1`: half Q × full K/V) |
+| ring_shift dispatches per step (K, V) | 2 full tensors | 2 full tensors |
+| Online-softmax merges per step (fw) | 1 | 1 |
+| Step gradient buffers cleared between backward steps | `dQ`, `dK`, `dV` | `dQ` |
 
-Each extra call is one program per mesh coordinate, so at small local sequences the extra host dispatch can exceed the
-balance gain (see §4).
+## 4. Trade-offs
 
-## 4. When it wins
-
-The 1k and 2k tokens-per-device thresholds come from CP8 on an 8x4 Galaxy (TP4). CP2 and CP4 were measured only from
-4k tokens per device, where zig-zag is faster; their break-even was not measured.
-
-- From about 2k tokens per device, zig-zag is faster, and the gain grows with the local sequence toward the
-  (2N - 1) / N ceiling (§2.1).
-- With 1k tokens per device, contiguous is faster: each step is too short to hide the extra dispatches (§3).
-- A full training step follows the attention layer: faster from about 2k tokens per device, slower at 1k.
+- At longer local sequences (where attention compute dominates), zig-zag wins because every device runs the same amount
+  of work per step, approaching the (2N - 1) / N compute ceiling (§2.1).
+- At short local sequences, dispatch and communication can dominate, so the compute ceiling alone does not predict
+  end-to-end performance.
 
 ## 5. Limits
 

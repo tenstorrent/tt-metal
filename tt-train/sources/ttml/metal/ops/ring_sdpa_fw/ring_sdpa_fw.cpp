@@ -9,7 +9,7 @@
 namespace ttml::metal {
 
 void ring_sdpa_fw(
-    std::vector<RingSDPAFwChunk> chunks,
+    RingSDPAFwChunk chunk,
     uint32_t ring_size,
     uint32_t ring_axis,
     uint32_t step,
@@ -17,7 +17,7 @@ void ring_sdpa_fw(
     ops::ring_sdpa_fw::RingDirection ring_direction,
     ops::RingLoadBalancing load_balancing) {
     ttnn::prim::ttml_ring_sdpa_fw(
-        std::move(chunks), ring_size, ring_axis, step, mask_type, ring_direction, load_balancing);
+        std::move(chunk), ring_size, ring_axis, step, mask_type, ring_direction, load_balancing);
 }
 
 }  // namespace ttml::metal

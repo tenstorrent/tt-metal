@@ -34,7 +34,7 @@ struct RingSDPAFwDeviceOperation {
 namespace ttnn::prim {
 
 ttml::metal::ops::ring_sdpa_fw::RingSDPAFwDeviceOperation::tensor_return_value_t ttml_ring_sdpa_fw(
-    std::vector<ttml::metal::ops::ring_sdpa_fw::RingSDPAFwChunk> chunks,
+    ttml::metal::ops::ring_sdpa_fw::RingSDPAFwChunk chunk,
     uint32_t ring_size,
     uint32_t ring_axis,
     uint32_t step,
