@@ -377,13 +377,14 @@ CoreCoord socket_core_virtual_coord(const MeshDevice& device, const MeshCoreCoor
 //
 // A lockstep config buffer reads this off the device buffer's page mapping. A per-core config
 // buffer needs no page mapping: per-core requires a single (device, core) for the endpoint, so
-// the shard is one page belonging to that core.
+// the shard is one page belonging to that core. An idle Ethernet endpoint is one page too.
 std::unordered_map<CoreCoord, uint32_t> config_buffer_core_to_id(
     const std::shared_ptr<MeshBuffer>& config_buffer,
     const MeshCoordinate& device_coord,
     const SocketConfig& config,
     SocketEndpoint socket_endpoint) {
-    if (socket_endpoint_uses_per_core_allocation(config, socket_endpoint)) {
+    if (socket_endpoint_on_idle_eth(config, socket_endpoint) ||
+        socket_endpoint_uses_per_core_allocation(config, socket_endpoint)) {
         const auto cores = socket_endpoint_cores(config, socket_endpoint);
         return {{cores.begin()->core_coord, 0}};
     }
@@ -551,14 +552,19 @@ void write_socket_configs(
     const SocketEndpoint socket_endpoint = socket.get_socket_endpoint_type();
     bool is_sender = socket_endpoint == SocketEndpoint::SENDER;
     const auto config_buffer = socket.get_config_buffer();
+    // The peer descriptor has already been validated to use the same socket
+    // config. Keep using the local descriptor's config here so rank-scoped
+    // metadata generated from the local MeshSocket stays available even though
+    // the serialized peer descriptor does not carry that extra context.
+    const auto& config = local_descriptor.config;
     // Idle Ethernet endpoints get a direct L1 write.
-    const bool on_idle_eth = config_buffer == nullptr;
+    const bool on_idle_eth = socket_endpoint_on_idle_eth(config, socket_endpoint);
     const auto write_config = [&](const MeshCoordinate& device_coord, auto& config_data) {
         if (!on_idle_eth) {
             distributed::WriteShard(mesh_device->mesh_command_queue(0), config_buffer, config_data, device_coord, true);
             return;
         }
-        const MeshCoreCoord endpoint = *socket_endpoint_cores(local_descriptor.config, socket_endpoint).begin();
+        const MeshCoreCoord endpoint = *socket_endpoint_cores(config, socket_endpoint).begin();
         const auto bytes = std::as_bytes(std::span(config_data));
         tt::tt_metal::detail::WriteToDeviceL1(
             internal::get_device(*mesh_device, device_coord),
@@ -567,11 +573,6 @@ void write_socket_configs(
             std::span(reinterpret_cast<const uint8_t*>(bytes.data()), bytes.size()),
             CoreType::ETH);
     };
-    // The peer descriptor has already been validated to use the same socket
-    // config. Keep using the local descriptor's config here so rank-scoped
-    // metadata generated from the local MeshSocket stays available even though
-    // the serialized peer descriptor does not carry that extra context.
-    const auto& config = local_descriptor.config;
     auto grouped_connections = group_socket_connections(config, socket_endpoint);
     auto peer_config_buf_addr = peer_descriptor.config_buffer_address;
     auto& metal_env = mesh_device->impl().metal_env();
@@ -630,9 +631,7 @@ void write_socket_configs(
             if (!mesh_device->is_local(device_coord)) {
                 continue;
             }
-            const auto core_to_core_id =
-                on_idle_eth ? std::unordered_map<CoreCoord, uint32_t>{{cores_map.begin()->first, 0}}
-                            : config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
+            const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
             if (cores_map.size() > 1) {
                 log_warning(
                     tt::LogAlways,
@@ -694,9 +693,7 @@ void write_socket_configs(
             if (!mesh_device->is_local(device_coord)) {
                 continue;
             }
-            const auto core_to_core_id =
-                on_idle_eth ? std::unordered_map<CoreCoord, uint32_t>{{cores_map.begin()->first, 0}}
-                            : config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
+            const auto core_to_core_id = config_buffer_core_to_id(config_buffer, device_coord, config, socket_endpoint);
 
             for (const auto& [recv_core_coord, indexed_connections] : cores_map) {
                 const auto& connection =
