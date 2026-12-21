@@ -46,9 +46,7 @@ constexpr bool _llk_unpack_A_address_on_unpacker_A_()
  *
  * Unpacker B is checked only when it both holds the operand's address (see
  * @ref _llk_unpack_A_address_on_unpacker_A_) and unpacks it from L1: broadcasts, and acc_to_dest with
- * DEST_TO_SRCA. acc_to_dest without DEST reuse also routes the address to unpacker B, but the
- * transpose-of-faces MOP that transpose_init configures with it unpacks only SrcA (SrcB is zeroed),
- * and its paired per-tile unpack uses acc_to_dest = false, so unpacker A is checked there.
+ * DEST_TO_SRCA.
  *
  * @tparam BType: Broadcast type, values = <NONE/COL/ROW/SCALAR>
  * @tparam acc_to_dest: Accumulate the operand into the dest register rather than overwriting it.
@@ -266,7 +264,10 @@ inline void _llk_unpack_A_mop_config_(
  * @param tensor_shape: Tensor shape describing tile dimensions (face_r_dim, face_c_dim, num_faces_r_dim, num_faces_c_dim).
  * @param unpack_src_format: Source data format of the operand in L1.
  * @param unpack_dst_format: Destination data format the operand is converted to.
- * @note ROW broadcast with 32-bit unpack to dest does not support a 32x16 tile (2x1 face grid).
+ * @note Asserted unsupported: COL broadcast on tiles other than 32x32; transpose_of_faces on faces
+ *       shorter than 16 rows or on 2-face tiles; within-face transpose without broadcast on faces shorter
+ *       than 16 rows or with unpack to dest (any tile); ROW broadcast with unpack to dest on 32x16;
+ *       ROW broadcast with acc_to_dest on 32x16.
  * @note Call @ref _llk_unpack_A_uninit_ as the matching teardown; it is currently a no-op
  *       because unpacker X counters are reprogrammed by init.
  * @note For BType != NONE, pass the same acc_to_dest as @ref _llk_math_eltwise_unary_datacopy_init_ and
@@ -292,6 +293,17 @@ inline void _llk_unpack_A_init_(
     LLK_ASSERT(BType != BroadcastType::COL || num_faces == 4, "Unary Broadcast Column requires num_faces == 4 (32x32 only)");
     LLK_ASSERT(transpose_of_faces == 0 || face_r_dim == 16, "Partial faces are not supported for transpose datacopy, face_r_dim must be 16 rows");
     LLK_ASSERT(transpose_of_faces == 0 || num_faces == 4 || num_faces == 1, "Transpose requires num_faces == 4 or 1 (32x32 and 16x16 only)");
+    // Within-face transpose with 32-bit unpack to dest gives wrong output on every tile shape;
+    // transpose_init transposes within faces on the math thread instead.
+    LLK_ASSERT(
+        within_face_16x16_transpose == 0 || !should_unpack_to_dest(unpack_to_dest, unpack_src_format, unpack_dst_format),
+        "Within-face transpose is not supported with unpack to dest; use transpose_init");
+    // Within-face transpose swaps rows and columns of a 16x16 face; a face with fewer rows gives wrong
+    // output. Broadcast MOPs read L1 through SrcB, which the within-face transpose does not touch.
+    LLK_ASSERT(BType != BroadcastType::NONE || within_face_16x16_transpose == 0 || face_r_dim == MAX_FACE_R_DIM, "Within-face transpose requires 16-row faces");
+    LLK_ASSERT(
+        is_unpack_A_row_acc_to_dest_supported(BType == BroadcastType::ROW, acc_to_dest, tensor_shape),
+        "Row broadcast with acc_to_dest does not support 32x16 tiles");
     LLK_ASSERT(
         is_unpacker_format_conversion_supported_dest(static_cast<DataFormat>(unpack_src_format), static_cast<DataFormat>(unpack_dst_format), unpack_to_dest),
         "Unsupported unpacker format conversion.");

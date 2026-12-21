@@ -5,9 +5,9 @@ import pytest
 from helpers.param_config import parametrize
 from helpers.perf.blaze import PERF_MEASUREMENT_AXES
 from test_sfpu_sdpa import (
+    CORRECTION_DEST_SYNCS,
     CORRECTION_SCALE_BF16_VALUES,
     Precision,
-    _dest_configurations,
     _run_sfpu_sdpa,
     _run_sfpu_sdpa_correction,
     _variants,
@@ -35,15 +35,17 @@ def test_perf_sfpu_sdpa(
 
 @pytest.mark.perf
 @parametrize(
-    dest_config=_dest_configurations(),
+    precision=list(Precision),
+    dest_sync=list(CORRECTION_DEST_SYNCS),
     scale_bf16=list(CORRECTION_SCALE_BF16_VALUES),
     **PERF_MEASUREMENT_AXES,
 )
 def test_perf_sfpu_sdpa_correction(
-    perf_report, dest_config, scale_bf16, run_types, loop_factor, is_perf
+    perf_report, precision, dest_sync, scale_bf16, run_types, loop_factor, is_perf
 ):
     _run_sfpu_sdpa_correction(
-        dest_config,
+        precision,
+        dest_sync,
         scale_bf16,
         is_perf=is_perf,
         perf_report=perf_report,

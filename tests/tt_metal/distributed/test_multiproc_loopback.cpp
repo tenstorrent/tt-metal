@@ -17,6 +17,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <memory>
 #include <numeric>
 #include <optional>
 #include <random>
@@ -67,19 +68,46 @@ constexpr LoopbackConfig loopback_configs[] = {
 
 const MeshCoreCoord SOCKET_CORE = {MeshCoordinate(0, 0), CoreCoord(0, 0)};
 
-// drive_from_launcher, if set, runs on the launcher's own sockets after the kernel is enqueued.
+// One-core L1 region on SOCKET_CORE of every device.
+std::shared_ptr<MeshBuffer> reserve_socket_core_l1(const std::shared_ptr<MeshDevice>& mesh_device, uint32_t size) {
+    const DeviceLocalBufferConfig local_config{
+        .page_size = size,
+        .buffer_type = BufferType::L1,
+        .sharding_args = BufferShardingArgs(
+            ShardSpecBuffer(CoreRangeSet(SOCKET_CORE.core_coord), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1}),
+            TensorMemoryLayout::HEIGHT_SHARDED),
+        .bottom_up = false,
+    };
+    return MeshBuffer::create(ReplicatedBufferConfig{.size = size}, local_config, mesh_device.get());
+}
+
+// drive_from_launcher, if set, runs on the launcher's own sockets after the kernel is enqueued. external_l1 puts
+// the H2D socket in L1 the launcher reserves.
 void run_launcher(
     const std::shared_ptr<MeshDevice>& mesh_device,
     H2DMode h2d_mode,
     const LoopbackConfig& cfg,
     uint32_t num_iterations,
     const std::string& socket_id_suffix,
-    const std::function<void(H2DSocket&, D2HSocket&)>& drive_from_launcher = {}) {
+    const std::function<void(H2DSocket&, D2HSocket&)>& drive_from_launcher = {},
+    bool external_l1 = false) {
     const auto& socket_core = SOCKET_CORE;
     std::string h2d_socket_id = fmt::format("test_h2d_xproc_{}", socket_id_suffix);
     std::string d2h_socket_id = fmt::format("test_d2h_xproc_{}", socket_id_suffix);
 
-    auto h2d_socket = H2DSocket(mesh_device, socket_core, BufferType::L1, cfg.fifo_size, h2d_mode);
+    // Declared before the socket so the reserved L1 outlives it.
+    std::shared_ptr<MeshBuffer> h2d_l1;
+    std::unique_ptr<H2DSocket> h2d_socket_owner;
+    if (external_l1) {
+        h2d_l1 =
+            reserve_socket_core_l1(mesh_device, H2DSocket::required_l1_size(*mesh_device, cfg.fifo_size, h2d_mode));
+        h2d_socket_owner =
+            std::make_unique<H2DSocket>(*mesh_device, socket_core, cfg.fifo_size, *h2d_l1, /*l1_offset=*/0, h2d_mode);
+    } else {
+        h2d_socket_owner =
+            std::make_unique<H2DSocket>(mesh_device, socket_core, BufferType::L1, cfg.fifo_size, h2d_mode);
+    }
+    H2DSocket& h2d_socket = *h2d_socket_owner;
     h2d_socket.export_descriptor(h2d_socket_id);
 
     auto d2h_socket = D2HSocket(mesh_device, socket_core, cfg.fifo_size);
@@ -118,15 +146,19 @@ void run_launcher(
 
     auto mesh_workload = MeshWorkload();
     mesh_workload.add_program(MeshCoordinateRange(socket_core.device_coord), std::move(program));
-    EnqueueMeshWorkload(mesh_device->mesh_command_queue(), mesh_workload, false);
+    EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), mesh_workload, false);
     if (drive_from_launcher) {
         drive_from_launcher(h2d_socket, d2h_socket);
     }
-    Finish(mesh_device->mesh_command_queue());
+    Finish(mesh_device->mesh_command_queue(0));
 }
 
-void run_launcher(const std::shared_ptr<MeshDevice>& mesh_device, H2DMode h2d_mode, const LoopbackConfig& cfg) {
-    run_launcher(mesh_device, h2d_mode, cfg, NUM_ITERATIONS, fmt::to_string(test_counter));
+void run_launcher(
+    const std::shared_ptr<MeshDevice>& mesh_device,
+    H2DMode h2d_mode,
+    const LoopbackConfig& cfg,
+    bool external_l1 = false) {
+    run_launcher(mesh_device, h2d_mode, cfg, NUM_ITERATIONS, fmt::to_string(test_counter), {}, external_l1);
 }
 
 // Drive a contiguous range of iterations [start_iter, end_iter) against an
@@ -362,6 +394,20 @@ TEST_F(MultiProcLoopbackFixture, CrossProcessLoopback) {
         for (const auto& cfg : loopback_configs) {
             if (rank_ == 0) {
                 run_launcher(mesh_device_, h2d_mode, cfg);
+            } else {
+                run_connector(cfg);
+            }
+            test_counter++;
+        }
+    }
+}
+
+// The launcher's H2D socket sits in L1 it reserved itself; the connector reaches it through the exported descriptor.
+TEST_F(MultiProcLoopbackFixture, CrossProcessLoopbackExternalL1) {
+    for (auto h2d_mode : {H2DMode::HOST_PUSH, H2DMode::DEVICE_PULL}) {
+        for (const auto& cfg : loopback_configs) {
+            if (rank_ == 0) {
+                run_launcher(mesh_device_, h2d_mode, cfg, /*external_l1=*/true);
             } else {
                 run_connector(cfg);
             }

@@ -116,6 +116,8 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
         "indexed_fill: batch_id must be UINT32 or INT32, got {}",
         batch_ids.dtype());
     TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "Operands to Index Fill need to be on device!");
+    TT_FATAL(input_tensor_b.storage_type() == StorageType::DEVICE, "indexed_fill: input_b must be on device!");
+    TT_FATAL(batch_ids.storage_type() == StorageType::DEVICE, "indexed_fill: batch_id must be on device!");
     TT_FATAL(input_tensor_a.is_allocated(), "Operands to Index Fill need to be allocated in buffers on device!");
 
     auto require_interleaved_if_not_sharded = [](bool is_sharded, TensorMemoryLayout layout, const char* name) {
@@ -159,6 +161,23 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
         // through it here (rather than resolve_output_memory_config()) picks up any shard-shape
         // adjustment TensorLayout makes and keeps this in sync with the factory's path choice.
         const auto resolved_out = IndexedFillDeviceOperation::compute_output_specs(args, tensor_args).memory_config();
+        if (is_row_major_width_or_block_sharded(input_tensor_a.layout(), input_tensor_a.memory_config()) &&
+            input_tensor_a.memory_config().shard_spec().has_value()) {
+            namespace indexed_fill = ttnn::operations::data_movement::indexed_fill;
+            const uint32_t row_bytes = indexed_fill::row_major_shard_row_bytes(input_tensor_a.tensor_spec());
+            TT_FATAL(
+                indexed_fill::packed_rows_l1_aligned(row_bytes),
+                "indexed_fill: input_a's shard rows are {} bytes, which is not a multiple of the L1 alignment ({} "
+                "bytes); choose a shard width that makes them one",
+                row_bytes,
+                indexed_fill::packed_rows_l1_alignment());
+            TT_FATAL(
+                indexed_fill::packed_rows_dram_readable(row_bytes, input_tensor_b.tensor_spec()),
+                "indexed_fill: input_a's shard rows are {} bytes, which is not a multiple of the DRAM alignment ({} "
+                "bytes) needed to read a DRAM input_b into them; move input_b to L1",
+                row_bytes,
+                indexed_fill::packed_rows_dram_alignment());
+        }
         TT_FATAL(
             ttnn::operations::data_movement::indexed_fill::is_shard_local_indexed_fill(
                 input_tensor_a.tensor_spec(), input_tensor_b.tensor_spec(), resolved_out),
@@ -168,7 +187,7 @@ void IndexedFillDeviceOperation::validate_on_program_cache_miss(
             "Eligibility requires: input_a and output in L1 with the same sharding layout, grid "
             "and shard shape; ROW_MAJOR shard orientation; even sharding; input_b INTERLEAVED or "
             "WIDTH_SHARDED matching input_a's grid and shard width; and for BLOCK_SHARDED a "
-            "rectangular shard grid with B divisible by the grid row count");
+            "rectangular shard grid with one row per shard row and B divisible by the grid row count");
     }
 
     require_interleaved_if_not_sharded(
@@ -214,6 +233,9 @@ IndexedFillDeviceOperation::tensor_return_value_t indexed_fill(
     const Tensor& input_tensor_b,
     const tt::tt_metal::MemoryConfig& output_mem_config,
     int64_t dim) {
+    // get_indexed_fill_worker_grid dereferences input_tensor_a.device(), which is null for a host
+    // tensor, and it runs before launch() calls validate_on_program_cache_miss.
+    TT_FATAL(input_tensor_a.storage_type() == StorageType::DEVICE, "indexed_fill: input_a must be on device!");
     auto worker_grid = ttnn::operations::data_movement::indexed_fill::get_indexed_fill_worker_grid(
         input_tensor_a, input_tensor_b, batch_id, std::optional<tt::tt_metal::MemoryConfig>(output_mem_config));
 

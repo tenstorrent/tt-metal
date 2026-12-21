@@ -12,7 +12,7 @@ import pytest
 import torch
 
 from models.demos.common.prefill.long_context_accuracy.fp64_golden import MANIFEST, open_golden, write_manifest
-from models.demos.common.prefill.long_context_accuracy.windowed_errors import golden_floor
+from models.demos.common.prefill.long_context_accuracy.windowed_errors import nrmse_floor
 from models.demos.deepseek_v3_d_p.reference.kda import kda_forward_reference
 from models.demos.deepseek_v3_d_p.reference.kda.tests.helpers import make_config, random_weights
 from models.demos.deepseek_v3_d_p.tests.long_context_accuracy.kimi_k3 import golden_producer
@@ -148,7 +148,7 @@ def test_products_are_computed_in_fp64_and_stored_in_fp32(tmp_path: Path) -> Non
 
 
 def test_a_complete_golden_records_the_whole_golden_token_floor(tmp_path: Path, expect_error) -> None:
-    """The KDA scorer's per-row floor: ``golden_floor`` over every output row, written only once the golden is
+    """The KDA scorer's per-row floor: ``nrmse_floor`` over every output row, written only once the golden is
     complete."""
     partial, *_ = make_run(tmp_path, fail_after=2)
     with expect_error(Interrupted, "simulated crash"):
@@ -159,7 +159,7 @@ def test_a_complete_golden_records_the_whole_golden_token_floor(tmp_path: Path, 
     manifest = run()
     golden = open_golden(tmp_path.name, root=tmp_path.parent, reader=KimiK3KdaGolden)
     output = golden.read_rows(["output"], 0, golden.rows)["output"]
-    assert manifest["token_floor"] == golden_floor(output.double().norm(dim=-1))
+    assert manifest["token_floor"] == nrmse_floor(output.double().norm(dim=-1))
 
 
 def _version_1_golden(run_dir: Path, monkeypatch: pytest.MonkeyPatch) -> dict:

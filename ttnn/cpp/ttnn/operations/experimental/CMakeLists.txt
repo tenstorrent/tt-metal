@@ -30,9 +30,13 @@ add_subdirectory(matmul_decode)
 add_subdirectory(quasar)
 add_subdirectory(reduction)
 
+# metalium-developers-ops-leads, tt-ops-code-gen
+add_subdirectory(all_to_all_matmul)
+
 # metalium-developers-sdpa
 add_subdirectory(high_bw_all_gather)
 add_subdirectory(indexer_score)
+add_subdirectory(indexer_fused)
 add_subdirectory(kda)
 add_subdirectory(sparse_kv_dispatch)
 add_subdirectory(topk_large_indices)
@@ -75,6 +79,7 @@ add_subdirectory(fused_msda)
 add_subdirectory(gdn)
 add_subdirectory(modulated_deform_conv2d)
 add_subdirectory(multi_scale_deformable_attn)
+add_subdirectory(ozaki_matmul)
 add_subdirectory(plusone)
 add_subdirectory(reshape)
 add_subdirectory(ssm)
@@ -101,8 +106,10 @@ target_link_libraries(
         TTNN::Ops::Experimental::MatmulDecode
         TTNN::Ops::Experimental::Quasar
         TTNN::Ops::Experimental::Reduction
+        TTNN::Ops::Experimental::AllToAllMatmul
         TTNN::Ops::Experimental::HighBwAllGather
         TTNN::Ops::Experimental::IndexerScore
+        TTNN::Ops::Experimental::IndexerFused
         TTNN::Ops::Experimental::KDA
         TTNN::Ops::Experimental::SparseKvDispatch
         TTNN::Ops::Experimental::TopkLargeIndices
@@ -128,6 +135,7 @@ target_link_libraries(
         TTNN::Ops::Experimental::GDN
         TTNN::Ops::Experimental::ModulatedDeformConv2d
         TTNN::Ops::Experimental::MultiScaleDeformableAttn
+        TTNN::Ops::Experimental::OzakiMatmul
         TTNN::Ops::Experimental::PlusOne
         TTNN::Ops::Experimental::Reshape
         TTNN::Ops::Experimental::SSM
@@ -160,8 +168,10 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MatmulDecode>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Quasar>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Reduction>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::AllToAllMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::HighBwAllGather>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerScore>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::IndexerFused>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::SparseKvDispatch>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::TopkLargeIndices>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Gemma4>
@@ -185,6 +195,7 @@ target_sources(
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::FusedMSDA>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::ModulatedDeformConv2d>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::MultiScaleDeformableAttn>
+        $<TARGET_OBJECTS:TTNN::Ops::Experimental::OzakiMatmul>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::PlusOne>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::Reshape>
         $<TARGET_OBJECTS:TTNN::Ops::Experimental::SSM>

@@ -13,6 +13,10 @@
 #include "ttnn/kernel/compute/moreh_common.hpp"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
+#ifdef FP32_SFPU_PRE_EXP
+#include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/sfpu_binary_bcast.h"
+#endif
 
 namespace ckl = compute_kernel_lib;
 
@@ -47,15 +51,99 @@ constexpr ReduceFp32Mode kFp32Mode =
 // accumulation does not (both are declared with intermed_data_format, which is Bfp8_b there), so SOFTMIN keeps the
 // max-shifted path it used before for that configuration. Bfp8_b cannot carry an inf through its
 // shared exponent anyway, so the +-inf rows the min shift exists for do not reach this kernel in it.
+#if defined(FP32_SFPU_PRE_EXP) && (!defined(SOFTMAX) || defined(LOG))
+#error "FP32_SFPU_PRE_EXP covers softmax only"
+#endif
+
+#ifdef FP32_SFPU_PRE_EXP
+constexpr bool kAccurateFp32 = true;
+#ifdef FP32_SFPU_POST_EXP
+constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Accurate;
+#else
+constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Fast;
+#endif
+
+// dfb_out[h] = dfb_in[h] - row 0 of dfb_row (or * with Mul) for h < Ht, on the SFPU. Pops the Ht inputs and the row.
+template <bool Mul, typename DFBIn, typename DFBRow, typename DFBOut>
+ALWI void sfpu_bcast_row_tiles(
+    std::uint32_t dfb_in,
+    std::uint32_t dfb_row,
+    std::uint32_t dfb_out,
+    DFBIn& dfb_in_obj,
+    DFBRow& dfb_row_obj,
+    DFBOut& dfb_out_obj,
+    std::uint32_t Ht) {
+    constexpr std::uint32_t row_dst = ckl::DEST_AUTO_LIMIT - 1;
+    dfb_in_obj.wait_front(Ht);
+    dfb_row_obj.wait_front(1);
+    for (std::uint32_t h = 0; h < Ht; h += row_dst) {
+        const std::uint32_t n = std::min(row_dst, Ht - h);
+        tile_regs_acquire();
+        copy_init(dfb_in);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            copy_tile(dfb_in, h + i, i);
+        }
+        copy_init(dfb_row);
+        copy_tile(dfb_row, 0, row_dst);
+        sfpu_bcast_row_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            if constexpr (Mul) {
+                sfpu_mul_bcast_row(i, row_dst);
+            } else {
+                sfpu_sub_bcast_row(i, row_dst);
+            }
+        }
+        tile_regs_commit();
+        dfb_out_obj.reserve_back(n);
+        tile_regs_wait();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, dfb_out);
+        }
+        tile_regs_release();
+        dfb_out_obj.push_back(n);
+    }
+    dfb_in_obj.pop_front(Ht);
+    dfb_row_obj.pop_front(1);
+}
+
+// Packs in0 tile itile with its padding lanes at -inf, for the max: adds log(mask), which is 0 on data and -inf on
+// padding. A 0-padded tile would make the max 0 for a column of logits below about -88, where exp then underflows.
+template <typename DFBIn0, typename DFBOut>
+ALWI void mask_neginf_tile_to_dfb(
+    DFBIn0& dfb_in0_obj, DFBOut& dfb_out_obj, std::uint32_t dfb_out, std::uint32_t itile, std::uint32_t pop) {
+    dfb_in0_obj.wait_front(itile + 1);
+    tile_regs_acquire();
+    copy_init(dfb::in0);
+    copy_tile(dfb::in0, itile, 0);
+    copy_init(dfb::mask);
+    copy_tile(dfb::mask, 0, 1);
+    log_tile_init();
+    log_tile(1);
+    add_binary_tile_init();
+    add_binary_tile(0, 1, 0);
+    tile_regs_commit();
+    dfb_out_obj.reserve_back(1);
+    tile_regs_wait();
+    pack_tile(0, dfb_out);
+    tile_regs_release();
+    dfb_out_obj.push_back(1);
+    if (pop) {
+        dfb_in0_obj.pop_front(pop);
+    }
+}
+#else
+constexpr bool kAccurateFp32 = false;
+constexpr ReduceFp32Mode kSoftmaxFp32Mode = ReduceFp32Mode::Fast;
+#endif
+
 constexpr bool kSoftminMinShiftSupported =
     is_sfpu_reduce_path<PoolType::MIN, ReduceDim::REDUCE_COL, kSoftminStagedFormat, kFp32Mode>() &&
     is_sfpu_reduce_path<PoolType::MIN, ReduceDim::REDUCE_COL, kSoftminScratchFormat, kFp32Mode>();
 
 // Finds the per-column shift into dfb::max: max(x) for SOFTMAX (and for SOFTMIN when the
-// buffers above have no MIN fold), min(x) for SOFTMIN otherwise. kShiftPool is spelled through
-// UseMinShift so the branch that is not taken is never instantiated: kernel_main is not a
-// template, so a plain if constexpr there would still instantiate the MIN reduce and trip its
-// static_assert.
+// buffers above have no MIN fold), min(x) for SOFTMIN otherwise; FP32_SFPU_PRE_EXP takes the staged MAX path.
+// kShiftPool is spelled through UseMinShift so the branch that is not taken is never instantiated: kernel_main is not a
+// template, so a plain if constexpr there would still instantiate the MIN reduce and trip its static_assert.
 template <
     bool UseMinShift,
     typename DFBIn0,
@@ -73,7 +161,7 @@ ALWI void find_shift(
     DFBMaxScaler& dfb_max_scaler_obj,
     DFBMax& dfb_max_obj) {
     constexpr PoolType kShiftPool = UseMinShift ? PoolType::MIN : PoolType::MAX;
-    if constexpr (!UseMinShift) {
+    if constexpr (!UseMinShift && !kAccurateFp32) {
         // find max value
         if (Ht == 1) {
             mask_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
@@ -102,10 +190,14 @@ ALWI void find_shift(
                 compute_kernel_lib::Accumulate(dfb_max_obj, 1));  // iteration=1, reload from dfb::max
         }
     } else {
-        // find min value
+        // find min value (max for FP32_SFPU_PRE_EXP softmax); MIN pads with +inf, MAX with -inf
         if (Ht == 1) {
-            mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
-                dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, 0, 0, /*pop=*/0, /*popm=*/0);
+            if constexpr (UseMinShift) {
+                mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::tmp>(
+                    dfb_in0_obj, dfb_mask_obj, dfb_tmp_obj, 0, 0, /*pop=*/0, /*popm=*/0);
+            } else {
+                mask_neginf_tile_to_dfb(dfb_in0_obj, dfb_tmp_obj, dfb::tmp, 0, /*pop=*/0);
+            }
 
             ckl::reduce<
                 kShiftPool,
@@ -128,8 +220,12 @@ ALWI void find_shift(
             for (uint32_t i = 0; i < Ht - 1; ++i) {
                 copy_tile_to_dfb<dfb::in0, dfb::x_minus_max>(dfb_in0_obj, dfb_x_m_max_obj, i, /*pop=*/0);
             }
-            mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::x_minus_max>(
-                dfb_in0_obj, dfb_mask_obj, dfb_x_m_max_obj, Ht - 1, 0, /*pop=*/0, /*popm=*/0);
+            if constexpr (UseMinShift) {
+                mask_posinf_tile_to_dfb<dfb::in0, dfb::mask, dfb::x_minus_max>(
+                    dfb_in0_obj, dfb_mask_obj, dfb_x_m_max_obj, Ht - 1, 0, /*pop=*/0, /*popm=*/0);
+            } else {
+                mask_neginf_tile_to_dfb(dfb_in0_obj, dfb_x_m_max_obj, dfb::x_minus_max, Ht - 1, /*pop=*/0);
+            }
             ckl::reduce<
                 kShiftPool,
                 ReduceDim::REDUCE_COL,
@@ -186,6 +282,10 @@ void kernel_main() {
 #endif
 
         // compute x - max(x)
+#ifdef FP32_SFPU_PRE_EXP
+        sfpu_bcast_row_tiles</*Mul=*/false>(
+            dfb::in0, dfb::max, dfb::x_minus_max, dfb_in0_obj, dfb_max_obj, dfb_x_m_max_obj, Ht);
+#else
         moreh_retarget_packer(dfb::x_minus_max);
         ckl::sub<
             ckl::input(
@@ -198,6 +298,7 @@ void kernel_main() {
                 dfb::max, ckl::BroadcastDim::Row, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd, kDataFormatReconfig),
             ckl::output(dfb::x_minus_max, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, kDataFormatReconfig)>(
             ckl::IterationShape::tiles(Ht), dfb_in0_obj, dfb_max_obj, dfb_x_m_max_obj);
+#endif
 
         // compute exp(x - max(x))
         dfb_x_m_max_obj.wait_front(Ht);
@@ -270,7 +371,9 @@ void kernel_main() {
             dfb::exps,
             dfb::sum_scaler,
             dfb::recip_sum_exps,
-            ckl::ReduceInputPolicy::WaitUpfrontNoPop>(
+            ckl::ReduceInputPolicy::WaitUpfrontNoPop,
+            ckl::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
+            kSoftmaxFp32Mode>(
             dfb_exps_obj,
             dfb_sum_scaler_obj,
             dfb_recipsumexps_obj,
@@ -302,6 +405,9 @@ void kernel_main() {
                 kDataFormatReconfig),
             ckl::output(dfb::out0, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, kDataFormatReconfig)>(
             ckl::IterationShape::tiles(Ht), dfb_x_m_max_obj, dfb_recipsumexps_obj, dfb_out0_obj);
+#elif defined(FP32_SFPU_POST_EXP)
+        sfpu_bcast_row_tiles</*Mul=*/true>(
+            dfb::exps, dfb::recip_sum_exps, dfb::out0, dfb_exps_obj, dfb_recipsumexps_obj, dfb_out0_obj, Ht);
 #else
         moreh_retarget_packer(dfb::out0);
         ckl::mul<

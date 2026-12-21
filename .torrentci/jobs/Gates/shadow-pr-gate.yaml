@@ -73,3 +73,13 @@ dashboards:
       - job: llk-smoke-p150b-g3
         when:
           changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-sfpu-ulp-p150b
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-blackhole, image]
+      - job: llk-sfpu-ulp-n150
+        when:
+          changed: [llk-common, llk-sfpi, llk-tests, llk-ci, llk-wormhole, llk-perf, image]
+      - job: clang-tidy
+        when:
+          changed: [clang-tidy-source, cmake-raw, clang-tidy-config, llk-wormhole, llk-blackhole, llk-common, llk-sfpi,
+                    submodule, clang-tidy-key-workflow, image]
