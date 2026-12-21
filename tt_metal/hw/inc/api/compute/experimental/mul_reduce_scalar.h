@@ -45,7 +45,7 @@ ALWI void mul_reduce_scalar_init(uint32_t icb0, uint32_t icb1) {
     UNPACK((llk_unpack_AB_init<BroadcastType::NONE>(icb0, icb1)));
 #ifdef ARCH_QUASAR
     // Quasar's binary init reads both operand formats.
-    MATH((llk_math_eltwise_mul_reduce_scalar_init<MATH_FIDELITY>(icb0, false /*acc_to_dest*/, icb1)));
+    MATH((llk_math_eltwise_mul_reduce_scalar_init<MATH_FIDELITY>(icb0, icb1, false /*acc_to_dest*/)));
 #else
     MATH((llk_math_eltwise_mul_reduce_scalar_init<MATH_FIDELITY>(icb0, false /*acc_to_dest*/)));
 #endif

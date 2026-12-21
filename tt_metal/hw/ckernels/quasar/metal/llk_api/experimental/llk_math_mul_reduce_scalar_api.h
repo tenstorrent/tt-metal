@@ -15,12 +15,12 @@
  *
  * @tparam math_fidelity: Fidelity of the multiply.
  * @param operand_A: DFB id of the first input.
- * @param acc_to_dest: Accumulate the product into DEST instead of overwriting it.
  * @param operand_B: DFB id of the second input. Quasar needs its format.
+ * @param acc_to_dest: Accumulate the product into DEST instead of overwriting it.
  */
 template <MathFidelity math_fidelity>
 inline void llk_math_eltwise_mul_reduce_scalar_init(
-    const std::uint32_t operand_A, const std::uint32_t acc_to_dest, const std::uint32_t operand_B) {
+    const std::uint32_t operand_A, const std::uint32_t operand_B, const std::uint32_t acc_to_dest) {
     llk_math_eltwise_binary_init<EltwiseBinaryType::ELWMUL, BroadcastType::NONE, math_fidelity>(
         operand_A, operand_B, acc_to_dest != 0);
 }
