@@ -5,6 +5,8 @@
 """Host-only gate for the MiniMax-H3 serving policy: the served envelope must resolve to geometry
 the pipeline can pack, and the text budget must sit exactly inside the prompt arena cap."""
 
+import itertools
+import math
 import re
 
 import numpy as np
@@ -21,6 +23,7 @@ from ....pipelines.minimax_h3 import references as R
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import (
     MINIMAX_H3_BUCKET_LADDER,
     MINIMAX_H3_REF2VA_BUCKET_LADDER,
+    MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8,
     MINIMAX_H3_REF2VA_PRESENTATION_RUNGS,
     MINIMAX_H3_VISION_PATCH_LADDER,
     MiniMaxH3ArenaCaps,
@@ -239,47 +242,117 @@ def test_caps_sum_fits_top_rung():
     assert admissible <= MINIMAX_H3_BUCKET_LADDER[-1]
 
 
-def test_ref2va_caps_sum_fits_top_ref2va_rung():
+@pytest.mark.parametrize("ladder", [MINIMAX_H3_REF2VA_BUCKET_LADDER, MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8])
+def test_ref2va_caps_sum_fits_top_ref2va_rung(ladder):
     caps = MiniMaxH3ArenaCaps.for_task("ref2va")
     admissible = caps.prompt + caps.condition_video_rows + caps.audio_rows + caps.video_rows + caps.condition_audio_rows
-    assert admissible <= MINIMAX_H3_REF2VA_BUCKET_LADDER[-1]
+    assert admissible == 328480
+    assert admissible <= ladder[-1] == 328704
     caps.validate()
 
 
-def test_reference_patch_cap_is_nine_images_and_three_longest_videos_at_the_area_cap():
-    assert policy.MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES == 4032
-    assert policy.MINIMAX_H3_MAX_REFERENCE_PATCHES == 4032 * (9 + 3 * 16) == 229824
+def test_reference_patch_cap_is_nine_images_and_three_longest_videos_at_the_largest_block():
+    assert policy.MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES == 4176
+    assert policy.MINIMAX_H3_MAX_REFERENCE_PATCHES == 4176 * (9 + 3 * 16) == 238032
+    largest_image_block = max(
+        4 * (h // p.MINIMAX_H3_CANVAS_MULTIPLE) * (w // p.MINIMAX_H3_CANVAS_MULTIPLE)
+        for canvas in policy.served_canvases()
+        for h, w in policy.served_reference_image_sizes(*canvas)
+    )
+    assert largest_image_block == policy.MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES
+
+
+def test_ref2va_condition_rows_cap_covers_nine_images_and_three_videos_at_the_largest_block():
+    # A clip encodes 17n + 5 frames as 5n + 2 latent frames; the clips share the combined frame limit.
+    max_video_latents = max(
+        sum(5 * n + 2 for n in split)
+        for count in range(1, policy.MINIMAX_H3_MAX_REFERENCE_VIDEOS + 1)
+        for split in itertools.product(range(1, 22), repeat=count)
+        if sum(17 * n + 5 for n in split) <= rp._REFERENCE_CLIPS_MAX_FRAMES
+    )
+    assert max_video_latents == 107
+    tokens_per_block = policy.MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES // 4
+    rows = (policy.MINIMAX_H3_MAX_REFERENCE_IMAGES + max_video_latents) * tokens_per_block
+    assert rows == 121104 <= MiniMaxH3ArenaCaps.for_task("ref2va").condition_video_rows
 
 
 def test_vision_patch_ladder_covers_every_ref2va_request():
     validate_bucket_ladder(MINIMAX_H3_VISION_PATCH_LADDER, 32 * 32)
     caps = MiniMaxH3ArenaCaps.for_task("ref2va")
+    assert caps.prompt == 63488
+    assert MINIMAX_H3_VISION_PATCH_LADDER[-1] == 238592
     assert MINIMAX_H3_VISION_PATCH_LADDER[-1] >= min(4 * caps.prompt, policy.MINIMAX_H3_MAX_REFERENCE_PATCHES)
-    smallest_block = min(
-        4 * (h // p.MINIMAX_H3_CANVAS_MULTIPLE) * (w // p.MINIMAX_H3_CANVAS_MULTIPLE)
-        for canvas in policy.served_canvases()
-        for h, w in policy.served_reference_image_sizes(*canvas)
-    )
-    assert MINIMAX_H3_VISION_PATCH_LADDER[0] - 1024 < smallest_block <= MINIMAX_H3_VISION_PATCH_LADDER[0]
+    assert len(MINIMAX_H3_VISION_PATCH_LADDER) == 46
 
 
 @pytest.mark.parametrize("canvas", policy.served_canvases())
-def test_match_never_exceeds_the_target_canvas_area(canvas):
+def test_match_exceeds_the_target_canvas_area_by_at_most_one_rounding_step(canvas):
     height, width = canvas
     for source_height in range(256, 1025, 8):
         for source_width in range(max(256, source_height // 4), min(4096, 4 * source_height) + 1, 8):
             size = rp.resolve_reference_image_size(
                 source_width, source_height, mode="match", target_width=width, target_height=height
             )
-            assert size[0] * size[1] <= height * width, (source_width, source_height)
+            # The unrounded size never exceeds the canvas area; rounding moves each axis by at most half a step.
+            scale = min(1.0, math.sqrt(height * width / (source_width * source_height)))
+            assert (source_height * scale) * (source_width * scale) <= height * width * (1 + 1e-12)
+            half_step = p.MINIMAX_H3_CANVAS_MULTIPLE / 2
+            assert abs(size[0] - source_height * scale) <= half_step, (source_width, source_height)
+            assert abs(size[1] - source_width * scale) <= half_step, (source_width, source_height)
             if source_width == source_height:
                 assert size[0] == size[1]
 
 
-def test_allow_align_above_area_restores_rounding_up():
+def _reference_match(width: int, height: int, target_width: int, target_height: int) -> tuple[int, int]:
+    """sglang `match` (`reference_encoding.py:186-204`, `_nearest_multiple` at `:127-128`), which ComfyUI's
+    `match` (`nodes_minimax_h3.py:318-324`) computes the same way."""
+    scale = min(1.0, math.sqrt((target_width * target_height) / (width * height)))
+    return max(32, round(height * scale / 32) * 32), max(32, round(width * scale / 32) * 32)
+
+
+_KIT_IMAGES = {
+    (690, 728): (736, 704),
+    (782, 768): (768, 768),
+    (375, 768): (768, 384),
+    (732, 662): (672, 736),
+    (593, 698): (704, 608),
+    (646, 768): (768, 640),
+}
+
+
+@pytest.mark.parametrize("canvas", policy.served_canvases())
+def test_match_equals_sglang_and_comfyui(canvas):
+    height, width = canvas
+    sources = [(560, 1843), *_KIT_IMAGES]
+    sources += [(w, h) for h in range(256, 4097, 120) for w in range(max(256, h // 4), min(5760, 4 * h) + 1, 120)]
+    for source in sources:
+        got = rp.resolve_reference_image_size(*source, mode="match", target_width=width, target_height=height)
+        assert got == _reference_match(*source, width, height), source
+
+
+def test_match_keeps_kit_images_native_and_rounds_above_the_area():
     kwargs = dict(mode="match", target_width=1344, target_height=768)
-    assert rp.resolve_reference_image_size(560, 1843, **kwargs) == (1824, 544)
-    assert rp.resolve_reference_image_size(560, 1843, allow_align_above_area=True, **kwargs) == (1856, 576)
+    for source, expected in _KIT_IMAGES.items():
+        assert rp.resolve_reference_image_size(*source, **kwargs) == expected
+    assert rp.resolve_reference_image_size(512, 512, **kwargs) == (512, 512)
+    assert rp.resolve_reference_image_size(560, 1843, **kwargs) == (1856, 576)
+
+
+def test_match_keeps_a_minimum_side_reference_at_the_vae_tile():
+    for height, width in policy.served_canvases():
+        for source in ((256, 1024), (1024, 256), (256, 256)):
+            size = rp.resolve_reference_image_size(*source, mode="match", target_width=width, target_height=height)
+            assert min(size) >= DEFAULT_TILE_SIZE
+            assert size == source[::-1]
+
+
+def test_match_videos_take_their_own_aspect_canvas():
+    assert rp.prepare_reference_frames(np.zeros((2, 1080, 1920, 3), np.uint8), 124).shape[1:3] == (768, 1344)
+    references = [rp.MiniMaxH3Reference(video=np.zeros((48, 480, 480, 3), np.uint8), fps=24.0)]
+    prepared, _ = R.prepare_references(
+        references, 124, _AUDIO_RATE, reference_resize_mode="match", target_height=768, target_width=1344
+    )
+    assert prepared[0].frames.shape[1:3] == (768, 768)
 
 
 @pytest.mark.parametrize("text,expected", [("16:9", (16, 9)), ("9:16", (9, 16)), ("1:1", (1, 1))])
@@ -494,6 +567,7 @@ def _ref(kind, name="references[0]", **fields):
         {"keyframe_sizes": {"image_prompts[0]": (1024, 256)}},
         {"keyframe_sizes": {"image": (256, 1024), "last_image": (5760, 1440)}},
         {"references": [_ref("image", size=(4000, 1000))]},
+        {"references": [_ref("image", size=(256, 1024)), _ref("video", "references[1]", size=(256, 256), fps=24.0)]},
         {"references": [_ref("video", size=(1280, 720), fps=30.0, audio_channels=2), _ref("audio", audio_channels=1)]},
         {"references": [_ref("image")] * 9 + [_ref("video", size=(1280, 720), fps=24.0)] * 3},
     ],
@@ -521,6 +595,16 @@ def test_admit_request_accepts_served_requests(overrides):
         ({"keyframe_sizes": {"image": (6000, 1500)}}, "image is 6000×1500; each side must be from 256 to 5760 px"),
         ({"references": [_ref("image", "references.images[2]", size=(4001, 1000))]}, r"references.images\[2\] must be"),
         ({"references": [_ref("video", size=(100, 401), fps=24.0)]}, "within 1:4 and 4:1"),
+        (
+            {"references": [_ref("image", size=(200, 400))]},
+            "references.0. is 200×400; each side must be from 256 to 5760 px",
+        ),
+        (
+            {"references": [_ref("image", size=(32, 32))]},
+            "references.0. is 32×32; each side must be from 256 to 5760 px",
+        ),
+        ({"references": [_ref("image", size=(5800, 1600))]}, "each side must be from 256 to 5760 px"),
+        ({"references": [_ref("video", size=(200, 400), fps=24.0)]}, "each side must be from 256 to 5760 px"),
         ({"references": [_ref("video")]}, "reports no frame rate"),
         ({"references": [_ref("video", fps=0.0)]}, "reports no frame rate"),
         ({"references": [_ref("image"), _ref("audio")]}, "has no audio stream"),
@@ -623,8 +707,8 @@ def test_admit_request_reference_clip_limits(clips, errors, expect_error):
 _AUDIO_RATE = 32000
 
 
-def _video_reference(seconds: float, with_audio: bool) -> rp.MiniMaxH3Reference:
-    frames = np.zeros((round(seconds * p.MINIMAX_H3_FPS), 8, 8, 3), np.uint8)
+def _video_reference(seconds: float, with_audio: bool, side: int = 256) -> rp.MiniMaxH3Reference:
+    frames = np.broadcast_to(np.zeros((1, side, side, 3), np.uint8), (round(seconds * p.MINIMAX_H3_FPS), side, side, 3))
     audio = torch.zeros(2, round(seconds * _AUDIO_RATE)) if with_audio else None
     return rp.MiniMaxH3Reference(video=frames, audio=audio, sample_rate=_AUDIO_RATE if with_audio else None)
 
@@ -651,3 +735,22 @@ def test_check_references_counts_soundtracks_as_audio(expect_error):
 def test_check_references_accepts_silent_videos_with_three_audios():
     references = [_video_reference(5.0, with_audio=False)] * 3 + [_audio_reference(5.0)] * 3
     assert R.check_references(references) == ["video"] * 3 + ["audio"] * 3
+
+
+@pytest.mark.parametrize(
+    "reference, size",
+    [
+        (rp.MiniMaxH3Reference(image=Image.new("RGB", (200, 400))), "200×400"),
+        (rp.MiniMaxH3Reference(image=np.zeros((32, 32, 3), np.uint8)), "32×32"),
+        (rp.MiniMaxH3Reference(image=torch.zeros(3, 800, 200)), "200×800"),
+        (_video_reference(3.0, with_audio=False, side=200), "200×200"),
+    ],
+)
+def test_check_references_rejects_a_side_below_256(reference, size, expect_error):
+    with expect_error(ValueError, rf"references\[0\] is {size}; each side must be from 256 to 5760 px"):
+        R.check_references([reference])
+
+
+def test_check_references_accepts_minimum_side_references():
+    image = rp.MiniMaxH3Reference(image=Image.new("RGB", (256, 1024)))
+    assert R.check_references([image, _video_reference(3.0, with_audio=False)]) == ["image", "video"]

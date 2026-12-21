@@ -260,7 +260,7 @@ def _image_geometry(source_width: int, source_height: int):
 
 def _video_geometry(source_width: int, source_height: int, num_frames: int = TARGET_FRAMES):
     frames = np.zeros((num_frames, source_height, source_width, 3), dtype=np.uint8)
-    frames = rp.prepare_reference_frames(frames, TARGET_FRAMES, mode="diffusers")
+    frames = rp.prepare_reference_frames(frames, TARGET_FRAMES)
     trimmed = rp.trim_reference_num_frames(frames.shape[0])
     return dict(
         num_latent_frames=p.video_latent_num_frames(trimmed),
@@ -391,13 +391,10 @@ def test_resolve_reference_image_size_match_matches_canvas_area():
     ) == (768, 1344)
 
 
-def test_resolve_reference_image_size_match_upscales_to_canvas_area():
-    height, width = rp.resolve_reference_image_size(
+def test_resolve_reference_image_size_match_never_upscales():
+    assert rp.resolve_reference_image_size(
         512, 512, mode="match", target_width=TARGET_WIDTH, target_height=TARGET_HEIGHT
-    )
-    assert (height, width) == (992, 992)
-    assert height * width <= TARGET_WIDTH * TARGET_HEIGHT
-    assert height % p.MINIMAX_H3_CANVAS_MULTIPLE == 0 and width % p.MINIMAX_H3_CANVAS_MULTIPLE == 0
+    ) == (512, 512)
 
 
 def test_resolve_reference_image_size_defaults_to_match():
@@ -450,22 +447,23 @@ def test_resample_reference_frames_matches_reference(fps):
         assert got is frames
 
 
-def test_prepare_reference_frames_matches_the_target_canvas_like_an_image():
+def test_prepare_reference_frames_uses_its_own_aspect_canvas():
     frames = np.zeros((10, 1080, 1920, 3), dtype=np.uint8)
-    prepared = rp.prepare_reference_frames(frames, TARGET_FRAMES, target_width=768, target_height=768)
-    expected = rp.resolve_reference_image_size(1920, 1080, mode="match", target_width=768, target_height=768)
-    assert prepared.shape[1:3] == expected == (576, 1024)
+    assert rp.prepare_reference_frames(frames, TARGET_FRAMES).shape[1:3] == (768, 1344)
 
     # `shares_memory`, not `is`: the frame-count cap slices first, so a view comes back.
     at_canvas = np.zeros((10, 768, 1344, 3), dtype=np.uint8)
-    passthrough = rp.prepare_reference_frames(at_canvas, TARGET_FRAMES, target_width=1344, target_height=768)
-    assert np.shares_memory(passthrough, at_canvas)
+    assert np.shares_memory(rp.prepare_reference_frames(at_canvas, TARGET_FRAMES), at_canvas)
 
-
-def test_prepare_reference_frames_uses_its_own_aspect_canvas_outside_match():
     frames = np.zeros((10, 480, 480, 3), dtype=np.uint8)
-    prepared = rp.prepare_reference_frames(frames, TARGET_FRAMES, mode="diffusers")
-    assert prepared.shape[1:3] == p.resolve_canvas_size(480, 480) == (768, 768)
+    assert (
+        rp.prepare_reference_frames(frames, TARGET_FRAMES).shape[1:3] == p.resolve_canvas_size(480, 480) == (768, 768)
+    )
+
+
+def test_prepare_reference_frames_matches_reference():
+    frames = np.zeros((10, 480, 480, 3), dtype=np.uint8)
+    prepared = rp.prepare_reference_frames(frames, TARGET_FRAMES)
     assert np.array_equal(prepared, reference_packing.prepare_reference_frames(frames, TARGET_FRAMES))
 
 

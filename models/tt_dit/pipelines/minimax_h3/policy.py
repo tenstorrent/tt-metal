@@ -85,19 +85,14 @@ MINIMAX_H3_MAX_TEXT_TOKENS = int(os.environ.get("MINIMAX_H3_MAX_TEXT_TOKENS", 30
 # Served ref2va image resize mode; other modes are rejected on the request path.
 MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE = "match"
 
-# Vision-tower patches at the reference caps: every image and every video block at the canvas area
-# cap (4 patches per 32x32 merged token, 4,032 per block, which `match` never exceeds) and every
-# video at the longest duration (16 blocks): 229,824.
-MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES = 4 * MINIMAX_H3_MAX_PIXELS // MINIMAX_H3_CANVAS_MULTIPLE**2
-MINIMAX_H3_MAX_REFERENCE_PATCHES = MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES * (
-    MINIMAX_H3_MAX_REFERENCE_IMAGES
-    + MINIMAX_H3_MAX_REFERENCE_VIDEOS
-    * len(sample_reference_video_frames(np.zeros((MINIMAX_H3_MAX_NUM_FRAMES, 1, 1, 3), np.uint8))[1])
-)
-
 # MiniMax API limits on an fl2va keyframe, enforced by `admit_request` and `validate_fl2va`.
 MINIMAX_H3_KEYFRAME_MIN_SIDE = 256
 MINIMAX_H3_KEYFRAME_MAX_SIDE = 5760
+
+# MiniMax API limits on a ref2va reference image or video, enforced by `admit_request` and
+# `references.check_references`. They also keep every reference at or above the VAE encoder's 256 px tile.
+MINIMAX_H3_REFERENCE_MIN_SIDE = 256
+MINIMAX_H3_REFERENCE_MAX_SIDE = 5760
 
 
 def minimax_h3_parse_aspect_ratio(value: str) -> tuple[int, int]:
@@ -239,6 +234,18 @@ def _validate_keyframe_size(name: str, width: int, height: int) -> None:
         )
 
 
+def check_reference_size(name: str, width: int, height: int) -> None:
+    """A reference image or video must be within 1:4 and 4:1, and each side within the MiniMax API limits."""
+    check_reference_aspect_ratio(name, width, height)
+    if not (
+        MINIMAX_H3_REFERENCE_MIN_SIDE <= min(width, height) and max(width, height) <= MINIMAX_H3_REFERENCE_MAX_SIDE
+    ):
+        raise ValueError(
+            f"{name} is {width}×{height}; each side must be from {MINIMAX_H3_REFERENCE_MIN_SIDE} to "
+            f"{MINIMAX_H3_REFERENCE_MAX_SIDE} px"
+        )
+
+
 def validate_ref2va(*, aspect_ratio: tuple[int, int], height: int | None, width: int | None) -> None:
     """`aspect_ratio` must be a published ratio unless an explicit canvas replaces it."""
     _validate_canvas("Ref2VA", aspect_ratio, height, width)
@@ -350,7 +357,7 @@ def admit_request(
         _collect(errors, None, check_reference_clips, clips)
     for reference in references or ():
         if reference.size is not None:
-            _collect(errors, reference.name, check_reference_aspect_ratio, reference.name, *reference.size)
+            _collect(errors, reference.name, check_reference_size, reference.name, *reference.size)
         _collect(errors, reference.name, _check_reference_media, reference)
     if errors:
         raise MiniMaxH3AdmissionError(errors)
@@ -369,8 +376,8 @@ def served_reference_image_sizes(target_height: int, target_width: int) -> tuple
     by_tokens: dict[int, tuple[int, int]] = {}
     multiple = MINIMAX_H3_CANVAS_MULTIPLE
     large = 4096
-    for height in range(multiple, large + 1, multiple):
-        for width in range(multiple, large + 1, multiple):
+    for height in range(MINIMAX_H3_REFERENCE_MIN_SIDE, large + 1, multiple):
+        for width in range(MINIMAX_H3_REFERENCE_MIN_SIDE, large + 1, multiple):
             if width > 4 * height or height > 4 * width:
                 continue
             size = resolve_reference_image_size(
@@ -412,6 +419,18 @@ def decodable_canvases() -> tuple[tuple[int, int], ...]:
 MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES = max(
     4 * (height // MINIMAX_H3_CANVAS_MULTIPLE) * (width // MINIMAX_H3_CANVAS_MULTIPLE)
     for height, width in decodable_canvases()
+)
+
+
+# Vision-tower patches at the reference caps: every image and every video block at the largest canvas
+# above (576x1856 = 1,044 merged 32x32 tokens, 4 patches each: 4,176 per block; a `match` image rounds up to
+# it and a video's own-aspect canvas is one of them) and every video at the longest duration (16 blocks):
+# 238,032.
+MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES = MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES
+MINIMAX_H3_MAX_REFERENCE_PATCHES = MINIMAX_H3_MAX_REFERENCE_BLOCK_PATCHES * (
+    MINIMAX_H3_MAX_REFERENCE_IMAGES
+    + MINIMAX_H3_MAX_REFERENCE_VIDEOS
+    * len(sample_reference_video_frames(np.zeros((MINIMAX_H3_MAX_NUM_FRAMES, 1, 1, 3), np.uint8))[1])
 )
 
 

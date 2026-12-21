@@ -70,7 +70,7 @@ from .packing_ref2va import (
     resolve_reference_image_size,
     trim_reference_num_frames,
 )
-from .policy import align_num_frames, get_num_frames
+from .policy import align_num_frames, check_reference_size, get_num_frames
 
 # The audio VAE hops 800 samples at 32 kHz. Its `encode` right-pads the waveform up
 # to a whole hop with ZEROS, which our device encoder does not do -- it asserts
@@ -81,6 +81,17 @@ MINIMAX_H3_AUDIO_HOP = 800
 MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS = math.ceil(
     get_num_frames(MINIMAX_H3_MAX_DURATION) * MINIMAX_H3_AUDIO_LATENTS_PER_SECOND / MINIMAX_H3_FPS
 )
+
+
+def _reference_size(media) -> tuple[int, int]:
+    """``(width, height)`` of an in-memory reference image or video, read off its shape."""
+    if isinstance(media, list):
+        return _reference_size(media[0])
+    if isinstance(media, Image.Image):
+        return media.size
+    if isinstance(media, torch.Tensor):
+        return media.shape[-1], media.shape[-2]
+    return media.shape[-2], media.shape[-3]
 
 
 def check_references(references: Sequence[MiniMaxH3Reference], audio_sampling_rate: int | None = None) -> list[str]:
@@ -101,6 +112,10 @@ def check_references(references: Sequence[MiniMaxH3Reference], audio_sampling_ra
         else:
             duration_s = None
         check_reference_clip(f"references[{index}]", kind, duration_s)
+        if kind != "audio":
+            check_reference_size(
+                f"references[{index}]", *_reference_size(entry.image if kind == "image" else entry.video)
+            )
         clips.append(MiniMaxH3ReferenceClip(kind, duration_s, entry.has_audio))
     check_reference_clips(clips)
     return kinds
@@ -176,13 +191,7 @@ def prepare_references(
             reference.image = prepare_reference_image(image, height, width)
         elif reference.kind == "video":
             frames = resample_reference_frames(reference_media_to_uint8(entry.video), float(entry.fps))
-            reference.frames = prepare_reference_frames(
-                frames,
-                num_frames,
-                mode=reference_resize_mode,
-                target_width=target_width,
-                target_height=target_height,
-            )
+            reference.frames = prepare_reference_frames(frames, num_frames)
         if reference.has_audio:
             reference.waveform = prepare_reference_waveform(
                 entry.audio,

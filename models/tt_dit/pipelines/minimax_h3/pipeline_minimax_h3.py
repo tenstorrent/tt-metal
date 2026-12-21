@@ -397,8 +397,8 @@ MODEL_NAME = "minimax-h3"
 # for SP alignment. The top rung is the admission cap: a longer request raises.
 MINIMAX_H3_BUCKET_LADDER = (22528, 31744, 44032, 61440, 86016, 120832)
 
-# ref2va ladder; the top rung must admit everything the ref2va arena caps do (326432 rows, aligned).
-MINIMAX_H3_REF2VA_BUCKET_LADDER = (32768, 61440, 86016, 118784, 176128, 245760, 326656)
+# ref2va ladder; the top rung must admit everything the ref2va arena caps do (328480 rows, aligned).
+MINIMAX_H3_REF2VA_BUCKET_LADDER = (32768, 61440, 86016, 118784, 176128, 245760, 328704)
 
 # 4x8 ladders: SP=8 aligns to 256, so rungs sit at most ~15% apart. Same top-rung rule as above. #N
 MINIMAX_H3_BUCKET_LADDER_4X8 = (
@@ -406,20 +406,20 @@ MINIMAX_H3_BUCKET_LADDER_4X8 = (
 )  # fmt: skip
 MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8 = (
     24064, 28416, 33536, 39680, 46848, 55296, 65280, 76800, 90368, 106496, 125440, 147712, 173824,
-    204544, 240640, 283136, 326656,
+    204544, 240640, 283136, 328704,
 )  # fmt: skip
 
 # ref2va text-encoder pad targets below the prompt arena cap; the cap itself is always the top rung.
 MINIMAX_H3_REF2VA_PRESENTATION_RUNGS = (1024, 4096, 8192, 16384, 32768)
 
 # ref2va vision-tower pad targets, in patches; each rung is one set of tower programs. Every 1024 up
-# to 14336, then ~7% steps. The bottom rung is the first above the smallest reference block (2112
-# patches); the top must cover the reference caps or 4x the prompt arena, whichever is smaller.
+# to 14336, then ~7% steps. Requests below the bottom rung pad up to it; the top must cover the
+# reference caps (238,032) or 4x the prompt arena, whichever is smaller.
 MINIMAX_H3_VISION_PATCH_LADDER = (
     3072, 4096, 5120, 6144, 7168, 8192, 9216, 10240, 11264, 12288, 13312, 14336,
     16384, 18432, 20480, 22528, 24576, 26624, 28672, 31744, 34816, 37888, 40960, 44032,
     48128, 52224, 56320, 61440, 66560, 71680, 77824, 83968, 90112, 97280, 104448, 112640,
-    121856, 131072, 141312, 152576, 163840, 176128, 189440, 203776, 219136, 230400,
+    121856, 131072, 141312, 152576, 163840, 176128, 189440, 203776, 219136, 238592,
 )  # fmt: skip
 
 
@@ -473,8 +473,10 @@ class MiniMaxH3ArenaCaps:
     def for_task(cls, task: str) -> "MiniMaxH3ArenaCaps":
         """Defaults sized to the task's envelope; ref2va needs much larger prompt and conditioning caps."""
         if task == "ref2va":
-            # prompt: the largest presentation the reference caps admit (60971 tokens), aligned.
-            return cls(prompt=61440, condition_video_rows=149632, condition_audio_rows=2432)
+            # prompt: the largest presentation the reference caps admit (63023 tokens at 1044 per block), aligned.
+            # condition_video_rows: 9 images and at most 107 latent frames of video (clips within 15 s together),
+            # at most 1044 rows each, need 121104.
+            return cls(prompt=63488, condition_video_rows=149632, condition_audio_rows=2432)
         return cls()
 
     def validate(self) -> None:
@@ -585,7 +587,7 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
 #
 #   * `residency`: a Wormhole chip has 12 GB of DRAM against Blackhole's 32 GB. t2va keeps its stages loaded across
 #     requests except the video VAE, whose decoder each device keeps 1/SP of through the denoise; ref2va's
-#     61440-token prompt encode fits beside no other stage, so it evicts each stage before the next loads.
+#     63488-token prompt encode fits beside no other stage, so it evicts each stage before the next loads.
 #   * `dit_fsdp: True`: the DiT weights are sharded across the SP axis too and gathered layer by layer.
 #   * `num_links: 4`, matching the 4 KB router payload the Wormhole Galaxy meshes open with.
 #
@@ -601,7 +603,7 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         # Dynamic length by default, as on the Blackhole 4x8; the bucket ladder stays as the backup path and the
         # admission cap.
         "dynamic_length": True,
-        # Allocated per request: kept resident, it leaves no room for ref2va's token refiner at the 61440-token
+        # Allocated per request: kept resident, it leaves no room for ref2va's token refiner at the 63488-token
         # prompt cap on a 12 GB chip.
         "resident_kv_gather_pair": False,
         "bucket_denoise": True,
@@ -2798,8 +2800,8 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
 
     @staticmethod
-    def _warmup_image(size: int = 512) -> Image.Image:
-        y, x = np.mgrid[0:size, 0:size].astype(np.uint8)
+    def _warmup_image(width: int = 512, height: int = 512) -> Image.Image:
+        y, x = np.mgrid[0:height, 0:width].astype(np.uint8)
         return Image.fromarray(np.stack([x, y, x ^ y], axis=-1), "RGB")
 
     def _warmup_audio(self, seconds: float = 1.0) -> tuple[torch.Tensor, int]:
@@ -2843,9 +2845,15 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             audio=waveform,
             sample_rate=sample_rate,
         )
+
+        # Reference images at the canvas size: `match` never upscales, so a smaller warm image would leave the
+        # 9-image rung request well below the condition rows a served request reaches.
+        def canvas_image() -> MiniMaxH3Reference:
+            return MiniMaxH3Reference(image=self._warmup_image(width, height))
+
         rung_requests: dict[int, dict] = {}
         if len(ladder) > 1:
-            images = [MiniMaxH3Reference(image=self._warmup_image()) for _ in range(MINIMAX_H3_MAX_REFERENCE_IMAGES)]
+            images = [canvas_image() for _ in range(MINIMAX_H3_MAX_REFERENCE_IMAGES)]
             rung_requests[ladder[1]] = dict(
                 references=images,
                 num_frames=num_frames,
@@ -2861,13 +2869,13 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             )
         # Last: the full-duration request owns the cap (the top rung, or a dynamic cap that lands on a lower rung).
         rung_requests[self.max_sequence_length] = dict(
-            references=[MiniMaxH3Reference(image=self._warmup_image()), video_audio],
+            references=[canvas_image(), video_audio],
             num_frames=full_frames,
             height=height,
             width=width,
         )
         self.warmup(
-            references=[MiniMaxH3Reference(image=self._warmup_image())],
+            references=[canvas_image()],
             num_frames=num_frames,
             height=height,
             width=width,
