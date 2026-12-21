@@ -290,6 +290,14 @@ inline void body() {
 #else
             const uint32_t i0 = kb * ablk;
 #endif
+#elif defined(AMM_TTL)
+            // (GCB11 A/B hook PIPE_TTPROG=cmp: tt-metal's buffers: the own block in place ("own" = its in0), the other
+            // R - 1 in arrival order from slot 0 of in0 (= its in2))
+            static_assert(A_RES, "AMM_TTL: the resident activation (gather_in0, ring order, own in place)");
+            const uint32_t a_wait = b * ablk;
+            const bool own = b == 0;
+            const uint32_t cba = own ? cb_own : cb_in0;
+            const uint32_t i0 = own ? 0u : (b - 1) * ablk;
 #else
             const uint32_t a_wait = A_RES ? (b + 1) * ablk : ablk;
 #ifdef AMM_AVO_OWN
@@ -602,7 +610,11 @@ inline void body() {
         cb_pop_front(cb_in1, NB * wblk);
     }
     if constexpr (A_RES) {
+#ifdef AMM_TTL
+        cb_pop_front(cb_in0, (NB - 1) * ablk);
+#else
         cb_pop_front(cb_in0, NB * ablk);
+#endif
     }
 }
 

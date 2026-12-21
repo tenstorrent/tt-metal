@@ -87,7 +87,16 @@ void kernel_main() {
         cb_push_back(cb_own, shard_tiles);
     }
 #endif
+#ifdef AMM_TTL
+    // (GCB11 A/B hook PIPE_TTPROG=in0: tt-metal's buffers: in0 (= its in2) holds the R - 1 shards that move, in arrival
+    // order; the own shard stays in the activation (AMM_IN0_OWN); the neighbour ring in ring order only)
+#if !(defined(AMM_IN0_NRING) && defined(AMM_IN0_ROT) && defined(AMM_IN0_OWN))
+#error "gcb_in0: AMM_TTL is the neighbour ring in ring order with the own shard in place"
+#endif
+    cb_reserve_back(cb_in0, (R - 1) * shard_tiles);
+#else
     cb_reserve_back(cb_in0, R * shard_tiles);
+#endif
     const uint32_t base = get_write_ptr(cb_in0);
     bool landed[R];
     for (uint32_t k = 0; k < R; ++k) {
@@ -101,7 +110,9 @@ void kernel_main() {
         const uint32_t nb = ring == 0 ? R - 1 : ring - 1;  // the ring core this one forwards to
         const uint32_t nx = get_common_vararg(2 * nb), ny = get_common_vararg(2 * nb + 1);
         const uint64_t n_cnt = get_noc_addr(nx, ny, cnt_addr);
-#if defined(AMM_IN0_ROT)
+#if defined(AMM_TTL)
+        auto slot = [](uint32_t s, uint32_t) { return s - 1; };  // (step s >= 1 only: the own shard has no slot)
+#elif defined(AMM_IN0_ROT)
         auto slot = [](uint32_t s, uint32_t) { return s; };
 #else
         auto slot = [](uint32_t, uint32_t k) { return k; };
@@ -137,7 +148,13 @@ void kernel_main() {
                 noc_async_read_barrier();
             }
 #ifdef AMM_IN0_PUSH_EACH
+#ifdef AMM_TTL
+            if (s > 0) {
+                cb_push_back(cb_in0, shard_tiles);
+            }
+#else
             cb_push_back(cb_in0, shard_tiles);
+#endif
 #else
             landed[k] = true;
             uint32_t p = prefix;

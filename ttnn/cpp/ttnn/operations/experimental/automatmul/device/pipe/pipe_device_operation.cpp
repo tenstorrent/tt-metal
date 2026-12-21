@@ -773,17 +773,31 @@ ProgramSpec lower(const PipeParams& attrs, const ProgramDescriptor& pd, const Te
 // order) built as tt-metal's own Metal 2.0 program (matmul_multicore_reuse_mcast_1d_program_factory.cpp
 // create_program_gather_in0_artifacts): its three kernels, DFBs (in0 borrowed from the activation, in2, the in1 relay,
 // out borrowed from the output, intermed0), semaphore, named args, RISC / NoC pinning, inside this op. =1: every
-// kernel tt-metal's; =in1: tt-metal's program with pipe_in1.cpp as the in1 reader (the bisection of GCB10-2).
+// kernel tt-metal's; else a '+'-joined set of in0 / in1 / cmp: those kernels ours in tt-metal's program (gcb_in0.cpp's
+// neighbour ring with the own shard in place, pipe_in1.cpp, compute.cpp with the own block in place; in0 / cmp under
+// AMM_TTL, tt-metal's buffer layout) (the bisection of GCB10-2).
 std::string ttprog_mode() {
     const auto m = debug::get("PIPE_TTPROG");
     return m.has_value() ? *m : std::string{};
+}
+bool ttprog_ours(const char* k) {
+    const std::string m = "+" + ttprog_mode() + "+";
+    return m.find(std::string("+") + k + "+") != std::string::npos;
 }
 
 void ttprog_check(const PipeParams& attrs) {
     const auto& s = attrs.shape;
     const auto m = ttprog_mode();
-    if (m != "1" && m != "in1") {
-        refuse("PIPE_TTPROG is 1 or in1");
+    std::string rest = m == "1" ? std::string{} : m;
+    for (const char* k : {"in0", "in1", "cmp"}) {
+        const auto pos = rest.find(k);
+        if (pos != std::string::npos) {
+            rest.erase(pos, 3);
+        }
+    }
+    rest.erase(std::remove(rest.begin(), rest.end(), '+'), rest.end());
+    if (m.empty() || !rest.empty()) {
+        refuse("PIPE_TTPROG is 1 or a '+'-joined set of in0, in1, cmp");
     }
     if (s.form != PipeForm::Gather || !s.ring_order || !s.out_sharded || s.bias || s.untilize || s.in0_tr ||
         attrs.plan.spill != 0 || s.R < 2) {
@@ -794,7 +808,7 @@ void ttprog_check(const PipeParams& attrs) {
 ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& output) {
     const auto& s = attrs.shape;
     const auto& p = attrs.plan;
-    const bool own_in1 = ttprog_mode() == "in1";
+    const bool own_in1 = ttprog_ours("in1");
     const CoreRangeSet wk = cores_of(attrs.workers);
     const auto a_fmt = hw::dt_format(s.epi.idt);
     const auto o_fmt = hw::dt_format(s.epi.odt);
@@ -841,21 +855,38 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
         .data_format_metadata = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
         .tile_format_metadata = Tile({32, 32})});
     spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{"in0_ring_signal"}, .target_nodes = wk});
-    // in0 ring: RISCV_1 on NoC1 (preferred_noc_for_dram_write), as tt-metal
+    // in0 ring: RISCV_1 on NoC1 (preferred_noc_for_dram_write), as tt-metal (or gcb_in0.cpp with PIPE_TTPROG in0)
     {
         KernelSpec ks;
         ks.unique_id = KernelSpecName{kKName[0]};
-        ks.source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
-                    "reader_bmm_tile_layout_in0_ring_all_gather_metal2.cpp";
-        ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0",
-                                      .endpoint_type = DFBEndpointType::PRODUCER},
-                           DFBBinding{.dfb_spec_name = DFBSpecName{"in2"}, .accessor_name = "in2",
-                                      .endpoint_type = DFBEndpointType::PRODUCER}};
         ks.semaphore_bindings = {SemaphoreBinding{.semaphore_spec_name = SemaphoreSpecName{"in0_ring_signal"},
                                                   .accessor_name = "in0_ring_signal"}};
-        ks.compile_time_args = {{"shard_width_in_tiles", s.KB}, {"shard_height_in_tiles", s.MR},
-                                {"ring_size", s.R}, {"k_tiles", s.KV}};
-        ks.runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx", "next_core_noc_x", "next_core_noc_y"}};
+        if (ttprog_ours("in0")) {
+            ks.source = std::filesystem::path(attrs.kernel_dir + "/gcb_in0.cpp");
+            ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in2"}, .accessor_name = "in0",
+                                          .endpoint_type = DFBEndpointType::PRODUCER},
+                               DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "own",
+                                          .endpoint_type = DFBEndpointType::PRODUCER}};
+            ks.advanced_options.compile_time_varargs = {1u, s.R, s.MR * s.KB * s.a_tb, s.MR * s.KB, 0u};
+            ks.advanced_options.num_runtime_varargs = 2;
+            ks.advanced_options.num_common_runtime_varargs = 2 * s.R + ((p.in0_direct == 2 || p.in0_gmc) ? 5u : 0u);
+            for (const auto& [n, v] : std::vector<std::pair<std::string, std::string>>{
+                     {"AMM_IN0_ROT", "1"}, {"AMM_IN0_NRING", "1"}, {"AMM_IN0_OWN", "1"}, {"AMM_IN0_COMMON", "1"},
+                     {"AMM_TTL", "1"}}) {
+                ks.compiler_options.defines.emplace(n, v);
+            }
+        } else {
+            ks.source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
+                        "reader_bmm_tile_layout_in0_ring_all_gather_metal2.cpp";
+            ks.dfb_bindings = {DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0",
+                                          .endpoint_type = DFBEndpointType::PRODUCER},
+                               DFBBinding{.dfb_spec_name = DFBSpecName{"in2"}, .accessor_name = "in2",
+                                          .endpoint_type = DFBEndpointType::PRODUCER}};
+            ks.compile_time_args = {{"shard_width_in_tiles", s.KB}, {"shard_height_in_tiles", s.MR},
+                                    {"ring_size", s.R}, {"k_tiles", s.KV}};
+            ks.runtime_arg_schema = {
+                .runtime_arg_names = {"is_worker_core", "ring_idx", "next_core_noc_x", "next_core_noc_y"}};
+        }
         ks.hw_config = DataMovementHardwareConfig{.config_1xx = DataMovementHardwareConfig::DataMovement1XXConfig{
                                                       .processor = DataMovementProcessor::RISCV_1, .noc = NOC::NOC_1}};
         spec.kernels.push_back(std::move(ks));
@@ -893,6 +924,25 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
         ks.unique_id = KernelSpecName{kKName[2]};
         ks.source = "ttnn/cpp/ttnn/operations/matmul/device/kernels/compute/"
                     "bmm_large_block_zm_fused_bias_activation_gathered_metal2.cpp";
+        const bool own_cmp = ttprog_ours("cmp");
+        if (own_cmp) {  // compute.cpp: the head's defines (the row loop unless PIPE_FASTMM=0) + the own block in place
+            ks.source = std::filesystem::path(attrs.kernel_dir + "/compute.cpp");
+            const auto fd = debug::get("PIPE_FASTMM") == std::optional<std::string>("0") ? hw::Defines{}
+                                                                                         : hw::fast_mm_defines(32);
+            for (const auto& [n, v] : fd) {
+                ks.compiler_options.defines.emplace(n, v);
+            }
+            for (const auto& [n, v] : hw::act_defines(s.epi.act, hw::act_half(s.epi.act, s.MR * 32, 32))) {
+                ks.compiler_options.defines.emplace(n, v);
+            }
+            ks.compiler_options.defines.emplace("AMM_PIPE", "1");
+            ks.compiler_options.defines.emplace("AMM_AVO_OWN", "1");
+            ks.compiler_options.defines.emplace("AMM_TTL", "1");
+            ks.advanced_options.compile_time_varargs = {1u, 2u, 3u, 4u, s.MR, s.W, s.KB, s.NB, osh, osw, 0u, 1u, 1u, 0u,
+                                                        0u, s.W, osh, osw, 3u};
+            ks.advanced_options.num_runtime_varargs = 5;
+        }
+        if (!own_cmp) {
         ks.compiler_options.defines.emplace("PACKER_L1_ACC", "1");
         if (d32) {
             ks.compiler_options.defines.emplace("FP32_DEST_ACC_EN", "1");
@@ -915,6 +965,7 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
                                 {"out_block_num_tiles", s.MR * s.W},
                                 {"untilize_out", 0u}};
         ks.runtime_arg_schema = {.runtime_arg_names = {"is_worker_core", "ring_idx"}};
+        }
         ComputeHardwareConfig hwc;
         hwc.fpu_math_fidelity = fidelity(s.fid);
         hwc.sfpu_precision_mode = Precision::Precise;
@@ -924,6 +975,18 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
             hwc.unpack_modes.emplace(DFBSpecName{"intermed0"}, UnpackMode::UnpackToDest);
         }
         ks.hw_config = hwc;
+        if (own_cmp) {
+            ks.dfb_bindings = {
+                DFBBinding{.dfb_spec_name = DFBSpecName{"in2"}, .accessor_name = "in0",
+                           .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{.dfb_spec_name = DFBSpecName{"in1"}, .accessor_name = "in1",
+                           .endpoint_type = DFBEndpointType::CONSUMER},
+                DFBBinding{.dfb_spec_name = DFBSpecName{"out"}, .accessor_name = "out",
+                           .endpoint_type = DFBEndpointType::PRODUCER},
+                DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "own",
+                           .endpoint_type = DFBEndpointType::CONSUMER}};
+            spec.kernels.push_back(std::move(ks));
+        } else {
         ks.dfb_bindings = {
             DFBBinding{.dfb_spec_name = DFBSpecName{"in0"}, .accessor_name = "in0", .endpoint_type = DFBEndpointType::CONSUMER},
             DFBBinding{.dfb_spec_name = DFBSpecName{"in2"}, .accessor_name = "in2", .endpoint_type = DFBEndpointType::CONSUMER},
@@ -934,6 +997,7 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
             DFBBinding{.dfb_spec_name = DFBSpecName{"intermed0"}, .accessor_name = "intermed0",
                        .endpoint_type = DFBEndpointType::CONSUMER}};
         spec.kernels.push_back(std::move(ks));
+        }
     }
     spec.work_units.push_back(WorkUnitSpec{
         .name = "ring",
@@ -945,23 +1009,35 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
 ProgramRunArgs run_args_tt(const PipeParams& attrs, ttnn::MeshDevice* dev, const Tensor& a, const Tensor& output,
                            bool pipes) {
     const auto& s = attrs.shape;
-    const bool own_in1 = ttprog_mode() == "in1";
+    const bool own_in1 = ttprog_ours("in1"), own_in0 = ttprog_ours("in0"), own_cmp = ttprog_ours("cmp");
     KernelRunArgs k0{.kernel = KernelSpecName{kKName[0]}};
     KernelRunArgs k1{.kernel = KernelSpecName{kKName[1]}};
     KernelRunArgs kc{.kernel = KernelSpecName{kKName[2]}};
     for (uint32_t i = 0; i < s.R; ++i) {
         const auto& core = attrs.workers[i];
         const auto nx = dev->worker_core_from_logical_core(attrs.workers[(i + s.R - 1) % s.R]);
-        AddRuntimeArgsForNode(k0.runtime_arg_values, core,
-                              {{"is_worker_core", 1u}, {"ring_idx", i}, {"next_core_noc_x", uint32_t(nx.x)},
-                               {"next_core_noc_y", uint32_t(nx.y)}});
+        if (own_in0) {
+            k0.advanced_options.runtime_varargs[core] = std::vector<uint32_t>{static_cast<uint32_t>(a.mesh_buffer().address()), i};
+        } else {
+            AddRuntimeArgsForNode(k0.runtime_arg_values, core,
+                                  {{"is_worker_core", 1u}, {"ring_idx", i}, {"next_core_noc_x", uint32_t(nx.x)},
+                                   {"next_core_noc_y", uint32_t(nx.y)}});
+        }
         if (own_in1) {
             const auto v = in1_rt(attrs, i, 0u, 0u);
             k1.advanced_options.runtime_varargs[core] = std::vector<uint32_t>(v.begin(), v.end());
         } else {
             AddRuntimeArgsForNode(k1.runtime_arg_values, core, {{"is_worker_core", 1u}, {"ring_idx", i}});
         }
-        AddRuntimeArgsForNode(kc.runtime_arg_values, core, {{"is_worker_core", 1u}, {"ring_idx", i}});
+        if (own_cmp) {
+            kc.advanced_options.runtime_varargs[core] = std::vector<uint32_t>{1u, 0u, 0u, 0u, i};
+        } else {
+            AddRuntimeArgsForNode(kc.runtime_arg_values, core, {{"is_worker_core", 1u}, {"ring_idx", i}});
+        }
+    }
+    if (own_in0) {
+        const auto v = in0_crt(attrs, dev);
+        k0.advanced_options.common_runtime_varargs = std::vector<uint32_t>(v.begin(), v.end());
     }
     ProgramRunArgs ra;
     ra.kernel_run_args.push_back(std::move(k0));

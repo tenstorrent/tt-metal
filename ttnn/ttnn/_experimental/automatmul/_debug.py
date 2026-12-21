@@ -278,9 +278,9 @@ ones this package applies (the ops' arguments):
   PIPE_AVOPLANT=w|a   C++ (GCB10): availability order's planted races (the race test must fail with them; never for use):
                       w (with PIPE_AVO=ring) each weight block published before it lands; a compute waits for the
                       first activation shard only
-  PIPE_TTPROG=1|in1   C++ (GCB11, DESIGN.md 2.95 round 6): measurement only: gather_in0 + stream_in1 built as tt-metal's
-                      own program (its kernels, buffers and args) inside automatmul; in1 = with pipe_in1.cpp as its in1
-                      reader
+  PIPE_TTPROG=1|set  C++ (GCB11, DESIGN.md 2.95 round 6): measurement only: gather_in0 + stream_in1 built as tt-metal's
+                      own program (its kernels, buffers and args) inside automatmul; set = a '+'-joined set of in0 /
+                      in1 / cmp: those kernels automatmul's (gcb_in0 neighbour ring, pipe_in1, compute) in that program
 (The hooks only the removed Python planner read, MEMO, NOCSWAP, ASIDE, COMPACT, IN0_SENDER, 2D_*, WDIST_RA, ROWS_RA,
 1D_WVC, 1D_WFLUSH, 1D_WNOC, BANDS_SKIP, MLP_*, XRD_ACCT / _*_DELAY / _DEPTH / _NSP / _DBG*, XRS_*, are refused as
 unknown since DESIGN.md §2.34.)
