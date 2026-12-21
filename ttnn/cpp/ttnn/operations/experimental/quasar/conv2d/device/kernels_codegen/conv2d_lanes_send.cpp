@@ -85,22 +85,11 @@ void kernel_main() {
             }
         }
     }
-    // Runtime direct: Noc::async_write takes a channel only as an option of its own and no transaction id to count.
+    // (a slot is one burst at most: the assert above; each write carries `trid`, the id of the hart's count)
     auto send = [&](uint32_t from, uint32_t to, uint32_t bytes) __attribute__((noinline)) {
         for (uint32_t i = 0; i < cores; ++i) {
-            ncrisc_noc_fast_write<noc_mode, true>(
-                noc_index,
-                write_cmd_buf,
-                store + from,
-                core_store[i] + to,
-                bytes,
-                NOC_UNICAST_WRITE_VC,
-                false,  // one core
-                false,  // not linked
-                1,
-                true,
-                false,  // acknowledged
-                trid);
+            noc_async_write_one_packet_with_trid(
+                store + from, core_store[i] + to, bytes, trid, write_cmd_buf, noc_index, NOC_UNICAST_WRITE_VC);
         }
     };
 #else

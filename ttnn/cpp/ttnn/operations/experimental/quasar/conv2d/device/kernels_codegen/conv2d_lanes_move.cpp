@@ -162,25 +162,18 @@ void kernel_main() {
     static_assert(lanes::Signal::packed % sizeof(uint64_t) == 0, "the NEOs' fields are one aligned doubleword");
     volatile uint64_t* const packed = lanes::shared_doubleword(store + lanes::Signal::packed);
     // One packet: `tiles` output tiles of a foreign row on request channel `vc`, from tile `from` of the store to
-    // the NoC address `to`, once fewer than `most` packets of the hart are unacknowledged (`most` is a group's).
-    // Runtime direct: Noc::async_write takes a channel only as an option of its own and no transaction id to count.
+    // the NoC address `to`, once fewer than `most` packets of the hart are unacknowledged (`most` is a group's). The
+    // write carries kWriteTrid, the id of that count.
+    static_assert(
+        lanes::part_tiles * lanes::tile_bytes <= NOC_MAX_BURST_SIZE &&
+            lanes::num_banks * lanes::tile_bytes <= NOC_MAX_BURST_SIZE,
+        "a packet of the hart is one burst at most");
     uint32_t most = window;
     auto write = [&](uint32_t vc, uint32_t from, uint64_t to, uint32_t tiles) __attribute__((always_inline)) {
         while (lanes::outstanding(kWriteTrid) >= most) {
         }
-        ncrisc_noc_fast_write<noc_mode, true>(
-            noc_index,
-            write_cmd_buf,
-            store + from * lanes::tile_bytes,
-            to,
-            tiles * lanes::tile_bytes,
-            vc,
-            false,  // one core
-            false,  // not linked
-            1,
-            true,
-            false,  // acknowledged
-            kWriteTrid);
+        noc_async_write_one_packet_with_trid(
+            store + from * lanes::tile_bytes, to, tiles * lanes::tile_bytes, kWriteTrid, write_cmd_buf, noc_index, vc);
     };
     // A row's packets of a group, and a packet's tiles: a whole row's parts, or a half row's runs.
     const uint32_t packets = half != 0 ? pairs : group_tiles / lanes::part_tiles;
