@@ -169,6 +169,16 @@ def _sfpu_binary_block_golden(
     return src_A, tile_cnt_A, src_B, golden_tensor
 
 
+def _datacopy_adds_zero(format_variant, dest_acc):
+    """The FPU route with a 32-bit Dest copies SrcA into Dest as ELWADD with a zeroed SrcB, so
+    -0.0 becomes +0.0 (-0 + +0) before the SFPU sees it."""
+    return (
+        format_variant is not None
+        and format_variant.uses_fpu
+        and dest_acc == DestAccumulation.Yes
+    )
+
+
 def _run_sfpu_binary_llk_golden(
     formats,
     dest_acc,
@@ -302,13 +312,7 @@ def _run_sfpu_binary_llk_golden(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     )
 
-    # The FPU route with a 32-bit Dest copies SrcA into Dest as ELWADD with a zeroed SrcB, so
-    # -0.0 becomes +0.0 (-0 + +0) before the SFPU sees it.
-    datacopy_adds_zero = (
-        format_variant is not None
-        and format_variant.uses_fpu
-        and dest_acc == DestAccumulation.Yes
-    )
+    datacopy_adds_zero = _datacopy_adds_zero(format_variant, dest_acc)
     if (
         sfpu_bcast_dim != BroadcastType.None_
         and mathop != MathOperation.SfpuElwmul
@@ -680,9 +684,27 @@ _DIV_SPECIAL_CASE_CHECKS = {
 }
 
 
-def _check_div_special_cases(res_tensor):
+def _with_zero_sign_dropped(prepare_stimuli):
+    """Stimuli as the SFPU sees them after a datacopy that adds +0.0 (see _datacopy_adds_zero)."""
+
+    def prepare(formats, input_dimensions, src0_idx, src1_idx, mathop):
+        src_A, tile_cnt_A, src_B = prepare_stimuli(
+            formats, input_dimensions, src0_idx, src1_idx, mathop
+        )
+        return src_A + 0.0, tile_cnt_A, src_B
+
+    return prepare
+
+
+_INF_SIGN_FLIP = {"pos_inf": "neg_inf", "neg_inf": "pos_inf"}
+
+
+def _check_div_special_cases(res_tensor, zero_sign_dropped=False):
     """Check each special-case lane exactly, including the sign of a zero."""
     for lane, dividend, divisor, kind in _DIV_SPECIAL_CASE_LANES:
+        if zero_sign_dropped and divisor == 0 and math.copysign(1.0, divisor) < 0:
+            # x / -0.0 arrives as x / +0.0.
+            kind = _INF_SIGN_FLIP.get(kind, kind)
         actual = res_tensor[lane].item()
         assert _DIV_SPECIAL_CASE_CHECKS[kind](
             actual
@@ -806,9 +828,13 @@ def test_eltwise_binary_sfpu_float_quasar(
     assert (
         format_variant is not None
     ), f"no Quasar SFPU route for {formats} dest_acc={dest_acc}"
-    post_check = (
-        _check_div_special_cases if mathop == MathOperation.SfpuElwdiv else None
-    )
+    prepare_stimuli = _prepare_float_stimuli
+    post_check = None
+    if mathop == MathOperation.SfpuElwdiv:
+        zero_sign_dropped = _datacopy_adds_zero(format_variant, dest_acc)
+        if zero_sign_dropped:
+            prepare_stimuli = _with_zero_sign_dropped(prepare_stimuli)
+        post_check = lambda res: _check_div_special_cases(res, zero_sign_dropped)
     # A 32-bit Dest DIV runs two Newton-Raphson steps in every approximation mode; the
     # default 5% tolerance would also pass the bare LUT seed, so gate it by ULP instead.
     max_ulp = (
@@ -822,7 +848,7 @@ def test_eltwise_binary_sfpu_float_quasar(
         dest_acc,
         tile_indices,
         mathop,
-        prepare_stimuli=_prepare_float_stimuli,
+        prepare_stimuli=prepare_stimuli,
         post_check=post_check,
         approx_mode=approx_mode,
         run_types=run_types,
