@@ -19,8 +19,8 @@
 // run with each section packed twice to the same output tiles, the second time with L1 accumulation on (out = 2 x in).
 // 40 = one run through the tile forms (copy_src_to_dest_tile / copy_direct_to_dest_tile and pack_tile per tile).
 // 42 = one run that transposes each tile (tiles_per_section 1): for a Float32 input at a 32-bit Dest the copy to Dest
-// followed by transpose_dest_init / transpose_dest_tile; else (Blackhole only) transpose_init / transpose_tile.
-// 44 = 42 with transpose_of_faces false: every 16x16 face transposed in place.
+// followed by transpose_dest_init / transpose_dest_tile; else transpose_init / transpose_tile.
+// 44 = 42 with transpose_of_faces false: every 16x16 face transposed in place (unpacker form: Blackhole only).
 // 45 / 46 = 42 / 44 with the Dest-only transpose for every input: the copy to Dest, then transpose_dest_init /
 // transpose_dest_tile at the kernel's Dest width.
 // Blackhole only: 41 = one run with reconfig_data_format_srca(in0) before every section's copy; 43 = one run with the
@@ -89,11 +89,7 @@ void copy_to_dest(In in) {
             ex::transpose_dest_init<faces>();
             ex::transpose_dest_tile<faces>(0);
         } else {
-#ifndef ARCH_QUASAR
             ex::transpose_tile(in, 0, 0);
-#else
-            static_assert(DIRECT<In>, "Quasar runs modes 42 and 44 only on a direct-path input (transpose in Dest)");
-#endif
         }
         return;
     }
@@ -144,9 +140,7 @@ template <
 void copy_sections(DfbIn& in, DfbOut& out) {
     static_assert(NumTiles % TPS == 0, "no tails: the section divides the run");
     if constexpr ((MODE == 42 || MODE == 44) && !DIRECT<In>) {
-#ifndef ARCH_QUASAR
         ex::transpose_init<MODE == 42 /*transpose_of_faces*/>(in.template front<In>());
-#endif
     } else {
         copy_init(in.template front<In>());
     }

@@ -88,8 +88,8 @@ constexpr bool llk_direct_path_format() {
 }
 
 // 2.0 transpose_init / transpose_tile / transpose_block (the unpacker transposes on the way into SrcA): any Src-path
-// format.
-template <DataFormat F, bool is_fp32_dest_acc_en>
+// format, with or without the transpose of faces, 1 or 4 faces per tile (num_faces is not looked at).
+template <DataFormat F, bool is_fp32_dest_acc_en, bool transpose_of_faces = true, std::uint32_t num_faces = 4>
 constexpr bool llk_transpose_supported() {
     return llk_src_path_format<F, is_fp32_dest_acc_en>();
 }

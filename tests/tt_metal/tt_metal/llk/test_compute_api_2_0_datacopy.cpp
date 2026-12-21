@@ -35,9 +35,9 @@
 //     Float16_b only).
 //   * _reconfig: S2 with reconfig_data_format_srca(in) before every section's copy (same format: the copy must
 //     survive).
-//   * _transpose: S1 with every tile transposed: transpose_init / transpose_tile. _inface: transpose_init<false>,
-//     every 16x16 face transposed in place (bf16 at a 32-bit Dest).
-// Both architectures: _fp32in_transpose / _fp32in_inface (a 32-bit register format does not fit SrcA):
+//   * _inface: S1 with transpose_init<false>, every 16x16 face transposed in place (bf16 at a 32-bit Dest).
+// Both architectures: _transpose: S1 with every tile transposed by the unpacker: transpose_init / transpose_tile.
+// _fp32in_transpose / _fp32in_inface (a 32-bit register format does not fit SrcA):
 // copy_direct_to_dest_block under one Dest borrow, then transpose_dest_init / transpose_dest_tile (_inface:
 // transpose_of_faces false). _transpose_dest / _inface_dest: the same Dest-only transpose of Float16_b tiles at a
 // 16-bit Dest, after copy_src_to_dest_block (_inface_dest is Quasar-only: Blackhole has no 16-bit in-face-only form).
@@ -197,6 +197,8 @@ std::vector<CopyCase> copy_cases() {
         // and Float16_b tiles at a 16-bit Dest (45 / 46)
         cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = variant == 42 ? 45u : 46u});
     }
+    // Float16_b tiles through the unpacker transpose (Blackhole lists its own row below).
+    cases.push_back({.s = 1, .full_sync = false, .fp32 = false, .variant = 42});
     return cases;
 }
 
