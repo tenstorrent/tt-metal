@@ -3,14 +3,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Translate the runner's rotated ID groups to complete Flash rows on each Galaxy chip."""
 
-from pathlib import Path
-
 import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 
-_KERNEL = Path(__file__).with_name("input.cpp")
 _MESH = (8, 4)
 _CHUNK = 5120
 _LOCAL = 160
@@ -65,7 +62,7 @@ class FlashInput:
             if tensor.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
                 raise ValueError("Flash input requires interleaved DRAM buffers")
         groups = ttnn.all_gather(ids, dim=0, cluster_axis=0)
-        tensors = [
+        ttnn.experimental.deepseek_prefill.prepare_flash_input(
             groups,
             metadata,
             self.history,
@@ -75,32 +72,7 @@ class FlashInput:
             self.compute_record,
             self.committed,
             self.expert_span,
-        ]
-        core = ttnn.CoreCoord(0, 0)
-        cores = ttnn.CoreRangeSet([ttnn.CoreRange(core, core)])
-        scratch = ttnn.CBDescriptor(
-            total_size=49152,
-            core_ranges=cores,
-            format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint32, 49152)],
+            self.serving,
         )
-        args = [self.num_users, self.capacity, int(self.serving)]
-        for tensor in tensors:
-            args.extend(ttnn.TensorAccessorArgs(tensor).get_compile_time_args())
-        program = ttnn.MeshProgramDescriptor()
-        for q in range(32):
-            coord = ttnn.MeshCoordinate(*divmod(q, 4))
-            runtime = ttnn.RuntimeArgs()
-            runtime[0][0] = [q] + [t.buffer_address() for t in tensors]
-            kernel = ttnn.KernelDescriptor(
-                kernel_source=str(_KERNEL),
-                core_ranges=cores,
-                compile_time_args=args,
-                runtime_args=runtime,
-                config=ttnn.ReaderConfigDescriptor(),
-            )
-            program[ttnn.MeshCoordinateRange(coord, coord)] = ttnn.ProgramDescriptor(
-                kernels=[kernel], cbs=[scratch], semaphores=[]
-            )
-        ttnn.generic_op(tensors, program)
         ttnn.deallocate(groups)
         return self.tokens, self.positions, self.preceding

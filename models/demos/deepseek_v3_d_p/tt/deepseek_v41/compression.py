@@ -27,6 +27,12 @@ def _pool(values, gates):
 class HistoryProjection:
     """Compute 512 KV channels and 128 index channels before storage encoding.
 
+    The shared MLA compressor groups four tokens. Flash pools pairs of
+    local rows and derives the index key from the normalized KV latent.
+    At SP32 each chip owns 160 tokens, so the 80 pooled rows end halfway
+    through a tile. Keep exact logical rows when gathering for history.
+    The terminal KV head uses all 160 rows without pooling.
+
     The caller owns the live interval and must exclude padding when writing
     history. Both outputs use the same normalized latent before rotation.
     """

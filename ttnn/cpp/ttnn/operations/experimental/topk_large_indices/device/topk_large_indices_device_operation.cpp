@@ -129,10 +129,17 @@ void validate_runtime_args(const operation_attributes_t& attrs, const tensor_arg
             "topk_large_indices valid_length_tensor must be on the same device as the input");
         TT_FATAL(m.dtype() == DataType::UINT32, "topk_large_indices valid_length_tensor must be UINT32");
         TT_FATAL(m.layout() == Layout::ROW_MAJOR, "topk_large_indices valid_length_tensor must be ROW_MAJOR");
-        TT_FATAL(
-            m.logical_volume() == 1,
-            "topk_large_indices valid_length_tensor must hold exactly 1 element (got {})",
-            m.logical_volume());
+        if (attrs.causal_ratio) {
+            TT_FATAL(
+                num_rows <= 4096 && m.logical_volume() == num_rows && m.logical_shape()[-1] == num_rows &&
+                    m.buffer()->page_size() == num_rows * sizeof(uint32_t),
+                "topk_large_indices query_positions must hold one packed row of up to 4096 positions, one per query");
+        } else {
+            TT_FATAL(
+                m.logical_volume() == 1,
+                "topk_large_indices valid_length_tensor must hold exactly 1 element (got {})",
+                m.logical_volume());
+        }
         TT_FATAL(
             m.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED,
             "topk_large_indices valid_length_tensor must be interleaved (the kernel reads page 0 at a single "
@@ -238,6 +245,8 @@ ttsl::hash::hash_t TopkLargeIndicesDeviceOperation::compute_program_hash(
         // bound's on/off, read from the common arg -- so one captured program serves partial and full chunks.
         tensor_args.has_valid_end_metadata(),
         attrs.valid_length_offset,
+        attrs.causal_ratio,
+        attrs.causal_ratio ? num_rows : 0u,
         attrs.k,
         attrs.resolved_worker_core_grid,
         // Picks the reader's and writer's NoCs, so it changes the kernel binaries.
@@ -294,7 +303,9 @@ TopkLargeIndicesDeviceOperation::invoke(
     const std::optional<Tensor>& valid_end_tensor,
     std::optional<tt::tt_metal::NOC> dram_read_noc,
     const std::optional<Tensor>& block_max_tensor,
-    uint32_t two_level_cutover) {
+    uint32_t two_level_cutover,
+    const std::optional<Tensor>& query_positions,
+    uint32_t key_compression_ratio) {
     TT_FATAL(input_tensor.storage_type() == StorageType::DEVICE, "topk_large_indices input must be on device");
     auto* device = input_tensor.device();
     TT_FATAL(device != nullptr, "topk_large_indices input must have a device");
@@ -323,6 +334,14 @@ TopkLargeIndicesDeviceOperation::invoke(
     const auto resolved_dram_read_noc =
         dram_read_noc.value_or(tt::tt_metal::detail::preferred_noc_for_dram_read(device->arch()));
 
+    TT_FATAL(
+        key_compression_ratio > 0 && (query_positions.has_value() || key_compression_ratio == 1),
+        "topk_large_indices non-default key compression requires query_positions and a positive ratio");
+    if (query_positions) {
+        TT_FATAL(
+            !valid_length && !valid_length_tensor && !valid_end_tensor && !valid_length_offset && !block_max_tensor,
+            "topk_large_indices query_positions cannot be combined with other bounds or two-level selection");
+    }
     return {
         operation_attributes_t{
             .k = k,
@@ -333,10 +352,11 @@ TopkLargeIndicesDeviceOperation::invoke(
             .valid_length = valid_length,
             .valid_length_offset = valid_length_offset,
             .dram_read_noc = resolved_dram_read_noc,
-            .two_level_cutover = two_level_cutover},
+            .two_level_cutover = two_level_cutover,
+            .causal_ratio = query_positions ? key_compression_ratio : 0u},
         tensor_args_t{
             .input_tensor = input_tensor,
-            .valid_length_tensor = valid_length_tensor,
+            .valid_length_tensor = query_positions ? query_positions : valid_length_tensor,
             .valid_end_tensor = valid_end_tensor,
             .block_max_tensor = block_max_tensor}};
 }
@@ -356,7 +376,9 @@ Tensor topk_large_indices(
     const std::optional<Tensor>& valid_end_tensor,
     std::optional<tt::tt_metal::NOC> dram_read_noc,
     const std::optional<Tensor>& block_max_tensor,
-    uint32_t two_level_cutover) {
+    uint32_t two_level_cutover,
+    const std::optional<Tensor>& query_positions,
+    uint32_t key_compression_ratio) {
     auto [operation_attributes, tensor_args] =
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation::invoke(
             input_tensor,
@@ -369,7 +391,9 @@ Tensor topk_large_indices(
             valid_end_tensor,
             dram_read_noc,
             block_max_tensor,
-            two_level_cutover);
+            two_level_cutover,
+            query_positions,
+            key_compression_ratio);
     return ttnn::device_operation::launch<
         operations::experimental::topk_large_indices::TopkLargeIndicesDeviceOperation>(
         operation_attributes, tensor_args);

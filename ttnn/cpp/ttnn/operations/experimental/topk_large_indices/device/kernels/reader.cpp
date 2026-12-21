@@ -465,7 +465,31 @@ void kernel_main() {
     // The compute reads its bounds (and a two-level program's mode and length) from this mailbox page, which the
     // metadata reads also use as scratch.
     CircularBuffer meta_cb_obj(meta_cb);
-    if constexpr (metadata_mode) {
+    constexpr uint32_t causal_rows = get_named_compile_time_arg_val("causal_rows");
+    constexpr uint32_t ratio = get_named_compile_time_arg_val("causal_ratio");
+    volatile tt_l1_ptr uint32_t* row_lengths = nullptr;
+    if constexpr (causal_rows != 0) {
+        // All cores use the same extent, including partners that split a row. The
+        // existing compute and writer schedules can then run unchanged.
+        meta_cb_obj.reserve_back(1);
+        const uint32_t address = meta_cb_obj.get_write_ptr() + 64;
+        const auto positions =
+            TensorAccessor(meta_args, get_common_arg_val<uint32_t>(topk_common_args::metadata_address));
+        noc.async_read(positions, CoreLocalMem<uint8_t>(address), causal_rows * sizeof(uint32_t), {.page_id = 0}, {});
+        noc.async_read_barrier();
+        invalidate_l1_cache();
+        row_lengths = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address);
+        search_len = 1;  // all padding still sends one masked element
+        for (uint32_t i = 0; i < causal_rows; ++i) {
+            const uint32_t p = row_lengths[i];
+            const uint32_t length = p == 0xffffffffu ? 0 : (p + 1) / (ratio ? ratio : 1);
+            row_lengths[i] = length;
+            if (length > search_len) {
+                search_len = length;
+            }
+        }
+        search_len = search_len < input_width ? search_len : input_width;
+    } else if constexpr (metadata_mode) {
         meta_cb_obj.reserve_back(1);
         const uint32_t scratch = meta_cb_obj.get_write_ptr();
         const uint32_t metadata_length = trace_metadata::read_metadata_scalar_u32(
@@ -594,6 +618,15 @@ void kernel_main() {
                 }
             }
             noc.async_read_barrier();
+            if constexpr (causal_rows != 0) {
+                const uint32_t first = row_chunk * llk_k;
+                const uint32_t length = row_lengths[row];
+                const uint32_t stop = active_chunk_bytes / element_bytes;
+                if (length < first + stop) {
+                    const uint32_t start = length > first ? length - first : 0;
+                    topk_two_level::wait_l1_store(fill_neginf(input_cb.get_write_ptr() + 2 * start, stop - start));
+                }
+            }
             input_cb.push_back(tiles_per_chunk);
         }
     }

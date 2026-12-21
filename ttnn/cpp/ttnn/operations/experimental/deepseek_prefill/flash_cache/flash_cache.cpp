@@ -1,0 +1,228 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "flash_cache.hpp"
+
+#include "ttnn/device_operation.hpp"
+#include "ttnn/types.hpp"
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+
+namespace ttnn::operations::experimental::deepseek_prefill {
+
+namespace {
+using namespace tt::tt_metal;
+
+constexpr uint32_t chunk = 5120;
+constexpr uint32_t depth = chunk + 128;
+constexpr auto u32 = DataType::UINT32;
+constexpr auto bf16 = DataType::BFLOAT16;
+
+// All five kernels operate on existing buffers. Only structural parameters enter
+// the program key. Per-request decisions use the device record on every replay.
+struct FlashProgram {
+    std::string kernel;
+    std::vector<uint32_t> constants;
+    uint32_t scratch;
+    uint32_t result;
+    bool single_core = false;
+};
+
+struct FlashBuffers {
+    std::vector<Tensor> tensors;
+};
+
+struct FlashFactory {
+    using tensor_return_value_t = Tensor;
+
+    static ProgramDescriptor create_descriptor(
+        const FlashProgram& spec, const FlashBuffers& buffers, Tensor&, const std::optional<MeshCoordinate>& coord) {
+        const uint32_t chip = coord.value()[0] * 4 + coord.value()[1];
+        const CoreCoord last = spec.single_core ? CoreCoord{0, 0} : CoreCoord{7, 3};
+        const CoreRangeSet cores({CoreRange({0, 0}, last)});
+        KernelDescriptor reader;
+        reader.kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/deepseek_prefill/flash_cache/device/kernels/dataflow/" + spec.kernel;
+        reader.source_type = KernelDescriptor::SourceType::FILE_PATH;
+        reader.config = ReaderConfigDescriptor{};
+        reader.core_ranges = cores;
+        reader.compile_time_args = spec.constants;
+        for (const auto& t : buffers.tensors) {
+            TensorAccessorArgs(t.mesh_tensor()).append_to(reader.compile_time_args);
+        }
+        for (uint32_t worker = 0; worker < (spec.single_core ? 1u : 32u); ++worker) {
+            KernelDescriptor::RTArgList args;
+            for (const auto& t : buffers.tensors) {
+                // Mesh tensor bindings let the descriptor adapter rebind all
+                // input and destination addresses on program-cache hits.
+                args.push_back(t.mesh_tensor());
+            }
+            args.push_back(chip);
+            args.push_back(worker);
+            reader.emplace_runtime_args({worker % 8, worker / 8}, args);
+        }
+        ProgramDescriptor desc;
+        desc.kernels.push_back(std::move(reader));
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = spec.scratch,
+            .core_ranges = cores,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = 0, .data_format = tt::DataFormat::UInt32, .page_size = spec.scratch}}}});
+        return desc;
+    }
+};
+
+struct FlashDeviceOperation {
+    using operation_attributes_t = FlashProgram;
+    using tensor_args_t = FlashBuffers;
+    using spec_return_value_t = TensorSpec;
+    using tensor_return_value_t = Tensor;
+    using program_factory_t = std::variant<FlashFactory>;
+
+    static void validate_on_program_cache_miss(const FlashProgram&, const FlashBuffers& buffers) {
+        const auto mesh = buffers.tensors.front().device()->shape();
+        TT_FATAL(mesh.dims() == 2 && mesh[0] == 8 && mesh[1] == 4, "Flash cache requires an 8x4 mesh");
+    }
+
+    static TensorSpec compute_output_specs(const FlashProgram& spec, const FlashBuffers& buffers) {
+        return buffers.tensors[spec.result].tensor_spec();
+    }
+
+    static Tensor create_output_tensors(const FlashProgram& spec, const FlashBuffers& buffers) {
+        return buffers.tensors[spec.result];
+    }
+};
+
+void check(const Tensor& t, DataType dtype, std::initializer_list<uint32_t> dimensions) {
+    const Shape shape(dimensions);
+    TT_FATAL(
+        t.dtype() == dtype && t.logical_shape() == shape && t.padded_shape() == shape,
+        "Expected unpadded {} {}, got {} {}",
+        dtype,
+        shape,
+        t.dtype(),
+        t.logical_shape());
+}
+
+Tensor run(const FlashProgram& spec, const Tensor& record, std::vector<Tensor> buffers) {
+    check(record, u32, {1, 1, 1, 3});
+    for (const auto& t : buffers) {
+        TT_FATAL(
+            t.storage_type() == StorageType::DEVICE && t.is_allocated() && t.device() == record.device(),
+            "Flash cache buffers must be allocated on one mesh");
+        TT_FATAL(
+            t.layout() == Layout::ROW_MAJOR && t.memory_config() == ttnn::DRAM_MEMORY_CONFIG,
+            "Flash cache requires interleaved row-major DRAM");
+    }
+    return ttnn::device_operation::launch<FlashDeviceOperation>(spec, FlashBuffers{std::move(buffers)});
+}
+
+uint32_t rows(const Tensor& t) {
+    TT_FATAL(t.logical_shape().rank() == 4, "Expected a rank-four Flash cache tensor");
+    return t.logical_shape()[-2];
+}
+}  // namespace
+
+Tensor prepare_flash_input(
+    const Tensor& groups,
+    const Tensor& record,
+    const Tensor& history,
+    const Tensor& tokens,
+    const Tensor& positions,
+    const Tensor& preceding,
+    const Tensor& compute_record,
+    const Tensor& committed,
+    const Tensor& expert_span,
+    bool serving) {
+    const auto& h = history.logical_shape();
+    TT_FATAL(h.rank() == 3 && h[0] && h[1] >= chunk / 32, "Expected [slots, pages, 32] input history");
+    check(history, u32, {h[0], h[1], 32});
+    check(groups, u32, {8, 1, 640});
+    check(tokens, u32, {1, 160});
+    check(positions, u32, {1, 160});
+    check(preceding, u32, {1, 16});
+    check(compute_record, u32, {1, 1, 1, 3});
+    check(committed, u32, {h[0], 16});
+    check(expert_span, u32, {1, 1, 1, 3});
+    return run(
+        {"input.cpp", {h[0], h[1] * 32, serving}, 49152, 3, true},
+        record,
+        {groups, record, history, tokens, positions, preceding, compute_record, committed, expert_span});
+}
+
+Tensor update_flash_window(const Tensor& record, const Tensor& values, const Tensor& ring, const Tensor& indices) {
+    const uint32_t slots = rows(ring) / depth;
+    TT_FATAL(slots, "Expected at least one window slot");
+    check(ring, bf16, {1, 1, slots * depth, 512});
+    check(values, bf16, {1, 1, chunk, 512});
+    check(indices, u32, {1, 1, 160, 128});
+    return run({"window.cpp", {slots}, 16448, 3}, record, {record, values, ring, indices});
+}
+
+Tensor stage_flash_history(const Tensor& record, const Tensor& values, const Tensor& storage, const Tensor& active) {
+    const uint32_t ratio = rows(values) == chunk ? 1 : 2;
+    const uint32_t width = values.logical_shape()[-1];
+    TT_FATAL(width == 128 || width == 512, "Expected 128 index or 512 KV channels");
+    // The ratio-two index scorer needs a chunk of extra rows for its built-in mask.
+    const uint32_t guard = width == 128 && ratio == 2 ? chunk : 0;
+    TT_FATAL(rows(active) >= guard + chunk / ratio, "Insufficient active history capacity");
+    const uint32_t capacity = rows(active) - guard;
+    const uint32_t slots = rows(storage) / capacity;
+    TT_FATAL(slots, "Expected at least one history slot");
+    check(values, bf16, {1, 1, chunk / ratio, width});
+    check(active, bf16, {1, 1, capacity + guard, width});
+    check(storage, bf16, {1, 1, slots * capacity, width});
+    return run(
+        {"history.cpp", {slots, capacity, ratio, 2 * width}, 16448, 3}, record, {record, values, storage, active});
+}
+
+Tensor compose_flash_indices(
+    const Tensor& record, const Tensor& scores, const Tensor& ranked, const Tensor& indices, uint32_t slots) {
+    TT_FATAL(slots && scores.logical_shape().rank() == 4, "Expected slots and rank-four scores");
+    const uint32_t width = scores.logical_shape()[-1];
+    TT_FATAL(width >= chunk + chunk / 2 && width % 32 == 0, "Expected aligned pair scores with guard rows");
+    const uint32_t capacity = width - chunk;
+    check(scores, bf16, {1, 1, 160, width});
+    TT_FATAL(capacity <= (1u << 24), "Flash pair positions must fit in 24 bits");
+    check(ranked, u32, {1, 1, 160, 1024});
+    check(indices, u32, {1, 1, 160, 640});
+    // Two 1024-index buffers, output, histogram, score block and alignment.
+    constexpr uint32_t scratch = (2 * 1024 + 640 + 256) * 4 + 512 + 64;
+    return run(
+        {"compose_indices.cpp", {capacity, slots * depth}, scratch, 3}, record, {record, scores, ranked, indices});
+}
+
+Tensor publish_flash_cache(
+    const Tensor& record,
+    const Tensor& values,
+    const Tensor& pages,
+    uint32_t capacity,
+    uint32_t layer,
+    bool snapshot,
+    std::optional<Tensor> scales) {
+    TT_FATAL(capacity >= chunk && capacity % chunk == 0, "Expected whole chunks of export capacity");
+    const uint32_t count = rows(pages);
+    const uint32_t bytes = scales ? 192 : 1024;
+    const uint32_t page_bytes = pages.logical_shape()[-1];
+    const uint32_t ratio = page_bytes == 16 * bytes ? 2 : 1;
+    // A snapshot contains four 32-row pages per slot and layer. Other
+    // destinations stripe the 32-token pages over 32 chips.
+    TT_FATAL(!snapshot || (!scales && ratio == 1), "Window snapshots require BF16 rows at ratio one");
+    const uint32_t layers = snapshot ? 40 : (ratio == 2 ? 3 : 1);
+    const uint32_t slab = layers * (snapshot ? 4 : capacity / 1024);
+    const uint32_t slots = count / slab;
+    TT_FATAL(slots && layer < (snapshot ? 20 : layers), "Invalid encoder export slot count or layer");
+    check(pages, DataType::UINT8, {1, 1, slots * slab, 32 / ratio * bytes});
+    if (scales) {
+        check(values, DataType::FP8_E4M3, {1, 1, chunk / ratio, 128});
+        check(*scales, DataType::FLOAT32, {1, 1, chunk / ratio, 1});
+    } else {
+        check(values, bf16, {1, 1, snapshot ? slots * depth : capacity / ratio, 512});
+    }
+    return run(
+        {"publish.cpp", {capacity, ratio, bytes, layers, layer, snapshot, slots}, 1088, 2},
+        record,
+        {record, values, pages, scales.value_or(record)});
+}
+}  // namespace ttnn::operations::experimental::deepseek_prefill

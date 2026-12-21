@@ -20,7 +20,7 @@ out=$(mktemp -d)
 
 case "$1" in
     components)
-        g++ -std=c++20 -O2 -Wall -Wextra -Werror "$tests/flash41/select_pairs_host.cpp" -o "$out/select_pairs"
+        g++ -Ittnn/cpp -std=c++20 -O2 -Wall -Wextra -Werror "$tests/flash41/select_pairs_host.cpp" -o "$out/select_pairs"
         "$out/select_pairs"
         # Stage tests need their own mode, prompt and results directory.
         files=()

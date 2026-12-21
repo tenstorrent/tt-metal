@@ -5,7 +5,6 @@
 
 import ttnn
 
-from .attention import DEPTH, run_workers
 from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
 from .index_query import TtV41IndexQuery
@@ -43,13 +42,15 @@ class History:
             gathered = ttnn.all_gather(row, dim=2, cluster_axis=0)
             if dst is self.keys:
                 current_keys = gathered
-            run_workers(
-                "history.cpp",
-                [metadata, gathered, dst, live],
-                [self.slots, self.capacity, self.ratio, 2 * dst.shape[-1]],
-                16448,
-            )
+            ttnn.experimental.deepseek_prefill.stage_flash_history(metadata, gathered, dst, live)
         return current_keys
+
+
+def select_pairs(metadata, scores, positions, indices, slots):
+    # Top-k ranks the same absolute positions consumed by RoPE. Keep extra
+    # candidates to resolve ties at rank 512 in increasing position order.
+    ranked = ttnn.experimental.topk_large_indices(scores, k=1024, query_positions=positions, key_compression_ratio=2)
+    return ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, indices, slots)
 
 
 class PairSource:
@@ -77,24 +78,13 @@ class PairSource:
         q, weights = self.query(latent, norm, rope)
         keys = ttnn.to_layout(self.history.active_keys, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
         capacity = self.history.capacity
-        # Main only supports ratios 1 and 4 in its built-in mask. Start at
-        # the guard so all real scores are present. The selection kernel
+        # The score op only supports ratios 1 and 4 in its built-in mask. Start at
+        # the guard so all real scores are present. Shared top-k
         # applies the ratio-two causal bound from the actual device record.
         scores = ttnn.experimental.indexer_score_dsa(
             q, keys, weights, chunk_start_idx=capacity, key_compression_ratio=1
         )
-        if (
-            tuple(scores.shape) != (1, 1, 160, capacity + 5120)
-            or scores.layout != ttnn.ROW_MAJOR_LAYOUT
-            or scores.dtype != ttnn.bfloat16
-        ):
-            raise ValueError("Expected row-major BF16 pair scores for all 160 local queries")
-        run_workers(
-            "select_pairs.cpp",
-            [metadata, scores, self.selected],
-            [capacity, self.history.slots * DEPTH],
-            2 * capacity + 3648,
-        )
+        select_pairs(metadata, scores, positions, self.selected, self.history.slots)
 
     def extend(self, table):
         return ttnn.concat([table, self.history.active_kv], dim=2), self.selected

@@ -8,8 +8,8 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, run_workers
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, select_pairs
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -29,7 +29,13 @@ def test_pair_history(mesh_device):
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
+    def addresses(start, end):
+        rows = torch.arange(start, start + 5120).reshape(1, -1)
+        rows[rows >= end // 64 * 64] = 2**32 - 1
+        return ttnn.from_torch(rows, dtype=ttnn.uint32, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+
     meta = ttnn.to_device(record(0, 0, 5120), mesh)
+    positions = ttnn.to_device(addresses(0, 5120), mesh)
 
     def payload(seed):
         x = torch.randn(1, 1, 2560, 512, generator=torch.Generator().manual_seed(seed)).bfloat16()
@@ -44,7 +50,7 @@ def test_pair_history(mesh_device):
 
     def run():
         cache.write(x, x[..., :128], meta)
-        run_workers("select_pairs.cpp", [meta, scores, indices], [5120, 2 * DEPTH], 2 * 5120 + 3648)
+        select_pairs(meta, scores, positions, indices, 2)
 
     for _ in range(2):
         run()
@@ -60,6 +66,7 @@ def test_pair_history(mesh_device):
             values, host = payload(seed + 1)
             ttnn.copy_host_to_device_tensor(host, x)
             ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
+            ttnn.copy_host_to_device_tensor(addresses(start, end), positions)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
             cap = end // 64 * 64
             n = max(0, (cap - start) // 2)
@@ -79,3 +86,23 @@ def test_pair_history(mesh_device):
             assert torch.equal(got, torch.where(p < cap, live, pad))
     finally:
         ttnn.release_trace(mesh, trace)
+
+    # Reuse the compiled selector with new buffers and signed scores. For
+    # query 5119 exactly 2560 pairs are visible. Ties must prefer earlier rows.
+    row = (torch.arange(10240) % 11 - 5).bfloat16()
+    values = row.expand(1, 1, 160, -1).contiguous()
+    # Shared top-k treats both signs of BF16 zero and subnormals alike.
+    values[0, 0, -2] = torch.tensor([0, -32768, 1, -32767], dtype=torch.int16).view(torch.bfloat16).repeat(2560)
+    fresh_scores = ttnn.from_torch(values, device=mesh)
+    fresh_indices = ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
+    fresh_meta = ttnn.to_device(record(1, 0, 5120), mesh)
+    fresh_positions = ttnn.to_device(addresses(0, 5120), mesh)
+    entries = mesh.num_program_cache_entries()
+    select_pairs(fresh_meta, fresh_scores, fresh_positions, fresh_indices, 2)
+    assert entries > 0 and mesh.num_program_cache_entries() == entries
+    rows = read_shards(fresh_indices).reshape(5120, 640)
+    assert torch.equal(rows[-2, 128:], 2 * DEPTH + torch.arange(512))
+    selected = rows[-1]
+    expected = row[:2560].argsort(descending=True, stable=True)[:512].sort().values
+    assert selected[0] == DEPTH + 5120 - 128
+    assert torch.equal(selected[128:], 2 * DEPTH + expected)

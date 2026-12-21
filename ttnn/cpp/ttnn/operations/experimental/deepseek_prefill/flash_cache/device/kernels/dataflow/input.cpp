@@ -25,16 +25,16 @@ constexpr uint32_t missing = 0xffffffffu;
 }  // namespace
 
 void kernel_main() {
-    const uint32_t chip = get_arg_val<uint32_t>(0);
-    const auto ids = TensorAccessor(ids_args, get_arg_val<uint32_t>(1), group * 4);
-    const auto meta = TensorAccessor(meta_args, get_arg_val<uint32_t>(2), 12);
-    const auto history = TensorAccessor(history_args, get_arg_val<uint32_t>(3), page * 4);
-    const auto tokens = TensorAccessor(tokens_args, get_arg_val<uint32_t>(4), local_tokens * 4);
-    const auto positions = TensorAccessor(positions_args, get_arg_val<uint32_t>(5), local_tokens * 4);
-    const auto tail = TensorAccessor(tail_args, get_arg_val<uint32_t>(6), 64);
-    const auto work = TensorAccessor(work_args, get_arg_val<uint32_t>(7), 12);
-    const auto committed = TensorAccessor(committed_args, get_arg_val<uint32_t>(8), 64);
-    const auto span = TensorAccessor(span_args, get_arg_val<uint32_t>(9), 12);
+    const uint32_t chip = get_arg_val<uint32_t>(9);
+    const auto ids = TensorAccessor(ids_args, get_arg_val<uint32_t>(0), group * 4);
+    const auto meta = TensorAccessor(meta_args, get_arg_val<uint32_t>(1), 12);
+    const auto history = TensorAccessor(history_args, get_arg_val<uint32_t>(2), page * 4);
+    const auto tokens = TensorAccessor(tokens_args, get_arg_val<uint32_t>(3), local_tokens * 4);
+    const auto positions = TensorAccessor(positions_args, get_arg_val<uint32_t>(4), local_tokens * 4);
+    const auto tail = TensorAccessor(tail_args, get_arg_val<uint32_t>(5), 64);
+    const auto work = TensorAccessor(work_args, get_arg_val<uint32_t>(6), 12);
+    const auto committed = TensorAccessor(committed_args, get_arg_val<uint32_t>(7), 64);
+    const auto span = TensorAccessor(span_args, get_arg_val<uint32_t>(8), 12);
     const uint32_t header = (get_write_ptr(0) + 63) & ~63u;
     const uint32_t source = header + 128;
     const uint32_t previous = source + chunk * 4;
