@@ -31,6 +31,7 @@
 
 #include "gtest/gtest.h"
 #include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <tt-metalium/experimental/sockets/h2d_socket.hpp>
 #include <tt-metalium/experimental/sockets/d2h_socket.hpp>
@@ -38,6 +39,7 @@
 #include "impl/context/metal_context.hpp"
 #include "impl/buffers/d2h_socket_internal.hpp"
 #include "impl/buffers/h2d_socket_internal.hpp"
+#include "impl/kernels/kernel.hpp"
 #include <tt-logger/tt-logger.hpp>
 
 static int g_world_rank = -1;
@@ -90,8 +92,11 @@ void run_launcher(
     uint32_t num_iterations,
     const std::string& socket_id_suffix,
     const std::function<void(H2DSocket&, D2HSocket&)>& drive_from_launcher = {},
-    bool external_l1 = false) {
-    const auto& socket_core = SOCKET_CORE;
+    bool external_l1 = false,
+    const MeshCoreCoord& socket_core = SOCKET_CORE) {
+    TT_FATAL(
+        socket_core.core_type == CoreType::WORKER || (h2d_mode == H2DMode::HOST_PUSH && !external_l1),
+        "An idle Ethernet loopback reads a HOST_PUSH socket in L1 the socket allocates");
     std::string h2d_socket_id = fmt::format("test_h2d_xproc_{}", socket_id_suffix);
     std::string d2h_socket_id = fmt::format("test_d2h_xproc_{}", socket_id_suffix);
 
@@ -115,34 +120,47 @@ void run_launcher(
 
     // L1 landing slot for DEVICE_PULL: the H2D FIFO lives in pinned host memory, so
     // the kernel needs a page of local L1 to pull into before looping back to D2H.
-    auto scratch_shard_params =
-        ShardSpecBuffer(CoreRangeSet(socket_core.core_coord), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
-    const DeviceLocalBufferConfig scratch_local_config{
-        .page_size = cfg.page_size,
-        .buffer_type = BufferType::L1,
-        .sharding_args = BufferShardingArgs(scratch_shard_params, TensorMemoryLayout::HEIGHT_SHARDED),
-        .bottom_up = false,
-    };
-    auto scratch_buffer =
-        MeshBuffer::create(ReplicatedBufferConfig{.size = cfg.page_size}, scratch_local_config, mesh_device.get());
+    std::shared_ptr<MeshBuffer> scratch_buffer;
+    if (socket_core.core_type == CoreType::WORKER) {
+        auto scratch_shard_params =
+            ShardSpecBuffer(CoreRangeSet(socket_core.core_coord), {1, 1}, ShardOrientation::ROW_MAJOR, {1, 1}, {1, 1});
+        const DeviceLocalBufferConfig scratch_local_config{
+            .page_size = cfg.page_size,
+            .buffer_type = BufferType::L1,
+            .sharding_args = BufferShardingArgs(scratch_shard_params, TensorMemoryLayout::HEIGHT_SHARDED),
+            .bottom_up = false,
+        };
+        scratch_buffer =
+            MeshBuffer::create(ReplicatedBufferConfig{.size = cfg.page_size}, scratch_local_config, mesh_device.get());
+    }
 
+    const std::string kernel_path = "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_loopback.cpp";
+    const std::vector<uint32_t> compile_args = {
+        static_cast<uint32_t>(h2d_socket.get_config_buffer_address()),
+        static_cast<uint32_t>(d2h_socket.get_config_buffer_address()),
+        static_cast<uint32_t>(cfg.page_size),
+        static_cast<uint32_t>(cfg.data_size),
+        num_iterations,
+        static_cast<uint32_t>(h2d_mode == H2DMode::DEVICE_PULL),
+        scratch_buffer ? static_cast<uint32_t>(scratch_buffer->address()) : 0,
+    };
     auto program = CreateProgram(*mesh_device);
-    CreateKernel(
-        program,
-        "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_loopback.cpp",
-        socket_core.core_coord,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = {
-                static_cast<uint32_t>(h2d_socket.get_config_buffer_address()),
-                static_cast<uint32_t>(d2h_socket.get_config_buffer_address()),
-                static_cast<uint32_t>(cfg.page_size),
-                static_cast<uint32_t>(cfg.data_size),
-                num_iterations,
-                static_cast<uint32_t>(h2d_mode == H2DMode::DEVICE_PULL),
-                static_cast<uint32_t>(scratch_buffer->address()),
-            }});
+    if (socket_core.core_type == CoreType::ETH) {
+        CreateKernel(
+            program,
+            kernel_path,
+            socket_core.core_coord,
+            EthernetConfig{.eth_mode = Eth::IDLE, .noc = NOC::NOC_0, .compile_args = compile_args});
+    } else {
+        CreateKernel(
+            program,
+            kernel_path,
+            socket_core.core_coord,
+            DataMovementConfig{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+                .compile_args = compile_args});
+    }
 
     auto mesh_workload = MeshWorkload();
     mesh_workload.add_program(MeshCoordinateRange(socket_core.device_coord), std::move(program));
@@ -198,12 +216,14 @@ void drive_iter_range(
     read_thread.join();
 }
 
-void run_connector(const LoopbackConfig& cfg) {
+void run_connector(const LoopbackConfig& cfg, CoreType core_type = CoreType::WORKER) {
     std::string h2d_socket_id = fmt::format("test_h2d_xproc_{}", test_counter);
     std::string d2h_socket_id = fmt::format("test_d2h_xproc_{}", test_counter);
 
     auto h2d_socket = H2DSocket::connect(h2d_socket_id, 30000);
     auto d2h_socket = D2HSocket::connect(d2h_socket_id, 30000);
+    EXPECT_EQ(h2d_socket->get_active_cores().front().core_type, core_type);
+    EXPECT_EQ(d2h_socket->get_active_cores().front().core_type, core_type);
 
     h2d_socket->set_page_size(cfg.page_size);
     d2h_socket->set_page_size(cfg.page_size);
@@ -361,7 +381,8 @@ void run_crash_safe_connector(
 
 class MultiProcLoopbackFixture : public MeshDeviceFixtureBase {
 protected:
-    MultiProcLoopbackFixture() : MeshDeviceFixtureBase(Config{.mesh_shape = MeshShape{1, 1}}) {}
+    explicit MultiProcLoopbackFixture(const Config& config = Config{.mesh_shape = MeshShape{1, 1}}) :
+        MeshDeviceFixtureBase(config) {}
 
     void SetUp() override {
         ASSERT_EQ(g_world_size, 2) << "This test requires exactly 2 MPI ranks";
@@ -766,6 +787,42 @@ TEST_F(MultiProcLoopbackFixture, ConnectorHostPushOrderingStress) {
             run_launcher(mesh_device_, H2DMode::HOST_PUSH, cfg, kNumPages / kPagesPerIteration, suffix);
         } else {
             run_connector_ordering_stress(cfg, kNumPages, suffix);
+        }
+        test_counter++;
+    }
+}
+
+// Idle Ethernet cores run kernels only under slow dispatch, on Blackhole.
+class IdleEthernetMultiProcLoopbackFixture : public MultiProcLoopbackFixture {
+protected:
+    IdleEthernetMultiProcLoopbackFixture() :
+        MultiProcLoopbackFixture(
+            Config{.mesh_shape = MeshShape{1, 1}, .arch = tt::ARCH::BLACKHOLE, .allow_slow_dispatch = true}) {}
+};
+
+// The launcher's H2D and D2H sockets sit on an idle Ethernet core, as a served pipeline's relays may; the connector
+// attaches through their descriptors.
+TEST_F(IdleEthernetMultiProcLoopbackFixture, CrossProcessLoopback) {
+    std::vector<CoreCoord> eth_cores;
+    if (rank_ == 0 && getenv("TT_METAL_SLOW_DISPATCH_MODE") != nullptr) {
+        eth_cores = experimental::Device::get_available_idle_ethernet_cores(*mesh_device_, SOCKET_CORE.device_coord);
+    }
+    if (!both_ranks_run(rank_, !eth_cores.empty())) {
+        GTEST_SKIP() << "Needs slow dispatch and an idle Ethernet core on the launcher's chip";
+    }
+    for (const auto& cfg : loopback_configs) {
+        if (rank_ == 0) {
+            run_launcher(
+                mesh_device_,
+                H2DMode::HOST_PUSH,
+                cfg,
+                NUM_ITERATIONS,
+                fmt::to_string(test_counter),
+                {},
+                /*external_l1=*/false,
+                MeshCoreCoord(SOCKET_CORE.device_coord, eth_cores.front(), CoreType::ETH));
+        } else {
+            run_connector(cfg, CoreType::ETH);
         }
         test_counter++;
     }
