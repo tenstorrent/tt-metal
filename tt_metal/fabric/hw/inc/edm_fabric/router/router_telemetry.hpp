@@ -10,9 +10,14 @@
 //                  one waiting in a sender channel
 //   dynamic stats  (FABRIC_TELEMETRY_*; TT_METAL_FABRIC_TELEMETRY): bandwidth (packets, 4 B words, elapsed and active
 //                  cycles per side), the router state and the TX / RX heartbeats, in the FabricTelemetry block
-// Packets and words are counted in the send and receive paths; the rest happens once per round, out of line. The counts
+// Packets and bytes are counted in the send and receive paths; the rest happens once per round, out of line. The counts
 // live in one global rather than in the loops' locals, so an option adds memory updates per packet without changing a
-// loop's register state. Each call site is under `if constexpr` on its option: with both off, the loops carry no call.
+// loop's register state. Each packet's bytes are added once, and round_end converts the round's total to each option's
+// unit: 16 B words for the perf recorder (truncated) and 4 B words for dynamic bandwidth (rounded up). Packets whose
+// size is a multiple of the unit (every header size is a multiple of 16 B) count exactly as if each were converted on
+// its own. A payload of any other size is counted to within one word per round of its exact bytes, where per-packet
+// conversion was off by up to one word per packet.
+// Each call site is under `if constexpr` on its option: with both off, the loops carry no call.
 
 #include "router_common.hpp"
 #include "router_round.hpp"
@@ -29,13 +34,12 @@ constexpr bool counts_received = dynamic_stats && any_receiver_channel_serviced;
 // sender's packets from its channels' sent counts (round_end's tx_packets), the rest from this round's counts.
 struct Counters {
     uint64_t tx_packets;
-    uint64_t tx_words;            // 4 B words (dynamic bandwidth)
-    uint32_t round_tx_words;      // this round's (a round moves fewer than 2^32 words)
-    uint32_t round_tx_eth_words;  // this round's 16 B words, truncated per packet (perf recorder)
+    uint64_t tx_words;        // 4 B words (dynamic bandwidth)
+    uint32_t round_tx_bytes;  // this round's (a round moves fewer than 2^32 bytes)
     uint64_t rx_packets;
     uint64_t rx_words;
     uint32_t round_rx_packets;  // this round's
-    uint32_t round_rx_words;    // this round's
+    uint32_t round_rx_bytes;    // this round's
     uint64_t tx_elapsed_cycles;
     uint64_t tx_active_cycles;
     uint64_t rx_elapsed_cycles;
@@ -77,16 +81,11 @@ FORCE_INLINE void init() {
     }
 }
 
-// A packet sent over the link, `bytes` with its header: its words, into this round's counts. (Its count comes from the
+// A packet sent over the link, `bytes` with its header: its bytes, into this round's counts. (Its count comes from the
 // channel's sent count, once per round: round_end.)
 FORCE_INLINE void note_sent(uint32_t bytes) {
-    if constexpr (counts_sent) {
-        if constexpr (perf_recorder) {
-            counters.round_tx_eth_words += bytes_to_eth_words_truncated(bytes);
-        }
-        if constexpr (FABRIC_TELEMETRY_BANDWIDTH) {
-            counters.round_tx_words += words_of(bytes);
-        }
+    if constexpr (counts_sent && (perf_recorder || FABRIC_TELEMETRY_BANDWIDTH)) {
+        counters.round_tx_bytes += bytes;
     }
 }
 
@@ -95,7 +94,7 @@ FORCE_INLINE void note_received(uint32_t bytes) {
     if constexpr (counts_received) {
         counters.round_rx_packets++;
         if constexpr (FABRIC_TELEMETRY_BANDWIDTH) {
-            counters.round_rx_words += words_of(bytes);
+            counters.round_rx_bytes += bytes;
         }
     }
 }
@@ -110,12 +109,11 @@ __attribute__((noinline)) void round_start_impl() {
     }
     counters.round_timestamp = get_timestamp();
     if constexpr (SENDER) {
-        counters.round_tx_words = 0;
-        counters.round_tx_eth_words = 0;
+        counters.round_tx_bytes = 0;
     }
     if constexpr (counts_received) {
         counters.round_rx_packets = 0;
-        counters.round_rx_words = 0;
+        counters.round_rx_bytes = 0;
     }
 }
 
@@ -145,12 +143,12 @@ __attribute__((noinline)) void round_end_impl(
     const bool tx_progress = tx_packets != 0;
     if constexpr (SENDER) {
         c.tx_packets += tx_packets;
-        c.tx_words += c.round_tx_words;
+        c.tx_words += words_of(c.round_tx_bytes);
     }
     const bool rx_progress = c.round_rx_packets != 0;
     if constexpr (RECEIVER) {
         c.rx_packets += c.round_rx_packets;
-        c.rx_words += c.round_rx_words;
+        c.rx_words += words_of(c.round_rx_bytes);
     }
     if constexpr (SENDER && perf_recorder) {
         const uint64_t now = eth_read_wall_clock();
@@ -158,7 +156,7 @@ __attribute__((noinline)) void round_end_impl(
             // The busy cycles accumulate in timestamp_start (idle rounds left out); timestamp_end is unused.
             auto* buffer = perf_buffer();
             buffer->timestamp_start.full = buffer->timestamp_start.full + (now - c.round_wall_clock);
-            buffer->num_words_sent = buffer->num_words_sent + c.round_tx_eth_words;
+            buffer->num_words_sent = buffer->num_words_sent + bytes_to_eth_words_truncated(c.round_tx_bytes);
             buffer->num_packets_sent = buffer->num_packets_sent + tx_packets;
         }
     }
