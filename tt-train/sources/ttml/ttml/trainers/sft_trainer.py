@@ -450,20 +450,16 @@ class SFTTrainer:
         """Run one pass over the eval dataloader, fire ``on_eval_end(step, loss)`` and return the mean batch loss.
 
         Returns ``float("nan")`` when *eval_dataloader* yields no batches. ``report(loss)``, when given, runs before
-        ``on_eval_end``; the loop shows the loss on its progress bar. The autograd graph is reset and the model is
-        back in train mode afterwards, also when the pass raises.
+        ``on_eval_end``; the loop shows the loss on its progress bar.
         """
         self.model.eval()
         losses = []
-        try:
-            with no_grad():
-                for batch in self.eval_dataloader:
-                    loss = self._compute_loss(batch)
-                    losses.append(float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean()))
-                    ttml.autograd.AutoContext.get_instance().reset_graph()
-        finally:
-            ttml.autograd.AutoContext.get_instance().reset_graph()
-            self.model.train()
+        with no_grad():
+            for batch in self.eval_dataloader:
+                loss = self._compute_loss(batch)
+                losses.append(float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean()))
+                ttml.autograd.AutoContext.get_instance().reset_graph()
+        self.model.train()
         val_loss = float(np.mean(losses)) if losses else float("nan")
         if report is not None:
             report(val_loss)
