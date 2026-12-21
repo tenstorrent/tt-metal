@@ -613,22 +613,24 @@ def _looped_logs(path, work_ms, ranks, ack_ids, tail_ms=()):
     return logs
 
 
-# GLM-5.4 SC4 in small: 6 layers whose layers 2-3 run twice, four stages (prelude, loop pass 1, loop pass 2, coda +
-# MTP). Pass 2 acks its layers under 8-9 (layer + 6, pass_schedule.loop_ack_id) and the MTP level under 6, so stage 2
-# is told apart from stage 1 by its ack ids (acks=), and the tail is the acks no stage owns, not every id past 6.
-def test_a_looped_model_is_timed_per_stage_by_its_ack_ids(tmp_path):
+# Legacy GLM-5.4 SC4 logs used disjoint ack ids. Of six layers, layers 2-3 run twice. Pass 2 used ids 8-9
+# (layer + 6) and MTP used 6. The summary uses acks= to distinguish the loop stages and assigns unclaimed ids
+# to the tail.
+@pytest.mark.parametrize("legacy", [False, True], ids=["pass-positions", "legacy"])
+def test_a_looped_model_is_timed_per_stage_by_its_ack_ids(tmp_path, legacy):
     from models.demos.common.prefill.runners.ci.summarize_ci_run import _perf_metrics, _spans_from_logs, _stage_ranges
 
     ranks = [
         (0, 2, "()", 0, 2, "[0, 2)"),
         (2, 4, "(1,)", 2, 4, "[2, 4)"),
-        (4, 6, "(2,)", 2, 4, "[8, 10)"),
-        (6, 8, "()", 4, 6, "[4, 6)"),
+        (4, 6, "(2,)", 2, 4, "[8, 10)" if legacy else "[4, 6)"),
+        (6, 8, "()", 4, 6, "[4, 6)" if legacy else "[6, 8)"),
     ]
-    position_ack = [0, 1, 2, 3, 8, 9, 4, 5, 6]  # positions 0-7, then the MTP tail
+    position_ack = [0, 1, 2, 3, 8, 9, 4, 5, 6] if legacy else range(9)  # positions 0-7, then the MTP tail
     logs = _looped_logs(tmp_path / "logs", [100.0, 120.0, 110.0, 90.0], ranks, position_ack.__getitem__, (5.0,))
     stages = _stage_ranges(logs)
-    assert _runs(stages) == [((0, 2),), ((2, 4),), ((8, 10),), ((4, 6),)]
+    expected = [(0, 2), (2, 4), (8, 10), (4, 6)] if legacy else [(0, 2), (2, 4), (4, 6), (6, 8)]
+    assert _runs(stages) == [(span,) for span in expected]
     assert [stage.label for stage in stages] == ["[0, 2)", "[2, 4) loop 1", "[2, 4) loop 2", "[4, 6)"]
     rec = _measure(logs)
     assert rec["stage_ms"]["@100k"] == pytest.approx([100.0, 120.0, 110.0, 95.0], abs=0.5)
@@ -636,10 +638,10 @@ def test_a_looped_model_is_timed_per_stage_by_its_ack_ids(tmp_path):
     lines, _ = _perf_metrics(_spans_from_logs(logs, 40), 2560, 4, {39}, stages=stages)
     assert any(line.startswith("  chunk_time") and "stages 100 120 110 95 (slowest 1)" in line for line in lines)
     assert any("[2, 4) loop 2" in line and line.split()[0] == "2" for line in lines)
-    assert any("auxiliary tail, the acks past layer 6" in line for line in lines)
+    assert any(f"auxiliary tail, the acks past layer {position_ack[8]}" in line for line in lines)
 
 
-# GLM-5.4 SC1 in small: one rank runs every pass, so its ack ids have a gap (pass 2 jumps past the layers and the
+# Legacy GLM-5.4 SC1 in small: one rank runs every pass and its ack ids have a gap (pass 2 jumps past the layers and the
 # coda comes back): one stage, timed from its first run's first ack to its last run's last.
 def test_one_looped_rank_over_every_pass_is_one_stage(tmp_path):
     ranks = [(0, 8, "(1, 2)", 0, 6, "[0, 4)+[8, 10)+[4, 6)")]

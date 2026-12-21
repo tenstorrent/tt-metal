@@ -179,6 +179,43 @@ def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
     ]
 
 
+@pytest.mark.parametrize("traced", [False, True])
+def test_mtp_completion_follows_all_passes(schedule, traced):
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
+
+    model = TtGlm54Transformer.__new__(TtGlm54Transformer)
+    model.first_layer_idx, model.num_layers = 54, 24
+    model._positions = {step: i for i, step in enumerate(schedule.passes)}
+    model.mtp_predictor = SimpleNamespace(first_cache_slot=24)
+    model.num_mtp_levels = 1
+    model.is_first_rank, model.is_last_rank = False, True
+    model.is_chunked, model.indexed_rope = True, object()
+    model.padding_side, model.norm = "right", None
+    model._run_layers = lambda *args, **kwargs: (object(), None)
+    acks = []
+
+    def predict(*args, layer_ack_base, on_layer_complete, **kwargs):
+        on_layer_complete(layer_ack_base)
+        return None, None
+
+    if traced:
+        model.run_mtp_traced = predict
+    else:
+        model.run_mtp = predict
+    model.forward(
+        object(),
+        None,
+        actual_isl=32,
+        actual_start=0,
+        mtp_union=SimpleNamespace(num_levels=1),
+        mtp_geometry=object() if traced else None,
+        on_layer_complete=acks.append,
+    )
+    assert acks == [106]
+
+
 def test_history_and_prefix_boundaries(monkeypatch):
     from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 
