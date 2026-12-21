@@ -127,6 +127,12 @@ void compile_resident(IDevice* device, Program& program) {
     slow_dispatch::WriteRuntimeArgsToDevice(*device, program, /*force_slow_dispatch=*/true);
 }
 
+// NoC hops between two physical cores.
+int noc_hops(const CoreCoord& a, const CoreCoord& b) {
+    return std::abs(static_cast<int>(a.x) - static_cast<int>(b.x)) +
+           std::abs(static_cast<int>(a.y) - static_cast<int>(b.y));
+}
+
 }  // namespace
 
 bool can_capture(const Hal& hal, const llrt::RunTimeOptions& rtoptions) {
@@ -191,11 +197,8 @@ std::pair<CoreCoords, std::optional<CoreCoords>> reserve_clock_cores(
         return {*wall_clock, std::nullopt};
     }
     auto free = idle_eth | std::views::filter(is_free);
-    const CoreCoord& target = wall_clock->phys;
-    const auto check = std::ranges::min_element(free, {}, [&](const CoreCoords& other) {
-        return std::abs(static_cast<int>(other.phys.x) - static_cast<int>(target.x)) +
-               std::abs(static_cast<int>(other.phys.y) - static_cast<int>(target.y));
-    });
+    const auto check = std::ranges::min_element(
+        free, {}, [&](const CoreCoords& other) { return noc_hops(other.phys, wall_clock->phys); });
     TT_FATAL(
         check != free.end(),
         "streaming profiler: device {} has {} idle ethernet cores and none besides the wall-clock core is free of "
@@ -513,10 +516,8 @@ void DevicePrograms::choose_relay_cores(DeviceCtx& ctx) {
     }
     // The relay nearest the wall clock drains eth.
     if (!capture_.devices[ctx.index].fallback_wall_clock_core) {
-        const CoreCoord& wall_clock = ctx.wall_clock.core.phys;
         const auto hops = [&](const ResidentCore& relay) {
-            return std::abs(static_cast<int>(relay.core.phys.x) - static_cast<int>(wall_clock.x)) +
-                   std::abs(static_cast<int>(relay.core.phys.y) - static_cast<int>(wall_clock.y));
+            return noc_hops(relay.core.phys, ctx.wall_clock.core.phys);
         };
         ctx.eth_relay = static_cast<uint32_t>(std::ranges::min_element(ctx.relays, {}, hops) - ctx.relays.begin());
     }
