@@ -91,13 +91,13 @@ inline void llk_pack_pre_set(const std::uint32_t next)
 
 // size: a kernel bound by the kernel config buffer (LLK_SIZE_MODE) takes the destination write of the plain per-tile
 // pack.
-template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default>
+template <bool is_fp32_dest_acc_en, PackMode pack_mode = PackMode::Default, bool w_invalidate = true>
 inline void llk_pack_impl(std::uint32_t tile_index, std::uint32_t pack_tile_addr)
 {
-    _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, pack_mode>(tile_index, pack_tile_addr);
+    _llk_pack_<DST_SYNC_MODE, is_fp32_dest_acc_en, pack_mode, false, w_invalidate>(tile_index, pack_tile_addr);
 }
 
-template <bool is_fp32_dest_acc_en, PackMode pack_mode, bool size = false>
+template <bool is_fp32_dest_acc_en, PackMode pack_mode, bool w_invalidate = true, bool size = false>
 inline void llk_pack_tile_of_output(std::uint32_t tile_index, std::uint32_t pack_tile_addr, [[maybe_unused]] const std::uint8_t output_id)
 {
     // The kernel's one output (llk_pack_one_output): its next tile follows this one, and a half-sync release writes it ahead
@@ -112,5 +112,5 @@ inline void llk_pack_tile_of_output(std::uint32_t tile_index, std::uint32_t pack
             return;
         }
     }
-    llk_pack_impl<is_fp32_dest_acc_en, pack_mode>(tile_index, pack_tile_addr);
+    llk_pack_impl<is_fp32_dest_acc_en, pack_mode, w_invalidate>(tile_index, pack_tile_addr);
 }

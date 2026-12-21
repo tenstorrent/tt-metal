@@ -122,7 +122,7 @@ inline void llk_matmul_pack(
         std::uint32_t pack_tile_addr =
             get_output_tile_address<out_of_order_output, pack_mode>(output_id, output_tile_index);
 
-        llk_pack_tile_of_output<is_fp32_dest_acc_en, pack_mode, LLK_SIZE_MODE>(tile_index, pack_tile_addr, output_id);
+        llk_pack_tile_of_output<is_fp32_dest_acc_en, pack_mode, true, LLK_SIZE_MODE>(tile_index, pack_tile_addr, output_id);
     }
 }
 

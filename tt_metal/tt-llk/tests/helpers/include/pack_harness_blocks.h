@@ -148,19 +148,19 @@ inline void _llk_pack_block_closed_w_(const std::uint32_t start_tile_index, cons
 }
 
 // The destination words of _llk_pack_block_closed_, issued ahead of the math wait of a full-sync block.
-template <bool rmw_dest = false>
+template <bool rmw_dest = false, bool w_invalidate = true>
 inline void _llk_pack_block_closed_pre_(const std::uint32_t start_tile_index, const std::uint32_t address)
 {
     // The pack head's order: the byte-wise write before SETADC, the word write after it.
     if constexpr (rmw_dest)
     {
-        program_packer_destination_t<false>(address);
+        program_packer_destination_t<false, w_invalidate>(address);
         set_dst_write_addr(start_tile_index);
     }
     else
     {
         set_dst_write_addr(start_tile_index);
-        program_packer_destination_t<true>(address);
+        program_packer_destination_t<true, w_invalidate>(address);
     }
 }
 
