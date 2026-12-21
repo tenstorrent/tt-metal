@@ -1746,6 +1746,49 @@ notes:
     cut to the mesh byte-identity test (test_compress_kv_served.py) and test_kv_layout.py; the packed model units move into
     KC.1''s gate (which runs right after you with the same default). Keep the hand model check (KC.1 probe, KC1_SIDES=off)
     as your smoke: it must run 4x2k|1024000, single|131072, single|1024000. Continue where you were; your edits are kept.'
+- id: OV-167
+  tasks:
+  - KC.1
+  status: closed
+  t: '2026-12-21T14:32:41'
+  text: 'Owner 2026-12-21: the probe also compares against the old 16-bit path. Measure THREE sides with the same method
+    at 4x2k|1024000 (headline), single|131072, single|1024000: C = COMPRESS_KV_SERVED=bf16 (stock compressor, the path before
+    today), A = bfp4_rows stock (the new default), B = bfp4_rows + COMPRESSOR_FUSED=on. A and B interleaved in one load
+    as before; C in the same load if the switch allows it at call time, else its own load right after (say which). Report
+    wall and device for each, B-A and B-C. Also give the 4x2k|1024000 section times (compressor, kv, history_gather) for
+    C, A, B if the probe can read them. Reference only (other day and method): the last bf16 ladder, IX.7 2026-12-16, 4x2k
+    at 1M wall 106.8 ms (q25 106.5), device 93.26 ms, compressor section 2.41 ms, history_gather 0.86 ms.'
+  closed: '2026-12-21T14:35:00'
+  why_closed: 'owner 2026-12-21: the 16-bit baseline is the full ladder already measured (LD.2 2026-12-15; IX.7 gate walls
+    2026-12-16); do not re-measure it. The gate''s test_packed_walls rows are compared against those.'
+- id: OV-168
+  tasks:
+  - KC.1
+  status: open
+  t: '2026-12-21T14:35:00'
+  text: 'Owner 2026-12-21: do NOT measure the 16-bit path (COMPRESS_KV_SERVED=bf16) again: its numbers are the full ladder
+    already measured (results/LD.2.json, results/IX.7.json). Probe A and B only, as OV-165 says. In results/KC.1_report.md
+    put B next to that ladder''s rows for the same cases (test_packed_walls cells: 1x8k and 4x2k at 131072 and 1024000;
+    steady / resumed wall, device ms and the compressor / kv / history_gather sections).'
+- id: OV-169
+  tasks:
+  - KC.1
+  status: open
+  t: '2026-12-21T14:41:16'
+  text: 'The overseer stopped attempt 3 (perf): Overseer (owner 2026-12-21): your gate gains the packed 4x2k 512k golden
+    check (tests/packed/test_long_golden_packed_l02.py, switch on). Nothing else changes: continue from your edits in the
+    tree (OV-165 / OV-168).'
+- id: OV-170
+  tasks:
+  - KC.1
+  status: open
+  t: '2026-12-21T14:43:19'
+  text: 'Owner 2026-12-21: your gate now runs the packed 4x2k 512k golden check (tests/packed/test_long_golden_packed_l02.py,
+    layers 0-2, four requests from their golden states, switch on). Before the gate, add OV-154''s assert to that test:
+    fail when no decision shows the packed threshold choosing block top-k (not any(x[''packed''] and x[''got''] for x in
+    decisions)) or when a due call was not packed (any(x[''due''] and not x[''packed''] for x in decisions)). Its limits
+    stay as they are; if err_state_compress_kv_L02_r* or lg_chunk_err_compress_kv_L02_r* trips, report it with the numbers
+    (likely the 4-bit format, not the op); never loosen a limit.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
