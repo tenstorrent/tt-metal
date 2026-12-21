@@ -8,12 +8,14 @@ from pathlib import Path
 import torch
 
 import ttnn
-from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.common.prefill.prefill_chunk import PrefillChunk, forward_metadata_words
 
 from .stage import FlashStage
 
 
 class FlashRuntime:
+    stages_chunk_metadata = True
+
     def __init__(self, mesh, root, params):
         self.mesh_device = mesh
         self.config = params
@@ -114,15 +116,23 @@ class FlashRuntime:
             raise ValueError("Unexpected service for captured trace")
         chunk = PrefillChunk(slot_id, actual_start, actual_end)
         kv_cache.state.validate(chunk)
-        if metadata_msg is None:
-            host = ttnn.from_torch(
-                torch.tensor([slot_id, actual_start, actual_end]).view(1, 1, 1, 3),
-                dtype=ttnn.uint32,
-                mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
-            )
-            ttnn.copy_host_to_device_tensor(host, self.record)
-        else:
-            self._stage_input(metadata_msg, self.record)
+        words = forward_metadata_words([chunk], 1)
+        if metadata_msg is not None:
+            # Direct callers can supply a redundant record. Check every replica
+            # before staging anything. The runner passes only the decoded fields.
+            if ttnn.is_tensor_storage_on_device(metadata_msg):
+                metadata_msg = ttnn.from_device(metadata_msg)
+            replicas = ttnn.get_device_tensors(metadata_msg)
+            if not replicas or any(ttnn.to_torch(replica).flatten().tolist() != words for replica in replicas):
+                raise ValueError(f"Flash metadata does not match {chunk}")
+
+        # Only the admitted chunk drives KV writes, state and acknowledgements.
+        host = ttnn.from_torch(
+            torch.tensor(words).view(1, 1, 1, 3),
+            dtype=ttnn.uint32,
+            mesh_mapper=ttnn.ReplicateTensorToMesh(self.mesh_device),
+        )
+        ttnn.copy_host_to_device_tensor(host, self.record)
         self._stage_input(input_tensor, self.ids)
         service = self.service if trace else d2h_service
 
