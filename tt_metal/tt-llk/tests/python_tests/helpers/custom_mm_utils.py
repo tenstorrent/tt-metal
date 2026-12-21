@@ -15,15 +15,15 @@ The sibling tests that shared these helpers (`custom_mm`, `sdpa_custom_mm`,
 `sdpa_custom_mm_reuse_dest_srcb`) are owned by #53361, which targets the promoted `experimental/`
 headers; the DEST-tile layout they needed went with them.
 
-The SrcB face-walk helpers at the end are shared by `test_custom_mm.py`, `test_sdpa_custom_mm.py` and
-`perf_custom_mm.py`.
+The SrcB face-walk helpers at the end are shared by `test_custom_mm.py`, `test_sdpa_custom_mm.py`,
+`test_matmul_custom_compressed.py` and `perf_custom_mm.py`.
 """
 
 import torch
 
 from .tile_constants import DEFAULT_TILE_C_DIM, DEFAULT_TILE_R_DIM, FACE_C_DIM
 
-# Header contract: ct_dim 1..16, kt_dim even (2..254), in0 rows in {1, 2, 4, 8}.
+# Header contract: ct_dim 1 to 64, kt_dim 1 or more, in0 rows in {1, 2, 4, 8}.
 CT_DIMS = [1, 2, 4, 8, 16]
 KT_DIMS = [2, 4]
 # NOT rt_dim: the header contract pins rt_dim at 1, and in0 is a single partial tile. This axis is
@@ -86,12 +86,13 @@ def dense_result_rowmajor(res_tensor, ct_dim, in0_rows):
     )
 
 
-# Matches CUSTOM_MM_MAX_KT_PER_WALK in llk_unpack_AB_custom_mm.h
+# Matches CUSTOM_MM_MAX_KT_PER_WALK in llk_custom_mm_common.h
 CUSTOM_MM_MAX_KT_PER_WALK = 255
 
 
 def face_walk_starts(kt):
-    """First k-tile of each SrcB face walk, split as _llk_unpack_AB_custom_mm_run_ splits kt."""
+    """First k-tile of each SrcB face walk, split as _llk_unpack_AB_custom_mm_run_ and
+    _llk_unpack_AB_compressed_custom_mm_ split kt."""
     num_walks = -(-kt // CUSTOM_MM_MAX_KT_PER_WALK)
     base_kt, long_walks = divmod(kt, num_walks)
     starts, start = [], 0

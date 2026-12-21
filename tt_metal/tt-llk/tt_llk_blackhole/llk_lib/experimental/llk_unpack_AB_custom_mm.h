@@ -214,10 +214,6 @@ inline void _llk_unpack_AB_custom_mm_init_(
     TTI_SETADCXY(0b011, 0, 0, 0, 0, 0b1010);
 }
 
-// Most k-tiles one SrcB base address covers: k-tile k reads faces k and k + 1 of an 8-bit Y + 8-bit Z face index,
-// which reaches face 255 + 255 = 510, so k-tile 255 would need face 511 and alias.
-constexpr std::uint32_t CUSTOM_MM_MAX_KT_PER_WALK = 255;
-
 /**
  * @brief Issue the SrcA/SrcB unpack of a kt_dim x ct_dim block with the MOP that @ref _llk_unpack_AB_custom_mm_init_
  *        recorded. Shared by @ref _llk_unpack_AB_custom_mm_ and @ref _llk_unpack_AB_sdpa_custom_mm_.

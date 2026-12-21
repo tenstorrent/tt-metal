@@ -147,6 +147,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     L1_ADDRESS(buffer_B[0]), // base_address_a -> SrcA (in1, BFP-compressed full tile)
                     L1_ADDRESS(buffer_A[0]), // base_address_b -> SrcB (in0, partial tile)
                     buffer_C[0],             // raw byte address: metadata is read by the RISC-V core
+                    4 * in0_face_r_dim,      // tile_size_b: 2 faces x in0_face_r_dim rows x 16 Float16_b datums, in 16-byte words
                     KT_DIM,
                     CT_DIM);
             }

@@ -25,7 +25,7 @@ using namespace ckernel::math;
 // rt_dim: 1
 // ct_dim: any integer from 1 to 64, as long as the ct_dim output tiles fit in the DEST sync region
 //         (custom_mm_tile_rows of the CustomMmDestLayout each); nothing else bounds it
-// kt_dim: even number from 2 to 256 (inclusive)
+// kt_dim: any integer of 1 or more
 // fidelity: LoFi only
 // throttle: not supported
 

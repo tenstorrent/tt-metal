@@ -12,6 +12,7 @@
 #include "ckernel_ops.h"
 #include "ckernel_template.h"
 #include "cunpack_common.h"
+#include "experimental/llk_custom_mm_common.h"
 #include "llk_assert.h"
 
 using namespace ckernel;
@@ -24,7 +25,7 @@ using namespace ckernel::unpacker;
 // rt_dim: 1
 // ct_dim: any integer from 1 to 64, as long as the ct_dim output tiles fit in the DEST sync region
 //         (custom_mm_tile_rows of the CustomMmDestLayout each); nothing else bounds it
-// kt_dim: even number from 2 to 254 (inclusive); one SrcB face walk covers at most 255 k-tiles
+// kt_dim: any integer of 1 or more; above CUSTOM_MM_MAX_KT_PER_WALK it is unpacked as several SrcB face walks
 // fidelity: LoFi only
 // throttle: not supported
 
@@ -168,14 +169,23 @@ constexpr std::uint32_t get_replay_insn_for_combo(const std::uint8_t combo)
  * @brief Unpack a kt_dim x ct_dim block of compressed weight tiles into SrcA and the matching activation tiles into
  *        SrcB, switching the SrcA format per tile as the metadata says.
  *
+ * Splits kt_dim into ceil(kt_dim / CUSTOM_MM_MAX_KT_PER_WALK) SrcB face walks whose lengths differ by at most one,
+ * like @ref _llk_unpack_AB_custom_mm_run_. Each walk sets the SrcB base, waits for its UNPACRs to issue and resets
+ * the counters. The SrcA base and the metadata stream carry over, so a walk can start partway through a metadata
+ * word.
+ *
  * @param base_address_a: L1 address of the compressed weight stream (SrcA), in the 16-byte-word encoding of
  *                        L1_ADDRESS(). Tiles are packed back to back at their own format's size; zero tiles take no
  *                        space.
  * @param base_address_b: L1 address of the activations (SrcB), in the same encoding.
  * @param base_address_meta: Byte address of the per-tile metadata, read by the RISC-V (so not L1_ADDRESS()). Each
  *                           word holds 10 tiles: the previous tile's format in bits 1:0, then per tile a use_b bit
- *                           and a 2-bit format (0 zero, 1 bfp2, 2 bfp4, 3 bfp8).
- * @param kt_dim: Inner dimension in tiles, an even number from 2 to 254.
+ *                           and a 2-bit format (0 zero, 1 bfp2, 2 bfp4, 3 bfp8). use_b unpacks the next activation
+ *                           tile and is set once in each k-tile's ct_dim tiles, on the first.
+ * @param tile_size_b: L1 stride between activation k-tiles, in 16-byte words: the dense stride the counters step,
+ *                     two in0 faces (4 * face_r_dim words for 16-bit in0). It places the walks after the first, so
+ *                     it has no effect up to CUSTOM_MM_MAX_KT_PER_WALK k-tiles.
+ * @param kt_dim: Inner dimension in tiles, 1 or more.
  * @param ct_dim: Output width in tiles, 1 to 64; DEST capacity bounds it, see @ref _llk_math_compressed_custom_mm_.
  * @note Call @ref _llk_unpack_AB_compressed_custom_mm_init_ first.
  * @note Every call ends on the to/from-bfp2 format stall, so the next call's metadata can start from the
@@ -186,6 +196,7 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     const std::uint32_t base_address_a,
     const std::uint32_t base_address_b,
     const std::uint32_t base_address_meta,
+    const std::uint32_t tile_size_b,
     const std::uint32_t kt_dim,
     const std::uint32_t ct_dim = 1)
 {
@@ -231,70 +242,122 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
         get_replay_insn_for_combo(0b111'11), // 0b111'11 bfp8 to bfp8 with b
     };
 
-    LLK_ASSERT(kt_dim <= 254, "compressed custom_mm: kt_dim above 254 needs the SrcB walk split");
+    LLK_ASSERT(kt_dim >= 1, "compressed custom_mm: kt_dim must be at least 1");
+
+    constexpr std::uint32_t tiles_per_meta_word = 10;
+    constexpr std::uint32_t meta_bits_per_tile  = 3;
+
+    // Issue the unpacks of num_tiles consecutive tiles of one metadata word; the first tile is in the low bits of meta
+    const auto issue_tiles = [](std::uint32_t meta, const std::uint32_t num_tiles)
+    {
+        for (std::uint32_t i = 0; i < num_tiles; ++i)
+        {
+            TT_INSN(FMTABLE[meta & 0b11111]);
+            meta >>= meta_bits_per_tile;
+        }
+    };
 
     volatile std::uint32_t* cfg = get_cfg_pointer();
 
-    const std::uint32_t address_a  = base_address_a;
-    const std::uint32_t address_b  = base_address_b;
-    const std::uint32_t full_iters = (kt_dim * ct_dim) / 10;
-    const std::uint32_t rem_iters  = (kt_dim * ct_dim) % 10;
-    const std::uint32_t* meta_ptr  = reinterpret_cast<const std::uint32_t*>(base_address_meta);
+    // The metadata stream carries across walks: meta_ptr is the word of the next tile and meta_slot its slot in it
+    const std::uint32_t* meta_ptr = reinterpret_cast<const std::uint32_t*>(base_address_meta);
+    std::uint32_t meta_slot       = 0;
+
+    // Split kt_dim into near-equal walks; the first kt_dim % num_walks take one extra k-tile
+    const std::uint32_t num_walks  = (kt_dim + CUSTOM_MM_MAX_KT_PER_WALK - 1) / CUSTOM_MM_MAX_KT_PER_WALK;
+    const std::uint32_t base_kt    = kt_dim / num_walks;
+    const std::uint32_t long_walks = kt_dim % num_walks;
 
     wait_for_next_context(1);
     reset_config_context();
 
-    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = address_a;
-    cfg[THCON_SEC1_REG3_Base_address_ADDR32] = address_b;
+    // Program the SrcA base once; CFGSHIFTMASK advances it across all walks
+    cfg[THCON_SEC0_REG3_Base_address_ADDR32] = base_address_a;
 
-    semaphore_post(semaphore::UNPACK_SYNC);
-
-    TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
-
-    for (std::uint32_t i = 0; i < full_iters; ++i)
+    std::uint32_t walk_kt = 0;
+    std::uint32_t walk    = 0;
+    for (std::uint32_t walk_start = 0; walk_start < kt_dim; walk_start += walk_kt, walk++)
     {
-        std::uint32_t meta = meta_ptr[i];
+        walk_kt = base_kt + (walk < long_walks ? 1 : 0);
 
-        std::uint32_t idx0 = (meta >> 0) & 0b11111;
-        std::uint32_t idx1 = (meta >> 3) & 0b11111;
-        std::uint32_t idx2 = (meta >> 6) & 0b11111;
-        std::uint32_t idx3 = (meta >> 9) & 0b11111;
-        std::uint32_t idx4 = (meta >> 12) & 0b11111;
-        std::uint32_t idx5 = (meta >> 15) & 0b11111;
-        std::uint32_t idx6 = (meta >> 18) & 0b11111;
-        std::uint32_t idx7 = (meta >> 21) & 0b11111;
-        std::uint32_t idx8 = (meta >> 24) & 0b11111;
-        std::uint32_t idx9 = (meta >> 27) & 0b11111;
+        // Program the SrcB base for this walk; the counters advance it within the walk
+        cfg[THCON_SEC1_REG3_Base_address_ADDR32] = base_address_b + walk_start * tile_size_b;
 
-        TT_INSN(FMTABLE[idx0]);
-        TT_INSN(FMTABLE[idx1]);
-        TT_INSN(FMTABLE[idx2]);
-        TT_INSN(FMTABLE[idx3]);
-        TT_INSN(FMTABLE[idx4]);
-        TT_INSN(FMTABLE[idx5]);
-        TT_INSN(FMTABLE[idx6]);
-        TT_INSN(FMTABLE[idx7]);
-        TT_INSN(FMTABLE[idx8]);
-        TT_INSN(FMTABLE[idx9]);
+        semaphore_post(semaphore::UNPACK_SYNC);
+
+        TTI_STALLWAIT(p_stall::STALL_UNPACK, p_stall::TRISC_CFG);
+
+        std::uint32_t tiles_left = walk_kt * ct_dim;
+
+        // Finish the metadata word the previous walk stopped in
+        if (meta_slot != 0)
+        {
+            const std::uint32_t slots_left = tiles_per_meta_word - meta_slot;
+            const std::uint32_t num_tiles  = tiles_left < slots_left ? tiles_left : slots_left;
+            issue_tiles(*meta_ptr >> (meta_slot * meta_bits_per_tile), num_tiles);
+            tiles_left -= num_tiles;
+            meta_slot += num_tiles;
+            if (meta_slot == tiles_per_meta_word)
+            {
+                meta_slot = 0;
+                ++meta_ptr;
+            }
+        }
+
+        // Whole metadata words
+        for (; tiles_left >= tiles_per_meta_word; tiles_left -= tiles_per_meta_word, ++meta_ptr)
+        {
+            const std::uint32_t meta = *meta_ptr;
+
+            const std::uint32_t idx0 = (meta >> 0) & 0b11111;
+            const std::uint32_t idx1 = (meta >> 3) & 0b11111;
+            const std::uint32_t idx2 = (meta >> 6) & 0b11111;
+            const std::uint32_t idx3 = (meta >> 9) & 0b11111;
+            const std::uint32_t idx4 = (meta >> 12) & 0b11111;
+            const std::uint32_t idx5 = (meta >> 15) & 0b11111;
+            const std::uint32_t idx6 = (meta >> 18) & 0b11111;
+            const std::uint32_t idx7 = (meta >> 21) & 0b11111;
+            const std::uint32_t idx8 = (meta >> 24) & 0b11111;
+            const std::uint32_t idx9 = (meta >> 27) & 0b11111;
+
+            TT_INSN(FMTABLE[idx0]);
+            TT_INSN(FMTABLE[idx1]);
+            TT_INSN(FMTABLE[idx2]);
+            TT_INSN(FMTABLE[idx3]);
+            TT_INSN(FMTABLE[idx4]);
+            TT_INSN(FMTABLE[idx5]);
+            TT_INSN(FMTABLE[idx6]);
+            TT_INSN(FMTABLE[idx7]);
+            TT_INSN(FMTABLE[idx8]);
+            TT_INSN(FMTABLE[idx9]);
+        }
+
+        // Start of the metadata word this walk stops in. Any tiles left here start a word: the block above only
+        // leaves meta_slot nonzero when it ran out of tiles.
+        if (tiles_left != 0)
+        {
+            issue_tiles(*meta_ptr, tiles_left);
+            meta_slot = tiles_left;
+        }
+
+        // Wait until every UNPACR of this walk has issued
+        t6_semaphore_get(semaphore::UNPACK_SYNC);
+
+        if (walk_start + walk_kt == kt_dim)
+        {
+            // The to/from bfp2 stall is encoded per tile only within a call; the first tile's prev format is a
+            // metadata sentinel, not the last format of the previous call, so always end on the stall. It only has
+            // to precede the next call's unpacks, so it goes after the SEMGET to keep it out of the context
+            // handshake. Walks of one call need none between them: the metadata carries the format across.
+            TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1 /* Stall_Clr_Cntrl */, 0, 0, p_unpacr_nop::CLR_SRC);
+        }
+
+        // Wait for all contexts to be free
+        wait_for_next_context(1);
+        reset_config_context();
+
+        // Reset counters at the end of each walk
+        TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
+        TTI_SETADCXY(0b011, 0, 0, 0, 0, 0b1010);
     }
-    std::uint32_t meta = meta_ptr[full_iters];
-    for (std::uint32_t i = 0; i < rem_iters; ++i)
-    {
-        std::uint32_t idx0 = (meta >> 0) & 0b11111;
-        TT_INSN(FMTABLE[idx0]);
-        meta >>= 3;
-    }
-
-    t6_semaphore_get(semaphore::UNPACK_SYNC);
-
-    // The to/from bfp2 stall is encoded per tile only within a call; the first tile's prev format is a
-    // metadata sentinel, not the last format of the previous call, so always end on the stall. It only has
-    // to precede the next call's unpacks, so it goes after the SEMGET to keep it out of the context handshake.
-    TTI_UNPACR_NOP(p_srcs::SrcA, 0, 0, 0, 0, 1 /* Stall_Clr_Cntrl */, 0, 0, p_unpacr_nop::CLR_SRC);
-
-    wait_for_next_context(1);
-    reset_config_context();
-
-    TTI_SETADCZW(0b011, 0, 0, 0, 0, 0b1111);
-    TTI_SETADCXY(0b011, 0, 0, 0, 0, 0b1010);
 }

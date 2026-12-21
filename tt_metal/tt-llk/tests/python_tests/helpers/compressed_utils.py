@@ -285,7 +285,7 @@ def generate_refined_face_assignment(K, N, stats, switch_mult=2.0, seed=0):
 
 
 class CompressedStimuliConfig(StimuliConfig):
-    def __init__(self, kt, ct, packed_a, packed_b, packed_meta):
+    def __init__(self, kt, ct, packed_a, packed_b, packed_meta, dense_in0=False):
         super().__init__(
             buffer_A=torch.zeros(1, dtype=torch.float32),  # placeholder
             stimuli_A_format=DataFormat.Float16_b,
@@ -302,6 +302,12 @@ class CompressedStimuliConfig(StimuliConfig):
         self.packed_a = packed_a
         self.packed_b = packed_b
         self.packed_meta = packed_meta
+        if dense_in0:
+            # Reserve only in0's bytes, not a full tile per k-tile, so long-K operands fit L1. Off by
+            # default: it moves buffer B, and the face kernels' meta encodes B's address from the
+            # default layout.
+            self.tile_count_A = max(1, -(-len(packed_a) // self.tile_size_A_bytes))
+            self._calculate_tile_sizes()
 
     def write(self, location: str = "0,0"):
         write_to_device(location, self.buf_a_addr, self.packed_a)
@@ -390,6 +396,9 @@ def run_compressed(
     compression_case=None,
     golden_multiplier=1,
     *,
+    operands=None,
+    dense_in0=False,
+    even_kt=True,
     is_perf=False,
     perf_report=None,
     run_types=None,
@@ -406,13 +415,20 @@ def run_compressed(
     # calls (CUSTOM_MM_CALLS) splits K over back-to-back calls; pack_b / make_meta then lay B and its meta
     # out per call. dest_layout (CUSTOM_MM_LAYOUT) is where the output tiles sit in DEST and dest_sync (DEST_SYNC) how
     # much of DEST one block may use; kernels that do not read them ignore them.
+    # operands optionally supplies (A, B) instead of the seeded random operands. dense_in0 reserves only
+    # in0's bytes in L1, for K too long for a full tile per k-tile. even_kt is the input gate on kt_dim:
+    # a caller whose cases include an odd kt_dim passes False. A functional run returns the (M, N)
+    # result and the dequantized B the golden multiplied; a perf run returns None.
     kt, ct = K // DEFAULT_TILE_R_DIM, N // DEFAULT_TILE_C_DIM  # 32-tile kernel grid
     ku, cu = (
         K // granularity,
         N // granularity,
     )  # assignment rows/cols (= kt/ct on tile, 2x on face)
     assert M in supported_M, f"M must be in {supported_M}"
-    assert kt >= 2 and kt % 2 == 0, "kt_dim must be an even number >= 2"
+    if even_kt:
+        assert kt >= 2 and kt % 2 == 0, "kt_dim must be an even number >= 2"
+    else:
+        assert kt >= 1, "kt_dim must be at least 1"
     # DEST capacity bounds ct_dim: a 16-bit DEST has 1024 rows, SyncHalf gives a block half of them.
     dest_rows = 1024 if dest_sync == DestSync.Full else 512
     assert (
@@ -452,9 +468,12 @@ def run_compressed(
     # b_dequant = dequant(quant(B)), so BFP rounding is folded into the golden rather
     # than charged against PCC. The per-kernel pack_b / make_meta turn the packed
     # tiles into the device B buffer and its meta.
-    torch.manual_seed(0)
-    torch_a = torch.randn((M, K), dtype=torch.bfloat16)
-    torch_b = torch.randn((K, N), dtype=torch.bfloat16)
+    if operands is not None:
+        torch_a, torch_b = (operand.to(torch.bfloat16) for operand in operands)
+    else:
+        torch.manual_seed(0)
+        torch_a = torch.randn((M, K), dtype=torch.bfloat16)
+        torch_b = torch.randn((K, N), dtype=torch.bfloat16)
     b_dequant = None if is_perf else torch.zeros((K, N), dtype=torch.bfloat16)
     tiles = []  # (code, packed_bytes) per assignment unit, in row-major order
     for i, code in enumerate(assignment):
@@ -519,7 +538,9 @@ def run_compressed(
                 IN_FACE_DIMS(in0_face_r_dim=M),
                 TILE_COUNT(ct),
             ],
-            variant_stimuli=CompressedStimuliConfig(kt, ct, packed_a, packed_b, meta),
+            variant_stimuli=CompressedStimuliConfig(
+                kt, ct, packed_a, packed_b, meta, dense_in0=dense_in0
+            ),
             dest_acc=DestAccumulation.No,
         ),
     )
@@ -551,3 +572,4 @@ def run_compressed(
         custom_pcc_threshold=pcc_threshold,
         print_pcc=True,
     ), f"compressed matmul failed for shape=(M={M}, K={K}, N={N})"
+    return res_tensor, b_dequant
