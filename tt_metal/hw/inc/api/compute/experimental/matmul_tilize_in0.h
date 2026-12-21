@@ -40,6 +40,17 @@ namespace ckernel {
  * both. For example, a [1, ct] block of products is one mm_tilize_in0_unpack_in0 followed by ct pairs of an
  * mm_tilize_in0_unpack_in1 and an mm_tilize_in0_math releasing MatmulRelease::In1, the last one MatmulRelease::Both.
  *
+ * mm_tilize_in0_math writes the DST address of its accumulator ahead of the product. Where a block's accumulators lie
+ * in consecutive DST tiles in the order the walk takes them, mm_tilize_in0_math_next runs the products instead: each
+ * goes into the tile that the one before it left the DST address at, so nothing is written between two products, and
+ * the block's last one (`closes`) takes the address back to the block's first tile for the next K step. After
+ * mm_tilize_in0_block_init a block is the first tiles of the DST section. After mm_tilize_in0_block_rel_init a block
+ * starts at any DST tile, where mm_tilize_in0_block_at points the address. These calls are for a 16-bit DST: the two
+ * set-ups are templates on the kernel's DST accumulation mode, so that a kernel with a 32-bit DST fails to compile
+ * where it calls one. They take the DST address as compute_kernel_hw_startup and tile_regs_commit leave it, at the
+ * section's first tile; mm_tilize_in0_math and mm_tilize_in0_bcast_row move it, so a kernel runs its products the one
+ * way or the other.
+ *
  * Only 32x32 tiles. The unpacker data formats are not changed: configure them for in0 and in1 (e.g.
  * reconfig_data_format<SrcOrder::Reverse>(in0_cb, in1_cb)) before the init.
  *
@@ -54,7 +65,8 @@ namespace ckernel {
  */
 
 /**
- * The source registers a product of mm_tilize_in0_math releases: in1's (SrcA), in0's (SrcB), or both.
+ * The source registers a product of mm_tilize_in0_math or mm_tilize_in0_math_next releases: in1's (SrcA), in0's (SrcB),
+ * or both.
  */
 enum class MatmulRelease : std::uint32_t {
     In1 = 1,   // SrcA: the next product loads a new in1 tile and keeps the in0 tile
@@ -63,7 +75,8 @@ enum class MatmulRelease : std::uint32_t {
 };
 
 #ifdef TRISC_MATH
-// mm_tilize_in0_math passes a MatmulRelease straight through as the SETRWC clear mask.
+// mm_tilize_in0_math and mm_tilize_in0_math_next pass a MatmulRelease straight through as the clear mask, in
+// p_setrwc's values, of the instruction that closes the product.
 static_assert(static_cast<std::uint32_t>(MatmulRelease::In1) == p_setrwc::CLR_A, "MatmulRelease::In1 must be CLR_A");
 static_assert(static_cast<std::uint32_t>(MatmulRelease::In0) == p_setrwc::CLR_B, "MatmulRelease::In0 must be CLR_B");
 static_assert(
@@ -199,6 +212,75 @@ ALWI void mm_tilize_in0_unpack_in1(uint32_t in1_cb, uint32_t in1_tile) {
 // clang-format on
 ALWI void mm_tilize_in0_math(uint32_t idst, MatmulRelease release) {
     MATH((llk_math_matmul_reuse_tile(idst, static_cast<std::uint32_t>(release))));
+}
+
+// clang-format off
+/**
+ * Sets the products of mm_tilize_in0_math_next up for blocks at the first tiles of the DST section: the last product
+ * of a block takes the DST address back to the section's first tile. Call it once, after mm_tilize_in0_init. A 16-bit
+ * DST only. Math thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_block_init() {
+    MATH((llk_math_matmul_reuse_block_init<is_fp32_dest_acc_en>()));
+}
+
+// clang-format off
+/**
+ * Sets the products of mm_tilize_in0_math_next up for blocks that start at any DST tile, where mm_tilize_in0_block_at
+ * points the DST address: the last product of a block of block_tiles tiles takes the address back to the block's first
+ * tile. Call it after mm_tilize_in0_init, in the place of mm_tilize_in0_block_init (a kernel sets up one of the two),
+ * and again where the blocks' size changes: it waits for the products issued before it. A 16-bit DST only. Math thread
+ * only.
+ *
+ * Return value: None
+ *
+ * | Argument    | Description              | Type     | Valid Range                       | Required |
+ * |-------------|--------------------------|----------|-----------------------------------|----------|
+ * | block_tiles | The DST tiles of a block | uint32_t | 1 to the acquired size of DST REG | True     |
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_block_rel_init(uint32_t block_tiles) {
+    MATH((llk_math_matmul_reuse_block_rel_init<is_fp32_dest_acc_en>(block_tiles)));
+}
+
+// clang-format off
+/**
+ * Points the DST address at DST row dest_row: the first tile of the block that the next products of
+ * mm_tilize_in0_math_next run into. Call mm_tilize_in0_block_rel_init first. Math thread only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                                                              | Type     | Valid Range                 | Required |
+ * |----------|------------------------------------------------------------------------------------------|----------|-----------------------------|----------|
+ * | dest_row | The DST row of the block's first tile, from the DST section's first row on: 64 rows a tile | uint32_t | 0 to 1023, a multiple of 64 | True     |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_block_at(uint32_t dest_row) { MATH((llk_math_matmul_reuse_block_at(dest_row))); }
+
+// clang-format off
+/**
+ * Multiplies the loaded in0 and in1 tiles and accumulates the product into the DST tile the DST address stands at,
+ * releases the source register(s) the next product loads afresh and moves the address on: to the next DST tile, or
+ * with `closes` back to the block's first tile. DST must be acquired. Call mm_tilize_in0_init and one of
+ * mm_tilize_in0_block_init and mm_tilize_in0_block_rel_init first. Math thread only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                                                 | Type          | Valid Range      | Required |
+ * |----------|-----------------------------------------------------------------------------|---------------|------------------|----------|
+ * | in0_cb   | The identifier of the row-major in0 buffer, as passed to mm_tilize_in0_init | uint32_t      | 0 to 31          | True     |
+ * | in1_cb   | The identifier of the tiled in1 buffer, as passed to mm_tilize_in0_init     | uint32_t      | 0 to 31          | True     |
+ * | release  | The source register(s) the next product reloads                             | MatmulRelease | In1, In0 or Both | True     |
+ * | closes   | The product is the last of its block; under mm_tilize_in0_block_rel_init, of a block of the tiles that call was given | bool | true or false | True |
+ */
+// clang-format on
+ALWI void mm_tilize_in0_math_next(uint32_t in0_cb, uint32_t in1_cb, MatmulRelease release, bool closes) {
+    MATH((llk_math_matmul_reuse_next_tile<MATH_FIDELITY>(in0_cb, in1_cb, static_cast<std::uint32_t>(release), closes)));
 }
 
 // clang-format off

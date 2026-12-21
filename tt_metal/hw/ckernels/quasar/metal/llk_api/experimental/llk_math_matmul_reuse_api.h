@@ -62,6 +62,88 @@ inline void llk_math_matmul_reuse_tile(const std::uint32_t dst_index, const std:
     _llk_math_matmul_reuse_tile_(dst_index, clear_src);
 }
 
+// The wrappers of the block calls below are always inlined: a call compiles to exactly the code of the LLK call it
+// makes.
+
+namespace llk_math_matmul_reuse_api_detail {
+// The Dest rows of a 32x32 tile: the step of a block's Dest row.
+constexpr std::uint32_t dest_tile_rows = ckernel::trisc::NUM_FACES * ckernel::trisc::FACE_R_DIM;
+
+// Whether dest_row is the first Dest row of a tile of Dest, counted from the Dest section base.
+constexpr bool is_dest_tile_row(const std::uint32_t dest_row) {
+    return dest_row < ckernel::trisc::DEST_REGISTER_FULL_SIZE && dest_row % dest_tile_rows == 0;
+}
+}  // namespace llk_math_matmul_reuse_api_detail
+
+/**
+ * @brief Programs the block-closing address modifier of @ref llk_math_matmul_reuse_next_tile for blocks at the first
+ * tiles of the DEST section: the last product of a block takes the Dest counter back to the section's first tile.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @note Call it once, after @ref llk_math_matmul_reuse_init.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_block_init() {
+    _llk_math_matmul_reuse_block_init_<EN_32BIT_DEST>();
+}
+
+/**
+ * @brief Programs the block-closing address modifier of @ref llk_math_matmul_reuse_next_tile for blocks that start at
+ * any DEST tile: the last product of a block of block_tiles tiles takes the Dest counter back to the block's first
+ * tile, where @ref llk_math_matmul_reuse_block_at pointed it.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @param block_tiles: DEST tiles of a block, at least 1
+ * @note Call it after @ref llk_math_matmul_reuse_init, instead of @ref llk_math_matmul_reuse_block_init (the two
+ *       program the same modifier), and again where the blocks' size changes.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_block_rel_init(const std::uint32_t block_tiles) {
+    LLK_ASSERT(
+        (block_tiles >= 1 && block_tiles <= get_dest_max_tiles<DST_SYNC_MODE, EN_32BIT_DEST>()),
+        "llk_math_matmul_reuse_block_rel_init: a block exceeds dest capacity");
+    _llk_math_matmul_reuse_block_rel_init_<EN_32BIT_DEST>(block_tiles);
+}
+
+/**
+ * @brief Points the Dest counter at Dest row dest_row: the first tile of the block that the next products of
+ * @ref llk_math_matmul_reuse_next_tile run into.
+ *
+ * @param dest_row: Dest row of the block's first tile, counted from the Dest section base, values = 0 - 1023 in steps
+ *        of a tile's rows
+ * @note With @ref llk_math_matmul_reuse_block_rel_init.
+ */
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_block_at(const std::uint32_t dest_row) {
+    LLK_ASSERT(
+        llk_math_matmul_reuse_api_detail::is_dest_tile_row(dest_row),
+        "llk_math_matmul_reuse_block_at: dest_row is not the first row of a dest tile");
+    _llk_math_matmul_reuse_block_at_(dest_row);
+}
+
+/**
+ * @brief Multiplies the tiles in SrcB and SrcA into the DEST tile the Dest counter stands at, releases the source
+ * registers in clear_src and moves the Dest counter on: to the next DEST tile, or with block_done back to the block's
+ * first tile.
+ *
+ * @tparam math_fidelity: 0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4, as passed to @ref llk_math_matmul_reuse_init
+ * @param operandA: Logical dataflow buffer identifier for input 0 (-> SrcB), as passed to
+ *        @ref llk_math_matmul_reuse_init: the product's phases follow from its register format
+ * @param operandB: Logical dataflow buffer identifier for input 1 (-> SrcA), likewise
+ * @param clear_src: Source registers to release, values = <p_setrwc::CLR_A (input 1) / CLR_B (input 0) / CLR_AB>
+ * @param block_done: The product is the last of its block.
+ * @note Call @ref llk_math_matmul_reuse_init and one of @ref llk_math_matmul_reuse_block_init and
+ *       @ref llk_math_matmul_reuse_block_rel_init first.
+ */
+template <ckernel::MathFidelity math_fidelity>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_next_tile(
+    const std::uint32_t operandA, const std::uint32_t operandB, const std::uint32_t clear_src, const bool block_done) {
+    const DataFormat srcB_format = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operandA)));
+    const DataFormat srcA_format = static_cast<DataFormat>(get_operand_dst_format(get_operand_id(operandB)));
+    _llk_math_matmul_reuse_next_tile_<math_fidelity>(srcA_format, srcB_format, clear_src, block_done);
+}
+
 /**
  * @brief Initializes the row broadcast into DEST that runs beside the matmul of @ref llk_math_matmul_reuse_init.
  *

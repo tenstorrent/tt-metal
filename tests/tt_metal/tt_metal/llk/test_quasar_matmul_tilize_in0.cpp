@@ -6,8 +6,10 @@
 // on Quasar: a matmul whose in0 streams into its DFB row-major and is tilized by the unpacker, against the matmul of
 // the same bf16 values on the host, with the packer's ReLU on for every other section (see
 // matmul_tilize_in0_quasar.cpp); the same matmul added onto a broadcast row (mm_tilize_in0_bcast_row, see
-// matmul_tilize_in0_bcast_row_quasar.cpp); and the same matmul with the unpackers set up twice and the ReLU switched
-// at once, each behind its wait of wait_drained.h (see matmul_tilize_in0_wait_drained_quasar.cpp).
+// matmul_tilize_in0_bcast_row_quasar.cpp); the same matmul with the unpackers set up twice and the ReLU switched at
+// once, each behind its wait of wait_drained.h (see matmul_tilize_in0_wait_drained_quasar.cpp); and the same matmul
+// with a section's products as a block of consecutive DST tiles (mm_tilize_in0_math_next and the mm_tilize_in0_block
+// calls, see matmul_tilize_in0_block_quasar.cpp).
 
 #include "llk_device_fixture.hpp"
 #include "single_node_dfb_program.hpp"
@@ -33,6 +35,17 @@ struct MatmulTilizeIn0Case {
     std::uint32_t rt_dim;
     std::uint32_t ct_dim;
     std::uint32_t kt_dim;
+};
+
+// How matmul_tilize_in0_block_quasar.cpp places a section's block of accumulators in DST: at the section's first tiles
+// (mm_tilize_in0_block_init), or at DST tile first_even / first_odd of an even / odd section, with the block-closing
+// modifier programmed for blocks of modifier_tiles tiles (mm_tilize_in0_block_rel_init, mm_tilize_in0_block_at).
+struct MatmulTilizeIn0BlockCase {
+    MatmulTilizeIn0Case dims;
+    bool block_at_row;
+    std::uint32_t first_even;
+    std::uint32_t first_odd;
+    std::uint32_t modifier_tiles;
 };
 
 constexpr std::uint32_t SECTION_ROWS = 2;  // tile-rows a section of the kernel's serpentine
@@ -302,6 +315,65 @@ void run_matmul_tilize_in0_wait_drained(distributed::MeshDevice& mesh_device, co
 
     expect_tiles_match(result, golden, m, n, tc.kt_dim);
 }
+
+// out = in0 x in1 by a kernel that takes a section's accumulators as a block of consecutive DST tiles in the order of
+// its products, which run one into the tile behind the other's (see matmul_tilize_in0_block_quasar.cpp). The pack
+// thread packs each DST tile into the output tile of its product, so a product that ran into another tile, or a DST
+// address that came back to another tile behind a K step, shows in the output.
+void run_matmul_tilize_in0_block(distributed::MeshDevice& mesh_device, const MatmulTilizeIn0BlockCase& bc) {
+    namespace single_node_dfb = tt::tt_metal::unit_tests::llk::single_node_dfb;
+    const MatmulTilizeIn0Case& tc = bc.dims;
+    const std::uint32_t m = tc.rt_dim * TILE;
+    const std::uint32_t k = tc.kt_dim * TILE;
+    const std::uint32_t n = tc.ct_dim * TILE;
+    log_info(
+        tt::LogTest,
+        "matmul_tilize_in0 block rt_dim={} ct_dim={} kt_dim={} at_row={} first={}/{} modifier_tiles={}",
+        tc.rt_dim,
+        tc.ct_dim,
+        tc.kt_dim,
+        bc.block_at_row,
+        bc.first_even,
+        bc.first_odd,
+        bc.modifier_tiles);
+
+    // Values in [-1, 1).
+    const std::vector<bfloat16> a = create_random_vector_of_bfloat16_native(m * k * sizeof(bfloat16), 2.0f, 7, -1.0f);
+    const std::vector<bfloat16> b = create_random_vector_of_bfloat16_native(k * n * sizeof(bfloat16), 2.0f, 11, -1.0f);
+    const std::vector<float> golden = matmul_golden(a, b, m, k, n);
+
+    const std::uint32_t in0_entries = 3 * tc.kt_dim;  // 3 tile-rows: the sections run across the ring's end
+    std::vector<std::uint32_t> result = single_node_dfb::run(
+        mesh_device,
+        {.name = "matmul_tilize_in0_block",
+         .inputs =
+             {{.data = pack_bfloat16_vec_into_uint32_vec(a),
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = tc.rt_dim * tc.kt_dim,
+               .accessor = "in0",
+               .num_entries = in0_entries},
+              {.data = pack_bfloat16_vec_into_uint32_vec(to_tiles(b, k, n)),
+               .format = tt::DataFormat::Float16_b,
+               .num_tiles = tc.kt_dim * tc.ct_dim,
+               .accessor = "in1",
+               .num_entries = tc.kt_dim * tc.ct_dim}},
+         .output =
+             {.format = tt::DataFormat::Float16_b,
+              .num_tiles = tc.rt_dim * tc.ct_dim,
+              .accessor = "out",
+              .num_entries = 2 * SECTION_ROWS * tc.ct_dim},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/matmul_tilize_in0_block_quasar.cpp",
+         .compile_time_args = {
+             {"rt_dim", tc.rt_dim},
+             {"ct_dim", tc.ct_dim},
+             {"kt_dim", tc.kt_dim},
+             {"block_at_row", bc.block_at_row ? 1u : 0u},
+             {"first_even", bc.first_even},
+             {"first_odd", bc.first_odd},
+             {"modifier_tiles", bc.modifier_tiles}}});
+
+    expect_tiles_match(result, golden, m, n, tc.kt_dim);
+}
 }  // namespace
 
 // Ordered so the first failure localises: one section of one column (in0 releases only), then K accumulation, then
@@ -350,5 +422,35 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0WaitDrained) {
     };
     for (const auto& tc : cases) {
         run_matmul_tilize_in0_wait_drained(*this->devices_.at(0), tc);
+    }
+}
+
+// The products of a section as a block. First the blocks at their section's first tiles, which every K step's last
+// product closes: one column, then several over three K steps, then a block that is the whole of a DST section. Then
+// the blocks at a DST tile of their section, up to the section's last tile: where the block-closing modifier is the
+// block's, and where it is another's, so that the kernel points the DST address at the block behind every K step.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0Block) {
+    const std::vector<MatmulTilizeIn0BlockCase> cases = {
+        {.dims = {.rt_dim = 2, .ct_dim = 1, .kt_dim = 1}, .block_at_row = false},
+        {.dims = {.rt_dim = 4, .ct_dim = 3, .kt_dim = 3}, .block_at_row = false},
+        {.dims = {.rt_dim = 6, .ct_dim = 4, .kt_dim = 2}, .block_at_row = false},
+        {.dims = {.rt_dim = 4, .ct_dim = 2, .kt_dim = 3},
+         .block_at_row = true,
+         .first_even = 4,
+         .first_odd = 1,
+         .modifier_tiles = 4},
+        {.dims = {.rt_dim = 4, .ct_dim = 2, .kt_dim = 2},
+         .block_at_row = true,
+         .first_even = 0,
+         .first_odd = 4,
+         .modifier_tiles = 3},
+        {.dims = {.rt_dim = 6, .ct_dim = 3, .kt_dim = 2},
+         .block_at_row = true,
+         .first_even = 2,
+         .first_odd = 0,
+         .modifier_tiles = 6},
+    };
+    for (const auto& bc : cases) {
+        run_matmul_tilize_in0_block(*this->devices_.at(0), bc);
     }
 }
