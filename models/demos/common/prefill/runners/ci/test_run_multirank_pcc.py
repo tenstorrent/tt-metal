@@ -895,9 +895,9 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertFalse([r for r in records if r["kind"] in ("runner", "producer")])
 
     def test_kimi_k3_1_dflash_packed_sc4_rr(self):
-        for variant, n, probes in (
-            ("dflash_packed", 2, "5632,8192"),
-            ("dflash_packed4", 4, "5632,1024,1536,8192"),
+        for variant, n, users, probes in (
+            ("dflash_packed", 2, 97, "5632,8192"),
+            ("dflash_packed4", 4, 94, "5632,1024,1536,8192"),
         ):
             with self.subTest(variant=variant):
                 result, records = self.run_harness(
@@ -905,7 +905,6 @@ class MultirankPccHarnessTests(unittest.TestCase):
                     config="sc4_rr",
                     hosts=self.SC4_HOSTS,
                     args=["--variant", variant],
-                    extra_env={"PREFILL_REQUIRE_BASELINE": "0"},
                 )
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 runner = self.one_record(records, "runner")["env"]
@@ -914,6 +913,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
                 self.assertTrue(manifest.endswith(f"manifests/kimi_k3_1_{variant}.json"))
                 self.assertEqual(manifest, producer["PREFILL_PRODUCER_MANIFEST"])
                 env = json.loads(Path(manifest).read_text())["env"]
+                self.assertEqual(int(env["PREFILL_NUM_USERS"]), users)
                 self.assertEqual(int(env["PREFILL_FORWARD_TOKENS_BUDGET"]), n * int(env["PREFILL_CHUNK_SIZE"]))
                 self.assertEqual(producer["PREFILL_DFLASH_PCC_TOKENS"], probes)
                 self.assertEqual(producer["PREFILL_DFLASH_PCC"], "0.85")

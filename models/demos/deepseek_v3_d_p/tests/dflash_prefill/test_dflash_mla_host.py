@@ -810,6 +810,59 @@ def test_uniform_sliding_window_and_snapshot_spec(monkeypatch):
     assert spec["kind"] == "mla"
 
 
+@pytest.mark.parametrize("chunks", [2, 4])
+@pytest.mark.parametrize("first_layer", [0, 48], ids=["tap-free-first", "downstream"])
+def test_kimi_packed_trace_partial_shape(monkeypatch, chunks, first_layer):
+    from unittest.mock import Mock
+
+    import ttnn
+    from models.demos.deepseek_v3_d_p.tt import tt_prefill_runtime as runtime
+    from models.demos.deepseek_v3_d_p.tt.kimi_k3.runtime import TtKimiK3Runtime
+
+    rt = TtKimiK3Runtime.__new__(TtKimiK3Runtime)
+    rt.config = SimpleNamespace(
+        first_layer_idx=first_layer,
+        is_first_rank=first_layer == 0,
+        chunk_size=2560,
+        forward_chunks=chunks,
+        sp_factor=4,
+        tp_factor=4,
+        dflash_enabled=True,
+        mtp_levels=0,
+        num_users=2,
+        use_trace=True,
+    )
+    rt.hf_config = SimpleNamespace(hidden_size=7168)
+    rt.mesh_device = object()
+    rt.model = SimpleNamespace(set_trace_controller=Mock())
+    rt.drafter = SimpleNamespace(owned_target_layer_ids=())
+    rt.mtp_predictor = None
+    rt._packed_ack_records = None
+    rt._trace_partial_in = None
+    rt.make_forward_input = Mock()
+    rt._meta_words_dev = rt._meta1_dev = Mock()
+    rt._stage_packed = Mock()
+    rt._warm_dispatching = rt._write_packed_ack_records = rt._forward_traced = Mock()
+    monkeypatch.setattr(runtime, "SubDeviceTraceController", Mock())
+    monkeypatch.setattr(ttnn, "create_mesh_mapper", Mock())
+    monkeypatch.setattr(ttnn, "from_torch", lambda t, **kw: t)
+    monkeypatch.setattr(ttnn, "slice", lambda t, start, end: t[:, : end[1], : end[2], : end[3]])
+    monkeypatch.setattr(ttnn, "deallocate", Mock())
+    monkeypatch.setattr(ttnn, "synchronize_device", Mock())
+
+    with torch.device("meta"):
+        rt._prepare_trace_packed(kv_caches=None)
+
+    expected = (1, 1, chunks * 640, 1792)
+    assert rt._trace_partial_in.shape == expected
+    warm_partial = rt._stage_packed.call_args.kwargs["dflash_partial"]
+    if first_layer == 0:
+        assert warm_partial is None
+    else:
+        assert rt._trace_input.shape[1] > 1
+        assert warm_partial.shape == expected
+
+
 @pytest.mark.parametrize("active", [None, 1, 2])
 def test_packed_mla_uses_one_fc_sum_and_independent_window_bounds(monkeypatch, active):
     from models.demos.deepseek_v3_d_p.tt.dflash_prefill import tt_dflash_mla_drafter as mla

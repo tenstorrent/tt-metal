@@ -2031,7 +2031,7 @@ def _serve_request(
         extra_layers=extra_layers,
         pass_schedule=PASS_SCHEDULE,
     )
-    # A packed forward acks every one of its chunks on a layer before the next layer.
+    # Target layers acknowledge all chunks per layer. DFlash then acknowledges all draft layers per chunk.
     open_chunks = FORWARD_CHUNKS if ADAPTER.supports_packed_forward else 1
     if reports:
         _unlink_stale_shm(ring_shm_name)
@@ -2232,6 +2232,15 @@ def _serve_request(
             d2d_out=outbound.activation,
             send_indices=send_indices,
         )
+        if DFLASH_ENABLED and FORWARD_CHUNKS > 1:
+            trace = ttnn.get_memory_view(mesh_device, ttnn.BufferType.TRACE)
+            print(
+                f"[pp rank {rank}/{layout.num_ranks}] packed DFlash trace after socket capture: "
+                f"{trace.total_bytes_free_per_bank * trace.num_banks / mib:.1f} MiB free, "
+                f"{trace.largest_contiguous_bytes_free_per_bank * trace.num_banks / mib:.1f} MiB contiguous, "
+                f"{_TRACE_REGION_SIZE / mib:.1f} MiB configured",
+                flush=True,
+            )
         if use_d2h and layer_ack_service is not None:
             n_warm = getattr(runtime, "warmup_ack_count", lambda: 0)()
             for _ in range(n_warm):
