@@ -16,7 +16,13 @@ import pytest
 import torch
 import ttnn
 
-from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import EPS, group_norm_plan
+from tests.ttnn.unit_tests.operations.fused.group_norm.group_norm_test_utils import (
+    EPS,
+    TOLERANCES,
+    check_output,
+    group_norm_plan,
+    torch_group_norm,
+)
 
 pytestmark = pytest.mark.use_module_device
 
@@ -103,3 +109,42 @@ def test_sharded_fallback_output_tensor_dtype_refused(device, expect_error):
     out = ttnn.from_torch(torch.zeros(shape), dtype=F32, layout=RM, device=device, memory_config=mem)
     with expect_error(RuntimeError, "output_tensor dtype"):
         ttnn.group_norm(tt_x, 1, epsilon=EPS, inplace=False, output_tensor=out)
+
+
+def _width_sharded_rm_affine(t, device, n_shards):
+    C = t.shape[-1]
+    cores = ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(n_shards - 1, 0))})
+    spec = ttnn.ShardSpec(cores, [1, C // n_shards], ttnn.ShardOrientation.ROW_MAJOR)
+    mem = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.WIDTH_SHARDED, ttnn.BufferType.L1, spec)
+    return ttnn.from_torch(t.reshape(1, 1, 1, C), dtype=BF16, layout=RM, device=device, memory_config=mem)
+
+
+@pytest.mark.parametrize("affine", ["weight", "bias"])
+def test_sharded_rm_affine_split_over_shards_refused(device, expect_error, affine):
+    """The reader takes a ROW_MAJOR affine row as one page, so channels in a second shard would be read from past the
+    first one."""
+    torch.manual_seed(0)
+    tt_x = ttnn.from_torch((3 * torch.randn(SHAPE) + 5).to(torch.bfloat16), dtype=BF16, layout=TILE, device=device)
+    tt_affine = _width_sharded_rm_affine(torch.randn(SHAPE[-1]).to(torch.bfloat16), device, 2)
+    with expect_error(ValueError, f"sharded ROW_MAJOR {OPERAND[affine]} must hold all its channels in one shard"):
+        ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=False, **{affine: tt_affine})
+
+
+def test_sharded_rm_affine_in_one_shard(device):
+    torch.manual_seed(0)
+    x = (3 * torch.randn(SHAPE) + 5).to(torch.bfloat16)
+    w = (torch.rand(SHAPE[-1]) + 0.5).to(torch.bfloat16)
+    b = torch.randn(SHAPE[-1]).to(torch.bfloat16)
+    tt_x = ttnn.from_torch(x, dtype=BF16, layout=TILE, device=device)
+
+    out = ttnn.group_norm(
+        tt_x,
+        G,
+        epsilon=EPS,
+        inplace=False,
+        weight=_width_sharded_rm_affine(w, device, 1),
+        bias=_width_sharded_rm_affine(b, device, 1),
+    )
+
+    expected = torch_group_norm(x, G, gamma=w, beta=b, eps=EPS)
+    check_output(out, expected, shape=list(SHAPE), dtype=BF16, expected_layout=TILE, tolerance=TOLERANCES[BF16])
