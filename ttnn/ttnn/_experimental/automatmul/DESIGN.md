@@ -17404,7 +17404,7 @@ convert and native_create). Hook-off builds are identical to the head (830 + col
   - The record stands on: PF3's write-placement bisection (writes inside vs after the K loop: 6 / 14 vs 0 / 30), the
     lock's conditions present only in the hanging form, and the current writers removing condition (2) by construction
     (launch check `guard::dram` refuses any acked-write program).
-- **nob back on: proposed, not landed (NOB1):** the planner offers NOB_MAX 2 /
+- **nob back on: landed by NOB1 (§2.110).** Proposed here: the planner offers NOB_MAX 2 /
   NOBW_MAX 3 again (`Planner::cand_kw`; sparse keeps 1; the collectives' 2D programs already build nob 1). Hook `2D_NOB=1`
   restores the old planner.
   - Offline: 10 / 332 release and 15 / 498 per-die picks move, priced -2 .. -11 %.
@@ -17439,6 +17439,74 @@ convert and native_create). Hook-off builds are identical to the head (830 + col
 - Offline gates of the merge (39e56a28f2e vs head 03d256fff45): 0 / 332 and 0 / 498 picks move, determinism OK; 551
   accuracy identical; krn audit 830 fabric off / on identical (0 exposed); the kspl, natw, ccl (off / on / vi2), f2d and
   torus audits identical with prices masked; planning max 68 ms; LINT_RM ok; -Werror sandbox build OK, 0 warnings.
+
+### 2.110 nob on where the clock is not power-bound: the interleaved output blocks within the planning budget (NOB1, 2026-12-21)
+
+HANG2 (§2.108) closed PF-7 and proposed nob back on; the commit failed two landing gates (planning 205 ms max; fused-bias
+plans hit the 2D builder's TT_FATAL). NOB1 lands it, and the device split it by clock regime. Tree tcheda/automatmul-nob1;
+harness, gates and job scripts in scratchpad/nob1/ (HANDOFF.md). [M unless marked]
+
+- **What:** `Planner::cand_kw` offers PF's NOB_MAX 2 / NOBW_MAX 3 (HANG2's 194607e8242 + b44e161cacf). `cost2d::plan`
+  runs its second plan_one pass over the nob forms (every chunk >= 2 output blocks, bounded by the nob-1 price) when the
+  nob-1 best has more than one chunk (as before) **and its clock is not power-bound**: every chunk priced at the firmware
+  floor F_MIN (the 75 W Galaxy), or a pinned clock (`clk::flat_pin`), or the `2D_NOB` hook set (A / B on any die).
+  - Why the clock condition [M, D]: at the floor the clock cannot fall for nob's extra traffic (the weight read nobm x, the
+    activation nobw x), so a priced nob gain is a time gain. Above it (QB2's TDP-bound clock) the comparison rides on the
+    power model, and on these shapes it misses the nob-1 plans nob would displace: priced 0.91-0.96 GHz, measured
+    0.95-1.17 GHz (cmp7r `clk`), while the nob plans run at their priced 0.87-0.90. Measured, every priced QB2 nob gain
+    (2-4 %) is a sustained loss (below). The multi-chunk nob-1 plans of the 332 / 498 split cleanly: all 5 Galaxy moves at
+    0.800 GHz, all 20 QB2 moves at 0.91-0.96.
+  - No nob where `build_mm2d_program` refuses it: a fused bias (HANG2), and now transpose_a (nob runs automatmul's in0
+    sender; transpose_a needs tt-metal's) and output chunks (one output block per core), both latent with nob on (no
+    case reached them); row-major output, the addcmul and sparse keep 1 as before. The collectives' own 2D programs stay nob
+    1 (ccl plan_kw); only their split path's price can move. Hook `2D_NOB=1` = the planner before NOB1 (bit for bit).
+- **Planning time: the second pass costs per grid, not per chunking.** [D] A pass-2 chunk shape lists 3-5x the grids of
+  pass 1 (11 x 10: 608-1033 vs 178-218), and `ChunkState` priced every grid's bound (`grid_lb`) and stable-sorted them at
+  construction, though most splits are rejected on their chunks' gb_min floor; the bound's per-grid part read four debug
+  hooks per grid (a hook-map lookup each). Profile (macOS `sample`, wan_o M 8192 naive nob): ChunkState construction 60 %
+  (sort 25 % of it, hook lookups 15 %, pair cycles / subblocks / duty 30 %), choose_state 26 %. Fix, exact (same values
+  bit for bit: the 332 / 498 SIG lines with t= unmasked identical to the naive cherry-pick; 2088 / 2088 accuracy reprices
+  identical under 2D_NOB=1):
+  - `PcMemo`: the bound's per-block part (the subblocks' least pair cycles at the largest K block, K blocks, reload, the
+    duty-weighted busy cycles per core) depends on (pcm, pcn) and the chunk's width only; one memo per `cost2d::plan` call,
+    shared by both passes and every chunk shape (nob grids reuse the nob-1 grids' blocks: nob 2 x gy 3 is gy 6's pcm).
+  - `LbConst`: the hooks and the contour's activity weights read once per chunk shape.
+  - Lazy order: a heap on (gb, place in grids_of) (the stable sort's order), built when a split passes its gb_min floor
+    and popped only as far as a walk reaches.
+  - 2D_CBLK / 2D_BLKMAX / PIN1 cached per debug generation (as out_links): `period()` and `c_blk` read them per call.
+  - Measured (Mac, fresh processes, cold plan, min of 3-5; ms), with the pass running (naive = HANG2's commits):
+    q27_gateup_p4k QB2 in place head 21.8, naive 52.2, NOB1 33.3; wan_o M 8192 K 5120 N 1280: 23.3 / 56.5 / 29.5;
+    collective split path (krn_audit_tern2 PLANMS, sequential, load 2-5) max head 66, naive 84 (wan_o), NOB1 63. The 20
+    slowest of 332 + 498 (all 1D / BANDS-bound): head max 65.1, NOB1 65.3. The clock condition only removes work.
+- **Why not HANG2's two cheaper searches:** (b) "nob gains at most out_tail" is not a bound for these moves: 8 of the 10
+  change the chunking (fewer or other chunks; the nob forms fit L1 where the nob-1 blocks do not), so skipping by out_tail
+  drops real wins. (a) one enumeration with nob folded in changes the search: nob forms would compete on single-chunk
+  shapes and mix with nob-1 chunks, i.e. more and unmeasured moves. The exact speedup keeps HANG2's measured moves.
+- **Device (tree 22d08fb6f1b = nob on every die, the plans of both regimes; nob1_inner.sh; sustained us, new/old):**
+  - Galaxy 300297 (bh-glx-110-a09u14 die 0, 75 W): q27_gateup_p4k in place 0.944 / prep 0.896, q27_down_p4k 0.991 /
+    0.925, l70_ff2_p4k prep 0.987 (in place 1.000, not moved), q27_qkvg_p2k 0.999 / 1.000 (not moved); new/tt 0.60-0.93;
+    PCC 0.9932-0.99985. HANG2's 299557 to 0.005. Race (p_race soak = q27_gateup_p4k in place, the nob plan pcn 14): 100 k
+    producer calls, NoC0 / NoC1 0 bad words, planted check 1. test_automatmul.py 181 passed (test_automatmul_nob x 4),
+    test_automatmul_io.py 631 passed. 0 stalls.
+  - QB2 300296 (qb2-120-p04t04 dies 0-3): **nob loses.** q27_down_p4k new 562-600 vs old 500.3-500.5 (1.13-1.19 on every
+    die, both variants); q27_gateup_p4k new 1000.6-1131 vs old 1000.5-1000.9 (1.00 on d0 / d3, 1.06-1.13 on d1 / d2);
+    q27_qkvg_p2k in place 250.2 vs 242-244 on d0, 250.2 both on d1-d3. Burst (unthrottled) numbers order them the other way
+    for gateup (new 932-960 vs old 982-990) and qkvg (215-218 vs 218-222), but not for down (492-521 vs 495-497): the
+    nob plans draw more power per call, and the TDP limiter takes it back. Every new <= tt still (0.75-0.89). The old
+    plans' sustained periods sit on ~250.2 us multiples on this node too (1000.7 / 500.4 / 250.2; p01t07 showed the same,
+    §4 HANG2-1 (c)); the nob plans' are not quantized. Race 100 k clean (QB2 nob plan pcn 25), test_automatmul.py 181 /
+    test_automatmul_io.py 631 passed, 0 stalls.
+  - Hence the clock condition: offline 5 / 332 (the Galaxy cells above) and 0 / 498 picks move; QB2 plans the head's.
+- **Offline gates (a6438636684 vs head 1128c01761e; scratchpad/nob1/land_n1b.out):**
+  - Picks: 5 / 332 move (Galaxy q27_down_p4k in place / prep, q27_gateup_p4k in place / prep, l70_ff2_p4k prep; the plans
+    measured in 300297, priced -2 .. -11 %), 0 / 498. Determinism OK (two runs, 0 / 0).
+  - 551 accuracy like for like identical (2088 / 2088 reprices equal under 2D_NOB=1; stamped -0.007 / 0.066). The default's
+    raw table reads -0.010 / 0.067 only through 39 `mode-only` records of the moved cells, repriced at the records' pinned
+    clocks (where nob is offered) while the device ran the head's nob-1 plans.
+  - krn 830 fabric off / on: 0 exposed, 0 build failures (5 program files differ: the moved picks). kspl / ksp2 clean
+    (HANG2's bias BUILD_FAILs gone), natw clean, ccl off / on / vi2, cov, f2d, torus structurally identical (split-path
+    prices only, no pick= change; AMM_PLAN_THREADS=1 identical); LINT_RM ok. Planning max 69.7 ms (collective
+    sequential), 65 ms (332 + 498). -Werror sandbox build of 22d08fb6f1b OK (third-party warnings only).
 
 ## 3. Rejected or removed: do not retry
 
@@ -18664,8 +18732,18 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   free row + NoC0 stays excluded from the automatic choice.
 - **HANG2-1: QB2 confirmations.** (a) DONE (exabox 299717, §2.108): PF-7's acked nob stalls on a QB2 die (1st process);
   the posted writers ran 6.05e5 calls clean. (b) Not run: X9-4's arm B vs A on a QB2 ring (B reproduced on a Galaxy).
-  (c) Open, with nob's default (NOB1): the QB2 nob ABBA of 299717 is not usable, because every sustained period on p01t07
+  (c) DONE by NOB1 (§2.110, QB2 300296 on p04t04; nob loses there, §4 NOB1-1). Was: the QB2 nob ABBA of 299717 is not usable, because every sustained period on p01t07
   snaps to multiples of ~250.2 us (new, old and tt alike; burst numbers are not snapped). Re-run on another QB2 node. Scripts scratchpad/hang2/scripts (hang2x_inner.sh, hang2p_inner.sh; KIND=qb2 needs the mesh (1, 4)).
+- **NOB1-1: nob on a TDP-bound die (QB2).** The power model prices the nob-1 2D plans of q27_down_p4k / q27_gateup_p4k /
+  q27_qkvg_p2k at 0.91-0.96 GHz; on QB2 p04t04 they run at 0.95-1.17 GHz (cmp7r clk) with sustained periods on ~250.2 us
+  multiples (500.4 / 1000.7), while their nob forms run at the priced 0.87-0.90 GHz and lose 0-19 % sustained (300296).
+  So the planner prices nob's QB2 gains (2-4 %) inside its own clock error, and NOB1 offers nob only where the clock is
+  at the floor or pinned (§2.110). Open: why these nob-1 plans draw less power than priced (both senders' activity, the
+  DRAM / NoC byte weights at 1.0-1.2 GHz, or the limiter's 250 us phase lock: a period that fits a tick runs at a clock the
+  average power allows), then nob on QB2 by price. A / B: `2D_NOB=2:3` runs the nob pass on any die.
+- **NOB1-2: nob on single-chunk shapes is not searched.** The nob pass runs only when the nob-1 best has more than one
+  chunk (PF's rule, kept). A one-chunk plan's nob form could still win by overlapping its output writes with the K loop
+  (out_tail). Not measured; a candidate once a cheap bound (HANG2's out_tail idea) is checked against a device sweep.
 - **X7-2: aa12bcf cannot run the fused collectives** (`ttnn.get_forwarding_link_indices` / `setup_fabric_connection`
   take no mesh argument there). A shim in `_ccl.Ring` / `eth_channels` / `die_programs` would be small; the kernels'
   fabric API (scatter + fused increment headers, `send_payload_*`) exists in aa12bcf but is untested there.
