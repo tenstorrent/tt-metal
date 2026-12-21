@@ -251,6 +251,51 @@ inline void _llk_math_reduce_row_max_addrmod_(const TensorShape& tensor_shape)
 }
 
 /**
+ * @brief Row Max replay window layout. Both windows of @ref _llk_math_reduce_row_max_mop_config_ hold NUM_FACES GMPOOLs, one ZEROSRC, the
+ * MOVD2B pair and the ELWADDDI copy-back; the full-tile window issues one GMPOOL after the pair, the generic one before it.
+ * REDUCE_ROW_MAX_MOVE_PAIR_LEN and REDUCE_ROW_GROUPS are the numbers of instructions emitted by @ref _reduce_row_max_move_pair_ and
+ * @ref _reduce_row_max_copy_back_.
+ */
+constexpr std::uint32_t REDUCE_ROW_MAX_MOVE_PAIR_LEN  = 2;
+constexpr std::uint32_t REDUCE_ROW_MAX_COPY_BACK_SLOT = NUM_FACES /*GMPOOLs*/ + 1 /*ZEROSRC*/ + REDUCE_ROW_MAX_MOVE_PAIR_LEN;
+constexpr std::uint32_t REDUCE_ROW_MAX_WINDOW_LEN     = REDUCE_ROW_MAX_COPY_BACK_SLOT + REDUCE_ROW_GROUPS;
+
+/**
+ * @brief Clears SrcA of the bank the pooling just read (ZEROSRC), part of the Row Max replay window.
+ */
+__attribute__((always_inline)) inline void _reduce_row_max_zero_srca_()
+{
+    TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
+}
+
+/**
+ * @brief Issues the MOVD2B pair of Row Max, REDUCE_ROW_MAX_MOVE_PAIR_LEN instructions.
+ */
+__attribute__((always_inline)) inline void _reduce_row_max_move_pair_()
+{
+    // Src B can only transpose rows [16-31], and output them at [32-47]
+    TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, 0 /*dst*/);
+
+    // Required for accumulating on multiple tiles at a time, accumulation can only work
+    // on row not column
+    TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 0 /*transpose*/, 0 /*dst*/);
+}
+
+/**
+ * @brief Issues the ELWADDDI copy-back of Row Max, REDUCE_ROW_GROUPS instructions.
+ */
+__attribute__((always_inline)) inline void _reduce_row_max_copy_back_()
+{
+    // Copy transposed rows in SrcB from [32 - 47] to dest rows [0 - 16].
+#pragma GCC unroll 4
+    for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
+    {
+        TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
+    }
+    TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+}
+
+/**
  * @brief Sets up mop config for reduce row MAX operations.
  *
  * For reduce row, in a 32 x 32 tile, faces layout would be the following:
@@ -270,58 +315,46 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
     {
         // Full tile: the first face-row's moves run while face 3 waits for SrcA; Dest offsets keep the counter at face-row 0.
         constexpr std::uint32_t face_row1_dst = 2 * FACE_R_DIM;
-        load_replay_buf<0, 7 + REDUCE_ROW_GROUPS>(
+        // Slots of the window recorded below: the GMPOOLs of faces 0-2, the move pair, the GMPOOL of face 3, ZEROSRC, the copy-back.
+        constexpr std::uint32_t move_pair_slot = NUM_FACES - 1;
+        constexpr std::uint32_t copy_back_slot = REDUCE_ROW_MAX_COPY_BACK_SLOT;
+        load_replay_buf<0, REDUCE_ROW_MAX_WINDOW_LEN>(
             []
             {
                 TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0 /*dst*/);
                 TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, 0 /*dst*/);
                 TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, face_row1_dst);
-                TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, 0 /*dst*/);
-                TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 0 /*transpose*/, 0 /*dst*/);
+                _reduce_row_max_move_pair_();
                 TTI_GMPOOL(p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_0, p_gpool::INDEX_DIS, face_row1_dst);
-                TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
-#pragma GCC unroll 4
-                for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
-                {
-                    TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
-                }
-                TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+                _reduce_row_max_zero_srca_();
+                _reduce_row_max_copy_back_();
             });
 
-        // The second face-row replays the move pair (slots 3-4) and the copy-back (slots 7..) of the first.
-        const std::uint32_t move_pair = TT_OP_REPLAY(3 /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+        // The second face-row replays the move pair and the copy-back of the first.
+        const std::uint32_t move_pair = TT_OP_REPLAY(
+            move_pair_slot /*start_idx*/, REDUCE_ROW_MAX_MOVE_PAIR_LEN /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
         const std::uint32_t copy_back =
-            TT_OP_REPLAY(7 /*start_idx*/, REDUCE_ROW_GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
+            TT_OP_REPLAY(copy_back_slot /*start_idx*/, REDUCE_ROW_GROUPS /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/);
         ckernel_template temp(1 /*outer loop*/, 1 /*inner loop*/, move_pair, copy_back);
-        temp.set_start_op(TT_OP_REPLAY(0 /*start_idx*/, 7 + REDUCE_ROW_GROUPS, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        temp.set_start_op(
+            TT_OP_REPLAY(0 /*start_idx*/, REDUCE_ROW_MAX_WINDOW_LEN /*len*/, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
         temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
         temp.program_bank0_sw_cntl(instrn_buffer);
         return;
     }
 
-    load_replay_buf<0, 7 + REDUCE_ROW_GROUPS>(
+    // Slots of the window recorded below: the NUM_FACES GMPOOLs, ZEROSRC, the move pair, the copy-back.
+    constexpr std::uint32_t generic_move_pair_slot = NUM_FACES + 1;
+    load_replay_buf<0, REDUCE_ROW_MAX_WINDOW_LEN>(
         []
         {
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0 /*dst*/);
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_2, p_gpool::INDEX_DIS, 0 /*dst*/);
             TTI_GMPOOL(p_gpool::CLR_SRCA_VLD, p_gpool::DIM_16X16, ADDR_MOD_1, p_gpool::INDEX_DIS, 0 /*dst*/);
             TTI_GMPOOL(p_gpool::CLR_NONE, p_gpool::DIM_16X16, ADDR_MOD_3, p_gpool::INDEX_DIS, 0 /*dst*/);
-            TTI_ZEROSRC(0 /*packed_fmt*/, 0 /*int_fmt*/, 0 /*exp_bias*/, 0 /*zero_val*/, p_zerosrc::READ_BANK, p_zerosrc::CURR_BANK, p_zerosrc::CLR_A);
-
-            // Src B can only transpose rows [16-31], and output them at [32-47]
-            TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 1 /*transpose*/, 0 /*dst*/);
-
-            // Required for accumulating on multiple tiles at a time, accumulation can only work
-            // on row not column
-            TTI_MOVD2B(0 /*dest_32b_lo*/, p_movd2b::SRC_ROW32_OFFSET, ADDR_MOD_0, p_movd2b::MOV_1_ROW, 0 /*transpose*/, 0 /*dst*/);
-
-        // Copy transposed rows in SrcB from [32 - 47] to dest rows [0 - 16].
-#pragma GCC unroll 4
-            for (std::uint32_t row_group = 1; row_group < REDUCE_ROW_GROUPS; row_group++)
-            {
-                TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_4, 0 /*dst*/);
-            }
-            TTI_ELWADDDI(p_elwise::CLR_NONE, 0x0 /*ins_mod*/, p_movd2b::SRC_ROW32_OFFSET >> 2, 0x0 /*srca_addr*/, ADDR_MOD_5, 0 /*dst*/);
+            _reduce_row_max_zero_srca_();
+            _reduce_row_max_move_pair_();
+            _reduce_row_max_copy_back_();
         });
 
     const std::uint32_t num_faces  = tensor_shape.total_num_faces();
@@ -330,9 +363,21 @@ inline void _llk_math_reduce_row_max_mop_config_(const TensorShape& tensor_shape
     ckernel_template temp(
         1 /*outer loop*/,
         tensor_shape.num_faces_r_dim,
-        TT_OP_REPLAY(5 /*start_idx*/, 2, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/),
-        TT_OP_REPLAY(7 + REDUCE_ROW_GROUPS - row_groups, row_groups, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
-    temp.set_start_op(TT_OP_REPLAY(4 - num_faces, num_faces + 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
+        TT_OP_REPLAY(
+            generic_move_pair_slot /*start_idx*/,
+            REDUCE_ROW_MAX_MOVE_PAIR_LEN /*len*/,
+            0 /*last*/,
+            0 /*set_mutex*/,
+            0 /*execute_while_loading*/,
+            0 /*load_mode*/),
+        TT_OP_REPLAY(
+            REDUCE_ROW_MAX_WINDOW_LEN - row_groups /*start_idx*/,
+            row_groups /*len*/,
+            0 /*last*/,
+            0 /*set_mutex*/,
+            0 /*execute_while_loading*/,
+            0 /*load_mode*/));
+    temp.set_start_op(TT_OP_REPLAY(NUM_FACES - num_faces, num_faces + 1, 0 /*last*/, 0 /*set_mutex*/, 0 /*execute_while_loading*/, 0 /*load_mode*/));
     temp.set_end_op(TT_OP_SETRWC(p_setrwc::CLR_A, 0 /*rwc_cr*/, 0 /*rwc_val*/, p_setrwc::SET_ABD_F));
     temp.program_bank0_sw_cntl(instrn_buffer);
 }
