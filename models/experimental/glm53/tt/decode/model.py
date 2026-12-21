@@ -852,15 +852,8 @@ class GLM53TracedDecoder:
                 posted += 1
             if read == posted:
                 break
-            p = self.last.read_packet()
+            got = self.read_step()
             read += 1
-            acc = int(p[V_ACC])
-            self.verify_steps += 1
-            self.verify_accepted += acc
-            q = int(p[V_POS]) - 1 - acc
-            assert q == self.pos, f"verify packet position {q} != {self.pos}"
-            got = self._commit_verify(p)
-            self.pos = int(p[V_POS])
             for t in got:
                 out.append(t)
                 if on_token is not None:
@@ -890,14 +883,51 @@ class GLM53TracedDecoder:
             while posted < n and posted - len(out) < ahead:
                 self._run("loop", "loop", eager=False)
                 posted += 1
-            p = self.last.read_packet()
+            (t,) = self.read_step()
+            out.append(t)
+            if on_token is not None:
+                on_token(len(out), t)
+        return out
+
+    # The step API (``demo/server.py``'s token loop): ``post_steps`` and ``read_step`` are ``generate`` taken apart, so
+    # the caller decides after every step whether to post more (a stop token, a cancelled request); ``restart`` puts
+    # the next prompt at any position, reusing the cache below it.
+
+    def post_steps(self, k: int) -> None:
+        """Posts ``k`` more looped steps on this rank's stages (every rank posts the same steps). Each continues from
+        the previous step's (or the prefill's) looped packet."""
+        assert self.loop_pending, "steps continue from prefill's (or the previous step's) looped packet"
+        for _ in range(k):
+            self._run("loop", "loop", eager=False)
+
+    def read_step(self) -> list[int]:
+        """The tokens the next posted step committed (the rank driving the last stage only): one, or with the verify
+        step one or two. ``pos`` becomes the last committed token's position, the next step's."""
+        p = self.last.read_packet()
+        if not self.verify:
             assert int(p[1]) == self.pos + 1, f"packet position {int(p[1])} != {self.pos + 1}"
             self._record(p)
             self.pos += 1
-            out.append(int(p[0]))
-            if on_token is not None:
-                on_token(len(out), int(p[0]))
-        return out
+            return [int(p[0])]
+        acc = int(p[V_ACC])
+        self.verify_steps += 1
+        self.verify_accepted += acc
+        q = int(p[V_POS]) - 1 - acc
+        assert q == self.pos, f"verify packet position {q} != {self.pos}"
+        got = self._commit_verify(p)
+        self.pos = int(p[V_POS])
+        return got
+
+    def restart(self, pos: int) -> None:
+        """The next ``prefill`` starts at ``pos``: the cache rows below it are kept (the prompt so far), the ones from
+        it on are rewritten as the new tokens arrive (attention reads only rows up to the step's own position). Drains
+        the outstanding looped packet first; tokens a previous ``prefill`` / ``generate`` committed past its return
+        (``ready``) are dropped."""
+        assert 0 <= pos <= self.max_pos, f"restart at {pos}: past the last usable row {self.max_pos}"
+        if self.loop_pending:
+            self.drain()
+        self.pos = pos
+        self.ready = []
 
     def _record(self, p: torch.Tensor) -> None:
         """A step's output packet ``[t, pos, draft]``: ``t`` is the token at ``pos``, ``draft`` the MTP's guess at

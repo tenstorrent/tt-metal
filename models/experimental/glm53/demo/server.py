@@ -1,0 +1,1047 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+# SPDX-License-Identifier: Apache-2.0
+"""OpenAI-compatible HTTP server on the full GLM-5.3 traced decode pipeline.
+
+The GLM-5.3 twin of ``deepseek_v41_flash/demo/server.py``'s HTTP surface, on the model
+``tests/decode/test_full_model_decode_demo.py`` builds (:func:`build_decoder`: the same ``GLM53_*`` settings, by default
+78 layers + the MTP head over 8 TP8 stages on two Galaxies). The model loads once and stays resident; a turn is the
+prompt replayed through the traced decode step (the cache rows it shares with the last turn kept), then steps posted a
+few ahead with the token loop closed on device until a stop token, ``max_tokens``, a ``stop`` string, a cancel or the
+client going.
+
+* ``GET    /v1/models``, ``GET /models``   -- the served model (:func:`model_record`)
+* ``POST   /v1/chat/completions``           -- chat completions (``stream=true`` for SSE)
+* ``POST   /v1/completions``                -- legacy completions (the prompt as one user message, as V4.1 does)
+* ``POST   /v1/chat/completions/<id>/cancel`` -- stop one completion (also ``/v1/completions/<id>/cancel``; the
+  ``id`` is the first streamed chunk's, also the ``X-Request-Id`` header)
+* ``GET    /v1/sessions``                   -- conversations seen, and which one the KV cache holds (extension)
+* ``DELETE /v1/sessions/<user>``            -- forget one (extension)
+* ``POST   /v1/sessions/<user>/cancel``     -- stop every completion of ``user`` (extension)
+* ``GET    /health``                        -- liveness
+
+Requests: ``messages`` (string or text-part contents; assistant ``tool_calls`` and ``tool`` results as OpenAI sends
+them), ``tools``, ``max_tokens`` / ``max_completion_tokens``, ``stop``, ``stream``, ``stream_options.include_usage``,
+``user`` (the session key), ``reasoning_effort`` (``low`` / ``high`` / ``max``; ``minimal`` and ``medium`` map to
+the nearest, also read from ``chat_template_kwargs``) and ``thinking`` (``true`` / ``false`` or
+``{"type": "enabled" | "disabled"}``; disabled closes the template's ``<think>`` at once, as an earlier turn whose
+reasoning was cleared renders). Replies carry ``reasoning_content`` (the ``<think>`` block) apart from ``content``,
+``tool_calls`` (``finish_reason`` ``tool_calls``) parsed from GLM's ``<tool_call>`` blocks, and DeepSeek's ``usage``
+(``prompt_cache_hit_tokens``: prompt tokens already in the cache; ``prompt_cache_miss_tokens``: those fed this turn).
+
+What the GLM decode pipeline imposes on serving:
+
+* One conversation in the cache. The decoder holds one sequence, so turns run one at a time, first come first served
+  (a request waits, it is not refused). Each turn keeps the cache rows its prompt shares with what the cache holds
+  (the previous turn's prompt and reply) and replays the rest: a conversation continued turn after turn feeds only
+  its new messages, while a different conversation re-feeds from where it differs (after the template's header).
+* Greedy decoding. The token is the argmax on device (the loop never leaves it), so ``temperature``, ``top_p`` and
+  ``seed`` are accepted and ignored.
+* Prompt replay. A prompt is fed through the traced decode step, two tokens a step with the MTP verify step (about
+  30 tok/s), not a prefill model; a long first prompt takes a while, and it is not stopped part way.
+* Context. ``GLM53_MAX_SEQ`` (default 4096) rows in all, prompt and reply.
+* Multi-host. Under ``tt-run`` (``demo/run_multihost_decode.sh --serve``) every rank builds its stages; rank 0 serves
+  HTTP and sends each step it takes (a prompt, a number of steps to post) to the others, which take the same steps
+  on their stages. Rank 0 must drive the first and the last stage (the default layout wraps the pipeline around it).
+
+Run (one Galaxy, as the demo test's settings say; with fewer than all layers the text is not meaningful)::
+
+    GLM53_TP=8 GLM53_DECODE_LAYERS=78 GLM53_MODEL_STAGES=4 python -m models.experimental.glm53.demo.server
+
+Two Galaxies::
+
+    PEER_IP=... models/experimental/glm53/demo/run_multihost_decode.sh --serve
+
+Settings (flags, or the environment, which ``tt-run`` forwards to every rank): ``--port`` / ``GLM53_SERVE_PORT``
+(8000), ``--host`` / ``GLM53_SERVE_HOST`` (0.0.0.0), ``--max-new-tokens`` / ``GLM53_SERVE_MAX_TOKENS`` (the default
+and the cap of ``max_tokens``, 2048), ``--ahead`` / ``GLM53_SERVE_AHEAD`` (steps posted beyond the one being read,
+8), ``--reasoning-effort`` / ``GLM53_SERVE_EFFORT`` (the default effort; the template's own is ``max``),
+``--model-id`` / ``GLM53_SERVE_MODEL_ID`` (``glm-5.3``).
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import os
+import queue
+import signal
+import socket
+import struct
+import threading
+import time
+import uuid
+from collections import deque
+from dataclasses import dataclass, field
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any, Callable, Optional
+from urllib.parse import unquote, urlparse
+
+from loguru import logger
+
+ENV = os.environ.get
+_VENDOR = "zai-org"
+_MODEL_NAME = "GLM-5.3"
+_DEFAULT_USER = "default"
+_CLIENT_POLL_SECONDS = 0.5
+_MAX_BODY_BYTES = 64 << 20
+_MAX_STOP_STRINGS = 4
+# reasoning_effort -> the template's (it knows low / high, and renders anything else as max)
+_EFFORTS = {"minimal": "low", "low": "low", "medium": "high", "high": "high", "max": "max", "xhigh": "max"}
+THINK_END = "</think>"
+TOOL_CALL = "<tool_call>"
+
+
+# --------------------------------------------------------------------------------------------------------- requests
+class RequestError(Exception):
+    """A client-side error, sent as an OpenAI error envelope."""
+
+    def __init__(self, status: int, message: str, err_type: Optional[str] = None):
+        super().__init__(message)
+        self.status, self.message = status, message
+        self.err_type = err_type or ("invalid_request_error" if status < 500 else "server_error")
+
+
+def error_parts(exc: Exception) -> tuple[int, str, str]:
+    if isinstance(exc, RequestError):
+        return exc.status, exc.message, exc.err_type
+    return 500, f"internal server error: {exc}", "server_error"
+
+
+def _content_text(content, index: int) -> str:
+    """A message's ``content``: a string or text parts (this model takes text only)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if not isinstance(content, list):
+        raise RequestError(400, f"messages[{index}].content must be a string or an array of content parts")
+    text = []
+    for part in content:
+        if isinstance(part, str):
+            text.append(part)
+        elif isinstance(part, dict) and part.get("type", "text") == "text" and isinstance(part.get("text"), str):
+            text.append(part["text"])
+        else:
+            kind = part.get("type", "<no type>") if isinstance(part, dict) else type(part).__name__
+            raise RequestError(400, f"messages[{index}] carries a {kind!r} content part; this server takes text only")
+    return "".join(text)
+
+
+def _tool_call_for_template(call, index: int) -> dict:
+    """An OpenAI assistant ``tool_calls`` entry -> the template's (``arguments`` an object, not a JSON string)."""
+    if not isinstance(call, dict):
+        raise RequestError(400, f"messages[{index}].tool_calls entries must be objects")
+    fn = call.get("function", call)
+    if not isinstance(fn, dict) or not isinstance(fn.get("name"), str):
+        raise RequestError(400, f"messages[{index}].tool_calls entries need function.name")
+    args = fn.get("arguments") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args) if args.strip() else {}
+        except json.JSONDecodeError as e:
+            raise RequestError(400, f"messages[{index}].tool_calls: arguments is not JSON: {e}") from e
+    if not isinstance(args, dict):
+        raise RequestError(400, f"messages[{index}].tool_calls: arguments must be a JSON object")
+    return {"name": fn["name"], "arguments": args}
+
+
+def normalized_messages(body: dict) -> list[dict]:
+    """``body["messages"]`` -> the chat template's messages (validated)."""
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise RequestError(400, "messages must be a non-empty array")
+    out = []
+    for i, m in enumerate(messages):
+        if not isinstance(m, dict):
+            raise RequestError(400, f"messages[{i}] must be an object")
+        role = m.get("role")
+        if role == "developer":
+            role = "system"
+        if role not in ("system", "user", "assistant", "tool"):
+            raise RequestError(400, f"messages[{i}].role {role!r}: system, user, assistant or tool")
+        msg: dict[str, Any] = {"role": role, "content": _content_text(m.get("content"), i)}
+        if role == "assistant":
+            reasoning = m.get("reasoning_content")
+            if isinstance(reasoning, str):
+                msg["reasoning_content"] = reasoning
+            calls = m.get("tool_calls")
+            if calls:
+                if not isinstance(calls, list):
+                    raise RequestError(400, f"messages[{i}].tool_calls must be an array")
+                msg["tool_calls"] = [_tool_call_for_template(c, i) for c in calls]
+        if role == "tool" and m.get("tool_call_id") is not None:
+            msg["tool_call_id"] = str(m["tool_call_id"])
+        out.append(msg)
+    return out
+
+
+def normalized_tools(body: dict) -> Optional[list[dict]]:
+    tools = body.get("tools")
+    if tools is None or body.get("tool_choice") == "none":
+        return None
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        raise RequestError(400, "tools must be an array of objects")
+    return tools or None
+
+
+def reasoning_effort(body: dict, default: Optional[str]) -> Optional[str]:
+    kwargs = body.get("chat_template_kwargs") or {}
+    value = body.get("reasoning_effort", kwargs.get("reasoning_effort") if isinstance(kwargs, dict) else None)
+    if value is None:
+        return default
+    if not isinstance(value, str) or value.lower() not in _EFFORTS:
+        raise RequestError(400, f"reasoning_effort must be one of {sorted(_EFFORTS)}")
+    return _EFFORTS[value.lower()]
+
+
+def thinking_requested(body: dict) -> bool:
+    value = body.get("thinking", True)
+    kwargs = body.get("chat_template_kwargs") or {}
+    if isinstance(kwargs, dict) and "enable_thinking" in kwargs:
+        value = kwargs["enable_thinking"]
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, dict) and value.get("type") in ("enabled", "disabled"):
+        return value["type"] == "enabled"
+    raise RequestError(400, 'thinking must be a boolean or {"type": "enabled"|"disabled"}')
+
+
+def max_tokens_of(body: dict, cap: int) -> int:
+    value = body.get("max_completion_tokens", body.get("max_tokens"))
+    if value is None:
+        return cap
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise RequestError(400, "max_tokens must be a positive integer")
+    return min(value, cap)
+
+
+def stop_strings(body: dict) -> list[str]:
+    stop = body.get("stop")
+    if stop is None:
+        return []
+    stop = [stop] if isinstance(stop, str) else stop
+    if not isinstance(stop, list) or not all(isinstance(s, str) and s for s in stop):
+        raise RequestError(400, "stop must be a non-empty string or an array of them")
+    if len(stop) > _MAX_STOP_STRINGS:
+        raise RequestError(400, f"stop takes at most {_MAX_STOP_STRINGS} strings")
+    return stop
+
+
+def prompt_ids(tok, messages: list[dict], tools, effort: Optional[str], thinking: bool) -> list[int]:
+    """The turn's prompt: the rendered conversation, ending in ``<|assistant|><think>``, and with thinking off a
+    ``</think>`` right after it."""
+    try:
+        ids = tok.encode_chat(messages, tools=tools, reasoning_effort=effort)
+    except (ValueError, TypeError) as e:
+        raise RequestError(400, f"the chat template refused the conversation: {e}") from e
+    if not thinking:
+        ids.append(tok.token_to_id(THINK_END))
+    return ids
+
+
+def common_prefix(a: list[int], b: list[int]) -> int:
+    n = min(len(a), len(b))
+    i = 0
+    while i < n and a[i] == b[i]:
+        i += 1
+    return i
+
+
+# ------------------------------------------------------------------------------------------------------ the reply
+class ReplyParser:
+    """Generated ids -> streamed ``reasoning_content`` / ``content`` deltas, the way the template splits a turn: the
+    ``<think>`` block (the prompt opened it) up to ``</think>``, then content, whose ``<tool_call>`` blocks become
+    ``tool_calls`` at the end (nothing from the first one on is streamed as content). ``stop`` strings cut the content
+    (a tail that could start one is held back until it can no longer)."""
+
+    def __init__(self, tok, thinking: bool, stop: list[str]):
+        self.tok, self.stop, self.thinking = tok, stop, thinking
+        self.think_end = tok.token_to_id(THINK_END)
+        self.in_reasoning = thinking
+        self.reason_ids: list[int] = []
+        self.content_ids: list[int] = []
+        self.sent_reasoning = self.sent_content = 0
+        self.stopped = False  # a stop string ended the content
+        self._content = ""  # the content so far (a stop string cut, tool calls not)
+
+    def _text(self, ids: list[int]) -> str:
+        return self.tok.decode(ids, skip_special_tokens=False) if ids else ""
+
+    def feed(self, ids: list[int]) -> tuple[str, str]:
+        """More generated ids (stop tokens excluded) -> the ``(reasoning, content)`` text to send now."""
+        if self.stopped:
+            return "", ""
+        for t in ids:
+            if self.in_reasoning and t == self.think_end:
+                self.in_reasoning = False
+            elif self.in_reasoning:
+                self.reason_ids.append(t)
+            else:
+                self.content_ids.append(t)
+        return self._deltas(final=False)
+
+    def _deltas(self, final: bool) -> tuple[str, str]:
+        reasoning = self._text(self.reason_ids)
+        if not final:  # a character still being spelled out over several byte tokens
+            reasoning = reasoning.rstrip("\ufffd")
+        r_delta = reasoning[self.sent_reasoning :]
+        self.sent_reasoning = max(self.sent_reasoning, len(reasoning))
+        content = self._text(self.content_ids).lstrip()
+        cut = content.find(TOOL_CALL)
+        visible = content if cut < 0 else content[:cut]
+        hits = [visible.find(s) for s in self.stop if s in visible]
+        if hits:
+            visible, self.stopped = visible[: min(hits)], True
+        self._content = visible
+        hold = 0
+        if not final and not self.stopped:
+            visible = visible.rstrip("\ufffd")
+            for s in self.stop:  # a tail that may be the start of a stop string waits
+                for k in range(min(len(s) - 1, len(visible)), 0, -1):
+                    if visible.endswith(s[:k]):
+                        hold = max(hold, k)
+                        break
+        shown = visible[: len(visible) - hold]
+        c_delta = shown[self.sent_content :] if len(shown) > self.sent_content else ""
+        self.sent_content = max(self.sent_content, len(shown))
+        return r_delta, c_delta
+
+    def finish(self) -> tuple[str, str, Optional[str], list[dict]]:
+        """``(last reasoning delta, last content delta, reasoning_content, tool_calls)`` once the turn is over."""
+        r_delta, c_delta = self._deltas(final=True)
+        calls = []
+        if not self.stopped:
+            text = self._text(self.content_ids)
+            if TOOL_CALL in text:
+                parsed = self.tok.parse_assistant(THINK_END + text)
+                calls = [
+                    {
+                        "id": "call_" + uuid.uuid4().hex[:24],
+                        "type": "function",
+                        "function": {"name": c["name"], "arguments": json.dumps(c["arguments"], ensure_ascii=False)},
+                    }
+                    for c in parsed.tool_calls
+                ]
+        reasoning = self._text(self.reason_ids) if self.thinking else None
+        return r_delta, c_delta, reasoning, calls
+
+    @property
+    def content(self) -> str:
+        return self._content.strip()
+
+    @property
+    def reasoning_tokens(self) -> int:
+        return len(self.reason_ids) + (1 if self.thinking and not self.in_reasoning else 0)
+
+
+# ------------------------------------------------------------------------------------------------- ranks and engine
+class RankLink:
+    """Rank 0 -> the other ranks of a ``tt-run`` job: each command rank 0 takes, as a length-prefixed JSON message
+    over MPI (``ttnn.distributed_context_send_bytes``), sent and received on the ranks' main threads only."""
+
+    TAG = 53
+
+    def __init__(self):
+        import ttnn
+
+        self.ttnn = ttnn
+        init = ttnn.distributed_context_is_initialized()
+        self.world = int(ttnn.distributed_context_get_size()) if init else 1
+        self.rank = int(ttnn.distributed_context_get_rank()) if self.world > 1 else 0
+
+    def send(self, cmd: dict) -> None:
+        if self.world == 1:
+            return
+        data = json.dumps(cmd, separators=(",", ":")).encode()
+        for r in range(1, self.world):
+            self.ttnn.distributed_context_send_bytes(struct.pack("<Q", len(data)), r, self.TAG)
+            self.ttnn.distributed_context_send_bytes(data, r, self.TAG)
+
+    def recv(self) -> dict:
+        (n,) = struct.unpack("<Q", bytes(self.ttnn.distributed_context_recv_bytes(8, 0, self.TAG)))
+        return json.loads(bytes(self.ttnn.distributed_context_recv_bytes(n, 0, self.TAG)))
+
+
+def follow(dec, link: RankLink) -> None:
+    """A rank other than 0: takes rank 0's commands on its own stages until ``exit``."""
+    while True:
+        cmd = link.recv()
+        op = cmd["op"]
+        if op == "prefill":
+            dec.restart(cmd["start"])
+            dec.prefill(cmd["ids"])
+        elif op == "post":
+            dec.post_steps(cmd["n"])
+        elif op == "exit":
+            return
+        else:
+            raise RuntimeError(f"unknown command {cmd!r}")
+
+
+class Cancelled(Exception):
+    """A turn stopped before it started (cancelled while waiting, or its client went)."""
+
+
+@dataclass
+class Turn:
+    """One completion: the engine's input, and the events it sends back to the request's thread."""
+
+    request_id: str
+    user: str
+    prompt: list[int]
+    max_tokens: int
+    stop_ids: frozenset
+    events: "queue.Queue[tuple[str, Any]]" = field(default_factory=queue.Queue)
+    cancel: threading.Event = field(default_factory=threading.Event)
+    enqueued: float = field(default_factory=time.perf_counter)
+
+
+class Engine:
+    """Runs turns on the decoder, one at a time, on the thread that calls :meth:`run` (the main thread: the decoder's
+    device calls and the rank messages stay on one thread).
+
+    ``context`` is the sequence the cache holds: every token fed (positions ``0 .. dec.pos - 1``) and the last
+    committed one, at ``dec.pos``, which the next step would feed. A turn restarts at the longest prefix its prompt
+    shares with the fed part (at least its last token is fed again, to give the first reply token)."""
+
+    def __init__(self, dec, link: Optional[RankLink], ahead: int):
+        self.dec, self.link, self.ahead = dec, link, ahead
+        self.per_step = 2 if getattr(dec, "verify", False) else 1  # rows a step may commit
+        self.max_pos = dec.max_pos
+        self.context: list[int] = []
+        self.owner: Optional[str] = None  # the user whose conversation the cache holds
+        self.pending: "deque[Turn]" = deque()
+        self.lock = threading.Condition()
+        self.running: Optional[Turn] = None
+        self.stopping = False
+        self.served = 0
+
+    # -- the request side (HTTP threads) --
+    def submit(self, turn: Turn) -> None:
+        if len(turn.prompt) + self.per_step > self.max_pos:
+            raise RequestError(
+                400,
+                f"the prompt is {len(turn.prompt)} tokens; this server holds {self.max_pos} in all (GLM53_MAX_SEQ)",
+                "context_length_exceeded",
+            )
+        with self.lock:
+            self.pending.append(turn)
+            self.lock.notify()
+
+    def forget(self, user: str) -> None:
+        """Drops ``user``'s conversation from the cache's reuse (the next turn re-feeds its prompt)."""
+        with self.lock:
+            if self.owner == user:
+                self.pending.appendleft(Turn("forget", user, [], 0, frozenset()))
+                self.lock.notify()
+
+    def turns(self) -> list[Turn]:
+        with self.lock:
+            return ([self.running] if self.running else []) + list(self.pending)
+
+    def stop(self) -> None:
+        with self.lock:
+            self.stopping = True
+            self.lock.notify()
+
+    # -- the engine thread --
+    def run(self) -> None:
+        while True:
+            with self.lock:
+                while not self.pending and not self.stopping:
+                    self.lock.wait(0.5)
+                if self.stopping:
+                    return
+                turn = self.pending.popleft()
+                self.running = turn
+            try:
+                if turn.request_id == "forget":
+                    self.context, self.owner = [], None
+                elif turn.cancel.is_set():
+                    turn.events.put(("error", Cancelled()))
+                else:
+                    turn.events.put(("done", self._turn(turn)))
+            except Exception as e:  # noqa: BLE001 -- the request gets it; a broken pipeline stops the server
+                logger.exception(f"turn {turn.request_id} failed")
+                turn.events.put(("error", e))
+                raise
+            finally:
+                with self.lock:
+                    self.running = None
+
+    def _send(self, cmd: dict) -> None:
+        if self.link is not None:
+            self.link.send(cmd)
+
+    def _turn(self, turn: Turn) -> dict:
+        dec, prompt = self.dec, turn.prompt
+        t0 = time.perf_counter()
+        start = min(common_prefix(self.context[:-1], prompt), len(prompt) - 1)
+        self._send({"op": "prefill", "start": start, "ids": prompt[start:]})
+        dec.restart(start)
+        first = dec.prefill(prompt[start:])
+        got = [first] + list(getattr(dec, "ready", []) or [])
+        dec.ready = []
+        self.context = prompt + got
+        self.owner = turn.user
+        t_prefill = time.perf_counter() - t0
+        turn.events.put(("start", {"cached": start, "fed": len(prompt) - start, "seconds": t_prefill}))
+
+        reply: list[int] = []
+        finish: Optional[str] = None
+
+        def take(tokens: list[int]) -> None:
+            nonlocal finish
+            out = []
+            for t in tokens:
+                if finish is not None:
+                    break
+                if t in turn.stop_ids:
+                    finish = "stop"
+                    break
+                reply.append(t)
+                out.append(t)
+                if len(reply) >= turn.max_tokens:
+                    finish = "length"
+            if out:
+                turn.events.put(("tokens", out))
+
+        take(got)
+        posted = read = 0
+        t1 = time.perf_counter()
+        while True:
+            if finish is None and turn.cancel.is_set():
+                finish = "stop"
+            if finish is None:
+                outstanding = posted - read
+                # each posted step commits at least one token and may use per_step more cache rows
+                want = min(self.ahead, turn.max_tokens - len(reply)) - outstanding
+                room = (self.max_pos - dec.pos) // self.per_step - outstanding - 1
+                n = min(want, room)
+                if n > 0:
+                    self._send({"op": "post", "n": n})
+                    dec.post_steps(n)
+                    posted += n
+                elif outstanding == 0:
+                    finish = "length"  # the cache is full
+            if read == posted:
+                break
+            tokens = dec.read_step()
+            read += 1
+            self.context += tokens
+            assert dec.pos == len(self.context) - 1, f"decoder at {dec.pos}, context {len(self.context)}"
+            take(tokens)
+        dt = time.perf_counter() - t1
+        self.served += 1
+        stats = {
+            "finish_reason": finish or "stop",
+            "cached_tokens": start,
+            "prompt_tokens": len(prompt) - start,
+            "completion_tokens": len(reply),
+            "prefill_seconds": t_prefill,
+            "decode_seconds": dt,
+            "steps": read,
+        }
+        logger.info(
+            f"{turn.request_id} ({turn.user}): prompt {len(prompt)} ({start} cached, {len(prompt) - start} fed in "
+            f"{t_prefill:.2f} s), reply {len(reply)} tokens in {read} steps, {dt:.2f} s "
+            f"({len(reply) / max(dt, 1e-9):.1f} tok/s), {stats['finish_reason']}"
+        )
+        return stats
+
+
+# ------------------------------------------------------------------------------------------------------------- API
+class GenerationServer:
+    """The request side: turns requests into :class:`Turn`\\ s for the :class:`Engine` and relays the replies."""
+
+    def __init__(self, tok, engine: Engine, model_id: str, max_new_tokens: int, effort: Optional[str]):
+        self.tok, self.engine, self.model_id = tok, engine, model_id
+        self.max_new_tokens, self.effort = max_new_tokens, effort
+        self.created = int(time.time())
+        self.stop_ids = frozenset(tok.stop_token_ids)
+        self.sessions: dict[str, dict] = {}
+        self.lock = threading.Lock()
+        self._warned_sampling = False
+
+    def model_record(self) -> dict:
+        return model_record(self)
+
+    def generate(self, user: str, body: dict, on_delta, request_id: str, client_gone: Callable[[], bool]) -> dict:
+        """Runs one completion; ``on_delta(reasoning, content)`` gets the streamed text. Returns the reply and its
+        usage numbers."""
+        messages = normalized_messages(body)
+        tools = normalized_tools(body)
+        thinking = thinking_requested(body)
+        ids = prompt_ids(self.tok, messages, tools, reasoning_effort(body, self.effort), thinking)
+        if int(body.get("n", 1) or 1) != 1:
+            raise RequestError(400, "n must be 1")
+        if not self._warned_sampling and any(body.get(k) not in (None, 0) for k in ("temperature", "top_p")):
+            self._warned_sampling = True
+            logger.warning("temperature / top_p are ignored: the decode loop takes the argmax on device")
+        stop = stop_strings(body)
+        turn = Turn(request_id, user, ids, max_tokens_of(body, self.max_new_tokens), self.stop_ids)
+        parser = ReplyParser(self.tok, thinking, stop)
+        self.engine.submit(turn)
+        started = None
+        try:
+            while True:
+                try:
+                    kind, value = turn.events.get(timeout=_CLIENT_POLL_SECONDS)
+                except queue.Empty:
+                    if client_gone():
+                        turn.cancel.set()
+                    continue
+                if kind == "start":
+                    started = value
+                elif kind == "tokens":
+                    r, c = parser.feed(value)
+                    if r or c:
+                        on_delta(r, c)
+                    if parser.stopped:
+                        turn.cancel.set()
+                elif kind == "error":
+                    if not isinstance(value, Cancelled):
+                        raise value
+                    stats = {"finish_reason": "stop", "cached_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0}
+                    break
+                else:
+                    stats = value
+                    break
+        except BaseException:
+            turn.cancel.set()  # e.g. the client went mid-stream: the engine stops posting steps
+            raise
+        r, c, reasoning, calls = parser.finish()
+        if r or c:
+            on_delta(r, c)
+        finish = "tool_calls" if calls else stats["finish_reason"]
+        with self.lock:
+            s = self.sessions.setdefault(user, {"turns": 0, "prompt_tokens": 0, "completion_tokens": 0})
+            s["turns"] += 1
+            s["prompt_tokens"] += stats["prompt_tokens"] + stats["cached_tokens"]
+            s["completion_tokens"] += stats["completion_tokens"]
+            s["context_tokens"] = len(ids) + stats["completion_tokens"]
+            s["last_used"] = int(time.time())
+        return {
+            **stats,
+            "finish_reason": finish,
+            "content": parser.content,
+            "reasoning_content": reasoning,
+            "tool_calls": calls,
+            "reasoning_tokens": parser.reasoning_tokens if thinking else 0,
+            "prefill": started,
+        }
+
+    def cancel(self, request_id: str) -> bool:
+        hit = [t for t in self.engine.turns() if t.request_id == request_id]
+        for t in hit:
+            t.cancel.set()
+        return bool(hit)
+
+    def cancel_user(self, user: str) -> int:
+        hit = [t for t in self.engine.turns() if t.user == user]
+        for t in hit:
+            t.cancel.set()
+        return len(hit)
+
+    def reset_user(self, user: str) -> None:
+        with self.lock:
+            self.sessions.pop(user, None)
+        self.engine.forget(user)
+
+    def session_rows(self) -> list[dict]:
+        with self.lock:
+            return [
+                {"id": u, "object": "session", "resident": u == self.engine.owner, **s}
+                for u, s in sorted(self.sessions.items())
+            ]
+
+
+def model_record(api: GenerationServer) -> dict:
+    """``GET /models``'s model object (DeepSeek's list-models record, as the V4.1 server returns it)."""
+    return {
+        "id": api.model_id,
+        "object": "model",
+        "created": api.created,
+        "owned_by": _VENDOR,
+        "name": _MODEL_NAME,
+        "context_window": api.engine.max_pos,
+        "max_output_tokens": min(api.max_new_tokens, api.engine.max_pos),
+        "input_modalities": ["text"],
+        "output_modalities": ["text"],
+        "effort": {"supported_levels": ["low", "high", "max"], "default_level": api.effort or "max"},
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    """One HTTP connection on its own thread; it does no device work (the :class:`Engine` does)."""
+
+    protocol_version = "HTTP/1.1"
+    server_version = "GLM53/1.0"
+
+    @property
+    def api(self) -> GenerationServer:
+        return self.server.api  # type: ignore[attr-defined]
+
+    def log_message(self, fmt: str, *args) -> None:
+        logger.info(f"{self.address_string()} {fmt % args}")
+
+    def _send_json(self, obj: dict, status: int = 200) -> None:
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_error_json(self, exc: Exception) -> None:
+        status, message, err_type = error_parts(exc)
+        logger.warning(f"{self.command} {self.path} -> {status} {err_type}: {message}")
+        self._send_json({"error": {"message": message, "type": err_type, "code": status}}, status)
+
+    def _client_gone(self) -> bool:
+        try:
+            return self.connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+        except BlockingIOError:
+            return False
+        except OSError:
+            return True
+
+    def _sse(self, obj) -> None:
+        data = b"[DONE]" if obj is None else json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.wfile.write(b"data: " + data + b"\n\n")
+        self.wfile.flush()
+
+    def _read_json(self) -> dict:
+        length = self.headers.get("Content-Length")
+        n = int(length) if length and length.isdigit() else 0
+        if n > _MAX_BODY_BYTES:
+            raise RequestError(413, "request body too large")
+        raw = self.rfile.read(n) if n else b""
+        if not raw.strip():
+            return {}
+        try:
+            body = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as e:
+            raise RequestError(400, f"malformed JSON body: {e}") from e
+        if not isinstance(body, dict):
+            raise RequestError(400, "the body must be a JSON object")
+        return body
+
+    @staticmethod
+    def _usage(stats: dict) -> dict:
+        hit, miss = stats["cached_tokens"], stats["prompt_tokens"]
+        return {
+            "completion_tokens": stats["completion_tokens"],
+            "prompt_tokens": hit + miss,
+            "prompt_tokens_details": {"cached_tokens": hit},
+            "prompt_cache_hit_tokens": hit,
+            "prompt_cache_miss_tokens": miss,
+            "total_tokens": hit + miss + stats["completion_tokens"],
+            "completion_tokens_details": {"reasoning_tokens": stats["reasoning_tokens"]},
+        }
+
+    def _completion(self, body: dict, chat: bool) -> None:
+        if chat:
+            normalized_messages(body)  # a malformed request gets its status before a stream commits to 200
+            completion_id = "chatcmpl-" + uuid.uuid4().hex
+            object_kind, chunk_kind = "chat.completion", "chat.completion.chunk"
+        else:
+            prompt = body.get("prompt")
+            if not isinstance(prompt, str) or not prompt.strip():
+                raise RequestError(400, "prompt must be a non-empty string")
+            body = {**body, "messages": [{"role": "user", "content": prompt}]}
+            completion_id = "cmpl-" + uuid.uuid4().hex
+            object_kind = chunk_kind = "text_completion"
+        stream = bool(body.get("stream"))
+        options = body.get("stream_options") or {}
+        if not isinstance(options, dict):
+            raise RequestError(400, "stream_options must be an object")
+        include_usage = bool(options.get("include_usage"))
+        created = int(time.time())
+        model = str(body.get("model") or self.api.model_id)
+        user = str(body.get("user") or _DEFAULT_USER)
+
+        def frame(delta: dict, finish) -> dict:
+            if chat:
+                choice = {"index": 0, "delta": delta, "finish_reason": finish}
+            else:
+                choice = {"index": 0, "text": delta.get("text", ""), "logprobs": None, "finish_reason": finish}
+            chunk = {"id": completion_id, "object": chunk_kind, "created": created, "model": model, "choices": [choice]}
+            if include_usage:
+                chunk["usage"] = None
+            return chunk
+
+        if not stream:
+            try:
+                stats = self.api.generate(user, body, lambda r, c: None, completion_id, self._client_gone)
+            except Exception as e:  # noqa: BLE001
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    self._send_error_json(e)
+                return
+            if chat:
+                message = {"role": "assistant", "content": stats["content"]}
+                if stats["reasoning_content"] is not None:
+                    message["reasoning_content"] = stats["reasoning_content"]
+                if stats["tool_calls"]:
+                    message["tool_calls"] = stats["tool_calls"]
+                choices = [{"index": 0, "message": message, "finish_reason": stats["finish_reason"]}]
+            else:
+                choices = [
+                    {"index": 0, "text": stats["content"], "logprobs": None, "finish_reason": stats["finish_reason"]}
+                ]
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self._send_json(
+                    {
+                        "id": completion_id,
+                        "object": object_kind,
+                        "created": created,
+                        "model": model,
+                        "choices": choices,
+                        "usage": self._usage(stats),
+                    }
+                )
+            return
+
+        self.send_response(200)
+        self.send_header("X-Request-Id", completion_id)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.end_headers()
+        self.close_connection = True
+        try:
+            if chat:  # at once, so the client has the id to cancel with while the prompt is fed
+                self._sse(frame({"role": "assistant", "content": ""}, None))
+
+            def on_delta(reasoning: str, content: str) -> None:
+                if chat:
+                    delta = {}
+                    if reasoning:
+                        delta["reasoning_content"] = reasoning
+                    if content:
+                        delta["content"] = content
+                else:
+                    delta = {"text": reasoning + content}
+                self._sse(frame(delta, None))
+
+            try:
+                stats = self.api.generate(user, body, on_delta, completion_id, self._client_gone)
+            except (BrokenPipeError, ConnectionResetError):
+                return
+            except Exception as e:  # noqa: BLE001
+                status, message, err_type = error_parts(e)
+                logger.warning(f"{self.command} {self.path} -> {status} {err_type}: {message}")
+                self._sse({"error": {"message": message, "type": err_type, "code": status}})
+                self._sse(None)
+                return
+            if chat and stats["tool_calls"]:
+                self._sse(frame({"tool_calls": [{"index": i, **c} for i, c in enumerate(stats["tool_calls"])]}, None))
+            last = frame({}, stats["finish_reason"])
+            last["usage"] = self._usage(stats)
+            self._sse(last)
+            self._sse(None)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            if path in ("/health", "/healthz"):
+                engine = self.api.engine
+                self._send_json(
+                    {
+                        "status": "ok",
+                        "model": self.api.model_id,
+                        "sessions": len(self.api.sessions),
+                        "active_turns": len(engine.turns()),
+                        "served": engine.served,
+                        "context_tokens": len(engine.context),
+                        "uptime": time.time() - self.api.created,
+                    }
+                )
+            elif path in ("/v1/models", "/models"):
+                self._send_json({"object": "list", "data": [self.api.model_record()]})
+            elif path == "/v1/sessions":
+                self._send_json({"object": "list", "data": self.api.session_rows()})
+            else:
+                raise RequestError(404, f"unknown endpoint: GET {path}")
+        except Exception as e:  # noqa: BLE001
+            self._send_error_json(e)
+
+    def do_DELETE(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            if not path.startswith("/v1/sessions/"):
+                raise RequestError(404, f"unknown endpoint: DELETE {path}")
+            user = unquote(path[len("/v1/sessions/") :])
+            if not user:
+                raise RequestError(400, "missing user in path")
+            self.api.reset_user(user)
+            self._send_json({"object": "session", "id": user, "deleted": True})
+        except Exception as e:  # noqa: BLE001
+            self._send_error_json(e)
+
+    def do_POST(self) -> None:
+        path = urlparse(self.path).path
+        try:
+            body = self._read_json()
+            if path == "/v1/chat/completions":
+                self._completion(body, chat=True)
+            elif path == "/v1/completions":
+                self._completion(body, chat=False)
+            elif path.startswith(("/v1/chat/completions/", "/v1/completions/")) and path.endswith("/cancel"):
+                request_id = unquote(path.rsplit("/", 2)[1])
+                if not self.api.cancel(request_id):
+                    raise RequestError(404, f"no running completion {request_id!r}")
+                self._send_json({"id": request_id, "object": "completion.cancel", "cancelled": True})
+            elif path.startswith("/v1/sessions/") and path.endswith("/cancel"):
+                user = unquote(path[len("/v1/sessions/") : -len("/cancel")])
+                if not user:
+                    raise RequestError(400, "missing user in path")
+                self._send_json({"object": "session", "id": user, "cancelled": self.api.cancel_user(user)})
+            else:
+                raise RequestError(404, f"unknown endpoint: POST {path}")
+        except Exception as e:  # noqa: BLE001
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                self._send_error_json(e)
+
+    def do_OPTIONS(self) -> None:
+        self.send_response(204)
+        self.send_header("Access-Control-Allow-Origin", "*")
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Content-Type, Authorization")
+        self.send_header("Content-Length", "0")
+        self.end_headers()
+
+
+class ModelHTTPServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    request_queue_size = 1024
+
+    def __init__(self, address, api: GenerationServer):
+        super().__init__(address, Handler)
+        self.api = api
+
+    def handle_error(self, request, client_address) -> None:
+        import sys
+
+        if isinstance(sys.exc_info()[1], (BrokenPipeError, ConnectionResetError)):
+            return  # a client that hung up
+        super().handle_error(request, client_address)
+
+
+def start_http(api: GenerationServer, host: str, port: int) -> ModelHTTPServer:
+    httpd = ModelHTTPServer((host, port), api)
+    threading.Thread(target=httpd.serve_forever, name="http", daemon=True).start()
+    return httpd
+
+
+# ------------------------------------------------------------------------------------------------------------ main
+def parse_args(argv=None) -> argparse.Namespace:
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("--host", default=ENV("GLM53_SERVE_HOST", "0.0.0.0"))
+    p.add_argument("--port", type=int, default=int(ENV("GLM53_SERVE_PORT", 8000)))
+    p.add_argument("--max-new-tokens", type=int, default=int(ENV("GLM53_SERVE_MAX_TOKENS", 2048)))
+    p.add_argument("--ahead", type=int, default=int(ENV("GLM53_SERVE_AHEAD", 8)))
+    p.add_argument("--reasoning-effort", default=ENV("GLM53_SERVE_EFFORT"), choices=[None, *_EFFORTS])
+    p.add_argument("--model-id", default=ENV("GLM53_SERVE_MODEL_ID", "glm-5.3"))
+    args = p.parse_args(argv)
+    args.reasoning_effort = _EFFORTS.get(args.reasoning_effort) if args.reasoning_effort else None
+    return args
+
+
+def open_stages():
+    """This rank's mesh (the demo fixtures': a 2D fabric and a trace region) and its TP stage submeshes."""
+    import ttnn
+
+    from models.experimental.glm53.tests.conftest import MESH_SHAPE, TRACE_REGION
+    from models.experimental.glm53.tests.decode.test_full_model_decode_demo import TP
+
+    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D)
+    mesh = ttnn.open_mesh_device(ttnn.MeshShape(*MESH_SHAPE), trace_region_size=TRACE_REGION)
+    rows, cols = MESH_SHAPE
+    if TP == 4:
+        stages = [mesh.create_submesh(ttnn.MeshShape(1, cols), ttnn.MeshCoordinate(r, 0)) for r in range(rows)]
+    else:
+        stages = [mesh.create_submesh(ttnn.MeshShape(rows, 1), ttnn.MeshCoordinate(0, c)) for c in range(cols)]
+    return mesh, stages
+
+
+def serve(stages, link: RankLink, args) -> None:
+    """Builds the model on ``stages`` and serves it (rank 0) or follows rank 0 (the others) until shut down. Every
+    object holding a socket of the decoder is local here, so they are all gone once this returns -- before the mesh
+    closes (a socket outliving its mesh crashes in its destructor)."""
+    import ttnn
+
+    from models.experimental.glm53.tests.decode.test_full_model_decode_demo import MAX_SEQ, build_decoder
+    from models.experimental.glm53.tests.helpers import SNAPSHOT
+    from models.experimental.glm53.tt.tokenizer_chat import load_tokenizer
+
+    built = build_decoder(stages, MAX_SEQ)
+    dec = built.dec
+    multi = link.world > 1
+    try:
+        if link.rank != 0:
+            logger.info(f"rank {link.rank}: following rank 0")
+            follow(dec, link)
+            return
+        assert built.is_last and dec.first is not None, (
+            f"rank 0 must drive the first and the last stage (stage ranks {built.stage_ranks}): it feeds the prompts "
+            "and reads the tokens"
+        )
+        tok = load_tokenizer(SNAPSHOT)
+        engine = Engine(dec, link if multi else None, args.ahead)
+        api = GenerationServer(tok, engine, args.model_id, args.max_new_tokens, args.reasoning_effort)
+        httpd = start_http(api, args.host, args.port)
+        logger.info(
+            f"serving {args.model_id} on http://{args.host}:{args.port} ({built.n_stages} stages, stage ranks "
+            f"{built.stage_ranks}, {engine.max_pos} cache rows, MTP verify {'on' if engine.per_step == 2 else 'off'})"
+        )
+        signal.signal(signal.SIGTERM, lambda *_: engine.stop())
+        try:
+            engine.run()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            logger.info("shutting down")
+            httpd.shutdown()
+            httpd.server_close()
+            httpd.api = None
+            engine.dec = None
+            link.send({"op": "exit"})
+    finally:
+        dec.release()
+        if multi:
+            ttnn.distributed_context_barrier()  # no rank closes its mesh while a peer's last socket send is in flight
+
+
+def main(argv=None) -> int:
+    args = parse_args(argv)
+    import gc
+
+    import ttnn
+
+    from models.experimental.glm53.tests.helpers import SNAPSHOT
+    from models.experimental.glm53.tt.decode.model import MAX_AHEAD
+
+    assert 0 < args.ahead <= MAX_AHEAD, f"--ahead {args.ahead}: 1 .. {MAX_AHEAD}"
+    if SNAPSHOT is None:
+        raise SystemExit("the GLM-5.3 checkpoint is not available")
+    mesh, stages = open_stages()
+    try:
+        serve(stages, RankLink(), args)
+    finally:
+        gc.collect()  # the decoder's sockets and traces go while the mesh is still open
+        del stages
+        ttnn.close_mesh_device(mesh)
+        ttnn.set_fabric_config(ttnn.FabricConfig.DISABLED)
+    logger.info("stopped")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

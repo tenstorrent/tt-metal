@@ -37,6 +37,7 @@ from __future__ import annotations
 
 import os
 import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -77,61 +78,20 @@ PROMPT = "Write a short paragraph explaining why the sky is blue, for a curious 
 
 @pytest.mark.timeout(int(os.environ.get("GLM53_DEMO_TIMEOUT", 3 * 3600)))  # first runs convert weights for minutes
 def test_full_model_decode_demo(request) -> None:
-    from models.experimental.glm53.reference.checkpoint import shard_headers
     from models.experimental.glm53.tt.tokenizer_chat import load_tokenizer
-    from models.experimental.glm53.tt.weights import LayerSource, ModelSource
 
     stages = request.getfixturevalue("stages" if TP == 4 else "column_stages")
-    cfg = Glm53Config.from_json(SNAPSHOT)
-    split = stage_layers(cfg, N_LAYERS, PER_STAGE, VERIFY)
-    n_model = len(split)  # the model's stages; the MTP stage, if any, after them
-    n_stages = n_model + MTP_STAGE
-    stage_ranks, rank = assign_stages(n_stages, len(stages))
-    mine = [s for s, r in enumerate(stage_ranks) if r == rank]
-    is_last = n_stages - 1 in mine
-    headers = shard_headers(SNAPSHOT)
-    model_src = ModelSource(SNAPSHOT)
     tok = load_tokenizer(SNAPSHOT)
     ids = tok.encode_chat([{"role": "user", "content": PROMPT}])
-
-    t0 = time.perf_counter()
-    pipe = []
-    mtp_src = lambda: LayerSource(cfg.mtp_layer_idx, SNAPSHOT, headers)
-    for k, s in enumerate(mine):
-        ts = time.perf_counter()
-        if s == n_model:  # the MTP stage
-            layer_ids = [cfg.mtp_layer_idx]
-            pipe.append(
-                GLM53MTPStage(TPContext(stages[k]), cfg, mtp_src(), model_src, PP_CACHE, max_seq=MAX_SEQ, verify=VERIFY)
-            )
-        else:
-            layer_ids = split[s]
-            last = s == n_model - 1
-            pipe.append(
-                GLM53DecodeStage(
-                    TPContext(stages[k]),
-                    cfg,
-                    layer_ids,
-                    lambda i: LayerSource(i, SNAPSHOT, headers),
-                    model_src,
-                    PP_CACHE,
-                    max_seq=MAX_SEQ,
-                    first=s == 0,
-                    last=last,
-                    mtp_src=mtp_src() if MTP and last and not MTP_STAGE else None,
-                    verify=VERIFY,
-                    mtp_next=last and MTP_STAGE,
-                )
-            )
-        used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
-        logger.info(
-            f"rank {rank} stage {s}: layers {layer_ids} built in {time.perf_counter() - ts:.0f} s, DRAM {used:.2f} GB / chip"
-        )
-    logger.info(f"model built in {time.perf_counter() - t0:.0f} s")
-
-    t0 = time.perf_counter()
-    dec = GLM53TracedDecoder(pipe, MAX_SEQ, stage_ranks if len(set(stage_ranks)) > 1 else None)
-    logger.info(f"warm-up + trace capture: {time.perf_counter() - t0:.1f} s")
+    built = build_decoder(stages, MAX_SEQ)
+    dec, cfg, split, n_stages, stage_ranks, is_last = (
+        built.dec,
+        built.cfg,
+        built.split,
+        built.n_stages,
+        built.stage_ranks,
+        built.is_last,
+    )
     try:
         t0 = time.perf_counter()
         first = dec.prefill(ids)
@@ -183,6 +143,66 @@ def test_full_model_decode_demo(request) -> None:
         dec.release()
         if len(set(stage_ranks)) > 1:
             ttnn.distributed_context_barrier()  # no rank closes its mesh while a peer's last socket send is in flight
+
+
+def build_decoder(stages, max_seq: int = MAX_SEQ) -> SimpleNamespace:
+    """Builds this rank's pipeline stages on ``stages`` (its mesh's TP stage submeshes) and the traced decoder over
+    them, as the ``GLM53_*`` settings above say (the demo's model; ``demo/server.py`` serves the same one). Returns
+    ``dec`` (:class:`GLM53TracedDecoder`), ``cfg``, ``split`` (the model stages' layers), ``n_stages``,
+    ``stage_ranks`` and ``is_last`` (whether this rank drives the last stage)."""
+    from models.experimental.glm53.reference.checkpoint import shard_headers
+    from models.experimental.glm53.tt.weights import LayerSource, ModelSource
+
+    cfg = Glm53Config.from_json(SNAPSHOT)
+    split = stage_layers(cfg, N_LAYERS, PER_STAGE, VERIFY)
+    n_model = len(split)  # the model's stages; the MTP stage, if any, after them
+    n_stages = n_model + MTP_STAGE
+    stage_ranks, rank = assign_stages(n_stages, len(stages))
+    mine = [s for s, r in enumerate(stage_ranks) if r == rank]
+    headers = shard_headers(SNAPSHOT)
+    model_src = ModelSource(SNAPSHOT)
+
+    t0 = time.perf_counter()
+    pipe = []
+    mtp_src = lambda: LayerSource(cfg.mtp_layer_idx, SNAPSHOT, headers)
+    for k, s in enumerate(mine):
+        ts = time.perf_counter()
+        if s == n_model:  # the MTP stage
+            layer_ids = [cfg.mtp_layer_idx]
+            pipe.append(
+                GLM53MTPStage(TPContext(stages[k]), cfg, mtp_src(), model_src, PP_CACHE, max_seq=max_seq, verify=VERIFY)
+            )
+        else:
+            layer_ids = split[s]
+            last = s == n_model - 1
+            pipe.append(
+                GLM53DecodeStage(
+                    TPContext(stages[k]),
+                    cfg,
+                    layer_ids,
+                    lambda i: LayerSource(i, SNAPSHOT, headers),
+                    model_src,
+                    PP_CACHE,
+                    max_seq=max_seq,
+                    first=s == 0,
+                    last=last,
+                    mtp_src=mtp_src() if MTP and last and not MTP_STAGE else None,
+                    verify=VERIFY,
+                    mtp_next=last and MTP_STAGE,
+                )
+            )
+        used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
+        logger.info(
+            f"rank {rank} stage {s}: layers {layer_ids} built in {time.perf_counter() - ts:.0f} s, DRAM {used:.2f} GB / chip"
+        )
+    logger.info(f"model built in {time.perf_counter() - t0:.0f} s")
+
+    t0 = time.perf_counter()
+    dec = GLM53TracedDecoder(pipe, max_seq, stage_ranks if len(set(stage_ranks)) > 1 else None)
+    logger.info(f"warm-up + trace capture: {time.perf_counter() - t0:.1f} s")
+    return SimpleNamespace(
+        dec=dec, cfg=cfg, split=split, n_stages=n_stages, stage_ranks=stage_ranks, is_last=n_stages - 1 in mine
+    )
 
 
 def stage_layers(cfg, n_layers: int, per_stage: int, full_starts: bool) -> list[list[int]]:
