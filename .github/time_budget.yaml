@@ -81,7 +81,7 @@ ttnn:
   sanity:
     wh_n300_civ2: 290
     bh_p100: 545
-    bh_p150b_civ2: 570
+    bh_p150b_civ2: 575  # SDPA sanity 15 -> 20 min for LLK asserts
     bh_quietbox_2: 65
     bh_p300: 15
     wh_llmbox_civ2: 40
@@ -158,7 +158,7 @@ train:
   pr_gate:
     bh_p150b_civ2_viommu: 10
   unit:
-    bh_p100: 145
+    bh_p100: 115
     bh_p150b_civ2: 90
     bh_quietbox_2: 60
     bh_galaxy: 20

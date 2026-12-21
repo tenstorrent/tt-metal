@@ -444,11 +444,11 @@ OpConfig::OpConfig(
     }
 }
 
-// ADD/SUB/RSUB only reach the SFPU when the caller asked for the accurate path
-// (fast_and_approximate_mode = false), so the bf16 narrowing is always RNE, matching what
+// With 16-bit operands, ADD/SUB/RSUB only reach the SFPU when the caller asked for the accurate
+// path (fast_and_approximate_mode = false), so the bf16 narrowing is always RNE, matching what
 // mul_binary_tile/div_binary_tile do. The LLK guards this on !is_fp32_dest_acc_en, and
-// binary_ng always enables fp32 dest accumulation for FLOAT32 operands, so the fp32 route
-// that already used the SFPU is unaffected.
+// binary_ng always enables fp32 dest accumulation for FLOAT32 operands, so the routes with a
+// FLOAT32 operand are unaffected.
 constexpr auto kRneDstRoundingMode = "ckernel::DstRoundingMode::NearestEven";
 
 const char* where_data_format(DataType dtype, bool fp32_dest_acc_en) {
@@ -570,14 +570,10 @@ std::pair<std::string, std::string> get_sfpu_init_fn(
             } else {
                 return {"binary_min_tile_init();", "binary_min_tile"};
             }
-        case QUANT: return {"quant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));", "quant_tile"};
+        case QUANT: return {"quant_tile_init(get_arg(args::zero_point));", "quant_tile"};
         case REQUANT:
-            return {
-                "requant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX), "
-                "get_arg_val<uint32_t>(QUANT_OUT_ZERO_POINT_RT_ARGS_IDX));",
-                "requant_tile"};
-        case DEQUANT:
-            return {"dequant_tile_init(get_arg_val<uint32_t>(QUANT_ZERO_POINT_RT_ARGS_IDX));", "dequant_tile"};
+            return {"requant_tile_init(get_arg(args::zero_point), get_arg(args::out_zero_point));", "requant_tile"};
+        case DEQUANT: return {"dequant_tile_init(get_arg(args::zero_point));", "dequant_tile"};
         case XLOGY: return {"xlogy_binary_tile_init();", "xlogy_binary_tile"};
         case ATAN2: return {"atan2_binary_tile_init();", "atan2_binary_tile"};
         case NEXTAFTER:

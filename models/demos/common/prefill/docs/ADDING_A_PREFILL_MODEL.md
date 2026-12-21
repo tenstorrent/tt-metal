@@ -57,7 +57,7 @@ class MyModelAdapter(PrefillModelAdapter):
     l1_small_size: int = 0     # L1_SMALL carve-out at mesh-open (only if an op routes semaphores there)
     supports_dflash: bool = False  # may PREFILL_DFLASH=1 attach the DFlash drafter to this model? The
                                # drafter is a separate checkpoint targeting ONE architecture (today only
-                               # Kimi-K2.7), so leave it False unless a matching drafter exists.
+                               # Kimi-K3 with DSpark), so leave it False unless a matching drafter exists.
     supports_packed_forward: bool = False  # does the runtime implement prefill_forward (section 2.1)? Without
                                # it, a forward of several chunks runs prefill_chunk once per chunk.
     passes_indexer_indices: bool = False  # can a pipeline split hand indexer indices between ranks? Unless
@@ -246,11 +246,9 @@ contract, validated on the first rank (`prefill_chunk.validate_chunks`):
   into the cache instead of moving back over its predecessor;
 - `actual_start % 32 == 0`, `actual_start < actual_end <= actual_start + chunk_size`,
   `actual_start + chunk_size <= max_seq_len`;
-- runs of different slots may come in any order, and partial chunks may sit anywhere in the forward. The MoE skips
-  every pad row: its padding config holds one leading real-row count per SP chip, which masks the pad rows after
-  a chip's last real row, and the gate sets the top-k ids of the rest (a partial chunk's, ahead of a non-empty
-  chunk) to the sentinel from a per-row real mask (`PackedPadding`, `packed_real_row_mask`). Putting partial
-  chunks last still shortens the dispatch loop, which stops at the leading count, so the producer does.
+- runs of different slots may come in any order, and partial chunks may sit anywhere in the forward. The MoE block
+  reads the bounds of each chunk from `MoEBlockPacking` and skips padding wherever it occurs. The producer puts
+  partial chunks last to shorten the dispatch loop for models that use `packed_real_rows`.
 
 Each layer completion names one chunk, on either path, so a consumer retires each chunk on its own.
 
@@ -332,13 +330,12 @@ lazily, so the common module never imports your model at load):
 
 ```python
 ADAPTER_PATHS = {
-    "deepseek_v3_d_p": "models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v3:DeepSeekV3Adapter",
-    "kimi_k2_7": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k2_7:KimiK27Adapter",
+    "kimi_k3": "models.demos.deepseek_v3_d_p.tt.runners.adapters.kimi_k3:KimiK3Adapter",
     "my_model": "models.demos.my_model.tt.runners.adapters.my_model:MyModelAdapter",
 }
 ```
 
-`PREFILL_MODEL` selects it (default `deepseek_v3_d_p`). Under `tt-run` (which does not
+Set `PREFILL_MODEL` explicitly or through a manifest. Under `tt-run` (which does not
 propagate shell `PREFILL_*`), set it in the binding YAML's `global_env`. The same
 registry feeds the pytest `variant` fixture (`tests/conftest.py`), so the adapter is
 the single source of truth for both the runner and the tests.
