@@ -171,10 +171,11 @@ def test_spec_names_every_weight_transformers_saves(tmp_path, case: ModelCase):
 
 
 @pytest.mark.parametrize(
-    ("shim_mod", "target_mod", "load_fn", "patch_fn", "cfg_fn", "anchor", "extra_alias"),
+    ("shim_name", "import_shim", "target_mod", "load_fn", "patch_fn", "cfg_fn", "anchor", "extra_alias"),
     [
         (
             "ttml.models.qwen3.safetensors_loader",
+            lambda: importlib.import_module("ttml.models.qwen3.safetensors_loader"),
             "ttml.models.qwen3.hf_format",
             load_qwen3,
             patch_qwen3_config,
@@ -184,6 +185,7 @@ def test_spec_names_every_weight_transformers_saves(tmp_path, case: ModelCase):
         ),
         (
             "ttml.models.nanogpt.safetensors_loader",
+            lambda: importlib.import_module("ttml.models.nanogpt.safetensors_loader"),
             "ttml.models.nanogpt.hf_format",
             load_nanogpt,
             patch_nanogpt_config,
@@ -195,12 +197,12 @@ def test_spec_names_every_weight_transformers_saves(tmp_path, case: ModelCase):
     ids=["qwen3", "nanogpt"],
 )
 def test_deprecated_shims_and_ranks_wrapper_dispatch(
-    tmp_path, monkeypatch, shim_mod, target_mod, load_fn, patch_fn, cfg_fn, anchor, extra_alias
+    tmp_path, monkeypatch, shim_name, import_shim, target_mod, load_fn, patch_fn, cfg_fn, anchor, extra_alias
 ):
     cfg = cfg_fn()
-    sys.modules.pop(shim_mod, None)
+    sys.modules.pop(shim_name, None)
     with pytest.warns(DeprecationWarning, match=target_mod):
-        shim = importlib.import_module(shim_mod)
+        shim = import_shim()
     assert shim.load_from_safetensors is load_fn
     assert shim.patch_hf_config is patch_fn
     if extra_alias is not None:
