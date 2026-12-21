@@ -90,6 +90,21 @@ def test_automatmul_forced_paths(device, M, plan):
     run(device, M, 2560, 4160, "bf8", "LoFi", ttnn.DRAM_MEMORY_CONFIG, plan=plan)
 
 
+@pytest.mark.parametrize("hook", [None, "2:1:2", "1:2:2", "2:3"], ids=["default", "nob_m", "nob_n", "nob_mn"])
+def test_automatmul_nob(device, hook):
+    """NOB1 (DESIGN.md 2.110): interleaved output blocks (nob / nobw, the posted writers + fence). M 4096 K 2560 N 4160
+    bf8 LoFi plans nob by default on QB2 and Galaxy dies; debug hook 2D_NOB=m[:w[:min]] narrows the nob pass to one form
+    (M blocks, N blocks, both). Two calls: the second replays the cached program."""
+    from ttnn._experimental.automatmul import _debug
+
+    if hook is None:
+        w = run(device, 4096, 2560, 4160, "bf8", "LoFi", ttnn.DRAM_MEMORY_CONFIG, calls=2)
+    else:
+        with _debug.force(**{"2D_NOB": hook}):
+            w = run(device, 4096, 2560, 4160, "bf8", "LoFi", ttnn.DRAM_MEMORY_CONFIG, calls=2)
+    assert w.last_info.get("mode") == "2D", w.last_info
+
+
 def test_automatmul_debug_hook_program_key(device):
     """a kernel-define-only debug hook (TOUT=reconf: AMM_OUT_RECONF on the BANDS compute kernel, the same launch, the
     same output) must not share the unforced call's program-cache entry (native_launch_hash carries the hook table;

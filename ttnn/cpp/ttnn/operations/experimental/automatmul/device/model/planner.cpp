@@ -183,8 +183,8 @@ cost2d::CandKw Planner::cand_kw(bool tt_only) const {
     // the posted writers + fence (KRN, 2.41) remove; Galaxy 299557 / 299645: race clean, ABBA new <= old <= tt
     kw.nob = 2;
     kw.nobw = 3;
-    // debug hook 2D_NOB=m[:w[:min]]: up to m output blocks along M, w along N, at least min in all (1: off, the head
-    // before HANG2; 2:1:2 = PF's nob-2 plan)
+    // debug hook 2D_NOB=m[:w[:min]]: up to m output blocks along M, w along N, at least min in all (1: off, the planner
+    // before NOB1; 2:1:2 = PF's nob-2 plan)
     if (const auto h = debug::get("2D_NOB")) {
         std::vector<uint32_t> v;
         size_t a = 0;
