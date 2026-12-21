@@ -117,7 +117,7 @@ def _runtime(mesh_device, device_params, config, state_dict, reader):
     ],
     indirect=True,
 )
-@pytest.mark.timeout(0)
+@pytest.mark.timeout(900)
 def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
     if not is_blackhole():
         pytest.skip("GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
@@ -155,14 +155,16 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
         return forward(self, token_ids, *args, input_is_embedded=input_is_embedded, **kwargs)
 
     monkeypatch.setattr(TtPrefillTransformer, "forward", tap)
-    for start in (CHUNK, 2 * CHUNK):
-        end = start + CHUNK
-        chunk_refs = [r for r in refs if r.start_pos < end and r.end_pos > start]
-        rt.prefill_chunk(rt.make_chunk_input(ids[start:end].tolist()), caches, 0, start, end, media_refs=chunk_refs)
-    ttnn.synchronize_device(mesh_device)
-    served = mesh_device.num_program_cache_entries()
-    rt.release_trace()
-    rt.model.release_sub_device_managers()
+    try:
+        for start in (CHUNK, 2 * CHUNK):
+            end = start + CHUNK
+            chunk_refs = [r for r in refs if r.start_pos < end and r.end_pos > start]
+            rt.prefill_chunk(rt.make_chunk_input(ids[start:end].tolist()), caches, 0, start, end, media_refs=chunk_refs)
+        ttnn.synchronize_device(mesh_device)
+        served = mesh_device.num_program_cache_entries()
+    finally:
+        rt.release_trace()
+        rt.model.release_sub_device_managers()
 
     assert len(got) == 2
     assert torch.equal(got[0], want[CHUNK : 2 * CHUNK]), "first forward: both images, the second's head"
