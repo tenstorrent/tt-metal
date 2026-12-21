@@ -43,7 +43,7 @@ def _upload(mesh_device, tensor, dtype, layout):
     )
 
 
-def _round_trip(mesh_device, x, indices, capacity):
+def _round_trip(mesh_device, x, indices, capacity, axis_kwargs):
     num_chips = x.shape[0]
     routing = [_routing(indices[c]) for c in range(num_chips)]
     counts = torch.stack([r[0] for r in routing])
@@ -71,7 +71,7 @@ def _round_trip(mesh_device, x, indices, capacity):
         num_experts_per_tok=NUM_EXPERTS_PER_TOK,
         metadata_len=METADATA_LEN,
         max_dispatch_buffer_token_size=capacity,
-        cluster_axis=0,
+        **axis_kwargs,
     )
     routed = ttnn.to_layout(ttnn.reshape(routed, (1, 1, capacity, EMB_DIM)), ttnn.TILE_LAYOUT)
     combined = ttnn.experimental.deepseek_prefill.combine(
@@ -83,7 +83,7 @@ def _round_trip(mesh_device, x, indices, capacity):
         experts_per_chip=NUM_ROUTED_EXPERTS,
         num_experts_per_tok=NUM_EXPERTS_PER_TOK,
         seq_len_per_chip=SEQ_LEN,
-        cluster_axis=0,
+        **axis_kwargs,
     )
     ttnn.synchronize_device(mesh_device)
     return ttnn.to_torch(combined, mesh_composer=ttnn.ConcatMeshToTensor(mesh_device, dim=0)).reshape(
@@ -110,7 +110,8 @@ def _round_trip(mesh_device, x, indices, capacity):
     ],
     indirect=True,
 )
-def test_dispatch_combine_local(mesh_device, device_params):
+@pytest.mark.parametrize("axis_kwargs", [{}, {"cluster_axis": 0}], ids=["default_axis", "explicit_axis"])
+def test_dispatch_combine_local(mesh_device, device_params, axis_kwargs):
     num_chips = mesh_device.get_num_devices()
     raw = NUM_EXPERTS_PER_TOK * SEQ_LEN
     capacity = (raw + (ttnn.TILE_SIZE - 1) * NUM_ROUTED_EXPERTS + ttnn.TILE_SIZE - 1) // ttnn.TILE_SIZE * ttnn.TILE_SIZE
@@ -121,7 +122,7 @@ def test_dispatch_combine_local(mesh_device, device_params):
         scores = torch.rand(num_chips, SEQ_LEN, NUM_ROUTED_EXPERTS, generator=generator)
         indices = scores.topk(NUM_EXPERTS_PER_TOK, dim=-1).indices.to(torch.int32)
 
-        y = _round_trip(mesh_device, x, indices, capacity)
+        y = _round_trip(mesh_device, x, indices, capacity, axis_kwargs)
         expected = x.unsqueeze(2).expand(-1, -1, NUM_EXPERTS_PER_TOK, -1)
         assert torch.equal(y, expected), f"local round trip mismatch on call {seed}"
 

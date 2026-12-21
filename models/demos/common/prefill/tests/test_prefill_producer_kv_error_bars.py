@@ -135,7 +135,7 @@ def mla_slot(tmp_path, monkeypatch):
         return device[layer][start:read_len], torch.ones(read_len - start, dtype=torch.bool)
 
     adapter = SimpleNamespace(
-        name="deepseek_v3_d_p",
+        name="dense_mla",
         model_config=SimpleNamespace(KV_LORA_RANK=KV_LORA, QK_ROPE_HEAD_DIM=ROPE),
         kv_pe_interleave=True,
     )
