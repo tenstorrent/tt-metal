@@ -94,7 +94,7 @@ std::tuple<Tensor, Tensor> fast_reduce_nc_split(
         compute_kernel_config,
         tt::tt_metal::MathFidelity::HiFi4,
         /*default_approx_mode=*/true,
-        /*default_fp32_acc=*/input.dtype() == tt::tt_metal::DataType::FLOAT32);
+        /*default_fp32_acc=*/true);
     auto outputs =
         ttnn::prim::fast_reduce_nc_split(input, dim, split_output_width, memory_config, config, sub_core_grids);
     return {outputs.at(0), outputs.at(1)};

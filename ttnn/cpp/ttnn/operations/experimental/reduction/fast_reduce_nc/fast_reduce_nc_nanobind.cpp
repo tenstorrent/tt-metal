@@ -47,7 +47,7 @@ void bind_fast_reduce_nc(nb::module_& mod) {
         mod,
         "Reduce rank-4 interleaved TILE input along dim 0 or 1, writing two tile-aligned channel outputs in one "
         "dispatch. sub_core_grids: the cores the program may run on, e.g. one sub-device's (default: every worker "
-        "core).",
+        "core). Without compute_kernel_config, every input dtype accumulates in fp32 (fp32_dest_acc_en).",
         &ttnn::experimental::reduction::fast_reduce_nc_split,
         nb::arg("input").noconvert(),
         nb::kw_only(),
