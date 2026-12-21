@@ -185,11 +185,12 @@ void for_each_direction_step_and_pass(const RingSetup& ring, Launch&& launch) {
         for (uint32_t step = 1; step < ring.ring_size; ++step) {
             std::vector<ttnn::Tensor> keep_alive;
             for (uint32_t pass = 0; pass < 2; ++pass) {
-                SCOPED_TRACE(fmt::format(
-                    "direction {} step {} pass {}",
-                    direction == RingShiftDirection::Backward ? "Backward" : "Forward",
-                    step,
-                    pass));
+                SCOPED_TRACE(
+                    fmt::format(
+                        "direction {} step {} pass {}",
+                        direction == RingShiftDirection::Backward ? "Backward" : "Forward",
+                        step,
+                        pass));
                 launch(
                     direction,
                     step,
@@ -235,6 +236,14 @@ void keep(std::vector<ttnn::Tensor>& keep_alive, const ttml::metal::RingSDPABwCh
     keep_alive.insert(keep_alive.end(), {c.intermediates, c.grad_query, c.grad_key, c.grad_value});
 }
 
+ttml::metal::ops::ring_sdpa_bw::q::RingSDPABwQChunk query_chunk(const ttml::metal::RingSDPABwChunk& c) {
+    return {c.grad_output, c.attn_output, c.query, c.key, c.value, c.intermediates, c.grad_query};
+}
+
+ttml::metal::ops::ring_sdpa_bw::kv::RingSDPABwKVChunk kv_chunk(const ttml::metal::RingSDPABwChunk& c) {
+    return {c.grad_output, c.query, c.key, c.value, c.intermediates, c.grad_key, c.grad_value};
+}
+
 }  // namespace
 
 TEST_F(SystemMeshRingSDPAChunkTest, ZigZagForwardWritesAssignedSubRangePerDevice) {
@@ -277,12 +286,12 @@ TEST_F(SystemMeshRingSDPAChunkTest, ZigZagForwardWritesAssignedSubRangePerDevice
                         xt::view(out_host[dev], xt::all(), xt::all(), xt::range(0, half), xt::all());
                     const xt::xarray<float> out_second =
                         xt::view(out_host[dev], xt::all(), xt::all(), xt::range(half, kC), xt::all());
-                    const xt::xarray<float> lse_first =
-                        xt::view(lse_column(inter_host[dev]), xt::all(), xt::all(), xt::range(0, half));
+                    const xt::xarray<float> inter_first =
+                        xt::view(inter_host[dev], xt::all(), xt::all(), xt::range(0, half), xt::all());
                     const xt::xarray<float> lse_second =
                         xt::view(lse_column(inter_host[dev]), xt::all(), xt::all(), xt::range(half, kC));
                     EXPECT_TRUE(all_equal(out_first, kSentinel)) << "chunk 1 overwrote [0, half) output";
-                    EXPECT_TRUE(all_equal(lse_first, kNegInf)) << "chunk 1 overwrote [0, half) intermediates";
+                    EXPECT_TRUE(all_equal(inter_first, kNegInf)) << "chunk 1 overwrote [0, half) intermediates";
                     EXPECT_LT(relative_l2(out_second, d.fw_c1.output), kForwardRelTol);
                     EXPECT_TRUE(lse_close(lse_second, d.fw_c1.lse));
                 }
@@ -388,7 +397,7 @@ TEST_F(SystemMeshRingSDPAChunkTest, ContiguousCausalSkippedDevicesKeepCallerOutp
                     EXPECT_LT(relative_l2(dv_host[dev], d.bw_full.dv), kBackwardRelTol);
                 } else {
                     EXPECT_TRUE(all_equal(out_host[dev], kSentinel));
-                    EXPECT_TRUE(all_equal(lse_column(inter_host[dev]), kNegInf));
+                    EXPECT_TRUE(all_equal(inter_host[dev], kNegInf));
                     EXPECT_TRUE(all_equal(dq_host[dev], kSentinel));
                     EXPECT_TRUE(all_equal(dk_host[dev], kSentinel));
                     EXPECT_TRUE(all_equal(dv_host[dev], kSentinel));
@@ -427,4 +436,120 @@ TEST_F(SystemMeshRingSDPAChunkTest, ValidationRejectsUnsupportedZigZagCalls) {
                 RingLoadBalancing::ZigZag);
         },
         ThrowsMessage<std::runtime_error>(HasSubstr("requires a causal mask")));
+}
+
+TEST_F(SystemMeshRingSDPAChunkTest, RejectsUnequalCausalLengthsAndShortScaler) {
+    const auto ring = ring_setup();
+    const auto data = make_data(4243U);
+    auto fw = upload_fw(data);
+    auto bw = upload_bw(data, data.fw_full.lse);
+    auto* device = &ttml::autograd::ctx().get_device();
+    const auto scaler = [&](uint32_t rows) {
+        constexpr uint32_t heads = kB * kH;
+        return ttml::core::zeros(ttnn::Shape{1, 1, heads * rows, TILE_WIDTH}, device, ttnn::DataType::FLOAT32);
+    };
+    const auto short_scaler = scaler(kC / 2);
+    constexpr auto causal = AttentionMaskType::Causal;
+    EXPECT_THAT(
+        [&] {
+            ttnn::prim::ttml_ring_sdpa_bw_kv(
+                kv_chunk(bw),
+                short_scaler,
+                ring.ring_size,
+                ring.ring_axis,
+                1U,
+                causal,
+                RingShiftDirection::Backward,
+                RingLoadBalancing::ZigZag);
+        },
+        ThrowsMessage<std::runtime_error>(HasSubstr("U scaler shape")));
+
+    // The causal diagonal and the zig-zag split both require equal full Q and K/V lengths.
+    const ttnn::Shape short_shape{kB, kG, kC / 2, kD};
+    fw.key = ttml::core::zeros(short_shape, device);
+    fw.value = ttml::core::zeros(short_shape, device);
+    bw.key = fw.key;
+    bw.value = fw.value;
+    bw.grad_key = ttml::core::zeros(short_shape, device);
+    bw.grad_value = ttml::core::zeros(short_shape, device);
+    const auto full_scaler = scaler(kC);
+    const auto mismatch = ThrowsMessage<std::runtime_error>(HasSubstr("sequence lengths must match"));
+    constexpr auto direction = RingShiftDirection::Backward;
+    const auto expect_mismatch = [&](uint32_t step, RingLoadBalancing mode) {
+        SCOPED_TRACE(step);
+        EXPECT_THAT(
+            [&] { ttml::metal::ring_sdpa_fw(fw, ring.ring_size, ring.ring_axis, step, causal, direction, mode); },
+            mismatch);
+        EXPECT_THAT(
+            [&] {
+                ttnn::prim::ttml_ring_sdpa_bw_q(
+                    query_chunk(bw), ring.ring_size, ring.ring_axis, step, causal, direction, mode);
+            },
+            mismatch);
+        EXPECT_THAT(
+            [&] {
+                ttnn::prim::ttml_ring_sdpa_bw_kv(
+                    kv_chunk(bw), full_scaler, ring.ring_size, ring.ring_axis, step, causal, direction, mode);
+            },
+            mismatch);
+    };
+    expect_mismatch(0U, RingLoadBalancing::None);
+    expect_mismatch(1U, RingLoadBalancing::ZigZag);
+}
+
+TEST_F(SystemMeshRingSDPAChunkTest, CallerBuffersKeepTheirTopologyOnCacheMissAndHit) {
+    using tt::tt_metal::distributed::MeshMapperConfig;
+    const auto ring = ring_setup();
+    ttsl::SmallVector<MeshMapperConfig::Placement> placements(ring.mesh_shape.dims(), MeshMapperConfig::Replicate{});
+    placements[ring.ring_axis] = MeshMapperConfig::Shard{2};
+    ttml::autograd::ctx().get_device().clear_program_cache();
+    std::vector<ttnn::Tensor> keep_alive;
+    for (uint32_t pass = 0; pass < 2; ++pass) {
+        SCOPED_TRACE(pass);
+        const CheckedLaunch run_op{pass == 0 ? CacheExpectation::Miss : CacheExpectation::Hit};
+        const auto data = make_data(500U + pass);
+        auto fw = upload_fw(data);
+        auto bw = upload_bw(data, data.fw_full.lse);
+        keep(keep_alive, fw);
+        keep(keep_alive, bw);
+
+        // Inputs are sequence-sharded, but the caller's preallocated outputs are replicated.
+        const auto sharded =
+            tt::tt_metal::TensorTopology(ring.mesh_shape, placements, fw.query.tensor_topology().mesh_coords());
+        for (auto* input :
+             {&fw.query,
+              &fw.key,
+              &fw.value,
+              &bw.grad_output,
+              &bw.attn_output,
+              &bw.query,
+              &bw.key,
+              &bw.value,
+              &bw.intermediates}) {
+            input->update_tensor_topology(sharded);
+        }
+        const auto replicated = fw.output.tensor_topology();
+        ASSERT_NE(replicated, sharded);
+        constexpr auto mask = AttentionMaskType::Causal;
+        constexpr auto direction = RingShiftDirection::Backward;
+        constexpr auto mode = RingLoadBalancing::ZigZag;
+        run_op([&] { ttml::metal::ring_sdpa_fw(fw, ring.ring_size, ring.ring_axis, 1U, mask, direction, mode); });
+        ttnn::Tensor scaler;
+        run_op([&] {
+            scaler = ttnn::prim::ttml_ring_sdpa_bw_q(
+                         query_chunk(bw), ring.ring_size, ring.ring_axis, 1U, mask, direction, mode)
+                         .u_scaler;
+        });
+        keep_alive.push_back(scaler);
+        run_op([&] {
+            ttnn::prim::ttml_ring_sdpa_bw_kv(
+                kv_chunk(bw), scaler, ring.ring_size, ring.ring_axis, 1U, mask, direction, mode);
+        });
+        EXPECT_EQ(scaler.tensor_topology(), sharded);
+        EXPECT_EQ(fw.output.tensor_topology(), replicated);
+        EXPECT_EQ(fw.intermediates.tensor_topology(), replicated);
+        EXPECT_EQ(bw.grad_query.tensor_topology(), replicated);
+        EXPECT_EQ(bw.grad_key.tensor_topology(), replicated);
+        EXPECT_EQ(bw.grad_value.tensor_topology(), replicated);
+    }
 }
