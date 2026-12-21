@@ -300,7 +300,9 @@ def bench(mesh, T):
                 run(x=data)
                 ttnn.synchronize_device(mesh)
                 reference = snapshot(name)
-                assert all(not torch.equal(reference[0], prev[0]) for prev in references), name
+                # Chip 0 favors the same four experts in both hot cases. Compare full meshes.
+                for prev in references:
+                    assert any(not torch.equal(a, b) for a, b in zip(reference, prev)), name
                 references.append(reference)
                 variants.append(capture(False, data))
         # An odd checkpoint interval samples each variant. End on the original for the Torch check.
