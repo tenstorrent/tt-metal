@@ -210,6 +210,9 @@ inline constexpr std::uint32_t COMPRESSED_CUSTOM_MM_FMTABLE[32] = {
     get_replay_insn_for_combo(0b111'11), // 0b111'11 bfp8 to bfp8 with b
 };
 
+// COMPRESSED_CUSTOM_MM_FMTABLE index: a tile's 3 bits above the previous tile's 2-bit format
+constexpr std::uint32_t COMPRESSED_CUSTOM_MM_META_COMBO_MASK = 0b11111;
+
 // Largest kt_dim _llk_unpack_AB_compressed_custom_mm_ takes; _llk_unpack_AB_compressed_custom_mm_walks_ takes over above
 constexpr std::uint32_t COMPRESSED_CUSTOM_MM_MAX_KT_ONE_WALK = 254;
 
@@ -267,16 +270,16 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     {
         std::uint32_t meta = meta_ptr[i];
 
-        std::uint32_t idx0 = (meta >> 0) & 0b11111;
-        std::uint32_t idx1 = (meta >> 3) & 0b11111;
-        std::uint32_t idx2 = (meta >> 6) & 0b11111;
-        std::uint32_t idx3 = (meta >> 9) & 0b11111;
-        std::uint32_t idx4 = (meta >> 12) & 0b11111;
-        std::uint32_t idx5 = (meta >> 15) & 0b11111;
-        std::uint32_t idx6 = (meta >> 18) & 0b11111;
-        std::uint32_t idx7 = (meta >> 21) & 0b11111;
-        std::uint32_t idx8 = (meta >> 24) & 0b11111;
-        std::uint32_t idx9 = (meta >> 27) & 0b11111;
+        std::uint32_t idx0 = (meta >> 0) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx1 = (meta >> 3) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx2 = (meta >> 6) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx3 = (meta >> 9) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx4 = (meta >> 12) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx5 = (meta >> 15) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx6 = (meta >> 18) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx7 = (meta >> 21) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx8 = (meta >> 24) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+        std::uint32_t idx9 = (meta >> 27) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
 
         TT_INSN(COMPRESSED_CUSTOM_MM_FMTABLE[idx0]);
         TT_INSN(COMPRESSED_CUSTOM_MM_FMTABLE[idx1]);
@@ -292,7 +295,7 @@ inline void _llk_unpack_AB_compressed_custom_mm_(
     std::uint32_t meta = meta_ptr[full_iters];
     for (std::uint32_t i = 0; i < rem_iters; ++i)
     {
-        std::uint32_t idx0 = (meta >> 0) & 0b11111;
+        std::uint32_t idx0 = (meta >> 0) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
         TT_INSN(COMPRESSED_CUSTOM_MM_FMTABLE[idx0]);
         meta >>= 3;
     }
@@ -350,15 +353,13 @@ inline void _llk_unpack_AB_compressed_custom_mm_walks_(
 
     constexpr std::uint32_t tiles_per_meta_word = 10;
     constexpr std::uint32_t meta_bits_per_tile  = 3;
-    // COMPRESSED_CUSTOM_MM_FMTABLE index: a tile's 3 bits above the previous tile's 2-bit format
-    constexpr std::uint32_t meta_combo_mask = 0b11111;
 
     // Issue the unpacks of num_tiles consecutive tiles of one metadata word; the first tile is in the low bits of meta
     const auto issue_tiles = [](std::uint32_t meta, const std::uint32_t num_tiles)
     {
         for (std::uint32_t i = 0; i < num_tiles; ++i)
         {
-            TT_INSN(COMPRESSED_CUSTOM_MM_FMTABLE[meta & meta_combo_mask]);
+            TT_INSN(COMPRESSED_CUSTOM_MM_FMTABLE[meta & COMPRESSED_CUSTOM_MM_META_COMBO_MASK]);
             meta >>= meta_bits_per_tile;
         }
     };
@@ -415,16 +416,16 @@ inline void _llk_unpack_AB_compressed_custom_mm_walks_(
         {
             const std::uint32_t meta = *meta_ptr;
 
-            const std::uint32_t idx0 = (meta >> 0) & meta_combo_mask;
-            const std::uint32_t idx1 = (meta >> 3) & meta_combo_mask;
-            const std::uint32_t idx2 = (meta >> 6) & meta_combo_mask;
-            const std::uint32_t idx3 = (meta >> 9) & meta_combo_mask;
-            const std::uint32_t idx4 = (meta >> 12) & meta_combo_mask;
-            const std::uint32_t idx5 = (meta >> 15) & meta_combo_mask;
-            const std::uint32_t idx6 = (meta >> 18) & meta_combo_mask;
-            const std::uint32_t idx7 = (meta >> 21) & meta_combo_mask;
-            const std::uint32_t idx8 = (meta >> 24) & meta_combo_mask;
-            const std::uint32_t idx9 = (meta >> 27) & meta_combo_mask;
+            const std::uint32_t idx0 = (meta >> 0) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx1 = (meta >> 3) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx2 = (meta >> 6) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx3 = (meta >> 9) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx4 = (meta >> 12) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx5 = (meta >> 15) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx6 = (meta >> 18) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx7 = (meta >> 21) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx8 = (meta >> 24) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
+            const std::uint32_t idx9 = (meta >> 27) & COMPRESSED_CUSTOM_MM_META_COMBO_MASK;
 
             TT_INSN(COMPRESSED_CUSTOM_MM_FMTABLE[idx0]);
             TT_INSN(COMPRESSED_CUSTOM_MM_FMTABLE[idx1]);
