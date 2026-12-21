@@ -21,6 +21,21 @@ if TYPE_CHECKING:
 
 _R_co = TypeVar("_R_co", covariant=True)
 
+# The device params get_device_params may return; leave one out to keep the opener's default.
+DEVICE_PARAM_KEYS = (
+    "l1_small_size",
+    "trace_region_size",  # absent: the fixture picks the SKU's trace budget when it knows one
+    "worker_l1_size",
+    "num_command_queues",
+    "dispatch_core_axis",
+    "dispatch_core_type",
+    "fabric_config",  # set by fabric_params
+    "fabric_router_config",  # set by fabric_params
+    "fabric_tensix_config",
+    "reliability_mode",
+    "fabric_manager",
+)
+
 # The fabric each CCL topology runs on.
 _FABRICS = {ttnn.Topology.Linear: ttnn.FabricConfig.FABRIC_1D, ttnn.Topology.Ring: ttnn.FabricConfig.FABRIC_1D_RING}
 
@@ -58,7 +73,10 @@ class PipelineAPIMixin:
 
     @classmethod
     def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None) -> dict:
-        """The settings to open this shape's mesh with; `pipeline_config` None means this shape's preset."""
+        """The settings to open this shape's mesh with; `pipeline_config` None means this shape's preset.
+
+        Returns only the DEVICE_PARAM_KEYS the pipeline sets.
+        """
         raise NotImplementedError(f"{cls.__name__} must define get_device_params")
 
     @cached_property
