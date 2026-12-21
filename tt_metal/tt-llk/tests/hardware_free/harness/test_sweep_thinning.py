@@ -88,6 +88,53 @@ def test_documented(c):
     pass
 '''
 
+# The final binding of pytestmark decides what the module carries: a mark that a later assignment replaces is gone, one that an augmented
+# assignment extends is kept, and an alias rebound before it is read no longer carries the mark.
+REPLACED_MARK = """import pytest
+
+pytestmark = pytest.mark.llk_sweep
+pytestmark = []
+
+
+@pytest.mark.parametrize("d", range(2))
+def test_replaced(d):
+    pass
+"""
+
+REPLACED_ALIAS = """import pytest
+
+STUDY = pytest.mark.llk_sweep
+STUDY = []
+pytestmark = STUDY
+
+
+@pytest.mark.parametrize("e", range(3))
+def test_rebound_alias(e):
+    pass
+"""
+
+EXTENDED_MARK = """import pytest
+
+pytestmark = pytest.mark.llk_sweep
+pytestmark += [pytest.mark.skipif(False, reason="never")]
+
+
+@pytest.mark.parametrize("f", range(2))
+def test_extended(f):
+    pass
+"""
+
+LATE_MARK = """import pytest
+
+pytestmark = []
+pytestmark = [pytest.mark.llk_sweep]
+
+
+@pytest.mark.parametrize("g", range(2))
+def test_late(g):
+    pass
+"""
+
 
 @pytest.fixture(scope="module")
 def study_dir(tmp_path_factory):
@@ -103,6 +150,16 @@ def form_dir(tmp_path_factory):
     (d / "test_list_mark.py").write_text(LIST_MARK)
     (d / "test_alias_mark.py").write_text(ALIAS_MARK)
     (d / "test_docstring_only.py").write_text(DOCSTRING_ONLY)
+    return d
+
+
+@pytest.fixture(scope="module")
+def rebind_dir(tmp_path_factory):
+    d = tmp_path_factory.mktemp("rebind")
+    (d / "test_replaced_mark.py").write_text(REPLACED_MARK)
+    (d / "test_replaced_alias.py").write_text(REPLACED_ALIAS)
+    (d / "test_extended_mark.py").write_text(EXTENDED_MARK)
+    (d / "test_late_mark.py").write_text(LATE_MARK)
     return d
 
 
@@ -301,3 +358,14 @@ def test_a_module_mark_in_a_list_or_alias_is_read_but_a_docstring_is_not(form_di
 def test_a_named_list_or_alias_marked_module_is_not_thinned_to_nothing(form_dir):
     named = counts(form_dir / "test_list_mark.py", form_dir / "test_alias_mark.py")
     assert (named["test_listed"], named["test_aliased"]) == (3, 2)
+
+
+def test_a_module_mark_that_a_later_assignment_replaces_is_not_a_study(rebind_dir):
+    # The final pytestmark decides: a replaced mark or a rebound alias leaves a plain module, a mark that is extended or assigned late a study.
+    assert counts(rebind_dir) == {
+        "test_sweep": 0,
+        "test_plain": 0,
+        "test_module_sweep": 0,
+        "test_replaced": 2,
+        "test_rebound_alias": 3,
+    }

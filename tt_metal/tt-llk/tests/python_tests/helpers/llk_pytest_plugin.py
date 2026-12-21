@@ -851,7 +851,7 @@ def _in_node_list(config, path) -> bool:
 
 
 def _is_sweep_module(path) -> bool:
-    """Whether the file sets a top-level pytestmark that carries llk_sweep, directly or through a name bound to it.
+    """Whether the file's top-level pytestmark, as finally bound, carries llk_sweep, directly or through a name bound to it.
 
     The file is parsed, not imported: the sweep modules' parametrization alone costs GBs per xdist worker. A docstring or a comment
     that spells the assignment does not count, a list such as `pytestmark = [skip_for_wormhole, pytest.mark.llk_sweep]` does.
@@ -873,16 +873,18 @@ def _is_sweep_module(path) -> bool:
             for node in ast.walk(value)
         )
 
+    # The final binding decides, as it does when pytest imports the module: a plain assignment that does not carry the mark replaces
+    # (clears) what the name held, an augmented one only adds to it.
     marked = set()
     for node in tree.body:
         if isinstance(node, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and node.value:
             targets = node.targets if isinstance(node, ast.Assign) else [node.target]
             names = {t.id for t in targets if isinstance(t, ast.Name)}
             if carries(node.value, marked):
-                if "pytestmark" in names:
-                    return True
                 marked |= names
-    return False
+            elif not isinstance(node, ast.AugAssign):
+                marked -= names
+    return "pytestmark" in marked
 
 
 def _statically_skipped(definition) -> bool:
@@ -1032,6 +1034,9 @@ def _thin_sweep(config, items):
     """Tests marked llk_sweep (study sweeps) run only with LLK_SWEEP_ALL=1, with LLK_SWEEP_STRIDE=n (one id in n, chosen by a hash of
     the node id), or when named: a test id on the command line or in --node-list, or a plain file argument for a module that sets
     pytestmark = pytest.mark.llk_sweep. The perf CI runner (--perf-splits) leaves them out, named or not.
+
+    On that runner a module's perf_gate_keep(params) -> bool also turns down the ids it returns False for, marked or not (the Blackhole
+    matmul perf sweeps, helpers/matmul_prod_census.py). LLK_SWEEP_ALL=1 keeps every id, the gate's included.
     """
     if os.environ.get("LLK_SWEEP_ALL") == "1":
         return
@@ -1064,7 +1069,14 @@ def _thin_sweep(config, items):
 
     kept, dropped = [], []
     for item in items:
-        if not thinned(item) or (
+        gate = getattr(item.module, "perf_gate_keep", None) if perf_run else None
+        if (
+            gate is not None
+            and hasattr(item, "callspec")
+            and not gate(item.callspec.params)
+        ):
+            dropped.append(item)
+        elif not thinned(item) or (
             stride and zlib.crc32(item.nodeid.encode()) % stride == 0
         ):
             kept.append(item)
