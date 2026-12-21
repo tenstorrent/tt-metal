@@ -206,6 +206,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::tensor_shape_from_num_faces(FACE_R_DIM, num_faces), L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
     _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+    // The packer reads Dest from its first section on, whichever section the program before left it at.
+    _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
     _llk_pack_matmul_init_(bfd_pack, rt_block, CT_DIM, 1 /*num_subblocks_c_dim*/);
 
     for (std::uint32_t block = 0; block < num_blocks; block++)
