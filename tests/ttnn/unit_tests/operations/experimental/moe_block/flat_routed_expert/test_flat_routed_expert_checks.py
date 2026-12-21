@@ -274,8 +274,10 @@ def test_flat_expert_weight_reads(device):
         (4096, 2560, 8, 256, False, 5, 2, 2),
         (4096, 3584, 8, 256, False, 7, 2, 1),
         (5120, 2304, 12, 384, False, 6, 2, 2),
-        (3584, 3072, 28, 896, False, 8, 1, 1),
-        (6144, 6144, 4, 128, False, 8, 2, 1),
+        (3584, 3072, 28, 896, False, 8, 2, 1),
+        (6144, 3072, 16, 128, False, 8, 2, 1),
+        (7168, 5120, 12, 384, False, 8, 2, 1),
+        (6144, 6144, 4, 128, False, 8, 4, 1),
     ):
         plan = weights_py.moe_block_utils.flat_routed_expert_plan(
             device,

@@ -62,6 +62,7 @@ constexpr uint32_t kRowPassMaxPairs = 2;
 constexpr uint32_t kDstFp32FullSyncTiles = 8;
 constexpr uint32_t kMinReadersPerBankForOneRead = 7;
 constexpr std::array<uint32_t, 2> kGateUpReadPieceSplits = {4, 2};
+constexpr uint32_t kMinGateUpReadPieceBytes = 6 * 1024;
 // x super-blocks: the most K tiles of 32 / 16 / 8 that divide H (set with the op: 32 tiles, 1024 columns, is one
 // feeder read segment of 2 KB a row).
 constexpr std::array<uint32_t, 3> kSuperBlockTiles = {32, 16, 8};
@@ -699,11 +700,10 @@ FlatRoutedExpertPlan make_plan(
     // With many readers per bank, a second request can delay down. With fewer, it helps hide DRAM latency.
     // Keep pieces large enough to amortize issuing and retiring them on the X forwarder.
     const bool one_read = p.gate_up_cores_per_weight_slot >= kMinReadersPerBankForOneRead;
-    const uint32_t min_piece_bytes = one_read ? 8 * 1024 : 6 * 1024;
     const uint32_t block_bytes = p.weight_block_tiles * p.weight_tile_bytes;
     p.gate_up_reads_in_flight = one_read ? 1u : 2u;
     for (uint32_t pieces : kGateUpReadPieceSplits) {
-        if (block_bytes / pieces >= min_piece_bytes && p.weight_block_tiles % pieces == 0) {
+        if (block_bytes / pieces >= kMinGateUpReadPieceBytes && p.weight_block_tiles % pieces == 0) {
             p.gate_up_block_pieces = pieces;
             break;
         }

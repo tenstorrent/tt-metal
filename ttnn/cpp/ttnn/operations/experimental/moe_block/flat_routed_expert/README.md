@@ -29,12 +29,14 @@ Every gate/up core reads its own weight blocks from its weight slot's bank (`gat
 (`gate_up_core_reader.cpp`) grants free landing slots by count, the reads fill granted slots in order and publish a landed-blocks
 count the receiver and compute consume.
 
-The planner chooses a request size and a limit on outstanding requests per worker. It counts workers sharing a
-DRAM bank. With seven or more, each worker issues one request at a time to leave bandwidth for down. With fewer
-workers, two requests help hide latency. The planner splits a weight block into four or two equal, tile-aligned
-pieces when each piece is at least 8 KiB (one request in flight) or 6 KiB (two). Otherwise it reads the block whole.
-For example, with eight workers per bank a 9 KiB BFP4 block takes one request and a 17 KiB BFP8 block takes two
-successive requests. The receiver publishes a block only when every piece has landed.
+The number of workers sharing a DRAM bank determines the number of outstanding gate/up reads per worker.
+With seven or more workers, each issues one request at a time to leave bandwidth for down. With fewer workers,
+two requests help hide latency.
+
+The planner tries four equal, tile-aligned pieces per block, then two. Each piece must be at least 6 KiB.
+If neither split fits, the worker reads the whole block. For example, with eight workers per bank, a 9 KiB block
+takes one request and a 13.5 KiB block takes two successive 6.75 KiB requests. The receiver publishes a block
+only when every piece has landed.
 
 There is one weight slot per DRAM bank. Slot r lives in
 bank r and holds that bank's share of every local expert's gate/up weights, so the gate/up core count is a multiple of
