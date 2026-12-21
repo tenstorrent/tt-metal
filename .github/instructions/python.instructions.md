@@ -47,7 +47,7 @@ excludeAgent: "cloud-agent"
 - Tests requiring Tenstorrent hardware must use the appropriate fixture (`device`, `mesh_device`) or a registered mark (e.g. `@pytest.mark.requires_grid_size`)
 - Use `@pytest.fixture` with appropriate scope (`function` for stateful, `session` for expensive one-time setup)
 - Prefer `@pytest.mark.parametrize` over manual for-loops inside tests
-- Nightly-only or slow tests must carry `@pytest.mark.slow` or `@pytest.mark.timeout(N)`
+- Nightly-only or slow tests must be gated by placement in a nightly pipeline YAML, or carry `@pytest.mark.slow` or `@pytest.mark.timeout(N)`
 - Tests must not depend on execution order — each test should be independently runnable
 
 ## Tensor & Device Patterns
