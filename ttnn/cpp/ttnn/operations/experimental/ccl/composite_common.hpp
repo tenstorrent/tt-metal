@@ -51,7 +51,8 @@ ttnn::Tensor composite_reduce_scatter(
 // The returned tensor is relabelled with the all_gather label of `input_tensor` (all_gather_output_topology); a
 // 1-D-mapped Shard gathered along an outer mesh axis is refused there because the pieces interleave. A caller that
 // only uses the result as an intermediate it relabels itself runs this inside a SilenceIntermediateRefusals scope
-// (all_reduce_async).
+// (all_reduce_async). With `runtime_rows`, a tiled gather on dim -2 concatenates with a program that takes the row
+// count at run time, so one program serves every row count.
 ttnn::Tensor composite_all_gather(
     ttnn::Tensor input_tensor,
     int32_t dim,
@@ -60,7 +61,8 @@ ttnn::Tensor composite_all_gather(
     const std::optional<ttnn::MemoryConfig>& memory_config,
     std::optional<tt::tt_metal::SubDeviceId> subdevice_id,
     std::optional<uint32_t> cluster_axis,
-    bool use_l1_small_for_semaphores = false);
+    bool use_l1_small_for_semaphores = false,
+    bool runtime_rows = false);
 
 ttnn::Tensor composite_all_to_all(
     ttnn::Tensor input_tensor,
