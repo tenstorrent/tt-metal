@@ -71,8 +71,8 @@ uint32_t get_pf_type(bool output_is_sharded, const Tensor& tensor) {
     // If the input is interleaved and an entire row of tiles can't fit in a CB at once
     if (!tensor.is_sharded() && num_tiles_per_row > max_tiles_per_cb) {
         // If the output is also interleaved and the tensor is only a single tile high, we can
-        // parallelize the work column wise. Otherwise we have to resort to the single core implementation,
-        // as the current default multi core implementation processes an entire row of tiles at once.
+        // parallelize the work column wise. Otherwise the default multi core implementation can't be used,
+        // as it processes an entire row of tiles at once.
         if (!output_is_sharded && num_tiles_per_col == 1) {
             return 0;
         }
@@ -310,8 +310,15 @@ void UntilizeDeviceOperation::validate_on_program_cache_hit(
 ttsl::hash::hash_t UntilizeDeviceOperation::compute_program_hash(
     const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     if (!row_free_configuration(operation_attributes, tensor_args)) {
+        // The block factory's split depends on the L1 free at dispatch, so key on it: a hit must not
+        // replay a plan sized for other L1.
+        std::optional<ttnn::operations::data_movement::BlockL1Fit> block_fit;
+        if (std::holds_alternative<UntilizeMultiCoreBlockProgramFactory>(
+                select_program_factory(operation_attributes, tensor_args))) {
+            block_fit = UntilizeMultiCoreBlockProgramFactory::block_l1_fit(tensor_args);
+        }
         return ttsl::hash::hash_objects_with_default_seed(
-            ttsl::hash::type_hash<UntilizeDeviceOperation>, operation_attributes, tensor_args);
+            ttsl::hash::type_hash<UntilizeDeviceOperation>, operation_attributes, tensor_args, block_fit);
     }
     return tt::tt_metal::operation::hash_operation<UntilizeDeviceOperation>(
         operation_attributes, ttnn::operations::common::hash_spec_without_rows(tensor_args.input));
@@ -434,6 +441,15 @@ UntilizeDeviceOperation::program_factory_t UntilizeDeviceOperation::select_progr
         return UntilizeMultiCoreParallelizeColumnProgramFactory{};
     }
     if (pf_option == 1) {
+        // get_pf_type only returns 1 for interleaved input, so the block factory (interleaved only) applies
+        // unless the output is sharded, or no block split fits in L1 (very tall tensors on a small grid).
+        // Those two cases still run on a single core.
+        if (!output_is_sharded) {
+            const auto fit = UntilizeMultiCoreBlockProgramFactory::block_l1_fit(tensor_args);
+            if (!fit.limited || fit.sizes.has_value()) {
+                return UntilizeMultiCoreBlockProgramFactory{};
+            }
+        }
         return UntilizeSingleCoreProgramFactory{};
     }
 
