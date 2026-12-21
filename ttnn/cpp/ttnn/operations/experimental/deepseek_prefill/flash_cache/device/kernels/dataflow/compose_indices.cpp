@@ -38,7 +38,8 @@ void kernel_main() {
         }
         uint32_t cached = flash_history::invalid;
         // Read only score blocks touched by the boundary search. A clipped
-        // tie walks the prefix in consecutive blocks. Both zero signs tie.
+        // tie walks the prefix in consecutive blocks. The shared
+        // BF16 comparator flushes both signs of subnormals to zero.
         auto score = [&](uint32_t index) -> uint32_t {
             if (index >= visible) {
                 return flash_history::invalid;
@@ -51,7 +52,7 @@ void kernel_main() {
                 cached = begin;
             }
             const uint32_t bits = block[index - cached];
-            return (bits & 0x7fff) == 0 ? 0 : bits;
+            return (bits & 0x7f80) == 0 ? 0 : bits;
         };
         flash_history::attention_indices(candidates, ids, scratch, bins, score, visible, offset, slot, start, pos, end);
         noc_async_write(dest, output.get_noc_addr(row), 640 * 4);

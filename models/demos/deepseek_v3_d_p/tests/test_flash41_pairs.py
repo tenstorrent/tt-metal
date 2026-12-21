@@ -90,14 +90,19 @@ def test_pair_history(mesh_device):
     # Reuse the compiled selector with new buffers and signed scores. For
     # query 5119 exactly 2560 pairs are visible. Ties must prefer earlier rows.
     row = (torch.arange(10240) % 11 - 5).bfloat16()
-    fresh_scores = ttnn.from_torch(row.expand(1, 1, 160, -1).contiguous(), device=mesh)
+    values = row.expand(1, 1, 160, -1).contiguous()
+    # Shared top-k treats both signs of BF16 zero and subnormals alike.
+    values[0, 0, -2] = torch.tensor([0, -32768, 1, -32767], dtype=torch.int16).view(torch.bfloat16).repeat(2560)
+    fresh_scores = ttnn.from_torch(values, device=mesh)
     fresh_indices = ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     fresh_meta = ttnn.to_device(record(1, 0, 5120), mesh)
     fresh_positions = ttnn.to_device(addresses(0, 5120), mesh)
     entries = mesh.num_program_cache_entries()
     select_pairs(fresh_meta, fresh_scores, fresh_positions, fresh_indices, 2)
     assert entries > 0 and mesh.num_program_cache_entries() == entries
-    selected = read_shards(fresh_indices).reshape(5120, 640)[-1]
+    rows = read_shards(fresh_indices).reshape(5120, 640)
+    assert torch.equal(rows[-2, 128:], 2 * DEPTH + torch.arange(512))
+    selected = rows[-1]
     expected = row[:2560].argsort(descending=True, stable=True)[:512].sort().values
     assert selected[0] == DEPTH + 5120 - 128
     assert torch.equal(selected[128:], 2 * DEPTH + expected)

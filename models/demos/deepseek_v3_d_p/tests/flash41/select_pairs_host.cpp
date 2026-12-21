@@ -22,7 +22,7 @@ int main() {
         std::vector<uint16_t> scores(n);
         for (int trial = 0; trial < 32; ++trial) {
             for (auto& value : scores) {
-                value = trial == 0 ? 0x3f80 : trial == 1 ? random() & 0x8000 : random() & 0xffff;
+                value = trial == 0 ? 0x3f80 : trial == 1 ? random() & 0x807f : random() & 0xffff;
                 if ((value & 0x7f80) == 0x7f80) {
                     value = 0;
                 }
@@ -31,6 +31,9 @@ int main() {
             std::vector<uint32_t> expected(n);
             std::iota(expected.begin(), expected.end(), base);
             auto as_float = [&](uint32_t i) {
+                if ((scores[i - base] & 0x7f80) == 0) {
+                    return 0.0f;
+                }
                 return std::bit_cast<float>(static_cast<uint32_t>(scores[i - base]) << 16);
             };
             std::stable_sort(
