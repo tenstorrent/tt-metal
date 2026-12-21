@@ -34,7 +34,7 @@ class WindowLayout:
     def __post_init__(self):
         if self.placement not in ("paired", "replica", "direct", "sharded"):
             raise ValueError(self.placement)
-        if self.slots < 1 or self.layers < 1 or self.chips != 32 or self.window != 128:
+        if self.slots < 1 or self.layers < 1 or self.chips not in (16, 32) or self.window != 128:
             raise ValueError(f"Unsupported history geometry {self}")
         if self.chunk % (32 * self.chips) or self.chunk < self.window * self.chips:
             raise ValueError("Expected whole 32-row stripes at least as long as the history")
@@ -56,7 +56,7 @@ class WindowLayout:
         if not (0 <= slot < self.slots and 0 <= layer < self.layers):
             raise IndexError((slot, layer))
         if self.placement == "sharded":
-            raise ValueError("A sharded window has one owner per four rows")
+            raise ValueError("A sharded window distributes its rows across the mesh")
         if self.placement == "replica":
             return 0, (slot * self.layers + layer) * self.window
         local, owner = divmod(slot * self.slot_stride + layer, self.chips)
@@ -67,8 +67,9 @@ class WindowLayout:
         size = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
         for pos in range(self.window):
             if self.placement == "sharded":
-                owner, lane = divmod(pos, 4)
-                page = (slot * self.slot_stride + layer) * 4 + lane
+                rows_per_chip = self.window // self.chips
+                owner, lane = divmod(pos, rows_per_chip)
+                page = (slot * self.slot_stride + layer) * rows_per_chip + lane
             else:
                 owner, base = self.entry(slot, layer)
                 page = base + pos

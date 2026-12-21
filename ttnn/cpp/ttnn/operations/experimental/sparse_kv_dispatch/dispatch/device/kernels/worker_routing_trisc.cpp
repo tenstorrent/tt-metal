@@ -225,7 +225,8 @@ struct OriginRouter {
                 if constexpr (sharded_history) {
                     // Preserve the walker's normal row-to-link distribution. Each chip emits only its own four rows.
                     while (history_distance && history_distance < 128 && history_distance <= history_start &&
-                           ((history_start - history_distance) % 128) / 4 != routing_params->owner_index) {
+                           ((history_start - history_distance) % 128) / (128 / chip_count) !=
+                               routing_params->owner_index) {
                         history_distance += walker_count;
                     }
                 }

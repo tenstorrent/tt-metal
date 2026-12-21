@@ -4,7 +4,7 @@
 """GLM-5.4 loop pass-2 two-bank sparse MLA (A2-A6) with its window carried across chunks and user slots, on device.
 
 Module level (``TtGlm54LoopMLA``, ``forward(attention=pass2_attention)``), as G2 builds it: two loop layers on one
-8x4 torus-xy mesh, tier-1 MLA weights (``glm_random_mla_weights``, the draw ``glm54_tier1_weights`` makes; layer 2
+4x4 torus-xy mesh, tier-1 MLA weights (``glm_random_mla_weights``, the draw ``glm54_tier1_weights`` makes; layer 2
 owns an indexer here so pass 1 produces a second top-k set). Per chunk:
 
 * pass 1: each layer is a full sparse layer writing its KVPE into its slot's pass-1 rows (bank A) and returning its
@@ -73,14 +73,14 @@ SCALE_REPORTED = 1.0078125
 SENTINEL = 0xFFFFFFFF
 HISTORY_SENTINEL_BYTE = 0xFF  # every history byte: NaN in bf16 and in the FP8 scales
 
-# (slot, start, end) chunks in execution order; every chunk is a 5120-row slab, `end` its real tokens.
+# (slot, start, end) chunks in execution order; every chunk is a 2560-row slab, `end` its real tokens.
 SCHEDULES = {
-    # Slot 0: full chunks then a partial one (boundaries at 5120 and 10240; positions past the workspace span 10240) whose
-    # end 11999 is ragged (not a multiple of the 32-row tile): its last tile is part real rows, part padding.
+    # Slot 0: full chunks then a partial one (boundaries at 2560 and 5120; positions past the workspace span 5120) whose
+    # end 6879 is ragged (not a multiple of the 32-row tile): its last tile is part real rows, part padding.
     # Slot 1: a 96-token chunk, then chunks starting mid-slab (rotated layout, partial carry at 96).
     # Short windows and top-k are in it too: slot 1's 96-token chunk has every row < W, and every first chunk's rows
     # below index_topk have a short top-k.
-    "two_slots": [(0, 0, 5120), (1, 0, 96), (0, 5120, 10240), (1, 96, 5216), (0, 10240, 11999), (1, 5216, 10336)],
+    "two_slots": [(0, 0, 2560), (1, 0, 96), (0, 2560, 5120), (1, 96, 2656), (0, 5120, 6879), (1, 2656, 5216)],
 }
 FORMATS = list(WINDOW_FORMATS)
 
@@ -323,13 +323,13 @@ class _Stage:
 
     def history_rows(self):
         state = self.window
-        raw = striped_cache_to_host(state.history, self.mesh, SP_AXIS).reshape(32, state.layout.history_rows, -1)
+        raw = striped_cache_to_host(state.history, self.mesh, SP_AXIS).reshape(16, state.layout.history_rows, -1)
         slices = []
         for slot in range(NUM_SLOTS):
             for layer in range(len(LOOP_LAYERS)):
                 if state.layout.placement == "sharded":
-                    base = (slot * 2 + layer) * 4
-                    slices.append(raw[:, base : base + 4].reshape(128, -1))
+                    base = (slot * 2 + layer) * 8
+                    slices.append(raw[:, base : base + 8].reshape(128, -1))
                     continue
                 owner, base = state.layout.entry(slot, layer)
                 if state.layout.placement == "replica":
@@ -344,7 +344,7 @@ class _Stage:
     def workspace_chunk(self, start, end):
         flat = striped_cache_to_host(self.window.workspace, self.mesh, SP_AXIS)
         natural = torch.empty_like(flat)
-        natural[:, blockcyclic_positions(32, CHUNK, 2 * CHUNK)] = flat
+        natural[:, blockcyclic_positions(16, CHUNK, 2 * CHUNK)] = flat
         return self.logical(natural[0, start % CHUNK : start % CHUNK + end - start])
 
     def history_input(self, data):
@@ -371,7 +371,7 @@ class _Stage:
         row_bytes = storage.shape[-1] * (1 if storage.dtype == ttnn.fp8_e4m3 else 2)
         state = self.window
         rows = self.history_input(
-            torch.full((1, 1, 32 * state.layout.history_rows, row_bytes), byte, dtype=torch.uint8)
+            torch.full((1, 1, 16 * state.layout.history_rows, row_bytes), byte, dtype=torch.uint8)
         )
         self.reset_history(rows)
         ttnn.deallocate(rows)
@@ -543,7 +543,7 @@ def _check_last_chunk_determinism(stage, chunk, prefix):
 def _windows(n: int, window: int) -> list[slice]:
     """The first `window` rows from each SP shard start of a chunk of n rows, offset 0 included: the chunk's own first
     rows read the window carried from the previous chunk, each later shard's first rows read the previous shard's."""
-    shard = CHUNK // 8
+    shard = CHUNK // 4
     return [slice(s, min(s + window, n)) for s in range(0, n, shard)]
 
 
@@ -799,8 +799,8 @@ def test_direct_history_dispatch(mesh_device):
     stage.poison_window(0xA5)
     assert stage.window.direct
     h = stage.window.history
-    seed = torch.zeros(32, h.shape[2], h.shape[3], dtype=torch.bfloat16)
-    seed[..., 0] = torch.arange(32).unsqueeze(1) + 1
+    seed = torch.zeros(16, h.shape[2], h.shape[3], dtype=torch.bfloat16)
+    seed[..., 0] = torch.arange(16).unsqueeze(1) + 1
     seed[..., 1] = torch.arange(h.shape[2]) % 128
     stage.reset_history(stage.history_input(_byte_rows(seed).reshape(1, 1, -1, 2 * h.shape[3])))
     first, second = (stage.pass2[layer] for layer in LOOP_LAYERS)
@@ -815,7 +815,7 @@ def test_direct_history_dispatch(mesh_device):
     )
     # First SP shard has 32 valid rows left. The next shard's first (padded) query
     # still requests 95 old rows. Slot 0, layer 0 also exercises an on-owner copy.
-    for slot, start, end in [(0, 608, 640), (1, 608, 736), (0, 5088, 5216), (1, 96, 129)]:
+    for slot, start, end in [(0, 608, 640), (1, 608, 736), (0, 2528, 2656), (1, 96, 129)]:
         meta = [replicated_uint32_scalar(mesh_device, v) for v in (slot, start, end)]
         index.start_chunk(meta[1], meta[2])
         joint, _ = index.joint_for(0, topk)
@@ -832,7 +832,7 @@ def test_direct_history_dispatch(mesh_device):
                 old = torch.arange(max(0, start + offset - 127), start)
                 got = pages[ranks[sp, 0, 0, : len(old)]]
                 if stage.window.layout.placement == "sharded":
-                    expected = seed[(old % 128) // 4, slot * 8 + i * 4 + old % 4]
+                    expected = seed[(old % 128) // 8, slot * 16 + i * 8 + old % 8]
                 else:
                     expected = seed[i, slot * 128 + old % 128]
                 assert torch.equal(got, expected), (slot, start, i, chip)

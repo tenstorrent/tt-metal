@@ -514,7 +514,8 @@ struct OriginRows {
                     TensorAccessor(history_args, get_common_arg_val<uint32_t>(DispatchRuntimeArgs::history), row_bytes);
                 // The virtual origin and period are multiples of 128, so the low seven bits are the ring offset.
                 if constexpr (get_named_compile_time_arg_val("sharded_history")) {
-                    return history.get_noc_addr(routing_params->history_entry * 4 + local % 4);
+                    return history.get_noc_addr(
+                        routing_params->history_entry * (128 / chip_count) + local % (128 / chip_count));
                 }
                 return history.get_noc_addr((routing_params->history_entry / chip_count) * 128 + (local % 128));
             }

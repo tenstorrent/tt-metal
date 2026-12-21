@@ -120,14 +120,15 @@ void validate_runtime(const SparseKvDispatchParams& p, const SparseKvDispatchInp
         const auto& w = *t.workspace;
         const auto slots = t.input_tensor.logical_shape()[0] / p.batch_slot_num_layers;
         const uint64_t entries = static_cast<uint64_t>(slots) * p.history_layers;
+        const uint32_t chips = mesh_device->shape().mesh_size();
         TT_FATAL(
-            mesh_device->shape().mesh_size() == 32 && entries <= UINT32_MAX / 128 && p.stripe_chunk >= 128 &&
+            (chips == 16 || chips == 32) && entries <= UINT32_MAX / 128 && p.stripe_chunk >= 128 &&
                 w.logical_shape()[2] == 2 * p.stripe_chunk && h.buffer() && h.device() == mesh_device &&
-                ttnn::operations::ccl::common::tensor_dim_shard_factor(h, 2) == 32 && h.logical_shape().rank() == 4 &&
-                h.logical_shape()[0] == 1 && h.logical_shape()[1] == 1 &&
-                h.logical_shape()[2] == (entries + 31) / 32 * 128 && h.logical_shape()[3] == w.logical_shape()[3] &&
-                h.layout() == w.layout() && h.dtype() == w.dtype() && h.memory_config() == w.memory_config() &&
-                h.buffer()->num_pages() == h.logical_shape()[2] &&
+                ttnn::operations::ccl::common::tensor_dim_shard_factor(h, 2) == chips &&
+                h.logical_shape().rank() == 4 && h.logical_shape()[0] == 1 && h.logical_shape()[1] == 1 &&
+                h.logical_shape()[2] == (entries + chips - 1) / chips * 128 &&
+                h.logical_shape()[3] == w.logical_shape()[3] && h.layout() == w.layout() && h.dtype() == w.dtype() &&
+                h.memory_config() == w.memory_config() && h.buffer()->num_pages() == h.logical_shape()[2] &&
                 h.buffer()->aligned_page_size() == w.buffer()->aligned_page_size(),
             "Expected packed 128-row histories and a two-chunk workspace");
         TT_FATAL(

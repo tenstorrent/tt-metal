@@ -31,7 +31,12 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import init_mla_kv_cache
 
 
 def test_window_layout(expect_error):
-    layout = WindowLayout(33, 28, CHUNK)
+    layout = WindowLayout(33, 28, 5120)
+    half = WindowLayout(33, 28, CHUNK, 16)
+    assert half.history_rows == 8448
+    assert half.entry(0, 15) == (15, 0)
+    assert half.entry(0, 16) == (0, 128)
+    assert half.entry(1, 27) == (11, 384)
     assert layout.history_rows == 4224
     for slot in range(layout.slots):
         for layer in range(layout.layers):
@@ -39,7 +44,7 @@ def test_window_layout(expect_error):
     for slot, layer in [(-1, 0), (33, 0), (0, -1), (0, 28)]:
         with expect_error(IndexError, str(layer)):
             layout.entry(slot, layer)
-    for args in [(0, 28, CHUNK), (1, 0, CHUNK), (1, 28, CHUNK, 16), (1, 28, CHUNK, 32, 64)]:
+    for args in [(0, 28, CHUNK), (1, 0, CHUNK), (1, 28, CHUNK, 8), (1, 28, CHUNK, 32, 64)]:
         with expect_error(ValueError, "Unsupported history geometry"):
             WindowLayout(*args)
     for chunk in (1024, CHUNK - 32):
@@ -89,18 +94,18 @@ def test_history_transfer(mesh_device, expect_error):
         (0, 0, 0, 96),
         (1, 0, 0, CHUNK),
         (32, 27, 0, CHUNK),
-        (0, 0, 96, 5216),
-        (1, 0, CHUNK, 5184),
-        (32, 27, CHUNK, 5247),
-        (0, 0, 5216, 5345),
+        (0, 0, 96, 2656),
+        (1, 0, CHUNK, 2624),
+        (32, 27, CHUNK, 2687),
+        (0, 0, 2656, 2785),
         (0, 0, 0, 1),  # Reuse after wrap and clear all stale rows.
-        (0, 0, 0, 4064),
-        (0, 0, 4064, 9184),
-        (0, 0, 9184, 10208),
-        (0, 0, 10208, 15328),
-        (0, 0, 15328, 15359),
-        (1, 27, 5184, 5344),  # two remote senders to owner 27
-        (1, 0, 5344, 5472),
+        (0, 0, 0, 2016),
+        (0, 0, 2016, 4576),
+        (0, 0, 4576, 5088),
+        (0, 0, 5088, 7648),
+        (0, 0, 7648, 7679),
+        (1, 27, 2624, 2784),  # two remote senders to owner 11
+        (1, 0, 2784, 2912),
     ]:
         meta = [replicated_uint32_scalar(mesh, v) for v in (slot, s, e)] + [None]
         owner, base = state.layout.entry(slot, layer)
@@ -124,7 +129,7 @@ def test_history_transfer(mesh_device, expect_error):
     prev = fresh[1:]
     save = [replicated_uint32_scalar(mesh, v) for v in (1, s, e)]
     restore = [replicated_uint32_scalar(mesh, v) for v in (1, e, e + 32)]
-    patterns = torch.randint(256, (9, 32, 160, 656), generator=torch.Generator().manual_seed(54321), dtype=torch.uint8)
+    patterns = torch.randint(256, (9, 16, 160, 656), generator=torch.Generator().manual_seed(54321), dtype=torch.uint8)
     tensors = []
     for pattern in patterns:
         rows = ttnn.from_torch(
@@ -152,13 +157,13 @@ def test_history_transfer(mesh_device, expect_error):
     # Capture once. Vary slots on the same owner and check every unselected entry, including padding.
     with expect_error(IndexError, "28"):
         state.transfer(save, 27, mode.SAVE_RESTORE)
-    for layer in (0, 3, 26):
+    for layer in (0, 15, 26):
         meta = [replicated_uint32_scalar(mesh, v) for v in (0, 0, 0)]
         owner, base = state.layout.entry(0, layer + 1)
         expected[owner, base : base + 128].zero_()
         with TracedStep(mesh, lambda: state.save(meta, layer, prepare_next=True)) as traced:
             traced.capture()
-            for slot, s, e in [(1, 5120, 5344), (32, 5216, 10336), (0, 96, 97), (1, 0, 32), (32, 10208, 10337)]:
+            for slot, s, e in [(1, 2560, 2784), (32, 2656, 5216), (0, 96, 97), (1, 0, 32), (32, 5088, 5217)]:
                 # Seed the successor from a different poisoned workspace.
                 seed = poison()
                 src, pos = state.layout.entry(slot, layer + 1)
@@ -207,7 +212,7 @@ def test_workspace_writer(mesh_device):
         tp_sequence_sharded=True,
     )
     gen = torch.Generator().manual_seed(54)
-    mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=(8, 4), dims=(2, None))
+    mapper = ttnn.ShardTensor2dMesh(mesh, mesh_shape=(4, 4), dims=(2, None))
     values = tuple(
         ttnn.from_torch(
             torch.randn(1, 1, CHUNK, d, generator=gen, dtype=torch.bfloat16),
@@ -365,7 +370,7 @@ def test_history_determinism(mesh_device, fmt):
                 first_layer=0,
                 num_read_layers=1,
                 num_layers=1,
-                chunk_size_global=32 * cache.shape[2],
+                chunk_size_global=16 * cache.shape[2],
                 cluster_axis=0,
                 tp_axis=1,
             )
@@ -385,7 +390,7 @@ def test_history_determinism(mesh_device, fmt):
 @pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh")
 @pytest.mark.timeout(300)
 def test_history_scatter(mesh_device, monkeypatch):
-    """One trace, including a split sender, partial four-row groups, a wrap and a reused slot."""
+    """One trace, including a split sender, partial eight-row groups, a wrap and a reused slot."""
     monkeypatch.setenv("TT_GLM54_HISTORY", "sharded")
     state = window_state(mesh_device, slots=2)
     reset_rows(state.history, seeded_rows(state.history, 201))
@@ -394,16 +399,16 @@ def test_history_scatter(mesh_device, monkeypatch):
     layer = 27
     with TracedStep(mesh_device, lambda: state.save(meta, layer, False)) as trace:
         trace.capture()
-        expected[:, 108:112] = 0
+        expected[:, 216:224] = 0
         for seed, (slot, start, end) in enumerate(
             [
-                (0, 0, 5120),
+                (0, 0, 2560),
                 (1, 0, 96),
-                (0, 5120, 5184),
-                (0, 5184, 5344),
-                (1, 96, 5216),
-                (0, 5344, 5471),
-                (1, 5216, 5345),
+                (0, 2560, 2624),
+                (0, 2624, 2784),
+                (1, 96, 2656),
+                (0, 2784, 2911),
+                (1, 2656, 2785),
                 (0, 0, 1),
                 (1, 0, 128),
                 (1, 128, 259),
@@ -414,10 +419,10 @@ def test_history_scatter(mesh_device, monkeypatch):
             for target, v in zip(meta, (slot, start, end), strict=True):
                 ttnn.copy(replicated_uint32_scalar(mesh_device, v), target)
             trace.replay()
-            base = slot * 112 + layer * 4
+            base = slot * 224 + layer * 8
             if not start:
-                expected[:, base : base + 4] = 0
+                expected[:, base : base + 8] = 0
             pos = torch.arange(max(start, end - 128), end)
-            expected[pos % 128 // 4, base + pos % 4] = before[workspace_rows(start, pos)]
+            expected[pos % 128 // 8, base + pos % 8] = before[workspace_rows(start, pos)]
             assert torch.equal(expected, cache_bytes(state.history, mesh_device)), (slot, start, end)
             assert torch.equal(before, cache_bytes(state.workspace, mesh_device))

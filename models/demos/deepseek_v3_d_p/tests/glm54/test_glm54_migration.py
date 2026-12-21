@@ -30,7 +30,7 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stage_utils import (
     stage_metadata,
     token_rows,
 )
-from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import cache_bytes, workspace_rows
+from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import cache_bytes, window_mesh_params, workspace_rows
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapter
 
 LAYERS = 106
@@ -403,7 +403,7 @@ def test_glm54_slot_migration(mesh_device, device_params, migration) -> None:
     _exercise(mesh_device, *migration)
 
 
-@_mesh
+@pytest.mark.parametrize("mesh_device,device_params", window_mesh_params(), indirect=True)
 def test_glm54_window_device_addresses(mesh_device, device_params):
     """Check published locations against independent raw history bytes without a KV Manager."""
     from models.demos.deepseek_v3_d_p.tests.glm54.window_test_utils import reset_rows, seeded_rows, window_state
@@ -432,11 +432,13 @@ def test_glm54_window_device_addresses(mesh_device, device_params):
             rows = d.read_dram_umd_batch(uids, [loc.noc_addr for loc in locs], [loc.size_bytes for loc in locs])
             actual = torch.frombuffer(bytearray(rows), dtype=torch.uint8).view(128, -1)
             if window.layout.placement == "sharded":
-                base = slot * 112 + (layer - 54) * 4
-                expected = raw[:, base : base + 4].reshape(128, -1)
+                base = slot * 224 + (layer - 54) * 8
+                expected = raw[:, base : base + 8].reshape(128, -1)
             elif window.layout.placement == "replica":
                 base = (slot * 28 + layer - 54) * 128
                 expected = raw[0, base : base + 128]
             else:
-                expected = raw[layer - 54, slot * 128 : (slot + 1) * 128]
+                expected = raw[
+                    (layer - 54) % 16, (slot * 2 + (layer - 54) // 16) * 128 : (slot * 2 + (layer - 54) // 16 + 1) * 128
+                ]
             assert torch.equal(actual[:, : expected.shape[-1]], expected)

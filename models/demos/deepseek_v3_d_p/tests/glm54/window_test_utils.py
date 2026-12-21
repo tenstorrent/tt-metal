@@ -17,7 +17,7 @@ from models.demos.deepseek_v3_d_p.tt.runners.adapters.glm_5_4 import GLM54Adapte
 from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import striped_cache_to_host
 
-CHUNK = 5120
+CHUNK = 2560
 LIMIT = 1064960
 MAX_POSITIONS = 3 * CHUNK
 
@@ -33,13 +33,13 @@ def window_config(window_format: str, capacity: int = MAX_POSITIONS):
 def window_mesh_params():
     return [
         pytest.param(
-            (8, 4),
+            (4, 4),
             torus_xy_device_params(
                 fabric_payload_size=model_fabric_payload("glm_5_4"),
                 l1_small_size=GLM54Adapter.l1_small_size,
                 trace_region_size=64 * 1024 * 1024,
             ),
-            id="8x4-torus-xy",
+            id="4x4-torus-xy",
         )
     ]
 
@@ -73,12 +73,14 @@ def window_state(mesh, fmt="scaled_fp8", slots=33):
 
 
 def cache_bytes(t, mesh):
-    return striped_cache_to_host(t, mesh, 0).contiguous().view(torch.uint8).reshape(32, t.shape[2], -1)
+    return (
+        striped_cache_to_host(t, mesh, 0).contiguous().view(torch.uint8).reshape(mesh.get_num_devices(), t.shape[2], -1)
+    )
 
 
 def workspace_rows(start, positions):
     r = (start % CHUNK + positions - start) % (2 * CHUNK)
-    return r // 160 % 32, r // CHUNK * 160 + r % 160
+    return r // 160 % 16, r // CHUNK * 160 + r % 160
 
 
 def seeded_rows(storage: ttnn.Tensor, seed: int) -> ttnn.Tensor:

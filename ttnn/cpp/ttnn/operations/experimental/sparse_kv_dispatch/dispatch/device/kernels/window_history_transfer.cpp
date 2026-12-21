@@ -14,7 +14,8 @@ using namespace tt::tt_fabric::linear::experimental;
 using dataflow_kernel_lib::addr_to_l1_ptr;
 
 void kernel_main() {
-    constexpr uint32_t chips = 32, window = 128;
+    constexpr uint32_t chips = get_named_compile_time_arg_val("chips"), window = 128;
+    constexpr uint32_t shard_rows = window / chips;
     constexpr bool paired = get_named_compile_time_arg_val("paired");
     constexpr bool first_save = get_named_compile_time_arg_val("save");
     constexpr uint32_t stripe = get_named_compile_time_arg_val("stripe");
@@ -152,22 +153,25 @@ void kernel_main() {
     const auto transfer = [&](bool save, uint32_t index, uint32_t incoming, uint32_t arrived) {
         constexpr bool sharded = get_named_compile_time_arg_val("sharded");
         const uint32_t owner = index % chips;
-        const uint32_t base = sharded ? index * 4 : index / chips * window;
+        const uint32_t base = sharded ? index * shard_rows : index / chips * window;
         const uint32_t n = save ? std::min(window, end - start) : std::min(window - 1, start);
         const uint32_t first = (save ? end : start) - n;
         // Chunk, stripe, ring and history boundaries are multiples of 32, so
         // both physical spans share the low five bits of the absolute position.
         constexpr uint32_t packet = get_named_compile_time_arg_val("rows_per_packet");
         const auto span = [&](uint32_t i) {
-            return std::min(packet, std::min(n - i, sharded ? 4u - (first + i) % 4u : 32u - (first + i) % 32u));
+            return std::min(
+                packet, std::min(n - i, sharded ? shard_rows - (first + i) % shard_rows : 32u - (first + i) % 32u));
         };
         const uint32_t offset = (start % chunk + 2 * chunk + first - start) % (2 * chunk);
         const auto row = [&](uint32_t i) { return (offset + i) % (2 * chunk); };
         const auto chip = [&](uint32_t i) { return row(i) / stripe % chips; };
         const auto page = [&](uint32_t i) { return row(i) / chunk * stripe + row(i) % stripe; };
-        const auto history = [&](uint32_t i) { return base + (first + i) % (sharded ? 4 : window); };
+        const auto history = [&](uint32_t i) { return base + (first + i) % (sharded ? shard_rows : window); };
         const auto src = [&](uint32_t i) { return save ? chip(i) : owner; };
-        const auto dst = [&](uint32_t i) { return sharded ? ((first + i) % window) / 4 : (save ? owner : chip(i)); };
+        const auto dst = [&](uint32_t i) {
+            return sharded ? ((first + i) % window) / shard_rows : (save ? owner : chip(i));
+        };
         // Without a RESTORE the first partial SAVE also initializes unused rows on slot reuse.
         constexpr bool save_direct = get_named_compile_time_arg_val("save_direct");
         if (!start && (!save || (save_direct && n < window)) && (sharded || me == owner)) {
@@ -175,8 +179,8 @@ void kernel_main() {
                 addr_to_l1_ptr(outgoing)[i] = 0;
             }
             for (uint32_t i = save ? n : 0; i < window; ++i) {
-                if (!sharded || i / 4 == me) {
-                    noc_async_write(outgoing, hist.get_noc_addr(base + (sharded ? i % 4 : i)), stride);
+                if (!sharded || i / shard_rows == me) {
+                    noc_async_write(outgoing, hist.get_noc_addr(base + (sharded ? i % shard_rows : i)), stride);
                 }
             }
             if constexpr (save_direct) {

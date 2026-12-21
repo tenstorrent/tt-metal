@@ -16,7 +16,6 @@
 namespace ttnn::operations::experimental::sparse_kv_dispatch {
 namespace history {
 using namespace tt::tt_metal;
-constexpr uint32_t chips = 32;
 constexpr uint32_t window = 128;
 const CoreCoord core{0, 0};
 
@@ -40,6 +39,7 @@ struct Factory {
 
     static ProgramDescriptor descriptor(const Params& p, const Inputs& t, const MeshCoordinate& coord) {
         auto& mesh = *t.workspace.device();
+        const uint32_t chips = mesh.shape().mesh_size();
         ProgramDescriptor desc;
         KernelDescriptor k;
         k.kernel_source =
@@ -57,6 +57,7 @@ struct Factory {
         }
         const uint32_t stride = t.workspace.buffer()->aligned_page_size();
         k.named_compile_time_args = {
+            {"chips", chips},
             {"save", p.mode != WindowTransfer::RESTORE && p.mode != WindowTransfer::RESTORE_REPLICA},
             {"replica", p.mode == WindowTransfer::SAVE_REPLICA || p.mode == WindowTransfer::RESTORE_REPLICA},
             {"sharded", p.mode == WindowTransfer::SAVE_SHARDED},
@@ -183,6 +184,7 @@ struct Operation {
     }
     static void validate_on_program_cache_hit(const Params& p, const Inputs& t) {
         auto* mesh = t.workspace.device();
+        const uint32_t chips = mesh->shape().mesh_size();
         TT_FATAL(p.layer < p.layers, "Invalid history layer");
         TT_FATAL(p.mode != WindowTransfer::SAVE_RESTORE || p.layer + 1 < p.layers, "Missing successor history");
         TT_FATAL(
@@ -247,10 +249,11 @@ struct Operation {
     static void validate_on_program_cache_miss(const Params& p, const Inputs& t) {
         validate_on_program_cache_hit(p, t);
         const auto& mesh = *t.workspace.device();
+        const uint32_t chips = mesh.shape().mesh_size();
         TT_FATAL(
-            mesh.shape().dims() == 2 && mesh.shape().mesh_size() == chips && p.sp_axis < 2 &&
+            mesh.shape().dims() == 2 && (chips == 16 || chips == 32) && p.sp_axis < 2 &&
                 tt::tt_fabric::is_2d_fabric_config(tt::tt_fabric::GetFabricConfig(mesh)),
-            "Expected 32 chips on a 2D fabric");
+            "Expected 16 or 32 chips on a 2D fabric");
         const auto& w = t.workspace;
         const auto& h = t.history;
         auto stride = w.buffer()->aligned_page_size();
