@@ -85,6 +85,3 @@ class PairSource:
             q, keys, weights, chunk_start_idx=capacity, key_compression_ratio=1
         )
         select_pairs(metadata, scores, positions, self.selected, self.history.slots)
-
-    def extend(self, table):
-        return ttnn.concat([table, self.history.active_kv], dim=2), self.selected
