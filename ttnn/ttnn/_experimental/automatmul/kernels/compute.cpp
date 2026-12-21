@@ -215,6 +215,9 @@ inline void body() {
 #else
     constexpr uint32_t wslot = wblk;
 #endif
+#ifdef AMM_AVO_OWN
+    static_assert(SPILL == 0, "AMM_AVO_OWN: the own shard in place is read by the unspilled (SPILL 0) loop only");
+#endif
 #if defined(AMM_RKO) || defined(AMM_AVO)
     static_assert(SPILL == 0 && !W_RES, "AMM_RKO / AMM_AVO: an unspilled output block over the pipe's relay");
 #ifdef AMM_AVO

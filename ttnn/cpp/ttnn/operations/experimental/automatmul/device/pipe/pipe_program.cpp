@@ -317,8 +317,10 @@ PipePlan plan_pipe(const PipeShape& s) {
             res_cyc = ring ? res_ring : res_dir;
         }
         // GCB10 (PIPE_OWN, A/B hook): the own shard read in place (tt-metal's ring gather borrows the activation's L1 for
-        // it), with availability order or ring order (stream_in1 / RKO), not with GMC's multicast
-        if (s.force_own == 1 && (s.ring_order || p.in1_rko || p.in1_avo) && p.in0_gmc == 0) {
+        // it), with availability order or ring order (stream_in1 / RKO), not with GMC's multicast; an unspilled output
+        // block only (compute's SPILL 1 path reads every K block from the in0 slots; Galaxy 299281: ring32_bf8_spill
+        // and untilize_spill_square read the own slot unfilled with the hook forced)
+        if (s.force_own == 1 && (s.ring_order || p.in1_rko || p.in1_avo) && p.in0_gmc == 0 && p.spill == 0) {
             p.in0_own = 1;
         }
     } else if (s.in0_stream) {
