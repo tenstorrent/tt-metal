@@ -37,6 +37,22 @@ log = logging.getLogger(__name__)
 # Grace period between SIGTERM and SIGKILL when killing a timed-out diag run.
 _TERM_GRACE_SECONDS = 10
 
+# Exit code reported when the runner itself got SIGTERM (Slurm cancel or
+# preemption) while the suite ran. The suite exits only 0 or 1, and a timeout
+# is 137, so this one cannot be confused with a test result.
+EXIT_CANCELLED = 128 + signal.SIGTERM
+
+
+class _Cancelled(Exception):
+    pass
+
+
+def _raise_cancelled(signum, frame):
+    # Later SIGTERMs (docker stop, the client's proxy) must not interrupt the
+    # cancelled run's own reporting.
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    raise _Cancelled()
+
 
 def default_diag_runner() -> Path:
     """Locate diag_runner.py — two levels up from this module
@@ -112,7 +128,8 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
 
     Returns ``(exit_code, combined_console_output, results_dir | None)``. The
     diag tool exits 1 on FAIL and 0 on PASS/WARN; that status is propagated
-    unchanged. A timeout is reported as exit code 137 (SIGKILL).
+    unchanged. A timeout is reported as exit code 137 (SIGKILL), a SIGTERM to
+    this process as ``EXIT_CANCELLED``.
     """
     log.info("Running diag suite: %s", " ".join(cmd))
     log.info("Results dir: %s", results_dir)
@@ -134,9 +151,20 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
         log.error("Failed to start diag suite: %s", exc)
         return 1, f"Failed to start diag suite: {exc}", None
 
+    prev_handler = signal.signal(signal.SIGTERM, _raise_cancelled)
+    cancelled = False
     try:
         output, _ = proc.communicate(timeout=timeout_seconds)
         exit_code = proc.returncode
+    except _Cancelled:
+        cancelled = True
+        log.error("Runner got SIGTERM (job cancelled or preempted); killing the diag suite")
+        _kill_process_group(proc)
+        try:
+            output, _ = proc.communicate(timeout=_TERM_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            output = ""
+        exit_code = EXIT_CANCELLED
     except subprocess.TimeoutExpired:
         elapsed = time.monotonic() - started_at
         log.error(
@@ -151,6 +179,9 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
         except subprocess.TimeoutExpired:
             output = ""
         exit_code = 137
+    finally:
+        if not cancelled:
+            signal.signal(signal.SIGTERM, prev_handler)
 
     return exit_code, output or "", results_dir
 

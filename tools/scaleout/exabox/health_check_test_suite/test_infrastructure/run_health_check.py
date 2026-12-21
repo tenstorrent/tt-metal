@@ -37,7 +37,7 @@ import sys
 import tempfile
 from pathlib import Path
 
-from utils.diag_execution import run_diag_subprocess
+from utils.diag_execution import EXIT_CANCELLED, run_diag_subprocess
 from utils.jira_client import (
     add_comment_to_jira,
     artifact_upload_name,
@@ -451,6 +451,27 @@ def main() -> int:
             )
     else:
         log.warning("No results directory present (diag run may have failed to start)")
+
+    # A cancelled run says nothing about the unit, and the node may already
+    # belong to the next job: record it out of fleet stats, and never ticket it
+    # or reboot it.
+    if exit_code == EXIT_CANCELLED:
+        log.warning("Run cancelled by SIGTERM; recording a discarded row, no JIRA ticket, no self-heal")
+        cancelled_csv = run_csv_analysis(
+            json_report=json_report,
+            node=node,
+            slurm_job_id=slurm_job_id,
+            ticket_key=None,
+            versions=versions,
+            telemetry=telemetry_summary,
+            discard=1,
+            discard_reason="cancelled",
+        )
+        if cancelled_csv and args.upload_sftp and sftp_user and sftp_host:
+            upload_csv_sftp(cancelled_csv, sftp_user, sftp_host, log_dir=log_dir, launch_mode=launch_mode)
+        if args.cleanup and cancelled_csv:
+            remove_path(tempfile.gettempdir(), cancelled_csv)
+        return exit_code
 
     # Don't fail/ticket if nothing actionable remains post-reset (pre-reset and
     # excluded-check FAILs cleared after tt-smi reset).
