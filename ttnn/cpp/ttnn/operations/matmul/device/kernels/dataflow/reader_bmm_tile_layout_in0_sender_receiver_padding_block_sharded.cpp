@@ -37,6 +37,11 @@ void kernel_main() {
     constexpr uint32_t in0_block_h = get_compile_time_arg_val(11);
     constexpr uint32_t batch = get_compile_time_arg_val(12);
     constexpr bool fuse_op = static_cast<bool>(get_compile_time_arg_val(13));
+#ifdef FUSED_OP_SIGNALS_EVERY_SLICE
+    constexpr bool fused_op_signals_every_slice = true;
+#else
+    constexpr bool fused_op_signals_every_slice = false;
+#endif
 
     uint32_t operation_rt_args_idx = 0;
     const uint32_t sender_id = get_arg_val<uint32_t>(static_cast<int>(operation_rt_args_idx++));
@@ -95,7 +100,8 @@ void kernel_main() {
                     // If used fused op, make block_id conform to ordering of tensor slices from all
                     // gather
                     if constexpr (fuse_op) {
-                        block_id = fused_op_receiver.align_to_slice_and_sync(block, sender_id);
+                        block_id =
+                            fused_op_receiver.align_to_slice_and_sync<fused_op_signals_every_slice>(block, sender_id);
                     }
                     // Senders and receivers both select the rotating sender as block_id % num_senders.
                     ASSERT(!in0_mcast_args.rotating || block_id < in0_mcast_args.num_senders);

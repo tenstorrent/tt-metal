@@ -280,6 +280,9 @@ struct MatmulOpReceiver {
         }
     }
 
+    // every_slice_signalled: the all-gather signals this core once per slice in each direction, not only for the
+    // slice this core holds, so the owner waits for its slice's count. Otherwise it gets exactly one signal.
+    template <bool every_slice_signalled = false>
     uint32_t align_to_slice_and_sync(uint32_t block_idx, uint32_t sender_id) {
         ASSERT(this->initialized);
 
@@ -308,8 +311,15 @@ struct MatmulOpReceiver {
 
             // Wait for a semaphore signal to start processing the tensor slice
             if (this->wait_for_op_signal && block_id == sender_id) {
-                uint32_t tensor_slice_cnt = (this->curr_transfer_idx) / this->num_directions;
-                Semaphore<>(this->signal_op_semaphore_ids[this->curr_dir]).wait_min(1);
+                if constexpr (every_slice_signalled) {
+                    // Every slice has arrived once the first pass over the ring is done.
+                    if (this->curr_transfer_idx < this->ring_size) {
+                        uint32_t tensor_slice_cnt = (this->curr_transfer_idx) / this->num_directions;
+                        Semaphore<>(this->signal_op_semaphore_ids[this->curr_dir]).wait_min(tensor_slice_cnt + 1);
+                    }
+                } else {
+                    Semaphore<>(this->signal_op_semaphore_ids[this->curr_dir]).wait_min(1);
+                }
             }
 
             this->curr_transfer_idx++;

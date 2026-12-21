@@ -51,7 +51,9 @@ tt::tt_metal::ProgramDescriptor build_program_descriptor(
     auto tensor_slicer =
         ttnn::ccl::InterleavedRingAllGatherTensorSlicer(input_tensor, all_gather_output_tensor, ag.dim, ring_index);
     bool is_clockwise_direction = true;
-    const uint32_t num_transfers = 4;
+    // The matmul takes the gathered slices alternately from the two ring directions, one slice per direction per
+    // transfer.
+    const uint32_t num_transfers = ag.ring_size / 2;
     const uint32_t weight_tensor_width = weight_tensor.padded_shape()[3] / 32;
 
     ////////////////////////////////////////////////////////

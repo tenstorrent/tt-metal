@@ -77,7 +77,28 @@ void AllGatherMatmulAsyncDeviceOperation::validate_on_program_cache_miss(
         },
         operation_attributes.matmul.program_config.value());  // TODO: migrate this code to use new matmul API.
 
-    if (tensor_args.persistent_output_buffer.has_value()) {
+    const auto* config_2d = std::get_if<operations::matmul::MatmulMultiCoreReuseMultiCastProgramConfig>(
+        &operation_attributes.matmul.program_config.value());
+    const MemoryConfig& gathered_mem_config = tensor_args.persistent_output_buffer.has_value()
+                                                  ? tensor_args.persistent_output_buffer->memory_config()
+                                                  : operation_attributes.all_gather_async_attributes.output_mem_config;
+    const bool block_sharded_2d =
+        config_2d != nullptr && gathered_mem_config.memory_layout() == TensorMemoryLayout::BLOCK_SHARDED;
+    if (block_sharded_2d) {
+        TT_FATAL(
+            gathered_mem_config.shard_spec().has_value(),
+            "AllGatherMatmulAsync requires a shard spec on the block-sharded all-gather output.");
+        const CoreCoord shard_grid = gathered_mem_config.shard_spec()->grid.bounding_box().grid_size();
+        const uint32_t shards_along_k = config_2d->transpose_mcast ? shard_grid.y : shard_grid.x;
+        TT_FATAL(
+            shards_along_k == operation_attributes.all_gather_async_attributes.ring_size,
+            "AllGatherMatmulAsync with the 2D program config and a block-sharded all-gather output requires one shard "
+            "per device along the gathered dim ({} devices), got {} shards.",
+            operation_attributes.all_gather_async_attributes.ring_size,
+            shards_along_k);
+    }
+
+    if (tensor_args.persistent_output_buffer.has_value() && !block_sharded_2d) {
         const auto& all_gather_output_tensor = tensor_args.persistent_output_buffer.value();
         const auto& shard_spec = all_gather_output_tensor.shard_spec();
         if (shard_spec.has_value()) {

@@ -747,6 +747,11 @@ void create_program_mcast_in0_in1_descriptor(
     }
 
     if (in0_block_sharded) {
+        if (fuse_op && fused_op_signaler->is_all_gather()) {
+            // A gathered slice spans every row of in0 shards, so the all-gather signals every in0 core per slice.
+            fused_op_signaler->init_fused_op(desc, &device, CoreRangeSet(all_cores));
+            mm_kernel_in0_sender_sharded_defines["FUSED_OP_SIGNALS_EVERY_SLICE"] = "1";
+        }
         in0_sender_kernel_desc.kernel_source =
             "ttnn/cpp/ttnn/operations/matmul/device/kernels/dataflow/"
             "reader_bmm_tile_layout_in0_sender_receiver_padding_block_sharded.cpp";
@@ -1192,6 +1197,9 @@ void create_program_mcast_in0_in1_descriptor(
         if (in0_block_sharded) {
             std::vector<uint32_t> mm_in0_sender_args{
                 static_cast<uint32_t>(transpose_mcast ? core.y : core.x)};  // sender_id
+            if (fuse_op && fused_op_signaler->is_all_gather()) {
+                fused_op_signaler->push_matmul_fused_op_rt_args(mm_in0_sender_args, false);
+            }
             if (in1_idx < num_blocks_x) {
                 in0_sender_kernel_desc.runtime_args.emplace_back(core, mm_in0_sender_args);
             } else {
