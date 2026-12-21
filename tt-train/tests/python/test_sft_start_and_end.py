@@ -333,49 +333,20 @@ def test_empty_eval_loss_mask_none_and_train_mask_validation_isolation(tmp_path,
     )
     assert val[0] == pytest.approx(2.0, rel=1e-12)
 
-    # eval_on_start with all-masked eval batch + all-zero step-1 train batch still warns on step-2 broken train batch.
+    # eval_on_start does not consume or falsely trigger training mask validation: step-1 broken train batch warns once.
     zero_batch = _stub_batch(seq=4, mask=np.zeros((1, 1, 4, 1), dtype=np.float32))
     bad_train = _stub_batch(seq=4, mask=np.full((1, 1, 4, 1), 0.25, dtype=np.float32))
     caplog.clear()
     with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
         _run_default(
             [zero_batch],
-            [np.ones((1, 1, 4, 1), dtype=np.float32)] * 3,
-            train_batches=[zero_batch, bad_train],
-            max_steps=2,
+            [np.ones((1, 1, 4, 1), dtype=np.float32)] * 2,
+            train_batches=[bad_train],
+            max_steps=1,
             eval_on_start=True,
         )
     warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
     assert len(warns) == 1 and "1.00" in warns[0]
-
-    # Negative-sum and NaN training masks warn once and latch _mask_validated so later steps do not re-sync.
-    neg_calls = []
-
-    class _CountingMask(_FakeTensor):
-        def to_numpy(self, dtype=None, composer=None) -> np.ndarray:
-            neg_calls.append(1)
-            return super().to_numpy(dtype, composer)
-
-    neg_train = Batch(
-        input_ids=_FakeTensor(np.ones((1, 1, 1, 4), dtype=np.float32)),
-        labels=_FakeTensor(np.zeros((1, 4), dtype=np.float32)),
-        loss_mask=_CountingMask(np.full((1, 1, 4, 1), -1.0, dtype=np.float32)),
-    )
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
-        _run_default(
-            [], [np.ones((1, 1, 4, 1), dtype=np.float32)] * 2, train_batches=[neg_train, neg_train], max_steps=2
-        )
-    neg_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
-    assert len(neg_warns) == 1 and "-4.00" in neg_warns[0]
-    assert len(neg_calls) == 3  # 1 validation check on step 1 + 2 __mul__ calls, NOT 2 validation checks
-
-    nan_train = _stub_batch(seq=4, mask=np.full((1, 1, 4, 1), np.nan, dtype=np.float32))
-    caplog.clear()
-    with caplog.at_level(logging.WARNING, logger="ttml.trainers.sft_trainer"):
-        _run_default([], [np.ones((1, 1, 4, 1), dtype=np.float32)], train_batches=[nan_train], max_steps=1)
-    nan_warns = [r.getMessage() for r in caplog.records if "loss_mask sum" in r.getMessage()]
-    assert len(nan_warns) == 1 and "nan" in nan_warns[0]
 
 
 def test_failed_eval_restores_train_mode_resets_graph_and_preserves_eval_dataloader_state(

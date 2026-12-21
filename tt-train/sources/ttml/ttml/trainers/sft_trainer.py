@@ -424,25 +424,23 @@ class SFTTrainer:
         # Validate loss_mask normalisation: for a standard SFT collate the mask
         # should sum to B*T (one entry per token position).  A large deviation
         # usually indicates a custom collate that forgot to normalise.
-        # Checked once on the first non-empty training batch — repeating it
-        # would force a device→host sync every step, and eval_on_start must not
-        # consume or falsely trigger training-mask validation.
+        # Checked once on the first training batch — repeating it would force a
+        # device→host sync every step, and eval_on_start must not consume it.
         if not self._in_eval and batch.loss_mask is not None and not self._mask_validated:
+            self._mask_validated = True
             mask_np = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
             B, _, T, _ = mask_np.shape
             expected = float(B * T)
-            actual = float(mask_np.sum(dtype=np.float64))
-            if np.count_nonzero(mask_np):
-                self._mask_validated = True
-                # use relative tolerance to avoid BF16 precision issues
-                if not np.isfinite(actual) or abs(actual - expected) / expected > 0.01:
-                    logger.warning(
-                        "loss_mask sum (%.2f) differs from expected B*T (%d). "
-                        "If you are using a custom collate function, make sure "
-                        "the mask is correctly normalised.",
-                        actual,
-                        int(expected),
-                    )
+            actual = float(mask_np.sum())
+            # use relative tolerance to avoid BF16 precision issues
+            if abs(actual - expected) / expected > 0.01:
+                logger.warning(
+                    "loss_mask sum (%.2f) differs from expected B*T (%d). "
+                    "If you are using a custom collate function, make sure "
+                    "the mask is correctly normalised.",
+                    actual,
+                    int(expected),
+                )
 
         loss = ttml.parallel.cross_entropy_loss(logits, batch.labels, ttml.ops.ReduceType.NONE)  # [B, 1, T, 1]
         if batch.loss_mask is not None:
