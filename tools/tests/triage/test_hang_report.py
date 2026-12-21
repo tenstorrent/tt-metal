@@ -40,6 +40,14 @@ def reset_device_after_hang():
     subprocess.run(["tt-smi", "-r"], check=True)
 
 
+# The app has to detect its own hang through the operation timeout, and tt-triage has to attach to it, within the 90 s
+# below. A simulator run does neither: in slow dispatch, the one mode the Quasar 1x3 emulator has, the app waits for its
+# hung cores with no timeout, and it serves its simulated chip to tools only with
+# TT_METAL_SIMULATOR_SERVE_OVER_SOCKETS=1. When the timeout killed the app, it would also leave an RTL simulator or
+# emulator running until its own timeout.
+@pytest.mark.skipif(
+    bool(os.environ.get("TT_METAL_SIMULATOR")), reason="Automatic hang detection cannot be exercised on a simulator"
+)
 @pytest.mark.skipif(not HANG_APP.exists(), reason="Hang app binary not built")
 @pytest.mark.skipif(not TRIAGE_SCRIPT.exists(), reason="tt-triage.py not found")
 @pytest.mark.skipif(not HANG_REPORT_SCRIPT.exists(), reason="hang_report.py not found")
