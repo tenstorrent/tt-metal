@@ -18,13 +18,13 @@
  * ct_dim: any integer from 1 to 34, as long as the output tiles fit in the DEST sync region
  *         (custom_mm_tile_rows of the CustomMmDestLayout each)
  * kt_dim: any integer of 1 or more
- * fidelity: LoFi only
+ * fidelity: LoFi, or HiFi2 with [32, 32] in1 and a SplitAcc layout (see llk_math_custom_mm.h)
  * throttle: not supported
  *
  * Uses llk_math_custom_mm.h as the low-level implementation.
  *************************************************************************/
 
-template <bool transpose, CustomMmDestLayout layout, bool clear_src>
+template <bool transpose, CustomMmDestLayout layout, bool clear_src, MathFidelity fidelity = MathFidelity::LoFi>
 inline void llk_math_custom_mm_init(
     const std::uint32_t operand0, const std::uint32_t operand1, const std::uint32_t ct_dim = 1) {
     SAN_HOOK(unsupported());
@@ -37,12 +37,15 @@ inline void llk_math_custom_mm_init(
         (custom_mm_legal_in1_shape<transpose>(get_operand_tensor_shape(operandA_id))),
         "custom_mm: in1 must be a [32, 32] tile, or [32, 16] ([16, 32] with transpose)");
 
-    _llk_math_custom_mm_init_<transpose, layout, clear_src>(operandB_face_r_dim, ct_dim, operandA_num_faces);
+    _llk_math_custom_mm_init_<transpose, layout, clear_src, fidelity>(operandB_face_r_dim, ct_dim, operandA_num_faces);
 }
 
 // Shared by the CB-id execute below and the LLKOperand one (experimental/2_0/llk_math_custom_mm.h), which
 // differ only in where operandB_face_r_dim and in1_num_faces come from.
-template <CustomMmDestLayout layout = CustomMmDestLayout::Default, bool finalize = custom_mm_split_acc(layout)>
+template <
+    CustomMmDestLayout layout = CustomMmDestLayout::Default,
+    bool finalize = custom_mm_split_acc(layout),
+    MathFidelity fidelity = MathFidelity::LoFi>
 inline void llk_math_custom_mm_impl(
     const std::uint32_t operandB_face_r_dim,
     const std::uint32_t dst_index,
@@ -53,10 +56,13 @@ inline void llk_math_custom_mm_impl(
         (custom_mm_fits_dest<DST_SYNC_MODE, layout>(dst_index, ct_dim)),
         "custom_mm: dst_index + ct_dim output tiles overrun the DEST sync region");
 
-    _llk_math_custom_mm_<layout, finalize>(operandB_face_r_dim, dst_index, kt_dim, ct_dim, in1_num_faces);
+    _llk_math_custom_mm_<layout, finalize, fidelity>(operandB_face_r_dim, dst_index, kt_dim, ct_dim, in1_num_faces);
 }
 
-template <CustomMmDestLayout layout = CustomMmDestLayout::Default, bool finalize = custom_mm_split_acc(layout)>
+template <
+    CustomMmDestLayout layout = CustomMmDestLayout::Default,
+    bool finalize = custom_mm_split_acc(layout),
+    MathFidelity fidelity = MathFidelity::LoFi>
 inline void llk_math_custom_mm(
     const std::uint32_t operand0,
     const std::uint32_t operand1,
@@ -70,5 +76,6 @@ inline void llk_math_custom_mm(
     const std::uint32_t operandB_face_r_dim = get_operand_face_r_dim(operandB_id);
     const std::uint32_t operandA_num_faces = get_operand_num_faces(operandA_id);
 
-    llk_math_custom_mm_impl<layout, finalize>(operandB_face_r_dim, dst_index, kt_dim, ct_dim, operandA_num_faces);
+    llk_math_custom_mm_impl<layout, finalize, fidelity>(
+        operandB_face_r_dim, dst_index, kt_dim, ct_dim, operandA_num_faces);
 }

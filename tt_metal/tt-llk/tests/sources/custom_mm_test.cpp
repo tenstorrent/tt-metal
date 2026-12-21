@@ -25,7 +25,7 @@
 //                                  faces, each face_r_dim rows tall; face_r_dim = M)
 //   in1 (B, the [K,N] operand)  -> SrcA, full [32,32] tiles, or [32,16] ones (num_faces_B = 2)
 //                                  giving [M,16] output tiles (num_faces = 1)
-//   rt_dim = 1, ct_dim in [1,34] (bounded by DEST capacity), kt_dim >= 1, LoFi only.
+//   rt_dim = 1, ct_dim in [1,34] (bounded by DEST capacity), kt_dim >= 1, MATH_FIDELITY LoFi or HiFi2 (SplitAcc only).
 //
 // So the header restricts M to {1,2,4,8} rows: only those DEST rows are defined. The math
 // LLK (_llk_math_custom_mm_) runs one MVMUL walk per k-tile, accumulating A*B into DEST.
@@ -205,7 +205,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             math::_configure_preserve_zero_flag_state_();
         }
 
-        _llk_math_custom_mm_init_<transpose, dest_layout, clear_src>(in0_face_r_dim, CT_DIM, num_faces_B);
+        _llk_math_custom_mm_init_<transpose, dest_layout, clear_src, MATH_FIDELITY>(in0_face_r_dim, CT_DIM, num_faces_B);
 
         LLK_ASSERT((custom_mm_fits_dest<dest_sync, dest_layout>(0 /* dst_index */, CT_DIM)), "custom_mm: CT_DIM output tiles overrun the DEST sync region");
         PROFILER_SYNC();
@@ -247,11 +247,12 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     // Only SplitAcc has partials to merge, on the iteration's last call.
                     if (split_acc && call == num_calls - 1)
                     {
-                        _llk_math_custom_mm_<dest_layout>(in0_face_r_dim, 0 /* dst_index */, kt_per_call, CT_DIM, num_faces_B);
+                        _llk_math_custom_mm_<dest_layout, split_acc, MATH_FIDELITY>(in0_face_r_dim, 0 /* dst_index */, kt_per_call, CT_DIM, num_faces_B);
                     }
                     else
                     {
-                        _llk_math_custom_mm_<dest_layout, false /* finalize */>(in0_face_r_dim, 0 /* dst_index */, kt_per_call, CT_DIM, num_faces_B);
+                        _llk_math_custom_mm_<dest_layout, false /* finalize */, MATH_FIDELITY>(
+                            in0_face_r_dim, 0 /* dst_index */, kt_per_call, CT_DIM, num_faces_B);
                     }
                 }
                 if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)

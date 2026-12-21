@@ -21,6 +21,7 @@
 #include "hal/sync.h"
 #include "hal/tensix_registers.h"
 #include "llk_assert.h"
+#include "llk_defs.h"
 #include "llk_math_common.h"
 
 using namespace ckernel;
@@ -79,7 +80,10 @@ inline __attribute__((always_inline)) void custom_mm_zero_srca()
 // ct_dim: any integer from 1 to 34, as long as the ct_dim output tiles fit in the DEST sync region
 //         (custom_mm_tile_rows of the CustomMmDestLayout each)
 // kt_dim: any integer of 1 or more
-// fidelity: LoFi only
+// fidelity: LoFi, or HiFi2 with [32, 32] in1 and a SplitAcc layout. HiFi2 runs the four MVMULs of each output tile a
+//           second time at fidelity phase 1, which multiplies the next 5 mantissa bits of in1 (SrcA) by the same in0
+//           (SrcB) bits into the same DEST rows, so a 7-bit block float in1 is multiplied whole. SrcA and SrcB are not
+//           unpacked again; only the multiplies repeat.
 // throttle: not supported
 
 /**
@@ -243,6 +247,91 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
     hal::mop::program(hal::mop::loop(1 /*outer*/, hal::mop::loop(ct_dim, mvmul_base, mvmul_end_tile)).patch(hal::mop::last_outer, mvmul_end_block));
 }
 
+// HiFi2: rewrites ADDR_MOD_2 to 5 of custom_mm_configure_addrmod (ADDR_MOD_0, 1, 6 and 7 stay). Compared to LoFi,
+// ADDR_MOD_2 and 3 also clear the fidelity phase, 4 steps it (end of phase 0: SrcA and SrcB to 0, DEST to the tile
+// start) and no longer serves the finalize, and 5 (the last MVMUL before the finalize adds) also resets SrcA, DEST and
+// the phase. The SrcB counter is 16 there (ADDR_MOD_1 stepped it in this phase), so a step of 16 leaves it at 32.
+template <CustomMmDestLayout layout>
+inline void custom_mm_configure_hifi2_addrmod()
+{
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = custom_mm_tile_rows(layout), .clr = 0, .cr = 1},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_2); // Next tile in the width dimension, back to fidelity phase 0
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = 0, .clr = 1, .cr = 0},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_3); // Next inner dimension, resets everything, back to fidelity phase 0
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 0, .clr = 1, .cr = 0},
+        .dest     = {.incr = 0, .clr = 0, .cr = 1},
+        .fidelity = {.incr = 1, .clr = 0},
+    }
+        .set(ADDR_MOD_4); // Back to the start of the tile in SrcA, SrcB and DEST, next fidelity phase
+
+    addr_mod_t {
+        .srca     = {.incr = 0, .clr = 1, .cr = 0},
+        .srcb     = {.incr = 16, .clr = 0, .cr = 0},
+        .dest     = {.incr = 0, .clr = 0, .cr = 1},
+        .fidelity = {.incr = 0, .clr = 1},
+    }
+        .set(ADDR_MOD_5); // Last MVMUL before the finalize adds: tile start, phase 0, SrcB counter at 32
+}
+
+// HiFi2 MOP: the replay holds both phases' MVMULs (8) and the finalize of custom_mm_configure_mop. The first finalize
+// MOVD2B uses the zero-step ADDR_MOD_7, as the last MVMUL (ADDR_MOD_5) already moved the SrcB counter to 32.
+inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
+{
+    load_replay_buf(
+        ckernel::math::replay_buf_offset,
+        custom_mm_replay_buf_len(operandB_face_r_dim, TILE_NUM_FACES, true),
+        [operandB_face_r_dim]
+        {
+            // Phase 0: implicit 1 and the top 4 mantissa bits of in1
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 => 16
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 => 8
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // F1 @ F3 => 24, then phase 1 at the tile start
+            // Phase 1: the next 5 mantissa bits of in1, same faces, same DEST rows
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
+
+            // Finalization phase, as in custom_mm_configure_mop
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0);
+            TTI_MOVD2B(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8);   // F0 split partial to SrcB rows 32+
+            TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8); // F1 split partial to SrcB rows 48+
+            if (operandB_face_r_dim == 8)
+            {
+                TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
+                TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+            }
+            TTI_ZEROSRC(0, 1, 0, 1);
+            TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+            TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+        });
+
+    // Seven MVMULs from the replay buffer, then the eighth, which ends the tile or the inner dimension
+    const std::uint32_t mvmul_base      = TT_OP_REPLAY(ckernel::math::replay_buf_offset + 0, 7, 0, 0);
+    const std::uint32_t mvmul_end_tile  = TT_OP_MVMUL(p_setrwc::CLR_A, 0, ADDR_MOD_2, 0);
+    const std::uint32_t mvmul_end_block = TT_OP_MVMUL(p_setrwc::CLR_AB, 0, ADDR_MOD_3, 0);
+
+    ckernel_template tmp = ckernel_template(1, ct_dim, mvmul_base, mvmul_end_tile);
+    tmp.set_last_inner_loop_instr(mvmul_end_block);
+    tmp.set_last_outer_loop_instr(mvmul_end_block);
+
+    tmp.program();
+}
+
 /**
  * @brief Configure the math thread for custom_mm: programs address mods and the MVMUL MOP.
  *
@@ -255,18 +344,27 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
  * @param ct_dim: Number of output column tiles, 1 to 34.
  * @param in1_num_faces: Faces in an in1 (SrcA) tile: 4 for [32, 32], 2 for [32, 16] ([16, 32] with transpose),
  *                       which gives [M, 16] output tiles.
+ * @tparam fidelity: LoFi or HiFi2; HiFi2 needs a SplitAcc layout and 4-face in1. Pass the same to @ref _llk_math_custom_mm_.
  * @note Establishes the operand-driven default Src zero-substitution state, which @ref _llk_math_custom_mm_ asserts
  *       under LLK asserts. Re-run this init after any math op that leaves the flag at keep (a copy init does).
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_init_, giving it the same face count.
  */
-template <bool transpose, CustomMmDestLayout layout, bool clear_src>
+template <bool transpose, CustomMmDestLayout layout, bool clear_src, MathFidelity fidelity = MathFidelity::LoFi>
 inline void _llk_math_custom_mm_init_(
     const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim = 1, const std::uint32_t in1_num_faces = TILE_NUM_FACES)
 {
     LLK_ASSERT(ct_dim >= 1 && ct_dim <= CUSTOM_MM_MAX_CT_DIM, "custom_mm: ct_dim must be 1 to 34");
     LLK_ASSERT(custom_mm_legal_in1_num_faces(in1_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
+    static_assert(fidelity == MathFidelity::LoFi || fidelity == MathFidelity::HiFi2, "custom_mm: only LoFi and HiFi2 are supported");
+    static_assert(fidelity == MathFidelity::LoFi || custom_mm_split_acc(layout), "custom_mm: HiFi2 needs a SplitAcc layout");
     custom_mm_configure_addrmod<transpose, layout>();
-    if (custom_mm_narrow(in1_num_faces))
+    if constexpr (fidelity == MathFidelity::HiFi2)
+    {
+        LLK_ASSERT(!custom_mm_narrow(in1_num_faces), "custom_mm: HiFi2 needs a 4-face in1");
+        custom_mm_configure_hifi2_addrmod<layout>();
+        custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim);
+    }
+    else if (custom_mm_narrow(in1_num_faces))
     {
         custom_mm_configure_narrow_addrmod<layout>();
         custom_mm_configure_narrow_mop(operandB_face_r_dim, ct_dim);
@@ -303,12 +401,13 @@ inline void _llk_math_custom_mm_init_(
  * @param kt_dim: Number of k-tiles to accumulate, 1 or more.
  * @param ct_dim: Number of output column tiles; must match the init, whose MOP bakes it in.
  * @param in1_num_faces: Faces in an in1 tile, 4 or 2; must match the init.
+ * @tparam fidelity: Must match the init.
  * @note Call @ref _llk_math_custom_mm_init_ first, and again after any other math op (a copy init leaves the Src
  *       zero flag at keep).
  * @note Callers that know the DEST sync mode should also assert @ref custom_mm_fits_dest.
  * @note On the unpack thread, pair with @ref _llk_unpack_AB_custom_mm_.
  */
-template <CustomMmDestLayout layout = CustomMmDestLayout::Default, bool finalize = custom_mm_split_acc(layout)>
+template <CustomMmDestLayout layout = CustomMmDestLayout::Default, bool finalize = custom_mm_split_acc(layout), MathFidelity fidelity = MathFidelity::LoFi>
 inline void _llk_math_custom_mm_(
     const std::uint32_t operandB_face_r_dim,
     const std::uint32_t dst_index,
@@ -323,7 +422,7 @@ inline void _llk_math_custom_mm_(
     LLK_ASSERT(kt_dim >= 1, "custom_mm: kt_dim must be at least 1");
     LLK_ASSERT(custom_mm_legal_in1_num_faces(in1_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
 
-    const std::uint32_t replay_buf_len = custom_mm_replay_buf_len(operandB_face_r_dim, in1_num_faces);
+    const std::uint32_t replay_buf_len = custom_mm_replay_buf_len(operandB_face_r_dim, in1_num_faces, fidelity == MathFidelity::HiFi2);
     static_assert(!finalize || custom_mm_split_acc(layout), "custom_mm: finalize merges split partials, so it needs a SplitAcc layout");
     constexpr std::uint32_t tile_rows     = custom_mm_tile_rows(layout);
     constexpr DstTileShape dst_tile_shape = tile_rows == 16 ? DstTileShape::Tile16x16 : (tile_rows == 32 ? DstTileShape::Tile32x16 : DstTileShape::Tile32x32);
