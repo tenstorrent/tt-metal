@@ -4898,8 +4898,8 @@ tasks:
   ab_off: measure
   ab_mode: full
 - id: KC.2
-  title: 'OWNER 2026-12-21: the fused KV compressor at the 5120 chunk: the last accuracy rung and the decode contract with COMPRESSOR_FUSED on (KC.1''s gate covers
-    the 8192 chunk; one load per chunk, F283)'
+  title: 'OWNER 2026-12-21: the fused KV compressor at the 5120 chunk: the last accuracy rung, the decode contract and the 5k serving ladder (7 points, steady + resumed)
+    with COMPRESSOR_FUSED on (KC.1''s gate covers 8192; one load per chunk, F283)'
   step: fix
   device: true
   precheck: false
@@ -4910,6 +4910,8 @@ tasks:
   gate:
     cmd: DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on BRINGUP_RUNG=last scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_ladder.py
       && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/common/bringup/tests/test_contract.py
+      && DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=on BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode SKIP_ENTRY=both SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
     metrics:
       err_layer_L*: <= limit
       err_state_*_L*: <= limit
@@ -4919,6 +4921,24 @@ tasks:
       compressor_fused_records_served_test_ladder: '> 0'
       compressor_fused_calls_test_contract: '> 0'
       compressor_fused_records_served_test_contract: '> 0'
+      compressor_fused_calls_test_skip_positions: '> 0'
   paths:
   - models/demos/deepseek_v41_flash_d_p/tt
+  - models/demos/deepseek_v41_flash_d_p/tests
+- id: KC.3
+  title: 'OWNER 2026-12-21: the 5k serving ladder (7 points, steady + resumed) with the 4-bit served KV and the stock compressor (COMPRESSOR_FUSED off): the A side
+    of KC.2''s 5k ladder, measurement only'
+  step: fix
+  device: true
+  precheck: false
+  deps:
+  - KC.2
+  brief:
+    details: 'Gate only, measurement: the 5k serving ladder on the A side (stock compressor, 4-bit served KV) on the same code as KC.2.'
+  gate:
+    cmd: DS41_COMPRESS_KV_SERVED=bfp4_rows DS41_COMPRESSOR_FUSED=off BRINGUP_CHUNK=5120 DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode SKIP_ENTRY=both SKIP_POS=51200,131072,139264,262144,524288,786432,1024000 scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_skip_positions.py
+    metrics:
+      b2b_wall_ms_p*: '> 0'
+  paths:
   - models/demos/deepseek_v41_flash_d_p/tests
