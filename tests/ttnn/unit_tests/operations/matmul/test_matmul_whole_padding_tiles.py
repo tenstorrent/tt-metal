@@ -145,6 +145,31 @@ def test_matmul_transposed_tile_b_with_whole_padding_tiles(device, b_logical_sha
     assert_equal(expected, ttnn.to_torch(ttnn.matmul(a, b)))
 
 
+def test_matmul_sharded_a_and_b_with_matching_whole_padding_k_tiles(device):
+    """A sharded A is used as is, so a B with the same extra zero K tile must keep it rather than be rebuilt onto
+    fewer K tiles than A."""
+    torch.manual_seed(0)
+    torch_a = torch.randn([1, 1, 64, 96]).bfloat16()
+    torch_b = torch.randn([96, 64]).bfloat16()
+    padded_a = ttnn.tilize_with_val_padding(
+        ttnn.from_torch(torch_a, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), ttnn.Shape([1, 1, 64, 128]), 0.0
+    )
+    sharded = ttnn.create_sharded_memory_config(
+        shape=(32, 128),
+        core_grid=ttnn.CoreGrid(y=2, x=1),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+    a = ttnn.to_memory_config(padded_a, sharded)
+    b = ttnn.tilize_with_val_padding(
+        ttnn.from_torch(torch_b, layout=ttnn.ROW_MAJOR_LAYOUT, device=device), ttnn.Shape([128, 64]), 0.0
+    )
+    assert a.is_sharded() and list(a.padded_shape) == [1, 1, 64, 128] and list(b.padded_shape) == [128, 64]
+
+    expected = ttnn.to_torch(ttnn.matmul(_plain(device, torch_a), _plain(device, torch_b)))
+    assert_equal(expected, ttnn.to_torch(ttnn.matmul(a, b)))
+
+
 def test_matmul_rank_5_padded_middle_batch_dim_is_rejected(device, expect_error):
     """At rank > 4 the rebuild folds the batch dims into one, which needs the dims between the first and the last
     four unpadded; a padded middle batch dim is rejected with a matmul error."""

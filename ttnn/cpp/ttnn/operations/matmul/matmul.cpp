@@ -411,6 +411,18 @@ static bool auto_config_reads_nd_dram_b(
         matmul_struct));
 }
 
+static bool has_tiles_past_default_grid(const ttnn::Tensor& tensor) {
+    if (tensor.layout() != Layout::TILE) {
+        return false;
+    }
+    const auto default_padded_shape =
+        tt::tt_metal::TensorSpec(
+            tensor.logical_shape(),
+            tt::tt_metal::TensorLayout(tensor.dtype(), tensor.tensor_spec().page_config(), MemoryConfig{}))
+            .padded_shape();
+    return tensor.padded_shape() != default_padded_shape;
+}
+
 // Matmul walks an interleaved TILE operand's tiles on the default tile grid of its logical shape and takes its
 // tile counts from the padded shape. An operand whose padded shape has whole tiles past that grid (e.g. from
 // tilize_with_val_padding) is returned rebuilt on it; nullopt means the operand can be used as is.
@@ -440,12 +452,7 @@ static std::optional<ttnn::Tensor> rebuilt_on_default_tile_grid(
     if (within_one_tile()) {
         return std::nullopt;
     }
-    const auto default_padded_shape =
-        tt::tt_metal::TensorSpec(
-            tensor.logical_shape(),
-            tt::tt_metal::TensorLayout(tensor.dtype(), tensor.tensor_spec().page_config(), MemoryConfig{}))
-            .padded_shape();
-    if (tensor.padded_shape() == default_padded_shape) {
+    if (!has_tiles_past_default_grid(tensor)) {
         return std::nullopt;
     }
     // The rebuild folds dims 0..rank-4 into one batch, which only keeps the logical batches in order when the dims
@@ -485,7 +492,13 @@ static ttnn::Tensor bound_matmul(
             input_tensor_b.logical_shape());
     }
 
-    {
+    // A sharded operand is used as is, so its peers keep their tile grids too: rebuilding only one side of the shared
+    // K (or N, for the bias) dim would leave the operands with different tile counts along it.
+    const auto sharded_with_tiles_past_default_grid = [](const ttnn::Tensor& tensor) {
+        return tensor.is_sharded() && has_tiles_past_default_grid(tensor);
+    };
+    if (!sharded_with_tiles_past_default_grid(input_tensor_a) && !sharded_with_tiles_past_default_grid(input_tensor_b) &&
+        !(bias.has_value() && sharded_with_tiles_past_default_grid(*bias))) {
         const auto a = rebuilt_on_default_tile_grid(input_tensor_a, parameters.sub_device_id);
         const auto b = rebuilt_on_default_tile_grid(input_tensor_b, parameters.sub_device_id);
         const auto c = bias.has_value() ? rebuilt_on_default_tile_grid(*bias, parameters.sub_device_id) : std::nullopt;
