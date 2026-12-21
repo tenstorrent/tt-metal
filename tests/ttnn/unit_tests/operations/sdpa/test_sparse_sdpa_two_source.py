@@ -22,7 +22,9 @@ def _indices(split, rows):
     ids[1] = torch.arange(640)  # window only
     ids[2] = rows - 1 - torch.arange(640)  # history only
     ids[3] = torch.cat((torch.arange(128), split + torch.arange(512)))  # Flash order
-    for row, count in enumerate((0, 1, 63, 64, 127, 128, 129, 639), start=4):
+    # Flash padding has one valid window key and no history. A completely
+    # sentinel row violates the operator's at-least-one-key contract.
+    for row, count in enumerate((1, 2, 63, 64, 127, 128, 129, 639), start=4):
         ids[row, count:] = -1
     return ids.int().reshape(1, 1, 160, 640)
 
