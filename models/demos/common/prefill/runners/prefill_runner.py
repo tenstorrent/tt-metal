@@ -644,6 +644,14 @@ class D2DBoundary:
         return [m for f in fields(self) if getattr(self, f.name) is not None for m in _members(getattr(self, f.name))]
 
 
+def _d2d_packed_chunks():
+    # Packed metadata starts with the live count. Auxiliary model paths may
+    # consume the tail, so keep their complete transfers.
+    if ADAPTER and ADAPTER.supports_packed_d2d_prefix and not DFLASH_ENABLED and not MTP_LEVELS:
+        return FORWARD_CHUNKS
+    return 1
+
+
 def build_d2d_pipeline_endpoints(
     mesh_device,
     layout: StageLayout,
@@ -697,6 +705,7 @@ def build_d2d_pipeline_endpoints(
             sender_worker_cores=workers,
             receiver_worker_cores=workers,
             metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            packed_chunks=_d2d_packed_chunks(),
             share_fabric_links=True,
             socket_buffer_type=ttnn.BufferType.L1,
         )
@@ -760,6 +769,7 @@ def _build_row_block_endpoints(
             sender_worker_cores=workers,
             receiver_worker_cores=workers,
             metadata_size_bytes=D2D_METADATA_SIZE_BYTES,
+            packed_chunks=_d2d_packed_chunks(),
             share_fabric_links=True,
             socket_buffer_type=ttnn.BufferType.L1,
         )

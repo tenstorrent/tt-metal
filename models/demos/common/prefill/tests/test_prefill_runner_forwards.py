@@ -361,6 +361,17 @@ def test_d2d_timing_stamps_bracket_the_read_the_fence_and_the_forward(monkeypatc
     assert synced == recorded and len(recorded) == 6
 
 
+@pytest.mark.parametrize(
+    "enabled,mtp,dflash,expected", [(True, 0, False, F), (False, 0, False, 1), (True, 1, False, 1), (True, 0, True, 1)]
+)
+def test_d2d_live_prefix_requires_a_compatible_forward(monkeypatch, enabled, mtp, dflash, expected):
+    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(supports_packed_d2d_prefix=enabled))
+    monkeypatch.setattr(runner, "MTP_LEVELS", mtp)
+    monkeypatch.setattr(runner, "DFLASH_ENABLED", dflash)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", F)
+    assert runner._d2d_packed_chunks() == expected
+
+
 def test_indexer_top_k_rides_the_activation_service_with_the_d2d_metadata(monkeypatch):
     made = []
 

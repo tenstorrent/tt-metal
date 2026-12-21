@@ -60,6 +60,7 @@ class KimiK3Adapter(MLAPrefillAdapter):
     # (test_k3_prefill_multiuser), as kimi_k3_packed.json drives it through the runner on two pipeline ranks
     # (run_multirank_pcc.sh kimi_k3 sc1 --variant packed).
     supports_packed_forward = True
+    supports_packed_d2d_prefix = True
     supports_packed_forward_trace = True
     supports_packed_forward_d2h_acks = True
 

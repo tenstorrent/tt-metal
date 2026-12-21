@@ -184,6 +184,12 @@ struct D2DStreamConfig {
     // service still finds a router (two services on one chip cannot share one). A terminal stage builds no
     // later service: it sets false, and its entry relays take every lane they can use.
     bool reserve_links_for_later_service = true;
+
+    // Optional fixed-width packing of [1, planes, rows, width] tiled activations.
+    // For N > 1 metadata word 0 gives the number of live leading chunks (1..N).
+    // Only that prefix of each plane is transferred. The remaining rows are unspecified
+    // and the consumer must ignore them. Control messages outside 1..N use full size.
+    uint32_t packed_chunks = 1;
 };
 
 // Identifies the two endpoints of a MULTI-HOST D2D pair and the communicator the

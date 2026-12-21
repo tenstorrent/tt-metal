@@ -294,10 +294,10 @@ std::vector<uint32_t> swap_words(
 // identical SocketConnection list and the sender can target the receiver's DRAM
 // tensors directly. The segment count goes first, alone, because it sizes the main
 // payload: [socket_page_size, num_socket_pages, metadata_size_bytes,
-// share_fabric_links, relay, (page_size, num_pages, payload_size, dtype, layout, shape_hash) per segment,
-// then per coord in `coords` order x, y, addr per segment]. The fingerprint fields catch a
-// peer whose socket config, relay mode or per-segment page geometry / dtype / layout / shape differs before
-// the fabric hangs or the data is silently reinterpreted.
+// share_fabric_links, relay, packed_chunks, (page_size, num_pages, payload_size, dtype, layout, shape_hash) per
+// segment, then per coord in `coords` order x, y, addr per segment]. The fingerprint fields catch a peer whose socket
+// config, relay mode or per-segment page geometry / dtype / layout / shape differs before the fabric hangs or the data
+// is silently reinterpreted.
 ExchangedEndpoint exchange_service_cores(
     const std::shared_ptr<distributed::multihost::DistributedContext>& ctx,
     bool is_sender,
@@ -310,7 +310,8 @@ ExchangedEndpoint exchange_service_cores(
     uint32_t num_socket_pages,
     uint32_t metadata_size_bytes,
     bool share_fabric_links,
-    bool relay) {
+    bool relay,
+    uint32_t packed_chunks) {
     const auto num_segments = static_cast<uint32_t>(segments.size());
     const uint32_t peer_num_segments = swap_words(ctx, is_sender, peer_rank, {num_segments}).at(0);
     TT_FATAL(
@@ -320,7 +321,7 @@ ExchangedEndpoint exchange_service_cores(
         num_segments,
         peer_num_segments);
 
-    constexpr uint32_t kNumFixedFields = 5;
+    constexpr uint32_t kNumFixedFields = 6;
     constexpr uint32_t kWordsPerSegment = 6;
     const uint32_t num_fingerprint_words = kNumFixedFields + (kWordsPerSegment * num_segments);
     const uint32_t words_per_coord = 2 + num_segments;
@@ -331,6 +332,7 @@ ExchangedEndpoint exchange_service_cores(
     out.push_back(metadata_size_bytes);
     out.push_back(share_fabric_links ? 1u : 0u);
     out.push_back(relay ? 1u : 0u);
+    out.push_back(packed_chunks);
     for (const auto& seg : segments) {
         out.push_back(seg.page_size);
         out.push_back(seg.num_pages);
@@ -355,10 +357,10 @@ ExchangedEndpoint exchange_service_cores(
     TT_FATAL(
         fingerprint(in) == fingerprint(out),
         "D2DStreamService: peer chunk-plan mismatch — local [socket_page_size, num_socket_pages, "
-        "metadata_size_bytes, share_fabric_links, relay, "
+        "metadata_size_bytes, share_fabric_links, relay, packed_chunks, "
         "(page_size, num_pages, payload_size, dtype, layout, shape_hash) per tensor] = {} vs peer {}; "
         "sender and receiver must use the same global_spec, mapper, extra_tensors, fifo_size, metadata_size_bytes, "
-        "share_fabric_links, and relay (TT_METAL_FABRIC_DISABLE_INTERMESH_VC)",
+        "share_fabric_links, packed_chunks, and relay (TT_METAL_FABRIC_DISABLE_INTERMESH_VC)",
         fingerprint(out),
         fingerprint(in));
 
@@ -472,6 +474,8 @@ void validate_stage_gate(const D2DStreamConfig& cfg) {
 // Chunk plan + sizing shared by both sides, derived from an allocated backing
 // tensor (identical on both sides under the symmetric-mapping invariant).
 struct CommonPlan {
+    uint32_t packed_chunks;
+    uint32_t pages_per_plane;
     ChunkPlan plan;
     // Segment 0's aligned page size (= segments[0].page_size).
     uint32_t tensor_page_size;
@@ -557,7 +561,26 @@ CommonPlan derive_common_plan(
         metadata_span_bytes,
         metadata_size_bytes);
 
+    TT_FATAL(cfg.packed_chunks > 0, "D2DStreamService requires a positive packed_chunks");
+    uint32_t pages_per_plane = tensor_num_pages;
+    if (cfg.packed_chunks > 1) {
+        const auto& primary = backings.front();
+        const auto& shape = primary.logical_shape();
+        TT_FATAL(metadata_size_bytes >= sizeof(uint32_t), "Packed D2D requires a leading chunk count in metadata");
+        TT_FATAL(
+            primary.layout() == tt::tt_metal::Layout::TILE &&
+                primary.buffer()->buffer_layout() == tt::tt_metal::TensorMemoryLayout::INTERLEAVED &&
+                shape.rank() == 4 && shape[0] == 1 && shape[1] > 0 && shape[2] > 0 &&
+                primary.padded_shape()[2] == shape[2] && shape[2] % cfg.packed_chunks == 0 &&
+                (shape[2] / cfg.packed_chunks) % primary.tensor_spec().tile().get_height() == 0 &&
+                tensor_num_pages % shape[1] == 0,
+            "Packed D2D requires interleaved [1, planes, rows, width] with whole tile rows per chunk on each chip");
+        pages_per_plane = tensor_num_pages / shape[1];
+        TT_FATAL(pages_per_plane % cfg.packed_chunks == 0, "Packed D2D requires whole pages per chunk");
+    }
     return CommonPlan{
+        .packed_chunks = cfg.packed_chunks,
+        .pages_per_plane = pages_per_plane,
         .plan = plan,
         .tensor_page_size = tensor_page_size,
         .segments = std::move(segments),
@@ -1859,6 +1882,8 @@ Program build_sender_program(
     bool metadata_enabled,
     uint32_t metadata_span_bytes,
     uint32_t sender_metadata_l1_addr,
+    uint32_t packed_chunks,
+    uint32_t pages_per_plane,
     bool share_fabric_links,
     uint32_t link_grant_addr,
     uint32_t receiver_tensor_addr,
@@ -1964,7 +1989,9 @@ Program build_sender_program(
                 .named_compile_args =
                     {{"terminate_value", kTerminateValue},
                      {"num_extra_segments", static_cast<uint32_t>(extra_segments.size())},
-                     {"slot_bytes", slot_bytes}},
+                     {"slot_bytes", slot_bytes},
+                     {"packed_chunks", packed_chunks},
+                     {"pages_per_plane", pages_per_plane}},
             });
 
         // The sender writes bulk data downstream, so its fabric connection runs
@@ -2277,6 +2304,8 @@ SenderSideResources build_sender_side(
                 common.metadata_enabled,
                 common.metadata_span_bytes,
                 common.metadata_enabled ? static_cast<uint32_t>(metadata_addrs.at(coord)) : 0u,
+                common.packed_chunks,
+                common.pages_per_plane,
                 cfg.share_fabric_links,
                 cfg.share_fabric_links ? static_cast<uint32_t>(link_grant_addrs.at(coord)) : 0u,
                 static_cast<uint32_t>(seg_receiver_addrs.at(0)),
@@ -3106,6 +3135,8 @@ Program build_exit_relay_program(
             {"header_cb", static_cast<uint32_t>(kPacketHeaderCbIndex)},
             {"metadata_enabled", common.metadata_enabled ? 1u : 0u},
             {"metadata_span", common.metadata_span_bytes},
+            {"packed_chunks", common.packed_chunks},
+            {"pages_per_plane", common.pages_per_plane},
             {"own_md_addr", own.metadata_addr},
             {"arrived_base", static_cast<uint32_t>(words.arrived_base)},
             {"md_base", static_cast<uint32_t>(words.md_base)},
@@ -3278,6 +3309,8 @@ Program build_entry_relay_program(
             {"header_cb", static_cast<uint32_t>(kPacketHeaderCbIndex)},
             {"metadata_enabled", common.metadata_enabled ? 1u : 0u},
             {"metadata_span", common.metadata_span_bytes},
+            {"packed_chunks", common.packed_chunks},
+            {"pages_per_plane", common.pages_per_plane},
             {"metadata_size", common.metadata_size_bytes},
             {"worker_md_addr", own.metadata_addr},
             {"arrived_base", static_cast<uint32_t>(words.arrived_base)},
@@ -3550,6 +3583,8 @@ void D2DStreamService::build_relay_sender(D2DStreamServiceSender& sender, const 
                 common.metadata_enabled,
                 common.metadata_span_bytes,
                 common.metadata_enabled ? static_cast<uint32_t>(impl.metadata_addrs.at(c)) : 0u,
+                common.packed_chunks,
+                common.pages_per_plane,
                 /*share_fabric_links=*/true,
                 static_cast<uint32_t>(impl.link_grant_addrs.at(c)),
                 static_cast<uint32_t>(relay.staging[k][0].mesh_buffer().address()),
@@ -3825,7 +3860,8 @@ std::unique_ptr<D2DStreamServiceSender> D2DStreamService::create_sender(
         common.plan.num_socket_pages,
         common.metadata_size_bytes,
         cfg.share_fabric_links,
-        cfg.relay);
+        cfg.relay,
+        cfg.packed_chunks);
     auto receiver_service_cores = std::move(peer.service_cores);
     auto receiver_tensor_addrs = std::move(peer.backing_addrs);
 
@@ -3931,7 +3967,8 @@ std::unique_ptr<D2DStreamServiceReceiver> D2DStreamService::create_receiver(
         common.plan.num_socket_pages,
         common.metadata_size_bytes,
         cfg.share_fabric_links,
-        cfg.relay);
+        cfg.relay,
+        cfg.packed_chunks);
     auto sender_service_cores = std::move(peer.service_cores);
 
     auto connections =
