@@ -35,8 +35,11 @@ unpack and math for unary unpack paths. Multiply it by `LOOP_FACTOR`.
   `dest_acc` is, so the datacopy's `ELWADD` branch (32-bit Dest, integer FPU,
   UInt8 output) reads zeros. Tilize does the same: one per face on Wormhole,
   one per tile on Blackhole, where math's tilize datacopy also runs a single
-  iteration. `MOVA2D` never waits on SrcB, which is why kernels that post
-  SrcB only when math uses `ELWADD` still run.
+  iteration. The `MOVA2D` datacopy waits for SrcB valid before its
+  `CLR_AB`, so it needs this SrcB too: an A2D `MATH_ISOLATE` mock must post
+  `<true, true>` in every dest mode, not SrcB only when math uses `ELWADD`.
+  Likewise the `MOVB2D` SCALAR/COL broadcast waits for the dummy SrcA valid
+  before its `CLR_AB`.
 - Math ends each datacopy iteration with `CLR_AB`, clearing both banks. So a
   math stand-in in `UNPACK_ISOLATE` clears `<true, true>`, and in
   `MATH_ISOLATE` an unpack stand-in that posts `<true, true>` matches the real

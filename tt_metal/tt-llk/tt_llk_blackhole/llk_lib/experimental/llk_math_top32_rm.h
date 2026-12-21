@@ -110,6 +110,9 @@ inline void _llk_math_top32_rm_(const std::uint32_t dst_index, const std::uint32
         {
             ckernel_template::run();
         }
+        // MOVA2D waits only on SrcA, but CLR_AB also releases the SrcB bank that _llk_unpack_A_top32_rm_ fills with
+        // a dummy SET_DVALID: wait for it first so math never flips a SrcB bank it was not given.
+        TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::MATH | p_stall::SRCB_VLD);
         TTI_SETRWC(p_setrwc::CLR_AB, 0, 0, 0, 0, p_setrwc::SET_AB);
 
         math::clear_dst_reg_addr();
