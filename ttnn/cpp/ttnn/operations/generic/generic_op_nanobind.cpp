@@ -391,6 +391,9 @@ void bind_generic_operation_compilation(nb::module_& mod) {
         Compiles and lays out the program that ``ttnn.generic_op`` would enqueue, without enqueueing it or touching
         the program cache.
 
+        Repeated compiles of the same program cache key on the same device reuse the cached program rather than
+        building it again. Compiled programs that share a program must not run at the same time.
+
         Run the result with ``ttnn.experimental.run_compiled_program``, as many times as needed, with tensors and
         descriptors that have the same program cache key: runs may change runtime-argument values, io tensor shapes
         and the tensor buffers backing CBs, but not io tensor layouts or global circular buffers.
