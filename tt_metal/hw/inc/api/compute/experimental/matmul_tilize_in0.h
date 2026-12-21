@@ -77,10 +77,10 @@ namespace ckernel {
  * between mm_tilize_in0_bcast_rows_wait and mm_tilize_in0_bcast_rows_done_at for a block where mm_tilize_in0_block_at
  * pointed the DST address; either end leaves the address at the block's first tile, where its products start.
  * mm_tilize_in0_bcast_rows_init sets the copies up, in the place of the one-row broadcast's: a kernel uses one of the
- * two broadcasts. The rows' buffer still gets its buffer descriptor from mm_tilize_in0_bcast_row_init: a kernel that
- * loads the rows with mm_tilize_in0_bcast_rows calls that first and mm_tilize_in0_bcast_rows_init after it. On the
- * unpack thread mm_tilize_in0_bcast_row_end closes the load, as it closes the one-row loads. The broadcast by two rows
- * is for a 16-bit DST: its calls are templates on the kernel's DST accumulation mode, as the block set-ups are.
+ * two broadcasts. Given the buffers, as mm_tilize_in0_bcast_row_init takes them, it also gives the rows' buffer the
+ * buffer descriptor that mm_tilize_in0_bcast_rows loads from. On the unpack thread mm_tilize_in0_bcast_row_end closes
+ * the load, as it closes the one-row loads. The broadcast by two rows is for a 16-bit DST: its calls are templates on
+ * the kernel's DST accumulation mode, as the block set-ups are.
  *
  * This API is experimental and subject to change.
  */
@@ -428,9 +428,9 @@ ALWI void mm_tilize_in0_bcast_row_end() { UNPACK((llk_unpack_matmul_tilize_in0_b
 /**
  * Sets up the row broadcast by two rows into the DST tiles of a block (mm_tilize_in0_bcast_rows_tile): the copies of
  * each of the two rows that one load puts into the source register. Call it once, after mm_tilize_in0_init. It takes
- * the place of the one-row broadcast on the math thread: where a kernel also calls mm_tilize_in0_bcast_row_init, for
- * the buffer descriptor that call gives the rows' buffer on the unpack thread, this call comes after it. A 16-bit DST
- * only. Math thread only.
+ * the place of the one-row broadcast on the math thread, and comes after mm_tilize_in0_bcast_row_init where a kernel
+ * calls both. This overload names no buffer: for a kernel whose rows lie in a region of L1 that no dataflow buffer
+ * describes. A 16-bit DST only. Math thread only.
  *
  * Return value: None
  */
@@ -442,19 +442,41 @@ ALWI void mm_tilize_in0_bcast_rows_init() {
 
 // clang-format off
 /**
+ * Sets up the row broadcast by two rows as mm_tilize_in0_bcast_rows_init() does, for rows that lie in a dataflow
+ * buffer. On the unpack thread it gives the buffer of the rows a buffer descriptor of its own beside in0's, as
+ * mm_tilize_in0_bcast_row_init does for the one-row loads: mm_tilize_in0_bcast_rows loads from it. Call it once,
+ * after mm_tilize_in0_init. A 16-bit DST only.
+ *
+ * Return value: None
+ *
+ * | Argument | Description                                                                       | Type     | Valid Range | Required |
+ * |----------|-----------------------------------------------------------------------------------|----------|-------------|----------|
+ * | in0_cb   | The identifier of the row-major in0 buffer                                        | uint32_t | 0 to 31     | True     |
+ * | in1_cb   | The identifier of the tiled in1 buffer                                            | uint32_t | 0 to 31     | True     |
+ * | row_cb   | The identifier of the tiled buffer of the rows, in the data format of in0 and in1 | uint32_t | 0 to 31     | True     |
+ */
+// clang-format on
+template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>
+ALWI void mm_tilize_in0_bcast_rows_init(uint32_t in0_cb, uint32_t in1_cb, uint32_t row_cb) {
+    UNPACK((llk_unpack_matmul_tilize_in0_bcast_row_init(row_cb)));
+    MATH((llk_math_matmul_reuse_bcast_rows_init<is_fp32_dest_acc_en>(in0_cb, in1_cb, row_cb)));
+}
+
+// clang-format off
+/**
  * Loads the first rows of two tiles of row_cb into the source register in one load, for the copies of
  * mm_tilize_in0_bcast_rows_tile: tile0's as the register's row 0, tile1's as its row 1. The product before must have
  * released both source registers (MatmulRelease::Both), as the last product of a block does. Call
- * mm_tilize_in0_bcast_row_init for row_cb first, and mm_tilize_in0_bcast_row_end before the next in0 load. A 16-bit
+ * mm_tilize_in0_bcast_rows_init with row_cb first, and mm_tilize_in0_bcast_row_end before the next in0 load. A 16-bit
  * DST only. Unpack thread only.
  *
  * Return value: None
  *
- * | Argument | Description                                                                               | Type     | Valid Range             | Required |
- * |----------|-------------------------------------------------------------------------------------------|----------|-------------------------|----------|
- * | row_cb   | The identifier of the tiled buffer of the rows, as passed to mm_tilize_in0_bcast_row_init | uint32_t | 0 to 31                 | True     |
- * | tile0    | The index of the tile in row_cb whose first row becomes row 0 of the load                 | uint32_t | Within the waited tiles | True     |
- * | tile1    | The index of the tile in row_cb whose first row becomes row 1 of the load                 | uint32_t | Within the waited tiles | True     |
+ * | Argument | Description                                                                                | Type     | Valid Range             | Required |
+ * |----------|--------------------------------------------------------------------------------------------|----------|-------------------------|----------|
+ * | row_cb   | The identifier of the tiled buffer of the rows, as passed to mm_tilize_in0_bcast_rows_init | uint32_t | 0 to 31                 | True     |
+ * | tile0    | The index of the tile in row_cb whose first row becomes row 0 of the load                  | uint32_t | Within the waited tiles | True     |
+ * | tile1    | The index of the tile in row_cb whose first row becomes row 1 of the load                  | uint32_t | Within the waited tiles | True     |
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>

@@ -24,8 +24,10 @@
 //      mm_tilize_in0_bcast_rows_wait leaves the address there and mm_tilize_in0_bcast_rows_done_at takes it back for
 //      the products.
 //
-// The rows' buffer gets its buffer descriptor from mm_tilize_in0_bcast_row_init; mm_tilize_in0_bcast_rows_init, called
-// after it, puts the two rows' copies in the place of the one-row broadcast's.
+// The copies are set up, and the rows' buffer given its buffer descriptor, in both ways the API has: with block_at_row
+// by mm_tilize_in0_bcast_rows_init with the buffers, without it by mm_tilize_in0_bcast_row_init and, behind it, the
+// mm_tilize_in0_bcast_rows_init that names no buffer, which puts the two rows' copies in the place of the one-row
+// broadcast's.
 
 #include <cstdint>
 
@@ -74,13 +76,14 @@ void kernel_main() {
     // Matmul maps in0 to SrcB and in1 to SrcA.
     compute_kernel_hw_startup<SrcOrder::Reverse>(dfb::in0, dfb::in1, dfb::out);
     mm_tilize_in0_init(dfb::in0, dfb::in1, row_pitch_faces);
-    mm_tilize_in0_bcast_row_init(dfb::in0, dfb::in1, dfb::row);
     if constexpr (block_at_row) {
         mm_tilize_in0_block_rel_init(block_tiles);
+        mm_tilize_in0_bcast_rows_init(dfb::in0, dfb::in1, dfb::row);
     } else {
+        mm_tilize_in0_bcast_row_init(dfb::in0, dfb::in1, dfb::row);
         mm_tilize_in0_block_init();
+        mm_tilize_in0_bcast_rows_init();
     }
-    mm_tilize_in0_bcast_rows_init();
 
     row.wait_front(ct);                           // the rows stay resident for every section
     unpack_wait_front_stream(dfb::in1, kt * ct);  // and so does in1

@@ -204,6 +204,32 @@ TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_init() {
 }
 
 /**
+ * @brief Programs the row broadcast into a block's DEST tiles as the overload without operands does, for rows that lie
+ * in a dataflow buffer: with LLK asserts on, checks the buffer as @ref llk_math_matmul_reuse_bcast_row_init does.
+ *
+ * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit (Float32/Int32) mode. A 16-bit DEST
+ *         only: the function is a template so that it is checked where it is called.
+ * @param operandA: Logical dataflow buffer identifier for input 0 (-> SrcB)
+ * @param operandB: Logical dataflow buffer identifier for input 1 (-> SrcA)
+ * @param operand: Logical dataflow buffer identifier of the rows (tiles, -> SrcB)
+ * @note Call it once, after @ref llk_math_matmul_reuse_init. 32x32 tiles only. On the unpack thread,
+ *       @ref llk_unpack_matmul_tilize_in0_bcast_row_init gives the buffer its buffer descriptor.
+ */
+template <bool EN_32BIT_DEST = DST_ACCUM_MODE>
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_bcast_rows_init(
+    const std::uint32_t operandA, const std::uint32_t operandB, const std::uint32_t operand) {
+    const std::uint32_t operand_id = get_operand_id(operand);
+    LLK_ASSERT(
+        get_operand_dst_format(operand_id) == get_operand_dst_format(get_operand_id(operandA)) &&
+            get_operand_dst_format(operand_id) == get_operand_dst_format(get_operand_id(operandB)),
+        "llk_math_matmul_reuse_bcast_rows_init: the rows must unpack to the register format of both matmul inputs");
+    LLK_ASSERT(
+        get_operand_tensor_shape(operand_id) == ckernel::DEFAULT_TENSOR_SHAPE,
+        "llk_math_matmul_reuse_bcast_rows_init: supports only 32x32 tiles");
+    _llk_math_matmul_reuse_bcast_rows_init_<EN_32BIT_DEST>();
+}
+
+/**
  * @brief Starts the row broadcast into a block at the first tiles of the DEST section: waits for the rows in SrcB and
  * points the Dest counter at the section's first tile.
  *
