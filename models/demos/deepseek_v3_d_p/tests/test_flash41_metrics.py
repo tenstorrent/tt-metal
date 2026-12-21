@@ -214,3 +214,15 @@ def test_serving_launch(tmp_path, monkeypatch, expect_error, fail):
         launch.serve_probes(*args)
         proc.kill.assert_not_called()
         proc.wait.assert_called_once_with(timeout=60)
+
+
+@pytest.mark.parametrize(
+    "case, count, labels", [("timing", 11, "@5k @50k"), ("probes", 204, "@5k @50k @100k @255k @510k @1020k")]
+)
+def test_gate_arguments(case, count, labels):
+    import subprocess
+
+    from models.demos.deepseek_v3_d_p.tests.flash41 import metrics
+
+    args = subprocess.check_output([sys.executable, metrics.__file__, case], text=True)
+    assert args.split() == ["--prompt-chunks", str(count), "--prompt-probes", *labels.split()]

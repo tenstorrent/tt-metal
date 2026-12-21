@@ -6,7 +6,7 @@ redistributes those IDs into 160 rows on each of 32 chips. The manifest
 selects two slots, a 61,440-token window and traced execution. Environment
 settings override manifest defaults.
 
-On a reserved Blackhole Galaxy with the tt-metal environment active, set
+With the tt-metal environment active on the build host, set
 `PREFILL_HF_MODEL` to the local Flash 1017 checkpoint and
 `PREFILL_TTNN_CACHE` to its prepared cache. The existing `SC1_CACHE`
 override takes precedence. Run this host check from the repository root
@@ -15,22 +15,30 @@ before device work.
 ```bash
 export HF_HUB_OFFLINE=1 TT_METAL_HOME="$PWD" PYTHONPATH="$PWD"
 export PREFILL_MANIFEST="$PWD/models/demos/deepseek_v3_d_p/tt/runners/manifests/flash41_sc1.json"
-export DSV41_HF="$PREFILL_HF_MODEL" SC1_CACHE="${SC1_CACHE:-$PREFILL_TTNN_CACHE}"
-# For an existing cache, skip this subshell.
+# Run only on the host. Omit the xargs line to verify an existing cache.
 (
+    set -e
     export TT_METAL_MOCK_CLUSTER_DESC_PATH="$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml"
     export OMP_NUM_THREADS=6
-    seq 0 19 | xargs -P 8 -n 1 python -m models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache "$DSV41_HF" "$SC1_CACHE"
-    python models/demos/deepseek_v3_d_p/tests/flash41/prepare.py --pack --cache-only
+    tool=models.demos.deepseek_v3_d_p.tt.deepseek_v41.prepare_cache
+    seq 0 19 | xargs -P 8 -n 1 python -m "$tool" --pack
+    python -m "$tool"
 )
-python models/demos/deepseek_v3_d_p/tests/flash41/prepare.py --cache-only
 ```
 
-Choose a fresh cache directory for a new checkpoint generation. The mock
-cluster builds standard BFP4 routed tensorbins (about 143 GiB for all 20
-layers) on the host. Reduce `-P` on smaller hosts. Each process decodes
-one slot of 32 experts at a time. The final `--pack` step verifies published
-layers and builds missing Engram tables. Keep the source files and cache
+The command without arguments verifies every cache manifest and its source.
+It needs no golden reference. Use `python -m "$tool" --pack` for a sequential
+build or `--pack 1 14` to resume specific layers. The parallel example
+runs at most eight host workers, one writer per layer. Reduce `-P` to fit
+host memory. A routed layer took about 11 GiB of host RAM in a six-thread
+build. Engram layers 1 and 14 also pack their embedding tables.
+
+Choose a fresh cache directory for each checkpoint generation. All 20
+layers of routed BFP4 tensorbins occupy about 143 GiB in addition to
+the Engram tables. To reuse trusted Engram files instead of packing them,
+use `--adopt FROM` in place of the parallel command with a new destination.
+It checks sampled rows against the checkpoint, symlinks the originals
+and builds routed experts from native weights. Keep source and cache files
 immutable. Old BF16 expert files are ignored.
 
 The shared entrypoint is `python -m models.demos.common.prefill.runners.prefill_runner`.

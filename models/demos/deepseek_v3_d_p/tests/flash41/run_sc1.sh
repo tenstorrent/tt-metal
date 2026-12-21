@@ -55,8 +55,11 @@ fi
 date -u
 echo "$item"
 free -h
-TT_METAL_MOCK_CLUSTER_DESC_PATH="$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml" \
-    python3 "$tests/flash41/prepare.py"
+(
+    export TT_METAL_MOCK_CLUSTER_DESC_PATH="$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml"
+    PREFILL_HF_MODEL="$DSV41_HF" python3 -m models.demos.deepseek_v3_d_p.tt.deepseek_v41.prepare_cache
+    python3 "$tests/flash41/check_reference.py"
+)
 scripts/run_safe_pytest.sh --run-all "$item" -vv -s --durations=0 --junitxml="$out/result.xml"
 python3 - "$out/result.xml" <<'PY'
 import sys
@@ -71,13 +74,11 @@ if [[ $1 == workload ]]; then
 fi
 if [[ $1 == timing || $case_name == probes ]]; then
     ci=models/demos/common/prefill/runners/ci
-    gate=(--require 1 --prompt-chunks 11 --prompt-probes @5k @50k)
-    if [[ $case_name == probes ]]; then
-        gate=(--require 1 --prompt-chunks 204 --prompt-probes @5k @50k @100k @255k @510k @1020k)
-        if [[ $1 == probes && ${FLASH_SC1_REQUIRE_BASELINE:-0} == 1 ]]; then
-            gate+=(--table "$ci/perf_baselines.json" --model flash41 --config "sc1_$2" --require-baseline 1)
-        fi
+    expected=$(python3 "$tests/flash41/metrics.py" "$case_name")
+    read -ra gate <<< "$expected"
+    if [[ $1 == probes && ${FLASH_SC1_REQUIRE_BASELINE:-0} == 1 ]]; then
+        gate+=(--table "$ci/perf_baselines.json" --model flash41 --config "sc1_$2" --require-baseline 1)
     fi
-    python3 "$ci/perf_gate.py" "$out/$2.json" "${gate[@]}"
+    python3 "$ci/perf_gate.py" "$out/$2.json" --require 1 "${gate[@]}"
 fi
 date -u

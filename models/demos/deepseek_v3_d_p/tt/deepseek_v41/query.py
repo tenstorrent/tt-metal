@@ -6,6 +6,7 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
 
 
@@ -22,14 +23,9 @@ class TtV41Query(LightweightModule):
         self.heads = wq_b.shape[0] // 512
         self.norm = TtLocalRmsNorm(device, weight=q_norm.bfloat16(), norm_eps=norm_eps)
 
-        def upload(weight: torch.Tensor) -> ttnn.Tensor:
-            return ttnn.from_torch(weight.T.contiguous(), dtype=ttnn.bfloat16, device=device, layout=ttnn.TILE_LAYOUT)
-
-        self.wq_a = upload(wq_a)
-        self.wq_b = upload(wq_b)
-        self.compute = ttnn.types.BlackholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
-        )
+        self.wq_a = upload_projection(device, wq_a)
+        self.wq_b = upload_projection(device, wq_b)
+        self.compute = projection_compute_config()
 
     def forward(self, x: ttnn.Tensor, rope: TtV41RoPE) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """Return the indexer's [1,1,S,rank] latent and rotated [1,heads,S,512] attention queries."""

@@ -6,6 +6,7 @@
 import ttnn
 
 from .norm import TtLocalRmsNorm
+from .projection import projection_compute_config, upload_projection
 
 
 def _pool(values, gates):
@@ -50,20 +51,15 @@ class HistoryProjection:
         def weight(name):
             return weights[prefix + name + ".weight"].bfloat16()
 
-        def project(name):
-            return ttnn.from_torch(weight(name).T.contiguous(), device=mesh, layout=ttnn.TILE_LAYOUT)
-
         def norm(name):
             return TtLocalRmsNorm(mesh, weight=weight(name), norm_eps=text_config["rms_norm_eps"])
 
-        self.wkv = project("compressor.wkv")
-        self.wgate = project("compressor.wgate") if self.ratio == 2 else None
-        self.wk = project("indexer.wk")
+        self.wkv = upload_projection(mesh, weight("compressor.wkv"))
+        self.wgate = upload_projection(mesh, weight("compressor.wgate")) if self.ratio == 2 else None
+        self.wk = upload_projection(mesh, weight("indexer.wk"))
         self.norm = norm("compressor.norm")
         self.index_norm = norm("indexer.k_norm")
-        self.compute = ttnn.types.BlackholeComputeKernelConfig(
-            math_fidelity=ttnn.MathFidelity.HiFi4, math_approx_mode=False, fp32_dest_acc_en=True, packer_l1_acc=False
-        )
+        self.compute = projection_compute_config()
 
     def __call__(self, x, angles, positions):
         if tuple(x.shape) != (1, 1, 160, 5120) or x.dtype != ttnn.bfloat16:
