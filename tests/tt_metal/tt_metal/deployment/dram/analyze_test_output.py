@@ -38,8 +38,8 @@ columns = [
 
 @dataclass
 class Bank:
-    errors: int
-    total_bytes: int
+    errors: int | None
+    total_bytes: int | None
     passed: bool
     patterns: dict
 
@@ -99,9 +99,14 @@ def process_test(test: dict) -> Test:
         bdf = ch["bdf"]
         banks: dict[str, Bank] = {}
         for b, bank in ch["banks"].items():
-            pat: dict = extract_errors(test["errors"], c, b)
-            errors = bank["read_errors"] + bank["write_errors"]
-            banks[b] = Bank(errors, bank["checked_bytes"], errors == 0, pat)
+            pat: dict = bank["patterns"] if "patterns" in bank else extract_errors(test.get("errors", []), c, b)
+            errors = (
+                bank["read_errors"] + bank["write_errors"]
+                if bank["read_errors"] is not None and bank["write_errors"] is not None
+                else None
+            )
+            passed = bank.get("passed")
+            banks[b] = Bank(errors, bank["checked_bytes"], errors == 0 if passed is None else passed, pat)
 
         chips[c] = Chip(c, bdf, banks)
 
@@ -115,14 +120,16 @@ def prepare_rows(tests: list[Test]):
             ch = t.chips[c]
             for b in ch.banks:
                 bank = ch.banks[b]
-                error_rate = bank.errors / bank.total_bytes * 1e6
+                error_rate = (
+                    bank.errors / bank.total_bytes * 1e6 if bank.errors is not None and bank.total_bytes else None
+                )
                 row = [
                     t.short_name,
                     ch.id,
                     ch.bdf,
                     b,
                     "OK" if bank.passed else "FAIL",
-                    f"{error_rate:.2f}ppm" if error_rate else "0",
+                    "unknown" if error_rate is None else f"{error_rate:.2f}ppm" if error_rate else "0",
                 ]
 
                 row += ["FAIL" if bank.patterns.get(p, False) else "OK" for p in patterns]

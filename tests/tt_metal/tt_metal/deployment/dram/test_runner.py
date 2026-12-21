@@ -54,7 +54,7 @@ class TestedBank:
     passed: Optional[bool] = None
 
     def to_dict(self):
-        return self.__dict__
+        return self.__dict__.copy()
 
 
 @dataclass
@@ -76,22 +76,48 @@ class TestRun:
     chips: dict[str, TestedChips]
     status: str
 
-    def to_dict(self):
-        return {
+    def to_dict(self, *, detailed: bool = False):
+        chips = {i: self.chips[i].to_dict() for i in self.chips}
+        for error in self.errors:
+            bank = chips[error["dev_id"]]["banks"][error["bank"]]
+            patterns = bank.setdefault("patterns", {})
+            pattern = patterns.setdefault(
+                error["pattern"],
+                {
+                    "failed_jobs": 0,
+                    "failures": 0,
+                    "write_failures": 0,
+                    "read_failures": 0,
+                    "affected_cores": set(),
+                },
+            )
+            pattern["failed_jobs"] += 1
+            for key in ("failures", "write_failures", "read_failures"):
+                pattern[key] += error[key]
+            pattern["affected_cores"].add(error["core"])
+
+        for chip in chips.values():
+            for bank in chip["banks"].values():
+                for pattern in bank.get("patterns", {}).values():
+                    pattern["affected_cores"] = sorted(pattern["affected_cores"])
+
+        report = {
             "name": self.name,
-            "errors": self.errors,
             "status": self.status,
-            "chips": {i: self.chips[i].to_dict() for i in self.chips},
+            "chips": chips,
         }
+        if detailed:
+            report["errors"] = self.errors
+        return report
 
 
-def runs_to_json(runs: list[TestRun], **kwargs) -> str:
-    return json.dumps([r.to_dict() for r in runs], **kwargs)
+def runs_to_json(runs: list[TestRun], *, detailed: bool = False, **kwargs) -> str:
+    return json.dumps([r.to_dict(detailed=detailed) for r in runs], **kwargs)
 
 
-def runs_to_jsonf(fname: str, runs: list[TestRun], **kwargs) -> None:
+def runs_to_jsonf(fname: str, runs: list[TestRun], *, detailed: bool = False, **kwargs) -> None:
     with open(fname, "w") as f:
-        json.dump([r.to_dict() for r in runs], f, **kwargs)
+        json.dump([r.to_dict(detailed=detailed) for r in runs], f, **kwargs)
 
 
 class EventType(Enum):
@@ -405,6 +431,7 @@ async def main():
     parser.add_argument("-i", type=str, help="Input file to parse instead of running the tests")
     parser.add_argument("-o", type=str, help="Output path for the json file")
     parser.add_argument("-l", type=str, help="File path to output logs to")
+    parser.add_argument("-d", action="store_true", help="Include individual mismatch records")
     opts = parser.parse_args()
 
     filter = parse_filter(opts.t, parser) if opts.t is not None else "*DramDeployment_*"
@@ -449,7 +476,7 @@ async def main():
     if logf:
         print_results(runs, bdfs, logf)
 
-    runs_to_jsonf(logfile, runs, sort_keys=True, indent=4)
+    runs_to_jsonf(logfile, runs, detailed=opts.d, sort_keys=True, indent=4)
 
     if logf:
         logf.close()
