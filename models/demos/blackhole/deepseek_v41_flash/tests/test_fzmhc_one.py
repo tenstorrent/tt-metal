@@ -45,6 +45,8 @@ ARMS = {
     "fz_xs": {**_FZ, "DSV41_FZMHC_AE": "0", "DSV41_FZMHC_GS": "0"},
     "nofpf": {},
     "fz_nofpf": {"DSV41_FZMHC": "1"},
+    "mhc24": {"DSV41_FZMHC": "1", "DSV41_RFD_MHC24": "1"},
+    "mhc24_fpf": {**_FZ, "DSV41_RFD_MHC24": "1"},
 }
 MHC_ARMS = [a for a in os.environ.get("MHCP_ARMS", "fpf,fz").split(",") if a]
 _KEYS = sorted({k for d in ARMS.values() for k in d if not k.startswith("_")})

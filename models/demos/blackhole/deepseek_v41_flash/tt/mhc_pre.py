@@ -118,6 +118,14 @@ def mhcpost_flags(T, TL, emit_rm, ff):
     }
 
 
+def mhc24(T):
+    """DSV41_RFD_MHC24=1 (call time, default off; fronts with more than 16 token rows only, T <= 16 unchanged): the fz front with twin
+    projection cores (gs) also without the FPF buffer. At T=24 the projection cores compute 6 token groups one after the other (the
+    front's critical path, ~23 us of a ~33 us front, one-chip profile); twins halve that, and their second DRAM read of the 2.6 MB fp32
+    weights stays below it. Same tiles, same per-group compute: bit-identical to the stock front."""
+    return T is not None and T > 16 and os.environ.get("DSV41_RFD_MHC24", "0") == "1"
+
+
 def fzmhc_flags(G, ff, xf, wbank, wbf16, T=None):
     """fz_mhc lane switches (call time, default off; bit-identical to the stock front: same tiles in the same L1 places, same compute):
     DSV41_FZMHC=1 turns on, for the FRONT_FAST reader in the stock order with fp32 interleaved weights:
@@ -136,11 +144,11 @@ def fzmhc_flags(G, ff, xf, wbank, wbf16, T=None):
     e = os.environ.get
     if e("DSV41_FZMHC", "0") != "1" or not ff or xf or wbank or wbf16:
         return None
-    if T is not None and T > int(e("DSV41_FZMHC_TMAX", "16")):
+    if T is not None and T > int(e("DSV41_FZMHC_TMAX", "16")) and not mhc24(T):
         return None
     return {
         "xs": e("DSV41_FZMHC_XS", "1") == "1",
-        "gs": e("DSV41_FZMHC_GS", "0") == "1" and G >= int(e("DSV41_FZMHC_GS_G", "2")),
+        "gs": (e("DSV41_FZMHC_GS", "0") == "1" or mhc24(T)) and G >= int(e("DSV41_FZMHC_GS_G", "2")),
         "ae": e("DSV41_FZMHC_AE", "1") == "1",
     }
 
@@ -197,7 +205,7 @@ def mhc_mixes_cn(
     lp0 = os.environ.get("DSV41_MHC_LANEPAR", "0") == "1"
     ff0 = os.environ.get("DSV41_MHC_FRONT_FAST", "0") == "1" or lp0
     fz = fzmhc_flags(G, ff0, ff0 and mhc_front_xfirst(), wbank, wbf16, T)
-    if fz and resident is None:
+    if fz and resident is None and not mhc24(T):
         # without the FPF buffer (drafter fronts) twins would double the DRAM weight stream (2.6 MB) that bounds those fronts
         fz["gs"] = False
     KS, pcores, pgroups = fz_core_plan(S, G, avail, bool(fz and fz["gs"]))
