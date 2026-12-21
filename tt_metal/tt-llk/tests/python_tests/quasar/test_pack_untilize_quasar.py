@@ -11,11 +11,13 @@ from helpers.format_config import DataFormat, FormatConfig, InputOutputFormat
 from helpers.golden_generators import UntilizeGolden, get_golden_generator
 from helpers.llk_params import (
     DestAccumulation,
+    DestSync,
     PerfRunType,
 )
 from helpers.param_config import (
     flat_axes,
     generate_perf_input_dimensions,
+    generate_reduced_input_dimensions,
     generate_unary_input_dimensions,
     input_output_formats,
     parametrize,
@@ -38,16 +40,23 @@ from helpers.test_variant_parameters import (
 )
 from helpers.tile_constants import (
     MX_SUPPORTED_TILE_SIZES,
+    SUPPORTED_TILE_SIZES,
     is_mx_unsupported_tile_dims,
 )
 from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
-PACK_UNTILIZE_TILE_SIZES = [
-    (32, 32),
-    (1, 32),
-    (2, 32),
-]
+# Full format and dimension sweep. Every other supported tile shape runs the reduced sweep below.
+PACK_UNTILIZE_FULL_SWEEP_TILE_SIZES = [(32, 32), (1, 32), (2, 32)]
+
+# Reduced sweep: one float, one narrow-integer and one Int8 to Int32 pair, Float32 (unpack to Dest,
+# which runs on 16x16 only), Half dest sync, and the reduced input dimensions.
+PACK_UNTILIZE_REDUCED_SWEEP_FORMATS = (
+    (DataFormat.Float16_b, DataFormat.Float16_b),
+    (DataFormat.Int8, DataFormat.Int8),
+    (DataFormat.Int8, DataFormat.Int32),
+    (DataFormat.Float32, DataFormat.Float32),
+)
 
 # Quasar has no UInt16 encoding: UInt16 rides the Int16 datapath (see infer_data_formats).
 INT16_FORMATS = (DataFormat.Int16, DataFormat.UInt16)
@@ -90,12 +99,25 @@ def stimuli_spec_for(formats: FormatConfig) -> StimuliSpec:
     return StimuliSpec.uniform(low=-bound, high=bound)
 
 
+def pack_untilize_block_dimensions(tile_shape):
+    return [2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]
+
+
 def pack_untilize_perf_input_dimensions(dest_acc, dest_sync, tile_shape):
     # Besides the dest-full row and column, time the 2x2-tile block models untilize.
     # The functional sweep already runs it (generate_unary_input_dimensions).
     return generate_perf_input_dimensions(
         dest_acc, dest_sync, tile_shape, use_largest_fallback=True
-    ) + [[2 * tile_shape.total_row_dim(), 2 * tile_shape.total_col_dim()]]
+    ) + [pack_untilize_block_dimensions(tile_shape)]
+
+
+def pack_untilize_reduced_input_dimensions(dest_acc, dest_sync, tile_shape):
+    # The perf sweep times the 2x2-tile block, so the reduced functional sweep checks it too.
+    dimensions = generate_reduced_input_dimensions(
+        dest_acc, dest_sync=dest_sync, tile_shape=tile_shape
+    )
+    block = pack_untilize_block_dimensions(tile_shape)
+    return dimensions if block in dimensions else dimensions + [block]
 
 
 def generate_pack_untilize_combinations(
@@ -151,11 +173,17 @@ def generate_pack_untilize_combinations(
                 continue
             for dest_sync in dest_sync_modes:
                 tile_sizes = (
-                    select_perf_tile_sizes(PACK_UNTILIZE_TILE_SIZES)
+                    select_perf_tile_sizes(SUPPORTED_TILE_SIZES)
                     if is_perf
-                    else PACK_UNTILIZE_TILE_SIZES
+                    else SUPPORTED_TILE_SIZES
                 )
                 for tile_dims in tile_sizes:
+                    reduced = tile_dims not in PACK_UNTILIZE_FULL_SWEEP_TILE_SIZES
+                    if reduced and (
+                        (in_fmt, out_fmt) not in PACK_UNTILIZE_REDUCED_SWEEP_FORMATS
+                        or dest_sync != DestSync.Half
+                    ):
+                        continue
                     if is_mx_unsupported_tile_dims(in_fmt, out_fmt, tile_dims):
                         continue
                     if (
@@ -169,9 +197,11 @@ def generate_pack_untilize_combinations(
                             dest_acc, dest_sync, tile_shape
                         )
                         if is_perf
-                        else generate_unary_input_dimensions(
-                            dest_acc, dest_sync=dest_sync, tile_shape=tile_shape
-                        )
+                        else (
+                            pack_untilize_reduced_input_dimensions
+                            if reduced
+                            else generate_unary_input_dimensions
+                        )(dest_acc, dest_sync=dest_sync, tile_shape=tile_shape)
                     )
                     for dimensions in dimensions_list:
                         combinations.append(
