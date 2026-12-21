@@ -780,16 +780,16 @@ class Flux2Pipeline(PipelineAPIMixin):
             tt_latents = self._vae_decoder.preprocess_and_unpatchify(
                 latents, height=latents_height, width=latents_width
             )
-            masks = self._vae_decoder.padding_masks(height=latents_height, width=latents_width)
+            masks, ratio = self._vae_decoder.padding(height=latents_height, width=latents_width)
 
             if self._keeps_size_state(traced, width=width, height=height):
                 tracer = self._vae_decoder_tracers.get((width, height))
                 if tracer is None:
                     tracer = Tracer(self._vae_decoder.forward, device=self._mesh_device, clone_prep_inputs=False)
                     self._vae_decoder_tracers[width, height] = tracer
-                tt_decoded_output = tracer(tt_latents, masks, traced=traced)
+                tt_decoded_output = tracer(tt_latents, masks, ratio, traced=traced)
             else:
-                tt_decoded_output = self._vae_decoder.forward(tt_latents, masks)
+                tt_decoded_output = self._vae_decoder.forward(tt_latents, masks, ratio)
             # The decoder's output is flat, [N, 1, H * W, 3] tiled.
             # float_to_uint8 maps it in tiles and untilizes the flat tensor, and
             # the uint8 image is then made [N, H, W, 3] as a view.
