@@ -169,6 +169,7 @@ inline thread_local bool eltwise_binary_issue_phase0 = false;
 
 /// Whether the last @ref _llk_math_eltwise_binary_init_ with dest reuse on this Neo took the whole-tile schedule (a four-face tile: one move batch and one MOP run
 /// per tile). Only a reuse init writes it and only a reuse execute reads it, so plain binary ELFs do not carry it. Declared like @ref eltwise_binary_issue_phase0.
+/// Execute tests this flag rather than the face count of its tile shape, which costs HiFi four-face tiles more per tile.
 #ifdef ENV_LLK_INFRA
 static bool eltwise_binary_reuse_tile = false;
 #else
@@ -845,11 +846,17 @@ inline void _llk_math_eltwise_binary_init_(
             {
                 _llk_math_eltwise_binary_phase_major_addrmod_<PhaseMajorPath::PLAIN>(fidelity);
                 _llk_math_eltwise_binary_phase_major_mop_<PhaseMajorPath::PLAIN>(fidelity, tensor_shape, acc_to_dest);
+                // The whole-tile schedule rewinds through ADDR_MOD_3, so its moves take their own slot.
+                addr_mod_t {}.set(ELTWISE_BINARY_REUSE_TILE_MOVE_ADDR_MOD);
             }
             else
             {
                 _llk_math_eltwise_binary_phase_major_addrmod_<PATH>(fidelity);
                 _llk_math_eltwise_binary_phase_major_mop_<PATH>(fidelity, tensor_shape, acc_to_dest);
+                if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
+                {
+                    addr_mod_t {}.set(ADDR_MOD_3);
+                }
             }
         }
         else if (move_free)
@@ -865,10 +872,15 @@ inline void _llk_math_eltwise_binary_init_(
             // A plain MOP with more phases would step fidelity through the move slot; four-face HiFi ELWMUL takes the phase-major schedule above.
             LLK_ASSERT(fidelity.phase_count == 1, "Eltwise binary whole-tile destination reuse runs the plain MOP with one fidelity phase only");
             _llk_math_eltwise_binary_mop_config_<ELTWISE_BINARY_TYPE, EltwiseBinaryReuseDestType::NONE>(fidelity, tensor_shape, acc_to_dest);
+            addr_mod_t {}.set(ELTWISE_BINARY_REUSE_TILE_MOVE_ADDR_MOD);
         }
         else
         {
             _llk_math_eltwise_binary_mop_config_<ELTWISE_BINARY_TYPE, reuse_dest>(fidelity, tensor_shape, acc_to_dest);
+            if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
+            {
+                addr_mod_t {}.set(ADDR_MOD_3);
+            }
         }
         if constexpr (ELTWISE_BINARY_TYPE == EltwiseBinaryType::ELWMUL && MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi)
         {
@@ -882,21 +894,17 @@ inline void _llk_math_eltwise_binary_init_(
             eltwise_binary_issue_phase0 = false;
             eltwise_binary_hifi_init    = false;
         }
-    }
-
-    if constexpr (eltwise_binary_reuse_dest_move_free<ELTWISE_BINARY_TYPE, reuse_dest>())
-    {
-        // Every init of this op and reuse type stores the decision (false with direct indexing), so execute never reads one an earlier init left.
-        eltwise_binary_reuse_move_free =
-            _llk_math_eltwise_binary_reuse_dest_move_free_selected_<ELTWISE_BINARY_TYPE, reuse_dest, ENABLE_DIRECT_INDEXING>(acc_to_dest);
-        eltwise_binary_reuse_move_free_face_rows = static_cast<std::uint8_t>(padded_face_rows(tensor_shape));
-        eltwise_binary_reuse_move_free_num_faces = static_cast<std::uint8_t>(tensor_shape.total_num_faces());
+        if constexpr (eltwise_binary_reuse_dest_move_free<ELTWISE_BINARY_TYPE, reuse_dest>())
+        {
+            // Every init of this op and reuse type stores the decision, so execute never reads one an earlier init left.
+            eltwise_binary_reuse_move_free           = move_free;
+            eltwise_binary_reuse_move_free_face_rows = static_cast<std::uint8_t>(padded_face_rows(tensor_shape));
+            eltwise_binary_reuse_move_free_num_faces = static_cast<std::uint8_t>(tensor_shape.total_num_faces());
+        }
     }
 
     if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {
-        // The whole-tile schedule rewinds through ADDR_MOD_3, so its moves take their own slot.
-        addr_mod_t {}.set(reuse_tile ? ELTWISE_BINARY_REUSE_TILE_MOVE_ADDR_MOD : ADDR_MOD_3);
         eltwise_binary_reuse_tile = reuse_tile;
     }
 
@@ -995,16 +1003,17 @@ inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckerne
             "Eltwise binary HiFi phase 0 issue needs the tile shape init was given");
         if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
         {
-            const std::uint32_t face_dest_rows = padded_face_rows(tensor_shape);
-            for (std::uint32_t face_num = 0; face_num < tensor_shape.total_num_faces(); face_num++)
+            // A tile has at least one face, so the loop needs no zero-face guard.
+            std::uint32_t face_num = 0;
+            do
             {
-                eltwise_binary_reuse_dest_as_src<reuse_dest>(face_dest_rows);
+                eltwise_binary_reuse_dest_as_src<reuse_dest>(tensor_shape.face_r_dim);
                 if (issue_phase0)
                 {
                     _llk_math_eltwise_binary_phase_major_issue_phase0_<PATH>();
                 }
                 ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-            }
+            } while (++face_num < tensor_shape.total_num_faces());
         }
         else
         {
@@ -1018,12 +1027,13 @@ inline void _llk_math_eltwise_binary_(const std::uint32_t tile_idx, const ckerne
     }
     else if constexpr (reuse_dest != EltwiseBinaryReuseDestType::NONE)
     {
-        const std::uint32_t face_dest_rows = padded_face_rows(tensor_shape);
-        for (std::uint32_t face_num = 0; face_num < tensor_shape.total_num_faces(); face_num++)
+        // A tile has at least one face, so the loop needs no zero-face guard.
+        std::uint32_t face_num = 0;
+        do
         {
-            eltwise_binary_reuse_dest_as_src<reuse_dest>(face_dest_rows);
+            eltwise_binary_reuse_dest_as_src<reuse_dest>(tensor_shape.face_r_dim);
             ckernel::ckernel_template::run_bank0_sw_cntl(instrn_buffer);
-        }
+        } while (++face_num < tensor_shape.total_num_faces());
     }
     else
     {
