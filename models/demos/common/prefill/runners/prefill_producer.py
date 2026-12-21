@@ -21,7 +21,7 @@ import torch
 from loguru import logger
 
 import ttnn
-from models.demos.common.prefill.adapter import DEFAULT_MODEL, get_adapter
+from models.demos.common.prefill.adapter import selected_adapter, validate_manifest_model
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
@@ -67,6 +67,8 @@ def _apply_manifest_env(manifest_path: str) -> dict:
 
     with open(manifest_path) as f:
         manifest = yaml.safe_load(f) or {}
+
+    validate_manifest_model(manifest)
 
     def sd(key, val):
         if val is not None:
@@ -166,7 +168,12 @@ def _load_env_config(check_budget: bool = True) -> None:
     MTP_LEVELS = int(os.environ.get("PREFILL_MTP_LEVELS", 0))
     # Decode's level count: the levels past MTP_LEVELS are table aliases of level 0's rows, acked with it.
     MTP_DECODE_LEVELS = int(os.environ.get("PREFILL_MTP_DECODE_LEVELS", MTP_LEVELS))
-    ADAPTER = get_adapter(os.environ.get("PREFILL_MODEL", DEFAULT_MODEL))
+    if not check_budget and not os.environ.get("PREFILL_MODEL"):
+        # Importing payload helpers does not launch a producer. main() applies the manifest first.
+        ADAPTER = PASS_SCHEDULE = None
+        NUM_LAYERS = NUM_ACK_LAYERS = 0
+        return
+    ADAPTER = selected_adapter()
     # Default from the adapter's own depth (see prefill_runner.py's MODEL_CFG.NUM_LAYERS
     # pattern) rather than a literal -- a hardcoded default silently under-covers any model
     # deeper than that literal when a manifest omits PREFILL_NUM_LAYERS.
@@ -886,9 +893,7 @@ def _read_slot_kv_and_check_pcc(
     golden_cap = int(os.environ.get("PREFILL_PCC_GOLDEN_LEN", "0"))
     if golden_cap:
         real_len = min(real_len, golden_cap)
-    if ADAPTER.name == "gemma4_d_p":
-        from models.demos.gemma4_d_p.tt.runners.kv_validation import read_slot_kv_and_check_pcc as check
-    elif ADAPTER.name == "minimax_m3":
+    if ADAPTER.name == "minimax_m3":
         check = _read_slot_kv_and_check_pcc_m3
     elif ADAPTER.name == "llama_3p1_8b":
         check = _read_slot_kv_and_check_pcc_llama
