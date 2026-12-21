@@ -13,9 +13,8 @@ from safetensors import safe_open
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import build_payload, gather_rows, read_shards
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
-from models.demos.deepseek_v3_d_p.tests.test_flash41_front import _host
-from models.demos.deepseek_v3_d_p.tests.test_flash41_input import _read, _request
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, FlashAttention
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
@@ -54,7 +53,7 @@ def test_layer_zero_attention(mesh_device):
     )
 
     def request(slot, lo, hi):
-        return _request(mesh, PrefillChunk(slot, lo, hi), 0, prompt=tokens, capacity=len(tokens))[:2]
+        return build_payload(mesh, PrefillChunk(slot, lo, hi), 0, prompt=tokens, capacity=len(tokens))[:2]
 
     ids, meta = [ttnn.to_device(t, mesh) for t in request(0, start, len(tokens))]
 
@@ -75,7 +74,7 @@ def test_layer_zero_attention(mesh_device):
             for src, dst in zip(request(slot, lo, hi), (ids, meta), strict=True):
                 ttnn.copy_host_to_device_tensor(src, dst)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-            indices = _read(op.window.indices).reshape(5120, 128)
+            indices = read_shards(op.window.indices).reshape(5120, 128)
             positions = torch.arange(lo, hi // 64 * 64)[:, None]
             cols = torch.arange(128)[None, :]
             first = (positions - 127).clamp(min=0)
@@ -84,7 +83,7 @@ def test_layer_zero_attention(mesh_device):
             assert torch.equal(indices[: len(positions)], expected)
         with safe_open(d / "layer_00.safetensors", framework="pt") as f:
             gold = f.get_tensor("attn_out").float()
-            got = _host(out).float()
+            got = gather_rows(out).float()
             assert torch.isfinite(got).all()
             pcc = torch.corrcoef(torch.stack((got.flatten(), gold.flatten())))[0, 1]
             relative = (gold - got).norm() / gold.norm()
@@ -177,14 +176,14 @@ def test_sparse_owner_and_consumer(mesh_device):
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
         ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        ids = _read(source.selected).reshape(5120, 640)[:, 128:].contiguous() - 2 * DEPTH
+        ids = read_shards(source.selected).reshape(5120, 640)[:, 128:].contiguous() - 2 * DEPTH
         assert (ids >= 0).all() and (ids < ((pos.T + 1) // 2)).all()
         assert (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
         ranks = torch.searchsorted(gold, ids).clamp_max(511)
         overlap = (gold.gather(1, ranks) == ids).float().mean()
         print(f"[SC1] layer 2 selected pair overlap {overlap.item()}", flush=True)
         # Gate the attention output. Two close candidates can exchange ranks at the cutoff.
-        actual = [_host(y).float() for y in outputs]
+        actual = [gather_rows(y).float() for y in outputs]
         for i, (got, (_, _, want)) in enumerate(zip(actual, calls, strict=True)):
             error = (got - want).norm() / want.norm()
             pcc = torch.corrcoef(torch.stack((got.flatten(), want.flatten())))[0, 1]
@@ -192,6 +191,6 @@ def test_sparse_owner_and_consumer(mesh_device):
             assert pcc >= 0.99 and error <= 0.15
         ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
         for got, y in zip(actual, outputs, strict=True):
-            assert torch.equal(got, _host(y).float())
+            assert torch.equal(got, gather_rows(y).float())
     finally:
         ttnn.release_trace(mesh, trace)

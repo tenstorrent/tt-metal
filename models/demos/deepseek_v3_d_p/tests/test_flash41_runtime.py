@@ -133,7 +133,7 @@ def test_native_cache_comparison():
     import torch
     from safetensors import safe_open
 
-    from models.demos.deepseek_v3_d_p.tests.test_flash41_sc1 import _check, _decode
+    from models.demos.deepseek_v3_d_p.tests.flash41.records import comparison_errors, decode_record
 
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires s56320 reference")
@@ -156,6 +156,6 @@ def test_native_cache_comparison():
                     raw[:, 128:132] = scale.view(torch.uint8)
                 else:
                     raw = target.bfloat16().view(torch.uint8)
-                got = _decode(raw.numpy().tobytes(), kind == "index_k")
-                assert not list(_check(root, drift, layer, kind, got, 0, end))
-                assert len(list(_check(root, drift, layer, kind, -got, 0, end))) == 2
+                got = decode_record(raw.numpy().tobytes(), kind == "index_k")
+                assert not list(comparison_errors(root, drift, layer, kind, got, 0, end))
+                assert len(list(comparison_errors(root, drift, layer, kind, -got, 0, end))) == 2

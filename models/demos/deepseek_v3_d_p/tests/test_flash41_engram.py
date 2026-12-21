@@ -10,7 +10,7 @@ import torch
 
 import ttnn
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.deepseek_v3_d_p.tests.test_flash41_input import CAPACITY, _request
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import CAPACITY, build_payload
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import engram
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram import DeviceTable, EngramLookup
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
@@ -92,7 +92,7 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path):
     lookup = EngramLookup(stage, hasher, tables)
     assert lookup.cores == 81
     first = PrefillChunk(0, 0, CHUNK)
-    host_ids, host_meta, _ = _request(mesh, first, 0, VOCAB)
+    host_ids, host_meta, _ = build_payload(mesh, first, 0, VOCAB)
     ids, meta = ttnn.to_device(host_ids, mesh), ttnn.to_device(host_meta, mesh)
     streams = {}
 
@@ -101,7 +101,7 @@ def test_engram_galaxy(mesh_device, monkeypatch, tmp_path):
         lookup()
 
     def check(chunk, seed, trace=None):
-        h_ids, h_meta, values = _request(mesh, chunk, seed, VOCAB)
+        h_ids, h_meta, values = build_payload(mesh, chunk, seed, VOCAB)
         ttnn.copy_host_to_device_tensor(h_ids, ids)
         ttnn.copy_host_to_device_tensor(h_meta, meta)
         if trace is None:

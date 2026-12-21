@@ -7,7 +7,7 @@ import pytest
 import torch
 
 import ttnn
-from models.demos.deepseek_v3_d_p.tests.test_flash41_input import _read
+from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.attention import DEPTH, run_workers
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History
 
@@ -67,7 +67,7 @@ def test_pair_history(mesh_device):
             for dst, w in ((cache.kv, 512), (cache.keys, 128)):
                 for chip in ttnn.get_device_tensors(ttnn.from_device(dst)):
                     assert torch.equal(ttnn.to_torch(chip).reshape(2, 5120, w), expected[:, :, :w])
-            got = _read(indices).reshape(5120, 640)
+            got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
             col = torch.arange(640)
             count = (p + 1).clamp(max=128)
