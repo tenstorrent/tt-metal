@@ -30,10 +30,13 @@
   team: runtime
   budget_type: integration
 
-# --- Sockets (distributed HD socket) ---
+# --- Sockets (distributed HD socket; idle Ethernet host sockets need host memory mapped to NOC) ---
 # H2DSocketHostPushOrderingStress uses a single-device fixture, so *HDSocketFixture* does not select it.
 - name: bh_multicard_sockets
-  cmd: ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='*HDSocketFixture*:*H2DSocketHostPushOrderingStress*'
+  cmd: |
+    ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='*HDSocketFixture*:*H2DSocketHostPushOrderingStress*'
+    TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='IdleEthernetHDSocketTest.*'
+    TT_METAL_SLOW_DISPATCH_MODE=1 mpirun --allow-run-as-root -np 2 --bind-to none --tag-output ./build/test/tt_metal/distributed/multiproc_loopback_test --gtest_filter='IdleEthernetMultiProcLoopbackFixture.*'
   skus:
     bh_loudbox:
       timeout: 10
@@ -65,12 +68,11 @@
   team: runtime
   budget_type: integration
 
-# --- Galaxy: sockets and semaphores on idle Ethernet cores (slow dispatch only) ---
+# --- Galaxy: mesh sockets and semaphores on idle Ethernet cores (slow dispatch only) ---
 - name: galaxy_idle_eth_sockets
   cmd: |
-    TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='IdleEthernet*'
+    TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/distributed/distributed_unit_tests --gtest_filter='IdleEthernetMeshSocketTest.*'
     TT_METAL_SLOW_DISPATCH_MODE=1 ./build/test/tt_metal/unit_tests_api --gtest_filter='MeshDispatchFixture.IdleEthernetGlobalSemaphores'
-    TT_METAL_SLOW_DISPATCH_MODE=1 mpirun --allow-run-as-root -np 2 --bind-to none --tag-output ./build/test/tt_metal/distributed/multiproc_loopback_test --gtest_filter='IdleEthernetMultiProcLoopbackFixture.*'
   skus:
     bh_galaxy:
       timeout: 1
