@@ -1083,6 +1083,9 @@ def test_optimize_decoupled_tis_gives_each_micro_batch_its_prox(monkeypatch):
         trainer._optimize(batch, np.zeros(4, dtype=np.float32), prox)
     assert [o[0, 0] for o in olds] == pytest.approx([0.1, 0.2, 0.1, 0.2])
     assert len(prox) == 2
+    # Second mini-epoch: pi = 0.3 and 0.4, pi_prox = 0.1 and 0.2, -log pi_rollout = 1.5.
+    assert trainer.metrics["logprob_mismatch_mean"] == pytest.approx(1.15)
+    assert trainer.metrics["prox_mismatch_mean"] == pytest.approx(1.35)
 
 
 def test_optimize_masks_truncated_completions(monkeypatch):
@@ -1681,8 +1684,7 @@ def test_clipping_stats_counts_tokens_whose_clipped_term_is_the_min():
 
     new = np.array([[-0.5, 0.0, 9.0], [0.5, 0.0, 9.0]], dtype=np.float32)
     mask = np.array([[1, 1, 0], [1, 1, 0]], dtype=np.float32)
-    mismatch, clipped = clipping_stats(np.zeros_like(new), new, mask, np.array([1.0, -1.0]), eps=0.2)
-    np.testing.assert_array_equal(mismatch, [0.5, 0.0, 0.5, 0.0])
+    clipped = clipping_stats(np.zeros_like(new), new, mask, np.array([1.0, -1.0]), eps=0.2)
     np.testing.assert_array_equal(clipped, [True, False, True, False])
 
 

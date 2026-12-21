@@ -1099,17 +1099,15 @@ def place_old_nlog_probs(
 
 def clipping_stats(
     old_np: np.ndarray, new_np: np.ndarray, mask_np: np.ndarray, adv_np: np.ndarray, eps: float
-) -> Tuple[np.ndarray, np.ndarray]:
-    """Per completion token: ``|log pi - log pi_old|``, and whether the clipped term is the minimum (zero gradient).
+) -> np.ndarray:
+    """Per completion token: whether the clipped term is the minimum (zero gradient).
 
     ``old_np`` / ``new_np`` are ``[B, Tp]`` negative log-probs, ``mask_np`` the completion mask, ``adv_np`` ``[B]``.
     """
-    log_ratio = old_np - new_np
-    ratio = np.exp(log_ratio)
+    ratio = np.exp(old_np - new_np)
     adv = adv_np[:, None]
     clipped = ((ratio > 1.0 + eps) & (adv > 0)) | ((ratio < 1.0 - eps) & (adv < 0))
-    tokens = mask_np > 0
-    return np.abs(log_ratio[tokens]), clipped[tokens]
+    return clipped[mask_np > 0]
 
 
 def compute_tis_weights(old_np: np.ndarray, prox_np: np.ndarray, mask_np: np.ndarray, cap: float) -> np.ndarray:
@@ -1708,8 +1706,8 @@ class GRPOTrainer:
         the PPO ratio's ``pi_old`` and ``tis_np`` is ``None`` with ``"ppo-is"``.
         """
         eps = self.config.epsilon
-        mismatch = np.concatenate([clipping_stats(o, n, m, a, eps)[0] for o, _, n, m, a, _ in micro_batch_logprobs])
-        clipped = np.concatenate([clipping_stats(p, n, m, a, eps)[1] for _, p, n, m, a, _ in micro_batch_logprobs])
+        mismatch = np.concatenate([np.abs(o - n)[m > 0] for o, _, n, m, _, _ in micro_batch_logprobs])
+        clipped = np.concatenate([clipping_stats(p, n, m, a, eps) for _, p, n, m, a, _ in micro_batch_logprobs])
         ppo_kl = np.concatenate([(n - p)[m > 0] for _, p, n, m, _, _ in micro_batch_logprobs])
         self.metrics["logprob_mismatch_mean"] = float(mismatch.mean()) if mismatch.size else 0.0
         self.metrics["logprob_mismatch_max"] = float(mismatch.max()) if mismatch.size else 0.0
