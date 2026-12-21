@@ -43,6 +43,8 @@
 #include <tt-umd/io_window/io_window.hpp>
 #include "tt_metal/distributed/fd_mesh_command_queue.hpp"
 #include "tt_metal/distributed/mesh_device_impl.hpp"
+#include <tt-metalium/experimental/device.hpp>
+#include "impl/kernels/kernel.hpp"
 
 namespace tt::tt_metal::distributed {
 
@@ -261,7 +263,28 @@ std::shared_ptr<MeshBuffer> add_loopback_kernel(
     std::size_t page_size,
     std::size_t data_size,
     uint32_t num_iterations,
-    H2DMode h2d_mode) {
+    H2DMode h2d_mode,
+    CoreType core_type = CoreType::WORKER) {
+    if (core_type == CoreType::ETH) {
+        // HOST_PUSH lands pages in the core's own FIFO, so no scratch page.
+        TT_FATAL(h2d_mode == H2DMode::HOST_PUSH, "An idle Ethernet loopback reads a HOST_PUSH socket");
+        CreateKernel(
+            program,
+            "tests/tt_metal/tt_metal/test_kernels/misc/socket/pcie_socket_loopback.cpp",
+            core,
+            EthernetConfig{
+                .eth_mode = Eth::IDLE,
+                .noc = NOC::NOC_0,
+                .compile_args = {
+                    static_cast<uint32_t>(input_socket.get_config_buffer_address()),
+                    static_cast<uint32_t>(output_socket.get_config_buffer_address()),
+                    static_cast<uint32_t>(page_size),
+                    static_cast<uint32_t>(data_size),
+                    static_cast<uint32_t>(num_iterations),
+                    false,
+                    0}});
+        return nullptr;
+    }
     // DEVICE_PULL landing slot (CT arg 6): the H2D FIFO lives in pinned host memory, so the
     // loopback kernel needs a page of local L1 to pull into before writing back to the D2H socket.
     const ReplicatedBufferConfig scratch_buffer_config{.size = page_size};
@@ -319,7 +342,8 @@ void drive_hd_socket_loopback(
         page_size,
         data_size,
         num_iterations,
-        h2d_mode);
+        h2d_mode,
+        socket_core.core_type);
 
     const uint32_t num_txns = data_size / page_size;
     std::vector<uint32_t> src_vec(data_size / sizeof(uint32_t));
@@ -747,6 +771,44 @@ TEST_F(HDSocketFixture, H2DSocket) {
             test_h2d_socket(
                 mesh_device_, 16512, 1088, 156672, h2d_mode, 50, MeshCoreCoord(recv_coord, CoreCoord(0, 1)));
         }
+    }
+}
+
+// Idle Ethernet cores run kernels only under slow dispatch.
+class IdleEthernetHDSocketTest : public MeshDeviceFixtureBase {
+protected:
+    IdleEthernetHDSocketTest() :
+        MeshDeviceFixtureBase(Config{.mesh_shape = MeshShape{1, 2}, .allow_slow_dispatch = true}) {}
+
+    void SetUp() override {
+        if (getenv("TT_METAL_SLOW_DISPATCH_MODE") == nullptr) {
+            GTEST_SKIP() << "Idle Ethernet cores run kernels only under slow dispatch";
+        }
+        MeshDeviceFixtureBase::SetUp();
+    }
+};
+
+TEST_F(IdleEthernetHDSocketTest, Loopback) {
+    if (!experimental::GetMemoryPinningParameters(*mesh_device_).can_map_to_noc) {
+        GTEST_SKIP() << "Mapping host memory to NOC is not supported on this system";
+    }
+    bool ran = false;
+    for (const auto& coord : MeshCoordinateRange(mesh_device_->shape())) {
+        if (!is_device_coord_mmio_mapped(mesh_device_, coord)) {
+            continue;
+        }
+        const auto eth_cores = experimental::Device::get_available_idle_ethernet_cores(*mesh_device_, coord);
+        if (eth_cores.empty()) {
+            continue;
+        }
+        const MeshCoreCoord socket_core(coord, eth_cores.front(), CoreType::ETH);
+        // Plain, then wrapping with large pages.
+        test_hd_socket_loopback(mesh_device_, 1024, 64, 1024, H2DMode::HOST_PUSH, 50, socket_core);
+        test_hd_socket_loopback(mesh_device_, 4096, 1088, 78336, H2DMode::HOST_PUSH, 10, socket_core);
+        ran = true;
+    }
+    if (!ran) {
+        GTEST_SKIP() << "No MMIO device has an idle Ethernet core";
     }
 }
 
