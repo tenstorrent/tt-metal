@@ -14,7 +14,11 @@
 
 namespace ckernel::sfpu {
 
-// The Wormhole and Blackhole kernel, unchanged, so that api/compute/ldexp.h builds for Quasar. It does not run there:
+// A float32's exponent bias, and the biased exponent of inf and NaN.
+constexpr int FP32_EXPONENT_BIAS = 127;
+constexpr int FP32_EXPONENT_INF_NAN = 255;
+
+// The Wormhole and Blackhole kernel, with a plain store and dst_reg++, so that api/compute/ldexp.h builds for Quasar. It does not run there:
 // Quasar takes ldexp through ttnn.experimental.quasar.ldexp, whose binary_ng never calls ldexp_binary_tile, and the
 // main binary_ng that does cannot build its program on Quasar (its data movement kernels are not Quasar kernels).
 
@@ -35,7 +39,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
     const sfpi::vFloat t = b_clamped + ROUND_TO_INT;
     const sfpi::vFloat f = b_clamped - (t - ROUND_TO_INT);
     const sfpi::vInt ea = sfpi::exexp(a, sfpi::ExponentMode::Biased);
-    const sfpi::vFloat m = sfpi::setexp(a, 127);
+    const sfpi::vFloat m = sfpi::setexp(a, FP32_EXPONENT_BIAS);
 
     sfpi::vFloat r = 0x1.41cp-13f;
     r = r * f + 0x1.5f4p-10f;
@@ -44,18 +48,19 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
     r = r * f + sfpi::vConstFloatPrgm1;
     r = r * f + sfpi::vConstFloatPrgm0;
     r = r * f;
-    const sfpi::vInt shift = ea + (sfpi::as<sfpi::vInt>(t) - ROUND_TO_INT_BITS) - 127;
+    // Added to result's debiased exponent, which makes it the biased exponent of the scaled value.
+    const sfpi::vInt shift = ea + (sfpi::as<sfpi::vInt>(t) - ROUND_TO_INT_BITS);
 
     sfpi::vFloat result = m * r + m;
 
     // Zero and a flushed subnormal give a signed zero, inf and NaN stay as they are; a finite a takes its own
     // exponent and n back.
-    sfpi::vInt e = sfpi::exexp(result, sfpi::ExponentMode::Biased);
+    sfpi::vInt e = sfpi::exexp(result);
     v_if(ea == 0) { result = sfpi::copysgn(sfpi::vFloat(0.0f), a); }
-    v_elseif(ea == 255) { result = a; }
+    v_elseif(ea == FP32_EXPONENT_INF_NAN) { result = a; }
     v_else {
         e += shift;
-        v_if(e >= 255) { result = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), result); }
+        v_if(e >= FP32_EXPONENT_INF_NAN) { result = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), result); }
         v_elseif(e < 1) { result = sfpi::copysgn(sfpi::vFloat(0.0f), result); }
         v_else { result = sfpi::setexp(result, e); }
         v_endif;
@@ -64,7 +69,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_fp32_(sfpi::vFloat a, sfpi::vFloat b) {
 
     // b = +inf scales by inf and b = -inf by 0, so 0 * 2^inf and inf * 2^-inf are NaN; a NaN b stays NaN. A product
     // with 0 comes back as +0, so a's sign is put back.
-    v_if(sfpi::exexp(b, sfpi::ExponentMode::Biased) == 255) {
+    v_if(sfpi::exexp(b, sfpi::ExponentMode::Biased) == FP32_EXPONENT_INF_NAN) {
         sfpi::vFloat scale = b;
         v_if(b == -std::numeric_limits<float>::infinity()) { scale = 0.0f; }
         v_endif;
@@ -88,7 +93,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     // bfloat16 b below -252 is -253, for which that is 1/2 = 2^(w - 1), or clamped to -253.5, for which 1/4 leaves
     // a * 2^-254, subnormal for any finite a and flushed by the multiplies. A factor of 0 there would make an inf a
     // NaN, which Blackhole does not store back as the signed inf.
-    const auto [s, xlog2] = sfpi::min_max(sfpi::clamp(b, -253.5f, 254.0f) * 0.5f + 127.0f, sfpi::vFloat(1.0f));
+    const auto [s, xlog2] = sfpi::min_max(sfpi::clamp(b, -253.5f, 254.0f) * 0.5f + static_cast<float>(FP32_EXPONENT_BIAS), sfpi::vFloat(1.0f));
     const sfpi::vInt z = _float_to_int32_for_exp_21f_(xlog2);
     const sfpi::vInt exponential_part = sfpi::exexp(sfpi::as<sfpi::vFloat>(z), sfpi::ExponentMode::Biased);
     sfpi::vFloat frac = sfpi::convert<sfpi::vFloat>(sfpi::exman(sfpi::as<sfpi::vFloat>(z)), sfpi::RoundMode::Nearest);
@@ -111,6 +116,7 @@ sfpi_inline sfpi::vFloat _sfpu_ldexp_bf16_(sfpi::vFloat a, sfpi::vFloat b) {
     return a * y * y * s;
 }
 
+// APPROXIMATION_MODE is accepted and ignored: both forms are exact up to their one rounding.
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sfpu_ldexp(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {

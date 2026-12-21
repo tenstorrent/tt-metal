@@ -375,17 +375,18 @@ def test_ldexp_mixed_dtype_rejected(device, expect_error):
         ttnn.ldexp(tt_a, tt_b)
 
 
-def test_ldexp_bfloat8_b(device):
-    """bfloat8_b operands, unpacked to bfloat16 for the same kernel: within one ULP of the exact product of the
+@pytest.mark.parametrize("dtype", [ttnn.bfloat8_b, ttnn.bfloat4_b], ids=["bfloat8_b", "bfloat4_b"])
+def test_ldexp_block_float(device, dtype):
+    """Block-float operands, unpacked to bfloat16 for the same kernel: within one ULP of the exact product of the
     values the operands hold, written as bfloat16."""
     generator = torch.Generator().manual_seed(0)
     input_a = (torch.rand((64, 64), generator=generator) * 200 - 100).to(torch.bfloat16)
     input_b = torch.randint(-140, 140, (64, 64), generator=generator).to(torch.bfloat16)
-    tt_a = ttnn.from_torch(input_a, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
-    tt_b = ttnn.from_torch(input_b, dtype=ttnn.bfloat8_b, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_a = ttnn.from_torch(input_a, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    tt_b = ttnn.from_torch(input_b, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
     result = ttnn.to_torch(ttnn.ldexp(tt_a, tt_b, dtype=ttnn.bfloat16))
     golden = _ldexp_exact(ttnn.to_torch(tt_a), ttnn.to_torch(tt_b))
-    _check_ldexp(golden, result, "ldexp bfloat8_b")
+    _check_ldexp(golden, result, f"ldexp {dtype}")
 
 
 # ─────────────────────────────────────────────────────────────────────────────
