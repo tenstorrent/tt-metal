@@ -248,7 +248,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     (void)packer_l1_acc;
 
     const CoreCoord grid_size = args.program_config.compute_with_storage_grid_size;
-    const bool exp_approx_mode = args.program_config.exp_approx_mode.value_or(true);
+    const bool exp_approx_mode = args.program_config.exp_approx_mode.value_or(math_approx_mode);
     const CoreRange core_grid({0, 0}, {grid_size.x - 1, grid_size.y - 1});
     const CoreRangeSet core_grid_set(core_grid);
     const uint32_t num_cores = grid_size.x * grid_size.y;
