@@ -386,14 +386,19 @@ void kernel_main() {
             p_global_vars[0] = global_result.variance;
 
 #ifdef GN_DISTRIBUTED_AG
-            // Stage the DEVICE-GLOBAL stat (post intra-device combine) for the fabric AG — not the
-            // per-core local, so the cross-device Chan merge sees full per-device statistics.
-            stick_u16[m * 2 + 0] = global_result.mean;
-            stick_u16[m * 2 + 1] = global_result.variance;
-            // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
-            // back, which makes those stores land before the NoC write to the forwarder reads this stick.
-            (void)ckernel::load_blocking(&stick_u16[m * 2]);
-            (void)ckernel::load_blocking(&stick_u16[m * 2 + 1]);
+            {
+                // Stage the DEVICE-GLOBAL stat (post intra-device combine) for the fabric AG — not the
+                // per-core local, so the cross-device Chan merge sees full per-device statistics.
+                // Element m of stats_local is this group's [mean, var] pair; closing the lock writes it back from
+                // the cache (Quasar DM cores) before the NoC reads the stick.
+                const auto stick_lock = stats_local.scoped_lock(m, 1);
+                stick_u16[m * 2 + 0] = global_result.mean;
+                stick_u16[m * 2 + 1] = global_result.variance;
+                // A RISC-V store can retire before it lands in L1. load_blocking reads the mean and variance
+                // back, which makes those stores land before the NoC write to the forwarder reads this stick.
+                (void)ckernel::load_blocking(&stick_u16[m * 2]);
+                (void)ckernel::load_blocking(&stick_u16[m * 2 + 1]);
+            }
 #endif
 
 #ifndef GN_DISTRIBUTED_AG
@@ -517,7 +522,9 @@ void kernel_main() {
         }
         noc.async_read_barrier();
 
-        // 4. Chan-merge the ring_size per-device stats per group; overwrite dfb_ex_global.
+        // 4. Chan-merge the ring_size per-device stats per group; overwrite dfb_ex_global. The lock drops any
+        // stale cached copy of the sticks the NoC just wrote (Quasar DM cores).
+        const auto gathered_lock = stats_gathered.scoped_lock(0, ring_size * stick_bytes / sizeof(uint32_t));
         auto gathered_u16 = reinterpret_cast<volatile uint16_t*>(gbase);
         constexpr uint32_t stick_stride_u16 = stick_bytes / 2;  // uint16 elements per device stick
         auto out_ptr = global_base_ptr;
