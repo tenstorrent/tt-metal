@@ -23,7 +23,9 @@ import numpy as np
 import torch
 from safetensors import safe_open
 
-from .identity import FlashCheckpoint, PackedArtifact
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
+
+from .artifact import PackedArtifact
 
 BLOCK_ROWS = 1 << 20
 _GAPS = 32  # a gap past 10 already rounds every e4m3 significand to 0

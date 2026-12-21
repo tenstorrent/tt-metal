@@ -13,10 +13,10 @@ import torch
 from safetensors import safe_open
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.expert_cache import LOCAL, MESH, expert_cache
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_device_params
 
 

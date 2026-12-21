@@ -7,8 +7,8 @@ import socket
 
 import ttnn
 from models.demos.common.prefill.adapter import KvCaches
-
-from .schedule import RECORDS, SlotState
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import SlotState
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.records import RECORDS
 
 
 def address_table(mesh, bases, banks, slots, max_seq_len, stage_layouts=None):

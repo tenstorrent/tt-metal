@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import codecs as codecs
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41 import codecs
 from models.demos.deepseek_v3_d_p.utils.checkpoint import load_tensors
 
 

@@ -1,13 +1,11 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
 #
 # SPDX-License-Identifier: Apache-2.0
-"""Flash SC1 checkpoint and immutable packed artifact identities."""
+"""Flash checkpoint source identity."""
 
 import hashlib
 import json
-from dataclasses import dataclass
 from functools import cached_property
-from math import prod
 from pathlib import Path
 
 import torch
@@ -40,7 +38,7 @@ def check_revision(root: Path) -> None:
                 raise ValueError(f"{name} differs from the Flash reference at {REVISION}, got SHA-256 {actual}")
 
 
-def _generation(path: Path) -> list[int]:
+def file_generation(path: Path) -> list[int]:
     info = path.stat()
     return [info.st_dev, info.st_ino, info.st_ctime_ns, info.st_size]
 
@@ -75,49 +73,10 @@ class FlashCheckpoint(PrefillCheckpoint):
         self.verify_revision()
         index = (self.root / "model.safetensors.index.json").read_bytes()
         mapping = json.loads(index)["weight_map"]
-        files = {name: _generation(self.root / name) for name in sorted({mapping[k] for k in self.names})}
+        files = {name: file_generation(self.root / name) for name in sorted({mapping[k] for k in self.names})}
         return {
             "revision": REVISION,
             "config": hashlib.sha256(json.dumps(self.text, sort_keys=True).encode()).hexdigest(),
             "index": hashlib.sha256(index).hexdigest(),
             "shards": hashlib.sha256(json.dumps(files).encode()).hexdigest(),
         }
-
-
-@dataclass(frozen=True)
-class PackedArtifact:
-    """Keep manifests next to immutable files. Re-adopt after copying to another filesystem."""
-
-    path: Path
-    source: dict
-    layer: int
-    format: str
-    shape: tuple[int, ...]
-    itemsize: int
-
-    @property
-    def manifest(self) -> Path:
-        return self.path.with_name(self.path.name + ".json")
-
-    def _record(self) -> dict:
-        generation = _generation(self.path)
-        if generation[-1] != prod(self.shape) * self.itemsize:
-            raise ValueError(f"Invalid packed length for {self.path}")
-        return dict(
-            source=self.source,
-            layer=self.layer,
-            format=self.format,
-            shape=list(self.shape),
-            itemsize=self.itemsize,
-            generation=generation,
-        )
-
-    def publish(self) -> None:
-        tmp = self.manifest.with_suffix(".tmp")
-        tmp.write_text(json.dumps(self._record(), sort_keys=True))
-        tmp.replace(self.manifest)
-
-    def verify(self) -> Path:
-        if not self.manifest.is_file() or json.loads(self.manifest.read_text()) != self._record():
-            raise ValueError(f"Missing or incompatible Flash cache manifest for {self.path}")
-        return self.path

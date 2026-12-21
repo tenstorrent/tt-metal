@@ -12,8 +12,8 @@ import torch.nn.functional as F
 from safetensors import safe_open
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram_block import TtEngram
 
 

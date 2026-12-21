@@ -13,7 +13,7 @@ from safetensors import safe_open
 import ttnn
 from models.demos.common.prefill.runners.migration import serialize_device_map
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import measure_accuracy, nrmse
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import RECORDS
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.records import RECORDS
 
 
 def decode_record(raw, index):

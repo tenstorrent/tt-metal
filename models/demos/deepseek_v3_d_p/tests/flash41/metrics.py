@@ -19,7 +19,7 @@ from models.demos.common.prefill.runners.ci.summarize_ci_run import (
     _spans_from_logs,
     ci_probe_chunks,
 )
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.schedule import CHUNK
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 
 CHUNKS = 11
 # GLM-5.3 SC1 on 8 x 4: run_multirank_pcc.sh, request_len=1044480 and chunk_size=5120.

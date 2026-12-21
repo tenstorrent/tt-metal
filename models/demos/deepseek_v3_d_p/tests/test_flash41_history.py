@@ -12,11 +12,11 @@ import torch
 from safetensors import safe_open
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.checkpoint import PrefillCheckpoint
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.roles import prefill_roles
 from models.demos.deepseek_v3_d_p.tests.flash41_checkpoint import check_flash_reference
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.compression import HistoryProjection
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.residual import FlashResidual, TerminalKV
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.roles import prefill_roles
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 
 

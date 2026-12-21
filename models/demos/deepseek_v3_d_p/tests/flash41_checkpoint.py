@@ -5,7 +5,7 @@
 
 from pathlib import Path
 
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.identity import FlashCheckpoint
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 
 
 def check_flash_reference(root: Path) -> None:

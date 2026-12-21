@@ -3,11 +3,11 @@
 """Adapt whole Flash rows to the common MoE block's 8 x 4 boundary."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import EXPERTS, HIDDEN, INNER
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import MoEBlockFfnOptions, TtMoEBlockFfn
 
 from .expert_cache import expert_cache
-from .identity import EXPERTS, HIDDEN, INNER
 from .norm import TtLocalRmsNorm
 
 

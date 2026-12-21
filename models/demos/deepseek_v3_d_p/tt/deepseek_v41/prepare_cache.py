@@ -8,11 +8,11 @@ import os
 from pathlib import Path
 
 import ttnn
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
 from models.demos.deepseek_v3_d_p.tt.runners.adapters.deepseek_v41_flash import FlashAdapter
 
 from .engram_cache import engram_artifact, prepare
 from .expert_cache import MESH, expert_cache, pack_experts
-from .schedule import KV_HEAD
 
 
 def main():
