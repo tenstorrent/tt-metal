@@ -8,6 +8,7 @@
 
 #include "llk_assert.h"
 #include "llk_math_common_api.h"
+#include "experimental/llk_math_dest_section_post.h"
 #include "experimental/llk_math_matmul_reuse.h"
 
 /*************************************************************************
@@ -121,6 +122,20 @@ TT_ALWAYS_INLINE void llk_math_matmul_reuse_block_at(const std::uint32_t dest_ro
         "llk_math_matmul_reuse_block_at: dest_row is not the first row of a dest tile");
     _llk_math_matmul_reuse_block_at_(dest_row);
 }
+
+/**
+ * @brief Hands the DEST section that the blocks lie in over to the pack thread and leaves the Dest section base where
+ * it is: for a kernel that points the Dest counter at its sections itself, the halves of DEST in turn from the first
+ * (@ref llk_math_matmul_reuse_block_at with Dest rows of the whole of DEST).
+ *
+ * The post waits for the math unit to have run the thread's instructions issued before it, so the section's last
+ * results are written when the pack thread learns of it.
+ *
+ * @note In the place of llk_math_dest_section_done, which also moves the Dest section base to the other half. The next
+ *       section is taken with llk_math_wait_for_dest_available as before, and the pack thread waits for a section and
+ *       releases it as before: the packer moves from half to half by itself.
+ */
+TT_ALWAYS_INLINE void llk_math_matmul_reuse_block_commit() { _llk_math_dest_section_post_<true /*DRAIN*/>(); }
 
 /**
  * @brief Multiplies the tiles in SrcB and SrcA into the DEST tile the Dest counter stands at, releases the source

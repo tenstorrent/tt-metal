@@ -42,13 +42,16 @@ struct MatmulTilizeIn0Case {
 
 // How matmul_tilize_in0_block_quasar.cpp places a section's block of accumulators in DST: at the section's first tiles
 // (mm_tilize_in0_block_init), or at DST tile first_even / first_odd of an even / odd section, with the block-closing
-// modifier programmed for blocks of modifier_tiles tiles (mm_tilize_in0_block_rel_init, mm_tilize_in0_block_at).
+// modifier programmed for blocks of modifier_tiles tiles (mm_tilize_in0_block_rel_init, mm_tilize_in0_block_at). With
+// own_sections the kernel points the DST address at a section's half of DST itself and hands the section over with
+// mm_tilize_in0_block_commit, which leaves the DST section base where it is.
 struct MatmulTilizeIn0BlockCase {
     MatmulTilizeIn0Case dims;
     bool block_at_row;
     std::uint32_t first_even;
     std::uint32_t first_odd;
     std::uint32_t modifier_tiles;
+    bool own_sections;
 };
 
 constexpr std::uint32_t SECTION_ROWS = 2;  // tile-rows a section of the kernel's serpentine
@@ -331,14 +334,15 @@ void run_matmul_tilize_in0_block(distributed::MeshDevice& mesh_device, const Mat
     const std::uint32_t n = tc.ct_dim * TILE;
     log_info(
         tt::LogTest,
-        "matmul_tilize_in0 block rt_dim={} ct_dim={} kt_dim={} at_row={} first={}/{} modifier_tiles={}",
+        "matmul_tilize_in0 block rt_dim={} ct_dim={} kt_dim={} at_row={} first={}/{} modifier_tiles={} own_sections={}",
         tc.rt_dim,
         tc.ct_dim,
         tc.kt_dim,
         bc.block_at_row,
         bc.first_even,
         bc.first_odd,
-        bc.modifier_tiles);
+        bc.modifier_tiles,
+        bc.own_sections);
 
     // Values in [-1, 1).
     const std::vector<bfloat16> a = create_random_vector_of_bfloat16_native(m * k * sizeof(bfloat16), 2.0f, 7, -1.0f);
@@ -373,7 +377,8 @@ void run_matmul_tilize_in0_block(distributed::MeshDevice& mesh_device, const Mat
              {"block_at_row", bc.block_at_row ? 1u : 0u},
              {"first_even", bc.first_even},
              {"first_odd", bc.first_odd},
-             {"modifier_tiles", bc.modifier_tiles}}});
+             {"modifier_tiles", bc.modifier_tiles},
+             {"own_sections", bc.own_sections ? 1u : 0u}}});
 
     expect_tiles_match(result, golden, m, n, tc.kt_dim);
 }
@@ -577,6 +582,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0WaitDrained) {
 // product closes: one column, then several over three K steps, then a block that is the whole of a DST section. Then
 // the blocks at a DST tile of their section, up to the section's last tile: where the block-closing modifier is the
 // block's, and where it is another's, so that the kernel points the DST address at the block behind every K step.
+// Last the sections that the kernel places in the halves of DST itself and hands over with
+// mm_tilize_in0_block_commit: two sections, then three with the address pointed again behind every K step.
 TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0Block) {
     const std::vector<MatmulTilizeIn0BlockCase> cases = {
         {.dims = {.rt_dim = 2, .ct_dim = 1, .kt_dim = 1}, .block_at_row = false},
@@ -597,6 +604,18 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarMatmulTilizeIn0Block) {
          .first_even = 2,
          .first_odd = 0,
          .modifier_tiles = 6},
+        {.dims = {.rt_dim = 4, .ct_dim = 2, .kt_dim = 3},
+         .block_at_row = true,
+         .first_even = 4,
+         .first_odd = 1,
+         .modifier_tiles = 4,
+         .own_sections = true},
+        {.dims = {.rt_dim = 6, .ct_dim = 3, .kt_dim = 2},
+         .block_at_row = true,
+         .first_even = 1,
+         .first_odd = 2,
+         .modifier_tiles = 5,
+         .own_sections = true},
     };
     for (const auto& bc : cases) {
         run_matmul_tilize_in0_block(*this->devices_.at(0), bc);

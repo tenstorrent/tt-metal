@@ -16,6 +16,9 @@
 //     a section's block, DST tile first_even or first_odd of it. Where a block has modifier_tiles tiles the last
 //     product of every K tile closes it, which takes the address back by the block's tiles; where it has not, that
 //     product ends as any other and the address is pointed at the block again behind every K tile.
+//     With own_sections the kernel also points the address at a section's half of DST itself, the halves in turn, and
+//     hands a section over with mm_tilize_in0_block_commit, which leaves the DST section base at the first half
+//     (tile_regs_commit moves it from half to half).
 
 #include <cstdint>
 
@@ -33,6 +36,8 @@ namespace {
 constexpr std::uint32_t FACE_ROWS_A_TILE_ROW = 2;
 // The DST rows of a tile: four faces of 16 rows.
 constexpr std::uint32_t DST_ROWS_A_TILE = 64;
+// The DST tiles of a section: a half of DST.
+constexpr std::uint32_t SECTION_TILES = 8;
 
 // Product p of a section's 2 x ct serpentine: row p / ct, the columns forward on row 0 and backward on row 1.
 constexpr std::uint32_t snake_col(std::uint32_t p, std::uint32_t ct) {
@@ -48,11 +53,13 @@ void kernel_main() {
     constexpr std::uint32_t first_even = get_arg(args::first_even);
     constexpr std::uint32_t first_odd = get_arg(args::first_odd);
     constexpr std::uint32_t modifier_tiles = get_arg(args::modifier_tiles);
+    constexpr bool own_sections = get_arg(args::own_sections) != 0;
     constexpr std::uint32_t rows = 2;  // tile-rows a section
     static_assert(rt % rows == 0, "whole sections");
     constexpr std::uint32_t blk = rows * ct;
     static_assert(
         block_at_row || (first_even == 0 && first_odd == 0), "a block that closes at its section's first tile");
+    static_assert(block_at_row || !own_sections, "the kernel points the DST address at a section of its own");
     // Whether the last product of a K tile takes the DST address back to the block's first tile.
     constexpr bool closes = !block_at_row || modifier_tiles == blk;
     constexpr std::uint32_t row_pitch_faces = kt * FACE_ROWS_A_TILE_ROW;
@@ -76,10 +83,13 @@ void kernel_main() {
 
     for (std::uint32_t s = 0; s < rt / rows; ++s) {
         const std::uint32_t first = s % 2 == 0 ? first_even : first_odd;  // the block's first DST tile of the section
+        // Where mm_tilize_in0_block_at finds it: from the DST section base on, which stays at DST's first half where
+        // the kernel hands its sections over with mm_tilize_in0_block_commit.
+        const std::uint32_t at_row = ((own_sections ? (s % 2) * SECTION_TILES : 0) + first) * DST_ROWS_A_TILE;
         unpack_wait_front_stream(dfb::in0, rows * kt);
         tile_regs_acquire();
         if constexpr (block_at_row) {
-            mm_tilize_in0_block_at(first * DST_ROWS_A_TILE);
+            mm_tilize_in0_block_at(at_row);
         }
         const std::uint32_t win0 = mm_tilize_in0_front_row(dfb::in0);
         const std::uint32_t win1 = mm_tilize_in0_next_row(dfb::in0, kt);
@@ -100,10 +110,14 @@ void kernel_main() {
                 mm_tilize_in0_math_next(dfb::in0, dfb::in1, release, closes && p + 1 == blk);
             }
             if constexpr (!closes) {
-                mm_tilize_in0_block_at(first * DST_ROWS_A_TILE);
+                mm_tilize_in0_block_at(at_row);
             }
         }
-        tile_regs_commit();
+        if constexpr (own_sections) {
+            mm_tilize_in0_block_commit();
+        } else {
+            tile_regs_commit();
+        }
         out.reserve_back(blk);
         tile_regs_wait();
         for (std::uint32_t p = 0; p < blk; ++p) {

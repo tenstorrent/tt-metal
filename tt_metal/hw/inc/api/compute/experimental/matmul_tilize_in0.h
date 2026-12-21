@@ -51,6 +51,10 @@ namespace ckernel {
  * section's first tile; mm_tilize_in0_math and mm_tilize_in0_bcast_row move it, so a kernel runs its products the one
  * way or the other.
  *
+ * tile_regs_commit hands a DST section over and moves the DST section base to the other half of DST. A kernel that
+ * calls mm_tilize_in0_block_at can leave the base where it is and point the address at each section's half itself:
+ * mm_tilize_in0_block_commit hands a section over without moving the base, so nothing is stored between two sections.
+ *
  * Two in1 tiles that the products of a K step take in turn, e.g. down the tile-rows of a block of two tile columns,
  * are loaded once each. The source register of in1 has two banks: a product that releases in1 (MatmulRelease::In1)
  * moves the math thread on to the other bank, which holds the other tile, and mm_tilize_in0_keep_in1 hands the
@@ -316,6 +320,21 @@ ALWI void mm_tilize_in0_block_rel_init(uint32_t block_tiles) {
  */
 // clang-format on
 ALWI void mm_tilize_in0_block_at(uint32_t dest_row) { MATH((llk_math_matmul_reuse_block_at(dest_row))); }
+
+// clang-format off
+/**
+ * Hands the DST section of the kernel's blocks over to the pack thread, as tile_regs_commit does, and leaves the DST
+ * section base where it is: for a kernel that points the DST address at its sections itself. The sections are the
+ * halves of DST in turn, from the first (DstSync::SyncHalf), and the base stays at the first half: the dest_row of
+ * mm_tilize_in0_block_at then counts from the start of DST, and a block of an odd section lies 512 rows on. Call it in
+ * the place of tile_regs_commit; tile_regs_acquire, and tile_regs_wait and tile_regs_release on the pack thread, stay
+ * as they are. It waits for the math thread's instructions issued before it, so the section's results are written when
+ * the pack thread learns of them. Math thread only.
+ *
+ * Return value: None
+ */
+// clang-format on
+ALWI void mm_tilize_in0_block_commit() { MATH((llk_math_matmul_reuse_block_commit())); }
 
 // clang-format off
 /**
