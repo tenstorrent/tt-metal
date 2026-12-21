@@ -347,7 +347,7 @@ bool groupnorm_use_sfpu_local_combine(bool use_welford, tt::ARCH arch, bool fp32
 
 tt::tt_metal::KernelBuildOptLevel groupnorm_compute_opt_level(tt::ARCH arch) {
     using tt::tt_metal::KernelBuildOptLevel;
-    return arch == tt::ARCH::QUASAR ? KernelBuildOptLevel::Os : KernelBuildOptLevel::O3;
+    return arch == tt::ARCH::QUASAR ? KernelBuildOptLevel::O2 : KernelBuildOptLevel::O3;
 }
 
 int get_max_subblock(uint32_t n, uint32_t max_subblock_w) {

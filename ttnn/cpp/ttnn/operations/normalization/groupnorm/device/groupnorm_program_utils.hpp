@@ -89,7 +89,8 @@ bool groupnorm_use_sfpu_local_combine(bool use_welford, tt::ARCH arch, bool fp32
 
 // Opt level for the compute kernel of the two interleaved factories. On Quasar that kernel is always
 // groupnorm.cpp (use_welford is rejected there), and at O3 its TRISC0 code overflows the 0x6000-byte region
-// (#70589); at Os, as in the Quasar SDPA factories, it fits with room to spare. Other architectures keep O3.
+// (#70589). O2 fits, and on ttsim it runs within 2% of O3 where O3 fits, while Os is up to 2.1x slower.
+// Other architectures keep O3.
 tt::tt_metal::KernelBuildOptLevel groupnorm_compute_opt_level(tt::ARCH arch);
 
 // Welford row_stats_normalize CB (c_1); the replay-plan footprint must use the same condition.
