@@ -86,6 +86,8 @@ def num_cores_to_corerangeset_in_subcoregrids(
 def has_tile_padding(tensor, *, dim=None):
     if dim is not None:
         rank = tensor.shape.rank
+        if not -rank <= dim < rank:
+            raise IndexError(f"Dimension {dim} is out of range for a rank-{rank} tensor")
         dim = dim if dim >= 0 else rank + dim
         return tensor.shape[dim] != tensor.padded_shape[dim - rank]
 

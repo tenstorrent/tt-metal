@@ -2,6 +2,7 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import pytest
 import torch
 import ttnn
 
@@ -37,3 +38,10 @@ def test_has_tile_padding_rank_1_tile_aligned():
     assert not ttnn.has_tile_padding(tensor)
     assert not ttnn.has_tile_padding(tensor, dim=0)
     assert not ttnn.has_tile_padding(tensor, dim=-1)
+
+
+@pytest.mark.parametrize("dim", [-2, 1])
+def test_has_tile_padding_rejects_dim_outside_logical_rank(dim, expect_error):
+    tensor = ttnn.from_torch(torch.arange(64, dtype=torch.float32), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+    with expect_error(IndexError, f"Dimension {dim} is out of range for a rank-1 tensor"):
+        ttnn.has_tile_padding(tensor, dim=dim)
