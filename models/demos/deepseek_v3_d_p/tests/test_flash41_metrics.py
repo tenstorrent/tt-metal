@@ -68,14 +68,16 @@ def test_glm53_probe_windows(trace, expect_error):
 
 
 @pytest.mark.parametrize("trace", [True, False])
-def test_prompt_gate(trace, monkeypatch, tmp_path):
+def test_prompt_gate(trace, monkeypatch, tmp_path, capsys):
     rec = measure(_rows(200, 204), trace, probes=True)
     data, table = tmp_path / "record.json", tmp_path / "table.json"
     argv = ["perf_gate.py", str(data), "--prompt-chunks", "204", "--prompt-probes", *rec["throughput_tok_s"]]
     monkeypatch.setattr(sys, "argv", argv)
     monkeypatch.setattr(perf_gate, "fail_deterministic", perf_gate.fail)
-    targets = {"@5k": {"ttfs_ms": 200}, "@1020k": {"throughput_tok_s": 25600}}
-    config = {"margin": {"throughput_tok_s": 0.015, "ttfs_ms": 0.1}, "baselines": {}}
+    rates = rec["throughput_tok_s"]
+    targets = {label: {"throughput_tok_s": 25600} for label in rates}
+    margins = {label: {"throughput_tok_s": 0.05} for label in rates}
+    config = {"margin": {"throughput_tok_s": 0.015, "ttft_s": 0.015, "chunk_time_ms": 0.1}, "baselines": {}}
 
     def gate():
         data.write_text(json.dumps(rec))
@@ -83,19 +85,39 @@ def test_prompt_gate(trace, monkeypatch, tmp_path):
         return perf_gate.main()
 
     assert gate() == 0  # Local calibration
+    mode = "sc1_trace" if trace else "sc1_eager"
     argv.extend(
-        ["--table", str(table), "--model", "flash41", "--config", "sc1", "--power", "14kw", "--require-baseline", "1"]
+        ["--table", str(table), "--model", "flash41", "--config", mode, "--power", "14kw", "--require-baseline", "1"]
     )
     assert gate() == 1
-    config["baselines"]["flash41"] = {"sc1": {"14kw": targets}}
-    assert gate() == 0
+    output = capsys.readouterr().out
+    assert all(f"TPS {label}:" in output for label in rates)
+    assert "TTFS @5k:" in output
+    assert ("TTFT @50k:" in output) == (not trace)
+
+    config["baselines"]["flash41"] = {mode: {"14kw": targets, "margin": margins}}
+    assert gate() == 0  # TTFS is measured independently of any layer timing targets.
+    if not trace:
+        targets["@50k"].update(ttft_s=1.839, chunk_time_ms=40)
+        assert gate() == 0
+        targets["@50k"]["ttft_s"] = 3
+        assert gate() == 1
+        targets["@50k"]["ttft_s"] = 1.839
+
+    for label in list(rates):
+        original = targets.pop(label)
+        assert gate() == 1
+        targets[label] = original
+        for rate, expected_rc in [(24576, 0), (26624, 0), (24319, 1), (26881, 1)]:
+            rates[label] = rate
+            assert gate() == expected_rc
+        rates[label] = 25600
+
     for metrics, key, invalid in [
-        (targets["@5k"], "ttfs_ms", [None, float("nan")]),
-        (targets["@1020k"], "throughput_tok_s", [None, 0]),
+        (targets["@50k"], "throughput_tok_s", [None, 0, float("nan")]),
         (rec, "num_chunks", [203]),
-        (rec, "ttfs_ms", [float("inf"), 179, 221]),
-        (rec["throughput_tok_s"], "@255k", [0, float("nan")]),
-        (rec["throughput_tok_s"], "@1020k", [25000, 26200]),
+        (rec, "ttfs_ms", [0, float("inf")]),
+        (rates, "@255k", [0, float("nan")]),
     ]:
         original = metrics.pop(key)
         assert gate() == 1
@@ -103,3 +125,7 @@ def test_prompt_gate(trace, monkeypatch, tmp_path):
             metrics[key] = value
             assert gate() == 1
         metrics[key] = original
+
+    for invalid in [0, 1, float("nan")]:
+        margins["@1020k"]["throughput_tok_s"] = invalid
+        assert gate() == 1

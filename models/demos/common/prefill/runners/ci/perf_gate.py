@@ -169,11 +169,16 @@ def require_prompt(rec, labels, chunks, baselines):
     # TTFS measures submission to the first full retirement. It is independent of TTFT.
     rec["ttfs_ms"] = {labels[0]: rec["ttfs_ms"]}
     if baselines is not None:
+        # As in GLM-5.3 SC1, gate throughput at every probe. Other metrics depend
+        # on the run's completion granularity and are optional in the table.
         targets = dict(baselines)
-        for label, metric in [(labels[0], "ttfs_ms"), (labels[-1], "throughput_tok_s")]:
-            expected, margin = targets.get(label, {}).get(metric, (None, None))
-            if not positive(expected) or not positive(margin) or margin >= 1:
-                raise GateError(f"missing or invalid baseline for {metric} at {label}")
+        for label in labels:
+            if "throughput_tok_s" not in targets.get(label, {}):
+                raise GateError(f"missing baseline for throughput_tok_s at {label}")
+        for label, metrics in baselines:
+            for metric, (expected, margin) in metrics.items():
+                if not positive(expected) or not positive(margin) or margin >= 1:
+                    raise GateError(f"invalid baseline for {metric} at {label}")
 
 
 def main():
