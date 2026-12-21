@@ -17491,6 +17491,23 @@ on the unpack thread hides in its slack while the math binds: FIT4 piece 2, §2.
 (FIT4-1, held for its other owners' misses); with this branch's change the two plans price 124.369 / 124.372 us (a
 tie). Not changed here; see section 4 NAT27-1.
 
+**Gates and device (a054d5a8573 vs head 1128c01761e).** Offline: tiled 0 / 332 and 0 / 498 picks; row-major (pharn
+rm=1) 20 / 332 and 42 / 498 moves, every one a NoC0 plan replacing a NoC1 or more-cores plan; RM_GD0=0 head-exact (0
+picks, 0 prices); the Galaxy moves (sub86o in place / prep, l8_down, w32 prep, q27_gateup in place / prep) are NAT22's
+link-price picks exactly (§2.99.5: NAT26 299391 l8_down 0.778, w32 0.896, sub86o 0.992 / 0.996, q27_gateup 1.000);
+determinism, 551 accuracy identical, krn / kspl / natw / ccl / f2d / KRN_RM / CBCHK audits clean, -Werror 0 warnings.
+QB2 exabox 300613 (p04t04, REL4Q's host; ABBA x 2, new / head us): sub86o 91.64 / 94.69 (0.968, the pre-item-76
+pick's 91.64), prep 0.968; l70_wo 0.941, prep 0.936; l8_down 0.905; wl1 0.947; dt_dn_bf8 and w32 prep the same plan on
+the die (0.9999 / 1.0048, w32 bimodal in both arms); sub84 121.51 vs ibw 4 120.34 (1.0098, unchanged); row-major tests
+131 passed. In stamped cycles a call (immune to the QB2 board-power sampler's 1000.8 / k us phase lock): l70_wo 0.935,
+prep 0.931, l8_down 0.886, wl1 0.941, dt_dn_bf8 1.0002 and w32 prep 1.0003 (same plans; w32's us bimodality 100.05 /
+101.05 is the lock near 1000.8 / 10), sub84 1.0096 (163.0 k vs 161.5 k at 1.3497 GHz both). The sub-device stamp
+still returns no cycles for sub86o (stamp core at the rectangle's origin, no error raised); its arms (91.6 / 94.7 us)
+sit off every 1000.8 / k, and the TTOP zones give its cycles (121.9 k vs 127.9 k).
+Lock-band protocol (ISR-7 round 7: 6 fresh processes a side, ABAB; exabox 300893, qb2-120-p01t01): sub86o all 12 runs
+unlocked, medians 91.61 / 94.76 us (0.967); prep 0.968; l8_down: new 2 runs in band 1/9, unlocked medians 111.82 /
+123.96 (0.902), cycles a call 126.9 k / 143.1 k (0.887).
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
