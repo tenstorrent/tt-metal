@@ -60,9 +60,9 @@ class SlotStorage:
         return self._rings[layer]
 
     def history(self, layer):
-        if layer not in (*PAIR_LAYERS, KV_HEAD) or self.max_seq_len % 512:
-            raise ValueError("Expected a history owner with a multiple of 512 token positions")
+        if layer not in PAIR_LAYERS or self.max_seq_len % 512:
+            raise ValueError("Expected a pair history owner with a multiple of 512 token positions")
         if layer not in self._histories:
-            rows = self.slots * (self.max_seq_len if layer == KV_HEAD else self.max_seq_len // 2)
+            rows = self.slots * (self.max_seq_len // 2)
             self._histories[layer] = history_buffer(self.mesh, rows, 512), history_buffer(self.mesh, rows, 128)
         return self._histories[layer]

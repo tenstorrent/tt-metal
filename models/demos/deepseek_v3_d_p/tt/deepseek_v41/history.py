@@ -4,7 +4,7 @@
 """Device-selected slot history and pair selection shared by adjacent Flash blocks."""
 
 import ttnn
-from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import KV_HEAD
+from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 
 from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
@@ -12,8 +12,17 @@ from .index_query import TtV41IndexQuery
 from .slot_storage import history_buffer
 
 
+def gather_projection(src, rows, width):
+    """Gather one current projection in token order. Chip columns vary fastest."""
+    if tuple(src.shape) != (1, 1, rows, width):
+        raise ValueError("Expected the local history projection for this source")
+    # Remove tile padding before gathering the pair owners' 80 logical rows.
+    row = ttnn.all_gather(ttnn.to_layout(src, ttnn.ROW_MAJOR_LAYOUT), dim=2, cluster_axis=1)
+    return ttnn.all_gather(row, dim=2, cluster_axis=0)
+
+
 class History:
-    """Replicated correctness path. Each slot has separate KV and index storage.
+    """Only pair owners retain KV and index prefixes for attention.
 
     One staging buffer holds the active slot for a serial forward. Only the
     prefix through the capped end is defined. The scorer gets a guard region
@@ -22,21 +31,15 @@ class History:
 
     def __init__(self, storage, layer):
         self.slots = storage.slots
-        self.ratio = 1 if layer == KV_HEAD else 2
-        self.capacity = storage.max_seq_len // self.ratio
+        self.capacity = storage.max_seq_len // 2
         self.kv, self.keys = storage.history(layer)
         self.active_kv = history_buffer(storage.mesh, self.capacity, 512)
-        self.active_keys = history_buffer(storage.mesh, self.capacity + (5120 if self.ratio == 2 else 0), 128)
+        self.active_keys = history_buffer(storage.mesh, self.capacity + CHUNK, 128)
 
     def write(self, kv, keys, metadata):
         current_keys = None
         for src, dst, live in ((kv, self.kv, self.active_kv), (keys, self.keys, self.active_keys)):
-            if tuple(src.shape) != (1, 1, 160 // self.ratio, dst.shape[-1]):
-                raise ValueError("Expected the local history projection for this source")
-            # Ratio-two owners have 80 logical rows, so remove tile padding
-            # before gathering. Chip columns vary fastest.
-            row = ttnn.all_gather(ttnn.to_layout(src, ttnn.ROW_MAJOR_LAYOUT), dim=2, cluster_axis=1)
-            gathered = ttnn.all_gather(row, dim=2, cluster_axis=0)
+            gathered = gather_projection(src, 80, dst.shape[-1])
             if dst is self.keys:
                 current_keys = gathered
             ttnn.experimental.deepseek_prefill.stage_flash_history(metadata, gathered, dst, live)
