@@ -38,14 +38,16 @@ inline void llk_math_transpose_dest_init(const std::uint32_t operand) {
  * @brief Performs an in-place 32x32 transpose on a tile in the destination
  * register at dst_index.
  *
+ * @tparam transpose_of_faces Transpose faces as well.
+ * @tparam EN_32BIT_DEST True if dest is in 32-bit mode.
  * @param dst_index Index of the tile in the dest register to transpose in place.
- * @note Call @ref llk_math_transpose_dest_init first; it applies the faces / 32-bit configuration,
- * so this runs the pre-configured MOP (or, for the 8-row 32-bit faces-No mode, issues the recorded replay) and takes no
- * template params.
+ * @note Call @ref llk_math_transpose_dest_init with the same template args first; this runs the MOP it programmed or,
+ * for the 8-row 32-bit faces-No mode, issues the recorded replay.
  */
+template <bool transpose_of_faces = true, bool EN_32BIT_DEST = false>
 inline void llk_math_transpose_dest(const std::uint32_t dst_index) {
     LLK_ASSERT(
         (dst_index < get_dest_max_tiles<DST_SYNC_MODE, DST_ACCUM_MODE, DstTileShape::Tile32x32>()),
         "llk_math_transpose_dest: dst_index exceeds dest capacity");
-    _llk_math_transpose_dest_(dst_index);
+    _llk_math_transpose_dest_<transpose_of_faces, EN_32BIT_DEST>(dst_index);
 }
