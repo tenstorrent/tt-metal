@@ -17542,6 +17542,53 @@ Branch `tcheda/automatmul-tiny10` (from the head 4ffb2b09c74). Tools: `scratchpa
     0.974 -> 0.966, p90 1.105 -> 1.098, max 1.269 -> 1.194. Grid: 9 picks move (7 back to the head's BANDS pick, 2 new
     BANDS -> PK moves: g_t8_m40_k512_n4096_bf4, g_t16_m64_k4096_n16384_bf8). BND1's mechanism B (bf4 LoFi 8-row math per
     subblock ~226 + ~5 a pair against 16 + 16.4 priced; b6 an exception) is not priced (it binds none of these moves).
+- **TINY17 (2026-12-21, branch `tcheda/automatmul-tiny17`: TINY16's linear rebuild 84deeb47a3d + head 70add251c28; tools
+  `scratchpad/tiny17`): PK replaces the th-row 1D wherever the th-row 1D takes the call, without TINY16's compute test
+  (Cfg::pk_rep). Every Galaxy grid move measured: 174, median 0.706 of the head, 0 over the head, 0 over tt (TINY16: 5 /
+  7). Release cells c_m40 K3072 N4096 0.742 of the head / 0.798 of tt, K1024 N16384 0.795 / 0.799.**
+  - **Why TINY16's test failed the five overs (§4 TINY16-2).** The test asked whether PK's own compute binds (its block at
+    the finest slice >= the sender's serial chain and the il read of its block), on the premise that elsewhere PK's price is
+    under its measured time. On the five cells it is not: PK at pcn 1 (TINY13b j2: g_t8_m64 K2048 / K3072 / K4096 N2048
+    p1i8) prices 0.995-0.996 of its measured time; the il read binds it there (compute 1.06-1.09 us a block, il read
+    2.95-3.02), so the test refused it and the call fell to the th-row 1D p1i8, whose own 8-row compute binds (TINY14's
+    zones: 7.5 k cycles a block against 6.2 k priced; price / measured 0.96) and which priced under the BANDS cross price
+    (BANDS priced 1.03-1.11 of its measured time there). Neither candidate's pcn (1 or 2) nor its block is the mechanism:
+    the test guarded PK against displacing BANDS on terms both 1D programs share, then let the th-row 1D displace BANDS on
+    those same terms.
+  - **Mechanism: PK and the th-row 1D share every term but the compute.** Both read the same th-row activation pages
+    (pk_mt x ibw a block), the same il weight tiles and write the same th-row output pages; PK computes the block on
+    32-row tiles (Mt32 x pcn x ibw pairs at the 32-row pair against Mt8 x pcn x ibw pairs at the 8-row pair: 4 rows for 1.4x
+    the cycles) and multicasts the 32-row tiles; its sender is the amm one (140 + 36 cycles a page against the tt sender's
+    36 + its per-block steps). Measured (every cell with both programs measured: TINY13b j2, TINY16 298876 / 298877 /
+    299207; 113 cells, scratchpad/tiny17/ds.py): PK's best <= the th-row 1D's best in every cell, 0.62-1.015 (median 0.81;
+    the three at 1.000-1.015 are M 40 N 16384, read-bound in both programs). So where the th-row 1D takes the call, PK in
+    its place is a compute-only change: TINY16's test (a guard on PK displacing BANDS) does not apply, and PK is taken
+    below the th-row 1D's price. Where the th-row 1D does not take the call (it loses to BANDS, or is not offered: block-float
+    8-row weights, 16-row tiles), PK keeps TINY16's test.
+  - **Rule (cost1d::plan, Cfg::pk_rep; hook PK_REP=0: TINY16's test always, grid bit-identical to 40cb74bf789 incl.
+    prices).** When the th-row candidate exists under the bound (the other modes' best, the BANDS cross price), PK's
+    candidates are chosen without the test (pk_rep, carried in the plan JSON, skips it in simulate) below the th-row
+    candidate's price (a tie keeps the th-row program). A forced 1D (no bound) takes the same rule. The PK price / measured
+    stays 1.06 (median) against the th-row 1D's 0.96 on those 113 cells: PK's compute gain (0.81) is the larger term, and
+    the ABBA below measured every move.
+  - **Rule B, measured beside it (A / B hook TH_P1=0 with PK_REP=0: no th-row 1D at pcn 1).** Grid: 153 moves, 1 over
+    (g_t8_m40_k3072_n8192 p4i6, pcn 4: 1.046 in 299371); it holds the four N 2048 overs back at the head's BANDS (1.000)
+    instead of moving them to PK (0.805-0.886). Not adopted.
+  - **Galaxy 299371 (bh-glx-110-a09u02, tree b1413220505; scratchpad/tiny17/x17/r299371, abba17*.txt): roles new (+ tt) /
+    old (HEAD hooks: grid bit-identical to the head incl. prices) / ruleb on its 36 cells, ABBA, 70 cells (the 30 moves no
+    earlier job measured at their configuration, the five TINY16 overs, c_m40 K1024-4096, the 20 measured moves closest to
+    the head, 12 more at random, gate tra_m32).** new over the head 0 / 70, over tt 0; ruleb over the head 1 / 36. tiny
+    suite 231 / 231 (incl. test_tiny_pk_rep), test_automatmul_1d 82 / 82. The five: g_t8_m64 K512 / 2048 / 3072 / 4096
+    N2048 PK p1i8 0.886 / 0.852 / 0.805 / 0.841 of the head (0.848 / 0.782 / 0.782 / 0.812 of tt), g_t8_m40_k3072_n8192 PK
+    p6i2 0.995 / 0.778. The seven N 2048 bf16 8-row cells TINY16 left over tt (head over tt too: 1.001-1.044) are all PK
+    now, under tt (the th-row compute was their cause, not the il read floor of §4 TINY16-1). With the earlier jobs (ev17.py):
+    174 / 174 moves measured, median 0.706, max 0.995 (g_t8_m40_k3072_n8192), 0 over tt; all 174 are BANDS -> PK.
+  - **Gates (head 15cbc2c2059 vs b1413220505; scratchpad/tiny17/gates_t17g.log, audits_t17g.log).** 332 / 498 pick
+    moves: tra_m32 in place only (glx + qb2 d0-d3, accepted since TINY15), determinism 0 / 0, planning <= 0.074 s, 551
+    scorer +0.008 / 0.067 (head +0.002 / 0.065; TINY16 the same), krn 857 OK fabric off / on, krn diff = the 5 tra_m32
+    files, ccl / cov / f2d / kspl / natw clean (ccl diffs are PLANTIME lines only), t1d 448 / 448 OK off / on (the 8-row
+    tt sender programs now amm PK programs: doors OK, rvl SAFE, fence OK, nothing exposed). QB2 grid: 181 moves vs the
+    head, 114 of them th-row 1D -> PK against TINY16 (scratchpad/tiny17/qb2_moves17.txt; not measured on QB2).
 
 ### 2.103 PK: 8 / 16-row calls computed on 32-row tiles in the 1D program (TINY13b, 2026-12-20)
 
@@ -17600,12 +17647,16 @@ N2048 call at 40.1 us on 32-row tiles against 60.2 on 8-row tiles: matmul_block 
   cycles against 6.2 k priced; the BANDS cross price over its measured time at the solved clock (the contour). No mechanism
   condition separates them from the same class's good moves (m64 K1024 / K8192, m96 / m128: 0.83-0.98). Options: hold the
   8-row 1D at pcn 1, or the test at pcn0 = max(1, the PK program's narrowest measured slice); both need an ABBA.
+  **Closed by TINY17 (§2.97 TINY17):** PK replaces the th-row 1D wherever that program takes the call (Cfg::pk_rep):
+  the five measure 0.805-0.995 of the head; the pcn 1 hold (rule B) left g_t8_m40_k3072_n8192 (pcn 4) at 1.046.
 - **TINY16-1 (2026-12-20, §2.97 TINY16): the 1D il weight read's floor at N 16384 is priced ~10-15 % fast.** Galaxy
   298801: PK 1D calls at Nt 512, pcn 10-12 (43-52 readers) run at ~405-415 GB/s of weight, flat in subblock and pcn and
   proportional to the bytes; the price's read floor (the busiest bank's tiles at CH_GBPS, the door floor, the link) is
   ~455-506 GB/s there; BANDS on the same shape measured 451. PK is now offered only where its compute binds above that read
   (§2.97 TINY16), so no PK pick depends on it; the th-row and 32-row 1D at this read floor are priced by the same term.
   Next: a zone / probe of the 1D il read at N 16384 (per-door rate on NoC0 alone vs BANDS' doors).
+  TINY17: still no pick depends on it (PK in place of the th-row 1D shares the read, §2.97 TINY17); the N 2048 cells
+  over tt were the th-row compute, not this read.
 - **TINY15-1 (2026-12-20, §2.97 TINY15): PK vs BANDS is mispriced on both sides.** PK: the door share on its read
   (hook PK_DOOR), the 1 x 1 subblock at ibw 1-2 (~30 cycles a subblock unpriced, 32-row compute), deep il blocks
   (PK_D8); BANDS (head price): bf4 / large-N c3k1 plans priced 1.2-2.1x their measured time. Next: a zone or probe of
