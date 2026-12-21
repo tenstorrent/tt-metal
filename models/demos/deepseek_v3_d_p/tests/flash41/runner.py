@@ -39,7 +39,27 @@ def flash_runner(width=1, capacity=None, *, trace=True):
         yield runner, producer
 
 
-def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None):
+def poison_padding(producer, pushes, rows):
+    """Change only padding in the real producer's packed H2D payload."""
+    ordered = producer._partial_runs_last(pushes)
+    size = producer.CHUNK_SIZE
+    masks = []
+    starts = []
+    for i in range(producer.FORWARD_CHUNKS):
+        start = ordered[i].actual_start if i < len(ordered) else 0
+        used = ordered[i].actual_end - start if i < len(ordered) else 0
+        starts.append(start)
+        masks.append([0] * used + [120000 + i] * (size - used))
+    poison = producer._h2d_forward_rows(masks, starts)
+    padding = poison != 0
+    assert padding.sum() == rows.size - sum(p.actual_end - p.actual_start for p in pushes)
+    result = rows.copy()
+    result[padding] = poison[padding]
+    assert ((rows != result) == padding).all()
+    return result
+
+
+def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None, poison=False):
     """Serve through the production H2D socket, traced drain and request loop."""
     mesh = runtime.mesh_device
     with flash_runner(runtime.config.forward_chunks, runtime.config.max_seq_len) as (runner, producer):
@@ -70,6 +90,9 @@ def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None):
                     for slot, start, end in forwards[index]
                 ]
                 payload = producer._forward_payload(pushes, pools.__getitem__)
+                if poison:
+                    rows, mtp, metadata = payload
+                    payload = poison_padding(producer, pushes, rows), mtp, metadata
             producer._push(service, service.payload_size_bytes(), *payload)
 
         # Keep only one transfer in flight, including the shutdown sentinel.
