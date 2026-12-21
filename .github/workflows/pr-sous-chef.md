@@ -237,6 +237,8 @@ safe-outputs:
   # Same reasoning as issue-monster.md: without this a failing scheduled run files a
   # diagnostic issue in tt-metal. Failures stay in the Actions tab.
   report-failure-as-issue: false
+  # Separate reporter for failed non-agent jobs (\"[aw] Failed jobs: ...\" issues).
+  report-failed-jobs: false
   messages:
     footer: "> 🍳 *[{workflow_name}]({run_url}) — automated follow-up on a `copilot-flow` PR; remove the label to opt out.*{ai_credits_suffix}{history_link}"
 ---
