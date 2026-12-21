@@ -81,7 +81,7 @@ void kernel_main() {
 #if HAS_ACTIVATIONS(RHS)
     constexpr auto cb_post_rhs = dfb::rhs;
 #else
-    constexpr auto cb_post_rhs = dfb::in_b;
+    [[maybe_unused]] constexpr auto cb_post_rhs = dfb::in_b;
 #endif
 
     // One DataflowBuffer per DFB; the names that stand for the same DFB are references to it.

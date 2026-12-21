@@ -146,7 +146,7 @@ void kernel_main() {
 #if HAS_ACTIVATIONS(LHS)
     constexpr auto cb_post_other = dfb::lhs;
 #else
-    constexpr auto cb_post_other = dfb::in_a;
+    [[maybe_unused]] constexpr auto cb_post_other = dfb::in_a;
 #endif
 #endif
 #if HAS_ACTIVATIONS(LHS)
