@@ -217,6 +217,36 @@ NamedCTArgNamespaces build_ct_arg_namespaces(const KernelDescriptor& kernel_desc
     return ct_ns_map;
 }
 
+// Folds the runtime schema into `hash`: each named RT section's size, then its names (and each array's length), in
+// declaration order. Values are not read. Shared by the program-cache schema hash and the RT namespace map memo.
+void hash_runtime_arg_schema(std::size_t& hash, const NamedKernelArgs& named_args) {
+    ttsl::hash::hash_combine(hash, named_args.named_common_runtime_args.size());
+    for (const auto& arg : named_args.named_common_runtime_args) {
+        ttsl::hash::hash_combine(hash, arg.name);
+    }
+    ttsl::hash::hash_combine(hash, named_args.named_common_runtime_arg_arrays.size());
+    for (const auto& arg : named_args.named_common_runtime_arg_arrays) {
+        ttsl::hash::hash_combine(hash, arg.name);
+        ttsl::hash::hash_combine(hash, arg.values.size());
+    }
+    ttsl::hash::hash_combine(hash, named_args.named_per_core_runtime_args.size());
+    for (const auto& arg : named_args.named_per_core_runtime_args) {
+        ttsl::hash::hash_combine(hash, arg.name);
+    }
+    ttsl::hash::hash_combine(hash, named_args.named_per_core_runtime_arg_arrays.size());
+    for (const auto& arg : named_args.named_per_core_runtime_arg_arrays) {
+        ttsl::hash::hash_combine(hash, arg.name);
+        // Per-core array width (uniform across cores); the values themselves are runtime data.
+        ttsl::hash::hash_combine(hash, std::size_t{per_core_array_length(arg)});
+    }
+}
+
+}  // namespace
+
+// Not anonymous: NamedArgNamespaceCache::Memos holds these, and GCC rejects a field of a class with external linkage
+// whose type has internal linkage (-Wsubobject-linkage) once this file is compiled inside a unity source.
+namespace named_arg_memo_detail {
+
 // The namespace maps are a pure function of a kernel's names (and CT values and RT slot layout), and a program built
 // per device repeats the same kernels on every device: share one live map per distinct input, read-only, between the
 // kernels of one MetalContext that need it (NamedArgNamespaceCache). An input is matched by full comparison, so equal
@@ -283,30 +313,6 @@ private:
     std::unordered_multimap<std::size_t, std::weak_ptr<const Entry>> entries_;
     std::size_t prune_at_ = kMinPruneAt;
 };
-
-// Folds the runtime schema into `hash`: each named RT section's size, then its names (and each array's length), in
-// declaration order. Values are not read. Shared by the program-cache schema hash and the RT namespace map memo.
-void hash_runtime_arg_schema(std::size_t& hash, const NamedKernelArgs& named_args) {
-    ttsl::hash::hash_combine(hash, named_args.named_common_runtime_args.size());
-    for (const auto& arg : named_args.named_common_runtime_args) {
-        ttsl::hash::hash_combine(hash, arg.name);
-    }
-    ttsl::hash::hash_combine(hash, named_args.named_common_runtime_arg_arrays.size());
-    for (const auto& arg : named_args.named_common_runtime_arg_arrays) {
-        ttsl::hash::hash_combine(hash, arg.name);
-        ttsl::hash::hash_combine(hash, arg.values.size());
-    }
-    ttsl::hash::hash_combine(hash, named_args.named_per_core_runtime_args.size());
-    for (const auto& arg : named_args.named_per_core_runtime_args) {
-        ttsl::hash::hash_combine(hash, arg.name);
-    }
-    ttsl::hash::hash_combine(hash, named_args.named_per_core_runtime_arg_arrays.size());
-    for (const auto& arg : named_args.named_per_core_runtime_arg_arrays) {
-        ttsl::hash::hash_combine(hash, arg.name);
-        // Per-core array width (uniform across cores); the values themselves are runtime data.
-        ttsl::hash::hash_combine(hash, std::size_t{per_core_array_length(arg)});
-    }
-}
 
 // What build_ct_arg_namespaces reads: both named CT arg lists, in order.
 struct CtNamespacesKey {
@@ -403,11 +409,11 @@ struct RtNamespacesKey {
     }
 };
 
-}  // namespace
+}  // namespace named_arg_memo_detail
 
 struct NamedArgNamespaceCache::Memos {
-    NamespaceMemo<RtNamespacesKey, NamedRuntimeArgNamespaces> runtime;
-    NamespaceMemo<CtNamespacesKey, NamedCTArgNamespaces> compile_time;
+    named_arg_memo_detail::NamespaceMemo<named_arg_memo_detail::RtNamespacesKey, NamedRuntimeArgNamespaces> runtime;
+    named_arg_memo_detail::NamespaceMemo<named_arg_memo_detail::CtNamespacesKey, NamedCTArgNamespaces> compile_time;
 };
 
 NamedArgNamespaceCache::NamedArgNamespaceCache(std::function<void()> after_build) :
