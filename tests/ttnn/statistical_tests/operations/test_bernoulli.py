@@ -107,7 +107,9 @@ DTYPES = ["bfloat16", "float32"]
 IS_OUT_ALLOC = [True, False]
 KERNEL_OPTIONS_SHAPES = [[512, 512], [5, 8, 70, 40]]
 # Every test case below; run_bernoulli splits its significance level over them.
-NUM_CASES = len(SHAPES) * len(DTYPES) ** 2 * len(IS_OUT_ALLOC) + len(KERNEL_OPTIONS_SHAPES) * len(compute_kernel_options)
+NUM_CASES = len(SHAPES) * len(DTYPES) ** 2 * len(IS_OUT_ALLOC) + len(KERNEL_OPTIONS_SHAPES) * len(
+    compute_kernel_options
+)
 
 
 @pytest.mark.parametrize("p_value", [0.5])
