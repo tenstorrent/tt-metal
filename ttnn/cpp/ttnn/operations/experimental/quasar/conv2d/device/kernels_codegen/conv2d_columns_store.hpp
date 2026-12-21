@@ -282,8 +282,10 @@ struct ChainBlocks {
     __attribute__((always_inline)) void take_id(uint32_t block) const {
         lanes::read_trid(block % 2 == 0 ? kChainTrid0 : kChainTrid1);
     }
-    // Tells the core after this one the count: the progress line as it is now, one posted write (a later count
-    // may be in the line by the time the write reads it: a count only grows).
+    // Tells the core after this one the count: the progress line as it is in L1 when the write takes it, one posted
+    // write. That is the count `say` stored last or a later one (a count only grows), never an earlier one: `say`
+    // orders its store before the write. The last count of a band has no write behind it to make an earlier one
+    // good, and the core after this one would wait for it without end.
     // Runtime direct: no kernel API issues a posted write without the bookkeeping of a transaction id.
     __attribute__((noinline)) void tell() {
         ncrisc_noc_fast_write<noc_mode, false>(
@@ -301,9 +303,11 @@ struct ChainBlocks {
     }
     __attribute__((always_inline)) void say(uint32_t count) {
         counted = count;
-        *lanes::shared_word(store + Signal::progress) = lanes::count_word(nonce, count);
         if (next != 0) {
+            lanes::store_to_send(store + Signal::progress, lanes::count_word(nonce, count));
             tell();
+        } else {
+            *lanes::shared_word(store + Signal::progress) = lanes::count_word(nonce, count);
         }
     }
     // Counts the first block that is not counted yet, once its reads are acknowledged (the block behind it carries

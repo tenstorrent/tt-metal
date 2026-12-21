@@ -28,10 +28,14 @@
 
 namespace {
 
-// A word of L1 that this core's engines poll: stored through the uncached alias.
-inline void store_word(uint32_t l1_addr, uint32_t value) {
-    *reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(MEM_L1_UNCACHED_BASE + l1_addr)) = value;
+// A word of L1 that this core's engines poll, through the uncached alias.
+inline volatile uint32_t* polled_word(uint32_t l1_addr) {
+    return reinterpret_cast<volatile uint32_t*>(static_cast<uintptr_t>(MEM_L1_UNCACHED_BASE + l1_addr));
 }
+inline void store_word(uint32_t l1_addr, uint32_t value) { *polled_word(l1_addr) = value; }
+// The same for a word that a NoC write of this hart then sends: the write takes the word out of L1, and nothing orders
+// a hart's store before its own NoC command but the fence that noc_semaphore_set puts behind the store.
+inline void store_word_to_send(uint32_t l1_addr, uint32_t value) { noc_semaphore_set(polled_word(l1_addr), value); }
 
 }  // namespace
 
@@ -121,12 +125,13 @@ void kernel_main() {
         const uint32_t rect = get_arg(args::rect);
         const bool others = ((rect >> 24) & 0x3f) != 0;
         // The tiles are whole in this store once every read of them is acknowledged: then the mark, and tiles and
-        // mark to the other cores. (Noc::is_read_trid_flushed, not a barrier: a barrier also drops the hart's view
-        // of L1, which it does not read here.)
+        // mark to the other cores: the multicast's last packet takes the mark out of L1, so its store is ordered
+        // before the multicast. (Noc::is_read_trid_flushed, not a barrier: a barrier also drops the hart's view of
+        // L1, which it does not read here.)
         const Noc noc;
         while (!noc.is_read_trid_flushed(weights_trid)) {
         }
-        store_word(store + sp::mark_at, sp::mark_word(get_arg(args::nonce)));
+        store_word_to_send(store + sp::mark_at, sp::mark_word(get_arg(args::nonce)));
         if (others) {
             send(rect, sp::payload_at, sp::payload_at, sp::payload_bytes);
         }

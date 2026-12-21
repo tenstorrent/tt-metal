@@ -366,6 +366,11 @@ inline volatile uint64_t* shared_doubleword(uint32_t l1_addr) {
     return reinterpret_cast<volatile uint64_t*>(static_cast<uintptr_t>(MEM_L1_UNCACHED_BASE + l1_addr));
 }
 
+// Stores `value` in the word of L1 at `l1_addr` for a NoC write of this hart to send: the write takes the line out of
+// L1, and nothing orders a hart's store before its own NoC command but the fence that noc_semaphore_set puts behind
+// the store. A word that only the core's other harts and threads read needs none (shared_word).
+inline void store_to_send(uint32_t l1_addr, uint32_t value) { noc_semaphore_set(shared_word(l1_addr), value); }
+
 // The requests of transaction id `trid` that this core's NIU has not seen acknowledged yet.
 // Runtime direct: no kernel API returns the count (Noc::is_read_trid_flushed only says whether it is zero).
 inline uint32_t outstanding(uint32_t trid) {
