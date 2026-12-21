@@ -1189,13 +1189,19 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
             chunks = [(i, 0, chunk) for i in range(n)] + [(0, 0, 0)] * (capacity - n)
             if 1 < n < capacity:
                 chunks[0] = (0, 0, 705)
-            # Force the one-chunk layout for the reference, even for a full pack.
-            ref = host(block(run.x_tt, run.ffn._weights(block), chunks=chunks, active_chunks=capacity))
             calls.clear()
             y = host(run.ffn(run.x_tt, chunks=chunks, forward_chunks=capacity, active_chunks=n))
             assert calls == [
                 (i // block.row_blocks, min(n - i, block.row_blocks)) for i in range(0, n, block.row_blocks)
             ]
+            # Check the last executed split before the control can clear stale routes.
+            live = calls[-1][1]
+            if live < block.row_blocks:
+                for shard in ttnn.get_device_tensors(block.last_head.route_words):
+                    routes = ttnn.to_torch(shard).reshape(block.row_blocks, -1)
+                    assert not torch.count_nonzero(routes[live:].to(torch.int64))
+            # Force the one-chunk layout for the reference, even for a full pack.
+            ref = host(block(run.x_tt, run.ffn._weights(block), chunks=chunks, active_chunks=capacity))
             assert torch.isfinite(y).all()
             if n == capacity:
                 # Grouping chunks changes the BF16 accumulation order.

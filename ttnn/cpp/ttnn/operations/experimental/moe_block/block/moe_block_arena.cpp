@@ -15,7 +15,6 @@
 #include "ttnn/operations/experimental/moe_block/flat_routed_expert/device/flat_routed_expert_plan.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_head/device/head_sizing.hpp"
 #include "ttnn/operations/experimental/moe_block/moe_head/moe_head.hpp"
-#include "ttnn/operations/experimental/moe_block/moe_tail/moe_tail.hpp"
 #include "ttnn/operations/experimental/moe_block/routed_experts_combine/routed_experts_combine.hpp"
 #include "ttnn/operations/experimental/moe_block/sparse_dispatch_2d/device/sparse_dispatch_2d_plan.hpp"
 
@@ -146,10 +145,6 @@ tt::tt_metal::TensorSpec moe_block_arena_spec(
         bp.accumulators,
         accumulators);
     const auto& head = moe_head::setup_moe_head(resources, dtypes, accumulators, l1_free);
-    if (head.full) {
-        // Check the larger tail iteration while the block can still choose more splits.
-        moe_tail::plan_moe_tail(resources, head.full->config.shape.row_blocks);
-    }
     const uint32_t head_bytes = head.arena_bytes;
     const uint32_t rows_cap = head.inputs.table.logical_shape()[-2] * 32;
     auto spec = routed_experts_combine::routed_experts_combine_arena_spec(

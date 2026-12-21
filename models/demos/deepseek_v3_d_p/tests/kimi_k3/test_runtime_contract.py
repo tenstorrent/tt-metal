@@ -148,6 +148,7 @@ def test_forward_rejects_traced_media(expect_error):
 def test_forward_packed_rejects_traced_media(expect_error):
     model = _bare_transformer()
     model.forward_chunks = 1
+    model.moe_is_block = True
     model.has_indexer = False
     model.is_first_rank = True
     with expect_error(ValueError, "takes no media refs"):

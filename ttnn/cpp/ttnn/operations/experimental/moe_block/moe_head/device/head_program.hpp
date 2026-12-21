@@ -162,6 +162,8 @@ struct HeadTensorShapes {
     uint32_t slots_rows, slot_words;                            // uint32 ROW_MAJOR [rows, slot_words]
     std::array<std::pair<uint32_t, uint32_t>, 5> plan_outputs;  // uint32 ROW_MAJOR
     uint32_t arena_bytes;
+
+    bool operator==(const HeadTensorShapes&) const = default;
 };
 HeadTensorShapes head_tensor_shapes(const HeadModel& model);
 

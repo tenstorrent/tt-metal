@@ -6,7 +6,9 @@
 #include <tracy/Tracy.hpp>
 
 #include <algorithm>
+#include <stdexcept>
 
+#include <tt-logger/tt-logger.hpp>
 #include <tt-metalium/mesh/allocator.hpp>
 #include <tt-metalium/vocabulary/hal_types.hpp>
 #include <tt-metalium/mesh/mesh_device.hpp>
@@ -17,6 +19,8 @@
 #include "ttnn/operations/experimental/moe_block/common/mesh_routing.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_config.hpp"
 #include "ttnn/operations/experimental/moe_block/common/moe_block_resources.hpp"
+
+#include "ttnn/operations/experimental/moe_block/moe_tail/moe_tail.hpp"
 
 #include "device/head_model.hpp"
 #include "device/moe_head_device_operation.hpp"
@@ -275,7 +279,15 @@ const HeadFit& plan_moe_head(
     uint32_t accumulators,
     std::optional<int64_t> l1_free,
     std::optional<int64_t> cb_floor) {
-    return plan_head(resources, dtypes, accumulators, l1_free, cb_floor, resources.config().chunk_aligned);
+    // If chunk alignment fails, try ordinary grouping before adding a split
+    // that would reread all expert weights.
+    if (resources.config().chunk_aligned) {
+        const auto& aligned = plan_head(resources, dtypes, accumulators, l1_free, cb_floor, true);
+        if (aligned.ok && !aligned.planned.empty()) {
+            return aligned;
+        }
+    }
+    return plan_head(resources, dtypes, accumulators, l1_free, cb_floor, false);
 }
 
 namespace moe_head_entry_detail {
@@ -364,6 +376,28 @@ void bind_words(MoEBlockResources& resources, const std::string& key, HeadSchedu
     }
 }
 
+// The persistent tensors span every row block. Only the transient L1 arena
+// can grow to the larger of the two schedules.
+bool can_share_buffers(const HeadModel& primary, const HeadModel& full) {
+    auto persistent_shapes = [](const HeadModel& model) {
+        auto shapes = head_tensor_shapes(model);
+        shapes.y_rows *= model.row_blocks;
+        shapes.arena_bytes = 0;
+        return shapes;
+    };
+    if (persistent_shapes(primary) != persistent_shapes(full)) {
+        return false;
+    }
+    const auto words = head_words(primary);
+    for (const auto& spec : head_words(full)) {
+        const auto it = std::find_if(words.begin(), words.end(), [&](const auto& w) { return w.name == spec.name; });
+        if (it != words.end() && (it->words != spec.words || it->align != spec.align || it->cores != spec.cores)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 // Group adjacent chunks only when the automatic schedule can use the same
 // packed weights, routing buffers and persistent handshakes as the prefix loop.
 std::optional<HeadSchedule> full_schedule(
@@ -387,10 +421,15 @@ std::optional<HeadSchedule> full_schedule(
     full.model = make_head_model(resources.mesh_device(), full.config, resources.port_luts());
     if (full.model->planner_instances != primary.model->planner_instances ||
         full.model->planner_cores != primary.model->planner_cores ||
-        full.model->router_cores != primary.model->router_cores ||
-        full.model->mailbox_words != primary.model->mailbox_words ||
-        full.model->routing_slot_capacity_bytes != primary.model->routing_slot_capacity_bytes ||
-        head_arena_cores(*primary.model) != head_arena_cores(*full.model)) {
+        full.model->router_cores != primary.model->router_cores || !can_share_buffers(*primary.model, *full.model)) {
+        return std::nullopt;
+    }
+    // A larger tail iteration can exceed L1 even when the prefix schedule fits.
+    // Keep the primary schedule in that case, at the same split count.
+    try {
+        moe_tail::plan_moe_tail(resources, fit.row_blocks);
+    } catch (const std::runtime_error& error) {
+        log_debug(tt::LogOp, "moe_head: grouped tail plan rejected: {}", error.what());
         return std::nullopt;
     }
     return full;
@@ -431,6 +470,12 @@ const MoEHeadSetup& setup_moe_head(
         if (program_config.shape.chunk_aligned && dims.latent_dim) {
             const auto& automatic = plan_head(resources, dtypes, accumulators, free_l1, floor, false);
             setup.full = full_schedule(resources, setup.primary, automatic);
+            if (automatic.ok && automatic.row_blocks < fit.row_blocks && !setup.full) {
+                log_warning(
+                    tt::LogOp,
+                    "moe_head: automatic layout cannot share the packed plan, keeping {} row blocks for full packs",
+                    fit.row_blocks);
+            }
             if (setup.full) {
                 bind_words(resources, key, *setup.full);
                 setup.arena_bytes = std::max(setup.arena_bytes, head_tensor_shapes(*setup.full->model).arena_bytes);
@@ -492,9 +537,9 @@ MoEHeadOutputs moe_head(
     const HeadSchedule& schedule = !active_chunks && setup.full ? *setup.full : setup.primary;
     const uint32_t blocks = schedule.config.shape.row_blocks;
     TT_FATAL(
-        !active_chunks || (metadata && !config.pad_tokens && blocks * config.splits() == config.forward_chunks &&
-                           active_chunks <= blocks),
-        "moe_head: active_chunks requires a packed prefix with one row block per chunk");
+        !active_chunks || (metadata && resources.dims().latent_dim && !config.pad_tokens &&
+                           blocks * config.splits() == config.forward_chunks && active_chunks <= blocks),
+        "moe_head: active_chunks requires a latent packed prefix with one row block per chunk");
     MoEHeadParams params{
         .config = schedule.config,
         .plan_key = resources.plan_key(),
