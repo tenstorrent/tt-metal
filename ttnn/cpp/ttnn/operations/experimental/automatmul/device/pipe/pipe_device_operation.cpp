@@ -850,10 +850,12 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
                                                        .num_entries = s.MR * s.W, .data_format_metadata = o_fmt,
                                                        .tile_format_metadata = Tile({32, 32}),
                                                        .borrowed_from = TensorParamName{"output"}});
-    spec.dataflow_buffers.push_back(DataflowBufferSpec{
-        .unique_id = DFBSpecName{"intermed0"}, .entry_size = ptb, .num_entries = s.MR * s.W,
-        .data_format_metadata = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
-        .tile_format_metadata = Tile({32, 32})});
+    if (!ttprog_ours("cmp")) {  // (compute.cpp keeps the unspilled block in Dst: no partials buffer)
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = DFBSpecName{"intermed0"}, .entry_size = ptb, .num_entries = s.MR * s.W,
+            .data_format_metadata = d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b,
+            .tile_format_metadata = Tile({32, 32})});
+    }
     spec.semaphores.push_back(SemaphoreSpec{.unique_id = SemaphoreSpecName{"in0_ring_signal"}, .target_nodes = wk});
     // in0 ring: RISCV_1 on NoC1 (preferred_noc_for_dram_write), as tt-metal (or gcb_in0.cpp with PIPE_TTPROG in0)
     {
@@ -971,7 +973,7 @@ ProgramSpec lower_tt(const PipeParams& attrs, const Tensor& a, const Tensor& out
         hwc.sfpu_precision_mode = Precision::Precise;
         hwc.enable_32_bit_dest = d32;
         hwc.double_buffer_dest = false;
-        if (d32) {
+        if (d32 && !own_cmp) {
             hwc.unpack_modes.emplace(DFBSpecName{"intermed0"}, UnpackMode::UnpackToDest);
         }
         ks.hw_config = hwc;
