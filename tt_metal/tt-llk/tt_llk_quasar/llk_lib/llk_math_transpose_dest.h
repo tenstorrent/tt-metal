@@ -16,14 +16,14 @@ using namespace ckernel;
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
- * @note ADDR_MOD_1 is always written. ADDR_MOD_0 is written for every 32-bit configuration and for 16-bit faces-No (no 16-bit replay reads it).
+ * @note ADDR_MOD_1 is always written. ADDR_MOD_0 is written for the 32-bit configurations only.
  *       ADDR_MOD_2 is written for 32-bit faces-No and, on the 4-row arch only, for 32-bit faces-Yes (the issue-from-RISC path reads it).
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_addrmod_()
 {
     // The 16-bit replay reads ADDR_MOD_1 only; ADDR_MOD_0 (dest + MAX_FACE_R_DIM) is read by the 32-bit mops.
-    if constexpr (!TRANSPOSE_OF_FACES || EN_32BIT_DEST)
+    if constexpr (EN_32BIT_DEST)
     {
         addr_mod_t {
             .srca = {.incr = 0},

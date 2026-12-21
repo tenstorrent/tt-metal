@@ -41,6 +41,8 @@
 
 #include "multi_device_fixture.hpp"
 #include "distributed/mesh_device_impl.hpp"
+#include "impl/buffers/circular_buffer.hpp"
+#include "impl/program/program_impl.hpp"
 
 namespace tt::tt_metal {
 namespace {
@@ -536,6 +538,51 @@ TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyResolvedBindings_RepeatedApplic
     // Apply back to buf_a.
     apply_resolved_bindings(program, resolved, std::vector<Buffer*>{buf_a.get()});
     EXPECT_EQ(GetRuntimeArgs(program, 0, {0, 0})[0], buf_a->address());
+}
+
+// On a cache hit, a CB whose new buffer has the address and sizes of its current one is left as it is: its dispatch
+// config is not rewritten, but it tracks the new buffer. A buffer of another size or address re-points it.
+TEST_F(DescriptorPatchingDeviceTest, Tensix_ApplyResolvedBindings_CbAtSameAddress_KeepsConfig) {
+    auto buf_a = MakeL1Buffer(device());
+    auto buf_a_view = BufferImpl::create(device(), buf_a->address(), 2048, 2048, BufferType::L1);
+    auto buf_a_larger_view = BufferImpl::create(device(), buf_a->address(), 4096, 4096, BufferType::L1);
+    auto buf_b = MakeL1Buffer(device());
+    ASSERT_NE(buf_a->address(), buf_b->address());
+
+    ProgramDescriptor desc;
+    desc.kernels = {MakeBlankReaderKernel({0, 0})};
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = 2048,
+        .core_ranges = CoreRangeSet{CoreRange{{0, 0}}},
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = 0,
+            .data_format = tt::DataFormat::Float16_b,
+            .page_size = 2048,
+        }}},
+        .buffer = buf_a.get(),
+    });
+
+    Program program{*get_mesh_device(), desc};
+    ResolvedBindings resolved = resolve_bindings(program, desc, std::vector<Buffer*>{buf_a.get()});
+    ASSERT_EQ(resolved.cbs.size(), 1u);
+    auto circular_buffer = program.impl().get_circular_buffer(resolved.cbs[0].cb_id);
+    const uint64_t generation = circular_buffer->config_generation();
+
+    apply_resolved_bindings(program, resolved, std::vector<Buffer*>{buf_a_view.get()});
+    EXPECT_EQ(circular_buffer->config_generation(), generation);
+    EXPECT_EQ(circular_buffer->address(), buf_a->address());
+    EXPECT_EQ(circular_buffer->config().shadow_global_buffer, buf_a_view.get());
+
+    // Same address, but a view can be larger than its spec needs: the CB is validated against it again.
+    apply_resolved_bindings(program, resolved, std::vector<Buffer*>{buf_a_larger_view.get()});
+    EXPECT_NE(circular_buffer->config_generation(), generation);
+    EXPECT_EQ(circular_buffer->address(), buf_a->address());
+    EXPECT_EQ(circular_buffer->config().buffer_size(), buf_a_larger_view->aligned_size());
+
+    apply_resolved_bindings(program, resolved, std::vector<Buffer*>{buf_b.get()});
+    EXPECT_NE(circular_buffer->config_generation(), generation);
+    EXPECT_EQ(circular_buffer->address(), buf_b->address());
+    EXPECT_EQ(circular_buffer->config().shadow_global_buffer, buf_b.get());
 }
 
 // Regression: a descriptor with sharded CB buffers but no emplace_runtime_args()
