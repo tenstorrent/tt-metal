@@ -40,7 +40,7 @@ def test_layout_stripes():
 
 
 def test_ubb_default_and_override():
-    assert ubb_chips(0) == list(range(8)) and ubb_chips(3) == list(range(24, 32))
+    assert ubb_chips(0) == [0, 1, 4, 5, 8, 9, 12, 13] and ubb_chips(3) == [18, 19, 22, 23, 26, 27, 30, 31]
     assert ubb_chips(1, ubb_mesh_rows={1: [0, 7]}) == [0, 1, 2, 3, 28, 29, 30, 31]
     assert chips_from_coords([(1, 0), (0, 3)]) == [3, 4]
 

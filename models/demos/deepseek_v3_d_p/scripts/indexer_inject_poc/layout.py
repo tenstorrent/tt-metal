@@ -60,13 +60,20 @@ GLM53_8X4 = StageLayout(sp=8, tp=4, chunk=5120)
 
 
 def ubb_chips(u: int, layout: StageLayout = GLM53_8X4, ubb_mesh_rows: dict | None = None) -> list[int]:
-    """Chips of UBB ``u``: the 8 chips of two adjacent SP rows by default.
+    """Chips of UBB ``u``: a 4-SP-row x 2-TP-column block, u = (s // 4) + (sp // 4) * (t // 2).
 
-    The default is an assumption, not a measurement: which mesh coordinates sit on one tray depends on the
-    galaxy's cabling and the mesh graph descriptor. Pass ``ubb_mesh_rows`` ({u: [sp rows]}) or call
-    ``chips_from_coords`` with coordinates read from the tray map of the galaxy under test."""
-    rows = (ubb_mesh_rows or {})[u] if ubb_mesh_rows else [2 * u, 2 * u + 1]
-    return [s * layout.tp + t for s in rows for t in range(layout.tp)]
+    Measured on 4 galaxies (8x4 torus-xy and 2D mesh): each UBB tray is one such block, and tray 1 is always
+    SP rows 0-3, TP columns 0-1. Which of trays 2 and 3 holds the other top or left block changes per galaxy.
+    ``ubb_mesh_rows`` ({u: [sp rows]}, all TP columns) is kept for other layouts."""
+    if ubb_mesh_rows:
+        return [s * layout.tp + t for s in ubb_mesh_rows[u] for t in range(layout.tp)]
+    assert layout.sp % 4 == 0 and layout.tp % 2 == 0, layout
+    return sorted(
+        s * layout.tp + t
+        for s in range(layout.sp)
+        for t in range(layout.tp)
+        if s // 4 + (layout.sp // 4) * (t // 2) == u
+    )
 
 
 def chips_from_coords(coords, layout: StageLayout = GLM53_8X4) -> list[int]:
