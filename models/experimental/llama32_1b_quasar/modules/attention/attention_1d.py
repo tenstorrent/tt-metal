@@ -505,14 +505,18 @@ class Attention1D(LightweightModule):
         )
         ttnn.deallocate(k_heads_pre_rot)
 
-        # --- STAGE 7: Typecast to cache dtype ---
+        # --- STAGE 7: Typecast to cache dtype (skipped when equal, see STAGE 6) ---
         keys, values = self.kv_cache
 
-        k_heads_cache_dtype = ttnn.typecast(k_heads, dtype=keys.dtype)
-        ttnn.deallocate(k_heads)
+        k_heads_cache_dtype = k_heads
+        if k_heads.dtype != keys.dtype:
+            k_heads_cache_dtype = ttnn.typecast(k_heads, dtype=keys.dtype)
+            ttnn.deallocate(k_heads)
 
-        v_heads_cache_dtype = ttnn.typecast(v_heads, dtype=values.dtype)
-        ttnn.deallocate(v_heads)
+        v_heads_cache_dtype = v_heads
+        if v_heads.dtype != values.dtype:
+            v_heads_cache_dtype = ttnn.typecast(v_heads, dtype=values.dtype)
+            ttnn.deallocate(v_heads)
 
         # --- STAGE 8: Shard KV for long sequences ---
         # The shard memcfg is derived for the folded seq_len and assumes a [1,*,S,*] layout, so it
@@ -542,8 +546,11 @@ class Attention1D(LightweightModule):
             ttnn.deallocate(v_fill)
 
         # --- STAGE 10: SDPA ---
-        q_heads_sdpa = ttnn.typecast(q_heads, dtype=cfg.activation_dtype or ttnn.bfloat8_b)
-        ttnn.deallocate(q_heads)
+        q_heads_sdpa = q_heads
+        sdpa_q_dtype = cfg.activation_dtype or ttnn.bfloat8_b
+        if q_heads.dtype != sdpa_q_dtype:
+            q_heads_sdpa = ttnn.typecast(q_heads, dtype=sdpa_q_dtype)
+            ttnn.deallocate(q_heads)
 
         # Chunked vs non-chunked is a RUNTIME decision (based on seq_len vs max_prefill_chunk_size),
         # so this branching is valid under TTTv2 principles. Valid combinations:
