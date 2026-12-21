@@ -1,0 +1,828 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include "ttnn/operations/transformer/sdpa/device/sol_sdpa_program_factory.hpp"
+
+#include <algorithm>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <limits>
+#include <map>
+#include <optional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <hostdevcommon/common_values.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/utils/math.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/legacy/program_descriptors.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/program.hpp>
+
+#include "ttnn/global_semaphore.hpp"
+#include "ttnn/operation.hpp"
+#include "ttnn/operations/ccl/ccl_common.hpp"
+#include "ttnn/operations/ccl/ccl_host_types.hpp"
+#include "ttnn/operations/ccl/ccl_op_fusion.hpp"
+#include "ttnn/operations/core/program_cache_l1.hpp"
+#include "ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_multi_core_with_workers_program_factory.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/ring_id_sequencer.hpp"
+#include "ttnn/operations/transformer/sdpa/device/ring_fusion.hpp"
+
+using namespace tt::tt_metal;
+using ttnn::Tensor;
+
+namespace ttnn::prim {
+
+namespace sol_sdpa_detail {
+
+namespace ag_rt = ttnn::ring_attention_all_gather_async_detail;
+namespace ag_dyn = ttnn::experimental::prim::ring_attention_all_gather_async_dynamic;
+
+constexpr uint32_t kReaderKernelIndex = 0;
+constexpr uint32_t kWriterKernelIndex = 1;
+constexpr uint32_t kComputeKernelIndex = 2;
+constexpr uint32_t kFirstAllGatherKernelIndex = 3;
+constexpr uint32_t kAllGatherReaderForwardKernelIndex = kFirstAllGatherKernelIndex + ag_rt::kReaderForwardKernelOffset;
+constexpr uint32_t kAllGatherWriterForwardKernelIndex = kFirstAllGatherKernelIndex + ag_rt::kWriterForwardKernelOffset;
+constexpr uint32_t kAllGatherReaderBackwardKernelIndex =
+    kFirstAllGatherKernelIndex + ag_rt::kReaderBackwardKernelOffset;
+constexpr uint32_t kAllGatherWriterBackwardKernelIndex =
+    kFirstAllGatherKernelIndex + ag_rt::kWriterBackwardKernelOffset;
+
+constexpr uint32_t kSolBlockTiles = 2;          // 64 tokens
+constexpr uint32_t kSolBlockTokens = 64;        // kSolBlockTiles * 32
+constexpr uint32_t kSolPooledChunkTiles = 4;    // C_t = 4 -> C = 128 pooled blocks per chunk
+constexpr uint32_t kSolMaxExactBlocks = 4;      // up to 4 exact blocks per batch
+constexpr uint32_t kSolMaxExactTiles = 8;       // kSolMaxExactBlocks * kSolBlockTiles
+constexpr uint32_t kSolMaxResidentSlots = 16;   // cap resident Q-block slots per pass
+constexpr uint32_t kSolBiasTableWords = 33;     // 65 bf16 entries (len = 0..64), 2 per uint32
+
+struct SolRingWritePlan {
+    uint32_t transport_rank = 0;
+    uint32_t forward_writes_expected = 0;
+    uint32_t backward_writes_expected = 0;
+    std::optional<ttnn::MeshCoordinate> forward_coord;
+    std::optional<ttnn::MeshCoordinate> backward_coord;
+};
+
+SolRingWritePlan build_sol_ring_write_plan(
+    const SolSDPAParams& args, const SolSDPAInputs& tensor_args, const ttnn::MeshCoordinate& coord) {
+    SolRingWritePlan plan;
+    if (args.ring_size <= 1) {
+        return plan;
+    }
+    const auto& ag = *args.all_gather_operation_attributes;
+    plan.transport_rank =
+        ttnn::ccl::get_linearized_index_from_physical_coord(tensor_args.input_q, coord, ag.cluster_axis);
+    plan.forward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
+        tensor_args.input_q, coord, 1, ag.topology, ag.cluster_axis);
+    plan.backward_coord = ttnn::ccl::get_physical_neighbor_from_physical_coord(
+        tensor_args.input_q, coord, -1, ag.topology, ag.cluster_axis);
+
+    auto [num_targets_forward, num_targets_backward, dynamic_alternate] =
+        ttnn::ccl::get_forward_backward_configuration(ag.ring_size, plan.transport_rank, ag.topology);
+    (void)dynamic_alternate;
+    if (ag.topology == ttnn::ccl::Topology::Ring && plan.transport_rank % 2 == 0) {
+        std::swap(num_targets_forward, num_targets_backward);
+    }
+
+    if (ag.topology == ttnn::ccl::Topology::Linear) {
+        plan.forward_writes_expected = num_targets_backward;
+        plan.backward_writes_expected = num_targets_forward;
+    } else {
+        TT_FATAL(ag.topology == ttnn::ccl::Topology::Ring, "SolSDPA topology must be Linear or Ring");
+        plan.forward_writes_expected = num_targets_forward;
+        plan.backward_writes_expected = num_targets_backward;
+    }
+    return plan;
+}
+
+uint32_t build_sol_active_ring_iter_mask(
+    const SolSDPAParams& args, const SolRingWritePlan& ring_plan, uint32_t shard_tokens, uint32_t logical_n) {
+    if (args.ring_size == 1) {
+        return logical_n > 0 ? 1u : 0u;
+    }
+    RingIdSequencer seq(
+        ring_plan.transport_rank,
+        args.ring_size,
+        ring_plan.backward_writes_expected,
+        ring_plan.forward_writes_expected);
+    auto noop = [](uint32_t, uint32_t) {};
+    uint32_t mask = 0;
+    for (uint32_t ring_iter = 0; ring_iter < args.ring_size; ++ring_iter) {
+        const uint32_t ring_id = seq.get_next_ring_id(noop);
+        if (static_cast<uint64_t>(ring_id) * shard_tokens < logical_n) {
+            mask |= (1u << ring_iter);
+        }
+    }
+    return mask;
+}
+
+struct CoreAssignment {
+    uint32_t head_start = 0;
+    uint32_t head_stride = 1;
+    uint32_t q_start = 0;
+    uint32_t q_stride = 1;
+    uint32_t max_q_per_head = 0;
+};
+
+CoreAssignment assign_core_work(uint32_t core_idx, uint32_t num_cores, uint32_t NH, uint32_t nb) {
+    CoreAssignment a{};
+    if (num_cores >= NH) {
+        // Head-grouped cyclic Q-block assignment: head h owns G_h cores, core g in [0, G_h) owns
+        // local Q blocks qb = g, g + G_h, g + 2*G_h, ... (< nb).
+        const uint32_t base_g = num_cores / NH;
+        const uint32_t rem = num_cores % NH;
+        const uint32_t split = rem * (base_g + 1u);
+        uint32_t h = 0;
+        uint32_t g_idx = 0;
+        uint32_t g_size = 0;
+        if (core_idx < split) {
+            g_size = base_g + 1u;
+            h = core_idx / g_size;
+            g_idx = core_idx - h * g_size;
+        } else {
+            g_size = base_g;
+            const uint32_t off = core_idx - split;
+            h = rem + off / g_size;
+            g_idx = off - (h - rem) * g_size;
+        }
+        a.head_start = h;
+        a.head_stride = NH;  // single head per core
+        a.q_start = g_idx;
+        a.q_stride = g_size;
+        a.max_q_per_head = (g_idx < nb) ? (1u + (nb - 1u - g_idx) / g_size) : 0u;
+    } else {
+        // More heads than cores: core c owns heads h = c, c + num_cores, ... and all their Q blocks.
+        a.head_start = core_idx;
+        a.head_stride = num_cores;
+        a.q_start = 0;
+        a.q_stride = 1;
+        a.max_q_per_head = (core_idx < NH) ? nb : 0u;
+    }
+    return a;
+}
+
+struct SolCbLayout {
+    uint32_t q_in = 0;
+    uint32_t kt_in = 0;
+    uint32_t v_in = 0;
+    uint32_t qkt_im = 0;
+    uint32_t prev_out = 0;
+    uint32_t sum_in = 0;
+    uint32_t max_in = 0;
+    uint32_t max_scratch = 0;
+    uint32_t exp_max_diff = 0;
+    uint32_t out = 0;
+    uint32_t identity_scale_in = 0;
+    uint32_t col_identity = 0;
+    uint32_t sum_identity = 0;
+    uint32_t recip_scratch = 0;
+    uint32_t q_avg_row = 0;
+    uint32_t proxy_scores = 0;
+    uint32_t pooled_bias = 0;
+    uint32_t key_bias = 0;
+    uint32_t route_plan = 0;
+    uint32_t thresholds = 0;
+    uint32_t meta = 0;
+    uint32_t exact_mask = std::numeric_limits<uint32_t>::max();
+};
+
+tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
+    const SolSDPAParams& args,
+    const SolSDPAInputs& tensor_args,
+    SolSDPAResult& output_tensors,
+    const ttnn::MeshCoordinate& coord) {
+    const auto& input_q = tensor_args.input_q;
+    const auto& input_k = tensor_args.input_k;
+    const auto& input_v = tensor_args.input_v;
+    const auto& pooled_k = tensor_args.pooled_k;
+    const auto& pooled_v = tensor_args.pooled_v;
+    const auto& thresholds = tensor_args.thresholds;
+    auto& output_tensor = output_tensors[SOL_SDPA_OUTPUT_IDX];
+
+    auto* mesh_device = input_q.device();
+    tt::tt_metal::ProgramDescriptor desc;
+
+    const auto& q_shape = input_q.logical_shape();
+    const uint32_t NH = q_shape[1];
+    const uint32_t R = q_shape[2];
+    const uint32_t D = q_shape[3];
+    const uint32_t DHt = D / tt::constants::TILE_WIDTH;
+    const uint32_t q_local_padded_Nt = R / tt::constants::TILE_HEIGHT;
+    const uint32_t ring_size = args.ring_size;
+    const uint32_t gathered_padded_Nt =
+        (ring_size > 1) ? (tensor_args.gathered_k->logical_shape()[2] / tt::constants::TILE_HEIGHT) : q_local_padded_Nt;
+    const uint32_t nb = tt::div_up(R, args.block_size);
+    const uint32_t nb_pad = thresholds.logical_shape()[3];
+    const uint32_t pooled_total_Nt = pooled_k.padded_shape()[2] / tt::constants::TILE_HEIGHT;
+    const uint32_t shard_pooled_Nt = (ring_size > 1) ? (nb_pad / tt::constants::TILE_HEIGHT) : pooled_total_Nt;
+
+    const bool has_logical_n_tensor = tensor_args.logical_n_tensor.has_value();
+    const bool has_exact_block_mask = tensor_args.exact_block_mask.has_value();
+    const bool has_density_stats = tensor_args.density_stats.has_value();
+
+    const SolRingWritePlan ring_plan = build_sol_ring_write_plan(args, tensor_args, coord);
+    const uint32_t transport_rank = ring_plan.transport_rank;
+    const uint32_t my_ring_id = transport_rank;  // cluster_axis ring: tensor_rank == transport_rank
+
+    const uint32_t host_logical_n =
+        has_logical_n_tensor ? (R * ring_size) : static_cast<uint32_t>(args.logical_n);
+    const uint32_t active_ring_iter_mask = build_sol_active_ring_iter_mask(args, ring_plan, R, host_logical_n);
+
+    const float scale_value = args.scale.value_or(1.0f / std::sqrt(static_cast<float>(D)));
+    const uint32_t scale_packed = std::bit_cast<uint32_t>(scale_value);
+
+    auto [math_fidelity, math_approx_mode, fp32_dest_acc_en, packer_l1_acc, dst_full_sync_en] =
+        get_compute_kernel_config_args(mesh_device->arch(), args.compute_kernel_config);
+    (void)packer_l1_acc;
+
+    const CoreCoord grid_size = args.program_config.compute_with_storage_grid_size;
+    const bool exp_approx_mode = args.program_config.exp_approx_mode.value_or(true);
+    const CoreRange core_grid({0, 0}, {grid_size.x - 1, grid_size.y - 1});
+    const CoreRangeSet core_grid_set(core_grid);
+    const uint32_t num_cores = grid_size.x * grid_size.y;
+
+    TT_FATAL(
+        num_cores <= mesh_device->compute_with_storage_grid_size().x * mesh_device->compute_with_storage_grid_size().y,
+        "SolSDPA grid ({}) exceeds device grid ({})",
+        grid_size,
+        mesh_device->compute_with_storage_grid_size());
+
+    // Build cyclic head-grouped core assignments and find max Q blocks per core per head.
+    std::vector<CoreAssignment> assignments(num_cores);
+    uint32_t max_q_per_core_per_head = 0;
+    uint32_t num_active_cores = 0;
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        assignments[c] = assign_core_work(c, num_cores, NH, nb);
+        max_q_per_core_per_head = std::max(max_q_per_core_per_head, assignments[c].max_q_per_head);
+        if (assignments[c].max_q_per_head > 0) {
+            ++num_active_cores;
+        }
+    }
+    num_active_cores = std::max(1u, num_active_cores);
+
+    // Data formats and tile sizes.
+    const tt::DataFormat q_df = tt::tt_metal::datatype_to_dataformat_converter(input_q.dtype());
+    const tt::DataFormat k_df = tt::tt_metal::datatype_to_dataformat_converter(input_k.dtype());
+    const tt::DataFormat v_df = tt::tt_metal::datatype_to_dataformat_converter(input_v.dtype());
+    const tt::DataFormat out_df = tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype());
+    const tt::DataFormat bf16_df = tt::DataFormat::Float16_b;
+    const tt::DataFormat state_df = tt::DataFormat::Float32;
+
+    const uint32_t q_tile_size = tt::tile_size(q_df);
+    const uint32_t k_tile_size = tt::tile_size(k_df);
+    const uint32_t v_tile_size = tt::tile_size(v_df);
+    const uint32_t out_tile_size = tt::tile_size(out_df);
+    const uint32_t bf16_tile_size = tt::tile_size(bf16_df);
+    const uint32_t state_tile_size = tt::tile_size(state_df);
+
+    const uint32_t thresholds_page_bytes = static_cast<uint32_t>(thresholds.buffer()->page_size());
+    const uint32_t thresholds_cb_bytes = tt::round_up(thresholds_page_bytes, 64u);
+    const uint32_t exact_mask_bytes =
+        has_exact_block_mask ? static_cast<uint32_t>(tensor_args.exact_block_mask->buffer()->page_size()) : 0u;
+    const uint32_t exact_mask_cb_bytes = has_exact_block_mask ? tt::round_up(exact_mask_bytes, 64u) : 0u;
+
+    const uint32_t kv_slot_tiles = kSolMaxExactTiles * DHt;
+    const uint32_t q_block_tiles = kSolBlockTiles * DHt;
+
+    const auto lay_out_cbs = [&](uint32_t slots, const auto& alloc) -> SolCbLayout {
+        const auto tile_cb = [&](uint32_t num_tiles, uint32_t tile_bytes, tt::DataFormat fmt) {
+            return alloc(tile_bytes, num_tiles, fmt);
+        };
+        const uint32_t qk_cap =
+            std::max(slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+        const uint32_t stats_cap = slots * kSolBlockTiles;
+        const uint32_t out_cap = slots * q_block_tiles;
+        const uint32_t route_plan_bytes = tt::round_up((5u + 4u * slots) * sizeof(uint32_t), 64u);
+
+        SolCbLayout l{};
+        l.q_in = tile_cb(slots * q_block_tiles, q_tile_size, q_df);
+        l.kt_in = tile_cb(2u * kv_slot_tiles, k_tile_size, k_df);
+        l.v_in = tile_cb(2u * kv_slot_tiles, v_tile_size, v_df);
+        l.qkt_im = tile_cb(qk_cap, bf16_tile_size, bf16_df);
+        l.prev_out = tile_cb(out_cap, state_tile_size, state_df);
+        l.sum_in = tile_cb(stats_cap, state_tile_size, state_df);
+        l.max_in = tile_cb(stats_cap, bf16_tile_size, bf16_df);
+        l.max_scratch = tile_cb(stats_cap, bf16_tile_size, bf16_df);
+        l.exp_max_diff = tile_cb(stats_cap, bf16_tile_size, bf16_df);
+        l.out = tile_cb(q_block_tiles, out_tile_size, out_df);
+        l.identity_scale_in = tile_cb(1u, bf16_tile_size, bf16_df);
+        l.col_identity = tile_cb(1u, bf16_tile_size, bf16_df);
+        l.sum_identity = tile_cb(1u, bf16_tile_size, bf16_df);
+        l.recip_scratch = tile_cb(1u, bf16_tile_size, bf16_df);
+        l.q_avg_row = tile_cb(4u, bf16_tile_size, bf16_df);
+        l.proxy_scores = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
+        l.pooled_bias = tile_cb(2u * kSolPooledChunkTiles, bf16_tile_size, bf16_df);
+        l.key_bias = tile_cb(2u * kSolMaxExactBlocks, bf16_tile_size, bf16_df);
+        l.route_plan = alloc(route_plan_bytes, 1u, tt::DataFormat::UInt32);
+        l.thresholds = alloc(thresholds_cb_bytes, 1u, tt::DataFormat::UInt32);
+        l.meta = alloc(64u, 1u, tt::DataFormat::UInt32);
+        if (has_exact_block_mask) {
+            l.exact_mask = alloc(exact_mask_cb_bytes, 1u, tt::DataFormat::UInt32);
+        }
+        return l;
+    };
+
+    const uint64_t cb_alignment = mesh_device->allocator()->get_alignment(tt::tt_metal::BufferType::DRAM);
+    const auto cb_bytes_for_slots = [&](uint32_t slots) -> uint64_t {
+        uint64_t bytes = 0;
+        uint32_t idx = 0;
+        lay_out_cbs(slots, [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat) -> uint32_t {
+            bytes += tt::align(static_cast<uint64_t>(page_size_bytes) * num_pages, cb_alignment);
+            return idx++;
+        });
+        return bytes;
+    };
+
+    // Dynamic L1 budget: leave >= 128 KB below l1_size_per_core() AND >= 16 KB below available_program_l1_capacity().
+    const uint64_t total_l1 = mesh_device->l1_size_per_core();
+    const uint64_t avail_l1 = ttnn::operations::core::available_program_l1_capacity(mesh_device);
+    constexpr uint64_t kFirmwareHeadroom = 128u * 1024u;
+    constexpr uint64_t kPostCacheHeadroom = 16u * 1024u;
+    const uint64_t cap_from_total = total_l1 > kFirmwareHeadroom ? total_l1 - kFirmwareHeadroom : 0u;
+    const uint64_t cap_from_avail = avail_l1 > kPostCacheHeadroom ? avail_l1 - kPostCacheHeadroom : 0u;
+    const uint64_t usable_l1 = std::min(cap_from_total, cap_from_avail);
+
+    const uint32_t max_candidate_slots = std::min(kSolMaxResidentSlots, std::max(1u, max_q_per_core_per_head));
+    uint32_t fit_slots = max_candidate_slots;
+    while (fit_slots > 0 && cb_bytes_for_slots(fit_slots) > usable_l1) {
+        --fit_slots;
+    }
+    TT_FATAL(
+        fit_slots > 0,
+        "SolSDPA CBs require {} B for 1 resident slot, exceeding usable L1 {} B (avail {}, total {})",
+        cb_bytes_for_slots(1),
+        usable_l1,
+        avail_l1,
+        total_l1);
+
+    // Tighten resident_slots to the actual balanced pass width so no extra L1 is wasted.
+    uint32_t resident_slots = fit_slots;
+    if (max_q_per_core_per_head > 0) {
+        const uint32_t num_passes = tt::div_up(max_q_per_core_per_head, fit_slots);
+        resident_slots = std::min(fit_slots, tt::div_up(max_q_per_core_per_head, num_passes));
+    }
+    const uint32_t qk_cap =
+        std::max(resident_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+
+    log_debug(
+        tt::LogOp,
+        "SolSDPA: H={}, R={}, D={}, nb={}, nb_pad={}, ring_size={}, resident_slots={}, qk_cap={}, CBs={} B / {} B",
+        NH,
+        R,
+        D,
+        nb,
+        nb_pad,
+        ring_size,
+        resident_slots,
+        qk_cap,
+        cb_bytes_for_slots(resident_slots),
+        usable_l1);
+
+    // Allocate CBs on worker cores.
+    uint32_t next_cb_index = 0;
+    const auto allocate_cb = [&](uint32_t page_size_bytes, uint32_t num_pages, tt::DataFormat fmt) -> uint32_t {
+        const uint32_t cb_index = next_cb_index++;
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = page_size_bytes * num_pages,
+            .core_ranges = core_grid_set,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_index),
+                .data_format = fmt,
+                .page_size = page_size_bytes,
+            }}},
+        });
+        return cb_index;
+    };
+    const SolCbLayout cbs = lay_out_cbs(resident_slots, allocate_cb);
+
+    // Ring fused-op signaler (ONLY when ring_size > 1).
+    std::optional<ttnn::prim::RingSDPAFusedOpSignaler> sdpa_fused_op_signaler = std::nullopt;
+    if (ring_size > 1) {
+        sdpa_fused_op_signaler.emplace();
+        sdpa_fused_op_signaler->init_all_gather(
+            ring_size,
+            transport_rank,
+            ring_plan.forward_writes_expected,
+            ring_plan.backward_writes_expected);
+        sdpa_fused_op_signaler->fused_op_signaler_mode = ttnn::experimental::ccl::FusedOpSignalerMode::MULTI;
+        sdpa_fused_op_signaler->fused_op_receiver_cores_noc.clear();
+        const auto cores = tt::tt_metal::corerange_to_cores(core_grid_set, std::nullopt, /*row_wise=*/true);
+        for (const auto& core : cores) {
+            sdpa_fused_op_signaler->fused_op_receiver_cores_noc.push_back(
+                mesh_device->worker_core_from_logical_core(core));
+        }
+        const uint32_t fused_sem0_id = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = fused_sem0_id,
+            .core_type = tt::CoreType::WORKER,
+            .core_ranges = core_grid_set,
+            .initial_value = 0,
+        });
+        const uint32_t fused_sem1_id = static_cast<uint32_t>(desc.semaphores.size());
+        desc.semaphores.push_back(SemaphoreDescriptor{
+            .id = fused_sem1_id,
+            .core_type = tt::CoreType::WORKER,
+            .core_ranges = core_grid_set,
+            .initial_value = 0,
+        });
+        sdpa_fused_op_signaler->fused_op_receiver_signal_semaphores = {fused_sem0_id, fused_sem1_id};
+        sdpa_fused_op_signaler->num_fused_op_cores_to_signal =
+            sdpa_fused_op_signaler->fused_op_receiver_cores_noc.size();
+        sdpa_fused_op_signaler->initialized_fused_op = true;
+
+        const auto& ag = *args.all_gather_operation_attributes;
+        sdpa_fused_op_signaler->split_forwarding_enabled =
+            (ag.topology == ttnn::ccl::Topology::Ring) && (ag.ring_size % 2 == 0) && (ag.ring_size > 2);
+    }
+
+    // Identity scalar (1.0f in bf16) and pooled bias table (ln(len)/scale in bf16, -30000 for len 0).
+    const bfloat16 bfloat_identity_scalar(1.0f);
+    const uint32_t packed_identity_scalar =
+        pack_two_bfloat16_into_uint32({bfloat_identity_scalar, bfloat_identity_scalar});
+
+    std::vector<uint32_t> pooled_bias_table(kSolBiasTableWords, 0u);
+    {
+        const auto f2bf = [](float f) -> uint32_t {
+            uint32_t u = std::bit_cast<uint32_t>(f);
+            const uint32_t lsb = (u >> 16) & 1u;
+            u += 0x7FFFu + lsb;
+            return u >> 16;
+        };
+        constexpr float kBiasNeg = -30000.0f;
+        for (uint32_t len = 0; len <= kSolBlockTokens + 1; ++len) {
+            const float val =
+                (len == 0 || len > kSolBlockTokens) ? kBiasNeg : (std::log(static_cast<float>(len)) / scale_value);
+            pooled_bias_table[len / 2] |= f2bf(val) << (16u * (len % 2u));
+        }
+    }
+
+    // Buffers (nullptr for absent optional tensors).
+    Buffer* const q_buf = input_q.buffer();
+    Buffer* const k_buf = input_k.buffer();
+    Buffer* const v_buf = input_v.buffer();
+    Buffer* const gathered_k_buf = (ring_size > 1) ? tensor_args.gathered_k->buffer() : nullptr;
+    Buffer* const gathered_v_buf = (ring_size > 1) ? tensor_args.gathered_v->buffer() : nullptr;
+    Buffer* const pooled_k_buf = pooled_k.buffer();
+    Buffer* const pooled_v_buf = pooled_v.buffer();
+    Buffer* const thresholds_buf = thresholds.buffer();
+    Buffer* const exact_mask_buf = has_exact_block_mask ? tensor_args.exact_block_mask->buffer() : nullptr;
+    Buffer* const logical_n_buf = has_logical_n_tensor ? tensor_args.logical_n_tensor->buffer() : nullptr;
+    Buffer* const density_stats_buf = has_density_stats ? tensor_args.density_stats->buffer() : nullptr;
+    Buffer* const out_buf = output_tensor.buffer();
+
+    // Positional compile-time args: ONLY TensorAccessorArgs!
+    std::vector<uint32_t> reader_ct_args;
+    TensorAccessorArgs(q_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(k_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(v_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(gathered_k_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(gathered_v_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(pooled_k_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(pooled_v_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(thresholds_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(exact_mask_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(logical_n_buf).append_to(reader_ct_args);
+    TensorAccessorArgs(density_stats_buf).append_to(reader_ct_args);
+
+    std::vector<uint32_t> writer_ct_args;
+    TensorAccessorArgs(out_buf).append_to(writer_ct_args);
+    TensorAccessorArgs(logical_n_buf).append_to(writer_ct_args);
+
+    std::vector<uint32_t> compute_ct_args;
+
+    const int32_t clamped_band =
+        args.band >= 0 ? std::min<int32_t>(args.band, static_cast<int32_t>(ring_size * nb)) : -1;
+
+    // Shared named compile-time args across Reader, Writer, Compute.
+    const KernelDescriptor::NamedCompileTimeArgs named_args = {
+        {"NH", NH},
+        {"DHt", DHt},
+        {"Sq_chunk_t", kSolBlockTiles},
+        {"block_tiles", kSolBlockTiles},
+        {"pooled_chunk_t", kSolPooledChunkTiles},
+        {"max_exact_blocks", kSolMaxExactBlocks},
+        {"max_exact_tiles", kSolMaxExactTiles},
+        {"q_local_padded_Nt", q_local_padded_Nt},
+        {"gathered_padded_Nt", gathered_padded_Nt},
+        {"nb", nb},
+        {"nb_pad", nb_pad},
+        {"shard_pooled_Nt", shard_pooled_Nt},
+        {"pooled_total_Nt", pooled_total_Nt},
+        {"ring_size", ring_size},
+        {"resident_slots", resident_slots},
+        {"qk_cap", qk_cap},
+        {"scale_fp32", scale_packed},
+        {"identity_scalar_packed", packed_identity_scalar},
+        {"logical_n", has_logical_n_tensor ? 0u : static_cast<uint32_t>(args.logical_n)},
+        {"has_logical_n_tensor", has_logical_n_tensor ? 1u : 0u},
+        {"has_exact_block_mask", has_exact_block_mask ? 1u : 0u},
+        {"has_density_stats", has_density_stats ? 1u : 0u},
+        {"thresholds_page_bytes", thresholds_page_bytes},
+        {"exact_mask_bytes", exact_mask_bytes},
+        {"band", static_cast<uint32_t>(clamped_band)},
+        {"dense_prefix_queries", args.dense_prefix_queries ? 1u : 0u},
+        {"num_sinks", args.num_sinks()},
+        {"num_q_readers", num_active_cores},
+        {"cb_q_in", cbs.q_in},
+        {"cb_kt_in", cbs.kt_in},
+        {"cb_v_in", cbs.v_in},
+        {"cb_qkt_im", cbs.qkt_im},
+        {"cb_prev_out", cbs.prev_out},
+        {"cb_sum_in", cbs.sum_in},
+        {"cb_max_in", cbs.max_in},
+        {"cb_max_scratch", cbs.max_scratch},
+        {"cb_exp_max_diff", cbs.exp_max_diff},
+        {"cb_out", cbs.out},
+        {"cb_identity_scale_in", cbs.identity_scale_in},
+        {"cb_col_identity", cbs.col_identity},
+        {"cb_sum_identity", cbs.sum_identity},
+        {"cb_recip_scratch", cbs.recip_scratch},
+        {"cb_q_avg_row", cbs.q_avg_row},
+        {"cb_proxy_scores", cbs.proxy_scores},
+        {"cb_pooled_bias", cbs.pooled_bias},
+        {"cb_key_bias", cbs.key_bias},
+        {"cb_route_plan", cbs.route_plan},
+        {"cb_thresholds", cbs.thresholds},
+        {"cb_meta", cbs.meta},
+        {"cb_exact_mask", has_exact_block_mask ? cbs.exact_mask : cbs.meta},
+    };
+
+    // Kernel defines (matching sdpa_streaming_common.hpp expectations).
+    std::map<std::string, std::string> defines;
+    defines["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode ? 1 : 0);
+    if (args.program_config.matmul_math_fidelity.has_value()) {
+        defines["SDPA_MATMUL_FIDELITY"] =
+            std::to_string(static_cast<uint32_t>(*args.program_config.matmul_math_fidelity));
+    }
+    if (math_fidelity == MathFidelity::LoFi) {
+        defines["SDPA_COMPUTE_LOFI"] = "1";
+    }
+    const KernelDescriptor::Defines kernel_defines(defines.begin(), defines.end());
+
+    // Build KernelDescriptors.
+    KernelDescriptor reader_kernel{};
+    reader_kernel.kernel_source =
+        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_sdpa_reader.cpp";
+    reader_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    reader_kernel.core_ranges = core_grid_set;
+    reader_kernel.compile_time_args = std::move(reader_ct_args);
+    reader_kernel.named_compile_time_args = named_args;
+    reader_kernel.defines = kernel_defines;
+    reader_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::Os;
+    reader_kernel.config = ReaderConfigDescriptor{};
+
+    KernelDescriptor writer_kernel{};
+    writer_kernel.kernel_source =
+        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/sol_sdpa_writer.cpp";
+    writer_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    writer_kernel.core_ranges = core_grid_set;
+    writer_kernel.compile_time_args = std::move(writer_ct_args);
+    writer_kernel.named_compile_time_args = named_args;
+    writer_kernel.defines = kernel_defines;
+    writer_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::Os;
+    writer_kernel.config = WriterConfigDescriptor{};
+
+    KernelDescriptor compute_kernel{};
+    compute_kernel.kernel_source =
+        "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/compute/sol_sdpa_compute.cpp";
+    compute_kernel.source_type = KernelDescriptor::SourceType::FILE_PATH;
+    compute_kernel.core_ranges = core_grid_set;
+    compute_kernel.compile_time_args = std::move(compute_ct_args);
+    compute_kernel.named_compile_time_args = named_args;
+    compute_kernel.defines = kernel_defines;
+    compute_kernel.opt_level = tt::tt_metal::KernelBuildOptLevel::O2;
+    compute_kernel.config = ComputeConfigDescriptor{
+        .math_fidelity = math_fidelity,
+        .fp32_dest_acc_en = fp32_dest_acc_en,
+        .dst_full_sync_en = dst_full_sync_en,
+        .math_approx_mode = math_approx_mode,
+    };
+
+    // Common runtime args (Buffer* entries auto-register as CommonBufferBindings for O(1) cache-hit patching).
+    {
+        KernelDescriptor::RTArgList reader_common;
+        reader_common.push_back(q_buf);
+        reader_common.push_back(k_buf);
+        reader_common.push_back(v_buf);
+        reader_common.push_back(gathered_k_buf);
+        reader_common.push_back(gathered_v_buf);
+        reader_common.push_back(pooled_k_buf);
+        reader_common.push_back(pooled_v_buf);
+        reader_common.push_back(thresholds_buf);
+        reader_common.push_back(exact_mask_buf);
+        reader_common.push_back(logical_n_buf);
+        reader_common.push_back(density_stats_buf);
+        reader_common.push_back(my_ring_id);
+        reader_common.push_back(active_ring_iter_mask);
+        for (uint32_t w = 0; w < kSolBiasTableWords; ++w) {
+            reader_common.push_back(pooled_bias_table[w]);
+        }
+        for (uint32_t w : args.sink_ranges_flat) {
+            reader_common.push_back(w);
+        }
+        reader_kernel.emplace_common_runtime_args(reader_common);
+    }
+    {
+        KernelDescriptor::RTArgList writer_common;
+        writer_common.push_back(out_buf);
+        writer_common.push_back(logical_n_buf);
+        writer_common.push_back(my_ring_id);
+        writer_kernel.emplace_common_runtime_args(writer_common);
+    }
+    {
+        KernelDescriptor::RTArgList compute_common;
+        compute_common.push_back(my_ring_id);
+        compute_common.push_back(active_ring_iter_mask);
+        compute_common.push_back(transport_rank);
+        compute_common.push_back(ring_plan.forward_writes_expected);
+        compute_common.push_back(ring_plan.backward_writes_expected);
+        compute_kernel.emplace_common_runtime_args(compute_common);
+    }
+
+    // Per-core runtime args.
+    std::vector<uint32_t> reader_signaler_args;
+    if (ring_size > 1) {
+        sdpa_fused_op_signaler->push_ring_sdpa_fused_op_rt_args(reader_signaler_args);
+    }
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        const CoreCoord core = {c % grid_size.x, c / grid_size.x};
+        const auto& a = assignments[c];
+
+        KernelDescriptor::RTArgList r_args;
+        r_args.push_back(c);
+        r_args.push_back(a.head_start);
+        r_args.push_back(a.head_stride);
+        r_args.push_back(a.q_start);
+        r_args.push_back(a.q_stride);
+        if (ring_size > 1) {
+            r_args.append(reader_signaler_args);
+        }
+        reader_kernel.emplace_runtime_args(core, r_args);
+
+        KernelDescriptor::RTArgList w_args;
+        w_args.push_back(a.head_start);
+        w_args.push_back(a.head_stride);
+        w_args.push_back(a.q_start);
+        w_args.push_back(a.q_stride);
+        writer_kernel.emplace_runtime_args(core, w_args);
+
+        KernelDescriptor::RTArgList c_args;
+        c_args.push_back(a.head_start);
+        c_args.push_back(a.head_stride);
+        c_args.push_back(a.q_start);
+        c_args.push_back(a.q_stride);
+        compute_kernel.emplace_runtime_args(core, c_args);
+    }
+
+    static_assert(kReaderKernelIndex == 0 && kWriterKernelIndex == 1 && kComputeKernelIndex == 2);
+    desc.kernels.push_back(std::move(reader_kernel));
+    desc.kernels.push_back(std::move(writer_kernel));
+    desc.kernels.push_back(std::move(compute_kernel));
+
+    // Fuse ring_attention_all_gather_async ONLY when ring_size > 1.
+    if (ring_size > 1) {
+        const auto& ag = *args.all_gather_operation_attributes;
+        std::optional<ttnn::experimental::ccl::AllGatherFusedOpSignaler> all_gather_signaler =
+            ttnn::experimental::ccl::AllGatherFusedOpSignaler();
+        all_gather_signaler->init_fused_op(
+            sdpa_fused_op_signaler->fused_op_receiver_cores_noc,
+            sdpa_fused_op_signaler->fused_op_receiver_signal_semaphores,
+            sdpa_fused_op_signaler->fused_op_signaler_mode);
+
+        std::vector<Tensor> ag_inputs = {input_k, input_v};
+        std::vector<Tensor> ag_outputs = {*tensor_args.gathered_k, *tensor_args.gathered_v};
+
+        const RingAttentionRankMapping rank_mapping{
+            .full_mesh = ag.full_mesh,
+            .orientation = ag.snake_orientation,
+            .mesh_rows = ag.mesh_rows,
+            .mesh_cols = ag.mesh_cols};
+
+        ring_attention_all_gather_async_multi_core_with_workers_helper(
+            desc,
+            ag_inputs,
+            coord,
+            ring_plan.forward_coord,
+            ring_plan.backward_coord,
+            ag_outputs,
+            ag.dim,
+            ag.num_links,
+            ag.ring_size,
+            transport_rank,
+            ag.topology,
+            ag.semaphore,
+            ag.sub_device_id,
+            all_gather_signaler,
+            args.ccl_core_grid_offset,
+            ag.core_allocation_strategy,
+            /*input_batch_slice_idx=*/std::nullopt,
+            /*gather_valid_Ht=*/std::nullopt,
+            /*slot_id=*/std::nullopt,
+            /*kv_actual_isl=*/std::nullopt,
+            /*chunk_local_tiles=*/q_local_padded_Nt,
+            /*kv_cache_num_layers=*/1,
+            /*kv_cache_layer_idx=*/0,
+            sdpa_fused_op_signaler->split_forwarding_enabled,
+            /*partial_readiness_enabled=*/false,
+            rank_mapping,
+            /*ring_balance=*/nullptr);
+    }
+
+    return desc;
+}
+
+}  // namespace sol_sdpa_detail
+
+tt::tt_metal::WorkloadDescriptor SolSDPAProgramFactory::create_workload_descriptor(
+    const SolSDPAParams& args,
+    const SolSDPAInputs& tensor_args,
+    SolSDPAResult& output_tensors,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords) {
+    tt::tt_metal::WorkloadDescriptor wd;
+    const auto coords = tensor_coords.coords();
+    wd.programs.reserve(coords.size());
+    for (const auto& coord : coords) {
+        auto desc = sol_sdpa_detail::build_sol_sdpa_program_descriptor(args, tensor_args, output_tensors, coord);
+        wd.programs.push_back({ttnn::MeshCoordinateRange(coord), std::move(desc)});
+    }
+    return wd;
+}
+
+SolSDPAMeshWorkloadFactory::cached_mesh_workload_t SolSDPAMeshWorkloadFactory::create_mesh_workload(
+    const SolSDPAParams& args,
+    const ttnn::MeshCoordinateRangeSet& tensor_coords,
+    const SolSDPAInputs& tensor_args,
+    SolSDPAResult& output_tensors) {
+    return descriptor_adapter_t::create_mesh_workload(args, tensor_coords, tensor_args, output_tensors);
+}
+
+void SolSDPAMeshWorkloadFactory::override_runtime_arguments(
+    cached_mesh_workload_t& cached_workload,
+    const SolSDPAParams& args,
+    const SolSDPAInputs& tensor_args,
+    SolSDPAResult& output_tensors) {
+    descriptor_adapter_t::apply_descriptor(cached_workload, args, tensor_args, output_tensors);
+
+    if (args.ring_size <= 1) {
+        return;
+    }
+
+    const auto& ag_semaphores = args.all_gather_operation_attributes->semaphore;
+    TT_FATAL(
+        ag_semaphores.size() > std::max(
+                                   sol_sdpa_detail::ag_dyn::kForwardSemaphoreIdx,
+                                   sol_sdpa_detail::ag_dyn::kBackwardSemaphoreIdx),
+        "SolSDPA ring mode needs {} all-gather semaphores, got {}",
+        std::max(sol_sdpa_detail::ag_dyn::kForwardSemaphoreIdx, sol_sdpa_detail::ag_dyn::kBackwardSemaphoreIdx) + 1,
+        ag_semaphores.size());
+    const auto forward_sem_addr =
+        static_cast<uint32_t>(ag_semaphores.at(sol_sdpa_detail::ag_dyn::kForwardSemaphoreIdx).address());
+    const auto backward_sem_addr =
+        static_cast<uint32_t>(ag_semaphores.at(sol_sdpa_detail::ag_dyn::kBackwardSemaphoreIdx).address());
+
+    for (auto& [coordinate_range, program] : cached_workload.workload.get_programs()) {
+        TT_FATAL(
+            coordinate_range.start_coord() == coordinate_range.end_coord(),
+            "Expected SolSDPA cached programs to cover a single coordinate");
+        const auto patch_semaphore_arg = [&program](uint32_t kernel_idx, uint32_t arg_idx, uint32_t address) {
+            auto& args_by_core = tt::tt_metal::GetRuntimeArgs(program, kernel_idx);
+            for (auto& args_by_y : args_by_core) {
+                for (auto& core_args : args_by_y) {
+                    if (arg_idx < core_args.size()) {
+                        core_args[arg_idx] = address;
+                    }
+                }
+            }
+        };
+        patch_semaphore_arg(
+            sol_sdpa_detail::kAllGatherReaderForwardKernelIndex,
+            sol_sdpa_detail::ag_dyn::kReaderSemaphoreArg,
+            forward_sem_addr);
+        patch_semaphore_arg(
+            sol_sdpa_detail::kAllGatherWriterForwardKernelIndex,
+            sol_sdpa_detail::ag_dyn::kWriterSemaphoreArg,
+            forward_sem_addr);
+        patch_semaphore_arg(
+            sol_sdpa_detail::kAllGatherReaderBackwardKernelIndex,
+            sol_sdpa_detail::ag_dyn::kReaderSemaphoreArg,
+            backward_sem_addr);
+        patch_semaphore_arg(
+            sol_sdpa_detail::kAllGatherWriterBackwardKernelIndex,
+            sol_sdpa_detail::ag_dyn::kWriterSemaphoreArg,
+            backward_sem_addr);
+    }
+}
+
+}  // namespace ttnn::prim

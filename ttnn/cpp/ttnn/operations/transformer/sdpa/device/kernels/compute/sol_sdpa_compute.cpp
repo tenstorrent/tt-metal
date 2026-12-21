@@ -1,0 +1,227 @@
+// SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+//
+// SPDX-License-Identifier: Apache-2.0
+
+#include <cstdint>
+
+#define REDUCE_OP (PoolType::MAX)
+#define REDUCE_DIM (ReduceDim::REDUCE_ROW)
+#define LLK_ZEROFLAG_OUTLINE 1
+
+#include "api/compute/compute_kernel_api.h"
+#include "api/compute/compute_kernel_hw_startup.h"
+#include "api/compute/pack.h"
+#include "api/tile_constants.h"
+#include "compute_common.hpp"
+#include "sol_sdpa_streaming.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_indexer.hpp"
+
+void kernel_main() {
+    constexpr uint32_t NH = get_named_compile_time_arg_val("NH");
+    constexpr uint32_t DHt = get_named_compile_time_arg_val("DHt");
+    constexpr uint32_t Sq_chunk_t = get_named_compile_time_arg_val("Sq_chunk_t");
+    constexpr uint32_t C_t = get_named_compile_time_arg_val("pooled_chunk_t");
+    constexpr uint32_t q_local_padded_Nt = get_named_compile_time_arg_val("q_local_padded_Nt");
+    constexpr uint32_t nb = get_named_compile_time_arg_val("nb");
+    constexpr uint32_t ring_size = get_named_compile_time_arg_val("ring_size");
+    constexpr uint32_t resident_slots = get_named_compile_time_arg_val("resident_slots");
+    constexpr uint32_t kQkCap = get_named_compile_time_arg_val("qk_cap");
+    constexpr uint32_t scale_fp32 = get_named_compile_time_arg_val("scale_fp32");
+    constexpr uint32_t logical_n_ct = get_named_compile_time_arg_val("logical_n");
+    constexpr bool has_logical_n_tensor = get_named_compile_time_arg_val("has_logical_n_tensor") == 1;
+
+    constexpr uint32_t cb_q_in = get_named_compile_time_arg_val("cb_q_in");
+    constexpr uint32_t cb_kt_in = get_named_compile_time_arg_val("cb_kt_in");
+    constexpr uint32_t cb_v_in = get_named_compile_time_arg_val("cb_v_in");
+    constexpr uint32_t cb_qkt_im = get_named_compile_time_arg_val("cb_qkt_im");
+    constexpr uint32_t cb_prev_out = get_named_compile_time_arg_val("cb_prev_out");
+    constexpr uint32_t cb_sum_in = get_named_compile_time_arg_val("cb_sum_in");
+    constexpr uint32_t cb_max_in = get_named_compile_time_arg_val("cb_max_in");
+    constexpr uint32_t cb_max_scratch = get_named_compile_time_arg_val("cb_max_scratch");
+    constexpr uint32_t cb_exp_max_diff = get_named_compile_time_arg_val("cb_exp_max_diff");
+    constexpr uint32_t cb_out = get_named_compile_time_arg_val("cb_out");
+    constexpr uint32_t cb_identity_scale_in = get_named_compile_time_arg_val("cb_identity_scale_in");
+    constexpr uint32_t cb_col_identity = get_named_compile_time_arg_val("cb_col_identity");
+    constexpr uint32_t cb_sum_identity = get_named_compile_time_arg_val("cb_sum_identity");
+    constexpr uint32_t cb_recip_scratch = get_named_compile_time_arg_val("cb_recip_scratch");
+    constexpr uint32_t cb_q_avg_row = get_named_compile_time_arg_val("cb_q_avg_row");
+    constexpr uint32_t cb_proxy_scores = get_named_compile_time_arg_val("cb_proxy_scores");
+    constexpr uint32_t cb_pooled_bias = get_named_compile_time_arg_val("cb_pooled_bias");
+    constexpr uint32_t cb_key_bias = get_named_compile_time_arg_val("cb_key_bias");
+    constexpr uint32_t cb_route_plan = get_named_compile_time_arg_val("cb_route_plan");
+    constexpr uint32_t cb_meta = get_named_compile_time_arg_val("cb_meta");
+
+    constexpr uint32_t kBlockTokens = Sq_chunk_t * 32;
+    constexpr uint32_t kC = C_t * 32;
+    constexpr uint32_t num_pooled_chunks = (nb + kC - 1u) / kC;
+    constexpr uint32_t shard_tokens = q_local_padded_Nt * 32;
+    constexpr uint32_t q_chunk_tiles = Sq_chunk_t * DHt;
+    constexpr uint32_t kStatsCap = resident_slots * Sq_chunk_t;
+    constexpr uint32_t kOutCap = resident_slots * q_chunk_tiles;
+
+    // Common runtime args.
+    const uint32_t my_ring_id = get_common_arg_val<uint32_t>(0);
+    uint32_t active_ring_iter_mask = get_common_arg_val<uint32_t>(1);
+    const uint32_t transport_rank = get_common_arg_val<uint32_t>(2);
+    const uint32_t forward_writes_expected = get_common_arg_val<uint32_t>(3);
+    const uint32_t backward_writes_expected = get_common_arg_val<uint32_t>(4);
+
+    // Per-core runtime args (head-grouped cyclic Q-block assignment).
+    const uint32_t head_start = get_arg_val<uint32_t>(0);
+    const uint32_t head_stride = get_arg_val<uint32_t>(1);
+    const uint32_t q_start = get_arg_val<uint32_t>(2);
+    const uint32_t q_stride = get_arg_val<uint32_t>(3);
+
+    // Hardware startup & canonical format state: unpacker=(cb_qkt_im, cb_qkt_im), packer=cb_qkt_im.
+    compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q_in, cb_kt_in, cb_qkt_im);
+    matmul_init(cb_q_in, cb_kt_in);
+    sdpa_maybe_reconfig_data_format<cb_kt_in, cb_qkt_im, cb_q_in, cb_qkt_im>();
+    init_sdpa_streaming_semaphores<15>();
+
+    // Constant tiles generated once by Writer.
+    CircularBuffer(cb_identity_scale_in).wait_front(1);
+    CircularBuffer(cb_col_identity).wait_front(1);
+    CircularBuffer(cb_sum_identity).wait_front(1);
+    CircularBuffer(cb_q_avg_row).wait_front(4);
+
+    uint32_t logical_n = logical_n_ct;
+    if constexpr (has_logical_n_tensor) {
+        CircularBuffer(cb_meta).wait_front(1);
+        const volatile uint32_t* meta =
+            reinterpret_cast<const volatile uint32_t*>(ckernel::get_tile_address(cb_meta, 0));
+        invalidate_l1_cache();
+        logical_n = meta[0];
+        active_ring_iter_mask = meta[2];
+        CircularBuffer(cb_meta).pop_front(1);
+    }
+
+    for (uint32_t h = head_start; h < NH; h += head_stride) {
+        const uint32_t q_count = (q_start < nb) ? (1u + (nb - 1u - q_start) / q_stride) : 0u;
+        if (q_count == 0u) {
+            continue;
+        }
+        const uint32_t n_passes = (q_count + resident_slots - 1u) / resident_slots;
+        for (uint32_t pass = 0; pass < n_passes; ++pass) {
+            const uint32_t p_start = (pass * q_count) / n_passes;
+            const uint32_t p_end = ((pass + 1u) * q_count) / n_passes;
+            const uint32_t n_res = p_end - p_start;
+            ASSERT(n_res >= 1 && n_res <= resident_slots);
+
+            // Identify which resident slots (at most one) have a partial tail Q length (0 < q_len < 64).
+            uint32_t tail_slot_mask = 0u;
+            for (uint32_t g = 0; g < n_res; ++g) {
+                const uint32_t q_local_blk = q_start + (p_start + g) * q_stride;
+                const uint32_t q_len =
+                    sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, my_ring_id, q_local_blk);
+                if (q_len > 0u && q_len < kBlockTokens) {
+                    tail_slot_mask |= (1u << g);
+                }
+            }
+
+            // Wait for this pass's Q blocks (Reader always fills cb_q_in to resident_slots capacity).
+            CircularBuffer(cb_q_in).wait_front(resident_slots * q_chunk_tiles);
+
+            // Open slot state CBs in place for the entire pass (write ptr held at base).
+            CircularBuffer(cb_max_in).reserve_back(kStatsCap);
+            cb_push_back_hold_wr_ptr(cb_max_in, kStatsCap);
+            CircularBuffer(cb_sum_in).reserve_back(kStatsCap);
+            cb_push_back_hold_wr_ptr(cb_sum_in, kStatsCap);
+            CircularBuffer(cb_prev_out).reserve_back(kOutCap);
+            cb_push_back_hold_wr_ptr(cb_prev_out, kOutCap);
+            CircularBuffer(cb_max_in).wait_front(kStatsCap);
+            CircularBuffer(cb_sum_in).wait_front(kStatsCap);
+            CircularBuffer(cb_prev_out).wait_front(kOutCap);
+
+            uint32_t initialized = 0u;
+
+            if constexpr (ring_size == 1) {
+                if ((active_ring_iter_mask & 1u) != 0u) {
+                    for (uint32_t pc = 0; pc < num_pooled_chunks; ++pc) {
+                        sol_sdpa_compute::sol_process_pooled_chunk<
+                            Sq_chunk_t,
+                            DHt,
+                            C_t,
+                            scale_fp32,
+                            resident_slots,
+                            kQkCap,
+                            cb_q_in,
+                            cb_kt_in,
+                            cb_v_in,
+                            cb_qkt_im,
+                            cb_identity_scale_in,
+                            cb_sum_identity,
+                            cb_max_scratch,
+                            cb_exp_max_diff,
+                            cb_max_in,
+                            cb_sum_in,
+                            cb_prev_out,
+                            cb_q_avg_row,
+                            cb_proxy_scores,
+                            cb_pooled_bias,
+                            cb_key_bias,
+                            cb_route_plan>(n_res, tail_slot_mask, 0u, pc, nb, shard_tokens, logical_n, initialized);
+                    }
+                }
+            } else {
+                RingSDPAOpIndexer indexer(ring_size, transport_rank, forward_writes_expected, backward_writes_expected);
+                for (uint32_t ring_iter = 0; ring_iter < ring_size; ++ring_iter) {
+                    const uint32_t ring_id = indexer.get_next_ring_id_and_sync();
+                    if (((active_ring_iter_mask >> ring_iter) & 1u) == 0u) {
+                        continue;
+                    }
+                    for (uint32_t pc = 0; pc < num_pooled_chunks; ++pc) {
+                        sol_sdpa_compute::sol_process_pooled_chunk<
+                            Sq_chunk_t,
+                            DHt,
+                            C_t,
+                            scale_fp32,
+                            resident_slots,
+                            kQkCap,
+                            cb_q_in,
+                            cb_kt_in,
+                            cb_v_in,
+                            cb_qkt_im,
+                            cb_identity_scale_in,
+                            cb_sum_identity,
+                            cb_max_scratch,
+                            cb_exp_max_diff,
+                            cb_max_in,
+                            cb_sum_in,
+                            cb_prev_out,
+                            cb_q_avg_row,
+                            cb_proxy_scores,
+                            cb_pooled_bias,
+                            cb_key_bias,
+                            cb_route_plan>(
+                            n_res, tail_slot_mask, ring_id, pc, nb, shard_tokens, logical_n, initialized);
+                    }
+                }
+            }
+
+            // Final normalization of each resident slot into cb_out (zeros for uninitialized/padding slots).
+            for (uint32_t g = 0; g < n_res; ++g) {
+                if (((initialized >> g) & 1u) == 0u) {
+                    configure_single_tile_pack(cb_out);
+                    zero_block(cb_identity_scale_in, cb_out, q_chunk_tiles);
+                    sdpa_cb_pop_front_out_of_line(cb_sum_in, Sq_chunk_t);
+                    sdpa_cb_pop_front_out_of_line(cb_prev_out, q_chunk_tiles);
+                    continue;
+                }
+                sol_sdpa_compute::sol_normalize_slot<
+                    Sq_chunk_t,
+                    DHt,
+                    cb_col_identity,
+                    cb_recip_scratch,
+                    cb_out,
+                    cb_sum_in,
+                    cb_prev_out>();
+            }
+            if (n_res < resident_slots) {
+                sdpa_cb_pop_front_out_of_line(cb_sum_in, (resident_slots - n_res) * Sq_chunk_t);
+                sdpa_cb_pop_front_out_of_line(cb_prev_out, (resident_slots - n_res) * q_chunk_tiles);
+            }
+            sdpa_cb_pop_front_out_of_line(cb_max_in, kStatsCap);
+            sdpa_cb_pop_front_out_of_line(cb_q_in, resident_slots * q_chunk_tiles);
+        }
+    }
+}
