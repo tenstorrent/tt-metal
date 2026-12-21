@@ -291,7 +291,12 @@ const tt::core_descriptor_t& MetalEnvImpl::get_core_descriptor_config(
     // For mock devices, control plane doesn't exist, use empty set
     std::unordered_set<tt::tt_metal::CoreCoord> logical_active_eth_cores;
     if (!get_cluster().is_mock_or_emulated()) {
-        logical_active_eth_cores = get_control_plane().get_active_ethernet_cores(device_id);
+        // Every chip must get the same dispatch cores and the result is cached per product, so skip a core that is an
+        // active link on any chip, not only on this one.
+        for (const ChipId chip_id : get_cluster().all_chip_ids()) {
+            const auto chip_active_eth_cores = get_control_plane().get_active_ethernet_cores(chip_id);
+            logical_active_eth_cores.insert(chip_active_eth_cores.begin(), chip_active_eth_cores.end());
+        }
     }
     // The logical ETH cores this chip actually has. UMD numbers them 0..N-1 over the unharvested ethernet channels
     // only (an ethernet-capable Blackhole has 12 of its 14 channels, an ethernet-less part such as the p100 has none),
