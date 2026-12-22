@@ -11,6 +11,7 @@ import os
 import warnings
 
 import numpy as np
+from dcp_oracle import info
 
 import ttml.distributed_checkpointing as dcp
 
@@ -194,7 +195,7 @@ def test_fused_looking_weight_needs_same_undescribed_split(expect_error):
     declared = {2: fused_segments(2, (64, 32, 32), 2), 4: fused_segments(2, (64, 32, 32), 4)}
 
     def live(label, transform=Identity(), fsdp_axis=None, fused_name=True):
-        info = TensorInfo(
+        tensor_info = TensorInfo(
             key,
             "param",
             "BF16",
@@ -205,7 +206,7 @@ def test_fused_looking_weight_needs_same_undescribed_split(expect_error):
             (key,),
             tp_split=tp_split(label, fsdp_axis, 4),
         )
-        return LiveTensor(key, None, info, fused_name=fused_name)
+        return LiveTensor(key, None, tensor_info, fused_name=fused_name)
 
     saved_tp2 = _entry(key, tp2, Identity(), (1, 1, 2, 1))  # undeclared under TP2: its rows are in TP2's order
     check_undeclared_fusion(live(tp2), saved_tp2)  # the same TP size, undeclared on both sides: copied as it is
@@ -242,10 +243,7 @@ def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(expect_er
     qkv = FusedSegments(2, ("q", "k", "v"), (64, 32, 32))
 
     def live(fused):
-        info = TensorInfo(
-            key, "param", "BF16", "TILE", tp2, (1, 1, 64, 64), Identity(), (key,), tp_split=(1, 1, 2, 1), fused=fused
-        )
-        return LiveTensor(key, None, info, fused_name=True)
+        return LiveTensor(key, None, info(key, tp2, (1, 1, 128, 64), Identity(), "BF16", fused=fused), fused_name=True)
 
     undeclared = _entry(key, tp2, Identity(), (1, 1, 2, 1))
     saved = dataclasses.replace(undeclared, fused=qkv)
