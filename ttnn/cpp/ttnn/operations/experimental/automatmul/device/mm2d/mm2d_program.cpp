@@ -901,6 +901,9 @@ Mm2dProgram build_mm2d_program(
         in1_s_ct[0] = Kt;   // stride along N
         in1_s_ct[1] = 1;    // stride along K
         in1_s_ct[2] = ibw;  // next K block
+        if (nobw > 1) {     // NOB2 (DESIGN.md 2.112): the next N block, pcn columns of Kt tiles on (read between blocks)
+            in1_s_ct[3] = pcn * Kt;
+        }
     }
     if (bias) {
         in1_s_def.emplace_back("FUSE_BIAS", "1");
