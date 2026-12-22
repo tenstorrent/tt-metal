@@ -1148,3 +1148,4 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   fixed the tag lookup): update the entry. Note ids restarted at OV-178 (the lost node's uncommitted overseer.yaml).
 - Owner rules this session: perf only as an A/B on one node in one session (rev B vs rev C differ); the capacity
   page is not updated from rev B numbers; push only to model_bringup_work1; plain task names in reports.
+- 17:56 heartbeat: job 304904 running; run paused for the hand-off (no orchestrator, no chip held, by design); weight cache pull done (160 files, 5610 s, 570 GB); host RAM 464 GB available. Push of work1 blocked: the gh token lacks the workflow scope (GitHub refuses any new branch of this line over HTTPS); waiting for the owner.
