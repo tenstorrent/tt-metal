@@ -15,7 +15,8 @@ HeadDeviceWeights prepare_head_weights(
     const std::vector<float>& down,
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
-    const std::vector<float>& router_b) {
+    const std::vector<float>& router_b,
+    const std::vector<uint32_t>& replica_lut) {
     using tt::tt_metal::BufferType;
     using tt::tt_metal::DataType;
     using tt::tt_metal::Layout;
@@ -172,7 +173,38 @@ HeadDeviceWeights prepare_head_weights(
         ttnn::distributed::from_host_shards(to_mesh_order(std::move(router_shards), model.topology()), mesh.shape())
             .to_device(&mesh, ttnn::DRAM_MEMORY_CONFIG);
     std::vector<float> bias(size_t(router_candidates) * 32);
-    std::vector<uint16_t> expert_index(size_t(router_candidates) * 32);
+    // (replica slots: one more tile past the candidates' - the replica LUT the router kernels remap picks with,
+    // router_common.hpp routing_rows::slot_of: expert e's home slot at (e / 32, e % 32), its replica slot + 1 (0: none)
+    // at ((e + 512) / 32, (e + 512) % 32) of the tile)
+    const bool with_lut = shape.replica_slots > 0;
+    TT_FATAL(
+        with_lut == !replica_lut.empty(),
+        "moe_head: replica_slots {} needs a replica LUT (and only then; got {} entries)",
+        shape.replica_slots,
+        replica_lut.size());
+    const uint32_t experts = router_candidates / shape.fold;
+    TT_FATAL(
+        !with_lut || (replica_lut.size() == experts && experts <= 512),
+        "moe_head: replica LUT {} entries for {} experts (<= 512)",
+        replica_lut.size(),
+        experts);
+    const uint32_t index_rows = router_candidates + (with_lut ? 32 : 0);
+    std::vector<uint16_t> expert_index(size_t(index_rows) * 32);
+    if (with_lut) {
+        const uint32_t epc = model.experts_per_chip;
+        for (uint32_t expert = 0; expert < experts; ++expert) {
+            const uint32_t home = replica_lut[expert] & 0xFFFF, replica = replica_lut[expert] >> 16;
+            TT_FATAL(
+                home < model.num_chips * epc && (replica == 0x7FFF || replica < model.num_chips * epc),
+                "moe_head: replica LUT entry {} ({}, {}) past {} slots",
+                expert,
+                home,
+                replica,
+                model.num_chips * epc);
+            expert_index[size_t(router_candidates) * 32 + expert] = uint16_t(home);
+            expert_index[size_t(router_candidates) * 32 + 512 + expert] = uint16_t(replica == 0x7FFF ? 0 : replica + 1);
+        }
+    }
     for (uint32_t expert = 0; expert < router_candidates; ++expert) {
         for (uint32_t lane = 0; lane < 32; ++lane) {
             bias[size_t(expert) * 32 + lane] = router_b[expert];
@@ -184,7 +216,7 @@ HeadDeviceWeights prepare_head_weights(
         tt::tt_metal::TensorLayout(
             DataType::FLOAT32, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     const tt::tt_metal::TensorSpec index_spec(
-        ttnn::Shape({router_candidates, 32}),
+        ttnn::Shape({index_rows, 32}),
         tt::tt_metal::TensorLayout(DataType::UINT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
     std::vector<Tensor> bias_shards(model.num_chips, Tensor::from_vector(bias, bias_spec)),
         index_shards(model.num_chips, Tensor::from_vector(expert_index, index_spec));

@@ -104,6 +104,8 @@ void bind_moe_head(nb::module_& mod) {
 
         Keyword args:
             resources, dtypes, accumulators, l1_free: as moe_head.
+            replica_lut: (MoEBlockConfig.replica_slots > 0 only) host uint32 [E]: expert e's home slot | replica slot
+                << 16 (0x7FFF: none); slot ids c (E / N + replica_slots) + s.
 
         Returns:
             MoEHeadWeights (device tensors).
@@ -119,7 +121,8 @@ void bind_moe_head(nb::module_& mod) {
         nb::arg("resources"),
         nb::arg("dtypes"),
         nb::arg("accumulators"),
-        nb::arg("l1_free") = nb::none());
+        nb::arg("l1_free") = nb::none(),
+        nb::arg("replica_lut") = nb::none());
 
     ttnn::bind_function<"moe_head", "ttnn.bringup.moe_block.">(
         mod,

@@ -1413,7 +1413,12 @@ bool SharedExpertSizing::final_rows() const {
 // the router cores / the routing exchange
 
 std::pair<Regions, int64_t> router_layout(
-    uint32_t tp_size, uint32_t expert_tiles, uint32_t top_k, uint32_t full_expert_tiles, bool arrivals_first) {
+    uint32_t tp_size,
+    uint32_t expert_tiles,
+    uint32_t top_k,
+    uint32_t full_expert_tiles,
+    bool arrivals_first,
+    bool replica_lut) {
     full_expert_tiles = full_expert_tiles ? full_expert_tiles : expert_tiles;
     // (bytes; the 16 B entries: flags / CB pages kFlagBytes each)
     constexpr size_t kBiasRegion = 4, kArrivalsRegion = 5;  // (layout's "bias" and "arr")
@@ -1441,6 +1446,9 @@ std::pair<Regions, int64_t> router_layout(
     if (full_expert_tiles != expert_tiles) {
         layout.emplace_back("part", 2 * kFp32TileBytes);
     }
+    if (replica_lut) {  // (the replica LUT: home slot at (e / 32, e % 32), replica slot + 1 at ((e + 512) / 32, ..))
+        layout.emplace_back("rclut", kBf16TileBytes);
+    }
     if (arrivals_first) {
         std::swap(layout[kBiasRegion], layout[kArrivalsRegion]);
     }
@@ -1453,9 +1461,9 @@ std::pair<Regions, int64_t> router_layout(
     return {offsets, end};
 }
 
-int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k) {
+int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k, bool replica_lut) {
     const uint32_t expert_tiles = experts / 32;
-    return router_layout(tp_size, expert_tiles, top_k, expert_tiles).second;
+    return router_layout(tp_size, expert_tiles, top_k, expert_tiles, false, replica_lut).second;
 }
 
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances) {

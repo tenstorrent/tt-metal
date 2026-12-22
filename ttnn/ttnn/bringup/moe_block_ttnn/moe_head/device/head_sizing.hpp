@@ -271,8 +271,9 @@ std::pair<Regions, int64_t> router_layout(
     uint32_t expert_tiles,
     uint32_t top_k,
     uint32_t full_expert_tiles = 0,
-    bool arrivals_first = false);
-int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k);
+    bool arrivals_first = false,
+    bool replica_lut = false);  // (rf-pstep: a "rclut" region - the replica LUT tile, a uint16 tile)
+int64_t router_min_bytes(uint32_t tp_size, uint32_t experts, uint32_t top_k, bool replica_lut = false);
 
 // ---- the routing exchange ----
 int64_t routing_header_bytes(uint32_t experts_per_chip, uint32_t instances);

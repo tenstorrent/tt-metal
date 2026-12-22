@@ -125,6 +125,13 @@ void process_row_block(const InputFeederArgs& args, uint32_t block) {
                 get_write_ptr(cb_expert_index) + tile * moe_block_tiles::kBf16TileBytes,
                 moe_block_tiles::kBf16TileBytes);
         }
+        if constexpr (routing_rows::kReplicaLut) {  // (rf-pstep: the replica LUT, the index tensor's last tile; every
+                                                    // routing-rows build runs after the bias push below)
+            noc_async_read(
+                expert_index_accessor.get_noc_addr(expert_tiles),
+                args.rows_l1 + routing_rows::kReplicaLutDelta,
+                moe_block_tiles::kBf16TileBytes);
+        }
         noc_async_read_barrier();
         // (image input, P_VIS: an extended bias - vis_bias_vl.hpp - puts my row tile's per-lane bias in its place;
         // the stock bias: two words compared, nothing else)

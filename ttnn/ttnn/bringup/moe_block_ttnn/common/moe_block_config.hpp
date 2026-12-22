@@ -113,6 +113,11 @@ struct MoEBlockConfig {
     // back to back, each chunk in main's rotated layout with its own actual_start / actual_end (the forward's metadata
     // words).
     uint32_t forward_chunks = 1;
+    // (rf-pstep) expert replica slots a chip: every chip holds num_experts / chips + replica_slots expert slots (slot
+    // ids c (E / N + R) + s; slots past E / N hold copies of hot experts - decode's DSV41_MOE_RC replicas, read in
+    // place); the MoE head routes picks to slots by its weights' replica LUT (prepare_moe_head_weights replica_lut).
+    // 0: one slot an expert (slot id = block expert id)
+    uint32_t replica_slots = 0;
     uint32_t splits() const { return chunk_splits == 0 ? 1u : chunk_splits; }
     // the tokens the ops run: the chunk and its padding rows
     uint32_t plan_tokens() const { return chunk_tokens + pad_tokens; }

@@ -55,8 +55,8 @@ flat_expert::FlatRoutedExpertConfig base_flat_config(
     auto flat_config = flat_expert::make_flat_routed_expert_config(
         dims.routed_width(),
         dims.routed_expert_hidden_dim,
-        dims.num_experts / N,
-        dims.num_experts,
+        dims.num_experts / N + resources.config().replica_slots,  // (expert slots a chip: replicas included)
+        N * (dims.num_experts / N + resources.config().replica_slots),
         m,
         resources.dtypes().routed_weights == DataType::BFLOAT8_B,
         1,

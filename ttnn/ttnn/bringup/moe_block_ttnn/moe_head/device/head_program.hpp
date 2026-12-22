@@ -176,7 +176,10 @@ HeadDeviceWeights prepare_head_weights(
     const std::vector<float>& down,
     const std::vector<float>& latent_down,
     const std::vector<float>& router_w,
-    const std::vector<float>& router_b);
+    const std::vector<float>& router_b,
+    // (rf-pstep, MoEBlockConfig.replica_slots > 0) per expert: home slot | replica slot << 16 (0x7FFF: none), carried
+    // as the expert index tensor's last tile (empty: no replicas)
+    const std::vector<uint32_t>& replica_lut = {});
 
 // The cores the arena spans (the matmul cores, the router cores, the ports, the watcher) and its bytes a core.
 CoreRangeSet head_arena_cores(const HeadModel& model);

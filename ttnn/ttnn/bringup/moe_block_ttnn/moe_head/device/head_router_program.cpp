@@ -436,11 +436,21 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             // (the matmul cores' go word in their ewords: the engine's router_go_flag_id)
             named_arg(kernel_descriptor, names::kRouterGoFlagId, iterating ? kRouterGoFlag : 0);
         };
+    // (rf-pstep) replica slots: the routing rows' LUT remap (router_common.hpp routing_rows::slot_of)
+    const bool replica_lut = model.config.shape.replica_slots > 0;
+    auto replica_lut_named = [&](KernelDescriptor& kernel_descriptor) {
+        named_arg(kernel_descriptor, names::kRouterReplicaLut, replica_lut ? 1 : 0);
+        named_arg(
+            kernel_descriptor,
+            names::kRouterReplicaLutDelta,
+            replica_lut ? int64_t(region_of_router("rclut")) - int64_t(region_of_router("out")) : 0);
+    };
     auto router_named_values = [&](KernelDescriptor& kernel_descriptor) {
         router_named_args(kernel_descriptor);
         iteration_args_named(kernel_descriptor);
         named_arg(kernel_descriptor, names::kRouterMathSyncOffset, region_of_router("msync"));
         named_arg(kernel_descriptor, names::kRouterFold, model.config.shape.fold);
+        replica_lut_named(kernel_descriptor);
     };
     const SpanTables spans = span_subs(model.mesh_rows, model.mesh_columns, model.ring, model.wrap_y);
     auto join = [](const auto& items) {
@@ -487,14 +497,17 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
         define(input_feeder, "ROUTER_TP_POSITION", integer_literal(position));  // for the mesh)
         named_arg(router_compute, names::kRouterScoreStride, int64_t(expert_tiles) * kFp32TileBytes);
         named_arg(router_compute, names::kRouteWordsPerToken, route_words(model.num_chips));
-        named_arg(router_compute, names::kRouteWordsExperts, model.expert_tiles * 32 / model.config.shape.fold);
+        // (the routing rows' ids: experts, or with replica slots every chip's slots - chip id / experts_per_chip)
+        const uint32_t route_ids =
+            replica_lut ? model.num_chips * model.experts_per_chip : model.expert_tiles * 32 / model.config.shape.fold;
+        named_arg(router_compute, names::kRouteWordsExperts, route_ids);
         named_arg(router_compute, names::kRouteWordsWrapX, spans.wrap_x);
         named_arg(router_compute, names::kRouteWordsWrapY, spans.wrap_y);
         // (the lists stay defines: a comma list is no value)
         define(router_compute, "ROUTE_WORDS_X_RING_INIT", join(spans.xring));
         define(router_compute, "ROUTE_WORDS_Y_RING_INIT", join(spans.yring));
         std::vector<uint32_t> expert_chips;
-        for (uint32_t expert = 0; expert < model.expert_tiles * 32 / model.config.shape.fold; ++expert) {
+        for (uint32_t expert = 0; expert < route_ids; ++expert) {
             expert_chips.push_back(expert / model.experts_per_chip);
         }
         define(router_compute, "ROUTE_WORDS_EXPERT_CHIPS_INIT", join(expert_chips));
@@ -506,6 +519,7 @@ std::vector<KernelDescriptor> ChipProgram::router(std::vector<CBDescriptor>& cbs
             data_movement(DataMovementProcessor::RISCV_0, NOC::NOC_1));
         router_named_args(output_writer);
         named_arg(output_writer, names::kRouterFold, model.config.shape.fold);
+        replica_lut_named(output_writer);
         output_writer.compile_time_args = writer_compile_time_args;
         named_arg(output_writer, names::kRouterRouteAccessorOffset, route_accessor_compile_time_args_offset);
         named_arg(output_writer, names::kRouterRoutePageBytes, buffers[SOURCE_ROUTE]->aligned_page_size());

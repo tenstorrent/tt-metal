@@ -82,7 +82,11 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free = std::nullopt);
+    std::optional<int64_t> l1_free = std::nullopt,
+    // (rf-pstep, MoEBlockConfig.replica_slots > 0) host uint32 [E]: expert e's home slot | replica slot << 16 (0x7FFF:
+    // none) - the slot ids c (E / N + R) + s the head routes a pick of e to (about half of a replicated expert's picks
+    // to the copy: router_common.hpp routing_rows::slot_of)
+    const std::optional<Tensor>& replica_lut = std::nullopt);
 
 // The head's planned layout, programs' host model and persistent words on the block's resources (made once; a call
 // only reads them). l1_free: the free L1 a core the head plans on (default: measured on the mesh now, as

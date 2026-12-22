@@ -402,9 +402,18 @@ class Rel7Weights:
         # (pone wire: the consumer's keys, state/pone_share_to_tail.md 03:40Z / 03:43Z: perm = P's router-row order under rel7's placement, ring 40)
         from models.demos.blackhole.deepseek_v41_flash.tt import moe_place
 
+        # (rf-pstep: DSV41_MOE_RC installed this layer's 12 + R slot tensors - moe_rc.install - their replica table row
+        # [384] (decode expert -> replica chip or -1) and R; P routes into the replica slots with DSV41_RFP_P_RC=1)
+        rc, rc_rep = 0, None
+        if getattr(es, "rc_layer", None) is not None:
+            from models.demos.blackhole.deepseek_v41_flash.tt import moe_rc
+
+            rc, rc_rep = int(moe_rc.plan().R), moe_rc.plan().rep[int(layer)]
         return {
             "w0_w1": es.tt_w0_w1,
             "w2": es.tt_w2,
+            "rc": rc,
+            "rc_rep": rc_rep,
             "perm": moe_place.p_router_perm(int(layer)),
             "ring": int(os.environ.get("MOE_COMPUTE_RING", "40")),
             "layout": "ring40",

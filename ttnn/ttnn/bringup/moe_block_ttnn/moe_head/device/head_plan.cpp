@@ -142,7 +142,7 @@ std::string cores_check(
             .size());
     const uint32_t expert_tiles = shape.router_candidates / 32;
     const auto [router_offsets, router_bytes] =
-        router_layout(tp_size, expert_tiles, shape.top_k, expert_tiles, shape.row_blocks > 1);
+        router_layout(tp_size, expert_tiles, shape.top_k, expert_tiles, shape.row_blocks > 1, shape.replica_slots > 0);
     if (router_bytes > arena) {
         return "router cores: " + kilobytes(router_bytes) + " KB > the arena's " + kilobytes(arena) + " KB";
     }
@@ -486,7 +486,8 @@ HeadSized head_size(const HeadShape& shape, const HeadLayout& layout, int64_t ar
         const std::string why = error.what();
         return {std::nullopt, 0, why.empty() ? "sizing failed" : why};
     }
-    const int64_t need = align_to_64(router_min_bytes(shape.tp_size, shape.router_candidates, shape.top_k));
+    const int64_t need =
+        align_to_64(router_min_bytes(shape.tp_size, shape.router_candidates, shape.top_k, shape.replica_slots > 0));
     if (need > arena_cap) {
         return {std::nullopt, need, "router cores' arena " + kilobytes(need) + " KB > " + kilobytes(arena_cap) + " KB"};
     }

@@ -526,7 +526,8 @@ std::shared_ptr<const HeadModel> make_head_model(
 
     // the arena: the engine's, grown to what the router cores need
     model.arena_bytes = sizing.arena_bytes;
-    const int64_t need = align_to_64(router_min_bytes(tp_size, shape.router_candidates, shape.top_k));
+    const int64_t need =
+        align_to_64(router_min_bytes(tp_size, shape.router_candidates, shape.top_k, shape.replica_slots > 0));
     if (model.arena_bytes < need && need <= sizing.args.arena_max) {
         model.arena_bytes = need;
     }
@@ -558,8 +559,13 @@ std::shared_ptr<const HeadModel> make_head_model(
         model.router_row_tiles_per_iteration);
     model.router_cores.resize(model.router_row_tiles_per_iteration);
     {
-        std::tie(model.router_offsets, model.router_bytes) =
-            router_layout(tp_size, model.expert_tiles, model.top_k, model.expert_tiles, shape.row_blocks > 1);
+        std::tie(model.router_offsets, model.router_bytes) = router_layout(
+            tp_size,
+            model.expert_tiles,
+            model.top_k,
+            model.expert_tiles,
+            shape.row_blocks > 1,
+            shape.replica_slots > 0);
         TT_FATAL(
             model.router_bytes <= model.arena_bytes,
             "moe_head: router cores need {} B of the arena's {}",

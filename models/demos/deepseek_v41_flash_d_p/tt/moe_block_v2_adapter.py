@@ -212,6 +212,12 @@ class TtMoEBlockV2Layer:
         # its ring-40 bfp4 tensors (FlatLayoutOptions.ring_source), P's router rows in rel7's placement order (perm: block
         # expert b = the checkpoint expert rel7 holds at chip b // epc, slot b % epc); P loads no routed copy of its own
         self.ring = 0
+        # (rf-pstep, DSV41_RFP_P_RC=1, default off) decode's expert replicas (DSV41_MOE_RC) in P: the layer's 12 + R slot
+        # tensors read in place, the head routing about half of a replicated expert's picks to its copy (tt/p_rc.py)
+        self.rc, self.rc_rep = 0, None
+        if shared is not None and os.environ.get("DSV41_RFP_P_RC") == "1" and int(shared.get("rc", 0) or 0) > 0:
+            self.rc, self.rc_rep = int(shared["rc"]), shared["rc_rep"]
+        self.slots = self.epc + self.rc
         if shared is not None:
             self.ring = int(shared.get("ring", 40 if shared.get("layout") == "ring40" else 0))
             assert (
@@ -243,12 +249,13 @@ class TtMoEBlockV2Layer:
 
     # ------------------------------------------------------------------ the block (one a mesh and chunk)
     def block(self):
-        key = (id(self.mesh), self.chunk, x_min_piece_bytes(), self.ring)
+        key = (id(self.mesh), self.chunk, x_min_piece_bytes(), self.ring, self.rc)
         hit = _BLOCKS.get(key)
         if hit is None or hit[0] is not self.mesh:
             mb = _mb()
             cfg = mb.MoEBlockConfig(chunk_tokens=self.chunk, num_links=LINKS, persist_l1_small=True)
             cfg.combine_snap = COMBINE_SNAP
+            cfg.replica_slots = self.rc
             t0 = time.time()
             res = mb.MoEBlockResources(self.mesh, self.dims, cfg, self.dtypes)
             blk = _ForkMoEBlock(
@@ -281,8 +288,8 @@ class TtMoEBlockV2Layer:
                 self.mesh,
                 int(self.cfg.dim),
                 int(self.cfg.inter),
-                self.epc,
-                int(self.cfg.n_experts),
+                self.slots,
+                self.slots * (int(self.cfg.n_experts) // self.epc),
                 kw["max_tokens_per_expert"],
                 weights_bf8=self.dtypes.routed_weights == ttnn.bfloat8_b,
                 pin=1,
@@ -353,7 +360,7 @@ class TtMoEBlockV2Layer:
     def _expert_ids(self):
         """The block's expert ids: chip k holds [k epc, (k + 1) epc) (device order)."""
         rows, cols = tuple(self.mesh.shape)
-        gids = torch.arange(int(self.cfg.n_experts), dtype=torch.int32).reshape(rows * cols, 1, self.epc)
+        gids = torch.arange(rows * cols * self.slots, dtype=torch.int32).reshape(rows * cols, 1, self.slots)
         return ttnn.from_torch(
             gids,
             dtype=ttnn.uint32,
@@ -422,6 +429,12 @@ class TtMoEBlockV2Layer:
             b = self.ck.weight(p + "gate.bias", torch.float32)
             s = {k: self.ck.weight(f"{p}shared_experts.{k}.weight", torch.float32) for k in ("w1", "w3", "w2")}
             host = lambda t: ttnn.from_torch(t.float().contiguous(), dtype=ttnn.float32)  # noqa: E731
+            lut = None
+            if self.rc:
+                from . import p_rc
+
+                table = p_rc.lut(self.rc_rep, self.rc, [int(p) for p in self.perm])
+                lut = ttnn.from_torch(torch.from_numpy(table.astype("int64")).to(torch.int32), dtype=ttnn.uint32)
             self.head_w = _mb().prepare_moe_head_weights(
                 host(s["w1"]),
                 host(s["w3"]),
@@ -432,6 +445,7 @@ class TtMoEBlockV2Layer:
                 resources=blk.resources,
                 dtypes=blk.dtypes,
                 accumulators=blk.accumulators,
+                replica_lut=lut,
             )
         from models.demos.moe_block.tt.moe_block import MoEBlockWeights
 

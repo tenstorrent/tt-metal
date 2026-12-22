@@ -80,6 +80,8 @@ struct HeadShape {
     // the chunks packed in a forward (MoEBlockConfig.forward_chunks): an SP row holds each chunk's row_tokens /
     // forward_chunks rows back to back
     uint32_t forward_chunks = 1;
+    // (rf-pstep) replica slots a chip (MoEBlockConfig.replica_slots): the routing rows carry slot ids, chip id / EPC
+    uint32_t replica_slots = 0;
 
     int reduce_scatter_dim() const { return latent ? -1 : -2; }
     uint32_t num_chips() const { return sp_rows * tp_size; }
@@ -87,7 +89,8 @@ struct HeadShape {
     uint32_t tokens_per_chip_all_blocks() const {
         return tokens_per_chip() * row_blocks;
     }  // a chip's owned tokens of the whole chunk (every block's)
-    uint32_t experts_per_chip() const { return router_candidates / fold / num_chips(); }
+    // (expert slots a chip: the router's experts a chip plus the replica slots - MoEBlockConfig.replica_slots)
+    uint32_t experts_per_chip() const { return router_candidates / fold / num_chips() + replica_slots; }
     bool operator==(const HeadShape&) const = default;
 };
 

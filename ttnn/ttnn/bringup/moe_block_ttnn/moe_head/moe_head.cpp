@@ -64,6 +64,7 @@ HeadShape head_shape_of(
     shape.top_k = dims.top_k;
     shape.latent = dims.latent_dim;
     shape.fold = dims.router.fold;
+    shape.replica_slots = config.replica_slots;
     shape.links = config.num_links;
     shape.ring = topology.wrap_x;
     shape.grid = {uint32_t(grid.x), uint32_t(grid.y)};
@@ -356,9 +357,17 @@ MoEHeadWeights prepare_moe_head_weights(
     MoEBlockResources& resources,
     const MoEDtypes& dtypes,
     uint32_t accumulators,
-    std::optional<int64_t> l1_free) {
+    std::optional<int64_t> l1_free,
+    const std::optional<Tensor>& replica_lut) {
     using namespace moe_head_entry_detail;
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
+    std::vector<uint32_t> lut;
+    if (replica_lut.has_value()) {
+        TT_FATAL(
+            replica_lut->storage_type() == StorageType::HOST && replica_lut->dtype() == DataType::UINT32,
+            "moe_head: replica_lut: a host uint32 tensor");
+        lut = replica_lut->to_vector<uint32_t>();
+    }
     auto device_weights = prepare_head_weights(
         *setup.model,
         to_floats(gate, "moe_head"),
@@ -366,7 +375,8 @@ MoEHeadWeights prepare_moe_head_weights(
         to_floats(down, "moe_head"),
         latent_down ? to_floats(*latent_down, "moe_head") : std::vector<float>{},
         to_floats(router_weight, "moe_head"),
-        to_floats(router_bias, "moe_head"));
+        to_floats(router_bias, "moe_head"),
+        lut);
     return MoEHeadWeights{
         .w = device_weights.w,
         .w_router = device_weights.router_w,

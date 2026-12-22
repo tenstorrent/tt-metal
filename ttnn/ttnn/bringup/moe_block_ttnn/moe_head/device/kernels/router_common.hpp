@@ -38,6 +38,12 @@ FORCE_INLINE RouterCommonArgs read_router_common_args(const volatile tt_l1_ptr u
 namespace routing_rows {
 // (the expert ids' fold: the router candidates a routed expert)
 constexpr uint32_t kRouterFold = get_named_compile_time_arg_val(moe_head_named_args::kRouterFold);
+// (rf-pstep) replica slots: a pick of expert e goes to its home slot, or - a replicated expert, about half of its picks
+// by a fixed mix of (token column, e) - to its replica slot (the LUT tile at the rows' L1 + kReplicaLutDelta: e's home
+// slot at (e / 32, e % 32), replica slot + 1 at ((e + 512) / 32, (e + 512) % 32), 0: none). Same weights, kernel and
+// K order on both holders and an order-free combine: the outputs do not change (tt/p_rc.py split_bit / remap).
+constexpr bool kReplicaLut = get_named_compile_time_arg_val(moe_head_named_args::kRouterReplicaLut) != 0;
+constexpr uint32_t kReplicaLutDelta = get_named_compile_time_arg_val(moe_head_named_args::kRouterReplicaLutDelta);
 // fp32 / bf16 fields: sign | exponent (8 bits, bias 127) | mantissa (23 bits fp32, 7 bf16; a hidden leading one)
 constexpr int32_t kFp32MantissaBits = 23, kBf16MantissaBits = 7, kExponentBias = 127;
 constexpr uint32_t kFp32MantissaMask = (1u << kFp32MantissaBits) - 1, kFp32HiddenBit = 1u << kFp32MantissaBits;
@@ -104,6 +110,17 @@ constexpr uint32_t id_bits_mask_of(uint32_t candidate_tiles) {
 FORCE_INLINE uint32_t score_bits(uint32_t scores_l1, uint32_t expert, uint32_t column) {
     return reinterpret_cast<const uint32_t*>(
         scores_l1 + (expert >> 5) * moe_block_tiles::kFp32TileBytes)[face_offset(expert & 31, column)];
+}
+// the slot a pick of expert `expert` by token column `column` goes to (kReplicaLut; else the expert id)
+FORCE_INLINE uint32_t slot_of(uint32_t rows_l1, uint32_t expert, uint32_t column) {
+    if constexpr (!kReplicaLut) {
+        return expert;
+    } else {
+        const volatile uint16_t* lut = reinterpret_cast<const volatile uint16_t*>(rows_l1 + kReplicaLutDelta);
+        const uint32_t replica = lut[face_offset((expert + 512) >> 5, (expert + 512) & 31)];
+        const uint32_t mix = column * 0x9E3779B1u + expert * 0x85EBCA6Bu;
+        return (replica != 0 && (mix >> 31)) ? replica - 1 : lut[face_offset(expert >> 5, expert & 31)];
+    }
 }
 // token columns [first_column, end_column) of the rows at rows_l1 (4 top_k bytes a column)
 template <uint32_t top_k, uint32_t expert_tiles>
@@ -185,7 +202,7 @@ inline void build(
         const uint32_t reciprocal_scale = (uint32_t)(((uint64_t)reciprocal * scale_mantissa) >> 8);
         for (uint32_t pick = 0; pick < top_k; ++pick) {
             // (candidate -> expert: RouterSpec.fold)
-            row[pick] = static_cast<uint16_t>(expert_ids[pick] / kRouterFold);
+            row[pick] = static_cast<uint16_t>(slot_of(rows_l1, expert_ids[pick] / kRouterFold, column));
             const uint32_t normalized_weight =
                 sum_shift >= 0 ? (uint32_t)weights[pick] << sum_shift : (uint32_t)weights[pick] >> -sum_shift;
             row[top_k + pick] = static_cast<uint16_t>(

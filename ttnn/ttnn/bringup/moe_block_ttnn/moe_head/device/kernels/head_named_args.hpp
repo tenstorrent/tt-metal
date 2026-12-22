@@ -111,6 +111,10 @@ inline constexpr const char* kRoutingPlannerNone = "routing_planner_none";  // 1
 // ---- the router cores (router_common.hpp, router_input_feeder, router_compute, router_output_writer) ----
 inline constexpr const char* kExpertTiles = "expert_tiles";
 inline constexpr const char* kRouterFold = "router_fold";
+// (rf-pstep, MoEBlockConfig.replica_slots > 0) 1: the routing rows carry slot ids remapped by the replica LUT (the
+// expert index tensor's tile past the candidates'), at the "rclut" region = the rows' L1 + router_replica_lut_delta
+inline constexpr const char* kRouterReplicaLut = "router_replica_lut";
+inline constexpr const char* kRouterReplicaLutDelta = "router_replica_lut_delta";
 inline constexpr const char* kRouterMathSyncOffset = "router_math_sync_offset";
 inline constexpr const char* kRouterIterations = "router_iterations";  // the router phase's iterations (1: one)
 inline constexpr const char* kRouterRowTilesPerIteration = "router_row_tiles_per_iteration";
