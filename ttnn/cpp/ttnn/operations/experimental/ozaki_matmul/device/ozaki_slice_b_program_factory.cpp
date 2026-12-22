@@ -12,7 +12,8 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 namespace ttnn::operations::experimental::ozaki_matmul {
 
@@ -21,8 +22,6 @@ using namespace tt::tt_metal;
 
 namespace {
 
-constexpr uint32_t kInputCbIndex = 0;
-constexpr uint32_t kOutputCbIndex = 16;
 constexpr uint32_t kInputCbPages = 32u;
 constexpr uint32_t kOutputCbSlots = 8u;
 
@@ -36,10 +35,8 @@ CoreRangeSet make_core_range_set(const std::vector<CoreCoord>& cores) {
 
 }  // namespace
 
-ProgramDescriptor OzakiSliceBProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts OzakiSliceBProgramFactory::create_program_artifacts(
     const OzakiSliceBParams& operation_attributes, const OzakiSliceBInputs& tensor_args, Tensor& output_tensor) {
-    ProgramDescriptor desc;
-
     const auto& weight = tensor_args.weight_tensor;
     const auto& weight_logical_shape = weight.logical_shape();
     const auto& weight_padded_shape = weight.padded_shape();
@@ -72,89 +69,100 @@ ProgramDescriptor OzakiSliceBProgramFactory::create_descriptor(
     const uint32_t fp32_tile_bytes = tt::tile_size(tt::DataFormat::Float32);
     const uint32_t bf16_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b);
 
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = kInputCbPages * fp32_tile_bytes,
-        .core_ranges = active_core_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = kInputCbIndex,
-            .data_format = tt::DataFormat::Float32,
-            .page_size = fp32_tile_bytes,
-        }}},
-    });
-    desc.cbs.push_back(CBDescriptor{
-        .total_size = kOutputCbSlots * num_slices * bf16_tile_bytes,
-        .core_ranges = active_core_set,
-        .format_descriptors = {{CBFormatDescriptor{
-            .buffer_index = kOutputCbIndex,
-            .data_format = tt::DataFormat::Float16_b,
-            .page_size = bf16_tile_bytes,
-        }}},
-    });
-
-    std::string transpose_b_flag = "0";
-    if (operation_attributes.transpose_b) {
-        transpose_b_flag = "1";
-    }
-    const KernelDescriptor::Defines defines = {
-        {"TRANSPOSE_B", transpose_b_flag},
+    ProgramSpec spec;
+    const DFBSpecName weight_in_dfb{"weight_in"};
+    const DFBSpecName slices_out_dfb{"slices_out"};
+    spec.dataflow_buffers = {
+        DataflowBufferSpec{
+            .unique_id = weight_in_dfb,
+            .entry_size = fp32_tile_bytes,
+            .num_entries = kInputCbPages,
+            .data_format_metadata = tt::DataFormat::Float32,
+        },
+        DataflowBufferSpec{
+            .unique_id = slices_out_dfb,
+            .entry_size = bf16_tile_bytes,
+            .num_entries = kOutputCbSlots * num_slices,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        },
     };
 
-    std::vector<uint32_t> reader_compile_args = {k_tiles, n_tiles, k_tail};
-    TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
+    const TensorParamName weight_param{"weight"};
+    const TensorParamName output_param{"output"};
+    const auto& weight_tensor = weight.mesh_tensor();
+    const auto& output_mesh_tensor = output_tensor.mesh_tensor();
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = weight_param, .spec = weight_tensor.tensor_spec()},
+        TensorParameter{.unique_id = output_param, .spec = output_mesh_tensor.tensor_spec()},
+    };
 
-    std::vector<uint32_t> writer_compile_args = {k_tiles, n_tiles, num_slices};
-    TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_compile_args);
+    const std::string transpose_b_flag = operation_attributes.transpose_b ? "1" : "0";
+    const KernelSpecName reader_name{"reader"};
+    const KernelSpecName writer_name{"writer"};
+    const KernelSpecName compute_name{"compute"};
+    KernelSpec reader{
+        .unique_id = reader_name,
+        .source = std::string(kKernelDir) + "dataflow/ozaki_slice_b_reader.cpp",
+        .dfb_bindings = {ProducerOf(weight_in_dfb, "weight_in")},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = weight_param, .accessor_name = "weight"}},
+        .compile_time_args = {{"k_tiles", k_tiles}, {"n_tiles", n_tiles}, {"k_tail", k_tail}},
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_start", "num_tiles"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_1,
+                        .noc = NOC::RISCV_1_default,
+                    }},
+    };
+    reader.compiler_options.defines.emplace("TRANSPOSE_B", transpose_b_flag);
 
-    std::vector<uint32_t> compute_compile_args = {num_slices, bits_per_slice};
+    KernelSpec writer{
+        .unique_id = writer_name,
+        .source = std::string(kKernelDir) + "dataflow/ozaki_slice_b_writer.cpp",
+        .dfb_bindings = {ConsumerOf(slices_out_dfb, "slices_out")},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = output_param, .accessor_name = "output"}},
+        .compile_time_args = {{"k_tiles", k_tiles}, {"n_tiles", n_tiles}, {"num_slices", num_slices}},
+        .runtime_arg_schema = {.runtime_arg_names = {"tile_start", "num_tiles"}},
+        .hw_config =
+            DataMovementHardwareConfig{
+                .config_1xx =
+                    DataMovementHardwareConfig::DataMovement1XXConfig{
+                        .processor = DataMovementProcessor::RISCV_0,
+                        .noc = NOC::RISCV_0_default,
+                    }},
+    };
+    writer.compiler_options.defines.emplace("TRANSPOSE_B", transpose_b_flag);
 
-    KernelDescriptor reader_desc{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_slice_b_reader.cpp",
-        .core_ranges = active_core_set,
-        .compile_time_args = std::move(reader_compile_args),
-        .defines = defines,
-        .config =
-            DataMovementConfigDescriptor{
-                .processor = DataMovementProcessor::RISCV_1,
-                .noc = NOC::RISCV_1_default,
+    KernelSpec compute{
+        .unique_id = compute_name,
+        .source = std::string(kKernelDir) + "compute/ozaki_slice_b_compute.cpp",
+        // Legacy compute kernels default to -O3; Metal 2.0 defaults every kernel to -O2.
+        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings = {ConsumerOf(weight_in_dfb, "weight_in"), ProducerOf(slices_out_dfb, "slices_out")},
+        .compile_time_args = {{"num_slices", num_slices}, {"bits_per_slice", bits_per_slice}},
+        .runtime_arg_schema = {.runtime_arg_names = {"num_tiles"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::LoFi,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = true,
+                .double_buffer_dest = false,
+                .unpack_modes = {{weight_in_dfb, UnpackMode::UnpackToDest}},
             },
     };
+    compute.compiler_options.defines.emplace("TRANSPOSE_B", transpose_b_flag);
 
-    KernelDescriptor writer_desc{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_slice_b_writer.cpp",
-        .core_ranges = active_core_set,
-        .compile_time_args = std::move(writer_compile_args),
-        .defines = defines,
-        .config =
-            DataMovementConfigDescriptor{
-                .processor = DataMovementProcessor::RISCV_0,
-                .noc = NOC::RISCV_0_default,
-            },
-    };
+    spec.kernels = {std::move(reader), std::move(writer), std::move(compute)};
+    spec.work_units = {WorkUnitSpec{
+        .name = "ozaki_slice_b",
+        .kernels = {reader_name, writer_name, compute_name},
+        .target_nodes = active_core_set,
+    }};
 
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    unpack_to_dest_mode[kInputCbIndex] = UnpackToDestMode::UnpackToDestFp32;
-
-    KernelDescriptor compute_desc{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_slice_b_compute.cpp",
-        .core_ranges = active_core_set,
-        .compile_time_args = std::move(compute_compile_args),
-        .defines = defines,
-        .config =
-            ComputeConfigDescriptor{
-                .math_fidelity = MathFidelity::LoFi,
-                .fp32_dest_acc_en = true,
-                .dst_full_sync_en = true,
-                .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-            },
-    };
-
-    // The buffer arguments are bindings, re-pointed on every program-cache hit.
-    Buffer* const weight_buffer = weight.buffer();
-    Buffer* const output_buffer = output_tensor.buffer();
-
+    KernelRunArgs reader_run_args{.kernel = reader_name};
+    KernelRunArgs writer_run_args{.kernel = writer_name};
+    KernelRunArgs compute_run_args{.kernel = compute_name};
     const uint32_t base_tiles_per_core = total_tiles / num_active_cores;
     const uint32_t extra_tiles = total_tiles % num_active_cores;
     uint32_t tile_cursor = 0;
@@ -164,16 +172,20 @@ ProgramDescriptor OzakiSliceBProgramFactory::create_descriptor(
             tiles_for_core += 1u;
         }
         const CoreCoord core = active_cores[core_idx];
-        reader_desc.emplace_runtime_args(core, {weight_buffer, tile_cursor, tiles_for_core});
-        writer_desc.emplace_runtime_args(core, {output_buffer, tile_cursor, tiles_for_core});
-        compute_desc.emplace_runtime_args(core, {tiles_for_core});
+        AddRuntimeArgsForNode(
+            reader_run_args.runtime_arg_values, core, {{"tile_start", tile_cursor}, {"num_tiles", tiles_for_core}});
+        AddRuntimeArgsForNode(
+            writer_run_args.runtime_arg_values, core, {{"tile_start", tile_cursor}, {"num_tiles", tiles_for_core}});
+        AddRuntimeArgsForNode(compute_run_args.runtime_arg_values, core, {{"num_tiles", tiles_for_core}});
         tile_cursor += tiles_for_core;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args.emplace(weight_param, weight_tensor);
+    run_args.tensor_args.emplace(output_param, output_mesh_tensor);
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::ozaki_matmul

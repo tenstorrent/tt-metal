@@ -14,17 +14,18 @@
 #include "api/compute/reconfig_data_format.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "../ozaki_sfpu_helpers.hpp"
 
 void kernel_main() {
-    constexpr uint32_t num_slices = get_compile_time_arg_val(0);
-    constexpr uint32_t bits_per_slice = get_compile_time_arg_val(1);
-    const uint32_t num_tiles = get_arg_val<uint32_t>(0);
+    constexpr uint32_t num_slices = get_arg(args::num_slices);
+    constexpr uint32_t bits_per_slice = get_arg(args::bits_per_slice);
+    const uint32_t num_tiles = get_arg(args::num_tiles);
 
-    constexpr uint32_t cb_weight_in = 0;
-    constexpr uint32_t cb_slices_out = 16;
-    DataflowBuffer weight_in_cb(cb_weight_in);
-    DataflowBuffer slices_out_cb(cb_slices_out);
+    constexpr uint32_t cb_weight_in = dfb::weight_in;
+    constexpr uint32_t cb_slices_out = dfb::slices_out;
+    DataflowBuffer weight_in_cb(dfb::weight_in);
+    DataflowBuffer slices_out_cb(dfb::slices_out);
 
     compute_kernel_hw_startup(cb_weight_in, cb_slices_out);
     reconfig_data_format_srca(cb_weight_in);
