@@ -28,6 +28,9 @@ namespace ckernel {
  * |----------------|----------------------------------------------------------------------------|----------|-------------------------------------------------------|----------|
  * | idst           | The index of the tile in DST register buffer to perform the computation on | uint32_t | Must be less than the size of the DST register buffer | True     |
  * | scalar         | Constant value that is being subtracted from                               | uint32_t |                                                       | True     |
+ *
+ * On Blackhole with an fp32 DEST the call writes and runs an SFPLOADMACRO program, as rsub_unary_tile does: see the
+ * note in binop_with_scalar.h.
  */
 // clang-format on
 template <bool is_fp32_dest_acc_en = DST_ACCUM_MODE>

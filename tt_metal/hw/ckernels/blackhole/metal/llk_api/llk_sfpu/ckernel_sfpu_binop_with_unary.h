@@ -24,8 +24,98 @@ enum {
     RSUB = 4,
 };  // BINOP_MODE
 
+#ifndef DISABLE_SFPLOADMACRO
+// The float kernels below as one SFPLOADMACRO per Dest row.
+//
+// Notation: [x] means scheduled by SFPLOADMACRO with VD=x; s is the scalar.
+//
+// t | Load | Simple | MAD                  | Round | Store   |
+// - | ---- | ------ | -------------------- | ----- | ------- |
+// 0 | [x]  |        |                      |       |         |
+// 1 | ...  |        | [x] L16 = op([x], s) |       |         |
+// 2 | ...  |        |                      |       |         |
+// 3 | ...  |        |                      |       | [x] L16 |
+//
+// The MAD result is written one slot later than a simple result, so the store of LReg[16] runs two slots behind the
+// MAD instruction: it reads LReg[16] in the slot in which the next row's result lands. Every row loads LREG0: the
+// scheduled MAD instruction reads it in the slot in which the next row's load lands. ADDR_MOD_6 advances Dest by one
+// row per SFPLOADMACRO, as dst_reg++ does.
+//
+// binop_with_scalar_tile_init is shared by the five ops and callers do not all run it directly before the tile call,
+// so every call programs macro 0, Misc and instruction template 0 itself. Nothing is read from an earlier init. A
+// kernel that keeps its own SFPLOADMACRO program across calls has to be initialised again after this one has run.
+template <int BINOP_MODE, int ITERATIONS>
+inline void calculate_binop_with_scalar_loadmacro(std::uint32_t param) {
+    constexpr std::uint32_t x = p_sfpu::LREG0;   // the row, loaded by SFPLOADMACRO
+    constexpr std::uint32_t s = p_sfpu::LREG1;   // the scalar
+    constexpr std::uint32_t negate_product = 1;  // SFPMAD_MOD1_NEGATE_VA: -(VA * VB) + VC
+
+    // Misc: {
+    //   StoreMod0: DEFAULT,
+    //   UsesLoadMod0ForStore: {1},
+    //   UnitDelayKind: {0}, (every unit counts cycles)
+    // }
+    TTI_SFPCONFIG(0x010, 8, 1);
+
+    // Macro 0: the MAD sub-unit runs template 0 on the loaded row in the slot after the load and leaves the result
+    // in LReg[16]; the store sub-unit stores LReg[16] two slots later. The loaded row takes the place of VB, except
+    // for SUB, where it takes the place of VC.
+    {
+        constexpr std::uint32_t simple_bits = 0;
+        constexpr std::uint32_t mad_bits = (BINOP_MODE == SUB ? 0x00 : 0x80) | 0x40 | (0 << 3) | 4;
+        constexpr std::uint32_t round_bits = 0;
+        constexpr std::uint32_t store_bits = 0x00 | 0x40 | (2 << 3) | 3;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 0, 0);
+    }
+
+    // InstructionTemplate[0]: the instruction the sfpi form of the op compiles to. ADD, SUB and RSUB keep its operand
+    // order. MUL has its two factors exchanged (sfpi: [x] * s), because a scheduled instruction takes VA from the
+    // template and the loaded row can only stand in for VB or VC; the product does not depend on the order.
+    if constexpr (BINOP_MODE == ADD) {
+        TTI_SFPADD(p_sfpu::LCONST_1, x, s, 12, 0);  // 1.0 * [x] + s
+    } else if constexpr (BINOP_MODE == SUB) {
+        TTI_SFPADD(p_sfpu::LCONST_1, s, x, 12, negate_product);  // -(1.0 * s) + [x]
+    } else if constexpr (BINOP_MODE == RSUB) {
+        TTI_SFPADD(p_sfpu::LCONST_1, x, s, 12, negate_product);  // -(1.0 * [x]) + s
+    } else {
+        // MUL, and DIV: the host passes the inverse.
+        TTI_SFPMUL(s, x, p_sfpu::LCONST_0, 12, 0);  // s * [x] + 0.0
+    }
+
+    // The scalar, loaded as sfpi loads a float it does not know at build time: the low half zero-extended, then the
+    // high half.
+    TT_SFPLOADI(s, sfpi::SFPLOADI_MOD0_USHORT, param & 0xFFFF);
+    TT_SFPLOADI(s, sfpi::SFPLOADI_MOD0_UPPER, param >> 16);
+    // With the template write and the two scalar words, this makes four SFPU instructions between the macro 0 write
+    // and the first SFPLOADMACRO (seven behind the Misc write), in every call.
+    TTI_SFPNOP;
+
+#pragma GCC unroll 8
+    for (int d = 0; d < ITERATIONS; d++) {
+        TTI_SFPLOADMACRO((0 << 2) | (x & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, x >> 2);
+    }
+    // Keep the three slots behind the last SFPLOADMACRO free: its MAD instruction and its store execute there, and
+    // the next call starts with SFPCONFIG writes.
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+}
+#endif
+
 template <bool APPROXIMATION_MODE, int BINOP_MODE, int ITERATIONS, bool is_fp32_dest_acc_en>
 void calculate_binop_with_scalar(std::uint32_t param) {
+#ifndef DISABLE_SFPLOADMACRO
+    // RSUB on a 16-bit Dest rounds the result before the store (see below) and keeps the sfpi form. So do calls of
+    // one or two rows: the SFPLOADMACRO form saves four instruction slots per row and spends nine more per call.
+    // DISABLE_SFPLOADMACRO keeps the sfpi form everywhere.
+    if constexpr (ITERATIONS >= 3 && (BINOP_MODE != RSUB || is_fp32_dest_acc_en)) {
+        calculate_binop_with_scalar_loadmacro<BINOP_MODE, ITERATIONS>(param);
+        return;
+    }
+#endif
     const sfpi::vFloat parameter = Converter::as_float(param);
 
     for (int d = 0; d < ITERATIONS; d++) {
