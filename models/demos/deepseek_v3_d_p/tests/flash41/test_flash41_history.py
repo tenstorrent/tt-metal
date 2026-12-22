@@ -13,7 +13,6 @@ from safetensors import safe_open
 import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.identity import FlashCheckpoint
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.compression import HistoryProjection
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.residual import FlashResidual, TerminalKV
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 
@@ -149,16 +148,10 @@ def test_engram_residual(mesh_device, layers):
             device=mesh,
         )
 
-    def norm(layer, step):
-        key = f"layers.{layer}.{step}_norm.weight"
-        return TtLocalRmsNorm(mesh, weight=weights.load(key)[key].bfloat16(), norm_eps=config["rms_norm_eps"])
-
     inputs = []
     expected = []
     for layer in layers:
-        op = FlashResidual(
-            mesh, weights, roles[layer], config, attn_norm=norm(layer, "attn"), ffn_norm=norm(layer, "ffn")
-        )
+        op = FlashResidual(mesh, weights, roles[layer], config)
         with safe_open(d / f"layer_{layer:02}.safetensors", framework="pt") as f:
             if not inputs:
                 initial = [put(t) for t in f.get_tensor("in").split([20480, 4], dim=-1)]

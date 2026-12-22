@@ -31,10 +31,8 @@ def test_flash_moe_config(monkeypatch, tmp_path):
         n_shared_experts=1,
         swiglu_limit=10,
         routed_scaling_factor=1.5,
-        rms_norm_eps=1e-20,
     )
-    weights = SimpleNamespace(load=lambda name: {name: torch.ones(5120)})
-    monkeypatch.setattr(shared_experts, "TtLocalRmsNorm", lambda *args, **kwargs: None)
+    weights = SimpleNamespace()
     monkeypatch.setattr(shared_experts, "expert_cache", lambda *args: tmp_path)
     block = shared_experts.SharedFlashExperts(SimpleNamespace(shape=(8, 4)), weights, 0, config, None).ffn
     adapter = get_adapter("deepseek_v41_flash_d_p")
@@ -80,11 +78,8 @@ def test_stage_order(monkeypatch):
             events.append(("experts", i))
             return x + 1
 
-        return (
-            residual,
-            SimpleNamespace(normalized=attention, window=SimpleNamespace(cache=i)),
-            SimpleNamespace(normalized=experts),
-        )
+        attention.window = SimpleNamespace(cache=i)
+        return residual, attention, experts
 
     stage.blocks = [block(i) for i in range(20)]
     stage.head = lambda x, pre, angles, pos: (x, pre)
