@@ -513,3 +513,22 @@ def test_purge_drops_the_package_attribute_so_from_imports_reload(monkeypatch):
     monkeypatch.setattr(TRes, "kind_of", lambda rel: "model")
     assert "toypkg.mod" in TRes.purge(("model",))
     assert "toypkg.mod" not in sys.modules and not hasattr(pkg, "mod")
+
+
+def test_drop_test_modules_drops_the_package_attribute(monkeypatch):
+    """F373 (DeepSeek-V4.1 KC.1, 2026-12-22): batch._drop_test_modules popped sys.modules[pkg.test_x] but left the
+    package attribute; `from pkg import test_x` then got the dropped module and importlib.reload of it raised
+    ImportError "not in sys.modules" in the resident runner."""
+    import sys
+    import types
+
+    from models.demos.common.bringup.testing import batch as TB
+
+    pkg, old = types.ModuleType("toytests"), types.ModuleType("toytests.test_helper")
+    pkg.__path__ = []
+    old.__file__ = "/x/models/demos/toy/tests/test_helper.py"
+    pkg.test_helper = old
+    monkeypatch.setitem(sys.modules, "toytests", pkg)
+    monkeypatch.setitem(sys.modules, "toytests.test_helper", old)
+    TB._drop_test_modules()
+    assert "toytests.test_helper" not in sys.modules and not hasattr(pkg, "test_helper")

@@ -356,6 +356,13 @@ def _drop_test_modules() -> None:
         f = getattr(mod, "__file__", None) or ""
         if Path(f).name.startswith("test_") and "/tests/" in f and Path(f).name != "test_batch.py":
             sys.modules.pop(name, None)
+            # F373 (as F370 for model modules): the package keeps the dropped module as an attribute, which
+            # `from pkg import test_x` reads first: drop it too (else an importlib.reload of it raises "not in
+            # sys.modules"; DeepSeek-V4.1 KC.1, test_long_golden_packed_l02 in the resident runner)
+            pkg, _, leaf = name.rpartition(".")
+            parent = sys.modules.get(pkg) if pkg else None
+            if parent is not None and getattr(parent, leaf, None) is mod:
+                delattr(parent, leaf)
 
 
 def _redirected(log: str | None, fn):

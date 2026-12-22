@@ -3655,3 +3655,9 @@ measures the change, not where the A/B measures: probe_key = brief + ab switch (
 with pick_key are still accepted. KC.1's probe (pays, attempt 5) was re-recorded with identical content under the new
 key (copy of the old record: /scratch/dnijemcevic/kc1/probe_KC.1_before_F372.json). Selftest:
 test_perf_probe.test_dropping_an_ab_position_keeps_the_probe.
+
+## F373: the batch's test-module drop left `from pkg import test_x` on the dropped module (2026-12-22, DeepSeek-V4.1 KC.1)
+testing/batch._drop_test_modules popped sys.modules["pkg.test_x"] but the package kept the module as an attribute
+(F370's bug, in the test-module path): test_long_golden_packed_l02's `from ...packed import test_long_golden_l02 as
+LG; importlib.reload(LG)` raised "not in sys.modules" in the resident runner (it passed in a fresh process). The drop
+now deletes the attribute too. Selftest: test_resident.test_drop_test_modules_drops_the_package_attribute.
