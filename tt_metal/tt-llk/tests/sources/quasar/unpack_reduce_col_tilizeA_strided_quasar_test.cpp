@@ -150,7 +150,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
     // The math half of tilizeA_B_reduce_init: the tilize unpack sets one SrcA data valid per face, so Row Max keeps the per-face window.
     const auto reduce_init = [&]()
     {
-        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, false /*TILE_BANK*/, false /*ROW_MAX_TILE_BANK*/>(
+        _llk_math_reduce_init_<POOL_TYPE, REDUCE_DIM, is_fp32_dest_acc_en, MATH_FIDELITY, false /*DENSE_TILES*/, false /*TILE_BANK*/, false /*ROW_MAX_TILE_BANK*/>(
             static_cast<DataFormat>(formats.math), static_cast<DataFormat>(formats.math), tensor_shape);
     };
 
