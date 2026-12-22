@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 import torch
@@ -193,6 +194,33 @@ def _split_fp32_to_bf16_pair(x: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
     return hi, lo
 
 
+def _apply_fp32_fused_activation(out: ttnn.Tensor, fused_activation) -> ttnn.Tensor:
+    if fused_activation is None:
+        return out
+    if fused_activation == ttnn.UnaryOpType.SIGMOID or (
+        isinstance(fused_activation, ttnn.UnaryWithParam)
+        and fused_activation.op_type == ttnn.UnaryOpType.SIGMOID
+    ):
+        act = ttnn.sigmoid(out)
+        ttnn.deallocate(out)
+        return act
+    if fused_activation == ttnn.UnaryOpType.RELU or (
+        isinstance(fused_activation, ttnn.UnaryWithParam)
+        and fused_activation.op_type == ttnn.UnaryOpType.RELU
+    ):
+        act = ttnn.relu(out)
+        ttnn.deallocate(out)
+        return act
+    if fused_activation == ttnn.UnaryOpType.SILU or (
+        isinstance(fused_activation, ttnn.UnaryWithParam)
+        and fused_activation.op_type == ttnn.UnaryOpType.SILU
+    ):
+        act = ttnn.silu(out)
+        ttnn.deallocate(out)
+        return act
+    raise ValueError(f"Unsupported fused_activation in fp32_matmul_accurate: {fused_activation}")
+
+
 def fp32_matmul_accurate(
     a: ttnn.Tensor,
     b: ttnn.Tensor,
@@ -200,31 +228,77 @@ def fp32_matmul_accurate(
     *,
     device=None,
     fused_activation=None,
+    b_split: Optional[tuple[ttnn.Tensor, ttnn.Tensor]] = None,
 ) -> ttnn.Tensor:
-    """High-accuracy FP32 matmul avoiding Blackhole's one-sided FP32->TF32 unpack truncation.
+    """High-accuracy FP32 matmul on Blackhole.
 
-    Computes ``a_hi @ b_hi + a_hi @ b_lo + a_lo @ b_hi`` using HiFi4 + FP32 destination
-    accumulation (``packer_l1_acc=False`` so ``ttnn.matmul`` uses ``UnpackToDestFp32`` across K
-    blocks), achieving ~0.03% RMSE/std and ``std_ratio ≈ 1.0000`` vs 0.15% / ``0.9986`` for raw
-    TF32 FP32 matmul.
+    Controlled by environment variables (read at call time for interleaved A/B):
+      - ``MOL1_FP32_SPLIT``:
+          * ``"0"`` (default): Native FP32 ``ttnn.matmul`` with ``HiFi4`` + ``fp32_dest_acc_en=True``
+            (~4.6x faster than 3-term split, PCC=0.9999998, RMSE/std=0.12%).
+          * ``"minimal"``: Native FP32 ``ttnn.experimental.minimal_matmul`` (safe 4x4x4 L1 config)
+            for 2D weights (fusing ``bias`` and ``fused_activation``), falling back to ``ttnn.matmul``
+            for batched 3D/4D operands.
+          * ``"1"``: 3-term BF16 split ``a_hi @ b_hi + a_hi @ b_lo + a_lo @ b_hi`` (HiFi4 + FP32
+            accumulation, ~0.03% RMSE/std, ``std_ratio ≈ 1.0000``). Uses pre-split ``b_split`` when
+            provided and ``MOL1_FP32_FAST_SPLIT != "0"``.
+      - ``MOL1_FP32_L1_ACC``: ``"1"`` enables ``packer_l1_acc=True`` in native FP32 mode (default ``"0"``).
     """
     if device is None:
         device = a.device()
+    split_mode = os.environ.get("MOL1_FP32_SPLIT", "0").strip().lower()
+
+    if split_mode != "1":
+        l1_acc = os.environ.get("MOL1_FP32_L1_ACC", "0").strip() == "1"
+        ck = get_compute_kernel_config(device, ttnn.float32, high_precision=True, packer_l1_acc=l1_acc)
+        if split_mode == "minimal" and len(b.shape) == 2:
+            cfg = ttnn.MinimalMatmulConfig(
+                M_block_size=4,
+                K_block_size=4,
+                N_block_size=4,
+                subblock_h=2,
+                subblock_w=2,
+                compute_with_storage_grid_size=device.compute_with_storage_grid_size(),
+            )
+            return ttnn.experimental.minimal_matmul(
+                a,
+                b,
+                bias_tensor=bias,
+                fused_activation=fused_activation,
+                config=cfg,
+                compute_kernel_config=ck,
+                dtype=ttnn.float32,
+            )
+        out = ttnn.matmul(a, b, compute_kernel_config=ck, dtype=ttnn.float32)
+        if bias is not None:
+            out_b = ttnn.add(out, bias)
+            ttnn.deallocate(out)
+            out = out_b
+        return _apply_fp32_fused_activation(out, fused_activation)
+
     ck = get_compute_kernel_config(device, ttnn.float32, high_precision=True, packer_l1_acc=False)
     a_hi, a_lo = _split_fp32_to_bf16_pair(a)
-    b_hi, b_lo = _split_fp32_to_bf16_pair(b)
+    use_presplit = b_split is not None and os.environ.get("MOL1_FP32_FAST_SPLIT", "1").strip() != "0"
+    if use_presplit:
+        b_hi, b_lo = b_split
+        owns_b_split = False
+    else:
+        b_hi, b_lo = _split_fp32_to_bf16_pair(b)
+        owns_b_split = True
 
     p0 = ttnn.matmul(a_hi, b_hi, compute_kernel_config=ck, dtype=ttnn.float32)
     p1 = ttnn.matmul(a_hi, b_lo, compute_kernel_config=ck, dtype=ttnn.float32)
     ttnn.deallocate(a_hi)
-    ttnn.deallocate(b_lo)
+    if owns_b_split:
+        ttnn.deallocate(b_lo)
     s01 = ttnn.add(p0, p1)
     ttnn.deallocate(p0)
     ttnn.deallocate(p1)
 
     p2 = ttnn.matmul(a_lo, b_hi, compute_kernel_config=ck, dtype=ttnn.float32)
     ttnn.deallocate(a_lo)
-    ttnn.deallocate(b_hi)
+    if owns_b_split:
+        ttnn.deallocate(b_hi)
     out = ttnn.add(s01, p2)
     ttnn.deallocate(s01)
     ttnn.deallocate(p2)
@@ -234,31 +308,7 @@ def fp32_matmul_accurate(
         ttnn.deallocate(out)
         out = out_b
 
-    if fused_activation is not None:
-        if fused_activation == ttnn.UnaryOpType.SIGMOID or (
-            isinstance(fused_activation, ttnn.UnaryWithParam)
-            and fused_activation.op_type == ttnn.UnaryOpType.SIGMOID
-        ):
-            act = ttnn.sigmoid(out)
-            ttnn.deallocate(out)
-            out = act
-        elif fused_activation == ttnn.UnaryOpType.RELU or (
-            isinstance(fused_activation, ttnn.UnaryWithParam)
-            and fused_activation.op_type == ttnn.UnaryOpType.RELU
-        ):
-            act = ttnn.relu(out)
-            ttnn.deallocate(out)
-            out = act
-        elif fused_activation == ttnn.UnaryOpType.SILU or (
-            isinstance(fused_activation, ttnn.UnaryWithParam)
-            and fused_activation.op_type == ttnn.UnaryOpType.SILU
-        ):
-            act = ttnn.silu(out)
-            ttnn.deallocate(out)
-            out = act
-        else:
-            raise ValueError(f"Unsupported fused_activation in fp32_matmul_accurate: {fused_activation}")
-    return out
+    return _apply_fp32_fused_activation(out, fused_activation)
 
 
 def minimal_matmul_linear(
@@ -272,18 +322,12 @@ def minimal_matmul_linear(
     dtype: Optional[ttnn.DataType] = None,
     config=None,
     use_fp32_split: bool = True,
+    weight_split: Optional[tuple[ttnn.Tensor, ttnn.Tensor]] = None,
 ) -> ttnn.Tensor:
-    """Run ``x @ weight [+ bias]`` with ``ttnn.experimental.minimal_matmul`` (or split-BF16 FP32).
+    """Run ``x @ weight [+ bias]`` with ``ttnn.experimental.minimal_matmul`` (or FP32 accurate path).
 
     ``weight`` is in TTNN layout ``[K, N]`` (i.e. PyTorch ``Linear.weight.T``),
     and ``bias`` (if present) has shape ``[1, N]``.
-
-    For ``ttnn.float32``:
-      - When ``use_fp32_split=True`` (default), uses ``fp32_matmul_accurate`` (2-term BF16 split
-        with HiFi4 + FP32 accumulation), eliminating Blackhole's one-sided FP32->TF32 unpack
-        truncation bias (``-0.14%/matmul``) and avoiding FP32 ``minimal_matmul`` L1 CB overflow.
-      - When ``use_fp32_split=False``, falls back to ``minimal_matmul`` with a safe 4x4x4 L1
-        ``MinimalMatmulConfig``.
     """
     if device is None:
         device = x.device()
@@ -295,6 +339,7 @@ def minimal_matmul_linear(
             bias=bias,
             device=device,
             fused_activation=fused_activation,
+            b_split=weight_split,
         )
     if compute_kernel_config is None:
         compute_kernel_config = get_compute_kernel_config(device, x.dtype)
