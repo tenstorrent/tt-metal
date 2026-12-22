@@ -192,7 +192,9 @@ def _add_golden(src_add_in0, src_add_in1, formats, dest_acc):
     )
 
 
-def _matmul_golden(formats, dest_acc, transpose, operand_A, operand_B, matmul_dims):
+def parallel_matmul_golden(
+    formats, dest_acc, transpose, operand_A, operand_B, matmul_dims
+):
     """The packed matmul tiles. The heavyweight golden covers what it covers in
     test_matmul_quasar.py, and the rest (MX inputs, a B face transpose) still falls back
     to MatmulGolden there, as it does here."""
@@ -468,7 +470,7 @@ def test_sfpu_add_parallel_matmul_quasar(
     skip_if_direct_golden_unsupported("the heavyweight golden")
     outcome = configuration.run()
     golden_add = _add_golden(src_add_in0, src_add_in1, formats, dest_acc)
-    golden_matmul = _matmul_golden(
+    golden_matmul = parallel_matmul_golden(
         formats,
         dest_acc,
         unpack_transpose_faces,

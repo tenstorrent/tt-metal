@@ -39,6 +39,7 @@ from helpers.golden_generator.heavyweight.operations import (
     EltwiseBinaryReuseDestGolden,
     EltwiseBinarySpec,
     Ema,
+    Exp,
     Fill,
     FoldLayout,
     In,
@@ -72,6 +73,7 @@ from helpers.golden_generator.heavyweight.operations import (
     profile_for,
 )
 from helpers.llk_params import (
+    ApproximationMode,
     BcastKernel,
     BroadcastType,
     DataCopyType,
@@ -3294,3 +3296,74 @@ def test_bcast_refuses_too_few_tiles():
             DataFormat.Float32,
             SfpuModel.Granular,
         )
+
+
+def _exp(op, values, fmt, model, srcs):
+    """`values`, one tile, through `op` on SrcS when `srcs`, else on a Dest
+    of `fmt` it was unpacked straight to."""
+    spec = SfpuSpec(op, unpack_to_dest=not srcs, unpack_to_srcs=srcs)
+    return (
+        get_golden(spec, QUASAR)
+        .run(
+            values.to(format_dict[fmt]),
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=None if srcs else fmt,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+
+
+@pytest.mark.parametrize("srcs", [False, True], ids=["dest", "srcs"])
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_exp_accurate_path_is_within_one_ulp(model, srcs):
+    """Float32 without APPROXIMATION_MODE takes the fp32 polynomial, which is
+    within one fp32 ulp of e**x, and keeps the kernel's edges: +Inf stays,
+    -Inf and an underflow give 0, an overflow gives +Inf and NaN passes."""
+    generator = torch.Generator().manual_seed(7)
+    x = (torch.rand(1024, generator=generator, dtype=torch.float64) * 170 - 85).to(
+        torch.float32
+    )
+    x[:6] = torch.tensor([float("inf"), -float("inf"), float("nan"), 89.0, -104.0, 0.0])
+    out = _exp(Exp(), x, DataFormat.Float32, model, srcs)
+    reference = torch.exp(x.double()).to(torch.float32).double()
+    finite = torch.isfinite(reference[6:]) & (reference[6:] > 2.0**-126)
+    ulp = (out[6:] - reference[6:]).abs() / (reference[6:].abs() * 2.0**-23)
+    assert bool((ulp[finite] <= 1).all())
+    assert out[0] == float("inf") and out[1] == 0.0 and out[2].isnan()
+    assert out[3] == float("inf") and out[4] == 0.0 and out[5] == 1.0
+
+
+@pytest.mark.parametrize("srcs", [False, True], ids=["dest", "srcs"])
+@pytest.mark.parametrize(
+    "fmt, approx",
+    [
+        (DataFormat.Float32, ApproximationMode.No),
+        (DataFormat.Float32, ApproximationMode.Yes),
+        (DataFormat.Float16_b, ApproximationMode.Yes),
+        (DataFormat.Float16_b, ApproximationMode.No),
+    ],
+)
+def test_exp_models_agree(fmt, approx, srcs):
+    generator = torch.Generator().manual_seed(8)
+    x = torch.rand(1024, generator=generator, dtype=torch.float64) * 20 - 10
+    granular = _exp(Exp(approx), x, fmt, SfpuModel.Granular, srcs)
+    simplified = _exp(Exp(approx), x, fmt, SfpuModel.Simplified, srcs)
+    assert torch.equal(granular, simplified)
+
+
+def test_exp_lut_path_without_approximation_on_a_16_bit_result():
+    """A 16-bit result always takes SFPNONLINEAR's exponential, whose table is
+    not modelled: e**x rounded to fp32, then truncated by the store."""
+    x = torch.tensor([1.0] * 1024, dtype=torch.float64)
+    out = _exp(Exp(), x, DataFormat.Float16_b, SfpuModel.Granular, srcs=False)
+    assert torch.equal(out, torch.full((1024,), 2.703125, dtype=torch.float64))
+
+
+def test_exp_refuses_an_int_dest():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="exp on a"
+    ):  # allow-pytest.raises: host-only test
+        _exp(Exp(), torch.ones(1024), DataFormat.Int32, SfpuModel.Granular, srcs=False)
