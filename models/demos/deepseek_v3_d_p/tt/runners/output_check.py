@@ -60,11 +60,13 @@ def count_nonfinite_rows(
     sp_axis: int,
     tp_axis: int,
     host_rows: tuple[int, int] | None = None,
+    valid_tokens_only: bool = False,
 ) -> tuple[int, int]:
     """(non-finite rows, rows read) of cache ``layer`` (of ``num_layers`` per slot) over positions
     [0, extent) of each slot in ``slot_extents``, read chunk by chunk. A row is non-finite if any of its logical
     values is NaN or Inf. The cache must be row-major (scaled FP8 or BF16), SP-striped on ``sp_axis`` and TP-deduped
-    on ``tp_axis``, as the GLM caches are."""
+    on ``tp_axis``, as the GLM caches are. By default check every stored row including padding.
+    A partial accuracy request checks only its valid token rows on this host."""
     if kv.format == MlaKvCacheFormat.BFP8_TILE:
         raise ValueError("the output check reads row-major caches (scaled FP8 or BF16), not the BFP8 tile cache")
     if not 0 <= layer < num_layers:
@@ -86,11 +88,17 @@ def count_nonfinite_rows(
                 tp_axis=tp_axis,
             )
             chips = ttnn.get_device_tensors(rows)
+            first, stop = 0, len(chips)
             if host_rows is not None:
                 cols = int(mesh_device.shape[1])
-                chips = chips[host_rows[0] * cols : host_rows[1] * cols]
-            for device_rows in chips:
+                first, stop = host_rows[0] * cols, host_rows[1] * cols
+            for chip in range(first, stop):
+                device_rows = chips[chip]
                 values = _decode(kv, ttnn.to_torch(device_rows)).reshape(-1, kv.geometry.logical_width)
+                if valid_tokens_only:
+                    if (sp_axis, tp_axis) != (0, 1) or len(chips) * len(values) != chunk_size:
+                        raise ValueError("valid row check needs the SP-major, TP-deduplicated mesh")
+                    values = values[: max(0, extent - start - chip * len(values))]
                 bad += int((~torch.isfinite(values.float())).any(dim=-1).sum())
                 total += values.shape[0]
             ttnn.deallocate(rows)
@@ -105,7 +113,14 @@ def check_output_finite(rank: int, kv: MlaKvCache, mesh_device, **kwargs) -> Non
     bad, total = count_nonfinite_rows(kv, mesh_device, **kwargs)
     elapsed = time.perf_counter() - t0
     slots = kwargs["slot_extents"]
-    ok = bad == 0 and total > 0
+    # A short prompt can end before the second host's first SP row.
+    empty_shard = (
+        kwargs.get("valid_tokens_only")
+        and kwargs.get("host_rows")
+        and kwargs["host_rows"][0] > 0
+        and any(slots.values())
+    )
+    ok = bad == 0 and (total > 0 or empty_shard)
     # print, not the logger: the CI gate reads this line from the rank log whatever LOGURU_LEVEL a leg sets.
     print(
         f"[pp rank {rank}] {VERDICT} {'ok' if ok else 'FAIL'} nonfinite_rows={bad} rows={total} "

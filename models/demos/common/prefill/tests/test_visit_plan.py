@@ -267,3 +267,25 @@ def test_partial_end_snapshot_orders_sp_then_tp_and_discards_padding(tmp_path, m
     saved = torch.load(path, weights_only=True)
     assert saved["positions"] == saved["trunk"].flatten().tolist() == list(range(11))
     assert saved["mtp"].flatten().tolist() == list(range(100, 111))
+
+
+def test_output_check_counts_only_the_local_valid_positions(monkeypatch):
+    from types import SimpleNamespace
+
+    import torch
+
+    from models.demos.deepseek_v3_d_p.tt.runners import output_check as check
+
+    mesh = SimpleNamespace(shape=(2, 2))
+    kv = SimpleNamespace(storage=None, geometry=SimpleNamespace(logical_width=1), format=None)
+    chips = [None, None, torch.tensor([1.0, float("nan")]), torch.tensor([float("nan")] * 2)]
+    monkeypatch.setattr(check, "_scalar", lambda mesh, x: x)
+    monkeypatch.setattr(check.ttnn.experimental.deepseek_prefill, "read_padded_kv_cache", lambda *a, **kw: chips)
+    monkeypatch.setattr(check.ttnn, "get_device_tensors", lambda rows: rows)
+    monkeypatch.setattr(check.ttnn, "to_torch", lambda t: t)
+    monkeypatch.setattr(check.ttnn, "deallocate", lambda t: None)
+    monkeypatch.setattr(check, "_decode", lambda kv, t: t)
+    args = dict(layer=0, num_layers=1, chunk_size=8, sp_axis=0, tp_axis=1, host_rows=(1, 2), valid_tokens_only=True)
+    assert check.count_nonfinite_rows(kv, mesh, slot_extents={0: 5}, **args) == (0, 1)
+    assert check.count_nonfinite_rows(kv, mesh, slot_extents={0: 6}, **args) == (1, 2)
+    check.check_output_finite(1, kv, mesh, slot_extents={0: 3}, **args)

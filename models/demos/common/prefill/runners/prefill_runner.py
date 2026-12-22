@@ -1235,7 +1235,8 @@ class _VisitIO:
                     _fill_send_record(sock.metadata, msg)
                     send = service, sock, msg
                 else:
-                    extents[slot] = max(end, extents.get(slot, 0))
+                    # The terminal visit runs in input order. A rewind replaces the warm-up extent.
+                    extents[slot] = end
                 if D2D_TIMING:
                     ttnn.synchronize_device(self.mesh)
                     logger.info(
@@ -2589,9 +2590,15 @@ def _serve_request(
             kv = kv_caches.kvpe
             num_cache_layers = kv.storage.shape[0] // runtime.config.cache_num_users
             snapshot = os.environ.get("PREFILL_GLM54_KV_SNAPSHOT")
-            if snapshot and ADAPTER.name == "glm_5_4":
+            measured = ADAPTER.name == "glm_5_4" and "PREFILL_REQUEST_LEN" in os.environ
+            if measured:
+                # A one-chunk warm-up can be longer than a short accuracy request.
                 length = int(os.environ["PREFILL_REQUEST_LEN"])
-                if length > extents.get(0, 0) or layout.hosts_per_stage[stage] != 1:
+                if not 0 < length <= extents.get(0, 0):
+                    raise ValueError("missing measured positions on slot zero")
+                extents[0] = length
+            if snapshot and ADAPTER.name == "glm_5_4":
+                if not measured or layout.hosts_per_stage[stage] != 1:
                     raise ValueError("snapshot needs slot zero served on a single-host terminal stage")
                 output_check.save_glm54_snapshot(
                     snapshot,
@@ -2609,6 +2616,7 @@ def _serve_request(
                 layer=num_cache_layers - 1,
                 num_layers=num_cache_layers,
                 host_rows=layout.host_rows(rank, GLOBAL_MESH_SHAPE[0]),
+                valid_tokens_only=measured,
                 slot_extents=extents,
                 chunk_size=CHUNK_SIZE,
                 sp_axis=SP_AXIS,
