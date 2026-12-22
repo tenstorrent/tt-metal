@@ -89,5 +89,9 @@ void kernel_main() {
         block_num_tiles_cnt += num_tiles_to_pack;
     }
 
+    cb_in.pop_front(num_blocks * block_num_tiles);
+    if constexpr (fuse_residual) {
+        cb_res->pop_front(block_num_tiles);
+    }
     cb_out.push_back(block_num_tiles);
 }

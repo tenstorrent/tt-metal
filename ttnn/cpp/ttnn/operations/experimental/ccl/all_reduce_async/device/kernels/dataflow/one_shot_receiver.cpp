@@ -37,12 +37,11 @@ void kernel_main() {
         return;
     }
     const uint32_t wait_value = get_arg(args::wait_value);
-    // Device 2.0 migration: legacy primitive retained: the semaphore is a GlobalSemaphore address.
-    auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(GlobalSemaphore(global_sem::semaphore).address());
+    GlobalSemaphore sem(global_sem::semaphore);
 
     if (role != kRoleOwner) {
-        noc_semaphore_wait(sem, wait_value);
-        noc_semaphore_set(sem, 0);
+        sem.wait(wait_value);
+        sem.set(0);
         return;
     }
 
@@ -83,8 +82,8 @@ void kernel_main() {
     }
     noc.async_read_barrier();
 
-    noc_semaphore_wait(sem, wait_value);
-    noc_semaphore_set(sem, 0);
+    sem.wait(wait_value);
+    sem.set(0);
 
     cb.push_back(ring_size * chunk_tiles);
 
@@ -94,4 +93,6 @@ void kernel_main() {
         ag_ready.up(noc, sender_xy[i] >> 16, sender_xy[i] & 0xFFFF, 1);
     }
     noc.async_atomic_barrier();
+    // The output DFB is the output shard, so popping keeps the data the senders read through the accessor.
+    cb_out.pop_front(chunk_tiles);
 }

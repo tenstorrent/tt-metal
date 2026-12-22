@@ -1032,7 +1032,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_at(
         .compile_time_args =
             {{"total_num_reduction_tiles", reduction_CB_tiles},
              {"fuse_residual", static_cast<uint32_t>(fuse_residual)},
-             {"num_residual_tiles", fuse_residual ? output_tensor_shard_num_pages : 0u}},
+             {"num_residual_tiles", fuse_residual ? output_tensor_shard_num_pages : 0u},
+             {"num_out_tiles", out_CB_tiles}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"has_work"}, .common_runtime_arg_names = {"out_ready_sem_wait_value"}},
         .hw_config = dm_config(
