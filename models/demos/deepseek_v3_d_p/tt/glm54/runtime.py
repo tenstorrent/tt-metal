@@ -13,10 +13,12 @@ G1 returns fresh handoff buffers per chunk and G2 takes the received segments as
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields
+from copy import copy
+from dataclasses import dataclass, fields, replace
 from typing import Optional
 
 import ttnn
+from models.demos.common.prefill.runners.visit_plan import VisitPlan
 from models.demos.deepseek_v3_d_p.tt.glm54.transformer import TtGlm54Transformer
 from models.demos.deepseek_v3_d_p.tt.loop_handoff import LoopHandoff, LoopHandoffSender, write_kvpe_copy
 from models.demos.deepseek_v3_d_p.tt.runners.kv_caches import MlaKvCaches
@@ -29,6 +31,7 @@ class TtGlm54RuntimeConfig(TtPrefillRuntimeConfig):
     loop_passes: Optional[tuple] = None
     # The damp gates' host weights, one dict per loop pass (reference.glm_5_4.synthetic_gates form).
     loop_gates: Optional[list] = None
+    visit_plan: Optional[VisitPlan] = None
 
     @classmethod
     def extend(cls, base: TtPrefillRuntimeConfig, **loop_fields) -> "TtGlm54RuntimeConfig":
@@ -46,13 +49,16 @@ class TtGlm54Runtime(TtPrefillRuntime):
         self._loop_kv_layers = None
         self._loop_sender = None
         self._loop_handoff_in = None
+        self._visits = {}
         super().__init__(mesh_device, hf_config, state_dict, config)
 
     def _new_model(self, **kwargs):
         # The gates are host bf16 weights, never in the TTNN cache; they join the (cache-only) state dict here, after
         # the cache check, so they cannot pass for the weights an incomplete cache would be rebuilt from.
         kwargs["state_dict"] = {**kwargs["state_dict"], "loop_gates": self.config.loop_gates}
-        return super()._new_model(loop_passes=self.config.loop_passes, **kwargs)
+        return super()._new_model(
+            loop_passes=self.config.loop_passes, split_loop=self.config.visit_plan is not None, **kwargs
+        )
 
     def warmup_ack_count(self) -> int:
         """As the shared runtime's, per layer PASS: a looped rank acks once per block run (106 for the whole model)."""
@@ -122,8 +128,158 @@ class TtGlm54Runtime(TtPrefillRuntime):
         write_kvpe_copy(kv_caches.kvpe.storage, kvpe_rows, metadata, self._loop_handoff, **self._loop_kv_layers)
 
     def compile(self, kv_caches: MlaKvCaches) -> None:
+        if self.config.visit_plan is not None:
+            self._compile_visits(kv_caches, self.config.visit_plan)
+            self.compiled = True
+            return
         self._build_loop_handoff(kv_caches)
         super().compile(kv_caches)
+
+    def _compile_visits(self, caches: MlaKvCaches, plan: VisitPlan) -> None:
+        """Bind one execution context per visit before capture. Blocks, weights, history and KV stay on the owner."""
+        cfg = self.config
+        if cfg.forward_chunks != 1 or cfg.dflash_enabled or self.compiled:
+            raise ValueError("visits require a fresh, single-chunk GLM runtime")
+        stage = next(s for s in range(plan.num_stages) if plan.rank_slice(s).first_layer == cfg.first_layer_idx)
+        placement = plan.rank_slice(stage)
+        if (placement.num_layers, placement.loop_passes) != (cfg.num_layers, cfg.loop_passes):
+            raise ValueError(f"visit plan requires {placement}")
+        if self.model.loop_index_sets:
+            self.model.visit_gate = self.make_placeholder_activation()
+        self._retained = [*self.model.loop_index_sets]
+        if self.model.loop_gates:
+            self._retained.append(self.model.visit_gate)
+        self._saved = [[ttnn.zeros_like(t) for t in self._retained] for _ in range(plan.depth)]
+        self._live = [None] * plan.depth
+
+        for i, visit in enumerate(plan.visits):
+            if visit.stage != stage or visit.transit:
+                continue
+            # Fork before compile creates any controller, persistent input, metadata or output.
+            # The underlying layer objects are shared, so re-bind their controller before capture.
+            view = copy(self)
+            view._visits = {}
+            view.config = replace(cfg, visit_plan=None, is_first_rank=i == 0, is_last_rank=i + 1 == len(plan.visits))
+            model = view.model = copy(self.model)
+            model.is_first_rank = view.config.is_first_rank
+            model.is_last_rank = view.config.is_last_rank
+            if not model.is_last_rank:
+                model.mtp_predictor = view.mtp_predictor = None
+            model.visit = visit
+            model.successor = None if model.is_last_rank else plan.visits[i + 1]
+            calls = plan.schedule.passes[visit.start : visit.stop]
+            model.steps = [
+                step
+                for step in model.steps
+                if (step.layer if step.kind == "layer" else self.hf_config.loop_last_layer, step.loop_pass) in calls
+            ]
+            if tuple((s.layer, s.loop_pass) for s in model.steps if s.kind == "layer") != calls:
+                raise ValueError(f"model steps disagree with {visit}")
+            self._visits[i] = view
+            view.compile(caches)
+
+    def _dispatching_full_layers(self):
+        # A return-only visit uses Bank A through pass2_attention. It never takes the full
+        # indexer's long-context path, even when the same physical block did so on pass one.
+        skipped = set()
+        if self.model.visit is not None:
+            ordinary = {s.layer for s in self.model.steps if s.kind == "layer" and s.loop_pass != 2}
+            skipped = {
+                id(b.mla) for i, b in enumerate(self.model.layers, self.config.first_layer_idx) if i not in ordinary
+            }
+        for mla in super()._dispatching_full_layers():
+            if id(mla) not in skipped:
+                yield mla
+
+    def set_layer_completion_sink(self, sink) -> None:
+        if not self._visits:
+            return super().set_layer_completion_sink(sink)
+        for view in self._visits.values():
+            view.set_layer_completion_sink(sink)
+
+    def capture_trace(self, kv_caches: MlaKvCaches) -> None:
+        if not self._visits:
+            return super().capture_trace(kv_caches)
+        try:
+            for view in self._visits.values():
+                view.model.set_trace_controller(view._controller)
+                view.capture_trace(kv_caches)
+        except BaseException:
+            self.release_captures()
+            raise
+
+    def release_captures(self) -> None:
+        for view in self._visits.values():
+            view.release_captures()
+        super().release_captures()
+
+    def release_trace(self) -> None:
+        if self._visits:
+            self.release_captures()
+            for view in self._visits.values():
+                view.release_trace()
+        super().release_trace()
+
+    def run_visit(
+        self,
+        index: int,
+        lane: int,
+        inputs: list,
+        caches: MlaKvCaches,
+        slot: int,
+        start: int,
+        end: int,
+        *,
+        provided_levels: int = 0,
+    ) -> list:
+        """Consume this visit's operands. Outputs are borrowed until the next operation on this rank.
+
+        Wire order is activation, optional MTP ids, inherited indices, then gate input. MTP ids stay
+        with the chunk up to the terminal visit. Lane selects a saved copy outside the captured body.
+        """
+        view = self._visits[index]
+        model = view.model
+        visit = model.visit
+        key = (slot, start, end)
+        if not 0 <= lane < len(self._live):
+            raise ValueError(f"invalid retention lane {lane}")
+        returning = model.steps[0].loop_pass == 2
+        if self._live[lane] != (key if returning else None):
+            raise ValueError(f"visit {index} chunk {key} conflicts with lane {lane} holding {self._live[lane]}")
+        ids = int(bool(view.config.mtp_levels)) * (1 if model.is_first_rank else 2)
+        if len(inputs) != 1 + ids + int(visit.seed is not None) + int(visit.gate_input):
+            raise ValueError(f"unexpected {len(inputs)} inputs for {visit}")
+        if returning:
+            for src, dst in zip(self._saved[lane], self._retained):
+                ttnn.copy(src, dst)
+        elif visit.gate_input:
+            ttnn.copy(inputs[-1], model.visit_gate)
+        record = key + ((provided_levels,) if ids == 2 else ())
+        metadata = view._meta_words_dev(record) if view.config.use_trace else None
+        out = view.prefill_chunk(
+            inputs[0],
+            caches,
+            *key,
+            metadata_msg=metadata,
+            provided_levels=provided_levels,
+            mtp_tokens=inputs[1] if ids == 1 else None,
+            mtp_id_segments=tuple(inputs[1:3]) if ids == 2 else (),
+            indexer_indices=inputs[1 + ids] if visit.seed is not None else None,
+        )
+        if returning:
+            self._live[lane] = None
+        elif self._retained:
+            for src, dst in zip(self._retained, self._saved[lane]):
+                ttnn.copy(src, dst)
+            self._live[lane] = key
+        if out is None:
+            return []
+        segments = out if isinstance(out, list) else [out]
+        if view.forwards_indexer_indices:
+            segments.append(view.outbound_indexer_indices)
+        if model.successor.gate_input:
+            segments.append(model.visit_gate)
+        return segments
 
     def _warm_chunk_kwargs(self) -> dict:
         """The eager warm-up chunk of a receiving stage takes a zero loop handoff."""

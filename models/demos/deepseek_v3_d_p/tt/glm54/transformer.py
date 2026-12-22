@@ -35,7 +35,7 @@ from models.demos.deepseek_v3_d_p.tt.glm54.damp_gate import TtDampGate
 from models.demos.deepseek_v3_d_p.tt.glm54.mla import TtGlm54LoopMLA
 from models.demos.deepseek_v3_d_p.tt.glm54.sliding_window_cache import SlidingWindowCache
 from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import loop_pass2_layers, pass1_index_set
-from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import PresendStep
+from models.demos.deepseek_v3_d_p.tt.mla.sparse_kv_dispatch import SAME_CHUNK_NEXT_LAYER, PresendStep
 from models.demos.deepseek_v3_d_p.tt.tt_prefill_transformer import TtPrefillTransformer
 
 
@@ -64,12 +64,16 @@ class TtGlm54Transformer(TtPrefillTransformer):
         is_chunked: bool = False,
         first_layer_idx: int = 0,
         loop_passes: Optional[tuple] = None,
+        split_loop: bool = False,
         **kwargs,
     ):
         # A stage running only passes >= 2 (G2) builds its loop layers as 'shared' layers: it runs no indexer and takes
         # pass 1's top-k sets instead (A5), so its blocks see the stage's full/shared map. Pass 1's top-k sets are
         # numbered by the model's own map (pass1_index_set), so keep it too.
         self._loop_passes = None if loop_passes is None else tuple(loop_passes)
+        self._split_loop = split_loop
+        self.visit_gate = None
+        self.visit = self.successor = None
         self.sliding_window_cache: SlidingWindowCache | None = None
         self._model_config = config
         config = stage_config(config, self._loop_passes)
@@ -98,9 +102,12 @@ class TtGlm54Transformer(TtPrefillTransformer):
         # can alias scratch the next full layer reuses); pass 2 injects them into every layer of that reuse group;
         # the loop handoff sends them G1 -> G2 (tt.loop_handoff), so G2 receives straight into them.
         self.loop_index_sets = []
-        if self.loop_gates:
-            mla = self.layers[max(config.loop_first_layer, first_layer_idx) - first_layer_idx].mla
-            num_sets = pass1_index_set(self._model_config, config.loop_last_layer) + 1
+        if self.loop_gates or self._pass2_layers:
+            first = max(config.loop_first_layer, first_layer_idx)
+            last = min(config.loop_last_layer, first_layer_idx + self.num_layers - 1)
+            mla = self.layers[first - first_layer_idx].mla
+            self._first_set = pass1_index_set(self._model_config, first)
+            num_sets = pass1_index_set(self._model_config, last) - self._first_set + 1
             spec = ttnn.TensorSpec(
                 shape=ttnn.Shape(list(mla.indexer_indices_shape())),
                 dtype=ttnn.uint32,
@@ -116,9 +123,16 @@ class TtGlm54Transformer(TtPrefillTransformer):
         return self.sliding_window_cache
 
     def _layer_mla_cls(self, layer_idx: int):
-        if layer_idx not in self._pass2_layers:
-            return super()._layer_mla_cls(layer_idx)
-        return functools.partial(TtGlm54LoopMLA, get_sliding_window_cache=self._get_sliding_window_cache)
+        cls = super()._layer_mla_cls(layer_idx)
+        if layer_idx in self._pass2_layers:
+            cls = functools.partial(TtGlm54LoopMLA, get_sliding_window_cache=self._get_sliding_window_cache)
+        if (
+            self._split_loop
+            and layer_idx + 1 == self.first_layer_idx + self.num_layers
+            and super().forwards_indexer_indices
+        ):
+            cls = functools.partial(cls, remote_shared_successor=True)
+        return cls
 
     def _build_schedule(self, config, state_dict: dict, num_links: int, tp_topology, tp_axis: int):
         """(steps, gates): the blocks' execution order as ``LoopStep``s and the damp gates, ``{loop pass: gate}``.
@@ -130,7 +144,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
         pass input x_{k-1} and the pass output h_k (A1c); its weights are ``state_dict["loop_gates"][k - 1]``
         (``synthetic_gates`` form), always host tensors.
 
-        An instance holds the whole loop or none of it, and runs a contiguous run of its passes (``loop_passes``):
+        Unless a visit plan partitions the loop, an instance runs a contiguous run of whole passes (``loop_passes``):
         a pipeline stage holds whole loop passes (GLM-5.4: G1 pass 1, G2 pass 2). Prelude layers need pass 1 to
         follow on the same instance, coda layers the last pass to precede them.
         """
@@ -143,7 +157,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 raise ValueError(f"layers {first}..{end - 1} hold no loop layer to run passes {self._loop_passes} of")
             return plain, {}
         loop_first, loop_last = config.loop_first_layer, config.loop_last_layer
-        if not (first <= loop_first and loop_last < end):
+        if self._split_loop and self._loop_passes != (1, 2):
+            raise ValueError("a split loop owner must run both passes")
+        if not self._split_loop and not (first <= loop_first and loop_last < end):
             raise NotImplementedError(
                 f"layers {first}..{end - 1} hold part of the loop {loop_first}..{loop_last}; an instance runs the "
                 "whole loop or none of it"
@@ -158,7 +174,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
         if self.kv_only_last_layer and loop_last == end - 1:
             raise ValueError("a kv-only last layer cannot be a loop layer: its pass-1 output feeds pass 2")
         gate_weights = state_dict.get("loop_gates")
-        if gate_weights is None or len(gate_weights) != count:
+        owns_gates = first <= loop_last < end
+        if owns_gates and (gate_weights is None or len(gate_weights) != count):
             raise ValueError(
                 f"the loop runs {count} passes, so state_dict['loop_gates'] needs {count} gate weight "
                 f"dicts, got {None if gate_weights is None else len(gate_weights)}"
@@ -166,7 +183,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
         steps = [
             s
             for s in loop_schedule(config.num_hidden_layers, loop_first, loop_last, count)
-            if (s.loop_pass in passes if s.loop_pass else first <= s.layer < end)
+            if (not s.loop_pass or s.loop_pass in passes)
+            and (owns_gates if s.kind == "gate" else first <= s.layer < end)
         ]
         gates = {
             k: TtDampGate(
@@ -178,6 +196,7 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 topology=tp_topology,
             )
             for k in passes
+            if owns_gates
         }
         logger.info(
             f"GLM-5.4 loop: layers {loop_first}..{loop_last} x{count}, this instance runs passes {passes}, "
@@ -203,11 +222,15 @@ class TtGlm54Transformer(TtPrefillTransformer):
 
     @property
     def receives_indexer_indices(self) -> bool:
+        if self.visit is not None:
+            return self.visit.seed is not None
         # A loop pass-2 stage receives its top-k in the loop handoff, not as one inherited set.
         return super().receives_indexer_indices and not self.receives_loop_handoff
 
     @property
     def forwards_indexer_indices(self) -> bool:
+        if self.visit is not None:
+            return self.successor is not None and self.successor.seed is not None
         # A stage sending the loop handoff sends its top-k sets there.
         return super().forwards_indexer_indices and not self.sends_loop_handoff
 
@@ -230,7 +253,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
         reuse = self.indexer_types is not None
         if reuse:
             assert (
-                self.indexer_types[self.first_layer_idx] == "full"
+                self.steps[0].loop_pass == 2
+                or self.indexer_types[self.first_layer_idx] == "full"
                 or seed_indexer_indices is not None
                 or self.receives_loop_handoff  # its loop layers take the received sets (self.loop_index_sets)
             ), (
@@ -239,7 +263,10 @@ class TtGlm54Transformer(TtPrefillTransformer):
             )
         indexer_indices = seed_indexer_indices if reuse else None
         # The input of the loop pass in flight (x_{k-1}), held for that pass's gate.
-        pass_input = None
+        pass_input = self.visit_gate
+        if self.visit is not None and self.steps[0].loop_pass == 1 and seed_indexer_indices is not None:
+            # This stage starts mid-group. The upstream full layer will not run again on pass 2.
+            ttnn.copy(seed_indexer_indices, self.loop_index_sets[0])
         # Local to this forward (and thus to one trace body). Never keep a
         # prepared bit on the model across chunks, slots, or aborted calls.
         prepared = False
@@ -249,6 +276,9 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 name = f"gate{step.loop_pass}"
                 signpost(f"forward_{name}_start")
                 h = self.loop_gates[step.loop_pass](pass_input, h)
+                if step.loop_pass == 1 and self.visit is not None:
+                    # Only the gate owner needs x1 on its return visit.
+                    ttnn.copy(h, self.visit_gate)
                 pass_input = None
                 signpost(f"forward_{name}_end")
                 if intermediates is not None:
@@ -257,6 +287,8 @@ class TtGlm54Transformer(TtPrefillTransformer):
                 continue
             i = step.layer - self.first_layer_idx
             layer = self.layers[i]
+            if self.visit is not None and step.loop_pass == 1 and step.layer == self._model_config.loop_first_layer:
+                ttnn.copy(h, self.visit_gate)
             if step.loop_pass and pass_input is None:  # first block of a loop pass
                 pass_input = h
             # A later loop pass reruns the pass-1 block (shared weights) and names its output by pass.
@@ -276,12 +308,16 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     rope_tensors,
                     kvpe_cache,
                     cache_layer_idx=i,
-                    indexer_indices=self.loop_index_sets[index_set],
+                    indexer_indices=self.loop_index_sets[index_set - self._first_set],
                     attention=functools.partial(
                         layer.mla.pass2_attention,
                         index_set=index_set,
                         writer_metadata=writer_metadata,
                         window_prepared=prepared,
+                        visit_start=k == 0,
+                        visit_end=self.visit is not None
+                        and k + 1 == len(self.steps)
+                        and step.layer < self._model_config.loop_last_layer,
                         prepare_next=prepare_next,
                     ),
                     # A later loop pass acks under its own id, never under the pass-1 layer's (pass_schedule).
@@ -299,12 +335,14 @@ class TtGlm54Transformer(TtPrefillTransformer):
                     cache_layer_idx=i,
                     indexer_indices=indexer_indices if (reuse and mode == "shared") else None,
                     return_indexer_indices=reuse,
+                    next_step=None if self.visit is not None and k + 1 == len(self.steps) else SAME_CHUNK_NEXT_LAYER,
                     **kw,
                 )
                 if reuse:
                     h, _, new_idx = ret
                     if mode == "full" and step.loop_pass == 1:
-                        ttnn.copy(new_idx, self.loop_index_sets[pass1_index_set(self._model_config, step.layer)])
+                        group = pass1_index_set(self._model_config, step.layer) - self._first_set
+                        ttnn.copy(new_idx, self.loop_index_sets[group])
                     if mode == "full":
                         # As TtPrefillTransformer._run_layers: keep the full layer's indices alive through every shared
                         # consumer, never deallocated here (they can alias persistent scratch).

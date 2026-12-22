@@ -74,7 +74,10 @@ class GLM54Adapter(GLM53Adapter):
         from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm54RuntimeConfig
 
         config = TtGlm54RuntimeConfig.extend(
-            runtime_config, loop_passes=params.loop_passes, loop_gates=self.loop_gate_weights(hf_config)
+            runtime_config,
+            loop_passes=params.loop_passes,
+            loop_gates=self.loop_gate_weights(hf_config),
+            visit_plan=params.visit_plan,
         )
         return TtGlm54Runtime(mesh_device=mesh_device, hf_config=hf_config, state_dict={}, config=config)
 

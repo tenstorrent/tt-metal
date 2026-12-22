@@ -143,6 +143,8 @@ class TtGlm54LoopMLA(ttMLA):
         next_step=None,
         writer_metadata=None,
         window_prepared: bool = False,
+        visit_start: bool = False,
+        visit_end: bool = False,
         prepare_next: bool = False,
         **_,
     ):
@@ -189,10 +191,10 @@ class TtGlm54LoopMLA(ttMLA):
             ttnn.deallocate(value)
 
         # The window part of the index list depends only on the chunk, the joint list and its dispatch plan only on the
-        # chunk and the pass-1 top-k set. The loop's first layer starts the chunk (dropping the held joint list); a
+        # chunk and the pass-1 top-k set. Each visit starts a chunk (dropping the held joint list); a
         # layer whose top-k set has no held joint list builds it (and drops the planner's cached plan and any pass-1
         # pre-send record); the set's other layers reuse both (the plan through the planner's address-keyed cache).
-        if self.layer_idx == self.config.loop_first_layer:
+        if visit_start or self.layer_idx == self.config.loop_first_layer:
             index.start_chunk(metadata[1], metadata[2])
         joint, built = index.joint_for(index_set, indices)
         if built:
@@ -225,10 +227,13 @@ class TtGlm54LoopMLA(ttMLA):
         )
         # Only a scheduled successor can consume a prepared workspace. The
         # first restore, last save and standalone calls stay serial.
-        overlap = prepare_next and self._sliding_window_cache.overlap
+        # A cut between groups uses the history-only grid as in the unsplit loop. Save
+        # the current layer, but leave the next owner's restore to its own visit.
+        history_only = visit_end and not (self._remote_shared_successor and self._dispatch.presend)
+        overlap = (prepare_next or history_only) and self._sliding_window_cache.overlap
         if overlap:
             prefetch = _HistoryPrefetch(
-                lambda: self._sliding_window_cache.save(metadata, local_layer, prepare_next=True), prefetch
+                lambda: self._sliding_window_cache.save(metadata, local_layer, prepare_next=prepare_next), prefetch
             )
         out = self._finish_sparse_chunked_attn(
             tt_q=tt_q,

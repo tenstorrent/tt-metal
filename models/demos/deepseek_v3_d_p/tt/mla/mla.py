@@ -657,6 +657,7 @@ class ttMLA:
         sparse_mla_overlap_profile: Optional[str] = None,
         tp_shard_kv: Optional[bool] = None,
         use_fused_rmsnorm: bool = False,
+        remote_shared_successor: bool = False,
     ):
         # DSA indexer weights (v3.2 / GLM): extract NON-mutating, so the caller's state_dict survives
         # repeated construction / cache build+load (the old pop() emptied it on the first pass). Dense
@@ -1082,7 +1083,7 @@ class ttMLA:
         )
         if (
             self._sparse_kv_gather_spec is not None
-            and (own_is_shared or next_is_shared or own_is_full)
+            and (own_is_shared or next_is_shared or own_is_full or remote_shared_successor)
             and sparse_kv_dispatch_supported(mesh_device, dispatch_stripe_chunk, self.max_seq_len, self.ccl_num_links)
         ):
             self._dispatch = self.tt_ccl.get_sparse_kv_dispatch_planner(self.ccl_num_links)
@@ -1127,12 +1128,15 @@ class ttMLA:
         # A kv_only successor (next_kv_only) fills its cache and stops before attention, so it reads nothing.
         # In a packed forward a shared layer also sends its own next chunk's prefix (PresendStep).
         self._dispatch_next_layer = self._dispatch is not None and next_is_shared
+        # GLM-5.4 visits keep the unsplit attention grid at a pipeline cut. Split-K
+        # reduction order depends on grid size. No prefix is sent to a remote cache slot.
+        self._remote_shared_successor = self._dispatch is not None and remote_shared_successor
         self._dispatch_own_layer = self._dispatch is not None and own_is_shared
         if self._sparse_kv_gather_spec is not None:
             self.tt_ccl.reserve_mla_sparse_kv_gather_rows(
                 **self._sparse_kv_gather_spec, rows=self._sparse_kv_gather_rows()
             )
-        if self._dispatch_next_layer or self._dispatch_own_layer:
+        if self._dispatch_next_layer or self._dispatch_own_layer or self._remote_shared_successor:
             self._dispatch_prefetch_manager = self._dispatch.prefetch_manager(self.indexer_indices_shape()[2])
             # Its sub-devices: attention (0) and the dispatch (1), on these cores.
             self._attention_cores, self._dispatch_cores = self._dispatch.grids(self.indexer_indices_shape()[2])
@@ -3984,7 +3988,13 @@ class ttMLA:
         if self._sdpa_out_slot is not None:
             assert out_mem.buffer_type == ttnn.BufferType.L1, "reserved an L1 output slot for a DRAM output"
             self._release_sdpa_out_slot()  # sparse_sdpa's output takes it (see _reserve_attention_l1)
-        out = attention() if prefetch is None else self._beside_prefetch(prefetch, attention)
+        if prefetch is not None:
+            out = self._beside_prefetch(prefetch, attention)
+        elif self._remote_shared_successor and self._dispatch.presend:
+            with self._sub_device_manager(self._dispatch_prefetch_manager):
+                out = attention()
+        else:
+            out = attention()
         if q_rm is not q:  # the caller owns q
             ttnn.deallocate(q_rm)
         if idx is not indices:

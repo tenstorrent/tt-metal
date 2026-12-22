@@ -17,7 +17,7 @@ class LayerCompletionLayout:
 
 
 def layer_completion_layout(
-    layer_split: list, rank: int, *, kv_slot_layer_ids=None, extra_layers: int = 0, pass_schedule=None
+    layer_split: list, rank: int, *, kv_slot_layer_ids=None, extra_layers: int = 0, pass_schedule=None, visit_plan=None
 ) -> LayerCompletionLayout:
     """`layer_split` is compute_layer_split's [(first_layer, count)] per rank; `kv_slot_layer_ids`
     the global layers that write KV (None: every layer); `extra_layers` the rows the last rank
@@ -31,7 +31,8 @@ def layer_completion_layout(
     if pass_schedule is not None:
         assert kv_slot_layer_ids is None, "a looped model acks every pass position"
         extra_ids = list(range(pass_schedule.num_layers, pass_schedule.num_layers + extra_layers))
-        my_ids = pass_schedule.ack_ids(first_layer_idx, num_my_layers) + (extra_ids if last_rank else [])
+        ids = visit_plan.ack_ids(rank) if visit_plan else pass_schedule.ack_ids(first_layer_idx, num_my_layers)
+        my_ids = ids + (extra_ids if last_rank else [])
         overlap = set(extra_ids) & {pass_schedule.ack_id(p) for p in range(len(pass_schedule))}
         assert not overlap, f"extra rows {sorted(overlap)} collide with loop pass ack ids"
         return LayerCompletionLayout(

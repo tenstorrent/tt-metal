@@ -41,6 +41,7 @@ if TYPE_CHECKING:
     from transformers.configuration_utils import PretrainedConfig
 
     import ttnn
+    from models.demos.common.prefill.runners.visit_plan import VisitPlan
 
 
 @dataclass(frozen=True)
@@ -96,6 +97,7 @@ class PrefillRunParams:
     # A looped model (pipeline_schedule() not None): the loop passes this rank runs its loop layers in, from the
     # rank's position range (PassSchedule.rank_slice). None for a model without a loop.
     loop_passes: Optional[tuple] = None
+    visit_plan: Optional[VisitPlan] = None
     # Most media refs per forward in the first rank's H2D metadata, PREFILL_MEDIA_MAX_REFS; 0 = no media.
     media_max_refs: int = 0
     # Sparse indexer keys only. None preserves the adapter's default, independently of the primary KV cache.

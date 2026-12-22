@@ -159,9 +159,21 @@ def _stage(monkeypatch, first, n, loop_passes, **kw):
     t = tpt.TtGlm54Transformer.__new__(tpt.TtGlm54Transformer)
     t.first_layer_idx, t.num_layers, t.kv_only_last_layer = first, n, kw.get("kv_only_last_layer", False)
     t._loop_passes = loop_passes
+    t._split_loop = kw.get("split_loop", False)
     t.mesh_device = None
     steps, gates = t._build_schedule(glm_5_4_hf_config(), {"loop_gates": ["gate1", "gate2"]}, 1, None, 1)
     return steps, {k: g.weights for k, g in gates.items()}
+
+
+def test_partial_loop_owns_each_block_once_and_both_gates_on_the_last_owner(monkeypatch):
+    steps, gates = _stage(monkeypatch, 33, 7, (1, 2), split_loop=True)
+    assert not gates
+    assert steps == [LoopStep("layer", k, i) for k in (1, 2) for i in range(33, 40)]
+    steps, gates = _stage(monkeypatch, 40, 38, (1, 2), split_loop=True)
+    assert gates == {1: "gate1", 2: "gate2"}
+    assert steps[14] == LoopStep("gate", 1)
+    assert steps[29] == LoopStep("gate", 2)
+    assert steps[30:] == [LoopStep("layer", 0, i) for i in range(54, 78)]
 
 
 def test_transformer_runs_each_stage_and_its_gate(monkeypatch):
