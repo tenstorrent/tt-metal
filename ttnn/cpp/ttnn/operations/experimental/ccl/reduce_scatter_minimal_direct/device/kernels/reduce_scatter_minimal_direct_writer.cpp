@@ -45,14 +45,14 @@ void kernel_main() {
     const uint32_t chunk_count = get_arg(args::chunk_count);
     const uint32_t tile_start = get_arg(args::tile_start);
     const uint32_t tile_count = get_arg(args::tile_count);
-    const address_t gen_addr = GlobalSemaphore(global_sem::writer_gen).address();  // private invocation counter
+    GlobalSemaphore gen(global_sem::writer_gen);  // private invocation counter
     // Arrival counters of even and odd invocations, same addresses on every peer.
     const address_t arrival_sems[2] = {
         GlobalSemaphore(global_sem::arrival_even).address(), GlobalSemaphore(global_sem::arrival_odd).address()};
     const uint8_t peer_core_x = get_arg(args::peer_core_x);  // mirror core (deterministic placement)
     const uint8_t peer_core_y = get_arg(args::peer_core_y);
     const uint32_t staging_shard_id = get_arg(args::staging_shard_id);  // the mirror core's shard (aliased path)
-    const address_t init_sem = GlobalSemaphore(global_sem::init_sync).address();
+    GlobalSemaphore init_sem(global_sem::init_sync);
     const uint8_t fwd_mcast_range = static_cast<uint8_t>(get_arg(args::fwd_mcast_range));
     const uint8_t bwd_mcast_range = static_cast<uint8_t>(get_arg(args::bwd_mcast_range));
     // Per-destination route, in send order (shared order with the reader's send DFB production).
@@ -71,8 +71,7 @@ void kernel_main() {
     DataflowBuffer send_dfb(dfb::send);
     DataflowBuffer out_dfb(dfb::out);
 
-    auto* gen_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gen_addr);
-    const uint32_t invocation = *gen_ptr;
+    const uint32_t invocation = gen.value();
     // Same parity the peers' readers (and reducers) will use for this invocation -- see the reader's
     // parity note. Every peer runs the identical chunk partition, so our local chunk index k is also the
     // destination's, and the only per-destination term is which block of its group we own.
@@ -113,7 +112,7 @@ void kernel_main() {
 
     if constexpr (needs_init_sync) {
         auto init_pkt = PacketHeaderPool::allocate_header(1);
-        const uint64_t init_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, init_sem, 0);
+        const uint64_t init_noc_addr = safe_get_noc_addr(peer_core_x, peer_core_y, init_sem.address(), 0);
         if constexpr (std::is_base_of_v<tt::tt_fabric::HybridMeshPacketHeader, PACKET_HEADER_TYPE>) {
             // 2D: a multicast would need fabric_set_mcast_route (a mcast START node plus per-direction hop
             // counts), and on a torus it is not obvious the wrap is even expressible. The barrier is one
@@ -154,8 +153,7 @@ void kernel_main() {
                 noc.async_writes_flushed();
             }
         }
-        // Free function: init_sem arrives as a GlobalSemaphore address. See the reader's note.
-        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(init_sem), (invocation + 1) * num_dests);
+        init_sem.wait_min((invocation + 1) * num_dests);
     }
 
     for (uint32_t dst = 0; dst < num_dests; ++dst) {
@@ -240,7 +238,7 @@ void kernel_main() {
             tiles_done += tiles_in_chunk;
         }
     }
-    noc_semaphore_set(gen_ptr, invocation + 1);
+    gen.set(invocation + 1);
 
     fabric_connection.close_start();
 

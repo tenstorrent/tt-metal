@@ -378,7 +378,7 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_program_spe
             .unique_id = INVOCATION_DFB,
             .entry_size = tt::tt_metal::experimental::get_device_properties(*mesh_device).node_local_mem_alignment(),
             .num_entries = 1,
-            .data_format_metadata = tt::DataFormat::UInt32},
+            .data_format_metadata = tt::DataFormat::RawUInt32},
         // On the aliased path the reduce DFB IS this core's staging shard, so it is backed by the staging buffer
         DataflowBufferSpec{
             .unique_id = REDUCE_DFB,

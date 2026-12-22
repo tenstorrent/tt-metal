@@ -55,11 +55,11 @@ void kernel_main() {
     const uint32_t chunk_count = get_arg(args::chunk_count);
     const uint32_t tile_start = get_arg(args::tile_start);
     const uint32_t tile_count = get_arg(args::tile_count);
-    const address_t gen_addr = GlobalSemaphore(global_sem::reader_gen).address();  // private invocation counter
+    GlobalSemaphore gen(global_sem::reader_gen);  // private invocation counter
     // Arrival counters of even and odd invocations (never reset -- see the parity note above). Followed by
     // the send-order destination slice list, shared with the writer.
-    const address_t arrival_sems[2] = {
-        GlobalSemaphore(global_sem::arrival_even).address(), GlobalSemaphore(global_sem::arrival_odd).address()};
+    GlobalSemaphore arrival_sems[2] = {
+        GlobalSemaphore(global_sem::arrival_even), GlobalSemaphore(global_sem::arrival_odd)};
     const auto dest_slices = get_arg(args::dest_slices);
 
     auto input_acc = TensorAccessor(tensor::input);  // tiled (page = tile_bytes)
@@ -69,8 +69,7 @@ void kernel_main() {
     DataflowBuffer reduce_dfb(dfb::reduce);
     DataflowBuffer invocation_dfb(dfb::invocation);
 
-    auto* gen_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(gen_addr);
-    const uint32_t invocation = *gen_ptr;
+    const uint32_t invocation = gen.value();
     invocation_dfb.reserve_back(1);
     *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(invocation_dfb.get_write_ptr()) = invocation;
     invocation_dfb.push_back(1);
@@ -136,10 +135,7 @@ void kernel_main() {
             if (k == 0) {
                 // Every remote contribution to our own slice has landed (whole tile range, all chunks): the
                 // parity's counter holds num_dests per invocation of that parity up to this one.
-                // Free function because these arrive as GlobalSemaphore addresses; Semaphore<> takes a
-                // program-scoped id. Allocating these program-scoped instead would allow the typed API.
-                auto* sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(arrival_sems[invocation & 1u]);
-                noc_semaphore_wait_min(sem, ((invocation >> 1) + 1) * num_dests);
+                arrival_sems[invocation & 1u].wait_min(((invocation >> 1) + 1) * num_dests);
             }
 
             // blocks 1..N-1: the remote contributions. On the aliased path the senders already wrote them
@@ -170,5 +166,5 @@ void kernel_main() {
         }
     }
 
-    noc_semaphore_set(gen_ptr, invocation + 1);
+    gen.set(invocation + 1);
 }
