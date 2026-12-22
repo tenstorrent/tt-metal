@@ -1,3 +1,7 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+#
+# SPDX-License-Identifier: Apache-2.0
+
 import pytest
 import torch
 
@@ -33,3 +37,12 @@ def test_unary_backward_golden_accepts_public_keywords(op_name, value, kwargs):
     expected = golden(grad, input_tensor, **kwargs)
     result = golden(grad_tensor=grad, input_tensor=input_tensor, **kwargs)
     assert torch.equal(result[0], expected[0])
+
+
+@pytest.mark.parametrize("op_name", ["clamp_bw", "clip_bw"])
+def test_clamp_golden_accepts_public_bounds(op_name):
+    grad = torch.tensor([1.0, 2.0, 3.0])
+    input_tensor = torch.tensor([-1.0, 0.5, 2.0])
+    golden = ttnn.get_golden_function(getattr(ttnn, op_name))
+    (result,) = golden(grad_tensor=grad, input_tensor=input_tensor, min=0.0, max=1.0)
+    torch.testing.assert_close(result, torch.tensor([0.0, 2.0, 0.0]))
