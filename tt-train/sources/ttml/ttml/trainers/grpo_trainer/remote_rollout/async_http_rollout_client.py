@@ -106,6 +106,7 @@ class AsyncHttpRolloutClient:
         self._max_completion_length = max_completion_length
 
         self._initial_pushed: bool = False
+        self._prompt_cursor: int = 0
         self._queue: "queue.Queue[Optional[ScoredRolloutBatch]]" = queue.Queue(maxsize=rollout_queue_capacity)
         self._slots = threading.Semaphore(rollout_queue_capacity)
         self._stop_event = threading.Event()
@@ -151,13 +152,20 @@ class AsyncHttpRolloutClient:
         )
         self._producer_thread.start()
 
+    def get_state_dict(self) -> Dict[str, Any]:
+        return {"prompt_cursor": int(self._prompt_cursor)}
+
+    def set_state_dict(self, state: Dict[str, Any]) -> None:
+        self._prompt_cursor = int(state.get("prompt_cursor", 0))
+        self._initial_pushed = False
+
     def _produce_loop(self) -> None:
         n = self._batch_prompts
         num_prompts = len(self._prompts)
         if num_prompts < n:
             self._queue.put(None)
             return
-        cursor = 0
+        cursor = int(self._prompt_cursor) % num_prompts
         try:
             while not self._stop_event.is_set():
                 if not self._slots.acquire(timeout=_POLL_INTERVAL_S):
@@ -171,6 +179,7 @@ class AsyncHttpRolloutClient:
                 if start + n > num_prompts:
                     start = 0
                     cursor = n % num_prompts
+                self._prompt_cursor = cursor
                 prompts = [list(p) for p in self._prompts[start : start + n]]
                 extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
 
