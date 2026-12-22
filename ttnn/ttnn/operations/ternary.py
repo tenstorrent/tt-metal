@@ -63,8 +63,10 @@ def _golden_function_mac(
     import torch
 
     if value1 is not None:
-        input_tensor_b, input_tensor_c = value1, value2
-    elif value is not None:
+        input_tensor_b = value1
+    if value2 is not None:
+        input_tensor_c = value2
+    if value is not None:
         if input_tensor_b is None:
             input_tensor_b = value
         else:
