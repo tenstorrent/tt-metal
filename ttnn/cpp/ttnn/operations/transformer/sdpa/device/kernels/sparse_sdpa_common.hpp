@@ -96,12 +96,6 @@ constexpr uint32_t packed_kv_payload_bytes(uint32_t k_dim, uint32_t latent_width
     return latent_width + scaled_kv_scale_bytes(latent_width) + (k_dim - latent_width) * sizeof(uint16_t);
 }
 
-namespace bfp4 {
-constexpr uint32_t EXP_BYTES = 32;
-constexpr uint32_t DATA_BYTES = 256;
-constexpr uint32_t ROW_BYTES = 2 * EXP_BYTES + DATA_BYTES;
-}  // namespace bfp4
-
 // Reader -> writer dual-NoC gather request. scale_dst_l1 is used only by a scaled-KV request.
 namespace gather_request {
 enum Kind : uint32_t { K, LAST_K, Q, EMPTY_HEAD };

@@ -12,6 +12,7 @@
 #include "api/tile_constants.h"
 #include "ttnn/cpp/ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
 
+#include "ttnn/operations/common/shared_with_host/bfp4_row.hpp"
 #include "block_cyclic_remap.hpp"  // tt::block_cyclic::logical_to_physical_page (invP remap, rows)
 
 namespace sparse_sdpa {
@@ -284,8 +285,8 @@ FORCE_INLINE void noc_async_read_barrier_with_trid_no_poll(uint32_t trid) {
 FORCE_INLINE void compiler_barrier() { asm volatile("" ::: "memory"); }
 #ifdef SPARSE_SDPA_ROW_BFP4
 namespace bfp4 {
+using namespace bfp4_row;
 constexpr uint32_t CHUNK = SPARSE_SDPA_ROW_BFP4;
-constexpr uint32_t BF16_BYTES = 4 * DATA_BYTES;
 constexpr uint32_t RECORD_OFFSET = BF16_BYTES - ROW_BYTES;
 
 // Only needed for picks preceding the last window pick's chunk boundary. Put the packed
@@ -300,13 +301,13 @@ __attribute__((noinline)) void expand_row(uint32_t dst) {
     for (uint32_t g = 0; g < EXP_BYTES; ++g) {
         // BF16 encoding of m * 2^(e-129), for m in [0, 7]. The unpacker flushes denormals.
         const uint32_t e = exps[g];
-        for (uint32_t j = 0; j < 8; ++j) {
-            const uint32_t pair = bytes[2 * EXP_BYTES + 8 * g + j];
+        for (uint32_t j = 0; j < GROUP_BYTES; ++j) {
+            const uint32_t pair = bytes[DATA_OFFSET + GROUP_BYTES * g + j];
             for (uint32_t i = 0; i < 2; ++i) {
                 const uint32_t v = pair >> (4 * i);
                 const uint32_t m = v & 7;
                 const uint32_t shift = m >= 4 ? 0 : m >= 2 ? 1 : 2;
-                out[16 * g + 2 * j + i] =
+                out[GROUP_SIZE * g + 2 * j + i] =
                     m && e > shift ? ((v & 8) << 12) | ((e - shift) << 7) | (((m << shift) & 3) << 5) : 0;
             }
         }
@@ -352,7 +353,7 @@ FORCE_INLINE void gather(
         if (packed) {
             // Select the exponent copy matching the destination's 64-byte phase.
             noc_async_read(src + (p & 1) * EXP_BYTES, block + p * EXP_BYTES, EXP_BYTES);
-            noc_async_read(src + 2 * EXP_BYTES, block + CHUNK * EXP_BYTES + p * DATA_BYTES, DATA_BYTES);
+            noc_async_read(src + DATA_OFFSET, block + CHUNK * EXP_BYTES + p * DATA_BYTES, DATA_BYTES);
         } else {
             noc_async_read(src, dst + p * BF16_BYTES + RECORD_OFFSET, ROW_BYTES);
         }

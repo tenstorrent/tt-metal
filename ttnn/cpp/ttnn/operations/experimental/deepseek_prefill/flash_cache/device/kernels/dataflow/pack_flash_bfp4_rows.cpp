@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/operations/common/shared_with_host/bfp4_row.hpp"
 #include <algorithm>
 
 namespace {
@@ -22,40 +23,42 @@ inline uint32_t nibble(uint32_t bits, uint32_t shared) {
 }
 
 inline void pack_row(uint32_t src, uint32_t dst) {
+    using namespace bfp4_row;
     auto* values = reinterpret_cast<volatile tt_l1_ptr uint16_t*>(src);
     auto* record = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(dst);
-    for (uint32_t group = 0; group < 32; ++group) {
+    for (uint32_t group = 0; group < EXP_BYTES; ++group) {
         uint32_t peak = 0;
-        for (uint32_t j = 0; j < 16; ++j) {
-            peak = std::max<uint32_t>(peak, values[16 * group + j] & 0x7fff);
+        for (uint32_t j = 0; j < GROUP_SIZE; ++j) {
+            peak = std::max<uint32_t>(peak, values[GROUP_SIZE * group + j] & 0x7fff);
         }
         const uint32_t shared = peak >> 7;
         record[group] = shared;
-        record[group + 32] = shared;
-        for (uint32_t j = 0; j < 8; ++j) {
-            const uint32_t index = 16 * group + 2 * j;
+        record[group + EXP_BYTES] = shared;
+        for (uint32_t j = 0; j < GROUP_BYTES; ++j) {
+            const uint32_t index = GROUP_SIZE * group + 2 * j;
             const auto lo = nibble(values[index], shared);
             const auto hi = nibble(values[index + 1], shared);
-            record[64 + 8 * group + j] = lo | (hi << 4);
+            record[DATA_OFFSET + GROUP_BYTES * group + j] = lo | (hi << 4);
         }
     }
 }
 }  // namespace
 
 void kernel_main() {
+    using namespace bfp4_row;
     constexpr uint32_t lane = get_compile_time_arg_val(0);
     constexpr auto in_args = TensorAccessorArgs<1>();
     constexpr auto out_args = TensorAccessorArgs<in_args.next_compile_time_args_offset()>();
-    const auto input = TensorAccessor(in_args, get_arg_val<uint32_t>(0), 1024);
-    const auto output = TensorAccessor(out_args, get_arg_val<uint32_t>(1), 320);
-    const uint32_t src = ((get_write_ptr(0) + 63) & ~63u) + lane * (1024 + 320);
-    const uint32_t dst = src + 1024;
+    const auto input = TensorAccessor(in_args, get_arg_val<uint32_t>(0), BF16_BYTES);
+    const auto output = TensorAccessor(out_args, get_arg_val<uint32_t>(1), ROW_BYTES);
+    const uint32_t src = ((get_write_ptr(0) + 63) & ~63u) + lane * (BF16_BYTES + ROW_BYTES);
+    const uint32_t dst = src + BF16_BYTES;
     const uint32_t end = get_arg_val<uint32_t>(3);
     for (uint32_t row = get_arg_val<uint32_t>(2); row < end; row += 2) {
-        noc_async_read(input.get_noc_addr(row), src, 1024);
+        noc_async_read(input.get_noc_addr(row), src, BF16_BYTES);
         noc_async_read_barrier();
         pack_row(src, dst);
-        noc_async_write(dst, output.get_noc_addr(row), 320);
+        noc_async_write(dst, output.get_noc_addr(row), ROW_BYTES);
         noc_async_write_barrier();
     }
 }
