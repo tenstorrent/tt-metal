@@ -836,7 +836,9 @@ class _StandIn:
         return tags
 
     def fake_encode_prompt(self, pipe, prompt, *, keyframes=(), references=()):
-        self.prompt_references.append([(r.kind, r.num_latent_frames) for r in references])
+        # The prepared objects themselves: the base hands them over before the VAE encode resolves their geometry
+        # (`_call_ref2va` step 2 before step 3), and `encode_references` then fills these same objects in place.
+        self.prompt_references.append(list(references))
         return "embeds", self.text_tags(references)
 
     @staticmethod
@@ -930,9 +932,11 @@ class _StandIn:
             "latent_channels": AUDIO_CHANNELS,
             "latents_mean": [0.0] * AUDIO_CHANNELS,
             "latents_std": [1.0] * AUDIO_CHANNELS,
-            "decoder_rates": [2, 4, 5, 8, 10],
+            # `audio_sampling_rate` is a read-only property of the base class: the product of these rates (800
+            # samples per latent) times 40 latents/s = 32 kHz, the rate the references above are fabricated at.
+            "decoder_rates": [2, 4, 5, 4, 5],
         }
-        pipe.audio_sampling_rate = self.SAMPLE_RATE
+        assert pipe.audio_sampling_rate == self.SAMPLE_RATE
         pipe.video_shift, pipe.audio_shift = VIDEO_SHIFT, AUDIO_SHIFT
         pipe.mesh_device = types.SimpleNamespace(num_program_cache_entries=lambda: 7)
         pipe.last_seq_len = None
@@ -1095,7 +1099,13 @@ def test_mixin_stand_in_run_with_references():
         stand_in.reset()
         off = base("p", references=refs, c2s={"mode": "off", "return_latents": True}, **canvas)
         assert off.c2s["references"] is None and off.c2s["ref_pool"] is None and off.c2s["mode"] == "off"
-        assert stand_in.prompt_references == [[("image", 1), ("video", 12), ("audio", 0)]]
+        # The conditioner got the prepared list once, in packed order; the VAE encode after it resolved the geometry
+        # of those same objects (12 latent frames for the 48-frame video, 1008 rows per 48x84 frame, 81 / 80 audio
+        # latents for the 2 s soundtrack and file): what the mixin's captured list carries into the stage layouts.
+        assert [[r.kind for r in refs] for refs in stand_in.prompt_references] == [["image", "video", "audio"]]
+        assert [r.num_latent_frames for r in stand_in.prompt_references[0][:2]] == [1, 12]
+        assert [r.num_video_rows for r in stand_in.prompt_references[0]] == [1008, 12 * 1008, 0]
+        assert [r.num_audio_latents for r in stand_in.prompt_references[0]] == [0, 81, 80]
         off_calls = list(stand_in.calls)
         assert [c["condition_rows"] for c in off_calls] == [13 * 1008] and [c["condition_audio_rows"] for c in off_calls] == [2 * (81 + 80)]
         assert stand_in.decodes[-1]["condition_rows"] == 13 * 1008 and stand_in.audio_decodes[-1]["condition_rows"] == 322
@@ -1151,7 +1161,8 @@ def test_pdd_stand_in_hooks():
     pairs: mode off binds blocks 0..7 in order and pre-scales once (= the plain class); the clean plan (4/1/3) binds
     the same blocks in the same order across the three `_denoise` calls (the head index is the forward's own, not
     the stage's loop index) and pre-scales on the first stage only, so the staged run equals the written-out loop
-    with one pre-scale; mode off with references = the null plan bit for bit; `vsa_coarse` is recorded."""
+    with one pre-scale; every `_denoise` call leaves the heads unbound (the plain class's `finally`, recorded as a
+    None after the call's binds); mode off with references = the null plan bit for bit; `vsa_coarse` is recorded."""
     _need_torch()
     _need_ttnn()
     stand_in = _StandIn()
@@ -1173,7 +1184,7 @@ def test_pdd_stand_in_hooks():
         # ---- mode off: blocks 0..7 in order, the pre-scale by the first node sigmas on the one call
         stand_in.reset()
         off = pdd("p", references=refs, c2s={"mode": "off", "return_latents": True}, **canvas)
-        assert stand_in.heads == heads and [c["forwards"] for c in stand_in.calls] == [8]
+        assert stand_in.heads == [*heads, None] and [c["forwards"] for c in stand_in.calls] == [8]
         assert [round(s, 3) for s in stand_in.calls[0]["video_sigmas"]] == [0.999, 0.987, 0.972, 0.951, 0.922, 0.877, 0.799, 0.631, 0.0]
         prepared, augmented, audio_cond, full_rows, audio_rows = stand_in.plain_request(refs)
         assert torch.equal(stand_in.calls[0]["target_in"], full_rows * float(video_nodes[0]))
@@ -1184,14 +1195,16 @@ def test_pdd_stand_in_hooks():
         stand_in.reset()
         null = pdd("p", references=refs, c2s=null_plan, **canvas)
         assert torch.equal(off.video_latents, null.video_latents) and torch.equal(off.audio_latents, null.audio_latents)
-        assert stand_in.heads == heads and null.c2s["vsa_coarse"] is True and null.c2s["num_inference_steps"] == 9
+        assert stand_in.heads == [*heads, None] and null.c2s["vsa_coarse"] is True and null.c2s["num_inference_steps"] == 9
 
         # ---- the clean plan (4/1/3): the head index is the forward's own across the calls; the pre-scale once
         stand_in.reset()
         out = pdd("p", references=refs, c2s=clean, **canvas)
         assert [c["grid"] for c in stand_in.calls] == [(24, 42), (32, 56), (48, 84)]
         assert [c["forwards"] for c in stand_in.calls] == [4, 1, 3]
-        assert stand_in.heads == heads, "every forward must run with its own fused head block, whatever call it is in"
+        # Blocks 0..3, 4, 5..7 across the three calls (the forward's own index), each call unbinding at its end.
+        staged_heads = [*heads[:4], None, heads[4], None, *heads[5:], None]
+        assert stand_in.heads == staged_heads, "every forward must run with its own fused head block, whatever call it is in"
         x, audio, plan, expected_rows, blocks, _ = stand_in.reference(pdd, clean, refs, 9, prescale=True)
         assert torch.equal(out.video_latents, x) and torch.equal(out.audio_latents, audio)
         assert all(torch.equal(c["cond_rows"], e) for c, e in zip(stand_in.calls, expected_rows))
@@ -1202,6 +1215,90 @@ def test_pdd_stand_in_hooks():
         assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows * float(audio_nodes[0]))
         assert out.c2s["vsa_coarse"] is False and all(c["vsa_grid"] is None for c in stand_in.calls)  # no vsa_config on the stand-in
         assert [stage["first_forward"] for stage in out.c2s["stages"]] == [0, 4, 5]
+
+
+def test_first_stage_rows_follow_the_grid_the_base_call_built():
+    """The rows the first `_denoise` call gets, with and without a `start` state, with and without references, for
+    both noise kinds. t2va (the base class, 23/4/3/19 on 24x42 -> 32x56 -> 40x70 -> 48x84): the base call builds
+    the plan's first grid; coupled noise is the DCT crop of the baseline full-grid draw there, fresh noise the base
+    draw at that grid, the audio the baseline's. With a `start` state the base call builds the grid the state is on
+    and `_load_start_state` replaces the draw there, so the crop must be that grid's and not the plan's first (a crop
+    at the first grid raised "start video rows != the drawn rows" once the start was past stage 0, which broke every
+    restart hand-over mode); the restarted request ends on the no-start latents bit for bit. With references (Flash,
+    2/1/3) the base call builds the full grid and the first stage's rows are the crop at the plan's first grid."""
+    _need_torch()
+    _need_ttnn()
+    import tempfile
+
+    stand_in = _StandIn()
+    mod, packing, spectral = stand_in.mod, stand_in.packing, stand_in.spectral
+    frames, audio_latents = _StandIn.FRAMES, _StandIn.AUDIO
+    clean = {"mode": "c2s", "spatial": {"A": SPATIAL[0], "beta": SPATIAL[1]}, "delta": 0.002, "decode": "none", "return_latents": True}
+    canvas = dict(num_frames=124, height=768, width=1344, seed=_StandIn.SEED)
+
+    def rows_at(grid):
+        return (frames * (grid[0] // 2) * (grid[1] // 2), CHANNELS * 4)
+
+    def draw(grid, condition_shapes=()):
+        """What the base draws at this seed on `grid` after the condition draws: `(video_rows, audio_rows)`."""
+        _, video_rows, audio_rows = stand_in.base_mod.draw_request_latents(
+            torch.Generator().manual_seed(_StandIn.SEED), condition_latent_shapes=condition_shapes, latent_channels=CHANNELS,
+            num_latent_frames=frames, latent_height=grid[0], latent_width=grid[1], num_audio_latents=audio_latents,
+            audio_latent_channels=AUDIO_CHANNELS, patch_size=PATCH,
+        )  # fmt: skip
+        return video_rows, audio_rows
+
+    def coupled_crop(full_rows, grid):
+        field = spectral.dct2(packing.unpatchify_video_tokens(full_rows, frames, *FULL_LATENT, CHANNELS, PATCH))
+        return packing.patchify_video_latents(spectral.idct2(field[..., : grid[0], : grid[1]]).to(torch.float32), PATCH)
+
+    with stand_in.patched(), tempfile.TemporaryDirectory() as folder:
+        base = stand_in.make_pipeline(mod.MiniMaxH3C2SPipeline)
+        grids = [(24, 42), (32, 56), (40, 70), (48, 84)]
+        full_rows, audio_rows = draw(FULL_LATENT)
+        for noise in ("coupled", "fresh"):
+            # ---- t2va, no start: one call per stage on the plan's grids, the first one on the first grid's noise
+            stand_in.reset()
+            out = base("p", c2s={**clean, "noise": noise, "dump_states": True}, **canvas)
+            assert [c["grid"] for c in stand_in.calls] == grids and [c["forwards"] for c in stand_in.calls] == [23, 4, 3, 19]
+            assert [tuple(c["target_in"].shape) for c in stand_in.calls] == [rows_at(g) for g in grids]
+            assert [c["condition_rows"] for c in stand_in.calls] == [0] * 4 and [c["condition_audio_rows"] for c in stand_in.calls] == [0] * 4
+            first_rows = coupled_crop(full_rows, grids[0]) if noise == "coupled" else draw(grids[0])[0]
+            assert torch.equal(stand_in.calls[0]["target_in"], first_rows)
+            assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows)  # the baseline's audio, whatever the first grid
+            assert out.c2s["c2s_plan"]["video_noise"].startswith(noise) and out.c2s["start"] is None
+            # ---- the same request restarted from its own state before the expansion into stage 2 (forward 27, on 32x56)
+            written = {w["name"]: w for w in out.save_states(Path(folder) / noise)}
+            before = written["stage02_before"]
+            assert before["grid"] == [32, 56] and before["forward"] == 27 and before["video"]["shape"] == [1, CHANNELS, frames, 32, 56]
+            start = {"video": before["video"]["file"], "audio": before["audio"]["file"], "forward": 27, "sigma": before["sigma"]}
+            stand_in.reset()
+            restarted = base("p", c2s={**clean, "noise": noise, "start": start}, **canvas)
+            assert [c["grid"] for c in stand_in.calls] == grids[2:] and [c["forwards"] for c in stand_in.calls] == [3, 19]
+            assert [tuple(c["target_in"].shape) for c in stand_in.calls] == [rows_at(g) for g in grids[2:]]
+            assert torch.equal(restarted.video_latents, out.video_latents) and torch.equal(restarted.audio_latents, out.audio_latents)
+            assert restarted.c2s["start"]["grid"] == [32, 56] and restarted.c2s["start"]["stages_run"] == [2, 3]
+            assert restarted.c2s["start"]["video_shape"] == [1, CHANNELS, frames, 32, 56] and restarted.c2s["start"]["forward"] == 27
+
+        # ---- with references (Flash, 2/1/3): the base call builds the full grid, the stages start at the plan's first
+        refs = stand_in.request_references()
+        flash = stand_in.make_pipeline(mod.MiniMaxH3C2SFlashPipeline, flash_layout=types.SimpleNamespace(gate=0.25))
+        prepared, _, _, full_rows_r, audio_rows_r = stand_in.plain_request(refs)
+        ref_grids = [(24, 42), (32, 56), (48, 84)]
+        for noise in ("coupled", "fresh"):
+            stand_in.reset()
+            out_r = flash("p", references=refs, c2s={**clean, "noise": noise}, **canvas)
+            assert [c["grid"] for c in stand_in.calls] == ref_grids and [c["forwards"] for c in stand_in.calls] == [2, 1, 3]
+            assert [tuple(c["target_in"].shape) for c in stand_in.calls] == [rows_at(g) for g in ref_grids]
+            assert [c["condition_rows"] for c in stand_in.calls] == [13 * 252, 13 * 448, 13 * 1008]
+            if noise == "coupled":
+                first_rows = coupled_crop(full_rows_r, ref_grids[0])
+            else:
+                # The base's draw order at the first grid: the reference condition noise at the plain request's shapes first.
+                first_rows = draw(ref_grids[0], stand_in.references.reference_condition_shapes(prepared))[0]
+            assert torch.equal(stand_in.calls[0]["target_in"], first_rows)
+            assert torch.equal(stand_in.calls[0]["audio_in"], audio_rows_r)  # the base call's full-grid audio draw
+            assert out_r.c2s["c2s_plan"]["video_noise"].startswith(noise) and out_r.c2s["start"] is None
 
 
 # ------------------------------------------------------------------------------------------------ plain-script run
