@@ -13,6 +13,7 @@
 #include <tt-metalium/workload/legacy/circular_buffer_config.hpp>
 #include <tt-metalium/workload/legacy/circular_buffer_constants.h>
 #include "command_queue_fixture.hpp"
+#include "single_node_dfb_program.hpp"
 #include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/workload/legacy/kernel_types.hpp>
 #include <tt-metalium/execution/distributed.hpp>
@@ -50,24 +51,109 @@ float bf16_next(float value) {
     return static_cast<float>(result);
 }
 
+/// @brief The two BF16 values a test input can round to, and the Float32 input between them.
+struct RoundingBounds {
+    float base_bf16 = 0.0f;
+    float upper_bf16 = 0.0f;
+    float test_value = 0.0f;
+};
+
+RoundingBounds rounding_bounds(const StochasticRoundingConfig& test_config) {
+    const float base_bf16_float = static_cast<float>(bfloat16(test_config.base_value));
+    const float upper_bf16 = bf16_next(base_bf16_float);
+    // Test value: at 'fraction' position between base and upper BF16
+    // This is a float32 value that cannot be exactly represented in BF16
+    const float test_value = base_bf16_float + ((upper_bf16 - base_bf16_float) * test_config.fraction);
+    return {.base_bf16 = base_bf16_float, .upper_bf16 = upper_bf16, .test_value = test_value};
+}
+
+/// @brief Count how many BFloat16 results rounded the input up and how many rounded it down.
+StochasticRoundingResult count_rounding(
+    const std::vector<uint32_t>& dest_buffer_data,
+    const StochasticRoundingConfig& test_config,
+    const RoundingBounds& bounds) {
+    auto output = unpack_vector<bfloat16, uint32_t>(dest_buffer_data);
+
+    size_t count_rounded_up = 0;
+    size_t count_rounded_down = 0;
+
+    for (const auto& val : output) {
+        float val_float = static_cast<float>(val);
+        if (val_float == bounds.base_bf16) {
+            count_rounded_down++;
+        } else if (val_float == bounds.upper_bf16) {
+            count_rounded_up++;
+        } else {
+            log_error(
+                tt::LogTest,
+                "Unexpected output value: {} (expected {} or {})",
+                val_float,
+                bounds.base_bf16,
+                bounds.upper_bf16);
+        }
+    }
+
+    const size_t num_elements = test_config.num_tiles * tt::constants::TILE_HW;
+    log_info(
+        tt::LogTest,
+        "Stochastic rounding: input={}, base={}, upper={}, fraction={}, seed={}, up={}, down={}, total={}",
+        bounds.test_value,
+        bounds.base_bf16,
+        bounds.upper_bf16,
+        test_config.fraction,
+        test_config.seed,
+        count_rounded_up,
+        count_rounded_down,
+        num_elements);
+
+    return StochasticRoundingResult{
+        .count_rounded_up = count_rounded_up,
+        .count_rounded_down = count_rounded_down,
+        .total = num_elements,
+    };
+}
+
+/// @brief Quasar: the same stochastic rounding program over the 2.0 host API.
+StochasticRoundingResult run_stochastic_rounding_quasar(
+    distributed::MeshDevice& mesh_device, const StochasticRoundingConfig& test_config) {
+    const RoundingBounds bounds = rounding_bounds(test_config);
+    const auto num_tiles = static_cast<uint32_t>(test_config.num_tiles);
+    const std::vector<uint32_t> packed_input(
+        num_tiles * tt::constants::TILE_HW, std::bit_cast<uint32_t>(bounds.test_value));
+
+    namespace sn = unit_tests::llk::single_node_dfb;
+    const std::vector<uint32_t> dest_buffer_data = sn::run(
+        mesh_device,
+        {.name = "stochastic_rounding",
+         .inputs =
+             {{.data = packed_input,
+               .format = tt::DataFormat::Float32,
+               .num_tiles = num_tiles,
+               .accessor = "in",
+               .num_entries = 2}},
+         .output = {.format = tt::DataFormat::Float16_b, .num_tiles = num_tiles, .accessor = "out", .num_entries = 2},
+         .compute_kernel = "tests/tt_metal/tt_metal/test_kernels/compute/stochastic_rounding_sfpu_2_0.cpp",
+         .compile_time_args = {{"num_tiles", num_tiles}, {"seed", test_config.seed}},
+         // Unpack the Float32 input to a 32-bit Dest, so the SFPU rounds the full-precision value.
+         .hw_config = ComputeHardwareConfig{
+             .enable_32_bit_dest = true, .unpack_modes = {{sn::input_dfb_name(0), UnpackMode::UnpackToDest}}}});
+
+    return count_rounding(dest_buffer_data, test_config, bounds);
+}
+
 /// @brief Run stochastic rounding and return the results.
 /// @param cq - Mesh command queue
 /// @param test_config - Test configuration
 /// @return StochasticRoundingResult with counts of rounded up/down values
 StochasticRoundingResult run_stochastic_rounding(
     distributed::MeshCommandQueue& cq, const StochasticRoundingConfig& test_config) {
+    if (cq.device()->arch() == tt::ARCH::QUASAR) {
+        return run_stochastic_rounding_quasar(*cq.device(), test_config);
+    }
     size_t num_tiles = test_config.num_tiles;
     uint32_t seed = test_config.seed;
-    float base_value = test_config.base_value;
-    float fraction = test_config.fraction;
-
-    bfloat16 base_bf16 = bfloat16(base_value);
-    float base_bf16_float = static_cast<float>(base_bf16);
-    float upper_bf16 = bf16_next(base_bf16_float);
-
-    // Test value: at 'fraction' position between base and upper BF16
-    // This is a float32 value that cannot be exactly represented in BF16
-    const float test_value = base_bf16_float + ((upper_bf16 - base_bf16_float) * fraction);
+    const RoundingBounds bounds = rounding_bounds(test_config);
+    const float test_value = bounds.test_value;
 
     const size_t tile_byte_size_input = 4U * tt::constants::TILE_HW;   // Float32: 4 bytes per element
     const size_t tile_byte_size_output = 2U * tt::constants::TILE_HW;  // BFloat16: 2 bytes per element
@@ -173,41 +259,7 @@ StochasticRoundingResult run_stochastic_rounding(
     std::vector<uint32_t> dest_buffer_data;
     distributed::ReadShard(cq, dest_buffer_data, output_dram_buffer, distributed::MeshCoordinate(0, 0));
 
-    // Unpack BFloat16 results and count how many rounded up vs down
-    auto output = unpack_vector<bfloat16, uint32_t>(dest_buffer_data);
-
-    size_t count_rounded_up = 0;
-    size_t count_rounded_down = 0;
-
-    for (const auto& val : output) {
-        float val_float = static_cast<float>(val);
-        if (val_float == base_bf16_float) {
-            count_rounded_down++;
-        } else if (val_float == upper_bf16) {
-            count_rounded_up++;
-        } else {
-            log_error(
-                tt::LogTest, "Unexpected output value: {} (expected {} or {})", val_float, base_bf16_float, upper_bf16);
-        }
-    }
-
-    log_info(
-        tt::LogTest,
-        "Stochastic rounding: input={}, base={}, upper={}, fraction={}, seed={}, up={}, down={}, total={}",
-        test_value,
-        base_bf16_float,
-        upper_bf16,
-        fraction,
-        seed,
-        count_rounded_up,
-        count_rounded_down,
-        num_elements);
-
-    return StochasticRoundingResult{
-        .count_rounded_up = count_rounded_up,
-        .count_rounded_down = count_rounded_down,
-        .total = num_elements,
-    };
+    return count_rounding(dest_buffer_data, test_config, bounds);
 }
 
 }  // namespace unit_tests::compute::stochastic_rounding

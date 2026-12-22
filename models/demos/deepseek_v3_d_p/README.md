@@ -1,19 +1,26 @@
-# DeepSeek V3: Disaggregated prefill
+# Disaggregated MLA prefill
 
-This directory will contain the implementation of prefill stage for DeepSeek V3 model. More details TBD.
+This package contains shared MLA, MoE and KV-cache code for GLM, Kimi and Mistral.
+The [common registry](../common/prefill/adapter.py) also serves Llama, GPT-OSS and MiniMax.
 
-## Multiple models
+## Launch selection
 
-The prefill runner is a model-agnostic engine in the common package
-(`models/demos/common/prefill/`). It drives any model through a `PrefillModelAdapter`; the
-DeepSeek-V3 family's concrete adapters live here in `tt/runners/adapters/`, selected by the
-**`PREFILL_MODEL`** env var (default `kimi_k2_7`). To integrate a new
-model, see
-[models/demos/common/prefill/docs/ADDING_A_PREFILL_MODEL.md](../common/prefill/docs/ADDING_A_PREFILL_MODEL.md).
+Set `PREFILL_MODEL` on every runner and producer or use a [manifest](tt/runners/manifests/)
+that supplies it. Explicit and manifest selections must agree. A missing or retired selection
+fails before device startup. There is no default checkpoint.
 
-## Environment Variables
+The supported keys are `glm_5_3`, `glm_5_4`, `kimi_k3`, `kimi_k3_1`,
+`mistral_large_4`, `llama_3p1_8b`, `gpt_oss_d_p` and `minimax_m3`.
 
-- **`PREFILL_MODEL`** — Which model adapter the runner / producers use (`deepseek_v3_d_p` | `deepseek_v32` | `glm_5_2` (runner-only) | `glm_5_3` | `kimi_k2_7` | `minimax_m3` | `gpt_oss_d_p` | `mistral_small_4`). Defaults to `kimi_k2_7`. Replaces the former `PREFILL_MODEL_VARIANT`.
+For example, set `PREFILL_MANIFEST=$TT_METAL_HOME/models/demos/deepseek_v3_d_p/tt/runners/manifests/glm53.json`
+inside each rank's launch environment. See the [launch guide](../common/prefill/runners/RUN_COMMANDS.md)
+and [adapter guide](../common/prefill/docs/ADDING_A_PREFILL_MODEL.md).
+When migrating a launcher, select a supported model and its matching checkpoint, topology and cache.
+Old checkpoints and golden traces are not interchangeable. No stored data needs to be deleted.
+
+## Reference and component test settings
+
+These variables also support independent component tests. They do not select a serving model.
 
 - **`DEEPSEEK_V3_HF_MODEL`** — Path to DeepSeek-R1-0528 weights directory. Falls back to `models/demos/deepseek_v3/reference/` then `/proj_sw/user_dev/deepseek-ai/DeepSeek-R1-0528`.
 - **`TT_DS_PREFILL_TTNN_CACHE`** — Directory for cached TTNN weight tensors (`.tensorbin` files). First run writes cache, subsequent runs load directly. Defaults to `{model_path}/tensor_cache_{arch}_{num_devices}dev/`.

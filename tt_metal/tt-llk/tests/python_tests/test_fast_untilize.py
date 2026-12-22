@@ -91,6 +91,7 @@ def make_fast_untilize_test_config(
         "sources/fast_untilize_test.cpp",
         formats,
         templates=[
+            LOOP_FACTOR(1),
             generate_input_dim(input_dimensions, input_dimensions),
             PERF_RUN_TYPE(perf_run_type),
             DEST_SYNC(dest_sync),
@@ -98,7 +99,6 @@ def make_fast_untilize_test_config(
         ],
         runtimes=[
             TILE_COUNT(tile_count),
-            LOOP_FACTOR(1),
             NUM_GUARD_TILES(guard_tiles),
         ],
         variant_stimuli=StimuliConfig(

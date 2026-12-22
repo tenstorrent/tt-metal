@@ -45,17 +45,16 @@ from loguru import logger
 from ttnn.tools import trace_allocation_tracker
 
 import ttnn
-from models.demos.common.prefill.media.splice import splice_media
 from models.demos.common.prefill.media.stub_keys import stub_media_key
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, pad_chunks, validate_media_refs
 from models.demos.common.prefill.runners.runner_utils import SP_AXIS
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import torus_x_device_params
 from models.demos.deepseek_v3_d_p.tests.kimi_k3.media_helpers import chip_major_positions
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_splice import KimiMediaSplice
-from models.demos.deepseek_v3_d_p.tt.kimi_k3.media_stub_reader import StubEmbeddingReader
 from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import mesh_shard_dims
 from models.demos.deepseek_v3_d_p.tt.tt_parallel_embedding import TtParallelEmbedding
-from models.experimental.kimi_k3_moonvit_v2.service.format import embeddings
+from models.experimental.kimi_k3_moonvit_v2.service import format as media_format
 
 VOCAB, HIDDEN, CHUNK_LOCAL, N_CHUNKS = 64, 128, 32, 4
 PLACEHOLDER = 17
@@ -89,6 +88,15 @@ def _refs(chunks, images):
     return refs
 
 
+def _video_blocks(slot: int, length: int, chunk: int) -> list:
+    """A video's blocks as images: text tokens, then a block's pads, repeated over ``length`` positions. At 2560
+    positions a chunk they are MoonViT's smallest (7 timestamp tokens, 39 pads): 222 blocks over four chunks, 225
+    refs. Smaller chunks scale the block down (5 positions a block at 32 or 128 a chunk)."""
+    period = max(5, 46 * chunk // 2560)
+    text = max(2, 7 * period // 46)
+    return [(slot, lo + text, period - text, 100 + i) for i, lo in enumerate(range(0, length - period + 1, period))]
+
+
 def _forwards(chunk: int, chunk_local: int) -> list:
     """(chunks, images) per forward, at ``chunk`` positions per chunk (sp * chunk_local)."""
     C, l = chunk, chunk_local
@@ -109,6 +117,8 @@ def _forwards(chunk: int, chunk_local: int) -> list:
         ([P(3, k * C, (k + 1) * C) for k in range(N_CHUNKS)], [(3, 0, N_CHUNKS * C, 7)]),
         # Text again after full coverage.
         ([P(3, N_CHUNKS * C, (N_CHUNKS + 1) * C)], []),
+        # A video of the smallest blocks over a whole forward: many short runs, each after its timestamp's text.
+        ([P(4, k * C, (k + 1) * C) for k in range(N_CHUNKS)], _video_blocks(4, N_CHUNKS * C, C)),
     ]
 
 
@@ -126,7 +136,7 @@ class _Rig:
         mesh_device.enable_program_cache()
         torch.manual_seed(0)
         self.table = (torch.randn(VOCAB, hidden) * 0.02).to(torch.bfloat16)
-        self.reader = StubEmbeddingReader(hidden)
+        self.reader = StubEmbeddingReader(media_format, hidden)
         self.embed = TtParallelEmbedding(
             mesh_device, vocab_size=VOCAB, emb_dim=hidden, torch_weight=self.table, sp_axis=sp_axis, tp_axis=tp_axis
         )
@@ -172,7 +182,7 @@ class _Rig:
 
     def _forward(self):
         emb = ttnn.unsqueeze_to_4D(self.embed(self.ids))
-        out = splice_media(emb, self.traced.buffers)
+        out = self.traced.splice(emb)
         ttnn.deallocate(emb)
         return out
 
@@ -195,7 +205,7 @@ class _Rig:
             lo, hi = max(ref.start_pos, c.actual_start), min(ref.end_pos, c.actual_end)
             sel = (chunk_of.expand(self.sp, -1) == ref.chunk_index) & (positions >= lo) & (positions < hi)
             if ref.media_key not in rows:
-                bits = np.copy(embeddings(self.reader.fetch(ref.media_key), self.hidden))
+                bits = np.copy(media_format.embeddings(self.reader.fetch(ref.media_key), self.hidden))
                 rows[ref.media_key] = torch.from_numpy(bits.view(np.int16)).view(torch.bfloat16)
             want[sel] = rows[ref.media_key][positions[sel] - ref.start_pos]
             ids[sel] = PLACEHOLDER
@@ -277,6 +287,7 @@ def test_traced_splice_4x4_production_shape(mesh_device):
         ([P(1, k * C, (k + 1) * C) for k in range(N_CHUNKS)], [(1, 0, N_CHUNKS * C, 3)]),
         ([P(2, 0, C), P(3, 0, C)], []),
         ([P(0, 4 * C, 5 * C), P(1, 4 * C, 4 * C + 1024)], [(0, 4 * C + 64, 512, 4), (1, 4 * C + 32, 256, 5)]),
+        ([P(4, k * C, (k + 1) * C) for k in range(N_CHUNKS)], _video_blocks(4, N_CHUNKS * C, C)),
     ]
     g = torch.Generator().manual_seed(2)
     timings = []

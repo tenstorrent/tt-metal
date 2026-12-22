@@ -344,14 +344,23 @@ void kernel_main() {
         }
     }
 
-    // This prevents leaving stale data in the CB between program runs when using caching
+    // This prevents leaving stale data in the CB between program runs when using caching.
+    // TEN-4746: a pop needs an unpack of the same buffer after its wait. in_scalar_cb is never unpacked here and the
+    // increment and clear buffers only on some paths, so order each pop with an unpack that reads nothing.
+    dummy_unpack(in_scalar_cb_id_0);
     in_scalar_cb.pop_front(1);
+    dummy_unpack(right_inc_cb_id);
     right_inc_cb.pop_front(1);
+    dummy_unpack(down_left_wrap_inc_cb_id);
     down_left_wrap_inc_cb.pop_front(1);
+    dummy_unpack(up_left_wrap_inc_cb_id);
     up_left_wrap_inc_cb.pop_front(1);
+    dummy_unpack(clear_value_cb_id);
     clear_value_cb.pop_front(1);
     if constexpr (is_large_kernel) {
+        dummy_unpack(intra_kernel_right_inc_cb_id);
         intra_kernel_right_inc_cb.pop_front(1);
+        dummy_unpack(intra_kernel_down_left_wrap_inc_cb_id);
         intra_kernel_down_left_wrap_inc_cb.pop_front(1);
     }
 }

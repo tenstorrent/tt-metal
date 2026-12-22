@@ -8,7 +8,7 @@ compare_test_and_perf.py --cross-arch lines the reports up axis by axis. Rows pa
 where both architectures accept the config; the rest stay one-sided:
 
 - Blackhole only: the Bfp8_b formats.
-- Quasar only: MxFp4.
+- Quasar only: MxFp4, and the reduce-to-one block-length rows (tile_cnt > 1).
 """
 
 from .format_config import DataFormat, InputOutputFormat

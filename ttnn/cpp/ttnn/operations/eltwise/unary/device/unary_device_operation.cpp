@@ -271,8 +271,8 @@ void UnaryDeviceOperation::validate_on_program_cache_miss(
                 input_tensor.dtype());
             // beta reaches the kernel as (beta, 1/beta), so zero would hand the SFPU inf and
             // return something that is not beta * tanh(x / beta).
-            const auto beta = op.get_param_if<float>(0);
-            TT_FATAL(beta.has_value(), "Unary: SOFTCAP requires a float beta parameter");
+            const auto beta = op.get_param_as<float>(0);
+            TT_FATAL(beta.has_value(), "Unary: SOFTCAP requires a beta parameter");
             TT_FATAL(*beta != 0.0f, "Unary: SOFTCAP requires a non-zero beta");
         }
     }

@@ -1,6 +1,7 @@
 # LoRA Fine-Tuning for Llama
 
 Fine-tune a Llama model on a toy Shakespeare dataset using LoRA adapters on Tenstorrent hardware.
+The training loop is `ttml.trainers.SFTTrainer`.
 
 ## Setup
 
@@ -13,13 +14,13 @@ export TT_METAL_HOME=/path/to/tt-metal
 ### Single device (default)
 
 ```bash
-python3 ./sources/examples/lora_llama/train_lora_llama.py --batch 8 --steps 200
+python3 ./sources/examples/lora_llama/train_lora_llama_sft.py --batch 8 --steps 200
 ```
 
 ### With pretrained weights
 
 ```bash
-python3 ./sources/examples/lora_llama/train_lora_llama.py \
+python3 ./sources/examples/lora_llama/train_lora_llama_sft.py \
     -m ./configs/model_configs/tinyllama_bpe.yaml \
     --pretrained TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --batch 8 --steps 200
@@ -44,7 +45,7 @@ LoudBox:
 ```bash
 export TT_MESH_GRAPH_DESC_PATH=/path/to/tt-metal/tt-train/configs/mgd/bh_1_8_line_line.textproto
 
-python3 ./sources/examples/lora_llama/train_lora_llama.py \
+python3 ./sources/examples/lora_llama/train_lora_llama_sft.py \
     -m ./configs/model_configs/tinyllama_bpe.yaml \
     --pretrained TinyLlama/TinyLlama-1.1B-Chat-v1.0 \
     --mesh_shape 1,8 --dp_axis 1 --batch 8 --steps 200
@@ -85,7 +86,6 @@ fields above (including `vocab_size`) are ignored in favour of the checkpoint's 
 | `--mesh_shape` | `1,1` | Device mesh shape, as comma-separated integers |
 | `--dp_axis` | -1 | Index of the data-parallel axis in `--mesh_shape` (-1: no DP) |
 | `--tp_axis` | -1 | Index of the tensor-parallel axis in `--mesh_shape` (-1: no TP) |
-| `--resume` | None | Path to a LoRA checkpoint `.safetensors` to resume from |
-| `--save_every` | 0 | Save LoRA checkpoint every N steps (0 = disabled) |
-| `--save_dir` | `checkpoints/` | Directory for LoRA checkpoints |
-| `--track_memory` | off | Print memory usage stats after the first iteration |
+| `--save_every` | 0 | Save a checkpoint every N steps (0 = disabled; not supported with tensor parallelism) |
+| `--save_dir` | `checkpoints/` | Directory for checkpoints |
+| `--loss_log` | None | Path for a JSON file with the loss of every step |
