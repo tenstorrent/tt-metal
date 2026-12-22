@@ -37,6 +37,7 @@ void bind_moe_block(nb::module_& experimental) {
     nb::class_<MoEBlockPlan>(mod, "MoEBlockPlan", "The block's plan (moe_block_plan).")
         .def_ro("accumulators", &MoEBlockPlan::accumulators)
         .def_ro("l1", &MoEBlockPlan::l1)
+        .def_prop_ro("flat_plan", [](const MoEBlockPlan& p) { return flat_routed_expert::PlanHandle{p.flat_plan}; })
         .def_ro("note", &MoEBlockPlan::note);
     mod.def(
         "moe_block_plan",
@@ -61,6 +62,7 @@ void bind_moe_block(nb::module_& experimental) {
         The block's plan, made once per resources (before its arena spec and its ops): the combine's accumulators
         (accumulators, else what the combine planner gives) and the dispatch's row group (the largest supported group
         that leaves the block's plan as the smallest group does), which the block's ops then take by default.
+        Use flat_plan to pack routed weights for the chosen streaming layout.
         Arguments as moe_block_arena_spec's.
         )doc");
 

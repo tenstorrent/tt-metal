@@ -116,9 +116,9 @@ inline void calculate_digamma() {
             // The log polynomial is finite at +inf: return x for exponent 128 (+inf, or a +NaN that passes the
             // compare).
             v_if(sfpi::exexp(x) >= 128) { result = x; }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
@@ -167,9 +167,9 @@ inline void calculate_digamma() {
             }
             // The log is finite at +inf: return xs (+inf).
             v_if(xs >= std::numeric_limits<float>::infinity()) { result = xs; }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
 
         sfpi::dst_reg[0] = result;
         sfpi::dst_reg++;
