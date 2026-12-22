@@ -10,10 +10,13 @@
 namespace ttnn::operations::bernoulli {
 
 void BernoulliDeviceOperation::validate_inputs(
-    const operation_attributes_t& /*operation_attributes*/, const tensor_args_t& tensor_args) {
+    const operation_attributes_t& operation_attributes, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
     const auto& output = tensor_args.output;
 
+    TT_FATAL(
+        operation_attributes.dtype == DataType::BFLOAT16 || operation_attributes.dtype == DataType::FLOAT32,
+        "Bernoulli: Output dtype must be Float32 or Bfloat16");
     TT_FATAL(input.storage_type() == StorageType::DEVICE, "Bernoulli: Input tensor need to be on device");
     TT_FATAL(input.is_allocated(), "Bernoulli: Input tensor need to be allocated in buffers on device");
     TT_FATAL((input.layout() == Layout::TILE), "Bernoulli: Input tensor must be tilized");
