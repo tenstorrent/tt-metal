@@ -126,7 +126,7 @@
 #endif
 #if AMM_HB0 && (defined(AMM_RESID) || defined(AMM_IN0_TR) || defined(AMM_IN1_TRB8) || defined(AMM_DSTRES) || \
                 defined(AMM_NOB) || defined(AMM_SPARSE) || defined(XRS_NPH) || defined(AMM_TERN) || AMM_IN1_TR || \
-                defined(AMM_IN0_PK))
+                AMM_IN0_PK)
 #error "AMM_HB0: the standard program (no RESID / transpose / K-permuted / DSTRES / NOB / sparse / phases / addcmul / [N, K] / PK)"
 #endif
 #if defined(AMM_RESID) && !(defined(AMM_FASTBLK) && defined(PACKER_L1_ACC))
