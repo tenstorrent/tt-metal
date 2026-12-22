@@ -6,20 +6,15 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import (
+    input_projection_160,
+    projection_compute_config,
+    upload_projection,
+)
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
 
 # Five token tiles by 40 latent tiles. Multicast over 5 rows of 10 cores.
-_WQ_A_160 = ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
-    compute_with_storage_grid_size=(11, 10),
-    in0_block_w=16,
-    out_subblock_h=1,
-    out_subblock_w=4,
-    per_core_M=1,
-    per_core_N=4,
-    transpose_mcast=False,
-    fuse_batch=False,
-)
+_WQ_A_160 = input_projection_160(columns=4)
 
 
 class TtV41Query(LightweightModule):

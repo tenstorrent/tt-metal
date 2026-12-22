@@ -6,8 +6,15 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.norm import TtLocalRmsNorm
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config, upload_projection
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import (
+    input_projection_160,
+    projection_compute_config,
+    upload_projection,
+)
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import TtV41RoPE
+
+# The 16 KV output tiles fit across eight columns of workers.
+_WKV_160 = input_projection_160(columns=2)
 
 
 class TtV41WindowKV(LightweightModule):
@@ -29,5 +36,6 @@ class TtV41WindowKV(LightweightModule):
             or x.dtype != ttnn.bfloat16
         ):
             raise ValueError("Expected BF16 attention input [1,1,tokens,hidden]")
-        kv = ttnn.matmul(x, self.wkv, compute_kernel_config=self.compute)
+        program = _WKV_160 if tuple(x.shape) == (1, 1, 160, 5120) else None
+        kv = ttnn.matmul(x, self.wkv, program_config=program, compute_kernel_config=self.compute)
         return rope.forward(self.norm(kv))

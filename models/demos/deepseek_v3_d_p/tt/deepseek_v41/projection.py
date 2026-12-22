@@ -22,3 +22,17 @@ def projection_compute_config(*, weight_dtype=ttnn.bfloat16):
         fp32_dest_acc_en=True,
         packer_l1_acc=False,
     )
+
+
+def input_projection_160(columns: int):
+    """Five token tile rows. Each core computes one row and one output subblock."""
+    return ttnn.MatmulMultiCoreReuseMultiCastProgramConfig(
+        compute_with_storage_grid_size=(11, 10),
+        in0_block_w=16,
+        out_subblock_h=1,
+        out_subblock_w=columns,
+        per_core_M=1,
+        per_core_N=columns,
+        transpose_mcast=False,
+        fuse_batch=False,
+    )
