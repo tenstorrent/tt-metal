@@ -15,6 +15,7 @@ import ttnn
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.checkpoint import PrefillCheckpoint
 from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_accurate
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.engram_block import TtEngram
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.projection import projection_compute_config
 
 
 def _check(device, block, rows, x, pre, kv, expected):
@@ -71,19 +72,20 @@ def test_engram_gate(device):
     _check(device, block, rows, x.flatten(1), pre, kv, expected.flatten(1))
 
 
-def test_engram_checkpoint(device):
-    """Five local tiles from a resumed layer-1 prefill, against native FP32 Frozen taps."""
+@pytest.mark.parametrize("layer", [1, 14])
+def test_engram_checkpoint(device, layer):
+    """Five local tiles from a resumed prefill, against native FP32 Frozen taps."""
     if not os.getenv("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Set DSV41_GOLDEN_CHUNK to a native chunk directory and DSV41_HF to the checkpoint")
     hf = Path(os.environ["DSV41_HF"])
     cfg = json.loads((hf / "config.json").read_text())["text_config"]
-    keys = [f"layers.1.engram.{name}" for name in ("wkv.weight", "q_weight", "k_weight")]
+    keys = [f"layers.{layer}.engram.{name}" for name in ("wkv.weight", "q_weight", "k_weight")]
     weights = PrefillCheckpoint(hf).load(*keys)
     params = dict(
         wkv=weights[keys[0]], q_weight=weights[keys[1]], k_weight=weights[keys[2]], norm_eps=cfg["rms_norm_eps"]
     )
     block = TtEngram(device, **params)
-    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / "layer_01.safetensors", framework="pt") as taps:
+    with safe_open(Path(os.environ["DSV41_GOLDEN_CHUNK"]) / f"layer_{layer:02}.safetensors", framework="pt") as taps:
         rows, x, kv, expected = (taps.get_slice(key)[32:192] for key in ("engram_rows", "in", "engram_kv", "x"))
         x, pre = x.split((block.n * block.dim, block.n), -1)
         assert torch.equal(expected[:, -block.n :], pre)
@@ -107,17 +109,57 @@ def _check_packed_projection(device, block, rows, x, params, kv):
     actual = ttnn.to_torch(projection)[0, 0]
     assert torch.equal(actual, ttnn.to_torch(block.project(inputs))[0, 0])
     # Quantization groups run over output columns, before any bank reordering.
-    rounded = ttnn.to_torch(packed).float() @ ttnn.to_torch(pack(params["wkv"].mT)).float()
-    for name, expected in (("packed", rounded), ("frozen", kv)):
-        assert_accurate(
-            expected.unflatten(-1, (5, block.dim)),
-            actual.float().unflatten(-1, (5, block.dim)),
-            name=f"Engram projection vs {name}",
-            pcc_threshold=0.99995,
-            nrmse_threshold=0.007,
-            linf_threshold=0.04,
-            slice_dim=1,
-        )
+    plain = pack(params["wkv"].mT)
+    # Use the same four-tile K blocks, with ordinary interleaved weights and no bank packing.
+    program = ttnn.MatmulMultiCoreReuseMultiCast1DProgramConfig(
+        compute_with_storage_grid_size=(11, 10),
+        in0_block_w=4,
+        out_subblock_h=1,
+        out_subblock_w=4,
+        per_core_M=5,
+        per_core_N=8,
+        fuse_batch=False,
+        mcast_in0=True,
+    )
+    control = ttnn.matmul(
+        inputs,
+        ttnn.to_device(plain, device),
+        dtype=ttnn.bfloat16,
+        compute_kernel_config=projection_compute_config(weight_dtype=ttnn.bfloat8_b),
+        program_config=program,
+    )
+    assert torch.equal(actual, ttnn.to_torch(control))
+
+    # A single BF16 rounding at a large key (67.2514 -> 67.5) can exceed 0.27 times the
+    # group RMS. Round the matched oracle too, and bound every frozen token and group.
+    rounded = (ttnn.to_torch(packed).float() @ ttnn.to_torch(plain).float()).bfloat16()
+    rounded = rounded.unflatten(-1, (5, block.dim))
+    groups = actual.unflatten(-1, (5, block.dim))
+    assert_accurate(
+        rounded,
+        groups,
+        name="Engram projection vs packed",
+        pcc_threshold=0.99999,
+        nrmse_threshold=0.002,
+        slice_dim=1,
+    )
+    # HiFi2 can cross a BF16 rounding boundary (-9.9375 vs -9.875). Beyond one
+    # ULP the largest residual on layers 1 and 14 is 0.00154 times the group RMS.
+    magnitude = rounded.abs()
+    ulp = torch.nextafter(magnitude, torch.full_like(magnitude, torch.inf)) - magnitude
+    rms = rounded.float().square().mean(dim=(0, 2), keepdim=True).sqrt()
+    assert torch.all((groups.float() - rounded.float()).abs() <= ulp.float() + 0.002 * rms)
+
+    expected = kv.unflatten(-1, (5, block.dim))
+    assert_accurate(
+        expected,
+        groups.float(),
+        name="Engram projection vs frozen",
+        pcc_threshold=0.99995,
+        nrmse_threshold=0.007,
+        slice_dim=1,
+    )
+    assert torch.all((groups.float() - expected).norm(dim=-1) <= 0.009 * expected.norm(dim=-1))
 
     # Isolate the four gates from quantization by using the measured key projection.
     keys = actual[:, : 4 * block.dim].reshape(160, 4, block.dim).double()
