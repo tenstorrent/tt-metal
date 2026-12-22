@@ -314,7 +314,6 @@ def test_argmax(device, tensor_shape, dim, keepdim, dtype, layout):
     tie-breaking differences between torch and ttnn.
     """
     torch.manual_seed(0)
-    rank = len(tensor_shape)
 
     # Skip known ttnn.argmax limitations, but only for non-zero-volume tensors.
     # 0-volume tensors take a separate early-return path in ttnn and should be
@@ -323,10 +322,6 @@ def test_argmax(device, tensor_shape, dim, keepdim, dtype, layout):
     if not is_zero_volume:
         if layout == ttnn.TILE_LAYOUT and dim is None:
             pytest.skip("ttnn.argmax does not support dim=None with TILE layout")
-        if rank > 1 and dim is not None:
-            normalized_dim = dim if dim >= 0 else dim + rank
-            if normalized_dim != rank - 1:
-                pytest.skip("ttnn.argmax only supports reduction on the last dimension")
 
     torch_tensor = torch.randn(tensor_shape, dtype=dtype)
     ttnn_tensor = ttnn.from_torch(torch_tensor, layout=layout, device=device)

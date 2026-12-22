@@ -377,14 +377,6 @@ multiplication_issue_cases = [
 
 """TODO: division cases which get the wrong answer"""
 division_issue_cases = [
-    (default_tensor_data, np.float32, ttnn.DataType.INT32, None),
-    (
-        default_tensor_data,
-        np.float32,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.float32, ttnn.DataType.INT32, ttnn.Layout.TILE),
     (default_tensor_data, np.float32, ttnn.DataType.UINT32, None),
     (
         default_tensor_data,
@@ -393,17 +385,6 @@ division_issue_cases = [
         ttnn.Layout.ROW_MAJOR,
     ),
     (default_tensor_data, np.float32, ttnn.DataType.UINT32, ttnn.Layout.TILE),
-    (default_tensor_data, np.int32, None, None),
-    (default_tensor_data, np.int32, None, ttnn.Layout.ROW_MAJOR),
-    (default_tensor_data, np.int32, None, ttnn.Layout.TILE),
-    (default_tensor_data, np.int32, ttnn.DataType.INT32, None),
-    (
-        default_tensor_data,
-        np.int32,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.int32, ttnn.DataType.INT32, ttnn.Layout.TILE),
     (default_tensor_data, np.int32, ttnn.DataType.UINT32, None),
     (
         default_tensor_data,
@@ -415,14 +396,6 @@ division_issue_cases = [
     (default_tensor_data, np.uint32, None, None),
     (default_tensor_data, np.uint32, None, ttnn.Layout.ROW_MAJOR),
     (default_tensor_data, np.uint32, None, ttnn.Layout.TILE),
-    (default_tensor_data, np.uint32, ttnn.DataType.INT32, None),
-    (
-        default_tensor_data,
-        np.uint32,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (default_tensor_data, np.uint32, ttnn.DataType.INT32, ttnn.Layout.TILE),
     (default_tensor_data, np.uint32, ttnn.DataType.UINT32, None),
     (
         default_tensor_data,
@@ -447,24 +420,6 @@ division_issue_cases = [
         default_tensor_data,
         ml_dtypes.bfloat16,
         ttnn.DataType.UINT32,
-        None,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.INT32,
-        ttnn.Layout.ROW_MAJOR,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.INT32,
-        ttnn.Layout.TILE,
-    ),
-    (
-        default_tensor_data,
-        ml_dtypes.bfloat16,
-        ttnn.DataType.INT32,
         None,
     ),
 ]
