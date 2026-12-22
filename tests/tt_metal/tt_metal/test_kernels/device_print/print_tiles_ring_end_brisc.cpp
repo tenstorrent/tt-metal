@@ -48,5 +48,7 @@ void kernel_main() {
         "Moved read pointer:\n{}",
         TSLICE(cb_id, 0, SliceRange::hw0_32_8(), TSLICE_INPUT_CB, TSLICE_RD_PTR, true, is_tilized));
     cb.fifo_rd_ptr = rd_ptr;
-    cb_pop_front(cb_id, num_tiles);
+    for (uint32_t i = 0; i < num_tiles; i++) {
+        cb_pop_front(cb_id, 1);
+    }
 }
