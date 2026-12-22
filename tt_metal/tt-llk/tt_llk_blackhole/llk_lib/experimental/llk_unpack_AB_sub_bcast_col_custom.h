@@ -39,6 +39,10 @@ inline void _llk_unpack_AB_sub_bcast_col_init_custom_(const ckernel::TensorShape
     adc::set(adc::AddrCounter {.channel0 = {.x = 0}, .channel1 = {.x = x_end}}.for_clients<adc::Client::Unpacker1>());
 }
 
+// Unpacks one tile and hands the Src register to the math thread. At namespace scope: GCC ICEs on a
+// local constexpr object used as a template argument inside a function template.
+inline constexpr hal::unpack::Transfer sub_bcast_col_unpack_tile {.handoff = hal::unpack::SrcHandoff::FlipAndSetDataValid};
+
 // Custom blocked unpack: one SrcB tile + ct_dim SrcA tiles.
 // @tparam is_block_float_a Whether SrcA is a block float format. Then tile i is read from
 //         address_a + i * tile_size_a: stepping the W counter only advances the datum index within
@@ -92,10 +96,8 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
         }
     }
 
-    constexpr unpack::Transfer unpack_tile {.handoff = unpack::SrcHandoff::FlipAndSetDataValid};
-
     // Unpack srcB once (it will be reused via broadcast for all srcA tiles)
-    unpack::Unpacker1.transfer<unpack_tile>();
+    unpack::Unpacker1.transfer<sub_bcast_col_unpack_tile>();
 
     // Unpack srcA tiles sequentially
     for (std::uint32_t i = 0; i < ct_dim; i++)
@@ -111,7 +113,7 @@ inline void _llk_unpack_AB_sub_bcast_col_custom_(
                 TTI_NOP; // WRCFG takes 2 cycles
             }
         }
-        unpack::Unpacker0.transfer<unpack_tile>();
+        unpack::Unpacker0.transfer<sub_bcast_col_unpack_tile>();
         if constexpr (!is_block_float_a)
         {
             // SrcA ch0_w += 1
