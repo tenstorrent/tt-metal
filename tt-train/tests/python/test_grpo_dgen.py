@@ -31,6 +31,7 @@ from ttml.trainers.grpo_trainer.dgen import (
     frontend_client,
     http_client,
     kvm_weight_bridge,
+    llama_pd_disagg,
     pd_weight_coordinator,
     weight_table,
 )
@@ -2209,12 +2210,12 @@ def test_frontend_client_sglang_and_dynamo_parity():
         [10, 20],
         sampling,
         frontend_kind="dynamo",
-        frontend_model="meta-llama/Llama-3.2-1B-Instruct",
+        frontend_model="meta-llama/Llama-3.1-8B-Instruct",
     )
     assert kind_dy == "dynamo"
     assert url_dy == "http://127.0.0.1:8000/v1/completions"
     assert pay_dy == {
-        "model": "meta-llama/Llama-3.2-1B-Instruct",
+        "model": "meta-llama/Llama-3.1-8B-Instruct",
         "prompt": [10, 20],
         "max_tokens": 16,
         "temperature": 0.9,
@@ -2602,9 +2603,11 @@ def test_dgen_async_with_disaggregated_pd_coordinator_and_dynamo_frontend_on_dev
     d_srv, d_th, d_url = _make_pd_worker()
     coord_srv, coord = pd_weight_coordinator.start_pd_coordinator_server(
         [
-            pd_weight_coordinator.PDPoolMember("p0", "prefill", p_url, "prefill-0"),
-            pd_weight_coordinator.PDPoolMember("d0", "decode", d_url, "decode-0"),
+            pd_weight_coordinator.PDPoolMember("p0", "prefill", p_url, "prefill-0", backend="tt_metal_prefill"),
+            pd_weight_coordinator.PDPoolMember("d0", "decode", d_url, "decode-0", backend="tt_blaze_decode"),
         ],
+        prefill_kv_contract=llama_pd_disagg.llama31_prefill_kv_contract(),
+        decode_kv_contract=llama_pd_disagg.llama31_decode_kv_contract(),
         host="127.0.0.1",
         port=0,
     )
@@ -2650,7 +2653,7 @@ def test_dgen_async_with_disaggregated_pd_coordinator_and_dynamo_frontend_on_dev
         worker_url=dyn_url,
         control_url=coord_url,
         frontend_kind="dynamo",
-        frontend_model="meta-llama/Llama-3.2-1B-Instruct",
+        frontend_model="meta-llama/Llama-3.1-8B-Instruct",
         weight_sender=sender,
         prompts=[[1, 2], [3, 4]],
         extra_columns={},
@@ -2720,11 +2723,383 @@ def test_pd_weight_coordinator_handles_plaintext_ok_health():
     try:
         health = coord.health()
         assert health["status"] == "ok"
+        assert health["prefill_backends"] == ["tt_metal_prefill"]
+        assert health["decode_backends"] == ["tt_blaze_decode"]
         assert health["members"]["p0"]["raw"] == "OK"
+        assert health["members"]["p0"]["backend"] == "tt_metal_prefill"
         assert health["members"]["d0"]["raw"] == "OK"
+        assert health["members"]["d0"]["backend"] == "tt_blaze_decode"
     finally:
         coord.close()
         for srv, th in ((p_srv, p_th), (d_srv, d_th)):
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=5.0)
+
+
+def test_llama31_pd_cluster_spec_matches_tt_metal_prefill_kv_contract():
+    from models.demos.llama_3p1_8b_d_p.reference.llama_3p1_8b_config import Llama31_8BConfig
+    from models.demos.llama_3p1_8b_d_p.tt.runners.kv_layout import CONFIG_NAMES, PrefillKVLayout
+
+    spec = llama_pd_disagg.Llama31PDClusterSpec()
+    assert spec.num_layers == Llama31_8BConfig.NUM_LAYERS
+    assert spec.hidden_size == Llama31_8BConfig.EMB_SIZE
+    assert spec.num_attention_heads == Llama31_8BConfig.NUM_ATTENTION_HEADS
+    assert spec.num_kv_heads == Llama31_8BConfig.NUM_KEY_VALUE_HEADS
+    assert spec.head_dim == Llama31_8BConfig.HEAD_DIM
+    assert spec.vocab_size == Llama31_8BConfig.VOCAB_SIZE
+    assert spec.kv_config_names == CONFIG_NAMES
+    assert spec.kv_chunk_size_bytes == PrefillKVLayout(num_banks=12).chunk_size_bytes == 4352
+
+    prefill_contract = llama_pd_disagg.llama31_prefill_kv_contract(spec)
+    decode_contract = llama_pd_disagg.llama31_decode_kv_contract(spec)
+    pd_weight_coordinator.validate_kv_migration_contract(prefill_contract, decode_contract)
+
+    # Mismatched config ordering (swapping K and V) must fail fast.
+    bad_order = pd_weight_coordinator.KVMigrationContract(
+        config_names=tuple(reversed(spec.kv_config_names)),
+        num_layers=spec.num_layers,
+        kv_block_size=spec.kv_block_size,
+        chunk_size_bytes=spec.kv_chunk_size_bytes,
+    )
+    with pytest.raises(ValueError, match="config_names mismatch"):
+        pd_weight_coordinator.validate_kv_migration_contract(prefill_contract, bad_order)
+
+    # Decode max_seq_len smaller than prefill must fail fast.
+    short_decode = pd_weight_coordinator.KVMigrationContract(
+        config_names=spec.kv_config_names,
+        num_layers=spec.num_layers,
+        kv_block_size=spec.kv_block_size,
+        chunk_size_bytes=spec.kv_chunk_size_bytes,
+        max_seq_len=spec.max_seq_len // 2,
+    )
+    with pytest.raises(ValueError, match="max_seq_len"):
+        pd_weight_coordinator.validate_kv_migration_contract(prefill_contract, short_decode)
+
+    # Verify real tt-metal prefill env, tt-blaze decode command, and tt-d-gen Dynamo worker configs.
+    prefill_env = llama_pd_disagg.build_llama31_prefill_runner_env(
+        spec,
+        checkpoint_path="/mnt/models/Llama-3.1-8B-Instruct",
+        kv_table_path="/tmp/prefill_kv.pb",
+        device_map_path="/tmp/prefill_devmap.txt",
+        model_descriptor_path="/tmp/prefill_desc.json",
+    )
+    assert prefill_env["PREFILL_MODEL"] == "llama_3p1_8b"
+    assert prefill_env["PREFILL_H2D_SERVICE_ID"] == "llama31_prefill"
+    assert prefill_env["PREFILL_LAYER_ACK_D2H"] == "0"
+    assert prefill_env["TT_MIGRATION_EXPORT_TO_FILE"] == "1"
+
+    decode_cmd = llama_pd_disagg.build_llama31_blaze_decode_cmd(
+        spec,
+        ttrun_path="tt-metal/ttnn/ttnn/distributed/ttrun.py",
+        mesh_graph_descriptor_path="tests/testfiles/mesh_graph_descriptors/" + spec.decode_mesh_graph_descriptor,
+        hosts="galaxy-0",
+        model_path="/mnt/models/Llama-3.1-8B-Instruct",
+        kv_table_path="/tmp/decode_kv.pb",
+        device_map_path="/tmp/decode_devmap.txt",
+    )
+    assert "blaze_models.llama.llama_3p1_8b.serve" in decode_cmd
+    assert "--io-socket-descriptor-prefix" in decode_cmd
+    assert spec.decode_socket_prefix in decode_cmd
+    assert "--migration-table-path" in decode_cmd
+
+    p_cfg = llama_pd_disagg.build_llama31_dynamo_prefill_config(
+        spec,
+        model_path="/mnt/models/Llama-3.1-8B-Instruct",
+        kv_table_path="/tmp/prefill_kv.pb",
+        weight_table_path="/tmp/prefill_weights.pb",
+        kvm_control_url="http://127.0.0.1:9081",
+        control_url="http://127.0.0.1:30011",
+    )
+    d_cfg = llama_pd_disagg.build_llama31_dynamo_decode_config(
+        spec,
+        model_path="/mnt/models/Llama-3.1-8B-Instruct",
+        kv_table_path="/tmp/decode_kv.pb",
+        weight_table_path="/tmp/decode_weights.pb",
+        kvm_control_url="http://127.0.0.1:9082",
+        control_url="http://127.0.0.1:30021",
+    )
+    assert p_cfg["backend"] == "tt_metal_prefill"
+    assert p_cfg["service_id"] == "llama31_prefill"
+    assert d_cfg["backend"] == "tt_blaze_decode"
+    assert d_cfg["h2d_socket_id"] == "llama31_8b"
+    assert d_cfg["d2h_socket_id"] == "llama31_8b"
+    assert p_cfg["kv_config_names"] == d_cfg["kv_config_names"] == list(CONFIG_NAMES)
+
+    # 5-part CLI member spec with explicit backend.
+    m5 = pd_weight_coordinator._parse_member_spec("decode:tt_blaze_decode:d0:decode-0:http://127.0.0.1:30021")
+    assert (m5.role, m5.backend, m5.worker_id, m5.kvm_id, m5.control_url) == (
+        "decode",
+        "tt_blaze_decode",
+        "d0",
+        "decode-0",
+        "http://127.0.0.1:30021",
+    )
+
+
+def test_pack_hf_weights_for_llama_prefill_matches_tt_metal_qkv_packer():
+    from models.demos.llama_3p1_8b_d_p.reference.llama_3p1_8b_config import Llama31_8BConfig
+    from models.demos.llama_3p1_8b_d_p.tt.qkv import QKVProjection
+
+    gen = torch.Generator().manual_seed(42)
+    h = Llama31_8BConfig.EMB_SIZE  # 4096
+    inter = 14336
+    q_w = torch.randn((h, h), generator=gen, dtype=torch.bfloat16)
+    k_w = torch.randn(
+        (Llama31_8BConfig.NUM_KEY_VALUE_HEADS * Llama31_8BConfig.HEAD_DIM, h), generator=gen, dtype=torch.bfloat16
+    )
+    v_w = torch.randn(
+        (Llama31_8BConfig.NUM_KEY_VALUE_HEADS * Llama31_8BConfig.HEAD_DIM, h), generator=gen, dtype=torch.bfloat16
+    )
+    o_w = torch.randn((h, h), generator=gen, dtype=torch.bfloat16)
+    gate_w = torch.randn((inter, h), generator=gen, dtype=torch.bfloat16)
+    up_w = torch.randn((inter, h), generator=gen, dtype=torch.bfloat16)
+    down_w = torch.randn((h, inter), generator=gen, dtype=torch.bfloat16)
+    in_norm = torch.randn((h,), generator=gen, dtype=torch.bfloat16)
+    post_norm = torch.randn((h,), generator=gen, dtype=torch.bfloat16)
+
+    hf_sd = {
+        "model.layers.0.input_layernorm.weight": in_norm,
+        "model.layers.0.post_attention_layernorm.weight": post_norm,
+        "model.layers.0.self_attn.q_proj.weight": q_w,
+        "model.layers.0.self_attn.k_proj.weight": k_w,
+        "model.layers.0.self_attn.v_proj.weight": v_w,
+        "model.layers.0.self_attn.o_proj.weight": o_w,
+        "model.layers.0.mlp.gate_proj.weight": gate_w,
+        "model.layers.0.mlp.up_proj.weight": up_w,
+        "model.layers.0.mlp.down_proj.weight": down_w,
+    }
+    packed = llama_pd_disagg.pack_hf_weights_for_llama_prefill(hf_sd, num_layers=1, tp=8)
+
+    expected_qkv = QKVProjection._pack_raw_hf_weights(
+        {"q_proj.weight": q_w, "k_proj.weight": k_w, "v_proj.weight": v_w}
+    ).to(torch.bfloat16)
+    assert torch.equal(packed["layers.0.qkv.qkv_weight"], expected_qkv)
+    assert tuple(packed["layers.0.input_norm.weight"].shape) == (1, 1, h // 32, 32)
+    assert tuple(packed["layers.0.post_attention_norm.weight"].shape) == (1, 1, h // 32, 32)
+    assert torch.equal(packed["layers.0.output_projection.o_weight"], o_w.transpose(-2, -1))
+    assert torch.equal(packed["layers.0.mlp.gate_weight"], gate_w.transpose(-2, -1))
+    assert torch.equal(packed["layers.0.mlp.up_weight"], up_w.transpose(-2, -1))
+    assert torch.equal(packed["layers.0.mlp.down_weight"], down_w.transpose(-2, -1))
+
+
+def test_llama_prefill_weight_control_runtime_and_pd_coordinator_on_device(tmp_path):
+    device = _device()
+
+    # Build a PrefillModel-shaped set of live DRAM weight tensors on Blackhole.
+    live_emb, _ = _make_bf16_tensor(device, (1, 1, 64, 64), seed=1, layout=ttnn.ROW_MAJOR_LAYOUT)
+    live_in_norm, _ = _make_bf16_tensor(device, (1, 1, 2, 32), seed=2, layout=ttnn.ROW_MAJOR_LAYOUT)
+    live_post_norm, _ = _make_bf16_tensor(device, (1, 1, 2, 32), seed=3, layout=ttnn.ROW_MAJOR_LAYOUT)
+    live_qkv, _ = _make_bf16_tensor(device, (1, 1, 64, 96), seed=4, layout=ttnn.TILE_LAYOUT)
+    live_o, _ = _make_bf16_tensor(device, (64, 64), seed=5, layout=ttnn.TILE_LAYOUT)
+    live_gate, _ = _make_bf16_tensor(device, (64, 128), seed=6, layout=ttnn.TILE_LAYOUT)
+    live_up, _ = _make_bf16_tensor(device, (64, 128), seed=7, layout=ttnn.TILE_LAYOUT)
+    live_down, _ = _make_bf16_tensor(device, (128, 64), seed=8, layout=ttnn.TILE_LAYOUT)
+
+    prefill_model_stub = types.SimpleNamespace(
+        embedding=types.SimpleNamespace(weight=live_emb),
+        layers=[
+            types.SimpleNamespace(
+                input_norm=types.SimpleNamespace(weight=live_in_norm),
+                post_attention_norm=types.SimpleNamespace(weight=live_post_norm),
+                qkv=types.SimpleNamespace(qkv_weight=live_qkv),
+                output_projection=types.SimpleNamespace(o_weight=live_o),
+                mlp=types.SimpleNamespace(gate_weight=live_gate, up_weight=live_up, down_weight=live_down),
+            )
+        ],
+        head=None,
+    )
+    live_weights = llama_pd_disagg.extract_llama_prefill_weight_dict(prefill_model_stub)
+    initial_addrs = {k: int(t.buffer_address()) for k, t in live_weights.items()}
+
+    # Build updated trainer weights (TILE_LAYOUT for KVM transport) matching live prefill shapes.
+    new_weights = {}
+    new_hosts = {}
+    for idx, (k, live_t) in enumerate(live_weights.items()):
+        t_new, h_new = _make_bf16_tensor(device, tuple(live_t.shape), seed=100 + idx, layout=ttnn.TILE_LAYOUT)
+        new_weights[k] = t_new
+        new_hosts[k] = h_new
+
+    manifest = llama_pd_disagg.build_llama_prefill_staging_manifest(live_weights)
+    prefill_receiver = kvm_weight_bridge.KvmWeightReceiver(
+        submeshes=[device],
+        manifest=manifest,
+        host_name="prefill-0",
+        mesh_id_override=1,
+        pb_path=str(tmp_path / "prefill_weights.pb"),
+        num_slots=1,
+    )
+    decode_receiver = kvm_weight_bridge.KvmWeightReceiver(
+        submeshes=[device],
+        manifest=manifest,
+        host_name="decode-0",
+        mesh_id_override=2,
+        pb_path=str(tmp_path / "decode_weights.pb"),
+        num_slots=1,
+    )
+
+    truncated_calls: List[Tuple[int, int]] = []
+
+    class _FakeLlamaKVCache:
+        num_users = 2
+
+        def truncate_prefix(self, slot_idx: int, prefix_len: int) -> None:
+            truncated_calls.append((int(slot_idx), int(prefix_len)))
+
+    prefill_rt = llama_pd_disagg.LlamaPrefillWeightControlRuntime(
+        receiver=prefill_receiver,
+        live_weights=live_weights,
+        kv_caches=[_FakeLlamaKVCache()],
+        kv_contract=llama_pd_disagg.llama31_prefill_kv_contract(),
+        initial_version=0,
+    )
+    prefill_srv = llama_pd_disagg.start_prefill_weight_control_server(prefill_rt, host="127.0.0.1", port=0)
+    prefill_th = threading.Thread(target=prefill_srv.serve_forever, daemon=True)
+    prefill_th.start()
+    prefill_url = f"http://127.0.0.1:{prefill_srv.server_address[1]}"
+
+    # Decode worker (tt_blaze_decode role) tracking version & flush calls.
+    decode_state = {"version": 0, "flushes": 0}
+
+    class _BlazeDecodeHandler(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def _reply(self, obj):
+            raw = json.dumps(obj).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):
+            if self.path == "/landing_slot":
+                self._reply({"landing_slot": 0, "active_version": decode_state["version"]})
+            else:
+                self._reply({"status": "ok", "backend": "tt_blaze_decode", "active_version": decode_state["version"]})
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            if self.path == "/pause_generation":
+                self._reply({"status": "ok", "landing_slot": 0, "weight_version": decode_state["version"]})
+            elif self.path == "/commit_weights":
+                decode_state["version"] = int(body["weight_version"])
+                self._reply({"status": "ok", "weight_version": decode_state["version"]})
+            elif self.path == "/flush_cache":
+                decode_state["flushes"] += 1
+                self._reply({"status": "ok"})
+            else:
+                self._reply({"status": "ok"})
+
+    decode_srv, decode_th, decode_url = _serve_http(_BlazeDecodeHandler)
+
+    # Loopback KVM server that actually copies trainer send_pads -> receiver slot_pads on Blackhole!
+    receivers_by_id = {"prefill-0": prefill_receiver, "decode-0": decode_receiver}
+    sender_box: Dict[str, Any] = {}
+
+    class _LocalKvmServer(BaseHTTPRequestHandler):
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length", "0") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8"))
+            dst_id = str(body["receiver"])
+            dst_slot = int(body["dst_slot"])
+            rcv = receivers_by_id[dst_id]
+            snd = sender_box["sender"]
+            dst_pads = rcv.slot_weight_dicts(dst_slot)[0]
+            for key in snd.summary.keys:
+                ttnn.copy(snd.send_pads[key], dst_pads[key])
+            ttnn.synchronize_device(device)
+            raw = json.dumps({"status": "SUCCESSFUL", "duration_ms": 0.5}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+    kvm_srv, kvm_th, kvm_url = _serve_http(_LocalKvmServer)
+    sender = kvm_weight_bridge.KvmWeightSender(
+        mesh_device=device,
+        template_weights=new_weights,
+        kvm_url=kvm_url,
+        pb_path=str(tmp_path / "trainer_weights.pb"),
+    )
+    sender_box["sender"] = sender
+
+    coord = pd_weight_coordinator.PDWeightCoordinator(
+        [
+            pd_weight_coordinator.PDPoolMember("p0", "prefill", prefill_url, "prefill-0", backend="tt_metal_prefill"),
+            pd_weight_coordinator.PDPoolMember("d0", "decode", decode_url, "decode-0", backend="tt_blaze_decode"),
+        ],
+        prefill_kv_contract=llama_pd_disagg.llama31_prefill_kv_contract(),
+        decode_kv_contract=llama_pd_disagg.llama31_decode_kv_contract(),
+    )
+
+    try:
+        health = coord.health()
+        assert health["prefill_backends"] == ["tt_metal_prefill"]
+        assert health["decode_backends"] == ["tt_blaze_decode"]
+        assert health["prefill_kv_contract"]["chunk_size_bytes"] == 4352
+
+        # Verify pause_generation waits for an active prefill_chunk() to drain.
+        in_chunk = threading.Event()
+        release_chunk = threading.Event()
+
+        def _active_chunk() -> None:
+            with prefill_rt.chunk_execution_guard():
+                in_chunk.set()
+                release_chunk.wait(timeout=5.0)
+
+        chunk_th = threading.Thread(target=_active_chunk, daemon=True)
+        chunk_th.start()
+        assert in_chunk.wait(timeout=5.0)
+
+        pause_done = threading.Event()
+        pause_result: Dict[str, Any] = {}
+
+        def _do_pause() -> None:
+            pause_result["res"] = coord.pause_generation()
+            pause_done.set()
+
+        pause_th = threading.Thread(target=_do_pause, daemon=True)
+        pause_th.start()
+        _time.sleep(0.05)
+        assert not pause_done.is_set()
+        release_chunk.set()
+        chunk_th.join(timeout=5.0)
+        pause_th.join(timeout=5.0)
+        assert pause_done.is_set()
+
+        # Stream updated weights from trainer DRAM -> prefill + decode staging DRAM via KVM.
+        targets = [(t["kvm_id"], int(t["landing_slot"])) for t in pause_result["res"]["targets"]]
+        sender.send_weights_multi(new_weights, targets)
+
+        # Commit v1 atomically, flush KV caches on both pools, and resume.
+        commit_res = coord.commit_weights(1)
+        assert commit_res["weight_version"] == 1
+        coord.flush_cache()
+        coord.resume_generation()
+
+        # Live prefill device buffers must match the new weights AND keep the exact same DRAM addresses.
+        for key, live_t in live_weights.items():
+            assert int(live_t.buffer_address()) == initial_addrs[key]
+            got = ttnn.to_torch(live_t)
+            assert torch.equal(got, new_hosts[key]), f"mismatch on live prefill weight {key}"
+        assert truncated_calls == [(0, 0), (1, 0)]
+        assert decode_state == {"version": 1, "flushes": 1}
+        assert prefill_rt.active_version == 1
+    finally:
+        coord.close()
+        sender.close()
+        prefill_receiver.close()
+        decode_receiver.close()
+        for t in list(live_weights.values()) + list(new_weights.values()):
+            ttnn.deallocate(t)
+        for srv, th in ((prefill_srv, prefill_th), (decode_srv, decode_th), (kvm_srv, kvm_th)):
             srv.shutdown()
             srv.server_close()
             th.join(timeout=5.0)

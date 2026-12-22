@@ -8,7 +8,9 @@ Supports both serving frontends identically so the trainer and multi-turn
 agent orchestrator remain decoupled from the inference frontend:
 
 * ``"sglang"`` — SGLang-compatible ``POST /generate``.
-* ``"dynamo"`` — NVIDIA Dynamo OpenAI-compatible ``POST /v1/completions``,
+* ``"dynamo"`` — NVIDIA Dynamo / ``tt-d-gen`` OpenAI-compatible ``POST /v1/completions``
+  (e.g. disaggregated ``meta-llama/Llama-3.1-8B-Instruct`` with ``tt-metal``
+  ``llama_3p1_8b_d_p`` prefill and ``tt-blaze`` ``llama_3p1_8b`` reload decode),
   accepting raw integer token IDs and returning per-token logprobs + ``weight_version``.
 * ``"auto"`` — Infers ``"dynamo"`` when the URL ends with ``/v1/completions``
   (or ``/v1``), otherwise ``"sglang"``.
