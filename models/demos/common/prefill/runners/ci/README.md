@@ -55,11 +55,11 @@ as described here; untraced RING,RING needs the runner change that gives eager r
 Each launch reloads the weights: the split, tracing, packing and slot count are fixed when the runner starts. A launch
 takes about 3.5 minutes of setup (about 5 cold) and about 30 s of measured request.
 
-K3.1 packed prefill counts non-empty chunks per forward. One long prompt can fill the pack. In eager
+Packed prefill with the MoE block counts non-empty chunks per forward. One long prompt can fill the pack. In eager
 and traced mode, partial packs automatically run one MoE head and tail block per live chunk. Full packs
 retain automatic grouping when compatible with the same weights and buffers. Warmup compiles
 the loop bounds up to the configured pack width (currently at most eight chunks in the MoE metadata).
-FFN norm and dispatch still see the full tensor. Individual pad tokens inside a live chunk stay masked
+Dispatch still sees the full tensor. Individual pad tokens inside a live chunk stay masked
 from routing. For a plan split on chunk boundaries, a fully empty split also skips the routed experts.
 Plans without whole chunks per row block retain their ordinary padding masks and loop bounds.
 

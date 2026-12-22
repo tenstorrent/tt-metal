@@ -43,7 +43,7 @@ void bind_moe_tail(nb::module_& python_module) {
             actual_start, actual_end, metadata: a padded forward's span, as moe_head's (one chunk's scalars, or the
                 forward's metadata words). Without a latent the padding row tiles are skipped: their output rows are
                 zero.
-            active_chunks: process the same prefix as the latent head (0 runs all). Skipped blocks return zero.
+            active_chunks: process the same prefix as the head (0 runs all). Skipped blocks return zero.
             split: the call's piece of the chunk (MoEBlockConfig.chunk_splits), as moe_head's; with a span only.
 
         Returns:

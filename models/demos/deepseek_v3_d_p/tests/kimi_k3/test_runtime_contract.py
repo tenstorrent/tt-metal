@@ -82,12 +82,13 @@ def _model_cls_kwargs() -> list[str]:
     _call_sites("self.MODEL_CLS", bindable=False)
     _call_sites("self._new_model")
     runtime = object.__new__(TtKimiK3Runtime)
-    runtime.config = Mock(mtp_levels=0)
+    runtime.config = Mock(mtp_levels=0, forward_chunks=8, num_users=1, chunk_size=2560, max_seq_len=5120)
     runtime.mesh_device = runtime.hf_config = runtime.mtp_predictor = None
     runtime.MODEL_CLS = Mock()
     runtime._build_model_layers(None, {})
     runtime.MODEL_CLS.assert_called_once()
     assert not runtime.MODEL_CLS.call_args.args, "MODEL_CLS takes keywords only; the test needs updating"
+    assert runtime.MODEL_CLS.call_args.kwargs["partial_counts"] == range(1, 3)
     return list(runtime.MODEL_CLS.call_args.kwargs)
 
 
@@ -497,7 +498,7 @@ def test_compile_rejects_slabs_that_do_not_match_the_runtime(monkeypatch, expect
 
 
 @pytest.mark.parametrize("adapter_name", ["kimi_k3", "kimi_k3_1"])
-def test_build_runtime_hands_the_forward_budget_to_the_runtime(monkeypatch, adapter_name):
+def test_build_runtime_hands_the_forward_budget_to_the_runtime(monkeypatch, adapter_name, expect_error):
     """The runner sizes its sockets and persistent buffers for forward_chunks * chunk_size rows, so a runtime built
     without the budget runs one chunk per forward and its traced input no longer matches the socket. K3 and K3.1
     (which inherits build_runtime) both pack."""
@@ -534,6 +535,8 @@ def test_build_runtime_hands_the_forward_budget_to_the_runtime(monkeypatch, adap
     config = built.call_args.kwargs["config"]
     assert config.forward_chunks == 2
     assert config.forward_chunks == adapter.packed_forward_chunks(params)
+    with expect_error(ValueError, "1..8 chunks"):
+        adapter.packed_forward_chunks(Mock(forward_chunks=9))
 
 
 # --- Kimi-K3.1 packed forwards: a DSA indexer per layer, no indexer indices between ranks ---

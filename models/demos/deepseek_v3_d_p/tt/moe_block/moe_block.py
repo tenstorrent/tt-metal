@@ -18,6 +18,7 @@ import torch
 from loguru import logger
 
 import ttnn
+from models.demos.common.prefill.packed_activations import pad_activation
 
 moe_block_utils = ttnn._ttnn.operations.experimental.moe_block
 
@@ -100,6 +101,7 @@ class MoEBlock:
         self.full_words = None  # (a chunk with padding rows and no span of the caller's: (0, chunk) device words)
         self._plan_splits(ask, accumulator_count, fixed_b=int(resources.config.chunk_splits))
         self.splits = max(1, int(resources.config.chunk_splits))
+        self.split_rows = int(resources.config.split_tokens) // topo["R"]
         self.row_blocks = int(self.head_fit.row_blocks)
         self.chunk_aligned = (
             resources.config.chunk_aligned
@@ -244,8 +246,8 @@ class MoEBlock:
         call; or chunks = the forward's PrefillChunks (anything with slot_id / actual_start / actual_end, or
         (slot, start, end) tuples; empty ones at the tail), written to the block's persistent words (eager only).
         An explicit active_chunks selects the chunk-aligned loop and limits it to that prefix in the head and
-        latent tail. With device metadata every chunk after the prefix must be empty on every replay. Omitting
-        the bound runs the entire pack and allows the planner to group chunks in a single iteration."""
+        tail. With device metadata every chunk after the prefix must be empty on every replay. Without a bound,
+        device metadata runs the entire pack. Eager host chunks supply the bound automatically."""
         with _zone("MoEBlock forward"):
             return self._call(x, weights, actual_start, actual_end, metadata, chunks, active_chunks)
 
@@ -292,6 +294,10 @@ class MoEBlock:
                 host = ttnn.from_torch(torch.tensor([[[words]]], dtype=torch.int64), dtype=ttnn.uint32,
                                        layout=ttnn.ROW_MAJOR_LAYOUT)  # fmt: skip
                 ttnn.copy_host_to_device_tensor(host, self.meta_words)
+            # The host knows the live prefix in eager mode. A device-only record
+            # can change on replay, so only specialize it with an explicit bound.
+            if self.chunk_aligned and active_chunks is None and 0 < words[0] < F:
+                return dict(metadata=self.meta_words, active_chunks=words[0])
             return dict(metadata=self.meta_words)
         if isinstance(metadata, ttnn.Tensor):
             return dict(metadata=metadata)
@@ -323,28 +329,40 @@ class MoEBlock:
             return self._forward(x, weights, span)
         # (splits: the whole block a piece of each chip's rows - every piece reads the experts' weights again)
         rows, width = int(x.shape[-2]), int(x.shape[-1])
-        r = rows // self.splits
+        r = self.split_rows
         # The metadata covers the entire forward. The head and tail take a loop bound
         # local to this split, and a completely empty split needs no expert weights.
-        active = span.get("active_chunks", self.splits * self.row_blocks)
+        capacity = self.splits * self.row_blocks
+        active = span.get("active_chunks", capacity)
+        live_splits = (active + self.row_blocks - 1) // self.row_blocks
+        assert rows in (r * live_splits, r * self.splits)
+        # Fully occupied splits may group chunks. An explicit bound equal to
+        # capacity forces the aligned reference on every split.
+        force_aligned = span.get("active_chunks") == capacity
+        unbounded = span.copy()
+        unbounded.pop("active_chunks", None)
         outs = []
-        for j in range(self.splits):
-            remaining = active - j * self.row_blocks
-            if remaining <= 0:
-                break
-            local_span = dict(span, active_chunks=min(remaining, self.row_blocks)) if "active_chunks" in span else span
+        for j in range(live_splits):
+            live = min(self.row_blocks, active - j * self.row_blocks)
+            local_span = unbounded
+            if force_aligned or live < self.row_blocks:
+                local_span = dict(unbounded, active_chunks=live)
+            if rows == r:
+                # Already one complete split. Never free an identity slice of the caller's input.
+                return self._forward(x, weights, local_span, split=j)
             xj = ttnn.slice(x, [0, 0, j * r, 0], [1, 1, (j + 1) * r, width], [1, 1, 1, 1],
                             memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
             outs.append(self._forward(xj, weights, local_span, split=j))
             ttnn.deallocate(xj)
-        empty = self.splits - len(outs)
-        zero = ttnn.zeros_like(outs[0]) if empty else None
-        y = ttnn.concat(outs + [zero] * empty, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        if zero is not None:
-            ttnn.deallocate(zero)
-        for t in outs:
-            ttnn.deallocate(t)
-        return y
+        if len(outs) == 1:
+            y = outs[0]
+        else:
+            y = ttnn.concat(outs, dim=2, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+            for out in outs:
+                ttnn.deallocate(out)
+        # A full-width caller expects zeros for skipped splits. Compact residuals
+        # only supply the executed splits and discard any intra-split padding.
+        return pad_activation(y, rows) if y.shape[2] < rows else y
 
     def _forward(self, x, weights, span, split: int = 0) -> ttnn.Tensor:
         """One split (the whole chunk without splits): the head (its own row blocks), the dispatch, the routed experts,

@@ -628,8 +628,9 @@ def _count_moe_picks(monkeypatch):
         y = call(self, x, *args, chunks=chunks, forward_chunks=forward_chunks, **kwargs)
         chips = self.mesh.get_num_devices()
         sp = tuple(self.mesh.shape)[self.options.sp_axis]
-        assert x.shape[-2] * sp == stage_layout(self.mesh).chunk * forward_chunks
-        block = self._block(int(x.shape[-2]) * sp, forward_chunks)
+        chunk = stage_layout(self.mesh).chunk
+        assert x.shape[-2] * sp == chunk * kwargs["residual_chunks"]
+        block = self._block(chunk * forward_chunks, forward_chunks)
         assert block.splits == 1, f"layer {self.layer_idx}: the MoE block ran as {block.splits} splits"
         active = kwargs["active_chunks"]
         if active == forward_chunks == 4:
@@ -1024,11 +1025,13 @@ def test_k31_real_moe_packed_eager_warmup(mesh_device, device_params, forward_ch
     indirect=["mesh_device", "device_params"],
 )
 @pytest.mark.parametrize(
-    "traced, residual, forward_chunks",
-    [(False, "plain", 2), (True, "attnres", 2), (True, "attnres", 4)],
-    ids=["eager-plain", "traced", "traced-4-chunks"],
+    "traced, residual, forward_chunks, force_fallback",
+    [(False, "plain", 2, False), (True, "attnres", 2, False), (True, "attnres", 4, False), (True, "attnres", 4, True)],
+    ids=["eager-plain", "traced", "traced-4-chunks", "traced-fallback"],
 )
-def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced, residual, forward_chunks):
+def test_k31_packed_pipeline_matches_one_rank(
+    mesh_device, device_params, traced, residual, forward_chunks, force_fallback, monkeypatch
+):
     """Packed forwards over two pipeline ranks (layers 0-11, 12-15) with D2H acks from rank 0.
 
     Eager on the plain residual stream: every layer's KV, index keys and KDA carries on both ranks bit-exact against
@@ -1036,7 +1039,10 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
     chunks per forward and at the production four: the ranks' replays into slots 0..3 bit-exact against the same two
     models run eagerly into slots 4..7, and so are the real rows of the handoff rank 0 sends for the first forward
     with one real chunk (its empty tail skips its attention). The ranks pass no indexer indices: each DSA layer runs
-    its own indexer, so the runner's PP split needs no supports_packed_forward_indexer_indices."""
+    its own indexer, so the runner's PP split needs no supports_packed_forward_indexer_indices.
+
+    The fallback receiver also runs a full-width eager reference with clean padding in slots 8..11. Its
+    state must match exactly. Across AttnRes widths use the same PCC check as the one-chunk comparison."""
     lengths, forwards = (_schedule if forward_chunks == 2 else _schedule4)(mesh_device)
     num_users = len(lengths)
     num_slots = num_users * (2 if traced else 1)
@@ -1094,7 +1100,7 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             first,
             n,
             PIPELINE_LAYERS,
-            num_slots,
+            num_slots + num_users if force_fallback and first else num_slots,
             traced,
             runtime_cls,
             forward_chunks,
@@ -1113,6 +1119,9 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
         metadata_ring=True,
     )
     try:
+        if force_fallback:
+            # A receiver short of trace space runs its full trace even on a partial handoff.
+            monkeypatch.setattr(ranks[1][0], "_real_counts_with_empty_tail", lambda: [])
         for rt, caches in ranks:
             assert not rt.forwards_indexer_indices, "a K3.1 rank passes no indexer indices"
             rt.compile(caches)
@@ -1121,7 +1130,10 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             ranks[0][0].set_d2h_ack_service(d2h)
             for rt, caches in ranks:
                 rt.capture_trace(caches)
-                _assert_skip_captures(rt)
+                if force_fallback and rt is ranks[1][0]:
+                    assert not rt._controllers_by_real_count
+                else:
+                    _assert_skip_captures(rt)
             replays = [_count_replays(rt) for rt, _ in ranks]
             warm = _read_d2h_records(d2h, ranks[0][0].warmup_ack_count())
             logger.info(f"[pipeline] drained {len(warm)} warm-up D2H records")
@@ -1161,7 +1173,9 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
             assert got == want, f"forward {f}: D2H records {got} != {want}"
 
         if traced:
-            assert replays == [_expected_replays(forwards)] * 2, f"replays by real-chunk count per rank {replays}"
+            expected = _expected_replays(forwards)
+            receiver = {forward_chunks: len(forwards)} if force_fallback else expected
+            assert replays == [expected, receiver], f"replays by real-chunk count per rank {replays}"
             assert compiled == [0, 0], f"traced forwards compiled programs, per rank: {compiled}"
             for f, chunks in enumerate(forwards):
                 shifted = [
@@ -1175,6 +1189,16 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
                     diff = (traced_handoff - _handoff_real_rows(mesh_device, h, shifted)).abs().max().item()
                     logger.info(f"[pipeline-traced] forward {f} ({chunks[0]}, empty tail): handoff diff {diff:.3e}")
                     assert diff == 0, f"forward {f}: the traced handoff's real rows differ from eager's by {diff:.3e}"
+                if force_fallback:
+                    wide = [
+                        c if c.is_empty else PrefillChunk(c.slot_id + num_slots, c.actual_start, c.actual_end)
+                        for c in chunks
+                    ]
+                    with monkeypatch.context() as patch:
+                        patch.setattr(rt1.model, "_compact_attn_res", False)
+                        wide_out = rt1.model.forward_packed(h, caches1.kvpe, wide, index_kv_cache=caches1.index)
+                        if wide_out is not None:
+                            ttnn.deallocate(wide_out)
                 out = rt1.model.forward_packed(h, caches1.kvpe, shifted, index_kv_cache=caches1.index)
                 ttnn.deallocate(h)
                 if out is not None:
@@ -1183,10 +1207,22 @@ def test_k31_packed_pipeline_matches_one_rank(mesh_device, device_params, traced
 
         failures = []
         for (rt, caches), (first, n) in zip(ranks, split):
-            state = _state(mesh_device, rt.model.schedule, first, n, caches, range(num_slots))
+            fallback = force_fallback and rt is rt1
+            slots = num_slots + num_users if fallback else num_slots
+            state = _state(mesh_device, rt.model.schedule, first, n, caches, range(slots))
             if traced:
+                if fallback:
+                    failures += _compare(
+                        "fallback vs clean full width",
+                        state,
+                        [(u + num_slots, u) for u in range(num_users)],
+                        exact=True,
+                    )
                 failures += _compare(
-                    f"pipeline-traced rank@{first}", state, [(u + num_users, u) for u in range(num_users)], exact=True
+                    f"pipeline-traced rank@{first}",
+                    state,
+                    [(u + num_users, u) for u in range(num_users)],
+                    exact=not fallback,
                 )
                 continue
             for key, per_slot in sorted(state.items()):

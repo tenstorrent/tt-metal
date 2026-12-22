@@ -126,9 +126,6 @@ class TtKimiK3Block(LightweightModule):
         )
 
         self.moe_block = self.is_moe and moe_block_enabled(model_cfg, moe_impl)
-        self.chunk_aligned_moe = (
-            self.moe_block and forward_chunks > 1 and getattr(model_cfg, "CHUNK_ALIGNED_MOE", False)
-        )
         if self.moe_block:
             # (the MoE block's C++ ops: router, shared expert, latent and routed experts in one call -
             # tt/moe_block/moe_block_ffn.py)
@@ -140,7 +137,7 @@ class TtKimiK3Block(LightweightModule):
                 model_cfg,
                 layer_idx,
                 cache_path=weight_cache_path,
-                options=MoEBlockFfnOptions(sp_axis=sp_axis, chunk_aligned=self.chunk_aligned_moe),
+                options=MoEBlockFfnOptions(sp_axis=sp_axis),
             )
         elif self.is_moe:
             # Kimi-K3 runs the device FP32 gate: one expert group, so there is no grouped-topk
@@ -189,7 +186,7 @@ class TtKimiK3Block(LightweightModule):
                 fuse_tp_collectives=getattr(model_cfg, "FUSE_DENSE_FFN_TP_COLLECTIVES", False),
             )
             if self.ffn.fuses_tp_collectives:
-                # Over all forward_chunks chunks' rows at once.
+                # Prepare the largest gather here. Eager warmup prepares each shorter height before capture.
                 self.ffn.prepare_fused(seq_len * forward_chunks // mesh_device.shape[sp_axis])
 
     def set_trace_controller(self, controller):
@@ -313,7 +310,7 @@ class TtKimiK3Block(LightweightModule):
         non-empty chunk on that chunk's rows with that chunk's context. On K3.1 the MLA is Gated DSA: each chunk also
         writes its index keys to its slot of ``ctx.index_kv_cache`` and runs its own top-k over that slot's prefix
         (TtK3MlaAttention.forward, as in forward()), so nothing indexer-related crosses chunks. Both norms
-        operate on the residual stream, which can hold just the live prefix. The FFN runs once at capacity.
+        operate on the residual stream, which can hold just the live prefix. Only MoE needs the full capacity shape.
         MoE can skip trailing chunks and uses ``packed_padding_config`` to exclude individual pad rows from routing.
 
         on_layer_complete: ``(global layer index, k)`` once per non-empty chunk k, after its attention (and, on an
@@ -414,26 +411,17 @@ class TtKimiK3Block(LightweightModule):
 
         pre_ffn = residual.read()
         ffn_norm_out = self.ffn_norm(pre_ffn)
-        # Only the FFN plan needs the capacity shape. Keep residuals, attention
-        # assembly and both norms compact across layers, including on replay.
-        if count < n:
-            compact = ffn_norm_out
-            ffn_norm_out = ttnn.pad(compact, [(0, 0), (0, 0), (0, (n - count) * rows), (0, 0)], 0.0)
-            ttnn.deallocate(compact)
         ffn_out = self._ffn_path(
             ffn_norm_out,
             actual_isl=None,
             padding_side="right",
             ctx=None,
             packed=True,
-            active_chunks=empty.count(False) if self.chunk_aligned_moe else None,
+            active_chunks=empty.count(False),
+            residual_chunks=count,
             packed_padding_config=packed_padding_config,
         )
         ttnn.deallocate(ffn_norm_out)
-        if count < n:
-            padded = ffn_out
-            ffn_out = ttnn.slice(padded, (0, 0, 0, 0), (1, 1, count * rows, width))
-            ttnn.deallocate(padded)
         residual.write(ffn_out)
         residual.release(pre_ffn)
 
@@ -446,6 +434,7 @@ class TtKimiK3Block(LightweightModule):
         ctx,
         packed: bool = False,
         active_chunks: Optional[int] = None,
+        residual_chunks: Optional[int] = None,
         packed_padding_config=None,
     ) -> ttnn.Tensor:
         """`ctx` is None for a packed forward (``packed``), which passes its MoE padding as ``packed_padding_config``
@@ -457,6 +446,7 @@ class TtKimiK3Block(LightweightModule):
                     ffn_norm_out,
                     forward_chunks=self.forward_chunks,
                     active_chunks=active_chunks,
+                    residual_chunks=residual_chunks,
                     **packed_padding_config.ffn_kwargs(),
                 )
             return self.ffn(

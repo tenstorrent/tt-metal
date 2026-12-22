@@ -406,18 +406,39 @@ std::optional<HeadSchedule> full_schedule(
         return std::nullopt;
     }
     const auto& single = primary.config.layout;
-    const auto& grouped = fit.planned.front().layout;
-    if (grouped.engine_columns != single.engine_columns || grouped.engine_rows != single.engine_rows ||
-        grouped.row_tiles_per_core != single.row_tiles_per_core || grouped.k_step_tiles != single.k_step_tiles ||
-        grouped.row_chunks <= 1 ||
-        grouped.row_chunks * single.router_iterations != single.row_chunks * grouped.router_iterations) {
-        return std::nullopt;
-    }
     HeadSchedule full;
     full.config = primary.config;
     full.config.shape = moe_head_plan_detail::head_shape_of(
         resources, primary.config.shape.accumulators, primary.config.w_dtype, fit.row_blocks);
-    full.config.layout = grouped;
+    auto compatible = [&](const HeadLayout& grouped) {
+        return grouped.engine_columns == single.engine_columns && grouped.engine_rows == single.engine_rows &&
+               grouped.row_tiles_per_core == single.row_tiles_per_core && grouped.k_step_tiles == single.k_step_tiles &&
+               grouped.row_chunks > 1 &&
+               grouped.row_chunks * single.router_iterations == single.row_chunks * grouped.router_iterations;
+    };
+    full.config.layout = fit.planned.front().layout;
+    if (!compatible(full.config.layout)) {
+        // The automatic layout can route several chunks at once. Keep its block
+        // count but try one router iteration per prefix-sized group so the two
+        // schedules use the same router cores and persistent barrier words.
+        const uint32_t iterations = primary.config.shape.row_blocks * single.router_iterations;
+        if (iterations % fit.row_blocks != 0) {
+            return std::nullopt;
+        }
+        const auto alternative = head_plan_fit(
+            full.config.shape,
+            {.l1_free = full.config.l1_free,
+             .cb_floor = full.config.cb_floor,
+             .largest = false,
+             .explain = false,
+             .min_router_iterations = iterations / fit.row_blocks});
+        const auto& plans = alternative.planned;
+        auto it = std::find_if(plans.begin(), plans.end(), [&](const auto& p) { return compatible(p.layout); });
+        if (it == plans.end()) {
+            return std::nullopt;
+        }
+        full.config.layout = it->layout;
+    }
     full.model = make_head_model(resources.mesh_device(), full.config, resources.port_luts());
     if (full.model->planner_instances != primary.model->planner_instances ||
         full.model->planner_cores != primary.model->planner_cores ||
@@ -427,7 +448,7 @@ std::optional<HeadSchedule> full_schedule(
     // A larger tail iteration can exceed L1 even when the prefix schedule fits.
     // Keep the primary schedule in that case, at the same split count.
     try {
-        moe_tail::plan_moe_tail(resources, fit.row_blocks);
+        moe_tail::plan_moe_tail(resources, fit.row_blocks, DataType::BFLOAT8_B);
     } catch (const std::runtime_error& error) {
         log_debug(tt::LogOp, "moe_head: grouped tail plan rejected: {}", error.what());
         return std::nullopt;
@@ -467,7 +488,7 @@ const MoEHeadSetup& setup_moe_head(
         bind_words(resources, key, setup.primary);
         setup.inputs = persistent_inputs(resources, *setup.primary.model, fit.row_blocks);
         setup.arena_bytes = head_tensor_shapes(*setup.primary.model).arena_bytes;
-        if (program_config.shape.chunk_aligned && dims.latent_dim) {
+        if (program_config.shape.chunk_aligned) {
             const auto& automatic = plan_head(resources, dtypes, accumulators, free_l1, floor, false);
             setup.full = full_schedule(resources, setup.primary, automatic);
             if (automatic.ok && automatic.row_blocks < fit.row_blocks && !setup.full) {
@@ -477,6 +498,13 @@ const MoEHeadSetup& setup_moe_head(
                     fit.row_blocks);
             }
             if (setup.full) {
+                const auto grouped =
+                    resources.plan<uint32_t>(moe_tail::kGroupedRowBlocks, [&] { return automatic.row_blocks; });
+                TT_FATAL(
+                    grouped == automatic.row_blocks,
+                    "moe_head: a resource cannot share tail schedules with different grouped block counts ({} and {})",
+                    grouped,
+                    automatic.row_blocks);
                 bind_words(resources, key, *setup.full);
                 setup.arena_bytes = std::max(setup.arena_bytes, head_tensor_shapes(*setup.full->model).arena_bytes);
             }
@@ -533,13 +561,11 @@ MoEHeadOutputs moe_head(
         "moe_head: a chunk with padding rows (MoEBlockConfig.pad_tokens) takes actual_start / actual_end");
     TT_FATAL(split < resources.config().splits(), "moe_head: split {} of {}", split, resources.config().splits());
     const auto& setup = setup_moe_head(resources, dtypes, accumulators, l1_free);
-    const auto& config = resources.config();
     const HeadSchedule& schedule = !active_chunks && setup.full ? *setup.full : setup.primary;
     const uint32_t blocks = schedule.config.shape.row_blocks;
     TT_FATAL(
-        !active_chunks || (metadata && resources.dims().latent_dim && !config.pad_tokens &&
-                           blocks * config.splits() == config.forward_chunks && active_chunks <= blocks),
-        "moe_head: active_chunks requires a latent packed prefix with one row block per chunk");
+        !active_chunks || (metadata && schedule.config.shape.chunk_aligned && active_chunks <= blocks),
+        "moe_head: active_chunks requires a packed prefix with one row block per chunk");
     MoEHeadParams params{
         .config = schedule.config,
         .plan_key = resources.plan_key(),

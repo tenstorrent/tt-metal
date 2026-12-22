@@ -51,6 +51,11 @@ const EnginePlanPtr& engine_plan(MoEBlockResources& resources, uint32_t w_tile_b
     const auto& dims = resources.dims();
     const uint32_t tp_size = resources.topology().C;
     TT_FATAL(dims.latent_dim.has_value(), "moe_tail: the engine is a latent model's tail");
+    if (const auto* grouped = resources.find_plan<uint32_t>(kGroupedRowBlocks); grouped && row_blocks == *grouped) {
+        TT_FATAL(
+            w_tile_bytes == w_up_tile_bytes(DataType::BFLOAT8_B),
+            "moe_tail: grouped packed execution requires bfloat8_b W_up weights");
+    }
     TT_FATAL(dims.latent_norm, "moe_tail: the engine always rms-normalizes the latent (latent_norm off)");
     TT_FATAL(
         dims.emb_dim % (tt::constants::TILE_WIDTH * tp_size) == 0,
@@ -96,9 +101,9 @@ Tensor moe_tail(
     TT_FATAL(y_own.logical_shape()[-2] % row_blocks == 0, "moe_tail: y_own's rows over {} row blocks", row_blocks);
     const auto& config = resources.config();
     TT_FATAL(
-        !active_chunks || (metadata && dims.latent_dim && !config.pad_tokens &&
+        !active_chunks || (metadata && config.chunk_aligned && !config.pad_tokens &&
                            row_blocks * config.splits() == config.forward_chunks && active_chunks <= row_blocks),
-        "moe_tail: active_chunks requires a latent packed prefix with one row block per chunk");
+        "moe_tail: active_chunks requires a packed prefix with one row block per chunk");
     MoETailParams params{
         .plan_key = resources.plan_key(),
         .math_fidelity = math_fidelity,
@@ -148,10 +153,16 @@ Tensor moe_tail(
         // (the fence's arrival and ready words; the z-ready words are a per-call CB on the ports)
         inputs.arrival = resources.persistent_words("moe_tail/all_to_all_arrival", plan->port_union, 4);
         inputs.ready = resources.persistent_words("moe_tail/all_to_all_ready", plan->port_union, 4);
+        // A partial call can be the first call. Reserve the full schedule's
+        // staging space up front and use only its prefix for smaller blocks.
+        const auto* grouped = resources.find_plan<uint32_t>(kGroupedRowBlocks);
+        const uint32_t staging_rows =
+            grouped ? rows_of(resources, *grouped) / resources.topology().C : geometry.owned_rows;
+        TT_FATAL(staging_rows >= geometry.owned_rows, "moe_tail: all-to-all staging is too small");
         inputs.staging = resources.persistent_tensor(
             "moe_tail/all_to_all_staging",
             tt::tt_metal::TensorSpec(
-                ttnn::Shape({1, 1, geometry.owned_rows, geometry.hidden_dim}),
+                ttnn::Shape({1, 1, staging_rows, geometry.hidden_dim}),
                 tt::tt_metal::TensorLayout(
                     DataType::BFLOAT16, tt::tt_metal::PageConfig(Layout::TILE), ttnn::DRAM_MEMORY_CONFIG)));
     }

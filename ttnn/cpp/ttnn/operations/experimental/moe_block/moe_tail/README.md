@@ -5,6 +5,9 @@
 The last op of the MoE block: it brings the routed experts' combined rows back into the residual's layout
 `[1, 1, S/SP, H/TP]` and adds the shared expert's output. The TP group is the mesh row.
 
+The optional grouped schedule for a full packed split plans the latent projection with BF8
+`W_up` weights. Use the primary schedule for BF16 weights. Activations and outputs remain BF16.
+
 ## What it does
 
 In practice it is one of two fused ops, picked by the model (`resources.dims().latent_dim`):
@@ -44,8 +47,10 @@ program; the tensor addresses are fixups the kernels add from their common args,
 
 A padded forward (moe_head's `actual_start` / `actual_end` or `metadata`): the all-to-all skips the row tiles with no
 real row and writes zeros to the output's padding row tiles. The latent engine computes every row of each active
-block. For a chunk-aligned plan, pass the same `active_chunks` prefix as the head. The writer zeros the rest of
-the output so the residual retains its packed shape.
+block. For a chunk-aligned plan, pass the same `active_chunks` prefix as the head. Both tails limit compute and
+communication to that prefix. The writer zeros the remaining output so the residual retains its packed shape.
+The all-to-all tail allocates one staging buffer sized for the larger grouped block, even when the first
+forward is partial. Each smaller block reuses the start of that buffer.
 
 ## Tests
 

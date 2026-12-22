@@ -133,13 +133,14 @@ def _sd(latent: bool):
     return sd
 
 
-def _block(head_lay, flat=None, accumulators=16):
+def _block(head_lay, flat=None, accumulators=16, chunk_aligned=False):
     return SimpleNamespace(
         resources=SimpleNamespace(head_lay=head_lay),
         dtypes=SimpleNamespace(shared_weights="WeightDtype.Bf8"),
         accumulators=accumulators,
         row_blocks=1,
         plan=SimpleNamespace(flat_plan=SimpleNamespace(as_dict=lambda: dict(flat or FLAT))),
+        chunk_aligned=chunk_aligned,
     )
 
 
@@ -187,6 +188,18 @@ def test_same_packing_reused(ops):
     assert len(ops.heads) == 1 and len(ops.routed) == 1
 
 
+@pytest.mark.parametrize("latent", [False, True])
+def test_chunk_aligned_weight_reuse(ops, latent):
+    """A prefix plan retains the full pack's weight layout, including latent tile mixing."""
+    ffn = _ffn(latent)
+    full = ffn._weights(_block(_lay(NCH=2)))
+    prefix = ffn._weights(_block(_lay(NCH=1), chunk_aligned=True))
+    assert prefix.head is full.head and prefix.gate_up is full.gate_up
+    single = ffn._weights(_block(_lay(NCH=1)))
+    assert (single.head is full.head) == (not latent)
+    assert single.gate_up is full.gate_up
+
+
 def test_routed_layout_change(ops):
     """A block whose flat plan lays the experts out differently (gate/up slots, or only the down cores' DRAM banks) gets
     its own routed weights; the head (same plan) is kept."""
@@ -225,3 +238,9 @@ def test_softmax_router_refuses_a_bias(ops, expect_error):
     with expect_error(AssertionError, "softmax router takes no score correction bias"):
         ffn._weights(_block(_lay()))
     assert not ops.heads
+
+
+def test_reject_oversized_pack_before_device_setup(expect_error):
+    ffn = object.__new__(mbf.TtMoEBlockFfn)
+    with expect_error(ValueError, "1..8 chunks"):
+        ffn._block(9 * 2560, forward_chunks=9)
