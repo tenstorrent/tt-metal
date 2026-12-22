@@ -20,6 +20,7 @@
 #include <tt-metalium/utils/work_split.hpp>  // corerange_to_cores
 #include <array>
 #include <cmath>
+#include <cstdlib>
 #include <bit>
 #include <string>
 #include <vector>
@@ -88,7 +89,7 @@ struct OpDims {
     uint32_t vDHt;
     uint32_t Skt;                // tiles per chunk along keys
     uint32_t Sqt;                // query tile-rows (32 heads each)
-    uint32_t packed_page_bytes;  // scaled FP8 packed row stride (0 otherwise)
+    uint32_t packed_page_bytes;  // DRAM row stride for dequantization or history staging
     tt::DataFormat q_df;         // native (row-major) Q format
     tt::DataFormat kv_df;        // native (row-major) KV format
 };
@@ -114,7 +115,8 @@ OpDims op_dims(const SparseSDPAParams& attrs, const SparseSDPAInputs& t) {
         .vDHt = attrs.v_dim / TILE_WIDTH,
         .Skt = attrs.k_chunk_size / TILE_WIDTH,
         .Sqt = H / TILE_HEIGHT,
-        .packed_page_bytes = scaled_kv ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
+        .packed_page_bytes =
+            (scaled_kv || t.history) ? static_cast<uint32_t>(t.kv.mesh_buffer().aligned_page_size()) : 0u,
         .q_df = tt::tt_metal::datatype_to_dataformat_converter(t.q.dtype()),
         .kv_df = tt::tt_metal::datatype_to_dataformat_converter(t.kv.dtype()),
     };
@@ -252,6 +254,41 @@ uint64_t cb_footprint(const tt::tt_metal::ProgramDescriptor::CBDescriptors& cbs,
     return bytes;
 }
 
+// Two-source tooling overrides of history staging, read from the environment on every dispatch (select_plan feeds the
+// program hash, so a changed setting builds its own program):
+//   TT_SPARSE_SDPA_STAGE=off|auto|<N>  off (default) skips staging. auto runs the planner.
+//                                      N requests up to N sampled-first blocks (0 runs just the sampler).
+//   TT_SPARSE_SDPA_STAGE_STATS=1       count picks and staged hits per RISC (profiler data, see the reader).
+struct StageOverride {
+    bool off = false;
+    uint32_t force = ::sparse_sdpa::kv_stage::FORCE_AUTO;
+    bool stats = false;
+};
+
+StageOverride stage_override() {
+    StageOverride o{.off = true};
+    if (const char* v = std::getenv("TT_SPARSE_SDPA_STAGE"); v != nullptr && *v != '\0') {
+        const std::string mode(v);
+        o.off = mode == "off";
+        if (!o.off && mode != "auto") {
+            char* end = nullptr;
+            const unsigned long n = std::strtoul(v, &end, 10);
+            TT_FATAL(
+                *end == '\0' && end != v && n <= ::sparse_sdpa::kv_stage::MAX_STAGED_BLOCKS,
+                "TT_SPARSE_SDPA_STAGE must be off, auto or a block count <= {} (got '{}')",
+                ::sparse_sdpa::kv_stage::MAX_STAGED_BLOCKS,
+                mode);
+            o.force = static_cast<uint32_t>(n);
+        }
+    }
+    if (const char* v = std::getenv("TT_SPARSE_SDPA_STAGE_STATS"); v != nullptr) {
+        const std::string stats(v);
+        TT_FATAL(stats == "0" || stats == "1", "TT_SPARSE_SDPA_STAGE_STATS must be 0 or 1 (got '{}')", stats);
+        o.stats = stats == "1";
+    }
+    return o;
+}
+
 // KV staging: L1 left unused below the lowest L1 tensor, and the step its page count is rounded down to (both keep
 // the program, a cache key, unchanged when that tensor moves a little).
 constexpr uint64_t STAGE_L1_HEADROOM_BYTES = 16 * 1024;
@@ -315,7 +352,11 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
         plan = Plan{.split_k = false, .num_used = num_cores};
     }
     plan.k_slabs = min_slabs;
-    if (!attrs.has_scaled_kv()) {
+    // Preserve single-source behavior. Only the Flash BF16 width is targeted for this experiment.
+    const StageOverride override = t.history ? stage_override() : StageOverride{};
+    plan.stage_stats = override.stats;
+    plan.stats_free_l1 = override.stats ? static_cast<uint32_t>(free_l1) : 0u;
+    if (!attrs.has_scaled_kv() && (!t.history || override.off || t.kv.logical_shape()[3] != 512)) {
         return plan;
     }
     // KV staging (kv_stage in sparse_sdpa_common.hpp) takes the L1 left after the op's other CBs (scaled FP8 kv, in
@@ -327,11 +368,11 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     const uint32_t chunk_local = bc ? attrs.block_cyclic->chunk_local : 0;
     const uint32_t banks = t.kv.device()->allocator()->get_num_banks(tt::tt_metal::BufferType::DRAM);
     // kv's rows: the cache, or a dispatch buffer's capacity (at least the rows the picks span).
-    const uint32_t kv_rows = t.kv.logical_shape()[2];
+    const uint32_t kv_rows = (t.history ? *t.history : t.kv).logical_shape()[2];
     const uint32_t shift = ks::block_shift(kv_rows);
-    // Staging copies contiguous runs from one base. Two-source gathers resolve the base per pick.
+    // Staging copies contiguous runs from one base. Two-source gathers stage only history.
     const bool can_stage =
-        !t.history && !t.kv.memory_config().is_sharded() &&
+        !override.off && !t.kv.memory_config().is_sharded() &&
         attrs.worker_core_grid.merge_ranges().ranges().size() <= dataflow_kernel_lib::MAX_MCAST_RECTANGLES &&
         ks::supported(bc, chunk_local, banks) && (kv_rows >> shift) > 0;
     const uint32_t slot_bytes = op_dims(attrs, t).packed_page_bytes;
@@ -364,7 +405,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
             depths.push_back({slabs, stage_pages, blocks_for(stage_pages)});
         }
     };
-    const uint32_t chunk_slabs = attrs.k_chunk_size / tt::constants::TILE_HEIGHT;
+    const uint32_t chunk_slabs = attrs.has_scaled_kv() ? attrs.k_chunk_size / tt::constants::TILE_HEIGHT : 0u;
     for (uint32_t slabs = chunk_slabs; slabs > min_slabs; slabs /= 2) {
         if (chunk_slabs % slabs == 0) {
             add_depth(slabs, false);
@@ -383,6 +424,7 @@ SparseSDPAOperation::SparseSDPAProgramFactory::Plan SparseSDPAOperation::SparseS
     plan.k_slabs = chosen->slabs;
     plan.stage_pages = chosen->stage_pages;
     plan.block_shift = plan.stage_pages > 0 ? shift : 0u;
+    plan.stage_force = plan.stage_pages > 0 ? override.force : ks::FORCE_AUTO;
     return plan;
 }
 
@@ -435,6 +477,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         stage_align.l1,
         stage_align.dram,
         plan.block_shift};
+    const auto stage_stats = static_cast<uint32_t>(plan.stage_stats);
 
     // ---- compile-time args ----
     // CB ids are passed to each kernel as compile-time args (the SparseCB enum is the single source). Each block's
@@ -469,7 +512,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
         reader_ct.end(),
         {scaled_kv, v_dim, cb_k_scale_bcast, packed_page_bytes, cb_kreq, cb_kack, split_k, fused_dequant});
     reader_ct.insert(reader_ct.end(), stage_ct.begin(), stage_ct.end());
-    reader_ct.push_back(dq_slab_group);
+    reader_ct.insert(reader_ct.end(), {dq_slab_group, plan.stage_force, stage_stats, plan.stats_free_l1});
     TT_FATAL(
         reader_ct.size() == ::sparse_sdpa::reader_ct_arg::END,
         "sparse_sdpa reader compile-time argument layout is out of sync");
@@ -504,6 +547,7 @@ tt::tt_metal::ProgramDescriptor SparseSDPAOperation::SparseSDPAProgramFactory::c
          fused_dequant,
          q_elem_bytes});
     writer_ct.insert(writer_ct.end(), stage_ct.begin(), stage_ct.end());
+    writer_ct.push_back(stage_stats);
     TT_FATAL(
         writer_ct.size() == ::sparse_sdpa::writer_ct_arg::END,
         "sparse_sdpa writer compile-time argument layout is out of sync");

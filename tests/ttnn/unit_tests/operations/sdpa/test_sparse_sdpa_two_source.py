@@ -30,7 +30,7 @@ def _indices(split, rows):
 
 
 @run_for_blackhole()
-def test_sparse_sdpa_two_source_exact(device):
+def test_sparse_sdpa_two_source_exact(device, monkeypatch):
     """Match a physically joined BF16 table, including fresh addresses on a cache hit and replay."""
     gen = torch.Generator().manual_seed(73)
 
@@ -73,6 +73,13 @@ def test_sparse_sdpa_two_source_exact(device):
     updated = -kv
     expected_updated = reference(updated, b[2])
     device.clear_program_cache()
+    # At least one full history block plus an unstaged tail. Prove the sampler-only,
+    # automatic, disabled and forced plans are distinct before replaying forced.
+    for count, mode in enumerate(("off", "0", "auto", "1"), 1):
+        monkeypatch.setenv("TT_SPARSE_SDPA_STAGE", mode)
+        assert torch.equal(ttnn.to_torch(run(a)).view(torch.int16), expected_a.view(torch.int16))
+        assert device.num_program_cache_entries() == count
+    device.clear_program_cache()
     check(run(a), expected_a)
     check(run(b), expected_b)
     assert device.num_program_cache_entries() == 1
@@ -113,7 +120,7 @@ def test_sparse_sdpa_two_source_invalid_history(device, expect_error):
 
 
 @run_for_blackhole()
-def test_sparse_sdpa_two_source_scaled(device, expect_error):
+def test_sparse_sdpa_two_source_scaled(device, expect_error, monkeypatch):
     """Packed rows and their four scales move together across the seam on both NoCs."""
     gen = torch.Generator().manual_seed(74)
     split = 2 * 5248
@@ -143,6 +150,13 @@ def test_sparse_sdpa_two_source_scaled(device, expect_error):
 
     a, expected_a = case(1280)
     b, expected_b = case(1536)
+    device.clear_program_cache()
+    # At least one full history block plus an unstaged tail. Prove the sampler-only,
+    # automatic, disabled and forced plans are distinct before replaying forced.
+    for count, mode in enumerate(("off", "0", "auto", "1"), 1):
+        monkeypatch.setenv("TT_SPARSE_SDPA_STAGE", mode)
+        assert torch.equal(ttnn.to_torch(run(a)).view(torch.int16), expected_a.view(torch.int16))
+        assert device.num_program_cache_entries() == count
     device.clear_program_cache()
     assert torch.equal(ttnn.to_torch(run(a)), expected_a)
     assert torch.equal(ttnn.to_torch(run(b)), expected_b)

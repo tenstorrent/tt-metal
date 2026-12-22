@@ -255,6 +255,13 @@ struct KvStage {
     }
 };
 
+// Staging counters (tooling, the STAGE_STATS compile-time arg): this RISC's gathered picks and those read from staged
+// rows. The kernel reports them at its end as profiler data (DeviceTimestampedData), so they need a profiler build.
+struct StageStats {
+    static inline uint32_t picks = 0;
+    static inline uint32_t hits = 0;
+};
+
 // Per-pick K reads issue one small read per row, so per-call overhead dominates the op. Standard calls make the op
 // 9.7% slower (GLM-5.3 L42 512K real data, 4x4 subtorus: 419 vs 382 us). Dedicated NoC mode only; the caller adds its
 // reads to noc_reads_num_issued and restores trid 0 so the standard barriers still work.
@@ -297,10 +304,13 @@ template <
     bool FusedDequant,
     uint32_t PackedRowBytes,
     uint32_t LatentRowBytes,
+    bool Stats,
+    uint32_t WindowRows,
     typename Stage,
     typename Accessor>
 FORCE_INLINE void trid_ring_gather_staged(
     const Accessor& kv,
+    const Accessor& history,
     const Stage& stage,
     uint32_t dst_l1,
     volatile tt_l1_ptr uint32_t* idx_ptr,
@@ -326,24 +336,32 @@ FORCE_INLINE void trid_ring_gather_staged(
             noc_async_read_barrier_with_trid_no_poll(trid);  // pick i - D landed: its trid is free
         }
         const uint32_t n = picks[lo + i];
-        const uint32_t staged = stage.staged_row(n);
+        // Stage history-relative blocks. Window picks always use the original DRAM allocation.
+        const bool from_history = WindowRows != 0 && n >= WindowRows;
+        const uint32_t local = from_history ? n - WindowRows : n;
+        const uint32_t staged = n >= WindowRows ? stage.staged_row(local) : stage.rows;
         uint32_t coord, src;
         if (staged < stage.rows) {
+            if constexpr (Stats) {
+                ++StageStats::hits;
+            }
             stage.slot_src(staged, coord, src);
         } else {
             const uint32_t page =
                 tt::block_cyclic::logical_to_physical_page<BlockCyclic, ChunkLocal, Sp, ShardStrideGap, SlabStrideGap>(
-                    n);
-            const uint64_t a = kv.get_noc_addr(page_offset + page);
+                    local);
+            const uint64_t a = from_history ? history.get_noc_addr(page) : kv.get_noc_addr(page_offset + page);
             coord = noc_coord_of(a);
             src = static_cast<uint32_t>(a);
         }
         noc_async_read_one_packet_with_trid(coord, src, dst, k_row_bytes, trid);
-        if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
-            compiler_barrier();
-            scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
-                dst_l1, scale_tiles_l1, lo + handed, lo + i - D + 1);
-            handed = i - D + 1;
+        if constexpr (LatentRowBytes != 0) {
+            if (i >= D && i - D + 1 - handed >= tuning::LANDED_BATCH) {
+                compiler_barrier();
+                scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+                    dst_l1, scale_tiles_l1, lo + handed, lo + i - D + 1);
+                handed = i - D + 1;
+            }
         }
         dst += k_row_bytes;
         trid = trid == D ? 1 : trid + 1;
@@ -352,20 +370,23 @@ FORCE_INLINE void trid_ring_gather_staged(
     for (uint32_t d = 0; d < to_drain; ++d) {
         noc_async_read_barrier_with_trid(((cnt - to_drain + d) % D) + 1);
     }
-    if (handed < cnt) {
-        compiler_barrier();
-        scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
-            dst_l1, scale_tiles_l1, lo + handed, lo + cnt);
+    if constexpr (LatentRowBytes != 0) {
+        if (handed < cnt) {
+            compiler_barrier();
+            scatter_landed_scales<ScaleBlocks, FusedDequant, PackedRowBytes, LatentRowBytes>(
+                dst_l1, scale_tiles_l1, lo + handed, lo + cnt);
+        }
     }
     noc_async_read_set_trid(0);
     noc_reads_num_issued[noc_index] += cnt;  // for the standard barriers
 }
 
-// Scaled KV: rows [lo, hi) of the picks from `base` into dst_l1, their scales expanded into the scale broadcast tiles
+// Gather [lo, hi) from base. Scaled KV (LatentRowBytes != 0) expands scales into the broadcast tiles
 // at scale_tiles_l1. Staging: picks in staged blocks come from L1 (with nothing staged every pick reads DRAM). The
 // reader and the writer gather disjoint rows of the same destination and scale tiles.
 template <
     bool Staging,
+    bool Stats,
     bool BlockCyclic,
     uint32_t ChunkLocal,
     uint32_t Sp,
@@ -377,7 +398,7 @@ template <
     uint32_t WindowRows,
     typename Stage,
     typename Accessor>
-FORCE_INLINE void gather_scaled_rows(
+FORCE_INLINE void gather_rows(
     Noc& noc,
     const Accessor& kv,
     const Accessor& history,
@@ -389,6 +410,9 @@ FORCE_INLINE void gather_scaled_rows(
     uint32_t hi,
     uint32_t page_offset,
     uint32_t scale_tiles_l1) {
+    if constexpr (Stats) {
+        StageStats::picks += hi - lo;
+    }
     if constexpr (Staging) {
         trid_ring_gather_staged<
             BlockCyclic,
@@ -396,10 +420,12 @@ FORCE_INLINE void gather_scaled_rows(
             Sp,
             ShardStrideGap,
             SlabStrideGap,
-            tuning::SCALED_K_TRID_RING,
+            LatentRowBytes == 0 ? tuning::K_TRID_RING : tuning::SCALED_K_TRID_RING,
             FusedDequant,
             PackedRowBytes,
-            LatentRowBytes>(kv, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
+            LatentRowBytes,
+            Stats,
+            WindowRows>(kv, history, stage, dst_l1, idx_ptr, base, lo, hi, page_offset, scale_tiles_l1);
     } else {
         trid_ring_gather<
             BlockCyclic,
@@ -407,10 +433,12 @@ FORCE_INLINE void gather_scaled_rows(
             Sp,
             ShardStrideGap,
             SlabStrideGap,
-            tuning::SCALED_K_TRID_RING,
+            LatentRowBytes == 0 ? tuning::K_TRID_RING : tuning::SCALED_K_TRID_RING,
             WindowRows>(noc, kv, history, dst_l1, idx_ptr, base, lo, hi, PackedRowBytes, page_offset);
-        scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
-            dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
+        if constexpr (LatentRowBytes != 0) {
+            scatter_packed_scales<scale_block_count(LatentRowBytes), FusedDequant>(
+                dst_l1, scale_tiles_l1, lo, hi, PackedRowBytes, LatentRowBytes);
+        }
     }
 }
 
@@ -431,19 +459,21 @@ FORCE_INLINE uint32_t clamped_block(uint32_t v) {
 
 // The blocks of the first token's picks a sampler sends core 0 (a kv_stage::sample_slot_bytes slot): [0] the count,
 // then the kv_stage::BlockId blocks of up to SAMPLES evenly spaced valid picks.
-template <uint32_t TopK, uint32_t BlockShift>
+template <uint32_t TopK, uint32_t BlockShift, uint32_t WindowRows>
 FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volatile tt_l1_ptr uint32_t* slot) {
     constexpr uint32_t STEP = TopK / tuning::SAMPLES > 0 ? TopK / tuning::SAMPLES : 1;
     compiler_barrier();
     const uint32_t* picks = const_cast<const uint32_t*>(picks_v);  // landed: plain loads the compiler can pipeline
     volatile tt_l1_ptr kv_stage::BlockId* blocks = reinterpret_cast<volatile tt_l1_ptr kv_stage::BlockId*>(slot + 1);
     uint32_t n = 0;
-    for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP, ++n) {
+    for (uint32_t k = 0; k < TopK && n < tuning::SAMPLES; k += STEP) {
         const uint32_t v = picks[k];
         if (v == INDEX_SENTINEL) {
             break;
         }
-        blocks[n] = clamped_block<BlockShift>(v);
+        if (v >= WindowRows) {
+            blocks[n++] = clamped_block<BlockShift>(v - WindowRows);
+        }
     }
     slot[0] = n;
 }
@@ -453,14 +483,21 @@ FORCE_INLINE void sample_picks(const volatile tt_l1_ptr uint32_t* picks_v, volat
 // notes the distinct blocks, then how many blocks have each count; whole count levels are taken from the top. Pass 2
 // lists the blocks above the cut level, then fills up from the cut level. Returns the staged block count. The counts
 // live in the RISC's local memory (zeroed at launch).
-template <uint32_t Samplers, uint32_t SlotBytes, uint32_t CapBlocks, uint32_t BlockShift>
+// Force != kv_stage::FORCE_AUTO (tooling override) stages min(Force, CapBlocks, whole blocks) blocks instead: whole
+// count levels from the top, the cut level filled in first-sampled order, then the lowest-id unsampled whole blocks.
+template <
+    uint32_t Samplers,
+    uint32_t SlotBytes,
+    uint32_t CapBlocks,
+    uint32_t BlockShift,
+    uint32_t Force = kv_stage::FORCE_AUTO>
 struct BlockPlan {
     static_assert(CapBlocks <= kv_stage::MAX_STAGED_BLOCKS, "the table holds staged blocks below NOT_STAGED");
     static constexpr uint32_t LEVELS = tuning::PLAN_LEVELS;
     static_assert(LEVELS <= 256, "counts are 8-bit");
     // Saturating at 255; [MAX_BLOCKS]: the partial last block and ids past the cache.
     static inline uint8_t counts[kv_stage::MAX_BLOCKS + 1];
-    static inline uint16_t level[LEVELS];                    // blocks per count (counts clamped to LEVELS - 1)
+    static inline uint16_t level[LEVELS];  // blocks per count (counts clamped to LEVELS - 1)
     // Pass 1's distinct blocks, the MAX_BLOCKS sink included (an L1 load costs ~40 cycles here).
     static inline kv_stage::BlockId seen[Samplers * tuning::SAMPLES];
 
@@ -505,10 +542,30 @@ struct BlockPlan {
                 level[level_of(seen[i])]++;
             }
         }
-        // Costs are scaled by `total`, so coverage % = covered * 100 / total needs no division. The cut is costed only
-        // at whole count levels (taking all of a level's blocks); within a level every block is equally hot.
+        uint32_t best_level = LEVELS, best_blocks = 0;
+        if constexpr (Force != kv_stage::FORCE_AUTO) {
+            const uint32_t cap = CapBlocks < nblocks ? CapBlocks : nblocks;
+            const uint32_t want = Force < cap ? Force : cap;
+            uint32_t taken = 0;
+            for (uint32_t v = LEVELS - 1; v >= 1 && taken < want; --v) {
+                if (level[v] == 0) {
+                    continue;
+                }
+                taken += level[v];
+                best_level = v;
+            }
+            best_blocks = taken < want ? taken : want;
+            uint32_t k = list_blocks(list, nseen, best_level, best_blocks);
+            for (uint32_t b = 0; b < nblocks && k < want; ++b) {  // unsampled whole blocks, lowest id first
+                if (counts[b] == 0) {
+                    list[k++] = b;
+                }
+            }
+            return k;
+        }
+        // Costs are scaled by `total`, so coverage % = covered * 100 / total needs no division.
         const uint32_t knee = tuning::KNEE_PCT * total;
-        uint32_t best_cost = tuning::MISS_COST * knee, best_level = LEVELS, best_blocks = 0;
+        uint32_t best_cost = tuning::MISS_COST * knee;
         uint32_t taken = 0, covered = 0;
         for (uint32_t v = LEVELS - 1; v >= 1 && taken < CapBlocks; --v) {
             const uint32_t take = level[v] < CapBlocks - taken ? level[v] : CapBlocks - taken;
@@ -525,12 +582,18 @@ struct BlockPlan {
                 best_cost = cost, best_level = v, best_blocks = taken;
             }
         }
+        return list_blocks(list, nseen, best_level, best_blocks);
+    }
+
+    // The staged list: the blocks above the cut level, then the cut level, `blocks` in all, in first-sampled order.
+    static FORCE_INLINE uint32_t
+    list_blocks(volatile tt_l1_ptr kv_stage::BlockId* list, uint32_t nseen, uint32_t cut_level, uint32_t blocks) {
         uint32_t k = 0;
         for (uint32_t pass = 0; pass < 2; ++pass) {  // above the cut level, then the cut level
-            for (uint32_t i = 0; i < nseen && k < best_blocks; ++i) {
+            for (uint32_t i = 0; i < nseen && k < blocks; ++i) {
                 const uint32_t b = seen[i];
                 const uint32_t v = level_of(b);
-                if (b != kv_stage::MAX_BLOCKS && (pass == 0 ? v > best_level : v == best_level)) {
+                if (b != kv_stage::MAX_BLOCKS && (pass == 0 ? v > cut_level : v == cut_level)) {
                     list[k++] = b;
                 }
             }
