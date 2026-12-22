@@ -39,7 +39,7 @@ that runs them.
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
 | `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once, as `SfpuReduce` and `SfpuMaxPoolWithIndices` do. `TileOp` and `SrcsTileOp` are the shapes of a one-tile op on Dest and on SrcS, so an op in its own module plugs in without this one importing it |
-| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu` and `Clamp`, and `MathFunction` for the rest of the main family |
+| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu` and `Clamp`, `MathFunction` for the rest of the main family, and `UnaryMaxMin` |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
@@ -1071,6 +1071,12 @@ rsqrt, tanh, erf, the trig ops, hardmish, mish, softplus and tanhshrink) round
 here too, and the others leave the store to truncate. Gelu on a Float16_b Dest
 is torch's bf16 gelu, which is the kernel's contract there. Hardmish is two
 MADs, so it is the kernel's own arithmetic.
+
+`UnaryMaxMin(extremum, scalar)` is `calculate_unary_max_min`, the larger or
+smaller of x and the scalar. On a float Dest the compare is SFPSWAP's, in the
+total order of the bits as sign and magnitude, so -0.0 is below +0.0 and +NaN
+above everything. That order is on the bits, so Granular computes it on the
+loaded register. On an Int32 Dest it is an integer compare.
 
 ### On SrcS
 
