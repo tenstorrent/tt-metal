@@ -567,9 +567,21 @@ class MultiPoolKvmWeightSender:
     ) -> WeightTransferStats:
         if not targets:
             raise ValueError("migrate_packed_multi requires at least one target")
+        # Deduplicate (receiver_kvm_id, dst_slot) pairs: e.g. a prefill pool may register
+        # both its runner control endpoint and its Dynamo worker control endpoint under the
+        # same kvm_id so both pause/flush, while only one DRAM transfer is needed.
+        unique_targets: List[Tuple[Optional[str], int]] = []
+        seen_targets = set()
+        for recv_id, slot in targets:
+            key = (recv_id, int(slot))
+            if key not in seen_targets:
+                seen_targets.add(key)
+                unique_targets.append(key)
         t_all = time.perf_counter()
         per_target: List[WeightTransferStats] = []
-        with concurrent.futures.ThreadPoolExecutor(max_workers=len(targets), thread_name_prefix="kvm-multipool") as pool:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=len(unique_targets), thread_name_prefix="kvm-multipool"
+        ) as pool:
             futs = [
                 pool.submit(
                     self.migrate_packed,
@@ -578,7 +590,7 @@ class MultiPoolKvmWeightSender:
                     receiver_kvm_id=recv_id,
                     report_timings=report_timings,
                 )
-                for recv_id, slot in targets
+                for recv_id, slot in unique_targets
             ]
             for fut in futs:
                 per_target.append(fut.result())
@@ -602,7 +614,7 @@ class MultiPoolKvmWeightSender:
                 "status": "SUCCESSFUL",
                 "targets": [
                     {
-                        "receiver": targets[i][0],
+                        "receiver": unique_targets[i][0],
                         "dst_slot": per_target[i].dst_slot,
                         "migrate_rpc_s": per_target[i].migrate_rpc_s,
                         "rpc_gbps": per_target[i].rpc_gbps,
