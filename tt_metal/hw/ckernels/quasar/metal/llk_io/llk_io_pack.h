@@ -32,6 +32,24 @@ inline void dfb_trisc_wait_for_free(const std::int32_t num_tiles, const std::uin
 #endif
 }
 
+// Round-robin wait-for-free / push (see dfb_op_is_round_robin): each counter waits for / posts its tiles of the
+// op, and push steps each counter's bookmark past them. With one counter: one wait / post of all of them.
+inline void dfb_rr_wait_for_free(LocalDFBInterface& intf, std::uint32_t num_tiles) {
+    dfb_for_each_rr_slot(intf, num_tiles, [](const DFBTCSlot& slot, std::uint32_t n) {
+        dfb_trisc_wait_for_free(static_cast<std::int32_t>(n), dfb::get_counter_id(slot.packed_tile_counter));
+    });
+}
+
+template <std::uint8_t PACK_SEL>
+inline void dfb_rr_push_tiles(LocalDFBInterface& intf, std::uint32_t num_tiles) {
+    dfb_for_each_rr_slot(intf, num_tiles, [&](DFBTCSlot& slot, std::uint32_t n) {
+        TT_PUSH_TILES(PACK_SEL, n, dfb::get_counter_id(slot.packed_tile_counter));
+        dfb_move_slot<true /*IsProducer*/>(intf, slot, n * intf.jump);
+    });
+    intf.wr_entry_ptr = 0;
+    dfb_advance_rr_idx(intf, num_tiles);
+}
+
 /**
  * @brief  Wait for num_tiles of free space in the dataflow buffer
  * @param dfb_id: Dataflow Buffer ID, values = [0-31]
@@ -52,6 +70,8 @@ inline void llk_wait_for_free_tiles(const std::int32_t dfb_id, const std::int32_
         for (std::uint8_t i = 0; i < local_dfb_interface.num_tcs_to_rr; i++) {
             dfb_trisc_wait_for_free(per_tc, dfb::get_counter_id(local_dfb_interface.tc_slots[i].packed_tile_counter));
         }
+    } else if (dfb_op_is_round_robin<Pap, Cap>(local_dfb_interface)) {
+        dfb_rr_wait_for_free(local_dfb_interface, static_cast<std::uint32_t>(num_tiles));
     } else {
         std::uint32_t tc_id =
             dfb::get_counter_id(local_dfb_interface.tc_slots[local_dfb_interface.tc_idx].packed_tile_counter);
@@ -91,6 +111,10 @@ inline void llk_push_tiles(const std::int32_t dfb_id, const std::int32_t num_til
         }
         local_dfb_interface.wr_entry_ptr = 0;
         dfb_advance_all_slots<true /*IsProducer*/>(local_dfb_interface, static_cast<std::uint32_t>(per_tc));
+        return;
+    }
+    if (dfb_op_is_round_robin<Pap, Cap>(local_dfb_interface)) {
+        dfb_rr_push_tiles<PACK_SEL>(local_dfb_interface, static_cast<std::uint32_t>(num_tiles));
         return;
     }
     auto& slot = local_dfb_interface.tc_slots[local_dfb_interface.tc_idx];
