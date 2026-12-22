@@ -43,9 +43,10 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                 metadata form).
 
             Args:
-                input (ttnn.Tensor): 4D per-chip input chunk on device, TILE layout
+                input (ttnn.Tensor): 4D per-chip input chunk on device, normally TILE layout
                     [1, n_heads, chunk_local, head_dim]. All four tensor operands must use the
-                    standard 32x32 tile.
+                    standard 32x32 tile. On Blackhole a BF16 row-major input with 512 channels
+                    and 64 rotary channels at the end is tilized while grouping output heads.
                 cos (ttnn.Tensor): 4D cos cache on device, TILE layout, SP-sharded over
                     `cluster_axis` in block-cyclic order keyed by `chunk_local`.
                 sin (ttnn.Tensor): 4D sin cache, same layout/shape as `cos`.
@@ -78,13 +79,14 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                     input in the output.
                 row_major_output (bool): write the output row-major, each row the concat_prefix channels then
                     the rotated ones (default False: TILE). Needs concat_prefix, a bfloat16 input rotated across its
-                    whole width, and a prefix width that is a multiple of it.
+                    whole width, and a prefix width that is a multiple of it. Also supported when
+                    splitting packed BF16 heads on Blackhole with a 64-channel rotary tail in each 512 channels.
                 sub_core_grids (ttnn.CoreRangeSet, optional): the cores the program may run on, e.g. one sub-device's
                     (default: every worker core).
                 input_heads_per_group (int): consecutive heads packed into each input row
                     (default 1). For H heads of width D and packing P, shape is [B, H/P, S, P*D].
                 output_heads_per_group (int): same convention for output (default 1). Grouping
-                    requires unpadded tiles, D divisible by 32, and tiled output without a prefix.
+                    requires unpadded tiles, D divisible by 32, and no external prefix.
                 pack_bfp8 (bool): pack grouped heads from BF16 into BFP8_B like typecast.
                     Blackhole only, with 512-channel heads and 64 rotary channels at the end.
 

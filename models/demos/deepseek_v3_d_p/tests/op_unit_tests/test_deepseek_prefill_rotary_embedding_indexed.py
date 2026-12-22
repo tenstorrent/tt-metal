@@ -1106,5 +1106,5 @@ def test_rotary_embedding_indexed_grouped_heads(device, expect_error):
         rotate(plain, output_heads_per_group=4)
     with expect_error(RuntimeError, "rotary region must fit"):
         rotate(plain, input_heads_per_group=3)
-    with expect_error(RuntimeError, "tiled output without a prefix"):
+    with expect_error(RuntimeError, "head grouping requires no external prefix"):
         rotate(plain, output_heads_per_group=2, concat_prefix=plain)

@@ -30,10 +30,8 @@ void kernel_main() {
     constexpr auto output_Wt = get_arg(args::output_Wt);
     constexpr auto Ht = get_arg(args::Ht);
 
-    const auto input = TensorAccessor(tensor::input);
     const auto output = TensorAccessor(tensor::output);
-    const auto concat_prefix = TensorAccessor(tensor::concat_prefix);
-#if ROW_MAJOR_OUTPUT || defined(INDEXED_BFP8_OUTPUT)
+#if ROW_MAJOR_OUTPUT || defined(INDEXED_PACK_HEADS)
     // Row-major output: compute hands over each tile row as 32 untilized full-width rows; each row is one output page.
     DataflowBuffer rows(dfb::rows);
 #if ROW_MAJOR_OUTPUT
@@ -63,6 +61,8 @@ void kernel_main() {
     }
     noc.async_write_barrier();
 #else
+    const auto input = TensorAccessor(tensor::input);
+    const auto concat_prefix = TensorAccessor(tensor::concat_prefix);
     DataflowBuffer rotated(dfb::out);
     // "copy" is a writer-private passthrough-tile staging buffer (NoC-read tiles in, NoC-write them out):
     // a Scratchpad, not a self-loop DFB. Its former FIFO reserve/push/wait/pop each spanned the whole

@@ -132,7 +132,9 @@ void validate_runtime_args(
             "rotary_embedding_indexed requires ordinary face order for {}",
             name);
     };
-    require_standard_tile(input, "input");
+    if (input.layout() != Layout::ROW_MAJOR) {
+        require_standard_tile(input, "input");
+    }
     require_standard_tile(cos, "cos");
     require_standard_tile(tensor_args.sin, "sin");
     require_standard_tile(tensor_args.trans_mat, "trans_mat");
@@ -274,7 +276,7 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(sin.device() == input.device(), "sin must be on the same device as input");
     TT_FATAL(trans_mat.device() == input.device(), "trans_mat must be on the same device as input");
 
-    TT_FATAL(input.layout() == Layout::TILE, "input must be TILE layout");
+    const bool rm_input = tensor_args.input.layout() == Layout::ROW_MAJOR;
     TT_FATAL(cos.layout() == Layout::TILE, "cos must be TILE layout");
     TT_FATAL(sin.layout() == Layout::TILE, "sin must be TILE layout");
     TT_FATAL(trans_mat.layout() == Layout::TILE, "trans_mat must be TILE layout");
@@ -300,10 +302,11 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(args.rotary_offset % TILE_WIDTH == 0, "rotary_offset must be tile-aligned");
     // Omitted dimensions preserve the legacy full padded-width operation. Explicit regions
     // must stay inside the supplied logical data, including both frequency tensors.
+    const bool split_to_rows = args.row_major_output && args.input_heads_per_group > 1;
     if (args.input_heads_per_group != 1 || args.output_heads_per_group != 1) {
         TT_FATAL(
-            !args.row_major_output && !tensor_args.concat_prefix,
-            "head grouping requires tiled output without a prefix");
+            !tensor_args.concat_prefix && (!args.row_major_output || split_to_rows),
+            "head grouping requires no external prefix");
         TT_FATAL(
             input.logical_shape() == input_shape && input_shape[-1] / TILE_WIDTH % args.input_heads_per_group == 0,
             "head grouping requires unpadded input and tile-aligned head width");
@@ -328,17 +331,21 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
             "rotary_dim must match logical cos and sin head dims");
     }
 
-    if (args.pack_bfp8) {
+    if (args.pack_bfp8 || rm_input || split_to_rows) {
+        const bool pack_heads = args.input_heads_per_group == 1 && args.output_heads_per_group > 1;
         TT_FATAL(
             input.device()->arch() == tt::ARCH::BLACKHOLE && input.dtype() == DataType::BFLOAT16 &&
-                cos.dtype() == input.dtype() && trans_mat.dtype() == input.dtype() && args.input_heads_per_group == 1 &&
-                args.output_heads_per_group > 1 && input_width == 512 && args.rotary_offset == 448 &&
-                args.rotary_dim == 64 && args.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
-            "pack_bfp8 requires Blackhole BF16 grouped output and a 64-channel tail of a 512-channel head");
+                cos.dtype() == input.dtype() && trans_mat.dtype() == input.dtype() &&
+                input.memory_config().memory_layout() == TensorMemoryLayout::INTERLEAVED &&
+                (pack_heads || (split_to_rows && !args.pack_bfp8 && !rm_input && args.output_heads_per_group == 1)) &&
+                input_width == 512 && args.rotary_offset == 448 && args.rotary_dim == 64 &&
+                args.output_mem_config.memory_layout() == TensorMemoryLayout::INTERLEAVED,
+            "row layout conversion or pack_bfp8 requires Blackhole BF16 head grouping and a 64-channel tail of a "
+            "512-channel head");
     }
     const uint32_t input_seq = input_shape[-2];
     TT_FATAL(input_seq % TILE_HEIGHT == 0, "input seq dim ({}) must be tile-aligned", input_seq);
-    if (args.row_major_output) {
+    if (args.row_major_output && !split_to_rows) {
         TT_FATAL(
             tensor_args.concat_prefix.has_value(), "rotary_embedding_indexed row_major_output needs concat_prefix");
         TT_FATAL(
@@ -407,7 +414,7 @@ RotaryEmbeddingIndexedDeviceOperation::spec_return_value_t RotaryEmbeddingIndexe
         output_shape,
         tt::tt_metal::TensorLayout(
             args.pack_bfp8 ? DataType::BFLOAT8_B : input.dtype(),
-            tt::tt_metal::PageConfig(args.row_major_output ? Layout::ROW_MAJOR : input.layout()),
+            tt::tt_metal::PageConfig(args.row_major_output ? Layout::ROW_MAJOR : Layout::TILE),
             args.output_mem_config));
 }
 
@@ -496,8 +503,9 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     const uint32_t prefix_head_dim_t =
         has_concat_prefix ? tensor_args.concat_prefix->mesh_tensor().padded_shape()[3] / TILE_WIDTH : 0;
     const uint32_t output_head_dim_t = input_head_dim_t + prefix_head_dim_t;
-    const bool assemble = args.row_major_output || args.pack_bfp8;
-    const uint32_t copy_width = args.pack_bfp8 ? args.rotary_offset / TILE_WIDTH : prefix_head_dim_t;
+    const bool rm_input = tensor_args.input.layout() == Layout::ROW_MAJOR;
+    const bool assemble = args.row_major_output || args.pack_bfp8 || rm_input;
+    const uint32_t copy_width = assemble && !has_concat_prefix ? args.rotary_offset / TILE_WIDTH : prefix_head_dim_t;
     const uint32_t head_dim_t = args.rotary_dim / TILE_WIDTH;
     const uint32_t rotary_offset_t = args.rotary_offset / TILE_WIDTH;
     const uint32_t cos_seq_len_t = cos.padded_shape()[2] / TILE_HEIGHT;
@@ -554,9 +562,10 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     }
     const uint64_t buffer_l1_bytes = mesh_device->l1_size_per_core() -
                                      mesh_device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const bool use_reload_impl = num_rows_per_core > 8 || freq_per_head || no_reload_l1_bytes > buffer_l1_bytes / 2;
+    const bool use_reload_impl =
+        rm_input || num_rows_per_core > 8 || freq_per_head || no_reload_l1_bytes > buffer_l1_bytes / 2;
     if (use_reload_impl) {
-        input_cb_num_tiles = num_input_tiles;
+        input_cb_num_tiles = rm_input ? 2 * input_head_dim_t : num_input_tiles;
         num_cos_sin_tiles = num_input_tiles;
     }
 
@@ -615,7 +624,8 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
         dfbs.push_back(DataflowBufferSpec{
             .unique_id = PREFIX_DFB,
             .entry_size = input_single_tile_size,
-            .num_entries = prefix_tile_rows * copy_width,
+            // The row-major input is tilized locally into one complete head.
+            .num_entries = rm_input ? input_head_dim_t : prefix_tile_rows * copy_width,
             .data_format_metadata = input_cb_data_format});
         dfbs.push_back(DataflowBufferSpec{
             .unique_id = ROWS_DFB,
@@ -664,8 +674,11 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     }
     KernelSpec::CompilerOptions::Defines kernel_defines{
         {"RELOAD_IMPL", use_reload_impl ? "1" : "0"}, {"ROW_MAJOR_OUTPUT", row_major_output ? "1" : "0"}};
-    if (args.pack_bfp8) {
-        kernel_defines.emplace("INDEXED_BFP8_OUTPUT", "1");
+    if (rm_input) {
+        kernel_defines.emplace("INDEXED_RM_INPUT", "1");
+    }
+    if (rm_input || args.pack_bfp8) {
+        kernel_defines.emplace("INDEXED_PACK_HEADS", "1");
     }
     KernelSpec::CompilerOptions::Defines reader_defines = kernel_defines;
     if (has_metadata) {
@@ -686,7 +699,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
         TensorBinding{.tensor_parameter_name = SIN_PARAM, .accessor_name = "sin"},
         TensorBinding{.tensor_parameter_name = TRANS_MAT_PARAM, .accessor_name = "trans_mat"},
     };
-    if (assemble) {
+    if (assemble && !rm_input) {
         reader_dfbs.push_back(DFBBinding{
             .dfb_spec_name = PREFIX_DFB, .accessor_name = "prefix", .endpoint_type = DFBEndpointType::PRODUCER});
         reader_tensors.push_back(
@@ -811,6 +824,10 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
             {.runtime_arg_names = {"batch_start", "batch_end", "seq_t_start", "seq_t_end", "n_heads"}},
         .hw_config = compute_hw_config};
 
+    if (rm_input) {
+        compute_spec.dfb_bindings.push_back(DFBBinding{
+            .dfb_spec_name = PREFIX_DFB, .accessor_name = "prefix", .endpoint_type = DFBEndpointType::PRODUCER});
+    }
     if (assemble) {
         // Compute also consumes its rotated tiles (untilizing them with the prefix) and produces the rows.
         compute_spec.dfb_bindings.push_back(
