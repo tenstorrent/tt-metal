@@ -9,19 +9,30 @@ import torch
 import ttnn
 from models.common.lightweightmodule import LightweightModule
 
-from .projection import projection_compute_config, upload_projection
+from .projection import projection_compute_config, upload_banked_projection, upload_projection
 
 
 class TtEngram(LightweightModule):
     """Local row projection, followed by one signed square-root gate per token and stream."""
 
-    def __init__(self, device, *, wkv: torch.Tensor, q_weight: torch.Tensor, k_weight: torch.Tensor, norm_eps: float):
+    def __init__(
+        self,
+        device,
+        *,
+        wkv: torch.Tensor,
+        q_weight: torch.Tensor,
+        k_weight: torch.Tensor,
+        norm_eps: float,
+        packed: bool = False,
+    ):
         self.n, self.dim = q_weight.shape
         self.width = wkv.shape[1]
         if k_weight.shape != q_weight.shape or wkv.shape[0] != (self.n + 1) * self.dim:
             raise ValueError("Expected one key per stream and one shared value")
         self.eps = norm_eps
-        self.wkv = upload_projection(device, wkv)
+        if packed and (self.n, self.dim, self.width) != (4, 5120, 6144):
+            raise ValueError("Packed Engram requires four 5120-wide streams and 6144-wide rows")
+        self.wkv = upload_banked_projection(device, wkv) if packed else upload_projection(device, wkv)
         self.weights = [
             ttnn.from_torch(w[None, None, None, :], device=device, layout=ttnn.TILE_LAYOUT, dtype=ttnn.float32)
             for w in (q_weight.float() * k_weight.float())
@@ -29,7 +40,11 @@ class TtEngram(LightweightModule):
         self.compute = projection_compute_config()
 
     def project(self, rows: ttnn.Tensor) -> ttnn.Tensor:
-        """BF16 [tokens, width] to FP32 [1,1,tokens,(n+1)*dim], keys first."""
+        """Keys then value in [1,1,tokens,(n+1)*dim]. Packed lookup rows yield BF16, ordinary BF16 rows yield FP32."""
+        if self.wkv.dtype == ttnn.bfloat8_b:
+            if tuple(rows.shape) != (160, self.width) or rows.dtype != ttnn.bfloat8_b:
+                raise ValueError("Packed Engram expects 160 BFP8_B lookup rows")
+            return ttnn.experimental.deepseek_prefill.banked_projection(ttnn.unsqueeze_to_4D(rows), self.wkv)
         if len(rows.shape) != 2 or rows.shape[-1] != self.width or rows.dtype != ttnn.bfloat16:
             raise ValueError("Expected a BF16 matrix of full Engram rows")
         return ttnn.unsqueeze_to_4D(ttnn.matmul(rows, self.wkv, dtype=ttnn.float32, compute_kernel_config=self.compute))
@@ -52,7 +67,7 @@ class TtEngram(LightweightModule):
             raise ValueError("Expected matching Engram tokens, packed streams and pending pre")
         if x.dtype != ttnn.float32 or pre.dtype != ttnn.float32:
             raise ValueError("Expected FP32 mHC streams and pre")
-        kv = self.project(rows)
+        kv = ttnn.typecast(self.project(rows), ttnn.float32)
         value = kv[..., self.n * self.dim :]
         updated = []
         for i, weight in enumerate(self.weights):
