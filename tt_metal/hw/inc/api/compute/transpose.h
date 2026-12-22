@@ -164,7 +164,7 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               UnpackToDestEn>(idst, icb)));
-        MATH((llk_math_transpose_dest(idst)));
+        MATH((llk_math_transpose_dest<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(idst)));
     } else {
         UNPACK((llk_unpack_A<BroadcastType::NONE, false /*acc_to_dest*/>(icb, itile)));
         MATH((llk_math_eltwise_unary_datacopy(idst, icb)));
@@ -220,7 +220,7 @@ ALWI void transpose_block(uint32_t icb, uint32_t start_itile, uint32_t start_ids
         tile_regs_return<DstClient::MATH, DstClient::UNPACK>();
         for (uint32_t i = 0; i < ntiles; ++i) {
             UNPACK((llk_unpack_set_srcb_dummy_valid()));
-            MATH((llk_math_transpose_dest(start_idst + i)));
+            MATH((llk_math_transpose_dest<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(start_idst + i)));
         }
         return;
     }

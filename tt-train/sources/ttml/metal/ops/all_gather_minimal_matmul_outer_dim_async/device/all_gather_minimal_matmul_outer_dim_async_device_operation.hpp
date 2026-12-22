@@ -45,5 +45,6 @@ ttnn::Tensor ttml_all_gather_minimal_matmul_outer_dim_async(
     uint32_t num_links,
     bool transpose_b,
     bool gather_in0,
-    bool copy_local_stripe);
+    bool copy_local_stripe,
+    const std::optional<ttnn::GlobalSemaphore>& barrier_semaphore);
 }

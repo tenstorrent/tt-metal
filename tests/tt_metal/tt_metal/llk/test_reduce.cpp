@@ -1266,12 +1266,8 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, TensixComputeReduceColumnMxFp4) {
     run_single_core_reduce_program(this->device(), test_config);
 }
 
-// Quasar-only, Compute API pairing (reduce_init -> llk_unpack_AB_reduce_init and llk_math_reduce_init, both with
-// col_tile_bank): a full Float16_b tile column-reduced with a Float16_b scaler, 32-bit Dest, at HiFi4 and HiFi3. Both CBs are Float16_b,
-// so kernel_table_has_low_mantissa() is false and reduce_tile_bank<..., true>() folds to false at compile time. These two tests
-// therefore show that the gate compiles out and the per-face path is kept; they do not instantiate the column tile-bank branch or the
-// reduce_col_multi_phase fallback. The result is checked against gold_reduce_h. One config per test: Quasar cannot run back to back
-// configs in one process (#38092).
+// Quasar-only: reduce_init on Float16_b CBs, 32-bit Dest, HiFi4 and HiFi3; no CB is low-mantissa, so the Column tile
+// bank compiles out and the per-face path runs. One config per test: Quasar cannot run back to back configs (#38092).
 void run_quasar_column_float16b_fp32_dest(distributed::MeshDevice& mesh_device, ReduceType reduce_type, MathFidelity fidelity) {
     ReduceConfig test_config = {
         .shape = {1, 1, TILE_HEIGHT, TILE_WIDTH},
