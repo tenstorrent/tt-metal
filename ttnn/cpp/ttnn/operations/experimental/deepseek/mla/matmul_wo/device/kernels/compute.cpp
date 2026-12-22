@@ -7,6 +7,7 @@
 #include "api/compute/compute_kernel_api.h"
 #include "api/compute/common.h"
 #include "api/compute/matmul.h"
+#include "api/compute/tile_move_copy.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
@@ -99,5 +100,8 @@ void kernel_main() {
 
     // Drain the pipeline - the last dummy push
     cb_r2c_w.wait_front(w_tiles_per_block);
+#ifdef ARCH_QUASAR
+    dummy_unpack(cb_r2c_w_id);  // orders the POP after its WAIT on Quasar
+#endif
     cb_r2c_w.pop_front(w_tiles_per_block);
 }

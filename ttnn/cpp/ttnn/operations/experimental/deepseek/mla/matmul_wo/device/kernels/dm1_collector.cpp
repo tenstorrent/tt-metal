@@ -15,6 +15,9 @@ void kernel_main() {
 
     // DFBs. s2c_in2 is this collector's shard of the partials, which the DRAM cores write into.
     DataflowBuffer cb_s2c_in2(dfb::s2c_in2);
+#ifdef ARCH_QUASAR
+    DataflowBuffer cb_s2c_out(dfb::s2c_out);
+#endif
 
     // Constants for the kernel
     constexpr uint32_t num_w_tiles_w = matmul_wo_ring::NUM_W_TILES_W;
@@ -36,4 +39,9 @@ void kernel_main() {
         cb_s2c_in2.push_back(num_cores);
         semaphore_value += num_cores;
     }
+#ifdef ARCH_QUASAR
+    // Quasar firmware waits at exit until every bound DFB is empty: retire the output shard the compute packed.
+    cb_s2c_out.wait_front(num_iters);
+    cb_s2c_out.pop_front(num_iters);
+#endif
 }
