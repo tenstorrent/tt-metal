@@ -20,6 +20,22 @@ from tt_py_test_utils_common.utility_functions import run_for_blackhole, is_worm
 from tests.ttnn.unit_tests.base_functionality.test_bh_20_cores_sharding import skip_if_not_blackhole_20_cores
 from tests.ttnn.utils_for_testing import assert_numeric_metrics
 
+
+@pytest.fixture(autouse=True)
+def native_group_norm(monkeypatch):
+    """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    import warnings
+
+    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"ttnn\.(create_group_norm_input_negative_mask|dram_group_norm_params_from_torch|get_group_norm_cores_across_channel) is deprecated",
+            category=FutureWarning,
+        )
+        yield
+
+
 statistics_backend_values, statistics_backend_ids = (True, False), ("two_pass", "tile_reduction")
 
 TEST_PADDING_VALUE = -42

@@ -31,8 +31,10 @@ def _global_comparison_mode(tmp_path):
     # Global goldens are retained only while a report path is configured.
     existing_tensor_ids = set(ttnn.decorators.TENSOR_ID_TO_GLOBAL_LEVEL_GOLDEN_TENSOR)
     try:
-        with comparison_mode(), ttnn.manage_config("root_report_path", tmp_path), ttnn.manage_config(
-            "report_name", "global_golden_state"
+        with (
+            comparison_mode(),
+            ttnn.manage_config("root_report_path", tmp_path),
+            ttnn.manage_config("report_name", "global_golden_state"),
         ):
             yield
     finally:
@@ -1920,7 +1922,7 @@ def test_global_golden_tracks_op_writes(device, tmp_path, operation, make_inputs
 def test_group_norm_default_inplace_updates_global_golden(device, tmp_path):
     batch_size, channels, height, width, num_groups = 1, 64, 32, 1, 2
     torch_input = torch.rand((batch_size, 1, height * width, channels), dtype=torch.bfloat16)
-    sharded_memory_config, grid_size = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
+    sharded_memory_config, _ = ttnn.determine_expected_group_norm_sharded_config_and_grid_size(
         device=device,
         num_channels=channels,
         num_groups=num_groups,
@@ -1928,31 +1930,17 @@ def test_group_norm_default_inplace_updates_global_golden(device, tmp_path):
         is_height_sharded=True,
         is_row_major=True,
     )
-    num_cores_across_channel = ttnn.get_group_norm_cores_across_channel(
-        ttnn.TensorMemoryLayout.HEIGHT_SHARDED, grid_size, ttnn.ShardOrientation.ROW_MAJOR
-    )
-    input_mask = ttnn.to_device(
-        ttnn.create_group_norm_input_mask(
-            num_channel=channels,
-            num_groups=num_groups,
-            num_cores_across_channel=num_cores_across_channel,
-            data_type=ttnn.bfloat8_b,
-        ),
-        device,
-    )
     weight, bias = (
         _to_device(
-            ttnn.create_group_norm_weight_bias_rm(
-                input_tensor=torch_parameter, num_channels=channels, num_cores_x=num_cores_across_channel
-            ),
+            torch_parameter,
             device,
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             memory_config=ttnn.DRAM_MEMORY_CONFIG,
         )
         for torch_parameter in (
-            torch.ones((channels,), dtype=torch.bfloat16),
-            torch.zeros((channels,), dtype=torch.bfloat16),
+            torch.ones((1, 1, 1, channels), dtype=torch.bfloat16),
+            torch.zeros((1, 1, 1, channels), dtype=torch.bfloat16),
         )
     )
 
@@ -1969,11 +1957,9 @@ def test_group_norm_default_inplace_updates_global_golden(device, tmp_path):
         ttnn.group_norm(
             input_tensor,
             num_groups=num_groups,
-            input_mask=input_mask,
             weight=weight,
             bias=bias,
             memory_config=sharded_memory_config,
-            core_grid=grid_size,
         )
         ttnn.to_torch(input_tensor)
 
