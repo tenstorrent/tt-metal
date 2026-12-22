@@ -48,7 +48,8 @@ The initial noise is drawn as diffusers draws it, so the same seed gives the sam
 `Flux2Pipeline.get_pipeline_config(mesh_shape)`: the mesh shape's entry in the chip type's table (a shape it has no
 entry for raises). A different layout is
 `pipeline_config=Flux2Pipeline.get_pipeline_config(mesh_shape, sp_axis=..., ...)`, and
-`Flux2Pipeline.get_device_params(mesh_shape, pipeline_config)` opens the mesh with the fabric its topology needs:
+`Flux2Pipeline.get_device_params(mesh_shape)` opens the mesh with the Linear fabric; a layout that needs other device
+settings passes them as overrides, e.g. `fabric_config=ttnn.FabricConfig.FABRIC_1D_RING` for Ring:
 
 | Mesh                | Transformer | VAE       |
 | ------------------- | ----------- | --------- |

@@ -29,7 +29,7 @@ from ...utils import cache
 from ...utils.padding import PaddingConfig
 from ...utils.tensor import fast_device_to_host, float_to_uint8, from_torch, to_torch
 from ...utils.tracing import StateTensor, Tracer
-from ..pipeline_api import PipelineAPIMixin, fabric_params
+from ..pipeline_api import PipelineAPIMixin, fabric_params, with_device_overrides
 from .prompt_encoder import PromptEncoder
 
 if TYPE_CHECKING:
@@ -159,13 +159,13 @@ class Flux2Pipeline(PipelineAPIMixin):
         return {**presets[tuple(mesh_shape)], **overrides}
 
     @classmethod
-    def get_device_params(cls, mesh_shape: tuple[int, ...], pipeline_config: dict | None = None) -> dict:
-        if pipeline_config is None:
-            pipeline_config = cls.get_pipeline_config(mesh_shape)
-        return {
+    def get_device_params(cls, mesh_shape: tuple[int, ...], **overrides) -> dict:
+        # Every preset runs Linear.
+        params = {
             "l1_small_size": 65536,  # the VAE's conv2d needs L1_SMALL buffers
-            **fabric_params(mesh_shape, pipeline_config["topology"]),
+            **fabric_params(mesh_shape, ttnn.Topology.Linear),
         }
+        return with_device_overrides(params, overrides)
 
     def __init__(
         self,

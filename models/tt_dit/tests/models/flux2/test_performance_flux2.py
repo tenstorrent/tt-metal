@@ -20,6 +20,7 @@ from .device_params import REQ_EXACT
 
 # The Galaxy rows send 8 KB packets.
 GALAXY_DEVICE = {**REQ_EXACT, "fabric_router_config": create_fabric_router_config()}
+GALAXY_RING_DEVICE = {**GALAXY_DEVICE, "fabric_config": ttnn.FabricConfig.FABRIC_1D_RING}
 
 NUM_INFERENCE_STEPS = 50
 NUM_PERF_RUNS = 3
@@ -83,7 +84,7 @@ _STEP_TO_METRIC = {
         preset_row(
             Flux2Pipeline,
             (4, 8),
-            device=GALAXY_DEVICE,
+            device=GALAXY_RING_DEVICE,
             config={"topology": ttnn.Topology.Ring},
             extra=(False, False),
             id="bh_glx_ring_sp0tp1_nofsdp",
@@ -91,7 +92,7 @@ _STEP_TO_METRIC = {
         preset_row(
             Flux2Pipeline,
             (4, 8),
-            device=GALAXY_DEVICE,
+            device=GALAXY_RING_DEVICE,
             config={"topology": ttnn.Topology.Ring, "sp_axis": 1, "tp_axis": 0},
             extra=(False, False),
             id="bh_glx_ring_sp1tp0",
@@ -99,7 +100,7 @@ _STEP_TO_METRIC = {
         preset_row(
             Flux2Pipeline,
             (4, 8),
-            device=GALAXY_DEVICE,
+            device=GALAXY_RING_DEVICE,
             config={"topology": ttnn.Topology.Ring},
             extra=(True, False),
             id="bh_glx_ring_sp0tp1_fsdp",
