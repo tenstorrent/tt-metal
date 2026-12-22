@@ -11,6 +11,7 @@
 #include "api/tensor/noc_traits.h"
 #include "api/debug/assert.h"
 #include "experimental/kernel_args.h"
+#include "head_row.hpp"
 #include "internal/local_mem/address_access.h"
 
 // Forked from reader_rotary_embedding_llama_interleaved_start_id.cpp for KV-pad-aware indexed RoPE,
@@ -45,6 +46,7 @@ void kernel_main() {
     constexpr auto n_heads = get_arg(args::n_heads);
     constexpr auto Ht = get_arg(args::Ht);
     constexpr auto Wt = get_arg(args::Wt);
+    constexpr auto input_packing = get_arg(args::input_heads_per_group);
     constexpr auto input_Wt = get_arg(args::input_Wt);
     constexpr auto rotary_offset_t = get_arg(args::rotary_offset_t);
     constexpr bool freq_per_head = get_arg(args::freq_per_head) == 1;
@@ -169,7 +171,7 @@ void kernel_main() {
                 dfb_input.reserve_back(Wt);
                 uint32_t input_l1_write_addr = dfb_input.get_write_ptr();
                 uint32_t input_curr_idx =
-                    ((batch_id * n_heads + head_num) * Ht + seq_tile) * input_Wt + rotary_offset_t;
+                    head_row(batch_id * n_heads + head_num, seq_tile, Ht, input_packing) * input_Wt + rotary_offset_t;
                 // Offset the cos/sin source index by update_idxt: the input local tile `seq_tile`
                 // is rotated by the value at shard row (update_idxt + seq_tile).
                 const uint32_t rope_seq_tile = update_idxt + seq_tile;

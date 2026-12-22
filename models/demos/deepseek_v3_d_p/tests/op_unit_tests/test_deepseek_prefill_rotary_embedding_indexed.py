@@ -1062,3 +1062,49 @@ def test_rotary_embedding_indexed_row_major_output_wide_prefix_one_core(device):
     one_core = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(0, 0))])
     row_major = rope(x, cos, sin, trans, 0, 0, concat_prefix=prefix, row_major_output=True, sub_core_grids=one_core)
     assert torch.equal(ttnn.to_torch(row_major), ttnn.to_torch(tiled))
+
+
+def test_rotary_embedding_indexed_grouped_heads(device, expect_error):
+    """Split and merge heads while rotating the tail. Every tile row crosses the grouping boundary."""
+    torch.manual_seed(123)
+    device.enable_program_cache()
+
+    def upload(x):
+        return ttnn.from_torch(x.contiguous(), device=device, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
+
+    def pack(x, size):
+        batch, heads, rows, width = x.shape
+        return x.view(batch, heads // size, size, rows, width).transpose(2, 3).flatten(3)
+
+    cos = upload(torch.randn(1, 1, 64, 64))
+    sin = upload(torch.randn(1, 1, 64, 64))
+    transform = upload(get_rot_transformation_mat())
+
+    def rotate(x, **kwargs):
+        return ttnn.experimental.deepseek_prefill.rotary_embedding_indexed(
+            x, cos, sin, transform, 0, 0, rotary_offset=32, rotary_dim=64, **kwargs
+        )
+
+    for iteration in range(2):
+        x = torch.randn(1, 6, 64, 96)
+        expected = ttnn.to_torch(rotate(upload(x)))
+        for src, dst in ((6, 1), (1, 3), (2, 3), (2, 1)):
+            output = rotate(upload(pack(x, src)), input_heads_per_group=src, output_heads_per_group=dst)
+            assert torch.equal(ttnn.to_torch(output), pack(expected, dst))
+        entries = device.num_program_cache_entries()
+        if iteration == 0:
+            warmed = entries
+        else:
+            assert entries == warmed
+
+    plain = upload(x)
+    with expect_error(RuntimeError, "heads per group must be positive"):
+        rotate(plain, input_heads_per_group=0)
+    with expect_error(RuntimeError, "tile-aligned head width"):
+        rotate(plain, input_heads_per_group=2)
+    with expect_error(RuntimeError, "output groups must contain whole heads"):
+        rotate(plain, output_heads_per_group=4)
+    with expect_error(RuntimeError, "rotary region must fit"):
+        rotate(plain, input_heads_per_group=3)
+    with expect_error(RuntimeError, "tiled output without a prefix"):
+        rotate(plain, output_heads_per_group=2, concat_prefix=plain)

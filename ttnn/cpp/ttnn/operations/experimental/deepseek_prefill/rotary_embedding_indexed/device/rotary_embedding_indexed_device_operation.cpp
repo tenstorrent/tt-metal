@@ -300,7 +300,24 @@ void RotaryEmbeddingIndexedDeviceOperation::validate_on_program_cache_miss(
     TT_FATAL(args.rotary_offset % TILE_WIDTH == 0, "rotary_offset must be tile-aligned");
     // Omitted dimensions preserve the legacy full padded-width operation. Explicit regions
     // must stay inside the supplied logical data, including both frequency tensors.
-    const auto input_width = args.rotary_dim_explicit ? input.logical_shape()[-1] : input_shape[-1];
+    if (args.input_heads_per_group != 1 || args.output_heads_per_group != 1) {
+        TT_FATAL(
+            !args.row_major_output && !tensor_args.concat_prefix,
+            "head grouping requires tiled output without a prefix");
+        TT_FATAL(
+            input.logical_shape() == input_shape && input_shape[-1] / TILE_WIDTH % args.input_heads_per_group == 0,
+            "head grouping requires unpadded input and tile-aligned head width");
+        const uint64_t heads = uint64_t{input_shape[1]} * args.input_heads_per_group;
+        TT_FATAL(
+            heads > 0 && heads <= UINT32_MAX && heads % args.output_heads_per_group == 0,
+            "output groups must contain whole heads");
+        TT_FATAL(
+            uint64_t{input_shape[-1] / args.input_heads_per_group} * args.output_heads_per_group <= UINT32_MAX,
+            "output group width too large");
+        TT_FATAL(cos_shape[1] == 1 || cos_shape[1] == heads, "expected shared or per-head frequencies");
+    }
+    const auto input_width =
+        (args.rotary_dim_explicit ? input.logical_shape()[-1] : input_shape[-1]) / args.input_heads_per_group;
     TT_FATAL(
         args.rotary_dim <= input_width && args.rotary_offset <= input_width - args.rotary_dim,
         "rotary region must fit within input head dim");
@@ -363,6 +380,13 @@ RotaryEmbeddingIndexedDeviceOperation::spec_return_value_t RotaryEmbeddingIndexe
     const operation_attributes_t& args, const tensor_args_t& tensor_args) {
     const auto& input = tensor_args.input;
     auto output_shape = input.logical_shape();
+    if (args.input_heads_per_group != 1 || args.output_heads_per_group != 1) {
+        output_shape = ttnn::Shape(
+            {output_shape[0],
+             output_shape[1] * args.input_heads_per_group / args.output_heads_per_group,
+             output_shape[2],
+             output_shape[3] / args.input_heads_per_group * args.output_heads_per_group});
+    }
     if (tensor_args.concat_prefix.has_value()) {
         ttsl::SmallVector<uint32_t> dims;
         for (uint32_t i = 0; i < output_shape.rank(); ++i) {
@@ -409,6 +433,8 @@ ttsl::hash::hash_t RotaryEmbeddingIndexedDeviceOperation::compute_program_hash(
         args.rotary_dim,
         args.rotary_dim_explicit,
         args.rotary_offset,
+        args.input_heads_per_group,
+        args.output_heads_per_group,
         args.compute_kernel_config,
         args.output_mem_config,
         args.row_major_output,
@@ -455,9 +481,9 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
     const uint32_t output_single_tile_size = tt::tile_size(output_cb_data_format);
 
     const uint32_t batch = input.padded_shape()[0];
-    const uint32_t n_heads = input.padded_shape()[1];
+    const uint32_t n_heads = input.padded_shape()[1] * args.input_heads_per_group;
     const uint32_t seq_len_t = input.padded_shape()[2] / TILE_HEIGHT;
-    const uint32_t input_head_dim_t = input.padded_shape()[3] / TILE_WIDTH;
+    const uint32_t input_head_dim_t = input.padded_shape()[3] / TILE_WIDTH / args.input_heads_per_group;
     const uint32_t prefix_head_dim_t =
         has_concat_prefix ? tensor_args.concat_prefix->mesh_tensor().padded_shape()[3] / TILE_WIDTH : 0;
     const uint32_t output_head_dim_t = input_head_dim_t + prefix_head_dim_t;
@@ -675,6 +701,7 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
              {"Ht", seq_len_t},
              {"Wt", head_dim_t},
              {"input_Wt", input_head_dim_t},
+             {"input_heads_per_group", args.input_heads_per_group},
              {"rotary_offset_t", rotary_offset_t},
              {"freq_per_head", static_cast<uint32_t>(freq_per_head)},
              {"cos_Ht", cos_seq_len_t},
@@ -714,8 +741,10 @@ RotaryEmbeddingIndexedDeviceOperation::MeshWorkloadFactory::create_at(
              {"Wt", head_dim_t},
              {"Ht", seq_len_t},
              {"input_Wt", input_head_dim_t},
+             {"input_heads_per_group", args.input_heads_per_group},
              {"rotary_offset_t", rotary_offset_t},
              {"prefix_Wt", prefix_head_dim_t},
+             {"output_heads_per_group", args.output_heads_per_group},
              {"output_Wt", output_head_dim_t}},
         .runtime_arg_schema =
             {.runtime_arg_names = {"batch_start", "batch_end", "seq_t_start", "seq_t_end", "head_start", "head_end"}},
@@ -984,7 +1013,9 @@ ttnn::Tensor rotary_embedding_indexed(
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
     bool row_major_output,
-    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids) {
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
+    uint32_t input_heads_per_group,
+    uint32_t output_heads_per_group) {
     using OperationType = ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed::
         RotaryEmbeddingIndexedDeviceOperation;
 
@@ -1000,13 +1031,16 @@ ttnn::Tensor rotary_embedding_indexed(
         out_mem_config = memory_config.value();
     }
 
+    TT_FATAL(input_heads_per_group && output_heads_per_group, "heads per group must be positive");
     auto attrs = OperationType::operation_attributes_t{
         .cluster_axis = cluster_axis,
         .seq_subshard_axis = seq_subshard_axis,
         .kv_actual_global = kv_actual_global,
-        .rotary_dim = rotary_dim.value_or(input.padded_shape()[-1]),
+        .rotary_dim = rotary_dim.value_or(input.padded_shape()[-1] / input_heads_per_group),
         .rotary_dim_explicit = rotary_dim.has_value(),
         .rotary_offset = rotary_offset,
+        .input_heads_per_group = input_heads_per_group,
+        .output_heads_per_group = output_heads_per_group,
         .output_mem_config = out_mem_config,
         .compute_kernel_config = kernel_config_val,
         .row_major_output = row_major_output,

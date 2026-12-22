@@ -74,14 +74,15 @@ class TtV41Output(LightweightModule):
         tuned = rows == 160 and self._flash_shape
         if self.wo_a.dtype == ttnn.bfloat8_b and not tuned:
             raise ValueError("Packed Flash output expects 160 local rows")
-        # Keep the two 10 MiB activation layouts and the smaller latent layouts
-        # in L1 at 160 rows. Both head concatenations inherit their input placement.
         scratch = ttnn.L1_MEMORY_CONFIG if tuned else None
-        # Treat each WO-A group as a batch so only heads within a group are joined.
-        x = rope.inverse(x, memory_config=scratch)
-        x = ttnn.reshape(x, (self.groups, self.heads // self.groups, rows, 512))
-        x = ttnn.experimental.nlp_concat_heads(x, runtime_rows=tuned)
-        x = ttnn.reshape(x, (1, self.groups, rows, self.wo_a.shape[-2]))
+        if tuned:
+            # Write each group of eight rotated heads directly to its WO-A input in L1.
+            x = rope.inverse(x, memory_config=scratch, output_heads_per_group=self.heads // self.groups)
+        else:
+            x = rope.inverse(x)
+            x = ttnn.reshape(x, (self.groups, self.heads // self.groups, rows, 512))
+            x = ttnn.experimental.nlp_concat_heads(x, runtime_rows=False)
+            x = ttnn.reshape(x, (1, self.groups, rows, self.heads // self.groups * 512))
         x = ttnn.matmul(
             x,
             self.wo_a,
