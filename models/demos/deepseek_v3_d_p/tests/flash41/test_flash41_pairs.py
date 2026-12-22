@@ -8,11 +8,27 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows, read_shards
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, select_pairs
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, rank_pairs
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ring_score import RingScore
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
+
+
+def select_pairs(metadata, scores, positions, indices, slots, *, block_max=None, two_level_cutover=0):
+    if block_max is None:
+        ranked = rank_pairs(scores, positions)
+    else:
+        # Exercise the shared op's independent length gate on synthetic scores.
+        ranked = ttnn.experimental.topk_large_indices(
+            scores,
+            k=2048,
+            query_positions=positions,
+            key_compression_ratio=2,
+            block_max_tensor=block_max,
+            two_level_cutover=two_level_cutover,
+        )
+    ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, indices, slots)
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -65,7 +81,7 @@ def _check_pair_history(mesh, cache, dispatch):
         ttnn.Shape([1, 1, 160, 640]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
 
-    score = RingScore(mesh, cache.stride)
+    score = RingScore(mesh, num_links=cache.scratch.num_links)
     generator = torch.Generator().manual_seed(112)
 
     def tiled(*shape):
@@ -213,6 +229,17 @@ def _check_pair_history(mesh, cache, dispatch):
     assert torch.equal(selected[128:], 2 * DEPTH + expected)
 
 
+def _pair_inputs(mesh, start, end):
+    record = ttnn.from_torch(
+        torch.tensor([1, start, end]).reshape(1, 1, 1, 3),
+        dtype=ttnn.uint32,
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    rows = torch.arange(start, start + 5120).reshape(1, -1)
+    rows[rows >= end // 64 * 64] = 2**32 - 1
+    return record, ttnn.from_torch(rows, dtype=ttnn.uint32, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
+
+
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize(
     "device_params",
@@ -235,17 +262,7 @@ def test_two_level_pair_ids(mesh_device):
         ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for _ in range(2)
     ]
 
-    def inputs(start, end):
-        record = ttnn.from_torch(
-            torch.tensor([1, start, end]).reshape(1, 1, 1, 3),
-            dtype=ttnn.uint32,
-            mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
-        )
-        rows = torch.arange(start, start + 5120).reshape(1, -1)
-        rows[rows >= end // 64 * 64] = 2**32 - 1
-        return record, ttnn.from_torch(rows, dtype=ttnn.uint32, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
-
-    meta, positions = [ttnn.to_device(x, mesh) for x in inputs(0, 5120)]
+    meta, positions = [ttnn.to_device(x, mesh) for x in _pair_inputs(mesh, 0, 5120)]
 
     def run():
         select_pairs(meta, scores, positions, control, 2)
@@ -260,7 +277,7 @@ def test_two_level_pair_ids(mesh_device):
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
         for start, end in ((0, 5120), (131072, 136192), (260096, 265119), (0, 31)):
-            record, rows = inputs(start, end)
+            record, rows = _pair_inputs(mesh, start, end)
             ttnn.copy_host_to_device_tensor(record, meta)
             ttnn.copy_host_to_device_tensor(rows, positions)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
@@ -276,5 +293,65 @@ def test_two_level_pair_ids(mesh_device):
             padding = got[end // 64 * 64 - start :]
             assert (padding[:, 0] == DEPTH + start % DEPTH).all()
             assert (padding[:, 1:] == 2**32 - 1).all()
+    finally:
+        ttnn.release_trace(mesh, trace)
+
+
+@pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
+@pytest.mark.parametrize(
+    "device_params",
+    [dict(trace_region_size=64 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
+    indirect=True,
+)
+def test_ring_two_level_pair_ids(mesh_device):
+    """Compare all 512 absolute winners from real ring scores, including partial causal blocks."""
+    mesh = mesh_device
+    width = 69632
+    generator = torch.Generator().manual_seed(41)
+    cases = ((131136, 136256), (134144, 139167))
+    # On row 1 only the first key of the last 32-pair block is visible.
+    # Make it win and put an even larger key immediately outside the mask.
+    keys = torch.randn(width, 128, generator=generator).bfloat16()
+    for start, _ in cases:
+        keys[start // 2].fill_(8)
+        keys[start // 2 + 1].fill_(16)
+    stripes = keys.reshape(-1, 32, 32, 128).transpose(0, 1).reshape(1, 1, width, 128)
+    local = ttnn.from_torch(stripes, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2))
+    query = torch.randn(1, 32, 160, 128, generator=generator).bfloat16()
+    query[:, :, 1].fill_(1)
+    q = ttnn.from_torch(query, layout=ttnn.TILE_LAYOUT, device=mesh)
+    weights = ttnn.from_torch(torch.ones(1, 1, 160, 32, dtype=torch.bfloat16), layout=ttnn.TILE_LAYOUT, device=mesh)
+    score = RingScore(mesh)
+    maxima = ttnn.zeros((1, 1, 160, width // 32), device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    direct, two_level = [
+        ttnn.zeros((1, 1, 160, 512), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT) for _ in range(2)
+    ]
+    meta, positions = [ttnn.to_device(x, mesh) for x in _pair_inputs(mesh, *cases[0])]
+
+    def run():
+        for block_max, result in ((None, direct), (maxima, two_level)):
+            scores = score(q, local, weights, meta, block_max=block_max)
+            ranked = rank_pairs(scores, positions, block_max=block_max)
+            ttnn.experimental.deepseek_prefill.compose_flash_indices(meta, scores, ranked, result, 2)
+
+    for _ in range(2):
+        run()
+    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    try:
+        run()
+    finally:
+        ttnn.end_trace_capture(mesh, trace, cq_id=0)
+    try:
+        for start, end in cases:
+            record, rows = _pair_inputs(mesh, start, end)
+            ttnn.copy_host_to_device_tensor(record, meta)
+            ttnn.copy_host_to_device_tensor(rows, positions)
+            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            got = read_shards(two_level).reshape(5120, 512)
+            assert torch.equal(got, read_shards(direct).reshape_as(got))
+            assert got[1, -1] == start // 2
+            live = got[: end // 64 * 64 - start]
+            assert (live[:, 1:] > live[:, :-1]).all()
+            assert (live[:, -1] < (torch.arange(len(live)) + start + 1) // 2).all()
     finally:
         ttnn.release_trace(mesh, trace)

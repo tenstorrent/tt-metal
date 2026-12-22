@@ -10,13 +10,12 @@ from .slot_storage import STRIPE_ROWS
 
 
 class RingScore:
-    def __init__(self, mesh, stride, *, q_chunk_size=32, k_chunk_size=320, num_links=2):
-        self.width = stride * mesh.get_num_devices()
+    def __init__(self, mesh, *, q_chunk_size=32, k_chunk_size=320, num_links=2):
         self.ccl = get_tt_ccl(mesh)
         self.num_links = num_links
         self.program = ttnn.IndexerScoreProgramConfig(q_chunk_size=q_chunk_size, k_chunk_size=k_chunk_size)
 
-    def __call__(self, q, keys, weights, metadata, *, block_max=None, two_level_cutover=0):
+    def __call__(self, q, keys, weights, metadata, *, block_max=None):
         # History.write already selected the slot from the same record. Stripes
         # are whole tiles, so encoding before transport preserves BFP4 groups.
         local = ttnn.to_layout(keys, ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
@@ -39,5 +38,4 @@ class RingScore:
             block_cyclic_chunk_local=2 * STRIPE_ROWS,
             full_mesh_outer_axis=0,
             block_max_output=block_max,
-            block_max_from_length=two_level_cutover,
         )

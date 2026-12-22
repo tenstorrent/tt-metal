@@ -26,9 +26,10 @@ def gather_projection(src, rows, width):
 class HistoryScratch:
     """One serial stage owns these buffers from the owner through its final attention reader."""
 
-    def __init__(self, storage, *, two_level_cutover=None, dispatch_from=None, num_links=2):
+    def __init__(self, storage, *, dispatch_from=None, num_links=2):
         mesh = storage.mesh
         self.mesh = mesh
+        self.num_links = num_links
         self.overlap = None
         self.controller = None
         self.capacity = storage.max_seq_len // 2
@@ -51,17 +52,19 @@ class HistoryScratch:
             )
         # topk_large_indices selects 2048 blocks of 32 pairs. Its maxima pass
         # supports at most 2M keys. Unsupported widths keep the single-level path.
-        self.block_max = None
-        self.two_level_cutover = 0
-        if two_level_cutover is not None and 65536 < width <= 2097152:
-            self.block_max = ttnn.allocate_tensor_on_device(
+        self.dispatch_max = None
+        if dispatch_from is not None and 65536 < width <= 2097152:
+            self.dispatch_max = ttnn.allocate_tensor_on_device(
                 ttnn.Shape([1, 1, 160, width // 32]),
                 ttnn.bfloat16,
                 ttnn.ROW_MAJOR_LAYOUT,
                 mesh,
                 ttnn.DRAM_MEMORY_CONFIG,
             )
-            self.two_level_cutover = two_level_cutover
+
+    @property
+    def block_max(self):
+        return self.dispatch_max if self.dispatching else None
 
     def enable_overlap(self, profile):
         self.ccl = get_tt_ccl(self.mesh)
@@ -81,7 +84,7 @@ class HistoryScratch:
             self.kv_shard,
             dim=2,
             output_tensor=self.kv_gather,
-            num_links=2,
+            num_links=self.num_links,
             cluster_axis=None,
             full_mesh_outer_axis=0,
             gathered_prefix_tensor=self.prefix,
@@ -103,10 +106,10 @@ class HistoryScratch:
         )
         ttnn.experimental.deepseek_prefill.attach_flash_window(metadata, plan.compact_indices, selected, slots)
 
-    def rank_and_gather(self, scores, positions, **selection):
+    def rank_and_gather(self, scores, positions):
         resources = self.overlap
         if resources is None:
-            ranked = rank_pairs(scores, positions, **selection)
+            ranked = rank_pairs(scores, positions)
             self.gather()
             return ranked
 
@@ -121,7 +124,6 @@ class HistoryScratch:
                     subdevice_id=resources.topk_subdevice_id,
                     sub_core_grids=resources.topk_core_grid,
                     dram_read_noc=ttnn.NOC.NOC_0,
-                    **selection,
                 )
                 self.gather(
                     subdevice_id=resources.gather_subdevice_id,
@@ -171,14 +173,13 @@ def rank_pairs(
     positions,
     *,
     block_max=None,
-    two_level_cutover=0,
     subdevice_id=None,
     sub_core_grids=None,
     dram_read_noc=None,
 ):
     """Rank causal pairs, optionally beside a KV gather on another subdevice.
 
-    The cutover counts compressed keys. The two-level path selects 2048 blocks
+    The two-level path selects 2048 blocks
     and ranks 2048 candidates. Both paths supply at least 1024 sorted ranks
     for the same 512-way position-stable selection.
     """
@@ -188,16 +189,10 @@ def rank_pairs(
         query_positions=positions,
         key_compression_ratio=2,
         block_max_tensor=block_max,
-        two_level_cutover=two_level_cutover,
         subdevice_id=subdevice_id,
         sub_core_grids=sub_core_grids,
         dram_read_noc=dram_read_noc,
     )
-
-
-def select_pairs(metadata, scores, positions, indices, slots, *, block_max=None, two_level_cutover=0):
-    ranked = rank_pairs(scores, positions, block_max=block_max, two_level_cutover=two_level_cutover)
-    return ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, indices, slots)
 
 
 class PairSource:
@@ -212,7 +207,7 @@ class PairSource:
         weights = checkpoint.load(a, b)
         self.query = TtV41IndexQuery(mesh, wq_b=weights[a], weights_proj=weights[b])
         self.history = History(served.storage, role.layer_id, scratch)
-        self.score = RingScore(mesh, self.history.stride)
+        self.score = RingScore(mesh, num_links=scratch.num_links)
         self.served = served
         self.layer = role.layer_id
         self.selected = ttnn.allocate_tensor_on_device(
@@ -224,16 +219,14 @@ class PairSource:
         current_kv, current_keys = self.history.write(bfp4_round_trip(kv), keys, metadata)
         self.served.history(self.layer, metadata, current_kv, current_keys)
         q, weights = self.query(latent, norm, rope)
-        # The global committed pair count is at least the longest query prefix
-        # on any chip. With the same threshold, ranking never reads stale maxima.
         scratch = self.history.scratch
-        selection = dict(block_max=scratch.block_max, two_level_cutover=scratch.two_level_cutover)
-        scores = self.score(q, self.history.active_keys, weights, metadata, **selection)
+        maxima = scratch.block_max
+        scores = self.score(q, self.history.active_keys, weights, metadata, block_max=maxima)
         if scratch.dispatching:
-            ranked = rank_pairs(scores, positions, **selection)
+            ranked = rank_pairs(scores, positions, block_max=maxima)
             scratch.dispatch(metadata, scores, ranked, self.selected, self.history.slots)
         else:
-            ranked = scratch.rank_and_gather(scores, positions, **selection)
+            ranked = scratch.rank_and_gather(scores, positions)
             ttnn.experimental.deepseek_prefill.compose_flash_indices(
                 metadata, scores, ranked, self.selected, self.history.slots, striped=True
             )
