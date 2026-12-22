@@ -14,7 +14,7 @@ class FlashConfig:
 
     # Dispatch counts cached tokens at chunk start, before pair compression.
     sparse_mla_overlap_profile = "auto"
-    sparse_kv_full_layers_from = 256000
+    sparse_kv_full_layers_from = 128000
     VOCAB_SIZE = 129280
 
     NUM_ROUTED_EXPERTS = 384
