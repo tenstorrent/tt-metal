@@ -2638,10 +2638,11 @@
     }
    },
    "model": "claude-opus-5-5",
-   "session_id": "b767a04f-3f2e-4e7e-ac48-bbbd38570208"
+   "session_id": "7f0d4816-6896-44db-9223-12fec946da27"
   },
-  "attempt": 4,
-  "attempts": 0,
+  "attempt": 8,
+  "attempts": 2,
+  "duration_s": 6.9,
   "history": [
    {
     "attempt": 1,
@@ -2673,14 +2674,93 @@
     "role": "perf",
     "status": "RESUMED",
     "t": "2026-12-21T14:43:27"
+   },
+   {
+    "attempt": 5,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-21T23:37:08"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-22T04:10:04",
+    "why": "test-reviewer on _segment_end (packed/test_served_isolation.py): KEEP the case; two fixes, nothing else. (1) trimmed > 0 counts host trims only: turn on gather_engine.CHECK for the ONE shipped packed call of the case (one table readback) and assert the device derive took the end kind with a non-zero actual_end (derived range == host range). (2) do not silently drop the stock side's builds: record them as served_iso_segend_stock_builds (not gated) and comment that the case must stay the last one (its stock programs must never warm a later shipped call). Keep every other edit; then run only the four gate units through gate --check."
+   },
+   {
+    "attempt": 6,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-22T04:10:56"
+   },
+   {
+    "status": "RESET",
+    "t": "2026-12-22T04:33:22"
+   },
+   {
+    "attempt": 8,
+    "from": "RUNNING",
+    "role": "perf",
+    "status": "RESUMED",
+    "t": "2026-12-22T04:53:11"
+   },
+   {
+    "s": 915.3,
+    "status": "FAIL",
+    "t": "2026-12-22T05:10:10"
+   },
+   {
+    "reused": [
+     "KC.1#test_determinism",
+     "KC.1#test_compress_kv_served",
+     "KC.1#test_served_isolation",
+     "KC.1#test_long_golden_packed_l02"
+    ],
+    "s": 5.3,
+    "status": "FAIL",
+    "t": "2026-12-22T05:11:16"
+   },
+   {
+    "reused": [
+     "KC.1#test_determinism",
+     "KC.1#test_compress_kv_served",
+     "KC.1#test_served_isolation",
+     "KC.1#test_long_golden_packed_l02"
+    ],
+    "s": 6.9,
+    "status": "PASS",
+    "t": "2026-12-22T05:12:48"
    }
   ],
-  "reason": [
-   "apply KC.1 or not? A/B table at /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/ab/KC.1/table.md; the gate with the change on would PASS; then: python -m models.demos.common.bringup.orchestrator decide --task KC.1 --accept|--reject --spec /home/dnijemcevic/repos/tt-metal/models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/spec.yaml, and resume"
-  ],
+  "last_run": "2026-12-22T05:12:44",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/KC.1.log",
+  "rc": 0,
+  "reason": [],
   "role": "perf",
-  "status": "TODO",
-  "waiting": null
+  "stamp": {
+   "reused": [
+    "KC.1#test_determinism",
+    "KC.1#test_compress_kv_served",
+    "KC.1#test_served_isolation",
+    "KC.1#test_long_golden_packed_l02"
+   ],
+   "units": {
+    "KC.1#test_compress_kv_served": "a73787292ff02366",
+    "KC.1#test_determinism": "60a1ed188c622fd0",
+    "KC.1#test_long_golden_packed_l02": "f86bb05d6f191fc6",
+    "KC.1#test_served_isolation": "51c86a71a31569a5"
+   }
+  },
+  "started": "2026-12-22T05:12:36",
+  "status": "PASS",
+  "units": {
+   "KC.1#test_compress_kv_served": "PASS",
+   "KC.1#test_determinism": "PASS",
+   "KC.1#test_long_golden_packed_l02": "PASS",
+   "KC.1#test_served_isolation": "PASS"
+  },
+  "waiting": "accepted, but the gate fails with the change on:\nFAIL KC.1\n  cmd rc=0 (915s), log: /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/KC.1.log\n  units passed: KC.1#test_determinism, KC.1#test_compress_kv_served, KC.1#test_served_isolation, KC.1#test_long_golden_packed_l02\n  units remaining: - (gate KC.1 --continue runs only these)\n  device opens of KC.1 so far: 34 (3 safe-runner processes, 31 resident-runner restarts); runner model loads 31\n  ok       err_layer_L00_r0_tagentic_cc = 0.02208530100305668 (need <= 0.05742217216814438 (its noise floor))\n  ok       err_layer_L00_r1_tagentic_cc = 0.02001826907040172 (need <= 0.05721208289809068 (its noise floor))\n  ok       err_layer_L00_r2_tagentic_cc = 0.019124048925951306 (need <= 0.054347346600726355 (its noise floor))\n  ok       err_layer_L00_r3_tagentic_cc = 0.019595762297965315 (need <= 0.054132060822372915 (its noise floor))\n  ok       err_layer_L01_r0_tagentic_cc = 0.029908056255376403 (need <= 0.07417546279483132 (its noise floor))\n  ok       err_layer_L01_r1_tagentic_cc = 0.0256455310527621 (need <= 0.07079406507389265 (its noise floor))\n  ok       err_layer_L01_r2_tagentic_cc = 0.026751442620691783 (need <= 0.0690428300904144 (its noise floor))\n  ok       err_layer_L01_r3_tagentic_cc = 0.0277710538284822 (need <= 0.07148568413481257 (its noise floor))\n  ok       err_layer_L02_r0_tagentic_cc = 0.05219683397250332 (need <= 0.11498797612076442 (its noise floor))\n  ok       err_layer_L02_r1_tagentic_cc = 0.04705776709602019 (need <= 0.10274681674886103 (its noise floor))\n  ok       err_layer_L02_r2_tagentic_cc = 0.046564192207706634 (need <= 0.10179926629023187 (its noise floor))\n  ok       err_layer_L02_r3_tagentic_cc = 0.04768573679871605 (need <= 0.10247143160661562 (its noise floor))\n  ok       err_state_compress_kv_L02_r0_tagentic_cc = 0.11077666492684711 (need <= 0.20234558212017478 (its noise floor))\n  ok       err_state_compress_kv_L02_r1_tagentic_cc = 0.11076203339271644 (need <= 0.20231334120335143 (its noise floor))\n  ok       err_state_compress_kv_L02_r2_tagentic_cc = 0.11076729624368227 (need <= 0.20235620547135869 (its noise floor))\n  ok       err_state_compress_kv_L02_r3_tagentic_cc = 0.1107595082712282 (need <= 0.20233531854562697 (its noise floor))\n  ok       err_state_compress_partial_L02_r0_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       err_state_compress_partial_L02_r1_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       err_state_compress_partial_L02_r2_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       err_state_compress_partial_L02_r3_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       err_state_engram_tail_L01_r0_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       err_state_engram_tail_L01_r1_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       err_state_engram_tail_L01_r2_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       err_state_engram_tail_L01_r3_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       err_state_index_k_L02_r0_tagentic_cc = 0.02540809910593016 (need <= 0.23521280383636278 (its noise floor))\n  ok       err_state_index_k_L02_r1_tagentic_cc = 0.02540695224174235 (need <= 0.23518959528666802 (its noise floor))\n  ok       err_state_index_k_L02_r2_tagentic_cc = 0.02540804801376918 (need <= 0.23516526029305335 (its noise floor))\n  ok       err_state_index_k_L02_r3_tagentic_cc = 0.025403636771911237 (need <= 0.2351408098895641 (its noise floor))\n  ok       err_state_window_kv_L00_r0_tagentic_cc = 0.004801051310629407 (need <= 0.05819011002904279 (its noise floor))\n  ok       err_state_window_kv_L00_r1_tagentic_cc = 0.004913701163050137 (need <= 0.05848654699764169 (its noise floor))\n  ok       err_state_window_kv_L00_r2_tagentic_cc = 0.004854641247121924 (need <= 0.05830466961336675 (its noise floor))\n  ok       err_state_window_kv_L00_r3_tagentic_cc = 0.004791699797315792 (need <= 0.0576280618752765 (its noise floor))\n  ok       err_state_window_kv_L01_r0_tagentic_cc = 0.017767962784648067 (need <= 0.0710183151453187 (its noise floor))\n  ok       err_state_window_kv_L01_r1_tagentic_cc = 0.019481509214224705 (need <= 0.07273857090281854 (its noise floor))\n  ok       err_state_window_kv_L01_r2_tagentic_cc = 0.017388270817264472 (need <= 0.0720359093949032 (its noise floor))\n  ok       err_state_window_kv_L01_r3_tagentic_cc = 0.016323670611417613 (need <= 0.06861502528354409 (its noise floor))\n  ok       err_state_window_kv_L02_r0_tagentic_cc = 0.031196836904069748 (need <= 0.09769185107756288 (its noise floor))\n  ok       err_state_window_kv_L02_r1_tagentic_cc = 0.027569241501143055 (need <= 0.0875729200389147 (its noise floor))\n  ok       err_state_window_kv_L02_r2_tagentic_cc = 0.026550696247238593 (need <= 0.0883611943104212 (its noise floor))\n  ok       err_state_window_kv_L02_r3_tagentic_cc = 0.028727915861573507 (need <= 0.0968925083967333 (its noise floor))\n  ok       lg_chunk_err_compress_kv_L02_r0_tagentic_cc = 0.11416832722924793 (need <= 0.20251115897495148 (its noise floor))\n  ok       lg_chunk_err_compress_kv_L02_r1_tagentic_cc = 0.11352169893782373 (need <= 0.20161897642035256 (its noise floor))\n  ok       lg_chunk_err_compress_kv_L02_r2_tagentic_cc = 0.11381087122996537 (need <= 0.2019866557314925 (its noise floor))\n  ok       lg_chunk_err_compress_kv_L02_r3_tagentic_cc = 0.11426357644577298 (need <= 0.20280563690127484 (its noise floor))\n  ok       lg_chunk_err_compress_partial_L02_r0_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       lg_chunk_err_compress_partial_L02_r1_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       lg_chunk_err_compress_partial_L02_r2_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       lg_chunk_err_compress_partial_L02_r3_tagentic_cc = 0.0 (need <= 0.0 (its noise floor))\n  ok       lg_chunk_err_engram_tail_L01_r0_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       lg_chunk_err_engram_tail_L01_r1_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       lg_chunk_err_engram_tail_L01_r2_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       lg_chunk_err_engram_tail_L01_r3_tagentic_cc = 0.0 (need <= 0.6666666666666665 (its noise floor))\n  ok       lg_chunk_err_index_k_L02_r0_tagentic_cc = 0.029220127501347205 (need <= 0.23555703563435418 (its noise floor))\n  ok       lg_chunk_err_index_k_L02_r1_tagentic_cc = 0.028746300842313544 (need <= 0.23665301356281168 (its noise floor))\n  ok       lg_chunk_err_index_k_L02_r2_tagentic_cc = 0.02909114376399157 (need <= 0.23656854909605554 (its noise floor))\n  ok       lg_chunk_err_index_k_L02_r3_tagentic_cc = 0.029327490526997024 (need <= 0.2356918067790399 (its noise floor))\n  ok       lg_chunk_err_window_kv_L00_r0_tagentic_cc = 0.004801051310629407 (need <= 0.05819011002904279 (its noise floor))\n  ok       lg_chunk_err_window_kv_L00_r1_tagentic_cc = 0.004913701163050137 (need <= 0.05848654699764169 (its noise floor))\n  ok       lg_chunk_err_window_kv_L00_r2_tagentic_cc = 0.004854641247121924 (need <= 0.05830466961336675 (its noise floor))\n  ok       lg_chunk_err_window_kv_L00_r3_tagentic_cc = 0.004791699797315792 (need <= 0.0576280618752765 (its noise floor))\n  ok       lg_chunk_err_window_kv_L01_r0_tagentic_cc = 0.017767962784648067 (need <= 0.0710183151453187 (its noise floor))\n  ok       lg_chunk_err_window_kv_L01_r1_tagentic_cc = 0.019481509214224705 (need <= 0.07273857090281854 (its noise floor))\n  ok       lg_chunk_err_window_kv_L01_r2_tagentic_cc = 0.017388270817264472 (need <= 0.0720359093949032 (its noise floor))\n  ok       lg_chunk_err_window_kv_L01_r3_tagentic_cc = 0.016323670611417613 (need <= 0.06861502528354409 (its noise floor))\n  ok       lg_chunk_err_window_kv_L02_r0_tagentic_cc = 0.031196836904069748 (need <= 0.09769185107756288 (its noise floor))\n  ok       lg_chunk_err_window_kv_L02_r1_tagentic_cc = 0.027569241501143055 (need <= 0.0875729200389147 (its noise floor))\n  ok       lg_chunk_err_window_kv_L02_r2_tagentic_cc = 0.026550696247238593 (need <= 0.0883611943104212 (its noise floor))\n  ok       lg_chunk_err_window_kv_L02_r3_tagentic_cc = 0.028727915861573507 (need <= 0.0968925083967333 (its noise floor))\n  MISSING  lgp_paths_on (need == 1)\n  MISSING  lgp_bsel_mismatches (need == 0)\n  ok       determinism_max_abs_diff_code_tagentic_cc = 0.0 (need == 0)\n  ok       determinism_max_abs_diff_novel_tagentic_cc = 0.0 (need == 0)\n  ok       determinism_max_abs_diff_tagentic_cc = 0.0 (need == 0)\n  ok       compressor_fused_calls_test_determinism = 96 (need > 0)\n  ok       compressor_fused_calls_test_compress_kv_served = 4 (need > 0)\n  ok       compressor_fused_calls_test_served_isolation = 512 (need > 0)\n  ok       compressor_fused_calls_test_long_golden_packed_l02 = 1 (need > 0)\n  ok       compressor_fused_records_served_test_determinism = 96 (need > 0)\n  ok       compressor_fused_records_served_test_compress_kv_served = 2 (need > 0)\n  ok       compressor_fused_records_served_test_served_isolation = 512 (need > 0)\n  ok       compressor_fused_records_served_test_long_golden_packed_l02 = 1 (need > 0)\n  MISSING  determinism_max_abs_diff (need == 0)\nThe change misses a recorded limit: reject it (decide --task KC.1 --reject), or fix it and measure again; limits are never edited"
  },
  "LC.1": {
   "agent": {

@@ -7,6 +7,19 @@ Mechanical copy changes (fork_op.py): C++ namespace `ttnn::operations::bringup::
 
 ## Changes
 
+### KC.1 (OT.1's fix): derive entry kind 3, the tails to the segment's end
+- What: engine_derive.cpp: a derived entry of kind 3 (`D_TAIL_END`) reads its header segment's actual_end too and
+  ends the tails at `hi = ceil(e / C) M`, `e = min(start + C, (actual_end / mul) mul)` (`mul`: the KV block, so `e` is
+  the model's SegRun.run_end under PREFILL_END=cap); for the start value (SEG_VALUE: a single request) it is kind 2.
+  Kinds 1 and 2 unchanged (same words, same bytes); the template's descriptor format unchanged (kind and `mul` words).
+- Why: a packed segment near its slot's capacity (522240 + 2048 in a 524288 slot, chunk 8192) asked for 65 periods
+  of a 64-period slab (`(c + 1 + (start % C > 0)) M`); the rows past the segment's end are never read. The host side
+  (tt/history_gather.chunk_periods, gather_hide, sparse_attention._compressed) uses the same end.
+- Needed by: deepseek_v41_flash_d_p KC.1 (results/OT.1_report.md "The fix"; tt/gather_hide._e_init).
+- Tests: the model's tests/packed/test_served_isolation.py segment-end case (shipped end vs stock end, byte-equal),
+  tests/packed/test_long_golden_packed_l02.py (the 512k case). A JIT kernel: no rebuild.
+- Files: device/kernels/engine_derive.cpp, README.md.
+
 ### Moved into ttnn/ttnn/bringup/ds41 (DS.3)
 - What: the copy (fork_op.py), bound as `ttnn.bringup.ds41.*` with the bind_function namespace `ttnn.bringup.ds41.`. Removed: Nothing: both programs are DS41's.
 - Why: OWNER 2026-12-03, every custom op DeepSeek-V4.1 Flash uses lives in ttnn/ttnn/bringup/ds41, cleaned of what it does not use (DS.1 B2-B5).

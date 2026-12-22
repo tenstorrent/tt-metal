@@ -557,7 +557,7 @@ class Hide:
             if c is None or s in r.state.shared_compress:
                 continue
             ckv = c.ckv
-            nb = -(-(r.start + self.chunk) // self.chunk)
+            nb = history_gather.chunk_periods(r.start, self.chunk, r.run_end)  # (OT.1 / KC.1)
             local_rows = nb * ckv.stripe // ckv.ratio  # (tt/sparse_attention._compressed's gather rows)
             p = history_gather.tail_prepare(ckv, r.start, local_rows, loc=self._loc(ckv, k))
             if p is not None:
@@ -615,6 +615,9 @@ class Hide:
             return
         q_us = float(settings.get("GATHER_ENGINE_QUANTUM_US"))
         chunk = self.chunk
+        # OT.1 / KC.1: the device's tail end = the header's actual_end capped to this block (= SegRun.run_end,
+        # PREFILL_END=cap, tt/attention.prefill_end), the host's tents the same (history_gather.chunk_periods)
+        kvb = int(settings.get("KV_BLOCK_SIZE"))
         keys = getattr(self.oc, "keys", None)
         kdem = {}
         if keys is not None and self.dec_layer is not None:
@@ -750,8 +753,8 @@ class Hide:
             if g is not None:
                 tents = []
                 tlocs = self._locs(g, ("tail",))
-                for ckv, st, loc, h in zip(g.ckvs, g.starts, tlocs, hs):
-                    nb = -(-(int(st) + chunk) // chunk)
+                for ckv, st, en, loc, h in zip(g.ckvs, g.starts, g.ends, tlocs, hs):
+                    nb = history_gather.chunk_periods(st, chunk, en)  # (OT.1 / KC.1: to the segment's run_end)
                     tents.append((loc.tensor, h, nb * ckv.stripe // ckv.ratio))
                 self.e_tail[s], self.e_tents[s] = npc[0], [(h, lr) for _, h, lr in tents]
                 if dev:  # (DT.1: the tails' [c M, nb M) is nb stripe // ratio only when the ratio divides the stripe)
@@ -764,7 +767,7 @@ class Hide:
                         axis,
                         page,
                         [
-                            (loc.tensor, gather_engine.D_TAIL, ln, chunk, M, 0, 1)
+                            (loc.tensor, gather_engine.D_TAIL_END, ln, chunk, M, 0, kvb)
                             for loc, ln, M in zip(tlocs, g.lanes, Ms)
                         ],
                     ),

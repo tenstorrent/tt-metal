@@ -68,6 +68,7 @@ from .collapse import TtHcCollapse
 from .common import DRAM, SP_AXIS, TP_AXIS, act_dtype, cols_to_rows, set_load_layer, stream_dtype
 from .compressor import (
     CompressRope,
+    FusedRecords,
     TtCompressCaches,
     TtCompressor,
     compressor_weights,
@@ -680,9 +681,10 @@ class TtDS41Block:
             lo = self.model.write_from(ctx.start)  # DECODER_SKIP=decode (P.51): no history row below it is written
             if lo >= ctx.extra["end"]:  # (an encoder replay chunk: its groups are the cached ones, read as they are)
                 return Keep()
-            ckv, k = self.compressor(x, ctx.start)
+            # (COMPRESSOR_FUSED=on, KC.1: end / write_from give the rows the op's records keep; ckv is FusedRecords)
+            ckv, k = self.compressor(x, ctx.start, end=ctx.extra["end"], write_from=lo)
             self.compressor.write(ckv, k, ctx.start, ctx.extra["end"], ctx.state.compress[i], write_from=lo)
-            dealloc(ckv)
+            ckv.free() if isinstance(ckv, FusedRecords) else dealloc(ckv)
             dealloc(k)
             return Keep()  # the chunk's rows live in the served caches the indexer and the attention read
 

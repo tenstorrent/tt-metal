@@ -275,6 +275,128 @@ def record_rows(
     return flat
 
 
+FUSED_ROWS = (256, 512, 640, 1024)  # KC.1: a chip's p rows the fused op takes (its SUPPORTED["rows"])
+# KC.1 reach: fused op calls, records that reached a served write, calls that zeroed p rows first (process totals;
+# per test file in _REACH)
+FUSED_STATS = {"calls": 0, "served": 0, "masked": 0}
+_REACH = {"label": None, "counts": {}}
+
+
+def compressor_fused() -> bool:
+    """COMPRESSOR_FUSED=on (KC.1): the KV sources' compressed-KV branch through the fused op (``fused_compress``).
+    Refuses without COMPRESS_KV_SERVED=bfp4_rows or with STATIC_TABLES=on (owner: never a fallback)."""
+    on = settings.get("COMPRESSOR_FUSED") == "on"
+    if on and not compress_kv_served_bfp4():
+        raise ValueError(
+            "COMPRESSOR_FUSED=on needs COMPRESS_KV_SERVED=bfp4_rows (the fused op writes the 320 B served records); "
+            "set DS41_COMPRESS_KV_SERVED=bfp4_rows or COMPRESSOR_FUSED=off"
+        )
+    if on and static_tables():
+        raise ValueError("COMPRESSOR_FUSED=on needs STATIC_TABLES=off (no attention table: the served records only)")
+    return on
+
+
+def _reach_unit() -> str:
+    """The gate unit's test file stem: the outermost test_*.py frame of the call stack that is not a runner (the
+    resident runner's test_resident.py, the gate's test_batch.py, which run the unit's test inside them), i.e. the
+    running test function (no environment read, rule 10), or "none". Names the KC.1 reach metrics only."""
+    import sys
+
+    stem, f = "none", sys._getframe(1)
+    while f is not None:
+        name = f.f_code.co_filename.rsplit("/", 1)[-1]
+        if name.startswith("test_") and name.endswith(".py") and name not in _RUNNERS:
+            stem = name[:-3]
+        f = f.f_back
+    return stem
+
+
+_RUNNERS = ("test_resident.py", "test_batch.py")  # (the test files that run other tests in their process)
+
+
+def _reach_write(lab: str) -> None:
+    """The unit's reach counts under the gate's exact names. metrics.record appends F276's text tag
+    (``_t<text>``, BRINGUP_POS_TOKENS) and F230's suffix after the whole name, which the gate's untagged threshold names
+    (``compressor_fused_calls_<unit>``) would not match: the counts go into the task's metrics file as named (the same
+    json and atomic replace as metrics.record; nothing read from the environment here, rule 10)."""
+    import json
+    import os
+    import time
+
+    from models.demos.common.bringup.core import metrics
+
+    if metrics.in_precompile_collect_pass():
+        return
+    c = _REACH["counts"][lab]
+    task = metrics.record_task()
+    p = metrics._path(task)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    data = json.loads(p.read_text()) if p.exists() else {"task": task, "metrics": {}}
+    t = time.strftime("%Y-%m-%dT%H:%M:%S")
+    for kind, key in (("calls", "calls"), ("records_served", "served")):
+        data["metrics"][f"compressor_fused_{kind}_{lab}"] = {"value": c[key], "t": t}
+    tmp = p.with_suffix(f".{os.getpid()}.reach.tmp")
+    tmp.write_text(json.dumps(data, indent=1, sort_keys=True) + "\n")
+    os.replace(tmp, p)
+
+
+def reach_flush() -> None:
+    """Write the current unit's exact reach counts (a test calls it at its end; ``_reach`` writes at powers of two)."""
+    if _REACH["label"] is not None:
+        _reach_write(_REACH["label"])
+
+
+def _reach(kind: str) -> None:
+    """KC.1 reach (metrics compressor_fused_calls_<unit> / compressor_fused_records_served_<unit>): count one fused
+    call / one served write of its records. Written to the metrics file when a count reaches a power of two and when
+    the unit changes (a few host file writes a test, never one a call; exact at those points)."""
+    FUSED_STATS[kind] += 1
+    if kind not in ("calls", "served"):
+        return
+    lab = _reach_unit()
+    c = _REACH["counts"].setdefault(lab, {"calls": 0, "served": 0})
+    c[kind] += 1
+    prev = _REACH["label"]
+    if prev != lab:
+        if prev is not None:
+            _reach_write(prev)
+        _REACH["label"] = lab
+    if c[kind] & (c[kind] - 1) == 0:  # 1, 2, 4, 8, ...
+        _reach_write(lab)
+
+
+class FusedRecords:
+    """KC.1 (COMPRESSOR_FUSED=on): the fused op's records of a chip's own compressed rows, [1, 1, n, 320] uint8
+    ROW_MAJOR (each chip its SP row's natural block; the rows the write drops already zero), what PW.1's encode
+    (``TtCompressor.records`` / the packed own_records) would give. Every served write takes them in place of the
+    encode; the caller frees them with ``free``."""
+
+    __slots__ = ("records",)
+
+    def __init__(self, records: ttnn.Tensor):
+        self.records = records
+
+    def free(self) -> None:
+        dealloc(self.records)
+
+
+def fused_compress(
+    p: ttnn.Tensor, norm_w: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor, valid: int, eps: float
+) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    """KC.1: the native C++ op ttnn.operations.ds41_kv_compressor (NP.1) on every chip of the mesh, ONE ``valid`` for
+    every chip (a runtime arg, not in the program key: one program for every value; no per-chip valid, OV-161: the
+    model zeroes p rows where a chip's keep differs). p [1, 1, rows, 1024 | 512] fp32 TILE (the SP row's tokens,
+    TP-replicated); cos / sin [1, 1, n, 64] bf16 TILE; norm_w [1, 1, 1, 512] bf16 ROW_MAJOR. Returns (latent [1, 1,
+    n, 512] bf16 TILE, records [1, 1, n, 320] uint8 ROW_MAJOR), new DRAM tensors the caller frees. No matmul (copy +
+    SFPU compute): the whole grid (rule 18 caps matmul cores only); never inside a gather-hide region."""
+    from ttnn.operations.ds41_kv_compressor import ds41_kv_compressor
+
+    assert not cores.in_region(), "COMPRESSOR_FUSED: the op takes the whole grid; never inside a gather-hide region"
+    latent, records = ds41_kv_compressor(p, norm_w, cos, sin, valid=int(valid), eps=eps)
+    _reach("calls")
+    return latent, records
+
+
 def bfp4_rows_decode(raw: torch.Tensor) -> torch.Tensor:
     """Host: 320-byte records uint8 [.., 320] -> the values they hold, float32 [.., 512] (copy A's exponent per
     16-value group, sign-magnitude nibbles m: (-1)^s (m / 4) 2^(E - 127); harness / serving boundary)."""
@@ -1375,6 +1497,28 @@ class TtCompressor:
         # ROPE_IMPL=on: k_norm writes the bf16 the stock rope reads (its last multiply's packer rounds once)
         self.k_norm = TtDistributedRmsNorm(mesh, w["k_norm"].float()[permk], cfg.eps, split=False, dtype=ttnn.bfloat16)
         self.pool_site = None  # TINY_KERNELS (P.24): pair_pool's load-time output site (tt/host_alloc.reserve_forks)
+        # COMPRESSOR_FUSED (KC.1): the fused op's norm weight [1, 1, 1, 512] bf16 ROW_MAJOR (checkpoint order, bf16-exact
+        # as stored; 1 KiB, uploaded at load whatever the switch so a call-time switch needs no upload) and eps
+        self.eps = float(cfg.eps)
+        nw = w["norm"].float()[perm]
+        self.fused_norm_exact = bool(torch.equal(nw.bfloat16().float(), nw))  # (the op reads it bf16)
+        self.fused_norm_w = _upload(mesh, nw.reshape(1, 1, 1, self.hd), ttnn.bfloat16, ttnn.ROW_MAJOR_LAYOUT)
+        if compressor_fused():  # (raises without COMPRESS_KV_SERVED=bfp4_rows: the model refuses to build)
+            self._fused_check()
+        own_iota(mesh, tables, 1)  # KC.1: the SP row's token index (``_mask_p``; load time, shared with ratio 1)
+
+    def _fused_check(self) -> None:
+        """COMPRESSOR_FUSED=on: the shapes the fused op takes (its SUPPORTED; owner: no padding around a kernel limit).
+        Refuses at build: a chip's rows must be in FUSED_ROWS (8x4: 2048 .. 8192-token chunks; galaxy_4x4 / loudbox_2x4 /
+        quietbox_2x2 chunks give 1280 / 2560 rows a chip: COMPRESSOR_FUSED=off there), whole hidden rows (full_rows)."""
+        rows = self.tables.geo.chunk // self.mesh.shape[SP_AXIS]
+        assert self.fused_norm_exact, "COMPRESSOR_FUSED=on: compressor.norm must be bf16-exact (the op reads bf16)"
+        if not self.full_rows or rows not in FUSED_ROWS or self.hd != 512:
+            raise ValueError(
+                f"COMPRESSOR_FUSED=on: the fused KV compressor takes a chip's rows in {FUSED_ROWS} with whole hidden "
+                f"rows (ATTN_SP32) and head dim 512; this model has {rows} rows a chip (chunk {self.tables.geo.chunk}, "
+                f"SP {self.mesh.shape[SP_AXIS]}), full_rows={self.full_rows}, head dim {self.hd}: use COMPRESSOR_FUSED=off"
+            )
 
     def _mm(self, a: ttnn.Tensor, b: ttnn.Tensor, dtype=ttnn.float32) -> ttnn.Tensor:
         return mm.linear(a, b, site="compressor", dtype=dtype, compute_kernel_config=self.ckc, memory_config=DRAM)
@@ -1419,12 +1563,20 @@ class TtCompressor:
         dealloc(den)
         return acc
 
-    def __call__(self, x: ttnn.Tensor, start: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+    def __call__(
+        self, x: ttnn.Tensor, start: int, end: int | None = None, write_from: int | None = None
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """COMPRESSOR_FUSED=on (KC.1): ckv is the fused op's records (``FusedRecords``) of the rows the write keeps:
+        a single-request chunk passes ``end`` / ``write_from`` (the values ``write`` gets); a packed chunk (GluedStarts)
+        passes neither (MK.1: its record move masks the padding after the gather). Off: they are not read."""
         r = self.ratio
         rows = x.shape[-2]
         # PB.7B (tt/packed_glued.py): each glued piece its own start, rope only
         lanes = isinstance(start, GluedStarts)
         assert (lanes or start % 32 == 0) and rows % r == 0, (start, rows, r)
+        fused = compressor_fused()
+        if fused:
+            self._fused_check()
         if self.full_rows:  # ATTN_SP32=on (P.10): the chip's rows' whole sum, gathered over TP (a data move)
             part = self._mm(x, self.proj_w, dtype=ttnn.float32)
             if self.mesh.shape[TP_AXIS] > 1:
@@ -1441,6 +1593,8 @@ class TtCompressor:
             part = self._mm(x, self.proj_w, dtype=pdt)
             p = tp_sum(self.mesh, part)
             dealloc(part)
+        if fused:
+            return self._fused(p, start, end, write_from, lanes)
         if r > 1:
             pooled = self._pool(p)
             dealloc(p)
@@ -1451,6 +1605,59 @@ class TtCompressor:
         n = rows // r
         cos, sin = self.rope.rows(start.scaled(r) if lanes else start // r, n * self.mesh.shape[SP_AXIS])
         return self._rope_stock(latent, cos, sin)
+
+    def _fused(self, p: ttnn.Tensor, start, end, write_from, lanes: bool) -> tuple:
+        """COMPRESSOR_FUSED=on (KC.1): p [1, 1, rows, 1024 | 512] fp32 (consumed) -> (``FusedRecords``, k): the fused op's
+        records of the chip's own rows (``fused_compress``) in place of PW.1's mask + encode (``records`` / the packed
+        own_records), so every served write moves them as it moved the encoded ones. The rows the stock path zeroes
+        before its encode (rows of groups at or past ``end``; below ``write_from`` in a replay) differ by chip, and the
+        native op takes ONE valid for the mesh (OV-161): their p rows are zeroed first (``_mask_p``; a zero row pools,
+        norms and ropes to zero and encodes to the zero record), the op runs at valid n. A whole chunk (single
+        request, no write_start inside it) zeroes nothing; a packed chunk neither (MK.1: record_rows' keep zeroes its
+        padding rows after the gather, as for the stock encode's records).
+        k: the index-key branch on the op's bf16 latent (wk -> k_norm -> stock rope), written as before."""
+        r, sp = self.ratio, self.mesh.shape[SP_AXIS]
+        n = p.shape[-2] // r
+        if lanes:
+            pm = p  # (MK.1: the packed record move applies the chunk's keep after the gather)
+        else:
+            assert end is not None, "COMPRESSOR_FUSED=on: a single-request chunk passes end (and write_from)"
+            lo = int(start) if write_from is None else max(int(start), int(write_from))
+            valid, first = int(end) // r - int(start) // r, (lo - int(start)) // r
+            pm = p if valid >= n * sp and first <= 0 else self._mask_p(p, valid=valid, first=first)
+        if pm is not p:
+            dealloc(p)
+            _reach("masked")
+        cos, sin = self.rope.rows(start.scaled(r) if lanes else start // r, n * sp)
+        latent, records = fused_compress(pm, self.fused_norm_w, cos, sin, n, self.eps)
+        dealloc(pm)
+        kp = self._mm(latent, self.wk, dtype=ttnn.bfloat16)
+        dealloc(latent)
+        kn = self.k_norm(kp)
+        dealloc(kp)
+        k = rope_stock(kn, cos, sin, self.rope.trans)
+        dealloc(kn)
+        self.rope.free(cos, sin)  # INDEXER_GLUE=on: the chunk's memoized rows stay
+        return FusedRecords(records), k
+
+    def _mask_p(self, p: ttnn.Tensor, valid: int, first: int = 0) -> ttnn.Tensor:
+        """KC.1: p (not consumed) with the token rows of dropped groups zeroed, a new fp32 tensor: the same keep as
+        ``records`` (natural compressed rows c kept iff first <= c < valid) at token rows (t kept iff first r <= t <
+        valid r: whole groups, so no group pools a kept and a dropped token). One fp32 multiply (exact: x * 1, x * 0);
+        the thresholds are scalars (no program per value)."""
+        r = self.ratio
+        iota = self.tables._sp_iota[int(p.shape[-2])]  # the SP row's natural token index (own_iota, ratio 1)
+        sc = sub_cores(p)
+        k = ttnn.lt(iota, float(valid * r), dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sc)
+        if first > 0:
+            lo = ttnn.ge(iota, float(first * r), dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sc)
+            both = ttnn.multiply(k, lo, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sc)
+            for x in (k, lo):
+                dealloc(x)
+            k = both
+        out = ttnn.multiply(p, k, dtype=ttnn.float32, memory_config=DRAM, sub_core_grids=sub_cores(p))
+        dealloc(k)
+        return out
 
     def _rope_stock(self, latent: ttnn.Tensor, cos: ttnn.Tensor, sin: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
         """ROPE_IMPL=on (P.17): the fp32 latent (consumed) -> (ckv, k) bf16 through tt/rope.rope_stock: ckv = rope of
@@ -1530,6 +1737,8 @@ class TtCompressor:
         DECODER_SKIP=decode: the engine's global_write_start): no row of a position below it is written (``_write_from``),
         nothing at all when it is at or past ``end``."""
         lo = int(start) if write_from is None else max(int(start), int(write_from))
+        if isinstance(ckv, FusedRecords):  # COMPRESSOR_FUSED=on (KC.1): the op's records in place of the encode
+            assert gathered is None and caches.ckv.bfp4_served and caches.ckv.table is None, "KC.1: records writes only"
         if lo >= end:
             return
         pres = (None, None) if gathered is None else gathered  # PB.3A: (ckv, k) gathered rows, tt/packed_onecall.py
@@ -1540,6 +1749,10 @@ class TtCompressor:
         valid = end // self.ratio - start // self.ratio  # complete groups of the chunk
         for t, cache, pre in ((ckv, caches.ckv, pres[0]), (k, caches.index_k, pres[1])):
             table = cache.table
+            if isinstance(t, FusedRecords):  # KC.1: the fused op's records (rows past valid zero already)
+                cache.write_records(t.records, start, end)
+                _reach("served")
+                continue
             if cache.bfp4_served and table is None and pre is None:  # PW.1: encode own rows once, move records
                 rec = self.records(t, valid)
                 cache.write_records(rec, start, end)
@@ -1628,9 +1841,12 @@ class TtCompressor:
             # runtime offset), written as a chunk at lo. Masked before the encode as the bf16 path masks them: rows of
             # the chunk's incomplete groups and the rows rotated to the end (natural rows below (lo - start) / r: the
             # cache write rounds its end up to 32 page rows, so some of them are written, as zeros)
-            rec = self.records(t, end // r - start // r, (lo - start) // r)
+            fused = isinstance(t, FusedRecords)  # KC.1: the op's records, masked the same way (TtCompressor._fused)
+            rec = t.records if fused else self.records(t, end // r - start // r, (lo - start) // r)
             gathered = ccl.all_gather(rec, 2, SP_AXIS) if self.mesh.shape[SP_AXIS] > 1 else rec
-            if gathered is not rec:
+            if fused:
+                _reach("served")
+            elif gathered is not rec:
                 dealloc(rec)
             rot = self._rotate(gathered, (lo - start) // r)
             dealloc(gathered)

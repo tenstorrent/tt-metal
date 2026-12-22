@@ -1,0 +1,38 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [
+  "the packed history paths (owned tails, gather-engine table, D_TAIL derive, sparse_attention._compressed) all size a segment's history by start + whole chunk; no entry said so (now DS41-610)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no kernel, weight or padding touched; no code changed"
+  },
+  {
+   "id": "OT.1-task",
+   "answer": "disagree",
+   "evidence": "'as the rest of the owned path already knows it' does not hold: gather_hide.py:560,754 (e_tents + GE.1 assert at :1021), sparse_attention.py:188 (_compressed asserts nb*stripe <= rows) and engine_derive.cpp:84 (D_TAIL from actual_start only) all use start + chunk. A history_gather-only change trips GE.1 on short packed segments or the reader's assert; the fix needs gather_hide.py, sparse_attention.py and packed_glued.py:1426, outside the brief. Patch in results/OT.1_report.md."
+  }
+ ],
+ "cited_only": [
+  "DS41-610"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "OT.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T00:37:11",
+  "head": "cf86aa324b7",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/OT.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/OT.1.fix.1.json"
+  ]
+ }
+}

@@ -17,7 +17,13 @@ layer), ``bf16`` (HISTORY_FORMAT=bf16, hide: the 16-bit path before P.77). Check
 - the hide side took one prefetch + one tail a source (history_gather.STATS).
 Prints (not gated): layer 19 bfp4 vs bf16 (max abs, rel L2), per source the gathered bytes into each chip and the
 synced time of the pack, the records gather and the bf16 gather of the same history (median of 5; an isolated op:
-device time + its dispatch), and the history buffers' DRAM a chip of each format."""
+device time + its dispatch), and the history buffers' DRAM a chip of each format.
+
+KC.1 (COMPRESS_KV_SERVED=bfp4_rows: the served slab holds the 320 B records, HISTORY_FORMAT=bf16 refuses to build):
+the bfp4-served mode. One point (1024000 + 0), the hide side only: every gathered source's history buffer rows of
+owner q on EVERY chip byte-equal owner q's served records [0, L) as they are (RG.1: the gathers copy them, no pack),
+and the hide side's one prefetch + one tail a source. No full / bf16 side, no timing (the sweep is the bf16-served
+mode's). Under COMPRESSOR_FUSED=on the served records are the fused op's (a whole chunk at a chunk-aligned start)."""
 
 from __future__ import annotations
 
@@ -35,6 +41,7 @@ from models.demos.common.bringup.testing.harness import mesh_parametrize, spec
 from models.demos.common.bringup.testing.positions import _free
 from models.demos.common.bringup.testing.profile import PositionGolden
 from models.demos.deepseek_v41_flash_d_p.tt import ccl, history_gather
+from models.demos.deepseek_v41_flash_d_p.tt.compressor import BFP4_ROW_BYTES, compress_kv_served_bfp4, reach_flush
 from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
 
 S = spec()
@@ -71,15 +78,24 @@ def _check_records(c, s0: int, chunk: int) -> tuple[str | None, int]:
     hs = ck.stripe // ck.ratio
     L = -(-(s0 + chunk) // chunk) * hs
     sl = ck.slab.slice_rows(0, -(-L // 32) * 32)
-    served = [ttnn.to_torch(t).reshape(-1, 512)[:L] for t in ttnn.get_device_tensors(sl)]
+    width = BFP4_ROW_BYTES if ck.bfp4_served else 512  # KC.1: the served slab holds the records themselves
+    served = [ttnn.to_torch(t).reshape(-1, width)[:L] for t in ttnn.get_device_tensors(sl)]
     ttnn.deallocate(sl)
     if ck.tp_axis is None:  # (a TP-replicated cache: mesh column 0's copy of every SP row)
         served = served[:: ck.geo.tp]
     assert len(served) == ck.owners, (len(served), ck.owners)
-    want = torch.cat([encode_rows(x.float()) for x in served])  # [owners L, 320] uint8
+    if ck.bfp4_served:  # the records as they are (the gather copies them)
+        want = torch.cat([x.to(torch.uint8) for x in served])
+    else:
+        want = torch.cat([encode_rows(x.float()) for x in served])  # [owners L, 320] uint8
     # (the persistent buffer read as it is: a full-range slice would return its own buffer, K-1)
+    # (PF.2: owner q's slot starts at q * stride, R + OWNER_SKEW rows under SDPA_HIST_READ=history, else R)
+    st = history_gather.stride(buf, R) if buf.hist_owners else R
     chips = [
-        ttnn.to_torch(t).reshape(ck.owners, R, -1)[:, :L].reshape(-1, history_gather.REC)
+        ttnn.to_torch(t)
+        .reshape(-1, history_gather.REC)[: ck.owners * st]
+        .reshape(ck.owners, st, -1)[:, :L]
+        .reshape(-1, history_gather.REC)
         for t in ttnn.get_device_tensors(buf.tensor)
     ]
     for k, got in enumerate(chips):
@@ -104,6 +120,10 @@ def test_history_bfp4(mesh_device, monkeypatch):
         monkeypatch.setenv(settings.env_name("ENGRAM_TABLE"), str(settings.table["ENGRAM_TABLE"].default))
     chunk = int(S.get("target.chunk"))
     points, offs = _ints("P77_POS", "145408,1024000"), _ints("P77_OFF", "0,2048")
+    served4 = compress_kv_served_bfp4()  # KC.1: the bfp4-served mode (one point, the hide side)
+    sides = ("hide",) if served4 else ("hide", "full", "bf16")
+    if served4:
+        points, offs = [1024000], [0]
     layers = list(S.layers())
     deploy = int(S.get("deploy.seq") or S.get("target.seq"))
     cases = [(p, o) for p in points for o in offs if p + o + chunk <= deploy]
@@ -127,7 +147,7 @@ def test_history_bfp4(mesh_device, monkeypatch):
             ids = PositionGolden(S, p, chunk).tokens()
             prev_t, cur_t = ids[p - chunk : p], ids[p : p + chunk]
             res, stats = {}, {}
-            for side in ("hide", "full", "bf16"):
+            for side in sides:
                 set_fmt("bf16" if side == "bf16" else "bfp4")
                 model._hide = side != "full"
                 state = model.new_state(s0 + chunk)
@@ -157,7 +177,9 @@ def test_history_bfp4(mesh_device, monkeypatch):
                             print(f"[P.77] p{p}+{o} {side}: source {i} records [0, {L}) an owner: {err or 'exact'}")
                             if err:
                                 bad.append(f"p{p}+{o} {side} source {i}: {err}")
-                    if side == "hide":  # timing and bytes, per source (the bfp4 buffers are held by this state)
+                    if (
+                        side == "hide" and not served4
+                    ):  # timing and bytes, per source (the bfp4 buffers are held by this state)
                         for i in srcs:
                             ck = state.compress[i].ckv
                             owners, axis = history_gather.owners_and_axis(ck.mesh, ck.tp_axis is not None)
@@ -197,6 +219,16 @@ def test_history_bfp4(mesh_device, monkeypatch):
                             )
                 finally:
                     _free(state)
+            n_src = len(model.history_sources())
+            # (the gathers' counts; history_gather.STATS also counts ready / record_copies since PB.3H / RG.1)
+            got = {k: stats["hide"].get(k, 0) for k in ("prefetch", "tail", "full")}
+            if s0 >= chunk and got != {"prefetch": n_src, "tail": n_src, "full": 0}:
+                bad.append(f"p{p}+{o}: hide side gathers {stats['hide']}")
+            if served4 and s0 >= chunk and stats["hide"].get("record_copies", 0) != n_src:  # RG.1: the records copied
+                bad.append(f"p{p}+{o}: served records copied {stats['hide'].get('record_copies')} times, want {n_src}")
+            if served4:
+                print(f"[P.77] p{p}+{o} (bfp4-served): hide side gathers {stats['hide']}")
+                continue
             a, b, c = res["hide"], res["full"], res["bf16"]
             same = torch.equal(a, b)
             d = a.float() - c.float()
@@ -207,9 +239,6 @@ def test_history_bfp4(mesh_device, monkeypatch):
             )
             if not same:
                 bad.append(f"p{p}+{o}: hide != full (max abs {float((a - b).abs().max())})")
-            n_src = len(model.history_sources())
-            if s0 >= chunk and stats["hide"] != {"prefetch": n_src, "tail": n_src, "full": 0}:
-                bad.append(f"p{p}+{o}: hide side gathers {stats['hide']}")
     finally:
         if fmt0 is None:
             os.environ.pop(fmt_env, None)
@@ -219,4 +248,5 @@ def test_history_bfp4(mesh_device, monkeypatch):
         model._hide = True
         if loaded != "decode":
             model.use_decoder_skip(loaded)
+        reach_flush()  # KC.1 reach metrics of this unit
     assert not bad, bad

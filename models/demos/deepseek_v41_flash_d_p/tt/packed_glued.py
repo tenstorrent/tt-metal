@@ -775,7 +775,8 @@ class GluedCall(OneCall):
         # are zeroed AFTER the gather, as the 16-bit path masks its gathered rows: the record move takes the chunk's
         # keep (record_rows' keep: a row whose source row's keep is 0 is written as the zero row's record, all zero
         # bytes; tests/perf/test_mk1_mask_probe.py), so no per-chip part of the keep (PW.1's mesh_partition: ~0.25 ms
-        # of host a call, SR.2) and no extra op
+        # of host a call, SR.2) and no extra op. KC.1 (COMPRESSOR_FUSED=on): ckv is the fused op's records
+        # (FusedRecords, unmasked: the same keep applies at the move), taken in place of the encode
         fmts = {r.state.compress[i].ckv.bfp4_served for r in need}
         assert len(fmts) == 1, "PW.1: one served compressed-KV format a chunk"
         records = fmts.pop()
@@ -784,10 +785,12 @@ class GluedCall(OneCall):
         n = int(gk.shape[-2])
         keep = self._ckeep(n)
         rms = []
-        if records:
-            from .compressor import own_records
+        from .compressor import FusedRecords, _reach, own_records
 
-            rec = own_records(ckv)
+        fused = isinstance(ckv, FusedRecords)
+        assert records or not fused, "KC.1: the fused op's records go to a records cache only"
+        if records:
+            rec = ckv.records if fused else own_records(ckv)
             gc = self._gather_sp(rec)  # [1, 1, n, 320] natural order, every chip
             if gc is not rec:
                 dealloc(rec)
@@ -816,10 +819,13 @@ class GluedCall(OneCall):
                     cache.write(rm, los[id(r)], r.run_end, idx=idx, keep=kp)
         for rm in rms:
             dealloc(rm)
-        for t, g in ((gc, ckv), (gk, k)):
-            if g is not t:
+        if fused:  # (KC.1: the records were freed after the gather above, or are gc itself, freed with rms)
+            _reach("served")
+        for t, g in ((gc, None if fused else ckv), (gk, k)):
+            if g is not None and g is not t:
                 dealloc(g)
-        dealloc(ckv)
+        if not fused:
+            dealloc(ckv)
         dealloc(k)
 
     def _glued_write(self, i: int, rms: list, plain: list, geo, rkeep=None) -> bool:
@@ -1417,7 +1423,7 @@ class GluedCall(OneCall):
         bufs, strides = [], []
         for r in self.geo.segs:
             ckv = r.state.compress[block.kv_src].ckv
-            comp, nb, stride = att._compressed(ckv, r.start)
+            comp, nb, stride = att._compressed(ckv, r.start, r.run_end)  # (OT.1 / KC.1)
             assert isinstance(comp, history_gather.Held), "PACKED_ATTN_ONECALL=on: HISTORY_GATHER=rows"
             bufs.append(comp.tensor)
             strides.append(int(stride))

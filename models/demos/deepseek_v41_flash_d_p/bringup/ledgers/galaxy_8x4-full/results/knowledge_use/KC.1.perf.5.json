@@ -1,0 +1,126 @@
+{
+ "used": [
+  {
+   "id": "DS41-604",
+   "how": "MK.1's packed record move zeroes keep-0 rows (a zero row's record is all zero bytes), so under COMPRESSOR_FUSED=on the packed path feeds the op's unmasked records into the same masked move; attempt 4's per-source p mask was dropped",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-597",
+   "how": "the replay p mask keeps first*r <= t < valid*r like TtCompressor.records, so rows rotated past ceil32(end) are zero records as with the stock path",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-596",
+   "how": "after editing test files I relied on the gate's fresh resident process (the gate's accuracy plan starts one) instead of the in-place reload",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-600",
+   "how": "checked that the long_paths units now carry DS41_SERVING_LOAD=full (SR.1L), so they were run in the accuracy process without determinism",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-603",
+   "how": "the history buffer's owner slot is not slab.rows: test_history_bfp4 reads owner q at q * history_gather.stride(buf, R)",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "metrics.record appends F276's text tag (_t<text>, BRINGUP_POS_TOKENS) after the whole name, so a gate threshold with an exact untagged name (no glob) is MISSING in every agentic_cc unit; the model code has to write the untagged name itself",
+  "a history buffer's owner slots are R + OWNER_SKEW rows apart since PF.2 (history_gather.stride); tests that reshape the buffer by slab.rows break",
+  "history_gather.STATS gained 'ready' / 'record_copies' (PB.3H / RG.1): a test comparing the whole stats dict to {prefetch, tail, full} fails",
+  "KC.1's gate puts test_profile (no DS41_DECODER_SKIP=decode: 40 executed layers) in one process with the packed perf units (21 layers): F283 refuses the second load, so test_profile cannot pass inside the group"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding: _fused_check raises outside the op's row set (galaxy_4x4 / loudbox / quietbox run off); per-chip keeps are a mask of p for single chunks, MK.1's move keep for packed"
+  },
+  {
+   "id": "OV-159",
+   "answer": "done",
+   "evidence": "STEP 0 answered by RG.1/PW.1/SR.1 (the off side ran in every probe cell); host enqueue timed in the op probe (section ~1 ms host-bound); KC.1_report.md lists which writes take the op's records: all of them"
+  },
+  {
+   "id": "OV-161",
+   "answer": "done",
+   "evidence": "the native op as in the tree; it has one valid for the mesh, so the op always runs at valid n (one program) and per-chip keeps are applied to p (single chunks) or at the move (packed, MK.1)"
+  },
+  {
+   "id": "OV-163",
+   "answer": "n/a",
+   "evidence": "superseded by OV-165 / OV-171: A and B measured interleaved in one load on the current code"
+  },
+  {
+   "id": "OV-164",
+   "answer": "n/a",
+   "evidence": "attempt-2 stop; superseded"
+  },
+  {
+   "id": "OV-165",
+   "answer": "done",
+   "evidence": "the op's records enter at the encode point on every write path incl. packed 4x2k (probe reach 4x2k: 8 calls, 8 served, 0 masked); no environment read in compressor.py (the reach writer uses metrics' path, no os.environ); A/B interleaved: 4x2k@1M -0.76 wall / -0.86 device ms"
+  },
+  {
+   "id": "OV-168",
+   "answer": "done",
+   "evidence": "16-bit path not re-measured; KC.1_report.md puts B's test_packed_walls rows (gate unit, this attempt) next to LD.2 / IX.7"
+  },
+  {
+   "id": "OV-169",
+   "answer": "done",
+   "evidence": "gate includes test_long_golden_packed_l02 with the switch on"
+  },
+  {
+   "id": "OV-170",
+   "answer": "done",
+   "evidence": "tests/packed/test_long_golden_packed_l02.py: why += no packed call took the block top-k / a due call was not packed (via lgp_paths_on); limits untouched"
+  },
+  {
+   "id": "OV-171",
+   "answer": "done",
+   "evidence": "re-applied kc1_attempt4.patch + test_kc1_op_probe.attempt4.py on SR.1/SR.2/MK.1 (packed_glued redone by hand for MK.1); probe re-run A/B interleaved, 4x2k@1M first (results/probes/KC.1.json attempt 5), then the gate"
+  }
+ ],
+ "cited_only": [
+  "DS41-605",
+  "DS41-607",
+  "DS41-608",
+  "DS41-609"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "KC.1",
+  "role": "perf",
+  "attempt": 5,
+  "agent": "bringup-engineer",
+  "t": "2026-12-21T23:30:14",
+  "head": "c6d7a151b32",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KC.1.perf.5.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/probes/KC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_packed_l02.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_op_probe.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_compress_kv_served.py",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_history_bfp4.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/compressor.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/model.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/packed_glued.py",
+   "models/demos/deepseek_v41_flash_d_p/tt/settings.py"
+  ]
+ }
+}

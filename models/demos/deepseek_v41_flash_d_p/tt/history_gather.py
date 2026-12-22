@@ -856,12 +856,24 @@ def owned_active(ckv_cache) -> bool:
     return bool(_OWN) and id(ckv_cache) in _OWN["ids"]
 
 
+def chunk_periods(start: int, chunk: int, end: int | None = None) -> int:
+    """The chunk periods nb a segment's history read covers: ceil(e / chunk), e = its end (OT.1 / KC.1: min(start +
+    chunk, the segment's run_end); None: start + chunk, a single request or a whole-chunk segment). Rows of the
+    periods past e hold positions past the segment's end: never written this chunk, never read (the causal limit)."""
+    e = int(start) + int(chunk) if end is None else min(int(start) + int(chunk), int(end))
+    return -(-e // int(chunk))
+
+
 class OwnedGroup:
     """PB.HG: every segment's compressed cache of KV source ``s`` in an owned chunk: one gather item
-    (tt/gather_hide.Hide), ``ckvs`` / ``starts`` in segment order, ``dest`` per chip its entry index."""
+    (tt/gather_hide.Hide), ``ckvs`` / ``starts`` / ``ends`` (each segment's run_end; None: start + chunk) in segment
+    order, ``dest`` per chip its entry index."""
 
-    def __init__(self, s: int, ckvs: list, starts: list, dest: list, lanes: list | None = None):
+    def __init__(
+        self, s: int, ckvs: list, starts: list, dest: list, lanes: list | None = None, ends: list | None = None
+    ):
         self.s, self.ckvs, self.starts, self.dest = int(s), list(ckvs), [int(v) for v in starts], list(dest)
+        self.ends = [None] * len(self.ckvs) if ends is None else [None if v is None else int(v) for v in ends]
         self.lanes = None if lanes is None else [int(v) for v in lanes]  # DT.1: each entry's chunk-header segment
         c0 = self.ckvs[0]
         self.mesh, self.slab, self.stripe, self.ratio = c0.mesh, c0.slab, c0.stripe, c0.ratio
@@ -880,7 +892,7 @@ def owned_group(s: int) -> "OwnedGroup | None":
     """Source s's group of the chunk (None: no owned cache of s)."""
     if not _OWN:
         return None
-    ckvs, starts, lanes, idx = [], [], [], {}
+    ckvs, starts, lanes, ends, idx = [], [], [], [], {}
     for r in _OWN["segs"]:
         c = r.state.compress.get(s)
         if c is None or id(c.ckv) not in _OWN["ids"]:
@@ -890,13 +902,14 @@ def owned_group(s: int) -> "OwnedGroup | None":
             ckvs.append(c.ckv)
             starts.append(int(r.start))
             lanes.append(int(r.lane))
+            ends.append(int(r.run_end))  # (OT.1 / KC.1: the segment's end (SegRun.run_end) bounds its tails)
     if not ckvs:
         return None
     dest = []
     for j in _OWN["chip"]:
         c = _OWN["segs"][j].state.compress.get(s)
         dest.append(idx.get(id(c.ckv)) if c is not None else None)
-    return OwnedGroup(s, ckvs, starts, dest, lanes)
+    return OwnedGroup(s, ckvs, starts, dest, lanes, ends)
 
 
 def _owned_axis(ckv) -> int:
@@ -975,8 +988,8 @@ def owned_tails_prepare(group: OwnedGroup, chunk: int, locs: list):
     assert buf is not None and buf.bfp4, ("PB.HG: the source's record buffer", group.history_key)
     ents = []
     packs = []
-    for ckv, st, loc in zip(group.ckvs, group.starts, locs):
-        nb = -(-(int(st) + int(chunk)) // int(chunk))
+    for ckv, st, en, loc in zip(group.ckvs, group.starts, group.ends, locs):
+        nb = chunk_periods(st, chunk, en)  # (OT.1 / KC.1: to the segment's end, not st + chunk)
         local_rows = nb * ckv.stripe // ckv.ratio
         assert 0 < local_rows <= ckv.slab.rows, (local_rows, ckv.slab.rows)
         pre = buf.own.get(id(ckv))

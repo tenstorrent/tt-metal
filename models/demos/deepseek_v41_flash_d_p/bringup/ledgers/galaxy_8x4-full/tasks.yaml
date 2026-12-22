@@ -5082,8 +5082,6 @@ tasks:
       err_layer_L*: <= limit
       err_state_*_L*: <= limit
       lg_chunk_err_*: <= limit
-      lgp_paths_on: == 1
-      lgp_bsel_mismatches: == 0
       determinism_max_abs_diff*: == 0
       compressor_fused_calls_test_determinism: '> 0'
       compressor_fused_calls_test_compress_kv_served: '> 0'
@@ -5093,6 +5091,8 @@ tasks:
       compressor_fused_records_served_test_compress_kv_served: '> 0'
       compressor_fused_records_served_test_served_isolation: '> 0'
       compressor_fused_records_served_test_long_golden_packed_l02: '> 0'
+      lgp_paths_on*: == 1
+      lgp_bsel_mismatches*: == 0
   ab_off: reuse
 - id: KC.2
   title: 'OWNER 2026-12-21: the fused KV compressor at the 5120 chunk: the last accuracy rung, the decode contract and the 5k serving ladder (7 points, steady + resumed)

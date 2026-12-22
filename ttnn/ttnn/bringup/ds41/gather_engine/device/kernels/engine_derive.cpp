@@ -9,7 +9,9 @@
 //     [kind | seg << 8 | sh << 16, C, M, mul]   (kind 0: the template's entry as it is)
 //     seg: the header segment whose actual_start the entry reads (0xFF: the launch's start value)
 //     c = start / C;  kind 1 (history / keys): lo = 0, hi = ((c M) >> sh) mul;  kind 2 (tails): lo = c M,
-//     hi = (c + 1 + (start % C > 0)) M
+//     hi = (c + 1 + (start % C > 0)) M;  kind 3 (tails to the segment's end, OT.1 / KC.1): lo = c M, for a header
+//     segment hi = ceil(e / C) M with e = min(start + C, (actual_end / mul) mul) (mul: the KV block, PREFILL_END=cap:
+//     the model's SegRun.run_end), for SEG_VALUE as kind 2 (a single request ends at start + C)
 //   an entry with hi <= lo is cleared (source, lo, hi = 0); the piece's [a, b) is the min lo / max hi of the entries
 //   with hi > lo (0, 0 for none): tt/gather_engine.Engine.piece's words, byte for byte.
 // Data movement only; reads the template and the header, writes the table's pieces and (zero) progress pages.
@@ -66,9 +68,11 @@ void kernel_main() {
             if (kind != 0) {
                 const uint32_t seg = (e >> 8) & 0xFFu, sh = (e >> 16) & 0xFFu;
                 uint32_t st = start_v;
+                uint32_t en = 0;  // (kind 3: the header segment's actual_end; 0: none, end = start + C)
                 if constexpr (HAS_HDR) {
                     if (seg != SEG_VALUE) {
                         st = hw[2 + (4 * seg)];  // (header: n, (slot, actual_start, actual_end, gws) x segments)
+                        en = hw[3 + (4 * seg)];
                     }
                 }
                 const uint32_t cdiv = d[2 + (4 * j)], m = d[3 + (4 * j)], mul = d[4 + (4 * j)];
@@ -80,6 +84,11 @@ void kernel_main() {
                 } else {
                     lo = c * m;
                     hi = (c + 1 + (rem > 0 ? 1 : 0)) * m;
+                    if (kind == 3 && en != 0) {
+                        const uint32_t cap = (en / mul) * mul;
+                        const uint32_t e_ = cap < st + cdiv ? cap : st + cdiv;
+                        hi = ((e_ + cdiv - 1) / cdiv) * m;
+                    }
                 }
                 if (hi > lo) {
                     w[W_LO + j] = lo;

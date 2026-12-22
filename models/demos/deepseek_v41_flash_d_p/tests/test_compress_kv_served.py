@@ -55,6 +55,7 @@ ISOLATION_TEST = (
     "test_records_single_writes",
     "test_records_replay_write",
     "test_records_packed_lanes",
+    "test_fused_records",  # KC.1: the op's records land in their own chunk's served rows only
 )
 
 
@@ -184,6 +185,137 @@ def test_compress_kv_served(mesh_device, monkeypatch):
         finally:
             s.free()
             u.free()
+
+
+# ---------------------------------------------------------------------------------------------- KC.1: the fused op
+def _ref_rope(latent: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+    """The fused op's RoPE (FUSED_COMPRESSOR_SPEC.md D2, the op's acceptance test): the last 64 values as adjacent
+    pairs, fp32 products of the bf16 latent and the bf16 pair tables (entry 2k holds angle k; exact in fp32), one
+    fp32 sum, one round to nearest even to bf16."""
+    d, rope = latent.shape[-1], cos.shape[-1]
+    a, b = latent[:, d - rope :: 2], latent[:, d - rope + 1 :: 2]
+    c, s = cos[:, 0::2].float(), sin[:, 0::2].float()
+    even = (a * c - b * s).to(torch.bfloat16).float()
+    odd = (a * s + b * c).to(torch.bfloat16).float()
+    return torch.cat([latent[:, : d - rope], torch.stack([even, odd], -1).flatten(-2)], -1)
+
+
+@mesh_parametrize
+def test_fused_records(mesh_device, monkeypatch):
+    """KC.1 (COMPRESSOR_FUSED=on): one chunk a source through TtCompressor (whole hidden rows, the model's path) and its
+    served write, at a chunk-aligned start: a ratio-2 chunk that ends 300 tokens short (the rows of groups past end
+    are dropped: the compressor zeroes their p rows before the op, the chips' keeps differ) and a whole ratio-1 chunk
+    (nothing dropped, the op straight on p). On every chip the fused op's records equal byte for byte encode_rows of
+    the op's latent roped the op's way with the rows at or past the chip's valid (its SP row's complete groups)
+    zeroed; the rows below valid carry data (latent nonzero); the served slab holds those records at the chunk's
+    rows; a second call gives byte-identical records and latent. One readback of latent / records / cos / sin a call."""
+    if mesh_device is None:
+        pytest.skip("device test")
+    if settings.get("STATIC_TABLES") != "off":
+        pytest.skip("the fused path needs STATIC_TABLES=off")
+    from types import SimpleNamespace
+
+    from models.demos.deepseek_v41_flash_d_p.tt.attention import WindowTables
+    from models.demos.deepseek_v41_flash_d_p.tt.ccl import dealloc
+
+    mesh = mesh_device
+    chunk = int(spec().get("target.chunk"))
+    rows_dims = tuple(mesh.shape)
+    sp, tp = rows_dims[C.SP_AXIS], rows_dims[C.TP_AXIS]
+    if chunk // sp not in C.FUSED_ROWS:
+        pytest.skip(f"the fused op takes {C.FUSED_ROWS} rows a chip, this mesh / chunk gives {chunk // sp}")
+    _set(monkeypatch, COMPRESS_KV_SERVED="bfp4_rows", HISTORY_FORMAT="bfp4", COMPRESSOR_FUSED="on")
+    tables = WindowTables(mesh, chunk)
+    hidden, hd, idx = 1024, WIDTH, 128
+    cfg = SimpleNamespace(head_dim=hd, index_dim=idx, eps=1e-6)
+    gen = torch.Generator().manual_seed(41)
+    freqs = 10000.0 ** (-torch.arange(0, 64, 2, dtype=torch.float32) / 64)
+    real = C.fused_compress
+    cap = {}
+
+    def spy(p, norm_w, cos, sin, valid, eps):
+        """The op's call as the model makes it; its latent (freed by the caller) and, the first call, cos / sin read
+        once to the host here."""
+        latent, records = real(p, norm_w, cos, sin, valid, eps)
+        cap.update(latent=_chips(latent, hd), valid=int(valid))
+        if "cos" not in cap:
+            cap.update(cos=_chips(cos, 64), sin=_chips(sin, 64))
+        return latent, records
+
+    monkeypatch.setattr(C, "fused_compress", spy)
+
+    def bf(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen) * scale).to(torch.bfloat16).float()
+
+    for ratio, short in ((2, 300), (1, 0)):
+        start, end = chunk, 2 * chunk - short
+        n = chunk // sp // ratio  # a chip's compressed rows
+        valid = end // ratio - start // ratio  # the chunk's complete groups (natural rows)
+        w = {"wkv": bf(hd, hidden, scale=0.03), "wk": bf(idx, hd, scale=0.05)}
+        w["norm"] = (bf(hd, scale=0.1) + 1.0).to(torch.bfloat16).float()
+        w["k_norm"] = (bf(idx, scale=0.1) + 1.0).to(torch.bfloat16).float()
+        if ratio == 2:
+            w["wgate"] = bf(hd, hidden, scale=0.03)
+        rope = C.CompressRope(mesh, freqs, 4 * chunk, ratio)
+        comp = C.TtCompressor(mesh, w, cfg, ratio, rope, tables, full_rows=True)
+        per = chunk // (rows_dims[0] * rows_dims[1])
+        xt = ttnn.from_torch(
+            torch.randn(chunk, hidden, generator=gen).reshape(rows_dims[0], rows_dims[1], per, hidden),
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh, mesh_shape=rows_dims, dims=(0, 1)),
+        )
+        caches = C.TtCompressCaches(mesh, tables, 4 * chunk, ratio, hd, idx)
+        got, s0 = [], dict(C.FUSED_STATS)
+        for call in range(2):
+            ckv, k = comp(xt, start, end=end, write_from=start)
+            assert isinstance(ckv, C.FusedRecords), f"ratio {ratio}: the fused path did not return the op's records"
+            assert cap["valid"] == n, (cap["valid"], n)  # (the op runs at valid n; the dropped rows' p is zeroed)
+            got.append((_chips(ckv.records, C.BFP4_ROW_BYTES), cap["latent"]))
+            if call == 0:  # the served write (the model's: TtCompressor.write -> TtServedRows.write_records)
+                comp.write(ckv, k, start, end, caches, write_from=start)
+            ckv.free()
+            dealloc(k)
+        st = {kk: C.FUSED_STATS[kk] - s0[kk] for kk in s0}
+        assert st == {"calls": 2, "served": 1, "masked": 2 if short else 0}, (ratio, st)
+        recs, lats = got[0]
+        # the served slab: the chunk's rows [start / r, start / r + S / r) in natural order = SP row q's records at its
+        # block (every chip of an SP row holds the same records: p is TP-replicated)
+        served = caches.ckv.served_bytes(start + chunk).to(torch.uint8)
+        a = start // ratio
+        for q in range(sp):
+            chip = q * tp if C.SP_AXIS == 0 else q
+            assert torch.equal(
+                served[a + q * n : a + (q + 1) * n], recs[chip].to(torch.uint8)
+            ), f"ratio {ratio}: served rows of SP row {q} differ from its chips' op records"
+        caches.free()
+        cos, sin = cap.pop("cos"), cap.pop("sin")
+        for chip, (rec, lat) in enumerate(zip(recs, lats)):
+            q = chip // tp if C.SP_AXIS == 0 else chip % sp
+            v = max(0, min(n, valid - q * n))  # the chip's valid: its SP row's complete groups
+            want = _ref_rope(lat.float(), cos[chip], sin[chip])
+            want[v:] = 0.0
+            want = encode_rows(want).to(torch.uint8)
+            bad = (rec.to(torch.uint8) != want).any(dim=-1).nonzero().flatten()
+            assert not bad.numel(), (
+                f"ratio {ratio}, chip {chip} (valid {v}): {bad.numel()} of {want.shape[0]} records differ from "
+                f"encode_rows of the roped latent, first {bad[:4].tolist()}"
+            )
+            assert v == 0 or bool((lat[:v].float().abs().sum(-1) > 0).all()), f"chip {chip}: a kept row is zero"
+        for chip, ((r1, l1), (r2, l2)) in enumerate(zip(zip(*got[0]), zip(*got[1]))):
+            assert torch.equal(r1, r2), f"ratio {ratio}, chip {chip}: records differ between two calls"
+            assert torch.equal(
+                l1.view(torch.int16), l2.view(torch.int16)
+            ), f"ratio {ratio}, chip {chip}: latent differs"
+        print(
+            f"[compress_kv_served] fused ratio {ratio} (end {short} short, valid {valid} of {n * sp}): records exact "
+            f"on {len(recs)} chips ({n} rows a chip), deterministic, served",
+            flush=True,
+        )
+        ttnn.deallocate(xt)
+    C.reach_flush()
 
 
 # ---------------------------------------------------------------------------------------------- RG.1: owned / engine
@@ -726,6 +858,9 @@ def test_records_packed_lanes(mesh_device, monkeypatch):
     both formats. Each segment's cache == the host model (its lane's rows, masked by the per-segment keep, at its own
     positions; everything else its sentinel); under bfp4_rows one encode a chunk and lanes_ok on record caches."""
     chunk, tables = _pw1_common(mesh_device, monkeypatch)
+    # (PW.1's encode of a compressor's bf16 rows: the fake compressor below returns them; the fused op's packed path,
+    # KC.1, takes the op's unmasked records into the same move (MK.1's keep): the packed model units)
+    _set(monkeypatch, COMPRESSOR_FUSED="off")
     from models.demos.deepseek_v41_flash_d_p.tt import ccl
     from models.demos.deepseek_v41_flash_d_p.tt import packed_glued as PG
     from models.demos.deepseek_v41_flash_d_p.tt.common import SP_AXIS

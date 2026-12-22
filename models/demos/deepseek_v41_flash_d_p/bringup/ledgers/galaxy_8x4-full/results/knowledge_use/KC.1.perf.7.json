@@ -1,0 +1,105 @@
+{
+ "used": [
+  {
+   "id": "DS41-610",
+   "how": "the segment-end fix as its entry / OT.1 report give it (chunk_periods at five sites, D_TAIL_END in engine_derive.cpp); the isolation case checks it",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-607",
+   "how": "confirmed the 8320/8192 assert is gone in the 512k packed golden run (now past shapes to the accuracy checks)",
+   "traced": null,
+   "cited": false
+  },
+  {
+   "id": "DS41-608",
+   "how": "read the reach metrics compressor_fused_* under their untagged names in results/KC.1.json",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "a packed chunk does not store per-segment top-k in the request states, so a topk_idx state readout after a packed chunk is -1 (added DS41-611)",
+  "the gather engine (and its device derive) runs only at histories >= GATHER_ENGINE_MIN_HIST: a short-history isolation case must force GATHER_ENGINE_ALWAYS=on to reach engine_derive.cpp"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "done",
+   "evidence": "no padding: the op runs at valid = n; nothing inflated (attempt 5 design kept)"
+  },
+  {
+   "id": "OV-159",
+   "answer": "done",
+   "evidence": "earlier attempts; report 'Which writes take the op's records' unchanged"
+  },
+  {
+   "id": "OV-161",
+   "answer": "done",
+   "evidence": "the native C++ op is used, one valid a mesh (DS41-605)"
+  },
+  {
+   "id": "OV-163",
+   "answer": "done",
+   "evidence": "probe and A/B not re-measured (attempt 6/7 brief)"
+  },
+  {
+   "id": "OV-164",
+   "answer": "done",
+   "evidence": "edits kept in the tree"
+  },
+  {
+   "id": "OV-165",
+   "answer": "done",
+   "evidence": "every served write takes the op's records (report table)"
+  },
+  {
+   "id": "OV-168",
+   "answer": "done",
+   "evidence": "16-bit not re-measured; report section 'B next to the 16-bit ladder'"
+  },
+  {
+   "id": "OV-169",
+   "answer": "done",
+   "evidence": "test_long_golden_packed_l02 is in the gate and was run with the switch on"
+  },
+  {
+   "id": "OV-170",
+   "answer": "done",
+   "evidence": "the asserts are in the test; err_state_compress_kv / lg_chunk_err_compress_kv did not trip (0.114 vs 0.202); the failing metric is lg_chunk_err_topk_idx_L02 = 1.0 (DS41-611, a packed top-k readout gap), reported, no limit touched"
+  },
+  {
+   "id": "OV-171",
+   "answer": "done",
+   "evidence": "attempt-4 patch re-applied in attempt 5; kept"
+  },
+  {
+   "id": "OV-178",
+   "answer": "done",
+   "evidence": "(1) the shipped packed call runs with gather_engine.CHECK: 1 table read back, equal on every chip to the host's trimmed table, 12 D_TAIL_END entries, 9 trims in the call (asserted). The first run showed no table: the engine is not picked at 6144 tokens, so both sides' packed calls now force GATHER_ENGINE_ALWAYS=on (1 forced-engine build, recorded served_iso_segend_engine_builds, not gated). (2) served_iso_segend_stock_builds recorded (0); comments that the case stays last. test_served_isolation PASS 04:28:44"
+  }
+ ],
+ "cited_only": [
+  "DS41-611"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "KC.1",
+  "role": "perf",
+  "attempt": 7,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T04:32:06",
+  "head": "7b23461f469",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KC.1.perf.7.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_served_isolation.py"
+  ]
+ }
+}

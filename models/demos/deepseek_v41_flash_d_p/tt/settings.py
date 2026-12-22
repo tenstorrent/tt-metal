@@ -209,6 +209,24 @@ TABLE = {
         "decoder that reads bf16). bfp4_rows needs HISTORY_FORMAT=bfp4 (STATIC_TABLES=off) or CKV_FORMAT=bfp4_rows "
         "(STATIC_TABLES=on): attention reads records either way",
     ),
+    "COMPRESSOR_FUSED": Setting(
+        "on",
+        ("off", "on"),
+        "KC.1 (OWNER 2026-12-21: the fused KV compressor op behind this switch; OWNER 2026-12-22: the default is on, "
+        "the measured A/B vs the stock compressor (both sides COMPRESS_KV_SERVED=bfp4_rows) is a net win). on = the KV sources' "
+        "(layers 2, 8, 14 ratio 2, 20 ratio 1) compressed-KV branch through the native op "
+        "ttnn.operations.ds41_kv_compressor (NP.1's C++ port of branch ds41_kv_compressor_fused @ f5bc86643e3; one "
+        "program: pair pool (ratio 2) -> bf16 RNE -> RMSNorm -> bf16 latent -> exact RoPE on the last 64 -> bf16 -> "
+        "320 B bfloat4_b row records); its records replace PW.1's encode (own_records) on every served write "
+        "(aligned, follow-up, replay, packed lanes). The op takes one valid for the mesh: where a chip's keep "
+        "differs (a padded last chunk, a replay's rotated rows) the projection rows p of the dropped groups are "
+        "zeroed before the op (zero rows -> zero latent -> zero records, the bytes the stock mask + encode give); "
+        "packed lanes move the op's records through MK.1's keep (record_rows), nothing masked before the op. The index-key branch reads the op's bf16 latent. REQUIRES COMPRESS_KV_SERVED=bfp4_rows "
+        "and STATIC_TABLES=off (the model refuses to build without them) and a chip's rows in the op's set {256, "
+        "512, 640, 1024} (8x4 at 2048 / 4096 / 5120 / 8192-token chunks). The smaller boxes' chunks (galaxy_4x4, "
+        "loudbox_2x4, quietbox_2x2: 1280 / 2560 rows a chip, outside the op's set) need COMPRESSOR_FUSED=off: the model "
+        "raises at build, no fallback. off = the stock compressor, unchanged",
+    ),
     "HISTORY_FORMAT": Setting(
         "bfp4",
         ("bf16", "bfp4"),

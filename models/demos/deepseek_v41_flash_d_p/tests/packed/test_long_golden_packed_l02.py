@@ -18,7 +18,12 @@ The ONE-CHUNK form (bringup SKILL.md 'Standing test-cost rules'; test_long_golde
     3. per request: the chunk's layer outputs split by request (its segment's rows, packed_common.boundary_rows) and
        every state of its slot read back, compared with ITS OWN golden (test_long_golden_l02's comparison code:
        check_states over every position, _chunk_check over the chunk's own rows), each limit calib x that golden's
-       drift (drift-<rung>.json, the official golden of the same rung: F128 / F134 / F135), never a fixed bar
+       drift (drift-<rung>.json, the official golden of the same rung: F128 / F134 / F135), never a fixed bar,
+       every state but ``topk_idx`` (OV-179): the top-k ids are not served (serving_contract.md: recomputed every
+       chunk); only the single path stores them in the request state (tt/model.py ``st.put(st.topk, ...)``), so a
+       packed chunk leaves the slot's topk_idx unwritten (-1) and its missed fraction is 1.0 by construction. The
+       packed chunk's top-k is checked where it is computed instead: every block top-k call against the plain top-k
+       of the same scores on the device (lgp_bsel_mismatches == 0, tie rows counted)
 On the gate's shared load (OV-151 / F283: the spec's layers, the determinism unit's request, BATCH_SHARED); only
 layers 0-2 run (the layers whose prefix the goldens set).
 
@@ -83,6 +88,22 @@ def _tagged(record, tag: str):
         return record(name + tag, value, *a, **kw)
 
     return rec
+
+
+NOT_SERVED = ("topk_idx",)  # OV-179: request state a packed chunk never fills (the module docstring)
+
+
+class _Served:
+    """A golden whose layer states are the served ones (``NOT_SERVED`` left out), for the comparisons only."""
+
+    def __init__(self, g: Golden):
+        self._g = g
+
+    def __getattr__(self, name: str):
+        return getattr(self._g, name)
+
+    def state(self, i: int, at: int | None = None) -> dict:
+        return {n: t for n, t in self._g.state(i, at=at).items() if n not in NOT_SERVED}
 
 
 @mesh_parametrize(timeout_s=3600)
@@ -215,6 +236,11 @@ def test_long_golden_packed_l02(mesh_device, monkeypatch, request):
         why.append(f"no indexer call due for the block top-k at the packed threshold: {decisions[:3]}")
     if any(x["due"] and not x["got"] for x in decisions):
         why.append(f"the block top-k was due on {due} calls, taken on {taken}: {decisions[:3]}")
+    # OV-154 / OV-170: the PACKED threshold chose the block top-k on some call, and every due call was a packed one
+    if not any(x["packed"] and x["got"] for x in decisions):
+        why.append(f"no packed indexer call took the block top-k at the packed threshold: {decisions[:3]}")
+    if any(x["due"] and not x["packed"] for x in decisions):
+        why.append(f"a due indexer call was not packed: {[x for x in decisions if x['due'] and not x['packed']][:3]}")
     if bsel.calls != taken:
         why.append(f"{bsel.calls} block top-k calls, {taken} decisions took it")
     if taken and bsel.acc["calls"] != taken:
@@ -254,8 +280,9 @@ def test_long_golden_packed_l02(mesh_device, monkeypatch, request):
                 E.check(drift, f"layer_L{i:02d}", f"err_layer_L{i:02d}", e, mine)
                 print(f"request {k} ({r}) layer {i}: rel {e:.6f} (limit {E.err_limit(drift, f'layer_L{i:02d}'):.6f})")
             got = {i: states[k].to_torch(i, seq) for i in LAYERS}
-            LG.check_states(LG._Read(got), g, LAYERS, seq, drift, mine, S.get("tests.waivers"))
-            LG._chunk_check(got, g, seq, p0, mine)  # (the chunk's own rows: over every position the prefix dilutes)
+            gs_k = _Served(g)  # OV-179: no topk_idx comparison (not served; checked by lgp_bsel_mismatches)
+            LG.check_states(LG._Read(got), gs_k, LAYERS, seq, drift, mine, S.get("tests.waivers"))
+            LG._chunk_check(got, gs_k, seq, p0, mine)  # (the chunk's own rows: over every position the prefix dilutes)
             del got
         finally:
             monkeypatch.setattr(metrics, "record", record)

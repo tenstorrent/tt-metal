@@ -177,15 +177,17 @@ class TtSparseAttention(TtWindowAttention):
         loaded = settings.get("HISTORY_GATHER")  # (rows needs the buffer its caches acquired at build: else rows_axes)
         self.gather = "tiles" if not on else (loaded if loaded != "tiles" else "rows_axes")
 
-    def _compressed(self, ckv_cache, start: int) -> tuple:
+    def _compressed(self, ckv_cache, start: int, end: int | None = None) -> tuple:
         """The KV source's compressed rows of the first nb chunk periods: [1, 1, owners x stride, 512] bf16
         ROW_MAJOR, replicated, owner q's rows at q x stride (the gather's mesh order); returns (rows, nb, stride).
         HISTORY_GATHER=rows: rows is a history_gather.Held (the persistent buffer, never freed by the caller) and
-        stride the slab's rows; else a tensor of the chunk's own (stride nb hs, the rows exactly)."""
+        stride the slab's rows; else a tensor of the chunk's own (stride nb hs, the rows exactly). ``end`` (OT.1 /
+        KC.1: a packed segment's run_end): the periods up to the segment's end (history_gather.chunk_periods); None:
+        start + chunk."""
         g = self.geo
         r, stripe = ckv_cache.ratio, ckv_cache.stripe
         assert ckv_cache.width == self.d and ckv_cache.tok_width * r == self.d, (ckv_cache.width, self.d)
-        nb = -(-(start + g.chunk) // g.chunk)
+        nb = history_gather.chunk_periods(start, g.chunk, end)
         loc = nb * stripe
         assert loc <= ckv_cache.rows, f"chunk [{start}, {start + g.chunk}) past the compressed cache ({ckv_cache.rows})"
         if self.gather == "rows":  # P.74: from the served slab into the persistent buffer, owner q at q R

@@ -28,7 +28,8 @@ fork: a new native C++ op). Two programs, one plan each (`ttnn.bringup.ds41.gath
   table's static rows, then one descriptor page a piece) and the chunk header (`[n, (slot, actual_start, actual_end,
   gws) x segments]` at a byte offset of a DRAM page: the engine input's tail) or, without a header, a start value:
   each derived entry's `[lo, hi)` from its segment's start (`c = start / C`; kind 1 `[0, ((c M) >> sh) mul)`, kind 2
-  `[c M, (c + 1 + (start % C > 0)) M)`), an entry with `hi <= lo` cleared, the piece's `[a, b)` recomputed, the rest
+  `[c M, (c + 1 + (start % C > 0)) M)`, kind 3 (KC.1 / OT.1) `[c M, ceil(e / C) M)` with
+  `e = min(start + C, (actual_end / mul) mul)` for a header segment, as kind 2 for the start value), an entry with `hi <= lo` cleared, the piece's `[a, b)` recomputed, the rest
   of the table (unused pieces, progress pages) copied from the template (zeros). io `[table, template, (header)]`,
   values `[header byte offset, start]`: runtime args only (one program a header page size).
 

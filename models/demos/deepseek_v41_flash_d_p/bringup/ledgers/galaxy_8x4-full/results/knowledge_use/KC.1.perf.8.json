@@ -1,0 +1,99 @@
+{
+ "used": [
+  {
+   "id": "DS41-611",
+   "how": "the packed golden unit leaves topk_idx out of its comparisons (_Served / NOT_SERVED) because a packed chunk never stores the top-k; entry's Fix updated",
+   "traced": true,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the gate's text-tag limit lookup (core/gate.py:94 _TEXT_TAG, leftmost match) breaks for metric names containing '_t<letter>' such as engram_tail under BRINGUP_POS_TOKENS=agentic_cc: 'no _limit recorded' though the limit is recorded (added DS41-612; shared fix needed)",
+  "gate --unit wants the full unit name 'KC.1#<test>'; the bare test name is refused"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only change; nothing padded"
+  },
+  {
+   "id": "OV-159",
+   "answer": "n/a",
+   "evidence": "earlier attempts; unchanged"
+  },
+  {
+   "id": "OV-161",
+   "answer": "n/a",
+   "evidence": "earlier attempts; native op unchanged"
+  },
+  {
+   "id": "OV-163",
+   "answer": "done",
+   "evidence": "nothing re-measured; probe record untouched"
+  },
+  {
+   "id": "OV-164",
+   "answer": "done",
+   "evidence": "edits kept in the tree"
+  },
+  {
+   "id": "OV-165",
+   "answer": "n/a",
+   "evidence": "earlier attempts; unchanged"
+  },
+  {
+   "id": "OV-168",
+   "answer": "n/a",
+   "evidence": "no 16-bit measurement"
+  },
+  {
+   "id": "OV-169",
+   "answer": "done",
+   "evidence": "test_long_golden_packed_l02 run with COMPRESSOR_FUSED=on: pytest PASS"
+  },
+  {
+   "id": "OV-170",
+   "answer": "done",
+   "evidence": "asserts kept; err_state_compress_kv 0.1108 (limit 0.2023), lg_chunk_err_compress_kv 0.114 (limit 0.202): no trip"
+  },
+  {
+   "id": "OV-171",
+   "answer": "n/a",
+   "evidence": "earlier attempts"
+  },
+  {
+   "id": "OV-178",
+   "answer": "done",
+   "evidence": "attempt 7; test_served_isolation PASS kept on the same code"
+  },
+  {
+   "id": "OV-179",
+   "answer": "done",
+   "evidence": "test_long_golden_packed_l02.py: _Served drops topk_idx from check_states and _chunk_check, docstring says why; lgp_bsel_mismatches 0 kept; only that unit re-run: pytest 1 passed (units log 04:35-04:40). Gate verdict FAIL only from DS41-612 (gate.py:94 regex misreads engram_tail limits); 512k table added to results/KC.1_report.md; probe record untouched"
+  }
+ ],
+ "cited_only": [
+  "DS41-610",
+  "DS41-612"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "KC.1",
+  "role": "perf",
+  "attempt": 8,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T04:43:13",
+  "head": "7b23461f469",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/KC.1.perf.8.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_packed_l02.py"
+  ]
+ }
+}

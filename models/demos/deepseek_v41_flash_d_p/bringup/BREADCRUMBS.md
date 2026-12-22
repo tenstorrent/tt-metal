@@ -1506,3 +1506,97 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   MK1_CELLS=4x2k|1024000,8x1k|1024000 scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/perf/test_mk1_compress.py`, both through `resident submit`. Gate:
   `PYTHONPATH=$PWD python -m models.demos.common.bringup gate MK.1 --spec $BRINGUP_SPEC --check`.
+
+## KC.1 perf (attempt 5, 2026-12-21): the fused KV compressor op behind COMPRESSOR_FUSED, on top of SR.1 / SR.2 / MK.1
+- OV-171: re-applied /scratch/dnijemcevic/kc1/kc1_attempt4.patch (tt/compressor.py, tt/model.py, tt/settings.py,
+  tests) and test_kc1_op_probe.attempt4.py (tests/perf/test_kc1_op_probe.py). packed_glued.py conflicted with MK.1 and
+  was redone by hand.
+- Expected saving (perf_guide sections 1 and 4, written before the probe): an 8192 chunk makes 4 KV-source calls.
+  Device: the op (30 / 23 us at 1024 rows, NP.1) replaces pair_pool + norm + rope + mask + ckv_bfp4, about
+  0.3-0.4 ms a chunk on a whole chunk. Host: 3-4 fewer launches a call, ~0.1-0.2 ms a chunk.
+- Change vs attempt 4 (MK.1): a packed chunk no longer zeroes p rows before the op. MK.1 moved the packed padding
+  mask after the gather (record_rows' `keep`), so under `on` the op runs on the unmasked p at valid n and its records
+  go into the same masked move as the stock own_records. Gone: `_mask_p(keep=...)`, `TtCompressor.__call__(keep=)`,
+  the per-source mesh_partition + repeat_interleave + typecast of attempt 4. `_mask_p` stays for single-request
+  padded / replay chunks only (DS41-605).
+- Per-chunk values this change touches, and how each reaches the device (rule 20):
+  - start, end, write_from: host ints the model already has. They pick `_mask_p`'s thresholds, scalars of
+    ttnn.lt / ttnn.ge, as PW.1's `records` does. Single-request chunks only.
+  - The op's valid: always n, one program.
+  - The packed keep: MK.1's device-derived `_ckeep`, unchanged, applied by the record move.
+  - cos / sin: `rope.rows`, as before.
+- Probe (verdict pays; results/probes/KC.1.json, attempt 5; one load, off/on interleaved, 15 rounds, medians):
+  - Op section (mesh only, sync ms a call, host-bound ~1 ms): r2 -0.04..-0.09 (replay -0.01), r1 -0.06..0. On vs the
+    fp32 CPU reference equals off (ckv 0.1193, k 0.0264). Rows outside each write are byte-equal, and on is
+    deterministic.
+  - Model (layers 0-20), wall / device ms: 4x2k@1024000 -0.76 / -0.86 (headline), single@131072 +0.02 / -0.11,
+    single@1024000 -0.37 / -0.39. 0 builds, 0 nondeterministic layers, 0 masked calls.
+  - Attempt 4's 4x2k gain was -0.13 / -0.14. MK.1 removed the packed p mask.
+- Gate (`--check`, units in two runs plus the remaining accuracy units; run1/logs/KC.1.units.log): every unit PASS
+  except two.
+  - FAIL test_long_golden_packed_l02: AssertionError (8320, 8192) in history_gather.owned_tails_prepare (DS41-607).
+    It comes from shapes only, before any accuracy check; not the op. Not fixed (outside this perf pick; the brief
+    says stop).
+  - NOT RUN test_profile: F283 refuses it in the perf process (DS41-609, a tasks.yaml issue). It also stays unrun
+    because a frozen test failed (the brief: no profile then).
+- Test fixes: test_history_bfp4 reads owner slots at history_gather.stride (PF.2, R + OWNER_SKEW) and compares only
+  the {prefetch, tail, full} counts. test_compress_kv_served lost attempt 4's packed p-mask case. Reach metrics are
+  written untagged (DS41-608).
+- Re-run: op probe `DS41_COMPRESS_KV_SERVED=bfp4_rows KC1_OP_N=150 KC1_OP_CHUNKS=8192 scripts/run_safe_pytest.sh
+  --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_op_probe.py`. Model probe `<the
+  gate's packed env> KC1_SIDES=off,on KC1_N=15 KC1_CELLS=4x2k|1024000,single|131072,single|1024000
+  scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py`. Both go through `resident submit`, and
+  KC1_CELLS must be unquoted. Gate: `python -m models.demos.common.bringup gate KC.1 --spec $BRINGUP_SPEC --check`.
+
+## OT.1 fix.1 (2026-12-22): stopped, the fix is outside the allowed paths
+- Cause (DS41-610): the packed history is sized by start + whole chunk, not by each segment's end. At 522240 of a
+  524288-token slot that gives 65 x 128 = 8320 rows, against a slab of 8192.
+- The same formula is in history_gather.owned_tails_prepare, gather_hide.py:560 and :754 (with the GE.1 equality
+  assert at :1021), sparse_attention._compressed:188 (asserts nb*stripe <= rows; called from packed_glued.py:1426) and
+  engine_derive.cpp D_TAIL. Changing history_gather alone trips GE.1 or the reader's assert. No code changed, no device run.
+- Patch plan (end = min(start + chunk, SegRun.run_end); D_TAIL reads the header's actual_end): results/OT.1_report.md.
+- Per-chunk values touched: none (no change). The planned fix reads actual_end from the chunk header that is
+  already on the device (a runtime word, so no rebuild).
+- Re-run: `python -m models.demos.common.bringup gate OT.1 --spec $BRINGUP_SPEC --check`.
+
+## KC.1 perf (attempts 6-7, 2026-12-22): segment-end fix folded in, OV-178's isolation-case fixes, the four gate units
+- Expected saving: unchanged from attempt 5 (probe pays, A/B measured; owner: nothing re-measured).
+- Segment-end fix (OT.1 report, 'The fix'; DS41-610):
+  - `history_gather.chunk_periods(start, chunk, end)` = ceil(min(start + chunk, end) / chunk).
+  - Used at owned_tails_prepare, gather_hide :560 and :757, and sparse_attention._compressed (packed_glued passes
+    r.run_end). OwnedGroup gains `ends`.
+  - Device: engine_derive.cpp kind 3 D_TAIL_END. hi = ceil(min(st + C, actual_end // KV_BLOCK x KV_BLOCK) / C) M for a
+    header segment; SEG_VALUE / actual_end 0 behave as kind 2. JIT kernel: no rebuild.
+- Per-chunk values touched (rule 20):
+  - Segment end: the host's SegRun.run_end, already used for the segment's plan.
+  - Device: the chunk header's actual_end word, read by the derive kernel (runtime data; the template is keyed by kind
+    and mul only, so a new end builds nothing).
+- Isolation case `_segment_end` (tests/packed/test_served_isolation.py, the last case):
+  - OV-178 (1): the shipped packed call runs with gather_engine.CHECK on; asserted that the derived table == the host's
+    trimmed table and that it has D_TAIL_END entries.
+  - Gotcha: the first run of the check read back NO table. J's 6144-token history is under GATHER_ENGINE_MIN_HIST, so
+    the chunk took GH.1's basic plan and the derive was never reached. Both sides' packed calls now force
+    GATHER_ENGINE_ALWAYS=on (rule 23). Their builds are recorded as served_iso_segend_engine_builds (not gated).
+  - OV-178 (2): stock-side builds are recorded as served_iso_segend_stock_builds (not gated); comments say keep it last.
+- test_long_golden_packed_l02 (attempt 6 run, on): past the 8320/8192 assert.
+  - FAIL lg_chunk_err_topk_idx_L02_r0..r3 = 1.0 > limits 0.29421 / 0.29245 / 0.28995 / 0.30777 (DS41-611).
+  - Everything else is within limits. compress_kv chunk rows: device 0.1142 / 0.1135 / 0.1138 / 0.1143, limits
+    0.2025 / 0.2016 / 0.2020 / 0.2028.
+  - Cause: a packed chunk never puts its segments' top-k into the request states (only model.py:705, single path), so
+    the readout's chunk rows are -1. It is not the compressor op (block top-k == plain top-k, 0 mismatches; layer 2
+    output rel 0.047-0.052 vs limit ~0.10). Not fixed: the owner decides.
+- Re-run: `python -m models.demos.common.bringup gate KC.1 --spec $BRINGUP_SPEC --check --unit KC.1#test_served_isolation`.
+
+## KC.1 attempt 8 (perf, 2026-12-22): OV-179, the packed 512k unit without topk_idx
+- Change (test only): tests/packed/test_long_golden_packed_l02.py compares the golden through `_Served` (NOT_SERVED =
+  topk_idx). Why: the top-k is not served, and only the single path puts st.topk (tt/model.py:705). The packed
+  readout is -1, so lg_chunk_err_topk_idx = 1.0 by construction (DS41-611). The packed top-k stays gated by
+  lgp_bsel_mismatches == 0.
+- No model change and no per-chunk value touched; no device path, probe or A/B change.
+- Run: `gate KC.1 --check --unit 'KC.1#test_long_golden_packed_l02'`. The unit name needs the `KC.1#` prefix: the bare
+  name is refused.
+  - pytest passed (rc 0) and all 4 requests are within every limit (table in results/KC.1_report.md).
+  - The gate verdict is FAIL on engram_tail metrics only (value 0, limit 0.667 recorded). This is a shared-gate bug,
+    DS41-612: core/gate.py:94 `_TEXT_TAG` matches `_tail...` as the text tag. It is not fixed here (shared code).
+- Gotcha: a metric name holding `_t<letter>` gets no limit when the run is text-tagged (`_tagentic_cc`).

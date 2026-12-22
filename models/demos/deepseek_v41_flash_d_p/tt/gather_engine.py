@@ -71,8 +71,10 @@ SEND_BYTES_US = 24e3
 # unicasts' on the 8x4 torus); a quantum's pages from it
 MCAST_BYTES_US = 72e3
 # DT.1: a derived entry's kinds (ds41/gather_engine/device/kernels/engine_derive.cpp): c = start // C;
-# D_RANGE: [0, ((c M) >> sh) mul) (a history, the index keys); D_TAIL: [c M, (c + 1 + (start % C > 0)) M) (the tails)
-D_RANGE, D_TAIL = 1, 2
+# D_RANGE: [0, ((c M) >> sh) mul) (a history, the index keys); D_TAIL: [c M, (c + 1 + (start % C > 0)) M) (the tails);
+# D_TAIL_END (OT.1 / KC.1): the tails to the segment's end, [c M, ceil(e / C) M) with e = min(start + C, the header's
+# actual_end // mul x mul) (mul = KV_BLOCK_SIZE: e = SegRun.run_end under PREFILL_END=cap); SEG_VALUE as D_TAIL
+D_RANGE, D_TAIL, D_TAIL_END = 1, 2, 3
 SEG_VALUE = 0xFF  # an entry whose start is the launch's value (a single request), not a header segment's
 TEMPLATES_MAX = 64  # DT.1: device templates kept (plan shapes; least recently used freed past this)
 CHECK: list | None = None  # (diagnostic, tests) DT.1: when a list, every derived table is read back from every chip and
@@ -392,7 +394,11 @@ class Engine:
                 d = [0] * TW
                 d[0] = 1
                 for j, (_, kind, sg, C, M, sh, mul) in enumerate(entries):
-                    assert kind in (D_RANGE, D_TAIL) and 0 <= sg <= SEG_VALUE and 0 <= sh < 32, (kind, sg, sh)
+                    assert kind in (D_RANGE, D_TAIL, D_TAIL_END) and 0 <= sg <= SEG_VALUE and 0 <= sh < 32, (
+                        kind,
+                        sg,
+                        sh,
+                    )
                     assert 0 < C and 0 <= M and 0 < mul, (C, M, mul)
                     d[1 + 4 * j : 5 + 4 * j] = [kind | (sg << 8) | (sh << 16), C, M, mul]
                 rows[0, 0, i] = torch.tensor(w, dtype=torch.int64)

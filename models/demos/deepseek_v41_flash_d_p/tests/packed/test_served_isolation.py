@@ -49,6 +49,18 @@ explicit wait_engram, compared like the served records:
     call 3  single  H[1024,2048)                  (prev = H's ids 1021..1023)
     call 4  packed1 I[512,1536)                   (one-lane header after a glued chunk of the slot)
 
+KC.1 / OT.1 (owner 2026-12-22): the packed segment end. A packed segment's history read and tails cover the chunk
+periods up to its run_end (history_gather.chunk_periods; the gather engine's D_TAIL_END), not start + chunk. One case
+(``_segment_end``, IDS_READ_ASYNC=on): request J's single [0, 6144), then a 4x2k packed chunk J[6144, 8192) (st % chunk
+= 6144: its end on a period boundary, one period fewer than start + chunk) | K | L | M [0, 2048), run with the shipped
+end in slots 0-3 and with the stock end (start + chunk: chunk_periods without the end, D_TAIL on the device) in slots
+6-9; every segment's outputs, served records and acks byte-equal between the two (the dropped period holds positions
+past the segment's end: never read). The packed calls run with GATHER_ENGINE_ALWAYS=on (the device derive's
+D_TAIL_END is reached only through the gather engine, which a short history does not pick); the shipped one with
+gather_engine.CHECK on: its device-derived table equals the host's trimmed one on every chip (OV-178). The shipped side
+must trim (``trimmed`` > 0) and its unforced calls build nothing; the stock side's and the forced engine's builds are
+recorded, not gated (served_iso_segend_stock_builds / _engine_builds). The case must stay the test's last.
+
 A glued chunk with no engram layers is NOT reachable through the served entries: the runtime makes a PendingIds only
 when the model has engram layers (adapter._ids_async: model._engram_pool, which model.__init__ makes only when
 model.engram is non-empty), so begin_packed's ``not self.engram`` case with a PendingIds has no served caller.
@@ -116,6 +128,10 @@ REQS = {  # name: (text offset, mixed slot, alone slot)
     "G": (35000, 0, 6),  # IT.3 (the "fb" side: slots reused, as each side reuses them)
     "H": (40000, 1, 7),
     "I": (45000, 2, 8),
+    "J": (47000, 0, 6),  # KC.1 / OT.1 segment-end case: (text offset, shipped-end slot, stock-end slot)
+    "K": (2000, 1, 7),
+    "L": (9000, 2, 8),
+    "M": (19000, 3, 9),
 }
 CALLS = [  # ("packed", [(name, start, end, write_start)]) | ("single", (name, start, end, write_start))
     ("packed", [("A", 0, 2048, None), ("B", 0, 512, None), ("C", 0, 256, None)]),
@@ -135,6 +151,11 @@ FB_CALLS = [
     ("packed1", ("I", 512, 1536, None)),
 ]
 FB = "fb"
+# KC.1 / OT.1: the segment-end case (module docstring): J's history, then a 4x2k packed chunk with J at st % chunk = 6144
+SEGEND_CALLS = [
+    ("single", ("J", 0, 6144, None)),
+    ("packed", [("J", 6144, 8192, None), ("K", 0, 2048, None), ("L", 0, 2048, None), ("M", 0, 2048, None)]),
+]
 
 
 class Count:
@@ -518,6 +539,103 @@ def _worlds(bench, srv, side: str, canary0: dict, calls=CALLS, label=None, reado
     }
 
 
+def _segment_end(srv) -> dict:
+    """KC.1 / OT.1 (module docstring): SEGEND_CALLS with the shipped segment end (slots REQS[n][1]) and with the stock
+    end start + chunk (slots REQS[n][2]); -> {"v": Verdict (shipped vs stock), "trimmed": host period counts below
+    start + chunk's (shipped side), "builds": the shipped side's builds, "stock_builds": the stock side's (not gated),
+    "check": the shipped packed call's derived tables read back (tt/gather_engine.CHECK records), "end_entries": its
+    D_TAIL_END entries, "check_trimmed": host trims during that call}.
+    The shipped packed call runs with gather_engine.CHECK on (one table readback): the table the device derived from the
+    chunk header equals the host-built one, whose tails end at the trimmed run_end (check_trimmed > 0). The device's
+    kind 2 (D_TAIL) or a kind 3 with actual_end 0 gives start + chunk's range there, so equality means the derive took
+    the end kind with a non-zero actual_end.
+    The packed calls of both sides run with GATHER_ENGINE_ALWAYS=on: J's 6144-token history is far below
+    GATHER_ENGINE_MIN_HIST, so without it the chunk takes GH.1's basic plan and the device derive (D_TAIL_END, the
+    engine_derive.cpp change) is never reached (rule 23). Their builds are "engine_builds" (not gated: the engine at a
+    short history is not a plan serving picks; its programs are warmed at long histories, test_no_rebuild), taken off
+    srv.builds like the stock side's.
+    MUST STAY THE LAST CASE of the test: its stock side and its forced engine build programs (D_TAIL templates, the
+    untrimmed shapes, the engine at short histories) that would warm a later shipped call and hide that call's builds.
+    """
+    from models.demos.deepseek_v41_flash_d_p.tests.packed import packed_common as _pc
+    from models.demos.deepseek_v41_flash_d_p.tt import gather_engine as GE
+    from models.demos.deepseek_v41_flash_d_p.tt import history_gather as HG
+
+    orig, kind0 = HG.chunk_periods, GE.D_TAIL_END
+    trimmed = [0]
+
+    def shipped(start, chunk, end=None):
+        nb = orig(start, chunk, end)
+        trimmed[0] += int(nb < orig(start, chunk))
+        return nb
+
+    def stock(start, chunk, end=None):
+        return orig(start, chunk)
+
+    recs, builds, stock_builds, engine_builds = {}, 0, 0, 0
+    derive0 = GE.Engine.write_table_derived
+    seen = {"end_entries": 0, "check": None, "check_trimmed": 0}
+
+    def derive(self, dpieces, *a, **kw):  # (counts the D_TAIL_END entries the device derive gets)
+        seen["end_entries"] += sum(int(e[1]) == kind0 for _, (_, ents, _) in dpieces for e in ents)
+        return derive0(self, dpieces, *a, **kw)
+
+    for side, alone in (("shipped", False), ("stock", True)):
+        b0 = srv.builds
+        HG.chunk_periods = shipped if side == "shipped" else stock
+        GE.D_TAIL_END = kind0 if side == "shipped" else GE.D_TAIL
+        try:
+            for kind, item in SEGEND_CALLS:
+                check = side == "shipped" and kind == "packed"  # (the ONE checked call: one table readback)
+                segs, call, inp, desc = srv.prepare(kind, item, alone=alone)
+                if check:
+                    GE.CHECK, GE.Engine.write_table_derived, t0 = [], derive, trimmed[0]
+                try:
+                    if kind == "packed":  # (the engine forced: its derive is the code under test, docstring)
+                        b1 = srv.builds
+                        with _pc.switch("GATHER_ENGINE_ALWAYS", "on"):
+                            held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
+                        engine_builds += srv.builds - b1
+                        srv.builds = b1
+                    else:
+                        held, n0 = srv.run(kind, segs, call, desc, sync=True, on_device=False)
+                finally:
+                    if check:
+                        seen["check"], seen["check_trimmed"] = list(GE.CHECK), trimmed[0] - t0
+                        GE.CHECK, GE.Engine.write_table_derived = None, derive0
+                rs = srv.records(kind, segs, desc, held, n0)
+                if kind == "packed":
+                    for x, seg, rec in zip(item, segs, rs):
+                        rec.served = srv.served(kind, seg)
+                        recs[(side, x[0])] = (rec, int(seg.slot))
+                ttnn.deallocate(inp)
+        finally:
+            HG.chunk_periods, GE.D_TAIL_END = orig, kind0
+            GE.CHECK, GE.Engine.write_table_derived = None, derive0
+        if side == "stock":
+            # (the stock end is not a serving path: its builds are recorded (served_iso_segend_stock_builds, not gated)
+            # and taken off srv.builds, the shipped path's gated count; hence this case must stay the test's last)
+            stock_builds = srv.builds - b0
+            srv.builds = b0
+        else:
+            builds = srv.builds - b0
+    v = _ic.Verdict()
+    for n, *_ in SEGEND_CALLS[1][1]:
+        (got, gs), (want, ws) = recs[("shipped", n)], recs[("stock", n)]
+        v.compare(f"[segment end] {n} shipped (slot {gs}) vs stock end (slot {ws})", got, want, ws, gs)
+        bad = {i: got.smp[i] for i in got.out if got.out.get(i) != want.out.get(i)}
+        if bad or set(got.out) != set(want.out):
+            v.out_diff_of(bad, want)
+    return {
+        "v": v,
+        "trimmed": trimmed[0],
+        "builds": builds,
+        "stock_builds": stock_builds,
+        "engine_builds": engine_builds,
+        **seen,
+    }
+
+
 @mesh_parametrize(timeout_s=1800)
 def test_served_isolation(mesh_device, monkeypatch):
     if mesh_device is None:
@@ -550,6 +668,10 @@ def test_served_isolation(mesh_device, monkeypatch):
         # IT.3: HS.3's fallback branches with IDS_READ_ASYNC=on (module docstring: one-lane headers, the state readout)
         with Side("on", monkeypatch):
             res[FB] = _worlds(bench, srv, "on", canary0, calls=FB_CALLS, label=FB, readout=True)
+        # KC.1 / OT.1: the packed segment end vs the stock end. KEEP IT LAST: its stock side's programs must never
+        # warm a later shipped call (their builds are taken off srv.builds: _segment_end)
+        with Side("on", monkeypatch):
+            segend = _segment_end(srv)
         a, b = res[SIDES[0]]["ref"], res[SIDES[1]]["ref"]
         assert set(a) == set(b)
         for key in sorted(a):
@@ -600,6 +722,25 @@ def test_served_isolation(mesh_device, monkeypatch):
             flush=True,
         )
         notes += v_sync.notes + v_b2b.notes
+    sv = segend["v"]
+    metrics.record("served_iso_segend_output_mismatches", int(sv.out_mm))
+    metrics.record("served_iso_segend_served_mismatches", int(sv.served_mm + sv.ack_mm))
+    metrics.record("served_iso_segend_trimmed", int(segend["trimmed"]))
+    metrics.record("served_iso_segend_stock_builds", int(segend["stock_builds"]))  # (not gated: not a serving path)
+    metrics.record("served_iso_segend_engine_builds", int(segend["engine_builds"]))  # (not gated: the forced engine)
+    chk = segend["check"] or []
+    metrics.record("served_iso_segend_derive_tables", len(chk))
+    metrics.record("served_iso_segend_derive_mismatches", sum(not r["equal"] for r in chk))
+    metrics.record("served_iso_segend_derive_end_entries", int(segend["end_entries"]))
+    print(
+        f"SERVED-ISO [segment end]: {sv.segments} segments shipped vs stock end: outputs {sv.out_mm} (max |diff| "
+        f"{sv.out_diff}), served {sv.served_mm}, acks {sv.ack_mm}; trimmed period counts {segend['trimmed']} "
+        f"({segend['check_trimmed']} in the checked call); builds {segend['builds']} (stock side "
+        f"{segend['stock_builds']}, forced engine {segend['engine_builds']}); derived tables {[(r['kind'], r['equal'], r['bad_chips']) for r in chk]}, "
+        f"D_TAIL_END entries {segend['end_entries']}",
+        flush=True,
+    )
+    notes += sv.notes
     metrics.record("served_iso_sides_alone_mismatches", int(cross.out_mm + cross.served_mm + cross.ack_mm))
     metrics.record("served_iso_program_builds_after_warmup", int(srv.builds))
     metrics.record("served_iso_serving_calls", int(srv.calls))
@@ -637,4 +778,11 @@ def test_served_isolation(mesh_device, monkeypatch):
     assert r["got"] >= 2 * r["packed1"], f"{r['got']} PendingIds.get calls in {r['packed1']} one-lane calls"
     assert r["readouts"] == r["readouts_want"], f"{r['readouts']} state readouts, {r['readouts_want']} wanted"
     assert cross.out_mm + cross.served_mm + cross.ack_mm == 0, "the alone references differ between the two sides"
+    assert segend["trimmed"] > 0, "KC.1 / OT.1: the segment-end case never trimmed a segment's periods"
+    # OV-178: the device derive took the end kind with a non-zero actual_end (derived range == the trimmed host range)
+    assert chk and segend["check_trimmed"] > 0, ("no derived table read back, or no trim in the checked call", chk)
+    assert all(r["equal"] for r in chk), f"the device-derived table differs from the host's trimmed one: {chk}"
+    assert segend["end_entries"] > 0, "the shipped packed call's derive got no D_TAIL_END entry"
+    assert sv.out_mm + sv.served_mm + sv.ack_mm == 0 and sv.out_diff == 0, "the segment end differs from the stock end"
+    assert segend["builds"] == 0, f"{segend['builds']} programs built by the segment-end case's shipped calls"
     assert srv.builds == 0, f"{srv.builds} programs built after runtime.compile"
