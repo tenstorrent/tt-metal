@@ -1,0 +1,19 @@
+{
+ "used": [],
+ "contradicted": [],
+ "missing": [],
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "TW.1",
+  "role": "fix",
+  "attempt": 2,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T17:50:42",
+  "head": "c88dc178951",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/tests/test_topk_k512_two_chunk.py"
+  ]
+ }
+}

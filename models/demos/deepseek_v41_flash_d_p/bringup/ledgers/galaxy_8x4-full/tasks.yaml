@@ -5172,3 +5172,138 @@ tasks:
       ladder_lanes*_resumed_b2b_wall_ms_p*: '> 0'
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/LD.3_report.md
+- id: TW.1
+  title: 'OWNER 2026-12-22: the index top-k''s K512 two-chunk rows: reproduce the DEST-bank hazard upstream fixes (MATH reusing a bank PACK still reads) on our shapes, then
+    take the upstream wait (3 lines in the tt-llk top-k split kernel); op-level repro before and after, a model-level determinism at a position that reaches it'
+  step: fix
+  role: fix
+  device: true
+  precheck: false
+  deps:
+  - LD.3
+  paths:
+  - tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h
+  - models/demos/deepseek_v41_flash_d_p/tests/test_topk_k512_two_chunk.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TW.1_report.md
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md
+  brief:
+    details: 'OWNER 2026-12-22. Upstream commit 40d443f5bed1 (in the local object store: git show 40d443f5bed1; branch mvasilijevic/dsv41/dj-topk-tail-wait) changes tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h
+      math_row''s `need` (our :224, byte-identical to that commit''s parent): for K == 512 && num_chunks == 2 MATH waits for every posted PACK token before touching DEST again
+      (a two-chunk K512 row keeps tiles 0 and 1 in the same DEST bank, chunk_tile :71-80; every other case alternates banks). Overseer''s read of the code (verify it, do not
+      assume): our index top-k (ttnn.bringup.ds41.topk_large_indices, INDEX_TOPK_OP=fork, k 512) reaches topk_xl_split_math_row<512> with 2 chunks in two cases: (A) a later
+      segment of 2 chunks in the segmented split body (compute.cpp min_split_later_chunks = 2): rows of 32m+2 chunks, i.e. valid_length in (16384m+512, 16384m+1024] (layers
+      2 / 8 / 14, ratio 2: kv_len = ceil32((start+chunk)/2) on the plain path below the block threshold; e.g. a 5120 chunk ending at 133120 / 296960 / 460800, a packed 2048
+      segment at history 131072 -> 66560; whole 8192 chunks at chunk-aligned starts never); (B) the two-level stage 2 (two_level.hpp stage2_chunks = max(2, ...), TOPK_TWO_LEVEL_CHUNK_KEYS=512):
+      a packed call''s chip with its own valid length <= 32768 keys when another lane picked the block path, split halves up to 65536 keys. The stock op never reaches it (K
+      2048 only). The overlap in our code: MATH step 5-9 run while PACK is one step behind on the other tile of bank 0 (tiles do not overlap: whether that is a real hardware
+      hazard is UNKNOWN; measure it). STEP 1 (no fix, op level, on the mesh through the normal mesh device: never a single-card job on this Galaxy): tests/test_topk_k512_two_chunk.py
+      runs the fork op at the model''s real call shapes for case A and case B (record them from the model''s calls or derive them from the indexer code; state which), with
+      (a) random bf16 scores and (b) tie-heavy scores (many identical values, identical rows: upstream''s probe used identical logits): every result vs torch (the selected
+      set by value, ties counted), and >= 50 repeats compared byte for byte on every chip. Record tk2_wrong_<case>, tk2_repeat_mismatches_<case>, tk2_calls_<case>. Also the
+      op''s device time per call at each shape. STEP 2: apply exactly upstream''s change (+3/-5 lines, nothing else; the header is JIT-compiled: no rebuild, a fresh kernel
+      cache), rerun the same test and the op times (both sides on this node, this session). STEP 3 (only after the weight cache pull finished: `tmux has-session -t wcache`
+      fails): one model-level determinism at a position that reaches case A on the serving path (e.g. packed 4x2k at history 131072, or the 5120 chunk ending at 133120; show
+      the reach from the call''s valid lengths), two runs byte for byte, with the fix. Report in results/TW.1_report.md: (i) the reach (shapes, layers, positions) as measured,
+      (ii) the hazard, (iii) whether STEP 1 reproduced a wrong or non-deterministic result without the fix, and STEP 2''s result and op time before / after. Add the header
+      change to results/NONMODEL_inventory.md (tt-llk, upstream commit 40d443f5bed1, not yet in main). RULES: do not touch the MoE; never tt-smi -r; no fork suites and no tt-llk
+      test suites on the 8x4; rev B Galaxy: no comparison with earlier perf numbers; stop the resident runner when done; wait on rc files or pids.'
+    prior_work: upstream 40d443f5bed1; DS41-151 (the fork's K 512 split body)
+  gate:
+    cmd: scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_topk_k512_two_chunk.py
+    metrics:
+      tk2_calls_*: '> 0'
+      tk2_wrong_*: == 0
+      tk2_repeat_mismatches_*: == 0
+- id: HT.1
+  title: 'OWNER 2026-12-22: an isolation case that reaches Hide.tails'' non-engine branch (gather_hide.py, the per-segment tail plans, part of the segment-end fix): a packed
+    segment ending inside a chunk, byte compare vs each request alone + a determinism repeat; test only'
+  step: fix
+  role: fix
+  device: true
+  precheck: false
+  deps:
+  - HR.1
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/tests/packed/test_tails_basic_isolation.py
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HT.1_report.md
+  brief:
+    details: 'OWNER 2026-12-22. TEST ONLY: no change to tt/, forks or other tests. KC.1 folded the packed segment-end fix (end = min(st + chunk, the segment''s run_end)) into
+      five places; one of them, Hide.tails'' non-engine, non-owned branch (models/demos/deepseek_v41_flash_d_p/tt/gather_hide.py, the loop over self.oc.pk.segs that calls history_gather.chunk_periods(r.start,
+      self.chunk, r.run_end), ~:560), is run by no isolation test. Write ONE new test file tests/packed/test_tails_basic_isolation.py (ISOLATION_TEST = True) with one case
+      that reaches that branch: a packed chunk where a segment ends INSIDE the chunk at its slot''s capacity (the OT.1 case, results/OT.1_report.md; reuse the segment-end case
+      of tests/packed/test_served_isolation.py, KC.1 attempt 7, as the model). Read from the code (do not assume): the branch needs Hide.eng None and no owned group for the
+      source (self.groups empty); history_gather.owned_on() is bfp4_on(), so HISTORY_FORMAT=bf16 (a kept switch value) looks like the way in; check it and set the switches
+      inside the test (packed_common.switch / the settings snapshot), shipped defaults otherwise. Prove the reach with recorded metrics: tails_basic_calls (how many times the
+      branch built a plan; Hide STATS or a counter in the test, not a model change) > 0. Compare byte for byte the packed chunk''s outputs, served writes and acks vs each request
+      run alone (the served isolation method): tails_basic_mismatches == 0. Run the packed case twice on the same load and compare every byte: tails_basic_repeat_mismatches
+      == 0 (determinism). One model load (serving load, layers 0-20, DECODER_SKIP=decode), 8192 chunk; keep it small (one chunk at the position, the golden-free form: history
+      filled by the device only as far as the case needs). Report the case, the reach evidence and the run time in results/HT.1_report.md. If the comparison shows a real mismatch:
+      stop and report (do not fix the model). The overseer runs the test-reviewer on the new file before the gate. RULES: do not touch the MoE; never tt-smi -r; no fork suites
+      on the 8x4; this node is a rev B Galaxy, no perf claims; stop the resident runner when done. The weight cache is being pulled to this new node: before your first device
+      run wait until `tmux has-session -t wcache` fails (the pull finished) and /scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/wcache_pull.log reports its result. TEST-REVIEWER
+      (2026-12-22), binding: (1) HISTORY_FORMAT=bf16 alone raises under the shipped defaults (compressor.py ~:190-197 refuses it with COMPRESS_KV_SERVED=bfp4_rows; COMPRESSOR_FUSED=on
+      ~:285-296 needs bfp4_rows): set COMPRESS_KV_SERVED=bf16 and COMPRESSOR_FUSED=off too, call-time, on fresh slots; show it needs no second model load (if it does, stop
+      and report). (2) The slot capacity is not needed: the fold trims whenever a segment starts mid-chunk and ends on or before the chunk end; use the served-isolation segment-end
+      case''s small form (~6k of history: one single chunk [0, 6144), then the packed chunk), no long device fill. (3) Never force the gather engine on: the branch runs only
+      without it. (4) The gate runs on the full 40-layer load with HR.1''s environment (DS41_SERVING_LOAD=full), so HR.1 reuses the held model.'
+    prior_work: KC.1 (segment-end fix, its served-isolation segment-end case), OT.1_report.md
+  isolation_reach:
+  - models.demos.deepseek_v41_flash_d_p.tt.gather_hide:Hide.tails
+  gate:
+    cmd: DS41_SERVING_LOAD=full BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_tails_basic_isolation.py
+    metrics:
+      tails_basic_calls*: '> 0'
+      tails_basic_mismatches*: == 0
+      tails_basic_repeat_mismatches*: == 0
+- id: HR.1
+  title: 'OWNER 2026-12-22: the accuracy checks HEAD''s code has not run: the units KC.1 last ran before the segment-end fix was folded in (8192 last rung, packed fast tier,
+    slim deep sweep, long-path forced reference + consistency) and the single-request 512k golden; gate only, smoke-sized'
+  step: fix
+  device: true
+  precheck: false
+  deps:
+  - TW.1
+  brief:
+    details: 'Gate only, accuracy re-check on HEAD (shipped defaults: fused compressor on, 4-bit served KV). Every unit here last passed on KC.1 attempt 5 (before the segment-end
+      fix in history_gather / gather_hide / sparse_attention / packed_glued / gather_engine / engine_derive.cpp was folded in) or never on HEAD (the single 512k golden). A
+      failure goes to the overseer. test-reviewer 2026-12-22: test_history_bfp4 CUT (one request at the aligned 1024000: the fold changes nothing there and test_compress_kv_served
+      answered its question on HEAD); test_chunk8192_reference -k last only (from0 builds 7 chunks; neither change reaches the single path at these lengths); test_long_paths_consistency
+      LC_CASES=4x2k (the single cases reach neither change; 4x2k at 262144 reaches the fold and TW.1 case A). test_packed_fast_tier has a serving <= 330 s wall limit measured
+      on the rev C node: a timing-only failure on this rev B node is classified, never loosened.'
+  gate:
+    cmd: DS41_SERVING_LOAD=full BRINGUP_CHUNK=8192 DS41_ENGRAM_TABLE=resident scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_chunk8192_reference.py
+      -k last && DS41_SERVING_LOAD=full BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_fast_tier.py
+      && DS41_SERVING_LOAD=full BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_deep_sweep.py::test_packed_deep_sweep
+      && DS41_SERVING_LOAD=full BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_forced_reference.py &&
+      LC_CASES=4x2k DS41_SERVING_LOAD=full BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on
+      DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident
+      BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_paths_consistency.py
+      && DS41_SERVING_LOAD=full BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_long_golden_l02.py
+    metrics:
+      compressor_fused_calls_test_chunk8192_reference: '> 0'
+      compressor_fused_calls_test_packed_fast_tier: '> 0'
+      compressor_fused_calls_test_packed_deep_sweep: '> 0'
+      compressor_fused_calls_test_long_paths_forced_reference: '> 0'
+      compressor_fused_calls_test_long_paths_consistency: '> 0'
+      compressor_fused_calls_test_long_golden_l02: '> 0'
+      err_layer_L*: <= limit
+      err_state_*_L*: <= limit
+      err_final_hidden*: <= limit
+      top5_overlap*: '>= limit'
+      err_lf_seg*_final_hidden: <= limit
+      err_lf_seg*_layer_L*: <= limit
+      top5_overlap_lf_seg*: '>= limit'
+      lc_*_paths_on: == 1
+      lg_chunk_err_*: <= limit
+  paths:
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HR.1_report.md

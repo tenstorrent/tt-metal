@@ -1,0 +1,72 @@
+{
+ "used": [
+  {
+   "id": "K-42",
+   "how": "the repro judges each chip output by the selected values position by position (tests/reference.py check), ties free, not by ids",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-170",
+   "how": "tie order of the fork is its own: correctness vs torch by value; determinism only as bytes of the same call repeated",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-342",
+   "how": "tie order depends on the row's index in the chip: inputs are replicated so every chip runs identical rows and chips can be compared byte for byte",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-574",
+   "how": "the repro lives under the model's tests/ with BATCH_SHARED = True so the resident runner runs it on its held mesh (0 model loads)",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-450",
+   "how": "STEP 3's longer load is requested per run with BRINGUP_BATCH_MAX_SEQ, not a BATCH_MAX_SEQ line, so the gate's op unit in the same file never loads the model",
+   "traced": true,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the resident runner's kernel-source watch excludes tt_metal/tt-llk headers: an LLK header edit needs a --fresh request (now DS41-614)",
+  "which inputs reach topk_xl_split math_row<512> with 2 chunks (now DS41-613)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the change is upstream's 3-line wait in the tt-llk header; test shapes are the model's own"
+  }
+ ],
+ "non_model": [
+  "NON-MODEL CHANGE: tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h: upstream 40d443f5bed1's K512 two-chunk DEST-bank wait (+3/-5, byte-identical), owner-requested; upstream commit 40d443f5bed1 (branch mvasilijevic/dsv41/dj-topk-tail-wait), not yet in main"
+ ],
+ "cited_only": [
+  "DS41-613",
+  "DS41-614"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "TW.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T16:57:20",
+  "head": "9e07ad3b605",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/NONMODEL_inventory.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TW.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TW.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/TW.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_topk_k512_two_chunk.py",
+   "tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h"
+  ]
+ }
+}

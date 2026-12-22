@@ -417,6 +417,42 @@
   },
   "waiting": null
  },
+ "TW.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "f0a81cbe-5cae-4054-bda2-5733473678f9"
+  },
+  "attempt": 2,
+  "history": [
+   {
+    "status": "ABORTED",
+    "t": "2026-12-22T16:57:19",
+    "why": "STEP 3 as written builds 26 x 5120 chunks from 0 per sequence; slim it to one chunk at the reaching position (note OV-178). STEP 1 / 2 results, the header fix and the op test are kept in the tree."
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-22T17:50:41",
+    "why": "Owner 2026-12-22 ~17:45: work moves to another machine (this node's Prefill window ends 19:00 UTC). Hand-off: STEP 1 / 2 done and committed as WIP; remaining: STEP 3 (one chunk at the reaching position, twice) and the gate."
+   }
+  ],
+  "role": "fix",
+  "status": "RUNNING",
+  "waiting": null
+ },
  "UC.1": {
   "ab_pending": null,
   "agent": {

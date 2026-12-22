@@ -167,3 +167,29 @@ def test_orchestrator_pulls_at_start_and_pushes_a_new_build_in_the_background(wc
     monkeypatch.setattr(WC, "pull", lambda *a, **k: 1 / 0)
     o.sync_weight_cache()  # never stops the run
     assert "sync failed (ZeroDivisionError" in lines[-1]
+
+
+def test_push_off_keeps_the_master_read_only(wc, tmp_path, monkeypatch):
+    """F378: with BRINGUP_WEIGHT_CACHE_PUSH=off neither push nor spawn_push writes the master (no files, no manifest)."""
+    local, shared = WC.roots(wc)
+    _layer(local, 0)
+    monkeypatch.setenv(WC.PUSH_OFF_ENV, "off")
+    assert WC.spawn_push(wc, tmp_path / "push.log") is None
+    assert WC.push(wc, patterns=PATS).startswith("push off")
+    assert not shared.exists()
+    monkeypatch.delenv(WC.PUSH_OFF_ENV)
+    assert WC.push(wc, patterns=PATS).startswith("pushed 3 files")
+
+
+def test_orchestrator_skips_its_start_pull_when_told(wc, monkeypatch):
+    """F379: BRINGUP_WEIGHT_CACHE_PULL=off: sync_weight_cache does not pull (a pull runs by hand)."""
+    from types import SimpleNamespace
+
+    from models.demos.common.bringup import orchestrator as O
+
+    said = []
+    monkeypatch.setattr(WC, "pull", lambda *a, **k: 1 / 0)
+    monkeypatch.setattr(WC, "spawn_push", lambda spec, log: None)
+    monkeypatch.setenv(WC.PULL_OFF_ENV, "off")
+    O.Orchestrator.sync_weight_cache(SimpleNamespace(spec=wc, echo=said.append, run_dir=wc.art), pull=True)
+    assert any("start pull skipped" in m for m in said), said
