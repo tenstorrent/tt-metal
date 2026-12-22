@@ -13,3 +13,8 @@ def test_pad_golden_accepts_output_padded_shape_keyword():
 
     assert torch.equal(golden(x, [(1, 1), (1, 1)], 9.0), expected)
     assert torch.equal(golden(x, output_padded_shape=(4, 4), input_tensor_start=(1, 1), value=9.0), expected)
+
+    args, kwargs = ttnn.pad.preprocess_golden_function_inputs(
+        (ttnn.from_torch(x),), {"output_padded_shape": (4, 4), "input_tensor_start": (1, 1), "value": 9.0}
+    )
+    assert torch.equal(golden(*args, **kwargs), expected)
