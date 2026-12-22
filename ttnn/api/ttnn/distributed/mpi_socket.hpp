@@ -21,6 +21,9 @@ namespace ttnn::distributed {
 class MPISocket : public ISocket {
 public:
     explicit MPISocket(const tt::tt_metal::distributed::SocketConfig& socket_config);
+    [[deprecated(
+        "MPISocket(const MeshSocket&) is deprecated and will be removed. Use MPISocket(const SocketConfig&).")]]
+    MPISocket(const tt::tt_metal::distributed::MeshSocket& mesh_socket);
     ~MPISocket() override = default;
 
     void send(const ttnn::Tensor& tensor) override;

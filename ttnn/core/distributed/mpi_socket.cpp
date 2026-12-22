@@ -41,6 +41,8 @@ using tt::tt_metal::distributed::multihost::Tag;
 
 MPISocket::MPISocket(const tt::tt_metal::distributed::SocketConfig& socket_config) : socket_config_(socket_config) {}
 
+MPISocket::MPISocket(const tt::tt_metal::distributed::MeshSocket& mesh_socket) : MPISocket(mesh_socket.get_config()) {}
+
 void MPISocket::send(const ttnn::Tensor& tensor) {
     auto cpu_tensor = tensor.cpu();
     auto buffers = get_bytes_from_cpu_tensor(cpu_tensor);
