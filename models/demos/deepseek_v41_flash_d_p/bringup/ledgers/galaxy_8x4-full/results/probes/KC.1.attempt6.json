@@ -1,0 +1,88 @@
+{
+ "task": "KC.1",
+ "attempt": 6,
+ "key": "d1303696da152563",
+ "verdict": "pays",
+ "evidence": "Attempt 6 re-records attempt 5's measured probe (results/probes/KC.1.attempt5.json; owner 2026-12-22: the probe and the A/B are measured, do not measure them again). The change is unchanged since then except OT.1's packed segment-end fix (host period counts and the gather engine's derive entry: fewer rows moved for segments that end before start + chunk, no op added). Op section (mesh 8x4, TtCompressor call + served write, 150 calls, sync ms, host-bound ~1 ms): r2 -0.04..-0.09 ms a call except replay -0.01, r1 -0.06..0. Model (layers 0-20, DECODER_SKIP=decode, chunk 8192, gate packed env, one load, off/on interleaved 15 rounds, medians; off = stock compressor with COMPRESS_KV_SERVED=bfp4_rows): 4x2k@1024000 -0.76 wall / -0.86 device ms, single@131072 +0.02 / -0.11, single@1024000 -0.37 / -0.39; 0 builds, 0 nondeterministic layers.",
+ "op": [
+  {
+   "case": "c8192_r2_whole",
+   "off_ms": 1.044,
+   "on_ms": 1.0
+  },
+  {
+   "case": "c8192_r2_padded",
+   "off_ms": 1.612,
+   "on_ms": 1.519
+  },
+  {
+   "case": "c8192_r2_unaligned",
+   "off_ms": 1.226,
+   "on_ms": 1.168
+  },
+  {
+   "case": "c8192_r2_replay",
+   "off_ms": 1.82,
+   "on_ms": 1.807
+  },
+  {
+   "case": "c8192_r1_whole",
+   "off_ms": 0.974,
+   "on_ms": 0.948
+  },
+  {
+   "case": "c8192_r1_padded",
+   "off_ms": 1.222,
+   "on_ms": 1.222
+  },
+  {
+   "case": "c8192_r1_unaligned",
+   "off_ms": 1.107,
+   "on_ms": 1.046
+  },
+  {
+   "case": "c8192_r1_replay",
+   "off_ms": 1.678,
+   "on_ms": 1.618
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k|1024000",
+   "off": {
+    "wall_ms": 101.17,
+    "device_ms": 99.01
+   },
+   "on": {
+    "wall_ms": 100.42,
+    "device_ms": 98.16
+   }
+  },
+  {
+   "cell": "single|131072",
+   "off": {
+    "wall_ms": 82.5,
+    "device_ms": 80.78
+   },
+   "on": {
+    "wall_ms": 82.52,
+    "device_ms": 80.67
+   }
+  },
+  {
+   "cell": "single|1024000",
+   "off": {
+    "wall_ms": 96.25,
+    "device_ms": 94.1
+   },
+   "on": {
+    "wall_ms": 95.88,
+    "device_ms": 93.72
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py"
+ ],
+ "written": "2026-12-22T03:48:54"
+}

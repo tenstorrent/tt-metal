@@ -1,0 +1,105 @@
+{
+ "metrics": {
+  "compressor_fused_calls_test_compress_kv_served": {
+   "t": "2026-12-22T00:43:32",
+   "value": 4
+  },
+  "compressor_fused_records_served_test_compress_kv_served": {
+   "t": "2026-12-22T00:43:32",
+   "value": 2
+  },
+  "determinism_chunk_max_abs_diff_code_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunk_max_abs_diff_novel_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": [
+    0.0,
+    0.0,
+    0.0,
+    0.0
+   ]
+  },
+  "determinism_chunks_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 4
+  },
+  "determinism_elements_differ_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 0
+  },
+  "determinism_max_abs_diff_code_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_novel_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 0.0
+  },
+  "determinism_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 0.0
+  },
+  "determinism_rows_code_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_rows_novel_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": [
+    0,
+    0,
+    0,
+    0
+   ]
+  },
+  "determinism_runs_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 3
+  },
+  "determinism_s_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 96.8
+  },
+  "determinism_state_max_abs_diff_tagentic_cc": {
+   "t": "2026-12-22T00:43:17",
+   "value": 0.0
+  },
+  "gate_model_loads": {
+   "t": "2026-12-22T00:44:53",
+   "value": 1
+  },
+  "lgp_prefix_load_seconds_tagentic_cc": {
+   "t": "2026-12-22T00:44:21",
+   "value": 6.45
+  },
+  "model_load_s_tagentic_cc": {
+   "t": "2026-12-22T00:44:15",
+   "value": 236.9
+  },
+  "model_loads_tagentic_cc": {
+   "by": "OT.1#test_determinism.0",
+   "ns": 1797900099559893268,
+   "pid": 4052788,
+   "t": "2026-12-22T00:41:39",
+   "total": 1,
+   "value": 1
+  },
+  "model_shared_tagentic_cc": {
+   "t": "2026-12-22T00:44:15",
+   "value": 1
+  }
+ },
+ "task": "OT.1"
+}

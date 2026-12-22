@@ -1,0 +1,134 @@
+{
+ "task": "MW.1",
+ "attempt": 1,
+ "key": "816d0b2ee94e3ed3",
+ "verdict": "pays",
+ "evidence": "Op level (tests/perf/test_mw1_probe.py, one load, 8x4, held plain TtIndexer, median of 7 sync walls a call; off = INDEXER_BLOCK_TOPK=fbm: score with block_max_compute + block_max_bf16 + chain; on = chain: score with main's block_max_output through MW.1's batched writer + the same chain): score+maxima+block top-k at parity at every DS41 shape (131k ring/single/4x2k +0.008/-0.007/-0.050 ms, 1M +0.013/-0.019/+0.007 ms a call); main's score with maxima 6.40-6.55 -> 5.77-5.94 ms at 1M (IX.4 DS41-568 gap closed), 1.10-1.16 -> 1.00-1.08 at 131k; maxima bytes identical to fbm's on every chip (0 entries differ), block top-k sha identical, 0 non-tie ids. Model level (tests/perf/test_mw1_model_probe.py, layers 0-2, one load, median of 6): 8 cells summed wall 160.14 -> 159.21 ms, device 157.69 -> 156.86 ms; every layer output byte-identical, 0 builds after warm-up. Makes main's maxima the default and lets block_max_compute / block_max_bf16 go.",
+ "op": [
+  {
+   "case": "ring 131072 score+maxima+topk",
+   "off_ms": 1.5157,
+   "on_ms": 1.5233
+  },
+  {
+   "case": "single 131072",
+   "off_ms": 1.6053,
+   "on_ms": 1.5987
+  },
+  {
+   "case": "4x2k 131072",
+   "off_ms": 1.6481,
+   "on_ms": 1.5976
+  },
+  {
+   "case": "ring 1024000",
+   "off_ms": 6.5787,
+   "on_ms": 6.5913
+  },
+  {
+   "case": "single 1024000",
+   "off_ms": 6.4377,
+   "on_ms": 6.4192
+  },
+  {
+   "case": "4x2k 1024000",
+   "off_ms": 6.4219,
+   "on_ms": 6.4285
+  }
+ ],
+ "model": [
+  {
+   "cell": "steady 4x2k 1024000",
+   "off": {
+    "wall_ms": 25.41,
+    "device_ms": 25.01
+   },
+   "on": {
+    "wall_ms": 25.35,
+    "device_ms": 24.95
+   }
+  },
+  {
+   "cell": "resumed 4x2k 1024000",
+   "off": {
+    "wall_ms": 24.43,
+    "device_ms": 24.07
+   },
+   "on": {
+    "wall_ms": 24.25,
+    "device_ms": 23.87
+   }
+  },
+  {
+   "cell": "steady 1x8k 1024000",
+   "off": {
+    "wall_ms": 21.93,
+    "device_ms": 21.61
+   },
+   "on": {
+    "wall_ms": 21.95,
+    "device_ms": 21.6
+   }
+  },
+  {
+   "cell": "resumed 1x8k 1024000",
+   "off": {
+    "wall_ms": 21.52,
+    "device_ms": 21.15
+   },
+   "on": {
+    "wall_ms": 21.51,
+    "device_ms": 21.14
+   }
+  },
+  {
+   "cell": "steady 4x2k 131072",
+   "off": {
+    "wall_ms": 17.92,
+    "device_ms": 17.67
+   },
+   "on": {
+    "wall_ms": 17.95,
+    "device_ms": 17.78
+   }
+  },
+  {
+   "cell": "resumed 4x2k 131072",
+   "off": {
+    "wall_ms": 17.03,
+    "device_ms": 16.76
+   },
+   "on": {
+    "wall_ms": 16.7,
+    "device_ms": 16.45
+   }
+  },
+  {
+   "cell": "steady 1x8k 131072",
+   "off": {
+    "wall_ms": 15.22,
+    "device_ms": 14.99
+   },
+   "on": {
+    "wall_ms": 15.22,
+    "device_ms": 15.0
+   }
+  },
+  {
+   "cell": "resumed 1x8k 131072",
+   "off": {
+    "wall_ms": 16.68,
+    "device_ms": 16.43
+   },
+   "on": {
+    "wall_ms": 16.28,
+    "device_ms": 16.07
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_probe.py"
+ ],
+ "written": "2026-12-15T06:58:18",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/MW.1_report.md"
+}

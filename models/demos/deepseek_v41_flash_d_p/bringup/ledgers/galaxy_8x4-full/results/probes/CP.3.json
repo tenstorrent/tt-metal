@@ -1,0 +1,63 @@
+{
+ "task": "CP.3",
+ "attempt": 1,
+ "key": "b9c49a797d620267",
+ "verdict": "pays",
+ "evidence": "New code, one 21-layer load (layers 0-20, DECODER_SKIP=decode, gate packed env), fresh traffic, steady, paired rounds (12-24), 0 program builds, 0 wrong plans (each chunk asserted the plan gather_engine.pick gives). off = the basic plan (what the band runs without long hiding: GATHER_ENGINE_RULE=longest), on = the CP.3 rule (count). 4x2k@262144: rule takes the engine, wall -1.72 ms (1/12 rounds slower), device -1.80, exposed gathers 2.99 -> 0.71. 8x1k@262144: engine, wall -0.73 (7/24, IQR 5.2), device -0.83, exposed 3.03 -> 1.85. 4x2k_n1@262144 (one long among short): the rule keeps basic (null A/B +0.23, noise). Against the committed code (PB.6L long hiding in 221184..393215, deleted here), CP.2's same-session paired medians on the unchanged plans: 4x2k 262144 long -0.89 vs engine -1.30 (-0.41), 8x1k 262144 long -0.58 vs engine -0.95 (-0.37), 4x2k_n1 long +0.70 vs basic (-0.70), 8x1k_n1 +0.90 (-0.90), 8x1k_n2 +0.55 (-0.55): every cell of the band equal or faster, the rest of the ladder unchanged (same plan as before).",
+ "op": [
+  {
+   "case": "exposed history gathers 4x2k@262144 (basic -> rule=engine)",
+   "off_ms": 2.985,
+   "on_ms": 0.708
+  },
+  {
+   "case": "exposed history gathers 8x1k@262144 (basic -> rule=engine)",
+   "off_ms": 3.03,
+   "on_ms": 1.846
+  },
+  {
+   "case": "exposed history gathers 4x2k_n1@262144 (basic -> rule=basic)",
+   "off_ms": 1.781,
+   "on_ms": 1.882
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k p262144 steady",
+   "off": {
+    "wall_ms": 91.325,
+    "device_ms": 82.696
+   },
+   "on": {
+    "wall_ms": 89.695,
+    "device_ms": 80.892
+   }
+  },
+  {
+   "cell": "8x1k p262144 steady",
+   "off": {
+    "wall_ms": 92.555,
+    "device_ms": 82.631
+   },
+   "on": {
+    "wall_ms": 91.905,
+    "device_ms": 81.803
+   }
+  },
+  {
+   "cell": "4x2k_n1 p262144 steady",
+   "off": {
+    "wall_ms": 88.365,
+    "device_ms": 80.966
+   },
+   "on": {
+    "wall_ms": 88.755,
+    "device_ms": 79.134
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_gather_cutoff_probe.py"
+ ],
+ "written": "2026-12-15T19:12:19"
+}

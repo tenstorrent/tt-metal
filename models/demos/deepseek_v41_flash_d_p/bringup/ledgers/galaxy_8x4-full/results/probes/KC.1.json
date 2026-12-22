@@ -1,0 +1,89 @@
+{
+ "task": "KC.1",
+ "attempt": 8,
+ "key": "d1303696da152563",
+ "verdict": "pays",
+ "evidence": "Overseer 2026-12-22: attempt 5's probe (probes/KC.1.attempt5.json, one load, 15 interleaved rounds), its numbers copied as they are for attempt 8, no new run: the fused op path is unchanged since (attempts 6-8 added the packed segment-end fix, bytes identical away from a slot's capacity, and test changes). Owner rule: never re-measure what is measured on the same code.",
+ "op": [
+  {
+   "case": "c8192_r2_whole",
+   "off_ms": 1.044,
+   "on_ms": 1.0
+  },
+  {
+   "case": "c8192_r2_padded",
+   "off_ms": 1.612,
+   "on_ms": 1.519
+  },
+  {
+   "case": "c8192_r2_unaligned",
+   "off_ms": 1.226,
+   "on_ms": 1.168
+  },
+  {
+   "case": "c8192_r2_replay",
+   "off_ms": 1.82,
+   "on_ms": 1.807
+  },
+  {
+   "case": "c8192_r1_whole",
+   "off_ms": 0.974,
+   "on_ms": 0.948
+  },
+  {
+   "case": "c8192_r1_padded",
+   "off_ms": 1.222,
+   "on_ms": 1.222
+  },
+  {
+   "case": "c8192_r1_unaligned",
+   "off_ms": 1.107,
+   "on_ms": 1.046
+  },
+  {
+   "case": "c8192_r1_replay",
+   "off_ms": 1.678,
+   "on_ms": 1.618
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k|1024000",
+   "off": {
+    "wall_ms": 101.17,
+    "device_ms": 99.01
+   },
+   "on": {
+    "wall_ms": 100.42,
+    "device_ms": 98.16
+   }
+  },
+  {
+   "cell": "single|131072",
+   "off": {
+    "wall_ms": 82.5,
+    "device_ms": 80.78
+   },
+   "on": {
+    "wall_ms": 82.52,
+    "device_ms": 80.67
+   }
+  },
+  {
+   "cell": "single|1024000",
+   "off": {
+    "wall_ms": 96.25,
+    "device_ms": 94.1
+   },
+   "on": {
+    "wall_ms": 95.88,
+    "device_ms": 93.72
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py"
+ ],
+ "written": "2026-12-22T04:54:00",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md"
+}

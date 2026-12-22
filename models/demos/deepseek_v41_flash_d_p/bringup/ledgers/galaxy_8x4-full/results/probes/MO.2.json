@@ -1,0 +1,47 @@
+{
+ "task": "MO.2",
+ "attempt": 1,
+ "key": "f6aaa69c5a840a70",
+ "verdict": "pays",
+ "evidence": "Op level (tests/perf/test_mo2_head_probe.py, mesh only, 8x4, 6208 B payload, DS41 dims, 8192 tokens, 100 calls, real-time profiler slowest chip; a C++ sync cannot switch in one process, so off = the committed fork built and run in its own process, same test): moe_head rows scatter (MOE_HEAD_ORDER source, single requests) 0.286 -> 0.273 ms (-4.6 %); columns scatter + canonical sum (packed chunks) 0.264 -> 0.262 ms (-0.8 %) after a fixable cost of the port was removed (main's deferred relay finishes on the fork's columns scatter measured 0.289 ms, +9 %: turned off on that path only). Outputs and routing rows bit-identical to the committed fork, deterministic, PCC 0.99961; scatter-columns regression 0 moved rows / routing rows. Weight packing key pe43c82f09b5 unchanged (no cache rebuild). Model level (tests/perf/test_wd1_chunk_time.py, layers 0-20, the gate's packed env, 4x2k steady; off = SP.1's on-side record, the committed code, not re-measured): device 79.26 -> 79.08 (131k), 96.01 -> 95.68 (1M); plain wall medians 88.2 -> 90.5 / 104.1 -> 103.5, the 131k runs stall-heavy (86.7..121.5, q25 87.2, DS41-550 / DS41-552); 0 builds after warm-up. Pays: less device time a call on both head orders, the same bits, no launch added.",
+ "op": [
+  {
+   "case": "moe_head 8192 rows scatter (single)",
+   "off_ms": 0.286,
+   "on_ms": 0.273
+  },
+  {
+   "case": "moe_head 8192 columns scatter + canonical sum (packed 4x2k)",
+   "off_ms": 0.264,
+   "on_ms": 0.262
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k steady 131072 (layers 0-20)",
+   "off": {
+    "wall_ms": 88.2,
+    "device_ms": 79.26
+   },
+   "on": {
+    "wall_ms": 90.5,
+    "device_ms": 79.08
+   }
+  },
+  {
+   "cell": "4x2k steady 1024000 (layers 0-20)",
+   "off": {
+    "wall_ms": 104.1,
+    "device_ms": 96.01
+   },
+   "on": {
+    "wall_ms": 103.5,
+    "device_ms": 95.68
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mo2_head_probe.py"
+ ],
+ "written": "2026-12-14T20:42:49"
+}

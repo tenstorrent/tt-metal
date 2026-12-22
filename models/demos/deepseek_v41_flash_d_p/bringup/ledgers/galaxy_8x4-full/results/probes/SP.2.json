@@ -1,0 +1,99 @@
+{
+ "task": "SP.2",
+ "attempt": 1,
+ "key": "976edac193d6bfc4",
+ "verdict": "pays",
+ "evidence": "8x4, the op at DS41 shapes (64 heads x 256 queries a chip, k_chunk 128, [window 128 | top-k 512], sink, max_grid 11x10), kv_staging off = the restructured fork with main's staging unused: byte-identical to SP.1's committed outputs and its time (0.4171 / 0.4129 / 0.4092 / 0.4092 / 0.1949 vs 0.4162 / 0.4125 / 0.4109 / 0.4122 / 0.1954). On (main's sampler / planner / cost model stage the ROW_BFP4 records): synthetic random picks over a dense table get slower (+3 to +9 %, hot131k +3 %: those picks are well spread over the banks and the op per-query bound, DS41-378), but the model's REAL picks (layer 2, captured in the chunk, 4x2k lanes) fall in 8-20 distinct 1024-row blocks a chip: main's plan stages 1-8 of them (about 50 % of the picks inside) and the op is DRAM-bank bound there: alone on the captured inputs 0.6613 -> 0.5136 ms (-22 %) at 131k, 0.6617 -> 0.6232 (-6 %) at 1M; inside the real chunk (profiler section around the call) 0.5679 -> 0.4414 (-22 %) and 0.5665 -> 0.5444 (-4 %). Model level (layers 0-2, 2 changed calls a chunk, 10 paired rounds, gate packed env): paired medians on - off -0.11 ms (131k), -0.15 ms (1M), -0.05 ms (1x8k 131k), inside the 3-layer noise (+-0.8 ms round drift); every layer output byte-identical off vs on; 0 program builds after warm-up. Expected on the ladder's 19 compressed calls: ~-2.4 ms device a chunk at 131k, ~-0.4 ms at 1M.",
+ "op": [
+  {
+   "case": "c131k ROW_BFP4 random picks (synthetic)",
+   "off_ms": 0.4171,
+   "on_ms": 0.4302
+  },
+  {
+   "case": "c1m ROW_BFP4 random picks (synthetic)",
+   "off_ms": 0.4129,
+   "on_ms": 0.4463
+  },
+  {
+   "case": "lanes131k 4 lanes runtime map (synthetic)",
+   "off_ms": 0.4092,
+   "on_ms": 0.4299
+  },
+  {
+   "case": "lanes1m 4 lanes runtime map (synthetic)",
+   "off_ms": 0.4092,
+   "on_ms": 0.4454
+  },
+  {
+   "case": "win window-only BF16 (not staged)",
+   "off_ms": 0.1949,
+   "on_ms": 0.1947
+  },
+  {
+   "case": "hot131k all picks in one block (synthetic)",
+   "off_ms": 0.3997,
+   "on_ms": 0.4119
+  },
+  {
+   "case": "real picks layer 2 4x2k@131072, op alone",
+   "off_ms": 0.6613,
+   "on_ms": 0.5136
+  },
+  {
+   "case": "real picks layer 2 4x2k@1024000, op alone",
+   "off_ms": 0.6617,
+   "on_ms": 0.6232
+  },
+  {
+   "case": "real picks in the chunk 4x2k@131072 (section)",
+   "off_ms": 0.5679,
+   "on_ms": 0.4414
+  },
+  {
+   "case": "real picks in the chunk 4x2k@1024000 (section)",
+   "off_ms": 0.5665,
+   "on_ms": 0.5444
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k steady @131072 layers 0-2 (median a side)",
+   "off": {
+    "wall_ms": 16.7,
+    "device_ms": 16.51
+   },
+   "on": {
+    "wall_ms": 16.81,
+    "device_ms": 16.58
+   }
+  },
+  {
+   "cell": "4x2k steady @1024000 layers 0-2 (median a side)",
+   "off": {
+    "wall_ms": 25.2,
+    "device_ms": 24.86
+   },
+   "on": {
+    "wall_ms": 24.99,
+    "device_ms": 24.66
+   }
+  },
+  {
+   "cell": "1x8k steady @131072 layers 0-2 (median a side)",
+   "off": {
+    "wall_ms": 15.89,
+    "device_ms": 15.62
+   },
+   "on": {
+    "wall_ms": 15.81,
+    "device_ms": 15.55
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sp2_model_probe.py"
+ ],
+ "written": "2026-12-14T22:19:20",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/SP.2_report.md"
+}

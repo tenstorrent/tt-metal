@@ -1,0 +1,62 @@
+{
+ "task": "SP.1",
+ "attempt": 1,
+ "key": "3f0b6a0684dbfd71",
+ "verdict": "pays",
+ "evidence": "Op level (tests/perf/test_sp1_sdpa_probe.py, mesh only, 8x4, 64 heads x 256 queries a chip, [window 128 | top-k 512], sink, max_grid 11x10, the model's attention config; a C++ change cannot switch in one process, so off = the committed fork built and run in its own process, same file): every case's output bit-identical to the committed fork; compressed-layer ROW_BFP4 + bf16 window -3.1 to -4.1 % a call (131k 0.4295 -> 0.4162, 1M 0.4302 -> 0.4125, kv_lanes 4 lanes runtime map 0.4249 -> 0.4109 / 0.4259 -> 0.4122), window-only BF16 0.1984 -> 0.1954; rel L2 vs float32 unchanged (0.017 / 0.024). All picks inside one 1024-row block (hot131k, the best case for main's KV staging) 0.4012 vs 0.4162 random: staging could save at most ~3.6 % before its copy, so the row records keep the plain gathers. Model level (tests/perf/test_wd1_chunk_time.py, layers 0-20, the gate's packed env, 4x2k steady, both sides measured in this task): device 79.28 -> 79.26 (131k), 96.69 -> 96.01 (1M); plain wall 87.8 -> 88.2, 104.1 -> 104.1 (flat, within noise; expected ~-0.3 ms device on 21 layers); 0 builds after warm-up. Pays by construction: the same outputs, less device time a call, no launch added.",
+ "op": [
+  {
+   "case": "ROW_BFP4+window 131k (1x8k shape)",
+   "off_ms": 0.4295,
+   "on_ms": 0.4162
+  },
+  {
+   "case": "ROW_BFP4+window 1M",
+   "off_ms": 0.4302,
+   "on_ms": 0.4125
+  },
+  {
+   "case": "kv_lanes 4x2k 131k",
+   "off_ms": 0.4249,
+   "on_ms": 0.4109
+  },
+  {
+   "case": "kv_lanes 4x2k 1M",
+   "off_ms": 0.4259,
+   "on_ms": 0.4122
+  },
+  {
+   "case": "window-only BF16 TOPK 128",
+   "off_ms": 0.1984,
+   "on_ms": 0.1954
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k steady 131072 (layers 0-20)",
+   "off": {
+    "wall_ms": 87.8,
+    "device_ms": 79.28
+   },
+   "on": {
+    "wall_ms": 88.2,
+    "device_ms": 79.26
+   }
+  },
+  {
+   "cell": "4x2k steady 1024000 (layers 0-20)",
+   "off": {
+    "wall_ms": 104.1,
+    "device_ms": 96.69
+   },
+   "on": {
+    "wall_ms": 104.1,
+    "device_ms": 96.01
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_sp1_sdpa_probe.py"
+ ],
+ "written": "2026-12-14T19:11:32"
+}

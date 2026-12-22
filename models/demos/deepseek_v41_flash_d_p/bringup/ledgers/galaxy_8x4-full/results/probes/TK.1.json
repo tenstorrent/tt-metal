@@ -1,0 +1,134 @@
+{
+ "task": "TK.1",
+ "attempt": 1,
+ "key": "c1370ea57ea38494",
+ "verdict": "pays",
+ "evidence": "Op level (tests/perf/test_mw1_probe.py MW1_MODES=chain,two_level, one load, 8x4, held plain TtIndexer, median of 7 sync walls a call; off = chain: top-512 of main's maxima + block_gather + top-512 + block_keys; on = two_level narrowed: one topk_large_indices with block_max_tensor, k 512 at K' 512, 512 blocks / 16384 candidates): block top-k 131k ring/single/4x2k 0.513/0.521/0.518 -> 0.242/0.241/0.243 ms, 1M 0.647/0.650/0.655 -> 0.441/0.439/0.449 ms a call; ids beyond ties vs the plain top-k 0 on both sides (every form, both positions), maxima bytes the same. Model level (tests/perf/test_mw1_model_probe.py MW1M_SIDES=chain,two_level, layers 0-2, the gate's packed env, one load, median of 6): 1M cells wall -0.17..-0.64 ms, device -0.17..-0.68 ms a chunk; 131k cells (below the block path's threshold, same programs) within noise; 8 cells summed wall 162.02 -> 160.42, device 159.66 -> 157.97 ms; 0 builds after warm-up; layer 2 at 1M differs at score ties only (as IX.4's two_level). Parity or faster at every shape: two_level becomes the default, the chain is deleted.",
+ "op": [
+  {
+   "case": "block top-k ring 131072",
+   "off_ms": 0.5129,
+   "on_ms": 0.2417
+  },
+  {
+   "case": "block top-k single 131072",
+   "off_ms": 0.521,
+   "on_ms": 0.2405
+  },
+  {
+   "case": "block top-k 4x2k 131072",
+   "off_ms": 0.5184,
+   "on_ms": 0.2429
+  },
+  {
+   "case": "block top-k ring 1024000",
+   "off_ms": 0.6466,
+   "on_ms": 0.4405
+  },
+  {
+   "case": "block top-k single 1024000",
+   "off_ms": 0.6495,
+   "on_ms": 0.4388
+  },
+  {
+   "case": "block top-k 4x2k 1024000",
+   "off_ms": 0.6553,
+   "on_ms": 0.4491
+  }
+ ],
+ "model": [
+  {
+   "cell": "steady 4x2k 1024000",
+   "off": {
+    "wall_ms": 25.303,
+    "device_ms": 24.946
+   },
+   "on": {
+    "wall_ms": 25.054,
+    "device_ms": 24.69
+   }
+  },
+  {
+   "cell": "resumed 4x2k 1024000",
+   "off": {
+    "wall_ms": 24.248,
+    "device_ms": 23.855
+   },
+   "on": {
+    "wall_ms": 24.079,
+    "device_ms": 23.684
+   }
+  },
+  {
+   "cell": "steady 1x8k 1024000",
+   "off": {
+    "wall_ms": 22.059,
+    "device_ms": 21.738
+   },
+   "on": {
+    "wall_ms": 21.422,
+    "device_ms": 21.06
+   }
+  },
+  {
+   "cell": "resumed 1x8k 1024000",
+   "off": {
+    "wall_ms": 22.21,
+    "device_ms": 21.866
+   },
+   "on": {
+    "wall_ms": 21.663,
+    "device_ms": 21.282
+   }
+  },
+  {
+   "cell": "steady 4x2k 131072",
+   "off": {
+    "wall_ms": 17.758,
+    "device_ms": 17.506
+   },
+   "on": {
+    "wall_ms": 18.051,
+    "device_ms": 17.84
+   }
+  },
+  {
+   "cell": "resumed 4x2k 131072",
+   "off": {
+    "wall_ms": 17.704,
+    "device_ms": 17.502
+   },
+   "on": {
+    "wall_ms": 17.467,
+    "device_ms": 17.239
+   }
+  },
+  {
+   "cell": "steady 1x8k 131072",
+   "off": {
+    "wall_ms": 15.949,
+    "device_ms": 15.723
+   },
+   "on": {
+    "wall_ms": 16.04,
+    "device_ms": 15.764
+   }
+  },
+  {
+   "cell": "resumed 1x8k 131072",
+   "off": {
+    "wall_ms": 16.786,
+    "device_ms": 16.522
+   },
+   "on": {
+    "wall_ms": 16.647,
+    "device_ms": 16.414
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_probe.py",
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_mw1_model_probe.py"
+ ],
+ "written": "2026-12-15T11:53:46"
+}

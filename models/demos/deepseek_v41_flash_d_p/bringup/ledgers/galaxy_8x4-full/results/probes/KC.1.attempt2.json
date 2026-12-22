@@ -1,0 +1,89 @@
+{
+ "task": "KC.1",
+ "attempt": 2,
+ "key": "b032fd82712722e7",
+ "verdict": "pays",
+ "evidence": "Op section (TtCompressor call + served write, mesh 8x4, loop of 20 calls, host-bound): a whole chunk saves 0.26-0.39 ms a call (records path: the op replaces pool + norm + rope + SP gather + embedding + ckv_bfp4); a padded chunk is ~0 (latent path: stock rope + pack still run; one r1 outlier -0.41). On vs the fp32 CPU reference equals off (ckv 0.1193 = bfp4 floor, k 0.0264 = fp8 keys); deterministic. Model (layers 0-20, DECODER_SKIP=decode, chunk 8192, the gate's packed env, one load, off/on interleaved 5 rounds; RG.1's single-round A was within cross-load noise, so A re-measured in the same load for these 3 cells, OV-163): single@131072 -0.86 sync / -0.78 device ms, 4x2k@1024000 -0.43 / -0.53, single@1024000 -0.94 / -1.16; 0 nondeterministic layers, 0 builds, every on cell reached the op (whole chunks served its records, packed / 5k took the latent path). ~1% a chunk.",
+ "op": [
+  {
+   "case": "c8192_r2_whole",
+   "off_ms": 1.197,
+   "on_ms": 0.805
+  },
+  {
+   "case": "c8192_r1_whole",
+   "off_ms": 0.99,
+   "on_ms": 0.728
+  },
+  {
+   "case": "c8192_r2_padded",
+   "off_ms": 1.554,
+   "on_ms": 1.56
+  },
+  {
+   "case": "c8192_r1_padded",
+   "off_ms": 1.263,
+   "on_ms": 1.677
+  },
+  {
+   "case": "c5120_r2_whole",
+   "off_ms": 1.153,
+   "on_ms": 0.793
+  },
+  {
+   "case": "c5120_r1_whole",
+   "off_ms": 1.003,
+   "on_ms": 0.749
+  },
+  {
+   "case": "c5120_r2_padded",
+   "off_ms": 1.543,
+   "on_ms": 1.576
+  },
+  {
+   "case": "c5120_r1_padded",
+   "off_ms": 1.272,
+   "on_ms": 1.307
+  }
+ ],
+ "model": [
+  {
+   "cell": "single|131072",
+   "off": {
+    "wall_ms": 83.08,
+    "device_ms": 81.7
+   },
+   "on": {
+    "wall_ms": 82.22,
+    "device_ms": 80.92
+   }
+  },
+  {
+   "cell": "4x2k|1024000",
+   "off": {
+    "wall_ms": 104.59,
+    "device_ms": 103.04
+   },
+   "on": {
+    "wall_ms": 104.17,
+    "device_ms": 102.51
+   }
+  },
+  {
+   "cell": "single|1024000",
+   "off": {
+    "wall_ms": 97.97,
+    "device_ms": 96.36
+   },
+   "on": {
+    "wall_ms": 97.04,
+    "device_ms": 95.2
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py"
+ ],
+ "written": "2026-12-21T13:23:48",
+ "report": "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/KC.1_report.md"
+}

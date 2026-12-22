@@ -1,0 +1,89 @@
+{
+ "task": "KC.1",
+ "attempt": 4,
+ "key": "b032fd82712722e7",
+ "verdict": "pays",
+ "evidence": "Attempt 4 (on PW.1: the op's records replace the encode on every served write; padded / replay / packed zero p rows first, the op takes one valid). Op section (mesh 8x4, TtCompressor call + served write, 150-call loop, host-bound ~1 ms, sync ms): r2 saves 0.03-0.07 ms a call on every write path, r1 -0.03..+0.01 (the op replaces norm + rope + encode only; the host cost of the section hides its device saving). On vs fp32 CPU ref = off (ckv 0.1193 bfp4 floor, k 0.0264), rows outside each write byte-equal, deterministic. Model (layers 0-20, DECODER_SKIP=decode, chunk 8192, gate packed env, one load, off/on interleaved 15 rounds, medians): 4x2k@1024000 -0.13 wall / -0.14 device ms, single@131072 -0.33 / -0.22, single@1024000 -0.55 / -0.69; 0 builds, 0 nondeterministic layers, every on cell reached the op and served its records (4x2k: 8 calls 8 masked 8 served). A 5-round run of the same cells was inside its noise (+-1 ms a round). Small: 0.1-0.7 % a chunk.",
+ "op": [
+  {
+   "case": "c8192_r2_whole",
+   "off_ms": 1.043,
+   "on_ms": 1.002
+  },
+  {
+   "case": "c8192_r2_padded",
+   "off_ms": 1.37,
+   "on_ms": 1.338
+  },
+  {
+   "case": "c8192_r2_unaligned",
+   "off_ms": 1.177,
+   "on_ms": 1.144
+  },
+  {
+   "case": "c8192_r2_replay",
+   "off_ms": 1.856,
+   "on_ms": 1.782
+  },
+  {
+   "case": "c8192_r1_whole",
+   "off_ms": 0.926,
+   "on_ms": 0.955
+  },
+  {
+   "case": "c8192_r1_padded",
+   "off_ms": 1.217,
+   "on_ms": 1.215
+  },
+  {
+   "case": "c8192_r1_unaligned",
+   "off_ms": 1.066,
+   "on_ms": 1.081
+  },
+  {
+   "case": "c8192_r1_replay",
+   "off_ms": 1.669,
+   "on_ms": 1.663
+  }
+ ],
+ "model": [
+  {
+   "cell": "4x2k|1024000",
+   "off": {
+    "wall_ms": 102.611,
+    "device_ms": 101.105
+   },
+   "on": {
+    "wall_ms": 102.481,
+    "device_ms": 100.963
+   }
+  },
+  {
+   "cell": "single|131072",
+   "off": {
+    "wall_ms": 82.526,
+    "device_ms": 81.171
+   },
+   "on": {
+    "wall_ms": 82.201,
+    "device_ms": 80.953
+   }
+  },
+  {
+   "cell": "single|1024000",
+   "off": {
+    "wall_ms": 97.743,
+    "device_ms": 96.056
+   },
+   "on": {
+    "wall_ms": 97.189,
+    "device_ms": 95.37
+   }
+  }
+ ],
+ "tests": [
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_op_probe.py",
+  "models/demos/deepseek_v41_flash_d_p/tests/perf/test_kc1_model_probe.py"
+ ],
+ "written": "2026-12-21T15:15:09"
+}
