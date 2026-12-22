@@ -62,12 +62,13 @@ struct packet_header_type_list;
 // Produces a TypeList of all the packet header types that fabric can pick for a run.
 // For example: if PKT_HDR_1D_EXTENSION_WORDS is {1, 2} and PKT_HDR_2D_ROUTE_BUFFER_SIZES is {3},
 // the type list would be
-// TypeList<LowLatencyPacketHeaderT<1>, LowLatencyPacketHeaderT<2>, HybridMeshPacketHeaderT<3>>.
+// TypeList<LowLatencyPacketHeaderT<1>, LowLatencyPacketHeaderT<2>, HybridMeshPacketHeaderT<3>, AllToAllPacketHeader>.
 template <std::size_t... I, std::size_t... J>
 struct packet_header_type_list<std::index_sequence<I...>, std::index_sequence<J...>> {
     using type = TypeList<
         LowLatencyPacketHeaderT<PKT_HDR_1D_EXTENSION_WORDS[I]>...,
-        HybridMeshPacketHeaderT<PKT_HDR_2D_ROUTE_BUFFER_SIZES[J]>...>;
+        HybridMeshPacketHeaderT<PKT_HDR_2D_ROUTE_BUFFER_SIZES[J]>...,
+        AllToAllPacketHeader>;
 };
 
 }  // namespace detail

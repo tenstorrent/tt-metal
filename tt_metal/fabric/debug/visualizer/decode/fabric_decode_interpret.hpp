@@ -379,6 +379,16 @@ struct Interpreter<HybridMeshPacketHeaderT<RouteBufferSize>> {
     }
 };
 
+// The all-to-all header: its shared members and its command. It has no route: an all-to-all write goes straight to its
+// destination, through no router.
+template <>
+struct Interpreter<AllToAllPacketHeader> {
+    using Output = PacketHeaderView;
+    static Output interpret(const AllToAllPacketHeader& value, const ValueContext& context) {
+        return detail::make_slot_view(value, context);
+    }
+};
+
 namespace detail {
 
 template <typename... Ts>
