@@ -199,7 +199,7 @@ def build_rollout_batch_source(
     match config.rollout_backend:
         case "ttml_in_process_sync":
             return InProcessRolloutBatchSource(sampler=sampler, **common)
-        case "ttt_remote_sync":
+        case "ttt_remote_sync" | "http_remote_sync":
             from .remote_rollout.sync_remote_rollout_batch_source import SyncRemoteRolloutBatchSource
 
             return SyncRemoteRolloutBatchSource(client=client, weight_sync_every=config.weight_sync_every, **common)
