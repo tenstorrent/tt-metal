@@ -539,7 +539,7 @@ class DSV41Layer:
                 if part is None:
                     part = tp.forward(h)
                 if (
-                    8 < int(h.shape[2]) <= 16
+                    8 < int(h.shape[2]) <= (24 if os.environ.get("DSV41_RFL_DSPO24", "0") == "1" else 16)
                     and forced_routing is None
                     and hasattr(self.moe, "decode")
                     and getattr(self.moe, "gate", None) is not None

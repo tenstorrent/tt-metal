@@ -359,7 +359,10 @@ class DSV41Gate(TTMoEGate):
         outs = self.__dict__.pop("_fzt_outs", None)
         dspo = self.__dict__.pop("_fzt_dspo", None)
         # DSV41_RFL_RPF24: T 17..24 take the prefetched path too (rpf24_job), chained split-K as the stock T > 16 call
-        t24 = T > 16 and os.environ.get("DSV41_RFL_RPF24", "0") == "1"
+        # DSV41_RFL_DSPO24 (default off, with DSV41_FZTAIL_DSPO): T 17..24 merge the MoE dispatch into this program as at T 9..16
+        t24 = T > 16 and (
+            os.environ.get("DSV41_RFL_RPF24", "0") == "1" or os.environ.get("DSV41_RFL_DSPO24", "0") == "1"
+        )
         if (outs is not None or dspo is not None) and (T <= 16 or t24):
             # DSV41_FZTAIL_RPFS: the attention-side call_post prefetched this router's weights into L1 on the 'wide' cores
             # (tt/kft_fpf.py); same program on those cores, weights read locally: bit-identical.
