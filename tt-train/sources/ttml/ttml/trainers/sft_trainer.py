@@ -31,6 +31,12 @@ from ttml.datasets import Batch, TTMLDataloader
 from ttml.trainers.callback import TrainerCallback
 
 
+def _shards_per_dim(param) -> list[int]:
+    """How many shards each dim of ``param`` is split into across the mesh."""
+    global_shape = ttml.Sharding.from_tensor(param).global_shape
+    return [whole // local for whole, local in zip(global_shape, param.shape())]
+
+
 @dataclass
 class SFTConfig:
     """Configuration for :class:`SFTTrainer`.
@@ -425,7 +431,8 @@ class SFTTrainer:
         """Persist a checkpoint via ``checkpoint_saver`` (or the default).
 
         The default saver stores ``{step, model_state}`` (each model parameter
-        gathered to its full array by its topology label, as FLOAT32).  When
+        gathered to its full array by its topology label, as FLOAT32) plus
+        ``shards``, the number of shards per dim of each parameter.  When
         ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
         tokenizers, configs, RNG state, etc.
@@ -448,6 +455,7 @@ class SFTTrainer:
             return
 
         state = {}
+        shards = {}
         for name, param in self.model.parameters().items():
             tensor = param.tensor if hasattr(param, "tensor") else param
             # Gather by the parameter's own topology label: replicated axes keep one copy and a
@@ -455,9 +463,10 @@ class SFTTrainer:
             # refuses a label whose replicas differ, instead of saving one device's shard.
             gathered = ttml.Sharding.from_tensor(tensor).gather(tensor, verify_replicas=True)
             state[name] = np.asarray(gathered, dtype=np.float32)
+            shards[name] = _shards_per_dim(tensor)
 
         with open(path, "wb") as f:
-            pickle.dump({"step": self.step, "model_state": state}, f)
+            pickle.dump({"step": self.step, "model_state": state, "shards": shards}, f)
 
     def load_checkpoint(self, path: str) -> int:
         """Restore training state from a checkpoint and advance ``self.step``.
@@ -465,7 +474,10 @@ class SFTTrainer:
         Delegates to ``checkpoint_loader`` if one was supplied; otherwise reads
         the default ``{step, model_state}`` format and loads parameters with
         ``ttml.autograd.assign_numpy``, in the dtype each is stored in.  Returns
-        the step the checkpoint was taken at.
+        the step the checkpoint was taken at.  A checkpoint whose parameters
+        were sharded differently from the live ones is refused: fused weights
+        such as Llama's ``qkv_linear`` change row order with the
+        tensor-parallel size.
         Call before :meth:`train` — the loop iterates from ``self.step`` to
         ``cfg.max_steps`` so resume picks up exactly where the run stopped.
         """
@@ -480,12 +492,19 @@ class SFTTrainer:
         model_state = ckpt["model_state"]
 
         params = self.model.parameters()
-        for name, arr in model_state.items():
-            if name not in params:
-                continue
+        names = [name for name in model_state if name in params]
+        saved_shards = ckpt.get("shards")  # absent from checkpoints written before it was recorded
+        if saved_shards is not None:
+            mismatched = [name for name in names if saved_shards[name] != _shards_per_dim(params[name])]
+            if mismatched:
+                raise ValueError(
+                    f"{path} was saved with a different tensor-parallel layout for {mismatched}; "
+                    "load it with the tensor-parallel size it was saved with"
+                )
+        for name in names:
             param = params[name]
-            mapper = ttml.Sharding.from_tensor(param).derive_mapper()
-            ttml.autograd.assign_numpy(param, arr, mapper=mapper)
+            mapper = None if saved_shards is None else ttml.Sharding.from_tensor(param).derive_mapper()
+            ttml.autograd.assign_numpy(param, model_state[name], mapper=mapper)
 
         self.step = step
         return step

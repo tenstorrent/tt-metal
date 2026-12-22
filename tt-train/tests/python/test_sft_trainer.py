@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Smoke tests for ttml.datasets and ttml.trainers (no device required)."""
+"""Smoke tests for ttml.datasets and ttml.trainers (only the checkpoint round trip needs a device)."""
 
 import pickle
 from types import SimpleNamespace
@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 import ttml
+import ttnn
 
 from ttml.datasets.dataloader import Batch, TTMLDataloader
 from ttml.datasets.hf_dataloader import InMemoryDataloader, sft_collate_fn
@@ -366,6 +367,8 @@ def test_save_checkpoint_gathers_sharded_parameters(monkeypatch, tmp_path):
             return shard
 
     class _Sharding:
+        global_shape = list(full.shape)
+
         def gather(self, tensor, verify_replicas=False):
             assert verify_replicas
             return full
@@ -386,30 +389,71 @@ def test_save_checkpoint_gathers_sharded_parameters(monkeypatch, tmp_path):
     np.testing.assert_array_equal(ckpt["model_state"]["w"], full)
 
 
-def test_load_checkpoint_reshards_parameters_by_label(monkeypatch, tmp_path):
-    """The default loader distributes each saved array by the live parameter's label."""
+@pytest.mark.parametrize(
+    "shards, mapped, refused",
+    [([1, 1, 2], True, False), ([1, 1, 1], False, True), (None, False, False)],
+    ids=["same_layout", "other_layout", "no_recorded_layout"],
+)
+def test_load_checkpoint_checks_the_recorded_layout(monkeypatch, tmp_path, expect_error, shards, mapped, refused):
+    """A live tensor-parallel parameter takes a checkpoint of the same layout and refuses any other."""
     from ttml.trainers import SFTTrainer
 
     arr = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    ckpt = {"step": 5, "model_state": {"w": arr}}
+    if shards is not None:
+        ckpt["shards"] = {"w": shards}
     with open(tmp_path / "step_5.pkl", "wb") as f:
-        pickle.dump({"step": 5, "model_state": {"w": arr}}, f)
+        pickle.dump(ckpt, f)
     mapper = object()
     calls = []
 
     class _Sharding:
+        global_shape = [2, 3, 4]
+
         def derive_mapper(self):
             return mapper
 
     monkeypatch.setattr(ttml.Sharding, "from_tensor", classmethod(lambda cls, tensor: _Sharding()))
-    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda tensor, array, **kw: calls.append((tensor, array, kw)))
+    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda tensor, array, **kw: calls.append(kw["mapper"]))
 
-    param = object()
+    param = SimpleNamespace(shape=lambda: [2, 3, 2])
     trainer = object.__new__(SFTTrainer)
     trainer._checkpoint_loader = None
     trainer.model = SimpleNamespace(parameters=lambda: {"w": param})
     trainer.step = 0
 
-    assert trainer.load_checkpoint(str(tmp_path / "step_5.pkl")) == 5
-    assert calls[0][0] is param
-    np.testing.assert_array_equal(calls[0][1], arr)
-    assert calls[0][2].get("mapper") is mapper
+    if refused:
+        with expect_error(ValueError, "different tensor-parallel layout"):
+            trainer.load_checkpoint(str(tmp_path / "step_5.pkl"))
+        assert calls == []
+    else:
+        assert trainer.load_checkpoint(str(tmp_path / "step_5.pkl")) == 5
+        assert calls == [mapper if mapped else None]
+
+
+def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
+    """The default saver and loader restore a real parameter's values (needs a device)."""
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    monkeypatch.undo()  # this test builds a real module, so drop the device-free Tensor stub
+
+    params = ttml.modules.LinearLayer(64, 96).parameters()
+
+    def read():
+        return {name: np.asarray(param.to_numpy(ttnn.DataType.FLOAT32)) for name, param in params.items()}
+
+    trainer = object.__new__(SFTTrainer)
+    trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
+    trainer._checkpoint_saver = None
+    trainer._checkpoint_loader = None
+    trainer.model = SimpleNamespace(parameters=lambda: params)
+    trainer.step = 2
+    saved = read()
+
+    trainer._save_checkpoint()
+    for name, param in params.items():
+        ttml.autograd.assign_numpy(param, np.zeros_like(saved[name]))
+    assert trainer.load_checkpoint(str(tmp_path / "step_2.pkl")) == 2
+
+    for name, array in read().items():
+        np.testing.assert_array_equal(array, saved[name])
