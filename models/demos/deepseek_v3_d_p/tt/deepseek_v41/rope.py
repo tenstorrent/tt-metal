@@ -83,11 +83,11 @@ class TtV41RoPE:
         """Rotate adjacent pairs in the last 64 channels of [1, heads, tokens, 128 or 512]."""
         return self._rotate(x, inverse=False)
 
-    def inverse(self, x: ttnn.Tensor) -> ttnn.Tensor:
+    def inverse(self, x: ttnn.Tensor, *, memory_config: ttnn.MemoryConfig | None = None) -> ttnn.Tensor:
         """Undo the rotation before the output projection."""
-        return self._rotate(x, inverse=True)
+        return self._rotate(x, inverse=True, memory_config=memory_config)
 
-    def _rotate(self, x: ttnn.Tensor, *, inverse: bool) -> ttnn.Tensor:
+    def _rotate(self, x: ttnn.Tensor, *, inverse: bool, memory_config: ttnn.MemoryConfig | None = None) -> ttnn.Tensor:
         batch, _, rows, width = x.shape
         if batch != 1 or rows != self._rows or width not in (128, 512):
             raise ValueError(f"Expected [1, heads, {self._rows}, 128 or 512], got {x.shape}")
@@ -104,4 +104,5 @@ class TtV41RoPE:
             cluster_axis=0,
             rotary_dim=_ROTARY_DIM,
             rotary_offset=split,
+            memory_config=memory_config,
         )

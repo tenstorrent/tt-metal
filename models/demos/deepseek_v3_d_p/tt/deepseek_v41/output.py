@@ -60,13 +60,22 @@ class TtV41Output(LightweightModule):
             raise ValueError(f"Expected BF16 [1, {self.heads}, tokens, 512] SDPA output")
         rows = x.shape[2]
         tuned = rows == 160 and tuple(self.wo_a.shape) == (1, 8, 4096, 1024) and tuple(self.wo_b.shape) == (8192, 5120)
+        # Keep the two 10 MiB activation layouts and the smaller latent layouts
+        # in L1 at 160 rows. Both head concatenations inherit their input placement.
+        scratch = ttnn.L1_MEMORY_CONFIG if tuned else None
         # Treat each WO-A group as a batch so only heads within a group are joined.
-        heads = ttnn.reshape(rope.inverse(x), (self.groups, self.heads // self.groups, rows, 512))
-        grouped = ttnn.reshape(ttnn.experimental.nlp_concat_heads(heads), (1, self.groups, rows, self.wo_a.shape[-2]))
-        latent = ttnn.matmul(
-            grouped, self.wo_a, program_config=_WO_A_160 if tuned else None, compute_kernel_config=self.compute
+        x = rope.inverse(x, memory_config=scratch)
+        x = ttnn.reshape(x, (self.groups, self.heads // self.groups, rows, 512))
+        x = ttnn.experimental.nlp_concat_heads(x, runtime_rows=tuned)
+        x = ttnn.reshape(x, (1, self.groups, rows, self.wo_a.shape[-2]))
+        x = ttnn.matmul(
+            x,
+            self.wo_a,
+            program_config=_WO_A_160 if tuned else None,
+            compute_kernel_config=self.compute,
+            memory_config=scratch,
         )
-        merged = ttnn.experimental.nlp_concat_heads(latent)
+        merged = ttnn.experimental.nlp_concat_heads(x, runtime_rows=tuned)
         return ttnn.matmul(
             merged, self.wo_b, program_config=_WO_B_160 if tuned else None, compute_kernel_config=self.compute
         )
