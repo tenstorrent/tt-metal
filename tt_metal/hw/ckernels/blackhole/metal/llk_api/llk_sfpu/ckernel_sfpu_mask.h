@@ -23,9 +23,9 @@ inline void calculate_mask() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat mask = dst_reg[mask_val_idx];
-        v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0] = 0.0f; }
+        // The store steps Dest (ADDR_MOD_6: dest += 2) whatever the lane flags are, so no dst_reg++.
+        v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0].mode(ADDR_MOD_6) = 0.0f; }
         v_endif;
-        dst_reg++;
     }
 }
 
@@ -35,9 +35,9 @@ inline void calculate_int_mask() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vInt mask = dst_reg[mask_idx];
-        v_if(mask == 0) { dst_reg[0] = 0.0f; }
+        // As in calculate_mask: the store steps Dest through ADDR_MOD_6.
+        v_if(mask == 0) { dst_reg[0].mode(ADDR_MOD_6) = 0.0f; }
         v_endif;
-        dst_reg++;
     }
 }
 
@@ -50,9 +50,9 @@ inline void calculate_mask_posinf() {
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         vFloat mask = dst_reg[mask_val_idx];
-        v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0] = pos_inf; }
+        // As in calculate_mask: the store steps Dest through ADDR_MOD_6.
+        v_if(_sfpu_is_fp16_zero_(mask)) { dst_reg[0].mode(ADDR_MOD_6) = pos_inf; }
         v_endif;
-        dst_reg++;
     }
 }
 
