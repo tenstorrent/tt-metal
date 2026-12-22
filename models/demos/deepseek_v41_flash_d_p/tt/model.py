@@ -2190,6 +2190,8 @@ class TtDS41Model:
         if tail_api._sink is not None:  # pone Ph3: the tail sink reads the block input (drafter taps)
             tail_api.layer_in(i, h, start, end)
         out = self._layer(i, h, start, state, end)
+        if i == self.layers[-1]:  # (DSV41_RFP2_SNAP_ML: the chunk's collected snapshot sends, after its last layer)
+            self._snap_ml_flush()
         if self._hide_trigger is not None and i >= self._hide_trigger:  # HOST_HIDE=on (P.78): the held engram jobs
             self._submit_pending()
         return out
@@ -2229,7 +2231,92 @@ class TtDS41Model:
         ``src`` (P.43, replay128's tail): the window cache whose ring holds the rows (the tail state's)."""
         c = state.window[i]
         if c.snap is not None and self._snap:
-            c.write_snapshot(start + self.chunk if end is None else int(end), src=src)
+            pend = self._snap_ml_pending() if src is None else None
+            c.write_snapshot(start + self.chunk if end is None else int(end), src=src, collect=pend)
+
+    def _snap_ml_pending(self):
+        """DSV41_RFP2_SNAP_ML=1 (rf-pstep2, default off): the chunk's served-snapshot sends collected here and sent after the chunk's
+        last layer in one SnapshotSendML call (tt/snapshot_send_ml.py; one program instead of one a layer); None: off"""
+        if os.environ.get("DSV41_RFP2_SNAP_ML", "0") not in ("1", "check"):
+            return None
+        pend = getattr(self, "_snap_ml", None)
+        if pend is None:
+            pend = self._snap_ml = []
+        return pend
+
+    def snap_ml_check(self) -> tuple:
+        """DSV41_RFP2_SNAP_ML=check: every recorded multi-layer snapshot call's slab rows vs the stock sends' shadow, every chip, bit for
+        bit (host; after the chunk ran) -> (layers same, layers differ)"""
+        checks = self.__dict__.pop("_snap_ml_checks", [])
+        same = diff = 0
+        for slab, sh, page0s in checks:
+            a = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(slab)]
+            b = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(sh)]
+            rows = int(slab.shape[-2])
+            for p0 in page0s:
+                bi = int(p0) // rows
+                ok = all(
+                    torch.equal(x[bi].contiguous().view(torch.int16), y[bi].contiguous().view(torch.int16))
+                    for x, y in zip(a, b)
+                )
+                same += ok
+                diff += not ok
+        return same, diff
+
+    def _snap_ml_flush(self) -> None:
+        """the collected snapshot sends: one multi-layer call per run of layers with the same slab, blocks and per-chunk words;
+        anything the multi-layer program cannot take goes layer by layer as before"""
+        pend = getattr(self, "_snap_ml", None)
+        if not pend:
+            return
+        self._snap_ml = []
+        from .snapshot_send_ml import SnapshotSendML
+
+        groups: list = []
+        for e in pend:
+            send, ring_t, slab, page0, blocks, iv = e
+            k = (id(slab), tuple(blocks), None if iv is None else (repr(iv[0]), repr(iv[1])))
+            if groups and groups[-1][0] == k:
+                groups[-1][1].append(e)
+            else:
+                groups.append((k, [e]))
+        for _, es in groups:
+            done = False
+            ml = getattr(self, "_snap_ml_send", None)
+            if len(es) > 1 and ml is None:
+                from .p_trace_set import capturing
+
+                if not capturing():  # (its semaphores and table: never born inside a trace capture)
+                    ml = self._snap_ml_send = SnapshotSendML(self.mesh, len(self.layers))
+            if len(es) > 1 and ml is not None:
+                send, _, slab, _, blocks, iv = es[0]
+                rrp, cp = (iv[0], iv[1]) if iv is not None else send.packed(blocks)
+                done = ml.call_ov([e[1] for e in es], slab, [e[3] for e in es], rrp, cp)
+            if not done:
+                for send, ring_t, slab, page0, blocks, iv in es:
+                    if iv is not None:
+                        send.call_ind(ring_t, slab, page0, iv[0], iv[1])
+                    else:
+                        send(ring_t, slab, page0, blocks)
+            elif os.environ.get("DSV41_RFP2_SNAP_ML") == "check":
+                # (the stock per-layer sends into a shadow of the slab, compared after the chunk by the wire: snap_ml_check)
+                slab = es[0][2]
+                shadows = self.__dict__.setdefault("_snap_ml_shadow", {})
+                sh = shadows.get(id(slab))
+                if sh is None:
+                    from .p_trace_set import capturing
+
+                    if capturing():
+                        continue
+                    sh = shadows[id(slab)] = ttnn.allocate_tensor_on_device(
+                        slab.shape, slab.dtype, slab.layout, self.mesh, slab.memory_config()
+                    )
+                for send, ring_t, _, page0, blocks, iv in es:
+                    if iv is not None:
+                        send.call_ind(ring_t, sh, page0, iv[0], iv[1])
+                    else:
+                        send(ring_t, sh, page0, blocks)
+                self.__dict__.setdefault("_snap_ml_checks", []).append((slab, sh, [e[3] for e in es]))
 
     def _tail_layer(self, i: int, h, start: int, state: DS41DeviceState, end: int | None) -> TailH:
         """DECODER_SKIP=replay128 (P.31), the request's last chunk [start, end). The first decoder layer (20): its KV

@@ -1290,6 +1290,16 @@ class PoneBackend:
         self.stats["host_ms_chunk"] += 1e3 * (time.perf_counter() - t0)
         if final:
             self.done[u] = self._final(u, r, bool(want_logits))
+            if (
+                os.environ.get("DSV41_RFP2_SNAP_ML") == "check"
+            ):  # (rf-pstep2: the multi-layer snapshot sends vs the stock ones)
+                same, diff = self._model_of(size).snap_ml_check()
+                self.stats["rfp2_snap_same"] = self.stats.get("rfp2_snap_same", 0) + same
+                self.stats["rfp2_snap_diff"] = self.stats.get("rfp2_snap_diff", 0) + diff
+                print(
+                    f"RFP2 snap ML check same {self.stats['rfp2_snap_same']} diff {self.stats['rfp2_snap_diff']}",
+                    flush=True,
+                )
         return ev
 
     def epre_first(self, user, tokens, lo, hi, size) -> int:

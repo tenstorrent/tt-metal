@@ -1615,7 +1615,7 @@ class TtWindowCache:
         return (self.ring.nbytes if self.ring_owned else 0) + snap + pin
 
     # ------------------------------------------------------------------ WINDOW_KV_KEEP=snapshot128 (P.42)
-    def write_snapshot(self, end: int, src: "TtWindowCache | None" = None) -> None:
+    def write_snapshot(self, end: int, src: "TtWindowCache | None" = None, collect: list | None = None) -> None:
         """The served snapshot after a chunk ending at ``end`` (device ops only; after the layer's window write, before
         its ack): position p at row p % 128 for p in [cap - 128, cap), cap = snapshot_cap(end), read from the ring
         (``_snapshot_rows``: blocks held by one chip gathered from it, so every chip holds the same bytes); rows of no
@@ -1649,7 +1649,11 @@ class TtWindowCache:
             iv = _snap_codes_ind(
                 self.mesh, self.geo, send, blocks
             )  # pone perf-trace (PONE_P_IND_FABRIC): None = direct
-            if iv is not None:
+            if (
+                collect is not None
+            ):  # (rf-pstep2 DSV41_RFP2_SNAP_ML: the model sends every layer's snapshot in one call after its last layer)
+                collect.append((send, ring.t, snap.tensor, snap.batch * snap.rows, blocks, iv))
+            elif iv is not None:
                 send.call_ind(ring.t, snap.tensor, snap.batch * snap.rows, iv[0], iv[1])
             else:
                 send(ring.t, snap.tensor, snap.batch * snap.rows, blocks)

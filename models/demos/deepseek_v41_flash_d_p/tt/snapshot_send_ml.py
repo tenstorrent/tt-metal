@@ -32,6 +32,7 @@ _HOME_ML = (
     r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 """
     + _TREE_CODE
     + r"""
@@ -45,13 +46,16 @@ constexpr auto s_args = TensorAccessorArgs<g_args.next_compile_time_args_offset(
 constexpr auto t_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
-    // [table, slab, ring0 (geometry only), mr, mc, R, C, wx, wy, sem0..3, nports, (px, py, nr, nc) x nports]
+    PP_RESOLVE_SCALARS();  // (indirect values: use_ov / rrp / codes from the chunk scalar table; empty otherwise)
+    // [table, slab, ring0 (geometry only), use_ov, rrp_ov, cp_ov, mr, mc, R, C, wx, wy, sem0..3, nports, (px, py, nr, nc) x nports]
+    // (use_ov 1: every layer's packed ring rows / codes are rrp_ov / cp_ov, not the table's: a traced chunk's per-chunk values)
     const uint32_t table = get_arg_val<uint32_t>(0);
     const uint32_t slab = get_arg_val<uint32_t>(1);
-    const uint32_t mr = get_arg_val<uint32_t>(3), mc = get_arg_val<uint32_t>(4);
-    const uint32_t R = get_arg_val<uint32_t>(5), C = get_arg_val<uint32_t>(6);
-    const uint32_t wx = get_arg_val<uint32_t>(7), wy = get_arg_val<uint32_t>(8);
-    const uint32_t nports = get_arg_val<uint32_t>(13);
+    const uint32_t use_ov = get_arg_val<uint32_t>(3), rrp_ov = get_arg_val<uint32_t>(4), cp_ov = get_arg_val<uint32_t>(5);
+    const uint32_t mr = get_arg_val<uint32_t>(6), mc = get_arg_val<uint32_t>(7);
+    const uint32_t R = get_arg_val<uint32_t>(8), C = get_arg_val<uint32_t>(9);
+    const uint32_t wx = get_arg_val<uint32_t>(10), wy = get_arg_val<uint32_t>(11);
+    const uint32_t nports = get_arg_val<uint32_t>(16);
     const uint32_t me = mr * C + mc;
     const auto S = TensorAccessor(s_args, slab, PAGE);
     const auto T = TensorAccessor(t_args, table, RW * 4);
@@ -71,7 +75,7 @@ void kernel_main() {
     for (uint32_t l = 0; l < nl; ++l) {
         volatile tt_l1_ptr uint32_t* row = tw + (1 + l) * 16;
         const auto G = TensorAccessor(g_args, row[0], PAGE);
-        const uint32_t page0 = row[1], rrp = row[2], cp = row[3];
+        const uint32_t page0 = row[1], rrp = use_ov ? rrp_ov : row[2], cp = use_ov ? cp_ov : row[3];
         uint32_t kind[NB], codes[NB];
         for (uint32_t b = 0; b < NB; ++b) {
             codes[b] = snap_code(cp, b);
@@ -104,14 +108,14 @@ void kernel_main() {
                 continue;
             }
             const uint32_t code = codes[b];
-            volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(9 + b));
+            volatile tt_l1_ptr uint32_t* arrived = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(12 + b));
             seen[b] += 1;
             noc_semaphore_wait_min(arrived, seen[b]);  // (FIFO per block: the seen[b]-th arrival is layer l's)
             for (uint32_t k = 0; k < nports; ++k) {
-                const uint32_t nr = get_arg_val<uint32_t>(16 + 4 * k), nc = get_arg_val<uint32_t>(17 + 4 * k);
+                const uint32_t nr = get_arg_val<uint32_t>(19 + 4 * k), nc = get_arg_val<uint32_t>(20 + 4 * k);
                 if (snap_child(code, mr, mc, nr, nc, R, C, wx, wy)) {
-                    const uint32_t px = get_arg_val<uint32_t>(14 + 4 * k);
-                    const uint32_t py = get_arg_val<uint32_t>(15 + 4 * k);
+                    const uint32_t px = get_arg_val<uint32_t>(17 + 4 * k);
+                    const uint32_t py = get_arg_val<uint32_t>(18 + 4 * k);
                     noc_semaphore_inc(get_noc_addr(px, py, get_semaphore(b)), 1);
                 }
             }
@@ -120,7 +124,7 @@ void kernel_main() {
     noc_async_write_barrier();
     for (uint32_t b = 0; b < NB; ++b) {
         if (seen[b]) {
-            noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(9 + b)), 0u - seen[b]);
+            noc_semaphore_inc(get_noc_addr(get_arg_val<uint32_t>(12 + b)), 0u - seen[b]);
         }
     }
     noc_async_atomic_barrier();
@@ -132,6 +136,7 @@ _PORT_ML = (
     r"""
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
+#include "ttnn/ttnn/bringup/prepared_program/device/kernels/pp_scalars.hpp"
 #include "hostdev/fabric_edm_packet_header.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_worker_adapters.hpp"
 #include "tt_metal/fabric/hw/inc/packet_header_pool.h"
@@ -151,11 +156,15 @@ constexpr auto s_args = TensorAccessorArgs<g_args.next_compile_time_args_offset(
 constexpr auto t_args = TensorAccessorArgs<s_args.next_compile_time_args_offset()>();
 
 void kernel_main() {
-    // [table, slab, ring0 (geometry only), mr, mc, R, C, wx, wy, nr, nc, sem0..3, hx, hy, mesh_id, chip_id, conn..]
+    PP_RESOLVE_SCALARS();
+    // [table, slab, ring0 (geometry only), use_ov, rrp_ov, cp_ov, mr, mc, R, C, wx, wy, nr, nc, sem0..3, hx, hy, mesh_id, chip_id, conn..]
     size_t a = 0;
     const uint32_t table = get_arg_val<uint32_t>(a++);
     const uint32_t slab = get_arg_val<uint32_t>(a++);
     a++;
+    const uint32_t use_ov = get_arg_val<uint32_t>(a++);
+    const uint32_t rrp_ov = get_arg_val<uint32_t>(a++);
+    const uint32_t cp_ov = get_arg_val<uint32_t>(a++);
     const uint32_t mr = get_arg_val<uint32_t>(a++), mc = get_arg_val<uint32_t>(a++);
     const uint32_t R = get_arg_val<uint32_t>(a++), C = get_arg_val<uint32_t>(a++);
     const uint32_t wx = get_arg_val<uint32_t>(a++), wy = get_arg_val<uint32_t>(a++);
@@ -184,7 +193,7 @@ void kernel_main() {
     noc_async_read_barrier();
     bool busy = false;  // (a port with no block this call never touches its fabric connection)
     for (uint32_t l = 0; l < nl && !busy; ++l) {
-        const uint32_t cp = tw[(1 + l) * 16 + 3];
+        const uint32_t cp = use_ov ? cp_ov : tw[(1 + l) * 16 + 3];
         for (uint32_t b = 0; b < NB; ++b) {
             const uint32_t code = snap_code(cp, b);
             busy = busy || (code != CODE_ZERO && code != CODE_LOCAL && snap_child(code, mr, mc, nr, nc, R, C, wx, wy));
@@ -206,7 +215,7 @@ void kernel_main() {
     for (uint32_t l = 0; l < nl; ++l) {
         volatile tt_l1_ptr uint32_t* row = tw + (1 + l) * 16;
         const auto G = TensorAccessor(g_args, row[0], PAGE);
-        const uint32_t page0 = row[1], rrp = row[2], cp = row[3];
+        const uint32_t page0 = row[1], rrp = use_ov ? rrp_ov : row[2], cp = use_ov ? cp_ov : row[3];
         for (uint32_t b = 0; b < NB; ++b) {
             const uint32_t code = snap_code(cp, b);
             if (code == CODE_ZERO || code == CODE_LOCAL || !snap_child(code, mr, mc, nr, nc, R, C, wx, wy)) {
@@ -277,7 +286,7 @@ class SnapshotSendML(SnapshotSend):
         acc = lambda t: list(ttnn.TensorAccessorArgs(t).get_compile_time_args())  # noqa: E731
         hct = [self.page, self.nl_max] + acc(ring) + acc(slab) + acc(self.table)
         pct = [self.page, self.k, self.nl_max] + acc(ring) + acc(slab) + acc(self.table)
-        io_head = [int(self.table.buffer_address()), int(slab.buffer_address()), int(ring.buffer_address())]
+        io_head = [int(self.table.buffer_address()), int(slab.buffer_address()), int(ring.buffer_address()), 0, 0, 0]
         node = lambda ch: self.mesh.get_fabric_node_id(ttnn.MeshCoordinate(*ch))  # noqa: E731
         dm = ttnn.DataMovementConfigDescriptor(
             processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
@@ -391,6 +400,60 @@ class SnapshotSendML(SnapshotSend):
         if pp is None:
             pp = self._ml[key] = ttnn.bringup.prepare_program(self._build_ml(ring0, slab), [self.table, slab, ring0])
         ttnn.bringup.run_prepared(pp, io)
+
+    def call_ov(self, rings, slab, page0s, rrp, cp) -> bool:
+        """P's served snapshots of many layers in one call, the 4 blocks' packed ring rows ``rrp`` and codes ``cp`` the same for every
+        layer (ints, or indirect.Ind words of the chunk scalar table: a traced chunk's per-chunk values, as SnapshotSend.call_ind). The
+        per-layer table (ring address, page0) depends only on the rings and the slab rows, so it is written once (eagerly) and kept; a
+        table first asked inside a trace capture cannot be written -> False (the caller sends layer by layer)."""
+        from .indirect import any_ind, split
+        from .p_trace_set import capturing
+
+        ring0 = rings[0]
+        g = _geom(ring0)
+        if not all(_geom(r) == g for r in rings) or len(rings) > self.nl_max:
+            return False
+        tkey = (
+            tuple(int(r.buffer_address()) for r in rings),
+            tuple(int(p) for p in page0s),
+            int(slab.buffer_address()),
+        )
+        tabs = self.__dict__.setdefault("_tabs", {})
+        tab = tabs.get(tkey)
+        if tab is None:
+            if capturing():
+                return False
+            tab = tabs[tkey] = self.new_table()
+            self.write_table(rings, page0s, [("zero", 0)] * BLOCKS, tab)
+        ind = any_ind((rrp, cp))
+        key = ("ov", ind, g, _geom(slab))
+        pp = self._ml.get(key)
+        if pp is None:
+            if capturing():
+                return False
+            md = self._build_ml(ring0, slab)
+            slots = [(k, i) for k in (0, 1) for i in (3, 4, 5)]
+            if ind:
+                from .indirect import table as scalar_table
+
+                pp = ttnn.bringup.prepare_program(
+                    md,
+                    [self.table, slab, ring0, scalar_table(self.mesh)],
+                    slots,
+                    indirect=list(range(6)),
+                    scalar_table=3,
+                )
+            else:
+                pp = ttnn.bringup.prepare_program(md, [self.table, slab, ring0], slots)
+            self._ml[key] = pp
+        if ind:
+            from .indirect import table as scalar_table
+
+            specs, affine = split([1, rrp, cp] * 2)
+            ttnn.bringup.run_prepared(pp, [tab, slab, ring0, scalar_table(self.mesh)], specs, affine=affine)
+        else:
+            ttnn.bringup.run_prepared(pp, [tab, slab, ring0], [1, int(rrp), int(cp)] * 2)
+        return True
 
 
 def _as_i32(t: torch.Tensor) -> torch.Tensor:
