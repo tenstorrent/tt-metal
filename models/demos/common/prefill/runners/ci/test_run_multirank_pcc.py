@@ -897,7 +897,7 @@ class MultirankPccHarnessTests(unittest.TestCase):
     def test_kimi_k3_1_dflash_packed_sc4_rr(self):
         for variant, n, users, probes in (
             ("dflash_packed", 2, 97, "5632,8192"),
-            ("dflash_packed4", 4, 94, "5632,1024,1536,8192"),
+            ("dflash_packed4", 4, 95, "5632,1024,1536,8192"),
         ):
             with self.subTest(variant=variant):
                 result, records = self.run_harness(

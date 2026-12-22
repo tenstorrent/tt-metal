@@ -268,7 +268,7 @@ Both manifests use 2,560 tokens per chunk and reserve one private scratch slot b
 | Manifest | Chunks per forward | Token budget | Request slots | SC4 ring/ring performance baseline |
 | --- | ---: | ---: | ---: | --- |
 | `kimi_k3_1_dflash_packed.json` | 2 | 5,120 | 97 | `sc4_rr_dflash_packed` |
-| `kimi_k3_1_dflash_packed4.json` (SC4 CI) | 4 | 10,240 | 94 | `sc4_rr_dflash_packed4` |
+| `kimi_k3_1_dflash_packed4.json` (SC4 CI) | 4 | 10,240 | 95 | `sc4_rr_dflash_packed4` |
 
 Each non-final rank forwards its accumulated FC projection in a separate D2D segment. The final
 rank slices the local sequence rows by chunk before applying RoPE and writing the drafter's
