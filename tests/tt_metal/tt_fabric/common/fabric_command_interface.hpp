@@ -53,6 +53,11 @@ public:
     // Get state of specific router
     RouterState read_router_state(const FabricNodeId& fabric_node_id, chan_id_t channel_id) const;
 
+    // Issue `router_command` to the one router on `channel_id` of `fabric_node_id` (a chip of this host). Returns once
+    // the write is issued; read_router_state shows when the router has taken it.
+    void issue_command_to_router(
+        const FabricNodeId& fabric_node_id, chan_id_t channel_id, RouterCommand router_command) const;
+
 private:
     // Helper for sending commands to all routers
     void issue_command_to_routers(RouterCommand router_command) const;
