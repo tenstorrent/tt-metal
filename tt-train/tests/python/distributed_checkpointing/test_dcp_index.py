@@ -223,16 +223,12 @@ def test_malformed_shapes_and_chunk_boxes_are_refused(field, value, message, exp
             r"fused segments \[q 32, k 16, v 8\] on dim 2 do not fit its global shape \[1, 1, 64, 16\]",
         ),
         ({"dim": 5, "names": ["q", "k", "v"], "sizes": [32, 16, 16]}, r"fused segments .* on dim 5 do not fit its"),
-        ({"dim": 2, "names": ["q", "k"], "sizes": [32, 16, 16]}, "malformed fused segments"),
-        (
-            {"dim": 2, "names": ["q", "q", "v"], "sizes": [32, 16, 16]},
-            r"malformed fused segments .*: segment names \['q', 'q', 'v'\] repeat a name",
-        ),
-        ([2, ["q", "k", "v"], [32, 16, 16]], "malformed fused segments"),
-        (None, "malformed fused segments"),
+        (None, "malformed fused segments"),  # a null is refused, not read as no segments
     ],
 )
 def test_malformed_fused_segments_are_refused(fused, message, expect_error):
+    """The index refuses segments that do not fit the entry's global shape, and wraps fused_from_json's refusals
+    (tested case by case in test_dcp_layouts.py) with the entry's key."""
     encoded = json.loads(json.dumps(_index().to_json()))
     encoded["state"]["model/Llama/blocks/0/attention/qkv_linear/weight"]["fused"] = fused
     with expect_error(CheckpointError, r"index entry 'model/Llama/blocks/0/attention/qkv_linear/weight': " + message):
