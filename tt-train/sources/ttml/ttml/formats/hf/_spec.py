@@ -25,6 +25,7 @@ from ttml.formats import (
     GroupLayout,
     Transpose,
     WeightRule,
+    reject_json_constant,
     validate_positive_int,
     validate_rules,
     validate_str_collection,
@@ -221,16 +222,12 @@ _LLAMA3_ROPE_KEYS = (
 )
 
 
-def _reject_json_constant(token: str) -> Any:
-    raise ValueError(f"config.json contains non-standard JSON constant {token!r}")
-
-
 def read_hf_config(path: str | os.PathLike) -> dict[str, Any]:
     """Read a HuggingFace ``config.json`` from *path* (a model directory or the JSON file itself)."""
     p = Path(path)
     if p.is_dir():
         p = p / "config.json"
-    data = json.loads(p.read_text(encoding="utf-8"), parse_constant=_reject_json_constant)
+    data = json.loads(p.read_text(encoding="utf-8"), parse_constant=reject_json_constant)
     if not isinstance(data, dict):
         raise ValueError(f"{p} must contain a JSON object, got {type(data).__name__}")
     return data
