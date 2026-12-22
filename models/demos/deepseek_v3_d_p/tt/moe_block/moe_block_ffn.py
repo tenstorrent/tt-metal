@@ -181,6 +181,131 @@ def host_weights(mesh, dims, layer_idx: int, adapter, hf_config=None, sp_axis: i
 _CACHE_LISTINGS: dict = {}  # cache dir -> {tensor name: tensorbin}: one directory listing a dir, not one glob a file
 
 
+_ROUTED_DTYPE_TAG = {ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat8_b: "BFLOAT8_B"}
+
+
+def _atomic_dump_tensor(path: Path, tensor) -> None:
+    tmp = path.with_name(f"{path.stem}.tmp.{os.getpid()}.tensorbin")
+    try:
+        ttnn.dump_tensor(str(tmp), tensor, mode=ttnn.DumpTensorMode.LOCAL)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _head_cache_stem(layer_idx: int, head_key: tuple, sp_axis: int) -> str:
+    gx, gy, mt, kb, dtype_s = head_key
+    dt = dtype_s.rsplit(".", 1)[-1]
+    return f"layer_{layer_idx}.moe_head.{gx}x{gy}_mt{mt}_kb{kb}_{dt}_sp{sp_axis}"
+
+
+def _head_cache_paths(cache: Path, layer_idx: int, head_key: tuple, sp_axis: int) -> dict[str, Path]:
+    stem = _head_cache_stem(layer_idx, head_key, sp_axis)
+    return {field: cache / f"{stem}.{field}.tensorbin" for field in ("w", "w_router", "router_bias", "router_index")}
+
+
+def _tail_cache_path(cache: Path, layer_idx: int, sp_axis: int) -> Path:
+    return cache / f"layer_{layer_idx}.moe_tail.w_up_sp{sp_axis}.tensorbin"
+
+
+def _load_cached_head(mesh, cache: Path, layer_idx: int, head_key: tuple, sp_axis: int):
+    paths = _head_cache_paths(cache, layer_idx, head_key, sp_axis)
+    if not all(fp.is_file() for fp in paths.values()):
+        return None
+    loaded = {k: ttnn.load_tensor(str(fp), device=mesh) for k, fp in paths.items()}
+    return ttnn.experimental.moe_block.MoEHeadWeights(
+        loaded["w"], loaded["w_router"], loaded["router_bias"], loaded["router_index"]
+    )
+
+
+def _dump_cached_head(cache: Path, layer_idx: int, head_key: tuple, sp_axis: int, head) -> None:
+    paths = _head_cache_paths(cache, layer_idx, head_key, sp_axis)
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        for field, fp in paths.items():
+            if not fp.is_file():
+                _atomic_dump_tensor(fp, getattr(head, field))
+    except OSError as exc:
+        logger.debug(f"MoE block layer {layer_idx}: skipping head weight cache dump to {cache}: {exc}")
+
+
+def _load_cached_tail(mesh, cache: Path, layer_idx: int, sp_axis: int):
+    fp = _tail_cache_path(cache, layer_idx, sp_axis)
+    return ttnn.load_tensor(str(fp), device=mesh) if fp.is_file() else None
+
+
+def _dump_cached_tail(cache: Path, layer_idx: int, sp_axis: int, w_up) -> None:
+    fp = _tail_cache_path(cache, layer_idx, sp_axis)
+    if fp.is_file():
+        return
+    try:
+        cache.mkdir(parents=True, exist_ok=True)
+        _atomic_dump_tensor(fp, w_up)
+    except OSError as exc:
+        logger.debug(f"MoE block layer {layer_idx}: skipping tail weight cache dump to {cache}: {exc}")
+
+
+def _cache_routed_experts(
+    mesh,
+    layer_idx: int,
+    rw: list[dict],
+    cache: Path,
+    *,
+    sp_axis: int = 0,
+    dtype: ttnn.DataType = ttnn.bfloat4_b,
+) -> int:
+    """Persist missing routed-expert tensorbins to `cache` in TtRoutedExpert's placement-agnostic host TILE format.
+
+    Each projection is stacked in ExpertMapping order (matching `device_sources` + `block_order_perm`) and written via
+    host-only `ttnn.as_tensor(..., cache_file_name=..., cache_dump_mode=LOCAL)`. Existing files are skipped so partial
+    rebuilds only convert missing projections. Returns the number of tensorbins written."""
+    from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import ExpertMapping
+
+    mesh_rows, mesh_cols = tuple(mesh.shape)
+    num_devices = mesh_rows * mesh_cols
+    num_experts = len(rw)
+    assert num_experts % num_devices == 0, f"MoE block: {num_experts} routed experts not divisible by {num_devices}"
+    epc = num_experts // num_devices
+    tag = _ROUTED_DTYPE_TAG[dtype]
+    cache = Path(cache)
+    cache.mkdir(parents=True, exist_ok=True)
+    mapper = ExpertMapping.get_weights_mesh_mapper(mesh)
+    written = 0
+    for le in range(epc):
+        stems = {proj: cache / f"layer_{layer_idx}.routed_expert.local_{le}_{proj}" for proj in ("gate", "up", "down")}
+        missing = [
+            proj for proj, stem in stems.items() if not Path(f"{stem}_dtype_{tag}_layout_TILE.tensorbin").is_file()
+        ]
+        if not missing:
+            continue
+        gate_w, up_w, down_w = ExpertMapping.gather_weights_for_mesh_distribution(
+            rw, le, mesh_rows, mesh_cols, epc, sp_axis=sp_axis
+        )
+        by_proj = {"gate": gate_w, "up": up_w, "down": down_w}
+        for proj in missing:
+            stacked = torch.stack([w.T.contiguous() for w in by_proj[proj]], dim=0)
+            in_f, out_f = stacked.shape[1], stacked.shape[2]
+            stacked = stacked.reshape(mesh_rows, mesh_cols, in_f, out_f)
+            t = ttnn.as_tensor(
+                stacked,
+                mesh_mapper=mapper,
+                layout=ttnn.TILE_LAYOUT,
+                dtype=dtype,
+                cache_file_name=str(stems[proj]),
+                cache_dump_mode=ttnn.DumpTensorMode.LOCAL,
+            )
+            del t, stacked
+            written += 1
+    if written:
+        _CACHE_LISTINGS.pop(cache, None)
+        logger.info(f"MoE block layer {layer_idx}: wrote {written} routed-expert tensorbins to {cache}")
+    return written
+
+
 def _cached_tensorbin(cache, name: str) -> Path:
     """The tensorbin TtMoe's as_tensor wrote for cache_file_name `name` (`{name}_dtype_{dtype}_layout_{layout}`): the
     bfp4 TILE name first (one stat), else a lookup in the directory's listing - a K3 layer reads 168 of them from a
@@ -237,14 +362,26 @@ class TtMoEBlockFfn:
         self.mesh, self.layer_idx, self.hf_config = mesh_device, int(layer_idx), hf_config
         self.options = options or MoEBlockFfnOptions()
         self.cache = Path(cache_path) if cache_path is not None else None
-        # (a TtPrefillBlock state dict holding the MoE's host weights - gate_weights, shared_expert_weights,
-        # routed_expert_weights, K3: latent_weights - as the synthetic-weight tests give TtMoe: the block's weights are
-        # made from them, expert e on chip e // (E / N), instead of from the checkpoint and the TtMoe cache)
-        self.host_sd = state_dict if state_dict and state_dict.get("routed_expert_weights") is not None else None
         # (everything model-specific comes from the model's adapter: moe_impl.py)
         self.adapter = model_adapter(model_cfg)
         self.dims, self.act = moe_block_dims(model_cfg)
         self.words_slab = moe_block_words_slab(model_cfg)
+        # (a TtPrefillBlock state dict holding the MoE's host weights - gate_weights, shared_expert_weights,
+        # routed_expert_weights, K3: latent_weights. When a cache_path is given, persist any missing routed-expert
+        # tensorbins immediately and drop the reference so _LazyLayers frees this layer's host tensors before loading
+        # the next layer instead of pinning every layer's experts in host RAM.)
+        has_routed_sd = bool(state_dict and state_dict.get("routed_expert_weights") is not None)
+        if has_routed_sd and self.cache is not None:
+            _cache_routed_experts(
+                self.mesh,
+                self.layer_idx,
+                state_dict["routed_expert_weights"],
+                self.cache,
+                sp_axis=self.options.sp_axis,
+            )
+            self.host_sd = None
+        else:
+            self.host_sd = state_dict if has_routed_sd else None
         # (this layer's weights in the ops' layouts, made at the first call that needs them: each part kept by what its
         # layout depends on - _packing - so a block with another plan gets weights laid out for it)
         self._heads: dict = {}  # head packing key -> MoEHeadWeights
@@ -458,23 +595,49 @@ class TtMoEBlockFfn:
         return srcs
 
     def _host_sd_weights(self):
-        """The non-routed weights from the state dict (the model's expert order: no permutation), as host_weights."""
+        """The non-routed weights from the state dict (the model's expert order: no permutation), as host_weights.
+
+        Falls back to the adapter (`moe_block_nonrouted_weights`) for any category absent from a partial state dict
+        (e.g. a cache rebuild where gate or shared-expert weights were not loaded into `state_dict`)."""
         sd = self.host_sd
-        g, s = sd["gate_weights"], sd["shared_expert_weights"]
-        bias = g.get("e_score_correction_bias")  # (absent: a router without a score correction bias)
-        w = {
-            "router_weight": g["weight"].float().contiguous(),
-            "router_bias": None if bias is None else bias.float().contiguous(),
-            "gate": s["gate_proj"].float(),
-            "up": s["up_proj"].float(),
-            "down": s["down_proj"].float(),
-        }
+        g, s = sd.get("gate_weights"), sd.get("shared_expert_weights")
         lat = sd.get("latent_weights")
-        if self.dims.latent_dim is not None:
-            assert lat is not None, "MoE block: a latent model's state dict without latent_weights"
-            w.update(
-                latent_down=lat["down_proj"].float(), latent_up=lat["up_proj"].float(), latent_norm=lat["norm"].float()
+        need_fallback = g is None or s is None or (self.dims.latent_dim is not None and lat is None)
+        fb = None
+        if need_fallback:
+            assert self.adapter is not None, (
+                "MoE block: partial state_dict missing gate_weights / shared_expert_weights "
+                "and no model adapter available to fall back to"
             )
+            fb = self.adapter.moe_block_nonrouted_weights(self.layer_idx, self.hf_config)
+        w = {}
+        if g is not None:
+            bias = g.get("e_score_correction_bias")  # (absent: a router without a score correction bias)
+            w["router_weight"] = g["weight"].float().contiguous()
+            w["router_bias"] = None if bias is None else bias.float().contiguous()
+        else:
+            w["router_weight"] = fb["router_weight"].float().contiguous()
+            w["router_bias"] = None if fb.get("router_bias") is None else fb["router_bias"].float().contiguous()
+        if s is not None:
+            w.update(gate=s["gate_proj"].float(), up=s["up_proj"].float(), down=s["down_proj"].float())
+        else:
+            w.update(gate=fb["gate"].float(), up=fb["up"].float(), down=fb["down"].float())
+        if self.dims.latent_dim is not None:
+            if lat is not None:
+                w.update(
+                    latent_down=lat["down_proj"].float(),
+                    latent_up=lat["up_proj"].float(),
+                    latent_norm=lat["norm"].float(),
+                )
+            else:
+                assert (
+                    fb is not None and "latent_down" in fb
+                ), "MoE block: a latent model's state dict without latent_weights"
+                w.update(
+                    latent_down=fb["latent_down"].float(),
+                    latent_up=fb["latent_up"].float(),
+                    latent_norm=fb["latent_norm"].float(),
+                )
         return w
 
     def _router_bias(self, bias):
@@ -501,6 +664,12 @@ class TtMoEBlockFfn:
         res = block.resources
         t0 = time.time()
         head, w_up = self._heads.get(head_key), self._w_up
+        head_cache = self.cache if self.host_sd is None else None
+        if head_cache is not None:
+            if head is None:
+                head = _load_cached_head(self.mesh, head_cache, self.layer_idx, head_key, self.options.sp_axis)
+            if self.dims.latent_dim is not None and w_up is None:
+                w_up = _load_cached_tail(self.mesh, head_cache, self.layer_idx, self.options.sp_axis)
         need_host = head is None or (self.dims.latent_dim is not None and w_up is None)
         fut, pool = None, None
         if need_host and self.host_sd is None:
@@ -543,10 +712,14 @@ class TtMoEBlockFfn:
                     dtypes=block.dtypes,
                     accumulators=block.accumulators,
                 )
+                if head_cache is not None:
+                    _dump_cached_head(head_cache, self.layer_idx, head_key, self.options.sp_axis, head)
             if w_up is None and "latent_up" in w:
                 w_up = ttnn.experimental.moe_block.prepare_moe_tail_weights(
                     host("latent_up"), host("latent_norm"), resources=res, row_blocks=block.row_blocks
                 )
+                if head_cache is not None:
+                    _dump_cached_tail(head_cache, self.layer_idx, self.options.sp_axis, w_up)
             del w
         self._heads[head_key], self._w_up = head, w_up
         gidx, w_gu, w_d = routed

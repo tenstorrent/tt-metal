@@ -349,6 +349,7 @@ class TtPrefillRuntime:
                 mtp_levels=self.config.mtp_levels,
                 # What follows from the config's per-layer schedules (KV and indexer ownership).
                 hf_config=self.hf_config,
+                moe_impl=self.config.moe_impl,
             ):
                 logger.info(f"TTNN weight cache complete at {self.config.weight_cache_path}; loading from disk")
             elif not state_dict:
@@ -457,6 +458,7 @@ class TtPrefillRuntime:
             kv_only_last_layer=cfg.kv_only_last_layer,
             hf_config=self.hf_config,
             tp_factor=cfg.mesh_shape[cfg.tp_axis],
+            moe_impl=cfg.moe_impl,
         )
         if not missing:
             logger.info(f"TTNN weight cache complete at {cfg.weight_cache_path}; loading from disk")

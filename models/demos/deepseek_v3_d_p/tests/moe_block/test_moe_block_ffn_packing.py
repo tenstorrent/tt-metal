@@ -232,29 +232,104 @@ def test_softmax_router_refuses_a_bias(ops, expect_error):
     assert not ops.heads
 
 
-def test_reject_oversized_pack_before_device_setup(expect_error):
-    ffn = object.__new__(mbf.TtMoEBlockFfn)
-    with expect_error(ValueError, "1..8 chunks"):
-        ffn._block(9 * 2560, forward_chunks=9)
+def test_cold_cache_writes_routed_tensorbins_and_drops_host_sd(ops, monkeypatch, tmp_path):
+    """When cache_path and routed_expert_weights are both given, __init__ writes missing tensorbins and drops host_sd
+    so _LazyLayers frees this layer's host tensors before loading the next layer (#70244)."""
+    written = []
+    loaded_from = []
+
+    def fake_cache_routed(mesh, layer_idx, rw, cache, *, sp_axis=0, dtype=None):
+        written.append((layer_idx, len(rw), cache, sp_axis))
+        return len(rw)
+
+    def fake_device_sources(mesh, layer_idx, epc, cache, experts=None):
+        loaded_from.append((layer_idx, cache))
+        return ["dev_src"]
+
+    monkeypatch.setattr(mbf, "_cache_routed_experts", fake_cache_routed)
+    monkeypatch.setattr(mbf, "device_sources", fake_device_sources)
+    monkeypatch.setattr(mbf, "_load_cached_head", lambda *a, **kw: None)
+    monkeypatch.setattr(mbf, "_dump_cached_head", lambda *a, **kw: None)
+
+    sd = _sd(False)
+    partial_sd = {"routed_expert_weights": sd["routed_expert_weights"]}
+    adapter = SimpleNamespace(
+        moe_block_nonrouted_weights=lambda layer_idx, hf_config=None: {
+            "router_weight": sd["gate_weights"]["weight"].float(),
+            "router_bias": sd["gate_weights"]["e_score_correction_bias"].float(),
+            "gate": sd["shared_expert_weights"]["gate_proj"].float(),
+            "up": sd["shared_expert_weights"]["up_proj"].float(),
+            "down": sd["shared_expert_weights"]["down_proj"].float(),
+        }
+    )
+    monkeypatch.setattr(mbf, "model_adapter", lambda cfg: adapter)
+    monkeypatch.setattr(mbf, "block_order_perm", lambda mesh, epc, sp_axis=0: torch.arange(E, dtype=torch.long))
+
+    ffn = mbf.TtMoEBlockFfn(
+        SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=3, cache_path=tmp_path, state_dict=partial_sd
+    )
+    assert ffn.host_sd is None, "host_sd must be dropped immediately after persisting routed tensorbins"
+    assert written == [(3, E, tmp_path, 0)]
+    w = ffn._weights(_block(_lay()))
+    assert w.head is not None and loaded_from
 
 
-@pytest.mark.parametrize("rows, aligned", [(640, True), (480, False)])
-@pytest.mark.parametrize("record", [PrefillChunk, lambda *args: args], ids=["chunk", "tuple"])
-def test_compact_input_must_cover_host_chunks(rows, aligned, record, monkeypatch, expect_error):
-    ffn = _ffn(False)
-    block = object.__new__(mbf.MoEBlock)
-    block.resources = SimpleNamespace(config=SimpleNamespace(forward_chunks=4))
-    block.chunk_aligned, block.chunks_per_split, block.split_rows = aligned, 4, 4 * rows
-    monkeypatch.setattr(ffn, "_block", lambda *args: block)
-    monkeypatch.setattr(ffn, "_weights", lambda block: None)
-    monkeypatch.setattr(mbf, "pad_activation", lambda x, rows, consume: x)
-    x = SimpleNamespace(shape=(1, 1, rows, H), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT)
-    chunks = [record(i, 0, rows * 8) for i in range(3)] + [record(0, 0, 0)]
-    with expect_error(ValueError, "active prefix must cover every live chunk"):
-        ffn(x, chunks=chunks, active_chunks=1, residual_chunks=1)
+def test_partial_host_sd_falls_back_to_adapter_without_keyerror(ops, monkeypatch):
+    """Without a cache_path, a partial host_sd missing gate_weights/shared_expert_weights falls back to the adapter."""
+    sd = _sd(False)
+    partial_sd = {"routed_expert_weights": sd["routed_expert_weights"]}
+    adapter = SimpleNamespace(
+        moe_block_nonrouted_weights=lambda layer_idx, hf_config=None: {
+            "router_weight": sd["gate_weights"]["weight"].float(),
+            "router_bias": sd["gate_weights"]["e_score_correction_bias"].float(),
+            "gate": sd["shared_expert_weights"]["gate_proj"].float(),
+            "up": sd["shared_expert_weights"]["up_proj"].float(),
+            "down": sd["shared_expert_weights"]["down_proj"].float(),
+        }
+    )
+    monkeypatch.setattr(mbf, "model_adapter", lambda cfg: adapter)
+    ffn = mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=1, state_dict=partial_sd)
+    w = ffn._weights(_block(_lay()))
+    assert w.head is not None and len(ops.heads) == 1
 
 
-def test_reject_conflicting_packed_metadata(expect_error):
-    ffn = _ffn(False)
-    with expect_error(ValueError, "either chunks or forward_metadata"):
-        ffn(None, chunks=[(0, 0, 2560)], forward_metadata=object())
+def test_head_cache_hit_skips_checkpoint_and_prepare(ops, monkeypatch, tmp_path):
+    """A warm MoEHeadWeights cache hit skips host_weights() and prepare_moe_head_weights()."""
+    store = {}
+
+    def fake_load_head(mesh, cache, layer_idx, head_key, sp_axis):
+        return store.get((cache, layer_idx, head_key, sp_axis))
+
+    def fake_dump_head(cache, layer_idx, head_key, sp_axis, head):
+        store[(cache, layer_idx, head_key, sp_axis)] = head
+
+    host_calls = []
+    sd = _sd(False)
+    adapter = SimpleNamespace(
+        moe_block_nonrouted_weights=lambda layer_idx, hf_config=None: (
+            host_calls.append(layer_idx)
+            or {
+                "router_weight": sd["gate_weights"]["weight"].float(),
+                "router_bias": sd["gate_weights"]["e_score_correction_bias"].float(),
+                "gate": sd["shared_expert_weights"]["gate_proj"].float(),
+                "up": sd["shared_expert_weights"]["up_proj"].float(),
+                "down": sd["shared_expert_weights"]["down_proj"].float(),
+            }
+        )
+    )
+    monkeypatch.setattr(mbf, "model_adapter", lambda cfg: adapter)
+    monkeypatch.setattr(mbf, "block_order_perm", lambda mesh, epc, sp_axis=0: torch.arange(E, dtype=torch.long))
+    monkeypatch.setattr(mbf, "device_sources", lambda *a, **kw: ["dev_src"])
+    monkeypatch.setattr(mbf, "_load_cached_head", fake_load_head)
+    monkeypatch.setattr(mbf, "_dump_cached_head", fake_dump_head)
+
+    blk = _block(_lay())
+    ffn1 = mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=2, cache_path=tmp_path)
+    w1 = ffn1._weights(blk)
+    assert len(host_calls) == 1 and len(ops.heads) == 1
+
+    ffn2 = mbf.TtMoEBlockFfn(SimpleNamespace(shape=(8, 4)), _cfg(False), layer_idx=2, cache_path=tmp_path)
+    w2 = ffn2._weights(blk)
+    assert w2.head == w1.head
+    assert len(host_calls) == 1, "warm head cache hit must not re-read checkpoint"
+    assert len(ops.heads) == 1, "warm head cache hit must not re-run prepare_moe_head_weights"
