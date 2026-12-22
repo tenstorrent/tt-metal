@@ -44,9 +44,8 @@ class DatacopyFpu(Fpu):
         data_copy_type = compute_unit.data_copy_type.cpp_enum_value
         tensor_shape = operation.tile_shape.cpp_value
         en_32bit_dest = config.dest_acc.cpp_enum_value
-        num_tiles = (
-            block.block_cols
-        )  # ROW granularity: one execute copies the whole block row
+        # ROW granularity: one execute copies the whole block row
+        num_tiles = block.block_cols
 
         return alu_cfg + (
             f"// Operation {stage}: Datacopy FPU\n"
