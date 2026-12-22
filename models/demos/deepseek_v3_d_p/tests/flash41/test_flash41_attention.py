@@ -146,6 +146,7 @@ def test_sparse_owner_and_consumer(mesh_device):
     """Use the saved prefix only. Layer 3 must read the current layer 2 selection and pair history."""
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import HistoryScratch, PairSource
     from models.demos.deepseek_v3_d_p.tt.deepseek_v41.serving import ServedCache
+    from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
 
     if not os.environ.get("DSV41_GOLDEN_CHUNK"):
         pytest.skip("Requires Flash checkpoint and final chunk at 51200")
@@ -158,7 +159,7 @@ def test_sparse_owner_and_consumer(mesh_device):
     roles = weights.roles
     assert roles[3].topk_source == 2
     mesh = mesh_device
-    served = ServedCache(mesh, 2, end)
+    served = ServedCache(mesh, 2, 27 * 5120)  # Enable two-level dispatch above 65536 pairs.
     storage = served.bind(mesh)
     scratch = HistoryScratch(storage, dispatch_from=start)
     source = PairSource(mesh, weights, roles[2], config, served, scratch)
@@ -220,17 +221,35 @@ def test_sparse_owner_and_consumer(mesh_device):
         rope = angles(positions)
         return [op(x, rope, meta, angles=angles, positions=positions) for op, x, _ in calls]
 
-    for _ in range(2):
-        forward()
+    # Only preallocated outputs can outlive both capture regions.
+    outputs = forward()
+
+    def run():
+        for src, dst in zip(forward(), outputs, strict=True):
+            ttnn.copy(src, dst)
+
+    def addresses():
+        return tuple(
+            t.buffer_address() for t in (source.selected, scratch.absolute, scratch.compact, scratch.dispatch_max)
+        )
+
+    persistent = addresses()
+    for use_dispatch in (False, True):
+        scratch.dispatching = use_dispatch
+        run()
         assert declared_seq_shard_factor(source.history.scratch.kv_shard) == 32
         assert declared_seq_shard_factor(source.history.active_keys) == 32
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    eager_dispatch = [gather_rows(y).float() for y in outputs]
+    gather, dispatch = CapturedCall(mesh), CapturedCall(mesh)
     try:
-        outputs = forward()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
-        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+        scratch.dispatching = False
+        gather.capture(run)
+        scratch.dispatching = True
+        before = scratch.planner.builds, scratch.planner.dispatches["ALL"]
+        dispatch.capture(run)
+        assert scratch.planner.builds == before[0] + 1
+        assert scratch.planner.dispatches["ALL"] == before[1] + 1
+        gather.replay()
         selected = read_shards(source.selected).reshape(5120, 640)
         assert torch.equal(selected[:, :128], (pos.T - 127 + torch.arange(128)) % DEPTH)
         ids = selected[:, 128:].contiguous() - 2 * DEPTH
@@ -246,27 +265,25 @@ def test_sparse_owner_and_consumer(mesh_device):
         print(f"[SC1] layer 2 selected pair overlap {overlap.item()}", flush=True)
         # Gate the attention output. Two close candidates can exchange ranks at the cutoff.
         actual = [gather_rows(y).float() for y in outputs]
+        assert all(torch.equal(a, b) for a, b in zip(actual, eager_dispatch, strict=True))
         for i, (got, (_, _, want)) in enumerate(zip(actual, calls, strict=True)):
             error = (got - want).norm() / want.norm()
             pcc = torch.corrcoef(torch.stack((got.flatten(), want.flatten())))[0, 1]
             print(f"[SC1] layer {i+2} sparse attention PCC {pcc.item()} relative L2 {error.item()}", flush=True)
             assert pcc >= 0.99 and error <= 0.15
-        ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-        for got, y in zip(actual, outputs, strict=True):
-            assert torch.equal(got, gather_rows(y).float())
+        # Both traces stay live as in serving. Replay the earlier capture
+        # after dispatch to catch any retained per-plan scratch allocations.
+        for program in (dispatch, gather, dispatch):
+            program.replay()
+            assert addresses() == persistent
+            if program is dispatch:
+                assert torch.equal(read_shards(scratch.absolute).reshape(5120, 512), ids)
+            else:
+                assert torch.equal(read_shards(source.selected).reshape_as(selected), selected)
+            for got, y in zip(actual, outputs, strict=True):
+                assert torch.equal(got, gather_rows(y).float())
+        counts = [shard.unique().numel() for shard in ids.reshape(32, -1)]
+        print(f"[SC1] layer 2 start={start} distinct_rows={counts} landed_B={sum(counts) * 1024}", flush=True)
     finally:
-        ttnn.release_trace(mesh, trace)
-
-    # Recompute the same chunk with one compact fetch. Both the owner and
-    # the following reader must match full-gather attention bit for bit.
-    scratch.dispatching = True
-    before = scratch.planner.builds, scratch.planner.dispatches["ALL"]
-    dispatched = forward()
-    absolute = read_shards(scratch.absolute).reshape(5120, 512)
-    assert torch.equal(absolute, ids)
-    counts = [shard.unique().numel() for shard in absolute.reshape(32, -1)]
-    print(f"[SC1] layer 2 start={start} distinct_rows={counts} landed_B={sum(counts) * 1024}", flush=True)
-    assert scratch.planner.builds == before[0] + 1
-    assert scratch.planner.dispatches["ALL"] == before[1] + 1
-    for got, y in zip(actual, dispatched, strict=True):
-        assert torch.equal(got, gather_rows(y).float())
+        dispatch.release()
+        gather.release()
