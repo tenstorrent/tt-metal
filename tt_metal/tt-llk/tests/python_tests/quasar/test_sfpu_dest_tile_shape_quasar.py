@@ -8,14 +8,19 @@ A Dest section takes three tiles of the swept shape at indices 0, 1 and 2. The k
 one SFPU chain on them through the macros the Compute API uses, then packs all three:
 
 * negate and add: negate tiles 0 and 1 in place and add them into index 0 or 1;
-* where: select between tiles 1 and 2 by tile 0, into index 0 or 1.
+* where: select between tiles 1 and 2 by tile 0, into index 0 or 1;
+* 32x32-only kernel: negate the 32x32 Dest slot at index 0 or 1 with a kernel that takes
+  trisc::Tile32x32Only.
 
 On a tile shorter than 32x32 the result is only right when the SFPU ops size a Dest index by
 the stride the last math init recorded (tt-metal #68137), and the tiles and faces a call does
-not name only keep their data when its vector mode stays inside the tile.
+not name only keep their data when its vector mode stays inside the tile. The tagged kernel
+must do the opposite: keep the index size and the faces of a 32x32 tile, so it works on the
+64 Dest rows of its slot whatever tiles the copy put there.
 """
 
 from dataclasses import dataclass
+from enum import Enum
 
 import pytest
 import torch
@@ -71,14 +76,24 @@ FACES_OF_32X32_TILE = 4
 SELECTED_FACES_OF_32X32_TILE = {VectorMode.R: (0, 1), VectorMode.C: (0, 2)}
 
 
-@dataclass
-class SFPU_DEST_WHERE(TemplateParameter):
-    """Compile-time SFPU chain: where through the replayed face walk, or negate and add."""
+class SfpuDestChain(Enum):
+    """SFPU chain of the kernel; the values are the SFPU_DEST_CHAIN_* constants of the C++ source."""
 
-    sfpu_dest_where: bool = False
+    NEGATE_ADD = 0
+    WHERE = 1
+    TILE32X32_ONLY = 2
+
+
+@dataclass
+class SFPU_DEST_CHAIN(TemplateParameter):
+    """Compile-time SFPU chain: negate and add, where through the replayed face walk, or a 32x32-only kernel."""
+
+    sfpu_dest_chain: SfpuDestChain = SfpuDestChain.NEGATE_ADD
 
     def convert_to_cpp(self) -> str:
-        return f"constexpr bool SFPU_DEST_WHERE = {str(self.sfpu_dest_where).lower()};"
+        return (
+            f"constexpr std::uint32_t SFPU_DEST_CHAIN = {self.sfpu_dest_chain.value};"
+        )
 
 
 @dataclass
@@ -107,16 +122,41 @@ def _processed_mask(vector_mode: VectorMode, num_faces: int) -> torch.Tensor:
     return mask
 
 
+def _tile32x32_slot_masks(
+    vector_mode: VectorMode, dst_tile_idx: int, num_faces: int
+) -> dict[int, torch.Tensor]:
+    """
+    Per tile of a section, the 1-D bool mask of the datums an SFPU call on the 32x32 Dest slot
+    `dst_tile_idx` works on. The slot is four faces from face 4 * dst_tile_idx of the section on;
+    the tiles of the swept shape lie in Dest back to back, `num_faces` faces each.
+    """
+    slot_faces = SELECTED_FACES_OF_32X32_TILE.get(
+        vector_mode, range(FACES_OF_32X32_TILE)
+    )
+    masks = {}
+    for slot_face in slot_faces:
+        tile_idx, face = divmod(
+            FACES_OF_32X32_TILE * dst_tile_idx + slot_face, num_faces
+        )
+        if tile_idx >= TILES_PER_BLOCK:
+            continue
+        mask = masks.setdefault(
+            tile_idx, torch.zeros(num_faces * FACE_ELEMENTS, dtype=torch.bool)
+        )
+        mask[face * FACE_ELEMENTS : (face + 1) * FACE_ELEMENTS] = True
+    return masks
+
+
 @pytest.mark.quasar
 @parametrize(
     dest_fill=DEST_FILL_VARIANTS,
-    where=[False, True],
+    chain=list(SfpuDestChain),
     tile_dimensions=runtime(TILE_DIMENSIONS),
     dst_tile_idx=runtime([0, 1]),
     vector_mode=runtime([VectorMode.RC, VectorMode.R, VectorMode.C]),
 )
 def test_sfpu_dest_tile_shape_quasar(
-    dest_fill, where, tile_dimensions, dst_tile_idx, vector_mode
+    dest_fill, chain, tile_dimensions, dst_tile_idx, vector_mode
 ):
     data_format, dest_acc, unpack_to_dest = dest_fill
     formats = input_output_formats([data_format], same=True)[0]
@@ -137,25 +177,33 @@ def test_sfpu_dest_tile_shape_quasar(
 
     # Tiles are stored face by face, so a face is a run of FACE_ELEMENTS datums of a flat tile.
     tiles = src_A.reshape(tile_cnt, -1).clone()
-    if where:
+    if chain == SfpuDestChain.WHERE:
         # Every other datum of the condition tile selects the false operand.
         tiles[0::TILES_PER_BLOCK, 0::2] = 0
         src_A = tiles.flatten()
     tiles = tiles.to(torch.float32)
 
     tile_0, tile_1, tile_2 = (tiles[i::TILES_PER_BLOCK] for i in range(TILES_PER_BLOCK))
-    if where:
-        processed = {dst_tile_idx: torch.where(tile_0 != 0, tile_1, tile_2)}
+    # Per tile index the chain writes: the result and the 1-D mask of the datums it replaces.
+    if chain == SfpuDestChain.TILE32X32_ONLY:
+        masks = _tile32x32_slot_masks(vector_mode, dst_tile_idx, num_faces)
+        processed = {
+            tile_idx: (-tiles[tile_idx::TILES_PER_BLOCK], mask)
+            for tile_idx, mask in masks.items()
+        }
     else:
-        processed = {0: -tile_0, 1: -tile_1, dst_tile_idx: -(tile_0 + tile_1)}
+        mask = _processed_mask(vector_mode, num_faces)
+        if chain == SfpuDestChain.WHERE:
+            results = {dst_tile_idx: torch.where(tile_0 != 0, tile_1, tile_2)}
+        else:
+            results = {0: -tile_0, 1: -tile_1, dst_tile_idx: -(tile_0 + tile_1)}
+        processed = {tile_idx: (result, mask) for tile_idx, result in results.items()}
 
     # A datum outside the processed faces, or of a tile the chain does not write, keeps its input.
-    mask = _processed_mask(vector_mode, num_faces)
     golden_tiles = tiles.clone()
-    for tile_idx, result in processed.items():
-        golden_tiles[tile_idx::TILES_PER_BLOCK, mask] = result[:, mask]
     untouched = torch.ones_like(golden_tiles, dtype=torch.bool)
-    for tile_idx in processed:
+    for tile_idx, (result, mask) in processed.items():
+        golden_tiles[tile_idx::TILES_PER_BLOCK, mask] = result[:, mask]
         untouched[tile_idx::TILES_PER_BLOCK, mask] = False
 
     golden_tensor = golden_tiles.flatten().to(format_dict[formats.output_format])
@@ -169,7 +217,7 @@ def test_sfpu_dest_tile_shape_quasar(
                 UnpackerEngine.UnpDest if unpack_to_dest else UnpackerEngine.UnpA
             ),
             DEST_SYNC(DestSync.Half),
-            SFPU_DEST_WHERE(where),
+            SFPU_DEST_CHAIN(chain),
         ],
         runtimes=[
             TILE_COUNT(tile_cnt),

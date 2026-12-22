@@ -3,13 +3,17 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // Each Dest section takes three input tiles of the swept tile shape, buffer_A[3 * block + i] -> Dest[i], runs one SFPU
-// chain on them and packs all three back, buffer_Res[3 * block + i] = Dest[i]:
-//   * SFPU_DEST_WHERE=false: negate Dest[0] and Dest[1] in place, then add them into Dest[DST_TILE_IDX]
-//   * SFPU_DEST_WHERE=true:  where(Dest[0], Dest[1], Dest[2]) into Dest[DST_TILE_IDX], through the replayed face walk
+// chain on them and packs all three back, buffer_Res[3 * block + i] = Dest[i]. SFPU_DEST_CHAIN selects the chain:
+//   * SFPU_DEST_CHAIN_NEGATE_ADD:     negate Dest[0] and Dest[1] in place, then add them into Dest[DST_TILE_IDX]
+//   * SFPU_DEST_CHAIN_WHERE:          where(Dest[0], Dest[1], Dest[2]) into Dest[DST_TILE_IDX], through the replayed
+//                                     face walk
+//   * SFPU_DEST_CHAIN_TILE32X32_ONLY: negate the 32x32 Dest slot DST_TILE_IDX with a kernel that takes
+//                                     trisc::Tile32x32Only
 //
 // The SFPU calls name no tile shape, as the Compute API's do, so every Dest index has to land on the tile the copy
-// put there and the vector mode has to stay inside it: Python checks the tiles the chain must leave alone too. Two
-// ways of filling Dest, selected by `unpack_to_dest`:
+// put there and the vector mode has to stay inside it: Python checks the tiles the chain must leave alone too. The
+// tagged kernel is the exception: its index and its faces are those of a 32x32 tile whatever shape the copy recorded,
+// so it covers the 64 Dest rows from 64 * DST_TILE_IDX on. Two ways of filling Dest, selected by `unpack_to_dest`:
 //   * unpack_to_dest=false: UNPACK -> SrcA -> FPU datacopy -> Dest
 //   * unpack_to_dest=true:  UNPACK writes Dest directly
 
@@ -24,6 +28,11 @@
 constexpr std::uint32_t TILES_PER_BLOCK = 3;
 // The third tile of a section: the false operand of where, and the tile the negate and add chain must not reach.
 constexpr std::uint32_t SFPU_DEST_GUARD_TILE_IDX = 2;
+
+// Values of SFPU_DEST_CHAIN.
+constexpr std::uint32_t SFPU_DEST_CHAIN_NEGATE_ADD     = 0;
+constexpr std::uint32_t SFPU_DEST_CHAIN_WHERE          = 1;
+constexpr std::uint32_t SFPU_DEST_CHAIN_TILE32X32_ONLY = 2;
 
 #ifdef LLK_TRISC_UNPACK
 
@@ -90,7 +99,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         {
             for (std::uint32_t tile = 0; tile < TILES_PER_BLOCK; tile++)
             {
-                _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx + tile, tensor_shape);
+                _llk_unpack_unary_operand_<UNPACKER_ENGINE_SEL>(l1_tile_idx + tile /*l1_tile_idx*/, tensor_shape);
             }
         }
     }
@@ -117,6 +126,16 @@ using namespace ckernel;
 using namespace ckernel::math;
 using namespace ckernel::sfpu;
 
+namespace ckernel::sfpu
+{
+// Negates the face at the Dest counter. A kernel for 32x32 tiles only: the tag makes the SFPU call size its Dest index
+// and walk its faces as a 32x32 tile.
+inline void negate_face_of_32x32_tile(trisc::Tile32x32Only = {})
+{
+    _calculate_negative_<false /*APPROXIMATION_MODE*/, SFPU_ITERATIONS>();
+}
+} // namespace ckernel::sfpu
+
 void run_kernel(RUNTIME_PARAMETERS params)
 {
 #if defined(RUNTIME_FORMATS) && !defined(SPEED_OF_LIGHT)
@@ -124,8 +143,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef SPEED_OF_LIGHT
     const std::uint32_t NUM_BLOCKS       = params.NUM_BLOCKS;
-    const std::uint32_t SRC0_TILE_IDX    = params.SRC0_TILE_IDX;
-    const std::uint32_t SRC1_TILE_IDX    = params.SRC1_TILE_IDX;
+    // The chain on the tagged kernel names the result index alone.
+    [[maybe_unused]] const std::uint32_t SRC0_TILE_IDX = params.SRC0_TILE_IDX;
+    [[maybe_unused]] const std::uint32_t SRC1_TILE_IDX = params.SRC1_TILE_IDX;
     const std::uint32_t DST_TILE_IDX     = params.DST_TILE_IDX;
     const std::uint32_t SFPU_VECTOR_MODE = params.SFPU_VECTOR_MODE;
 #endif
@@ -156,7 +176,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(
             tensor_shape.total_num_faces() * tensor_shape.face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
     }
-    if constexpr (SFPU_DEST_WHERE)
+    if constexpr (SFPU_DEST_CHAIN == SFPU_DEST_CHAIN_WHERE)
     {
         _llk_math_eltwise_ternary_sfpu_init_<SfpuType::where>();
     }
@@ -176,7 +196,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
         }
 
-        if constexpr (SFPU_DEST_WHERE)
+        if constexpr (SFPU_DEST_CHAIN == SFPU_DEST_CHAIN_WHERE)
         {
             // The sfpmem mode of Float32 is DEFAULT, which loads and stores the float tiles of either Dest width.
             SFPU_TERNARY_CALL(
@@ -189,6 +209,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 SFPU_DEST_GUARD_TILE_IDX,
                 DST_TILE_IDX,
                 vector_mode);
+        }
+        else if constexpr (SFPU_DEST_CHAIN == SFPU_DEST_CHAIN_TILE32X32_ONLY)
+        {
+            // The slot is 64 Dest rows at row 64 * DST_TILE_IDX, whatever tile shape the copy recorded.
+            SFPU_UNARY_CALL_NO_TEMPLATE_ARGS(dest_sync, is_fp32_dest_acc_en, negate_face_of_32x32_tile, DST_TILE_IDX, vector_mode);
         }
         else
         {
