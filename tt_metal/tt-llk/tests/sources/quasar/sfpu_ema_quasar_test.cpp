@@ -161,7 +161,7 @@ inline void run_ema_chain(const DataFormat src_format, const std::uint32_t num_r
             {
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(src_format, src_format);
                 _llk_math_transpose_dest_init_<true /*TRANSPOSE_OF_FACES*/, is_fp32_dest_acc_en>();
-                _llk_math_transpose_dest_(EMA_SECTION_IN_TILE);
+                _llk_math_transpose_dest_<true /*TRANSPOSE_OF_FACES*/, is_fp32_dest_acc_en>(EMA_SECTION_IN_TILE);
             }
             if constexpr (set_dvalid)
             {
