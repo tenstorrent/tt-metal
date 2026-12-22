@@ -16,13 +16,16 @@
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "sfpu/ckernel_sfpu_load_config.h"
+#include "sfpu/common.h"
 
 namespace ckernel {
 
 namespace exp_mul_pack_detail {
 
-constexpr uint32_t kDestTileRows = 64U;
-constexpr uint32_t kVectorsPerTile = 32U;
+constexpr uint32_t kDestTileRows = TILE_NUM_FACES * FACE_R_DIM;
+constexpr uint32_t kVectorsPerTile = llk::sfpu::DEST_TILE_SIZE_VECTORS;
+static_assert(kVectorsPerTile * llk::sfpu::DEST_VECTOR_STRIDE == kDestTileRows);
+
 constexpr uint32_t kReplayStart = 0U;
 constexpr uint32_t kReplayLen = 16U;
 static_assert(kReplayLen <= ckernel::packer::replay_buf_offset, "replay body exceeds packer replay_buf_offset");
@@ -48,11 +51,7 @@ ALWI void llk_pack_exp_mul_21f_init() {
         "Nonzero scale / ln(2) must be a normal float32; SFPMAD flushes subnormal operands to zero");
 
     TTI_STALLWAIT(p_stall::STALL_CFG | p_stall::STALL_SFPU, p_stall::WAIT_SFPU);
-    // llk_math_eltwise_unary_sfpu_init<SfpuType::exponential> already programs
-    // ADDR_MOD_7 = {0, 0, 0}; only ADDR_MOD_6 needs a non-zero DEST stride.
     ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::exponential>([=] {
-        addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
-
         sfpu::_sfpu_load_config32_(
             p_sfpu::LREG12, sfpu::Converter::hi16(kScaledInvLn2), sfpu::Converter::lo16(kScaledInvLn2));
         sfpu::_sfpu_load_config32_(

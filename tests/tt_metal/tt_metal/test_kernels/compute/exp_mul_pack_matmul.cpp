@@ -22,6 +22,9 @@ void kernel_main() {
     constexpr uint32_t cb_b_id = tt::CBIndex::c_1;
     constexpr uint32_t cb_out_exp_id = tt::CBIndex::c_16;
     constexpr uint32_t cb_out_mul_id = tt::CBIndex::c_17;
+    constexpr uint32_t dst_exp = 0U;
+    constexpr uint32_t dst_mul = 1U;
+    constexpr uint32_t out_per_section = 1U;
 
     CircularBuffer cb_a(cb_a_id);
     CircularBuffer cb_b(cb_b_id);
@@ -39,18 +42,18 @@ void kernel_main() {
         const uint32_t b_next = (s + 1U < num_sections) ? (s + 1U) : 0U;
 
         tile_regs_acquire();
-        matmul_tiles(cb_a_id, cb_b_id, s, s, 0U);
-        matmul_tiles(cb_a_id, cb_b_id, s, b_next, 1U);
+        matmul_tiles(cb_a_id, cb_b_id, s, s, dst_exp);
+        matmul_tiles(cb_a_id, cb_b_id, s, b_next, dst_mul);
         tile_regs_commit();
 
         tile_regs_wait();
-        exp_mul_21f_pack_tile(0U, 1U);
-        cb_out_exp.reserve_back(1U);
-        cb_out_mul.reserve_back(1U);
-        pack_tile(0U, cb_out_exp_id);
-        pack_tile(1U, cb_out_mul_id);
-        cb_out_exp.push_back(1U);
-        cb_out_mul.push_back(1U);
+        exp_mul_21f_pack_tile(dst_exp, dst_mul);
+        cb_out_exp.reserve_back(out_per_section);
+        cb_out_mul.reserve_back(out_per_section);
+        pack_tile(dst_exp, cb_out_exp_id);
+        pack_tile(dst_mul, cb_out_mul_id);
+        cb_out_exp.push_back(out_per_section);
+        cb_out_mul.push_back(out_per_section);
         tile_regs_release();
     }
 

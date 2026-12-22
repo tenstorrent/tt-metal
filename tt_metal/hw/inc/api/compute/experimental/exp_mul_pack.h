@@ -75,7 +75,8 @@ inline constexpr bool kUnsupportedArch = false;
 /**
  * @brief Initialize TRISC_PACK SFPU state and programmable constants for exp_mul_21f_pack.
  *
- * Programs LREG12 = scale / ln(2), LREG13 = c2, and ADDR_MOD_6/7 on TRISC_PACK.
+ * Programs LREG12 = scale / ln(2) and LREG13 = c2 on TRISC_PACK.
+ * Relies on compute_kernel_hw_startup() to configure ADDR_MOD_6/7.
  *
  * @tparam ScaleBits     IEEE-754 float32 bit pattern of the input scale (defaults to 1.0f).
  * @tparam Fp32DestAccEn Compile-time FP32 DEST check (defaults to DST_ACCUM_MODE; set true if

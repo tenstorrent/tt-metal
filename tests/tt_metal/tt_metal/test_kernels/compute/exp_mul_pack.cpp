@@ -51,7 +51,7 @@ void kernel_main() {
             copy_tile(cb_y_id, i, dst_mul_start + i);
         }
         if constexpr (has_guard) {
-            copy_tile(cb_y_id, 0U, guard_dst);
+            copy_tile(cb_y_id, 0U /*in_tile_index*/, guard_dst);
         }
         tile_regs_commit();
 
@@ -59,7 +59,7 @@ void kernel_main() {
         cb_out_exp.reserve_back(out_per_batch);
         cb_out_mul.reserve_back(out_per_batch);
         // Exercise the num_tiles == 0 early-return guard before mutating DEST.
-        exp_mul_21f_pack_tiles(dst_exp_start, dst_mul_start, 0U);
+        exp_mul_21f_pack_tiles(dst_exp_start, dst_mul_start, 0U /*num_tiles*/);
         if constexpr (use_single_tile_api != 0U) {
             // Interleave pack_tile between consecutive exp_mul_21f_pack_tile calls.
             for (uint32_t i = 0U; i < batch_pairs; ++i) {
