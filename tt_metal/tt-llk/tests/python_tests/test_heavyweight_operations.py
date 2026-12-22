@@ -599,6 +599,25 @@ def test_run_l1_takes_the_reuse_dest_seed_as_operand_0s_own_tile():
     assert _unpacked(golden, out) == [23.0]
 
 
+def test_the_reuse_dest_seed_truncates_into_a_16_bit_dest():
+    """The seed is a MOVA2D, so 1 + 2^-8 + 2^-10 lands in a bf16 Dest as 1.0
+    where rounding would give 1 + 2^-7. Adding zero keeps it."""
+    golden = EltwiseBinaryReuseDestGolden(
+        MathOperation.Elwadd,
+        MathFidelity.LoFi,
+        EltwiseBinaryReuseDestType.DEST_TO_SRCA,
+        arch=QUASAR,
+    )
+    out = golden.run(
+        [torch.full((TILE,), 1.0 + 2**-8 + 2**-10), torch.zeros(TILE)],
+        DataFormat.Float32,
+        DataFormat.Float16_b,
+        dest_format=DataFormat.Float16_b,
+        layout=ReuseDestLayout(inner_dim=1),
+    )
+    assert out.flatten().float().tolist() == [1.0] * TILE
+
+
 def test_run_l1_names_the_inputs_a_sequence_cannot_supply():
     golden = EltwiseBinaryGolden(MathOperation.Elwadd, MathFidelity.LoFi, arch=QUASAR)
     with pytest.raises(  # allow-pytest.raises: host-only test
