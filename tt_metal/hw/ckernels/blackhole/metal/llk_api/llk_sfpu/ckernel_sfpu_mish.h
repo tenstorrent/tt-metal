@@ -78,11 +78,11 @@ inline void calculate_mish() {
 
             v_if(x >= 0.0f) {
                 // x * (1 - 2/denom)
-                result = x * (1.0f - 2.0f * inv_denom);
+                result = x * (1.0f - sfpi::vConstFloatPrgm0 * inv_denom);
             }
             v_else {
                 // Stable for x < 0: output x * u(u+2) / denom is itself small
-                sfpi::vFloat numer = u * (u + 2.0f);
+                sfpi::vFloat numer = u * (u + sfpi::vConstFloatPrgm0);
                 result = x * (numer * inv_denom);
             }
             v_endif;
