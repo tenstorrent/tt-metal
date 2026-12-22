@@ -18,7 +18,7 @@ from models.experimental.mol1.modules.common import (
 )
 from models.experimental.mol1.modules.pairformer import TTPairformerStack
 from models.experimental.mol1.ops.atom_ops import gather_rows_ttnn
-from models.experimental.mol1.ops.common import TILE_SIZE, round_up_tile
+from models.experimental.mol1.ops.common import TILE_SIZE, round_up_tile, safe_deallocate
 from models.experimental.mol1.ops.confidence_ops import (
     build_slot_bucket_plan,
     distance_bin_one_hot_ttnn,
@@ -382,6 +382,34 @@ class TTConfidenceHead(Module):
 
             if len(coords_shape) == 3:
                 n_sample, n_tok, _ = coords_shape
+                if n_sample == 1:
+                    c_0_rm = (
+                        ttnn.to_layout(x_pred_rep_coords, ttnn.ROW_MAJOR_LAYOUT)
+                        if x_pred_rep_coords.layout != ttnn.ROW_MAJOR_LAYOUT
+                        else x_pred_rep_coords
+                    )
+                    c_0 = ttnn.reshape(c_0_rm, (n_tok, 3))
+                    try:
+                        plddt_0, pae_0, pde_0, res_0 = self.forward_single_sample(
+                            s_trunk_norm=s_trunk_norm,
+                            z_base=z_base,
+                            x_pred_rep_coords=c_0,
+                            atom_to_token_idx_ttnn=atom_to_token_idx_ttnn,
+                            slot_plan=slot_plan,
+                            pair_mask=pair_mask,
+                            n_valid=n_valid,
+                            chunk_size=chunk_size,
+                            pair_transition_chunk_size=pair_transition_chunk_size,
+                        )
+                    finally:
+                        safe_deallocate(c_0, x_pred_rep_coords, c_0_rm)
+                        safe_deallocate(c_0_rm, x_pred_rep_coords)
+                    return (
+                        ttnn.unsqueeze(plddt_0, 0),
+                        ttnn.unsqueeze(pae_0, 0),
+                        ttnn.unsqueeze(pde_0, 0),
+                        ttnn.unsqueeze(res_0, 0),
+                    )
                 plddts, paes, pdes, resolveds = [], [], [], []
                 for i in range(n_sample):
                     c_i_3d = ttnn.slice(x_pred_rep_coords, [i, 0, 0], [i + 1, n_tok, 3])
@@ -398,16 +426,14 @@ class TTConfidenceHead(Module):
                         chunk_size=chunk_size,
                         pair_transition_chunk_size=pair_transition_chunk_size,
                     )
-                    if c_i_rm is not c_i_3d:
-                        ttnn.deallocate(c_i_rm)
-                    ttnn.deallocate(c_i_3d)
+                    safe_deallocate(c_i, x_pred_rep_coords, c_i_rm, c_i_3d)
+                    safe_deallocate(c_i_rm, x_pred_rep_coords, c_i_3d)
+                    safe_deallocate(c_i_3d, x_pred_rep_coords)
                     plddts.append(ttnn.unsqueeze(plddt_i, 0))
                     paes.append(ttnn.unsqueeze(pae_i, 0))
                     pdes.append(ttnn.unsqueeze(pde_i, 0))
                     resolveds.append(ttnn.unsqueeze(res_i, 0))
 
-                if n_sample == 1:
-                    return plddts[0], paes[0], pdes[0], resolveds[0]
                 plddt_all = ttnn.concat(plddts, dim=0)
                 pae_all = ttnn.concat(paes, dim=0)
                 pde_all = ttnn.concat(pdes, dim=0)

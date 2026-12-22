@@ -28,7 +28,7 @@ from models.experimental.mol1.tests.utils import check_accuracy
 
 def _make_diffusion_inputs(n_token: int, n_atom: int, n_sample: int, seed: int = 700):
     ensure_mol1_src_on_path()
-    from mol.model.mol import update_input_feature_dict
+    from mol.model.modules.transformer import rearrange_qk_to_dense_trunk
 
     gen = torch.Generator().manual_seed(seed)
     base = torch.arange(n_token, dtype=torch.int64)
@@ -48,6 +48,19 @@ def _make_diffusion_inputs(n_token: int, n_atom: int, n_sample: int, seed: int =
     ref_space_uid = torch.randint(0, max(1, n_token // 10), (n_atom,), generator=gen, dtype=torch.int64)
     relp = torch.randn((n_token, n_token, 139), generator=gen, dtype=torch.float32) * 0.2
 
+    with torch.no_grad():
+        q_trunked_list, k_trunked_list, pad_info = rearrange_qk_to_dense_trunk(
+            q=[ref_pos, ref_space_uid],
+            k=[ref_pos, ref_space_uid],
+            dim_q=[-2, -1],
+            dim_k=[-2, -1],
+            n_queries=32,
+            n_keys=128,
+            compute_mask=True,
+        )
+        d_lm = q_trunked_list[0][..., None, :] - k_trunked_list[0][..., None, :, :]
+        v_lm = (q_trunked_list[1][..., None].int() == k_trunked_list[1][..., None, :].int()).unsqueeze(dim=-1)
+
     feat = {
         "atom_to_token_idx": atom_to_token_idx,
         "ref_pos": ref_pos,
@@ -57,8 +70,10 @@ def _make_diffusion_inputs(n_token: int, n_atom: int, n_sample: int, seed: int =
         "ref_atom_name_chars": ref_atom_name_chars,
         "ref_space_uid": ref_space_uid,
         "relp": relp,
+        "d_lm": d_lm,
+        "v_lm": v_lm,
+        "pad_info": pad_info,
     }
-    feat = update_input_feature_dict(feat)
 
     s_inputs = torch.randn((n_token, 449), generator=gen, dtype=torch.float32) * 0.5
     s_trunk = torch.randn((n_token, 384), generator=gen, dtype=torch.float32) * 0.5

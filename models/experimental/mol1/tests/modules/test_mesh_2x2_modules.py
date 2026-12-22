@@ -101,8 +101,8 @@ def test_mesh_2x2_dp_diffusion_transformer_block_fp32(mesh_2x2):
         f"[mesh2x2_dp4_DiffTransBlk_vs_serial] PCC={pcc_dp_vs_serial:.6f} RMSE/std={rmse_dp*100:.6f}% max_abs={max_abs_dp:.3e}",
         flush=True,
     )
-    assert max_abs_dp == 0.0 and pcc_dp_vs_serial == 1.0, (
-        f"4-chip DP must be bit-exact vs serial! max_abs={max_abs_dp}"
+    assert torch.equal(serial_s0, actual_dp[0:1]) and max_abs_dp == 0.0 and pcc_dp_vs_serial >= 1.0 - 1e-12, (
+        f"4-chip DP must be bit-exact vs serial! max_abs={max_abs_dp} pcc={pcc_dp_vs_serial}"
     )
     check_accuracy(ref_all, actual_dp, dtype=ttnn.float32, name="mesh2x2_dp4_DiffTransBlk_fp32_N245")
 

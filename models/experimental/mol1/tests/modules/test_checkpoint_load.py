@@ -242,6 +242,38 @@ def test_real_weights_forward_parity_blocks(mesh_1x1):
     z320 = torch.randn((n_tok, n_tok, 320), generator=gen, dtype=torch.float32) * 0.5
     with torch.no_grad():
         ref_s, ref_z = ref_pf(s_in, z320, pair_mask=None)
+        ref_pf_bf16 = PairformerBlock(n_heads=16, c_z=320, c_s=384, hidden_scale_up=True).eval().bfloat16()
+        ref_pf_bf16.load_state_dict({k: v.bfloat16() for k, v in pf_sd.items()}, strict=True)
+        _, ref_z_bf16 = ref_pf_bf16(s_in.bfloat16(), z320.bfloat16(), pair_mask=None)
+        # Per-sublayer diagnostic on real blk8 weights
+        from models.experimental.mol1.tests.utils import compute_quality_metrics
+        p_bf16, r_bf16, m_bf16 = compute_quality_metrics(ref_z, ref_z_bf16.float())
+        print(f"[DIAG real_ckpt_Pairformer_blk8.z] PyTorch CPU BF16 vs FP32: PCC={p_bf16:.6f} RMSE/std={r_bf16*100:.4f}% max_abs={m_bf16:.3e}", flush=True)
+        # Step-by-step sublayer check (FP32 ref vs TTNN)
+        r_tmo = ref_pf.tri_mul_out(z320, mask=None)
+        r_z1 = z320 + r_tmo
+        r_tmi = ref_pf.tri_mul_in(r_z1, mask=None)
+        r_z2 = r_z1 + r_tmi
+        r_tas = ref_pf.tri_att_start(r_z2, mask=None)
+        r_z3 = r_z2 + r_tas
+        r_tae = ref_pf.tri_att_end(r_z3.transpose(-2, -3).contiguous(), mask=None).transpose(-2, -3).contiguous()
+        r_z4 = r_z3 + r_tae
+        r_pt = ref_pf.pair_transition(r_z4)
+        for lbl, t_sub_ref, fn_tt, inp_t in [
+            ("tri_mul_out", r_tmo, tt_pf.tri_mul_out, z320),
+            ("tri_mul_in", r_tmi, tt_pf.tri_mul_in, r_z1),
+            ("tri_att_start", r_tas, tt_pf.tri_att_start, r_z2),
+            ("tri_att_end", r_tae, tt_pf.tri_att_end, r_z3),
+            ("pair_transition", r_pt, tt_pf.pair_transition, r_z4),
+        ]:
+            inp_tt = to_ttnn(inp_t, mesh_1x1, ttnn.bfloat16)
+            out_tt = fn_tt(inp_tt)
+            out_cpu = from_ttnn(out_tt)
+            ttnn.deallocate(inp_tt)
+            ttnn.deallocate(out_tt)
+            ps, rs, ms = compute_quality_metrics(t_sub_ref, out_cpu)
+            print(f"[DIAG real_ckpt_blk8.{lbl:15s}] TTNN vs FP32: PCC={ps:.6f} RMSE/std={rs*100:.4f}% max_abs={ms:.3e} ref_max={t_sub_ref.abs().max():.2f}", flush=True)
+
     s_tt = to_ttnn(s_in, mesh_1x1, ttnn.bfloat16)
     z_tt = to_ttnn(z320, mesh_1x1, ttnn.bfloat16)
     act_s_tt, act_z_tt = tt_pf(s_tt, z_tt)
@@ -249,6 +281,8 @@ def test_real_weights_forward_parity_blocks(mesh_1x1):
     for t in (s_tt, z_tt, act_s_tt, act_z_tt):
         ttnn.deallocate(t)
     tt_pf.deallocate_weights()
+    p_tt_bf16, r_tt_bf16, m_tt_bf16 = compute_quality_metrics(ref_z_bf16.float(), act_z)
+    print(f"[DIAG real_ckpt_Pairformer_blk8.z] TTNN BF16 vs PyTorch BF16: PCC={p_tt_bf16:.6f} RMSE/std={r_tt_bf16*100:.4f}% max_abs={m_tt_bf16:.3e}", flush=True)
     check_accuracy(ref_s, act_s, dtype=ttnn.bfloat16, name="real_ckpt_Pairformer_blk8.s")
     check_accuracy(ref_z, act_z, dtype=ttnn.bfloat16, name="real_ckpt_Pairformer_blk8.z")
 
