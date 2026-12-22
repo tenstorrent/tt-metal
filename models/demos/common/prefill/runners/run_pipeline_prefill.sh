@@ -109,6 +109,8 @@ fi
 FWD_ENV=""
 [ -n "${PREFILL_MANIFEST:-}" ] && FWD_ENV="${FWD_ENV} -x PREFILL_MANIFEST"
 [ -n "${PREFILL_MODEL:-}" ] && FWD_ENV="${FWD_ENV} -x PREFILL_MODEL"
+[[ -v PREFILL_INDEXER_CACHE_DTYPE ]] && FWD_ENV="${FWD_ENV} -x PREFILL_INDEXER_CACHE_DTYPE"
+[ -n "${PREFILL_MODEL_DESCRIPTOR_PATH:-}" ] && FWD_ENV="${FWD_ENV} -x PREFILL_MODEL_DESCRIPTOR_PATH"
 
 exec python3 ttnn/ttnn/distributed/ttrun.py \
   --tcp-interface "$TCP_IFACE" \

@@ -134,7 +134,7 @@ static void run_dfb_size_override_test(
 
     auto device_range = distributed::MeshCoordinateRange(mesh_device.shape());
     distributed::MeshWorkload mesh_workload;
-    mesh_workload.add_program(device_range, experimental::MakeProgramFromSpec(mesh_device, spec));
+    mesh_workload.add_program(device_range, Program(mesh_device, spec));
     Program& program = mesh_workload.get_programs().at(device_range);
 
     const auto input =
@@ -169,7 +169,7 @@ static void run_dfb_size_override_test(
             run_params.dfb_run_overrides.push_back(
                 {.dfb = DFB_NAME, .entry_size = step.entry_size, .num_entries = step.num_entries});
         }
-        experimental::SetProgramRunArgs(program, run_params);
+        program.set_program_run_args(run_params);
 
         // Overrides are reflected in host-side state immediately.
         auto dfb = program.impl().get_dataflow_buffer(program.impl().get_dfb_handle(*DFB_NAME));
@@ -185,7 +185,7 @@ static void run_dfb_size_override_test(
             tt_driver_atomics::mfence();
             ASSERT_EQ(rdback, input);
         }
-        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), mesh_workload, /*blocking=*/true);
+        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), mesh_workload, /*blocking=*/true);
 
         std::vector<uint32_t> output;
         slow_dispatch::ReadFromBuffer(out_tensor.mesh_buffer(), output);
@@ -346,7 +346,7 @@ TEST_F(UnitMeshAnyDispatchFixture, DataflowBufferSizeOverrideReenqueue) {
 
     const distributed::MeshCoordinateRange device_range(mesh_device.shape());
     distributed::MeshWorkload mesh_workload;
-    mesh_workload.add_program(device_range, experimental::MakeProgramFromSpec(mesh_device, spec));
+    mesh_workload.add_program(device_range, Program(mesh_device, spec));
     Program& program = mesh_workload.get_programs().at(device_range);
 
     const uint32_t producer_result_l1 = top_of_l1_scratch_addr(mesh_device, 2 * extent_record_bytes);
@@ -364,7 +364,7 @@ TEST_F(UnitMeshAnyDispatchFixture, DataflowBufferSizeOverrideReenqueue) {
     // {entry_size, stride_size, total_num_entries, total_size_bytes, local_num_entries, local_size_bytes,
     //  ring_span_bytes, ring_span_num_entries}.
     auto enqueue_and_expect_extent = [&](uint32_t entry_size, uint32_t num_entries) {
-        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), mesh_workload, /*blocking=*/true);
+        distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(0), mesh_workload, /*blocking=*/true);
         const uint32_t total_size_bytes = entry_size * num_entries;
         const std::vector<uint32_t> expected = {
             entry_size,
@@ -382,12 +382,12 @@ TEST_F(UnitMeshAnyDispatchFixture, DataflowBufferSizeOverrideReenqueue) {
         }
     };
 
-    experimental::SetProgramRunArgs(program, run_params);
+    program.set_program_run_args(run_params);
     enqueue_and_expect_extent(initial_entry_size, initial_num_entries);
 
     run_params.dfb_run_overrides.push_back(
         {.dfb = DFB_NAME, .entry_size = override_entry_size, .num_entries = override_num_entries});
-    experimental::SetProgramRunArgs(program, run_params);
+    program.set_program_run_args(run_params);
     enqueue_and_expect_extent(override_entry_size, override_num_entries);
 }
 
