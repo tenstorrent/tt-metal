@@ -15,10 +15,8 @@ other, each piece being a translation of the matching sub-box, splitting only at
 needs a whole tensor, so resharding never materialises one.
 
 The transforms are derived from declarations the fusing layer makes (``fused_segments`` on a fused weight,
-``logical_extent`` on a padded vocab weight); see ``declared_transform``. A fused declaration names its segments
-(``("q", 4096), ("k", 1024), ("v", 1024)``); the checkpoint records the names with the sizes, so a load into a model
-whose fused weight holds other segments, or the same ones in another order, is refused rather than read with each
-segment's rows under another segment's name (``FusedSegments``).
+``logical_extent`` on a padded vocab weight); see ``declared_transform``. A fused declaration also names its
+segments, which the checkpoint records; see ``FusedSegments``.
 """
 
 from __future__ import annotations

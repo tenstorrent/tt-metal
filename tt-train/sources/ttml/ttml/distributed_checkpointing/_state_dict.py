@@ -439,13 +439,11 @@ def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
 
 
 def check_fused_segments_match(live: LiveTensor, entry: Entry) -> None:
-    """Refuse to load a fused weight whose declared segments differ from the checkpoint's.
+    """Refuse to load a fused weight whose declared segments differ from the checkpoint's (see ``FusedSegments``).
 
-    The planner maps rows through each side's own transform, so it would copy canonical rows ``[k; v]`` into a weight
-    that declares ``(v, k)`` without a word when the sizes agree, and into ``(q, k, v)`` from ``(k, q, v)`` whenever
-    the total does: every segment's rows would load under another segment's name. Both sides must declare the same
-    names, sizes and order on the same dim, or neither side may declare any: a checkpoint saved without segments
-    cannot say which rows hold which projection, and a live weight without them cannot say where they go."""
+    The planner maps rows through each side's own transform, so it would otherwise copy canonical rows ``[k; v]`` into
+    a weight that declares ``(v, k)`` without a word. Both sides must declare the same names, sizes and order on the
+    same dim, or neither side may declare any."""
     saved, wanted = entry.fused, live.info.fused
     if saved == wanted:
         return
