@@ -202,6 +202,18 @@
       "deprecated_in": "0.85",
       "grace": "4w",
       "owners": ["abdulla-TT"]
+    },
+    {
+      "id": "moreh-softmax",
+      "description": "ttnn.moreh_softmax is deprecated in favor of ttnn.softmax (tt-metal#70945); op=SOFTMIN / LOGSOFTMAX callers use ttnn.moreh_softmin / ttnn.moreh_logsoftmax. C++ callers get [[deprecated]]; Python callers get a FutureWarning at each call site. There are no in-repo callers outside its own tests and the scripts that exercise the moreh op itself. The cleanup PR deletes the moreh_softmax function, its binding, the ttnn.operations.moreh.softmax alias and its tests, but keeps moreh_softmax/device/kernels, which ttnn.softmax uses; moreh_softmin, moreh_logsoftmax and moreh_softmax_backward are not part of this deprecation.",
+      "files": [
+        "ttnn/cpp/ttnn/operations/moreh/moreh_softmax/moreh_softmax.hpp",
+        "ttnn/cpp/ttnn/operations/moreh/moreh_softmax/moreh_softmax_nanobind.cpp"
+      ],
+      "introduced_by_pr": 71031,
+      "deprecated_in": "0.86",
+      "grace": "4w",
+      "owners": ["Aswinmcw"]
     }
   ]
 }
