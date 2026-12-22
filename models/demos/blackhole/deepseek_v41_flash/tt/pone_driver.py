@@ -61,6 +61,7 @@ from dataclasses import dataclass, field
 from typing import NamedTuple
 
 from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
+from models.demos.blackhole.deepseek_v41_flash.tt import ph_flags as PF
 
 # ---- switches -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------
 
@@ -680,6 +681,9 @@ class PPrefill:
                         self.stats["lost_starts"] = self.stats.get("lost_starts", 0) + 1
                     st = life.pos
                     self.stats["prebind_used"] = self.stats.get("prebind_used", 0) + 1
+            early = None
+            if life is None and not img and PF.on("DSV41_PH_EARLY"):
+                early = self._early_engram(u, it.tokens, st, e, total)
             if life is None:
                 # ``vis`` holds every image request of the step (value: its VisionSeq so far, or None): bound nocommit (never published / resumed, PLAN.md J)
                 noc = (u in nocommit) if nocommit is not None else (vis is not None and u in vis)
@@ -725,7 +729,11 @@ class PPrefill:
                 self._check_zone_cut(u, rid, st, e, total)
             busy = False
             plan = list(plan_chunks(st, e, self._sizes_for(u, rid, st, total, image=img), total=total))
-            if life is None and not img and plan and os.environ.get("DSV41_PFINT_EEARLY", "0") == "1":
+            if early is not None and plan and tuple(early) == (plan[0].lo, plan[0].hi, plan[0].size):
+                self.stats["ph_early_used"] = self.stats.get("ph_early_used", 0) + 1
+            elif life is None and not img and plan and os.environ.get("DSV41_PFINT_EEARLY", "0") == "1":
+                if early is not None:
+                    self.stats["ph_early_missed"] = self.stats.get("ph_early_missed", 0) + 1
                 # (a new request's first chunk: its Engram host bytes start on the engram workers now, behind the bind, under the restore and
                 # the chunk's own host half; the chunk then only uploads them. Same bytes: used only for these exact ids and tail)
                 f = getattr(self.backend, "epre_first", None)
@@ -801,6 +809,28 @@ class PPrefill:
             out[u] = got[u]
             self.lc.decoding(u)
         return out
+
+    def _early_engram(self, u, tokens, st, e, total):
+        """DSV41_PH_EARLY (lane rf-phost, default off, read per call): a new request's first chunk as the plan will cut it from its
+        planned start (the lane's size rule at st) handed to the backend's Engram prepack BEFORE the bind, so the host bytes are computed
+        while the bind / restore run (EEARLY submits them after). A lost hit (the bind returns h < st) or another plan: the chunk
+        recomputes (a miss: the same bytes). -> (lo, hi, size) submitted, or None"""
+        f = getattr(self.backend, "epre_at", None)
+        if f is None:
+            return None
+        sizes = (request_size(st, total, self.cap.sizes),) if lane_on() else self.cap.sizes
+        try:
+            ch = plan_chunks(st, e, sizes, total=total)[0]
+            n = f(u, tokens, ch.lo, ch.hi, ch.size)
+        except Exception as e_:  # noqa: BLE001 - a prepack is a hint
+            self.stats["ph_early_failed"] = self.stats.get("ph_early_failed", 0) + 1
+            if self.stats["ph_early_failed"] == 1:
+                self.log(
+                    f"pone: DSV41_PH_EARLY prepack failed ({type(e_).__name__}: {e_}); chunks compute their own rows"
+                )
+            return None
+        self.stats["ph_early"] = self.stats.get("ph_early", 0) + int(bool(n))
+        return (int(ch.lo), int(ch.hi), int(ch.size)) if n else None
 
     def _retry_later(self, u, rid, st, why):
         """pone wire hunk (rr): PBusy for user u's request at ``st``: nothing of this piece was computed; the request's life ends here (a parked
@@ -978,6 +1008,7 @@ class PPrefill:
         backend's preunpark (P's slot, parking the holder if it must, and the store bound at c with its rebuild deferred: the pieces run
         between D's replays). -> c or None (declined: rid not a parked request of this driver, DEFER off, no slot)."""
         u = self.lc.user_of(rid)
+        _flush_postq(self.backend)
         b = getattr(self.backend, "inner", self.backend)
         if u is None or u not in (getattr(b, "parked", None) or {}) or not hasattr(b, "preunpark"):
             self.stats["preunpark_declined"] = self.stats.get("preunpark_declined", 0) + 1
@@ -997,7 +1028,10 @@ class PPrefill:
         -> True while pieces remain"""
         b = getattr(self.backend, "inner", self.backend)
         f = getattr(b, "rebuild_step", None)
-        return bool(f()) if f is not None else False
+        if f is None:
+            return False
+        _flush_postq(self.backend)
+        return bool(f())
 
     def _check_zone_cut(self, u, rid, st, e, total):
         """a non-final piece that crosses the split cut (a plugin without ``prefill_zone_cut``, or a lost start re-planned from below the cut): the zone
@@ -1019,6 +1053,13 @@ class PPrefill:
         while len(self._inflight) >= self.cap.inflight:
             self.stats["inflight_waits"] += 1
             self.backend.wait(self._inflight.popleft())
+
+
+def _flush_postq(backend):
+    """DSV41_PH_POSTQ: a commit the APC backend deferred runs before P work that goes to the inner backend directly"""
+    f = getattr(backend, "flush_postq", None)
+    if f is not None:
+        f()
 
 
 def vision_install_hook(cap, log=None):
@@ -1078,6 +1119,10 @@ def build(gen):
     gen_log(
         f"pone ON: every prefill runs on P ({type(backend).__name__}); step {cap.step_tokens} tokens, sizes {cap.sizes}, {cap.step_users} request(s) per step, {cap.inflight} chunk(s) in flight"
     )
+    if os.environ.get("DSV41_PH_TL", "0") == "1":
+        from models.demos.blackhole.deepseek_v41_flash.tt import ph_tl
+
+        ph_tl.install(gen_log)
     return PPrefill(backend, cap, release_user=None, log=gen_log, restart=_restart_hook, retry=_retry_hook())
 
 
@@ -1449,6 +1494,9 @@ def _call_prof():
 
 def prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw):
     """``_prefill_forward`` (below), under DSV41_PFSHORT_PROF's profiler when it is set"""
+    PF.refresh()
+    if os.environ.get("DSV41_PH_TL", "0") == "1":
+        return _ph_tl_call(gen, tokens, ends, empty_slots, start_pos, *args, **kw)
     prof = _call_prof()
     if prof is None:
         return _prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw)
@@ -1459,6 +1507,27 @@ def prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw):
     )
     pop = "short" if len(ends) == 1 and int(ends[0]) - int(st[0]) < 128 else "other"
     return prof.run(pop, lambda: _prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw))
+
+
+def _ph_tl_call(gen, tokens, ends, empty_slots, start_pos, *args, **kw):
+    """DSV41_PH_TL=1 (diagnostics): the call under tt/ph_tl.py's timeline (and DSV41_PFSHORT_PROF's profiler when set)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import ph_tl
+
+    ph_tl.call_begin(gen)
+    try:
+        prof = _call_prof()
+        if prof is None:
+            return _prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw)
+        st = (
+            start_pos.tolist()
+            if hasattr(start_pos, "tolist")
+            else (start_pos if start_pos is not None else [0] * len(ends))
+        )
+        pop = "short" if len(ends) == 1 and int(ends[0]) - int(st[0]) < 128 else "other"
+        return prof.run(pop, lambda: _prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw))
+    finally:
+        last = getattr(getattr(gen, "pp", None), "last", None) or {}
+        ph_tl.call_end(gen, dict(step=last, ends=[int(e) for e in ends], pieces=getattr(gen, "_ph_pieces", None)))
 
 
 def _prefill_forward(
@@ -1594,6 +1663,8 @@ def _prefill_forward(
                 request_ids[i] if request_ids is not None and i < len(request_ids) else None,
             )
     run = [it for i, it in enumerate(items) if i not in skipped and i not in restart]
+    if os.environ.get("DSV41_PH_TL", "0") == "1":
+        gen._ph_pieces = [(int(it.user), int(it.start), int(it.end), int(total_map[it.user])) for it in run]
     if run:
         if AS.TL:
             AS.tl_mark("pf_run0")

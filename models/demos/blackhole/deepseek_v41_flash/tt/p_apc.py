@@ -1580,6 +1580,11 @@ class ApcBackend:
         f = getattr(self.inner, "epre_first", None)
         return f(user, tokens, lo, hi, size) if f is not None else 0
 
+    def epre_at(self, user, tokens, lo, hi, size):
+        """DSV41_PH_EARLY (pone_driver.PPrefill.run, before the bind): the inner backend's Engram prepack of a new request's first chunk"""
+        f = getattr(self.inner, "epre_at", None)
+        return f(user, tokens, lo, hi, size) if f is not None else 0
+
     def __init__(self, inner, apc, sizes=(1024, 2048, 3072, 4096, 5120), log=print):
         self.inner, self.apc, self.sizes, self.log = inner, apc, tuple(sorted(sizes)), log
         self.lag = {}  # user -> (h, start): a lost hit to compute before the driver's first chunk
@@ -1622,6 +1627,7 @@ class ApcBackend:
         ``HitPlan.src_rid`` (None when not provable: a full rebuild). With the flag on and no ``keys``: the key tokens from ``tokens=`` in
         ``kw`` or the hook's key-token cache of ``rid`` (None when neither has them: the store tracks nothing). Keys shorter than h -> None.
         """
+        self.flush_postq()  # (DSV41_PH_POSTQ: a deferred commit runs before any later P work)
         u = int(user)
         tp = time.perf_counter()
         h, plan = self.apc.begin(user, rid, start, total, nocommit)
@@ -1786,6 +1792,7 @@ class ApcBackend:
         )
 
     def chunk(self, user, tokens, lo, hi, size, final, vis, want_logits):
+        self.flush_postq()  # (DSV41_PH_POSTQ: a deferred commit runs before any later P work)
         u = int(user)
         self._rebind(u, lo)
         self._restore(u, tokens)
@@ -1816,7 +1823,9 @@ class ApcBackend:
         armed = tap is not None and hasattr(self.inner, "tap_arm") and bool(self.inner.tap_arm(u, tap))
         if tap is not None and not armed:
             self.apc.stats["tap_missed"] += 1
+        deferred = False
         try:
+            rep0 = self._replays()
             ev = self.inner.chunk(u, tokens, lo, hi, size, final, vis, want_logits)
             self.pos[u] = int(hi)
             for fn in self.head_pending.pop(
@@ -1825,43 +1834,115 @@ class ApcBackend:
                 fn()
             if self.apc.committing(u):
                 hr = getattr(self.inner, "halo_rows", None)
-                held = []
-                inner_s = [0.0]
 
-                def rows_at(at):
-                    def get(layers):
-                        ti = time.perf_counter()
-                        r = hr(u, at, layers)
-                        inner_s[0] += time.perf_counter() - ti
-                        held.append(r)
-                        return r
+                def commit():
+                    held = []
+                    inner_s = [0.0]
 
-                    return get
+                    def rows_at(at):
+                        def get(layers):
+                            ti = time.perf_counter()
+                            r = hr(u, at, layers)
+                            inner_s[0] += time.perf_counter() - ti
+                            held.append(r)
+                            return r
 
-                tc = time.perf_counter()
-                try:
-                    self.apc.commit(
-                        u,
-                        tokens,
-                        lo,
-                        hi,
-                        carry_rows=rows_at(hi) if hr is not None else None,
-                        tap_rows=rows_at(tap) if (armed and hr is not None) else None,
-                        tapped_at=tap if armed else None,
-                    )
-                    if armed:
-                        self.apc.stats["taps"] += 1
-                    if sp is not None:
-                        sp["commit"] += 1e3 * (time.perf_counter() - tc - inner_s[0])
-                finally:
-                    fr = getattr(self.inner, "free_rows", None)
-                    for r in held:
-                        if fr is not None:
-                            fr(u, r)
+                        return get
+
+                    tc = time.perf_counter()
+                    try:
+                        self.apc.commit(
+                            u,
+                            tokens,
+                            lo,
+                            hi,
+                            carry_rows=rows_at(hi) if hr is not None else None,
+                            tap_rows=rows_at(tap) if (armed and hr is not None) else None,
+                            tapped_at=tap if armed else None,
+                        )
+                        if armed:
+                            self.apc.stats["taps"] += 1
+                        if sp is not None:
+                            sp["commit"] += 1e3 * (time.perf_counter() - tc - inner_s[0])
+                    finally:
+                        fr = getattr(self.inner, "free_rows", None)
+                        for r in held:
+                            if fr is not None:
+                                fr(u, r)
+
+                if final and self._postq_wanted(size, rep0):
+                    deferred = self._postq_add(u, commit, armed)
+                if not deferred:
+                    commit()
             return ev
         finally:
-            if armed:
+            if armed and not deferred:
                 self.inner.tap_disarm(u)
+
+    # ---- DSV41_PH_POSTQ (lane rf-phost, default off): a final chunk's APC commit in the next decode round's shadow ------------------------
+    def _replays(self):
+        """P's chunk-trace replays so far (None: no trace set): a final chunk with no new replay ran eager"""
+        ts = getattr(getattr(getattr(self.inner, "p", None), "runtime", None), "ptraces", None)
+        return None if ts is None else int(ts.stats.get("replayed", 0))
+
+    def _postq_wanted(self, size, rep0):
+        """DSV41_PH_POSTQ (read per P call, ph_flags): 1 = a final chunk that ran eager (the device is done before the host reaches the
+        commit: its host time is the call's tail); 2 = also a final chunk of a size below P's main one (the 1024 lane: host after the
+        replay ~ device); 3 = every final chunk. The commit then runs in the next decode round's shadow (admit_shadow's queue, a must
+        item), before any later P work of any user (flush_postq) and before the user's pages go (drop)."""
+        from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
+        from models.demos.blackhole.deepseek_v41_flash.tt import ph_flags as PF
+
+        mode = PF.value("DSV41_PH_POSTQ")
+        if mode in ("", "0") or AS.Q is None:
+            return False
+        eager = rep0 is not None and self._replays() == rep0
+        if mode == "1":
+            return eager
+        if mode == "2":
+            return eager or int(size) < max(self.sizes)
+        return mode == "3"
+
+    def _postq_add(self, u, commit, armed):
+        from models.demos.blackhole.deepseek_v41_flash.tt import admit_shadow as AS
+
+        q = self.__dict__.setdefault("_postq", {})
+        if u in q:  # (never two pending for one user: the older runs first)
+            self.flush_postq(u)
+
+        def run():
+            try:
+                commit()
+            finally:
+                if armed:
+                    self.inner.tap_disarm(u)
+
+        q[u] = run
+        self.__dict__.setdefault("postq_stats", {"deferred": 0, "ran_shadow": 0, "ran_flush": 0})["deferred"] += 1
+        AS.Q.add(("ph_postq", u, id(run)), "ph_postq", lambda: self._postq_shadow(u, run), must=True)
+        return True
+
+    def _postq_shadow(self, u, run):
+        q = self.__dict__.get("_postq", {})
+        if q.get(u) is run:
+            q.pop(u)
+            self.postq_stats["ran_shadow"] += 1
+            run()
+
+    def flush_postq(self, user=None):
+        """every deferred commit (or ``user``'s) now: before any P work that could reuse P's slot / the user's pages / the APC binding"""
+        q = self.__dict__.get("_postq")
+        if not q:
+            return 0
+        us = [int(user)] if user is not None else list(q)
+        n = 0
+        for x in us:
+            run = q.pop(x, None)
+            if run is not None:
+                self.postq_stats["ran_flush"] += 1
+                run()
+                n += 1
+        return n
 
     def wait(self, ev):
         return self.inner.wait(ev)
@@ -1884,6 +1965,7 @@ class ApcBackend:
         """user's request gives up its P slot at its position c (a chunk end, right after that chunk: P's carry at c is still in P's window):
         a halo record at c (``PoneApc.park_record``: rel7's snapshot-on-evict for P). Call BEFORE the inner frees P's slot. -> None (parked: ``unpark`` resumes it exactly at c)
         or why not"""
+        self.flush_postq()  # (DSV41_PH_POSTQ: a deferred commit runs before any later P work)
         u = int(user)
         c = self.pos.get(u)
         if c is None:
@@ -1913,6 +1995,7 @@ class ApcBackend:
         """the parked request of user back at c: AFTER the inner's store bind at c (its views rebuilt) and with P's slot fresh: the record's
         carry -> the rings (``inner.put_carry``) / per-user halos + the hooks (``carry_restored(rows=)``: the store's exact ring load);
         the user's k_cache / pages / host history are its own and untouched. -> c"""
+        self.flush_postq()  # (DSV41_PH_POSTQ: a deferred commit runs before any later P work)
         u = int(user)
         c = self.parked.pop(u)
         plan = self.apc.park_plan(u, c)
@@ -1988,6 +2071,7 @@ class ApcBackend:
         return True, f"idle ok: pages free per row {[r['pages_free'] for r in s['rows']]}"
 
     def drop(self, user):
+        self.flush_postq()  # (DSV41_PH_POSTQ: a deferred commit runs before any later P work)
         u = int(user)
         self._log_split(u, "drop")
         self.parked.pop(u, None)
