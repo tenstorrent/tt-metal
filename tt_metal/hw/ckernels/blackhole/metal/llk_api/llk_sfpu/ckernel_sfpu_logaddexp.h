@@ -24,11 +24,17 @@ namespace ckernel::sfpu {
 // (ln 2, or 1 in base 2) and cannot disturb that answer. Opposite infinities give an
 // infinite, not NaN, gap and a zero correction, so max(a, b) already holds the right
 // infinity.
-sfpi_inline sfpi::vFloat _sfpu_logaddexp_max_gap_(const sfpi::vFloat& a, const sfpi::vFloat& b, sfpi::vFloat& result) {
+//
+// The difference and the sum are both taken before the maximum. The operands are then dead at
+// the SFPSWAP, which orders them in place: taken first, it needs a copy of each operand. The
+// sum is only read in the NaN-gap lanes.
+sfpi_inline sfpi::vFloat _sfpu_logaddexp_max_gap_(sfpi::vFloat a, sfpi::vFloat b, sfpi::vFloat& result) {
+    sfpi::vFloat gap = a - b;
+    sfpi::vFloat sum = a + b;
     result = sfpi::max(a, b);
-    sfpi::vFloat gap = sfpi::abs(a - b);
+    gap = sfpi::abs(gap);
     v_if(sfpi::is_nan(gap)) {
-        result = a + b;
+        result = sum;
         gap = 0.0f;
     }
     v_endif;
@@ -44,10 +50,14 @@ sfpi_inline sfpi::vFloat _sfpu_logaddexp_max_gap_(const sfpi::vFloat& a, const s
 // case, returns ln 2 correctly rounded to fp32. Maximum relative error on [0, 1] is 2^-10.8,
 // below the 2^-8.8 of the general bfloat16 log1p, which has to cover (-1, inf) and whose
 // NaN and infinity checks can never fire on this range.
+//
+// y * y is taken between the two Horner steps: the second step reads the result of the first,
+// and a multiply-add that directly follows the one it reads from is held for a cycle.
 sfpi_inline sfpi::vFloat _sfpu_logaddexp_log1p_unit_bf16_(const sfpi::vFloat& y) {
     sfpi::vFloat r = sfpi::vConstFloatPrgm2 * y + sfpi::vConstFloatPrgm1;
+    sfpi::vFloat y2 = y * y;
     r = r * y + sfpi::vConstFloatPrgm0;
-    return r * (y * y) + y;
+    return r * y2 + y;
 }
 
 // logaddexp(a, b) = max(a, b) + log1p(exp(-|a - b|))
@@ -69,24 +79,46 @@ template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, int ITERATIONS = 8>
 inline void calculate_sfpu_logaddexp(
     const std::uint32_t dst_index_in0, const std::uint32_t dst_index_in1, const std::uint32_t dst_index_out) {
     constexpr std::uint32_t dst_tile_size_sfpi = 32;
-    // The first two of exp_21f's fractional-part coefficients, loaded once for the whole loop
-    // instead of as two SFPLOADIs each per element. Only the bfloat16 path uses them. The third,
-    // or the 88 and 1/ln 2 below, would not fit: holding one more constant across the loop runs
-    // the SFPI compiler out of registers ("cannot write SFPU object to memory").
-    [[maybe_unused]] const sfpi::vFloat exp_c0 = EXP_21F_BF16_C0;
-    [[maybe_unused]] const sfpi::vFloat exp_c1 = EXP_21F_BF16_C1;
+    // exp_21f's 1/ln 2 and its three fractional-part coefficients, loaded once for the whole loop
+    // instead of as two SFPLOADIs each per element. Only the bfloat16 path uses them. A row of
+    // that path never has more than four values live at a time (the two operands, their
+    // difference and their sum; later max(a, b) and up to three values of the exponential or of
+    // the correction), so four registers are free for the whole call and a fifth constant is
+    // not: one more live value is a compile error ("too few lregs"), not a slowdown. The fp32
+    // path has no register to spare: calculate_log1p_fp32 fills all eight.
+    [[maybe_unused]] sfpi::vFloat exp_one_ln2 = EXP_21F_BF16_ONE_LN2;
+    [[maybe_unused]] sfpi::vFloat exp_c0 = EXP_21F_BF16_C0;
+    [[maybe_unused]] sfpi::vFloat exp_c1 = EXP_21F_BF16_C1;
+    [[maybe_unused]] sfpi::vFloat exp_c2 = EXP_21F_BF16_C2;
+
+    // The operands of the first row. A row loads operands of the next row itself, at its end,
+    // where the loads cost nothing (see there): both of them for a bfloat16 destination, the
+    // second one for an fp32 destination, which then loads the first at its start.
+    sfpi::vFloat a;
+    if constexpr (!is_fp32_dest_acc_en) {
+        a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+    }
+    sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
     for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
+        if constexpr (is_fp32_dest_acc_en) {
+            a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
+        }
 
         sfpi::vFloat result;
-        a = _sfpu_logaddexp_max_gap_(a, b, result);
+        sfpi::vFloat gap = _sfpu_logaddexp_max_gap_(a, b, result);
 
+        // A word that directly follows the multiply-add whose result it reads is held for a
+        // cycle. At the end of the row such pairs are separated by the loads of the next row's
+        // operands: the registers they go to are free by then. Row d + 1 of an operand is read
+        // before row d of the result is stored, which is safe when the tiles alias, and the last
+        // row reads one row past the end without using it.
         if constexpr (is_fp32_dest_acc_en) {
             // Guarded against the large negative values -|a-b| reaches, which the unguarded
             // _sfpu_exp_fp32_accurate_unsafe_ is not.
-            b = _sfpu_exp_fp32_accurate_(-a);
-            result = result + calculate_log1p_fp32<true>(b);
+            result = result + calculate_log1p_fp32<true>(_sfpu_exp_fp32_accurate_(-gap));
+
+            // Between the sum and its store.
+            b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
         } else {
             // exp_21f, the exponential exp itself uses for a bfloat16 result. Its argument
             // is -|a-b| <= 0, so the only bound it needs is the lower one: capping the gap at
@@ -96,8 +128,15 @@ inline void calculate_sfpu_logaddexp(
             // alone returns 1.0017 at zero, and the rounding makes it exactly 1, so equal
             // inputs get ln 2. The approximate body is not usable either: it returns
             // 255/256 rather than 1 at zero.
-            b = _sfpu_exp_21f_bf16_unsafe_<false>(-sfpi::min(a, 88.0f), exp_c0, exp_c1, EXP_21F_BF16_C2);
-            result = result + _sfpu_logaddexp_log1p_unit_bf16_(b);
+            sfpi::vFloat correction = _sfpu_logaddexp_log1p_unit_bf16_(
+                _sfpu_exp_21f_bf16_unsafe_<false>(-sfpi::min(gap, 88.0f), exp_one_ln2, exp_c0, exp_c1, exp_c2));
+
+            // Between the correction and the sum, and between the sum and its rounding. The
+            // second operand goes first: the register of the first still holds max(a, b)
+            // until the sum has read it.
+            b = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi + 1];
+            result = result + correction;
+            a = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi + 1];
 
             // SFPSTORE would truncate to bfloat16, so round first, the way calculate_log1p and
             // exp round their own bfloat16 results. The hardware rounds a tie away from zero

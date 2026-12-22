@@ -66,10 +66,13 @@ constexpr float EXP_21F_BF16_C0 = 1.0017248f;
 constexpr float EXP_21F_BF16_C1 = 7.839635491371155e-08f;
 constexpr float EXP_21F_BF16_C2 = 4.791750143340323e-15f;
 
-template <bool is_fp32_dest_acc_en, typename C0, typename C1, typename C2>
-sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, C0 c0, C1 c1, C2 c2) {
-    constexpr float ONE_LN2 = 1.4426950216293334961f;
-    sfpi::vFloat xlog2 = (val * ONE_LN2 + 127.f);
+constexpr float EXP_21F_BF16_ONE_LN2 = 1.4426950216293334961f;  // 0x3FB8AA3B
+
+// The overload that also takes 1/ln 2 (EXP_21F_BF16_ONE_LN2) is for a caller with a register to
+// spare for it across its loop; as a float it is materialised where it is used, as before.
+template <bool is_fp32_dest_acc_en, typename K, typename C0, typename C1, typename C2>
+sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, K one_ln2, C0 c0, C1 c1, C2 c2) {
+    sfpi::vFloat xlog2 = (val * one_ln2 + 127.f);
 
     sfpi::vFloat z = sfpi::as<sfpi::vFloat>(_float_to_int32_for_exp_21f_(xlog2));
 
@@ -95,6 +98,11 @@ sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, C0 c0, C1 
     }
 
     return y;
+}
+
+template <bool is_fp32_dest_acc_en, typename C0, typename C1, typename C2>
+sfpi_inline sfpi::vFloat _sfpu_exp_21f_bf16_unsafe_(sfpi::vFloat val, C0 c0, C1 c1, C2 c2) {
+    return _sfpu_exp_21f_bf16_unsafe_<is_fp32_dest_acc_en>(val, EXP_21F_BF16_ONE_LN2, c0, c1, c2);
 }
 
 template <bool is_fp32_dest_acc_en>
