@@ -431,6 +431,7 @@ def test_load_checkpoint_checks_the_recorded_layout(monkeypatch, tmp_path, expec
         assert calls == [mapper if mapped else None]
 
 
+@pytest.mark.requires_device
 def test_checkpoint_round_trip_on_one_device(monkeypatch, tmp_path):
     """The default saver and loader restore a real parameter's values (needs a device)."""
     from ttml.trainers import SFTConfig, SFTTrainer
