@@ -17,6 +17,7 @@
 #include "chunked_prefill_utils.hpp"
 #include "dataflow_common.hpp"
 #include "metadata_scalar_read.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sol_sdpa_work.hpp"
 
 namespace sol_writer_detail {
 
@@ -93,6 +94,7 @@ void kernel_main() {
     const uint32_t head_stride = get_arg_val<uint32_t>(1);
     const uint32_t q_start = get_arg_val<uint32_t>(2);
     const uint32_t q_stride = get_arg_val<uint32_t>(3);
+    const uint32_t waves_per_pass = get_arg_val<uint32_t>(4);
 
     Noc noc;
 
@@ -158,18 +160,22 @@ void kernel_main() {
     constexpr bool output_has_no_padding = (q_local_padded_Nt % Sq_chunk_t) == 0;
     const auto out_generator = PaddedAddrGenerator(out_writer, StaticTensorTileShape<1, NH, q_local_padded_Nt, DHt>());
 
+    const uint32_t n_passes = sol_work::compute_head_n_passes(nb, q_stride, resident_slots);
+    const uint32_t q_count = sol_work::compute_core_total_q(nb, q_start, q_stride, n_passes, waves_per_pass);
+
     for (uint32_t h = head_start; h < NH; h += head_stride) {
-        const uint32_t q_count = (q_start < nb) ? (1u + (nb - 1u - q_start) / q_stride) : 0u;
         if (q_count == 0u) {
             continue;
         }
-        const uint32_t n_passes = (q_count + resident_slots - 1u) / resident_slots;
         for (uint32_t pass = 0; pass < n_passes; ++pass) {
-            const uint32_t p_start = (pass * q_count) / n_passes;
-            const uint32_t p_end = ((pass + 1u) * q_count) / n_passes;
-            const uint32_t n_res = p_end - p_start;
+            uint16_t pass_qbs[16];
+            const uint32_t n_res =
+                sol_work::build_pass_qbs(nb, q_start, q_stride, n_passes, waves_per_pass, pass, pass_qbs);
+            if (n_res == 0u) {
+                continue;
+            }
             for (uint32_t g = 0; g < n_res; ++g) {
-                const uint32_t qb = q_start + (p_start + g) * q_stride;
+                const uint32_t qb = static_cast<uint32_t>(pass_qbs[g]);
                 const Slice dst_slice(0, h, qb * Sq_chunk_t, qb * Sq_chunk_t + Sq_chunk_t, 0, DHt);
                 write_block_row_grouped_trid<output_has_no_padding>(
                     noc, out_generator, dst_slice, q_local_padded_Nt, cb_out, tile_bytes, /*sbh=*/1, /*flush_trid=*/0);

@@ -36,6 +36,7 @@
 #include "ttnn/operations/core/program_cache_l1.hpp"
 #include "ttnn/operations/experimental/ccl/ring_attention_all_gather_async/device/ring_attention_all_gather_async_multi_core_with_workers_program_factory.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/ring_id_sequencer.hpp"
+#include "ttnn/operations/transformer/sdpa/device/kernels/sol_sdpa_work.hpp"
 #include "ttnn/operations/transformer/sdpa/device/ring_fusion.hpp"
 
 using namespace tt::tt_metal;
@@ -134,13 +135,14 @@ struct CoreAssignment {
     uint32_t q_start = 0;
     uint32_t q_stride = 1;
     uint32_t max_q_per_head = 0;
+    uint32_t waves_per_pass = 1;
 };
 
 CoreAssignment assign_core_work(uint32_t core_idx, uint32_t num_cores, uint32_t NH, uint32_t nb) {
     CoreAssignment a{};
     if (num_cores >= NH) {
-        // Head-grouped cyclic Q-block assignment: head h owns G_h cores, core g in [0, G_h) owns
-        // local Q blocks qb = g, g + G_h, g + 2*G_h, ... (< nb).
+        // Head-grouped wave-contiguous Q-block assignment: head h owns G_h cores, and each pass
+        // deals balanced contiguous subchunks across the G_h cores (see sol_sdpa_work.hpp).
         const uint32_t base_g = num_cores / NH;
         const uint32_t rem = num_cores % NH;
         const uint32_t split = rem * (base_g + 1u);
@@ -161,7 +163,7 @@ CoreAssignment assign_core_work(uint32_t core_idx, uint32_t num_cores, uint32_t 
         a.head_stride = NH;  // single head per core
         a.q_start = g_idx;
         a.q_stride = g_size;
-        a.max_q_per_head = (g_idx < nb) ? (1u + (nb - 1u - g_idx) / g_size) : 0u;
+        a.max_q_per_head = (nb > 0u) ? ((nb + g_size - 1u) / g_size) : 0u;
     } else {
         // More heads than cores: core c owns heads h = c, c + num_cores, ... and all their Q blocks.
         a.head_start = core_idx;
@@ -375,6 +377,28 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
     }
     const uint32_t qk_cap =
         std::max(resident_slots * kSolBlockTiles * kSolPooledChunkTiles, kSolBlockTiles * kSolMaxExactTiles);
+
+    // Choose waves_per_pass consistently per head group (g_size): 1 wave/pass gives 100% contiguous Q
+    // blocks per pass; with dense_prefix_queries, split into 2 waves/pass when every core's pass still
+    // fits resident_slots so dense prefix blocks spread across more cores.
+    const uint32_t desired_wpp = (args.dense_prefix_queries && args.num_sinks() > 0u) ? 2u : 1u;
+    const auto resolve_wpp = [&](uint32_t g_size) -> uint32_t {
+        if (desired_wpp <= 1u || g_size <= 1u || nb == 0u) {
+            return 1u;
+        }
+        const uint32_t n_passes = sol_work::compute_head_n_passes(nb, g_size, resident_slots);
+        for (uint32_t g = 0; g < g_size; ++g) {
+            for (uint32_t p = 0; p < n_passes; ++p) {
+                if (sol_work::compute_pass_q_count(nb, g, g_size, n_passes, desired_wpp, p) > resident_slots) {
+                    return 1u;
+                }
+            }
+        }
+        return desired_wpp;
+    };
+    for (uint32_t c = 0; c < num_cores; ++c) {
+        assignments[c].waves_per_pass = resolve_wpp(assignments[c].q_stride);
+    }
 
     log_debug(
         tt::LogOp,
@@ -671,6 +695,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         r_args.push_back(a.head_stride);
         r_args.push_back(a.q_start);
         r_args.push_back(a.q_stride);
+        r_args.push_back(a.waves_per_pass);
         if (ring_size > 1) {
             r_args.append(reader_signaler_args);
         }
@@ -681,6 +706,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         w_args.push_back(a.head_stride);
         w_args.push_back(a.q_start);
         w_args.push_back(a.q_stride);
+        w_args.push_back(a.waves_per_pass);
         writer_kernel.emplace_runtime_args(core, w_args);
 
         KernelDescriptor::RTArgList c_args;
@@ -688,6 +714,7 @@ tt::tt_metal::ProgramDescriptor build_sol_sdpa_program_descriptor(
         c_args.push_back(a.head_stride);
         c_args.push_back(a.q_start);
         c_args.push_back(a.q_stride);
+        c_args.push_back(a.waves_per_pass);
         compute_kernel.emplace_runtime_args(core, c_args);
     }
 

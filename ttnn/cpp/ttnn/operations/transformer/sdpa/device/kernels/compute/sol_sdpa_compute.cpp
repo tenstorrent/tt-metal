@@ -14,6 +14,7 @@
 #include "api/tile_constants.h"
 #include "compute_common.hpp"
 #include "sol_sdpa_streaming.hpp"
+#include "cpp/ttnn/operations/transformer/sdpa/device/kernels/sol_sdpa_work.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/fused_op_indexer.hpp"
 
 void kernel_main() {
@@ -66,11 +67,12 @@ void kernel_main() {
     const uint32_t forward_writes_expected = get_common_arg_val<uint32_t>(3);
     const uint32_t backward_writes_expected = get_common_arg_val<uint32_t>(4);
 
-    // Per-core runtime args (head-grouped cyclic Q-block assignment).
+    // Per-core runtime args (head-grouped wave-contiguous Q-block assignment).
     const uint32_t head_start = get_arg_val<uint32_t>(0);
     const uint32_t head_stride = get_arg_val<uint32_t>(1);
     const uint32_t q_start = get_arg_val<uint32_t>(2);
     const uint32_t q_stride = get_arg_val<uint32_t>(3);
+    const uint32_t waves_per_pass = get_arg_val<uint32_t>(4);
 
     // Hardware startup & canonical format state: unpacker=(cb_qkt_im, cb_qkt_im), packer=cb_qkt_im.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_q_in, cb_kt_in, cb_qkt_im);
@@ -95,22 +97,26 @@ void kernel_main() {
         CircularBuffer(cb_meta).pop_front(1);
     }
 
+    const uint32_t n_passes = sol_work::compute_head_n_passes(nb, q_stride, resident_slots);
+    const uint32_t q_count = sol_work::compute_core_total_q(nb, q_start, q_stride, n_passes, waves_per_pass);
+
     for (uint32_t h = head_start; h < NH; h += head_stride) {
-        const uint32_t q_count = (q_start < nb) ? (1u + (nb - 1u - q_start) / q_stride) : 0u;
         if (q_count == 0u) {
             continue;
         }
-        const uint32_t n_passes = (q_count + resident_slots - 1u) / resident_slots;
         for (uint32_t pass = 0; pass < n_passes; ++pass) {
-            const uint32_t p_start = (pass * q_count) / n_passes;
-            const uint32_t p_end = ((pass + 1u) * q_count) / n_passes;
-            const uint32_t n_res = p_end - p_start;
+            uint16_t pass_qbs[sol_sdpa_compute::kMaxResidentSlots];
+            const uint32_t n_res =
+                sol_work::build_pass_qbs(nb, q_start, q_stride, n_passes, waves_per_pass, pass, pass_qbs);
+            if (n_res == 0u) {
+                continue;
+            }
             ASSERT(n_res >= 1 && n_res <= resident_slots);
 
             // Identify which resident slots (at most one) have a partial tail Q length (0 < q_len < 64).
             uint32_t tail_slot_mask = 0u;
             for (uint32_t g = 0; g < n_res; ++g) {
-                const uint32_t q_local_blk = q_start + (p_start + g) * q_stride;
+                const uint32_t q_local_blk = static_cast<uint32_t>(pass_qbs[g]);
                 const uint32_t q_len =
                     sparse_blocks::geometric_len<kBlockTokens>(shard_tokens, logical_n, nb, my_ring_id, q_local_blk);
                 if (q_len > 0u && q_len < kBlockTokens) {
