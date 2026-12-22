@@ -60,9 +60,8 @@ MESH_SOCKET_FIFO_SIZE = 1024
 
 SIMULATOR_HANG_DEADLINE_SECONDS = int(os.environ.get("TT_TRIAGE_SIMULATOR_HANG_DEADLINE_SECONDS", "900"))
 SIMULATOR_POLL_INTERVAL_SECONDS = 2
-# add_2_integers_hang and ttnn_add_integers_hang print this right before they launch the workload that hangs. When the
-# fixture starts one of them on a simulator, it reads the device only after this line; in attach mode, whoever started
-# the app has to wait for it.
+# The line the hang apps print right before they launch the workload that hangs, from print_launch_marker() in
+# hang_apps/launch_marker.hpp, which says why; change the two together.
 SIMULATOR_LAUNCH_MARKER = "[hang-app] launching the workload that hangs."
 APP_SHUTDOWN_TIMEOUT_SECONDS = 20
 
