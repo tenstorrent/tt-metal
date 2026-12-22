@@ -603,6 +603,11 @@ class TtMoEBlockV2Layer:
             f"MOE_BLOCK_SRC=block OWN_ROWS: owner rows y {tuple(y_own.shape)}, shared {tuple(se.shape)}, x "
             f"{tuple(x_own.shape)}"
         )
+        fused = _tail_local(
+            self.mesh, y_own, se, x_own
+        )  # (DSV41_RFP2_TAIL_LOCAL: tilize + add in one program; None: off)
+        if fused is not None:
+            return fused
         yt = ttnn.to_layout(y_own, ttnn.TILE_LAYOUT, memory_config=DRAM)  # (y_own, se: the block's, kept)
         if len(yt.shape) != len(x_own.shape):
             yt = ttnn.reshape(yt, x_own.shape)
@@ -616,6 +621,63 @@ class TtMoEBlockV2Layer:
         out = ttnn.add(yt, se, memory_config=DRAM, sub_core_grids=sub_cores(yt))
         dealloc(yt)
         return out
+
+
+_TAIL: dict = {}  # DSV41_RFP2_TAIL_LOCAL: (id(mesh), S, H, geometry) -> (mesh, TailA2A, PreparedProgram)
+
+
+def _tail_local(mesh, y_own, se, x_own):
+    """DSV41_RFP2_TAIL_LOCAL=1 (rf-pstep2, default off): the OWN_ROWS tail's ttnn.to_layout(y_own, TILE) + ttnn.add(yt, se) as ONE
+    program: models/demos/moe_block/tt/tail_a2a.TailA2A's local mode (tilize the combine's row-major owner rows and add the shared
+    expert's tiles on the same workers; equal to the stock pair bit for bit: rf-pstep2 sim/sim_tail_local.py). Prepared once per
+    geometry and dispatched with the tensors' addresses patched (no per-address descriptor). The output: LEAN_PY's load-time buffer
+    when it exists, else a new tensor. None: off, or a shape the fused tail does not take (the stock pair runs)."""
+    if os.environ.get("DSV41_RFP2_TAIL_LOCAL", "0") != "1":
+        return None
+    if y_own.layout != ttnn.ROW_MAJOR_LAYOUT or y_own.dtype != ttnn.bfloat16 or se.dtype != ttnn.bfloat16:
+        return None
+    S, H = int(y_own.shape[-2]), int(y_own.shape[-1])
+    if tuple(se.shape)[-2:] != (S, H) or S % 32 or H % 32:
+        return None
+    from models.demos.moe_block.tt.tail_a2a import TailA2A
+
+    from .p_trace_set import capturing
+
+    shape = list(x_own.shape) if len(x_own.shape) == 4 else [1, 1, S, H]
+    import types
+
+    probe = ttnn.Shape([1, 1, S, H])
+    # (LEAN_PY's load-time output for the stock pair's yt spec: _lean_out reads only its shape and dtype)
+    out = _lean_out(mesh, types.SimpleNamespace(shape=probe, dtype=ttnn.bfloat16), se)
+    key = (id(mesh), S, H, repr(y_own.memory_config()), repr(se.memory_config()), se.layout)
+    hit = _TAIL.get(key)
+    if hit is None or hit[0] is not mesh:
+        if capturing():
+            return None
+        G = int(tuple(mesh.shape)[1])
+        mg = max_grid(mesh)
+        tail = TailA2A(
+            mesh,
+            rows=S * G,
+            H=H,
+            topology=ttnn.Topology.Linear,
+            num_links=1,
+            local=True,
+            max_grid=None if mg is None else (int(mg.x), int(mg.y)),
+        )
+        hit = _TAIL[key] = (mesh, tail, {})
+    _, tail, pps = hit
+    if out is None:
+        out = ttnn.allocate_tensor_on_device(probe, ttnn.bfloat16, ttnn.TILE_LAYOUT, mesh, DRAM)
+    io = tail.io(y_own, se, out)
+    okey = (repr(out.memory_config()),)
+    pp = pps.get(okey)
+    if pp is None:
+        if capturing():
+            return None
+        pp = pps[okey] = ttnn.bringup.prepare_program(tail.descriptor(y_own, se, out), io)
+    ttnn.bringup.run_prepared(pp, io)
+    return ttnn.reshape(out, shape) if list(out.shape) != shape else out
 
 
 def build_moe_block_v2_layer(
