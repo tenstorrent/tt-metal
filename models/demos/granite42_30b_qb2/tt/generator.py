@@ -386,7 +386,7 @@ class GraniteGenerator:
     def _bucket(self, batch):
         return next(b for b in self.buckets if b >= batch)
 
-    def _setup_decode(self, tokens, positions, table):
+    def _setup_decode(self, tokens, positions, table, *, defer_sampling=False):
         b = self._bucket(len(positions))
         s = self.states[b]
         pos = torch.full((b,), -1, dtype=torch.int32)
@@ -400,19 +400,22 @@ class GraniteGenerator:
         self.counters["position_refreshes"] += 1
         self.counters["rope_refreshes"] += 1
         self._page_table(s, table)
-        self._active_sampling_rows(s, pos >= 0)
+        if not defer_sampling:
+            self._active_sampling_rows(s, pos >= 0)
         return s
 
     def replay(self, state, *, sampling_mode="device", strategy="split", read_from_device=True):
         ttnn.execute_trace(self.mesh, state.model_trace, cq_id=0, blocking=False)
         self.counters["model_replays"] += 1
+        if sampling_mode == "deferred":
+            return state
         if sampling_mode == "logits":
             return state.logits
         if sampling_mode == "host":
             logits = self.read_logits(state.logits).reshape(state.batch, -1)
             return logits
         if sampling_mode != "device":
-            raise ValueError("sampling_mode must be device or explicit host compatibility")
+            raise ValueError(f"Unsupported decode sampling mode: {sampling_mode}")
         tid = state.argmax_trace if strategy == "argmax" else state.sample_trace
         ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
         self.counters["sampling_replays"] += 1
@@ -436,7 +439,7 @@ class GraniteGenerator:
         b = self._bucket(len(start_pos))
         s = self.states[b]
         if reload_inputs:
-            s = self._setup_decode(tokens, start_pos, page_table)
+            s = self._setup_decode(tokens, start_pos, page_table, defer_sampling=sampling_mode == "deferred")
         elif reload_page_table:
             self._page_table(s, page_table)
         return self.replay(s, sampling_mode=sampling_mode, read_from_device=read_from_device)

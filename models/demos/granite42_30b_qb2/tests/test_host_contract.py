@@ -18,14 +18,18 @@ from ..tt.checkpoint import MODEL_ID, REVISION, resolve_checkpoint
 from ..tt.precision import load_precision
 
 
-def adapter_class(*, model=object, generator=object):
+def adapter_class(*, model=object, generator=object, decode_state=object):
     name = "models.demos.granite42_30b_qb2.tt.generator_vllm"
     spec = importlib.util.spec_from_file_location(name, Path(__file__).parents[1] / "tt/generator_vllm.py")
     module = importlib.util.module_from_spec(spec)
+    prefix = name.rsplit(".", 1)[0]
     stubs = {
         "ttnn": SimpleNamespace(FabricConfig=SimpleNamespace(FABRIC_1D_RING=object())),
-        name.rsplit(".", 1)[0] + ".generator": SimpleNamespace(GraniteGenerator=generator),
-        name.rsplit(".", 1)[0] + ".model": SimpleNamespace(GraniteModel=model),
+        f"{prefix}.generator": SimpleNamespace(
+            GraniteGenerator=generator,
+            DecodeState=decode_state,
+        ),
+        f"{prefix}.model": SimpleNamespace(GraniteModel=model),
     }
     with patch.dict(sys.modules, stubs):
         spec.loader.exec_module(module)
@@ -38,6 +42,22 @@ class TestServingContract(unittest.TestCase):
         self.adapter.generator = Mock()
         self.adapter.generator.pages_per_row = 8
         self.adapter.generator._bucket.side_effect = lambda n: next(b for b in (1, 8, 16) if n <= b)
+        self.table = torch.tensor([[4, 7, 0, 0], [11, 13, 17, 0]], dtype=torch.int32)
+        self.params = SimpleNamespace(
+            temperature=[0.0, 0.0], top_k=[1, 1], top_p=[1.0, 1.0], seed=[3, 5], enable_log_probs=None
+        )
+
+    def decode(self, **kwargs):
+        decode_kw = {
+            "tokens": torch.tensor([[601], [602]], dtype=torch.int32),
+            "start_pos": torch.tensor([63, 95], dtype=torch.int32),
+            "page_table": self.table,
+            "kv_cache": [object()],
+            "sampling_params": self.params,
+            "read_from_device": False,
+        }
+        decode_kw.update(**kwargs)
+        return self.adapter.decode_forward(**decode_kw)
 
     def test_adapter_declares_prefix_cache_support(self):
         self.assertTrue(self.adapter.model_capabilities["supports_prefix_caching"])
@@ -122,6 +142,53 @@ class TestServingContract(unittest.TestCase):
         seeds, positions = self.adapter.generator.reset_sampling_state.call_args.args
         self.assertEqual(seeds[:2], [19, 23])
         self.assertEqual(positions, [4, 12])
+
+    def test_deferred_decode_keeps_the_bucket_state_and_sampling_inputs(self):
+        self.adapter.enable_device_grammar()
+        generator = self.adapter.generator
+        state = SimpleNamespace(batch=8, logits=object())
+        generator.decode_forward.return_value = state
+        positions = torch.tensor([63, -1])
+        remap = torch.tensor([1, 0])
+        payload = self.decode(
+            sampling_params=None,
+            defer_device_sampling=True,
+            start_pos=positions,
+            slot_remap=remap,
+            reload_sampling_params=False,
+            reset_sampling_state=True,
+        )
+        positions.zero_()
+        remap.zero_()
+
+        self.assertIs(payload.state, state)
+        self.assertEqual(payload.positions.tolist(), [63, -1])
+        self.assertEqual(payload.slot_remap.tolist(), [1, 0])
+        self.assertFalse(payload.reload_sampling_params)
+        self.assertTrue(payload.reset_sampling_state)
+        self.assertEqual(generator.decode_forward.call_args.kwargs["sampling_mode"], "deferred")
+        generator.replay.assert_not_called()
+
+    def test_a_decode_while_a_deferred_payload_is_pending_raises_before_any_effect(self):
+        self.adapter.enable_device_grammar()
+
+        generator = self.adapter.generator
+        generator.decode_forward.return_value = SimpleNamespace(batch=8, logits=object())
+        sampling_kw = {"sampling_params": None, "defer_device_sampling": True}
+        payload = self.decode(**sampling_kw)
+
+        self.assertIsNotNone(payload)
+        generator.decode_forward.assert_called_once()
+
+        for kw in ({}, sampling_kw):
+            with self.subTest(kwargs=kw):
+                with self.assertRaisesRegex(RuntimeError, "deferred decode is pending"):
+                    self.decode(**kw)
+
+                generator.decode_forward.assert_called_once()
+                generator.set_sampling_params.assert_not_called()
+                generator.reset_sampling_state.assert_not_called()
+                self.assertIs(self.adapter.deferred_decode, payload)
 
 
 class TestPrecisionContract(unittest.TestCase):

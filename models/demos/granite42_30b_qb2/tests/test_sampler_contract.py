@@ -77,6 +77,33 @@ def test_sample_step_uses_device_seeds_and_copies_only_live_rows(batch: int, arg
     tt.to_torch.assert_not_called()
 
 
+@pytest.mark.parametrize("reload_inputs", [False, True])
+def test_deferred_decode_replays_only_the_model_and_preserves_seeds(reload_inputs):
+    tt = Mock()
+    state = SimpleNamespace(batch=8, model_trace=42, tokens=object(), position=object(), rope=object())
+    gen = Mock(states={8: state}, counters=Counter())
+    gen._bucket.return_value = 8
+    gen._setup_decode = generator_method("_setup_decode").__get__(gen)
+    gen.replay = generator_method("replay", ttnn=tt).__get__(gen)
+    result = generator_method("decode_forward")(
+        gen,
+        torch.tensor([[601], [602]]),
+        torch.tensor([63, -1]),
+        page_table=object(),
+        kv_cache=object(),
+        sampling_mode="deferred",
+        reload_inputs=reload_inputs,
+        reload_page_table=False,
+        read_from_device=False,
+    )
+
+    assert result is state
+    tt.execute_trace.assert_called_once_with(gen.mesh, state.model_trace, cq_id=0, blocking=False)
+    gen._active_sampling_rows.assert_not_called()
+    gen.read_logits.assert_not_called()
+    gen.read_tokens.assert_not_called()
+
+
 @pytest.mark.parametrize("enabled", [False, True])
 def test_prepare_warms_and_releases_each_sampling_trace(enabled: bool) -> None:
     """Each bucket compiles before capture and releases its optional grammar trace once."""

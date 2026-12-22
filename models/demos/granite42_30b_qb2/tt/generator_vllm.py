@@ -4,13 +4,33 @@
 
 import os
 import secrets
+from dataclasses import dataclass
 
 import torch
 
 import ttnn
 
-from .generator import GraniteGenerator
+from .generator import DecodeState, GraniteGenerator
 from .model import GraniteModel
+
+
+@dataclass(frozen=True, eq=False, kw_only=True)
+class DeferredDecode:
+    """Sampling inputs for one decode awaiting token selection.
+
+    - Each decode has a unique payload referencing reusable bucket state.
+    - ``adapter.deferred_decode is None`` means no decode awaits sampling.
+    - ``positions=None`` means decode reused device positions.
+    - ``slot_remap=None`` means requests keep their current slots.
+    - ``reload_sampling_params`` requests fresh sampling parameters.
+    - ``reset_sampling_state`` requires host positions to rebuild seed counters.
+    """
+
+    state: DecodeState
+    positions: torch.Tensor | None
+    slot_remap: torch.Tensor | None
+    reload_sampling_params: bool
+    reset_sampling_state: bool
 
 
 class GraniteForCausalLM:
@@ -29,6 +49,12 @@ class GraniteForCausalLM:
     def __init__(self, *, vllm_config=None):
         if vllm_config is not None:
             raise RuntimeError("Initialize the TT model through initialize_vllm_model")
+
+        self._deferred_decode: DeferredDecode | None = None
+
+    @property
+    def deferred_decode(self) -> DeferredDecode | None:
+        return self._deferred_decode
 
     # vLLM checks its generation protocol before the TT plugin selects the
     # prefill/decode execution path. The GPU entry points are not used by TT.
@@ -172,14 +198,21 @@ class GraniteForCausalLM:
         reset_sampling_state=True,
         read_from_device=True,
         enable_trace=True,
+        defer_device_sampling=False,
+        slot_remap=None,
         **kwargs,
     ):
+        if self._deferred_decode is not None:
+            raise RuntimeError("A deferred decode is pending; sample it with sample_deferred_decode first")
+
         if not enable_trace:
             # Preparation still belongs to the generator; runtime always replays.
             self.generator.prepare()
         mode = "device" if sampling_params is not None else "host"
         positions = torch.as_tensor(start_pos).reshape(-1)
-        if reload_sampling_params or reset_sampling_state or mode == "host":
+        if defer_device_sampling:
+            mode = "deferred"
+        elif reload_sampling_params or reset_sampling_state or mode == "host":
             self._sampling(
                 sampling_params, positions=positions, reload=reload_sampling_params, reset=reset_sampling_state
             )
@@ -194,6 +227,17 @@ class GraniteForCausalLM:
             reload_page_table=reload_page_table,
             read_from_device=False,
         )
+
+        if defer_device_sampling:
+            self._deferred_decode = DeferredDecode(
+                state=out,
+                positions=positions.clone() if reload_inputs else None,
+                slot_remap=torch.as_tensor(slot_remap).clone() if slot_remap is not None else None,
+                reload_sampling_params=reload_sampling_params,
+                reset_sampling_state=reset_sampling_state,
+            )
+            return self._deferred_decode
+
         if mode == "host":
             return out[: len(positions)].reshape(len(positions), 1, -1)
         if read_from_device:
