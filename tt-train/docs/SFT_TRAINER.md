@@ -27,11 +27,14 @@ def tokenize(example):
     ids = tokenizer.apply_chat_template(messages, return_dict=False)
     labels = ids[1:]  # labels[t] is the target of input_ids[t]
     labels[: len(prompt) - 1] = [-100] * (len(prompt) - 1)  # score only the last reply
-    return {"input_ids": ids[:-1], "labels": labels}
+    pad = -len(labels) % 32  # the model needs a sequence length that is a multiple of 32
+    return {"input_ids": ids[:-1] + [tokenizer.pad_token_id] * pad, "labels": labels + [-100] * pad}
 
 
 dataset = load_dataset("trl-lib/Capybara", split="train")
 dataset = dataset.map(tokenize, remove_columns=dataset.column_names)
+# Drop rows whose prompt fills max_seq_len: truncation would leave nothing to score
+dataset = dataset.filter(lambda e: any(label != -100 for label in e["labels"][:1024]))
 collate = partial(sft_collate_fn, max_seq_len=1024, pad_token_id=tokenizer.pad_token_id)
 train_loader = InMemoryDataloader(dataset, collate, batch_size=8, shuffle=True)
 
