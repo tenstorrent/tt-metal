@@ -86,6 +86,13 @@ GENERATE_PROTO_FILES(
     OUTPUT_DIR ${CMAKE_CURRENT_BINARY_DIR}/internal/disaggregation
 )
 list(APPEND IMPL_SRC ${PROTO_SRCS})
+# Two generated protobuf sources in one unity batch define the same static symbols.
+set_source_files_properties(
+    ${PROTO_SRCS}
+    PROPERTIES
+        SKIP_UNITY_BUILD_INCLUSION
+            TRUE
+)
 
 # Serializer free-functions (export_to_protobuf_file / import_from_protobuf_file).
 # protobuf::libprotobuf is already linked below and the generated pb.h include
