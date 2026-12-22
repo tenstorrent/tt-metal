@@ -29,17 +29,14 @@ Rollout side (:class:`DisaggregatedWeightReceiver`):
 
 from __future__ import annotations
 
-import http.client
-import json
 import logging
 import time
-import urllib.error
-import urllib.request
 from dataclasses import dataclass
 from typing import Any, Dict, List, Mapping, Optional, Sequence
 
 import ttnn
 
+from .http_client import http_json, wait_for_http_health
 from .weight_table import (
     DEFAULT_MAX_CHUNK_BYTES,
     WeightTableSummary,
@@ -78,44 +75,11 @@ def wait_for_transfer_service(
     transfer_url: str, *, timeout_s: float = 120.0, poll_interval_s: float = 0.25
 ) -> Dict[str, Any]:
     """Poll ``GET {transfer_url}/health`` until HTTP 200."""
-    timeout_f = float(timeout_s)
-    poll_f = float(poll_interval_s)
-    if timeout_f < 0:
-        raise ValueError(f"timeout_s must be >= 0, got {timeout_s!r}")
-    if poll_f < 0:
-        raise ValueError(f"poll_interval_s must be >= 0, got {poll_interval_s!r}")
-
-    base = transfer_url.rstrip("/")
-    deadline = time.monotonic() + timeout_f
-    last_err: Optional[str] = None
-
-    while True:
-        remaining = deadline - time.monotonic()
-        probe_timeout = min(5.0, max(0.01, remaining)) if timeout_f > 0 else 5.0
-        try:
-            with urllib.request.urlopen(f"{base}/health", timeout=probe_timeout) as resp:
-                body = resp.read().decode("utf-8", errors="replace")
-                if resp.status == 200:
-                    if not body.strip():
-                        return {"status": "ok"}
-                    try:
-                        parsed = json.loads(body)
-                    except json.JSONDecodeError:
-                        return {"status": body.strip()}
-                    return parsed if isinstance(parsed, dict) else {"status": parsed}
-                last_err = f"HTTP {resp.status}: {body}"
-        except http.client.InvalidURL:
-            raise
-        except (urllib.error.URLError, OSError, http.client.BadStatusLine, http.client.IncompleteRead) as exc:
-            last_err = str(exc)
-
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            break
-        time.sleep(min(poll_f, remaining))
-
-    raise TimeoutError(
-        f"Transfer service at {base} did not become healthy within {timeout_s}s (last error: {last_err})"
+    return wait_for_http_health(
+        transfer_url,
+        service_name="Transfer service",
+        timeout_s=timeout_s,
+        poll_interval_s=poll_interval_s,
     )
 
 
@@ -249,50 +213,20 @@ class DisaggregatedWeightSender:
         if self.receiver_id:
             payload["receiver"] = self.receiver_id
 
-        body = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(
-            f"{self.transfer_url}/migrate",
-            data=body,
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
         t_mig = time.perf_counter()
-        try:
-            with urllib.request.urlopen(req, timeout=self.http_timeout_s) as resp:
-                resp_text = resp.read().decode("utf-8", errors="replace")
-                http_status = resp.status
-        except urllib.error.HTTPError as exc:
-            err_body = exc.read().decode("utf-8", errors="replace")
-            raise RuntimeError(
-                f"POST {self.transfer_url}/migrate (migration_id={cmd_id}) failed with HTTP {exc.code}: {err_body}"
-            ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError, http.client.HTTPException) as exc:
-            raise RuntimeError(
-                f"POST {self.transfer_url}/migrate (migration_id={cmd_id}) transport error: {exc}"
-            ) from exc
+        resp_json = http_json(
+            f"{self.transfer_url}/migrate",
+            payload,
+            method="POST",
+            timeout_s=self.http_timeout_s,
+            expected_status=200,
+            strict_json=True,
+        )
         migrate_rpc_s = time.perf_counter() - t_mig
         total_s = time.perf_counter() - t_start
 
-        if not resp_text.strip():
-            resp_json: Any = {}
-        else:
-            try:
-                resp_json = json.loads(resp_text)
-            except json.JSONDecodeError as exc:
-                raise RuntimeError(
-                    f"POST {self.transfer_url}/migrate (migration_id={cmd_id}) returned invalid JSON "
-                    f"(HTTP {http_status}): {resp_text[:200]!r}"
-                ) from exc
-
-        if not isinstance(resp_json, dict):
-            raise RuntimeError(
-                f"POST {self.transfer_url}/migrate (migration_id={cmd_id}) returned non-object JSON "
-                f"(HTTP {http_status}): {resp_json!r}"
-            )
-        if http_status != 200 or resp_json.get("status") != "SUCCESSFUL":
-            raise RuntimeError(
-                f"Weight migration {cmd_id} failed at {self.transfer_url} (HTTP {http_status}): {resp_json}"
-            )
+        if resp_json.get("status") != "SUCCESSFUL":
+            raise RuntimeError(f"Weight migration {cmd_id} failed at {self.transfer_url}: {resp_json}")
         if resp_json.get("settled") is False:
             raise RuntimeError(f"Weight migration {cmd_id} reported settled=False: {resp_json}")
         for id_key in ("migrationId", "migration_id"):
