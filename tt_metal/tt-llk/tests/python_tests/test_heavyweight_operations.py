@@ -62,6 +62,9 @@ from helpers.golden_generator.heavyweight.operations import (
     Square,
     Swiglu,
     Typecast,
+    Welfords,
+    WelfordsLayout,
+    WelfordsSlot,
     Where,
     get_golden,
     profile_for,
@@ -2978,3 +2981,93 @@ def test_last_chain_and_dest_format_are_readable_before_any_run():
     golden = MatmulGolden(MathFidelity.LoFi, arch=QUASAR)
     assert golden.last_chain is None
     assert golden.last_dest_format is None
+
+
+def _welfords(op, rows, fmt, model):
+    """Tiles whose rows are `rows`, a [32 * tiles, 32] stack of tile rows, run
+    through `op` in a Dest of `fmt`, as [tile, row, column]."""
+    tiles = rows.shape[0] // 32
+    dest = (rows.reshape(tiles, 2, 16, 2, 16).permute(0, 1, 3, 2, 4).reshape(-1)).to(
+        format_dict[fmt]
+    )
+    out = (
+        get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+        .run(
+            dest,
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+    return (
+        out.reshape(tiles, 2, 2, 16, 16).permute(0, 1, 3, 2, 4).reshape(tiles, 32, 32)
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_welfords_row_layout_writes_mean_and_variance_to_row_0(model):
+    """Rows 0 to 63 of every column hold 0 to 63: mean 31.5, population
+    variance (64**2 - 1) / 12. Rows 1 to 3 of both tiles are zeroed."""
+    rows = torch.arange(64, dtype=torch.float64).reshape(64, 1).expand(64, 32)
+    out = _welfords(Welfords(), rows.clone(), DataFormat.Float32, model)
+    assert torch.equal(out[0, 0], torch.full((32,), 31.5, dtype=torch.float64))
+    assert torch.allclose(
+        out[1, 0], torch.full((32,), (64**2 - 1) / 12, dtype=torch.float64)
+    )
+    assert not out[:, 1:4].any()
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_welfords_folds_only_the_last_tiles_window(model):
+    """Of the second tile only rows 5 and 6 count, which hold 100."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[37:39] = 100.0
+    rows[39:] = 1e6
+    op = Welfords(last_tile_rows=range(5, 7))
+    out = _welfords(op, rows, DataFormat.Float32, model)
+    expected = torch.tensor(200.0 / 34, dtype=torch.float32).item()
+    assert torch.allclose(out[0, 0], torch.full((32,), expected, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_welfords_state_saved_to_a_float16_b_dest_truncates(model):
+    """The running mean passes through Dest at the save, so a Float16_b
+    Dest truncates it. One 1.375 among 64 rows of 1.0 puts it near
+    1 + 3 * 2**-9, which rounds up to 1 + 2**-7 but truncates to 1.0. The
+    saved lanes sit in group slot 2, at Dest rows 8 to 11, the even columns."""
+    rows = torch.ones(96, 32, dtype=torch.float64)
+    rows[0] = 1.375
+    op = Welfords(
+        layout=WelfordsLayout.FACE,
+        final=WelfordsSlot(dst=1),
+        save_after_tiles=2,
+        state=WelfordsSlot(dst=0, group=2),
+    )
+    out = _welfords(op, rows, DataFormat.Float16_b, model)
+    assert out[0, 8, 0].item() == 1.0
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize(
+    "op",
+    [
+        Welfords(),
+        Welfords(tiles_per_block=2, last_tile_rows=range(3, 29)),
+        Welfords(
+            layout=WelfordsLayout.FACE,
+            final=WelfordsSlot(dst=1, group=3),
+            save_after_tiles=3,
+            state=WelfordsSlot(dst=0, group=5),
+        ),
+    ],
+    ids=["row", "blocked_partial", "face_save"],
+)
+def test_welfords_models_agree(op, fmt):
+    generator = torch.Generator().manual_seed(11)
+    rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 8 - 2
+    granular = _welfords(op, rows, fmt, SfpuModel.Granular)
+    simplified = _welfords(op, rows, fmt, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
