@@ -251,7 +251,7 @@ python -c "import ttnn; print(ttnn.CONFIG.validate_program_args)"   # expect Tru
   - **Flag any GlobalCircularBuffer separately — it is not a plain CB, and is not portable** (why: [kernel-side whitelist rule 1](#kernel-side-whitelist)). Signals: a `CBDescriptor` with `.global_circular_buffer` set; an `experimental::GlobalCircularBuffer` / `global_cb` parameter; or the `remote_cb_config` + `CreateCircularBuffer(program, cores, cfg, *global_cb)` construction idiom (legacy code calls these *"remote CBs"*). The audit should have caught it ([audit — GlobalCircularBuffer UNSUPPORTED](../audit/metal2_audit.md#globalcircularbuffer--unsupported)); if it slipped through, record it here and the port capitulates on that factory ([§When the discipline doesn't fit](#when-the-discipline-doesnt-fit)) — the op's other factories may still be portable.
 - **Semaphores**: every `SemaphoreDescriptor`:
   - `id`, `core_type`, `core_ranges`, `initial_value`.
-- **Fabric muxes** (CCL ops): every legacy mux, with its mux kernel, map CB and semaphores, and its client kernels and cores. Record the details that the port report asks for ([Fabric muxes](../shared/ccl_port.md#fabric-muxes)).
+- **Fabric muxes** (CCL ops): every legacy mux, with its mux kernel, map CB and semaphores, and its client kernels and cores. Record the fields that the plan template asks for ([Appendix A](#appendix-a--metal2_port_planmd-template), Semaphores), per [Fabric muxes](../shared/ccl_port.md#fabric-muxes).
 - **Tensor accessors**: every `TensorAccessor` use site (host and device):
   - Originating `Tensor` (input / output / which input/output).
   - Where its address surfaces in the host RTA list.
@@ -1143,6 +1143,7 @@ Anything the inventory step noticed but didn't classify — unreferenced kernel 
 - SemaphoreSpecs: ...
 - TensorParameters: ...
 - WorkUnitSpecs: ...
+- Fabric muxes (CCL ops): one FabricMuxSpec per legacy mux that has a client; the client KernelSpec splits; the legacy and ported kernel-binary counts: ...
 - Per-coordinate programs (MeshWorkloadSpecFactoryConcept only): ...
 
 ## Preserved Multiplicity

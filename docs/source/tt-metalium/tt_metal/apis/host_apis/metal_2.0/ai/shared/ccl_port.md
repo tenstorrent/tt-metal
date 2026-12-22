@@ -289,7 +289,7 @@ tt::tt_fabric::append_routing_plane_connection_manager_rt_args(
 
 The program now fails at build time where legacy may have silently misrouted:
 - **No neighbour in a direction** (an edge device given that target). The fix is the per-coordinate spec listing only the sides it has, as above.
-- **Two connections of one program on the same (direction, link) of a device.** A fabric mux's connection counts as one. Legacy configurations reach this on a 2-device ring (forward and backward are the same chip), with a duplicated cluster axis, or with more links than a direction forwards. **Don't set `fabric_connection_options.disable_exclusive_fabric_link_check`** to make it pass. The header allows it only when the op's kernels serialize their use of the shared router; whether they do is the op owner's call, not a port decision. Report the configuration as a finding.
+- **Two connections of one program on the same (direction, link) of a device.** A fabric mux's connection counts as one. Legacy configurations reach this on a 2-device ring (forward and backward are the same chip), with a duplicated cluster axis, or with more links than a direction forwards. First check that each `FabricMuxSpec` uses the link that legacy passed ([Fabric muxes](#fabric-muxes)). **Don't set `fabric_connection_options.disable_exclusive_fabric_link_check`** to make it pass. The header allows it only when the op's kernels serialize their use of the shared router; whether they do is the op owner's call, not a port decision. Report the configuration as a finding.
 - **Semaphores per node:** each target uses two program semaphores on its node. Legacy allocated the same ones; a failure here means the spec's `links` covers more nodes than legacy connected.
 
 ## Fabric muxes
@@ -306,12 +306,13 @@ mux_config.place_in_program_local_l1(desc, mux_cores);
 
 // Metal 2.0:
 using namespace tt::tt_metal::experimental;
+const uint8_t legacy_num_buffers = static_cast<uint8_t>(num_buffers_per_client);  // V1 maps 0 to 8
 spec.advanced_options.fabric_muxes.push_back(FabricMuxSpec{
     .unique_id = FabricMuxSpecName{"mux_l0_fwd"},
     .node = mux_core,
     .target = CMAKE_UNIQUE_NAMESPACE::fabric_mux_target(*mesh_device, self_node, peer),
-    .link = link,
-    .num_buffers_per_client = static_cast<uint8_t>(num_buffers_per_client),
+    .link = link,  // the link legacy passed to get_fabric_mux_run_time_args
+    .num_buffers_per_client = legacy_num_buffers == 0 ? uint8_t{8} : legacy_num_buffers,
     .version_specific_config = FabricMuxSpecV1Config{
         .termination_master = {.kernel = tt::tt_metal::KernelSpecName{"writer_l0_fwd"}, .node = master_core}}});
 writer_l0_fwd.advanced_options.fabric_mux_bindings = {FabricMuxBinding{
@@ -331,31 +332,33 @@ tt::tt_metal::experimental::FabricTarget fabric_mux_target(
 }
 ```
 
-- **One spec per legacy mux that has a client,** declared only on the devices where legacy built it. `node` is the legacy mux core, `target` is the legacy mux's peer, `link` is its link index, and `num_buffers_per_client` is the buffer count that the legacy mux actually used:
-  - **V1:** the value of the legacy mux's `get_num_buffers(FULL_SIZE_CHANNEL)`. The `FabricMuxConfig` constructor casts the count to `uint8_t` and changes 0 to 8. `FabricMuxSpec` rejects 0. So in every V1 port, pass `count == 0 ? 8 : count` after the cast. Many V1 factories pass a user count, or a count computed from it, with no check (for example `all_gather_async` Default, `reduce_scatter_minimal_async` line, `strided_reduce_scatter_async`, `all_gather_minimal_matmul_async`, `exp_ring_joint_sdpa`).
-  - **V2:** the `num_buffers_per_channel` passed to the `FabricMuxV2Config` constructor, as it is. `FabricMuxV2Config` already rejects 0.
-- **A legacy mux with no client is not declared:** the runtime rejects a mux that no kernel binds. Example: when none of its (link, direction) pairs sends, `neighbor_pad_halo` puts a mux with no client on core (0,0). Do not declare a `FabricMuxSpec` for that mux.
+- **One spec per legacy mux that has a client,** declared only on the devices where legacy built it.
+  - `node` is the legacy mux core.
+  - `target` is the legacy mux's peer.
+  - `link` is the link value that legacy passed when it connected the mux to its router (`get_fabric_mux_run_time_args` for V1, `add_fabric_mux_v2_to_program` for V2). It is not always the loop index that picks the mux core. Copy the legacy expression.
+  - `num_buffers_per_client` is the buffer count that the legacy mux actually used. **V1:** the legacy mux's `get_num_buffers(FULL_SIZE_CHANNEL)`. The `FabricMuxConfig` constructor casts the count to `uint8_t` and changes 0 to 8, and `FabricMuxSpec` rejects 0. So cast the legacy count to `uint8_t`, and pass 8 if the result is 0, as in the example. Do this in every V1 port, also when the count comes from the user. **V2:** the `num_buffers_per_channel` passed to the `FabricMuxV2Config` constructor, as it is. `FabricMuxV2Config` already rejects 0.
+- **A legacy mux with no client is not declared:** the runtime rejects a mux that no kernel binds.
 - **Keep the version:** `FabricMuxConfig` becomes `FabricMuxSpecV1Config`, and `FabricMuxV2Config` becomes `FabricMuxSpecV2Config`. They run different mux kernels, so changing the version is not port work.
 - **The NOC is the only kernel setting to carry.** A legacy V1 mux kernel's `.noc` becomes `V1Config::noc`, and a V2 `forwarder_noc` becomes `V2Config::forwarder_noc` (`RISCV_0_default` is `NOC_0`, `RISCV_1_default` is `NOC_1`). The runtime uses the processor, `noc_mode` and `opt_level` that the legacy factories set, so those drop.
-- **The runtime sizes the mux from its clients:** one channel per binding kernel instance, with the default fabric channel buffer size and no header-only channels. A factory that computes the buffer count keeps that code and passes its result to `num_buffers_per_client`. This includes a count scaled by the client count (`exp_ring_joint_sdpa`) and a count shrunk until the map fits in L1 (`selective_reduce_combine`). Give that code the client count that the runtime will use: the number of instances of the kernels that bind the mux.
+- **The runtime sizes the mux from its clients:** one channel per binding kernel instance, with the default fabric channel buffer size and no header-only channels. A factory that computes the buffer count keeps that code and passes its result to `num_buffers_per_client`. This includes a count scaled by the client count and a count shrunk until the map fits in L1. Give that code the client count that the runtime will use: the number of instances of the kernels that bind the mux.
 - **The V1 termination master** is the legacy client with `is_termination_master` set: the `KernelSpec` that holds that core after the [split](#client-kernels-one-kernelspec-per-client-set), and the core. V2 has none.
 - **A factory that picks the mux or a direct connection when it builds the program** ports as one factory. The same condition declares `FabricMuxSpec`s on one path and `FabricConnectionsSpec`s on the other.
-- **The mux core belongs to the mux.** No kernel, `SemaphoreSpec` or DFB of the program may include it, and two muxes can't share a core. Legacy already kept its kernels off the mux core. A semaphore or CB range that is a bounding box (`selective_reduce_combine`) must still exclude it. If it doesn't, the program is rejected: stop and report it.
+- **The mux core belongs to the mux.** No kernel, `SemaphoreSpec` or DFB of the program may include it, and two muxes can't share a core. Legacy already kept its kernels off the mux core. A semaphore or CB range that is a bounding box must still exclude it. If it doesn't, the program is rejected: stop and report it.
 - **What the runtime now owns is [Dropped Plumbing](../port/metal2_port.md#dropped-plumbing):**
   - the `FabricMuxConfig` / `FabricMuxV2Config` used to build the mux, and `place_in_program_local_l1`;
   - the mux kernel and its args (`get_fabric_mux_run_time_args`, `add_fabric_mux_v2_to_program`);
   - the client semaphores (per core, grid-wide, or a `termination_master_semaphore_id`);
-  - the client CT and RT args, whichever helper wrote them. V1: `ttnn::ccl::fabric_mux_connection_{ct,rt}_args`, `reduce_scatter_common`'s `append_fabric_mux_connection_{ct,rt}_args`, or a factory-local copy in `reduce_to_root`, `exp_ring_joint_sdpa` or `all_gather_minimal_matmul_async`. V2: `FabricMuxV2Config::append_client_connection_rt_args`.
+  - the client CT and RT args, whichever helper wrote them: `ttnn::ccl::fabric_mux_connection_{ct,rt}_args` (V1), `FabricMuxV2Config::append_client_connection_rt_args` (V2), or an op's own copy of these.
 - **Nothing to rebind for the mux itself on a cache hit.** A mux has no run args, and the runtime keeps the mux args itself. The args of the split client kernels follow [the cache-hit contract](ttnn_factory.md#the-cache-hit-contract).
 
 ### Client kernels: one KernelSpec per client set
 
 The client set of a mux is exactly the nodes of the kernels that bind it, and the V1 termination master waits for all of them. A legacy writer often runs on the cores of several muxes, every link and direction, and gives each core its own mux in its runtime args, or a `valid = 0` flag when the core has none. Split it, as for fabric connections:
 
-- **One `KernelSpec` per set of cores that use the same muxes,** with the same source. Usually that is one per (link, direction). A kernel binds several muxes when each of its cores uses all of them, as the `reduce_to_root` root reader and the `all_to_all_dispatch_metadata` writer do.
-- **Cores that legacy gave no mux** (`valid = 0`, line ends, the split-head followers of `exp_ring_joint_sdpa`) go in a `KernelSpec` that binds no mux. As clients, they would get a channel and would have to end it.
-- **Kernels that do not split stay one `KernelSpec`.** Each client set's `WorkUnitSpec` holds them plus that set's split. The cores of the split that binds no mux get their own `WorkUnitSpec` with the same kernels that do not split. The split turns one legacy binary into one binary per client set, plus one for the split that binds no mux. Record the legacy and ported kernel-binary counts in the report.
-- **A kernel that keeps its muxes in an array by direction** (`all_to_all_dispatch_metadata` V1, `selective_reduce_combine` V2). Legacy appends one client block for each neighbour. The kernel reads the blocks in its direction order.
+- **One `KernelSpec` per set of cores that use the same muxes,** with the same source. Usually that is one per (link, direction). A kernel binds several muxes when each of its cores uses all of them.
+- **Cores that legacy gave no mux** (`valid = 0`, line ends) go in a `KernelSpec` that binds no mux. As clients, they would get a channel and would have to end it.
+- **Kernels that do not split keep the cores that legacy gave them.** Make the `WorkUnitSpec`s from the result, per [Planned Spec Shape](../port/metal2_port.md#planned-spec-shape): one for each distinct set of `KernelSpec`s that run on a node. When more than one kernel splits, a node's set holds the split of each kernel that covers that node. Record the legacy and ported kernel-binary counts in the plan's Planned Spec Shape.
+- **A kernel that keeps its muxes in an array by direction.** Legacy appends one client block for each neighbour. The kernel reads the blocks in its direction order.
   1. Bind each mux under an accessor for its legacy direction slot (`mux_d0`, `mux_d1`, …).
   2. Build the array from the tokens. Use `v2::` for a V2 mux.
   3. Keep the loop and its direction test. A token is present only where legacy appended a block.
@@ -389,7 +392,7 @@ constexpr uint8_t mux_num_buffers = mux_token != nullptr ? mux_token->num_buffer
     ```
 
   - **A V2 sender built before any valid test:** declare `FabricMuxV2Sender<…> mux{};`, then build it inside `if (const auto* t = fabric_mux::v2::get_token_if_present<"mux">()) { mux = …::build_from_binding(*t); }`.
-  - **A runtime condition in place of a valid flag** (`all_gather` unicast's writer: `if (num_iters == 0) return;`): keep the condition, and dereference the lookup after it: `build_from_binding(*fabric_mux::v2::get_token_if_present<"mux">())`.
+  - **A runtime condition in place of a valid flag** (for example, a return when the direction has no neighbour): keep the condition, and dereference the lookup after it: `build_from_binding(*fabric_mux::v2::get_token_if_present<"mux">())`.
   - **A mux path and a direct-connection path in one source** (`if constexpr (use_mux)`): use `get_token_if_present` for both tokens. A token name written directly does not compile where it is not bound, even inside a discarded `if constexpr` branch.
 
 ### Kernel side: the mux client
@@ -428,14 +431,12 @@ auto mux = tt::tt_fabric::FabricMuxV2Sender<EAGER_STAGING>::build_from_args(mux_
 auto mux = tt::tt_fabric::FabricMuxV2Sender<EAGER_STAGING>::build_from_binding(fabric_mux::v2::mux);
 ```
 
-- **The kernel must end every client it binds, on every path,** or the runtime is left in an undefined state with no error. V1: disconnect it if it is connected, then `fabric_endpoint_terminate(token)`. V2: `open()`, then `close()`. Legacy ended only valid clients, which is the same set after the split. A return before the connect (`all_gather` unicast's writer when its direction has no neighbour, `num_iters == 0`; a writer with an empty slice still connects and closes) is correct only on a split that binds no mux. If it can happen on a binding split, stop and report it.
+- **The kernel must end every client it binds, on every path,** or the runtime is left in an undefined state with no error. V1: disconnect it if it is connected, then `fabric_endpoint_terminate(token)`. V2: `open()`, then `close()`. Legacy ended only valid clients, which is the same set after the split. A return before the connect is correct only on a split that binds no mux. If it can happen on a binding split, stop and report it.
 - **`fabric_endpoint_terminate(token)` replaces the whole termination branch,** on the master and on the other clients. The master's wait, the other clients' increment, the termination-sync semaphore and the client count drop. A branch that ends several muxes at once, through one shared termination-sync semaphore, becomes one call per bound mux.
 - **Keep the legacy template arguments.** A buffer count that was a mux CT arg (`fabric_mux_num_buffers_per_channel`) becomes `token.num_buffers_per_client()`. `EAGER_STAGING` stays as it is. A mux CT arg that only fed the legacy builder, or the parse of the client's mux args, drops with them. This is also true where it is a template parameter of an op wrapper.
-- **An op-local helper that reads the mux client args from an arg cursor** takes the token, or the `get_token_if_present` pointer, in place of the cursor. Examples: `parse_mux_connection_args` / `MuxConnection` in `all_gather_minimal_matmul_async`, `FabricConnection(arg_idx)` in `all_gather`'s unicast writer, and `Connections(arg)` in `selective_reduce_combine`, which builds the [per-direction array](#client-kernels-one-kernelspec-per-client-set). The helper's fields, parameters and template arguments that held dropped args go with them. This includes `MuxConnection`'s `ChannelBufferSizeBytes`, because the binding supplies the buffer size. `close_mux` becomes `fabric_client_disconnect` plus `fabric_endpoint_terminate(token)`. Every other part of the helper stays.
+- **An op's own helper that reads the mux client args from an arg cursor** takes the token, or the `get_token_if_present` pointer, in place of the cursor. The helper's fields, parameters and template arguments that held dropped args go with them. This includes a buffer-size parameter, because the binding supplies the buffer size. A helper that ends the client becomes `fabric_client_disconnect` plus `fabric_endpoint_terminate(token)`. Every other part of the helper stays.
+- **A helper, header or host builder that an op which stays legacy also uses** does not change in place. Fork it per [Caution: Porting a shared kernel](port_patterns.md#caution-porting-a-shared-kernel), and make the mux changes in the fork. Look for these users in the headers that the kernel includes and in the host builders that the factory calls, not only in the kernel file names.
 - **The V1 builder waits until the mux is ready,** as the legacy program-local builder did. The `fabric_mux_l1_base` output and the mux's address and offset args drop.
-- **`strided_all_gather_async`'s writer has a V1 path that no factory compiles.** The host defines `USE_MUX_V2` on every path. The V1 path is every block that `USE_MUX_V2` excludes: the `#if !defined(USE_MUX_V2)` block and the `#else` branches of `#if defined(USE_MUX_V2)`. These are client plumbing, and they drop, together with:
-  - the file-scope CT args that only the V1 path reads, `is_termination_master` (CT 11) included;
-  - the host emissions for them: the `worker == 0` push for `is_termination_master` and the 12-slot zero fill after it.
 - **Change nothing else.** `fabric_client_connect_start` / `_finish`, the sends, the barriers before disconnect, and any wait for free mux slots stay as legacy has them. The kernel's fabric includes (`tt_fabric_mux_interface.hpp`, `tt_fabric_mux_v2_sender.hpp`) already bring in the token type. Apply the [`FABRIC_2D` check](#fabric-connections) to every split that binds a mux.
 
 ## Verifying a CCL port
