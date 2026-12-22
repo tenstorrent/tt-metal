@@ -370,16 +370,14 @@ struct Port {
         issue_txq();
     }
     // eth_txq_is_busy on Blackhole reads the command register before the status (BH-55); the two reads go out in that
-    // order to the same tile. Issued in phase A, and again by B2 between its sub-rounds.
+    // order to the same tile. Only the delay matters: Blackhole always reads the command register as zero. Issued in
+    // phase A, and again by B2 between its sub-rounds.
     void issue_txq() {
         issue_reg(kSTxqCmd, txq(ETH_TXQ_CMD));
         issue_reg(kSTxqStatus, txq(ETH_TXQ_STATUS));
     }
-    // Busy if the command register still holds a command, as BH firmware also requires before a send, or the status
-    // bit is set.
     bool txq_busy_seen() const {
-        return got(kSTxqCmd, txq(ETH_TXQ_CMD)) != 0 ||
-               ((got(kSTxqStatus, txq(ETH_TXQ_STATUS)) >> ETH_TXQ_STATUS_CMD_ONGOING_BIT) & 1u) != 0;
+        return ((got(kSTxqStatus, txq(ETH_TXQ_STATUS)) >> ETH_TXQ_STATUS_CMD_ONGOING_BIT) & 1u) != 0;
     }
 
     // Before B0: whether this port's pending take can pop its FIFO (PortBase::take_burst's check), and the burst's
