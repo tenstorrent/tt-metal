@@ -67,10 +67,10 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                     within the original (possibly rotated) slab.
                     This structural option is hashed and works with both scalar and metadata forms.
 
-                rotary_dim (int, optional): width of the rotary region; defaults to the full input
+                rotary_dim (int, optional): width of the rotary region; defaults to the full per-head
                     width. Must match cos/sin width and be a positive multiple of 32.
                 rotary_offset (int): first rotary channel (default 0), a multiple of 32. The region
-                    must fit within input width. Other channels are copied without conversion.
+                    must fit within each head. Other channels are copied without conversion.
                 concat_prefix (ttnn.Tensor, optional): rank-4 TILE tensor on the same device and
                     with the same dtype as input. Uses ordinary 32x32 tiles (no face transposition).
                     Logical and padded leading dimensions must match input. Width must be a multiple
@@ -81,6 +81,10 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                     whole width, and a prefix width that is a multiple of it.
                 sub_core_grids (ttnn.CoreRangeSet, optional): the cores the program may run on, e.g. one sub-device's
                     (default: every worker core).
+                input_heads_per_group (int): consecutive heads packed into each input row
+                    (default 1). For H heads of width D and packing P, shape is [B, H/P, S, P*D].
+                output_heads_per_group (int): same convention for output (default 1). Grouping
+                    requires unpadded tiles, D divisible by 32, and tiled output without a prefix.
 
             Returns:
                 ttnn.Tensor: a rotary-embedded tensor, with concat_prefix channels first when supplied.
@@ -101,7 +105,9 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                 uint32_t,
                 const std::optional<Tensor>&,
                 bool,
-                const std::optional<tt::tt_metal::CoreRangeSet>&>(&rotary_embedding_indexed),
+                const std::optional<tt::tt_metal::CoreRangeSet>&,
+                uint32_t,
+                uint32_t>(&rotary_embedding_indexed),
             nb::arg("input").noconvert(),
             nb::arg("cos").noconvert(),
             nb::arg("sin").noconvert(),
@@ -115,7 +121,9 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
             nb::arg("rotary_offset") = 0,
             nb::arg("concat_prefix") = std::nullopt,
             nb::arg("row_major_output") = false,
-            nb::arg("sub_core_grids") = nb::none()),
+            nb::arg("sub_core_grids") = nb::none(),
+            nb::arg("input_heads_per_group") = 1,
+            nb::arg("output_heads_per_group") = 1),
         // Metadata form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -132,7 +140,9 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
                 uint32_t,
                 const std::optional<Tensor>&,
                 bool,
-                const std::optional<tt::tt_metal::CoreRangeSet>&>(&rotary_embedding_indexed),
+                const std::optional<tt::tt_metal::CoreRangeSet>&,
+                uint32_t,
+                uint32_t>(&rotary_embedding_indexed),
             nb::arg("input").noconvert(),
             nb::arg("cos").noconvert(),
             nb::arg("sin").noconvert(),
@@ -146,7 +156,9 @@ void bind_rotary_embedding_indexed(nb::module_& mod) {
             nb::arg("rotary_offset") = 0,
             nb::arg("concat_prefix") = std::nullopt,
             nb::arg("row_major_output") = false,
-            nb::arg("sub_core_grids") = nb::none()));
+            nb::arg("sub_core_grids") = nb::none(),
+            nb::arg("input_heads_per_group") = 1,
+            nb::arg("output_heads_per_group") = 1));
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::rotary_embedding_indexed::detail

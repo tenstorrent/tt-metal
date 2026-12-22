@@ -8,6 +8,7 @@
 #include "api/core_local_mem.h"
 #include "api/tensor/noc_traits.h"
 #include "experimental/kernel_args.h"
+#include "head_row.hpp"
 
 // Compute produces only the rotary region. Copy the other complete tiles directly
 // from input to output, without additional graph operations or dtype conversion.
@@ -21,9 +22,11 @@ void kernel_main() {
     const auto head_end = get_arg(args::head_end);
     constexpr auto n_heads = get_arg(args::n_heads);
     constexpr auto Wt = get_arg(args::Wt);
+    constexpr auto input_packing = get_arg(args::input_heads_per_group);
     constexpr auto input_Wt = get_arg(args::input_Wt);
     constexpr auto rotary_offset_t = get_arg(args::rotary_offset_t);
     constexpr auto prefix_Wt = get_arg(args::prefix_Wt);
+    constexpr auto output_packing = get_arg(args::output_heads_per_group);
     constexpr auto output_Wt = get_arg(args::output_Wt);
     constexpr auto Ht = get_arg(args::Ht);
 
@@ -74,9 +77,10 @@ void kernel_main() {
     for (uint32_t batch = batch_start; batch < batch_end; ++batch) {
         for (uint32_t head = head_start; head < head_end; ++head) {
             for (uint32_t row = seq_t_start; row < seq_t_end; ++row) {
-                const uint32_t row_index = (batch * n_heads + head) * Ht + row;
+                const uint32_t flat_head = batch * n_heads + head;
+                const uint32_t row_index = head_row(flat_head, row, Ht, input_packing);
                 const uint32_t input_row_page = row_index * input_Wt;
-                const uint32_t output_row_page = row_index * output_Wt;
+                const uint32_t output_row_page = head_row(flat_head, row, Ht, output_packing) * output_Wt;
                 constexpr uint32_t copy_tiles = prefix_Wt + input_Wt - Wt;
                 if constexpr (copy_tiles > 0) {
                     // Fetch all passthrough tiles together while compute produces the rotary tiles.
