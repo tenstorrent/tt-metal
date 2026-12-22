@@ -2,22 +2,25 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// topk_route_prep compute: fused untilize + clamp for ttnn.topk's large-k routing
+// topk_route_prep compute: fused untilize + halve + clamp for ttnn.topk's large-k routing
 // composite. Skeleton mirrors the standard copy_tile -> DEST -> pack_untilize_dest
 // pattern (see e.g. data_movement/permute/device/kernels/compute/
-// transpose_xw_rm_single_tile_size.cpp), with a unary_max pass injected while the
-// tiles sit in DEST.
+// transpose_xw_rm_single_tile_size.cpp), with a mul_unary (x0.5) and a unary_max pass
+// injected while the tiles sit in DEST.
 //
 // Per block of bw tiles (bw = min(DEST capacity, tiles left in the tile-row); the
 // factory passes the two possible widths as compile args): copy each tile into
-// DEST, floor it at CLAMP_BITS — the fp32 bit pattern of the lowest finite bf16
-// (0xFF7F0000, i.e. -3.3895313892515355e38; see the factory for the derivation and
-// topk.cpp's clamp-trick contract for why — then pack_untilize the block into one
-// output-DFB entry (32 sticks of bw*32 elements).
+// DEST, halve it, floor it at CLAMP_BITS — the fp32 bit pattern of the lowest finite
+// bf16 (0xFF7F0000, i.e. -3.3895313892515355e38; see the factory for the derivation
+// and topk.cpp's clamp-trick contract for why — then pack_untilize the block into one
+// output-DFB entry (32 sticks of bw*32 elements). Halving first keeps -inf strictly
+// below the lowest finite value: -inf floors to 0xFF7F, the lowest finite value
+// halves to -1.69e38.
 
 #include <cstdint>
 
 #include "api/compute/compute_kernel_api.h"  // unary_max_tile(_init)
+#include "api/compute/eltwise_unary/binop_with_scalar.h"  // mul_unary_tile, binop_with_scalar_tile_init
 #include "api/compute/eltwise_unary/eltwise_unary.h"
 #include "api/compute/pack_untilize.h"
 #include "api/compute/tile_move_copy.h"
@@ -26,6 +29,8 @@
 #include "ttnn/cpp/ttnn/kernel_lib/dest_helpers.hpp"  // compute_kernel_lib::DEST_AUTO_LIMIT
 
 namespace {
+
+constexpr uint32_t half_bits = 0x3F000000u;  // 0.5f
 
 template <uint32_t bw, uint32_t cb_in, uint32_t cb_out, typename DFBIn, typename DFBOut>
 ALWI void clamp_untilize_block(DFBIn& dfb_in, DFBOut& dfb_out) {
@@ -42,6 +47,11 @@ ALWI void clamp_untilize_block(DFBIn& dfb_in, DFBOut& dfb_out) {
         copy_tile(cb_in, 0, j);
         dfb_in.pop_front(1);
     }
+    binop_with_scalar_tile_init();
+    for (uint32_t j = 0; j < bw; ++j) {
+        mul_unary_tile(j, half_bits);
+    }
+    unary_max_tile_init();
     for (uint32_t j = 0; j < bw; ++j) {
         unary_max_tile(j, CLAMP_BITS);
     }
@@ -75,7 +85,6 @@ void kernel_main() {
 
     compute_kernel_hw_startup(cb_in, cb_out);
     copy_init(cb_in);
-    unary_max_tile_init();
     pack_untilize_dest_init<bw_full>(cb_out);
 
     // Blocks are tile-row-major; only the last block of each tile-row is bw_last wide.

@@ -1089,16 +1089,18 @@ def test_topk_large_k_routed_single_row(device):
         ((1, 1, 32, UINT16_MAX + 1), -1),
         ((1, 1, 32, W_NEEDS_UINT32), -1),
         ((1, 1, UINT16_MAX + 2, 3), 2),  # 65537 rows on dim 2: UINT32 indices, 31 -inf pad rows
+        ((1, 1, 4096, 1), 2),  # 4096 rows on dim 2, the PR #70028 review's column
     ),
-    ids=("w65536_u16", "w65568_u32", "h65537_dim2"),
+    ids=("w65536_u16", "w65568_u32", "h65537_dim2", "h4096_dim2"),
 )
 def test_topk_large_k_routed_neginf_lanes(shape, dim, device):
-    # Rows whose top-k contains exact -inf: the routed path clamps the op's
-    # input to the lowest finite bf16 (the op then sees no -inf and stamps a
-    # REAL source position for every lane — its 0xFFFFFFFF sentinel never
-    # fires) and gathers values from the ORIGINAL tensor, so -inf values are
-    # bit-exact and -inf lanes carry real positions (stock/torch parity).
-    # Every returned index must be a real in-range position, never a pad slot.
+    # Rows whose top-k contains exact -inf: the routed path halves the op's
+    # input and floors it at the lowest finite bf16 (the op then sees no -inf
+    # and stamps a REAL source position for every lane — its 0xFFFFFFFF
+    # sentinel never fires) and gathers values from the ORIGINAL tensor, so
+    # -inf values are bit-exact and -inf lanes carry real positions
+    # (stock/torch parity). Every returned index must be a real in-range
+    # position, never a pad slot.
     torch.manual_seed(2005)
     # At W=65536 the indices are UINT16 and the largest real index is 65535, so no lane may come
     # back as a 16-bit sentinel; W=65568 covers the 32-bit path.
@@ -1107,6 +1109,9 @@ def test_topk_large_k_routed_neginf_lanes(shape, dim, device):
     torch_input = torch.full(shape, -float("inf"), dtype=torch.bfloat16)
     finite = torch_input.narrow(dim, 0, finite_count)
     finite.copy_((torch.randn(finite.shape) * 0.9).to(torch.bfloat16))
+    # The lowest finite bf16, among the -inf lanes, must still rank above all of them.
+    for position in (W // 2, W - 1):
+        torch_input.narrow(dim, position, 1).fill_(torch.finfo(torch.bfloat16).min)
 
     ttnn_input = ttnn.from_torch(torch_input, ttnn.bfloat16, layout=ttnn.Layout.TILE, device=device)
     ttnn_values, ttnn_indices = ttnn.topk(ttnn_input, k, dim=dim, largest=True, sorted=True)
@@ -1129,8 +1134,9 @@ def test_topk_large_k_routed_neginf_lanes(shape, dim, device):
     assert_equal(gathered, torch_values)
     for row_indices in torch_indices.movedim(dim, -1).reshape(-1, k):
         assert row_indices.unique().numel() == k
-    # The finite lanes specifically must point into the finite prefix.
+    # The finite lanes must point into the finite prefix, then at the two lowest finite values.
     assert torch_indices.narrow(dim, 0, finite_count).max() < finite_count
+    assert torch_indices.narrow(dim, finite_count, 2).unique().tolist() == [W // 2, W - 1]
 
 
 @pytest.mark.skipif(not is_blackhole(), reason="fallback-path guards mirror the Blackhole routing predicate")
