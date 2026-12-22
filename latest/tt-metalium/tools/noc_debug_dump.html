@@ -329,11 +329,14 @@
 <section id="enabling">
 <h2>Enabling<a class="headerlink" href="#enabling" title="Permalink to this heading"></a>
 </h2>
-<p>This feature is enabled by setting the environment variable <code class="docutils literal notranslate"><span class="pre">TT_METAL_NOC_DEBUG_DUMP=1</span></code> before running your application.</p>
+<p>This feature is enabled by setting the environment variable <code class="docutils literal notranslate"><span class="pre">TT_METAL_NOC_DEBUG_DUMP=1</span></code> before running your application.
+It requires a build with <code class="docutils literal notranslate"><span class="pre">ENABLE_TRACY=ON</span></code> (the default); otherwise the variable is ignored with a warning.</p>
 <p>No kernel changes are needed to enable this feature. Trace collection is instrumented automatically.</p>
 <div class="admonition note">
 <p class="admonition-title">Note</p>
-<p>Watcher, Profiler, or DPrint cannot be enabled at the same time as this feature due to kernel size constraints.</p>
+<p>Watcher or DPrint cannot be enabled at the same time as this feature due to kernel size constraints.
+The NOC debug dump enables the profiler itself and cannot be combined with <code class="docutils literal notranslate"><span class="pre">TT_METAL_TRACE_PROFILER</span></code> or
+<code class="docutils literal notranslate"><span class="pre">TT_METAL_PROFILER_ACCUMULATE</span></code>.</p>
 </div>
 </section>
 <section id="example">

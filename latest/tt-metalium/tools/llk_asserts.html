@@ -405,7 +405,7 @@ emitted near a failing <code class="docutils literal notranslate"><span class="p
 <p><strong>How the script is designed to work</strong></p>
 <p>A failing <code class="docutils literal notranslate"><span class="pre">LLK_ASSERT</span></code> executes <code class="docutils literal notranslate"><span class="pre">ebreak</span></code> on a TRISC, which silently hangs that core. The host
 keeps waiting on a command-queue completion that will never arrive. The script wires up
-six environment variables that turn this otherwise-mysterious hang into a precise,
+five environment variables (it also exports <code class="docutils literal notranslate"><span class="pre">TT_METAL_DEVICE_PRINT=1</span></code>, which nothing reads) that turn this otherwise-mysterious hang into a precise,
 self-triaged failure:</p>
 <table class="docutils align-default">
 <colgroup>
@@ -422,7 +422,7 @@ self-triaged failure:</p>
 <tr class="row-even">
 <td><p><code class="docutils literal notranslate"><span class="pre">TT_METAL_DISPATCH_TIMEOUT_COMMAND_TO_EXECUTE</span></code></p></td>
 <td><p>Shell command run by the host when a dispatch timeout is detected. The script sets it to
-<code class="docutils literal notranslate"><span class="pre">$TT_METAL_HOME/tools/tt-triage.py</span> <span class="pre">--run=dump_lightweight_asserts</span> <span class="pre">&gt;</span> <span class="pre">&lt;assert_output_path&gt;</span> <span class="pre">&amp;&amp;</span> <span class="pre">tt-smi</span> <span class="pre">-r</span></code>
+<code class="docutils literal notranslate"><span class="pre">python3</span> <span class="pre">$TT_METAL_HOME/tools/tt-triage.py</span> <span class="pre">--run=dump_lightweight_asserts</span> <span class="pre">&gt;</span> <span class="pre">&lt;assert_output_path&gt;</span> <span class="pre">&amp;&amp;</span> <span class="pre">tt-smi</span> <span class="pre">-r</span></code>
 — first dump the lightweight asserts (callstack, template params, runtime args, locals)
 to the file you specified, then reset the device with <code class="docutils literal notranslate"><span class="pre">tt-smi</span> <span class="pre">-r</span></code> so the next run
 starts from a clean state.</p></td>
@@ -434,8 +434,8 @@ timeout (minutes) before declaring the hang and firing the triage command.</p></
 </tr>
 <tr class="row-even">
 <td><p><code class="docutils literal notranslate"><span class="pre">TT_RUN_DISABLED_TRIAGE_SCRIPTS_IN_CI=1</span></code></p></td>
-<td><p>Allows the triage scripts (including <code class="docutils literal notranslate"><span class="pre">dump_lightweight_asserts</span></code>) to execute even
-when running under CI-like conditions where they are otherwise gated off.</p></td>
+<td><p>Enables triage scripts that are disabled by default (e.g. <code class="docutils literal notranslate"><span class="pre">dump_risc_debug_signals</span></code>);
+not required by <code class="docutils literal notranslate"><span class="pre">dump_lightweight_asserts</span></code>.</p></td>
 </tr>
 <tr class="row-odd">
 <td><p><code class="docutils literal notranslate"><span class="pre">TT_METAL_DPRINT_CORES=all</span></code></p></td>
