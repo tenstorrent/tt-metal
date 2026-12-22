@@ -7,18 +7,22 @@ import pytest
 import torch
 from helpers.data_format_inference import dest_acc_for
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import (
-    FACE_DIM,
-    TILE_DIM,
-    WelfordsGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    SfpuModel,
+    SfpuSpec,
+    Welfords,
+    WelfordsLayout,
+    WelfordsSlot,
+    get_golden,
 )
+from helpers.golden_generators import FACE_DIM, TILE_DIM
 from helpers.llk_params import (
     UnpackerEngine,
     format_dict,
 )
 from helpers.stimuli_config import StimuliConfig
-from helpers.test_config import TestConfig
+from helpers.test_config import TestConfig, skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_INDEX,
     DEST_SYNC,
@@ -194,11 +198,11 @@ def face_slot_positions(group_id):
     return positions
 
 
-def face_slot(tile, stat, group_id):
+def face_slot(golden_tile, tile, group_id):
     """(golden, device) lanes of a Face-layout slot."""
     positions = face_slot_positions(group_id)
     device = torch.stack([tile[r, c] for r, c, _ in positions])
-    golden = torch.stack([stat[s] for _, _, s in positions])
+    golden = torch.stack([golden_tile[r, c] for r, c, _ in positions])
     return golden, device
 
 
@@ -209,11 +213,44 @@ def floor_atol(golden, rtol):
     return rtol * magnitude.min().item() if magnitude.numel() else 0.0
 
 
-def row_slot(tile, stat):
-    """(golden, device) of a Row-layout slot: tile row 0 = stat, rows 1-3 = 0."""
-    golden = torch.zeros(4, TILE_DIM, dtype=torch.float64)
-    golden[0] = stat
-    return golden.flatten(), tile[:4].flatten()
+def row_slot(golden_tile, tile):
+    """(golden, device) of a Row-layout slot: tile rows 0-3, the statistic in row 0."""
+    return golden_tile[:4].flatten(), tile[:4].flatten()
+
+
+def welfords_golden(scenario, src_A, formats, dims):
+    """The packed result as the heavyweight golden models the kernel, untilized to `dims`.
+    Dest holds the input format, the one width unpack-to-dest allows. The recurrence runs row
+    by row, so the Simplified model, which agrees with Granular bit for bit, saves most of the
+    golden's time."""
+    end_row = scenario.start_row + scenario.num_rows
+    op = Welfords(
+        tiles_per_block=scenario.tiles_per_block,
+        last_tile_rows=(
+            range(scenario.start_row, end_row)
+            if scenario.partial_last_tile
+            else range(TILE_DIM)
+        ),
+        layout=WelfordsLayout.FACE if scenario.face_layout else WelfordsLayout.ROW,
+        final=WelfordsSlot(
+            scenario.final_dst,
+            scenario.final_group_id if scenario.final_grouped else 0,
+        ),
+        save_after_tiles=(scenario.save_after_tiles if scenario.save_restore else None),
+        state=WelfordsSlot(
+            scenario.state_dst,
+            scenario.state_group_id if scenario.state_grouped else 0,
+        ),
+    )
+    golden = get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR).run(
+        src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=formats.input_format.is_32_bit(),
+        dest_format=formats.input_format,
+        sfpu_model=SfpuModel.Simplified,
+    )
+    return untilize_block(golden, formats.output_format, dims).to(torch.float64)
 
 
 @pytest.mark.quasar
@@ -229,18 +266,6 @@ def test_sfpu_welfords_quasar(formats, scenario_name):
     dims = [TILE_DIM, tile_count * TILE_DIM]
 
     block = make_stimuli(tile_count, torch_format)
-
-    row_blocks = [tile_view(block, t) for t in range(tile_count)]
-    if scenario.partial_last_tile:
-        end_row = scenario.start_row + scenario.num_rows
-        row_blocks[-1] = row_blocks[-1][scenario.start_row : end_row]
-    golden = get_golden_generator(WelfordsGolden)(
-        row_blocks,
-        save_before_block=(
-            scenario.save_after_tiles if scenario.save_restore else None
-        ),
-        state_format=formats.input_format,
-    )
 
     src_A = tilize_block(
         block.flatten(), dims, stimuli_format=formats.input_format
@@ -292,6 +317,7 @@ def test_sfpu_welfords_quasar(formats, scenario_name):
         dest_acc=dest_acc,
     )
 
+    skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
     res_from_L1 = configuration.run().result
     res = untilize_block(
         result_tensor(res_from_L1, formats.output_format),
@@ -299,26 +325,36 @@ def test_sfpu_welfords_quasar(formats, scenario_name):
         dims,
     ).to(torch.float64)
 
+    golden = welfords_golden(scenario, src_A, formats, dims)
+
     checks = []
+    final = scenario.final_tile()
+
+    def golden_tile(tile):
+        return tile_view(golden, tile)
+
     final_mean_tile = tile_view(res, scenario.final_tile())
     final_var_tile = tile_view(res, scenario.final_tile() + 1)
     if scenario.face_layout:
         group = scenario.final_group_id if scenario.final_grouped else 0
-        checks.append(("mean", *face_slot(final_mean_tile, golden["mean"], group)))
-        checks.append(("var", *face_slot(final_var_tile, golden["var"], group)))
+        checks.append(("mean", *face_slot(golden_tile(final), final_mean_tile, group)))
+        checks.append(
+            ("var", *face_slot(golden_tile(final + 1), final_var_tile, group))
+        )
     else:
-        checks.append(("mean", *row_slot(final_mean_tile, golden["mean"])))
-        checks.append(("var", *row_slot(final_var_tile, golden["var"])))
+        checks.append(("mean", *row_slot(golden_tile(final), final_mean_tile)))
+        checks.append(("var", *row_slot(golden_tile(final + 1), final_var_tile)))
 
     if scenario.save_restore:
         group = scenario.state_group_id if scenario.state_grouped else 0
         saved_mean_tile = tile_view(res, scenario.state_tile())
         saved_m2_tile = tile_view(res, scenario.state_tile() + 1)
+        state = scenario.state_tile()
         checks.append(
-            ("saved_mean", *face_slot(saved_mean_tile, golden["saved_mean"], group))
+            ("saved_mean", *face_slot(golden_tile(state), saved_mean_tile, group))
         )
         checks.append(
-            ("saved_m2", *face_slot(saved_m2_tile, golden["saved_m2"], group))
+            ("saved_m2", *face_slot(golden_tile(state + 1), saved_m2_tile, group))
         )
 
     rtol = WELFORDS_RTOL[formats.output_format]

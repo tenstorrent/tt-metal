@@ -42,6 +42,7 @@ that runs them.
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
+| `pipelines/sfpu_welfords.py` | `Welfords`, the running per-column mean and variance of `ckernel_sfpu_welfords.h` over a stream of Dest tiles |
 
 Layering, each knowing strictly less about the hardware than the one below:
 
@@ -965,6 +966,31 @@ Granular drives the kernel's instructions, which leave scratch in the other
 rows of the tiles it writes. Simplified folds row 0 along the same tree and
 leaves the other rows as they came in, so the two agree on row 0, which is
 all the kernel defines.
+
+`Welfords(tiles_per_block, last_tile_rows, layout, final, save_after_tiles,
+state)` runs `calculate_welfords` on every tile of the run and then
+`welfords_store_mean_var_to_dst`. It is a `DestBlockOp` that takes all the
+tiles at once and works through the Dest sections itself, `tiles_per_block`
+at a time, because the kernel keeps the running mean and M2 in LReg[4] and
+LReg[5] across them. Each tile row folds in with four SFPMADs, each rounded
+once to fp32, with 1/(N + 1) as the fp32 quotient (the kernel's LUT and its
+RISC-V division give the same value):
+
+| Step | SFPMAD |
+|---|---|
+| alpha | x - mean |
+| mean | alpha * 1/(N + 1) + mean |
+| beta | x - mean |
+| M2 | alpha * beta + M2 |
+
+`last_tile_rows` limits the last tile to a window of rows. With
+`save_after_tiles`, the state goes to `state` (a `WelfordsSlot`: a Dest tile
+of the section and a group slot of 4 rows) before that tile and comes back
+from it, so it passes through the Dest format, which a Float16_b Dest
+truncates. The result is the mean and M2 / N: tile row 0 of two tiles in the
+ROW layout, with rows 1 to 3 zeroed, or the raw lanes of a group slot in the
+FACE layout. Both models agree bit for bit. Simplified runs the recurrence on
+the 32 lanes in torch, about 2.5 times faster.
 
 ### On SrcS
 

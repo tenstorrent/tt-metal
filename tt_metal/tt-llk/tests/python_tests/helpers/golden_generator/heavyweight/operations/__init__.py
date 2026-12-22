@@ -58,6 +58,7 @@ from .pipelines.sfpu import (
 from .pipelines.sfpu_binary import BinarySfpu
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
+from .pipelines.sfpu_welfords import Welfords, WelfordsLayout, WelfordsSlot
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -118,6 +119,9 @@ __all__ = [
     "SfpuReduce",
     "Square",
     "Swiglu",
+    "Welfords",
+    "WelfordsLayout",
+    "WelfordsSlot",
     "Slot",
     "SrcS",
     "Op",
