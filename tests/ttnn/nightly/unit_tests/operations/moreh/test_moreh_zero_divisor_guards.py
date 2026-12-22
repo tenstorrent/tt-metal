@@ -98,7 +98,7 @@ def test_moreh_fold_size_arity(device, expect_error, output_size, kernel_size, m
 def test_moreh_softmax_rejects_empty_input(device, expect_error, op, dim):
     """softmax divides the volume by H and W, so an empty input is rejected."""
     x = _tile(device, (1, 1, 32, 0))
-    with expect_error(RuntimeError, "must be non-empty"):
+    with pytest.warns(FutureWarning, match=f"moreh_{op}"), expect_error(RuntimeError, "must be non-empty"):
         getattr(ttnn.operations.moreh, op)(x, dim)
 
 
@@ -107,7 +107,7 @@ def test_moreh_softmax_backward_rejects_empty_input(device, expect_error, op):
     """softmax backward divides the volume by H and W, so an empty output is rejected."""
     y = _tile(device, (1, 1, 32, 0))
     dy = _tile(device, (1, 1, 32, 0))
-    with expect_error(RuntimeError, "must be non-empty"):
+    with pytest.warns(FutureWarning, match=f"moreh_{op}"), expect_error(RuntimeError, "must be non-empty"):
         getattr(ttnn.operations.moreh, op)(y, dy, 3)
 
 
