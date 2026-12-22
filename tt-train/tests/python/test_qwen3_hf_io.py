@@ -35,7 +35,7 @@ from hf_io_test_helpers import (
     ttml_qwen3_config as ttml_config,
 )
 from llama_safetensors_helpers import save_checkpoint
-from ttml.formats.hf import HfCheckpoint
+from ttml.formats.hf import HfCheckpoint, parse_rope_config
 from ttml.models import RunnerType, WeightTyingType
 from ttml.models.qwen3 import (
     Qwen3,
@@ -115,16 +115,21 @@ def test_qwen3_patch_hf_config_syncs_fields_sliding_window_and_rope(expect_error
     patch_hf_config(dataclasses.replace(cfg, rope_theta=10000.0), legacy_theta_10k)
     assert legacy_theta_10k["rope_theta"] == 10000.0
 
+    dual_theta_10k = {
+        "rope_parameters": {"rope_type": "default", "rope_theta": 500000.0},
+        "rope_scaling": {"rope_type": "default"},
+    }
+    patch_hf_config(dataclasses.replace(cfg, rope_theta=10000.0, rope_scaling=scaled.rope_scaling), dual_theta_10k)
+    assert dual_theta_10k["rope_theta"] == 10000.0
+    assert parse_rope_config(dual_theta_10k, default_theta=1000000.0)[0] == 10000.0
+
     biased_cfg = dataclasses.replace(ttml_config(tied=False, bias=True), rms_norm_eps=1e-5)
     biased_hf: dict = {"attention_bias": False}
     patch_hf_config(biased_cfg, biased_hf)
     assert biased_hf["attention_bias"] is True and biased_hf["rms_norm_eps"] == 1e-5
 
 
-def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expect_error):
-    transformers = pytest.importorskip("transformers")
-
-    # Path (dir and file), Mapping, and attribute objects all parse identically.
+def test_qwen3_config_from_hf_parses_path_mapping_and_namespace(tmp_path):
     cfg_file = tmp_path / "config.json"
     cfg_file.write_text(json.dumps(_BASE_HF_DICT), encoding="utf-8")
     from_dir = Qwen3Config.from_hf(tmp_path, SEQ)
@@ -147,24 +152,36 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
     )
     assert from_dir == from_file == from_map == from_ns == expected_base
 
+
+def test_qwen3_config_from_hf_applies_overrides():
     tied_biased = Qwen3Config.from_hf(
-        {**_BASE_HF_DICT, "tie_word_embeddings": True, "attention_bias": True},
+        {**_BASE_HF_DICT, "tie_word_embeddings": True, "attention_bias": True, "rms_norm_eps": 0.0},
         SEQ,
         attention_dropout=0.1,
+        rms_norm_eps=1e-5,
     )
     assert (
         tied_biased.weight_tying == WeightTyingType.Enabled
         and tied_biased.attention_bias is True
         and tied_biased.attention_dropout == 0.1
+        and tied_biased.rms_norm_eps == 1e-5
     )
+
+
+def test_create_qwen3_config_from_hf_forwards_runner_type():
     mem_eff = create_qwen3_config_from_hf(_BASE_HF_DICT, SEQ, runner_type=RunnerType.MemoryEfficient)
     assert mem_eff.runner_type == RunnerType.MemoryEfficient
 
+
+def test_qwen3_config_from_hf_rejects_non_object_json(tmp_path, expect_error):
     bad_json = tmp_path / "bad.json"
     bad_json.write_text("[]", encoding="utf-8")
     with expect_error(ValueError, "must contain a JSON object"):
         Qwen3Config.from_hf(bad_json, SEQ)
 
+
+def test_qwen3_config_from_hf_parses_v5_rope_parameters():
+    transformers = pytest.importorskip("transformers")
     v5_hf_cfg = transformers.Qwen3Config(
         hidden_size=HIDDEN,
         intermediate_size=INTERMEDIATE,
@@ -188,6 +205,8 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         scaling_factor=8.0, original_context_length=8192, high_freq_factor=4.0, low_freq_factor=1.0
     )
 
+
+def test_qwen3_config_from_hf_parses_v4_llama3_rope_scaling():
     v4_llama3 = {
         **_BASE_HF_DICT,
         "rope_scaling": {
@@ -203,8 +222,8 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         scaling_factor=16.0, original_context_length=4096, high_freq_factor=5.0, low_freq_factor=2.0
     )
 
-    # Null rope_theta / rms_norm_eps / head_dim / num_key_value_heads / attention_bias default cleanly,
-    # and NumPy scalar inputs normalize to JSON-serializable Python int/float.
+
+def test_qwen3_config_from_hf_defaults_null_fields():
     assert Qwen3Config.from_hf({**_BASE_HF_DICT, "rope_theta": None}, SEQ).rope_theta == 1000000.0
     assert Qwen3Config.from_hf({**_BASE_HF_DICT, "head_dim": None}, SEQ).head_dim == HIDDEN // HEADS
     null_defaults = Qwen3Config.from_hf(
@@ -215,6 +234,9 @@ def test_qwen3_config_from_hf_parses_path_mapping_and_v4_v5_rope(tmp_path, expec
         and null_defaults.num_key_value_heads == HEADS
         and null_defaults.attention_bias is False
     )
+
+
+def test_qwen3_config_normalizes_numpy_scalars_for_json():
     np_cfg = Qwen3Config(
         vocab_size=np.int64(VOCAB),
         hidden_size=np.int64(HIDDEN),

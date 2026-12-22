@@ -106,33 +106,20 @@ class Qwen3Config:
         **overrides: Any,
     ) -> Qwen3Config:
         """The architecture of a HuggingFace Qwen3 checkpoint (directory, ``config.json``, mapping, or ``AutoConfig``)."""
-        from ttml.formats.hf import parse_rope_config, read_hf_config
+        from ttml.formats.hf import check_hf_config, hf_config_get, parse_rope_config, read_hf_config
 
         if isinstance(hf_config, (str, os.PathLike)):
             hf_config = read_hf_config(hf_config)
         is_mapping = isinstance(hf_config, Mapping)
 
-        def get(key: str, default: Any = None) -> Any:
-            return hf_config.get(key, default) if is_mapping else getattr(hf_config, key, default)
-
         def req(key: str) -> Any:
             return hf_config[key] if is_mapping else getattr(hf_config, key)
 
-        if (model_type := get("model_type", "qwen3")) != "qwen3":
-            raise ValueError(f"model_type {model_type!r} is not a Qwen3 checkpoint")
-        if (quantization := get("quantization_config", None)) is not None:
-            method = (
-                quantization.get("quant_method", "unknown")
-                if isinstance(quantization, Mapping)
-                else getattr(quantization, "quant_method", "unknown")
-            )
-            raise ValueError(f"quantized checkpoints ({method}) are not supported")
-        if (hidden_act := get("hidden_act", "silu")) != "silu":
-            raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
-        if _optional_bool(get("use_sliding_window", False), field_name="use_sliding_window"):
+        check_hf_config(hf_config, model_type="qwen3", model_label="Qwen3", hidden_act="silu")
+        if _optional_bool(hf_config_get(hf_config, "use_sliding_window", False), field_name="use_sliding_window"):
             raise ValueError("sliding-window attention is not supported by TTML Qwen3")
         num_hidden_layers = validate_positive_int(req("num_hidden_layers"), what="num_hidden_layers")
-        raw_layer_types = get("layer_types", None)
+        raw_layer_types = hf_config_get(hf_config, "layer_types", None)
         if raw_layer_types is not None:
             if isinstance(raw_layer_types, NON_SEQ_ITERABLES) or not isinstance(raw_layer_types, Sequence):
                 raise TypeError(
@@ -153,9 +140,9 @@ class Qwen3Config:
 
         hidden_size = validate_positive_int(req("hidden_size"), what="hidden_size")
         num_heads = validate_positive_int(req("num_attention_heads"), what="num_attention_heads")
-        raw_kv_heads = get("num_key_value_heads", None)
+        raw_kv_heads = hf_config_get(hf_config, "num_key_value_heads", None)
         num_kv_heads = num_heads if raw_kv_heads is None else raw_kv_heads
-        raw_head_dim = get("head_dim", None)
+        raw_head_dim = hf_config_get(hf_config, "head_dim", None)
         if raw_head_dim is None:
             if hidden_size % num_heads != 0:
                 raise ValueError(
@@ -165,13 +152,13 @@ class Qwen3Config:
         else:
             head_dim = raw_head_dim
 
-        raw_eps = get("rms_norm_eps", None)
+        raw_eps = hf_config_get(hf_config, "rms_norm_eps", None)
         rms_norm_eps = 1e-6 if raw_eps is None else raw_eps
-        if not is_positive_finite(rms_norm_eps):
-            raise ValueError(f"rms_norm_eps must be a finite positive number, got {rms_norm_eps!r}")
 
-        attention_bias = _optional_bool(get("attention_bias", False), field_name="attention_bias")
-        tie_word_embeddings = _optional_bool(get("tie_word_embeddings", False), field_name="tie_word_embeddings")
+        attention_bias = _optional_bool(hf_config_get(hf_config, "attention_bias", False), field_name="attention_bias")
+        tie_word_embeddings = _optional_bool(
+            hf_config_get(hf_config, "tie_word_embeddings", False), field_name="tie_word_embeddings"
+        )
 
         architecture = dict(
             vocab_size=req("vocab_size"),
@@ -182,7 +169,7 @@ class Qwen3Config:
             num_key_value_heads=num_kv_heads,
             head_dim=head_dim,
             max_position_embeddings=max_position_embeddings,
-            rms_norm_eps=float(rms_norm_eps),
+            rms_norm_eps=rms_norm_eps,
             attention_bias=attention_bias,
             rope_theta=rope_theta,
             weight_tying=WeightTyingType.Enabled if tie_word_embeddings else WeightTyingType.Disabled,

@@ -253,6 +253,28 @@ def read_hf_config(path: str | os.PathLike) -> dict[str, Any]:
     return data
 
 
+def hf_config_get(raw_cfg: Any, key: str, default: Any = None) -> Any:
+    """Read *key* from an HF config mapping or attribute object, returning *default* when absent."""
+    return raw_cfg.get(key, default) if isinstance(raw_cfg, Mapping) else getattr(raw_cfg, key, default)
+
+
+def check_hf_config(
+    raw_cfg: Any,
+    *,
+    model_type: str,
+    model_label: str,
+    hidden_act: str | None = "silu",
+) -> None:
+    """Refuse HF configs with a mismatched ``model_type``, ``quantization_config``, or unsupported ``hidden_act``."""
+    if (got_type := hf_config_get(raw_cfg, "model_type", model_type)) != model_type:
+        raise ValueError(f"model_type {got_type!r} is not a {model_label} checkpoint")
+    if (quantization := hf_config_get(raw_cfg, "quantization_config", None)) is not None:
+        method = hf_config_get(quantization, "quant_method", "unknown")
+        raise ValueError(f"quantized checkpoints ({method}) are not supported")
+    if hidden_act is not None and (got_act := hf_config_get(raw_cfg, "hidden_act", hidden_act)) != hidden_act:
+        raise ValueError(f"hidden_act {got_act!r} is not supported, only {hidden_act!r}")
+
+
 def _same_value(a: object, b: object) -> bool:
     return isinstance(a, (bool, np.bool_)) == isinstance(b, (bool, np.bool_)) and bool(a == b)
 
@@ -286,12 +308,8 @@ def parse_rope_config(
     contradictory ``rope_type`` / ``type`` keys, unexpected scaling keys on ``default`` or ``llama3``, unsupported rope
     types, and non-positive / non-finite parameters. Returns ``(rope_theta, llama3_kwargs_or_none)``.
     """
-
-    def get(key: str, default: Any = None) -> Any:
-        return raw_cfg.get(key, default) if isinstance(raw_cfg, Mapping) else getattr(raw_cfg, key, default)
-
-    raw_rope_scaling = get("rope_scaling", None)
-    raw_rope_params = get("rope_parameters", None)
+    raw_rope_scaling = hf_config_get(raw_cfg, "rope_scaling", None)
+    raw_rope_params = hf_config_get(raw_cfg, "rope_parameters", None)
     for field_name, val in (("rope_scaling", raw_rope_scaling), ("rope_parameters", raw_rope_params)):
         if val is not None and not isinstance(val, Mapping):
             raise TypeError(f"{field_name} must be a mapping or None, got {type(val).__name__}")
@@ -343,7 +361,7 @@ def parse_rope_config(
 
     raw_theta = rope_params.get("rope_theta")
     if raw_theta is None:
-        raw_theta = get("rope_theta", None)
+        raw_theta = hf_config_get(raw_cfg, "rope_theta", None)
     rope_theta = default_theta if raw_theta is None else raw_theta
     if not is_positive_finite(rope_theta):
         raise ValueError(f"rope_theta must be a finite positive number, got {rope_theta!r}")

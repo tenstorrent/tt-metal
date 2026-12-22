@@ -140,6 +140,7 @@ MODEL_CASES = [
         check_untied_tile_pad=True,
     ),
 ]
+MODEL_CASES_BY_ID = {case.id: case for case in MODEL_CASES}
 
 
 # ---------------------------------------------------------------------------
@@ -259,7 +260,7 @@ def test_live_and_offline_export_and_logits_match_transformers(tmp_path, case: M
 @pytest.mark.requires_device
 @pytest.mark.parametrize(
     "case",
-    [MODEL_CASES[0], MODEL_CASES[3]],
+    [MODEL_CASES_BY_ID["qwen3_untied"], MODEL_CASES_BY_ID["gpt2_tied"]],
     ids=["qwen3", "gpt2"],
 )
 def test_missing_tensor_refused_atomically(tmp_path, expect_error, case: ModelCase):
@@ -280,18 +281,18 @@ def test_missing_tensor_refused_atomically(tmp_path, expect_error, case: ModelCa
 
 @pytest.mark.requires_device
 @pytest.mark.parametrize(
-    ("tied_case", "untied_writer"),
+    ("tied_case", "untied_case"),
     [
-        (MODEL_CASES[1], lambda d: hf_qwen3(d, tied=False)),
-        (MODEL_CASES[3], lambda d: hf_gpt2(d, tied=False)),
+        (MODEL_CASES_BY_ID["qwen3_tied"], MODEL_CASES_BY_ID["qwen3_untied"]),
+        (MODEL_CASES_BY_ID["gpt2_tied"], MODEL_CASES_BY_ID["gpt2_untied"]),
     ],
     ids=["qwen3", "gpt2"],
 )
 def test_tied_model_refuses_untied_checkpoint_and_accepts_identical_lm_head(
-    tmp_path, expect_error, tied_case: ModelCase, untied_writer
+    tmp_path, expect_error, tied_case: ModelCase, untied_case: ModelCase
 ):
     untied_dir = tmp_path / "untied"
-    untied_writer(untied_dir)
+    untied_case.write_hf(untied_dir)
     model = tied_case.model_cls(tied_case.make_config())
     before = snapshot_params(model)
     with expect_error(RuntimeError, "weight_tying=Disabled"):

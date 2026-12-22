@@ -151,22 +151,15 @@ class LlamaConfig:
     @classmethod
     def from_hf(cls, hf_config: str | os.PathLike | Mapping, max_position_embeddings: int, **overrides) -> LlamaConfig:
         """The architecture of a HuggingFace Llama checkpoint, read from its ``config.json``."""
-        from ttml.formats.hf import parse_rope_config, read_hf_config
+        from ttml.formats.hf import check_hf_config, parse_rope_config, read_hf_config
 
         if not isinstance(hf_config, Mapping):
             hf_config = read_hf_config(hf_config)
-        model_type = hf_config.get("model_type", "llama")
-        if model_type != "llama":
-            raise ValueError(f"model_type {model_type!r} is not a Llama checkpoint")
-        if (quantization := hf_config.get("quantization_config")) is not None:
-            method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
-            raise ValueError(f"quantized checkpoints ({method}) are not supported")
+        check_hf_config(hf_config, model_type="llama", model_label="Llama", hidden_act="silu")
         # The model has no MLP bias, and the loader cannot load attention biases.
         for bias in ("attention_bias", "mlp_bias"):
             if hf_config.get(bias, False):
                 raise ValueError(f"{bias}=true is not supported")
-        if (hidden_act := hf_config.get("hidden_act", "silu")) != "silu":
-            raise ValueError(f"hidden_act {hidden_act!r} is not supported, only 'silu'")
         hidden_size = hf_config["hidden_size"]
         num_heads = hf_config["num_attention_heads"]
         head_dim = hf_config.get("head_dim", hidden_size // num_heads)
