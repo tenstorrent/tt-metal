@@ -101,15 +101,13 @@ inline void _llk_pack_untilize_strided_mop_config_(const std::uint8_t buf_desc_i
     ckernel_template temp = (tensor_shape.num_faces_c_dim == 1)
                                 ? ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(next_tile_dest_rows))
                                 : ckernel_template(num_outer_loops, BLOCK_CT_DIM, pack_face_rows(face_dest_rows), pack_face_rows(next_tile_dest_rows));
-    if (num_outer_loops == 1)
+    // The last PACR of every row group resets the row index (zero increment), so no start op is needed;
+    // the end ops step both tile indices to the next row group, and the next call sets them for its first.
+    const std::uint32_t last_group_pacr = pack_face_rows(0 /*dest_rows_to_next_face*/);
+    temp.set_last_inner_loop_instr(last_group_pacr);
+    temp.set_last_outer_loop_instr(last_group_pacr);
+    if (num_outer_loops > 1)
     {
-        // One outer loop: the next call sets both tile indices before any PACR, so only the row index needs a reset.
-        // The last PACR resets it (row increment 0), as the last PACR of the 32x32 MOP does, so no op runs before the first PACR.
-        temp.set_last_outer_loop_instr(pack_face_rows(0));
-    }
-    else
-    {
-        temp.set_start_op(TT_OP_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::ROW_SEL, p_pacr::PACK0, 0));
         temp.set_end_ops(
             TT_OP_INC_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS * l1_row_stride - block_face_columns),
             TT_OP_INC_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::TILE_SEL, p_pacr::PACK0, PACR_STRIDE_ROWS));
