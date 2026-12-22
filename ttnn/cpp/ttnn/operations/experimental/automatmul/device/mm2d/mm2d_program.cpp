@@ -898,7 +898,7 @@ Mm2dProgram build_mm2d_program(
     // kernels, automatmul's in0 receiver and the compute): the scope cost2d::hb0_ok prices
     const bool hb0 = c.hb0;
     TT_FATAL(!hb0 || (c.in0_amm && !io.in_l1 && !io.in_sharded && il && !w.trb && nobt == 1 && num_blocks >= 2 &&
-                      ibw % 2 == 0 && !tra && !tern && !kspl && tw == 32 && !c.read_ahead && extra.posted &&
+                      ibw % 2 == 0 && sw >= sh && !tra && !tern && !kspl && tw == 32 && !c.read_ahead && extra.posted &&
                       !extra.collective),
              "automatmul 2D: block 0 in two parts (hb0) needs the in0 sender on a DRAM activation, the tile-by-tile "
              "[K, N] weight read, one output block, at least two even K blocks and no transpose / addcmul / K split");

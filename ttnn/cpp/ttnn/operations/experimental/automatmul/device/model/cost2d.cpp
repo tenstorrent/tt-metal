@@ -381,7 +381,8 @@ bool blkmax_enabled() {  // (NOB1: read once per debug::set generation, per thre
 // NAT29 HB0 (DESIGN.md 2.115): block 0 in two half-depth parts. Debug hook 2D_HB0=0: off (the head's program and
 // price exactly). The scope the kernels support: the standard 2D program (one output block per core, no batched /
 // sparse / collective / addcmul variant), automatmul's in0 sender on a DRAM activation, no transpose_a, 32 x 32 tiles,
-// a DRAM [K, N] weight, at least two K blocks of an even depth, no fabric bit
+// a DRAM [K, N] weight read tile by tile, at least two K blocks of an even depth, the compute's row loop (subblocks
+// at least as wide as tall), a posted DRAM or row-major output, no fabric bit
 bool hb0_enabled() {
     thread_local uint64_t gen = ~uint64_t(0);
     thread_local bool on = true;
@@ -1680,7 +1681,7 @@ using namespace internal;
 bool hb0_ok(const Cfg& c, const Io& io, uint32_t Kt) {
     return hb0_enabled() && c.in0_amm && io.din && !c.tra && c.nob == 1 && c.nobw == 1 && c.bq == 0 && c.tern == 0 &&
            c.th == 32 && c.tw == 32 && c.l1b == 0 && !c.trb && !c.mmb && c.ibw >= 2 && c.ibw % 2 == 0 &&
-           Kt >= 2 * c.ibw && (c.il || c.natw) && io.posted && (io.dout || c.rm) && !fabric_bit();
+           Kt >= 2 * c.ibw && (c.il || c.natw) && io.posted && (io.dout || c.rm) && c.sw >= c.sh && !fabric_bit();
 }
 
 namespace {
