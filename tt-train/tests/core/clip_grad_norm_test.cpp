@@ -18,6 +18,7 @@
 
 #include "autograd/auto_context.hpp"
 #include "autograd/tensor.hpp"
+#include "core/distributed/distributed.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "metal/ops/clip_grad_norm/device/clip_grad_norm_layout.hpp"
 #include "test_utils/device_tensors.hpp"
@@ -37,6 +38,19 @@ using test_utils::norm_value;
 class ClipGradNormTest : public test_utils::DeviceSuiteTest {};
 
 }  // namespace
+
+// clip_grad_norm refuses a mesh with devices on another host. A test host has no such mesh, so the check runs on the
+// boxes MeshDeviceView::get_local_mesh_coord_range gives for a [2, 4] mesh: all of it, or the half one of two hosts
+// holds.
+TEST(ClipGradNormHostsTest, AHostHoldingPartOfTheMeshSpansSeveral) {
+    using tt::tt_metal::distributed::MeshCoordinate;
+    using tt::tt_metal::distributed::MeshCoordinateRange;
+    const tt::tt_metal::distributed::MeshShape shape(2, 4);
+
+    EXPECT_FALSE(core::distributed::spans_several_hosts(shape, MeshCoordinateRange(shape)));
+    EXPECT_TRUE(
+        core::distributed::spans_several_hosts(shape, MeshCoordinateRange(MeshCoordinate(0, 0), MeshCoordinate(1, 1))));
+}
 
 // bf16 and fp32 gradients in one call share one norm and one coefficient, and each keeps its dtype: fp32 gradients
 // are clipped in fp32, not as their bf16 cast. The norm is that of the values the device holds.

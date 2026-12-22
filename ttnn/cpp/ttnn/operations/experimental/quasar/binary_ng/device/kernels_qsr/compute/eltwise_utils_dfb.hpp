@@ -88,8 +88,8 @@ ALWI void preprocess_impl_dfb(
 }
 
 #if A_ROW || B_ROW || A_HELD || B_HELD
-// The init of one expansion step. unary_bcast takes no 32-bit operand on Quasar, so a filled operand (bt NONE) copies,
-// and no program instantiates unary_bcast for it.
+// The init of one expansion step. A filled operand (bt NONE), which the reader expanded in fp32, copies, and no
+// program instantiates unary_bcast for it.
 template <BroadcastType bt>
 ALWI void expand_dfb_init(uint32_t dfb_src_id) {
     if constexpr (bt == BroadcastType::NONE) {

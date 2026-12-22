@@ -8,7 +8,7 @@
 #   2 chips:            run_inter_domain_sanity.sh 0 1
 #   4 chips, one mesh:  run_inter_domain_sanity.sh 0,1 2,3 tt_metal/fabric/mesh_graph_descriptors/p300_mesh_graph_descriptor.textproto
 #   4 chips, 2 meshes:  run_inter_domain_sanity.sh 0:1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
-#   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2:3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/dual_1x1_domain.textproto
+#   4 chips, 2 hosts:   run_inter_domain_sanity.sh 0/1 2/3 tests/tt_metal/tt_fabric/inter_domain/mesh_graph_descriptors/one_2x1_two_hosts_domain.textproto
 #   2 machines:         run_inter_domain_sanity.sh --hosts hostA,hostB 0 0
 #   relaying routers (routing plane mismatch): TT_METAL_FABRIC_INTER_DOMAIN_DOWN_PLANES=2,3 TEST=RelayingPlanes
 #     (planes counted per end: both ends agree only on order-preserving wiring, not a cross-wired P300 QuietBox)
@@ -18,6 +18,8 @@
 #     its MGD, or TT_INTER_DOMAIN_ROUTING_PLANES_<domain 0 or 1>=<planes>.
 #   VC1 pass-through is selected by the fabric builder when an MGD's meshes are more than one inter-mesh hop apart
 #     (the quad descriptors). Export TT_METAL_ENABLE_FABRIC_MESH_PASS_THROUGH to force it on a shorter graph.
+# PAYLOAD_A, PAYLOAD_B: a domain's packet payload in bytes (the fabric's default otherwise), e.g. PAYLOAD_B=1088 for
+# domain 0's packets split into domain 1's. FUSED=1: each packet's write fused with a semaphore increment.
 set -u
 usage="usage: $0 [--hosts <host,...>] <devices A> <devices B> [MGD A] [MGD B]"
 HOSTS=""
@@ -50,8 +52,10 @@ rm -f "$OUT/triage.log"  # an earlier run's would read as this run's hang
 BIN=$TT_METAL_HOME/build/test/tt_metal/tt_fabric/fabric_unit_tests
 TIMEOUT=${TIMEOUT:-600}
 TEST=${TEST:-Sanity}
-# AllAtOnce reads each router's packet count, which routers keep only when built with bandwidth telemetry
-if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} && ( $TEST == *AllAtOnce* || $TEST == *'*'* ) ]]; then
+filter="InterDomain.$TEST"
+# AllAtOnce and SplitCreditOrder read packet counts from bandwidth telemetry.
+if [[ -z ${TT_METAL_FABRIC_TELEMETRY:-} &&
+      ( $TEST == *AllAtOnce* || $TEST == *SplitCreditOrder* || $TEST == *'*'* || $TEST == *'?'* ) ]]; then
     export TT_METAL_FABRIC_TELEMETRY="chips=all;eth=all;erisc=all;stats=BANDWIDTH"
 fi
 
@@ -60,6 +64,12 @@ export TT_METAL_FABRIC_INTER_DOMAIN=${INTER_DOMAIN:-1}
 export TT_INTER_DOMAIN_FABRIC=${TT_INTER_DOMAIN_FABRIC:-FABRIC_2D}
 export TT_INTER_DOMAIN_ROUNDS=${TT_INTER_DOMAIN_ROUNDS:-2}
 export TT_INTER_DOMAIN_DEADLINE_S=${TT_INTER_DOMAIN_DEADLINE_S:-30}
+# ranks compile their router kernels independently, so on a cold JIT cache one mesh's routers can start well after its
+# neighbours' (12-20 s seen with a 2x4 mesh next to 1x4 meshes), past the default 10 s router sync timeout
+export TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS=${TT_METAL_FABRIC_ROUTER_SYNC_TIMEOUT_MS:-30000}
+export TT_INTER_DOMAIN_FUSED=${FUSED:-0}
+[[ -n ${PAYLOAD_A:-} ]] && export TT_INTER_DOMAIN_PAYLOAD_BYTES_0=$PAYLOAD_A
+[[ -n ${PAYLOAD_B:-} ]] && export TT_INTER_DOMAIN_PAYLOAD_BYTES_1=$PAYLOAD_B
 # a JIT cache per rank: two processes building into one race on its generated files
 CACHE_ROOT=${TT_METAL_CACHE:-$HOME/.cache/tt-metal-cache}
 
@@ -153,7 +163,7 @@ cmd+=(
     --mpi-args "$mpi_args"
     "$BIN"
     --
-    "--gtest_filter=InterDomain.$TEST"
+    "--gtest_filter=$filter"
 )
 
 # tt-triage reads this host's devices only, so ranks placed elsewhere are left out.
@@ -232,17 +242,53 @@ match($0, /^\[[0-9]+,[0-9]+\]<std(out|err)>:/) {
 { print $0 }
 ' "$OUT/ttrun.log")
 
+declare -A seen_failed=()
+while IFS= read -r r; do
+    [[ -n $r && $r =~ ^[0-9]+$ ]] && seen_failed[$r]=1
+done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
+for r in "${!world_dom[@]}"; do
+    if ! cases=$(awk -v filter="$filter" '
+        { gsub(/\033\[[0-9;]*m/, "") }
+        /no disconnect from the peer, forcing/ {
+            print "Forced disconnect in " FILENAME > "/dev/stderr"
+            failed = 1
+        }
+        /\[ *FAILED *\]/ { failed = 1 }
+        /\[ *(RUN|OK|SKIPPED) *\] InterDomain/ {
+            sub(/^.*\[/, "")
+            split($0, fields, "] ")
+            result = fields[1]
+            gsub(/ /, "", result)
+            split(fields[2], name, " ")
+            if (result == "RUN") {
+                if (pending || (filter ~ /^[[:alnum:]_.]+$/ && name[1] != filter)) failed = 1
+                pending = name[1]
+            } else if (result == "SKIPPED" && filter == "InterDomain.*" &&
+                       (name[1] == "InterDomain.RelayingPlanes" || name[1] == "InterDomain.SplitCreditOrder")) {
+                if (pending == name[1]) pending = ""
+            } else if (result == "OK" && pending == name[1]) {
+                print pending
+                passed++
+                pending = ""
+            } else {
+                failed = 1
+            }
+        }
+        END { exit (failed || !passed || pending != "") }
+    ' "$OUT/r$r.log") || [[ $r != 0 && $cases != "$first_cases" ]]; then
+        echo "rank $r failed verification for $filter" >&2
+        seen_failed[$r]=1
+        if (( rc == 0 )); then
+            rc=1
+        fi
+    fi
+    if (( r == 0 )); then
+        first_cases=$cases
+    fi
+done
+
 echo "domain 0 ($A), domain 1 ($B) rc=$rc, logs in $OUT"
 if (( rc != 0 )); then
-    declare -A seen_failed=()
-    while IFS= read -r r; do
-        [[ -n $r && $r =~ ^[0-9]+$ ]] && seen_failed[$r]=1
-    done < <(sed -n 's/.*origin=rank \([0-9][0-9]*\).*/\1/p' "$OUT/ttrun.log")
-    for r in "${!world_dom[@]}"; do
-        if grep -q '\[  FAILED  \]' "$OUT/r$r.log" 2>/dev/null; then
-            seen_failed[$r]=1
-        fi
-    done
     for r in "${!world_dom[@]}"; do
         if [[ -n ${seen_failed[$r]:-} ]]; then
             echo "failed rank $r: domain ${world_dom[$r]} mesh ${world_mesh[$r]} (host rank ${world_hrank[$r]}, devices ${world_devs[$r]}${world_host[$r]:+, host ${world_host[$r]}})"

@@ -40,12 +40,12 @@ sfpi_inline sfpi::vFloat _sfpu_reciprocal_(const sfpi::vFloat x) {
                 t = x * y1 - sfpi::vConstFloatPrgm0;
                 y = y1 * -t - 0.0f;
             }
-            v_endif;
+            v_endif
         } else {
             // If t=NaN, then t>=0.  This check cannot be hidden in a SFPNOP slot as it depends on the result of the
             // preceding SFPMAD.
             v_if(t < 0) { y = y * -t - 0.0f; }
-            v_endif;
+            v_endif
         }
     }
 

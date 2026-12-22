@@ -2933,8 +2933,8 @@ def test_native_tensor_scalar_matches_the_oracle(name, knobs):
     _check_arm(p, f"tensor-scalar, {name}")
 
 
-# fp32 ROW, COL, SCALAR and mixed: unary_bcast takes no 32-bit operand on Quasar, so the reader expands the tile in
-# software and the SFPU kernel, at a batch of 2, copies it. col_b_split and the _full_batches and _slabs cases have a
+# fp32 ROW, COL, SCALAR and mixed: the reader expands the tile in software and the SFPU kernel, at a batch of 2,
+# copies it. col_b_split and the _full_batches and _slabs cases have a
 # fill at entry 1 of a batch, so a fill must step one ring stride per entry: more than one entry where C >= 2.
 _FILLED = [
     _bcast(

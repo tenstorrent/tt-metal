@@ -37,11 +37,9 @@ void validate_grad(
     const ttnn::Tensor& grad,
     const std::string& reference_name,
     const ttnn::Tensor& reference) {
-    if (grad.logical_shape().rank() != 4U) {
-        throw std::logic_error(fmt::format(
-            "clip_grad_norm: gradients must be 4D, but the gradient of {} has rank {}",
-            name,
-            grad.logical_shape().rank()));
+    if (grad.logical_shape().rank() == 0U) {
+        throw std::logic_error(
+            fmt::format("clip_grad_norm: gradients must have rank 1 or more, but the gradient of {} has rank 0", name));
     }
     if (grad.dtype() != ttnn::DataType::BFLOAT16 && grad.dtype() != ttnn::DataType::FLOAT32) {
         throw std::logic_error(fmt::format(
@@ -101,6 +99,13 @@ autograd::TensorPtr clip_grad_norm(
     const auto groups = group_by_sharding(parameters);
     if (groups.empty()) {
         throw std::logic_error("clip_grad_norm: no gradients to clip");
+    }
+    // The gathers and error_if_nonfinite's read-back have only run on one host's mesh, so a mesh with devices on other
+    // hosts is refused rather than clipped by a norm that could miss their pieces.
+    const auto* mesh = groups.begin()->second.front().device();
+    if (distributed::spans_several_hosts(mesh->shape(), mesh->get_view().get_local_mesh_coord_range())) {
+        throw std::logic_error(
+            "clip_grad_norm: the gradients' mesh has devices on other hosts, which clipping does not support yet");
     }
 
     // Each group's Sum[|g|^p] per device, gathered over the axes its gradients are sharded on: the gathered pieces add

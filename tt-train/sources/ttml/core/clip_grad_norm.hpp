@@ -22,7 +22,7 @@ namespace ttml::core {
 // counted once along the axes it is replicated on. Replicated gradients must therefore be identical on every device:
 // call this after DDP gradient sync, and all-reduce partial-sum grads first (e.g. Qwen3 QK-norm); otherwise the norm
 // is wrong. Gradients may be bf16 or fp32 and keep their dtype. The sums, the norm and the clip coefficient are fp32
-// and computed on device; only error_if_nonfinite reads anything back.
+// and computed on device; only error_if_nonfinite reads anything back. A mesh with devices on other hosts is refused.
 autograd::TensorPtr clip_grad_norm(
     const serialization::NamedParameters& parameters,
     float max_norm,

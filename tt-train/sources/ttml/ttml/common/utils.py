@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import operator
 import os, random
 from collections.abc import Mapping
 from contextlib import contextmanager
@@ -170,16 +171,76 @@ def resolve_padded_load_shape(src_shape, target_shape, expected_shape=None, *, n
     )
 
 
-def unpermute_proj_rows(w: np.ndarray, n_heads: int) -> np.ndarray:
-    """Reorder axis 0 from HF's per-head ``[first_half, second_half]`` to the interleaved pairs TTML's
-    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged."""
+def _validate_int_arg(value, name: str) -> int:
+    if isinstance(value, (bool, np.bool_)):
+        raise TypeError(f"{name} must be int, not bool")
+    try:
+        return operator.index(value)
+    except TypeError:
+        raise TypeError(f"{name} must be int, got {type(value).__name__}") from None
+
+
+def _proj_rows_per_head(w: np.ndarray, n_heads: int) -> int:
+    if not isinstance(w, np.ndarray):
+        raise TypeError(f"expected np.ndarray, got {type(w).__name__}")
+    if w.ndim < 1:
+        raise RuntimeError(f"expected at least a 1-D array, got shape {w.shape}")
+    heads = _validate_int_arg(n_heads, "n_heads")
+    if heads <= 0:
+        raise RuntimeError(f"n_heads must be positive, got {heads}")
     rows = w.shape[0]
-    if rows % n_heads != 0:
-        raise RuntimeError(f"rows {rows} not divisible by n_heads {n_heads}")
-    per_head = rows // n_heads
+    if rows % heads != 0:
+        raise RuntimeError(f"rows {rows} not divisible by n_heads {heads}")
+    return rows // heads
+
+
+def _apply_rotary_slice(w: np.ndarray, n_heads: int, rotary_dim: int | None, *, to_interleaved: bool) -> np.ndarray:
+    """Reorder axis 0 between HF's ``[first_half, second_half]`` and TTML's interleaved RoPE pairs."""
+    per_head = _proj_rows_per_head(w, n_heads)
+    heads_n = operator.index(n_heads)
+    if rotary_dim is not None:
+        rdim = _validate_int_arg(rotary_dim, "rotary_dim")
+        if rdim % 2 != 0 or not 0 < rdim <= per_head:
+            raise RuntimeError(f"rotary_dim {rdim} must be even and in (0, rows per head {per_head}]")
+        if rdim < per_head:
+            half = rdim // 2
+            tail = w.shape[1:]
+            heads = w.reshape(heads_n, per_head, *tail)
+            out = np.empty(heads.shape, dtype=w.dtype)
+            if to_interleaved:
+                out[:, 0:rdim:2] = heads[:, :half]
+                out[:, 1:rdim:2] = heads[:, half:rdim]
+            else:
+                out[:, :half] = heads[:, 0:rdim:2]
+                out[:, half:rdim] = heads[:, 1:rdim:2]
+            out[:, rdim:] = heads[:, rdim:]
+            out.shape = w.shape
+            return out
     if per_head % 2 != 0:
         raise RuntimeError(f"rows per head {per_head} must be even")
-    return w.reshape(n_heads, 2, per_head // 2, *w.shape[1:]).swapaxes(1, 2).reshape(w.shape)
+    shape_2d = (
+        (heads_n, 2, per_head // 2, *w.shape[1:]) if to_interleaved else (heads_n, per_head // 2, 2, *w.shape[1:])
+    )
+    out = np.ascontiguousarray(w.reshape(shape_2d).swapaxes(1, 2))
+    if np.shares_memory(out, w):
+        out = out.copy()
+    out.shape = w.shape
+    return out
+
+
+def unpermute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
+    """Reorder axis 0 from HF's per-head ``[first_half, second_half]`` to the interleaved pairs TTML's
+    RoPE expects: ``[0, half, 1, half + 1, ...]``. Other axes are unchanged.
+
+    With ``rotary_dim``, only the first ``rotary_dim`` rows of each head are reordered (``half = rotary_dim // 2``)
+    and the other rows keep their place, for models whose RoPE turns only part of each head."""
+    return _apply_rotary_slice(w, n_heads, rotary_dim, to_interleaved=True)
+
+
+def permute_proj_rows(w: np.ndarray, n_heads: int, rotary_dim: int | None = None) -> np.ndarray:
+    """Reorder axis 0 from TTML's interleaved RoPE pairs back to HF's per-head ``[first_half, second_half]``:
+    the inverse of :func:`unpermute_proj_rows`. Other axes are unchanged."""
+    return _apply_rotary_slice(w, n_heads, rotary_dim, to_interleaved=False)
 
 
 def initialize_device(yaml_config: dict):
@@ -272,17 +333,6 @@ def create_optimizer(model, yaml_config: dict):
     return ttml.optimizers.create_optimizer(optimizer_cfg, model.parameters())
 
 
-def validate_clip_grad_norm(model) -> None:
-    """clip_grad_norm computes a per-device norm with no cross-mesh reduction, so it is only correct
-    when every parameter is replicated. Reject sharded (FSDP/TP) params up front rather than silently
-    clipping by a wrong per-shard norm."""
-    if any(not ttml.Sharding.from_tensor(p).is_fully_replicated for p in model.parameters().values()):
-        raise ValueError(
-            "clip_grad_norm is not supported with sharded parameters (FSDP/TP): each device holds "
-            "only a shard, so the per-shard norm is wrong"
-        )
-
-
 def get_loss_over_devices(loss):
     """Aggregate loss over all devices and return mean."""
     device = ttml.autograd.AutoContext.get_instance().get_device()
@@ -332,15 +382,22 @@ def scaled_dot_product_attention_auto(query, key, value, mask=None):
 
 
 def build_rope_params_from_config(config, head_dim: int) -> "ttml.ops.rope.RotaryEmbeddingParams":
-    """RoPE tables for a Llama or Qwen3 config."""
+    """RoPE tables for a model config: ``max_position_embeddings`` positions at ``rope_theta``, with the config's
+    ``rope_scaling`` and ``rotary_dim`` (the number of leading channels of each head that rotate) where it has them."""
     scaling = ttml.ops.rope.RopeScalingParams()
-    rs = config.rope_scaling
-    if rs.scaling_factor != 0.0 and rs.original_context_length != 0:
+    rs = getattr(config, "rope_scaling", None)
+    if rs is not None and rs.scaling_factor != 0.0 and rs.original_context_length != 0:
         scaling.scaling_factor = rs.scaling_factor
         scaling.high_freq_factor = rs.high_freq_factor
         scaling.low_freq_factor = rs.low_freq_factor
         scaling.original_context_length = rs.original_context_length
-    return ttml.ops.rope.build_rope_params(config.max_position_embeddings, head_dim, config.rope_theta, scaling)
+    return ttml.ops.rope.build_rope_params(
+        config.max_position_embeddings,
+        head_dim,
+        config.rope_theta,
+        scaling,
+        rotary_dim=getattr(config, "rotary_dim", None),
+    )
 
 
 def deallocate_tensors(tensors) -> None:
