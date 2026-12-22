@@ -54,9 +54,9 @@ LAYOUTS = {"8x1": ((8, 1), 4), "4x4": ((4, 4), 2)}
 
 def probe_submeshes(shape, count):
     import ttnn
-    from models.demos.deepseek_v3_d_p.reference.mistral_small_4_config import MistralSmall4Config
     from models.demos.deepseek_v3_d_p.tt.moe.init_helpers import create_fabric_router_config
 
+    # Allow an 8 KiB token and the 64-byte fabric routing header during topology discovery.
     ttnn.set_fabric_config(
         ttnn.FabricConfig.FABRIC_2D_TORUS_XY,
         ttnn.FabricReliabilityMode.RELAXED_INIT,
@@ -64,7 +64,7 @@ def probe_submeshes(shape, count):
         ttnn.FabricTensixConfig.DISABLED,
         ttnn.FabricUDMMode.DISABLED,
         ttnn.FabricManagerMode.DEFAULT,
-        create_fabric_router_config(max_payload_size=MistralSmall4Config.FABRIC_PAYLOAD_SIZE),
+        create_fabric_router_config(max_payload_size=8192 + 64),
     )
     md = ttnn.open_mesh_device(mesh_shape=ttnn.MeshShape(8, 4))
     try:

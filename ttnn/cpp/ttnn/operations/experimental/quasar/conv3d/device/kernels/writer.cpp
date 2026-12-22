@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <stdint.h>
+#include <optional>
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/dataflow/endpoints.h"
@@ -91,8 +92,7 @@ void kernel_main() {
         return;
     }
 
-    // The reduction DFBs are bound only with more than one C_in block; their id is 32 otherwise, and only
-    // code paths that never run see it.
+    // The reduction DFBs are bound only with more than one C_in block; their id is 32 otherwise.
     constexpr uint32_t cb_reduction_tiled = dfb_id_or(dfb::get_token_if_present<"reduction">(), 32);
     constexpr uint32_t cb_partials_ready = dfb_id_or(dfb::get_token_if_present<"partials_ready">(), 32);
     constexpr uint32_t cb_worker_ack_back = dfb_id_or(dfb::get_token_if_present<"worker_ack">(), 32);
@@ -100,6 +100,18 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer cb_out(dfb::result_rm);
     DataflowBuffer cb_weight(dfb::weight_tiled);
+    std::optional<DataflowBufferAnyPattern> cb_weight_lo, cb_bias, partials_ready, worker_ack, cb_reduction;
+    if constexpr (operand_split) {
+        cb_weight_lo.emplace(*dfb::get_token_if_present<"weight_lo_tiled">());
+    }
+    if constexpr (use_bias) {
+        cb_bias.emplace(*dfb::get_token_if_present<"bias_tiled">());
+    }
+    if constexpr (cb_reduction_tiled != 32) {
+        partials_ready.emplace(cb_partials_ready);
+        worker_ack.emplace(cb_worker_ack_back);
+        cb_reduction.emplace(cb_reduction_tiled);
+    }
     Semaphore<> sem(sem::reduction);
     constexpr auto weight_mcast = MCAST_ARGS(weights_mcast);
     auto weight_sender = weight_mcast.optional_sender(noc);
@@ -141,29 +153,27 @@ void kernel_main() {
                     read_weight_block<tile_bytes, matmul_K_t, matmul_N_t, C_out_t>(
                         noc, weight_reader, cb_weight, c_in_offset_t, c_out_offset_t);
                     if constexpr (operand_split) {
-                        DataflowBuffer cb_weight_lo(*dfb::get_token_if_present<"weight_lo_tiled">());
                         const auto weight_lo_reader = TensorAccessor(*tensor::get_token_if_present<"weight_lo">());
-                        cb_weight_lo.reserve_back(weight_tiles);
+                        cb_weight_lo->reserve_back(weight_tiles);
                         read_weight_block<tile_bytes, matmul_K_t, matmul_N_t, C_out_t>(
-                            noc, weight_lo_reader, cb_weight_lo, c_in_offset_t, c_out_offset_t);
-                        cb_weight_lo.push_back(weight_tiles);
+                            noc, weight_lo_reader, *cb_weight_lo, c_in_offset_t, c_out_offset_t);
+                        cb_weight_lo->push_back(weight_tiles);
                     }
                 }
                 cb_weight.push_back(weight_tiles);
 
                 if constexpr (use_bias) {
                     if (is_reducer) {
-                        DataflowBuffer cb_bias(*dfb::get_token_if_present<"bias_tiled">());
                         const auto bias_reader = TensorAccessor(*tensor::get_token_if_present<"bias">());
-                        cb_bias.reserve_back(matmul_N_t);
+                        cb_bias->reserve_back(matmul_N_t);
                         uint32_t bias_write_offset = 0;
                         for (uint32_t i = c_out_offset_t; i < c_out_offset_t + matmul_N_t; i++) {
                             noc.async_read(
-                                bias_reader, cb_bias, tile_bytes, {.page_id = i}, {.offset_bytes = bias_write_offset});
+                                bias_reader, *cb_bias, tile_bytes, {.page_id = i}, {.offset_bytes = bias_write_offset});
                             bias_write_offset += tile_bytes;
                         }
                         noc.async_read_barrier();
-                        cb_bias.push_back(matmul_N_t);
+                        cb_bias->push_back(matmul_N_t);
                     }
                 }
 
@@ -180,8 +190,7 @@ void kernel_main() {
                             if (!is_reducer) {
                                 // I'm a worker.
                                 // Wait for compute to finish.
-                                DataflowBuffer partials_ready(cb_partials_ready);
-                                partials_ready.wait_front(output_tiles);
+                                partials_ready->wait_front(output_tiles);
 
                                 // Reset our semaphore.
                                 sem.set(0);
@@ -193,10 +202,9 @@ void kernel_main() {
                                 sem.wait(1);
 
                                 // Handshake with compute so it can continue.
-                                partials_ready.pop_front(output_tiles);
-                                DataflowBuffer worker_ack(cb_worker_ack_back);
-                                worker_ack.reserve_back(1);
-                                worker_ack.push_back(1);
+                                partials_ready->pop_front(output_tiles);
+                                worker_ack->reserve_back(1);
+                                worker_ack->push_back(1);
                             } else {
                                 // I'm a reducer.
                                 if (num_workers > 0) {
@@ -208,23 +216,21 @@ void kernel_main() {
 
                                     // partials_ready aliases interm and is never consumed on a reducer, so its read
                                     // pointer is interm's base: where every worker's compute keeps its partials.
-                                    const uint32_t worker_output_read_ptr =
-                                        DataflowBuffer(cb_partials_ready).get_read_ptr();
-                                    DataflowBuffer cb_reduction(cb_reduction_tiled);
+                                    const uint32_t worker_output_read_ptr = partials_ready->get_read_ptr();
                                     for (uint32_t worker_idx = 0; worker_idx < num_workers; worker_idx++) {
                                         // Read data from worker into reduction buffer.
-                                        cb_reduction.reserve_back(output_tiles);
+                                        cb_reduction->reserve_back(output_tiles);
                                         const uint16_t worker_x = worker_core_xs[worker_idx];
                                         const uint16_t worker_y = worker_core_ys[worker_idx];
                                         UnicastEndpoint ep;
                                         noc.async_read(
                                             ep,
-                                            cb_reduction,
+                                            *cb_reduction,
                                             output_tiles * partials_tile_bytes,
                                             {.noc_x = worker_x, .noc_y = worker_y, .addr = worker_output_read_ptr},
                                             {.offset_bytes = 0});
                                         noc.async_read_barrier();
-                                        cb_reduction.push_back(output_tiles);
+                                        cb_reduction->push_back(output_tiles);
 
                                         sem.up(noc, worker_x, worker_y, 1);
                                     }

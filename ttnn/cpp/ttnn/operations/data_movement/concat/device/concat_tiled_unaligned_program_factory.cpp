@@ -83,6 +83,7 @@ bool is_tiled_unaligned_candidate(
         return false;
     }
     const auto& first = input_tensors[0];
+    // device() below is null for host/unallocated storage; bail so concat_impl validates and raises.
     if (!is_device_tensor(first) || !first.is_allocated()) {
         return false;
     }
