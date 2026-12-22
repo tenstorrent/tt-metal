@@ -66,6 +66,30 @@ ALWI void sdpa_correction_tile(std::uint32_t idst, VectorMode vector_mode = Vect
         DST_SYNC_MODE, DST_ACCUM_MODE, sdpa_calculate_correction, (scale_fp32, wsum), idst, vector_mode)));
 }
 
+#else
+// WH/BH have no sdpa_decode SFPU kernels. The stubs are templates so the static_assert fires only when called.
+template <bool quasar_only = false>
+ALWI void sdpa_decode_sfpu_init() {
+    static_assert(quasar_only, "sdpa_decode_sfpu_init is Quasar-only");
+}
+
+template <std::uint32_t scale_fp32, bool quasar_only = false>
+ALWI void sdpa_scaled_exp_tile(
+    [[maybe_unused]] std::uint32_t idst, [[maybe_unused]] VectorMode vector_mode = VectorMode::RC) {
+    static_assert(quasar_only, "sdpa_scaled_exp_tile is Quasar-only");
+}
+
+template <std::uint32_t scale_fp32, bool quasar_only = false>
+ALWI void sdpa_lazy_stats_tile(
+    [[maybe_unused]] std::uint32_t idst, [[maybe_unused]] VectorMode vector_mode = VectorMode::C) {
+    static_assert(quasar_only, "sdpa_lazy_stats_tile is Quasar-only");
+}
+
+template <std::uint32_t scale_fp32, std::uint32_t wsum, bool quasar_only = false>
+ALWI void sdpa_correction_tile(
+    [[maybe_unused]] std::uint32_t idst, [[maybe_unused]] VectorMode vector_mode = VectorMode::C) {
+    static_assert(quasar_only, "sdpa_correction_tile is Quasar-only");
+}
 #endif
 
 }  // namespace ckernel
