@@ -1980,7 +1980,9 @@ void DeviceProfiler::readDeviceMarkerData(
     uint64_t data,
     uint32_t timer_id,
     uint64_t timestamp) {
-    ZoneScoped;
+    // No host zone here: this runs once per device marker, so a long traced run sends hundreds of millions of
+    // zones to the host capture. In one 4-chip run they were 374M of its 375M rows, the host log stopped 150 s
+    // into the 7-minute test, and the report step ran out of memory.
 
     nlohmann::json meta_data;
     if (const auto sub_device_meta_data = getProgramSubDeviceMetaData(run_host_id)) {
@@ -2055,7 +2057,7 @@ void DeviceProfiler::readTsData16BMarkerData(
     const std::vector<uint64_t>& trailer_data,
     uint32_t timer_id,
     uint64_t timestamp) {
-    ZoneScoped;
+    // No host zone: once per device marker, like readDeviceMarkerData.
 
     nlohmann::json meta_data;
     [[maybe_unused]] std::optional<NOCDebugEvent> noc_debug_event;
