@@ -18,7 +18,8 @@ A standard tiled matmul ``C[M,N] = A[M,K] @ B[K,N]`` with the header's tile-shap
               ``face_r_dim = M`` rows tall. So M is restricted to {1,2,4,8}.
   in1 (B)  -> SrcA, full ``[32,32]`` tiles, or 2-face ``[32,16]`` ones for N = 16 * ct_dim
               (``tile_c = 16``), which give ``[M,16]`` output tiles holding a single face.
-  rt_dim = 1, ct_dim in [1,34] (bounded by DEST capacity), kt_dim >= 1, LoFi only.
+  rt_dim = 1, ct_dim in [1,34] (bounded by DEST capacity), kt_dim >= 1, LoFi, or HiFi2
+  with [32,32] in1 and a SplitAcc layout (test_custom_mm_hifi2*).
 
 The SplitAcc layouts accumulate the second k-face apart and finalize on the last call,
 merging it back; the other layouts need no finalization. Either way DEST ends up holding the
@@ -71,6 +72,7 @@ from helpers.test_variant_parameters import (
     DEST_SYNC,
     IN_FACE_DIMS,
     LOOP_FACTOR,
+    MATH_FIDELITY,
     NUM_FACES,
     TILE_COUNT,
     TemplateParameter,
@@ -189,6 +191,7 @@ def _build_custom_mm(
     is_perf=False,
     run_types=None,
     loop_factor=1,
+    math_fidelity=MathFidelity.LoFi,
 ):
     """Build (but do not run) one custom_mm variant; return it with its (M, N) golden.
 
@@ -253,7 +256,7 @@ def _build_custom_mm(
             )
             golden_b[rows, cols] = stored.T if transpose else stored
 
-    # Golden: plain A @ B (LoFi), row-major, NOT tilized -- the device-side layout is
+    # Golden: plain A @ B at the run's fidelity (LoFi or HiFi2), row-major, NOT tilized -- the device-side layout is
     # undone in _device_rows. Instantiate MatmulGolden directly (not via
     # get_golden_generator) so the compile-producer's dummy generator does not break the
     # narrow-M reshape.
@@ -261,7 +264,7 @@ def _build_custom_mm(
         torch_a,
         golden_b,
         out_format,
-        MathFidelity.LoFi,
+        math_fidelity,
         input_A_dimensions=[M, K],
         input_B_dimensions=[K, N],
         tilize=False,
@@ -288,6 +291,7 @@ def _build_custom_mm(
                 CUSTOM_MM_CLEAR_SRC(clear_src),
                 CUSTOM_MM_LAYOUT(layout),
                 DEST_SYNC(dest_sync),
+                MATH_FIDELITY(math_fidelity),
             ],
             runtimes=[
                 # in0 has 2 faces; in1/result have 4/2, or 2/1 for 16-wide tiles.
@@ -352,6 +356,7 @@ def _run_custom_mm(
     perf_report=None,
     run_types=None,
     loop_factor=1,
+    math_fidelity=MathFidelity.LoFi,
 ):
     """Run custom_mm functionally, or collect performance data when ``is_perf`` is true.
 
@@ -383,6 +388,7 @@ def _run_custom_mm(
         is_perf=is_perf,
         run_types=run_types,
         loop_factor=loop_factor,
+        math_fidelity=math_fidelity,
     )
     if is_perf:
         configuration.run(perf_report)
@@ -400,7 +406,15 @@ def _run_custom_mm(
     # compressed sibling (compressed_utils.run_compressed). Float32 dest accumulates in
     # fp32, so its noise is negligible and it keeps the default (tighter) atol.
     custom_atol = None
-    if out_format == DataFormat.Float16_b:
+    if math_fidelity == MathFidelity.HiFi2:
+        # The HiFi2 golden models the fidelity masks per product but not the device's accumulation order, and
+        # differs from the exact product by about as much as the device does, so a k-aware floor applies at either
+        # DEST width. That the second phase ran is checked apart, against the LoFi golden, below.
+        active_golden = golden.abs()
+        active_golden = active_golden[active_golden > 0]
+        mean_active = active_golden.mean().item() if active_golden.numel() else 0.0
+        custom_atol = max(0.05, 0.01 * kt * mean_active)
+    elif out_format == DataFormat.Float16_b:
         FLOAT16B_DEFAULT_ATOL = 0.05
         ACC_ATOL_PER_KT = 0.005
         active_golden = golden.abs()
@@ -414,10 +428,36 @@ def _run_custom_mm(
         f"custom_mm matmul failed for M={M} kt={kt} ct={ct} tile_c={tile_c} transpose={transpose} "
         f"read_transposed={read_transposed} formats={formats}"
     )
+    if math_fidelity == MathFidelity.HiFi2 and operands is None:
+        # The second fidelity phase must show: the result sits much closer to the HiFi2 golden than to the LoFi one
+        # (on random operands the LoFi error is 3 to 7 times the HiFi2 one).
+        _, lofi_golden = _build_custom_mm(
+            M,
+            kt,
+            ct,
+            formats,
+            dest_acc,
+            torch_a,
+            torch_b,
+            calls,
+            preserve_zero_flag,
+            layout,
+            tile_c=tile_c,
+            transpose=transpose,
+            read_transposed=read_transposed,
+            clear_src=clear_src,
+        )
+        lofi_golden = lofi_golden.reshape(M, ct * tile_c).to(torch_out)
+        err_hifi2 = (res_tensor.float() - golden.float()).abs().mean().item()
+        err_lofi = (res_tensor.float() - lofi_golden.float()).abs().mean().item()
+        assert err_hifi2 * 2 < err_lofi, (
+            f"custom_mm HiFi2 result is not closer to the HiFi2 golden ({err_hifi2:.4g}) than to half the "
+            f"LoFi one ({err_lofi:.4g}): the second fidelity phase did not run"
+        )
     return res_tensor
 
 
-# LoFi-only per the header ("fidelity: LoFi only").
+# LoFi unless a test says otherwise; the HiFi2 cells are test_custom_mm_hifi2*.
 # kt = 2 accumulates over several unpack MOP iterations; kt = 1 is covered by the compact sweep.
 KT_DIMS = [2]
 
@@ -986,4 +1026,102 @@ def test_custom_mm_transpose(formats, tile_c, layout, M, kt, ct):
         layout=layout,
         tile_c=tile_c,
         transpose=True,
+    )
+
+
+# HiFi2: each output tile's four MVMULs run again at fidelity phase 1 (the next in1 mantissa bits), SplitAcc only.
+# The production shapes (Kimi K3 KDA q/k/v projection: K = 7168, 64 columns per core, Bfp8_b weights, fp32 DEST; LM
+# head: 8-row blocks, 160 columns per core, Bfp8_b weights) are the perf cells in perf_custom_mm.py.
+HIFI2_FORMATS = [
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b),
+    InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b, DataFormat.Bfp8_b),
+]
+
+
+@blackhole_only
+@parametrize(
+    formats=HIFI2_FORMATS,
+    layout=SPLIT_ACC_LAYOUTS,
+    M=[1, 8],
+    kt=[1, 2, 9],
+    ct=[1, 2, 5],
+)
+def test_custom_mm_hifi2(formats, layout, M, kt, ct):
+    _run_custom_mm(
+        M,
+        kt,
+        ct,
+        formats,
+        DestAccumulation.No,
+        layout=layout,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+
+
+@blackhole_only
+@parametrize(
+    formats=[
+        InputOutputFormat(DataFormat.Float16_b, DataFormat.Float32, DataFormat.Bfp8_b)
+    ],
+    M=[1, 8],
+    kt=[2, 9],
+    ct=[1, 2],
+)
+def test_custom_mm_hifi2_fp32_dest(formats, M, kt, ct):
+    _run_custom_mm(
+        M,
+        kt,
+        ct,
+        formats,
+        DestAccumulation.Yes,
+        layout=CustomMmDestLayout.DenseSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+
+
+@blackhole_only
+@parametrize(layout=SPLIT_ACC_LAYOUTS, ct=[1, 2])
+def test_custom_mm_hifi2_multi_call(layout, ct):
+    """HiFi2 with only the last of several calls into the same tiles finalizing."""
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    _run_custom_mm(
+        8,
+        8,
+        ct,
+        formats,
+        DestAccumulation.No,
+        CUSTOM_MM_CALLS(num_calls=4),
+        layout=layout,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+
+
+@blackhole_only
+@pytest.mark.parametrize(
+    "M,kt,ct",
+    [
+        pytest.param(8, 256, 2, id="m8-k256-ct2"),
+        pytest.param(1, 300, 1, id="m1-k300-ct1"),
+    ],
+)
+def test_custom_mm_hifi2_face_walk_exact(M, kt, ct):
+    """HiFi2 across SrcB face walks; the face-walk operands are exact at either fidelity."""
+    formats = InputOutputFormat(
+        DataFormat.Float16_b, DataFormat.Float16_b, DataFormat.Bfp8_b
+    )
+    torch_a, torch_b = face_walk_operands(M, kt, ct)
+    res = _run_custom_mm(
+        M,
+        kt,
+        ct,
+        formats,
+        DestAccumulation.No,
+        operands=(torch_a, torch_b),
+        layout=CustomMmDestLayout.DenseSplitAcc,
+        math_fidelity=MathFidelity.HiFi2,
+    )
+    golden = (torch_a @ torch_b).to(res.dtype)
+    assert torch.equal(res, golden), (
+        f"custom_mm HiFi2 kt={kt}: {(res != golden).sum().item()} of {res.numel()} "
+        "outputs differ from the exact golden"
     )
