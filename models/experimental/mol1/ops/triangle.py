@@ -299,8 +299,8 @@ class TriangleMultiplicationOp:
             split_mode = os.environ.get("MOL1_FP32_SPLIT", "0").strip().lower()
             if split_mode == "1" and n_in > 900 and self.c_hidden >= 128:
                 # Under 3-term split at N=1218, [c_hidden, N, N] fp32 matmul allocates 3x 2.79 GB
-                # intermediates simultaneously; channel-chunking into halves keeps peak well under 32 GB.
-                c_step = max(64, (self.c_hidden // 2 // TILE_SIZE) * TILE_SIZE)
+                # intermediates simultaneously; channel-chunking into 128-ch slabs keeps peak well under 32 GB.
+                c_step = 128
                 p_chunks: list[ttnn.Tensor] = []
                 for c0 in range(0, self.c_hidden, c_step):
                     c1 = min(c0 + c_step, self.c_hidden)
