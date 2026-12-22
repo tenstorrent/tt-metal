@@ -85,7 +85,7 @@ def test_every_model_level_gate_runs_it_first_as_its_own_unit():
     assert units[0][1] == B.DETERMINISM_CMD
     assert all(B.DETERMINISM_TEST not in c for _, c in units[1:])  # the others' commands as written
     assert [u for u, _ in B.gate_groups(units, {})[0]] == [u for u, _ in units]  # one process: no load of its own
-    assert gate_limits(t)["determinism_max_abs_diff"] == "== 0"
+    assert gate_limits(t)["determinism_max_abs_diff*"] == "== 0"
     assert B.DETERMINISM_TEST in gate_command(t)
 
 
@@ -102,9 +102,9 @@ def test_a_gate_without_a_shared_unit_gets_its_own_first_unit():
 def test_a_gate_naming_a_determinism_test_and_a_non_model_gate_are_left_alone():
     own = _t(f"{LADDER} && {OWN}")
     assert B.DETERMINISM_CMD not in gate_command(own)
-    assert gate_limits(own)["determinism_max_abs_diff"] == "== 0"  # still gated
+    assert gate_limits(own)["determinism_max_abs_diff*"] == "== 0"  # still gated
     comp = task("C.1", "scripts/run_safe_pytest.sh models/demos/x/tests/test_c_attn.py", step="component", device=True)
-    assert gate_units(comp) == [("C.1", comp["gate"]["cmd"])] and "determinism_max_abs_diff" not in gate_limits(comp)
+    assert gate_units(comp) == [("C.1", comp["gate"]["cmd"])] and not any(k.startswith("determinism_max_abs_diff") for k in gate_limits(comp))
     cpu = task("FIX.1", "scripts/run_safe_pytest.sh models/demos/x/reference/test_ref.py", step="overseer_fix")
     assert gate_units(cpu) == [("FIX.1", cpu["gate"]["cmd"])]  # not a device gate (device: false)
 
@@ -165,3 +165,17 @@ def test_a_nondeterministic_fake_model_fails_the_gate(sandbox, fx, monkeypatch):
     assert "first differing layer state L02" in log
     assert "pcc_ladder" not in (M.load("A.1", led.results_dir))  # && : the ladder never ran after it
     assert os.environ.get("FIXTURE_NONDETERMINISTIC") == "1"
+
+
+def test_the_determinism_limit_covers_a_text_tagged_metric():
+    """F375 (DeepSeek-V4.1 KC.1, 2026-12-22): the injected limit was the exact name determinism_max_abs_diff; a run under
+    BRINGUP_POS_TOKENS records determinism_max_abs_diff_t<text>, so the gate failed MISSING with every unit passed."""
+    from models.demos.common.bringup.core.gate import check_metrics
+
+    lim = gate_limits(_t(LADDER))
+    ok, lines = check_metrics(lim, {"determinism_max_abs_diff_tagentic_cc": {"value": 0.0}})
+    assert ok, lines
+    assert not check_metrics(lim, {"determinism_max_abs_diff_tagentic_cc": {"value": 0.5}})[0]
+    keep = _t(LADDER)
+    keep["gate"]["metrics"] = {"determinism_max_abs_diff*": "== 0"}
+    assert gate_limits(keep) == {"determinism_max_abs_diff*": "== 0"}  # a limit the task sets is not doubled

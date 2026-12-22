@@ -457,8 +457,11 @@ def gate_limits(task: dict, tasks: dict | None = None) -> dict[str, str]:
     """The gate's thresholds: tasks.yaml's, plus (FIX.25) determinism_max_abs_diff == 0 whenever the gate runs a
     determinism test (injected or named). Never loosens a tasks.yaml limit: one it sets stays as it is."""
     out = dict(task["gate"].get("metrics") or {})
-    if DETERMINISM_METRIC not in out and any(DETERMINISM_TEST.search(c) for _, c in gate_units(task, tasks)):
-        out[DETERMINISM_METRIC] = "== 0"
+    # F375: as a glob, so a text-tagged run's determinism_max_abs_diff_t<text> is the metric checked (the exact name
+    # was MISSING for every gate run under BRINGUP_POS_TOKENS; DeepSeek-V4.1 KC.1, 2026-12-22)
+    have = any(fnmatch.fnmatchcase(DETERMINISM_METRIC, k) for k in out)
+    if not have and any(DETERMINISM_TEST.search(c) for _, c in gate_units(task, tasks)):
+        out[DETERMINISM_METRIC + "*"] = "== 0"
     return out
 
 

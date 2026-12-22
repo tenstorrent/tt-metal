@@ -3667,3 +3667,9 @@ gate._limit_of found the text tag (`_tagentic_cc`) with the first `_t<x>` match,
 err_state_engram_tail_L01_r0_tagentic_cc is `_tail`: it looked up err_state_engram_limit_tail_..., found nothing and the
 unit failed "no ..._limit recorded" although the test recorded err_state_engram_tail_L01_r0_limit_tagentic_cc. It now
 tries each `_t` position from the right. Selftest: test_noise_floor.test_limit_of_a_text_tagged_metric_whose_name_holds_t.
+
+## F375: the injected determinism limit missed a text-tagged run (2026-12-22, DeepSeek-V4.1 KC.1)
+gate_limits added `determinism_max_abs_diff == 0` (exact name) to every gate with a determinism unit; a run under
+BRINGUP_POS_TOKENS records determinism_max_abs_diff_t<text>, so the accept gate failed "MISSING" with all four units
+passed. It now adds `determinism_max_abs_diff*` unless a task limit already covers the name.
+Selftest: test_model_determinism.test_the_determinism_limit_covers_a_text_tagged_metric.
