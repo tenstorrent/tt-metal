@@ -44,7 +44,13 @@ def _geometry(t):
 
 
 def covers(t, dim, axis, md):
-    return dim == 3 and axis == 1 and tuple(md.shape) == (4, 8) and _geometry(t) is not None
+    """DSV41_RFL_AGPUSH_MAXB (default 8192): only gathers of at most this many bytes per chip take the push (f11: the push unicasts each
+    shard to 7 peers, so a 40-200 KB shard is bandwidth-bound and slower than the ring all_gather: [*,640] bf16 20 -> 22 us, [*,3200]
+    56 -> 93 us; 1-tile shards 10-12.6 -> 5.3-7.4 us)"""
+    if dim != 3 or axis != 1 or tuple(md.shape) != (4, 8):
+        return False
+    g = _geometry(t)
+    return g is not None and g[1] * g[2] <= int(os.environ.get("DSV41_RFL_AGPUSH_MAXB", "8192"))
 
 
 def _instance(md, key, nr, pb, rp):
