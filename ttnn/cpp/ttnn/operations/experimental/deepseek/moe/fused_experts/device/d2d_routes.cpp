@@ -5,6 +5,7 @@
 #include "d2d_routes.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <optional>
 #include <set>
 
@@ -120,9 +121,50 @@ std::vector<D2DRoute> d2d_routes(
         return route;
     };
 
+    // Receivers that are a run of one other row: a spine down the sender's column that lands only at its end, then
+    // teeth along that row (TT_FE_NO_SPINE_TEETH=1: a unicast each instead).
+    auto spine_teeth = [&]() -> std::optional<D2DRoute> {
+        const uint32_t r0 = row(dsts.front());
+        if (r0 == row(src) || std::getenv("TT_FE_NO_SPINE_TEETH") != nullptr) {
+            return std::nullopt;
+        }
+        uint32_t lo = cols;
+        uint32_t hi = 0;
+        for (const auto& d : dsts) {
+            if (row(d) != r0) {
+                return std::nullopt;
+            }
+            lo = std::min(lo, col(d));
+            hi = std::max(hi, col(d));
+        }
+        if (hi - lo + 1u != wanted.size() || col(src) < lo || col(src) > hi) {
+            return std::nullopt;
+        }
+        const auto end = node(r0, col(src));
+        const auto dir = direction(src, end);
+        if (!dir.has_value() || (*dir != eth_chan_directions::NORTH && *dir != eth_chan_directions::SOUTH)) {
+            return std::nullopt;
+        }
+        // The teeth leave the spine's end east and west; the kernel's column map takes them in column order, so
+        // east has to be the increasing column.
+        if (lo < col(end) && direction(end, node(r0, col(end) - 1u)) != eth_chan_directions::WEST) {
+            return std::nullopt;
+        }
+        if (hi > col(end) && direction(end, node(r0, col(end) + 1u)) != eth_chan_directions::EAST) {
+            return std::nullopt;
+        }
+        D2DRoute route{
+            .dst = end, .hops = {}, .next = step(row(src), col(src), *dir, 1), .steer = *dir | kD2DSpineTeeth};
+        route.hops[eth_chan_directions::EAST] = hi - col(end);
+        route.hops[eth_chan_directions::WEST] = col(end) - lo;
+        return route;
+    };
+
     std::vector<D2DRoute> routes;
     if (auto route = multicast()) {
         routes.push_back(*route);
+    } else if (auto st = spine_teeth()) {
+        routes.push_back(*st);
     } else {
         for (const auto& d : dsts) {
             const auto dir = direction(src, d);

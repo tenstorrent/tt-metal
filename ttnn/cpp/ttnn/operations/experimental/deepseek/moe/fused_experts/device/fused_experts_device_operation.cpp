@@ -294,9 +294,13 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
         if (attributes.persistent.has_value()) {
             // The persistent op's router is sharded by expert over its chips: each chip's router_weight is its own
             // [hidden, 32] tile column of the gate (see FusedPersistentParams), K-split over its partial cores.
+            // TT_FUSED_EXPERTS_COL_ROUTER=1: each chip holds its mesh row's 4 columns instead (see the program
+            // factory).
+            const char* col_env = std::getenv("TT_FUSED_EXPERTS_COL_ROUTER");
+            const uint32_t gate_cols = col_env != nullptr && std::string_view{col_env} == "1" ? 4u : 1u;
             TT_FATAL(
                 static_cast<uint32_t>(gate.logical_shape()[-2]) == hidden_dim &&
-                    static_cast<uint32_t>(gate.logical_shape()[-1]) == tt::constants::TILE_WIDTH &&
+                    static_cast<uint32_t>(gate.logical_shape()[-1]) == gate_cols * tt::constants::TILE_WIDTH &&
                     num_weights_arg == tt::constants::TILE_WIDTH * x.device()->shape().mesh_size(),
                 "fused_experts: the persistent op's router_weight is each chip's [{}, {}] column of the gate, {} "
                 "experts over {} chips; got [{}, {}]",
@@ -581,8 +585,12 @@ void FusedExpertsDeviceOperation::validate_on_program_cache_miss(
             2u * TILE_DIM);
         // Two layouts: the 6-expert path's (one I-tile's [gate | up] per shard, spread over the groups), or exactly
         // the routed experts' (the serial path runs the shared expert as one more expert at weight 1).
-        const bool shared_like_routed = gu.tensor_spec() == tensor_args.gate_up_weights.front().tensor_spec() &&
-                                        dn.tensor_spec() == tensor_args.down_weights.front().tensor_spec();
+        // The banked path (TT_FUSED_EXPERTS_BANKED=1) stores the shared expert in the routed experts' bank layout, in
+        // its own dtype.
+        const char* banked_env = std::getenv("TT_FUSED_EXPERTS_BANKED");
+        const bool shared_like_routed = (banked_env != nullptr && banked_env[0] == '1') ||
+                                        (gu.tensor_spec() == tensor_args.gate_up_weights.front().tensor_spec() &&
+                                         dn.tensor_spec() == tensor_args.down_weights.front().tensor_spec());
         const auto& gu_shard = gu.memory_config().nd_shard_spec()->shard_shape;
         TT_FATAL(
             shared_like_routed ||
@@ -1039,7 +1047,43 @@ FusedExpertsDeviceOperation::invoke(
                 requester_chips.push_back(requester->get_fabric_node_id(coord));
             }
             for (uint32_t chip = 0; chip < num_chips; ++chip) {
-                const auto routes = d2d_routes(mesh->get_fabric_node_id(chips[chip]), requester_chips);
+                auto routes = d2d_routes(mesh->get_fabric_node_id(chips[chip]), requester_chips);
+                // Unicasts (a spine would land on the MoE rows it crosses): the farthest receiver's first, so the
+                // longest trip does not also wait behind the others' packets.
+                if (routes.size() > 1u && std::getenv("TT_FE_ROUTES_IN_ORDER") == nullptr) {
+                    const auto src = mesh->get_fabric_node_id(chips[chip]);
+                    const auto mesh_cols = tt::tt_fabric::get_physical_mesh_shapes().at(src.mesh_id)[1];
+                    auto dist = [&](const D2DRoute& r) {
+                        const int dr =
+                            static_cast<int>(r.dst.chip_id / mesh_cols) - static_cast<int>(src.chip_id / mesh_cols);
+                        const int dc =
+                            static_cast<int>(r.dst.chip_id % mesh_cols) - static_cast<int>(src.chip_id % mesh_cols);
+                        return std::abs(dr) + std::abs(dc);
+                    };
+                    std::stable_sort(
+                        routes.begin(), routes.end(), [&](const auto& a, const auto& b) { return dist(a) > dist(b); });
+                }
+                if (std::getenv("TT_FE_LOG_ROUTES") != nullptr) {  // TEMP
+                    std::string desc;
+                    for (const auto& r : routes) {
+                        desc += fmt::format(
+                            " [dst {} hops E{} W{} N{} S{} next {} steer {}]",
+                            r.dst.chip_id,
+                            r.hops[0],
+                            r.hops[1],
+                            r.hops[2],
+                            r.hops[3],
+                            r.next.chip_id,
+                            r.steer);
+                    }
+                    log_info(
+                        tt::LogOp,
+                        "fe routes req {} chip {} ({}):{}",
+                        k,
+                        chip,
+                        mesh->get_fabric_node_id(chips[chip]).chip_id,
+                        desc);
+                }
                 TT_FATAL(
                     routes.size() <= kMaxPersistentRoutes,
                     "fused_experts: {}'s partials to requester {} take {} sends, more than the kernel's {}",

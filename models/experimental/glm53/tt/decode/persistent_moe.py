@@ -1,16 +1,16 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 #
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3's MoE as a persistent TP12 server on Wormhole: one ``fused_experts`` launch serving every MoE layer.
+"""GLM-5.3's MoE as a persistent TP16 server on Wormhole: one ``fused_experts`` launch serving every MoE layer.
 
 The port of DeepSeek V4.1's ``PersistentMoE`` (metal_2 ``deepseek_v41_flash/tt/decode/persistent_moe.py``) to GLM on a
-Wormhole Galaxy. The layout is the same: the MoE is the 3x4 submesh at mesh row 5 of the 8x4 Galaxy, each layer's
-weights TP12 on it (DRAM ND-sharded, one ``[D/4, 64]`` gate/up K piece and one ``[I/12, 64]`` down slice a shard, round
-robin over the 12 banks), and a requester is a 1x4 submesh above it. The op is launched once, on the first layer's
+Wormhole Galaxy. The MoE is the 4x4 submesh at mesh rows 4-7 of the 8x4 Galaxy (DeepSeek: 3x4, TP12), each layer's
+weights TP16 on it (DRAM ND-sharded, one ``[D/4, 64]`` gate/up K piece and one ``[I/16, 64]`` down slice a shard, round
+robin over the 12 banks), and a requester is a 1x4 submesh above it (row 3). The op is launched once, on the first layer's
 tensors, and loops on the device: it takes ``[64-byte header | rows]`` pages from its requesters over D2D sockets, the
-header naming a row of the layer table, routes the rows (its router is sharded by expert over the 12 chips: chip m
+header naming a row of the layer table, routes the rows (its router is sharded by expert over the 16 chips: chip m
 scores experts ``[32m, 32m + 32)``), runs the union of their top-8 and the shared expert, and every MoE chip sends its
-partial straight to the requester, which sums the twelve (``persistent_moe_request``).
+partial straight to the requester, which sums the sixteen (``persistent_moe_request``).
 
 What differs from DeepSeek, all for GLM's shapes on Wormhole's 8x9 worker grid:
 
@@ -21,12 +21,12 @@ What differs from DeepSeek, all for GLM's shapes on Wormhole's 8x9 worker grid:
 * The router is GLM's: sigmoid scores plus the correction bias, ranked in fp32 (HiFi4 partials in an fp32 DEST,
   summed exactly, fp32 top-k), since GLM's 8th and 9th rankings sit ~2e-4 apart beside a ~35 bias. The bias goes in
   bf16 less its mean, as the TP8 single-op MoE does.
-* 256 experts are padded to 384 (32 per chip): the 128 padding columns of the gate are zero and their bias -1e9, so
-  they are never picked; their weights alias expert 0.
-* I = 2048 is not whole tiles over 12 chips, so each expert's intermediate (the shared expert's too) is zero-padded to
-  2304 (6 tiles a chip). The padding columns' SwiGLU is silu(0) * 0 = 0 and their down rows are zero.
+* TP16, not TP12: I = 2048 is 4 whole tiles a chip over 16 chips, so no expert is padded (over 12 chips it would
+  have to be padded to 2304, a ninth of every read zeros).
+* 256 experts are padded to 512 slots (the sharded router's 32 per chip): the 256 padding columns of the gate are
+  zero and their bias -1e9, so they are never picked; their weights alias expert 0.
 * The shared expert is laid out as DeepSeek's ``FusedSharedExpert`` (the op reads it with its own readers): bf8,
-  gate/up in whole-K ``[D, 64]`` shards, down one tile row a shard; its 6 I-tiles go 2, 2, 1, 1 over the 4 groups.
+  gate/up in whole-K ``[D, 64]`` shards, down one tile row a shard; its 4 I-tiles go one to each of the 4 groups.
 * Requests are blocks of 1, 2 or 4 token rows (``rows``); a block travels as its ``(rows x 32)`` tiles
   (:func:`tile_rows`). The fp32 router has no native one-row mode, so a launch serves one block size
   (``DEEPSEEK_V41_MOE_NATIVE_ONE_ROW=0`` is set here, before the op reads it).
@@ -45,30 +45,26 @@ import ttnn
 # this once per process, so set it before the first request op.
 os.environ.setdefault("DEEPSEEK_V41_MOE_NATIVE_ONE_ROW", "0")
 
-TP_SIZE = 12
 GALAXY_MESH = (8, 4)
-MOE_MESH_SHAPE = (3, 4)
-MOE_MESH_OFFSET = (5, 0)
-REQUESTER_ROW = 4
+MOE_MESH_SHAPE = (4, 4)
+MOE_MESH_OFFSET = (4, 0)
+TP_SIZE = MOE_MESH_SHAPE[0] * MOE_MESH_SHAPE[1]
+REQUESTER_ROW = 3
 STOP_LAYER = 0xFFFFFFFF
 HEADER_BYTES = 64
 TILE = 32
 # The op's slot count: 32 experts a chip.
 PADDED_EXPERTS = 32 * TP_SIZE
-# gate/up K pieces per column shard: the routed K-split takes 4 (fused_experts_program_factory.cpp).
-GATE_UP_K_SHARDS = 4
+# gate/up K pieces per column shard (storage only; the readers span them): TP16's 4 column shards x 6 = 24 shards an
+# expert, 2 on each of the 12 DRAM banks (x 4 = 16 would put 2 on banks 0-3 and 1 on the rest). Even, for the
+# routed K-split's halves.
+GATE_UP_K_SHARDS = int(os.environ.get("GLM53_PMOE_GU_K_SHARDS", "6"))
 DRAM_BANKS = 12
 # The expert grid's rows (Wormhole: 8 rows of 2-column groups); its output cores are group 0's 16 (x 0-1).
 GRID_Y = 8
 DOWN_CORES_PER_EXPERT = 2 * GRID_Y
 ALL_REDUCE_AXES = (1, 0)
 PAD_BIAS = -1.0e9
-
-
-def padded_intermediate(inter: int, tp: int = TP_SIZE) -> int:
-    """The smallest multiple of ``tp`` tiles at least ``inter``: 2048 -> 2304 at TP12."""
-    step = tp * TILE
-    return -(-inter // step) * step
 
 
 def replica_grid(mesh) -> ttnn.CoreRangeSet:
@@ -109,21 +105,97 @@ def _nd_dram(rows: int, cols: int, shard_width: int, banks: int = DRAM_BANKS) ->
     )
 
 
+def slice_banks() -> list[int] | None:
+    """The op's slice-mode bank table (``TT_FUSED_EXPERTS_SLICE_BANKS``: 12 bank ids, 3 a gate/up column shard), or
+    None for the plain round-robin placement."""
+    spec = os.environ.get("TT_FUSED_EXPERTS_SLICE_BANKS", "")
+    if not spec:
+        return None
+    banks = [int(b) for b in spec.split(",")]
+    assert sorted(banks) == list(range(DRAM_BANKS)), f"slice banks must be a permutation of 0..11, got {banks}"
+    return banks
+
+
+def place_gate_up(gu: torch.Tensor, chips: int, banks: list[int]) -> torch.Tensor:
+    """Each chip's ``[D, 2 s]`` gate/up re-blocked so K-piece k of column shard c lands on storage shard
+    ``banks[3 c + k % 3] + 12 (k // 3)`` (round-robin shard i sits on bank i % 12): column shard c, which the slice
+    mode's group c alone reads, stays on its 3 banks."""
+    d = gu.shape[0] // chips
+    cols = gu.shape[1] // (2 * TILE)
+    k_shards = GATE_UP_K_SHARDS
+    assert cols * k_shards == 2 * DRAM_BANKS and len(banks) == 3 * cols, "slice placement needs 4 x 6 shards"
+    rows = d // k_shards
+    blocks = gu.reshape(chips, k_shards, rows, cols, 2 * TILE)
+    out = torch.empty_like(blocks)
+    for k in range(k_shards):
+        for c in range(cols):
+            s = banks[3 * c + k % 3] + DRAM_BANKS * (k // 3)
+            out[:, s // cols, :, s % cols] = blocks[:, k, :, c]
+    return out.reshape(chips * d, cols * 2 * TILE)
+
+
+def banked() -> bool:
+    """The op's banked expert path (``TT_FUSED_EXPERTS_BANKED=1``): 12 bank cores, each multiplying only what its own
+    DRAM bank holds (see the op's banked_reader.cpp), which needs the weights in :func:`bank_gate_up` /
+    :func:`bank_down` order."""
+    return os.environ.get("TT_FUSED_EXPERTS_BANKED", "0") == "1"
+
+
+def _tiles(m: torch.Tensor) -> torch.Tensor:
+    r, c = m.shape
+    return m.reshape(r // TILE, TILE, c // TILE, TILE).permute(0, 2, 1, 3)
+
+
+def _untiles(t: torch.Tensor) -> torch.Tensor:
+    tr, tc = t.shape[:2]
+    return t.permute(0, 2, 1, 3).reshape(tr * TILE, tc * TILE)
+
+
+def bank_gate_up(gu: torch.Tensor) -> torch.Tensor:
+    """One chip's ``[D, 2 s]`` gate/up, tiles moved so that bank b's run of the [D / 6, 64]-shard round robin (shards b
+    and b + 12, 64 tiles each, row-major) is the row-major [16 x 8] tile block of K rows [16b, 16b + 16)."""
+    w = _tiles(gu)
+    kt, nt = w.shape[:2]
+    assert (kt, nt) == (16 * DRAM_BANKS, 8) and GATE_UP_K_SHARDS == 6, "banked gate/up needs [6144, 256], 6 K-shards"
+    rows = kt // GATE_UP_K_SHARDS
+    out = torch.empty_like(w)
+    for b in range(DRAM_BANKS):
+        for t in range(16 * nt):
+            k, n = divmod(t, nt)
+            sh = b + DRAM_BANKS * (t // (rows * 2))
+            u = t % (rows * 2)
+            out[(sh // 4) * rows + u // 2, (sh % 4) * 2 + u % 2] = w[16 * b + k, n]
+    return _untiles(out)
+
+
+def bank_down(dn: torch.Tensor) -> torch.Tensor:
+    """One chip's ``[s, D]`` down, tiles moved so that bank b's run of the [s, 64]-shard round robin (shards b + 12j,
+    8 tiles each, row-major [4 x 2]) is the row-major [4 x 16] tile block of D columns [16b, 16b + 16)."""
+    w = _tiles(dn)
+    it, dt = w.shape[:2]
+    assert (it, dt) == (4, 16 * DRAM_BANKS), "banked down needs [128, 6144]"
+    out = torch.empty_like(w)
+    for b in range(DRAM_BANKS):
+        for t in range(it * 16):
+            k, n = divmod(t, 16)
+            q = b + DRAM_BANKS * (t // 8)
+            u = t % 8
+            out[u // 2, 2 * q + u % 2] = w[k, 16 * b + n]
+    return _untiles(out)
+
+
 def _as_int32(values):
     return torch.tensor([v - (1 << 32) if v >= 1 << 31 else v for v in values], dtype=torch.int32)
 
 
-def tp12_expert(gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor, tp: int = TP_SIZE):
-    """One expert's TP12 host slices in the op's layout: ``gate``/``up`` ``[D, I]`` (x @ gate), ``down`` ``[I, D]``,
-    I zero-padded to :func:`padded_intermediate`. Returns ``([tp * D, 2 s], [tp * s, D])``: chip c's gate/up
-    ``[D, 2 s]`` (gate and up interleaved one 32-column tile at a time) and its down rows ``[s, D]``, stacked."""
+def tp_expert(gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor, tp: int = TP_SIZE):
+    """One expert's tensor-parallel host slices in the op's layout: ``gate``/``up`` ``[D, I]`` (x @ gate), ``down``
+    ``[I, D]``, I whole tiles a chip. Returns ``([tp * D, 2 s], [tp * s, D])``: chip c's gate/up ``[D, 2 s]`` (gate and
+    up interleaved one 32-column tile at a time) and its down rows ``[s, D]``, stacked."""
     d, inter = gate.shape
-    ip = padded_intermediate(inter, tp)
-    if ip != inter:
-        gate = torch.nn.functional.pad(gate, (0, ip - inter))
-        up = torch.nn.functional.pad(up, (0, ip - inter))
-        down = torch.nn.functional.pad(down, (0, 0, 0, ip - inter))
-    s = ip // tp
+    if inter % (tp * TILE):
+        raise ValueError(f"I = {inter} is not whole tiles over {tp} chips")
+    s = inter // tp
     t = s // TILE
     # [D, tp, t, 32] each -> [D, tp, t, 2, 32] -> chip-major [tp, D, 2 s]
     g = gate.reshape(d, tp, t, TILE)
@@ -134,9 +206,9 @@ def tp12_expert(gate: torch.Tensor, up: torch.Tensor, down: torch.Tensor, tp: in
 
 @dataclass
 class ServerLayer:
-    """One MoE layer's TP12 tensors on the MoE mesh. ``gate_up`` / ``down``: :data:`PADDED_EXPERTS` per-expert
+    """One MoE layer's TP16 tensors on the MoE mesh. ``gate_up`` / ``down``: :data:`PADDED_EXPERTS` per-expert
     tensors (the padding experts alias expert 0); ``router_column``: chip m's ``[D, 32]`` gate column m (DRAM);
-    ``bias``: the ``[1, 1, 1, 384]`` bf16 ranking bias (replicated)."""
+    ``bias``: the ``[1, 1, 1, 512]`` bf16 ranking bias (replicated)."""
 
     gate_up: list
     down: list
@@ -145,7 +217,7 @@ class ServerLayer:
     router_column: ttnn.Tensor
     bias: ttnn.Tensor
     hidden: int
-    intermediate: int  # per chip (padded)
+    intermediate: int  # per chip
 
 
 def build_layer(
@@ -174,15 +246,22 @@ def build_layer(
         # The routed experts' gate/up K-split in GATE_UP_K_SHARDS pieces, their down [s, 64] shards; the shared
         # expert's as DeepSeek's FusedSharedExpert (its own readers): gate/up whole-K [D, 64] shards, down one tile
         # row [32, 64] a shard, in bfloat8_b.
-        gu, dnp = tp12_expert(g.float(), u.float(), dn.float())
+        gu, dnp = tp_expert(g.float(), u.float(), dn.float())
         s = gu.shape[1] // 2
+        if banked():
+            gu = torch.cat([bank_gate_up(c) for c in gu.chunk(chips)])
+            dnp = torch.cat([bank_down(c) for c in dnp.chunk(chips)])
+        elif not shared and (banks := slice_banks()) is not None:
+            gu = place_gate_up(gu, chips, banks)
+        # Banked: the shared expert in the routed layout too (all 12 banks).
+        routed_layout = not shared or banked()
         gu_t = ttnn.from_torch(
             gu,
             dtype=shared_dtype if shared else dtype,
             layout=ttnn.TILE_LAYOUT,
             device=moe_mesh,
             mesh_mapper=shard,
-            memory_config=_nd_dram(d if shared else d // GATE_UP_K_SHARDS, 2 * s, 2 * TILE),
+            memory_config=_nd_dram(d // GATE_UP_K_SHARDS if routed_layout else d, 2 * s, 2 * TILE),
         )
         dn_t = ttnn.from_torch(
             dnp,
@@ -190,7 +269,7 @@ def build_layer(
             layout=ttnn.TILE_LAYOUT,
             device=moe_mesh,
             mesh_mapper=shard,
-            memory_config=_nd_dram(TILE if shared else s, d, 2 * TILE),
+            memory_config=_nd_dram(s if routed_layout else TILE, d, 2 * TILE),
         )
         return gu_t, dn_t, s
 
@@ -208,7 +287,13 @@ def build_layer(
 
     gate_cols = torch.zeros(d, PADDED_EXPERTS)
     gate_cols[:, :num_experts] = gate.float()
-    columns = torch.stack([gate_cols[:, 32 * m : 32 * (m + 1)] for m in range(chips)]).unsqueeze(1)  # [chips,1,D,32]
+    if os.environ.get("TT_FUSED_EXPERTS_COL_ROUTER", "0") == "1":
+        # Column router: chip m ranks the 128 experts of its mesh row group (4 reducers x 32).
+        columns = torch.stack([gate_cols[:, 128 * (m // 4) : 128 * (m // 4) + 128] for m in range(chips)]).unsqueeze(1)
+    else:
+        columns = torch.stack([gate_cols[:, 32 * m : 32 * (m + 1)] for m in range(chips)]).unsqueeze(
+            1
+        )  # [chips,1,D,32]
     router_column = ttnn.from_torch(
         columns,
         dtype=ttnn.bfloat16,
@@ -234,7 +319,7 @@ class GLM53PersistentMoE:
     """The persistent op over ``layers`` (``{layer id: ServerLayer}``) on ``moe_mesh``, serving one requester per mesh
     of ``request_meshes``, every request a block of ``rows`` token rows.
 
-    ``single_senders`` (per requester) has the requester's first chip send each request to all twelve MoE chips (one
+    ``single_senders`` (per requester) has the requester's first chip send each request to all sixteen MoE chips (one
     multicast: the row right above the MoE), so they start together, instead of each chip down its own column.
     """
 
@@ -250,7 +335,7 @@ class GLM53PersistentMoE:
         socket_core: ttnn.CoreCoord | None = None,
         request_core: ttnn.CoreCoord | None = None,
         single_senders: Sequence[bool] | None = None,
-        num_links: int = 1,
+        num_links: int = 2,
     ):
         if rows not in (1, 2, 4):
             raise ValueError(f"a request block takes 1, 2 or 4 rows, got {rows}")
@@ -271,7 +356,9 @@ class GLM53PersistentMoE:
         self.row_bytes = self.hidden * 2 * rows
         self.socket_core = socket_core or default_socket_core(moe_mesh)
         self.request_core = request_core or default_socket_core(self.request_meshes[0])
-        self.parts = 2  # partials parts: request_core's left neighbour and request_core
+        # partials parts (the requester's sum cores, request_core and its left neighbours): at least 2, and a multiple
+        # of the links (each link carries whole parts)
+        self.parts = int(os.environ.get("GLM53_PMOE_PARTS", max(2, num_links)))
         self._single = list(single_senders) if single_senders is not None else [False] * len(self.request_meshes)
 
         moe_rows, moe_cols = tuple(moe_mesh.shape)
@@ -389,7 +476,7 @@ class GLM53PersistentMoE:
         part_bytes = self.hidden * 2 * self.rows // self.parts
         words = num_chips * (part_bytes + 4) // 4
         x, y = self.request_core.x, self.request_core.y
-        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x - 1, y), ttnn.CoreCoord(x, y))])
+        cores = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(x - self.parts + 1, y), ttnn.CoreCoord(x, y))])
         return ttnn.from_torch(
             torch.zeros(self.parts, words, dtype=torch.int32),
             dtype=ttnn.uint32,
@@ -412,7 +499,10 @@ class GLM53PersistentMoE:
             dtype=ttnn.bfloat16,
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=mesh,
-            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            # GLM53_PMOE_L1_IO=1: the row (and so each response, in its spec) in L1, as a decode activation is.
+            memory_config=ttnn.L1_MEMORY_CONFIG
+            if os.environ.get("GLM53_PMOE_L1_IO", "0") == "1"
+            else ttnn.DRAM_MEMORY_CONFIG,
             mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
         )
 
@@ -460,7 +550,7 @@ class GLM53PersistentMoE:
 
 
 def create_meshes(full_device, requester_rows: Sequence[int] = (REQUESTER_ROW,)):
-    """``(moe_mesh, [request meshes])`` on the 8x4 Galaxy: the 3x4 MoE at row 5, a 1x4 requester per row."""
+    """``(moe_mesh, [request meshes])`` on the 8x4 Galaxy: the 4x4 MoE at row 4, a 1x4 requester per row."""
     if tuple(full_device.shape) != GALAXY_MESH:
         raise ValueError(f"the server's layout needs the {GALAXY_MESH} mesh, got {tuple(full_device.shape)}")
     moe_mesh = full_device.create_submesh(ttnn.MeshShape(*MOE_MESH_SHAPE), ttnn.MeshCoordinate(*MOE_MESH_OFFSET))

@@ -128,6 +128,30 @@ void kernel_main() {
         }
     };
 
+#if defined(FE_TOPK_SPLIT1)
+    // FE_TOPK_SPLIT1 (one-row fp32 tiles): the top_k of experts [e0, e0 + 16) as order keys and expert indices, best
+    // first, ties to the lower expert. The reader takes experts 0-15 and the helper 16-31, then the reader merges.
+    static_assert(top_k <= 16u, "the split top-k keeps top_k of 16 experts");
+    auto topk16 = [&](uint32_t words_l1, uint32_t e0, uint32_t* best_key, uint32_t* best_at) {
+        auto* ranking = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(words_l1) + 32u;
+        uint32_t held = 0;
+        for (uint32_t i = e0; i < e0 + 16u; ++i) {
+            const uint32_t k = f32_order_key(ranking[i]);
+            if (held == top_k && k <= best_key[top_k - 1u]) {
+                continue;
+            }
+            uint32_t p = held < top_k ? held++ : top_k - 1u;
+            while (p > 0u && best_key[p - 1u] < k) {
+                best_key[p] = best_key[p - 1u];
+                best_at[p] = best_at[p - 1u];
+                --p;
+            }
+            best_key[p] = k;
+            best_at[p] = i;
+        }
+    };
+#endif
+
 #if defined(FE_TOPK_HELPER)
     // The reducer's other RISC: the second half of the rows' top-k, each several-row iteration once the reader has
     // published the tiles' address (FE_TOPK_SEM_ADDR) and the count of such iterations (FE_TOPK_SEM_GO: a native
@@ -152,7 +176,21 @@ void kernel_main() {
         invalidate_l1_cache();
         const uint32_t words_l1 = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_ADDR));
         const uint32_t slot_l1 = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_SLOT));
+#if defined(FE_TOPK_SPLIT1)
+        {
+            // Experts 16-31's top_k into the slot's first 2 * top_k words (key, index), which the reader merges.
+            uint32_t best_key[top_k];
+            uint32_t best_at[top_k];
+            topk16(words_l1, 16u, best_key, best_at);
+            auto* out = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+            for (uint32_t j = 0; j < top_k; ++j) {
+                out[2u * j] = best_key[j];
+                out[2u * j + 1u] = best_at[j];
+            }
+        }
+#else
         topk_rows(words_l1, slot_l1, rows / 2u, rows, rows);
+#endif
         fe_store_fence();
         *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_DONE)) = it + 1u;
     }
@@ -208,6 +246,13 @@ void kernel_main() {
         // 3. A 1x32 tile is its 32 values in column order: expert i's score is half-word i, its ranking 32 + i;
         // row r of a taller tile is face row r of both faces.
         cb_wait_front(cb_rout, 2);
+#if defined(FE_DEBUG_TOPK_DELAY)
+        {  // TEMP sensitivity test: hold the top-k FE_DEBUG_TOPK_DELAY cycles
+            const uint64_t until = get_timestamp() + FE_DEBUG_TOPK_DELAY;
+            while (get_timestamp() < until) {
+            }
+        }
+#endif
         invalidate_l1_cache();
         const uint32_t slot_l1 = cand_addr + (fe_header(kFeHdrRequester) * num_slots + my_chip) * cand_slot_bytes;
         {
@@ -227,7 +272,41 @@ void kernel_main() {
                 noc_semaphore_wait_min(
                     reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_DONE)), helper_iters);
             } else {
+#if defined(FE_TOPK_SPLIT1)
+                // One row: the helper takes experts 16-31 while this RISC takes 0-15, then the two lists merge.
+                ++helper_iters;
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_ADDR)) = words_l1;
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_SLOT)) = slot_l1;
+                fe_store_fence();
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_GO)) = helper_iters;
+                uint32_t lo_key[top_k];
+                uint32_t lo_at[top_k];
+                topk16(words_l1, 0u, lo_key, lo_at);
+                noc_semaphore_wait_min(
+                    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(FE_TOPK_SEM_DONE)), helper_iters);
+                invalidate_l1_cache();
+                auto* cand = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1);
+                uint32_t hi_key[top_k];
+                uint32_t hi_at[top_k];
+                for (uint32_t j = 0; j < top_k; ++j) {
+                    hi_key[j] = cand[2u * j];
+                    hi_at[j] = cand[2u * j + 1u];
+                }
+                auto* scores = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(words_l1);
+                uint32_t a = 0;
+                uint32_t b = 0;
+                for (uint32_t j = 0; j < top_k; ++j) {
+                    // Equal keys: the lower experts (this RISC's) first.
+                    const bool lo = lo_key[a] >= hi_key[b];
+                    const uint32_t key = lo ? lo_key[a] : hi_key[b];
+                    const uint32_t at = lo ? lo_at[a++] : hi_at[b++];
+                    cand[3u * j] = key;
+                    cand[3u * j + 1u] = my_chip * 32u + at;
+                    cand[3u * j + 2u] = scores[at];
+                }
+#else
                 topk_rows(words_l1, slot_l1, 0u, tile_rows, tile_rows);
+#endif
             }
 #else
             topk_rows(words_l1, slot_l1, 0u, tile_rows, tile_rows);
@@ -237,12 +316,21 @@ void kernel_main() {
         cb_pop_front(cb_rout, 2);
 
         // 4.
+#if defined(FE_CAND_FLAG)
+        // The slot's completion flag (see compute_expert_ids.cpp): 0 in every copy, bumped where it lands.
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot_l1)[FE_CAND_FLAG] = 0u;
+        fe_store_fence();
+#endif
+        // The exchange sender's copy first: the other chips' merges are the farther.
+        noc_async_write(slot_l1, get_noc_addr(sender_x, sender_y, slot_l1), cand_slot_bytes);
         noc_async_write(slot_l1, get_noc_addr(merge_x, merge_y, slot_l1), cand_slot_bytes);
         noc_async_write_barrier();
-        noc_semaphore_inc(get_noc_addr(merge_x, merge_y, get_semaphore(sem_router_id)), 1);
-        noc_async_write(slot_l1, get_noc_addr(sender_x, sender_y, slot_l1), cand_slot_bytes);
-        noc_async_write_barrier();
         noc_semaphore_inc(get_noc_addr(sender_x, sender_y, sender_ready_addr), 1);
+#if defined(FE_CAND_FLAG)
+        noc_semaphore_inc(get_noc_addr(merge_x, merge_y, slot_l1 + FE_CAND_FLAG * 4u), 1);
+#else
+        noc_semaphore_inc(get_noc_addr(merge_x, merge_y, get_semaphore(sem_router_id)), 1);
+#endif
         noc_async_atomic_barrier();
     }
     // Every partial and every forward of this launch has landed once the sender has forwarded them all; the counts

@@ -226,14 +226,15 @@ void kernel_main() {
     // order whatever the read order, so an expert's activation is the same bits whichever group runs it.
     auto piece_of = [&](uint32_t p, uint32_t j) -> uint32_t {
 #if FE_GROUP_EXPERTS > 1
+        // The reader's slot s holds piece (s + rotation) % kMyPieces (fetch_gate_up.h rotate_of).
         (void)reverse_pieces;
         invalidate_l1_cache();
-        const bool reverse = FE_ROUTED_SPLIT > 1u && ((fe_header(kFeHdrPieceFlags) >> j) & 1u) != 0u;
+        const uint32_t rot = (fe_header(kFeHdrPieceFlags) >> (4u * j)) & 0xFu;
+        return (p + kMyPieces - rot) % kMyPieces;
 #else
         (void)j;
-        const bool reverse = reverse_pieces;
+        return reverse_pieces ? kMyPieces - 1u - p : p;
 #endif
-        return reverse ? kMyPieces - 1u - p : p;
     };
     // Gate and up then share one DST acquire: 4 fp32 tiles at half sync.
     static_assert(kGateUpPieces == 1 || kShardTileCols <= 4, "a split gate_up slice holds gate and up in DST at once");

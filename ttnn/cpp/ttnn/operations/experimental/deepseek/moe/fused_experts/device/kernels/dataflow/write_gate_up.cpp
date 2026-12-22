@@ -392,7 +392,12 @@ void kernel_main() {
                     build_routing_scalars(
                         get_compile_time_arg_val(rs),
                         fe_cb(get_compile_time_arg_val(rs + 1), one_row),
+#ifdef FE_SLICE
+                        // Slice mode: producer p's j-th expert is real hit j * num_producers + p.
+                        j * num_producers + local_idx % num_producers,
+#else
                         expert_group + j * num_expert_groups,
+#endif
                         1u,
                         get_compile_time_arg_val(rs + 2),
                         get_compile_time_arg_val(rs + 3),

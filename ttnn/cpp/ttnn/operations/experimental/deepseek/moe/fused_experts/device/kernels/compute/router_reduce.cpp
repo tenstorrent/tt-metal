@@ -50,7 +50,8 @@ void kernel_main() {
         constexpr int kIterations = decltype(iterations)::value;
 #if defined(FE_ROUTER_SIGMOID)
         sigmoid_tile_init();
-        sigmoid_tile(0);
+        // The first `kIterations` rows of faces 0 and 1: a one-row tile's whole row.
+        sigmoid_tile<VectorMode::R, false, DST_ACCUM_MODE, kIterations>(0);
 #else
         softplus_tile_init();
         MATH(SFPU_UNARY_CALL(
@@ -111,11 +112,24 @@ void kernel_main() {
         reconfig_data_format_srca(cb_parts);
         copy_init(cb_parts);
         copy_tile(cb_parts, 0, 0);
+        // The copy's datacopy and the SFPU add keep their setups between each other.
+        add_binary_tile_init();
         for (uint32_t p = 1; p < num_parts; ++p) {
-            copy_init(cb_parts);
             copy_tile(cb_parts, p, 1);
-            add_binary_tile_init();
-            add_binary_tile(0, 1, 0);
+            // A one-row request adds just its row (faces 0 and 1's first rows).
+            if (rows == 1u || one_row) {
+                MATH((SFPU_BINARY_CALL(
+                    DST_SYNC_MODE,
+                    DST_ACCUM_MODE,
+                    calculate_sfpu_binary,
+                    (APPROX, ckernel::BinaryOp::ADD, 2, DST_ACCUM_MODE, ckernel::DstRoundingMode::Default),
+                    0,
+                    1,
+                    0,
+                    VectorMode::R)));
+            } else {
+                add_binary_tile(0, 1, 0);
+            }
         }
 #else
         copy_init(cb_parts);

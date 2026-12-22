@@ -110,6 +110,15 @@ void kernel_main() {
     uint32_t reducer_y = 0;
     volatile tt_l1_ptr uint32_t* cand_ready = nullptr;
     uint32_t forwarded_addr = 0;
+    // The candidate slots this chip fills: its own, or (FE_COL_ROUTER) its mesh row's FE_COL_ROUTER virtual chips',
+    // each from its own reducer.
+#if defined(FE_COL_ROUTER)
+    constexpr uint32_t kOwnSlots = FE_COL_ROUTER;
+#else
+    constexpr uint32_t kOwnSlots = 1;
+#endif
+    uint32_t own_vc0 = my_chip;
+    uint32_t own_reducer_xy[kOwnSlots];
     const uint32_t num_exchange_routes = get_arg_val<uint32_t>(arg_idx++);
     uint32_t exchange_connection[kMaxExchangeRoutes];
     D2DRoute exchange_route[kMaxExchangeRoutes];
@@ -121,6 +130,12 @@ void kernel_main() {
         reducer_y = get_arg_val<uint32_t>(arg_idx++);
         cand_ready = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg_val<uint32_t>(arg_idx++));
         forwarded_addr = get_arg_val<uint32_t>(arg_idx++);
+#if defined(FE_COL_ROUTER)
+        own_vc0 = get_arg_val<uint32_t>(arg_idx++);
+        for (uint32_t v = 0; v < kOwnSlots; ++v) {
+            own_reducer_xy[v] = get_arg_val<uint32_t>(arg_idx++);
+        }
+#endif
         for (uint32_t r = 0; r < num_exchange_routes; ++r) {
             exchange_connection[r] = get_arg_val<uint32_t>(arg_idx++);
             exchange_route[r] = read_d2d_route(arg_idx);
@@ -157,12 +172,19 @@ void kernel_main() {
             cand_slot_bytes);
     }
 
-    // This chip's slot of requester k's candidates, here as on the route merges.
-    auto own_slot = [&](uint32_t k) { return cand_addr + (k * num_slots + my_chip) * cand_slot_bytes; };
+    // This chip's slot v of requester k's candidates, here as on the route merges.
+    auto own_slot = [&](uint32_t k, uint32_t v = 0) {
+        return cand_addr + (k * num_slots + own_vc0 + v) * cand_slot_bytes;
+    };
+#if !defined(FE_COL_ROUTER)
+    own_reducer_xy[0] = (reducer_x << 16) | reducer_y;
+#endif
     if (num_exchange_routes > 0u) {
         // Untagged: the scratch comes uninitialized.
         for (uint32_t k = 0; k < num_requesters; ++k) {
-            *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(own_slot(k)) = 0u;
+            for (uint32_t v = 0; v < kOwnSlots; ++v) {
+                *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(own_slot(k, v)) = 0u;
+            }
         }
         asm volatile("fence" ::: "memory");
     }
@@ -180,9 +202,11 @@ void kernel_main() {
             uint32_t tagged_mask = 0;
             uint32_t tagged = 0;
             for (uint32_t k = 0; k < num_requesters; ++k) {
-                if (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(own_slot(k)) != 0u) {
-                    tagged_mask |= 1u << k;
-                    ++tagged;
+                for (uint32_t v = 0; v < kOwnSlots; ++v) {
+                    if (*reinterpret_cast<volatile tt_l1_ptr uint32_t*>(own_slot(k, v)) != 0u) {
+                        tagged_mask |= 1u << (k * kOwnSlots + v);
+                        ++tagged;
+                    }
                 }
             }
             if (tagged != ready - num_forwarded) {
@@ -190,18 +214,41 @@ void kernel_main() {
             }
             while (tagged_mask != 0u) {
                 DeviceZoneScopedN("FE_RED_EXCHANGE");
-                const uint32_t k = static_cast<uint32_t>(__builtin_ctz(tagged_mask));
+                const uint32_t bit = static_cast<uint32_t>(__builtin_ctz(tagged_mask));
                 tagged_mask &= tagged_mask - 1u;
-                const uint32_t slot = own_slot(k);
+                const uint32_t k = bit / kOwnSlots;
+                const uint32_t v = bit % kOwnSlots;
+                const uint32_t slot = own_slot(k, v);
                 // The headers are rewritten in place, so the previous forward's (and the partials') must have left.
                 noc_async_writes_flushed();
-                for (uint32_t r = 0; r < num_exchange_routes; ++r) {
+#if defined(FE_EXCHANGE_IDLE)
+                // FE_EXCHANGE_IDLE: this chip's slots are all padding, which no merge reads.
+                const uint32_t num_sends = 0;
+#else
+                const uint32_t num_sends = num_exchange_routes;
+#endif
+                for (uint32_t r = 0; r < num_sends; ++r) {
+#if defined(FE_CAND_FLAG)
+                    // The slot's own completion flag (see compute_expert_ids.cpp) rather than sem_router.
+                    tt::tt_fabric::common::experimental::populate_unicast_fused_atomic_inc_fields<
+                        static_cast<UnicastFusedAtomicIncUpdateMask>(
+                            static_cast<uint32_t>(UnicastFusedAtomicIncUpdateMask::WriteDstAddr) |
+                            static_cast<uint32_t>(UnicastFusedAtomicIncUpdateMask::SemaphoreAddr))>(
+                        exchange_header[r],
+                        cand_slot_bytes,
+                        tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
+                            safe_get_noc_addr(merge_x, merge_y, slot, 0),
+                            safe_get_noc_addr(merge_x, merge_y, slot + FE_CAND_FLAG * 4u, 0),
+                            0,
+                            true /*flush*/});
+#else
                     tt::tt_fabric::common::experimental::populate_unicast_fused_atomic_inc_fields<
                         UnicastFusedAtomicIncUpdateMask::WriteDstAddr>(
                         exchange_header[r],
                         cand_slot_bytes,
                         tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader{
                             safe_get_noc_addr(merge_x, merge_y, slot, 0), 0, 0, true /*flush*/});
+#endif
                     // Order header L1 stores and the EDM slot's L1 writes before the EDM stream-register credit on
                     // write_at_cmd_buf.
                     asm volatile("fence" ::: "memory");
@@ -215,7 +262,8 @@ void kernel_main() {
                 *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(slot) = 0u;
                 asm volatile("fence" ::: "memory");
                 ++num_forwarded;
-                noc_semaphore_inc(get_noc_addr(reducer_x, reducer_y, forwarded_addr), 1);
+                noc_semaphore_inc(
+                    get_noc_addr(own_reducer_xy[v] >> 16, own_reducer_xy[v] & 0xFFFFu, forwarded_addr), 1);
                 noc_async_atomic_barrier();
             }
         }
@@ -280,7 +328,11 @@ void kernel_main() {
         };
         DeviceZoneScopedN("FE_RED_SEND");
         if (!one_row) {
+#ifdef FE_RED_DEBUG_DIV
+            send(sub_bytes, sub_bytes / FE_RED_DEBUG_DIV);
+#else
             send(sub_bytes, sub_bytes);
+#endif
         } else {
 #if defined(FE_NATIVE_ONE_ROW)
             // Staged in one-row tiles: sum core p's columns at p * one_row_sub_bytes. (A marker zone in FE_RED_SEND.)
@@ -309,7 +361,7 @@ void kernel_main() {
     }
     // The router stage ran every iteration a row ahead, so its last candidates may still be waiting here.
     if (num_exchange_routes > 0u) {
-        while (num_forwarded < iter) {
+        while (num_forwarded < iter * kOwnSlots) {
             pump();
         }
         *cand_ready = 0;

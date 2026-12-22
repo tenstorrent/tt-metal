@@ -116,6 +116,24 @@ inline void publish_input(uint32_t cb_input_id, uint32_t k_tiles) {
 // column shard `shard_id` is shard s * col_shards + shard_id, so a weight with few column shards
 // still covers every DRAM bank. They are read back to back into the slot, which is the same
 // row-major [K, cols] slice a single shard holds.
+// FE_SLICE (one row, persistent, TP16 shapes): group g computes I-tile g of every expert rather than whole experts --
+// its producer p's j-th expert is real hit j * num_producers + p -- so a group's gate_up reads are column shard g of
+// every expert, which the host stores on the group's own banks: K-piece k of column c is storage shard
+// kSliceBanks[3c + k % 3] + 12 (k / 3) (12 banks, 3 a column, 2 shards a bank). The default table is the plain
+// k * 4 + c.
+#ifndef FE_SLICE_BANKS
+#define FE_SLICE_BANKS 0, 4, 8, 1, 5, 9, 2, 6, 10, 3, 7, 11
+#endif
+constexpr uint32_t kSliceBanks[] = {FE_SLICE_BANKS};
+FORCE_INLINE uint32_t fe_slice_shard(uint32_t k, uint32_t col) {
+    return kSliceBanks[3u * col + k % 3u] + 12u * (k / 3u);
+}
+#ifdef FE_SLICE
+constexpr bool kFeSlice = true;
+#else
+constexpr bool kFeSlice = false;
+#endif
+
 template <typename WeightArgs>
 inline void fetch_weight_one(
     const Noc& noc,
@@ -131,7 +149,9 @@ inline void fetch_weight_one(
     uint32_t k_shards = 1,
     uint32_t col_shards = 0,
     uint32_t k_shard_first = 0,
-    bool reverse_pieces = false) {
+    bool reverse_pieces = false,
+    uint32_t rotate_pieces = 0,
+    bool slice_banks = false) {
     const uint32_t pieces = reserve_tiles < slice_tiles ? slice_tiles / reserve_tiles : 1u;
     const uint32_t piece_bytes = slice_tiles / pieces * tile_bytes;
     const uint32_t k_shard_bytes = slice_tiles / k_shards * tile_bytes;
@@ -160,7 +180,11 @@ inline void fetch_weight_one(
         if (pad) {
             return;
         }
-        const uint32_t p = reverse_pieces ? pieces - 1u - slot_p : slot_p;
+#ifdef FE_DEBUG_NO_WEIGHT_READS
+        return;
+#endif
+        // Delivered in reverse, or rotated: slot slot_p holds piece (slot_p + rotate_pieces) % pieces.
+        const uint32_t p = ((reverse_pieces ? pieces - 1u - slot_p : slot_p) + rotate_pieces) % pieces;
         const uint32_t piece_end = (p + 1u) * piece_bytes;
         for (uint32_t b = p * piece_bytes; b < piece_end;) {
             const uint32_t k_shard = b / k_shard_bytes;
@@ -170,7 +194,9 @@ inline void fetch_weight_one(
                 w_shard,
                 CoreLocalMem<uint32_t>(dst),
                 len,
-                {.shard_id = (k_shard_first + k_shard) * col_shards + shard_id, .offset_bytes = offset},
+                {.shard_id = slice_banks ? fe_slice_shard(k_shard_first + k_shard, shard_id)
+                                         : (k_shard_first + k_shard) * col_shards + shard_id,
+                 .offset_bytes = offset},
                 {.offset_bytes = b - p * piece_bytes},
                 {.trid = trid});
             b += len;
@@ -189,14 +215,20 @@ inline void fetch_weight_one(
         if (p + 1u < pieces) {
             // Room for the unpushed piece p plus piece p + 1, which lands one reserve past the write
             // pointer -- wrapped, since the CB is a whole number of reserves.
-            cb_weights.reserve_back(2u * reserve_tiles);
+            {
+                DeviceZoneScopedN("FE_GU_ROOM");
+                cb_weights.reserve_back(2u * reserve_tiles);
+            }
             uint32_t next = cb_weights.get_write_ptr() + reserve_bytes;
             if (next >= cb_iface.fifo_limit) {
                 next -= cb_iface.fifo_size;
             }
             issue_piece(p + 1u, next, kPieceTrid[(p + 1u) % 2u]);
         }
-        noc.async_read_barrier<NocOptions::TXN_ID>({.trid = kPieceTrid[p % 2u]});
+        {
+            DeviceZoneScopedN("FE_GU_LAND");
+            noc.async_read_barrier<NocOptions::TXN_ID>({.trid = kPieceTrid[p % 2u]});
+        }
         cb_weights.push_back(reserve_tiles);
     }
     noc_async_read_set_trid(0, noc.get_noc_id());
@@ -982,20 +1014,27 @@ inline void run_reader_loop(
             // expert's pieces in K order once all are in, so its activation does not depend on its group.
             const bool group_reverse = kSplit > 1u && (expert_group & 1u) != 0u;
 #if FE_GROUP_EXPERTS > 1
-            CoreLocalMem<volatile uint32_t> hit_ids(CircularBuffer(cb_bcast_id).get_write_ptr());
             // The read order no longer reaches the bits (the compute chains the pieces in K order once all are in),
-            // so the bank stagger goes by the group again: half the groups read in reverse, every round.
-            (void)hit_ids;
-            auto reverse_of = [&](uint32_t) { return group_reverse; };
+            // so it is free for the banks: piece k of I-tile c is storage shard k * col_shards + c, and a producer
+            // and its partner read the same banks for their two halves, as does every group. Rotating the order by
+            // the group and the half (and the expert) puts each step's reads on all the banks rather than a few.
+            // The compute learns the rotation from kFeHdrPieceFlags: 4 bits an expert.
+            const uint32_t my_pieces = gate_up_slice_tiles / kSplit / gate_up_reserve_tiles;
+            auto reverse_of = [&](uint32_t) { return false; };
+            auto rotate_of = [&](uint32_t j) -> uint32_t {
+                return my_pieces > 1u ? (expert_group + (routed_partner ? 1u : 0u) + j) % my_pieces : 0u;
+            };
+            (void)group_reverse;
             if (swiglu_core || routed_partner) {
                 uint32_t flags = 0;
                 for (uint32_t j = 0; j < my_experts; ++j) {
-                    flags |= (reverse_of(j) ? 1u : 0u) << j;
+                    flags |= rotate_of(j) << (4u * j);
                 }
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_HDR_ADDR)[kFeHdrPieceFlags] = flags;
             }
 #else
             auto reverse_of = [&](uint32_t) { return group_reverse; };
+            auto rotate_of = [&](uint32_t) -> uint32_t { return 0u; };
 #endif
             for (uint32_t j = 0; j < my_experts; ++j) {
                 const bool reverse_pieces = reverse_of(j);
@@ -1004,34 +1043,38 @@ inline void run_reader_loop(
                         noc,
                         cb_bcast_id,
                         cb_weights_id,
-                        hit_of(j),
+                        kFeSlice ? j * num_producers + local_idx : hit_of(j),
                         gate_up_slice_tiles / kSplit,
                         gate_up_reserve_tiles,
                         gate_up_tile_bytes,
-                        local_idx * i_shards_per_core + s,
+                        kFeSlice ? expert_group : local_idx * i_shards_per_core + s,
                         gate_up_args,
                         ct_gu_addr_base,
                         gate_up_k_shards / kSplit,
                         gate_up_col_shards,
                         0,
-                        reverse_pieces);
+                        reverse_pieces,
+                        rotate_of(j),
+                        kFeSlice);
                 }
                 if (routed_partner) {
                     fetch_weight_one(
                         noc,
                         cb_bcast_id,
                         cb_weights_id,
-                        hit_of(j),
+                        kFeSlice ? j * num_producers + (local_idx - half) : hit_of(j),
                         gate_up_slice_tiles / kSplit,
                         gate_up_reserve_tiles,
                         gate_up_tile_bytes,
-                        local_idx - half,
+                        kFeSlice ? expert_group : local_idx - half,
                         gate_up_args,
                         ct_gu_addr_base,
                         gate_up_k_shards / kSplit,
                         gate_up_col_shards,
                         gate_up_k_shards / kSplit,
-                        reverse_pieces);
+                        reverse_pieces,
+                        rotate_of(j),
+                        kFeSlice);
                 }
             }
             if (shared_core && swiglu_core) {
@@ -1059,6 +1102,44 @@ inline void run_reader_loop(
                 down_args,
                 ct_down_addr_base);
         };
+        // FE_SLICE: entry e's row tile p is real hit (e % my_experts) * num_producers + p's row tile expert_group of
+        // the same H-slice shard, so an entry is i_tiles reads of a tile row each.
+        auto fetch_down_slice_entry = [&](uint32_t e, uint32_t dst, uint32_t trid) {
+#if defined(FE_PERSISTENT)
+            CircularBuffer cb_ids(cb_bcast_id);
+            CoreLocalMem<volatile uint32_t> ids(cb_ids.get_write_ptr());
+            const uint32_t row_tiles = down_slice_tiles / i_tiles;
+            const uint32_t row_bytes = row_tiles * down_tile_bytes;
+            for (uint32_t p = 0; p < i_tiles; ++p) {
+                const auto w = TensorAccessor(down_args, ids[ct_down_addr_base + (e % my_experts) * num_producers + p]);
+                ShardView w_shard(w);
+#ifndef FE_DEBUG_NO_WEIGHT_READS
+                // trid 0 (the hub's early reads, landed by a plain barrier): untagged -- id 0's outstanding count
+                // also carries the hub's gather traffic, so the TXN_ID path's wait for free ids need never end.
+                if (trid == 0u) {
+                    noc.async_read(
+                        w_shard,
+                        CoreLocalMem<uint32_t>(dst + p * row_bytes),
+                        row_bytes,
+                        {.shard_id = down_local * shards_per_core + e / my_experts,
+                         .offset_bytes = expert_group * row_bytes},
+                        {.offset_bytes = 0});
+                } else {
+                    noc.async_read<NocOptions::TXN_ID>(
+                        w_shard,
+                        CoreLocalMem<uint32_t>(dst + p * row_bytes),
+                        row_bytes,
+                        {.shard_id = down_local * shards_per_core + e / my_experts,
+                         .offset_bytes = expert_group * row_bytes},
+                        {.offset_bytes = 0},
+                        {.trid = trid});
+                }
+#endif
+            }
+#else
+            (void)e, (void)dst, (void)trid;
+#endif
+        };
         // Several experts: the entries a slice at a time (my_experts reads), two slices in flight on alternating
         // transaction ids, so a core's 5 * my_experts small reads are not as many serialized round trips.
         auto fetch_down_batched = [&](uint32_t first, uint32_t end) {
@@ -1070,6 +1151,14 @@ inline void run_reader_loop(
             constexpr uint32_t kTrid[2] = {1u, 2u};
             auto issue = [&](uint32_t e0, uint32_t ne, uint32_t dst, uint32_t trid) {
                 for (uint32_t e = e0; e < e0 + ne; ++e) {
+                    if constexpr (kFeSlice) {
+                        fetch_down_slice_entry(e, dst, trid);
+                        dst += entry_bytes;
+                        if (dst >= cb_iface.fifo_limit) {
+                            dst -= cb_iface.fifo_size;
+                        }
+                        continue;
+                    }
 #if defined(FE_PERSISTENT)
                     const uint32_t w_addr = ids[ct_down_addr_base + hit_of(e % my_experts)];
                     constexpr bool pad = false;
@@ -1094,7 +1183,11 @@ inline void run_reader_loop(
                     }
                 }
             };
-            const uint32_t chunk = my_experts;
+            // As many entries a chunk as two chunks fit in the CB (a whole prefetch, typically): a core's down
+            // shards sit on consecutive banks, and every core steps through them in the same order, so a chunk of
+            // one slice (my_experts reads, one bank) at a time leaves most banks idle.
+            const uint32_t fit = cb_iface.fifo_size / (2u * entry_bytes);
+            const uint32_t chunk = fit > my_experts ? fit : my_experts;
             auto count = [&](uint32_t e0) { return end - e0 < chunk ? end - e0 : chunk; };
             if (first >= end) {
                 return;
@@ -1148,6 +1241,14 @@ inline void run_reader_loop(
                 cb_dw.reserve_back(n * down_reserve_tiles);
                 uint32_t dst = cb_dw.get_write_ptr();
                 for (uint32_t e = 0; e < n; ++e) {
+                    if constexpr (kFeSlice) {
+                        fetch_down_slice_entry(e, dst, 0u);
+                        dst += down_reserve_tiles * down_tile_bytes;
+                        if (dst >= cb_iface.fifo_limit) {
+                            dst -= cb_iface.fifo_size;
+                        }
+                        continue;
+                    }
 #if defined(FE_PERSISTENT)
                     const uint32_t w_addr = ids[ct_down_addr_base + hit_of(e % my_experts)];
                     constexpr bool pad = false;

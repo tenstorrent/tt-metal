@@ -192,6 +192,11 @@ FORCE_INLINE uint32_t f32_to_bf16_bits(float v) {
 }  // namespace
 
 void kernel_main() {
+#if defined(FE_IDS_LINKED) && defined(FE_PERSISTENT)
+    constexpr bool kIdsLinked = true;
+#else
+    constexpr bool kIdsLinked = false;
+#endif
     constexpr uint32_t num_weights = get_compile_time_arg_val(0);
     constexpr uint32_t num_active = get_compile_time_arg_val(1);
     // FE_SHARED_SLOT (serial path with a shared expert): the always-active shared expert runs as one more expert, id
@@ -418,6 +423,8 @@ void kernel_main() {
         // tokens stay distinguishable purely through their weight column (which is zero for the tokens
         // that did not select the expert).
         uint32_t n = 0;
+        bool compacted = false;  // FE_MERGE_FAST1: the one-row merge already compacted the hits
+        (void)compacted;
         // A `num_weights`-bit bitmap does the dedup and the ascending sort in one pass: setting a
         // bit per selected id collapses duplicates, and walking the words in order then yields the
         // union already sorted, without ever comparing ids against each other.
@@ -470,8 +477,26 @@ void kernel_main() {
                     const uint32_t live_rows = request_rows != 0u && request_rows < batch ? request_rows : batch;
                     uint32_t merged = 0;  // slots of the current half merged so far
                     uint32_t merged_mask = 0;
-                    while (merged < num_router_cores) {
+#if defined(FE_CAND_ACTIVE)
+                    // Only the first FE_CAND_ACTIVE slots can hold a pick; the rest are padding's.
+                    constexpr uint32_t merge_slots = FE_CAND_ACTIVE;
+#else
+                    constexpr uint32_t merge_slots = num_router_cores;
+#endif
+                    while (merged < merge_slots) {
                         invalidate_l1_cache();
+#if defined(FE_CAND_FLAG)
+                        // FE_CAND_FLAG: a slot is whole once its own flag word is bumped (after its write landed).
+                        uint32_t fresh = 0;
+                        for (uint32_t c = 0; c < merge_slots; ++c) {
+                            if (((merged_mask >> c) & 1u) == 0u && half_cur[c * slot_words + FE_CAND_FLAG] != 0u) {
+                                fresh |= 1u << c;
+                            }
+                        }
+                        (void)sem_cand;
+                        (void)counted_before;
+                        (void)all_sets;
+#else
                         const uint32_t counted = *sem_cand - counted_before;
                         uint32_t tagged_mask = 0;
                         uint32_t tagged = 0;
@@ -489,9 +514,13 @@ void kernel_main() {
                             continue;
                         }
                         uint32_t fresh = tagged_mask & ~merged_mask;
+#endif
                         while (fresh != 0u) {
                             const uint32_t c = static_cast<uint32_t>(__builtin_ctz(fresh));
                             fresh &= fresh - 1u;
+#if defined(FE_CAND_LOG)
+                            DeviceTimestampedData("CAND_SLOT", c);
+#endif
                             const uint32_t base = c * slot_words;
                             // Each row's slot list is best first, so its candidates enter the running top_k (an
                             // insertion) only while they beat the running worst: a slot costs a compare or two per
@@ -534,27 +563,66 @@ void kernel_main() {
                     const uint32_t row_k = layer_k != 0u && layer_k < top_k ? layer_k : top_k;
                     // The other rows of a request of fewer rows than the block hold no token, so they select
                     // nothing -- the union is the request's rows' alone.
-                    for (uint32_t b = 0; b < batch; ++b) {
+#if defined(FE_MERGE_FAST1)
+                    if constexpr (batch == 1u && top_k <= num_routed_slots) {
+                        // One row: its picks are distinct, so the union is the row's ids -- sorted ascending here (an
+                        // insertion sort of top_k) with their ranks, in place of the bitmap pass and its compaction.
+                        uint32_t hit[top_k > 0u ? top_k : 1u];
                         for (uint32_t j = 0; j < top_k; ++j) {
-                            if (b >= live_rows) {
-                                router_score_bits[b * top_k + j] = 0u;
-                                sel_ids[b * top_k + j] = static_cast<uint16_t>(num_weights);
-                                continue;
-                            }
-                            const uint16_t e = static_cast<uint16_t>(run_id[b * top_k + j]);
-                            router_score_bits[b * top_k + j] = run_score[b * top_k + j];
+                            const uint32_t e = run_id[j];
+                            router_score_bits[j] = run_score[j];
                             if (j < row_k && e < num_weights) {
-                                sel_ids[b * top_k + j] = e;
-                                bitmap[e >> 5] |= 1u << (e & 31u);
+                                sel_ids[j] = static_cast<uint16_t>(e);
+                                uint32_t p = n;
+                                while (p > 0u && hit[p - 1u] > e) {
+                                    hit[p] = hit[p - 1u];
+                                    --p;
+                                }
+                                hit[p] = e;
+                                ++n;
                             } else {
-                                sel_ids[b * top_k + j] = static_cast<uint16_t>(num_weights);
+                                sel_ids[j] = static_cast<uint16_t>(num_weights);
                             }
                         }
-                    }
+#if defined(FE_PERSISTENT)
+                        CoreLocalMem<volatile uint32_t> fast_addrs(routing_l1 + addr_table_offset);
+#endif
+                        for (uint32_t i = 0; i < n; ++i) {
+                            const uint32_t e = hit[i];
+                            ids[i] = e;
+                            rank[e] = static_cast<uint16_t>(i);
+#if defined(FE_PERSISTENT)
+                            ids[kHitGateUpAddrs + i] = fast_addrs[e];
+                            ids[kHitDownAddrs + i] = fast_addrs[num_weights + e];
+#endif
+                        }
+                        compacted = true;
+                    } else
+#endif
+                        for (uint32_t b = 0; b < batch; ++b) {
+                            for (uint32_t j = 0; j < top_k; ++j) {
+                                if (b >= live_rows) {
+                                    router_score_bits[b * top_k + j] = 0u;
+                                    sel_ids[b * top_k + j] = static_cast<uint16_t>(num_weights);
+                                    continue;
+                                }
+                                const uint16_t e = static_cast<uint16_t>(run_id[b * top_k + j]);
+                                router_score_bits[b * top_k + j] = run_score[b * top_k + j];
+                                if (j < row_k && e < num_weights) {
+                                    sel_ids[b * top_k + j] = e;
+                                    bitmap[e >> 5] |= 1u << (e & 31u);
+                                } else {
+                                    sel_ids[b * top_k + j] = static_cast<uint16_t>(num_weights);
+                                }
+                            }
+                        }
                     // This requester's set is written next for its next row, which every chip's partials of this
                     // one have to be back for.
                     for (uint32_t c = 0; c < num_router_cores; ++c) {
                         half_cur[c * slot_words] = 0u;
+#if defined(FE_CAND_FLAG)
+                        half_cur[c * slot_words + FE_CAND_FLAG] = 0u;
+#endif
                     }
                 }
 #else
@@ -686,7 +754,7 @@ void kernel_main() {
                     }
                 }
             }
-            {
+            if (!compacted) {
                 DeviceZoneScopedN("FE_ROUTE_COMPACT");
                 for (uint32_t w = 0; w < bitmap_words; ++w) {
                     uint32_t word = bitmap[w];
@@ -794,7 +862,8 @@ void kernel_main() {
 #endif
 #if defined(FE_PERSISTENT)
             CoreLocalMem<volatile uint32_t> layer_addrs(routing_l1 + addr_table_offset);
-            for (uint32_t i = 0; i < num_active; ++i) {
+            // FE_MERGE_FAST1 wrote the hits' addresses with them; the padding slots (expert 0) still need theirs.
+            for (uint32_t i = compacted ? n : 0u; i < num_active; ++i) {
                 ids[kHitGateUpAddrs + i] = layer_addrs[ids[i]];
                 ids[kHitDownAddrs + i] = layer_addrs[num_weights + ids[i]];
             }
@@ -832,13 +901,45 @@ void kernel_main() {
                      .noc_x_end = mcast_end_x,
                      .noc_y_end = mcast_end_y,
                      .addr = FE_HDR_ADDR + kFeHdrHits * 4u},
-                    /*linked=*/false);
+                    /*linked=*/kIdsLinked);
             }
 #endif
 #endif
 
             // ---- 2. Broadcast the ids to all other cores' L1 (same cb_bcast address). ----
             fe_store_fence();
+#if defined(FE_PERSISTENT)
+            // The persistent op's grid reads only the hits, their weights and their addresses: the page's first
+            // num_active words and its tail past the num_weights ids, not the ids in between.
+            {
+                constexpr uint32_t head_bytes = num_active * 4u;
+                constexpr uint32_t tail_offset = num_weights * 4u;
+                noc.async_write_multicast(
+                    CoreLocalMem<uint32_t>(bcast_l1),
+                    MulticastEndpoint{},
+                    head_bytes,
+                    num_dests,
+                    {.offset_bytes = 0},
+                    {.noc_x_start = mcast_start_x,
+                     .noc_y_start = mcast_start_y,
+                     .noc_x_end = mcast_end_x,
+                     .noc_y_end = mcast_end_y,
+                     .addr = bcast_l1},
+                    /*linked=*/kIdsLinked);
+                noc.async_write_multicast(
+                    CoreLocalMem<uint32_t>(bcast_l1 + tail_offset),
+                    MulticastEndpoint{},
+                    bcast_page_bytes - tail_offset,
+                    num_dests,
+                    {.offset_bytes = 0},
+                    {.noc_x_start = mcast_start_x,
+                     .noc_y_start = mcast_start_y,
+                     .noc_x_end = mcast_end_x,
+                     .noc_y_end = mcast_end_y,
+                     .addr = bcast_l1 + tail_offset},
+                    /*linked=*/kIdsLinked);
+            }
+#else
             noc.async_write_multicast(
                 CoreLocalMem<uint32_t>(bcast_l1),
                 MulticastEndpoint{},
@@ -851,12 +952,20 @@ void kernel_main() {
                  .noc_y_end = mcast_end_y,
                  .addr = bcast_l1},
                 /*linked=*/false);
-            noc.async_write_barrier();
+#endif
+            // FE_IDS_LINKED: the multicasts above are linked, so the semaphore's (the same rectangle, next on the NoC)
+            // lands after them without waiting here for their acks.
+            if constexpr (!kIdsLinked) {
+                noc.async_write_barrier();
+            }
 
             // ---- 3. Signal the other cores via the expert-ids-ready semaphore. ----
             Semaphore<> sem(sem_id);
             sem.set(iter + 1u);
             sem.set_multicast(noc, mcast_start_x, mcast_start_y, mcast_end_x, mcast_end_y, num_dests, /*linked=*/false);
+            if constexpr (kIdsLinked) {
+                noc.async_write_barrier();
+            }
         }
 #if defined(FE_ROUTE_STAGE) && FE_GROUP_EXPERTS > 1
         // Several rows: the weights (soft-float, several us for all the rows) come after the ids, which start the
@@ -970,6 +1079,9 @@ void kernel_main() {
         auto* slots = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(FE_CAND_ADDR);
         for (uint32_t c = 0; c < FE_NUM_REQUESTERS * num_router_cores; ++c) {
             slots[c * (router_cand_slot_bytes / 4u)] = 0u;
+#if defined(FE_CAND_FLAG)
+            slots[c * (router_cand_slot_bytes / 4u) + FE_CAND_FLAG] = 0u;
+#endif
         }
     };
     clear_cand_tags();
