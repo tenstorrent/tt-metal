@@ -90,7 +90,7 @@ def table(monkeypatch):
 
 
 def _pool_location(base, n_global, ordinal, block, chunk_in_chip):
-    """Bank and address of a pool row's 32-row chunk: chunks of one chip dealt round-robin over the banks."""
+    """Bank and address of a pool row's 32-row chunk."""
     index = (block * n_global + ordinal) * LOCAL_BLOCKS + chunk_in_chip
     return ((index % BANKS) << 32) | (base + index // BANKS * 4352)
 

@@ -36,7 +36,7 @@ MEDIA_KEY_BYTES = 32
 _REF_COUNT = struct.Struct("<I")
 _MEDIA_REF = struct.Struct(f"<III{MEDIA_KEY_BYTES}s")
 REF_BYTES = _MEDIA_REF.size
-# Block table entry of a logical block the slot does not hold; the device reads its trash block.
+# Unheld logical block; reads the trash block.
 UNMAPPED_BLOCK = -1
 
 

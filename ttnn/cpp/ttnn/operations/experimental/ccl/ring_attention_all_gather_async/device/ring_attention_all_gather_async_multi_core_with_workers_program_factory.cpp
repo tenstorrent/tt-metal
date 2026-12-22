@@ -1088,7 +1088,7 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
         }
     }
 
-    // Paged KV: one CB holds the slot's page-table row on every sender core.
+    // Paged KV: page-table row CB on sender cores.
     const bool paged_kv = page_table.has_value();
     TT_FATAL(!paged_kv || has_slot_metadata, "a paged KV gather reads its slot from slot_id metadata");
     const uint32_t page_table_cb_index = tt::CB::c_in5;
@@ -1261,7 +1261,7 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
     sender_reader_backward_kernel.compile_time_args =
         make_reader_compile_time_args(sender_backward_cb_index, kBackwardDirection);
     sender_reader_backward_kernel.common_runtime_args = {ring_index, num_targets_forward, num_targets_backward};
-    // Paged KV: block rows in tiles (0 = unpaged), pool blocks and the row's CB.
+    // Paged KV: block rows, pool blocks, row CB.
     for (auto* reader_kernel : {&sender_reader_forward_kernel, &sender_reader_backward_kernel}) {
         reader_kernel->named_compile_time_args = {
             {"paged_kv_block_t",
@@ -1334,7 +1334,7 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             const uint32_t full_batch_head_size = input_tensor_shape[kBatchDimension] * num_heads;
 
             const uint32_t input_tensor_Wt = input_tensor_shape[kWidthDimension] / tt::constants::TILE_WIDTH;
-            // A paged input's height is the slot's logical extent: max_blocks pool blocks.
+            // Paged input height: max_blocks pool blocks.
             const uint32_t input_tensor_Ht = input_tensor_shape[kSequenceDimension] / tt::constants::TILE_HEIGHT *
                                              (paged_kv ? page_table->logical_shape()[-1] : 1u);
             const uint32_t output_tensor_Wt = output_tensor_shape[kWidthDimension] / tt::constants::TILE_WIDTH;
@@ -1381,7 +1381,7 @@ void ring_attention_all_gather_async_multi_core_with_workers_helper(
             tensor_descriptor_args.push_back(valid_pages_per_batch_head);  // 6 == valid_pages_per_batch_head
             tensor_descriptor_args.push_back(placement.link);              // 7 == worker_link
             if (has_metadata) {
-                // 8 == input_cache_batch_extent: the logical (slot, layer) extent when paged.
+                // 8 == input_cache_batch_extent (logical when paged)
                 tensor_descriptor_args.push_back(
                     paged_kv ? page_table->logical_shape()[0] * kv_cache_num_layers
                              : input_tensor_shape[kBatchDimension]);

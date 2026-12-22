@@ -319,7 +319,7 @@ def build_window_kv_chunk_table(
     specs = [(f"{which}_h{h}", h, False, getattr(kv, which)) for which in ("k", "v") for h in range(cols)]
     specs += [(f"{which}_window_h{h}", h, True, getattr(rings, which)) for which in ("k", "v") for h in range(cols)]
     names = [_stable_config_name(i, len(specs)) for i in range(len(specs))]
-    # Paged: N backing slots after the R request slots, W blocks each.
+    # Paged: backing slots follow the request slots.
     backing = kv.pool_blocks // (kv.max_seq_len // kv.block_tokens) if kv.paged else 0
     configs = {}
     for name, (_, _, is_ring, _) in zip(names, specs):
@@ -371,7 +371,7 @@ def build_window_kv_chunk_table(
             n_global = len(global_layers)
             for layer, ordinal in global_layers:
                 if kv.paged:
-                    # Request slot rows sit on the trash block; the period is one block.
+                    # Request slot rows sit on the trash block.
                     first = (kv.pool_blocks * n_global + ordinal) * blocks
                     stride = 0
                 else:
@@ -388,7 +388,7 @@ def build_window_kv_chunk_table(
                 )
         if is_ring or not kv.paged:
             continue
-        # Backing slot k, page j: pool block k * W + j, the next block n_global batches on.
+        # Pool block k*W+j holds backing slot k's page j.
         group = rows * local_blocks
         n_global = len(global_layers)
         width = kv.max_seq_len // kv.block_tokens

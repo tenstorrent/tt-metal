@@ -64,8 +64,7 @@ class ErgoPrefillAdapter(PrefillModelAdapter):
         return Path(os.environ.get("PREFILL_TTNN_CACHE", self.ttnn_cache_default))
 
     def allocate_kv_cache(self, *, mesh_device, hf_config, params: PrefillRunParams) -> KvCaches:
-        """Global layers at full depth (a block pool of ``kv_pool_slots`` backing slots when set), local layers in
-        two-chunk circular slabs, plus their decode-format rings."""
+        """Global layers at full depth or paged, local slabs, plus rings."""
         from models.demos.ergo_d_p.tt.kv_migration import allocate_window_rings
         from models.demos.gpt_oss_d_p.tt.attention import allocate_kv_cache
 

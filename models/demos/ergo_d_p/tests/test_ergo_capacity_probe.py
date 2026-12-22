@@ -135,8 +135,7 @@ def _free(kv) -> None:
 
 
 def _chunk(runtime, window, start, end, slot, kv, skip_lm_head=True, **request):
-    """One chunk of ``window`` (natural order, padded to the chunk) at ``start``, rotated as the H2D connector does;
-    ``request`` carries the runner's per-request arguments (a paged pool's ``block_table_row``)."""
+    """One chunk of ``window`` (natural order, padded to the chunk) at ``start``, rotated as the H2D connector does."""
     window = window + [0] * (CHUNK_SIZE - len(window))
     inp = runtime.make_chunk_input(rotate_chunk_tokens(window, start, MESH_SHAPE[0]))
     return runtime.prefill_chunk(

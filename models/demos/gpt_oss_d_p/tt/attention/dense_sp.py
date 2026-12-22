@@ -79,8 +79,7 @@ def dense_sp_attention(
                       wraps its local slab addressing (chunk group g in slab g mod n_slabs, slab count
                       derived on-device from the cache/Q geometry). False on full layers / unbounded
                       caches. kv_actual and logical_n stay TRUE ABSOLUTE lengths either way.
-    page_table        int32 [slots, max_blocks] device table: cache_k / cache_v are block pools and slot s
-                      reads logical block b from pool block page_table[s][b] (device-scalar slot only)
+    page_table        int32 [slots, max_blocks] table over block pools
     -> out            [1, n_q_local, chunk_local, head_dim]  block-cyclic over the chunk
     """
     assert cache_k.dtype == ttnn.bfloat8_b and cache_v.dtype == ttnn.bfloat8_b, (

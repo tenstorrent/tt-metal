@@ -59,13 +59,13 @@ KV_HEADS = 8
 SLOTS = 2
 LAYERS = 2
 CHUNKS = 4
-# Exact equality is expected: both reads see the same bytes in the same order.
+# Both reads see the same bytes.
 PAGED_PCC = 0.99999
 DOCUMENT_TOKENS = 100_000
 
 
 def _table(kind: str) -> torch.Tensor:
-    """[SLOTS, CHUNKS] int32 page table over SLOTS * CHUNKS blocks; the trash block is the pool's last."""
+    """[SLOTS, CHUNKS] int32 page table of ``kind``."""
     blocks = torch.arange(SLOTS * CHUNKS, dtype=torch.int32)
     if kind == "shuffled":
         blocks = blocks[torch.randperm(SLOTS * CHUNKS, generator=torch.Generator().manual_seed(7))]
@@ -73,7 +73,7 @@ def _table(kind: str) -> torch.Tensor:
 
 
 class PagedRing:
-    """An unpaged cache and a block pool holding the same chunks, and the ring SDPA over either."""
+    """Unpaged cache and block pool with equal chunks."""
 
     def __init__(self, mesh_device, table: torch.Tensor):
         self.mesh_device = mesh_device
@@ -102,7 +102,7 @@ class PagedRing:
         )
 
     def shard(self, x: torch.Tensor) -> ttnn.Tensor:
-        """[1, heads, CHUNK_SIZE, HEAD_DIM] with the sequence over the SP rows and heads over the TP columns."""
+        """Shard sequence over SP rows, heads over TP."""
         return ttnn.from_torch(
             x,
             device=self.mesh_device,
@@ -113,7 +113,7 @@ class PagedRing:
         )
 
     def write_chunk(self, slot: int, chunk: int) -> None:
-        """Random K/V for every layer of one chunk into the cache and into the slot's block of the pool."""
+        """Write random K/V of one chunk to both."""
         for layer in range(LAYERS):
             k, v = (torch.randn(1, KV_HEADS, CHUNK_SIZE, HEAD_DIM) for _ in range(2))
             for cache, slot_idx, start in (
@@ -176,7 +176,7 @@ def _check(name: str, unpaged: torch.Tensor, paged: torch.Tensor) -> None:
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
 @pytest.mark.parametrize("table_kind", ["identity", "shuffled"])
 def test_ring_joint_paged_matches_unpaged(mesh_device, device_params, table_kind):
-    """Every chunk of two slots, every layer: the paged ring SDPA output equals the unpaged one."""
+    """Paged ring SDPA equals unpaged on every chunk."""
     torch.manual_seed(0)
     ring = PagedRing(mesh_device, _table(table_kind))
     for chunk in range(CHUNKS):
@@ -195,8 +195,7 @@ def test_ring_joint_paged_matches_unpaged(mesh_device, device_params, table_kind
 @pytest.mark.parametrize("mesh_device", [MESH_SHAPE], indirect=True)
 @pytest.mark.parametrize("device_params", [{**DEVICE_PARAMS, "trace_region_size": TRACE_REGION_SIZE}], indirect=True)
 def test_ring_joint_paged_trace_replay(mesh_device, device_params):
-    """One captured paged read replays against a rewritten page table: with the slots' rows swapped, slot s reads
-    slot 1 - s's blocks, so the replay must equal the unpaged read of slot 1 - s."""
+    """A traced paged read follows a rewritten page table."""
     torch.manual_seed(0)
     table = _table("shuffled")
     ring = PagedRing(mesh_device, table)
@@ -231,7 +230,7 @@ def test_ring_joint_paged_trace_replay(mesh_device, device_params):
 @pytest.mark.parametrize("device_params", [DEVICE_PARAMS], indirect=True)
 @pytest.mark.timeout(3000)
 def test_full_model_paged_matches_unpaged_100k(mesh_device, device_params):
-    """A 100K-token document through all layers: paged global layers give the unpaged last-position logits."""
+    """Paged 100K prefill gives the unpaged last logits."""
     config = ErgoConfig.from_model_dir(MODEL_DIR)
     ids = torch.tensor(json.loads(TTFT_DOC.read_text())["ids"][:DOCUMENT_TOKENS])
     assert ids.numel() == DOCUMENT_TOKENS, f"document has only {ids.numel()} tokens"
@@ -269,7 +268,7 @@ def test_full_model_paged_matches_unpaged_100k(mesh_device, device_params):
     assert int(result.argmax()) == int(reference.argmax()), "paged top-1 differs from unpaged"
 
 
-# Layers 0-7: global layers 3 and 7, so local layers 4-6 see a paged global layer's output.
+# Global layers 3 and 7 feed local 4-6.
 PARTIAL_LAYERS = 8
 PARTIAL_BLOCKS = 3
 # tt-d-gen's P/D cut grid.
@@ -277,8 +276,7 @@ CUT_GRID = 64
 
 
 def _global_rows(cache, kv, positions, block_of) -> torch.Tensor:
-    """Each global layer's K or V at ``positions`` on every chip: [chip, layer, position, head_dim]; ``block_of``
-    maps a logical block to its batch block (the slot for an unpaged cache)."""
+    """Global layers' K or V rows at ``positions`` per chip."""
     rows, cols = MESH_SHAPE
     local = CHUNK_SIZE // rows
     n_global = sum(not sliding for sliding, _, _ in kv.layer_map)
@@ -301,7 +299,7 @@ def _global_rows(cache, kv, positions, block_of) -> torch.Tensor:
 @pytest.mark.parametrize("prompt_len", [1025, 5121, 6143], ids=["L1025", "L5121", "L6143"])
 @pytest.mark.timeout(3600)
 def test_partial_last_block_matches_unpaged(mesh_device, device_params, prompt_len):
-    """A prompt cut mid-block: global KV over [0, cut) byte-equal and window rings equal, paged vs unpaged."""
+    """A mid-block cut keeps paged KV equal to unpaged."""
     cut = (prompt_len - 1) // CUT_GRID * CUT_GRID
     tokens = json.loads(TTFT_DOC.read_text())["ids"][:cut]
     adapter = get_adapter("ergo_d_p")

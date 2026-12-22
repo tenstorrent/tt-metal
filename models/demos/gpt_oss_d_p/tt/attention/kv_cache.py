@@ -51,7 +51,7 @@ from models.demos.common.prefill.runners.kv_bank_alignment import (
 from models.demos.common.prefill.runners.migration import get_num_dram_banks
 from models.demos.deepseek_v3_d_p.tt.mla.utils import blockcyclic_positions
 
-# Tokens per reported KV slot unit: a pool of N blocks holds N * block / this many request-sized slots.
+# Tokens per reported KV slot unit.
 KV_SLOT_UNIT_TOKENS = 524_288
 
 
@@ -158,7 +158,7 @@ class GptOssKVCache(KvCaches):
     sliding_capacity: Optional[int] = None  # global tokens per sliding slot (whole chunk slabs)
     layer_map: Optional[List[Tuple[bool, int, int]]] = None  # per-layer (is_sliding, ordinal, n_type)
     bounded_sliding: bool = False
-    # --- paged full layers; None when pool_slots is 0 ---
+    # Paged full layers; None when pool_slots is 0.
     pool_blocks: Optional[int] = None  # mapped blocks; block pool_blocks is the trash block
     block_tokens: Optional[int] = None  # global tokens per block (one chunk)
     page_table: Optional[ttnn.Tensor] = None  # int32 [num_users, max_seq_len / block_tokens]
@@ -176,9 +176,7 @@ class GptOssKVCache(KvCaches):
         return self.pool_blocks * self.block_tokens / KV_SLOT_UNIT_TOKENS
 
     def bind_block(self, slot: int, start: int, row=None) -> int:
-        """Point the paged writes at the block holding ``start`` of ``slot``. ``row`` (the engine's block table row:
-        device block ids, negative past the blocks the slot holds) first replaces the slot's table row; then that
-        block must be mapped. Without a row (warm-up) an unmapped block writes the trash block. Returns the block."""
+        """Bind and return the block holding ``start`` of ``slot``."""
         assert start % self.block_tokens == 0, f"paged chunk start {start} is off the {self.block_tokens}-token grid"
         if row is not None:
             width = self.table_rows.shape[1]
@@ -259,8 +257,7 @@ def allocate_kv_cache(
         sliding_window: the sliding layers' window size (``hf_config.sliding_window``, 128 for gpt-oss).
         chunk_sizes: every prefill chunk size (tokens) this cache will be written with (required when
             bounded — the largest sizes the circular slabs, all must divide the capacity).
-        pool_slots: page the full layers over a pool of this many ``max_seq_len`` backing slots, in blocks of
-            the largest chunk size (bounded only). 0 => one full-length slot per user.
+        pool_slots: backing slots of the paged full-layer pool; 0 => unpaged.
     """
     sp = mesh_device.shape[sp_axis]
     # seq_local must be tile-aligned: the cache is TILE_LAYOUT and the DRAM NdShard is 32-token; also

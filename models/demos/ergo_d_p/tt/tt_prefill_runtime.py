@@ -131,8 +131,7 @@ class ErgoPrefillRuntime(TtPrefillRuntime):
         record_dev=None,
         block_table_row=None,
     ) -> Optional[ttnn.Tensor]:
-        """Prefill one chunk of ``slot_id`` covering real tokens ``[actual_start, actual_end)``; see the base. With a
-        paged pool, ``block_table_row`` is the engine's row for the slot (``GptOssKVCache.bind_block``)."""
+        """Prefill one chunk of ``slot_id`` covering real tokens ``[actual_start, actual_end)``; see the base."""
         assert d2h_service is None, "Ergo prefill acks layers through the host callback (PREFILL_LAYER_ACK_D2H=0)"
         chunk_size = chunk_size or self.config.default_chunk_size
         assert chunk_size == self.max_chunk_size, f"chunk_size {chunk_size} != the runtime's {self.max_chunk_size}"

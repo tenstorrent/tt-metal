@@ -76,7 +76,7 @@ struct PagedAddrGenerator {
     PagedAddrGenerator(const ReaderType& reader, const BlockMap& map, uint32_t logical_t) :
         reader(reader), map(map), logical_t(logical_t) {}
 
-    // Same contract as PaddedAddrGenerator::issue_reads; slice.d0 is ignored (the map holds the slot).
+    // As PaddedAddrGenerator::issue_reads; slice.d0 is ignored.
     void issue_reads(
         const Slice& slice,
         uint32_t end_seq_tile,

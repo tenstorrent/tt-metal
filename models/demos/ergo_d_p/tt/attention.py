@@ -210,7 +210,7 @@ class ErgoAttention:
             q, k = q_rot, k_rot
 
         circular = kv_cache.bounded_sliding and not self.is_global
-        # Paged global layers write the chunk whole into its block and read through the page table.
+        # Paged global layers use the block pool.
         paged = kv_cache.paged and self.is_global
         if kv_cache.bounded_sliding:
             _, layer, num_layers = kv_cache.layer_map[cache_layer]

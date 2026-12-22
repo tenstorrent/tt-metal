@@ -142,7 +142,7 @@ std::tuple<ttnn::Tensor, ttnn::Tensor, ttnn::Tensor> ring_joint_scaled_dot_produ
     // The per-chip padded length is a runtime quantity: one cached program serves every length up to the
     // gathered buffers' capacity. Supported feature set: validate_dynamic_local_n.
     bool dynamic_local_n = false,
-    // Paged KV: input K/V are block pools read through this int32 [slots, max_blocks] table (metadata path).
+    // Paged KV: block pool page table (metadata path).
     const std::optional<ttnn::Tensor>& page_table = std::nullopt);
 
 std::tuple<ttnn::Tensor, ttnn::Tensor> ring_mla(

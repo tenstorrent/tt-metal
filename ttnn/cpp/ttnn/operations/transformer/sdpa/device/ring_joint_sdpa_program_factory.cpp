@@ -2270,7 +2270,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         TensorAccessorArgs(has_logical_l_tensor ? tensor_args.logical_l_tensor->buffer() : nullptr)
             .append_to(reader_compile_time_args);
     }
-    // Paged KV: the page table's accessor follows the logical-length pair.
+    // Paged KV: page table accessor follows.
     if (tensor_args.has_page_table()) {
         TensorAccessorArgs(tensor_args.page_table->buffer()).append_to(reader_compile_time_args);
     }
@@ -2671,7 +2671,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         use_streaming_compute ? allocate_cb(signal_page_size, 1, tt::DataFormat::UInt16) : inactive_cb;
     // Reader-to-compute mailbox for the metadata-derived logical geometry.
     const uint32_t cb_kv_pad_derived = allocate_cb(64, 1, tt::DataFormat::UInt32);
-    // Paged KV: the slot's page-table row, read once by the reader.
+    // Paged KV: slot's page-table row, read once.
     const uint32_t page_table_stick_size =
         tensor_args.has_page_table() ? tensor_args.page_table->mesh_buffer().aligned_page_size() : 0;
     const uint32_t cb_page_table =
@@ -3363,7 +3363,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         if (tensor_args.has_kv_valid_end()) {
             reader_common_args.push_back(tensor_args.kv_valid_end->buffer());
         }
-        // Validation keeps paged KV off dynamic_local_n, whose word must stay last.
+        // Validation bars paged KV with dynamic_local_n.
         if (tensor_args.has_page_table()) {
             reader_common_args.push_back(tensor_args.page_table->buffer());
             reader_common_args.push_back(page_table_stick_size);
@@ -3441,7 +3441,7 @@ tt::tt_metal::ProgramDescriptor build_ring_joint_sdpa_program_descriptor(
         "k_row_Wt", input_tensor_k.padded_shape()[3] / tt::constants::TILE_WIDTH);
     reader_kernel.named_compile_time_args.emplace_back(
         "v_row_Wt", input_tensor_v.padded_shape()[3] / tt::constants::TILE_WIDTH);
-    // Paged KV: rows per block in tiles (0 = unpaged), pool blocks and the table row's CB.
+    // Paged KV: block rows, pool blocks, row CB.
     reader_kernel.named_compile_time_args.emplace_back(
         "paged_kv_block_t",
         tensor_args.has_page_table() ? tensor_args.kv_block_rows() / tt::constants::TILE_HEIGHT : 0u);

@@ -150,7 +150,7 @@ def _load_env_config(check_budget: bool = True) -> None:
     # positions of every request; the runner reads them from the metadata as the engine would send them.
     MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
     assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-    # Must match the runner's. With a paged pool, request slot s holds backing slot s's blocks.
+    # Must match the runner's.
     KV_BLOCK_TABLE_WORDS = MAX_SEQ_LEN // CHUNK_SIZE if int(os.environ.get("PREFILL_KV_POOL_SLOTS", 0)) else 0
     H2D_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS, MEDIA_MAX_REFS, KV_BLOCK_TABLE_WORDS)
     MEDIA = _parse_media(os.environ.get("PREFILL_PRODUCER_MEDIA", ""))

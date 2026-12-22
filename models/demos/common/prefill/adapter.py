@@ -93,7 +93,7 @@ class PrefillRunParams:
     mtp_decode_levels: int = 0
     # Chunks per forward, PREFILL_FORWARD_TOKENS_BUDGET // chunk_size.
     forward_chunks: int = 1
-    # Backing slots of max_seq_len tokens in the paged KV pool; 0 = one unpaged cache slot per user.
+    # Paged KV pool backing slots; 0 = unpaged.
     kv_pool_slots: int = 0
 
     @property
@@ -157,7 +157,7 @@ class PrefillModelAdapter(ABC):
     supports_mtp: bool = False
     # The runtime's prefill_forward / prefill_chunk take media_refs on the first rank (PREFILL_MEDIA_MAX_REFS > 0).
     supports_media: bool = False
-    # The runtime's prefill_chunk takes block_table_row and pages its KV over PREFILL_KV_POOL_SLOTS backing slots.
+    # prefill_chunk takes block_table_row (paged KV).
     supports_paged_kv: bool = False
     supports_tp_shard_kv: bool = False
     # Builds any missing TTNN weight-cache pieces from the HF checkpoint (PREFILL_HF_MODEL) at start-up.

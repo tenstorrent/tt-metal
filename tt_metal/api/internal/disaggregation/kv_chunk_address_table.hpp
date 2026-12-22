@@ -49,7 +49,7 @@ enum class KvChunkTensorType : uint8_t {
     Kv = 0,        // temporal::Dense — full KV / MLA latent over [0, prefix_len)
     Snapshot = 1,  // temporal::None  — fixed-size state keyed by the prefix_len it was snapshotted at
                    //                   (no sequence axis; SSM / KDA state)
-    Window = 2,    // ring of a slot's last max_sequence_length positions (sliding-window KV)
+    Window = 2,    // sliding-window ring of a slot's positions
 };
 
 // Configuration for constructing a KvChunkAddressTable.

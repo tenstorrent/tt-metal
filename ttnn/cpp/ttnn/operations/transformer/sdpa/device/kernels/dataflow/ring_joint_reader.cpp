@@ -378,7 +378,7 @@ void kernel_main() {
     constexpr auto logical_l_args = TensorAccessorArgs<logical_l_args_offset>();
     constexpr uint32_t post_logical_length_args_offset =
         has_logical_length_tensor ? logical_l_args.next_compile_time_args_offset() : post_meta_args_offset;
-    // Paged KV: local K/V are block pools read through the slot's page-table row.
+    // Paged KV: local K/V are block pools.
     constexpr uint32_t paged_kv_block_t = get_named_compile_time_arg_val("paged_kv_block_t");
     constexpr bool paged_kv = paged_kv_block_t > 0;
     constexpr uint32_t paged_kv_pool_blocks = get_named_compile_time_arg_val("paged_kv_pool_blocks");
@@ -580,7 +580,7 @@ void kernel_main() {
     // follows the metadata block.
     static_assert(!has_kv_valid_end || !has_logical_length_tensor);
     [[maybe_unused]] constexpr uint32_t kv_valid_end_common_arg = logical_length_common_arg_base;
-    // Paged KV: table address and row bytes follow the logical-length pair and kv_valid_end.
+    // Paged KV: table address and row bytes follow.
     [[maybe_unused]] constexpr uint32_t page_table_common_arg =
         logical_length_common_arg_base + (has_logical_length_tensor ? 2 : 0) + (has_kv_valid_end ? 1 : 0);
 
@@ -845,7 +845,7 @@ void kernel_main() {
     const auto joint_q_input_tile_logical = TensorTileShape(B, NH, Lt_local, DHt);
 
     const auto q_generator = PaddedAddrGenerator(q_reader, input_q_tile_logical);
-    // Paged KV: one row read serves K and V; reads split at block edges.
+    // Paged KV: one row read serves K, V.
     [[maybe_unused]] paged_kv_pool::BlockMap k_block_map{};
     if constexpr (paged_kv) {
         const uint32_t num_layers = get_common_arg_val<uint32_t>(metadata_common_arg_base + 1);

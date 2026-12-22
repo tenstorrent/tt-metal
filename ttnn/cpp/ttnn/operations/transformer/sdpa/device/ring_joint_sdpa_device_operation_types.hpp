@@ -199,8 +199,7 @@ struct RingJointSDPAInputs {
     // Global real-token count (metadata path only); attention stops at the tile holding the last real token.
     std::optional<Tensor> kv_valid_end;
 
-    // Paged KV (metadata path only): int32 [slots, max_blocks] DRAM table. K/V are then block pools
-    // [pool_blocks * kv_cache_num_layers, heads, block_rows, D]; slot s reads logical block b from row s, entry b.
+    // Paged KV: int32 [slots, max_blocks] block table.
     std::optional<Tensor> page_table;
 
     bool has_metadata() const { return slot_id.has_value() && kv_actual_isl.has_value(); }
@@ -213,7 +212,7 @@ struct RingJointSDPAInputs {
 
     bool has_page_table() const { return page_table.has_value(); }
 
-    // Rows of one pool block (the pool's sequence dim); the whole cache when unpaged.
+    // Rows per pool block; whole cache when unpaged.
     uint32_t kv_block_rows() const { return static_cast<uint32_t>(input_k.logical_shape()[2]); }
 
     // Chunked-prefill is signalled implicitly by Q being shorter than the per-device K shard:
@@ -224,7 +223,7 @@ struct RingJointSDPAInputs {
                                 : kv_block_rows();
     }
 
-    // Logical cache batch the (slot, layer) fold indexes: table rows times layers when paged.
+    // Logical (slot, layer) batch the fold indexes.
     uint32_t kv_cache_batch_extent(uint32_t kv_cache_num_layers) const {
         if (has_page_table()) {
             return static_cast<uint32_t>(page_table->logical_shape()[0]) * kv_cache_num_layers;

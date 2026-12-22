@@ -80,7 +80,7 @@ constexpr bool partial_readiness_enabled = get_compile_time_arg_val(kPartialRead
 constexpr bool output_bank_owned_schedule = get_compile_time_arg_val(kOutputBankOwnedSchedule);
 constexpr uint32_t num_dram_banks = get_compile_time_arg_val(kNumDramBanks);
 constexpr bool has_slot_metadata = get_compile_time_arg_val(kHasSlotMetadata);
-// Paged KV: block rows in tiles, 0 when the inputs are plain caches.
+// Paged KV: block rows in tiles; 0 = unpaged.
 constexpr uint32_t paged_kv_block_t = get_named_compile_time_arg_val("paged_kv_block_t");
 constexpr bool paged_kv = paged_kv_block_t > 0;
 constexpr uint32_t paged_kv_pool_blocks = get_named_compile_time_arg_val("paged_kv_pool_blocks");
@@ -97,7 +97,7 @@ static_assert(
 // CB depth must be >= 2 * prefetch_packets * packet_size_in_pages (see program_factory cb_num_pages).
 constexpr uint32_t prefetch_packets = get_compile_time_arg_val(kPrefetchPackets);
 
-// page_of maps a page offset within the slice to its accessor page.
+// page_of: slice page offset to accessor page.
 template <bool physically_contiguous, typename Accessor, typename PageOf>
 FORCE_INLINE void prefetch_bank_owned_slices(
     const Noc& noc,
@@ -160,7 +160,7 @@ void kernel_main() {
     constexpr auto meta_args = TensorAccessorArgs<kMetaArgsOffset>();
     constexpr uint32_t kKvMetaArgsOffset = has_metadata ? meta_args.next_compile_time_args_offset() : kMetaArgsOffset;
     constexpr auto kv_meta_args = TensorAccessorArgs<kKvMetaArgsOffset>();
-    // Paged KV: the table's accessor follows; otherwise a valid fallback offset.
+    // Paged KV: table accessor follows, else a fallback.
     constexpr uint32_t kPageTableArgsOffset = paged_kv ? kv_meta_args.next_compile_time_args_offset() : kMetaArgsOffset;
     constexpr auto page_table_args = TensorAccessorArgs<kPageTableArgsOffset>();
 

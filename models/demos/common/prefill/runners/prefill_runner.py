@@ -272,8 +272,7 @@ CHUNK_METADATA_SIZE_BYTES = metadata_size_bytes(FORWARD_CHUNKS)
 # metadata grows: D2D records, D2H acks and the indices channel keep their sizes.
 MEDIA_MAX_REFS = int(os.environ.get("PREFILL_MEDIA_MAX_REFS", 0))
 assert MEDIA_MAX_REFS >= 0, f"PREFILL_MEDIA_MAX_REFS={MEDIA_MAX_REFS} must be >= 0"
-# Paged KV: the pool holds this many backing slots of MAX_SEQ_LEN tokens, and the first rank's H2D metadata ends with
-# the slot's block table row, one word per CHUNK_SIZE block of MAX_SEQ_LEN; the engine must use the same values.
+# Paged KV: must match the engine's values.
 KV_POOL_SLOTS = int(os.environ.get("PREFILL_KV_POOL_SLOTS", 0))
 assert KV_POOL_SLOTS >= 0, f"PREFILL_KV_POOL_SLOTS={KV_POOL_SLOTS} must be >= 0"
 KV_BLOCK_TABLE_WORDS = MAX_SEQ_LEN // CHUNK_SIZE if KV_POOL_SLOTS else 0

@@ -81,9 +81,7 @@ def position_pccs(name: str, reference: torch.Tensor, output: torch.Tensor) -> t
 
 
 class Prefill:
-    """Mesh-wide prefill state: CCL manager, indexed RoPE, chunk metadata and a ``cache_layers``-layer KV cache.
-    ``bounded`` keeps the local layers in circular slabs, as the runner does; ``pool_slots`` then pages the global
-    layers over that many backing slots, and ``block_rows`` (one block table row per slot) say where."""
+    """Mesh-wide prefill state: CCL manager, indexed RoPE, chunk metadata and a ``cache_layers``-layer KV cache."""
 
     def __init__(
         self,

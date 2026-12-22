@@ -9,8 +9,8 @@ The runtime warms up first on a one-slot pool, so the runner's lazily allocated 
 buffers, CCL scratch) are resident as they are in serving; the trace region is reserved at device open. The scan then
 allocates the runner's cache (``ErgoPrefillAdapter.allocate_kv_cache`` with ``kv_pool_slots``) for growing pool
 sizes, and each pool that allocates prefills the deepest chunk of the last request slot into its last block, so a
-pool counts only if it runs. The scan stops at the first pool that does not allocate. Reported per pool: blocks, slot units (pool tokens / 524,288) and whole 524,288-token requests
-(blocks / 103). Results go to ``RESULTS/pool-probe.json``.
+pool counts only if it runs. The scan stops at the first pool that does not allocate. Reported per pool: blocks,
+slot units (pool tokens / 524,288) and whole 524,288-token requests (blocks / 103), in ``RESULTS/pool-probe.json``.
 """
 
 import gc
@@ -28,7 +28,7 @@ from models.demos.ergo_d_p.tests.test_ergo_capacity_probe import RESULTS, _chunk
 from models.demos.ergo_d_p.tests.test_ergo_users_probe import DOC_DEPTH, _params
 from models.demos.gpt_oss_d_p.tt.attention.kv_cache import KV_SLOT_UNIT_TOKENS
 
-# The runner's default trace region (PREFILL_TRACE_REGION_SIZE when PREFILL_USE_TRACE=1).
+# The runner's default trace region size.
 RUNNER_TRACE_REGION_SIZE = 256 * 1024 * 1024
 # Concurrent prefill requests the serving config admits.
 REQUEST_SLOTS = 6
@@ -64,7 +64,7 @@ def test_pool_size_probe(mesh_device, device_params):
             mesh_device=mesh_device, hf_config=hf_config, params=replace(params, kv_pool_slots=pool_slots)
         )
 
-    # Warm up first: the runner's lazy buffers (ring gathers, CCL) stay allocated.
+    # Warm-up keeps the runner's lazy buffers allocated.
     kv = allocate(1)
     t = time.perf_counter()
     runtime.compile(kv)
@@ -90,7 +90,7 @@ def test_pool_size_probe(mesh_device, device_params):
             row["deep_chunk_s"] = round(time.perf_counter() - t, 2)
             _free(kv)
             largest = pool_slots
-        # A failed allocation's partial tensors die with its frames.
+        # Frees a failed allocation's partial tensors.
         gc.collect()
         row["after_free"] = _dram(mesh_device)
         report["scan"].append(row)

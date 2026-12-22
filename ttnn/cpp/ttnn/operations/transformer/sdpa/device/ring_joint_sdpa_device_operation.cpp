@@ -253,7 +253,7 @@ void validate_metadata_tensors(const RingJointSDPAInputs& tensor_args, uint32_t 
     }
 }
 
-// Paged KV: the indexed metadata path over block pools, global attention only.
+// Paged KV: metadata path, global attention only.
 void validate_paged_kv_cache(const RingJointSDPAParams& args, const RingJointSDPAInputs& tensor_args) {
     if (!tensor_args.has_page_table()) {
         return;
@@ -761,7 +761,7 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         (args.has_sliding_window() || args.kv_stripe_split > 1) ? N_local_kv * args.ring_size : gathered_buffer_n;
     const auto L = has_joint_tensors ? joint_q_shape[2] : 0;
     const auto DH = q_shape[3];
-    // A paged V pool spans the same logical length as K (validate_paged_kv_cache).
+    // A paged V pool matches K's logical length.
     const uint32_t v_local_seq = has_input_v && !tensor_args.has_page_table()
                                      ? static_cast<uint32_t>(tensor_args.input_v->logical_shape()[2])
                                      : N_local_kv;
