@@ -581,6 +581,9 @@ class TestTriage:
             len(non_state_failures) == 0
         ), f"Check NOC status check failed with {len(non_state_failures)} failures: {non_state_failures}"
 
+    def test_check_pcie_health(self):
+        self.run_triage_script("check_pcie_health.py", assert_failure_checks=False)
+
     def test_dump_circular_buffers(self):
         result = self.run_triage_script("dump_circular_buffers.py")
         self.skip_unless_circular_buffers(result)
