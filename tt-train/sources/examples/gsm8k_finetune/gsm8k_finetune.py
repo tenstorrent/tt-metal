@@ -36,7 +36,7 @@ from ttml.common.utils import (
     get_tt_metal_runtime_root,
 )
 from ttml.datasets import Batch, InMemoryDataloader
-from ttml.trainers import SFTConfig, SFTTrainer
+from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
 
 # Configuration
 CONFIG = "training_gsm8k_gpt2s.yaml"
@@ -313,6 +313,53 @@ def tokenize_dataset(data, tokenizer: AutoTokenizer) -> TokenizedDataset:
     return TokenizedDataset(tok(X), tok(y))
 
 
+class DashboardLogger(TrainerCallback):
+    """Write the output.txt and validation.txt files that streamlit_finetune_app.py reads."""
+
+    def __init__(self, output_path: str = "output.txt", validation_path: str = "validation.txt"):
+        self.output_path = output_path
+        self.validation_path = validation_path
+        self._val_loss = None
+        self._step_values = None
+
+    def on_train_begin(self, trainer):
+        # Drop the previous run's metrics, and evaluate once so the first steps have a validation loss.
+        open(self.output_path, "w").close()
+        open(self.validation_path, "w").close()
+        self._val_loss = None
+        self._step_values = None
+        val_loss = trainer._eval()
+        # Newer trainers also call on_eval_end from _eval itself.
+        if self._val_loss is None:
+            self.on_eval_end(trainer, 0, val_loss)
+
+    def on_step_end(self, trainer, step, loss, lr):
+        self._step_values = (step, loss, lr)
+        eval_interval = trainer.config.eval_interval
+        # On an eval step, wait for on_eval_end to supply this step's validation loss.
+        if eval_interval <= 0 or step % eval_interval != 0:
+            self._write_step()
+
+    def on_eval_end(self, trainer, step, eval_loss):
+        self._val_loss = eval_loss
+        self._write_validation(step)
+        if self._step_values is not None and self._step_values[0] == step:
+            self._write_step()
+
+    def _write_step(self):
+        step, loss, lr = self._step_values
+        self._step_values = None
+        # The dashboard counts steps from 0.
+        with open(self.output_path, "a") as f:
+            f.write(
+                f"LR: {lr:.6f}, training_loss: {loss:.4f}, val_loss: {self._val_loss:.4f}, step: {step - 1}, epoch: 1\n"
+            )
+
+    def _write_validation(self, step):
+        with open(self.validation_path, "a") as f:
+            f.write(f"Validation loss at step {step}: {self._val_loss:.4f}\n")
+
+
 def train():
     """
     Main training loop for fine-tuning on GSM8K dataset.
@@ -350,11 +397,11 @@ def train():
 
     # initialize device
     device_config = DeviceConfig(yaml_config)
-    ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
-        ttml.autograd.DistributedConfig(enable_ddp=device_config.enable_ddp, enable_tp=device_config.enable_tp)
-    )
-    # no need to initialize device if #devices=1
+    # A single device needs neither a parallelism context (it rejects ddp=False, tp=False) nor a mesh.
     if device_config.total_devices() > 1:
+        ttml.autograd.AutoContext.get_instance().initialize_parallelism_context(
+            ttml.autograd.DistributedConfig(enable_ddp=device_config.enable_ddp, enable_tp=device_config.enable_tp)
+        )
         initialize_device(yaml_config)
 
     # Download safetensors
@@ -385,8 +432,8 @@ def train():
 
     # Load dataset
     print("Loading GSM8K dataset...")
-    training_data = datasets.load_dataset("gsm8k", "main", split="train", verification_mode="no_checks")
-    testing_data = datasets.load_dataset("gsm8k", "main", split="test", verification_mode="no_checks")
+    training_data = datasets.load_dataset("openai/gsm8k", "main", split="train", verification_mode="no_checks")
+    testing_data = datasets.load_dataset("openai/gsm8k", "main", split="test", verification_mode="no_checks")
 
     training_data = tokenize_dataset(training_data, tokenizer)
     testing_data = tokenize_dataset(testing_data, tokenizer)
@@ -448,6 +495,7 @@ def train():
         lr_lambda=lambda step: sched.lr_at(step) / scheduler_config.max_lr,
         attention_mask=causal_mask,
         precision=training_config.precision,
+        callbacks=[DashboardLogger()],
     )
 
     print(f"Starting training for max {training_config.steps} steps...")
