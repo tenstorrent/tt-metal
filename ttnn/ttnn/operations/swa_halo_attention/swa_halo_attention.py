@@ -20,8 +20,6 @@ import ttnn
 
 from ttnn.operations._op_contract import ExcludedCell, UnsupportedAxisValue
 
-from .swa_halo_attention_program_descriptor import build_mesh_program_descriptor, persistent_state
-
 
 def default_compute_kernel_config():
     """HiFi4, fp32 DEST accumulation, exact math. `compute_kernel_config=None` resolves to this."""
@@ -183,73 +181,5 @@ def validate(
         )
 
 
-def swa_halo_attention(
-    q: ttnn.Tensor,
-    kv: ttnn.Tensor,
-    key_ring: ttnn.Tensor,
-    value_ring: ttnn.Tensor,
-    sink: ttnn.Tensor,
-    slot: ttnn.Tensor,
-    start: ttnn.Tensor,
-    end: ttnn.Tensor,
-    *,
-    num_q_heads: int = 16,
-    num_kv_heads: int = 2,
-    head_dim: int = 192,
-    v_head_dim: int = 128,
-    scale: float = 192**-0.5,
-    window: int = 128,
-    chunk: int = 5120,
-    cluster_axis: int = 0,
-    num_links: int = 2,
-    compute_kernel_config: ttnn.ComputeConfigDescriptor = None,
-) -> ttnn.Tensor:
-    validate(
-        q,
-        kv,
-        key_ring,
-        value_ring,
-        sink,
-        slot,
-        start,
-        end,
-        num_q_heads=num_q_heads,
-        num_kv_heads=num_kv_heads,
-        head_dim=head_dim,
-        v_head_dim=v_head_dim,
-        window=window,
-        chunk=chunk,
-        cluster_axis=cluster_axis,
-        num_links=num_links,
-        compute_kernel_config=compute_kernel_config,
-    )
-    if compute_kernel_config is None:
-        compute_kernel_config = default_compute_kernel_config()
-
-    mesh_device = q.device()
-    rows = q.shape[2]
-    state = persistent_state(mesh_device, num_kv_heads=num_kv_heads, kv_width=head_dim + v_head_dim)
-    out = ttnn.allocate_tensor_on_device(
-        ttnn.Shape([1, 1, rows, num_q_heads * v_head_dim]),
-        ttnn.bfloat16,
-        ttnn.TILE_LAYOUT,
-        mesh_device,
-        ttnn.DRAM_MEMORY_CONFIG,
-    )
-    mesh_program = build_mesh_program_descriptor(
-        q,
-        kv,
-        key_ring,
-        value_ring,
-        sink,
-        slot,
-        start,
-        end,
-        out,
-        state,
-        scale=scale,
-        cluster_axis=cluster_axis,
-        num_links=num_links,
-        compute_kernel_config=compute_kernel_config,
-    )
-    return ttnn.generic_op([q, kv, key_ring, value_ring, sink, slot, start, end, state.scratch, out], mesh_program)
+# Native C++ WorkloadDescriptor device operation (zero Python wrapper on the hot path).
+swa_halo_attention = ttnn.experimental.swa_halo_attention
