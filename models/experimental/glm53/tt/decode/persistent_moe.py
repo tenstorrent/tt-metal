@@ -34,6 +34,7 @@ What differs from DeepSeek, all for GLM's shapes on Wormhole's 8x9 worker grid:
 Once launched, the MoE mesh's cores belong to the op until :meth:`GLM53PersistentMoE.stop`.
 """
 
+import functools
 import os
 from dataclasses import dataclass
 from typing import Callable, Mapping, Sequence
@@ -151,37 +152,51 @@ def _untiles(t: torch.Tensor) -> torch.Tensor:
     return t.permute(0, 2, 1, 3).reshape(tr * TILE, tc * TILE)
 
 
-def bank_gate_up(gu: torch.Tensor) -> torch.Tensor:
-    """One chip's ``[D, 2 s]`` gate/up, tiles moved so that bank b's run of the [D / 6, 64]-shard round robin (shards b
-    and b + 12, 64 tiles each, row-major) is the row-major [16 x 8] tile block of K rows [16b, 16b + 16)."""
-    w = _tiles(gu)
-    kt, nt = w.shape[:2]
+@functools.lru_cache(maxsize=None)
+def _bank_gate_up_perm(kt: int, nt: int) -> torch.Tensor:
+    """``out tile i = in tile perm[i]`` (flat row-major tile indices) for :func:`bank_gate_up`."""
     assert (kt, nt) == (16 * DRAM_BANKS, 8) and GATE_UP_K_SHARDS == 6, "banked gate/up needs [6144, 256], 6 K-shards"
     rows = kt // GATE_UP_K_SHARDS
-    out = torch.empty_like(w)
+    perm = torch.empty(kt, nt, dtype=torch.long)
     for b in range(DRAM_BANKS):
         for t in range(16 * nt):
             k, n = divmod(t, nt)
             sh = b + DRAM_BANKS * (t // (rows * 2))
             u = t % (rows * 2)
-            out[(sh // 4) * rows + u // 2, (sh % 4) * 2 + u % 2] = w[16 * b + k, n]
-    return _untiles(out)
+            perm[(sh // 4) * rows + u // 2, (sh % 4) * 2 + u % 2] = (16 * b + k) * nt + n
+    return perm.reshape(-1)
 
 
-def bank_down(dn: torch.Tensor) -> torch.Tensor:
-    """One chip's ``[s, D]`` down, tiles moved so that bank b's run of the [s, 64]-shard round robin (shards b + 12j,
-    8 tiles each, row-major [4 x 2]) is the row-major [4 x 16] tile block of D columns [16b, 16b + 16)."""
-    w = _tiles(dn)
-    it, dt = w.shape[:2]
+@functools.lru_cache(maxsize=None)
+def _bank_down_perm(it: int, dt: int) -> torch.Tensor:
+    """``out tile i = in tile perm[i]`` for :func:`bank_down`."""
     assert (it, dt) == (4, 16 * DRAM_BANKS), "banked down needs [128, 6144]"
-    out = torch.empty_like(w)
+    perm = torch.empty(it, dt, dtype=torch.long)
     for b in range(DRAM_BANKS):
         for t in range(it * 16):
             k, n = divmod(t, 16)
             q = b + DRAM_BANKS * (t // 8)
             u = t % 8
-            out[u // 2, 2 * q + u % 2] = w[k, 16 * b + n]
-    return _untiles(out)
+            perm[u // 2, 2 * q + u % 2] = k * dt + 16 * b + n
+    return perm.reshape(-1)
+
+
+def _permute_tiles(m: torch.Tensor, perm: torch.Tensor) -> torch.Tensor:
+    w = _tiles(m)
+    kt, nt = w.shape[:2]
+    return _untiles(w.reshape(kt * nt, TILE, TILE)[perm].reshape(kt, nt, TILE, TILE))
+
+
+def bank_gate_up(gu: torch.Tensor) -> torch.Tensor:
+    """One chip's ``[D, 2 s]`` gate/up, tiles moved so that bank b's run of the [D / 6, 64]-shard round robin (shards b
+    and b + 12, 64 tiles each, row-major) is the row-major [16 x 8] tile block of K rows [16b, 16b + 16)."""
+    return _permute_tiles(gu, _bank_gate_up_perm(gu.shape[0] // TILE, gu.shape[1] // TILE))
+
+
+def bank_down(dn: torch.Tensor) -> torch.Tensor:
+    """One chip's ``[s, D]`` down, tiles moved so that bank b's run of the [s, 64]-shard round robin (shards b + 12j,
+    8 tiles each, row-major [4 x 2]) is the row-major [4 x 16] tile block of D columns [16b, 16b + 16)."""
+    return _permute_tiles(dn, _bank_down_perm(dn.shape[0] // TILE, dn.shape[1] // TILE))
 
 
 def _as_int32(values):
@@ -230,12 +245,14 @@ def build_layer(
     distinct: Mapping[int, int] | None = None,
     dtype=ttnn.bfloat4_b,
     shared_dtype=ttnn.bfloat8_b,
+    routed: Sequence[tuple] | None = None,
 ) -> ServerLayer:
     """A layer's server tensors from host weights.
 
     ``gate`` ``[D, E]`` (scores = sigmoid(x @ gate)), ``bias`` ``[E]`` (the correction bias), ``expert(e)`` -> expert
     e's ``(gate [D, I], up [D, I], down [I, D])``, ``shared`` the shared expert's. ``distinct`` (tests) maps an expert
-    to the expert whose tensors it shares (``{e: e % 16}``): only the distinct ones are built."""
+    to the expert whose tensors it shares (``{e: e % 16}``): only the distinct ones are built. ``routed`` (the cache,
+    :func:`load_routed`) gives the routed experts' device ``(gate_up, down)`` instead; ``expert`` is then unused."""
     chips = moe_mesh.get_num_devices()
     assert chips == TP_SIZE, f"the server runs TP{TP_SIZE}, got a {chips}-chip mesh"
     d = gate.shape[0]
@@ -276,6 +293,10 @@ def build_layer(
     built = {}
     gate_up, down = [], []
     for e in range(num_experts):
+        if routed is not None:
+            gate_up.append(routed[e][0])
+            down.append(routed[e][1])
+            continue
         src = distinct.get(e, e) if distinct is not None else e
         if src not in built:
             built[src] = upload(*expert(src))
@@ -313,6 +334,28 @@ def build_layer(
         mesh_mapper=rep,
     )
     return ServerLayer(gate_up, down, sgu, sdn, router_column, bias_t, d, s)
+
+
+def routed_memory_configs(hidden: int, inter_per_chip: int) -> tuple[ttnn.MemoryConfig, ttnn.MemoryConfig]:
+    """The routed experts' gate/up and down DRAM specs (as :func:`build_layer` uploads them)."""
+    return (
+        _nd_dram(hidden // GATE_UP_K_SHARDS, 2 * inter_per_chip, 2 * TILE),
+        _nd_dram(inter_per_chip, hidden, 2 * TILE),
+    )
+
+
+def load_routed(moe_mesh, cache_dir, layer: int, num_experts: int, hidden: int, inter: int) -> list[tuple]:
+    """Layer ``layer``'s routed experts from the server cache (``tt/pmoe_cache.py``) onto ``moe_mesh``."""
+    from models.experimental.glm53.tt import pmoe_cache
+
+    assert banked(), "the server cache holds the banked layout (TT_FUSED_EXPERTS_BANKED=1)"
+    gu_mc, dn_mc = routed_memory_configs(hidden, inter // TP_SIZE)
+    shape = tuple(moe_mesh.shape)
+    out = []
+    for e in range(num_experts):
+        gu_p, dn_p = pmoe_cache.pmoe_paths(cache_dir, f"L{layer}", e, shape)
+        out.append((ttnn.load_tensor(gu_p).to(moe_mesh, gu_mc), ttnn.load_tensor(dn_p).to(moe_mesh, dn_mc)))
+    return out
 
 
 class GLM53PersistentMoE:
@@ -364,16 +407,24 @@ class GLM53PersistentMoE:
         moe_rows, moe_cols = tuple(moe_mesh.shape)
         self.request_tx, self.request_rx, self.partials, self.inputs = [], [], [], []
         for j, mesh in enumerate(self.request_meshes):
-            if tuple(mesh.shape)[1] != moe_cols:
-                raise ValueError(f"a requester must span the MoE's {moe_cols} columns, got {tuple(mesh.shape)}")
+            shape = tuple(mesh.shape)
             single = self._single[j]
+            if shape == (1, moe_cols):
+                # A row above the MoE: chip c sends down MoE column c (or chip 0 to all, ``single``).
+                pairs = [((0, 0 if single else c), (r, c)) for c in range(moe_cols) for r in range(moe_rows)]
+            elif shape == (moe_rows, 1):
+                # A column beside the MoE (a TP8 attention stage): chip r sends along MoE row r.
+                pairs = [((r, 0), (r, c)) for r in range(moe_rows) for c in range(moe_cols)]
+            else:
+                raise ValueError(
+                    f"a requester is a 1 x {moe_cols} row or a {moe_rows} x 1 column beside the MoE, got {shape}"
+                )
             connections = [
                 ttnn.SocketConnection(
-                    ttnn.MeshCoreCoord(ttnn.MeshCoordinate(0, 0 if single else c), self.request_core),
-                    ttnn.MeshCoreCoord(ttnn.MeshCoordinate(r, c), self.socket_core),
+                    ttnn.MeshCoreCoord(ttnn.MeshCoordinate(*src), self.request_core),
+                    ttnn.MeshCoreCoord(ttnn.MeshCoordinate(*dst), self.socket_core),
                 )
-                for c in range(moe_cols)
-                for r in range(moe_rows)
+                for src, dst in pairs
             ]
             tx, rx = ttnn.create_socket_pair(
                 mesh,
@@ -549,8 +600,31 @@ class GLM53PersistentMoE:
             ttnn.synchronize_device(mesh)
 
 
+# The column layout (a model Galaxy): the MoE the 8x2 block of mesh columns 1-2, the requesters the TP8 attention
+# columns either side of it (0 and 3), each beside one MoE column.
+COLS_MOE_SHAPE = (8, 2)
+COLS_MOE_OFFSET = (0, 1)
+COLS_REQUESTER_COLUMNS = (0, 3)
+
+
+def create_column_meshes(full_device, requester_columns: Sequence[int] = COLS_REQUESTER_COLUMNS):
+    """``(moe_mesh, [request meshes])`` on the 8x4 Galaxy in the column layout: the 8x2 MoE at columns 1-2, an 8x1
+    requester per column of ``requester_columns``."""
+    if tuple(full_device.shape) != GALAXY_MESH:
+        raise ValueError(f"the server's layout needs the {GALAXY_MESH} mesh, got {tuple(full_device.shape)}")
+    moe_mesh = full_device.create_submesh(ttnn.MeshShape(*COLS_MOE_SHAPE), ttnn.MeshCoordinate(*COLS_MOE_OFFSET))
+    request_meshes = [
+        full_device.create_submesh(ttnn.MeshShape(COLS_MOE_SHAPE[0], 1), ttnn.MeshCoordinate(0, c))
+        for c in requester_columns
+    ]
+    return moe_mesh, request_meshes
+
+
 def create_meshes(full_device, requester_rows: Sequence[int] = (REQUESTER_ROW,)):
-    """``(moe_mesh, [request meshes])`` on the 8x4 Galaxy: the 4x4 MoE at row 4, a 1x4 requester per row."""
+    """``(moe_mesh, [request meshes])`` on the 8x4 Galaxy: the 4x4 MoE at row 4, a 1x4 requester per row
+    (``GLM53_PMOE_LAYOUT=cols``: :func:`create_column_meshes` instead)."""
+    if os.environ.get("GLM53_PMOE_LAYOUT", "rows") == "cols":
+        return create_column_meshes(full_device)
     if tuple(full_device.shape) != GALAXY_MESH:
         raise ValueError(f"the server's layout needs the {GALAXY_MESH} mesh, got {tuple(full_device.shape)}")
     moe_mesh = full_device.create_submesh(ttnn.MeshShape(*MOE_MESH_SHAPE), ttnn.MeshCoordinate(*MOE_MESH_OFFSET))
@@ -559,3 +633,115 @@ def create_meshes(full_device, requester_rows: Sequence[int] = (REQUESTER_ROW,))
         full_device.create_submesh(ttnn.MeshShape(1, cols), ttnn.MeshCoordinate(r, 0)) for r in requester_rows
     ]
     return moe_mesh, request_meshes
+
+
+# The settings the TP16 server runs best at (test_moe_persistent_tp16's traced 1-row benchmark). The server's own
+# (LAUNCH_ENV) are set only while it is built and launched: fused_experts reads them at every program build, and a
+# MoE layer left in a stage (its single op, unbanked weights) must not see them. The request op's (REQUEST_ENV) stay
+# set for the process. Neither overrides a value already set.
+LAUNCH_ENV = {
+    "TT_FUSED_EXPERTS_BANKED": "1",
+    "TT_FUSED_EXPERTS_ROUTER_SLOTS": "8",
+}
+REQUEST_ENV = {
+    "TT_FE_REQ_PARTNERS": "2",
+    "TT_FE_REQ_MIN_PARTNER_PACKETS": "2",
+}
+SERVICE_LINKS = int(os.environ.get("GLM53_PMOE_LINKS", "4"))
+
+
+class MoEService:
+    """The persistent MoE server as the model's decode stages use it: the MoE layers ``layer_ids`` run on
+    ``moe_mesh`` (8x2, the column layout), and decode stage ``k`` (on ``request_meshes[k]``, an 8x1 column beside it)
+    requests them as requester ``k``. Built in two steps: the stages are built first (their served layers hold a
+    :class:`ServedMoE`, no expert weights), then :meth:`launch` uploads the served layers and starts the op -- before
+    the stages' warm-up, which runs the requests eagerly."""
+
+    def __init__(self, moe_mesh, request_meshes: Sequence, layer_ids):
+        for k, v in REQUEST_ENV.items():
+            os.environ.setdefault(k, v)
+        self.moe_mesh = moe_mesh
+        self.request_meshes = list(request_meshes)
+        self.layer_ids = sorted(layer_ids)
+        self.server: GLM53PersistentMoE | None = None
+
+    def serves(self, layer: int) -> bool:
+        return layer in self.layer_ids
+
+    def requester_of(self, mesh) -> int:
+        for k, m in enumerate(self.request_meshes):
+            if m is mesh:
+                return k
+        raise ValueError("a served stage must be on one of the service's request meshes")
+
+    def launch(self, cfg, layer_src: Callable[[int], object], cache_dir) -> None:
+        """Uploads every served layer (routed experts from the server cache, ``tools/fill_pmoe_cache.py``; router,
+        bias and shared expert from ``layer_src(i)``) and launches the op."""
+        added = [k for k in LAUNCH_ENV if k not in os.environ]
+        os.environ.update({k: LAUNCH_ENV[k] for k in added})
+        try:
+            self._launch(cfg, layer_src, cache_dir)
+        finally:
+            for k in added:
+                del os.environ[k]
+
+    def _launch(self, cfg, layer_src, cache_dir) -> None:
+        import time
+
+        from loguru import logger
+
+        E, D, I = cfg.n_routed_experts, cfg.hidden_size, cfg.moe_intermediate_size
+        layers = {}
+        t0 = time.perf_counter()
+        for i in self.layer_ids:
+            src = layer_src(i)
+            sh = "mlp.shared_experts"
+            layers[i] = build_layer(
+                self.moe_mesh,
+                src["mlp.gate.weight"].t(),
+                src["mlp.gate.e_score_correction_bias"],
+                None,
+                (
+                    src[f"{sh}.gate_proj.weight"].t(),
+                    src[f"{sh}.up_proj.weight"].t(),
+                    src[f"{sh}.down_proj.weight"].t(),
+                ),
+                E,
+                routed=load_routed(self.moe_mesh, cache_dir, i, E, D, I),
+            )
+            used = ttnn.get_memory_view(self.moe_mesh, ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
+            logger.info(f"MoE server: layer {i} up ({time.perf_counter() - t0:.0f} s), DRAM {used:.2f} GB / chip")
+        self.server = GLM53PersistentMoE(
+            self.moe_mesh,
+            self.request_meshes,
+            layers,
+            top_k=cfg.num_experts_per_tok,
+            routed_scaling_factor=cfg.routed_scaling_factor,
+            swiglu_limit=cfg.swiglu_limit,
+            rows=1,
+            single_senders=[False] * len(self.request_meshes),
+            num_links=SERVICE_LINKS,
+        )
+        logger.info(f"MoE server: {len(layers)} layers launched in {time.perf_counter() - t0:.0f} s")
+
+    def request(self, requester: int, layer: int, m: ttnn.Tensor) -> ttnn.Tensor:
+        assert self.server is not None, "MoEService.launch before the first request"
+        return self.server.request(requester, layer, tensor=m)
+
+    def stop(self) -> None:
+        if self.server is not None:
+            self.server.stop()
+
+
+class ServedMoE:
+    """A decoder layer's MoE on the :class:`MoEService`: ``decode_row(m)`` -> the whole MoE output (already summed
+    over the server's chips), in ``m``'s spec. One-row decode only."""
+
+    served = True
+    single_op = True
+
+    def __init__(self, service: MoEService, requester: int, layer: int):
+        self.service, self.requester, self.layer = service, requester, layer
+
+    def decode_row(self, m: ttnn.Tensor) -> ttnn.Tensor:
+        return self.service.request(self.requester, self.layer, m)

@@ -1047,10 +1047,12 @@ FusedExpertsDeviceOperation::invoke(
                 requester_chips.push_back(requester->get_fabric_node_id(coord));
             }
             for (uint32_t chip = 0; chip < num_chips; ++chip) {
-                auto routes = d2d_routes(mesh->get_fabric_node_id(chips[chip]), requester_chips);
+                auto routes = d2d_routes(mesh->get_fabric_node_id(chips[chip]), requester_chips, /*split_ok=*/true);
+                const bool split = std::any_of(
+                    routes.begin(), routes.end(), [&](const auto& r) { return r.next != routes.front().next; });
                 // Unicasts (a spine would land on the MoE rows it crosses): the farthest receiver's first, so the
                 // longest trip does not also wait behind the others' packets.
-                if (routes.size() > 1u && std::getenv("TT_FE_ROUTES_IN_ORDER") == nullptr) {
+                if (!split && routes.size() > 1u && std::getenv("TT_FE_ROUTES_IN_ORDER") == nullptr) {
                     const auto src = mesh->get_fabric_node_id(chips[chip]);
                     const auto mesh_cols = tt::tt_fabric::get_physical_mesh_shapes().at(src.mesh_id)[1];
                     auto dist = [&](const D2DRoute& r) {
@@ -1103,6 +1105,15 @@ FusedExpertsDeviceOperation::invoke(
                 std::vector<uint32_t> route_args;
                 for (const auto& route : routes) {
                     append_d2d_route_args(route, route_args);
+                    if (split) {
+                        // Its own connection, in the steering word's bits 8-15 (index + 1).
+                        auto own = std::find(chip_connections.begin(), chip_connections.end(), route.next);
+                        if (own == chip_connections.end()) {
+                            chip_connections.push_back(route.next);
+                            own = chip_connections.end() - 1;
+                        }
+                        route_args.back() |= (static_cast<uint32_t>(own - chip_connections.begin()) + 1u) << 8;
+                    }
                 }
                 persistent.partials_route_args[chip].push_back(std::move(route_args));
             }
