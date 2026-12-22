@@ -21,6 +21,7 @@ import ttml
 from bf16_ulp import assert_within_bf16_ulp
 from ttml.models.llama.gqattn import GroupedQueryAttention
 from ttml.models.llama.transformer import LlamaMLP
+from ttml.modules.linear import fused_segments_of
 
 BATCH = 2
 SEQ = 64
@@ -68,9 +69,9 @@ def loss_with_upstream(tensors, upstream) -> ttml.autograd.Tensor:
 
 def declared_segments(layer) -> list[tuple[str, int]]:
     """The fused segments ``layer`` declares on its weight's rows, as ``(name, size)`` in row order."""
-    dim, segments = layer.weight.checkpoint_layout["fused"]
+    dim, segments = fused_segments_of(layer.weight)
     assert dim == 2, f"declared on dim {dim}, not the weight's rows"
-    return [(name, size) for name, size in segments]
+    return list(segments)
 
 
 def by_segment(array: np.ndarray, segments: list[tuple[str, int]], axis: int) -> dict[str, np.ndarray]:

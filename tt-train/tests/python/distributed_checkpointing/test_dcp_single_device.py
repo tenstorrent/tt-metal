@@ -132,11 +132,13 @@ def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(tmp_path,
 
 
 def test_a_linear_layer_names_its_fused_segments_and_keeps_them_when_pickled(expect_error):
-    """LinearLayer refuses segments without names or with a non-int size when it is built, and a copy made the way
-    pickle makes one, from ``__reduce__``, keeps the declarations on its weight and bias, which a checkpoint of the copy
-    records."""
+    """LinearLayer refuses segments without names, with a repeated name or with a non-int size when it is built, and a
+    copy made the way pickle makes one, from ``__reduce__``, keeps the declarations on its weight and bias, which a
+    checkpoint of the copy records."""
     with expect_error(ValueError, "must name every segment"):
         LinearLayer(DIM, 2 * DIM, fused_segments=(DIM, DIM))
+    with expect_error(ValueError, r"segment names \['k', 'k'\] repeat a name"):
+        LinearLayer(DIM, 2 * DIM, fused_segments=(("k", DIM), ("k", DIM)))
     with expect_error(ValueError, "every segment's size must be an int"):
         LinearLayer(DIM, 2 * DIM, fused_segments=(("k", float(DIM)), ("v", DIM)))
     segments = (("k", DIM), ("v", DIM))

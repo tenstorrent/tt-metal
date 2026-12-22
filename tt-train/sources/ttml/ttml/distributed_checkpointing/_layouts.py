@@ -21,10 +21,11 @@ segments, which the checkpoint records; see ``FusedSegments``.
 
 from __future__ import annotations
 
-import operator
 from dataclasses import dataclass
 from enum import IntEnum
 from typing import ClassVar, Sequence, Union
+
+from ttml.modules.linear import read_fused_declaration
 
 from ._boxes import Box
 from ._errors import LayoutError
@@ -218,21 +219,22 @@ class FusedSegments:
     sizes: tuple[int, ...]
 
     def __post_init__(self) -> None:
-        # The one owner of a fused record's invariants; fused_declaration and fused_from_json only unpack.
-        names = check_segment_names(self.names)
-        try:
-            dim, sizes = _exact_int(self.dim), tuple(_exact_int(s) for s in self.sizes)
-        except TypeError:
-            raise LayoutError("the dim and every size must be ints") from None
+        # read_fused_declaration owns a declaration's invariants, here and for the layers; fused_from_json only
+        # unpacks. It reads pairs, so a string of names or unequal counts must be refused before they are zipped.
+        if isinstance(self.names, (str, bytes)):
+            raise LayoutError(f"segment names {self.names!r} must be a sequence of names, not one string")
+        names, sizes = tuple(self.names), tuple(self.sizes)
         if len(names) != len(sizes):
             raise LayoutError(f"{len(names)} names for {len(sizes)} sizes")
+        try:
+            dim, segments = read_fused_declaration((self.dim, tuple(zip(names, sizes))))
+        except ValueError as err:
+            raise LayoutError(str(err)) from None
         if dim < 0:
             raise LayoutError(f"dim {dim} must be non-negative")
-        if any(size <= 0 for size in sizes):
-            raise LayoutError(f"sizes {list(sizes)} must be positive")
         object.__setattr__(self, "dim", dim)
-        object.__setattr__(self, "names", names)
-        object.__setattr__(self, "sizes", sizes)
+        object.__setattr__(self, "names", tuple(name for name, _ in segments))
+        object.__setattr__(self, "sizes", tuple(size for _, size in segments))
 
     def describe(self) -> str:
         return "[" + ", ".join(f"{name} {size}" for name, size in zip(self.names, self.sizes)) + f"] on dim {self.dim}"
@@ -241,47 +243,17 @@ class FusedSegments:
         return {"dim": self.dim, "names": list(self.names), "sizes": list(self.sizes)}
 
 
-def check_segment_names(names: Sequence) -> tuple[str, ...]:
-    """``names`` if they are distinct non-empty strings, else a ``LayoutError``."""
-    if isinstance(names, (str, bytes)):
-        raise LayoutError(f"segment names {names!r} must be a sequence of names, not one string")
-    names = tuple(names)
-    if not names or not all(isinstance(n, str) and n for n in names):
-        raise LayoutError(f"segment names {list(names)} must be non-empty strings")
-    if len(set(names)) != len(names):
-        raise LayoutError(f"segment names {list(names)} repeat a name")
-    return names
-
-
-def _exact_int(value) -> int:
-    """``value`` as an int: an int or a numpy integer, never a bool."""
-    if isinstance(value, bool):
-        raise TypeError(value)
-    return operator.index(value)
-
-
 def fused_declaration(value, ndim: int, key: str = "") -> FusedSegments:
-    """A parameter's ``"fused"`` declaration, ``(dim, ((name, size), ...))``, as ``FusedSegments``, the dim resolved
-    (a negative dim counts from the end, as in numpy). A declaration of sizes alone is refused."""
+    """A parameter's ``"fused"`` declaration, ``(dim, ((name, size), ...))``, read by ``read_fused_declaration``, as
+    ``FusedSegments`` with the dim resolved (a negative dim counts from the end, as in numpy)."""
     where = f"{key}: " if key else ""
-    shape_error = f"{where}fused_segments {value!r} is not (dim, ((name, size), ...)); every segment is named"
     try:
-        dim, segments = value
-        pairs = [tuple(segment) for segment in tuple(segments)]
-    except (TypeError, ValueError):
-        raise LayoutError(shape_error) from None
-    if not pairs or any(len(pair) != 2 for pair in pairs):
-        raise LayoutError(shape_error)
-    try:
-        dim = _exact_int(dim)
-    except TypeError:
-        raise LayoutError(f"{where}fused_segments {value!r}: the dim and every size must be ints") from None
+        dim, segments = read_fused_declaration(value)
+    except ValueError as err:
+        raise LayoutError(f"{where}{err}") from None
     if not -ndim <= dim < ndim:
         raise LayoutError(f"{where}fused_segments declares dim {dim}, out of range for a rank-{ndim} tensor")
-    try:
-        return FusedSegments(dim % ndim, tuple(name for name, _ in pairs), tuple(size for _, size in pairs))
-    except LayoutError as err:
-        raise LayoutError(f"{where}fused_segments: {err}") from None
+    return FusedSegments(dim % ndim, tuple(name for name, _ in segments), tuple(size for _, size in segments))
 
 
 def fused_from_json(value) -> FusedSegments:

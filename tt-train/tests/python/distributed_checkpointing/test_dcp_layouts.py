@@ -203,18 +203,16 @@ def test_a_fused_declaration_names_every_segment(expect_error):
     assert fused_declaration((2, (("q", 32), ("k", 16), ("v", 16))), 4) == qkv(32, 16, 16)
     assert fused_declaration((-1, [["gate", np.int64(8)], ["up", 8]]), 4) == FusedSegments(3, ("gate", "up"), (8, 8))
     for bad, message in (
-        (
-            (2, (32, 16, 16)),
-            r"model/w: fused_segments \(2, \(32, 16, 16\)\) is not \(dim, \(\(name, size\), \.\.\.\)\)",
-        ),
-        ((2, ()), "every segment is named"),
-        ((2, (("q", 32, 16),)), "every segment is named"),
-        ((2, (("q", 32), ("q", 32))), r"model/w: fused_segments: segment names \['q', 'q'\] repeat a name"),
+        ((2, (32, 16, 16)), r"model/w: fused_segments \(32, 16, 16\) must name every segment: \(\(name, size\), "),
+        ((2, ()), "must name every segment"),
+        ((2, (("q", 32, 16),)), "must name every segment"),
+        ((2, (("q", 32), ("q", 32))), r"model/w: fused_segments .*: segment names \['q', 'q'\] repeat a name"),
         ((2, (("", 32), ("k", 32))), "must be non-empty strings"),
         ((2, ((0, 32), ("k", 32))), "must be non-empty strings"),
         ((2, (("q", 0), ("k", 32))), r"sizes \[0, 32\] must be positive"),
-        ((2, (("q", 32.0), ("k", 32))), "the dim and every size must be ints"),
-        ((2.0, (("q", 32), ("k", 32))), "the dim and every size must be ints"),
+        ((2, (("q", 32.0), ("k", 32))), "every segment's size must be an int"),
+        ((2.0, (("q", 32), ("k", 32))), r"is not \(dim, \(\(name, size\), \.\.\.\)\) with an int dim"),
+        (2, r"model/w: fused declaration 2 is not \(dim, "),
     ):
         with expect_error(LayoutError, message):
             fused_declaration(bad, 4, key="model/w")

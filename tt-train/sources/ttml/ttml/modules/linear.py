@@ -28,28 +28,63 @@ def _input_layout_error(layer: str, x, expected: str, cluster_axis: int) -> Valu
     )
 
 
-def _named_segments(fused_segments) -> tuple[tuple[str, int], ...] | None:
-    """``fused_segments`` as ``((name, size), ...)``. Only recorded here: ``ttml.distributed_checkpointing`` checks the
-    names and sizes against the weight whenever it plans a checkpoint."""
-    if fused_segments is None:
-        return None
-    segments = []
+def _exact_int(value) -> int:
+    """``value`` as an int: an int or a numpy integer, never a bool."""
+    if isinstance(value, bool):
+        raise TypeError(value)
+    return operator.index(value)
+
+
+def named_segments(fused_segments) -> tuple[tuple[str, int], ...]:
+    """``fused_segments`` checked, as ``((name, size), ...)`` in row order: at least one segment, the names distinct
+    non-empty strings, the sizes positive ints. A ``ValueError`` otherwise. Whether they fit a weight is checked where
+    its shape is known, by ``ttml.distributed_checkpointing``."""
+    what = f"fused_segments {fused_segments!r}"
     try:
-        for name, size in fused_segments:
-            segments.append((name, size))
-    except (TypeError, ValueError):
-        raise ValueError(
-            f"fused_segments {fused_segments!r} must name every segment: ((name, size), ...), e.g. "
-            f"(('q', 4096), ('k', 1024), ('v', 1024))"
-        ) from None
-    try:
-        return tuple((name, operator.index(size)) for name, size in segments)
+        if isinstance(fused_segments, (str, bytes)):
+            raise TypeError(fused_segments)
+        pairs = [tuple(segment) for segment in fused_segments]
     except TypeError:
-        raise ValueError(f"fused_segments {fused_segments!r}: every segment's size must be an int") from None
+        pairs = []
+    if not pairs or any(len(pair) != 2 for pair in pairs):
+        raise ValueError(
+            f"{what} must name every segment: ((name, size), ...), e.g. (('q', 4096), ('k', 1024), ('v', 1024))"
+        )
+    names = [name for name, _ in pairs]
+    if not all(isinstance(name, str) and name for name in names):
+        raise ValueError(f"{what}: segment names {names} must be non-empty strings")
+    if len(set(names)) != len(names):
+        raise ValueError(f"{what}: segment names {names} repeat a name")
+    try:
+        sizes = [_exact_int(size) for _, size in pairs]
+    except TypeError:
+        raise ValueError(f"{what}: every segment's size must be an int") from None
+    if any(size <= 0 for size in sizes):
+        raise ValueError(f"{what}: sizes {sizes} must be positive")
+    return tuple(zip(names, sizes))
+
+
+def read_fused_declaration(declared) -> tuple[int, tuple[tuple[str, int], ...]]:
+    """A ``"fused"`` declaration, ``(dim, ((name, size), ...))``, checked: an int dim and ``named_segments``. A
+    ``ValueError`` otherwise. The one reader of the declaration, for the layers, ttml.distributed_checkpointing and
+    export."""
+    try:
+        dim, segments = declared
+        dim = _exact_int(dim)
+    except (TypeError, ValueError):
+        raise ValueError(f"fused declaration {declared!r} is not (dim, ((name, size), ...)) with an int dim") from None
+    return dim, named_segments(segments)
+
+
+def fused_segments_of(param: Parameter) -> tuple[int, tuple[tuple[str, int], ...]] | None:
+    """The fused segments ``param`` declares, ``(dim, ((name, size), ...))`` as ``read_fused_declaration`` reads
+    them, or None when it declares none."""
+    declared = (getattr(param, "checkpoint_layout", None) or {}).get("fused")
+    return None if declared is None else read_fused_declaration(declared)
 
 
 def _declare_fused(weight: Parameter, bias: Parameter | None, segments: tuple[tuple[str, int], ...] | None) -> None:
-    """Record a fused weight's segments on it (output rows, dim 2) and on its bias (dim 3)."""
+    """Record a fused weight's segments (``named_segments``) on it (output rows, dim 2) and on its bias (dim 3)."""
     if segments is None:
         return
     weight.checkpoint_layout = {"fused": (2, segments)}
@@ -130,7 +165,7 @@ class LinearLayer(AbstractModuleBase):
 
         self.in_features = in_features
         self.out_features = out_features
-        self.fused_segments = _named_segments(fused_segments)
+        self.fused_segments = None if fused_segments is None else named_segments(fused_segments)
 
         if weight_init is None:
             k = math.sqrt(1.0 / in_features)
@@ -231,7 +266,7 @@ class ColumnParallelLinear(AbstractModuleBase):
         self.replicate_input = replicate_input
         self.axis_name = axis_name
         self.cluster_axis = ttml.mesh().axis_index(axis_name)
-        fused_segments = _named_segments(fused_segments)
+        fused_segments = None if fused_segments is None else named_segments(fused_segments)
 
         if weight_init is None:
             k = math.sqrt(1.0 / in_features)

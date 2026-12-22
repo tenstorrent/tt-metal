@@ -330,7 +330,8 @@ def test_lora_declares_the_rows_it_adds_to(tp_mesh, tmp_path, expect_error):
         assert infos[f"{head}/lora_B"].transform == Pad(2, 100, 128), head
     with expect_error(ValueError, "must name every segment"):
         ColumnParallelLinear(DIM, 96, has_bias=False, fused_segments=(64, 32))
-    # Named segments are only recorded by the layer; a bad one is refused by the first save, before anything is written.
+    # The layer checks the segments themselves; ones that do not fit the weight are refused by the first save, before
+    # anything is written.
     for segments, message in (
         ((("q", 63), ("kv", 33)), "segment size 63 is not divisible by the 2 shards"),
         ((("q", 32), ("kv", 32)), r"fused_segments \(32, 32\) sum to 64 but the fused dim has 96 rows"),
