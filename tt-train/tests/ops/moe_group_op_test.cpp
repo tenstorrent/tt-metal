@@ -4,7 +4,8 @@
 
 #include <gtest/gtest.h>
 
-#include <algorithm>
+#include <array>
+#include <bit>
 #include <cstdint>
 #include <cstring>
 #include <tt-metalium/data_formats/bfloat16.hpp>
@@ -24,14 +25,9 @@
 
 namespace {
 
-constexpr uint32_t kTileH = 32U;
+constexpr uint32_t kTileH = tt::constants::TILE_HEIGHT;
 constexpr uint32_t kSentinel = 0xFFFFFFFFU;
 constexpr uint16_t kKSlotSentinel = 0xFFFFU;
-
-// Float-comparison tolerance for bf16-derived outputs. Single source of truth so
-// rtol/atol stay consistent across all checks in this test file.
-constexpr float kRtol = 1e-3F;
-constexpr float kAtol = 1e-3F;
 
 class MoeGroupTest : public ::testing::Test {
 protected:
@@ -44,13 +40,6 @@ protected:
     }
 };
 
-// num_workers as picked by split_work_to_cores(grid, total_tiles).
-uint32_t compute_num_workers(uint32_t e_local, uint32_t k, uint32_t d, uint32_t b, uint32_t s) {
-    const uint32_t grid = ttml::test_utils::num_worker_cores();
-    const uint32_t t_cap = ttml::test_utils::moe_group_capacity_rows(e_local, k, d * b * s);
-    return std::min(t_cap / kTileH, grid);
-}
-
 struct GroupReference {
     std::vector<float> grouped;         // [T_cap * H], row-major
     std::vector<float> grouped_scores;  // [T_cap]
@@ -58,120 +47,70 @@ struct GroupReference {
     std::vector<uint32_t> counts;       // [e_local]
     std::vector<uint32_t> offsets;      // [e_local + 1]
     std::vector<uint32_t> plan;         // [T_cap]
-    uint32_t t_cap{};
-    uint32_t h{};
 };
 
-// CPU reference matching moe_group: identical scan layout, per-core padding,
-// 32-row tail rounding. `num_total_cores` is the host-side scan core count
-// (= num_workers from split_work_to_cores).
+// What moe_group must write: every local expert's rows in token order, packed from the start of the expert's slot,
+// and a slot that ends at the next multiple of 32 rows. Every row no token owns is empty: plan holds the sentinel,
+// the score is 0, k_slot holds its sentinel and the row of `grouped` is zero. The layout does not depend on how the
+// op splits the tokens over cores.
 GroupReference moe_group_reference(
     const xt::xarray<float>& dispatched,   // [D, B, S, H] (already bf16-roundtripped if needed)
     const xt::xarray<uint32_t>& metadata,  // [D, B, S, K]
     const xt::xarray<float>& scores,       // [D, B, S, K] (bf16-roundtripped)
     const std::vector<uint16_t>& local_expert_ids,
     uint32_t k,
-    uint32_t num_total_cores,
-    uint32_t t_cap_override) {
+    uint32_t t_cap) {
     const uint32_t D = static_cast<uint32_t>(dispatched.shape(0));
     const uint32_t B = static_cast<uint32_t>(dispatched.shape(1));
     const uint32_t S = static_cast<uint32_t>(dispatched.shape(2));
     const uint32_t H = static_cast<uint32_t>(dispatched.shape(3));
     const uint32_t E_local = static_cast<uint32_t>(local_expert_ids.size());
     const uint32_t total_rows = D * B * S;
-    const uint32_t T_cap =
-        t_cap_override > 0 ? t_cap_override : ttml::test_utils::moe_group_capacity_rows(E_local, k, total_rows);
 
-    // Hit mask + k_slot per (expert, row).
-    std::vector<uint8_t> hits(static_cast<size_t>(E_local) * total_rows, 0);
-    std::vector<uint32_t> k_slots(static_cast<size_t>(E_local) * total_rows, kKSlotSentinel);
     std::vector<uint32_t> counts(E_local, 0);
+    std::vector<uint32_t> offsets(E_local + 1, 0);
+    std::vector<uint32_t> plan(t_cap, kSentinel);
+    std::vector<float> grouped_scores(t_cap, 0.0F);
+    std::vector<uint32_t> k_slot(t_cap, kKSlotSentinel);
+    std::vector<float> grouped(static_cast<size_t>(t_cap) * H, 0.0F);
+
     for (uint32_t e = 0; e < E_local; ++e) {
         const uint32_t leid = local_expert_ids[e];
         for (uint32_t t = 0; t < total_rows; ++t) {
             for (uint32_t ki = 0; ki < k; ++ki) {
-                const uint32_t md = metadata.flat(t * k + ki);
-                if (md == leid) {
-                    hits[e * total_rows + t] = 1;
-                    k_slots[e * total_rows + t] = ki;
-                    ++counts[e];
-                    break;
-                }
-            }
-        }
-    }
-
-    const uint32_t slice_size = (total_rows + num_total_cores - 1U) / num_total_cores;
-    const uint32_t cur_align = ttml::test_utils::moe_group_cursor_align();
-
-    // local_counts[c, e]
-    std::vector<uint32_t> local_counts(num_total_cores * E_local, 0);
-    for (uint32_t c = 0; c < num_total_cores; ++c) {
-        const uint32_t s_start = c * slice_size;
-        if (s_start >= total_rows) {
-            continue;
-        }
-        const uint32_t s_end = std::min(s_start + slice_size, total_rows);
-        for (uint32_t e = 0; e < E_local; ++e) {
-            uint32_t cc = 0;
-            for (uint32_t t = s_start; t < s_end; ++t) cc += hits[e * total_rows + t];
-            local_counts[c * E_local + e] = cc;
-        }
-    }
-
-    std::vector<uint32_t> offsets(E_local + 1, 0);
-    for (uint32_t e = 0; e < E_local; ++e) {
-        uint32_t running = offsets[e];
-        for (uint32_t c = 0; c < num_total_cores; ++c) {
-            running += tt::round_up(local_counts[c * E_local + e], cur_align);
-        }
-        offsets[e + 1] = tt::round_up(running, kTileH);
-    }
-
-    std::vector<uint32_t> plan(T_cap, kSentinel);
-    std::vector<float> grouped_scores(T_cap, 0.0F);
-    std::vector<uint32_t> k_slot_out(T_cap, kKSlotSentinel);
-    std::vector<float> grouped(static_cast<size_t>(T_cap) * H, 0.0F);
-
-    for (uint32_t e = 0; e < E_local; ++e) {
-        uint32_t running = offsets[e];
-        for (uint32_t c = 0; c < num_total_cores; ++c) {
-            const uint32_t s_start = c * slice_size;
-            if (s_start >= total_rows)
-                continue;
-            const uint32_t s_end = std::min(s_start + slice_size, total_rows);
-            uint32_t n = 0;
-            for (uint32_t t = s_start; t < s_end; ++t) {
-                if (!hits[e * total_rows + t])
+                if (metadata.flat(t * k + ki) != leid) {
                     continue;
-                plan[running + n] = t;
-                k_slot_out[running + n] = k_slots[e * total_rows + t];
-                const uint32_t ks = k_slots[e * total_rows + t];
-                grouped_scores[running + n] = scores.flat(t * k + ks);
-                for (uint32_t hh = 0; hh < H; ++hh) {
-                    grouped[(running + n) * H + hh] = dispatched.flat(t * H + hh);
                 }
-                ++n;
+                // The first pick that names the expert counts, as in the op.
+                const uint32_t row = offsets[e] + counts[e];
+                if (row < t_cap) {
+                    plan[row] = t;
+                    k_slot[row] = ki;
+                    grouped_scores[row] = scores.flat(t * k + ki);
+                    for (uint32_t hh = 0; hh < H; ++hh) {
+                        grouped[static_cast<size_t>(row) * H + hh] = dispatched.flat(t * H + hh);
+                    }
+                }
+                ++counts[e];
+                break;
             }
-            running += tt::round_up(n, cur_align);
         }
+        offsets[e + 1] = tt::round_up(offsets[e] + counts[e], kTileH);
     }
 
     return GroupReference{
         std::move(grouped),
         std::move(grouped_scores),
-        std::move(k_slot_out),
+        std::move(k_slot),
         std::move(counts),
         std::move(offsets),
-        std::move(plan),
-        T_cap,
-        H};
+        std::move(plan)};
 }
 
 // Build host inputs (dispatched + scores already bf16-roundtripped on the test
 // device, so the host reference compares apples-to-apples against device output).
-// Row-index broadcast, the default, keeps moe_group reorder checks (EXPECT_FLOAT_EQ on grouped rows)
-// trivially debuggable: out row N must equal the constant float(N).
+// Row-index broadcast, the default, makes a wrong row easy to read: row N holds the constant float(N). bf16 keeps
+// those constants apart only up to 256 tokens, so a larger case passes DispatchedPattern::UniformRandom.
 ttml::test_utils::moe::MoeHostInputs make_inputs(
     uint32_t D,
     uint32_t B,
@@ -255,6 +194,14 @@ DeviceOutputs run_op(
         dev_in.dispatched_bf16, dev_in.metadata_u16, dev_in.scores_bf16, dev_in.leids_u16, E_local, k));
 }
 
+// Whether two values hold the same bits. The op only moves values, so a float must keep its sign of zero and its
+// NaN payload, which == would not tell.
+template <typename T>
+bool same_value_bits(const T& a, const T& b) {
+    using Bytes = std::array<unsigned char, sizeof(T)>;
+    return std::bit_cast<Bytes>(a) == std::bit_cast<Bytes>(b);
+}
+
 void expect_outputs_match_reference(
     const DeviceOutputs& out,
     const ttml::test_utils::moe::MoeHostInputs& host,
@@ -269,65 +216,78 @@ void expect_outputs_match_reference(
     // device sees and can be fed straight into the reference.
     const auto& disp_rt = host.dispatched;
 
-    const uint32_t num_workers = compute_num_workers(E_local, k, D, B, S);
     const uint32_t t_cap = ttml::test_utils::moe_group_capacity_rows(E_local, k, D * B * S);
-    auto ref = moe_group_reference(disp_rt, host.metadata, host.scores, local_expert_ids, k, num_workers, t_cap);
+    auto ref = moe_group_reference(disp_rt, host.metadata, host.scores, local_expert_ids, k, t_cap);
+    ASSERT_LE(ref.offsets.back(), t_cap) << "the slots must fit the buffer";
 
-    ASSERT_EQ(out.T_cap, ref.t_cap);
-    ASSERT_EQ(out.counts.size(), ref.counts.size());
-    for (size_t i = 0; i < ref.counts.size(); ++i) {
-        EXPECT_EQ(out.counts[i], ref.counts[i]) << "counts[" << i << "]";
-    }
-    ASSERT_EQ(out.offsets.size(), ref.offsets.size());
-    for (size_t i = 0; i < ref.offsets.size(); ++i) {
-        EXPECT_EQ(out.offsets[i], ref.offsets[i]) << "offsets[" << i << "]";
-    }
-    ASSERT_EQ(out.plan.size(), ref.plan.size());
-    for (size_t i = 0; i < ref.plan.size(); ++i) {
-        EXPECT_EQ(out.plan[i], ref.plan[i]) << "plan[" << i << "]";
-    }
-    ASSERT_EQ(out.k_slot.size(), ref.k_slot.size());
-    for (size_t i = 0; i < ref.k_slot.size(); ++i) {
-        EXPECT_EQ(out.k_slot[i], ref.k_slot[i]) << "k_slot[" << i << "]";
-    }
-    ASSERT_EQ(out.grouped_scores.size(), ref.grouped_scores.size());
-    {
-        auto out_gs = xt::adapt(out.grouped_scores, std::vector<size_t>{out.grouped_scores.size()});
-        auto ref_gs = xt::adapt(ref.grouped_scores, std::vector<size_t>{ref.grouped_scores.size()});
-        EXPECT_TRUE(xt::allclose(out_gs, ref_gs, kRtol, kAtol))
-            << "grouped_scores allclose failed (rtol=" << kRtol << " atol=" << kAtol << ")";
-    }
-    // grouped: only ACTIVE rows (plan[i] != SENTINEL) are guaranteed equal to
-    // dispatched[plan[i]]. Pad rows are not part of the op contract — the
-    // ungroup op skips them via plan[i] == SENTINEL and weights them by 0
-    // grouped_scores, so any value there is harmless.
-    ASSERT_EQ(out.grouped.size(), ref.grouped.size());
-    const uint32_t H = out.H;
-    // moe_group only reorders dispatched rows into the grouped layout — no math is
-    // performed on the values — so each active grouped row must be bit-identical
-    // to the bf16-roundtripped dispatched source. EXPECT_FLOAT_EQ is intentional.
-    // The tile padding past an active row's H values must be zero: the expert matmul reads whole tiles.
-    ASSERT_EQ(out.grouped_padded.size(), static_cast<size_t>(ref.t_cap) * out.W_padded);
-    uint32_t nonzero_padding = 0;
-    for (uint32_t i = 0; i < ref.t_cap; ++i) {
-        const uint32_t src = ref.plan[i];
-        if (src == kSentinel)
-            continue;
-        for (uint32_t hh = 0; hh < H; ++hh) {
-            const float got = out.grouped[i * H + hh];
-            const float exp = disp_rt.flat(src * H + hh);
-            EXPECT_FLOAT_EQ(got, exp) << "grouped[" << i << ", " << hh << "] (plan=" << src << ")";
+    ASSERT_EQ(out.T_cap, t_cap);
+    EXPECT_EQ(out.counts, ref.counts);
+    EXPECT_EQ(out.offsets, ref.offsets);
+    // The tables are compared over the whole buffer and bit for bit: the op only moves values.
+    const auto expect_same_entries = [](const auto& got, const auto& expected, const char* table) {
+        ASSERT_EQ(got.size(), expected.size()) << table;
+        uint32_t wrong = 0;
+        for (size_t i = 0; i < expected.size(); ++i) {
+            if (!same_value_bits(got[i], expected[i]) && wrong++ < 8U) {
+                ADD_FAILURE() << table << "[" << i << "] is " << got[i] << ", expected " << expected[i];
+            }
         }
-        for (uint32_t hh = H; hh < out.W_padded; ++hh) {
+        EXPECT_EQ(wrong, 0U) << "entries of " << table << " that differ from the reference";
+    };
+    expect_same_entries(out.plan, ref.plan, "plan");
+    expect_same_entries(out.k_slot, ref.k_slot, "k_slot");
+    expect_same_entries(out.grouped_scores, ref.grouped_scores, "grouped_scores");
+    // grouped: a row a token owns is that token's row of `dispatched` and the empty rows of a slot are zero (the
+    // expert op and moe_ungroup's backward read whole slots). The tile padding past a row's H values is zero too:
+    // the expert matmul reads whole tiles. Rows past the last slot are never written, so they are not compared.
+    ASSERT_EQ(out.grouped.size(), ref.grouped.size());
+    ASSERT_EQ(out.grouped_padded.size(), static_cast<size_t>(t_cap) * out.W_padded);
+    const size_t row_bytes = out.H * sizeof(float);
+    uint32_t wrong_rows = 0;
+    uint32_t nonzero_padding = 0;
+    for (uint32_t i = 0; i < ref.offsets.back(); ++i) {
+        const size_t at = static_cast<size_t>(i) * out.H;
+        if (std::memcmp(&out.grouped[at], &ref.grouped[at], row_bytes) != 0 && wrong_rows++ < 8U) {
+            ADD_FAILURE() << "grouped row " << i << " plan=" << ref.plan[i];
+        }
+        for (uint32_t hh = out.H; hh < out.W_padded; ++hh) {
             nonzero_padding += static_cast<float>(out.grouped_padded[i * out.W_padded + hh]) != 0.0F ? 1U : 0U;
         }
     }
-    EXPECT_EQ(nonzero_padding, 0U) << "nonzero values in the tile padding of grouped's active rows";
+    EXPECT_EQ(wrong_rows, 0U) << "rows of grouped that differ from the reference";
+    EXPECT_EQ(nonzero_padding, 0U) << "nonzero values in the tile padding of the slots' rows";
 }
 
 void check_against_reference(
     const ttml::test_utils::moe::MoeHostInputs& host, const std::vector<uint16_t>& local_expert_ids, uint32_t k) {
     expect_outputs_match_reference(run_op(host, local_expert_ids, k), host, local_expert_ids, k);
+}
+
+// check_against_reference that also returns where the op's six outputs were in DRAM.
+std::vector<uint64_t> check_and_locate_outputs(
+    const ttml::test_utils::moe::MoeHostInputs& host, const std::vector<uint16_t>& local_expert_ids, uint32_t k) {
+    auto& dev = ttml::autograd::ctx().get_device();
+    const auto e_local = static_cast<uint32_t>(local_expert_ids.size());
+    const auto dev_in = ttml::test_utils::moe::to_device_inputs(host, local_expert_ids, &dev);
+    const auto result = ttml::metal::moe_group(
+        dev_in.dispatched_bf16, dev_in.metadata_u16, dev_in.scores_bf16, dev_in.leids_u16, e_local, k);
+    expect_outputs_match_reference(read_outputs(result), host, local_expert_ids, k);
+    return std::apply(
+        [](const auto&... output) { return std::vector<uint64_t>{output.buffer()->address()...}; }, result);
+}
+
+// Replaces the random routing of `host`: token t picks the expert ids picks_of(t), K of them and all different.
+template <typename PicksOf>
+void set_routing(ttml::test_utils::moe::MoeHostInputs& host, PicksOf picks_of) {
+    const auto k = static_cast<uint32_t>(host.metadata.shape(3));
+    const auto tokens = static_cast<uint32_t>(host.metadata.size()) / k;
+    for (uint32_t t = 0; t < tokens; ++t) {
+        const std::vector<uint32_t> picks = picks_of(t);
+        ASSERT_EQ(picks.size(), k);
+        for (uint32_t ki = 0; ki < k; ++ki) {
+            host.metadata.flat(t * k + ki) = picks[ki];
+        }
+    }
 }
 
 }  // namespace
@@ -386,16 +346,116 @@ TEST_F(MoeGroupTest, LargeELocal) {
     check_against_reference(make_inputs(D, B, S, H, E, K), leids, K);
 }
 
+// No token reaches a local expert: every slot has no rows, no core has a row to move and every table row is empty.
+TEST_F(MoeGroupTest, NoTokenIsLocal) {
+    constexpr uint32_t D = 2, B = 1, S = 32, H = 64;
+    constexpr uint32_t E = 4, K = 2;
+    const std::vector<uint16_t> leids = {5, 6};
+    check_against_reference(make_inputs(D, B, S, H, E, K), leids, K);
+}
+
+// Slots of very different sizes: expert 0 gets every token, expert 1 every 17th, expert 2 a single one and expert 3
+// none.
+TEST_F(MoeGroupTest, UnevenRouting) {
+    constexpr uint32_t D = 1, B = 2, S = 150, H = 64;
+    constexpr uint32_t E = 8, K = 2;
+    const std::vector<uint16_t> leids = {0, 1, 2, 3};
+    auto host = make_inputs(D, B, S, H, E, K, ttml::test_utils::moe::DispatchedPattern::UniformRandom);
+    set_routing(host, [](uint32_t t) -> std::vector<uint32_t> {
+        if (t == 211U) {
+            return {2U, 0U};
+        }
+        return {0U, t % 17U == 0U ? 1U : 5U};
+    });
+    check_against_reference(host, leids, K);
+}
+
+// 8 tokens, fewer than the cores that scan (one per tile-row of the buffer), so most of them scan nothing. Token t
+// picks experts 2t + 1 and 31 - t: a local expert with an even id gets no row, and its slot of no rows sits in front
+// of a slot with one.
+TEST_F(MoeGroupTest, FewerTokensThanScanningCores) {
+    constexpr uint32_t D = 1, B = 1, S = 8, H = 64;
+    constexpr uint32_t E = 32, K = 2;
+    std::vector<uint16_t> leids;
+    leids.reserve(16);
+    for (uint16_t i = 0; i < 16; ++i) leids.push_back(i);
+    auto host = make_inputs(D, B, S, H, E, K);
+    set_routing(host, [](uint32_t t) -> std::vector<uint32_t> { return {2U * t + 1U, 31U - t}; });
+    check_against_reference(host, leids, K);
+}
+
+// 33 tokens that all reach all 4 experts: every slot holds 33 rows and 31 empty ones, the most that the buffer's
+// extra tile per expert has to take.
+TEST_F(MoeGroupTest, EverySlotEndsIn31EmptyRows) {
+    constexpr uint32_t D = 1, B = 1, S = 33, H = 64;
+    constexpr uint32_t E = 4, K = 4;
+    const std::vector<uint16_t> leids = {0, 1, 2, 3};
+    check_against_reference(make_inputs(D, B, S, H, E, K), leids, K);
+}
+
+// The buffer has 5 tile-rows, so 5 cores scan 25 tokens each. Core 0 has 7 rows for the expert, core 1 has 25: they
+// start at row 7 of the slot and end at row 32, where the chunk they are staged in ends, so core 1 has nothing left
+// to write at the end. Core 2 has 5 rows, from row 32 on.
+TEST_F(MoeGroupTest, PieceEndsWhereItsChunkEnds) {
+    constexpr uint32_t D = 1, B = 1, S = 124, H = 64;
+    constexpr uint32_t E = 2, K = 1;
+    const std::vector<uint16_t> leids = {0};
+    auto host = make_inputs(D, B, S, H, E, K);
+    set_routing(host, [](uint32_t t) -> std::vector<uint32_t> { return {t < 7U || (t >= 25U && t < 55U) ? 0U : 9U}; });
+    check_against_reference(host, leids, K);
+}
+
+// Every core scans 75 tokens and each of them reaches both experts, so core c's rows of an expert start at row 75 * c
+// of the slot: the starts run through every remainder mod 8, and every core's piece is longer than two of the chunks
+// it is written in.
+TEST_F(MoeGroupTest, EveryCoreStartsAtAnotherRemainder) {
+    constexpr uint32_t D = 1, B = 1, H = 64;
+    constexpr uint32_t E = 2, K = 2;
+    const uint32_t S = 75U * ttml::test_utils::num_worker_cores();
+    const std::vector<uint16_t> leids = {1, 0};
+    check_against_reference(
+        make_inputs(D, B, S, H, E, K, ttml::test_utils::moe::DispatchedPattern::UniformRandom), leids, K);
+}
+
+// Every core scans 1,025 tokens, one more than a block of the scan holds, and every token reaches the expert: what a
+// core has staged at the end of its first block is carried into the second.
+TEST_F(MoeGroupTest, MoreThanOneScanBlockPerCore) {
+    constexpr uint32_t D = 1, B = 1, H = 32;
+    constexpr uint32_t E = 1, K = 1;
+    const uint32_t S = 1025U * ttml::test_utils::num_worker_cores();
+    const std::vector<uint16_t> leids = {0};
+    check_against_reference(
+        make_inputs(D, B, S, H, E, K, ttml::test_utils::moe::DispatchedPattern::UniformRandom), leids, K);
+}
+
+// A launch that fills its slots, then a launch of the same shapes with a row here and there, into the buffers the
+// first one left: nothing of the first launch may show, in the tables or in the empty rows of `grouped`. Expert 0
+// gets every 13th token, one per scanning core, and expert 1 every 41st.
+TEST_F(MoeGroupTest, FewRowsAfterAFullLaunch) {
+    using ttml::test_utils::moe::DispatchedPattern;
+    constexpr uint32_t D = 2, B = 1, S = 64, H = 64;
+    constexpr uint32_t E = 2, K = 2;
+    const std::vector<uint16_t> leids = {0, 1};
+    const auto full =
+        check_and_locate_outputs(make_inputs(D, B, S, H, E, K, DispatchedPattern::UniformRandom, 3U), leids, K);
+
+    auto few = make_inputs(D, B, S, H, E, K, DispatchedPattern::UniformRandom, 7U);
+    set_routing(few, [](uint32_t t) -> std::vector<uint32_t> {
+        return {t % 13U == 3U ? 0U : 8U, t % 41U == 5U ? 1U : 9U};
+    });
+    EXPECT_EQ(check_and_locate_outputs(few, leids, K), full) << "the second launch must get the first one's buffers";
+}
+
 // ============================================================================
 // Program-cache hits
 // ============================================================================
-// moe_group keys its programs on its attributes (e_local, k, D, B, S, H, and T_cap, which also depends on the grid) and
-// on the specs of its four inputs, so a launch on new tensors of the same shapes reuses the program. Each test clears
-// the cache so that its first launch builds the program, then launches again on new inputs while every tensor of the
-// first launch stays alive: the hit must read the new inputs, write the new outputs and leave the first launch's
-// outputs as they were. The two launches differ in every input: hidden rows and scores (seeds), routing (launch A
-// draws K = 2 of E = 4 experts per token, so about half the tokens reach each local expert; launch B has E = 2, so
-// every token reaches both) and the local expert ids. So every output differs too, counts and offsets included.
+// moe_group keys its programs on its attributes (e_local, k, D, B, S, H and T_cap) and on the specs of its four
+// inputs, so a launch on new tensors of the same shapes reuses the program. Each test clears the cache so that its
+// first launch builds the program, then launches again on new inputs while every tensor of the first launch stays
+// alive: the hit must read the new inputs, write the new outputs and leave the first launch's outputs as they were.
+// The two launches differ in every input: hidden rows and scores (seeds), routing (launch A draws K = 2 of E = 4
+// experts per token, so about half the tokens reach each local expert; launch B has E = 2, so every token reaches
+// both) and the local expert ids. So every output differs too, counts and offsets included.
 // ============================================================================
 
 namespace {
@@ -494,7 +554,8 @@ TEST_F(MoeGroupTest, CacheHitFreshTensorsTwoCoreGroups) {
 }
 
 TEST_F(MoeGroupTest, CacheHitFreshTensorsPartialGrid) {
-    // BasicShape's tokens with NonTileAlignedH's H: fewer T_cap tile-rows than cores, so a single core group on part
-    // of the grid.
-    expect_cache_hit_with_fresh_tensors(/*D=*/2, /*B=*/1, /*S=*/32, /*H=*/80);
+    // NonTileAlignedH's H, and tokens for two tile-rows more than a column of the grid has cores: a single core group
+    // on one full column and the start of the next.
+    const auto grid = ttml::autograd::ctx().get_device().compute_with_storage_grid_size();
+    expect_cache_hit_with_fresh_tensors(/*D=*/1, /*B=*/1, /*S=*/16U * static_cast<uint32_t>(grid.y), /*H=*/80);
 }

@@ -5,8 +5,8 @@
 // Worker writer: drains cb_out tiled pages to grouped DRAM.
 // - Skips DRAM writes for tile_rows >= offsets[E_local]/32. `grouped` is NOT
 //   pre-zeroed (it comes from a plain create_device_tensor), so those tail rows
-//   hold whatever the allocator handed us. That is deliberate: pad rows are not
-//   part of the op contract. moe_ffn_swiglu reads `grouped` only through
+//   hold whatever the allocator handed us. That is deliberate: the rows past the
+//   last slot are not part of the op contract. moe_ffn_swiglu reads `grouped` only through
 //   per-expert slices [offsets[e], offsets[e+1]) and synthesizes its own zeros
 //   for the trailing slack; moe_ungroup never receives `grouped` at all (it
 //   takes expert_out/plan/offsets/grouped_scores) and skips pad slots via
