@@ -1117,5 +1117,233 @@ TEST(ToChunkMap, CPU_AHeadAxisNeedsASchemeThatAddressesHeads) {
     EXPECT_ANY_THROW(to_chunk_map(model));
 }
 
+// --- temporal::Window (GLM 5.4 pass-2 SWA): the table rings at window.width, chunks are Snapshots ---
+// A Window retention policy addresses [prefix_len - width, prefix_len), so its table config is sized to
+// the ring (window.width tokens, not the model's max_seq_len) and its chunks are Snapshot, not full KV.
+TEST(ToChunkMap, CPU_ATemporalWindowRingsAtItsWidthAsSnapshotChunks) {
+    constexpr uint32_t window_width = kPrefillSeqLen / 2;  // the ring holds half the modelled sequence
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    for (CacheConfig& cache : model.caches) {
+        cache.spec.temporal = temporal::Window{WindowTokens{window_width}};
+    }
+
+    const KvChunkAddressTable table = to_chunk_map(model);
+    ASSERT_EQ(table.num_configs(), kPrefillConfigs);
+    for (uint32_t cfg = 0; cfg < table.num_configs(); ++cfg) {
+        const KvChunkAddressTableConfig& got = table.config(cfg);
+        EXPECT_EQ(got.max_sequence_length, window_width) << "cfg=" << cfg;
+        EXPECT_EQ(got.tensor_type, KvChunkTensorType::Snapshot) << "cfg=" << cfg;
+    }
+
+    // The addresser walks only [0, window.width) and leaves [window.width, max_seq_len) at size 0: the
+    // Window ring has no rows past its width. We check the K caches (every layer); the index_k cache
+    // only publishes a subset of layers, so looking it up at a non-published layer would also report 0.
+    for (uint32_t cfg = 0; cfg < kPrefillCols; ++cfg) {
+        for (uint32_t layer = 0; layer < model.geometry.num_layers; ++layer) {
+            EXPECT_GT(table.lookup(layer, 0, 0, cfg).size_bytes, 0u) << "cfg=" << cfg << " layer=" << layer;
+            EXPECT_GT(table.lookup(layer, window_width - kTileLocal, 0, cfg).size_bytes, 0u)
+                << "cfg=" << cfg << " layer=" << layer;
+        }
+    }
+}
+
+TEST(ToChunkMap, CPU_ATemporalWindowOfZeroWidthIsRejected) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    model.caches.front().spec.temporal = temporal::Window{WindowTokens{0}};
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+// --- Fail loudly on an unimplemented TemporalPolicy: silently falling through as Dense gives wrong rows ---
+TEST(ToChunkMap, CPU_RejectsUnimplementedTemporalPolicies) {
+    const std::vector<TemporalPolicy> unimplemented = {
+        temporal::None{}, temporal::Rolling{}, temporal::Static{}, temporal::BlockLocal{BlockLocalSpan{8192}}};
+    for (const TemporalPolicy& policy : unimplemented) {
+        CacheLayoutModel model = m3_prefill_model(kOneMesh);
+        model.caches.front().spec.temporal = policy;
+        EXPECT_ANY_THROW(to_chunk_map(model))
+            << "temporal variant " << policy.index() << " should be rejected until it has its own addressing";
+    }
+}
+
+// --- Per-config position_step: the per-cache stride between enumerated positions ---
+// Without the override, the per-cache stride is the sequence shard granule (d.tpc), so a cache that
+// shards its sequence at one token per block walks every token even when the model-wide geometry step
+// is a tile (GLM 5.4's one-token-per-row FP8 SWA cache).
+TEST(ToChunkMap, CPU_PositionStepDefaultsToTheSequenceShardGranule) {
+    const uint32_t row_bytes = 704;  // GLM 5.4's FP8 SWA row (aligned)
+    const uint32_t max_seq_len = 128;
+    const uint32_t num_slots = 2;
+    const uint64_t base = 0x80000ull;
+
+    CoreRangeSet grid(CoreRange(CoreCoord(0, 0), CoreCoord(kNumBanks - 1, 0)));
+    NdShardSpec nd{
+        Shape{1, 1, row_bytes},  // one-token-per-row sequence granule
+        grid,
+        ShardOrientation::ROW_MAJOR,
+        ShardDistributionStrategy::ROUND_ROBIN_1D};
+    const TensorSpec tensor(
+        Shape{num_slots, max_seq_len, row_bytes},
+        TensorLayout(DataType::FP8_E4M3, PageConfig(Layout::ROW_MAJOR), MemoryConfig(BufferType::DRAM, nd)));
+    const KvLayoutSpec spec{.tensor = tensor, .temporal = temporal::Dense{}, .arch = tt::ARCH::BLACKHOLE};
+    GenerationPolicy policy;
+    policy.bank_scheme = BankScheme::Natural;
+    policy.bank_order = BankOrder::Identity;
+    policy.k_chunk_size = KChunkSize{1};  // Natural pages by its shard block
+    policy.device_chunk_size = DeviceChunkSize{max_seq_len};
+    const CacheConfig config{
+        .spec = spec,
+        .topology = TensorTopology(MeshShape{1}, {MeshMapperConfig::Replicate{}}, {MeshCoordinate(0u)}),
+        .policy = policy,
+        .base_addr = base};
+    const MapGeometry geom{
+        // The model-wide step is TILE_WIDTH, but a cache with a 1-token shard granule must walk every token.
+        .num_layers = 1,
+        .num_slots = num_slots,
+        .max_seq_len = max_seq_len,
+        .position_step = kTileLocal};
+    const KvChunkAddressTable table = to_chunk_map({config}, tt::tt_fabric::MeshId{0}, MeshShape{1}, geom);
+
+    // A row at every token proves the per-cache stride is the shard granule, not the geometry's step.
+    uint32_t checked = 0;
+    for (uint32_t slot = 0; slot < num_slots; ++slot) {
+        for (uint32_t pos = 0; pos < max_seq_len; ++pos) {
+            EXPECT_GT(table.lookup(0, pos, slot, 0u).size_bytes, 0u) << "slot=" << slot << " pos=" << pos;
+            ++checked;
+        }
+    }
+    EXPECT_EQ(checked, num_slots * max_seq_len);
+}
+
+TEST(ToChunkMap, CPU_PositionStepOnTheConfigOverridesTheDefault) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    model.caches.front().position_step = 2 * kTileLocal;  // walk every other tile
+    const KvChunkAddressTable table = to_chunk_map(model);
+    // The overridden cache has rows only at positions that are a multiple of its explicit step.
+    for (uint32_t pos = 0; pos < kPrefillSeqLen; pos += kTileLocal) {
+        const KvCacheLocation loc = table.lookup(0, pos, 0, 0u);
+        if (pos % (2 * kTileLocal) == 0) {
+            EXPECT_GT(loc.size_bytes, 0u) << "pos=" << pos;
+        } else {
+            EXPECT_EQ(loc.size_bytes, 0u) << "pos=" << pos;
+        }
+    }
+}
+
+TEST(CacheLayoutModel, CPU_PositionStepRoundTrips) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    model.caches.front().position_step = 1;      // GLM 5.4's one-token SWA stride
+    model.caches[1].position_step = kTileLocal;  // an explicit, non-default step
+    // Other caches keep position_step == nullopt, so the default survives too.
+    const CacheLayoutModel imported = import_cache_layout_model_from_protobuf(export_to_protobuf(model));
+    ASSERT_EQ(imported.caches.size(), model.caches.size());
+    for (size_t i = 0; i < model.caches.size(); ++i) {
+        EXPECT_EQ(imported.caches[i].position_step, model.caches[i].position_step) << "cache=" << i;
+    }
+}
+
+// --- sequence_axis(): a ROW_MAJOR cache with a non-TILE sequence granule ---
+// GLM 5.4's SWA cache pages one FP8 row per token, so its sequence shard granule is 1 instead of 32.
+// sequence_axis() has to find the chopped non-feature axis without relying on the TILE_WIDTH signal.
+TEST(ToChunkMap, CPU_RowMajorSequenceAxisIsDetectedWithANonTileGranule) {
+    const uint32_t num_slots = 4;
+    const uint32_t max_seq_len = 128;
+    const uint32_t row_bytes = 704;
+
+    CoreRangeSet grid(CoreRange(CoreCoord(0, 0), CoreCoord(kNumBanks - 1, 0)));
+    NdShardSpec nd{
+        Shape{1, 1, row_bytes},  // batch 1, seq granule 1, feature full-width
+        grid,
+        ShardOrientation::ROW_MAJOR,
+        ShardDistributionStrategy::ROUND_ROBIN_1D};
+    const TensorSpec tensor(
+        Shape{num_slots, max_seq_len, row_bytes},
+        TensorLayout(DataType::FP8_E4M3, PageConfig(Layout::ROW_MAJOR), MemoryConfig(BufferType::DRAM, nd)));
+    const KvLayoutSpec spec{.tensor = tensor, .temporal = temporal::Dense{}, .arch = tt::ARCH::BLACKHOLE};
+    ASSERT_TRUE(spec.sequence_axis().has_value());
+    EXPECT_EQ(*spec.sequence_axis(), 1u);  // last non-feature chopped axis
+    EXPECT_EQ(feature_width(spec.tensor), row_bytes);
+}
+
+TEST(ToChunkMap, CPU_RowMajorSequenceAxisIgnoresBatchAxesWithMoreThanOneSlot) {
+    const uint32_t num_slots = 8;  // batch extent larger than the seq granule
+    const uint32_t max_seq_len = 1024;
+    const uint32_t row_bytes = 256;
+
+    CoreRangeSet grid(CoreRange(CoreCoord(0, 0), CoreCoord(kNumBanks - 1, 0)));
+    NdShardSpec nd{
+        Shape{1, 1, row_bytes}, grid, ShardOrientation::ROW_MAJOR, ShardDistributionStrategy::ROUND_ROBIN_1D};
+    const TensorSpec tensor(
+        Shape{num_slots, max_seq_len, row_bytes},
+        TensorLayout(DataType::FP8_E4M3, PageConfig(Layout::ROW_MAJOR), MemoryConfig(BufferType::DRAM, nd)));
+    const KvLayoutSpec spec{.tensor = tensor, .temporal = temporal::Dense{}, .arch = tt::ARCH::BLACKHOLE};
+    // The sequence axis is the LAST non-feature chopped axis — not the batch axis, even though both
+    // are chopped at granule 1 with extent > 1.
+    ASSERT_TRUE(spec.sequence_axis().has_value());
+    EXPECT_EQ(*spec.sequence_axis(), 1u);
+}
+
+// --- Gapped `layers`: non-contiguous published layers around GLM 5.4's pass-2 SWA window ---
+// GLM 5.4 publishes its full-attention cache on layers 0..53 and 82..105, with pass-2 SWA on 54..81.
+// The full-attention cache holds every layer in [0, 106) but only publishes the gapped list; the
+// addresser must only write rows for the published layers, leaving the SWA layers empty.
+TEST(ToChunkMap, CPU_GappedPublishedLayersLeaveTheGapAtSizeZero) {
+    const uint32_t total_layers = 106;
+    std::vector<uint32_t> published;
+    for (uint32_t layer = 0; layer < 54; ++layer) {
+        published.push_back(layer);
+    }
+    for (uint32_t layer = 82; layer < total_layers; ++layer) {
+        published.push_back(layer);
+    }
+
+    const uint32_t num_slots = 2;
+    const uint32_t max_seq_len = kPrefillSeqLen;
+    const uint64_t base = 0x40000ull;
+
+    const KvLayoutSpec spec{
+        .tensor = make_bfp8_ndshard_spec(
+            Shape{num_slots, 1, max_seq_len, kPrefillHeadDim}, Shape{1, 1, kTileLocal, kPrefillHeadDim}),
+        .temporal = temporal::Dense{},
+        .arch = tt::ARCH::BLACKHOLE};
+    GenerationPolicy policy;
+    policy.bank_scheme = BankScheme::Natural;
+    policy.bank_order = BankOrder::Identity;
+    policy.k_chunk_size = KChunkSize{kTileLocal};
+    policy.device_chunk_size = DeviceChunkSize{max_seq_len};
+    const CacheConfig config{
+        .spec = spec,
+        .topology = TensorTopology(
+            MeshShape{1}, {MeshMapperConfig::Replicate{}}, std::vector<MeshCoordinate>{MeshCoordinate(0u)}),
+        .policy = policy,
+        .base_addr = base,
+        .name = "full_attn_k_h0",
+        .layers = published,
+        .first_layer = 0,
+        .num_layers = total_layers};
+    const MapGeometry geom{
+        .num_layers = total_layers, .num_slots = num_slots, .max_seq_len = max_seq_len, .position_step = kTileLocal};
+    const KvChunkAddressTable table = to_chunk_map({config}, tt::tt_fabric::MeshId{0}, MeshShape{1}, geom);
+
+    const uint32_t cfg = table.config_id_of("full_attn_k_h0");
+    for (uint32_t layer = 0; layer < total_layers; ++layer) {
+        const bool publishes = std::binary_search(published.begin(), published.end(), layer);
+        const KvCacheLocation loc = table.lookup(layer, 0, 0, cfg);
+        if (publishes) {
+            EXPECT_GT(loc.size_bytes, 0u) << "published layer " << layer << " has no row";
+        } else {
+            EXPECT_EQ(loc.size_bytes, 0u) << "gap layer " << layer << " has a row";
+        }
+    }
+    // Both ends of each contiguous run are addressed; the gap in the middle has no rows at any
+    // position, not just at position 0.
+    for (uint32_t pos = 0; pos < max_seq_len; pos += kTileLocal) {
+        EXPECT_GT(table.lookup(53, pos, 0, cfg).size_bytes, 0u) << "pos=" << pos;
+        EXPECT_GT(table.lookup(82, pos, 0, cfg).size_bytes, 0u) << "pos=" << pos;
+        for (uint32_t layer = 54; layer < 82; ++layer) {
+            EXPECT_EQ(table.lookup(layer, pos, 0, cfg).size_bytes, 0u) << "layer=" << layer << " pos=" << pos;
+        }
+    }
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::internal::disaggregation
