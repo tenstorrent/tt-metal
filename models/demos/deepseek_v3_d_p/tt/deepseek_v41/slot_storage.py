@@ -12,6 +12,7 @@ from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, KV_HEAD, PAIR_LAYERS
 
 DEPTH = CHUNK + 128
+KV_ROW_BYTES = 320
 STRIPE_ROWS = 32
 SLAB_ROWS = 32 * STRIPE_ROWS
 
@@ -21,9 +22,9 @@ def history_stride(capacity):
     return (capacity + SLAB_ROWS - 1) // SLAB_ROWS * STRIPE_ROWS
 
 
-def history_shard(mesh, slots, stride, width):
-    """One BF16 DRAM page per pair, striped across both mesh axes in row-major order."""
-    shard = ttnn.zeros((slots, 1, stride, width), dtype=ttnn.bfloat16, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+def history_shard(mesh, slots, stride, width, dtype):
+    """One DRAM page per pair, striped across both mesh axes in row-major order."""
+    shard = ttnn.zeros((slots, 1, stride, width), dtype=dtype, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
     # A replicated allocation may describe the mesh with a single flat
     # axis. Both the distribution and its placements must use the 8x4 mesh.
     rows, cols = mesh.shape
@@ -42,10 +43,6 @@ def uint32_buffer(mesh, *shape):
         device=mesh,
         memory_config=ttnn.DRAM_MEMORY_CONFIG,
     )
-
-
-def history_buffer(mesh, rows, width):
-    return ttnn.zeros((1, 1, rows, width), dtype=ttnn.bfloat16, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
 
 
 class SlotStorage:
@@ -85,7 +82,7 @@ class SlotStorage:
         if layer not in self._histories:
             stride = history_stride(self.max_seq_len // 2)
             self._histories[layer] = (
-                history_shard(self.mesh, self.slots, stride, 512),
-                history_shard(self.mesh, self.slots, stride, 128),
+                history_shard(self.mesh, self.slots, stride, KV_ROW_BYTES, ttnn.uint8),
+                history_shard(self.mesh, self.slots, stride, 128, ttnn.bfloat16),
             )
         return self._histories[layer]
