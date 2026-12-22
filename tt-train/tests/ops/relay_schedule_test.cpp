@@ -71,6 +71,14 @@ TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
         for (uint32_t c = 1U; c <= C; ++c) {
             EXPECT_EQ(changes[c], 2U);
             EXPECT_EQ(revisits[c], 1U);
+            std::set<uint32_t> finished;
+            for (uint32_t t = 0U; t <= s.last_step(); ++t) {
+                const bool hands_over = t == s.last_step() || s.changes_column(c, t + 1U);
+                if (hands_over && s.leaves_column_for_good(c, t)) {
+                    ASSERT_TRUE(finished.insert(s.pair(c, t).j).second);
+                }
+            }
+            EXPECT_EQ(finished.size(), 2U);
         }
         for (uint32_t i = 1U; i <= s.T(); ++i) {
             for (uint32_t j = 1U; j <= i; ++j) {
@@ -125,48 +133,44 @@ TEST(RelayScheduleTest, SerpentineLayoutAndPartialRowRegionAreExact) {
     }
 }
 
-TEST(RelayScheduleTest, SplitStatisticCoversSpecialsBorrowsAndPrecision) {
+TEST(RelayScheduleTest, SplitStatisticIsExactAndKeepsSpecials) {
     using ttml::metal::ops::relay_sdpa_bw::split_statistic;
     const auto bf16_to_double = [](uint16_t h) {
         return static_cast<double>(std::bit_cast<float>(static_cast<uint32_t>(h) << 16));
     };
+    const auto expect_hi_only = [](uint32_t bits, uint16_t expected_hi) {
+        uint16_t hi = 0U, mid = 1U, lo = 1U;
+        split_statistic(bits, hi, mid, lo);
+        EXPECT_EQ(hi, expected_hi) << std::hex << bits;
+        EXPECT_EQ(mid, 0U) << std::hex << bits;
+        EXPECT_EQ(lo, 0U) << std::hex << bits;
+    };
 
-    // ±0, subnormals (e = 0), and tiny normals (e = 1..7) pass through to hi with lo = 0.
-    for (uint32_t bits :
-         {0x00000000U, 0x80000000U, 0x00000001U, 0x807FFFFFU, 0x00800000U, 0x03FFFFFFU, 0x83ABCDEFU}) {
-        uint16_t hi = 1U, lo = 1U;
-        split_statistic(bits, hi, lo);
-        EXPECT_EQ(hi, static_cast<uint16_t>(bits >> 16));
-        EXPECT_EQ(lo, 0U);
+    // ±0, subnormals, tiny normals (e = 1..7) and ±inf pass through to hi; NaNs map to canonical qNaN 0x7FC0.
+    for (uint32_t bits : {0x00000000U, 0x80000000U, 0x00000001U, 0x807FFFFFU, 0x00800000U, 0x03FFFFFFU, 0x83ABCDEFU,
+                          0x7F800000U, 0xFF800000U}) {
+        expect_hi_only(bits, static_cast<uint16_t>(bits >> 16));
+    }
+    for (uint32_t bits : {0x7FC00000U, 0xFFC00000U, 0x7F800001U, 0xFF800001U, 0x7FBFFFFFU}) {
+        expect_hi_only(bits, uint16_t{0x7FC0U});
     }
 
-    // ±inf preserved; quiet, signaling, and low-16-bit-payload NaNs map to canonical qNaN 0x7FC0.
-    for (uint32_t inf_bits : {0x7F800000U, 0xFF800000U}) {
-        uint16_t hi = 0U, lo = 1U;
-        split_statistic(inf_bits, hi, lo);
-        EXPECT_EQ(hi, static_cast<uint16_t>(inf_bits >> 16));
-        EXPECT_EQ(lo, 0U);
-    }
-    for (uint32_t nan_bits : {0x7FC00000U, 0xFFC00000U, 0x7F800001U, 0xFF800001U, 0x7FBFFFFFU}) {
-        uint16_t hi = 0U, lo = 1U;
-        split_statistic(nan_bits, hi, lo);
-        EXPECT_EQ(hi, uint16_t{0x7FC0U});
-        EXPECT_EQ(lo, 0U);
-    }
-
-    // Normal range 8 <= e <= 254: test m_hi == 0 borrow, m_hi != 0 borrow, and lo rounding carry across bit 23.
+    // hi + mid + lo == x for |x| >= 2^-103 (e >= 24); below that only parts under 2^-126 are dropped.
     constexpr std::array<uint32_t, 8> kMantissas = {
         0x000000U, 0x000001U, 0x00FFFFU, 0x010000U, 0x01FFFFU, 0x408123U, 0x7F0000U, 0x7FFFFFU};
-    for (uint32_t e : {8U, 9U, 100U, 127U, 130U, 200U, 254U}) {
+    for (uint32_t e : {8U, 23U, 24U, 100U, 127U, 130U, 147U, 200U, 254U}) {
         for (uint32_t sign : {0U, 0x80000000U}) {
             for (uint32_t mant : kMantissas) {
                 const uint32_t bits = sign | (e << 23) | mant;
-                uint16_t hi = 0U, lo = 0U;
-                split_statistic(bits, hi, lo);
+                uint16_t hi = 0U, mid = 0U, lo = 0U;
+                split_statistic(bits, hi, mid, lo);
                 const double x = static_cast<double>(std::bit_cast<float>(bits));
-                const double reconstructed = bf16_to_double(hi) + bf16_to_double(lo);
-                ASSERT_TRUE(std::isfinite(reconstructed));
-                EXPECT_LE(std::abs(reconstructed - x), std::ldexp(std::abs(x), -15)) << "bits=" << std::hex << bits;
+                const double sum = bf16_to_double(hi) + bf16_to_double(mid) + bf16_to_double(lo);
+                const double bar = e >= 24U ? 0.0 : std::ldexp(1.0, -126);
+                EXPECT_LE(std::abs(sum - x), bar) << "bits=" << std::hex << bits;
+                for (uint16_t part : {mid, lo}) {
+                    EXPECT_TRUE(part == 0U || (part & 0x8000U) == (bits >> 16 & 0x8000U)) << std::hex << bits;
+                }
             }
         }
     }

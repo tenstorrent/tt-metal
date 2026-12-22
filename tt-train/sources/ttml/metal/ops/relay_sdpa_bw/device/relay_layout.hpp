@@ -23,6 +23,7 @@ struct RelayCbSpec {
     uint32_t index, alias_index;
     tt::DataFormat format;
     uint32_t page_bytes, pages;
+    uint32_t bf16_view_index = kNoAlias;
 };
 
 // Every core uses this exact CB layout so peer L1 addresses match across the group.
@@ -32,7 +33,7 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
     const uint32_t bf = tt::tile_size(kBf16), f32 = tt::tile_size(kFp32);
     const uint32_t tok = static_cast<uint32_t>(tt::tt_metal::hal::get_dram_alignment());
     const uint32_t rowT = Bt * Wt;
-    const std::array<RelayCbSpec, 22> specs = {{
+    const std::array<RelayCbSpec, 23> specs = {{
         {cb::kQuery, kNoAlias, kBf16, bf, 2U * rowT},
         {cb::kKey, kNoAlias, kBf16, bf, rowT},
         {cb::kValue, kNoAlias, kBf16, bf, rowT},
@@ -47,12 +48,13 @@ void for_each_relay_cb(uint32_t Bt, uint32_t Wt, Fn&& fn) {
         {cb::kGradScores, kNoAlias, kFp32, f32, Bt * Bt},
         {cb::kNegLseHi, kNoAlias, kBf16, bf, 2U * Bt},
         {cb::kNegDHi, kNoAlias, kBf16, bf, 2U * Bt},
-        {cb::kGradQuerySeed, cb::kGradQueryOut, kFp32, f32, 2U * rowT},
+        {cb::kGradQuerySeed, cb::kGradQueryOut, kFp32, f32, 2U * rowT, cb::kGradBf16},
         {cb::kKeyT, kNoAlias, kBf16, bf, rowT},
         {cb::kGradKeySeed, cb::kGradKeyOut, kFp32, f32, rowT},
         {cb::kGradKeyAccum, kNoAlias, kFp32, f32, rowT},
         {cb::kGradValueSeed, cb::kGradValueOut, kFp32, f32, rowT},
         {cb::kGradValueAccum, kNoAlias, kFp32, f32, rowT},
+        {cb::kNegLseMid, kNoAlias, kBf16, bf, 2U * Bt},
         {cb::kNegDLo, kNoAlias, kBf16, bf, 2U * Bt},
         {cb::kStatsReady, kNoAlias, kBf16, tok, 2U},
     }};

@@ -77,7 +77,10 @@ constexpr uint32_t cb_slot_release = cb::kSlotRelease;
 // Also the zero operand of the mask add, read without a wait: the writer zeroes it before it pushes c_6.
 constexpr uint32_t cb_fence = cb::kFence;
 constexpr uint32_t cb_neg_lse_lo = cb::kNegLseLo;
+constexpr uint32_t cb_neg_lse_mid = cb::kNegLseMid;
 constexpr uint32_t cb_attention_weights = cb::kAttnWeights;
+// Only sets the packer to bf16: final gradients are packed through the fp32 out views, at their tile stride.
+constexpr uint32_t cb_grad_bf16 = cb::kGradBf16;
 constexpr uint32_t cb_grad_scores = cb::kGradScores;
 constexpr uint32_t cb_neg_lse_hi = cb::kNegLseHi;
 constexpr uint32_t cb_neg_d_hi = cb::kNegDHi;
@@ -103,10 +106,12 @@ void unpacker_fence() {
 }
 
 // Finalize dQ_i on its last active step: transpose each tile in place from dQ_i^T back to standard DRAM tile layout
-// (UNP0 face swap + 32-bit DST transpose, pack). Runs once per row block, never on intermediate relay hops or spills.
+// (UNP0 face swap + 32-bit DST transpose) and pack it as bf16 into the front half of its fp32 tile. Runs once per row
+// block, never on intermediate relay hops or spills.
 void transpose_packet_in_place() {
     reconfig_data_format_srca(cb_grad_query_seed);
     transpose_init(cb_grad_query_seed);
+    pack_reconfig_data_format(cb_grad_bf16);
     for (uint32_t p = 0; p < kRowTiles; ++p) {
         tile_regs_acquire();
         transpose_tile(cb_grad_query_seed, p, 0);
@@ -115,7 +120,25 @@ void transpose_packet_in_place() {
         pack_tile</*out_of_order_output=*/true>(0, cb_grad_query_out, p);
         tile_regs_release();
     }
+    pack_reconfig_data_format(cb_grad_query_out);
     unpacker_fence();
+}
+
+// Repack a column's finished fp32 dV_j or dK_j as bf16 into the front half of each of its tiles.
+void narrow_column_in_place(const uint32_t cb_fp32_view, const uint32_t cb_out) {
+    unpacker_fence();
+    reconfig_data_format_srca(cb_fp32_view);
+    copy_init(cb_fp32_view);
+    pack_reconfig_data_format(cb_grad_bf16);
+    for (uint32_t p = 0; p < kRowTiles; ++p) {
+        tile_regs_acquire();
+        copy_tile(cb_fp32_view, p, 0);
+        tile_regs_commit();
+        tile_regs_wait();
+        pack_tile</*out_of_order_output=*/true>(0, cb_out, p);
+        tile_regs_release();
+    }
+    pack_reconfig_data_format(cb_out);
 }
 
 // Stage 0: transpose the column-stationary K_j into K_j^T in (e, b) tile order (tile e * Bt + b).
@@ -144,8 +167,15 @@ void transpose_key_block() {
 // Copy a finished column accumulator (dV_j or dK_j) from cb_accum into the writer's cb_out.
 // For dV_j (scaled=true), multiplies by sqrt(d) (inv_scaler_bits) to undo the 1/sqrt(d) folded into P'^T.
 // When seeded=true (column revisit or GQA gi > 0), cb_out holds the DRAM partial and packer L1_acc adds onto it.
+// When is_final=true, the fp32 sum is complete and is narrowed to bf16 for the output tensor.
 void hand_over(
-    const uint32_t cb_accum, const uint32_t cb_out, const uint32_t cb_prev_pack, const bool scaled, const bool seeded) {
+    const uint32_t cb_accum,
+    const uint32_t cb_out,
+    const uint32_t cb_fp32_view,
+    const uint32_t cb_prev_pack,
+    const bool scaled,
+    const bool seeded,
+    const bool is_final) {
     cb_wait_front(cb_accum, kRowTiles);
     cb_reserve_back(cb_out, kRowTiles);
     pack_reconfig_data_format(cb_prev_pack, cb_out);
@@ -171,19 +201,36 @@ void hand_over(
     if (seeded) {
         pack_reconfig_l1_acc(0);
     }
+    if (is_final) {
+        narrow_column_in_place(cb_fp32_view, cb_out);
+    }
     cb_push_back(cb_out, kRowTiles);
     cb_pop_front(cb_accum, kRowTiles);
 }
 
 // Stage 4: hand off finished column gradients (dV_j, dK_j) to the writer for DRAM flush on column swap / head end.
 // When seeded, the writer's DRAM seed already lies in the out slot, and the packer adds the accumulator onto it.
-void handover_column_gradients(const bool seeded) {
+void handover_column_gradients(const bool seeded, const bool is_final) {
     if (seeded) {
         cb_wait_front(cb_grad_value_seed, kRowTiles);
         cb_wait_front(cb_grad_key_seed, kRowTiles);
     }
-    hand_over(cb_grad_value_accum, cb_grad_value_out, cb_grad_key_accum, /*scaled=*/true, seeded);
-    hand_over(cb_grad_key_accum, cb_grad_key_out, cb_grad_value_out, /*scaled=*/false, seeded);
+    hand_over(
+        cb_grad_value_accum,
+        cb_grad_value_out,
+        cb_grad_value_seed,
+        cb_grad_key_accum,
+        /*scaled=*/true,
+        seeded,
+        is_final);
+    hand_over(
+        cb_grad_key_accum,
+        cb_grad_key_out,
+        cb_grad_key_seed,
+        cb_grad_value_out,
+        /*scaled=*/false,
+        seeded,
+        is_final);
     if (seeded) {
         cb_pop_front(cb_grad_value_seed, kRowTiles);
         cb_pop_front(cb_grad_key_seed, kRowTiles);
@@ -222,12 +269,13 @@ void bcast_row_acc(const uint32_t cb, const uint32_t tile_idx, const uint32_t ds
 // Stage 1a: pre-seed FP32 DST before the score matmuls so score_seed and -D are folded in with zero extra add passes:
 //   score_reg(i) = score_seed[a] = -(L_i + 0.5 * ln(d)) * sqrt(d)
 //   grad_reg(i)  = -D_i = -rowsum(dO_i * O_i)
-// Both hi and lo halves are bf16 (same format as K/V/Q/dO), so compute_scores never reconfigures SrcB.
-// DEST is already zeroed by tile_regs_release(), so both halves accumulate directly via B2D ROW ELWADD.
+// All statistic parts are bf16 (same format as K/V/Q/dO), so compute_scores never reconfigures SrcB.
+// DEST is already zeroed by tile_regs_release(), so all parts accumulate directly via B2D ROW ELWADD.
 void broadcast_group_statistics(const uint32_t a, const uint32_t n_live) {
     bcast_row_acc_init(cb_neg_lse_hi);
     for (uint32_t i = 0; i < n_live; ++i) {
         bcast_row_acc(cb_neg_lse_hi, a, score_reg(i));
+        bcast_row_acc(cb_neg_lse_mid, a, score_reg(i));
         bcast_row_acc(cb_neg_lse_lo, a, score_reg(i));
         bcast_row_acc(cb_neg_d_hi, a, grad_reg(i));
         bcast_row_acc(cb_neg_d_lo, a, grad_reg(i));
@@ -482,7 +530,7 @@ void begin_column(const bool releases_previous) {
     transpose_key_block();
 }
 
-// Wait for the reader's row packet (Q_i, dO_i) and the writer's column V_j + expanded (hi, lo) statistics.
+// Wait for the reader's row packet (Q_i, dO_i) and the writer's column V_j + expanded bf16 statistic parts.
 // dQ_i seed is awaited inside update_grad_query so compute_scores can start before a relayed dQ_i arrives.
 void wait_packet() {
     cb_wait_front(cb_query, kRowTiles);
@@ -490,6 +538,7 @@ void wait_packet() {
     cb_wait_front(cb_grad_output, kRowTiles);
     cb_wait_front(cb_neg_lse_hi, Bt);
     cb_wait_front(cb_neg_d_hi, Bt);
+    cb_wait_front(cb_neg_lse_mid, Bt);
     cb_wait_front(cb_neg_lse_lo, Bt);
     cb_wait_front(cb_neg_d_lo, Bt);
 }
@@ -501,6 +550,7 @@ void release_packet() {
     cb_pop_front(cb_grad_output, kRowTiles);
     cb_pop_front(cb_neg_lse_hi, Bt);
     cb_pop_front(cb_neg_d_hi, Bt);
+    cb_pop_front(cb_neg_lse_mid, Bt);
     cb_pop_front(cb_neg_lse_lo, Bt);
     cb_pop_front(cb_neg_d_lo, Bt);
     cb_pop_front(cb_attention_weights, kScoreTiles);
@@ -567,7 +617,8 @@ void kernel_main() {
                 // hand off dV_j, dK_j to the writer for DRAM write-back (merging onto DRAM seed when column_seeded).
                 if ((t == sched.last_step() && !carry_out) ||
                     (t < sched.last_step() && sched.changes_column(core, t + 1U))) {
-                    handover_column_gradients(column_seeded);
+                    handover_column_gradients(
+                        column_seeded, /*is_final=*/!carry_out && sched.leaves_column_for_good(core, t));
                 }
 
                 // Release the ping-pong row slot so the reader can issue the flow-control credit back to its producer.

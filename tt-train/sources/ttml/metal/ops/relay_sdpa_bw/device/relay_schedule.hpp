@@ -12,8 +12,8 @@ constexpr uint32_t kNoColumn = 0U;
 constexpr uint32_t kNoCore = 0U;
 constexpr uint32_t kNoTimestep = 0xFFFFFFFFU;
 
-// Bytes per packed tile-row statistic block (32 bf16 hi + 32 bf16 lo for each of score_seed and -D = 256 B).
-constexpr uint32_t kStatBlockBytes = 256U;
+// Bytes per packed tile-row statistic block: 32 bf16 each of score_seed hi, mid, lo and -D hi, lo = 320 B.
+constexpr uint32_t kStatBlockBytes = 320U;
 
 // Circular buffer indices shared by host program creation and all three kernels.
 namespace cb {
@@ -28,6 +28,7 @@ constexpr uint32_t kSlotRelease = 7U;     // c_7:  2 token pages (compute -> rea
 constexpr uint32_t kFence = 8U;           // c_8:  1 bf16 zero tile + unpacker fence
 constexpr uint32_t kNegLseLo = 9U;        // c_9:  2 * Bt bf16 score_seed lo
 constexpr uint32_t kAttnWeights = 10U;    // c_10: Bt^2 fp32 P'^T
+constexpr uint32_t kGradBf16 = 11U;       // c_11: bf16 view of the dQ packet, sets the packer for final gradients
 constexpr uint32_t kGradScores = 12U;     // c_12: Bt^2 fp32 dS'^T
 constexpr uint32_t kNegLseHi = 13U;       // c_13: 2 * Bt bf16 score_seed hi
 constexpr uint32_t kNegDHi = 14U;         // c_14: 2 * Bt bf16 -D hi
@@ -40,6 +41,7 @@ constexpr uint32_t kGradKeyOut = 20U;     // c_20: rowT fp32 (aliased with c_18)
 constexpr uint32_t kGradValueSeed = 21U;  // c_21: rowT fp32 (aliased with c_23)
 constexpr uint32_t kGradValueAccum = 22U; // c_22: rowT fp32 dV accum
 constexpr uint32_t kGradValueOut = 23U;   // c_23: rowT fp32 (aliased with c_21)
+constexpr uint32_t kNegLseMid = 24U;      // c_24: 2 * Bt bf16 score_seed mid
 constexpr uint32_t kNegDLo = 29U;         // c_29: 2 * Bt bf16 -D lo
 constexpr uint32_t kStatsReady = 31U;     // c_31: 2 token pages (reader -> writer)
 }  // namespace cb
@@ -185,6 +187,16 @@ public:
         return false;
     }
 
+    // True when core c never holds its column at t again later in the head.
+    constexpr bool leaves_column_for_good(uint32_t c, uint32_t t) const {
+        for (uint32_t s = t + 1U; s <= last_step(); ++s) {
+            if (pair(c, s).j == pair(c, t).j) {
+                return false;
+            }
+        }
+        return true;
+    }
+
     // Parity snake: 2, 4, ..., 2 floor(C / 2), then 2 ceil(C / 2) - 1, ..., 3, 1.
     // Because column_at(i, t) steps j by -2 (mod M) each timestep, consecutive owners along any streak are always
     // adjacent indices k and k +/- 1 on this ordering (1-hop physical transfers), with cores 1 and 2 at the two ends.
@@ -214,23 +226,50 @@ private:
     uint32_t C_{};
 };
 
-// Split an fp32 value into two bf16 halves (hi + lo = x to 14 mantissa / 15 significand bits) using integer bit ops.
-// Keeping both halves in bf16 eliminates all FP32<->BF16 SrcB format reconfigs inside compute_scores.
-constexpr void split_statistic(uint32_t x, uint16_t& hi, uint16_t& lo) {
-    constexpr uint32_t kFp32Sign = 0x80000000U;
-    const uint32_t sign = x & kFp32Sign;
-    const uint32_t mag = x & ~kFp32Sign;
-    const uint32_t e = mag >> 23;
-    if (e < 8U || e == 255U) {
-        hi = (e == 255U && (mag & 0x7FFFFFU) != 0U) ? uint16_t{0x7FC0U} : static_cast<uint16_t>(x >> 16);
-        lo = 0U;
+// Index of the highest set bit of r, for 0 < r < 2^16.
+constexpr uint32_t highest_bit16(uint32_t r) {
+    uint32_t n = 0U;
+    for (uint32_t step = 8U; step > 0U; step /= 2U) {
+        if (r >= (1U << step)) {
+            n += step;
+            r >>= step;
+        }
+    }
+    return n;
+}
+
+// The leading 8 significant bits of r * 2^(e - 150) as bf16 of the given sign; r keeps the bits below them.
+// Values below the bf16 normal range are dropped.
+constexpr uint16_t take_bf16(uint32_t sign16, uint32_t& r, uint32_t e) {
+    if (r == 0U) {
+        return 0U;
+    }
+    const uint32_t n = highest_bit16(r);
+    const uint32_t dropped = n > 7U ? n - 7U : 0U;
+    const uint32_t mantissa = ((r >> dropped) << (7U - (n - dropped))) & 0x7FU;
+    r &= (1U << dropped) - 1U;
+    if (e + n <= 23U) {
+        r = 0U;
+        return 0U;
+    }
+    return static_cast<uint16_t>(sign16 | ((e + n - 23U) << 7) | mantissa);
+}
+
+// Split an fp32 value into three bf16 parts of its sign with hi + mid + lo == x exactly for |x| >= 2^-103, using
+// integer bit ops. Keeping all parts in bf16 eliminates all FP32<->BF16 SrcB format reconfigs inside compute_scores.
+constexpr void split_statistic(uint32_t x, uint16_t& hi, uint16_t& mid, uint16_t& lo) {
+    const uint32_t e = (x >> 23) & 0xFFU;
+    const bool nan = e == 0xFFU && (x & 0x7FFFFFU) != 0U;
+    hi = nan ? uint16_t{0x7FC0U} : static_cast<uint16_t>(x >> 16);
+    mid = 0U;
+    lo = 0U;
+    if (e == 0U || e == 0xFFU) {
         return;
     }
-    const uint32_t hi32 =
-        sign | ((mag & 0x7F0000U) != 0U ? (mag & 0xFFFF0000U) - 0x10000U : ((e - 1U) << 23) | 0x7E0000U);
-    const uint32_t lo32 = sign | ((e - 7U) << 23) | ((mag & 0xFFFFU) << 7);
-    hi = static_cast<uint16_t>(hi32 >> 16);
-    lo = static_cast<uint16_t>((lo32 + 0x8000U) >> 16);
+    const uint32_t sign16 = (x >> 16) & 0x8000U;
+    uint32_t r = x & 0xFFFFU;
+    mid = take_bf16(sign16, r, e);
+    lo = take_bf16(sign16, r, e);
 }
 
 }  // namespace ttml::metal::ops::relay_sdpa_bw

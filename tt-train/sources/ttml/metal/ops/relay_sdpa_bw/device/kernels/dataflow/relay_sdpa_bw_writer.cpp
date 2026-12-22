@@ -27,6 +27,8 @@ constexpr auto kKeyArgs = TensorAccessorArgs<9>();
 constexpr auto kValueArgs = TensorAccessorArgs<kKeyArgs.next_compile_time_args_offset()>();
 constexpr auto kGradKeyArgs = TensorAccessorArgs<kValueArgs.next_compile_time_args_offset()>();
 constexpr auto kGradValueArgs = TensorAccessorArgs<kGradKeyArgs.next_compile_time_args_offset()>();
+constexpr auto kGradKeyPartialArgs = TensorAccessorArgs<kGradValueArgs.next_compile_time_args_offset()>();
+constexpr auto kGradValuePartialArgs = TensorAccessorArgs<kGradKeyPartialArgs.next_compile_time_args_offset()>();
 
 constexpr uint32_t kRowTiles = Bt * Wt;
 constexpr RelaySchedule kSched(kCores);
@@ -39,6 +41,7 @@ constexpr uint32_t cb_stats_dram = cb::kStatsDram;
 constexpr uint32_t cb_mask = cb::kAttnMask;
 constexpr uint32_t cb_zero = cb::kFence;
 constexpr uint32_t cb_seed_lo = cb::kNegLseLo;
+constexpr uint32_t cb_seed_mid = cb::kNegLseMid;
 constexpr uint32_t cb_seed_hi = cb::kNegLseHi;
 constexpr uint32_t cb_neg_d_hi = cb::kNegDHi;
 constexpr uint32_t cb_grad_key_seed = cb::kGradKeySeed;
@@ -58,10 +61,12 @@ void init_constant_tiles() {
     fill_tile_zeros(get_write_ptr(cb_zero), get_tile_size(cb_zero));
     zero_statistic_tiles(cb_seed_hi);
     zero_statistic_tiles(cb_neg_d_hi);
+    zero_statistic_tiles(cb_seed_mid);
     zero_statistic_tiles(cb_seed_lo);
     zero_statistic_tiles(cb_neg_d_lo);
     cb_reserve_back(cb_mask, onetile);
-    relay_dataflow::fill_transposed_causal_mask_tile(get_write_ptr(cb_mask));
+    // Compute forms S^T, so the diagonal tile is live where the key index (row) is at most the query index (column).
+    fill_causal_mask_tile<uint16_t, uint16_t{0}, relay_dataflow::kBf16MinusInf, /*transposed=*/true>(cb_mask);
     noc_async_read_barrier();
     cb_push_back(cb_mask, onetile);
 }
@@ -111,26 +116,29 @@ void gather_dram_statistics(uint32_t slot, uint32_t block, uint32_t stats_dram_b
 void expand_statistics(uint32_t block) {
     cb_reserve_back(cb_seed_hi, Bt);
     cb_reserve_back(cb_neg_d_hi, Bt);
-    cb_reserve_back(cb_seed_lo, Bt);
+    cb_reserve_back(cb_seed_mid, Bt);
     cb_reserve_back(cb_neg_d_lo, Bt);
-    const uint32_t hi_bytes = get_tile_size(cb_seed_hi);
-    const uint32_t lo_bytes = get_tile_size(cb_seed_lo);
+    cb_reserve_back(cb_seed_lo, Bt);
+    const uint32_t tile_bytes = get_tile_size(cb_seed_hi);
     const uint32_t seed_hi = get_write_ptr(cb_seed_hi);
     const uint32_t neg_d_hi = get_write_ptr(cb_neg_d_hi);
-    const uint32_t seed_lo = get_write_ptr(cb_seed_lo);
+    const uint32_t seed_mid = get_write_ptr(cb_seed_mid);
     const uint32_t neg_d_lo = get_write_ptr(cb_neg_d_lo);
+    const uint32_t seed_lo = get_write_ptr(cb_seed_lo);
     for (uint32_t k = 0; k < Bt; ++k) {
         relay_dataflow::expand_statistic_block(
             block + k * relay_dataflow::kStatBlockBytes,
-            seed_hi + k * hi_bytes,
-            neg_d_hi + k * hi_bytes,
-            seed_lo + k * lo_bytes,
-            neg_d_lo + k * lo_bytes);
+            seed_hi + k * tile_bytes,
+            neg_d_hi + k * tile_bytes,
+            seed_mid + k * tile_bytes,
+            neg_d_lo + k * tile_bytes,
+            seed_lo + k * tile_bytes);
     }
     cb_push_back(cb_seed_hi, Bt);
     cb_push_back(cb_neg_d_hi, Bt);
-    cb_push_back(cb_seed_lo, Bt);
+    cb_push_back(cb_seed_mid, Bt);
     cb_push_back(cb_neg_d_lo, Bt);
+    cb_push_back(cb_seed_lo, Bt);
 }
 
 // A DRAM-loaded packet's block is built here from L and D; a forwarded packet's block arrived with it, under the
@@ -176,6 +184,8 @@ void kernel_main() {
     const auto value = TensorAccessor(kValueArgs, get_common_arg_val<uint32_t>(1));
     const auto grad_key = TensorAccessor(kGradKeyArgs, get_common_arg_val<uint32_t>(2));
     const auto grad_value = TensorAccessor(kGradValueArgs, get_common_arg_val<uint32_t>(3));
+    const auto grad_key_partial = TensorAccessor(kGradKeyPartialArgs, get_common_arg_val<uint32_t>(4));
+    const auto grad_value_partial = TensorAccessor(kGradValuePartialArgs, get_common_arg_val<uint32_t>(5));
 
     const uint32_t block_base = get_write_ptr(cb_stat_block);
     const uint32_t stats_dram_base = get_write_ptr(cb_stats_dram);
@@ -203,15 +213,23 @@ void kernel_main() {
                 }
                 prepare_statistics(p.i, t, s, block_base, stats_dram_base);
                 if (pending_seed) {
-                    load_grad_seeds(grad_key, grad_value, grad_start);
+                    load_grad_seeds(grad_key_partial, grad_value_partial, grad_start);
                 }
                 if (t > 0U && c <= 2U) {
                     publish_endpoint(c, t, s, endpoint_mcast_addr);
                 }
                 if ((t == kSched.last_step() && !carry_out) ||
                     (t < kSched.last_step() && kSched.changes_column(c, t + 1U))) {
-                    write_tiles_by_row(cb_grad_value_out, grad_value, grad_start, kRowTiles, grad_bytes, kRowTiles);
-                    write_tiles_by_row(cb_grad_key_out, grad_key, grad_start, kRowTiles, grad_bytes, kRowTiles);
+                    // The final write takes the bf16 tiles compute packed at the fp32 tile stride.
+                    if (!carry_out && kSched.leaves_column_for_good(c, t)) {
+                        write_tiles_by_row(cb_grad_value_out, grad_value, grad_start, kRowTiles, grad_bytes, kRowTiles);
+                        write_tiles_by_row(cb_grad_key_out, grad_key, grad_start, kRowTiles, grad_bytes, kRowTiles);
+                    } else {
+                        write_tiles_by_row(
+                            cb_grad_value_out, grad_value_partial, grad_start, kRowTiles, grad_bytes, kRowTiles);
+                        write_tiles_by_row(
+                            cb_grad_key_out, grad_key_partial, grad_start, kRowTiles, grad_bytes, kRowTiles);
+                    }
                 }
             }
         }

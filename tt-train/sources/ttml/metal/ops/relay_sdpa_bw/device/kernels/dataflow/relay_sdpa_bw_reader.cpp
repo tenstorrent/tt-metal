@@ -30,6 +30,7 @@ constexpr auto kGradOutputArgs = TensorAccessorArgs<kQueryArgs.next_compile_time
 constexpr auto kLseArgs = TensorAccessorArgs<kGradOutputArgs.next_compile_time_args_offset()>();
 constexpr auto kRowSumArgs = TensorAccessorArgs<kLseArgs.next_compile_time_args_offset()>();
 constexpr auto kGradQueryArgs = TensorAccessorArgs<kRowSumArgs.next_compile_time_args_offset()>();
+constexpr auto kGradQueryPartialArgs = TensorAccessorArgs<kGradQueryArgs.next_compile_time_args_offset()>();
 
 constexpr uint32_t cb_query = cb::kQuery;
 constexpr uint32_t cb_grad_output = cb::kGradOutput;
@@ -89,18 +90,20 @@ struct Slot {
     uint32_t grad_query;
 };
 
-template <typename Q, typename O, typename L, typename D, typename G>
+template <typename Q, typename O, typename L, typename D, typename G, typename P>
 struct RowTensors {
     Q query;
     O grad_output;
     L lse;
     D row_sum;
     G grad_query;
+    P grad_query_partial;
 };
 
-template <typename Q, typename O, typename L, typename D, typename G>
-RowTensors<Q, O, L, D, G> make_row_tensors(Q query, O grad_output, L lse, D row_sum, G grad_query) {
-    return {query, grad_output, lse, row_sum, grad_query};
+template <typename Q, typename O, typename L, typename D, typename G, typename P>
+RowTensors<Q, O, L, D, G, P> make_row_tensors(
+    Q query, O grad_output, L lse, D row_sum, G grad_query, P grad_query_partial) {
+    return {query, grad_output, lse, row_sum, grad_query, grad_query_partial};
 }
 
 Core read_core_args() {
@@ -182,7 +185,7 @@ void reload_grad_query(const Rows& rows, const Layout& layout, uint32_t bh, uint
     const uint32_t endpoint_sem = kSchedule.spill_endpoint(i, t) == 1U ? kEndpoint1Sem : kEndpoint2Sem;
     noc_semaphore_wait_min(get_sem_ptr(endpoint_sem), s - t + kSchedule.endpoint_threshold(i, t));
     const uint32_t dst = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::read_pages(rows.grad_query, row_page(bh, i), dst, kRowTiles, layout.grad_tile_bytes);
+    relay_dataflow::read_pages(rows.grad_query_partial, row_page(bh, i), dst, kRowTiles, layout.grad_tile_bytes);
     noc_async_read_barrier();
 }
 
@@ -291,12 +294,18 @@ void finish_forward_to_neighbor(const Core& core, const Layout& layout, uint32_t
     noc_inline_dw_write(neighbor_addr(core, receiver, ready_addr), u + 1U);
 }
 
+// A spill keeps dQ fp32 for its reload. The final write takes the bf16 tiles compute packed at the fp32 tile stride.
 template <typename Rows>
 void spill_grad_query(const Rows& rows, const Layout& layout, uint32_t bh, uint32_t i, uint32_t t, uint32_t s) {
     const uint32_t src = slot_of(layout, s % 2U).grad_query;
-    relay_dataflow::write_pages(rows.grad_query, row_page(bh, i), src, kRowTiles, layout.grad_tile_bytes);
+    const bool reloaded = kSchedule.has_later_active(i, t);
+    if (reloaded) {
+        relay_dataflow::write_pages(rows.grad_query_partial, row_page(bh, i), src, kRowTiles, layout.grad_tile_bytes);
+    } else {
+        relay_dataflow::write_pages(rows.grad_query, row_page(bh, i), src, kRowTiles, layout.grad_tile_bytes);
+    }
     noc_async_write_barrier();
-    if (kSchedule.has_later_active(i, t)) {
+    if (reloaded) {
         noc_semaphore_set(get_sem_ptr(kSpillDoneSem), s + 1U);
     }
 }
@@ -348,7 +357,8 @@ void kernel_main() {
         TensorAccessor(kGradOutputArgs, get_common_arg_val<uint32_t>(1)),
         TensorAccessor(kLseArgs, get_common_arg_val<uint32_t>(2)),
         TensorAccessor(kRowSumArgs, get_common_arg_val<uint32_t>(3)),
-        TensorAccessor(kGradQueryArgs, get_common_arg_val<uint32_t>(4)));
+        TensorAccessor(kGradQueryArgs, get_common_arg_val<uint32_t>(4)),
+        TensorAccessor(kGradQueryPartialArgs, get_common_arg_val<uint32_t>(5)));
 
     bool prefetched = false;
     uint32_t s = 0U;

@@ -22,6 +22,10 @@ DeviceTensorRequirements fp32_req() {
     return {.dtypes = {tt::tt_metal::DataType::FLOAT32}};
 }
 
+DeviceTensorRequirements bf16_req() {
+    return {.dtypes = {tt::tt_metal::DataType::BFLOAT16}};
+}
+
 void check_standard_tile(const ttnn::Tensor& tensor, std::string_view name) {
     const auto& tile = tensor.tensor_spec().tile();
     TT_FATAL(
@@ -53,19 +57,20 @@ void validate_preallocated(
     std::string_view name,
     const ttnn::Shape& expected) {
     if (output.has_value()) {
-        check_operand(*output, query, name, expected, fp32_req());
+        check_operand(*output, query, name, expected, bf16_req());
     }
 }
 
+tt::tt_metal::TensorSpec dram_tile_spec(const ttnn::Shape& shape, tt::tt_metal::DataType dtype) {
+    return tt::tt_metal::TensorSpec(
+        shape,
+        tt::tt_metal::TensorLayout(
+            dtype, tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE), ttnn::DRAM_MEMORY_CONFIG));
+}
+
 tt::tt_metal::TensorSpec gradient_spec(const std::optional<ttnn::Tensor>& preallocated, const ttnn::Shape& shape) {
-    return preallocated.has_value()
-               ? preallocated->tensor_spec()
-               : tt::tt_metal::TensorSpec(
-                     shape,
-                     tt::tt_metal::TensorLayout(
-                         tt::tt_metal::DataType::FLOAT32,
-                         tt::tt_metal::PageConfig(tt::tt_metal::Layout::TILE),
-                         ttnn::DRAM_MEMORY_CONFIG));
+    return preallocated.has_value() ? preallocated->tensor_spec()
+                                    : dram_tile_spec(shape, tt::tt_metal::DataType::BFLOAT16);
 }
 
 ttnn::Tensor gradient_tensor(
@@ -125,6 +130,10 @@ void RelaySDPABackwardDeviceOperation::validate_on_program_cache_miss(
         "{}: row_scalar must be (B, H, S, 1) or (B, H, S, {}), got {}", kOp, tt::constants::TILE_WIDTH, rs);
     check_tile_padding(t.row_scalar, kOp, "row_scalar");
 
+    check_operand(t.grad_query_partial, t.query, "grad_query_partial", shape, fp32_req());
+    check_operand(t.grad_key_partial, t.query, "grad_key_partial", key_shape, fp32_req());
+    check_operand(t.grad_value_partial, t.query, "grad_value_partial", key_shape, fp32_req());
+
     validate_preallocated(t.preallocated_grad_query, t.query, "preallocated_grad_query", shape);
     validate_preallocated(t.preallocated_grad_key, t.query, "preallocated_grad_key", key_shape);
     validate_preallocated(t.preallocated_grad_value, t.query, "preallocated_grad_value", key_shape);
@@ -139,7 +148,7 @@ RelaySDPABackwardDeviceOperation::spec_return_value_t RelaySDPABackwardDeviceOpe
         gradient_spec(t.preallocated_grad_value, key_shape)};
 }
 
-// Not zero-filled: a KV head's first query head overwrites every tile it visits, before any seeded one reads it.
+// Not zero-filled: each output tile is written once, by its gradient's final visit.
 RelaySDPABackwardDeviceOperation::tensor_return_value_t RelaySDPABackwardDeviceOperation::create_output_tensors(
     const operation_attributes_t& args, const tensor_args_t& t) {
     const auto [dq_spec, dk_spec, dv_spec] = compute_output_specs(args, t);
@@ -164,7 +173,17 @@ ttml::metal::ops::relay_sdpa_bw::device::RelaySDPABackwardDeviceOperation::tenso
     const std::optional<ttnn::Tensor>& preallocated_grad_query,
     const std::optional<ttnn::Tensor>& preallocated_grad_key,
     const std::optional<ttnn::Tensor>& preallocated_grad_value) {
-    using Op = ttml::metal::ops::relay_sdpa_bw::device::RelaySDPABackwardDeviceOperation;
+    namespace device = ttml::metal::ops::relay_sdpa_bw::device;
+    using Op = device::RelaySDPABackwardDeviceOperation;
+    device::validate_relay_plan_inputs(query, key, block_tiles);
+    // Not zero-filled: a partial is always written by an earlier visit before a later one reads it.
+    const auto partial = [&](const ttnn::Tensor& like) {
+        return ttnn::create_device_tensor(
+            device::dram_tile_spec(like.logical_shape(), tt::tt_metal::DataType::FLOAT32), query.device());
+    };
+    const auto grad_query_partial = partial(query);
+    const auto grad_key_partial = partial(key);
+    const auto grad_value_partial = partial(key);
     return ttnn::device_operation::launch<Op>(
         Op::operation_attributes_t{.block_tiles = block_tiles},
         Op::tensor_args_t{
@@ -174,6 +193,9 @@ ttml::metal::ops::relay_sdpa_bw::device::RelaySDPABackwardDeviceOperation::tenso
             .grad_output = grad_output,
             .score_seed = score_seed,
             .row_scalar = row_scalar,
+            .grad_query_partial = grad_query_partial,
+            .grad_key_partial = grad_key_partial,
+            .grad_value_partial = grad_value_partial,
             .preallocated_grad_query = preallocated_grad_query,
             .preallocated_grad_key = preallocated_grad_key,
             .preallocated_grad_value = preallocated_grad_value});

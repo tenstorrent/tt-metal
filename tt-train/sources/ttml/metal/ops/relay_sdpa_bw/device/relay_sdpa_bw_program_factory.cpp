@@ -55,10 +55,13 @@ constexpr uint32_t kGradOutputAddrIdx = 1U;
 constexpr uint32_t kScoreSeedAddrIdx = 2U;
 constexpr uint32_t kRowScalarAddrIdx = 3U;
 constexpr uint32_t kGradQueryAddrIdx = 4U;
+constexpr uint32_t kGradQueryPartialAddrIdx = 5U;
 constexpr uint32_t kKeyAddrIdx = 0U;
 constexpr uint32_t kValueAddrIdx = 1U;
 constexpr uint32_t kGradKeyAddrIdx = 2U;
 constexpr uint32_t kGradValueAddrIdx = 3U;
+constexpr uint32_t kGradKeyPartialAddrIdx = 4U;
+constexpr uint32_t kGradValuePartialAddrIdx = 5U;
 
 // Half of Blackhole's 8-tile FP32 DST in half-sync mode: bounds the matmul output block width.
 constexpr uint32_t kFp32DstHalfSyncTiles = 4U;
@@ -70,6 +73,13 @@ tt::tt_metal::CBDescriptor make_cb(const tt::tt_metal::CoreRangeSet& region, con
             .buffer_index = static_cast<uint8_t>(spec.alias_index),
             .data_format = spec.format,
             .page_size = spec.page_bytes,
+        });
+    }
+    if (spec.bf16_view_index != kNoAlias) {
+        cb.format_descriptors.push_back(tt::tt_metal::CBFormatDescriptor{
+            .buffer_index = static_cast<uint8_t>(spec.bf16_view_index),
+            .data_format = tt::DataFormat::Float16_b,
+            .page_size = tt::tile_size(tt::DataFormat::Float16_b),
         });
     }
     return cb;
@@ -87,7 +97,7 @@ std::vector<uint32_t> reader_compile_args(const RelayPlan& plan, const tensor_ar
         kEndpoint1SemId,
         kEndpoint2SemId,
         kSpillDoneSemId};
-    for (const auto* tensor : {&t.query, &t.grad_output, &t.score_seed, &t.row_scalar, &dq}) {
+    for (const auto* tensor : {&t.query, &t.grad_output, &t.score_seed, &t.row_scalar, &dq, &t.grad_query_partial}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
     return args;
@@ -105,7 +115,7 @@ std::vector<uint32_t> writer_compile_args(
         kEndpoint2SemId,
         kSpillDoneSemId,
         kPublishSrcSemId};
-    for (const auto* tensor : {&t.key, &t.value, &dk, &dv}) {
+    for (const auto* tensor : {&t.key, &t.value, &dk, &dv, &t.grad_key_partial, &t.grad_value_partial}) {
         tt::tt_metal::TensorAccessorArgs(tensor->buffer()).append_to(args);
     }
     return args;
@@ -127,6 +137,8 @@ tt::tt_metal::KernelDescriptor compute_kernel(
     unpack_modes[cb::kGradQuerySeed] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     unpack_modes[cb::kGradKeyAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     unpack_modes[cb::kGradValueAccum] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    unpack_modes[cb::kGradKeySeed] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
+    unpack_modes[cb::kGradValueSeed] = tt::tt_metal::UnpackToDestMode::UnpackToDestFp32;
     return make_compute_kernel_descriptor(
         region,
         args,
@@ -157,7 +169,12 @@ void add_kernels(
         tt::tt_metal::DataMovementConfigDescriptor{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_1, .noc = tt::tt_metal::NOC::NOC_1});
     reader.emplace_common_runtime_args(
-        {t.query.buffer(), t.grad_output.buffer(), t.score_seed.buffer(), t.row_scalar.buffer(), dq.buffer()});
+        {t.query.buffer(),
+         t.grad_output.buffer(),
+         t.score_seed.buffer(),
+         t.row_scalar.buffer(),
+         dq.buffer(),
+         t.grad_query_partial.buffer()});
     auto writer = make_kernel_descriptor(
         kWriterKernelPath,
         region,
@@ -165,7 +182,13 @@ void add_kernels(
         /*defines=*/{},
         tt::tt_metal::DataMovementConfigDescriptor{
             .processor = tt::tt_metal::DataMovementProcessor::RISCV_0, .noc = tt::tt_metal::NOC::NOC_0});
-    writer.emplace_common_runtime_args({t.key.buffer(), t.value.buffer(), dk.buffer(), dv.buffer()});
+    writer.emplace_common_runtime_args(
+        {t.key.buffer(),
+         t.value.buffer(),
+         dk.buffer(),
+         dv.buffer(),
+         t.grad_key_partial.buffer(),
+         t.grad_value_partial.buffer()});
     desc.kernels.push_back(std::move(reader));
     desc.kernels.push_back(std::move(writer));
     desc.kernels.push_back(compute_kernel(region, plan, d));
@@ -255,12 +278,15 @@ void RelaySDPABackwardProgramFactory::override_runtime_arguments(
     reader[kScoreSeedAddrIdx] = tensor_args.score_seed.buffer()->address();
     reader[kRowScalarAddrIdx] = tensor_args.row_scalar.buffer()->address();
     reader[kGradQueryAddrIdx] = dq.buffer()->address();
+    reader[kGradQueryPartialAddrIdx] = tensor_args.grad_query_partial.buffer()->address();
 
     auto& writer = tt::tt_metal::GetCommonRuntimeArgs(program, kWriterKernel);
     writer[kKeyAddrIdx] = tensor_args.key.buffer()->address();
     writer[kValueAddrIdx] = tensor_args.value.buffer()->address();
     writer[kGradKeyAddrIdx] = dk.buffer()->address();
     writer[kGradValueAddrIdx] = dv.buffer()->address();
+    writer[kGradKeyPartialAddrIdx] = tensor_args.grad_key_partial.buffer()->address();
+    writer[kGradValuePartialAddrIdx] = tensor_args.grad_value_partial.buffer()->address();
 }
 
 }  // namespace ttml::metal::ops::relay_sdpa_bw::device

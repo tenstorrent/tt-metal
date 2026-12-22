@@ -230,7 +230,8 @@ inline void generate_matmul_row_reduce_tile(uint32_t cb_id) {
 // Helper template for generating causal (lower triangular) mask tile.
 // mask[row, col] = one_value if col <= row, else zero_value
 // This creates a triangular pattern within the 32x32 tile for causal attention.
-template <typename T, T one_value, T zero_value>
+// transposed = true gives the mask of S^T instead: one_value if col >= row.
+template <typename T, T one_value, T zero_value, bool transposed = false>
 inline void fill_causal_mask_tile(uint32_t cb_id) {
     using namespace tt::constants;
     T* tile_ptr = reinterpret_cast<T*>(get_write_ptr(cb_id));
@@ -243,7 +244,8 @@ inline void fill_causal_mask_tile(uint32_t cb_id) {
             const uint32_t row = face_row_offset + h;
             for (uint32_t w = 0; w < FACE_WIDTH; ++w) {
                 const uint32_t col = face_col_offset + w;
-                *tile_ptr++ = (col <= row) ? one_value : zero_value;
+                const bool live = transposed ? col >= row : col <= row;
+                *tile_ptr++ = live ? one_value : zero_value;
             }
         }
     }

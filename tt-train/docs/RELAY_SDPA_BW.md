@@ -141,19 +141,20 @@ Within each KV head's inner loop `gi ∈ [0, group_size)`, writer and compute de
 
 | Condition | Expression | Meaning |
 |---|---|---|
-| `seeded` | `gi > 0` | Not the first query head for this KV head: DRAM already holds partial `dK, dV` from earlier query heads. |
+| `seeded` | `gi > 0` | Not the first query head for this KV head: the FP32 partial buffers already hold `dK, dV` from earlier query heads. |
 | `carry_in` | `gi > 0` | Previous iteration on this group shared the same KV head. |
 | `carry_out` | `gi + 1 < group_size` | Next iteration on this group shares the same KV head. |
 
 #### In-L1 Boundary Carry-Over
 
 1. **Across a GQA boundary (`carry_out` → `carry_in`):**
-   - At `t = T`, writer skips writing `dK, dV` to DRAM and compute skips `handover_column_gradients`.
+   - At `t = T`, writer skips writing partial `dK, dV` to DRAM and compute skips `handover_column_gradients`.
    - At `t = 0` of the next query head, `column_starts` is `false`: writer skips loading `K, V` and DRAM `dK, dV` seeds, compute skips re-transposing `K` to `K^T`, and `update_column_gradients` keeps accumulating straight onto `cb_grad_key_accum` and `cb_grad_value_accum` via packer L1 accumulation (`pack_reconfig_l1_acc(1)`).
 2. **At mid-head column swaps (`j0 → j1` and `j1 → j0`):**
-   - On `gi == 0` (`!seeded`): the first visit to `j0` and `j1` overwrites DRAM directly (so output tensors `dK, dV` do **not** require zero-initialization); the revisit to `j0` reloads its earlier partial.
-   - On `gi > 0` (`seeded`): every swap issues a deferred read of the running `dK, dV` from DRAM into `cb_grad_{key,value}_seed` (after `K, V` and the first row's statistics, so it overlaps compute). When compute finishes the column run, `handover_column_gradients` adds the new L1 accumulator onto the seed buffer via `pack_reconfig_l1_acc(1)` before writer flushes it back to DRAM.
-3. **Deferred `dV` scaling stays exact:** Because compute accumulates unscaled `P'^T · dO = (1 / √d) · P^T · dO` and only multiplies by `√d` (`inv_scaler_bits`) inside `handover_column_gradients`, carrying `cb_grad_value_accum` across query heads adds unscaled contributions cleanly and rescales once at handover.
+   - On `gi == 0` (`!seeded`): the first visit to `j0` and `j1` overwrites its FP32 partial directly (so the partial buffers do **not** require zero-initialization); the revisit to `j0` reloads its earlier partial.
+   - On `gi > 0` (`seeded`): every swap issues a deferred read of the running FP32 `dK, dV` partial into `cb_grad_{key,value}_seed` (after `K, V` and the first row's statistics, so it overlaps compute). When compute finishes the column run, `handover_column_gradients` adds the new L1 accumulator onto the seed buffer via `pack_reconfig_l1_acc(1)` before writer flushes it back to DRAM.
+3. **One BF16 write per output tile:** Partial `dQ, dK, dV` round-trip through internal FP32 buffers, never through the outputs. A column's last run of the last query head (`leaves_column_for_good`) and a row's final visit repack the finished FP32 sum as BF16 in place, into the front half of each FP32 tile (`narrow_column_in_place`, `transpose_packet_in_place`), and the writer or reader stores those tiles to the BF16 outputs. Each gradient is rounded to BF16 once, as in `sdpa_bw`.
+4. **Deferred `dV` scaling stays exact:** Because compute accumulates unscaled `P'^T · dO = (1 / √d) · P^T · dO` and only multiplies by `√d` (`inv_scaler_bits`) inside `handover_column_gradients`, carrying `cb_grad_value_accum` across query heads adds unscaled contributions cleanly and rescales once at handover.
 
 ---
 
@@ -214,21 +215,21 @@ Key overlap techniques inside the step loop:
 
 ### 5.3 Circular Buffers and L1 Footprint
 
-Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so compute accumulates directly onto the seed buffer in place, zero extra L1 copies). For `Bt = 4, d = 128` (`Wt = 4`, `rowT = 16` tiles):
+Every core allocates 23 circular buffers (with 3 aliased seed/output pairs so compute accumulates directly onto the seed buffer in place, zero extra L1 copies, plus a BF16 view `c_11` of the `dQ` packet that only sets the packer format for final gradients). For `Bt = 4, d = 128` (`Wt = 4`, `rowT = 16` tiles):
 
 | Group | Circular buffers | Format | Size (`Bt=4, d=128`) |
 |---|---|---|---:|
-| Row packet (2-slot ping-pong) | `Q` (`c_0`), `dO` (`c_3`), `dQ` seed/out aliased (`c_15`/`c_17`), packed stats (`c_4`), DRAM stats staging (`c_5`), expanded `hi/lo` stats (`c_9, c_13, c_14, c_29`) | BF16 / FP32 | 386 KiB |
+| Row packet (2-slot ping-pong) | `Q` (`c_0`), `dO` (`c_3`), `dQ` seed/out aliased (`c_15`/`c_17`), packed stats (`c_4`), DRAM stats staging (`c_5`), expanded BF16 stat parts (`c_9, c_13, c_14, c_24, c_29`) | BF16 / FP32 | 402.5 KiB |
 | Resident column (single-column) | `K` (`c_1`), `V` (`c_2`), `K^T` (`c_16`), `dK` seed/out aliased (`c_18`/`c_20`), `dK` accum (`c_19`), `dV` seed/out aliased (`c_21`/`c_23`), `dV` accum (`c_22`) | BF16 / FP32 | 352 KiB |
 | Score scratch | `P'^T` (`c_10`), `dS'^T` (`c_12`) | FP32 | 128 KiB |
 | Control & constants | Causal mask (`c_6`), fence/zero (`c_8`), `slot_release` (`c_7`), `stats_ready` (`c_31`) | BF16 / token | 4.25 KiB |
-| **Total** | **22 CBs** | | **870.25 KiB** |
+| **Total** | **23 CBs** | | **886.75 KiB** |
 
 ### 5.4 Transposed Execution and Precision
 
-- **Transposed score layout:** Compute forms `S^T = K · Q^T` and `dP^T = V · dO^T` directly so key/query matmul operands require no extra transpose, and propagates `dQ^T` **tile-transposed** across the entire relay (including inter-streak DRAM spills). Only a row's final active visit transposes `dQ` back in-place (`transpose_packet_in_place`) before the final DRAM write.
+- **Transposed score layout:** Compute forms `S^T = K · Q^T` and `dP^T = V · dO^T` directly so key/query matmul operands require no extra transpose, and propagates `dQ^T` **tile-transposed** across the entire relay (including inter-streak FP32 DRAM spills). Only a row's final active visit transposes `dQ` back in-place and packs it as BF16 (`transpose_packet_in_place`) before the final DRAM write.
 - **Folded attention scale (`score_seed`):** Host precomputes `D = rowsum(dO ⊙ O)` in FP32 and `score_seed = -(L + 0.5 · ln(d)) · √d` (`relay_sdpa_bw.cpp`). Feeding `score_seed` into `S^T` and folding `a = 1 / √d` into the SFPU `exp` constant produces `P'^T = a · P^T` and `dS'^T = a · dS^T` directly — avoiding extra scaling passes on `dQ` and `dK`, and rescaling `dV` by `√d` once at column handover.
-- **Split `hi + lo` BF16 statistics:** Each row's FP32 `score_seed` and `-D` are split into two BF16 halves (`hi + lo` to 14 mantissa / 15 significand bits, 256 B per tile row in `c_4`) so both halves stay in BF16 (matching `K, V, Q, dO`) and accumulate into FP32 DST via 8-ELWADD B2D ROW broadcasts without any `FP32 ↔ BF16` SrcB format reconfiguration inside `compute_scores`.
+- **Split BF16 statistics:** Each row's FP32 `score_seed` is split into three BF16 parts with `hi + mid + lo` equal to the FP32 value, so the `0.5 · ln(d)` correction survives the cancellation against `S^T` even for large `|L|`. `-D` is split into `hi + lo` (16 significant bits). All parts (320 B per tile row in `c_4`) stay in BF16 (matching `K, V, Q, dO`) and accumulate into FP32 DST via B2D ROW broadcasts without any `FP32 ↔ BF16` SrcB format reconfiguration inside `compute_scores`.
 - **FP32 gradient accumulators:** Running `dQ, dK, dV` accumulators (`c_15`, `c_19`, `c_22`) stay in FP32 with `fp32_dest_acc_en = true` and `UnpackToDestFp32`, so they pass between L1 and `DEST` at full 32-bit precision without ever going through the 19-bit `Src` register files.
 
 ---
@@ -242,9 +243,9 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 | `tt-train/sources/ttml/metal/ops/relay_sdpa_bw/relay_sdpa_bw.{hpp,cpp}` | Public entry point `ttml::metal::relay_sdpa_bw`, host `D` & `score_seed` precomputation, support check |
 | `.../device/relay_schedule.hpp` | Integer-only `constexpr RelaySchedule` shared identically by host and all 3 kernels |
 | `.../device/relay_layout.{hpp,cpp}` | CB inventory & L1 sizing, `Bt` & rectangle planner, serpentine core coordinates, GQA head assignment |
-| `.../device/relay_sdpa_bw_device_operation.{hpp,cpp}` | TTNN device operation validation, output tensor specs (`FLOAT32` `dQ, dK, dV`), launch |
+| `.../device/relay_sdpa_bw_device_operation.{hpp,cpp}` | TTNN device operation validation, output tensor specs (`BFLOAT16` `dQ, dK, dV`), internal `FLOAT32` partial buffers, launch |
 | `.../device/relay_sdpa_bw_program_factory.{hpp,cpp}` | Program descriptor assembly, per-group strided runtime args, `override_runtime_arguments` |
-| `.../device/kernels/dataflow/relay_dataflow_utils.hpp` | Transposed causal mask fill, FP32 → `(hi, lo)` BF16 statistic split/expand, page read/write helpers |
+| `.../device/kernels/dataflow/relay_dataflow_utils.hpp` | Transposed causal mask fill, FP32 → BF16 statistic part split/expand, page read/write helpers |
 | `.../device/kernels/dataflow/relay_sdpa_bw_reader.cpp` | `RISCV_1 / NOC_1` row-packet relay, DRAM loads/spills, `E1`/`E2` waits, credit flow control, prefetch |
 | `.../device/kernels/dataflow/relay_sdpa_bw_writer.cpp` | `RISCV_0 / NOC_0` `K/V` loads, stat gather/expand, deferred `dK/dV` seeds, flushes, `E1`/`E2` multicast |
 | `.../device/kernels/compute/relay_sdpa_bw_compute.cpp` | `TRISC0–2` transposed FlashAttention-2 backward, pack-thread SFPU `exp`/`mul`, L1 accumulation |
@@ -255,5 +256,5 @@ Every core allocates 22 circular buffers (with 3 aliased seed/output pairs so co
 
 - **Architecture:** Blackhole only (`ARCH_BLACKHOLE`).
 - **Mask:** Causal lower-triangular attention only.
-- **Tensors:** `Q, K, V, dO, O` are BF16 interleaved `TILE` with tile-only padding; `intermediates` (`L`) is FP32 `(B, H, S, 32)`; outputs `dQ, dK, dV` are FP32.
+- **Tensors:** `Q, K, V, dO, O` are BF16 interleaved `TILE` with tile-only padding; `intermediates` (`L`) is FP32 `(B, H, S, 32)`; outputs `dQ, dK, dV` are BF16.
 - **Sequence & head dim:** `d % 32 == 0`, `S = 2 * C * Bt * 32` with `Bt ∈ {1, 2, 4}`, `C ≥ 2`, and `C` factorable into a rectangle fitting the compute grid `(gx, gy)`. This gives a single-pass ceiling of `S ≤ 256 · gx · gy` (`30,720` on `12×10`, `28,160` on `11×10`; `S = 32,768` exceeds single-pass capacity).

@@ -24,6 +24,10 @@ struct RelaySDPABackwardInputs {
     const ttnn::Tensor& grad_output;  // (B, H, S, d) bf16
     const ttnn::Tensor& score_seed;   // -(L + 0.5 * ln(d)) * sqrt(d): (B, H, S, 32) fp32, value in column 0
     const ttnn::Tensor& row_scalar;   // D = rowsum(dO * O): (B, H, S, 1) fp32 padded to 32, value in column 0
+    // Partial dQ, dK, dV between a gradient's visits stay fp32; the outputs receive only the final bf16 values.
+    const ttnn::Tensor& grad_query_partial;  // (B, H, S, d) fp32
+    const ttnn::Tensor& grad_key_partial;    // (B, Hk, S, d) fp32
+    const ttnn::Tensor& grad_value_partial;  // (B, Hk, S, d) fp32
 
     std::optional<ttnn::Tensor> preallocated_grad_query;
     std::optional<ttnn::Tensor> preallocated_grad_key;
