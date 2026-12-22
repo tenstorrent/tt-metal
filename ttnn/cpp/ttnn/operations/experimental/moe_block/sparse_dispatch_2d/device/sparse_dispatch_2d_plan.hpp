@@ -19,6 +19,14 @@
 
 namespace ttnn::operations::experimental::moe_block::sparse_dispatch_2d {
 
+// Port placement and the program factory must reserve the same codec workers on every chip.
+inline tt::tt_metal::CoreRangeSet codec_worker_grid() {
+    namespace relay = sparse_dispatch_2d_layout::relay;
+    return tt::tt_metal::CoreRange(
+        {relay::kOriginX, relay::kOriginY},
+        {relay::kOriginX + relay::kWidth - 1, relay::kOriginY + relay::kHeight - 1});
+}
+
 // CB indices of the port cores (the manifest is listed first so it sits at the program's CB base: the same address on
 // every port core of every chip).
 inline constexpr uint32_t CB_ROWS = 0, CB_META = 1, CB_PLAN = 2, CB_STAGE = 3, CB_MANIFEST = 5;
