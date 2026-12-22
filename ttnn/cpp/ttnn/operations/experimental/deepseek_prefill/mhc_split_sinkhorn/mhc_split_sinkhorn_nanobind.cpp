@@ -65,6 +65,8 @@ void bind_experimental_mhc_split_sinkhorn_operation(nb::module_& mod) {
             Update four FP32 streams with post * h and comb[input,output], then compute
             the next sublayer input and Sinkhorn logits. Blackhole interleaved DRAM tiles.
             All shapes have leading [1,1]. T and C are positive multiples of 32.
+            C must be at most 8192. The grid must fit one worker per 32 by 256 block,
+            so (T / 32) * ceil(C / 256) cannot exceed the worker count.
 
             Args:
                 streams: [T,4*C] FP32.
