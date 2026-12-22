@@ -37,7 +37,7 @@ void fields(dispatch::Terms& t, F&& fn) {
 
 template <class F>
 void fields(cost2d::Terms& t, F&& fn) {
-    auto& [f, rho, fill, compute, exp_in0, exp_in1, out_tail, busy, period, cores, nb, nslot0, nslot1, nob, disp] = t;
+    auto& [f, rho, fill, compute, exp_in0, exp_in1, out_tail, busy, period, cores, nb, nslot0, nslot1, nob, hb0, disp] = t;
     fn("f", f);
     fn("rho", rho);
     fn("fill", fill);
@@ -52,6 +52,7 @@ void fields(cost2d::Terms& t, F&& fn) {
     fn("nslot0", nslot0);
     fn("nslot1", nslot1);
     fn("nob", nob);
+    fn("hb0", hb0);  // NAT29
     fn("disp", disp);
 }
 
@@ -59,7 +60,7 @@ template <class F>
 void fields(cost2d::Cfg& c, F&& fn) {
     auto& [grid_x, grid_y, pcm, pcn, ibw, sh, sw, pad, read_ahead, in0_amm, Mt, Nt, budget, cores, l1acc, oscale, ocb,
            rem, tr, nob, nobw, Nt_full, nt0, out_px, out_perm, dst16, atb, bias, il, trb, bias_tb, l1b, l1shr, l1shc,
-           tra, rm, rm_wb, mmb, th, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tw, tern, ta_tb, tbb, tern_s1] = c;
+           tra, rm, rm_wb, mmb, th, bl1, sp_res, sp_s1, sp_mc, sp_vc, sp_frd, natw, bq, bg, tw, hb0, tern, ta_tb, tbb, tern_s1] = c;
     fn("grid_x", grid_x);
     fn("grid_y", grid_y);
     fn("pcm", pcm);
@@ -109,6 +110,7 @@ void fields(cost2d::Cfg& c, F&& fn) {
     fn("bq", bq);
     fn("bg", bg);
     fn("tw", tw);  // NAT8: the weight's tile width
+    fn("hb0", hb0);  // NAT29: block 0 in two half-depth parts
     fn("tern", tern);  // GCL5 (C9): the fused addcmul's form, its operands' tile bytes, s = 1
     fn("ta_tb", ta_tb);
     fn("tbb", tbb);
