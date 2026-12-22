@@ -17574,6 +17574,11 @@ sit off every 1000.8 / k, and the TTOP zones give its cycles (121.9 k vs 127.9 k
 Lock-band protocol (ISR-7 round 7: 6 fresh processes a side, ABAB; exabox 300893, qb2-120-p01t01): sub86o all 12 runs
 unlocked, medians 91.61 / 94.76 us (0.967); prep 0.968; l8_down: new 2 runs in band 1/9, unlocked medians 111.82 /
 123.96 (0.902), cycles a call 126.9 k / 143.1 k (0.887).
+Galaxy 301179 (bh-glx-110-a07u14, a ~55 W node: stamped 0.80-0.81 GHz on the big cells, 1.18 on sub84; tree
+e49aae7e5ea = head 1d72f55df49 + this change; ABBA x 2, new / head): row-major tests 131 passed; sub86o 123.85 / 124.73
+us (0.993), prep 0.992; l8_down 155.98 / 200.14 (0.779; cycles 0.757); w32 prep the same plan on the die (0.9998);
+q27_gateup in place / prep 1.0001 / 0.9999 in us, 0.9999 / 0.9998 in cycles (a tie: same clock 0.813 / 0.811);
+sub84 unchanged (ibw 8 0.9955 of ibw 4 here: the Galaxy clock side of NAT27-1). No move is over on this node.
 
 ## 3. Rejected or removed: do not retry
 
