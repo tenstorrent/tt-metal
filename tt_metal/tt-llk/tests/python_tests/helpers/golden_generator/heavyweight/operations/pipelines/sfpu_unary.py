@@ -5,6 +5,7 @@ the ``ckernel_sfpu_*.h`` kernels of Quasar run them.
 
 ``Exp`` is ``ckernel_sfpu_exp.h``: SFPNONLINEAR's exponential, or with a
 32-bit result and no APPROXIMATION_MODE the fp32 polynomial path.
+``Negative`` is ``ckernel_sfpu_negative.h``: a sign flip, or 0 - x on Int32.
 """
 
 from dataclasses import dataclass
@@ -16,12 +17,15 @@ from helpers.llk_params import ApproximationMode
 
 from ...data_transfer_blocks.l1_support import Geometry
 from ...data_transfer_blocks.units.sfpu import (
+    IaddMod1,
     Mod0,
+    MovMod1,
     NonlinearMod1,
     SfpuReg,
     VectorUnit,
     _mad,
     _to_fp32,
+    _wrap_int32,
     flush_to_zero,
     nonlinear_exp,
 )
@@ -32,6 +36,7 @@ from .sfpu import (
     _L0,
     _MEMORY_MODE,
     _SRCS_OUT,
+    _ZERO,
     _read_srcs_out,
     _simplified_store,
     _start,
@@ -174,4 +179,49 @@ class Exp:
         return _read_srcs_out(srcs)
 
 
-__all__ = ["Exp", "exp_fp32_accurate"]
+@dataclass(frozen=True)
+class Negative:
+    """``_calculate_negative_`` in place on one Dest tile: SFPMOV with the sign
+    flipped, so -0.0 and a NaN's sign flip too. On an Int32 Dest it is
+    ``_calculate_negative_int_``, 0 - x as a 32-bit integer, which leaves
+    -2**31 as it is."""
+
+    @property
+    def runs_on_sfpu(self) -> bool:
+        """Always."""
+        return True
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest held, which the store keeps."""
+        return dest_format
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """-x of one Dest tile holding `dest_format`, as the new Dest."""
+        integer = dest_format == DataFormat.Int32
+        if dest_format not in _FLOAT_FORMATS and not integer:
+            raise ValueError(f"a negative on a {dest_format} Dest is not modelled")
+        if model == SfpuModel.Simplified:
+            x = dest_values.to(torch.float64)
+            if integer:
+                return _wrap_int32(-x).to(torch.int32)
+            return _simplified_store(-x, dest_format)
+        dst, vu, addr = _start(blocks, dest_values, dest_format, geometry, "negative")
+        if integer:
+            vu.sfpload(_L0, Mod0.INT32, addr)
+            vu.sfpiadd(0, _ZERO, _L0, IaddMod1.ARG_2SCOMP_LREG_DST | IaddMod1.CC_NONE)
+            vu.sfpstore(_L0, Mod0.INT32, addr)
+        else:
+            vu.sfpload(_L0, Mod0.SRCB, addr)
+            vu.sfpmov(_L0, _L0, MovMod1.NEGATE)
+            vu.sfpstore(_L0, Mod0.SRCB, addr)
+        return dst.read_values(dest_format, dest_values.numel())
+
+
+__all__ = ["Exp", "Negative", "exp_fp32_accurate"]

@@ -39,7 +39,7 @@ that runs them.
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
 | `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once, as `SfpuReduce` and `SfpuMaxPoolWithIndices` do. `TileOp` and `SrcsTileOp` are the shapes of a one-tile op on Dest and on SrcS, so an op in its own module plugs in without this one importing it |
-| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp` |
+| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp` and `Negative` |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
@@ -1035,6 +1035,10 @@ polynomial, every MAD rounded once to fp32, then the exponent moved by j. Its
 integer exponent arithmetic is outside the values model, so Granular loads,
 computes that value into the register and stores. Both models agree bit for
 bit.
+
+`Negative()` is `_calculate_negative_` on one Dest tile: SFPMOV with the sign
+flipped, so +0.0 becomes -0.0. On an Int32 Dest it is
+`_calculate_negative_int_`, an SFPIADD of 0 - x that wraps, so -2**31 stays.
 
 ### On SrcS
 

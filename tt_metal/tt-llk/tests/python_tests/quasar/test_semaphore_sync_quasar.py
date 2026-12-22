@@ -9,10 +9,11 @@ from helpers.data_format_inference import unpacks_to_dest
 from helpers.format_config import DataFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
+    Negative,
     ReduceSpec,
+    SfpuSpec,
     get_golden,
 )
-from helpers.golden_generators import DataCopyGolden, get_golden_generator
 from helpers.llk_params import (
     DestSync,
     MathFidelity,
@@ -43,7 +44,6 @@ from helpers.test_variant_parameters import (
     TILE_COUNT,
     UNPACKER_ENGINE_SEL,
 )
-from helpers.tile_shape import construct_tile_shape
 from helpers.utils import passed_test, result_tensor
 
 # (DEST sections, tiles per section): every section is one semaphore handoff. Four tiles per section
@@ -114,17 +114,17 @@ def test_semaphore_sync_quasar(
     golden_tensor = None
     if unpack_to_dest:
         # UNPACK fills the borrowed bank. TRISC3 borrows it next and negates the values before PACK reads them.
-        # The heavyweight golden has no SFPU yet, so this branch keeps the old golden.
-        generate_golden = get_golden_generator(DataCopyGolden)
-        golden_tensor = generate_golden(
-            -src_A,
-            formats.output_format,
-            num_faces=4,
-            input_dimensions=input_dimensions,
-            input_format=formats.input_format,
-            face_r_dim=16,
-            tile_shape=construct_tile_shape((32, 32)),
-        )
+        skip_if_direct_golden_unsupported("the heavyweight SFPU golden")
+        if should_compute_direct_golden():
+            golden_tensor = get_golden(
+                SfpuSpec(Negative(), unpack_to_dest=True), QUASAR
+            ).run(
+                src_A,
+                formats.input_format,
+                formats.output_format,
+                dest_acc=dest_acc,
+                twos_complement=formats.input_format == DataFormat.Int32,
+            )
     else:
         skip_if_direct_golden_unsupported("the heavyweight reduce golden")
         if should_compute_direct_golden():

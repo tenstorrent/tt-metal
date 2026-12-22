@@ -48,6 +48,7 @@ from helpers.golden_generator.heavyweight.operations import (
     MatmulGolden,
     MatmulLayout,
     MatmulSpec,
+    Negative,
     Op,
     OpConfig,
     Out,
@@ -3367,3 +3368,34 @@ def test_exp_refuses_an_int_dest():
         ValueError, match="exp on a"
     ):  # allow-pytest.raises: host-only test
         _exp(Exp(), torch.ones(1024), DataFormat.Int32, SfpuModel.Granular, srcs=False)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+def test_negative_flips_the_sign(fmt, model):
+    """A sign flip, so +0.0 becomes -0.0."""
+    x = torch.tensor([1.5, -2.0, 0.0, 3.25] * 256, dtype=torch.float64)
+    out = (
+        get_golden(SfpuSpec(Negative(), unpack_to_dest=True), QUASAR)
+        .run(
+            x.to(format_dict[fmt]), fmt, fmt, dest_acc=fmt.is_32_bit(), sfpu_model=model
+        )
+        .to(torch.float64)
+    )
+    assert torch.equal(out, -x)
+    assert bool(torch.signbit(out[2]))
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_negative_of_int32_wraps(model):
+    """0 - x as a 32-bit integer, so -2**31 stays."""
+    x = torch.tensor([5, -7, 0, -(2**31)] * 256, dtype=torch.int64).to(torch.int32)
+    out = get_golden(SfpuSpec(Negative(), unpack_to_dest=True), QUASAR).run(
+        x,
+        DataFormat.Int32,
+        DataFormat.Int32,
+        dest_acc=True,
+        sfpu_model=model,
+        twos_complement=True,
+    )
+    assert out[:4].tolist() == [-5, 7, 0, -(2**31)]
