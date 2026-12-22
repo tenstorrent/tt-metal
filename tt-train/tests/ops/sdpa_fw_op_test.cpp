@@ -2407,20 +2407,16 @@ std::pair<xt::xarray<float>, std::vector<double>> sdpa_single_head_fp64(
 
 TEST_F(SDPAForwardTest, NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference) {
     // O and the LSE against an fp64 reference on unmasked rows, at step counts the tests above never reach
-    // (they stay at <= 8). The kernel carries a bias per K/V step: measured on p150b (D=128, V in [0, 1]),
-    // O comes out high by about 0.037% per step and the LSE by about 0.00057 per step, linear in the step
-    // count and independent of S: at 64 steps O is 2.4% high and the LSE 0.037 high, at 8 steps 0.3% and
-    // 0.0024, at one step 0.003% and 0.0004. With Q = 0 (every score zero, the max never moves, alpha = exp(0))
-    // the LSE still grows by 0.00065 per step, consistent with a bias in alpha = exp(0). These are
-    // end-to-end device measurements; they do not isolate the contribution of TF32 truncation of the
-    // running sum in the Src registers. Pre-existing, main has the same loop; the
-    // bounds here hold the current error so a fix (or a regression) shows. See the TODO at step (2) of
-    // process_q_chunk in sdpa_fw_compute_kernel.cpp and https://github.com/tenstorrent/tt-metal/issues/64302.
+    // (they stay at <= 8). A bias per K/V step would grow with the step count: alpha = exp(0) coming out above
+    // 1, or a running sum read back at lower precision than the accumulator, makes O or the LSE drift by a
+    // fixed fraction per step. Before exp(0) was made exactly 1 and the running sum moved to fp32, O came out
+    // 2.4% high and the LSE 0.040 high at 64 steps on Blackhole (D = 128, V in [0, 1]); with both, O is
+    // within 0.01% and the LSE within 0.005 at 64 steps. The bounds hold that, so a per-step bias shows.
     SKIP_FOR_LLK_ASSERTS("Skip due to too large code size when assert is enabled.");
     using namespace ttml;
     constexpr std::size_t D = 128U;
-    constexpr double kMeanRatioTol = 0.04;  // 64 steps: 2.4% measured
-    constexpr double kLseAbsTol = 0.06;     // 64 steps: 0.040 measured
+    constexpr double kMeanRatioTol = 0.002;  // 64 steps: 0.006% measured on Blackhole
+    constexpr double kLseAbsTol = 0.01;      // 64 steps: 0.0042 measured on Blackhole
     struct Row {
         std::size_t S;
         uint32_t k_chunk_size;  // 0 = the pick

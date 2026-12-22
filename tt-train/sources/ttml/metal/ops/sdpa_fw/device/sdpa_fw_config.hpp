@@ -67,13 +67,13 @@ constexpr auto kValueCbIndex = tt::CBIndex::c_2;
 constexpr auto kAttnMaskCbIndex = tt::CBIndex::c_3;      // causal: two on-chip tiles; arbitrary: one step's mask tiles
 constexpr auto kIntermediateCbIndex = tt::CBIndex::c_4;  // lse, one fp32 tile per row
 constexpr auto kReductionScalerCbIndex = tt::CBIndex::c_5;   // the ones tile of the row reductions
-constexpr auto kMatMulReduceCbIndex = tt::CBIndex::c_6;      // the ones-column tile of the matmul row reduce, lse mask
+constexpr auto kMatMulReduceCbIndex = tt::CBIndex::c_6;      // the ones-column tile of the lse mask
 constexpr auto kAttentionWeightsCbIndex = tt::CBIndex::c_7;  // one step's scores, rewritten in place by softmax
 // Online-softmax state, one tile per item row; prev/cur swap roles every K step.
 constexpr auto kPrevMaxValueCbIndex = tt::CBIndex::c_8;
 constexpr auto kCurMaxValueCbIndex = tt::CBIndex::c_9;
 constexpr auto kExpMaxDiffCbIndex = tt::CBIndex::c_10;  // exp(scale * (prev max - cur max)), the rescale factor
-constexpr auto kPrevSumExpCbIndex = tt::CBIndex::c_11;
+constexpr auto kPrevSumExpCbIndex = tt::CBIndex::c_11;  // running exp sum, read only into DST (fp32)
 constexpr auto kCurSumExpCbIndex = tt::CBIndex::c_12;
 constexpr auto kPrevMmOutCbIndex = tt::CBIndex::c_13;  // running P @ V accumulator
 constexpr auto kCurMmOutCbIndex = tt::CBIndex::c_14;
