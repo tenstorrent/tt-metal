@@ -157,6 +157,16 @@ def test_unsigned_max_min_goldens_widen_and_keep_uint32_output():
                 assert torch.equal(output, expected)
 
 
+def test_unsigned_max_min_goldens_clamp_scaled_results():
+    for op in (ttnn.max, ttnn.min):
+        golden = ttnn.get_golden_function(op)
+        for value, scalar, expected in ((2**31, 2.0, 2**32 - 1), (5, -1.0, 0), (5, 0.5, 2)):
+            input_tensor = torch.full((2, 2), value, dtype=torch.uint32)
+            output = golden(input_tensor, dim=1, scalar=scalar, keepdim=False)
+            assert output.dtype == torch.uint32
+            assert output.tolist() == [expected, expected]
+
+
 def test_batch_norm_golden_accepts_ttnn_channel_shapes_and_one_running_stat():
     input_tensor = torch.randn(2, 3, 4, 4)
     running_mean = torch.zeros(1, 3, 1, 1)

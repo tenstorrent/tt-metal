@@ -15,6 +15,9 @@ def _scale_linearly(output, scalar, input_dtype):
         return output
     if input_dtype == torch.int32:
         return (output.to(torch.float32) * scalar).to(torch.int32)
+    if input_dtype == torch.uint32:
+        scaled = (output.to(torch.float32) * scalar).to(torch.float64)
+        return scaled.clamp(0, 2**32 - 1).trunc().to(torch.int64)
     return output * scalar
 
 
