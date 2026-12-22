@@ -89,4 +89,4 @@ class FlashAdapter(PrefillModelAdapter):
         self._validate(params)
         if not isinstance(hf_config, FlashCheckpoint):
             raise ValueError("Expected a validated Flash checkpoint")
-        return FlashRuntime(mesh_device, hf_config, params)
+        return FlashRuntime(mesh_device, hf_config, params, dispatch_from=FlashConfig.sparse_kv_full_layers_from)

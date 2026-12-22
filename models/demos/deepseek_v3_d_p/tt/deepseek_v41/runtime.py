@@ -18,6 +18,7 @@ from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
 from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall, SubDeviceTraceController
 
+from .slot_storage import STRIPE_ROWS, history_stride
 from .stage import FlashStage
 
 
@@ -29,6 +30,7 @@ class FlashRuntime:
         if dispatch_from is not None and dispatch_from < 0:
             raise ValueError("Flash KV dispatch threshold must be nonnegative")
         self.dispatch_from = dispatch_from
+        self._dispatch_max = None
         self.mesh_device = mesh
         self.config = params
         self.checkpoint = checkpoint
@@ -64,6 +66,9 @@ class FlashRuntime:
     def _set_delivery(self, dispatch):
         if self.dispatch_from is not None:
             self.stage.scratch.dispatching = dispatch
+            # Reuse the delivery traces. Gather ranks 1024 directly. Dispatch
+            # builds maxima and ranks 2048 without a second runtime cutoff.
+            self.stage.scratch.block_max = self._dispatch_max if dispatch else None
 
     def compile(self, kv_cache):
         if self.stage is not None:
@@ -71,7 +76,12 @@ class FlashRuntime:
         if kv_cache.state.has_history:
             raise RuntimeError("Warmup requires a fresh Flash cache")
         mesh = self.mesh_device
-        if self.dispatch_from is not None and self.dispatch_from + CHUNK > kv_cache.max_seq_len:
+        if self.dispatch_from is not None and (
+            self.dispatch_from + CHUNK > kv_cache.max_seq_len
+            or not ttnn.experimental.is_sparse_kv_dispatch_supported(
+                mesh, STRIPE_ROWS, 32 * history_stride(kv_cache.max_seq_len // 2), self.config.num_links
+            )
+        ):
             self.dispatch_from = None
         self.stage = FlashStage(
             mesh,
@@ -79,14 +89,17 @@ class FlashRuntime:
             Path(self.config.weight_cache_path),
             kv_cache,
             dispatch_from=self.dispatch_from,
+            two_level_cutover=0 if self.dispatch_from is not None else None,
             num_links=self.config.num_links,
         )
+        if self.dispatch_from is not None:
+            self._dispatch_max = self.stage.scratch.block_max
         width = self.config.forward_chunks
         rows = torch.zeros(8, 1, width * (CHUNK // 8), dtype=torch.int32)
         self.ids = _upload_ids(rows, mesh, mesh_shape=(8, 4), sp_axis=0)
         warm = chunk_record_words(PrefillChunk(0, 0, CHUNK))
         self.records = [device_record(warm, mesh) for _ in range(width)]
-        profile = os.getenv("TT_SPARSE_MLA_OVERLAP_PROFILE", "off").lower()
+        profile = os.getenv("TT_SPARSE_MLA_OVERLAP_PROFILE", FlashConfig.sparse_mla_overlap_profile).lower()
         if self.dispatch_from != 0 and profile not in ("", "0", "off", "none"):
             self.overlap = self.stage.scratch
             self.overlap.enable_overlap(profile)
