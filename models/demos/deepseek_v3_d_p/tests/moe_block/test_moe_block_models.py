@@ -98,8 +98,7 @@ class BlockCase:
 # - a multi-turn resume mid-chunk (any 32-token boundary: PREFILL_PRODUCER_MULTI_TURN_PROB) - the chunk starts mid-slab,
 #   its tokens rotated over the SP rows: full and partial;
 # - four 1024-token chunks packed in one 4096-token forward (manifests/*_packed_*: PREFILL_FORWARD_TOKENS_BUDGET 4096),
-#   all real (each SP row holds every chunk's 512 rows back to back - for the MoE one 4096-token chunk). A packed forward
-#   with a partial chunk is not expressible: the block takes one padded range a call;
+#   both all-real and with a partial chunk + empty tail through forward_metadata words;
 # - 2048-token chunks (the perf matrix's smallest CHUNK).
 M3_PREFIX = 61440
 M3_RESUME = M3_PREFIX + 1600  # (a resume after the p50 request: mid-slab, 32-aligned)
@@ -112,6 +111,13 @@ M3_PRODUCTION = [
     BlockCase("minimax_m3", "2x4", 5120, packing="c5120-resume", pad=(M3_RESUME, M3_RESUME + 5120)),
     BlockCase("minimax_m3", "2x4", 5120, packing="c5120-resume", pad=(M3_RESUME, M3_RESUME + 1780)),
     BlockCase("minimax_m3", "2x4", 4096, packing="4xc1024"),
+    BlockCase(
+        "minimax_m3",
+        "2x4",
+        4096,
+        packing="4xc1024",
+        chunks=((0, 0, 1024), (1, 1024, 1724), (2, 0, 1024), (3, 0, 0)),
+    ),
     BlockCase("minimax_m3", "2x4", 2048, packing="c2048"),
 ]
 
@@ -130,6 +136,9 @@ CASES = [
     BlockCase("kimi_k3", "8x4", 5120, weights="weka", layer=1),
     BlockCase("dsv41_flash", "8x4", 5120),
     *M3_PRODUCTION,
+    # MiniMax-M3 on one 8x4 Galaxy (SC1 deployment mesh): full 5120 chunk and 4x1024 packed with partial + empty tail
+    BlockCase("minimax_m3", "8x4", 5120),
+    BlockCase("minimax_m3", "8x4", 4096, chunks=((0, 0, 1024), (1, 1024, 1724), (2, 0, 1024), (3, 0, 0))),
     # padding / packed forwards through the model adapter (TtMoEBlockFfn: main's metadata, or the forward's words)
     BlockCase("glm53", "8x4", 5120, pad=(1000, 4100)),
     BlockCase("kimi_k3", "8x4", 5120, pad=(5120, 5120 + 2000)),
@@ -735,15 +744,19 @@ BLOCK_US = {
     "mistral_large_4_stage-4x4-2560": (290.8, 94.9, 1400.4, 58.1),
     "minimax_m4-8x4-5120": (302.2, 194.3, 1746.7, 66.9),
     "mistral_large_4-8x4-5120": (295.6, 169.0, 771.7, 55.8),
-    "minimax_m3-2x4-2048-c2048": (564.8, 195.7, 1345.9, 85.6),
-    "minimax_m3-2x4-4096-4xc1024": (1107.0, 345.0, 1440.9, 153.0),
-    "minimax_m3-2x4-5120-c5120": (1292.0, 431.8, 1483.2, 185.9),
-    "minimax_m3-2x4-5120-c5120-real1600@61440": (1094.2, 1086.2, 1525.2, 205.2),
-    "minimax_m3-2x4-5120-c5120-real1780@61440": (1127.3, 1120.0, 1529.4, 205.2),
-    "minimax_m3-2x4-5120-c5120-real3072@61440": (1297.1, 773.7, 1461.6, 186.8),
-    "minimax_m3-2x4-5120-c5120-real640@61440": (870.6, 798.3, 1379.8, 245.8),
-    "minimax_m3-2x4-5120-c5120-resume-real1780@63040": (948.5, 322.6, 1425.3, 208.2),
-    "minimax_m3-2x4-5120-c5120-resume-real5120@63040": (1298.1, 420.0, 1485.5, 186.6),
+    # MiniMax-M3 2x4 tray (FABRIC_2D) and 8x4 (TorusXY): measured on a 190 W / 14G GDDR6 Galaxy (bh-glx-120-b05u08).
+    "minimax_m3-2x4-2048-c2048": (485.1, 140.6, 1302.5, 85.5),
+    "minimax_m3-2x4-4096-4xc1024": (970.6, 233.8, 1382.6, 166.2),
+    "minimax_m3-2x4-4096-4xc1024-packed-1024@0-700@1024-1024@0-0@0": (933.2, 262.1, 1390.2, 196.1),
+    "minimax_m3-2x4-5120-c5120": (1044.2, 289.4, 1439.4, 199.4),
+    "minimax_m3-2x4-5120-c5120-real1600@61440": (919.2, 403.0, 1395.0, 220.4),
+    "minimax_m3-2x4-5120-c5120-real1780@61440": (946.1, 439.7, 1393.6, 201.2),
+    "minimax_m3-2x4-5120-c5120-real3072@61440": (1041.2, 539.7, 1407.7, 206.4),
+    "minimax_m3-2x4-5120-c5120-real640@61440": (651.8, 210.6, 1349.6, 136.5),
+    "minimax_m3-2x4-5120-c5120-resume-real1780@63040": (676.3, 150.0, 1346.0, 128.2),
+    "minimax_m3-2x4-5120-c5120-resume-real5120@63040": (1047.1, 280.8, 1428.2, 200.5),
+    "minimax_m3-8x4-4096-packed-1024@0-700@1024-1024@0-0@0": (222.9, 79.9, 422.3, 62.5),
+    "minimax_m3-8x4-5120": (219.7, 99.1, 448.6, 65.9),
 }
 
 
