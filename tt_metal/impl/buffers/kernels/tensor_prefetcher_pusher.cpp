@@ -468,13 +468,17 @@ private:
             len_bytes = want_bytes;
             return want;
         }
+#if !defined(NOC_API_V1)
         // A cached read is an L2 hit where the uncached word costs an L1 round trip, and usually current: each ack is
         // a snooped write. One that lags only shows less room, so the uncached word settles a count that looks short.
+        // Under NOC_API_V1 an ack is an atomic, which leaves a cached copy as it was for good, so only the uncached
+        // word is read there.
         x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x.acked_addr);
         if (sent_plus_inflight - x.acked_seen + need_units <= ring.total_units) {
             len_bytes = want_bytes;
             return want;
         }
+#endif
         x.acked_seen = *reinterpret_cast<volatile tt_l1_ptr uint32_t*>(x.acked_addr + MEM_L1_UNCACHED_BASE);
         const uint32_t used = sent_plus_inflight - x.acked_seen;
         if (used + need_units <= ring.total_units) {

@@ -130,6 +130,8 @@ FORCE_INLINE void reset() {
         overlay::fast_llk_intf_reset(group(i), counter(i));
         overlay::fast_llk_intf_set_capacity(group(i), counter(i), 0xFFFF);
     }
+    // The counter writes must land before the pusher can see the word and read the counters (llk_intf_api.hpp).
+    asm volatile("fence w, w" ::: "memory");
     *ready_word() = 1;
 }
 // The pusher, before it serves anything.

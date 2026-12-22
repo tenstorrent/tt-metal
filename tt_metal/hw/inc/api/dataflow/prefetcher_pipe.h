@@ -510,10 +510,11 @@ public:
     //     itself and write them once, before the destructor.
     //   - Free units are ring_bytes / L1_ALIGNMENT less (sent - acked) and less what is written and not credited.
     //     The acked word only grows, and the receiver writes it over the NoC with the snoop tag (ack_with_total), so
-    //     it may be read through the cache at acked_addr: receiver_ring() drops any cached copy, and every ack
-    //     updates this core's L2. A cached read can lag the word in L1 while an ack's snoop is on its way, never lead
-    //     it, so before waiting on a count that shows too little room, read the uncached alias
-    //     (acked_addr + MEM_L1_UNCACHED_BASE).
+    //     it may be read through the cache at acked_addr: receiver_ring() drops any cached copy, and each ack's snoop
+    //     keeps this core's L2 copy from going stale. A cached read can lag the word in L1 while an ack's snoop is on
+    //     its way, never lead it, so before waiting on a count that shows too little room, read the uncached alias
+    //     (acked_addr + MEM_L1_UNCACHED_BASE). Never write the acked word's cache line through the cache: evicting
+    //     the dirty line would overwrite a snooped ack (AIHWE-4616).
     // The sent and cursor words are this core's own, cached as every credit word this class writes; the destructor
     // writes them back to L1. Sender only, single credit lane, a receiver this core owns, and only while this pipe is
     // alive and no other call writes or credits the receiver.
@@ -1322,14 +1323,22 @@ private:
 #if defined(ARCH_QUASAR) && !defined(NOC_API_V1)
     // Acks `num_units` by writing this receiver's new acked total to the sender's acked word, where other arches add
     // them with an atomic. The two leave the same value: only this receiver writes that word (single credit lane), and
-    // the host starts it at this receiver's value. The write carries the NoC snoop tag, so the new total also lands in
-    // the sender core's L2 (a snooped atomic would only invalidate the line there), and a sender can read the word
-    // through its cache (ReceiverRing::acked_addr). Posted and inline, on the write command buffer: the only kind that
-    // carries packet tags. The caller may keep its own state on that buffer across pop_front (a *_set_state write it
-    // repeats with *_with_state), so every register the ack sets is put back as it was. With NOC_API_V1 every DM of
-    // the core shares that buffer, so there the ack stays an atomic.
+    // the host starts it at this receiver's value. The write carries the NoC snoop tag, so the sender core's L2 never
+    // keeps a stale copy and a sender can read the word through its cache (ReceiverRing::acked_addr). With inline
+    // writes on in the sender's snoop master (NOC_SNOOP_TL_MASTER_CFG, on in the register default), the new total
+    // lands in that L2, where a snooped atomic would only invalidate the line. Posted and inline, on the write command
+    // buffer: the only kind that carries packet tags. The caller may keep its own state on that buffer across
+    // pop_front (a *_set_state write it repeats with *_with_state), so every register the ack sets is put back as it
+    // was. With NOC_API_V1 every DM of the core shares that buffer, so there the ack stays an atomic.
+    //
+    // Nothing checks the two snooped-write rules (overlay::PacketTags::snoop) on this path; the layout keeps both:
+    //   - AIHWE-6502, start on a 16 B boundary: the ack writes word 0 of this receiver's L1_ALIGNMENT slot in the
+    //     sender's ACKED block, which starts on a PREFETCHER_PIPE_CREDIT_BLOCK_ALIGN boundary.
+    //   - AIHWE-4616, no line the sender's DM cores write through their cache: the ACKED block's lines hold only
+    //     NoC-written words (remote_dfb_config_layout.h), which a sender only reads.
     FORCE_INLINE static void ack_with_total(
         const CrossNodeReceiverDFBInterface& iface, uint32_t num_units, uint8_t noc_id) {
+        ASSERT(iface.remote_pages_acked_ptr % 16 == 0);  // AIHWE-6502
         volatile tt_l1_ptr uint32_t* acked_ptr =
             reinterpret_cast<volatile tt_l1_ptr uint32_t*>(iface.aligned_pages_acked_ptr);
         const uint32_t total = *acked_ptr + num_units;
