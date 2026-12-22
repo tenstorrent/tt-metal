@@ -11,14 +11,27 @@ users who know TRL face minimal friction.
 ```python
 from functools import partial
 from datasets import load_dataset
+from transformers import AutoTokenizer
 from ttml.trainers import SFTConfig, SFTTrainer
 from ttml.datasets import InMemoryDataloader, sft_collate_fn
 
 # 1. Build model (any ttml model — Llama, NanoGPT, etc.)
 model = ...
+tokenizer = AutoTokenizer.from_pretrained("TinyLlama/TinyLlama-1.1B-Chat-v1.0")  # the tokenizer of your model
 
-# 2. Prepare data
+
+# 2. Prepare data: sft_collate_fn needs "input_ids" and "labels" in every example
+def tokenize(example):
+    messages = example["messages"]
+    prompt = tokenizer.apply_chat_template(messages[:-1], add_generation_prompt=True, return_dict=False)
+    ids = tokenizer.apply_chat_template(messages, return_dict=False)
+    labels = ids[1:]  # labels[t] is the target of input_ids[t]
+    labels[: len(prompt) - 1] = [-100] * (len(prompt) - 1)  # score only the last reply
+    return {"input_ids": ids[:-1], "labels": labels}
+
+
 dataset = load_dataset("trl-lib/Capybara", split="train")
+dataset = dataset.map(tokenize, remove_columns=dataset.column_names)
 collate = partial(sft_collate_fn, max_seq_len=1024, pad_token_id=tokenizer.pad_token_id)
 train_loader = InMemoryDataloader(dataset, collate, batch_size=8, shuffle=True)
 
@@ -31,6 +44,8 @@ trainer = SFTTrainer(
 )
 trainer.train()
 ```
+
+The model must accept sequences of up to `max_seq_len` tokens (`max_position_embeddings` for Llama).
 
 ---
 
@@ -178,7 +193,7 @@ trainer = SFTTrainer(
     peft_config=LoraConfig(
         rank=8,
         alpha=16.0,
-        target_modules=[".*q_proj.*", ".*v_proj.*"],
+        target_modules=["qkv_linear", "out_linear"],  # attention layers of ttml's Llama
     ),
 )
 trainer.train()
