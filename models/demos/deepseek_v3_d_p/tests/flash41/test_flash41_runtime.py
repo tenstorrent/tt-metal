@@ -689,7 +689,6 @@ def test_private_slot_storage(monkeypatch, expect_error):
         allocations.append(tensor)
         return tensor
 
-    monkeypatch.setattr(R.ttnn, "TensorTopology", Mock())
     for op in ("allocate_tensor_on_device", "from_torch", "zeros"):
         monkeypatch.setattr(R.ttnn, op, allocate)
     mesh = SimpleNamespace(shape=(8, 4))
@@ -725,6 +724,16 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert history.keys.shape == (2, 1, 160, 128)
     scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix))
     scratch.add(workspace.kv_gather)
+    for shard in [
+        workspace.kv_shard,
+        workspace.key_shard,
+        *(h.kv for h in histories.values()),
+        *(h.keys for h in histories.values()),
+    ]:
+        topology = shard.update_tensor_topology.call_args.args[0]
+        assert tuple(topology.distribution_shape()) == mesh.shape
+        assert [p.dim for p in topology.placements()] == [2, 2]
+        assert [tuple(c) for c in topology.mesh_coords()] == [(r, c) for r in range(8) for c in range(4)]
     assert cache.buffers == exports and len(exports) == 5
     assert len(private) == 28 and len(scratch) == 11
     assert len(allocations) == len(set(exports) | private | scratch) == 44

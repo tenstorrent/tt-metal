@@ -24,11 +24,12 @@ def history_stride(capacity):
 def history_shard(mesh, slots, stride, width):
     """One BF16 DRAM page per pair, striped across both mesh axes in row-major order."""
     shard = ttnn.zeros((slots, 1, stride, width), dtype=ttnn.bfloat16, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
-    topology = shard.tensor_topology()
+    # A replicated allocation may describe the mesh with a single flat
+    # axis. Both the distribution and its placements must use the 8x4 mesh.
+    rows, cols = mesh.shape
+    coords = [ttnn.MeshCoordinate([r, c]) for r in range(rows) for c in range(cols)]
     shard.update_tensor_topology(
-        ttnn.TensorTopology(
-            topology.distribution_shape(), [ttnn.PlacementShard(2), ttnn.PlacementShard(2)], topology.mesh_coords()
-        )
+        ttnn.TensorTopology(ttnn.MeshShape(rows, cols), [ttnn.PlacementShard(2), ttnn.PlacementShard(2)], coords)
     )
     return shard
 

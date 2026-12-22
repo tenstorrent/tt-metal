@@ -26,6 +26,8 @@ def test_pair_history(mesh_device, overlap):
     mesh = mesh_device
     storage = SlotStorage(mesh, 2, 15360)  # Last slab is only half populated.
     scratch = HistoryScratch(storage)
+    assert declared_seq_shard_factor(scratch.kv_shard) == 32
+    assert declared_seq_shard_factor(scratch.key_shard) == 32
     if overlap:
         scratch.enable_overlap("auto")
     try:
