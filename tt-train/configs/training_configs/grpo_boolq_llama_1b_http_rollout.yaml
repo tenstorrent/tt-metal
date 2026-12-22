@@ -1,0 +1,54 @@
+# Single-chip Llama-3.2-1B GRPO trainer using the zero-MPI disaggregated HTTP
+# rollout backend (`http_remote_sync`). Pair with an external HTTP rollout
+# worker and disaggregated weight-transfer service.
+# Launch with: tt-train/sources/examples/grpo/run_http_rollout.sh --example boolq
+
+training_config:
+  model_config: "${TT_METAL_RUNTIME_ROOT}/tt-train/configs/model_configs/llama3_2_1B.yaml"
+  model_source: "meta-llama/Llama-3.2-1B-Instruct"
+  seed: 42
+
+  optimizer:
+    type: MorehAdamW
+    lr: 5.0e-6
+    beta1: 0.9
+    beta2: 0.99
+    epsilon: 1.0e-8
+    weight_decay: 0.01
+    amsgrad: false
+    kahan_summation: false
+
+  grpo_config:
+    rollout_backend: "http_remote_sync"
+    weight_sync_every: 1
+    epsilon: 0.4
+    per_device_train_batch_size: 2
+    num_iterations: 1
+    gradient_accumulation_steps: 4
+    logging_steps: 1
+    checkpointing: false
+    checkpoint_interval: 0
+    prompts_to_train: 80
+    temperature: 1.0
+    top_k: 32
+    top_p: 1.0
+    max_completion_length: 256
+    num_generations: 4
+    warmup_steps: 0
+
+device_config:
+  enable_ddp: false
+  mesh_shape: [1, 1]
+  device_ids: [0]
+
+# External HTTP rollout server and disaggregated weight-transfer service endpoints.
+http_rollout_config:
+  worker_url: "http://127.0.0.1:30000"
+  weight_transfer_url: "http://127.0.0.1:18080"
+  weight_table_path: "/tmp/tt_grpo_http_rollout/train_weights.pb"
+  manifest_path: "/tmp/tt_grpo_http_rollout/weight_manifest.json"
+  sender_id: "trainer-0"
+  receiver_id: "rollout-0"
+  mesh_id: 0
+  protocol: "auto"
+  ready_timeout_s: 180.0
