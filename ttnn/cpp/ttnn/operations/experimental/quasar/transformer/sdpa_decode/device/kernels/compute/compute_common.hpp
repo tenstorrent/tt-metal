@@ -30,6 +30,7 @@
 #include "api/compute/reduce_custom.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/experimental/sdpa_decode_sfpu.h"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/q_chunk_remapping.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 #include "cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -58,70 +59,7 @@ constexpr VectorMode col0_vector_mode() {
     return vector_mode == VectorMode::R ? VectorMode::R : VectorMode::C;
 }
 
-#if defined(ARCH_QUASAR) && defined(TRISC_MATH)
-namespace ckernel::sfpu {
-// exp(x * scale) in one pass over a Dest face: Quasar's exp takes no scale, and a separate scale multiply pass
-// costs more than the exp itself.
-template <uint32_t scale_fp32>
-inline void sdpa_calculate_scaled_exp() {
-    const sfpi::vFloat scale = __builtin_bit_cast(float, scale_fp32);
-#pragma GCC unroll 8
-    for (int d = 0; d < 8; d++) {
-        sfpi::dst_reg[0] = sfpi::approx_exp(sfpi::dst_reg[0] * scale);
-        sfpi::dst_reg++;
-    }
-}
-
-// SFPU Dest slots: 0 prev_max -> exp_prev, 1 cur_max, 2 prev_sum -> prev_sum * exp_prev + cur_sum (tile 3).
-template <uint32_t scale_fp32>
-inline void sdpa_calculate_lazy_stats() {
-    const sfpi::vFloat scale = __builtin_bit_cast(float, scale_fp32);
-#pragma GCC unroll 8
-    for (int d = 0; d < 8; d++) {
-        const sfpi::vFloat pm = sfpi::dst_reg[0];
-        const sfpi::vFloat cm = sfpi::dst_reg[32];
-        const sfpi::vFloat ps = sfpi::dst_reg[64];
-        const sfpi::vFloat cs = sfpi::dst_reg[96];
-        const sfpi::vFloat e = sfpi::approx_exp((pm - cm) * scale);
-        sfpi::dst_reg[0] = e;
-        sfpi::dst_reg[64] = ps * e + cs;
-        sfpi::dst_reg++;
-    }
-}
-
-// SFPU Dest slots: 0 prev_max -> exp_prev, 1 worker_max -> exp_worker, 2 cur_max, 3 prev_sum -> cur_sum,
-// worker_sum at wsum (read before tile 2 is written).
-template <uint32_t scale_fp32, uint32_t wsum>
-inline void sdpa_calculate_correction() {
-    const sfpi::vFloat scale = __builtin_bit_cast(float, scale_fp32);
-#pragma GCC unroll 8
-    for (int d = 0; d < 8; d++) {
-        const sfpi::vFloat pm = sfpi::dst_reg[0];
-        const sfpi::vFloat wm = sfpi::dst_reg[32];
-        const sfpi::vFloat ws = sfpi::dst_reg[wsum * 32];
-        sfpi::vFloat cm = pm;
-        v_if(wm > pm) { cm = wm; }
-        v_endif;
-        const sfpi::vFloat ep = sfpi::approx_exp((pm - cm) * scale);
-        const sfpi::vFloat ew = sfpi::approx_exp((wm - cm) * scale);
-        sfpi::dst_reg[0] = ep;
-        sfpi::dst_reg[32] = ew;
-        sfpi::dst_reg[64] = cm;
-        const sfpi::vFloat ps = sfpi::dst_reg[96];
-        sfpi::dst_reg[96] = ps * ep + ws * ew;
-        sfpi::dst_reg++;
-    }
-}
-}  // namespace ckernel::sfpu
-#endif
-
 #ifdef ARCH_QUASAR
-// exp_tile_init<true>() must precede it.
-template <uint32_t scale_fp32>
-ALWI void sdpa_scaled_exp_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
-    MATH((SFPU_UNARY_CALL(DST_SYNC_MODE, DST_ACCUM_MODE, sdpa_calculate_scaled_exp, (scale_fp32), idst, vector_mode)));
-}
-
 // Tracks the packer's currently-selected output operand (the DFB whose descriptor/ring the packer HW is
 // pointed at). Reset once at compute-main entry via sdpa_pack_operand_tracker_reset().
 inline uint32_t g_last_pack_operand = 0xFFFFFFFFu;
@@ -522,7 +460,7 @@ void sub_exp_block_bcast_cols_inplace(
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sub_tiles_bcast_cols(in0_dfb, in1_dfb, j, in1_offset + i, j);
             }
-            exp_tile_init<true /* approx */>();
+            sdpa_decode_sfpu_init();
             for (uint32_t j = 0; j < dst_tiles; ++j) {
                 sdpa_scaled_exp_tile<scale_fp32>(j);
             }
@@ -876,7 +814,7 @@ void lazy_stats_tile(PrevMaxDFB& d_prev_max, CurMaxDFB& d_cur_max, SumDFB& d_sum
     d_sum.wait_front(2);
     d_emd.reserve_back(1);
     reconfig_data_format_srca(prev_max);
-    exp_tile_init<true>();
+    sdpa_decode_sfpu_init();
     tile_regs_acquire();
     copy_init(prev_max);
     copy_tile(prev_max, 0, fpu_dst_index<vector_mode>(0));
@@ -885,8 +823,7 @@ void lazy_stats_tile(PrevMaxDFB& d_prev_max, CurMaxDFB& d_cur_max, SumDFB& d_sum
     copy_init(sum);
     copy_tile(sum, 0, fpu_dst_index<vector_mode>(2));
     copy_tile(sum, 1, fpu_dst_index<vector_mode>(3));
-    MATH((SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, sdpa_calculate_lazy_stats, (scale_fp32), 0, col0_vector_mode<vector_mode>())));
+    sdpa_lazy_stats_tile<scale_fp32>(0, col0_vector_mode<vector_mode>());
     tile_regs_commit();
     tile_regs_wait();
     d_sum.pop_front(2);
@@ -1007,7 +944,7 @@ void sub_exp_block(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t n
         sub_tiles(in0_dfb, in1_dfb, i, in1_offset + i, 0);
 #ifdef ARCH_QUASAR
         // Only column 0 is consumed downstream.
-        exp_tile_init<true /* approx */>();
+        sdpa_decode_sfpu_init();
         sdpa_scaled_exp_tile<scale_fp32>(0, VectorMode::C);
 #else
         MATH((exp_tile_first_column<EXP_APPROX_MODE, scale_bf16>(0)));  // WH/BH fused fast path
@@ -1115,15 +1052,9 @@ void correction_block(
 #endif
         copy_tile(dfb_worker_sum, i, fpu_dst_index<vector_mode>(worker_sum_dst));
 #ifdef ARCH_QUASAR
-        // One SFPU pass: max, both scaled exps and the merged sum (sdpa_calculate_correction).
-        exp_tile_init<true>();
-        MATH((SFPU_UNARY_CALL(
-            DST_SYNC_MODE,
-            DST_ACCUM_MODE,
-            sdpa_calculate_correction,
-            (scale_fp32, worker_sum_dst),
-            dst_reg_0,
-            col0_vector_mode<vector_mode>())));
+        // One SFPU pass: max, both scaled exps and the merged sum.
+        sdpa_decode_sfpu_init();
+        sdpa_correction_tile<scale_fp32, worker_sum_dst>(dst_reg_0, col0_vector_mode<vector_mode>());
 #else
         MATH((fused_max_sub_exp_add_tile<vector_mode>(0, scale_bf16)));  // WH/BH fused fast path
 #endif
