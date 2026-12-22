@@ -930,9 +930,9 @@ void sub_exp_block(In0DFB& dfb_in0, In1DFB& dfb_in1, OutDFB& dfb_out, uint32_t n
             for (uint32_t i = 0; i < n; i++) {
                 mul_unary_tile(i, scale_fp32);
             }
-            exp_tile_init<false>();
+            exp_tile_init<EXP_APPROX_MODE>();
             for (uint32_t i = 0; i < n; i++) {
-                exp_tile<false, false /*scale_en*/>(i);
+                exp_tile<EXP_APPROX_MODE, false /*scale_en*/>(i);
             }
         }
         tile_regs_commit();
