@@ -60,8 +60,7 @@ MESH_SOCKET_FIFO_SIZE = 1024
 
 SIMULATOR_HANG_DEADLINE_SECONDS = int(os.environ.get("TT_TRIAGE_SIMULATOR_HANG_DEADLINE_SECONDS", "900"))
 SIMULATOR_POLL_INTERVAL_SECONDS = 2
-# The line the hang apps print right before they launch the workload that hangs, from print_launch_marker() in
-# hang_apps/launch_marker.hpp, which says why; change the two together.
+# Printed by print_launch_marker() in hang_apps/launch_marker.hpp, which says why; change the two together.
 SIMULATOR_LAUNCH_MARKER = "[hang-app] launching the workload that hangs."
 APP_SHUTDOWN_TIMEOUT_SECONDS = 20
 
@@ -250,9 +249,7 @@ def wait_for_simulated_hang(
         if proc is not None and proc.poll() is not None:
             app_output = output.text() if output is not None else ""
             raise RuntimeError(f"{app} exited with {proc.returncode} before its device hung.\n{app_output}")
-        # Read the device only once the app has brought it up. Until then the Tensix tile is held in reset, and on
-        # the Quasar emulator a read of its debug registers never completes; the stalled read then breaks every later
-        # access to the emulator, the app's own included.
+        # Read the device only after the launch line; print_launch_marker() in hang_apps/launch_marker.hpp says why.
         launched = output is None or output.ready_line_seen
         if launched:
             try:
