@@ -1047,3 +1047,23 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   resumed: determinism / last rung / contract kept; the 5k ladder runs (05:29, decode: 0-19 full, 20 kv-only),
   new runner process: host RAM 129 GB available after load.
 - 05:38 KC.2 PASS -> 40b3d7f3b99 (5k ladder 534 s). KC.3 (5k ladder, fused off) started; runner holds the 5120 model: host RAM 131 GB available.
+
+## 2026-12-22 17:32 session start (infrastructure)
+
+- 10:02 loss (infrastructure): the previous overseer's Slurm job was cancelled by root; the node was held by other users
+  until 17:25. Nothing of ours was running at the loss (LD.3 had committed at 06:21). This session: Slurm job 305045.
+- Box check 17:33: no chip lock held, no other user's device job, 33 /dev/tenstorrent; recover-hosts (skip mpi stress /
+  reset / sys-triage) OK (S3 upload of the health record failed: no uploader agent on this node, not ours); test_box
+  PASS (20 s). Host RAM baseline: available 345.5 GB (> 247 GB serving load + 20 GB). Build _ttnn.so 2026-12-21 21:20,
+  same code as KC.1-LD.3: no rebuild.
+- 5k ladders: already in the pushed results/KC.2.json (fused on) and KC.3.json (fused off), 7 points, steady + resumed
+  (b2b_tok_s / resumed_b2b_tok_s), the same values as the raw logs on /scratch (checked). Nothing to recover or re-measure.
+  786k / 1M medians equal on both sides (70.8 / 73.7 ms) with different per-run lists: two real measurements.
+- Watch: no orchestrator running (exit 3, last event LD.3 PASS); 15-minute heartbeat armed in this session (cron).
+- 17:40 capacity page updated (https://claude.ai/artifact/3yWQYDWMauxQzszq6H9JRh): 8192 chart from LD.3 (4 packings x 6
+  histories, steady + resumed, stall-free); 5120 reference / calculator / Speed note from KC.2 (fused on, shipped),
+  KC.3 (stock compressor) as the alternative; accuracy from KC.2 (5120 last rung) and KC.1 (packed 8192 @512k);
+  provenance @ aa9ec2f43e3 (LD.3, KC.1-3, PK8.1, CP.2, WD.5); PL.10 / PL.13 / PL.14 / TK.1 / LD.1 / LD.2 numbers removed.
+  The single served 8192 request line is gone: LD.3 did not measure it (LD.1 was before the fused compressor). The time
+  breakdown (WD.5) is labelled as an earlier build.
+- Waiting for the owner (top-k fix A/B from b09u08, if it applies). Box idle.
