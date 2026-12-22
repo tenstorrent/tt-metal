@@ -2123,7 +2123,7 @@ void noc_async_full_barrier(uint8_t noc_idx = noc_index) {
  *
  * | Argument  | Description                            | Type     | Valid Range        | Required |
  * |-----------|----------------------------------------|----------|--------------------|----------|
- * | sem_addr  | Semaphore address in local L1 memory   | uint32_t | 0..1MB             | True     |
+ * | sem_addr  | Semaphore address in local L1 memory   | volatile uint32_t* | 0..1MB   | True     |
  * | val       | The target value of the semaphore      | uint32_t | Any uint32_t value | True     |
  */
 // clang-format on
