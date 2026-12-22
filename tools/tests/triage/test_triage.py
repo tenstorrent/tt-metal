@@ -358,7 +358,12 @@ def cause_hang_with_app(request):
     )
 
     output = AppOutput(proc, SIMULATOR_LAUNCH_MARKER if on_simulator else "Device timeout detected as expected.")
+    # In its own session the app also misses a SIGTERM sent to pytest's process group, as `timeout` sends it, and pytest
+    # would die of it without stopping the app. Unless something else handles SIGTERM, take it as a Ctrl-C instead.
+    take_sigterm = on_simulator and signal.getsignal(signal.SIGTERM) is signal.SIG_DFL
     try:
+        if take_sigterm:
+            signal.signal(signal.SIGTERM, signal.default_int_handler)
         expected_results = app_configuration.get("expected_results", {})
         if on_simulator:
             request.cls.exalens_context = wait_for_simulated_hang(app, expected_results, proc, output)
@@ -396,6 +401,8 @@ def cause_hang_with_app(request):
 
         yield
     finally:
+        if take_sigterm:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
         # Clean up the hung application
         proc.send_signal(signal.SIGINT)
         try:
