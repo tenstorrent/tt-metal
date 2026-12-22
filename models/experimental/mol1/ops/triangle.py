@@ -1030,27 +1030,22 @@ class TriangleAttentionOp:
         effective_chunk = chunk_size
         if effective_chunk is None and self.dtype == ttnn.float32:
             effective_chunk = self.default_fp32_chunk_size
-        sdpa_cfg = None if self.dtype == ttnn.float32 else self._sdpa_program_config(n_pad)
 
         if effective_chunk is None or effective_chunk >= shard_rows:
-            out = self._run_chunk_attention(
+            out = self._run_chunk_attention_sharded(
                 x_norm,
                 triangle_bias,
-                n_in=n_pad,
-                n_padded=n_pad,
-                sdpa_program_config=sdpa_cfg,
+                n_pad=n_pad,
             )
         else:
             out_chunks = []
             for start in range(0, shard_rows, effective_chunk):
                 end = min(start + effective_chunk, shard_rows)
                 x_chunk = ttnn.slice(x_norm, [start, 0, 0], [end, n_pad, self.c_in], pad_value=0.0)
-                out_c = self._run_chunk_attention(
+                out_c = self._run_chunk_attention_sharded(
                     x_chunk,
                     triangle_bias,
-                    n_in=n_pad,
-                    n_padded=n_pad,
-                    sdpa_program_config=sdpa_cfg,
+                    n_pad=n_pad,
                 )
                 ttnn.deallocate(x_chunk)
                 out_chunks.append(out_c)
@@ -1068,6 +1063,130 @@ class TriangleAttentionOp:
             out = out_t
 
         return out
+
+    def _run_chunk_attention_sharded(
+        self,
+        x_chunk: ttnn.Tensor,
+        attn_bias: ttnn.Tensor,
+        *,
+        n_pad: int,
+    ) -> ttnn.Tensor:
+        """Sharded BF16 TriangleAttention core using Streaming SDPA v2 + retain_broadcast_mask + fused concat_heads."""
+        if self.dtype == ttnn.float32:
+            return self._run_chunk_attention(
+                x_chunk,
+                attn_bias,
+                n_in=n_pad,
+                n_padded=n_pad,
+                sdpa_program_config=None,
+            )
+
+        import os as _os
+
+        b_chunk = int(x_chunk.shape[0])
+        h = self.no_heads
+        d = self.c_hidden
+        hd = h * d
+
+        qkv = minimal_matmul_linear(
+            x_chunk,
+            self.w_qkv,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+        )
+        qkv_4d = ttnn.reshape(qkv, (b_chunk, 1, n_pad, 3 * hd))
+        q, k, v = ttnn.experimental.nlp_create_qkv_heads(
+            qkv_4d,
+            num_heads=h,
+            num_kv_heads=h,
+            transpose_k_heads=False,
+        )
+        ttnn.deallocate(qkv)
+
+        mode = _os.environ.get("MOL1_SDPA_MODE", "stream_fp32").strip().lower()
+        grid = self.device.compute_with_storage_grid_size()
+        if mode == "legacy":
+            chunk = 256 if (n_pad >= 256 and n_pad % 256 == 0) else _select_sdpa_chunk_size(n_pad, max_chunk=128)
+            sdpa_cfg = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=(grid.x, grid.y),
+                q_chunk_size=chunk,
+                k_chunk_size=chunk,
+                exp_approx_mode=False,
+            )
+            sdpa_cc = self.mm_compute_config
+        elif mode == "stream_bf16":
+            chunk = 256 if n_pad >= 256 else _select_sdpa_chunk_size(n_pad, max_chunk=128)
+            sdpa_cfg = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=(grid.x, grid.y),
+                q_chunk_size=chunk,
+                k_chunk_size=chunk,
+                exp_approx_mode=False,
+                retain_broadcast_mask=True,
+            )
+            sdpa_cc = ttnn.init_device_compute_kernel_config(
+                self.device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi2,
+                math_approx_mode=False,
+                fp32_dest_acc_en=False,
+                packer_l1_acc=True,
+            )
+        else:
+            # Default: Streaming SDPA v2 with FP32 dest accumulation + L1 broadcast-mask retention.
+            chunk = 256 if n_pad >= 256 else _select_sdpa_chunk_size(n_pad, max_chunk=128)
+            sdpa_cfg = ttnn.SDPAProgramConfig(
+                compute_with_storage_grid_size=(grid.x, grid.y),
+                q_chunk_size=chunk,
+                k_chunk_size=chunk,
+                exp_approx_mode=False,
+                streaming_fp32_dest=True,
+                retain_broadcast_mask=True,
+            )
+            sdpa_cc = ttnn.init_device_compute_kernel_config(
+                self.device.arch(),
+                math_fidelity=ttnn.MathFidelity.HiFi2,
+                math_approx_mode=False,
+                fp32_dest_acc_en=True,
+                packer_l1_acc=True,
+            )
+
+        o_concat = ttnn.transformer.scaled_dot_product_attention(
+            q,
+            k,
+            v,
+            attn_mask=attn_bias,
+            is_causal=False,
+            scale=self.scale,
+            program_config=sdpa_cfg,
+            compute_kernel_config=sdpa_cc,
+            output_concat_heads=True,
+        )
+        ttnn.deallocate(q)
+        ttnn.deallocate(k)
+        ttnn.deallocate(v)
+
+        o_flat = ttnn.reshape(o_concat, (b_chunk, n_pad, hd))
+
+        if self.w_g is not None:
+            g = minimal_matmul_linear(
+                x_chunk,
+                self.w_g,
+                device=self.device,
+                compute_kernel_config=self.mm_compute_config,
+                fused_activation=ttnn.UnaryOpType.SIGMOID,
+            )
+            o_gated = ttnn.multiply(o_flat, g)
+            ttnn.deallocate(o_concat)
+            ttnn.deallocate(g)
+            o_flat = o_gated
+
+        out_chunk = minimal_matmul_linear(
+            o_flat,
+            self.w_o,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+        )
+        ttnn.deallocate(o_flat)
+        return out_chunk
 
     def __call__(
         self,

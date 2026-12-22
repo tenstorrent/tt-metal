@@ -1395,7 +1395,9 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     const uint32_t fp32_tile_bytes = tt::tile_size(tt::DataFormat::Float32);
     const uint32_t l1_budget_bytes =
         device->l1_size_per_core() - device->allocator()->get_base_allocator_addr(tt::tt_metal::HalMemType::L1);
-    const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en);
+    const bool streaming_fp32_dest = program_config.has_value() && program_config->streaming_fp32_dest;
+    const bool use_streaming_compute = can_use_streaming_compute(fp32_dest_acc_en) || streaming_fp32_dest;
+    const bool fp32_intermediate_cbs = fp32_dest_acc_en && !streaming_fp32_dest;
 
     const bool has_sliding_window = sliding_window_size.value_or(0) != 0;
     // A user-provided dense mask on the streaming path takes its own per-chunk apply
@@ -1486,7 +1488,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         Sq_chunk_t * DHt * q_buffer_factor *
             tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(input_tensor_q.dtype())) +
         (Sq_chunk_t * Sk_chunk_t + 2 * Sq_chunk_t * vDHt + 2 * Sq_chunk_t) *
-            tt::tile_size(fp32_dest_intermediate_dataformat(fp32_dest_acc_en)) +
+            tt::tile_size(fp32_dest_intermediate_dataformat(fp32_intermediate_cbs)) +
         Sq_chunk_t * vDHt * tt::tile_size(tt::tt_metal::datatype_to_dataformat_converter(output_tensor.dtype())) +
         (mask_tiles + 3 * Sq_chunk_t + 8) * fp32_tile_bytes;
     const uint32_t kv_slots =
@@ -1750,7 +1752,7 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
     defines_map["DHT_GRANULARITY"] = std::to_string(dht_granularity);
     defines_map["REDUCE_GRANULARITY"] = std::to_string(reduce_granularity);
     defines_map["EXP_APPROX_MODE"] = std::to_string(exp_approx_mode);
-    if (fp32_dest_acc_en) {
+    if (fp32_intermediate_cbs) {
         // Matches the fp32 max CBs allocated below. Other factories sharing compute_common.hpp keep
         // bf16 max CBs, and ring-joint kernels have no kernel-config-buffer room for the SFPU row max.
         defines_map["SDPA_EXACT_FP32_ROW_MAX"] = "1";
@@ -1787,9 +1789,10 @@ ProgramDescriptor SDPAOperation::SDPAProgramFactory::create_descriptor(
         tt::DataFormat::Float16_b;  // Keep most intermediates in bf16 to save L1; opt-in fp32 per-CB below.
     tt::DataFormat stats_df = im_df;
     // The row max must keep the fp32 scores' peak exactly, or (score - max) * scale overflows exp.
-    tt::DataFormat max_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
-    tt::DataFormat qk_im_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
-    tt::DataFormat sum_df = fp32_dest_intermediate_dataformat(fp32_dest_acc_en);
+    // On streaming_fp32_dest, the streaming kernel's pack/unpack reconfigs assume bf16 intermediates.
+    tt::DataFormat max_df = fp32_dest_intermediate_dataformat(fp32_intermediate_cbs);
+    tt::DataFormat qk_im_df = fp32_dest_intermediate_dataformat(fp32_intermediate_cbs);
+    tt::DataFormat sum_df = fp32_dest_intermediate_dataformat(fp32_intermediate_cbs);
     // salad_correct_fused inits mul_bcast_cols with out CB and applies it to sum CB too —
     // both must share the same data format for the unpack config to be correct.
     TT_ASSERT(

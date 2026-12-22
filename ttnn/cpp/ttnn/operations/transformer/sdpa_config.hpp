@@ -33,10 +33,9 @@ struct SDPAProgramConfig {
     // ignored otherwise): the narrowest pack, in tiles, that goes out as one block rather than tile by tile. Unset
     // keeps the architecture default, 8 on Wormhole and 2 on Blackhole.
     std::optional<uint32_t> min_blocked_pack_tiles;
-    // Ring joint only, requires fp32_dest_acc_en: take the streaming compute path (fp32 dest; the score block and the
-    // running sums are packed as bf16) instead of compute_common.hpp. Not bit-identical to it. Non-causal,
-    // unbalanced MHA self-attention only: no joint inputs, latent V, cross attention, sliding window, KV cache,
-    // dynamic_local_n, K splits, segmented accumulation or matmul_math_fidelity.
+    // Requires fp32_dest_acc_en: take the streaming compute path (fp32 dest; the score block and the
+    // running sums are packed as bf16) instead of compute_common.hpp. Not bit-identical to it.
+    // Supported by sdpa and ring joint SDPA (non-causal, unbalanced MHA for ring joint).
     bool streaming_fp32_dest = false;
     // Ring joint only: also run SDPA on the cores (x .. grid.x - 1, grid.y) of the CCL row below the grid that the
     // fused all-gather does not use (it takes num_links * 2 cores from ccl_core_grid_offset, row-major on that row;
