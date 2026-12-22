@@ -340,12 +340,15 @@ def test_stage_capacity(mesh_device, trace, monkeypatch, tmp_path):
 def test_stage_probes(mesh_device, trace, monkeypatch, tmp_path):
     """GLM-5.3 SC1 probe schedule on 204 full chunks of continuous Flash-tokenized text."""
     from models.demos.deepseek_v3_d_p.tests.flash41.metrics import PROBE_COUNT, WARMUP_CHUNKS, serving_metrics
+    from models.demos.deepseek_v3_d_p.tests.flash41.probe_prompt import verify
     from models.demos.deepseek_v3_d_p.tests.flash41.runner import serve_probes
 
     count = PROBE_COUNT * CHUNK
     with safe_open(os.environ["FLASH_SC1_PROBE_IDS"], framework="pt") as fixture:
         ids = fixture.get_slice("token_ids")[:count]
-    assert ids.shape == (count,) and ids.min() >= 0 and ids.max() < 129280
+    prompt = os.getenv("FLASH_SC1_PROMPT", "code_debug")
+    digest = verify(prompt, ids.numpy())
+    print(f"[SC1] {prompt} token SHA256 {digest}", flush=True)
     capacity = 1049600
     direct = os.getenv("FLASH_SC1_DIRECT_DIAGNOSTIC") == "1"
     out = Path(os.environ["FLASH_SC1_METRICS_DIR"])
@@ -371,7 +374,12 @@ def test_stage_probes(mesh_device, trace, monkeypatch, tmp_path):
         # Read the final published chunk only after all completion timestamps are fixed.
         digests = RecordReader(cache, tmp_path).final_records(0, count - CHUNK, count)
         rec["final_records"] = {f"{cid}:{layer}": digest.hex() for (cid, layer), digest in digests.items()}
-        rec.update(warmup_chunks=WARMUP_CHUNKS, source=Path(os.environ["FLASH_SC1_PROBE_IDS"]).name)
+        rec.update(
+            warmup_chunks=WARMUP_CHUNKS,
+            source=Path(os.environ["FLASH_SC1_PROBE_IDS"]).name,
+            prompt=prompt,
+            token_sha256=digest,
+        )
         mode = "trace" if trace else "eager"
         dest = out / f"{mode}.json"
         dest.write_text(json.dumps(rec, allow_nan=False) + "\n")

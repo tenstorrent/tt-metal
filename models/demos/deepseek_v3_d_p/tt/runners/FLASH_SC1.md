@@ -122,6 +122,16 @@ with `eager` for the eager leg. After ten warmup chunks, measure one
 pipeline stages with two 2,560-token chunks in flight (408 chunks).
 The different chunk boundaries give different probe labels.
 
+The probe and direct jobs use InfiniteBench code_debug from GLM-5.3's
+`glm53-1020k-last5120` input. Before opening the mesh, `probe_prompt.py`
+checks the raw text digest, tokenizes it with `$DSV41_HF/tokenizer.json`
+without special tokens and saves the first 1,044,480 IDs in the result
+directory. Set `FLASH_SC1_CODE_DEBUG` for a mirror of the same raw file
+or `FLASH_SC1_PROBE_IDS` to reuse a prepared safetensors file. Both jobs
+check the SHA256 of the contiguous little-endian int32 IDs and record it
+with the prompt name in the mode JSON. Set `FLASH_SC1_PROMPT=wikitext` for
+historical local comparisons. CI always measures code_debug.
+
 The probes job uses the shared runner's single-stage service on the pytest
 mesh. A separate prefill producer pushes through H2D and drains the shared
 completion channel. The producer can queue work ahead of the active forward.

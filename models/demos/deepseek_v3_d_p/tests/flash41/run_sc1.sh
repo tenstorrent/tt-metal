@@ -24,10 +24,6 @@ if [[ $1 == capacity ]]; then
 fi
 tests=models/demos/deepseek_v3_d_p/tests
 unset FLASH_SC1_DIRECT_DIAGNOSTIC
-if [[ $1 == probes || $1 == direct ]]; then
-    export FLASH_SC1_PROBE_IDS="${FLASH_SC1_PROBE_IDS:-/mnt/models/agentic-prefill-goldens/deepseek-ai/DeepSeek-V4.1-Flash/wikitext-2-raw-v1-train.tokens.safetensors}"
-    printf '%s  %s\n' 8dc397f07678eaa1e530718d09fcd6653e7fc0c2d0ca227e245870c5dda194e7 "$FLASH_SC1_PROBE_IDS" | sha256sum --check
-fi
 case_name=$1
 if [[ $1 == direct ]]; then
     export FLASH_SC1_DIRECT_DIAGNOSTIC=1
@@ -48,6 +44,12 @@ fi
 date -u
 echo "$item"
 free -h
+if [[ $case_name == probes ]]; then
+    export FLASH_SC1_PROMPT="${FLASH_SC1_PROMPT:-code_debug}"
+    FLASH_SC1_PROBE_IDS=$(python3 "$tests/flash41/probe_prompt.py")
+    export FLASH_SC1_PROBE_IDS
+    echo "Flash prompt $FLASH_SC1_PROMPT from $FLASH_SC1_PROBE_IDS"
+fi
 (
     export TT_METAL_MOCK_CLUSTER_DESC_PATH="$PWD/tt_metal/third_party/umd/descriptors/cluster_descriptor_examples/blackhole_galaxy.yaml"
     PREFILL_HF_MODEL="$DSV41_HF" python3 -m models.demos.deepseek_v3_d_p.tt.deepseek_v41.prepare_cache
