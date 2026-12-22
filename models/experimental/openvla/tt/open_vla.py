@@ -196,7 +196,7 @@ def reverse_permute_1d(tensor):
     return interleaved
 
 
-def map_openvla_hf_to_meta_keys(loaded_weights):
+def map_openvla_hf_to_meta_keys(loaded_weights, n_heads):
     hf_to_meta = {
         # Top level mappings
         "language_model.model.embed_tokens.weight": "tok_embeddings.weight",
@@ -244,9 +244,6 @@ def map_openvla_hf_to_meta_keys(loaded_weights):
         "language_model.model.layers.{layer}.mlp.down_proj.weight": "layers.{layer}.feed_forward.w2.weight",
     }
 
-    # Head dimension for Llama-2-7B (4096 / 32 = 128)
-    HEAD_DIM = 128
-
     meta_state_dict = {}
     for key, tensor in loaded_weights.items():
         if key in hf_to_meta:
@@ -254,10 +251,8 @@ def map_openvla_hf_to_meta_keys(loaded_weights):
             new_key = hf_to_meta[key]
             # Apply Q/K permutation for RoPE compatibility
             if "q_proj.weight" in key or "k_proj.weight" in key:
-                n_heads = tensor.shape[0] // HEAD_DIM
                 tensor = reverse_permute(tensor, n_heads, tensor.shape[0], tensor.shape[1])
             elif "q_proj.bias" in key or "k_proj.bias" in key:
-                n_heads = tensor.shape[0] // HEAD_DIM
                 tensor = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
             elif "q_norm.weight" in key or "k_norm.weight" in key:
                 tensor = reverse_permute_1d(tensor)
@@ -271,10 +266,8 @@ def map_openvla_hf_to_meta_keys(loaded_weights):
                 new_key = hf_to_meta[template_key].format(layer=layer_num)
                 # Apply Q/K permutation for RoPE compatibility
                 if "q_proj.weight" in key or "k_proj.weight" in key:
-                    n_heads = tensor.shape[0] // HEAD_DIM
                     tensor = reverse_permute(tensor, n_heads, tensor.shape[0], tensor.shape[1])
                 elif "q_proj.bias" in key or "k_proj.bias" in key:
-                    n_heads = tensor.shape[0] // HEAD_DIM
                     tensor = reverse_permute(tensor, n_heads, tensor.shape[0], 1).squeeze(-1)
                 elif "q_norm.weight" in key or "k_norm.weight" in key:
                     tensor = reverse_permute_1d(tensor)
@@ -332,7 +325,7 @@ def get_LLama2OpenVLAArgs(state_dict, use_bf16_lm_head=True):
         def load_state_dict(self):
             if state_dict is None:
                 return super().load_state_dict()
-            return map_openvla_hf_to_meta_keys(state_dict)
+            return map_openvla_hf_to_meta_keys(state_dict, n_heads=self.n_heads)
 
         def weight_cache_path(self, dtype):
             """Use a SEPARATE cache path for using finetuned OpenVLA weights to avoid conflicts with base Llama."""
@@ -1565,7 +1558,7 @@ class PrismaticForConditionalGeneration(PrismaticPreTrainedModel):
 def get_final_action(generated_ids, action_dims, bin_centers, vocab_size, action_norm_stats):
     # Extract predicted action tokens and translate into (normalized) continuous actions
     # Off-by-one fix: skip first generated token (not an action token), take next action_dims tokens
-    predicted_action_token_ids = generated_ids[0, -(action_dims + 1):-1].cpu().numpy()
+    predicted_action_token_ids = generated_ids[0, -action_dims:].cpu().numpy()
     discretized_actions = vocab_size - predicted_action_token_ids
     discretized_actions = np.clip(discretized_actions - 1, a_min=0, a_max=bin_centers.shape[0] - 1)
     normalized_actions = bin_centers[discretized_actions]
@@ -1672,7 +1665,10 @@ class TTOpenVLAForActionPrediction(PrismaticForConditionalGeneration, Generation
         action_dim = self.get_action_dim(unnorm_key)
         if self.ttnn_device is not None:
             self.language_model.num_actions = action_dim
-        generated_ids = self.generate(input_ids, max_new_tokens=action_dim, **kwargs)
+        # Off-by-one fix: generate action_dim + 1 tokens so get_final_action()
+        # can skip the first (non-action) token and take the next action_dim tokens,
+        # matching the HF reference (run_pytorch_openvla.py uses max_new_tokens=8 for 7 dims).
+        generated_ids = self.generate(input_ids, max_new_tokens=action_dim + 1, **kwargs)
 
         # Extract action tokens (last N tokens where N = action_dim)
         action_dim = self.get_action_dim(unnorm_key)
