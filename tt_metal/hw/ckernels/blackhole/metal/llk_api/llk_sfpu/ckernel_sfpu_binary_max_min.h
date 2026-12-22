@@ -45,12 +45,47 @@ inline void calculate_binary_max_min(const uint dst_index_in0, const uint dst_in
     constexpr int b = p_sfpu::LREG2;
     constexpr int c = p_sfpu::LREG3;
 
+    if (dst_index_out == dst_index_in0 || dst_index_out == dst_index_in1) {
+        // The output tile is one of the inputs: the SFPLOADMACRO that loads that input also carries the store, so
+        // the third word of the general form is not needed. This uses macros 2 and 3 to achieve a throughput of
+        // 2 cycles per input row.
+        //
+        // Notation: [x] means scheduled by SFPLOADMACRO with VD=x. a is the input that is overwritten, b the other.
+        //
+        // t | Load | Simple              | MAD | Round | Store |
+        // - | ---- | ------------------- | --- | ----- | ----- |
+        // 0 |  b   |                     |     |       |       |
+        // 1 | [a]  |                     |     |       |       |
+        // 0 | ...  | swap_minmax([a], b) |     |       |       |
+        // 1 | ...  |                     |     |       |       |
+        // 0 | ...  |                     |     |       | [a]   |
+        //
+        // SFPSWAP writes both of its registers one cycle late, so the register that holds b is still being written
+        // when the next row loads its b. Rows therefore alternate between (a, b) = (LREG0, LREG2) and (LREG1, LREG3).
+        // SFPSWAP orders the two 32-bit patterns as sign-magnitude numbers, which is a strict total order, so the
+        // result does not depend on which of the two inputs is loaded by the SFPLOADMACRO.
+        const uint offset_a = offset2;
+        const uint offset_b = dst_index_out == dst_index_in0 ? offset1 : offset0;
+
+#pragma GCC unroll 16
+        for (int i = 0; i < ITERATIONS / 2; ++i) {
+            TT_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_b);
+            TT_SFPLOADMACRO((2 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_a);
+            TT_SFPLOAD(p_sfpu::LREG3, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_b);
+            TT_SFPLOADMACRO((3 << 2) | p_sfpu::LREG1, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_a);
+        }
+        if constexpr (ITERATIONS & 1) {
+            TT_SFPLOAD(p_sfpu::LREG2, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset_b);
+            TT_SFPLOADMACRO((2 << 2) | p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset_a);
+        }
+    } else {
 #pragma GCC unroll 8
-    for (int i = 0; i < ITERATIONS; ++i) {
-        int a = i & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
-        TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset0 | (a >> 2));
-        TT_SFPLOAD(b, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset1);
-        TT_SFPLOADMACRO((1 << 2) | (c & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset2 | (c >> 2));
+        for (int i = 0; i < ITERATIONS; ++i) {
+            int a = i & 1;  // alternate between p_sfpu::LREG0 and p_sfpu::LREG1
+            TT_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset0 | (a >> 2));
+            TT_SFPLOAD(b, InstrModLoadStore::DEFAULT, ADDR_MOD_7, offset1);
+            TT_SFPLOADMACRO((1 << 2) | (c & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, offset2 | (c >> 2));
+        }
     }
 
     TTI_SFPNOP;
@@ -153,6 +188,10 @@ inline void binary_max_min_init() {
     // InstructionTemplate[1]
     TTI_SFPSHFT2(0, 0, 13, 6);  // SFPSHFT2_MOD1_SHFT_IMM
 
+    // InstructionTemplate[2]: as template 0, against LREG3
+    TTI_SFPSWAP(
+        0, p_sfpu::LREG3, 14, IS_MAX_OP ? 9 : sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);  // mod1=9 means set VD=max and VC=min
+
     // Macro 0
     {
         constexpr uint simple_bits = 0x80 | 0x00 | (1 << 3) | 4;
@@ -177,12 +216,28 @@ inline void binary_max_min_init() {
         TTI_SFPCONFIG(0, 4 + 1, 0);
     }
 
+    // Macros 2 and 3 (output tile is one of the inputs): SFPSWAP of the loaded register against LREG2 (macro 2) or
+    // LREG3 (macro 3) in the cycle after the load, then the store of the loaded register.
+    {
+        constexpr uint simple_bits2 = 0x80 | 0x00 | (0 << 3) | 4;
+        constexpr uint simple_bits3 = 0x80 | 0x00 | (0 << 3) | 6;
+        constexpr uint mad_bits = 0;
+        constexpr uint round_bits = 0;
+        constexpr uint store_bits = 0x00 | 0x00 | (2 << 3) | 3;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits2);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 2, 0);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits3);
+        TTI_SFPCONFIG(0, 4 + 3, 0);
+    }
+
     // Misc: {
     //   StoreMod0: DEFAULT,
-    //   UsesLoadMod0ForStore: {1,1},
+    //   UsesLoadMod0ForStore: {1,1,1,1},
     //   UnitDelayKind: {1,1}, (WaitForElapsedInstructions=1)
     // }
-    TTI_SFPCONFIG(0x330, 8, 1);
+    TTI_SFPCONFIG(0x3f0, 8, 1);
 #endif
 }
 
