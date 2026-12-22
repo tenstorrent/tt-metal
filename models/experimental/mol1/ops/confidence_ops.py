@@ -206,33 +206,32 @@ def distance_bin_one_hot_ttnn(
     dist: ttnn.Tensor,
     lower_bins_ttnn: ttnn.Tensor,
     upper_bins_ttnn: ttnn.Tensor,
+    *,
+    dist_unsqueezed: Optional[ttnn.Tensor] = None,
 ) -> ttnn.Tensor:
     """Compute exact FP32 distance bin one-hot encoding matching ``mol.model.utils.one_hot``.
 
     Computes ``(dist[..., None] > lower_bins) * (dist[..., None] < upper_bins)`` in FP32.
-
-    Args:
-        dist: Distance tensor of shape ``[..., N, M]`` (e.g. ``[N, N]``) in FP32.
-        lower_bins_ttnn: Lower bin bounds of shape ``[num_bins]`` or ``[..., 1, num_bins]``.
-        upper_bins_ttnn: Upper bin bounds of shape ``[num_bins]`` or ``[..., 1, num_bins]``.
-
-    Returns:
-        FP32 ``TILE_LAYOUT`` one-hot tensor of shape ``[..., N, M, num_bins]``.
     """
-    dist_shape = tuple(int(s) for s in dist.shape)
-    owns_fp32 = dist.dtype != ttnn.float32
-    d_fp32 = ttnn.typecast(dist, ttnn.float32) if owns_fp32 else dist
+    owns_dist_u = False
+    if dist_unsqueezed is not None:
+        dist_u = dist_unsqueezed
+    else:
+        dist_shape = tuple(int(s) for s in dist.shape)
+        owns_fp32 = dist.dtype != ttnn.float32
+        d_fp32 = ttnn.typecast(dist, ttnn.float32) if owns_fp32 else dist
 
-    # Unsqueeze trailing singleton dim safely via ROW_MAJOR -> TILE so arbitrary non-32-aligned
-    # N, M reshape cleanly with zero tile-padding ambiguity.
-    owns_rm = d_fp32.layout != ttnn.ROW_MAJOR_LAYOUT
-    d_rm = ttnn.to_layout(d_fp32, ttnn.ROW_MAJOR_LAYOUT) if owns_rm else d_fp32
-    if owns_fp32 and owns_rm:
-        d_fp32.deallocate(True)
-    d_rm_u = ttnn.reshape(d_rm, (*dist_shape, 1))
-    dist_u = ttnn.to_layout(d_rm_u, ttnn.TILE_LAYOUT)
-    if owns_rm or owns_fp32:
-        d_rm.deallocate(True)
+        # Unsqueeze trailing singleton dim safely via ROW_MAJOR -> TILE so arbitrary non-32-aligned
+        # N, M reshape cleanly with zero tile-padding ambiguity.
+        owns_rm = d_fp32.layout != ttnn.ROW_MAJOR_LAYOUT
+        d_rm = ttnn.to_layout(d_fp32, ttnn.ROW_MAJOR_LAYOUT) if owns_rm else d_fp32
+        if owns_fp32 and owns_rm:
+            d_fp32.deallocate(True)
+        d_rm_u = ttnn.reshape(d_rm, (*dist_shape, 1))
+        dist_u = ttnn.to_layout(d_rm_u, ttnn.TILE_LAYOUT)
+        if owns_rm or owns_fp32:
+            d_rm.deallocate(True)
+        owns_dist_u = True
 
     lower_b, owns_lower = _ensure_bin_row_tile(lower_bins_ttnn)
     upper_b, owns_upper = _ensure_bin_row_tile(upper_bins_ttnn)
@@ -240,7 +239,8 @@ def distance_bin_one_hot_ttnn(
     try:
         gt_mask = ttnn.gt(dist_u, lower_b, dtype=ttnn.float32)
         lt_mask = ttnn.lt(dist_u, upper_b, dtype=ttnn.float32)
-        dist_u.deallocate(True)
+        if owns_dist_u:
+            dist_u.deallocate(True)
         one_hot = ttnn.mul(gt_mask, lt_mask)
         gt_mask.deallocate(True)
         lt_mask.deallocate(True)
@@ -261,6 +261,8 @@ def build_slot_bucket_plan(
     atom_to_tokatom_idx: torch.Tensor,
     max_atoms_per_token: int = 24,
     device=None,
+    *,
+    atom_to_token_idx: Optional[torch.Tensor] = None,
 ) -> dict[str, Any]:
     """Precompute static permutation plan grouping atoms by intra-token slot ``0..max_atoms_per_token-1``.
 
@@ -308,15 +310,25 @@ def build_slot_bucket_plan(
 
     perm_idx_ttnn = None
     inv_perm_idx_ttnn = None
+    token_perm_idx_ttnn = None
+    token_perm_idx = None
+    if atom_to_token_idx is not None:
+        a2t_cpu = atom_to_token_idx.detach().cpu().to(torch.int64).reshape(-1)
+        assert int(a2t_cpu.numel()) == n_atom
+        token_perm_idx = a2t_cpu[perm_idx.to(torch.int64)].to(torch.int32)
     if device is not None:
         n_pad = round_up_tile(n_atom, TILE_SIZE)
         if n_pad > n_atom:
             pad_zeros = torch.zeros(n_pad - n_atom, dtype=torch.int32)
             perm_upload = torch.cat([perm_idx, pad_zeros], dim=0)
             inv_perm_upload = torch.cat([inv_perm_idx, pad_zeros], dim=0)
+            tok_perm_upload = (
+                torch.cat([token_perm_idx, pad_zeros], dim=0) if token_perm_idx is not None else None
+            )
         else:
             perm_upload = perm_idx
             inv_perm_upload = inv_perm_idx
+            tok_perm_upload = token_perm_idx
         perm_idx_ttnn = ttnn.from_torch(
             perm_upload,
             dtype=ttnn.uint32,
@@ -329,16 +341,25 @@ def build_slot_bucket_plan(
             layout=ttnn.ROW_MAJOR_LAYOUT,
             device=device,
         )
+        if tok_perm_upload is not None:
+            token_perm_idx_ttnn = ttnn.from_torch(
+                tok_perm_upload,
+                dtype=ttnn.uint32,
+                layout=ttnn.ROW_MAJOR_LAYOUT,
+                device=device,
+            )
 
     return {
         "n_atom": n_atom,
         "max_atoms_per_token": max_atoms_per_token,
         "perm_idx": perm_idx,
         "inv_perm_idx": inv_perm_idx,
+        "token_perm_idx": token_perm_idx,
         "slot_counts": slot_counts,
         "slot_ranges": slot_ranges,
         "perm_idx_ttnn": perm_idx_ttnn,
         "inv_perm_idx_ttnn": inv_perm_idx_ttnn,
+        "token_perm_idx_ttnn": token_perm_idx_ttnn,
     }
 
 
@@ -454,6 +475,8 @@ def indexed_slot_linear_ttnn(
     x_atom: ttnn.Tensor,
     slot_weights_ttnn: Union[list[ttnn.Tensor], dict[int, ttnn.Tensor], ttnn.Tensor],
     slot_plan: dict[str, Any],
+    *,
+    use_token_perm: bool = False,
 ) -> ttnn.Tensor:
     """Zero-extra-FLOP slot-bucketed per-atom linear projection for Mol-1 ConfidenceHead.
 
@@ -461,31 +484,31 @@ def indexed_slot_linear_ttnn(
         ``torch.einsum("...nc,ncb->...nb", x_atom, W[atom_to_tokatom_idx])``
     for both pLDDT (``[24, 384, 50]``) and resolved (``[24, 384, 2]``) heads in FP32.
 
-    Total matmul FLOPs equal ``N_atom * C_in * C_out`` (exact reference FLOPs, zero 24x waste).
-
-    Args:
-        x_atom: Atom representation tensor ``[N_atom, C_in]`` or ``[B, N_atom, C_in]`` on device.
-        slot_weights_ttnn: List/dict of per-slot 2D TILE weights ``W_k [C_in, C_out]``
-            (from :func:`prepare_slot_weights`), or a 3D tensor ``[S, C_in, C_out]``.
-        slot_plan: Plan dict returned by :func:`build_slot_bucket_plan`.
-
-    Returns:
-        Projected tensor ``[N_atom, C_out]`` or ``[B, N_atom, C_out]`` matching ``x_atom``'s
-        dtype and layout.
+    When ``use_token_perm=True`` (and ``slot_plan["token_perm_idx_ttnn"]`` is populated),
+    ``x_atom`` may be a token-level tensor ``[..., N_token, C_in]``, fusing the token->atom
+    broadcast directly into the slot-bucket gather.
     """
     device = x_atom.device()
     x_shape = tuple(int(s) for s in x_atom.shape)
     n_atom = int(slot_plan["n_atom"])
-    assert len(x_shape) >= 2 and x_shape[-2] == n_atom, (
-        f"Expected x_atom shape [..., {n_atom}, C_in], got {x_shape}"
-    )
+    if not use_token_perm:
+        assert len(x_shape) >= 2 and x_shape[-2] == n_atom, (
+            f"Expected x_atom shape [..., {n_atom}, C_in], got {x_shape}"
+        )
+    else:
+        assert len(x_shape) >= 2, f"Expected x_token shape [..., N_token, C_in], got {x_shape}"
 
     lead_dims = x_shape[:-2]
+    n_src_rows = x_shape[-2]
     c_in = x_shape[-1]
     orig_layout = x_atom.layout
     ckc = get_compute_kernel_config(device, x_atom.dtype)
 
-    perm_idx_ttnn = slot_plan.get("perm_idx_ttnn")
+    if use_token_perm:
+        perm_idx_ttnn = slot_plan.get("token_perm_idx_ttnn")
+        assert perm_idx_ttnn is not None, "slot_plan must be built with atom_to_token_idx when use_token_perm=True"
+    else:
+        perm_idx_ttnn = slot_plan.get("perm_idx_ttnn")
     inv_perm_idx_ttnn = slot_plan.get("inv_perm_idx_ttnn")
     owns_perm = False
     if perm_idx_ttnn is None or inv_perm_idx_ttnn is None:
@@ -516,7 +539,7 @@ def indexed_slot_linear_ttnn(
 
         lead_prod = math.prod(lead_dims)
         if lead_prod == 1:
-            x_2d = ttnn.reshape(x_atom, (n_atom, c_in))
+            x_2d = ttnn.reshape(x_atom, (n_src_rows, c_in))
             y_2d = _indexed_slot_linear_2d(
                 x_2d,
                 slot_weights_ttnn,
@@ -531,14 +554,14 @@ def indexed_slot_linear_ttnn(
             out_dim = int(y_2d.shape[-1])
             return ttnn.reshape(y_2d, (*lead_dims, n_atom, out_dim))
 
-        # Batched [B, N_atom, C_in]: run per-batch slice and stack cleanly in ROW_MAJOR
+        # Batched [B, N_src, C_in]: run per-batch slice and stack cleanly in ROW_MAJOR
         owns_rm = x_atom.layout != ttnn.ROW_MAJOR_LAYOUT
         x_rm = ttnn.to_layout(x_atom, ttnn.ROW_MAJOR_LAYOUT) if owns_rm else x_atom
-        x_3d = ttnn.reshape(x_rm, (lead_prod, n_atom, c_in))
+        x_3d = ttnn.reshape(x_rm, (lead_prod, n_src_rows, c_in))
         batch_outputs: list[ttnn.Tensor] = []
         for b in range(lead_prod):
-            xb_3d = ttnn.slice(x_3d, [b, 0, 0], [b + 1, n_atom, c_in])
-            xb_2d = ttnn.reshape(xb_3d, (n_atom, c_in))
+            xb_3d = ttnn.slice(x_3d, [b, 0, 0], [b + 1, n_src_rows, c_in])
+            xb_2d = ttnn.reshape(xb_3d, (n_src_rows, c_in))
             yb_2d = _indexed_slot_linear_2d(
                 xb_2d,
                 slot_weights_ttnn,
