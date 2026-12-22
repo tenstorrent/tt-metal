@@ -526,6 +526,10 @@ def _plant_mish_large_negatives(src_A: torch.Tensor) -> torch.Tensor:
 # 65536 fp32 inputs).
 TANHSHRINK_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 13}
 
+# Largest ULP error of cumprod against the golden (measured 1 and 6 over the sweep). The per-format tolerance
+# alone passes a carry seeded one bf16 step off 1.0; that is thousands of fp32 ULP.
+CUMPROD_MAX_ULP = {DataFormat.Float16_b: 1, DataFormat.Float32: 6}
+
 # Tanhshrink inputs at the |x| = 1 path switch, around the fp32 clamp at |x| = 9, huge and infinite.
 TANHSHRINK_SPECIAL_VALUES = (
     1.0,
@@ -2722,6 +2726,14 @@ def run_eltwise_unary_sfpu_quasar(
         assert (
             worst <= budget
         ), f"tanhshrink is {worst} ULP from the golden (budget {budget})"
+
+    if mathop == MathOperation.Cumprod and formats.output_format in CUMPROD_MAX_ULP:
+        dtype = ulp_dtype(formats.output_format)
+        worst = int(ulp_distance(golden_tensor.to(dtype), res_tensor.to(dtype)).max())
+        budget = CUMPROD_MAX_ULP[formats.output_format]
+        assert (
+            worst <= budget
+        ), f"cumprod is {worst} ULP from the golden (budget {budget})"
 
     if mathop == MathOperation.Softplus and softplus_params is None:
         # atol 0.05 lets a flush to 0 through. Require t < -5 to stay positive

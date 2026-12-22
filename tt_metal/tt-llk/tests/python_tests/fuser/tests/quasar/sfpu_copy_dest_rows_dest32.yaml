@@ -1,6 +1,6 @@
 # copy_dest_rows / copy_dest_row with the fixed pairs COPY_DEST_ROWS_FUSER_BANDS (band 1 -> 6) and
-# COPY_DEST_ROW_FUSER_ROWS (row 5 -> 18, then row 9 -> 1) (the fuser cannot pass band / row indices), from Dest tile 0
-# into tile 1, which keeps its own data in every other row.
+# COPY_DEST_ROW_FUSER_ROWS (nine row pairs, in order, covering every source and target row % 4) (the fuser cannot pass
+# band / row indices), from Dest tile 0 into tile 1, which keeps its own data in every other row.
 
 dest_acc: true
 
