@@ -22,14 +22,11 @@ when requested.
 
 from __future__ import annotations
 
-import functools
-import json
 import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
-from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -55,7 +52,9 @@ class HfLora:
     use_rslora: bool = False
 
     def __post_init__(self) -> None:
-        if isinstance(self.targets, (str, bytes, bytearray, memoryview, Mapping)):
+        from ttml.common.utils import NON_SEQ_ITERABLES
+
+        if isinstance(self.targets, NON_SEQ_ITERABLES):
             raise TypeError(f"HfLora.targets must be a sequence of projection names, not {type(self.targets).__name__}")
         targets = tuple(self.targets)
         if not targets:
@@ -112,22 +111,6 @@ class HfModel:
         return self.spec.hf_spec
 
 
-def read_hf_config(hf_dir: str | os.PathLike) -> dict[str, Any]:
-    """Read and validate ``config.json`` of the HF checkpoint at *hf_dir*."""
-    from ttml.formats import reject_json_constant
-
-    path = Path(hf_dir) / "config.json"
-    if not path.is_file():
-        raise FileNotFoundError(f"{Path(hf_dir)} has no config.json; is it a HuggingFace model directory?")
-    data = json.loads(
-        path.read_text(encoding="utf-8"),
-        parse_constant=functools.partial(reject_json_constant, filename="config.json"),
-    )
-    if not isinstance(data, Mapping):
-        raise ValueError(f"{path} must contain a JSON object, got {type(data).__name__}")
-    return dict(data)
-
-
 def _llama_config(
     hf_config: Mapping[str, Any],
     max_sequence_length: int,
@@ -149,17 +132,11 @@ def _qwen3_config(
     *,
     override_model_type: bool = False,
 ):
-    from .qwen3 import create_qwen3_config_from_hf
+    from .qwen3 import Qwen3Config
 
-    del override_model_type
-    fields = dict(hf_config)
-    if fields.get("attention_bias") is None:
-        fields["attention_bias"] = False
-    if "num_attention_heads" in fields and fields.get("num_key_value_heads") is None:
-        fields["num_key_value_heads"] = fields["num_attention_heads"]
-    if fields.get("rms_norm_eps") is None:
-        fields["rms_norm_eps"] = 1e-6
-    return replace(create_qwen3_config_from_hf(SimpleNamespace(**fields), max_sequence_length), **(overrides or {}))
+    if override_model_type:
+        hf_config = {**hf_config, "model_type": "qwen3"}
+    return Qwen3Config.from_hf(hf_config, max_sequence_length, **(overrides or {}))
 
 
 def _builtins() -> dict[str, _BuiltinHfModel]:
@@ -206,7 +183,8 @@ def _resolve_spec(
     resolve_live_tp: bool = False,
     check_checkpoint: bool = True,
 ) -> HfModelSpec:
-    from ttml.formats import hf as hf_format, validate_positive_int
+    from ttml.common.utils import validate_positive_int
+    from ttml.formats import hf as hf_format
     from ttml.parallel import TPStrategy
 
     overrides = overrides or {}
@@ -222,7 +200,10 @@ def _resolve_spec(
     if not tensor_parallel and tp_size is not None:
         raise ValueError("tp_size requires a tensor-parallel tp_strategy")
 
-    hf_config = read_hf_config(hf_dir)
+    config_path = Path(hf_dir) / "config.json"
+    if not config_path.is_file():
+        raise FileNotFoundError(f"{Path(hf_dir)} has no config.json; is it a HuggingFace model directory?")
+    hf_config = hf_format.read_hf_config(config_path)
     if (quantization := hf_config.get("quantization_config")) is not None:
         method = quantization.get("quant_method", "unknown") if isinstance(quantization, Mapping) else "unknown"
         raise ValueError(f"quantized checkpoints ({method}) are not supported")
@@ -340,5 +321,4 @@ __all__ = [
     "HfModelSpec",
     "check_hf",
     "from_hf",
-    "read_hf_config",
 ]

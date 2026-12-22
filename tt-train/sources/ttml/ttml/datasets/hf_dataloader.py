@@ -138,16 +138,20 @@ def sft_collate_fn(
     * ``labels``     — ``[B, T]``        uint32
     * ``loss_mask``  — ``[B, 1, T, 1]`` bfloat16
     """
-    if batch_size is not None and len(examples) > batch_size:
-        raise ValueError(f"sft_collate_fn: {len(examples)} examples for a batch of {batch_size}")
-    batch_size = batch_size if batch_size is not None else len(examples)
+    from ttml.common.utils import validate_positive_int
+
+    if batch_size is not None:
+        batch_size = validate_positive_int(batch_size, what="sft_collate_fn: batch_size")
+        if len(examples) > batch_size:
+            raise ValueError(f"sft_collate_fn: {len(examples)} examples for a batch of {batch_size}")
+    else:
+        batch_size = len(examples)
     seq_len = min(
         max(len(e["input_ids"]) for e in examples),
         max_seq_len,
     )
     if pad_to is not None:
-        if pad_to <= 0:
-            raise ValueError(f"sft_collate_fn: pad_to must be positive, got {pad_to}")
+        pad_to = validate_positive_int(pad_to, what="sft_collate_fn: pad_to")
         if pad_to > max_seq_len:
             raise ValueError(f"sft_collate_fn: pad_to={pad_to} is longer than max_seq_len={max_seq_len}")
         if pad_to < seq_len:
