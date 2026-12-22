@@ -161,6 +161,10 @@ RUN export MAKEFLAGS="-j$(nproc)" && \
     uv pip install --no-deps -r ${TT_METAL_INFRA_DIR}/tt-metal/models/tt_dit/utils/vbench-requirements.txt && \
     uv clean --force
 
+# We publish this image, so fail if a package brought in a GPL codec build
+# (see tt_metal/python_env/requirements-gpl-video.txt).
+RUN ! find ${PYTHON_ENV_DIR} \( -name 'libx26[45]*' -o -name 'ffmpeg-linux*' \) -print | grep .
+
 # Export as scratch image with only the venv
 # NOTE: Use literal /opt/venv path, not ${PYTHON_ENV_DIR}. FROM scratch doesn't inherit ENV.
 FROM scratch AS ci-test-venv

@@ -19,8 +19,7 @@ Covered cases (parametrized):
 Video reuses the exact image pipeline on the model side: the processor emits ``pixel_values_videos``
 / ``video_grid_thw`` (plus per-frame timestamp tokens), the same TT vision tower produces the
 embeddings, and they splice into ``video_token_id`` placeholders with the video M-RoPE. The mp4 is
-decoded the way the HF reference does — transformers' ``load_video`` (pyav backend) feeding the
-``Qwen3VLProcessor`` — rather than via qwen_vl_utils (whose video backends are unavailable here).
+decoded with transformers' ``load_video`` (OpenCV backend) feeding the ``Qwen3VLProcessor``.
 
 Multi-device (TP) is selected via MESH_DEVICE and uses the chunk-outer traced prefill +
 paged traced decode path, exactly like the text demo.
@@ -32,12 +31,17 @@ Run TP:     MESH_DEVICE=P150x4 pytest models/demos/blackhole/qwen36/demo/vision_
 
 import json
 import os
+import tempfile
 import time
+from io import BytesIO
 
 import pytest
+import requests
 import torch
 from loguru import logger
-from qwen_vl_utils import process_vision_info
+from PIL import Image
+from transformers.models.qwen2_vl.image_processing_qwen2_vl import smart_resize
+from transformers.video_utils import load_video
 
 import ttnn
 from models.common.utility_functions import run_for_blackhole
@@ -156,20 +160,46 @@ def _has_video(messages):
     return False
 
 
-def _process_video_prompt(processor, messages, text):
-    """Decode + preprocess a video prompt the way the HF reference does — via transformers'
-    ``load_video`` + ``Qwen3VLProcessor`` (NOT qwen_vl_utils).
+def _load_image(source):
+    """Load an RGB image (http(s) URL or local path), resized like qwen_vl_utils.fetch_image.
 
-    qwen_vl_utils only ships torchcodec/decord/torchvision video backends, and recent torchvision
-    dropped ``torchvision.io.read_video``; the transformers loader defaults to the ``pyav`` backend,
-    which is what the official Qwen3-VL snippets rely on. We decode each clip with ``load_video``
-    (sampling ``num_frames`` uniformly) to get the frames AND the ``VideoMetadata`` (fps +
-    frame indices). The processor needs that metadata to lay down the per-frame ``<t seconds>``
-    timestamp markers that Qwen3.5 uses to separate frames; ``do_sample_frames=False`` because we
-    already sampled at decode time.
+    qwen_vl_utils itself is not used because it depends on PyAV, whose wheels bundle GPL codecs.
     """
-    from transformers.video_utils import load_video
+    if source.startswith(("http://", "https://")):
+        response = requests.get(source, timeout=60)
+        response.raise_for_status()
+        source = BytesIO(response.content)
+    image = Image.open(source).convert("RGB")
+    factor = 28  # qwen_vl_utils' default: 14-pixel patches, merged 2x2
+    height, width = smart_resize(
+        image.height, image.width, factor=factor, min_pixels=4 * factor**2, max_pixels=16384 * factor**2
+    )
+    return image.resize((width, height))
 
+
+def _load_video(source, num_frames):
+    """Sample ``num_frames`` frames uniformly with transformers' OpenCV backend.
+
+    That backend only reads local files, so a URL is downloaded to a temporary file first.
+    """
+    if not source.startswith(("http://", "https://")):
+        return load_video(source, backend="opencv", num_frames=num_frames)
+    response = requests.get(source, timeout=60)
+    response.raise_for_status()
+    with tempfile.NamedTemporaryFile(suffix=".mp4") as clip:
+        clip.write(response.content)
+        clip.flush()
+        return load_video(clip.name, backend="opencv", num_frames=num_frames)
+
+
+def _process_video_prompt(processor, messages, text):
+    """Decode + preprocess a video prompt with transformers' ``load_video`` + ``Qwen3VLProcessor``.
+
+    We decode each clip with ``load_video`` (sampling ``num_frames`` uniformly) to get the frames AND
+    the ``VideoMetadata`` (fps + frame indices). The processor needs that metadata to lay down the
+    per-frame ``<t seconds>`` timestamp markers that Qwen3.5 uses to separate frames;
+    ``do_sample_frames=False`` because we already sampled at decode time.
+    """
     videos, metadatas = [], []
     for message in messages:
         content = message.get("content")
@@ -180,7 +210,7 @@ def _process_video_prompt(processor, messages, text):
                 continue
             uri = el.get("video") or el.get("url") or el.get("path")
             num_frames = el.get("num_frames", VIDEO_NUM_FRAMES)
-            frames, metadata = load_video(uri, backend="pyav", num_frames=num_frames)
+            frames, metadata = _load_video(uri, num_frames)
             videos.append(frames)
             metadatas.append(metadata)
 
@@ -209,19 +239,23 @@ def _process_prompt(processor, messages):
     Images and videos share the same patchify/merge pipeline; the only differences are the input
     key the processor emits (``pixel_values``/``image_grid_thw`` vs ``pixel_values_videos``/
     ``video_grid_thw``) and, downstream, the placeholder token id + M-RoPE modality the model uses.
-    Video decoding goes through the transformers/pyav path (``_process_video_prompt``); images/text
-    use qwen_vl_utils.
+    Videos go through ``_process_video_prompt``.
     """
     text = processor.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=False)
 
     if _has_video(messages):
         return _process_video_prompt(processor, messages, text)
 
-    image_inputs, video_inputs = process_vision_info(messages)
+    images = [
+        _load_image(el["image"])
+        for message in messages
+        if isinstance(message["content"], list)
+        for el in message["content"]
+        if el.get("type") == "image"
+    ]
     inputs = processor(
         text=text,
-        images=image_inputs,
-        videos=video_inputs,
+        images=images or None,
         padding=True,
         return_tensors="pt",
     )

@@ -35,6 +35,9 @@ python models/demos/vision/detection/rtdetr/demo.py --image <path-or-url> --mode
 python models/demos/vision/detection/rtdetr/demo.py --video <path-or-url> --model_version 2
 ```
 
+`--video` encodes its output with PyAV, which is not in the dev environment. Install it first with
+`uv pip install --no-deps -r tt_metal/python_env/requirements-gpl-video.txt`.
+
 `--threshold` sets the detection threshold and `--device-id` selects the device. Annotated results
 are written to a new directory under `models/demos/vision/detection/rtdetr/outputs/`.
 
