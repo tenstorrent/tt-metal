@@ -87,6 +87,7 @@ void hb0_pass(CallPlan& c, const WeightLayout& w, const CostEpi& epi, bool in_l1
     const std::string dt = dtype_name(w), fid = fid_name(w.fidelity);
     const double act = hw::act_cyc_arg(c.act_after ? std::nullopt : epi.act);
     double gain = 0.0;
+    int n = 0;
     for (auto& ch : c.plan.chunks) {
         if (!cost2d::hb0_ok(ch.cfg, io, w.Kt)) {
             continue;
@@ -98,9 +99,13 @@ void hb0_pass(CallPlan& c, const WeightLayout& w, const CostEpi& epi, bool in_l1
             ch.t_us = t;
             ch.terms = tm;
             ch.cfg.hb0 = true;
+            ++n;
         }
     }
     c.plan.t_us -= gain;
+    if (n > 0) {  // USE2: reported (last_info()["terms"]): the chunks with block 0 in two parts
+        c.plan.terms.emplace_back("hb0", double(n));
+    }
 }
 }  // namespace
 
