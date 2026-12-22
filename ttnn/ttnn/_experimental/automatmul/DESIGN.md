@@ -17579,6 +17579,12 @@ e49aae7e5ea = head 1d72f55df49 + this change; ABBA x 2, new / head): row-major t
 us (0.993), prep 0.992; l8_down 155.98 / 200.14 (0.779; cycles 0.757); w32 prep the same plan on the die (0.9998);
 q27_gateup in place / prep 1.0001 / 0.9999 in us, 0.9999 / 0.9998 in cycles (a tie: same clock 0.813 / 0.811);
 sub84 unchanged (ibw 8 0.9955 of ibw 4 here: the Galaxy clock side of NAT27-1). No move is over on this node.
+The remaining QB2 release moves (exabox 302694, qb2-120-p01t01, tree 4b77df0c39c, lock-band protocol 6 a side; harness
+cells with the case's output dtype and an 8 x 8 block-sharded L1 weight): wl1bs 60.31 / 63.50 us unlocked (0.950;
+cycles 0.943); dt_dn_bf8_bf16 0.982 / prep 0.980 unlocked (cycles 0.966 / 0.969); dt_dn_bf4_bf16 cycles 0.962 / prep
+0.968 (new runs in band 1/10, head unlocked: cycles decide); dt_dn_bf8_bf8 prep the head's plan on the die (2D pcm 4 pcn
+6 ibw 16 amm 1 x 3, 88 cores, both arms; 1.0010 us, 1.0001 cycles), as its in-place cell (300613). The pharn column
+model's move there (tr pc 3,8 -> pc 4,6) is already the die's head pick.
 
 ## 3. Rejected or removed: do not retry
 
