@@ -638,61 +638,82 @@ def test_flash41_clock(mesh_device, trace, monkeypatch):
 
 
 def test_stage_gap(mesh_device, trace, monkeypatch, tmp_path):
-    """Interleave matched controls and marked replays in one continuous probe run."""
-    from models.demos.deepseek_v3_d_p.tests.flash41.metrics import PROBE_COUNT, WARMUP_CHUNKS
+    """Time coding inputs with plain traces first, then pair with marked replays in the same runtime."""
+    from models.demos.deepseek_v3_d_p.tests.flash41.metrics import PROBE_COUNT, WARMUP_CHUNKS, expected_probes
     from models.demos.deepseek_v3_d_p.tests.flash41.profile_stage import Timeline
+    from models.demos.deepseek_v3_d_p.tests.flash41.test_code_timing import timing_session
 
     if not trace:
         pytest.skip("Trace profiling only")
-    count = PROBE_COUNT * CHUNK
+    dest = Path(os.environ["FLASH_SC1_METRICS_DIR"]) / "gap.json"
+    assert not dest.exists()
+    assert (PROBE_COUNT, WARMUP_CHUNKS, CHUNK) == (204, 10, 5120)
+    probes = expected_probes(PROBE_COUNT)
+    assert tuple(probes.values()) == (0, 9, 19, 50, 101, 203)
     with safe_open(os.environ["FLASH_SC1_PROBE_IDS"], framework="pt") as fixture:
-        ids = fixture.get_slice("token_ids")[:count]
-    assert ids.shape == (count,) and ids.min() >= 0 and ids.max() < 129280
-    capacity = 1049600
+        ids = fixture.get_tensor("token_ids")
+    assert ids.dtype == torch.int32 and ids.shape == (PROBE_COUNT * CHUNK,)
+    token_sha = hashlib.sha256(ids.numpy().astype("<i4", copy=False).tobytes()).hexdigest()
+    assert token_sha == "2bb825f13d7fcea71abdeab14ab1181c82739be7a4c637620e9fe941bcac463d"
+
+    # Both the timestamp buffer and generic op cache must predate the plain trace captures.
     timeline = Timeline(mesh_device)
+    capacity = 1049600
     runtime, cache, _, _ = _prepare(mesh_device, trace, monkeypatch, capacity, defer_capture=True)
-    marked = {}
-    try:
-        # First use owns a persistent generic-op program-cache buffer.
-        # Warm it on this mesh before either trace binds temporary addresses.
-        timeline.mark("warm")
-        ttnn.synchronize_device(mesh_device)
-        runtime.capture_trace(cache)
-        _memory(mesh_device, "captured")
+    timeline.mark("warm")
+    ttnn.synchronize_device(mesh_device)
+    with timing_session(mesh_device, runtime, cache, ids, tmp_path) as cutoff:
         assert runtime.overlap is not None and runtime.dispatch_from == 128000
-        for dispatch in runtime._delivery_modes():
-            marked[dispatch] = timeline.capture(runtime, monkeypatch, dispatch)
-        _memory(mesh_device, "marked")
-        sink = _Sink()
-        runtime.set_layer_completion_sink(sink)
-        payloads = [_payload(mesh_device, ids, 0, a, a + CHUNK, capacity) for a in range(0, count, CHUNK)]
-        for i in range(WARMUP_CHUNKS):
-            _send(runtime, cache, sink, i, payloads[i])
-        print(f"[SC1] Excluding {WARMUP_CHUNKS} complete warmup chunks", flush=True)
-        dest = Path(os.environ["FLASH_SC1_METRICS_DIR"]) / "gap.json"
-        data = dict(
-            labels={"gather": marked[False][1], "dispatch": marked[True][1]}, samples=[], submit_ms=[], digests={}
-        )
-        reader = RecordReader(cache, tmp_path)
-        for i, payload in enumerate(payloads):
-            submit, events = _send(runtime, cache, sink, WARMUP_CHUNKS + i, payload)
-            data["submit_ms"].append((events[-1] - submit) / 1e6)
-            if i in (0, 9, 19, 50, 101, 203):
-                end = payload[0].actual_end
-                want = reader.final_records(0, end - CHUNK, end)
-                data["samples"].extend(timeline.measure(runtime, marked, end))
-                # The final timed pair ends with a plain replay. Verify the marked output separately.
-                marked[runtime._use_dispatch([end - CHUNK])][0].replay()
-                got = reader.final_records(0, end - CHUNK, end)
-                data["digests"][end] = [[k, want[k].hex(), got[k].hex()] for k in want]
-                dest.write_text(json.dumps(data, allow_nan=False) + "\n")
-                print(
-                    f"[SC1] profile {i+1}/{PROBE_COUNT}, matching digests {sum(want[k]==got[k] for k in want)}/{len(want)}",
-                    flush=True,
-                )
-            elif (i + 1) % 32 == 0:
-                print(f"[SC1] probes {i+1}/{PROBE_COUNT}", flush=True)
-    finally:
-        for program, _ in marked.values():
-            program.release()
-        runtime.release_trace()
+        _memory(mesh_device, "captured")
+        marked = {}
+        try:
+            for dispatch in runtime._delivery_modes():
+                marked[dispatch] = timeline.capture(runtime, monkeypatch, dispatch)
+            _memory(mesh_device, "marked")
+            # Only select between the two already captured programs. This also
+            # controls _send, the paired measurements and the digest replay.
+            monkeypatch.setattr(
+                runtime, "_use_dispatch", lambda starts: cutoff is not None and any(start >= cutoff for start in starts)
+            )
+            sink = _Sink()
+            runtime.set_layer_completion_sink(sink)
+            payloads = [_payload(mesh_device, ids, 0, a, a + CHUNK, capacity) for a in range(0, len(ids), CHUNK)]
+            for i in range(WARMUP_CHUNKS):
+                _send(runtime, cache, sink, i, payloads[i])
+            print(f"[SC1] profiling after {WARMUP_CHUNKS} warmup chunks, cutoff={cutoff}", flush=True)
+            data = dict(
+                token_sha=token_sha,
+                cutoff=cutoff,
+                probes=probes,
+                labels={"gather": marked[False][1], "dispatch": marked[True][1]},
+                samples=[],
+                submit_ms=[],
+                digests={},
+            )
+            reader = RecordReader(cache, tmp_path)
+            for i, payload in enumerate(payloads):
+                submit, events = _send(runtime, cache, sink, WARMUP_CHUNKS + i, payload)
+                data["submit_ms"].append((events[-1] - submit) / 1e6)
+                if i in probes.values():
+                    end = payload[0].actual_end
+                    want = reader.final_records(0, end - CHUNK, end)
+                    data["samples"].extend(timeline.measure(runtime, marked, end))
+                    # The final timed pair ends with a plain replay. Verify the marked output separately.
+                    marked[runtime._use_dispatch([end - CHUNK])][0].replay()
+                    got = reader.final_records(0, end - CHUNK, end)
+                    data["digests"][end] = [[k, want[k].hex(), got[k].hex()] for k in want]
+                    dest.write_text(json.dumps(data, allow_nan=False) + "\n")
+                    print(
+                        f"[SC1] profile {i+1}/{PROBE_COUNT}, matching digests {sum(want[k]==got[k] for k in want)}/{len(want)}",
+                        flush=True,
+                    )
+                elif (i + 1) % 32 == 0:
+                    print(f"[SC1] profile {i+1}/{PROBE_COUNT}", flush=True)
+            assert len(data["digests"]) == 6
+            control = json.loads((dest.parent / "timing.json").read_text())["variants"]["production"]
+            assert {f"{cid}:{layer}": b for (cid, layer), b, _ in data["digests"][len(ids)]} == control["final_records"]
+            for end, digests in data["digests"].items():
+                assert len(digests) == 28 and all(a == b for _, a, b in digests), end
+        finally:
+            for program, _ in marked.values():
+                program.release()
