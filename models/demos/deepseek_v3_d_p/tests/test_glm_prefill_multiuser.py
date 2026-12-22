@@ -1250,7 +1250,7 @@ _TRACED_INDEXER_TYPES = ["full", "shared", "shared", "shared"]
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
 def test_glm_packed_traced_matches_eager(
-    variant, config_only, mesh_device, device_params, num_links, schedule, full_layers
+    variant, config_only, mesh_device, device_params, num_links, schedule, full_layers, monkeypatch
 ):
     """Traced packed forwards (slots 0..num_users-1) must fill the same KVPE and indexer-K as the eager packed
     forward of the same chunks on the same model (the next num_users slots). ``packed``: _packed_schedule on the test's
@@ -1326,7 +1326,25 @@ def test_glm_packed_traced_matches_eager(
     )
     try:
         runtime.compile(caches)
+
+        # Matching KV alone would also pass if both paths did the work for every empty slot.
+        # Check the actual residual height on a dense layer and on the first MoE layer.
+        def watch_rows(layer):
+            seen = set()
+            norm = layer.ffn_norm.forward
+
+            def record(x):
+                seen.add(x.shape[2])
+                return norm(x)
+
+            monkeypatch.setattr(layer.ffn_norm, "forward", record)
+            return seen
+
+        heights = [watch_rows(runtime.model.layers[i]) for i in (0, _TestGLM53Config.NUM_DENSE_LAYERS)]
         runtime.capture_trace(caches)
+        for seen in heights:
+            assert seen == {k * (chunk // sp) for k in range(1, FORWARD_CHUNKS + 1)}
+            seen.clear()
         if full_layers == "dispatch_from_chunk_1":
             assert runtime._dispatch_captures is not None, "no capture with full layers dispatching"
             logger.info(f"[traced] programs added by each dispatching capture: {runtime.dispatch_capture_new_programs}")
@@ -1363,6 +1381,9 @@ def test_glm_packed_traced_matches_eager(
             ]
             inp = forward_input(ref, lambda s: s - num_users)
             runtime.model.forward(inp, caches.kvpe, actual_isl=chunk, chunks=ref, index_kv_cache=caches.index)
+            for seen in heights:
+                assert seen == {sum(not c.is_empty for c in ref) * (chunk // sp)}
+                seen.clear()
             ttnn.deallocate(inp)
         ttnn.synchronize_device(mesh_device)
 
@@ -1645,11 +1666,15 @@ def _read_d2h_records(service, count):
     ],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("traced", [False, True], ids=["eager", "traced"])
+@pytest.mark.parametrize(
+    "traced,force_fallback", [(False, False), (True, False), (True, True)], ids=["eager", "traced", "traced-fallback"]
+)
 @pytest.mark.parametrize("variant", ["glm_5_3"], indirect=True, ids=["glm53"])
 @pytest.mark.skipif(not is_blackhole(), reason="GLM DSA ops (indexer / sparse SDPA) are Blackhole-only")
 @pytest.mark.timeout(0)
-def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device, device_params, num_links, traced):
+def test_glm_packed_pipeline_matches_one_rank(
+    variant, config_only, mesh_device, device_params, num_links, traced, force_fallback, monkeypatch
+):
     """Packed forwards split over two pipeline ranks must fill the same KVPE and indexer-K as one rank holding every
     layer, with the activation and every chunk's GLM-5.3 indexer indices handed from rank 0 to rank 1 the way the
     runner's D2D sockets hand them over (the same per-chip tensors).
@@ -1745,6 +1770,9 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
                 toks.append(real + [0] * (chunk - len(real)))
             return runtime.make_forward_input(toks, [c.actual_start for c in chunks])
 
+        if force_fallback:
+            # Rank 1 has room only for its full trace. Its unused input rows may be stale.
+            monkeypatch.setattr(ranks[1], "_real_counts_with_empty_tail", lambda: [])
         for r, caches in zip(ranks, rank_caches):
             r.compile(caches)
         if not traced:
@@ -1759,6 +1787,8 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
             ranks[0].set_d2h_ack_service(d2h)
             for r, caches in zip(ranks, rank_caches):
                 r.capture_trace(caches)
+            if force_fallback:
+                assert ranks[0]._controllers_by_real_count and not ranks[1]._controllers_by_real_count
             warm = _read_d2h_records(d2h, ranks[0].warmup_ack_count())
             logger.info(f"[pipeline] drained {len(warm)} warm-up D2H records")
             assert set(warm) == {(INVALID_SLOT, 0, 0)}, f"warm-up D2H records name a chunk: {set(warm)}"
@@ -1766,8 +1796,18 @@ def test_glm_packed_pipeline_matches_one_rank(variant, config_only, mesh_device,
         for f, chunks in enumerate(forwards):
             logger.info(f"[pipeline {'traced' if traced else 'eager'}] forward {f}: {chunks}")
             out = ranks[0].prefill_forward(tokens(ranks[0], chunks), rank_caches[0], chunks, d2h_service=d2h)
-            # What the D2D sockets deliver: copies of rank 0's per-chip activation and packed indices.
-            act, idx = ttnn.clone(out), ttnn.clone(ranks[0].outbound_indexer_indices)
+            # Packed D2D overwrites only the live rows of the activation. Simulate stale data in the
+            # remaining rows, while the auxiliary indexer tensor still transfers in full.
+            live = sum(not c.is_empty for c in chunks)
+            assert out.shape[2] == FORWARD_CHUNKS * (chunk // sp)
+            if live < FORWARD_CHUNKS:
+                rows = live * (chunk // sp)
+                prefix = ttnn.slice(out, (0, 0, 0, 0), (1, 1, rows, out.shape[-1]))
+                act = ttnn.pad(prefix, [(0, 0), (0, 0), (0, out.shape[2] - rows), (0, 0)], 7.0)
+                ttnn.deallocate(prefix)
+            else:
+                act = ttnn.clone(out)
+            idx = ttnn.clone(ranks[0].outbound_indexer_indices)
             if not traced:
                 ttnn.deallocate(out)
             assert ranks[1].prefill_forward(act, rank_caches[1], chunks, indexer_indices=idx) is None

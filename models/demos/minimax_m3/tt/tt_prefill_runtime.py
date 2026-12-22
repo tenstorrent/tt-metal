@@ -46,7 +46,8 @@ from models.demos.common.prefill.media.fetch import fetch_media, image_rows, rep
 from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.media.splice import MediaSpliceBuffers
 from models.demos.common.prefill.media.stub_keys import stub_media_key
-from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_chunks
+from models.demos.common.prefill.packed_activations import tile_aligned_chunks
+from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, packed_warmup_plan, validate_chunks
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tt.residual import activation_mapper
 from models.demos.minimax_m3.utils.general_utils import sparse_attention_freq
@@ -426,8 +427,8 @@ class TtPrefillRuntime:
     def compile(self, kv_cache) -> None:
         """Warm the program cache so no served forward pays a first-run JIT.
 
-        For a fixed cache capacity a chunk runs one of exactly THREE program sets per layer, so three warm-up
-        forwards cover the served loop: (i) the FIRST chunk (start == 0: no-cache attention variants,
+        For a fixed cache capacity we warm the compact projections at each live count and cover three
+        kinds of attention and routing: (i) the FIRST chunk (start == 0: no-cache attention variants,
         exact-size gathers), followed by cache-read chunks when forward_tokens_budget > chunk_size, (ii) a full
         CACHE-READ chunk (start > 0), (iii) a RAGGED chunk (end < start + chunk_size: the MoE padding-config
         variant). (ii) and (iii) fill the rest of the forward with empty chunks (zero rows). Every
@@ -441,19 +442,7 @@ class TtPrefillRuntime:
         assert self.model_built
         cfg = self.config
         chunk, n_chunks = cfg.chunk_size, cfg.forward_chunks
-        per_slot = cfg.max_seq_len // chunk
-        cache_read_start = chunk if per_slot >= 2 else 0
-        empty = PrefillChunk(slot_id=0, actual_start=0, actual_end=0)
-
-        def fill(k):  # k-th chunk of filling slots 0, 1, ... in order; empty once every slot is full
-            slot_id, i = divmod(k, per_slot)
-            return PrefillChunk(slot_id, i * chunk, (i + 1) * chunk) if slot_id < cfg.num_users else empty
-
-        plan = [
-            [fill(k) for k in range(n_chunks)],
-            [PrefillChunk(0, cache_read_start, cache_read_start + chunk)] + [empty] * (n_chunks - 1),
-            [PrefillChunk(0, cache_read_start, cache_read_start + chunk // 2)] + [empty] * (n_chunks - 1),
-        ]
+        plan = packed_warmup_plan(cfg, specialize=tile_aligned_chunks(chunk, cfg.sp_factor))
         logger.info(
             f"TtPrefillRuntime.compile() — warming first / cache-read / ragged forwards ({n_chunks} x {chunk}-token "
             f"chunks, capacity {cfg.max_seq_len})"

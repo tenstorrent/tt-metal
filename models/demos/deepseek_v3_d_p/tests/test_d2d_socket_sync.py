@@ -513,28 +513,41 @@ def test_d2d_socket_sync_shared_links(mesh_device, relay, extras, hidden):
 
 
 @pytest.mark.parametrize(
-    "mesh_device, device_params, relay",
+    "mesh_device, device_params, relay, shared, planes, chunks, pages",
     [
         pytest.param(
             (8, 4),
-            fabric2d_device_params() if relay else torus_xy_device_params(),
+            fabric2d_device_params() if shared else torus_xy_device_params(),
             relay,
+            shared,
+            planes,
+            chunks,
+            pages,
             marks=pytest.mark.requires_mesh_topology(mesh_shape=(8, 4), topology="mesh-8x4"),
-            id="relay-8x4" if relay else "direct-8x4",
+            id=f"{mode}-{planes}planes-{chunks}chunks-{pages}pages",
         )
-        for relay in (False, True)
+        for mode, relay, shared in (("direct", False, False), ("shared", False, True), ("relay", True, True))
+        for planes, chunks, pages in ([(1, 3, 3), (5, 4, 3)] if not shared else [(1, 3, 1), (2, 4, 1), (5, 4, 3)])
     ],
     indirect=["mesh_device", "device_params"],
 )
-@pytest.mark.parametrize("planes,chunks", [(1, 3), (5, 4)])
-def test_d2d_packed_plane_prefix(mesh_device, device_params, relay, planes, chunks):
+def test_d2d_packed_plane_prefix(mesh_device, device_params, relay, shared, planes, chunks, pages):
     """Change the live count on the same socket. Each chip's planes retain their full stride."""
     from models.demos.common.prefill.runners.runner_utils import activation_global_spec
 
     src, dst = (mesh_device.create_submesh(ttnn.MeshShape(4, 4), offset=ttnn.MeshCoordinate(row, 0)) for row in (0, 4))
-    # One tile row per chunk per chip. An odd number of planes puts the lane split inside a plane.
+    # Odd plane counts split a plane across lanes. One page per chunk with a
+    # single live chunk can leave the second lane empty. Even planes split exactly.
     rows = 4 * chunks * ttnn.TILE_SIZE
-    width = 4 * 3 * ttnn.TILE_SIZE
+    width = 4 * pages * ttnn.TILE_SIZE
+    # A single-plane model may also carry e.g. packed indexer indices.
+    shape = (1, 1, chunks * 4, 32)
+    extras = []
+    if planes == 1:
+        spec = ttnn.TensorSpec(
+            shape=ttnn.Shape(shape), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, buffer_type=ttnn.BufferType.DRAM
+        )
+        extras = [(spec, _shard_mapper(src))]
     sender, receiver = ttnn.D2DStreamService.create_pair(
         sender_mesh=src,
         receiver_mesh=dst,
@@ -544,29 +557,37 @@ def test_d2d_packed_plane_prefix(mesh_device, device_params, relay, planes, chun
         sender_worker_cores=_WORKER_CORES,
         receiver_worker_cores=_WORKER_CORES,
         metadata_size_bytes=4,
-        share_fabric_links=relay,
+        share_fabric_links=shared,
         relay=relay,
         packed_chunks=chunks,
+        extra_tensors=extras,
     )
     try:
         # Initialize all planes, then check that each transfer updates just the active rows.
-        # The final control record must transfer all pages regardless of the preceding count.
-        for step, live in enumerate([chunks, 1, chunks - 1, 1, -1, chunks]):
+        # Control records outside 1..chunks transfer the full buffer.
+        for step, live in enumerate([chunks, 1, chunks - 1, 1, 0, chunks + 1, -1, chunks]):
             host = torch.randn((1, planes, rows, width), dtype=torch.bfloat16)
             data = _bf16_tile_to_device(host, src, _shard_mapper(src))
             md = _to_device(torch.tensor([[[[live]]]], dtype=torch.int32), src, _replicate_mapper(src))
-            ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(sender, data, metadata=md)
-            if relay:
+            if extras:
+                aux = _to_device(torch.randint(0, 2**31 - 1, shape, dtype=torch.int32), src, _shard_mapper(src))
+            ttnn.experimental.deepseek_prefill.outbound_socket_service_sync(
+                sender, [data, aux] if extras else data, metadata=md
+            )
+            if shared:
                 sender.release_fabric_links()
                 receiver.release_fabric_links()
-            result, received = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
+            result, *extra_results, received = ttnn.experimental.deepseek_prefill.inbound_socket_service_sync(
                 receiver, metadata_size_bytes=4
             )
-            if relay:
+            if shared:
                 sender.wait_for_fabric_links()
                 receiver.wait_for_fabric_links()
             assert ttnn.to_torch(ttnn.get_device_tensors(received)[0]).view(torch.int32).item() == live
-            count = chunks if live < 0 else live
+            assert len(extra_results) == len(extras)
+            if extras:
+                _assert_shards_equal(aux, extra_results[0], f"auxiliary segment, step {step}")
+            count = live if 1 <= live <= chunks else chunks
             source = [ttnn.to_torch(t) for t in ttnn.get_device_tensors(data)]
             if step == 0:
                 expected = source

@@ -211,6 +211,22 @@ layer sink, so on the first rank with `PREFILL_MEDIA_MAX_REFS > 0` the runner pa
 
 ### 2.1 Packed forwards (optional)
 
+Empty chunks must trail the live chunks. Each live chunk occupies a complete slot, even when the last
+token only fills part of it. With tile-aligned chunk rows per SP shard, the runner automatically transfers
+only the live rows of each activation plane. The backing tensor keeps its full shape and plane stride.
+Treat the remaining rows as stale, including during a full trace replay with fewer live chunks. Auxiliary
+segments such as indexer indices and MTP lookahead IDs still travel in full.
+
+Use `packed_activations.py` to keep only the live rows across layers. Keep the full chunk list for routing
+and acknowledgements. Warm up each supported live count before capture and restore the packed shape for
+fixed-size consumers and pipeline outputs.
+
+Adapters using the shared MoE block accept **one to eight chunks** per forward. The block skips
+trailing empty chunks when each chunk maps to whole row blocks on the chosen mesh and split layout.
+Otherwise it runs the ordinary schedule with padding metadata. Fully occupied splits may group chunks
+when their weights and scratch buffers are compatible. The runtime warms only reachable live counts
+and keeps a full-capacity trace for fallback.
+
 With `PREFILL_FORWARD_TOKENS_BUDGET` (default `chunk_size`, a multiple of it) one forward carries
 F = `forward_tokens_budget // chunk_size` chunks (`PrefillRunParams.forward_chunks`): `forward_tokens_budget`
 rows. F = 1 is the `prefill_chunk` path above, unchanged. At F > 1 the runner calls `prefill_chunk` once per

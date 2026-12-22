@@ -203,8 +203,11 @@ class TtFfn(TtSharedExpert):
         if kwargs is None:
             grid = self._fused_grid
             links = max(1, min(self.num_links, grid.y // 2))
+            # The gather accepts a buffer with at least M rows. Reuse the full pack's buffer and
+            # semaphores across serial trace variants, while tuning the matmul for the actual height.
+            capacity = max(rows, max(self._fused_gate_up_kwargs, default=0))
             kwargs = dict(
-                tp_gather_resources(self.mesh_device, rows, self.emb_dim),
+                tp_gather_resources(self.mesh_device, capacity, self.emb_dim),
                 config=ttnn.MinimalMatmulConfig(
                     M_block_size=min(FUSED_GATE_UP_M_BLOCK, -(-rows // ttnn.TILE_SIZE // grid.y)),
                     K_block_size=self._fused_k_block,

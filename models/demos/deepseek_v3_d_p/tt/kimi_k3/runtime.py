@@ -22,7 +22,13 @@ from loguru import logger
 import ttnn
 from models.demos.common.prefill.media.fetch import fetch_media, media_rows, report_failed
 from models.demos.common.prefill.media.stub_keys import stub_media_key
-from models.demos.common.prefill.prefill_chunk import MediaRef, PrefillChunk, validate_chunks, validate_media_refs
+from models.demos.common.prefill.prefill_chunk import (
+    MediaRef,
+    PrefillChunk,
+    partial_chunk_counts,
+    validate_chunks,
+    validate_media_refs,
+)
 from models.demos.deepseek_v3_d_p.reference.kimi_k3_config import KimiK3Config
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.attention import validate_kda_bounds
 from models.demos.deepseek_v3_d_p.tt.kimi_k3.transformer import TtKimiK3Transformer
@@ -40,6 +46,9 @@ class TtKimiK3Runtime(TtPrefillRuntime):
         self.media_embedding_reader = media_embedding_reader
         if media_embedding_reader is not None:
             self.model.media_embedding_reader = media_embedding_reader
+
+    def _new_model(self, **kwargs):
+        return super()._new_model(partial_counts=partial_chunk_counts(self.config), **kwargs)
 
     def _build_model(self, state_dict: dict) -> None:
         # The shared build starts GLM-5.3's MTP predictor before MODEL_CLS runs, so reject here.

@@ -362,13 +362,13 @@ def test_d2d_timing_stamps_bracket_the_read_the_fence_and_the_forward(monkeypatc
 
 
 @pytest.mark.parametrize(
-    "enabled,mtp,dflash,expected", [(True, 0, False, F), (False, 0, False, 1), (True, 1, False, 1), (True, 0, True, 1)]
+    "capacity,chunk,sp,expected", [(1, 2560, 4, 1), (3, 2560, 4, 3), (8, 1024, 8, 8), (4, 320, 4, 1)]
 )
-def test_d2d_live_prefix_requires_a_compatible_forward(monkeypatch, enabled, mtp, dflash, expected):
-    monkeypatch.setattr(runner, "ADAPTER", SimpleNamespace(supports_packed_d2d_prefix=enabled))
-    monkeypatch.setattr(runner, "MTP_LEVELS", mtp)
-    monkeypatch.setattr(runner, "DFLASH_ENABLED", dflash)
-    monkeypatch.setattr(runner, "FORWARD_CHUNKS", F)
+def test_d2d_live_prefix_follows_local_tile_layout(monkeypatch, capacity, chunk, sp, expected):
+    monkeypatch.setattr(runner, "ADAPTER", None)
+    monkeypatch.setattr(runner, "FORWARD_CHUNKS", capacity)
+    monkeypatch.setattr(runner, "CHUNK_SIZE", chunk)
+    monkeypatch.setattr(runner, "_sp", sp)
     assert runner._d2d_packed_chunks() == expected
 
 
