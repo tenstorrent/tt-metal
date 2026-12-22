@@ -34,6 +34,7 @@ from .common_av import (
     log_pipeline_perf,
     log_spectral_flatness,
     run_warm_generation,
+    sol_kwargs_from_env,
     to_uint8_frames,
     weights_dir,
     write_artifacts,
@@ -148,7 +149,7 @@ def test_fl2va_end_to_end(mesh_device, reset_seeds):
     last_image = keyframe
 
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights_dir(), vae_output_type="float"
+        mesh_device=mesh_device, weights_dir=weights_dir(), vae_output_type="float", **sol_kwargs_from_env()
     )
 
     # Warmup must be fl2va-shaped (keyframes included): programs are keyed on padded length; the helper asserts it.
@@ -265,7 +266,7 @@ def test_fl2va_follows_the_keyframe(mesh_device, reset_seeds):
     """Discriminating gate: a fractal keyframe the model would never produce must drive frame 0."""
     fractal = create_fractal_image(WIDTH, HEIGHT)
     pipeline = MiniMaxH3Pipeline.create_pipeline(
-        mesh_device=mesh_device, weights_dir=weights_dir(), vae_output_type="float"
+        mesh_device=mesh_device, weights_dir=weights_dir(), vae_output_type="float", **sol_kwargs_from_env()
     )
     output = pipeline(
         PROMPT,

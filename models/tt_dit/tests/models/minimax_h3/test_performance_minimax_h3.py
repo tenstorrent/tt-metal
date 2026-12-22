@@ -41,6 +41,7 @@ from .common_av import (
     run_user_generations,
     run_user_ref_generations,
     run_warm_generation,
+    sol_kwargs_from_env,
     weights_dir,
     write_artifacts,
 )
@@ -84,6 +85,7 @@ def test_t2va_performance(mesh_device, reset_seeds, aspect_ratio, duration_s):
         mesh_device=mesh_device,
         weights_dir=weights,
         vae_output_type="yuv420",
+        **sol_kwargs_from_env(),
     )
 
     benchmark_profiler = BenchmarkProfiler()
@@ -241,6 +243,7 @@ def test_ref2va_performance(mesh_device, reset_seeds, duration_s, ref_set):
         dit_fsdp=True,
         vae_output_type="yuv420",
         **REF2VA_SERVING_FLAGS,
+        **sol_kwargs_from_env(),
     )
 
     benchmark_profiler = BenchmarkProfiler()

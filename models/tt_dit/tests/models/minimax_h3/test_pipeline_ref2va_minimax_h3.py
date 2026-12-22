@@ -31,6 +31,7 @@ from .common_av import (
     log_pipeline_perf,
     log_quality,
     run_warm_generation,
+    sol_kwargs_from_env,
     to_uint8_frames,
     weights_dir,
     write_artifacts,
@@ -156,6 +157,7 @@ def _pipeline(mesh_device) -> MiniMaxH3Pipeline:
         mesh_device=mesh_device,
         weights_dir=weights_dir("transformer_ref"),
         task="ref2va",
+        **sol_kwargs_from_env(),
     )
 
 

@@ -60,6 +60,7 @@ from .common_av import (
     log_spectral_flatness,
     quality_logs_enabled,
     run_warm_generation,
+    sol_kwargs_from_env,
     to_uint8_frames,
     weights_dir,
     write_artifacts,
@@ -466,6 +467,7 @@ def test_t2va_end_to_end(mesh_device, reset_seeds, aspect_ratio, duration_s):
         mesh_device=mesh_device,
         weights_dir=weights,
         vae_output_type="float",
+        **sol_kwargs_from_env(),
     )
 
     output = run_warm_generation(
