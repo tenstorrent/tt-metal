@@ -434,9 +434,11 @@
     }
    },
    "model": "claude-opus-5-5",
-   "session_id": "f0a81cbe-5cae-4054-bda2-5733473678f9"
+   "session_id": "ffcf53eb-3e8a-47a2-b0e9-8f686f1c5c68"
   },
-  "attempt": 2,
+  "attempt": 3,
+  "attempts": 0,
+  "duration_s": 9.8,
   "history": [
    {
     "status": "ABORTED",
@@ -447,10 +449,45 @@
     "status": "ABORTED",
     "t": "2026-12-22T17:50:41",
     "why": "Owner 2026-12-22 ~17:45: work moves to another machine (this node's Prefill window ends 19:00 UTC). Hand-off: STEP 1 / 2 done and committed as WIP; remaining: STEP 3 (one chunk at the reaching position, twice) and the gate."
+   },
+   {
+    "attempt": 2,
+    "from": "RUNNING",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-22T18:02:04"
+   },
+   {
+    "reused": [
+     "TW.1#test_determinism",
+     "TW.1"
+    ],
+    "s": 9.8,
+    "status": "PASS",
+    "t": "2026-12-22T18:22:47"
    }
   ],
+  "last_run": "2026-12-22T18:22:43",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/TW.1.log",
+  "rc": 0,
+  "reason": [],
   "role": "fix",
-  "status": "RUNNING",
+  "stamp": {
+   "reused": [
+    "TW.1#test_determinism",
+    "TW.1"
+   ],
+   "units": {
+    "TW.1": "8e78ba8a21055819",
+    "TW.1#test_determinism": "739184e627c11e5d"
+   }
+  },
+  "started": "2026-12-22T18:22:33",
+  "status": "PASS",
+  "units": {
+   "TW.1": "PASS",
+   "TW.1#test_determinism": "PASS"
+  },
   "waiting": null
  },
  "UC.1": {

@@ -1,0 +1,74 @@
+{
+ "used": [
+  {
+   "id": "DS41-596",
+   "how": "after editing the STEP 3 test, yielded the resident runner and started it again so the new test code ran",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-613",
+   "how": "STEP 1/2 outcome taken as recorded (no re-run, rule 22); only STEP 3 run, with the fix",
+   "traced": true,
+   "cited": false
+  },
+  {
+   "id": "DS41-614",
+   "how": "header already edited before this process: the runner started fresh on this node, so the kernels are the fixed ones",
+   "traced": null,
+   "cited": false
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "the spec's novel prompt file holds 56320 tokens; b2b.ids asserts for a longer position (added DS41-615)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work; test-only change this attempt"
+  },
+  {
+   "id": "OV-178",
+   "answer": "done",
+   "evidence": "one chunk at 128000 (real previous chunk at 122880), twice on one load, other prompt between; 0 bits differ, 48 state tensors; case A at valid 66560 x 3 calls a run logged (resident log 20261222-180830.run0.log); opt-in TW1_MODEL_DET=1 kept"
+  },
+  {
+   "id": "OV-179",
+   "answer": "done",
+   "evidence": "STEP 3 slimmed to one chunk at the reaching position; STEP 1/2, header fix, op test kept as committed"
+  },
+  {
+   "id": "OV-180",
+   "answer": "done",
+   "evidence": "remaining STEP 3 and the gate run on this attempt"
+  },
+  {
+   "id": "OV-184",
+   "answer": "done",
+   "evidence": "started device work at once on bh-glx-110-c10u02; no wcache wait; no perf claims (op times in the report are from STEP 1/2 on b09u08, both sides one session)"
+  }
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "TW.1",
+  "role": "fix",
+  "attempt": 3,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T18:22:30",
+  "head": "208a5bf1b77",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TW.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TW.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/TW.1.fix.3.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/test_topk_k512_two_chunk.py"
+  ]
+ },
+ "cited_only": [
+  "DS41-615"
+ ]
+}

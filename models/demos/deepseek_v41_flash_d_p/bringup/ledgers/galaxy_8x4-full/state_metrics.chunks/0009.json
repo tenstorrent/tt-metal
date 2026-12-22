@@ -2634,5 +2634,13 @@
  },
  "SR.2": {
   "determinism_max_abs_diff": 0.0
+ },
+ "TW.1": {
+  "tk2_calls_A": 996,
+  "tk2_calls_B": 747,
+  "tk2_repeat_mismatches_A": 0,
+  "tk2_repeat_mismatches_B": 0,
+  "tk2_wrong_A": 0,
+  "tk2_wrong_B": 0
  }
 }

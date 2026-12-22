@@ -1,6 +1,6 @@
 # TW.1: the index top-k's K 512 two-chunk rows (upstream 40d443f5bed1's DEST-bank wait)
 
-Owner 2026-12-22. Galaxy 8x4 (rev B), this node, this session. Test: `tests/test_topk_k512_two_chunk.py`.
+Owner 2026-12-22. STEP 1 / 2: Galaxy 8x4 rev B (bh-glx b09u08), one session. STEP 3: Galaxy 8x4 rev C (bh-glx-110-c10u02), with the fix. Test: `tests/test_topk_k512_two_chunk.py`.
 
 ## (i) Reach
 
@@ -91,8 +91,40 @@ cache rebuilt the 3 top-k compute kernels after the edit (ELFs 16:41, the header
 
 ## STEP 3: model-level determinism at a position reaching case A
 
-PENDING (waits for the weight cache pull).
+With the fix (header as committed in 1737d867d7d). `TW1_MODEL_DET=1 BRINGUP_BATCH_MAX_SEQ=133120
+test_topk_k512_two_chunk.py::test_topk_k512_two_chunk_model`, through the resident runner (one load, 40 layers).
+Resident log `resident/logs/20261222-180830.run0.log`.
+
+- Run: one chunk at its position (OV-178), not a history built from 0.
+  - Fresh state of 133120 positions; the real previous chunk at 122880, then the chunk at 128000 (5120, ending at
+    133120); random ids (seed 0).
+  - Then another prompt's pair (seed 1), then the first pair again on the same load.
+  - Random ids, because the spec's prompt file has 56320 tokens, fewer than 133120. The reach depends on positions
+    only.
+- Reach, measured from the logged index top-k calls of one run (rows, score width, valid length):
+
+| rows | width | valid length | calls a run | |
+|---|---|---|---|---|
+| 160 | 66560 | 64000 | 3 | chunk at 122880: 125 chunks, no 2-chunk segment |
+| 160 | 66560 | 66560 | 3 | chunk at 128000: 130 chunks = 32 x 4 + 2, **case A** (layers 2 / 8 / 14) |
+| 160 | 133120 | 128000 / 133120 | 5 / 5 | 250 / 260 chunks: not 32m + 2 |
+| 160 | 16640 | 16000 / 16640 | 1 / 1 | 32 / 33 chunks: not 32m + 2 |
+
+  - The width is the private state's capacity (66560); a served slot's is 522240. The valid length decides the
+    chunk count, so the reach is the same.
+- Result: run 0 vs run 2 byte for byte.
+  - Both chunks' final hidden: max |diff| 0.0 / 0.0.
+  - Every layer's served rows of [122880, 133120): 48 state tensors, max |diff| 0.0.
+  - 0 bits differ.
+  - Metrics: tk2_model_case_a_calls 3, determinism_max_abs_diff_tw1 0.0, determinism_elements_differ_tw1 0.
+- 190 s for the three pairs, after a 116 s load.
 
 NON-MODEL CHANGE: tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h: upstream
 40d443f5bed1's wait (+3/-5, byte-identical to that commit), owner-requested; upstream commit on branch
 mvasilijevic/dsv41/dj-topk-tail-wait, not yet in main (results/NONMODEL_inventory.md).
+
+## Gate (rev C, c10u02, with the fix)
+
+`gate TW.1 --check`: PASS.
+- Op unit: tk2_calls_A / B 996 / 747, tk2_wrong 0 / 0, tk2_repeat_mismatches 0 / 0 (the same as STEP 2 on rev B).
+- Model determinism unit: determinism_max_abs_diff 0.0 (novel and code).

@@ -204,7 +204,7 @@ def test_topk_k512_two_chunk(mesh_device):
 # below INDEXER_BLOCK_SELECT_MIN: the plain top-k, a 2-chunk later segment (case A). Entered at its position as
 # tests/test_skip_positions.py's private entry does: a fresh state sized p + chunk (the history caches its zeros), the
 # real previous chunk [p - chunk, p) first (the window / engram carry), then the chunk; no golden (determinism only).
-# Twice on the same load (another prompt's pair between, warm): every chunk's final hidden and every layer's served
+# Random ids (seed 0; seed 1 for the other prompt). Twice on the same load (another prompt's pair between, warm): every chunk's final hidden and every layer's served
 # rows of [p - chunk, p + chunk) (the writes of both chunks), byte for byte. Every index top-k call's valid length is
 # logged (the wrapper is wrapped), so the reach is measured, not assumed.
 # Opt-in: TW1_MODEL_DET=1 (TW1_POS, default 128000; BATCH_POS_VARS sizes a batch's load, on the resident runner
@@ -260,7 +260,7 @@ def test_topk_k512_two_chunk_model(mesh_device, monkeypatch):
     from collections import Counter
 
     from models.demos.common.bringup.core import metrics
-    from models.demos.common.bringup.testing import b2b, batch
+    from models.demos.common.bringup.testing import batch
     from models.demos.common.bringup.testing.harness import spec
     from models.demos.common.bringup.testing.model_determinism import compare
     from models.demos.deepseek_v41_flash_d_p.tt import indexer as ix_mod
@@ -282,7 +282,13 @@ def test_topk_k512_two_chunk_model(mesh_device, monkeypatch):
 
     monkeypatch.setattr(ix_mod, "topk_large_indices", logged)
     final_norm = layers[-1] == s.num_layers - 1
-    toks = {wl: torch.tensor(b2b.ids(s, wl, p + chunk)) for wl in ("novel", "code")}
+    # random ids (as testing/profile.PositionGolden: the prompt files are shorter than p + chunk; determinism only, the
+    # reach depends on positions alone): "novel" seed 0, "code" (the other prompt between) seed 1
+    vocab = int(s.get("checkpoint.config.vocab_size", 32000) or 32000)
+    toks = {
+        wl: torch.randint(0, vocab, (p + chunk,), generator=torch.Generator().manual_seed(seed))
+        for seed, wl in enumerate(("novel", "code"))
+    }
     t0 = time.time()
     first = _pair(model, layers, toks["novel"], p, chunk, final_norm)
     seen = dict(reach)

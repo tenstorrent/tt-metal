@@ -1600,3 +1600,20 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   - The gate verdict is FAIL on engram_tail metrics only (value 0, limit 0.667 recorded). This is a shared-gate bug,
     DS41-612: core/gate.py:94 `_TEXT_TAG` matches `_tail...` as the text tag. It is not fixed here (shared code).
 - Gotcha: a metric name holding `_t<letter>` gets no limit when the run is text-tagged (`_tagentic_cc`).
+
+## TW.1 attempt 3 (fix, 2026-12-22, rev C c10u02): STEP 3, model-level determinism at case A
+- State on arrival: STEP 1 / 2 and upstream 40d443f5bed1's header wait were already committed (15359ade2ab, 1737d867d7d).
+  The tree diff was orchestrator ledger files only. The upstream object is not in this node's store, so byte-identity
+  was not re-checked here; it was checked on b09u08.
+- STEP 3 (OV-178): test_topk_k512_two_chunk_model, one chunk at 128000 (preceded by the real chunk at 122880) on a
+  fresh 133120 state. Run twice on one load, with another prompt between.
+  - Result: 0 bits differ over both final hiddens and 48 served state tensors.
+  - Case A was reached: 3 index top-k calls a run at valid length 66560 (130 chunks = 32 x 4 + 2, layers 2 / 8 / 14).
+- Test change: random ids (seeds 0 / 1) instead of b2b.ids. DS41-615: the novel prompt is 56320 tokens, and the first
+  submit asserted after the load. DS41-596: after the test edit, `resident yield` and then start again (one more
+  device open).
+- Per-chunk values: none touched; test only.
+- Re-run: `python -m models.demos.common.bringup.resident submit --spec $BRINGUP_SPEC --task TW.1 --cmd
+  "TW1_MODEL_DET=1 BRINGUP_BATCH_MAX_SEQ=133120 scripts/run_safe_pytest.sh --run-all --no-precompile
+  models/demos/deepseek_v41_flash_d_p/tests/test_topk_k512_two_chunk.py::test_topk_k512_two_chunk_model"`.
+- Gate: `gate TW.1 --check` (the model unit skips without TW1_MODEL_DET=1).
