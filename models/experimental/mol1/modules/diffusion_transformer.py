@@ -24,13 +24,42 @@ from models.tt_dit.layers.module import Module, ModuleList
 
 @dataclass(frozen=True)
 class TTProjectedPairBiases:
-    """Cached per-block projected pair biases ``[1, H, N, N]`` for ``TTDiffusionTransformer``."""
+    """Cached per-block projected pair biases ``[1, H, N, N]`` (or local ``[n_trunks, H, Q, K]``)."""
 
     blocks: tuple[ttnn.Tensor, ...]
 
     def deallocate(self) -> None:
         for t in self.blocks:
-            ttnn.deallocate(t)
+            try:
+                if t.is_allocated():
+                    ttnn.deallocate(t)
+            except Exception:
+                pass
+
+
+def _deallocate_nested(obj: Any) -> None:
+    if isinstance(obj, ttnn.Tensor):
+        try:
+            if obj.is_allocated():
+                ttnn.deallocate(obj)
+        except Exception:
+            pass
+    elif isinstance(obj, (tuple, list)):
+        for item in obj:
+            _deallocate_nested(item)
+    elif isinstance(obj, dict):
+        for item in obj.values():
+            _deallocate_nested(item)
+
+
+@dataclass(frozen=True)
+class TTAtomCondCache:
+    """Cached per-block AdaLN & output-gate tensors for constant atom conditioning ``s = c_l_combined``."""
+
+    blocks: tuple[tuple[dict[str, Any], tuple[tuple[ttnn.Tensor, ttnn.Tensor], ttnn.Tensor]], ...]
+
+    def deallocate(self) -> None:
+        _deallocate_nested(self.blocks)
 
 
 class TTDiffusionTransformerBlock(Module):
@@ -79,6 +108,14 @@ class TTDiffusionTransformerBlock(Module):
             high_precision=high_precision,
         )
 
+    def prepare_block_cond(
+        self, s: ttnn.Tensor
+    ) -> tuple[dict[str, Any], tuple[tuple[ttnn.Tensor, ttnn.Tensor], ttnn.Tensor]]:
+        """Precompute request-constant AdaLN & gate tensors for local attention + transition."""
+        attn_cond = self.attention_pair_bias.prepare_local_cond(s)
+        ff_cond = self.conditioned_transition_block.prepare_cond(s)
+        return attn_cond, ff_cond
+
     def forward(
         self,
         a: ttnn.Tensor,
@@ -90,7 +127,10 @@ class TTDiffusionTransformerBlock(Module):
         pair_bias: Optional[ttnn.Tensor] = None,
         n_valid: Optional[int] = None,
         local_cache: Optional[dict[str, Any]] = None,
+        block_cond: Optional[tuple[dict[str, Any], tuple[tuple[ttnn.Tensor, ttnn.Tensor], ttnn.Tensor]]] = None,
     ) -> ttnn.Tensor:
+        attn_cond = None if block_cond is None else block_cond[0]
+        ff_cond = None if block_cond is None else block_cond[1]
         attn_delta = self.attention_pair_bias(
             a,
             s=s,
@@ -100,11 +140,12 @@ class TTDiffusionTransformerBlock(Module):
             n_keys=n_keys,
             n_valid=n_valid,
             local_cache=local_cache,
+            precomputed_cond=attn_cond,
         )
         a_mid = ttnn.add(a, attn_delta)
         ttnn.deallocate(attn_delta)
 
-        ff_delta = self.conditioned_transition_block(a_mid, s)
+        ff_delta = self.conditioned_transition_block(a_mid, s, precomputed_cond=ff_cond)
         out = ttnn.add(a_mid, ff_delta)
         ttnn.deallocate(a_mid)
         ttnn.deallocate(ff_delta)
@@ -157,6 +198,22 @@ class TTDiffusionTransformer(Module):
         biases = tuple(block.attention_pair_bias.project_pair_bias(z) for block in self.blocks)
         return TTProjectedPairBiases(blocks=biases)
 
+    def prepare_local_pair_biases(
+        self,
+        z: ttnn.Tensor,
+        local_mask_bias_ttnn: ttnn.Tensor,
+    ) -> TTProjectedPairBiases:
+        """Project request-constant local pair tensor ``z`` + ``local_mask_bias`` once per block."""
+        biases = tuple(
+            block.attention_pair_bias.project_local_pair_bias(z, local_mask_bias_ttnn)
+            for block in self.blocks
+        )
+        return TTProjectedPairBiases(blocks=biases)
+
+    def prepare_atom_cond_cache(self, s: ttnn.Tensor) -> TTAtomCondCache:
+        """Precompute request-constant AdaLN & gate tensors across all local atom blocks."""
+        return TTAtomCondCache(blocks=tuple(block.prepare_block_cond(s) for block in self.blocks))
+
     def forward(
         self,
         a: ttnn.Tensor,
@@ -166,6 +223,7 @@ class TTDiffusionTransformer(Module):
         n_queries: Optional[int] = None,
         n_keys: Optional[int] = None,
         projected_pair_biases: Optional[TTProjectedPairBiases] = None,
+        atom_cond_cache: Optional[TTAtomCondCache] = None,
         n_valid: Optional[int] = None,
         local_cache: Optional[dict[str, Any]] = None,
     ) -> ttnn.Tensor:
@@ -174,11 +232,17 @@ class TTDiffusionTransformer(Module):
                 raise ValueError(
                     f"Expected {self.n_blocks} projected pair biases, got {len(projected_pair_biases.blocks)}"
                 )
+        if atom_cond_cache is not None:
+            if len(atom_cond_cache.blocks) != self.n_blocks:
+                raise ValueError(
+                    f"Expected {self.n_blocks} atom_cond_cache entries, got {len(atom_cond_cache.blocks)}"
+                )
 
         cur = a
         owns_cur = False
         for i, block in enumerate(self.blocks):
             pb = None if projected_pair_biases is None else projected_pair_biases.blocks[i]
+            bc = None if atom_cond_cache is None else atom_cond_cache.blocks[i]
             nxt = block(
                 cur,
                 s,
@@ -188,6 +252,7 @@ class TTDiffusionTransformer(Module):
                 pair_bias=pb,
                 n_valid=n_valid,
                 local_cache=local_cache,
+                block_cond=bc,
             )
             if owns_cur:
                 ttnn.deallocate(cur)

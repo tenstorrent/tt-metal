@@ -13,6 +13,7 @@ Every class here subclasses ``models.tt_dit.layers.module.Module`` so parent mod
 from __future__ import annotations
 
 import math
+import os
 from typing import Any, Optional
 
 import torch
@@ -31,6 +32,7 @@ from models.experimental.mol1.ops.attention import (
 )
 from models.experimental.mol1.ops.common import (
     TILE_SIZE,
+    _split_fp32_to_bf16_pair,
     get_compute_kernel_config,
     get_layernorm_compute_config,
     minimal_matmul_linear,
@@ -99,12 +101,36 @@ class MolLinear(Module):
             if self.has_bias
             else None
         )
+        self._w_split_cache: dict[int, tuple[ttnn.Tensor, ttnn.Tensor]] = {}
+        self.register_eviction_hook(self._clear_split_cache)
+
+    def _clear_split_cache(self) -> None:
+        release_device_cache(self._w_split_cache)
+
+    def _get_weight_split(self, w: ttnn.Tensor) -> Optional[tuple[ttnn.Tensor, ttnn.Tensor]]:
+        if (
+            self.dtype != ttnn.float32
+            or not self.use_fp32_split
+            or os.environ.get("MOL1_FP32_SPLIT", "0").strip() != "1"
+            or os.environ.get("MOL1_FP32_FAST_SPLIT", "1").strip() == "0"
+        ):
+            return None
+        key = id(w)
+        cached = self._w_split_cache.get(key)
+        if cached is not None:
+            return cached
+        if self._w_split_cache:
+            self._clear_split_cache()
+        pair = _split_fp32_to_bf16_pair(w)
+        self._w_split_cache[key] = pair
+        return pair
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "weight" in state:
             state["weight"] = state["weight"].detach().transpose(0, 1).contiguous()
         if "bias" in state and state["bias"] is not None:
             state["bias"] = state["bias"].detach().reshape(1, -1).contiguous()
+        self._clear_split_cache()
 
     def forward(
         self,
@@ -113,14 +139,16 @@ class MolLinear(Module):
         fused_activation=None,
     ) -> ttnn.Tensor:
         act = self.fused_activation if fused_activation is None else fused_activation
+        w = self.weight.data
         return minimal_matmul_linear(
             x,
-            self.weight.data,
+            w,
             bias=self.bias.data if self.bias is not None else None,
             device=self.mesh_device,
             compute_kernel_config=self.compute_config,
             fused_activation=act,
             use_fp32_split=self.use_fp32_split,
+            weight_split=self._get_weight_split(w),
         )
 
 
@@ -248,8 +276,31 @@ class MolAdaptiveLayerNorm(Module):
             high_precision=high_precision,
         )
 
-    def forward(self, a: ttnn.Tensor, s: ttnn.Tensor) -> ttnn.Tensor:
+    def prepare_cond(self, s: ttnn.Tensor) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Precompute constant ``(gate, shift)`` for a request-constant conditioning tensor ``s``."""
+        s_norm = self.layernorm_s(s)
+        gate = self.linear_s(s_norm)
+        shift = self.linear_nobias_s(s_norm)
+        ttnn.deallocate(s_norm)
+        return gate, shift
+
+    def forward(
+        self,
+        a: ttnn.Tensor,
+        s: Optional[ttnn.Tensor] = None,
+        *,
+        precomputed_cond: Optional[tuple[ttnn.Tensor, ttnn.Tensor]] = None,
+    ) -> ttnn.Tensor:
         a_norm = self.layernorm_a(a)
+        if precomputed_cond is not None:
+            gate, shift = precomputed_cond
+            scaled = ttnn.multiply(gate, a_norm)
+            ttnn.deallocate(a_norm)
+            out = ttnn.add(scaled, shift)
+            ttnn.deallocate(scaled)
+            return out
+
+        assert s is not None
         s_norm = self.layernorm_s(s)
         gate = self.linear_s(s_norm)
         shift = self.linear_nobias_s(s_norm)
@@ -494,8 +545,21 @@ class MolConditionedTransitionBlock(Module):
                 packed = torch.cat([w1, w2], dim=-1)
                 state["w_a12_swiglu"] = prepare_for_fused_swiglu(packed, ndev=1, gate_is_first=True)
 
-    def forward(self, a: ttnn.Tensor, s: ttnn.Tensor) -> ttnn.Tensor:
-        a_norm = self.adaln(a, s)
+    def prepare_cond(self, s: ttnn.Tensor) -> tuple[tuple[ttnn.Tensor, ttnn.Tensor], ttnn.Tensor]:
+        """Precompute constant ``((adaln_gate, adaln_shift), out_gate)`` for constant ``s``."""
+        adaln_cond = self.adaln.prepare_cond(s)
+        out_gate = self.linear_s(s)
+        return adaln_cond, out_gate
+
+    def forward(
+        self,
+        a: ttnn.Tensor,
+        s: Optional[ttnn.Tensor] = None,
+        *,
+        precomputed_cond: Optional[tuple[tuple[ttnn.Tensor, ttnn.Tensor], ttnn.Tensor]] = None,
+    ) -> ttnn.Tensor:
+        adaln_cond = None if precomputed_cond is None else precomputed_cond[0]
+        a_norm = self.adaln(a, s, precomputed_cond=adaln_cond)
         if self.use_fused_swiglu:
             b = ttnn.experimental.minimal_matmul(
                 a_norm,
@@ -517,6 +581,13 @@ class MolConditionedTransitionBlock(Module):
         proj = self.linear_nobias_b(b)
         ttnn.deallocate(b)
 
+        if precomputed_cond is not None:
+            gate = precomputed_cond[1]
+            out = ttnn.multiply(gate, proj)
+            ttnn.deallocate(proj)
+            return out
+
+        assert s is not None
         gate = self.linear_s(s)
         out = ttnn.multiply(gate, proj)
         ttnn.deallocate(gate)
@@ -1047,15 +1118,61 @@ class MolAttentionPairBias(Module):
         ttnn.deallocate(x_perm)
         return out
 
+    def project_local_pair_bias(
+        self,
+        z: ttnn.Tensor,
+        local_mask_bias_ttnn: ttnn.Tensor,
+    ) -> ttnn.Tensor:
+        """Precompute local windowed ``total_bias`` ``[n_trunks, H, n_queries, n_keys]``.
+
+        Combines ``layernorm_z(z) -> linear_nobias_z -> permute -> reshape + local_mask_bias_ttnn``
+        once across all 200 diffusion steps.
+        """
+        z_norm = self.layernorm_z(z)
+        bias_last = self.linear_nobias_z(z_norm)
+        ttnn.deallocate(z_norm)
+        b_rank = len(bias_last.shape)
+        b_perm = tuple(range(b_rank - 3)) + (b_rank - 1, b_rank - 3, b_rank - 2)
+        bias_tf = ttnn.permute(bias_last, b_perm, pad_value=0.0)
+        ttnn.deallocate(bias_last)
+
+        b_shape = tuple(int(d) for d in bias_tf.shape)
+        n_queries, n_keys = b_shape[-2], b_shape[-1]
+        h_b = b_shape[-3]
+        if len(b_shape) > 4:
+            bias_4d = ttnn.reshape(bias_tf, (-1, h_b, n_queries, n_keys))
+        else:
+            bias_4d = bias_tf
+        total_bias = ttnn.add(bias_4d, local_mask_bias_ttnn, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+        if bias_4d is not bias_tf:
+            ttnn.deallocate(bias_tf)
+        else:
+            ttnn.deallocate(bias_4d)
+        return total_bias
+
+    def prepare_local_cond(self, s: ttnn.Tensor) -> dict[str, Any]:
+        """Precompute constant AdaLN and output gate tensors for local attention with constant ``s``."""
+        assert self.has_s, "prepare_local_cond requires has_s=True"
+        ln_a_cond = self.layernorm_a.prepare_cond(s)
+        ln_kv_cond = self.layernorm_kv.prepare_cond(s) if self.cross_attention_mode else None
+        out_gate = self.linear_a_last(s)
+        return {
+            "ln_a_cond": ln_a_cond,
+            "ln_kv_cond": ln_kv_cond,
+            "out_gate": out_gate,
+        }
+
     def _forward_local(
         self,
         a: ttnn.Tensor,
         s: Optional[ttnn.Tensor],
-        z: ttnn.Tensor,
+        z: Optional[ttnn.Tensor],
         *,
         n_queries: int,
         n_keys: int,
         local_cache: Optional[dict[str, Any]] = None,
+        precomputed_total_bias: Optional[ttnn.Tensor] = None,
+        precomputed_cond: Optional[dict[str, Any]] = None,
     ) -> ttnn.Tensor:
         """Local 32x128 cross-attention path used by ``AtomTransformer``."""
         a_shape = tuple(int(d) for d in a.shape)
@@ -1066,22 +1183,33 @@ class MolAttentionPairBias(Module):
         #   a = layernorm_a(a, s)
         #   kv = layernorm_kv(a, s)  (receives the ALREADY-normalized a!)
         if self.has_s:
-            assert s is not None
-            a_norm = self.layernorm_a(a, s)
-            kv_norm = self.layernorm_kv(a_norm, s) if self.cross_attention_mode else a_norm
+            if precomputed_cond is not None:
+                a_norm = self.layernorm_a(a, s, precomputed_cond=precomputed_cond["ln_a_cond"])
+                kv_norm = (
+                    self.layernorm_kv(a_norm, s, precomputed_cond=precomputed_cond["ln_kv_cond"])
+                    if self.cross_attention_mode
+                    else a_norm
+                )
+            else:
+                assert s is not None
+                a_norm = self.layernorm_a(a, s)
+                kv_norm = self.layernorm_kv(a_norm, s) if self.cross_attention_mode else a_norm
         else:
             a_norm = self.layernorm_a(a)
             kv_norm = self.layernorm_kv(a_norm) if self.cross_attention_mode else a_norm
 
-        # Pair bias: z [..., n_trunks, n_queries, n_keys, c_z] -> [..., n_trunks, H, n_queries, n_keys]
-        z_norm = self.layernorm_z(z)
-        bias_last = self.linear_nobias_z(z_norm)
-        ttnn.deallocate(z_norm)
-        b_rank = len(bias_last.shape)
-        # Move H (dim -1) right after n_trunks (dim -4) -> bias_is_trunk_first=True
-        b_perm = tuple(range(b_rank - 3)) + (b_rank - 1, b_rank - 3, b_rank - 2)
-        bias_tf = ttnn.permute(bias_last, b_perm, pad_value=0.0)
-        ttnn.deallocate(bias_last)
+        # Pair bias: either precomputed total_bias [n_trunks, H, 32, 128] or projected on the fly from z
+        bias_tf = None
+        if precomputed_total_bias is None:
+            assert z is not None, "Local attention requires z or precomputed_total_bias."
+            z_norm = self.layernorm_z(z)
+            bias_last = self.linear_nobias_z(z_norm)
+            ttnn.deallocate(z_norm)
+            b_rank = len(bias_last.shape)
+            # Move H (dim -1) right after n_trunks (dim -4) -> bias_is_trunk_first=True
+            b_perm = tuple(range(b_rank - 3)) + (b_rank - 1, b_rank - 3, b_rank - 2)
+            bias_tf = ttnn.permute(bias_last, b_perm, pad_value=0.0)
+            ttnn.deallocate(bias_last)
 
         # Q, K, V projections
         q_proj = self.linear_q(a_norm)
@@ -1111,11 +1239,13 @@ class MolAttentionPairBias(Module):
             k_trunk_idx_ttnn=k_idx_tt,
             local_mask_bias_ttnn=l_mask_tt,
             bias_is_trunk_first=True,
+            precomputed_total_bias=precomputed_total_bias,
         )
         ttnn.deallocate(q_h)
         ttnn.deallocate(k_h)
         ttnn.deallocate(v_h)
-        ttnn.deallocate(bias_tf)
+        if bias_tf is not None:
+            ttnn.deallocate(bias_tf)
 
         o_flat = self._merge_heads_atom(attn_h, lead_dims, n_atom)
         ttnn.deallocate(attn_h)
@@ -1131,12 +1261,18 @@ class MolAttentionPairBias(Module):
         ttnn.deallocate(o_gated)
 
         if self.has_s:
-            assert s is not None
-            out_gate = self.linear_a_last(s)
-            out_final = ttnn.multiply(out_gate, out)
-            ttnn.deallocate(out_gate)
-            ttnn.deallocate(out)
-            out = out_final
+            if precomputed_cond is not None:
+                out_gate = precomputed_cond["out_gate"]
+                out_final = ttnn.multiply(out_gate, out)
+                ttnn.deallocate(out)
+                out = out_final
+            else:
+                assert s is not None
+                out_gate = self.linear_a_last(s)
+                out_final = ttnn.multiply(out_gate, out)
+                ttnn.deallocate(out_gate)
+                ttnn.deallocate(out)
+                out = out_final
         return out
 
     def forward(
@@ -1150,9 +1286,12 @@ class MolAttentionPairBias(Module):
         n_keys: Optional[int] = None,
         n_valid: Optional[int] = None,
         local_cache: Optional[dict[str, Any]] = None,
+        precomputed_cond: Optional[dict[str, Any]] = None,
     ) -> ttnn.Tensor:
         if n_queries is not None and n_keys is not None:
-            assert z is not None, "Local attention requires trunked pair tensor z."
+            assert z is not None or pair_bias is not None, (
+                "Local attention requires trunked pair tensor z or precomputed pair_bias."
+            )
             return self._forward_local(
                 a,
                 s,
@@ -1160,6 +1299,8 @@ class MolAttentionPairBias(Module):
                 n_queries=n_queries,
                 n_keys=n_keys,
                 local_cache=local_cache,
+                precomputed_total_bias=pair_bias,
+                precomputed_cond=precomputed_cond,
             )
         return self._get_global_op()(
             a,

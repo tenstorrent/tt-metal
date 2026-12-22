@@ -331,54 +331,23 @@ class TTDiffusionConditioning(Module):
         ttnn.deallocate(noise_proj_rm)
         return noise_exp
 
-    def forward(
+    def prepare_single_cache(
         self,
-        t_hat_noise_level: ttnn.Tensor,
-        relp_feature: Optional[ttnn.Tensor],
         s_inputs: ttnn.Tensor,
         s_trunk: ttnn.Tensor,
-        z_trunk: Optional[ttnn.Tensor],
-        pair_z: Optional[ttnn.Tensor] = None,
+        *,
         use_conditioning: bool = True,
-        row_chunk_size: Optional[int] = None,
-    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Run DiffusionConditioning (AF3 Algorithm 21).
+    ) -> ttnn.Tensor:
+        """Precompute request-constant ``linear_no_bias_s(layernorm_s(cat([s_trunk, s_inputs])))``.
 
-        Args:
-            t_hat_noise_level: ``[..., N_sample]`` noise level tensor.
-            relp_feature: ``[..., N, N, 139]`` relative position features (required if ``pair_z is None``).
-            s_inputs: ``[..., N, c_s_inputs]`` single input embeddings (width 449).
-            s_trunk: ``[..., N, c_s]`` single trunk embeddings (width 384).
-            z_trunk: ``[..., N, N, c_z]`` pair trunk embeddings (required if ``pair_z is None``).
-            pair_z: Optional precomputed ``[..., N, N, c_z]`` from ``prepare_cache``.
-            use_conditioning: When ``False`` and ``pair_z is None``, zeros ``s_trunk`` and ``z_trunk``
-                (matches upstream ``mol/model/modules/diffusion.py:193-201``).
-            row_chunk_size: Optional row chunk size forwarded to ``prepare_cache`` when ``pair_z is None``.
-
-        Returns:
-            Tuple ``(single_s, pair_z)``:
-              - ``single_s``: ``[..., N_sample, N, c_s]``
-              - ``pair_z``: ``[..., N, N, c_z]``
+        Returns ``[..., 1, N, c_s]`` in TILE_LAYOUT ready for broadcast add with noise conditioning.
         """
         s_trunk_eff = s_trunk
         owns_s_trunk_eff = False
+        if not use_conditioning:
+            s_trunk_eff = ttnn.zeros_like(s_trunk)
+            owns_s_trunk_eff = True
 
-        if pair_z is None:
-            if relp_feature is None or z_trunk is None:
-                raise ValueError("relp_feature and z_trunk must be provided when pair_z is None")
-            z_trunk_eff = z_trunk
-            owns_z_trunk_eff = False
-            if not use_conditioning:
-                s_trunk_eff = ttnn.zeros_like(s_trunk)
-                owns_s_trunk_eff = True
-                z_trunk_eff = ttnn.zeros_like(z_trunk)
-                owns_z_trunk_eff = True
-            pair_z = self.prepare_cache(relp_feature, z_trunk_eff, row_chunk_size=row_chunk_size)
-            if owns_z_trunk_eff:
-                ttnn.deallocate(z_trunk_eff)
-
-        # Single conditioning: concat([s_trunk, s_inputs], dim=-1) -> [..., N, 833].
-        # s_inputs has non-32-aligned width 449, so concat in ROW_MAJOR_LAYOUT then convert to TILE_LAYOUT.
         s_trunk_cast, owns_s_trunk_cast = self._cast_to_dtype(s_trunk_eff)
         s_inputs_cast, owns_s_inputs_cast = self._cast_to_dtype(s_inputs)
 
@@ -417,19 +386,80 @@ class TTDiffusionConditioning(Module):
         single_proj = self.linear_no_bias_s(single_norm)  # [..., N, c_s]
         ttnn.deallocate(single_norm)
 
-        # Unsqueeze dim=-3 -> [..., 1, N, c_s] (outer dim before tile dims, stays TILE_LAYOUT).
         s_shape = tuple(int(d) for d in single_proj.shape)
         s_lead = s_shape[:-2]
         n_tokens = s_shape[-2]
         single_exp = ttnn.reshape(single_proj, (*s_lead, 1, n_tokens, self.c_s))
+        safe_deallocate(single_proj, single_exp)
+        return single_exp
+
+    def forward(
+        self,
+        t_hat_noise_level: ttnn.Tensor,
+        relp_feature: Optional[ttnn.Tensor],
+        s_inputs: ttnn.Tensor,
+        s_trunk: ttnn.Tensor,
+        z_trunk: Optional[ttnn.Tensor],
+        pair_z: Optional[ttnn.Tensor] = None,
+        single_proj: Optional[ttnn.Tensor] = None,
+        use_conditioning: bool = True,
+        row_chunk_size: Optional[int] = None,
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Run DiffusionConditioning (AF3 Algorithm 21).
+
+        Args:
+            t_hat_noise_level: ``[..., N_sample]`` noise level tensor.
+            relp_feature: ``[..., N, N, 139]`` relative position features (required if ``pair_z is None``).
+            s_inputs: ``[..., N, c_s_inputs]`` single input embeddings (width 449).
+            s_trunk: ``[..., N, c_s]`` single trunk embeddings (width 384).
+            z_trunk: ``[..., N, N, c_z]`` pair trunk embeddings (required if ``pair_z is None``).
+            pair_z: Optional precomputed ``[..., N, N, c_z]`` from ``prepare_cache``.
+            single_proj: Optional precomputed ``[..., N, c_s]`` or ``[..., 1, N, c_s]`` from
+                ``prepare_single_cache`` (constant across all 200 denoising steps).
+            use_conditioning: When ``False`` and ``pair_z is None``, zeros ``s_trunk`` and ``z_trunk``
+                (matches upstream ``mol/model/modules/diffusion.py:193-201``).
+            row_chunk_size: Optional row chunk size forwarded to ``prepare_cache`` when ``pair_z is None``.
+
+        Returns:
+            Tuple ``(single_s, pair_z)``:
+              - ``single_s``: ``[..., N_sample, N, c_s]``
+              - ``pair_z``: ``[..., N, N, c_z]``
+        """
+        use_cond_eff = True
+        if pair_z is None:
+            if relp_feature is None or z_trunk is None:
+                raise ValueError("relp_feature and z_trunk must be provided when pair_z is None")
+            z_trunk_eff = z_trunk
+            owns_z_trunk_eff = False
+            if not use_conditioning:
+                use_cond_eff = False
+                z_trunk_eff = ttnn.zeros_like(z_trunk)
+                owns_z_trunk_eff = True
+            pair_z = self.prepare_cache(relp_feature, z_trunk_eff, row_chunk_size=row_chunk_size)
+            if owns_z_trunk_eff:
+                ttnn.deallocate(z_trunk_eff)
+
+        # Single conditioning: [..., 1, N, c_s] (cached across all 200 steps when provided)
+        owns_single_exp = False
+        if single_proj is not None:
+            sp_shape = tuple(int(d) for d in single_proj.shape)
+            if len(sp_shape) == len(s_inputs.shape):
+                single_exp = ttnn.reshape(single_proj, (*sp_shape[:-2], 1, sp_shape[-2], self.c_s))
+            else:
+                single_exp = single_proj
+        else:
+            single_exp = self.prepare_single_cache(s_inputs, s_trunk, use_conditioning=use_cond_eff)
+            owns_single_exp = True
 
         # Noise conditioning: [..., N_sample, 1, c_s]
         noise_exp = self._compute_noise_conditioning(t_hat_noise_level)
 
         # Broadcast add -> [..., N_sample, N, c_s]
         single_s = ttnn.add(single_exp, noise_exp)
-        safe_deallocate(single_exp, single_proj)
-        ttnn.deallocate(single_proj)
+        if owns_single_exp:
+            ttnn.deallocate(single_exp)
+        elif single_exp is not single_proj:
+            safe_deallocate(single_exp, single_proj)
         ttnn.deallocate(noise_exp)
 
         t1 = self.transition_s1(single_s)
