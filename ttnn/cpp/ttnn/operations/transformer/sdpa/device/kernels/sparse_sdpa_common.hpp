@@ -96,6 +96,12 @@ constexpr uint32_t packed_kv_payload_bytes(uint32_t k_dim, uint32_t latent_width
     return latent_width + scaled_kv_scale_bytes(latent_width) + (k_dim - latent_width) * sizeof(uint16_t);
 }
 
+namespace bfp4 {
+constexpr uint32_t EXP_BYTES = 32;
+constexpr uint32_t DATA_BYTES = 256;
+constexpr uint32_t ROW_BYTES = 2 * EXP_BYTES + DATA_BYTES;
+}  // namespace bfp4
+
 // Reader -> writer dual-NoC gather request. scale_dst_l1 is used only by a scaled-KV request.
 namespace gather_request {
 enum Kind : uint32_t { K, LAST_K, Q, EMPTY_HEAD };
@@ -105,6 +111,7 @@ struct Message {
     uint32_t dst_l1 = 0;
     uint32_t split = 0;
     uint32_t scale_dst_l1 = 0;
+    uint32_t packed_chunk = 0;
 };
 constexpr uint32_t PAGE_BYTES = align_cb_page(sizeof(Message));
 }  // namespace gather_request
@@ -116,6 +123,7 @@ constexpr uint32_t VALID_KEYS = 1;
 constexpr uint32_t CHUNK_BASE = 2;  // first (token-global) chunk index of the segment
 constexpr uint32_t SEG_KIND = 3;    // seg_kind::*
 constexpr uint32_t WORD_COUNT = 4;
+constexpr uint32_t HISTORY_BEGIN = WORD_COUNT;  // extra word for ROW_BFP4 only, in token-global chunks
 constexpr uint32_t PAGE_BYTES = align_cb_page(WORD_COUNT * sizeof(uint32_t));
 }  // namespace control_message
 

@@ -141,10 +141,12 @@ void kernel_main() {
     constexpr uint32_t k_row_bytes = k_dim * kv_elem_bytes;
     constexpr uint32_t latent_row_bytes = vDHt * tt::constants::TILE_WIDTH;
     const auto kv = TensorAccessor(kv_args, kv_addr);
-    const auto history =
-        window_rows == 0
-            ? kv
-            : TensorAccessor(kv_args, get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::HISTORY_ADDRESS));
+    const auto history = window_rows == 0
+                             ? kv
+                             : TensorAccessor(
+                                   kv_args,
+                                   get_common_arg_val<uint32_t>(sparse_sdpa::writer_common_arg::HISTORY_ADDRESS),
+                                   packed_row_bytes);
     // Q: rows [16, 32) of each 32-head block, on this NoC, into the block the reader reserved.
     constexpr uint32_t q_elem_bytes = get_compile_time_arg_val(sparse_sdpa::writer_ct_arg::Q_ELEM_BYTES);
     constexpr uint32_t q_row_bytes = k_dim * q_elem_bytes;
@@ -259,7 +261,11 @@ void kernel_main() {
             const uint32_t base = request->base;
             const uint32_t dst_l1 = request->dst_l1;
             const uint32_t split = request->split;
+#ifdef SPARSE_SDPA_ROW_BFP4
+            const bool packed = request->packed_chunk;
+#else
             const uint32_t scale_dst_l1 = scaled_kv ? request->scale_dst_l1 : 0;
+#endif
             kreq_cb.pop_front(1);
             if (kind == gather::Q) {
                 const UnicastEndpoint local_l1;
@@ -273,6 +279,10 @@ void kernel_main() {
                 }
                 noc.async_read_barrier();
             } else {
+#ifdef SPARSE_SDPA_ROW_BFP4
+                sparse_sdpa::bfp4::gather<staging, window_rows>(
+                    kv, history, stage, dst_l1, idx_ptr + base, 0, split, packed);
+#else
                 sparse_sdpa::gather_rows<
                     staging,
                     block_cyclic,
@@ -285,6 +295,7 @@ void kernel_main() {
                     scaled_kv ? latent_row_bytes : 0,
                     window_rows>(
                     noc, kv, history, stage, dst_l1, idx_ptr, base, 0, split, kv_batch_page_offset, scale_dst_l1);
+#endif
             }
             kack_cb.reserve_back(1);
             kack_cb.push_back(1);
