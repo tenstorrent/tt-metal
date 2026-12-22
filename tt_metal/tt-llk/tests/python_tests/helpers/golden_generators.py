@@ -5332,6 +5332,8 @@ class ReduceGolden:
             return _bfp8b_to_float16b(operand)
         if fmt.is_mx_format():
             return quantize_mx_tensor_chunked(operand, fmt)
+        if fmt == DataFormat.Float32:
+            return truncate_to_tf32(to_tensor(operand, data_format))
         return to_tensor(operand, data_format)
 
     def __call__(
