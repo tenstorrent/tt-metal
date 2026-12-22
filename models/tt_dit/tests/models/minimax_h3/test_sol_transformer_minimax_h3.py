@@ -242,9 +242,8 @@ def test_sol_transformer_block_vs_torch_ref(
             rope_cos=tt_rope_cos,
             rope_sin=tt_rope_sin,
         )
-        host = _compose_2d(mesh_device, out, sp_axis, tp_axis, seq_len)
-        ttnn.deallocate(out)
-        return host
+        # Note: static-length MiniMaxH3TransformerBlock returns a persistent CCL ping-pong buffer; do not deallocate it.
+        return _compose_2d(mesh_device, out, sp_axis, tp_axis, seq_len)
 
     dense_block = MiniMaxH3TransformerBlock(**fixture.block_kwargs)
     dense_block.load_torch_state_dict(fixture.torch_model.state_dict())
@@ -765,25 +764,23 @@ def test_sol_transformer_block_prod_timing(
                 assert density is not None and 0.0 < density <= 1.0, f"[{clip}] {mode_name}: invalid density {density}"
                 local_probe = local_device_to_torch(probe_out).float()
                 assert torch.isfinite(local_probe).all(), f"[{clip}] {mode_name}: non-finite output"
-                ttnn.deallocate(probe_out)
                 tt_block.attn.sol_state.release()
                 # Restore non-diagnostic config for the timed loop.
                 tt_block.attn.sol_config = sol_cfg
 
             # 1 warm-up iteration (compiles / populates program cache).
+            # Static-length MiniMaxH3TransformerBlock returns a persistent CCL ping-pong buffer; never deallocate it.
             warm_out = forward_once()
             ttnn.synchronize_device(mesh_device)
             if sol_cfg is None:
                 local_dense = local_device_to_torch(warm_out).float()
                 assert torch.isfinite(local_dense).all(), f"[{clip}] dense: non-finite output"
-            ttnn.deallocate(warm_out)
             ttnn.synchronize_device(mesh_device)
 
             # 5 timed iterations bracketed by synchronize_device.
             t0 = time.perf_counter()
             for _ in range(TIMING_REPEATS):
-                out = forward_once()
-                ttnn.deallocate(out)
+                forward_once()
             ttnn.synchronize_device(mesh_device)
             block_ms = (time.perf_counter() - t0) / TIMING_REPEATS * 1000.0
         finally:
