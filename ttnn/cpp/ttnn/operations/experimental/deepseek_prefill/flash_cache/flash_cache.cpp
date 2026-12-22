@@ -28,6 +28,7 @@ struct FlashProgram {
     uint32_t scratch;
     uint32_t result;
     bool single_core = false;
+    bool preserve_sharding = false;
 };
 
 struct FlashBuffers {
@@ -88,6 +89,16 @@ struct FlashDeviceOperation {
 
     static TensorSpec compute_output_specs(const FlashProgram& spec, const FlashBuffers& buffers) {
         return buffers.tensors[spec.result].tensor_spec();
+    }
+
+    static std::vector<TensorTopology> compute_output_topologies(
+        const FlashProgram& spec, const FlashBuffers& buffers) {
+        // The active shard aliases its output. Default placement inference drops
+        // the second axis when both axes shard the same sequence dimension.
+        if (spec.preserve_sharding) {
+            return {buffers.tensors[spec.result].tensor_topology()};
+        }
+        return {};
     }
 
     static Tensor create_output_tensors(const FlashProgram& spec, const FlashBuffers& buffers) {
@@ -187,7 +198,13 @@ Tensor stage_flash_history(
     check(storage, bf16, {slots, 1, stride, width});
     check(prefix, u32, {1, 1, 1, 1});
     return run(
-        {"history.cpp", {slots, capacity, 2 * width}, 16448, 3}, record, {record, values, storage, shard, prefix});
+        {.kernel = "history.cpp",
+         .constants = {slots, capacity, 2 * width},
+         .scratch = 16448,
+         .result = 3,
+         .preserve_sharding = true},
+        record,
+        {record, values, storage, shard, prefix});
 }
 
 Tensor compose_flash_indices(
