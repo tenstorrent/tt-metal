@@ -2,11 +2,12 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """GLM-5.4 media splice on device: the first rank's runtime (layer 0 of the tier-1 reduced stack, random weights) takes
-the request's second and third chunks, with two images of random bf16 rows stored as the media module stores them
-(glm53_flash/multimodal/format.py; the module's encode against the tower is test_glm54_media.py's). One image straddles
-the two SP chips' halves of the second chunk, the other crosses into the third, so two forwards splice it. The hidden
-state the layers get must equal the host embedding with the image rows written over the image positions (HF's
-masked_scatter), bit for bit, and serving must compile no program that compile() did not."""
+a request's three chunks, with three images of random bf16 rows stored as the media module stores them
+(glm53_flash/multimodal/format.py; the module's encode against the tower is test_glm54_media.py's). One image starts at
+position 0, one straddles the two SP chips' halves of the second chunk, and the last crosses into the third, so two
+forwards splice it; the request ends with it, so the third chunk is partial. The hidden state the layers get must equal
+the host embedding with the image rows written over the image positions (HF's masked_scatter), bit for bit, and serving
+must compile no program that compile() did not."""
 
 import numpy as np
 import pytest
@@ -37,8 +38,9 @@ SP = 2
 CHUNK = PREFILL_CHUNK_TOKENS_PER_CHIP * SP
 SEQ = 32 * CHUNK  # a multiple of the chunk and of 8192 (KV slots start on DRAM bank 0)
 FORMAT = MlaKvCacheFormat.SCALED_FP8
-KEYS = (bytes([1]) * 32, bytes([2]) * 32)
+KEYS = tuple(bytes([k]) * 32 for k in (1, 2, 3))
 N = 256  # image tokens: a 448x448 image's
+END = 2 * CHUNK + N // 2
 
 
 class _Store:
@@ -135,10 +137,12 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
     programs = mesh_device.num_program_cache_entries()
 
     refs = [
-        MediaRef(0, CHUNK + CHUNK // SP - N // 2, CHUNK + CHUNK // SP + N // 2, KEYS[0]),
-        MediaRef(0, 2 * CHUNK - N // 2, 2 * CHUNK + N // 2, KEYS[1]),
+        MediaRef(0, 0, N, KEYS[0]),
+        MediaRef(0, CHUNK + CHUNK // SP - N // 2, CHUNK + CHUNK // SP + N // 2, KEYS[1]),
+        MediaRef(0, 2 * CHUNK - N // 2, 2 * CHUNK + N // 2, KEYS[2]),
     ]
     ids = torch.randint(0, IMAGE_TOKEN_ID, (3 * CHUNK,), generator=torch.Generator().manual_seed(0))
+    ids[END:] = 0
     want = state_dict["embed_weight"][ids].float()
     for ref in refs:
         ids[ref.start_pos : ref.end_pos] = IMAGE_TOKEN_ID
@@ -156,17 +160,19 @@ def test_glm54_splices_the_towers_rows(mesh_device, device_params, monkeypatch):
 
     monkeypatch.setattr(TtPrefillTransformer, "forward", tap)
     try:
-        for start in (CHUNK, 2 * CHUNK):
-            end = start + CHUNK
+        for start in (0, CHUNK, 2 * CHUNK):
+            end = min(start + CHUNK, END)
             chunk_refs = [r for r in refs if r.start_pos < end and r.end_pos > start]
-            rt.prefill_chunk(rt.make_chunk_input(ids[start:end].tolist()), caches, 0, start, end, media_refs=chunk_refs)
+            chunk_ids = ids[start : start + CHUNK].tolist()
+            rt.prefill_chunk(rt.make_chunk_input(chunk_ids), caches, 0, start, end, media_refs=chunk_refs)
         ttnn.synchronize_device(mesh_device)
         served = mesh_device.num_program_cache_entries()
     finally:
         rt.release_trace()
         rt.model.release_sub_device_managers()
 
-    assert len(got) == 2
-    assert torch.equal(got[0], want[CHUNK : 2 * CHUNK]), "first forward: both images, the second's head"
-    assert torch.equal(got[1], want[2 * CHUNK :]), "second forward: the second image's tail"
+    assert len(got) == 3
+    assert torch.equal(got[0], want[:CHUNK]), "first chunk: the image at position 0"
+    assert torch.equal(got[1], want[CHUNK : 2 * CHUNK]), "second chunk: the straddling image, the last image's head"
+    assert torch.equal(got[2], want[2 * CHUNK :]), "partial last chunk: the last image's tail, then pad"
     assert served == programs, "serving compiled a program that compile() did not"
