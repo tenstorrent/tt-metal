@@ -547,6 +547,41 @@ def test_running_every_tile_at_once_matches_a_tile_at_a_time(
     assert torch.equal(batched, run())
 
 
+@pytest.mark.parametrize("depth", [1, 2])
+@pytest.mark.parametrize("pool_type", [ReducePool.Sum, ReducePool.Max], ids=str)
+@pytest.mark.parametrize(
+    "reduce_dim",
+    [ReduceDimension.Column, ReduceDimension.Row, ReduceDimension.Scalar],
+    ids=str,
+)
+def test_reducing_every_tile_at_once_matches_a_tile_at_a_time(
+    monkeypatch, reduce_dim, pool_type, depth
+):
+    generator = torch.Generator().manual_seed(31)
+    data = (torch.rand(4 * MAX_TILE_ELEMENTS, generator=generator) * 8 - 4).to(
+        torch.bfloat16
+    )
+    golden = get_golden(ReduceSpec(reduce_dim, pool_type, MathFidelity.HiFi4), QUASAR)
+
+    def run():
+        return golden.run(
+            [data, torch.ones(MAX_TILE_ELEMENTS, dtype=torch.bfloat16)],
+            DataFormat.Float16_b,
+            DataFormat.Float16_b,
+            layout=FoldLayout(depth),
+        )
+
+    batched = run()
+    monkeypatch.setattr(
+        Golden,
+        "tile_groups",
+        staticmethod(
+            lambda cfg, independent=True: [(t,) for t in range(cfg.output_tiles)]
+        ),
+    )
+    assert torch.equal(batched, run())
+
+
 def _int8_config(golden, layout=None):
     _, cfg = golden._make_config(
         DataFormat.Int8,
