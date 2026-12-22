@@ -164,6 +164,10 @@ struct ProgramIo {
     // depths count tiles of that shape.
     std::uint32_t in_tile_rows = TILE_DIM;
     std::uint32_t out_tile_rows = TILE_DIM;
+    // Quasar SFPU pipeline: the compute kernel's SFPU thread, not its unpack / pack thread, consumes in<i> (bit i) and
+    // produces out0.
+    std::uint32_t sfpu_in_mask = 0;
+    bool sfpu_out = false;
 };
 
 // Builds and runs one program, returns one tile stream per output DFB.
@@ -219,7 +223,17 @@ inline std::vector<Tiles> run_program(distributed::MeshDevice& mesh_device, cons
     std::vector<DataflowBufferSpec> dfbs;
     std::vector<KernelSpecName> names;
     ComputeHardwareConfig hw{.enable_32_bit_dest = io.fp32_dest, .double_buffer_dest = !io.full_sync};
+    if (io.sfpu_in_mask != 0 || io.sfpu_out) {
+        hw.config_2xx = ComputeHardwareConfig::Compute2XXConfig{};
+        if (io.sfpu_out) {
+            hw.config_2xx->sfpu_pipeline_produced_dfbs.push_back(DFBSpecName{"out0"});
+        }
+    }
     for (std::size_t i = 0; i < io.inputs.size(); ++i) {
+        if ((io.sfpu_in_mask >> i) & 1) {
+            hw.config_2xx->sfpu_pipeline_consumed_dfbs.push_back(DFBSpecName{"in" + std::to_string(i)});
+            continue;  // the unpack thread never unpacks it: no unpack mode
+        }
         // A Float32 DFB at a 32-bit Dest must name its unpack mode: the 2.0 copy unpacks it to Dest (COPY<Src>), an
         // FPU operand (in_formats) to Src.
         if (in_format(i) == tt::DataFormat::Float32 && !io.lta) {
