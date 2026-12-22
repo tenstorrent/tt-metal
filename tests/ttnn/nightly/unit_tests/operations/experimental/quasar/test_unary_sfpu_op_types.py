@@ -78,6 +78,8 @@ def _run_on(device, route, run):
     defines = (pathlib.Path(computes[0]) / "defines_generated.h").read_text()
     ran = "SrcS" if "#define SFPU_ROUTE_SRCS" in defines else "Dest"
     assert ran == route, f"the op ran on the {ran} route, the test expects {route}"
+    if route == "Dest":
+        assert "SfpuOp<" in defines, "the Dest chain fell back to legacy *_tile calls"
     return result
 
 

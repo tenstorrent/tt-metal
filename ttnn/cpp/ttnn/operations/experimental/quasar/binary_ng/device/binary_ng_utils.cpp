@@ -930,7 +930,10 @@ NativeConfig resolve_native_config(const NativeTuning& tuning, NativeMoves moves
         config.reader_threads < kNativeUserDmCores ? kNativeUserDmCores - config.reader_threads : 1u;
     config.writer_threads =
         moves.output ? tuning.writer_threads.env.value_or(std::min(config.compute_threads, writer_room)) : 1u;
-    config.dm_batch = tuning.dm_batch.env.value_or(max_batch);
+    // SrcS holds no tile in DST, so its DM batch keeps the SFPU kernel's size, not the one-slot DST budget.
+    const uint32_t default_dm_batch =
+        moves.srcs ? native_max_tiles_per_cycle(kNativeSfpuDstSlots, moves.dst_32bit) : max_batch;
+    config.dm_batch = tuning.dm_batch.env.value_or(default_dm_batch);
     // A compute thread beside more reader or writer threads owns several tile counters of that ring, and a
     // batch reads or fills one counter, not the thread's own tile sequence. So the rule batches only where
     // each compute thread owns one counter of each ring. On SrcS the batch is 1, whatever is set.
