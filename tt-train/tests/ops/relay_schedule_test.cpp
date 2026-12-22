@@ -84,25 +84,30 @@ TEST(RelayScheduleTest, CausalVisitsEveryPairOnceWithSwitchesAndNeighbors) {
 TEST(RelayScheduleTest, FullVisitsEveryPairOnceOnFoldedRing) {
     for (uint32_t C = 3U; C <= kMaxCores; ++C) {
         const RelaySchedule s(C, RelayScheduleMode::Full);
+        ASSERT_EQ(s.T(), C);
+        ASSERT_EQ(s.last_step(), C - 1U);
         std::vector<uint32_t> visits((C + 1U) * (C + 1U), 0U);
         for (uint32_t c = 1U; c <= C; ++c) {
-            ASSERT_EQ(s.next_neighbor(s.prev_neighbor(c)), c);
-            ASSERT_EQ(s.prev_neighbor(s.next_neighbor(c)), c);
+            const uint32_t k = s.snake_index_of(c);
+            ASSERT_LT(k, C);
+            ASSERT_EQ(s.snake_core_at(k), c);
+            ASSERT_EQ(s.prev_neighbor(c), c == 1U ? C : c - 1U);
+            ASSERT_EQ(s.next_neighbor(c), c == C ? 1U : c + 1U);
+            const uint32_t next_k = s.snake_index_of(s.next_neighbor(c));
+            const int distance = std::abs(static_cast<int>(next_k) - static_cast<int>(k));
+            ASSERT_TRUE(distance == 1 || distance == 2);
         }
         for (uint32_t t = 0U; t <= s.last_step(); ++t) {
             std::set<uint32_t> rows;
             for (uint32_t c = 1U; c <= C; ++c) {
                 const auto [i, j] = s.pair(c, t);
                 ASSERT_TRUE(j == c && i >= 1U && i <= C && !s.is_later_streak_start(i, t));
+                ASSERT_EQ(s.column_at(i, t), j);
+                ASSERT_FALSE(s.is_masked_diagonal({i, j}));
                 ASSERT_EQ(s.producer(c, t), t == 0U ? c : s.prev_neighbor(c));
+                ASSERT_EQ(s.next_consumer(i, t), t == s.last_step() ? kNoCore : s.next_neighbor(c));
                 rows.insert(i);
                 ++visits[i * (C + 1U) + j];
-                if (const uint32_t next = s.next_consumer(i, t); next != kNoCore) {
-                    ASSERT_EQ(next, s.next_neighbor(c));
-                    const int d =
-                        std::abs(static_cast<int>(s.snake_index_of(next)) - static_cast<int>(s.snake_index_of(c)));
-                    ASSERT_TRUE(d == 1 || d == 2);
-                }
             }
             ASSERT_EQ(rows.size(), C);
         }

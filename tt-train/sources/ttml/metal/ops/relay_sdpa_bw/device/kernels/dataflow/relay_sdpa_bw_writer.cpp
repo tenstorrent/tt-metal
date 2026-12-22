@@ -63,7 +63,9 @@ void init_constant_tiles() {
     zero_statistic_tiles(cb_seed_lo);
     zero_statistic_tiles(cb_neg_d_lo);
     cb_reserve_back(cb_mask, onetile);
-    relay_dataflow::fill_transposed_causal_mask_tile(get_write_ptr(cb_mask));
+    if constexpr (!kSched.full()) {
+        relay_dataflow::fill_transposed_causal_mask_tile(get_write_ptr(cb_mask));
+    }
     noc_async_read_barrier();
     cb_push_back(cb_mask, onetile);
 }

@@ -68,7 +68,6 @@ constexpr uint32_t kSeed = 42U;
 constexpr double kMaxRel = 5e-3;
 constexpr double kRelL2 = 5e-3;
 constexpr double kVsSdpaBw = 1.25;
-constexpr double kLongSeqFiniteBar = 0.1;
 constexpr std::array<const char*, 3> kGradNames{"dQ", "dK", "dV"};
 
 struct RelayShape {
@@ -286,7 +285,7 @@ void relay_expect_no_worse_than_sdpa_bw(
     }
 }
 
-enum class RelayBar { Fp64, Fp64AndSdpaBw, SdpaBwOnly };
+enum class RelayBar { Fp64, Fp64AndSdpaBw };
 
 // Check FP32 dtype, exact 4D shape, and nonzero low-13 mantissa bits (catches stale set_pack_round_10b_mant).
 void relay_check_output_contract(
@@ -308,24 +307,17 @@ void relay_check_output_contract(
     }
 }
 
-void relay_check_against_fp64(const RelayShape& s, RelayBar bar = RelayBar::Fp64) {
+void relay_check_against_fp64(
+    const RelayShape& s, RelayBar bar = RelayBar::Fp64, double max_rel_bar = kMaxRel, double rel_l2_bar = kRelL2) {
     const auto problem = relay_problem(s, kSeed);
     const auto grads = relay_run(problem, s.block_tiles, s.mask_type);
     const auto got = relay_read(grads);
     relay_check_output_contract(grads, got, problem);
     const auto ref = relay_reference_fp64(problem, s.mask_type);
-    const auto ours = bar == RelayBar::SdpaBwOnly ? relay_errors(got, ref, "relay") : relay_expect_close(got, ref);
-    for (std::size_t g = 0; g < 3; ++g) {
-        ASSERT_TRUE(std::isfinite(ours[g].rel_l2) && std::isfinite(ours[g].max_rel)) << kGradNames[g];
-        if (bar == RelayBar::SdpaBwOnly) {
-            EXPECT_LT(ours[g].rel_l2, kLongSeqFiniteBar) << kGradNames[g];
-            EXPECT_LT(ours[g].max_rel, kLongSeqFiniteBar) << kGradNames[g];
-        }
+    const auto ours = relay_expect_close(got, ref, max_rel_bar, rel_l2_bar);
+    if (bar == RelayBar::Fp64AndSdpaBw) {
+        relay_expect_no_worse_than_sdpa_bw(ours, problem, ref, s.mask_type);
     }
-    if (bar == RelayBar::Fp64) {
-        return;
-    }
-    relay_expect_no_worse_than_sdpa_bw(ours, problem, ref, s.mask_type);
 }
 
 void relay_expect_bitwise(const HostGrads& expected, const HostGrads& actual, const std::string& label) {
@@ -413,10 +405,14 @@ INSTANTIATE_TEST_SUITE_P(
             {.B = 1, .H = 1, .S = 384, .d = 64, .block_tiles = 4, .mask_type = AttentionMaskType::None}}),
     [](const ::testing::TestParamInfo<RelayShapeCase>& info) { return info.param.name; });
 
-TEST_F(RelaySdpaBwTest, NIGHTLY_FullAttentionEightKNoWorseThanSdpaBw) {
+TEST_F(RelaySdpaBwTest, NIGHTLY_FullAttentionEightKGradientAccuracy) {
+    // At 8K the saved forward LSE carries a long-row bias (see NIGHTLY_SDPAForwardTest_LongRows_Fp64Reference).
+    // Worst Blackhole errors across dQ/dK/dV: 3.91% max_rel, 3.60% rel_l2. Allow ~25% headroom on each.
     relay_check_against_fp64(
         {.B = 1, .H = 1, .S = 8192, .d = 128, .block_tiles = 4, .mask_type = AttentionMaskType::None},
-        RelayBar::SdpaBwOnly);
+        RelayBar::Fp64AndSdpaBw,
+        /*max_rel_bar=*/0.05,
+        /*rel_l2_bar=*/0.045);
 }
 
 TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
@@ -431,6 +427,13 @@ TEST_F(RelaySdpaBwTest, DefaultBlockTilesPicksLargestFitting) {
     EXPECT_EQ(pick(128U), 1U);
     EXPECT_EQ(pick(256U), 2U);
     EXPECT_EQ(pick(512U), 4U);
+    // Three 128-token blocks fit a full ring, but causal needs pairs of blocks.
+    EXPECT_EQ(pick(384U), 2U);
+    const auto full = ttml::metal::ops::relay_sdpa_bw::device::plan_relay_layout(
+        device, 384U, s.d, std::nullopt, AttentionMaskType::None);
+    EXPECT_TRUE(full.is_full());
+    EXPECT_EQ(full.block_tiles, 4U);
+    EXPECT_EQ(full.cores, 3U);
     // d = 288 overflows L1 at block_tiles = 4, so auto-selection falls back to block_tiles = 2.
     EXPECT_EQ(pick(512U, 288U), 2U);
     relay_check_against_fp64(s);
@@ -601,13 +604,18 @@ TEST_F(RelaySdpaBwCacheTest, DirectPrimCacheHitRebindsAllNineBuffers) {
 TEST_F(RelaySdpaBwCacheTest, CacheMissesOnMaskBlockTilesAndL1Placement) {
     using ttml::test_utils::CacheExpectation;
     auto& device = ttml::autograd::ctx().get_device();
-    const auto p = relay_problem({.B = 1, .H = 1, .S = 512, .d = 64, .block_tiles = 1}, kSeed);
-    (void)relay_run(p, 1U, AttentionMaskType::Causal);
+    // Build both forward results before counting backward programs: O and LSE depend on the mask.
+    RelayShape shape{.B = 1, .H = 1, .S = 512, .d = 64, .block_tiles = 1};
+    const auto causal = relay_problem(shape, kSeed);
+    shape.mask_type = AttentionMaskType::None;
+    const auto full = relay_problem(shape, kSeed);
+    (void)relay_run(causal, 1U);
     auto n = device.num_program_cache_entries();
-    (void)relay_run(p, 1U, AttentionMaskType::None);
+    const auto full_grads = relay_run(full, 1U, AttentionMaskType::None);
     ttml::test_utils::expect_cache(n, CacheExpectation::Miss, "mask change");
+    relay_expect_close(relay_read(full_grads), relay_reference_fp64(full, AttentionMaskType::None));
     n = device.num_program_cache_entries();
-    (void)relay_run(p, 2U);
+    (void)relay_run(causal, 2U);
     ttml::test_utils::expect_cache(n, CacheExpectation::Miss, "block_tiles change");
 
     // GQA shape exercises both dQ inter-streak reload and dK/dV GQA seed read-back when outputs live in L1.
