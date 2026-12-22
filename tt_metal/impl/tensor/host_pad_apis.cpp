@@ -452,6 +452,24 @@ HostTensor pad(
     const tt::tt_metal::Shape& input_tensor_start,
     float pad_value) {
     TT_FATAL(tensor.layout() == Layout::ROW_MAJOR, "Tensor layout must be ROW_MAJOR for padding");
+    // pad_impl copies the input into a buffer of output_padded_shape.volume() elements without bounds checks.
+    // It promotes a rank < 2 input to rank 2, so check against that shape.
+    auto input_padded_shape = tensor.padded_shape();
+    if (input_padded_shape.rank() < 2) {
+        input_padded_shape = input_padded_shape.to_rank(2);
+    }
+    const auto rank = input_padded_shape.rank();
+    if (input_padded_shape.volume() != 0 && output_padded_shape.rank() == rank && input_tensor_start.rank() >= rank) {
+        for (size_t i = 0; i < rank; i++) {
+            TT_FATAL(
+                static_cast<uint64_t>(input_tensor_start[i]) + input_padded_shape[i] <= output_padded_shape[i],
+                "pad: dim {}: input_tensor_start {} + input shape {} exceeds output shape {}",
+                i,
+                input_tensor_start[i],
+                input_padded_shape[i],
+                output_padded_shape[i]);
+        }
+    }
     return tensor_impl::dispatch(tensor.dtype(), [&]<typename T>() {
         return CMAKE_UNIQUE_NAMESPACE::pad_impl<T>(tensor, output_padded_shape, input_tensor_start, pad_value);
     });
