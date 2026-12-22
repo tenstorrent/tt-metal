@@ -113,6 +113,22 @@ def _moreh_reduced_dims_and_shape(shape, dim, keepdim):
     return tuple(reduced_dims), output_shape
 
 
+def _moreh_reduction_backward(output_grad, target_shape, dim):
+    """Broadcast a moreh reduction output gradient back to the input shape.
+
+    moreh reductions keep a reduced tile dim (one of the last two) as size 1 even when keepdim is False, so
+    output_grad may differ in rank from a Torch gradient. Put size 1 back at every reduced dim before broadcasting.
+    """
+
+    import torch
+
+    rank = len(target_shape)
+    dims = range(rank) if dim is None else ([dim] if isinstance(dim, int) else dim)
+    reduced_dims = {reduced_dim % rank for reduced_dim in dims}
+    grad_shape = [1 if axis in reduced_dims else size for axis, size in enumerate(target_shape)]
+    return torch.broadcast_to(output_grad.reshape(grad_shape), target_shape).contiguous()
+
+
 def _with_bfloat16_accumulation_tolerance(output, reduced_magnitude):
     """Relax the single-value comparison of a bfloat16 moreh reduction to its accumulation error.
     reduced_magnitude is the same reduction applied to the absolute input values.
@@ -349,20 +365,23 @@ def _golden_nll_loss(input_tensor, target_tensor, reduction, *_, weight_tensor=N
 ttnn.attach_golden_function(ttnn.moreh_nll_loss, golden_function=_golden_nll_loss)
 
 
-def _golden_sum_backward(output_grad, input=None, dim=None, *_, keepdim=False, **__):
-    import torch
-
-    # Broadcast the (reduced) output gradient back to the input shape.
+def _golden_sum_backward(output_grad, input=None, dim=None, *_, keepdim=False, input_grad=None, **__):
     if input is not None:
         target_shape = list(input.shape)
+    elif input_grad is not None:
+        target_shape = list(input_grad.shape)
     else:
         target_shape = list(output_grad.shape)
-    grad = output_grad
-    if dim is not None and not keepdim:
-        dims = [dim] if isinstance(dim, int) else list(dim)
-        for d in sorted(dims):
-            grad = grad.unsqueeze(d)
-    return torch.broadcast_to(grad, target_shape).contiguous()
+    if input is None and input_grad is None:
+        import torch
+
+        grad = output_grad
+        if dim is not None and not keepdim:
+            dims = [dim] if isinstance(dim, int) else list(dim)
+            for d in sorted(dims):
+                grad = grad.unsqueeze(d)
+        return torch.broadcast_to(grad, target_shape).contiguous()
+    return _moreh_reduction_backward(output_grad, target_shape, dim)
 
 
 ttnn.attach_golden_function(
@@ -377,12 +396,16 @@ def _golden_mean_backward(output_grad, *, dim=None, keepdim=False, input_grad_sh
 
     if input_grad_shape is None and input_grad is not None:
         input_grad_shape = input_grad.shape
-    grad = output_grad
-    if dim is not None and not keepdim:
-        dims = [dim] if isinstance(dim, int) else list(dim)
-        for d in sorted(dims):
-            grad = grad.unsqueeze(d)
-    target_shape = list(input_grad_shape) if input_grad_shape is not None else list(grad.shape)
+    if input_grad_shape is not None:
+        target_shape = list(input_grad_shape)
+        grad = _moreh_reduction_backward(output_grad, target_shape, dim)
+    else:
+        grad = output_grad
+        if dim is not None and not keepdim:
+            dims = [dim] if isinstance(dim, int) else list(dim)
+            for d in sorted(dims):
+                grad = grad.unsqueeze(d)
+        target_shape = list(grad.shape)
     reduced_dims = range(len(target_shape)) if dim is None else ([dim] if isinstance(dim, int) else dim)
     count = 1
     for reduced_dim in reduced_dims:
