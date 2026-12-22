@@ -185,7 +185,9 @@ class FuseTailAR:
         _recv_w = NRECV * (2 * 1536 if self.cp24 else 4 * 512) // 2  # (DSV41_RFL_CP24ONE: 7 x 2 x 1536 B = 21 KiB)
         self.recv = None
         self.recv_small = False
-        if os.environ.get("DSV41_FUSE_TAIL_RECV_SMALL", "1") == "1":
+        # (DSV41_RFL_CP24ONE: the 21 KiB buffer stays in the main L1: in the served 24 KiB L1_SMALL bank it left no room for the
+        # 16 B semaphores allocated after it (srv16a boot: L1_SMALL out of memory in the pone prefill build))
+        if os.environ.get("DSV41_FUSE_TAIL_RECV_SMALL", "1") == "1" and not self.cp24:
             try:
                 self.recv = l1_sharded(_rcores, NP_MAX, _recv_w, btype=ttnn.BufferType.L1_SMALL)
                 self.recv_small = True
