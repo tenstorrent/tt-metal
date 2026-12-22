@@ -27,6 +27,7 @@ from helpers.golden_generator.heavyweight.operations import (
     OP_SPECS,
     QUASAR,
     TOPK_INDEX_FORMAT,
+    TOPK_XL_INDEX_FORMAT,
     WORMHOLE,
     Abs,
     Add,
@@ -83,6 +84,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Swiglu,
     TopKSpec,
     TopKStage,
+    TopKXLSpec,
     Typecast,
     UnaryFunction,
     UnaryMaxMin,
@@ -94,6 +96,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ZeroCompare,
     get_golden,
     profile_for,
+    xl_tiles_per_chunk,
 )
 from helpers.llk_params import (
     ApproximationMode,
@@ -3408,6 +3411,69 @@ def test_topk_refuses_index_tiles_of_another_format():
             TopKSortDirection.Descending,
             TopKStage.VALUES,
             index_format=DataFormat.Int32,
+        )
+
+
+def _topk_xl(chunks, k, stage, model=SfpuModel.Simplified, padding=float("-inf")):
+    """topk_xl of the rows in `chunks`, ``[row, chunk, value]``, each chunk
+    laid out as the kernel reads it: its own tiles, `padding` past `k`."""
+    num_rows, num_chunks, _ = chunks.shape
+    region = xl_tiles_per_chunk(k) * TILE
+    padded = torch.full((num_rows, num_chunks, region), padding)
+    padded[:, :, :k] = chunks
+    out_format = (
+        DataFormat.Float32 if stage == TopKStage.VALUES else TOPK_XL_INDEX_FORMAT
+    )
+    out = get_golden(TopKXLSpec(k, stage), QUASAR).run(
+        [padded.flatten().to(torch.bfloat16)],
+        DataFormat.Float16_b,
+        out_format,
+        layout=FoldLayout(num_chunks),
+        dest_acc=DestAccumulation.Yes,
+        sfpu_model=model,
+    )
+    return out.reshape(num_rows, region)
+
+
+@pytest.mark.parametrize("k", [512, 1024, 2048])
+def test_topk_xl_keeps_the_k_largest_of_each_row_with_their_positions(k):
+    """Three chunks per row: the k largest, best first, each with its position
+    in the row counted across chunks, and -inf past k."""
+    generator = torch.Generator().manual_seed(29)
+    chunks = torch.randn(2, 3, k, generator=generator).to(torch.bfloat16).float()
+    rows = chunks.reshape(2, -1)
+    best = torch.sort(rows, dim=1, descending=True, stable=True)
+    values = _topk_xl(chunks, k, TopKStage.VALUES)
+    indices = _topk_xl(chunks, k, TopKStage.INDICES)
+    assert torch.equal(values[:, :k], best.values[:, :k])
+    assert torch.equal(indices[:, :k].long(), best.indices[:, :k])
+    assert bool((values[:, k:] == float("-inf")).all())
+
+
+def test_topk_xl_reads_no_padding_lane():
+    """A chunk of 512 fills half a tile. The other half is not part of the
+    row, so it never competes, whatever it holds."""
+    chunks = torch.full((1, 2, 512), -1.0)
+    chunks[0, 1, :3] = torch.tensor([5.0, 7.0, 6.0])
+    indices = _topk_xl(chunks, 512, TopKStage.INDICES, padding=100.0)[0, :512]
+    values = _topk_xl(chunks, 512, TopKStage.VALUES, padding=100.0)[0, :512]
+    assert indices[:3].tolist() == [513, 514, 512]
+    assert values[:3].tolist() == [7.0, 6.0, 5.0]
+    assert bool((indices < 1024).all())
+
+
+def test_topk_xl_keeps_equal_values_in_row_order():
+    chunks = torch.full((1, 2, 512), 3.0)
+    indices = _topk_xl(chunks, 512, TopKStage.INDICES)[0, :512]
+    assert indices.tolist() == list(range(512))
+
+
+def test_topk_xl_is_modelled_simplified_only():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _topk_xl(
+            torch.zeros(1, 1, 512), 512, TopKStage.VALUES, model=SfpuModel.Granular
         )
 
 
