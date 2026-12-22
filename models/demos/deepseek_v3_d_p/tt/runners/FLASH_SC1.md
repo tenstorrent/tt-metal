@@ -112,6 +112,23 @@ published record reads. Model preparation is timed separately.
 Live KV migration, multi-stage pipelines, media and speculative decoding are outside
 this path. Keep migration and the generic MLA output checker disabled.
 
+## Flash KV delivery
+
+The three compressed history owners overlap single-level top-k (1024
+candidates) with BF16 gathering using the shared GLM `auto` profile.
+`TT_SPARSE_MLA_OVERLAP_PROFILE=off` serializes those operations. At a
+chunk start of 256,000 cached tokens or later the owner instead ranks
+2048 candidates in two levels and dispatches only selected rows. Both
+routes supply the same 512 history winners to all six readers. A packed
+forward selects the dispatch trace when either real chunk reaches the
+threshold. Empty tail entries never select a route.
+
+The cutoff counts tokens before the chunk. The ranking kernels still
+apply causal limits in compressed keys. Short caches and unsupported
+dispatch geometries retain gather. The per-stage maxima buffer is reused
+by every owner. A mixed configuration captures two programs per real
+chunk count and retains full gather workspace for short requests.
+
 ## Probe performance
 
 Run `models/demos/deepseek_v3_d_p/tests/flash41/run_sc1.sh probes trace RESULT_DIR`

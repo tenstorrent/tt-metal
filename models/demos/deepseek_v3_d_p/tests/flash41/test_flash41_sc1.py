@@ -507,7 +507,11 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
         pytest.skip("The traced test also runs the independent eager reference")
     capacity = 1049600
     start_time = perf_counter()
+    # Cross the mixed-delivery boundary with the short fixture in both slot
+    # orders. Keep full capacity to exercise both traces and their workspace.
+    monkeypatch.setattr(FlashConfig, "sparse_kv_full_layers_from", 1280)
     runtime, cache, ids, _ = _prepare(mesh_device, trace, monkeypatch, capacity, defer_capture=True, forward_chunks=2)
+    assert runtime.dispatch_from == 1280
     packed_address = runtime.claim_persistent_input().buffer_address()
     print(f"[SC1] packed model preparation_s={perf_counter()-start_time:.3f}", flush=True)
     # Seed the replicated snapshot before capture. Only the encoder half may change.
@@ -547,12 +551,16 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
         [(1, 544, 5664), (0, 1280, 1801)],
         [(0, 1792, 1905)],
     ]
-    forwards = turns + [[(1 - slot, a, b) for slot, a, b in calls] for calls in turns]
+    forwards = turns + [[(1 - slot, a, b) for slot, a, b in reversed(calls)] for calls in turns]
+    forwards.append([(0, 0, 79)])  # Single real chunk below the cutoff.
     forwards.append([(0, 0, 5120), (0, 5120, 5185)])
     observed = []
     ends = [0, 0]
 
     def observe(index):
+        dispatch = any(start >= 1280 for _, start, _ in forwards[index])
+        assert runtime.stage.scratch.dispatching == dispatch
+        assert (runtime.stage.scratch.block_max is not None) == dispatch
         for slot, _, end in forwards[index]:
             ends[slot] = end
         assert cache.state.ends == [end // 64 * 64 for end in ends]
@@ -580,6 +588,7 @@ def test_stage_packed(mesh_device, trace, monkeypatch, tmp_path):
     # Retire the packed binding after trace release. The eager stage reuses its
     # weights and storage, so the packed host state no longer describes the
     # device after these requests. Starting at zero resets each opposite slot.
+    runtime._set_delivery(False)  # Compare every packed schedule with eager gather.
     stage = runtime.stage
     state = SlotState(2, capacity)
     for slot, prompt in enumerate(prompts):

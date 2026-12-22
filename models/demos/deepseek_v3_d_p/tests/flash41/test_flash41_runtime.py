@@ -271,6 +271,7 @@ def test_packed_requests(monkeypatch, expect_error, traced, cutoff):
     for chunks in [
         prefixes,
         [PrefillChunk(1, 544, 5664), PrefillChunk(0, 1280, 1801)],
+        [PrefillChunk(0, 1792, 1793), PrefillChunk(1, 0, 544)],
         [PrefillChunk(0, 1792, 1793), EMPTY_CHUNK],
         [PrefillChunk(1, 0, 5120), PrefillChunk(1, 5120, 5121)],
     ]:
@@ -340,6 +341,7 @@ def test_runner_selection(tmp_path, monkeypatch, expect_error, width):
         runtime, served, _, checkpoint, _, rank, first = serve.call_args.args
         assert served is cache and rank == 0 and first
         assert runtime.checkpoint is checkpoint
+        assert runtime.dispatch_from == R.FlashConfig.sparse_kv_full_layers_from
         params = runtime.config
         assert (params.num_layers, params.num_users, params.max_seq_len) == (40, 2, 61440)
         assert params.use_trace and params.is_last_rank
@@ -815,6 +817,55 @@ def test_packed_capture_rollback(monkeypatch, expect_error, low_memory):
     assert events == ["sync", ("begin", 11), ("end", 11), *second, "sync", ("release", 11)]
 
 
+@pytest.mark.parametrize(
+    "cutoff,capacity,supported,override,modes,overlap",
+    [
+        (256000, 261120, True, None, (False, True), "auto"),
+        (256000, 256000, True, None, (False,), "auto"),
+        (256000, 1049600, False, "off", (False,), None),
+        (256000, 1049600, True, "0", (False, True), None),
+        (None, 1049600, True, "galaxy_rows1", (False,), "galaxy_rows1"),
+        (0, 1049600, True, None, (True,), None),
+    ],
+)
+def test_delivery_policy(monkeypatch, cutoff, capacity, supported, override, modes, overlap):
+    from unittest.mock import Mock
+
+    monkeypatch.delenv("TT_SPARSE_MLA_OVERLAP_PROFILE", raising=False)
+    if override is not None:
+        monkeypatch.setenv("TT_SPARSE_MLA_OVERLAP_PROFILE", override)
+    config = SimpleNamespace(weight_cache_path=".", num_links=2, forward_chunks=2)
+    cache = SimpleNamespace(state=SlotState(2, capacity), max_seq_len=capacity)
+    runtime = R.FlashRuntime(None, None, config, dispatch_from=cutoff)
+    maxima = object()
+    scratch = SimpleNamespace(dispatching=False, block_max=None, enable_overlap=Mock())
+
+    def stage(*args, dispatch_from, two_level_cutover, num_links):
+        assert dispatch_from == (cutoff if True in modes else None)
+        assert two_level_cutover == (0 if True in modes else None)
+        scratch.block_max = maxima if two_level_cutover == 0 else None
+        return SimpleNamespace(scratch=scratch)
+
+    monkeypatch.setattr(R.ttnn.experimental, "is_sparse_kv_dispatch_supported", lambda *args: supported)
+    monkeypatch.setattr(R, "FlashStage", stage)
+    monkeypatch.setattr(R, "_upload_ids", Mock())
+    monkeypatch.setattr(R, "device_record", Mock())
+    monkeypatch.setattr(R.ttnn, "synchronize_device", Mock())
+    seen = []
+    monkeypatch.setattr(runtime, "_run", lambda count: seen.append((scratch.dispatching, scratch.block_max)))
+    runtime.compile(cache)
+    assert seen == [(mode, maxima if mode else None) for mode in modes for _ in range(2)]
+    if overlap:
+        scratch.enable_overlap.assert_called_once_with(overlap)
+    else:
+        scratch.enable_overlap.assert_not_called()
+    for starts in ([255968], [256000, 0], [0, 256000], [0]):
+        dispatch = True in modes and max(starts) >= cutoff
+        assert runtime._use_dispatch(starts) == dispatch
+        runtime._set_delivery(dispatch)
+        assert scratch.block_max is (maxima if dispatch else None)
+
+
 @pytest.mark.parametrize("interrupted", [False, True])
 def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     """Every split is replayed and released under its owning manager, even on failed capture."""
@@ -825,9 +876,9 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
     owners = {}
     released, replayed, cleanup = [], [], []
     mesh = SimpleNamespace(load_sub_device_manager=active.append, clear_loaded_sub_device_manager=active.pop)
-    runtime = R.FlashRuntime(mesh, None, SimpleNamespace(use_trace=True, forward_chunks=2))
-    runtime.stage = SimpleNamespace(served=cache)
+    runtime = R.FlashRuntime(mesh, None, SimpleNamespace(use_trace=True, forward_chunks=2), dispatch_from=5120)
     scratch = runtime.overlap = H.HistoryScratch.__new__(H.HistoryScratch)
+    runtime.stage = SimpleNamespace(served=cache, scratch=scratch)
     scratch.mesh = mesh
     scratch.prefix, scratch.kv_shard, scratch.kv_gather = "prefix", "shard", "gather"
     resources = SimpleNamespace(
@@ -862,6 +913,9 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
             raise KeyboardInterrupt("second packed chunk")
 
     def run(count, *, service):
+        if scratch.dispatching:
+            assert not active
+            return
         for _ in range(count * 3):
             assert scratch.rank_and_gather(None, None) == "ranked"
             assert not active
@@ -891,7 +945,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert cleanup == [("reset", []), ("remove", [])]
     else:
         runtime.capture_trace(cache)
-        assert [runtime.traces[n, False].num_segments for n in (1, 2)] == [7, 13]
+        assert [program.num_segments for program in runtime.traces.values()] == [7, 13, 1, 1]
         for program in runtime.traces.values():
             program.replay(sync=False)
         assert replayed == list(owners)

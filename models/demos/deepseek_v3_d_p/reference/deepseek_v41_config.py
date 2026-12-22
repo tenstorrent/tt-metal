@@ -11,6 +11,10 @@ class FlashConfig:
     HEAD_DIM = 512
     INDEX_HEAD_DIM = 128
     HC_MULT = 4
+
+    # Dispatch counts cached tokens at chunk start, before pair compression.
+    sparse_mla_overlap_profile = "auto"
+    sparse_kv_full_layers_from = 256000
     VOCAB_SIZE = 129280
 
     NUM_ROUTED_EXPERTS = 384
