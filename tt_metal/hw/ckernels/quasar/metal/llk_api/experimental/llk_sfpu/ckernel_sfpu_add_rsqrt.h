@@ -60,12 +60,12 @@ sfpi_inline sfpi::vFloat _add_rsqrt_body_(const sfpi::vFloat x) {
             if constexpr (!FAST_APPROX) {
                 // This region already excludes +/-0 and +inf, so a bare sign test is enough.
                 v_if(x < 0.0f) { y = std::numeric_limits<float>::quiet_NaN(); }
-                v_endif;
+                v_endif
             }
         }
         // Otherwise x = +/-0 gives +/-inf (the subtraction carries x's sign), x = inf gives 0.
         v_else { y = sfpi::as<sfpi::vFloat>(infinity_minus_x_bits); }
-        v_endif;
+        v_endif
     } else {
         // Algorithm SQRT_23-bits, with modifications for reciprocal.
         sfpi::vFloat xy = x * y;
@@ -81,11 +81,11 @@ sfpi_inline sfpi::vFloat _add_rsqrt_body_(const sfpi::vFloat x) {
             y = one_minus_xyy * half_y + y;
             if constexpr (!FAST_APPROX) {
                 v_if(x < 0.0f) { y = std::numeric_limits<float>::quiet_NaN(); }
-                v_endif;
+                v_endif
             }
         }
         v_else { y = sfpi::as<sfpi::vFloat>(infinity_minus_x_bits); }
-        v_endif;
+        v_endif
     }
     return y;
 }
