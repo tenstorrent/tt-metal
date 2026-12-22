@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <csignal>
 #include <chrono>
 #include <cstddef>
 #include <cstdlib>
@@ -502,8 +503,14 @@ TEST(KernelPrewarmShutdownTest, ActiveBatchJoinsBeforeLazyBuildDependenciesTeard
         std::_Exit(121);
     }
 
-    wait_for_file(active);
     int status = 0;
+    wait_for_file(active);
+    if (HasFatalFailure()) {
+        // No compiler opened the release FIFO, so writing to it would block forever.
+        ::kill(pid, SIGKILL);
+        ::waitpid(pid, &status, 0);
+        return;
+    }
     bool child_exited = false;
     const auto teardown_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
     while (!fs::exists(teardown) && std::chrono::steady_clock::now() < teardown_deadline) {
