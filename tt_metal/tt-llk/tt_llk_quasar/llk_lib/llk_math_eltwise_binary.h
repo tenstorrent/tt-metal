@@ -215,10 +215,10 @@ constexpr std::uint32_t REPLAY_BANK_SWITCH_SLOT = 31;
  * its own init, and the op it follows loses its body to the init of the schedule. The broadcast schedules sit at the top of the bank instead, ending below the
  * bank switch slot, so a flow with one init per op and a tile loop of multiply then SFPU op keeps both. The longest one is the scalar schedule of a full tile
  * (15 slots, 16 to 30), which still overlaps dequant (15 to 18) and the long bodies of lcm and the other integer ops; those need the schedule's init after
- * theirs. The row pass of a four-face tile records 12 slots (19 to 30), the column pass 8 (23 to 30, a four-face HiFi4 pass with the late
- * switch), 7 (24 to 30) or 3 (28 to 30); gcd (0 to 28) overlaps all of them and lcm (0 to 27) all but the last. The row pass starts right above dequant (15 to
- * 18), so the slots 15 to 30 have no slack left. A flow that runs gcd or lcm and one of these multiplies with one init each loses the body of whichever
- * recorded first: run the init of that op again before its next use.
+ * theirs. The HiFi3 and HiFi4 row pass of a four-face tile records 12 slots (19 to 30), the column pass 8 (23 to 30, a four-face HiFi4 pass with the late
+ * switch), 7 (24 to 30) or 3 (28 to 30, as does the row pass of a two-face tiny tile); gcd (0 to 28) overlaps all of them and lcm (0 to 27) all but the last.
+ * The row pass starts right above dequant (15 to 18), so the slots 15 to 30 have no slack left. A flow that runs gcd or lcm and one of these multiplies with
+ * one init each loses the body of whichever recorded first: run the init of that op again before its next use.
  *
  * @tparam LEN: Slots the schedule records, at most the slots below the bank switch slot
  */
