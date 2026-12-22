@@ -73,6 +73,7 @@ struct alignas(4) TensorShape
 };
 
 static_assert(sizeof(TensorShape) == 4, "TensorShape must be 4 bytes");
+static_assert(alignof(TensorShape) == 4, "TensorShape must be 4-byte aligned");
 
 constexpr bool operator==(const TensorShape& lhs, const TensorShape& rhs)
 {

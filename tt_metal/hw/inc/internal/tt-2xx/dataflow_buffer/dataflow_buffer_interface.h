@@ -47,7 +47,7 @@ struct DFBTCSlot {
     uint16_t rd_entry_idx;
     uint16_t base_entry_idx;
     dfb::PackedTileCounter packed_tile_counter;
-    uint8_t _padding;  // pad 15 → 16B so every slot in g_dfb_tc_slots[] is 4B-aligned
+    uint8_t _padding;  // explicit tail padding (natural alignment already pads 15 → 16B)
 };
 #else
 struct DFBTCSlot {
@@ -62,6 +62,7 @@ struct DFBTCSlot {
 
 #if defined(COMPILE_FOR_TRISC)
 static_assert(sizeof(DFBTCSlot) == 16, "DFBTCSlot (TRISC) size is incorrect");
+static_assert(alignof(DFBTCSlot) == 4, "DFBTCSlot (TRISC) must be 4-byte aligned");
 // Compute TRISCs draw their tile-counter slots from one shared pool per thread, so an interface entry
 // holds only the index of its contiguous slice (slot_base) and keeps the iface.tc_slots[i] API.
 extern thread_local DFBTCSlot g_dfb_tc_slots[dfb::MAX_TRISC_TC_SLOTS];
@@ -92,9 +93,10 @@ struct LocalDFBInterface {
     uint8_t block_banks;  // number of DRAM banks (1 = page order)
     uint16_t jump;        // cursor jump in entries, taken on each TC rotation
     DFBTCSlotSpan tc_slots;
-    uint8_t _padding;  // pad 19 → 20B so every entry in g_dfb_interface[] is 2B-aligned
+    uint8_t _padding;  // explicit tail padding (natural alignment already pads 19 → 20B)
 };
 static_assert(sizeof(LocalDFBInterface) == 20, "LocalDFBInterface (TRISC) size is incorrect");
+static_assert(alignof(LocalDFBInterface) == 2, "LocalDFBInterface (TRISC) must be 2-byte aligned");
 #else
 struct LocalDFBInterface {
     uint32_t entry_size;
