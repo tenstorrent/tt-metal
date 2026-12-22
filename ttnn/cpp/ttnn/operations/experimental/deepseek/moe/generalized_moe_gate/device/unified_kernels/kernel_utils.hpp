@@ -6,7 +6,7 @@
 
 #include <cstdint>
 
-#if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
+#if defined(MOE_GATE_READER) || defined(MOE_GATE_WRITER)
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #endif
@@ -20,11 +20,11 @@ namespace unified_kernels {
 // Sharded persistent buffer setup utilities
 // ============================================================================
 
-#if defined(COMPILE_FOR_NCRISC) || defined(COMPILE_FOR_BRISC)
+#if defined(MOE_GATE_READER) || defined(MOE_GATE_WRITER)
 
 // Setup a sharded persistent buffer by reserving and pushing tiles
 // This makes the buffer available for compute to read from
-// Note: Can be called from either NCRISC or BRISC, whichever runs first
+// Note: Can be called from either data-movement kernel, whichever runs first
 template <typename Dfb>
 FORCE_INLINE void setup_sharded_buffer(Dfb& dfb, uint32_t num_tiles) {
     dfb.reserve_back(num_tiles);

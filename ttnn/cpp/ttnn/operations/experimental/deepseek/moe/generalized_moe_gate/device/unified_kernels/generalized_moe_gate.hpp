@@ -6,7 +6,7 @@
 
 #include "kernel_op_api.hpp"
 
-#if defined(COMPILE_FOR_BRISC) || defined(COMPILE_FOR_NCRISC)
+#if defined(MOE_GATE_WRITER) || defined(MOE_GATE_READER)
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/dataflow_buffer.h"
 #elif defined(COMPILE_FOR_TRISC)
@@ -41,8 +41,8 @@ namespace deepseek_v3_ops {
 // Output: top8 scores [1, 16] + top8 indices [1, 16] (only first 8 valid)
 //
 // DFB States (every DFB is built once in kernel_main and passed in by reference):
-//   NCRISC: No-op (sharded buffer setup done in kernel file via setup_sharded_buffer)
-//   BRISC: Waits for output DFBs (scores, indices)
+//   Reader: No-op (sharded buffer setup done in kernel file via setup_sharded_buffer)
+//   Writer: Waits for output DFBs (scores, indices)
 //   TRISC: Computes sigmoid (optional), bias add, sorting, normalization
 // ============================================================================
 struct GeneralizedMoeGate {
@@ -50,10 +50,10 @@ struct GeneralizedMoeGate {
     // Compile-time args structs
     // ========================================================================
 
-    // Reader CTArgs (NCRISC) - empty, sharded buffer setup done in kernel file
+    // Reader CTArgs - empty, sharded buffer setup done in kernel file
     struct ReaderCTArgs {};
 
-    // Writer CTArgs (BRISC)
+    // Writer CTArgs
     template <std::uint32_t output_cb_, std::uint32_t output_indices_cb_>
     struct WriterCTArgs {
         static constexpr std::uint32_t output_cb = output_cb_;

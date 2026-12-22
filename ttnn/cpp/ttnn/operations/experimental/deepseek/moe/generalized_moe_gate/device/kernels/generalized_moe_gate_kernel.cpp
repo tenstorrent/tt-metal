@@ -5,9 +5,9 @@
 // Deepseek MoE Gate unified kernel
 // Single kernel file, compiles for all RISC cores
 //
-// NCRISC: Sets up sharded DFBs (input, bias, indices)
-// BRISC: Waits for output DFBs
-// TRISC: Computes gate logic (sigmoid, bias add, sorting, normalization)
+// Reader (MOE_GATE_READER): Sets up sharded DFBs (input, bias, indices)
+// Writer (MOE_GATE_WRITER): Waits for output DFBs
+// Compute (TRISC): Computes gate logic (sigmoid, bias add, sorting, normalization)
 
 // MODE SELECT — moe_gate_ungrouped_top8 is a named compile-time arg set by the device op (NOT hardcoded here):
 //   = 1: true global top-8 over all 256 experts (ungrouped). The proven 4-group merge runs twice
@@ -32,7 +32,7 @@ void kernel_main() {
 // ============================================================================
 // Define CTArgs per RISC
 // ============================================================================
-#if defined(COMPILE_FOR_NCRISC)
+#if defined(MOE_GATE_READER)
     using MoeGateCTArgs = deepseek_v3_ops::GeneralizedMoeGate::ReaderCTArgs;
 
     constexpr std::uint32_t num_blocks = get_arg(args::moe_gate_num_blocks);
@@ -49,7 +49,7 @@ void kernel_main() {
         unified_kernels::setup_sharded_buffer(input_indices, num_blocks);
     }
 
-#elif defined(COMPILE_FOR_BRISC)
+#elif defined(MOE_GATE_WRITER)
     using MoeGateCTArgs =
         deepseek_v3_ops::GeneralizedMoeGate::WriterCTArgs<dfb::moe_gate_output, dfb::moe_gate_output_indices>;
     DataflowBuffer output(dfb::moe_gate_output);
@@ -91,9 +91,9 @@ void kernel_main() {
     // Deepseek MoE Gate operation
     // ========================================================================
     deepseek_v3_ops::GeneralizedMoeGate::Op<MoeGateCTArgs, Core::is_active_core> moe_gate;
-#if defined(COMPILE_FOR_NCRISC)
+#if defined(MOE_GATE_READER)
     moe_gate();
-#elif defined(COMPILE_FOR_BRISC)
+#elif defined(MOE_GATE_WRITER)
     moe_gate(output, output_indices);
 #elif defined(COMPILE_FOR_TRISC)
     moe_gate(

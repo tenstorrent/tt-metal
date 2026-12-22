@@ -140,10 +140,12 @@ ttnn::device_operation::ProgramArtifacts build_moe_gate_program_artifacts(
         make_intermediate_dfb(kTilizeIdxDfb, input_indices_tensor, num_blocks),
     };
 
-    // NCRISC: makes the resident input, bias and input-index shards available to compute.
+    // Reader: makes the resident input, bias and input-index shards available to compute. The unified kernel
+    // source tells its two data-movement roles apart by MOE_GATE_READER / MOE_GATE_WRITER, which hold on any arch.
     spec.kernels.push_back(KernelSpec{
         .unique_id = kReaderKernel,
         .source = kGeneralizedMoeGateKernelPath,
+        .compiler_options = {.defines = {{"MOE_GATE_READER", "1"}}},
         .dfb_bindings =
             {
                 dfb_binding(kInputDfb, "moe_gate_input", PRODUCER),
@@ -154,10 +156,11 @@ ttnn::device_operation::ProgramArtifacts build_moe_gate_program_artifacts(
         .hw_config = ttnn::create_reader_datamovement_config(),
     });
 
-    // BRISC: waits for the scores and indices compute packs into the resident output shards.
+    // Writer: waits for the scores and indices compute packs into the resident output shards.
     spec.kernels.push_back(KernelSpec{
         .unique_id = kWriterKernel,
         .source = kGeneralizedMoeGateKernelPath,
+        .compiler_options = {.defines = {{"MOE_GATE_WRITER", "1"}}},
         .dfb_bindings =
             {
                 dfb_binding(kOutputDfb, "moe_gate_output", CONSUMER),
@@ -167,7 +170,7 @@ ttnn::device_operation::ProgramArtifacts build_moe_gate_program_artifacts(
         .hw_config = ttnn::create_writer_datamovement_config(),
     });
 
-    // TRISC: the gate itself; it produces and consumes the multi-block stash and tilize scratch.
+    // Compute: the gate itself; it produces and consumes the multi-block stash and tilize scratch.
     spec.kernels.push_back(KernelSpec{
         .unique_id = kComputeKernel,
         .source = kGeneralizedMoeGateKernelPath,
