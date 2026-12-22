@@ -23,9 +23,9 @@ def _load_module():
 def test_merge_into_one_file_preserves_indentation(tmp_path):
     module = _load_module()
     src = tmp_path / "source.py"
-    src.write_text("def f():\n    x = 1  \n\treturn x\t\n", encoding="utf-8")
+    src.write_text("def f():\n    x  =\t1  \n\treturn x\t\n", encoding="utf-8")
     out = tmp_path / "merged.txt"
 
     module.merge_into_one_file([src], out)
 
-    assert out.read_text(encoding="utf-8") == "def f():\n    x = 1\n\treturn x\n"
+    assert out.read_text(encoding="utf-8") == "def f():\n    x  =\t1\n\treturn x\n"
