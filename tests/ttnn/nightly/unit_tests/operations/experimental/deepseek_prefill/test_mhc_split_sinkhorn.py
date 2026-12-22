@@ -74,6 +74,23 @@ def test_mhc_split_sinkhorn(device, scale_val):
     _check("comb", r_comb.reshape(T, cfg.n, cfg.n), d_comb)
 
 
+def test_sinkhorn_normalization_order(device):
+    """Alternating large row shifts must cancel before exponentiation, even at one iteration."""
+    tokens = 160
+    mixes = torch.zeros(tokens, 24)
+    rng = torch.Generator().manual_seed(27)
+    logits = torch.randint(-4, 5, (tokens, 4, 4), generator=rng).float()
+    logits += torch.tensor([100, -120, 130, -150]).reshape(1, 4, 1)
+    mixes[:, 8:] = logits.flatten(1)
+    scale = torch.ones(3)
+    base = torch.zeros(24)
+    for iterations in (1, 20):
+        cfg = MHCConfig(dim=64, n=4, sinkhorn_iters=iterations, eps=1e-4)
+        _, _, expected = parametrize(mixes, scale, base, cfg)
+        _, _, actual = _run(device, mixes, scale, base, cfg)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=2e-5)
+
+
 # Sharded input (#40720): mixes L1 height-sharded across cores; the op aliases input/output
 # CBs to the shards (zero-copy, no DRAM round-trip). Outputs come back sharded on the same grid.
 # TOKENS is 20 tiles, so the grid has to divide 20 to keep every shard tile-aligned: 20 cores
