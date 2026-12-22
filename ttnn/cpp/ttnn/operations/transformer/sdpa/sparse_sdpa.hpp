@@ -15,6 +15,7 @@ enum class SparseKVFormat : uint8_t {
     BF16,
     FP8_E4M3,
     SCALED_FP8,
+    ROW_BFP4,  // two-source only: BF16 window, packed 512-wide history
 };
 
 // Sparse MLA prefill (DeepSeek DSA), Blackhole single-chip.
@@ -77,7 +78,9 @@ ttnn::Tensor sparse_sdpa(
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
 
-// BF16 sparse SDPA over two independent interleaved DRAM tensors in natural order.
+// Sparse SDPA over two independent interleaved DRAM tensors in natural order.
+// ROW_BFP4 history records hold two copies of 32 shared BF16 exponents (one per 16 values),
+// followed by 256 low-nibble-first sign-magnitude pairs.
 // Logical row i addresses window[i] for i < W, otherwise history[i - W], where
 // W = window.logical_shape()[2]. The same index and mask preconditions apply to
 // the combined row range. The sources stay separate. For 512-wide rows,

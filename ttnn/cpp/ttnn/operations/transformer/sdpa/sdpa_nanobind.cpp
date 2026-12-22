@@ -383,7 +383,8 @@ void bind_sdpa(nb::module_& mod) {
     nb::enum_<ttnn::transformer::SparseKVFormat>(mod, "SparseKVFormat")
         .value("BF16", ttnn::transformer::SparseKVFormat::BF16)
         .value("FP8_E4M3", ttnn::transformer::SparseKVFormat::FP8_E4M3)
-        .value("SCALED_FP8", ttnn::transformer::SparseKVFormat::SCALED_FP8);
+        .value("SCALED_FP8", ttnn::transformer::SparseKVFormat::SCALED_FP8)
+        .value("ROW_BFP4", ttnn::transformer::SparseKVFormat::ROW_BFP4);
 
     const auto* const doc =
         R"doc(
@@ -520,20 +521,22 @@ void bind_sdpa(nb::module_& mod) {
     ttnn::bind_function<"sparse_sdpa_two_source", "ttnn.transformer.">(
         mod,
         R"doc(
-        Sparse SDPA on BF16 window and history rows without materializing their concatenation.
+        Sparse SDPA on a BF16 window and BF16 or packed history rows without materializing their concatenation.
         Uses the same scale, sink, compute options and output layout as sparse_sdpa.
         The two sources must be unpadded, interleaved ROW_MAJOR tensors in DRAM on Q's device.
 
         Args:
             q (ttnn.Tensor): [1, H, S, K_DIM] ROW_MAJOR BF16 query.
             window (ttnn.Tensor): [1, 1, W, K_DIM] BF16, addressed by indices below W.
-            history (ttnn.Tensor): [1, 1, T, K_DIM] BF16, addressed by subtracting W from other valid indices.
+            history (ttnn.Tensor): [1, 1, T, K_DIM] BF16 or [1, 1, T, 320] UINT8 for ROW_BFP4.
+                Subtract W from history indices. Each packed row stores two copies of 32 shared exponents
+                (one per 16 values), then 256 bytes of low-nibble-first BFP4 sign-magnitude pairs.
             indices (ttnn.Tensor): [1, 1, S, TOPK] ROW_MAJOR uint32. Each row must contain at least one
                 valid index in [0, W + T), followed by optional 0xFFFFFFFF padding. Bounds are caller-checked.
             v_dim (int): leading columns of each selected row used as V.
 
         Keyword Args:
-            kv_format (SparseKVFormat): must be BF16.
+            kv_format (SparseKVFormat): BF16 or ROW_BFP4 (requires K_DIM=512).
             scale (float, optional): defaults to K_DIM ** -0.5.
             k_chunk_size (int): keys per chunk, default 128.
             compute_kernel_config (ttnn.DeviceComputeKernelConfig, optional): compute settings.
@@ -541,7 +544,7 @@ void bind_sdpa(nb::module_& mod) {
             sub_core_grids (ttnn.CoreRangeSet, optional): worker cores.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
             stage_history (bool, optional): sample and stage full history blocks in available L1 for
-                512-wide BF16 rows. Useful for compact history with repeated picks. Defaults to False.
+                512-wide rows. Useful for compact history with repeated picks. Defaults to False.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW_MAJOR BF16.
         )doc",

@@ -34,6 +34,9 @@ constexpr bool EXP_APPROX_MODE = get_compile_time_arg_val(sparse_sdpa::compute_c
 #include "api/compute/experimental/matmul_custom.h"
 #include "api/compute/experimental/indexer_mul_custom.h"
 #include "api/compute/pack_untilize.h"
+#ifdef SPARSE_SDPA_ROW_BFP4
+#include "sparse_sdpa_bfp4.hpp"
+#endif
 
 namespace ckl = compute_kernel_lib;
 
@@ -527,6 +530,10 @@ void kernel_main() {
             ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::CHUNK_BASE);
         const uint32_t seg_kind =
             ckernel::read_tile_value(cb_ctrl, /*tile=*/0, /*element_offset=*/sparse_sdpa::control_message::SEG_KIND);
+#ifdef SPARSE_SDPA_ROW_BFP4
+        const uint32_t history_begin =
+            ckernel::read_tile_value(cb_ctrl, 0, sparse_sdpa::control_message::HISTORY_BEGIN);
+#endif
         sdpa_cb_pop_front_out_of_line(cb_ctrl, 1);
         // Whole-token active chunk count: the boundary mask lives on the token's last active chunk.
         const uint32_t token_chunks = (num_valid_keys + k_chunk_keys - 1) / k_chunk_keys;
@@ -631,6 +638,10 @@ void kernel_main() {
                     sdpa_cb_pop_front_out_of_line(cb_k_rm, dq_slab_group * tt::constants::TILE_HEIGHT);
                 }
                 sdpa_cb_push_back_out_of_line(cb_k_in, Skt * k_in_row_tiles);
+#ifdef SPARSE_SDPA_ROW_BFP4
+            } else if (chunk_base + chunk >= history_begin) {
+                row_bfp4_to_tiles<Skt, DHt>(cb_k_rm, cb_k_rope_rm, cb_k_in);
+#endif
             } else {
                 // tilize K rows -> [Skt, DHt] (waits on reader cb_k_rm -> absorbs the K-read stall)
                 compute_kernel_lib::tilize<DHt, cb_k_rm, cb_k_in>(
