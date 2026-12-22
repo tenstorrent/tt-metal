@@ -1983,7 +1983,7 @@ def test_multirank_stream_custom_wording_targets_mismatch_and_validate_fail(mult
     assert not placed_keys
 
 
-def test_multirank_stream_refuses_out_of_order_yield_and_subset_arg_error(multirank_canonical_env, monkeypatch):
+def test_multirank_stream_subset_arg_error_fails_before_prepare(multirank_canonical_env, monkeypatch):
     env = multirank_canonical_env
     # Subset argument-check phase fails every listed rank before prepare() runs.
     monkeypatch.setattr(canonical_module, "mesh_holding", lambda: (0, 2, 1))
@@ -2007,8 +2007,10 @@ def test_multirank_stream_refuses_out_of_order_yield_and_subset_arg_error(multir
         for e in sub_err.values()
     ), sub_err
     assert subset_prepare_called == [False, False]
-    monkeypatch.setattr(canonical_module, "mesh_holding", lambda: (0, 1, 1))
 
+
+def test_multirank_stream_refuses_out_of_order_yield(multirank_canonical_env, monkeypatch):
+    env = multirank_canonical_env
     # Out-of-order stream yields are refused before _place runs on single-rank and 2-rank shared-mesh streams.
     by_rank: dict[int, list[str]] = {0: [], 1: []}
     monkeypatch.setattr(

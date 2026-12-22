@@ -18,9 +18,8 @@ import ttml
 from ttml.distributed_checkpointing import _coordinator
 
 _HERE = os.path.dirname(os.path.abspath(__file__))
-for _path in (_HERE, os.path.dirname(_HERE)):
-    if _path not in sys.path:
-        sys.path.insert(0, _path)
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
 
 
 @pytest.fixture(autouse=True)
