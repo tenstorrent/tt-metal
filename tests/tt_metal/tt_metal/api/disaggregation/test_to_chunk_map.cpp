@@ -196,6 +196,7 @@ TEST(ToChunkMap, CPU_M3KvMatchesReference) {
             .temporal = temporal::Dense{},
             .arch = tt::ARCH::BLACKHOLE};
         std::vector<MeshCoordinate> coords;
+        coords.reserve(mesh_cols);
         for (uint32_t c = 0; c < mesh_cols; ++c) {
             coords.emplace_back(group, c);
         }
@@ -455,7 +456,7 @@ const PrefillLayout kTwoStages = {
          {.mesh = 1, .first_layer = 2, .num_layers = 3, .bases = {0x20000, 0x90000, 0xE0000}}},
     .index_k_layers = {1, 2, 4}};
 
-uint32_t cache_of(uint32_t cfg) { return cfg < kPrefillCols ? 0 : (cfg < 2 * kPrefillCols ? 1 : 2); }
+uint32_t cache_of(uint32_t cfg) { return std::min(cfg / kPrefillCols, 2u); }
 
 CacheLayoutModel m3_prefill_model(const PrefillLayout& layout) {
     GenerationPolicy policy;
@@ -1003,6 +1004,7 @@ TEST(ToChunkMap, CPU_ARowMajorCacheChunksTokensOfAlignedPages) {
     policy.k_chunk_size = KChunkSize{kTileLocal};
     policy.device_chunk_size = DeviceChunkSize{per_dev_seq};
     std::vector<MeshCoordinate> coords;
+    coords.reserve(sp);
     for (uint32_t r = 0; r < sp; ++r) {
         coords.emplace_back(r, 0);
     }
@@ -1136,6 +1138,7 @@ TEST(ToChunkMap, CPU_RejectsUnimplementedTemporalPolicies) {
 TEST(ToChunkMap, CPU_GappedPublishedLayersLeaveTheGapAtSizeZero) {
     const uint32_t total_layers = 106;
     std::vector<uint32_t> published;
+    published.reserve(total_layers);
     for (uint32_t layer = 0; layer < 54; ++layer) {
         published.push_back(layer);
     }

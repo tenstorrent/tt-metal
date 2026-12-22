@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <string>
 #include <utility>
@@ -339,9 +340,9 @@ Located locate_one(
 // Whether distribution coord `t` holds seq shard `seq_shard`: the shard index is row-major over the
 // seq-shard axes, the first (outermost) axis varying slowest.
 bool holds_seq_shard(const Derived& d, const MeshShape& dist, const MeshCoordinate& t, uint32_t seq_shard) {
-    for (auto axis = d.seq_mesh_axes.rbegin(); axis != d.seq_mesh_axes.rend(); ++axis) {
-        const uint32_t extent = dist[static_cast<int>(*axis)];
-        if (t[static_cast<int32_t>(*axis)] != seq_shard % extent) {
+    for (const uint32_t axis : std::views::reverse(d.seq_mesh_axes)) {
+        const uint32_t extent = dist[static_cast<int>(axis)];
+        if (t[static_cast<int32_t>(axis)] != seq_shard % extent) {
             return false;
         }
         seq_shard /= extent;
