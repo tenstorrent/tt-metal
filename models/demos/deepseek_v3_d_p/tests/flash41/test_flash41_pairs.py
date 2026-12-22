@@ -51,7 +51,6 @@ def test_pair_history(mesh_device):
 
     def run():
         cache.write(x, x[..., :128], meta)
-        cache.gather_keys(meta)
         select_pairs(meta, scores, positions, indices, 2)
 
     for _ in range(2):
@@ -73,15 +72,18 @@ def test_pair_history(mesh_device):
             cap = end // 64 * 64
             n = max(0, (cap - start) // 2)
             expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n]
-            for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.scratch.keys, 128)):
+            for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.active_keys, 128)):
                 shards = ttnn.get_device_tensors(ttnn.from_device(dst))
                 assert len(shards) == 32
                 for rank, shard in enumerate(shards):
                     rows = expected[:, :, :w].reshape(2, -1, 32, 32, w)[:, :, rank]
                     assert torch.equal(ttnn.to_torch(shard).reshape_as(rows), rows)
-                for replica in ttnn.get_device_tensors(ttnn.from_device(active)):
+                for rank, replica in enumerate(ttnn.get_device_tensors(ttnn.from_device(active))):
                     got = ttnn.to_torch(replica).reshape(-1, w)
-                    assert torch.equal(got[: cap // 2], expected[slot, : cap // 2, :w])
+                    pairs = torch.arange(cap // 2)
+                    if active is cache.active_keys:
+                        pairs = pairs[pairs // 32 % 32 == rank]
+                    assert torch.equal(got[: len(pairs)], expected[slot, pairs, :w])
             got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
             col = torch.arange(640)
