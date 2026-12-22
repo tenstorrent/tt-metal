@@ -37,7 +37,7 @@ inline void _calculate_dropout_sfp_rows_() {
     TTI_SFPIADD(RAND_INDEX_STRIDE, p_sfpu::LREG4, p_sfpu::LREG4, SFPIADD_MOD1_IMM_NO_CC);  // next pass's index
     _rand_mix_<p_sfpu::LREG3, p_sfpu::LREG5, p_sfpu::LREG0>();                             // LREG3 = random
     TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::DEFAULT, ADDR_MOD_7, 0 /* done */, 0 /* dest_reg */);
-    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);       // LREG3 = random
+    TTI_SFPMUL(p_sfpu::LREG0, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
     TTI_SFPSETSGN(SFPSETSGN_SIGN_POSITIVE, p_sfpu::LREG3, p_sfpu::LREG3, SFPSETSGN_MOD1_ARG_IMM);  // rand &= 0x7FFFFFFF
     TTI_SFPIADD(0 /* imm12 */, p_sfpu::LREG2, p_sfpu::LREG3, p_sfpiadd::MOD1_SUB_CC_GTE0);  // CC = (prob - rand >= 0)
     TTI_SFPMOV(p_sfpu::LCONST_0, p_sfpu::LREG0, 0 /* mod1 */);
@@ -69,11 +69,14 @@ inline void calculate_dropout(const std::uint32_t probability, const std::uint32
     LLK_ASSERT(
         probability <= DROPOUT_PROBABILITY_MAX,
         "dropout: probability is p * INT_MAX and is compared signed; bit 31 must be clear");
+    // The compute API always runs dropout_kernel_init before dropout_tile. In a release build this assert compiles
+    // out, and a dropout without dropout_init would draw from key 0.
     LLK_ASSERT(_dropout_stream_().ready, "dropout: call dropout_init first");
     _dropout_load_u32_(p_sfpu::LREG1, scale);
-    _rand_begin_face_<p_sfpu::LREG4, ITERATIONS>(_dropout_stream_());
     if (probability == 0) {
-        // The compare drops rand == 0 even at p = 0, so p = 0 skips it to keep every datum.
+        // p = 0 keeps every datum: skip the RNG setup, but keep the counter moving
+        // so later faces' indices stay identical to the p > 0 stream.
+        _dropout_stream_().counter += ITERATIONS * RAND_INDEX_STRIDE;
 #pragma GCC unroll 8
         for (int d = 0; d < ITERATIONS; d++) {
             _calculate_dropout_scale_sfp_rows_();
@@ -81,6 +84,7 @@ inline void calculate_dropout(const std::uint32_t probability, const std::uint32
         return;
     }
     _dropout_load_u32_(p_sfpu::LREG2, probability);
+    _rand_begin_face_<p_sfpu::LREG4, ITERATIONS>(_dropout_stream_());
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
         _calculate_dropout_sfp_rows_();

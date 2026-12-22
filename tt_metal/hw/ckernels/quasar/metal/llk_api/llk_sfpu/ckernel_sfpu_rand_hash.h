@@ -57,7 +57,10 @@ constexpr std::uint32_t FP32_HALF_MASK = 0xFFFF;
 
 // Body = head (x ^= index, mix, SFPCAST, SFPSETSGN) + tail (SFPIADD, SFPMAD, SFPSHFT, SFPSTORE); the
 // per-row-normalize path issues SFPMULI between the two replays.
-constexpr std::uint32_t RAND_MIX_LEN = 20;
+constexpr std::uint32_t RAND_MUL_ROUND_LEN = 5;  // instructions in _rand_mul_round_
+constexpr std::uint32_t RAND_SHIFT_XOR_LEN = 2;  // the SFPSHFT + SFPXOR pair between rounds
+constexpr std::uint32_t RAND_KEY_XOR_LEN = 1;    // the key XOR after round 1
+constexpr std::uint32_t RAND_MIX_LEN = 3 * RAND_MUL_ROUND_LEN + 2 * RAND_SHIFT_XOR_LEN + RAND_KEY_XOR_LEN;  // = 20
 constexpr std::uint32_t RAND_TO_UNIT_LEN = 2;
 constexpr std::uint32_t RAND_HEAD_LEN = 1 + RAND_MIX_LEN + RAND_TO_UNIT_LEN;
 constexpr std::uint32_t RAND_TAIL_LEN = 4;
