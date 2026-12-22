@@ -4,6 +4,9 @@
 
 """Smoke tests for ttml.datasets and ttml.trainers (no device required)."""
 
+import pickle
+from types import SimpleNamespace
+
 import numpy as np
 import pytest
 
@@ -341,3 +344,72 @@ def test_sft_trainer_deprecated_lr_schedule(monkeypatch, expect_error):
         assert _stepped_lrs(monkeypatch, lr=0.5, lr_schedule=lambda step: absolute_lrs[step]) == absolute_lrs
     with expect_error(ValueError, "not both"):
         _stepped_lrs(monkeypatch, lr_lambda=lambda step: 1.0, lr_schedule=lambda step: 1.0)
+
+
+def test_save_checkpoint_gathers_sharded_parameters(monkeypatch, tmp_path):
+    """A tensor-parallel parameter is saved gathered by its label, not as one device's shard."""
+    from ttml.trainers import SFTConfig, SFTTrainer
+
+    full = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    shard = full[:, :, :2]
+
+    class _ShardedTensor:
+        tensor = None
+
+        def __init__(self):
+            self.tensor = self
+
+        def shape(self):
+            return shard.shape
+
+        def to_numpy(self, dtype=None, composer=None):
+            return shard
+
+    class _Sharding:
+        def gather(self, tensor, verify_replicas=False):
+            assert verify_replicas
+            return full
+
+    monkeypatch.setattr(ttml.Sharding, "from_tensor", classmethod(lambda cls, tensor: _Sharding()))
+
+    trainer = object.__new__(SFTTrainer)
+    trainer.config = SFTConfig(checkpoint_dir=str(tmp_path))
+    trainer._checkpoint_saver = None
+    trainer.model = SimpleNamespace(parameters=lambda: {"w": _ShardedTensor()})
+    trainer.step = 3
+
+    trainer._save_checkpoint()
+
+    with open(tmp_path / "step_3.pkl", "rb") as f:
+        ckpt = pickle.load(f)
+    assert ckpt["step"] == 3
+    np.testing.assert_array_equal(ckpt["model_state"]["w"], full)
+
+
+def test_load_checkpoint_reshards_parameters_by_label(monkeypatch, tmp_path):
+    """The default loader distributes each saved array by the live parameter's label."""
+    from ttml.trainers import SFTTrainer
+
+    arr = np.arange(24, dtype=np.float32).reshape(2, 3, 4)
+    with open(tmp_path / "step_5.pkl", "wb") as f:
+        pickle.dump({"step": 5, "model_state": {"w": arr}}, f)
+    mapper = object()
+    calls = []
+
+    class _Sharding:
+        def derive_mapper(self):
+            return mapper
+
+    monkeypatch.setattr(ttml.Sharding, "from_tensor", classmethod(lambda cls, tensor: _Sharding()))
+    monkeypatch.setattr(ttml.autograd, "assign_numpy", lambda tensor, array, **kw: calls.append((tensor, array, kw)))
+
+    param = object()
+    trainer = object.__new__(SFTTrainer)
+    trainer._checkpoint_loader = None
+    trainer.model = SimpleNamespace(parameters=lambda: {"w": param})
+    trainer.step = 0
+
+    assert trainer.load_checkpoint(str(tmp_path / "step_5.pkl")) == 5
+    assert calls[0][0] is param
+    np.testing.assert_array_equal(calls[0][1], arr)
+    assert calls[0][2].get("mapper") is mapper

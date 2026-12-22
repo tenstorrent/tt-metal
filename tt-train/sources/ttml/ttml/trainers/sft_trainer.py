@@ -424,8 +424,9 @@ class SFTTrainer:
     def _save_checkpoint(self) -> None:
         """Persist a checkpoint via ``checkpoint_saver`` (or the default).
 
-        The default saver stores ``{step, model_state}`` (model parameters as
-        FLOAT32 numpy arrays).  When ``checkpoint_saver`` was provided to
+        The default saver stores ``{step, model_state}`` (each model parameter
+        gathered to its full array by its topology label, as FLOAT32).  When
+        ``checkpoint_saver`` was provided to
         ``__init__`` it is called instead — callers use this hook to embed
         tokenizers, configs, RNG state, etc.
 
@@ -449,22 +450,11 @@ class SFTTrainer:
         state = {}
         for name, param in self.model.parameters().items():
             tensor = param.tensor if hasattr(param, "tensor") else param
-            # In multi-device (DDP) setups parameter tensors are distributed across
-            # the mesh, so the underlying host storage carries the full mesh shape
-            # (e.g. [1, 64]) and ``to_numpy()`` without a composer trips the
-            # single-buffer assertion in ``host_buffer::get_host_buffer``.
-            # ``ttnn.get_device_tensors(device_tensor)[0]`` does not help: the
-            # returned tensor still references the parent mesh storage and hits
-            # the same error once moved to host.
-            #
-            # Aggregate via the loss composer (concat along tensor dim 0). Since
-            # DDP replicates weights, every device holds an identical copy, so
-            # the first ``per_replica_dim0`` rows of the concatenated array are
-            # exactly one replica.
-            # TODO: support TP / sharded parameters with a model-aware composer.
-            param_np = tensor.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer)
-            per_replica_dim0 = tensor.shape()[0]
-            state[name] = param_np[:per_replica_dim0]
+            # Gather by the parameter's own topology label: replicated axes keep one copy and a
+            # tensor-parallel axis concatenates its shards along the sharded dim. verify_replicas
+            # refuses a label whose replicas differ, instead of saving one device's shard.
+            gathered = ttml.Sharding.from_tensor(tensor).gather(tensor, verify_replicas=True)
+            state[name] = np.asarray(gathered, dtype=np.float32)
 
         with open(path, "wb") as f:
             pickle.dump({"step": self.step, "model_state": state}, f)
@@ -493,7 +483,9 @@ class SFTTrainer:
         for name, arr in model_state.items():
             if name not in params:
                 continue
-            ttml.autograd.assign_numpy(params[name], arr)
+            param = params[name]
+            mapper = ttml.Sharding.from_tensor(param).derive_mapper()
+            ttml.autograd.assign_numpy(param, arr, mapper=mapper)
 
         self.step = step
         return step
