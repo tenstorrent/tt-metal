@@ -152,6 +152,62 @@ def test_calculate_pcc_varying_tensors_unchanged():
     assert calculate_pcc(golden, -golden) == pytest.approx(-1.0)
 
 
+@pytest.mark.parametrize("dtype", _PCC_DTYPES + [torch.int32], ids=str)
+@pytest.mark.parametrize("num_elements", [1024, 8192])
+def test_calculate_pcc_matches_masked_numpy_corrcoef(dtype, num_elements):
+    """Same value as np.ma.corrcoef on masked arrays of the zeroed inputs."""
+    gen = torch.Generator().manual_seed(num_elements)
+    golden = torch.randn(num_elements, generator=gen) * 100
+    input = golden + 10 * torch.randn(num_elements, generator=gen)
+    golden, input = golden.to(dtype), input.to(dtype)
+    if dtype.is_floating_point:
+        golden[::7] = float("nan")
+        golden[::13] = float("-inf")
+        input[::11] = float("inf")
+        input[3::17] = float("nan")
+
+    def zeroed(x):
+        x = x.double().numpy().copy()
+        x[~np.isfinite(x)] = 0
+        return np.ma.masked_invalid(x)
+
+    expected = np.min(np.ma.corrcoef(zeroed(golden), zeroed(input)))
+    assert calculate_pcc(golden, input) == pytest.approx(expected, abs=1e-12)
+
+
+@pytest.mark.parametrize(
+    "golden, input, expected",
+    [
+        ([], [], 1.0),
+        ([float("nan")] * 4, [float("nan")] * 4, 1.0),
+        ([float("nan")] * 4, [1.0, 2.0, 3.0, 4.0], 0.0),
+        ([float("inf")] * 4, [1.0, 2.0, 3.0, 4.0], 0.0),
+        ([1.0, 2.0, 3.0], [1.0, 2.0, 3.0], 1.0),
+        ([1.0, float("nan"), 3.0], [1.0, float("nan"), 3.0], 1.0),
+        ([1.0, 2.0, float("nan"), 4.0], [1.0, float("inf"), 3.0, float("-inf")], None),
+        # Not computable in float64 (true r = 0.5), falls back to 1.0.
+        ([1e200, -1e200, 3e200], [1.0, 2.0, 3.0], 1.0),
+    ],
+    ids=[
+        "empty",
+        "all_nan",
+        "one_all_nan",
+        "one_all_inf",
+        "equal",
+        "equal_with_nan",
+        "masked_lanes",
+        "variance_overflow",
+    ],
+)
+def test_calculate_pcc_edge_cases(golden, input, expected):
+    golden = torch.tensor(golden, dtype=torch.float64)
+    input = torch.tensor(input, dtype=torch.float64)
+    if expected is None:
+        # Zeroed lanes: [1, 2, 0, 4] vs [1, 0, 3, 0].
+        expected = np.corrcoef([1.0, 2.0, 0.0, 4.0], [1.0, 0.0, 3.0, 0.0])[0, 1]
+    assert calculate_pcc(golden, input) == pytest.approx(expected, abs=1e-12)
+
+
 def _bf16_steps_around_one(n=_PCC_NUM_ELEMENTS):
     """Distinct bf16 values just above 1.0, all within Float16_b tolerance of 1.0."""
     steps = torch.arange(n) % 4
