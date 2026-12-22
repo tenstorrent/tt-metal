@@ -1048,8 +1048,8 @@ Float16_b Dest. Both models agree bit for bit.
 | Op | Kernel |
 |---|---|
 | `Abs()` | `calculate_abs`: SFPABS, which clears the sign of -0.0 and of a NaN |
-| `Signbit()` | `calculate_signbit`: the sign bit as 1.0 or 0.0, so -0.0 and a negative NaN give 1.0 |
-| `ZeroComp(compare)` | `calculate_zero_comp`: 1.0 where the comparison with zero holds. It compares the word as an integer, so -0.0 is zero and a NaN is nonzero on the side of its sign |
+| `Signbit()` | `calculate_signbit`: the sign bit as 1.0 or 0.0, so -0.0 and a negative NaN give 1.0. On an integer Dest, the integer 1 for a negative value |
+| `ZeroComp(compare)` | `calculate_zero_comp`: 1.0 where the comparison with zero holds. It compares the word as an integer, so -0.0 is zero and a NaN is nonzero on the side of its sign. On an integer Dest (Int32, Int16, Int8, UInt16, UInt8) it is an integer compare, giving the integer 1 or 0 |
 | `Rounding(op)` | `ckernel_sfpu_rounding_ops.h`: trunc masks the fraction bits off and keeps the sign, floor and ceil step the trunc by one with an SFPGT and an SFPMAD, frac is x - trunc(x), and round is to nearest even below 2**23 |
 | `ReluMin(threshold)` | `_relu_min_`: an SFPGT and SFPMOV raise x to the threshold. A NaN passes |
 | `ReluMax(threshold)` | `_relu_max_`: x capped at the threshold, then SFPNONLINEAR's ReLU |

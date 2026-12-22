@@ -1917,13 +1917,18 @@ def _variant_dest_format(variant: QuasarSfpuVariant) -> DataFormat:
 
 def _heavyweight_unary(mathop: MathOperation, variant: QuasarSfpuVariant) -> bool:
     """Whether the heavyweight golden models this op on this route: a float
-    input, and a Float32 or Float16_b Dest.
+    input and a Float32 or Float16_b Dest, or a comparison or signbit on an
+    integer Dest.
 
     Signbit on a Float16_b Dest stays on UnarySFPUGolden. Its stimuli hold a
     NaN of each sign, which a 16-bit Dest keeps, but the golden's bf16 casts
     (the L1 decode, and torch's fp32 to bf16) give every NaN one sign.
     """
     dest_format = _variant_dest_format(variant)
+    if mathop in COMP_FORMAT_OPS and dest_format.is_integer():
+        # The comparisons and signbit on an integer Dest, which is 32-bit
+        # exactly when dest_acc is on.
+        return dest_format.is_32_bit() == (variant.dest_acc == DestAccumulation.Yes)
     return (
         (mathop in HEAVYWEIGHT_UNARY_OPS or mathop == MathOperation.Exp)
         and format_dict[variant.formats.input_format].is_floating_point
@@ -1955,7 +1960,7 @@ def unary_golden(
         src_A,
         formats.input_format,
         formats.output_format,
-        dest_acc=dest_format == DataFormat.Float32,
+        dest_acc=dest_format.is_32_bit(),
         dest_format=dest_format,
     )
 

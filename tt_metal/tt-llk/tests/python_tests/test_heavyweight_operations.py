@@ -3687,3 +3687,32 @@ def test_unary_max_min_on_int32_is_an_integer_compare(model):
         twos_complement=True,
     )
     assert out[:4].tolist() == [-5, 7, -(2**31), 1000]
+
+
+@pytest.mark.parametrize(
+    "fmt, values",
+    [
+        (DataFormat.Int32, [-5, 0, 7]),
+        (DataFormat.Int16, [-5, 0, 7]),
+        (DataFormat.Int8, [-5, 0, 7]),
+        (DataFormat.UInt16, [65535, 0, 7]),
+        (DataFormat.UInt8, [255, 0, 7]),
+    ],
+    ids=lambda v: v.name if isinstance(v, DataFormat) else None,
+)
+def test_zero_comp_and_signbit_on_an_integer_dest(fmt, values):
+    """An integer compare, 1 or 0 as an integer. An unsigned value is never
+    negative."""
+    x = torch.tensor((values * 1024)[:1024], dtype=torch.int64)
+    negative = [int(v < 0) for v in values]
+
+    def run(op):
+        return (
+            get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+            .run(x, fmt, fmt, dest_acc=fmt.is_32_bit())[: len(values)]
+            .tolist()
+        )
+
+    assert run(ZeroComp(ZeroCompare.LESS)) == negative
+    assert run(ZeroComp(ZeroCompare.EQUAL)) == [int(v == 0) for v in values]
+    assert run(Signbit()) == negative
