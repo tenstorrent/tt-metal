@@ -1027,7 +1027,7 @@ class TTAtomAttentionEncoder(Module):
             n_trunks = int(c_l_q.shape[-3])
 
             cl_relu = ttnn.relu(c_l_q)
-            ttnn.deallocate(c_l_q)
+            safe_deallocate(c_l_q, c_l, q_in)
             cl_proj = self.linear_no_bias_cl(cl_relu)
             ttnn.deallocate(cl_relu)
             cl_bcast, _ = _ensure_tile_with_shape_and_dtype(
@@ -1039,7 +1039,7 @@ class TTAtomAttentionEncoder(Module):
 
             # cm_term: linear_no_bias_cm(relu(c_l_k)) reshaped to [*c_lead, n_trunks, 1, n_keys, c_atompair]
             cm_relu = ttnn.relu(c_l_k)
-            ttnn.deallocate(c_l_k)
+            safe_deallocate(c_l_k, c_l, q_in)
             cm_proj = self.linear_no_bias_cm(cm_relu)
             ttnn.deallocate(cm_relu)
             cm_bcast = ttnn.reshape(cm_proj, (*c_lead, n_trunks, 1, self.n_keys, self.c_atompair))
