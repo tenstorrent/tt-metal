@@ -998,6 +998,9 @@ std::vector<Tensor> chunk_gdn(
     // program is enqueued.
     std::optional<tt::tt_metal::experimental::SRAMArena> handoff_arena;
     if (attrs.impl == ChunkGdnImpl::Fused) {
+        // A command list would replay the arena's addresses after it is released.
+        ttnn::device_operation::detail::throw_if_recording_command_list(
+            "chunk_gdn (fused: per-call hand-off SRAMArena)");
         const auto tiles = fused_handoff_tiles(attrs);
         handoff_arena.emplace(tt::tt_metal::experimental::SRAMArena::allocate(
             *q.device(),
