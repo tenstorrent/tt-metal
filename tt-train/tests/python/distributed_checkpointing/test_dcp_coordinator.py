@@ -1283,9 +1283,15 @@ def test_a_check_that_fails_on_one_rank_stops_every_rank_before_any_device_work(
 
 def test_validate_header_fails_collectively_before_any_device_work(tmp_path, monkeypatch):
     """A ``validate_header`` hook failing on one rank stops every rank with ``CheckpointError`` before any FSDP
-    resharding or tensor placement, and a non-callable hook fails every rank during argument checking. Passing a
-    validator that mutates its argument does not mutate ``LoadResult.header``."""
-    _, _, _, _, shards, load_body = _four_rank_load(tmp_path, monkeypatch)
+    resharding or tensor placement; a non-callable hook or ``bytes`` path fails every rank during argument checking.
+    Passing a validator that mutates top-level or nested header fields does not mutate ``LoadResult.header``."""
+    _, path, _, _, shards, load_body = _four_rank_load(tmp_path, monkeypatch)
+    header_path = os.path.join(path, "header.json")
+    raw_header = json.loads(open(header_path, encoding="utf-8").read())
+    raw_header["user"] = {"step": 5, "nested": {"k": 1}}
+    with open(header_path, "w", encoding="utf-8") as f:
+        json.dump(raw_header, f)
+
     resharded: list[int] = []
     monkeypatch.setattr(_load, "reshard_fsdp_modules", lambda model: (resharded.append(1), [])[1])
 
@@ -1318,13 +1324,39 @@ def test_validate_header_fails_collectively_before_any_device_work(tmp_path, mon
         assert "validate_header must be callable or None" in str(err), (rank, str(err))
     assert resharded == [] and shards == {}
 
-    def mutate_header(header):
-        header["mutated"] = True
+    # A bytes path on one rank also fails collectively inside checking the arguments instead of crashing crc31.
+    this = threading.local()
+    monkeypatch.setattr(_load, "current_group", lambda ranks=None: this.group)
 
-    results, errors = _run_ranks(4, lambda group, fake: load_body(group, fake, validate_header=mutate_header))
+    def _load_bytes_on_rank_1(group, _fake):
+        this.group = group
+        return _load.load(path.encode() if group.rank == 1 else path, model=object())
+
+    _, errors = _run_ranks(4, _load_bytes_on_rank_1)
+    assert set(errors) == {0, 1, 2, 3}, errors
+    for rank, err in errors.items():
+        assert type(err) is CheckpointError, (rank, type(err))
+        assert "checking the arguments failed on rank(s) [1] of 4" in str(err), (rank, str(err))
+        assert "ckpt_dir must be str or os.PathLike[str]" in str(err), (rank, str(err))
+
+    # Re-bind load_body's current_group for the deep-copy isolation check.
+    _, path2, _, _, _, load_body2 = _four_rank_load(tmp_path / "copy_check", monkeypatch)
+    header_path2 = os.path.join(path2, "header.json")
+    raw_header2 = json.loads(open(header_path2, encoding="utf-8").read())
+    raw_header2["user"] = {"step": 5, "nested": {"k": 1}}
+    with open(header_path2, "w", encoding="utf-8") as f:
+        json.dump(raw_header2, f)
+
+    def mutate_header(header):
+        assert header == {"step": 5, "nested": {"k": 1}}
+        header["step"] = 999
+        header["mutated"] = True
+        header["nested"]["k"] = 999
+
+    results, errors = _run_ranks(4, lambda group, fake: load_body2(group, fake, validate_header=mutate_header))
     assert errors == {}, errors
     for rank, res in results.items():
-        assert "mutated" not in res.header, (rank, res.header)
+        assert res.header == {"step": 5, "nested": {"k": 1}}, (rank, res.header)
 
 
 def test_listed_ranks_holding_part_of_a_mesh_are_refused_before_any_device_work(tmp_path, monkeypatch):

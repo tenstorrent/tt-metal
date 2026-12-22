@@ -4,6 +4,6 @@
 
 """Shared helper utilities for ``ttml.trainers``."""
 
-from .dcp_checkpointing import DcpCheckpointing
+from .dcp_checkpointing import DcpCheckpointing, tt_metal_version
 
-__all__ = ["DcpCheckpointing"]
+__all__ = ["DcpCheckpointing", "tt_metal_version"]
