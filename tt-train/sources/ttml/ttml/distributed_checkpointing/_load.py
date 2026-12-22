@@ -13,6 +13,7 @@ never corrupt the next save.
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 import time
@@ -486,7 +487,7 @@ def load(
 
     Everything that can be checked without reading tensor data is checked before the first tensor is placed: keys,
     shapes, dtypes, layouts, param groups, the sizes of the data files and the stored RNG state. When
-    ``validate_header`` is given, it is called with a shallow copy of the checkpoint's user header dict inside the
+    ``validate_header`` is given, it is called with a deep copy of the checkpoint's user header dict inside the
     pre-load check phase, before any FSDP resharding, device work or state mutation; any exception it raises fails the
     load collectively on every rank as a ``CheckpointError`` (with the original exception as ``__cause__`` on the
     failing rank). A failure after that (a
@@ -519,7 +520,10 @@ def load(
         check_threads(threads)
         # Read off the open mesh, no device work: checked across the ranks once the phase has passed.
         holding = mesh_holding() if group.subset else None
-        return os.path.abspath(ckpt_dir), holding
+        resolved = os.fspath(ckpt_dir)
+        if not isinstance(resolved, str):
+            raise TypeError(f"ckpt_dir must be str or os.PathLike[str], got {type(resolved).__name__}")
+        return os.path.abspath(resolved), holding
 
     # In a phase of its own: a rank called with a bad argument (a None directory from a find_latest that saw no
     # checkpoint) then stops every rank instead of leaving them waiting in the first collective.
@@ -552,7 +556,7 @@ def load(
         header = read_checked_header(ckpt_dir)
         train_state = train_state_of(header, ckpt_dir)
         if validate_header is not None:
-            validate_header(dict(header["user"]))
+            validate_header(copy.deepcopy(header["user"]))
         missing_state = missing_train_state(train_state, scheduler=scheduler, dataloader=dataloader, rng=rng, rank=rank)
         if strict and missing_state:
             raise missing_train_state_error(missing_state, rng_by_default=rng_by_default)
