@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Serial prefill runtime. External slot storage and all captured inputs have fixed addresses."""
 
+import os
 from pathlib import Path
 
 import torch
@@ -15,7 +16,7 @@ from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41_config import FlashConfig
 from models.demos.deepseek_v3_d_p.tt.kv_ack import send_layer_ack
 from models.demos.deepseek_v3_d_p.tt.runners.input_prep import _upload_ids
-from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import CapturedCall, SubDeviceTraceController
 
 from .stage import FlashStage
 
@@ -28,6 +29,7 @@ class FlashRuntime:
         self.config = params
         self.checkpoint = checkpoint
         self.traces = {}
+        self.overlap = None
         self.sink = None
         self.service = None
         self.stage = None
@@ -57,9 +59,17 @@ class FlashRuntime:
         self.ids = _upload_ids(rows, mesh, mesh_shape=(8, 4), sp_axis=0)
         warm = chunk_record_words(PrefillChunk(0, 0, CHUNK))
         self.records = [device_record(warm, mesh) for _ in range(width)]
-        for _ in range(2):
-            self._run(width)
-        ttnn.synchronize_device(mesh)
+        profile = os.getenv("TT_SPARSE_MLA_OVERLAP_PROFILE", "off").lower()
+        if profile not in ("", "0", "off", "none"):
+            self.overlap = self.stage.scratch
+            self.overlap.enable_overlap(profile)
+        try:
+            for _ in range(2):
+                self._run(width)
+            ttnn.synchronize_device(mesh)
+        except BaseException:
+            self.release_trace()
+            raise
 
     def claim_persistent_input(self) -> ttnn.Tensor:
         """The shared runner drains H2D tokens straight into the captured address."""
@@ -95,18 +105,31 @@ class FlashRuntime:
         if not self.config.use_trace or self.traces or kv_cache.state.has_history:
             raise RuntimeError("Capture once on a fresh trace-enabled stage")
         counts = range(1, self.config.forward_chunks + 1)
-        for count in counts:
-            self._run(count, service=self.service)
         mesh = self.mesh_device
-        ttnn.synchronize_device(mesh)
         try:
+            for count in counts:
+                self._run(count, service=self.service)
+            ttnn.synchronize_device(mesh)
             # A padded final forward replays only the first segment. No
             # placeholder slot can be safely written for an empty chunk.
             for count in counts:
                 if self.config.forward_chunks > 1:
                     before = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
-                trace = self.traces[count] = CapturedCall(mesh)
-                trace.capture(lambda count=count: self._run(count, service=self.service))
+                if self.overlap is None:
+                    trace = self.traces[count] = CapturedCall(mesh)
+                    trace.capture(lambda count=count: self._run(count, service=self.service))
+                else:
+                    # Each chunk contains three manager regions. Record the
+                    # boundaries in one program per real packed chunk count.
+                    trace = self.traces[count] = self.overlap.controller = SubDeviceTraceController(mesh)
+                    trace.begin_capture()
+                    try:
+                        self._run(count, service=self.service)
+                        trace.end_capture()
+                    except BaseException:
+                        trace.abort_capture()
+                        raise
+                    logger.info(f"Flash trace chunks={count} segments={trace.num_segments}")
                 if self.config.forward_chunks > 1:
                     after = ttnn.get_memory_view(mesh, ttnn.BufferType.TRACE)
                     size = (
@@ -128,6 +151,9 @@ class FlashRuntime:
             for trace in self.traces.values():
                 trace.release()
             self.traces.clear()
+        if self.overlap is not None:
+            self.overlap.release_overlap()
+            self.overlap = None
         self.service = None
 
     @staticmethod
@@ -199,7 +225,17 @@ class FlashRuntime:
                 self.sink.layers_completed(layer, layer + 1, c.slot_id, c.actual_start, c.actual_end)
 
         if trace:
-            self.traces[len(real)].replay()
+            program = self.traces[len(real)]
+            if self.overlap is None:
+                program.replay()
+            else:
+                try:
+                    program.replay(sync=False)
+                except BaseException:
+                    # A failed segment can leave the overlap manager loaded.
+                    self.mesh_device.clear_loaded_sub_device_manager()
+                    self.overlap.ccl.reset_sparse_mla_overlap_semaphores()
+                    raise
         else:
             eager_sink = notify if width == 1 and self.sink is not None else None
             self._run(len(real), service=service, on_layer_complete=eager_sink)

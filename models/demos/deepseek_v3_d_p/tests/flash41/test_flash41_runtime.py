@@ -795,3 +795,89 @@ def test_packed_capture_rollback(monkeypatch, expect_error, low_memory):
     runtime.release_trace()
     second = [] if low_memory else [("begin", 22), ("end", 22), ("release", 22)]
     assert events == ["sync", ("begin", 11), ("end", 11), *second, "sync", ("release", 11)]
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
+    """Every split is replayed and released under its owning manager, even on failed capture."""
+    from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import history as H
+
+    cache = SimpleNamespace(state=SlotState(2, 10240))
+    active = []
+    owners = {}
+    released, replayed, cleanup = [], [], []
+    mesh = SimpleNamespace(load_sub_device_manager=active.append, clear_loaded_sub_device_manager=active.pop)
+    runtime = R.FlashRuntime(mesh, None, SimpleNamespace(use_trace=True, forward_chunks=2))
+    runtime.stage = SimpleNamespace(served=cache)
+    scratch = runtime.overlap = H.HistoryScratch.__new__(H.HistoryScratch)
+    scratch.mesh = mesh
+    scratch.prefix, scratch.kv_shard, scratch.kv_gather = "prefix", "shard", "gather"
+    resources = SimpleNamespace(
+        manager_id=41,
+        topk_subdevice_id=0,
+        gather_subdevice_id=1,
+        topk_core_grid="bottom",
+        gather_core_grid="top",
+        ready_semaphore="ready",
+        data_valid_semaphore="valid",
+    )
+    ccl = SimpleNamespace(
+        get_sparse_mla_overlap_resources=lambda profile: resources,
+        reset_sparse_mla_overlap_semaphores=lambda: cleanup.append(("reset", list(active))),
+        release_sparse_mla_overlap_manager=lambda: cleanup.append(("remove", list(active))),
+    )
+    monkeypatch.setattr(H, "get_tt_ccl", lambda _: ccl)
+    scratch.enable_overlap("auto")
+
+    def rank(scores, positions, **options):
+        assert active == [41]
+        assert options == dict(subdevice_id=0, sub_core_grids="bottom", dram_read_noc=R.ttnn.NOC.NOC_0)
+        return "ranked"
+
+    def gather(shard, **options):
+        assert active == [41] and shard == "shard"
+        assert options["subdevice_id"] == 1 and options["sub_core_grids"] == "top"
+        assert options["ready_semaphore"] == "ready" and options["data_valid_semaphore"] == "valid"
+        assert options["output_tensor"] == "gather" and options["gathered_prefix_tensor"] == "prefix"
+        assert options["gathered_slab_global"] == 1024
+        if interrupted and len(owners) == 15:
+            raise KeyboardInterrupt("second packed chunk")
+
+    def run(count, *, service):
+        for _ in range(count * 3):
+            assert scratch.rank_and_gather(None, None) == "ranked"
+            assert not active
+
+    def begin(mesh, cq_id):
+        handle = len(owners)
+        owners[handle] = list(active)
+        return handle
+
+    def check(handle, dst):
+        assert owners[handle] == active
+        dst.append(handle)
+
+    region = SimpleNamespace(total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=100, num_banks=8)
+    monkeypatch.setattr(runtime, "_run", run)
+    monkeypatch.setattr(H, "rank_pairs", rank)
+    monkeypatch.setattr(R.ttnn.experimental, "high_bw_all_gather", gather)
+    monkeypatch.setattr(R.ttnn, "get_memory_view", lambda *args: region)
+    monkeypatch.setattr(R.ttnn, "begin_trace_capture", begin)
+    monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda *args, **kwargs: None)
+    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: None)
+    monkeypatch.setattr(R.ttnn, "release_trace", lambda mesh, tid: check(tid, released))
+    monkeypatch.setattr(R.ttnn, "execute_trace", lambda mesh, tid, **kwargs: check(tid, replayed))
+    if interrupted:
+        with expect_error(KeyboardInterrupt, "second packed chunk"):
+            runtime.capture_trace(cache)
+        assert cleanup == [("reset", []), ("remove", [])]
+    else:
+        runtime.capture_trace(cache)
+        assert [runtime.traces[n].num_segments for n in (1, 2)] == [7, 13]
+        for program in runtime.traces.values():
+            program.replay(sync=False)
+        assert replayed == list(owners)
+        runtime.release_trace()
+        assert cleanup == [("remove", [])]
+    assert not active and not runtime.traces
+    assert released == list(owners)

@@ -11,6 +11,7 @@ from models.demos.deepseek_v3_d_p.tests.flash41.payload import gather_rows, read
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, select_pairs
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.ring_score import RingScore
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
@@ -19,11 +20,20 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, Slo
     [dict(trace_region_size=64 << 20, fabric_config=ttnn.FabricConfig.FABRIC_2D_TORUS_XY)],
     indirect=True,
 )
-def test_pair_history(mesh_device):
+@pytest.mark.parametrize("overlap", [False, True], ids=["serial", "overlap"])
+def test_pair_history(mesh_device, overlap):
     mesh = mesh_device
     storage = SlotStorage(mesh, 2, 15360)  # Last slab is only half populated.
-    cache = History(storage, 2, HistoryScratch(storage))
+    scratch = HistoryScratch(storage)
+    if overlap:
+        scratch.enable_overlap("auto")
+    try:
+        _check_pair_history(mesh, History(storage, 2, scratch))
+    finally:
+        scratch.release_overlap()
 
+
+def _check_pair_history(mesh, cache):
     def record(slot, start, end):
         return ttnn.from_torch(
             torch.tensor([slot, start, end]).reshape(1, 1, 1, 3),
@@ -74,12 +84,16 @@ def test_pair_history(mesh_device):
 
     for _ in range(2):
         run()
-    trace = ttnn.begin_trace_capture(mesh, cq_id=0)
+    poison = ttnn.from_torch(
+        torch.full((1, 1, 32 * cache.stride, 512), -336, dtype=torch.bfloat16),
+        mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
+    )
+    trace = cache.scratch.controller or SubDeviceTraceController(mesh)
+    trace.begin_capture()
     try:
         traced = run()
-    finally:
-        ttnn.end_trace_capture(mesh, trace, cq_id=0)
-    try:
+        trace.end_capture()
+        assert trace.num_segments == (3 if cache.scratch.overlap else 1)
         expected = torch.zeros((2, 32 * cache.stride, 512), dtype=torch.bfloat16)
         plan = (
             (0, 0, 5120),
@@ -96,7 +110,9 @@ def test_pair_history(mesh_device):
             ttnn.copy_host_to_device_tensor(host, x)
             ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
             ttnn.copy_host_to_device_tensor(addresses(start, end), positions)
-            ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
+            # Each chip's stride past the last requested slab must stay untouched.
+            ttnn.copy_host_to_device_tensor(poison, cache.active_kv)
+            trace.replay()
             expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n]
             for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.active_keys, 128)):
                 shards = ttnn.get_device_tensors(ttnn.from_device(dst))
@@ -111,6 +127,8 @@ def test_pair_history(mesh_device):
                         pairs = pairs[pairs // 32 % 32 == rank]
                     else:
                         got = got.reshape(32, -1, 32, w).transpose(0, 1).reshape(-1, w)
+                        moved = max(1, (cap // 2 + 1023) // 1024) * 1024
+                        assert (got[moved:] == -336).all()
                     assert torch.equal(got[: len(pairs)], expected[slot, pairs, :w])
             got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
@@ -143,7 +161,8 @@ def test_pair_history(mesh_device):
             pad = torch.where(col == 0, slot * DEPTH + start % DEPTH, 2**32 - 1)
             assert torch.equal(got, torch.where(p < cap, live, pad))
     finally:
-        ttnn.release_trace(mesh, trace)
+        trace.abort_capture()
+        trace.release()
 
     # Reuse the compiled selector with new buffers and signed scores. For
     # query 5119 exactly 2560 pairs are visible. Ties must prefer earlier rows.

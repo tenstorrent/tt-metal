@@ -4,6 +4,8 @@
 """Device-selected slot history and pair selection shared by adjacent Flash blocks."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
@@ -26,6 +28,9 @@ class HistoryScratch:
 
     def __init__(self, storage, *, two_level_cutover=None):
         mesh = storage.mesh
+        self.mesh = mesh
+        self.overlap = None
+        self.controller = None
         self.capacity = storage.max_seq_len // 2
         self.stride = history_stride(self.capacity)
         self.prefix = uint32_buffer(mesh, 1, 1, 1, 1)
@@ -47,6 +52,17 @@ class HistoryScratch:
             )
             self.two_level_cutover = two_level_cutover
 
+    def enable_overlap(self, profile):
+        self.ccl = get_tt_ccl(self.mesh)
+        self.overlap = self.ccl.get_sparse_mla_overlap_resources(profile)
+        self.controller = SubDeviceTraceController(self.mesh)
+
+    def release_overlap(self):
+        # Called only after releasing all traces under their original managers.
+        if self.overlap is not None:
+            self.ccl.release_sparse_mla_overlap_manager()
+            self.overlap = self.controller = None
+
     def gather(self, **options):
         # The kernel writes max(committed pairs - one slab, 0) on every replay.
         # The collective adds one slab, rounding up within each chip's fixed stride.
@@ -63,8 +79,37 @@ class HistoryScratch:
         )
 
     def rank_and_gather(self, scores, positions, **selection):
-        ranked = rank_pairs(scores, positions, **selection)
-        self.gather()
+        resources = self.overlap
+        if resources is None:
+            ranked = rank_pairs(scores, positions, **selection)
+            self.gather()
+            return ranked
+
+        # GLM's closed overlap region. NoC0 reads scores while the fabric
+        # routers write KV on NoC1. Clearing the manager joins both branches.
+        try:
+            self.controller.sub_device_load(resources.manager_id)
+            try:
+                ranked = rank_pairs(
+                    scores,
+                    positions,
+                    subdevice_id=resources.topk_subdevice_id,
+                    sub_core_grids=resources.topk_core_grid,
+                    dram_read_noc=ttnn.NOC.NOC_0,
+                    **selection,
+                )
+                self.gather(
+                    subdevice_id=resources.gather_subdevice_id,
+                    sub_core_grids=resources.gather_core_grid,
+                    ready_semaphore=resources.ready_semaphore,
+                    data_valid_semaphore=resources.data_valid_semaphore,
+                )
+            finally:
+                self.controller.sub_device_clear()
+        except BaseException:
+            self.controller.abort_capture()
+            self.ccl.reset_sparse_mla_overlap_semaphores()
+            raise
         return ranked
 
 
