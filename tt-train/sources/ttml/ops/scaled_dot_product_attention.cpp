@@ -269,14 +269,14 @@ bool use_relay_backward(
     const autograd::TensorPtr& query,
     const autograd::TensorPtr& key,
     const autograd::TensorPtr& value,
-    bool has_mask,
+    metal::AttentionMaskType mask_type,
     float dropout_probability,
     bool has_gate) {
     if (backward != SDPABackward::Relay) {
         return false;
     }
     TT_FATAL(
-        !has_mask,
+        mask_type != metal::AttentionMaskType::Arbitrary,
         "scaled_dot_product_attention: relay backward does not support an explicit attention mask");
     TT_FATAL(
         dropout_probability == 0.0F,
@@ -290,7 +290,8 @@ bool use_relay_backward(
     if (has_gate) {
         reason = "a gate is given";
     } else {
-        reason = metal::relay_sdpa_bw_unsupported_reason(query->get_value(), key->get_value(), value->get_value());
+        reason = metal::relay_sdpa_bw_unsupported_reason(
+            query->get_value(), key->get_value(), value->get_value(), mask_type);
     }
     if (!reason.has_value()) {
         return true;
@@ -314,9 +315,17 @@ void relay_backward(
     const autograd::TensorPtr& value,
     const ttnn::Tensor& grad_output,
     const ttnn::Tensor& attn_output,
-    const ttnn::Tensor& intermediates) {
+    const ttnn::Tensor& intermediates,
+    metal::AttentionMaskType mask_type) {
     auto [dL_dQ, dL_dK, dL_dV] = metal::relay_sdpa_bw(
-        grad_output, attn_output, query->get_value(), key->get_value(), value->get_value(), intermediates);
+        grad_output,
+        attn_output,
+        query->get_value(),
+        key->get_value(),
+        value->get_value(),
+        intermediates,
+        /*block_tiles=*/std::nullopt,
+        mask_type);
     const auto dtype = query->get_value().dtype();
     query->add_grad(ttnn::typecast(dL_dQ, dtype));
     dL_dQ.deallocate();
@@ -335,15 +344,16 @@ autograd::TensorPtr scaled_dot_product_attention(
     const std::optional<autograd::TensorPtr>& mask,
     float dropout_probability,
     const std::optional<autograd::TensorPtr>& gate,
-    SDPABackward backward) {
+    SDPABackward backward,
+    bool is_causal) {
     validate_qkv_shapes(query, key, value);
 
     // Kernels support (1, 1, S, S) mask shape - same mask for all batches/heads
     std::optional<ttnn::Tensor> mask_tensor = std::nullopt;
-    ttml::metal::AttentionMaskType mask_type = ttml::metal::AttentionMaskType::Causal;
+    auto mask_type = is_causal ? metal::AttentionMaskType::Causal : metal::AttentionMaskType::None;
     if (mask.has_value() && mask.value()) {
         mask_tensor = mask.value()->get_value();
-        mask_type = ttml::metal::AttentionMaskType::Arbitrary;
+        mask_type = metal::AttentionMaskType::Arbitrary;
     }
 
     // Optional output gate: out = sdpa(Q, K, V) * sigmoid(gate), gate shaped like the output (B, H, S, Dv).
@@ -354,8 +364,8 @@ autograd::TensorPtr scaled_dot_product_attention(
         gate_tensor = gate_ptr->get_value();
     }
 
-    const bool use_relay = use_relay_backward(
-        backward, query, key, value, mask_tensor.has_value(), dropout_probability, gate_ptr != nullptr);
+    const bool use_relay =
+        use_relay_backward(backward, query, key, value, mask_type, dropout_probability, gate_ptr != nullptr);
 
     // ========== Forward Pass using sdpa_fw kernel ==========
     auto fw_result = ttml::metal::sdpa_fw(
@@ -410,7 +420,7 @@ autograd::TensorPtr scaled_dot_product_attention(
             if (!compute_grad_q || !compute_grad_k || !compute_grad_v) {
                 warn_relay_fallback_once("at least one of query, key, value has requires_grad=false");
             } else if (relay_grad_output_supported(grad_output, query->get_value())) {
-                relay_backward(query, key, value, grad_output, attn_output, intermediates);
+                relay_backward(query, key, value, grad_output, attn_output, intermediates, mask_type);
                 return;
             } else if (
                 grad_output.storage_type() == ttnn::StorageType::DEVICE && grad_output.is_allocated() &&

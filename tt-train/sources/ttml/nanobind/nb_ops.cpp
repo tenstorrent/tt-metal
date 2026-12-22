@@ -454,6 +454,11 @@ void py_module(nb::module_& m) {
 
     {
         auto py_attention = static_cast<nb::module_>(m.attr("attention"));
+        constexpr const char* sdpa_doc =
+            "Fused scaled dot-product attention. With mask=None, use is_causal=False for full attention "
+            "or keep the causal default. An explicit autograd or ttnn.Tensor mask overrides is_causal.\n"
+            "backward selects SDPABackward.Default or SDPABackward.Relay. Relay rejects explicit masks "
+            "and falls back to Default with a warning on unsupported devices, shapes, or layouts.";
         // Overload 1: mask as ttml.autograd.Tensor (or None)
         py_attention.def(
             "scaled_dot_product_attention",
@@ -461,18 +466,18 @@ void py_module(nb::module_& m) {
                const autograd::TensorPtr& key,
                const autograd::TensorPtr& value,
                const std::optional<autograd::TensorPtr>& mask,
-               SDPABackward backward) -> autograd::TensorPtr {
+               SDPABackward backward,
+               bool is_causal) -> autograd::TensorPtr {
                 return ttml::ops::scaled_dot_product_attention(
-                    query, key, value, mask, /*dropout_probability=*/0.0F, /*gate=*/std::nullopt, backward);
+                    query, key, value, mask, /*dropout_probability=*/0.0F, /*gate=*/std::nullopt, backward, is_causal);
             },
             nb::arg("query"),
             nb::arg("key"),
             nb::arg("value"),
             nb::arg("mask") = std::nullopt,
             nb::arg("backward") = SDPABackward::Default,
-            "Fused scaled dot-product attention. When mask is None, uses on-device causal masking.\n"
-            "backward selects the backward kernel (SDPABackward.Default or SDPABackward.Relay); Relay throws on\n"
-            "explicit masks and falls back to Default with a warning on unsupported devices, shapes, or layouts.");
+            nb::arg("is_causal") = true,
+            sdpa_doc);
         // Overload 2: mask as ttnn.Tensor (or None) - wrap it in autograd::Tensor
         // ttnn.Tensor wraps ttnn::Tensor, so we accept that type
         py_attention.def(
@@ -481,22 +486,29 @@ void py_module(nb::module_& m) {
                const autograd::TensorPtr& key,
                const autograd::TensorPtr& value,
                const std::optional<ttnn::Tensor>& mask,
-               SDPABackward backward) -> autograd::TensorPtr {
+               SDPABackward backward,
+               bool is_causal) -> autograd::TensorPtr {
                 std::optional<autograd::TensorPtr> mask_ptr = std::nullopt;
                 if (mask.has_value()) {
                     mask_ptr = autograd::create_tensor(mask.value(), false);
                 }
                 return ttml::ops::scaled_dot_product_attention(
-                    query, key, value, mask_ptr, /*dropout_probability=*/0.0F, /*gate=*/std::nullopt, backward);
+                    query,
+                    key,
+                    value,
+                    mask_ptr,
+                    /*dropout_probability=*/0.0F,
+                    /*gate=*/std::nullopt,
+                    backward,
+                    is_causal);
             },
             nb::arg("query"),
             nb::arg("key"),
             nb::arg("value"),
             nb::arg("mask") = std::nullopt,
             nb::arg("backward") = SDPABackward::Default,
-            "Fused scaled dot-product attention accepting a ttnn.Tensor mask (or None for on-device causal masking).\n"
-            "backward selects the backward kernel (SDPABackward.Default or SDPABackward.Relay); Relay throws on\n"
-            "explicit masks and falls back to Default with a warning on unsupported devices, shapes, or layouts.");
+            nb::arg("is_causal") = true,
+            sdpa_doc);
 
         py_attention.def(
             "scaled_dot_product_attention_composite",

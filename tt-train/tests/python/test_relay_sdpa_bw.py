@@ -77,10 +77,28 @@ def test_sdpa_backward_relay_matches_default_and_rejects_mask(expect_error):
     q, k, v = _to_ag(q_np), _to_ag(k_np), _to_ag(v_np)
     mask_ag = _to_ag(np.tril(np.ones((1, 1, 256, 256), dtype=np.float32)))
     for mask_arg in (mask_ag, mask_ag.get_value()):
-        with expect_error(RuntimeError, "explicit attention mask"):
-            ttml.ops.attention.scaled_dot_product_attention(
-                q, k, v, mask=mask_arg, backward=ttml.ops.attention.SDPABackward.Relay
-            )
+        for is_causal in (True, False):
+            with expect_error(RuntimeError, "explicit attention mask"):
+                ttml.ops.attention.scaled_dot_product_attention(
+                    q, k, v, mask=mask_arg, backward=ttml.ops.attention.SDPABackward.Relay, is_causal=is_causal
+                )
+
+
+@pytest.mark.parametrize("mode", [ttml.ops.attention.SDPABackward.Default, ttml.ops.attention.SDPABackward.Relay])
+def test_full_attention_first_query_reaches_every_value(mode):
+    # Uniform scores: the first query sees the second half of V only in full attention.
+    seq_len = 256
+    zeros = np.zeros((1, 1, seq_len, 64), dtype=np.float32)
+    values = zeros.copy()
+    values[:, :, seq_len // 2 :, :] = 1.0
+    dout = zeros.copy()
+    dout[:, :, 0, :] = 1.0
+    q, k, v = _to_ag(zeros, True), _to_ag(zeros, True), _to_ag(values, True)
+    out = ttml.ops.attention.scaled_dot_product_attention(q, k, v, backward=mode, is_causal=False)
+    out.set_grad(_to_ag(dout).get_value())
+    assert _backward_ran_relay(out) == (mode == ttml.ops.attention.SDPABackward.Relay)
+    np.testing.assert_allclose(out.to_numpy(), 0.5, rtol=1e-2)
+    np.testing.assert_allclose(v.get_grad_tensor().to_numpy(), 1.0 / seq_len, rtol=1e-2)
 
 
 def test_llama_config_sdpa_backward_relay_matches_default(expect_error):

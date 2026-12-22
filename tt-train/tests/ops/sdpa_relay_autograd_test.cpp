@@ -77,12 +77,14 @@ BackwardResult autograd_grads_with_trace(
     SDPABackward backward,
     const std::optional<ttnn::Tensor>& mask = std::nullopt,
     float dropout_probability = 0.0F,
-    const std::optional<ttnn::Tensor>& gate = std::nullopt) {
+    const std::optional<ttnn::Tensor>& gate = std::nullopt,
+    bool is_causal = true) {
     using ttml::autograd::create_tensor;
     auto q = create_tensor(in.q, true), k = create_tensor(in.k, true), v = create_tensor(in.v, true);
     auto mask_ptr = mask ? std::optional(create_tensor(*mask)) : std::nullopt;
     auto gate_ptr = gate ? std::optional(create_tensor(*gate, false)) : std::nullopt;
-    auto out = ttml::ops::scaled_dot_product_attention(q, k, v, mask_ptr, dropout_probability, gate_ptr, backward);
+    auto out =
+        ttml::ops::scaled_dot_product_attention(q, k, v, mask_ptr, dropout_probability, gate_ptr, backward, is_causal);
     out->set_grad(in.dout);
     const auto trace = ttml::test_utils::backward_calltrace(out);
     BackwardResult res{.grads = {q->get_grad(), k->get_grad(), v->get_grad()}, .ran_relay = calltrace_ran_relay(trace)};
@@ -94,25 +96,31 @@ HostGrads to_host(const std::array<ttnn::Tensor, 3>& grads) {
     return {ttml::core::to_xtensor(grads[0]), ttml::core::to_xtensor(grads[1]), ttml::core::to_xtensor(grads[2])};
 }
 
-void expect_bitwise_fallback(const Inputs& in, const std::optional<ttnn::Tensor>& gate = std::nullopt) {
-    const auto relay_res = autograd_grads_with_trace(in, SDPABackward::Relay, std::nullopt, 0.0F, gate);
+void expect_bitwise_fallback(
+    const Inputs& in, const std::optional<ttnn::Tensor>& gate = std::nullopt, bool is_causal = true) {
+    const auto relay_res = autograd_grads_with_trace(in, SDPABackward::Relay, std::nullopt, 0.0F, gate, is_causal);
     EXPECT_FALSE(relay_res.ran_relay);
-    const auto fallback_res = autograd_grads_with_trace(in, SDPABackward::Default, std::nullopt, 0.0F, gate);
+    const auto fallback_res = autograd_grads_with_trace(in, SDPABackward::Default, std::nullopt, 0.0F, gate, is_causal);
     const HostGrads relay = to_host(relay_res.grads), fallback = to_host(fallback_res.grads);
     for (size_t g = 0; g < 3U; ++g) {
         EXPECT_EQ(ttml::test_utils::count_bit_mismatches(fallback[g], relay[g]), 0U) << "gradient " << g;
     }
 }
 
-void expect_relay_grads_are_the_ops_grads(const Inputs& in) {
-    ASSERT_FALSE(ttml::metal::relay_sdpa_bw_unsupported_reason(in.q, in.k, in.v).has_value());
-    const auto relay_res = autograd_grads_with_trace(in, SDPABackward::Relay);
+void expect_relay_grads_are_the_ops_grads(const Inputs& in, bool is_causal) {
+    using ttml::metal::AttentionMaskType;
+    const auto mask_type = is_causal ? AttentionMaskType::Causal : AttentionMaskType::None;
+    ASSERT_FALSE(ttml::metal::relay_sdpa_bw_unsupported_reason(in.q, in.k, in.v, mask_type).has_value());
+    const auto relay_res =
+        autograd_grads_with_trace(in, SDPABackward::Relay, std::nullopt, 0.0F, std::nullopt, is_causal);
     ASSERT_TRUE(relay_res.ran_relay);
-    const auto fallback_res = autograd_grads_with_trace(in, SDPABackward::Default);
+    const auto fallback_res =
+        autograd_grads_with_trace(in, SDPABackward::Default, std::nullopt, 0.0F, std::nullopt, is_causal);
     ASSERT_FALSE(fallback_res.ran_relay);
-    const auto fw = ttml::metal::sdpa_fw(
-        in.q, in.k, in.v, ttml::metal::AttentionMaskType::Causal, std::nullopt, 0.0F, /*return_intermediates=*/true);
-    const auto op = ttml::metal::relay_sdpa_bw(in.dout, fw[0].value(), in.q, in.k, in.v, fw[1].value());
+    const auto fw =
+        ttml::metal::sdpa_fw(in.q, in.k, in.v, mask_type, std::nullopt, 0.0F, /*return_intermediates=*/true);
+    const auto op =
+        ttml::metal::relay_sdpa_bw(in.dout, fw[0].value(), in.q, in.k, in.v, fw[1].value(), std::nullopt, mask_type);
     const HostGrads relay_host = to_host(relay_res.grads), fallback_host = to_host(fallback_res.grads);
     for (size_t g = 0; g < 3U; ++g) {
         EXPECT_EQ(relay_res.grads[g].dtype(), fallback_res.grads[g].dtype());
@@ -126,7 +134,12 @@ void expect_relay_grads_are_the_ops_grads(const Inputs& in) {
 }  // namespace
 
 TEST_F(SdpaRelayAutogradTest, GroupedQueryRelayGradsAreTheOpsGrads) {
-    expect_relay_grads_are_the_ops_grads(make_inputs(4U, 2U, 256U, 64U));
+    expect_relay_grads_are_the_ops_grads(make_inputs(4U, 2U, 256U, 64U), /*is_causal=*/true);
+}
+
+TEST_F(SdpaRelayAutogradTest, FullAttentionUsesThreeCoreRing) {
+    // S = 96 fits the minimum full ring but no causal layout, so a causal eligibility check would fall back.
+    expect_relay_grads_are_the_ops_grads(make_inputs(4U, 2U, 96U, 64U), /*is_causal=*/false);
 }
 
 TEST_F(SdpaRelayAutogradTest, AccumulatesGradientsAcrossRetainedGraphBackward) {
@@ -164,6 +177,7 @@ TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultWhenNoCoreLayoutFits) {
     const Inputs in = make_inputs(1U, 1U, 96U, 64U);
     EXPECT_TRUE(ttml::metal::relay_sdpa_bw_unsupported_reason(in.q, in.k, in.v).has_value());
     expect_bitwise_fallback(in);
+    expect_bitwise_fallback(make_inputs(1U, 1U, 64U, 64U), std::nullopt, /*is_causal=*/false);
 }
 
 TEST_F(SdpaRelayAutogradTest, FallsBackToDefaultOnUnsupportedInputs) {

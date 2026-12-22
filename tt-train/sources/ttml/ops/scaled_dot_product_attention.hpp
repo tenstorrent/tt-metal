@@ -8,14 +8,15 @@
 
 namespace ttml::ops {
 
-// Relay runs the backward on metal::relay_sdpa_bw (Blackhole, causal multi-head or grouped-query attention).
+// Relay runs the backward on metal::relay_sdpa_bw (Blackhole, causal or full multi-head or grouped-query attention).
 // Passing an explicit mask or a nonzero dropout_probability throws. Other unsupported cases (gate, non-Blackhole
 // device, unsupported shape/layout/padding, frozen inputs, or unsupported grad_output) warn once per distinct reason
 // and fall back to Default.
 enum class SDPABackward { Default, Relay };
 
 // Fused implementation using custom sdpa_fw and sdpa_bw kernels (default)
-// When no mask is provided, uses on-device causal mask generation
+// Without a mask, is_causal selects on-device causal masking (default) or full attention (false).
+// An explicit mask takes precedence over is_causal and is only supported by Default.
 // When a gate is provided, the output is sdpa(Q, K, V) * sigmoid(gate); gate has the output's
 // shape (B, H, S, Dv) and receives its own gradient in backward. To save memory, when the gate requires grad
 // backward overwrites the output's value with grad_gate: don't read it after backward, and don't run backward
@@ -27,7 +28,8 @@ autograd::TensorPtr scaled_dot_product_attention(
     const std::optional<autograd::TensorPtr>& mask = std::nullopt,
     float dropout_probability = 0.0F,
     const std::optional<autograd::TensorPtr>& gate = std::nullopt,
-    SDPABackward backward = SDPABackward::Default);
+    SDPABackward backward = SDPABackward::Default,
+    bool is_causal = true);
 
 // Composite implementation using individual TTNN ops (fallback)
 // Requires a mask: unlike the fused op it does not generate a causal one, and attending to every key would
