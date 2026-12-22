@@ -29,6 +29,7 @@ set(UNIT_TESTS_DATA_MOVEMENT_SRC
     pcie_mid_cleanup/test_pcie_mid_cleanup.cpp
     atomics/test_atomic_semaphore_bandwidth.cpp
     multicast_atomics/test_multicast_atomic_semaphore.cpp
+    multicast_per_die/test_multicast_per_die.cpp
     noc_api_latency/test_noc_api_latency.cpp
     noc_estimator_tests/test_noc_estimator.cpp
     dram_neighbour/test_dram_neighbour.cpp

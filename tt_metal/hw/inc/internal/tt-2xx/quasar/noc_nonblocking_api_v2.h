@@ -12,6 +12,7 @@
 #include "api/debug/assert.h"
 #include "internal/tt-2xx/quasar/overlay/rocc_instructions.hpp"
 #include "internal/tt-2xx/quasar/noc_cmd_buf_common.h"
+#include "internal/tt-2xx/quasar/noc_die_split.h"
 
 // ============================================================================
 
@@ -59,7 +60,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_read(
     noc_reads_num_issued[noc] += num_packets;
 }
 
-template <uint8_t noc_mode = DM_DEDICATED_NOC, bool use_trid = false, bool update_counter = true>
+template <uint8_t noc_mode = DM_DEDICATED_NOC, bool use_trid = false, bool update_counter = true, bool per_die = true>
 inline __attribute__((always_inline)) void ncrisc_noc_fast_write(
     uint32_t noc,
     uint32_t cmd_buf,
@@ -74,6 +75,16 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write(
     bool posted = false,
     uint32_t trid = 0) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
+    // A linked pair must target one rectangle, so the per-die pieces go unlinked.
+    if constexpr (per_die) {
+        auto write_die = [&](uint64_t addr, uint32_t dests, bool) __attribute__((always_inline)) {
+            ncrisc_noc_fast_write<noc_mode, use_trid, update_counter, false>(
+                noc, cmd_buf, src_addr, addr, len_bytes, vc, mcast, false, dests, multicast_path_reserve, posted, trid);
+        };
+        if (mcast && noc_multicast_split_per_die(noc, dest_addr, num_dests, false, write_die)) {
+            return;
+        }
+    }
 
     // SRC_COORD (local coordinate) is set once in noc_init for the write cmd buffer.
     // Rebuild MISC per-transaction since mcast/linked/posted can change.
@@ -121,7 +132,7 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write(
     }
 }
 
-template <uint8_t noc_mode = DM_DEDICATED_NOC>
+template <uint8_t noc_mode = DM_DEDICATED_NOC, bool per_die = true>
 inline __attribute__((always_inline)) void ncrisc_noc_fast_write_loopback_src(
     uint32_t noc,
     uint32_t cmd_buf,
@@ -134,6 +145,21 @@ inline __attribute__((always_inline)) void ncrisc_noc_fast_write_loopback_src(
     uint32_t num_dests,
     bool multicast_path_reserve) {
     static_assert(noc_mode != DM_DYNAMIC_NOC, "Quasar does not support DYNAMIC_NOC as it has only 1 NOC");
+    // Only the sender's die gets the loopback; the other dies get a plain multicast.
+    if constexpr (per_die) {
+        auto write_die = [&](uint64_t addr, uint32_t dests, bool has_sender) __attribute__((always_inline)) {
+            if (has_sender) {
+                ncrisc_noc_fast_write_loopback_src<noc_mode, false>(
+                    noc, cmd_buf, src_addr, addr, len_bytes, vc, mcast, false, dests, multicast_path_reserve);
+            } else {
+                ncrisc_noc_fast_write<noc_mode, false, noc_mode == DM_DEDICATED_NOC, false>(
+                    noc, cmd_buf, src_addr, addr, len_bytes, vc, mcast, false, dests, multicast_path_reserve);
+            }
+        };
+        if (mcast && noc_multicast_split_per_die(noc, dest_addr, num_dests, true, write_die)) {
+            return;
+        }
+    }
 
     // Always nonposted, always src_include (loopback)
     uint64_t misc = CMD_BUF_MISC_WRITE_TRANS | CMD_BUF_MISC_SRC_INCLUDE | (linked ? CMD_BUF_MISC_LINKED : 0) |
