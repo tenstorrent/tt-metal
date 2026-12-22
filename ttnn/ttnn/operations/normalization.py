@@ -5,9 +5,8 @@
 
 from typing import Optional
 
-from loguru import logger
-
 import ttnn
+from ttnn._deprecation import warn_deprecated
 from ttnn.operations.golden_common import golden_to_output_dtype
 
 from ttnn._ttnn.operations.normalization import (
@@ -377,19 +376,13 @@ def create_layer_norm_reciprocals(device: ttnn.Device, core_range_set: ttnn.Core
 # group norm helper function
 
 
-_GROUP_NORM_REMOVAL_ISSUE = "#69654"
-_group_norm_deprecations_warned = set()
-
-
-def _warn_group_norm_helper_deprecated(name, reason):
-    # Helpers run per layer inside model loops, so each warns once per process.
-    if name in _group_norm_deprecations_warned:
-        return
-    _group_norm_deprecations_warned.add(name)
-    logger.warning(
-        f"ttnn.{name} is deprecated: {reason}. It will be removed after the deprecation period; "
-        f"see {_GROUP_NORM_REMOVAL_ISSUE}."
+def _dram_group_norm_virtual_columns_impl(core_grid, num_channels, num_groups):
+    result = _compute_num_virtual_cols(core_grid.x, num_groups, num_channels)
+    assert result > 0, (
+        f"dram_group_norm_virtual_columns: could not find a valid num_virtual_cols for "
+        f"grid_x={core_grid.x}, num_channels={num_channels}, num_groups={num_groups}"
     )
+    return result
 
 
 def determine_expected_group_norm_dram_grid_size(*, device, num_channels, num_groups, input_nhw, num_batches=1):
@@ -398,7 +391,8 @@ def determine_expected_group_norm_dram_grid_size(*, device, num_channels, num_gr
     Delegates to the C++ implementation which finds the largest grid (x then y)
     within the device compute grid that satisfies the DRAM group-norm constraints.
 
-    Deprecated: ttnn.group_norm ignores core_grid; removed after the deprecation period.
+    Legacy helper: ``ttnn.group_norm`` ignores ``core_grid``. Retained without a deprecation warning until
+    remaining in-repo model callers migrate to the plain API (#69654).
 
     Args:
         num_batches: Number of batches (N dimension). Used to ensure uniform
@@ -406,9 +400,6 @@ def determine_expected_group_norm_dram_grid_size(*, device, num_channels, num_gr
 
     Returns: CoreGrid
     """
-    _warn_group_norm_helper_deprecated(
-        "determine_expected_group_norm_dram_grid_size", "ttnn.group_norm ignores core_grid"
-    )
     assert num_channels % num_groups == 0
     assert num_channels % ttnn.TILE_SIZE == 0
     compute_grid = device.compute_with_storage_grid_size()
@@ -445,19 +436,10 @@ def dram_group_norm_virtual_columns(core_grid, num_channels, num_groups):
 
     Delegates to the C++ implementation of compute_num_virtual_cols.
 
-    Deprecated: only the native group_norm's DRAM masks and packed parameters used it; removed after the
-    deprecation period.
+    Legacy helper: ``ttnn.group_norm`` no longer takes per-core packed parameters or masks. Retained without a
+    deprecation warning until remaining in-repo model callers migrate to the plain API (#69654).
     """
-    _warn_group_norm_helper_deprecated(
-        "operations.normalization.dram_group_norm_virtual_columns",
-        "ttnn.group_norm no longer takes per-core packed parameters or masks",
-    )
-    result = _compute_num_virtual_cols(core_grid.x, num_groups, num_channels)
-    assert result > 0, (
-        f"dram_group_norm_virtual_columns: could not find a valid num_virtual_cols for "
-        f"grid_x={core_grid.x}, num_channels={num_channels}, num_groups={num_groups}"
-    )
-    return result
+    return _dram_group_norm_virtual_columns_impl(core_grid, num_channels, num_groups)
 
 
 def dram_group_norm_params_from_torch(
@@ -473,9 +455,9 @@ def dram_group_norm_params_from_torch(
     """
     Create group norm parameters from torch in row major layout. It currently supports sharding along 1 mesh dimension. Sharding along 2 dimensions to be added as needed.
 
-    Deprecated: the parameters come back in the native op's per-core packed layout, which ttnn.group_norm unpacks
-    with extra device ops on every call (it takes plain (1, 1, 1, C) weight and bias), and the mask is ignored.
-    Removed after the deprecation period.
+    .. deprecated:: 0.86
+        Pass plain ``(1, 1, 1, C)`` ``weight`` and ``bias`` tensors directly to ``ttnn.group_norm``;
+        packed parameters are unpacked on every call and ``input_mask`` is ignored.
 
     Args:
         torch_params: List[torch.Tensor] or torch.Tensor. This is weight and or bias for the affine transformation.
@@ -494,10 +476,9 @@ def dram_group_norm_params_from_torch(
     """
     import torch
 
-    _warn_group_norm_helper_deprecated(
-        "dram_group_norm_params_from_torch",
-        "it returns per-core packed parameters, which ttnn.group_norm unpacks on every call; pass plain "
-        "(1, 1, 1, C) weight and bias",
+    warn_deprecated(
+        "ttnn.dram_group_norm_params_from_torch",
+        "plain (1, 1, 1, C) weight and bias passed directly to ttnn.group_norm",
     )
     assert core_grid or device, "Either core_grid or device must be provided to determine virtual columns"
     assert (
@@ -512,7 +493,7 @@ def dram_group_norm_params_from_torch(
 
     # Calculate number of virtual columns that will be used
     dev_core_grid = core_grid or device.core_grid
-    num_virtual_cols = dram_group_norm_virtual_columns(dev_core_grid, channels_per_device, groups_per_device)
+    num_virtual_cols = _dram_group_norm_virtual_columns_impl(dev_core_grid, channels_per_device, groups_per_device)
     tt_params = []
     torch_params_itr = [torch_params] if isinstance(torch_params, torch.Tensor) else torch_params
 
@@ -573,11 +554,12 @@ def get_group_norm_cores_across_channel(memory_layout, core_grid, shard_orientat
     or grid.x (ROW_MAJOR).  When *shard_orientation* is not supplied
     the legacy COL_MAJOR behaviour is assumed.
 
-    Deprecated: only the native group_norm's per-core masks and packed parameters used it; removed after the
-    deprecation period.
+    .. deprecated:: 0.86
+        ``ttnn.group_norm`` no longer takes per-core packed parameters or masks; call ``ttnn.group_norm`` directly.
     """
-    _warn_group_norm_helper_deprecated(
-        "get_group_norm_cores_across_channel", "ttnn.group_norm no longer takes per-core packed parameters or masks"
+    warn_deprecated(
+        "ttnn.get_group_norm_cores_across_channel",
+        "a ttnn.group_norm call without per-core packed parameters or masks",
     )
     if memory_layout == ttnn.types.TensorMemoryLayout.BLOCK_SHARDED:
         if shard_orientation == ttnn.ShardOrientation.ROW_MAJOR:

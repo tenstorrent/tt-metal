@@ -22,7 +22,16 @@ from tests.ttnn.unit_tests.operations.fused import test_group_norm_DRAM as group
 @pytest.fixture(autouse=True)
 def native_group_norm(monkeypatch):
     """Runs ttnn.group_norm on the native op these tests cover; the new op is the default."""
+    import warnings
+
     monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "native")
+    with warnings.catch_warnings():
+        warnings.filterwarnings(
+            "ignore",
+            message=r"ttnn\.(create_group_norm_input_negative_mask|dram_group_norm_params_from_torch|get_group_norm_cores_across_channel) is deprecated",
+            category=FutureWarning,
+        )
+        yield
 
 
 # fp32 Welford layer_norm trips the unp_A_dst_format LLK assert and hangs the device under
