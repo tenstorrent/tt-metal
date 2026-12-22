@@ -106,6 +106,51 @@ def test_automatmul_nob(device, hook):
     assert w.last_info.get("mode") == "2D", w.last_info
 
 
+# NOB2 (DESIGN.md 2.112): interleaved output blocks on a weight read tile by tile (no strips: an in-place interleaved
+# weight with ceil(N / 32) % 8 != 0, or [N, K]); the planner picks these at a pinned clock / the 75 W Galaxy floor.
+# (M, K, N, wdt, fid, transposed weight, chunk: ibw, sub_h, sub_w, pcm, pcn, tr, nob, nobw)
+NOB_IL = {
+    # the 75 W Galaxy / pin-1000 split-arm pick of a gather M 4096 K 6144 N 640: M blocks, transposed grid
+    "m_tr": (4096, 6144, 640, "bf8", "HiFi2", False, (8, 1, 2, 6, 2, True, 2, 1)),
+    # N blocks: the last grid column's second N block lies wholly past N (82 tiles = 10 x 8 + 2): not read, not written
+    "n_pad": (4096, 5120, 2600, "bf8", "HiFi2", False, (8, 1, 2, 13, 4, False, 1, 2)),
+    # both (the pin-1000 q4_mlp_gu pick's geometry, without the SwiGLU fold)
+    "mn_tr": (4096, 5120, 8704, "bf4", "LoFi", False, (16, 1, 2, 6, 14, True, 2, 2)),
+    # an [N, K] weight (transpose_b): the next N block is pcn Kt tiles on
+    "n_trb": (2048, 2048, 2600, "bf8", "HiFi2", True, (8, 1, 2, 7, 4, False, 1, 2)),
+}
+
+
+@pytest.mark.parametrize("case", list(NOB_IL))
+def test_automatmul_nob_il(device, case):
+    """NOB2: the 2D in1 sender's tile-by-tile read with AMM_NOB (it failed to compile before: the full N blocks' args
+    were declared on the strip path only), built through the explicit chunk API so the geometry is fixed. Two calls."""
+    import ttnn._experimental.automatmul as amm
+
+    M, K, N, wdt, fid, trb, (ibw, sh, sw, pcm, pcn, tr, nob, nobw) = NOB_IL[case]
+    g = device.compute_with_storage_grid_size()
+    Mt, Nt = M // 32, (N + 31) // 32
+    nbx, nby = -(-Nt // (pcn * nobw)), -(-Mt // (pcm * nob))
+    if (nby > g.x or nbx > g.y) if tr else (nbx > g.x or nby > g.y):
+        pytest.skip(f"grid {g.x}x{g.y} too small for {nbx}x{nby}")
+    torch.manual_seed(0)
+    w_t = torch.randn(K, N) / math.sqrt(K)
+    wm = ttnn.from_torch(w_t.t().contiguous() if trb else w_t, dtype=DTYPES[wdt], layout=ttnn.TILE_LAYOUT,
+                         device=device)
+    w = amm._raw_weight(wm, fid, transposed=trb)
+    assert w.layout.il, f"{case}: the weight is not read tile by tile"
+    ch = amm._op().Automatmul2DChunk(Mt=Mt, Nt=Nt, ibw=ibw, sub_h=sh, sub_w=sw, pcm=pcm, pcn=pcn, in0="amm", tr=tr,
+                                      nob=nob, nobw=nobw)
+    for i in range(2):
+        a_t = torch.randn(1, 1, M, K) * 0.5
+        a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+        y = amm._op().automatmul_2d(a, wm, w.layout, [ch])
+        p = pcc(ttnn.to_torch(y).float()[..., :M, :N], a_t.float() @ w_t.float())
+        assert p >= PCC[wdt], f"{case} call {i}: PCC {p:.5f}"
+        ttnn.deallocate(y)
+        ttnn.deallocate(a)
+
+
 def test_automatmul_debug_hook_program_key(device):
     """a kernel-define-only debug hook (TOUT=reconf: AMM_OUT_RECONF on the BANDS compute kernel, the same launch, the
     same output) must not share the unforced call's program-cache entry (native_launch_hash carries the hook table;
