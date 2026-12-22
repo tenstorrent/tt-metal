@@ -188,6 +188,22 @@ set(TTNN_OP_EXPERIMENTAL_QUASAR_SRCS
     conv2d/device/conv2d_device_operation.cpp
     conv2d/device/conv2d_op_sharded_program_factory.cpp
     conv2d/device/conv2d_op_width_sharded_program_factory.cpp
+    conv2d/codegen/conv2d_codegen_device_operation.cpp
+    conv2d/codegen/conv2d_codegen_ksplit.cpp
+    conv2d/codegen/conv2d_codegen_columns.cpp
+    conv2d/codegen/conv2d_codegen_columns_s2.cpp
+    conv2d/codegen/conv2d_codegen_lanes.cpp
+    conv2d/codegen/conv2d_codegen_lanes_s2.cpp
+    conv2d/codegen/conv2d_codegen_lanes_s2p.cpp
+    conv2d/codegen/conv2d_codegen_neo_channels.cpp
+    conv2d/codegen/conv2d_codegen_padgrid.cpp
+    conv2d/codegen/conv2d_codegen_placement.cpp
+    conv2d/codegen/conv2d_codegen_planes.cpp
+    conv2d/codegen/conv2d_codegen_plan.cpp
+    conv2d/codegen/conv2d_codegen_program_factory.cpp
+    conv2d/codegen/conv2d_codegen_spans.cpp
+    conv2d/codegen/conv2d_codegen_stream.cpp
+    conv2d/codegen/conv2d_codegen_supported.cpp
     # binary_ng (device backend; no host op / no nanobind)
     binary_ng/device/binary_ng_device_operation.cpp
     binary_ng/device/binary_ng_metal_v2_factory.cpp
