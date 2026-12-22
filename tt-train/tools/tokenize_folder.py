@@ -44,7 +44,7 @@ def merge_into_one_file(file_paths, merged_file_path="merged.txt"):
                 with open(path, "r", encoding="utf-8") as reader:
                     for line in reader:
                         # Remove trailing whitespace from each line
-                        line = " ".join(line.split())
+                        line = line.rstrip()
                         writer.write(line + "\n")
             except Exception as e:
                 print(f"Warning: Could not read file {path}: {e}")
