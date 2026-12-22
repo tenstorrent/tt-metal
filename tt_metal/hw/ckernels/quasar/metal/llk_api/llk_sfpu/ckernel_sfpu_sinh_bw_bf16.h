@@ -59,9 +59,7 @@ inline void calculate_sinh_bw_bf16() {
         // Quasar: classify x by its float value, not by Blackhole's swizzled raw 16-bit Dest bits.
         vInt x_exp = exexp(x, ExponentMode::Biased);
         v_if(x_exp >= 255) {
-            factor = std::numeric_limits<float>::infinity();
-            v_if(is_neg(x)) { factor = std::numeric_limits<float>::infinity(); }
-            v_endif;
+            factor = std::numeric_limits<float>::infinity();  // sinh'(+-inf) = cosh(+-inf) = +inf
             v_if(exman(x) != 0) { factor = std::numeric_limits<float>::quiet_NaN(); }
             v_endif;
         }

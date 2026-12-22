@@ -75,9 +75,11 @@ constexpr float TT_DOMAIN_ACTION_SYMMETRIC_TAIL_BOUND = 9.3750000000000000e+00f;
 constexpr float TT_DOMAIN_ACTION_SYMMETRIC_TAIL_VALUE = 0.0000000000000000e+00f;
 constexpr uint8_t TT_DOMAIN_ACTION_SYMMETRIC_TAIL_INCLUSIVE = 1;
 
-#define TT_TARGET_BH_BF16_RAW_NEG_NAN_RESULT 1
+// Quasar: a NaN x gives NaN (code 0), as torch autograd and the other Quasar *_bw kernels do. With
+// Blackhole's +inf (code 1) the factor would pass the tiny-factor test below and give inf * grad.
+#define TT_TARGET_BH_BF16_RAW_NEG_NAN_RESULT 0
 constexpr float TT_TARGET_BH_BF16_RAW_NEG_NAN_CONSTANT = 0.0000000000000000e+00f;
-#define TT_TARGET_BH_BF16_RAW_POS_NAN_RESULT 1
+#define TT_TARGET_BH_BF16_RAW_POS_NAN_RESULT 0
 constexpr float TT_TARGET_BH_BF16_RAW_POS_NAN_CONSTANT = 0.0000000000000000e+00f;
 #define TT_TARGET_BH_BF16_SPECIAL_COMPARE_COUNT 2
 #define TT_SPECIAL_POS_INF 3
