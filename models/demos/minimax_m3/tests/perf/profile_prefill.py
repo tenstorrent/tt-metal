@@ -92,9 +92,13 @@ os.environ.setdefault("TT_METAL_DEVICE_PROFILER", "1")
 from loguru import logger  # noqa: E402
 
 import ttnn  # noqa: E402
-from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE  # noqa: E402
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks  # noqa: E402
-from models.demos.minimax_m3.utils.fabric_env import ccl_topology_from_env, fabric_config_from_env, set_moe_fabric_config  # noqa: E402
+from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE  # noqa: E402
+from models.demos.minimax_m3.utils.fabric_env import (  # noqa: E402
+    ccl_topology_from_env,
+    fabric_config_from_env,
+    set_moe_fabric_config,
+)
 
 
 def _raise_nproc_limit():

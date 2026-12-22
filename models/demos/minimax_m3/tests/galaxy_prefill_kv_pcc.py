@@ -123,9 +123,13 @@ from loguru import logger
 import ttnn
 from models.common.ci_failure import record_deterministic_failure
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
-from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE
 from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block_ffn import release_blocks
-from models.demos.minimax_m3.utils.fabric_env import ccl_topology_from_env, fabric_config_from_env, set_moe_fabric_config
+from models.demos.minimax_m3.tt.ccl import L1_SMALL_SIZE
+from models.demos.minimax_m3.utils.fabric_env import (
+    ccl_topology_from_env,
+    fabric_config_from_env,
+    set_moe_fabric_config,
+)
 from models.demos.minimax_m3.utils.general_utils import msa_topk_window
 from models.demos.minimax_m3.utils.model_variant import select_variant
 

@@ -12,7 +12,6 @@ with the fp32 rule.
 """
 
 import json
-from types import SimpleNamespace
 
 import pytest
 import torch

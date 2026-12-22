@@ -21,11 +21,7 @@ from pathlib import Path
 from loguru import logger
 
 import ttnn
-from models.demos.minimax_m3.utils.general_utils import (
-    ROUTER_BIAS_CACHE_NAME,
-    is_dense_mlp_layer,
-    is_sparse_attention_layer,
-)
+from models.demos.minimax_m3.utils.general_utils import is_dense_mlp_layer, is_sparse_attention_layer
 
 # Each pipeline rank builds its own layers, so each writes its own cache files.
 CACHE_DUMP_MODE = ttnn.DumpTensorMode.LOCAL
