@@ -27,7 +27,7 @@ from dataclasses import dataclass
 from triage import ScriptConfig, triage_field, run_script
 from ttexalens.context import Context
 from ttexalens.device import Device
-from triage_hw_utils import read_tag, device_has_firmware
+from triage_hw_utils import read_aiclk_limit, read_tag, device_has_firmware
 
 from run_checks import run as get_run_checks
 
@@ -58,7 +58,7 @@ def get_device_telemetry(device: Device) -> DeviceTelemetryRow | None:
     device_id = device.id
     return DeviceTelemetryRow(
         aiclk=read_tag(device_id, "AICLK"),
-        aiclk_limit=read_tag(device_id, "AICLK_ARB_MAX"),
+        aiclk_limit=read_aiclk_limit(device),
         vcore=read_tag(device_id, "VCORE"),
         vdd_limits=read_tag(device_id, "VDD_LIMITS"),
         tdc=read_tag(device_id, "TDC"),

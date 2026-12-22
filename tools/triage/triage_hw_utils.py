@@ -11,6 +11,7 @@ from pathlib import Path
 from ttexalens.device import Device
 from ttexalens.tt_exalens_lib import read_firmware_telemetry_entry
 from ttexalens.umd_device import TimeoutDeviceRegisterError
+from ttexalens.util import FirmwareVersion
 
 
 # ---------------------------------------------------------------------------
@@ -55,7 +56,7 @@ def _uptime(v):
     return str(datetime.timedelta(seconds=int((v - offset) * 0.1)))
 
 
-def _mhz(v):
+def _mhz(v) -> str:
     return f"{v} MHz"
 
 
@@ -105,10 +106,30 @@ AICLK_MAX_ARBITERS = [
 
 
 # Low half is the clock the throttlers allow, high half the throttler that asks for the least.
-def _aiclk_limit(v):
+def _aiclk_limit(v) -> str:
     arbiter = v >> 16
     name = AICLK_MAX_ARBITERS[arbiter] if arbiter < len(AICLK_MAX_ARBITERS) else str(arbiter)
     return f"{v & 0xFFFF} MHz ({name})"
+
+
+# AICLK_ARB_MAX is a Blackhole tag, published from firmware 19.5. From 19.7 its upper half holds the
+# throttler; before that the upper half is 0, which would read as "fmax".
+AICLK_ARB_MAX_SINCE = FirmwareVersion(19, 5, 0)
+AICLK_ARBITER_SINCE = FirmwareVersion(19, 7, 0)
+
+
+def read_aiclk_limit(device: Device) -> str:
+    """The clock the firmware's throttlers allow now and, where the firmware reports it, the throttler that set it."""
+    firmware = device.firmware_version
+    if not device.is_blackhole() or firmware < AICLK_ARB_MAX_SINCE:
+        return "N/A"
+    try:
+        raw = read_firmware_telemetry_entry(device.id, "AICLK_ARB_MAX")
+    except Exception as e:
+        return f"error: {e}"
+    if firmware < AICLK_ARBITER_SINCE:
+        return _mhz(raw & 0xFFFF)
+    return _aiclk_limit(raw)
 
 
 TELEMETRY_DECODERS = {
@@ -123,7 +144,6 @@ TELEMETRY_DECODERS = {
     "BOARD_TEMPERATURE": _temp,
     "ARCCLK": _mhz,
     "AICLK": _mhz,
-    "AICLK_ARB_MAX": _aiclk_limit,
     "VCORE": _mv,
     "VDD_LIMITS": _vdd_limits,
     "TDC": _amps,
