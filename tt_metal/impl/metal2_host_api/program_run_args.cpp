@@ -4,6 +4,8 @@
 
 #include <algorithm>
 #include <cstring>
+#include <functional>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <span>
@@ -23,6 +25,8 @@
 #include <tt-metalium/experimental/prefetcher_pipe.hpp>
 #include <tt-metalium/experimental/sockets/mesh_socket.hpp>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_distribution_spec.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/fmt.hpp>
 #include "impl/sram_arena/sram_arena_impl.hpp"
 #include "impl/kernels/kernel.hpp"
@@ -1025,40 +1029,49 @@ const MeshTensor* FindBoundTensor(
     return it->second;
 }
 
-// Write each per-node TensorBinding's base address into the RTA buffer of every node `kernel` runs on,
-// at the handle's addr_rta_offset. Bindings whose tensor is absent from tensor_by_param are left
-// untouched unless require_all is set (partial updates omit them).
-// Pre-condition: every node of the kernel has its RTA buffer allocated (it holds the per-node section).
+// Write `value_on(node)` into word `word` of the RTA buffer of every node `kernel` runs on.
+// Pre-condition: every node of the kernel has an RTA buffer that holds `word` (it holds the per-node binding
+// section).
+void WritePerNodeBindingRtaWord(
+    Kernel& kernel,
+    const TensorBindingHandle& handle,
+    uint32_t word,
+    std::string_view kernel_name,
+    const std::function<uint32_t(const CoreCoord& node)>& value_on) {
+    for (const CoreCoord& node : kernel.logical_cores()) {
+        const uint32_t value = value_on(node);
+        RuntimeArgsData& rta = kernel.runtime_args_data(node);
+        TT_FATAL(
+            rta.data() != nullptr && word < rta.size(),
+            "Internal error: kernel '{}' node {} RTA buffer has no slot for tensor binding '{}'.",
+            kernel_name,
+            node.str(),
+            handle.accessor_name);
+        rta[word] = value;
+    }
+}
+
+// Write the base address of the per-node tensor bound to `handle` into the RTA buffer of every node `kernel`
+// runs on, at the handle's addr_rta_offset.
 //
 // NOTE: As with the CRTA path, the address comes from the MeshTensor's reference buffer, which assumes
 // every device in the mesh places the tensor at the same per-node addresses.
-void PatchPerNodeBindingRtas(
-    Kernel& kernel,
-    const std::unordered_map<std::string, const MeshTensor*>& tensor_by_param,
-    std::string_view kernel_name,
-    bool require_all) {
-    for (const auto& handle : kernel.tensor_binding_handles()) {
-        if (!handle.is_per_node) {
-            continue;
-        }
-        const MeshTensor* tensor = FindBoundTensor(handle, tensor_by_param, require_all);
-        if (tensor == nullptr) {
-            continue;
-        }
-        const Buffer* buffer = tensor->mesh_buffer().get_reference_buffer();
-        TT_FATAL(
-            buffer != nullptr,
-            "Tensor argument for per-node TensorParameter '{}' has no backing Buffer.",
-            handle.tensor_parameter_name);
-        // TensorSpec validation already pins the per-node allocation flag (it is part of MemoryConfig equality),
-        // so this only trips if the buffer disagrees with its own tensor's MemoryConfig.
-        TT_FATAL(
-            experimental::per_core_allocation::is_per_core_allocation(*buffer),
-            "Tensor argument for per-node TensorParameter '{}' is backed by a Buffer that is not per-node allocated.",
-            handle.tensor_parameter_name);
-        const auto& node_addresses = experimental::per_core_allocation::get_per_core_addresses(*buffer);
-        const uint32_t word = handle.addr_rta_offset / sizeof(uint32_t);
-        for (const CoreCoord& node : kernel.logical_cores()) {
+void PatchPerNodeAddressRta(
+    Kernel& kernel, const TensorBindingHandle& handle, const MeshTensor& tensor, std::string_view kernel_name) {
+    const Buffer* buffer = tensor.mesh_buffer().get_reference_buffer();
+    TT_FATAL(
+        buffer != nullptr,
+        "Tensor argument for per-node TensorParameter '{}' has no backing Buffer.",
+        handle.tensor_parameter_name);
+    // TensorSpec validation already pins the per-node allocation flag (it is part of MemoryConfig equality),
+    // so this only trips if the buffer disagrees with its own tensor's MemoryConfig.
+    TT_FATAL(
+        experimental::per_core_allocation::is_per_core_allocation(*buffer),
+        "Tensor argument for per-node TensorParameter '{}' is backed by a Buffer that is not per-node allocated.",
+        handle.tensor_parameter_name);
+    const auto& node_addresses = experimental::per_core_allocation::get_per_core_addresses(*buffer);
+    WritePerNodeBindingRtaWord(
+        kernel, handle, handle.addr_rta_offset / sizeof(uint32_t), kernel_name, [&](const CoreCoord& node) {
             auto a_it = node_addresses.find(node);
             TT_FATAL(
                 a_it != node_addresses.end(),
@@ -1074,14 +1087,67 @@ void PatchPerNodeBindingRtas(
                 handle.tensor_parameter_name,
                 address,
                 node.str());
-            RuntimeArgsData& rta = kernel.runtime_args_data(node);
-            TT_FATAL(
-                rta.data() != nullptr && word < rta.size(),
-                "Internal error: kernel '{}' node {} RTA buffer has no slot for per-node tensor binding '{}'.",
-                kernel_name,
-                node.str(),
-                handle.accessor_name);
-            rta[word] = static_cast<uint32_t>(address);
+            return static_cast<uint32_t>(address);
+        });
+}
+
+// The bank index a node gets for a tensor of which it holds no bank. Matches tensor_accessor::kNoBankIndex on the
+// device.
+constexpr uint32_t kNoBankIndex = 0xFFFFFFFFu;
+
+// Returns the number of the pages of an interleaved tensor of `num_pages` pages on `num_banks` banks that bank
+// `bank` holds. They are the bank's first local pages.
+uint32_t NumInterleavedPagesOnBank(uint32_t num_pages, uint32_t num_banks, uint32_t bank) {
+    return bank < num_pages ? (num_pages - bank + num_banks - 1) / num_banks : 0;
+}
+
+// Write each node's page check word for the tensor bound to `handle` into the RTA buffer of every node `kernel` runs
+// on, at the handle's page_check_rta_offset. For a sharded tensor, the word is the node's bank index: its position
+// in the shard grid. For an interleaved tensor, the word is the number of the node's local pages that hold data.
+// Pre-condition: handle.page_check_rta_offset is set, and the tensor is stored in L1.
+void PatchPageCheckRta(
+    Kernel& kernel, const TensorBindingHandle& handle, const MeshTensor& tensor, std::string_view kernel_name) {
+    // The shard grid of the bound tensor's TensorSpec is the one whose bank coordinates the device has.
+    const BufferShardingArgs sharding_args = tensor.tensor_spec().compute_buffer_sharding_args();
+    const std::optional<BufferDistributionSpec>& bds = sharding_args.buffer_distribution_spec();
+    const Buffer& buffer = *tensor.mesh_buffer().get_reference_buffer();
+    const Allocator& allocator = *buffer.allocator();
+    WritePerNodeBindingRtaWord(
+        kernel, handle, *handle.page_check_rta_offset / sizeof(uint32_t), kernel_name, [&](const CoreCoord& node) {
+            if (!bds.has_value()) {
+                return NumInterleavedPagesOnBank(
+                    buffer.num_pages(),
+                    allocator.get_num_banks(BufferType::L1),
+                    allocator.get_bank_ids_from_logical_core(BufferType::L1, node).at(0));
+            }
+            const std::vector<CoreCoord>& cores = bds->cores();
+            const auto it = std::ranges::find(cores, node);
+            return it == cores.end() ? kNoBankIndex : static_cast<uint32_t>(std::distance(cores.begin(), it));
+        });
+}
+
+// Write the per-node RTA words of each TensorBinding of `kernel` into the RTA buffer of every node the kernel
+// runs on. Bindings whose tensor is absent from tensor_by_param are left untouched unless require_all is set
+// (partial updates omit them).
+// Pre-condition: every node of the kernel has its RTA buffer allocated (it holds the per-node section).
+void PatchPerNodeBindingRtas(
+    Kernel& kernel,
+    const std::unordered_map<std::string, const MeshTensor*>& tensor_by_param,
+    std::string_view kernel_name,
+    bool require_all) {
+    for (const auto& handle : kernel.tensor_binding_handles()) {
+        if (!handle.is_per_node && !handle.page_check_rta_offset.has_value()) {
+            continue;
+        }
+        const MeshTensor* tensor = FindBoundTensor(handle, tensor_by_param, require_all);
+        if (tensor == nullptr) {
+            continue;
+        }
+        if (handle.is_per_node) {
+            PatchPerNodeAddressRta(kernel, handle, *tensor, kernel_name);
+        }
+        if (handle.page_check_rta_offset.has_value()) {
+            PatchPageCheckRta(kernel, handle, *tensor, kernel_name);
         }
     }
 }
@@ -1293,14 +1359,15 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
     // Named RTAs/CRTAs and vararg RTAs/CRTAs share a single dispatch buffer each (RTA + CRTA).
     //
     // Layout:
-    //   RTA per-node:  [named_rta_0 ... named_rta_N-1, RTA arrays, per_node_ta_addr_0 ... per_node_ta_addr_P-1,
+    //   RTA per-node:  [named_rta_0 ... named_rta_N-1, RTA arrays, per-node TensorBinding words,
     //                   fabric_connection_words, fabric_mux_words, vararg_0 ... vararg_M-1]
     //   CRTA:          [named_crta_0 ... named_crta_K-1, CRTA arrays, ta_addr_0 ... ta_addr_B-1, scratch_addr_0 ...
     //   scratch_addr_S-1,
     //                   vararg_0 ... vararg_L-1]
     //
-    // RTA layout has five sections: named RTAs (scalars, then arrays), per-node TensorBinding addresses, fabric
-    // connection words, fabric mux words, and RTA varargs.
+    // RTA layout has five sections: named RTAs (scalars, then arrays), per-node TensorBinding words, fabric
+    // connection words, fabric mux words, and RTA varargs. The per-node TensorBinding words are, in binding order, the
+    // address of each per-node binding and, in LLK debug mode, the page check word of each L1 binding.
     // CRTA layout has four sections: named CRTAs (scalars, then arrays), TensorBinding addresses, Scratchpad
     // addresses, and CRTA varargs.
     //
@@ -1318,7 +1385,7 @@ void Program::set_program_run_args(const ProgramRunArgs& params, ValidationMode 
         const auto& array_slots_of = schema->runtime_array_arg_slots;
 
         // RTA layout per node: [named_rta_0 ... named_rta_{N-1}, RTA arrays, per-node TensorBinding
-        // addresses, fabric connection words, fabric mux words, vararg_0 ... vararg_{M-1}].
+        // words, fabric connection words, fabric mux words, vararg_0 ... vararg_{M-1}].
         // Named RTAs (scalar and array) are scattered to their declaration slots via the schema's
         // name->slot indexes (one hash lookup per supplied arg, O(N)/node — matching how
         // Program::update_program_run_args serializes); varargs are positional and follow the named section.
@@ -1617,7 +1684,8 @@ void Program::update_tensor_args(
     // field words (shape, when dynamic_tensor_shape is set). The rest of the buffer (named
     // CRTAs, vararg CRTAs) is left untouched and retains the values installed by the most
     // recent Program::set_program_run_args call. The kernel's RTA buffers are also left untouched, except
-    // for the per-node TensorBinding section (a per-node binding's address lives there).
+    // for the per-node TensorBinding section (a per-node binding's address and, in LLK debug mode, an L1 binding's
+    // page check word live there).
     for (const auto& kernel_name : program_impl.get_registered_kernel_names()) {
         std::shared_ptr<Kernel> kernel = program_impl.get_kernel_by_spec_name(kernel_name);
         const auto& binding_handles = kernel->tensor_binding_handles();
