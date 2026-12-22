@@ -114,8 +114,9 @@ NOB_IL = {
     "m_tr": (4096, 6144, 640, "bf8", "HiFi2", False, (8, 1, 2, 6, 2, True, 2, 1)),
     # N blocks: the last grid column's second N block lies wholly past N (82 tiles = 10 x 8 + 2): not read, not written
     "n_pad": (4096, 5120, 2600, "bf8", "HiFi2", False, (8, 1, 2, 13, 4, False, 1, 2)),
-    # both (the pin-1000 q4_mlp_gu pick's geometry, without the SwiGLU fold)
-    "mn_tr": (4096, 5120, 8704, "bf4", "LoFi", False, (16, 1, 2, 6, 14, True, 2, 2)),
+    # both, the pin-1000 q4_mlp_gu split-arm pick's geometry (N 8704 there is read tile by tile for its SwiGLU pairs;
+    # here N 8640 = 270 tiles, not a multiple of 8 banks, so a plain weight is read so too; last column 18 tiles)
+    "mn_tr": (4096, 5120, 8640, "bf4", "LoFi", False, (16, 1, 2, 6, 14, True, 2, 2)),
     # an [N, K] weight (transpose_b): the next N block is pcn Kt tiles on
     "n_trb": (2048, 2048, 2600, "bf8", "HiFi2", True, (8, 1, 2, 7, 4, False, 1, 2)),
 }
@@ -144,7 +145,7 @@ def test_automatmul_nob_il(device, case):
     for i in range(2):
         a_t = torch.randn(1, 1, M, K) * 0.5
         a = ttnn.from_torch(a_t, dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
-        y = amm._op().automatmul_2d(a, wm, w.layout, [ch])
+        y = amm._op().automatmul_2d(a, wm, w.layout, [ch], kernel_dir=amm.KDIR)
         p = pcc(ttnn.to_torch(y).float()[..., :M, :N], a_t.float() @ w_t.float())
         assert p >= PCC[wdt], f"{case} call {i}: PCC {p:.5f}"
         ttnn.deallocate(y)
