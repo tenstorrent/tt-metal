@@ -152,7 +152,6 @@ class TtDecoder(LightweightModule):
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
             inplace=self.groupnorm_config["inplace"],
-            compute_kernel_config=self.groupnorm_config.get("compute_kernel_config"),
         )
 
         hidden_states = ttnn.silu(hidden_states)

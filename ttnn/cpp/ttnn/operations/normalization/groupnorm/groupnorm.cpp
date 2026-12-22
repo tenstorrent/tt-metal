@@ -581,9 +581,14 @@ std::optional<ResolvedCall> resolve_attempt(
                 own_width));
         }
         // The prim below never sees a caller's output_tensor (the result is copied into it), so it is checked here
-        // against the sharded call's own output spec.
+        // against the sharded call's own output spec. mean/rstd are validated on the interleaved DRAM copy inside the
+        // prim; only their placement and non-aliasing with output_tensor are checked here.
         if (output_tensor.has_value()) {
-            GroupNormDeviceOperation::validate_on_program_cache_miss(call.params, tensors);
+            const GroupNormInputs out_only{.input = input, .gamma = weight, .beta = bias, .output = output_tensor};
+            GroupNormDeviceOperation::validate_on_program_cache_miss(call.params, out_only);
+            if (mean.has_value() || rstd.has_value()) {
+                GroupNormDeviceOperation::validate_on_program_cache_hit(call.params, tensors);
+            }
         }
         // The interleaved run on the input's DRAM copy: with the width padding checked above, check_support on that
         // copy passes whatever the sharded input passed. A caller's output_tensor stays live while that run's CBs are

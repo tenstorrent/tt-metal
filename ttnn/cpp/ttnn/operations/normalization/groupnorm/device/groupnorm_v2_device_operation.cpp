@@ -146,23 +146,60 @@ bool shares_memory(const Buffer& a, const Buffer& b) {
 // In place through output_tensor is refused: members read the pilot from other cores' shards and interleaved pass 2
 // re-reads its input, so a shared buffer could be overwritten before it is read (inplace=True is the safe route).
 // gamma and beta are read by every core while others write their output, so sharing memory with them is refused too.
+// Root writers emit mean and rstd at the end of pass 1 while pass 2 still reads operands and writes output, so
+// mean and rstd must not alias each other or any other operand.
 void validate_no_alias(const GroupNormInputs& t) {
-    if (!t.output.has_value()) {
-        return;
+    if (t.output.has_value()) {
+        const Buffer& out = *t.output->buffer();
+        TT_FATAL(
+            !shares_memory(out, *t.input.buffer()),
+            "{}: output_tensor must not share the input's memory (use inplace=True on a sharded input)",
+            kOp);
+        TT_FATAL(
+            !t.gamma.has_value() || !shares_memory(out, *t.gamma->buffer()),
+            "{}: output_tensor must not share gamma's memory",
+            kOp);
+        TT_FATAL(
+            !t.beta.has_value() || !shares_memory(out, *t.beta->buffer()),
+            "{}: output_tensor must not share beta's memory",
+            kOp);
     }
-    const Buffer& out = *t.output->buffer();
-    TT_FATAL(
-        !shares_memory(out, *t.input.buffer()),
-        "{}: output_tensor must not share the input's memory (use inplace=True on a sharded input)",
-        kOp);
-    TT_FATAL(
-        !t.gamma.has_value() || !shares_memory(out, *t.gamma->buffer()),
-        "{}: output_tensor must not share gamma's memory",
-        kOp);
-    TT_FATAL(
-        !t.beta.has_value() || !shares_memory(out, *t.beta->buffer()),
-        "{}: output_tensor must not share beta's memory",
-        kOp);
+    for (const auto* stat : {&t.mean, &t.rstd}) {
+        if (!stat->has_value()) {
+            continue;
+        }
+        const Buffer& sb = *(*stat)->buffer();
+        TT_FATAL(!shares_memory(sb, *t.input.buffer()), "{}: mean/rstd must not share the input's memory", kOp);
+        TT_FATAL(
+            !t.output.has_value() || !shares_memory(sb, *t.output->buffer()),
+            "{}: mean/rstd must not share output_tensor's memory",
+            kOp);
+        TT_FATAL(
+            !t.gamma.has_value() || !shares_memory(sb, *t.gamma->buffer()),
+            "{}: mean/rstd must not share gamma's memory",
+            kOp);
+        TT_FATAL(
+            !t.beta.has_value() || !shares_memory(sb, *t.beta->buffer()),
+            "{}: mean/rstd must not share beta's memory",
+            kOp);
+    }
+    if (t.mean.has_value() && t.rstd.has_value()) {
+        TT_FATAL(
+            !shares_memory(*t.mean->buffer(), *t.rstd->buffer()), "group_norm mean and rstd must be different tensors");
+    }
+}
+
+void validate_stats_placement(const GroupNormInputs& t) {
+    for (const auto* stat : {&t.mean, &t.rstd}) {
+        if (!stat->has_value()) {
+            continue;
+        }
+        const Tensor& s = stat->value();
+        TT_FATAL(
+            s.storage_type() == StorageType::DEVICE && s.is_allocated() && s.device() == t.input.device(),
+            "{}: mean/rstd must be allocated device tensors on the input's device",
+            kOp);
+    }
 }
 
 // mean / rstd: preallocated [1, 1, N, num_groups] interleaved TILE tensors in the input's dtype. The root writers
@@ -170,21 +207,21 @@ void validate_no_alias(const GroupNormInputs& t) {
 // another tile shape would misplace them. The entry runs a sharded input on an interleaved copy, so the input here is
 // interleaved.
 void validate_stats(const GroupNormParams& attrs, const GroupNormInputs& t) {
+    validate_stats_placement(t);
     const Tensor& a = t.input;
     for (const auto* stat : {&t.mean, &t.rstd}) {
         if (!stat->has_value()) {
             continue;
         }
         const Tensor& s = stat->value();
-        TT_FATAL(!a.is_sharded(), "group_norm mean/rstd need interleaved input with use_welford=False");
+        TT_FATAL(!a.is_sharded(), "group_norm: mean/rstd require an interleaved input");
         TT_FATAL(
             a.dtype() == DataType::BFLOAT16 || a.dtype() == DataType::FLOAT32,
             "group_norm mean/rstd need a bfloat16 or float32 input, got dtype={}",
             a.dtype());
         const ttnn::Shape expected_shape({1, 1, a.logical_shape()[0], attrs.num_groups});
-        const bool valid_output = s.device() == a.device() && s.layout() == Layout::TILE && !s.is_sharded() &&
-                                  s.tensor_spec().tile() == Tile() && s.dtype() == a.dtype() &&
-                                  s.logical_shape() == expected_shape &&
+        const bool valid_output = s.layout() == Layout::TILE && !s.is_sharded() && s.tensor_spec().tile() == Tile() &&
+                                  s.dtype() == a.dtype() && s.logical_shape() == expected_shape &&
                                   s.padded_shape()[-1] == tt::round_up(attrs.num_groups, tt::constants::TILE_WIDTH);
         TT_FATAL(
             valid_output,
@@ -197,9 +234,6 @@ void validate_stats(const GroupNormParams& attrs, const GroupNormInputs& t) {
             s.dtype(),
             s.layout(),
             s.memory_config().memory_layout());
-    }
-    if (t.mean.has_value() && t.rstd.has_value()) {
-        TT_FATAL(t.mean->buffer() != t.rstd->buffer(), "group_norm mean and rstd must be different tensors");
     }
 }
 
@@ -481,13 +515,14 @@ void GroupNormDeviceOperation::validate_on_program_cache_miss(
     // The entry checked the support contract and the key solved the plan (PlanNotImplemented there).
     TT_FATAL(!attrs.in_place || t.input.is_sharded(), "{}: inplace=True requires a sharded (L1) input", kOp);
     validate_output(attrs, t);
-    validate_no_alias(t);
     validate_stats(attrs, t);
+    validate_no_alias(t);
 }
 
 void GroupNormDeviceOperation::validate_on_program_cache_hit(
     const operation_attributes_t& /*attrs*/, const tensor_args_t& t) {
     validate_output_placement(t);
+    validate_stats_placement(t);
     validate_no_alias(t);
 }
 

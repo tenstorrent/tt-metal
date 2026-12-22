@@ -82,13 +82,21 @@ std::variant<Tensor, std::vector<Tensor>> group_norm_python(
     const std::optional<Tensor>& output_tensor) {
     if (return_mean_rstd) {
         // Checked here because the op's own checks run after these allocations.
-        TT_FATAL(input_tensor.logical_shape().rank() == 4, "group_norm: input tensor must have rank 4");
-        TT_FATAL(
-            input_tensor.storage_type() == StorageType::DEVICE,
-            "Invalid input tensor storage type: Input tensor must be on device. (storage type={})",
-            input_tensor.storage_type());
+        if (input_tensor.storage_type() != StorageType::DEVICE || !input_tensor.is_allocated()) {
+            throw std::invalid_argument("group_norm: input must be an allocated device tensor");
+        }
+        if (input_tensor.logical_shape().rank() != 4) {
+            throw std::invalid_argument(fmt::format(
+                "group_norm: input rank must be 4 (N, 1, HW, C), got rank {}", input_tensor.logical_shape().rank()));
+        }
         TT_FATAL(num_groups > 0, "num_groups must be greater than 0, got {}", num_groups);
-        // Like moreh_group_norm: input dtype and memory config. DRAM for sharded input, which the op rejects.
+        TT_FATAL(input_tensor.logical_volume() != 0, "group_norm mean/rstd are not supported for an empty input");
+        TT_FATAL(
+            input_tensor.dtype() == DataType::BFLOAT16 || input_tensor.dtype() == DataType::FLOAT32,
+            "group_norm mean/rstd need a bfloat16 or float32 input, got dtype={}",
+            input_tensor.dtype());
+        // Like moreh_group_norm: input dtype and memory config. DRAM for sharded input, which runs through the
+        // interleaved DRAM fallback.
         const tt::tt_metal::TensorSpec spec(
             ttnn::Shape({1, 1, input_tensor.logical_shape()[0], static_cast<uint32_t>(num_groups)}),
             tt::tt_metal::TensorLayout(
@@ -138,12 +146,15 @@ nb::dict plan_group_norm(
     const std::optional<Tensor>& weight,
     const std::optional<Tensor>& bias,
     std::optional<bool> inplace,
-    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<Tensor>& mean,
+    const std::optional<Tensor>& rstd) {
     const std::optional<Tensor> no_output;
     const bool in_place = inplace.value_or(gn::default_in_place(input_tensor, false, std::nullopt));
-    const gn::ResolvedCall call =
-        gn::resolve_call(input_tensor, num_groups, epsilon, weight, bias, in_place, memory_config, no_output);
-    const gn::GroupNormInputs tensors{.input = input_tensor, .gamma = weight, .beta = bias, .output = no_output};
+    const gn::ResolvedCall call = gn::resolve_call(
+        input_tensor, num_groups, epsilon, weight, bias, in_place, memory_config, no_output, mean, rstd);
+    const gn::GroupNormInputs tensors{
+        .input = input_tensor, .gamma = weight, .beta = bias, .output = no_output, .mean = mean, .rstd = rstd};
     gn::planner::PlanInputs plan_in = gn::plan_inputs(call.params, tensors);
     if (call.sharded_fallback.has_value()) {
         // The interleaved run on the input's DRAM copy: the same geometry and formats with no shard.
@@ -206,6 +217,7 @@ nb::dict plan_group_norm(
     out["in_depth"] = plan.in_depth;
     out["pad_hr"] = plan.pad_hr;
     out["map_aliased"] = plan.map_aliased;
+    out["stats"] = plan.stats;
     // Whether the call runs the interleaved op on a DRAM copy of its sharded input (the plan above is that run's).
     out["sharded_fallback"] = call.sharded_fallback.has_value();
     return out;
@@ -228,16 +240,17 @@ void bind_group_norm(nb::module_& mod) {
         y = x * a - b' (a = rstd * weight, b' = mean * a - bias).
 
         Args:
-            input_tensor (ttnn.Tensor): (N, 1, HW, C); bfloat16 / float32 / bfloat8_b, TILE or ROW_MAJOR;
-                DRAM / L1 interleaved, or L1 BLOCK_SHARDED / HEIGHT_SHARDED.
+            input_tensor (ttnn.Tensor): (N, 1, HW, C); bfloat16 / float32 (TILE or ROW_MAJOR) or bfloat8_b
+                (TILE interleaved only); DRAM / L1 interleaved, or L1 BLOCK_SHARDED / HEIGHT_SHARDED.
             num_groups (int): groups; must divide C.
 
         Keyword Args:
             epsilon (float): Defaults to 1e-12. Any value is taken, as by torch; with 0, a group of constant
                 values gives inf / NaN.
-            weight (ttnn.Tensor, optional): (1, 1, 1, C) scale. The previous group_norm's packed ROW_MAJOR
-                (1, 1, K, 32) layout (ttnn.create_group_norm_weight_bias_rm) is still read as before, at the cost of
-                extra device ops per call; rows past those it reads are ignored; deprecated.
+            weight (ttnn.Tensor, optional): (1, 1, 1, C) scale; bfloat16 / float32 (or bfloat8_b TILE for
+                interleaved inputs; sharded inputs require ROW_MAJOR bfloat16 / float32). The previous group_norm's
+                packed ROW_MAJOR (1, 1, K, 32) layout (ttnn.create_group_norm_weight_bias_rm, with exact K for the
+                channel / shard layout) is still accepted at the cost of extra device ops per call; deprecated.
             bias (ttnn.Tensor, optional): (1, 1, 1, C) shift; same dtype and layout as weight.
             memory_config (ttnn.MemoryConfig, optional): interleaved input: DRAM or L1 interleaved output, or a
                 sharded config the result is moved to (ttnn.to_memory_config); defaults to the input's own. Sharded
@@ -255,37 +268,38 @@ void bind_group_norm(nb::module_& mod) {
                 warning once per process; the kernels need fp32 Dest accumulation and pick their own math fidelity.
             output_tensor (ttnn.Tensor, optional): preallocated output matching the spec the op would allocate.
             mean (ttnn.Tensor, optional): preallocated output for the per-group mean, interleaved TILE of shape
-                [1, 1, N, num_groups] in the input's dtype. Only the native op (TTNN_GROUP_NORM_IMPL=native, while it
-                exists) writes it; this op refuses it. Defaults to None.
+                [1, 1, N, num_groups] in the input's dtype (bfloat16 or float32; refused for bfloat8_b or
+                zero-volume inputs). Must be distinct from rstd and all other operands. Sharded inputs run through
+                the DRAM interleaved fallback. Defaults to None.
             rstd (ttnn.Tensor, optional): the same for the per-group reciprocal standard deviation
                 1 / sqrt(var + epsilon). Defaults to None.
-            return_mean_rstd (bool, optional): True: return [output, mean, rstd], creating a mean / rstd not passed.
-                Only the native op supports it (TTNN_GROUP_NORM_IMPL=native); this op refuses it. Defaults to False.
+            return_mean_rstd (bool, optional): True: return [output, mean, rstd], creating any of mean / rstd not
+                passed in the input's dtype and memory config (DRAM for sharded inputs). Defaults to False.
 
-        Deprecated:
-            Accepted for compatibility with the previous group_norm and removed after the deprecation period
-            (#69654). Each one, when passed, logs a warning once per process.
+        Note:
+            The following legacy keyword arguments are deprecated (#69654) and log a warning once per process:
 
-            input_mask (ttnn.Tensor, optional): ignored; the op builds its own group masks.
-            negative_mask (ttnn.Tensor, optional): ignored; the op builds its own group masks.
-            core_grid (ttnn.CoreGrid, optional): ignored; the op picks its own core grid.
-            num_out_blocks (int, optional): ignored; the op sizes its own L1 blocking.
-            use_welford (bool): ignored; the op always computes two-pass statistics with fp32 accumulation.
-            dtype (ttnn.DataType, optional): must equal the input's dtype, which the output always has.
-            output_layout (ttnn.Layout, optional): the result's layout, converted with ttnn.to_layout when it
-                differs from the op's own; defaults to the input's layout. Not allowed with inplace=True or a
-                differently laid out output_tensor.
+            - ``input_mask`` / ``negative_mask``: ignored; the op builds its own group masks.
+            - ``core_grid``: ignored; the op picks its own core grid.
+            - ``num_out_blocks``: ignored; the op sizes its own L1 blocking.
+            - ``use_welford``: ignored; the op always computes two-pass shifted statistics with fp32 accumulation.
+            - ``dtype``: must equal the input's dtype, which the output always has.
+            - ``output_layout``: converts the result with ``ttnn.to_layout`` when it differs from the op's own;
+              not allowed with ``inplace=True`` or a differently laid out ``output_tensor``.
 
         Returns:
-            ttnn.Tensor: the normalized tensor, with the input's dtype, the input's layout unless output_layout
-            is given, and the input's memory config unless memory_config is given. With inplace left out a sharded
-            input's result is the input itself. A zero-volume input is cloned to memory_config, whatever inplace
-            says, or returned as output_tensor.
+            ttnn.Tensor | list[ttnn.Tensor]: the normalized tensor (or ``[output, mean, rstd]`` when
+            ``return_mean_rstd=True``), with the input's dtype, the input's layout unless ``output_layout`` is
+            given, and the input's memory config unless ``memory_config`` is given. With ``inplace`` left out, a
+            sharded input's result is the input itself. A zero-volume input is cloned to ``memory_config``,
+            whatever ``inplace`` says, or returned as ``output_tensor``.
 
         Raises:
             ValueError: structural errors (rank, shape[1], num_groups, weight / bias shape, inplace,
                 memory_config).
             NotImplementedError: inputs outside the support contract, or no plan that fits (L1, shard grid).
+            RuntimeError: invalid runtime arguments (e.g., ``num_groups <= 0``, ``dtype`` mismatch, invalid
+                ``output_tensor`` / ``mean`` / ``rstd`` spec or aliasing).
         )doc",
         &group_norm_python,
         nb::arg("input_tensor"),
@@ -329,7 +343,9 @@ void bind_group_norm(nb::module_& mod) {
         nb::arg("weight") = nb::none(),
         nb::arg("bias") = nb::none(),
         nb::arg("inplace") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("mean") = nb::none(),
+        nb::arg("rstd") = nb::none());
 }
 
 void bind_normalization_group_norm_helpers(nb::module_& mod) {
@@ -366,11 +382,12 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
             C++ implementation of create_group_norm_input_mask.
             Returns a ttnn.Tensor of shape [1, num_groups, 32, 32*block_wt], dtype=ttnn.DataType.BFLOAT16.
 
-            rows_in_last_tile (= ``logical_hw % 32``) is for non-tile-aligned H*W. It appends a
-            second set of groups -- shape becomes [1, 2*num_groups, 32, 32*block_wt] -- identical
-            to the first but with rows >= rows_in_last_tile zeroed, which group_norm selects on
-            each batch's final row-tile. Leave at 0 for tile-aligned H*W; without it, group_norm
-            derives the second set with a device-side multiply+concat on every call.
+            Deprecated for ttnn.group_norm (which builds its own masks and ignores input_mask); retained for
+            ttnn.experimental.dit_fused_distributed_groupnorm.
+
+            rows_in_last_tile (= ``logical_hw % 32``) is for non-tile-aligned H*W and appends a second set of
+            groups with rows >= rows_in_last_tile zeroed (shape [1, 2*num_groups, 32, 32*block_wt]). Leave at 0
+            for tile-aligned H*W.
         )doc");
 #pragma GCC diagnostic push
 #pragma GCC diagnostic ignored "-Wdeprecated-declarations"

@@ -19,8 +19,8 @@ namespace ttnn {
 //   num_groups             >= 1, divides C
 //   epsilon                any value, as native (0 gives inf / NaN on a zero-variance group, as torch)
 //   weight, bias           optional (1, 1, 1, C), sharing dtype and layout. Native's packed ROW_MAJOR (1, 1, K, 32)
-//                          (create_group_norm_weight_bias_rm, or any K covering the rows native read) is unpacked
-//                          the way native read it; deprecated, warns once
+//                          (create_group_norm_weight_bias_rm, with exact K for the channel / shard layout) is
+//                          unpacked the way native read it; deprecated, warns once
 //   memory_config          interleaved input: DRAM or L1 interleaved, or a sharded config the result is moved to;
 //                          nullopt = the input's own (as native). Sharded input: nullopt, the input's own config,
 //                          or one placing every shard on the same core (same buffer type, memory layout, shard
@@ -33,6 +33,9 @@ namespace ttnn {
 //                          python_group_norm instead
 //   compute_kernel_config  accepted and not used: the kernels need fp32 Dest accumulation and pick their own math
 //                          fidelity; warns once per process
+//   mean, rstd             optional preallocated interleaved TILE [1, 1, N, num_groups] tensors in the input's dtype
+//                          (bfloat16 / float32; refused for bfloat8_b or zero-volume inputs). Distinct from each
+//                          other and all other operands; sharded inputs run through the DRAM interleaved fallback
 //   output_tensor          preallocated output matching the spec the op would allocate (not the input)
 //
 // The parameter positions are the native op's, so positional C++ callers written against it keep their meaning.

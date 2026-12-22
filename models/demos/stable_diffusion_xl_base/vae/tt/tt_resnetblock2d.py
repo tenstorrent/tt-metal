@@ -119,7 +119,6 @@ class TtResnetBlock2D(LightweightModule):
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
             inplace=self.groupnorm_config_1["inplace"],
-            compute_kernel_config=self.groupnorm_config_1.get("compute_kernel_config"),
         )
 
         if self.conv1_slice_config != ttnn.Conv2dL1FullSliceConfig:
@@ -173,7 +172,6 @@ class TtResnetBlock2D(LightweightModule):
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
             inplace=self.groupnorm_config_2["inplace"],
-            compute_kernel_config=self.groupnorm_config_2.get("compute_kernel_config"),
         )
 
         if self.conv2_slice_config != ttnn.Conv2dL1FullSliceConfig:
