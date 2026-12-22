@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Blackhole BF16 sparse attention over two tables in one logical index space."""
+"""Blackhole sparse attention over two tables in one logical index space."""
 
 import pytest
 import torch
@@ -110,3 +110,57 @@ def test_sparse_sdpa_two_source_invalid_history(device, expect_error):
             ttnn.transformer.sparse_sdpa_two_source(
                 q, window, history, ids, 64, kv_format=ttnn.transformer.SparseKVFormat.BF16, k_chunk_size=32
             )
+
+
+@run_for_blackhole()
+def test_sparse_sdpa_two_source_scaled(device, expect_error):
+    """Packed rows and their four scales move together across the seam on both NoCs."""
+    gen = torch.Generator().manual_seed(74)
+    split = 2 * 5248
+    q = to_dev(torch.randn(1, 64, 160, 576, generator=gen), device, ttnn.bfloat16)
+    options = dict(
+        kv_format=ttnn.transformer.SparseKVFormat.SCALED_FP8,
+        k_chunk_size=128,
+        scale=512**-0.5,
+        attention_sink=to_dev(torch.randn(1, 1, 1, 64, generator=gen), device, ttnn.bfloat16),
+    )
+
+    def pack(rows):
+        latent = to_dev(rows[..., :512].contiguous(), device, ttnn.bfloat16)
+        rope = to_dev(rows[..., 512:].contiguous(), device, ttnn.bfloat16)
+        fp8, scales = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(latent, round_scale_to_power_of_two=True)
+        return ttnn.experimental.deepseek_prefill.pack_scaled_fp8_kv_cache(fp8, scales, rope)
+
+    def case(history_rows):
+        rows = torch.randn(1, 1, split + history_rows, 576, generator=gen)
+        rows[:, :, split:, :128] *= 0.125
+        ids = to_dev(_indices(split, rows.shape[2]), device, ttnn.uint32)
+        expected = ttnn.transformer.sparse_sdpa(q, pack(rows), ids, 512, **options)
+        return (pack(rows[:, :, :split]), pack(rows[:, :, split:]), ids), ttnn.to_torch(expected)
+
+    def run(args):
+        return ttnn.transformer.sparse_sdpa_two_source(q, *args, 512, **options)
+
+    a, expected_a = case(1280)
+    b, expected_b = case(1536)
+    device.clear_program_cache()
+    assert torch.equal(ttnn.to_torch(run(a)), expected_a)
+    assert torch.equal(ttnn.to_torch(run(b)), expected_b)
+    assert device.num_program_cache_entries() == 1
+
+    trace = ttnn.begin_trace_capture(device, cq_id=0)
+    try:
+        out_a, out_b = run(a), run(b)
+    finally:
+        ttnn.end_trace_capture(device, trace, cq_id=0)
+    try:
+        ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
+        assert torch.equal(ttnn.to_torch(out_a), expected_a)
+        assert torch.equal(ttnn.to_torch(out_b), expected_b)
+    finally:
+        ttnn.release_trace(device, trace)
+
+    # History is absent from the program hash. Reject a mixed-format cache hit.
+    mixed = to_dev(torch.zeros(1, 1, 1536, 656), device, ttnn.bfloat16)
+    with expect_error(RuntimeError, "sparse_sdpa_two_source"):
+        run((b[0], mixed, b[2]))
