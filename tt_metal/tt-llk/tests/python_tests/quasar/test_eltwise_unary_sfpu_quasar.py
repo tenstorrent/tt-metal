@@ -13,8 +13,20 @@ from helpers.constraints import is_valid_quasar_fpu_path
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generator.heavyweight.operations import (
     QUASAR,
+    Abs,
+    Clamp,
+    Lrelu,
+    Negative,
+    ReluMax,
+    ReluMin,
+    Rounding,
+    RoundingOp,
     SfpuSpec,
+    Signbit,
+    Square,
     Typecast,
+    ZeroComp,
+    ZeroCompare,
     get_golden,
 )
 from helpers.golden_generators import (
@@ -1823,6 +1835,80 @@ def typecast_golden(variant: QuasarSfpuVariant, src_A: torch.Tensor) -> torch.Te
     )
 
 
+# The float ops of the main family the heavyweight golden models, each as the kernel runs it.
+HEAVYWEIGHT_UNARY_OPS = {
+    MathOperation.Abs: Abs(),
+    MathOperation.Square: Square(),
+    MathOperation.Neg: Negative(),
+    MathOperation.Signbit: Signbit(),
+    MathOperation.EqualZero: ZeroComp(ZeroCompare.EQUAL),
+    MathOperation.NotEqualZero: ZeroComp(ZeroCompare.NOT_EQUAL),
+    MathOperation.LessThanZero: ZeroComp(ZeroCompare.LESS),
+    MathOperation.GreaterThanZero: ZeroComp(ZeroCompare.GREATER),
+    MathOperation.LessThanEqualZero: ZeroComp(ZeroCompare.LESS_EQUAL),
+    MathOperation.GreaterThanEqualZero: ZeroComp(ZeroCompare.GREATER_EQUAL),
+    MathOperation.Floor: Rounding(RoundingOp.FLOOR),
+    MathOperation.Ceil: Rounding(RoundingOp.CEIL),
+    MathOperation.Trunc: Rounding(RoundingOp.TRUNC),
+    MathOperation.Frac: Rounding(RoundingOp.FRAC),
+    MathOperation.Round: Rounding(RoundingOp.ROUND),
+    MathOperation.ReluMin: ReluMin(RELU_MIN_THRESHOLD),
+    MathOperation.ReluMax: ReluMax(RELU_MAX_THRESHOLD),
+    MathOperation.Lrelu: Lrelu(),
+    MathOperation.Clamp: Clamp(),
+}
+
+
+def _variant_dest_format(variant: QuasarSfpuVariant) -> DataFormat:
+    """The Dest format the SFPU loads. A Float16_b input copied into a 32-bit
+    Dest lands there as fp32."""
+    if (
+        variant.sfpu_src == DataFormat.Float16_b
+        and variant.dest_acc == DestAccumulation.Yes
+    ):
+        return DataFormat.Float32
+    return variant.sfpu_src
+
+
+def _heavyweight_unary(mathop: MathOperation, variant: QuasarSfpuVariant) -> bool:
+    """Whether the heavyweight golden models this op on this route: a float
+    input, and a Float32 or Float16_b Dest.
+
+    Signbit on a Float16_b Dest stays on UnarySFPUGolden. Its stimuli hold a
+    NaN of each sign, which a 16-bit Dest keeps, but the golden's bf16 casts
+    (the L1 decode, and torch's fp32 to bf16) give every NaN one sign.
+    """
+    dest_format = _variant_dest_format(variant)
+    return (
+        mathop in HEAVYWEIGHT_UNARY_OPS
+        and format_dict[variant.formats.input_format].is_floating_point
+        and dest_format in (DataFormat.Float32, DataFormat.Float16_b)
+        and not (
+            mathop == MathOperation.Signbit and dest_format == DataFormat.Float16_b
+        )
+    )
+
+
+def unary_golden(
+    variant: QuasarSfpuVariant, mathop: MathOperation, src_A: torch.Tensor
+) -> torch.Tensor:
+    """The heavyweight golden for one main-family float variant: the copy into
+    Dest, the SFPU op, and the pack."""
+    dest_format = _variant_dest_format(variant)
+    golden = get_golden(
+        SfpuSpec(HEAVYWEIGHT_UNARY_OPS[mathop], unpack_to_dest=variant.unpack_to_dest),
+        QUASAR,
+    )
+    formats = variant.formats
+    return golden.run(
+        src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format == DataFormat.Float32,
+        dest_format=dest_format,
+    )
+
+
 def _prepare_typecast_input(
     src_A: torch.Tensor,
     src_B: torch.Tensor,
@@ -2315,6 +2401,15 @@ def run_eltwise_unary_sfpu_quasar(
     _skip_ttsim_int32_to_int8(mathop, formats)
     if is_typecast and not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight typecast golden")
+    # The edge-case runs keep their own exact models.
+    heavyweight = (
+        _heavyweight_unary(mathop, format_variant)
+        and int32_case is None
+        and power_iterative_exponent is None
+        and not (inverse_trig_edges or zero_comp_edges or sigmoid_edges)
+    )
+    if heavyweight and not is_perf:
+        skip_if_direct_golden_unsupported("the heavyweight unary golden")
 
     cfg = OP_CONFIG_BY_MATHOP.get(mathop)
     spec = (
@@ -2404,6 +2499,20 @@ def run_eltwise_unary_sfpu_quasar(
             )
         elif zero_comp_edges:
             golden_tensor = zero_comp_expected(mathop, src_A, format_variant)
+        elif heavyweight:
+            golden_tensor = (
+                unary_golden(
+                    format_variant,
+                    mathop,
+                    (
+                        _elwadd_datacopy_dest_image(src_A)
+                        if _drops_zero_and_nan_sign(mathop, format_variant)
+                        else src_A
+                    ),
+                )
+                if should_compute_direct_golden()
+                else None
+            )
         elif format_dict[formats.input_format].is_floating_point:
             generate_golden = get_golden_generator(UnarySFPUGolden)
             golden_tensor = generate_golden(

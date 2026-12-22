@@ -27,12 +27,14 @@ from helpers.golden_generator.heavyweight.operations import (
     OP_SPECS,
     QUASAR,
     WORMHOLE,
+    Abs,
     Add,
     Addcdiv,
     Addcmul,
     BinarySfpu,
     BinopWithScalar,
     Chain,
+    Clamp,
     DataCopyGolden,
     DataCopySpec,
     EltwiseBinaryGolden,
@@ -44,6 +46,7 @@ from helpers.golden_generator.heavyweight.operations import (
     FoldLayout,
     In,
     Lerp,
+    Lrelu,
     Mac,
     MatmulGolden,
     MatmulLayout,
@@ -56,13 +59,18 @@ from helpers.golden_generator.heavyweight.operations import (
     ReduceGolden,
     ReduceSpec,
     Registers,
+    ReluMax,
+    ReluMin,
     ReuseDestLayout,
+    Rounding,
+    RoundingOp,
     SfpuBinaryBcast,
     SfpuMaxPoolWithIndices,
     SfpuModel,
     SfpuReduce,
     SfpuSpec,
     SnakeBeta,
+    Signbit,
     Square,
     Swiglu,
     Typecast,
@@ -70,6 +78,8 @@ from helpers.golden_generator.heavyweight.operations import (
     WelfordsLayout,
     WelfordsSlot,
     Where,
+    ZeroComp,
+    ZeroCompare,
     get_golden,
     profile_for,
 )
@@ -3399,3 +3409,172 @@ def test_negative_of_int32_wraps(model):
         twos_complement=True,
     )
     assert out[:4].tolist() == [-5, 7, 0, -(2**31)]
+
+
+# The edges every float unary op below is checked on: both zeros, both NaNs,
+# both infinities, and halves either side of an integer.
+_UNARY_EDGES = [0.0, -0.0, math.nan, -math.nan, math.inf, -math.inf, 2.5, -2.5]
+
+
+def _float_unary(op, values, fmt=DataFormat.Float32, model=SfpuModel.Granular):
+    """`op` on Dest from `values`, repeated to a tile, as float64."""
+    x = torch.tensor((values * 1024)[:1024], dtype=torch.float32)
+    return (
+        get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+        .run(
+            x.to(format_dict[fmt]), fmt, fmt, dest_acc=fmt.is_32_bit(), sfpu_model=model
+        )
+        .to(torch.float64)[: len(values)]
+    )
+
+
+def _bits_equal(a, b):
+    """Equal as values, NaN equal to NaN and -0.0 apart from +0.0."""
+    a, b = torch.as_tensor(a, dtype=torch.float64), torch.as_tensor(
+        b, dtype=torch.float64
+    )
+    same_nan = torch.isnan(a) & torch.isnan(b)
+    return bool((same_nan | ((a == b) & (torch.signbit(a) == torch.signbit(b)))).all())
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_abs_clears_the_sign_of_zero(model):
+    """SFPABS clears the sign bit, so -0.0 becomes +0.0."""
+    out = _float_unary(Abs(), _UNARY_EDGES, model=model)
+    assert _bits_equal(
+        out, [0.0, 0.0, math.nan, math.nan, math.inf, math.inf, 2.5, 2.5]
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_signbit_reads_the_sign_of_zero_and_nan(model):
+    """-0.0 and a negative NaN have their sign bit set."""
+    out = _float_unary(Signbit(), _UNARY_EDGES, model=model)
+    assert out.tolist() == [0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0, 1.0]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "compare, expected",
+    [
+        (ZeroCompare.EQUAL, [1, 1, 0, 0, 0, 0, 0, 0]),
+        (ZeroCompare.NOT_EQUAL, [0, 0, 1, 1, 1, 1, 1, 1]),
+        (ZeroCompare.LESS, [0, 0, 0, 1, 0, 1, 0, 1]),
+        (ZeroCompare.GREATER, [0, 0, 1, 0, 1, 0, 1, 0]),
+        (ZeroCompare.LESS_EQUAL, [1, 1, 0, 1, 0, 1, 0, 1]),
+        (ZeroCompare.GREATER_EQUAL, [1, 1, 1, 0, 1, 0, 1, 0]),
+    ],
+    ids=lambda c: c.name if isinstance(c, ZeroCompare) else None,
+)
+def test_zero_comp_takes_a_nan_by_its_sign(model, compare, expected):
+    """-0.0 is zero, and a NaN is nonzero on the side of its sign."""
+    out = _float_unary(ZeroComp(compare), _UNARY_EDGES, model=model)
+    assert out.tolist() == [float(v) for v in expected]
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+@pytest.mark.parametrize(
+    "op, expected",
+    [
+        (RoundingOp.FLOOR, [0.0, -0.0, -1.0, 2.0, -3.0, 2.0]),
+        (RoundingOp.CEIL, [1.0, -0.0, -0.0, 3.0, -2.0, 3.0]),
+        (RoundingOp.TRUNC, [0.0, -0.0, -0.0, 2.0, -2.0, 2.0]),
+        (RoundingOp.FRAC, [0.5, 0.0, -0.5, 0.5, -0.5, 0.75]),
+        (RoundingOp.ROUND, [0.0, -0.0, -0.0, 2.0, -2.0, 3.0]),
+    ],
+    ids=lambda o: o.name if isinstance(o, RoundingOp) else None,
+)
+def test_rounding_keeps_the_sign_of_a_zero_result(model, op, expected):
+    """Trunc masks the fraction off, so -0.5 truncates to -0.0, and round
+    breaks a tie to even."""
+    out = _float_unary(Rounding(op), [0.5, -0.0, -0.5, 2.5, -2.5, 2.75], model=model)
+    assert _bits_equal(out, expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_rounding_passes_infinities_and_nan(model):
+    """An infinity and a NaN have no fraction bits, and frac of one is NaN."""
+    edges = [math.nan, math.inf, -math.inf]
+    for op in (RoundingOp.FLOOR, RoundingOp.CEIL, RoundingOp.TRUNC, RoundingOp.ROUND):
+        assert _bits_equal(
+            _float_unary(Rounding(op), edges, model=model), [math.nan] + edges[1:]
+        )
+    assert bool(
+        torch.isnan(_float_unary(Rounding(RoundingOp.FRAC), edges, model=model)).all()
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_relu_min_and_max_against_the_threshold(model):
+    """relu_min raises x to the threshold, relu_max caps it there and zeroes
+    a negative. A NaN is unordered and passes both."""
+    x = [-1.0, 3.0, 7.0, -0.0, math.nan]
+    assert _bits_equal(
+        _float_unary(ReluMin(5.0), x, model=model), [5.0, 5.0, 7.0, 5.0, math.nan]
+    )
+    assert _bits_equal(
+        _float_unary(ReluMax(5.0), x, model=model), [0.0, 3.0, 5.0, 0.0, math.nan]
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_lrelu_scales_by_the_sign_bit(model):
+    """x * 0.1 + 0.0 where the sign bit is set, rounded once to fp32, so
+    -0.0 comes out +0.0."""
+    out = _float_unary(Lrelu(), [-2.0, 3.0, -0.0], model=model)
+    slope = torch.tensor(0.1, dtype=torch.float32).to(torch.float64)
+    assert _bits_equal(out, [float((-2.0 * slope).to(torch.float32)), 3.0, 0.0])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_clamp_holds_the_high_bound_inclusive(model):
+    """x below -1 is -1, x at or above 1 is 1, and a NaN passes."""
+    out = _float_unary(Clamp(), [-3.0, -1.0, 0.25, 1.0, 4.0, math.nan], model=model)
+    assert _bits_equal(out, [-1.0, -1.0, 0.25, 1.0, 1.0, math.nan])
+
+
+def test_lrelu_on_a_float16_b_dest_truncates():
+    """The fp32 product is cut to its top 16 bits by the store."""
+    out = _float_unary(Lrelu(), [-3.0], DataFormat.Float16_b)
+    product = torch.tensor(-3.0, dtype=torch.float32) * torch.tensor(
+        0.1, dtype=torch.float32
+    )
+    truncated = (product.view(torch.int32) & ~0xFFFF).view(torch.float32)
+    assert out.tolist() == [float(truncated)]
+
+
+_FLOAT_UNARY_OPS = [
+    Abs(),
+    Signbit(),
+    *(ZeroComp(c) for c in ZeroCompare),
+    *(Rounding(o) for o in RoundingOp),
+    ReluMin(),
+    ReluMax(),
+    Lrelu(),
+    Clamp(),
+]
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize("op", _FLOAT_UNARY_OPS, ids=repr)
+def test_float_unary_models_agree(op, fmt):
+    """Granular and Simplified give the same tile."""
+    torch.manual_seed(0)
+    values = (torch.randn(1024) * 8).tolist()
+    values[: len(_UNARY_EDGES)] = _UNARY_EDGES
+    granular = _float_unary(op, values, fmt, SfpuModel.Granular)
+    simplified = _float_unary(op, values, fmt, SfpuModel.Simplified)
+    assert _bits_equal(granular, simplified)
+
+
+def test_float_unary_refuses_an_int_dest():
+    """The float kernels are modelled on Float32 and Float16_b only."""
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Abs on a"
+    ):
+        get_golden(SfpuSpec(Abs(), unpack_to_dest=True), QUASAR).run(
+            torch.ones(1024, dtype=torch.int32),
+            DataFormat.Int32,
+            DataFormat.Int32,
+            dest_acc=True,
+        )

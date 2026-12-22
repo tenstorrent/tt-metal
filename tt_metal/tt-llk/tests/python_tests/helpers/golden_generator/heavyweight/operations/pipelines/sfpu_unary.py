@@ -6,9 +6,16 @@ the ``ckernel_sfpu_*.h`` kernels of Quasar run them.
 ``Exp`` is ``ckernel_sfpu_exp.h``: SFPNONLINEAR's exponential, or with a
 32-bit result and no APPROXIMATION_MODE the fp32 polynomial path.
 ``Negative`` is ``ckernel_sfpu_negative.h``: a sign flip, or 0 - x on Int32.
+``Abs``, ``Signbit``, ``ZeroComp``, ``Rounding``, ``ReluMin``, ``ReluMax``,
+``Lrelu`` and ``Clamp`` are the float kernels of ``ckernel_sfpu_abs.h``,
+``ckernel_sfpu_signbit.h``, ``ckernel_sfpu_comp.h``,
+``ckernel_sfpu_rounding_ops.h``, ``ckernel_sfpu_relu.h`` and
+``ckernel_sfpu_clamp.h``, all exact on fp32 values.
 """
 
+import struct
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import TYPE_CHECKING, ClassVar, Sequence
 
 import torch
@@ -17,10 +24,15 @@ from helpers.llk_params import ApproximationMode
 
 from ...data_transfer_blocks.l1_support import Geometry
 from ...data_transfer_blocks.units.sfpu import (
+    AbsMod1,
+    EnccMod1,
+    GtMod1,
     IaddMod1,
+    MadMod1,
     Mod0,
     MovMod1,
     NonlinearMod1,
+    SetccMod1,
     SfpuReg,
     VectorUnit,
     _mad,
@@ -28,13 +40,17 @@ from ...data_transfer_blocks.units.sfpu import (
     _wrap_int32,
     flush_to_zero,
     nonlinear_exp,
+    nonlinear_relu,
 )
 from ..chain import SrcS
 from ..golden import SfpuModel
 from .sfpu import (
     _FLOAT_FORMATS,
     _L0,
+    _L1,
+    _L2,
     _MEMORY_MODE,
+    _ONE,
     _SRCS_OUT,
     _ZERO,
     _read_srcs_out,
@@ -224,4 +240,288 @@ class Negative:
         return dst.read_values(dest_format, dest_values.numel())
 
 
-__all__ = ["Exp", "Negative", "exp_fp32_accurate"]
+#: LReg[11], which the harness boot sets to -1.0.
+_NEG_ONE = 11
+
+
+def _fp32_bits(bits: int) -> float:
+    """The fp32 value of a 32-bit pattern, as a kernel passes a constant."""
+    return struct.unpack("<f", struct.pack("<I", bits))[0]
+
+
+class _FloatDestOp:
+    """The plumbing of the float ops below: one load of the tile into
+    LReg[0] in mode SRCB, the op's instructions, and one store of the
+    register `_result` names. Modelled for Float32 and Float16_b."""
+
+    _result: ClassVar[int] = _L0
+
+    @property
+    def runs_on_sfpu(self) -> bool:
+        """Always."""
+        return True
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest held, which the store keeps."""
+        return dest_format
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        """The op on fp32 values as SFPLOAD leaves them."""
+        raise NotImplementedError
+
+    def instructions(self, vu: VectorUnit) -> None:
+        """The op on LReg[0], leaving the result in `_result`."""
+        raise NotImplementedError
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The op on one Dest tile holding `dest_format`, as the new Dest."""
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(
+                f"{type(self).__name__} on a {dest_format} Dest is not modelled"
+            )
+        if model == SfpuModel.Simplified:
+            x = dest_values.to(torch.float64)
+            return _simplified_store(flush_to_zero(self.values(x)), dest_format)
+        name = type(self).__name__.lower()
+        dst, vu, addr = _start(blocks, dest_values, dest_format, geometry, name)
+        vu.sfpload(_L0, Mod0.SRCB, addr)
+        self.instructions(vu)
+        vu.sfpstore(self._result, Mod0.SRCB, addr)
+        return dst.read_values(dest_format, dest_values.numel())
+
+
+def _write_values(vu: VectorUnit, op: _FloatDestOp) -> None:
+    """LReg[0] = the op's values of LReg[0], for a step on the bits of the
+    word, which is outside the values model."""
+    vu._write(  # pylint: disable=protected-access
+        _L0, op.values(vu.lreg[_L0]), vu.lane_enabled()
+    )
+
+
+@dataclass(frozen=True)
+class Abs(_FloatDestOp):
+    """``calculate_abs``: SFPABS, which clears the sign, of -0.0 and of a NaN
+    too."""
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        return x.abs()
+
+    def instructions(self, vu: VectorUnit) -> None:
+        vu.sfpabs(_L0, _L0, AbsMod1.FLOAT)
+
+
+@dataclass(frozen=True)
+class Signbit(_FloatDestOp):
+    """``calculate_signbit`` on a float Dest: the sign bit, shifted down and
+    cast to 1.0 or 0.0, so -0.0 and a negative NaN give 1.0. The shift is on
+    the bits of the word, so Granular computes it on values."""
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.signbit(x).to(torch.float64)
+
+    def instructions(self, vu: VectorUnit) -> None:
+        _write_values(vu, self)
+
+
+class ZeroCompare(Enum):
+    """The comparison with zero of ``calculate_zero_comp``."""
+
+    EQUAL = auto()
+    NOT_EQUAL = auto()
+    LESS = auto()
+    GREATER = auto()
+    LESS_EQUAL = auto()
+    GREATER_EQUAL = auto()
+
+
+@dataclass(frozen=True)
+class ZeroComp(_FloatDestOp):
+    """``calculate_zero_comp`` on a float Dest: 1.0 where the comparison
+    holds, else 0.0.
+
+    The kernel compares the word as an integer, so a value is negative by
+    its sign bit and zero by its magnitude. -0.0 is zero, and a NaN is
+    nonzero and on the side of its sign. Granular computes it on values for
+    the same reason.
+    """
+
+    compare: ZeroCompare
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        negative = torch.signbit(x)
+        zero = x == 0
+        holds = {
+            ZeroCompare.EQUAL: zero,
+            ZeroCompare.NOT_EQUAL: ~zero,
+            ZeroCompare.LESS: negative & ~zero,
+            ZeroCompare.GREATER: ~negative & ~zero,
+            ZeroCompare.LESS_EQUAL: negative | zero,
+            ZeroCompare.GREATER_EQUAL: ~negative | zero,
+        }[self.compare]
+        return holds.to(torch.float64)
+
+    def instructions(self, vu: VectorUnit) -> None:
+        _write_values(vu, self)
+
+
+class RoundingOp(Enum):
+    """The op of ``ckernel_sfpu_rounding_ops.h``."""
+
+    FLOOR = auto()
+    CEIL = auto()
+    TRUNC = auto()
+    FRAC = auto()
+    ROUND = auto()
+
+
+@dataclass(frozen=True)
+class Rounding(_FloatDestOp):
+    """``_calculate_floor_``, ``_ceil_``, ``_trunc_``, ``_frac_`` and
+    ``_round_`` with no decimals, on fp32 values.
+
+    Trunc masks off the fraction bits, which keeps the sign, so -0.5 gives
+    -0.0, and an infinity and a NaN pass. Floor takes 1 from the trunc where
+    the trunc is larger than x, and ceil adds 1 where it is smaller. Frac is
+    x - trunc(x), one MAD. Round is to nearest even below 2**23 in magnitude,
+    with the sign of x. Trunc and round work on the bits of the word, so
+    Granular computes them on values and the rest with the kernel's
+    instructions.
+    """
+
+    op: RoundingOp
+
+    @property
+    def _result(self) -> int:  # type: ignore[override]
+        return _L1 if self.op in (RoundingOp.FLOOR, RoundingOp.CEIL) else _L0
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        t = torch.trunc(x)
+        if self.op == RoundingOp.TRUNC:
+            return t
+        if self.op == RoundingOp.FLOOR:
+            return torch.where(t > x, _mad(1.0, t, torch.full_like(t, -1.0)), t)
+        if self.op == RoundingOp.CEIL:
+            return torch.where(x > t, _mad(1.0, t, torch.ones_like(t)), t)
+        if self.op == RoundingOp.FRAC:
+            return _mad(1.0, x, -t)
+        rounded = torch.copysign(torch.round(x.abs()), x)
+        return torch.where(x.abs() < 2.0**23, rounded, x)
+
+    def instructions(self, vu: VectorUnit) -> None:
+        x = vu.lreg[_L0].clone()
+        trunc = torch.trunc(x)
+        lanes = vu.lane_enabled()
+        if self.op == RoundingOp.ROUND:
+            _write_values(vu, self)
+            return
+        vu._write(_L1, trunc, lanes)  # pylint: disable=protected-access
+        if self.op == RoundingOp.TRUNC:
+            vu.sfpmov(_L1, _L0, MovMod1(0))
+        elif self.op == RoundingOp.FRAC:
+            vu.sfpmad(_ONE, _L0, _L1, _L0, MadMod1.NEGATE_VC)
+        elif self.op == RoundingOp.FLOOR:
+            vu.sfpgt(_L0, _L1, GtMod1.SET_CC)
+            vu.sfpmad(_ONE, _L1, _NEG_ONE, _L1, MadMod1(0))
+            vu.sfpencc(0, EnccMod1(0))
+        else:
+            vu.sfpgt(_L1, _L0, GtMod1.SET_CC)
+            vu.sfpmad(_ONE, _L1, _ONE, _L1, MadMod1(0))
+            vu.sfpencc(0, EnccMod1(0))
+
+
+@dataclass(frozen=True)
+class ReluMin(_FloatDestOp):
+    """``_relu_min_`` on a float Dest: the threshold where it is larger than
+    x, else x. A NaN is unordered, so it passes."""
+
+    threshold: float = 5.0
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.where(self.threshold > x, self.threshold, x)
+
+    def instructions(self, vu: VectorUnit) -> None:
+        vu.sfploadi(_L2, self.threshold)
+        vu.sfpgt(_L0, _L2, GtMod1.SET_CC)
+        vu.sfpmov(_L2, _L0, MovMod1(0))
+        vu.sfpencc(0, EnccMod1(0))
+
+
+@dataclass(frozen=True)
+class ReluMax(_FloatDestOp):
+    """``_relu_max_`` on a float Dest: x capped at the threshold, then
+    SFPNONLINEAR's ReLU, which zeroes a negative x and -0.0."""
+
+    threshold: float = 5.0
+    _result: ClassVar[int] = _L1
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        return nonlinear_relu(torch.where(x > self.threshold, self.threshold, x))
+
+    def instructions(self, vu: VectorUnit) -> None:
+        vu.sfploadi(_L2, self.threshold)
+        vu.sfpgt(_L2, _L0, GtMod1.SET_CC)
+        vu.sfpmov(_L2, _L0, MovMod1(0))
+        vu.sfpencc(0, EnccMod1(0))
+        vu.sfpnonlinear(_L0, _L1, NonlinearMod1.RELU)
+
+
+@dataclass(frozen=True)
+class Lrelu(_FloatDestOp):
+    """``_calculate_lrelu_``: x * slope + 0.0 where x has its sign bit set,
+    else x, so -0.0 comes out +0.0. The slope is an fp32 bit pattern, 0.1 by
+    default."""
+
+    slope_bits: int = 0x3DCCCCCD
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        scaled = _mad(x, _fp32_bits(self.slope_bits), torch.zeros_like(x))
+        return torch.where(torch.signbit(x), scaled, x)
+
+    def instructions(self, vu: VectorUnit) -> None:
+        vu.sfploadi(_L2, _fp32_bits(self.slope_bits))
+        vu.sfpsetcc(0, _L0, SetccMod1.LREG_LT0)
+        vu.sfpmad(_L0, _L2, _ZERO, _L0, MadMod1(0))
+        vu.sfpencc(0, EnccMod1(0))
+
+
+@dataclass(frozen=True)
+class Clamp(_FloatDestOp):
+    """``calculate_clamp``: `low` where x is below it, else `high` where x is
+    at or above it, else x. A NaN is unordered, so it passes. The else-if
+    needs the flag stack, which is not modelled, so Granular computes it on
+    values."""
+
+    low: float = -1.0
+    high: float = 1.0
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        return torch.where(
+            x < self.low, self.low, torch.where(x >= self.high, self.high, x)
+        )
+
+    def instructions(self, vu: VectorUnit) -> None:
+        _write_values(vu, self)
+
+
+__all__ = [
+    "Abs",
+    "Clamp",
+    "Exp",
+    "Lrelu",
+    "Negative",
+    "ReluMax",
+    "ReluMin",
+    "Rounding",
+    "RoundingOp",
+    "Signbit",
+    "ZeroComp",
+    "ZeroCompare",
+    "exp_fp32_accurate",
+]

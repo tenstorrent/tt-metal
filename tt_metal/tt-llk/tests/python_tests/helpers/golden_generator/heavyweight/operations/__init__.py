@@ -60,7 +60,20 @@ from .pipelines.sfpu_binary_bcast import SfpuBinaryBcast
 from .pipelines.sfpu_ema import Ema
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
-from .pipelines.sfpu_unary import Exp, Negative
+from .pipelines.sfpu_unary import (
+    Abs,
+    Clamp,
+    Exp,
+    Lrelu,
+    Negative,
+    ReluMax,
+    ReluMin,
+    Rounding,
+    RoundingOp,
+    Signbit,
+    ZeroComp,
+    ZeroCompare,
+)
 from .pipelines.sfpu_welfords import Welfords, WelfordsLayout, WelfordsSlot
 from .specs import (
     OP_SPECS,
@@ -124,8 +137,18 @@ __all__ = [
     "Square",
     "Swiglu",
     "Ema",
+    "Abs",
+    "Clamp",
     "Exp",
+    "Lrelu",
     "Negative",
+    "ReluMax",
+    "ReluMin",
+    "Rounding",
+    "RoundingOp",
+    "Signbit",
+    "ZeroComp",
+    "ZeroCompare",
     "Welfords",
     "WelfordsLayout",
     "WelfordsSlot",
