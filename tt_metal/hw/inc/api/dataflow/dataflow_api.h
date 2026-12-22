@@ -560,6 +560,10 @@ inline void noc_async_read(
  * Sets the stateful registers for an asynchronous read for a single packet with size <= NOC_MAX_BURST_SIZE (i.e. maximum packet size).
  * Refer to \a noc_async_read_set_state for more details.
  *
+ * If src_noc_addr is PCIe-routed, call \a noc_async_read_clear_pcie_state after the last read of the batch. On
+ * architectures that encode PCIe routing in the NOC address, NOC_TARG_ADDR_MID stays set otherwise, and would
+ * misroute the next ordinary read on read_cmd_buf.
+ *
  * Return value: None
  *
  * | Argument                          | Description                                        | Data type | Valid range                              | required |
