@@ -684,9 +684,13 @@ void kernel_main() {
                         }
                     }
                 }
-                // Free space for next block of weights
+                // Free space for next block of weights. A core with an empty output range (with
+                // runtime_shape, at sizes with fewer blocks than cores) did not wait for the weights in
+                // the loops above, but the writer still pushed them. Wait before popping.
+                cb_weight_tiled_cb.wait_front(weight_tiles);
                 cb_weight_tiled_cb.pop_front(weight_tiles);
                 if constexpr (operand_split) {
+                    cb_weight_lo_tiled_cb.wait_front(weight_tiles);
                     cb_weight_lo_tiled_cb.pop_front(weight_tiles);
                 }
                 if constexpr (use_bias) {
