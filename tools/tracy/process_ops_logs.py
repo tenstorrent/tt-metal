@@ -1022,7 +1022,12 @@ def append_device_data(
             host_ops_by_device, logFolder, device_analysis_types, traceReplays
         )
 
-    sub_device_id_lookup = build_sub_device_id_lookup_from_device_csv(Path(logFolder) / PROFILER_DEVICE_SIDE_LOG)
+    # OP_PROFILE_LEAN_REPORT: no sub-device ids. They come from the device-side log, one row per zone of every core:
+    # on a 32-chip demo run, reading it took 58 minutes after the device data was joined.
+    if os.environ.get("OP_PROFILE_LEAN_REPORT"):
+        sub_device_id_lookup = {}
+    else:
+        sub_device_id_lookup = build_sub_device_id_lookup_from_device_csv(Path(logFolder) / PROFILER_DEVICE_SIDE_LOG)
     attach_sub_device_ids_to_ops(host_ops_by_device, sub_device_id_lookup)
 
     trace_ops_by_augmented_id = _build_trace_ops_mapping(host_ops_by_device, ops)
@@ -1350,7 +1355,9 @@ def generate_reports(
     os.system(f"rm -rf {outFolder}; mkdir -p {outFolder}")
     if os.path.isfile(f"{logFolder / TRACY_FILE_NAME}"):
         os.system(f"cp {logFolder / TRACY_FILE_NAME} {outFolder}")
-    if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}"):
+    # OP_PROFILE_LEAN_REPORT: neither a copy of the device-side log nor the counter reports read from it. On a
+    # 32-chip run they took more than half an hour before the ops CSV was started.
+    if os.path.isfile(f"{logFolder / PROFILER_DEVICE_SIDE_LOG}") and not os.environ.get("OP_PROFILE_LEAN_REPORT"):
         os.system(f"cp {logFolder / PROFILER_DEVICE_SIDE_LOG} {outFolder}")
         write_riscv_pmc_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)
         write_noc_counters_report(logFolder / PROFILER_DEVICE_SIDE_LOG, outFolder)

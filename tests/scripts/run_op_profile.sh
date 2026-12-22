@@ -51,6 +51,10 @@ export TRACY_NO_INVARIANT_CHECK=1
 # whose start never reached the host). This branch's profiler skips such markers with a warning instead; the
 # manifest counts them.
 export OP_PROFILE_TOLERATE_UNPAIRED=1
+# The report step reads the device-side log (one row per zone of every core) for sub-device ids and counter
+# reports this analysis does not use. On the Llama 3.3-70B Galaxy demo (run 51157300780) that took the step past
+# its 150-minute limit after the test had passed in 41 minutes. tools/tracy/process_ops_logs.py skips it.
+export OP_PROFILE_LEAN_REPORT=1
 
 # Long tests: OP_PROFILE_FLUSH_EVERY / OP_PROFILE_MAX_REPLAYS switch on tests/scripts/op_profile_plugin.py,
 # which reads the device profiler during the run and stops the test after a few trace replays.
