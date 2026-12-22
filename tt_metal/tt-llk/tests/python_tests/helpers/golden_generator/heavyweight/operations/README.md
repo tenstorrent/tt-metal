@@ -39,7 +39,7 @@ that runs them.
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
 | `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once, as `SfpuReduce` and `SfpuMaxPoolWithIndices` do. `TileOp` and `SrcsTileOp` are the shapes of a one-tile op on Dest and on SrcS, so an op in its own module plugs in without this one importing it |
-| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, and the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu` and `Clamp` |
+| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu` and `Clamp`, and `MathFunction` for the rest of the main family |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
@@ -1059,6 +1059,18 @@ Float16_b Dest. Both models agree bit for bit.
 The sign tests, the trunc and round masks and clamp's else-if work on the bits
 of the word or on the flag stack, which the values model leaves out, so
 Granular computes those steps on the loaded register as values.
+
+`MathFunction(function)` is every other float kernel of the main unary family
+(rsqrt, reciprocal, sqrt, log, log2, log10, erfinv, tanh, sigmoid, silu, hardmish,
+mish, tanhshrink, softplus, softsign, i0, erf, erfc, digamma, the trig and
+inverse trig ops, and gelu) as the function it approximates: computed on the
+loaded value in float64 and rounded once to fp32. The kernels' polynomials and
+tables are not modelled, as for SFPNONLINEAR's exponential. For a Float16_b
+Dest, the kernels that convert to the nearest bf16 before the store (log,
+rsqrt, tanh, erf, the trig ops, hardmish, mish, softplus and tanhshrink) round
+here too, and the others leave the store to truncate. Gelu on a Float16_b Dest
+is torch's bf16 gelu, which is the kernel's contract there. Hardmish is two
+MADs, so it is the kernel's own arithmetic.
 
 ### On SrcS
 
