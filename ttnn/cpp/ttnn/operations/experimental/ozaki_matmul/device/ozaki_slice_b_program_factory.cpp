@@ -6,14 +6,12 @@
 #include "ozaki_common.hpp"
 
 #include <algorithm>
-#include <map>
 #include <set>
 #include <string>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 namespace ttnn::operations::experimental::ozaki_matmul {
@@ -38,9 +36,9 @@ CoreRangeSet make_core_range_set(const std::vector<CoreCoord>& cores) {
 
 }  // namespace
 
-OzakiSliceBProgramFactory::cached_program_t OzakiSliceBProgramFactory::create(
+ProgramDescriptor OzakiSliceBProgramFactory::create_descriptor(
     const OzakiSliceBParams& operation_attributes, const OzakiSliceBInputs& tensor_args, Tensor& output_tensor) {
-    Program program = CreateProgram();
+    ProgramDescriptor desc;
 
     const auto& weight = tensor_args.weight_tensor;
     const auto& weight_logical_shape = weight.logical_shape();
@@ -74,23 +72,30 @@ OzakiSliceBProgramFactory::cached_program_t OzakiSliceBProgramFactory::create(
     const uint32_t fp32_tile_bytes = tt::tile_size(tt::DataFormat::Float32);
     const uint32_t bf16_tile_bytes = tt::tile_size(tt::DataFormat::Float16_b);
 
-    CreateCircularBuffer(
-        program,
-        active_core_set,
-        CircularBufferConfig(kInputCbPages * fp32_tile_bytes, {{kInputCbIndex, tt::DataFormat::Float32}})
-            .set_page_size(kInputCbIndex, fp32_tile_bytes));
-    CreateCircularBuffer(
-        program,
-        active_core_set,
-        CircularBufferConfig(
-            kOutputCbSlots * num_slices * bf16_tile_bytes, {{kOutputCbIndex, tt::DataFormat::Float16_b}})
-            .set_page_size(kOutputCbIndex, bf16_tile_bytes));
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = kInputCbPages * fp32_tile_bytes,
+        .core_ranges = active_core_set,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = kInputCbIndex,
+            .data_format = tt::DataFormat::Float32,
+            .page_size = fp32_tile_bytes,
+        }}},
+    });
+    desc.cbs.push_back(CBDescriptor{
+        .total_size = kOutputCbSlots * num_slices * bf16_tile_bytes,
+        .core_ranges = active_core_set,
+        .format_descriptors = {{CBFormatDescriptor{
+            .buffer_index = kOutputCbIndex,
+            .data_format = tt::DataFormat::Float16_b,
+            .page_size = bf16_tile_bytes,
+        }}},
+    });
 
     std::string transpose_b_flag = "0";
     if (operation_attributes.transpose_b) {
         transpose_b_flag = "1";
     }
-    std::map<std::string, std::string> defines = {
+    const KernelDescriptor::Defines defines = {
         {"TRANSPOSE_B", transpose_b_flag},
     };
 
@@ -102,43 +107,53 @@ OzakiSliceBProgramFactory::cached_program_t OzakiSliceBProgramFactory::create(
 
     std::vector<uint32_t> compute_compile_args = {num_slices, bits_per_slice};
 
-    auto reader_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_slice_b_reader.cpp",
-        active_core_set,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_1,
-            .noc = NOC::RISCV_1_default,
-            .compile_args = reader_compile_args,
-            .defines = defines});
+    KernelDescriptor reader_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_slice_b_reader.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(reader_compile_args),
+        .defines = defines,
+        .config =
+            DataMovementConfigDescriptor{
+                .processor = DataMovementProcessor::RISCV_1,
+                .noc = NOC::RISCV_1_default,
+            },
+    };
 
-    auto writer_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_slice_b_writer.cpp",
-        active_core_set,
-        DataMovementConfig{
-            .processor = DataMovementProcessor::RISCV_0,
-            .noc = NOC::RISCV_0_default,
-            .compile_args = writer_compile_args,
-            .defines = defines});
+    KernelDescriptor writer_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_slice_b_writer.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(writer_compile_args),
+        .defines = defines,
+        .config =
+            DataMovementConfigDescriptor{
+                .processor = DataMovementProcessor::RISCV_0,
+                .noc = NOC::RISCV_0_default,
+            },
+    };
 
     std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
     unpack_to_dest_mode[kInputCbIndex] = UnpackToDestMode::UnpackToDestFp32;
 
-    auto compute_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_slice_b_compute.cpp",
-        active_core_set,
-        ComputeConfig{
-            .math_fidelity = MathFidelity::LoFi,
-            .fp32_dest_acc_en = true,
-            .dst_full_sync_en = true,
-            .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-            .compile_args = compute_compile_args,
-            .defines = defines});
+    KernelDescriptor compute_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_slice_b_compute.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(compute_compile_args),
+        .defines = defines,
+        .config =
+            ComputeConfigDescriptor{
+                .math_fidelity = MathFidelity::LoFi,
+                .fp32_dest_acc_en = true,
+                .dst_full_sync_en = true,
+                .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
+            },
+    };
 
-    const uint32_t weight_buffer_addr = weight.buffer()->address();
-    const uint32_t output_buffer_addr = output_tensor.buffer()->address();
+    // The buffer arguments are bindings, re-pointed on every program-cache hit.
+    Buffer* const weight_buffer = weight.buffer();
+    Buffer* const output_buffer = output_tensor.buffer();
 
     const uint32_t base_tiles_per_core = total_tiles / num_active_cores;
     const uint32_t extra_tiles = total_tiles % num_active_cores;
@@ -149,36 +164,16 @@ OzakiSliceBProgramFactory::cached_program_t OzakiSliceBProgramFactory::create(
             tiles_for_core += 1u;
         }
         const CoreCoord core = active_cores[core_idx];
-        SetRuntimeArgs(program, reader_kernel_id, core, {weight_buffer_addr, tile_cursor, tiles_for_core});
-        SetRuntimeArgs(program, writer_kernel_id, core, {output_buffer_addr, tile_cursor, tiles_for_core});
-        SetRuntimeArgs(program, compute_kernel_id, core, {tiles_for_core});
+        reader_desc.emplace_runtime_args(core, {weight_buffer, tile_cursor, tiles_for_core});
+        writer_desc.emplace_runtime_args(core, {output_buffer, tile_cursor, tiles_for_core});
+        compute_desc.emplace_runtime_args(core, {tiles_for_core});
         tile_cursor += tiles_for_core;
     }
 
-    return cached_program_t(
-        std::move(program),
-        OzakiSliceBSharedVariables{
-            .reader_kernel_id = reader_kernel_id,
-            .writer_kernel_id = writer_kernel_id,
-            .cores = std::move(active_cores)});
-}
-
-void OzakiSliceBProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const OzakiSliceBParams& /*operation_attributes*/,
-    const OzakiSliceBInputs& tensor_args,
-    Tensor& output_tensor) {
-    auto& program = cached_program.program;
-    const auto& shared = cached_program.shared_variables;
-    const uint32_t weight_buffer_addr = tensor_args.weight_tensor.buffer()->address();
-    const uint32_t output_buffer_addr = output_tensor.buffer()->address();
-
-    auto& reader_runtime_args = GetRuntimeArgs(program, shared.reader_kernel_id);
-    auto& writer_runtime_args = GetRuntimeArgs(program, shared.writer_kernel_id);
-    for (const auto& core : shared.cores) {
-        reader_runtime_args[core.x][core.y][0] = weight_buffer_addr;
-        writer_runtime_args[core.x][core.y][0] = output_buffer_addr;
-    }
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc));
+    return desc;
 }
 
 }  // namespace ttnn::operations::experimental::ozaki_matmul

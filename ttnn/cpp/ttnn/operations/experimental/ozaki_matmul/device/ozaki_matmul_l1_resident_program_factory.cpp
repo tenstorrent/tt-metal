@@ -4,14 +4,12 @@
 
 #include "ozaki_matmul_l1_resident_program_factory.hpp"
 
-#include <map>
 #include <string>
 #include <vector>
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "ozaki_common.hpp"
@@ -21,11 +19,9 @@ namespace ttnn::operations::experimental::ozaki_matmul {
 using namespace tt::constants;
 using namespace tt::tt_metal;
 
-OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgramFactory::create(
-    const OzakiMatmulParams& operation_attributes,
-    const OzakiMatmulInputs& tensor_args,
-    Tensor& output_tensor) {
-    Program program = CreateProgram();
+ProgramDescriptor OzakiMatmulL1ResidentProgramFactory::create_descriptor(
+    const OzakiMatmulParams& operation_attributes, const OzakiMatmulInputs& tensor_args, Tensor& output_tensor) {
+    ProgramDescriptor desc;
 
     const auto& input = tensor_args.input_tensor;
     const auto& weight = tensor_args.weight_sliced_tensor;
@@ -100,9 +96,15 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
     const uint32_t bfp8_tile_bytes = tile_size(tt::DataFormat::Bfp8_b);
 
     auto make_cb = [&](uint32_t cb_index, uint32_t num_pages, uint32_t page_bytes, tt::DataFormat data_format) {
-        CircularBufferConfig config(num_pages * page_bytes, {{cb_index, data_format}});
-        config.set_page_size(cb_index, page_bytes);
-        CreateCircularBuffer(program, active_core_set, config);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_pages * page_bytes,
+            .core_ranges = active_core_set,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_index),
+                .data_format = data_format,
+                .page_size = page_bytes,
+            }}},
+        });
     };
 
     uint32_t a_slices_buffers = 1u;
@@ -118,8 +120,8 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
 
     if (plan.use_ksplit) {
         make_cb(11, num_slices_a * plan.m_block_tiles * plan.k_tiles_per_core, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
-        CreateSemaphore(program, active_core_set, 0);  // sem 0: free_sem
-        CreateSemaphore(program, active_core_set, 0);  // sem 1: data_sem
+        desc.semaphores.push_back(SemaphoreDescriptor{.id = 0, .core_ranges = active_core_set});  // free_sem
+        desc.semaphores.push_back(SemaphoreDescriptor{.id = 1, .core_ranges = active_core_set});  // data_sem
     }
 
     if (has_bias) {
@@ -140,7 +142,7 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
         return "0";
     };
 
-    std::map<std::string, std::string> defines = {
+    const KernelDescriptor::Defines defines = {
         {"HAS_BIAS", flag_str(has_bias)},
         {"BIAS_IS_1ROW", flag_str(bias_is_single_row)},
         {"HAS_GELU", flag_str(has_gelu)},
@@ -170,22 +172,28 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
         TensorAccessorArgs(*tensor_args.residual_tensor->buffer()).append_to(reader_compile_args);
     }
 
-    auto reader_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_l1_reader.cpp",
-        active_core_set,
-        ReaderDataMovementConfig(reader_compile_args, defines));
+    KernelDescriptor reader_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_l1_reader.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(reader_compile_args),
+        .defines = defines,
+        .config = ReaderConfigDescriptor{},
+    };
 
     // Writer kernel
     std::vector<uint32_t> writer_compile_args = {
         k_tiles, n_tiles, num_slices_a, plan.k_tiles_per_core, plan.max_cols_per_core, plan.m_block_tiles};
     TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_compile_args);
 
-    auto writer_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_l1_writer.cpp",
-        active_core_set,
-        WriterDataMovementConfig(writer_compile_args, defines));
+    KernelDescriptor writer_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_l1_writer.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(writer_compile_args),
+        .defines = defines,
+        .config = WriterConfigDescriptor{},
+    };
 
     // Compute kernel
     std::vector<uint32_t> compute_compile_args;
@@ -219,34 +227,29 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
     unpack_to_dest_mode[4] = UnpackToDestMode::UnpackToDestFp32;
     unpack_to_dest_mode[10] = UnpackToDestMode::UnpackToDestFp32;
 
-    auto compute_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_mm_l1_compute.cpp",
-        active_core_set,
-        ComputeConfig{
-            .math_fidelity = MathFidelity::LoFi,
-            .fp32_dest_acc_en = true,
-            .dst_full_sync_en = true,
-            .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-            .math_approx_mode = false,
-            .compile_args = compute_compile_args,
-            .defines = defines,
-        });
+    KernelDescriptor compute_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_mm_l1_compute.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(compute_compile_args),
+        .defines = defines,
+        .config =
+            ComputeConfigDescriptor{
+                .math_fidelity = MathFidelity::LoFi,
+                .fp32_dest_acc_en = true,
+                .dst_full_sync_en = true,
+                .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
+                .math_approx_mode = false,
+            },
+    };
 
-    // Runtime arguments per core: group cores into `row_groups` groups of `col_groups` cores.
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t weight_addr = weight.buffer()->address();
-    const uint32_t output_addr = output_tensor.buffer()->address();
-
-    uint32_t bias_addr = 0u;
-    if (has_bias) {
-        bias_addr = tensor_args.bias_tensor->buffer()->address();
-    }
-
-    uint32_t residual_addr = 0u;
-    if (has_residual) {
-        residual_addr = tensor_args.residual_tensor->buffer()->address();
-    }
+    // Runtime arguments per core: group cores into `row_groups` groups of `col_groups` cores. The buffer arguments are
+    // bindings, re-pointed on every program-cache hit.
+    Buffer* const input_buffer = input.buffer();
+    Buffer* const weight_buffer = weight.buffer();
+    Buffer* const output_buffer = output_tensor.buffer();
+    Buffer* const bias_buffer = has_bias ? tensor_args.bias_tensor->buffer() : nullptr;
+    Buffer* const residual_buffer = has_residual ? tensor_args.residual_tensor->buffer() : nullptr;
 
     auto* device = input.device();
 
@@ -349,15 +352,22 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
 
             const auto& core = active_cores[row_group * plan.col_groups + col_group];
 
-            std::vector<uint32_t> reader_args;
+            KernelDescriptor::RTArgList reader_args;
             reader_args.reserve(13 + group_phys_xy.size());
-            reader_args.insert(
-                reader_args.end(),
-                {input_addr,
-                 weight_addr,
-                 bias_addr,
-                 residual_addr,
-                 assign.input_row_start,
+            reader_args.push_back(input_buffer);
+            reader_args.push_back(weight_buffer);
+            if (bias_buffer != nullptr) {
+                reader_args.push_back(bias_buffer);
+            } else {
+                reader_args.push_back(0u);
+            }
+            if (residual_buffer != nullptr) {
+                reader_args.push_back(residual_buffer);
+            } else {
+                reader_args.push_back(0u);
+            }
+            reader_args.append(
+                {assign.input_row_start,
                  assign.row_tiles,
                  col_start,
                  col_tiles,
@@ -366,69 +376,25 @@ OzakiMatmulL1ResidentProgramFactory::cached_program_t OzakiMatmulL1ResidentProgr
                  assign.output_row_start,
                  assign.weight_batch_tile_base,
                  assign.bias_batch_tile_base});
-            reader_args.insert(reader_args.end(), group_phys_xy.begin(), group_phys_xy.end());
-            SetRuntimeArgs(program, reader_kernel_id, core, reader_args);
+            reader_args.append(group_phys_xy);
+            reader_desc.emplace_runtime_args(core, reader_args);
 
-            std::vector<uint32_t> writer_args;
+            KernelDescriptor::RTArgList writer_args;
             writer_args.reserve(7 + group_phys_xy.size());
-            writer_args.insert(
-                writer_args.end(),
-                {output_addr,
-                 assign.output_row_start,
-                 assign.row_tiles,
-                 col_start,
-                 col_tiles,
-                 col_group,
-                 plan.col_groups});
-            writer_args.insert(writer_args.end(), group_phys_xy.begin(), group_phys_xy.end());
-            SetRuntimeArgs(program, writer_kernel_id, core, writer_args);
+            writer_args.push_back(output_buffer);
+            writer_args.append(
+                {assign.output_row_start, assign.row_tiles, col_start, col_tiles, col_group, plan.col_groups});
+            writer_args.append(group_phys_xy);
+            writer_desc.emplace_runtime_args(core, writer_args);
 
-            SetRuntimeArgs(program, compute_kernel_id, core, {assign.row_tiles, col_tiles});
+            compute_desc.emplace_runtime_args(core, {assign.row_tiles, col_tiles});
         }
     }
 
-    return cached_program_t{
-        std::move(program),
-        shared_variables_t{
-            .reader_kernel_id = reader_kernel_id,
-            .writer_kernel_id = writer_kernel_id,
-            .active_cores = std::move(active_cores),
-        }};
-}
-
-void OzakiMatmulL1ResidentProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const OzakiMatmulParams& /*operation_attributes*/,
-    const OzakiMatmulInputs& tensor_args,
-    Tensor& output_tensor) {
-    auto& program = cached_program.program;
-    const auto& shared = cached_program.shared_variables;
-
-    const uint32_t input_addr = tensor_args.input_tensor.buffer()->address();
-    const uint32_t weight_addr = tensor_args.weight_sliced_tensor.buffer()->address();
-    const uint32_t output_addr = output_tensor.buffer()->address();
-
-    uint32_t bias_addr = 0u;
-    if (tensor_args.bias_tensor.has_value()) {
-        bias_addr = tensor_args.bias_tensor->buffer()->address();
-    }
-
-    uint32_t residual_addr = 0u;
-    if (tensor_args.residual_tensor.has_value()) {
-        residual_addr = tensor_args.residual_tensor->buffer()->address();
-    }
-
-    auto& reader_args_by_core = GetRuntimeArgs(program, shared.reader_kernel_id);
-    auto& writer_args_by_core = GetRuntimeArgs(program, shared.writer_kernel_id);
-
-    for (const auto& core : shared.active_cores) {
-        auto& core_reader_args = reader_args_by_core[core.x][core.y];
-        core_reader_args[0] = input_addr;
-        core_reader_args[1] = weight_addr;
-        core_reader_args[2] = bias_addr;
-        core_reader_args[3] = residual_addr;
-        writer_args_by_core[core.x][core.y][0] = output_addr;
-    }
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc));
+    return desc;
 }
 
 }  // namespace ttnn::operations::experimental::ozaki_matmul

@@ -8,7 +8,6 @@
 #include <array>
 #include <cmath>
 #include <limits>
-#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -16,7 +15,6 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "ozaki_common.hpp"
@@ -298,11 +296,9 @@ StreamingGridPlan plan_streaming_grid(
     return best;
 }
 
-OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgramFactory::create(
-    const OzakiMatmulParams& operation_attributes,
-    const OzakiMatmulInputs& tensor_args,
-    Tensor& output_tensor) {
-    Program program = CreateProgram();
+ProgramDescriptor OzakiMatmulStreamingProgramFactory::create_descriptor(
+    const OzakiMatmulParams& operation_attributes, const OzakiMatmulInputs& tensor_args, Tensor& output_tensor) {
+    ProgramDescriptor desc;
 
     const auto& input = tensor_args.input_tensor;
     const auto& weight = tensor_args.weight_sliced_tensor;
@@ -399,9 +395,15 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
     const uint32_t bfp8_tile_bytes = tile_size(tt::DataFormat::Bfp8_b);
 
     auto make_cb = [&](uint32_t cb_index, uint32_t num_pages, uint32_t page_bytes, tt::DataFormat data_format) {
-        CircularBufferConfig config(num_pages * page_bytes, {{cb_index, data_format}});
-        config.set_page_size(cb_index, page_bytes);
-        CreateCircularBuffer(program, active_core_set, config);
+        desc.cbs.push_back(CBDescriptor{
+            .total_size = num_pages * page_bytes,
+            .core_ranges = active_core_set,
+            .format_descriptors = {{CBFormatDescriptor{
+                .buffer_index = static_cast<uint8_t>(cb_index),
+                .data_format = data_format,
+                .page_size = page_bytes,
+            }}},
+        });
     };
 
     make_cb(0, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
@@ -428,8 +430,9 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
 
     if (use_split_k) {
         make_cb(15, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // cb_splitk_recv
-        CreateSemaphore(program, active_core_set, 0);                              // sem 0: partial ready (workers -> leader)
-        CreateSemaphore(program, active_core_set, 0);                              // sem 1: partial consumed (leader -> worker)
+        // sem 0: partial ready (workers -> leader); sem 1: partial consumed (leader -> worker)
+        desc.semaphores.push_back(SemaphoreDescriptor{.id = 0, .core_ranges = active_core_set});
+        desc.semaphores.push_back(SemaphoreDescriptor{.id = 1, .core_ranges = active_core_set});
     }
 
     if (has_bias) {
@@ -450,7 +453,7 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         return "0";
     };
 
-    std::map<std::string, std::string> defines = {
+    const KernelDescriptor::Defines defines = {
         {"HAS_BIAS", bool_to_define_flag(has_bias)},
         {"BIAS_IS_1ROW", bool_to_define_flag(bias_is_single_row)},
         {"HAS_GELU", bool_to_define_flag(has_gelu)},
@@ -499,11 +502,14 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
     }
 
-    auto reader_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_stream_reader.cpp",
-        active_core_set,
-        ReaderDataMovementConfig(reader_compile_args, defines));
+    KernelDescriptor reader_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_stream_reader.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(reader_compile_args),
+        .defines = defines,
+        .config = ReaderConfigDescriptor{},
+    };
 
     // Writer kernel (BRISC / NOC1): streams A (+ optional bias/residual) in parallel with B, and writes O to DRAM.
     std::vector<uint32_t> writer_compile_args = {
@@ -539,11 +545,14 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         TensorAccessorArgs(*tensor_args.residual_tensor->buffer()).append_to(writer_compile_args);
     }
 
-    auto writer_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_stream_writer.cpp",
-        active_core_set,
-        WriterDataMovementConfig(writer_compile_args, defines));
+    KernelDescriptor writer_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_stream_writer.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(writer_compile_args),
+        .defines = defines,
+        .config = WriterConfigDescriptor{},
+    };
 
     // Compute kernel
     std::vector<uint32_t> compute_compile_args;
@@ -592,32 +601,28 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         unpack_to_dest_mode[15] = UnpackToDestMode::UnpackToDestFp32;
     }
 
-    auto compute_kernel_id = CreateKernel(
-        program,
-        "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_mm_stream_compute.cpp",
-        active_core_set,
-        ComputeConfig{
-            .math_fidelity = MathFidelity::LoFi,
-            .fp32_dest_acc_en = true,
-            .dst_full_sync_en = true,
-            .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-            .math_approx_mode = false,
-            .compile_args = compute_compile_args,
-            .defines = defines,
-        });
+    KernelDescriptor compute_desc{
+        .kernel_source =
+            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_mm_stream_compute.cpp",
+        .core_ranges = active_core_set,
+        .compile_time_args = std::move(compute_compile_args),
+        .defines = defines,
+        .config =
+            ComputeConfigDescriptor{
+                .math_fidelity = MathFidelity::LoFi,
+                .fp32_dest_acc_en = true,
+                .dst_full_sync_en = true,
+                .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
+                .math_approx_mode = false,
+            },
+    };
 
-    // Runtime arguments per core
-    const uint32_t input_addr = input.buffer()->address();
-    const uint32_t weight_addr = weight.buffer()->address();
-    const uint32_t output_addr = output_tensor.buffer()->address();
-    uint32_t bias_addr = 0u;
-    if (has_bias) {
-        bias_addr = tensor_args.bias_tensor->buffer()->address();
-    }
-    uint32_t residual_addr = 0u;
-    if (has_residual) {
-        residual_addr = tensor_args.residual_tensor->buffer()->address();
-    }
+    // Runtime arguments per core. The buffer arguments are bindings, re-pointed on every program-cache hit.
+    Buffer* const input_buffer = input.buffer();
+    Buffer* const weight_buffer = weight.buffer();
+    Buffer* const output_buffer = output_tensor.buffer();
+    Buffer* const bias_buffer = has_bias ? tensor_args.bias_tensor->buffer() : nullptr;
+    Buffer* const residual_buffer = has_residual ? tensor_args.residual_tensor->buffer() : nullptr;
 
     const uint32_t base_blocks_per_group = total_blocks / num_groups;
     const uint32_t extra_blocks = total_blocks % num_groups;
@@ -634,12 +639,24 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
         for (uint32_t split_idx = 0; split_idx < k_splits; ++split_idx) {
             const auto& core = active_cores[group_core_base + split_idx];
 
-            SetRuntimeArgs(
-                program, reader_kernel_id, core, {weight_addr, block_cursor, blocks_for_group, split_idx, input_addr});
-            SetRuntimeArgs(program, compute_kernel_id, core, {block_cursor, blocks_for_group, split_idx});
+            reader_desc.emplace_runtime_args(
+                core, {weight_buffer, block_cursor, blocks_for_group, split_idx, input_buffer});
+            compute_desc.emplace_runtime_args(core, {block_cursor, blocks_for_group, split_idx});
 
-            std::vector<uint32_t> writer_runtime_args = {
-                input_addr, output_addr, bias_addr, residual_addr, block_cursor, blocks_for_group};
+            KernelDescriptor::RTArgList writer_runtime_args;
+            writer_runtime_args.push_back(input_buffer);
+            writer_runtime_args.push_back(output_buffer);
+            if (bias_buffer != nullptr) {
+                writer_runtime_args.push_back(bias_buffer);
+            } else {
+                writer_runtime_args.push_back(0u);
+            }
+            if (residual_buffer != nullptr) {
+                writer_runtime_args.push_back(residual_buffer);
+            } else {
+                writer_runtime_args.push_back(0u);
+            }
+            writer_runtime_args.append({block_cursor, blocks_for_group});
             if (use_split_k) {
                 writer_runtime_args.push_back(split_idx);
                 if (split_idx == 0) {
@@ -654,56 +671,16 @@ OzakiMatmulStreamingProgramFactory::cached_program_t OzakiMatmulStreamingProgram
                     writer_runtime_args.push_back(static_cast<uint32_t>(leader_physical_core.y));
                 }
             }
-            SetRuntimeArgs(program, writer_kernel_id, core, writer_runtime_args);
+            writer_desc.emplace_runtime_args(core, writer_runtime_args);
         }
 
         block_cursor += blocks_for_group;
     }
 
-    return cached_program_t{
-        std::move(program),
-        shared_variables_t{
-            .reader_kernel_id = reader_kernel_id,
-            .writer_kernel_id = writer_kernel_id,
-            .active_cores = std::move(active_cores),
-        }};
-}
-
-void OzakiMatmulStreamingProgramFactory::override_runtime_arguments(
-    cached_program_t& cached_program,
-    const OzakiMatmulParams& /*operation_attributes*/,
-    const OzakiMatmulInputs& tensor_args,
-    Tensor& output_tensor) {
-    auto& program = cached_program.program;
-    const auto& shared = cached_program.shared_variables;
-
-    const uint32_t input_addr = tensor_args.input_tensor.buffer()->address();
-    const uint32_t weight_addr = tensor_args.weight_sliced_tensor.buffer()->address();
-    const uint32_t output_addr = output_tensor.buffer()->address();
-
-    uint32_t bias_addr = 0u;
-    if (tensor_args.bias_tensor.has_value()) {
-        bias_addr = tensor_args.bias_tensor->buffer()->address();
-    }
-
-    uint32_t residual_addr = 0u;
-    if (tensor_args.residual_tensor.has_value()) {
-        residual_addr = tensor_args.residual_tensor->buffer()->address();
-    }
-
-    auto& reader_args_by_core = GetRuntimeArgs(program, shared.reader_kernel_id);
-    auto& writer_args_by_core = GetRuntimeArgs(program, shared.writer_kernel_id);
-
-    for (const auto& core : shared.active_cores) {
-        auto& core_reader_args = reader_args_by_core[core.x][core.y];
-        core_reader_args[0] = weight_addr;
-        core_reader_args[4] = input_addr;
-        auto& core_writer_args = writer_args_by_core[core.x][core.y];
-        core_writer_args[0] = input_addr;
-        core_writer_args[1] = output_addr;
-        core_writer_args[2] = bias_addr;
-        core_writer_args[3] = residual_addr;
-    }
+    desc.kernels.push_back(std::move(reader_desc));
+    desc.kernels.push_back(std::move(writer_desc));
+    desc.kernels.push_back(std::move(compute_desc));
+    return desc;
 }
 
 }  // namespace ttnn::operations::experimental::ozaki_matmul
