@@ -38,5 +38,7 @@ class TtV41Query(LightweightModule):
             raise ValueError("Expected BF16 attention input [1,1,tokens,hidden]")
         latent = self.norm(ttnn.matmul(x, self.wq_a, compute_kernel_config=self.compute))
         q = ttnn.matmul(latent, self.wq_b, compute_kernel_config=self.compute)
-        q = ttnn.transpose(ttnn.reshape(q, (1, x.shape[2], self.heads, 512)), 1, 2)
+        q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
+            q, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
+        )
         return latent, rope.forward(q)
