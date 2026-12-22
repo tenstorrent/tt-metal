@@ -27,7 +27,7 @@ inline void calculate_gelu_tanh_bf16() {
         sfpi::vFloat input_x = sfpi::dst_reg[0];
         sfpi::vFloat input_a = sfpi::setsgn(input_x, 0 /*sgn*/);
         sfpi::vFloat input_c2 = input_x * input_x;
-        sfpi::vFloat input_g = input_c2 * -0.10294324159622192f + -2.302208185195923f;
+        sfpi::vFloat input_g = input_c2 * sfpi::vConstFloatPrgm1 + sfpi::vConstFloatPrgm0;
         // e^-|z| by the exponent ALU: w_c is its biased exponent, held at 0.5 so e^-|z| underflows to 0;
         // the polynomial in w_f, w_c's fraction, is 2^fraction. input_g folds -log2(e) * z / x.
         sfpi::vFloat w_c = input_a * input_g + 127.0f;
@@ -39,7 +39,7 @@ inline void calculate_gelu_tanh_bf16() {
         sfpi::vFloat w_f = sfpi::convert<sfpi::vFloat>(w_q, sfpi::RoundMode::Nearest);
         sfpi::vFloat w = 1.305414094153441e-22f;
         w = w * w_f + 3.235038207097512e-15f;
-        w = w * w_f + 8.286510677635306e-08f;
+        w = w * w_f + sfpi::vConstFloatPrgm2;
         w = w * w_f + 1.0f;
         w = sfpi::setexp(w, sfpi::exexp(w_y, sfpi::ExponentMode::Biased));
         sfpi::vFloat input_n = input_x;
