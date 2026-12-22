@@ -68,6 +68,7 @@ from ttml.trainers.grpo_trainer import (
     save_checkpoint,
 )
 from ttml.trainers.grpo_trainer import grpo_trainer as grpo_trainer_module
+from ttml.trainers.grpo_trainer.grpo_trainer import completion_weights
 from ttml.trainers.grpo_trainer.remote_rollout import (
     async_rollout,
     mpi_rollout,
@@ -765,6 +766,18 @@ def test_layout_microbatch_aligns_old_logprobs_mask_and_targets():
         np.testing.assert_array_equal(old[r, cols], -logprobs[r, : len(c)])
         assert np.all(old[r, cols] > 0.0)
         assert np.all(np.delete(old[r], cols) == 0.0)
+
+
+def test_completion_weights_divide_by_the_exact_token_count():
+    """257 has no exact BF16 value, and each row is normalised by its own token count."""
+    lengths = [0, 1, 256, 257, 300]
+    mask = (np.arange(320) < np.array(lengths)[:, None]).astype(np.float32)
+
+    weights = completion_weights(mask)
+
+    assert weights.dtype == np.float32
+    for row, row_mask, length in zip(weights, mask, lengths):
+        np.testing.assert_array_equal(row, row_mask / np.float32(max(length, 1)))
 
 
 _GRPO_CONFIG_FIELDS = dict(
