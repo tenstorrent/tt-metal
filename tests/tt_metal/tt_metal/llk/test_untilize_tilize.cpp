@@ -64,6 +64,8 @@ namespace unit_tests::compute::tilize {
 
 enum UntilizeType : std::uint8_t { PACK = 1, DST = 2 };
 
+enum class TilizeReduceDim : std::uint8_t { COL, ROW };
+
 enum TilizeType : std::uint8_t {
     UNPACK_A = 0,
     UNPACK_A_B = 1,
@@ -109,6 +111,8 @@ struct TestConfig {
     // (Face width is always 16 in this test)
     std::optional<UntilizeType> untilize_type = std::nullopt;
     std::optional<TilizeType> tilize_type = std::nullopt;
+    // UNPACK_A_B only: reduce dimension of the tilize + reduce kernel; Row compares the reduced lanes only.
+    TilizeReduceDim reduce_dim = TilizeReduceDim::COL;
     tt::DataFormat input_fmt = tt::DataFormat::Float16_b;
     tt::DataFormat output_fmt = tt::DataFormat::Float16_b;
     // Pre-generated source data; if empty, create_arange_vector_of_bfloat16 is used.
@@ -166,23 +170,51 @@ static void validate_result(
         }
     }
 
+    // Row reduce leaves the other lanes of each face unspecified: compare the first column of the first face of each
+    // face row only (that is where the golden puts the reduced value).
+    std::vector<std::uint32_t> result_cmp = result_vec;
+    if (test_config.tilize_type == TilizeType::UNPACK_A_B && test_config.reduce_dim == TilizeReduceDim::ROW) {
+        const std::uint32_t face_c_dim = 16;
+        const std::uint32_t face_elems = test_config.face_r_dim * face_c_dim;
+        const std::uint32_t num_faces_c = test_config.tile_shape_in_faces_c;
+        const std::uint32_t tile_elems = test_config.tile_shape_in_faces_r * num_faces_c * face_elems;
+        auto is_reduced_lane = [&](std::uint32_t datum) {
+            const std::uint32_t in_tile = datum % tile_elems;
+            return (in_tile / face_elems) % num_faces_c == 0 && in_tile % face_c_dim == 0;
+        };
+        const bool fp32 = test_config.output_fmt == tt::DataFormat::Float32;
+        auto mask = [&](std::vector<std::uint32_t>& v) {
+            for (std::uint32_t i = 0; i < v.size(); i++) {
+                if (fp32) {
+                    v[i] = is_reduced_lane(i) ? v[i] : 0;
+                } else {
+                    const std::uint32_t lo = is_reduced_lane(2 * i) ? 0xFFFFu : 0u;
+                    const std::uint32_t hi = is_reduced_lane(2 * i + 1) ? 0xFFFF0000u : 0u;
+                    v[i] &= lo | hi;
+                }
+            }
+        };
+        mask(golden);
+        mask(result_cmp);
+    }
+
     bool pass = true;
     if (test_config.tilize_type.has_value() && test_config.tilize_type == TilizeType::UNPACK_A_B) {
-        pass &= (golden.size() == result_vec.size());
+        pass &= (golden.size() == result_cmp.size());
         if (test_config.output_fmt == tt::DataFormat::Float32) {
             std::vector<float> golden_f(golden.size());
-            std::vector<float> result_f(result_vec.size());
+            std::vector<float> result_f(result_cmp.size());
             std::transform(golden.begin(), golden.end(), golden_f.begin(), [](std::uint32_t w) {
                 return std::bit_cast<float>(w);
             });
-            std::transform(result_vec.begin(), result_vec.end(), result_f.begin(), [](std::uint32_t w) {
+            std::transform(result_cmp.begin(), result_cmp.end(), result_f.begin(), [](std::uint32_t w) {
                 return std::bit_cast<float>(w);
             });
             pass &=
                 is_close_vectors<float>(result_f, golden_f, [&](float a, float b) { return is_close(a, b, 0.01f); });
         } else {
             pass &= is_close_packed_vectors<bfloat16, std::uint32_t>(
-                result_vec, golden, [&](const bfloat16& a, const bfloat16& b) { return is_close(a, b, 0.01f); });
+                result_cmp, golden, [&](const bfloat16& a, const bfloat16& b) { return is_close(a, b, 0.01f); });
         }
     } else {
         pass &= (golden.size() == result_vec.size());
@@ -561,8 +593,9 @@ void run_single_core_unpack_tilizeA_B_program(distributed::MeshDevice& mesh_devi
 
 // Metal 2.0 single-core helper for the Quasar `unpack_tilizeA_B` + reduce path.
 // Quasar's unpack_tilizeA_B is only compatible with the reduce math kernel (not eltwise binary).
-// Uses REDUCE_COL + MAX: tilizes row-major src0 data, reduces each tile independently
-// (column-wise max within each tile), producing output tiles with only row 0 populated.
+// Uses MAX with test_config.reduce_dim: tilizes row-major src0 data and reduces each tile independently.
+// COL takes the column-wise max within each tile (output row 0 populated); ROW takes the row-wise max
+// (output column 0 of each face row populated).
 void run_single_core_unpack_tilizeA_B_reduce_program(
     distributed::MeshDevice& mesh_device, const TestConfig& test_config) {
     const NodeCoord node{0, 0};
@@ -689,7 +722,8 @@ void run_single_core_unpack_tilizeA_B_reduce_program(
 
     KernelSpec::CompilerOptions::Defines compute_defines = {
         {"REDUCE_OP", "PoolType::MAX"},
-        {"REDUCE_DIM", "ReduceDim::REDUCE_COL"},
+        {"REDUCE_DIM",
+         test_config.reduce_dim == TilizeReduceDim::ROW ? "ReduceDim::REDUCE_ROW" : "ReduceDim::REDUCE_COL"},
     };
 
     ComputeHardwareConfig compute_hw_config;
@@ -1600,6 +1634,29 @@ TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeA_B) {
                     this->device(), test_config);
             }
         }
+    }
+}
+
+// Quasar Unpack TilizeA_B + reduce row max: runs tilizeA_B_reduce_init, so the Compute API forwarding of the Row Max
+// tile-bank flag to llk_math_reduce_init is on the path.
+TEST_F(LLKQuasarMeshDeviceSingleCardFixture, QuasarComputeUnpackTilizeA_BReduceRowMax) {
+    tt::DataFormat input_data_format = tt::DataFormat::Float16_b;
+    const std::uint32_t tile_datums = 2 * 2 * 16 * tt::constants::FACE_WIDTH;
+    for (bool fp32_dest_acc_en : {true, false}) {
+        tt::DataFormat output_data_format = fp32_dest_acc_en ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b;
+        unit_tests::compute::tilize::TestConfig test_config = {
+            .dst_full_sync_en = false,
+            .fp32_dest_acc_en = fp32_dest_acc_en,
+            .input_single_tile_size = tt::datum_size(input_data_format) * tile_datums,
+            .output_single_tile_size = tt::datum_size(output_data_format) * tile_datums,
+            .num_tiles_r = 1,
+            .num_tiles_c = 2,
+            .tilize_type = unit_tests::compute::tilize::TilizeType::UNPACK_A_B,
+            .reduce_dim = unit_tests::compute::tilize::TilizeReduceDim::ROW,
+            .input_fmt = input_data_format,
+            .output_fmt = output_data_format,
+            .golden_function = ::unit_tests::compute::gold_standard_tilize_w_reduce_row_max};
+        unit_tests::compute::tilize::run_single_core_unpack_tilizeA_B_reduce_program(this->device(), test_config);
     }
 }
 
