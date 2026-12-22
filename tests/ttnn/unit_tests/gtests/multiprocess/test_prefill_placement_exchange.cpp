@@ -149,9 +149,11 @@ TEST_F(RingRing4x4Fixture, ExchangeRecoversAfterAFailedExchange) {
 
 TEST(SparseDispatch2D, PortCandidatesExcludeCodecWorkers) {
     const auto candidates = moe_block::sparse_dispatch_2d::port_candidate_grid({12, 10});
-    // Chip 28 placed its first X+ port at (9, 0) and its second on the worker at (9, 1).
+    // Chip 28's X+ links share a nearest core, so the second port needs the next row.
     EXPECT_TRUE(candidates.contains(CoreCoord{9, 0}));
-    EXPECT_FALSE(candidates.contains(CoreCoord{9, 1}));
+    EXPECT_TRUE(candidates.contains(CoreCoord{9, 1}));
+    EXPECT_FALSE(candidates.contains(CoreCoord{9, 2}));
+    EXPECT_FALSE(candidates.contains(CoreCoord{9, 9}));
     EXPECT_FALSE(candidates.intersects(moe_block::sparse_dispatch_2d::codec_worker_grid()));
 }
 
