@@ -85,12 +85,14 @@ from helpers.golden_generator.heavyweight.operations import (
     TopKSpec,
     TopKStage,
     TopKXLSpec,
+    TwoPassMode,
     Typecast,
     UnaryFunction,
     UnaryMaxMin,
     Welfords,
     WelfordsLayout,
     WelfordsSlot,
+    WelfordsTwoPass,
     Where,
     ZeroComp,
     ZeroCompare,
@@ -3195,6 +3197,59 @@ def test_welfords_models_agree(op, fmt):
     granular = _welfords(op, rows, fmt, SfpuModel.Granular)
     simplified = _welfords(op, rows, fmt, SfpuModel.Simplified)
     assert torch.equal(granular, simplified)
+
+
+def test_welfords_two_pass_stream_row_writes_mean_and_variance_to_row_0():
+    """Two sections of two tiles, the last tile folding rows 4 to 19. The
+    result lands in the last section, rows 1 to 3 cleared, and the tiles
+    before it pass through."""
+    generator = torch.Generator().manual_seed(5)
+    rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 4 - 1
+    rows = rows.float().double()
+    op = WelfordsTwoPass(tiles_per_block=2, last_tile_rows=range(4, 20))
+    out = _welfords(op, rows.clone(), DataFormat.Float32, SfpuModel.Simplified)
+    folded = torch.cat([rows[:96], rows[100:116]])
+    mean = folded.mean(dim=0).float().double()
+    variance = ((folded - folded.mean(dim=0)) ** 2).mean(dim=0).float().double()
+    assert torch.equal(out[2, 0], mean)
+    assert torch.equal(out[3, 0], variance)
+    assert not out[2:, 1:4].any()
+    assert torch.equal(out[:2].reshape(64, 32), rows[:64])
+
+
+def test_welfords_two_pass_switch_keeps_each_block_in_its_group():
+    """Block A is all 1.0 and block B all 3.0 but for one row of 5.0, so A's
+    mean and variance are 1 and 0, and B's mean and M2 sit in group 6."""
+    rows = torch.ones(128, 32, dtype=torch.float64)
+    rows[64:] = 3.0
+    rows[64] = 5.0
+    op = WelfordsTwoPass(
+        mode=TwoPassMode.SWITCH, stats_block_tiles=2, group_a=1, group_b=6
+    )
+    out = _welfords(op, rows, DataFormat.Float32, SfpuModel.Simplified)
+    mean_b = 3.0 + 2.0 / 64
+    m2_b = (5.0 - mean_b) ** 2 + 63 * (3.0 - mean_b) ** 2
+    # Group g is face rows 4g to 4g + 3 in face order, its lanes the even
+    # columns: group 1 is tile rows 4 to 7 of the left face, group 6 tile rows
+    # 8 to 11 of the right one.
+    assert bool((out[0, 4:8, 0:16:2] == 1.0).all())
+    assert bool((out[1, 4:8, 0:16:2] == 0.0).all())
+    assert bool((out[0, 8:12, 16:32:2] == mean_b).all())
+    assert torch.allclose(
+        out[1, 8:12, 16:32:2], torch.tensor(m2_b, dtype=torch.float64)
+    )
+
+
+def test_welfords_two_pass_is_modelled_simplified_only():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="Simplified only"
+    ):
+        _welfords(
+            WelfordsTwoPass(),
+            torch.zeros(32, 32, dtype=torch.float64),
+            DataFormat.Float32,
+            SfpuModel.Granular,
+        )
 
 
 _HALF_BITS, _ONE_BITS = 0x3F000000, 0x3F800000
