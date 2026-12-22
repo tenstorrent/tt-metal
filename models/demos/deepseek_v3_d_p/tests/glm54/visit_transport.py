@@ -16,10 +16,13 @@ from models.demos.deepseek_v3_d_p.tt.glm54.runtime import TtGlm54Runtime, TtGlm5
 class _TransportProbe(TtGlm54Runtime):
     """Use the real staging allocations. Label every shard with its input visit, segment, lane and mesh coordinate."""
 
-    def __init__(self, mesh, plan):
+    def __init__(self, mesh, plan, layout, rank):
         self.mesh_device = mesh
         self.hf_config = runner.ADAPTER.load_hf_config()
         self.plan = plan
+        rows, cols = runner.GLOBAL_MESH_SHAPE
+        first, stop = layout.host_rows(rank, rows)
+        self.shards = range(first * cols, stop * cols)
         self.config = TtGlm54RuntimeConfig(
             num_layers=1,
             max_seq_len=81920,
@@ -42,8 +45,9 @@ class _TransportProbe(TtGlm54Runtime):
         if index:
             src = max(j for j in range(index) if not visits[j].transit)
             for j, t in enumerate(inputs):
-                data = ttnn.to_torch(t, mesh_composer=ttnn.ConcatMeshToTensor(self.mesh_device, dim=0))
-                for shard, part in enumerate(data):
+                devices = ttnn.get_device_tensors(t)
+                for shard in self.shards:
+                    part = ttnn.to_torch(devices[shard])
                     assert (part == self._tag(src, lane, j, shard)).all(), (index, lane, j, shard)
         if index + 1 == len(visits):
             return []
@@ -85,16 +89,17 @@ def main() -> None:
         ttnn.init_distributed_context()
     rank = int(ttnn.distributed_context_get_rank())
     n = int(ttnn.distributed_context_get_size())
-    if n not in (2, 4):
-        raise ValueError(f"expected 2 or 4 meshes, got {n}")
+    layout = StageLayout.from_env(n)
     plan = runner.VISIT_PLAN
-    if n == 4:
+    if not runner.REVISITS or not runner.MTP_LEVELS:
+        raise ValueError("the transport probe requires glm54_pp2 or glm54_pp8 with MTP")
+    if layout.num_stages == 4 and layout.is_single_host:
         plan = owner_visits(plan.schedule, runner.ADAPTER.load_hf_config().indexer_types, (26, 33, 47), plan.depth)
+    if layout.num_stages != plan.num_stages:
+        raise ValueError(f"expected {plan.num_stages} stages, got {layout}")
     with runner._runner_mesh(rank, n) as mesh:
-        rt = _TransportProbe(mesh, plan)
-        io = runner._VisitIO(
-            plan, StageLayout.single_host(n), rank, rt, None, runner.CHUNK_SIZE, rt.hf_config.hidden_size
-        )
+        rt = _TransportProbe(mesh, plan, layout, rank)
+        io = runner._VisitIO(plan, layout, rank, rt, None, runner.CHUNK_SIZE, rt.hf_config.hidden_size)
         try:
             if rank == 0:
                 io._reserve(0, [])
@@ -114,7 +119,7 @@ def main() -> None:
                 for operations in plan.rounds(count):
                     io._step(operations, rt, None, ready, extents)
                 assert not ready
-                if rank + 1 == n:
+                if layout.stage_of(rank) + 1 == plan.num_stages:
                     assert extents == dict.fromkeys(range(count), offset + runner.CHUNK_SIZE)
                 print(f"rank {rank} checked {count} chunks in {time.monotonic()-t0:.3f}s", flush=True)
             ttnn.distributed_context_barrier()

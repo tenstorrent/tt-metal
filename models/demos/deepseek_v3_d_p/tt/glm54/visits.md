@@ -24,6 +24,8 @@ All meshes keep the branch's common SP axis 0 and TP axis 1, including the ring 
 
 ## Checks
 
+Run `models/demos/deepseek_v3_d_p/tests/glm54/visit_transport.py` with tt-run on the target fabric before loading a model. Use the launcher's mesh graph, stage hosts and runner exports, including MTP, tracing, the proposed visit plan and depth 4. The probe sends synthetic shards through the same directed services for groups of 1, 2, 3, 4 and 1 chunks. Every receiving host checks the generation, lane, source visit and local chip coordinates. On four 2×4 meshes, use the intra-Galaxy chain graph with SP 2, TP 4, chunk size 1,280 and `glm54_pp2`. The probe replaces its cuts with 26, 33 and 47 to exercise a two-hop return.
+
 Use the GLM-5.3 read-only trunk and MTP caches, fixed token trace and seeded synthetic gates. For one Blackhole Galaxy with a one-host tt-run hostfile, run from the checkout in its test environment.
 
 ```bash
