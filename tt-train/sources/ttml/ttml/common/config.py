@@ -24,7 +24,8 @@ class DeviceConfig:
         """
         device_config = {}
         if isinstance(yaml_config, str):
-            device_config = load_config(yaml_config)
+            config = load_config(yaml_config)
+            device_config = config.get("device_config", config) or {}
         elif isinstance(yaml_config, dict):
             device_config = yaml_config.get("device_config", {})
 
@@ -77,7 +78,8 @@ class TrainingConfig:
 
         tc = {}
         if isinstance(yaml_config, str):
-            tc = load_config(yaml_config)
+            config = load_config(yaml_config)
+            tc = config.get("training_config", config) or {}
         elif isinstance(yaml_config, dict):
             tc = yaml_config.get("training_config") or {}
 
@@ -118,7 +120,8 @@ class TransformerConfig:
 
         tc = {}
         if isinstance(yaml_config, str):
-            tc = load_config(yaml_config)
+            config = load_config(yaml_config)
+            tc = config.get("transformer_config", config) or {}
         elif isinstance(yaml_config, dict):
             tc = yaml_config.get("transformer_config", {})
 
