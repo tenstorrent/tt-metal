@@ -377,8 +377,26 @@ def test_moe_block_accuracy(case, mesh_device, device_params):
 
 # ------------------------------------------------------------------------------------------------------ skewed routing
 SKEW_ROUTINGS = ("skewed", "two_hot_idle")
+SKEW_ALL_ROUTINGS = ("uniform", *SKEW_ROUTINGS)
 SKEW_REF_SAMPLES = 64  # strided real rows checked against the host reference per routing
 SKEW_DET_REPLAYS = 3  # extra traced replays checked bit-identical against the eager output per routing
+SKEW_PERF_MARGIN = 0.03
+# Longest chip-local head-to-tail traced device time (us; median of PERF_RUNS replays) by case id, from Blaze
+# prefill CI run 51096962305 (bh_sc1, 1350 MHz AICLK): (uniform, skewed, two_hot_idle).
+SKEW_E2E_US = {
+    "dsv41_flash-8x4-5120": (931.2, 1065.6, 975.7),
+    "glm53-8x4-5120": (889.8, 1161.0, 905.1),
+    "glm53-8x4-5120-packed-2560@0-1700@300": (882.9, 1211.7, 892.4),
+    "glm53-8x4-5120-real3100@1000": (872.4, 1017.9, 861.5),
+    "glm53-xy4-10240-packed-2560@0-2560@2560-2560@5120-2560@7680": (2410.6, 2847.8, 2501.3),
+    "glm53-xy4-5120-packed-2560@0-2560@2560": (1488.2, 1631.5, 1513.0),
+    "kimi_k3-8x4-5120": (1859.2, 1960.3, 1930.3),
+    "kimi_k3-8x4-5120-real2000@5120": (1810.4, 1782.7, 1874.3),
+    "kimi_k3-xy4-5120-packed-2560@0-2560@2560": (3277.7, 3358.0, 3376.2),
+    "kimi_k3_1-xy4-2560": (2823.0, 2860.8, 2879.3),
+    "minimax_m4-8x4-5120": (2236.5, 2621.0, 2429.5),
+    "mistral_large_4-8x4-5120": (1167.7, 1824.8, 1273.4),
+}
 
 
 def _skew_target_z(preset: str, num_experts: int, chips: int, seed: int = 7) -> torch.Tensor:
@@ -587,7 +605,8 @@ def test_moe_block_skew(case, mesh_device, device_params):
         ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=True)
         t_trace_cap = time.perf_counter() - t_tc0
 
-        for preset in ("uniform", *SKEW_ROUTINGS):
+        measured_e2e = {}
+        for preset in SKEW_ALL_ROUTINGS:
             t_pf0 = time.perf_counter()
             if preset != "uniform":
                 _copy_x(x_by_routing[preset], run.x_tt, mesh_device, case, H)
@@ -601,6 +620,7 @@ def test_moe_block_skew(case, mesh_device, device_params):
                 ), f"{case.id} {preset}: traced replay {rep} differs from eager output"
             t_perf = time.perf_counter() - t_pf0
             e2e_us = median_us(e2e_ns)
+            measured_e2e[preset] = e2e_us
             ops_us = {op: median_us(t_ops[op]) for op in BLOCK_OPS}
             t_gen, t_eag, t_ref = wall_eager[preset]
             logger.info(
@@ -631,6 +651,20 @@ def test_moe_block_skew(case, mesh_device, device_params):
     logger.info(
         f"SKEW_TIME {case.id}: total {t_all:.2f}s (setup {t_setup:.2f}s, trace_cap {t_trace_cap:.2f}s, "
         f"reroute {t_reroute:.2f}s, eager_cache {base_cache_entries}, trace_cache {trace_cache_entries})"
+    )
+    if TEST_LANDING is not None:
+        logger.info(f"SKEW_PERF {case.id} landing {TEST_LANDING}: measured only")
+        return
+    baselines = dict(zip(SKEW_ALL_ROUTINGS, SKEW_E2E_US[case.id])) if case.id in SKEW_E2E_US else {}
+    assert_no_perf_failures(
+        perf_failure(
+            f"{case.id} {preset} e2e",
+            measured_e2e[preset],
+            baselines.get(preset),
+            SKEW_PERF_MARGIN,
+            where=f'SKEW_E2E_US["{case.id}"] ({", ".join(SKEW_ALL_ROUTINGS)})',
+        )
+        for preset in SKEW_ALL_ROUTINGS
     )
 
 
