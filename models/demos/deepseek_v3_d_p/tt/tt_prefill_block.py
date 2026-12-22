@@ -94,6 +94,7 @@ class TtPrefillBlock(LightweightModule):
         routed_expert_weights_dtype: ttnn.DataType = DEFAULT_ROUTED_EXPERT_WEIGHTS_DTYPE,
         kv_only: bool = False,
         hf_config=None,
+        moe_impl: Optional[str] = None,
     ) -> bool:
         """Check if block cache is complete (norms + MLA + FFN/MoE; attn_norm + MLA KV branch when ``kv_only``).
 
@@ -167,7 +168,9 @@ class TtPrefillBlock(LightweightModule):
         if is_dense:
             if not TtFfn.check_cache_complete(cache_path, f"{prefix}.ffn"):
                 return False
-        elif getattr(model_cfg, "MOE_BLOCK_ONLY", False):
+        elif getattr(model_cfg, "MOE_BLOCK_ONLY", False) or (
+            model_cfg is not None and moe_impl is not None and moe_block_enabled(model_cfg, moe_impl)
+        ):
             if not TtRoutedExpert.check_cache_complete(
                 cache_path, f"{prefix}.routed_expert", experts_per_chip, routed_expert_weights_dtype
             ):

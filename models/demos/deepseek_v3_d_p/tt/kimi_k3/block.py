@@ -139,7 +139,9 @@ class TtKimiK3Block(LightweightModule):
                 mesh_device,
                 model_cfg,
                 layer_idx,
+                hf_config=config,
                 cache_path=weight_cache_path,
+                state_dict=state_dict,
                 options=MoEBlockFfnOptions(sp_axis=sp_axis),
             )
         elif self.is_moe:
