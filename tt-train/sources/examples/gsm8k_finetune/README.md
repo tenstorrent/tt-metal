@@ -58,7 +58,7 @@ streamlit run streamlit_finetune_app.py
    - Launch `python3 gsm8k_finetune.py` in this directory
 3. Monitor progress:
    - Training Progress tab: current step, train/val loss, LR, plots
-   - Validation Output tab: validation loss at each evaluation
+   - Validation Output tab: samples and last validation loss
    - Training Logs tab: tails of `training_stdout.log` and `training_stderr.log`
    - TT-SMI System Status: on-demand snapshot via `tt-smi -s`
 4. Use “Stop Training” to gracefully terminate the process.
@@ -81,7 +81,8 @@ What the script does:
 - Applies overrides from `${TT_METAL_HOME}/tt-train/configs/training_overrides.yaml` if that file exists
 - Starts training and periodically validates; writes:
   - `output.txt` lines like: `LR: 3e-3, training_loss: 0.97, val_loss: 1.01, step: 120, epoch: 1`
-  - `validation.txt` with the validation loss at each evaluation
+  - `validation.txt` with sampled questions and generated answers, plus validation loss summary
+- Saves `training_curves.png` at the end
 
 ### Configuration
 - Base config: `tt-train/configs/training_configs/training_gsm8k_gpt2s.yaml`
@@ -94,7 +95,8 @@ Multi-device: If `device_config.total_devices() > 1`, the script initializes dev
 
 ### Outputs and artifacts
 - `output.txt`: training step metrics (parsed live by the dashboard)
-- `validation.txt`: validation loss at each evaluation
+- `validation.txt`: validation samples and last validation loss
+- `training_curves.png`: loss curves at the end of training
 - `training_stdout.log`, `training_stderr.log`: process logs (dashboard shows tails)
 
 ### Troubleshooting

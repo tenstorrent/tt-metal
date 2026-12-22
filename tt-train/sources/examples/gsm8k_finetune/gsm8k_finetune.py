@@ -36,7 +36,7 @@ from ttml.common.utils import (
     get_tt_metal_runtime_root,
 )
 from ttml.datasets import Batch, InMemoryDataloader
-from ttml.trainers import SFTConfig, SFTTrainer, TrainerCallback
+from ttml.trainers import SFTConfig, SFTTrainer
 
 # Configuration
 CONFIG = "training_gsm8k_gpt2s.yaml"
@@ -313,54 +313,6 @@ def tokenize_dataset(data, tokenizer: AutoTokenizer) -> TokenizedDataset:
     return TokenizedDataset(tok(X), tok(y))
 
 
-class DashboardLogger(TrainerCallback):
-    """Write the output.txt and validation.txt files that streamlit_finetune_app.py reads."""
-
-    def __init__(self, output_path: str = "output.txt", validation_path: str = "validation.txt"):
-        self.output_path = output_path
-        self.validation_path = validation_path
-        self._val_loss = None
-        self._step_values = None
-
-    def on_train_begin(self, trainer):
-        # Drop the previous run's metrics, and evaluate once so the first steps have a validation loss.
-        open(self.output_path, "w").close()
-        open(self.validation_path, "w").close()
-        self._val_loss = None
-        self._step_values = None
-        val_loss = trainer._eval()
-        # Newer trainers also call on_eval_end from _eval itself.
-        if self._val_loss is None:
-            self.on_eval_end(trainer, 0, val_loss)
-
-    def on_step_end(self, trainer, step, loss, lr):
-        epoch = trainer.train_dataloader.get_state_dict().get("epoch", 0) + 1
-        self._step_values = (step, loss, lr, epoch)
-        eval_interval = trainer.config.eval_interval
-        # On an eval step, wait for on_eval_end to supply this step's validation loss.
-        if eval_interval <= 0 or step % eval_interval != 0:
-            self._write_step()
-
-    def on_eval_end(self, trainer, step, eval_loss):
-        self._val_loss = eval_loss
-        self._write_validation(step)
-        if self._step_values is not None and self._step_values[0] == step:
-            self._write_step()
-
-    def _write_step(self):
-        step, loss, lr, epoch = self._step_values
-        self._step_values = None
-        # The dashboard counts steps from 0.
-        with open(self.output_path, "a") as f:
-            f.write(
-                f"LR: {lr:.3e}, training_loss: {loss:.4f}, val_loss: {self._val_loss:.4f}, step: {step - 1}, epoch: {epoch}\n"
-            )
-
-    def _write_validation(self, step):
-        with open(self.validation_path, "a") as f:
-            f.write(f"Validation loss at step {step}: {self._val_loss:.4f}\n")
-
-
 def train():
     """
     Main training loop for fine-tuning on GSM8K dataset.
@@ -496,7 +448,6 @@ def train():
         lr_lambda=lambda step: sched.lr_at(step) / scheduler_config.max_lr,
         attention_mask=causal_mask,
         precision=training_config.precision,
-        callbacks=[DashboardLogger()],
     )
 
     print(f"Starting training for max {training_config.steps} steps...")
