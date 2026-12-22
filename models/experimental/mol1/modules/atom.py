@@ -284,6 +284,12 @@ def prepare_atom_index_cache(
         dtype=ttnn.float32,
         batch_dims=batch_dims,
     )
+    scatter_zeros_rm = ttnn.zeros(
+        (*batch_dims, n_token, c_token),
+        dtype=ttnn.float32,
+        layout=ttnn.ROW_MAJOR_LAYOUT,
+        device=mesh_device,
+    )
 
     cache: dict[str, Any] = {
         "n_atom": n_atom,
@@ -295,6 +301,7 @@ def prepare_atom_index_cache(
         "mask_trunked_ttnn": mask_trunked_ttnn,
         "scatter_idx_ttnn": scatter_idx_ttnn,
         "inv_atom_count_ttnn": inv_atom_count_ttnn,
+        "scatter_zeros_rm": scatter_zeros_rm,
     }
 
     if include_pair_gather:
@@ -1379,6 +1386,7 @@ class TTAtomAttentionEncoder(Module):
             owns_inv_f32 = inv_cnt.dtype != ttnn.float32
             inv_cnt_f32 = ttnn.typecast(inv_cnt, ttnn.float32) if owns_inv_f32 else inv_cnt
 
+            scatter_zeros_rm = index_cache.get("scatter_zeros_rm") if index_cache is not None else None
             try:
                 a_f32 = aggregate_atom_to_token_ttnn(
                     q_tok_f32,
@@ -1386,6 +1394,7 @@ class TTAtomAttentionEncoder(Module):
                     inv_cnt_f32,
                     n_token=n_token,
                     device=self.mesh_device,
+                    zeros_rm=scatter_zeros_rm,
                 )
                 if self.dtype != ttnn.float32:
                     a = ttnn.typecast(a_f32, self.dtype)

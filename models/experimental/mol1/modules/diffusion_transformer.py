@@ -19,14 +19,18 @@ from models.experimental.mol1.modules.common import (
     MolConditionedTransitionBlock,
     ensure_mesh_device,
 )
+from models.experimental.mol1.ops.common import TILE_SIZE, round_up_tile, safe_deallocate
 from models.tt_dit.layers.module import Module, ModuleList
 
 
 @dataclass(frozen=True)
 class TTProjectedPairBiases:
-    """Cached per-block projected pair biases ``[1, H, N, N]`` (or local ``[n_trunks, H, Q, K]``)."""
+    """Cached per-block projected pair biases ``[1, H, N, N]`` (or padded/masked ``[1, H, N_pad, N_pad]``)."""
 
     blocks: tuple[ttnn.Tensor, ...]
+    n_valid: Optional[int] = None
+    n_padded: Optional[int] = None
+    is_padded_and_masked: bool = False
 
     def deallocate(self) -> None:
         for t in self.blocks:
@@ -128,6 +132,7 @@ class TTDiffusionTransformerBlock(Module):
         n_valid: Optional[int] = None,
         local_cache: Optional[dict[str, Any]] = None,
         block_cond: Optional[tuple[dict[str, Any], tuple[tuple[ttnn.Tensor, ttnn.Tensor], ttnn.Tensor]]] = None,
+        pair_bias_already_masked: bool = False,
     ) -> ttnn.Tensor:
         attn_cond = None if block_cond is None else block_cond[0]
         ff_cond = None if block_cond is None else block_cond[1]
@@ -141,6 +146,7 @@ class TTDiffusionTransformerBlock(Module):
             n_valid=n_valid,
             local_cache=local_cache,
             precomputed_cond=attn_cond,
+            pair_bias_already_masked=pair_bias_already_masked,
         )
         a_mid = ttnn.add(a, attn_delta)
         ttnn.deallocate(attn_delta)
@@ -193,10 +199,33 @@ class TTDiffusionTransformer(Module):
             for _ in range(self.n_blocks)
         )
 
-    def prepare_pair_biases(self, z: ttnn.Tensor) -> TTProjectedPairBiases:
-        """Project request-constant pair tensor ``z`` once into per-block pair biases."""
-        biases = tuple(block.attention_pair_bias.project_pair_bias(z) for block in self.blocks)
-        return TTProjectedPairBiases(blocks=biases)
+    def prepare_pair_biases(
+        self,
+        z: ttnn.Tensor,
+        *,
+        pad_and_mask: bool = False,
+        n_valid: Optional[int] = None,
+    ) -> TTProjectedPairBiases:
+        """Project request-constant pair tensor ``z`` once into per-block pair biases.
+
+        When ``pad_and_mask=True``, each block bias is padded to ``N_pad = round_up_tile(N, 32)``
+        with the key-axis ``-inf`` mask baked in once across all 200 denoising steps.
+        """
+        n_in = int(z.shape[-2])
+        eff_valid = n_in if n_valid is None else int(n_valid)
+        n_padded = round_up_tile(n_in, TILE_SIZE)
+        biases = tuple(
+            block.attention_pair_bias.project_pair_bias(
+                z, pad_and_mask=pad_and_mask, n_valid=eff_valid
+            )
+            for block in self.blocks
+        )
+        return TTProjectedPairBiases(
+            blocks=biases,
+            n_valid=eff_valid if pad_and_mask else None,
+            n_padded=n_padded if pad_and_mask else None,
+            is_padded_and_masked=bool(pad_and_mask),
+        )
 
     def prepare_local_pair_biases(
         self,
@@ -238,24 +267,65 @@ class TTDiffusionTransformer(Module):
                     f"Expected {self.n_blocks} atom_cond_cache entries, got {len(atom_cond_cache.blocks)}"
                 )
 
+        # When pair biases are pre-padded & pre-masked to [1, H, N_pad, N_pad], pad a and s
+        # ONCE before all 24 blocks and slice ONCE after block 24. Because LayerNorm/Linear are
+        # token-independent and padded key columns are masked with -inf, this is bit-exact while
+        # eliminating 24x FillPad(a), 24x FillPad(pb), 24x add(pb, mask), and 24x Slice(o_concat).
+        pb_masked = (
+            projected_pair_biases is not None
+            and projected_pair_biases.is_padded_and_masked
+            and not self.cross_attention_mode
+            and n_queries is None
+        )
+        a_in_shape = tuple(int(d) for d in a.shape)
+        n_in = a_in_shape[-2]
+        did_outer_pad = False
         cur = a
+        s_eff = s
+        eff_n_valid = n_valid
+        if (
+            pb_masked
+            and projected_pair_biases is not None
+            and projected_pair_biases.n_padded is not None
+            and n_in < projected_pair_biases.n_padded
+        ):
+            n_pad = projected_pair_biases.n_padded
+            pad_a = [(0, 0)] * (len(a_in_shape) - 2) + [(0, n_pad - n_in), (0, 0)]
+            s_shape = tuple(int(d) for d in s.shape)
+            pad_s = [(0, 0)] * (len(s_shape) - 2) + [(0, n_pad - n_in), (0, 0)]
+            cur = ttnn.pad(a, pad_a, 0.0)
+            s_eff = ttnn.pad(s, pad_s, 0.0)
+            did_outer_pad = True
+            eff_n_valid = n_pad
+
         owns_cur = False
         for i, block in enumerate(self.blocks):
             pb = None if projected_pair_biases is None else projected_pair_biases.blocks[i]
             bc = None if atom_cond_cache is None else atom_cond_cache.blocks[i]
             nxt = block(
                 cur,
-                s,
+                s_eff,
                 z,
                 n_queries=n_queries,
                 n_keys=n_keys,
                 pair_bias=pb,
-                n_valid=n_valid,
+                n_valid=eff_n_valid,
                 local_cache=local_cache,
                 block_cond=bc,
+                pair_bias_already_masked=pb_masked,
             )
             if owns_cur:
                 ttnn.deallocate(cur)
+            elif did_outer_pad:
+                safe_deallocate(cur, a)
             cur = nxt
             owns_cur = True
+
+        if did_outer_pad:
+            safe_deallocate(s_eff, s)
+            starts = [0] * len(a_in_shape)
+            ends = list(a_in_shape)
+            out_sliced = ttnn.slice(cur, starts, ends, pad_value=0.0)
+            ttnn.deallocate(cur)
+            return out_sliced
         return cur

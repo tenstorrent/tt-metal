@@ -887,12 +887,10 @@ class MolAttentionPairBias(Module):
 
         # Attention projections
         if not self.cross_attention_mode:
-            # Global attention: static per-head padding in BF16 (24->32), exact in FP32
-            self.head_dim_eff = (
-                round_up_tile(self.head_dim, TILE_SIZE)
-                if dtype != ttnn.float32
-                else self.head_dim
-            )
+            # Global attention: static per-head zero-padding (24->32, 48->64) in BOTH BF16 and FP32
+            # so nlp_create_qkv_heads and nlp_concat_heads stay 100% in TILE_LAYOUT.
+            self.head_dim_eff = round_up_tile(self.head_dim, TILE_SIZE)
+            self._q_scale_folded = self.dtype == ttnn.float32
             hd_eff = self.n_heads * self.head_dim_eff
             self.w_qkv = Parameter(total_shape=[self.c_a, 3 * hd_eff], device=mesh_device, dtype=dtype)
             self.b_qkv = Parameter(total_shape=[1, 3 * hd_eff], device=mesh_device, dtype=dtype)
@@ -966,11 +964,15 @@ class MolAttentionPairBias(Module):
             )
             if all(k in state for k in req):
                 wq = _pad_head_out_weight(state.pop("attention.linear_q.weight"), self.n_heads, self.head_dim, self.head_dim_eff)
+                if self._q_scale_folded:
+                    wq = wq.to(torch.float32) * self.scale
                 wk = _pad_head_out_weight(state.pop("attention.linear_k.weight"), self.n_heads, self.head_dim, self.head_dim_eff)
                 wv = _pad_head_out_weight(state.pop("attention.linear_v.weight"), self.n_heads, self.head_dim, self.head_dim_eff)
                 state["w_qkv"] = torch.cat([wq, wk, wv], dim=0).transpose(0, 1).contiguous()
             if "attention.linear_q.bias" in state:
                 bq = _pad_head_out_bias(state.pop("attention.linear_q.bias"), self.n_heads, self.head_dim, self.head_dim_eff)
+                if self._q_scale_folded:
+                    bq = bq.to(torch.float32) * self.scale
                 bk = _pad_head_out_bias(state.pop("attention.linear_k.bias", None), self.n_heads, self.head_dim, self.head_dim_eff)
                 bv = _pad_head_out_bias(state.pop("attention.linear_v.bias", None), self.n_heads, self.head_dim, self.head_dim_eff)
                 state["b_qkv"] = torch.cat([bq, bk, bv], dim=0).reshape(1, -1).contiguous()
@@ -1044,13 +1046,26 @@ class MolAttentionPairBias(Module):
                 w_a_last=w_a_last,
                 b_a_last=b_a_last,
                 high_precision=self.high_precision,
+                q_already_scaled=self._q_scale_folded,
             )
         return self._op
 
-    def project_pair_bias(self, z: ttnn.Tensor) -> ttnn.Tensor:
-        """Project raw pair tensor ``[..., N, N, c_z]`` to ``[..., H, N, N]``."""
+    def project_pair_bias(
+        self,
+        z: ttnn.Tensor,
+        *,
+        pad_and_mask: bool = False,
+        n_valid: Optional[int] = None,
+        neg_inf: float = float("-inf"),
+    ) -> ttnn.Tensor:
+        """Project raw pair tensor ``[..., N, N, c_z]`` to ``[..., H, N, N]`` (or padded/masked)."""
         if not self.cross_attention_mode:
-            return self._get_global_op().project_pair_bias(z)
+            return self._get_global_op().project_pair_bias(
+                z,
+                pad_and_mask=pad_and_mask,
+                n_valid=n_valid,
+                neg_inf=neg_inf,
+            )
         z_norm = self.layernorm_z(z)
         bias = self.linear_nobias_z(z_norm)
         ttnn.deallocate(z_norm)
@@ -1287,6 +1302,7 @@ class MolAttentionPairBias(Module):
         n_valid: Optional[int] = None,
         local_cache: Optional[dict[str, Any]] = None,
         precomputed_cond: Optional[dict[str, Any]] = None,
+        pair_bias_already_masked: bool = False,
     ) -> ttnn.Tensor:
         if n_queries is not None and n_keys is not None:
             assert z is not None or pair_bias is not None, (
@@ -1308,6 +1324,7 @@ class MolAttentionPairBias(Module):
             z=z,
             pair_bias=pair_bias,
             n_valid=n_valid,
+            pair_bias_already_masked=pair_bias_already_masked,
         )
 
 

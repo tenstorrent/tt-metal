@@ -335,7 +335,7 @@ class Mol1Pipeline:
             f"trunk={self.config.trunk_dtype}:trunk_resid={self.config.trunk_residual_dtype}:"
             f"trunk_single={self.config.trunk_single_dtype}:"
             f"diff={self.config.diffusion_dtype}:"
-            f"conf={self.config.confidence_dtype}:hp={self.high_precision}"
+            f"conf={self.config.confidence_dtype}:hp={self.high_precision}:fmt=v2_hdpad_qscale"
         )
         return hashlib.sha256(key_src.encode("utf-8")).hexdigest()[:16]
 

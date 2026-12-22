@@ -706,6 +706,7 @@ def aggregate_atom_to_token_ttnn(
     n_token: int,
     *,
     device=None,
+    zeros_rm: Optional[ttnn.Tensor] = None,
 ) -> ttnn.Tensor:
     """Aggregate per-atom embeddings to per-token embeddings via mean pooling (``scatter_mean``).
 
@@ -752,14 +753,24 @@ def aggregate_atom_to_token_ttnn(
         idx_rm = idx_rep
         owns_idx_rm = True
 
-    zeros_rm = ttnn.zeros(
-        (*lead_dims, n_token, feat_dim),
-        dtype=x_atom.dtype,
-        layout=ttnn.ROW_MAJOR_LAYOUT,
-        device=device,
-    )
-    summed_rm = ttnn.scatter_add(zeros_rm, -2, idx_rm, x_rm)
-    zeros_rm.deallocate(True)
+    target_shape = (*lead_dims, n_token, feat_dim)
+    if (
+        zeros_rm is not None
+        and tuple(int(s) for s in zeros_rm.shape) == target_shape
+        and zeros_rm.dtype == x_atom.dtype
+        and zeros_rm.layout == ttnn.ROW_MAJOR_LAYOUT
+    ):
+        # Pure device copy — zero host-to-device writes (safe inside TTNN trace capture).
+        dst_rm = ttnn.clone(zeros_rm)
+    else:
+        dst_rm = ttnn.zeros(
+            target_shape,
+            dtype=x_atom.dtype,
+            layout=ttnn.ROW_MAJOR_LAYOUT,
+            device=device,
+        )
+    summed_rm = ttnn.scatter_add(dst_rm, -2, idx_rm, x_rm)
+    dst_rm.deallocate(True)
     if owns_x_rm:
         x_rm.deallocate(True)
     if owns_idx_rm:

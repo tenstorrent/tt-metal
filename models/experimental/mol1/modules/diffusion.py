@@ -260,7 +260,9 @@ class TTDiffusionModule(Module):
         )
         # Expand pair_z [N, N, c_z] -> [1, N, N, c_z] for DiffusionTransformer & AtomAttentionEncoder
         pair_z_4d = ttnn.unsqueeze(pair_z, 0) if len(pair_z.shape) == 3 else pair_z
-        projected_pair_biases = self.diffusion_transformer.prepare_pair_biases(pair_z_4d)
+        projected_pair_biases = self.diffusion_transformer.prepare_pair_biases(
+            pair_z_4d, pad_and_mask=True
+        )
         p_lm, c_l = self.atom_attention_encoder.prepare_cache(
             ref_pos=ref_pos,
             ref_charge=ref_charge,

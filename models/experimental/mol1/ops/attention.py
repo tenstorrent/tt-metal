@@ -160,6 +160,7 @@ class AttentionPairBiasOp:
         w_a_last: Optional[ttnn.Tensor] = None,
         b_a_last: Optional[ttnn.Tensor] = None,
         high_precision: bool = True,
+        q_already_scaled: bool = False,
     ) -> None:
         self.has_s = has_s
         self.c_a = c_a
@@ -175,6 +176,7 @@ class AttentionPairBiasOp:
         self.eps_z = eps_z
         # Always scale by TRUE head_dim (e.g. 1/sqrt(24) or 1/sqrt(48)), NEVER head_dim_pad!
         self.scale = 1.0 / math.sqrt(head_dim)
+        self.q_already_scaled = bool(q_already_scaled)
 
         self.ln_a_weight = ln_a_weight
         self.ln_a_bias = ln_a_bias
@@ -221,12 +223,17 @@ class AttentionPairBiasOp:
         has_s = bool(torch_apb.has_s)
         c_s = int(torch_apb.linear_a_last.in_features) if has_s else 0
 
-        # BF16 uses TTNN SDPA which requires tile-aligned head_dim (24->32, 48->64).
-        # FP32 uses exact composite attention without head_dim padding.
-        head_dim_eff = round_up_tile(head_dim, TILE_SIZE) if dtype != ttnn.float32 else head_dim
+        # Statically zero-pad head_dim to a tile multiple (24->32, 48->64) in BOTH BF16 and FP32.
+        # In BF16 this enables SDPA; in FP32 it keeps nlp_create_qkv_heads and nlp_concat_heads
+        # 100% in TILE_LAYOUT (eliminating Untilize/Permute/Tilize per block) at identical Q/K/V tile count.
+        head_dim_eff = round_up_tile(head_dim, TILE_SIZE)
+        q_scale_folded = dtype == ttnn.float32
+        scale = 1.0 / math.sqrt(head_dim)
 
         # Static per-head zero-padding for Q, K, V, G, O (identity no-op when head_dim_eff == head_dim).
         w_q_pad = _pad_head_out_weight(attn.linear_q.weight, n_heads, head_dim, head_dim_eff)
+        if q_scale_folded:
+            w_q_pad = w_q_pad.to(torch.float32) * scale
         w_k_pad = _pad_head_out_weight(attn.linear_k.weight, n_heads, head_dim, head_dim_eff)
         w_v_pad = _pad_head_out_weight(attn.linear_v.weight, n_heads, head_dim, head_dim_eff)
         w_qkv_torch = torch.cat([w_q_pad, w_k_pad, w_v_pad], dim=0)
@@ -238,6 +245,8 @@ class AttentionPairBiasOp:
         )
         if has_qkv_bias:
             b_q_pad = _pad_head_out_bias(attn.linear_q.bias, n_heads, head_dim, head_dim_eff)
+            if q_scale_folded:
+                b_q_pad = b_q_pad.to(torch.float32) * scale
             b_k_pad = _pad_head_out_bias(attn.linear_k.bias, n_heads, head_dim, head_dim_eff)
             b_v_pad = _pad_head_out_bias(attn.linear_v.bias, n_heads, head_dim, head_dim_eff)
             b_qkv_torch = torch.cat([b_q_pad, b_k_pad, b_v_pad], dim=0)
@@ -314,6 +323,7 @@ class AttentionPairBiasOp:
             w_o=w_o,
             w_a_last=w_a_last,
             b_a_last=b_a_last,
+            q_already_scaled=q_scale_folded,
         )
 
     def _get_key_pad_bias(self, n_valid: int, n_padded: int, neg_inf: float) -> ttnn.Tensor:
@@ -341,8 +351,20 @@ class AttentionPairBiasOp:
             exp_approx_mode=False,
         )
 
-    def project_pair_bias(self, z: ttnn.Tensor) -> ttnn.Tensor:
-        """Project raw pair tensor ``[N, N, c_z]`` or ``[B, N, N, c_z]`` to ``[B_z, H, N, N]``."""
+    def project_pair_bias(
+        self,
+        z: ttnn.Tensor,
+        *,
+        pad_and_mask: bool = False,
+        n_valid: Optional[int] = None,
+        neg_inf: float = float("-inf"),
+    ) -> ttnn.Tensor:
+        """Project raw pair tensor ``[N, N, c_z]`` or ``[B, N, N, c_z]`` to ``[B_z, H, N, N]``.
+
+        When ``pad_and_mask=True``, pads spatial dims to ``N_pad = round_up_tile(N, 32)`` and
+        applies the key-axis ``-inf`` padding mask once so repeated denoising steps skip both
+        ``FillPad`` and 100 MB ``add(pb, key_pad_bias)`` on every block.
+        """
         z_norm = ttnn.layer_norm(
             z,
             weight=self.ln_z_weight,
@@ -363,13 +385,30 @@ class AttentionPairBiasOp:
             # [N, N, H] -> [H, N, N] -> [1, H, N, N]
             bias_hnn = ttnn.permute(bias, (2, 0, 1), pad_value=0.0)
             ttnn.deallocate(bias)
-            return ttnn.unsqueeze(bias_hnn, 0)
-        if len(bias.shape) == 4:
+            pb = ttnn.unsqueeze(bias_hnn, 0)
+        elif len(bias.shape) == 4:
             # [B, N, N, H] -> [B, H, N, N]
-            bias_bhnn = ttnn.permute(bias, (0, 3, 1, 2), pad_value=0.0)
+            pb = ttnn.permute(bias, (0, 3, 1, 2), pad_value=0.0)
             ttnn.deallocate(bias)
-            return bias_bhnn
-        raise ValueError(f"project_pair_bias expects 3D or 4D z, got shape {tuple(z.shape)}")
+        else:
+            raise ValueError(f"project_pair_bias expects 3D or 4D z, got shape {tuple(z.shape)}")
+
+        if pad_and_mask:
+            n_in = int(pb.shape[-1])
+            effective_valid = n_in if n_valid is None else int(n_valid)
+            n_padded = round_up_tile(n_in, TILE_SIZE)
+            if n_in < n_padded:
+                pb = ttnn.pad(
+                    pb,
+                    [(0, 0), (0, 0), (0, n_padded - n_in), (0, n_padded - n_in)],
+                    0.0,
+                )
+            if effective_valid < n_padded:
+                key_pad_bias = self._get_key_pad_bias(effective_valid, n_padded, neg_inf)
+                pb_masked = ttnn.add(pb, key_pad_bias)
+                ttnn.deallocate(pb)
+                pb = pb_masked
+        return pb
 
     def _apply_input_norm(self, a: ttnn.Tensor, s: Optional[ttnn.Tensor]) -> ttnn.Tensor:
         """Apply LayerNorm (``has_s=False``) or AdaptiveLayerNorm (``has_s=True``)."""
@@ -427,6 +466,7 @@ class AttentionPairBiasOp:
         pair_bias: Optional[ttnn.Tensor] = None,
         n_valid: Optional[int] = None,
         neg_inf: float = float("-inf"),
+        pair_bias_already_masked: bool = False,
     ) -> ttnn.Tensor:
         """Run AttentionPairBias on ``a`` (``[N, c_a]`` or ``[B, N, c_a]``).
 
@@ -461,24 +501,26 @@ class AttentionPairBiasOp:
             pb = self.project_pair_bias(z)
             owns_pb = True
 
-        # Pad pair_bias to tile-aligned N_pad x N_pad if needed.
+        # Pad pair_bias to tile-aligned N_pad x N_pad if needed (skipped when pre-padded & pre-masked).
         # Note: ttnn.pad to tile-aligned padded shape may fill implicit tile padding in-place and
         # return a view aliasing pb's buffer, so we must NOT deallocate pb or flip owns_pb here.
-        if n_in < n_padded:
-            pb = ttnn.pad(
-                pb,
-                [(0, 0), (0, 0), (0, n_padded - n_in), (0, n_padded - n_in)],
-                0.0,
-            )
+        if not (pair_bias_already_masked and pair_bias is not None and int(pb.shape[-1]) == n_padded):
+            if int(pb.shape[-1]) < n_padded:
+                pb_n = int(pb.shape[-1])
+                pb = ttnn.pad(
+                    pb,
+                    [(0, 0), (0, 0), (0, n_padded - pb_n), (0, n_padded - pb_n)],
+                    0.0,
+                )
 
-        # Apply strict -inf key-axis padding mask on padded key columns [n_valid:n_padded].
-        if effective_valid < n_padded:
-            key_pad_bias = self._get_key_pad_bias(effective_valid, n_padded, neg_inf)
-            pb_masked = ttnn.add(pb, key_pad_bias)
-            if owns_pb:
-                ttnn.deallocate(pb)
-            pb = pb_masked
-            owns_pb = True
+            # Apply strict -inf key-axis padding mask on padded key columns [n_valid:n_padded].
+            if effective_valid < n_padded:
+                key_pad_bias = self._get_key_pad_bias(effective_valid, n_padded, neg_inf)
+                pb_masked = ttnn.add(pb, key_pad_bias)
+                if owns_pb:
+                    ttnn.deallocate(pb)
+                pb = pb_masked
+                owns_pb = True
 
         # 3. Pad a_norm along sequence dim N_in -> N_pad before QKV projection so
         #    nlp_create_qkv_heads, SDPA / FP32 softmax, and nlp_concat_heads all see S=N_pad.
@@ -513,11 +555,14 @@ class AttentionPairBiasOp:
             )
             ttnn.deallocate(qkv)
 
-            q_scaled = ttnn.multiply(q, self.scale)
-            ttnn.deallocate(q)
-
-            scores = fp32_matmul_accurate(q_scaled, k_t, device=self.device)
-            ttnn.deallocate(q_scaled)
+            if self.q_already_scaled:
+                scores = fp32_matmul_accurate(q, k_t, device=self.device)
+                ttnn.deallocate(q)
+            else:
+                q_scaled = ttnn.multiply(q, self.scale)
+                ttnn.deallocate(q)
+                scores = fp32_matmul_accurate(q_scaled, k_t, device=self.device)
+                ttnn.deallocate(q_scaled)
             ttnn.deallocate(k_t)
 
             scores_biased = ttnn.add(scores, pb)
