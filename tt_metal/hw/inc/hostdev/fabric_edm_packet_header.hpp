@@ -1041,36 +1041,7 @@ struct LowLatencyRoutingFieldsT {
 
     uint32_t value;                         // Active routing field (always read by router)
     uint32_t route_buffer[ExtensionWords];  // Extension storage
-
-    /**
-     * Copy routing fields to volatile destination (packet header).
-     * Needed because router updates a cached copy then writes back to packet.
-     */
-    void copy_to(volatile LowLatencyRoutingFieldsT<ExtensionWords>* dest) const {
-        dest->value = this->value;
-        if constexpr (ExtensionWords > 0) {
-            for (uint32_t i = 0; i < ExtensionWords; i++) {
-                dest->route_buffer[i] = this->route_buffer[i];
-            }
-        }
-    }
-
-    /**
-     * Initialize from buffer (used when unpacking encoder output).
-     * Buffer layout: [value, route_buffer[0], route_buffer[1], ...]
-     */
-    static LowLatencyRoutingFieldsT<ExtensionWords> from_buffer(const uint32_t* buffer) {
-        LowLatencyRoutingFieldsT<ExtensionWords> result;
-        result.value = buffer[0];
-        if constexpr (ExtensionWords > 0) {
-            for (uint32_t i = 0; i < ExtensionWords; i++) {
-                result.route_buffer[i] = buffer[i + 1];
-            }
-        }
-        return result;
-    }
-
-} __attribute__((packed));
+};
 
 // Partial specialization for 16-hop mode
 template <>
@@ -1081,21 +1052,13 @@ struct LowLatencyRoutingFieldsT<0> {
     static constexpr uint32_t MAX_NUM_ENCODINGS = LowLatencyFields::BASE_HOPS;  // 16 hops max
 
     uint32_t value;  // Only field - no route_buffer member
-
-    /**
-     * Copy to packet header (value only in 16-hop mode)
-     */
-    void copy_to(volatile LowLatencyRoutingFieldsT<0>* dest) const { dest->value = this->value; }
-
-    /**
-     * Initialize from buffer (ExtensionWords=0 specialization)
-     */
-    static LowLatencyRoutingFieldsT<0> from_buffer(const uint32_t* buffer) {
-        LowLatencyRoutingFieldsT<0> result;
-        result.value = buffer[0];
-        return result;
-    }
-} __attribute__((packed));
+};
+// Whole words, word-aligned: not packed, so a header's routing words are written and read as words. A packed type has
+// alignment 1, and a volatile store to it is a byte load and a byte store per byte, in L1.
+static_assert(
+    alignof(LowLatencyRoutingFieldsT<0>) == alignof(uint32_t) &&
+    alignof(LowLatencyRoutingFieldsT<3>) == alignof(uint32_t));
+static_assert(sizeof(LowLatencyRoutingFieldsT<0>) == 4 && sizeof(LowLatencyRoutingFieldsT<3>) == 16);
 
 // Temporary template function used to restrict sparse multicast to 1D LowLatency Packet headers with ExtensionWords = 0
 // Sparse multicast has not yet been implemented for ExtensionWords > 0
@@ -1147,72 +1110,63 @@ public:
     // ExtensionWords=3: 64B total → 4B padding (44 base + 16 routing + 4 padding = 64)
     uint8_t padding0[padding_size()];
 
-    // Helper to calculate routing fields for unicast
-    // Delegates to routing_encoding::encode_1d_unicast() - see fabric_common.h for encoding details
-    static LowLatencyRoutingFieldsT<ExtensionWords> calculate_chip_unicast_routing_fields(uint8_t distance_in_hops) {
-        // Use canonical encoder
-        constexpr uint32_t num_words = 1 + ExtensionWords;
-        uint32_t buffer[num_words];
-        routing_encoding::encode_1d_unicast(distance_in_hops, buffer, num_words);
-
-        // Unpack using helper
-        return LowLatencyRoutingFieldsT<ExtensionWords>::from_buffer(buffer);
-    }
-
-    // Helper to calculate routing fields for multicast
-    // Delegates to routing_encoding::encode_1d_multicast() - see fabric_common.h for encoding details
-    static LowLatencyRoutingFieldsT<ExtensionWords> calculate_chip_multicast_routing_fields(
-        const MulticastRoutingCommandHeader& chip_multicast_command_header) {
-        const uint32_t start_hop = chip_multicast_command_header.start_distance_in_hops;
-        const uint32_t range_hops = chip_multicast_command_header.range_hops;
-
-        // Delegate to canonical encoder
-        uint32_t buffer[1 + ExtensionWords];
-        routing_encoding::encode_1d_multicast(start_hop, range_hops, buffer, 1 + ExtensionWords);
-
-        // Unpack using helper
-        return LowLatencyRoutingFieldsT<ExtensionWords>::from_buffer(buffer);
-    }
-
-    // Helper to calculate routing fields for sparse multicast
-    static LowLatencyRoutingFieldsT<ExtensionWords> calculate_chip_sparse_multicast_routing_fields(
-        const SPARSE_MCAST_ROUTING_CMD_HDR_TYPE& chip_sparse_multicast_command_header) {
-        // Sparse multicast currently only supports a base packet header, not extension words.
-#if defined(KERNEL_BUILD) || defined(FW_BUILD)
-        ASSERT(is_sparse_multicast_supported<ExtensionWords>::value);
-#endif
-        uint32_t buffer;
-        // Delegate to canonical encoder
-        routing_encoding::encode_1d_sparse_multicast(chip_sparse_multicast_command_header.hop_mask, buffer);
-        // Unpack using helper
-        return LowLatencyRoutingFieldsT<ExtensionWords>::from_buffer(&buffer);
-    }
-
     // Specialized implementations for LowLatencyPacketHeader
     void set_routing_fields(LowLatencyRoutingFieldsT<ExtensionWords>& fields) { this->routing_fields = fields; }
 
+    // Each stores its route's words (routing_encoding, fabric_common.h) straight into the routing fields.
     void to_chip_unicast_impl(uint8_t distance_in_hops) {
-        this->routing_fields = calculate_chip_unicast_routing_fields(distance_in_hops);
+        store_route(this->routing_fields, routing_encoding::Unicast1DRoute{distance_in_hops});
     }
     void to_chip_multicast_impl(const MulticastRoutingCommandHeader& chip_multicast_command_header) {
-        this->routing_fields = calculate_chip_multicast_routing_fields(chip_multicast_command_header);
+        store_route(this->routing_fields, multicast_route(chip_multicast_command_header));
     }
     void to_chip_sparse_multicast_impl(const SPARSE_MCAST_ROUTING_CMD_HDR_TYPE& chip_sparse_multicast_command_header) {
-        this->routing_fields = calculate_chip_sparse_multicast_routing_fields(chip_sparse_multicast_command_header);
+        this->routing_fields.value = sparse_multicast_route_word(chip_sparse_multicast_command_header);
     }
 
     void to_chip_unicast_impl(uint8_t distance_in_hops) volatile {
-        auto routing = calculate_chip_unicast_routing_fields(distance_in_hops);
-        routing.copy_to(&this->routing_fields);
+        store_route(this->routing_fields, routing_encoding::Unicast1DRoute{distance_in_hops});
     }
     void to_chip_multicast_impl(const MulticastRoutingCommandHeader& chip_multicast_command_header) volatile {
-        auto routing = calculate_chip_multicast_routing_fields(chip_multicast_command_header);
-        routing.copy_to(&this->routing_fields);
+        store_route(this->routing_fields, multicast_route(chip_multicast_command_header));
     }
     void to_chip_sparse_multicast_impl(
         const SPARSE_MCAST_ROUTING_CMD_HDR_TYPE& chip_sparse_multicast_command_header) volatile {
-        auto routing = calculate_chip_sparse_multicast_routing_fields(chip_sparse_multicast_command_header);
-        routing.copy_to(&this->routing_fields);
+        this->routing_fields.value = sparse_multicast_route_word(chip_sparse_multicast_command_header);
+    }
+
+private:
+    // Stores a route (Unicast1DRoute or Multicast1DRoute) into `fields`, this header's routing fields, volatile or not:
+    // route word 0 to value and words 1 .. ExtensionWords (at most 3) to route_buffer, each with one whole-word store.
+    template <typename RoutingFields, typename Route>
+    __attribute__((always_inline)) static void store_route(RoutingFields& fields, const Route& route) {
+        fields.value = route.word(0);
+        if constexpr (ExtensionWords > 0) {
+            fields.route_buffer[0] = route.word(1);
+        }
+        if constexpr (ExtensionWords > 1) {
+            fields.route_buffer[1] = route.word(2);
+        }
+        if constexpr (ExtensionWords > 2) {
+            fields.route_buffer[2] = route.word(3);
+        }
+    }
+
+    static routing_encoding::Multicast1DRoute multicast_route(
+        const MulticastRoutingCommandHeader& chip_multicast_command_header) {
+        return {chip_multicast_command_header.start_distance_in_hops, chip_multicast_command_header.range_hops};
+    }
+
+    // The routing word of a sparse multicast route. Sparse multicast currently supports only a base packet header, not
+    // extension words, so this word is the whole route and to_chip_sparse_multicast_impl stores value alone.
+    static uint32_t sparse_multicast_route_word(
+        const SPARSE_MCAST_ROUTING_CMD_HDR_TYPE& chip_sparse_multicast_command_header) {
+#if defined(KERNEL_BUILD) || defined(FW_BUILD)
+        ASSERT(is_sparse_multicast_supported<ExtensionWords>::value);
+#endif
+        uint32_t word;
+        routing_encoding::encode_1d_sparse_multicast(chip_sparse_multicast_command_header.hop_mask, word);
+        return word;
     }
 };
 
