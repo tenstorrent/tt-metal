@@ -5,8 +5,8 @@
 """MiniMax-M3.1's text model in ttml: its configuration, attention layer, decoder layers and checkpoint loader.
 
 The model handles sequences of up to 2,048 tokens: there M3.1's sparse attention keeps every key block, so it is
-exactly causal attention. The decoder layers refuse to run: M3.1's MLPs use swigluoai, a clamped SwiGLU, which ttml's
-MLP kernels do not compute. The attention layer and the router run on their own.
+exactly causal attention. Every MLP (the dense ones, the routed experts and the shared expert) uses swigluoai, M3.1's
+clamped SwiGLU.
 """
 
 from __future__ import annotations

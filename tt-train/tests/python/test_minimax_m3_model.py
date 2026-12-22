@@ -3,11 +3,14 @@
 # SPDX-License-Identifier: Apache-2.0
 
 """MiniMax-M3.1's text model in ttml: its configuration from a checkpoint's, the checkpoint loader, and the decoder
-layers' refusal to run without swigluoai.
+layers against a reference.
 
 The loader is checked on a small synthetic checkpoint with M3.1's layout and formats: MXFP8 attention and dense and
-shared MLPs, NVFP4 routed experts, the router in fp32, scales in another shard than their weights. With
-``MINIMAX_M31_CHECKPOINT`` pointing at a real checkpoint, real layers' routers are checked against the fp32 routing rule.
+shared MLPs, NVFP4 routed experts, the router in fp32, scales in another shard than their weights. The decoder layers
+are checked on the same checkpoint against a reference built from M3.1's own pieces (``reference/model.py``'s
+``rms_norm``, ``ffn`` and the attention pieces) and our glue for the routing and the combine. The ops' numerics,
+swigluoai's included, are tested in tests/ops. With ``MINIMAX_M31_CHECKPOINT`` pointing at a real checkpoint, real
+layers' routers are checked against the fp32 routing rule.
 """
 
 from __future__ import annotations
@@ -23,7 +26,8 @@ from safetensors.torch import save_file
 
 import ttnn
 import ttml
-from tensor_helpers import to_bf16, to_device
+from minimax_m3_helpers import device_grad, reference_attention
+from tensor_helpers import assert_relative_error, to_bf16, to_device
 from ttml.common.utils import build_rope_params_from_config
 from ttml.models.minimax_m3 import (
     MiniMaxM3,
@@ -39,6 +43,7 @@ from ttml.parallel import TPStrategy
 
 from models.common.quantized_checkpoint import dequant_mxfp8, dequant_nvfp4
 from models.common.tests.quantized_checkpoint_encoders import quantize_mxfp8, quantize_nvfp4
+from models.demos.minimax_m3.reference.model import ffn, rms_norm
 from models.demos.minimax_m3.utils.model_variant import load_config
 
 M31 = "MiniMax-M3.1"
@@ -46,6 +51,9 @@ SEED = 2026
 PREFIX = "language_model."
 ATTENTION = ("q_proj.weight", "k_proj.weight", "v_proj.weight", "o_proj.weight", "q_norm.weight", "k_norm.weight")
 CHECKPOINT = os.environ.get("MINIMAX_M31_CHECKPOINT")
+# Relative L2 error bar for the decoder layers against the reference: about 3 times the largest error measured on a
+# Blackhole p150b (0.0095, the router gate's gradient; outputs and input gradients 0.0025).
+LAYER_MAX_ERROR = 3e-2
 
 
 @pytest.fixture(autouse=True)
@@ -196,6 +204,21 @@ def test_layers_refuse_sequence_parallelism(expect_error):
 
 
 @pytest.mark.requires_device
+def test_every_mlp_takes_the_configs_swigluoai_constants():
+    """The dense MLP, the routed experts and the shared expert run swigluoai with the config's constants. The other
+    tests use M3.1's, which are also the defaults, so they would not see a constant that doesn't arrive."""
+    cfg = MiniMaxM3Config.from_hf_config(
+        {**_tiny_hf_config(), "swiglu_alpha": 1.25, "swiglu_limit": 5.0}, max_position_embeddings=32
+    )
+    model = MiniMaxM3(cfg)
+    dense, moe = model.blocks[0].mlp, model.blocks[1].mlp
+    shared = moe.shared_experts
+    assert (dense.activation, dense.alpha, dense.limit) == ("swigluoai", 1.25, 5.0)
+    assert (moe.expert_activation, moe.swiglu_alpha, moe.swiglu_limit) == ("swigluoai", 1.25, 5.0)
+    assert (shared.activation, shared.alpha, shared.limit) == ("swigluoai", 1.25, 5.0)
+
+
+@pytest.mark.requires_device
 def test_loader_fills_every_parameter(tmp_path):
     hf = _tiny_hf_config()
     tensors = _write_checkpoint(tmp_path, hf)
@@ -251,14 +274,133 @@ def test_loader_refuses_a_tensor_of_the_wrong_shape(tmp_path, expect_error):
         load_router(model.blocks[1].mlp, read, prefix)
 
 
+def _as_held(tensors: dict[str, np.ndarray], prefix: str) -> dict[str, np.ndarray]:
+    """One layer's checkpoint tensors without ``prefix``, as the device holds them: a norm weight ``w`` as
+    ``bf16(1 + w) - 1`` (the loader folds the 1 in and stores bf16), the router gate in bf16. The correction bias stays
+    as read: the loader centers it before rounding."""
+    out = {}
+    for name, array in tensors.items():
+        if not name.startswith(prefix):
+            continue
+        short = name.removeprefix(prefix)
+        if short.endswith("norm.weight"):
+            array = to_bf16(1.0 + array) - 1.0
+        elif short.endswith("gate.weight"):
+            array = to_bf16(array)
+        out[short] = array.astype(np.float32)
+    return out
+
+
+def _reference_moe(cfg: MiniMaxM3Config, w: dict[str, torch.Tensor], x: torch.Tensor, picks: np.ndarray):
+    """M3.1's mixture of experts on torch tensors, routed to ``picks`` [tokens, k]: the picked sigmoid scores, normalized
+    and scaled by routed_scaling_factor, weight the picked experts' MLPs; the shared expert is added."""
+    flat = x.reshape(-1, cfg.hidden_size)
+    swiglu = (cfg.swiglu_alpha, cfg.swiglu_limit)
+    m = "block_sparse_moe."
+    scores = torch.sigmoid(flat @ w[m + "gate.weight"].T)
+    picked = torch.from_numpy(picks)
+    weights = scores.gather(1, picked)
+    weights = weights / weights.sum(-1, keepdim=True) * cfg.routed_scaling_factor
+    out = torch.zeros_like(flat)
+    for e in range(cfg.num_local_experts):
+        rows, slots = (picked == e).nonzero(as_tuple=True)
+        if rows.numel():
+            p = f"{m}experts.{e}."
+            y = ffn(flat[rows], w[p + "w1.weight"], w[p + "w3.weight"], w[p + "w2.weight"], *swiglu)
+            out = out.index_add(0, rows, weights[rows, slots].unsqueeze(-1) * y)
+    s = m + "shared_experts."
+    out = out + ffn(flat, w[s + "gate_proj.weight"], w[s + "up_proj.weight"], w[s + "down_proj.weight"], *swiglu)
+    return out.reshape(x.shape)
+
+
+def _reference_layer(hf: dict, cfg: MiniMaxM3Config, held: dict, x: np.ndarray, upstream: np.ndarray, picks=None):
+    """Output, input gradient and weight gradients of ``mean(layer(x) * upstream)`` in fp32 (the reference's rms_norm
+    computes in fp32): pre-norm attention and a pre-norm MLP, each added to the residual."""
+    w = {name: torch.from_numpy(array).requires_grad_() for name, array in held.items()}
+    x_t = torch.from_numpy(x.astype(np.float32)).requires_grad_()
+    eps = cfg.rms_norm_eps
+    attention = {name: w["self_attn." + name] for name in ATTENTION}
+    h = x_t + reference_attention(hf, attention, rms_norm(x_t, w["input_layernorm.weight"], eps, gemma=True))
+    normed = rms_norm(h, w["post_attention_layernorm.weight"], eps, gemma=True)
+    if picks is None:
+        dense = (w["mlp.gate_proj.weight"], w["mlp.up_proj.weight"], w["mlp.down_proj.weight"])
+        mlp = ffn(normed, *dense, cfg.swiglu_alpha, cfg.swiglu_limit)
+    else:
+        mlp = _reference_moe(cfg, w, normed, picks)
+    out = h + mlp
+    (out * torch.from_numpy(upstream.astype(np.float32))).mean().backward()
+    grads = {name: tensor.grad.numpy() for name, tensor in w.items() if tensor.grad is not None}
+    return out.detach().numpy(), x_t.grad.numpy(), grads
+
+
 @pytest.mark.requires_device
-def test_layers_refuse_to_run_without_swigluoai(expect_error):
-    model = MiniMaxM3(MiniMaxM3Config.from_hf_config(_tiny_hf_config(), max_position_embeddings=32))
-    ids = ttml.autograd.Tensor.from_numpy(
-        np.zeros((1, 1, 1, 32), dtype=np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
-    )
-    with expect_error(NotImplementedError, "swigluoai"):
-        model(ids, None)
+@pytest.mark.parametrize("layer", [0, 1], ids=["dense", "moe"])
+def test_decoder_layer_matches_the_reference(tmp_path, layer):
+    """A dense and an MoE decoder layer, loaded from the synthetic checkpoint: output, input gradient and the MLP's,
+    norms' and o_proj's weight gradients match the reference. The MoE reference routes the tokens to the experts the
+    device picked, so near-ties between experts can't flip a token; the picks themselves must agree with the fp32
+    routing rule wherever its choice is clear."""
+    hf = _tiny_hf_config()
+    tensors = _write_checkpoint(tmp_path, hf)
+    batch, seq_len = 2, 32
+    cfg = MiniMaxM3Config.from_hf_config(hf, max_position_embeddings=seq_len)
+    model = MiniMaxM3(cfg)
+    load_hf_checkpoint(model, tmp_path)
+    block, moe = model.blocks[layer], bool(cfg.moe_layer_freq[layer])
+
+    rng = np.random.default_rng(SEED + layer)
+    x = to_bf16(rng.standard_normal((batch, seq_len, cfg.hidden_size)))
+    upstream = to_bf16(rng.standard_normal(x.shape))
+    shape = (batch, 1, seq_len, cfg.hidden_size)
+
+    picks = None
+    held = _as_held(tensors, f"model.layers.{layer}.")
+    if moe:
+        k, tokens = cfg.num_experts_per_tok, batch * seq_len
+        x_tt = to_device(x.reshape(shape))
+        h = ttml.ops.binary.add(x_tt, block.self_attn(block.input_layernorm(x_tt), None))
+        normed = block.post_attention_layernorm(h)
+        _, _, topk = block.mlp.compute_routing(normed)
+        picks = ttnn.to_torch(ttnn.get_device_tensors(topk)[0]).numpy().reshape(tokens, k).astype(np.int64)
+        # The fp32 rule on the device's own router input: sigmoid scores plus the centered bias pick the top k.
+        n = normed.to_numpy(ttnn.DataType.FLOAT32).reshape(tokens, -1).astype(np.float64)
+        bias = held["block_sparse_moe.e_score_correction_bias"].astype(np.float64)
+        centered = to_bf16(bias - bias.mean()).astype(np.float64)
+        biased = 1.0 / (1.0 + np.exp(-(n @ held["block_sparse_moe.gate.weight"].T.astype(np.float64)))) + centered
+        rule = np.sort(np.argsort(-biased, axis=-1, kind="stable")[:, :k], axis=-1)
+        ranked = -np.sort(-biased, axis=-1)
+        clear = ranked[:, k - 1] - ranked[:, k] > 0.02
+        assert clear.any(), "no token has a clear choice"
+        np.testing.assert_array_equal(np.sort(picks, axis=-1)[clear], rule[clear])
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+    ref_out, ref_dx, ref_grads = _reference_layer(hf, cfg, held, x, upstream, picks)
+
+    x_tt = to_device(x.reshape(shape), requires_grad=True)
+    out = block(x_tt, None)
+    ttml.ops.unary.mean(ttml.ops.binary.mul(out, to_device(upstream.reshape(shape)))).backward(False)
+    assert_relative_error(out.to_numpy().reshape(ref_out.shape), ref_out, LAYER_MAX_ERROR, "layer output")
+    assert_relative_error(device_grad(x_tt).reshape(ref_dx.shape), ref_dx, LAYER_MAX_ERROR, "layer input grad")
+
+    params = dict(block.named_parameters())
+    pairs = {
+        "input_layernorm.weight": "input_layernorm.weight",
+        "post_attention_layernorm.weight": "post_attention_layernorm.weight",
+        "self_attn.o_proj.weight": "self_attn.o_proj.weight",
+    }
+    if moe:
+        pairs["mlp.gate.weight"] = "block_sparse_moe.gate.weight"
+        for ours, theirs in (("w1", "gate_proj"), ("w3", "up_proj"), ("w2", "down_proj")):
+            pairs[f"mlp.shared_experts.{ours}.weight"] = f"block_sparse_moe.shared_experts.{theirs}.weight"
+        for e in sorted(set(picks.reshape(-1).tolist())):
+            for ours, theirs in (("w_gate", "w1"), ("w_up", "w3"), ("w_down", "w2")):
+                pairs[f"mlp.{ours}_{e}"] = f"block_sparse_moe.experts.{e}.{theirs}.weight"
+    else:
+        for ours, theirs in (("w1", "gate_proj"), ("w3", "up_proj"), ("w2", "down_proj")):
+            pairs[f"mlp.{ours}.weight"] = f"mlp.{theirs}.weight"
+    for ours, theirs in pairs.items():
+        want = ref_grads[theirs]
+        assert_relative_error(device_grad(params[ours]).reshape(want.shape), want, LAYER_MAX_ERROR, f"{ours} grad")
 
 
 def _real_config(layers) -> MiniMaxM3Config:
