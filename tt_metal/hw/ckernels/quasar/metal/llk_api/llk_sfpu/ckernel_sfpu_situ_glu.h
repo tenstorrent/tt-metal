@@ -51,10 +51,10 @@ sfpi_inline sfpi::vFloat _situ_glu_reciprocal_(const sfpi::vFloat x) {
             t = x * y1 - 2.0f;
             y = y1 * -t - 0.0f;
         }
-        v_endif;
+        v_endif
     } else {
         v_if(t < 0) { y = y * -t - 0.0f; }
-        v_endif;
+        v_endif
     }
     return y;
 }

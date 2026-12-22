@@ -157,7 +157,7 @@ sfpi_inline sfpi::vFloat _round_even_(sfpi::vFloat v) {
     const sfpi::vInt exp = sfpi::exexp(v);
     tmp += -0x1.p23f;
     v_if(exp < 23) { v = sfpi::copysgn(tmp, v); }
-    v_endif;
+    v_endif
     return v;
 }
 

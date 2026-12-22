@@ -65,7 +65,7 @@ inline void calculate_elu(uint slope) {
         sfpi::vFloat result = alpha * expm1_cw_clamped(x);
 
         v_if(x >= 0.0f) { result = x; }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);

@@ -93,7 +93,7 @@ inline void calculate_logical_not() {
         }
         sfpi::dst_reg[0].mode<layout>() = zero;
         v_if(v == 0) { sfpi::dst_reg[0].mode<layout>() = one; }
-        v_endif;
+        v_endif
         sfpi::dst_reg++;
     }
 }

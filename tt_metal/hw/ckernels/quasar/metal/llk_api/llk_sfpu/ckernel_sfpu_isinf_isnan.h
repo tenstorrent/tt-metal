@@ -121,19 +121,19 @@ inline void _calculate_sfpu_isinf_isnan_() {
 
         if constexpr (operation == SfpuType::isposinf || operation == SfpuType::isneginf) {
             v_if(sfpi::as<sfpi::vInt>(in) == bound_v) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
-            v_endif;
+            v_endif
         } else {
             const sfpi::vInt mag = sfpi::as<sfpi::vInt>(sfpi::setsgn(in, 0 /*sgn*/));
             if constexpr (operation == SfpuType::isinf) {
                 v_if(mag == bound_v) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
-                v_endif;
+                v_endif
             } else if constexpr (operation == SfpuType::isnan) {
                 // Integer order: the NaNs are the bit patterns above +inf.
                 v_if(bound_v < mag) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
-                v_endif;
+                v_endif
             } else {
                 v_if(bound_v >= mag) { sfpi::dst_reg[0].mode(ADDR_MOD_6) = 1.0f; }
-                v_endif;
+                v_endif
             }
         }
     }

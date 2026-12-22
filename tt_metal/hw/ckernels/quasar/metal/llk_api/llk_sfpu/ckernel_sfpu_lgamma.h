@@ -82,7 +82,7 @@ inline void calculate_lgamma_stirling() {
 
         // 1. Reflection for x < 0.5
         v_if(in < 0.5f) { z = 1.0f - in; }
-        v_endif;
+        v_endif
 
         // 2. Stirling base: (z - 0.5) * log(z) - z + log(sqrt(2*pi))
         sfpi::vFloat res = ((z - 0.5f) * _calculate_log_body_no_init_(z) - z + LOG_SQRT_2PI);
@@ -94,7 +94,7 @@ inline void calculate_lgamma_stirling() {
 
         // TODO: use a polynomial bridge here instead
         v_if(in == 1.0f || in == 2.0f) { res = 0.0f; }
-        v_endif;
+        v_endif
 
         // reflection adjustment for inputs < 0.5 are done in calculate_lgamma_adjusted.
 
@@ -153,7 +153,7 @@ inline void calculate_lgamma_adjusted(
 
         // For x < 0.5: lgamma(x) = reflection_adj - lgamma(1-x); otherwise use res_stirling.
         v_if(in < 0.5f) { result = reflection_adj - res_stirling; }
-        v_endif;
+        v_endif
 
         if constexpr (!is_fp32_dest_acc_en) {
             result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
@@ -163,7 +163,7 @@ inline void calculate_lgamma_adjusted(
             v_if(sfpi::exexp(in, sfpi::ExponentMode::Biased) >= 255 && sfpi::exman(in) == 0) {
                 result = std::numeric_limits<float>::infinity();
             }
-            v_endif;
+            v_endif
         }
 
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
@@ -267,7 +267,7 @@ inline void calculate_lgamma_stirling_fp32(
 
         // 1. Reflection for x < 0.5
         v_if(in < 0.5f) { z = 1.0f - in; }
-        v_endif;
+        v_endif
 
         sfpi::vFloat d1 = z - 1.0f;
         sfpi::vFloat d2 = z - 2.0f;
@@ -306,11 +306,11 @@ inline void calculate_lgamma_stirling_fp32(
             sfpi::vFloat correction = PolynomialEvaluator::eval(inv_z2, r0, r1, r2, r3);
             res = res + inv_z * correction;
         }
-        v_endif;
+        v_endif
 
         // Handle boundary case
         v_if(sfpi::abs(z - 0.5f) < 0.01f) { res = LOG_SQRT_PI; }
-        v_endif;
+        v_endif
 
         // reflection adjustment for inputs < 0.5 are done in calculate_lgamma_adjusted.
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = res;
