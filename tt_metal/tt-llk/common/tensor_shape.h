@@ -40,7 +40,7 @@ constexpr std::uint8_t MAX_TILES_IN_HALF_DEST = 8;
  * Example: 32x32 tile = 4 faces of 16x16 (num_faces_r_dim=2, num_faces_c_dim=2)
  * Example: 32x16 tile = 2 faces of 16x16 (num_faces_r_dim=2, num_faces_c_dim=1)
  */
-struct __attribute__((packed)) TensorShape
+struct alignas(4) TensorShape
 {
     std::uint8_t face_r_dim;      ///< Row dimension of each face (valid: 1/2/4/8/16; full face is 16)
     std::uint8_t face_c_dim;      ///< Column dimension of each face (always 16 for HW)
@@ -73,6 +73,7 @@ struct __attribute__((packed)) TensorShape
 };
 
 static_assert(sizeof(TensorShape) == 4, "TensorShape must be 4 bytes");
+static_assert(alignof(TensorShape) == 4, "TensorShape must be 4-byte aligned");
 
 constexpr bool operator==(const TensorShape& lhs, const TensorShape& rhs)
 {
