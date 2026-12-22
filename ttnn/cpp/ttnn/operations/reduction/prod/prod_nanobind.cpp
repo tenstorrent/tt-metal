@@ -30,7 +30,7 @@ void bind_reduction_prod_operation(nb::module_& mod) {
 
             {0} is also overloaded with a niche NC version of this function, with the following definition:
 
-            ``{1}(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor, dims: List[int], memory_config: Optional[ttnn.MemoryConfig] = None) -> ttnn.Tensor``
+            ``{1}(input_tensor: ttnn.Tensor, output_tensor: ttnn.Tensor, dims: List[int], memory_config: Optional[ttnn.MemoryConfig] = None, compute_kernel_config: Optional[ttnn.ComputeKernelConfig] = None, fast_and_approximate_mode: bool = False) -> ttnn.Tensor``
 
             This version allows for a list of :attr:`dims` to be specified instead of a :attr:`dim`, requires an :attr:`output_tensor` tensor, and does not support :attr:`keepdim`.
             It is only intended for use with the NC dimensions (0, 1).
@@ -43,6 +43,8 @@ void bind_reduction_prod_operation(nb::module_& mod) {
                 dims (List[int], optional): Dimensions to perform prod. Defaults to `None`. Mutually exclusive with `dim`.
                 keepdim (bool, optional): keep original dimension size. Defaults to `False`.
                 memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
+                compute_kernel_config (ttnn.ComputeKernelConfig, optional): Compute kernel configuration for the operation. Defaults to `None`, which enables `fp32_dest_acc_en`.
+                fast_and_approximate_mode (bool, optional): `False` (default) multiplies on the SFPU, so the running product is rounded only to the DEST width (float32 with `fp32_dest_acc_en=True`, else bfloat16). `True` uses the faster FPU path, which truncates the running product to TF32 after every factor. FLOAT32 input with `False` requires `fp32_dest_acc_en=True`. On Quasar, `fp32_dest_acc_en=False` is supported only for non-FLOAT32 input with `True`. Defaults to `False`.
 
             Returns:
                 List of ttnn.Tensor: the output tensor.
@@ -89,24 +91,35 @@ void bind_reduction_prod_operation(nb::module_& mod) {
         mod,
         doc.c_str(),
         ttnn::overload_t(
-            nb::overload_cast<const Tensor&, std::optional<int64_t>, bool, const std::optional<MemoryConfig>&>(
-                &ttnn::prod),
+            nb::overload_cast<
+                const Tensor&,
+                std::optional<int64_t>,
+                bool,
+                const std::optional<MemoryConfig>&,
+                const std::optional<DeviceComputeKernelConfig>&,
+                bool>(&ttnn::prod),
             nb::arg("input_tensor"),
             nb::arg("dim") = nb::none(),
             nb::arg("keepdim") = false,
             nb::kw_only(),
-            nb::arg("memory_config") = nb::none()),
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("compute_kernel_config") = nb::none(),
+            nb::arg("fast_and_approximate_mode") = false),
         ttnn::overload_t(
             nb::overload_cast<
                 const Tensor&,
                 const Tensor&,
                 ttsl::SmallVector<int64_t>&,
-                const std::optional<MemoryConfig>&>(&ttnn::prod),
+                const std::optional<MemoryConfig>&,
+                const std::optional<DeviceComputeKernelConfig>&,
+                bool>(&ttnn::prod),
             nb::arg("input_tensor"),
             nb::arg("output_tensor"),
             nb::kw_only(),
             nb::arg("dims"),
-            nb::arg("memory_config") = nb::none()));
+            nb::arg("memory_config") = nb::none(),
+            nb::arg("compute_kernel_config") = nb::none(),
+            nb::arg("fast_and_approximate_mode") = false));
 }
 
 }  // namespace ttnn::operations::reduction::detail

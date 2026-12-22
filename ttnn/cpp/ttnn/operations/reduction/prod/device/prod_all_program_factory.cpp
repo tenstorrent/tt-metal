@@ -3,6 +3,7 @@
 
 #include "prod_all_device_operation.hpp"
 
+#include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 #include <tt-metalium/workload/legacy/host_api.hpp>
@@ -19,10 +20,9 @@ namespace m2 = tt::tt_metal;
 using ttnn::device_operation::ProgramArtifacts;
 
 ProgramArtifacts ProdAllDeviceOperation::ProdAllProgramFactory::create_program_artifacts(
-    const ProdAllParams& /*operation_attributes*/, const ProdAllInputs& tensor_args, Tensor& tensor_return_value) {
+    const ProdAllParams& operation_attributes, const ProdAllInputs& tensor_args, Tensor& tensor_return_value) {
     const auto& input = tensor_args.input.mesh_tensor();
     const auto& output = tensor_return_value.mesh_tensor();
-    const auto arch = tensor_args.input.device()->arch();
 
     // Metal 2.0 named resource handles for the prod_all ProgramSpec.
     const m2::DFBSpecName INPUT_DFB{"input"};    // legacy c_0
@@ -64,21 +64,15 @@ ProgramArtifacts ProdAllDeviceOperation::ProdAllProgramFactory::create_program_a
     // ------------------------------------------------------------------
     // Compute hardware config (Style B — legacy set a Metal ComputeConfigDescriptor directly).
     // ------------------------------------------------------------------
-    constexpr bool fp32_dest_acc_en = true;
-    // On Wormhole B0, HiFi4 must not be combined with fp32_dest_acc_en due to a hardware bug
-    // (see tenstorrent/tt-metal#38306); drop to HiFi3 only on that arch. Other architectures keep HiFi4.
-    const bool needs_wh_fp32_workaround = fp32_dest_acc_en && arch == tt::ARCH::WORMHOLE_B0;
-    const auto math_fidelity = needs_wh_fp32_workaround ? MathFidelity::HiFi3 : MathFidelity::HiFi4;
-
-    m2::ComputeHardwareConfig compute_hw{
-        .fpu_math_fidelity = math_fidelity,
-        .sfpu_precision_mode = Precision::Precise,
-        .enable_32_bit_dest = fp32_dest_acc_en,
-        .double_buffer_dest = true,  // legacy dst_full_sync_en = false -> !false
-    };
-    // Float32 input is unpacked straight to DEST; through SrcA it would lose 13 mantissa bits.
+    const bool use_fpu = operation_attributes.fast_and_approximate_mode;
+    m2::ComputeHardwareConfig compute_hw = ttnn::to_compute_hardware_config(operation_attributes.compute_kernel_config);
+    // The SFPU path unpacks Float32 straight to DEST, since SrcA would drop 13 mantissa bits; the FPU reads SrcA.
     if (in_cb_data_format == DataFormat::Float32) {
-        compute_hw.unpack_modes.insert({INPUT_DFB, UnpackMode::UnpackToDest});
+        compute_hw.unpack_modes.insert({INPUT_DFB, use_fpu ? UnpackMode::UnpackToSrc : UnpackMode::UnpackToDest});
+    }
+    m2::KernelSpec::CompilerOptions::Defines compute_defines;
+    if (use_fpu) {
+        compute_defines.insert({"PROD_FPU", "1"});
     }
 
     // ------------------------------------------------------------------
@@ -110,7 +104,7 @@ ProgramArtifacts ProdAllDeviceOperation::ProdAllProgramFactory::create_program_a
         .unique_id = COMPUTE,
         .source = std::filesystem::path{"ttnn/cpp/ttnn/operations/reduction/prod/device/kernels/compute/prod_all.cpp"},
         // Match the legacy build: ComputeConfig defaults compute kernels to -O3 (Metal 2.0 defaults to -O2).
-        .compiler_options = {.opt_level = KernelBuildOptLevel::O3},
+        .compiler_options = {.defines = compute_defines, .opt_level = KernelBuildOptLevel::O3},
         .dfb_bindings =
             {m2::DFBBinding{
                  .dfb_spec_name = INPUT_DFB, .accessor_name = "in", .endpoint_type = m2::DFBEndpointType::CONSUMER},

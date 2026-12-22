@@ -33,18 +33,28 @@ ttnn::Tensor create_output_tensor(
 }
 
 // output as arg
-ttnn::Tensor prod_(const ttnn::Tensor& input, const ttnn::Tensor& output, const int64_t& dim) {
-    ttnn::prim::prod_nc(input, output, dim);
+ttnn::Tensor prod_(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& output,
+    const int64_t& dim,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
+    ttnn::prim::prod_nc(input, output, dim, compute_kernel_config, fast_and_approximate_mode);
     return output;
 }
 
 // output creation inside
-ttnn::Tensor prod_(const ttnn::Tensor& input, const int64_t& dim, const MemoryConfig& mem_config) {
+ttnn::Tensor prod_(
+    const ttnn::Tensor& input,
+    const int64_t& dim,
+    const MemoryConfig& mem_config,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
     const auto& input_shape = input.padded_shape();
     auto output_shape = compute_output_shape(input_shape, dim);
     auto output = create_output_tensor(input, output_shape, mem_config);
 
-    ttnn::prim::prod_nc(input, output, dim);
+    ttnn::prim::prod_nc(input, output, dim, compute_kernel_config, fast_and_approximate_mode);
     return output;
 }
 
@@ -54,7 +64,9 @@ ttnn::Tensor prod_nc(
     const ttnn::Tensor& input,
     const ttnn::Tensor& output,
     ttsl::SmallVector<int64_t>& dims,
-    const MemoryConfig& output_mem_config) {
+    const MemoryConfig& output_mem_config,
+    const std::optional<ttnn::DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
     TT_FATAL(!dims.empty(), "prod_nc dims should not be empty");
 
     ttsl::SmallVector<int64_t> sorted_dims = dims;
@@ -63,11 +75,12 @@ ttnn::Tensor prod_nc(
     auto temp_input = input;
     for (uint32_t i = dims.size() - 1; i > 0; i--) {
         log_debug(LogTest, "{}:{} dim {}", __func__, __LINE__, sorted_dims[i]);
-        auto temp_output = prod_(temp_input, sorted_dims[i], output_mem_config);
+        auto temp_output =
+            prod_(temp_input, sorted_dims[i], output_mem_config, compute_kernel_config, fast_and_approximate_mode);
         temp_input = temp_output;
     }
     log_debug(LogTest, "{}:{} dim {}", __func__, __LINE__, sorted_dims.front());
-    prod_(temp_input, output, sorted_dims.front());
+    prod_(temp_input, output, sorted_dims.front(), compute_kernel_config, fast_and_approximate_mode);
     return output;
 }
 

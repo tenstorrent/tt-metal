@@ -43,6 +43,11 @@ struct ProdNcDeviceOperation {
         const operation_attributes_t& operation_attributes, const tensor_args_t&);
 };
 
-ttnn::Tensor prod_nc(const ttnn::Tensor& input, const ttnn::Tensor& output, int64_t dim);
+ttnn::Tensor prod_nc(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& output,
+    int64_t dim,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config = std::nullopt,
+    bool fast_and_approximate_mode = false);
 
 }  // namespace ttnn::prim

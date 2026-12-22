@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "prod_nc_device_operation.hpp"
+#include "prod_compute_config.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operations/reduction/reduce_op_validation.hpp"
 
@@ -44,6 +45,7 @@ void ProdNcDeviceOperation::validate_on_program_cache_miss(
         "Error - prod requires input and output dtypes to match, got input: {} vs output: {}.",
         input.dtype(),
         output.dtype());
+    validate_prod_numerics(input, args.compute_kernel_config, args.fast_and_approximate_mode);
 
     const auto& out_memory_config = output.memory_config();
     ReduceOpDeviceGridValidationOptions prod_nc_grid_opts;
@@ -65,10 +67,18 @@ ProdNcDeviceOperation::tensor_return_value_t ProdNcDeviceOperation::create_outpu
     return tensor_args.output;
 }
 
-ttnn::Tensor prod_nc(const ttnn::Tensor& input, const ttnn::Tensor& output, int64_t dim) {
+ttnn::Tensor prod_nc(
+    const ttnn::Tensor& input,
+    const ttnn::Tensor& output,
+    int64_t dim,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
     using OperationType = ProdNcDeviceOperation;
     return ttnn::device_operation::launch<OperationType>(
-        OperationType::operation_attributes_t{.dim = dim},
+        OperationType::operation_attributes_t{
+            .dim = dim,
+            .compute_kernel_config = prod_compute_kernel_config(input.device()->arch(), compute_kernel_config),
+            .fast_and_approximate_mode = fast_and_approximate_mode},
         OperationType::tensor_args_t{.input = input, .output = output});
 }
 

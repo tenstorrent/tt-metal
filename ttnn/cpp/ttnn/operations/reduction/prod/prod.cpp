@@ -21,7 +21,11 @@
 
 namespace ttnn::operations::reduction {
 
-inline Tensor compute_prod_all(const Tensor& input_a, const MemoryConfig& output_mem_config) {
+inline Tensor compute_prod_all(
+    const Tensor& input_a,
+    const MemoryConfig& output_mem_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
     auto formatted_input_tensor = input_a;
     if (formatted_input_tensor.layout() != Layout::TILE) {
         auto a_pad_shape = ttnn::operations::data_movement::pad_to_tile_shape(input_a.padded_shape());
@@ -29,10 +33,16 @@ inline Tensor compute_prod_all(const Tensor& input_a, const MemoryConfig& output
             ttnn::tilize_with_val_padding(input_a, a_pad_shape, PadValue(1.0f), input_a.memory_config());
     }
 
-    return tt::operations::primary::prod_all(formatted_input_tensor, output_mem_config);
+    return tt::operations::primary::prod_all(
+        formatted_input_tensor, output_mem_config, compute_kernel_config, fast_and_approximate_mode);
 }
 
-inline Tensor compute_prod_nc(const Tensor& temp, int64_t dim, const MemoryConfig& output_mem_config) {
+inline Tensor compute_prod_nc(
+    const Tensor& temp,
+    int64_t dim,
+    const MemoryConfig& output_mem_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
     // layout conversion
     auto formatted_input_tensor = temp;
     if (formatted_input_tensor.layout() == Layout::ROW_MAJOR) {
@@ -60,14 +70,18 @@ inline Tensor compute_prod_nc(const Tensor& temp, int64_t dim, const MemoryConfi
             *ttnn_device,
             output_mem_config),
         dimension,
-        output_mem_config);
+        output_mem_config,
+        compute_kernel_config,
+        fast_and_approximate_mode);
 }
 
 Tensor prod_impl(
     const Tensor& input_a,
     const std::optional<int64_t> dim,
     const bool keepdim,
-    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
     ttnn::prim::validate_reduce_op_default_tile(input_a, "ttnn.prod", "the input");
     auto output_mem_config = memory_config.value_or(input_a.memory_config());
     const Tensor input_a_padded =
@@ -103,7 +117,8 @@ Tensor prod_impl(
     // Note that validation of the dim parameter above guarantees that, when dim is provided,
     // it is the single valid dimension (0 or -1 for rank 1).
     if (!dim.has_value() || old_rank == 1) {
-        Tensor result = compute_prod_all(input_a_padded, output_mem_config);
+        Tensor result =
+            compute_prod_all(input_a_padded, output_mem_config, compute_kernel_config, fast_and_approximate_mode);
         if (keepdim) {
             // Reshape to have all dimensions (as many as the input rank) set to 1.
             ttsl::SmallVector<uint32_t> output_shape(old_rank, 1);
@@ -146,7 +161,8 @@ Tensor prod_impl(
         // Dim0 grows to include the rest of the dimensions, and our "third last" dim moves into dim1, which is our 4D
         // reduction dim
         auto input_tensor_4d = data_movement::squeeze_from_ND_to_4D(permuted);
-        Tensor result = compute_prod_nc(input_tensor_4d, /*dim=*/1, output_mem_config);
+        Tensor result = compute_prod_nc(
+            input_tensor_4d, /*dim=*/1, output_mem_config, compute_kernel_config, fast_and_approximate_mode);
 
         // Unsqueeze dim0 to restore the original tensor rank
         ttnn::Shape output_shape = ttnn::Shape(input_shape);
@@ -182,7 +198,7 @@ Tensor prod_impl(
         ttsl::SmallVector<int64_t> permute_dims = {3, 0, 1, 2};
         temp = ttnn::permute(input_tensor_4d, permute_dims, output_mem_config);
     }
-    Tensor result = compute_prod_nc(temp, dim_4d, output_mem_config);
+    Tensor result = compute_prod_nc(temp, dim_4d, output_mem_config, compute_kernel_config, fast_and_approximate_mode);
     // Permute and unpad result for dim 2,3. Don't need to process dim 0,1.
     auto step = ttsl::SmallVector<uint32_t>({1, 1, 1, 1});
     if (dim_4d == 0 || dim_4d == 1 || dim_4d == -4 || dim_4d == -3) {
@@ -215,7 +231,9 @@ Tensor prod_nc_impl(
     const Tensor& input,
     const Tensor& output,
     ttsl::SmallVector<int64_t>& dims,
-    const std::optional<MemoryConfig>& memory_config) {
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
     ttnn::prim::validate_reduce_op_default_tile(input, "ttnn.prod", "the input");
     if (!dims.empty()) {
         ttnn::prim::validate_reduce_op_default_tile(output, "ttnn.prod", "the output");
@@ -224,9 +242,10 @@ Tensor prod_nc_impl(
     const Tensor input_padded = input.layout() == Layout::TILE ? ttnn::fill_implicit_tile_padding(input, 1.0f) : input;
 
     if (dims.empty()) {
-        return compute_prod_all(input_padded, mem_cfg);
+        return compute_prod_all(input_padded, mem_cfg, compute_kernel_config, fast_and_approximate_mode);
     }
-    return tt::operations::primary::prod_nc(input_padded, output, dims, mem_cfg);
+    return tt::operations::primary::prod_nc(
+        input_padded, output, dims, mem_cfg, compute_kernel_config, fast_and_approximate_mode);
 }
 
 }  // namespace ttnn::operations::reduction
@@ -234,8 +253,14 @@ Tensor prod_nc_impl(
 namespace ttnn {
 
 Tensor prod(
-    const Tensor& input, std::optional<int64_t> dim, bool keepdim, const std::optional<MemoryConfig>& memory_config) {
-    Tensor result = operations::reduction::prod_impl(input, dim, keepdim, memory_config);
+    const Tensor& input,
+    std::optional<int64_t> dim,
+    bool keepdim,
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
+    Tensor result = operations::reduction::prod_impl(
+        input, dim, keepdim, memory_config, compute_kernel_config, fast_and_approximate_mode);
     // Block-float is computed in FLOAT32; return the result in the input dtype to match it
     if ((input.dtype() == tt::tt_metal::DataType::BFLOAT8_B || input.dtype() == tt::tt_metal::DataType::BFLOAT4_B) &&
         result.dtype() != input.dtype()) {
@@ -248,8 +273,11 @@ Tensor prod(
     const Tensor& input,
     const Tensor& output,
     ttsl::SmallVector<int64_t>& dims,
-    const std::optional<MemoryConfig>& memory_config) {
-    return operations::reduction::prod_nc_impl(input, output, dims, memory_config);
+    const std::optional<MemoryConfig>& memory_config,
+    const std::optional<DeviceComputeKernelConfig>& compute_kernel_config,
+    bool fast_and_approximate_mode) {
+    return operations::reduction::prod_nc_impl(
+        input, output, dims, memory_config, compute_kernel_config, fast_and_approximate_mode);
 }
 
 }  // namespace ttnn

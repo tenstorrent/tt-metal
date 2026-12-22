@@ -73,7 +73,7 @@ def test_prod_dims(input_shape, dims, npu_dtype, device):
     for dim in dims:
         output_shape[dim] = 1
 
-    (tt_input, tt_output, torch_input) = get_tensors(input_shape, output_shape, device, npu_dtype)
+    tt_input, tt_output, torch_input = get_tensors(input_shape, output_shape, device, npu_dtype)
 
     torch_output = torch.prod(torch_input, dims[0], True)
 
@@ -138,3 +138,100 @@ def test_prod_dim_accuracy(dim, num_factors, npu_dtype, device):
     logger.info(f"dim={dim} num_factors={num_factors} {npu_dtype}: max relative error {rel_error}")
     bound = DIM_ACCURACY_REL_BOUND[npu_dtype]
     assert rel_error <= bound, f"max relative error {rel_error} exceeds {bound}"
+
+
+def _quasar_rejects(npu_dtype, fast_and_approximate_mode, fp32_dest_acc_en):
+    return not fp32_dest_acc_en and (npu_dtype == ttnn.float32 or not fast_and_approximate_mode)
+
+
+def _prod_compute_kernel_config(device, fp32_dest_acc_en):
+    # prod's default config with only fp32_dest_acc_en changed.
+    return ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=(
+            ttnn.MathFidelity.HiFi3 if device.arch() == ttnn.device.Arch.WORMHOLE_B0 else ttnn.MathFidelity.HiFi4
+        ),
+        math_approx_mode=False,
+        fp32_dest_acc_en=fp32_dest_acc_en,
+    )
+
+
+@pytest.mark.parametrize(
+    "npu_dtype, fast_and_approximate_mode, fp32_dest_acc_en",
+    (
+        (ttnn.float32, False, True),
+        (ttnn.float32, True, True),
+        (ttnn.float32, True, False),
+        (ttnn.bfloat16, False, True),
+        (ttnn.bfloat16, False, False),
+        (ttnn.bfloat16, True, True),
+        (ttnn.bfloat16, True, False),
+    ),
+    ids=[
+        "float32-sfpu",
+        "float32-fpu",
+        "float32-fpu-dest16",
+        "bfloat16-sfpu",
+        "bfloat16-sfpu-dest16",
+        "bfloat16-fpu",
+        "bfloat16-fpu-dest16",
+    ],
+)
+@pytest.mark.parametrize("dim", (None, 0, -1), ids=["all", "dim0", "dim-1"])
+def test_prod_compute_paths_exact(dim, npu_dtype, fast_and_approximate_mode, fp32_dest_acc_en, device):
+    if device.arch() == ttnn.device.Arch.QUASAR and _quasar_rejects(
+        npu_dtype, fast_and_approximate_mode, fp32_dest_acc_en
+    ):
+        pytest.skip("rejected on Quasar, see test_prod_quasar_requires_fp32_dest")
+    # Factors of 0.5, 1 and 2 multiply exactly on every path, so any mismatch is a wrong product.
+    torch.manual_seed(0)
+    shape = [8, 1, TILE_HEIGHT, TILE_WIDTH] if dim == 0 else [1, 1, TILE_HEIGHT, 2 * TILE_WIDTH]
+    torch_input = torch.ones(shape)
+    flat = torch_input.view(-1)
+    num_set = 16 if dim is None else flat.numel() // 2
+    flat[torch.randperm(flat.numel())[:num_set]] = torch.tensor([0.5, 2.0])[torch.randint(0, 2, (num_set,))]
+    golden = torch.prod(torch_input) if dim is None else torch.prod(torch_input, dim=dim)
+
+    tt_input = ttnn.from_torch(torch_input, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.prod(
+        tt_input,
+        dim=dim,
+        compute_kernel_config=_prod_compute_kernel_config(device, fp32_dest_acc_en),
+        fast_and_approximate_mode=fast_and_approximate_mode,
+    )
+    torch_output = ttnn.to_torch(out).to(torch.float32).reshape(golden.shape)
+    assert torch.equal(torch_output, golden), f"{(torch_output != golden).sum().item()} products differ"
+
+
+@pytest.mark.parametrize("dim", (None, 0), ids=["all", "dim0"])
+def test_prod_float32_sfpu_requires_fp32_dest(dim, device, expect_error):
+    tt_input = ttnn.from_torch(
+        torch.ones([2, 1, TILE_HEIGHT, TILE_WIDTH]), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "needs fp32_dest_acc_en=True"):
+        ttnn.prod(
+            tt_input,
+            dim=dim,
+            compute_kernel_config=_prod_compute_kernel_config(device, fp32_dest_acc_en=False),
+            fast_and_approximate_mode=False,
+        )
+
+
+@pytest.mark.parametrize(
+    "npu_dtype, fast_and_approximate_mode",
+    ((ttnn.float32, True), (ttnn.bfloat16, False)),
+    ids=["float32-fpu-dest16", "bfloat16-sfpu-dest16"],
+)
+def test_prod_quasar_requires_fp32_dest(npu_dtype, fast_and_approximate_mode, device, expect_error):
+    if device.arch() != ttnn.device.Arch.QUASAR:
+        pytest.skip("Quasar only")
+    tt_input = ttnn.from_torch(
+        torch.ones([2, 1, TILE_HEIGHT, TILE_WIDTH]), dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device
+    )
+    with expect_error(RuntimeError, "on Quasar needs fp32_dest_acc_en=True"):
+        ttnn.prod(
+            tt_input,
+            dim=0,
+            compute_kernel_config=_prod_compute_kernel_config(device, fp32_dest_acc_en=False),
+            fast_and_approximate_mode=fast_and_approximate_mode,
+        )

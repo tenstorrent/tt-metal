@@ -299,12 +299,19 @@ Tensor prod_result_computation_WH_B0(
     const MemoryConfig& output_mem_config = MemoryConfig{}) {
     auto output_buffer = std::vector<T>(tt::constants::TILE_HW);
     auto input_cpu_tensor = input_tensor.cpu();
-    ttsl::Span<const float> input_buffer = tt::tt_metal::host_buffer::get_as<float>(input_cpu_tensor);
     const ttnn::Shape input_tensor_strides = input_tensor.strides();
     // Multiply in double and round to T once.
     double result = 1.0;
-    for (int i = 0; i < tt::constants::TILE_HW; ++i) {
-        result *= input_buffer[i];
+    if (input_tensor.dtype() == DataType::BFLOAT16) {
+        ttsl::Span<const bfloat16> input_buffer = tt::tt_metal::host_buffer::get_as<bfloat16>(input_cpu_tensor);
+        for (int i = 0; i < tt::constants::TILE_HW; ++i) {
+            result *= static_cast<float>(input_buffer[i]);
+        }
+    } else {
+        ttsl::Span<const float> input_buffer = tt::tt_metal::host_buffer::get_as<float>(input_cpu_tensor);
+        for (int i = 0; i < tt::constants::TILE_HW; ++i) {
+            result *= input_buffer[i];
+        }
     }
     output_buffer[0] = static_cast<T>(result);
     auto output = Tensor(
