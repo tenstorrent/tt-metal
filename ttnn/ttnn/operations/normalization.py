@@ -122,16 +122,15 @@ def _golden_function(
 ):
     import torch
 
+    output_dtype = input_tensor.dtype
     if residual_input_tensor is not None:
         input_tensor = input_tensor + residual_input_tensor
 
-    variance = input_tensor.to(torch.float32).pow(2).mean(-1, keepdim=True)
-    input_tensor = input_tensor * torch.rsqrt(variance + epsilon)
+    input_tensor = input_tensor.to(torch.float32)
+    variance = input_tensor.pow(2).mean(-1, keepdim=True)
+    normalized = input_tensor * torch.rsqrt(variance + epsilon)
 
-    if weight is not None and weight.dtype in [torch.float16, torch.bfloat16]:
-        input_tensor = input_tensor.to(weight.dtype)
-
-    return _apply_affine(input_tensor, weight, bias)
+    return _apply_affine(normalized, weight, bias).to(output_dtype)
 
 
 ttnn.attach_golden_function(ttnn.rms_norm, golden_function=_golden_function)
