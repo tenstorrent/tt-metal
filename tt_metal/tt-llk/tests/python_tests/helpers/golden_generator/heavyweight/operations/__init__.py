@@ -63,7 +63,8 @@ from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
 from .pipelines.sfpu_reshuffle_rows import ReshuffleRows
 from .pipelines.sfpu_topk import INDEX_FORMAT as TOPK_INDEX_FORMAT
-from .pipelines.sfpu_topk import TopKGolden, TopKStage
+from .pipelines.sfpu_topk import XL_INDEX_FORMAT as TOPK_XL_INDEX_FORMAT
+from .pipelines.sfpu_topk import TopKGolden, TopKStage, TopKXLGolden, xl_tiles_per_chunk
 from .pipelines.sfpu_unary import (
     Abs,
     Clamp,
@@ -95,6 +96,7 @@ from .specs import (
     ReduceSpec,
     SfpuSpec,
     TopKSpec,
+    TopKXLSpec,
 )
 
 __all__ = [
@@ -112,6 +114,7 @@ __all__ = [
     "ReduceSpec",
     "SfpuSpec",
     "TopKSpec",
+    "TopKXLSpec",
     "profile_for",
     "Add",
     "Addcdiv",
@@ -152,8 +155,11 @@ __all__ = [
     "EmaChain",
     "ReshuffleRows",
     "TOPK_INDEX_FORMAT",
+    "TOPK_XL_INDEX_FORMAT",
     "TopKGolden",
     "TopKStage",
+    "TopKXLGolden",
+    "xl_tiles_per_chunk",
     "Abs",
     "Clamp",
     "Dropout",

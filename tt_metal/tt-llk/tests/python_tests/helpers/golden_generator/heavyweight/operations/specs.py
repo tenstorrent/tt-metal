@@ -45,6 +45,7 @@ class Op(Enum):
     Reduce = auto()
     Sfpu = auto()
     TopK = auto()
+    TopKXL = auto()
 
 
 @dataclass(frozen=True)
@@ -189,6 +190,19 @@ class TopKSpec:
         return pipeline(self.k, self.sort_direction, self.stage, arch=arch)
 
 
+@dataclass(frozen=True)
+class TopKXLSpec:
+    """``Op.TopKXL``. `k` is the kernel's ``TOPK_XL_K``. `stage` picks the
+    region a run packs, the values or their positions in the row."""
+
+    k: int
+    stage: TopKStage
+    OP: ClassVar[Op] = Op.TopKXL
+
+    def build(self, pipeline: type, arch: "ArchProfile") -> "Golden":
+        return pipeline(self.k, self.stage, arch=arch)
+
+
 #: One spec per operation, naming its arguments with their types.
 OP_SPECS = (
     DataCopySpec,
@@ -198,6 +212,7 @@ OP_SPECS = (
     ReduceSpec,
     SfpuSpec,
     TopKSpec,
+    TopKXLSpec,
 )
 
 OpSpec = Union[
@@ -208,6 +223,7 @@ OpSpec = Union[
     ReduceSpec,
     SfpuSpec,
     TopKSpec,
+    TopKXLSpec,
 ]
 
 
@@ -222,4 +238,5 @@ __all__ = [
     "ReduceSpec",
     "SfpuSpec",
     "TopKSpec",
+    "TopKXLSpec",
 ]

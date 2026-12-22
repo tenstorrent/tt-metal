@@ -17,7 +17,15 @@ The fused words between a stamp and a split are key-encoded on Quasar (two's com
 import pytest
 import torch
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.golden_generators import TopKXLGolden, get_golden_generator
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    TOPK_XL_INDEX_FORMAT,
+    FoldLayout,
+    SfpuModel,
+    TopKStage,
+    TopKXLSpec,
+    get_golden,
+)
 from helpers.llk_params import (
     DestAccumulation,
     DestSync,
@@ -30,6 +38,7 @@ from helpers.llk_params import (
 from helpers.param_config import parametrize
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     DEST_SYNC,
     LOOP_FACTOR,
@@ -229,26 +238,53 @@ def _build_input(K, num_chunks, tail_elements, num_rows, mode, chunk_ascending=N
     chunk * K + offset reads its value directly. With `chunk_ascending` (presorted stimulus) each chunk is placed
     already sorted in that chunk's direction.
     """
-    tiles_per_seq = _tiles_per_sequence(K)
     search_len = (num_chunks - 1) * K + tail_elements
-    total_input_tiles = num_rows * num_chunks * tiles_per_seq
-
-    src = torch.full(
-        (total_input_tiles * ELEMENTS_PER_TILE,), float("-inf"), dtype=torch.float32
-    )
     rows = torch.full((num_rows, num_chunks * K), float("-inf"), dtype=torch.float32)
 
     for r in range(num_rows):
         rows[r, :search_len] = _make_row(search_len, r, mode)
-        for c in range(num_chunks):
-            chunk = rows[r, c * K : (c + 1) * K]
-            if chunk_ascending is not None:
-                chunk = _presort(chunk, K, chunk_ascending(c))
-                rows[r, c * K : (c + 1) * K] = chunk
-            unit_start = ((r * num_chunks + c) * tiles_per_seq) * ELEMENTS_PER_TILE
-            src[unit_start : unit_start + K] = chunk
+        if chunk_ascending is not None:
+            for c in range(num_chunks):
+                chunk = rows[r, c * K : (c + 1) * K]
+                rows[r, c * K : (c + 1) * K] = _presort(chunk, K, chunk_ascending(c))
 
-    return src.to(torch.bfloat16), rows
+    return _l1_image(rows, K), rows
+
+
+def _l1_image(rows, K):
+    """The flat bf16 buffer the kernel reads: each chunk of each row in its own run of tiles, -inf past K."""
+    num_rows, row_len = rows.shape
+    chunks = rows.reshape(num_rows * (row_len // K), K)
+    padding = _tiles_per_sequence(K) * ELEMENTS_PER_TILE - K
+    padded = torch.nn.functional.pad(chunks, (0, padding), value=float("-inf"))
+    return padded.flatten().to(torch.bfloat16)
+
+
+def topk_xl_golden(rows, K):
+    """
+    The heavyweight golden's top-K of every row, run on the L1 buffer the kernel reads. Returns
+    (indices, values), each [num_rows, K], best first.
+    """
+    num_rows, row_len = rows.shape
+    region = _tiles_per_sequence(K) * ELEMENTS_PER_TILE
+    regions = {}
+    for stage, out_format in (
+        (TopKStage.VALUES, DataFormat.Float32),
+        (TopKStage.INDICES, TOPK_XL_INDEX_FORMAT),
+    ):
+        regions[stage] = (
+            get_golden(TopKXLSpec(K, stage), QUASAR)
+            .run(
+                [_l1_image(rows, K)],
+                VALUE_FORMAT,
+                out_format,
+                layout=FoldLayout(row_len // K),
+                dest_acc=DestAccumulation.Yes,
+                sfpu_model=SfpuModel.Simplified,
+            )
+            .reshape(num_rows, region)[:, :K]
+        )
+    return regions[TopKStage.INDICES].to(torch.int64), regions[TopKStage.VALUES]
 
 
 def _variant_kwargs(
@@ -377,6 +413,7 @@ def _run_test_topk(
     K, compare_index_set=True, index_offset=0, flushes_subnormals=False, **kwargs
 ):
     """Build, run and check a variant that reports a flat index."""
+    skip_if_direct_golden_unsupported("the heavyweight topk_xl golden")
     words, rows = _run(K, **kwargs)
     _check(
         words,
@@ -433,8 +470,7 @@ def _check(words, K, rows, compare_index_set, index_offset=0, flushes_subnormals
     subnormal to zero (as on Blackhole), so a subnormal input may come back as 0.0 alongside its exact index.
     """
     num_rows = rows.shape[0]
-    gold_indices = get_golden_generator(TopKXLGolden)(rows, K)
-    gold_values = rows.gather(1, gold_indices)
+    gold_indices, gold_values = topk_xl_golden(rows, K)
 
     for r, (hw_idx, hw_val) in enumerate(_extract_hw_topk(words, K, num_rows)):
         assert (
@@ -708,6 +744,7 @@ def test_topk_xl_rebuild_ascending(K, fused, presorted):
     rebuild(ascending=true) against the descending run: the same top-K, each lane holding the same rank counted from
     the opposite end. fused=False is the unfused (classic) rebuild, fused=True the fused rebuild (fused_e2e).
     """
+    skip_if_direct_golden_unsupported("the heavyweight topk_xl golden")
     kwargs = dict(num_chunks=2, fused_e2e=fused, presorted=presorted)
     desc_cfg, rows = _variant(K, sort_direction=TopKSortDirection.Descending, **kwargs)
     asc_cfg, _ = _variant(K, sort_direction=TopKSortDirection.Ascending, **kwargs)
