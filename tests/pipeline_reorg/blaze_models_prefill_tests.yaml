@@ -1025,6 +1025,7 @@
 # bound covers a cold JIT; it is the shield team's first bh_sc1 leg (120 min budget, none used before).
 # On one Blackhole Galaxy, six transfer cases and the traced writer took ~26 s on 8x4 and ~24 s on 4x4
 # including mesh setup. The previous five cases took ~110 s per mesh. JIT and mesh reuse affect the total.
+# Add 15 min for the PP2 and PP8 split comparisons. PP2 alone took 320 s on one Galaxy at 5438751fad9.
 - name: "(GLM-5.4-744B) damp gate, two-bank attention, loop, stage placement and loop handoff accuracy 5k"
   fabric_profile: torus_xy
   cmd: |
@@ -1033,7 +1034,7 @@
     # everything it depends on (stack_floor.stack_reference_streams). CI only reads it: a miss or a missing
     # directory computes the reference and writes nothing.
     export TT_GLM54_STACK_REF_CACHE=/mnt/models/deepseek-prefill-cache/glm54_stack_ref_cache
-    timeout -k 2m 40m mpirun --bind-to none --pernode --tag-output bash -lc '
+    timeout -k 2m 55m mpirun --bind-to none --pernode --tag-output bash -lc '
       export OMP_NUM_THREADS=$(nproc)
       python3 -m pytest \
           "models/demos/deepseek_v3_d_p/tests/glm54/test_glm54_damp_gate.py::test_glm54_damp_gate_matches_reference[blackhole-torus-xy-8x4-scalar]" \
@@ -1067,7 +1068,7 @@
   test_group: module
   skus:
     bh_sc1:
-      timeout: 45
+      timeout: 60
       tier: 2
       release_ready: false
   owner_id: U0AC4LTJH1P # Jaksa Jovicic
@@ -1594,6 +1595,33 @@
       tier: 1
       release_ready: false
   owner_id: U04S2UV6L8N # Sofija Jovic
+  team: shield
+  budget_type: demo
+  sp_config: sc1
+
+
+# GLM-5.4 physical layer owners. One 1,044,480-token request, one slot, two opposing 4x4 stages.
+# Gate on a complete measurement, finite terminal output and all 110 completions per chunk.
+# There is no calibrated TPS threshold for this placement.
+- name: "(GLM-5.4-744B) loop visits on two tray halves, 1M@2560, SC1"
+  cmd: |
+    set -euo pipefail
+    export TT_METAL_HOME="${TT_METAL_HOME:-/home/user/tt-metal}"
+    if [ ! -f "${TT_METAL_HOME}/ttnn/ttnn/distributed/ttrun.py" ]; then
+      cp -rn /ci/tt-metal/. "${TT_METAL_HOME}/"
+    fi
+    cd "${TT_METAL_HOME}"
+    export PREFILL_INFLIGHT_DEPTH=2
+    exec bash models/demos/common/prefill/runners/ci/run_multirank_pcc.sh glm54 sc1_4x4
+  test_type: prefill_runner_perf
+  test_tags: [glm_5_4, runner, mtp, glm54_pp2]
+  test_group: disagg_prefill
+  skus:
+    bh_sc1:
+      timeout: 35
+      tier: 2
+      release_ready: false
+  owner_id: U04S2UV6L8N
   team: shield
   budget_type: demo
   sp_config: sc1
