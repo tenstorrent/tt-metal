@@ -80,8 +80,9 @@ POOL_TYPES = [ReducePool.Max, ReducePool.Sum, ReducePool.Average]
 
 @dataclass
 class REDUCE_TILE_BANK_ON(TemplateParameter):
-    """Compile-time opt-in to the LLK's tile-bank Row and Column SUM/AVG path (32-bit Dest, HiFi3/HiFi4), as the llk_api inits take it.
-    Fieldless, so it adds no perf CSV column."""
+    """Compile-time opt-in to the LLK's tile-bank Row and Column SUM/AVG path (32-bit Dest, HiFi3/HiFi4), as the llk_api inits take it,
+    and to the isolate stand-in of the Row Max one-bank path. Fieldless, so it adds no perf CSV column.
+    """
 
     def convert_to_cpp(self) -> str:
         return "constexpr bool REDUCE_TILE_BANK = true;"
@@ -147,7 +148,8 @@ def reduce_tile_bank(
     the Column table gate is decided here). With the tile dimensions a compile axis (perf ids) only a full 32x32 tile takes it, so a
     partial-tile build is the per-face build; with the tile dimensions a runtime axis (functional ids) the build serves every tile shape
     and the LLK falls back to one bank per face at run time. Column SUM/AVG also needs a low-mantissa format in the table, as the llk_api
-    does (the kernel then decides the one-phase fallback at run time)."""
+    does (the kernel then decides the one-phase fallback at run time). Row Max takes its one-bank path for every format and Dest mode, so
+    it follows the tile shape only."""
     eligible = (
         dest_acc == DestAccumulation.Yes
         and reduce_dim in (ReduceDimension.Row, ReduceDimension.Column)
@@ -161,7 +163,8 @@ def reduce_tile_bank(
     ):
         return REDUCE_TILE_BANK_OFF()
     full_tile = tile_shape.total_num_faces() == 4 and tile_shape.face_r_dim == 16
-    if eligible and (full_tile or not full_tile_only):
+    row_max = reduce_dim == ReduceDimension.Row and pool_type == ReducePool.Max
+    if (eligible or row_max) and (full_tile or not full_tile_only):
         return REDUCE_TILE_BANK_ON()
     return REDUCE_TILE_BANK_OFF()
 
@@ -549,9 +552,10 @@ def test_reduce_quasar(
             full_tile_only=is_perf,
         )
     )
-    # A full tile in a tile-bank build takes the tile-bank path (the other tile shapes fall back to one bank per face)
+    # A full tile in a SUM/AVG tile-bank build takes the tile-bank path (the other tile shapes fall back to one bank per face)
     on_tile_bank_path = (
         isinstance(tile_bank_template, REDUCE_TILE_BANK_ON)
+        and pool_type != ReducePool.Max
         and tile_shape.total_num_faces() == 4
         and tile_shape.face_r_dim == 16
     )
