@@ -195,6 +195,7 @@ from .policy import (
     refine_sound,
     refine_sound_listed,
     refine_steps,
+    request_sigmas,
     sampler,
     served_canvases,
     served_envelope,
@@ -3461,6 +3462,9 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             return scheduler, audio_scheduler
         scheduler.set_timesteps(num_inference_steps)
         audio_scheduler.set_timesteps(num_inference_steps)
+        grid = request_sigmas(os.environ, scheduler.num_inference_steps)
+        if grid is not None:
+            scheduler.set_timesteps(sigmas=grid)
         return scheduler, audio_scheduler
 
     def _step_endpoints(

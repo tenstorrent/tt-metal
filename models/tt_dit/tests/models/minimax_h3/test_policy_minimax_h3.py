@@ -972,6 +972,20 @@ def test_refine_denoise_is_the_cards_unless_the_switch_names_one_on_the_quadrati
             policy.refine_denoise({policy.REFINE_DENOISE_ENV: raw})
 
 
+def test_request_sigmas_are_the_given_falling_grid_or_none(expect_error):
+    from ....pipelines.minimax_h3.scheduler import MiniMaxH3Scheduler
+
+    assert policy.request_sigmas({}, 3) is None
+    grid = policy.request_sigmas({policy.SIGMAS_ENV: "1,0.923,0.632"}, 3)
+    assert grid == [1.0, 0.923, 0.632, 0.0]
+    sched = MiniMaxH3Scheduler(shift=12.0)
+    sched.set_timesteps(sigmas=grid)
+    assert sched.num_inference_steps == 3 and sched.sigmas.tolist() == pytest.approx(grid)
+    for raw in ("1,0.9", "1,0.9,0.5,0.2", "1,0.6,0.8", "1.1,0.9,0.5", "1,0.9,0", "1,x,0.5", "1,0.9,0.9"):
+        with expect_error(ValueError, "MINIMAX_H3_SIGMAS"):
+            policy.request_sigmas({policy.SIGMAS_ENV: raw}, 3)
+
+
 def test_first_latent_hold_is_per_request_and_off_by_default():
     """`MINIMAX_H3_FIRST_LATENT_HOLD=1` adds `first_hold` after a start image, within the arena."""
     on = {policy.FIRST_LATENT_HOLD_ENV: "1"}

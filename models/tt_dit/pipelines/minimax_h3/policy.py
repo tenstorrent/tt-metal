@@ -775,6 +775,29 @@ def refine_denoise(env: Mapping[str, str]) -> float:
     return denoise
 
 
+#: `MINIMAX_H3_SIGMAS=s1,s2,...`: a request's video sigmas, one per forward of its schedule from the top (terminal 0
+#: added), used as given: no shift. Read per request. On a two-pass job they are its low-res stage's; the refine pass
+#: keeps `refine_sigmas`. The 3 + 1 Fast job's shifted grid ends its stage with a jump to clean from 0.857, where the
+#: 8 + 3 job's leaves from 0.632, and the clip comes out soft. Unset: the shifted linear grid, as before.
+SIGMAS_ENV = "MINIMAX_H3_SIGMAS"
+
+
+def request_sigmas(env: Mapping[str, str], forwards: int) -> list[float] | None:
+    """The video sigmas `MINIMAX_H3_SIGMAS` gives a schedule of `forwards`, terminal 0 included, or None."""
+    raw = env.get(SIGMAS_ENV)
+    if not raw:
+        return None
+    try:
+        sigmas = [float(x) for x in raw.split(",")]
+    except ValueError:
+        sigmas = []
+    if len(sigmas) != forwards or not (
+        sigmas and sigmas[0] <= 1.0 and all(a > b for a, b in zip(sigmas, [*sigmas[1:], 0.0]))
+    ):
+        raise ValueError(f"{SIGMAS_ENV} is {forwards} falling sigmas in (0, 1], got {raw!r}")
+    return [*sigmas, 0.0]
+
+
 #: `MINIMAX_H3_REFINE_COLOR=const` has the refine pass keep the clip's colour: the pass's own first latent frame
 #: stays, and every later one moves, per channel, by one amount, the mean of what would put each back where it
 #: stood against the first before the pass. `off` leaves the pass's rows alone. Unset, `REFINE_COLOR_CONST` picks.
