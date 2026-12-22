@@ -39,7 +39,7 @@ that runs them.
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
 | `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once, as `SfpuReduce` and `SfpuMaxPoolWithIndices` do. `TileOp` and `SrcsTileOp` are the shapes of a one-tile op on Dest and on SrcS, so an op in its own module plugs in without this one importing it |
-| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp` and `Negative` |
+| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, and the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu` and `Clamp` |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
@@ -1039,6 +1039,26 @@ bit.
 `Negative()` is `_calculate_negative_` on one Dest tile: SFPMOV with the sign
 flipped, so +0.0 becomes -0.0. On an Int32 Dest it is
 `_calculate_negative_int_`, an SFPIADD of 0 - x that wraps, so -2**31 stays.
+
+The exact float ops each load the tile in mode SRCB, run the kernel's steps
+and store, modelled for Float32 and Float16_b. Each is exact on fp32 values,
+so the only rounding is a MAD's fp32 and the store's truncation into a
+Float16_b Dest. Both models agree bit for bit.
+
+| Op | Kernel |
+|---|---|
+| `Abs()` | `calculate_abs`: SFPABS, which clears the sign of -0.0 and of a NaN |
+| `Signbit()` | `calculate_signbit`: the sign bit as 1.0 or 0.0, so -0.0 and a negative NaN give 1.0 |
+| `ZeroComp(compare)` | `calculate_zero_comp`: 1.0 where the comparison with zero holds. It compares the word as an integer, so -0.0 is zero and a NaN is nonzero on the side of its sign |
+| `Rounding(op)` | `ckernel_sfpu_rounding_ops.h`: trunc masks the fraction bits off and keeps the sign, floor and ceil step the trunc by one with an SFPGT and an SFPMAD, frac is x - trunc(x), and round is to nearest even below 2**23 |
+| `ReluMin(threshold)` | `_relu_min_`: an SFPGT and SFPMOV raise x to the threshold. A NaN passes |
+| `ReluMax(threshold)` | `_relu_max_`: x capped at the threshold, then SFPNONLINEAR's ReLU |
+| `Lrelu(slope_bits)` | `_calculate_lrelu_`: x * slope + 0.0 where the sign bit is set, so -0.0 comes out +0.0 |
+| `Clamp(low, high)` | `calculate_clamp`: `low` below it, `high` at or above it. A NaN passes |
+
+The sign tests, the trunc and round masks and clamp's else-if work on the bits
+of the word or on the flag stack, which the values model leaves out, so
+Granular computes those steps on the loaded register as values.
 
 ### On SrcS
 
