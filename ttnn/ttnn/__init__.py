@@ -501,9 +501,10 @@ div_ = ttnn.divide_
 
 
 # TODO: nanobind the overloaded operators below
-# Make NumPy defer to these operators. Otherwise `np.float32(2) < tensor` is evaluated by NumPy,
-# which takes the truth value of the resulting tensor and returns a single True.
-ttnn.Tensor.__array_ufunc__ = None
+# A NumPy scalar on the left defers to these operators only if this is above NumPy's scalar priority
+# (-1e6); otherwise `np.float32(2) < tensor` returns a single True. Below ndarray's 0, so arrays and
+# ufuncs are unaffected (`__array_ufunc__ = None` would break `np.add(tensor, 1)`).
+ttnn.Tensor.__array_priority__ = -1
 ttnn.Tensor.__add__ = lambda self, *args, **kwargs: ttnn.add(self, *args, **kwargs)
 ttnn.Tensor.__radd__ = lambda self, *args, **kwargs: ttnn.add(self, *args, **kwargs)
 ttnn.Tensor.__sub__ = lambda self, *args, **kwargs: ttnn.subtract(self, *args, **kwargs)
