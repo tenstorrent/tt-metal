@@ -117,3 +117,36 @@ def test_feeder_without_drain_acks_never_touches_the_channel(run_main):
     rc, connected, pushes = run_main(drain_acks=False, received=0)
     assert (rc, connected) == (0, False)
     assert len(pushes) == 1
+
+
+def _done_log(run_main, monkeypatch, drain_acks, ticks=(), **kwargs):
+    messages = []
+    monkeypatch.setattr(producer.logger, "info", lambda message, *args, **kwargs: messages.append(str(message)))
+    if ticks:
+        clock = iter(ticks)
+        monkeypatch.setattr(producer.time, "perf_counter", lambda: next(clock, ticks[-1]))
+    rc, _, _ = run_main(drain_acks=drain_acks, **kwargs)
+    assert rc == (1 if kwargs else 0)
+    return next(message for message in messages if "[producer] DONE" in message)
+
+
+def test_feeder_reports_push_rate_not_throughput(run_main, monkeypatch):
+    done = _done_log(run_main, monkeypatch, drain_acks=False)
+
+    assert "push_rate=4096 tok/s" in done
+    assert "throughput=" not in done
+
+
+def test_drain_acks_times_throughput_to_the_last_completion(run_main, monkeypatch):
+    done = _done_log(run_main, monkeypatch, drain_acks=True, ticks=(100.0, 104.0))
+
+    assert "push_rate=4096 tok/s" in done
+    assert "throughput=1024 tok/s" in done
+
+
+@pytest.mark.parametrize("incomplete", [{"received": CHUNKS * LAYERS - 1}, {"failed_chunks": 1}])
+def test_incomplete_run_reports_push_rate_only(run_main, monkeypatch, incomplete):
+    done = _done_log(run_main, monkeypatch, drain_acks=True, **incomplete)
+
+    assert "push_rate=4096 tok/s" in done
+    assert "throughput=" not in done
