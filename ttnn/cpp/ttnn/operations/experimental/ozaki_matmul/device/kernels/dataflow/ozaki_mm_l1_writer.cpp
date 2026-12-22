@@ -6,6 +6,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
 
 void kernel_main() {
@@ -41,8 +42,8 @@ void kernel_main() {
 
     // Semaphore 0 (`free_sem`): incremented locally by peer readers when their `cb_a_slices_all` slot is ready.
     // Semaphore 1 (`data_sem`): incremented on each peer after our K-slice segment is written to its L1.
-    volatile tt_l1_ptr uint32_t* free_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(0));
-    const uint32_t data_sem_addr = get_semaphore(1);
+    Semaphore free_sem(0);
+    Semaphore data_sem(1);
 
     DataflowBuffer a_slices_local_cb(cb_a_slices_local);
     const uint32_t slice_tile_bytes = get_local_cb_interface(cb_a_slices_all).fifo_page_size;
@@ -68,7 +69,7 @@ void kernel_main() {
         // its double-buffered `cb_a_slices_all` slot, then broadcast our K-segment to all peers (including self).
         a_slices_local_cb.wait_front(num_slices_a * m_block_tiles * k_tiles_to_slice);
         const uint32_t local_src_addr = get_read_ptr(cb_a_slices_local);
-        noc_semaphore_wait_min(free_sem, num_col_groups * (block_idx + 1));
+        free_sem.wait_min(num_col_groups * (block_idx + 1));
 
         const uint32_t peer_slot_addr = gathered_cb_base + (block_idx & 1u) * gathered_slot_bytes;
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
@@ -80,22 +81,27 @@ void kernel_main() {
                         local_src_addr + (slice_idx * m_block_tiles + m_off) * local_segment_bytes;
                     const uint32_t dst_offset_tiles =
                         (slice_idx * m_block_tiles + m_off) * k_tiles_total + col_group_idx * k_tiles_to_slice;
-                    const uint64_t dst_noc_addr =
-                        get_noc_addr(peer_x, peer_y, peer_slot_addr + dst_offset_tiles * slice_tile_bytes);
-                    noc_async_write(src_addr, dst_noc_addr, local_segment_bytes);
+                    noc.async_write(
+                        CoreLocalMem<uint32_t>(src_addr),
+                        UnicastEndpoint{},
+                        local_segment_bytes,
+                        {},
+                        {.noc_x = peer_x,
+                         .noc_y = peer_y,
+                         .addr = peer_slot_addr + dst_offset_tiles * slice_tile_bytes});
                 }
             }
         }
-        noc_async_write_barrier();
+        noc.async_write_barrier();
 
         // Notify every peer in the row-group that our K-segment has landed in its L1 slot.
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
             const uint32_t peer_x = get_arg_val<uint32_t>(7 + 2 * peer_idx);
             const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * peer_idx);
-            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, data_sem_addr), 1);
+            data_sem.up(noc, peer_x, peer_y, 1);
         }
         a_slices_local_cb.pop_front(num_slices_a * m_block_tiles * k_tiles_to_slice);
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
 #else
         (void)block_idx;
 #endif

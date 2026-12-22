@@ -6,6 +6,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "ozaki_k_padding.hpp"
 
@@ -86,8 +87,8 @@ void kernel_main() {
     DataflowBuffer a_slices_all_cb(cb_a_slices_all);
     // Semaphore 0 (`free_sem`): incremented on peer cores when our `cb_a_slices_all` slot is ready to receive.
     // Semaphore 1 (`data_sem`): incremented locally by each peer writer after it writes its K-slice segment.
-    const uint32_t free_sem_addr = get_semaphore(0);
-    volatile tt_l1_ptr uint32_t* data_sem = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(1));
+    Semaphore free_sem(0);
+    Semaphore data_sem(1);
 #endif
 #if HAS_BIAS
     DataflowBuffer bias_raw_cb(cb_bias_raw);
@@ -183,9 +184,9 @@ void kernel_main() {
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
             const uint32_t peer_x = get_arg_val<uint32_t>(13 + 2 * peer_idx);
             const uint32_t peer_y = get_arg_val<uint32_t>(14 + 2 * peer_idx);
-            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, free_sem_addr), 1);
+            free_sem.up(noc, peer_x, peer_y, 1);
         }
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
 #endif
 
 #if HAS_RESID
@@ -208,7 +209,7 @@ void kernel_main() {
 #endif
 
 #if USE_KSPLIT
-        noc_semaphore_wait_min(data_sem, num_col_groups * (block_idx + 1));
+        data_sem.wait_min(num_col_groups * (block_idx + 1));
         a_slices_all_cb.push_back(num_slices_a * m_block_tiles * k_tiles_total);
 #else
         (void)block_idx;

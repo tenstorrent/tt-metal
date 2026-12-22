@@ -23,6 +23,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "ozaki_k_padding.hpp"
 
@@ -160,10 +161,8 @@ void kernel_main() {
     // Immutable L1 base address of single-buffered `cb_k_accum_dst` (identical on every core in active_core_set).
     const uint32_t partial_l1_base =
         get_local_cb_interface(cb_k_accum_dst).fifo_limit - get_local_cb_interface(cb_k_accum_dst).fifo_size;
-    const uint32_t sem_ready_addr = get_semaphore(0);
-    const uint32_t sem_done_addr = get_semaphore(1);
-    volatile tt_l1_ptr uint32_t* sem_ready_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_ready_addr);
-    volatile tt_l1_ptr uint32_t* sem_done_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_addr);
+    Semaphore sem_ready(0);
+    Semaphore sem_done(1);
 
     DataflowBuffer splitk_recv_cb(cb_splitk_recv);
     DataflowBuffer k_accum_dst_cb(cb_k_accum_dst);
@@ -286,12 +285,12 @@ void kernel_main() {
             const uint32_t leader_y = get_arg_val<uint32_t>(8);
 
             k_accum_dst_cb.wait_front(kAccumBlockTiles);
-            noc_semaphore_inc(get_noc_addr(leader_x, leader_y, sem_ready_addr), 1);
-            noc_async_atomic_barrier();
-            noc_semaphore_wait_min(sem_done_ptr, local_block_idx + 1u);
+            sem_ready.up(noc, leader_x, leader_y, 1);
+            noc.async_atomic_barrier();
+            sem_done.wait_min(local_block_idx + 1u);
             if (local_block_idx + 1u == num_blocks) {
                 // Safe reset: leader cannot increment `sem_done` again until next invocation's `sem_ready`.
-                noc_semaphore_set(sem_done_ptr, 0);
+                sem_done.set(0);
             }
             k_accum_dst_cb.pop_front(kAccumBlockTiles);
             continue;
@@ -299,10 +298,10 @@ void kernel_main() {
 
         // Leader: wait for all (k_splits - 1) workers to publish their partial sums, pull each worker's
         // partial buffer row-by-row into double-buffered `cb_splitk_recv`, and release each worker immediately.
-        noc_semaphore_wait_min(sem_ready_ptr, (local_block_idx + 1u) * (k_splits - 1u));
+        sem_ready.wait_min((local_block_idx + 1u) * (k_splits - 1u));
         if (local_block_idx + 1u == num_blocks) {
             // Reset `sem_ready` BEFORE releasing workers on the final block (race-free for trace replay).
-            noc_semaphore_set(sem_ready_ptr, 0);
+            sem_ready.set(0);
         }
 
         const uint32_t row_bytes = block_n_tiles * output_tile_bytes;
@@ -311,16 +310,18 @@ void kernel_main() {
             const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * (peer - 1));
             for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
                 splitk_recv_cb.reserve_back(n_block_max_tiles);
-                const uint32_t dst_l1_addr = get_write_ptr(cb_splitk_recv);
-                const uint64_t src_noc_addr =
-                    get_noc_addr(peer_x, peer_y, partial_l1_base + row_offset * row_bytes);
-                noc_async_read(src_noc_addr, dst_l1_addr, row_bytes);
-                noc_async_read_barrier();
+                noc.async_read(
+                    UnicastEndpoint{},
+                    splitk_recv_cb,
+                    row_bytes,
+                    {.noc_x = peer_x, .noc_y = peer_y, .addr = partial_l1_base + row_offset * row_bytes},
+                    {.offset_bytes = 0});
+                noc.async_read_barrier();
                 splitk_recv_cb.push_back(n_block_max_tiles);
             }
-            noc_semaphore_inc(get_noc_addr(peer_x, peer_y, sem_done_addr), 1);
+            sem_done.up(noc, peer_x, peer_y, 1);
         }
-        noc_async_atomic_barrier();
+        noc.async_atomic_barrier();
 #endif
 
 #if DIRECT_L1_ACC
