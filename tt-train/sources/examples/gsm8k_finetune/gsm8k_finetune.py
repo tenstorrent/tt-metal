@@ -334,7 +334,8 @@ class DashboardLogger(TrainerCallback):
             self.on_eval_end(trainer, 0, val_loss)
 
     def on_step_end(self, trainer, step, loss, lr):
-        self._step_values = (step, loss, lr)
+        epoch = trainer.train_dataloader.get_state_dict().get("epoch", 0) + 1
+        self._step_values = (step, loss, lr, epoch)
         eval_interval = trainer.config.eval_interval
         # On an eval step, wait for on_eval_end to supply this step's validation loss.
         if eval_interval <= 0 or step % eval_interval != 0:
@@ -347,12 +348,12 @@ class DashboardLogger(TrainerCallback):
             self._write_step()
 
     def _write_step(self):
-        step, loss, lr = self._step_values
+        step, loss, lr, epoch = self._step_values
         self._step_values = None
         # The dashboard counts steps from 0.
         with open(self.output_path, "a") as f:
             f.write(
-                f"LR: {lr:.6f}, training_loss: {loss:.4f}, val_loss: {self._val_loss:.4f}, step: {step - 1}, epoch: 1\n"
+                f"LR: {lr:.3e}, training_loss: {loss:.4f}, val_loss: {self._val_loss:.4f}, step: {step - 1}, epoch: {epoch}\n"
             )
 
     def _write_validation(self, step):
