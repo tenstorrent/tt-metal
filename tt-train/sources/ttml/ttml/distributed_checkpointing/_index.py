@@ -96,7 +96,8 @@ class Entry:
     # Per dim, how many shards the mesh axes other than the tensor's FSDP axis split it into at save: the TP split,
     # which decides the row order of a fused weight (FSDP splits rows already in canonical order).
     tp_split: tuple[int, ...] = field(kw_only=True)
-    # A fused weight's declared segments (names and sizes, in row order), at every TP size; None for any other tensor.
+    # A fused weight's declared segments (names and sizes, in row order), at every TP size; None unless the tensor is a
+    # declared fused weight or one of its optimizer moments.
     # Load refuses a live tensor whose declaration differs (``check_fused_segments_match``).
     fused: FusedSegments | None = field(default=None, kw_only=True)
 
