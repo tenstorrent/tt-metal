@@ -8,6 +8,8 @@
 #include "call_path.hpp"
 
 #include <cctype>
+#include <cstdio>
+#include <cstdlib>
 
 #pragma STDC FP_CONTRACT OFF
 
@@ -71,7 +73,53 @@ std::optional<uint32_t> call_cb_room(uint32_t room) {
     return room;
 }
 
+namespace {
+CallPlan plan_call_route(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1);
+
+// NAT29 HB0 (DESIGN.md 2.115): the planned call's 2D chunks re-priced with block 0 in two half-depth parts where the
+// kernels support it (cost2d::hb0_ok); a chunk takes it when it prices lower. After every route and plan decision, so
+// it moves no plan: the chosen configuration gets the faster block 0 (the search prices without it)
+void hb0_pass(CallPlan& c, const WeightLayout& w, const CostEpi& epi, bool in_l1, bool out_l1) {
+    if (c.plan.mode != "2D" || c.half32) {
+        return;
+    }
+    const cost2d::Io io{!in_l1, !out_l1, 0, 0, 0, true, 0};
+    const std::string dt = dtype_name(w), fid = fid_name(w.fidelity);
+    const double act = hw::act_cyc_arg(c.act_after ? std::nullopt : epi.act);
+    double gain = 0.0;
+    for (auto& ch : c.plan.chunks) {
+        if (!cost2d::hb0_ok(ch.cfg, io, w.Kt)) {
+            continue;
+        }
+        if (std::getenv("NAT29_CHK")) {  // NAT29DBG
+            auto [t0, tm0] = cost2d::estimate(ch.Mt, w.Kt, ch.Nt, dt, fid, ch.cfg, io, w.tb, 0.0, act);
+            std::fprintf(stderr, "HB0CHK %.6f %.6f %s\n", t0, ch.t_us, t0 == ch.t_us ? "same" : "DIFF");
+        }
+        const cost2d::Hb0Scope scope;
+        auto [t, tm] = cost2d::estimate(ch.Mt, w.Kt, ch.Nt, dt, fid, ch.cfg, io, w.tb, 0.0, act);
+        if (tm.hb0 && t < ch.t_us) {
+            gain += ch.t_us - t;
+            ch.t_us = t;
+            ch.terms = tm;
+            ch.cfg.hb0 = true;
+        }
+    }
+    c.plan.t_us -= gain;
+}
+}  // namespace
+
 CallPlan plan_call(
+    const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
+    const Force& force, bool in_l1, bool out_l1) {
+    CallPlan c = plan_call_route(w, epi, cb_room, M, th, force, in_l1, out_l1);
+    hb0_pass(c, w, epi, in_l1, out_l1);
+    return c;
+}
+
+namespace {
+CallPlan plan_call_route(
     const WeightLayout& w, const CostEpi& epi, std::optional<uint32_t> cb_room, uint32_t M, uint32_t th,
     const Force& force, bool in_l1, bool out_l1) {
     if (epi.rm) {
@@ -118,7 +166,7 @@ CallPlan plan_call(
                 tiled = plan_call_one(w, et, cb_room, M, th, force, in_l1, out_l1,
                                       native->plan.t_us / (1.0 + 1e-12) - after);
             } else {
-                tiled = plan_call(w, et, cb_room, M, th, force, in_l1, out_l1);
+                tiled = plan_call_route(w, et, cb_room, M, th, force, in_l1, out_l1);
             }
         } catch (const std::invalid_argument&) {  // (no tiled plan under the bound, or none at all)
         }
@@ -158,6 +206,7 @@ CallPlan plan_call(
     }
     return plan_call_one(w, epi, cb_room, M, th, force, in_l1, out_l1);
 }
+}  // namespace
 
 double plan_clock(const PlanC& p) {
     for (const char* n : {"f", "chunk0.f", "clk"}) {

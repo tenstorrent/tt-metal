@@ -378,6 +378,19 @@ bool blkmax_enabled() {  // (NOB1: read once per debug::set generation, per thre
     }
     return on;
 }
+// NAT29 HB0 (DESIGN.md 2.115): block 0 in two half-depth parts. Debug hook 2D_HB0=0: off (the head's program and
+// price exactly). The scope the kernels support: the standard 2D program (one output block per core, no batched /
+// sparse / collective / addcmul variant), automatmul's in0 sender on a DRAM activation, no transpose_a, 32 x 32 tiles,
+// a DRAM [K, N] weight, at least two K blocks of an even depth, no fabric bit
+bool hb0_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_HB0", "1") != "0";
+        gen = g;
+    }
+    return on;
+}
 bool cmo_enabled();
 double pair_cycles(const std::string& dtype, int64_t sh, int64_t sw, const std::string& fid, uint32_t w_tb, int64_t kdepth,
                    bool mmb, uint32_t th, int64_t tw);
@@ -1663,6 +1676,12 @@ double out_l1(uint32_t ocb, uint32_t th = 32, uint32_t tw = 32) { return double(
 }  // namespace internal
 
 using namespace internal;
+
+bool hb0_ok(const Cfg& c, const Io& io, uint32_t Kt) {
+    return hb0_enabled() && c.in0_amm && io.din && !c.tra && c.nob == 1 && c.nobw == 1 && c.bq == 0 && c.tern == 0 &&
+           c.th == 32 && c.tw == 32 && c.l1b == 0 && !c.trb && !c.mmb && c.ibw >= 2 && c.ibw % 2 == 0 &&
+           Kt >= 2 * c.ibw && (c.il || c.natw) && io.posted && !fabric_bit();
+}
 
 namespace {
 // NAT: an in0 sender's page rate from an L1-sharded input (Io in_mh / in_kw): the senders whose pcm rows share one
@@ -3591,8 +3610,26 @@ double rm_door_tail(const Blk& b, double ns) {
 struct SimpleOut {
     double span, lam, fill, rho, busy0, c_last, exp0, exp1;  // exp0 / exp1: compute's waits on the in0 / in1 chains
     int bind;  // the binding loop (0: compute)
+    bool hb0 = false;  // NAT29: block 0 in two half-depth passes prices lower (bh given)
 };
-SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
+// NAT29 HB0: block 0's two half-depth parts. A0 / B0 of the first half: the block at ibw / 2 (bh), each sender reading
+// it and multicasting it at once (no prefetch of the next block and no early in1 read before that multicast: the
+// senders issue the second half's reads first, then those). simple_span's own fill equations with pf = ra = false.
+std::pair<double, double> fill_half(const Blk& b) {
+    const double fk = b.fk;
+    const double n = double(b.n0), tpf = b.tpg_first, L0 = b.L0;
+    const double c0 = b.din ? C::C_ISS0_BLK / fk : 0.0;
+    const double ciss = C::C_ISS0_BLK / fk, ipg = b.iss0pg / fk;
+    const double Q = C::Q_RD;
+    const double done0 = std::max(c0 + L0 + n * tpf, c0 + n * ipg + L0);
+    double t = std::max(ciss + n * ipg, done0 - std::min(n, Q) * tpf);
+    t = std::max(t, done0);
+    const double A0 = t + b.mc0 + b.fl0;
+    const double s1 = b.L1 + b.rd1;
+    const double B0 = std::max(b.iss1, s1 + b.ra0) + b.mc1 + b.fl1;
+    return {A0, B0};
+}
+SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc, const Blk* bh = nullptr) {
     const double fk = b.fk;
     const double n = double(b.n0), tpf = b.tpg_first, L0 = b.L0;
     const double c0 = b.din ? C::C_ISS0_BLK / fk : 0.0;
@@ -3847,19 +3884,48 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // in1 chain's last block take the shorter one. Debug hook 2D_TRAOV=0: the block from the later of both (A / B)
     const double ttr = debug::get_or("2D_TRAOV", "1") != "0" ? b.t_tra : 0.0;
     const double fill_c = std::max(A0, B0 - ttr);  // (the compute chain's start: tb after it ends block 0)
-    double c_last = std::max(A0 + tb, B0 + tb - ttr) + b.reload;
-    if (nbt > 1) {
-        // (block n - 2's supply plus compute, or the last block's supply: whichever is later)
-        c_last = std::max({fill_c + (nbt - 2.0) * cl[0] + std::max(cl_last[0], tb) + tb,
-                           A0 + (nbt - 2.0) * cl[1] + std::max(cl_last[1], tb) + tb,
-                           B0 + (nbt - 2.0) * cl[2] + std::max(cl_last[2], tb) + tb - ttr}) +
-                 b.reload;
-        // a slot loop gates block k on block k - nslot: the first nslot blocks run at compute's pace, then the loop's
-        // cycle repeats every nslot blocks, so the last block is j0 = (n - 1) mod nslot blocks past the fill's first
-        // compute plus (n - 1 - j0) loop means
-        for (const auto& [mu, s] : {std::pair{cl[3], b.nslot0}, std::pair{cl[4], b.nslot1}}) {
-            const double j0 = double((b.nbt - 1) % std::max<int64_t>(1, s));
-            c_last = std::max(c_last, fill + (j0 + 1.0) * tb + (nbt - 1.0 - j0) * std::max(mu, tb) + b.reload);
+    // e0 < 0: the head's block 0 (compute from fill_c / fill); else block 0's compute end on the compute and slot
+    // loops' chains (NAT29 HB0)
+    auto clast_of = [&](double e0) {
+        double c_last = std::max(A0 + tb, B0 + tb - ttr) + b.reload;
+        if (nbt > 1) {
+            // (block n - 2's supply plus compute, or the last block's supply: whichever is later)
+            c_last = std::max({e0 < 0.0 ? fill_c + (nbt - 2.0) * cl[0] + std::max(cl_last[0], tb) + tb
+                                        : e0 + (nbt - 2.0) * cl[0] + std::max(cl_last[0], tb),
+                               A0 + (nbt - 2.0) * cl[1] + std::max(cl_last[1], tb) + tb,
+                               B0 + (nbt - 2.0) * cl[2] + std::max(cl_last[2], tb) + tb - ttr}) +
+                     b.reload;
+            // a slot loop gates block k on block k - nslot: the first nslot blocks run at compute's pace, then the
+            // loop's cycle repeats every nslot blocks, so the last block is j0 = (n - 1) mod nslot blocks past the
+            // fill's first compute plus (n - 1 - j0) loop means
+            for (const auto& [mu, s] : {std::pair{cl[3], b.nslot0}, std::pair{cl[4], b.nslot1}}) {
+                const double j0 = double((b.nbt - 1) % std::max<int64_t>(1, s));
+                c_last = std::max(c_last, e0 < 0.0 ? fill + (j0 + 1.0) * tb + (nbt - 1.0 - j0) * std::max(mu, tb) + b.reload
+                                                   : e0 + j0 * tb + (nbt - 1.0 - j0) * std::max(mu, tb) + b.reload);
+            }
+        }
+        return c_last;
+    };
+    double c_last = clast_of(-1.0);
+    // NAT29 HB0 (DESIGN.md 2.115): block 0 delivered as two half-depth parts into its slot, computed in two passes of
+    // the half block (bh: ibw / 2; its pairs, per-subblock calls and per-block work, tb_h each). Pass a starts when
+    // the first half has landed (fill_h: bh's A0 / B0, no prefetch before it), pass b when it ends and the whole block
+    // has landed: the head's fill plus each multicast's fixed part once more (2 mc_h - mc: the half multicast's
+    // first-packet and per-packet floor the split repeats). The later blocks as before.
+    bool hb0 = false;
+    if (bh != nullptr && nbt > 1) {
+        const auto [A0h, B0h] = fill_half(*bh);
+        const double fill_h = std::max(A0h, B0h);
+        const double tbh = bh->t_blk;
+        const double gate = std::max(A0 + std::max(0.0, 2.0 * bh->mc0 - b.mc0) + bh->fl0,
+                                     B0 + std::max(0.0, 2.0 * bh->mc1 - b.mc1) + bh->fl1);
+        const double e0h = std::max(fill_h + tbh, gate) + tbh;
+        if (e0h < fill_c + tb) {
+            const double ch = clast_of(e0h);
+            if (ch < c_last) {
+                c_last = ch;
+                hb0 = true;
+            }
         }
     }
     // ---- the writer's tail over the last block's subblocks (closed form: maxima of lines in j, at j = 0 or nsub - 1)
@@ -3908,7 +3974,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double rho = std::min(1.0, busy0 / std::max(1e-9, last_start - b.mc0 - b.fl0));
     // compute's waits (reported): the middle blocks' period above t_blk, on the slower sender chain
     const double wait = nbt > 1 ? (nbt - 2.0) * std::max(0.0, std::max(cl[1], cl[2]) - tb) : 0.0;  // (sender chains)
-    return {span, lam, fill, rho, busy0, c_last, cl[1] >= cl[2] ? wait : 0.0, cl[1] >= cl[2] ? 0.0 : wait, bind};
+    return {span, lam, fill, rho, busy0, c_last, cl[1] >= cl[2] ? wait : 0.0, cl[1] >= cl[2] ? 0.0 : wait, bind, hb0};
 }
 }  // namespace
 namespace {
@@ -3976,22 +4042,32 @@ namespace {
 // P6: the price of one configuration at AICLK f: the closed form at the in0 read duty rho it implies (IN0_CONC:
 // rho = the duty the price gives, a few rounds of the closed form)
 std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::string& fid, const Cfg& cfg, double f,
-                                   double act_cyc) {
+                                   double act_cyc, const BlkPre* pre_h = nullptr) {
     double rho = 1.0;
     Blk b = blk_at(pre, f, rho);
-    SimpleOut o = simple_span(b, cfg, act_cyc);
+    std::optional<Blk> bh;  // NAT29 HB0: the half-depth block (block 0's parts)
+    if (pre_h != nullptr) {
+        bh = blk_at(*pre_h, f, rho);
+    }
+    SimpleOut o = simple_span(b, cfg, act_cyc, bh ? &*bh : nullptr);
     if (b.din && b.nby > 1) {
         for (int i = 0; i < 8 && std::abs(o.rho - rho) >= 0.01; ++i) {
             rho = o.rho;
             b = blk_at(pre, f, rho);
-            o = simple_span(b, cfg, act_cyc);
+            if (pre_h != nullptr) {
+                bh = blk_at(*pre_h, f, rho);
+            }
+            o = simple_span(b, cfg, act_cyc, bh ? &*bh : nullptr);
         }
     }
     // The TDP activity (busy core-cycles; DESIGN §1.8, §2.0 Clock): the kernel's busy cycles x DUTY_K, plus per byte
     // clk::k_dram_b() for DRAM traffic (the weight, a DRAM activation, a DRAM output) and k_noc_b() for NoC-only
     // traffic (the activation multicast when nbx > 1, the weight multicast when nby > 1, L1 input / output). The weight
     // is read nobm times, the activation nobw times. SUMMED: they draw on one power budget.
-    double busy = double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb, cfg.th, b.tw);
+    // NAT29 HB0: block 0's second pass: its per-block work and its subblocks' calls once more
+    double busy = o.hb0 ? kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb + 1, b.cyc,
+                                      b.rl_cyc + double(b.nsub) * hw::C_SUB_CALL, b.cores, b.atb, cfg.th, b.tw)
+                        : double(b.nob) * kernel_busy(b.dtype, fid, b.sh, b.sw, b.pcm, b.pcn, b.Kt, b.nb, b.cyc, b.rl_cyc, b.cores, b.atb, cfg.th, b.tw);
     const double A_bytes = double(b.nobw * b.Mt * b.Kt) * b.atb, W_bytes = double(b.nobm * b.Kt * b.Nt * w_tb);
     const double O_bytes = double(b.Mt * b.Nt * 2048) * b.osc;
     const double dram_bytes = W_bytes + (b.din ? A_bytes : 0.0) + (b.dout ? O_bytes : 0.0) + b.tern_bytes;  // (GCL5)
@@ -4013,6 +4089,7 @@ std::pair<double, Terms> simple_at(const BlkPre& pre, uint32_t w_tb, const std::
     tm.exp_in1 = o.exp1;
     tm.out_tail = o.span - o.c_last;
     tm.busy = busy;
+    tm.hb0 = o.hb0;
     return {o.span, tm};
 }
 }  // namespace
@@ -4084,8 +4161,15 @@ std::pair<double, Terms> estimate(
         const auto [n_cfg, n_kg] = dispatch_rects_2d(Mt, Nt, cfg);
         const double bin = dispatch::dispatch_cyc(n_cfg, n_kg, true);
         const BlkPre pre = blk_pre(Mt, Kt, Nt, w_tb, fid, cfg, io, dtype);
+        // NAT29 HB0: the half-depth block's terms where block 0 may go in two parts (hb0_ok)
+        std::optional<BlkPre> pre_h;
+        if (hb0_detail::t_on && hb0_ok(cfg, io, Kt)) {
+            Cfg ch = cfg;
+            ch.ibw = cfg.ibw / 2;
+            pre_h = blk_pre(Mt, Kt, Nt, w_tb, fid, ch, io, dtype);
+        }
         auto run = [&](double f) {
-            auto [span, tm] = simple_at(pre, w_tb, fid, cfg, f, act_cyc);  // (NAT20: a row-major output's units inside)
+            auto [span, tm] = simple_at(pre, w_tb, fid, cfg, f, act_cyc, pre_h ? &*pre_h : nullptr);  // (NAT20: a row-major output's units inside)
             return std::make_pair(std::max(period(span, tm.cores, f), bin / (f * 1e3)), tm);
         };
         if (f_at) {

@@ -42,6 +42,10 @@
 // 296-413 unpacker cycles at one or two tiles: srcA reconfiguration, copy and matmul inits, the copy; DESIGN 2.104).
 // AMM_RESID (X2, the fused matmul + reduce-scatter's steps 2-4): out = a @ W + R, R (bf16, cb_resid, the whole output
 // block in subblock order) packed onto the fp32 partials with L1 accumulation at the end of block nb - 2.
+// AMM_HB0 (= h = in0_block_w / 2; NAT29, DESIGN.md 2.115): K block 0 arrives in two half-depth parts in its slot (in0:
+// the part's bh x h tiles row-major, part b after part a; in1: K rows [0, h), then [h, 2h)) and is computed in two
+// passes, so the K loop runs num_blocks + 1 passes: pass 0 = part a (waits for its half only), pass 1 = part b, pass
+// p >= 2 = block p - 1. The partials' logic counts passes as blocks. One output block per core, one phase.
 #include <cstdint>
 #include "api/compute/matmul.h"
 #include "api/compute/compute_kernel_hw_startup.h"
@@ -117,6 +121,14 @@
 #if AMM_REM_W && defined(AMM_RESID)
 #error "AMM_REM_W: the AMM_RESID partials walk assumes equal subblocks"
 #endif
+#ifndef AMM_HB0
+#define AMM_HB0 0
+#endif
+#if AMM_HB0 && (defined(AMM_RESID) || defined(AMM_IN0_TR) || defined(AMM_IN1_TRB8) || defined(AMM_DSTRES) || \
+                defined(AMM_NOB) || defined(AMM_SPARSE) || defined(XRS_NPH) || defined(AMM_TERN) || AMM_IN1_TR || \
+                defined(AMM_IN0_PK))
+#error "AMM_HB0: the standard program (no RESID / transpose / K-permuted / DSTRES / NOB / sparse / phases / addcmul / [N, K] / PK)"
+#endif
 #if defined(AMM_RESID) && !(defined(AMM_FASTBLK) && defined(PACKER_L1_ACC))
 #error "AMM_RESID needs the FASTBLK L1-accumulation path (AMM_2D_FASTBLK=1, l1acc, >= 3 K blocks)"
 #endif
@@ -168,6 +180,8 @@ void kernel_main() {
     constexpr uint32_t out_cb = get_named_compile_time_arg_val("cb_out");
     constexpr uint32_t part_cb = get_named_compile_time_arg_val("cb_intermed0");
     constexpr bool spill = num_blocks > 1;
+    static_assert(AMM_HB0 == 0 || (2 * AMM_HB0 == in0_block_w && num_blocks >= 2), "AMM_HB0: half of an even K block");
+    constexpr uint32_t NBP = num_blocks + (AMM_HB0 ? 1 : 0);  // K passes (AMM_HB0: block 0 in two)
 #ifdef AMM_DSTRES
     constexpr bool DSTRES = true;
     static_assert(in0_num_subblocks == 1 && in1_num_subblocks == 1 && AMM_REM_W == 0,
@@ -238,8 +252,17 @@ void kernel_main() {
 #endif
     }
     bool enable_reload = false;
-    for (uint32_t block = 0; block < num_blocks; block++) {
-        const bool last_out = block == (num_blocks - 1);
+    for (uint32_t block = 0; block < NBP; block++) {  // (block: the K pass; = the K block without AMM_HB0)
+        const bool last_out = block == (NBP - 1);
+        // AMM_HB0: passes 0 / 1 are block 0's parts a / b (h deep; part b's in0 tiles after part a's, its in1 rows
+        // [h, 2h) of the slot); kw: this pass's K depth (the in0 row stride and the K steps)
+        const bool hb_a = AMM_HB0 && block == 0, hb_b = AMM_HB0 && block == 1;
+        const uint32_t kw = (hb_a || hb_b) ? uint32_t(AMM_HB0) : in0_block_w;
+        if constexpr (AMM_HB0 != 0 && !FAST) {
+            if (block == 0 || block == 2) {  // matmul_block's K stride changes (h, then the whole block)
+                matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, out_subblock_w, out_subblock_h, kw);
+            }
+        }
 #ifdef AMM_PACK_RELU
         if (last_out) {
             pack_relu_config(ReluConfig::zero());  // the final bf16 packs only (the partials before stay unclipped)
@@ -271,13 +294,14 @@ void kernel_main() {
 #endif
         {
             DeviceZoneScopedN("C_WAIT0");
-            cb_wait_front(in0_cb, in0_block_num_tiles);
+            cb_wait_front(in0_cb, hb_a ? in0_block_num_tiles / 2 : in0_block_num_tiles);
         }
         {
             DeviceZoneScopedN("C_WAIT1");
-            cb_wait_front(in1_cb, in1_block_num_tiles);
+            cb_wait_front(in1_cb, hb_a ? in1_block_num_tiles / 2 : in1_block_num_tiles);
         }
-        uint32_t in0_off = 0;
+        uint32_t in0_off = hb_b ? in0_block_num_tiles / 2 : 0;
+        const uint32_t in1_k0 = hb_b ? uint32_t(AMM_HB0) * in1_block_w : 0;  // (AMM_HB0: part b's first in1 row)
         uint32_t part_off = 0;  // FASTBLK: this subblock's tile offset in the block of partials
         for (uint32_t sbr = 0; sbr < in0_num_subblocks; sbr++) {
             uint32_t in1_off = 0;
@@ -295,7 +319,7 @@ void kernel_main() {
                     copy_block(part_cb, 0, 0, nt_);
                     cb_pop_front(part_cb, nt_);
                     reconfig_data_format_srca(part_cb, in1_cb);
-                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, in0_block_w);
+                    matmul_block_init(in0_cb, in1_cb, AMM_IN1_TR, sw_, out_subblock_h, kw);
                     if constexpr (FAST) {
                         MATH((amm::row_mop_init<MATH_FIDELITY, true>(sw_)));
                     }
@@ -315,12 +339,12 @@ void kernel_main() {
                         UNPACK((amm::unpack_row(
                             in0_cb,
                             in1_cb,
-                            in0_off + t * in0_block_w,
-                            in1_off,
+                            in0_off + t * kw,
+                            in1_k0 + in1_off,
                             sw_,
-                            in0_block_w,
+                            kw,
                             in1_block_w)));
-                        MATH((amm::row_k_block(t * sw_, in0_block_w)));
+                        MATH((amm::row_k_block(t * sw_, kw)));
                     }
                 } else {
                     DeviceZoneScopedN("C_MM");
@@ -335,11 +359,11 @@ void kernel_main() {
                         in0_index++;
                     }
 #else
-                    uint32_t in0_index = in0_off, in1_index = in1_off;
-                    for (uint32_t k = 0; k < in0_block_w; ++k) {
+                    uint32_t in0_index = in0_off, in1_index = in1_k0 + in1_off;
+                    for (uint32_t k = 0; k < kw; ++k) {
                         matmul_block(
                             in0_cb, in1_cb, in0_index, in1_index, 0, AMM_IN1_TR, out_subblock_w, out_subblock_h,
-                            in0_block_w);
+                            kw);
                         in0_index++;
                         in1_index += in1_block_w;
                     }
@@ -560,7 +584,7 @@ void kernel_main() {
                         pack_tile<true>(i, part_cb, part_off + i);
                     }
                     tile_regs_release();
-                    if (block == num_blocks - 2 && part_off + nt_ == out_block_num_tiles) {
+                    if (block == NBP - 2 && part_off + nt_ == out_block_num_tiles) {
 #ifdef AMM_RESID
                         if (ph >= XRS_PH0)
                         // X2 reduce-scatter step (AMM_RESID): add the received partial R (bf16, this core's output
@@ -634,12 +658,12 @@ void kernel_main() {
                 part_off += nt_;
                 in1_off += sw_;
             }
-            in0_off += in0_subblock_num_tiles;
+            in0_off += AMM_HB0 ? out_subblock_h * kw : in0_subblock_num_tiles;
         }
 #ifdef PACKER_L1_ACC
         // the partials stay in place (the packer adds into them); the last block reloads their sum
         if (DSTRES) {
-        } else if (!FASTBLK && block < num_blocks - 2) {
+        } else if (!FASTBLK && block < NBP - 2) {
             for (uint32_t s = 0; s < in0_num_subblocks; ++s) {
                 for (uint32_t c = 0; c < in1_num_subblocks; ++c) {
                     const uint32_t n_ = out_subblock_h * ((AMM_REM_W && c == in1_num_subblocks - 1) ? AMM_REM_W
@@ -649,7 +673,7 @@ void kernel_main() {
                 }
             }
         }
-        if (block == num_blocks - 2 && !DSTRES) {
+        if (block == NBP - 2 && !DSTRES) {
             enable_reload = true;
         }
 #else
@@ -657,8 +681,10 @@ void kernel_main() {
             enable_reload = true;
         }
 #endif
-        cb_pop_front(in0_cb, in0_block_num_tiles);
-        cb_pop_front(in1_cb, in1_block_num_tiles);
+        if (!hb_a) {  // (AMM_HB0: block 0's slot after its part b)
+            cb_pop_front(in0_cb, in0_block_num_tiles);
+            cb_pop_front(in1_cb, in1_block_num_tiles);
+        }
     }
 #if defined(AMM_BIAS) && defined(AMM_BIAS_PH)
     cb_pop_front(get_named_compile_time_arg_val("cb_bias"), in1_block_w);  // SPM: one bias row per phase (item)

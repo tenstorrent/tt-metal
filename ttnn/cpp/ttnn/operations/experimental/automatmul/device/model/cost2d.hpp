@@ -83,6 +83,9 @@ struct Cfg {
     // NAT8 (DESIGN §2.73): the weight's (and output's) tile width: 32, or 16 (32x16 weight tiles: the in1 32x16 MOP's
     // 8 MVMULs and half the SrcA datums per pair, [32, 16] output and partials tiles)
     uint32_t tw = 32;
+    // NAT29 HB0 (DESIGN.md 2.115): block 0 delivered in two half-depth parts and computed in two passes (set on the
+    // planned chunk by the call path's HB0 pass, carried to Automatmul2DChunk::hb0)
+    bool hb0 = false;
     // GCL5 (C9, DESIGN.md 2.76): the fused addcmul (0 none; 1 b [M, N]; 2 b one row [1, N]): its operands' CBs, the in0
     // RISCs' reads (each core's a block and b block / row, in pieces after K blocks 0 .. nb - 2) and the last block's
     // pass; ta_tb / tbb the operands' tile bytes; tern_s1: s = 1 (no SFPU multiply)
@@ -103,6 +106,7 @@ struct Cfg {
 struct Terms {
     double f = 0, rho = 0, fill = 0, compute = 0, exp_in0 = 0, exp_in1 = 0, out_tail = 0, busy = 0, period = 0;
     uint32_t cores = 0, nb = 0, nslot0 = 0, nslot1 = 0, nob = 1;
+    bool hb0 = false;  // NAT29: block 0 in two half-depth parts (the price chose it)
     dispatch::Terms disp;  // TRC: reported (estimate fills it at the solved clock), not in the price
 };
 
@@ -242,6 +246,22 @@ double rm_door_rows_cycles(int64_t rows, int64_t Nt, int64_t pcn, double ob, int
 double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int64_t regions, bool perm);
 // the column runs one datum row of a core's W-tile block splits into (amm_rm::block): W under the column map, else 1
 inline int64_t rm_runs(int64_t W, uint32_t wb) { return wb > 1 ? W : 1; }
+
+// NAT29 HB0 (DESIGN.md 2.115): whether block 0 may go in two half-depth parts (the kernels' scope; debug hook 2D_HB0=0
+// off). The price (estimate, Terms::hb0) decides per configuration; the planner carries it to the chunk (hb0)
+bool hb0_ok(const Cfg& c, const Io& io, uint32_t Kt);
+// the estimate prices HB0 (Terms::hb0) only inside an Hb0Scope: the planner's search runs without it, the call path's
+// HB0 pass re-prices the planned chunks with it (so no plan moves for it)
+namespace hb0_detail {
+inline thread_local bool t_on = false;
+}
+struct Hb0Scope {
+    bool old;
+    Hb0Scope() : old(hb0_detail::t_on) { hb0_detail::t_on = true; }
+    ~Hb0Scope() { hb0_detail::t_on = old; }
+    Hb0Scope(const Hb0Scope&) = delete;
+    Hb0Scope& operator=(const Hb0Scope&) = delete;
+};
 
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,
