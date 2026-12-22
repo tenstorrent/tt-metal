@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""PEFT adapter export under FSDP and 2-D FSDP x TP meshes.
+"""PEFT adapter export, offline checkpoint export, and loading under FSDP and 2-D FSDP x TP meshes.
 
 Its own module because ``test_peft_adapters.py`` holds the module-scoped ``tp_mesh`` fixture open, whereas these tests
 open ``("dp", "fsdp")`` and ``("fsdp", "tp")`` meshes through ``fresh_device_mesh``.
@@ -48,7 +48,8 @@ def _forward_tokens(model) -> None:
 def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect_error):
     """Under FSDP with ``reshard_after_forward=False``:
     - ``export_peft`` refuses while modules are gathered.
-    - After ``reshard()``, ``export_peft`` matches an unsharded model with the same canonical adapter weights bit-for-bit.
+    - After ``reshard()``, ``export_peft`` matches an unsharded model and ``export_peft_from_checkpoint`` bit-for-bit.
+    - A failing ``load_peft`` leaves gathered FSDP state untouched; a valid ``load_peft`` reshards and restores weights.
     """
     with fresh_device_mesh((1, 2), ("dp", "fsdp"), what="PEFT FSDP export"):
         source = tmp_path / "source"
@@ -118,8 +119,8 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
 
 def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
     """On a 2x2 ``("fsdp", "tp")`` mesh, column-parallel ``lora_B`` is sharded on TP (dim -2) AND FSDP (dim -1,
-    halving the local rank dim). Verifies ``export_peft`` recovers the exact canonical rank and weights bit-for-bit
-    matching a replicated model, and runs a forward + backward + ``sync_gradients`` + ``reshard`` step."""
+    halving the local rank dim). Verifies ``export_peft``, ``export_peft_from_checkpoint``, and ``load_peft`` recover
+    the exact canonical rank and weights bit-for-bit, and runs a forward + backward + ``sync_gradients`` step."""
     with fresh_device_mesh((2, 2), ("fsdp", "tp"), what="PEFT FSDP x TP export and backward", require_mgd=True):
         source = tmp_path / "source"
         source.mkdir()

@@ -7,7 +7,6 @@
 from __future__ import annotations
 
 import json
-import math
 import os
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -38,6 +37,7 @@ from ._spec import (
     _leaf,
     _lora_layers,
     _match_target_names,
+    _scaling,
     _validate_adapter_config_args,
     adapter_config,
     lora_to_peft,
@@ -217,7 +217,7 @@ def export_peft_from_checkpoint(
             raise ValueError(f"{name}: expected at least a 2-D canonical shape, got {a_shape}")
         if len(b_shape) < 2:
             raise ValueError(f"{b_name}: expected at least a 2-D canonical shape, got {b_shape}")
-        rank = validate_positive_int(int(b_shape[-1]), what=f"{b_name}.rank")
+        rank = validate_positive_int(b_shape[-1], what=f"{b_name}.rank")
         a_rows = int(a_shape[-2])
         slots, rest = divmod(a_rows, rank)
         n_targets = len(rule.target.tensors)
@@ -235,7 +235,7 @@ def export_peft_from_checkpoint(
                 f"{prefix}: lora_A has {a_rows} rows for adapters of rank {rank} on "
                 f"{projections}, which target_modules {sorted(wanted)} do not match{hint}"
             )
-        scaling = alpha / (math.sqrt(rank) if use_rslora else rank)
+        scaling = _scaling(alpha, rank, use_rslora, what=f"{b_name}.rank")
         layer = LoraLayer(name, b_name, rule, adapted, shared, rank, scaling)
         validate_lora_layer_metadata(layer, entries[name], entries[b_name])
         seen.update(matched)

@@ -18,7 +18,7 @@ from typing import Any
 import numpy as np
 
 import ttml.distributed_checkpointing as dcp
-from ttml.common.utils import BF16_DTYPE, STORED_FLOAT_DTYPES, range_fits_dtype
+from ttml.common.utils import BF16_DTYPE, STORED_FLOAT_DTYPES, range_fits_dtype, validate_non_empty_str
 from ttml.formats import (
     FLOAT_DTYPES,
     FormatSpec,
@@ -69,6 +69,8 @@ def load_peft(
 
         if not isinstance(spec, FormatSpec):
             raise TypeError(f"spec must be a FormatSpec (e.g. from Model.hf_spec()), got {type(spec).__name__}")
+        if base_model_name_or_path is not None:
+            validate_non_empty_str(base_model_name_or_path, name="base_model_name_or_path")
         adapter_path = Path(adapter_dir)
         if not adapter_path.exists():
             raise FileNotFoundError(f"PEFT adapter directory does not exist: {adapter_path}")
