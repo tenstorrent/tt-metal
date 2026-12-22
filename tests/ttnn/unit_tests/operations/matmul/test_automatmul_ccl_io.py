@@ -278,7 +278,7 @@ def test_ag_transposed(mesh_device, device_params, axis, opt):
     through the price's "tr"), with a ttnn weight read in place or a prepared one, a fused bias, a bf8_b output, a bf8_b
     x, an L1 output; "untransposed" (CCL_TR=0) runs the same call on the column-0 plan. GCL15: the transposed plan is
     forced (CCL_TR=2, transposed only), so the test covers the transposed path whatever the planner picks (48e2014a54a
-    picked this call untransposed on QB2; DESIGN.md 2.112 made it transposed again)"""
+    picked this call untransposed on QB2; DESIGN.md 2.114 made it transposed again)"""
     n = ngroups(axis)[1]
     S, K, Nn = 2048, 3072, 768
     torch.manual_seed(0)

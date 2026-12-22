@@ -1107,7 +1107,7 @@ AgPrice price_ag(
             p_ht = std::move(ps[nas + 1]);
         }
     }
-    // GCL15 (DESIGN.md 2.112): on QB2's 4-die ring (a collective plans under the fabric bit), with more activation rows
+    // GCL15 (DESIGN.md 2.114): on QB2's 4-die ring (a collective plans under the fabric bit), with more activation rows
     // per die than weight columns (S > N), an untransposed candidate whose in0 senders bind (its 2D price exposes in0
     // time: Terms::exp_in0 > 0) is not priced where a transposed plan exists (add_cand below). Untransposed, the in0
     // senders (column 0, NoC1, the bit's 1 KiB commands) take their west-door responses round each grid row westward and
@@ -1389,7 +1389,7 @@ AgPrice price_ag(
         return true;
     };
     auto add_cand = [&](const std::optional<Plan2D>& p, bool one) {
-        // GCL15 (DESIGN.md 2.112): an untransposed candidate whose in0 senders bind is not priced (tr_s above)
+        // GCL15 (DESIGN.md 2.114): an untransposed candidate whose in0 senders bind is not priced (tr_s above)
         const Plan2D* q = (p && !(tr_s && in0x(p))) ? &*p : nullptr;
         if (q != nullptr) {
             for (const auto& c : cands) {
@@ -1483,7 +1483,7 @@ AgPrice price_ag(
             o.fused = INF;
         }
     };
-    // GCL15 (DESIGN.md 2.112): kbw_free only where the gather can shorten the call. When the head-ibw plan at the
+    // GCL15 (DESIGN.md 2.114): kbw_free only where the gather can shorten the call. When the head-ibw plan at the
     // weight's own K block (kbw) is stall-free (its fused price is its matmul's: the gather never holds a gate), no other
     // gather K block can shorten the call; the extra ibws it admits only re-open the 2D planner's own close calls (QB2
     // 302916 zones, q4_mlp_gu bf8 S 1024: ibw 8 x 20 K blocks priced 335.67 vs ibw 10 x 16 at 335.76, measured 343.0
