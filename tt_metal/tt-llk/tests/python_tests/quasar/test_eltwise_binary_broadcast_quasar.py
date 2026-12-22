@@ -480,6 +480,64 @@ MATH_TILE_SHAPE_INPUT_DIMS = 3
 
 @pytest.mark.quasar
 @parametrize(
+    formats=[InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)],
+    dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
+    mathop=[MathOperation.Elwmul],
+    broadcast_type=[BroadcastType.Row],
+    math_fidelity=[MathFidelity.HiFi3, MathFidelity.HiFi4],
+    dest_sync=[DestSync.Half],
+    unpack_to_dest=[False],
+    tile_dimensions=lambda formats, broadcast_type: [
+        tile_dims
+        for tile_dims in binary_broadcast_tile_dimensions(
+            formats, broadcast_type, is_perf=False
+        )
+        if tuple(tile_dims) in ((1, 32), (2, 32), (4, 32), (8, 32))
+    ],
+    input_dimensions=runtime(
+        lambda dest_acc, dest_sync, tile_dimensions: binary_broadcast_input_dimensions(
+            dest_acc, dest_sync, tile_dimensions, is_perf=False
+        )[:2]
+    ),
+    acc_to_dest=lambda input_dimensions, tile_dimensions: binary_broadcast_acc_to_dest_modes(
+        input_dimensions, tile_dimensions
+    ),
+    run_types=[[PerfRunType.L1_TO_L1]],
+    loop_factor=[1],
+)
+def test_eltwise_binary_broadcast_row_one_phase_quasar(
+    formats,
+    dest_acc,
+    mathop,
+    broadcast_type,
+    math_fidelity,
+    dest_sync,
+    unpack_to_dest,
+    tile_dimensions,
+    input_dimensions,
+    acc_to_dest,
+    run_types,
+    loop_factor,
+):
+    """HiFi3 and HiFi4 row multiplies of the two-face tiny tiles whose two Float16_b sources lower the schedule to one phase, on several successive tiles with both accumulation modes."""
+    test_eltwise_binary_broadcast_quasar(
+        formats,
+        dest_acc,
+        mathop,
+        broadcast_type,
+        math_fidelity,
+        dest_sync,
+        unpack_to_dest,
+        tile_dimensions,
+        input_dimensions,
+        acc_to_dest,
+        run_types,
+        loop_factor,
+    )
+
+
+@pytest.mark.quasar
+@parametrize(
     formats=[InputOutputFormat(DataFormat.Float32, DataFormat.Float32)],
     dest_acc=lambda formats: get_valid_dest_accumulation_modes(formats),
     mathop=[MathOperation.Elwmul, MathOperation.Elwadd],
