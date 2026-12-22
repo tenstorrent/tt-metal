@@ -153,9 +153,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             // take math's Dest index from the mailbox and release the tile through UNPACK_TO_DEST.
             for (std::uint32_t tile = 0; tile < LOOP_FACTOR * num_tiles; ++tile)
             {
-                (void)mailbox_read(ThreadId::MathThreadId);
-                wait_for_dest_available();
-                t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
+                _perf_unpack_to_dest_handshakes();
 #ifdef ARCH_BLACKHOLE
                 if constexpr (BROADCAST_TYPE != BroadcastType::NONE)
                 {

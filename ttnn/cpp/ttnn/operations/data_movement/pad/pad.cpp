@@ -10,6 +10,7 @@
 #include "ttnn/operations/data_movement/pad/codegen/pad_codegen_supported.hpp"
 #include "ttnn/operations/data_movement/pad/device/pad_device_operation.hpp"
 #include "ttnn/operations/data_movement/sharded/interleaved_to_sharded/interleaved_to_sharded.hpp"
+#include "ttnn/operations/eltwise/unary/unary.hpp"
 #include "ttnn/operations/experimental/reshape/view.hpp"
 #include "ttnn/operations/copy/typecast/typecast.hpp"
 #include "ttnn/operation.hpp"
@@ -680,6 +681,65 @@ ttnn::Tensor pad_with_route(
             return ttnn::to_memory_config(input_tensor, memory_config_arg.value());
         }
         return input_tensor;
+    }
+
+    // An empty input has no pages to read, so the output is all padding. The pad programs read input pages that do
+    // not exist in that case. This runs ahead of the per-layout padding and route checks on purpose: those exist for
+    // how the programs move input data, and here no program runs.
+    if (input_tensor.storage_type() == StorageType::DEVICE && input_tensor.logical_volume() == 0) {
+        const auto output_shape = compute_padded_logical_shape(input_tensor.logical_shape(), working_padding);
+        const auto& requested_config = memory_config_arg.value_or(input_tensor.memory_config());
+        // Allocated and filled on the device, keeping the input's mesh topology: a host upload fails inside trace
+        // capture.
+        const auto output_spec_in = [&](const MemoryConfig& memory_config) {
+            return tt::tt_metal::TensorSpec(
+                output_shape,
+                tt::tt_metal::TensorLayout(
+                    input_tensor.dtype(),
+                    tt::tt_metal::PageConfig(input_tensor.layout(), input_tensor.tensor_spec().tile()),
+                    memory_config));
+        };
+        // An output that is still empty has nothing to fill, so it is allocated in the requested config directly.
+        if (output_shape.volume() == 0) {
+            return create_device_tensor(
+                output_spec_in(requested_config), input_tensor.device(), input_tensor.tensor_topology());
+        }
+        ttnn::Tensor output_tensor = create_device_tensor(
+            output_spec_in(MemoryConfig{TensorMemoryLayout::INTERLEAVED, requested_config.buffer_type()}),
+            input_tensor.device(),
+            input_tensor.tensor_topology());
+        // The pad programs' conversion of the value for each dtype (pack_scalar_into_uint32).
+        const operations::unary::ScalarVariant fill_value = [&]() -> operations::unary::ScalarVariant {
+            switch (input_tensor.dtype()) {
+                case DataType::INT32: return std::bit_cast<int32_t>(pack_scalar_into_uint32(DataType::INT32, value));
+                case DataType::UINT32: return pack_scalar_into_uint32(DataType::UINT32, value);
+                case DataType::UINT16: return static_cast<uint32_t>(float_to_uint16(value));
+                default: return value;
+            }
+        }();
+        output_tensor = ttnn::fill(output_tensor, fill_value, std::nullopt, output_tensor, sub_core_grids);
+        if (requested_config.is_sharded()) {
+            if (memory_config_arg.has_value()) {
+                return ttnn::to_memory_config(output_tensor, requested_config, std::nullopt);
+            }
+            // The input's shard spec was sized for the input, not the larger output, so without a memory_config the
+            // output is HEIGHT_SHARDED over the input's cores, as on the non-empty path, with tile-aligned shards.
+            const auto& padded = output_tensor.padded_shape();
+            // An ND-sharded input may have no legacy shard spec; its grid is the same either way.
+            const auto& input_memory_config = input_tensor.memory_config();
+            const auto& grid = input_memory_config.shard_spec().has_value() ? input_memory_config.shard_spec()->grid
+                                                                            : input_memory_config.nd_shard_spec()->grid;
+            const uint32_t height_alignment =
+                input_tensor.layout() == Layout::TILE ? input_tensor.tensor_spec().tile().get_height() : 1;
+            const uint32_t shard_height = tt::round_up(
+                tt::div_up(static_cast<uint32_t>(padded.volume() / padded[-1]), grid.num_cores()), height_alignment);
+            const MemoryConfig height_sharded{
+                TensorMemoryLayout::HEIGHT_SHARDED,
+                requested_config.buffer_type(),
+                tt::tt_metal::ShardSpec(grid, {shard_height, padded[-1]}, ShardOrientation::ROW_MAJOR)};
+            return ttnn::to_memory_config(output_tensor, height_sharded, std::nullopt);
+        }
+        return output_tensor;
     }
 
     ttnn::Tensor working_tensor = input_tensor;

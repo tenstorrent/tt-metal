@@ -12,11 +12,19 @@ import pytest
 
 import ttnn
 from models.experimental.ops.quasar.gpt_oss.tt import prefetch
+from models.experimental.ops.quasar.gpt_oss.tt.attention.kv_cache import (
+    get_kv_memory_config,
+    paged_kv_cache_geometry,
+)
 from models.experimental.ops.quasar.gpt_oss.tt.experts import decode as experts_decode
+from models.experimental.ops.quasar.gpt_oss.tt.experts import prefill as experts_prefill
+from models.experimental.ops.quasar.gpt_oss.tt.experts.config import ProgramConfig as ExpertProgramConfig
 from models.experimental.ops.quasar.gpt_oss.tt.experts.weights import _pad_sharded_dim
+from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_max_prefill_chunk_size
 from models.experimental.ops.quasar.gpt_oss.utils import quasar_dtype
 
 _MIB = 1 << 20
+_GIB = 1 << 30
 _SATURN_L1_BYTES = 3 * _MIB  # 3,145,728 B per Saturn compute node
 
 
@@ -239,18 +247,64 @@ def test_gate_up_output_memory_config_accounts_for_quasar_bf16(monkeypatch):
 
 
 def test_saturn_mxfp4_ring_fits_3mib_l1(monkeypatch):
-    """Verify MXFP4 120B expert prefetch rings on 3 nodes fit well inside _RING_BUDGET and 3 MiB L1."""
+    """Verify MXFP4 120B expert prefetch rings on 3 nodes expand to 16 K-blocks and leave >2.5 MiB on Saturn L1."""
     if not hasattr(ttnn, "mxfp4"):
         pytest.skip("ttnn.mxfp4 is not available in this build")
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
     monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "3")
     dev_saturn = _fake_device(1, 3, dram_x=8)
     tp1_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 2880), ttnn.mxfp4, dev_saturn))
     tp8_ring = prefetch._expert_ring_bytes(_fake_weight((1, 128, 2880, 384), ttnn.mxfp4, dev_saturn))
-    assert tp1_ring == 2 * 2 * (90 // 3) * 544  # 65,280 B
-    assert tp8_ring == 2 * 2 * (12 // 3) * 544  # 8,704 B
+    assert tp1_ring == 16 * 2 * (90 // 3) * 544  # 522,240 B (510 KiB)
+    assert tp8_ring == 16 * 2 * (12 // 3) * 544  # 69,632 B (68 KiB)
     assert tp1_ring < prefetch._RING_BUDGET
     assert tp8_ring < prefetch._RING_BUDGET
     assert _SATURN_L1_BYTES - tp1_ring > 2.5 * _MIB
+
+
+def test_prefetch_ring_expansion_default_cap_and_override(monkeypatch, expect_error):
+    """Ring sizing expands to 16 even K-blocks within 512 KiB by default, preserves 2-block min, and honors override."""
+    monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+
+    # 120B TP=8 MXFP4 on 2 nodes: 1 K-block = 2 * 6 * 544 = 6,528 B -> 16 blocks = 104,448 B.
+    assert prefetch._ring_bytes_for_block(6528) == 16 * 6528
+    # 120B TP=1 MXFP4 on 2 nodes: 1 K-block = 48,960 B -> capped at 10 even blocks (489,600 B <= 512 KiB).
+    assert prefetch._ring_bytes_for_block(48960) == 10 * 48960
+    assert prefetch._ring_bytes_for_block(48960) <= prefetch._DEFAULT_RING_EXPANSION_CAP
+    # Large BF16 block (300 KiB) stays at the 2-block minimum (600 KiB <= _RING_BUDGET).
+    assert prefetch._ring_bytes_for_block(300 * 1024) == 2 * 300 * 1024
+
+    # Explicit opt-back to 2 K-blocks and deep override up to _RING_BUDGET.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "2")
+    assert prefetch._ring_bytes_for_block(6528) == 2 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "64")
+    assert prefetch._ring_bytes_for_block(6528) == 64 * 6528  # 417,792 B
+    # Override expansion stays within _MAX_DFB_BYTES (1,048,560 B) so BF16 [1024, 512] on 2 nodes
+    # (16,384 B/block) caps at 62 blocks (1,015,808 B) instead of 64 (1,048,576 B > _MAX_DFB_BYTES).
+    assert prefetch._ring_bytes_for_block(16384) == 62 * 16384
+    assert prefetch._ring_bytes_for_block(16384) <= prefetch._MAX_DFB_BYTES
+
+    # Odd target rounds down to an even block count so pusher half_ring is exact.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "9")
+    assert prefetch._ring_bytes_for_block(6528) == 8 * 6528
+
+    monkeypatch.setenv("GPT_OSS_PREFETCH_RING_BLOCKS", "1")
+    with expect_error(ValueError, ">= 2"):
+        prefetch._ring_bytes_for_block(6528)
+
+    # Cap rounding can make width-1 rings larger than width-2 rings (e.g. MXFP8 N=2880 on 2 nodes:
+    # width 2 -> 4*95040 = 380,160 B vs width 1 -> 10*47520 = 475,200 B); _expert_ring_bytes must
+    # reserve at least the max across every supported K-block width.
+    if hasattr(ttnn, "mxfp8_e4m3"):
+        monkeypatch.delenv("GPT_OSS_PREFETCH_RING_BLOCKS", raising=False)
+        monkeypatch.setenv("GPT_OSS_PREFETCH_NODES", "2")
+        dev_2n = _fake_device(3, 2, dram_x=2)
+        reserved = prefetch._expert_ring_bytes(_fake_weight((1, 32, 2880, 2880), ttnn.mxfp8_e4m3, dev_2n))
+        for k_block in (1, 2):
+            need = prefetch._sparse_ring_bytes(SimpleNamespace(in0_block_w=k_block, per_core_N=45), ttnn.mxfp8_e4m3)
+            assert reserved >= need
+        assert reserved == 475200
 
 
 # ---------------------------------------------------------------------------
@@ -460,3 +514,795 @@ def test_topk_router_keeps_interleaved_weight_when_fused_op_enabled(monkeypatch)
     router_32 = TopKRouter(fake_dev, hf_32, state_dict=None)
     assert router_32.use_fused_op is False
     assert as_tensor_mem_cfgs[0] is fake_nd_mem
+
+
+def test_prefill_chunk_and_routed_env_resolution(monkeypatch, expect_error):
+    for var in (
+        "GPT_OSS_MAX_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_ROUTED_PREFILL",
+        "GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE",
+        "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    # Defaults: Quasar caps prefill chunks to 1024 and enables dynamic group-sparse MoE prefill.
+    assert resolve_max_prefill_chunk_size(quasar=True) == 1024
+    assert resolve_max_prefill_chunk_size(quasar=False) == 128 * 1024
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is True
+    assert experts_prefill.routed_prefill_enabled(quasar=False) is False
+
+    cfg = ExpertProgramConfig(sequence_chunk_size=4096, base_down_split_size=1024)
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 1024
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=False) == 4096
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 1024
+
+    # Explicit overrides take precedence.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "256")
+    monkeypatch.setenv("GPT_OSS_ROUTED_PREFILL", "0")
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "128")
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "64")
+    assert resolve_max_prefill_chunk_size(quasar=True) == 256
+    assert experts_prefill.routed_prefill_enabled(quasar=True) is False
+    assert experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True) == 128
+    assert experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024) == 64
+
+    # Non-multiple of 32 is rejected.
+    monkeypatch.setenv("GPT_OSS_MAX_PREFILL_CHUNK_SIZE", "50")
+    with expect_error(ValueError, "multiple of 32"):
+        resolve_max_prefill_chunk_size(quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "48")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_prefill_chunk_size(cfg, quasar=True)
+
+    monkeypatch.setenv("GPT_OSS_EXPERT_DOWN_SPLIT_SIZE", "0")
+    with expect_error(ValueError, "multiple of 32"):
+        experts_prefill.resolve_expert_down_split_size(cfg, seq_len=1024)
+
+
+def test_saturn_prefill_37mib_intermediate_budget(monkeypatch):
+    """Verify resolved Quasar defaults for 1K attention + 120B TP=8 MoE prefill fit Saturn's 37 MiB L1+L3 budget."""
+    for var in ("GPT_OSS_EXPERT_PREFILL_CHUNK_SIZE", "GPT_OSS_EXPERT_DOWN_SPLIT_SIZE"):
+        monkeypatch.delenv(var, raising=False)
+
+    saturn_l1_l3_budget = 37 * _MIB
+    bf16_tile_bytes = 2048
+    mxfp8_tile_bytes = 1056
+    cfg = ExpertProgramConfig(sequence_chunk_size=4096, base_down_split_size=1024)
+    prefill_chunk = resolve_max_prefill_chunk_size(quasar=True)
+    assert prefill_chunk == 1024
+
+    # GPT-OSS-120B TP=8 per-device dims: hidden=2880, intermediate=384 (360 padded to tile),
+    # local_qkv = (64 + 2*8) * 64 / 8 = 640, E=128 experts.
+    for tile_bytes in (bf16_tile_bytes, mxfp8_tile_bytes):
+        expert_chunk = experts_prefill.resolve_expert_prefill_chunk_size(
+            cfg,
+            quasar=True,
+            prefill_chunk_tokens=prefill_chunk,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            activation_tile_bytes=tile_bytes,
+        )
+        down_split = experts_prefill.resolve_expert_down_split_size(
+            cfg,
+            expert_chunk,
+            quasar=True,
+            prefill_chunk_tokens=prefill_chunk,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            activation_tile_bytes=tile_bytes,
+        )
+        assert expert_chunk % 32 == 0 and expert_chunk >= 32
+        assert down_split % 32 == 0 and down_split >= 32
+        budget = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+            prefill_chunk_tokens=prefill_chunk,
+            expert_chunk_tokens=expert_chunk,
+            down_split_tokens=down_split,
+            num_experts=128,
+            intermediate_per_device=384,
+            hidden_size=2880,
+            local_qkv_dim=640,
+            activation_tile_bytes=tile_bytes,
+        )
+        assert budget["attention_bytes"] < 15 * _MIB
+        assert budget["peak_bytes"] <= saturn_l1_l3_budget
+        # Verify the down-routing stage (which explicitly counts the tile-padded [1, E, split, 32]
+        # routing buffer after down_input_split is freed) also stays within budget.
+        assert budget["moe_down_bytes"] <= saturn_l1_l3_budget
+
+    # Realistic lifetime accounting: with retained 1K outer input + residual + 3x gate buffers,
+    # 128-token BF16 chunks and 256-token MXFP8 chunks both exceed 37 MiB.
+    too_large_bf16 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=128,
+        down_split_tokens=32,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=bf16_tile_bytes,
+    )
+    assert too_large_bf16["moe_gate_up_bytes"] > saturn_l1_l3_budget
+
+    too_large_mxfp8 = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=1024,
+        expert_chunk_tokens=256,
+        down_split_tokens=64,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert too_large_mxfp8["moe_gate_up_bytes"] > saturn_l1_l3_budget
+
+    # Sanity check: legacy unchunked 4096-token MoE chunk overflows Saturn's 37 MiB envelope.
+    legacy_4k = experts_prefill.estimate_prefill_peak_intermediate_bytes(
+        prefill_chunk_tokens=4096,
+        expert_chunk_tokens=4096,
+        down_split_tokens=1024,
+        num_experts=128,
+        intermediate_per_device=384,
+        hidden_size=2880,
+        local_qkv_dim=640,
+        activation_tile_bytes=mxfp8_tile_bytes,
+    )
+    assert legacy_4k["peak_bytes"] > saturn_l1_l3_budget
+
+
+def test_generator_chunk_sizing_supports_1k_quasar_and_preserves_2k_default(expect_error):
+    """get_max_prefill_chunk_size and Generator.prefill_forward_single_user_text support 1K and
+    non-power-of-two chunk overrides via gcd(2048, max_chunk) while keeping the 2048 default."""
+    import torch
+
+    from models.experimental.ops.quasar.gpt_oss.tt.model_config import resolve_min_prefill_chunk_size
+    from models.ttt_compat.tt.common import get_max_prefill_chunk_size
+    from models.ttt_compat.tt.generator import Generator
+
+    # Default contract for other models still enforces 2048 alignment.
+    assert get_max_prefill_chunk_size(4096, 4096) == 4096
+    with expect_error(ValueError, "multiple of 2048"):
+        get_max_prefill_chunk_size(4096, 1024)
+
+    # Quasar GPT-OSS derives min_prefill_chunk_size = gcd(2048, max_prefill_chunk_size).
+    assert resolve_min_prefill_chunk_size(1024) == 1024
+    assert get_max_prefill_chunk_size(4096, 1024, min_chunk_size=1024) == 1024
+    assert get_max_prefill_chunk_size(128 * 1024, 1024, min_chunk_size=1024) == 1024
+    assert get_max_prefill_chunk_size(2048, 1024, min_chunk_size=1024) == 1024
+
+    # Non-power-of-two overrides (e.g. 1536, 3072) pick the largest valid divisor of padded 4096.
+    assert resolve_min_prefill_chunk_size(1536) == 512
+    assert get_max_prefill_chunk_size(4096, 1536, min_chunk_size=512) == 1024
+    assert resolve_min_prefill_chunk_size(3072) == 1024
+    assert get_max_prefill_chunk_size(4096, 3072, min_chunk_size=1024) == 2048
+    assert resolve_min_prefill_chunk_size(128 * 1024) == 2048
+
+    # Exercise Generator.prefill_forward_single_user_text end-to-end for a 4096-token prompt with 1K chunks.
+    seen_chunks = []
+
+    class _FakeModel:
+        def prepare_inputs_prefill(self, chunk_tokens, *, start_pos, page_table, chunk_page_table, **kwargs):
+            return (chunk_tokens, None, None, page_table, chunk_page_table, start_pos)
+
+        def ttnn_prefill_forward(self, chunk_tokens, *, chunk_start_idx, chunk_page_table, **kwargs):
+            seen_chunks.append((chunk_tokens.shape[1], chunk_start_idx, chunk_page_table.shape[1]))
+            return "logits"
+
+    gen = Generator.__new__(Generator)
+    gen.model = [_FakeModel()]
+    gen.model_args = [SimpleNamespace(max_prefill_chunk_size=1024, min_prefill_chunk_size=1024)]
+    gen._chunk_prefill_page_table = lambda pt, **kwargs: (pt, 64)
+    gen._chunk_prefill_get_last_token = lambda **kwargs: -1
+
+    tokens = torch.zeros(1, 4096, dtype=torch.int32)
+    page_table = torch.arange(64, dtype=torch.int32).unsqueeze(0)
+    out = gen.prefill_forward_single_user_text(
+        tokens,
+        page_table=page_table,
+        user_id=0,
+        last_token_idx=4095,
+        kv_cache=[SimpleNamespace()],
+    )
+    assert out == "logits"
+    assert seen_chunks == [(1024, 0, 16), (1024, 1024, 16), (1024, 2048, 16), (1024, 3072, 16)]
+
+
+def test_chunk_page_table_preserves_users_row_sharded_isolation(monkeypatch):
+    """Write tables keep -1 on padded tails & inactive rows; chunked SDPA read tables clamp <0 to 0."""
+    import torch
+
+    from models.experimental.ops.quasar.gpt_oss.tt.model import Model
+
+    def _fake_from_torch(tensor, **kwargs):
+        return SimpleNamespace(
+            tensor=tensor.clone(),
+            mapper=kwargs.get("mesh_mapper"),
+            deallocate=lambda *a, **k: None,
+        )
+
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "ShardTensor2dMesh", lambda dev, dims, mesh_shape: ("shard2d", dims, mesh_shape))
+    monkeypatch.setattr(ttnn, "ReplicateTensorToMesh", lambda dev: ("replicate",))
+    monkeypatch.setattr(ttnn, "embedding", lambda toks, w, **kwargs: SimpleNamespace(shape=(1, 1, 64, 16)))
+
+    def _make_model(users_row_sharded):
+        m = Model.__new__(Model)
+        m.mesh_device = SimpleNamespace(shape=(4, 2))
+        m.users_row_sharded = users_row_sharded
+        m.args = SimpleNamespace(max_local_batch_size=8, max_batch_size=32, max_seq_len=256)
+        m._prefill_rope_slices = {}
+        cos = torch.zeros(1, 1, 256, 64)
+        sin = torch.zeros(1, 1, 256, 64)
+        m.rope_setup = SimpleNamespace(cos_matrix_prefill=cos, sin_matrix_prefill=sin)
+        m.embedding_weight = None
+        return m
+
+    tokens = torch.zeros(1, 64, dtype=torch.int32)
+    # Padded prompt tail: last entry is -1 (write sentinel).
+    full_pt = torch.tensor([[10, 11, 12, -1]], dtype=torch.int32)
+    chunk_pt = torch.tensor([[12, -1]], dtype=torch.int32)
+
+    # 1. Chunked users_row_sharded=True, global_user_id=17 -> target_row = 17 // 8 = 2.
+    #    - tt_chunk_page_table (cache fill): keeps -1 on padded tail AND on inactive rows 0, 1, 3.
+    #    - tt_page_table (SDPA read): clamps -1 -> 0 on padded tail AND uses 0 on inactive rows.
+    m_sharded = _make_model(users_row_sharded=True)
+    _, _, _, tt_pt, tt_cpt, _ = m_sharded.prepare_inputs_prefill(
+        tokens,
+        start_pos=64,
+        page_table=full_pt,
+        chunk_page_table=chunk_pt,
+        global_user_id=17,
+    )
+    assert tt_pt.mapper == ("shard2d", (0, None), (4, 2))
+    assert tt_cpt.mapper == ("shard2d", (0, None), (4, 2))
+    assert tt_cpt.tensor.shape == (4, 2)
+    assert torch.equal(tt_cpt.tensor[2], chunk_pt[0])
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_cpt.tensor[inactive_row] == -1)
+    assert torch.all(tt_pt.tensor >= 0)
+    assert torch.equal(tt_pt.tensor[2], torch.tensor([10, 11, 12, 0], dtype=torch.int32))
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_pt.tensor[inactive_row] == 0)
+
+    # 2. Chunked users_row_sharded=False -> chunk_page_table preserves -1, page_table clamps -1 -> 0.
+    m_rep = _make_model(users_row_sharded=False)
+    _, _, _, tt_pt_r, tt_cpt_r, _ = m_rep.prepare_inputs_prefill(
+        tokens,
+        start_pos=64,
+        page_table=full_pt,
+        chunk_page_table=chunk_pt,
+    )
+    assert tt_pt_r.mapper == ("replicate",)
+    assert tt_cpt_r.mapper == ("replicate",)
+    assert torch.equal(tt_cpt_r.tensor, chunk_pt)
+    assert torch.equal(tt_pt_r.tensor, torch.tensor([[10, 11, 12, 0]], dtype=torch.int32))
+
+    # 3. Unchunked users_row_sharded=True (chunk_page_table=None) -> page_table is used for cache fill
+    #    and therefore preserves -1 on padded tail and inactive rows.
+    _, _, _, tt_pt_u, tt_cpt_u, _ = m_sharded.prepare_inputs_prefill(
+        tokens,
+        start_pos=0,
+        page_table=full_pt,
+        chunk_page_table=None,
+        global_user_id=17,
+    )
+    assert tt_cpt_u is None
+    assert torch.equal(tt_pt_u.tensor[2], full_pt[0])
+    for inactive_row in (0, 1, 3):
+        assert torch.all(tt_pt_u.tensor[inactive_row] == -1)
+
+
+def test_saturn_128k_paged_kv_cache_geometry_and_budget(monkeypatch, expect_error):
+    """Verify Saturn 128K paged KV geometry & tile-packed memory budgets (Target 1 B=1 & Target 2 TP=8 B=4).
+
+    GPT-OSS-120B has 36 layers: 18 odd full-attention layers (128K KV) and 18 even SWA-128 layers
+    (128-token KV). Verify packed-format metadata overhead (MXFP8 1056 B/tile, BF8 1088 B/tile,
+    BF16 2048 B/tile) for both uniform and hybrid budgets.
+    """
+    # Target 1: 1-Module, TP=1, B=1, S=128K, 36 layers, 8 KV heads, head_dim=64, block_size=64.
+    # Default packed 8-bit format is Quasar MXFP8 (1056 B / 32x32 tile = 1024 elem + 32 B scales).
+    t1_uniform_mxfp8 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        tile_bytes=1056,
+    )
+    assert t1_uniform_mxfp8["local_kv_heads"] == 8
+    assert t1_uniform_mxfp8["blocks_per_user"] == 2048
+    assert t1_uniform_mxfp8["total_blocks"] == 2048
+    assert t1_uniform_mxfp8["tile_bytes"] == 1056
+    assert t1_uniform_mxfp8["total_bytes"] == 36 * 2048 * 64 * 1056
+
+    t1_hybrid_mxfp8 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        tile_bytes=1056,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    # 18 full-attention layers at MXFP8 (1056/1024 * 2.25 GiB = 2.3203125 GiB) + 18 SWA-128 layers.
+    assert t1_hybrid_mxfp8["full_attn_bytes"] == 18 * 2048 * 64 * 1056
+    assert t1_hybrid_mxfp8["full_attn_bytes"] > int(2.25 * _GIB)
+    assert t1_hybrid_mxfp8["swa_bytes"] == 18 * 2 * 64 * 1056
+    assert t1_hybrid_mxfp8["total_bytes"] == t1_hybrid_mxfp8["full_attn_bytes"] + t1_hybrid_mxfp8["swa_bytes"]
+
+    t1_hybrid_bf8 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        dtype=ttnn.bfloat8_b,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t1_hybrid_bf8["tile_bytes"] == 1088
+    assert t1_hybrid_bf8["full_attn_bytes"] == 18 * 2048 * 64 * 1088
+
+    t1_hybrid_bf16 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=1,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=1,
+        dtype=ttnn.bfloat16,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t1_hybrid_bf16["tile_bytes"] == 2048
+    assert t1_hybrid_bf16["full_attn_bytes"] == int(4.5 * _GIB)
+    assert t1_hybrid_bf16["total_bytes"] == int(4.5 * _GIB) + int(4.5 * _MIB)
+    # Packed 8-bit formats carry per-tile metadata, so BF16 is strictly less than 2x MXFP8.
+    assert t1_hybrid_bf16["total_bytes"] < 2 * t1_hybrid_mxfp8["total_bytes"]
+
+    # Target 2: 8-Module, TP=8, B=4, S=128K, 36 layers (1 local KV head per module).
+    t2_hybrid_mxfp8 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=4,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=8,
+        tile_bytes=1056,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t2_hybrid_mxfp8["local_kv_heads"] == 1
+    assert t2_hybrid_mxfp8["blocks_per_user"] == 2048
+    assert t2_hybrid_mxfp8["total_blocks"] == 8192
+    assert t2_hybrid_mxfp8["full_attn_bytes"] == 18 * 8192 * 8 * 1056
+    assert t2_hybrid_mxfp8["total_bytes"] == 18 * (8192 + 8) * 8 * 1056
+
+    t2_hybrid_bf16 = paged_kv_cache_geometry(
+        max_seq_len=128 * 1024,
+        batch_size=4,
+        num_kv_heads=8,
+        head_dim=64,
+        block_size=64,
+        num_layers=36,
+        tp=8,
+        dtype=ttnn.bfloat16,
+        sliding_window_layers=18,
+        sliding_window_size=128,
+    )
+    assert t2_hybrid_bf16["full_attn_bytes"] == int(2.25 * _GIB)
+    assert t2_hybrid_bf16["total_bytes"] == int(2.25 * _GIB) + int(2.25 * _MIB)
+
+    with expect_error(ValueError, "multiple of 32"):
+        paged_kv_cache_geometry(
+            max_seq_len=1024, batch_size=1, num_kv_heads=8, head_dim=64, block_size=50, num_layers=1
+        )
+
+    # get_kv_memory_config clamps kv_num_cores to grid_cores so B=4 does not fail on 2x1 or 1x3 grids.
+    monkeypatch.delenv("TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE", raising=False)
+    for grid_xy, expected_cores in [((2, 1), 2), ((1, 3), 3), ((4, 1), 4), ((8, 4), 4)]:
+        dev = _fake_device(*grid_xy, dram_x=8)
+        mem_cfg = get_kv_memory_config(dev, max_local_batch_size=4, num_local_kv_heads=8, head_dim=64)
+        assert mem_cfg.shard_spec.grid.num_cores() == expected_cores
+        assert tuple(mem_cfg.shard_spec.shape) == (32, 64)
+
+
+def test_quasar_rope_setup_small_grid_uses_interleaved_batch_mats(monkeypatch):
+    """On small Quasar grids (2x1, 1x3, 2x2) with B=4 > grid_cores, RotarySetup must use the
+    actual compute grid and keep transformation_mat + get_rot_mats() DRAM-interleaved."""
+    import torch
+
+    from models.ttt_compat.tt import rope as rope_mod
+
+    monkeypatch.setattr(ttnn, "get_arch_name", lambda: "quasar")
+    monkeypatch.setattr(rope_mod, "get_rot_mats", lambda **kw: ("cos_tbl", "sin_tbl"))
+    monkeypatch.setattr(rope_mod, "replicate_tensor_to_mesh_mapper", lambda dev: None)
+
+    def _forbid_sharded(*args, **kwargs):
+        raise AssertionError("RotarySetup must not shard B=4 across unavailable cores on small Quasar grids")
+
+    monkeypatch.setattr(ttnn, "num_cores_to_corerangeset", _forbid_sharded)
+    monkeypatch.setattr(ttnn, "create_sharded_memory_config", _forbid_sharded)
+    monkeypatch.setattr(ttnn, "interleaved_to_sharded", _forbid_sharded)
+
+    class _FakeTensor:
+        def __init__(self, data, mem_cfg):
+            self.data = data
+            self._mem_cfg = mem_cfg
+            self.shape = tuple(data.shape)
+
+        def memory_config(self):
+            return self._mem_cfg
+
+        def __getitem__(self, slc):
+            return _FakeTensor(self.data[slc], self._mem_cfg)
+
+    monkeypatch.setattr(ttnn, "from_torch", lambda t, **kw: _FakeTensor(t, kw.get("memory_config")))
+    monkeypatch.setattr(ttnn, "as_tensor", lambda t, **kw: SimpleNamespace(device=kw.get("device"), shape=t.shape))
+    monkeypatch.setattr(
+        ttnn,
+        "embedding",
+        lambda idxs, tbl, **kw: _FakeTensor(torch.zeros(1, 32, 64), kw.get("memory_config")),
+    )
+    monkeypatch.setattr(ttnn, "unsqueeze_to_4D", lambda x: _FakeTensor(x.data.unsqueeze(0), x._mem_cfg))
+    monkeypatch.setattr(ttnn, "transpose", lambda x, d0, d1: _FakeTensor(x.data.transpose(d0, d1), x._mem_cfg))
+
+    for grid_xy in ((2, 1), (1, 3)):
+        dev = _fake_device(*grid_xy, dram_x=2)
+        dev.shape = (1, 1)
+        rs = rope_mod.RotarySetup(device=dev, batch_size=4, head_dim=64, max_seq_len=256, rope_theta=150000.0)
+        assert (rs.core_grid.x, rs.core_grid.y) == grid_xy
+        assert rs._interleaved_batch_mats is True
+        assert rs.batch_grid is None
+        assert rs.transformation_mat.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        cos, sin = rs.get_rot_mats(torch.tensor([0, 1, 2, 3], dtype=torch.int32))
+        assert cos.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        assert sin.memory_config() == ttnn.DRAM_MEMORY_CONFIG
+        assert cos.shape[1] == 4 and sin.shape[1] == 4
+
+
+def test_attention_decode_microbatch_rejects_non_paged(monkeypatch, expect_error):
+    """When batch_size > grid_cores on a small grid, non-paged decode raises NotImplementedError."""
+    from models.experimental.ops.quasar.gpt_oss.tt.attention.decode import decode_forward as attn_decode_forward
+
+    monkeypatch.delenv("TT_METAL_CORE_GRID_OVERRIDE_TODEPRECATE", raising=False)
+    dev = _fake_device(2, 1, dram_x=2)
+    hs = SimpleNamespace(shape=(1, 1, 4, 128))
+    with expect_error(NotImplementedError, "requires paged attention"):
+        attn_decode_forward(
+            hidden_states=hs,
+            rope_mats=(None, None),
+            weights=None,
+            kv_cache=None,
+            config=SimpleNamespace(num_kv_heads=8, head_dim=64),
+            mesh_config=None,
+            mesh_device=dev,
+            program_config=None,
+            transformation_mat=None,
+            kv_mem_cfg=None,
+            position_idx=None,
+            page_table=None,
+            ccl_manager=None,
+        )
+
+
+def test_zero_sync_prefetch_uses_op_signals_without_host_sync(monkeypatch):
+    """Verify zero-sync sparse_matmul orders masks with op signals + persistent slots and zero host syncs."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "3")
+
+    events = []
+    allocated_slots = []
+
+    class _FakeSlot:
+        def __init__(self, idx, shape, dtype):
+            self.idx = idx
+            self.shape = shape
+            self.dtype = dtype
+            self._alive = True
+
+        def is_allocated(self):
+            return self._alive
+
+        def deallocate(self, force=False):
+            self._alive = False
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("ttnn.synchronize_device must not be called in zero-sync prefetch mode")
+
+    def _fake_from_torch(t, *, device, dtype, layout, memory_config):
+        slot = _FakeSlot(len(allocated_slots), tuple(t.shape), dtype)
+        allocated_slots.append(slot)
+        return slot
+
+    def _fake_copy(src, dst):
+        events.append(("copy", getattr(dst, "idx", None)))
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_stop(dev):
+        events.append(("stop",))
+
+    def _fake_sparse_mm(a, b, *, sparsity, **kwargs):
+        events.append(("sparse_mm", getattr(sparsity, "idx", None)))
+        return SimpleNamespace(shape=a.shape)
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid_sync)
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "copy", _fake_copy)
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "stop_tensor_prefetcher", _fake_stop, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    assert prefetch.zero_sync_enabled() is True
+
+    act = SimpleNamespace(shape=(1, 1, 32, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    wt = SimpleNamespace(shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    mask = SimpleNamespace(shape=(1, 1, 1, 32), dtype=ttnn.bfloat16)
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    # Run 4 calls across a 3-slot ring: allocates exactly 3 slots once, wraps 0 -> 1 -> 2 -> 0, 0 host syncs.
+    for _ in range(4):
+        prefetch.sparse_matmul(act, wt, sparsity=mask, nnz=None, program_config=pc, dtype=ttnn.bfloat16)
+
+    assert len(allocated_slots) == 3
+    assert events == [
+        ("copy", 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 0),
+        ("copy", 1),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 1),
+        ("copy", 2),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 2),
+        ("copy", 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", 0),
+    ]
+
+    prefetch.stop(dev)
+    assert all(not s.is_allocated() for s in allocated_slots)
+
+    # Opt-out flag cleanly disables zero-sync mode.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "0")
+    assert prefetch.zero_sync_enabled() is False
+
+
+def test_zero_sync_prefetch_multi_group_per_group_staging(monkeypatch):
+    """Multi-group zero-sync sparse_matmul stages each group's sliced mask row into its own slot with 0 host syncs."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_MASK_SLOTS", "4")
+
+    events = []
+    allocated_slots = []
+    temps = []
+
+    class _FakeBuf:
+        def __init__(self, shape, dtype, label=None):
+            self.shape = shape
+            self.dtype = dtype
+            self.label = label
+            self._alive = True
+
+        def is_allocated(self):
+            return self._alive
+
+        def deallocate(self, force=False):
+            self._alive = False
+
+    def _forbid_sync(*args, **kwargs):
+        raise AssertionError("ttnn.synchronize_device must not be called in multi-group zero-sync mode")
+
+    def _fake_from_torch(tensor, **kwargs):
+        slot = _FakeBuf(tuple(tensor.shape), kwargs.get("dtype"), label=len(allocated_slots))
+        allocated_slots.append(slot)
+        return slot
+
+    def _fake_slice(tensor, starts, ends):
+        shape = tuple(e - s for s, e in zip(starts, ends))
+        buf = _FakeBuf(shape, tensor.dtype, label=("slice", starts))
+        temps.append(buf)
+        return buf
+
+    def _fake_copy(src, dst):
+        events.append(("copy", src.label, dst.label))
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_sparse_mm(a, b, *, sparsity, **kwargs):
+        events.append(("sparse_mm", a.label, sparsity.label, kwargs.get("nnz")))
+        out = _FakeBuf((1, 1, 1, 32, 32, 64), a.dtype, label=("out", sparsity.label))
+        temps.append(out)
+        return out
+
+    def _fake_concat(outs, *, dim, memory_config=None):
+        events.append(("concat", dim, [o.label for o in outs]))
+        return _FakeBuf((1, len(outs), 1, 32, 32, 64), outs[0].dtype, label="concat_out")
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid_sync)
+    monkeypatch.setattr(ttnn, "from_torch", _fake_from_torch)
+    monkeypatch.setattr(ttnn, "slice", _fake_slice)
+    monkeypatch.setattr(ttnn, "copy", _fake_copy)
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn, "concat", _fake_concat)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    act = SimpleNamespace(shape=(1, 2, 32, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    wt = SimpleNamespace(shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    mask = SimpleNamespace(shape=(1, 1, 2, 32), dtype=ttnn.bfloat16)
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    out = prefetch.sparse_matmul(act, wt, sparsity=mask, nnz=None, program_config=pc, dtype=ttnn.bfloat16)
+    assert out.label == "concat_out"
+    assert events == [
+        ("copy", ("slice", [0, 0, 0, 0]), 0),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", ("slice", [0, 0, 0, 0]), 0, None),
+        ("copy", ("slice", [0, 0, 1, 0]), 1),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", ("slice", [0, 1, 0, 0]), 1, None),
+        ("concat", 1, [("out", 0), ("out", 1)]),
+    ]
+    assert all(not t.is_allocated() for t in temps)
+    assert all(s.is_allocated() for s in allocated_slots)
+
+
+def test_indexed_decode_topk_signal_and_single_wait_contract(monkeypatch):
+    """W4.1b contract: topk raises op signal 0 once; gate waits once; up & down reuse indices cleanly."""
+    monkeypatch.setenv("PREFETCH_WITH_SPARSE_MATMUL", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_ZERO_SYNC", "1")
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "1")
+
+    events = []
+
+    def _forbid(name):
+        def _fn(*args, **kwargs):
+            raise AssertionError(f"{name} must not be called in indexed decode path")
+
+        return _fn
+
+    def _fake_signal(dev, sig_id):
+        events.append(("signal", sig_id))
+
+    def _fake_wait(dev, sig_id, capture_into_trace=False):
+        events.append(("wait", sig_id, capture_into_trace))
+
+    def _fake_sparse_mm(a, b, *, sparsity, indices=None, **kwargs):
+        assert "nnz" not in kwargs, "nnz must not be passed together with indices"
+        events.append(("sparse_mm", b.name, indices is not None, kwargs.get("is_input_a_sparse", False)))
+        return SimpleNamespace(shape=a.shape)
+
+    dev = _fake_device(2, 1, dram_x=2)
+    session = prefetch._Session(dev)
+    session.started = True
+    session.pipes = "fake_pipes"
+    session.ring_bytes = 4096
+    monkeypatch.setitem(prefetch._sessions, id(dev), session)
+
+    monkeypatch.setattr(prefetch, "is_quasar", lambda: True)
+    monkeypatch.setattr(ttnn, "synchronize_device", _forbid("synchronize_device"))
+    monkeypatch.setattr(ttnn, "copy", _forbid("copy"))
+    monkeypatch.setattr(ttnn, "sparse_matmul", _fake_sparse_mm)
+    monkeypatch.setattr(ttnn.experimental, "signal_tensor_prefetcher", _fake_signal, raising=False)
+    monkeypatch.setattr(ttnn.experimental, "queue_tensor_prefetcher_wait_for_signal", _fake_wait, raising=False)
+    monkeypatch.setattr(prefetch, "_as_grouped_weight", lambda w: w)
+    monkeypatch.setattr(prefetch, "_ensure_started", lambda d: None)
+    monkeypatch.setattr(prefetch, "_ensure_pipes", lambda d, r: "fake_pipes")
+    monkeypatch.setattr(prefetch, "_sparse_program_config", lambda c, w, per_core_m=None: c)
+    monkeypatch.setattr(prefetch, "_sparse_ring_bytes", lambda c, dt: 4096)
+    monkeypatch.setattr(prefetch, "_l1_budget", lambda d: 2 * _MIB)
+
+    assert prefetch.indexed_decode_enabled() is True
+
+    act = SimpleNamespace(shape=(1, 1, 1, 64), dtype=ttnn.bfloat16, device=lambda: dev)
+    w_gate = SimpleNamespace(
+        name="gate", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_up = SimpleNamespace(
+        name="up", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    w_down = SimpleNamespace(
+        name="down", shape=(1, 32, 64, 64), padded_shape=(1, 32, 64, 64), dtype=ttnn.bfloat16, device=lambda: dev
+    )
+    dummy_mask = SimpleNamespace(shape=(1, 1, 1, 32), dtype=ttnn.bfloat16)
+    ids = SimpleNamespace(shape=(1, 4), dtype="uint16")
+    pc = SimpleNamespace(per_core_M=1, per_core_N=1, in0_block_w=2)
+
+    # 1. topk-signaled path: gate waits once (no extra signal_tensor_prefetcher); up and down skip wait & signal.
+    prefetch.mark_indices_signaled(dev, ids, signal_id=0)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, nnz=4, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(
+        act, w_up, sparsity=dummy_mask, indices=ids, nnz=None, program_config=pc, dtype=ttnn.bfloat16
+    )
+    prefetch.sparse_matmul(
+        act,
+        w_down,
+        sparsity=dummy_mask,
+        indices=ids,
+        is_input_a_sparse=True,
+        program_config=pc,
+        dtype=ttnn.bfloat16,
+    )
+    prefetch.clear_indices_state(dev, ids)
+
+    assert events == [
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("sparse_mm", "up", True, False),
+        ("sparse_mm", "down", True, True),
+    ]
+    assert not session.signaled_indices
+    assert not session.ready_indices
+
+    # 2. Standalone caller (no mark_indices_signaled): emits signal + wait on every call (safe for in-place reuse).
+    events.clear()
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    prefetch.sparse_matmul(act, w_gate, sparsity=dummy_mask, indices=ids, program_config=pc, dtype=ttnn.bfloat16)
+    assert events == [
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+        ("signal", 0),
+        ("wait", 0, True),
+        ("sparse_mm", "gate", True, False),
+    ]
+
+    # 3. Opt-out flag cleanly disables indexed decode.
+    monkeypatch.setenv("GPT_OSS_PREFETCH_INDEXED_DECODE", "0")
+    assert prefetch.indexed_decode_enabled() is False
