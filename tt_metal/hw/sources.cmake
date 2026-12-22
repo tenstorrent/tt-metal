@@ -331,6 +331,9 @@ set(HW_JIT_API_HEADERS
     inc/internal/tensor/dspec.h
     inc/internal/tensor/generated_noc_addr.h
     inc/internal/tensor/helpers.h
+    inc/internal/tensor/lta_layout.h
+    inc/internal/tensor/lta_layout_args.h
+    inc/internal/tensor/page_coord.h
     inc/internal/tensor/transfer_noc_addr.h
     inc/internal/tt-1xx/cache.h
     inc/internal/tt-1xx/blackhole/arc_pmm.h

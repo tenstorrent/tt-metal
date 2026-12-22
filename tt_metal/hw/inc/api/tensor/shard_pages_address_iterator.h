@@ -7,6 +7,7 @@
 #include <array>
 #include <cstddef>
 #include "api/tensor/page.h"
+#include "internal/tensor/page_coord.h"
 
 namespace tensor_accessor {
 
@@ -186,14 +187,8 @@ private:
     // Calculates global page coordinate and checks if it's within logical tensor bounds
     bool update_global_page_coord() {
         const auto& dspec = accessor.dspec();
-        for (uint32_t i = 0; i < dspec.rank(); ++i) {
-            global_page_coord[i] = shard_coord[i] * dspec.shard_shape()[i] + local_page_coord[i];
-            // Check bounds - some shards at edges might have fewer pages (in case of padding)
-            if (global_page_coord[i] >= dspec.tensor_shape()[i]) {
-                return false;  // Page is outside logical tensor bounds
-            }
-        }
-        return true;
+        return detail::shard_page_in_tensor(
+            dspec.rank(), shard_coord, local_page_coord, dspec.shard_shape(), dspec.tensor_shape(), global_page_coord);
     }
 
     // Calculates shard coordinate, page coordinate within shard, and global page coordinate
@@ -201,18 +196,10 @@ private:
         const auto& dspec = accessor.dspec();
 
         // Calculate shard coordinates once and store them
-        uint32_t remaining_shard_id = shard_id;
-        for (int i = dspec.rank() - 1; i >= 0; --i) {
-            shard_coord[i] = remaining_shard_id % dspec.shard_grid()[i];
-            remaining_shard_id /= dspec.shard_grid()[i];
-        }
+        detail::unflatten_row_major(shard_id, dspec.shard_grid(), dspec.rank(), shard_coord);
 
         // Calculate initial page coordinates within shard
-        uint32_t temp_page_id = page_id_in_shard;
-        for (int i = dspec.rank() - 1; i >= 0; --i) {
-            local_page_coord[i] = temp_page_id % dspec.shard_shape()[i];
-            temp_page_id /= dspec.shard_shape()[i];
-        }
+        detail::unflatten_row_major(page_id_in_shard, dspec.shard_shape(), dspec.rank(), local_page_coord);
 
         // Calculate initial global coordinates
         return update_global_page_coord();
