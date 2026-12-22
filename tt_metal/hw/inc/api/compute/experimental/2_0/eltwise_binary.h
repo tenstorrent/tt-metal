@@ -129,7 +129,7 @@ ALWI void add_tiles(
     std::uint32_t itile1,
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(AShape), "add_tiles: illegal tile shape for operand A.");
-    static_assert(same_tile_shape(AShape, BShape), "add_tiles: operands A and B must have the same tile shape.");
+    static_assert(AShape == BShape, "add_tiles: operands A and B must have the same tile shape.");
     UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
         detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
     MATH((llk_math_eltwise_binary<
@@ -167,7 +167,7 @@ ALWI void sub_tiles(
     std::uint32_t itile1,
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(AShape), "sub_tiles: illegal tile shape for operand A.");
-    static_assert(same_tile_shape(AShape, BShape), "sub_tiles: operands A and B must have the same tile shape.");
+    static_assert(AShape == BShape, "sub_tiles: operands A and B must have the same tile shape.");
     UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
         detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
     MATH((llk_math_eltwise_binary<
@@ -205,7 +205,7 @@ ALWI void mul_tiles(
     std::uint32_t itile1,
     std::uint32_t idst) {
     static_assert(is_legal_tile_shape(AShape), "mul_tiles: illegal tile shape for operand A.");
-    static_assert(same_tile_shape(AShape, BShape), "mul_tiles: operands A and B must have the same tile shape.");
+    static_assert(AShape == BShape, "mul_tiles: operands A and B must have the same tile shape.");
     UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
         detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
     MATH((llk_math_eltwise_binary<
@@ -247,7 +247,7 @@ ALWI void add_block(
     std::uint32_t start_idst,
     std::uint32_t ntiles) {
     static_assert(is_legal_tile_shape(AShape), "add_block: illegal tile shape for operand A.");
-    static_assert(same_tile_shape(AShape, BShape), "add_block: operands A and B must have the same tile shape.");
+    static_assert(AShape == BShape, "add_block: operands A and B must have the same tile shape.");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
         add_tiles<is_fp32_dest_acc_en>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
@@ -283,7 +283,7 @@ ALWI void sub_block(
     std::uint32_t start_idst,
     std::uint32_t ntiles) {
     static_assert(is_legal_tile_shape(AShape), "sub_block: illegal tile shape for operand A.");
-    static_assert(same_tile_shape(AShape, BShape), "sub_block: operands A and B must have the same tile shape.");
+    static_assert(AShape == BShape, "sub_block: operands A and B must have the same tile shape.");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
         sub_tiles<is_fp32_dest_acc_en>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
@@ -319,7 +319,7 @@ ALWI void mul_block(
     std::uint32_t start_idst,
     std::uint32_t ntiles) {
     static_assert(is_legal_tile_shape(AShape), "mul_block: illegal tile shape for operand A.");
-    static_assert(same_tile_shape(AShape, BShape), "mul_block: operands A and B must have the same tile shape.");
+    static_assert(AShape == BShape, "mul_block: operands A and B must have the same tile shape.");
     for (std::uint32_t i = 0; i < ntiles; ++i) {
         mul_tiles<is_fp32_dest_acc_en>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
