@@ -315,7 +315,7 @@ _BUILTIN_TRANSFORMS = (Transpose, RopePermute, AddOffset)
 
 def _transform_sig(tr: TensorTransform) -> Any:
     """Process-stable signature for rank agreement; post-placement CRC32 backstops custom transform behavior."""
-    if isinstance(tr, _BUILTIN_TRANSFORMS):
+    if type(tr) in _BUILTIN_TRANSFORMS:
         return (
             type(tr).__qualname__,
             [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],

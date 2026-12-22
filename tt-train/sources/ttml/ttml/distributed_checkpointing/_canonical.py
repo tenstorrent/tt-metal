@@ -746,30 +746,47 @@ def _assign_canonical_stream(
     resolved_group = _resolve_group(ranks, preserve_single_errors=streaming) if group is None else group
     initial_op = wording.op if isinstance(wording, AssignWording) else "assign_canonical"
 
+    def check_arguments():
+        if wording is not None:
+            if not isinstance(wording, AssignWording):
+                raise TypeError(f"wording must be an AssignWording or None, got {type(wording).__name__}")
+            resolved_wording = wording
+        else:
+            resolved_wording = _DEFAULT_ASSIGN_WORDING
+        allowed_roles = _validate_model_roles(roles)
+        holding = mesh_holding() if resolved_group.subset else None
+        return resolved_wording, allowed_roles, holding
+
+    checked_args: tuple[AssignWording, frozenset[str]] | None = None
+    if resolved_group.subset:
+        resolved_wording, allowed_roles, holding = _run_phase(
+            resolved_group,
+            f"checking the arguments for {initial_op}",
+            check_arguments,
+            preserve_single_errors=streaming,
+        )
+        resolved_group.require_whole_meshes(holding)
+        checked_args = (resolved_wording, allowed_roles)
+
     with ExitStack() as stack:
 
         def prepare_and_check():
-            if wording is not None:
-                if not isinstance(wording, AssignWording):
-                    raise TypeError(f"wording must be an AssignWording or None, got {type(wording).__name__}")
-                resolved_wording = wording
+            if checked_args is not None:
+                res_wording, roles_set = checked_args
             else:
-                resolved_wording = _DEFAULT_ASSIGN_WORDING
-            allowed_roles = _validate_model_roles(roles)
+                res_wording, roles_set, _ = check_arguments()
             plan = prepare(stack)
             if not isinstance(plan, CanonicalAssignPlan):
                 raise TypeError(f"prepare must return a CanonicalAssignPlan, got {type(plan).__name__}")
             agree_hash = state_hash(plan.agreement.state) if plan.agreement is not None else None
-            holding = mesh_holding() if resolved_group.subset else None
-            return resolved_wording, allowed_roles, plan, agree_hash, holding
+            return res_wording, roles_set, plan, agree_hash
 
-        resolved_wording, allowed_roles, plan, agree_hash, holding = _run_phase(
+        resolved_wording, allowed_roles, plan, agree_hash = _run_phase(
             resolved_group,
             f"preparing {initial_op}",
             prepare_and_check,
             preserve_single_errors=streaming,
         )
-        resolved_group.require_whole_meshes(holding)
         val_phase = f"validating the model for {resolved_wording.op}"
         plc_phase = f"placing weights for {resolved_wording.op}"
 
@@ -958,8 +975,9 @@ def assign_canonical_stream(
     ``roles`` selects which model tensor roles are matched (``"param"``, ``"buffer"``, or ``None`` for both). Pass
     *wording* (:class:`AssignWording`) to customize user-facing phase names and partial-failure advice.
 
-    Collective under ``tt-run``: every rank in the context must call ``assign_canonical_stream`` unless *ranks* scopes
-    the call (e.g. ``ranks=[0]`` when only rank 0 owns a whole mesh). When running with more than one rank, streamed
+    Collective under ``tt-run``: every listed rank (every rank of the context when *ranks* is ``None``) must call
+    ``assign_canonical_stream`` with matching plan/agreement inputs (e.g. ``ranks=[0]`` when only rank 0 owns a whole
+    mesh). When running with more than one rank, streamed
     tensor contents are verified across ranks via a running CRC32 after placement, and any non-``CheckpointError``
     exception raised in *prepare*, *validate_model*, or placement (such as ``TypeError``, ``ValueError``,
     ``FileNotFoundError``, ``RuntimeError``, or ``OSError``) is wrapped in ``CheckpointError`` on every rank (preserving
@@ -991,8 +1009,9 @@ def assign_canonical(model, arrays: Mapping[str, np.ndarray], *, ranks: Sequence
     whole, in host memory until the call returns; to bound that for a full model, assign the parameters in batches
     (each call is a collective).
 
-    Collective under ``tt-run``: every rank must call ``assign_canonical`` with the same ``(name, shape, dtype)``
-    arrays and equal values in the same order unless *ranks* scopes the call (e.g. ``ranks=[0]``); ranks agree on a
+    Collective under ``tt-run``: every listed rank (every rank of the context when *ranks* is ``None``) must call
+    ``assign_canonical`` with the same ``(name, shape, dtype)`` arrays and equal values in the same order (e.g.
+    ``ranks=[0]``); the listed ranks agree on a
     hash of that list (including a CRC32 of each array's bytes when running with more than one rank) before any FSDP
     reshard or device write. Unknown names are judged over the union of ranks (supporting multi-mesh and pipeline worlds
     where ranks hold different parameters), and each rank places only the parameters it holds."""

@@ -564,7 +564,7 @@ def test_multirank_hf_load_same_path_divergent_bytes_caught_by_crc(multirank_hf_
     ), crc_err
 
 
-def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backstop(multirank_hf_env, expect_error):
+def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backstop(multirank_hf_env):
     env = multirank_hf_env
 
     # Built-in transforms sign their fields; distinct named CustomTransform functions sign distinct qualnames.
@@ -585,7 +585,8 @@ def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backsto
     assert reader_mod._rule_agreement_sig(r_fn_a) != reader_mod._rule_agreement_sig(r_fn_b)
     assert "0x" not in str(reader_mod._rule_agreement_sig(r_fn_a))
 
-    # Non-dataclass TensorTransform and dataclass TensorTransform holding a callable both work on 1-rank & 2-rank hf.load.
+    # Non-dataclass TensorTransform, dataclass TensorTransform holding a callable, and dataclass subclass of a built-in
+    # transform holding a non-JSON-serializable field all work on 1-rank & 2-rank hf.load.
     class _PlainTransform(TensorTransform):
         def forward_shape(self, shape):
             return shape
@@ -615,10 +616,18 @@ def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backsto
         def inverse_np(self, x):
             return self.fn(x)
 
+    @dataclasses.dataclass(frozen=True)
+    class _SubAddOffset(AddOffset):
+        fn: object = fn_a
+
     assert reader_mod._transform_sig(_PlainTransform()) == reader_mod._transform_sig(_PlainTransform())
     assert "0x" not in str(reader_mod._transform_sig(_DcTransform(fn_a)))
+    assert reader_mod._transform_sig(_SubAddOffset(1.0, fn_a)) == (
+        _SubAddOffset.__module__,
+        _SubAddOffset.__qualname__,
+    )
 
-    def run_custom_subclass(tr):
+    def run_custom_subclass(tr, n_ranks):
         def body(group, _fake):
             env.tls.rank = group.rank
             env.tls.group = group
@@ -630,11 +639,12 @@ def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backsto
             )
             return hf_format.load(env.model, env.d1, spec=spec)
 
-        return run_ranks(2, body)
+        return run_ranks(n_ranks, body)
 
-    for tr in (_PlainTransform(), _DcTransform(fn_a)):
-        ok_res, ok_err = run_custom_subclass(tr)
-        assert not ok_err and all(val.loaded == ("p1", "p2") for val in ok_res.values()), (ok_res, ok_err)
+    for tr in (_PlainTransform(), _DcTransform(fn_a), _SubAddOffset(1.0, fn_a)):
+        for n_ranks in (1, 2):
+            ok_res, ok_err = run_custom_subclass(tr, n_ranks)
+            assert not ok_err and all(val.loaded == ("p1", "p2") for val in ok_res.values()), (ok_res, ok_err)
 
     # Divergent CustomTransform closure values (same type/qualname) are caught by post-placement CRC32.
     @dataclasses.dataclass(frozen=True)
@@ -664,7 +674,8 @@ def test_multirank_hf_load_transform_signatures_and_custom_transform_crc_backsto
         isinstance(v, dcp.CheckpointError) and "streamed tensor contents" in str(v) for v in div_err.values()
     ), div_err
 
-    # 3-D stacked check_canonical_shape refuses leading-1 shapes like (1, D, rows, cols).
+
+def test_check_canonical_shape_3d_stacked_refuses_leading_ones(expect_error):
     check_canonical_shape("s", (8, 64, 128), (8, 1, 64, 128))
     with expect_error(RuntimeError, "does not match expected stacked"):
         check_canonical_shape("s", (8, 64, 128), (1, 8, 64, 128))

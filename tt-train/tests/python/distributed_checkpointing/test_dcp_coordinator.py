@@ -745,12 +745,12 @@ def test_a_communicator_that_cannot_be_made_is_fatal(monkeypatch, expect_error):
 @pytest.mark.parametrize(
     "ranks, cause, message",
     [
-        ([], ValueError, r"ranks is empty; it lists the ranks that save or load, this one among them"),
+        ([], ValueError, r"ranks is empty; it lists the ranks that take part, this one among them"),
         ([1, 0], ValueError, r"ranks must be sorted and without duplicates, got \[1, 0\]"),
         ([0, 1, 1], ValueError, r"ranks must be sorted and without duplicates, got \[0, 1, 1\]"),
         ([1, 3], ValueError, r"ranks \[1, 3\] are not all ranks of the current context, 0 to 2"),
         ([-1, 1], ValueError, r"ranks \[-1, 1\] are not all ranks of the current context, 0 to 2"),
-        ([0, 2], ValueError, r"rank 1 is not in ranks \[0, 2\]: only the listed ranks call save and load"),
+        ([0, 2], ValueError, r"rank 1 is not in ranks \[0, 2\]: only the listed ranks call it"),
         ("12", TypeError, r"ranks must be a list of ranks, not str"),
         (bytearray(b"\x01"), TypeError, r"ranks must be a list of ranks, not bytearray"),
         (memoryview(b"\x01"), TypeError, r"ranks must be a list of ranks, not memoryview"),
