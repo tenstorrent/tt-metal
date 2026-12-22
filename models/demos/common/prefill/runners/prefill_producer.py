@@ -25,6 +25,7 @@ from models.demos.common.prefill.adapter import selected_adapter, validate_manif
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
 from models.demos.common.prefill.media.stub_keys import stub_media_key
 from models.demos.common.prefill.prefill_chunk import (
+    EMPTY_CHUNK,
     SHUTDOWN_WORD,
     MediaRef,
     PrefillChunk,
@@ -58,6 +59,7 @@ from models.demos.common.prefill.runners.runner_utils import (
     resolve_trace_dir,
 )
 from models.demos.common.prefill.runners.stage_layout import has_multi_host_stage, host_name_of_tag
+from models.demos.common.prefill.runners.visit_plan import configured_plan
 from models.demos.deepseek_v3_d_p.tt.mla.utils import mtp_lookahead_positions
 from models.demos.deepseek_v3_d_p.utils.chunk_config import prefill_chunk_tokens
 
@@ -2182,7 +2184,26 @@ def main() -> None:
 
     retire_clock = _ChunkRetireClock()
 
+    plan = configured_plan(os.environ, ADAPTER.name)
+    grouped = plan is not None and plan.revisits
+    pending = []
+
+    def close_group():
+        # An empty one-chunk H2D record closes a partial group. It never earns a completion.
+        if pending:
+            rows, mtp, _ = _shutdown_payload()
+            _push(service, payload_bytes, rows, mtp, _pack_metadata([EMPTY_CHUNK]))
+            pending.clear()
+
     def push_forward(pushes: list) -> float:
+        if grouped:
+            (push,) = pushes
+            # Drain before a slot rewinds. An outstanding return visit may still read its Bank A.
+            if any(p.slot_id == push.slot_id and p.actual_end > push.actual_start for p in pending):
+                close_group()
+            pending.append(push)
+            if len(pending) == plan.depth:
+                pending.clear()
         for p in pushes:
             logger.info(
                 f"[producer] push slot={p.slot_id} cidx={p.chunk_idx} start={p.actual_start} end={p.actual_end}"
@@ -2209,12 +2230,14 @@ def main() -> None:
             retire_clock.warmup = True
             for i in range(0, len(warmup), FORWARD_CHUNKS):
                 push_forward(warmup[i : i + FORWARD_CHUNKS])
+            close_group()
             service.barrier()
             wait_for_layer_completions(drain, chunk_layers * len(warmup))
             retire_clock.warmup = False
             logger.info("[producer] warmup complete; starting the measured request")
 
         stats = run_schedule(cfg, push_fn=push_forward)
+        close_group()
         service.barrier()
         # One completion per layer per chunk; chunk_layers is what the runner emits (KV-writing layers plus
         # MTP/DFlash extras), not NUM_LAYERS. The count is cumulative, so it includes the warm-up.

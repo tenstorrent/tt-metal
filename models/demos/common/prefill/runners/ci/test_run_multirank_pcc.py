@@ -132,7 +132,7 @@ elif args and args[0].endswith("ttrun.py"):
         rankfile.write_text("".join(lines))
     # tt-run forwards no PREFILL_* variable to its ranks: drop the caller's measurement knobs, so a knob reaches the
     # runner only if the launch exports it.
-    for knob in ("PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
+    for knob in ("PREFILL_VISIT_PLAN","PREFILL_INFLIGHT_DEPTH","PREFILL_PP_LAYER_COUNTS", "PREFILL_USE_TRACE", "PREFILL_INDEXER_CACHE_DTYPE"):
         os.environ.pop(knob, None)
     sys.exit(shell_command())
 elif args and args[0].endswith("gen_pipeline_binding.py"):
@@ -1494,11 +1494,37 @@ class MultirankPccHarnessTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("TPS GATE FAIL", result.stdout + result.stderr)
 
-    def test_glm54_runs_sc4_and_sc1_only(self):
-        result, records = self.run_harness("glm54", config="sc1_4x4")
+    def test_glm54_visits(self):
+        for config, hosts, ranks, plan in [
+            ("sc1_4x4", self.SC4_HOSTS[:1], 2, "glm54_pp2"),
+            ("sc4_4x4", self.SC4_HOSTS, 8, "glm54_pp8"),
+            ("sc4_rr", self.SC4_HOSTS, 12, "glm54_pp8"),
+        ]:
+            with self.subTest(config=config):
+                result, records = self.run_harness(
+                    "glm54",
+                    config=config,
+                    hosts=hosts,
+                    extra_env={"TEST_READY_RANKS": str(ranks), "PREFILL_INFLIGHT_DEPTH": "4"},
+                )
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                for name in ("runner", "producer"):
+                    env = self.one_record(records, name)["env"]
+                    self.assertEqual(env["PREFILL_VISIT_PLAN"], plan)
+                    self.assertEqual(env["PREFILL_INFLIGHT_DEPTH"], "4")
+                    self.assertEqual(env["PREFILL_CHUNK_SIZE"], "2560")
+                    self.assertEqual(env["PREFILL_MTP_LEVELS"], "1")
+                    self.assertEqual(env["PREFILL_MTP_DECODE_LEVELS"], "4")
+                runner = self.one_record(records, "runner")["env"]
+                self.assertEqual(runner["PREFILL_LAYER_ACK_D2H"], "0")
+                self.assertEqual(runner["PREFILL_NUM_USERS"], "1")
+
+    def test_glm54_rejects_two_placements(self):
+        result, records = self.run_harness(
+            "glm54", config="sc1_4x4", hosts=self.SC4_HOSTS[:1], extra_env={"PREFILL_PP_LAYER_COUNTS": "40,38"}
+        )
         self.assertEqual(result.returncode, 2)
-        self.assertIn("glm54 does not support config 'sc1_4x4'", result.stderr)
-        self.assertFalse(records)
+        self.assertIn("PREFILL_PP_LAYER_COUNTS", result.stderr)
 
     def test_runner_failure_after_successful_producer_fails(self):
         result, records = self.run_harness("glm53", runner_rc=17)

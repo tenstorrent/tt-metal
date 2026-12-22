@@ -30,7 +30,7 @@ case "${MODEL}" in
   kimi_k3)             MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4" ;;
   kimi_k3_1)           MODEL_CONFIGS="sc4 sc1 sc4_8x4 sc1_8x4 sc4_rr" ;;
   glm53)               MODEL_CONFIGS="sc4 sc1 sc4_4x4 sc1_4x4 sc4_rr sc1_rr" ;;
-  glm54)               MODEL_CONFIGS="sc4 sc1" ;;
+  glm54)               MODEL_CONFIGS="sc4 sc1 sc1_4x4 sc4_4x4 sc4_rr" ;;
   *)                   MODEL_CONFIGS="sc4 sc1" ;;
 esac
 CONFIG="${2:-${MODEL_CONFIGS%% *}}"
@@ -295,6 +295,41 @@ case "${MODEL}" in
       READY_RANKS=1
       SC1_NUM_USERS="${PREFILL_NUM_USERS:-5}"
     fi
+    case "${CONFIG}" in
+      sc1_4x4|sc4_4x4|sc4_rr)
+        PP_4X4_HOSTS=1
+        [ "${SCALE}" = sc4 ] && PP_4X4_HOSTS=4
+        PP_RANKS=$((2 * PP_4X4_HOSTS))
+        PLAN="glm54_pp${PP_RANKS}"
+        [ "${CONFIG}" = sc4_rr ] && sc4_rr_layout
+        READY_RANKS=${PP_RANKS}
+        LAYOUT_MANIFEST="${MANIFEST_DIR}/glm53_4x4.json"
+        CHUNK_SIZE=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env PREFILL_CHUNK_SIZE)
+        GLM_CACHE="${PREFILL_TTNN_CACHE:-/mnt/weka/model-cache/scratch/zai-org/GLM-5.3-Cache/GLM-5.3-Cache-prefill}"
+        PP_CACHE_DIR="${GLM_CACHE}/glm_5_3_bh_16dev/4x4"
+        PREFILL_NUM_USERS=${PREFILL_NUM_USERS:-1}
+        SC1_NUM_USERS=${PREFILL_NUM_USERS}
+        DEPTH=${PREFILL_INFLIGHT_DEPTH:-2}
+        [[ "${DEPTH}" =~ ^[1-4]$ && "${PREFILL_VISIT_PLAN:-${PLAN}}" = "${PLAN}" &&
+           -z "${PREFILL_PP_LAYER_COUNTS:-}" && -z "${PREFILL_PP_LAYER_OFFSET:-}" ]] ||
+          { echo "expected ${PLAN}, depth 1..4 and no PREFILL_PP_LAYER_COUNTS or offset" >&2; exit 2; }
+        VISITS=" export PREFILL_VISIT_PLAN=${PLAN}; export PREFILL_INFLIGHT_DEPTH=${DEPTH};"
+        for k in PREFILL_SP PREFILL_TP PREFILL_TP_SHARD_KV; do
+          VISITS+=" export ${k}=$(MANIFEST="${LAYOUT_MANIFEST}" manifest_env "${k}");"
+        done
+        RUNNER_ENV+="${VISITS} export PREFILL_LAYER_ACK_D2H=0; export PREFILL_TTNN_CACHE='${GLM_CACHE}';"
+        PRODUCER_ENV+="${VISITS}"
+        ;;
+      sc4)
+        if [ -n "${PREFILL_VISIT_PLAN:-}" ]; then
+          [ "${PREFILL_VISIT_PLAN}" = glm54_u4 ] && [ "${PREFILL_INFLIGHT_DEPTH:-1}" = 1 ] &&
+            [ -z "${PREFILL_PP_LAYER_COUNTS:-}${PREFILL_PP_LAYER_OFFSET:-}" ] ||
+            { echo "glm54 sc4 requires glm54_u4 at depth 1 without a layer split" >&2; exit 2; }
+          RUNNER_ENV+=" export PREFILL_VISIT_PLAN=glm54_u4;"
+          PRODUCER_ENV+=" export PREFILL_VISIT_PLAN=glm54_u4;"
+        fi
+        ;;
+    esac
     ;;
   kimi_k3)
     export PIPELINE_DIR="${PREFILL_SUMMARIES/prefill_summaries/kimi_k3_prefill_runner_kv}"
@@ -900,13 +935,13 @@ if [ "${PERF_ONLY}" = 1 ]; then
 fi
 # Producer rank r must share a host with runner rank r, which --map-by slot over HOSTS gives only
 # when each host's ranks are contiguous -- as tt-run binds a host's two 4x4 meshes.
-if [ "${PP_RR}" = 1 ]; then
+if [ "${PP_RR}" = 1 ] && [ "${PERF_ONLY}" != 1 ]; then
   # A seam stage's second rank sits on the next host, so a host's ranks are not contiguous: place each producer
   # rank with its runner rank from tt-run's rankfile.
   mkdir -p "${TT_METAL_HOME}/generated/ttrun"
   cp "${RANKFILE}" "${TT_METAL_HOME}/generated/ttrun/producer_rankfile"
   PRODUCER_PLACEMENT=(--map-by rankfile:file=generated/ttrun/producer_rankfile --wdir "${TT_METAL_HOME}")
-elif [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
+elif [ "${PP_RR}" != 1 ] && [ "${PP_4X4_HOSTS}" -ne 0 ] && [ "$(printf '%s\n' "${RANK_HOSTS}" | uniq | wc -l)" -ne "${PP_4X4_HOSTS}" ]; then
   echo "tt-run discovery interleaved hosts across ranks: ${RANK_HOSTS//$'\n'/ }"; exit 1
 fi
 if [ "${DFLASH}" = 1 ]; then
