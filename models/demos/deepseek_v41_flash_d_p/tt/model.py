@@ -2231,6 +2231,17 @@ class TtDS41Model:
         ``src`` (P.43, replay128's tail): the window cache whose ring holds the rows (the tail state's)."""
         c = state.window[i]
         if c.snap is not None and self._snap:
+            if os.environ.get("DSV41_RFP2_SNAP_ML") == "checkstock" and src is None:
+                # (the check's control: the stock per-layer send right here, as release, recorded for the same definition check)
+                one: list = []
+                c.write_snapshot(start + self.chunk if end is None else int(end), src=src, collect=one)
+                for send, ring_t, slab, page0, blocks, iv in one:
+                    if iv is not None:
+                        send.call_ind(ring_t, slab, page0, iv[0], iv[1])
+                    else:
+                        send(ring_t, slab, page0, blocks)
+                    self.__dict__.setdefault("_snap_ml_checks", []).append((slab, [(page0, ring_t, blocks)]))
+                return
             pend = self._snap_ml_pending() if src is None else None
             c.write_snapshot(start + self.chunk if end is None else int(end), src=src, collect=pend)
 
