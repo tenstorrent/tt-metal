@@ -6,6 +6,7 @@
 import ttnn
 
 from .output import TtV41Output
+from .projection import projection_compute_config
 from .query import TtV41Query
 from .window_kv import TtV41WindowKV
 
@@ -51,9 +52,10 @@ class FlashAttention:
         state = checkpoint.load(*(prefix + k for k in names))
         sink, a, q_norm, b, wkv, kv_norm, wo_a, wo_b = [state[prefix + k] for k in names]
         eps = 1e-20
-        self.query = TtV41Query(mesh, wq_a=a, q_norm=q_norm, wq_b=b, norm_eps=eps)
+        self.query = TtV41Query(mesh, wq_a=a, q_norm=q_norm, wq_b=b, norm_eps=eps, local_rows=160)
         self.kv = TtV41WindowKV(mesh, wkv=wkv, kv_norm=kv_norm, norm_eps=eps)
-        self.output = TtV41Output(mesh, wo_a=wo_a, wo_b=wo_b, o_groups=8)
+        self.output = TtV41Output(mesh, wo_a=wo_a, wo_b=wo_b, o_groups=8, local_rows=160)
+        self.sdpa_compute = projection_compute_config()
         self.window = Window(storage, layer)
         self.scale = 512**-0.5
         self.sink = ttnn.from_torch(
@@ -77,7 +79,7 @@ class FlashAttention:
             scale=self.scale,
             k_chunk_size=128,
             attention_sink=self.sink,
-            compute_kernel_config=self.query.compute,
+            compute_kernel_config=self.sdpa_compute,
         )
         if self.pairs is None:
             result = ttnn.transformer.sparse_sdpa(q, table, indices, 512, **options)
