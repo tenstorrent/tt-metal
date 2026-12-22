@@ -15,3 +15,5 @@ def test_gen_with_zeroes_probability():
     assert torch.all(no_zero != 0)
     half = gen_with_zeroes((1000,), probabilityzeroes=0.5, low=1, high=2)
     assert int((half == 0).sum()) == 500
+    nine_tenths = gen_with_zeroes((10,), probabilityzeroes=0.9, low=1, high=2)
+    assert int(torch.count_nonzero(nine_tenths)) == 1
