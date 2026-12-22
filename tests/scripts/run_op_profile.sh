@@ -46,6 +46,10 @@ mkdir -p "$out"
 # Host call-stack sampling adds minutes to Tracy teardown and nothing to the per-op report.
 export TRACY_NO_SYS_TRACE=1
 export TRACY_NO_INVARIANT_CHECK=1
+# One unpaired device-profiler marker aborts the whole report (run 51096693954, Qwen3.6-35B-A3B: an end marker
+# whose start never reached the host). This branch's profiler skips such markers with a warning instead; the
+# manifest counts them.
+export OP_PROFILE_TOLERATE_UNPAIRED=1
 
 # Long tests: OP_PROFILE_FLUSH_EVERY / OP_PROFILE_MAX_REPLAYS switch on tests/scripts/op_profile_plugin.py,
 # which reads the device profiler during the run and stops the test after a few trace replays.
@@ -94,6 +98,7 @@ manifest = {
     "wall_seconds": int(seconds),
     "pytest_verdicts": verdicts,
     "dropped_marker_warnings": log.count("markers were dropped"),
+    "unpaired_marker_warnings": log.count("op profile: skipped an end marker") + log.count("start markers without end markers"),
     "flush_every": os.environ.get("OP_PROFILE_FLUSH_EVERY", ""),
     "max_replays": os.environ.get("OP_PROFILE_MAX_REPLAYS", ""),
     "plugin_summary": re.findall(r"\[op-profile\] profiler reads: .*", log)[-1:] ,

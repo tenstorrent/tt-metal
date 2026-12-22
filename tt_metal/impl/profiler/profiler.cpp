@@ -2156,6 +2156,16 @@ struct DispatchMetaData {
     std::string cmd_subtype;
 };
 
+namespace {
+// Op-profile branch: with OP_PROFILE_TOLERATE_UNPAIRED set, an unpaired or mismatched marker is skipped with a
+// warning, as after dropped markers, instead of aborting: one lost marker would otherwise cost a long profiled
+// pass its whole report.
+bool tolerate_unpaired_markers() {
+    static const bool tolerate = std::getenv("OP_PROFILE_TOLERATE_UNPAIRED") != nullptr;
+    return tolerate;
+}
+}  // namespace
+
 // NOLINTNEXTLINE(readability-make-member-function-const)
 void DeviceProfiler::processDeviceMarkerData(std::set<tracy::TTDeviceMarker>& device_markers) {
     DispatchMetaData current_dispatch_meta_data;
@@ -2205,8 +2215,12 @@ void DeviceProfiler::processDeviceMarkerData(std::set<tracy::TTDeviceMarker>& de
                     // Orphan ZONE_END from a dropped-marker run; skip instead of fatal.
                     if (!this->had_dropped_markers.load(std::memory_order_relaxed)) {
                         TT_FATAL(
-                            false,
+                            tolerate_unpaired_markers(),
                             "End marker found without a corresponding start marker.\nEnd marker: {}",
+                            marker.to_string());
+                        log_warning(
+                            tt::LogMetal,
+                            "op profile: skipped an end marker without a start marker.\nEnd marker: {}",
                             marker.to_string());
                     }
                     device_marker_it = next_device_marker_it;
@@ -2219,8 +2233,14 @@ void DeviceProfiler::processDeviceMarkerData(std::set<tracy::TTDeviceMarker>& de
                     if (start_marker_it->marker_id != marker.marker_id) {
                         if (!this->had_dropped_markers.load(std::memory_order_relaxed)) {
                             TT_FATAL(
-                                false,
+                                tolerate_unpaired_markers(),
                                 "Start and end marker IDs do not match.\nStart marker: {}\nEnd marker: {}",
+                                start_marker_it->to_string(),
+                                marker.to_string());
+                            log_warning(
+                                tt::LogMetal,
+                                "op profile: skipped an end marker whose ID does not match the open start marker.\nStart "
+                                "marker: {}\nEnd marker: {}",
                                 start_marker_it->to_string(),
                                 marker.to_string());
                         }
@@ -2366,8 +2386,13 @@ void DeviceProfiler::processDeviceMarkerData(std::set<tracy::TTDeviceMarker>& de
                 start_marker_stack.top()->to_string());
         } else {
             TT_FATAL(
-                false,
+                tolerate_unpaired_markers(),
                 "{} start markers detected without corresponding end markers. Marker at top of stack: {}",
+                start_marker_stack.size(),
+                start_marker_stack.top()->to_string());
+            log_warning(
+                tt::LogMetal,
+                "op profile: {} start markers without end markers. Marker at top of stack: {}",
                 start_marker_stack.size(),
                 start_marker_stack.top()->to_string());
         }
