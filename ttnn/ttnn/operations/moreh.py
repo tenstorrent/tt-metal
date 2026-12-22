@@ -102,7 +102,12 @@ def _moreh_reduced_dims_and_shape(shape, dim, keepdim):
     """
 
     rank = len(shape)
-    dims = range(rank) if dim is None else ([dim] if isinstance(dim, int) else dim)
+    if dim is None or (not isinstance(dim, int) and len(dim) == 0):
+        dims = range(rank)
+    elif isinstance(dim, int):
+        dims = [dim]
+    else:
+        dims = dim
     reduced_dims = sorted({reduced_dim % rank for reduced_dim in dims})
     output_shape = list(shape)
     for reduced_dim in reversed(reduced_dims):
