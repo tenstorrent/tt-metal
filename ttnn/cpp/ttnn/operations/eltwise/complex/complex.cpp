@@ -31,7 +31,11 @@ const Tensor& get<1>(const ComplexTensor& complex) {
 }
 
 ComplexTensor complex_tensor(const Tensor& real, const Tensor& imag) {
-    TT_ASSERT(real.padded_shape() == imag.padded_shape(), "Tensor shapes of real and imag should be identical");
+    TT_FATAL(
+        real.logical_shape() == imag.logical_shape(),
+        "complex_tensor requires identical real/imag shapes, got {} and {}",
+        real.logical_shape(),
+        imag.logical_shape());
     return ComplexTensor({real, imag});
 }
 
