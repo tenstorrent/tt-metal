@@ -37,7 +37,13 @@ from typing import Any, Callable, Dict, List, Mapping, Optional
 from ttml.common.utils import repeat_interleave
 
 from ..grpo_trainer import RolloutBatch
-from ..rollout_batch_source import ScoredRolloutBatch, pad_logprobs, score_rollout, validate_rollout_batch
+from ..rollout_batch_source import (
+    ScoredRolloutBatch,
+    pad_logprobs,
+    pad_loss_mask,
+    score_rollout,
+    validate_rollout_batch,
+)
 from .http_rollout_client import HttpRolloutClient, HttpSyncStats
 
 logger = logging.getLogger(__name__)
@@ -113,17 +119,26 @@ class AsyncHttpRolloutClient:
         self._closed = False
 
     def _generate_batch(self, prompts: List[List[int]], extra: Dict[str, list]) -> RolloutBatch:
-        completions, token_logprobs, version = self._http_client.remote_generate(
+        gen_result = self._http_client.remote_generate(
             prompts,
             check_version_match=False,
         )
+        if len(gen_result) == 4:
+            completions, token_logprobs, version, token_masks = gen_result
+        else:
+            completions, token_logprobs, version = gen_result
+            token_masks = None
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         padded_lps = pad_logprobs(completions, token_logprobs, self._max_completion_length)
+        padded_mask = (
+            pad_loss_mask(completions, token_masks, self._max_completion_length) if token_masks is not None else None
+        )
         return RolloutBatch(
             prompts=repeated_prompts,
             completions=completions,
             logprobs=padded_lps,
             weight_version=version,
+            loss_mask=padded_mask,
         )
 
     def _start_producer_if_needed(self) -> None:

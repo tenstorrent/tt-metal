@@ -100,6 +100,9 @@ class HttpRolloutClient:
         control_url: Optional[str] = None,
         protocol: str = "auto",
         model_name: Optional[str] = None,
+        agent_orchestrator_url: Optional[str] = None,
+        env_id: str = "calc",
+        max_turns: int = 4,
     ) -> None:
         if isinstance(num_generations, bool) or not isinstance(num_generations, int) or num_generations < 1:
             raise ValueError(f"num_generations must be an int >= 1, got {num_generations!r}")
@@ -114,6 +117,9 @@ class HttpRolloutClient:
 
         self.worker_url = worker_url.rstrip("/")
         self.control_url = (control_url or worker_url).rstrip("/")
+        self.agent_orchestrator_url = agent_orchestrator_url.rstrip("/") if agent_orchestrator_url else None
+        self._env_id = str(env_id)
+        self._max_turns = int(max_turns)
         self.protocol = resolve_protocol(self.worker_url, protocol)
         self.model_name = model_name
         self.weight_sender: Optional[DisaggregatedWeightSender] = weight_sender
@@ -139,8 +145,36 @@ class HttpRolloutClient:
             "n": 1,
         }
 
-    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int]:
-        return generate_tokens(
+    def _generate_one(self, prompt_ids: List[int]) -> Tuple[List[int], List[float], int, Optional[List[float]]]:
+        if self.agent_orchestrator_url is not None:
+            payload = {
+                "input_ids": [int(t) for t in prompt_ids],
+                "sampling_params": self._sampling_params(),
+                "env_id": self._env_id,
+                "max_turns": self._max_turns,
+                "max_completion_length": self._max_completion_length,
+            }
+            resp = http_json(
+                f"{self.agent_orchestrator_url}/v1/rollout/episode",
+                payload,
+                method="POST",
+                timeout_s=self._request_timeout_s,
+                strict_json=True,
+            )
+            output_ids = [int(t) for t in resp.get("output_ids", [])]
+            logprobs = [float(x) for x in resp.get("logprobs", [])]
+            loss_mask = [float(x) for x in resp.get("loss_mask", [1.0] * len(output_ids))]
+            if len(logprobs) != len(output_ids) or len(loss_mask) != len(output_ids):
+                raise RuntimeError(
+                    f"/v1/rollout/episode length mismatch: ids={len(output_ids)}, "
+                    f"lps={len(logprobs)}, mask={len(loss_mask)}"
+                )
+            raw_ver = resp.get("weight_version")
+            if raw_ver is None or isinstance(raw_ver, bool):
+                raise RuntimeError(f"/v1/rollout/episode response missing integer weight_version: {resp!r}")
+            return output_ids, logprobs, int(raw_ver), loss_mask
+
+        output_ids, logprobs, wver = generate_tokens(
             self.worker_url,
             prompt_ids,
             self._sampling_params(),
@@ -148,22 +182,20 @@ class HttpRolloutClient:
             model_name=self.model_name,
             timeout_s=self._request_timeout_s,
         )
+        return output_ids, logprobs, wver, None
 
-    def remote_generate(
-        self, prompts: List[List[int]], *, check_version_match: bool = True
-    ) -> Tuple[List[List[int]], List[List[float]], int]:
-        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version)``.
+    def remote_generate(self, prompts: List[List[int]], *, check_version_match: bool = True) -> Tuple[Any, ...]:
+        """Generate ``num_generations`` completions per prompt.
 
-        When ``check_version_match`` is ``True`` (sync mode), all sequences in
-        the batch must report the same logical version matching the last pushed
-        version. When ``False`` (async mode, where a background commit can land
-        between concurrent requests), returns ``min(logical_versions)`` as a
-        conservative staleness bound while still requiring every response to
-        carry a valid integer ``weight_version``.
+        Returns ``(completions, logprobs, version)`` for single-turn rollouts,
+        or ``(completions, logprobs, version, token_masks)`` when an
+        ``agent_orchestrator_url`` is configured for multi-turn episodes.
         """
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
         if total == 0:
+            if self.agent_orchestrator_url is not None:
+                return [], [], self._last_logical_version, []
             return [], [], self._last_logical_version
 
         pool = ThreadPoolExecutor(max_workers=total)
@@ -179,23 +211,28 @@ class HttpRolloutClient:
         completions = [r[0] for r in results]
         token_logprobs = [r[1] for r in results]
         logical_versions = [r[2] - self._version_offset for r in results]
+        masks = [r[3] for r in results]
+        has_masks = any(m is not None for m in masks)
 
         if not check_version_match:
-            return completions, token_logprobs, min(logical_versions)
+            batch_version = min(logical_versions)
+        else:
+            unique_versions = set(logical_versions)
+            if len(unique_versions) != 1:
+                raise RuntimeError(
+                    f"Rollout batch returned mixed weight versions {sorted(unique_versions)} "
+                    f"(wire offset={self._version_offset})"
+                )
+            batch_version = next(iter(unique_versions))
+            if self._pushed_once and batch_version != self._last_logical_version:
+                raise RuntimeError(
+                    f"Rollout worker generated with weight_version {batch_version} "
+                    f"(wire={batch_version + self._version_offset}), expected {self._last_logical_version} "
+                    f"(wire={self._last_wire_version})"
+                )
 
-        unique_versions = set(logical_versions)
-        if len(unique_versions) != 1:
-            raise RuntimeError(
-                f"Rollout batch returned mixed weight versions {sorted(unique_versions)} "
-                f"(wire offset={self._version_offset})"
-            )
-        batch_version = next(iter(unique_versions))
-        if self._pushed_once and batch_version != self._last_logical_version:
-            raise RuntimeError(
-                f"Rollout worker generated with weight_version {batch_version} "
-                f"(wire={batch_version + self._version_offset}), expected {self._last_logical_version} "
-                f"(wire={self._last_wire_version})"
-            )
+        if has_masks:
+            return completions, token_logprobs, batch_version, [m for m in masks if m is not None]
         return completions, token_logprobs, batch_version
 
     def _pause_commit_flush_resume(
@@ -215,6 +252,13 @@ class HttpRolloutClient:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
 
         t0 = time.perf_counter()
+        if self.agent_orchestrator_url is not None:
+            http_json(
+                f"{self.agent_orchestrator_url}/pause_episodes",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
         pause_resp = http_json(
             f"{self.control_url}/pause_generation",
             {},
@@ -280,6 +324,13 @@ class HttpRolloutClient:
                         method="POST",
                         timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
                     )
+                    if self.agent_orchestrator_url is not None:
+                        http_json(
+                            f"{self.agent_orchestrator_url}/resume_episodes",
+                            {},
+                            method="POST",
+                            timeout_s=min(_RECOVERY_RESUME_TIMEOUT_S, self._request_timeout_s),
+                        )
                 except BaseException as resume_exc:  # noqa: BLE001
                     logger.warning(
                         "Best-effort /resume_generation after failed weight sync also failed: %s", resume_exc
@@ -300,6 +351,13 @@ class HttpRolloutClient:
             method="POST",
             timeout_s=self._request_timeout_s,
         )
+        if self.agent_orchestrator_url is not None:
+            http_json(
+                f"{self.agent_orchestrator_url}/resume_episodes",
+                {},
+                method="POST",
+                timeout_s=self._request_timeout_s,
+            )
         resume_s = time.perf_counter() - t0
         return landing_slot, wire_version, pause_s, commit_s, flush_s, resume_s, pre_commit_result
 

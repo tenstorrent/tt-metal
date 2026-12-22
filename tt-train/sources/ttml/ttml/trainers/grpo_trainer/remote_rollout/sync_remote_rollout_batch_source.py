@@ -15,6 +15,7 @@ from ..rollout_batch_source import (
     RolloutBatchSource,
     ScoredRolloutBatch,
     pad_logprobs,
+    pad_loss_mask,
     score_rollout,
     validate_rollout_batch,
 )
@@ -59,17 +60,28 @@ class SyncRemoteRolloutBatchSource(RolloutBatchSource):
             prompts = [list(p) for p in self._prompts[start : start + n]]
             extra = {k: list(col[start : start + n]) for k, col in self._extra_columns.items()}
             generate_start = time.perf_counter()
-            completions, token_logprobs, version = self._client.remote_generate(prompts)
+            gen_result = self._client.remote_generate(prompts)
             generation_time_s = time.perf_counter() - generate_start
+            if len(gen_result) == 4:
+                completions, token_logprobs, version, token_masks = gen_result
+            else:
+                completions, token_logprobs, version = gen_result
+                token_masks = None
             if version != self._pushed_version:
                 raise RuntimeError(
                     f"rollout rank generated with weight_version {version}, expected {self._pushed_version}"
                 )
+            loss_mask = (
+                pad_loss_mask(completions, token_masks, self._max_completion_length)
+                if token_masks is not None
+                else None
+            )
             rollout = RolloutBatch(
                 weight_version=version,
                 prompts=repeat_interleave(prompts, g),
                 completions=completions,
                 logprobs=pad_logprobs(completions, token_logprobs, self._max_completion_length),
+                loss_mask=loss_mask,
             )
             validate_rollout_batch(
                 rollout, num_prompts=len(prompts), num_generations=g, max_completion_length=self._max_completion_length

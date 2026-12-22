@@ -236,19 +236,24 @@ class HttpRolloutConfig:
     ready_timeout_s: float = 180.0
     protocol: str = "auto"
     model_name: Optional[str] = None
+    agent_orchestrator_url: Optional[str] = None
+    env_id: str = "calc"
+    max_turns: int = 4
 
     def __post_init__(self) -> None:
         from .remote_rollout.http_rollout_codec import VALID_PROTOCOLS
         from .remote_rollout.weight_table import BF16_TILE_BYTES
 
-        for field_name in ("worker_url", "weight_transfer_url", "weight_table_path", "sender_id"):
+        for field_name in ("worker_url", "weight_transfer_url", "weight_table_path", "sender_id", "env_id"):
             val = getattr(self, field_name)
             if not isinstance(val, str) or not val.strip():
                 raise ValueError(f"http_rollout_config: '{field_name}' must be a non-empty string, got {val!r}")
-        for opt_field in ("control_url", "manifest_path", "receiver_id", "model_name"):
+        for opt_field in ("control_url", "manifest_path", "receiver_id", "model_name", "agent_orchestrator_url"):
             val = getattr(self, opt_field)
             if val is not None and (not isinstance(val, str) or not val.strip()):
                 raise ValueError(f"http_rollout_config: '{opt_field}' must be a non-empty string when set, got {val!r}")
+        if isinstance(self.max_turns, bool) or not isinstance(self.max_turns, int) or self.max_turns < 1:
+            raise ValueError(f"http_rollout_config: 'max_turns' must be an int >= 1, got {self.max_turns!r}")
         if isinstance(self.mesh_id, bool) or not isinstance(self.mesh_id, int):
             raise ValueError(f"http_rollout_config: 'mesh_id' must be an int, got {self.mesh_id!r}")
         if (
@@ -1630,6 +1635,8 @@ class GRPOTrainer:
                     wait_for_worker_ready(hc.worker_url, timeout_s=hc.ready_timeout_s)
                     if hc.control_url and hc.control_url.rstrip("/") != hc.worker_url.rstrip("/"):
                         wait_for_worker_ready(hc.control_url, timeout_s=hc.ready_timeout_s)
+                    if hc.agent_orchestrator_url:
+                        wait_for_worker_ready(hc.agent_orchestrator_url, timeout_s=hc.ready_timeout_s)
                     _validate_http_worker_info(
                         hc.control_url or hc.worker_url,
                         sender=sender,
@@ -1648,6 +1655,9 @@ class GRPOTrainer:
                         top_p=cfg.top_p if cfg.top_p is not None else _DEFAULT_REMOTE_TOP_P,
                         protocol=hc.protocol,
                         model_name=hc.model_name,
+                        agent_orchestrator_url=hc.agent_orchestrator_url,
+                        env_id=hc.env_id,
+                        max_turns=hc.max_turns,
                     )
                 except BaseException:
                     sender.close()
