@@ -46,10 +46,11 @@ struct BankedProjectionDeviceOperation {
             TT_FATAL(
                 t->storage_type() == StorageType::DEVICE && t->is_allocated() && t->device() == x.device(),
                 "banked_projection requires allocated tensors on one device");
+            const auto& tile = t->tensor_spec().tile();
             TT_FATAL(
-                t->layout() == Layout::TILE && t->tensor_spec().tile() == Tile{} &&
-                    t->logical_shape() == t->padded_shape(),
-                "banked_projection requires unpadded 32x32 tiles");
+                t->layout() == Layout::TILE && tile == Tile{} && !tile.get_transpose_within_face() &&
+                    !tile.get_transpose_of_faces() && t->logical_shape() == t->padded_shape(),
+                "banked_projection requires unpadded non-transposed 32x32 tiles");
         }
         auto* device = x.device();
         const auto grid = device->compute_with_storage_grid_size();

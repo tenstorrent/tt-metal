@@ -100,6 +100,11 @@ def test_banked_projection(device, groups, k, n, expect_error):
         y = ttnn.experimental.deepseek_prefill.banked_projection(activation, weight, dtype=out_dtype)
         assert y.dtype == out_dtype and y.memory_config() == memory
         assert torch.equal(ttnn.to_torch(y).float(), expected)
+    transposed = ttnn.from_torch(
+        x, device=device, layout=ttnn.TILE_LAYOUT, tile=ttnn.Tile((32, 32), transpose_tile=True), memory_config=memory
+    )
+    with expect_error(RuntimeError, "non-transposed 32x32 tiles"):
+        ttnn.experimental.deepseek_prefill.banked_projection(transposed, weight)
     with expect_error(RuntimeError, "BFP8_B weight"):
         ttnn.experimental.deepseek_prefill.banked_projection(activation, activation)
 
