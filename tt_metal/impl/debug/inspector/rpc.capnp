@@ -144,6 +144,9 @@ struct BuildEnvData {
     # Whether DRAM programmable RISC cores are enabled on this device (Blackhole only)
     dramProgrammableCoresEnabled @3 :Bool;
     tensixFwLaunchAddrValue @4 :UInt32; # Expected value at L1[0] for TENSIX worker cores
+    # L1 address of the L1 ECC halt record (l1_ecc_halt_slot_t) on TENSIX cores; 0 where the firmware is built
+    # without the L1 ECC halt (not Blackhole, or the halt is disabled)
+    l1EccHaltAddr @5 :UInt64;
 }
 
 struct BuildEnvPerDevice {
