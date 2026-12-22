@@ -26,8 +26,8 @@ import numpy as np
 import torch
 import ttnn
 
+from .disaggregated_weight_bridge import WeightTransferStats, wait_for_transfer_service
 from .http_client import http_json
-from .kvm_weight_bridge import WeightTransferStats, wait_for_kvm_ready
 from .weight_table import DRAM_ALIGNMENT_BYTES, WeightTableSummary
 
 logger = logging.getLogger(__name__)
@@ -180,8 +180,8 @@ def pack_entry_bytes(
     return [raw]
 
 
-class LlamaBlazeDecodeKvmWeightSender:
-    """Trainer-side KVM weight sender for ``tt-blaze`` Llama-3.1-8B 13-stage decode arenas."""
+class LlamaBlazeDecodeWeightSender:
+    """Trainer-side disaggregated weight sender for ``tt-blaze`` Llama-3.1-8B 13-stage decode arenas."""
 
     requires_pause_before_migrate: bool = True
 
@@ -190,10 +190,10 @@ class LlamaBlazeDecodeKvmWeightSender:
         *,
         mesh_device: Any,
         layout_path: str,
-        kvm_url: str,
+        transfer_url: str,
         pb_path: str,
         host_name: str,
-        receiver_kvm_id: str = "decode-0",
+        receiver_id: str = "decode-0",
         mesh_id_override: Optional[int] = None,
         http_timeout_s: float = 120.0,
         hf_rope: bool = False,
@@ -204,9 +204,9 @@ class LlamaBlazeDecodeKvmWeightSender:
     ) -> None:
         self.mesh_device = mesh_device
         self.layout_path = str(layout_path)
-        self.kvm_url = kvm_url.rstrip("/")
+        self.transfer_url = transfer_url.rstrip("/")
         self.host_name = str(host_name)
-        self.receiver_kvm_id = str(receiver_kvm_id)
+        self.receiver_id = str(receiver_id)
         self.http_timeout_s = float(http_timeout_s)
         self.hf_rope = bool(hf_rope)
         self.num_attention_heads = int(num_attention_heads)
@@ -336,7 +336,7 @@ class LlamaBlazeDecodeKvmWeightSender:
         self._seq: int = 0
         self._seq_lock = threading.Lock()
         logger.info(
-            "LlamaBlazeDecodeKvmWeightSender initialized: %d chips, arena=%.2f MiB/chip, %d entries, %d chunks (%.2f MiB) -> %s",
+            "LlamaBlazeDecodeWeightSender initialized: %d chips, arena=%.2f MiB/chip, %d entries, %d chunks (%.2f MiB) -> %s",
             self._num_chips,
             (self._num_banks * self._arena_words * 4) / (1024 * 1024),
             len(self.entries),
@@ -351,12 +351,12 @@ class LlamaBlazeDecodeKvmWeightSender:
             self.send_arena = None
 
     def wait_ready(self, timeout_s: float = 120.0) -> Dict[str, Any]:
-        return wait_for_kvm_ready(self.kvm_url, timeout_s=timeout_s)
+        return wait_for_transfer_service(self.transfer_url, timeout_s=timeout_s)
 
     def pack_weights(self, hf_weights: Mapping[str, torch.Tensor]) -> float:
         """Pack HF weights into the trainer's fixed-address DRAM decode arena and synchronize."""
         if self.send_arena is None:
-            raise RuntimeError("LlamaBlazeDecodeKvmWeightSender has been closed")
+            raise RuntimeError("LlamaBlazeDecodeWeightSender has been closed")
         t0 = time.perf_counter()
         host_arena = np.zeros((self._num_chips, self._num_banks, self._arena_words), dtype=np.uint32)
         prepared_cache: Dict[str, torch.Tensor] = {}
@@ -406,7 +406,7 @@ class LlamaBlazeDecodeKvmWeightSender:
         *,
         dst_slot: int = 0,
         pad_copy_s: float = 0.0,
-        receiver_kvm_id: Optional[str] = None,
+        receiver_id: Optional[str] = None,
         report_timings: bool = True,
     ) -> WeightTransferStats:
         with self._seq_lock:
@@ -427,12 +427,12 @@ class LlamaBlazeDecodeKvmWeightSender:
             "dst_position_end": 1,
             "report_timings": bool(report_timings),
         }
-        target_receiver = receiver_kvm_id if receiver_kvm_id is not None else self.receiver_kvm_id
+        target_receiver = receiver_id if receiver_id is not None else self.receiver_id
         if target_receiver:
             payload["receiver"] = target_receiver
 
         t_mig = time.perf_counter()
-        resp_json = http_json(f"{self.kvm_url}/migrate", payload, method="POST", timeout_s=self.http_timeout_s)
+        resp_json = http_json(f"{self.transfer_url}/migrate", payload, method="POST", timeout_s=self.http_timeout_s)
         migrate_rpc_s = time.perf_counter() - t_mig
         total_s = float(pad_copy_s) + migrate_rpc_s
         if resp_json.get("status") != "SUCCESSFUL":
@@ -450,7 +450,47 @@ class LlamaBlazeDecodeKvmWeightSender:
             total_s=total_s,
             rpc_gbps=rpc_gbps,
             effective_gbps=effective_gbps,
-            kvm_response=resp_json,
+            response=resp_json,
+        )
+
+    def migrate_packed_multi(
+        self,
+        targets: Sequence[Tuple[str, int]],
+        *,
+        report_timings: bool = True,
+        pad_copy_s: float = 0.0,
+    ) -> WeightTransferStats:
+        if not targets:
+            raise ValueError("migrate_packed_multi requires at least one (receiver_id, dst_slot) target")
+        if len(targets) == 1:
+            rid, slot = targets[0]
+            return self.migrate_packed(
+                dst_slot=slot, pad_copy_s=pad_copy_s, receiver_id=rid, report_timings=report_timings
+            )
+        t_mig = time.perf_counter()
+        per_target: Dict[str, Any] = {}
+        last_stats: Optional[WeightTransferStats] = None
+        for rid, slot in targets:
+            st = self.migrate_packed(dst_slot=slot, pad_copy_s=0.0, receiver_id=rid, report_timings=report_timings)
+            per_target[rid] = {"dst_slot": slot, "migrate_rpc_s": st.migrate_rpc_s, "response": st.response}
+            last_stats = st
+        migrate_rpc_s = time.perf_counter() - t_mig
+        total_s = float(pad_copy_s) + migrate_rpc_s
+        total_bytes = self.summary.total_bytes * len(targets)
+        rpc_gbps = (total_bytes / 1e9) / migrate_rpc_s if migrate_rpc_s > 0 else 0.0
+        effective_gbps = (total_bytes / 1e9) / total_s if total_s > 0 else 0.0
+        assert last_stats is not None
+        return WeightTransferStats(
+            migration_id=last_stats.migration_id,
+            dst_slot=int(targets[0][1]),
+            total_bytes=total_bytes,
+            num_chunks=self.summary.num_chunks * len(targets),
+            pad_copy_s=float(pad_copy_s),
+            migrate_rpc_s=migrate_rpc_s,
+            total_s=total_s,
+            rpc_gbps=rpc_gbps,
+            effective_gbps=effective_gbps,
+            response={"status": "SUCCESSFUL", "targets": per_target},
         )
 
     def send_weights(

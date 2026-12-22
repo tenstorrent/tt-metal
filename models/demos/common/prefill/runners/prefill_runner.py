@@ -1537,9 +1537,7 @@ def run_request_loop(
             continue
         try:
             chunk_guard = (
-                weight_control.chunk_execution_guard()
-                if weight_control is not None
-                else contextlib.nullcontext()
+                weight_control.chunk_execution_guard() if weight_control is not None else contextlib.nullcontext()
             )
             with chunk_guard:
                 t = _compute_and_send(
@@ -2236,7 +2234,9 @@ def _serve_request(
 
     weight_control_handle = None
     if os.environ.get("PREFILL_WEIGHT_CONTROL_PORT", "").strip() and ADAPTER.name == "llama_3p1_8b":
-        from ttml.trainers.grpo_trainer.dgen.llama_pd_disagg import maybe_start_prefill_weight_control_from_env
+        from ttml.trainers.grpo_trainer.remote_rollout.llama_pd_disagg import (
+            maybe_start_prefill_weight_control_from_env,
+        )
 
         weight_control_handle = maybe_start_prefill_weight_control_from_env(runtime, kv_caches, mesh_device)
 

@@ -33,7 +33,7 @@ This module provides:
    :func:`start_prefill_weight_control_server`, exposing the
    ``PDWeightCoordinator`` HTTP control plane for the ``tt-metal`` prefill
    worker (pause barrier draining active ``prefill_chunk`` calls, in-place DRAM
-   weight copy from :class:`KvmWeightReceiver`, and ``LlamaKVCache.truncate_prefix``
+   weight copy from :class:`DisaggregatedWeightReceiver`, and ``LlamaKVCache.truncate_prefix``
    flush).
 """
 
@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 import torch
 import ttnn
 
-from .kvm_weight_bridge import KvmWeightReceiver
+from .disaggregated_weight_bridge import DisaggregatedWeightReceiver
 from .pd_weight_coordinator import KVMigrationContract, validate_kv_migration_contract
 from .weight_table import _global_shape_from_local, _tensor_shard_dims
 
@@ -471,7 +471,7 @@ class LlamaPrefillWeightControlRuntime:
     def __init__(
         self,
         *,
-        receiver: KvmWeightReceiver,
+        receiver: DisaggregatedWeightReceiver,
         live_weights: Mapping[str, "ttnn.Tensor"],
         kv_caches: Sequence[Any] = (),
         kv_contract: Optional[KVMigrationContract] = None,
@@ -686,7 +686,7 @@ class PrefillWeightControlHandle:
     """Lifecycle handle returned by :func:`maybe_start_prefill_weight_control_from_env`."""
 
     runtime: LlamaPrefillWeightControlRuntime
-    receiver: KvmWeightReceiver
+    receiver: DisaggregatedWeightReceiver
     server: ThreadingHTTPServer
     thread: threading.Thread
     url: str
@@ -736,7 +736,7 @@ def maybe_start_prefill_weight_control_from_env(
     os.makedirs(os.path.dirname(os.path.abspath(pb_path)), exist_ok=True)
 
     if direct_dram:
-        receiver = KvmWeightReceiver(
+        receiver = DisaggregatedWeightReceiver(
             submeshes=[mesh_device],
             live_weights=live_weights,
             host_name=host_name,
@@ -747,7 +747,7 @@ def maybe_start_prefill_weight_control_from_env(
         manifest = receiver.manifest
     else:
         manifest = build_llama_prefill_staging_manifest(live_weights)
-        receiver = KvmWeightReceiver(
+        receiver = DisaggregatedWeightReceiver(
             submeshes=[mesh_device],
             manifest=manifest,
             host_name=host_name,
@@ -760,7 +760,9 @@ def maybe_start_prefill_weight_control_from_env(
         os.makedirs(os.path.dirname(os.path.abspath(manifest_path)), exist_ok=True)
         with open(manifest_path, "w", encoding="utf-8") as mf:
             json.dump(manifest, mf, indent=2)
-    caches_seq = list(kv_caches) if isinstance(kv_caches, (list, tuple)) else ([kv_caches] if kv_caches is not None else [])
+    caches_seq = (
+        list(kv_caches) if isinstance(kv_caches, (list, tuple)) else ([kv_caches] if kv_caches is not None else [])
+    )
     ctrl_runtime = LlamaPrefillWeightControlRuntime(
         receiver=receiver,
         live_weights=live_weights,

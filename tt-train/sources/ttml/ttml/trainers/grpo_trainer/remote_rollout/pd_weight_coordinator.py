@@ -284,6 +284,7 @@ class PDWeightCoordinator:
                     "worker_id": m.worker_id,
                     "role": m.role,
                     "backend": m.backend,
+                    "receiver_id": m.kvm_id,
                     "kvm_id": m.kvm_id,
                     "landing_slot": slot,
                 }
@@ -313,6 +314,7 @@ class PDWeightCoordinator:
                         "worker_id": m.worker_id,
                         "role": m.role,
                         "backend": m.backend,
+                        "receiver_id": m.kvm_id,
                         "kvm_id": m.kvm_id,
                         "landing_slot": slot,
                     }

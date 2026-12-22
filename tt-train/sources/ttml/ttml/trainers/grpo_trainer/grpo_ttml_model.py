@@ -290,7 +290,8 @@ def weights_ref_hf_dict(model) -> dict[str, ttnn.Tensor]:
 def push_weights(client: Any, model: Any, version: int) -> float:
     """Sends the policy weights through ``client`` as ``version``; returns the push time in seconds."""
     start = time.perf_counter()
-    hf_dict = weights_ref_hf_dict(model)
+    extract_fn = getattr(client, "extract_weights", None)
+    hf_dict = extract_fn(model) if extract_fn is not None else weights_ref_hf_dict(model)
     try:
         client.send_weights(hf_dict, version=version)
     finally:

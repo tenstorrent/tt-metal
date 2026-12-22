@@ -53,19 +53,19 @@ grpo_config:
   log_completions: true
   num_completions_to_print: 2
   report_to: "none"
-  rollout_backend: "dgen_async"
+  rollout_backend: "http_remote_async"
   weight_sync_every: 1
   max_staleness: 1
   rollout_queue_capacity: 2
 
-dgen_rollout_config:
+http_rollout_config:
   worker_url: "http://127.0.0.1:8000"
-  sender_kvm_url: "http://127.0.0.1:18100"
-  train_pb_path: "/tmp/trainer_prefill_weights.pb"
+  weight_transfer_url: "http://127.0.0.1:18100"
+  weight_table_path: "/tmp/trainer_prefill_weights.pb"
   control_url: "http://127.0.0.1:18090"
   manifest_path: "/tmp/prefill_weights.manifest.json"
-  kvm_host_name: "trainer-prefill"
-  receiver_kvm_id: "prefill-weights"
-  frontend_kind: "dynamo"
-  frontend_model: "meta-llama/Llama-3.1-8B-Instruct"
+  sender_id: "trainer-prefill"
+  receiver_id: "prefill-weights"
+  protocol: "dynamo"
+  model_name: "meta-llama/Llama-3.1-8B-Instruct"
   ready_timeout_s: 300.0
