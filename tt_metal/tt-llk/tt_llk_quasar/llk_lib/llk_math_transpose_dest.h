@@ -309,8 +309,8 @@ inline thread_local bool transpose_dest_mop_pending = false;
 #endif
 
 /**
- * @brief First half of @ref _llk_math_transpose_dest_init_: programs the addr mods, selects the 4-row issue-from-RISC mode
- * and marks the MOP and replay load pending.
+ * @brief First half of @ref _llk_math_transpose_dest_init_: programs the addr mods, selects the issue-from-RISC mode when
+ * ELTWISE_MATH_ROWS == 4 and marks the MOP and replay load pending.
  *
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
