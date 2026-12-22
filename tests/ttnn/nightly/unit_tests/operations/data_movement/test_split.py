@@ -62,7 +62,8 @@ def test_split(device, shape, chunksize, dim):
     ],
 )
 def test_split_dtype_layout_coverage(device, layout, dtype, shape, chunksize, dim):
-    torch_input_tensor = torch.rand(shape)
+    torch_input_tensor = torch.rand(shape, dtype=dtype)
+    assert torch_input_tensor.dtype == dtype
     torch_results = torch.split(torch_input_tensor, chunksize, dim=dim)
 
     input_tensor = ttnn.from_torch(torch_input_tensor, layout=layout, device=device)
@@ -86,7 +87,8 @@ def test_split_last_dim_kernel(device, dtype):
     if dim > len(shape) - 1:
         pytest.skip("dim greater than rank")
 
-    torch_input_tensor = torch.rand(shape)
+    torch_input_tensor = torch.rand(shape, dtype=dtype)
+    assert torch_input_tensor.dtype == dtype
     torch_results = torch.split(torch_input_tensor, chunksize, dim=dim)
 
     input_tensor = ttnn.from_torch(torch_input_tensor, layout=ttnn.TILE_LAYOUT, device=device)
@@ -144,7 +146,8 @@ def test_split_odd_padded_tiles(device, dtype, shape, chunksize):
 @pytest.mark.parametrize("chunksize", [256])
 @pytest.mark.parametrize("dim", [2, 3])
 def test_split_large_inner_dims(device, layout, dtype, shape, chunksize, dim):
-    torch_input_tensor = torch.rand(shape)
+    torch_input_tensor = torch.rand(shape, dtype=dtype)
+    assert torch_input_tensor.dtype == dtype
     torch_results = torch.split(torch_input_tensor, chunksize, dim=dim)
 
     input_tensor = ttnn.from_torch(torch_input_tensor, layout=layout, device=device)
