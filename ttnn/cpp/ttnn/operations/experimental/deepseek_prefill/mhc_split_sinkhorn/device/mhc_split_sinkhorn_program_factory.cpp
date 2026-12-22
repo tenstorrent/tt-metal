@@ -187,7 +187,7 @@ ProgramDescriptor MhcSplitSinkhornProgramFactory::create_descriptor(
         "mhc_split_sinkhorn_compute.cpp";
     compute.source_type = KernelDescriptor::SourceType::FILE_PATH;
     compute.core_ranges = all_cores;
-    // Keep each four-stream matrix in FP32 DEST for all normalizations.
+    // Compute each reciprocal on the FPU sum before packing the tile.
     if (tensor_args.mixes.device()->arch() == tt::ARCH::BLACKHOLE && operation_attributes.n == 4) {
         compute.defines.emplace_back("MHC_SINKHORN_4X4", "1");
     }

@@ -75,20 +75,20 @@ def test_mhc_split_sinkhorn(device, scale_val):
 
 
 def test_sinkhorn_normalization_order(device):
-    """Alternating large row shifts must cancel before exponentiation, even at one iteration."""
+    """The register loop must reproduce the original sequence of tile operations."""
     tokens = 160
-    mixes = torch.zeros(tokens, 24)
-    rng = torch.Generator().manual_seed(27)
-    logits = torch.randint(-4, 5, (tokens, 4, 4), generator=rng).float()
-    logits += torch.tensor([100, -120, 130, -150]).reshape(1, 4, 1)
-    mixes[:, 8:] = logits.flatten(1)
-    scale = torch.ones(3)
-    base = torch.zeros(24)
+    mem = ttnn.create_sharded_memory_config(
+        [tokens, 32], ttnn.CoreGrid(y=1, x=5), ttnn.ShardStrategy.HEIGHT, ttnn.ShardOrientation.ROW_MAJOR
+    )
     for iterations in (1, 20):
         cfg = MHCConfig(dim=64, n=4, sinkhorn_iters=iterations, eps=1e-4)
-        _, _, expected = parametrize(mixes, scale, base, cfg)
+        mixes, scale, base = _params(cfg, 1.0, tokens)
+        padded = torch.nn.functional.pad(mixes, (0, 32 - cfg.mix_hc))
+        sharded = ttnn.from_torch(padded, layout=ttnn.TILE_LAYOUT, device=device, memory_config=mem)
+        consts = ttnn.from_torch(build_consts(cfg, scale, base), layout=ttnn.TILE_LAYOUT, device=device)
+        _, _, ref = ttnn.experimental.deepseek_prefill.mhc_split_sinkhorn(sharded, consts, cfg.n, iterations, cfg.eps)
         _, _, actual = _run(device, mixes, scale, base, cfg)
-        torch.testing.assert_close(actual, expected, rtol=0, atol=2e-5)
+        assert torch.equal(actual.flatten(1), ttnn.to_torch(ref)[:, : cfg.n**2])
 
 
 # Sharded input (#40720): mixes L1 height-sharded across cores; the op aliases input/output

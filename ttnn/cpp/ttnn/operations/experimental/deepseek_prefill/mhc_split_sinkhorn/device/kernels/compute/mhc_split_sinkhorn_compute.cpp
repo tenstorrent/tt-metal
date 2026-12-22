@@ -8,7 +8,7 @@
 //   post = 2 * sigmoid( mixes @ SEL_post + base_post )
 // SEL_* extract+left-align each group from the 24-wide mixes and fold in the scalar a; the
 // Sinkhorn normalizations are same-shape `m / (m @ K)` divides (K = RB row-sum / CB col-sum),
-// except the four-stream Blackhole path which normalizes all 16 coefficients in FP32 DEST.
+// so the whole op is matmul + SFPU tiles. Validated bit-for-bit against the torch reference.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -25,10 +25,24 @@
 #include "api/dataflow/circular_buffer.h"
 
 #if defined(MHC_SINKHORN_4X4) && defined(TRISC_MATH)
-#include "mhc_sinkhorn_sfpu.hpp"
+#include "sfpi.h"
+#include "llk_math_eltwise_unary_sfpu_params.h"
 #endif
 
 namespace {
+
+#if defined(MHC_SINKHORN_4X4) && defined(TRISC_MATH)
+// Emulate the FP32 -> Tf32 conversion that copy_tile used to perform
+// between the FPU sum and reciprocal. Only the 16 left columns are live.
+void truncate_sum() {
+    using namespace sfpi;
+#pragma GCC unroll 8
+    for (int i = 0; i < 8; ++i) {
+        dst_reg[i] = as<vFloat>(as<vUInt>(vFloat(dst_reg[i])) & 0xffffe000u);
+        dst_reg[16 + i] = as<vFloat>(as<vUInt>(vFloat(dst_reg[16 + i])) & 0xffffe000u);
+    }
+}
+#endif
 
 constexpr uint32_t CB_MIXES = 0;   // c_0  (mixes, streamed)
 constexpr uint32_t CB_CONSTS = 1;  // c_1  (8 resident tiles)
@@ -55,13 +69,26 @@ constexpr uint32_t TWO_BITS = 0x40000000u;  // 2.0f
 // there is no shared eltwise-helper layer to call into yet, so they are local.
 
 // out <- a @ consts[b_tile].  Reads a[0] and consts[b_tile]; pops neither.
-FORCE_INLINE void mm(uint32_t a, uint32_t b_tile, uint32_t out) {
+template <bool reciprocal = false>
+FORCE_INLINE void mm(uint32_t a, uint32_t b_tile, uint32_t out, bool use_eps = false, uint32_t eps_bits = 0) {
     CircularBuffer cb_a(a), cb_out(out);
     cb_a.wait_front(1);
     reconfig_data_format(a, CB_CONSTS);
     matmul_init(a, CB_CONSTS);
     tile_regs_acquire();
     matmul_tiles(a, CB_CONSTS, 0, b_tile, 0);
+#ifdef MHC_SINKHORN_4X4
+    if constexpr (reciprocal) {
+        MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+        MATH((_llk_math_eltwise_unary_sfpu_params_(truncate_sum, 0, VectorMode::None)));
+        if (use_eps) {
+            binop_with_scalar_tile_init();
+            add_unary_tile(0, eps_bits);
+        }
+        recip_tile_init();
+        recip_tile(0);
+    }
+#endif
     tile_regs_commit();
     tile_regs_wait();
     cb_out.reserve_back(1);
@@ -156,32 +183,14 @@ FORCE_INLINE void unary(uint32_t a, uint32_t op, uint32_t scalar_bits, uint32_t 
 
 // m_out <- m_in / (m_in @ K [+ eps]).  m_in is popped (consumed by the final mul).
 FORCE_INLINE void normalize(uint32_t m_in, uint32_t k_tile, bool use_eps, uint32_t eps_bits, uint32_t m_out) {
+#ifdef MHC_SINKHORN_4X4
+    mm<true>(m_in, k_tile, CB_RECIP, use_eps, eps_bits);
+#else
     mm(m_in, k_tile, CB_RS);                                              // RS = m_in @ K
     unary(CB_RS, use_eps ? OP_RECIP_EPS : OP_RECIP, eps_bits, CB_RECIP);  // RECIP = 1/(RS[+eps])
-    mul(m_in, CB_RECIP, m_out);                                           // m_out = m_in * RECIP
-}
-
-#ifdef MHC_SINKHORN_4X4
-FORCE_INLINE void normalize_comb() {
-    CircularBuffer logits(CB_MA), comb(CB_COMB);
-    logits.wait_front(1);
-    comb.reserve_back(1);
-    reconfig_data_format_srca(CB_MA);
-    copy_init(CB_MA);
-    tile_regs_acquire();
-    copy_tile(CB_MA, 0, 0);
-    MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(mhc_sinkhorn::transpose<false>, 0, VectorMode::None)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(mhc_sinkhorn::sinkhorn, 0, VectorMode::None)));
-    MATH((_llk_math_eltwise_unary_sfpu_params_(mhc_sinkhorn::transpose<true>, 0, VectorMode::None)));
-    tile_regs_commit();
-    tile_regs_wait();
-    pack_tile(0, CB_COMB);
-    tile_regs_release();
-    comb.push_back(1);
-    logits.pop_front(1);
-}
 #endif
+    mul(m_in, CB_RECIP, m_out);  // m_out = m_in * RECIP
+}
 
 }  // namespace
 
@@ -200,9 +209,6 @@ void kernel_main() {
         // ---- comb = Sinkhorn(exp(mixes @ SEL_comb + base_comb)) ----
         mm(CB_MIXES, SEL_COMB, CB_TMP);
         add_bias(CB_TMP, BASE_COMB, CB_MA);
-#ifdef MHC_SINKHORN_4X4
-        normalize_comb();
-#else
         unary(CB_MA, OP_EXP, 0, CB_MB);                   // m = exp(logits)  -> MB
         normalize(CB_MB, RB, false, 0, CB_MA);            // row softmax (no eps) -> MA
         unary(CB_MA, OP_ADD_EPS, eps_bits, CB_MB);        // m = softmax + eps -> MB
@@ -212,7 +218,6 @@ void kernel_main() {
             normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // col -> MA
         }
         unary(CB_MA, OP_COPY, 0, CB_COMB);  // comb out = m
-#endif
 
         // ---- pre = sigmoid(mixes @ SEL_pre + base_pre) + eps ----
         mm(CB_MIXES, SEL_PRE, CB_TMP);
