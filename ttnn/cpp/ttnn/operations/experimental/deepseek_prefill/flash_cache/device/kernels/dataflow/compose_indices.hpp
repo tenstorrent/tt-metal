@@ -6,6 +6,8 @@
 
 #include <stdint.h>
 
+#include "history_layout.hpp"
+
 namespace flash_history {
 constexpr uint32_t limit = 512;
 constexpr uint32_t candidates = 2 * limit;
@@ -40,12 +42,14 @@ inline void by_position(IDs ids, IDs scratch, IDs bins, uint32_t size) {
     }
 }
 
-template <typename IDs, typename ReadScore>
+template <uint32_t stride = 0, typename IDs, typename ReadScore>
 inline void compose_pairs(
     IDs ranked, IDs output, IDs scratch, IDs bins, uint32_t visible, uint32_t base, ReadScore score) {
+    // Only translate the final winners. Ranking and tie resolution always use absolute pair positions.
+    auto address = [base](uint32_t pair) { return base + (stride ? flash_pairs::gathered_row(pair, stride) : pair); };
     if (visible <= limit) {
         for (uint32_t i = 0; i < limit; ++i) {
-            output[i] = i < visible ? base + i : invalid;
+            output[i] = i < visible ? address(i) : invalid;
         }
         return;
     }
@@ -90,7 +94,7 @@ inline void compose_pairs(
     }
     by_position(ranked, scratch, bins, limit);
     for (uint32_t i = 0; i < limit; ++i) {
-        output[i] = base + scratch[i];
+        output[i] = address(scratch[i]);
     }
 }
 
@@ -106,7 +110,7 @@ inline uint32_t window_prefix(IDs ids, uint32_t slot, uint32_t start, uint32_t p
     return count;
 }
 
-template <typename IDs, typename ReadScore>
+template <uint32_t stride = 0, typename IDs, typename ReadScore>
 inline void attention_indices(
     IDs ranked,
     IDs ids,
@@ -120,7 +124,7 @@ inline void attention_indices(
     uint32_t pos,
     uint32_t end) {
     const uint32_t count = window_prefix(ids, slot, start, pos, end);
-    compose_pairs(ranked, ids + count, scratch, bins, visible, offset, score);
+    compose_pairs<stride>(ranked, ids + count, scratch, bins, visible, offset, score);
     for (uint32_t i = count + limit; i < 640; ++i) {
         ids[i] = invalid;
     }

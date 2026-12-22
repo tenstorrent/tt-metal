@@ -68,7 +68,8 @@ def test_pair_history(mesh_device):
         cache.write(x, x[..., :128], meta)
         select_pairs(meta, scores, positions, indices, 2)
         logits = score(q, cache.active_keys, weights, meta)
-        select_pairs(meta, logits, positions, selected, 2)
+        ranked = cache.scratch.rank_and_gather(logits, positions)
+        ttnn.experimental.deepseek_prefill.compose_flash_indices(meta, logits, ranked, selected, 2, striped=True)
         return logits
 
     for _ in range(2):
@@ -108,6 +109,8 @@ def test_pair_history(mesh_device):
                     pairs = torch.arange(cap // 2)
                     if active is cache.active_keys:
                         pairs = pairs[pairs // 32 % 32 == rank]
+                    else:
+                        got = got.reshape(32, -1, 32, w).transpose(0, 1).reshape(-1, w)
                     assert torch.equal(got[: len(pairs)], expected[slot, pairs, :w])
             got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
@@ -119,7 +122,11 @@ def test_pair_history(mesh_device):
             full = ttnn.to_layout(ttnn.from_torch(keys, device=mesh), ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
             ref = ttnn.experimental.indexer_score_dsa(q, full, weights, chunk_start_idx=cache.capacity)
             select_pairs(meta, ref, positions, control, 2)
-            assert torch.equal(read_shards(selected), read_shards(control))
+            want = read_shards(control).long()
+            live_pair = (want >= 2 * DEPTH) & (want != 2**32 - 1)
+            ids = want[live_pair] - 2 * DEPTH
+            want[live_pair] = 2 * DEPTH + ids // 32 % 32 * cache.stride + ids // 1024 * 32 + ids % 32
+            assert torch.equal(read_shards(selected), want)
             if cap:
                 eager = score(q, cache.active_keys, weights, meta)
                 actual = gather_rows(traced)[:, : cap // 2]

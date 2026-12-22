@@ -47,7 +47,7 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
             return host, ttnn.from_torch(host.view(1, 1, rows, width), device=mesh)
 
         ring, ring_device = values(2 * DEPTH, 512)
-        kv = {1: values(CHUNK, 512), 2: values(capacity // 2, 512)}
+        kv = {1: values(CHUNK, 512), 2: values(CHUNK // 2, 512)}
         keys = {r: values(CHUNK // r, 128) for r in (1, 2)}
 
         def publish():
@@ -69,8 +69,7 @@ def test_flash_publication(mesh_device, tmp_path, expect_error):
             assert torch.equal(read(0, 19, 0, 128), expected)
             for cid, layer, ratio in ((1, 8, 2), (3, 20, 1)):
                 a, b = start // ratio, stop // ratio
-                source = 0 if layer == 20 else a
-                assert torch.equal(read(cid, layer, start, stop), kv[ratio][0][source : source + b - a].float())
+                assert torch.equal(read(cid, layer, start, stop), kv[ratio][0][: b - a].float())
                 index = read(cid + 1, layer, start, stop)
                 torch.testing.assert_close(index, keys[ratio][0][: b - a].float(), rtol=1e-5, atol=0)
                 if layer == 20:

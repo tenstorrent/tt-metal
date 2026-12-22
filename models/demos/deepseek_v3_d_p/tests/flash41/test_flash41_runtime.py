@@ -724,10 +724,10 @@ def test_private_slot_storage(monkeypatch, expect_error):
         assert history.kv.shape == (2, 1, 160, 512)
         assert history.keys.shape == (2, 1, 160, 128)
     scratch.update((workspace.kv_shard, workspace.key_shard, workspace.prefix))
-    scratch.update((workspace.kv, workspace.kv_gather))
+    scratch.add(workspace.kv_gather)
     assert cache.buffers == exports and len(exports) == 5
-    assert len(private) == 28 and len(scratch) == 12
-    assert len(allocations) == len(set(exports) | private | scratch) == 45
+    assert len(private) == 28 and len(scratch) == 11
+    assert len(allocations) == len(set(exports) | private | scratch) == 44
     assert workspace.block_max is None
     assert HistoryScratch(storage, two_level_cutover=0).block_max is None
     large = SimpleNamespace(mesh=mesh, max_seq_len=1049600)

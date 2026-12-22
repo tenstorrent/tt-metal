@@ -56,10 +56,7 @@ void kernel_main() {
                 continue;
             }
             const uint32_t page = base + p / 5120 * 5 + (p % 160) / 32;
-            // Only the pair KV source contains the prefix. Terminal KV and all
-            // keys start at the compute record's first row on every replay.
-            const uint32_t first = (index_key || ratio == 1) ? start : 0;
-            const uint32_t row = (p - first) / ratio + worker;
+            const uint32_t row = (p - start) / ratio + worker;
             if constexpr (index_key) {
                 for (uint32_t j = 33; j < 48; ++j) {
                     data[j] = 0;

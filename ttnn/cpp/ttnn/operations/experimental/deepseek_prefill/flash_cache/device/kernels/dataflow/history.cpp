@@ -31,7 +31,7 @@ void kernel_main() {
     }
     if (worker == 0) {
         // The gather rounds prefix + one slab up to whole slabs, including
-        // one unused slab for an empty request. Restore only reads live rows.
+        // one unused slab for an empty request. Only committed pairs can be selected.
         words[0] = stop > flash_pairs::slab ? stop - flash_pairs::slab : 0;
         noc_async_write(buf, prefix.get_noc_addr(0), 4);
         noc_async_write_barrier();

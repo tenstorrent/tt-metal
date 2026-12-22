@@ -230,8 +230,13 @@ def test_sparse_owner_and_consumer(mesh_device):
         selected = read_shards(source.selected).reshape(5120, 640)
         assert torch.equal(selected[:, :128], (pos.T - 127 + torch.arange(128)) % DEPTH)
         ids = selected[:, 128:].contiguous() - 2 * DEPTH
-        assert (ids >= 0).all() and (ids < ((pos.T + 1) // 2)).all()
-        assert (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
+        stride = source.history.stride
+        assert (ids >= 0).all() and (ids < 32 * stride).all()
+        # Invert the chip-major gather before comparing absolute winners.
+        local = ids % stride
+        ids = (local // 32 * 32 + ids // stride) * 32 + local % 32
+        assert (ids < ((pos.T + 1) // 2)).all()
+        assert (ids.diff(dim=-1) > 0).all()
         ranks = torch.searchsorted(gold, ids).clamp_max(511)
         overlap = (gold.gather(1, ranks) == ids).float().mean()
         print(f"[SC1] layer 2 selected pair overlap {overlap.item()}", flush=True)

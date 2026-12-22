@@ -8,7 +8,8 @@
 constexpr uint32_t capacity = get_compile_time_arg_val(0);
 constexpr uint32_t offset = get_compile_time_arg_val(1);
 constexpr uint32_t k = get_compile_time_arg_val(2);
-constexpr auto meta_args = TensorAccessorArgs<3>();
+constexpr uint32_t stride = get_compile_time_arg_val(3);
+constexpr auto meta_args = TensorAccessorArgs<4>();
 constexpr auto score_args = TensorAccessorArgs<meta_args.next_compile_time_args_offset()>();
 constexpr auto rank_args = TensorAccessorArgs<score_args.next_compile_time_args_offset()>();
 constexpr auto output_args = TensorAccessorArgs<rank_args.next_compile_time_args_offset()>();
@@ -60,7 +61,8 @@ void kernel_main() {
             const uint32_t bits = block[index - cached];
             return (bits & 0x7f80) == 0 ? 0 : bits;
         };
-        flash_history::attention_indices(candidates, ids, scratch, bins, score, visible, offset, slot, start, pos, end);
+        flash_history::attention_indices<stride>(
+            candidates, ids, scratch, bins, score, visible, offset, slot, start, pos, end);
         noc_async_write(dest, output.get_noc_addr(row), 640 * 4);
         noc_async_write_barrier();
     }

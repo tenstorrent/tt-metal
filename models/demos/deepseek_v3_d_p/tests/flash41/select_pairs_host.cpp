@@ -68,6 +68,19 @@ int main() {
             std::copy_n(order.begin(), size, ranked.begin());
             auto score = [&](uint32_t i) { return as_float(i + base); };
             flash_history::compose_pairs(ranked.data(), got.data(), scratch.data(), counts.data(), n, base, score);
+            std::copy_n(order.begin(), size, ranked.begin());
+            std::array<uint32_t, 512> striped{};
+            constexpr uint32_t stride = 16416;
+            flash_history::compose_pairs<stride>(
+                ranked.data(), striped.data(), scratch.data(), counts.data(), n, base, score);
+            for (uint32_t i = 0; i < striped.size(); ++i) {
+                const uint32_t pair = got[i] - base;
+                const uint32_t address = base + pair / 32 % 32 * stride + pair / 1024 * 32 + pair % 32;
+                if (striped[i] != (got[i] == 0xffffffffu ? got[i] : address)) {
+                    std::cerr << "Striped mismatch at " << n << " rows, trial " << trial << "\n";
+                    return 1;
+                }
+            }
             expected.resize(512, 0xffffffffu);
             std::sort(expected.begin(), expected.end());
             if (!std::equal(expected.begin(), expected.end(), got.begin())) {
