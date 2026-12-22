@@ -101,7 +101,7 @@ def grad_to_numpy(tensor) -> np.ndarray:
 
 def randomize_adapters(model, layers, seed: int) -> dict[str, np.ndarray]:
     """Fill every LoRA layer's A and B with non-zero random weights (keeping unadapted B rows zero) and return the
-    generated canonical float32 arrays."""
+    generated canonical arrays in each parameter's stored dtype."""
     import ttml.distributed_checkpointing as dcp
 
     rng = np.random.default_rng(seed)
@@ -109,8 +109,10 @@ def randomize_adapters(model, layers, seed: int) -> dict[str, np.ndarray]:
     current = dict(dcp.canonical_parameters(model, names=names))
     arrays: dict[str, np.ndarray] = {}
     for layer in layers:
-        arrays[layer.a] = rng.standard_normal(current[layer.a].shape).astype(np.float32) * 0.1
-        b_new = rng.standard_normal(current[layer.b].shape).astype(np.float32) * 0.05
+        arrays[layer.a] = (rng.standard_normal(current[layer.a].shape).astype(np.float32) * 0.1).astype(
+            current[layer.a].dtype
+        )
+        b_new = (rng.standard_normal(current[layer.b].shape).astype(np.float32) * 0.05).astype(current[layer.b].dtype)
         start = 0
         for ref, has_adapter in zip(layer.rule.target.tensors, layer.adapted, strict=True):
             if not has_adapter:
