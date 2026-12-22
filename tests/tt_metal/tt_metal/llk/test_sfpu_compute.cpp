@@ -4636,6 +4636,49 @@ void run_quasar_unpack_to_dest_tiny_tile(
     }
 }
 
+// The repro of tt-metal #68137 through the Compute API: copy a tile to DEST 0 and to DEST 1, add_binary_tile(0, 1, 0)
+// and pack DEST 0, on a tile of the given shape. The SFPU op names no tile shape, so it has to find DEST 1 where
+// copy_tile put it: every output datum is twice its input. Three tiles, so SyncHalf visits both DEST banks.
+void run_quasar_sfpu_binary_dest_index_tiny_tile(
+    distributed::MeshDevice& dev, const Tile& tile, bool en_32bit_dest, bool dst_full_sync_en) {
+    const tt::DataFormat fmt = tt::DataFormat::Float16_b;
+    unit_tests::compute::sfpu::SfpuConfig cfg{
+        .num_tiles = 3,
+        .l1_input_data_format = fmt,
+        .l1_output_data_format = fmt,
+        .cores = CoreRangeSet({CoreRange({0, 0}, {0, 0})}),
+        .sfpu_op = "add_binary",
+        .dst_full_sync_en = dst_full_sync_en,
+        .en_32bit_dest = en_32bit_dest,
+        .tile = tile,
+    };
+    // Two finite normal bf16 per word, all different. Doubling one adds 1 to its exponent, which is exact.
+    constexpr uint32_t bf16_exponent_lsb = 0x0080u;
+    const auto bf16 = [](uint32_t k) { return 0x3F80u + k % 0x3F00u; };
+    std::vector<uint32_t> input(cfg.num_tiles * unit_tests::compute::sfpu::tile_bytes(cfg, fmt) / sizeof(uint32_t));
+    for (uint32_t i = 0; i < input.size(); i++) {
+        input[i] = (bf16(2 * i + 1) << 16) | bf16(2 * i);
+    }
+    const std::map<std::string, std::string> defines = {
+        {"SFPU_OP_BINARY_DIV_INCLUDE", "1"},
+        {"SFPU_OP_CHAIN_0", "copy_tile(in0_id, 0, 1); add_binary_tile_init(); add_binary_tile(0, 1, 0);"}};
+    log_info(
+        tt::LogTest,
+        "Quasar SFPU binary DEST index, tiny tile: {}x{} {} {}",
+        tile.get_height(),
+        tile.get_width(),
+        en_32bit_dest ? "32-bit DEST" : "16-bit DEST",
+        dst_full_sync_en ? "SyncFull" : "SyncHalf");
+    const auto output = unit_tests::compute::sfpu::run_sfpu_pipeline(dev, cfg, defines, input);
+    ASSERT_EQ(output.size(), input.size());
+    const size_t words_per_tile = input.size() / cfg.num_tiles;
+    for (size_t i = 0; i < input.size(); i++) {
+        const uint32_t expected = input[i] + ((bf16_exponent_lsb << 16) | bf16_exponent_lsb);
+        ASSERT_EQ(output[i], expected) << "first mismatch at tile " << i / words_per_tile << ", word "
+                                       << i % words_per_tile;
+    }
+}
+
 // Unary SFPU ops not tested on an arch. softcap has kernels on Blackhole and Quasar only (softcap.h);
 // the special-value predicates are Quasar-only here.
 inline bool is_unary_sfpu_op_unsupported(tt::ARCH arch, const std::string& sfpu_op) {
@@ -5895,6 +5938,26 @@ TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarUnpackToDestTinyTile) {
             const std::uint32_t capacity = section_rows / (2 * std::max<std::uint32_t>(face_r_dim, 8));
             for (const std::uint32_t section_ntiles : {4u, capacity}) {
                 run_quasar_unpack_to_dest_tiny_tile(this->device(), fmt, face_r_dim, dst_full_sync_en, section_ntiles);
+            }
+        }
+    }
+}
+
+TEST_F(QuasarMeshDeviceSingleCardFixture, QuasarSfpuBinaryDestIndexTinyTile) {
+    // 32x32 as the reference, then the shapes whose DEST slot is shorter: 16x32 (two faces side by side), 32x16 (two
+    // faces stacked) and 16x16 (one face). 16-bit and 32-bit DEST, SyncFull and SyncHalf.
+    const std::array<Tile, 4> tiles = {
+        Tile::from_face_grid(2, 2, {tt::constants::FACE_HEIGHT, tt::constants::FACE_WIDTH}),
+        Tile::from_face_grid(1, 2, {tt::constants::FACE_HEIGHT, tt::constants::FACE_WIDTH}),
+        Tile::from_face_grid(2, 1, {tt::constants::FACE_HEIGHT, tt::constants::FACE_WIDTH}),
+        Tile::from_face_grid(1, 1, {tt::constants::FACE_HEIGHT, tt::constants::FACE_WIDTH})};
+    for (const Tile& tile : tiles) {
+        for (const bool en_32bit_dest : {false, true}) {
+            for (const bool dst_full_sync_en : {false, true}) {
+                SCOPED_TRACE(
+                    std::to_string(tile.get_height()) + "x" + std::to_string(tile.get_width()) +
+                    (en_32bit_dest ? " 32-bit DEST" : " 16-bit DEST") + (dst_full_sync_en ? " SyncFull" : " SyncHalf"));
+                run_quasar_sfpu_binary_dest_index_tiny_tile(this->device(), tile, en_32bit_dest, dst_full_sync_en);
             }
         }
     }
