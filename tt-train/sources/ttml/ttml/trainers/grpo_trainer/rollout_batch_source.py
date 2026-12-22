@@ -215,4 +215,28 @@ def build_rollout_batch_source(
                 weight_sync_every=config.weight_sync_every,
                 max_staleness=config.max_staleness,
             )
+        case "http_remote_async":
+            from .remote_rollout.async_http_rollout_client import AsyncHttpRolloutClient
+            from .remote_rollout.async_remote_rollout_batch_source import AsyncRemoteRolloutBatchSource
+
+            async_client = AsyncHttpRolloutClient(
+                http_client=client,
+                prompts=prompts,
+                extra_columns=extra_columns,
+                batch_prompts=batch_prompts,
+                tokenizer=tokenizer,
+                reward_funcs=reward_funcs,
+                num_generations=config.num_generations,
+                max_completion_length=config.max_completion_length,
+                rollout_queue_capacity=config.rollout_queue_capacity,
+            )
+            return AsyncRemoteRolloutBatchSource(
+                client=async_client,
+                num_batches=len(prompts) // batch_prompts,
+                batch_prompts=batch_prompts,
+                num_generations=config.num_generations,
+                max_completion_length=config.max_completion_length,
+                weight_sync_every=config.weight_sync_every,
+                max_staleness=config.max_staleness,
+            )
     raise ValueError(f"unsupported rollout_backend {config.rollout_backend!r}")

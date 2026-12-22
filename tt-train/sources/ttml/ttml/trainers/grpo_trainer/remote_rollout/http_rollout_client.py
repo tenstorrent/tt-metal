@@ -33,7 +33,7 @@ import logging
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
-from typing import Any, Dict, List, Mapping, Optional, Tuple
+from typing import Any, Callable, Dict, List, Mapping, Optional, Tuple
 
 from ttml.common.utils import repeat_interleave
 
@@ -149,8 +149,18 @@ class HttpRolloutClient:
             timeout_s=self._request_timeout_s,
         )
 
-    def remote_generate(self, prompts: List[List[int]]) -> Tuple[List[List[int]], List[List[float]], int]:
-        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version)``."""
+    def remote_generate(
+        self, prompts: List[List[int]], *, check_version_match: bool = True
+    ) -> Tuple[List[List[int]], List[List[float]], int]:
+        """Generate ``num_generations`` completions per prompt and return ``(completions, logprobs, version)``.
+
+        When ``check_version_match`` is ``True`` (sync mode), all sequences in
+        the batch must report the same logical version matching the last pushed
+        version. When ``False`` (async mode, where a background commit can land
+        between concurrent requests), returns ``min(logical_versions)`` as a
+        conservative staleness bound while still requiring every response to
+        carry a valid integer ``weight_version``.
+        """
         repeated_prompts = repeat_interleave([list(p) for p in prompts], self._num_generations)
         total = len(repeated_prompts)
         if total == 0:
@@ -170,6 +180,9 @@ class HttpRolloutClient:
         token_logprobs = [r[1] for r in results]
         logical_versions = [r[2] - self._version_offset for r in results]
 
+        if not check_version_match:
+            return completions, token_logprobs, min(logical_versions)
+
         unique_versions = set(logical_versions)
         if len(unique_versions) != 1:
             raise RuntimeError(
@@ -185,14 +198,21 @@ class HttpRolloutClient:
             )
         return completions, token_logprobs, batch_version
 
-    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:
-        """Push ``hf_dict`` as logical ``version`` via the 5-step disaggregated sync protocol."""
-        if self.weight_sender is None:
-            raise RuntimeError("HttpRolloutClient has no weight_sender configured for send_weights()")
+    def _pause_commit_flush_resume(
+        self,
+        *,
+        version: int,
+        dst_slot: Optional[int] = None,
+        pre_commit_fn: Optional[Callable[[int], Any]] = None,
+    ) -> Tuple[int, int, float, float, float, float, Any]:
+        """Run ``pause_generation -> [pre_commit_fn] -> commit_weights -> flush_cache -> resume_generation``.
+
+        Shared by sync :meth:`send_weights` and async overlapped publishing so
+        version-offset tracking, bounded pre-commit resume recovery, and
+        post-commit ``/flush_cache`` no-resume safety exist in one place.
+        """
         if isinstance(version, bool) or not isinstance(version, int) or version < 0:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
-
-        t_all = time.perf_counter()
 
         t0 = time.perf_counter()
         pause_resp = http_json(
@@ -205,11 +225,15 @@ class HttpRolloutClient:
         pause_s = time.perf_counter() - t0
 
         committed = False
+        pre_commit_result: Any = None
         try:
-            raw_slot = pause_resp.get("landing_slot")
-            if isinstance(raw_slot, bool) or raw_slot is None:
-                raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
-            landing_slot = int(raw_slot)
+            if dst_slot is None:
+                raw_slot = pause_resp.get("landing_slot")
+                if isinstance(raw_slot, bool) or raw_slot is None:
+                    raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
+                landing_slot = int(raw_slot)
+            else:
+                landing_slot = int(dst_slot)
 
             if not self._pushed_once:
                 remote_ver = pause_resp.get("weight_version")
@@ -221,7 +245,8 @@ class HttpRolloutClient:
                     self._version_offset = 0
             wire_version = version + self._version_offset
 
-            transfer_stats = self.weight_sender.send_weights(hf_dict, dst_slot=landing_slot)
+            if pre_commit_fn is not None:
+                pre_commit_result = pre_commit_fn(landing_slot)
 
             t0 = time.perf_counter()
             http_json(
@@ -276,7 +301,27 @@ class HttpRolloutClient:
             timeout_s=self._request_timeout_s,
         )
         resume_s = time.perf_counter() - t0
+        return landing_slot, wire_version, pause_s, commit_s, flush_s, resume_s, pre_commit_result
 
+    def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> HttpSyncStats:
+        """Push ``hf_dict`` as logical ``version`` via the 5-step disaggregated sync protocol."""
+        if self.weight_sender is None:
+            raise RuntimeError("HttpRolloutClient has no weight_sender configured for send_weights()")
+
+        t_all = time.perf_counter()
+        (
+            landing_slot,
+            wire_version,
+            pause_s,
+            commit_s,
+            flush_s,
+            resume_s,
+            transfer_stats,
+        ) = self._pause_commit_flush_resume(
+            version=version,
+            dst_slot=None,
+            pre_commit_fn=lambda slot: self.weight_sender.send_weights(hf_dict, dst_slot=slot),
+        )
         total_s = time.perf_counter() - t_all
         stats = HttpSyncStats(
             version=version,

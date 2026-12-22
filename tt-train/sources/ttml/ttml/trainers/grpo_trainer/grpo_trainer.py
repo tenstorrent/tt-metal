@@ -107,6 +107,7 @@ class RolloutBackend:
     sampler: str
     weight_push_before_training: bool
     transport: Literal["in_process", "mpi", "http"]
+    async_rollout: bool
     num_command_queues: int = 1
 
     @property
@@ -115,12 +116,21 @@ class RolloutBackend:
 
 
 ROLLOUT_BACKENDS = {
-    "ttml_in_process_sync": RolloutBackend(sampler="ttml", weight_push_before_training=False, transport="in_process"),
-    "ttt_remote_sync": RolloutBackend(sampler="ttt", weight_push_before_training=True, transport="mpi"),
-    "ttt_remote_async": RolloutBackend(
-        sampler="ttt", weight_push_before_training=True, transport="mpi", num_command_queues=2
+    "ttml_in_process_sync": RolloutBackend(
+        sampler="ttml", weight_push_before_training=False, transport="in_process", async_rollout=False
     ),
-    "http_remote_sync": RolloutBackend(sampler="http", weight_push_before_training=True, transport="http"),
+    "ttt_remote_sync": RolloutBackend(
+        sampler="ttt", weight_push_before_training=True, transport="mpi", async_rollout=False
+    ),
+    "ttt_remote_async": RolloutBackend(
+        sampler="ttt", weight_push_before_training=True, transport="mpi", async_rollout=True, num_command_queues=2
+    ),
+    "http_remote_sync": RolloutBackend(
+        sampler="http", weight_push_before_training=True, transport="http", async_rollout=False
+    ),
+    "http_remote_async": RolloutBackend(
+        sampler="http", weight_push_before_training=True, transport="http", async_rollout=True
+    ),
 }
 
 
@@ -199,16 +209,15 @@ class RemoteRolloutConfig:
     mesh_shape: List[int]
     max_batch_size: int
     max_seq_len: int
-    # Deprecated: set ``top_k`` / ``top_p`` on ``GRPOConfig`` instead.
+    # Deprecated: set ``top_k`` / ``top_p`` / ``rollout_queue_capacity`` on ``GRPOConfig`` instead.
     top_k: Optional[int] = None
     top_p: Optional[float] = None
-    # ttt_remote_async: scored batches buffered on each rank.
-    rollout_queue_capacity: int = 2
+    rollout_queue_capacity: Optional[int] = None
 
 
 @dataclass
 class HttpRolloutConfig:
-    """Disaggregated HTTP rollout settings for ``rollout_backend="http_remote_sync"``."""
+    """Disaggregated HTTP rollout settings for ``http_remote_sync`` and ``http_remote_async``."""
 
     worker_url: str
     weight_transfer_url: str
@@ -331,9 +340,11 @@ class GRPOConfig:
     # top_k=32, top_p=1.0 on remote backends; not supported on ttml_in_process_sync).
     top_k: Optional[int] = None
     top_p: Optional[float] = None
-    # ttt_remote_async: drop a batch generated with weights more than max_staleness optimizer steps older than
+    # Async rollout backends: drop a batch generated with weights more than max_staleness optimizer steps older than
     # the policy. None means weight_sync_every.
     max_staleness: Optional[int] = None
+    # Async rollout backends: scored batches buffered between the rollout producer and trainer.
+    rollout_queue_capacity: int = 2
     # The YAML's training_config.precision block (master_dtype, reduce_dtype) as a dict; get_grpo_config reads it from
     # there. The trainer applies it once, right after the model is built and before its weights or a trainer
     # checkpoint load, so fp32 master weights resume unrounded and the optimizer state follows the stored dtype.
@@ -422,17 +433,25 @@ class GRPOConfig:
             self.max_staleness = self.weight_sync_every
         if self.max_staleness < 0:
             raise ValueError(f"grpo_config: 'max_staleness' must be >= 0 (got {self.max_staleness}).")
-        if self.rollout_backend == "ttt_remote_async":
+        if (
+            isinstance(self.rollout_queue_capacity, bool)
+            or not isinstance(self.rollout_queue_capacity, int)
+            or self.rollout_queue_capacity < 1
+        ):
+            raise ValueError(
+                f"grpo_config: 'rollout_queue_capacity' must be an int >= 1 (got {self.rollout_queue_capacity!r})."
+            )
+        if self.backend.async_rollout:
             if self.weight_sync_every % self.num_iterations != 0:
                 raise ValueError(
-                    "grpo_config: rollout_backend='ttt_remote_async' needs 'weight_sync_every' to be a multiple of "
-                    f"'num_iterations' (got {self.weight_sync_every} and {self.num_iterations}), because the "
-                    "trainer pushes weights only between generation batches."
+                    f"grpo_config: rollout_backend={self.rollout_backend!r} needs 'weight_sync_every' to be a "
+                    f"multiple of 'num_iterations' (got {self.weight_sync_every} and {self.num_iterations}), because "
+                    "the trainer pushes weights only between generation batches."
                 )
             if self.max_staleness < self.weight_sync_every - self.num_iterations:
                 raise ValueError(
                     f"grpo_config: max_staleness={self.max_staleness} < weight_sync_every - num_iterations="
-                    f"{self.weight_sync_every - self.num_iterations} locks rollout_backend='ttt_remote_async': "
+                    f"{self.weight_sync_every - self.num_iterations} locks rollout_backend={self.rollout_backend!r}: "
                     "training waits for a fresh batch from inference, and inference waits for new weights from "
                     "training, forever. 'max_staleness' >= 'weight_sync_every' - 'num_iterations' is required."
                 )
@@ -490,6 +509,23 @@ class GRPOConfig:
                         "remote_rollout_config: 'top_p' is deprecated; set 'top_p' under training_config.grpo_config instead."
                     )
                     self.top_p = self.remote_rollout.top_p
+            if self.remote_rollout.rollout_queue_capacity is not None:
+                legacy_cap = self.remote_rollout.rollout_queue_capacity
+                if isinstance(legacy_cap, bool) or not isinstance(legacy_cap, int) or legacy_cap < 1:
+                    raise ValueError(
+                        f"remote_rollout_config: 'rollout_queue_capacity' must be an int >= 1 (got {legacy_cap!r})."
+                    )
+                if self.rollout_queue_capacity != 2 and self.rollout_queue_capacity != legacy_cap:
+                    raise ValueError(
+                        "grpo_config: both 'remote_rollout_config.rollout_queue_capacity' (deprecated) and "
+                        f"'grpo_config.rollout_queue_capacity' are set with different values ({legacy_cap} vs "
+                        f"{self.rollout_queue_capacity}); keep only 'grpo_config.rollout_queue_capacity'."
+                    )
+                logging.warning(
+                    "remote_rollout_config: 'rollout_queue_capacity' is deprecated; "
+                    "set 'rollout_queue_capacity' under training_config.grpo_config instead."
+                )
+                self.rollout_queue_capacity = legacy_cap
 
         if self.top_k is not None:
             if isinstance(self.top_k, bool) or not isinstance(self.top_k, int) or (self.top_k != -1 and self.top_k < 1):
@@ -1538,11 +1574,11 @@ class GRPOTrainer:
                     bridge=ThreadedWeightBridge.sender(peer_rank=TTT_RANK, mesh_device=mesh_device),
                     queue=RolloutQueue.consumer(
                         peer_rank=TTT_RANK,
-                        capacity=cfg.remote_rollout.rollout_queue_capacity,
+                        capacity=cfg.rollout_queue_capacity,
                         num_generations=cfg.num_generations,
                     ),
                 )
-            case "http_remote_sync":
+            case "http_remote_sync" | "http_remote_async":
                 from .grpo_ttml_model import weights_ref_hf_dict
                 from .remote_rollout.disaggregated_weight_bridge import DisaggregatedWeightSender
                 from .remote_rollout.http_rollout_client import HttpRolloutClient, wait_for_worker_ready
@@ -1656,7 +1692,7 @@ class GRPOTrainer:
                     bridge=ThreadedWeightBridge.receiver(peer_rank=TTML_RANK, submeshes=self.rollout_sampler.submeshes),
                     queue=RolloutQueue.producer(
                         peer_rank=TTML_RANK,
-                        capacity=cfg.remote_rollout.rollout_queue_capacity,
+                        capacity=cfg.rollout_queue_capacity,
                         num_generations=cfg.num_generations,
                     ),
                     rollout_batch_source=InProcessRolloutBatchSource(

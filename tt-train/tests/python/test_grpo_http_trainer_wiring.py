@@ -100,7 +100,9 @@ def test_rollout_backend_properties_and_http_config_validation(expect_error):
     assert ROLLOUT_BACKENDS["http_remote_sync"].weight_push_before_training is True
 
     with expect_error(TypeError, "transport"):
-        RolloutBackend(sampler="http", weight_push_before_training=True)  # type: ignore[call-arg]
+        RolloutBackend(sampler="http", weight_push_before_training=True, async_rollout=False)  # type: ignore[call-arg]
+    with expect_error(TypeError, "async_rollout"):
+        RolloutBackend(sampler="http", weight_push_before_training=True, transport="http")  # type: ignore[call-arg]
 
     # HttpRolloutConfig upfront validation.
     with expect_error(ValueError, "worker_url"):
