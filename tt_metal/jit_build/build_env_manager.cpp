@@ -83,6 +83,14 @@ std::map<std::string, std::string> initialize_device_kernel_defines(const JitDev
         device_kernel_defines.emplace("TT_TA_ADDRGEN_INTERLEAVED_L1_SW", "1");
     }
 
+    // Quasar package of several dies: kernels split each multicast per die (internal/tt-2xx/quasar/noc_die_split.h).
+    if (config.noc_die_rows.row_pitch != 0) {
+        const NocDieRows& rows = config.noc_die_rows;
+        device_kernel_defines.emplace("NOC_DIE_FIRST_WORKER_ROW", std::to_string(rows.first_worker_row));
+        device_kernel_defines.emplace("NOC_DIE_WORKER_ROWS", std::to_string(rows.worker_rows));
+        device_kernel_defines.emplace("NOC_DIE_ROW_PITCH", std::to_string(rows.row_pitch));
+    }
+
     return device_kernel_defines;
 }
 
@@ -106,6 +114,11 @@ uint64_t compute_build_key(const JitDeviceConfig& config, const llrt::RunTimeOpt
     }
 
     hasher.update(static_cast<uint32_t>(config.l1_banks_form_selector_run));
+    if (config.noc_die_rows.row_pitch != 0) {
+        hasher.update(config.noc_die_rows.first_worker_row);
+        hasher.update(config.noc_die_rows.worker_rows);
+        hasher.update(config.noc_die_rows.row_pitch);
+    }
 
     hasher.update(rtoptions.get_compile_hash_string());
     if (config.arch == tt::ARCH::QUASAR) {
