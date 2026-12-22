@@ -39,14 +39,16 @@ CASES = [
     pytest.param(((1, 1, 32, 64), 2), TILE, id="dram_tile_32x64_g2"),
     pytest.param(((1, 1, 32, 64), 2), RM, id="dram_rm_32x64_g2"),
     # Several cores per image: the shifted partials of every core combine at the root.
-    pytest.param(((1, 1, 512, 768), 32), TILE, id="dram_tile_512x768_g32"),
+    pytest.param(((1, 1, 512, 768), 32), TILE, id="dram_tile_512x768_g32", marks=pytest.mark.merge_gate),
     # HEIGHT_SHARDED, 4 cores; RM normalizes through the untilizing pack.
     pytest.param(((1, 1, 512, 128), 16, (4, 1), "HS"), TILE, id="hs_tile_512x128_g16_4"),
     pytest.param(((1, 1, 512, 128), 16, (4, 1), "HS"), RM, id="hs_rm_512x128_g16_4"),
+    # BLOCK_SHARDED, 2x2 cores.
+    pytest.param(((1, 1, 512, 128), 16, (2, 2), "BS"), TILE, id="bs_tile_512x128_g16_2x2"),
 ]
 # fmt: on
 
-CONSTANTS = [1e6, 3e6, 1e10, 1e30]
+CONSTANTS = [1e6, 3e6, 1e10, 1e30, 1e38, -1e38, 1e-37, -1e-37]
 
 
 def _reference(x, G, gamma, beta):
@@ -62,9 +64,9 @@ def _reference(x, G, gamma, beta):
 
 
 def _group_constants(shape, G, value):
-    """Every group constant: group g holds value * (1 + g / G), so groups differ but none is near zero."""
+    """Every group constant: group g holds value * (1 - 0.5 * g / G), so groups differ without overflowing |value|."""
     C = shape[-1]
-    per_channel = torch.tensor([value * (1 + (c // (C // G)) / G) for c in range(C)], dtype=torch.float64)
+    per_channel = torch.tensor([value * (1.0 - 0.5 * (c // (C // G)) / G) for c in range(C)], dtype=torch.float64)
     return per_channel.float().expand(shape).contiguous()
 
 

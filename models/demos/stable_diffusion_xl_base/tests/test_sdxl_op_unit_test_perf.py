@@ -23,7 +23,7 @@ def test_dram_group_norm_two_pass_vae(device):
 def test_block_sharded_group_norm_sdxl(device):
     from models.demos.stable_diffusion_xl_base.tests.sdxl_group_norm import run_sdxl_base_group_norm
 
-    run_sdxl_base_group_norm(device, (1, 1920, 32, 32), use_welford=False, perf_test_mode=USE_PERF_TEST_MODE)
+    run_sdxl_base_group_norm(device, (1, 1920, 32, 32), perf_test_mode=USE_PERF_TEST_MODE)
 
 
 @pytest.mark.parametrize("device_params", [{"l1_small_size": 47000}], indirect=True)

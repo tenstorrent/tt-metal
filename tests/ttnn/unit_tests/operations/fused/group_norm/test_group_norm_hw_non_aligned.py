@@ -104,7 +104,10 @@ def _run_direct(device, x, num_groups, dtype, layout, *, pad_fill=None):
     check_output(out, expected, shape=(N, 1, HW, C), dtype=dtype, expected_layout=layout, tolerance=TOLERANCES[dtype])
 
 
-@pytest.mark.parametrize("pad_fill", [1.0e4, float("nan")], ids=["pad_1e4", "pad_nan"])
+@pytest.mark.parametrize(
+    "pad_fill",
+    [pytest.param(1.0e4, id="pad_1e4"), pytest.param(float("nan"), id="pad_nan", marks=pytest.mark.merge_gate)],
+)
 @pytest.mark.parametrize("dtype", [BF16, F32], ids=["bf16", "fp32"])
 @pytest.mark.parametrize(
     "shape, num_groups",

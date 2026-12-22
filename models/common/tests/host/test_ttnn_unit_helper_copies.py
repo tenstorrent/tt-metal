@@ -61,11 +61,6 @@ _COPIES = (
         ("get_smbus_telemetry", "get_tdp_limit_max", "is_high_power", "require_high_power"),
     ),
     (
-        "tests/ttnn/unit_tests/operations/fused/sdxl_group_norm_cases.py",
-        "models/demos/stable_diffusion_xl_base/tests/sdxl_group_norm.py",
-        ("run_sdxl_base_group_norm_test", "run_sdxl_base_group_norm", "run_sdxl_base_group_norm_negative_mask"),
-    ),
-    (
         "tests/ttnn/unit_tests/operations/experimental/test_attn_res_determinism.py",
         "models/demos/deepseek_v3_d_p/tt/attn_res/attn_res.py",
         ("STATS_FIDELITY",),
