@@ -8,8 +8,8 @@ binary_ng with MX (OCP microscaling) tensors on Quasar's native factory, checked
 The unpacker decodes MX to Float16_b, the kernel computes in bfloat16, and the packer encodes MX. The oracle takes the
 same steps from the bytes that the device holds (binary_ng_mx_test_utils.py): the reference decoder of
 mx_reference_codec.py, the kernel's bfloat16 model, and the reference encoder. It never reads an MX value through the
-ttnn MX codec. Each case first asserts that the native factory ran its op (the op bound kernels_qsr/ sources only),
-and then compares the output with the oracle: 0 differing elements.
+ttnn MX codec. Each case compares the output with the oracle: 0 differing elements. On Quasar the native factory is
+the only factory of the default path (the Metal 2.0 factory is fenced), so an op that returns ran native.
 
 - test_add_mx_in_mx_out, test_add_bf16_in_mx_out, test_add_mx_in_bf16_out: every MX dtype through the unpacker and
   the packer, on the FPU kernel (add), in DRAM.
@@ -25,6 +25,13 @@ and then compares the output with the oracle: 0 differing elements.
 - test_mx_classes_run_native: an activation on a, on b or on the result, a float32 or another MX format on the other
   side, and a bfloat16 or float32 scalar with an MX output, on the FPU and the SFPU kernel; each MX format as the
   output of the classes that change the packer's encode.
+- test_mx_with_bf16_operand_and_activation: one bfloat16 and one MX operand with an activation on a, on b, on the
+  result or on all three, on the FPU and the SFPU kernel, into bfloat16 or MX.
+- test_add_mx_with_bf16_operand_and_activation_placement: the same pair with an activation at each placement, for each
+  MX tile size.
+- test_add_mx_with_bf16_operand_and_activation_outer_broadcast: the same pair with an activation and an outer-dim
+  broadcast.
+- test_add_bf16_and_mxfp8_e5m2_with_relu_post: a bf16 a and an mxfp8_e5m2 b with a RELU on the result.
 - test_mx_fp32_in_special_codes: float32 into the packer: exact ties, values beside them, and the special blocks.
 - test_mx_gate_refuses: the native gate refuses each MX case outside its slice, and the op raises.
 
@@ -46,7 +53,6 @@ from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quas
     _fpu_aligned_sum,
     _sfpu_multiply_bf16,
     _sfpu_square_bf16,
-    bound_kernel_sources,
 )
 from tt_py_test_utils_common.utility_functions import is_quasar
 
@@ -76,9 +82,7 @@ def test_add_mx_in_mx_out(device, dtype, shape):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
     tb, b = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb)
-    mx.assert_native(before, "add")
 
     assert tc.dtype == dtype, f"output dtype {tc.dtype}, expected {dtype}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -93,9 +97,7 @@ def test_add_bf16_in_mx_out(device, dtype, shape):
     torch.manual_seed(0)
     ta, a = _bf16_input(device, torch.randn(shape, dtype=torch.bfloat16))
     tb, b = _bf16_input(device, torch.randn(shape, dtype=torch.bfloat16))
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=dtype)
-    mx.assert_native(before, "add")
 
     assert tc.dtype == dtype, f"output dtype {tc.dtype}, expected {dtype}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -109,9 +111,7 @@ def test_add_mx_in_bf16_out(device, dtype, shape):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
     tb, b = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=ttnn.bfloat16)
-    mx.assert_native(before, "add")
 
     assert tc.dtype == ttnn.bfloat16, f"output dtype {tc.dtype}, expected bfloat16"
     wrong = mx.bf16_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -130,9 +130,7 @@ def test_multiply_mx_sfpu(device, direction):
     else:
         ta, a = _bf16_input(device, torch.randn(_SWEEP_SHAPE, dtype=torch.bfloat16))
         tb, b = _bf16_input(device, torch.randn(_SWEEP_SHAPE, dtype=torch.bfloat16))
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.multiply(ta, tb, dtype=ttnn.mxint8)
-    mx.assert_native(before, "multiply")
 
     assert tc.dtype == ttnn.mxint8, f"output dtype {tc.dtype}, expected mxint8"
     wrong = mx.mx_output_wrong(tc, _sfpu_multiply_bf16(a, b))
@@ -193,9 +191,7 @@ def test_add_mx_placement(device, dtype, placement):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype, _MEMORY[a_mem](device))
     tb, b = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype, _MEMORY[b_mem](device))
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, memory_config=_MEMORY[out_mem](device))
-    mx.assert_native(before, f"add at {placement}")
 
     assert tc.dtype == dtype, f"output dtype {tc.dtype}, expected {dtype}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b))
@@ -210,9 +206,7 @@ def test_add_mx_outer_broadcast(device):
     torch.manual_seed(0)
     ta, a = _mx_input(device, torch.randn((2, 2, 2 * 32, 2 * 32), dtype=torch.float32), ttnn.mxint8)
     tb, b = _mx_input(device, torch.randn((1, 2, 2 * 32, 2 * 32), dtype=torch.float32), ttnn.mxint8)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb)
-    mx.assert_native(before, "add with an outer broadcast")
 
     assert tc.dtype == ttnn.mxint8 and tuple(tc.shape) == tuple(ta.shape), f"output {tc.dtype} {tuple(tc.shape)}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a, b.expand(a.shape)))
@@ -231,9 +225,7 @@ def test_add_mx_subtile_broadcast(device, b_shape, operand):
     tb, b = _mx_input(device, torch.randn(b_shape, dtype=torch.float32), ttnn.mxint8)
     if operand == "a":
         ta, tb, a, b = tb, ta, b, a
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb)
-    mx.assert_native(before, "add with a subtile broadcast")
 
     assert tc.dtype == ttnn.mxint8 and tuple(tc.shape) == full_shape, f"output {tc.dtype} {tuple(tc.shape)}"
     wrong = mx.mx_output_wrong(tc, _fpu_add_bf16(a.expand(full_shape), b.expand(full_shape)))
@@ -250,9 +242,7 @@ def test_add_mx_with_bf16_operand(device, mx_operand, out_dtype):
     tm, m = _mx_input(device, torch.randn(shape, dtype=torch.float32), ttnn.mxint8)
     tb, b16 = _bf16_input(device, torch.randn(shape, dtype=torch.bfloat16))
     ta, tb2, a, b = (tm, tb, m, b16) if mx_operand == "a" else (tb, tm, b16, m)
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb2, **({} if out_dtype is None else {"dtype": out_dtype}))
-    mx.assert_native(before, "add of an MX and a bf16 operand")
 
     expected_dtype = out_dtype if out_dtype is not None else (ttnn.mxint8 if mx_operand == "a" else ttnn.bfloat16)
     assert tc.dtype == expected_dtype, f"output dtype {tc.dtype}, expected {expected_dtype}"
@@ -287,10 +277,8 @@ def test_mx_program_cache(device, sequence):
             tb, b = _mx_input(device, y, in_dtype)
         what = f"add {step} ({in_dtype} to {out_dtype})"
         entries = device.num_program_cache_entries()
-        before = bound_kernel_sources()
         tc = ttnn.experimental.quasar.add(ta, tb, dtype=out_dtype)
         assert device.num_program_cache_entries() == entries + 1, f"{what} did not build its own program"
-        mx.assert_native(before, what)
 
         assert tc.dtype == out_dtype, f"{what}: output dtype {tc.dtype}"
         golden = _fpu_add_bf16(a, b)
@@ -337,9 +325,7 @@ def test_mx_partial_tiles(device, case):
     torch.manual_seed(0)
     ta, a = _partial_input(device, torch.randn(_PARTIAL_SHAPE, dtype=torch.float32), in_dtype)
     tb, b = _partial_input(device, torch.randn(_PARTIAL_SHAPE, dtype=torch.float32), in_dtype)
-    before = bound_kernel_sources()
     tc = op(ta, tb, dtype=ttnn.mxint8)
-    mx.assert_native(before, case)
 
     assert tc.dtype == ttnn.mxint8 and tuple(tc.shape) == _PARTIAL_SHAPE, f"output {tc.dtype} {tuple(tc.shape)}"
     h, w = _PARTIAL_SHAPE
@@ -479,9 +465,7 @@ def test_mx_special_codes(device, codes):
         ta, a = _bf16_input(device, x)
         tb, b = _bf16_input(device, torch.zeros_like(x))
         out_dtype = dtype
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=out_dtype)
-    mx.assert_native(before, f"add on {codes}")
 
     golden = _fpu_add_bf16(a, b)
     if direction == "in":
@@ -535,14 +519,10 @@ _NO_FACTORY = "is not supported for a"
 def test_mx_gate_refuses(device, expect_error, refusal):
     control, refused = _GATE_CASES[refusal]
     torch.manual_seed(0)
-    before = bound_kernel_sources()
     control(device)
-    mx.assert_native(before, f"{refusal}: the control")
 
-    before = bound_kernel_sources()
     with expect_error(RuntimeError, _NO_FACTORY):
         refused(device)
-    mx.assert_not_native(before, refusal)
 
 
 # The kernel's bfloat16 result for each op: the FPU add rounds twice, the SFPU multiply truncates.
@@ -629,9 +609,7 @@ def test_mx_classes_run_native(device, case):
     if scalar is not None:
         held = torch.float32 if a_dtype == ttnn.float32 else torch.bfloat16
         tb, b = scalar, torch.full(_SHAPES[1], scalar, dtype=held)
-    before = bound_kernel_sources()
     tc = getattr(ttnn.experimental.quasar, op)(ta, tb, dtype=out_dtype, **activations)
-    mx.assert_native(before, case)
 
     assert tc.dtype == out_dtype
     golden = _mx_class_model(op, a, b, a_dtype, out_dtype, activations)
@@ -639,6 +617,153 @@ def test_mx_classes_run_native(device, case):
         wrong = mx.mx_output_wrong(tc, golden)
     else:
         wrong = mx.wrong_elements(ttnn.to_torch(tc).float(), golden.float())
+    assert not wrong, f"{len(wrong)} elements differ from the oracle, first at {wrong[:8]}"
+
+
+# activation -> its keyword arguments, beside one bf16 and one MX operand. A RELU on the result alone is the packer's
+# (PACK_RELU). An activation on a or on b runs on the SFPU into a ring of its own (Float16_b for the MX operand, bf16
+# for the other) before the binary op; with one of those, or with SQUARE, the activation on the result runs on the
+# SFPU before the packer. relu_ab_square_post runs both operand chains and the SFPU chain on the result. A RELU of MX
+# values is an MX value again, so only a SQUARE on the MX operand shows that its ring does not quantize it to MX.
+_MIXED_ACTIVATIONS = {
+    "relu_post": {"activations": _RELU},
+    "relu_a": {"input_tensor_a_activations": _RELU},
+    "relu_b": {"input_tensor_b_activations": _RELU},
+    "relu_ab_square_post": {
+        "input_tensor_a_activations": _RELU,
+        "input_tensor_b_activations": _RELU,
+        "activations": _SQUARE,
+    },
+    "square_post": {"activations": _SQUARE},
+    "square_a": {"input_tensor_a_activations": _SQUARE},
+    "square_b": {"input_tensor_b_activations": _SQUARE},
+}
+
+# case -> (op, the MX operand, the activation, the output: bf16, or the MX operand's format), with mxint8 on the MX
+# side. add runs the FPU kernel, multiply the SFPU kernel.
+_MIXED_ACTIVATION_CASES = {
+    f"{op}-mx_{side}-{activation}-{out}_out": (op, side, activation, out)
+    for op in ("add", "multiply")
+    for side in ("a", "b")
+    for activation in _MIXED_ACTIVATIONS
+    for out in ("bf16", "mx")
+}
+
+
+def _mixed_activation_model(op, a, b, activation):
+    """The op's result from the device operands a and b (bfloat16 values; an MX operand as the reference decoder gives
+    it), before the packer: each activation on an operand (RELU is exact in bfloat16, SQUARE as the SFPU rounds it),
+    the kernel's bfloat16 result, then the activation on it."""
+    kwargs = _MIXED_ACTIVATIONS[activation]
+    a_act = kwargs.get("input_tensor_a_activations")
+    b_act = kwargs.get("input_tensor_b_activations")
+    if a_act:
+        a = _sfpu_square_bf16(a) if a_act is _SQUARE else torch.relu(a)
+    if b_act:
+        b = _sfpu_square_bf16(b) if b_act is _SQUARE else torch.relu(b)
+    result = _MX_KERNEL[op](a.float(), b.float()).float()
+    post = kwargs.get("activations")
+    if post is _SQUARE:
+        return _sfpu_square_bf16(result)
+    return torch.relu(result) if post else result
+
+
+def _mixed_output_wrong(tc, golden):
+    """The elements of the output that differ from the result before the packer: the reference encoder for an MX
+    output, a direct compare for a bfloat16 one."""
+    if tc.dtype in ttnn.MX_DTYPES:
+        return mx.mx_output_wrong(tc, golden)
+    return mx.wrong_elements(ttnn.to_torch(tc).float(), golden.float())
+
+
+@quasar_only
+@pytest.mark.parametrize("case", list(_MIXED_ACTIVATION_CASES))
+def test_mx_with_bf16_operand_and_activation(device, case):
+    """One bf16 and one MX operand with an activation stay on the native factory, and the output equals the oracle
+    exactly: the unpacker expands each operand to Float16_b on its own, and each activation runs on Float16_b."""
+    op, side, activation, out = _MIXED_ACTIVATION_CASES[case]
+    torch.manual_seed(0)
+    tm, m = _mx_input(device, torch.randn(_SHAPES[1], dtype=torch.float32), ttnn.mxint8)
+    t16, v16 = _bf16_input(device, torch.randn(_SHAPES[1], dtype=torch.bfloat16))
+    ta, tb, a, b = (tm, t16, m, v16) if side == "a" else (t16, tm, v16, m)
+    out_dtype = ttnn.bfloat16 if out == "bf16" else ttnn.mxint8
+    tc = getattr(ttnn.experimental.quasar, op)(ta, tb, dtype=out_dtype, **_MIXED_ACTIVATIONS[activation])
+
+    assert tc.dtype == out_dtype, f"output dtype {tc.dtype}, expected {out_dtype}"
+    wrong = _mixed_output_wrong(tc, _mixed_activation_model(op, a, b, activation))
+    assert not wrong, f"{len(wrong)} elements differ from the oracle, first at {wrong[:8]}"
+
+
+# activation -> (the MX operand, the activation's keyword arguments). relu_post: a bf16 a and an MX b with a RELU on
+# the result (the packer's), into a's bfloat16. relu_mx: an MX a with a RELU on it, so its MX tiles go through a ring
+# into the activation, and a bf16 b, into a's MX format.
+_MIXED_PLACEMENT_ACTIVATIONS = {
+    "relu_post": ("b", {"activations": _RELU}),
+    "relu_mx": ("a", {"input_tensor_a_activations": _RELU}),
+}
+
+
+@quasar_only
+@pytest.mark.parametrize("activation", list(_MIXED_PLACEMENT_ACTIVATIONS))
+@pytest.mark.parametrize("placement", list(_PLACEMENTS))
+@pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp4, ttnn.mxint2])
+def test_add_mx_with_bf16_operand_and_activation_placement(device, dtype, placement, activation):
+    """The three MX tile sizes at each placement of test_add_mx_placement, beside a bf16 operand, with an activation.
+    An activation turns the tail rings off, so the borrowed and the NoC operands differ from the cases without one."""
+    shape, a_mem, b_mem, out_mem = _PLACEMENTS[placement]
+    side, kwargs = _MIXED_PLACEMENT_ACTIVATIONS[activation]
+    torch.manual_seed(0)
+    mx_mem, bf16_mem = (a_mem, b_mem) if side == "a" else (b_mem, a_mem)
+    tm, m = _mx_input(device, torch.randn(shape, dtype=torch.float32), dtype, _MEMORY[mx_mem](device))
+    t16, v16 = _bf16_input(device, torch.randn(shape, dtype=torch.bfloat16), _MEMORY[bf16_mem](device))
+    ta, tb, a, b = (tm, t16, m, v16) if side == "a" else (t16, tm, v16, m)
+    tc = ttnn.experimental.quasar.add(ta, tb, memory_config=_MEMORY[out_mem](device), **kwargs)
+
+    expected_dtype = dtype if side == "a" else ttnn.bfloat16
+    assert tc.dtype == expected_dtype, f"output dtype {tc.dtype}, expected {expected_dtype}"
+    wrong = _mixed_output_wrong(tc, _mixed_placement_model(a, b, kwargs))
+    assert not wrong, f"{len(wrong)} elements differ from the oracle, first at {wrong[:8]}"
+
+
+def _mixed_placement_model(a, b, kwargs):
+    """add's result from the device operands before the packer, with a RELU on a or on the result."""
+    if "input_tensor_a_activations" in kwargs:
+        a = torch.relu(a)
+    golden = _fpu_add_bf16(a, b).float()
+    return torch.relu(golden) if "activations" in kwargs else golden
+
+
+@quasar_only
+@pytest.mark.parametrize("activation", list(_MIXED_PLACEMENT_ACTIVATIONS))
+def test_add_mx_with_bf16_operand_and_activation_outer_broadcast(device, activation):
+    """An outer-dim broadcast beside the pair with an activation stays native: b has 1 where a has 2 in dim 0, so the
+    reader reads each tile of b twice through b's Map."""
+    side, kwargs = _MIXED_PLACEMENT_ACTIVATIONS[activation]
+    torch.manual_seed(0)
+    shapes = {"a": (2, 2, 2 * 32, 2 * 32), "b": (1, 2, 2 * 32, 2 * 32)}
+    mx_shape, bf16_shape = (shapes["a"], shapes["b"]) if side == "a" else (shapes["b"], shapes["a"])
+    tm, m = _mx_input(device, torch.randn(mx_shape, dtype=torch.float32), ttnn.mxint8)
+    t16, v16 = _bf16_input(device, torch.randn(bf16_shape, dtype=torch.bfloat16))
+    ta, tb, a, b = (tm, t16, m, v16) if side == "a" else (t16, tm, v16, m)
+    tc = ttnn.experimental.quasar.add(ta, tb, **kwargs)
+
+    expected_dtype = ttnn.mxint8 if side == "a" else ttnn.bfloat16
+    assert tc.dtype == expected_dtype and tuple(tc.shape) == shapes["a"], f"output {tc.dtype} {tuple(tc.shape)}"
+    wrong = _mixed_output_wrong(tc, _mixed_placement_model(a, b.expand(a.shape), kwargs))
+    assert not wrong, f"{len(wrong)} elements differ from the oracle, first at {wrong[:8]}"
+
+
+@quasar_only
+def test_add_bf16_and_mxfp8_e5m2_with_relu_post(device):
+    """A bf16 a and an mxfp8_e5m2 b, one tile each, with a RELU on the result and the default output (a's bf16): the
+    first case that the gate refused beside an activation."""
+    torch.manual_seed(0)
+    t16, v16 = _bf16_input(device, torch.randn((32, 32), dtype=torch.bfloat16))
+    tm, m = _mx_input(device, torch.randn((32, 32), dtype=torch.float32), ttnn.mxfp8_e5m2)
+    tc = ttnn.experimental.quasar.add(t16, tm, activations=_RELU)
+
+    assert tc.dtype == ttnn.bfloat16, f"output dtype {tc.dtype}, expected bfloat16"
+    wrong = _mixed_output_wrong(tc, _mixed_placement_model(v16, m, {"activations": _RELU}))
     assert not wrong, f"{len(wrong)} elements differ from the oracle, first at {wrong[:8]}"
 
 
@@ -703,9 +828,7 @@ def test_mx_fp32_in_special_codes(device, codes):
     cfg = dict(dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device, memory_config=ttnn.DRAM_MEMORY_CONFIG)
     ta, tb = ttnn.from_torch(x, **cfg), ttnn.from_torch(torch.zeros_like(x), **cfg)
     a = ttnn.to_torch(ta).float()
-    before = bound_kernel_sources()
     tc = ttnn.experimental.quasar.add(ta, tb, dtype=dtype)
-    mx.assert_native(before, f"add on fp32 {codes}")
 
     got, want = mx.device_bytes(tc), mx.encode(a, dtype)
     wrong = mx.wrong_elements(mx.decode(got, dtype, shape), mx.decode(want, dtype, shape))

@@ -35,6 +35,12 @@ void validate_tensors(
         output.has_value() ? output->dtype() : input.dtype(),
         input.dtype());
     check_tensor(output, "moreh_abs_pow", "output", {DataType::BFLOAT16});
+    // The program writes the whole result, sized from the input, through the output's buffer.
+    TT_FATAL(
+        !output.has_value() || output->logical_shape() == input.logical_shape(),
+        "moreh_abs_pow output shape ({}) must match the input shape ({})",
+        output.has_value() ? output->logical_shape() : input.logical_shape(),
+        input.logical_shape());
 }
 
 void MorehAbsPowOperation::validate_on_program_cache_miss(
@@ -74,6 +80,7 @@ ttnn::operations::moreh::moreh_abs_pow::MorehAbsPowOperation::tensor_return_valu
     const std::optional<MemoryConfig>& memory_config,
     const std::optional<DeviceComputeKernelConfig>& compute_kernel_config) {
     using OperationType = ttnn::operations::moreh::moreh_abs_pow::MorehAbsPowOperation;
+    operations::check_tensor_on_device(input, "moreh_abs_pow", "input");
     const OperationType::operation_attributes_t operation_attributes{
         p,
         memory_config.value_or(input.memory_config()),

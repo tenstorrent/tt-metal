@@ -39,6 +39,8 @@ struct RotaryEmbeddingIndexedDeviceOperation {
         // Write the output row-major (each row the prefix channels then the rotated ones), for a consumer that
         // reads rows, so no untilize follows. Needs concat_prefix and a rotary region covering the whole input.
         bool row_major_output = false;
+        // The cores the program may run on (every worker core when unset): a sub-device's, beside other work.
+        std::optional<tt::tt_metal::CoreRangeSet> sub_core_grids;
     };
 
     struct tensor_args_t {
@@ -58,8 +60,6 @@ struct RotaryEmbeddingIndexedDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
     using tensor_return_value_t = Tensor;
 
-    // The op builds the mesh workload itself: one program per range with a whole-mesh chip table (fabric up),
-    // else one per chip.
     struct SharedVariables {
         // Tensor addresses and (scalar path) kv_actual_global last applied to every program; kept on the first
         // program only (see override_runtime_arguments).
@@ -85,14 +85,11 @@ struct RotaryEmbeddingIndexedDeviceOperation {
     private:
         using cached_program_t = ttnn::device_operation::CachedProgram<shared_variables_t>;
 
-        // Build and compile the program, and set its initial run args. `chip_table`: whole-mesh table, or nullopt
-        // for `coord`'s own program.
         static cached_program_t create_at(
             const operation_attributes_t& args,
             const ttnn::MeshCoordinate& coord,
             const tensor_args_t& tensor_args,
-            tensor_return_value_t& output,
-            const std::optional<std::vector<uint32_t>>& chip_table);
+            tensor_return_value_t& output);
     };
 
     using program_factory_t = std::variant<MeshWorkloadFactory>;
@@ -126,6 +123,7 @@ ttnn::Tensor rotary_embedding_indexed(
     const std::optional<uint32_t>& rotary_dim,
     uint32_t rotary_offset,
     const std::optional<ttnn::Tensor>& concat_prefix,
-    bool row_major_output = false);
+    bool row_major_output = false,
+    const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt);
 
 }  // namespace ttnn::prim

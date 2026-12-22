@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cstdint>
+#include <string_view>
 #include <tt_stl/assert.hpp>
 #include <vector>
 
@@ -53,6 +54,16 @@ inline std::vector<uint32_t> cp_token_order(CpSharding sharding, uint32_t seq_le
         order[pos] = cp_global_position(sharding, pos, seq_len, cp_size);
     }
     return order;
+}
+
+inline CpSharding read_cp_sharding(std::string_view name) {
+    if (name == "contiguous") {
+        return CpSharding::Contiguous;
+    }
+    if (name == "zigzag") {
+        return CpSharding::ZigZag;
+    }
+    TT_THROW("Unknown CP sharding '{}'. Supported: contiguous, zigzag", name);
 }
 
 }  // namespace ttml::core::distributed

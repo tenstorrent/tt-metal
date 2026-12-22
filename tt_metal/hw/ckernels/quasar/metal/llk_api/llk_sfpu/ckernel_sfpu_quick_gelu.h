@@ -31,19 +31,19 @@ inline void calculate_quick_gelu() {
         vFloat input_a = sfpi::setsgn(input_x, 0 /*sgn*/);
         // e^-|z| by the exponent ALU: w_c is its biased exponent, held at 0.5 so e^-|z| underflows to 0;
         // the polynomial in w_f, w_c's fraction, is 2^fraction.
-        vFloat w_c = input_a * vConstFloatPrgm0 + 127.0f;
+        vFloat w_c = input_a * vConstFloatPrgm0 + vConstFloatPrgm3;
         vFloat w_z = sfpi::max(w_c, 0.5f);
         vInt w_m = sfpi::exman(w_z, sfpi::MantissaMode::ImplicitOne);
         vInt w_s = sfpi::shft(w_m, sfpi::exexp(w_z), sfpi::ShiftMode::Logical);
         vFloat w_y = sfpi::as<vFloat>(w_s);
         vMag w_q = sfpi::exman(w_y);
         vFloat w_f = sfpi::convert<vFloat>(w_q, RoundMode::Nearest);
-        vFloat w = w_f * vConstFloatPrgm1 + 7.939760848785227e-08f;
+        vFloat w = w_f * vConstFloatPrgm1 + vConstFloatPrgm2;
         w = w * w_f + 1.0f;
         w = sfpi::setexp(w, sfpi::exexp(w_y, ExponentMode::Biased));
         vFloat input_n = input_x;
         v_if(input_x < 0.0f) { input_n = input_n * w; }
-        v_endif;
+        v_endif
         vFloat w1 = w + 1.0f;
         vFloat num = input_n;
         // Every input's NaN reaches the product through a multiply-add.
@@ -58,12 +58,21 @@ inline void calculate_quick_gelu() {
     }
 }
 
-// quick_gelu_init resets the SFPU address counters and loads vConstFloatPrgm0, vConstFloatPrgm1, which the body reads:
-// it runs after any other SFPU op's init.
+// The coefficients quick_gelu_init programs, named so that init and body cannot drift apart.
+constexpr float QUICK_GELU_SCALE = -2.4554669857025146f;  // -sigmoid slope * log2(e), vConstFloatPrgm0
+constexpr float QUICK_GELU_P1 = 4.686561299357527e-15f;   // 2^f polynomial, vConstFloatPrgm1
+constexpr float QUICK_GELU_P0 = 7.939760848785227e-08f;   // 2^f polynomial, vConstFloatPrgm2
+constexpr float FP32_EXPONENT_BIAS = 127.0f;              // vConstFloatPrgm3
+
+// quick_gelu_init resets the SFPU address counters and loads vConstFloatPrgm0..3, which the body reads:
+// it runs after any other SFPU op's init. The last two are held in registers rather than loaded per row:
+// the polynomial constant is a 32-bit literal costing two SFPLOADIs, the exponent bias one.
 inline void quick_gelu_init() {
     math::_reset_counters_<p_setrwc::SET_ABD_F>();
-    sfpi::vConstFloatPrgm0 = -2.4554669857025146f;
-    sfpi::vConstFloatPrgm1 = 4.686561299357527e-15f;
+    sfpi::vConstFloatPrgm0 = QUICK_GELU_SCALE;
+    sfpi::vConstFloatPrgm1 = QUICK_GELU_P1;
+    sfpi::vConstFloatPrgm2 = QUICK_GELU_P0;
+    sfpi::vConstFloatPrgm3 = FP32_EXPONENT_BIAS;
 }
 
 }  // namespace ckernel::sfpu

@@ -69,12 +69,11 @@ constexpr const char* kKernelDirectory = "ttnn/cpp/ttnn/operations/experimental/
 // the matmul cores' (shared expert's) constants
 constexpr uint32_t kWSlots = 3;
 constexpr uint32_t kXReadySemaphore = 0, kWValidSemaphore = 1, kWFreeSemaphore = 1 + kWSlots;
-constexpr uint32_t kXLoadedSemaphore = 1 + 2 * kWSlots;
-constexpr uint32_t kNumOwnSemaphores = 2 + 2 * kWSlots;
+constexpr uint32_t kNumOwnSemaphores = kWFreeSemaphore + kWSlots;
 // (the matmul cores' phase words, the "ewords" persistent words: byte offsets, a flag each, kFlagBytes apart; the
 // kernels get them as the *_flag_id named args, router_go_flag_id on the router cores)
-constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFlag = 32, kXReadLocalFlag = 96,
-                   kXAckFlag = 128, kWAckFlag = 144;
+constexpr uint32_t kRouterXReadyFlag = 0, kRouterWReadyFlag = 16, kRouterXSentFlag = 32, kXLoadedFlag = 48,
+                   kXReadLocalFlag = 96, kXAckFlag = 128, kWAckFlag = 144;
 // (router iterations: router core 0's go count; skip_padding_chunks: the BRISC's live row chunks - the named arg
 // live_chunks_flag_id)
 constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
@@ -82,8 +81,8 @@ constexpr uint32_t kRouterGoFlag = 160, kLiveChunksFlag = 240;
 constexpr uint32_t kEngineWordsBytes = kLiveChunksFlag + kFlagBytes;
 static_assert(
     kRouterXReadyFlag < kLiveChunksFlag && kRouterWReadyFlag < kLiveChunksFlag && kRouterXSentFlag < kLiveChunksFlag &&
-        kXReadLocalFlag < kLiveChunksFlag && kXAckFlag < kLiveChunksFlag && kWAckFlag < kLiveChunksFlag &&
-        kRouterGoFlag < kLiveChunksFlag,
+        kXLoadedFlag < kLiveChunksFlag && kXReadLocalFlag < kLiveChunksFlag && kXAckFlag < kLiveChunksFlag &&
+        kWAckFlag < kLiveChunksFlag && kRouterGoFlag < kLiveChunksFlag,
     "the ewords region ends at its last flag, kLiveChunksFlag");
 static_assert(kEngineWordsBytes == 256, "the ewords region: 64 words");
 // (a port's mailbox, the "mbox" persistent words - bytes from its base: the reduce-scatter hand-off words
@@ -109,8 +108,9 @@ constexpr uint8_t kReduceScatterHoldCb = 6, kReduceScatterFinalBlockCb = 7, kRed
                   kReduceScatterOutputForwardCb = 11, kReduceScatterPassSyncCb = 12, kReduceScatterFinalFreeCb = 20;
 constexpr uint8_t kLatentCb = 13, kDispatchPrepUnitCb = 14, kDispatchPrepOutCb = 15, kLatentReadyCb = 16;
 constexpr uint8_t kRouterXCb = 17, kRouterWCb = 18, kRouterOutCb = 19;
-// the x gather's
-constexpr uint32_t kArrivalIncrementEvery = 8;
+// the x gather's: a fused arrival increment every 32 packets (over 8: GLM-5.3 6 KB carve 10k -1.8%, 64 no better; a
+// relay port waits on them)
+constexpr uint32_t kArrivalIncrementEvery = 32;
 constexpr uint8_t kXGatherCb = 0;
 // the router cores' CB ids
 enum RouterCb : uint8_t {
@@ -162,7 +162,8 @@ inline DataMovementConfigDescriptor data_movement(DataMovementProcessor risc, NO
 
 // A define: only what no named arg can carry - the per-chip values (chip_values turns them into reads of the chip's
 // DRAM table block), the list-valued ROUTE_WORDS_*_INIT, ROUTER_SQRTSOFTPLUS with the LLK's INP_FLOAT32,
-// WATCHER_ROUTING_ARGS_OFFSET (also a per-chip value: it selects the fabric headers the watcher includes)
+// ROUTER_SOFTMAX, WATCHER_ROUTING_ARGS_OFFSET (also a per-chip value: it selects the fabric headers the watcher
+// includes)
 inline void define(KernelDescriptor& kernel_descriptor, const std::string& name, const std::string& value = "") {
     kernel_descriptor.defines.emplace_back(name, value);
 }

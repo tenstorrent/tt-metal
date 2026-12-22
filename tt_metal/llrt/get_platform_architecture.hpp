@@ -13,16 +13,18 @@
 #include <tt_stl/assert.hpp>
 #include "llrt/rtoptions.hpp"
 #include "tracy/Tracy.hpp"
+#include <tt-umd/cluster_descriptor.hpp>
 #include <tt-umd/pcie/pci_device.hpp>
-#include <tt-umd/soc_descriptor.hpp>
+#include <tt-umd/soc_arch_descriptor.hpp>
+#include <tt-umd/tt_device/tt_device_factory.hpp>
 #include <tt-umd/simulation/tt_sim_communicator.hpp>
-#include <tt-umd-workload/simulation/simulation_chip.hpp>
+#include <tt-umd/simulation/simulator_paths.hpp>
 
 namespace tt::tt_metal {
 
 // The simulator's soc_descriptor.yaml when it ships one, else empty: a wh/bh ttsim image needs none.
 inline std::string find_simulator_soc_descriptor_path(const std::filesystem::path& simulator_path) {
-    std::string soc_desc = umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(simulator_path);
+    std::string soc_desc = umd::get_simulator_soc_descriptor_path(simulator_path);
     return std::filesystem::exists(soc_desc) ? soc_desc : "";
 }
 
@@ -32,10 +34,10 @@ inline std::string find_simulator_soc_descriptor_path(const std::filesystem::pat
 inline tt::ARCH get_simulator_architecture(const std::filesystem::path& simulator_path) {
     const std::string soc_desc = find_simulator_soc_descriptor_path(simulator_path);
     if (!soc_desc.empty()) {
-        return umd::SocDescriptor::get_arch_from_soc_descriptor_path(soc_desc);
+        return umd::SocArchDescriptor::get_arch_from_path(soc_desc);
     }
     const std::string expected_soc_desc =
-        umd::SimulationChip::get_soc_descriptor_path_from_simulator_path(simulator_path);
+        umd::get_simulator_soc_descriptor_path(simulator_path);
     TT_FATAL(
         simulator_path.extension() == ".so",
         "{} not found: an RTL simulator declares its architecture only through its SoC descriptor.",
@@ -56,19 +58,24 @@ inline tt::ARCH get_physical_architecture() {
     static std::once_flag current_arch_once_flag;
     std::call_once(current_arch_once_flag, []() {
         // Issue tt_umd#361: ClusterDescriptor::create() won't work here.
-        // This map holds PCI info for each mmio chip.
-        auto devices_info = umd::PCIDevice::enumerate_devices_info();
-        if (!devices_info.empty()) {
-            current_arch = devices_info.begin()->second.get_arch();
-            for (auto& [device_id, device_info] : devices_info) {
-                tt::ARCH detected_arch = device_info.get_arch();
-                TT_FATAL(
-                    current_arch == detected_arch,
-                    "Expected all devices to be {} but device {} is {}",
-                    tt::arch_to_str(current_arch),
-                    device_id,
-                    tt::arch_to_str(detected_arch));
+        // UMD's device queries list every locally attached device, whichever kernel driver it is behind.
+        for (int device_number : umd::enumerate_tt_devices()) {
+            tt::ARCH detected_arch = tt::ARCH::Invalid;
+            try {
+                detected_arch = umd::get_tt_device_arch(device_number);
+            } catch (...) {
+                // An unreadable device is skipped so it doesn't hide the architecture of the others.
+                continue;
             }
+            if (current_arch == tt::ARCH::Invalid) {
+                current_arch = detected_arch;
+            }
+            TT_FATAL(
+                current_arch == detected_arch,
+                "Expected all devices to be {} but device {} is {}",
+                tt::arch_to_str(current_arch),
+                device_number,
+                tt::arch_to_str(detected_arch));
         }
     });
     return current_arch;
@@ -105,7 +112,7 @@ inline tt::ARCH get_physical_architecture() {
  * @endcode
  *
  * @see tt::get_arch_from_string
- * @see PCIDevice::enumerate_devices_info
+ * @see umd::enumerate_tt_devices
  */
 
 inline tt::ARCH get_platform_architecture(const tt::llrt::RunTimeOptions& rtoptions) {

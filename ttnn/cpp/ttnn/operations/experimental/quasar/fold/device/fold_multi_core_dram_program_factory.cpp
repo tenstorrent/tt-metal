@@ -16,7 +16,7 @@
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/vocabulary/core_coord.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
 #include <tt-metalium/workload/specification/program_spec.hpp>
@@ -32,7 +32,7 @@ using namespace tt::tt_metal;
 namespace {
 
 // Work-split at super-block (= stride_h input H-rows) so the writer gathers stride_h*W pixels
-// into an L1 scratch (src2) and emits one aligned output stick per patch, avoiding sub-page scatter.
+// into an L1 scratchpad (src2) and emits one aligned output stick per patch, avoiding sub-page scatter.
 ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
     const Tensor& input_tensor, const Tensor& output, const uint32_t stride_h, const uint32_t stride_w) {
     auto* device = input_tensor.device();
@@ -88,7 +88,7 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
     const TensorParamName OUTPUT{"output"};
     const DFBSpecName SRC0{"src0"};
     const DFBSpecName SRC1{"src1"};
-    const DFBSpecName SRC2{"src2"};
+    const ScratchpadSpecName SRC2{"src2"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
     const KernelSpecName COMPUTE_MAIN{"compute_main"};
@@ -113,13 +113,12 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         .num_entries = num_input_tiles,
         .data_format_metadata = out_cb_data_format,
     };
-    // src2: RM scratch sized to one full output row; touched only by the writer (self-loop DFB).
+    // src2: RM scratch sized to one full output row; touched only by the writer, so a writer-private scratchpad
+    // (a data-movement kernel can't bind a DFB as both producer and consumer on Quasar).
     const uint32_t src2_bytes = static_cast<uint32_t>(tile_native_fold_scratch_bytes(input_tensor, stride_h, stride_w));
-    DataflowBufferSpec src2_dfb{
+    ScratchpadSpec src2_scratch{
         .unique_id = SRC2,
-        .entry_size = src2_bytes,
-        .num_entries = 1,
-        .data_format_metadata = out_cb_data_format,
+        .size_per_node = src2_bytes,
     };
 
     // ---- Reader kernel (DRAM -> SRC0) ----
@@ -137,16 +136,15 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
 
-    // ---- Writer kernel (SRC1 -> SRC2 scratch -> DRAM) ----
+    // ---- Writer kernel (SRC1 -> SRC2 scratchpad -> DRAM) ----
     KernelSpec writer{
         .unique_id = WRITER,
         .source =
             "ttnn/cpp/ttnn/operations/experimental/quasar/fold/device/kernels/dataflow/"
             "writer_cb2dram_for_tiled_input.cpp",
-        .dfb_bindings =
-            {DFBBinding{.dfb_spec_name = SRC1, .accessor_name = "src1", .endpoint_type = DFBEndpointType::CONSUMER},
-             DFBBinding{.dfb_spec_name = SRC2, .accessor_name = "src2", .endpoint_type = DFBEndpointType::PRODUCER},
-             DFBBinding{.dfb_spec_name = SRC2, .accessor_name = "src2", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .dfb_bindings = {DFBBinding{
+            .dfb_spec_name = SRC1, .accessor_name = "src1", .endpoint_type = DFBEndpointType::CONSUMER}},
+        .scratchpad_bindings = {ScratchpadBinding{.scratchpad_spec_name = SRC2, .accessor_name = "src2"}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "dst"}},
         .compile_time_args =
             {{"input_width", input_width},
@@ -244,7 +242,8 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_tiled_interleaved(
     // ---- Assemble the spec ----
     ProgramSpec spec;
     spec.name = "fold_multi_core_tiled_interleaved";
-    spec.dataflow_buffers = {std::move(src0_dfb), std::move(src1_dfb), std::move(src2_dfb)};
+    spec.dataflow_buffers = {std::move(src0_dfb), std::move(src1_dfb)};
+    spec.scratchpads = {std::move(src2_scratch)};
     spec.tensor_parameters = {std::move(input_param), std::move(output_param)};
     spec.kernels = {std::move(reader), std::move(writer), std::move(compute_main)};
     // Reader/writer cover all_cores; the compute work splits into a main core group
@@ -310,14 +309,15 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_row_major_interleaved(
 
     uint32_t stick_nbytes = input_tensor.padded_shape()[3] * tt::datum_size(cb_data_format);
     // Align to DRAM read alignment.
-    uint32_t aligned_stick_nbytes = tt::align(stick_nbytes, hal::get_dram_alignment());
+    const uint32_t dram_alignment = tt::tt_metal::experimental::get_device_properties(*device).dram_alignment();
+    uint32_t aligned_stick_nbytes = tt::align(stick_nbytes, dram_alignment);
 
     log_debug(
         tt::LogOp,
         "stick_nbytes: {}, aligned_stick_nbytes: {}, dram_alignment: {}",
         stick_nbytes,
         aligned_stick_nbytes,
-        hal::get_dram_alignment());
+        dram_alignment);
 
     const bool is_l1_aligned = stick_nbytes == aligned_stick_nbytes;
 
@@ -325,7 +325,7 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_row_major_interleaved(
     const TensorParamName INPUT{"input"};
     const TensorParamName OUTPUT{"output"};
     const DFBSpecName SRC0{"src0"};
-    const DFBSpecName SRC1{"src1"};
+    const ScratchpadSpecName SRC1{"src1"};
     const KernelSpecName READER{"reader"};
     const KernelSpecName WRITER{"writer"};
 
@@ -376,8 +376,8 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_row_major_interleaved(
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
-    // ---- Writer kernel (SRC0 [+ SRC1 scratch] -> DRAM) ----
-    // SRC1 is an intermediate L1 scratch buffer used only on the !is_l1_aligned path.
+    // ---- Writer kernel (SRC0 [+ SRC1 scratchpad] -> DRAM) ----
+    // SRC1 is an intermediate L1 scratchpad used only on the !is_l1_aligned path.
     KernelSpec writer{
         .unique_id = WRITER,
         .source =
@@ -396,24 +396,16 @@ ttnn::device_operation::ProgramArtifacts fold_multi_core_row_major_interleaved(
     spec.dataflow_buffers = {std::move(src0_dfb)};
     spec.tensor_parameters = {std::move(input_param), std::move(output_param)};
 
-    DataflowBufferSpec src1_dfb;
     if (!is_l1_aligned) {
-        // If not L1 aligned, use a separate scratch buffer for src1.
-        // It is written and read by the writer kernel only (no cross-kernel FIFO),
-        // so bind it as a self-loop (PRODUCER + CONSUMER) on the writer.
-        log_debug(tt::LogOp, "Using intermediate L1 scratch buffer for src1");
-        src1_dfb = DataflowBufferSpec{
+        // If not L1 aligned, the writer packs each patch into a scratchpad of its own: only the writer
+        // touches it (no cross-kernel FIFO).
+        log_debug(tt::LogOp, "Using intermediate L1 scratchpad for src1");
+        spec.scratchpads.push_back(ScratchpadSpec{
             .unique_id = SRC1,
-            .entry_size = stick_nbytes * stride_w * stride_h,
-            .num_entries = 1,
-            .data_format_metadata = cb_data_format,
-        };
-        spec.dataflow_buffers.push_back(std::move(src1_dfb));
-        writer.dfb_bindings.push_back(
-            DFBBinding{.dfb_spec_name = SRC1, .accessor_name = "src1", .endpoint_type = DFBEndpointType::PRODUCER});
-        writer.dfb_bindings.push_back(
-            DFBBinding{.dfb_spec_name = SRC1, .accessor_name = "src1", .endpoint_type = DFBEndpointType::CONSUMER});
-        // The kernel-side reference to dfb::src1 is gated on USE_SCRATCH_SRC1.
+            .size_per_node = stick_nbytes * stride_w * stride_h,
+        });
+        writer.scratchpad_bindings.push_back(ScratchpadBinding{.scratchpad_spec_name = SRC1, .accessor_name = "src1"});
+        // The kernel-side reference to scratch::src1 is gated on USE_SCRATCH_SRC1.
         writer.compiler_options.defines.insert({"USE_SCRATCH_SRC1", "1"});
     }
 

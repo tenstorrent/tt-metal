@@ -34,14 +34,14 @@ void line_sync(
         fwd_packet_header->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{dest_noc_addr, 1});
         fabric_connection.get_forward_connection().wait_for_empty_write_slot();
         fabric_connection.get_forward_connection().send_payload_flush_non_blocking_from_address(
-            (uint32_t)fwd_packet_header, sizeof(PACKET_HEADER_TYPE));
+            reinterpret_cast<uintptr_t>(fwd_packet_header), sizeof(PACKET_HEADER_TYPE));
     }
 
     if (sync_backward) {
         bwd_packet_header->to_noc_unicast_atomic_inc(NocUnicastAtomicIncCommandHeader{dest_noc_addr, 1});
         fabric_connection.get_backward_connection().wait_for_empty_write_slot();
         fabric_connection.get_backward_connection().send_payload_flush_non_blocking_from_address(
-            (uint32_t)bwd_packet_header, sizeof(PACKET_HEADER_TYPE));
+            reinterpret_cast<uintptr_t>(bwd_packet_header), sizeof(PACKET_HEADER_TYPE));
     }
     noc_semaphore_inc(get_noc_addr(sync_noc_x, sync_noc_y, sync_bank_addr), 1);
     if (sync_noc_x == my_x[0] && sync_noc_y == my_y[0]) {
@@ -135,14 +135,14 @@ FORCE_INLINE void send_packets_unicast_write_impl(
         if (params.num_fwd_hops > 0) {
             fabric_connection.get_forward_connection().wait_for_empty_write_slot();
             fabric_connection.get_forward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_fwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_fwd), sizeof(PACKET_HEADER_TYPE));
         }
 
         // Backward direction
         if (params.num_bwd_hops > 0) {
             fabric_connection.get_backward_connection().wait_for_empty_write_slot();
             fabric_connection.get_backward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_bwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_bwd), sizeof(PACKET_HEADER_TYPE));
         }
 
         noc_async_writes_flushed();
@@ -201,11 +201,11 @@ void send_packets<tt::tt_fabric::NocSendType::NOC_UNICAST_ATOMIC_INC>(
         for (size_t i = 0; i < params.send_count; i++) {
             fabric_connection.get_forward_connection().wait_for_empty_write_slot();
             fabric_connection.get_forward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_fwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_fwd), sizeof(PACKET_HEADER_TYPE));
 
             fabric_connection.get_backward_connection().wait_for_empty_write_slot();
             fabric_connection.get_backward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_bwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_bwd), sizeof(PACKET_HEADER_TYPE));
 
             noc_async_writes_flushed();
         }
@@ -214,7 +214,7 @@ void send_packets<tt::tt_fabric::NocSendType::NOC_UNICAST_ATOMIC_INC>(
         for (size_t i = 0; i < params.send_count; i++) {
             fabric_connection.get_forward_connection().wait_for_empty_write_slot();
             fabric_connection.get_forward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_fwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_fwd), sizeof(PACKET_HEADER_TYPE));
 
             noc_async_writes_flushed();
         }
@@ -223,7 +223,7 @@ void send_packets<tt::tt_fabric::NocSendType::NOC_UNICAST_ATOMIC_INC>(
         for (size_t i = 0; i < params.send_count; i++) {
             fabric_connection.get_backward_connection().wait_for_empty_write_slot();
             fabric_connection.get_backward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_bwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_bwd), sizeof(PACKET_HEADER_TYPE));
             noc_async_writes_flushed();
         }
 
@@ -241,14 +241,14 @@ void send_packets<tt::tt_fabric::NocSendType::NOC_UNICAST_ATOMIC_INC>(
         if (params.num_fwd_hops > 0) {
             fabric_connection.get_forward_connection().wait_for_empty_write_slot();
             fabric_connection.get_forward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_fwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_fwd), sizeof(PACKET_HEADER_TYPE));
         }
 
         // Backward direction
         if (params.num_bwd_hops > 0) {
             fabric_connection.get_backward_connection().wait_for_empty_write_slot();
             fabric_connection.get_backward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_bwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_bwd), sizeof(PACKET_HEADER_TYPE));
         }
 
         noc_async_writes_flushed();
@@ -303,14 +303,14 @@ void send_packets<tt::tt_fabric::NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC>(
             fabric_connection.get_forward_connection().wait_for_empty_write_slot();
             // Don't send payload from worker since we only want to test fabric, not worker
             fabric_connection.get_forward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_fwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_fwd), sizeof(PACKET_HEADER_TYPE));
         }
 
         // Backward direction
         if (params.num_bwd_hops > 0) {
             fabric_connection.get_backward_connection().wait_for_empty_write_slot();
             fabric_connection.get_backward_connection().send_payload_flush_non_blocking_from_address(
-                (uint32_t)pkt_hdr_bwd, sizeof(PACKET_HEADER_TYPE));
+                reinterpret_cast<uintptr_t>(pkt_hdr_bwd), sizeof(PACKET_HEADER_TYPE));
         }
 
         noc_async_writes_flushed();
@@ -329,19 +329,19 @@ void kernel_main() {
     const size_t dest_noc_y_bwd = get_arg_val<uint32_t>(arg_idx++);
 
     const size_t num_send_types = get_arg_val<uint32_t>(arg_idx++);
-    size_t* send_types_int = reinterpret_cast<size_t*>(get_arg_addr(arg_idx));
+    const uint32_t* send_types_int = reinterpret_cast<const uint32_t*>(get_arg_addr(arg_idx));
     arg_idx += num_send_types;
-    size_t* chip_send_types_int = reinterpret_cast<size_t*>(get_arg_addr(arg_idx));
+    const uint32_t* chip_send_types_int = reinterpret_cast<const uint32_t*>(get_arg_addr(arg_idx));
     arg_idx += num_send_types;
-    size_t* send_counts_per_type = reinterpret_cast<size_t*>(get_arg_addr(arg_idx));
+    const uint32_t* send_counts_per_type = reinterpret_cast<const uint32_t*>(get_arg_addr(arg_idx));
     arg_idx += num_send_types;
-    size_t* num_fwd_hops_per_type = reinterpret_cast<size_t*>(get_arg_addr(arg_idx));
+    const uint32_t* num_fwd_hops_per_type = reinterpret_cast<const uint32_t*>(get_arg_addr(arg_idx));
     arg_idx += num_send_types;
-    size_t* num_bwd_hops_per_type = reinterpret_cast<size_t*>(get_arg_addr(arg_idx));
+    const uint32_t* num_bwd_hops_per_type = reinterpret_cast<const uint32_t*>(get_arg_addr(arg_idx));
     arg_idx += num_send_types;
-    size_t* send_type_payload_sizes = reinterpret_cast<size_t*>(get_arg_addr(arg_idx));
+    const uint32_t* send_type_payload_sizes = reinterpret_cast<const uint32_t*>(get_arg_addr(arg_idx));
     arg_idx += num_send_types;
-    size_t* flush_send = reinterpret_cast<size_t*>(get_arg_addr(arg_idx));
+    const uint32_t* flush_send = reinterpret_cast<const uint32_t*>(get_arg_addr(arg_idx));
     arg_idx += num_send_types;
 
     const size_t source_l1_cb_index = get_arg_val<uint32_t>(arg_idx++);

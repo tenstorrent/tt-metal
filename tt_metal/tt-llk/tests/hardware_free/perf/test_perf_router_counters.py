@@ -1,0 +1,311 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Hardware-free checks of the router counter tables, option decoding and marker decoder in tt_llk_perf."""
+
+import pandas as pd
+import pytest
+from helpers.perf.marker_rows import marker_row, tracy_analysis, write_device_log
+from tt_llk_perf import headers, router_counters, router_metrics
+
+# arch: (bank offsets, NoC count, captured counter bits, what one count is, bytes between virtual channels)
+EXPECTED = {
+    "blackhole": ([0x500, 0x580], 2, 32, "HEAD_FLIT", 8),
+    "wormhole": ([], 0, 0, "NONE", 0),
+    "quasar": (
+        [0x600, 0x640, 0x680, 0x6C0, 0x700, 0x740, 0x780, 0x7C0],
+        1,
+        32,
+        "UNKNOWN",
+        4,
+    ),
+}
+ON = 0x00FFFFFF
+PER_VC = 0x01000000
+
+
+@pytest.fixture(scope="module")
+def consts():
+    return headers.router_constants()
+
+
+def test_port_names_are_unique_and_start_with_undef():
+    names = headers.router_port_names()
+    assert names[0] == "UNDEF" and len(set(names)) == len(names)
+
+
+def test_option_layout_constants(consts):
+    assert consts["NUM_VCS"] == 16
+    assert consts["VC_MASK_ALL"] == 0xFFFF
+    assert consts["BANK_SHIFT"] == 16
+    assert consts["BANKS_ALL"] == 0xFF0000
+    assert consts["PER_VC"] == PER_VC
+    assert consts["MAX_VALUES"] == 2 * router_counters.MAX_PAIRS
+
+
+@pytest.mark.parametrize("arch", sorted(EXPECTED))
+def test_table_shape(arch):
+    offsets, nocs, bits, kind, stride = EXPECTED[arch]
+    table = headers.router_counter_table(arch)
+    assert [b.offset for b in table.banks] == offsets
+    assert (table.num_nocs, table.counter_bits, table.count_kind, table.vc_stride) == (
+        nocs,
+        bits,
+        kind,
+        stride,
+    )
+    ports = [b.port for b in table.banks]
+    assert set(ports) <= set(headers.router_port_names()) and len(set(ports)) == len(
+        ports
+    )
+
+
+def test_blackhole_has_two_output_banks_and_no_input_side():
+    ports = [b.port for b in headers.router_counter_table("blackhole").banks]
+    assert ports == ["OUT_PORT1", "OUT_PORT2"]
+
+
+def test_quasar_has_four_output_and_four_input_banks():
+    ports = [b.port for b in headers.router_counter_table("quasar").banks]
+    assert ports == [f"OUT_PORT{n}" for n in range(1, 5)] + [
+        f"IN_PORT{n}" for n in range(1, 5)
+    ]
+
+
+def test_banks_do_not_overlap(consts):
+    for arch, (offsets, _, _, _, stride) in EXPECTED.items():
+        spans = sorted((o, o + consts["NUM_VCS"] * stride) for o in offsets)
+        assert all(a[1] <= b[0] for a, b in zip(spans, spans[1:])), arch
+
+
+def test_option_selects_banks_and_channels():
+    sel = headers.router_option("blackhole", ON)
+    assert [b.port for b in sel.banks] == ["OUT_PORT1", "OUT_PORT2"]
+    assert sel.vcs == list(range(16)) and not sel.per_vc
+    sel = headers.router_option("blackhole", 0x20000 | 0x0012 | PER_VC)
+    assert (
+        [b.port for b in sel.banks] == ["OUT_PORT2"]
+        and sel.vcs == [1, 4]
+        and sel.per_vc
+    )
+
+
+def test_bank_bits_past_the_table_are_dropped():
+    assert [b.port for b in headers.router_option("blackhole", ON).banks] == [
+        "OUT_PORT1",
+        "OUT_PORT2",
+    ]
+    assert len(headers.router_option("quasar", ON).banks) == 8
+    assert headers.router_option("wormhole", ON).banks == []
+
+
+def test_value_labels_sum_and_per_vc():
+    assert router_counters.value_labels("blackhole", ON) == ["OUT_PORT1", "OUT_PORT2"]
+    assert router_counters.value_labels("blackhole", 0x10000 | 0x0012 | PER_VC) == [
+        "OUT_PORT1_VC1",
+        "OUT_PORT1_VC4",
+    ]
+
+
+def test_option_without_banks_or_channels_raises():
+    with pytest.raises(ValueError):  # allow-pytest.raises: no expect_error in LLK suite
+        router_counters.value_labels("wormhole", ON)
+    with pytest.raises(ValueError):  # allow-pytest.raises: no expect_error in LLK suite
+        router_counters.value_labels("blackhole", 0x10000)
+
+
+def test_default_option_fits_in_the_record_budget(consts):
+    for arch, (offsets, nocs, _, _, _) in EXPECTED.items():
+        assert nocs * len(offsets) <= consts["MAX_VALUES"], arch
+    assert (
+        2 * 2 * 16 > consts["MAX_VALUES"]
+    )  # every channel apart on Blackhole does not fit
+
+
+def test_marker_ids_do_not_overlap_other_profiler_ids():
+    ids = set(router_counters.MARKER_IDS)
+    assert min(ids) == 9120 and max(ids) == 9136 and len(ids) == 17
+    assert not ids & set(range(9090, 9097))
+    assert not ids & set(range(9100, 9117))
+
+
+def test_pair_payload_round_trips_through_the_decoder():
+    flat = [11, 22, 33, 44]
+    pairs = {k: (flat[2 * k + 1] << 32) | flat[2 * k] for k in range(2)}
+    launch = router_counters.unpack_launch((1 << 32) | ON, pairs)
+    assert launch.values == flat
+
+
+def test_capture_core():
+    assert router_counters.capture_core("blackhole", "BRISC")
+    assert router_counters.capture_core("quasar", "QUASAR_DM0")
+    assert not router_counters.capture_core("wormhole", "BRISC")
+    assert not router_counters.capture_core("blackhole", "NCRISC")
+    assert not router_counters.capture_core("quasar", "QUASAR_DM1")
+
+
+def _pairs(flat):
+    flat = list(flat) + [0] * (len(flat) % 2)
+    return {k: (flat[2 * k + 1] << 32) | flat[2 * k] for k in range(len(flat) // 2)}
+
+
+def test_decode_blackhole_sum_mode():
+    # NoC 0 port 1 and 2, then NoC 1 port 1 and 2
+    launch = router_counters.unpack_launch((2 << 32) | ON, _pairs([128, 0, 0, 64]))
+    decoded = router_counters.decode_router_launch("blackhole", launch)
+    assert decoded["count_kind"] == "HEAD_FLIT"
+    assert decoded["counts"][0] == {"OUT_PORT1": 128, "OUT_PORT2": 0}
+    assert decoded["counts"][1] == {"OUT_PORT1": 0, "OUT_PORT2": 64}
+    assert decoded["metrics"][0] == {"router_out_count": 128, "router_in_count": None}
+    assert decoded["metrics"][1]["router_out_count"] == 64
+
+
+def test_decode_blackhole_per_vc_mode():
+    option = 0x30000 | 0x0012 | PER_VC
+    flat = [5, 0, 0, 7, 1, 2, 3, 4]
+    launch = router_counters.unpack_launch((2 << 32) | option, _pairs(flat))
+    counts = router_counters.decode_launch("blackhole", launch)
+    assert counts[0] == {
+        "OUT_PORT1_VC1": 5,
+        "OUT_PORT1_VC4": 0,
+        "OUT_PORT2_VC1": 0,
+        "OUT_PORT2_VC4": 7,
+    }
+    assert counts[1]["OUT_PORT2_VC4"] == 4
+    assert router_metrics.compute_router_metrics(counts[0])["router_out_count"] == 12
+
+
+def test_decode_quasar_odd_value_count_pads_the_last_pair():
+    option = 0x70000 | 0xFFFF  # three output ports summed: one NoC, three values
+    launch = router_counters.unpack_launch((1 << 32) | option, _pairs([4, 5, 6]))
+    assert launch.values == [4, 5, 6, 0]
+    counts = router_counters.decode_launch("quasar", launch)
+    assert counts[0] == {"OUT_PORT1": 4, "OUT_PORT2": 5, "OUT_PORT3": 6}
+
+
+def test_quasar_input_and_output_totals():
+    launch = router_counters.unpack_launch(
+        (1 << 32) | ON, _pairs([1, 2, 3, 4, 10, 20, 30, 40])
+    )
+    decoded = router_counters.decode_router_launch("quasar", launch)
+    assert decoded["count_kind"] == "UNKNOWN"
+    assert decoded["metrics"][0] == {"router_out_count": 10, "router_in_count": 100}
+
+
+def test_missing_pair_wrong_length_and_wormhole_raise():
+    with pytest.raises(ValueError):  # allow-pytest.raises: no expect_error in LLK suite
+        router_counters.unpack_launch((2 << 32) | ON, {1: 5})
+    short = router_counters.unpack_launch((2 << 32) | ON, _pairs([1, 2]))
+    with pytest.raises(ValueError):  # allow-pytest.raises: no expect_error in LLK suite
+        router_counters.decode_launch("blackhole", short)
+    stray = router_counters.unpack_launch((2 << 32) | ON, _pairs([1, 2, 3, 4, 5, 6]))
+    with pytest.raises(ValueError):  # allow-pytest.raises: no expect_error in LLK suite
+        router_counters.decode_launch("blackhole", stray)
+    with pytest.raises(ValueError):  # allow-pytest.raises: no expect_error in LLK suite
+        router_counters.decode_launch("wormhole", router_counters.Launch(ON, 2, [0, 0]))
+
+
+def test_pairs_unpack_low_value_first():
+    launch = router_counters.unpack_launch((1 << 32) | ON, {0: (7 << 32) | 5})
+    assert launch.values == [5, 7]
+
+
+def test_metric_labels():
+    assert (
+        router_metrics.router_metric_label("router_out_count") == "Router Output Count"
+    )
+    assert router_metrics.router_metric_label("other") == "other"
+
+
+def _launch_rows(run, risc, time, flat, option=ON, nocs=2, device=0):
+    rows = [marker_row(run, risc, 9120, time, (nocs << 32) | option, device=device)]
+    rows += [
+        marker_row(run, risc, 9121 + k, time, v, device=device)
+        for k, v in _pairs(flat).items()
+    ]
+    return rows
+
+
+def test_tracy_decoder_makes_one_row_per_launch_and_noc():
+    analysis = tracy_analysis()
+    rows = _launch_rows(7, "BRISC", 1000, [128, 0, 0, 64])
+    rows += _launch_rows(8, "BRISC", 2000, [0, 0, 0, 0])
+    rows.append(marker_row(7, "BRISC", 9100, 1000, 5))
+    df = analysis.decode_router_counter_markers(rows, "blackhole")
+    assert len(df) == 4
+    first = df[(df["run_host_id"] == 7) & (df["noc"] == 0)].iloc[0]
+    assert first["OUT_PORT1"] == 128 and first["router_out_count"] == 128
+    assert first["count_kind"] == "HEAD_FLIT"
+    second = df[(df["run_host_id"] == 7) & (df["noc"] == 1)].iloc[0]
+    assert second["OUT_PORT2"] == 64
+
+
+def test_tracy_decoder_skips_other_cores_and_broken_launches():
+    analysis = tracy_analysis()
+    assert (
+        analysis.decode_router_counter_markers(
+            _launch_rows(1, "NCRISC", 10, [1, 2, 3, 4]), "blackhole"
+        )
+        is None
+    )
+    broken = _launch_rows(1, "BRISC", 10, [1, 2, 3, 4])[:-1]
+    assert analysis.decode_router_counter_markers(broken, "blackhole") is None
+    assert (
+        analysis.decode_router_counter_markers(
+            _launch_rows(1, "BRISC", 10, [1, 2, 3, 4]), "wormhole"
+        )
+        is None
+    )
+
+
+def test_tracy_decoder_quasar_has_one_noc():
+    analysis = tracy_analysis()
+    flat = [1, 2, 3, 4, 10, 20, 30, 40]
+    df = analysis.decode_router_counter_markers(
+        _launch_rows(1, "QUASAR_DM0", 10, flat, nocs=1), "quasar"
+    )
+    assert (
+        len(df) == 1
+        and df["router_in_count"][0] == 100
+        and df["count_kind"][0] == "UNKNOWN"
+    )
+
+
+def test_tracy_decoder_keeps_chips_apart():
+    analysis = tracy_analysis()
+    rows = _launch_rows(7, "BRISC", 1000, [128, 0, 0, 64], device=0)
+    rows += _launch_rows(7, "BRISC", 1000, [5, 0, 0, 0], device=1)
+    df = analysis.decode_router_counter_markers(rows, "blackhole")
+    assert sorted(set(df["device_id"])) == [0, 1] and len(df) == 4
+    chip1 = df[(df["device_id"] == 1) & (df["noc"] == 0)].iloc[0]
+    assert chip1["OUT_PORT1"] == 5
+
+
+def test_ops_report_has_one_row_per_launch_core_and_noc(tmp_path):
+    analysis = tracy_analysis()
+    log = tmp_path / "profile_log_device.csv"
+    lines = ["0,1,2,BRISC,1,900,0,7,,,BRISC-FW,ZONE_START,0,,"]
+    for row in _launch_rows(7, "BRISC", 1000, [128, 0, 0, 64]):
+        lines.append(
+            f"{row['device_id']},{row['core_x']},{row['core_y']},{row['risc_type']},{row['marker_id']},"
+            f"{row['record_time']},{row['data']},{row['run_host_id']},,,,TS_DATA,0,,"
+        )
+    write_device_log(log, "blackhole", lines)
+    assert (
+        analysis.write_router_counters_report(log, tmp_path)
+        == tmp_path / analysis.ROUTER_COUNTERS_REPORT_NAME
+    )
+    df = pd.read_csv(tmp_path / "router_counters_report.csv")
+    assert list(df["noc"]) == [0, 1] and set(df["run host id"]) == {7}
+    assert (df["core x"][0], df["core y"][0], df["OUT_PORT1"][0]) == (1, 2, 128)
+
+
+def test_ops_report_is_not_written_without_router_markers(tmp_path):
+    analysis = tracy_analysis()
+    log = tmp_path / "profile_log_device.csv"
+    write_device_log(
+        log, "blackhole", ["0,1,2,BRISC,1,1000,0,7,,,BRISC-FW,ZONE_START,0,,"]
+    )
+    assert analysis.write_router_counters_report(log, tmp_path) is None
+    assert not (tmp_path / "router_counters_report.csv").exists()

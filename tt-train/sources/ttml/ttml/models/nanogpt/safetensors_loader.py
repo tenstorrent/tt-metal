@@ -4,7 +4,6 @@
 
 """Load HuggingFace GPT-2 safetensors weights into a Python NanoGPT model.
 
-Port of the C++ loader in tt-train/sources/ttml/models/gpt2.cpp.
 GPT-2 uses Conv1D layers whose weights are stored transposed relative to
 standard linear layers, so attn and mlp weights need a transpose.
 """
