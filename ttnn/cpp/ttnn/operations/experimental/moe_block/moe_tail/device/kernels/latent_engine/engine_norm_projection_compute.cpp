@@ -80,14 +80,13 @@ ALWI void copy_sums() {
 #endif
 }
 
-ALWI void prepare_rows(uint32_t own_steps) {
+ALWI void prepare_rows(uint32_t own_steps, uint32_t share_tiles) {
     // my shares of my own rows tilized into their landing slots (no separate tilize: the combine's rows read once);
     // the reader pushes whole max_share_tiles blocks. (Not compute_kernel_lib::tilize: the share's width is a
     // runtime value smaller than the block it pushes / pops, which the helper's compile-time block width cannot
     // express.)
     for (uint32_t own_step = 0; own_step < own_steps; ++own_step) {
         DeviceZoneScopedN("TL-TILIZE");
-        const uint32_t share_tiles = get_arg_val<uint32_t>(7);
         cb_wait_front(CB_OWN_ROWS, max_share_tiles);
         cb_reserve_back(CB_LANDING, max_share_tiles);
         // A column without a transport share still consumes the same
@@ -150,6 +149,7 @@ void kernel_main() {
     const uint32_t finished_count = get_arg_val<uint32_t>(2);
     const uint32_t share_k_first = get_arg_val<uint32_t>(3), share_k_end = get_arg_val<uint32_t>(4);
     const uint32_t steps = get_arg_val<uint32_t>(5), own_steps = get_arg_val<uint32_t>(6);
+    const uint32_t share_tiles = get_arg_val<uint32_t>(7);
     const uint32_t column = get_arg_val<uint32_t>(8);
     const uint32_t panel_tiles = first_panel(column, panel_columns, k_half_tiles).tiles;
     const bool reduce_row = column == reduction_column;
@@ -159,7 +159,7 @@ void kernel_main() {
     compute_kernel_hw_startup<SrcOrder::Reverse>(CB_RING, CB_UP_WEIGHTS, CB_FINISHED);
     for (uint32_t block = 0; block < row_blocks; ++block) {
         if (!pipeline_blocks || block == 0) {
-            prepare_rows(own_steps);
+            prepare_rows(own_steps, share_tiles);
         }
         if (block == 0 && reduce_row) {
             cb_wait_front(CB_ONES, 1);  // (once a call: never popped)
@@ -167,7 +167,7 @@ void kernel_main() {
         // Finish the previous step between this step's two projection groups.
         for (uint32_t step = 0; step < steps; ++step) {
             if (pipeline_blocks && block + 1 < row_blocks && step == 1) {
-                prepare_rows(own_steps);
+                prepare_rows(own_steps, share_tiles);
             }
             cb_wait_front(CB_RING, share_k_end <= panel_tiles ? panel_tiles : k_half_tiles);
             {  // my share's squares accumulated elementwise in DEST (fp32, SFPU): sum_k z_k * z_k
