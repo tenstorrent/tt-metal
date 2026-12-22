@@ -8,7 +8,7 @@
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <bit>
 
 namespace ttnn::prim {
@@ -208,7 +208,7 @@ void SparseSDPAOperation::validate_on_program_cache_miss(const SparseSDPAParams&
     // DRAM access alignment; that also covers the in-L1 row offsets (DRAM alignment >= L1 alignment).
     // Each Q/K row is one DRAM page in its native dtype (fp8 -> 1 byte, bf16 -> 2). The output is BF16
     // (compute_output_specs).
-    const uint32_t dram_align = tt::tt_metal::hal::get_dram_alignment();
+    const uint32_t dram_align = tt::tt_metal::experimental::get_device_properties(*q.device()).dram_alignment();
     TT_FATAL((K_DIM * q.element_size()) % dram_align == 0, "Q row bytes must be {}B aligned", dram_align);
     if (!attrs.has_scaled_kv()) {
         TT_FATAL(
@@ -276,7 +276,7 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         // kv.logical_shape() when sharded (see above) OR block-cyclic: the block-cyclic remap bakes its
         // T-dependent stride gap as a compile-time argument, so the cache length T must be in the hash (a
         // different cache size is a distinct program). A plain interleaved kv keeps T out of the hash by using
-        // a sentinel shape, so changing only T does not recompile.
+        // a sentinel shape, so changing only T does not recompile (unless it changes the plan below).
         (t.kv.memory_config().is_sharded() || attrs.has_block_cyclic()) ? t.kv.logical_shape() : tt::tt_metal::Shape{},
         // Only whether kv is indexed (not which slot): cache_batch_idx's VALUE is re-applied per dispatch
         // (see override_runtime_arguments), so indexing into a different slot reuses the same program.
@@ -292,11 +292,12 @@ ttsl::hash::hash_t SparseSDPAOperation::compute_program_hash(const SparseSDPAPar
         attrs.worker_core_grid,
         // The writer's output accessor differs between DRAM and L1.
         attrs.output_mem_config,
-        // The plan depends on the free L1 (live L1 tensors), which the fields above do not pin.
+        // The plan depends on the free L1 (live L1 tensors) and on T, which the fields above do not pin.
         plan.split_k,
         plan.num_used,
         plan.k_slabs,
-        plan.stage_pages);
+        plan.stage_pages,
+        plan.block_shift);
 }
 
 Tensor sparse_sdpa(

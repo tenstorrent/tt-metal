@@ -1014,8 +1014,19 @@ def _recompute_vision_rows_pair(
         pos = ttnn.from_torch(
             torch.tensor(positions, dtype=torch.int32), device=mesh_device, dtype=ttnn.int32, mesh_mapper=mapper
         )
+        # no K from V (GEMMA4_SDPA_K_FROM_V): it is measured on the pair / group split's decode call only
         share = pair_split_sdpa(
-            q_dec, k_cache, v_cache, pos, table_rows, config, weights, program_config, mesh_config, ccl_manager
+            q_dec,
+            k_cache,
+            v_cache,
+            pos,
+            table_rows,
+            config,
+            weights,
+            program_config,
+            mesh_config,
+            ccl_manager,
+            k_from_v=False,
         )
         q_dec.deallocate(True)
         pos.deallocate(True)
@@ -1055,6 +1066,7 @@ def _sdpa_single_chunk(tt_q, tt_k, tt_v, config, seq_len, sliding_window, comput
                 sliding_window=None,
                 num_heads=int(tt_q.shape[1]),
                 device_grid=sdpa_device_grid(tt_q),
+                masked=True,
             ),
             compute_kernel_config=compute_kernel_config,
         )

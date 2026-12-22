@@ -15,7 +15,8 @@ class PerfSchemaError(AssertionError):
 MARKER = "marker"
 
 # Zones that use bare ZONE_SCOPED (no entry rendezvous), exempt from the cross-thread ordering invariant.
-NON_RENDEZVOUS_MARKERS = frozenset({"UNINIT"})
+# HW_STARTUP is the kernel's compute_kernel_hw_startup work, timed ahead of INIT.
+NON_RENDEZVOUS_MARKERS = frozenset({"HW_STARTUP", "UNINIT"})
 
 FORMAT_HEADERS = (
     "formats.input_A",

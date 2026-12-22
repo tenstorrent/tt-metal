@@ -36,11 +36,13 @@ from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import (
     merged_num_layers,
     populate_kv_chunk_address_table_block_cyclic,
     populate_kv_chunk_address_table_dflash,
+    populate_kv_chunk_address_table_dflash_snapshot,
     populate_kv_chunk_address_table_kda,
 )
 
 # A KV chunk is one DRAM bank's worth of tokens (NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK=32) x head_dim.
-_TILE_DIM = 32  # bfp8 is tiled 32x32
+_TILE_DIM = 32
+_BFP4_TILE_BYTES = 576  # one 32x32 bfp4 tile: 512 data + 64 exponent bytes
 _BFP8_TILE_BYTES = 1088  # one 32x32 bfp8 tile: 1024 data + 64 exponent bytes
 
 
@@ -66,6 +68,38 @@ def dflash_config_name(kind: str, head_idx: int) -> str:
     src<->dst migration contract."""
     assert kind in ("k", "v"), f"dflash config kind must be 'k' or 'v', got {kind!r}"
     return f"dflash_{kind}_h{head_idx:02d}"
+
+
+# Table config name of the MLA (DFlash2) drafter's ONE latent cache. MLA has no K/V split and no head axis
+# (the 576-wide latent row serves as K and V), so the drafter is a single config. tt-blaze's decode-side
+# KvMigrationSpec must publish the SAME name (the KV manager pairs the two tables by name). Sorts after the
+# positional "00".."02" configs, so the verifier's ids are unchanged.
+DFLASH_LATENT_CONFIG_NAME = "dflash_latent"
+
+
+def dflash_mla_spec(
+    *,
+    num_layers: int,
+    latent_dim: int,
+    stage_layout,
+    tp_deduped: bool,
+    sliding_window: Optional[int] = None,
+) -> dict:
+    """The ``dflash_spec`` that routes an MLA drafter into the merged table as :data:`DFLASH_LATENT_CONFIG_NAME`.
+
+    ``stage_layout`` is the drafter latent cache's all-gathered ``KvCacheStage`` layout (only the KV-tail rank
+    has ``count > 0``; its ``first_layer`` is where the draft rows start on the global layer axis).
+    ``tp_deduped`` is the cache's KV-dedup layout, carried as metadata because the rank building the table
+    generally owns no drafter tensor to read it from. When ``sliding_window`` is set (e.g. ``1024``),
+    the drafter cache is a replicated ``sliding_window``-token circular ring published as ``Snapshot``."""
+    return {
+        "kind": "mla",
+        "num_layers": int(num_layers),
+        "latent_dim": int(latent_dim),
+        "stage_layout": stage_layout,
+        "tp_deduped": bool(tp_deduped),
+        "sliding_window": int(sliding_window) if sliding_window is not None else None,
+    }
 
 
 @dataclass(frozen=True)
@@ -98,17 +132,18 @@ KDA_TABLE_KINDS = ("kda_recurrent", "kda_convolution")
 
 def _dram_chunk_size_bytes(cache) -> int:
     """Bytes of one 32-token DRAM-bank chunk ([.., 32, head_dim]) of `cache`, from its dtype:
-      * bfp8_b  (block-float, TILE):  (head_dim / 32) tiles x 1088 B/tile (1024 data + 64 exponent).
+      * block-float (TILE): head_dim / 32 tiles, each 1088 bytes for BFP8 or 576 bytes for BFP4.
       * bfloat16/fp8_e4m3 (ROW_MAJOR): 32 native row pages, including any DRAM page alignment.
     Derived from the tensor so dense tiled-bfp8 KVPE, sparse BF16 or packed scaled-FP8 KVPE, and the
-    tiled-bfp8 index cache each size themselves from their physical representation."""
+    tiled index cache each size themselves from their physical representation."""
     head_dim = cache.shape[-1]
-    if cache.dtype == ttnn.bfloat8_b:
-        # bfp8 is tiled 32x32, so head_dim must be a whole number of tiles — otherwise integer division
+    if cache.dtype in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        # Block-float is tiled 32x32, so head_dim must be a whole number of tiles — otherwise integer division
         # would silently undersize the chunk and corrupt the address table.
         if head_dim % _TILE_DIM != 0:
-            raise ValueError(f"bfloat8_b KV cache head_dim {head_dim} must be a multiple of {_TILE_DIM} (tiled)")
-        return (head_dim // _TILE_DIM) * _BFP8_TILE_BYTES
+            raise ValueError(f"{cache.dtype} KV cache head_dim {head_dim} must be a multiple of {_TILE_DIM} (tiled)")
+        tile_bytes = _BFP4_TILE_BYTES if cache.dtype == ttnn.bfloat4_b else _BFP8_TILE_BYTES
+        return (head_dim // _TILE_DIM) * tile_bytes
     if cache.dtype in (ttnn.bfloat16, ttnn.fp8_e4m3):
         # Each token is one native row-major buffer page. Use its physical aligned size rather than
         # head_dim * element_size: the migration worker copies raw DRAM bytes and must include padding.
@@ -179,7 +214,12 @@ def build_and_serialize_kv_chunk_table(
     caches — config 0 = the KVPE cache, config 1 = the index-key cache — sharing one device-group
     side table. None (dense models) → the usual single-config table over the KVPE cache alone.
 
-    ``dflash_spec`` (DFlash drafter under pipeline parallelism): the same drafter configs as
+    ``dflash_spec`` with ``kind == "mla"`` (:func:`dflash_mla_spec`): the MLA (DFlash2) drafter's single latent
+    cache, published as ONE block-cyclic config named :data:`DFLASH_LATENT_CONFIG_NAME` on rows
+    ``dflash_first_layer ..`` of the global layer axis, through the verifier's own block-cyclic walk (so it
+    honours the same KV-dedup layout). Used on single- and multi-rank paths alike.
+
+    ``dflash_spec`` (GQA DFlash drafter under pipeline parallelism): the same drafter configs as
     ``dflash_caches`` below, but described without a local tensor — ``{num_kv_heads, head_dim,
     num_layers, k_stage_layout, v_stage_layout}``. Use it when the rank building the table is not the
     rank that owns the drafter caches (the KV tail), which is every multi-rank run. Geometry comes from
@@ -221,7 +261,7 @@ def build_and_serialize_kv_chunk_table(
         all_caches.append(("dflash", dflash_caches))
     if dflash_spec is not None:
         assert dflash_caches is None, "pass the drafter either as local tensors or as a staged spec, not both"
-        all_caches.append(("dflash_staged", dflash_spec))
+        all_caches.append(("dflash_latent" if dflash_spec.get("kind") == "mla" else "dflash_staged", dflash_spec))
     if kda is not None:
         all_caches.extend((kind, kda) for kind in KDA_TABLE_KINDS)
     if index_kv_cache is not None or dflash_caches is not None or dflash_spec is not None or kda is not None:
@@ -344,6 +384,9 @@ def _build_and_serialize_merged_kv_chunk_table(
     # Kimi-K3 KDA state slabs: config name -> (kind, KdaTableSpec). Named after the block-cyclic caches
     # so kvpe keeps id 0; on the synthetic KDA axis, so they never enter the block-cyclic bookkeeping below.
     kda_configs = {}
+    # MLA drafter latent cache (dflash_mla_spec): block-cyclic like kvpe, but described by its gathered layout
+    # alone (the table-building rank generally does not own it), so it is kept out of `entries`.
+    dflash_latent = None
     for kind, payload in caches:
         if kind in ("kvpe", "index"):  # block-cyclic MLA caches -> populate_kv_chunk_address_table_block_cyclic
             if kind == "index":
@@ -352,6 +395,11 @@ def _build_and_serialize_merged_kv_chunk_table(
             n_block_cyclic += 1
         elif kind in KDA_TABLE_KINDS:
             kda_configs[config_name(n_block_cyclic + len(kda_configs), n_positional)] = (kind, payload)
+        elif kind == "dflash_latent":
+            assert dflash_latent is None, "at most one MLA drafter latent cache per table"
+            if payload["latent_dim"] % _TILE_DIM != 0:
+                raise ValueError(f"drafter latent_dim {payload['latent_dim']} must be a multiple of {_TILE_DIM}")
+            dflash_latent = payload
         elif kind == "dflash_staged":
             # Pipeline-parallel drafter: rank 0 builds the table but owns no drafter tensor, so the
             # entries are described entirely by gathered metadata + the drafter config every rank loads.
@@ -387,8 +435,8 @@ def _build_and_serialize_merged_kv_chunk_table(
             ]
         else:
             raise ValueError(
-                f"unknown KV table cache kind: {kind!r} (expected 'kvpe', 'index', 'dflash', "
-                f"'kda_recurrent' or 'kda_convolution')"
+                f"unknown KV table cache kind: {kind!r} (expected 'kvpe', 'index', 'dflash', 'dflash_staged', "
+                f"'dflash_latent', 'kda_recurrent' or 'kda_convolution')"
             )
 
     block_cyclic = [(name, cache) for name, cache, head_idx in entries if head_idx is None]
@@ -461,7 +509,8 @@ def _build_and_serialize_merged_kv_chunk_table(
 
     block_cyclic_names = [name for name, _, head_idx in entries if head_idx is None]
     other_names = [name for name, _, head_idx in entries if head_idx is not None]
-    names = block_cyclic_names + list(kda_configs) + other_names
+    latent_names = [DFLASH_LATENT_CONFIG_NAME] if dflash_latent is not None else []
+    names = block_cyclic_names + list(kda_configs) + other_names + latent_names
     assert names == sorted(names), f"config names must already be sorted (protobuf renumbers by name): {names}"
     configs = {name: _table_config(cache, layout_of.get(name)) for name, cache, _ in entries}
 
@@ -515,6 +564,38 @@ def _build_and_serialize_merged_kv_chunk_table(
             spec.layer_rows
         ), f"{kind} stages span {total} compacted layers but layer_rows has {len(spec.layer_rows)} entries"
         configs[name] = cfg
+
+    if dflash_latent is not None:
+        # Same axis rule as the GQA drafter: published from 0 so a global layer id indexes it, draft rows at
+        # dflash_first_layer.. (the gathered stage's first_layer, which _dflash_table_args reads it from).
+        owning = [stage for stage in dflash_latent["stage_layout"] if stage["count"] > 0]
+        if len(owning) != 1 or owning[0]["count"] != dflash_latent["num_layers"]:
+            raise RuntimeError(
+                f"the MLA drafter is built on exactly one rank with all {dflash_latent['num_layers']} draft layers; "
+                f"gathered stages {[(s['rank'], s['first_layer'], s['count']) for s in dflash_latent['stage_layout']]}"
+            )
+        if owning[0]["first_layer"] != dflash_first_layer:
+            raise RuntimeError(
+                f"drafter latent stage starts at layer {owning[0]['first_layer']} but the table places the draft "
+                f"rows at {dflash_first_layer}"
+            )
+        sliding_window = dflash_latent.get("sliding_window")
+        if sliding_window is None and dflash_latent["tp_deduped"] != kv_dedup:
+            # One device-group layout per table: populate_kv_chunk_address_table_block_cyclic registers groups
+            # per (row[, col]); mixing layouts would be expressible, but nothing reads it that way today.
+            raise RuntimeError(
+                f"drafter latent cache tp_deduped={dflash_latent['tp_deduped']} but the KVPE cache is "
+                f"{'' if kv_dedup else 'not '}TP-deduped; allocate the drafter with the verifier's tp_shard_kv"
+            )
+        cfg = disagg.KvChunkAddressTableConfig()
+        cfg.num_layers = dflash_first_layer + dflash_latent["num_layers"]
+        cfg.max_sequence_length = sliding_window if sliding_window is not None else seq_len
+        cfg.num_slots = num_users
+        cfg.chunk_n_tokens = NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
+        cfg.chunk_size_bytes = (dflash_latent["latent_dim"] // _TILE_DIM) * _BFP8_TILE_BYTES  # always bf8/TILE
+        if sliding_window is not None:
+            cfg.tensor_type = disagg.KvChunkTensorType.Snapshot
+        configs[DFLASH_LATENT_CONFIG_NAME] = cfg
 
     # Widen the index config to the layer axis before the table is built (extents are fixed at construction).
     # The compacted extent stays the DRAM row count: only the published axis grows, so the stage layouts
@@ -579,6 +660,36 @@ def _build_and_serialize_merged_kv_chunk_table(
                 # the owning rank under pipeline parallelism, where `cache` is None.
                 stage_layout=dflash_stage_of.get(name),
                 first_layer=dflash_first_layer,
+            )
+
+    if dflash_latent is not None:
+        sliding_window = dflash_latent.get("sliding_window")
+        if sliding_window is not None:
+            populate_kv_chunk_address_table_dflash_snapshot(
+                lookup_table=table,
+                ring_size=sliding_window,
+                chunk_size_bytes=configs[DFLASH_LATENT_CONFIG_NAME].chunk_size_bytes,
+                num_users=num_users,
+                config_id=table.config_id_of(DFLASH_LATENT_CONFIG_NAME),
+                stage_layout=dflash_latent["stage_layout"],
+            )
+        else:
+            # The verifier's block-cyclic walk, driven by the gathered layout: the stage's first_layer already is
+            # the global row (dflash_first_layer + i), so no layer_rows map. tt_kvpe_cache is unused on this path.
+            populate_kv_chunk_address_table_block_cyclic(
+                lookup_table=table,
+                config=configs[DFLASH_LATENT_CONFIG_NAME],
+                mesh_device=mesh_device,
+                mesh_shape=mesh_shape,
+                seq_len=seq_len,
+                sp_axis=sp_axis,
+                tt_kvpe_cache=None,
+                chunk_size_bytes=configs[DFLASH_LATENT_CONFIG_NAME].chunk_size_bytes,
+                num_users=num_users,
+                config_id=table.config_id_of(DFLASH_LATENT_CONFIG_NAME),
+                stage_layout=dflash_latent["stage_layout"],
+                chunk_size_global=chunk_size_global,
+                tp_axis=tp_axis if kv_dedup else None,
             )
 
     for name, (kind, spec) in kda_configs.items():

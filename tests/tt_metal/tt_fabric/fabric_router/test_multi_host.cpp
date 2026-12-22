@@ -3,9 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include <gtest/gtest.h>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -26,7 +26,7 @@
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/fabric/fabric_host_utils.hpp"
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include <tt-metalium/execution/slow_dispatch.hpp>
 #include <tt-metalium/mesh/multihost/distributed_context.hpp>
 #include <hostdevcommon/fabric_common.h>
@@ -1641,6 +1641,36 @@ TEST(MultiHost, BHDualGalaxyNonUniformMeshPassThroughAcrossRanksFatal) {
     });
 
     rtoptions.set_enable_fabric_mesh_pass_through(saved_pass_through);
+}
+
+// Same guard for TT_METAL_FABRIC_ETH_FEC_DECODER_BYPASS: the two ends of a link must agree on the FEC and resend
+// policy, so a launch where ranks disagree must TT_FATAL consistently on every rank.
+TEST(MultiHost, BHDualGalaxyNonUniformFecDecoderBypassAcrossRanksFatal) {
+    const auto world_ctx = tt::tt_metal::distributed::multihost::DistributedContext::get_world_context();
+    if (*world_ctx->size() < 2) {
+        GTEST_SKIP() << "Requires at least 2 ranks";
+    }
+
+    const auto my_rank = static_cast<int>(*world_ctx->rank());
+    const auto fabric_config = tt::tt_fabric::FabricConfig::FABRIC_2D_TORUS_Y;
+
+    auto& rtoptions = tt::tt_metal::MetalContext::instance().rtoptions();
+    const bool saved_bypass = rtoptions.get_fabric_eth_fec_decoder_bypass();
+    // Even ranks enable the decoder bypass, odd ranks do not -> non-uniform across the launch.
+    rtoptions.set_fabric_eth_fec_decoder_bypass(my_rank % 2 == 0);
+
+    const std::filesystem::path dual_bh_galaxy_mesh_graph_desc_path =
+        std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
+        "tt_metal/fabric/mesh_graph_descriptors/dual_bh_galaxy_torus_xy_graph_descriptor.textproto";
+    EXPECT_ANY_THROW({
+        auto control_plane = make_control_plane(
+            dual_bh_galaxy_mesh_graph_desc_path.string(),
+            fabric_config,
+            tt::tt_fabric::FabricReliabilityMode::STRICT_SYSTEM_HEALTH_SETUP_MODE);
+        control_plane->configure_routing_tables_for_fabric_ethernet_channels();
+    });
+
+    rtoptions.set_fabric_eth_fec_decoder_bypass(saved_bypass);
 }
 
 // Companion for the THIRD channel-geometry knob, the max_packet_payload_size override (same guard). Unlike
