@@ -261,26 +261,12 @@ inline void _llk_unpack_unary_operand_reuse_dest_mop_config_(const std::uint32_t
             ? nop_insn_for_unused_unpacker_engine<CB_UNP>()
             : TT_OP_UNPACR_NOP(DUMMY_UNP, 0 /*Set_Dvalid*/, 0 /*Stall_Cntrl*/, 0 /*Bank_Clr_Ctrl*/, 0 /*Src_ClrVal_Ctrl*/, p_unpacr::UNP_SET_DVALID);
 
-    // A four-face tile is one whole-tile unpack with one dvalid, paired with one batch of MOVD2A/B on the math thread.
-    if (tensor_shape.total_num_faces() == NUM_FACES) // Using regular tile dimensions
-    {
-        const std::uint32_t tile_inc_op = (CB_UNP == p_unpacr::UNP_A)
-                                              ? TT_OP_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/)
-                                              : TT_OP_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
-        // MOP: outer=num_tiles, inner=1: the dummy dvalid, then the whole tile; TILE_INC advances the source tile
-        ckernel_template temp(num_tiles, 1, nop_op, tile_inc_op);
-        temp.program_bank0_sw_cntl(instrn_buffer);
-    }
-    else // Using tiny-tiles
-    {
-        const std::uint32_t face_inc_op = (CB_UNP == p_unpacr::UNP_A)
-                                              ? TT_OP_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/)
-                                              : TT_OP_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
-        // MOP: outer=num_tiles, inner=num_faces
-        // Each inner iteration: NOP (dvalid for dummy src) + FACE_INC (unpack face + inc src face)
-        ckernel_template temp(num_tiles, tensor_shape.total_num_faces(), nop_op, face_inc_op);
-        temp.program_bank0_sw_cntl(instrn_buffer);
-    }
+    const std::uint32_t tile_inc_op = (CB_UNP == p_unpacr::UNP_A)
+                                          ? TT_OP_UNPACR0_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/)
+                                          : TT_OP_UNPACR1_TILE_INC(0 /*Dst_Tile_Idx_Inc*/, 1 /*Src_Tile_Idx_Inc*/, buf_desc_id, 1 /*SetDatValid*/);
+    // MOP: outer=num_tiles, inner=dvalids per tile: the dummy dvalid, then a whole four-face tile or one face; TILE_INC advances the source tile
+    ckernel_template temp(num_tiles, eltwise_binary_reuse_dest_dvalids_per_tile(tensor_shape), nop_op, tile_inc_op);
+    temp.program_bank0_sw_cntl(instrn_buffer);
 }
 
 /**
