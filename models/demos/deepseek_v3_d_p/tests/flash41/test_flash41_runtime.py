@@ -890,3 +890,26 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert cleanup == [("remove", [])]
     assert not active and not runtime.traces
     assert released == list(owners)
+
+
+def test_dispatch_warmup_acks(monkeypatch):
+    """Only one warmup sends ACKs. Both captured routes must still include them."""
+    cache = SimpleNamespace(state=SlotState(2, 10240))
+    runtime = R.FlashRuntime(None, None, SimpleNamespace(use_trace=True, forward_chunks=1), dispatch_from=5120)
+    runtime.stage = SimpleNamespace(served=cache, scratch=SimpleNamespace())
+    service = object()
+    runtime.set_d2h_ack_service(service)
+    calls = []
+    region = SimpleNamespace(total_bytes_allocated_per_bank=0, largest_contiguous_bytes_free_per_bank=1, num_banks=8)
+    monkeypatch.setattr(
+        runtime, "_run", lambda count, service: calls.append((runtime.stage.scratch.dispatching, service))
+    )
+    monkeypatch.setattr(R.ttnn, "get_memory_view", lambda *args: region)
+    monkeypatch.setattr(R.ttnn, "begin_trace_capture", lambda mesh, cq_id: len(calls))
+    monkeypatch.setattr(R.ttnn, "end_trace_capture", lambda *args, **kwargs: None)
+    monkeypatch.setattr(R.ttnn, "synchronize_device", lambda mesh: calls.append("sync"))
+    monkeypatch.setattr(R.ttnn, "release_trace", lambda *args: None)
+    runtime.capture_trace(cache)
+    assert runtime.warmup_ack_count() == 40
+    assert calls == [(False, service), (True, None), "sync", (False, service), (True, service)]
+    runtime.release_trace()

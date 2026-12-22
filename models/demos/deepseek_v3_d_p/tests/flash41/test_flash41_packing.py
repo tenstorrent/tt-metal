@@ -17,6 +17,7 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import runtime as R
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
 @pytest.mark.parametrize("device_params", [dict(trace_region_size=8 << 20)], indirect=True)
 def test_packed_token_slices(mesh_device, monkeypatch):
+    monkeypatch.delenv("TT_SPARSE_MLA_OVERLAP_PROFILE", raising=False)
     mesh = mesh_device
     mapper = ttnn.create_mesh_mapper(
         mesh, ttnn.MeshMapperConfig(placements=[ttnn.PlacementShard(0), ttnn.PlacementReplicate()])
