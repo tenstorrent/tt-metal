@@ -40,7 +40,7 @@ that correspond to its local gate/up outputs. It projects those activations loca
 then reduce-scatter sums the partial results and delivers each output shard to its rank.
 The same protocol handles one or more row chunks.
 
-The packer stores gate/up, optional latent and down tiles in one bank-sharded tensor.
+`prepare_head_weights` stores gate/up, optional latent and down tiles in one bank-sharded tensor.
 Each bank stores its regions consecutively. Only the end of each bank needs padding
 to match the busiest bank. The router weights, bias and expert indices stay separate.
 Reuse the pack on the same mesh and layer when the engine grid, tiles per core, K step
