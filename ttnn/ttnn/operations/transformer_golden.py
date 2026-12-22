@@ -132,7 +132,7 @@ def _window_mask(
     return allowed
 
 
-def _cu_window_mask(query_length, key_length, cu_window_seqlens, query_start, device):
+def _cu_window_mask(query_length, key_length, cu_window_seqlens, query_start, device, is_causal=False):
     import torch
 
     boundaries = cu_window_seqlens.reshape(-1).long()
@@ -143,6 +143,8 @@ def _cu_window_mask(query_length, key_length, cu_window_seqlens, query_start, de
         allowed |= ((query_positions >= start) & (query_positions < stop)).unsqueeze(1) & (
             (key_positions >= start) & (key_positions < stop)
         ).unsqueeze(0)
+    if is_causal:
+        allowed &= key_positions.unsqueeze(0) <= query_positions.unsqueeze(1)
     return allowed
 
 
@@ -179,6 +181,7 @@ def _scaled_attention(
                 cu_window_seqlens,
                 int(_scalar(query_start, 0)),
                 query.device,
+                is_causal=is_causal,
             )
         else:
             position_mask = _window_mask(
