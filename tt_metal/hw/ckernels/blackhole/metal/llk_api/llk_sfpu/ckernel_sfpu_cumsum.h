@@ -63,8 +63,10 @@ inline void scan_tile_columns() {
     scan_tile_columns_pass<STEP, 7>();
 }
 
-// cumsum_init records an SFPADD and an SFPNOP for each LREG: 8 instructions per pass.
-constexpr std::uint32_t cumsum_step = 8;
+// cumsum_init records one SFPADD for each LREG: 4 instructions per pass. No SFPNOP is needed
+// between the chained SFPADDs: each SFPADD reads the result of the one before it, which is the
+// ordinary MAD-to-reader case the Blackhole stall table covers (same shape as cumprod).
+constexpr std::uint32_t cumsum_step = 4;
 
 template <bool APPROXIMATION_MODE /*unused*/, int ITERATIONS = 8 /*unused*/>
 inline void calculate_cumsum(const bool first) {
@@ -79,21 +81,13 @@ inline void cumsum_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
     load_replay_buf(0, 2 * cumsum_step, [] {
         TTI_SFPADD(10, 7, 0, 0, 0);
-        TTI_SFPNOP;
         TTI_SFPADD(10, 0, 1, 1, 0);
-        TTI_SFPNOP;
         TTI_SFPADD(10, 1, 2, 2, 0);
-        TTI_SFPNOP;
         TTI_SFPADD(10, 2, 3, 3, 0);
-        TTI_SFPNOP;
         TTI_SFPADD(10, 3, 4, 4, 0);
-        TTI_SFPNOP;
         TTI_SFPADD(10, 4, 5, 5, 0);
-        TTI_SFPNOP;
         TTI_SFPADD(10, 5, 6, 6, 0);
-        TTI_SFPNOP;
         TTI_SFPADD(10, 6, 7, 7, 0);
-        TTI_SFPNOP;
     });
 }
 
