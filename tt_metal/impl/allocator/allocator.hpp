@@ -87,6 +87,9 @@ public:
     std::vector<std::pair<DeviceAddr, DeviceAddr>> get_dram_allocations() const;
     // Whether the buffer with this Buffer::unique_id() is allocated at address. Scans every allocated buffer.
     bool is_buffer_allocated_at(size_t unique_id, DeviceAddr address) const;
+    // (address, Buffer::unique_id()) of the live lockstep L1 buffers that start below `end`, in no particular order.
+    // Scans every allocated buffer.
+    std::vector<std::pair<DeviceAddr, size_t>> get_l1_buffers_below(DeviceAddr end) const;
 
     std::uint32_t get_num_banks(const BufferType& buffer_type) const;
     DeviceAddr get_bank_size(const BufferType& buffer_type) const;

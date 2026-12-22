@@ -8,6 +8,8 @@
 #include <cstdint>
 #include <memory>
 #include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <tt-metalium/mesh/sub_device.hpp>
 #include <tt-metalium/mesh/sub_device_types.hpp>
@@ -63,6 +65,10 @@ public:
 
     std::optional<DeviceAddr> lowest_occupied_compute_l1_address(
         ttsl::Span<const SubDeviceId> sub_device_ids = {}) const;
+    // (address, Buffer::unique_id()) of the live lockstep L1 buffers that start below `end`, in address order, from the
+    // allocators lowest_occupied_compute_l1_address({sub_device_id}) looks at. Scans every allocated buffer.
+    std::vector<std::pair<DeviceAddr, size_t>> compute_l1_buffers_below(
+        SubDeviceId sub_device_id, DeviceAddr end) const;
 
 private:
     void reset_sub_device_state(const std::unique_ptr<SubDeviceManager>& sub_device_manager);

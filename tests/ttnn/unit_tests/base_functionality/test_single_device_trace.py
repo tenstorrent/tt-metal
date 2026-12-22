@@ -520,19 +520,31 @@ def test_trace_replay_checks_l1_in_circular_buffers(device, expect_error):
         ttnn.release_trace(device, trace_id)
 
     # Capture again with the region free and everything above it full. An L1 buffer the capture itself leaves in the
-    # region belongs to the trace and does not stop its replay; one allocated after the capture, below it, does.
+    # region belongs to the trace and does not stop its replay; one allocated after the capture, below it or in its
+    # place, does.
     trace_id, trace_output = capture()
     try:
         during = allocate_l1()
         ttnn.end_trace_capture(device, trace_id, cq_id=0)
-        assert during.buffer_address() < region_end
+        during_address = during.buffer_address()
+        assert during_address < region_end
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
 
         after = allocate_l1()
-        assert after.buffer_address() < during.buffer_address()
+        assert after.buffer_address() < during_address
         with expect_error(RuntimeError, rf"would overwrite the L1 buffer at {after.buffer_address():#x}"):
             ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
         after.deallocate()
+        ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+
+        # Same address as the capture's own buffer, but allocated after the capture.
+        during.deallocate()
+        replacement, others = _allocate_into(allocate_l1, during_address)
+        for tensor in others:
+            tensor.deallocate()
+        with expect_error(RuntimeError, rf"would overwrite the L1 buffer at {during_address:#x}"):
+            ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
+        replacement.deallocate()
         ttnn.execute_trace(device, trace_id, cq_id=0, blocking=True)
         assert trace_output.is_allocated()
     finally:

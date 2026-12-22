@@ -357,17 +357,36 @@ std::unordered_map<size_t, std::string> MeshDeviceImpl::get_unsafe_tracked_ids(
 }
 void MeshDeviceImpl::verify_trace_replay(const MeshTraceId& trace_id, const MeshTraceDescriptor& trace_desc) const {
     // Replay rewrites the captured programs' statically allocated circular buffers without the check enqueue runs
-    // against L1 buffers. This is that check: one lookup per sub-device the trace has such a region on.
+    // against L1 buffers. This is that check: one lookup per sub-device the trace has such a region on, and a scan of
+    // the allocated buffers only while L1 buffers the capture left in the region are alive.
     for (const auto& [sub_device_id, l1_limit] : trace_desc.static_l1_replay_limit) {
-        const auto lowest = sub_device_manager_tracker_->lowest_occupied_compute_l1_address(
+        auto lowest = sub_device_manager_tracker_->lowest_occupied_compute_l1_address(
             ttsl::Span<const SubDeviceId>(&sub_device_id, 1));
-        TT_FATAL(
-            !lowest.has_value() || *lowest >= l1_limit,
+        if (!lowest.has_value() || *lowest >= l1_limit) [[likely]] {
+            continue;
+        }
+        // Something is in the region. If the capture left L1 buffers there, those belong to the trace: look for the
+        // lowest other one, by id, so a buffer allocated in the place of one of them still counts.
+        if (const auto trace_buffers_it = trace_desc.static_l1_trace_buffer_ids.find(sub_device_id);
+            trace_buffers_it != trace_desc.static_l1_trace_buffer_ids.end()) {
+            lowest.reset();
+            for (const auto& [address, unique_id] :
+                 sub_device_manager_tracker_->compute_l1_buffers_below(sub_device_id, l1_limit)) {
+                if (!std::ranges::binary_search(trace_buffers_it->second, unique_id)) {
+                    lowest = address;
+                    break;
+                }
+            }
+            if (!lowest.has_value()) {
+                continue;
+            }
+        }
+        TT_THROW(
             "Replaying trace {} would overwrite the L1 buffer at {:#x} on sub-device {}: it was allocated after the "
             "capture, below {:#x}, where the trace's statically allocated circular buffers live. Free it before the "
             "replay, or allocate it before the capture.",
             *trace_id,
-            lowest.value_or(0),
+            *lowest,
             *sub_device_id,
             l1_limit);
     }
@@ -1886,14 +1905,21 @@ void MeshDeviceImpl::end_mesh_trace(uint8_t cq_id, const MeshTraceId& trace_id) 
     }
 
     // Every L1 buffer alive now either existed before the capture, so it sits above every captured program's static
-    // circular-buffer region (enqueue checked), or was allocated during the capture and belongs to the trace. Only
-    // a buffer below all of them was allocated after the capture; replay checks for those.
-    for (auto& [sub_device_id, l1_limit] : trace_buffer->desc->static_l1_replay_limit) {
+    // circular-buffer region (enqueue checked), or was allocated during the capture and belongs to the trace. Replay
+    // lets the ones in the region be, by buffer id: anything else there, including a buffer allocated later in the
+    // place of one of them, was allocated after the capture.
+    for (const auto& [sub_device_id, l1_limit] : trace_buffer->desc->static_l1_replay_limit) {
         const auto lowest = sub_device_manager_tracker_->lowest_occupied_compute_l1_address(
             ttsl::Span<const SubDeviceId>(&sub_device_id, 1));
-        if (lowest.has_value()) {
-            l1_limit = std::min(l1_limit, *lowest);
+        if (!lowest.has_value() || *lowest >= l1_limit) {
+            continue;
         }
+        auto& trace_buffer_ids = trace_buffer->desc->static_l1_trace_buffer_ids[sub_device_id];
+        for (const auto& [address, unique_id] :
+             sub_device_manager_tracker_->compute_l1_buffers_below(sub_device_id, l1_limit)) {
+            trace_buffer_ids.push_back(unique_id);
+        }
+        std::ranges::sort(trace_buffer_ids);
     }
 
     const DeviceAddr max_live_trace_high_water_mark = sub_device_manager_tracker_->get_max_trace_high_water_mark();

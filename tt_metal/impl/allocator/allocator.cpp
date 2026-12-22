@@ -413,6 +413,20 @@ bool AllocatorImpl::is_buffer_allocated_at(size_t unique_id, DeviceAddr address)
     });
 }
 
+std::vector<std::pair<DeviceAddr, size_t>> AllocatorImpl::get_l1_buffers_below(DeviceAddr end) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::pair<DeviceAddr, size_t>> buffers;
+    for (const Buffer* buffer : allocated_buffers_) {
+        const auto& impl = buffer->impl();
+        // A buffer another thread is still allocating has no address yet.
+        if (impl.buffer_type_ == BufferType::L1 && !impl.per_core_allocation_ &&
+            impl.allocation_status_ == BufferImpl::AllocationStatus::ALLOCATED && impl.address_ < end) {
+            buffers.emplace_back(impl.address_, impl.unique_id_);
+        }
+    }
+    return buffers;
+}
+
 uint32_t AllocatorImpl::get_num_banks(const BufferType& buffer_type) const {
     // Don't lock mutex_ because the number of banks is a constant and does not change.
     return region(buffer_type).manager->num_banks();
