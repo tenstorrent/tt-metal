@@ -5274,6 +5274,7 @@ tasks:
   deps:
   - HR.1
   probe_no_gain: owner
+  ab_mode: full
   ab:
     before: true
   paths:

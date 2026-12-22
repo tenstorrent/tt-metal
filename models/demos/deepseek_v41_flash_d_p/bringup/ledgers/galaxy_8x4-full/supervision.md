@@ -441,3 +441,4 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   DS41-616 kept. For the owner: remove the dead branch or assert it unreachable (a model change, owner's call).
 - TA.1 prep at this pause: the header reverted to stock in the tree (the 'before' side); TA.1's agent re-applies
   upstream's change. The probe waiver is written when the orchestrator asks (it holds per agent attempt).
+- 19:5x TA.1 started its 'before' side in quick mode (defaults perf.ab_mode: quick = the standard profile only, not the gate's 4x2k walls at the histories that reach the fix): pause requested (stops before the agent, pause_point); at the pause: TA.1 ab_mode: full (the gate's executed-layer tests on both sides), resume; 'before' then measures only the missing items.
