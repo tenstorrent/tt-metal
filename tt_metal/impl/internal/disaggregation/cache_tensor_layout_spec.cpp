@@ -42,15 +42,30 @@ std::optional<uint32_t> KvLayoutSpec::sequence_axis() const {
     const auto& shape = tensor.logical_shape();
     const Shape& shard = shard_shape_of(tensor);
     const uint32_t rank = static_cast<uint32_t>(shape.rank());
-    // The sequence axis is the one the allocation tiles at the DRAM token block (TILE_WIDTH) while its full
-    // extent is larger — i.e. chopped into many blocks. Feature axes are full-width; batch/head are 1.
+    // The sequence axis is the one the allocation chops into many DRAM token blocks: a non-feature
+    // axis (feature axes are full-width, `shard[i] == shape[i]`) whose shard granule is smaller than
+    // its extent. A TILE tensor pages at TILE_WIDTH, so its sequence axis has that granule. A
+    // ROW_MAJOR tensor pages one token at a time, and its sequence shard granule is the writer's
+    // choice (TILE_WIDTH for a tile-tracked cache, down to 1 for GLM 5.4's one-token-per-row FP8
+    // sliding-window attention cache) — so any granule smaller than the extent qualifies here.
+    //
+    // Batch and head axes also have `granule < extent` (granule 1, extent > 1), so we pick the LAST
+    // such axis before the feature axes: by convention the sequence sits between batch/head and the
+    // feature dims, so the last non-feature chopped axis is the sequence one on every spec the TILE
+    // rule used to match, while also admitting a ROW_MAJOR cache whose sequence granule is not 32.
+    std::optional<uint32_t> candidate;
     for (uint32_t i = 0; i < rank; ++i) {
         const uint32_t g = static_cast<uint32_t>(shard[i]);
-        if (g == TILE_WIDTH && static_cast<uint32_t>(shape[i]) > TILE_WIDTH) {
-            return i;
+        const uint32_t ext = static_cast<uint32_t>(shape[i]);
+        if (g == 0 || ext <= g) {
+            continue;  // feature axis (granule == extent) or degenerate
         }
+        if (tensor.layout() == Layout::TILE && g != TILE_WIDTH) {
+            continue;  // a TILE cache only pages at the TILE_WIDTH block
+        }
+        candidate = i;
     }
-    return std::nullopt;
+    return candidate;
 }
 
 uint64_t feature_width(const TensorSpec& tensor) {

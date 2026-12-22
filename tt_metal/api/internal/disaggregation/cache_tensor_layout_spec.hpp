@@ -130,9 +130,11 @@ struct KvLayoutSpec {
     }
 
     // The sequence (temporal) axis index into `tensor`'s logical shape, DERIVED from the tensor: the
-    // token-block-tiled NdShardSpec axis (shard granule == the DRAM token block and < its extent).
-    // nullopt when !has_sequence(). The allocation enforces this tiling, so the axis is recoverable
-    // without being declared (a plain shape-dim index, like metal's own NdShardSpec / MeshMapper dims).
+    // token-block-chopped NdShardSpec axis (shard granule < its extent, and the granule itself is the
+    // DRAM token block the writer uses — TILE_WIDTH for a TILE tensor, the writer's token count for a
+    // ROW_MAJOR tensor, down to 1 for GLM 5.4's one-token-per-row FP8 SWA cache). nullopt when
+    // !has_sequence(). The allocation enforces this chopping, so the axis is recoverable without being
+    // declared (a plain shape-dim index, like metal's own NdShardSpec / MeshMapper dims).
     std::optional<uint32_t> sequence_axis() const;
 };
 
