@@ -40,6 +40,7 @@
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_api.h"
 #include "api/dataflow/dataflow_buffer.h"
+#include "experimental/kernel_args.h"
 #include "../ozaki_sfpu_helpers.hpp"
 
 namespace {
@@ -156,7 +157,7 @@ static inline void slice_input_row_to_bfp8(
                             OZ_BINOP_D_FAST(dest_half_base + tile_offset);
                         }
                         MATH((TTI_STALLWAIT(p_stall::STALL_MATH, p_stall::WAIT_SFPU)));
-                        MATH((t6_semaphore_post<p_stall::MATH | p_stall::WAIT_SFPU>(math_to_pack_semaphore)));
+                        MATH((t6_semaphore_post < p_stall::MATH | p_stall::WAIT_SFPU > (math_to_pack_semaphore)));
                     }
 
                     PACK((TTI_SEMWAIT(
@@ -304,69 +305,57 @@ static inline void slice_weight_block_inline(
 
 void kernel_main() {
     // Contiguous range of flattened `(batch, m_block, n_block)` blocks assigned to this core.
-    const uint32_t block_start = get_arg_val<uint32_t>(0);
-    const uint32_t num_blocks = get_arg_val<uint32_t>(1);
-    const uint32_t split_idx = get_arg_val<uint32_t>(2);
+    const uint32_t block_start = get_arg(args::block_start);
+    const uint32_t num_blocks = get_arg(args::num_blocks);
+    const uint32_t split_idx = get_arg(args::split_idx);
 
     // Shape, block tiling, and Ozaki slicing parameters.
-    constexpr uint32_t m_tiles_total = get_compile_time_arg_val(0);
-    constexpr uint32_t k_tiles_total = get_compile_time_arg_val(1);
-    constexpr uint32_t n_tiles_total = get_compile_time_arg_val(2);
-    constexpr uint32_t m_block_max_tiles = get_compile_time_arg_val(3);
-    constexpr uint32_t k_block_max_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t n_block_max_tiles = get_compile_time_arg_val(5);
-    constexpr uint32_t num_slice_pairs = get_compile_time_arg_val(6);
-    constexpr uint32_t num_slices_a = get_compile_time_arg_val(7);
-    constexpr uint32_t num_slices_b = get_compile_time_arg_val(8);
-    constexpr uint32_t m_blocks = get_compile_time_arg_val(9);
-    constexpr uint32_t n_blocks = get_compile_time_arg_val(10);
+    constexpr uint32_t m_tiles_total = get_arg(args::m_tiles_total);
+    constexpr uint32_t k_tiles_total = get_arg(args::k_tiles_total);
+    constexpr uint32_t n_tiles_total = get_arg(args::n_tiles_total);
+    constexpr uint32_t m_block_max_tiles = get_arg(args::m_block_max_tiles);
+    constexpr uint32_t k_block_max_tiles = get_arg(args::k_block_max_tiles);
+    constexpr uint32_t n_block_max_tiles = get_arg(args::n_block_max_tiles);
+    constexpr uint32_t num_slice_pairs = get_arg(args::num_slice_pairs);
+    constexpr uint32_t num_slices_a = get_arg(args::num_slices_a);
+    constexpr uint32_t num_slices_b = get_arg(args::num_slices_b);
+    constexpr uint32_t m_blocks = get_arg(args::m_blocks);
+    constexpr uint32_t n_blocks = get_arg(args::n_blocks);
 
     // Ordered (A slice index, B slice index) pairs, sorted smallest-magnitude first for FP32 precision.
-    static constexpr uint32_t pair_a_slice_idx[32] = {
-        get_compile_time_arg_val(11), get_compile_time_arg_val(12), get_compile_time_arg_val(13),
-        get_compile_time_arg_val(14), get_compile_time_arg_val(15), get_compile_time_arg_val(16),
-        get_compile_time_arg_val(17), get_compile_time_arg_val(18), get_compile_time_arg_val(19),
-        get_compile_time_arg_val(20), get_compile_time_arg_val(21), get_compile_time_arg_val(22),
-        get_compile_time_arg_val(23), get_compile_time_arg_val(24), get_compile_time_arg_val(25),
-        get_compile_time_arg_val(26), get_compile_time_arg_val(27), get_compile_time_arg_val(28),
-        get_compile_time_arg_val(29), get_compile_time_arg_val(30), get_compile_time_arg_val(31),
-        get_compile_time_arg_val(32), get_compile_time_arg_val(33), get_compile_time_arg_val(34),
-        get_compile_time_arg_val(35), get_compile_time_arg_val(36), get_compile_time_arg_val(37),
-        get_compile_time_arg_val(38), get_compile_time_arg_val(39), get_compile_time_arg_val(40),
-        get_compile_time_arg_val(41), get_compile_time_arg_val(42),
-    };
-    static constexpr uint32_t pair_b_slice_idx[32] = {
-        get_compile_time_arg_val(43), get_compile_time_arg_val(44), get_compile_time_arg_val(45),
-        get_compile_time_arg_val(46), get_compile_time_arg_val(47), get_compile_time_arg_val(48),
-        get_compile_time_arg_val(49), get_compile_time_arg_val(50), get_compile_time_arg_val(51),
-        get_compile_time_arg_val(52), get_compile_time_arg_val(53), get_compile_time_arg_val(54),
-        get_compile_time_arg_val(55), get_compile_time_arg_val(56), get_compile_time_arg_val(57),
-        get_compile_time_arg_val(58), get_compile_time_arg_val(59), get_compile_time_arg_val(60),
-        get_compile_time_arg_val(61), get_compile_time_arg_val(62), get_compile_time_arg_val(63),
-        get_compile_time_arg_val(64), get_compile_time_arg_val(65), get_compile_time_arg_val(66),
-        get_compile_time_arg_val(67), get_compile_time_arg_val(68), get_compile_time_arg_val(69),
-        get_compile_time_arg_val(70), get_compile_time_arg_val(71), get_compile_time_arg_val(72),
-        get_compile_time_arg_val(73), get_compile_time_arg_val(74),
-    };
-    constexpr uint32_t k_splits = get_compile_time_arg_val(75);
+    constexpr auto pair_a_slice_idx = get_arg(args::pair_a_slice_idx);
+    constexpr auto pair_b_slice_idx = get_arg(args::pair_b_slice_idx);
+    constexpr uint32_t k_splits = get_arg(args::k_splits);
 
-    // Circular buffer IDs matching OzakiMatmulStreamingProgramFactory.
-    constexpr uint32_t cb_input_a = 0;              // FP32 A tiles for one row of the current K-block (NOC1)
-    constexpr uint32_t cb_weight_slices = 1;        // Double-buffered bf16 B slices for current K-block
-    constexpr uint32_t cb_a_slices = 2;             // bfp8_b A slices for one row of the current K-block
-    constexpr uint32_t cb_bias_raw = 3;             // FP32 bias tiles for current block's N-range
-    constexpr uint32_t cb_bias_broadcast = 4;       // Row-broadcast FP32 bias (when BIAS_IS_1ROW == 1)
+    // Dataflow buffer IDs, bound by OzakiMatmulStreamingProgramFactory.
+    constexpr uint32_t cb_input_a = dfb::input_a;              // FP32 A tiles for one row of the current K-block (NOC1)
+    constexpr uint32_t cb_weight_slices = dfb::weight_slices;  // Double-buffered bf16 B slices for current K-block
+    constexpr uint32_t cb_a_slices = dfb::a_slices;            // bfp8_b A slices for one row of the current K-block
+#if HAS_BIAS
+    constexpr uint32_t cb_bias_raw = dfb::bias_raw;  // FP32 bias tiles for current block's N-range
+#if BIAS_IS_1ROW
+    constexpr uint32_t cb_bias_broadcast = dfb::bias_broadcast;  // Row-broadcast FP32 bias
+#endif
+#endif
 #if INLINE_SLICE_B
-    constexpr uint32_t cb_weight_raw = 5;           // Double-buffered raw FP32 B tiles (sliced inline into cb_weight_slices)
+    // Double-buffered raw FP32 B tiles (sliced inline into cb_weight_slices)
+    constexpr uint32_t cb_weight_raw = dfb::weight_raw;
 #endif
-    constexpr uint32_t cb_residual = 10;            // FP32 residual tiles for current row
-    constexpr uint32_t cb_quantized_slice_tmp = 12; // 4-tile bfp8_b bounce buffer for A-slicing subtraction
+#if HAS_RESID
+    constexpr uint32_t cb_residual = dfb::residual;  // FP32 residual tiles for current row
+#endif
+    // 4-tile bfp8_b bounce buffer for A-slicing subtraction
+    constexpr uint32_t cb_quantized_slice_tmp = dfb::quantized_slice_tmp;
 #if DUAL_NOC_A
-    constexpr uint32_t cb_input_a_alt = 13;         // FP32 A tiles for odd rows (NOC0) when DUAL_NOC_A == 1
+    constexpr uint32_t cb_input_a_alt = dfb::input_a_alt;  // FP32 A tiles for odd rows (NOC0) when DUAL_NOC_A == 1
 #endif
-    constexpr uint32_t cb_accum = 14;               // Single-slot FP32 L1-acc buffer (when NEED_ACC && HAS_EPILOGUE)
-    constexpr uint32_t cb_splitk_recv = 15;         // Double-buffered row receive CB for split-K reduction
-    constexpr uint32_t cb_output = 16;              // FP32 output tiles written to DRAM by writer kernel
+#if NEED_ACC && !DIRECT_L1_ACC
+    constexpr uint32_t cb_accum = dfb::accum;  // Single-slot FP32 L1-acc buffer (when NEED_ACC && HAS_EPILOGUE)
+#endif
+#if SPLIT_K
+    constexpr uint32_t cb_splitk_recv = dfb::splitk_recv;  // Double-buffered row receive CB for split-K reduction
+#endif
+    constexpr uint32_t cb_output = dfb::output;  // FP32 output tiles written to DRAM by writer kernel
 
     // Fixed per-slot page counts shared with reader and writer kernels.
     constexpr uint32_t kWeightSlotTiles = num_slices_b * k_block_max_tiles * n_block_max_tiles;
@@ -378,51 +367,43 @@ void kernel_main() {
 
 #if HAS_BIAS && BIAS_IS_1ROW
     constexpr uint32_t cb_bias = cb_bias_broadcast;
-#else
+#elif HAS_BIAS
     constexpr uint32_t cb_bias = cb_bias_raw;
 #endif
 
 #if DIRECT_L1_ACC
     // No epilogue: hardware FP32 packer L1-accumulation writes directly into `cb_output`.
     constexpr uint32_t cb_k_accum_dst = cb_output;
-#else
+#elif NEED_ACC
     // Epilogue enabled: accumulate partial sums into `cb_accum`, then run epilogue into `cb_output`.
     constexpr uint32_t cb_k_accum_dst = cb_accum;
 #endif
 
-    DataflowBuffer input_a_cb(cb_input_a);
-    DataflowBuffer weight_slices_cb(cb_weight_slices);
-    DataflowBuffer a_slices_cb(cb_a_slices);
-    DataflowBuffer quantized_slice_tmp_cb(cb_quantized_slice_tmp);
-    DataflowBuffer output_cb(cb_output);
+    DataflowBuffer input_a_cb(dfb::input_a);
+    DataflowBuffer weight_slices_cb(dfb::weight_slices);
+    DataflowBuffer a_slices_cb(dfb::a_slices);
+    DataflowBuffer quantized_slice_tmp_cb(dfb::quantized_slice_tmp);
+    DataflowBuffer output_cb(dfb::output);
 #if INLINE_SLICE_B
-    DataflowBuffer weight_raw_cb(cb_weight_raw);
+    DataflowBuffer weight_raw_cb(dfb::weight_raw);
 #endif
 #if DUAL_NOC_A
-    DataflowBuffer input_a_alt_cb(cb_input_a_alt);
+    DataflowBuffer input_a_alt_cb(dfb::input_a_alt);
 #endif
 #if HAS_BIAS
-    DataflowBuffer bias_raw_cb(cb_bias_raw);
+    DataflowBuffer bias_raw_cb(dfb::bias_raw);
 #if BIAS_IS_1ROW
-    DataflowBuffer bias_broadcast_cb(cb_bias_broadcast);
+    DataflowBuffer bias_broadcast_cb(dfb::bias_broadcast);
     DataflowBuffer& bias_cb = bias_broadcast_cb;
 #else
     DataflowBuffer& bias_cb = bias_raw_cb;
 #endif
 #endif
 #if HAS_RESID
-    DataflowBuffer residual_cb(cb_residual);
-#endif
-#if NEED_ACC
-#if DIRECT_L1_ACC
-    DataflowBuffer& k_accum_dst_cb = output_cb;
-#else
-    DataflowBuffer accum_cb(cb_accum);
-    DataflowBuffer& k_accum_dst_cb = accum_cb;
-#endif
+    DataflowBuffer residual_cb(dfb::residual);
 #endif
 #if SPLIT_K
-    DataflowBuffer splitk_recv_cb(cb_splitk_recv);
+    DataflowBuffer splitk_recv_cb(dfb::splitk_recv);
 #endif
 
     uint32_t k_split_start = 0;
@@ -433,8 +414,23 @@ void kernel_main() {
 #else
     (void)k_splits;
     (void)split_idx;
-    (void)cb_splitk_recv;
     constexpr bool is_leader = true;
+#endif
+
+#if NEED_ACC
+#if DIRECT_L1_ACC
+    DataflowBuffer& k_accum_dst_cb = output_cb;
+#else
+    DataflowBuffer accum_cb(dfb::accum);
+#if SPLIT_K
+    // A worker's partial sums go to its writer through `partial`, a second DFB over accum's L1: accum's pointers
+    // stay at the base there, so the packs below land in the same tiles.
+    DataflowBuffer partial_cb(dfb::partial);
+    DataflowBuffer& k_accum_dst_cb = is_leader ? accum_cb : partial_cb;
+#else
+    DataflowBuffer& k_accum_dst_cb = accum_cb;
+#endif
+#endif
 #endif
     const uint32_t k_split_end = k_split_start + k_split_len;
 

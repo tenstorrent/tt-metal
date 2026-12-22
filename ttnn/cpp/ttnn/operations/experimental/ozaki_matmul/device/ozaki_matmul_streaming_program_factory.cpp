@@ -15,9 +15,11 @@
 #include <tt-metalium/data_formats/tile_constants.hpp>
 #include <tt-metalium/utils/math.hpp>
 #include <tt-metalium/utils/work_split.hpp>
-#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 
 #include "ozaki_common.hpp"
+#include "ttnn/operations/core/data_movement_kernel/datamovement_kernel_config.hpp"
 
 namespace ttnn::operations::experimental::ozaki_matmul {
 
@@ -296,10 +298,8 @@ StreamingGridPlan plan_streaming_grid(
     return best;
 }
 
-ProgramDescriptor OzakiMatmulStreamingProgramFactory::create_descriptor(
+ttnn::device_operation::ProgramArtifacts OzakiMatmulStreamingProgramFactory::create_program_artifacts(
     const OzakiMatmulParams& operation_attributes, const OzakiMatmulInputs& tensor_args, Tensor& output_tensor) {
-    ProgramDescriptor desc;
-
     const auto& input = tensor_args.input_tensor;
     const auto& weight = tensor_args.weight_sliced_tensor;
     const bool transpose_a = operation_attributes.transpose_a;
@@ -389,61 +389,115 @@ ProgramDescriptor OzakiMatmulStreamingProgramFactory::create_descriptor(
     }
     CoreRangeSet active_core_set(active_ranges);
 
-    // Circular buffers
+    // Dataflow buffers, the same on every active core so a worker's k-accumulation buffer sits at the leader's
+    // address of it.
     const uint32_t fp32_tile_bytes = tile_size(tt::DataFormat::Float32);
     const uint32_t bf16_tile_bytes = tile_size(tt::DataFormat::Float16_b);
     const uint32_t bfp8_tile_bytes = tile_size(tt::DataFormat::Bfp8_b);
 
-    auto make_cb = [&](uint32_t cb_index, uint32_t num_pages, uint32_t page_bytes, tt::DataFormat data_format) {
-        desc.cbs.push_back(CBDescriptor{
-            .total_size = num_pages * page_bytes,
-            .core_ranges = active_core_set,
-            .format_descriptors = {{CBFormatDescriptor{
-                .buffer_index = static_cast<uint8_t>(cb_index),
-                .data_format = data_format,
-                .page_size = page_bytes,
-            }}},
+    ProgramSpec spec;
+    const DFBSpecName input_a_dfb{"input_a"};
+    const DFBSpecName input_a_alt_dfb{"input_a_alt"};
+    const DFBSpecName weight_raw_dfb{"weight_raw"};
+    const DFBSpecName weight_slices_dfb{"weight_slices"};
+    const DFBSpecName a_slices_dfb{"a_slices"};
+    const DFBSpecName quantized_slice_tmp_dfb{"quantized_slice_tmp"};
+    const DFBSpecName output_dfb{"output"};
+    const DFBSpecName accum_dfb{"accum"};
+    const DFBSpecName partial_dfb{"partial"};
+    const DFBSpecName splitk_recv_dfb{"splitk_recv"};
+    const DFBSpecName bias_raw_dfb{"bias_raw"};
+    const DFBSpecName bias_broadcast_dfb{"bias_broadcast"};
+    const DFBSpecName residual_dfb{"residual"};
+    auto push_dfb = [&](const DFBSpecName& name, uint32_t num_entries, uint32_t entry_size, tt::DataFormat format) {
+        spec.dataflow_buffers.push_back(DataflowBufferSpec{
+            .unique_id = name,
+            .entry_size = entry_size,
+            .num_entries = num_entries,
+            .data_format_metadata = format,
         });
     };
 
-    make_cb(0, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+    // Declared first so it gets DFB id 0: on Blackhole the split-K shapes run 2-4% slower with it on a higher id.
+    push_dfb(
+        weight_slices_dfb,
+        (inline_slice_b ? 1 : 2) * num_slices_b * k_block_tiles * n_block_tiles,
+        bf16_tile_bytes,
+        tt::DataFormat::Float16_b);
+    push_dfb(input_a_dfb, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
     if (use_dual_noc_a) {
-        make_cb(13, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // cb_input_a_alt (NOC0)
+        push_dfb(input_a_alt_dfb, 2 * k_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // odd rows (NOC0)
     }
     if (inline_slice_b) {
-        make_cb(5, 2 * k_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // cb_weight_raw
-        make_cb(1, num_slices_b * k_block_tiles * n_block_tiles, bf16_tile_bytes, tt::DataFormat::Float16_b);
-    } else {
-        make_cb(1, 2 * num_slices_b * k_block_tiles * n_block_tiles, bf16_tile_bytes, tt::DataFormat::Float16_b);
+        push_dfb(weight_raw_dfb, 2 * k_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
     }
-    make_cb(2, num_slices_a * k_block_tiles, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
-    make_cb(12, kQuantizeTmpPages, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
+    push_dfb(a_slices_dfb, num_slices_a * k_block_tiles, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
+    push_dfb(quantized_slice_tmp_dfb, kQuantizeTmpPages, bfp8_tile_bytes, tt::DataFormat::Bfp8_b);
 
+    const bool has_accum_dfb = !use_direct_l1_acc && needs_k_accumulation;
     if (use_direct_l1_acc) {
-        make_cb(16, m_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+        push_dfb(output_dfb, m_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
     } else {
-        make_cb(16, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+        push_dfb(output_dfb, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
         if (needs_k_accumulation) {
-            make_cb(14, m_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+            push_dfb(accum_dfb, m_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
         }
     }
 
+    const SemaphoreSpecName sem_ready{"sem_ready"};
+    const SemaphoreSpecName sem_done{"sem_done"};
     if (use_split_k) {
-        make_cb(15, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);  // cb_splitk_recv
-        // sem 0: partial ready (workers -> leader); sem 1: partial consumed (leader -> worker)
-        desc.semaphores.push_back(SemaphoreDescriptor{.id = 0, .core_ranges = active_core_set});
-        desc.semaphores.push_back(SemaphoreDescriptor{.id = 1, .core_ranges = active_core_set});
+        push_dfb(splitk_recv_dfb, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+        // sem_ready: partial ready (workers -> leader); sem_done: partial consumed (leader -> worker)
+        spec.semaphores = {
+            SemaphoreSpec{.unique_id = sem_ready, .target_nodes = active_core_set},
+            SemaphoreSpec{.unique_id = sem_done, .target_nodes = active_core_set},
+        };
+        if (has_accum_dfb) {
+            // On the leader the compute's epilogue drains accum; on a worker the writer drains the partial sums,
+            // through `partial`, a second DFB over accum's L1.
+            push_dfb(partial_dfb, m_block_tiles * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+            for (auto& dfb : spec.dataflow_buffers) {
+                if (dfb.unique_id == accum_dfb) {
+                    dfb.advanced_options.alias_with = {partial_dfb};
+                } else if (dfb.unique_id == partial_dfb) {
+                    dfb.advanced_options.alias_with = {accum_dfb};
+                }
+            }
+        }
     }
 
     if (has_bias) {
-        make_cb(3, n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+        push_dfb(bias_raw_dfb, n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
         if (bias_is_single_row) {
-            make_cb(4, n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+            push_dfb(bias_broadcast_dfb, n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
         }
     }
 
     if (has_residual) {
-        make_cb(10, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+        push_dfb(residual_dfb, 2 * n_block_tiles, fp32_tile_bytes, tt::DataFormat::Float32);
+    }
+
+    const TensorParamName input_param{"input"};
+    const TensorParamName weight_param{"weight"};
+    const TensorParamName bias_param{"bias"};
+    const TensorParamName residual_param{"residual"};
+    const TensorParamName output_param{"output"};
+    const auto& input_mesh_tensor = input.mesh_tensor();
+    const auto& weight_mesh_tensor = weight.mesh_tensor();
+    const auto& output_mesh_tensor = output_tensor.mesh_tensor();
+    spec.tensor_parameters = {
+        TensorParameter{.unique_id = input_param, .spec = input_mesh_tensor.tensor_spec()},
+        TensorParameter{.unique_id = weight_param, .spec = weight_mesh_tensor.tensor_spec()},
+        TensorParameter{.unique_id = output_param, .spec = output_mesh_tensor.tensor_spec()},
+    };
+    if (has_bias) {
+        spec.tensor_parameters.push_back(
+            TensorParameter{.unique_id = bias_param, .spec = tensor_args.bias_tensor->mesh_tensor().tensor_spec()});
+    }
+    if (has_residual) {
+        spec.tensor_parameters.push_back(TensorParameter{
+            .unique_id = residual_param, .spec = tensor_args.residual_tensor->mesh_tensor().tensor_spec()});
     }
 
     auto bool_to_define_flag = [](bool enabled) -> std::string {
@@ -453,7 +507,7 @@ ProgramDescriptor OzakiMatmulStreamingProgramFactory::create_descriptor(
         return "0";
     };
 
-    const KernelDescriptor::Defines defines = {
+    const KernelSpec::CompilerOptions::Defines defines = {
         {"HAS_BIAS", bool_to_define_flag(has_bias)},
         {"BIAS_IS_1ROW", bool_to_define_flag(bias_is_single_row)},
         {"HAS_GELU", bool_to_define_flag(has_gelu)},
@@ -469,161 +523,215 @@ ProgramDescriptor OzakiMatmulStreamingProgramFactory::create_descriptor(
     };
 
     const auto& out_batch_dims = batch_info.out_dims;
+    const uint32_t peer_xy_size = use_split_k ? 2 * (k_splits - 1) : 0u;
 
-    // Reader kernel (NCRISC / NOC0): streams B weight slices continuously into double-buffered cb_w
-    // (and odd rows of A into cb_input_a_alt when DUAL_NOC_A == 1).
-    std::vector<uint32_t> reader_compile_args = {
-        m_tiles,
-        k_tiles,
-        n_tiles,
-        m_block_tiles,
-        k_block_tiles,
-        n_block_tiles,
-        num_slices_b,
-        m_blocks,
-        n_blocks,
-        out_batch_dims[0],
-        out_batch_dims[1],
-        out_batch_dims[2],
-        out_batch_dims[3],
-        batch_info.b_strides[0],
-        batch_info.b_strides[1],
-        batch_info.b_strides[2],
-        batch_info.b_strides[3],
-        k_splits,
-        batch_info.a_strides[0],
-        batch_info.a_strides[1],
-        batch_info.a_strides[2],
-        batch_info.a_strides[3],
-        k_tail,
+    const KernelSpecName reader_name{"reader"};
+    const KernelSpecName writer_name{"writer"};
+    const KernelSpecName compute_name{"compute"};
+    // Reader kernel (NCRISC / NOC0): streams B weight slices continuously into double-buffered weight_slices
+    // (and odd rows of A into input_a_alt when DUAL_NOC_A == 1).
+    KernelSpec reader{
+        .unique_id = reader_name,
+        .source = std::string(kKernelDir) + "dataflow/ozaki_mm_stream_reader.cpp",
+        .compiler_options = {.defines = defines},
+        .tensor_bindings = {TensorBinding{.tensor_parameter_name = weight_param, .accessor_name = "weight"}},
+        .compile_time_args =
+            {
+                {"m_tiles_total", m_tiles},
+                {"k_tiles_total", k_tiles},
+                {"n_tiles_total", n_tiles},
+                {"k_block_max_tiles", k_block_tiles},
+                {"n_block_max_tiles", n_block_tiles},
+                {"num_slices_b", num_slices_b},
+                {"m_blocks", m_blocks},
+                {"n_blocks", n_blocks},
+                {"out_batch_dim_1", out_batch_dims[1]},
+                {"out_batch_dim_2", out_batch_dims[2]},
+                {"out_batch_dim_3", out_batch_dims[3]},
+                {"b_batch_stride_0", batch_info.b_strides[0]},
+                {"b_batch_stride_1", batch_info.b_strides[1]},
+                {"b_batch_stride_2", batch_info.b_strides[2]},
+                {"b_batch_stride_3", batch_info.b_strides[3]},
+                {"k_splits", k_splits},
+                {"a_batch_stride_0", batch_info.a_strides[0]},
+                {"a_batch_stride_1", batch_info.a_strides[1]},
+                {"a_batch_stride_2", batch_info.a_strides[2]},
+                {"a_batch_stride_3", batch_info.a_strides[3]},
+                {"k_tail", k_tail},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"block_start", "num_blocks", "split_idx"}},
+        .hw_config = ttnn::create_reader_datamovement_config(),
     };
-    TensorAccessorArgs(*weight.buffer()).append_to(reader_compile_args);
-    if (use_dual_noc_a) {
-        TensorAccessorArgs(*input.buffer()).append_to(reader_compile_args);
+    if (inline_slice_b) {
+        reader.dfb_bindings.push_back(ProducerOf(weight_raw_dfb, "weight_raw"));
+    } else {
+        reader.dfb_bindings.push_back(ProducerOf(weight_slices_dfb, "weight_slices"));
     }
-
-    KernelDescriptor reader_desc{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_stream_reader.cpp",
-        .core_ranges = active_core_set,
-        .compile_time_args = std::move(reader_compile_args),
-        .defines = defines,
-        .config = ReaderConfigDescriptor{},
-    };
+    if (use_dual_noc_a) {
+        reader.dfb_bindings.push_back(ProducerOf(input_a_alt_dfb, "input_a_alt"));
+        reader.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = input_param, .accessor_name = "input"});
+    }
 
     // Writer kernel (BRISC / NOC1): streams A (+ optional bias/residual) in parallel with B, and writes O to DRAM.
-    std::vector<uint32_t> writer_compile_args = {
-        m_tiles,
-        k_tiles,
-        n_tiles,
-        m_block_tiles,
-        k_block_tiles,
-        n_block_tiles,
-        m_blocks,
-        n_blocks,
-        out_batch_dims[0],
-        out_batch_dims[1],
-        out_batch_dims[2],
-        out_batch_dims[3],
-        batch_info.a_strides[0],
-        batch_info.a_strides[1],
-        batch_info.a_strides[2],
-        batch_info.a_strides[3],
-        bias_strides[0],
-        bias_strides[1],
-        bias_strides[2],
-        bias_strides[3],
-        k_splits,
-        k_tail,
+    KernelSpec writer{
+        .unique_id = writer_name,
+        .source = std::string(kKernelDir) + "dataflow/ozaki_mm_stream_writer.cpp",
+        .compiler_options = {.defines = defines},
+        .dfb_bindings = {ProducerOf(input_a_dfb, "input_a"), ConsumerOf(output_dfb, "output")},
+        .tensor_bindings =
+            {
+                TensorBinding{.tensor_parameter_name = input_param, .accessor_name = "input"},
+                TensorBinding{.tensor_parameter_name = output_param, .accessor_name = "output"},
+            },
+        .compile_time_args =
+            {
+                {"m_tiles_total", m_tiles},
+                {"k_tiles_total", k_tiles},
+                {"n_tiles_total", n_tiles},
+                {"m_block_max_tiles", m_block_tiles},
+                {"k_block_max_tiles", k_block_tiles},
+                {"n_block_max_tiles", n_block_tiles},
+                {"m_blocks", m_blocks},
+                {"n_blocks", n_blocks},
+                {"out_batch_dim_1", out_batch_dims[1]},
+                {"out_batch_dim_2", out_batch_dims[2]},
+                {"out_batch_dim_3", out_batch_dims[3]},
+                {"a_batch_stride_0", batch_info.a_strides[0]},
+                {"a_batch_stride_1", batch_info.a_strides[1]},
+                {"a_batch_stride_2", batch_info.a_strides[2]},
+                {"a_batch_stride_3", batch_info.a_strides[3]},
+                {"bias_batch_stride_0", bias_strides[0]},
+                {"bias_batch_stride_1", bias_strides[1]},
+                {"bias_batch_stride_2", bias_strides[2]},
+                {"bias_batch_stride_3", bias_strides[3]},
+                {"k_splits", k_splits},
+                {"k_tail", k_tail},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"block_start", "num_blocks", "split_idx"}},
+        .hw_config = ttnn::create_writer_datamovement_config(),
     };
-    TensorAccessorArgs(*input.buffer()).append_to(writer_compile_args);
-    TensorAccessorArgs(*output_tensor.buffer()).append_to(writer_compile_args);
     if (has_bias) {
-        TensorAccessorArgs(*tensor_args.bias_tensor->buffer()).append_to(writer_compile_args);
+        writer.dfb_bindings.push_back(ProducerOf(bias_raw_dfb, "bias_raw"));
+        writer.tensor_bindings.push_back(TensorBinding{.tensor_parameter_name = bias_param, .accessor_name = "bias"});
     }
     if (has_residual) {
-        TensorAccessorArgs(*tensor_args.residual_tensor->buffer()).append_to(writer_compile_args);
-    }
-
-    KernelDescriptor writer_desc{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/dataflow/ozaki_mm_stream_writer.cpp",
-        .core_ranges = active_core_set,
-        .compile_time_args = std::move(writer_compile_args),
-        .defines = defines,
-        .config = WriterConfigDescriptor{},
-    };
-
-    // Compute kernel
-    std::vector<uint32_t> compute_compile_args;
-    compute_compile_args.reserve(12 + 2 * kMaxPairs);
-    compute_compile_args.push_back(m_tiles);
-    compute_compile_args.push_back(k_tiles);
-    compute_compile_args.push_back(n_tiles);
-    compute_compile_args.push_back(m_block_tiles);
-    compute_compile_args.push_back(k_block_tiles);
-    compute_compile_args.push_back(n_block_tiles);
-    compute_compile_args.push_back(num_pairs);
-    compute_compile_args.push_back(num_slices_a);
-    compute_compile_args.push_back(num_slices_b);
-    compute_compile_args.push_back(m_blocks);
-    compute_compile_args.push_back(n_blocks);
-
-    for (uint32_t pair_idx = 0; pair_idx < kMaxPairs; ++pair_idx) {
-        uint32_t a_slice_idx = 0u;
-        if (pair_idx < num_pairs) {
-            a_slice_idx = pairs[pair_idx].a_idx;
-        }
-        compute_compile_args.push_back(a_slice_idx);
-    }
-    for (uint32_t pair_idx = 0; pair_idx < kMaxPairs; ++pair_idx) {
-        uint32_t b_slice_idx = 0u;
-        if (pair_idx < num_pairs) {
-            b_slice_idx = pairs[pair_idx].b_idx;
-        }
-        compute_compile_args.push_back(b_slice_idx);
-    }
-    compute_compile_args.push_back(k_splits);
-
-    std::vector<UnpackToDestMode> unpack_to_dest_mode(NUM_CIRCULAR_BUFFERS, UnpackToDestMode::Default);
-    unpack_to_dest_mode[0] = UnpackToDestMode::UnpackToDestFp32;
-    unpack_to_dest_mode[3] = UnpackToDestMode::UnpackToDestFp32;
-    unpack_to_dest_mode[4] = UnpackToDestMode::UnpackToDestFp32;
-    unpack_to_dest_mode[10] = UnpackToDestMode::UnpackToDestFp32;
-    unpack_to_dest_mode[14] = UnpackToDestMode::UnpackToDestFp32;
-    if (inline_slice_b) {
-        unpack_to_dest_mode[5] = UnpackToDestMode::UnpackToDestFp32;
-    }
-    if (use_dual_noc_a) {
-        unpack_to_dest_mode[13] = UnpackToDestMode::UnpackToDestFp32;
+        writer.dfb_bindings.push_back(ProducerOf(residual_dfb, "residual"));
+        writer.tensor_bindings.push_back(
+            TensorBinding{.tensor_parameter_name = residual_param, .accessor_name = "residual"});
     }
     if (use_split_k) {
-        unpack_to_dest_mode[15] = UnpackToDestMode::UnpackToDestFp32;
+        writer.dfb_bindings.push_back(ProducerOf(splitk_recv_dfb, "splitk_recv"));
+        if (has_accum_dfb) {
+            writer.dfb_bindings.push_back(ConsumerOf(partial_dfb, "partial"));
+        }
+        writer.semaphore_bindings = {
+            SemaphoreBinding{.semaphore_spec_name = sem_ready, .accessor_name = "sem_ready"},
+            SemaphoreBinding{.semaphore_spec_name = sem_done, .accessor_name = "sem_done"},
+        };
+        writer.runtime_arg_schema.runtime_array_args = {ArrayArgDecl{.name = "peer_xy", .size = peer_xy_size}};
     }
 
-    KernelDescriptor compute_desc{
-        .kernel_source =
-            "ttnn/cpp/ttnn/operations/experimental/ozaki_matmul/device/kernels/compute/ozaki_mm_stream_compute.cpp",
-        .core_ranges = active_core_set,
-        .compile_time_args = std::move(compute_compile_args),
-        .defines = defines,
-        .config =
-            ComputeConfigDescriptor{
-                .math_fidelity = MathFidelity::LoFi,
-                .fp32_dest_acc_en = true,
-                .dst_full_sync_en = true,
-                .unpack_to_dest_mode = std::move(unpack_to_dest_mode),
-                .math_approx_mode = false,
+    // Ordered (A slice, B slice) pairs, zero-padded to kMaxPairs.
+    std::vector<uint32_t> pair_a_slice_idx(kMaxPairs, 0u);
+    std::vector<uint32_t> pair_b_slice_idx(kMaxPairs, 0u);
+    for (uint32_t pair_idx = 0; pair_idx < num_pairs; ++pair_idx) {
+        pair_a_slice_idx[pair_idx] = pairs[pair_idx].a_idx;
+        pair_b_slice_idx[pair_idx] = pairs[pair_idx].b_idx;
+    }
+
+    KernelSpec compute{
+        .unique_id = compute_name,
+        .source = std::string(kKernelDir) + "compute/ozaki_mm_stream_compute.cpp",
+        // Legacy compute kernels default to -O3; Metal 2.0 defaults every kernel to -O2.
+        .compiler_options = {.defines = defines, .opt_level = KernelBuildOptLevel::O3},
+        .dfb_bindings =
+            {
+                ConsumerOf(input_a_dfb, "input_a"),
+                ConsumerOf(weight_slices_dfb, "weight_slices"),
+                ProducerOf(a_slices_dfb, "a_slices"),
+                ConsumerOf(a_slices_dfb, "a_slices"),
+                ProducerOf(quantized_slice_tmp_dfb, "quantized_slice_tmp"),
+                ConsumerOf(quantized_slice_tmp_dfb, "quantized_slice_tmp"),
+                ProducerOf(output_dfb, "output"),
+            },
+        .compile_time_args =
+            {
+                {"m_tiles_total", m_tiles},
+                {"k_tiles_total", k_tiles},
+                {"n_tiles_total", n_tiles},
+                {"m_block_max_tiles", m_block_tiles},
+                {"k_block_max_tiles", k_block_tiles},
+                {"n_block_max_tiles", n_block_tiles},
+                {"num_slice_pairs", num_pairs},
+                {"num_slices_a", num_slices_a},
+                {"num_slices_b", num_slices_b},
+                {"m_blocks", m_blocks},
+                {"n_blocks", n_blocks},
+                {"k_splits", k_splits},
+            },
+        .compile_time_array_args =
+            {
+                {"pair_a_slice_idx", std::move(pair_a_slice_idx)},
+                {"pair_b_slice_idx", std::move(pair_b_slice_idx)},
+            },
+        .runtime_arg_schema = {.runtime_arg_names = {"block_start", "num_blocks", "split_idx"}},
+        .hw_config =
+            ComputeHardwareConfig{
+                .fpu_math_fidelity = MathFidelity::LoFi,
+                .sfpu_precision_mode = Precision::Precise,
+                .enable_32_bit_dest = true,
+                .double_buffer_dest = false,
+                .unpack_modes = {{input_a_dfb, UnpackMode::UnpackToDest}},
             },
     };
+    auto& compute_hw = std::get<ComputeHardwareConfig>(compute.hw_config);
+    if (inline_slice_b) {
+        // The compute slices each raw B block into weight_slices itself.
+        compute.dfb_bindings.push_back(ConsumerOf(weight_raw_dfb, "weight_raw"));
+        compute.dfb_bindings.push_back(ProducerOf(weight_slices_dfb, "weight_slices"));
+        compute_hw.unpack_modes.emplace(weight_raw_dfb, UnpackMode::UnpackToDest);
+    }
+    if (use_dual_noc_a) {
+        compute.dfb_bindings.push_back(ConsumerOf(input_a_alt_dfb, "input_a_alt"));
+        compute_hw.unpack_modes.emplace(input_a_alt_dfb, UnpackMode::UnpackToDest);
+    }
+    if (has_accum_dfb) {
+        compute.dfb_bindings.push_back(ProducerOf(accum_dfb, "accum"));
+        compute.dfb_bindings.push_back(ConsumerOf(accum_dfb, "accum"));
+        compute_hw.unpack_modes.emplace(accum_dfb, UnpackMode::UnpackToDest);
+        if (use_split_k) {
+            compute.dfb_bindings.push_back(ProducerOf(partial_dfb, "partial"));
+        }
+    }
+    if (use_split_k) {
+        compute.dfb_bindings.push_back(ConsumerOf(splitk_recv_dfb, "splitk_recv"));
+        compute_hw.unpack_modes.emplace(splitk_recv_dfb, UnpackMode::UnpackToDest);
+    }
+    if (has_bias) {
+        compute.dfb_bindings.push_back(ConsumerOf(bias_raw_dfb, "bias_raw"));
+        compute_hw.unpack_modes.emplace(bias_raw_dfb, UnpackMode::UnpackToDest);
+        if (bias_is_single_row) {
+            compute.dfb_bindings.push_back(ProducerOf(bias_broadcast_dfb, "bias_broadcast"));
+            compute.dfb_bindings.push_back(ConsumerOf(bias_broadcast_dfb, "bias_broadcast"));
+            compute_hw.unpack_modes.emplace(bias_broadcast_dfb, UnpackMode::UnpackToDest);
+        }
+    }
+    if (has_residual) {
+        compute.dfb_bindings.push_back(ConsumerOf(residual_dfb, "residual"));
+        compute_hw.unpack_modes.emplace(residual_dfb, UnpackMode::UnpackToDest);
+    }
 
-    // Runtime arguments per core. The buffer arguments are bindings, re-pointed on every program-cache hit.
-    Buffer* const input_buffer = input.buffer();
-    Buffer* const weight_buffer = weight.buffer();
-    Buffer* const output_buffer = output_tensor.buffer();
-    Buffer* const bias_buffer = has_bias ? tensor_args.bias_tensor->buffer() : nullptr;
-    Buffer* const residual_buffer = has_residual ? tensor_args.residual_tensor->buffer() : nullptr;
+    spec.kernels = {std::move(reader), std::move(writer), std::move(compute)};
+    spec.work_units = {WorkUnitSpec{
+        .name = "ozaki_mm_streaming",
+        .kernels = {reader_name, writer_name, compute_name},
+        .target_nodes = active_core_set,
+    }};
 
+    // Runtime arguments per core.
+    KernelRunArgs reader_run_args{.kernel = reader_name};
+    KernelRunArgs writer_run_args{.kernel = writer_name};
+    KernelRunArgs compute_run_args{.kernel = compute_name};
     const uint32_t base_blocks_per_group = total_blocks / num_groups;
     const uint32_t extra_blocks = total_blocks % num_groups;
     uint32_t block_cursor = 0;
@@ -638,49 +746,47 @@ ProgramDescriptor OzakiMatmulStreamingProgramFactory::create_descriptor(
 
         for (uint32_t split_idx = 0; split_idx < k_splits; ++split_idx) {
             const auto& core = active_cores[group_core_base + split_idx];
-
-            reader_desc.emplace_runtime_args(
-                core, {weight_buffer, block_cursor, blocks_for_group, split_idx, input_buffer});
-            compute_desc.emplace_runtime_args(core, {block_cursor, blocks_for_group, split_idx});
-
-            KernelDescriptor::RTArgList writer_runtime_args;
-            writer_runtime_args.push_back(input_buffer);
-            writer_runtime_args.push_back(output_buffer);
-            if (bias_buffer != nullptr) {
-                writer_runtime_args.push_back(bias_buffer);
-            } else {
-                writer_runtime_args.push_back(0u);
+            for (auto* run_args : {&reader_run_args, &compute_run_args, &writer_run_args}) {
+                AddRuntimeArgsForNode(
+                    run_args->runtime_arg_values,
+                    core,
+                    {{"block_start", block_cursor}, {"num_blocks", blocks_for_group}, {"split_idx", split_idx}});
             }
-            if (residual_buffer != nullptr) {
-                writer_runtime_args.push_back(residual_buffer);
-            } else {
-                writer_runtime_args.push_back(0u);
-            }
-            writer_runtime_args.append({block_cursor, blocks_for_group});
+
             if (use_split_k) {
-                writer_runtime_args.push_back(split_idx);
+                // The leader pulls every worker's partials; a worker signals the leader. Unused entries stay 0.
+                std::vector<uint32_t> peer_xy(peer_xy_size, 0u);
                 if (split_idx == 0) {
                     for (uint32_t worker_split_idx = 1; worker_split_idx < k_splits; ++worker_split_idx) {
                         const auto worker_physical_core =
                             device->worker_core_from_logical_core(active_cores[group_core_base + worker_split_idx]);
-                        writer_runtime_args.push_back(static_cast<uint32_t>(worker_physical_core.x));
-                        writer_runtime_args.push_back(static_cast<uint32_t>(worker_physical_core.y));
+                        peer_xy[2 * (worker_split_idx - 1)] = static_cast<uint32_t>(worker_physical_core.x);
+                        peer_xy[2 * (worker_split_idx - 1) + 1] = static_cast<uint32_t>(worker_physical_core.y);
                     }
                 } else {
-                    writer_runtime_args.push_back(static_cast<uint32_t>(leader_physical_core.x));
-                    writer_runtime_args.push_back(static_cast<uint32_t>(leader_physical_core.y));
+                    peer_xy[0] = static_cast<uint32_t>(leader_physical_core.x);
+                    peer_xy[1] = static_cast<uint32_t>(leader_physical_core.y);
                 }
+                writer_run_args.runtime_array_arg_values["peer_xy"][core] = peer_xy;
             }
-            writer_desc.emplace_runtime_args(core, writer_runtime_args);
         }
 
         block_cursor += blocks_for_group;
     }
 
-    desc.kernels.push_back(std::move(reader_desc));
-    desc.kernels.push_back(std::move(writer_desc));
-    desc.kernels.push_back(std::move(compute_desc));
-    return desc;
+    ProgramRunArgs run_args;
+    run_args.kernel_run_args = {std::move(reader_run_args), std::move(writer_run_args), std::move(compute_run_args)};
+    run_args.tensor_args.emplace(input_param, input_mesh_tensor);
+    run_args.tensor_args.emplace(weight_param, weight_mesh_tensor);
+    run_args.tensor_args.emplace(output_param, output_mesh_tensor);
+    if (has_bias) {
+        run_args.tensor_args.emplace(bias_param, tensor_args.bias_tensor->mesh_tensor());
+    }
+    if (has_residual) {
+        run_args.tensor_args.emplace(residual_param, tensor_args.residual_tensor->mesh_tensor());
+    }
+
+    return ttnn::device_operation::ProgramArtifacts{.spec = std::move(spec), .run_params = std::move(run_args)};
 }
 
 }  // namespace ttnn::operations::experimental::ozaki_matmul

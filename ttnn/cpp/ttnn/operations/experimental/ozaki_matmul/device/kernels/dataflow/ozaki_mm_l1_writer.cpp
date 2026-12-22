@@ -8,49 +8,45 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/semaphore.h"
 #include "api/tensor/noc_traits.h"
+#include "experimental/kernel_args.h"
 
 void kernel_main() {
-    // Per-core workload and output buffer address.
-    const uint32_t output_addr = get_arg_val<uint32_t>(0);
-    const uint32_t row_start = get_arg_val<uint32_t>(1);
-    const uint32_t num_row_tiles = get_arg_val<uint32_t>(2);
-    const uint32_t col_start = get_arg_val<uint32_t>(3);
-    const uint32_t num_col_tiles = get_arg_val<uint32_t>(4);
+    // Per-core workload.
+    const uint32_t row_start = get_arg(args::row_start);
+    const uint32_t num_row_tiles = get_arg(args::num_row_tiles);
+    const uint32_t col_start = get_arg(args::col_start);
+    const uint32_t num_col_tiles = get_arg(args::num_col_tiles);
 
     // Shape and slicing parameters.
-    constexpr uint32_t k_tiles_total = get_compile_time_arg_val(0);
-    constexpr uint32_t n_tiles_total = get_compile_time_arg_val(1);
-    constexpr uint32_t num_slices_a = get_compile_time_arg_val(2);
-    constexpr uint32_t k_tiles_to_slice = get_compile_time_arg_val(3);
-    constexpr uint32_t max_col_tiles = get_compile_time_arg_val(4);
-    constexpr uint32_t m_block_tiles = get_compile_time_arg_val(5);
+    constexpr uint32_t k_tiles_total = get_arg(args::k_tiles_total);
+    constexpr uint32_t n_tiles_total = get_arg(args::n_tiles_total);
+    constexpr uint32_t num_slices_a = get_arg(args::num_slices_a);
+    constexpr uint32_t k_tiles_to_slice = get_arg(args::k_tiles_to_slice);
+    constexpr uint32_t max_col_tiles = get_arg(args::max_col_tiles);
+    constexpr uint32_t m_block_tiles = get_arg(args::m_block_tiles);
 
-    constexpr auto output_accessor_args = TensorAccessorArgs<6>();
-    const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
+    const auto output_accessor = TensorAccessor(tensor::output);
 
-    constexpr uint32_t cb_output = 16;
     Noc noc;
-    DataflowBuffer output_cb(cb_output);
+    DataflowBuffer output_cb(dfb::output);
     const uint32_t output_tile_bytes = output_cb.get_entry_size();
 
 #if USE_KSPLIT
-    constexpr uint32_t cb_a_slices_all = 2;
-    constexpr uint32_t cb_a_slices_local = 11;
+    const uint32_t col_group_idx = get_arg(args::col_group_idx);
+    const uint32_t num_col_groups = get_arg(args::num_col_groups);
+    const auto peer_xy = get_arg(args::peer_xy);
 
-    const uint32_t col_group_idx = get_arg_val<uint32_t>(5);
-    const uint32_t num_col_groups = get_arg_val<uint32_t>(6);
+    // `free_sem`: incremented locally by peer readers when their `a_slices_all` slot is ready.
+    // `data_sem`: incremented on each peer after our K-slice segment is written to its L1.
+    Semaphore free_sem(sem::free_sem);
+    Semaphore data_sem(sem::data_sem);
 
-    // Semaphore 0 (`free_sem`): incremented locally by peer readers when their `cb_a_slices_all` slot is ready.
-    // Semaphore 1 (`data_sem`): incremented on each peer after our K-slice segment is written to its L1.
-    Semaphore free_sem(0);
-    Semaphore data_sem(1);
-
-    DataflowBuffer a_slices_local_cb(cb_a_slices_local);
-    const uint32_t slice_tile_bytes = a_slices_local_cb.get_entry_size();  // cb_a_slices_all has the same tiles
-
-    // Immutable L1 base address of double-buffered `cb_a_slices_all` (identical on every core in the row-group).
-    const uint32_t gathered_cb_base =
-        get_local_cb_interface(cb_a_slices_all).fifo_limit - get_local_cb_interface(cb_a_slices_all).fifo_size;
+    DataflowBuffer a_slices_local_cb(dfb::a_slices_local);
+    // This kernel never reserves or pushes a_slices_all (the local reader does): its write pointer stays at the base,
+    // the same L1 address on every core in the row-group.
+    DataflowBuffer a_slices_all_cb(dfb::a_slices_all);
+    const uint32_t slice_tile_bytes = a_slices_local_cb.get_entry_size();  // a_slices_all has the same tiles
+    const uint32_t gathered_cb_base = a_slices_all_cb.get_write_ptr();
     const uint32_t gathered_slot_bytes = num_slices_a * m_block_tiles * k_tiles_total * slice_tile_bytes;
     const uint32_t local_segment_bytes = k_tiles_to_slice * slice_tile_bytes;
 #else
@@ -73,8 +69,8 @@ void kernel_main() {
 
         const uint32_t peer_slot_addr = gathered_cb_base + (block_idx & 1u) * gathered_slot_bytes;
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
-            const uint32_t peer_x = get_arg_val<uint32_t>(7 + 2 * peer_idx);
-            const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * peer_idx);
+            const uint32_t peer_x = peer_xy[2 * peer_idx];
+            const uint32_t peer_y = peer_xy[2 * peer_idx + 1];
             for (uint32_t slice_idx = 0; slice_idx < num_slices_a; ++slice_idx) {
                 for (uint32_t m_off = 0; m_off < cur_m; ++m_off) {
                     const uint32_t src_addr =
@@ -96,8 +92,8 @@ void kernel_main() {
 
         // Notify every peer in the row-group that our K-segment has landed in its L1 slot.
         for (uint32_t peer_idx = 0; peer_idx < num_col_groups; ++peer_idx) {
-            const uint32_t peer_x = get_arg_val<uint32_t>(7 + 2 * peer_idx);
-            const uint32_t peer_y = get_arg_val<uint32_t>(8 + 2 * peer_idx);
+            const uint32_t peer_x = peer_xy[2 * peer_idx];
+            const uint32_t peer_y = peer_xy[2 * peer_idx + 1];
             data_sem.up(noc, peer_x, peer_y, 1);
         }
         a_slices_local_cb.pop_front(num_slices_a * m_block_tiles * k_tiles_to_slice);

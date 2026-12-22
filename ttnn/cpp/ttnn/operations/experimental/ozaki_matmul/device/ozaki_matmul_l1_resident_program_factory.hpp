@@ -6,10 +6,9 @@
 
 #include <cstdint>
 
-#include <tt-metalium/workload/legacy/program_descriptors.hpp>
-
 #include "ozaki_matmul_device_operation_types.hpp"
 #include "ttnn/device_operation.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 
 namespace ttnn::operations::experimental::ozaki_matmul {
 
@@ -46,7 +45,7 @@ L1ResidentGridPlan plan_l1_resident_grid(
     uint64_t l1_budget_bytes);
 
 struct OzakiMatmulL1ResidentProgramFactory {
-    static tt::tt_metal::ProgramDescriptor create_descriptor(
+    static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
         const OzakiMatmulParams& operation_attributes, const OzakiMatmulInputs& tensor_args, Tensor& output_tensor);
 };
 
