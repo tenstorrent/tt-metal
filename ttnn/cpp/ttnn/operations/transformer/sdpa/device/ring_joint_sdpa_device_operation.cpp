@@ -761,8 +761,10 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         (args.has_sliding_window() || args.kv_stripe_split > 1) ? N_local_kv * args.ring_size : gathered_buffer_n;
     const auto L = has_joint_tensors ? joint_q_shape[2] : 0;
     const auto DH = q_shape[3];
-    const uint32_t v_local_seq =
-        has_input_v ? static_cast<uint32_t>(tensor_args.input_v->logical_shape()[2]) : N_local_kv;
+    // A paged V pool spans the same logical length as K (validate_paged_kv_cache).
+    const uint32_t v_local_seq = has_input_v && !tensor_args.has_page_table()
+                                     ? static_cast<uint32_t>(tensor_args.input_v->logical_shape()[2])
+                                     : N_local_kv;
 
     auto q_chunk_size = args.get_q_chunk_size();
     auto k_chunk_size = args.get_k_chunk_size();
