@@ -113,6 +113,7 @@ class TTPairformerBlock(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
+        single_dtype: Optional[ttnn.DataType] = None,
         high_precision: bool = True,
     ) -> None:
         super().__init__()
@@ -124,6 +125,7 @@ class TTPairformerBlock(Module):
         self.hidden_scale_up = bool(hidden_scale_up)
         self.mesh_device = mesh_device
         self.dtype = dtype
+        self.single_dtype = dtype if single_dtype is None else single_dtype
 
         if self.hidden_scale_up:
             no_heads_pair = self.c_z // int(c_hidden_pair_att)
@@ -186,14 +188,14 @@ class TTPairformerBlock(Module):
                 c_z=self.c_z,
                 cross_attention_mode=False,
                 mesh_device=mesh_device,
-                dtype=dtype,
+                dtype=self.single_dtype,
                 high_precision=high_precision,
             )
             self.single_transition = MolTransition(
                 c_in=self.c_s,
                 n=4,
                 mesh_device=mesh_device,
-                dtype=dtype,
+                dtype=self.single_dtype,
                 high_precision=high_precision,
             )
         else:
@@ -262,8 +264,8 @@ class TTPairformerBlock(Module):
         if self.c_s > 0:
             assert s is not None, "TTPairformerBlock with c_s > 0 requires single tensor s."
             assert self.attention_pair_bias is not None and self.single_transition is not None
-            s_in, owns_s_in = _as_compute_dtype(s, self.dtype)
-            z_apb, owns_z_apb = _as_compute_dtype(z_out, self.dtype)
+            s_in, owns_s_in = _as_compute_dtype(s, self.single_dtype)
+            z_apb, owns_z_apb = _as_compute_dtype(z_out, self.single_dtype)
             apb_delta = self.attention_pair_bias(s_in, s=None, z=z_apb, n_valid=n_valid)
             if owns_s_in:
                 ttnn.deallocate(s_in)
@@ -272,7 +274,7 @@ class TTPairformerBlock(Module):
             s_mid = _residual_add_mixed(s, apb_delta)
             ttnn.deallocate(apb_delta)
 
-            s_in, owns_s_in = _as_compute_dtype(s_mid, self.dtype)
+            s_in, owns_s_in = _as_compute_dtype(s_mid, self.single_dtype)
             st_delta = self.single_transition(s_in)
             if owns_s_in:
                 ttnn.deallocate(s_in)
@@ -298,6 +300,7 @@ class TTPairMixerBlock(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
+        single_dtype: Optional[ttnn.DataType] = None,
         high_precision: bool = True,
     ) -> None:
         super().__init__()
@@ -309,6 +312,7 @@ class TTPairMixerBlock(Module):
         self.hidden_scale_up = bool(hidden_scale_up)
         self.mesh_device = mesh_device
         self.dtype = dtype
+        self.single_dtype = dtype if single_dtype is None else single_dtype
 
         if self.hidden_scale_up:
             c_hidden_mul = self.c_z
@@ -348,14 +352,14 @@ class TTPairMixerBlock(Module):
                 c_z=self.c_z,
                 cross_attention_mode=False,
                 mesh_device=mesh_device,
-                dtype=dtype,
+                dtype=self.single_dtype,
                 high_precision=high_precision,
             )
             self.single_transition = MolTransition(
                 c_in=self.c_s,
                 n=4,
                 mesh_device=mesh_device,
-                dtype=dtype,
+                dtype=self.single_dtype,
                 high_precision=high_precision,
             )
         else:
@@ -402,8 +406,8 @@ class TTPairMixerBlock(Module):
         if self.c_s > 0:
             assert s is not None, "TTPairMixerBlock with c_s > 0 requires single tensor s."
             assert self.attention_pair_bias is not None and self.single_transition is not None
-            s_in, owns_s_in = _as_compute_dtype(s, self.dtype)
-            z_apb, owns_z_apb = _as_compute_dtype(z_out, self.dtype)
+            s_in, owns_s_in = _as_compute_dtype(s, self.single_dtype)
+            z_apb, owns_z_apb = _as_compute_dtype(z_out, self.single_dtype)
             apb_delta = self.attention_pair_bias(s_in, s=None, z=z_apb, n_valid=n_valid)
             if owns_s_in:
                 ttnn.deallocate(s_in)
@@ -412,7 +416,7 @@ class TTPairMixerBlock(Module):
             s_mid = _residual_add_mixed(s, apb_delta)
             ttnn.deallocate(apb_delta)
 
-            s_in, owns_s_in = _as_compute_dtype(s_mid, self.dtype)
+            s_in, owns_s_in = _as_compute_dtype(s_mid, self.single_dtype)
             st_delta = self.single_transition(s_in)
             if owns_s_in:
                 ttnn.deallocate(s_in)
@@ -497,6 +501,7 @@ class TTPairformerStack(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
+        single_dtype: Optional[ttnn.DataType] = None,
         high_precision: bool = True,
     ) -> None:
         super().__init__()
@@ -565,6 +570,7 @@ class TTPairformerStack(Module):
                     hidden_scale_up=hidden_scale_up,
                     mesh_device=mesh_device,
                     dtype=dtype,
+                    single_dtype=single_dtype,
                     high_precision=high_precision,
                 )
             else:
@@ -577,6 +583,7 @@ class TTPairformerStack(Module):
                     hidden_scale_up=hidden_scale_up,
                     mesh_device=mesh_device,
                     dtype=dtype,
+                    single_dtype=single_dtype,
                     high_precision=high_precision,
                 )
             self.blocks.append(block)

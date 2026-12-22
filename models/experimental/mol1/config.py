@@ -96,11 +96,13 @@ class Mol1Config:
     distance_bin_step: float = 1.25
 
     # Lossless default precision (per spec.yaml & mol/runner/inference.py for N <= 2560):
-    # Heavy trunk compute runs in BF16 (HiFi2 + fp32_dest_acc_en) while the trunk residual
-    # streams (s, z, m) and recycling init stay in FP32 to prevent 16-ULP BF16 truncation on
-    # trained Mol-1 outlier activations (|z| ~ 2048, |m| ~ 11072, |s| ~ 307200).
+    # Heavy 2D pair compute (TriMul, TriAtt, PairTransition, MSA, Template) runs in BF16 while
+    # trunk residual streams (s, z, m) and the lightweight 1D single track (APB, SingleTransition,
+    # <0.5% of trunk FLOPs) run in FP32 so trained Mol-1 outlier activations (|z|~2048, |m|~11072,
+    # |s|~307200) never suffer BF16 ULP truncation before ConfidenceHead clamp(-512, 512).
     trunk_dtype: ttnn.DataType = ttnn.bfloat16
     trunk_residual_dtype: ttnn.DataType = ttnn.float32
+    trunk_single_dtype: ttnn.DataType = ttnn.float32
     diffusion_dtype: ttnn.DataType = ttnn.float32
     confidence_dtype: ttnn.DataType = ttnn.float32
     distogram_dtype: ttnn.DataType = ttnn.float32

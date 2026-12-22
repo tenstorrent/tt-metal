@@ -221,6 +221,7 @@ class Mol1Pipeline:
             c_z_pairformer=cfg.c_z_pairformer,
             mesh_device=mesh_device,
             dtype=cfg.trunk_dtype,
+            single_dtype=cfg.trunk_single_dtype,
             high_precision=high_precision,
         )
         self.trunk_recycling_init = TTTrunkRecyclingInit(
@@ -298,6 +299,7 @@ class Mol1Pipeline:
             f"{checkpoint_path.name}:{st.st_size}:{int(st.st_mtime)}:"
             f"mesh={tuple(self.mesh_device.shape)}:"
             f"trunk={self.config.trunk_dtype}:trunk_resid={self.config.trunk_residual_dtype}:"
+            f"trunk_single={self.config.trunk_single_dtype}:"
             f"diff={self.config.diffusion_dtype}:"
             f"conf={self.config.confidence_dtype}:hp={self.high_precision}"
         )
