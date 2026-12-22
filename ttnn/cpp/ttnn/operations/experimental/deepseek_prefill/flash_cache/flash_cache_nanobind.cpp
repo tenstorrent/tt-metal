@@ -14,7 +14,8 @@ void bind_flash_cache(nb::module_& mod) {
         mod,
         "Pack interleaved row-major BF16 [1,1,n,512] in DRAM to UINT8 [1,1,n,320]. Each group of 16 shares a "
         "biased exponent. The 32 exponents repeat, followed by 256 low-nibble-first sign-magnitude bytes. "
-        "Use finite Flash activations with normal group maxima or all zeros. Rounds to nearest even and clips at 7.",
+        "Use finite groups with floor(log2(max(abs(x)))) in [-121, 106] or all zeros. "
+        "Rounds to nearest even and clips magnitudes at 7.",
         &pack_flash_bfp4_rows,
         nb::arg("values").noconvert());
     ttnn::bind_function<"prepare_flash_input", "ttnn.experimental.deepseek_prefill.">(
