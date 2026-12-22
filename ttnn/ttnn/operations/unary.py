@@ -568,10 +568,10 @@ def _golden_function_xielu(x, *args, alpha_p=0.8, alpha_n=0.8, **kwargs):
 ttnn.attach_golden_function(ttnn.xielu, golden_function=_golden_function_xielu)
 
 
-def _golden_function_elu(input_tensor_a, *args, alpha=1.0, **kwargs):
+def _golden_function_elu(input_tensor, *args, alpha=1.0, **kwargs):
     import torch
 
-    return torch.nn.functional.elu(input_tensor_a, alpha=alpha)
+    return torch.nn.functional.elu(input_tensor, alpha=alpha)
 
 
 ttnn.attach_golden_function(ttnn.elu, golden_function=_golden_function_elu)
