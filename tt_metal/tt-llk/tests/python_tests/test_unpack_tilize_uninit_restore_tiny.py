@@ -29,12 +29,12 @@ tilized golden.
 """
 
 from helpers.format_config import DataFormat, InputOutputFormat
-from helpers.llk_params import DestAccumulation, format_dict
+from helpers.llk_params import DestAccumulation, NarrowTile, format_dict
 from helpers.param_config import parametrize
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import generate_stimuli
 from helpers.test_config import TestConfig
-from helpers.test_variant_parameters import NUM_FACES, TEST_FACE_DIMS
+from helpers.test_variant_parameters import NARROW_TILE, NUM_FACES, TEST_FACE_DIMS
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test, result_tensor
 
@@ -85,6 +85,7 @@ def test_unpack_tilize_uninit_restore_tiny(
         formats,
         templates=[],
         runtimes=[
+            NARROW_TILE(NarrowTile.No),
             NUM_FACES(TINY_NUM_FACES),
             TEST_FACE_DIMS(face_r_dim=face_r_dim, face_c_dim=16),
         ],

@@ -301,6 +301,14 @@ inline ckernel::TensorShape pack_tile_shape()
 {
     return {PACK_TILE_FACE_R_DIM, PACK_TILE_FACE_C_DIM, PACK_TILE_NUM_FACES_R_DIM, PACK_TILE_NUM_FACES_C_DIM};
 }
+
+// Unpack and math read the shape from the test parameters, and perf runs check no results, so the two must agree.
+#ifdef SPEED_OF_LIGHT
+static_assert(
+    ckernel::make_tensor_shape(PACK_TILE_FACE_R_DIM, PACK_TILE_FACE_C_DIM, PACK_TILE_NUM_FACES_R_DIM, PACK_TILE_NUM_FACES_C_DIM) ==
+        ckernel::make_tensor_shape(TEST_FACE_R_DIM, TEST_FACE_C_DIM, num_faces_r_dim_A, num_faces_c_dim_A),
+    "the pack tile shape must equal the tile shape the unpack and math threads read");
+#endif
 #endif
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -313,6 +321,9 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 #ifndef PACK_TILE_SHAPE_COMPILE_TIME
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
+#elif !defined(SPEED_OF_LIGHT)
+    // A SPEED_OF_LIGHT build checks this at compile time. It runs before the INIT zone, so it is not timed.
+    LLK_ASSERT(pack_tile_shape() == TENSOR_SHAPE_FROM_PARAMS(params), "the pack tile shape must equal the tile shape the unpack and math threads read");
 #endif
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE)
