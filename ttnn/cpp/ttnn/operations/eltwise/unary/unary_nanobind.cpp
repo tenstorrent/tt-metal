@@ -94,8 +94,8 @@ void bind_unary_clip(nb::module_& mod) {
             input_tensor (ttnn.Tensor): the input tensor.
 
         Keyword args:
-            min (float or ttnn.Tensor): Minimum value. Defaults to `None`.
-            max (float or ttnn.Tensor): Maximum value. Defaults to `None`.
+            min (float, int or ttnn.Tensor): Minimum value. Defaults to `None`.
+            max (float, int or ttnn.Tensor): Maximum value. Defaults to `None`.
             memory_config (ttnn.MemoryConfig, optional): Memory configuration for the operation. Defaults to `None`.
 
         Returns:
@@ -109,7 +109,7 @@ void bind_unary_clip(nb::module_& mod) {
 
                * - Dtypes
                  - Layouts
-               * - BFLOAT16
+               * - BFLOAT16, FLOAT32, INT32
                  - TILE, ROW_MAJOR
 
         )doc";
@@ -131,8 +131,8 @@ void bind_unary_clip(nb::module_& mod) {
         ttnn::overload_t{
             nb::overload_cast<
                 const Tensor&,
-                std::optional<float>,
-                std::optional<float>,
+                std::optional<std::variant<float, int32_t>>,
+                std::optional<std::variant<float, int32_t>>,
                 const std::optional<MemoryConfig>&>(&ttnn::clip),
             nb::arg("input_tensor"),
             nb::arg("min") = nb::none(),
@@ -1137,7 +1137,8 @@ void bind_unary_chain(nb::module_& mod) {
 
         Args:
             input_tensor (ttnn.Tensor): the input tensor.
-            ops_chain (list[ttnn.UnaryWithParam]): list of unary ops to be chained.
+            ops_chain (list[ttnn.UnaryWithParam]): list of unary ops to be chained. Integer parameters, given as
+                ``ttnn.UnaryWithParam(op, int)`` or as an ``(op, int)`` tuple, reach INT32 and UINT32 kernels exactly.
 
         Keyword Args:
             memory_config (ttnn.MemoryConfig, optional): memory configuration for the operation. Defaults to `None`.
@@ -1157,6 +1158,8 @@ void bind_unary_chain(nb::module_& mod) {
                  - Layouts
                * - BFLOAT16, BFLOAT8_B, FLOAT32
                  - TILE, ROW_MAJOR
+               * - INT32, UINT32 (for ops in the chain that support them)
+                 - TILE
         )doc",
         "unary_chain",
         "ttnn.unary_chain");

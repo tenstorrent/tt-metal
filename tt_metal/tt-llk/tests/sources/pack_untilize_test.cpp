@@ -94,12 +94,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 // Stand in for unpack's half of the unpack-to-Dest handshake:
                 // accept math's Dest index and release one tile without reading L1.
-                for (std::uint32_t tile = 0; tile < LOOP_FACTOR * TILE_CNT; ++tile)
-                {
-                    (void)mailbox_read(ThreadId::MathThreadId);
-                    wait_for_dest_available();
-                    t6_semaphore_post<p_stall::UNPACK0>(semaphore::UNPACK_TO_DEST);
-                }
+                _perf_unpack_to_dest_handshakes(LOOP_FACTOR * TILE_CNT);
             }
             else
             {
@@ -247,8 +242,15 @@ constexpr auto PACK_MODE                              = llk_test_pack_mode_v<UNT
 
 inline void untilize_block(std::uint32_t output_address, std::uint32_t output_format, std::uint32_t num_faces)
 {
-    _llk_pack_untilize_wrapper_<BLOCK_CT_DIM, FULL_CT_DIM, false /* diagonal */, false /* narrow_row */, TILE_C_DIM, TILE_DST_CT_OFFSET>(
-        output_address, output_format, TEST_FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
+    _llk_pack_untilize_wrapper_<
+        BLOCK_CT_DIM,
+        FULL_CT_DIM,
+        false /* diagonal */,
+        false /* narrow_row */,
+        TILE_C_DIM,
+        TILE_DST_CT_OFFSET,
+        false /* dense */,
+        is_fp32_dest_acc_en>(output_address, output_format, TEST_FACE_R_DIM, num_faces, 0 /* tile_dst_rt_offset */);
 }
 
 void run_kernel(RUNTIME_PARAMETERS params)
