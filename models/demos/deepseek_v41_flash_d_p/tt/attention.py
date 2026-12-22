@@ -3002,12 +3002,21 @@ class TtWindowAttention:
         bw, depth, rt = mm.gmm_knobs(oa.shape, wshape)  # (MB.9: GMM160 under MM_TUNED160=on)
         # DSV41_RFP_WO_ROWS=1: a group's rows over every grid row it can take (rel7's TP layers: 1 group of the SP block's rows on
         # one grid row = 11 cores otherwise), the weight half on the writer RISC; the same output bits. DSV41_RFP_WO_BW: its K block
-        rs = gmm_max_row_split(oa.shape, self.mesh, grid) if os.environ.get("DSV41_RFP_WO_ROWS") == "1" else 1
+        rows_on = os.environ.get("DSV41_RFP_WO_ROWS") == "1"
+        rs = gmm_max_row_split(oa.shape, self.mesh, grid) if rows_on else 1
         if rs > 1 and os.environ.get("DSV41_RFP_WO_BW"):
             bw = int(os.environ["DSV41_RFP_WO_BW"])
         use_gmm = True
+        # (DSV41_RFP_WO_ROWS: at most DSV41_RFP_WO_STOCK_MAX rows (256: the 1024 lane) the TP layers take the stock zero-head concat + 2D matmul,
+        # faster there than the row split (37 vs 51 us a call, one chip) and the same output bits)
         if (
-            self.ext is not None
+            rows_on
+            and self.ext is not None
+            and int(oa.shape[-2]) <= int(os.environ.get("DSV41_RFP_WO_STOCK_MAX", "256"))
+        ):
+            use_gmm = False
+        if (
+            use_gmm and self.ext is not None
         ):  # pone Ph3 (DENSE_SRC=rel7): M = the SP block -> fit the CBs into the L1 the allocator leaves
             fit = _tp_gmm_fit(self.mesh, oa, self.wo_a, ydt, grid, bw, depth, rs)
             use_gmm = fit is not None
