@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared format-agnostic safetensors I/O, staging, dtype casting, and agreement-signature helpers.
+"""Shared format-agnostic safetensors I/O, staging, and dtype-casting helpers.
 
 Reused by ``ttml.formats.hf`` and ``ttml.formats.peft`` (and future external format packages) so neither reaches into
 another format package's private modules.
@@ -10,7 +10,6 @@ another format package's private modules.
 
 from __future__ import annotations
 
-import dataclasses
 import json
 import os
 import shutil
@@ -28,14 +27,12 @@ import ttnn
 
 from ttml.common.utils import (
     BF16_DTYPE,
-    STORED_FLOAT_DTYPES,
+    FLOAT_INPUT_DTYPES,
     finite_range,
     native_dtype,
     range_fits_dtype,
     validate_names,
 )
-
-from ._spec import AddOffset, CustomTransform, RopePermute, TensorTransform, Transpose, WeightRule
 
 FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
     {
@@ -44,18 +41,12 @@ FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
         "F16": np.dtype(np.float16),
     }
 )
-SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = MappingProxyType({dt: tag for tag, dt in FLOAT_DTYPES.items()})
-EXPORT_DTYPES: frozenset[np.dtype] = frozenset(FLOAT_DTYPES.values())
+_SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = MappingProxyType({dt: tag for tag, dt in FLOAT_DTYPES.items()})
 
 
 def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
     """Validate *values* as a non-mapping iterable of non-empty ``str`` items (rejecting ``str``/``bytes``/``memoryview``/``Mapping``)."""
     return validate_names(values, source=source, item_desc=item_desc, reject_non_seq=True)
-
-
-def reject_json_constant(token: str, *, filename: str = "config.json") -> Any:
-    """``json.loads(..., parse_constant=...)`` hook rejecting non-standard ``NaN``/``Infinity`` tokens."""
-    raise ValueError(f"{filename} contains non-standard JSON constant {token!r}")
 
 
 def check_rank_zero(caller: str) -> None:
@@ -84,8 +75,8 @@ def export_dtype(
             resolved = np.dtype(dtype)
         except TypeError:
             resolved = None
-        if resolved not in EXPORT_DTYPES:
-            names = ", ".join(sorted(item.name for item in EXPORT_DTYPES))
+        if resolved not in FLOAT_INPUT_DTYPES:
+            names = ", ".join(sorted(item.name for item in FLOAT_INPUT_DTYPES))
             raise ValueError(f"dtype must be one of {names}; the loaders read those back. Got {dtype!r}")
         return resolved
     if len(stored) == 1:
@@ -100,32 +91,25 @@ def export_dtype(
     raise ValueError(f"{what} are stored as {names}; pass dtype to write them as one dtype")
 
 
-def cast_for_export(
-    name: str,
-    value: np.ndarray,
-    target: np.dtype,
-    *,
-    finite_range_fn: Callable[..., tuple[Any, Any]] | None = None,
-) -> np.ndarray:
+def cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:
     """Cast *value* to *target*, refusing non-real dtypes and narrowing casts that overflow finite values."""
     native = native_dtype(value.dtype)
-    is_float = native in EXPORT_DTYPES or np.issubdtype(native, np.floating)
+    is_float = native in FLOAT_INPUT_DTYPES or np.issubdtype(native, np.floating)
     is_int = native.kind in ("i", "u")
     if not (is_float or is_int):
         raise ValueError(f"{name}: cannot export {value.dtype} tensor as {target}")
     if value.dtype == target:
         return value
-    range_fn = finite_range if finite_range_fn is None else finite_range_fn
     # float16 finite range (<= 65504) fits completely inside bfloat16 (<= 3.39e38), so it cannot overflow.
     can_overflow = not (np.can_cast(native, target, "safe") or (native == np.float16 and target == BF16_DTYPE))
     if value.size > 0 and can_overflow:
         with np.errstate(over="ignore", invalid="ignore"):
             if is_float and native.itemsize == 2:
-                lo, hi = range_fn(value, widen_f32=True)
+                lo, hi = finite_range(value, widen_f32=True)
             else:
                 lo, hi = value.min(), value.max()
                 if is_float and not (np.isfinite(lo) and np.isfinite(hi)):
-                    lo, hi = range_fn(value, widen_f32=False)
+                    lo, hi = finite_range(value, widen_f32=False)
             if lo is not None and not range_fits_dtype(lo, hi, target):
                 raise ValueError(f"{name}: converting {value.dtype} tensor to {target} overflows to non-finite values")
     with np.errstate(over="ignore", invalid="ignore"):
@@ -148,7 +132,7 @@ def save_safetensors_streaming(
     offset = 0
     for name, raw in tensors.items():
         native = native_dtype(raw.dtype)
-        tag = SAFETENSORS_DTYPE_TAGS.get(native)
+        tag = _SAFETENSORS_DTYPE_TAGS.get(native)
         if tag is None:
             raise ValueError(f"{name}: unsupported safetensors dtype {raw.dtype}")
         end = offset + raw.nbytes
@@ -202,13 +186,13 @@ def validate_out_dir(out_path: Path) -> Path:
     return resolved
 
 
-def choose_staging_parent(resolved_out: Path, *, stat_fn: Callable[[Any], Any] = os.stat) -> Path:
+def _choose_staging_parent(resolved_out: Path) -> Path:
     """Prefer a sibling directory on the same filesystem so a hard kill never pollutes *out_dir*, falling back to
     staging inside *out_dir* when *out_dir* is a mountpoint on another filesystem or its parent is not writable."""
     parent = resolved_out.parent
     if resolved_out.is_dir():
         try:
-            same_fs = stat_fn(resolved_out).st_dev == stat_fn(parent).st_dev
+            same_fs = os.stat(resolved_out).st_dev == os.stat(parent).st_dev
         except OSError:
             same_fs = False
         if not same_fs or not os.access(parent, os.W_OK | os.X_OK):
@@ -225,13 +209,10 @@ def staged_install(
     label: str = "export",
     stale: Sequence[Path] = (),
     warn_stacklevel: int = 3,
-    replace_fn: Callable[[Any, Any], None] = os.replace,
-    rmtree_fn: Callable[..., None] = shutil.rmtree,
-    stat_fn: Callable[[Any], Any] = os.stat,
 ) -> Path:
     """Run *stage_fn(staging_path)* into a temporary directory on the same filesystem, then atomically replace files
     in *resolved_out* with rollback on error and cleanup of any newly created parent directories."""
-    staging_parent = choose_staging_parent(resolved_out, stat_fn=stat_fn)
+    staging_parent = _choose_staging_parent(resolved_out)
     created_parents: list[Path] = []
     probe = staging_parent
     while not probe.exists():
@@ -263,22 +244,22 @@ def staged_install(
                 if target.exists() or target.is_symlink():
                     backup = backup_path / staged_file.name
                     backed_up.append((backup, target))
-                    replace_fn(target, backup)
+                    os.replace(target, backup)
                 else:
                     installed.append(target)
-                replace_fn(staged_file, target)
+                os.replace(staged_file, target)
             for path in stale:
                 if path.name not in new_names and (path.exists() or path.is_symlink()):
                     backup = backup_path / path.name
                     backed_up.append((backup, path))
-                    replace_fn(path, backup)
+                    os.replace(path, backup)
         except BaseException as install_err:
             try:
                 for target in reversed(installed):
                     target.unlink(missing_ok=True)
                 for backup, target in reversed(backed_up):
                     if backup.exists() or backup.is_symlink():
-                        replace_fn(backup, target)
+                        os.replace(backup, target)
             except BaseException as restore_err:
                 keep_staging = True
                 msg = (
@@ -296,7 +277,7 @@ def staged_install(
     except BaseException:
         if staging_path is not None and not keep_staging:
             path_to_clean, staging_path = staging_path, None
-            rmtree_fn(path_to_clean, ignore_errors=True)
+            shutil.rmtree(path_to_clean, ignore_errors=True)
         for parent in created_parents:
             try:
                 parent.rmdir()
@@ -308,7 +289,7 @@ def staged_install(
     finally:
         if staging_path is not None and not keep_staging:
             try:
-                rmtree_fn(staging_path)
+                shutil.rmtree(staging_path)
             except OSError as err:
                 # On NFS, a reader holding a replaced shard open causes `.backup` unlink to leave `.nfs...`
                 # files; the new export is already installed, so warn instead of failing the completed export.
@@ -318,49 +299,3 @@ def staged_install(
                     stacklevel=warn_stacklevel,
                 )
     return out_path if out_path.is_dir() else resolved_out
-
-
-# ---------------------------------------------------------------------------
-# Process-stable multi-rank agreement signatures for declarative WeightRules
-# ---------------------------------------------------------------------------
-
-
-def _fn_sig(fn: Any) -> Any:
-    if fn is None:
-        return None
-    return (
-        getattr(fn, "__module__", None),
-        getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
-        type(fn).__qualname__,
-    )
-
-
-_BUILTIN_TRANSFORMS = (Transpose, RopePermute, AddOffset)
-
-
-def transform_sig(tr: TensorTransform) -> Any:
-    """Process-stable signature for rank agreement; post-placement CRC32 backstops custom transform behavior."""
-    if type(tr) in _BUILTIN_TRANSFORMS:
-        return (
-            type(tr).__qualname__,
-            [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
-        )
-    if isinstance(tr, CustomTransform):
-        return (
-            type(tr).__qualname__,
-            _fn_sig(tr.to_ttml),
-            _fn_sig(tr.to_target),
-            _fn_sig(tr.shape_to_ttml),
-            _fn_sig(tr.shape_to_target),
-        )
-    return (type(tr).__module__, type(tr).__qualname__)
-
-
-def rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
-    """Process-stable, JSON-serializable agreement signature for a :class:`WeightRule`."""
-    return (
-        rule.ttml.combine,
-        [(r.name, r.shape, [transform_sig(tr) for tr in r.transforms]) for r in rule.ttml.tensors],
-        rule.target.combine,
-        [(r.name, r.shape, [transform_sig(tr) for tr in r.transforms]) for r in rule.target.tensors],
-    )

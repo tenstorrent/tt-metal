@@ -210,8 +210,8 @@ def assert_params_unchanged(model, before: dict[str, np.ndarray]) -> None:
         assert np.array_equal(model.parameters()[name].to_numpy(ttnn.DataType.FLOAT32), expected), name
 
 
-def ttml_causal_logits(model, ids: np.ndarray, seq_len: int, vocab: int) -> np.ndarray:
-    """Run a single-device TTML eval forward pass and return ``(seq_len, vocab)`` float32 logits."""
+def ttml_causal_logits(model, ids: np.ndarray, seq_len: int, vocab: int, *, composer=None) -> np.ndarray:
+    """Run a TTML eval forward pass and return ``(seq_len, vocab)`` float32 logits (gathering via *composer* on a mesh)."""
     model.eval()
     tokens = ttml.autograd.Tensor.from_numpy(
         ids.astype(np.uint32).reshape(1, 1, 1, seq_len),
@@ -219,6 +219,11 @@ def ttml_causal_logits(model, ids: np.ndarray, seq_len: int, vocab: int) -> np.n
         ttnn.DataType.UINT32,
     )
     logits = model(tokens, build_causal_mask(seq_len, device=True))
-    got = logits.to_numpy(ttnn.DataType.FLOAT32).reshape(seq_len, -1)[:, :vocab]
+    raw = (
+        logits.to_numpy(ttnn.DataType.FLOAT32, composer=composer)
+        if composer is not None
+        else logits.to_numpy(ttnn.DataType.FLOAT32)
+    )
+    got = raw.reshape(seq_len, -1)[:, :vocab]
     ttml.autograd.AutoContext.get_instance().reset_graph()
     return got

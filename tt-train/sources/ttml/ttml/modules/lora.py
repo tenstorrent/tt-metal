@@ -13,6 +13,7 @@ import numpy as np
 import ttnn
 import ttml
 
+from ttml.common.utils import NON_SEQ_ITERABLES, validate_positive_int
 from ttml.parallel import mark_partial, partial_axes
 
 from .linear import (
@@ -48,17 +49,10 @@ class LoraBlocks:
     adapted: tuple[bool, ...]
 
     def __post_init__(self) -> None:
-        if isinstance(self.rows, (str, bytes, bytearray, memoryview)) or not isinstance(self.rows, Sequence):
+        if isinstance(self.rows, NON_SEQ_ITERABLES) or not isinstance(self.rows, Sequence):
             raise TypeError(f"LoraBlocks rows must be a sequence of positive ints, got {type(self.rows).__name__}")
-        rows: list[int] = []
-        for r in self.rows:
-            if isinstance(r, (bool, np.bool_)) or not isinstance(r, (int, np.integer)):
-                raise TypeError(f"LoraBlocks rows must be positive ints, got {type(r).__name__}")
-            val = int(r)
-            if val <= 0:
-                raise ValueError(f"LoraBlocks rows must be positive ints, got {val}")
-            rows.append(val)
-        if isinstance(self.adapted, (str, bytes, bytearray, memoryview)) or not isinstance(self.adapted, Sequence):
+        rows = [validate_positive_int(r, what="LoraBlocks rows") for r in self.rows]
+        if isinstance(self.adapted, NON_SEQ_ITERABLES) or not isinstance(self.adapted, Sequence):
             raise TypeError(f"LoraBlocks adapted must be a sequence of bools, got {type(self.adapted).__name__}")
         adapted: list[bool] = []
         for a in self.adapted:
@@ -171,72 +165,11 @@ def _block_constants(blocks: LoraBlocks, rank: int, shared: dict | None) -> tupl
     return constants[key]
 
 
-def _block_diagonal_compute_config(tensor):
-    """HiFi4 + fp32 dest accumulation so block-diagonal expansion/slot-sum never truncates bf16 mantissa bits."""
-    return ttnn.init_device_compute_kernel_config(
-        tensor.device().arch(),
-        math_fidelity=ttnn.MathFidelity.HiFi4,
-        math_approx_mode=False,
-        fp32_dest_acc_en=True,
-        packer_l1_acc=False,
-    )
-
-
-def _apply_block_diagonal(val, expand, mask):
-    """Expand and mask a ``ttnn.Tensor`` ``lora_B`` without pinning the unmasked expansion."""
-    if expand is None:
-        return ttnn.multiply(val, mask)
-    expanded = ttnn.linear(
-        val,
-        expand,
-        bias=None,
-        transpose_a=False,
-        transpose_b=True,
-        compute_kernel_config=_block_diagonal_compute_config(val),
-    )
-    out = ttnn.multiply(expanded, mask)
-    expanded.deallocate(force=True)
-    return out
-
-
-class _BlockDiagonal(ttml.autograd.Function):
-    """Lay ``lora_B`` (``[out, r]``) out block-diagonally (``[out, n*r]``) without pinning the unmasked expansion."""
-
-    @staticmethod
-    def forward(ctx, lora_B, expand, mask):
-        ctx.expand = expand
-        ctx.mask = mask
-        return _apply_block_diagonal(lora_B.get_value(), expand, mask)
-
-    @staticmethod
-    def backward(ctx, grad_output):
-        if not ctx.needs_input_grad[0]:
-            return None
-        masked = ttnn.multiply(grad_output, ctx.mask)
-        if ctx.expand is None:
-            return masked
-        grad_B = ttnn.matmul(
-            masked,
-            ctx.expand,
-            transpose_a=False,
-            transpose_b=False,
-            compute_kernel_config=_block_diagonal_compute_config(masked),
-        )
-        masked.deallocate(force=True)
-        return grad_B
-
-
 def _validate_lora_blocks(blocks: LoraBlocks, out_features: int) -> None:
     if not isinstance(blocks, LoraBlocks):
         raise TypeError(f"blocks must be a LoraBlocks or None, got {type(blocks).__name__}")
     if sum(blocks.rows) != out_features:
         raise ValueError(f"LoraBlocks of {sum(blocks.rows)} rows for a layer of {out_features}")
-
-
-def _effective_lora_B(lora_B_tensor, blocks: LoraBlocks | None, constants: tuple | None):
-    if blocks is None:
-        return lora_B_tensor
-    return _block_diagonal(lora_B_tensor, constants)
 
 
 def _block_diagonal(lora_B, constants: tuple | None):
@@ -245,10 +178,11 @@ def _block_diagonal(lora_B, constants: tuple | None):
     if constants is None:
         return lora_B
     expand, mask = constants
-    grad_enabled = ttml.autograd.AutoContext.get_instance().get_gradient_mode() == ttml.autograd.GradMode.ENABLED
-    if not grad_enabled or not lora_B.get_requires_grad():
-        return ttml.autograd.create_tensor(_apply_block_diagonal(lora_B.get_value(), expand, mask), requires_grad=False)
-    return _BlockDiagonal.apply(lora_B, expand, mask)
+    mask_t = ttml.autograd.create_tensor(mask, requires_grad=False)
+    if expand is None:
+        return ttml.ops.binary.mul(lora_B, mask_t)
+    expand_t = ttml.autograd.create_tensor(expand, requires_grad=False)
+    return ttml.ops.binary.mul(ttml.ops.linear.linear(lora_B, expand_t, None), mask_t)
 
 
 def lora_b_layout(base_weight: Parameter) -> dict:
@@ -331,7 +265,7 @@ class LoraLinear(AbstractModuleBase):
         return base + lora_update * self.scaling
 
     def _lora_B(self):
-        return _effective_lora_B(self.lora_B.tensor, self.blocks, self._block_constants)
+        return _block_diagonal(self.lora_B.tensor, self._block_constants)
 
 
 class LoraColumnParallelLinear(AbstractModuleBase):
@@ -415,7 +349,7 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         if self.get_run_mode() == RunMode.TRAIN and self.dropout_prob > 0.0:
             lora_input = ttml.ops.dropout.dropout(x, self.dropout_prob)
         h = ttml.ops.linear.linear(lora_input, self.lora_A.tensor, None)
-        lora_B = _effective_lora_B(self.lora_B.tensor, self.blocks, self._block_constants)
+        lora_B = _block_diagonal(self.lora_B.tensor, self._block_constants)
         lora_update = ttml.ops.linear.linear(h, lora_B, None)
         if self.gather_output:
             lora_update = gather_features(lora_update, self.cluster_axis)
@@ -508,9 +442,7 @@ class LoraModel(AbstractModuleBase):
             )
 
         # Validate config patterns and target_blocks before freezing any base parameter.
-        if isinstance(config.target_modules, (str, bytes, bytearray, memoryview, Mapping)) or not isinstance(
-            config.target_modules, Iterable
-        ):
+        if isinstance(config.target_modules, NON_SEQ_ITERABLES) or not isinstance(config.target_modules, Iterable):
             raise TypeError(
                 f"target_modules must be an iterable of regex strings, got {type(config.target_modules).__name__}"
             )

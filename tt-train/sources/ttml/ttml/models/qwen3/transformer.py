@@ -63,7 +63,7 @@ class Qwen3MLP(AbstractModuleBase):
 
     def forward(self, x):
         projections = (self.gate_proj, self.up_proj, self.down_proj)
-        if all(type(p) is LinearLayer for p in projections):
+        if all(type(p) is LinearLayer and getattr(p, "_fsdp_state", None) is None for p in projections):
             # The fused op reads the weights directly, so it is used only while no projection is wrapped.
             return ttml.ops.swiglu.swiglu(
                 x,

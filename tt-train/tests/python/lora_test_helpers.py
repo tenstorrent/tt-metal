@@ -2,13 +2,63 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""Shared float32 NumPy references and block-diagonal masks for LoRA tests."""
+"""Shared float32 NumPy references, block-diagonal masks, and adapter test helpers for LoRA/PEFT tests."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
 
 import numpy as np
+
+# Passing BF16 SwiGLU+LoRA forward/backward relative L2 errors measure ~0.01-0.03 on small shapes; 0.06 bounds BF16
+# accumulation noise while catching skipped LoRA adapters or wrong matmul/SiLU wiring (>0.25).
+SWIGLU_LORA_MAX_REL_L2 = 0.06
+
+
+def grad_to_numpy(tensor) -> np.ndarray:
+    """Read a TTML autograd tensor's 2-D gradient as a float32 NumPy array."""
+    import ttml
+    import ttnn
+
+    return ttml.autograd.Tensor(tensor.get_grad(), False).to_numpy(ttnn.DataType.FLOAT32)[0, 0]
+
+
+def randomize_adapters(model, layers, seed: int) -> dict[str, np.ndarray]:
+    """Fill every LoRA layer's A and B with non-zero random weights (keeping unadapted B rows zero) and return the
+    placed canonical arrays."""
+    import ttml.distributed_checkpointing as dcp
+
+    rng = np.random.default_rng(seed)
+    names = [n for layer in layers for n in (layer.a, layer.b)]
+    current = dict(dcp.canonical_parameters(model, names=names))
+    arrays: dict[str, np.ndarray] = {}
+    for layer in layers:
+        arrays[layer.a] = rng.standard_normal(current[layer.a].shape).astype(np.float32) * 0.1
+        b_new = rng.standard_normal(current[layer.b].shape).astype(np.float32) * 0.05
+        start = 0
+        for ref, has_adapter in zip(layer.rule.target.tensors, layer.adapted, strict=True):
+            if not has_adapter:
+                b_new[..., start : start + ref.shape[0], :] = 0.0
+            start += ref.shape[0]
+        arrays[layer.b] = b_new
+    dcp.assign_canonical(model, arrays)
+    return dict(dcp.canonical_parameters(model, names=names))
+
+
+def assert_same_adapter_dir(expected_dir, got_dir) -> None:
+    """Assert two PEFT adapter directories hold bit-identical safetensors weights and identical adapter_config.json."""
+    from safetensors.numpy import load_file
+
+    from ttml.formats.peft import ADAPTER_CONFIG_NAME, ADAPTER_WEIGHTS_NAME
+
+    expected = load_file(str(expected_dir / ADAPTER_WEIGHTS_NAME))
+    got = load_file(str(got_dir / ADAPTER_WEIGHTS_NAME))
+    assert sorted(got) == sorted(expected)
+    for key in expected:
+        np.testing.assert_array_equal(got[key], expected[key], err_msg=key)
+    assert (got_dir / ADAPTER_CONFIG_NAME).read_text(encoding="utf-8") == (
+        expected_dir / ADAPTER_CONFIG_NAME
+    ).read_text(encoding="utf-8")
 
 
 def block_diagonal_mask(

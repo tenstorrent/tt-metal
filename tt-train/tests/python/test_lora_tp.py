@@ -19,7 +19,7 @@ import pytest
 
 import ttml
 import ttnn
-from lora_test_helpers import block_diagonal_mask, lora_linear_reference_grads, swiglu_lora_reference
+from lora_test_helpers import block_diagonal_mask, lora_linear_reference_grads
 from ttml.modules import AbstractModuleBase, ColumnParallelLinear, LoraBlocks, LoraConfig, LoraModel, RowParallelLinear
 from ttml.modules.lora import LoraColumnParallelLinear, LoraRowParallelLinear
 from tp_block import assert_identical_across_devices, device_slices, make_adamw, train_step
@@ -112,8 +112,6 @@ def test_column_parallel_grads_match_reference(tp_mesh, gather_output):
     _assert_close(_gathered(layer.lora_B.tensor.get_grad(), 2), ref_dB, "lora_B grad")
     _assert_close(_replicated(x.get_grad(), "input grad"), ref_dx, "input grad")
 
-    ttml.autograd.AutoContext.get_instance().reset_graph()
-
 
 def test_row_parallel_grads_match_reference(tp_mesh):
     base = RowParallelLinear(DIM, DIM, has_bias=False)
@@ -135,8 +133,6 @@ def test_row_parallel_grads_match_reference(tp_mesh):
     _assert_close(_gathered(layer.lora_A.tensor.get_grad(), 3), ref_dA, "lora_A grad")
     _assert_close(_replicated(layer.lora_B.tensor.get_grad(), "lora_B grad"), ref_dB, "lora_B grad")
     _assert_close(_gathered(x.get_grad(), 3), ref_dx, "input grad")
-
-    ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
 def test_column_parallel_lora_A_stays_replicated_over_steps(tp_mesh):
@@ -240,64 +236,3 @@ def test_column_parallel_adapters_per_projection_need_the_declared_segments(tp_m
                 target_blocks={r"out_proj": LoraBlocks((32, 32), (True, False))},
             ),
         )
-
-
-def test_deepseek_mlp_tp_lora_forward_backward_and_partial_forward_guard(tp_mesh, expect_error):
-    """Under TP, wrapped ``DeepSeekMLP`` matches a float32 NumPy SwiGLU+LoRA reference (forward & backward), keeps
-    replicated grads identical across TP ranks, and refuses ``partial_forward``."""
-    from ttml.models.deepseek.transformer import DeepSeekMLP
-
-    inter_dim = 2 * DIM
-    rank = 8
-    mlp = DeepSeekMLP(DIM, inter_dim, tp_axis_name="tp")
-    lora = LoraModel(mlp, LoraConfig(rank=rank, alpha=2.0 * rank, target_modules=[r"w1", r"w3", r"w2"]))
-    rng = np.random.default_rng(19)
-    for proj, out_dim, shard_dim in ((mlp.w1, inter_dim, 2), (mlp.w3, inter_dim, 2), (mlp.w2, DIM, None)):
-        b_init = rng.uniform(-0.3, 0.3, (1, 1, out_dim, rank)).astype(np.float32)
-        proj.lora_B.tensor.set_value(_tensor(b_init, shard_dim).get_value())
-
-    x = _tensor(rng.standard_normal((1, 1, SEQ, DIM)).astype(np.float32))
-    x.set_requires_grad(True)
-
-    with expect_error(NotImplementedError, "partial_forward"):
-        mlp.partial_forward(x)
-
-    out = lora(x)
-    loss, G = _weighted_mean(out, shard_dim=None)
-    loss.backward(False)
-    ttml.sync_gradients(lora.parameters())
-
-    # Float32 NumPy reference from the BF16 values actually on device.
-    x_ref = _replicated(x.get_value(NATIVE), "input")
-    w1, a1, b1 = (
-        _gathered(mlp.w1.weight.tensor.get_value(NATIVE), 2),
-        _replicated(mlp.w1.lora_A.tensor.get_value(NATIVE), "w1.lora_A"),
-        _gathered(mlp.w1.lora_B.tensor.get_value(NATIVE), 2),
-    )
-    w3, a3, b3 = (
-        _gathered(mlp.w3.weight.tensor.get_value(NATIVE), 2),
-        _replicated(mlp.w3.lora_A.tensor.get_value(NATIVE), "w3.lora_A"),
-        _gathered(mlp.w3.lora_B.tensor.get_value(NATIVE), 2),
-    )
-    w2, a2, b2 = (
-        _gathered(mlp.w2.weight.tensor.get_value(NATIVE), 3),
-        _gathered(mlp.w2.lora_A.tensor.get_value(NATIVE), 3),
-        _replicated(mlp.w2.lora_B.tensor.get_value(NATIVE), "w2.lora_B"),
-    )
-    ref_out, (ref_dA1, ref_dB1), (ref_dA3, ref_dB3), (ref_dA2, ref_dB2), ref_dx = swiglu_lora_reference(
-        x_ref, w1, a1, b1, w3, a3, b3, w2, a2, b2, G / (SEQ * DIM), mlp.w1.scaling
-    )
-
-    for got, ref, what in (
-        (_replicated(out.get_value(NATIVE), "output"), ref_out, "output"),
-        (_replicated(mlp.w1.lora_A.tensor.get_grad(), "w1.lora_A grad"), ref_dA1, "w1.lora_A grad"),
-        (_gathered(mlp.w1.lora_B.tensor.get_grad(), 2), ref_dB1, "w1.lora_B grad"),
-        (_replicated(mlp.w3.lora_A.tensor.get_grad(), "w3.lora_A grad"), ref_dA3, "w3.lora_A grad"),
-        (_gathered(mlp.w3.lora_B.tensor.get_grad(), 2), ref_dB3, "w3.lora_B grad"),
-        (_gathered(mlp.w2.lora_A.tensor.get_grad(), 3), ref_dA2, "w2.lora_A grad"),
-        (_replicated(mlp.w2.lora_B.tensor.get_grad(), "w2.lora_B grad"), ref_dB2, "w2.lora_B grad"),
-        (_replicated(x.get_grad(), "input grad"), ref_dx, "input grad"),
-    ):
-        assert np.all(np.isfinite(got)), f"{what}: non-finite"
-        rel = np.linalg.norm(got - ref) / np.linalg.norm(ref)
-        assert rel < 0.06, f"{what}: relative L2 error {rel:.3f} exceeds 0.06"

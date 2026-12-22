@@ -2,7 +2,7 @@
 #
 # SPDX-License-Identifier: Apache-2.0
 
-"""LoRA adapters between ttml and HuggingFace PEFT (``adapter_config.json`` + ``adapter_model.safetensors``).
+"""LoRA adapters from ttml to HuggingFace PEFT (``adapter_config.json`` + ``adapter_model.safetensors``).
 
 Built on ``ttml.formats`` (:class:`~ttml.formats.FormatSpec` / :class:`~ttml.formats.WeightRule`) and
 ``ttml.distributed_checkpointing``'s public canonical API, with no private DCP or ``formats.hf`` imports.
@@ -15,7 +15,7 @@ adapts one such weight:
   (``[n*r, in]``) stacks their ``A_i``, and ``B`` (``[out, r]``) holds each ``B_i`` in its projection's rows (zero for
   unadapted projections).
 - Without, the layer has one adapter over all its rows: its projections share ``A``, which PEFT gives each of them a
-  copy of. Reading such an adapter back requires the copies to be equal.
+  copy of.
 
 ``B``'s rows are mapped by the same linear row transforms as the base weight, since
 ``M @ W_hf + s * B @ A == M @ (W_hf + s * M^-1 @ B @ A)``. Rules that map more than linear row blocks (1-D norms,
@@ -25,24 +25,18 @@ cannot hold a PEFT linear adapter.
 
 from __future__ import annotations
 
-from ._reader import load_peft
 from ._spec import (
     ADAPTER_CONFIG_NAME,
     ADAPTER_WEIGHTS_NAME,
     PEFT_PREFIX,
     LoraLayer,
-    _adapted_weight,
-    _check_config,
-    _lora_layers,
     adapter_config,
     lora_layers,
     lora_targets,
     lora_to_peft,
     peft_keys,
-    peft_to_lora,
-    with_peft_prefix,
 )
-from ._writer import _write_adapter, export_peft, export_peft_from_checkpoint
+from ._writer import export_peft
 
 __all__ = [
     "ADAPTER_CONFIG_NAME",
@@ -51,12 +45,8 @@ __all__ = [
     "PEFT_PREFIX",
     "adapter_config",
     "export_peft",
-    "export_peft_from_checkpoint",
-    "load_peft",
     "lora_layers",
     "lora_targets",
     "lora_to_peft",
     "peft_keys",
-    "peft_to_lora",
-    "with_peft_prefix",
 ]
