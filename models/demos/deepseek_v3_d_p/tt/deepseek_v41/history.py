@@ -99,6 +99,9 @@ class HistoryScratch:
         # preceding selection's routes, even within the same packed forward.
         self.planner.invalidate()
         plan = self.planner.plan(self.absolute, stripe_chunk=STRIPE_ROWS, max_rows=self.stride * 32)
+        # Keep the plan local through dispatch and window attachment. Its
+        # temporary tables must not survive into an earlier trace's replay.
+        self.planner.invalidate()
         # The active shard already contains this record's slot. ALL needs no
         # prefix/rest split, so there is no chunk start to freeze at capture.
         self.planner.dispatch(

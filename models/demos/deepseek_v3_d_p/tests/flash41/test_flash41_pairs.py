@@ -107,8 +107,18 @@ def _check_pair_history(mesh, cache, dispatch):
             cache.scratch.dispatch(meta, logits, ranked, compact_ids, 2)
         return logits
 
+    def reference_scores(prefix):
+        keys = torch.zeros((1, 1, score_width, 128), dtype=torch.bfloat16)
+        keys[0, 0, : len(prefix)] = prefix
+        full = ttnn.to_layout(ttnn.from_torch(keys, device=mesh), ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
+        return ttnn.experimental.indexer_score_dsa(q, full, weights, chunk_start_idx=cache.capacity)
+
     for _ in range(2):
         run()
+    # The eager reference also populates the device program cache. Warm it
+    # before capturing so those persistent buffers cannot alias the trace.
+    expected = torch.zeros((2, 32 * cache.stride, 512), dtype=torch.bfloat16)
+    select_pairs(meta, reference_scores(expected[0, :0, :128]), positions, control, 2)
     poison = ttnn.from_torch(
         torch.full((1, 1, 32 * cache.stride, 512), -336, dtype=torch.bfloat16),
         mesh_mapper=ttnn.ReplicateTensorToMesh(mesh),
@@ -119,7 +129,6 @@ def _check_pair_history(mesh, cache, dispatch):
         traced = run()
         trace.end_capture()
         assert trace.num_segments == (3 if cache.scratch.overlap else 1)
-        expected = torch.zeros((2, 32 * cache.stride, 512), dtype=torch.bfloat16)
         plan = (
             (0, 0, 5120),
             (1, 0, 2536),
@@ -160,10 +169,7 @@ def _check_pair_history(mesh, cache, dispatch):
             # The former replicated path uses a trailing guard to keep every
             # real pair visible to the downstream selector. Q is repeated across
             # chips, so one reference shard covers every live score.
-            keys = torch.zeros((1, 1, score_width, 128), dtype=torch.bfloat16)
-            keys[0, 0, : cap // 2] = expected[slot, : cap // 2, :128]
-            full = ttnn.to_layout(ttnn.from_torch(keys, device=mesh), ttnn.TILE_LAYOUT, dtype=ttnn.bfloat4_b)
-            ref = ttnn.experimental.indexer_score_dsa(q, full, weights, chunk_start_idx=cache.capacity)
+            ref = reference_scores(expected[slot, : cap // 2, :128])
             select_pairs(meta, ref, positions, control, 2)
             want = read_shards(control).long()
             live_pair = (want >= 2 * DEPTH) & (want != 2**32 - 1)
@@ -194,6 +200,10 @@ def _check_pair_history(mesh, cache, dispatch):
                 reference = ttnn.to_torch(ttnn.get_device_tensors(ref)[0]).reshape(160, -1)[:, : cap // 2]
                 visible = torch.arange(cap // 2) < (p + 1) // 2
                 assert torch.equal(actual, reference.repeat(32, 1).masked_fill(~visible, -torch.inf))
+                del eager
+            # Eager checks allocate after capture. Release their device
+            # tensors before the next replay reuses the temporary space.
+            del ref
             col = torch.arange(640)
             count = (p + 1).clamp(max=128)
             pair = col - count
