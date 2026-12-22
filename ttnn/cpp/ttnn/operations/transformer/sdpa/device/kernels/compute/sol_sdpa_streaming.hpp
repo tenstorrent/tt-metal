@@ -1172,8 +1172,8 @@ void sol_process_pooled_chunk(
         uint8_t ap_slots[kMaxResidentSlots];
         uint8_t ap_W[kMaxResidentSlots];
         uint16_t ap_off[kMaxResidentSlots];
-        uint8_t ap_run_cols[kMaxResidentSlots];
-        uint8_t ap_run_ws[kMaxResidentSlots];
+        uint8_t ap_run_cols[kMaxResidentSlots * kMaxExactBlocks];
+        uint8_t ap_run_ws[kMaxResidentSlots * kMaxExactBlocks];
         uint8_t ap_n_runs[kMaxResidentSlots];
         uint32_t n_ap = 0;
 
@@ -1200,8 +1200,8 @@ void sol_process_pooled_chunk(
             ap_slots[n_ap] = static_cast<uint8_t>(g);
             ap_W[n_ap] = static_cast<uint8_t>(active_t);
             ap_off[n_ap] = static_cast<uint16_t>(g * Sq_chunk_t * active_t);
-            ap_run_cols[n_ap] = 0;
-            ap_run_ws[n_ap] = static_cast<uint8_t>(active_t);
+            ap_run_cols[n_ap * kMaxExactBlocks] = 0;
+            ap_run_ws[n_ap * kMaxExactBlocks] = static_cast<uint8_t>(active_t);
             ap_n_runs[n_ap] = 1;
             ++n_ap;
         }
@@ -1216,7 +1216,7 @@ void sol_process_pooled_chunk(
             Sq_chunk_t,
             DHt,
             scale_fp32,
-            1u,
+            kMaxExactBlocks,
             cb_v_in,
             cb_qkt_im,
             cb_identity_scale_in,
