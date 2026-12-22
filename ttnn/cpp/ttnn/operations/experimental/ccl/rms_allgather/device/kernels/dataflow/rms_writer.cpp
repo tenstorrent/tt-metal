@@ -54,7 +54,9 @@ void kernel_main() {
     DataflowBuffer cb_to_allgather_writer_obj(dfb::to_allgather);
     DataflowBuffer cb_signaling(dfb::signaling);
     DataflowBuffer cb_gamma_obj(dfb::gamma);
+#ifdef ALL_GATHER_CORE
     DataflowBuffer cb_eps_obj(dfb::eps);
+#endif
     DataflowBuffer cb_in_2_obj(dfb::scaler);
 #ifndef SKIP_WRITE_BACK
     DataflowBuffer cb_out_obj(dfb::out);
@@ -95,10 +97,9 @@ void kernel_main() {
     const uint32_t storage_core_start_offset = get_arg(args::storage_core_start_offset);
 #endif
 
-    const uint32_t eps = get_arg(args::eps);
-    generate_bcast_col_scalar(cb_eps_obj, eps);
-    // Start the all gather part: only on the sender core
+    // Start the all gather part: only on the sender core, which also publishes eps for its compute
 #ifdef ALL_GATHER_CORE
+    generate_bcast_col_scalar(cb_eps_obj, get_arg(args::eps));
     {
         GlobalSemaphore out_ready_sem(global_sem::out_ready);
         const uint32_t out_ready_sem_wait_value = get_arg(args::out_ready_sem_wait_value);

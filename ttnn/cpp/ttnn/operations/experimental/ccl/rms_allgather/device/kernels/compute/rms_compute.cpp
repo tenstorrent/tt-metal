@@ -51,9 +51,9 @@ void kernel_main() {
     constexpr uint32_t cb_stats = dfb::stats;  // Input Stats Tensor
     constexpr uint32_t cb_var = dfb::var;
     constexpr uint32_t cb_stats_reduced = dfb::stats_reduced;
+    constexpr uint32_t cb_eps = dfb::eps;
 #endif
     constexpr uint32_t cb_xmm = dfb::in0;  // Input Tensor
-    constexpr uint32_t cb_eps = dfb::eps;
     constexpr uint32_t post_cb_scaler_global = dfb::post_scaler_global;
     constexpr uint32_t cb_im = dfb::im;
     constexpr uint32_t cb_gamma = dfb::gamma;
@@ -277,4 +277,10 @@ void kernel_main() {
         cb_im_obj,
         cb_gamma_obj,
         cb_outgamma_obj);
+#ifdef SKIP_WRITE_BACK
+    // No reshard writer: this kernel is the output DFB's only consumer. The DFB is the output shard, so popping
+    // keeps the data.
+    cb_outgamma_obj.wait_front(num_tiles_per_block);
+    cb_outgamma_obj.pop_front(num_tiles_per_block);
+#endif
 }

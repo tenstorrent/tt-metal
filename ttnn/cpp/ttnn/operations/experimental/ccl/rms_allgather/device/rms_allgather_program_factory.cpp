@@ -680,7 +680,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_rms_allgath
         bind_dfb(SCALER, m2::DFBEndpointType::PRODUCER);
         bind_dfb(SCALER_GLOBAL, m2::DFBEndpointType::PRODUCER);
         bind_dfb(POST_SCALER_GLOBAL, m2::DFBEndpointType::PRODUCER);
-        bind_dfb(EPS, m2::DFBEndpointType::PRODUCER);
         bind_dfb(GAMMA, m2::DFBEndpointType::PRODUCER);
         bind_dfb(SIGNALING, m2::DFBEndpointType::PRODUCER);
         bind_dfb(TO_ALLGATHER, m2::DFBEndpointType::CONSUMER);
@@ -698,6 +697,8 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_rms_allgath
         }
         if (is_sender) {
             kernel.compiler_options.defines.emplace("ALL_GATHER_CORE", "1");
+            // Only the sender's compute reads eps.
+            bind_dfb(EPS, m2::DFBEndpointType::PRODUCER);
             kernel.tensor_bindings.push_back(
                 m2::TensorBinding{.tensor_parameter_name = STATS_T, .accessor_name = "stats"});
             kernel.global_semaphore_bindings.push_back(
@@ -783,7 +784,6 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_rms_allgath
         bind_dfb(SCALER, m2::DFBEndpointType::CONSUMER);
         bind_dfb(SCALER_GLOBAL, m2::DFBEndpointType::CONSUMER);
         bind_dfb(POST_SCALER_GLOBAL, m2::DFBEndpointType::CONSUMER);
-        bind_dfb(EPS, m2::DFBEndpointType::CONSUMER);
         bind_dfb(GAMMA, m2::DFBEndpointType::CONSUMER);
         bind_dfb(SIGNALING, m2::DFBEndpointType::CONSUMER);
         bind_dfb(TO_ALLGATHER, m2::DFBEndpointType::PRODUCER);
@@ -800,12 +800,14 @@ ttnn::device_operation::MeshWorkloadArtifacts::PerCoordProgram build_rms_allgath
             bind_self_loop(UPDATED_RESIDUAL);
         }
         if (skip_write_back) {
+            kernel.compiler_options.defines.emplace("SKIP_WRITE_BACK", "1");
             bind_self_loop(OUT);
         } else {
             bind_dfb(OUT, m2::DFBEndpointType::PRODUCER);
         }
         if (is_sender) {
             kernel.compiler_options.defines.emplace("ALL_GATHER_CORE", "1");
+            bind_dfb(EPS, m2::DFBEndpointType::CONSUMER);
             bind_self_loop(VAR);
             bind_self_loop(STATS);
             bind_dfb(STATS_REDUCED, m2::DFBEndpointType::PRODUCER);
