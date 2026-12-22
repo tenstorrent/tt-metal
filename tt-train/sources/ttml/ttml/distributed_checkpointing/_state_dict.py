@@ -415,36 +415,30 @@ def check_canonical_fusion(key: str, transform: Transform, split: tuple[int, ...
         )
 
 
-def check_undeclared_fusion(live: LiveTensor, entry: Entry) -> None:
-    """Refuse to load a fused projection whose segments would be scrambled.
-
-    Under TP a fused weight's rows are in a per-shard order ([Q_0 K_0 V_0 Q_1 K_1 V_1 ...]) that only a
-    ``fused_segments`` declaration describes. Without one, on either side, the layout says nothing about that order,
-    and the planner copies rows as if they were canonical: right when both sides leave the same TP split undescribed
-    (the same TP size, both undeclared), scrambled otherwise. So for a weight whose name suggests a fused projection,
-    the TP split left undescribed must be the same at save (recorded in the index) and at load. A declared side and a
-    TP split of one leave nothing undescribed; FSDP's split never counts, since it splits rows already in canonical
-    order. Python layers declare ``fused_segments``."""
-    if not live.fused_name:
-        return
-    before = _undescribed_split(entry.transform, entry.tp_split)
-    after = _undescribed_split(live.info.transform, live.info.tp_split)
-    if before != after:
-        raise LayoutError(
-            f"{live.key}: its name suggests a fused projection whose per-shard segment order is not declared on both "
-            f"sides: the checkpoint leaves a TP split of {list(before)} per dim undescribed and the live model "
-            f"{list(after)}, so its segments would be scrambled. Declare fused_segments where the layer is built, "
-            f"or load at the TP size and with the declarations it was saved with"
-        )
-
-
 def check_fused_segments_match(live: LiveTensor, entry: Entry) -> None:
-    """Refuse to load a fused weight whose declared segments differ from the checkpoint's (see ``FusedSegments``).
+    """Refuse to load a fused weight whose rows would land under the wrong segment.
 
-    The planner maps rows through each side's own transform, so it would otherwise copy canonical rows ``[k; v]`` into
-    a weight that declares ``(v, k)`` without a word. Both sides must declare the same names, sizes and order on the
-    same dim, or neither side may declare any."""
+    When either side declares segments (``FusedSegments``), both must declare the same names, sizes and order on the
+    same dim: the planner maps rows through each side's own transform, so it would otherwise copy canonical rows
+    ``[k; v]`` into a weight that declares ``(v, k)`` without a word. When neither does, a weight whose name suggests a
+    fused projection must leave the same TP split undescribed at save (recorded in the index) and at load: under TP its
+    rows are in a per-shard order ([Q_0 K_0 V_0 Q_1 ...]) that nothing describes, and the planner copies them as they
+    are, which is right only when the two splits agree. FSDP's split never counts, since it splits rows already in
+    canonical order."""
     saved, wanted = entry.fused, live.info.fused
+    if saved is None and wanted is None:
+        if not live.fused_name:
+            return
+        before = _undescribed_split(entry.transform, entry.tp_split)
+        after = _undescribed_split(live.info.transform, live.info.tp_split)
+        if before != after:
+            raise LayoutError(
+                f"{live.key}: its name suggests a fused projection, but neither the checkpoint nor the live model "
+                f"declares its segments: the checkpoint leaves a TP split of {list(before)} per dim undescribed and the "
+                f"live model {list(after)}, so its segments would be scrambled. Declare fused_segments where the layer "
+                f"is built, or load at the TP size it was saved at"
+            )
+        return
     if saved == wanted:
         return
     if saved is None:

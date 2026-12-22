@@ -492,8 +492,8 @@ def test_undeclared_fused_weight_needs_same_row_order(tp_mesh, tmp_path, expect_
     declared = _Qkv(DIM, fused_segments=(("q", DIM), ("k", DIM // 2), ("v", DIM // 2)))
     with assert_shards_unchanged(declared.parameters()), expect_error(
         dcp.LayoutError,
-        r"qkv_linear/weight: its name suggests a fused projection .*\[1, 1, 2, 1\] per dim undescribed and the live "
-        r"model \[1, 1, 1, 1\]",
+        r"qkv_linear/weight: the live model declares the fused segments \[q 64, k 32, v 32\] on dim 2, but the "
+        r"checkpoint records none",
     ):
         dcp.load(path, model=declared)
 

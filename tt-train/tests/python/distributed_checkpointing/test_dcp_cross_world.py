@@ -188,13 +188,15 @@ def test_same_world_through_the_driver_matches_exactly(tmp_path, release_metal_e
 
 def test_stripped_fused_declarations_are_refused(tmp_path, release_metal_env, skip_if_host_too_small, mgd_path):
     """Without its fused_segments declarations a TP2 checkpoint holds its fused rows in TP2's per-shard order and its
-    index says nothing about it; loaded onto one device it would scramble Q, K and V, so the load refuses it."""
+    index says nothing about it; loaded onto one device, into a model that declares none either, it would scramble Q, K
+    and V, so the load refuses it."""
     skip_if_host_too_small((2,), "the stripped-declarations case")
     release_metal_env()
     save_world = _resolve(_world("1x2", "dp,tp", ("--tp", "--strip-fused"), "bh_1_2_line_line.textproto"), mgd_path)
     ckpt = str(tmp_path / "step_0000002")
     _run(["save", "--dir", ckpt, "--steps", "2", "--no-resume-step", *save_world], "save")
-    out = _run(["load", "--dir", ckpt, "--steps", "2", *_world("1x1", "dp,tp", (), None)], "load", False)
+    load_world = _world("1x1", "dp,tp", ("--strip-fused",), None)
+    out = _run(["load", "--dir", ckpt, "--steps", "2", *load_world], "load", False)
     assert "LayoutError" in out and "its name suggests a fused projection" in out, out.splitlines()[-8:]
 
 

@@ -251,8 +251,8 @@ cannot carry are declared where the layer is built:
 
 `save` checks every declaration against the tensor's label and refuses one that does not fit. A weight whose name
 suggests a fused projection but that declares nothing is saved with a warning, since its checkpoint reshards correctly
-only between equal TP sizes; `load` refuses it (`LayoutError`) when its TP split differs between the checkpoint and the
-live model, rather than load its rows scrambled.
+only between equal TP sizes; when the live model declares nothing either, `load` refuses it (`LayoutError`) if its TP
+split differs between the checkpoint and the live model, rather than load its rows scrambled.
 
 ### The checks cost nothing
 
@@ -262,10 +262,10 @@ Every check is on metadata, so none of them reads a tensor twice.
   per-device shape; a fused declaration agrees with the label. A fused dim split by two mesh axes, or a weight both
   fused and padded, is refused because no transform describes it.
 - **Load:** every shape and box in the index is checked as it is decoded; the saved chunks tile their global shape;
-  reads and fills tile every destination shard; every chunk read whole matches its recorded CRC32; a weight whose name
-  suggests a fused projection is refused when the TP split it leaves undescribed differs between the checkpoint and the
-  live model; a fused weight is refused unless the live model declares the segments the checkpoint records (names,
-  sizes and order); each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology
+  reads and fills tile every destination shard; every chunk read whole matches its recorded CRC32; a fused weight is
+  refused unless the live model declares the segments the checkpoint records (names, sizes and order), and, when
+  neither declares any, a weight whose name suggests a fused projection is refused if its TP split differs between the
+  checkpoint and the live model; each restored tensor matches the live TensorSpec before `set_value`; and the live tensor's topology
   label is asserted unchanged afterwards, so a load cannot leave behind a label that the next save, which trusts labels,
   would turn into wrong boxes.
 
