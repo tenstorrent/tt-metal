@@ -735,7 +735,7 @@ def test_glm_prefill_block(
     # in-context in test_glm_prefill_transformer — a real-weight-gate x random-input artifact, not an
     # op/weight bug. On random weights the gate is non-degenerate and the block matches (~0.99). Forcing
     # random here keeps the MoE path exercised regardless of what the cache holds; real-weight MoE-gate
-    # coverage lives in test_glm_prefill_transformer and test_ttnn_moe. The dense case still loads real
+    # coverage lives in test_glm_prefill_transformer. The dense case still loads real
     # weights when the cache is complete.
     use_pretrained = False
     if effective_cache is not None:

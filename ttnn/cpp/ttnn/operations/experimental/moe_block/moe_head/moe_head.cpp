@@ -184,6 +184,9 @@ static const HeadFit& plan_head(
     std::optional<int64_t> l1_free,
     std::optional<int64_t> cb_floor,
     bool align_chunks) {
+    TT_FATAL(
+        !resources.config().sp_traffic_only,
+        "moe_head: MoEBlockConfig.sp_traffic_only - the head gathers x over the TP axis, which then has no ports");
     const int64_t free_l1 = moe_head_l1_free(resources, l1_free);
     const int64_t floor = moe_head_l1_detail::cb_floor_of(resources, cb_floor);
     const std::string name = (align_chunks ? "moe_head/aligned_plan/" : "moe_head/plan/") +
