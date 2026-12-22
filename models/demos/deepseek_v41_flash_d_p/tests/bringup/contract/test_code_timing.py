@@ -17,11 +17,10 @@ import pytest
 import ttnn
 from models.demos.common.bringup.testing.harness import mesh_parametrize
 from models.demos.common.bringup.testing.profile import cache_entries
+from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import caches as C
+from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import server_rules as R
+from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract.component_clock import PROBES, ComponentClock
 from models.demos.deepseek_v41_flash_d_p.tt.settings import settings
-
-from . import caches as C
-from . import server_rules as R
-from .component_clock import PROBES, ComponentClock
 
 
 def _agentic_ids():
@@ -121,6 +120,36 @@ def _continuous(mesh, runtime, kv, payloads, mode):
             ttnn.deallocate(tensor)
 
 
+def test_code_capacity(monkeypatch):
+    """Exercise the pytest import path and real adapter up to the model load without opening a device."""
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from models.demos.deepseek_v41_flash_d_p.tests.bringup.contract import component_clock as clock
+    from models.demos.deepseek_v41_flash_d_p.tt import model
+    from models.demos.deepseek_v41_flash_d_p.tt.runners import adapter
+
+    assert C.R is R and ComponentClock is clock.ComponentClock
+    assert settings is model.settings is clock.settings
+    assert model.history_gather is clock.history_gather
+    assert model.single_gather is clock.single_gather
+    monkeypatch.setattr(R, "MAX_SEQ", 204 * R.CHUNK)
+    mesh = SimpleNamespace(shape=(8, 4))
+
+    class LoadBoundary(Exception):
+        pass
+
+    with patch.dict(os.environ), patch.object(adapter, "load_model", side_effect=LoadBoundary) as load:
+        try:
+            C.build(mesh, C.served_prefix(), 2)
+        except LoadBoundary:
+            pass
+        load.assert_called_once()
+        assert load.call_args.args == (mesh, list(range(40)))
+        assert load.call_args.kwargs["max_seq"] == int(os.environ["PREFILL_MAX_SEQ_LEN"]) == 1044480
+        assert load.call_args.kwargs["chunk"] == 5120
+
+
 @mesh_parametrize
 def test_code_timing(mesh_device, monkeypatch, tmp_path):
     if mesh_device is None or "DS41_PROBE_RAW" not in os.environ:
@@ -130,6 +159,7 @@ def test_code_timing(mesh_device, monkeypatch, tmp_path):
     ids, provenance = _agentic_ids()
     assert (R.SP, R.TP, R.CHUNK, len(ids)) == (8, 4, 5120, 1076193)
     capacity = 204 * R.CHUNK
+    assert C.R is R
     monkeypatch.setattr(R, "MAX_SEQ", capacity)
     digest = hashlib.sha256(ids[:capacity].astype("<i4").tobytes()).hexdigest()
     assert digest == "2bb825f13d7fcea71abdeab14ab1181c82739be7a4c637620e9fe941bcac463d"
