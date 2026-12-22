@@ -24,7 +24,7 @@ def gather_projection(src, rows, width):
 class HistoryScratch:
     """One serial stage owns these buffers from the owner through its final attention reader."""
 
-    def __init__(self, storage):
+    def __init__(self, storage, *, two_level_cutover=None):
         mesh = storage.mesh
         self.capacity = storage.max_seq_len // 2
         self.stride = history_stride(self.capacity)
@@ -33,6 +33,20 @@ class HistoryScratch:
         self.key_shard = history_shard(mesh, 1, self.stride, 128)
         self.kv_gather = history_buffer(mesh, self.stride * 32, 512)
         self.kv = history_buffer(mesh, self.capacity, 512)
+        # topk_large_indices selects 2048 blocks of 32 pairs. Its maxima pass
+        # supports at most 2M keys. Unsupported widths keep the single-level path.
+        width = self.stride * 32
+        self.block_max = None
+        self.two_level_cutover = 0
+        if two_level_cutover is not None and 65536 < width <= 2097152:
+            self.block_max = ttnn.allocate_tensor_on_device(
+                ttnn.Shape([1, 1, 160, width // 32]),
+                ttnn.bfloat16,
+                ttnn.ROW_MAJOR_LAYOUT,
+                mesh,
+                ttnn.DRAM_MEMORY_CONFIG,
+            )
+            self.two_level_cutover = two_level_cutover
 
     def gather(self, metadata, shard, gathered, active):
         # The kernel writes max(committed pairs - one slab, 0) on every replay.
@@ -136,5 +150,9 @@ class PairSource:
         gathered = self.history.write(bfp4_round_trip(kv), keys, metadata)
         self.served.history(self.layer, metadata, self.history.active_kv, gathered)
         q, weights = self.query(latent, norm, rope)
-        scores = self.score(q, self.history.active_keys, weights, metadata)
-        select_pairs(metadata, scores, positions, self.selected, self.history.slots)
+        # The global committed pair count is at least the longest query prefix
+        # on any chip. With the same threshold, ranking never reads stale maxima.
+        scratch = self.history.scratch
+        selection = dict(block_max=scratch.block_max, two_level_cutover=scratch.two_level_cutover)
+        scores = self.score(q, self.history.active_keys, weights, metadata, **selection)
+        select_pairs(metadata, scores, positions, self.selected, self.history.slots, **selection)
