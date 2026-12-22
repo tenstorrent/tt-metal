@@ -45,10 +45,13 @@ runs:
           ""|major|minor|patch|none) ;;
           *) echo "::error::Invalid force-bump-type. Allowed values: empty, major, minor, patch, none."; exit 1 ;;
         esac
-        # Commit SHAs (hex), comma-separated, spaces allowed
-        case "$INPUT_IGNORE_COMMITS" in
-          *[!0-9a-fA-F,\ ]*) echo "::error::Invalid ignore-commits. Allowed: hex commit SHAs separated by commas."; exit 1 ;;
-        esac
+        # Empty, or commit SHAs (4 to 40 hex characters) separated by commas.
+        # Spaces around a comma are allowed. No empty entry, no other separator.
+        ignore_commits_re='^ *[0-9a-fA-F]{4,40}( *, *[0-9a-fA-F]{4,40})* *$'
+        if [[ -n "$INPUT_IGNORE_COMMITS" && ! "$INPUT_IGNORE_COMMITS" =~ $ignore_commits_re ]]; then
+          echo "::error::Invalid ignore-commits. Allowed: empty, or hex commit SHAs separated by commas."
+          exit 1
+        fi
 
     - name: Get latest semver tag
       id: get-latest-semver
