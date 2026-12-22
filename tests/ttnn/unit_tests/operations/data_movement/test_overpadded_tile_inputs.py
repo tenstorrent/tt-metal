@@ -92,6 +92,38 @@ def test_typecast_rejects_outer_padding(device, expect_error):
         ttnn.typecast(tensor, ttnn.float32)
 
 
+# Padding in the last two dimensions that only follows the logical tiles. The last case has more padded tiles than
+# the output's share of every DRAM bank, so copying them overwrites the next buffer.
+_TRAILING_PADDING = [
+    ([1, 1, 32, 32], [1, 1, 64, 32]),
+    ([1, 1, 32, 64], [1, 1, 64, 64]),
+    ([1, 1, 32, 32], [1, 1, 32, 64]),
+    ([1, 1, 32, 768], [1, 1, 32, 1536]),
+]
+
+
+@pytest.mark.parametrize("shape, padded_shape", _TRAILING_PADDING)
+def test_typecast_trailing_padding(device, shape, padded_shape):
+    values = (torch.arange(torch.Size(shape).numel()) % 127).reshape(shape).float()
+    tensor = _tile(device, values, padded_shape)
+    output = ttnn.from_torch(0 * values, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    # float32 so the guard cannot fit in a freed bfloat16 buffer and lands right after the output
+    guard = ttnn.from_torch(torch.full(shape, 3.0), dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    result = ttnn.typecast(tensor, ttnn.float32, output_tensor=output)
+    assert torch.equal(ttnn.to_torch(result), values)
+    assert torch.equal(ttnn.to_torch(guard).float(), torch.full(shape, 3.0))
+
+
+@pytest.mark.parametrize("shape, padded_shape", _TRAILING_PADDING[:3])
+def test_repeat_interleave_bfloat8_b_trailing_padding(device, shape, padded_shape):
+    values = (torch.arange(torch.Size(shape).numel()) % 127).reshape(shape).float()
+    tensor = ttnn.tilize_with_val_padding(
+        ttnn.from_torch(values, dtype=ttnn.bfloat16, device=device), padded_shape, 0.0, dtype=ttnn.bfloat8_b
+    )
+    result = ttnn.repeat_interleave(tensor, 2, 1)
+    assert torch.equal(ttnn.to_torch(result).float(), torch.repeat_interleave(values, 2, dim=1))
+
+
 @pytest.mark.parametrize("dims", [(2, 3), (0, 1)], ids=["WH", "CN"])
 def test_transpose_preserves_overpadded_input(device, dims):
     values = (torch.arange(2 * 3 * 32 * 64) % 127).reshape(2, 3, 32, 64).to(torch.bfloat16)

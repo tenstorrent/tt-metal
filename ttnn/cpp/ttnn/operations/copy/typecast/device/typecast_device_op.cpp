@@ -99,7 +99,8 @@ TypecastDeviceOperation::program_factory_t TypecastDeviceOperation::select_progr
 void TypecastDeviceOperation::validate_on_program_cache_miss(
     const TypecastParams& args, const TypecastInputs& tensor_args) {
     const auto& input_tensor = tensor_args.input;
-    ttnn::device_operation::detail::validate_no_overpadded_tile_input(input_tensor, "typecast");
+    ttnn::device_operation::detail::validate_no_overpadded_tile_input(
+        input_tensor, "typecast", /*allow_trailing_padding=*/true);
     const auto& preallocated_output_tensor = tensor_args.preallocated_output;
 
     auto out_memory_config = args.output_memory_config;

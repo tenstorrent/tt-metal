@@ -5,6 +5,7 @@
 #include "typecast_program_factory.hpp"
 #include "typecast_kernel_format.hpp"
 
+#include <algorithm>
 #include <string>
 
 #include <tt-metalium/utils/work_split.hpp>
@@ -95,8 +96,11 @@ ttnn::device_operation::ProgramArtifacts TypecastProgramFactory::create_program_
 
     const auto* device = input.device();
 
-    // Get number of pages (tiles for TILE layout, rows for ROW_MAJOR layout)
-    const uint32_t num_pages = input.mesh_buffer().num_pages();
+    // Get number of pages (tiles for TILE layout, rows for ROW_MAJOR layout). An interleaved TILE input can carry
+    // padding tiles after its logical ones, which do not fit in the output and are not copied.
+    const uint32_t num_pages = is_row_major || input.is_sharded()
+                                   ? input.mesh_buffer().num_pages()
+                                   : std::min(input.mesh_buffer().num_pages(), output.mesh_buffer().num_pages());
 
     // Each DFB entry holds one tile, because the compute kernel unpacks and packs whole tiles.
     // A ROW_MAJOR page can be shorter or longer than a tile, so it takes as many entries as it needs.
@@ -279,7 +283,8 @@ ttnn::device_operation::ProgramArtifacts TypecastSubgridProgramFactory::create_p
 
     const auto* device = input.device();
 
-    uint32_t ntiles = input.physical_volume() / tt::constants::TILE_HW;
+    // Padding tiles after the logical ones do not fit in the output and are not copied.
+    uint32_t ntiles = std::min(input.physical_volume(), output.physical_volume()) / tt::constants::TILE_HW;
     uint32_t ncores = sub_core_grids->num_cores();
 
     TT_FATAL(ncores != 0, "number of cores cannot be 0");
