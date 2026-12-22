@@ -279,6 +279,7 @@ def _build_custom_mm(
             test_name="sources/custom_mm_test.cpp",
             formats=formats,
             templates=[
+                LOOP_FACTOR(loop_factor),
                 CRK_TILE_DIMM(c_dimm=ct, r_dimm=1, k_dimm=kt),
                 calls if calls is not None else CUSTOM_MM_CALLS(),
                 CUSTOM_MM_PRESERVE_SRC_ZERO_FLAG(preserve_zero_flag),
@@ -296,7 +297,6 @@ def _build_custom_mm(
                     num_faces_B=in1_num_faces,
                 ),
                 IN_FACE_DIMS(in0_face_r_dim=M),
-                LOOP_FACTOR(loop_factor),
                 TILE_COUNT(ct * kt),
             ],
             variant_stimuli=CustomMMStimuliConfig(

@@ -2,7 +2,13 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 ///
+// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
+// writer_send_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
+// the consumers still on the legacy API. Until the last of them migrates and
+// this file is retired, changes here likely belong in the fork too.
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc.h"
+#include "api/dataflow/circular_buffer.h"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_connection_manager.hpp"
 #include "cpp/ttnn/operations/data_movement/common/kernels/common.hpp"
 #include "../common.hpp"
@@ -34,6 +40,9 @@ void kernel_main() {
     const uint32_t aligned_page_size_bytes = round_up(page_size_bytes, alignment);
 
     Noc noc;
+    CircularBuffer sender_cb(sender_cb_id);
+    CircularBuffer packet_header_cb(packet_header_cb_id);
+    CircularBuffer packet_cb(packet_cb_id);
 
     // reusing the last arg for fabric setup, therefore index overlaps.
     size_t conn_arg_idx = 9;
@@ -42,9 +51,9 @@ void kernel_main() {
         FabricConnectionManager::BuildFromArgsMode::BUILD_AND_OPEN_CONNECTION_START_ONLY>(conn_arg_idx);
 
     // set up packet header buffer
-    cb_reserve_back(packet_header_cb_id, 1);
-    uint32_t packet_header_addr = get_write_ptr(packet_header_cb_id);
-    cb_push_back(packet_header_cb_id, 1);
+    packet_header_cb.reserve_back(1);
+    uint32_t packet_header_addr = packet_header_cb.get_write_ptr();
+    packet_header_cb.push_back(1);
 
     auto* packet_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(packet_header_addr);
     fabric_set_unicast_route<false>((tt::tt_fabric::LowLatencyPacketHeader*)packet_header_ptr, dst_num_hops);
@@ -53,15 +62,16 @@ void kernel_main() {
     const auto dst_buffer = TensorAccessor(dst_buffer_args, receiver_base_address);
 
     // working memory to hold coalesced packet
-    cb_reserve_back(packet_cb_id, 1);
-    const uint32_t packet_base_addr = get_write_ptr(packet_cb_id);
-    cb_push_back(packet_cb_id, 1);
+    packet_cb.reserve_back(1);
+    const uint32_t packet_base_addr = packet_cb.get_write_ptr();
+    packet_cb.push_back(1);
 
     // initial packet size
     uint32_t curr_pages_per_packet = std::min(max_pages_per_packet, page_idx_end - page_idx_start);
     uint32_t packet_idx = page_idx_start / max_pages_per_packet;
 
     // wait for receiver to signal it is ready
+    // Device 2.0 migration: legacy primitive retained: receive_semaphore_addr is a GlobalSemaphore address.
     auto local_semaphore_ptr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(receive_semaphore_addr);
     noc_semaphore_wait(local_semaphore_ptr, 1);
     // clean up semaphore – needs to be done before the sender side semaphore increment if we're reusing the semaphore
@@ -73,13 +83,12 @@ void kernel_main() {
         tt::point_to_point::common::connection_direction_collection(dst_is_forward, fabric_connection);
 
     for (uint32_t page_idx = page_idx_start, packet_page_idx = 0; page_idx < page_idx_end; ++page_idx) {
-        cb_wait_front(sender_cb_id, 1);
-        const uint32_t src_page_base_addr = get_read_ptr(sender_cb_id);
+        sender_cb.wait_front(1);
+        const uint32_t src_page_base_addr = sender_cb.get_read_ptr();
         for (uint32_t page_segment_idx = 0; page_segment_idx < page_segments; ++page_segment_idx) {
             const uint32_t page_offset = page_segment_idx * payload_size_bytes;
             const uint32_t src_addr = src_page_base_addr + page_offset;
-            const uint32_t transfer_size_bytes =
-                std::min(page_size_bytes - page_offset, payload_size_bytes);
+            const uint32_t transfer_size_bytes = std::min(page_size_bytes - page_offset, payload_size_bytes);
 
             // copy page to packet buffer with offset
             const uint32_t packet_addr = packet_base_addr + packet_page_idx * aligned_page_size_bytes;
@@ -100,13 +109,15 @@ void kernel_main() {
                 ++packet_idx;
             }
         }
-        cb_pop_front(sender_cb_id, 1);
+        sender_cb.pop_front(1);
     }
 
-    cb_reserve_back(packet_header_cb_id, 1);
-    const uint32_t sem_header_addr = get_write_ptr(packet_header_cb_id);
-    cb_push_back(packet_header_cb_id, 1);
+    packet_header_cb.reserve_back(1);
+    const uint32_t sem_header_addr = packet_header_cb.get_write_ptr();
+    packet_header_cb.push_back(1);
 
+    // Device 2.0 migration: legacy primitive retained: precomposed uint64_t NoC address of a GlobalSemaphore, the
+    // target of the fabric atomic increment below.
     const uint64_t receive_sem_noc_addr = get_noc_addr(receive_semaphore_addr);
 
     auto* sem_header_ptr = reinterpret_cast<volatile PACKET_HEADER_TYPE*>(sem_header_addr);

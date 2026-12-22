@@ -5,6 +5,7 @@
 #include "tensor.hpp"
 
 #include "autograd/auto_context.hpp"
+#include "core/scoped.hpp"
 #include "core/tt_tensor_utils.hpp"
 #include "ttnn_fixed/trivial_ttnn_ops.hpp"
 
@@ -91,6 +92,8 @@ void Tensor::backward(bool retain_graph) {
     auto& graph_nodes = graph.get_graph_nodes();
     std::ranges::reverse(sorted_nodes);
     try_init_grad(/* init_ones */ true);
+    // Exception-safe; a backward started by a grad function nests inside this one.
+    auto backward_scope = core::Scoped([]() { ctx().enter_backward(); }, []() { ctx().exit_backward(); });
     for (const auto& node_id : sorted_nodes) {
         graph_nodes[node_id].grad_function();
         if (!retain_graph) {

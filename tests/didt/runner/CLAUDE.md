@@ -42,7 +42,7 @@ Read by the tests the runner launches, never imported by `runner/`:
 | A chip is never reported by number alone | `dev` is run-local; `bdf tray asic asic_id kmd` name hardware |
 | Missing data is omitted, never guessed | a wrong chip is worse than none |
 | `runner/` imports without ttnn | unit tests run anywhere, with `--noconftest` |
-| Nothing from `models/demos/...` | tests must not depend on a model demo |
+| Nothing from `models/demos/...` | tests must not depend on a model demo. One exception: `nd:mla-soak` runs the DeepSeek demo's own `test_mla.py` case, as gwdt did; the collect gate catches a renamed id first |
 | `status.json` written atomically after every change | a killed run still leaves valid JSON |
 | Commands run without a shell, and only `steps.PROGRAMS` (pytest, tt-smi) or a gtest under `build/test` | a config or test id is words, never a command line (Cycode) |
 
@@ -82,6 +82,7 @@ Read by the tests the runner launches, never imported by `runner/`:
 | `failed_checks checks pattern` | `nd_report` (`ND summary device N` line) |
 | `op core_count` | HANG: triage CSV `dump_running_operations.py` (`each_chip`: the chip's own CSV) |
 | `elements` | `core_sweep` |
+| `differs` | `mla_determinism`: what differed on that device (`eager runs`, `replays`, `traced vs eager`), from the test's `differ on chips [..] (device ids [..])` lines |
 | `cores[]` | up to 8, worst first: `x y`, `translated` if logged, then `failed_checks signature` or `elements` |
 
 ## Adding a screen
@@ -116,7 +117,8 @@ Read by the tests the runner launches, never imported by `runner/`:
 ## Fallbacks and step two
 
 - Today: daily `throttle` (`TT_MM_THROTTLE_PERF=5`), then `pin_core`; weekly and install `throttle` on a hang,
-  then `vf_sweep` on every pytest step; `throttle_hang` on `each_chip` steps.
+  then `vf_sweep` on every `nd_report` pytest step; `throttle_hang` on `each_chip` steps. `nd:mla-soak`
+  (`mla_determinism`) has none: no OpTestBase ND lines to sweep, and config validation refuses fallbacks on it.
 - `pin_core`: each failing device of the first attempt (hung, or with ND data) reruns alone via the step's `pin_id`
   with `DIDT_DEVICE_ID=<dev>`, at twice the iterations and at least the original attempt's loop time
   (`DIDT_MIN_LOOP_SECONDS`, honoured by `op_test_base.run_op_test`; read from the original log's iteration debug
