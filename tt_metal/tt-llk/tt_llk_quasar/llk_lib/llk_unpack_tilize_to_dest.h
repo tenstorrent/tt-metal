@@ -26,41 +26,10 @@ using namespace ckernel::trisc;
  */
 
 /**
- * @brief MOP for unpack-tilize into DEST: one UNPACR_TILIZE per tile, num_tiles tiles per run.
- *
- * The source Z counter steps one tile in L1 and the DEST Z counter one tile in DEST (DST_Z_STRIDE, see
- * @ref _llk_unpack_tilize_to_dest_init_), so a run lands its tiles at consecutive DEST tile indices. The last tile's
- * instruction resets the counters instead; every run sets them explicitly first.
- *
- * The loop length is the ckernel_template inner loop length; @ref ckernel_template::program_bank0_sw_cntl waits for the
- * previous MOP run before it writes the config. UNP_DEST is driven by UNPACKER0, so the descriptor is BFD_ID_UNP0.
- *
- * @param num_tiles: Tiles per MOP run
- */
-inline void _llk_unpack_tilize_to_dest_mop_config_(const std::uint32_t num_tiles)
-{
-    LLK_ASSERT(num_tiles >= 1 && num_tiles <= MOP_LOOP_LEN_MAX, "num_tiles must be 1 .. the MOP loop length limit");
-
-    constexpr std::uint32_t buf_desc_id = BFD_ID_UNP0;
-
-    constexpr std::uint32_t MOP_OUTER_LOOP = 1;
-    const std::uint32_t MOP_INNER_LOOP     = num_tiles;
-
-    const std::uint32_t unpack_tile_instrn = TT_OP_UNPACR_TILIZE(0, 0, 1 /*dst Z inc*/, 1 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
-    const std::uint32_t reset_cntr_instrn =
-        TT_OP_UNPACR_TILIZE(0, 1 /*Cntr_Reset_Mask*/, 0 /*dst Z inc*/, 0 /*src Z inc*/, p_unpacr::UNP_DEST, buf_desc_id, 0 /*no dvalid*/);
-
-    ckernel_template temp(MOP_OUTER_LOOP, MOP_INNER_LOOP, unpack_tile_instrn);
-    temp.set_last_outer_loop_instr(reset_cntr_instrn);
-    temp.program_bank0_sw_cntl(instrn_buffer);
-}
-
-/**
  * @brief Initializes the unpacker to unpack-tilize full 32x32 tiles straight into DEST.
  *
- * Programs the UNPACKER0 tilize strides; each @ref _llk_unpack_tilize_to_dest_ call programs its own MOP.
- * DST_Z_STRIDE is set so each DEST Z step advances by one tile. This init leaves the DEST bank tracking unchanged, so
- * it can run inside a tile loop.
+ * Programs the UNPACKER0 tilize strides. DST_Z_STRIDE is set so each DEST Z step advances by one tile. This init
+ * leaves the DEST bank tracking unchanged, so it can run inside a tile loop.
  * Call @ref _llk_unpack_dest_init_ once per program to reset the bank tracking.
  *
  * @param full_ct_dim: Tiles in a row of the row-major input tensor
@@ -128,17 +97,25 @@ inline void _llk_unpack_tilize_to_dest_set_counters_(const std::uint32_t l1_tile
  * @param l1_tile_idx: Column index of the first tile within the row set by @ref _llk_unpack_tilize_to_dest_set_src_offset_
  * @param dst_tile_idx: DEST tile index of the first tile, relative to the section base. dst_tile_idx + num_tiles must
  *        not exceed the section capacity (@ref get_dest_max_tiles). Pack reads the tiles back from the same indices.
- * @param num_tiles: Tiles to unpack, 1 .. the MOP loop length limit
+ * @param num_tiles: Tiles to unpack, at least 1
  * @note Call @ref _llk_unpack_tilize_to_dest_init_ before this function.
+ * @note Issues no MOP: one UNPACR_TILIZE per tile, each stepping the source and DEST Z counters by one tile, and the
+ *       last one resets the counters.
  * @note Leaves the UNP_A source and DEST face index at 0 on return. The run addresses L1 and DEST through them and
- *       the MOP steps the DEST one per tile, while the tile placers of the other unpack families set only TILE_SEL,
+ *       the Z counter steps the DEST one per tile, while the tile placers of the other unpack families set only TILE_SEL,
  *       so a leftover would shift their first tile, in this program or the next one on the core (tt-metal #62275).
  */
 inline void _llk_unpack_tilize_to_dest_(const std::uint32_t l1_tile_idx, const std::uint32_t dst_tile_idx, const std::uint32_t num_tiles)
 {
-    _llk_unpack_tilize_to_dest_mop_config_(num_tiles);
+    LLK_ASSERT(num_tiles >= 1, "num_tiles must be at least 1");
     _llk_unpack_tilize_to_dest_set_counters_(l1_tile_idx, dst_tile_idx);
-    ckernel_template::run_bank0_sw_cntl(instrn_buffer);
+    for (std::uint32_t tile = 1; tile < num_tiles; tile++)
+    {
+        TTI_UNPACR_TILIZE(
+            0 /*reserved*/, 0 /*Cntr_Reset_Mask*/, 1 /*dst Z inc*/, 1 /*src Z inc*/, p_unpacr::UNP_DEST, BFD_ID_UNP0, 0 /*no dvalid*/);
+    }
+    TTI_UNPACR_TILIZE(
+        0 /*reserved*/, 1 /*Cntr_Reset_Mask*/, 0 /*dst Z inc*/, 0 /*src Z inc*/, p_unpacr::UNP_DEST, BFD_ID_UNP0, 0 /*no dvalid*/);
     // Clear the face index the run addressed through (see the @note above).
     TTI_SET_SRC_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(p_set_inc_sel::FACE_SEL, p_unpacr::UNP_A, 0 /*Value*/);
