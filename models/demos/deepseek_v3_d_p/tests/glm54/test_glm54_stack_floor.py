@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from models.demos.deepseek_v3_d_p.reference.glm_5_3_config import GLM53Config
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import glm54_stack_reference
 from models.demos.deepseek_v3_d_p.reference.glm_5_4 import loop as loop_ref
 from models.demos.deepseek_v3_d_p.reference.glm_5_4.tests.helpers import (
@@ -42,7 +41,6 @@ from models.demos.deepseek_v3_d_p.tests.glm54.stack_floor import (
     step_names,
     teacher_forced,
 )
-from models.demos.deepseek_v3_d_p.tt.moe_impl import moe_block_enabled
 
 SEQ, CHUNK = 24, 8  # three chunks, window 4: the carry crosses chunk boundaries
 CHUNKS = [(s, s + CHUNK) for s in range(0, SEQ, CHUNK)]
@@ -256,7 +254,7 @@ def test_reference_cache_key_changes_with_every_input(cached_reference, tmp_path
     source.write_text("A = 2\n")
     sources_changed = stack_reference_key(CONFIG, weights, x, CHUNK) != before
     monkeypatch.undo()
-    monkeypatch.setenv("MOE_IMPL", "ttmoe" if moe_block_enabled(GLM53Config) else "block")
+    monkeypatch.setattr(stack_floor, "moe_block_enabled", lambda _: False)
     changed["MoE implementation"] = stack_reference_key(CONFIG, weights, x, CHUNK)
     assert sources_changed
     assert [name for name, k in changed.items() if k == key] == []
@@ -291,6 +289,7 @@ NOT_REFERENCE_SOURCES = (
     f"{_DSP}/utils/chunk_config.py",
     f"{_DSP}/utils/fast_cache_checker.py",
     f"{_DSP}/utils/kv_cache_utils.py",
+    f"{_DSP}/utils/kv_sharing.py",
     f"{_DSP}/utils/weight_cache_dump.py",
     f"{_DSP}/tests/glm54/accuracy.py",
     f"{_DSP}/tests/measure/__init__.py",

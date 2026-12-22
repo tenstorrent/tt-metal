@@ -151,7 +151,7 @@ ALWI void transpose_tile(uint32_t icb, uint32_t itile, uint32_t idst) {
               is_fp32_dest_acc_en,
               BroadcastType::NONE,
               UnpackToDestEn>(idst, icb)));
-        MATH((llk_math_transpose_dest(idst)));
+        MATH((llk_math_transpose_dest<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(idst)));
     } else {
         UNPACK((llk_unpack_A<BroadcastType::NONE, false /*acc_to_dest*/>(icb, itile)));
         MATH((llk_math_eltwise_unary_datacopy(idst, icb)));

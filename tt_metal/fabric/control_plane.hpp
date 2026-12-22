@@ -40,7 +40,7 @@ namespace umd {
 class ClusterDescriptor;
 class TTDevice;
 struct CoreCoord;
-}
+}  // namespace umd
 
 namespace llrt {
 class RunTimeOptions;
@@ -403,6 +403,7 @@ public:
         MeshId src_mesh_id, MeshId dst_mesh_id) const;
 
     // Getters
+    const tt_metal::FabricSettings& get_fabric_settings() const { return config_; }
     FabricConfig get_fabric_config() const { return config_.fabric_config; }
     FabricReliabilityMode get_fabric_reliability_mode() const { return config_.reliability_mode; }
     FabricTensixConfig get_fabric_tensix_config() const { return config_.fabric_tensix_config; }

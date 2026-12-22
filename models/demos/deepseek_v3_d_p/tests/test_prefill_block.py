@@ -32,7 +32,6 @@ from models.demos.deepseek_v3_d_p.reference.tt.moe.moe import load_moe_weights_f
 from models.demos.deepseek_v3_d_p.tests.conftest import find_local_model
 from models.demos.deepseek_v3_d_p.tests.fabric_profiles import (
     fabric2d_device_params,
-    moe_fabric_payload,
     torus_x_device_params,
     torus_xy_device_params,
 )
@@ -83,9 +82,6 @@ class PrefillBlockThresholds:
     kvpe_pe: float = 0.999
 
 
-DSV3_THRESHOLDS = PrefillBlockThresholds()
-KIMI_THRESHOLDS = PrefillBlockThresholds(moe_gate_host=0.950)
-
 # Determinism: every iteration must be bit-identical to the iter-0 baseline (strict).
 DETERMINISM_PCC_THRESHOLD = 1.0
 
@@ -118,11 +114,7 @@ def run_model(
     # The routing family this row drives must match the one the adapter declares; crossing
     # families applies a different affinity function with no error (see the assert).
     assert_gate_mode_matches_adapter(variant, gate_fallback_mode)
-    # Kimi parametrizes no `balanced` entry (only non_balanced); applying this skip would zero
-    # out its CI coverage. Mistral moved to test_prefill_block_chunked.py. Remove once the
-    # variant gains a balanced row: RotarySetup asserts indexed rope is incompatible with
-    # is_balanced (rope.py).
-    if (is_ci_env or is_ci_v2_env) and not is_balanced and variant.name != "kimi_k2_7":
+    if (is_ci_env or is_ci_v2_env) and not is_balanced:
         pytest.skip("Skip non_balanced variant in CI — runnable locally for non_balanced-mode validation")
 
     # host_gate_all is a local testing aid for sub-256-expert configs (e.g. the 4x4 sub-torus,
@@ -637,7 +629,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
             (8, 4),
             # (GLM-5.3's MoE is the MoE block - tt/moe_impl.py: the payload the runner opens with)
             torus_xy_device_params(
-                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
                 l1_small_size=GLM53Config.L1_SMALL_SIZE,
             ),
@@ -651,7 +643,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
         pytest.param(
             (4, 4),
             torus_x_device_params(
-                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
                 l1_small_size=GLM53Config.L1_SMALL_SIZE,
             ),
@@ -665,7 +657,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
         pytest.param(
             (2, 4),
             fabric2d_device_params(
-                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             ),
             1,
@@ -676,7 +668,7 @@ def _glm_pretrained_weights(config, model_dir, layer_idx, is_moe):
         pytest.param(
             (4, 4),
             torus_xy_device_params(
-                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, moe_fabric_payload(GLM53Config)),
+                fabric_payload_size=moe_block_fabric_payload_size(GLM53Config, GLM53Config.FABRIC_PAYLOAD_SIZE),
                 worker_l1_size=ttnn._ttnn.device.DEFAULT_WORKER_L1_SIZE,
             ),
             2,
@@ -743,7 +735,7 @@ def test_glm_prefill_block(
     # in-context in test_glm_prefill_transformer — a real-weight-gate x random-input artifact, not an
     # op/weight bug. On random weights the gate is non-degenerate and the block matches (~0.99). Forcing
     # random here keeps the MoE path exercised regardless of what the cache holds; real-weight MoE-gate
-    # coverage lives in test_glm_prefill_transformer and test_ttnn_moe. The dense case still loads real
+    # coverage lives in test_glm_prefill_transformer. The dense case still loads real
     # weights when the cache is complete.
     use_pretrained = False
     if effective_cache is not None:
