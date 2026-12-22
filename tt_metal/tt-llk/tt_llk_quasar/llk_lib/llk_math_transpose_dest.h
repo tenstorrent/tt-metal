@@ -276,8 +276,10 @@ inline void _llk_math_transpose_dest_mop_config_()
  * @tparam TRANSPOSE_OF_FACES: Set to true to transpose the faces of the tile, not only to transpose within the faces
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @note @ref _llk_math_transpose_dest_ runs the configured transpose with matching template args.
- * @note Most modes configure the bank0 MOP here. The 4-row 32-bit faces-Yes mode only records the replay buffer, and the 8-row 16-bit and 32-bit faces-No
- * modes record nothing; @ref _llk_math_transpose_dest_ with the same template args issues the transpose from the RISC in these.
+ * @note The bank0 MOP is programmed here in the 4-row 16-bit modes, the 4-row 32-bit faces-No mode and the 8-row 32-bit faces-Yes mode. The 4-row 32-bit
+ * faces-Yes mode only records the replay buffer.
+ * @note On the 8-row arch both 16-bit modes, faces Yes and faces No, skip the MOP: this records nothing and programs no MOP, and
+ * @ref _llk_math_transpose_dest_ with the same template args issues their moves from the RISC. The 8-row 32-bit faces-No mode does the same.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
 inline void _llk_math_transpose_dest_init_()
@@ -296,8 +298,8 @@ inline void _llk_math_transpose_dest_init_()
  * @tparam EN_32BIT_DEST: Set to true if the destination register is in 32-bit mode
  * @param tile_idx: Tile index into the destination register
  * @note Call @ref _llk_math_transpose_dest_init_ with the same template args before this function.
- * @note Runs the bank0 MOP that init programmed, except in the modes whose init programs no MOP (the 8-row 16-bit and 32-bit faces-No transposes and the
- *       4-row 32-bit faces-Yes transpose): then this function issues the moves itself.
+ * @note Runs the bank0 MOP that init programmed, except in the modes whose init programs no MOP: both 8-row 16-bit modes (faces Yes and faces No), the
+ *       8-row 32-bit faces-No mode and the 4-row 32-bit faces-Yes mode. In those this function issues the moves from the RISC and runs no MOP.
  * @note On the unpack thread, @ref _llk_unpack_set_srcB_dummy_valid_ (T0) must set a dummy SrcB dvalid, since the MOVD2B reads here stall on SrcB validity.
  */
 template <bool TRANSPOSE_OF_FACES, bool EN_32BIT_DEST>
