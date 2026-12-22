@@ -129,6 +129,27 @@ sfpi_inline sfpi::vFloat _round_even_(sfpi::vFloat v) {
     return v;
 }
 
+// _round_even_ on two rows at once. Each multiply-add step of one row is followed by the same step of the other
+// row, so no step waits a cycle for the result of the step in front of it.
+sfpi_inline void _round_even_pair_(sfpi::vFloat& v0, sfpi::vFloat& v1) {
+    sfpi::vFloat tmp0 = sfpi::setsgn(v0, 0);
+    sfpi::vFloat tmp1 = sfpi::setsgn(v1, 0);
+    tmp0 += 0x1.p23f;
+    tmp1 += 0x1.p23f;
+    tmp0 += -0x1.p23f;
+    tmp1 += -0x1.p23f;
+    {
+        sfpi::vInt exp = sfpi::exexp(v0);
+        v_if(exp < 23) { v0 = sfpi::copysgn(tmp0, v0); }
+        v_endif;
+    }
+    {
+        sfpi::vInt exp = sfpi::exexp(v1);
+        v_if(exp < 23) { v1 = sfpi::copysgn(tmp1, v1); }
+        v_endif;
+    }
+}
+
 template <bool APPROXIMATE, int ITERATIONS = 8>
 void _calculate_round_(const int decimals) {
     const auto exp10i = [](int n) {
@@ -148,11 +169,24 @@ void _calculate_round_(const int decimals) {
     const sfpi::vFloat coeff = exp10i(decimals);
     const sfpi::vFloat inverse = exp10i(-decimals);
 
-    for (int d = 0; d < ITERATIONS; ++d) {
+    // Two rows per iteration, the steps of the two rows alternating; the stores step Dest through ADDR_MOD_6, so
+    // there is no INCRWC.
+    for (int d = 0; d + 1 < ITERATIONS; d += 2) {
+        sfpi::vFloat v0 = sfpi::dst_reg[0];
+        sfpi::vFloat v1 = sfpi::dst_reg[1];
+        v0 = v0 * coeff;
+        v1 = v1 * coeff;
+        _round_even_pair_(v0, v1);
+        v0 = inverse * v0;
+        v1 = inverse * v1;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = v0;
+        // The store above has moved Dest to the second row of the pair.
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = v1;
+    }
+    if constexpr (ITERATIONS % 2 != 0) {
         sfpi::vFloat v = sfpi::dst_reg[0];
         sfpi::vFloat result = inverse * _round_even_(v * coeff);
-        sfpi::dst_reg[0] = result;
-        sfpi::dst_reg++;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = result;
     }
 }
 
