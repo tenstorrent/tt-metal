@@ -72,10 +72,8 @@ constexpr uint32_t num_total_cores = get_compile_time_arg_val(9);
 constexpr uint32_t SHARED_SLOT_U32 = get_compile_time_arg_val(10);
 // Arch-specific NOC L1 write alignment expressed in uint32s
 // (= tt::tt_metal::hal::get_l1_alignment() / 4). 4 on WH/BH today, 2 or 8
-// on other parts. Used for per-core plan write padding so boundaries land
-// on L1-aligned addresses.
+// on other parts.
 constexpr uint32_t L1_ALIGN_U32 = get_compile_time_arg_val(11);
-constexpr uint32_t L1_ALIGN_U32_MASK = L1_ALIGN_U32 - 1U;
 // Globally-constant values previously passed as RT args, now baked in as CT.
 constexpr uint32_t lead_core_x = get_compile_time_arg_val(12);
 constexpr uint32_t lead_core_y = get_compile_time_arg_val(13);
@@ -129,13 +127,20 @@ constexpr uint32_t SC_ROW_STRIDE_U16 = sc_aligned_page / sizeof(uint16_t);  // b
 // SHARED_SLOT_U32 uint32s (multiple of 16B) to keep adjacent cores' writes
 // from overlapping and to meet the NOC L1 write address alignment.
 
-// Cursor alignment for per-core writes: must satisfy 16 B alignment for ALL
-// three side tensors written per active row (uint32 plan, bf16 grouped_scores,
-// uint16 k_slot). uint32 needs L1_ALIGN_U32 = 4 element-units; uint16/bf16
-// need L1_ALIGN_U32 * 2 = 8. Use the larger so a single cursor advances all
-// three writes in lock-step.
-constexpr uint32_t CURSOR_ALIGN = L1_ALIGN_U32 * 2U;
-constexpr uint32_t CURSOR_ALIGN_MASK = CURSOR_ALIGN - 1U;
+// A core's rows of an expert start wherever the previous core's rows end, so a table write may start anywhere
+// inside a 16 B word of DRAM, and a NoC write from L1 to DRAM needs its source at the same offset inside the word.
+// So the entries a core stages for rows r, r + 1, ... of an expert sit at indices r % STAGE_PERIOD,
+// r % STAGE_PERIOD + 1, ... of the expert's staging chunk: STAGE_PERIOD entries are one word of the two 2-byte
+// tables (bf16 grouped_scores, uint16 k_slot) and two words of uint32 plan.
+constexpr uint32_t STAGE_PERIOD = L1_ALIGN_U32 * 2U;
+constexpr uint32_t STAGE_PERIOD_MASK = STAGE_PERIOD - 1U;
+static_assert(
+    STAGE_PERIOD * sizeof(uint16_t) == NOC_DRAM_WRITE_ALIGNMENT_BYTES,
+    "STAGE_PERIOD 2-byte entries must be one word of a NoC write to DRAM");
+static_assert(
+    (STAGE_PERIOD & STAGE_PERIOD_MASK) == 0U && PLAN_CHUNK % STAGE_PERIOD == 0U,
+    "a staging chunk must hold a whole number of periods");
+static_assert(32U % NOC_DRAM_WRITE_ALIGNMENT_BYTES == 0U, "the staging chunks start at multiples of 32 B");
 
 void kernel_main() {
     // ---- Runtime args (only per-core + buffer addrs; everything globally
@@ -295,32 +300,22 @@ void kernel_main() {
             noc_semaphore_wait(phase1_sem, num_total_cores - 1U);
         }
 
-        // Reduce: counts[e] = sum over cores of shared_local_counts[c][e]
-        for (uint32_t e = 0; e < e_local; ++e) {
-            uint32_t total = 0;
-            for (uint32_t c = 0; c < num_total_cores; ++c) {
-                total += shared_local_counts[c * SHARED_SLOT_U32 + e];
-            }
-            counts[e] = total;
-        }
-
-        // per_core_start[c][e] = offsets[e] + sum_{c' < c} round_up(local_counts[c'][e], CURSOR_ALIGN)
-        // Padding local_counts up to a CURSOR_ALIGN-multiple ensures each core's
-        // cursor lands on a 16 B boundary for ALL three side tensors written
-        // per active row (uint32 plan, bf16 grouped_scores, uint16 k_slot) —
-        // CURSOR_ALIGN = L1_ALIGN_BYTES / sizeof(uint16_t) = 8 entries on WH/BH.
-        // Also compute padded expert total for offsets.
+        // per_core_start[c][e] = offsets[e] + sum_{c' < c} local_counts[c'][e]: a core's rows of an expert follow
+        // the previous core's rows directly, so an expert's rows are packed from the start of its slot in token
+        // order. counts[e] is the expert's total. Only the slot's end is rounded, to 32 rows (a tile of grouped).
         offsets[0] = 0;
         for (uint32_t e = 0; e < e_local; ++e) {
-            uint32_t running = offsets[e];
+            const uint32_t slot_start = offsets[e];
+            uint32_t running = slot_start;
             for (uint32_t c = 0; c < num_total_cores; ++c) {
                 shared_per_core_start[c * SHARED_SLOT_U32 + e] = running;
-                uint32_t padded = round_up(shared_local_counts[c * SHARED_SLOT_U32 + e], CURSOR_ALIGN);
-                running += padded;
+                running += shared_local_counts[c * SHARED_SLOT_U32 + e];
             }
-            // offsets[e+1] rounded up to 32-row (tile alignment for grouped)
+            counts[e] = running - slot_start;
             offsets[e + 1U] = round_up(running, 32U);
         }
+        // The buffers hold t_cap rows: enough when the local expert ids are all different.
+        ASSERT(offsets[e_local] <= t_cap);
 
         // Pre-fill plan / grouped_scores / k_slot DRAM. Build larger plan and
         // k-slot stamps in the existing per-expert staging buffers by seeding
@@ -410,11 +405,29 @@ void kernel_main() {
         for (uint32_t e = 0; e < e_local; ++e) cursors[e] = plan_stage[e];
     }
 
-    for (uint32_t e = 0; e < e_local; ++e) fill[e] = 0;
+    // fill[e] is the index in expert e's staging chunk where the next entry goes (see STAGE_PERIOD).
+    for (uint32_t e = 0; e < e_local; ++e) fill[e] = cursors[e] & STAGE_PERIOD_MASK;
 
     uint64_t plan_base_noc = plan_addrgen.get_noc_addr(0);
     uint64_t gs_base_noc = gs_addrgen.get_noc_addr(0);
     uint64_t ks_base_noc = ks_addrgen.get_noc_addr(0);
+    // Writes expert e's staged entries to their rows of the three tables: exactly these entries, so the neighbouring
+    // cores' rows in the same DRAM words stay as they are. With nothing staged it writes nothing: a NoC write of 0
+    // bytes is not allowed.
+    auto write_staged = [&](uint32_t e) {
+        const uint32_t row = cursors[e];
+        const uint32_t first = row & STAGE_PERIOD_MASK;
+        const uint32_t n = fill[e] - first;
+        if (n == 0U) {
+            return;
+        }
+        const uint32_t src = e * PLAN_CHUNK + first;
+        noc_async_write((uint32_t)(plan_stage + src), plan_base_noc + row * sizeof(uint32_t), n * sizeof(uint32_t));
+        noc_async_write((uint32_t)(gs_stage + src), gs_base_noc + row * sizeof(uint16_t), n * sizeof(uint16_t));
+        noc_async_write((uint32_t)(ks_stage + src), ks_base_noc + row * sizeof(uint16_t), n * sizeof(uint16_t));
+        cursors[e] = row + n;
+        fill[e] = (row + n) & STAGE_PERIOD_MASK;
+    };
     if (my_slice_size > 0U) {
         for (uint32_t block_start = my_slice_start; block_start < my_slice_end; block_start += block_rows) {
             uint32_t block_end = block_start + block_rows;
@@ -442,21 +455,10 @@ void kernel_main() {
                             ks_stage[slot] = static_cast<uint16_t>(ki);
                             fill[e]++;
                             if (fill[e] == PLAN_CHUNK) {
-                                noc_async_write(
-                                    (uint32_t)(plan_stage + e * PLAN_CHUNK),
-                                    plan_base_noc + cursors[e] * sizeof(uint32_t),
-                                    PLAN_CHUNK * sizeof(uint32_t));
-                                noc_async_write(
-                                    (uint32_t)(gs_stage + e * PLAN_CHUNK),
-                                    gs_base_noc + cursors[e] * sizeof(uint16_t),
-                                    PLAN_CHUNK * sizeof(uint16_t));
-                                noc_async_write(
-                                    (uint32_t)(ks_stage + e * PLAN_CHUNK),
-                                    ks_base_noc + cursors[e] * sizeof(uint16_t),
-                                    PLAN_CHUNK * sizeof(uint16_t));
+                                write_staged(e);
+                                // The NIU reads the staged entries when it sends them, so they must be out
+                                // before the chunk is staged again.
                                 noc_async_write_barrier();
-                                cursors[e] += PLAN_CHUNK;
-                                fill[e] = 0;
                             }
                             break;
                         }
@@ -467,40 +469,10 @@ void kernel_main() {
         }
     }
 
-    // Tail flush — runs on every core in parallel. Each core's slice ends
-    // exactly on per_core_start[c+1][e] (tail n_aligned == round_up to
-    // CURSOR_ALIGN), so there's no spillover into core c+1's range and no
-    // serialisation required. After flushing, each non-lead core increments
-    // lead's phase3_sem; lead waits for (N-1) increments before broadcasting
-    // plan_ready. CURSOR_ALIGN is the max element-count alignment across the
-    // three tensors (plan/grouped_scores/k_slot) — see CURSOR_ALIGN definition.
+    // Tail: what is still staged, on every core in parallel. The empty rows that end a slot keep the marks of the
+    // lead's pre-fill.
     for (uint32_t e = 0; e < e_local; ++e) {
-        if (fill[e] > 0) {
-            uint32_t n = fill[e];
-            uint32_t n_aligned = (n + CURSOR_ALIGN_MASK) & ~CURSOR_ALIGN_MASK;
-            for (uint32_t i = n; i < n_aligned; ++i) {
-                plan_stage[e * PLAN_CHUNK + i] = SENTINEL;
-                gs_stage[e * PLAN_CHUNK + i] = 0U;
-                ks_stage[e * PLAN_CHUNK + i] = K_SLOT_SENTINEL;
-            }
-            noc_async_write(
-                (uint32_t)(plan_stage + e * PLAN_CHUNK),
-                plan_base_noc + cursors[e] * sizeof(uint32_t),
-                n_aligned * sizeof(uint32_t));
-            noc_async_write(
-                (uint32_t)(gs_stage + e * PLAN_CHUNK),
-                gs_base_noc + cursors[e] * sizeof(uint16_t),
-                n_aligned * sizeof(uint16_t));
-            noc_async_write(
-                (uint32_t)(ks_stage + e * PLAN_CHUNK),
-                ks_base_noc + cursors[e] * sizeof(uint16_t),
-                n_aligned * sizeof(uint16_t));
-            // Advance cursor by n_aligned so it stays CURSOR_ALIGN-aligned and
-            // matches the per-core padded layout that offsets[e+1] was computed
-            // with in lead's phase 2 reduce.
-            cursors[e] += n_aligned;
-            fill[e] = 0;
-        }
+        write_staged(e);
     }
     noc_async_write_barrier();
     // Fan-in: each non-lead core signals lead's phase3_sem. Lead waits for

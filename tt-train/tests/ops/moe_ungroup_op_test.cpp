@@ -283,7 +283,7 @@ constexpr uint32_t kCacheTestK = 2U;
 // With D = 2 and S = 32 * cores, every core zeroes 64 rows. moe_group scans the tokens in slices of 64 per core, and
 // launch B routes every token to both local experts, so each expert gets exactly 2 * cores tile-rows, two per core:
 // in launch B every core uses every address the program holds, on any grid. Launch A's routing gives each expert about
-// 1.1 * cores tile-rows.
+// one tile-row per core.
 uint32_t many_cores_s() {
     return 32U * ttml::test_utils::num_worker_cores();
 }

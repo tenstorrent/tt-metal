@@ -5,7 +5,6 @@
 #include "moe_group_device_operation.hpp"
 
 #include <tt-metalium/data_formats/tile_constants.hpp>
-#include <tt-metalium/discovery/hal.hpp>
 #include <tt-metalium/utils/math.hpp>
 
 #include "metal/common/tensor_validation.hpp"
@@ -150,18 +149,9 @@ ttml::metal::ops::moe_group::device::MoeGroupDeviceOperation::tensor_return_valu
 
     const auto& ds = dispatched.logical_shape();
     uint32_t d = ds[0], b = ds[1], s = ds[2], h = ds[3];
-    // Upper bound includes per-core padding ((cursor_align-1) slots per core per
-    // expert to keep per-core write addresses L1-aligned for ALL three side
-    // tensors written per active row: plan (uint32), grouped_scores (bf16),
-    // k_slot (uint16). cursor_align = max element-count alignment across the
-    // three dtypes = L1_ALIGN_BYTES / sizeof(uint16_t) = 8 on WH/BH today.
-    // Plus 32-row tile padding per expert.
-    auto grid = dispatched.device()->compute_with_storage_grid_size();
-    uint32_t num_total_cores = grid.x * grid.y;
-    uint32_t l1_align_bytes = tt::tt_metal::hal::get_l1_alignment();
-    uint32_t cursor_align = l1_align_bytes / sizeof(uint16_t);
-    uint32_t t_cap_unaligned = std::min(e_local, k) * d * b * s +
-                               e_local * (tt::constants::TILE_HEIGHT + (cursor_align - 1U) * num_total_cores);
+    // The most rows that can be routed here: a token reaches at most min(e_local, k) local experts. Plus one tile
+    // per expert, because every expert's slot ends at a multiple of 32 rows.
+    uint32_t t_cap_unaligned = std::min(e_local, k) * d * b * s + e_local * tt::constants::TILE_HEIGHT;
     uint32_t t_cap = tt::round_up(t_cap_unaligned, tt::constants::TILE_HEIGHT);
 
     auto attrs = Op::operation_attributes_t{

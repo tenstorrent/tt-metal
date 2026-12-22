@@ -9,6 +9,7 @@
 #include <cstdint>
 #include <random>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tt-metalium/execution/distributed.hpp>
 #include <vector>
@@ -210,13 +211,17 @@ std::vector<uint32_t> uniform_counts(uint32_t E, uint32_t tokens, uint32_t K) {
     return counts;
 }
 
-// Trailing slack, in tile-rows, that makes T_cap equal the buffer moe_group allocates on this device for `tokens`
-// tokens with top-K routing: that buffer's rows minus the rows the experts' slots already occupy.
+// Trailing slack, in tile-rows, that makes T_cap equal the buffer moe_group allocates for `tokens` tokens with
+// top-K routing: that buffer's rows minus the rows the experts' slots already occupy.
 uint32_t moe_group_slack_tiles(const std::vector<uint32_t>& counts, uint32_t tokens, uint32_t K) {
     constexpr uint32_t kTile = 32U;
     const auto E_local = static_cast<uint32_t>(counts.size());
     const uint32_t t_cap = ttml::test_utils::moe_group_capacity_rows(E_local, K, tokens);
-    return (t_cap - compute_offsets(counts).back()) / kTile;
+    const uint32_t used = compute_offsets(counts).back();
+    if (used > t_cap) {
+        throw std::invalid_argument("moe_group_slack_tiles: the counts need more rows than moe_group's buffer has");
+    }
+    return (t_cap - used) / kTile;
 }
 
 // ---------------------------------------------------------------------------
@@ -324,19 +329,6 @@ int main(int argc, char** argv) {
              1536,
              768,
              skewed_counts(32, /*tokens=*/4096, /*K=*/4, 0.4F)},
-
-            // Trailing-pad path comparison: same shape, with vs without slack.
-            // Slack mirrors moe_group's worst-case formula: per-expert (32 + 7·N) rows
-            // for WH N=72 → ~17 tile-rows per expert. E=12 → 12·17 ≈ 204 tile-rows.
-            {"h4k_i512_e12_uniform_4ktok_pad0", 12, 4096, 512, uniform_counts(12, 4096, 8), /*slack_tiles=*/0U},
-            {"h4k_i512_e12_uniform_4ktok_pad204", 12, 4096, 512, uniform_counts(12, 4096, 8), /*slack_tiles=*/204U},
-            {"mixtral_h4k_i14k_e8_uniform_4ktok_pad0", 8, 4096, 14336, uniform_counts(8, 4096, 2), /*slack_tiles=*/0U},
-            {"mixtral_h4k_i14k_e8_uniform_4ktok_pad136",
-             8,
-             4096,
-             14336,
-             uniform_counts(8, 4096, 2),
-             /*slack_tiles=*/136U},
 
             // MiniMax-M3.1 slice (see m31_4k / m31_8k above), slots tile-aligned and no trailing slack.
             {"m31_e16_g128_uniform_4ktok", 16, 6144, 3072, m31_4k},

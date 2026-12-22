@@ -18,12 +18,7 @@ struct MoeGroupAttributes {
     uint32_t b{};
     uint32_t s{};
     uint32_t h{};
-    // T_cap upper-bounds total active entries across all local experts
-    // plus per-core round_up_align padding plus per-expert tile padding.
-    // Computed in moe_group::invoke as:
-    //   min(e_local, k) * d * b * s
-    //   + e_local * (32 + (l1_align_u32 - 1) * num_total_cores)
-    // where l1_align_u32 = L1 alignment / sizeof(uint32_t).
+    // Rows of the output buffers. Computed in ttml_moe_group; moe_group.hpp has the formula.
     uint32_t t_cap{};
 };
 
