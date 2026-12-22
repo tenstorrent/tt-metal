@@ -201,7 +201,7 @@ def _build_ring_inputs(rt, rows: int, logical_n: int, *, lofi: bool, heavy_rows:
         device=dev,
         mesh_mapper=ttnn.ReplicateTensorToMesh(dev),
     )
-    num_cores = rt.sdpa_compute_grid.x * rt.sdpa_compute_grid.y
+    num_cores = rt.sdpa_compute_grid[0] * rt.sdpa_compute_grid[1]
     density_tt = ttnn.from_torch(
         torch.zeros((1, 1, num_cores, 2), dtype=torch.int32),
         dtype=ttnn.uint32,
@@ -246,7 +246,7 @@ def _call_sol_ring(rt, q, k, v, buf_k, buf_v, logical_n, ln_tt, *, tau, sink_tok
         mesh_device=rt.mesh_device,
         topology=rt.topology,
         subdevice_id=rt.worker_sub_device_id,
-        ccl_core_grid_offset=rt.ccl_column,
+        ccl_core_grid_offset=(rt.ccl_column, 0),
         use_column_major_ccl=True,
         tau=tau,
         thresh_type="diag",
