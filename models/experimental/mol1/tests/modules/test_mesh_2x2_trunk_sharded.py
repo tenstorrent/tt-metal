@@ -293,7 +293,14 @@ def test_sharded_msa_module_4chip(mesh_4chip_and_ccl):
     n_pad = ccl.pad_len(n_valid)
 
     ref_mod = MSAModule(
-        n_blocks=2, c_m=c_m, c_z=c_z, c_s_inputs=c_s_inputs, msa_dropout=0.0, pair_dropout=0.0, hidden_scale_up=True
+        n_blocks=2,
+        c_m=c_m,
+        c_z=c_z,
+        c_s_inputs=c_s_inputs,
+        msa_dropout=0.0,
+        pair_dropout=0.0,
+        msa_configs={},
+        hidden_scale_up=True,
     )
     randomize_module_params(ref_mod, seed=521)
 
