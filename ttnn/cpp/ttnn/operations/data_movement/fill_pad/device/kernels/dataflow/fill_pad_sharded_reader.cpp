@@ -49,12 +49,6 @@ void kernel_main() {
 
     const std::uint32_t row_stride_bytes = W_tiles * tile_bytes;
 
-    // The LocalTensorAccessor as the NOC read source is a loopback to this core's
-    // own physical NOC coordinates (my_x[]/my_y[]), so each read targets local L1.
-
-    // Local-L1 self-read via the LocalTensorAccessor endpoint at a byte offset into the
-    // shard. CB reservations and the read barrier use the Device 2.0 API.
-
     if (has_bottom_pad_core) {
         // ---- Mode B: right non-corner tiles, then full bottom row ----
 

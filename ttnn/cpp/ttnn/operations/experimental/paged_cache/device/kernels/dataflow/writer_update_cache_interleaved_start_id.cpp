@@ -122,7 +122,7 @@ void kernel_main() {
 #endif
 
     dfb_untilized_input.wait_front(Wt);  // input tensor
-    // The new row is patched into the untilized cache block with a NoC loopback read from our own L1.
+    // The new row is patched into the untilized cache block with a NoC loopback read from this core's own SRAM.
     const uint8_t noc_id = noc.get_noc_id();
     const uint32_t my_noc_x = my_x[noc_id];
     const uint32_t my_noc_y = my_y[noc_id];
@@ -149,8 +149,7 @@ void kernel_main() {
         dfb_cache.wait_front(Wt);
         if (!skip_update) {
 #ifdef ARCH_QUASAR
-            // Quasar: DFB endpoint (cached address) + per-tile offset into the Wt-entry front, instead
-            // of walking the uncached get_read_ptr() alias.
+            // Quasar: DFB endpoint + per-tile offset into the Wt-entry front.
             for (uint32_t t = 0; t < Wt; ++t) {
                 noc.async_write(
                     dfb_cache, s0, cache_tile_bytes, {.offset_bytes = t * cache_tile_bytes}, {.page_id = cache_id + t});
