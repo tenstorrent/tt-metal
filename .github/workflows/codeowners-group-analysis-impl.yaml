@@ -678,6 +678,29 @@ jobs:
             .github/scripts
           sparse-checkout-cone-mode: false
 
+      - name: Check AI review before pinging code owners
+        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.ping-pending-owners == 'true'
+        id: ai-review
+        env:
+          GITHUB_TOKEN: ${{ steps.vault.outputs.token }}
+          PR_NUMBER: ${{ steps.find-pr.outputs.pr-number }}
+        run: |
+          if REASON=$(python3 .github/scripts/check_ai_review.py); then
+            echo "blocked=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "blocked=true" >> "$GITHUB_OUTPUT"
+          echo "::notice::Code owners not pinged: the AI review is not done or not acknowledged."
+          body_file=$(mktemp)
+          jq -n --arg body "$REASON" '{"body": $body}' > "$body_file"
+          HTTP_CODE=$(curl -s -o /dev/null -w "%{http_code}" -X POST \
+            -H "Authorization: Bearer ${GITHUB_TOKEN}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            -H "Content-Type: application/json" \
+            --data-binary @"$body_file" \
+            "https://api.github.com/repos/${GITHUB_REPOSITORY}/issues/${PR_NUMBER}/comments")
+          echo "Posted the reason to the PR: HTTP $HTTP_CODE"
+
       - name: Get PR changed files
         if: steps.find-pr.outputs.pr-exists == 'true'
         continue-on-error: true
@@ -1998,7 +2021,7 @@ jobs:
           fi
 
       - name: Setup for notifications
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true'
+        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
         id: setup-notifications
         env:
           ORG_TOKEN: ${{ steps.vault2.outputs.token }}
@@ -2108,7 +2131,7 @@ jobs:
           } >> $GITHUB_OUTPUT
 
       - name: Select owners for notification
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true'
+        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
         id: select-owners
         env:
           TEAM_MEMBERS_FILE: ${{ runner.temp }}/team_members.txt
@@ -2127,7 +2150,7 @@ jobs:
           python3 .github/scripts/select_owners_to_ping.py
 
       - name: Send notifications
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true'
+        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
         env:
           ORG_TOKEN: ${{ steps.vault2.outputs.token }}
           CODEOWNERS_PING_CHANNEL: ${{ vars.CODEOWNERS_PING_CHANNEL }}
@@ -2210,7 +2233,7 @@ jobs:
           fi
 
       - name: Send Slack notifications
-        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true'
+        if: steps.find-pr.outputs.pr-exists == 'true' && steps.req.outputs.send-slack-notification == 'true' && steps.req.outputs.is-direct-ping != 'true' && steps.ai-review.outputs.blocked != 'true'
         env:
           ORG_TOKEN: ${{ steps.vault2.outputs.token }}
           SLACK_BOT_TOKEN: ${{ secrets.CODEOWNERS_PING_BOT }}
