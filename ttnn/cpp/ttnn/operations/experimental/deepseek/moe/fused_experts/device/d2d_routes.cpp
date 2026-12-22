@@ -16,7 +16,7 @@
 namespace ttnn::operations::experimental::deepseek::moe::fused_experts {
 
 std::vector<D2DRoute> d2d_routes(
-    const tt::tt_fabric::FabricNodeId& src, const std::vector<tt::tt_fabric::FabricNodeId>& dsts) {
+    const tt::tt_fabric::FabricNodeId& src, const std::vector<tt::tt_fabric::FabricNodeId>& dsts, bool split_ok) {
     using tt::tt_fabric::eth_chan_directions;
     using tt::tt_fabric::FabricNodeId;
     TT_FATAL(!dsts.empty(), "d2d_routes: no receivers");
@@ -160,11 +160,72 @@ std::vector<D2DRoute> d2d_routes(
         return route;
     };
 
+    // Receivers that are a run of one other column spanning the sender's row (split_ok): a unicast along the row,
+    // and a spine N and one S down the sender's column with teeth to that column (kD2DColTeeth), the farther first.
+    // The fabric routes a packet's column leg before its row leg, so a column is reached this way, not by a comb
+    // along the row and then down it.
+    auto col_teeth = [&]() -> std::optional<std::vector<D2DRoute>> {
+        const uint32_t c0 = col(dsts.front());
+        if (!split_ok || c0 == col(src)) {
+            return std::nullopt;
+        }
+        uint32_t lo = rows;
+        uint32_t hi = 0;
+        for (const auto& d : dsts) {
+            if (col(d) != c0) {
+                return std::nullopt;
+            }
+            lo = std::min(lo, row(d));
+            hi = std::max(hi, row(d));
+        }
+        if (hi - lo + 1u != wanted.size() || row(src) < lo || row(src) > hi) {
+            return std::nullopt;
+        }
+        const auto across = direction(src, node(row(src), c0));
+        if (!across.has_value() || (*across != eth_chan_directions::EAST && *across != eth_chan_directions::WEST)) {
+            return std::nullopt;
+        }
+        const uint32_t width = *across == eth_chan_directions::EAST ? c0 - col(src) : col(src) - c0;
+        std::vector<D2DRoute> out;
+        auto spine = [&](uint32_t dir, uint32_t far) {
+            D2DRoute route{
+                .dst = node(far, c0),
+                .hops = {},
+                .next = step(row(src), col(src), dir, 1),
+                .steer = dir | kD2DColTeeth};
+            route.hops[dir] = dir == eth_chan_directions::NORTH ? row(src) - far : far - row(src);
+            route.hops[*across] = width;
+            out.push_back(route);
+        };
+        // The spines run the sender's column with the row map's N / S steps; check the fabric agrees.
+        if (lo < row(src)) {
+            if (direction(src, node(row(src) - 1u, col(src))) != eth_chan_directions::NORTH) {
+                return std::nullopt;
+            }
+            spine(eth_chan_directions::NORTH, lo);
+        }
+        if (hi > row(src)) {
+            if (direction(src, node(row(src) + 1u, col(src))) != eth_chan_directions::SOUTH) {
+                return std::nullopt;
+            }
+            spine(eth_chan_directions::SOUTH, hi);
+        }
+        std::stable_sort(out.begin(), out.end(), [&](const D2DRoute& a, const D2DRoute& b) {
+            return std::max(a.hops[eth_chan_directions::NORTH], a.hops[eth_chan_directions::SOUTH]) >
+                   std::max(b.hops[eth_chan_directions::NORTH], b.hops[eth_chan_directions::SOUTH]);
+        });
+        out.push_back(D2DRoute{
+            .dst = node(row(src), c0), .hops = {}, .next = step(row(src), col(src), *across, 1), .steer = kD2DNoSteer});
+        return out;
+    };
+
     std::vector<D2DRoute> routes;
     if (auto route = multicast()) {
         routes.push_back(*route);
     } else if (auto st = spine_teeth()) {
         routes.push_back(*st);
+    } else if (auto ct = col_teeth()) {
+        routes = std::move(*ct);
     } else {
         for (const auto& d : dsts) {
             const auto dir = direction(src, d);
@@ -189,7 +250,7 @@ std::vector<D2DRoute> d2d_routes(
     }
     for (const auto& route : routes) {
         TT_FATAL(
-            route.next == routes.front().next,
+            split_ok || route.next == routes.front().next,
             "d2d_routes: the sends from {} to its {} receivers leave it in more than one direction, which one fabric "
             "connection cannot carry",
             src,

@@ -234,8 +234,10 @@ class GLM53DecodeStage:
         drafter=None,
         taps=None,
         drafter_next: bool = False,
+        moe_service=None,
     ):
-        """``block``: the block verify step (``B_*``) with that many tokens a step instead of the MTP one;
+        """``moe_service`` (a :class:`~.persistent_moe.MoEService`): the MoE layers it serves run on it (requested
+        over D2D sockets from this stage's mesh), the rest in the stage. ``block``: the block verify step (``B_*``) with that many tokens a step instead of the MTP one;
         ``drafter`` (the tail stage, block steps): makes the next step's drafts (:meth:`next_packet_block`), else
         they are 0 (only a prompt's forced drafts are accepted then). ``taps`` (a
         :class:`~.dflash2.DFlash2Taps`, block steps with a drafter stage): this stage adds its target layers' terms
@@ -275,6 +277,7 @@ class GLM53DecodeStage:
                 max_seq=max_seq,
                 indexer_source=src_layer,
                 verify=self.verify_tokens or False,
+                moe_service=moe_service,
             )
             built[i] = layer
             self.layers.append(layer)

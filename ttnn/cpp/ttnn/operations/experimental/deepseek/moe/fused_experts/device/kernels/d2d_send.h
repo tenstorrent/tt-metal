@@ -27,6 +27,7 @@ struct D2DRoute {
     tt::tt_fabric::mesh::experimental::MeshMcastRange range;
     bool multicast;
     uint8_t steer;
+    uint8_t conn;  // the route's own connection + 1 (the steering word's bits 8-15), or 0: the caller's
 };
 
 // Rewrites a unicast header's row map so that every row but the destination's forwards it in the route's
@@ -38,12 +39,51 @@ struct D2DRoute {
 // map, which only that row reads (the routers facing E or W read nothing else; those facing N or S read it when the
 // row's byte is zero).
 constexpr uint8_t kD2DSpineTeeth = 0x10;
+// kD2DColTeeth (its low bits the spine's N or S direction): down the sender's column to the destination's row,
+// delivering nowhere on the way; each chip the spine reaches sends a tooth along its row (E or W, toward the
+// destination's column), which only that column delivers. A router reads its row's byte, or its column's when that is
+// zero; the routers facing E or W read only the column's. So the spine's rows hold the spine step and the tooth (the
+// sender's row the spine step alone), and the column map forwards the teeth across and delivers at the destination's
+// column; only the spine's and the teeth's chips ever see either.
+constexpr uint8_t kD2DColTeeth = 0x40;
 inline void steer_d2d_unicast(volatile tt_l1_ptr PACKET_HEADER_TYPE* header, const D2DRoute& route) {
     const auto* routing_table = reinterpret_cast<tt_l1_ptr routing_l1_info_t*>(ROUTING_TABLE_BASE);
     const uint32_t rows = routing_table->mesh_y_size;
     const uint32_t cols = routing_table->mesh_x_size;
     const uint32_t dst_row = route.dst_chip / cols;
     const uint8_t dir = route.steer & 0x0Fu;
+    if ((route.steer & kD2DColTeeth) != 0u) {
+        constexpr uint8_t kEast = 1u << 0;
+        constexpr uint8_t kWest = 1u << 1;
+        constexpr uint8_t kLocal = 1u << 5;
+        const uint32_t my_row = routing_table->my_mesh_coord_y;
+        const uint32_t my_col = routing_table->my_mesh_coord_x;
+        const uint32_t c0 = route.dst_chip % cols;
+        const uint8_t spine = static_cast<uint8_t>(1u << dir);
+        const uint8_t tooth = c0 > my_col ? kEast : kWest;
+        const bool north = dir == 2u;  // eth_chan_directions::NORTH
+        for (uint32_t r = 0; r < rows; ++r) {
+            uint8_t action = 0;
+            if (r == my_row) {
+                action = spine;
+            } else if (north && r >= dst_row && r < my_row) {
+                action = static_cast<uint8_t>((r > dst_row ? spine : 0u) | tooth);
+            } else if (!north && r > my_row && r <= dst_row) {
+                action = static_cast<uint8_t>((r < dst_row ? spine : 0u) | tooth);
+            }
+            header->route_buffer[r] = action;
+        }
+        for (uint32_t x = 0; x < cols; ++x) {
+            uint8_t action = 0;
+            if (x == c0) {
+                action = kLocal;
+            } else if ((x > my_col && x < c0) || (x < my_col && x > c0)) {
+                action = tooth;
+            }
+            header->route_buffer[rows + x] = action;
+        }
+        return;
+    }
     for (uint32_t r = 0; r < rows; ++r) {
         header->route_buffer[r] = r == dst_row ? 0 : static_cast<uint8_t>(1u << dir);
     }
@@ -77,7 +117,9 @@ inline D2DRoute read_d2d_route(size_t& arg_idx) {
     const uint8_t n = get_arg_val<uint32_t>(arg_idx++);
     const uint8_t s = get_arg_val<uint32_t>(arg_idx++);
     route.range = tt::tt_fabric::mesh::experimental::MeshMcastRange{e, w, n, s};
-    route.steer = get_arg_val<uint32_t>(arg_idx++);
+    const uint32_t steer_word = get_arg_val<uint32_t>(arg_idx++);
+    route.steer = steer_word & 0xFFu;
+    route.conn = (steer_word >> 8) & 0xFFu;
     // A spine-teeth route's hops are its teeth: it goes out as a steered unicast.
     route.multicast = (e | w | n | s) != 0 && route.steer == kD2DNoSteer;
     return route;

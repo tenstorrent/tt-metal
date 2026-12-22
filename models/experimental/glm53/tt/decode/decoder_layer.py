@@ -43,6 +43,7 @@ class GLM53DecoderLayer:
         max_seq: int,
         indexer_source: Optional["GLM53DecoderLayer | IndexerState"] = None,
         verify: "bool | int" = False,  # True: VERIFY_TOKENS rows a verify step; an int: that many
+        moe_service=None,  # a persistent_moe.MoEService: this layer's MoE runs on it if it serves the layer
     ):
         self.ctx, self.cfg, self.layer_idx = ctx, cfg, layer_idx
         assert (indexer_source is None) == cfg.owns_indexer(layer_idx), (
@@ -67,7 +68,12 @@ class GLM53DecoderLayer:
             verify=verify,
         )
         self.is_moe = cfg.is_moe(layer_idx)
-        if self.is_moe:
+        if self.is_moe and moe_service is not None and moe_service.serves(layer_idx):
+            from models.experimental.glm53.tt.decode.persistent_moe import ServedMoE
+
+            assert not verify, "the MoE server serves one-row decode steps"
+            self.mlp = ServedMoE(moe_service, moe_service.requester_of(ctx.device), layer_idx)
+        elif self.is_moe:
             self.mlp = GLM53MoE(ctx, cfg, src, load)
         else:
             self.mlp = GLM53MLP(ctx, src, "mlp", load, cfg.swiglu_limit, "mlp")
@@ -88,6 +94,9 @@ class GLM53DecoderLayer:
         else:
             a = row_norm(x, self.input_norm, self.eps, residual=pending)  # RM row, DRAM: qkv_decode's input
         r1 = row_all_reduce(ctx, self.attn.forward(a, step, reduce=False))
+        if getattr(self.mlp, "served", False):  # the MoE server: its response is the whole MoE output, no all-reduce
+            m = row_norm(x, self.post_norm, self.eps, residual=r1)  # ROW_MAJOR DRAM, one page: the request row
+            return x, to_row(ctx, self.mlp.decode_row(m))
         if self.is_moe and getattr(self.mlp, "single_op", False):
             m = row_norm(x, self.post_norm, self.eps, residual=r1)  # ROW_MAJOR DRAM: the single MoE op's input
             return x, row_all_reduce(ctx, self.mlp.decode_row(m))

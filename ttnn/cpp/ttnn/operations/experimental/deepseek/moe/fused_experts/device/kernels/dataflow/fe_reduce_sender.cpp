@@ -312,9 +312,11 @@ void kernel_main() {
             send_headers.reset();
             for (uint32_t r = 0; r < num_routes[k]; ++r) {
                 const D2DRoute route = read_d2d_route(idx);
+                // A route of a requester whose sends split (a requester column): its own connection.
+                auto* route_sender = route.conn != 0u ? &fabric_connection.get(route.conn - 1u).sender : sender;
                 for (uint32_t p = 0; p < sub_parts; ++p) {
                     d2d_send_flagged<max_payload>(
-                        sender,
+                        route_sender,
                         send_headers,
                         route,
                         src + p * sub_stride,

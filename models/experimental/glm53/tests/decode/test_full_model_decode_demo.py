@@ -57,7 +57,7 @@ N_LAYERS = int(os.environ.get("GLM53_DECODE_LAYERS", 12))
 PER_STAGE = int(os.environ.get("GLM53_LAYERS_PER_STAGE", 6 if TP == 4 else 12))
 MAX_NEW = int(os.environ.get("GLM53_MAX_NEW_TOKENS", 128))
 MAX_SEQ = int(os.environ.get("GLM53_MAX_SEQ", 4096))
-AHEAD = int(os.environ.get("GLM53_AHEAD", 32))
+AHEAD = int(os.environ.get("GLM53_AHEAD", 30))  # at most model.MAX_AHEAD
 STAGES_PER_RANK = os.environ.get("GLM53_STAGES_PER_RANK")
 STAGE_STARTS = os.environ.get("GLM53_STAGE_STARTS")
 # GLM53_MTP: "1" -- speculative decode with the MTP head (layer 78) on the last stage: every step verifies the
@@ -81,6 +81,13 @@ assert DRAFTER in ("", "dflash2") and (not DRAFTER or BLOCK == 8), "GLM53_DRAFTE
 assert not MTP_STAGE or MTP, "GLM53_MTP_STAGE=1 needs the MTP head (GLM53_MTP=1 or score)"
 MODEL_STAGES = int(os.environ.get("GLM53_MODEL_STAGES", 0))
 STAGE_RANKS = os.environ.get("GLM53_STAGE_RANKS")
+# GLM53_PMOE_LAYERS (e.g. "3-35", with GLM53_TP=8): those MoE layers on the persistent TP16 MoE server
+# (tt/decode/persistent_moe.MoEService) on the 8x2 block of mesh columns 1-2 of each rank of GLM53_PMOE_RANKS
+# (default "0"; e.g. "0,1"), whose stages are then the TP8 attention columns 0 and 3 beside it (two stage slots, not
+# four). A server rank's MoE layers not in GLM53_PMOE_LAYERS stay in their stage. The served layers' routed experts
+# come from the server cache (tools/fill_pmoe_cache.py). Plain one-row decode only.
+PMOE_LAYERS = os.environ.get("GLM53_PMOE_LAYERS", "")
+PMOE_RANKS = [int(r) for r in os.environ.get("GLM53_PMOE_RANKS", "0").split(",")]
 PROMPT = "Write a short paragraph explaining why the sky is blue, for a curious ten year old."
 
 
@@ -89,9 +96,12 @@ def test_full_model_decode_demo(request) -> None:
     from models.experimental.glm53.tt.tokenizer_chat import load_tokenizer
 
     stages = request.getfixturevalue("stages" if TP == 4 else "column_stages")
+    moe_service = None
+    if PMOE_LAYERS and _rank() in PMOE_RANKS:
+        moe_service, stages = make_moe_service(request.getfixturevalue("galaxy"), stages)
     tok = load_tokenizer(SNAPSHOT)
     ids = tok.encode_chat([{"role": "user", "content": PROMPT}])
-    built = build_decoder(stages, MAX_SEQ)
+    built = build_decoder(stages, MAX_SEQ, moe_service)
     dec, cfg, split, n_stages, stage_ranks, is_last = (
         built.dec,
         built.cfg,
@@ -161,11 +171,36 @@ def test_full_model_decode_demo(request) -> None:
             )
     finally:
         dec.release()
+        if moe_service is not None:
+            moe_service.stop()
         if len(set(stage_ranks)) > 1:
             ttnn.distributed_context_barrier()  # no rank closes its mesh while a peer's last socket send is in flight
 
 
-def build_decoder(stages, max_seq: int = MAX_SEQ) -> SimpleNamespace:
+def _rank() -> int:
+    return int(ttnn.distributed_context_get_rank()) if ttnn.distributed_context_is_initialized() else 0
+
+
+def _layer_set(spec: str) -> list[int]:
+    out = []
+    for part in spec.split(","):
+        a, _, b = part.partition("-")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
+def make_moe_service(galaxy, column_stages):
+    """The MoE server of ``GLM53_PMOE_LAYERS`` on columns 1-2 of ``galaxy``; returns it and this rank's stage slots
+    (the attention columns 0 and 3, its requesters)."""
+    from models.experimental.glm53.tt.decode import persistent_moe as pm
+
+    assert TP == 8 and not (MTP or BLOCK or DRAFTER), "the MoE server runs with TP8 plain decode stages"
+    moe_mesh = galaxy.create_submesh(ttnn.MeshShape(*pm.COLS_MOE_SHAPE), ttnn.MeshCoordinate(*pm.COLS_MOE_OFFSET))
+    slots = [column_stages[c] for c in pm.COLS_REQUESTER_COLUMNS]
+    return pm.MoEService(moe_mesh, slots, _layer_set(PMOE_LAYERS)), slots
+
+
+def build_decoder(stages, max_seq: int = MAX_SEQ, moe_service=None) -> SimpleNamespace:
     """Builds this rank's pipeline stages on ``stages`` (its mesh's TP stage submeshes) and the traced decoder over
     them, as the ``GLM53_*`` settings above say (the demo's model; ``demo/server.py`` serves the same one). Returns
     ``dec`` (:class:`GLM53TracedDecoder`), ``cfg``, ``split`` (the model stages' layers), ``n_stages``,
@@ -220,6 +255,7 @@ def build_decoder(stages, max_seq: int = MAX_SEQ) -> SimpleNamespace:
                     block=BLOCK,
                     taps=DFlash2Taps(TPContext(stages[k]), dcfg, dw, layer_ids, PP_CACHE) if DRAFTER else None,
                     drafter_next=last and bool(DRAFTER),
+                    moe_service=moe_service,
                 )
             )
         used = ttnn.get_memory_view(stages[k], ttnn.BufferType.DRAM).total_bytes_allocated_per_bank * 12 / 1e9
@@ -227,6 +263,10 @@ def build_decoder(stages, max_seq: int = MAX_SEQ) -> SimpleNamespace:
             f"rank {rank} stage {s}: layers {layer_ids} built in {time.perf_counter() - ts:.0f} s, DRAM {used:.2f} GB / chip"
         )
     logger.info(f"model built in {time.perf_counter() - t0:.0f} s")
+    if moe_service is not None:  # launched after the stages are built, before their warm-up requests it
+        served = [i for s in mine if s < n_model for i in split[s] if cfg.is_moe(i) and moe_service.serves(i)]
+        moe_service.layer_ids = served
+        moe_service.launch(cfg, lambda i: LayerSource(i, SNAPSHOT, headers), PP_CACHE)
 
     t0 = time.perf_counter()
     dec = GLM53TracedDecoder(pipe, max_seq, stage_ranks if len(set(stage_ranks)) > 1 else None)
@@ -297,7 +337,7 @@ def assign_stages(n_stages: int, slots: int) -> tuple[list[int], int]:
         ranks = [int(r) for r in STAGE_RANKS.split(",")]
         assert len(ranks) == n_stages, f"GLM53_STAGE_RANKS={STAGE_RANKS}: one rank per stage ({n_stages})"
         assert set(ranks) == set(range(world)), f"GLM53_STAGE_RANKS={STAGE_RANKS}: every rank of {world} needs a stage"
-        assert all(ranks.count(r) <= slots for r in set(ranks)), f"GLM53_STAGE_RANKS={STAGE_RANKS}: {slots} slots"
+        assert ranks.count(rank) <= slots, f"GLM53_STAGE_RANKS={STAGE_RANKS}: rank {rank} has {slots} slots"
         return ranks, rank
     if MTP_STAGE and world > 1 and not STAGES_PER_RANK:
         home = min(slots, n_stages - (world - 1))  # rank 0: stage 0 and the last home - 1 stages

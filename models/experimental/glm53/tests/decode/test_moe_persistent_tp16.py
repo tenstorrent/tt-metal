@@ -122,7 +122,7 @@ def test_moe_persistent_tp16(mesh_device, rows):
         top_k=TOP_K,
         routed_scaling_factor=SCALING,
         rows=rows,
-        single_senders=[os.environ.get("GLM53_PMOE_SINGLE", "1") == "1"],
+        single_senders=[os.environ.get("GLM53_PMOE_SINGLE", "1") == "1"] * len(request_meshes),
         num_links=int(os.environ.get("GLM53_PMOE_LINKS", "2")),
     )
     torch.manual_seed(7)
@@ -131,8 +131,9 @@ def test_moe_persistent_tp16(mesh_device, rows):
         for s in range(STEPS):
             layer = s % NUM_LAYERS
             x = torch.randn(rows, D).to(torch.bfloat16).float()
-            server.upload(0, x)
-            out = server.request(0, layer)
+            req = s // NUM_LAYERS % len(request_meshes)  # every requester in turn
+            server.upload(req, x)
+            out = server.request(req, layer)
             got = server.block_of(out).float()
             ttnn.deallocate(out)
             want, ids = host_layers[layer].reference(x)
@@ -162,7 +163,7 @@ def test_moe_persistent_tp16(mesh_device, rows):
                 )
             failed |= not all(p >= PCC for p in pccs)
             report.append(
-                f"step {s} layer {layer}: PCC {[f'{p:.5f}' for p in pccs]} ids row0 {ids[0].tolist()} | got max "
+                f"step {s} requester {req} layer {layer}: PCC {[f'{p:.5f}' for p in pccs]} ids row0 {ids[0].tolist()} | got max "
                 f"{got.abs().max():.4g} nan {int(got.isnan().sum())} zero {int((got == 0).sum())}, want max "
                 f"{want.abs().max():.4g}"
             )
