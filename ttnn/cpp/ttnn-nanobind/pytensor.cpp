@@ -1427,6 +1427,12 @@ void pytensor_module(nb::module_& mod) {
                     return mesh_composer ? convert_to_row_major_host_buffer(self, *mesh_composer)
                                          : convert_to_row_major_host_buffer(self, /*padded_output=*/false);
                 }();
+                // NumPy has no bfloat16, so hand back float32, as for block float tensors.
+                if (buffer.data_type == DataType::BFLOAT16) {
+                    const auto values = buffer.buffer.view_as<bfloat16>();
+                    buffer.buffer = HostBuffer(std::vector<float>(values.begin(), values.end()));
+                    buffer.data_type = DataType::FLOAT32;
+                }
                 return convert_tt_tensor_to_framework_tensor<nb::numpy>(buffer);
             },
             nb::rv_policy::take_ownership,
@@ -1435,6 +1441,7 @@ void pytensor_module(nb::module_& mod) {
             Convert tensor to numpy tensor.
 
             The tensor must be on host when calling this function.
+            NumPy has no bfloat16, so a bfloat16 tensor is returned as a float32 array.
 
             .. code-block:: python
 
