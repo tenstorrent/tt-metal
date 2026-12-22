@@ -1341,9 +1341,26 @@ def test_glm_packed_traced_matches_eager(
             return seen
 
         heights = [watch_rows(runtime.model.layers[i]) for i in (0, _TestGLM53Config.NUM_DENSE_LAYERS)]
+        # Warmup also visits every height. Record only the calls inside each actual capture.
+        captured = {}
+        capture_into = runtime._capture_into
+
+        def record_capture(controller, forward):
+            for seen in heights:
+                seen.clear()
+            out = capture_into(controller, forward)
+            captured[id(controller)] = [seen.copy() for seen in heights]
+            return out
+
+        monkeypatch.setattr(runtime, "_capture_into", record_capture)
         runtime.capture_trace(caches)
+        groups = [(runtime._controller, runtime._controllers_by_real_count)]
+        if runtime._dispatch_captures is not None:
+            groups.append(runtime._dispatch_captures)
+        for full, partials in groups:
+            for count, controller in {FORWARD_CHUNKS: full, **partials}.items():
+                assert captured[id(controller)] == [{count * (chunk // sp)}] * len(heights)
         for seen in heights:
-            assert seen == {k * (chunk // sp) for k in range(1, FORWARD_CHUNKS + 1)}
             seen.clear()
         if full_layers == "dispatch_from_chunk_1":
             assert runtime._dispatch_captures is not None, "no capture with full layers dispatching"

@@ -49,7 +49,7 @@ SCHEDULE = [
 
 @pytest.mark.timeout(2400)  # two 5-layer real-weight builds + compiles + per-slot read-backs
 @parametrize_mesh_with_fabric(mesh_shapes=[(8, 4)], linear_fabric=True)
-def test_prefill_runtime_packed(mesh_device, device_params, reset_seeds):
+def test_prefill_runtime_packed(mesh_device, device_params, reset_seeds, monkeypatch):
     if not os.getenv("HF_MODEL"):
         pytest.skip("needs real MiniMax-M3 weights (HF_MODEL + a warm TT_CACHE_PATH tilized cache)")
     from models.demos.minimax_m3.tt.attention.kv_cache import allocate_kv_caches
@@ -119,6 +119,32 @@ def test_prefill_runtime_packed(mesh_device, device_params, reset_seeds):
     packed = natural(runtime, kv_cache)
     kv_cache.deallocate()
 
+    # Simulate a downstream D2D rank. Inactive slots can still contain the previous
+    # forward's activations. Feed real, unrelated embeddings there in place of pad tokens.
+    receiver_cache = allocate_kv_caches(
+        mesh_device, num_layers=NUM_LAYERS, max_seq_len=CAPACITY, num_users=USERS + 1, head_dim=hf_config.head_dim
+    )
+    for forward in SCHEDULE:
+        ids = [chunk_tokens(e) if not e.is_empty else tokens[USERS][:C] for e in forward]
+        inp = runtime.make_forward_input(ids, [e.actual_start for e in forward])
+        activation = runtime._embed_tokens(inp)
+        ttnn.deallocate(inp)
+        with monkeypatch.context() as receiver:
+            receiver.setattr(runtime.config, "is_first_rank", False)
+            runtime.prefill_forward(activation, receiver_cache, forward)
+    ttnn.synchronize_device(mesh_device)
+    received = natural(runtime, receiver_cache)
+    receiver_cache.deallocate()
+
+    def cache_names(layer):
+        return ("k", "v", "index_k") if layer >= 3 else ("k", "v")
+
+    for slot in ends:
+        for layer in range(NUM_LAYERS):
+            for name, ref, got in zip(cache_names(layer), packed[slot][layer], received[slot][layer]):
+                assert torch.equal(ref, got), f"stale padding changed {name} for slot {slot} layer {layer}"
+    del received
+
     def isolated(match_width):
         cache = allocate_kv_caches(
             mesh_device, num_layers=NUM_LAYERS, max_seq_len=CAPACITY, num_users=USERS + 1, head_dim=hf_config.head_dim
@@ -160,8 +186,7 @@ def test_prefill_runtime_packed(mesh_device, device_params, reset_seeds):
         worst = 1.0
         for slot in sorted(ends):
             for layer in range(NUM_LAYERS):
-                names = ("k", "v", "index_k") if layer >= 3 else ("k", "v")
-                for name, ref, got in zip(names, ref_all[slot][layer], got_all[slot][layer]):
+                for name, ref, got in zip(cache_names(layer), ref_all[slot][layer], got_all[slot][layer]):
                     _, p = comp_pcc(ref.float(), got.float(), PCC)
                     logger.info(f"[{tag}] slot {slot} (end {ends[slot]}) layer {layer} {name}: pcc={p:.5f}")
                     worst = min(worst, p)
