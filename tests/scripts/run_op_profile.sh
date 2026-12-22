@@ -13,6 +13,7 @@
 # Optional environment, for tests too long for the profiler buffer (see op_profile_plugin.py):
 #   OP_PROFILE_FLUSH_EVERY=<n>  read the device profiler every <n> ttnn op calls and after each replay
 #   OP_PROFILE_MAX_REPLAYS=<k>  stop the test before the (k+1)-th replay of any one trace
+#   OP_PROFILE_COPY_TO=<dir>    also copy the output folder to <dir>/op_profile/ (set by the multihost workflow)
 #
 # Output, under generated/op_profile/<label>/:
 #   ops_perf_results_*.csv  one row per dispatched device program: op code, attributes, input and
@@ -107,6 +108,13 @@ print("=== op profile manifest:", json.dumps(manifest))
 sys.exit(3 if reports and not any(r["device_op_rows_with_kernel_time"] for r in reports) else 0)
 EOF
 empty=$?
+
+# A multihost leg runs this script on an MPI rank whose working tree the upload step cannot see:
+# the workflow names a shared directory in OP_PROFILE_COPY_TO, and the output folder is copied there.
+if [ -n "${OP_PROFILE_COPY_TO:-}" ]; then
+    mkdir -p "$OP_PROFILE_COPY_TO/op_profile" && cp -r "$out" "$OP_PROFILE_COPY_TO/op_profile/" \
+        || echo "::warning::op profile '$label': copying the output to $OP_PROFILE_COPY_TO failed"
+fi
 
 if [ "$rc" -ne 0 ]; then
     echo "::error::op profile '$label': the profiler exited with code $rc"

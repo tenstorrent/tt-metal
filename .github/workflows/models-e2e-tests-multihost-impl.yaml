@@ -73,6 +73,9 @@ jobs:
       PIPELINE_DIR: /ci/models-e2e-${{ github.run_id }}-${{ strategy.job-index }}
       TTRUN_CWD: /ci/models-e2e-${{ github.run_id }}-${{ strategy.job-index }}/ttrun-cwd
       TRIAGE_OUTPUT_DIR: /ci/triage_output/${{ github.run_id }}-${{ github.run_attempt }}/models-e2e-${{ strategy.job-index }}
+      # Op-profile branch: the test runs on an MPI rank whose working tree the upload steps (on the runner
+      # host) cannot see; tests/scripts/run_op_profile.sh copies its output here, on the shared scratch.
+      OP_PROFILE_COPY_TO: /ci/op-profile-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
       TTRUN_PY: /home/user/tt-metal/ttnn/ttnn/distributed/ttrun.py
     strategy:
       fail-fast: false
@@ -104,7 +107,7 @@ jobs:
 
       - name: Create pipeline directory
         shell: bash
-        run: mkdir -p "$PIPELINE_DIR"
+        run: mkdir -p "$PIPELINE_DIR" "$OP_PROFILE_COPY_TO"
 
       # Short-lived HF read token from GitHub OIDC (no stored secret). Directly before the
       # test step so the 60-minute token lifetime starts late.
@@ -184,9 +187,7 @@ jobs:
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: op-profile-${{ matrix.test-group.sku }}-multihost-${{ strategy.job-index }}
-          path: |
-            /home/user/tt-metal/generated/op_profile/
-            /home/user/tt-metal/generated/profiler/**/ops_perf_results_*.csv
+          path: ${{ env.OP_PROFILE_COPY_TO }}/
           if-no-files-found: warn
 
       - name: 📈 Publish tt-train metrics
@@ -251,6 +252,7 @@ jobs:
             echo "::notice title=tt-triage::Hang triaged on ${hosts}— see artifact \"triage_output_$TEST_NAME (attempt ${{ github.run_attempt }})\""
           fi
           rm -rf "$PIPELINE_DIR"
+          rm -rf "$OP_PROFILE_COPY_TO"
           rm -rf "$TRIAGE_OUTPUT_DIR"
           rmdir --ignore-fail-on-non-empty "$(dirname "$TRIAGE_OUTPUT_DIR")" 2>/dev/null || true
 
