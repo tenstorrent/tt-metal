@@ -127,8 +127,12 @@ void process_row_block(uint32_t block, const XGatherWatcherArgs& args) {
             }
         }
     }
-    for (uint32_t i = 0; i < args.num_counters; ++i) {  // (re-arm)
-        noc_semaphore_inc(get_noc_addr(args.counters[2 * i]), 0u - args.counters[2 * i + 1] * num_live_chunks);
+    // Empty lanes send increments but skip the group waits above. Wait for them before re-arming each counter.
+    for (uint32_t i = 0; i < args.num_counters; ++i) {
+        const uint32_t address = args.counters[2 * i];
+        const uint32_t count = args.counters[2 * i + 1] * num_live_chunks;
+        noc_semaphore_wait_min(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(address), count);
+        noc_semaphore_inc(get_noc_addr(address), 0u - count);
     }
     noc_async_atomic_barrier();
 #ifdef WATCHER_ROUTING_ARGS_OFFSET
