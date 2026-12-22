@@ -99,6 +99,13 @@ def test_mhc_post_norm(device):
         ttnn.release_trace(device, trace)
 
 
+def test_mhc_post_norm_uneven_tail(device):
+    # Fifteen column tiles give the root eight tiles and the second worker seven.
+    values = _inputs(32, 480, 5)
+    outputs = ttnn.experimental.deepseek_prefill.mhc_post_norm(*_upload(values, device), norm_eps=EPS)
+    _check(outputs, values)
+
+
 def test_mhc_post_norm_epsilon(device):
     values = _inputs(32, 128, 3)
     tensors = _upload(values, device)
