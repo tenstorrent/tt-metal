@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include "ckernel_addrmod.h"
 #include "llk_defs.h"
 #include "sfpi.h"
 #include "sfpu/ckernel_sfpu_converter.h"
@@ -11,6 +12,58 @@
 #include "ckernel_sfpu_recip.h"
 
 namespace ckernel::sfpu {
+
+// One row of calculate_addcdiv: result = in0 + (in1 * value) * (1 / in2), not yet stored. The row's store (and,
+// for a 16-bit Dest, its rounding) is issued by the next row, or by the caller after the last row.
+//
+// The reciprocal is sfpu_reciprocal_iter<2>, written out here with the same instructions on the same operands, so
+// that the other instructions of the row can go between its SFPMADs. An instruction that reads an SFPMAD result in
+// the very next cycle is held for one cycle; one that does not read it uses the cycle. Order of a row:
+//
+//   load in2 | (16-bit Dest: round the row before) | y = reciprocal estimate | t = in2 * y - 2
+//   load in1 | y1 = y * -t - 0 | in1 * value | 2 - in2 * y1
+//   t < 0 ? | y = y1 * (2 - in2 * y1) - 0 | end of the condition
+//   store the row before | load in0 | in1 * value * y + in0
+//
+// Only the last Newton-Raphson step is under the condition: its first SFPMAD writes a temporary that nothing else
+// reads, so issuing it for every lane changes no result and lets `in1 * value` separate it from y1.
+// The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; in2
+// and in1 are loaded before it, from one row ahead.
+// neg_zero is the -0.0 addend of the Newton-Raphson steps. FIRST_ROW loads it, behind the first SFPMAD, and it
+// stays in its LREG for the whole call.
+template <bool is_fp32_dest_acc_en, bool FIRST_ROW>
+sfpi_inline void _addcdiv_row_(
+    const uint off_in0,
+    const uint off_in1,
+    const uint off_in2,
+    const uint off_out,
+    sfpi::vFloat& result,
+    const sfpi::vFloat& value_float,
+    sfpi::vFloat& neg_zero) {
+    constexpr uint ahead = FIRST_ROW ? 0 : 1;
+
+    const sfpi::vFloat in2 = sfpi::dst_reg[off_in2 + ahead];
+    if constexpr (!FIRST_ROW && !is_fp32_dest_acc_en) {
+        result = float32_to_bf16_rne(result);
+    }
+    sfpi::vFloat y = sfpi::approx_recip(in2);
+    // See sfpu_reciprocal_iter for the negated t and the t < 0 check (t is NaN for in2 = 0 or in2 = inf).
+    const sfpi::vFloat t = in2 * y - sfpi::vConstFloatPrgm0;
+    const sfpi::vFloat in1 = sfpi::dst_reg[off_in1 + ahead];
+    if constexpr (FIRST_ROW) {
+        neg_zero = -0.0f;
+    }
+    const sfpi::vFloat y1 = y * -t + neg_zero;
+    const sfpi::vFloat scaled = in1 * value_float;
+    const sfpi::vFloat neg_t2 = sfpi::vConstFloatPrgm0 - in2 * y1;
+    v_if(t < 0) { y = y1 * neg_t2 + neg_zero; }
+    v_endif;
+    if constexpr (!FIRST_ROW) {
+        sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
+    }
+    const sfpi::vFloat in0 = sfpi::dst_reg[off_in0];
+    result = scaled * y + in0;
+}
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en, DataFormat data_format, int ITERATIONS>
 inline void calculate_addcdiv(
@@ -25,25 +78,30 @@ inline void calculate_addcdiv(
 
     // size of each tile in Dest is 64/SFP_DESTREG_STRIDE = 32 rows when using sfpi to load/store
     constexpr uint dst_tile_size_sfpi = 32;
+    const uint off_in0 = dst_index_in0 * dst_tile_size_sfpi;
+    const uint off_in1 = dst_index_in1 * dst_tile_size_sfpi;
+    const uint off_in2 = dst_index_in2 * dst_tile_size_sfpi;
+    const uint off_out = dst_index_out * dst_tile_size_sfpi;
     const sfpi::vFloat value_float = Converter::as_float(value);
 
+    // Rows are rotated by one store: row d's result is stored while row d + 1 is computed, and the last row's
+    // result after the loop.
+    sfpi::vFloat result;
+    sfpi::vFloat neg_zero;
+    _addcdiv_row_<is_fp32_dest_acc_en, true>(off_in0, off_in1, off_in2, off_out, result, value_float, neg_zero);
 #pragma GCC unroll 8
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::vFloat in0 = sfpi::dst_reg[dst_index_in0 * dst_tile_size_sfpi];
-        sfpi::vFloat in1 = sfpi::dst_reg[dst_index_in1 * dst_tile_size_sfpi];
-        sfpi::vFloat in2 = sfpi::dst_reg[dst_index_in2 * dst_tile_size_sfpi];
-        sfpi::vFloat result = in0 + (in1 * value_float * sfpu_reciprocal_iter<2>(in2));
-        if constexpr (!is_fp32_dest_acc_en) {
-            result = float32_to_bf16_rne(result);
-        }
-        sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = result;
-        sfpi::dst_reg++;
+    for (int d = 1; d < ITERATIONS; d++) {
+        _addcdiv_row_<is_fp32_dest_acc_en, false>(off_in0, off_in1, off_in2, off_out, result, value_float, neg_zero);
     }
+    if constexpr (!is_fp32_dest_acc_en) {
+        result = float32_to_bf16_rne(result);
+    }
+    sfpi::dst_reg[off_out].mode(ADDR_MOD_6) = result;
 }
 
 template <bool APPROXIMATION_MODE>
 void init_addcdiv() {
-    // The body runs sfpu_reciprocal_iter<2> in every mode, so program its 2.0 constant in every mode:
+    // The body runs the steps of sfpu_reciprocal_iter<2> in every mode, so program its 2.0 constant in every mode:
     // sfpu_reciprocal_init<true> leaves vConstFloatPrgm0 to whichever init ran before.
     sfpu_reciprocal_init<false /*APPROXIMATE*/>();
 }
