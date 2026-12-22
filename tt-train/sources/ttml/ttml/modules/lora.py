@@ -416,6 +416,20 @@ _LORA_MODULE_MAP: dict[type, type] = {
     LinearLayer: LoraLinear,
 }
 
+# Modules whose forward passes raw ``wX.weight.tensor`` straight into fused ``ttml.ops.swiglu.swiglu`` and would
+# silently skip LoRA adapters until their SwiGLU fallback lands (#70959). Checked by (module, qualname) to avoid
+# importing ``ttml.models`` from ``ttml.modules``.
+_UNSUPPORTED_LORA_PARENTS: frozenset[tuple[str, str]] = frozenset(
+    {
+        ("ttml.models.deepseek.transformer", "DeepSeekMLP"),
+        ("ttml.models.deepseek.moe", "Expert"),
+    }
+)
+
+
+def _is_unsupported_lora_parent(module: AbstractModuleBase) -> bool:
+    return any((cls.__module__, cls.__qualname__) in _UNSUPPORTED_LORA_PARENTS for cls in type(module).__mro__)
+
 
 class LoraModel(AbstractModuleBase):
     """Wraps a model, freezes its parameters, and injects LoRA adapters.
@@ -501,6 +515,11 @@ class LoraModel(AbstractModuleBase):
             full_name = f"{prefix}.{name}" if prefix else name
 
             if any(p.search(full_name) for p in patterns):
+                if _is_unsupported_lora_parent(module):
+                    raise NotImplementedError(
+                        f"Cannot apply LoRA to '{full_name}': {type(module).__name__} calls fused swiglu on raw "
+                        "weight tensors and would silently skip LoRA adapters (tracked in #70959)"
+                    )
                 lora_cls = _LORA_MODULE_MAP.get(type(child))
                 if lora_cls is None:
                     raise RuntimeError(

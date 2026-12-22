@@ -894,6 +894,34 @@ def test_lora_blocks_and_model_config_validation(expect_error):
     assert not frozen, "invalid LoraConfig must fail before freezing base parameters"
 
 
+def test_lora_model_refuses_deepseek_mlp_and_expert_projections(expect_error):
+    from ttml.models.deepseek.moe import Expert
+    from ttml.models.deepseek.transformer import DeepSeekMLP
+
+    class _FakeLinear(AbstractModuleBase):
+        pass
+
+    def _stub_deepseek(cls):
+        mod = cls.__new__(cls)
+        AbstractModuleBase.__init__(mod)
+        mod.w1 = _FakeLinear()
+        return mod
+
+    with expect_error(NotImplementedError, "DeepSeekMLP.*fused swiglu"):
+        LoraModel(_stub_deepseek(DeepSeekMLP), LoraConfig(rank=4, target_modules=["w1"]))
+
+    with expect_error(NotImplementedError, "Expert.*fused swiglu"):
+        LoraModel(_stub_deepseek(Expert), LoraConfig(rank=4, target_modules=["w1"]))
+
+    class _FakeMoE(AbstractModuleBase):
+        def __init__(self):
+            super().__init__()
+            self.shared_experts = _stub_deepseek(DeepSeekMLP)
+
+    with expect_error(NotImplementedError, r"shared_experts\.w1.*DeepSeekMLP"):
+        LoraModel(_FakeMoE(), LoraConfig(rank=4, target_modules=[r"shared_experts\.w1"]))
+
+
 @pytest.mark.requires_device
 @pytest.mark.parametrize(
     ("rows", "adapted", "rank", "frozen_b"),

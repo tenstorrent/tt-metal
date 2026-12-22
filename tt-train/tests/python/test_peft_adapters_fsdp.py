@@ -122,9 +122,9 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
 
         live_out = export_peft(lora, spec, tmp_path / "live", base_model_name_or_path="base")
 
-        # Replicated (unsharded) model with the same canonical weights exports the exact same adapter files.
+        # Replicated (unsharded) model loaded from the same generated canonical arrays exports the exact same files.
         _, rep_lora, rep_spec = _build(strategy=TPStrategy.NONE, use_fsdp=False)
-        dcp.assign_canonical(rep_lora, {name: np.asarray(a, dtype=np.float32) for name, a in saved.items()})
+        dcp.assign_canonical(rep_lora, saved)
         rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
         assert_same_adapter_dir(rep_out, live_out)
 
