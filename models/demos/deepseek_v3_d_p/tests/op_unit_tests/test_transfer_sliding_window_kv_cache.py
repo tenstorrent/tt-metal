@@ -10,6 +10,7 @@ import torch
 
 import ttnn
 from models.common.utility_functions import is_blackhole
+from models.demos.deepseek_v3_d_p.tests import _reuse
 from models.demos.deepseek_v3_d_p.tests.glm54.sliding_window_cache_test_utils import (
     STRIPE,
     active_kv_rows,
@@ -30,7 +31,11 @@ from models.demos.deepseek_v3_d_p.tt.glm54.two_bank_index import WINDOW_FORMATS
 
 pytestmark = [
     pytest.mark.parametrize(
-        "mesh_device, device_params", window_mesh_params(rows=(8, 4)), indirect=["mesh_device"], scope="module"
+        "mesh_device, device_params",
+        window_mesh_params(rows=(8, 4)),
+        indirect=["mesh_device"],
+        # The optional reuse registry can close a failed test's mesh between items.
+        scope="function" if _reuse.reuse_enabled() else "module",
     ),
     pytest.mark.skipif(not is_blackhole(), reason="Blackhole mesh"),
     pytest.mark.timeout(300),
@@ -167,7 +172,7 @@ def _check_invalid_metadata(mesh, inputs, saved, active, chunk):
 
 @pytest.mark.parametrize("fmt", list(WINDOW_FORMATS))
 def test_transfer_sliding_window_kv_cache_rebinds_runtime_arguments(mesh_device, fmt):
-    """Two live sets of buffers. A cache hit must bind every address and the new layer."""
+    """Check both KV buffers after a cache hit with fresh inputs and a different layer."""
     mesh = mesh_device
     mesh.enable_program_cache()
     chunk = STRIPE * mesh.get_num_devices()

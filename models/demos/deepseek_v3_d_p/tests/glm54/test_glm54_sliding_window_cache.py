@@ -125,7 +125,14 @@ def test_sliding_window_cache_traced_write_matches_scalar_write(mesh_device, exp
                 cluster_axis=0,
                 tp_axis=1,
             )
-            assert_equal(cache_bytes(ref), actual, name=f"traced write start={s} count={n}")
+            expected = cache_bytes(ref)
+            assert_equal(expected, actual, name=f"traced write start={s} count={n}")
+            if s == 0:
+                # The last layer of slot 1 exercises the padded 32-entry stride on 4x4.
+                cache.save([*meta, None], 27)  # Production metadata also carries a RoPE field.
+                chip, row = cache.layout.entry(1, 27)
+                saved = cache_bytes(cache.saved_kv)[chip, row : row + 128]
+                assert_equal(expected[-1, STRIPE - 128 : STRIPE], saved, name="saved KV slot 1 layer 27")
 
 
 def _usage(mesh):
