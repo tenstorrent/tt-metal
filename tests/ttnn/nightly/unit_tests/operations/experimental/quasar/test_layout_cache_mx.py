@@ -1,0 +1,175 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
+
+# SPDX-License-Identifier: Apache-2.0
+
+"""typecast, untilize, to_layout and paged_update_cache with MX (OCP microscaling) tensors on Quasar."""
+
+import pytest
+import torch
+
+import ttnn
+from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.mx_test_utils import (
+    check,
+    mx_round_trip,
+    pcc_floor,
+    skip_unless_quasar,
+    to_device,
+)
+
+DTYPES = [ttnn.mxint8, ttnn.mxfp8_e4m3, ttnn.mxint4]
+
+
+@pytest.fixture(autouse=True)
+def _quasar_only(device):
+    skip_unless_quasar(device)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.mxint4, ttnn.mxint8])
+def test_typecast_bf16_mx_round_trip(device, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    bf16 = to_device(device, x, ttnn.bfloat16)
+    mx = ttnn.typecast(bf16, dtype)
+    assert mx.dtype == dtype
+    # The device quantizes the bf16-rounded input, so a value near a rounding boundary can land on the other side of
+    # it versus the host quantizing the float32 input: compare with the format's floor, not exactly.
+    check(mx_round_trip(x, dtype), ttnn.to_torch(mx), pcc_floor(dtype))
+    back = ttnn.typecast(mx, ttnn.bfloat16)
+    assert back.dtype == ttnn.bfloat16
+    # MX -> bf16 is lossless, so the round trip must hold exactly the values the MX tensor held.
+    check(ttnn.to_torch(mx), ttnn.to_torch(back), 0.9999)
+
+
+@pytest.mark.parametrize("src, dst", [(ttnn.mxint8, ttnn.mxfp8_e4m3), (ttnn.mxfp8_e4m3, ttnn.mxint8)])
+def test_typecast_mx_to_mx_height_sharded(device, src, dst):
+    # Same-size MX formats take the sharded factory, whose output buffer the compute kernel must pop itself
+    # (OUT_SELF_LOOP) or the cast never finishes on Quasar (#68923).
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    sharded = ttnn.create_sharded_memory_config(
+        (32, 96),
+        core_grid=ttnn.CoreRangeSet({ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(1, 0))}),
+        strategy=ttnn.ShardStrategy.HEIGHT,
+        use_height_and_width_as_shard_shape=True,
+    )
+    mx_in = to_device(device, x, src, memory_config=sharded)
+    out = ttnn.typecast(mx_in, dst, memory_config=sharded)
+    assert out.dtype == dst
+    assert out.memory_config().is_sharded()
+    # The device casts through bf16: the expected result is the input's values quantized to the target format.
+    check(mx_round_trip(ttnn.to_torch(mx_in).to(torch.float32), dst), ttnn.to_torch(out), pcc_floor(src, dst))
+
+
+# A tile-size change falls back to the general factory reading the sharded tensor.
+@pytest.mark.parametrize("src, dst", [(ttnn.mxint8, ttnn.bfloat16), (ttnn.bfloat16, ttnn.mxint4)])
+def test_typecast_mx_bf16_height_sharded(device, src, dst):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    shard_grid = ttnn.num_cores_to_corerangeset(2, device.compute_with_storage_grid_size(), True)
+    spec = ttnn.ShardSpec(shard_grid, [32, 96], ttnn.ShardOrientation.ROW_MAJOR)
+    mem_config = ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec)
+    mx_in = to_device(device, x, src, memory_config=mem_config)
+    out = ttnn.typecast(mx_in, dst)
+    assert out.dtype == dst
+    assert out.memory_config().is_sharded()
+    check(mx_round_trip(ttnn.to_torch(mx_in).float(), dst), ttnn.to_torch(out), pcc_floor(src, dst))
+
+
+@pytest.mark.parametrize(
+    "src_dtype, dst_dtype", [(ttnn.mxint8, ttnn.int32), (ttnn.int32, ttnn.mxint8), (ttnn.mxfp8_e4m3, ttnn.uint8)]
+)
+def test_typecast_mx_integer_rejected(device, src_dtype, dst_dtype, expect_error):
+    x = torch.randint(-50, 50, (1, 1, 32, 32))
+    if src_dtype == ttnn.int32:
+        src = ttnn.from_torch(x.to(torch.int32), dtype=src_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    else:
+        src = to_device(device, x.float(), src_dtype)
+    with expect_error(RuntimeError, "MX data format only to or from bfloat16"):
+        ttnn.typecast(src, dst_dtype)
+
+
+# 64x96 fits the one-pass layout-change program, 50x70 does not; MX takes the separate steps either way.
+@pytest.mark.parametrize("shape", [(1, 1, 64, 96), (1, 1, 50, 70)])
+@pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp8_e4m3])
+def test_typecast_mx_layout_change(device, shape, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(shape)
+    rm = ttnn.from_torch(x.to(torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    mx = ttnn.typecast(rm, dtype, output_layout=ttnn.TILE_LAYOUT)
+    assert mx.dtype == dtype
+    assert mx.layout == ttnn.TILE_LAYOUT
+    check(mx_round_trip(x.to(torch.bfloat16).float(), dtype), ttnn.to_torch(mx), pcc_floor(dtype))
+    back = ttnn.typecast(mx, ttnn.bfloat16, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+    assert back.dtype == ttnn.bfloat16
+    assert back.layout == ttnn.ROW_MAJOR_LAYOUT
+    check(ttnn.to_torch(mx), ttnn.to_torch(back), 0.9999)
+
+
+def test_typecast_mx_row_major_output_rejected(device, expect_error):
+    rm = ttnn.from_torch(torch.randn(1, 1, 64, 96).to(torch.bfloat16), layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    with expect_error(RuntimeError, "requires TILE output layout"):
+        ttnn.typecast(rm, ttnn.mxint8, output_layout=ttnn.ROW_MAJOR_LAYOUT)
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_untilize_mx(device, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    out = ttnn.untilize(to_device(device, x, dtype))
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert out.dtype == ttnn.bfloat16
+    check(mx_round_trip(x, dtype), ttnn.to_torch(out), pcc_floor(dtype))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_to_layout_mx_to_row_major(device, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96)
+    out = ttnn.to_layout(to_device(device, x, dtype), ttnn.ROW_MAJOR_LAYOUT)
+    assert out.layout == ttnn.ROW_MAJOR_LAYOUT
+    assert out.dtype == ttnn.bfloat16
+    check(mx_round_trip(x, dtype), ttnn.to_torch(out), pcc_floor(dtype))
+
+
+@pytest.mark.parametrize("dtype", DTYPES)
+def test_to_layout_row_major_bf16_to_mx_tile(device, dtype):
+    torch.manual_seed(0)
+    x = torch.randn(1, 1, 64, 96).to(torch.bfloat16)
+    rm = ttnn.from_torch(x, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device)
+    out = ttnn.to_layout(rm, ttnn.TILE_LAYOUT, dtype=dtype)
+    assert out.layout == ttnn.TILE_LAYOUT
+    assert out.dtype == dtype
+    check(mx_round_trip(x.float(), dtype), ttnn.to_torch(out), pcc_floor(dtype))
+
+
+@pytest.mark.parametrize("dtype", [ttnn.mxint8, ttnn.mxfp8_e4m3])
+def test_paged_update_cache_mx_cache(device, dtype):
+    torch.manual_seed(0)
+    num_users, num_heads, head_dim, max_seq_len = 2, 1, 64, 128
+    cache = torch.randn(num_users, num_heads, max_seq_len, head_dim)
+    cachett = ttnn.from_torch(cache, dtype=dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    x = torch.randn(1, num_users, num_heads, head_dim).bfloat16().float()
+    x_pad = torch.nn.functional.pad(x, (0, 0, 0, 32 - num_heads), "constant", 0)
+    xt = ttnn.Tensor(x_pad, ttnn.bfloat16).to(ttnn.TILE_LAYOUT)
+    xt = ttnn.reshape(xt, ttnn.Shape([1, num_users, num_heads, head_dim]))
+    num_cores = num_users
+    shard_grid = ttnn.num_cores_to_corerangeset(num_cores, device.compute_with_storage_grid_size(), True)
+    spec = ttnn.ShardSpec(
+        shard_grid,
+        [xt.volume() // xt.padded_shape[-1] // num_cores, xt.padded_shape[-1]],
+        ttnn.ShardOrientation.ROW_MAJOR,
+    )
+    xt = xt.to(device, ttnn.MemoryConfig(ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, spec))
+
+    idxs = [3, 40]
+    cachett = ttnn.experimental.paged_update_cache(cachett, xt, update_idxs=idxs, share_cache=False)
+    assert cachett.dtype == dtype
+
+    got = ttnn.to_torch(cachett)
+    # compare the updated rows
+    for i, idx in enumerate(idxs):
+        check(
+            mx_round_trip(x.permute(1, 2, 0, 3)[i : i + 1], dtype).reshape(1, -1),
+            got[i, :, idx : idx + 1, :].reshape(1, -1),
+            pcc_floor(dtype),
+        )

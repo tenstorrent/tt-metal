@@ -12,10 +12,315 @@
 *Slide-style status deck. Each `---` is a slide. Keep slides to one screen.*
 ***Chronological: newest week first.***
 
-Two platforms, and the distinction runs through everything below.** *craq-sim* is a fast functional
-simulator (~15 s/run, deterministic) with no transfer latency and no contention — it is where all development
-happens. The *hardware emulator* is the closest thing to real behaviour we can get; it is available but far
-less accessible, so it is spent deliberately and rarely. **Never mix numbers from the two.**
+**Two platforms, and the distinction runs through everything below.** *ttsim*, the release that
+`tt_metal/ttsim-version` pins, is a fast functional simulator (deterministic) with no transfer latency and no
+contention. All development has run on it since 2026-11-10. Its cycles count simulator steps, not time. Results
+before 2026-11-10 ran on *craq-sim*, a fork of ttsim with the same limits, unless they name ttsim. The owner
+retired craq-sim on 2026-11-13. The *hardware emulator* is the closest thing to real behaviour we can get; it is
+available but far less accessible, so it is spent deliberately and rarely. **Never mix numbers from the simulator
+and the emulator.**
+
+# ► Week of 2026-12-14 — one bfloat16 and one MX operand take an activation
+
+## 1. TL;DR
+
+- **A bfloat16 + MX pair takes an activation** (tt-metal#69692). The native gate admitted one bfloat16 and one MX
+  operand only without an activation, so the VAD and OFT ResNet residual adds (a fused RELU) could not run with an MX
+  operand. It now admits an activation on a, on b or on the result. MX with a subtile broadcast and an activation
+  stays refused, and the output rule does not change: a's format, bfloat16 from an MX input, or MX from a bfloat16 a.
+- **One condition changes, and no kernel.** The old refusal and the new one differ only for the pair with an
+  activation, no subtile broadcast and an admitted output, so no other op changes its route. The unpacker expands
+  each operand to Float16_b; an activation on an operand runs into a ring of its own (Float16_b for the MX operand);
+  a RELU on the result alone is the packer's, which clamps before it picks each MX block's scale.
+- **89 new exact cases** in `test_binary_ng_mx.py`: add (FPU kernel) and multiply (SFPU kernel), the MX operand as a
+  or as b, a RELU or a SQUARE on the result, on a or on b, and a RELU on both operands with a SQUARE on the result,
+  into bfloat16 or MX (56); the three MX tile sizes at five placements with a RELU on the result or on the MX operand
+  (30); an outer-dim broadcast (2); and the issue's repro, a bfloat16 a and an mxfp8_e5m2 b with a RELU (1).
+- **Green on ttsim v1.18.0:** the 89 new cases passed (all 89 were refused before the change). The MX module gave
+  236 passed, 2 skipped and 1 known expected failure; the codec's host test gave 40 passed and its 13 known expected
+  failures. Three planted defects were each caught on every case they were predicted to fail: the packer's RELU off
+  (25 cases), an operand's activation skipped (56), the SFPU activation on the result skipped (16).
+- **The packer's RELU is the one that Quasar conv uses.** Its July defect, one 16x16 face per tile left unclamped in
+  conv, was a software bug: `pack_init` reset the RELU config (tt-metal#50711), fixed by #50849. A binary_ng program
+  with a RELU on the result sets the RELU once, after start-up, and never initializes the packer again, and every
+  RELU case compares all four faces of each tile exactly.
+- **Generality to-dos** (`QUASAR_PARITY_GAPS.md` §5): the gate admits any activation beside the pair, but only RELU
+  and SQUARE ran; a bfloat16 x MX multiply without an activation has no test; no test asserts the refusals that stay.
+- **The public MX docstrings are corrected.** The six `ttnn.experimental.quasar` binary ops with MX text said that
+  activations are not supported with MX. They now say that a subtile broadcast or an activation is supported, but not
+  both in one call, and that a scalar is not supported beside an MX tensor.
+
+---
+
+# ► Week of 2026-12-07 — row-major runs through the front end, and a float32/bfloat16 pair runs native
+
+## 1. TL;DR
+
+- **Row-major operands run through the front end** (tt-metal#68456). A `ttnn.experimental.quasar` binary op
+  tilizes each row-major operand with the Quasar `to_layout`, runs the TILE op, and untilizes the result when both
+  operands are row-major (a Python scalar counts as row-major). The result has the logical shape, with no tile
+  padding. This costs 4 programs for tensor-tensor and 3 for tensor-scalar. The device op still takes TILE operands
+  only. A preallocated output beside row-major inputs stays refused, as in production. Native row-major kernels are
+  a follow-up, behind a go/no-go threshold on ttsim-perf cycles.
+- **One float32 and one bfloat16 operand, either way round, run native** for add, subtract, multiply, divide,
+  maximum and minimum, also in fast and approximate mode. They take the SFPU kernel in a 32-bit DST, so the result
+  is the float32 op on the device operands, rounded to nearest even into a bfloat16 output. The output dtype follows
+  a, as in production (dchen, 2026-12-08). The output is float32 or bfloat16.
+- **The pair runs on the generic SFPU kernel, with no pair code.** Each operand takes the route its width allows
+  (tt-metal#63990): the float32 operand unpacks to Dest, and the bfloat16 operand goes through SrcA and the
+  datacopy. Two generic fixes let one kernel mix the two routes. In the Quasar LLK API, an unpack-A init without
+  broadcast on the SrcA route in a 32-bit Dest (`copy_init`, `pack_untilize_init` and the 16-bit `transpose_init`),
+  in a kernel that unpacks to Dest, now sets unpacker 1 to that operand's format: each SrcA-route MOP retags SrcB
+  through unpacker 1, and after a float32 start-up unpacker 1 held Float32. A kernel that does not unpack to Dest
+  keeps its code. In the binary_ng kernel helper, `expand_dfb` now puts SrcA back in the
+  physical-LHS format after it expands a held operand. Every other binary_ng program keeps its define set and its
+  sync mode.
+- **One known defect:** x / (bfloat16 -0.0) on the pair gives the result of x / +0.0: the inf of the wrong sign,
+  and inf for NaN. The 32-bit-Dest datacopy is an ELWADD with a cleared SrcB, and it turns the -0.0 into +0.0 before
+  the SFPU sees it. A strict expected failure asserts the 119 differing elements of its tile (the 5 pairs with a
+  -0.0 divisor). The LLK fix is tracked in tt-metal#69237 (open).
+- **The gate refuses what is not validated on the pair:** a subtile broadcast of the bfloat16 operand (it would need
+  `unary_bcast` in a kernel that unpacks to Dest), an op beyond the six, a user activation, and an output other than
+  float32 or bfloat16. A float32 broadcast operand is admitted: the reader fills it.
+- **maximum and minimum keep the requested output dtype.** The Quasar tensor-tensor `maximum` and `minimum` now
+  pass `dtype` to the op, as production does. Before, they dropped it and returned a's dtype. So a `dtype` that
+  the gate does not admit is now refused, for example `maximum(bf16, bf16, dtype=float32)`. The tensor-scalar
+  forms still drop it (`QUASAR_PARITY_GAPS.md` §7).
+
+## 2. Verification
+
+Every run used ttsim v1.17.1, the release that `tt_metal/ttsim-version` pins. The labels are runs of the stage's
+untracked evidence packet.
+
+- **Red, then green**, on the 41 new or changed test ids. Before the change, all 41 failed with "is not supported
+  for a" (`red2`). After the change, 40 pass and the -0.0 divide case is the strict expected failure (`green4`).
+- **The prediction of the -0.0 divide case was corrected once.** The first green run found 119 differing elements
+  where the frozen prediction said 23 (NaN / -0.0 alone). An earlier probe had compared with
+  `abs(g - e) <= abs(e) * 2**-21`, which is true for inf against -inf, so it had hidden the sign of the inf. The
+  amendment rests on three control runs (the old prediction fails on the correct output, the new one passes, and
+  the new one fails on a changed set) and on a second source: the tt-llk SFPU test models the 32-bit-Dest datacopy
+  as an add of zero (`datacopy_adds_zero`).
+- **Planted defects**: 14 plants, one or more per check, and each was caught. Each revert passed its tests again.
+  The table below names them.
+- **The whole module**: 503 passed, 1 skipped and 4 expected failures (the 3 of the base and the -0.0 divide
+  case). Against the base (474 passed, 1 skipped, 3 expected failures), only the 30 new ids differ.
+- **The six suite files, one process each**: no_bcast 114 passed and 2 expected failures, bcast 134, scalar 27,
+  resnet_add 10, descriptor_cache_hit 4, activation_formats 112 passed and 10 skipped. The MX suite: 147 passed, 2
+  skipped, 1 expected failure. binary_composite: 19.
+- **Other callers of the changed shared code** (a 16-bit `copy_init` on a 32-bit Dest): Quasar softmax 70, max_pool2d
+  with indices 8 and the OFT case 2, the qwen3 typecast 2. The VAD files: test_add 13 passed (7 bfloat8_b cases
+  deselected: Quasar has no bfloat8_b), test_multiply 7, test_linear 16, test_to_layout 24.
+- **LLK gtests**: the new gtest `TensixCopy16BitOn32BitDestAfterFloat32Startup` aborts on the base (ttsim
+  `check_unpack_formats: in_fmt=5 out_fmt=0`: a bfloat16 input against the Float32 output format left in unpacker 1)
+  and passes with fix 1. `*ReconfigSrcA` with LLK asserts on: 2 passed. The union of the Quasar LLK gtest entries of
+  `quasar_regression_tests.yaml`: 862 tests, 735 passed and 127 skipped, as on the base. In one process,
+  `QuasarComputePackUntilizeDstInt32` aborts after `QuasarComputeUnpackTilizeA_B` (ttsim
+  `UNPACK_STRIDE_NO_WRITE=1`), on the base code too, and passes alone; the runner runs it alone.
+- **Compare with the base**: no existing test changes its outcome, except the cases that the change fixes
+  (FAILED or XFAIL before, PASSED now: `test_add` B8, B9 and `test_add_fp32_row_major`,
+  `test_multiply_scalar_fp32_row_major`, `test_linear` L16 and L17).
+- **clang-tidy, clang-format, black**: clean on the changed files.
+- **Second commit: tests for the final parity review**, with no product code change. 10 new cases. `maximum` and
+  `minimum` of a bfloat16 pair with `dtype=float32` raise the gate's "not supported" error (2 ids of
+  `test_native_mixed_dtype_refused`, now 9). A one-element float32 operand (VALUE mode) beside a full bfloat16 one,
+  on a and on b, into a float32 and a bfloat16 output, and on b in L1, matches the oracle exactly (6 cases of
+  `_MIXED_DTYPE_BCAST`, now 13 in each of its 4 config ids). `maximum` and `minimum` of a float32 pair into bfloat16
+  give the float32 result rounded to nearest even (2 ids of `test_native_output_formats_match_the_model`, now 76).
+  6 planted defects, each caught; each revert passed. Runs: refused 9 passed, VALUE broadcast 4 passed, output
+  formats 76 passed, no_bcast 114 passed and 2 expected failures; black clean.
+- **Third commit: the fixes for the Copilot review of PR #69236.** Three fixes. (1) On the tail ring of the generic
+  SFPU kernel, each copy has its own Dest loan, as on the main path: on the pair, one copy unpacks to Dest and the
+  other is MATH's datacopy from SrcA. ttsim does not model two writers under one loan, so no test can fail on the old
+  code; this stays an open risk until the tail-ring cases run on the emulator or on silicon. (2) The front end refuses
+  an MX or block-float output dtype when both operands are row-major (a scalar b counts as row-major): "a row-major
+  output cannot have the dtype ...". Before, an MX dtype ran and the untilize returned bfloat16, and the gate refused
+  a block-float dtype ("is not supported"). (3) The front end forwards `sub_core_grids` to its tilize and untilize, as
+  production does (not for a sharded tensor). So a tall, tile-aligned row-major result on a grid is refused by the
+  untilize ("sub_core_grids untilize only supports tensors with a single tile-row height"), as in production; a shape
+  that is not tile-aligned takes the grid at any height. 12 new ids, all red before the fixes and green after them:
+  `test_row_major_with_a_tile_only_dtype_is_refused` (10 ids: mxint8, mxfp8_e4m3, mxfp4, bfloat8_b, bfloat4_b, with b
+  a tensor or a scalar; for MX, one TILE operand still gives a TILE result in that dtype),
+  `test_row_major_tall_result_on_a_sub_core_grid_is_refused` (1) and `test_native_row_major_runs_on_the_sub_core_grid`
+  (1: the device profiler shows kernel zones on exactly 16 clusters, the size of the grid, and the result is exact). 5
+  planted defects, each caught, each revert passed: no guard (10 of 10 fail), a guard that skips a scalar b (5 of 5),
+  a guard on either row-major operand (6 of 6), the input conversions off the grid (1 of 1, "the profiler shows 32"),
+  the result conversion off the grid (2 of 2). Runs: the module 508 passed, 1 skipped and 4 expected failures;
+  no_bcast 125 passed and 2 expected failures; bcast 134, scalar 27, resnet_add 10, descriptor_cache_hit 4,
+  activation_formats 112 passed and 10 skipped, MX 147 passed, 2 skipped and 1 expected failure, binary_composite 19;
+  VAD test_add 13 (7 deselected), test_multiply 7, test_linear 16; black, clang-format and clang-tidy clean.
+- **Fourth commit: the LLK review of PR #69236.** Fix 1 is now gated on `DST_ACCUM_MODE && UnpackToDestEn`, the
+  kernel-wide flag, not on the call site's `unpack_to_dest`. So the 16-bit `transpose_init` also sets unpacker 1: it
+  passes `unpack_to_dest=false` (UNP_DEST cannot transpose), and its MOP still retags SrcB through unpacker 1.
+  `copy_init` and `pack_untilize_init` keep the gate they had. A caller audit found one changed call site and no kernel
+  that relies on unpacker 1's old state. The new LLK gtest `TensixTranspose16BitOn32BitDestAfterFloat32ToDest` (a
+  float32 copy to Dest, then `transpose_init` and `transpose_tile` of a bfloat16 operand, with a bit-exact golden)
+  aborts on the third commit (ttsim `check_unpack_formats: in_fmt=5 out_fmt=0`) and passes with the fix. 3 planted
+  defects, each caught, each revert passed: the narrow gate back (1 of 1 fails), no reconfig (2 of 2: the new gtest
+  and the copy gtest), the non-transpose init for a transpose request (1 of 1: 3968 of 8192 elements wrong). Runs: the
+  module 508 passed, 1 skipped and 4 expected failures; the other binary_ng suites and the VAD files as for the third
+  commit; the union of the Quasar LLK gtests 863 tests, 736 passed and 127 skipped (the base and the new gtest); the
+  copy and transpose gtests with LLK asserts on, 2 passed; `*ReconfigSrcA` 2 passed; `test_quasar_transpose_shrink.py`
+  4 passed; clang-format and clang-tidy clean. No Quasar test runs a kernel that the wider gate newly reaches (welford,
+  the matmul in0 transpose, moe_grouped_topk), so the gtest stands in for them.
+- **Fifth commit: the LLK review of PR #69236, SrcB reconfig tracking.** SrcB reconfig tracking compares table formats
+  only, so it does not see fix 1's write of unpacker 1, and the Quasar inits that unpack an operand into SrcB did not
+  set its format. So "SrcB op on Y, SrcA-route copy of X, SrcB op on Y" unpacked Y with X's format. The gdn decode and
+  spec step kernels have this order (their tests run on Blackhole only), so the fourth commit's "no kernel relies on
+  unpacker 1's old state" was wrong. Now one helper, `llk_unpack_set_unp1_format`, sets unpacker 1 to the format of the
+  operand that it reads, in a kernel that unpacks to a 32-bit Dest. Each init that unpacks an operand into SrcB calls it
+  (eltwise binary and broadcast, matmul before the MxFp4 override, reduce with the data operand for a row SUM or AVG,
+  tilize-AB, the unpack-A broadcast and dest-reuse routes, two experimental inits), and fix 1 goes through it. It skips
+  a Float32 or Int32 table format, which SrcB does not take. Three new LLK gtests run an Int8 op, a Float16_b copy on
+  the SrcA route and the same Int8 op: `TensixTestMatmulInt8AroundBf16CopyOn32BitDest`,
+  `TensixTestEltwiseAddInt8AroundBf16CopyOn32BitDest` and `TensixComputeReduceRowInt8AroundBf16CopyOn32BitDest`. Each
+  aborts on the fourth commit (ttsim `check_unpack_formats: in_fmt=14 out_fmt=5`) and gives the exact Int32 result with
+  the fix. The new case `test_quasar_matmul_reuse_config_fp32_partials_to_dest` runs `transpose_a` with float32 partials
+  unpacked to Dest, so the in0 transpose takes the gated SrcA route. 5 planted defects, each caught, each revert passed:
+  no call in the matmul init (1 of 1 fails), the helper writes unpacker 0 (2 of 2), the non-transpose init for a
+  transpose request (1 of 1: PCC 0.04), no call in the binary init (1 of 1), no call in the reduce init (1 of 1). Runs:
+  the union of the Quasar LLK gtests 866 tests, 739 passed and 127 skipped (the fourth commit's plus the three new
+  gtests); the new matmul and add gtests, the 16-bit-on-32-bit-Dest gtests and `QuasarMatmulInt8/*` with LLK asserts on,
+  6 passed (the reduce gtest also passes with them); the matmul reuse module 10 passed; the fp32-partials matmul cases
+  of the unified (9), legacy MX (16) and batched DRAM-sharded (3) tests passed; the module and the other binary_ng
+  suites and the VAD files with the same outcome for every test id as for the fourth commit; clang-format, clang-tidy
+  and black clean. ttsim does not model the precision of an unpacker's output format, so the review's float example
+  cannot fail there; the tests use Int8, a pair that ttsim refuses.
+- **Not run**: a Wormhole or Blackhole device, the emulator, silicon, and any performance measurement. Two LLK gtests
+  of the union fail on the base under this ttsim and are left out: one hangs, and one aborts after the test before
+  it (it passes alone).
+
+| Plant | What it broke | Result |
+|---|---|---|
+| P1 | the row-major front end does not untilize the result of two row-major operands | 6 of 6 row-major cases fail |
+| P2 | the row-major front end passes a in the place of b | 6 of 6 row-major cases fail |
+| P3 | the refusal of a preallocated output beside row-major inputs | 1 of 1 fails |
+| P4 | fix 1 (the unpacker-1 reconfig of the SrcA route) | 18 of 18 pair cases fail |
+| P5 | fix 2 (SrcA back in the physical-LHS format after `expand_dfb`) | 4 of 4 held-operand cases fail |
+| P6 | the SFPU op reads a's Dest slot for both operands | 23 cases fail |
+| P7 | maximum and minimum drop `dtype` | 3 of 3 fail |
+| P8 | the pair leaves the SFPU route in fast and approximate mode | 2 of 2 fail |
+| P9 | the program hash leaves out b's dtype | 1 of 1 fails |
+| P10-P13 | the gate admits a bf16 broadcast, atan2, a user activation or an MX output | each refusal fails |
+| P14 | the gate admits float32 beside int32 or mxint8 | its refusal cases fail |
+
+---
+
+# ► Week of 2026-11-30 — where with two tensors and one scalar runs native
+
+## 1. TL;DR
+
+- **`ttnn.experimental.quasar.where` is new.** It takes the arguments of `ttnn.where`. `where(c, s, t)` (WHERE_TST)
+  and `where(c, t, s)` (WHERE_TTS), two tensors and one scalar, run the native factory. The form of three tensors
+  and the form of one tensor and two scalars call the mainline `ttnn.where`, which runs them on Quasar. The OFT
+  `test_where` calls the entry for all three forms, so its tensor-scalar-tensor case (tt-metal#66119) runs on Quasar.
+- **The native gate admits where for a bf16 condition, tensor value and output of one shape**, in 32x32 tiles, each
+  interleaved in L1 or DRAM, with no activation. It refuses every other where with a scalar with "not supported":
+  fp32, block floats, mixed dtypes, a subtile or outer-dim broadcast, a shard and row-major. The entry does no
+  typecast of the condition. As the mainline where does, the output takes `memory_config`, else the tensor value's
+  memory config.
+- **The SFPU kernel has a where branch** under its own defines (`WHERE_TST`, `WHERE_TTS`). It copies c into DST
+  slot 3i and t into 3i + 2 (TST) or 3i + 1 (TTS), fills the scalar into the other slot (`fill_tile_bitcast`), and
+  runs `where_tile(3i, 3i + 1, 3i + 2, 3i)`. The code of every other op is the same. The branch does not compile
+  beside a tail ring, a broadcast mode or an activation, which the gate refuses for where.
+- **The batch rule counts DST slots per tile**: 1 on the FPU kernel, 2 on the SFPU kernel, 3 on its where branch. So
+  where runs a DM batch and a compute batch of 2 in a 16-bit DST, and a set `TTNN_QSR_TILES_PER_CYCLE` above 2 is
+  refused. Every other op keeps its batch.
+- **The host rounds the scalar to bf16, to nearest even** (`bfloat16(float)`, torch's result for a Python scalar
+  beside a bf16 tensor), and passes it to the compute kernel as fp32 bits in a runtime arg. The scalar stays in the
+  program hash, because a cache hit sets only the tensor bindings again.
+- **The oracle is exact**: `torch.where` on the device operands, with the scalar rounded to bf16. where selects a
+  value and computes none.
+- **One known defect, D1, predicted.** Quasar's where LLK (`calculate_where_operands`, which the mainline where runs
+  too) reads a -0 or negative-subnormal condition as true and a positive-subnormal one as false, and the copy into DST
+  flushes a subnormal value to the zero of its sign. torch reads -0 as false and every subnormal as true. The
+  special-value cases differ from torch on exactly the predicted elements (945 of 4,096 for TST and 1,575 for TTS,
+  measured on ttsim v1.17.0 with the mainline where), and are strict expected failures that assert that set.
+  tt-metal#56522 reports the -0 part, and PR #65600 fixes it in the Quasar LLK; when it merges, the prediction
+  follows.
+
+---
+
+# ► Week of 2026-11-16 — native binary_ng at parity with the Metal 2.0 factory, which is fenced on Quasar
+
+## 1. TL;DR
+
+- **Every class that the Metal 2.0 factory ran correctly on Quasar runs native.** A census of 500 cases at
+  `5a3f5aece3a` found 140 such cases. Three stages moved them, each in the native gate:
+  - the OpConfig chain ops: rsub, bias_gelu and hypot in bf16; the logical ops, ldexp, logaddexp, logaddexp2,
+    squared_difference and pow in bf16 and fp32; divide in fast and approximate mode; and remainder with a scalar b;
+  - the other output format: fp32 in with a bf16 out (a TYPECAST post activation rounds to nearest even), and bf16 in
+    with an fp32 out (a 32-bit DST) for the ops whose chain is validated with it;
+  - the MX classes: an activation on a, b or the result, fp32 at either end, another MX format out, and a bf16 or fp32
+    scalar with an MX output.
+- **The Metal 2.0 factory is fenced on Quasar.** `matches_metal_v2_slice` returns false there unless
+  `TTNN_QSR_NATIVE=0`. So a program that the native gate refuses raises "not supported". `TTNN_QSR_NATIVE=0` still
+  selects it, as the reference arm. WH and BH do not change.
+- **What raises now.** The classes that it computed wrong or could not build on Quasar: fmod, isclose, xlogy and
+  remainder beside a tensor b (no build); fp32 hypot and bias_gelu, and logaddexp, logaddexp2 and bias_gelu with an
+  fp32 output from bf16 (wrong). On Quasar the composite nextafter raises in every format, and floor_div with an
+  fp32 operand raises (wrong results; floor_div's depend on the kernels that ran before it). `QUASAR_PARITY_GAPS.md`
+  lists them.
+- **After the rebase onto main `b8af3ccc3fc` (2026-11-30).** Main added the compares, atan2 and fp32 rsub to the
+  Quasar SFPU, so the Metal 2.0 factory now passes 72 more census cases: the compares in bf16 and fp32, atan2, fp32
+  rsub, and nextafter and floor_div in bf16, which call the compares. The native gate admits them (nextafter raises in
+  its composite, below). Each
+  compare and fp32 rsub is exact; atan2 is within 2 ULP of `torch.atan2` in bf16 and 3 ULP in fp32 (measured on ttsim
+  v1.17.0). In fp32 the native factory also runs them beside a ROW, COL or SCALAR b, which the Metal 2.0 factory
+  refuses.
+- **Two kernel changes.** The native SFPU kernel includes `binary_remainder.h` and `atan2.h`.
+- **The oracles are exact.** Each new case but divide, pow and atan2 compares at 0 ULP with a model of the kernel's
+  rounding, built from the device's operands. An approximate SFPU step (exp, log, sqrt, reciprocal, GELU) takes its
+  value from the device's unary op. Divide keeps production's bound (bf16 1 ULP; fp32 2 ULP, measured), and pow and
+  atan2 their measured bounds (pow: bf16 1 ULP, fp32 3 ULP; atan2: bf16 2 ULP, fp32 3 ULP).
+- **Two defects found, on the Metal 2.0 factory too.** A narrowing output flushes the fp32 subnormal 0x80400000 to
+  zero, and the MX packer rounds 16 fp32 values beside a tie in the mxfp8_e4m3 subnormal range down. Each is a strict
+  expected failure on its measured set.
+- **Census after (at `5a3f5aece3a`, ttsim v1.16.0):** the 140 scope cases run native with the census verdict that they
+  had on the Metal 2.0 factory, and no case binds it. Of the 123 other cases that bound it before, 110 raise "not
+  supported" now, and 13 run native with the same max ULP, error count and PCC (the census measures them against exact
+  math). `compare_census.py`: `PARITY_PROBLEMS=0`.
+- **Census after the rebase (at `b8af3ccc3fc`, ttsim v1.17.0):** 283 cases pass on the Metal 2.0 factory, and each
+  runs native with a verdict no worse than it had there (`PARITY_PROBLEMS=0`). The 72 new ones have the same max ULP
+  and error count on both factories. 24 fp32 cases beside a ROW, COL or SCALAR b, which the Metal 2.0 factory refuses,
+  run native exact (atan2 within its bound). nextafter (8 cases) and fp32 floor_div (4 cases) gave wrong results, so
+  their composites now raise on Quasar. The census scored bf16 nextafter as passing: its result is a, which is within
+  the 1-ULP band that any nextafter result is in.
+- **Census of a broadcast of a (at `b8af3ccc3fc`, ttsim v1.17.0).** The first two censuses broadcast only b. 208 more
+  cases (every census op in bf16 and fp32 beside a ROW, COL or SCALAR a, and add and multiply in two MX formats): 76
+  pass on both factories with the same verdict, 27 pass only native (the Metal 2.0 factory refuses them), and none
+  passes only on the Metal 2.0 factory.
+- **Verified on ttsim v1.16.0.** Each of the four stages passes its evidence gate (10 of 10 checks): red, then green,
+  a planted defect per check, and the native module, the six suites, the composite and MX suites, 22 model callers,
+  the formatters and clang-tidy on the final code of the stage.
+
+---
+
+# ► Week of 2026-11-09 — MX formats run native
+
+## 1. TL;DR
+
+- **The native gate admits MX.** a and b in one MX format with that format or bf16 out, and bf16 a and b with an MX
+  out, for add, subtract, multiply, divide, maximum and minimum, on the FPU and the SFPU kernel. The gate uses one
+  predicate, `is_mx()`, for the eight MX formats.
+- **What stays out.** For MX, the gate refuses a scalar, a subtile broadcast and an activation on a, on b or on the
+  result. It also refuses fp32 at either end, two MX formats, MX beside bf16, and an MX output in another format than
+  the input's. A refused op raises an error or runs on the deprecated Metal 2.0 factory, as before. An outer-dim
+  broadcast stays admitted.
+- **No kernel change.** The unpacker converts MX to Float16_b and the packer converts Float16_b to MX, so an MX
+  program has the 16-bit DST of bf16. The factory adds two guards from the Metal 2.0 factory: no fused TYPECAST when
+  MX is in or out, and Float16_b activation rings for an MX operand.
+- **98 new exact MX cases**, each of which also checks which factory ran the op: the 48 conversion
+  cases (8 MX formats, 3 directions, 2 shapes), the SFPU kernel (multiply), the three MX tile sizes (1,056, 544 and
+  288 B) at five placements, an outer-dim broadcast, two program-cache sequences, the special codes of all 8 MX
+  formats in both directions, and 14 gate refusals: 11 classes, and 3 cases that only the MX rule refuses.
+- **The oracle shares no code with ttnn's codec.** A reference codec, written from the format's spec, decodes each
+  MX operand and encodes each MX result. The kernel's bf16 model (§6.1 of the design doc) computes in between. The
+  compare is exact: 0 differing elements.
+- **Green on ttsim v1.16.0:** 98 of 98 passed.
+- **The planted defects were caught.** At least one defect per check was planted in the gate, the factory or the
+  kernels (11 plants on 7 checks), and each failed the cases that it was predicted to fail.
+
+---
 
 # ► Week of 2026-11-02 — maximum and minimum run native, and the Metal 2.0 factory is deprecated on Quasar
 
@@ -2571,7 +2876,7 @@ columns stay. (`F#` in the review-findings doc is an unrelated namespace.)
 | 2.6 | F15 | **in-flight concurrency** (`implicit_sync`, ring depth, batching) | **batching PULLED FORWARD and measured on craq-sim: 1.81x at `1,1,1`, n=1 -> n=8** (research §5.0.8-§5.0.13) — the "no latency to hide" reasoning held for `implicit_sync` and ring depth, not for batching. **The two knobs ship together.** Dataflow batching works at every clean `(R,C,W)` with a counter-major walk (a batch from one counter strides by `num_tcs * num_threads`; 260 runs bit-exact). Compute batching is correct only at ring stride 1 until tt-metal#56194 lands. **The deliverable is `4,4,2` n=8: 26.56 cyc/tile measured vs n=1's 44.00 on the same basis — 1.66x — blocked only by #56194**, which therefore gates the op's largest available speedup. `2,2,2` n=8 (48.70 projected) is an engine-constrained option. **Above stride 1 compute batching is not "blocked" — it DATA-CORRUPTS, silently.** At `2,2,2` n=8 the dataflow half is bit-exact; the compute half writes 50% of each batch to the wrong L1 offset and returns wrong data with no error, hang or warning. Our factory `TT_FATAL`s so the corruption cannot escape, which is the only reason it looks like a refusal. ONE bug: the metal LLK pack path adds +1 entry per tile where the cursor converter divides by `stride_size_tiles`, so a batch of n at stride S covers only `ceil(n/S)` slots (**tt-metal#56194**, `hw/ckernels/quasar/metal/llk_api/llk_pack_tile_api.h:58-74`). `implicit_sync` and ring depth remain emulator-only, same campaign as F14. One axis, not three (`capacity >= 2n`). Writer batching is a known negative |
 | **3.0** | — | **milestone 3 — reached 2026-10-31** | broadcast-complete; the rest is the long tail |
 | 3.1 | F11 | row-major | 16-byte RM shard-width alignment |
-| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 blocked on the DFB-compute bug |
+| 3.2 | F12 | where / quantization / int32 | own kernel families; int32 needs unpack-to-Dest for Int32 (it would unpack through SrcA, which Quasar does not support; ttsim v1.18.0, 2026-12-15) |
 | 3.3 | F6 | MX formats | **last**; cost is dominated by work outside this op |
 
 **The boundaries are where the op changes kind.** Milestone 1 is "the same op, wider" — more dtypes,
@@ -2828,7 +3133,7 @@ Milestone-0 or phase-1 work** — it is the first follow-on *after* the criterio
 | F9 | **Mixed broadcast** | Preserve the ROW-via-LLK / COL-via-reader-fill hybrid |
 | F10 | **Tensor-scalar** | Writer fills `in1` once; same fence dependency as F8 |
 | F11 | **Row-major** | Quasar needs explicit 16-byte RM shard-width alignment |
-| F12 | **where / quantization / int32** | Furthest out; int32 blocked on a DFB-compute bug |
+| F12 | **where / quantization / int32** | Furthest out; int32 needs unpack-to-Dest for Int32 (SrcA cannot take it on Quasar) |
 
 **Cross-cutting, before any of this is production-ready:** validate **fast dispatch** for DFB-bearing specs,
 then the hardening pass — strict gate, CI wiring, env-var default flip, knobs into the program hash.

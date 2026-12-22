@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <utility>
 
@@ -54,6 +55,44 @@ PhysicalGraph lower_to_physical(ChannelGraph graph, const ChannelAllocator& allo
     return pg;
 }
 
+std::vector<std::string> buffer_overlaps(const PhysicalGraph& graph, size_t slot_bytes) {
+    std::vector<std::string> problems;
+    for (RouterIndex r = 0; r < graph.layouts.size(); ++r) {
+        struct Buffer {
+            size_t begin, end;
+            std::string name;
+        };
+        std::vector<Buffer> buffers;
+        const auto& layout = graph.layouts[r];
+        for (uint32_t vc = 0; vc < builder_config::MAX_NUM_VCS; ++vc) {
+            for (size_t i = 0; i < layout.senders[vc].size(); ++i) {
+                const auto& b = layout.senders[vc][i];
+                buffers.push_back(
+                    {b.base_address, b.base_address + (b.num_slots * slot_bytes), fmt::format("tx {}:{}", vc, i)});
+            }
+            for (size_t i = 0; i < layout.receivers[vc].size(); ++i) {
+                const auto& b = layout.receivers[vc][i];
+                buffers.push_back(
+                    {b.base_address, b.base_address + (b.num_slots * slot_bytes), fmt::format("rx {}:{}", vc, i)});
+            }
+        }
+        std::sort(buffers.begin(), buffers.end(), [](const Buffer& a, const Buffer& b) { return a.begin < b.begin; });
+        for (size_t i = 1; i < buffers.size(); ++i) {
+            if (buffers[i].begin < buffers[i - 1].end) {
+                problems.push_back(fmt::format(
+                    "{}: {} at {:#x} overlaps {} [{:#x}, {:#x})",
+                    graph.logical.routers[r].id,
+                    buffers[i].name,
+                    buffers[i].begin,
+                    buffers[i - 1].name,
+                    buffers[i - 1].begin,
+                    buffers[i - 1].end));
+            }
+        }
+    }
+    return problems;
+}
+
 std::vector<chan_id_t> bind_eth_channels(const LogicalGraph& g, const LiveEthChannels& live) {
     std::vector<chan_id_t> chans;
     for (const auto& r : g.routers) {
@@ -73,8 +112,14 @@ std::map<FabricNodeId, RouterIndex> legacy_handshake_masters(
     // FabricBuilder::discover_channels, then create_routers: directions in FabricContext::routing_directions
     // order into one hash map, then each direction's channels by plane into another; the master is its first.
     std::map<FabricNodeId, std::map<RoutingDirection, std::vector<RouterIndex>>> chips;
+    std::map<FabricNodeId, std::map<chan_id_t, RouterIndex>> perimeter;
     for (RouterIndex r = 0; r < g.routers.size(); ++r) {
         const auto& p = g.routers[r].port;
+        if (p.capability == EdgeCapability::INTERDOMAIN) {
+            perimeter[p.node].emplace(eth_chans.at(r), r);
+            chips[p.node];
+            continue;
+        }
         auto& planes = chips[p.node][*p.direction];
         planes.resize(std::max<size_t>(planes.size(), p.plane + 1));
         planes[p.plane] = r;
@@ -93,6 +138,9 @@ std::map<FabricNodeId, RouterIndex> legacy_handshake_masters(
                 routers.insert({eth_chans.at(r), r});
             }
         }
+        for (const auto& [chan, r] : perimeter[node]) {
+            routers.insert({chan, r});
+        }
         masters[node] = routers.begin()->second;
     }
     return masters;
@@ -105,7 +153,7 @@ std::vector<LinkPairing> legacy_link_pairings(
         return {};
     }
     // per chip, each direction's routers by plane
-    std::map<FabricNodeId, std::map<RoutingDirection, std::vector<RouterIndex>>> chips;
+    std::map<FabricNodeId, std::map<RoutingDirection, std::vector<std::optional<RouterIndex>>>> chips;
     for (RouterIndex r = 0; r < g.routers.size(); ++r) {
         const auto& p = g.routers[r].port;
         auto& planes = chips[p.node][*p.direction];
@@ -123,13 +171,17 @@ std::vector<LinkPairing> legacy_link_pairings(
             const auto& b = dirs.at(d2);
             const auto num_links = static_cast<uint32_t>(std::min(a.size(), b.size()));
             for (uint32_t link = 0; link < num_links; ++link) {
+                if (!a[link] || !b[link]) {
+                    continue;  // dead perimeter plane (#65596)
+                }
                 links.push_back(LinkPairing{
-                    .a = a[link],
-                    .b = b[link],
+                    .a = *a[link],
+                    .b = *b[link],
                     .link = link,
                     .num_links = num_links,
                     .noc_vc = static_cast<uint32_t>(
-                        FabricEriscDatamoverConfig::DEFAULT_NOC_VC + (link % FabricEriscDatamoverConfig::NUM_EDM_NOC_VCS))});
+                        FabricEriscDatamoverConfig::DEFAULT_NOC_VC +
+                        (link % FabricEriscDatamoverConfig::NUM_EDM_NOC_VCS))});
             }
         };
         // same pairs, in the same order, as FabricBuilder::get_router_connection_pairs

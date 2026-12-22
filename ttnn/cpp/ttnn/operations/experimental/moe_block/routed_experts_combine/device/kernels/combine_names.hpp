@@ -22,6 +22,7 @@
 //   accumulator_table_cb                   | CB of the accumulator's plan scratch (CB_TAB)
 //   accumulator_cb / output_cb             | CBs of the sums (int32 with the snap, else fp32) and of the bf16 rows
 //   row_bytes / row_tiles                  | bytes of a bf16 row / its tiles (flat 2 KB)
+//   rows_per_tile                          | tokens a sums tile: 2048 / row_bytes for a narrow row, else 1
 //   landing_slot_bytes                     | bytes of a landing slot (a row + its 32 B trailer, 64 B aligned)
 //   injection_slot_bytes                   | the same in the injection ring
 //   landing_slots_per_accumulator          | landing pool slots at each accumulator (carved per call)
@@ -68,10 +69,18 @@ inline constexpr const char* kWeightCb = "weight_cb";
 inline constexpr const char* kAccumulatorTableCb = "accumulator_table_cb";
 inline constexpr const char* kAccumulatorCb = "accumulator_cb";
 inline constexpr const char* kOutputCb = "output_cb";
+// the finished tokens' indices, compute -> writer, in the order the tokens finish (CB_FINISHED)
+inline constexpr const char* kFinishedCb = "finished_cb";
+// one page the compute's pack thread pushes and its unpack thread waits on: the packer has stored a token's sum
+// (CB_SYNC)
+inline constexpr const char* kSyncCb = "sync_cb";
 
 // ---- shapes ----
 inline constexpr const char* kRowBytes = "row_bytes";
 inline constexpr const char* kRowTiles = "row_tiles";
+inline constexpr const char* kRowsPerTile = "rows_per_tile";
+// the router's top-k: the rows every real token gets, and so the rows after which an accumulator writes a token out
+inline constexpr const char* kTopK = "top_k";
 inline constexpr const char* kLandingSlotBytes = "landing_slot_bytes";
 inline constexpr const char* kInjectionSlotBytes = "injection_slot_bytes";
 inline constexpr const char* kLandingSlotsPerAccumulator = "landing_slots_per_accumulator";
@@ -80,6 +89,7 @@ inline constexpr const char* kChipCount = "chip_count";
 inline constexpr const char* kFabricLinks = "fabric_links";
 inline constexpr const char* kMaxTokensPerAccumulator = "max_tokens_per_accumulator";
 inline constexpr const char* kRowHeaderCount = "row_header_count";
+inline constexpr const char* kRowPieces = "row_pieces";
 inline constexpr const char* kRowHeaderStride = "row_header_stride";
 
 // ---- the state layout (combine_state_layout) and the credit policy ----

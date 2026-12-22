@@ -33,6 +33,7 @@ Reuses ``sources/topk_xl_test.cpp`` (which compiles the shipping header) and
 the stimulus/golden machinery of ``test_topk_xl.py``.
 """
 
+import os
 from dataclasses import dataclass
 
 import pytest
@@ -68,6 +69,14 @@ from test_topk_xl import (
 )
 
 pytestmark = [skip_for_wormhole, skip_for_quasar]
+
+# Under the SFPLOADMACRO opt-out the header compiles the macros out, so the default
+# build is the opt-out build: the differential compares a build with itself and the
+# mutation knobs change nothing. The golden tests still run.
+skip_without_sfploadmacro = pytest.mark.skipif(
+    os.environ.get("TT_METAL_DISABLE_SFPLOADMACRO") == "1",
+    reason="SFPLOADMACRO is compiled out, so there is no macro build to compare",
+)
 
 
 @dataclass
@@ -120,6 +129,7 @@ def _variant(
         test_name="sources/topk_xl_test.cpp",
         formats=FORMATS,
         templates=[
+            LOOP_FACTOR(1),
             PERF_RUN_TYPE(PerfRunType.L1_TO_L1),
             DEST_SYNC(DestSync.Full),
             TOPK_XL(
@@ -141,7 +151,6 @@ def _variant(
             TOPK_XL_MACRO_KNOBS(opt_out=opt_out, mutate=mutate),
         ],
         runtimes=[
-            LOOP_FACTOR(1),
             TILE_COUNT(tile_cnt=num_rows * num_chunks * tiles_per_seq),
         ],
         variant_stimuli=StimuliConfig(
@@ -180,6 +189,7 @@ def test_topk_xl_unfused_macro_chained_blaze_compat(K, num_chunks):
     _check(result, K, rows, compare_index_set=True)
 
 
+@skip_without_sfploadmacro
 @parametrize(K=[512, 1024, 2048], blaze_compat=[False, True])
 def test_topk_xl_unfused_macro_equals_opt_out(K, blaze_compat):
     """DIFFERENTIAL: default (macro) build == DISABLE_TOPK_XL_SFPLOADMACRO
@@ -209,6 +219,7 @@ def test_topk_xl_unfused_macro_equals_opt_out(K, blaze_compat):
     )
 
 
+@skip_without_sfploadmacro
 @parametrize(K=[512, 1024, 2048], blaze_compat=[False, True])
 def test_topk_xl_unfused_macro_mutation(K, blaze_compat):
     """MUTATION CONTROL. TOPK_XL_MACRO_MUTATE zeroes the Sequence words:
