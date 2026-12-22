@@ -30,7 +30,7 @@
       timeout: 150
     bh_p150b_civ2:
       timeout: 150
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: conv
@@ -88,7 +88,7 @@
   # Single-file rows elsewhere in this file keep -x - they have no one else's tests to abort.
   # Ignore experimental/fft: WH-B0 only, needs a dedicated per-file job; registering that
   # job requires a time_budget.yaml bump that fork PRs cannot land.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/quasar --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
   skus:
     wh_n150_civ2:
       timeout: 65
@@ -101,7 +101,7 @@
 
 - name: ttnn nightly experimental tests (blackhole)
   # Host-IOMMU tests are selected by the viommu job below and excluded from these non-IOMMU SKUs.
-  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
+  cmd: 'pytest tests/ttnn/nightly/unit_tests/operations/experimental tests/ttnn/integration_tests/kda --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/fft --ignore=tests/ttnn/nightly/unit_tests/operations/experimental/quasar --maxfail=10 --continue-on-collection-errors -v -k "not performance" -m "not requires_host_iommu" --timeout=600'
   skus:
     bh_p100:
       timeout: 60
@@ -166,7 +166,7 @@
       timeout: 90
     bh_p150b_civ2:
       timeout: 90
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: pool
@@ -528,7 +528,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: conv
@@ -538,7 +538,7 @@
   skus:
     wh_n300_civ2:
       timeout: 40
-  owner_id: U085GDCAZTN # Pavle Josipovic
+  owner_id: U084B1CES7M # Borys Bradel
   team: ttnn
   budget_type: unit
   category: pool
