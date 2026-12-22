@@ -90,18 +90,19 @@ register_matmul_configs(
             (10752, 3072, 4608): (6, 8, 16, (1, 4)),
         },
         # Wormhole Galaxy 4x8, reference-image Ms: these only fit WH L1 (the heuristic's M blocks overflow past ~9
-        # M tiles per core); the text-only Ms are generated below from in-model sweeps.
+        # M tiles per core); the text-only Ms are generated below from in-model sweeps. Subblocks stay 2x2, as for
+        # proj_out below: a 1x4 or 4x1 subblock intermittently freezes the all-gather matmul too.
         "8x8": {
-            (1536, 3072, 2304): (6, 8, 12, (1, 4)),
-            (3072, 3072, 2304): (6, 8, 12, (1, 4)),
-            (4608, 3072, 2304): (6, 8, 12, (1, 4)),
-            (9216, 3072, 2304): (6, 8, 12, (1, 4)),
-            (10752, 3072, 2304): (7, 8, 12, (1, 4)),
-            (1536, 3072, 4608): (3, 8, 16, (1, 4)),
-            (3072, 3072, 4608): (4, 8, 16, (1, 4)),
-            (4608, 3072, 4608): (3, 8, 16, (1, 4)),
-            (9216, 3072, 4608): (4, 8, 16, (1, 4)),
-            (10752, 3072, 4608): (3, 8, 16, (1, 4)),
+            (1536, 3072, 2304): (6, 8, 12, (2, 2)),
+            (3072, 3072, 2304): (6, 8, 12, (2, 2)),
+            (4608, 3072, 2304): (6, 8, 12, (2, 2)),
+            (9216, 3072, 2304): (6, 8, 12, (2, 2)),
+            (10752, 3072, 2304): (6, 8, 12, (2, 2)),
+            (1536, 3072, 4608): (2, 8, 16, (2, 2)),
+            (3072, 3072, 4608): (4, 8, 16, (2, 2)),
+            (4608, 3072, 4608): (2, 8, 16, (2, 2)),
+            (9216, 3072, 4608): (4, 8, 16, (2, 2)),
+            (10752, 3072, 4608): (2, 8, 16, (2, 2)),
         },
     }
 )
@@ -109,12 +110,14 @@ register_matmul_configs(
 # Wormhole Galaxy 4x8 text-only blockings per output side, swept in-model (test_matmul_sweep_flux3_klein.py):
 # (to_qkv, proj_mlp, proj_out). They apply to the single stage of every text bucket and to the early image stack.
 # proj_out is the fused matmul + reduce-scatter, which on WH otherwise takes the generic default (subblock 1x1).
-_WH_PROJ_OUT_LARGE = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 4, 8, 1, 4, None, 1)
-_WH_PROJ_OUT_SMALL = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 4, 12, 1, 4, None, 1)
+# Its subblocks stay 2x2: with 1x4 the op intermittently freezes on WH, one matmul core stopping in the copy of
+# its output block (roughly once per 100k calls looped alone), and the whole mesh then waits on that ring.
+_WH_PROJ_OUT_LARGE = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 4, 8, 2, 2, None, 1)
+_WH_PROJ_OUT_SMALL = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 8, 4, 12, 2, 2, None, 1)
 _WH_TEXT_ONLY_BLOCKINGS = {
     1024: ((4, 8, 6, (2, 2)), (4, 8, 6, (2, 2)), _WH_PROJ_OUT_SMALL),
-    2048: ((8, 8, 9, (4, 1)), (6, 8, 6, (2, 2)), _WH_PROJ_OUT_LARGE),
-    4096: ((8, 8, 9, (4, 1)), (8, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    2048: ((8, 8, 8, (2, 2)), (6, 8, 6, (2, 2)), _WH_PROJ_OUT_LARGE),
+    4096: ((8, 8, 8, (2, 2)), (8, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
 }
 _WH_SP = 8
 
@@ -137,14 +140,14 @@ def _register_wh_text_only_blockings() -> None:
 # with 4096 text rows (proj_mlp and proj_out swept in-model, test_matmul_sweep_flux3_klein.py with KLEIN_COND_ROWS),
 # applied to every text bucket so a short prompt with a reference keeps an M block that fits L1. 2048 + 4096 has the
 # M of 1024 + 16384; 4096 + 16384 does not fit WH DRAM and keeps its unswept entry.
-_WH_PROJ_OUT_REFERENCE_SMALL = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 4, 8, 8, 1, 4, None, 1)
+_WH_PROJ_OUT_REFERENCE_SMALL = FusedMMRSConfig(ttnn.CoreCoord(8, 7), 4, 8, 8, 2, 2, None, 1)
 _WH_REFERENCE_BLOCKINGS = {
-    (1024, 4096): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_REFERENCE_SMALL),
-    (1024, 16384): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
-    (2048, 4096): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
-    (2048, 16384): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
-    (4096, 4096): ((6, 8, 12, (1, 4)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
-    (4096, 16384): ((7, 8, 12, (1, 4)), (3, 8, 16, (1, 4)), None),
+    (1024, 4096): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_REFERENCE_SMALL),
+    (1024, 16384): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (2048, 4096): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (2048, 16384): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (4096, 4096): ((6, 8, 12, (2, 2)), (6, 4, 18, (2, 2)), _WH_PROJ_OUT_LARGE),
+    (4096, 16384): ((6, 8, 12, (2, 2)), (2, 8, 16, (2, 2)), None),
 }
 
 
