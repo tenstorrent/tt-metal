@@ -88,6 +88,7 @@ def _golden_function(
     residual_input_tensor=None,
     weight=None,
     bias=None,
+    dtype=None,
     **_,
 ):
     import torch
@@ -95,17 +96,24 @@ def _golden_function(
     if residual_input_tensor is not None:
         input_tensor += residual_input_tensor
 
+    output_torch_dtype = input_tensor.dtype
+    if dtype is not None and dtype not in (ttnn.bfloat8_b, ttnn.bfloat4_b):
+        output_torch_dtype = ttnn.ttnn_dtype_to_torch_dtype(dtype)
+    compute_dtype = torch.promote_types(input_tensor.dtype, output_torch_dtype)
+    input_tensor = input_tensor.to(compute_dtype)
+
     if weight is not None:
         if len(weight.shape) >= 2:
             weight = weight.squeeze()
-        weight = weight.to(input_tensor.dtype)
+        weight = weight.to(compute_dtype)
 
     if bias is not None:
         if len(bias.shape) >= 2:
             bias = bias.squeeze()
-        bias = bias.to(input_tensor.dtype)
+        bias = bias.to(compute_dtype)
 
-    return torch.nn.functional.layer_norm(input_tensor, (input_tensor.shape[-1],), weight, bias, eps=epsilon)
+    output = torch.nn.functional.layer_norm(input_tensor, (input_tensor.shape[-1],), weight, bias, eps=epsilon)
+    return golden_to_output_dtype(output, dtype)
 
 
 ttnn.attach_golden_function(ttnn.layer_norm, golden_function=_golden_function)
