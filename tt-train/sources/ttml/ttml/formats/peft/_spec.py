@@ -16,7 +16,9 @@ import numpy as np
 
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import (
+    FLOAT_INPUT_DTYPES,
     classify_canonical_shape,
+    native_dtype,
     validate_finite_float,
     validate_non_empty_str,
     validate_positive_int,
@@ -36,6 +38,41 @@ ADAPTER_WEIGHTS_NAME = "adapter_model.safetensors"
 
 _EMBEDDING_LEAVES = frozenset({"embed_tokens", "wte", "wpe"})
 _SUPPORTED_TARGET_TRANSFORMS = (RopePermute,)
+
+# Keys explicitly validated in _check_config (handled with dedicated semantic checks below).
+_EXPLICITLY_VALIDATED_CONFIG_KEYS = frozenset(
+    {
+        "peft_type",
+        "r",
+        "lora_alpha",
+        "use_rslora",
+        "bias",
+        "base_model_name_or_path",
+        "init_lora_weights",
+    }
+)
+# Known-inert PEFT metadata/selection keys whose truthy values do not change adapter math or weight semantics.
+# Any key outside this union with a truthy value is rejected fail-closed so unsupported PEFT features (DoRA, QALoRA,
+# PiSSA/OLoRA, aLoRA, LoftQ, CorDA, EVA, LoRA-GA, Arrow, BD-LoRA, fan_in_fan_out, rank_pattern/alpha_pattern,
+# modules_to_save, lora_bias, etc.) never load silently with wrong semantics.
+_ALLOWED_INERT_CONFIG_KEYS = frozenset(
+    {
+        "task_type",
+        "revision",
+        "lora_dropout",
+        "target_modules",
+        "exclude_modules",
+        "layers_to_transform",
+        "layers_pattern",
+        "inference_mode",
+        "auto_mapping",
+        "peft_version",
+        "megatron_core",
+        "qalora_group_size",
+    }
+)
+_ALLOWED_CONFIG_KEYS = _EXPLICITLY_VALIDATED_CONFIG_KEYS | _ALLOWED_INERT_CONFIG_KEYS
+_ALLOWED_INIT_LORA_STRINGS = frozenset({"gaussian", "orthogonal"})
 
 
 @dataclass(frozen=True)
@@ -163,6 +200,42 @@ def _relative_rule_index(entries: Sequence[tuple[str, WeightRule]]) -> dict[str,
     return by_rel
 
 
+def _infer_trainable_root(prefixes: Sequence[str], spec: FormatSpec) -> tuple[str, ...] | None:
+    """Infer a single wrapper root shared by every LoRA prefix in a ``trainable_only=True`` checkpoint."""
+    if not prefixes:
+        return None
+    entries = _single_tensor_rules(spec)
+    exact_keys = {key for key, _ in entries}
+    by_rel = _relative_rule_index(entries)
+    per_prefix_roots: list[set[tuple[str, ...]]] = []
+    for prefix in prefixes:
+        target = f"{prefix}/weight"
+        if target in exact_keys:
+            return None
+        parts = target.split("/")
+        roots: set[tuple[str, ...]] = set()
+        for cut in range(1, len(parts) - 1):
+            rel = "/".join(parts[cut:])
+            matches = by_rel.get(rel)
+            if matches is not None and len(matches) == 1:
+                roots.add(tuple(parts[:cut]))
+        if not roots:
+            return None
+        per_prefix_roots.append(roots)
+    shared = set.intersection(*per_prefix_roots)
+    if not shared:
+        return None
+    if len(shared) == 1:
+        return next(iter(shared))
+    ordered = sorted(shared, key=len)
+    for prefix in prefixes:
+        parts = f"{prefix}/weight".split("/")
+        resolved_keys = {by_rel["/".join(parts[len(root) :])][0][0] for root in ordered}
+        if len(resolved_keys) != 1:
+            return None
+    return ordered[0]
+
+
 def _adapted_weight(
     prefix: str,
     spec: FormatSpec,
@@ -221,11 +294,17 @@ def validate_lora_layer_metadata(
     layer: LoraLayer,
     a_info: Any,
     b_info: Any,
+    *,
+    allowed_dtypes: Collection[str] | None = None,
+    caller: str = "load_peft",
 ) -> None:
-    """Validate fusion layout and canonical shapes for one LoRA layer."""
+    """Validate fusion layout, canonical shapes, and (optionally) stored float dtypes for one LoRA layer."""
     check_fused_layout(layer.rule, b_info.transform, b_info.tp_split)
     expected_a, expected_b = _expected_lora_shapes(layer)
     for name, expected, info in ((layer.a, expected_a, a_info), (layer.b, expected_b, b_info)):
+        if allowed_dtypes is not None and info.dtype not in allowed_dtypes:
+            supported = ", ".join(sorted(allowed_dtypes))
+            raise ValueError(f"{name}: {caller} supports {supported} parameters, not {info.dtype}")
         check_canonical_shape(name, expected, info.canonical_shape)
 
 
@@ -308,6 +387,49 @@ def lora_to_peft(a: np.ndarray, b: np.ndarray, layer: LoraLayer) -> dict[str, np
         out[key_b] = np.ascontiguousarray(b_block)
         slot += 1
     return out
+
+
+def _check_peft_array_dtype(key: str, value: Any) -> np.ndarray:
+    arr = np.asarray(value)
+    if native_dtype(arr.dtype) not in FLOAT_INPUT_DTYPES:
+        allowed = ", ".join(sorted(dt.name for dt in FLOAT_INPUT_DTYPES))
+        raise ValueError(f"{key}: expected a {allowed} tensor, got {arr.dtype}")
+    return arr.astype(np.float32, copy=False)
+
+
+def peft_to_lora(tensors: Mapping[str, np.ndarray], layer: LoraLayer) -> tuple[np.ndarray, np.ndarray]:
+    """The PEFT tensors of the HF projections one LoRA layer adapts -> its canonical ``(lora_A, lora_B)``, float32.
+
+    A layer without ``LoraBlocks`` shares one ``A``, so its projections' ``A``s must be equal (as this module writes
+    them); an adapter trained per projection loads only into a model with ``LoraBlocks``."""
+    target_refs = layer.rule.target.tensors
+    rank, in_features = layer.rank, target_refs[0].shape[1]
+    a_blocks, b_blocks = [], []
+    for ref, has_adapter in zip(target_refs, layer.adapted, strict=True):
+        if not has_adapter:
+            b_blocks.append(np.zeros((ref.shape[0], rank), dtype=np.float32))
+            continue
+        key_a, key_b = peft_keys(ref.name)
+        a_i = _check_peft_array_dtype(key_a, tensors[key_a])
+        b_i = _check_peft_array_dtype(key_b, tensors[key_b])
+        for key, value, shape in ((key_a, a_i, (rank, in_features)), (key_b, b_i, (ref.shape[0], rank))):
+            if value.shape != shape:
+                raise ValueError(f"{key}: has shape {value.shape}, the model's adapter needs {shape}")
+        for tr in ref.transforms:
+            b_i = tr.forward_np(b_i)
+        a_blocks.append(a_i)
+        b_blocks.append(b_i)
+    if layer.shared_a:
+        if any(not np.array_equal(a_blocks[0], other) for other in a_blocks[1:]):
+            names = [ref.name for ref, has in zip(target_refs, layer.adapted, strict=True) if has]
+            raise ValueError(
+                f"{names}: the adapter has a different A per projection, but {layer.a} is one A for all of them; "
+                f"load it into a model with LoraBlocks on this layer (target_blocks)"
+            )
+        a = a_blocks[0]
+    else:
+        a = np.concatenate(a_blocks, axis=0)
+    return a, np.concatenate(b_blocks, axis=0)
 
 
 def _alpha(rank: int, scaling: float, use_rslora: bool) -> float:
@@ -401,6 +523,72 @@ def adapter_config(
         "alpha_pattern": {},
         "inference_mode": True,
     }
+
+
+def _normalize_peft_key_map(keys: Iterable[str]) -> dict[str, str]:
+    """Map PEFT-prefixed key -> original key, refusing empty keys and prefixed/unprefixed collisions."""
+    out: dict[str, str] = {}
+    for key in keys:
+        if not isinstance(key, str) or not key:
+            raise ValueError(f"PEFT tensor keys must be non-empty strings, got {key!r}")
+        normalized = key if key.startswith(PEFT_PREFIX) else PEFT_PREFIX + key
+        if normalized in out:
+            raise ValueError(f"{key!r}: collides with another tensor already mapped to {normalized!r}")
+        out[normalized] = key
+    return out
+
+
+def with_peft_prefix(tensors: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
+    """*tensors* named as ``save_pretrained`` names them: some tools leave off the ``base_model.model.`` prefix."""
+    key_map = _normalize_peft_key_map(tensors)
+    return {normalized: tensors[raw] for normalized, raw in key_map.items()}
+
+
+def _check_config(config: Any, layers: Sequence[LoraLayer], base_model: str | None) -> None:
+    if not isinstance(config, Mapping):
+        raise ValueError(f"{ADAPTER_CONFIG_NAME} must contain a JSON object, got {type(config).__name__}")
+    if config.get("peft_type") != "LORA":
+        raise ValueError(f"not a LoRA adapter: peft_type {config.get('peft_type')!r}")
+    bias = config.get("bias", "none")
+    if bias not in (None, "none"):
+        raise ValueError(f"the adapter uses trained biases (bias={bias!r}), which these layers don't support")
+    init_lora_weights = config.get("init_lora_weights", True)
+    if (
+        init_lora_weights is not None
+        and not isinstance(init_lora_weights, bool)
+        and not (isinstance(init_lora_weights, str) and init_lora_weights in _ALLOWED_INIT_LORA_STRINGS)
+    ):
+        raise ValueError(
+            f"the adapter sets init_lora_weights={init_lora_weights!r}, which is not supported by load_peft"
+        )
+    for key, value in config.items():
+        if key not in _ALLOWED_CONFIG_KEYS and bool(value):
+            raise ValueError(f"the adapter sets {key}, which is not supported by load_peft")
+    if base_model is not None and config.get("base_model_name_or_path") != base_model:
+        raise ValueError(
+            f"the adapter is for {config.get('base_model_name_or_path')!r}, not the model it is loaded onto "
+            f"({base_model!r})"
+        )
+    if "r" not in config or "lora_alpha" not in config:
+        raise ValueError(f"{ADAPTER_CONFIG_NAME} must specify 'r' and 'lora_alpha'")
+    rank = validate_positive_int(config["r"], what=f"{ADAPTER_CONFIG_NAME}['r']")
+    alpha = validate_finite_float(config["lora_alpha"], name=f"{ADAPTER_CONFIG_NAME}['lora_alpha']")
+    raw_rslora = config.get("use_rslora", False)
+    if not isinstance(raw_rslora, bool):
+        raise ValueError(f"{ADAPTER_CONFIG_NAME}['use_rslora'] must be a bool, got {type(raw_rslora).__name__}")
+    for layer in layers:
+        if layer.rank != rank:
+            raise ValueError(f"{layer.a}: rank {layer.rank}; the adapter has rank {rank}")
+    try:
+        scaling = alpha / (math.sqrt(rank) if raw_rslora else rank)
+    except OverflowError:
+        raise ValueError(f"{ADAPTER_CONFIG_NAME}['r'] is too large to compute scaling (r={rank})") from None
+    for layer in layers:
+        if not math.isclose(layer.scaling, scaling, rel_tol=1e-6):
+            raise ValueError(
+                f"{layer.a}: rank {layer.rank} and scaling {layer.scaling}; the adapter has rank {rank} and "
+                f"scaling {scaling}"
+            )
 
 
 def lora_targets(

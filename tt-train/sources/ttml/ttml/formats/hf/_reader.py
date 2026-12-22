@@ -11,7 +11,6 @@ coordination.
 
 from __future__ import annotations
 
-import dataclasses
 import os
 from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import ExitStack
@@ -24,16 +23,12 @@ import numpy as np
 import ttml.distributed_checkpointing as dcp
 from ttml.common.utils import STORED_FLOAT_DTYPES as _STORED_FLOAT_DTYPES
 from ttml.formats import (
-    AddOffset,
-    CustomTransform,
     PathLike,
-    RopePermute,
     TensorRef,
-    TensorTransform,
-    Transpose,
     WeightRule,
     apply_to_ttml,
     check_canonical_shape,
+    rule_agreement_sig as _rule_agreement_sig,
 )
 
 from ._spec import (
@@ -300,46 +295,6 @@ def _check_missing_sources(
                 )
         raise RuntimeError(f"the checkpoint lacks tensors the model needs:{detail}{hint}")
     return resolved
-
-
-def _fn_sig(fn: Any) -> Any:
-    if fn is None:
-        return None
-    return (
-        getattr(fn, "__module__", None),
-        getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
-        type(fn).__qualname__,
-    )
-
-
-_BUILTIN_TRANSFORMS = (Transpose, RopePermute, AddOffset)
-
-
-def _transform_sig(tr: TensorTransform) -> Any:
-    """Process-stable signature for rank agreement; post-placement CRC32 backstops custom transform behavior."""
-    if type(tr) in _BUILTIN_TRANSFORMS:
-        return (
-            type(tr).__qualname__,
-            [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
-        )
-    if isinstance(tr, CustomTransform):
-        return (
-            type(tr).__qualname__,
-            _fn_sig(tr.to_ttml),
-            _fn_sig(tr.to_target),
-            _fn_sig(tr.shape_to_ttml),
-            _fn_sig(tr.shape_to_target),
-        )
-    return (type(tr).__module__, type(tr).__qualname__)
-
-
-def _rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
-    return (
-        rule.ttml.combine,
-        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.ttml.tensors],
-        rule.target.combine,
-        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.target.tensors],
-    )
 
 
 def _validate_plan_overrides(

@@ -10,6 +10,7 @@ another format package's private modules.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import shutil
@@ -34,6 +35,8 @@ from ttml.common.utils import (
     validate_names,
 )
 
+from ._spec import AddOffset, CustomTransform, RopePermute, TensorTransform, Transpose, WeightRule
+
 FLOAT_DTYPES: Mapping[str, np.dtype] = MappingProxyType(
     {
         "F32": np.dtype(np.float32),
@@ -47,6 +50,11 @@ _SAFETENSORS_DTYPE_TAGS: Mapping[np.dtype, str] = MappingProxyType({dt: tag for 
 def validate_str_collection(values: Any, *, source: str, item_desc: str = "parameter names") -> tuple[str, ...]:
     """Validate *values* as a non-mapping iterable of non-empty ``str`` items (rejecting ``str``/``bytes``/``memoryview``/``Mapping``)."""
     return validate_names(values, source=source, item_desc=item_desc, reject_non_seq=True)
+
+
+def reject_json_constant(token: str, *, filename: str = "config.json") -> Any:
+    """``json.loads(..., parse_constant=...)`` hook rejecting non-standard ``NaN``/``Infinity`` tokens."""
+    raise ValueError(f"{filename} contains non-standard JSON constant {token!r}")
 
 
 def check_rank_zero(caller: str) -> None:
@@ -290,3 +298,44 @@ def staged_install(
                     stacklevel=warn_stacklevel,
                 )
     return out_path if out_path.is_dir() else resolved_out
+
+
+def _fn_sig(fn: Any) -> Any:
+    if fn is None:
+        return None
+    return (
+        getattr(fn, "__module__", None),
+        getattr(fn, "__qualname__", None) or getattr(fn, "__name__", None),
+        type(fn).__qualname__,
+    )
+
+
+_BUILTIN_TRANSFORMS = (Transpose, RopePermute, AddOffset)
+
+
+def _transform_sig(tr: TensorTransform) -> Any:
+    """Process-stable signature for rank agreement; post-placement CRC32 backstops custom transform behavior."""
+    if type(tr) in _BUILTIN_TRANSFORMS:
+        return (
+            type(tr).__qualname__,
+            [(f.name, getattr(tr, f.name)) for f in dataclasses.fields(tr)],
+        )
+    if isinstance(tr, CustomTransform):
+        return (
+            type(tr).__qualname__,
+            _fn_sig(tr.to_ttml),
+            _fn_sig(tr.to_target),
+            _fn_sig(tr.shape_to_ttml),
+            _fn_sig(tr.shape_to_target),
+        )
+    return (type(tr).__module__, type(tr).__qualname__)
+
+
+def rule_agreement_sig(rule: WeightRule) -> tuple[Any, ...]:
+    """Process-stable, JSON-serializable agreement signature for a :class:`WeightRule`."""
+    return (
+        rule.ttml.combine,
+        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.ttml.tensors],
+        rule.target.combine,
+        [(r.name, r.shape, [_transform_sig(tr) for tr in r.transforms]) for r in rule.target.tensors],
+    )

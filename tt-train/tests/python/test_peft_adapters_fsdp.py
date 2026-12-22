@@ -16,10 +16,10 @@ import pytest
 import ttml
 import ttml.distributed_checkpointing as dcp
 import ttnn
-from llama_safetensors_helpers import SEQ_LEN, VOCAB, e2e_config, hf_tensors, write_hf_checkpoint
+from llama_safetensors_helpers import SEQ_LEN, VOCAB, assert_same_tensors, e2e_config, hf_tensors, write_hf_checkpoint
 from lora_test_helpers import assert_same_adapter_dir, randomize_adapters
 from ttml.common.utils import build_causal_mask
-from ttml.formats.peft import export_peft, lora_layers, lora_targets
+from ttml.formats.peft import export_peft, export_peft_from_checkpoint, load_peft, lora_layers, lora_targets
 from ttml.fsdp import _ShardedState
 from ttml.models import EmbeddingPlacement
 from ttml.models.llama import Llama, load_from_safetensors
@@ -85,7 +85,35 @@ def test_fsdp_peft_reshard_and_export_parity(fresh_device_mesh, tmp_path, expect
 
         fsdp_out = export_peft(lora, spec, tmp_path / "fsdp_out", base_model_name_or_path="base")
         assert_same_adapter_dir(unsharded_out, fsdp_out)
-        assert sorted(saved) == sorted(n for layer in layers for n in (layer.a, layer.b))
+        ckpt = tmp_path / "ckpt"
+        dcp.save(str(ckpt), model=lora, trainable_only=True)
+        offline_out = export_peft_from_checkpoint(
+            ckpt, spec, tmp_path / "offline_out", "base", TARGETS, 2.0 * FSDP_RANK
+        )
+        assert_same_adapter_dir(fsdp_out, offline_out)
+
+        # Mutate adapters, gather again via forward, and verify load_peft error-atomicity + reshard + bit-exact restore.
+        randomize_adapters(lora, layers, seed=202)
+        _forward_tokens(lora)
+        for block in model.blocks:
+            assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED, "precondition"
+            assert block._fsdp_state._cached_shards, "precondition"
+
+        with expect_error(FileNotFoundError, "does not exist"):
+            load_peft(lora, spec, tmp_path / "missing_adapter", base_model_name_or_path="base")
+        for block in model.blocks:
+            assert block._fsdp_state.sharded_state == _ShardedState.UNSHARDED
+            assert block._fsdp_state._cached_shards
+
+        load_peft(lora, spec, fsdp_out, base_model_name_or_path="base")
+        for block in model.blocks:
+            assert block._fsdp_state.sharded_state == _ShardedState.SHARDED
+            assert not block._fsdp_state._cached_shards
+        assert_same_tensors(dict(dcp.canonical_parameters(lora, names=list(saved))), saved)
+
+        _forward_tokens(lora)
+        for block in model.blocks:
+            block.reshard()
 
 
 def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
@@ -121,12 +149,20 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         saved = randomize_adapters(lora, layers, seed=303)
 
         live_out = export_peft(lora, spec, tmp_path / "live", base_model_name_or_path="base")
+        ckpt = tmp_path / "ckpt"
+        dcp.save(str(ckpt), model=lora, trainable_only=True)
+        offline_out = export_peft_from_checkpoint(ckpt, spec, tmp_path / "offline", "base", TARGETS, 2.0 * FSDP_RANK)
+        assert_same_adapter_dir(live_out, offline_out)
 
         # Replicated (unsharded) model loaded from the same generated canonical arrays exports the exact same files.
         _, rep_lora, rep_spec = _build(strategy=TPStrategy.NONE, use_fsdp=False)
         dcp.assign_canonical(rep_lora, saved)
         rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
         assert_same_adapter_dir(rep_out, live_out)
+
+        _, fresh_lora, fresh_spec = _build()
+        load_peft(fresh_lora, fresh_spec, live_out, base_model_name_or_path="base")
+        assert_same_tensors(dict(dcp.canonical_parameters(fresh_lora, names=list(saved))), saved)
 
         # Forward + backward + sync_gradients step on the 2x2 FSDP x TP LoRA model.
         ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
