@@ -478,7 +478,8 @@ ttnn.attach_golden_function(ttnn.untilize, golden_function=_golden_function)
 
 
 def _golden_function(input_tensor, output_tensor_end, *args, **kwargs):
-    slices = tuple(slice(0, int(end) + 1) for end in output_tensor_end)
+    # Entries are uint32 inclusive ends; 2**32 - 1 wraps to an extent of 0.
+    slices = tuple(slice(0, (int(end) + 1) & 0xFFFFFFFF) for end in output_tensor_end)
     return input_tensor[slices]
 
 
