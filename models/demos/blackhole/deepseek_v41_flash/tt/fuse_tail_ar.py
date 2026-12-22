@@ -71,14 +71,14 @@ def variant(T):
     return dict(NP=10, Q=2, TILEB=1024, TG=6, RT=1024, RQ=2)
 
 
-def cp24one():
+def cp24one(build=False):
     """DSV41_RFL_CP24ONE=1 (default off; read at FuseTailAR construction for the buffer sizes and per call): T 17..24 runs call_post as one
     program (24-row variant of variant()) instead of a 16-row and an 8-row program. Needs DSV41_FT_RED_FAST=2 and the fp32 reducer adds.
     """
     return (
         os.environ.get("DSV41_RFL_CP24ONE", "0") == "1"
         # DSV41_RFL_CP24ONE_OFF=1 (call time, A/B only): the two programs again on an AR built with the flag (its buffers)
-        and os.environ.get("DSV41_RFL_CP24ONE_OFF", "0") != "1"
+        and (build or os.environ.get("DSV41_RFL_CP24ONE_OFF", "0") != "1")
         and os.environ.get("DSV41_FT_RED_FAST", "0") == "2"
         and os.environ.get("DSV41_FUSE_TAIL_FP32ACC", "1") == "1"
     )
@@ -177,7 +177,8 @@ class FuseTailAR:
         self._fill = l1_sharded(self.all_cores, grid.x * grid.y, _fill // 2) if _fill > 0 else None
         # landing buffer: QL compact tiles per landing core (512 B tiles: 2 KiB; 1024 B tiles: 4 KiB: one 4 KiB buffer serves both variants)
         # (DSV41_RFL_CP24ONE: QL 1536 B tiles of the 24-row variant, 6 KiB)
-        self.cp24 = cp24one()
+        # (the buffer decision ignores DSV41_RFL_CP24ONE_OFF: an A/B harness compiles with every arm's flags on, the AR included)
+        self.cp24 = cp24one(build=True)
         self.out = l1_sharded(_rowmajor_set(self.land), NM, QL * (1536 if self.cp24 else 1024) // 2)
         # receive buffer of the reducers: 7 slots x Q compact tiles (14336 B per core for both variants: 5 x 4 x 512 or 10 x 2 x 1024 B tiles)
         _rcores = _rect(self.red_all[0][0], self.red_all[0][1], self.red_all[-1][0], self.red_all[-1][1])
