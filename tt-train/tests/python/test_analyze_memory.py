@@ -19,6 +19,7 @@ def _load_analyze_memory():
 
 def _make_log(micro):
     suffix = "_micro_0" if micro else ""
+    peak = "960.00" if micro else "860.00"
     lines = [
         "params  1,000",
         "memory  10,000 MB",
@@ -38,28 +39,28 @@ def _make_log(micro):
         "  DRAM: Segment Peak 500.00 MB, Allocations 510.00 MB, Deallocations 10.00 MB, Segment Change +500.00 MB",
         "  DRAM: Cumulative Peak 800.00 MB, Cumulative Current 800.00 MB",
         f"--- BACKWARD_PASS{suffix} ---",
-        "  DRAM: Segment Peak 60.00 MB, Allocations 510.00 MB, Deallocations 450.00 MB, Segment Change -50.00 MB",
-        "  DRAM: Cumulative Peak 810.00 MB, Cumulative Current 350.00 MB",
+        "  DRAM: Segment Peak 60.00 MB, Allocations 150.00 MB, Deallocations 550.00 MB, Segment Change -400.00 MB",
+        "  DRAM: Cumulative Peak 860.00 MB, Cumulative Current 400.00 MB",
     ]
     if micro:
         lines.extend(
             [
                 "--- FORWARD_PASS_micro_1 ---",
                 "  DRAM: Segment Peak 490.00 MB, Allocations 500.00 MB, Deallocations 10.00 MB, Segment Change +490.00 MB",
-                "  DRAM: Cumulative Peak 1290.00 MB, Cumulative Current 840.00 MB",
+                "  DRAM: Cumulative Peak 890.00 MB, Cumulative Current 890.00 MB",
                 "--- BACKWARD_PASS_micro_1 ---",
-                "  DRAM: Segment Peak 70.00 MB, Allocations 500.00 MB, Deallocations 490.00 MB, Segment Change -490.00 MB",
-                "  DRAM: Cumulative Peak 1300.00 MB, Cumulative Current 350.00 MB",
+                "  DRAM: Segment Peak 70.00 MB, Allocations 100.00 MB, Deallocations 590.00 MB, Segment Change -490.00 MB",
+                "  DRAM: Cumulative Peak 960.00 MB, Cumulative Current 400.00 MB",
             ]
         )
     lines.extend(
         [
             "--- FIRST_ITERATION_COMPLETE ---",
             "  DRAM: Segment Peak 0.00 MB, Allocations 0.00 MB, Deallocations 0.00 MB, Segment Change +0.00 MB",
-            "  DRAM: Cumulative Peak 1300.00 MB, Cumulative Current 350.00 MB",
+            f"  DRAM: Cumulative Peak {peak} MB, Cumulative Current 400.00 MB",
             "",
             "=== Final Totals ===",
-            "Overall DRAM Peak: 1300.00 MB, Final DRAM Usage: 350.00 MB",
+            f"Overall DRAM Peak: {peak} MB, Final DRAM Usage: 400.00 MB",
         ]
     )
     return "\n".join(lines) + "\n"
@@ -81,4 +82,4 @@ def test_gradient_accumulation_micro_snapshots(tmp_path):
     breakdown = analyze_memory.main(["--logs", str(log_path)])
     assert math.isclose(breakdown["activations"], 500.0)
     assert math.isclose(breakdown["gradients_overhead"], 70.0)
-    assert math.isclose(breakdown["other"], 730.0, abs_tol=0.01)
+    assert math.isclose(breakdown["other"], 390.0, abs_tol=0.01)
