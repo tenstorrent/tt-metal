@@ -1368,7 +1368,6 @@ private:
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kLen, sizeof(uint32_t));
         noc_set_packet_tags<write_cmd_buf>(/*snoop=*/true, /*flush=*/false);
         __builtin_riscv_ttrocc_cmdbuf_issue_inline_trans(write_cmd_buf, total);
-        noc_posted_writes_num_issued[noc_id] += 1;
 
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kMisc, saved_misc);
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kReqVc, saved_req_vc);

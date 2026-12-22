@@ -47,8 +47,6 @@
 //       `bytes` more of receiver `i`'s source bytes, the oldest first, have landed in the stage ring, so the source
 //       may reuse what they were read from. Called as each pass lands, which may be after the reader has begun a
 //       later tensor of the request.
-//   void flush_read_counts()
-//       Flushes deferred NoC read packet counts when the reader drains passes or exits.
 // and, to let the reader bring in several blocks of a receiver with one read, both of:
 //   uint32_t contiguous_blocks(uint32_t i, uint32_t block, uint32_t max_blocks) const
 //       How many blocks from `block`, at least 1 and at most `max_blocks`, one read() can bring in back to back,
@@ -77,13 +75,6 @@ template <typename BlockSource, typename = void>
 struct reads_runs : std::false_type {};
 template <typename BlockSource>
 struct reads_runs<BlockSource, std::void_t<decltype(std::declval<const BlockSource&>().contiguous_blocks(0u, 0u, 0u))>>
-    : std::true_type {};
-
-// Whether a BlockSource defers NoC read packet counting and provides flush_read_counts().
-template <typename BlockSource, typename = void>
-struct flushes_read_counts : std::false_type {};
-template <typename BlockSource>
-struct flushes_read_counts<BlockSource, std::void_t<decltype(std::declval<BlockSource&>().flush_read_counts())>>
     : std::true_type {};
 
 // Waits until the pusher has sent everything staged for receivers [0, num_receivers), so the stage ring
@@ -411,11 +402,7 @@ bool stage_request(
         }
         return true;
     }
-    const bool served = land_all_passes(requests, state, source);
-    if constexpr (flushes_read_counts<BlockSource>::value) {
-        source.flush_read_counts();
-    }
-    return served;
+    return land_all_passes(requests, state, source);
 }
 
 // Serves the request FIFO, staging every PREFETCH slot's blocks from `source`, until termination.
@@ -431,9 +418,6 @@ void run_reader(BlockSource& source) {
             noc_async_read_barrier_with_trid(kTrids[k]);
         }
         reader_state.queue.in_flight = 0;
-    }
-    if constexpr (flushes_read_counts<BlockSource>::value) {
-        source.flush_read_counts();
     }
 }
 

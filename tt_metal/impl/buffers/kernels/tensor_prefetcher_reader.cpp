@@ -140,15 +140,6 @@ public:
         cached_layout_offset_ = layout_offset;
     }
 
-    FORCE_INLINE void flush_read_counts() {
-#if !defined(NOC_API_V1)
-        if (uncounted_read_packets_ != 0) {
-            noc_reads_num_issued[noc_index] += uncounted_read_packets_;
-            uncounted_read_packets_ = 0;
-        }
-#endif
-    }
-
     bool ready(uint32_t /*i*/, uint32_t /*block*/) const { return true; }
     // A group's blocks are back to back in the slab, so a read runs to the end of the block's group.
     uint32_t contiguous_blocks(uint32_t i, uint32_t block, uint32_t max_blocks) const {
@@ -211,7 +202,6 @@ private:
         __builtin_riscv_ttrocc_cmdbuf_wr_reg(
             read_cmd_buf, TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8, len);
         __builtin_riscv_ttrocc_cmdbuf_issue_trans(read_cmd_buf);
-        uncounted_read_packets_ += (len + NOC_OVERLAY_MAX_BYTES_IN_PACKET - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET;
 #endif
     }
 
@@ -237,7 +227,6 @@ private:
     uint32_t group_block_[fifo::kMaxReceivers] = {};
 #if !defined(NOC_API_V1)
     uint32_t last_src_coord_ = ~0u;
-    uint32_t uncounted_read_packets_ = 0;
     bool reads_prepared_ = false;
 #endif
 };

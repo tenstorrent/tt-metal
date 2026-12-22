@@ -223,24 +223,6 @@ private:
     uint32_t max_runs_per_receiver_ = 1;
 };
 
-// Packets the pusher has written and not yet added to the NoC write counters (count_writes).
-// The NoC counters live in firmware data shared across this engine's data-movement cores, in a cache line with the
-// reader's read counter and bank offsets. Counting in a local word avoids bouncing that line between reader and pusher
-// on every run.
-uint32_t uncounted_write_packets = 0;
-
-// Brings the NoC write counters up to date, both together as for any write that carries a transaction id. The
-// barriers the pusher's writes are waited on with ask the RoCC what is outstanding and do not read the counters, but
-// they stay the NoC API's totals of writes issued, so the pusher calls this wherever it stops writing: at finish, at
-// termination, and when it has waited a while. (With NOC_API_V1 each write counts itself.)
-FORCE_INLINE void count_writes() {
-    if (uncounted_write_packets != 0) {
-        noc_nonposted_writes_num_issued[noc_index] += uncounted_write_packets;
-        noc_nonposted_writes_acked[noc_index] += uncounted_write_packets;
-        uncounted_write_packets = 0;
-    }
-}
-
 // Sets the constant registers on write_cmd_buf (unicast non-posted writes) and scmdbuf (posted unicast credit
 // atomics). Called whenever LanePipes is constructed, since PrefetcherPipe construction may use scmdbuf on resize;
 // while LanePipes stays open, nothing else on this core writes either buffer.
@@ -379,7 +361,6 @@ public:
                 return false;
             }
         }
-        count_writes();
         WAYPOINT("TPFD");
         pipes_.reset();
         return true;
@@ -387,7 +368,6 @@ public:
 
     // Termination: waits for every write in flight to leave L1 (without crediting them) and closes the pipes.
     [[gnu::cold, gnu::noinline]] void abandon() {
-        count_writes();
         for (uint32_t k = 0; k < kMaxRuns; ++k) {
             noc_async_write_flushed_with_trid(kTrids[k]);
         }
@@ -608,13 +588,10 @@ private:
 
                 uint32_t first_receiver = 0;
                 uint32_t idle_passes = 0;
-                // Polling the uncached terminate word costs an L1 round trip (~38 cycles), and flushing the shared
-                // write counters bounces a cache line with the reader. Checking every 32 idle passes keeps shutdown
-                // reaction under ~1 us while keeping the active poll loop free of uncached stalls.
+                // Polling the uncached terminate word costs an L1 round trip (~38 cycles). Checking every 32 idle
+                // passes keeps shutdown reaction under ~1 us while keeping the active poll loop free of uncached
+                // stalls.
                 constexpr uint32_t kIdlePollPeriod = 32;
-#if !defined(NOC_API_V1)
-                uint32_t local_write_packets = 0;
-#endif
                 WAYPOINT("TPPW");
                 while (to_write > 0) {
                     bool progressed = queue_.in_flight != 0 && credit_sent();
@@ -649,11 +626,8 @@ private:
                         // Split off the final packet so it can carry the flush tag (ordering data before credit).
                         // Issuing the head before booking the run overlaps non-RoCC bookkeeping with the command
                         // buffer's busy window (~5 cycles/packet).
-                        const uint32_t head_pkts = (len - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET;
-                        const uint32_t head = head_pkts * NOC_OVERLAY_MAX_BYTES_IN_PACKET;
-#if !defined(NOC_API_V1)
-                        local_write_packets += head_pkts + 1;
-#endif
+                        const uint32_t head =
+                            ((len - 1) / NOC_OVERLAY_MAX_BYTES_IN_PACKET) * NOC_OVERLAY_MAX_BYTES_IN_PACKET;
                         if (head != 0) {
                             write_with_trid(src, dst, head, trid);
                         }
@@ -697,25 +671,15 @@ private:
                         } else {
                             WAYPOINT("TPPR");
                         }
-                        if ((++idle_passes & (kIdlePollPeriod - 1)) == 0) {
-#if !defined(NOC_API_V1)
-                            uncounted_write_packets += local_write_packets;
-                            local_write_packets = 0;
-#endif
-                            count_writes();
-                            if (requests.terminate_requested()) {
-                                abandon();
-                                return false;
-                            }
+                        if ((++idle_passes & (kIdlePollPeriod - 1)) == 0 && requests.terminate_requested()) {
+                            abandon();
+                            return false;
                         }
                         continue;
                     }
                     idle_passes = 0;
                     WAYPOINT("TPPW");
                 }
-#if !defined(NOC_API_V1)
-                uncounted_write_packets += local_write_packets;
-#endif
                 WAYPOINT("TPPD");
             }
         }
