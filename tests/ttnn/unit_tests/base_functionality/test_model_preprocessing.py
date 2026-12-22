@@ -19,7 +19,6 @@ from ttnn.model_preprocessing import (
 )
 
 from tests.ttnn.utils_for_testing import assert_with_pcc
-from tt_py_test_utils_common.utility_functions import is_wormhole_b0, is_blackhole
 
 
 @contextlib.contextmanager
@@ -29,7 +28,6 @@ def use_ttnn_model_cache():
     ttnn.CONFIG.enable_model_cache = False
 
 
-@pytest.mark.skipif(is_wormhole_b0() or is_blackhole(), reason="Unsupported on WH and BH")
 @pytest.mark.parametrize("model_name", [None, "linear"])
 @pytest.mark.parametrize("batch_size", [1])
 @pytest.mark.parametrize("m_size", [64])
@@ -57,7 +55,6 @@ def test_linear(device, model_name, batch_size, m_size, k_size, n_size):
     assert_with_pcc(torch_output_tensor, output_tensor, pcc=0.9997)
 
 
-@pytest.mark.skipif(is_wormhole_b0() or is_blackhole(), reason="Unsupported on WH and BH")
 @pytest.mark.parametrize("batch_size", [1])
 @pytest.mark.parametrize("m_size", [64])
 @pytest.mark.parametrize("k_size", [128])
