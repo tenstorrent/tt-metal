@@ -535,14 +535,14 @@ const RunTimeOptions::TraceAllocationOptions& RunTimeOptions::get_trace_allocati
     // process-wide snapshot so TTNN and Metal cannot observe different settings.
     static const TraceAllocationOptions options = [] {
         // TT_METAL_TRACE_ALLOC_TRACKING is a mode: unset or 0 is off, 1 or "all" counts every buffer allocated after
-        // a capture, "overlap" counts only buffers that overlap memory the capture used.
+        // a capture, "overlap" counts only buffers that overlap memory the capture used. Any other value is an error.
         bool tracking_enabled = false;
         bool overlap_only = false;
         if (const char* tracking = std::getenv("TT_METAL_TRACE_ALLOC_TRACKING")) {
             const std::string mode = to_lower_copy(trim_copy(tracking));
             if (mode == "overlap") {
                 tracking_enabled = overlap_only = true;
-            } else if (mode == "all" || is_env_enabled(tracking)) {
+            } else if (mode == "all" || mode == "1") {
                 tracking_enabled = true;
             } else {
                 TT_FATAL(

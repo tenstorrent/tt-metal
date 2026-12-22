@@ -93,10 +93,12 @@ def test_trace_allocation_tracker_config_is_captured_at_startup(env, expected):
     assert read_config(env) == expected
 
 
-def test_unknown_tracking_mode_is_rejected():
-    result = run_config_script({"TT_METAL_TRACE_ALLOC_TRACKING": "overlapping"}, check=False)
+# A value is a whole word: "1typo" or "10" is not 1, and "overlapping" is not overlap.
+@pytest.mark.parametrize("mode", ["overlapping", "1typo", "10", "allx", "yes"])
+def test_unknown_tracking_mode_is_rejected(mode):
+    result = run_config_script({"TT_METAL_TRACE_ALLOC_TRACKING": mode}, check=False)
     assert result.returncode != 0
-    assert "TT_METAL_TRACE_ALLOC_TRACKING=overlapping is not a tracking mode" in result.stderr
+    assert f"TT_METAL_TRACE_ALLOC_TRACKING={mode} is not a tracking mode" in result.stderr
 
 
 def test_invalid_referrer_depth_uses_default():

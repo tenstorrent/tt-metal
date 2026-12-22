@@ -12,7 +12,9 @@ Controlled by environment variables:
                                          MODE is 1 (or all): every buffer
                                          allocated after a capture counts; or
                                          overlap: only buffers that overlap
-                                         memory the capture used count.
+                                         memory the capture used count. 0 or
+                                         unset is off; any other value is an
+                                         error.
   TT_METAL_TRACE_ALLOC_TRACEBACKS=1     With accounting enabled, capture Python
                                          allocation stacks and analyze referrers.
   TT_METAL_TRACE_ALLOC_REFERRER_DEPTH=N Maximum referrer traversal depth
