@@ -128,12 +128,17 @@ Confirm **every kernel this op exercises** is Device 2.0 compliant — **regardl
 
 - **Green**: every kernel the op uses — wherever it lives — is Device 2.0 compliant. A **sanctioned** CB-index free function is *not* a violation and does not knock the op out of Green: some free functions taking a `uint32_t` CB index are kept by Device 2.0 itself — its own migrated code uses them — so **if Device 2.0 allows the free function, so do we.** Currently sanctioned (do **not** flag): `get_tile_size(cb_id)` and `get_local_cb_interface(cb_id)`. Each is grounded in the Device 2.0 surface itself — the [migration guide](../../../../kernel_apis/data_movement/device_api_migration_guide.md) keeps `get_tile_size(cb_id)` as a free function inside its own *migrated* example, and the Device 2.0 `CircularBuffer` wrapper implements `get_write_ptr()` / `get_read_ptr()` *by calling* `get_local_cb_interface` (`tt_metal/hw/inc/api/dataflow/circular_buffer.h`).
 
-  Three more kinds of call are sanctioned on the same grounds, and matter most for CCL kernels:
-  - **A call the Device 2.0 migration kept on purpose**, marked `// Device 2.0 migration: legacy primitive retained: <reason>` or `// Device 2.0: legacy primitive retained, <reason>` (most often a precomposed `uint64_t` NoC address). The migration left it because Device 2.0 has no form for it. **Except a program semaphore by raw address** (`get_semaphore(id)` read or written through a pointer): marked or not, that is Device 1.0, because the Metal 2.0 port has no form for it either.
+  Four more kinds of call are sanctioned. They matter most for CCL kernels:
+  - **A call the Device 2.0 migration kept on purpose**, marked `// Device 2.0 migration: legacy primitive retained: <reason>` or `// Device 2.0: legacy primitive retained, <reason>` (most often a precomposed `uint64_t` NoC address). The migration left it because Device 2.0 has no form for it. **Except a program semaphore by raw address** (`get_semaphore(id)` read or written through a pointer): marked or not, that is Device 1.0, because the Metal 2.0 port has no form for it either. The one exception is a fabric mux client's own semaphores (the last bullet below).
   - **Raw `GlobalSemaphore` primitives** (`noc_semaphore_wait` / `_wait_min` / `_set` / `_inc`, a read through the pointer, `noc_semaphore_set_multicast(_loopback_src)` / `noc_semaphore_inc_multicast`, on an address the host fed from a `GlobalSemaphore`). The Metal 2.0 port takes the address from the device `GlobalSemaphore` object and leaves these calls as they are ([Porting CCL ops](../shared/ccl_port.md#kernel-side-the-device-object)).
   - **The fabric's device API**: packet headers, `fabric_*` sends, `WorkerToFabricEdmSender`, `FabricConnectionManager`, `RoutingPlaneConnectionManager`, and the helpers under `tt_metal/fabric/hw/inc/` such as `safe_get_noc_addr`. It is not Device 2.0 surface.
+  - **A fabric mux client's own semaphores**: the program semaphores a legacy mux client reads by raw address only to build its connection and to end it. These are the status, flow-control, teardown and buffer-index semaphores passed to `build_connection_to_program_local_fabric_mux`, and the termination-sync semaphore with its wait and increment. The port deletes them, because the runtime allocates the mux semaphores ([Porting CCL ops](../shared/ccl_port.md#fabric-muxes)). Any other use of the same semaphores is judged on its own.
 
-  Each sanction covers the call, not its arguments: an address generator, a CB-index free function or a raw program-semaphore address passed into a sanctioned call is still judged on its own.
+  Each sanction covers the call, not its arguments: an address generator, a CB-index free function or a raw program-semaphore address passed into a sanctioned call is still judged on its own. The mux client's own semaphores above are the one exception.
+
+  **The legacy fabric mux kernels are not op kernels.** These are `tt_metal/fabric/impl/kernels/tt_fabric_mux.cpp` (V1, added by the factory) and `tt_fabric_mux_v2.cpp` (V2, added by `add_fabric_mux_v2_to_program`). The port deletes them, and the runtime adds the mux ([Porting CCL ops](../shared/ccl_port.md#fabric-muxes)). Do not judge them here. Do not list them as [borrowed kernel files](#out-of-directory-coupling). Do not classify the mux map CB that `place_in_program_local_l1` adds under [CB endpoints](#cb-endpoints).
+
+  **Judge the code that the op's factories compile.** A `#if` branch excluded by a define that every factory compiling the kernel sets is not exercised. Find every factory that compiles the kernel, including other ops that reach it through a shared host builder, before you decide.
 
   **The list is the whole test, and it does not turn on what object is in scope.** Both names stay sanctioned whether the call site holds a `CircularBuffer`, a `DataflowBuffer`, or no buffer object at all. So the holdover cue in the Red bullet below — *wrapper in scope **and** a wrapper-method replacement exists* — does **not** override the list: for these two, a replacement existing is not a violation. Kernels already on `DataflowBuffer` are where that cue misfires hardest, since the DFB does expose its own `get_tile_size()`; sanctioned still means sanctioned. What would actually unseat either name is the **Device 2.0 surface** changing — check that, not the shape of the call site. *Breadcrumb:* the Metal 2.0 `DataflowBuffer` exposes a full tile/format metadata accessor set (`tt_metal/hw/inc/api/dataflow/dataflow_buffer.h`), so a Metal 2.0 **port** moves these lookups onto the object ([kernel-side whitelist rule 7](../port/metal2_port.md#kernel-side-whitelist)) — a port-stage change that does not move the Device 2.0 boundary here.
 - **Red (GATE)**: any kernel the op uses — own, shared-library, in-family shared, or cross-family donor — is not fully Device 2.0 compliant. **The port is blocked** until that kernel's Device 2.0 migration lands; route the exact violations to the team that owns Device 2.0 migration, naming the kernel file (and, for a borrowed/donor kernel, its owning family) so the dependency is schedulable. The op is re-audited once the cleanup lands — there is no partial pass. **Note the scope of the incompleteness so the Device 2.0 team can size the work**, since it spans a wide range:
@@ -394,7 +399,7 @@ Divergence from a clean drop is rare — across all current ops the triage found
 
 ### CB endpoints
 
-This subject assesses **CB endpoint legality**: for each CB, on each node, is the number of endpoints legal? It unifies the *floor* (too few endpoints) and the *ceiling* (too many) into one classification. **It is now GATE-free** — every out-of-window case has a port-time resolution (a self-loop, a **1P+1C role assignment** across two distinct touchers, the multi-binding advanced option, or a documented drop), so nothing here blocks a Gen1 port. The auditor's job is to classify each CB and record the disposition the porter will apply. (The refactors that some of these resolutions defer belong to the later **Quasar-uplift** stage — a separate, out-of-scope effort with its own audit — never port work here.)
+This subject assesses **CB endpoint legality**: for each CB, on each node, is the number of endpoints legal? It unifies the *floor* (too few endpoints) and the *ceiling* (too many) into one classification. **It is now GATE-free** — every out-of-window case has a port-time resolution (a self-loop, a **1P+1C role assignment** across two distinct touchers, the multi-binding advanced option, or a documented drop), so nothing here blocks a Gen1 port. The auditor's job is to classify each CB and record the disposition the porter will apply. Skip the fabric mux map CB that `place_in_program_local_l1` adds: the port deletes it ([Device 2.0 prerequisite](#device-20-prerequisite)). (The refactors that some of these resolutions defer belong to the later **Quasar-uplift** stage — a separate, out-of-scope effort with its own audit — never port work here.)
 
 **Precondition — Device 2.0 idioms intact.** The recognition signals assume Device-2.0 kernel idioms (`get_write_ptr` methods, `get_local_cb_interface`, `Semaphore` objects). Run this only when the op's kernels are structurally Device 2.0 — the [Device 2.0 gate](#device-20-prerequisite) is GREEN, or RED **only** on isolated CB-index holdovers (the idioms the scan keys on are intact). On a **broadly** Device-1.0 RED op, **defer** it — mark `(deferred — re-evaluate after Device 2.0 migration)` — because the kernel rewrite changes the idioms the scan keys on, and a best-effort pass over legacy idioms can false-negative the hidden second writer (worse than deferring: it would report "clean").
 
@@ -498,7 +503,7 @@ One donor file can have multiple functions with different shapes — classify pe
 
 Status roll-up uses ✓ / ⚠ / ✗ / ⭐. The star is reserved for entries that create scheduling blockers — Shape 4 (donor pre-Device-2.0, the donor-side Device 2.0 gate per [the Device 2.0 prerequisite](#device-20-prerequisite)) and `CircularBuffer&` (op-by-op friction). Other ✗/⚠ items are workable today or need donor work, but don't sequence-block.
 
-**Borrowed kernel files (file-path kernel instantiation).** Separate from the function-call escapes inventoried above: list every kernel `.cpp` file the op's program factory instantiates whose source it does **not** own — anything from a shared pool, in-family or cross-family. (Some ops own *none* of their kernels and instantiate every one from a shared pool — list them all.) For each, record:
+**Borrowed kernel files (file-path kernel instantiation).** Separate from the function-call escapes inventoried above: list every kernel `.cpp` file the op's program factory instantiates whose source it does **not** own — anything from a shared pool, in-family or cross-family. (Some ops own *none* of their kernels and instantiate every one from a shared pool — list them all.) Do not list the legacy fabric mux kernels: the port deletes them ([Device 2.0 prerequisite](#device-20-prerequisite)). For each, record:
 
 - The kernel file's path.
 - The owning op family (or shared pool).
@@ -619,7 +624,6 @@ Opens with a **status summary** grouped Prereqs / Feature Support / TTNN Readine
   | CBDescriptor `address_offset` (non-zero) | RED / N/A | runtime-team consultation (verbatim message) |
   | GlobalSemaphore in a compute kernel | RED / N/A | |
   | Caller GlobalSemaphore not re-applied on a cache hit | RED / N/A | routed to the op owner |
-  | Fabric mux | RED / N/A | a mux-or-direct factory is RED whole |
   | RPCM with per-route or auto-selected links | RED / N/A | |
   | H2D / D2H socket | RED / N/A | |
   | Fused CCL op signalers | RED / N/A | |
@@ -712,7 +716,7 @@ These facts feed the port's TTNN ProgramFactory wiring (→ `ttnn_factory.md`). 
 
 Every Appendix A entry is UNSUPPORTED, so a per-row status is one of two — there is no `GREEN` row:
 
-- **`N/A`** — the feature is absent from the op (the op uses no fabric mux, so that entry cannot fire; no `CBDescriptor` sets a non-zero `address_offset`, so that entry cannot fire; etc.). Since every entry is a gate-feature, an absent one is `N/A` — the gate didn't fire because the feature is *absent*, so there is nothing to "pass."
+- **`N/A`** — the feature is absent from the op (the op uses no `GlobalCircularBuffer`, so that entry cannot fire; no `CBDescriptor` sets a non-zero `address_offset`, so that entry cannot fire; etc.). Since every entry is a gate-feature, an absent one is `N/A` — the gate didn't fire because the feature is *absent*, so there is nothing to "pass."
 - **`RED`** — an UNSUPPORTED feature is present → the port is gated.
 
 A clean feature scan is therefore all-`N/A`. (The *subject's* overall roll-up may still read "GREEN — no gate fired"; that's the subject verdict, distinct from these per-row labels.)
@@ -846,18 +850,6 @@ If you find no concrete non-zero usage in the op being ported, this rule is gree
 **Action**: RED, routed to the op owner: re-apply the semaphore in `override_runtime_arguments`, or hold it in `operation_attributes_t::global_semaphores`. Both are functional changes and stay out of the port.
 
 **Examples in the wild**: `experimental/transformer/all_reduce_create_qkv_heads/` (excluded from the hash, never re-applied).
-
-### Fabric mux — UNSUPPORTED
-
-**Status**: Not yet supported. Metal 2.0 fabric connections cover direct worker-to-router connections; the mux, which adds a fabric-owned kernel and its buffers to the program, has no Metal 2.0 form yet.
-
-**Recognition — definitely this feature**: `FabricMuxConfig`, `FabricMuxV2Config`, `fabric_mux_connection_rt_args`, `append_fabric_mux_connection_rt_args`, `add_fabric_mux_v2_to_program`, a kernel source path containing `tt_fabric_mux`; kernel-side `WorkerToFabricMuxSender`, `FabricMuxV2Sender`, `build_connection_to_fabric_endpoint`.
-
-**Recognition — false-positive guard**: a mux type that appears only in an included header's functions the op never calls (`minimal_ccl_common.hpp` has some) is not use. Match the code paths the factory and its kernels actually execute.
-
-**Action**: STOP at ProgramFactory granularity. **A factory that chooses the mux or a direct connection at run time is RED as a whole**, even if the tested configuration takes the direct path: the port unit is one factory, and splitting it is a device-op change.
-
-**Examples in the wild**: `ccl/reduce_to_root/device/reduce_to_root_program.cpp`, `experimental/ccl/strided_all_gather_async/device/strided_all_gather_async_program.cpp`; mux-or-direct: `experimental/ccl/all_gather_async/device/all_gather_async_default_program_factory.cpp`, the Ring factory in `experimental/ccl/reduce_scatter_minimal_async/device/reduce_scatter_minimal_async_program.cpp` (its Line factory always uses the mux).
 
 ### RoutingPlaneConnectionManager with per-route or auto-selected links — UNSUPPORTED
 
