@@ -102,7 +102,7 @@ def _continuous(mesh, runtime, kv, payloads, mode):
     try:
         warm = run(10, 0)
         before = cache_entries(mesh)
-        samples = run(204, 10)
+        samples = run(len(payloads), 10)
         after = cache_entries(mesh)
         return dict(
             slot=0,
