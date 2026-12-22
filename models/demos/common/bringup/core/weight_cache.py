@@ -44,6 +44,7 @@ from pathlib import Path
 
 from models.demos.common.bringup.core import mirror as MR
 
+PUSH_OFF_ENV = "BRINGUP_WEIGHT_CACHE_PUSH"  # F378: "off" = the master is read only (no push, no manifest written there)
 LOCK = ".weight_cache_push.lock"  # in the local cache (a dot name: never listed, never copied)
 NFS_MBPS = 100  # for the time estimates only
 
@@ -148,6 +149,8 @@ def push(spec, *, echo=print, patterns=None) -> str:
     local, shared = roots(spec)
     if shared is None:
         return "no master (paths.tt_cache_shared unset)"
+    if push_off():
+        return f"push off ({PUSH_OFF_ENV}=off): the master is read only, the local cache stays local"
     base = Path(spec._art_sub("tt_cache_shared", ""))
     exist = next((a for a in [shared, *shared.parents] if a.exists()), None)
     if exist is None or not os.access(exist, os.W_OK | os.X_OK):
@@ -181,11 +184,16 @@ def push(spec, *, echo=print, patterns=None) -> str:
         lk.release()
 
 
+def push_off() -> bool:
+    """F378: BRINGUP_WEIGHT_CACHE_PUSH=off makes the shared master read only for this process and its children."""
+    return os.environ.get(PUSH_OFF_ENV, "").strip().lower() == "off"
+
+
 def spawn_push(spec, log: Path) -> int | None:
     """Start ``push`` in the background (detached, its own session; output to ``log``) when the plan has files to
     push and no push runs. Returns the pid, or None."""
     local, shared = roots(spec)
-    if shared is None or spec.path is None or pushing(spec) or not plan(spec)["push"]:
+    if shared is None or spec.path is None or push_off() or pushing(spec) or not plan(spec)["push"]:
         return None
     Path(log).parent.mkdir(parents=True, exist_ok=True)
     with open(log, "a") as out:

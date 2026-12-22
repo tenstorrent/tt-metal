@@ -167,3 +167,15 @@ def test_orchestrator_pulls_at_start_and_pushes_a_new_build_in_the_background(wc
     monkeypatch.setattr(WC, "pull", lambda *a, **k: 1 / 0)
     o.sync_weight_cache()  # never stops the run
     assert "sync failed (ZeroDivisionError" in lines[-1]
+
+
+def test_push_off_keeps_the_master_read_only(wc, tmp_path, monkeypatch):
+    """F378: with BRINGUP_WEIGHT_CACHE_PUSH=off neither push nor spawn_push writes the master (no files, no manifest)."""
+    local, shared = WC.roots(wc)
+    _layer(local, 0)
+    monkeypatch.setenv(WC.PUSH_OFF_ENV, "off")
+    assert WC.spawn_push(wc, tmp_path / "push.log") is None
+    assert WC.push(wc, patterns=PATS).startswith("push off")
+    assert not shared.exists()
+    monkeypatch.delenv(WC.PUSH_OFF_ENV)
+    assert WC.push(wc, patterns=PATS).startswith("pushed 3 files")
