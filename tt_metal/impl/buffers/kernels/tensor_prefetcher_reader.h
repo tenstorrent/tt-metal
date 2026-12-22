@@ -301,18 +301,17 @@ template <typename BlockSource>
     return true;
 }
 
-// Cached stage-ring and pipe-topology layout, kept across slots so consecutive PREFETCH slots targeting the same
-// pipes skip config-page uncached loads and divisions.
+// The stage-ring layout, kept across slots so consecutive PREFETCH slots with the same receiver count skip the
+// divisions. Each lane's receiver count is read from its pipe's config page for every slot: a pipe created after
+// another is freed may take the same config page with a different receiver count.
 struct StageLayout {
-    uint32_t num_lanes = 0;
-    uint32_t config_page_addr[TENSOR_PREFETCHER_LANES] = {};
     uint32_t lane_receivers[TENSOR_PREFETCHER_LANES] = {};
     uint32_t num_receivers = 0;
     uint32_t share_bytes = 0;
 };
 
 // Stages every tensor of a PREFETCH slot, keeping reads in flight across tensors and into a queued PREFETCH slot.
-// `layout` caches the pipe topology and stage-ring layout; a request for a different receiver count first drains
+// `layout` caches the stage-ring layout; a request for a different receiver count first drains
 // in-flight passes and waits for the pusher to empty the ring. False if termination was requested.
 template <typename BlockSource>
 bool stage_request(
@@ -334,26 +333,14 @@ bool stage_request(
     }
     const uint32_t num_tensors = header->prefetch.num_entries;
     if (num_tensors != 0) {
-        bool same_pipes = num_lanes == layout.num_lanes;
-        uint32_t cfg_addrs[TENSOR_PREFETCHER_LANES];
+        uint32_t num_receivers = 0;
         for (uint32_t l = 0; l < num_lanes; ++l) {
-            cfg_addrs[l] = LanePage(slot, l).header()->prefetch.target_config_page_addr;
-            if (same_pipes && cfg_addrs[l] != layout.config_page_addr[l]) {
-                same_pipes = false;
-            }
-        }
-        uint32_t num_receivers = layout.num_receivers;
-        if (!same_pipes) {
-            num_receivers = 0;
-            for (uint32_t l = 0; l < num_lanes; ++l) {
-                volatile tt_l1_ptr uint32_t* cfg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(cfg_addrs[l]);
-                const uint32_t lr = experimental::load_prefetcher_pipe_config_word(cfg, REMOTE_DFB_CFG_NUM_RECEIVERS);
-                layout.lane_receivers[l] = lr;
-                layout.config_page_addr[l] = cfg_addrs[l];
-                num_receivers += lr;
-                ASSERT(num_receivers <= fifo::kMaxReceivers);
-            }
-            layout.num_lanes = num_lanes;
+            volatile tt_l1_ptr uint32_t* cfg = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(
+                LanePage(slot, l).header()->prefetch.target_config_page_addr);
+            const uint32_t lr = experimental::load_prefetcher_pipe_config_word(cfg, REMOTE_DFB_CFG_NUM_RECEIVERS);
+            layout.lane_receivers[l] = lr;
+            num_receivers += lr;
+            ASSERT(num_receivers <= fifo::kMaxReceivers);
         }
         uint32_t share_bytes = layout.share_bytes;
         if (num_receivers != layout.num_receivers) {

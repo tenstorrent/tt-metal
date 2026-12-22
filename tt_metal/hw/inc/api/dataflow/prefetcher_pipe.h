@@ -1308,7 +1308,7 @@ private:
         }
 
         const uint8_t noc_id = noc.get_noc_id();
-#if defined(ARCH_QUASAR)
+#if defined(ARCH_QUASAR) && !defined(NOC_API_V1)
         if (P == 1) {
             ack_with_total(iface, num_units, noc_id);
             return;
@@ -1319,13 +1319,15 @@ private:
             reinterpret_cast<const RemoteReceiverCBInterface&>(iface), num_units, noc_id, true, write_at_cmd_buf);
     }
 
-#if defined(ARCH_QUASAR)
+#if defined(ARCH_QUASAR) && !defined(NOC_API_V1)
     // Acks `num_units` by writing this receiver's new acked total to the sender's acked word, where other arches add
     // them with an atomic. The two leave the same value: only this receiver writes that word (single credit lane), and
     // the host starts it at this receiver's value. The write carries the NoC snoop tag, so the new total also lands in
     // the sender core's L2 (a snooped atomic would only invalidate the line there), and a sender can read the word
     // through its cache (ReceiverRing::acked_addr). Posted and inline, on the write command buffer: the only kind that
-    // carries packet tags. It sets that buffer's registers as any write on it does, and leaves its tags clear.
+    // carries packet tags. The caller may keep its own state on that buffer across pop_front (a *_set_state write it
+    // repeats with *_with_state), so every register the ack sets is put back as it was. With NOC_API_V1 every DM of
+    // the core shares that buffer, so there the ack stays an atomic.
     FORCE_INLINE static void ack_with_total(
         const CrossNodeReceiverDFBInterface& iface, uint32_t num_units, uint8_t noc_id) {
         volatile tt_l1_ptr uint32_t* acked_ptr =
@@ -1335,11 +1337,46 @@ private:
         const uint64_t sender_acked_noc_addr =
             get_noc_addr(iface.sender_noc_x, iface.sender_noc_y, iface.remote_pages_acked_ptr, noc_id);
         DEBUG_SANITIZE_NOC_ADDR(noc_id, sender_acked_noc_addr, sizeof(uint32_t));
+
+        constexpr uint32_t kMisc = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_MISC_REG_OFFSET / 8;
+        constexpr uint32_t kReqVc = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_REQ_VC_REG_OFFSET / 8;
+        constexpr uint32_t kRespVc = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_RESP_VC_REG_OFFSET / 8;
+        constexpr uint32_t kDestAddr = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_ADDR_REG_OFFSET / 8;
+        constexpr uint32_t kDestCoord = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_DEST_COORD_REG_OFFSET / 8;
+        constexpr uint32_t kLen = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_LEN_BYTES_REG_OFFSET / 8;
+        constexpr uint32_t kTags = TT_ROCC_ACCEL_TT_ROCC_CPU0_CMD_BUF_R_PACKET_TAGS_REG_OFFSET / 8;
+        const uint64_t saved_misc = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kMisc);
+        const uint64_t saved_req_vc = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kReqVc);
+        const uint64_t saved_resp_vc = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kRespVc);
+        const uint64_t saved_dest_addr = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kDestAddr);
+        const uint64_t saved_dest_coord = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kDestCoord);
+        const uint64_t saved_len = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kLen);
+        const uint64_t saved_tags = __builtin_riscv_ttrocc_cmdbuf_rd_reg(write_cmd_buf, kTags);
+
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kMisc, CMD_BUF_MISC_WRITE_TRANS | CMD_BUF_MISC_POSTED);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kReqVc, NOC_UNICAST_WRITE_VC);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kRespVc, NOC_OVERLAY_WR_RESP_VC);
+#if defined(NOC_API_V3)
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kDestAddr, sender_acked_noc_addr);
+#else
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kDestAddr, static_cast<uint32_t>(sender_acked_noc_addr));
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(
+            write_cmd_buf,
+            kDestCoord,
+            static_cast<uint32_t>(sender_acked_noc_addr >> NOC_ADDR_COORD_SHIFT) & NOC_COORDINATE_MASK);
+#endif
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kLen, sizeof(uint32_t));
         noc_set_packet_tags<write_cmd_buf>(/*snoop=*/true, /*flush=*/false);
-        noc_inline_dw_write_init_state<write_cmd_buf, CQ_NOC_mkP>(noc_id, NOC_UNICAST_WRITE_VC);
-        noc_inline_dw_write_with_state<write_cmd_buf, CQ_NOC_INLINE_NDVB>(noc_id, sender_acked_noc_addr, total);
-        noc_set_packet_tags<write_cmd_buf>(/*snoop=*/false, /*flush=*/false);
+        __builtin_riscv_ttrocc_cmdbuf_issue_inline_trans(write_cmd_buf, total);
         noc_posted_writes_num_issued[noc_id] += 1;
+
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kMisc, saved_misc);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kReqVc, saved_req_vc);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kRespVc, saved_resp_vc);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kDestAddr, saved_dest_addr);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kDestCoord, saved_dest_coord);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kLen, saved_len);
+        __builtin_riscv_ttrocc_cmdbuf_wr_reg(write_cmd_buf, kTags, saved_tags);
     }
 #endif
 #endif
@@ -1855,7 +1892,7 @@ private:
                 } while (num_pages_recv < adjustment);
 
                 note_credit_atomic_noc(noc);
-#if defined(ARCH_QUASAR)
+#if defined(ARCH_QUASAR) && !defined(NOC_API_V1)
                 if (num_credit_lanes() == 1) {
                     // pop_front acks this word with its new total: an atomic add here could land after a later total
                     // and count these units twice.
