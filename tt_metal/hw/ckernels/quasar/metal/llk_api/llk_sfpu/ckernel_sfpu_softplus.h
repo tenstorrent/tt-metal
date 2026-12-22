@@ -102,7 +102,7 @@ sfpi_inline sfpi::vFloat softplus_exp2_bf16(sfpi::vFloat y) {
         k = k - 1;
         f = f + 1.0f;
     }
-    v_endif;
+    v_endif
     sfpi::vFloat p =
         PolynomialEvaluator::eval(f, SOFTPLUS_BF16_P0, sfpi::vConstFloatPrgm1, SOFTPLUS_BF16_P2, SOFTPLUS_BF16_P3);
     return sfpi::setexp(p, k);
@@ -171,7 +171,7 @@ sfpi_inline void softplus_bf16_two_rows(const float beta, const float beta_recip
             k[i] = k[i] - 1;
             y[i] = y[i] + 1.0f;
         }
-        v_endif;
+        v_endif
     }
     // p(f) = 1 + f * (P1 + f * (P2 + f * P3)), u = setexp(p, k) (left in p).
     {
@@ -245,7 +245,7 @@ sfpi_inline void softplus_bf16_two_rows(const float beta, const float beta_recip
 #pragma GCC unroll 2
     for (int i = 0; i < 2; i++) {
         v_if(t[i] <= threshold) { sfpi::dst_reg[i] = p[i]; }
-        v_endif;
+        v_endif
     }
 }
 
@@ -264,7 +264,7 @@ sfpi_inline void _calculate_softplus_body_(const float beta, const float beta_re
             sfpi::dst_reg[0] = softplus_bf16_eval(t, beta_reciprocal);
         }
     }
-    v_endif;
+    v_endif
 
     sfpi::dst_reg++;
 }

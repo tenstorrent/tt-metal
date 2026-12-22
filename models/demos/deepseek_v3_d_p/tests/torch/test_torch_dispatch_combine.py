@@ -62,7 +62,7 @@ def test_torch_dispatch_combine(
     print("\n")
 
     # Initialize inputs using helper function
-    x, weights, indices = initialize_test_inputs(
+    x, _, indices = initialize_test_inputs(
         dispatch_group_size=dispatch_group_size,
         seq_len_per_chip=seq_len_per_chip,
         emb_dim=emb_dim,
@@ -71,7 +71,6 @@ def test_torch_dispatch_combine(
         max_dispatched_tokens_per_expert=max_dispatched_tokens_per_expert,
     )
     # Squeeze the dispatch_group dimension since this is a single-rank pure torch test
-    weights = weights.squeeze(0)
 
     # Create expert dispatch table (single EP rank for this test)
     expert_dispatch_table = ExpertMapping.create_dispatch_table(
@@ -115,9 +114,8 @@ def test_torch_dispatch_combine(
 
     # Forward pass through dispatch module
     logger.debug(f"{x.shape=}")
-    logger.debug(f"{weights.shape=}")
     logger.debug(f"{indices.shape=}")
-    dispatched, metadata = dispatch_module(x, weights, indices, expert_offsets)
+    dispatched, metadata = dispatch_module(x, indices, expert_offsets)
 
     torch.set_printoptions(profile="full")
     logger.debug(f"{expert_token_counts.shape=}")
