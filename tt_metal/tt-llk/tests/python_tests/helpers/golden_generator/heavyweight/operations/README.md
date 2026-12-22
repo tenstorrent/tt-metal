@@ -42,6 +42,7 @@ that runs them.
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
+| `pipelines/sfpu_binary_bcast.py` | `SfpuBinaryBcast`, the column broadcast and fused normalisations of `ckernel_sfpu_binary_bcast.h` |
 | `pipelines/sfpu_ema.py` | `Ema`, the column-wise exponential moving average of `ckernel_sfpu_ema.h` down a stream of Dest tiles |
 | `pipelines/sfpu_welfords.py` | `Welfords`, the running per-column mean and variance of `ckernel_sfpu_welfords.h` over a stream of Dest tiles |
 
@@ -1006,6 +1007,21 @@ Float16_b Dest truncates each stored row, while the carry stays fp32. With
 as the kernel's `transpose_dest` does, which moves every value exactly. Both
 models agree bit for bit. Simplified runs the recurrence on the 32 columns in
 torch, about 3 times faster.
+
+`SfpuBinaryBcast(kernel, binop, data_band, bcast_band)` runs one entry point
+of `ckernel_sfpu_binary_bcast.h`, named by `BcastKernel`, on the Dest tiles of
+the run: a binop against column 0 of tile 1 over the whole tile, rows 0 to 15
+or one 4-row band, or a fused normalisation `(x - mean) * inv_std` with the
+statistics in column 0 (element [0, 0] for the scalar form). It is a
+`DestBlockOp` that takes every tile, as the kernel reads up to four, and
+returns them all as Dest holds them after. The kernel broadcasts column 0
+with a bit mask, rotates and ORs, which copy the value bit for bit and never
+read the other columns. Bitwise ops on float words are outside the values
+model, so Granular writes the broadcast value straight into the register and
+runs the loads, SFPMADs, SFPTRANSP and stores on the Vector Unit. Each add,
+subtract and multiply is one SFPMAD, rounded once to fp32, and the store
+truncates into a Float16_b Dest. Both models agree bit for bit. Simplified
+computes the same SFPMADs on whole tiles, about 7 times faster.
 
 ### On SrcS
 

@@ -55,6 +55,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ReduceSpec,
     Registers,
     ReuseDestLayout,
+    SfpuBinaryBcast,
     SfpuMaxPoolWithIndices,
     SfpuModel,
     SfpuReduce,
@@ -71,6 +72,7 @@ from helpers.golden_generator.heavyweight.operations import (
     profile_for,
 )
 from helpers.llk_params import (
+    BcastKernel,
     BroadcastType,
     DataCopyType,
     DataLayout,
@@ -3151,3 +3153,144 @@ def test_ema_models_agree(dest_acc, transpose):
     granular = _ema(op, rows, dest_acc, SfpuModel.Granular)
     simplified = _ema(op, rows, dest_acc, SfpuModel.Simplified)
     assert torch.equal(granular, simplified)
+
+
+def _bcast(op, tiles, fmt, model):
+    """Row-major [32, 32] `tiles` unpacked straight into a Dest of `fmt` and
+    run through `op`, as a list of [32, 32] tiles."""
+    tilized = torch.cat(
+        [t.reshape(2, 16, 2, 16).permute(0, 2, 1, 3).reshape(-1) for t in tiles]
+    ).to(format_dict[fmt])
+    out = (
+        get_golden(SfpuSpec(op, unpack_to_dest=True), QUASAR)
+        .run(
+            tilized,
+            fmt,
+            fmt,
+            dest_acc=fmt.is_32_bit(),
+            dest_format=fmt,
+            sfpu_model=model,
+        )
+        .to(torch.float64)
+    )
+    return list(
+        out.reshape(len(tiles), 2, 2, 16, 16).permute(0, 1, 3, 2, 4).reshape(-1, 32, 32)
+    )
+
+
+def _bcast_tiles(seed):
+    generator = torch.Generator().manual_seed(seed)
+    tiles = [
+        (torch.rand(32, 32, generator=generator, dtype=torch.float64) * 8 - 4)
+        .to(torch.bfloat16)
+        .double()
+        for _ in range(4)
+    ]
+    for tile in tiles[1:]:
+        tile[:, 0] = tile[:, 0].abs() + 0.25
+    return tiles
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_col_reads_only_column_0(model):
+    """An Inf or a NaN outside column 0 of the column tile never reaches
+    the result."""
+    tiles = _bcast_tiles(1)
+    tiles[1][:, 1::2] = float("inf")
+    tiles[1][:, 2::2] = float("nan")
+    out = _bcast(
+        SfpuBinaryBcast(BcastKernel.COL_FULL), tiles, DataFormat.Float32, model
+    )
+    expected = (tiles[0] * tiles[1][:, :1]).to(torch.float32).double()
+    assert torch.equal(out[0], expected)
+    assert torch.equal(out[2], tiles[2])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_col_band_writes_one_band(model):
+    """Data rows 8 to 11 take column 0 of rows 4 to 7 of the column tile,
+    and every other row comes back as it was."""
+    tiles = _bcast_tiles(2)
+    op = SfpuBinaryBcast(
+        BcastKernel.COL_BAND, MathOperation.SfpuElwadd, data_band=2, bcast_band=1
+    )
+    out = _bcast(op, tiles, DataFormat.Float32, model)
+    expected = tiles[0].clone()
+    expected[8:12] = (tiles[0][8:12] + tiles[1][4:8, :1]).to(torch.float32).double()
+    assert torch.equal(out[0], expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_normalize_scalar_reads_element_0_0(model):
+    tiles = _bcast_tiles(3)
+    tiles[1][1:, 0] = float("nan")
+    tiles[2][1:, 0] = float("inf")
+    out = _bcast(
+        SfpuBinaryBcast(BcastKernel.NORMALIZE_SCALAR), tiles, DataFormat.Float32, model
+    )
+    centred = (tiles[0] - tiles[1][0, 0]).to(torch.float32).double()
+    assert torch.equal(out[0], (centred * tiles[2][0, 0]).to(torch.float32).double())
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_bcast_store_to_a_float16_b_dest_truncates(model):
+    """1 + 3 * 2**-8 truncates to 1 + 2**-7, where rounding would give
+    1 + 2**-6."""
+    tiles = [torch.ones(32, 32, dtype=torch.float64) for _ in range(2)]
+    tiles[1][:, 0] = 3 * 2.0**-8
+    op = SfpuBinaryBcast(BcastKernel.COL_FULL, MathOperation.SfpuElwadd)
+    out = _bcast(op, tiles, DataFormat.Float16_b, model)
+    assert torch.equal(out[0], torch.full((32, 32), 1 + 2.0**-7, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("fmt", [DataFormat.Float32, DataFormat.Float16_b])
+@pytest.mark.parametrize("kernel", list(BcastKernel), ids=lambda k: k.name)
+def test_bcast_models_agree(kernel, fmt):
+    tiles = _bcast_tiles(4)
+    bands = (3, 1) if kernel == BcastKernel.COL_BAND else (0, 0)
+    op = SfpuBinaryBcast(kernel, data_band=bands[0], bcast_band=bands[1])
+    granular = _bcast(op, tiles, fmt, SfpuModel.Granular)
+    simplified = _bcast(op, tiles, fmt, SfpuModel.Simplified)
+    assert all(torch.equal(g, s) for g, s in zip(granular, simplified))
+
+
+@pytest.mark.parametrize(
+    "build, match",
+    [
+        (
+            lambda: SfpuBinaryBcast(
+                BcastKernel.NORMALIZE_COL, MathOperation.SfpuElwadd
+            ),
+            "always runs the multiply",
+        ),
+        (
+            lambda: SfpuBinaryBcast(BcastKernel.COL_BAND, data_band=4),
+            "a band is 0 to 3",
+        ),
+        (
+            lambda: SfpuBinaryBcast(BcastKernel.COL_FULL, bcast_band=1),
+            "only COL_BAND",
+        ),
+        (
+            lambda: SfpuBinaryBcast(BcastKernel.COL_FULL, MathOperation.SfpuElwdiv),
+            "has no SfpuElwdiv",
+        ),
+    ],
+    ids=["fused_binop", "band_range", "band_on_full", "div"],
+)
+def test_bcast_refuses(build, match):
+    with pytest.raises(ValueError, match=match):  # allow-pytest.raises: host-only test
+        build()
+
+
+def test_bcast_refuses_too_few_tiles():
+    tiles = _bcast_tiles(5)[:2]
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="reads 4 Dest tiles"
+    ):  # allow-pytest.raises: host-only test
+        _bcast(
+            SfpuBinaryBcast(BcastKernel.RESIDUAL_NORMALIZE_COL),
+            tiles,
+            DataFormat.Float32,
+            SfpuModel.Granular,
+        )
