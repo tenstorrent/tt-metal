@@ -5222,7 +5222,7 @@ tasks:
   device: true
   precheck: false
   deps:
-  - TW.1
+  - HR.1
   paths:
   - models/demos/deepseek_v41_flash_d_p/tests/packed/test_tails_basic_isolation.py
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HT.1_report.md
@@ -5264,7 +5264,7 @@ tasks:
   device: true
   precheck: false
   deps:
-  - HT.1
+  - TW.1
   brief:
     details: 'Gate only, accuracy re-check on HEAD (shipped defaults: fused compressor on, 4-bit served KV). Every unit here last passed on KC.1 attempt 5 (before the segment-end
       fix in history_gather / gather_hide / sparse_attention / packed_glued / gather_engine / engine_derive.cpp was folded in) or never on HEAD (the single 512k golden). A
