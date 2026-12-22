@@ -42,7 +42,6 @@ from models.experimental.mol1.tests.utils import check_accuracy, ensure_mol1_src
 # Ensure upstream molence/Mol-1 is importable
 ensure_mol1_src_on_path()
 
-from mol.model.mol import update_input_feature_dict  # noqa: E402
 from mol.model.modules.embedders import (  # noqa: E402
     FourierEmbedding,
     InputFeatureEmbedder,
@@ -53,8 +52,31 @@ from mol.model.modules.transformer import (  # noqa: E402
     AtomAttentionDecoder,
     AtomAttentionEncoder,
     AtomTransformer,
+    rearrange_qk_to_dense_trunk,
 )
 from mol.model.triangular.layers import LayerNorm  # noqa: E402
+
+
+def _update_input_feature_dict(input_feature_dict: dict[str, Any]) -> dict[str, Any]:
+    """Exact copy of upstream ``mol.model.mol.update_input_feature_dict`` (avoids optional ml_collections import)."""
+    with torch.no_grad():
+        q_trunked_list, k_trunked_list, pad_info = rearrange_qk_to_dense_trunk(
+            q=[input_feature_dict["ref_pos"], input_feature_dict["ref_space_uid"]],
+            k=[input_feature_dict["ref_pos"], input_feature_dict["ref_space_uid"]],
+            dim_q=[-2, -1],
+            dim_k=[-2, -1],
+            n_queries=32,
+            n_keys=128,
+            compute_mask=True,
+        )
+        d_lm = q_trunked_list[0][..., None, :] - k_trunked_list[0][..., None, :, :]
+        v_lm = (
+            q_trunked_list[1][..., None].int() == k_trunked_list[1][..., None, :].int()
+        ).unsqueeze(dim=-1)
+        input_feature_dict["d_lm"] = d_lm
+        input_feature_dict["v_lm"] = v_lm
+        input_feature_dict["pad_info"] = pad_info
+        return input_feature_dict
 
 
 # ---------------------------------------------------------------------------
@@ -177,7 +199,7 @@ def _make_atom_input_features_cpu(
         "profile": profile,
         "deletion_mean": deletion_mean,
     }
-    return update_input_feature_dict(feat)
+    return _update_input_feature_dict(feat)
 
 
 def _upload_atom_features(
