@@ -160,7 +160,7 @@ def test_sparse_sdpa_two_source_bfp4(device, expect_error):
     def inputs(rows):
         ids = _indices(split, split + rows)
         # Keep the sampler and mixed rows, plus partial and full Flash-order
-        # suffixes (including token segments split across adjacent cores).
+        # suffixes.
         ids[:, :, 12:] = ids[:, :, 3:4].clone()
         ids[:, :, 12, 129:] = -1
         ids[:, :, 13, 639:] = -1
@@ -213,3 +213,19 @@ def test_sparse_sdpa_two_source_bfp4(device, expect_error):
         assert torch.equal(bits(out_b), expected_new)
     finally:
         ttnn.release_trace(device, trace)
+
+    # With no sink and 2*S <= cores the small-query plan splits each token
+    # across two cores. The second segment starts inside the packed suffix
+    # for Flash order, and is empty when the sentinel tail starts early.
+    short_q = to_dev(random(1, 32, 16, 512), device, ttnn.bfloat16)
+    short_ids = to_dev(_indices(split, split + 1280)[:, :, :16], device, ttnn.uint32)
+    decoded = to_dev(decode_rows(ttnn.to_torch(a[1])), device, ttnn.bfloat16)
+
+    def short(history, fmt):
+        return bits(
+            ttnn.transformer.sparse_sdpa_two_source(
+                short_q, a[0], history, short_ids, 512, kv_format=fmt, k_chunk_size=128
+            )
+        )
+
+    assert torch.equal(short(a[1], formats.ROW_BFP4), short(decoded, formats.BF16))
