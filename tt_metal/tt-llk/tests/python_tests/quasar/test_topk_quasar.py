@@ -651,10 +651,18 @@ def run_topk_dest32_case(
         exp_bits, exp_idx = _dest32_stable_golden(row_bits, K, descending)
         exp_words = exp_bits.to(torch.int64) << 16
         if sort_mode == "unstable":
-            # No tie order: the K values must be the golden's, and each index must point at its value.
-            ok = torch.equal(value_words[row], exp_words) and torch.equal(
-                (_dest32_canon_bits(row_bits).to(torch.int64) << 16)[indices[row]],
-                value_words[row],
+            # No tie order: the K indices must be distinct and in range (checked first, so a stray one
+            # cannot index the row), the K values must be the golden's, and each index must point at
+            # its value.
+            idx = indices[row]
+            ok = (
+                idx.unique().numel() == K
+                and bool(((idx >= 0) & (idx < row_bits.numel())).all())
+                and torch.equal(value_words[row], exp_words)
+                and torch.equal(
+                    (_dest32_canon_bits(row_bits).to(torch.int64) << 16)[idx],
+                    value_words[row],
+                )
             )
         else:
             ok = torch.equal(indices[row], exp_idx) and torch.equal(
