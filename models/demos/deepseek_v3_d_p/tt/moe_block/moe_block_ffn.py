@@ -184,17 +184,12 @@ _CACHE_LISTINGS: dict = {}  # cache dir -> {tensor name: tensorbin}: one directo
 _ROUTED_DTYPE_TAG = {ttnn.bfloat4_b: "BFLOAT4_B", ttnn.bfloat8_b: "BFLOAT8_B"}
 
 
-def _atomic_dump_tensor(path: Path, tensor) -> None:
-    tmp = path.with_name(f"{path.stem}.tmp.{os.getpid()}.tensorbin")
+def _cache_dir_writable(cache: Path) -> bool:
     try:
-        ttnn.dump_tensor(str(tmp), tensor, mode=ttnn.DumpTensorMode.LOCAL)
-        os.replace(tmp, path)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+        cache.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return False
+    return os.access(cache, os.W_OK)
 
 
 def _head_cache_stem(layer_idx: int, head_key: tuple, sp_axis: int) -> str:
@@ -217,19 +212,20 @@ def _load_cached_head(mesh, cache: Path, layer_idx: int, head_key: tuple, sp_axi
     if not all(fp.is_file() for fp in paths.values()):
         return None
     loaded = {k: ttnn.load_tensor(str(fp), device=mesh) for k, fp in paths.items()}
-    return ttnn.experimental.moe_block.MoEHeadWeights(
+    return moe_block_utils.MoEHeadWeights(
         loaded["w"], loaded["w_router"], loaded["router_bias"], loaded["router_index"]
     )
 
 
 def _dump_cached_head(cache: Path, layer_idx: int, head_key: tuple, sp_axis: int, head) -> None:
+    if not _cache_dir_writable(cache):
+        return
     paths = _head_cache_paths(cache, layer_idx, head_key, sp_axis)
     try:
-        cache.mkdir(parents=True, exist_ok=True)
         for field, fp in paths.items():
             if not fp.is_file():
-                _atomic_dump_tensor(fp, getattr(head, field))
-    except OSError as exc:
+                ttnn.dump_tensor(str(fp), getattr(head, field), mode=ttnn.DumpTensorMode.LOCAL)
+    except (OSError, RuntimeError) as exc:
         logger.debug(f"MoE block layer {layer_idx}: skipping head weight cache dump to {cache}: {exc}")
 
 
@@ -240,12 +236,11 @@ def _load_cached_tail(mesh, cache: Path, layer_idx: int, sp_axis: int):
 
 def _dump_cached_tail(cache: Path, layer_idx: int, sp_axis: int, w_up) -> None:
     fp = _tail_cache_path(cache, layer_idx, sp_axis)
-    if fp.is_file():
+    if fp.is_file() or not _cache_dir_writable(cache):
         return
     try:
-        cache.mkdir(parents=True, exist_ok=True)
-        _atomic_dump_tensor(fp, w_up)
-    except OSError as exc:
+        ttnn.dump_tensor(str(fp), w_up, mode=ttnn.DumpTensorMode.LOCAL)
+    except (OSError, RuntimeError) as exc:
         logger.debug(f"MoE block layer {layer_idx}: skipping tail weight cache dump to {cache}: {exc}")
 
 

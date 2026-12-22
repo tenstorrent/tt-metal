@@ -236,18 +236,20 @@ def test_cold_cache_writes_routed_tensorbins_and_drops_host_sd(ops, monkeypatch,
     """When cache_path and routed_expert_weights are both given, __init__ writes missing tensorbins and drops host_sd
     so _LazyLayers frees this layer's host tensors before loading the next layer (#70244)."""
     written = []
-    loaded_from = []
+    routed_sources = []
 
     def fake_cache_routed(mesh, layer_idx, rw, cache, *, sp_axis=0, dtype=None):
         written.append((layer_idx, len(rw), cache, sp_axis))
         return len(rw)
 
-    def fake_device_sources(mesh, layer_idx, epc, cache, experts=None):
-        loaded_from.append((layer_idx, cache))
-        return ["dev_src"]
+    orig_routed = mbf.TtMoEBlockFfn._routed
+
+    def spy_routed(self, block, sources=None):
+        routed_sources.append(sources)
+        return orig_routed(self, block, sources=sources)
 
     monkeypatch.setattr(mbf, "_cache_routed_experts", fake_cache_routed)
-    monkeypatch.setattr(mbf, "device_sources", fake_device_sources)
+    monkeypatch.setattr(mbf.TtMoEBlockFfn, "_routed", spy_routed)
     monkeypatch.setattr(mbf, "_load_cached_head", lambda *a, **kw: None)
     monkeypatch.setattr(mbf, "_dump_cached_head", lambda *a, **kw: None)
 
@@ -271,7 +273,7 @@ def test_cold_cache_writes_routed_tensorbins_and_drops_host_sd(ops, monkeypatch,
     assert ffn.host_sd is None, "host_sd must be dropped immediately after persisting routed tensorbins"
     assert written == [(3, E, tmp_path, 0)]
     w = ffn._weights(_block(_lay()))
-    assert w.head is not None and loaded_from
+    assert w.head is not None and routed_sources == [None]
 
 
 def test_partial_host_sd_falls_back_to_adapter_without_keyerror(ops, monkeypatch):
