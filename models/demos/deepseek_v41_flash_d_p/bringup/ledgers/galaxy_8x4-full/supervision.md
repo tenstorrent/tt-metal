@@ -960,3 +960,21 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
 - 23:51 heartbeat: KC.1 A/B off side (4 runs) under way; host RAM 253 GiB used, 117 GiB available.
 - 00:21 heartbeat: KC.1 A/B on side (4 runs) under way, model loaded: host RAM 328 GiB used, 41 GiB available.
 - 00:4x KC.1 A/B done; WAITING FOR A PERSON (owner asleep). Gate with the switch on: every unit PASS except test_long_golden_packed_l02 (never run before): AssertionError (8320, 8192) in history_gather.owned_tails_prepare (2026-11-21 code, not touched by KC.1): a packed segment's end computed as st + the whole 8192 chunk, overshooting a 524288-token slot by one chunk. KC.1 left for the owner with its numbers (not accepted, not rejected). Queued OT.1 (deps MK.1): fix at the cause, paths history_gather.py only (KC.1's uncommitted edits stay out of every commit), gate determinism + mesh test + served isolation + the 512k packed golden check, all with the fused compressor off. KC.3 (5k ladder, default) and LD.3 (8k ladder) now deps OT.1, paths = their reports only. Chain: --only OT.1, KC.3, LD.3.
+- 00:5x KC.1 A/B (one run a side, walls test; off = 4-bit stock, on = fused): 1x8k@131k wall 85.6 -> 84.3, device 76.35 -> 76.83, compressor 0.30 -> 0.27; 1x8k@1M wall 102.2 -> 101.0, device 91.86 -> 90.99, compressor 0.30 -> 0.26; 4x2k@131k wall 87.4 -> 87.9 (resumed 87.9 -> 85.0), device 76.91 -> 75.70, compressor 1.91 -> 1.48; 4x2k@1M wall 106.1 -> 105.3, device 92.68 -> 91.38, compressor 1.95 -> 1.49. Probe (15 interleaved rounds): 4x2k@1M -0.85 ms device, single@1M -0.38, single@131k -0.11. Every gate unit with the switch on PASS except the 512k packed golden check (OT.1's pre-existing assertion). no-rebuild PASS both sides.
+
+## 2026-12-22 ~00:50 stop: waiting for the owner (hand-off)
+
+- Run stopped; nothing on the device; no chip held. Dashboard updated (TCBJdnmec628NHLQDXJM37).
+- BLOCKER (infrastructure): host memory leaked by no process 87.8 GB (morning: ~48). Available 243.5 GB < the serving
+  load's 247.3 GB: every serving-load device run stops (OT.1's third unit did). Needs a reboot: owner's call.
+- KC.1 (fused compressor): WAITING FOR A PERSON. Probe pays (4x2k@1M -0.85 ms device, 15 interleaved rounds). Gate
+  with the switch on: every unit PASS except test_long_golden_packed_l02, which stops on a pre-existing assertion
+  (OT.1). A/B numbers: entry 00:5x above. Not accepted, not rejected. Its edits are uncommitted in the tree
+  (tt/compressor.py, model.py, packed_glued.py, settings.py, three tests, tests/perf/test_kc1_op_probe.py).
+- OT.1: STOPPED, no code changed. Cause (agent, results/OT.1_report.md): a packed segment's end is taken as
+  st + the whole chunk in five places (history_gather.py:979, gather_hide.py:754 and :560, sparse_attention.py:188,
+  the engine's engine_derive.cpp:84); near a slot's capacity it overshoots by one chunk. Fix: end = min(st + chunk,
+  the segment's run_end). Needs gather_hide.py, sparse_attention.py and packed_glued.py (KC.1 also edited the last).
+- Not run: KC.2, KC.3 (5k ladders), LD.3 (8k ladder), the capacity page update, the push (condition: all green).
+- Decisions for the owner: reboot; KC.1 (accept as a switch / ship on / hold); OT.1's scope (do it before or with
+  KC.1); the 8 mirror.json files on /data (F371 stops new ones).
