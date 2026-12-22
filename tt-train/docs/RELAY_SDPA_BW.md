@@ -68,6 +68,8 @@ capacity = ⌊gx / w⌋ × ⌊gy / h⌋
 
 Up to `active_groups = min(capacity, B * Hk)` identical `w × h` rectangles are tiled **row-major** across the grid starting from `(0, 0)` (`relay_group_range`). Unused cores outside the union of active rectangles (`relay_plan_region`) receive no kernels, CBs, or semaphores.
 
+**TODO:** Benchmark column-major versus row-major group placement with the same group shape and active group count, especially when only part of the grid is used.
+
 Inside each `w × h` rectangle, cores `1..C` are laid out in parity-snake order `k = 0..C-1` along a **1-hop serpentine path** (`relay_core_of`):
 
 - Row `r = k / w`
