@@ -2043,11 +2043,16 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     {
         SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init);
     }
+    else if constexpr (BINOP == BinaryOp::BITWISE_AND || BINOP == BinaryOp::BITWISE_OR || BINOP == BinaryOp::BITWISE_XOR)
+    {
+        // binary_bitwise_tile_init: the baseline init plus the load macros calculate_sfpu_binary_bitwise runs on.
+        SFPU_BINARY_INIT_FN_NO_ARGS(add1, sfpu::binary_bitwise_init);
+    }
 #endif
     else
     {
         // BinaryOps without a dedicated SfpuType use the baseline binary init.
-        // BITWISE_AND/OR/XOR, RSUB_INT32 and MASK(_POSINF) land here: those kernels need
+        // BITWISE_AND/OR/XOR (Wormhole), RSUB_INT32 and MASK(_POSINF) land here: those kernels need
         // no per-op init beyond the standard config-reg + counter reset.
         SFPU_BINARY_INIT(add1);
     }
