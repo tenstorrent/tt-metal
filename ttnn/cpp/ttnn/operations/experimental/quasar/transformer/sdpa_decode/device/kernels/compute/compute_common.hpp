@@ -35,8 +35,8 @@
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 #include "cpp/ttnn/kernel_lib/dest_helpers.hpp"
 // ckernel_sfpu_sdpa.h has no Quasar implementation (raw WH/BH SFPI microcode for the fused
-// first-column softmax primitives). On Quasar, every helper below that used a fused primitive
-// is routed to generic SFPU tile ops instead (see the ARCH_QUASAR branches throughout this file).
+// first-column softmax primitives). On Quasar, those helpers use api/compute/experimental/sdpa_decode_sfpu.h
+// or generic SFPU tile ops instead (see the ARCH_QUASAR branches throughout this file).
 #if (defined(TRISC_MATH) || defined(TRISC_PACK)) && !defined(ARCH_QUASAR)
 #include "experimental/llk_sfpu/ckernel_sfpu_sdpa.h"
 #endif
