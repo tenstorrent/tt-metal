@@ -13,6 +13,8 @@ the ``ckernel_sfpu_*.h`` kernels of Quasar run them.
 ``ckernel_sfpu_clamp.h``, all exact on fp32 values.
 ``MathFunction`` is every other float unary kernel of the main family, as the
 function it approximates, rounded once to fp32.
+``UnaryMaxMin`` is ``calculate_unary_max_min``, the larger or smaller of x and
+a scalar, on a float or an Int32 Dest.
 """
 
 import struct
@@ -658,10 +660,88 @@ class MathFunction(_FloatDestOp):
         return dst.read_values(dest_format, dest_values.numel())
 
 
+class Extremum(Enum):
+    """Which of two values a max/min keeps."""
+
+    MAX = auto()
+    MIN = auto()
+
+
+def _total_order_key(values: torch.Tensor) -> torch.Tensor:
+    """Each fp32 value's rank in the order the SFPU compares floats in: by the
+    bits as sign and magnitude, so -NaN < -Inf < ... < -0 < +0 < ... < +Inf
+    < +NaN."""
+    bits = _to_fp32(values).to(torch.float32).contiguous().view(torch.int32)
+    bits = bits.to(torch.int64)
+    return torch.where(bits < 0, bits ^ 0x7FFFFFFF, bits)
+
+
+@dataclass(frozen=True)
+class UnaryMaxMin:
+    """``calculate_unary_max_min``: the larger or smaller of x and `scalar`,
+    in place on one Dest tile.
+
+    On a float Dest the scalar is an fp32 and the compare is SFPSWAP's, in
+    the total order of the bits, so -0.0 is below +0.0 and +NaN above
+    everything. That order is on the bits of the word, which the values
+    model leaves out, so Granular computes it on the loaded register. On an
+    Int32 Dest it is an integer compare.
+    """
+
+    extremum: Extremum
+    scalar: float
+
+    @property
+    def runs_on_sfpu(self) -> bool:
+        """Always."""
+        return True
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The format Dest held, which the store keeps."""
+        return dest_format
+
+    def _select(self, x: torch.Tensor) -> torch.Tensor:
+        """The kept value of each lane of fp32 values."""
+        s = torch.full_like(x, float(_fp32(self.scalar)))
+        x_key, s_key = _total_order_key(x), _total_order_key(s)
+        keep_x = x_key >= s_key if self.extremum == Extremum.MAX else x_key <= s_key
+        return torch.where(keep_x, x, s)
+
+    def apply(
+        self,
+        blocks: "DataTransferBlocks",
+        dest_values: torch.Tensor,
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> torch.Tensor:
+        """The max or min of one Dest tile holding `dest_format` and the
+        scalar, as the new Dest."""
+        if dest_format == DataFormat.Int32:
+            x = dest_values.to(torch.int64)
+            s = torch.full_like(x, int(self.scalar))
+            pick = torch.maximum if self.extremum == Extremum.MAX else torch.minimum
+            return pick(x, s).to(torch.int32)
+        if dest_format not in _FLOAT_FORMATS:
+            raise ValueError(f"a unary max/min on a {dest_format} Dest is not modelled")
+        if model == SfpuModel.Simplified:
+            x = dest_values.to(torch.float64)
+            return _simplified_store(flush_to_zero(self._select(x)), dest_format)
+        dst, vu, addr = _start(
+            blocks, dest_values, dest_format, geometry, "unary_max_min"
+        )
+        vu.sfpload(_L0, Mod0.SRCB, addr)
+        value = self._select(vu.lreg[_L0])
+        vu._write(_L0, value, vu.lane_enabled())  # pylint: disable=protected-access
+        vu.sfpstore(_L0, Mod0.SRCB, addr)
+        return dst.read_values(dest_format, dest_values.numel())
+
+
 __all__ = [
     "Abs",
     "Clamp",
     "Exp",
+    "Extremum",
     "Lrelu",
     "MathFunction",
     "Negative",
@@ -671,6 +751,7 @@ __all__ = [
     "RoundingOp",
     "Signbit",
     "UnaryFunction",
+    "UnaryMaxMin",
     "ZeroComp",
     "ZeroCompare",
     "exp_fp32_accurate",

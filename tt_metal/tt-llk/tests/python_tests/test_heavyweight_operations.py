@@ -42,6 +42,7 @@ from helpers.golden_generator.heavyweight.operations import (
     EltwiseBinarySpec,
     Ema,
     Exp,
+    Extremum,
     Fill,
     FoldLayout,
     In,
@@ -76,6 +77,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Swiglu,
     Typecast,
     UnaryFunction,
+    UnaryMaxMin,
     Welfords,
     WelfordsLayout,
     WelfordsSlot,
@@ -3643,3 +3645,45 @@ def test_math_function_refuses_an_int_dest():
             DataFormat.Int32,
             dest_acc=True,
         )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_unary_max_min_orders_the_zeros(model):
+    """The compare is on the bits as sign and magnitude, so -0.0 is below
+    +0.0: max with 0.0 lifts -0.0 to +0.0, and min keeps -0.0."""
+    x = [-0.0, 0.0, -1.0, 2.0]
+    high = _float_unary(UnaryMaxMin(Extremum.MAX, 0.0), x, model=model)
+    low = _float_unary(UnaryMaxMin(Extremum.MIN, 0.0), x, model=model)
+    assert _bits_equal(high, [0.0, 0.0, 0.0, 2.0])
+    assert _bits_equal(low, [-0.0, 0.0, -1.0, 0.0])
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_unary_max_min_puts_a_positive_nan_on_top(model):
+    """+NaN outranks every value, so max keeps it and min drops it."""
+    x = [math.nan, 1.0]
+    assert _bits_equal(
+        _float_unary(UnaryMaxMin(Extremum.MAX, 5.0), x, model=model), [math.nan, 5.0]
+    )
+    assert _bits_equal(
+        _float_unary(UnaryMaxMin(Extremum.MIN, 5.0), x, model=model), [5.0, 1.0]
+    )
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_unary_max_min_on_int32_is_an_integer_compare(model):
+    """The extremes of two's complement Int32 compare as integers."""
+    x = torch.tensor([-5, 7, -(2**31), 2**31 - 1] * 256, dtype=torch.int64).to(
+        torch.int32
+    )
+    out = get_golden(
+        SfpuSpec(UnaryMaxMin(Extremum.MIN, 1000), unpack_to_dest=True), QUASAR
+    ).run(
+        x,
+        DataFormat.Int32,
+        DataFormat.Int32,
+        dest_acc=True,
+        sfpu_model=model,
+        twos_complement=True,
+    )
+    assert out[:4].tolist() == [-5, 7, -(2**31), 1000]

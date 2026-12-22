@@ -16,6 +16,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Abs,
     Clamp,
     Exp,
+    Extremum,
     Lrelu,
     MathFunction,
     Negative,
@@ -28,6 +29,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Square,
     Typecast,
     UnaryFunction,
+    UnaryMaxMin,
     ZeroComp,
     ZeroCompare,
     get_golden,
@@ -1859,6 +1861,8 @@ HEAVYWEIGHT_UNARY_OPS = {
     MathOperation.ReluMax: ReluMax(RELU_MAX_THRESHOLD),
     MathOperation.Lrelu: Lrelu(),
     MathOperation.Clamp: Clamp(),
+    # relu_tile runs relu_min with a zero threshold.
+    MathOperation.Relu: ReluMin(0.0),
     # The rest as the function each kernel approximates, rounded once to fp32.
     MathOperation.Rsqrt: MathFunction(UnaryFunction.RSQRT),
     MathOperation.Reciprocal: MathFunction(UnaryFunction.RECIPROCAL),
@@ -1953,6 +1957,35 @@ def unary_golden(
         formats.output_format,
         dest_acc=dest_format == DataFormat.Float32,
         dest_format=dest_format,
+    )
+
+
+def unary_max_min_golden(
+    variant: QuasarSfpuVariant,
+    mathop: MathOperation,
+    scalar,
+    sign_magnitude: bool,
+    src_A: torch.Tensor,
+) -> torch.Tensor:
+    """The heavyweight golden for one unary max/min variant against `scalar`."""
+    extremum = (
+        Extremum.MAX
+        if mathop in (MathOperation.UnaryMax, MathOperation.UnaryMaxInt32)
+        else Extremum.MIN
+    )
+    dest_format = _variant_dest_format(variant)
+    golden = get_golden(
+        SfpuSpec(UnaryMaxMin(extremum, scalar), unpack_to_dest=variant.unpack_to_dest),
+        QUASAR,
+    )
+    formats = variant.formats
+    return golden.run(
+        src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        twos_complement=mathop in UNARY_MAX_MIN_INT32_OPS and not sign_magnitude,
     )
 
 
@@ -2455,7 +2488,7 @@ def run_eltwise_unary_sfpu_quasar(
         and power_iterative_exponent is None
         and not (inverse_trig_edges or zero_comp_edges or sigmoid_edges)
     )
-    if heavyweight and not is_perf:
+    if (heavyweight or mathop in UNARY_MAX_MIN_OPS) and not is_perf:
         skip_if_direct_golden_unsupported("the heavyweight unary golden")
 
     cfg = OP_CONFIG_BY_MATHOP.get(mathop)
@@ -2522,15 +2555,12 @@ def run_eltwise_unary_sfpu_quasar(
                 dtype=format_dict[formats.output_format],
             )
         elif is_max_min:
-            generate_golden = get_golden_generator(UnarySFPUGolden)
-            golden_tensor = generate_golden(
-                mathop,
-                src_A,
-                formats.output_format,
-                dest_acc,
-                formats.input_format,
-                input_dimensions,
-                max_min_scalar=scalar,
+            golden_tensor = (
+                unary_max_min_golden(
+                    format_variant, mathop, scalar, max_min_sign_magnitude, src_A
+                )
+                if should_compute_direct_golden()
+                else None
             )
         elif mathop == MathOperation.Heaviside:
             golden_tensor = heaviside_expected(src_A, format_variant)
