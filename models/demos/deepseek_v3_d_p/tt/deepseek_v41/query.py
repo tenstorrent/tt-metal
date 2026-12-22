@@ -64,6 +64,9 @@ class TtV41Query(LightweightModule):
             ttnn.matmul(x, self.wq_a, dtype=ttnn.bfloat16, program_config=program, compute_kernel_config=self.compute)
         )
         q = ttnn.matmul(latent, self.wq_b, dtype=ttnn.bfloat16, compute_kernel_config=self.compute)
+        if self.wq_b.dtype == ttnn.bfloat8_b:
+            # The rotary reader can split the 64 heads directly from the tiled WQ-B result.
+            return latent, rope.forward(q, input_heads_per_group=self.heads)
         q, _, _ = ttnn.experimental.nlp_create_qkv_heads(
             q, num_heads=self.heads, num_kv_heads=0, transpose_k_heads=False
         )
