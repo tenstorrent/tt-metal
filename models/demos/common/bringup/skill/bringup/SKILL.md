@@ -591,6 +591,10 @@ Standing owner decisions (moved here from private memory, 2026-10-30):
   tt/ and the model's fork folder and fails on a changed function no isolation unit ran, or on no isolation unit; a
   native change needs the task's `isolation_reach: [<module>:<function>]`. Waivers: spec `tests.isolation_waivers`,
   owner only (DeepSeek-V4.1 FIX.50: the gather engine leaked keys for 4 days behind isolation tests that never ran it).
+- Isolation is verified no matter what (owner, 2026-12-22, binding): a test that cannot reach its path is replaced by one that
+  reaches every LIVE path of the change on the shipped settings (reach proven by counters), and a dead branch is removed or turned
+  into a raise; never drop the isolation check with a reason (DeepSeek-V4.1 HT.1 was cut as 'branch unreachable' while the shipped
+  non-engine tail path had no segment-end isolation case).
 - MAXIMIZE MEASUREMENT REUSE (owner, 2026-12-06, binding): if a measurement has already been done and was not
   polluted by a code change, reuse it instead of scheduling its carbon copy. A perf pick's 'off' side is today's
   committed code: its ladder is already measured (the previous pick's 'on' side or the last ladder): measure only the
