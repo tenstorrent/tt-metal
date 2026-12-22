@@ -11,7 +11,7 @@ from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
 from .index_query import TtV41IndexQuery
 from .ring_score import RingScore
-from .slot_storage import SLAB_ROWS, history_buffer, history_shard, history_stride, uint32_buffer
+from .slot_storage import SLAB_ROWS, STRIPE_ROWS, history_buffer, history_shard, history_stride, uint32_buffer
 
 
 def gather_projection(src, rows, width):
@@ -26,7 +26,7 @@ def gather_projection(src, rows, width):
 class HistoryScratch:
     """One serial stage owns these buffers from the owner through its final attention reader."""
 
-    def __init__(self, storage, *, two_level_cutover=None):
+    def __init__(self, storage, *, two_level_cutover=None, dispatch_from=None, num_links=2):
         mesh = storage.mesh
         self.mesh = mesh
         self.overlap = None
@@ -36,10 +36,21 @@ class HistoryScratch:
         self.prefix = uint32_buffer(mesh, 1, 1, 1, 1)
         self.kv_shard = history_shard(mesh, 1, self.stride, 512)
         self.key_shard = history_shard(mesh, 1, self.stride, 128)
-        self.kv_gather = history_buffer(mesh, self.stride * 32, 512)
+        width = self.stride * 32
+        self.dispatching = dispatch_from == 0
+        self.kv_gather = None if self.dispatching else history_buffer(mesh, width, 512)
+        if dispatch_from is not None:
+            if not ttnn.experimental.is_sparse_kv_dispatch_supported(mesh, STRIPE_ROWS, width, num_links):
+                raise ValueError(f"Unsupported Flash KV dispatch geometry: {width} pairs, {num_links} links")
+            self.planner = get_tt_ccl(mesh).get_sparse_kv_dispatch_planner(num_links)
+            self.absolute = uint32_buffer(mesh, 1, 1, 160, 512)
+            # One owner runs at a time. Even entirely disjoint selections
+            # cannot need more than 512 history rows per local query.
+            self.compact = self.planner.compact_buffer(
+                0, self.kv_shard, distinct_rows=160 * 512, max_rows=width, stripe_chunk=STRIPE_ROWS
+            )
         # topk_large_indices selects 2048 blocks of 32 pairs. Its maxima pass
         # supports at most 2M keys. Unsupported widths keep the single-level path.
-        width = self.stride * 32
         self.block_max = None
         self.two_level_cutover = 0
         if two_level_cutover is not None and 65536 < width <= 2097152:
@@ -77,6 +88,20 @@ class HistoryScratch:
             gathered_slab_global=SLAB_ROWS,
             **options,
         )
+
+    def dispatch(self, metadata, scores, ranked, selected, slots):
+        # The window is local and independent of the 512 history winners.
+        ttnn.experimental.deepseek_prefill.compose_flash_indices(metadata, scores, ranked, self.absolute, slots)
+        # Each owner rewrites the same selection buffer. Never reuse the
+        # preceding selection's routes, even within the same packed forward.
+        self.planner.invalidate()
+        plan = self.planner.plan(self.absolute, stripe_chunk=STRIPE_ROWS, max_rows=self.stride * 32)
+        # The active shard already contains this record's slot. ALL needs no
+        # prefix/rest split, so there is no chunk start to freeze at capture.
+        self.planner.dispatch(
+            self.kv_shard, self.compact, plan, ttnn.experimental.SparseKvDispatchPart.ALL, query_rows=160, sp_axis=0
+        )
+        ttnn.experimental.deepseek_prefill.attach_flash_window(metadata, plan.compact_indices, selected, slots)
 
     def rank_and_gather(self, scores, positions, **selection):
         resources = self.overlap
@@ -122,8 +147,11 @@ class History:
         self.stride = scratch.stride
         self.kv, self.keys = storage.history(layer)
         self.scratch = scratch
-        self.active_kv = scratch.kv_gather
         self.active_keys = scratch.key_shard
+
+    @property
+    def active_kv(self):
+        return self.scratch.compact if self.scratch.dispatching else self.scratch.kv_gather
 
     def write(self, kv, keys, metadata):
         # A 32-token resume shifts the first pair by 16 rows. Gather just the
@@ -201,7 +229,11 @@ class PairSource:
         scratch = self.history.scratch
         selection = dict(block_max=scratch.block_max, two_level_cutover=scratch.two_level_cutover)
         scores = self.score(q, self.history.active_keys, weights, metadata, **selection)
-        ranked = scratch.rank_and_gather(scores, positions, **selection)
-        ttnn.experimental.deepseek_prefill.compose_flash_indices(
-            metadata, scores, ranked, self.selected, self.history.slots, striped=True
-        )
+        if scratch.dispatching:
+            ranked = rank_pairs(scores, positions, **selection)
+            scratch.dispatch(metadata, scores, ranked, self.selected, self.history.slots)
+        else:
+            ranked = scratch.rank_and_gather(scores, positions, **selection)
+            ttnn.experimental.deepseek_prefill.compose_flash_indices(
+                metadata, scores, ranked, self.selected, self.history.slots, striped=True
+            )
