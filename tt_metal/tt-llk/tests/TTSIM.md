@@ -139,9 +139,9 @@ the build CI runs.
 
 ## What the harness does differently on ttsim
 
-The harness still differs on ttsim in the places below, each being removed
-(#64596). Don't add new ones: device code compiles the same for ttsim as for
-silicon. When ttsim refuses something a test needs, file it against
+The harness still differs on ttsim in the places below. The compile-time
+branches are being removed (#64596), and a row goes when its difference does.
+Don't add new ones: device code compiles the same for ttsim as for silicon. When ttsim refuses something a test needs, file it against
 [tenstorrent/ttsim](https://github.com/tenstorrent/ttsim/issues), or put the
 test on the skip list above.
 

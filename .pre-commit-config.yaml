@@ -57,8 +57,9 @@ repos:
       # Override on the same line:  with pytest.raises(...):  # allow-pytest.raises: <why>
 - repo: local
   hooks:
-    # Device code compiles the same for the simulator as for silicon (#64596). A file leaves the exclude list when its
-    # last reference goes; the list goes once it is empty.
+    # Device code compiles the same for the simulator as for silicon (#64596). The excluded files still have a reference
+    # and aren't checked, so don't add more there. A file leaves the list when its last reference goes; the list goes
+    # once it is empty.
     - id: no-ttsim-compile-switch
       name: "No simulator-specific code paths: don't add TT_METAL_TTSIM (#64596)"
       language: pygrep
@@ -73,7 +74,6 @@ repos:
           tt_metal/hw/inc/internal/tensor/transfer_noc_addr\.h|
           tt_metal/llrt/hal/tt-1xx/blackhole/bh_hal\.cpp|
           tt_metal/llrt/hal/tt-2xx/quasar/qa_hal\.cpp|
-          tt_metal/tt-llk/tests/TTSIM\.md|
           tt_metal/tt-llk/tests/helpers/include/barrier\.h|
           tt_metal/tt-llk/tests/helpers/include/boot\.h|
           tt_metal/tt-llk/tests/helpers/include/counters\.h|
