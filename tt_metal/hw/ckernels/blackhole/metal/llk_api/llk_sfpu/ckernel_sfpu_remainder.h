@@ -5,6 +5,7 @@
 #pragma once
 
 #include "ckernel.h"
+#include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
 #include "ckernel_sfpu_binary_remainder.h"
 #include "ckernel_sfpu_recip.h"
@@ -82,56 +83,94 @@ inline void calculate_remainder_uint32_scalar(uint scalar) {
     }
 }
 
+// The last step of a row of calculate_remainder: a result of magnitude |value| is zero. `distance` is |v| - |value|.
+sfpi_inline void _remainder_zero_at_divisor_(sfpi::vFloat& v, const sfpi::vFloat& distance) {
+    v_if(distance == 0.0f) { v = 0.0f; }
+    v_endif;
+}
+
+// One row of calculate_remainder. On return v is remainder(val, value) except for its last step
+// (_remainder_zero_at_divisor_), and it is not stored yet: the next row, or the caller after the last row, finishes
+// and stores it. s is |value| and recip_val is |1 / value|.
+//
+// The quotient val / value is computed once. A copy of it is truncated in place: kept where its exponent is 23 or
+// more, set to zero where the exponent is negative, and with its fraction bits shifted out and back in between;
+// the untruncated quotient is what the truncated one is compared with.
+//
+// An instruction that reads an SFPMUL/SFPADD/SFPMAD result in the very next cycle is held for one cycle; one that
+// does not read it uses the cycle. So the end of the row before is interleaved with the start of this row: the
+// load of val sits between |v| - s of the row before and its test, and the store of the row before behind this
+// row's quotient.
+// The store steps Dest to this row through ADDR_MOD_6 (dest += 2), which replaces the dst_reg++ of each row; val
+// is loaded before it, from one row ahead.
+template <bool FIRST_ROW>
+sfpi_inline void _remainder_row_(sfpi::vFloat& v, const sfpi::vFloat& s, const sfpi::vFloat& recip_val) {
+    sfpi::vFloat distance;
+    if constexpr (!FIRST_ROW) {
+        distance = sfpi::abs(v) - s;
+    }
+    sfpi::vFloat val = sfpi::dst_reg[FIRST_ROW ? 0 : 1];
+    if constexpr (!FIRST_ROW) {
+        _remainder_zero_at_divisor_(v, distance);
+    }
+    sfpi::vFloat v_abs = sfpi::abs(val);
+
+    sfpi::vFloat exact_quotient = v_abs * recip_val;
+    if constexpr (!FIRST_ROW) {
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = v;
+    }
+    sfpi::vInt exp = sfpi::exexp(exact_quotient);
+    sfpi::vFloat quotient = exact_quotient;
+    v_if(exp < 0) { quotient = 0.0f; }
+    // Since fp32 has 23 mantissa bits, the LSB represents the fractional part when exp < 23.
+    // We effectively round off the fractional bits to zero by right shifting using (exp - 23) and then left
+    // shifting it back using (0 - (exp - 23)).
+    v_elseif(exp < 23) {
+        sfpi::vInt shift = exp - 23;
+        quotient = sfpi::as<sfpi::vFloat>(shft((shft(sfpi::as<sfpi::vUInt>(quotient), shift)), (0 - shift)));
+    }
+    v_endif;
+
+    v_if(quotient > exact_quotient) { quotient = quotient - 1; }
+    v_endif;
+    // The magnitude gets a register of its own (the one named here, or wherever the compiler moves it): left to
+    // itself the compiler computes it in the register that v has in every row, and then needs two more copies and
+    // a held cycle to get the sign of value under it.
+    sfpi::l_reg[sfpi::LRegs::LReg4] = v_abs - quotient * s;
+    sfpi::vFloat magnitude = sfpi::l_reg[sfpi::LRegs::LReg4];
+
+    v_if(val < 0 && magnitude != 0) { magnitude = s - magnitude; }
+    v_endif;
+
+    v_if(sfpi::vConstFloatPrgm0 < 0 && magnitude != 0) { magnitude = magnitude + sfpi::vConstFloatPrgm0; }
+    v_endif;
+    v = sfpi::copysgn(magnitude, sfpi::vFloat(sfpi::vConstFloatPrgm0));
+    v_if(s == 0) { v = std::numeric_limits<float>::quiet_NaN(); }
+    v_endif;
+
+    constexpr auto iter = 10;
+    for (int l = 0; l < iter; l++) {
+        v_if(v >= s) { v = v - s; }
+        v_endif;
+    }
+}
+
 template <bool APPROXIMATION_MODE, int ITERATIONS = 8>
 inline void calculate_remainder() {
     // SFPU microcode
-    sfpi::vFloat value_tmp = sfpi::vConstFloatPrgm0;
-    sfpi::vFloat s = sfpi::abs(value_tmp);
+    sfpi::vFloat s = sfpi::abs(sfpi::vConstFloatPrgm0);
     sfpi::vFloat recip_val = sfpi::abs(sfpi::vConstFloatPrgm1);
 
+    // Rows are rotated: row d is finished and stored while row d + 1 starts, and the last row after the loop.
+    sfpi::vFloat v;
+    _remainder_row_<true>(v, s, recip_val);
 #pragma GCC unroll 0
-    for (int d = 0; d < ITERATIONS; d++) {
-        vFloat val = sfpi::dst_reg[0];
-        vFloat v = sfpi::abs(val);
-
-        vFloat quotient;
-        vInt exp = sfpi::exexp(v * recip_val);
-        v_if(exp < 0) { quotient = 0.0f; }
-        // Since fp32 has 23 mantissa bits, the LSB represents the fractional part when exp < 23.
-        // We effectively round off the fractional bits to zero by right shifting using (exp - 23) and then left
-        // shifting it back using (0 - (exp - 23)).
-        v_elseif(exp < 23) {
-            quotient = sfpi::as<sfpi::vFloat>(
-                shft((shft(sfpi::as<sfpi::vUInt>(v * recip_val), (exp - 23))), (0 - (exp - 23))));
-        }
-        v_else { quotient = v * recip_val; }
-        v_endif
-
-        v_if(quotient > v * recip_val) {
-            quotient = quotient - 1;
-        }
-        v_endif;
-        v = v - quotient * s;
-
-        v_if(val < 0 && v != 0) { v = s - v; }
-        v_endif;
-
-        v_if(value_tmp < 0 && v != 0) { v = v + value_tmp; }
-        v_endif;
-        v = sfpi::copysgn(v, value_tmp);
-        v_if(s == 0) { v = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
-
-        constexpr auto iter = 10;
-        for (int l = 0; l < iter; l++) {
-            v_if(v >= s) { v = v - s; }
-            v_endif;
-        }
-        v_if(sfpi::abs(v) - s == 0.0f) { v = 0.0f; }
-        v_endif;
-        sfpi::dst_reg[0] = v;
-        sfpi::dst_reg++;
+    for (int d = 1; d < ITERATIONS; d++) {
+        _remainder_row_<false>(v, s, recip_val);
     }
+    sfpi::vFloat distance = sfpi::abs(v) - s;
+    _remainder_zero_at_divisor_(v, distance);
+    sfpi::dst_reg[0].mode(ADDR_MOD_6) = v;
 }
 
 }  // namespace sfpu
