@@ -8,7 +8,7 @@
 //   post = 2 * sigmoid( mixes @ SEL_post + base_post )
 // SEL_* extract+left-align each group from the 24-wide mixes and fold in the scalar a; the
 // Sinkhorn normalizations are same-shape `m / (m @ K)` divides (K = RB row-sum / CB col-sum),
-// so the whole op is matmul + SFPU tiles. Validated bit-for-bit against the torch reference.
+// except the four-stream Blackhole path which normalizes all 16 coefficients in FP32 DEST.
 
 #include <cstdint>
 #include "api/compute/common.h"
@@ -23,6 +23,10 @@
 #include "api/compute/eltwise_unary/sfpu_split_includes.h"
 #include "api/compute/compute_kernel_hw_startup.h"
 #include "api/dataflow/circular_buffer.h"
+
+#if defined(MHC_SINKHORN_4X4) && defined(TRISC_MATH)
+#include "mhc_sinkhorn_sfpu.hpp"
+#endif
 
 namespace {
 
@@ -157,6 +161,28 @@ FORCE_INLINE void normalize(uint32_t m_in, uint32_t k_tile, bool use_eps, uint32
     mul(m_in, CB_RECIP, m_out);                                           // m_out = m_in * RECIP
 }
 
+#ifdef MHC_SINKHORN_4X4
+FORCE_INLINE void normalize_comb() {
+    CircularBuffer logits(CB_MA), comb(CB_COMB);
+    logits.wait_front(1);
+    comb.reserve_back(1);
+    reconfig_data_format_srca(CB_MA);
+    copy_init(CB_MA);
+    tile_regs_acquire();
+    copy_tile(CB_MA, 0, 0);
+    MATH((ckernel::llk_math_eltwise_unary_sfpu_init<SfpuType::unused, DST_ACCUM_MODE>()));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(mhc_sinkhorn::transpose<false>, 0, VectorMode::None)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(mhc_sinkhorn::sinkhorn, 0, VectorMode::None)));
+    MATH((_llk_math_eltwise_unary_sfpu_params_(mhc_sinkhorn::transpose<true>, 0, VectorMode::None)));
+    tile_regs_commit();
+    tile_regs_wait();
+    pack_tile(0, CB_COMB);
+    tile_regs_release();
+    comb.push_back(1);
+    logits.pop_front(1);
+}
+#endif
+
 }  // namespace
 
 void kernel_main() {
@@ -174,6 +200,9 @@ void kernel_main() {
         // ---- comb = Sinkhorn(exp(mixes @ SEL_comb + base_comb)) ----
         mm(CB_MIXES, SEL_COMB, CB_TMP);
         add_bias(CB_TMP, BASE_COMB, CB_MA);
+#ifdef MHC_SINKHORN_4X4
+        normalize_comb();
+#else
         unary(CB_MA, OP_EXP, 0, CB_MB);                   // m = exp(logits)  -> MB
         normalize(CB_MB, RB, false, 0, CB_MA);            // row softmax (no eps) -> MA
         unary(CB_MA, OP_ADD_EPS, eps_bits, CB_MB);        // m = softmax + eps -> MB
@@ -183,6 +212,7 @@ void kernel_main() {
             normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // col -> MA
         }
         unary(CB_MA, OP_COPY, 0, CB_COMB);  // comb out = m
+#endif
 
         // ---- pre = sigmoid(mixes @ SEL_pre + base_pre) + eps ----
         mm(CB_MIXES, SEL_PRE, CB_TMP);
