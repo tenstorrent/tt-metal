@@ -978,3 +978,7 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
 - Not run: KC.2, KC.3 (5k ladders), LD.3 (8k ladder), the capacity page update, the push (condition: all green).
 - Decisions for the owner: reboot; KC.1 (accept as a switch / ship on / hold); OT.1's scope (do it before or with
   KC.1); the 8 mirror.json files on /data (F371 stops new ones).
+- 03:2x hand-off (owner: prepare for a restart). State unchanged since the 00:50 stop: nothing running, nothing pushed,
+  KC.1's edits uncommitted in the tree (keep them), OT.1 stopped with its analysis, KC.2 / KC.3 / LD.3 not run, page not
+  updated. Host RAM available 233 GiB idle (leak). NEXT_SESSION_PROMPT.md rewritten for after the reboot, with the
+  owner's open decisions (KC.1, the segment-end fix, the /data mirror.json files) as blanks.
