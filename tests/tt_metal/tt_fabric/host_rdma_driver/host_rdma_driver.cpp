@@ -200,15 +200,18 @@ host_rdma::ServiceInfo service_info(const nlohmann::json& chip) {
 // The metal SoC descriptor's DRAM views for a chip, as the device-less KV readers resolve them
 // (tt_metal/impl/internal/disaggregation/umd_dram_reader.cpp).
 std::vector<DramView> dram_views(tt::umd::Cluster& cluster, ChipId chip) {
-    tt::umd::SocDescriptor soc = cluster.get_soc_descriptor(chip);
+    const tt::umd::SocDescriptor& soc = cluster.get_soc_descriptor(chip);
     const char* root_env = std::getenv("TT_METAL_RUNTIME_ROOT");
     if (root_env == nullptr || *root_env == '\0') {
         root_env = std::getenv("TT_METAL_HOME");
     }
     TT_FATAL(root_env != nullptr && *root_env != '\0', "set TT_METAL_RUNTIME_ROOT (or TT_METAL_HOME)");
-    TT_FATAL(soc.arch == tt::ARCH::BLACKHOLE, "host_rdma_driver runs on Blackhole");
-    soc.device_descriptor_file_path = std::string(root_env) + "/tt_metal/soc_descriptors/blackhole_140_arch.yaml";
-    metal_SocDescriptor metal_soc(soc, tt::BoardType::UNKNOWN, read_mrisc_noc2axi_ports(cluster.get_tt_device(chip)));
+    TT_FATAL(soc.get_arch() == tt::ARCH::BLACKHOLE, "host_rdma_driver runs on Blackhole");
+    metal_SocDescriptor metal_soc(
+        soc,
+        tt::BoardType::UNKNOWN,
+        read_mrisc_noc2axi_ports(cluster.get_tt_device(chip)),
+        std::string(root_env) + "/tt_metal/soc_descriptors/blackhole_140_arch.yaml");
     std::vector<DramView> views;
     for (int v = 0; v < static_cast<int>(metal_soc.get_num_dram_views()); ++v) {
         const tt::umd::CoreCoord worker = metal_soc.get_preferred_worker_core_for_dram_view(v, /*noc=*/0);
