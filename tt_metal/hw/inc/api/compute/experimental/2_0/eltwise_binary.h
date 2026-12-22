@@ -7,6 +7,7 @@
 #include <cstdint>
 #include "api/compute/common_globals.h"
 #include "api/compute/experimental/2_0/llk_operand.h"
+#include "experimental/2_0/llk_formats.h"  // per-arch operand legality (llk_*_format)
 
 #ifdef TRISC_MATH
 #include "experimental/2_0/llk_math_binary.h"
@@ -25,35 +26,67 @@ namespace experimental {
 // the op level: src/dst register formats are programmed at compute_kernel_hw_startup; the op forwards only
 // geometry (from operand A) + the two per-tile L1 addresses. Packing is separate (experimental::pack_tile).
 // BroadcastType::NONE only (broadcast lives in bcast.h); dest-reuse (accumulation) variants are further down.
+// Quasar: each init programs the Unp0 (A) / Unp1 (B) buffer descriptors at the operands' bases, so both operands are
+// needed at init; re-init when another op ran in between (Quasar rule). No uninit. Tile i of an operand is L1 tile
+// entry_idx + i * stride_tiles of its buffer. Operands: Float16_b, Float32 and MxFp8R / MxFp8P / MxInt8 (Float32
+// unpacks to Tf32 at a 32-bit Dest, Float16_b at a 16-bit Dest), the same tile shape.
 
-// clang-format off
-/**
- * Paired init for a two-operand eltwise binary op. Configures MATH and the AB unpacker from operand A's
- * descriptor; geometry comes from operand A. compute_kernel_hw_startup(a, b, out) must already have
- * programmed the formats. Operand B contributes nothing at init -- A.shape == B.shape is enforced at
- * execute (add/sub/mul_tiles).
- *
- * | Template | eltwise_binary_type | ELWADD / ELWSUB / ELWMUL               | EltwiseBinaryType |  | True |
- * | Function | a                   | Operand A (A -> SrcA); drives geometry | LLKOperand       |  | True |
- * | Function | acc_to_dest         | Accumulate the result into DST         | bool             |  | False |
- */
-// clang-format on
-template <EltwiseBinaryType eltwise_binary_type, DataFormat AFormat, TensorShape AShape>
-ALWI void binary_tiles_init(LLKOperand<AFormat, AShape> /*a*/, bool acc_to_dest = false) {
+namespace detail {
+// Shared init of the two-operand eltwise ops (BroadcastType::NONE) and the binary broadcasts (bcast.h). The fidelity
+// is the kernel's MATH_FIDELITY; the LLK runs add/sub at LoFi. Operand B gives Quasar its buffer descriptor + format.
+template <
+    EltwiseBinaryType type,
+    BroadcastType bcast = BroadcastType::NONE,
+    DataFormat FA,
+    TensorShape SA,
+    DataFormat FB,
+    TensorShape SB>
+ALWI void binary_init(LLKOperand<FA, SA> a, LLKOperand<FB, SB> b, bool acc_to_dest) {
+    static_assert(is_legal_tile_shape(SA), "binary init: illegal tile shape for operand A.");
     MATH((llk_math_eltwise_binary_init<
-          LLKOperand<AFormat, AShape>::descriptor,
-          eltwise_binary_type,
-          BroadcastType::NONE,
-          MATH_FIDELITY>(acc_to_dest)));
-    UNPACK(
-        (llk_unpack_AB_init<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(ckernel::Transpose::None)));
+          LLKOperand<FA, SA>::descriptor,
+          type,
+          bcast,
+          MATH_FIDELITY,
+          EltwiseBinaryReuseDestType::NONE,
+          LLKOperand<FB, SB>::descriptor>(acc_to_dest)));
+    UNPACK((llk_unpack_AB_init<LLKOperand<FA, SA>::descriptor, bcast, LLKOperand<FB, SB>::descriptor>(
+        ckernel::Transpose::None, a.l1_address, b.l1_address)));
 }
 
+// Shared execute of one tile pair (add/sub/mul_tiles, any_tiles_bcast): Dest[idst] = A[itile0] [op] B[itile1],
+// B broadcast per `bcast`. Operand B's L1 format feeds the Blackhole ROW broadcast unpack.
+template <EltwiseBinaryType type, BroadcastType bcast, DataFormat FA, TensorShape SA, DataFormat FB, TensorShape SB>
+ALWI void binary_tile(
+    LLKOperand<FA, SA> a,
+    LLKOperand<FB, SB> b,
+    std::uint32_t itile0,
+    std::uint32_t itile1,
+    std::uint32_t idst,
+    std::uint32_t bcast_row_idx = 0) {
+    static_assert(is_legal_tile_shape(SA), "binary op: illegal tile shape for operand A.");
+    static_assert(is_legal_tile_shape(SB), "binary op: illegal tile shape for operand B.");
+    static_assert(
+        bcast != BroadcastType::NONE || SA == SB, "binary op: operands A and B must have the same tile shape.");
+    UNPACK((llk_unpack_AB<LLKOperand<FA, SA>::descriptor, bcast, static_cast<std::uint8_t>(FB)>(
+        tile_address(a, itile0), tile_address(b, itile1), bcast_row_idx)));
+    MATH((llk_math_eltwise_binary<
+          LLKOperand<FA, SA>::descriptor,
+          type,
+          bcast,
+          DST_ACCUM_MODE,
+          MATH_FIDELITY,
+          EltwiseBinaryReuseDestType::NONE>(idst, true /*clear_fp32_dst_acc*/)));
+}
+}  // namespace detail
+
+#ifndef ARCH_QUASAR  // Blackhole only: Quasar needs operand B at init.
 // clang-format off
 /**
  * Paired init for add_tiles (ELWADD). Configures MATH + the AB unpacker from operand A's descriptor;
  * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at add_tiles) -- see binary_tiles_init.
+ * init (A.shape == B.shape is assumed, enforced at add_tiles).
+ * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
  *
  * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
  * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
@@ -64,14 +97,17 @@ ALWI void binary_tiles_init(LLKOperand<AFormat, AShape> /*a*/, bool acc_to_dest 
 // clang-format on
 template <DataFormat AFormat, TensorShape AShape>
 ALWI void add_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    binary_tiles_init<EltwiseBinaryType::ELWADD>(a, acc_to_dest);
+    detail::binary_init<EltwiseBinaryType::ELWADD>(a, a, acc_to_dest);
 }
 
+#endif
+#ifndef ARCH_QUASAR  // Blackhole only: Quasar needs operand B at init.
 // clang-format off
 /**
  * Paired init for sub_tiles (ELWSUB). Configures MATH + the AB unpacker from operand A's descriptor;
  * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at sub_tiles) -- see binary_tiles_init.
+ * init (A.shape == B.shape is assumed, enforced at sub_tiles).
+ * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
  *
  * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
  * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
@@ -82,25 +118,80 @@ ALWI void add_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
 // clang-format on
 template <DataFormat AFormat, TensorShape AShape>
 ALWI void sub_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
-    binary_tiles_init<EltwiseBinaryType::ELWSUB>(a, acc_to_dest);
+    detail::binary_init<EltwiseBinaryType::ELWSUB>(a, a, acc_to_dest);
 }
 
+#endif
+#ifndef ARCH_QUASAR  // Blackhole only: Quasar needs operand B at init.
 // clang-format off
 /**
  * Paired init for mul_tiles (ELWMUL). Configures MATH + the AB unpacker from operand A's descriptor;
  * compute_kernel_hw_startup(a, b, out) must already have programmed the formats. Only operand A is needed at
- * init (A.shape == B.shape is assumed, enforced at mul_tiles) -- see binary_tiles_init.
+ * init (A.shape == B.shape is assumed, enforced at mul_tiles).
+ * Blackhole only: Quasar programs operand B's buffer descriptor at init, so it needs the two-operand form.
  *
  * | Param Type | Name           | Description                              | Type                   | Valid Range | Required |
  * |------------|----------------|------------------------------------------|------------------------|-------------|----------|
  * | Template   | AFormat/AShape | Operand A L1 format + geometry (deduced) | DataFormat/TensorShape | N/A         | True     |
  * | Function   | a              | Operand A (drives geometry)              | LLKOperand             | N/A         | True     |
- * | Function   | acc_to_dest    | Accumulate the result into DST (mul defaults on) | bool           | N/A         | False    |
+ * | Function   | acc_to_dest    | Accumulate the result into DST (no-op for ELWMUL) | bool          | N/A         | False    |
  */
 // clang-format on
 template <DataFormat AFormat, TensorShape AShape>
-ALWI void mul_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = true) {
-    binary_tiles_init<EltwiseBinaryType::ELWMUL>(a, acc_to_dest);
+ALWI void mul_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = false) {
+    detail::binary_init<EltwiseBinaryType::ELWMUL>(a, a, acc_to_dest);
+}
+
+#endif
+// clang-format off
+/**
+ * Paired init for add_tiles / add_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
+ * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ *
+ * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
+ * |------------|-------------|--------------------------------|------------|-------------|----------|
+ * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | acc_to_dest | Accumulate the result into DST | bool       | N/A         | False    |
+ */
+// clang-format on
+template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
+ALWI void add_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b, bool acc_to_dest = false) {
+    detail::binary_init<EltwiseBinaryType::ELWADD>(a, b, acc_to_dest);
+}
+
+// clang-format off
+/**
+ * Paired init for sub_tiles / sub_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
+ * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ *
+ * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
+ * |------------|-------------|--------------------------------|------------|-------------|----------|
+ * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | acc_to_dest | Accumulate the result into DST | bool       | N/A         | False    |
+ */
+// clang-format on
+template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
+ALWI void sub_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b, bool acc_to_dest = false) {
+    detail::binary_init<EltwiseBinaryType::ELWSUB>(a, b, acc_to_dest);
+}
+
+// clang-format off
+/**
+ * Paired init for mul_tiles / mul_block with both operands (the portable form). Re-init when another op ran in between (Quasar rule); no uninit.
+ * Blackhole needs only operand A at init (B is ignored); Quasar programs both operands' buffer descriptors.
+ *
+ * | Param Type | Name        | Description                    | Type       | Valid Range | Required |
+ * |------------|-------------|--------------------------------|------------|-------------|----------|
+ * | Function   | a           | Operand A (drives geometry)    | LLKOperand | N/A         | True     |
+ * | Function   | b           | Operand B (Quasar: its buffer descriptor) | LLKOperand | N/A         | True     |
+ * | Function   | acc_to_dest | Ignored for mul on Blackhole (ELWMUL never accumulates); Quasar accumulates | bool | N/A | False |
+ */
+// clang-format on
+template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
+ALWI void mul_init(LLKOperand<AFormat, AShape> a, LLKOperand<BFormat, BShape> b, bool acc_to_dest = false) {
+    detail::binary_init<EltwiseBinaryType::ELWMUL>(a, b, acc_to_dest);
 }
 
 // detail::tile_address (absolute per-tile L1 base) lives in llk_operand.h -- shared by every block op.
@@ -110,35 +201,19 @@ ALWI void mul_init(LLKOperand<AFormat, AShape> a, bool acc_to_dest = true) {
  * Element-wise C = A [op] B for one tile pair, writing DST[idst]. Pair with the matching *_init. DST must
  * be acquired. itile0/itile1 index within A/B; idst indexes DST. Geometry (for MATH) comes from operand A.
  *
- * | Template | is_fp32_dest_acc_en | fp32 dest-accumulate mode           | bool       | | False |
  * | Function | a / b           | Input operands                      | LLKOperand | | True |
  * | Function | itile0 / itile1 | Tile indices within A / B           | uint32_t   | | True |
  * | Function | idst            | DST register index for the result   | uint32_t   | | True |
  */
 // clang-format on
-template <
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat AFormat,
-    TensorShape AShape,
-    DataFormat BFormat,
-    TensorShape BShape>
+template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
 ALWI void add_tiles(
     LLKOperand<AFormat, AShape> a,
     LLKOperand<BFormat, BShape> b,
     std::uint32_t itile0,
     std::uint32_t itile1,
     std::uint32_t idst) {
-    static_assert(is_legal_tile_shape(AShape), "add_tiles: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "add_tiles: operands A and B must have the same tile shape.");
-    UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
-        detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
-    MATH((llk_math_eltwise_binary<
-          LLKOperand<AFormat, AShape>::descriptor,
-          EltwiseBinaryType::ELWADD,
-          BroadcastType::NONE,
-          is_fp32_dest_acc_en,
-          MathFidelity::LoFi,
-          EltwiseBinaryReuseDestType::NONE>(idst, true /*clear_fp32_dst_acc*/)));
+    detail::binary_tile<EltwiseBinaryType::ELWADD, BroadcastType::NONE>(a, b, itile0, itile1, idst);
 }
 
 // clang-format off
@@ -148,35 +223,19 @@ ALWI void add_tiles(
  *
  * | Param Type | Name            | Description                       | Type       | Valid Range | Required |
  * |------------|-----------------|-----------------------------------|------------|-------------|----------|
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode     | bool       |             | False    |
  * | Function   | a / b           | Input operands                    | LLKOperand | N/A         | True     |
  * | Function   | itile0 / itile1 | Tile indices within A / B         | uint32_t   | N/A         | True     |
  * | Function   | idst            | DST register index for the result | uint32_t   | N/A         | True     |
  */
 // clang-format on
-template <
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat AFormat,
-    TensorShape AShape,
-    DataFormat BFormat,
-    TensorShape BShape>
+template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
 ALWI void sub_tiles(
     LLKOperand<AFormat, AShape> a,
     LLKOperand<BFormat, BShape> b,
     std::uint32_t itile0,
     std::uint32_t itile1,
     std::uint32_t idst) {
-    static_assert(is_legal_tile_shape(AShape), "sub_tiles: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "sub_tiles: operands A and B must have the same tile shape.");
-    UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
-        detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
-    MATH((llk_math_eltwise_binary<
-          LLKOperand<AFormat, AShape>::descriptor,
-          EltwiseBinaryType::ELWSUB,
-          BroadcastType::NONE,
-          is_fp32_dest_acc_en,
-          MathFidelity::LoFi,
-          EltwiseBinaryReuseDestType::NONE>(idst, true /*clear_fp32_dst_acc*/)));
+    detail::binary_tile<EltwiseBinaryType::ELWSUB, BroadcastType::NONE>(a, b, itile0, itile1, idst);
 }
 
 // clang-format off
@@ -186,55 +245,37 @@ ALWI void sub_tiles(
  *
  * | Param Type | Name            | Description                       | Type       | Valid Range | Required |
  * |------------|-----------------|-----------------------------------|------------|-------------|----------|
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode     | bool       |             | False    |
  * | Function   | a / b           | Input operands                    | LLKOperand | N/A         | True     |
  * | Function   | itile0 / itile1 | Tile indices within A / B         | uint32_t   | N/A         | True     |
  * | Function   | idst            | DST register index for the result | uint32_t   | N/A         | True     |
  */
 // clang-format on
-template <
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat AFormat,
-    TensorShape AShape,
-    DataFormat BFormat,
-    TensorShape BShape>
+template <DataFormat AFormat, TensorShape AShape, DataFormat BFormat, TensorShape BShape>
 ALWI void mul_tiles(
     LLKOperand<AFormat, AShape> a,
     LLKOperand<BFormat, BShape> b,
     std::uint32_t itile0,
     std::uint32_t itile1,
     std::uint32_t idst) {
-    static_assert(is_legal_tile_shape(AShape), "mul_tiles: illegal tile shape for operand A.");
-    static_assert(AShape == BShape, "mul_tiles: operands A and B must have the same tile shape.");
-    UNPACK((llk_unpack_AB<LLKOperand<AFormat, AShape>::descriptor, BroadcastType::NONE>(
-        detail::tile_address(a, itile0), detail::tile_address(b, itile1))));
-    MATH((llk_math_eltwise_binary<
-          LLKOperand<AFormat, AShape>::descriptor,
-          EltwiseBinaryType::ELWMUL,
-          BroadcastType::NONE,
-          is_fp32_dest_acc_en,
-          MATH_FIDELITY,
-          EltwiseBinaryReuseDestType::NONE>(idst, true /*clear_fp32_dst_acc*/)));
+    detail::binary_tile<EltwiseBinaryType::ELWMUL, BroadcastType::NONE>(a, b, itile0, itile1, idst);
 }
 
 // clang-format off
 /**
- * Element-wise C = A + B over `ntiles` consecutive tile pairs, writing DST[start_idst + i]. Loop form of
- * add_tiles (same semantics, same init: add_init). Tile (start_itile0 + i) of A pairs with tile
- * (start_itile1 + i) of B. DST must be acquired; start_idst + ntiles <= DST size.
+ * Block add: Dest[start_idst + i] = A[start_itile0 + i] + B[start_itile1 + i],
+ * i < ct_dim * rt_dim. Pair with add_init.
  *
- * | Param Type | Name          | Description                                       | Type       | Valid Range | Required |
- * |------------|---------------|--------------------------------------------------|------------|-------------|----------|
- * | Function   | a / b         | Input operands (base address + geometry)         | LLKOperand | N/A         | True     |
- * | Function   | start_itile0  | Index of the first source tile within A          | uint32_t   | N/A         | True     |
- * | Function   | start_itile1  | Index of the first source tile within B          | uint32_t   | N/A         | True     |
- * | Function   | start_idst    | Index of the first destination tile in DST       | uint32_t   | Must be less than the acquired size of DST REG | True     |
- * | Function   | ntiles        | Number of consecutive tile pairs to add          | uint32_t   | start_idst + ntiles <= acquired size of DST REG | True |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                  | bool       |             | False |
+ * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
+ * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
+ * | Template   | ct_dim / rt_dim             | Block columns / rows (tiles) | uint32_t   | ct_dim * rt_dim <= DST size  | True     |
+ * | Function   | a / b                       | Input operands               | LLKOperand | N/A                          | True     |
+ * | Function   | start_itile0 / start_itile1 | First tiles within A / B     | uint32_t   | N/A                          | True     |
+ * | Function   | start_idst                  | First DST tile               | uint32_t   | N/A                          | False    |
  */
 // clang-format on
 template <
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
     DataFormat AFormat,
     TensorShape AShape,
     DataFormat BFormat,
@@ -244,33 +285,31 @@ ALWI void add_block(
     LLKOperand<BFormat, BShape> b,
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
-    std::uint32_t start_idst,
-    std::uint32_t ntiles) {
+    std::uint32_t start_idst = 0) {
     static_assert(is_legal_tile_shape(AShape), "add_block: illegal tile shape for operand A.");
     static_assert(AShape == BShape, "add_block: operands A and B must have the same tile shape.");
-    for (std::uint32_t i = 0; i < ntiles; ++i) {
-        add_tiles<is_fp32_dest_acc_en>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "add_block: exceeds Dest");
+    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
+        add_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
 }
 
 // clang-format off
 /**
- * Element-wise C = A - B over `ntiles` consecutive tile pairs, writing DST[start_idst + i]. Loop form of
- * sub_tiles (same semantics, same init: sub_init). Tile (start_itile0 + i) of A pairs with tile
- * (start_itile1 + i) of B. DST must be acquired; start_idst + ntiles <= DST size.
+ * Block sub: Dest[start_idst + i] = A[start_itile0 + i] - B[start_itile1 + i],
+ * i < ct_dim * rt_dim. Pair with sub_init.
  *
- * | Param Type | Name          | Description                                       | Type       | Valid Range | Required |
- * |------------|---------------|--------------------------------------------------|------------|-------------|----------|
- * | Function   | a / b         | Input operands (base address + geometry)         | LLKOperand | N/A         | True     |
- * | Function   | start_itile0  | Index of the first source tile within A          | uint32_t   | N/A         | True     |
- * | Function   | start_itile1  | Index of the first source tile within B          | uint32_t   | N/A         | True     |
- * | Function   | start_idst    | Index of the first destination tile in DST       | uint32_t   | Must be less than the acquired size of DST REG | True     |
- * | Function   | ntiles        | Number of consecutive tile pairs to subtract     | uint32_t   | start_idst + ntiles <= acquired size of DST REG | True |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                  | bool       |             | False |
+ * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
+ * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
+ * | Template   | ct_dim / rt_dim             | Block columns / rows (tiles) | uint32_t   | ct_dim * rt_dim <= DST size  | True     |
+ * | Function   | a / b                       | Input operands               | LLKOperand | N/A                          | True     |
+ * | Function   | start_itile0 / start_itile1 | First tiles within A / B     | uint32_t   | N/A                          | True     |
+ * | Function   | start_idst                  | First DST tile               | uint32_t   | N/A                          | False    |
  */
 // clang-format on
 template <
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
     DataFormat AFormat,
     TensorShape AShape,
     DataFormat BFormat,
@@ -280,33 +319,31 @@ ALWI void sub_block(
     LLKOperand<BFormat, BShape> b,
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
-    std::uint32_t start_idst,
-    std::uint32_t ntiles) {
+    std::uint32_t start_idst = 0) {
     static_assert(is_legal_tile_shape(AShape), "sub_block: illegal tile shape for operand A.");
     static_assert(AShape == BShape, "sub_block: operands A and B must have the same tile shape.");
-    for (std::uint32_t i = 0; i < ntiles; ++i) {
-        sub_tiles<is_fp32_dest_acc_en>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "sub_block: exceeds Dest");
+    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
+        sub_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
 }
 
 // clang-format off
 /**
- * Element-wise C = A * B over `ntiles` consecutive tile pairs, writing DST[start_idst + i]. Loop form of
- * mul_tiles (same semantics, same init: mul_init). Tile (start_itile0 + i) of A pairs with tile
- * (start_itile1 + i) of B. DST must be acquired; start_idst + ntiles <= DST size.
+ * Block mul: Dest[start_idst + i] = A[start_itile0 + i] * B[start_itile1 + i],
+ * i < ct_dim * rt_dim. Pair with mul_init.
  *
- * | Param Type | Name          | Description                                       | Type       | Valid Range | Required |
- * |------------|---------------|--------------------------------------------------|------------|-------------|----------|
- * | Function   | a / b         | Input operands (base address + geometry)         | LLKOperand | N/A         | True     |
- * | Function   | start_itile0  | Index of the first source tile within A          | uint32_t   | N/A         | True     |
- * | Function   | start_itile1  | Index of the first source tile within B          | uint32_t   | N/A         | True     |
- * | Function   | start_idst    | Index of the first destination tile in DST       | uint32_t   | Must be less than the acquired size of DST REG | True     |
- * | Function   | ntiles        | Number of consecutive tile pairs to multiply     | uint32_t   | start_idst + ntiles <= acquired size of DST REG | True |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                  | bool       |             | False |
+ * | Param Type | Name                        | Description                  | Type       | Valid Range                  | Required |
+ * |------------|-----------------------------|------------------------------|------------|------------------------------|----------|
+ * | Template   | ct_dim / rt_dim             | Block columns / rows (tiles) | uint32_t   | ct_dim * rt_dim <= DST size  | True     |
+ * | Function   | a / b                       | Input operands               | LLKOperand | N/A                          | True     |
+ * | Function   | start_itile0 / start_itile1 | First tiles within A / B     | uint32_t   | N/A                          | True     |
+ * | Function   | start_idst                  | First DST tile               | uint32_t   | N/A                          | False    |
  */
 // clang-format on
 template <
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
+    std::uint32_t ct_dim,
+    std::uint32_t rt_dim,
     DataFormat AFormat,
     TensorShape AShape,
     DataFormat BFormat,
@@ -316,12 +353,12 @@ ALWI void mul_block(
     LLKOperand<BFormat, BShape> b,
     std::uint32_t start_itile0,
     std::uint32_t start_itile1,
-    std::uint32_t start_idst,
-    std::uint32_t ntiles) {
+    std::uint32_t start_idst = 0) {
     static_assert(is_legal_tile_shape(AShape), "mul_block: illegal tile shape for operand A.");
     static_assert(AShape == BShape, "mul_block: operands A and B must have the same tile shape.");
-    for (std::uint32_t i = 0; i < ntiles; ++i) {
-        mul_tiles<is_fp32_dest_acc_en>(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
+    static_assert(llk_block_fits_dest<DST_ACCUM_MODE, ct_dim * rt_dim>(), "mul_block: exceeds Dest");
+    for (std::uint32_t i = 0; i < ct_dim * rt_dim; ++i) {
+        mul_tiles(a, b, start_itile0 + i, start_itile1 + i, start_idst + i);
     }
 }
 
@@ -339,7 +376,6 @@ namespace detail {
 template <
     EltwiseBinaryType eltwise_binary_type,
     EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat Format,
     TensorShape Shape>
 ALWI void binary_reuse_dest_init(LLKOperand<Format, Shape> /*in*/) {
@@ -347,7 +383,7 @@ ALWI void binary_reuse_dest_init(LLKOperand<Format, Shape> /*in*/) {
     // BH: accumulate the unpacked operand into DST at the unpacker (acc_to_dest = true).
     UNPACK((llk_unpack_A_init<
             LLKOperand<Format, Shape>::descriptor,
-            is_fp32_dest_acc_en,
+            DST_ACCUM_MODE,
             BroadcastType::NONE,
             true /*acc_to_dest*/,
             reuse_dest>()));
@@ -364,7 +400,6 @@ ALWI void binary_reuse_dest_init(LLKOperand<Format, Shape> /*in*/) {
 template <
     EltwiseBinaryType eltwise_binary_type,
     EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
     DataFormat Format,
     TensorShape Shape>
 ALWI void binary_reuse_dest_tiles(
@@ -372,7 +407,7 @@ ALWI void binary_reuse_dest_tiles(
     static_assert(is_legal_tile_shape(Shape), "binary_reuse_dest_tiles: illegal tile shape for the L1 operand.");
     UNPACK((llk_unpack_A<
             LLKOperand<Format, Shape>::descriptor,
-            is_fp32_dest_acc_en,
+            DST_ACCUM_MODE,
             BroadcastType::NONE,
             true /*acc_to_dest*/,
             reuse_dest>(tile_address(in, in_tile_index))));
@@ -380,7 +415,7 @@ ALWI void binary_reuse_dest_tiles(
           LLKOperand<Format, Shape>::descriptor,
           eltwise_binary_type,
           BroadcastType::NONE,
-          is_fp32_dest_acc_en,
+          DST_ACCUM_MODE,
           MATH_FIDELITY,
           reuse_dest>(dst_tile_index, true /*clear_fp32_dst_acc*/)));
 }
@@ -398,20 +433,15 @@ ALWI void binary_reuse_dest_tiles(
  * | Param Type | Name       | Description                                                       | Type                       | Valid Range | Required |
  * |------------|------------|-------------------------------------------------------------------|----------------------------|-------------|----------|
  * | Template   | reuse_dest          | Which source register the DST operand is loaded into (non-NONE)   | EltwiseBinaryReuseDestType | N/A         | True     |
- * | Template   | is_fp32_dest_acc_en | fp32 dest-accumulate mode                                         | bool                       |             | False    |
  * | Function   | in                  | L1 operand unpacked into the source register not fed by DST        | LLKOperand                 | N/A         | True     |
  */
 // clang-format on
-template <
-    EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape Shape>
 ALWI void add_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
         "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call add_init(a).");
-    detail::binary_reuse_dest_init<EltwiseBinaryType::ELWADD, reuse_dest, is_fp32_dest_acc_en>(in);
+    detail::binary_reuse_dest_init<EltwiseBinaryType::ELWADD, reuse_dest>(in);
 }
 
 // clang-format off
@@ -425,16 +455,12 @@ ALWI void add_reuse_dest_init(LLKOperand<Format, Shape> in) {
  * | Function   | in         | L1 operand unpacked into the source register not fed by DST        | LLKOperand                 | N/A         | True     |
  */
 // clang-format on
-template <
-    EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape Shape>
 ALWI void sub_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
         "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call sub_init(a).");
-    detail::binary_reuse_dest_init<EltwiseBinaryType::ELWSUB, reuse_dest, is_fp32_dest_acc_en>(in);
+    detail::binary_reuse_dest_init<EltwiseBinaryType::ELWSUB, reuse_dest>(in);
 }
 
 // clang-format off
@@ -448,16 +474,12 @@ ALWI void sub_reuse_dest_init(LLKOperand<Format, Shape> in) {
  * | Function   | in         | L1 operand unpacked into the source register not fed by DST        | LLKOperand                 | N/A         | True     |
  */
 // clang-format on
-template <
-    EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape Shape>
 ALWI void mul_reuse_dest_init(LLKOperand<Format, Shape> in) {
     static_assert(
         reuse_dest != EltwiseBinaryReuseDestType::NONE,
         "reuse_dest must be DEST_TO_SRCA or DEST_TO_SRCB; for the two-operand op call mul_init(a).");
-    detail::binary_reuse_dest_init<EltwiseBinaryType::ELWMUL, reuse_dest, is_fp32_dest_acc_en>(in);
+    detail::binary_reuse_dest_init<EltwiseBinaryType::ELWMUL, reuse_dest>(in);
 }
 
 // clang-format off
@@ -476,15 +498,10 @@ ALWI void mul_reuse_dest_init(LLKOperand<Format, Shape> in) {
  * | Function   | dst_tile_index | DST tile used as the other operand and as the result               | uint32_t                   | < DST size  | True     |
  */
 // clang-format on
-template <
-    EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape Shape>
 ALWI void add_reuse_dest_tiles(
     LLKOperand<Format, Shape> in, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
-    detail::binary_reuse_dest_tiles<EltwiseBinaryType::ELWADD, reuse_dest, is_fp32_dest_acc_en>(
-        in, in_tile_index, dst_tile_index);
+    detail::binary_reuse_dest_tiles<EltwiseBinaryType::ELWADD, reuse_dest>(in, in_tile_index, dst_tile_index);
 }
 
 // clang-format off
@@ -500,15 +517,10 @@ ALWI void add_reuse_dest_tiles(
  * | Function   | dst_tile_index | DST tile used as the other operand and as the result               | uint32_t                   | < DST size  | True     |
  */
 // clang-format on
-template <
-    EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape Shape>
 ALWI void sub_reuse_dest_tiles(
     LLKOperand<Format, Shape> in, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
-    detail::binary_reuse_dest_tiles<EltwiseBinaryType::ELWSUB, reuse_dest, is_fp32_dest_acc_en>(
-        in, in_tile_index, dst_tile_index);
+    detail::binary_reuse_dest_tiles<EltwiseBinaryType::ELWSUB, reuse_dest>(in, in_tile_index, dst_tile_index);
 }
 
 // clang-format off
@@ -524,15 +536,10 @@ ALWI void sub_reuse_dest_tiles(
  * | Function   | dst_tile_index | DST tile used as the other operand and as the result               | uint32_t                   | < DST size  | True     |
  */
 // clang-format on
-template <
-    EltwiseBinaryReuseDestType reuse_dest,
-    bool is_fp32_dest_acc_en = DST_ACCUM_MODE,
-    DataFormat Format,
-    TensorShape Shape>
+template <EltwiseBinaryReuseDestType reuse_dest, DataFormat Format, TensorShape Shape>
 ALWI void mul_reuse_dest_tiles(
     LLKOperand<Format, Shape> in, std::uint32_t in_tile_index, std::uint32_t dst_tile_index) {
-    detail::binary_reuse_dest_tiles<EltwiseBinaryType::ELWMUL, reuse_dest, is_fp32_dest_acc_en>(
-        in, in_tile_index, dst_tile_index);
+    detail::binary_reuse_dest_tiles<EltwiseBinaryType::ELWMUL, reuse_dest>(in, in_tile_index, dst_tile_index);
 }
 
 }  // namespace experimental
