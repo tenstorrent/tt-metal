@@ -77,6 +77,8 @@ def cp24one():
     """
     return (
         os.environ.get("DSV41_RFL_CP24ONE", "0") == "1"
+        # DSV41_RFL_CP24ONE_OFF=1 (call time, A/B only): the two programs again on an AR built with the flag (its buffers)
+        and os.environ.get("DSV41_RFL_CP24ONE_OFF", "0") != "1"
         and os.environ.get("DSV41_FT_RED_FAST", "0") == "2"
         and os.environ.get("DSV41_FUSE_TAIL_FP32ACC", "1") == "1"
     )
