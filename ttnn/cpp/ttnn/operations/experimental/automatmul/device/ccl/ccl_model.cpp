@@ -1443,6 +1443,7 @@ AgPrice price_ag(
     };
     // GCL13 (DESIGN.md 2.109): under kfree each gather K block width the plan's K blocks allow (an even divisor of Ktl
     // that every chunk's ibw divides), kbw first, then ascending; the cheapest fused price (the earlier on a tie)
+    bool kfix = false;  // GCL15: set below, before any candidate is priced
     auto fused_best = [&](const Plan2D& pl, AgPrice& o, bool mc) {
         std::vector<uint32_t> ks;
         auto fits = [&](uint32_t k) {
@@ -1459,7 +1460,7 @@ AgPrice price_ag(
         if (!kfree || fits(kbw)) {
             ks.push_back(kbw);
         }
-        if (kfree) {
+        if (kfree && !kfix) {
             for (uint32_t k = 2; k <= Ktl; k += 2) {
                 if (k != kbw && fits(k)) {
                     ks.push_back(k);
@@ -1482,6 +1483,18 @@ AgPrice price_ag(
             o.fused = INF;
         }
     };
+    // GCL15 (DESIGN.md 2.112): kbw_free only where the gather can shorten the call. When the head-ibw plan at the
+    // weight's own K block (kbw) is stall-free (its fused price is its matmul's: the gather never holds a gate), no other
+    // gather K block can shorten the call; the extra ibws it admits only re-open the 2D planner's own close calls (QB2
+    // 302916 zones, q4_mlp_gu bf8 S 1024: ibw 8 x 20 K blocks priced 335.67 vs ibw 10 x 16 at 335.76, measured 343.0
+    // vs 339.1 us in fresh processes, 302792; bf8 S 2048 686.4 vs 675.2, bf16 S 1024 335.7 vs 334.3). Then the plans
+    // keep kbw (the head's search). Hook CCL_KFIX=0: off (A / B)
+    if (kfree && p_hb && debug::get_or("CCL_KFIX", "1") != "0") {
+        AgPrice oh = out;
+        kb = kbw;
+        fused_best1(*p_hb, oh, kinds.sf ? false : kinds.mc);
+        kfix = oh.fused < INF && oh.fused <= oh.amm_grid * (1.0 + 1e-9);
+    }
     const AgPrice base = out;
     std::vector<Plan2DArgs> redo;
     bool first = true;
