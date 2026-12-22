@@ -29,24 +29,24 @@ inline void calculate_exp2_bw_bf16() {
         g0 = g0 * g0_f + 1.0f;
         g0 = sfpi::setexp(g0, sfpi::exexp(g0_y, ExponentMode::Biased));
         v_if(g0_c >= 255.0f) { g0 = std::numeric_limits<float>::infinity(); }
-        v_endif;
+        v_endif
         vFloat product0 = grad * g0;
         v_if(sfpi::exexp(g0_z) < 0) { product0 = 0.0f; }
         v_elseif(setsgn(grad, 0) == 0.0f && sfpi::as<vInt>(x) < 0x44800000) { product0 = 0.0f; }
-        v_endif;
+        v_endif
         vFloat scaled0 = convert<vFloat16b>(product0, RoundMode::Nearest);
         vFloat result = scaled0;
         // Quasar: sfpi::is_nan spelled out; its nearby() compare lowers to an SFPIADD into read-only LREG8.
         v_if(exexp(x, ExponentMode::Biased) >= 255 && exman(x) != 0) {
             result = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
         // torch's grad * f'(x): a NaN or infinite gradient times a zero derivative (an infinite x, or one
         // the evaluation flushes) is NaN, where the paths above give 0.
         v_if(setsgn(result, 0) == 0.0f && exexp(grad, ExponentMode::Biased) >= 255) {
             result = std::numeric_limits<float>::quiet_NaN();
         }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }

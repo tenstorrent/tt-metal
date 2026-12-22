@@ -27,9 +27,9 @@ inline void apply_raw_pre_domain_actions(vFloat x_raw, vFloat& result) {
     vFloat absolute_raw = setsgn(x_raw, 0);
     if constexpr (TT_DOMAIN_ACTION_SYMMETRIC_TAIL_INCLUSIVE != 0) {
         v_if(absolute_raw >= TT_DOMAIN_ACTION_SYMMETRIC_TAIL_BOUND) { result = TT_DOMAIN_ACTION_SYMMETRIC_TAIL_VALUE; }
-        v_endif;
+        v_endif
     } else {
         v_if(absolute_raw > TT_DOMAIN_ACTION_SYMMETRIC_TAIL_BOUND) { result = TT_DOMAIN_ACTION_SYMMETRIC_TAIL_VALUE; }
-        v_endif;
+        v_endif
     }
 }

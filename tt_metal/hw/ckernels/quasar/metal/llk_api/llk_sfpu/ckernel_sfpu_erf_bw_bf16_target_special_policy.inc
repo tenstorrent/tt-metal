@@ -32,7 +32,7 @@ inline void apply_target_special_policy([[maybe_unused]] vFloat x_effective, [[m
         v_if(positive_special_coordinate > bf16_max_finite) {
             result = target_special_class_value<TT_SPECIAL_POS_INF>(result);
         }
-        v_endif;
+        v_endif
     }
     negative_infinity_terminal<TT_SPECIAL_NEG_INF>(x_effective, result);
 }

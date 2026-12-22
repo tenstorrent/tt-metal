@@ -19,11 +19,11 @@ inline void calculate_square_bw_bf16() {
         vFloat grad = dst_reg[32 + d];
         vFloat product0 = (grad * 2.0f) * x;
         v_if(setsgn(grad, 0) >= 1.7014118346046923e+38f) { product0 = (grad * x) * 2.0f; }
-        v_endif;
+        v_endif
         vFloat scaled0 = convert<vFloat16b>(product0, RoundMode::Nearest);
         vFloat result = scaled0;
         v_if((as<vInt>(x) & magnitude) > infinity) { result = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }

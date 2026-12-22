@@ -18,7 +18,7 @@ sfpi_inline sfpi::vFloat _erfinv_bw_reciprocal_(const sfpi::vFloat a) {
         t = a * y1 - 2.0f;
         y = y1 * -t - 0.0f;
     }
-    v_endif;
+    v_endif
     return y;
 }
 
@@ -35,7 +35,7 @@ inline void calculate_erfinv_bw_bf16() {
             m5 = m5 * 0.5f;
             e5_int = e5_int + 1;
         }
-        v_endif;
+        v_endif
         vFloat e5 = sfpi::convert<vFloat>(sfpi::convert<vSMag>(e5_int), RoundMode::Nearest);
         vFloat v5 = m5;
         vFloat v4 = v5 - vFloat(1.0f);
@@ -59,11 +59,11 @@ inline void calculate_erfinv_bw_bf16() {
         v_elseif(x <= -1.0f) { factor = vFloat(std::numeric_limits<float>::infinity()); }
         v_elseif(x < 1.0f) { factor = v1; }
         v_elseif(x <= 1.0f) { factor = vFloat(std::numeric_limits<float>::infinity()); }
-        v_endif;
+        v_endif
         // Quasar: classify x by its float value, not by Blackhole's swizzled raw 16-bit Dest bits.
         vInt x_exp = exexp(x, ExponentMode::Biased);
         v_if(x_exp >= 255) { factor = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
         vFloat product = dst_reg[32 + d] * factor;
         dst_reg[d] = convert<vFloat16b>(product, RoundMode::Nearest);
     }

@@ -31,7 +31,7 @@ inline void negative_infinity_terminal(vFloat input, vFloat& result) {
     if constexpr (Code != 5) {
         constexpr float bf16_min_finite = -3.3895313892515355e+38f;
         v_if(input < bf16_min_finite) { result = target_raw_terminal_value<Code>(result); }
-        v_endif;
+        v_endif
     }
 }
 
@@ -44,14 +44,14 @@ inline void negative_nan_class_terminal(vFloat x_raw, vFloat& result) {
     if constexpr (Nested) {
         v_if(is_neg(x_raw) && exexp(x_raw, ExponentMode::Biased) >= 255) {
             v_if(exman(x_raw) != 0) { result = target_raw_terminal_value<Code>(result); }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
     } else {
         v_if(is_neg(x_raw) && exexp(x_raw, ExponentMode::Biased) >= 255 && exman(x_raw) != 0) {
             result = target_raw_terminal_value<Code>(result);
         }
-        v_endif;
+        v_endif
     }
 }
 
@@ -60,8 +60,8 @@ inline void positive_nan_class_terminal(vFloat x_raw, vFloat& result, float cons
     static_assert(Code >= 0 && Code <= 6);
     v_if(is_pos(x_raw) && exexp(x_raw, ExponentMode::Biased) >= 255) {
         v_if(exman(x_raw) != 0) { result = target_raw_terminal_value<Code>(result, constant); }
-        v_endif;
+        v_endif
     }
-    v_endif;
+    v_endif
 }
 }  // namespace ckernel::sfpu::ttpoly::erf_bw

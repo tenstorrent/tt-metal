@@ -18,15 +18,15 @@ inline void calculate_hardswish_bw_bf16() {
         vFloat x = dst_reg[d];
         vFloat grad = dst_reg[32 + d];
         v_if((as<vInt>(grad) & magnitude) > infinity) { grad = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
         vFloat scaled0 = convert<vFloat16b>(grad * ((x + 1.5f) * 0.3333333432674408f), RoundMode::Nearest);
         vFloat result = grad;
         v_if((as<vInt>(x) & magnitude) <= infinity) {
             v_if(x <= -3.0f) { result = 0.0f; }
             v_elseif(x < 3.0f) { result = scaled0; }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }

@@ -18,7 +18,7 @@ inline void calculate_hardsigmoid_bw_bf16() {
         vFloat result = 0.0f;
         v_if(x <= -3.0f) { result = 0.0f; }
         v_elseif(x < 3.0f) { result = scaled0; }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }

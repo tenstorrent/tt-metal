@@ -18,8 +18,8 @@ inline void apply_target_raw_neg_nan_policy(vFloat x_raw, vFloat& result) {
                 result = target_raw_terminal_value<TT_TARGET_BH_BF16_RAW_NEG_NAN_RESULT>(
                     result, TT_TARGET_BH_BF16_RAW_NEG_NAN_CONSTANT);
             }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
     }
 }

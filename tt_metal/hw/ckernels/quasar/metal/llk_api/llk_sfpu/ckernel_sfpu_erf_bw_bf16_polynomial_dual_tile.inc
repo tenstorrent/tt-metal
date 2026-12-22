@@ -21,9 +21,9 @@ __attribute__((always_inline)) inline void unroll_segment_dual(
             eval_polynomial_dual<DEG>(&lut[CO + SEG * CPS], x1, x2, tmp1, tmp2);
             vFloat b = lut[SEG];
             v_if(x1c >= b) { r1 = tmp1; }
-            v_endif;
+            v_endif
             v_if(x2c >= b) { r2 = tmp2; }
-            v_endif;
+            v_endif
         }
         unroll_segment_dual<SEG + 1, POLY_DEGREE, NUM_SEGMENTS, LUT_SIZE>(
             lut,
@@ -98,19 +98,19 @@ inline void piecewise_generic_lut_specialized_N_dual(const std::array<float, LUT
         v_if(setsgn(result1, 0) < 1.1754943508222875e-38f) {
             result1 = 0.0f;
             v_if(exexp(grad1, ExponentMode::Biased) >= 255) { result1 = std::numeric_limits<float>::quiet_NaN(); }
-            v_endif;
+            v_endif
         }
         v_else { result1 = result1 * grad1; }
-        v_endif;
+        v_endif
         // The second row likewise.
         vFloat grad2 = dst_reg[33 + d];
         v_if(setsgn(result2, 0) < 1.1754943508222875e-38f) {
             result2 = 0.0f;
             v_if(exexp(grad2, ExponentMode::Biased) >= 255) { result2 = std::numeric_limits<float>::quiet_NaN(); }
-            v_endif;
+            v_endif
         }
         v_else { result2 = result2 * grad2; }
-        v_endif;
+        v_endif
         result1 = convert<vFloat16b>(result1, RoundMode::Nearest);
         result2 = convert<vFloat16b>(result2, RoundMode::Nearest);
         dst_reg[d] = result1;

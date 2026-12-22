@@ -18,11 +18,11 @@ inline void calculate_hardshrink_bw_bf16() {
         vFloat x = dst_reg[d];
         vFloat grad = dst_reg[32 + d];
         v_if((as<vInt>(grad) & magnitude) > infinity) { grad = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
         vFloat result = grad;
         v_if(x < -0.5f) { result = grad; }
         v_elseif(x <= 0.5f) { result = 0.0f; }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }

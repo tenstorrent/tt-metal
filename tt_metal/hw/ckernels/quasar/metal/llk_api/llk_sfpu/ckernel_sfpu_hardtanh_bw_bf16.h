@@ -19,11 +19,11 @@ inline void calculate_hardtanh_bw_bf16() {
         vFloat grad = dst_reg[32 + d];
         // Not a no-op: a NaN gradient of either sign becomes the positive quiet NaN, TT-NN's NaN.
         v_if((as<vInt>(grad) & magnitude) > infinity) { grad = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
         vFloat result = 0.0f;
         v_if(x <= -1.0f) { result = 0.0f; }
         v_elseif(x < 1.0f) { result = grad; }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }

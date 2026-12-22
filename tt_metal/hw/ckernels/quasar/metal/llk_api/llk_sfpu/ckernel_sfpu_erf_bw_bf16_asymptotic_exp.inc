@@ -43,6 +43,6 @@ inline vFloat asymptotic_exp(vFloat arg) {
     vInt new_exp = p_exp + k_int;
     vFloat out = setexp(p, new_exp);
     v_if(new_exp <= 0) { out = 0.0f; }
-    v_endif;
+    v_endif
     return out;
 }

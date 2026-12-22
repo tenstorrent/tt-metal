@@ -18,11 +18,11 @@ inline void calculate_relu6_bw_bf16() {
         vFloat x = dst_reg[d];
         vFloat grad = dst_reg[32 + d];
         v_if((as<vInt>(grad) & magnitude) > infinity) { grad = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
         vFloat result = 0.0f;
         v_if(x <= 0.0f) { result = 0.0f; }
         v_elseif(x < 6.0f) { result = grad; }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }

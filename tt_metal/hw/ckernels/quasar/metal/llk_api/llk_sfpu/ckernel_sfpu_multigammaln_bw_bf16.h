@@ -18,7 +18,7 @@ sfpi_inline sfpi::vFloat _multigammaln_bw_reciprocal_(const sfpi::vFloat a) {
         t = a * y1 - 2.0f;
         y = y1 * -t - 0.0f;
     }
-    v_endif;
+    v_endif
     return y;
 }
 
@@ -32,7 +32,7 @@ inline void calculate_multigammaln_bw_bf16() {
         vFloat v8 = vFloat(1.0f) - x7;
         vFloat v5 = v8;
         v_if(x7 > 1.5f) { v5 = v6; }
-        v_endif;
+        v_endif
         vFloat v4 = 0.2188996821641922f;
         v4 = v4 * v5 + -0.959170937538147f;
         v4 = v4 * v5 + 1.6914705038070679f;
@@ -51,7 +51,7 @@ inline void calculate_multigammaln_bw_bf16() {
         vFloat v11 = v5 * v5 + v12;
         vFloat v10 = v5;
         v_if(v5 < 1.0f) { v10 = v11; }
-        v_endif;
+        v_endif
         vFloat v9 = _multigammaln_bw_reciprocal_(v10);
         vFloat v3 = v4 * v9;
         vInt e15_int = sfpi::exexp(v5);
@@ -60,7 +60,7 @@ inline void calculate_multigammaln_bw_bf16() {
             m15 = m15 * 0.5f;
             e15_int = e15_int + 1;
         }
-        v_endif;
+        v_endif
         vFloat e15 = sfpi::convert<vFloat>(sfpi::convert<vSMag>(e15_int), RoundMode::Nearest);
         vFloat v15 = e15;
         vFloat v17 = m15 - vFloat(1.0f);
@@ -86,14 +86,14 @@ inline void calculate_multigammaln_bw_bf16() {
         vFloat v13 = vFloat(4.0f) * v14 + v19;
         vFloat v2 = v13;
         v_if(v5 < 1.0f) { v2 = v3; }
-        v_endif;
+        v_endif
         vFloat v27 = x7 * vFloat(2.0f);
         vFloat v28 = v27;
         v_if(sfpi::abs(v27) < 4194304.0f) {
             vFloat biased = v27 + 12582912.0f;
             v28 = biased - 12582912.0f;
         }
-        v_endif;
+        v_endif
         vFloat v26 = v27 - v28;
         vFloat v25 = v26 * v26;
         vFloat v24 = vFloat(1.0f) - v25 * vFloat(4.0f);
@@ -110,10 +110,10 @@ inline void calculate_multigammaln_bw_bf16() {
         vFloat v21 = v2 - v22 * v30;
         vFloat v20 = vFloat(std::numeric_limits<float>::quiet_NaN());
         v_if(v26 != 0.0f) { v20 = v21; }
-        v_endif;
+        v_endif
         vFloat v1 = v20;
         v_if(x7 > 1.5f) { v1 = v2; }
-        v_endif;
+        v_endif
         vFloat factor = v1;
         vFloat x = x7;
         v_if(x < -1.1102230246251565e-16f) { factor = v1; }
@@ -122,17 +122,17 @@ inline void calculate_multigammaln_bw_bf16() {
         v_elseif(x <= 1.0f) { factor = vFloat(-std::numeric_limits<float>::infinity()); }
         v_elseif(x < 1.5f) { factor = v1; }
         v_elseif(x <= 1.5f) { factor = vFloat(-std::numeric_limits<float>::infinity()); }
-        v_endif;
+        v_endif
         // Quasar: classify x by its float value, not by Blackhole's swizzled raw 16-bit Dest bits.
         vInt x_exp = exexp(x, ExponentMode::Biased);
         v_if(x_exp >= 255) {
             factor = std::numeric_limits<float>::infinity();
             v_if(is_neg(x)) { factor = std::numeric_limits<float>::quiet_NaN(); }
-            v_endif;
+            v_endif
             v_if(exman(x) != 0) { factor = std::numeric_limits<float>::quiet_NaN(); }
-            v_endif;
+            v_endif
         }
-        v_endif;
+        v_endif
         vFloat product = dst_reg[32 + d] * factor;
         dst_reg[d] = convert<vFloat16b>(product, RoundMode::Nearest);
     }

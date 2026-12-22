@@ -22,11 +22,11 @@ inline void calculate_abs_bw_bf16() {
         vFloat result = grad;
         v_if(x <= -1.1754943508222875e-38f) { result = scaled0; }
         v_elseif(x <= 0.0f) { result = scaled1; }
-        v_endif;
+        v_endif
         v_if((as<vInt>(x) & magnitude) > infinity) { result = scaled1; }
-        v_endif;
+        v_endif
         v_if((as<vInt>(result) & magnitude) > infinity) { result = std::numeric_limits<float>::quiet_NaN(); }
-        v_endif;
+        v_endif
         dst_reg[d] = result;
     }
 }
