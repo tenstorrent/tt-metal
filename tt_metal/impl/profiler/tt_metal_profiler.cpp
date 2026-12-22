@@ -182,7 +182,7 @@ void syncDeviceHost(
     DeviceAddr control_addr = control_vector_addr + (kernel_profiler::FW_RESET_L * sizeof(uint32_t));
     auto& cluster = env.get_cluster();
     const tt_cxy_pair target(device_id, core);
-    constexpr auto sample_timeout = std::chrono::seconds(5);
+    constexpr auto sample_timeout = std::chrono::seconds(30);
     for (int i = 0; i < sampleCount; i++) {
         ZoneScopedC(tracy::Color::Tomato2);
         std::this_thread::sleep_for(std::chrono::milliseconds(millisecond_wait));

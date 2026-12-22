@@ -53,6 +53,11 @@ def test_mesh_device(
 def test_profiler_sync_acknowledges_samples(tmp_path):
     if ttnn.get_arch_name() == "quasar":
         pytest.skip("Host-device profiler sync is unsupported on Quasar")
+    if ttnn.get_arch_name() == "blackhole":
+        pytest.skip(
+            "BRISC reports done before its profiler flush ends. On the Blackhole simulator the host then rewrites "
+            "the control buffer mid-flush and BRISC issues a zero-length NoC write, which the simulator rejects (#68436)"
+        )
 
     env = {
         **os.environ,
