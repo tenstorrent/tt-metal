@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "transpose_wh_sharded_rm_program_factory.hpp"
+#include "ttnn/operations/data_movement/transpose/device/transpose_wh_sharded_rm_program_factory.hpp"
 
 #include <tt_stl/assert.hpp>
 #include <tt-metalium/data_formats/tile_constants.hpp>
@@ -79,9 +80,15 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     const bool fp32_dest_acc_en = src0_cb_data_format == tt::DataFormat::Float32;
     const auto& all_cores = shard_spec.grid;
 
-    // Quasar has no narrow-row pack, so it always stages: compute packs whole tiles and the writer copies
-    // each output row out of the padded tile rows.
-    const bool stage_output = ht > 8 || input_tensor.device()->arch() == tt::ARCH::QUASAR;
+    // The output path is the one the data_movement factory and transpose's L1 preflight pick (see
+    // select_output_path there), so the three can't drift apart. Quasar has no narrow-row pack, so it always
+    // stages: compute packs whole tiles and the writer copies each output row out of the padded tile rows.
+    const uint32_t output_row_bytes = H * output_tensor.element_size();
+    const uint32_t output_row_pitch = static_cast<uint32_t>(output_tensor.mesh_buffer().aligned_page_size());
+    const auto output_path =
+        ttnn::prim::TransposeWHShardedRMProgramFactory::select_output_path(input_tensor, output_tensor.element_size());
+    const bool use_narrow_row = output_path.use_narrow_row;
+    const bool use_out_staging = output_path.use_out_staging;
 
     // Reader/writer geometry (CTAs), verbatim from legacy.
     const uint32_t H_per_tile = H > TILE_HEIGHT ? TILE_HEIGHT : H % TILE_HEIGHT;
@@ -115,7 +122,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
         .num_entries = ht * wt,
         .data_format_metadata = src0_cb_data_format,
     });
-    if (!stage_output) {
+    if (!use_out_staging) {
         // No staging: compute writes the output shard in place via a borrowed INTRA self-loop DFB.
         dfbs.push_back(DataflowBufferSpec{
             .unique_id = CB_OUT0,
@@ -192,7 +199,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
             .dfb_spec_name = CB_TILIZE, .accessor_name = "cb_tilize", .endpoint_type = DFBEndpointType::PRODUCER},
         DFBBinding{
             .dfb_spec_name = CB_TILIZE, .accessor_name = "cb_tilize", .endpoint_type = DFBEndpointType::CONSUMER}};
-    if (stage_output) {
+    if (use_out_staging) {
         compute_bindings.push_back(DFBBinding{
             .dfb_spec_name = CB_OUT_STAGE, .accessor_name = "cb_out", .endpoint_type = DFBEndpointType::PRODUCER});
     } else {
@@ -213,10 +220,11 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
              {"HtWt", ht * wt},
              {"num_hw_blocks_per_core", num_hw_blocks_per_core},
              {"last_output_row_num_datums", last_output_row_num_datums},
+             {"use_narrow_row", static_cast<uint32_t>(use_narrow_row)},
              {"pack_num_pages_last_col", pack_num_pages_last_col},
              {"pack_num_pages_last_row_col", pack_num_pages_last_row_col},
-             // Unstaged: compute holds both ends of the output shard DFB and must pop what it pushes.
-             {"out_is_self_loop", static_cast<uint32_t>(!stage_output)}},
+             // No staging: compute holds both ends of the output shard DFB and must pop what it pushes.
+             {"out_is_self_loop", static_cast<uint32_t>(!use_out_staging)}},
         .hw_config = compute_hw,
     };
 
@@ -229,7 +237,7 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
     wu_kernels.push_back(READER_KERNEL);
     wu_kernels.push_back(COMPUTE_KERNEL);
 
-    if (stage_output) {
+    if (use_out_staging) {
         KernelSpec writer_spec{
             .unique_id = WRITER_KERNEL,
             .source =
@@ -246,7 +254,8 @@ ttnn::device_operation::ProgramArtifacts TransposeWHShardedRMProgramFactory::cre
                  {"Wt", wt},
                  {"W_per_tile", W_per_tile},
                  {"W_per_tile_last", W_per_tile_last},
-                 {"H_size_bytes", H * output_tensor.element_size()},
+                 {"H_size_bytes", output_row_bytes},
+                 {"output_row_pitch_bytes", output_row_pitch},
                  {"l1_read_offset_bytes", ht * output_tensor.element_size() * TILE_HEIGHT}},
             .hw_config = ttnn::create_writer_datamovement_config(),
         };

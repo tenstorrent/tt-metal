@@ -2,6 +2,8 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
+import os
+
 import torch
 import pytest
 import ttnn
@@ -253,12 +255,17 @@ def test_divide_round_modes_bfloat8_b(device, rounding_mode, fast_and_approximat
     assert_equal(torch.div(a, 3.0, rounding_mode=rounding_mode), ttnn.to_torch(result).float())
 
 
-@pytest.mark.xfail(strict=True, reason="#66568: widening an operand below 2**-104 to float32 on device adds ~2**-127")
+# tt-sim widens bfloat16 to float32 exactly, so it does not reproduce #66568 and both cases pass there (#68530).
+# Expect the failure on hardware only.
+@pytest.mark.xfail(
+    condition=not os.environ.get("TT_METAL_SIMULATOR"),
+    strict=True,
+    reason="#66568: widening an operand below 2**-104 to float32 on device adds ~2**-127",
+)
 @pytest.mark.parametrize("rounding_mode", ["trunc", "floor"])
 def test_divide_round_modes_near_minimum_normal_operands(device, rounding_mode):
     """The lanes _tiny_operand masks elsewhere: with near-minimum-normal bfloat16 operands the float32 quotient picks
-    up the widening error, so for example floor(2**-126 / -2**-126) is not -1. Strict, so it flips once #66568 is
-    fixed."""
+    up the widening error, so for example floor(2**-126 / -2**-126) is not -1."""
     input_a = torch.tensor([[2.0**-126, 2.0**-126, 3 * 2.0**-127, 2.0**-110]], dtype=torch.bfloat16)
     input_b = torch.tensor([[-(2.0**-126), 2.0**-126, -(2.0**-126), 2.0**-120]], dtype=torch.bfloat16)
     tt_a = ttnn.from_torch(input_a, layout=ttnn.TILE_LAYOUT, device=device)

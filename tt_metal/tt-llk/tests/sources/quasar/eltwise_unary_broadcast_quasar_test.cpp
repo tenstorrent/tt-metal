@@ -12,6 +12,7 @@
 #include "perf.h"
 #include "profiler.h"
 #include "quasar_test_common.h"
+#define LLK_PERF_HW_STARTUP_ZONE // every thread of this kernel opens a HW_STARTUP zone, the SFPU stub included
 #include "sfpu_stub.h"
 
 #ifdef LLK_TRISC_UNPACK
@@ -20,6 +21,7 @@
 #include "llk_math_common.h"
 #include "llk_unpack_common.h"
 #include "llk_unpack_unary_broadcast_operands.h"
+#include "llk_unpack_unary_broadcast_operands_to_dest.h"
 #include "params.h"
 
 void run_kernel(RUNTIME_PARAMETERS params)
@@ -28,7 +30,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR              = params.LOOP_FACTOR;
     const std::uint32_t INPUT_NUM_BLOCKS         = params.INPUT_NUM_BLOCKS;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK = params.INPUT_NUM_TILES_IN_BLOCK;
     const int num_faces_r_dim_A                  = params.num_faces_r_dim_A;
@@ -37,13 +38,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
     const std::uint32_t num_blocks     = static_cast<std::uint32_t>(INPUT_NUM_BLOCKS);
     const std::uint32_t tiles_in_block = static_cast<std::uint32_t>(INPUT_NUM_TILES_IN_BLOCK);
-    // Unpack to dest must use the num tiles per unpack parameter in order to unpack multiple tiles per Dest bank
-    const std::uint32_t num_tiles_per_unpack = unpack_to_dest ? tiles_in_block : 1;
-    const ckernel::TensorShape tensor_shape  = TENSOR_SHAPE_FROM_PARAMS(params);
+    const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
-        static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
+            static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
+        if constexpr (unpack_to_dest)
+        {
+            _llk_unpack_dest_init_();
+        }
+    }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (unpack_to_dest)
@@ -59,7 +65,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                 set_up_zero_dest_dvalid_handshake_for_unpack();
             }
         }
-        else
+        else if constexpr (PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
         {
             set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::UNPACK>();
         }
@@ -69,7 +75,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
         ckernel::trisc::program_bfd<unp_res>(tensor_shape, L1_ADDRESS(buffer_B[0]), formats.unpack_A_src);
         constexpr std::uint8_t bfd_unpack = unp_res;
 
-        _llk_unpack_unary_broadcast_operands_init_<BROADCAST_TYPE, is_fp32_dest_acc_en, unpack_to_dest>(bfd_unpack, tensor_shape, num_tiles_per_unpack);
+        if constexpr (unpack_to_dest)
+        {
+            _llk_unpack_unary_broadcast_operands_to_dest_init_<BROADCAST_TYPE>(bfd_unpack, tensor_shape);
+        }
+        else
+        {
+            _llk_unpack_unary_broadcast_operands_init_<BROADCAST_TYPE, is_fp32_dest_acc_en>(bfd_unpack, tensor_shape, 1);
+        }
 
         PROFILER_SYNC();
     }
@@ -110,7 +123,11 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
-                    _llk_unpack_unary_broadcast_operands_<unpack_to_dest>(block * tiles_in_block, tensor_shape);
+                    // One section: tile t of the block at DEST tile t, then the dest-dvalid hand-off to math.
+                    for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
+                    {
+                        _llk_unpack_unary_broadcast_operands_to_dest_tile_((block * tiles_in_block) + tile, tile, tensor_shape);
+                    }
                     if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
                     {
                         _llk_unpack_dest_dvalid_section_done_<dest_sync>();
@@ -131,7 +148,7 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
                         const std::uint32_t input_tile_idx = (block * tiles_in_block) + tile;
-                        _llk_unpack_unary_broadcast_operands_<unpack_to_dest>(input_tile_idx, tensor_shape);
+                        _llk_unpack_unary_broadcast_operands_(input_tile_idx, tensor_shape);
                     }
                 }
             }
@@ -157,7 +174,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t num_faces                 = params.num_faces;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t INPUT_NUM_BLOCKS          = params.INPUT_NUM_BLOCKS;
@@ -168,18 +184,24 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
 
     // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && !unpack_to_dest)
+    {
+        _llk_math_pack_sync_init_<dest_sync>();
+    }
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
+    }
     {
         START_PERF_MEASURE("INIT")
         if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
         {
+            // Unpack-to-dest broadcast has no production form (llk_unpack_A_api.h rejects it), and its unpack
+            // writes DEST tile 0 without the borrowed section base, so it keeps the dest-dvalid hand-over.
             if constexpr (unpack_to_dest)
             {
                 set_up_unpack_to_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
-            }
-            else
-            {
-                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::FPU>();
             }
         }
         else if constexpr (PERF_RUN_TYPE == PerfRunType::MATH_ISOLATE && unpack_to_dest)
@@ -252,11 +274,22 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < num_blocks; block++)
                 {
+                    if constexpr (!unpack_to_dest)
+                    {
+                        _llk_math_wait_for_dest_available_();
+                    }
                     for (std::uint32_t tile = 0; tile < tiles_in_block; tile++)
                     {
                         _llk_math_eltwise_unary_broadcast_(tile);
                     }
-                    _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                    if constexpr (unpack_to_dest)
+                    {
+                        _llk_math_set_dvalid_<p_cleardvalid::FPU, dest_sync>();
+                    }
+                    else
+                    {
+                        _llk_math_dest_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }
@@ -279,7 +312,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const FormatConfig& formats = params.formats;
 #endif
 #ifndef SPEED_OF_LIGHT
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t OUTPUT_NUM_BLOCKS         = params.OUTPUT_NUM_BLOCKS;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const Operand& buffer_Res                     = params.buffer_Res;
@@ -287,12 +319,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t output_num_blocks     = static_cast<std::uint32_t>(OUTPUT_NUM_BLOCKS);
     const std::uint32_t output_tiles_in_block = static_cast<std::uint32_t>(OUTPUT_NUM_TILES_IN_BLOCK);
 
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
     const ckernel::TensorShape tensor_shape = TENSOR_SHAPE_FROM_PARAMS(params);
     constexpr std::uint8_t bfd_pack         = ckernel::trisc::BFD_ID_PACK0;
-    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
-    _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
-    _llk_pack_init_(bfd_pack, tensor_shape, 1 /*num_tiles*/);
+    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
+    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 && !unpack_to_dest)
+    {
+        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+    }
+    // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
+    {
+        ZONE_SCOPED("HW_STARTUP")
+        ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(tensor_shape, L1_ADDRESS(buffer_Res[0]), formats.pack_dst);
+        _llk_pack_hw_configure_<p_pacr::PACK0, is_fp32_dest_acc_en>(static_cast<DataFormat>(formats.pack_src), ckernel::ReluConfig::none());
+        _llk_pack_init_(bfd_pack, tensor_shape, 1 /*num_tiles*/);
+    }
     {
         START_PERF_MEASURE("INIT")
         // PACK_ISOLATE packs without a math↔pack handshake.
@@ -306,10 +346,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
             if constexpr (unpack_to_dest)
             {
                 set_up_unpack_to_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
-            }
-            else
-            {
-                set_up_fpu_to_pack_dest_dvalid_chain<dest_dvalid_client::PACK>();
             }
         }
 
@@ -343,12 +379,23 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t block = 0; block < output_num_blocks; block++)
                 {
+                    if constexpr (!unpack_to_dest)
+                    {
+                        _llk_packer_wait_for_math_done_();
+                    }
                     for (std::uint32_t tile = 0; tile < output_tiles_in_block; tile++)
                     {
                         const std::uint32_t res_tile_idx = (block * output_tiles_in_block) + tile;
                         _llk_pack_(tile, res_tile_idx, tensor_shape);
                     }
-                    _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    if constexpr (unpack_to_dest)
+                    {
+                        _llk_pack_dest_dvalid_section_done_<dest_sync, is_fp32_dest_acc_en>();
+                    }
+                    else
+                    {
+                        _llk_pack_dest_semaphore_section_done_<p_pacr::PACK0, dest_sync, is_fp32_dest_acc_en>();
+                    }
                 }
             }
         }

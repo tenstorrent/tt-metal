@@ -6,8 +6,11 @@
 // destination (ring) or to several (a line end, where more destinations than links share a direction): each destination
 // has its own route, headers and peer, and every handshake below happens once per destination (up to MAX_DESTS).
 //
-//   announce_ready : fabric atomic inc -> peer fabric_tx sem_ready on the destination
-//   await_ready    : local wait sem_ready >= 1, reset 0 (destination has started this program)
+//   zero_done      : this call's done counter (a cb_sync slot) set to 0 before the ready goes out
+//   announce_ready : fabric atomic inc of the peer fabric_tx core's word of the caller's ready_semaphore on the
+//                    destination, in this chip's field (1 << (kReadyFieldBits * my_pos))
+//   await_ready    : per destination, local wait for its field of ready_semaphore >= 1, then take it back
+//                    (destination has started this program)
 //   send_block     : per packet, one scatter write of up to tiles_per_packet tiles straight into
 //                    the destination's L1-interleaved output tiles (no receiver kernel). Packets are
 //                    consumed in the tx reader's batches (up to tx_batch packets, one whole batch
@@ -15,8 +18,9 @@
 //                    every packet, one flush, one pop per batch. Destination addresses come from
 //                    addr_table, filled once before the first send, ALREADY ENCODED for
 //                    the receiving router's NoC (see "Raw fabric send" below).
-//   announce_done  : fabric atomic inc with flush -> peer sem_done (after the last data packet)
-//   await_done     : local wait sem_done >= 1 (the peer's data has landed here), reset 0
+//   announce_done  : fabric atomic inc with flush -> peer done counter (after the last data packet; the peer zeroed it
+//                    before its ready, which this core awaited before its first packet)
+//   await_done     : local wait done >= number of destinations (every peer's data has landed here)
 //
 // Raw fabric send (helper bypass): the connection is a direct FabricConnectionManager (forward or backward block from
 // append_fabric_connection_rt_args), headers are armed and packets issued with the tt_fabric linear set_state / adapter
@@ -34,9 +38,11 @@
 // batch is longer than the ring). Re-arming one header per packet without a flush would
 // send packet i's payload with packet i+1's addresses.
 //
-// A destination's peer is the destination's tx core that sends back to this chip; it sends exactly one ready and
-// one done per call to this core, so each count is the number of destinations. Each semaphore is reset right after
-// its wait, and no further increment reaches it in the same call, so the next call (or a trace replay) starts from 0.
+// A destination's peer is the destination's tx core that sends back to this chip; it sends exactly one ready (in its
+// own field) and one done per call to this core. The ready_semaphore is the op's only state across calls: a peer's
+// ready can land before this chip's program has started, so its word stays reserved between calls; every field is
+// taken back right after its wait, so the next call (or a trace replay) starts from 0. The done counter is this call's
+// own (cb_sync).
 
 #include <cstdint>
 #include <type_traits>
@@ -50,6 +56,7 @@
 #include "ttnn/operations/ccl/kernel_common/worker_routing_utils.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/zones.hpp"
 #include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/converse_args.hpp"
+#include "ttnn/cpp/ttnn/operations/experimental/all_to_all_matmul/device/kernels/all_to_all_matmul_args.hpp"
 
 namespace args = all_to_all_matmul_converse;
 namespace lf = tt::tt_fabric::linear::experimental;
@@ -79,7 +86,9 @@ void kernel_main() {
     static_assert(tiles_per_packet >= 1 && tiles_per_packet <= NOC_SCATTER_WRITE_MAX_CHUNKS);
 
     constexpr uint32_t num_mt_blocks = (Mt + mt_block - 1) / mt_block;
-    constexpr uint32_t tiles_per_source_head = ring_size * Mt * Nt;
+    // Output tile (h_local, token tile row R, column c) = h_local * head_stride + R * row_stride + c (as the writer).
+    constexpr uint32_t head_stride = get_compile_time_arg_val(args::tx_writer_ct::HEAD_STRIDE);
+    constexpr uint32_t row_stride = get_compile_time_arg_val(args::tx_writer_ct::ROW_STRIDE);
     constexpr uint32_t packet_bytes = tiles_per_packet * tile_bytes;
     constexpr uint32_t batch_pages = tx_batch * tiles_per_packet;
     // Header pool: one inc header per destination and one unicast header; the rest (up to tx_batch) form the scatter
@@ -113,15 +122,22 @@ void kernel_main() {
     const uint32_t out_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::OUT_ADDR);
     // source index j on the destination
     const uint32_t my_pos = get_common_arg_val<uint32_t>(args::tx_writer_common::MY_POS);
-    const uint32_t sem_ready_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::SEM_READY_ADDR);
-    const uint32_t sem_done_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::SEM_DONE_ADDR);
+    // the caller's ready_semaphore (the same address on every tx core of every chip) and this chip's field in it
+    const uint32_t sem_ready_addr = get_common_arg_val<uint32_t>(args::tx_writer_common::READY_ADDR);
+    const uint32_t my_ready = 1u << (all_to_all_matmul::kReadyFieldBits * my_pos);
+    // this call's done counter: cb_sync's first slot, at the same address on every tx core of every chip; zeroed
+    // before this core's ready goes out (a peer's done follows its data, which follows that ready)
+    const uint32_t sem_done_addr = get_write_ptr(get_compile_time_arg_val(args::tx_writer_ct::CB_SYNC));
+    reinterpret_cast<volatile tt_l1_ptr uint32_t*>(sem_done_addr)[0] = 0;
 
     const auto out = TensorAccessor(out_args, out_addr, tile_bytes);
 
     ccl_routing_utils::line_unicast_route_info_t route[max_dests]{};
     uint64_t peer_ready_noc[max_dests];
     uint64_t peer_done_noc[max_dests];
+    uint32_t ready_shift[max_dests];  // the destination's field of ready_semaphore (its peer announces in it)
     for (uint32_t d = 0; d < num_dests; ++d) {
+        ready_shift[d] = all_to_all_matmul::kReadyFieldBits * dest_arg(d, args::tx_writer_dest::DST_POS);
         route[d].dst_mesh_id = static_cast<uint16_t>(dest_arg(d, args::tx_writer_dest::DST_MESH_ID));
         route[d].dst_chip_id = static_cast<uint16_t>(dest_arg(d, args::tx_writer_dest::DST_CHIP_ID));
         // Fabric NoC addresses are noc0-encoded.
@@ -147,9 +163,10 @@ void kernel_main() {
             tt::tt_fabric::NocUnicastAtomicIncCommandHeader{0, 1});
         ccl_routing_utils::fabric_set_line_unicast_route(inc_hdr[d], route[d]);
     }
-    auto send_inc = [&](uint32_t d, uint64_t sem_noc_addr) {
-        lf::fabric_unicast_noc_unicast_atomic_inc_with_state<UnicastAtomicIncUpdateMask::DstAddr>(
-            snd, inc_hdr[d], tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_noc_addr, 0});
+    auto send_inc = [&](uint32_t d, uint64_t sem_noc_addr, uint32_t val) {
+        lf::fabric_unicast_noc_unicast_atomic_inc_with_state<
+            UnicastAtomicIncUpdateMask::DstAddr | UnicastAtomicIncUpdateMask::Val>(
+            snd, inc_hdr[d], tt::tt_fabric::NocUnicastAtomicIncCommandHeader{sem_noc_addr, val});
     };
 
     // Packets arrive in the tx reader's order (as blocks become ready, see the tx reader); each batch's meta
@@ -173,8 +190,7 @@ void kernel_main() {
     auto fill_next = [&]() {
         const uint32_t block_tiles = f_mb + 1 == num_mt_blocks ? last_block_tiles : mt_block * Nt;
         const uint32_t h_local = head_word(f_s) & args::head_word::H_LOCAL_MASK;
-        const uint32_t tile0 =
-            h_local * tiles_per_source_head + (my_pos * Mt + f_mb * mt_block) * Nt + f_pp * tiles_per_packet;
+        const uint32_t row0 = h_local * head_stride + (my_pos * Mt + f_mb * mt_block) * row_stride;
         const uint32_t chunks = (block_tiles - f_pp * tiles_per_packet) < tiles_per_packet
                                     ? (block_tiles - f_pp * tiles_per_packet)
                                     : tiles_per_packet;
@@ -182,7 +198,9 @@ void kernel_main() {
         for (uint32_t c = 0; c < tiles_per_packet; ++c) {
             uint64_t v = 0;
             if (c < chunks) {
-                v = tt::tt_fabric::linear::addrgen_detail::get_noc_address(out, tile0 + c, 0);
+                const uint32_t t = f_pp * tiles_per_packet + c;  // tile of the block, row-major (rows of Nt)
+                const uint32_t tile = row0 + (t / Nt) * row_stride + t % Nt;
+                v = tt::tt_fabric::linear::addrgen_detail::get_noc_address(out, tile, 0);
                 if (chunks > 1) {
                     const auto comps = get_noc_address_components(v);
                     v = safe_get_noc_addr(comps.first.x, comps.first.y, comps.second, edm_to_local_chip_noc);
@@ -202,7 +220,7 @@ void kernel_main() {
 
     // announce_ready / await_ready
     for (uint32_t d = 0; d < num_dests; ++d) {
-        send_inc(d, peer_ready_noc[d]);
+        send_inc(d, peer_ready_noc[d], my_ready);
     }
 
     {
@@ -213,8 +231,13 @@ void kernel_main() {
     }
     {
         MaybeDeviceZoneScope("tx_writer_await_ready");
-        noc_semaphore_wait_min(sem_ready, num_dests);
-        noc_semaphore_set(sem_ready, 0);
+        for (uint32_t d = 0; d < num_dests; ++d) {
+            do {
+                invalidate_l1_cache();
+            } while (((*sem_ready >> ready_shift[d]) & all_to_all_matmul::kReadyFieldMask) == 0);
+            noc_semaphore_inc(get_noc_addr(sem_ready_addr), 0u - (1u << ready_shift[d]));
+        }
+        noc_async_atomic_barrier();
     }
 
     // One single-tile tail header (= FabricStream::arm_unicast_write(tile_bytes)) and one scatter header ring
@@ -375,7 +398,7 @@ void kernel_main() {
     {
         MaybeDeviceZoneScope("tx_writer_close");
         for (uint32_t d = 0; d < num_dests; ++d) {
-            send_inc(d, peer_done_noc[d]);
+            send_inc(d, peer_done_noc[d], 1);
         }
         noc_async_write_barrier();
         noc_async_atomic_barrier();
@@ -385,5 +408,4 @@ void kernel_main() {
     // await_done
     MaybeDeviceZoneScope("tx_writer_await_done");
     noc_semaphore_wait_min(sem_done, num_dests);
-    noc_semaphore_set(sem_done, 0);
 }

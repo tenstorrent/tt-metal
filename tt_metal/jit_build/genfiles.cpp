@@ -192,6 +192,26 @@ void emit_programmatic_binding_token_getter(
     content << "}\n";
 }
 
+// A binding whose token holds only the index of one word in the kernel's common runtime args.
+struct CrtaWordBindingEntry {
+    string name;
+    uint32_t addr_crta_word;
+};
+
+// Emits `namespace <ns> { constexpr <token_type> <name>{<addr_crta_word>u}; ... }`, one token for each entry.
+// Emits nothing when entries is empty.
+void emit_crta_word_binding_tokens(
+    ostream& content, string_view ns, string_view token_type, const vector<CrtaWordBindingEntry>& entries) {
+    if (entries.empty()) {
+        return;
+    }
+    content << "namespace " << ns << " {\n";
+    for (const auto& entry : entries) {
+        content << "constexpr " << token_type << " " << entry.name << "{" << entry.addr_crta_word << "u};\n";
+    }
+    content << "}  // namespace " << ns << "\n";
+}
+
 // Generates the list of cached semaphores this kernel binds: each one's id and how many harts on
 // this core use it. The list may be empty.
 string generate_cached_semaphore_list(const JitBuildSettings& settings) {
@@ -310,15 +330,17 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     });
 
     // GlobalSemaphore bindings: like scratchpads, in user-specified order (matches Kernel::compute_hash).
-    struct GlobalSemEntry {
-        string name;
-        uint32_t addr_crta_word;
-    };
-    vector<GlobalSemEntry> global_sem_entries;
+    vector<CrtaWordBindingEntry> global_sem_entries;
     settings.process_global_semaphore_binding_handles(
         [&global_sem_entries](const string& name, uint32_t addr_crta_word) {
             global_sem_entries.push_back({name, addr_crta_word});
         });
+
+    // MeshSocket bindings: in user-specified order (matches Kernel::compute_hash).
+    vector<CrtaWordBindingEntry> mesh_socket_entries;
+    settings.process_mesh_socket_binding_handles([&mesh_socket_entries](const string& name, uint32_t addr_crta_word) {
+        mesh_socket_entries.push_back({name, addr_crta_word});
+    });
 
     // Fabric connection bindings: in user-specified order (matches Kernel::compute_hash).
     struct FabricConnectionEntry {
@@ -406,6 +428,11 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
     if (!global_sem_entries.empty()) {
         // The kernel includes api/dataflow/global_semaphore.h itself.
         content << "#include \"api/dataflow/global_semaphore_binding_token.h\"\n";
+    }
+
+    if (!mesh_socket_entries.empty()) {
+        // The kernel includes api/socket_api.h itself.
+        content << "#include \"api/dataflow/mesh_socket_binding_token.h\"\n";
     }
 
     // Included unconditionally for the `get_token_if_present()` helper of the fabric namespace. The kernel includes the
@@ -550,13 +577,8 @@ void write_kernel_bindings_generated_header(const string& out_dir, const JitBuil
 
     content << "}  // namespace scratch\n";
 
-    if (!global_sem_entries.empty()) {
-        content << "namespace global_sem {\n";
-        for (const auto& entry : global_sem_entries) {
-            content << "constexpr GlobalSemaphoreBindingToken " << entry.name << "{" << entry.addr_crta_word << "u};\n";
-        }
-        content << "}  // namespace global_sem\n";
-    }
+    emit_crta_word_binding_tokens(content, "global_sem", "GlobalSemaphoreBindingToken", global_sem_entries);
+    emit_crta_word_binding_tokens(content, "mesh_socket", "MeshSocketBindingToken", mesh_socket_entries);
 
     content << "namespace fabric {\n";
     for (const auto& entry : fabric_connection_entries) {

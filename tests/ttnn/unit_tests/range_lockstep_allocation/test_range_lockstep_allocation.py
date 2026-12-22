@@ -215,3 +215,18 @@ def test_range_lockstep_round_trip(hybrid_mesh_device):
     )
     result = ttnn.to_torch(ttnn.from_device(tensor), mesh_composer=ttnn.ConcatMeshToTensor(hybrid_mesh_device, dim=0))
     assert torch.equal(data, result), "round-trip data mismatch"
+
+
+@requires_hybrid_allocator
+def test_row_major_view_keeps_range_lockstep(hybrid_mesh_device):
+    """A ROW_MAJOR view that changes the last dimension rebuilds the shard spec, and must keep the flag with it."""
+    tensor = _allocate(hybrid_mesh_device, HOGGED_CORE, 64, range_lockstep=True)
+    viewed = ttnn.experimental.view(tensor, [2, 32])
+
+    # The view shares the source's buffer, so is_range_lockstep_allocated() would pass either way. The config carries
+    # the flag the view hands on to ops that allocate from it, and equality compares the flag.
+    expected = ttnn.MemoryConfig(
+        ttnn.TensorMemoryLayout.HEIGHT_SHARDED, ttnn.BufferType.L1, viewed.memory_config().shard_spec
+    )
+    expected.experimental_set_range_lockstep_allocation(True)
+    assert viewed.memory_config() == expected

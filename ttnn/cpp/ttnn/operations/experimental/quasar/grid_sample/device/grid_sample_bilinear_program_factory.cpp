@@ -19,6 +19,8 @@
 
 namespace ttnn::prim::qsr {
 
+using operations::pool::get_aligned_stick_size;
+
 using namespace tt::tt_metal;
 
 namespace {

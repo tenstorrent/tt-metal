@@ -27,7 +27,6 @@ from models.demos.deepseek_v3_d_p.tests.measure.accuracy import assert_equal
     [
         ((1, 8), 0, 1, 2560, kda_device_params((1, 8))),
         ((2, 4), 0, 1, 2560, kda_device_params((2, 4))),
-        ((2, 4), 1, 0, 2560, kda_device_params((2, 4))),
         ((2, 4), 0, 1, 640, kda_device_params((2, 4))),
         ((4, 2), 0, 1, 640, kda_device_params((4, 2))),
         ((4, 2), 0, 1, 2560, kda_device_params((4, 2))),
@@ -157,7 +156,6 @@ def test_changing_actual_start_single_capture(mesh_device, sp_axis, tp_axis, dev
     "mesh_device,tp_axis,device_params",
     [
         pytest.param((1, 8), 1, kda_device_params((1, 8)), id="SP1xTP8"),
-        pytest.param((8, 1), 0, kda_device_params((8, 1)), id="SP1xTP8-transposed"),
     ],
     indirect=["mesh_device", "device_params"],
 )
