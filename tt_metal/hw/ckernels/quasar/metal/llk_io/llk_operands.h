@@ -6,6 +6,8 @@
 #include <cstdint>
 
 #include "ckernel_trisc_common.h"
+#include "cmath_common.h"
+#include "llk_defs.h"
 #include "tensix_types.h"
 #include "tensor_shape.h"
 
@@ -36,6 +38,44 @@ constexpr bool operand_fits_unpack_to_dest(const std::uint32_t operand_id) {
     const bool is_32bit = (fmt == DataFormat::Float32) || (fmt == DataFormat::Int32);
     const bool is_8bit_int = (fmt == DataFormat::Int8) || (fmt == DataFormat::UInt8);
     return (!is_broadcast && is_8bit_int) || (is_32bit == DST_ACCUM_MODE);
+}
+
+// Kernel-wide, compile-time half of the Column gate: a Float16, Tf32 or Float32 entry in the descriptor table, which gives Column more
+// than one fidelity phase; a kernel without one compiles the base init code.
+constexpr bool kernel_table_has_low_mantissa() {
+    for (std::uint32_t i = 0; i < sizeof(unpack_dst_format) / sizeof(unpack_dst_format[0]); i++) {
+        if (ckernel::math::has_low_mantissa(static_cast<DataFormat>(unpack_dst_format[i]))) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * @brief The TILE_BANK of a reduce, the single compile-time decision llk_unpack_AB_reduce_init and llk_math_reduce_init
+ * both take: Row SUM/AVG, and Column SUM/AVG when col_tile_bank is set (only reduce_init asks, for both threads) and the
+ * kernel's descriptor table holds a low-mantissa format.
+ *
+ * Keyed on the kernel-wide DST_ACCUM_MODE and MATH_FIDELITY on purpose: the unpack thread has no Dest-width or fidelity
+ * parameter, and the dvalid handshake (one data valid per tile, or one per face) only holds while both threads
+ * read the same values. Do not replace either call by the EN_32BIT_DEST / math_fidelity template parameters of
+ * llk_math_reduce_init.
+ */
+template <ckernel::PoolType pool_type, ckernel::ReduceDim reduce_dim, bool col_tile_bank = false>
+constexpr bool reduce_tile_bank() {
+    return ckernel::trisc::reduce_row_tile_bank<pool_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>() ||
+           (col_tile_bank && kernel_table_has_low_mantissa() &&
+            ckernel::trisc::reduce_col_tile_bank<pool_type, reduce_dim, DST_ACCUM_MODE, MATH_FIDELITY>());
+}
+
+// Run-time half for Column when reduce_tile_bank() holds: the SrcA (data) and SrcB (scaler) formats of the two operands run more than one
+// fidelity phase at MATH_FIDELITY; one-phase formats keep one bank per face. Both llk_api inits call it with the same operands. The LLK
+// inits add the tile shape and MxFp4_2x rule (reduce_row_tile_bank_tile) on each thread.
+inline bool reduce_col_multi_phase(const std::uint32_t operandA_id, const std::uint32_t operandB_id) {
+    return ckernel::math::math_fidelity_schedule<MATH_FIDELITY>(
+               static_cast<DataFormat>(unpack_dst_format[operandA_id]),
+               static_cast<DataFormat>(unpack_dst_format[operandB_id]))
+               .phase_count > 1;
 }
 
 inline const std::uint32_t get_operand_num_faces(const std::uint32_t operand_id) {

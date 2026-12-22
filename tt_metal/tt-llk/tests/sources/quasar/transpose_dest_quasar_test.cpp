@@ -58,8 +58,8 @@ void run_kernel(RUNTIME_PARAMETERS params)
             }
         }
 
-        // compute_kernel_hw_startup configures both unpackers; the 32-bit forms run transpose_init / copy_init once,
-        // the 16-bit form re-runs copy_init per DEST section.
+        // compute_kernel_hw_startup configures both unpackers; the 32-bit forms run transpose_init / copy_init once
+        // (per DEST section when TRANSPOSE_REINIT is not NONE), the 16-bit form re-runs copy_init per DEST section.
         _llk_unpack_configure_binary_<p_unpacr::UNP_A, p_unpacr::UNP_B>(
             static_cast<DataFormat>(formats.unpack_A_dst), static_cast<DataFormat>(formats.unpack_A_dst));
         if constexpr (unpack_to_dest)
@@ -107,9 +107,29 @@ void run_kernel(RUNTIME_PARAMETERS params)
                         (PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::UNPACK_ISOLATE))
                     {
                         // transpose_tile: one DEST loan per tile, holding that tile's unpack and dummy SrcB valid.
-                        if constexpr (TRANSPOSE_REINIT != 0)
+                        if constexpr (TRANSPOSE_REINIT != TRANSPOSE_REINIT_NONE)
                         {
                             // transpose_init per DEST section (convert_to_hwc.cpp): its unpack half.
+                            if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_FORMAT_SWITCH)
+                            {
+                                // transpose_init of an operand in the other 32-bit format (moe_gate_common_compute.hpp: Float32, then UInt32
+                                // operand in one section): only its init runs, no tile of it is transposed.
+                                const std::uint32_t other_src_format = (formats.unpack_A_src == static_cast<std::uint32_t>(DataFormat::Float32))
+                                                                           ? static_cast<std::uint32_t>(DataFormat::Int32)
+                                                                           : static_cast<std::uint32_t>(DataFormat::Float32);
+                                ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, other_src_format);
+                                _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
+                            }
+                            if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_AFTER_FOREIGN_INIT)
+                            {
+                                if ((loop * num_blocks + block) & 1)
+                                {
+                                    // Another op's unpack init: a transposing UNP_A unary, which the to-dest init below must undo.
+                                    ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, formats.unpack_A_src);
+                                    _llk_unpack_unary_operand_init_<p_unpacr::UNP_A, true /*transpose*/, is_fp32_dest_acc_en>(
+                                        bfd_unpack, ckernel::DEFAULT_TENSOR_SHAPE, 1 /*num_tiles*/);
+                                }
+                            }
                             ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_UNP0>(tensor_shape_A, l1_addr_16B, formats.unpack_A_src);
                             _llk_unpack_unary_operand_to_dest_init_(bfd_unpack);
                         }
@@ -123,14 +143,18 @@ void run_kernel(RUNTIME_PARAMETERS params)
                     }
                     else if constexpr (unpack_to_dest)
                     {
+                        // One loan per block; the dummy SrcB valids are posted after it, in the loop below.
                         _llk_tile_regs_borrow_<DstClient::MATH, DstClient::UNPACK>();
-                        for (std::uint32_t i = 0; i < tiles_in_block; ++i)
+                        if constexpr (TRANSPOSE_BLOCK)
                         {
-                            _llk_unpack_unary_operand_to_dest_tile_(block * tiles_in_block + i /*l1_tile_idx*/, i /*dst_tile_idx*/);
-                            // transpose_tile posts each tile's dummy SrcB valid in the loan; transpose_block and L1_TO_L1 post them after it.
-                            if constexpr (MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK && PERF_RUN_TYPE != PerfRunType::L1_TO_L1)
+                            // transpose_block: one block unpack, as llk_unpack_A_block issues it.
+                            _llk_unpack_unary_operand_to_dest_block_(block * tiles_in_block /*l1_tile_idx*/, 0 /*dst_tile_idx*/, tiles_in_block);
+                        }
+                        else
+                        {
+                            for (std::uint32_t i = 0; i < tiles_in_block; ++i)
                             {
-                                _llk_unpack_set_srcB_dummy_valid_();
+                                _llk_unpack_unary_operand_to_dest_tile_(block * tiles_in_block + i /*l1_tile_idx*/, i /*dst_tile_idx*/);
                             }
                         }
                         _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
@@ -175,7 +199,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
 
 using namespace ckernel;
 
-static_assert(TRANSPOSE_REINIT <= 2 && (TRANSPOSE_REINIT == 0 || (unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK)), "TRANSPOSE_REINIT models transpose_tile on 32-bit Dest");
+static_assert(
+    TRANSPOSE_REINIT <= TRANSPOSE_REINIT_FORMAT_SWITCH &&
+        (TRANSPOSE_REINIT == TRANSPOSE_REINIT_NONE || (unpack_to_dest && MATH_TRANSPOSE_FACES && !TRANSPOSE_BLOCK)),
+    "TRANSPOSE_REINIT models transpose_tile on 32-bit Dest");
 
 template <bool sync_dest>
 inline void run_datacopy_transpose_loop(
@@ -214,21 +241,36 @@ inline void run_datacopy_transpose_loop(
                 }
                 _llk_tile_regs_return_<DstClient::MATH, DstClient::UNPACK>();
             }
-            // transpose_tile (32-bit, faces on) inits once in INIT; topk_large_indices and copy + transpose_dest re-init per section.
+
+            // transpose_tile (32-bit, faces on) inits once in INIT, or per section when TRANSPOSE_REINIT is not NONE;
+            // topk_large_indices and copy + transpose_dest re-init per section.
             if constexpr (!(unpack_to_dest && MATH_TRANSPOSE_FACES))
             {
                 // Int32/Float32 transpose dest requires non-default SrcA/SrcB format settings
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
                 _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
             }
-            else if constexpr (TRANSPOSE_REINIT != 0)
+            else if constexpr (TRANSPOSE_REINIT != TRANSPOSE_REINIT_NONE)
             {
-                // transpose_init per DEST section (convert_to_hwc.cpp); mode 2 first runs another op's ALU init on odd sections.
-                if constexpr (TRANSPOSE_REINIT == 2)
+                // transpose_init per DEST section (convert_to_hwc.cpp); AFTER_FOREIGN_INIT first runs another op's init on odd sections,
+                // FORMAT_SWITCH first runs transpose_init for an operand in the other 32-bit format in every section.
+                if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_FORMAT_SWITCH)
                 {
-                    if (block & 1)
+                    const DataFormat other_format = (math_format == DataFormat::Int32) ? DataFormat::Float32 : DataFormat::Int32;
+                    // transpose_init of the other operand: no datacopy init either, only transpose_dest_init.
+                    _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(other_format, other_format);
+                    _llk_math_transpose_dest_init_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+                }
+                if constexpr (TRANSPOSE_REINIT == TRANSPOSE_REINIT_AFTER_FOREIGN_INIT)
+                {
+                    if ((loop * num_blocks + block) & 1)
                     {
-                        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
+                        // Another op's init: a datacopy ALU config for another format pair, plus its A2D MOP and address modes,
+                        // all of which transpose_init must replace.
+                        const DataFormat foreign_format = (math_format == DataFormat::Float16_b) ? DataFormat::Float16 : DataFormat::Float16_b;
+                        _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(foreign_format, foreign_format);
+                        _llk_math_eltwise_unary_datacopy_init_<DATA_COPY_TYPE, is_fp32_dest_acc_en>(
+                            num_faces * face_r_dim /*num_rows_per_matrix*/, 1 /*num_matrices*/);
                     }
                 }
                 // No datacopy init for an operand that fits unpack-to-dest: transpose_dest_init sets the ALU config.
@@ -294,12 +336,16 @@ void run_kernel(RUNTIME_PARAMETERS params)
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
         if constexpr (unpack_to_dest)
         {
-            // copy_init's datacopy ALU config; transpose_init skips it, and after srcAB_hw_configure it is a no-op here.
-            _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
             if constexpr (MATH_TRANSPOSE_FACES)
             {
+                // transpose_init runs no datacopy init for an operand that fits unpack-to-dest.
                 _configure_alu_cfg_<AluCfgType::MOV_OPS_EXPLICIT_FORMAT, is_fp32_dest_acc_en>(math_format, math_format);
                 _llk_math_transpose_dest_init_cfg_<MATH_TRANSPOSE_FACES, is_fp32_dest_acc_en>();
+            }
+            else
+            {
+                // copy_init's datacopy ALU config.
+                _configure_alu_cfg_<AluCfgType::DEFAULT, is_fp32_dest_acc_en>(math_format, math_format);
             }
         }
         PROFILER_SYNC();
