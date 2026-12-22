@@ -114,7 +114,7 @@ class TTPairformerBlock(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         single_dtype: Optional[ttnn.DataType] = None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -301,7 +301,7 @@ class TTPairMixerBlock(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         single_dtype: Optional[ttnn.DataType] = None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -437,7 +437,7 @@ class TTPairformerWidthAdapter(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -502,7 +502,7 @@ class TTPairformerStack(Module):
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
         single_dtype: Optional[ttnn.DataType] = None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)

@@ -159,7 +159,7 @@ class AttentionPairBiasOp:
         # Output AdaLN-Zero gate (when has_s=True)
         w_a_last: Optional[ttnn.Tensor] = None,
         b_a_last: Optional[ttnn.Tensor] = None,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         self.has_s = has_s
         self.c_a = c_a

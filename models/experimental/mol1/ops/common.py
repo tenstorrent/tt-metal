@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 import torch
@@ -14,6 +15,16 @@ import torch
 import ttnn
 
 TILE_SIZE = 32
+
+
+def default_bf16_high_precision() -> bool:
+    """Return whether BF16 trunk ops should force HiFi4 (gated by ``MOL1_BF16_HIFI4=1``).
+
+    Defaults to ``False`` (standard lossless BF16 ``HiFi2`` + ``fp32_dest_acc_en=True`` +
+    ``packer_l1_acc=True`` + ``math_approx_mode=False``). FP32 ops, LayerNorm, and Softmax
+    always remain ``HiFi4`` regardless of this setting.
+    """
+    return os.environ.get("MOL1_BF16_HIFI4", "0").strip().lower() in ("1", "true", "yes")
 
 
 def round_up_tile(n: int, align: int = TILE_SIZE) -> int:
@@ -25,18 +36,19 @@ def get_compute_kernel_config(
     device,
     dtype: ttnn.DataType,
     *,
-    high_precision: bool = False,
+    high_precision: Optional[bool] = None,
     packer_l1_acc: bool = True,
 ):
     """Return standard Mol-1 compute kernel config for ``dtype``.
 
     Lossless spec rules:
-    - BF16: HiFi2 + fp32_dest_acc_en=True + math_approx_mode=False
-    - FP32 (or high_precision=True): HiFi4 + fp32_dest_acc_en=True + math_approx_mode=False
+    - BF16: HiFi2 + fp32_dest_acc_en=True + math_approx_mode=False (HiFi4 if ``MOL1_BF16_HIFI4=1`` or ``high_precision=True``)
+    - FP32: HiFi4 + fp32_dest_acc_en=True + math_approx_mode=False
     """
+    use_hifi4 = default_bf16_high_precision() if high_precision is None else bool(high_precision)
     fidelity = (
         ttnn.MathFidelity.HiFi4
-        if (dtype == ttnn.float32 or high_precision)
+        if (dtype == ttnn.float32 or use_hifi4)
         else ttnn.MathFidelity.HiFi2
     )
     return ttnn.init_device_compute_kernel_config(

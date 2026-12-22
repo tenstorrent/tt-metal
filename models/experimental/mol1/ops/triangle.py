@@ -85,7 +85,7 @@ class TriangleMultiplicationOp:
         ln_out_bias: Optional[ttnn.Tensor] = None,
         w_z: ttnn.Tensor,
         w_g: ttnn.Tensor,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         self.c_z = c_z
         self.c_hidden = c_hidden
@@ -383,7 +383,7 @@ class TriangleAttentionOp:
         w_g: Optional[ttnn.Tensor],
         w_o: ttnn.Tensor,
         default_fp32_chunk_size: int = 32,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         self.c_in = c_in
         self.c_hidden = c_hidden

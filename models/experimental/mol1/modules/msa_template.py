@@ -81,7 +81,7 @@ class TTMSAStack(Module):
         transition_msa_chunk_size: int = 256,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -215,7 +215,7 @@ class TTMSABlock(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -313,7 +313,7 @@ class TTMSAModule(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
@@ -509,7 +509,7 @@ class TTTemplateEmbedder(Module):
         *,
         mesh_device: ttnn.MeshDevice,
         dtype: ttnn.DataType = ttnn.bfloat16,
-        high_precision: bool = True,
+        high_precision: Optional[bool] = None,
     ) -> None:
         super().__init__()
         ensure_mesh_device(mesh_device)
