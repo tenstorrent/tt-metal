@@ -143,7 +143,6 @@ def _edit_spatial_buckets(resolutions: Sequence[tuple[int, int]], max_images: in
     return tuple(-(-tokens * (k + 1) // 128) * 128 for k in range(1, max_images + 1))
 
 
-# Qwen-Image's pipeline config per chip type and mesh shape, every key on every row.
 _PRESETS_WH: dict[tuple[int, ...], dict] = {
     (2, 4): dict(
         cfg=(1, 0),
@@ -164,8 +163,6 @@ _PRESETS_WH: dict[tuple[int, ...], dict] = {
         encoder_fsdp=(4, 0),
         num_links=4,
         topology=ttnn.Topology.Linear,
-        resolutions=None,
-        offload_vision_tower=False,
     ),
 }
 
@@ -178,8 +175,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         encoder_fsdp=None,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        resolutions=None,
-        offload_vision_tower=False,
     ),
     (2, 4): dict(
         cfg=(2, 0),
@@ -189,8 +184,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         encoder_fsdp=None,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        resolutions=None,
-        offload_vision_tower=False,
     ),
     (4, 8): dict(
         cfg=(2, 1),
@@ -200,8 +193,6 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         encoder_fsdp=None,
         num_links=2,
         topology=ttnn.Topology.Linear,
-        resolutions=None,
-        offload_vision_tower=False,
     ),
 }
 
@@ -247,18 +238,17 @@ class QwenImagePipelineConfig:
     def default(
         cls,
         *,
-        cfg: tuple[int, int],
-        sp: tuple[int, int],
-        tp: tuple[int, int],
-        encoder_tp: tuple[int, int],
-        encoder_fsdp: tuple[int, int] | None,
-        num_links: int,
-        topology: ttnn.Topology,
+        mesh_shape: ttnn.MeshShape,
+        topology: ttnn.Topology = ttnn.Topology.Linear,
+        num_links: int | None = None,
+        dit_parallel_config: DiTParallelConfig | None = None,
+        encoder_parallel_config: EncoderParallelConfig | None = None,
+        vae_parallel_config: VaeHWParallelConfig | None = None,
         use_torch_text_encoder: bool = False,
         use_torch_vae_decoder: bool = False,
         use_torch_vae_encoder: bool = False,
-        offload_text_encoder: bool = False,
-        offload_vision_tower: bool = False,
+        offload_text_encoder: bool | None = None,
+        offload_vision_tower: bool | None = None,
         resolutions: Sequence[tuple[int, int]] | None = None,
         spatial_sequence_length_buckets: Sequence[int] | None = None,
         cfg_enabled: bool = True,
@@ -267,16 +257,28 @@ class QwenImagePipelineConfig:
         dbcache: DBCacheConfig | None = None,
         checkpoint_name: str = _DEFAULT_CHECKPOINT,
     ) -> QwenImagePipelineConfig:
-        """The config for a mesh shape's settings (`QwenImagePipeline.get_pipeline_config`).
+        """The preset for ``mesh_shape``.
 
         Resolutions, buckets and ``max_images`` default to the ones of the checkpoint's kind:
         text-to-image, Qwen-Image-Edit, or Edit-2509 and 2511.
         """
+        preset_dict = _PRESETS_BH if ttnn.device.is_blackhole() else _PRESETS_WH
+        preset = preset_dict.get(tuple(mesh_shape), {})
         mode = _mode(checkpoint_name)
-        dit_parallel_config = DiTParallelConfig.from_tuples(cfg=cfg, sp=sp, tp=tp)
+
+        if dit_parallel_config is None:
+            dit_parallel_config = DiTParallelConfig.from_tuples(cfg=preset["cfg"], sp=preset["sp"], tp=preset["tp"])
+
+        if encoder_parallel_config is None:
+            encoder_parallel_config = EncoderParallelConfig.from_tuples(
+                tp=preset["encoder_tp"], sp=None, fsdp=preset["encoder_fsdp"]
+            )
+
+        if vae_parallel_config is None:
+            vae_parallel_config = VaeHWParallelConfig.from_axes(submesh_shape(dit_parallel_config), h_axis=1, w_axis=0)
 
         if resolutions is None:
-            resolutions = mode.resolutions
+            resolutions = preset.get("resolutions", mode.resolutions)
 
         if max_images is None:
             max_images = mode.max_images
@@ -293,13 +295,17 @@ class QwenImagePipelineConfig:
             )
         if sequence_length_buckets is None:
             sequence_length_buckets = mode.sequence_length_buckets
+        if offload_text_encoder is None:
+            offload_text_encoder = max_images > 0 and preset.get("edit_offload_text_encoder", False)
+        if offload_vision_tower is None:
+            offload_vision_tower = preset.get("offload_vision_tower", False)
 
         return cls(
             topology=topology,
-            num_links=num_links,
+            num_links=num_links if num_links is not None else preset["num_links"],
             dit_parallel_config=dit_parallel_config,
-            encoder_parallel_config=EncoderParallelConfig.from_tuples(tp=encoder_tp, sp=None, fsdp=encoder_fsdp),
-            vae_parallel_config=VaeHWParallelConfig.from_axes(submesh_shape(dit_parallel_config), h_axis=1, w_axis=0),
+            encoder_parallel_config=encoder_parallel_config,
+            vae_parallel_config=vae_parallel_config,
             use_torch_text_encoder=use_torch_text_encoder,
             use_torch_vae_decoder=use_torch_vae_decoder,
             use_torch_vae_encoder=use_torch_vae_encoder,
@@ -407,9 +413,18 @@ class QwenImagePipeline(PipelineAPIMixin):
     ) -> QwenImagePipeline:
         if pipeline_config is None:
             pipeline_config = cls.get_pipeline_config(mesh_device.shape, edit=_mode(checkpoint_name).max_images > 0)
-        # `edit` only sizes the trace region in get_device_params.
         config = QwenImagePipelineConfig.default(
-            **{key: value for key, value in pipeline_config.items() if key != "edit"},
+            mesh_shape=mesh_device.shape,
+            topology=pipeline_config["topology"],
+            num_links=pipeline_config["num_links"],
+            dit_parallel_config=DiTParallelConfig.from_tuples(
+                cfg=pipeline_config["cfg"], sp=pipeline_config["sp"], tp=pipeline_config["tp"]
+            ),
+            encoder_parallel_config=EncoderParallelConfig.from_tuples(
+                tp=pipeline_config["encoder_tp"], sp=None, fsdp=pipeline_config["encoder_fsdp"]
+            ),
+            offload_vision_tower=pipeline_config.get("offload_vision_tower"),
+            resolutions=pipeline_config.get("resolutions"),
             cfg_enabled=cfg_enabled,
             dbcache=dbcache,
             checkpoint_name=checkpoint_name,
