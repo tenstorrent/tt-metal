@@ -1107,7 +1107,7 @@ AgPrice price_ag(
             p_ht = std::move(ps[nas + 1]);
         }
     }
-    // GCL15 (DESIGN.md 2.111): on QB2's 4-die ring (a collective plans under the fabric bit), with more activation rows
+    // GCL15 (DESIGN.md 2.112): on QB2's 4-die ring (a collective plans under the fabric bit), with more activation rows
     // per die than weight columns (S > N), an untransposed candidate whose in0 senders bind (its 2D price exposes in0
     // time: Terms::exp_in0 > 0) is not priced where a transposed plan exists (add_cand below). Untransposed, the in0
     // senders (column 0, NoC1, the bit's 1 KiB commands) take their west-door responses round each grid row westward and
@@ -1389,7 +1389,7 @@ AgPrice price_ag(
         return true;
     };
     auto add_cand = [&](const std::optional<Plan2D>& p, bool one) {
-        // GCL15 (DESIGN.md 2.111): an untransposed candidate whose in0 senders bind is not priced (tr_s above)
+        // GCL15 (DESIGN.md 2.112): an untransposed candidate whose in0 senders bind is not priced (tr_s above)
         const Plan2D* q = (p && !(tr_s && in0x(p))) ? &*p : nullptr;
         if (q != nullptr) {
             for (const auto& c : cands) {
