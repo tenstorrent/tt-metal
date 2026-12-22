@@ -761,7 +761,10 @@ TestResult mem_bench_host_mmio_write_dram(benchmark::State& state) {
     return results;
 }
 
-TestResult mem_bench_host_dma_write_dram(benchmark::State& state) { return host_write_dram(state, true, false); }
+// "readback" 1 reads every view back after the timed iterations and fails on any mismatch.
+TestResult mem_bench_host_dma_write_dram(benchmark::State& state) {
+    return host_write_dram(state, true, state.range(3) != 0);
+}
 
 // Control for the host write tests. Same devices and one thread for each device as "Host Writing Device DRAM", but each
 // thread copies "size" bytes into the hugepage of its device with copy_to_hugepage, and the time comes from
@@ -923,15 +926,18 @@ void register_full_benchmark_suite() {
             {4_KB, 8_KB, 16_KB, 32_KB},
             {1, 0},
         });
-    // Chunks at or above the 64 KiB DMA threshold go through PCIe DMA. No readback.
+    // Chunks at or above the 64 KiB DMA threshold go through PCIe DMA. The sweep has no readback. The one readback
+    // case checks the data written from a pinned source.
     ::benchmark::RegisterBenchmark("Host DMA Writing Device DRAM", mem_bench_host_dma_write_dram)
         ->Apply(global_bench_args)
-        ->ArgNames({"size", "page_size", "pinned"})
+        ->ArgNames({"size", "page_size", "pinned", "readback"})
         ->ArgsProduct({
             {1_GB},
             {64_KB, 128_KB, 256_KB, 512_KB, 1_MB, 2_MB, 4_MB, 8_MB},
             {0, 1},
-        });
+            {0},
+        })
+        ->Args({1_GB, 8_MB, 1, 1});
     // Control: host copy into the hugepage of each device. No device DRAM write.
     ::benchmark::RegisterBenchmark("Host Copy Hugepage Devices", mem_bench_host_copy_hugepage_devices)
         ->Apply(global_bench_args)
