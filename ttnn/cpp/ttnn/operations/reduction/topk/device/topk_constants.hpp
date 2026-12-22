@@ -4,6 +4,7 @@
 
 #pragma once
 
+#include <array>
 #include <cstdint>
 #include <limits>
 
@@ -20,6 +21,20 @@ constexpr uint32_t multi_core_min_width = 8192;
 // core count (measured ~4x on 32x2048 k=32, p150a).
 constexpr uint32_t multi_core_low_ht_min_width = 1024;
 constexpr uint32_t multi_core_low_ht_max_tile_rows = 2;
+
+// Wormhole: smallest pow2 width at which multi-core measured faster than single-core for up to
+// max_tile_rows tile rows (N150, bf16, k 8-64). More tile rows use multi_core_min_width.
+struct TileRowWidthGate {
+    uint32_t max_tile_rows;
+    uint32_t min_width;
+};
+constexpr std::array<TileRowWidthGate, 5> wormhole_multi_core_width_gates{{
+    {2, 128},
+    {4, 256},
+    {8, 1024},
+    {12, 2048},
+    {16, 4096},
+}};
 
 // The multi-core bitonic sort network addresses elements with 16-bit indices,
 // so the reduced dim must stay below 65535 (exclusive bound, uint16 max).

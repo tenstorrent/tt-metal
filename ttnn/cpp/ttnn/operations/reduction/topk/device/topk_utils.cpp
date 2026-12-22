@@ -28,16 +28,29 @@ namespace ttnn::prim {
  */
 uint32_t largest_power_of_two(uint32_t x) { return x == 0 ? 0 : (1U << (31 - __builtin_clz(x))); }
 
-bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k) {
+namespace {
+bool wormhole_width_gate(uint32_t reduced_width, uint32_t num_tile_rows) {
+    for (const auto& gate : constants::wormhole_multi_core_width_gates) {
+        if (num_tile_rows <= gate.max_tile_rows) {
+            return reduced_width >= gate.min_width;
+        }
+    }
+    return reduced_width >= constants::multi_core_min_width;
+}
+}  // namespace
+
+bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k, tt::ARCH arch) {
     // Requirement #1: enough width for parallel execution to pay off. The single-core
     // factory parallelizes across tile ROWS, so when the input has at most
     // multi_core_low_ht_max_tile_rows tile rows most of the grid idles and the
     // column-split multi-core path wins from multi_core_low_ht_min_width up
     // (measured ~4x on 32x2048 k=32); wide-and-tall inputs keep the row-parallel
     // single-core path below multi_core_min_width.
-    const bool width_gate = (reduced_width >= constants::multi_core_min_width) ||
-                            (num_tile_rows <= constants::multi_core_low_ht_max_tile_rows &&
-                             reduced_width >= constants::multi_core_low_ht_min_width);
+    const bool width_gate = arch == tt::ARCH::WORMHOLE_B0
+                                ? wormhole_width_gate(reduced_width, num_tile_rows)
+                                : (reduced_width >= constants::multi_core_min_width) ||
+                                      (num_tile_rows <= constants::multi_core_low_ht_max_tile_rows &&
+                                       reduced_width >= constants::multi_core_low_ht_min_width);
     // Requirement #2: the multi-core bitonic sort network addresses elements with
     // 16-bit indices (the OUTPUT index tensor may still be 16- or 32-bit), and the
     // network requires a power-of-two width.
@@ -128,11 +141,9 @@ std::optional<TopKCoreConfig> find_topk_core_config_impl(
     // Constants fitted on p150a silicon (4 configs across 8192/32768-wide k=64 cells,
     // <0.5% residual): a local tile costs ~3.5x a final tile — locals run full
     // 64-element sorts per tile while the final core runs merge/rebuild pair-ops.
-    // Wormhole impact: this selection logic is arch-neutral and changes nothing
-    // Wormhole-specific — the low-tile-row eligibility gate applies identically
-    // there, and the start-split clamp above only binds at the eligibility floor
-    // (a zero split needs lp2(max_cores) > width-in-tiles; Wormhole grids top out
-    // at lp2(max_cores) = 32, so W=1024's 32 tiles never truncate to zero there).
+    // Wormhole impact: this selection logic is arch-neutral; the start-split clamp
+    // above only binds at the eligibility floor (a zero split needs lp2(max_cores) >
+    // width-in-tiles; Wormhole grids top out at lp2(max_cores) = 32).
     constexpr uint32_t kLocalCostFactor = 7;
     constexpr uint32_t kFinalCostFactor = 2;
     std::optional<TopKCoreConfig> best_config = std::nullopt;
@@ -191,6 +202,7 @@ std::optional<TopKCoreConfig> find_topk_core_config_impl(
                            per_core_cost < l1_size &&     // Memory fits
                            num_cores > 1 &&               // Multi-core beneficial
                            split_size >= min_dim &&       // Hardware minimum met
+                           split_size > k &&              // A split of k or fewer values returns wrong values
                            contiguous_cores_available &&  // Can arrange cores
                            rem == 0;                      // Perfect division (no remainder)
         if (!valid) {

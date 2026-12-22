@@ -27,7 +27,8 @@ uint32_t largest_power_of_two(uint32_t x);
 // router in topk.cpp (the router passes a pinned num_tile_rows to disable the
 // Ht-aware relaxation — the composite measured faster on that cell); the
 // cost/grid check (verify_multi_core_cost) comes on top.
-bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k);
+// Wormhole uses its own width gate (constants::wormhole_multi_core_width_gates).
+bool topk_multicore_structurally_eligible(uint32_t reduced_width, uint32_t num_tile_rows, uint32_t k, tt::ARCH arch);
 
 struct TopKCoreConfig {
     uint16_t num_cores = 0;
