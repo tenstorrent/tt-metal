@@ -1,0 +1,40 @@
+name: "[tmp] codeowners vault debug"
+
+# Throwaway: shows the OIDC claims OSPO Vault sees and tries the codeowners role.
+# Delete with the branch aswinmcw/tmp-codeowners-vault-debug.
+on:
+  push:
+    branches: [aswinmcw/tmp-codeowners-vault-debug]
+
+permissions: {}
+
+jobs:
+  debug:
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Show OIDC claims (payload only, no token)
+        run: |
+          JWT=$(curl -sS -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+            "$ACTIONS_ID_TOKEN_REQUEST_URL&audience=https://vault-ospo.eng-svc.aws.tenstorrent.com" | jq -r .value)
+          P=$(echo "$JWT" | cut -d. -f2 | tr '_-' '/+')
+          while [ $(( ${#P} % 4 )) -ne 0 ]; do P="$P="; done
+          echo "$P" | base64 -d | jq '{sub, aud, event_name, ref, ref_type, repository, workflow_ref, job_workflow_ref, environment, actor}'
+
+      - name: Try codeowners role
+        id: vault
+        continue-on-error: true
+        uses: tenstorrent/.github/actions/vault-secrets@fe8df371bc63659c93009dfbde88e570ab501465 # main
+        with:
+          role: tenstorrent--tt-metal--codeowners
+          github-token: github/token/org-bot-token
+
+      - name: Result
+        if: always()
+        env:
+          OUTCOME: ${{ steps.vault.outcome }}
+          FAILED: ${{ steps.vault.outputs.failed-step }}
+          HAS_TOKEN: ${{ steps.vault.outputs.token != '' }}
+        run: echo "outcome=$OUTCOME failed-step=$FAILED got-token=$HAS_TOKEN"
