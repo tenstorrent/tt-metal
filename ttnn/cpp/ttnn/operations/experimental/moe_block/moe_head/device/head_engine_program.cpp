@@ -411,6 +411,13 @@ std::vector<KernelDescriptor> ChipProgram::engine(std::vector<CBDescriptor>& cbs
     const auto family_table = sizing.family_table();
     const auto logits_destinations = engine_destinations();
     const uint32_t engine_tiles = sizing.rows / 32;
+    // Each engine tile needs a destination. Each engine row can send one extra partial for a masked tile.
+    TT_FATAL(
+        logits_destinations.size() >= engine_tiles && logits_destinations.size() <= engine_tiles + engine_rows,
+        "moe_head: {} router destinations for {} engine tiles and {} engine rows",
+        logits_destinations.size(),
+        engine_tiles,
+        engine_rows);
     const bool trimmed = engine_tiles < logits_destinations.size();
     std::vector<std::pair<CoreCoord, Args>> row_args, column_args;
     for (uint32_t core_x = 0; core_x < engine_columns; ++core_x) {
