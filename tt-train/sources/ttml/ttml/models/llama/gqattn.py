@@ -22,6 +22,14 @@ from ttml.parallel import TPStrategy
 QKV_SEGMENTS = ("q", "k", "v")
 
 
+def qkv_segments(num_heads: int, num_kv_heads: int, head_dim: int) -> tuple[tuple[str, int], ...]:
+    """The fused QKV projection's named segments, ``(name, rows)`` in ``QKV_SEGMENTS`` order: ``num_heads`` query
+    heads, then ``num_kv_heads`` key and value heads, of ``head_dim`` rows each. The layer declares them, and the HF
+    loader and export spec cut the projection by them."""
+    heads = {"q": num_heads, "k": num_kv_heads, "v": num_kv_heads}
+    return tuple((name, heads[name] * head_dim) for name in QKV_SEGMENTS)
+
+
 class GroupedQueryAttention(AbstractModuleBase):
     """Grouped-query attention (GQA) with optional tensor-parallel linear layers.
 
@@ -79,8 +87,7 @@ class GroupedQueryAttention(AbstractModuleBase):
         # ttml.checkpointing re-shards it without knowing this order
         # (https://github.com/tenstorrent/tt-metal/issues/60900); ttml.distributed_checkpointing knows it from the
         # fused_segments declared on both paths below.
-        segment_rows = {"q": num_heads * head_dim, "k": num_groups * head_dim, "v": num_groups * head_dim}
-        qkv_segments = tuple((name, segment_rows[name]) for name in QKV_SEGMENTS)
+        segments = qkv_segments(num_heads, num_groups, head_dim)
         qkv_dim = (num_heads + 2 * num_groups) * head_dim  # == embedding_size + 2 * num_groups * head_dim
 
         # Head/group counts stored here are LOCAL (per-device) so that splitting
@@ -106,7 +113,7 @@ class GroupedQueryAttention(AbstractModuleBase):
                 gather_output=False,
                 sequence_parallel=sequence_parallel,
                 axis_name="tp",
-                fused_segments=qkv_segments,
+                fused_segments=segments,
             )
             self.out_linear = RowParallelLinear(
                 embedding_size,
@@ -123,7 +130,7 @@ class GroupedQueryAttention(AbstractModuleBase):
                 qkv_dim,
                 bias_linears,
                 bias_init=ttml.init.zeros(),
-                fused_segments=qkv_segments,
+                fused_segments=segments,
             )
             self.out_linear = LinearLayer(
                 embedding_size,

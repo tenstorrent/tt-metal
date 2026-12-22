@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 from .. import WeightTyingType
 from . import Llama, LlamaConfig, compute_swiglu_intermediate_size
-from .gqattn import QKV_SEGMENTS
+from .gqattn import qkv_segments
 from .transformer import GATE_UP_SEGMENTS
 
 # TTML stores a weight as 4-D (1, 1, out_features, in_features).
@@ -224,6 +224,17 @@ def _load_plan(
     )
 
 
+def _qkv_segments(config: LlamaConfig) -> tuple[tuple[str, int], ...]:
+    """The fused QKV projection's named segments, as GroupedQueryAttention declares them for *config*."""
+    head_dim = config.hidden_size // config.num_attention_heads
+    return qkv_segments(config.num_attention_heads, config.num_key_value_heads, head_dim)
+
+
+def _rotated_heads(config: LlamaConfig) -> dict[str, int]:
+    """The heads of each segment RoPE rotates, whose rows HF stores permuted: q's and k's; v is not rotated."""
+    return {"q": config.num_attention_heads, "k": config.num_key_value_heads}
+
+
 def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
     """The whole HF -> TTML mapping for a Llama built from *config*."""
     embedding_shape = (config.vocab_size, config.hidden_size)
@@ -236,17 +247,14 @@ def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
     yield _Rule("Llama/ln_fc/gamma", ("norm.weight",))
 
     # As the model sizes them: GroupedQueryAttention and LlamaMLP.
-    head_dim = config.hidden_size // config.num_attention_heads
-    q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
+    qkv = _qkv_segments(config)
     intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(config.hidden_size)
-
-    rotated_heads = {"q": config.num_attention_heads, "k": config.num_key_value_heads}  # V is not rotated
-    qkv_rows = {"q": q_rows, "k": kv_rows, "v": kv_rows}
+    rotated_heads = _rotated_heads(config)
 
     def rope_unpermute(*blocks: np.ndarray) -> list[np.ndarray]:
         return [
             unpermute_proj_rows(block, rotated_heads[name]) if name in rotated_heads else block
-            for name, block in zip(QKV_SEGMENTS, blocks)
+            for (name, _), block in zip(qkv, blocks)
         ]
 
     for layer in range(config.num_hidden_layers):
@@ -256,9 +264,9 @@ def _rules(config: LlamaConfig, parameter_names: set[str]) -> Iterator[_Rule]:
         # Blocks in the order the layer declares its segments, the order heads_creation reads them in.
         yield _Rule(
             f"{param}/attention/qkv_linear/weight",
-            tuple(f"{hf}.self_attn.{p}_proj.weight" for p in QKV_SEGMENTS),
+            tuple(f"{hf}.self_attn.{p}_proj.weight" for p, _ in qkv),
             transform=rope_unpermute,
-            block_rows=tuple(qkv_rows[p] for p in QKV_SEGMENTS),
+            block_rows=tuple(rows for _, rows in qkv),
         )
         yield _Rule(f"{param}/attention/out_linear/weight", (f"{hf}.self_attn.o_proj.weight",))
         # Blocks in the order the layer declares its segments, the order swiglu_packed reads them in.
@@ -455,12 +463,10 @@ def _build_hf_spec(
         rules.append(WeightRule.one_to_one(f"{resolved_root}/fc/weight", "lm_head.weight", embedding_shape))
     rules.append(WeightRule.one_to_one(f"{resolved_root}/ln_fc/gamma", "model.norm.weight", (hidden,)))
 
-    head_dim = hidden // config.num_attention_heads
-    q_rows, kv_rows = config.num_attention_heads * head_dim, config.num_key_value_heads * head_dim
+    qkv = _qkv_segments(config)
+    q_rows = dict(qkv)["q"]
     intermediate_size = config.intermediate_size or compute_swiglu_intermediate_size(hidden)
-    qkv_rows = {"q": q_rows, "k": kv_rows, "v": kv_rows}
-    # V is not rotated.
-    rope = {"q": RopePermute(config.num_attention_heads), "k": RopePermute(config.num_key_value_heads)}
+    rope = {name: RopePermute(heads) for name, heads in _rotated_heads(config).items()}
 
     for layer in range(config.num_hidden_layers):
         param, hf = f"{resolved_root}/blocks/{layer}", f"model.layers.{layer}"
@@ -475,10 +481,10 @@ def _build_hf_spec(
                 tuple(
                     TensorRef(
                         f"{hf}.self_attn.{p}_proj.weight",
-                        (qkv_rows[p], hidden),
+                        (rows, hidden),
                         transforms=(rope[p],) if p in rope else (),
                     )
-                    for p in QKV_SEGMENTS
+                    for p, rows in qkv
                 ),
             )
         )
