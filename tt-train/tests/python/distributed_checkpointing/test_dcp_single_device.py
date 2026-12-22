@@ -19,7 +19,14 @@ import weakref
 import numpy as np
 import pytest
 import ttnn
-from dcp_shards import assert_every_key_differs, assert_same_shards, assert_some_differ, model_shards, optimizer_shards
+from dcp_shards import (
+    assert_every_key_differs,
+    assert_same_shards,
+    assert_shards_unchanged,
+    assert_some_differ,
+    model_shards,
+    optimizer_shards,
+)
 from tp_block import make_adamw, train_step
 
 import ttml
@@ -106,26 +113,22 @@ def test_a_fused_weight_loads_only_into_the_segments_it_was_saved_with(tmp_path,
 
     for order, declared in ((("v", "k"), r"\[v 64, k 64\] on dim [23]; the fused layout changed"), (None, "none")):
         other = _FusedKV(order)
-        before = model_shards(other.parameters())
-        with expect_error(
+        with assert_shards_unchanged(other.parameters()), expect_error(
             dcp.LayoutError,
             rf"kv_linear/(weight|bias): the checkpoint holds the fused segments \[k 64, v 64\] on dim [23], but the "
             rf"live model declares {declared}",
         ):
             dcp.load(path, model=other)
-        assert_same_shards(model_shards(other.parameters()), before, "nothing placed")
 
     undeclared_path = str(tmp_path / "undeclared")
     dcp.save(undeclared_path, model=_FusedKV(None))
     declared = _FusedKV(("k", "v"))
-    before = model_shards(declared.parameters())
-    with expect_error(
+    with assert_shards_unchanged(declared.parameters()), expect_error(
         dcp.LayoutError,
         r"kv_linear/(weight|bias): the live model declares the fused segments \[k 64, v 64\] on dim [23], but the "
         r"checkpoint records none",
     ):
         dcp.load(undeclared_path, model=declared)
-    assert_same_shards(model_shards(declared.parameters()), before, "nothing placed")
 
 
 def test_a_linear_layer_names_its_fused_segments_and_keeps_them_when_pickled(expect_error):
@@ -382,10 +385,10 @@ def test_strict_refuses_a_momentum_free_optimizer_lacking_saved_params(tmp_path,
     params = fresh.parameters()
     without_b = {name: p for name, p in params.items() if "/b/" not in name}
     assert len(without_b) == 1
-    before = model_shards(params)
-    with expect_error(dcp.CheckpointError, r"optimizer param group 0: the checkpoint's group holds params no rank's"):
+    with assert_shards_unchanged(params), expect_error(
+        dcp.CheckpointError, r"optimizer param group 0: the checkpoint's group holds params no rank's"
+    ):
         dcp.load(path, model=fresh, optimizer=ttml.optimizers.SGD(without_b, cfg))
-    assert_same_shards(model_shards(params), before, "nothing was placed")
     dcp.load(path, model=fresh, optimizer=ttml.optimizers.SGD(without_b, cfg), strict=False)
     assert_same_shards(model_shards(params), model_shards(model.parameters()))
 
@@ -414,15 +417,17 @@ def test_missing_file_or_bad_spec_is_refused_first(tmp_path, monkeypatch, expect
     path = str(tmp_path / "step_0000001")
     dcp.save(path, model=model)
     fresh = _Pair(DIM)
-    before = model_shards(fresh.parameters())
 
     monkeypatch.setattr(_load, "_same_spec", lambda restored, live: False)
-    with expect_error(dcp.CheckpointError, r"model/_Pair/\w/weight: the restored tensor .* does not match the live"):
+    with assert_shards_unchanged(fresh.parameters()), expect_error(
+        dcp.CheckpointError, r"model/_Pair/\w/weight: the restored tensor .* does not match the live"
+    ):
         dcp.load(path, model=fresh)
     monkeypatch.undo()
 
     (data,) = os.listdir(os.path.join(path, "data"))
     os.remove(os.path.join(path, "data", data))
-    with expect_error(dcp.CheckpointError, f"data file .*{data} listed in the index is missing"):
+    with assert_shards_unchanged(fresh.parameters()), expect_error(
+        dcp.CheckpointError, f"data file .*{data} listed in the index is missing"
+    ):
         dcp.load(path, model=fresh)
-    assert_same_shards(model_shards(fresh.parameters()), before, "nothing was placed")

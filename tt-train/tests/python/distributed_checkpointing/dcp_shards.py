@@ -11,6 +11,7 @@ several ranks, where the per-device tensors ``ttnn.get_device_tensors`` hands ou
 ``ttnn.to_torch`` refuses them.
 """
 
+import contextlib
 import itertools
 
 import numpy as np
@@ -98,6 +99,18 @@ def assert_same_shards(actual: dict, expected: dict, what: str = "shards") -> No
         assert len(actual[key]) == len(expected[key]), f"{what}: {key} has {len(actual[key])} shards"
         for device, (a, e) in enumerate(zip(actual[key], expected[key])):
             assert np.array_equal(a, e), f"{what}: {key} differs on device {device}"
+
+
+@contextlib.contextmanager
+def assert_shards_unchanged(params, coords=None, what: str = "nothing placed"):
+    """Around a load that must place nothing: the shards of ``params`` (as ``model_shards`` takes them) are the same
+    after the block as before it. The check runs whether or not an error leaves the block, so it holds nested outside
+    ``expect_error`` or inside it."""
+    before = model_shards(params, coords)
+    try:
+        yield
+    finally:
+        assert_same_shards(model_shards(params, coords), before, what)
 
 
 def assert_some_differ(actual: dict, expected: dict) -> None:

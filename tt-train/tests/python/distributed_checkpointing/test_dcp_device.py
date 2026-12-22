@@ -27,7 +27,15 @@ import pytest
 import torch
 import ttnn
 from dcp_oracle import MISREAD_RNG, WRONG_LENGTH_RNG, Loader, advance_generators, damage_stored_rng, host_draws
-from dcp_shards import NATIVE, assert_same_shards, assert_some_differ, model_shards, optimizer_shards, tensor_shards
+from dcp_shards import (
+    NATIVE,
+    assert_same_shards,
+    assert_shards_unchanged,
+    assert_some_differ,
+    model_shards,
+    optimizer_shards,
+    tensor_shards,
+)
 from tp_block import Stack, TPBlock, fresh_tp, gathered_fsdp_stack, make_adamw, train_step
 
 import ttml
@@ -412,10 +420,8 @@ def test_truncated_data_file_is_refused_first(tp_mesh, tmp_path, expect_error):
     os.truncate(victim, os.path.getsize(victim) - 1)
 
     model2, params2, opt2 = fresh_tp(DIM)
-    before = model_shards(params2)
-    with expect_error(dcp.IncompleteCheckpointError, "truncated or corrupt"):
+    with assert_shards_unchanged(params2), expect_error(dcp.IncompleteCheckpointError, "truncated or corrupt"):
         dcp.load(path, model=model2, optimizer=opt2)
-    assert_same_shards(model_shards(params2), before)
 
 
 class _OddRows(AbstractModuleBase):
@@ -483,14 +489,12 @@ def test_undeclared_fused_weight_needs_same_row_order(tp_mesh, tmp_path, expect_
 
     # Declaring the segments now would read TP2's per-shard rows as canonical ones: refused, nothing placed.
     declared = _Qkv(DIM, fused_segments=(("q", DIM), ("k", DIM // 2), ("v", DIM // 2)))
-    before = model_shards(declared.parameters())
-    with expect_error(
+    with assert_shards_unchanged(declared.parameters()), expect_error(
         dcp.LayoutError,
         r"qkv_linear/weight: its name suggests a fused projection .*\[1, 1, 2, 1\] per dim undescribed and the live "
         r"model \[1, 1, 1, 1\]",
     ):
         dcp.load(path, model=declared)
-    assert_same_shards(model_shards(declared.parameters()), before)
 
 
 def _ttml_draw():
@@ -518,10 +522,11 @@ def test_damaged_rng_state_changes_nothing(tp_mesh, tmp_path, damage, expect_err
     damage_stored_rng(path, MISREAD_RNG[damage])
 
     model2, params2, _ = fresh_tp(DIM)
-    before, generator = model_shards(params2), ctx.get_generator_state()
-    with expect_error(dcp.CheckpointError, "the stored RNG state is malformed .*pass rng=False to load"):
+    generator = ctx.get_generator_state()
+    with assert_shards_unchanged(params2), expect_error(
+        dcp.CheckpointError, "the stored RNG state is malformed .*pass rng=False to load"
+    ):
         dcp.load(path, model=model2, rng=True)
-    assert_same_shards(model_shards(params2), before)
     assert ctx.get_generator_state() == generator, "refused before any generator was set"
 
     loaded = dcp.load(path, model=model2, rng=False)
