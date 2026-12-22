@@ -1108,18 +1108,23 @@ AgPrice price_ag(
         }
     }
     // GCL15 (DESIGN.md 2.111): on QB2's 4-die ring (a collective plans under the fabric bit), with more activation rows
-    // per die than weight columns (S > N), the fused plan is transposed wherever a transposed plan exists. Untransposed,
-    // the in0 senders (column 0, NoC1, the bit's 1 KiB commands) take their west-door responses the whole way round each
-    // grid row westward (door (0, y) -> 16 .. 1) and multicast the in0 blocks the same way (H_WRONG): the NoC1 row links
-    // the fabric routers' DRAM writes (the gather's receive floor, NoC1 doors in grid rows) cross to reach the west
-    // doors. Transposed, in0 reads and multicasts run on NoC0 down the columns. Unpriced (the gather's link law has no in0
-    // term): QB2 302292 at HOST_FMAX 850, flux_o bf16 S 8192: untransposed 8x9 gather 295-342 cycles per packet (last
-    // arrival 898-931 us) against 247-288 (776-785 us) transposed 11x8 on the same dies; calls 998 / 864 us, priced
-    // 849.7 / 844.2. With S > N the in0 stream is the larger operand (in1 is K x N). Debug hook CCL_TRS=0: off (A / B)
+    // per die than weight columns (S > N), an untransposed candidate whose in0 senders bind (its 2D price exposes in0
+    // time: Terms::exp_in0 > 0) is not priced where a transposed plan exists (add_cand below). Untransposed, the in0
+    // senders (column 0, NoC1, the bit's 1 KiB commands) take their west-door responses round each grid row westward and
+    // multicast the in0 blocks the same way (H_WRONG): the NoC1 row links the fabric routers' DRAM writes (the gather's
+    // receive floor) cross. When that loop binds it keeps the links busy throughout and the gather slows; with slack
+    // (exp_in0 0) it does not. QB2 302292 (HOST_FMAX 850), flux_o bf16 S 8192, untransposed 8x9 (in0 exposed): gather
+    // 295-342 cycles per packet against 247-288 transposed on the same dies, call 998 / 864 us, priced 849.7 / 844.2;
+    // 302534 (1000 MHz): the untransposed plans without in0 exposure (wan_o S 2048 / 4096, q4_gdn_out bf8 S 4096) measured
+    // 1.7-7.6 % faster than transposed. Unpriced (the gather's link law has no in0 term). Transposed, in0 runs on NoC0
+    // down the columns. Debug hook CCL_TRS=0: off (A / B)
+    auto in0x = [](const std::optional<Plan2D>& p) {
+        return p && !p->chunks.empty() && !p->chunks[0].cfg.tr &&
+               std::any_of(p->chunks.begin(), p->chunks.end(), [](const cost2d::Chunk& c) { return c.terms.exp_in0 > 0.0; });
+    };
     const bool tr_s = tr_ok && p_tr && ring != nullptr && ring4(*ring) && !ring->galaxy && !ring->f2d && S > w.N &&
                       debug::get_or("CCL_TRS", "1") != "0";
-    // GCL5-FB (device checks): CCL_TR=2 prices the transposed plan only where one exists (the untransposed otherwise)
-    if (tr_ok && p_tr && (tr_s || debug::get_or("CCL_TR", "1") == "2")) {
+    if (tr_ok && p_tr && debug::get_or("CCL_TR", "1") == "2") {
         p_best = std::move(p_tr);
         p_tr.reset();
     }
@@ -1384,7 +1389,8 @@ AgPrice price_ag(
         return true;
     };
     auto add_cand = [&](const std::optional<Plan2D>& p, bool one) {
-        const Plan2D* q = p ? &*p : nullptr;
+        // GCL15 (DESIGN.md 2.111): an untransposed candidate whose in0 senders bind is not priced (tr_s above)
+        const Plan2D* q = (p && !(tr_s && in0x(p))) ? &*p : nullptr;
         if (q != nullptr) {
             for (const auto& c : cands) {
                 if (c.p != nullptr && same(*c.p, *q)) {
@@ -1396,7 +1402,7 @@ AgPrice price_ag(
         cands.push_back({q, one});
     };
     // (CCL_TR=2 / the untransposed fallback moved p_tr into p_best above: the head-ibw plans follow the same moves)
-    if (kfree && tr_ok && p_ht && (tr_s || debug::get_or("CCL_TR", "1") == "2")) {
+    if (kfree && tr_ok && p_ht && debug::get_or("CCL_TR", "1") == "2") {
         p_hb = std::move(p_ht);
         p_ht.reset();
     }
