@@ -699,7 +699,7 @@ def test_stage_gap(mesh_device, trace, monkeypatch, tmp_path):
                     want = reader.final_records(0, end - CHUNK, end)
                     data["samples"].extend(timeline.measure(runtime, marked, end))
                     # The final timed pair ends with a plain replay. Verify the marked output separately.
-                    marked[runtime._use_dispatch([end - CHUNK])][0].replay()
+                    timeline.replay(runtime, marked[runtime._use_dispatch([end - CHUNK])][0])
                     got = reader.final_records(0, end - CHUNK, end)
                     data["digests"][end] = [[k, want[k].hex(), got[k].hex()] for k in want]
                     dest.write_text(json.dumps(data, allow_nan=False) + "\n")

@@ -170,6 +170,15 @@ class Timeline:
         assert self.layer == 20 and trace.num_segments == runtime.traces[1, dispatch].num_segments
         return trace, self.labels[:-1]
 
+    @staticmethod
+    def replay(runtime, trace):
+        try:
+            trace.replay()
+        except BaseException:
+            runtime.mesh_device.clear_loaded_sub_device_manager()
+            runtime.overlap.ccl.reset_sparse_mla_overlap_semaphores()
+            raise
+
     def measure(self, runtime, marked_traces, end):
         # Full aligned chunks leave all preceding IDs and prior ring rows intact.
         # Reissue the same device inputs without advancing host state.
@@ -183,7 +192,7 @@ class Timeline:
                 replay = trace if marked else runtime.traces[1, dispatch]
                 ttnn.synchronize_device(mesh)
                 start = perf_counter_ns()
-                replay.replay()
+                self.replay(runtime, replay)
                 ms = (perf_counter_ns() - start) / 1e6
                 if pair:
                     row = dict(end=end, pair=pair, wall_ms=ms, mode="dispatch" if dispatch else "gather")
