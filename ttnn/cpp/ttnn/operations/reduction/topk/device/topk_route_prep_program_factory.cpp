@@ -2,7 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Program factory for topk_route_prep (fused untilize + lowest-finite-bf16 clamp).
+// Program factory for topk_route_prep (fused untilize + halve + lowest-finite-bf16 clamp).
 //
 // Work split (split_blocks_for_tilize-style, over blocks instead of single tiles):
 // the padded input is a grid of 32x32 tiles, total_tile_rows x width_tiles. Each
@@ -50,6 +50,8 @@ constexpr uint32_t max_block_width_tiles = 8;
 // -3.3895313892515355e38); widened to fp32 by appending 16 zero mantissa bits: 0xFF7F0000.
 // Must stay bit-identical to what run_topk_large_indices_route documents (topk.cpp) — the
 // routed pipeline's -inf index parity depends on the op's input being floored exactly here.
+// The kernel halves before the floor, so -inf (-> 0xFF7F) stays strictly below the lowest
+// finite value (-> -1.69e38).
 constexpr float lowest_finite_bf16 = -3.3895313892515355e38f;
 constexpr uint32_t clamp_bits = std::bit_cast<uint32_t>(lowest_finite_bf16);
 static_assert(clamp_bits == 0xFF7F0000u, "clamp constant must be the lowest finite bf16 widened to fp32");
@@ -194,7 +196,7 @@ ttnn::device_operation::ProgramArtifacts TopkRoutePrepProgramFactory::create_pro
         .hw_config = ttnn::create_reader_datamovement_config(/*disable_dfb_implicit_sync_for_all=*/true),
     };
 
-    // Compute: fused clamp + pack_untilize. CLAMP_BITS is the fp32 bit pattern documented above.
+    // Compute: fused halve + clamp + pack_untilize. CLAMP_BITS is the fp32 bit pattern documented above.
     // bf16 half-sync: DEST holds 8 tiles == max_block_width_tiles above.
     const KernelSpec compute{
         .unique_id = COMPUTE,

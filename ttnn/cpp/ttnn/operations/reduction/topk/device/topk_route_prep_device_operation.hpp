@@ -21,7 +21,7 @@
 //
 //   input:  TILE bf16 interleaved [..., R, W] (DRAM or L1)
 //   output: ROW_MAJOR bf16 interleaved, same logical shape, with every element
-//           floored at the lowest FINITE bf16 (bit pattern 0xFF7F,
+//           halved, then floored at the lowest FINITE bf16 (bit pattern 0xFF7F,
 //           -3.3895313892515355e38) — see the clamp-trick contract in topk.cpp.
 //
 // Not registered with nanobind; called only from the routing composite via the
@@ -87,7 +87,7 @@ struct TopkRoutePrepDeviceOperation {
 
 namespace ttnn::operations::reduction::topk {
 
-// C++-only entry point (no nanobind): fused untilize + lowest-finite-bf16 clamp.
+// C++-only entry point (no nanobind): fused untilize + halve + lowest-finite-bf16 clamp.
 // Lives in the ::topk namespace (next to the routing composite, its only caller);
 // ::reduction itself would collide with the op's topk_route_prep namespace above.
 Tensor topk_route_prep(const Tensor& input_tensor);
