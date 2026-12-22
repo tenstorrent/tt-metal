@@ -1168,3 +1168,16 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
 - Owner rules this session: perf only as an A/B on one node in one session (rev B vs rev C differ); the capacity
   page is not updated from rev B numbers; push only to model_bringup_work1; plain task names in reports.
 - 17:56 heartbeat: job 304904 running; run paused for the hand-off (no orchestrator, no chip held, by design); weight cache pull done (160 files, 5610 s, 570 GB); host RAM 464 GB available. Push of work1 blocked: the gh token lacks the workflow scope (GitHub refuses any new branch of this line over HTTPS); waiting for the owner.
+- 18:0x OWNER: take over dnijemcevic/model_bringup_work1 from b09u08 (top-k fix to measure, accuracy checks not run on
+  HEAD); work autonomously. Its push had failed (token scope), so the branch came by git bundle over my Slurm job on
+  b09u08 (read-only); b09u08 released (no chip held, only regenerated dashboards uncommitted there). Merged here:
+  abb62523b50 (supervision both sides; this node's KC.1 notes kept as OV-181..183, closed; history chunk 3-way merged).
+  NON-MODEL in the merge: tt-llk top-k wait (upstream 40d443f5bed1, byte-identical; reported by b09u08's session).
+- FRAMEWORK F380 (7e55c60a2c1): the resident runner watches tt_metal/tt-llk (DS41-614): an LLK edit restarts it.
+  Selftest test_resident 26 pass.
+- Queued TA.1 (perf A/B of the top-k fix, ab before: true, both sides here; gate: no-rebuild + 4x2k walls at 131072 /
+  262144 / 1024000; probe_no_gain: owner): runs after HT.1. Plan: run --until HT.1, then commit a revert of the header
+  (the 'before' side), waive the probe with TW.1's op table, resume; the agent re-applies upstream's change.
+  test-reviewer on TA.1's gate started. Note OV-184 (TW.1, HT.1): rev C node, cache local, no wcache wait.
+- 18:1x orchestrator resume --until HT.1 (tmux orch, BRINGUP_WEIGHT_CACHE_PUSH=off): goldens in sync, weight cache
+  local; TW.1 attempt 3 (model-level determinism, then its gate) -> HR.1 (accuracy on HEAD) -> HT.1. Watch armed.

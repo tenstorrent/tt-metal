@@ -5307,3 +5307,38 @@ tasks:
       lg_chunk_err_*: <= limit
   paths:
   - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HR.1_report.md
+- id: TA.1
+  title: 'OWNER 2026-12-22: the index top-k fix (upstream 40d443f5bed1''s DEST-bank wait in the tt-llk top-k split kernel): its serving cost, before / after on this node in one session'
+  step: perf
+  role: perf
+  device: true
+  precheck: false
+  deps:
+  - HT.1
+  probe_no_gain: owner
+  ab:
+    before: true
+  paths:
+  - tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h
+  - models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TA.1_report.md
+  brief:
+    details: 'OWNER 2026-12-22. The tree has the header WITHOUT the fix (the overseer reverted it before this task so the orchestrator measures ''before''). Apply exactly upstream 40d443f5bed1''s
+      change to tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h (git show 1737d867d7d -- that file: +3/-5, byte-identical to upstream), nothing
+      else. The header is JIT-compiled: no rebuild; the resident runner restarts on an LLK edit (F380). Do NOT run device measurements of your own: the orchestrator measures both sides
+      (the gate''s units). The probe is TW.1''s op-level table (results/TW.1_report.md: same bytes, op time within +-0.5 %); the overseer records it. Reach (TW.1, read from code): case
+      A, the ratio-2 index layers 2 / 8 / 14 on the plain top-k path, a packed 2048 segment at history 131072 (66560 keys) and 262144 (132096 keys); 1024000 takes the block path (control).
+      Write results/TA.1_report.md: the change, and the A/B table once the orchestrator has it is the owner''s. RULES: do not touch the MoE; never tt-smi -r; no fork or tt-llk test suites
+      on the 8x4.'
+    prior_work: TW.1 (results/TW.1_report.md), upstream 40d443f5bed1
+  gate:
+    cmd: NO_REBUILD_PACKED_STRICT=1 BRINGUP_CHUNK=8192 DS41_PACKED=on DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on
+      DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc
+      DS41_DECODER_SKIP=decode scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/test_no_rebuild.py && BRINGUP_CHUNK=8192 DS41_PACKED=on
+      DS41_PACKED_MOE=on DS41_PACKED_GATHER_HIDE=on DS41_PACKED_ATTN_ONECALL=on DS41_PACKED_HOST_FAST=on DS41_PACKED_LANE_BALANCE=on DS41_PACKED_LONG_HIDE=on DS41_PACKED_GLUED=on DS41_PACKED_GLUED_ONECALL=on
+      DS41_PACKED_GLUED_DYNAMIC=on DS41_POS_DYNAMIC=on DS41_ENGRAM_TABLE=resident BRINGUP_POS_TOKENS=agentic_cc DS41_DECODER_SKIP=decode LADDER_POS=131072,262144,1024000 LADDER_CASES=4x2k
+      scripts/run_safe_pytest.sh --run-all --no-precompile models/demos/deepseek_v41_flash_d_p/tests/packed/test_packed_walls.py
+    metrics:
+      no_rebuild_pass_*: == 1
+      program_builds_after_warmup_*: == 0
+      ladder_lanes*_tok_s_p*: '> 0'
+      ladder_lanes*_resumed_b2b_wall_ms_p*: '> 0'

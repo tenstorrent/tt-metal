@@ -1894,7 +1894,8 @@ notes:
     (not gated) and comment that the case must stay the last one (its stock programs must never warm a later shipped call).
     Keep every other edit; then run only the four gate units through gate --check.'
   closed: '2026-12-22T18:10:00'
-  why_closed: KC.1 accepted 94d9ba701f0 (merged from the c10u02 records; ids renumbered from OV-178/179 to avoid the b09u08 notes)
+  why_closed: KC.1 accepted 94d9ba701f0 (merged from the c10u02 records; ids renumbered from OV-178/179 to avoid the b09u08
+    notes)
 - id: OV-182
   tasks:
   - KC.1
@@ -1908,7 +1909,8 @@ notes:
     ONLY that unit (gate KC.1 --unit test_long_golden_packed_l02 or gate --check: the other three units are kept on the
     same code). Add the 512k table to results/KC.1_report.md. Leave the probe record alone (the overseer records it).'
   closed: '2026-12-22T18:10:00'
-  why_closed: KC.1 accepted 94d9ba701f0 (merged from the c10u02 records; ids renumbered from OV-178/179 to avoid the b09u08 notes)
+  why_closed: KC.1 accepted 94d9ba701f0 (merged from the c10u02 records; ids renumbered from OV-178/179 to avoid the b09u08
+    notes)
 - id: OV-183
   tasks:
   - KC.2
@@ -1918,6 +1920,15 @@ notes:
     chunk_failed); no agent work needed'
   closed: '2026-12-22T05:24:45'
   why_closed: framework fix F376; no agent work
+- id: OV-184
+  tasks:
+  - TW.1
+  - HT.1
+  status: open
+  t: '2026-12-22T18:01:36'
+  text: 'The run moved to bh-glx-110-c10u02 (rev C Galaxy) on 2026-12-22 ~18:00. Its weight cache and goldens mirror are
+    already local: do NOT wait for a wcache tmux session or a pull log; start device work at once. The rev B wording in
+    your brief is about the old node; the no-perf-claims rule still holds (perf is judged only by the orchestrator''s A/B).'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'
