@@ -355,3 +355,31 @@ def test_squeeze_docstring_blackhole_inputs(dtype, layout, buffer_type, device):
         output = _assert_squeeze_like_torch(input_tensor, dim, read)
         assert output.buffer_address() == input_tensor.buffer_address()
     _assert_row_major_view(dtype, layout, memory_config, device, read)
+
+
+@pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16, ttnn.int32, ttnn.bfloat8_b])
+@pytest.mark.parametrize(
+    "input_shape, dim",
+    [
+        ((5, 1), 1),
+        ((40, 1), -1),
+        ((3, 1, 40), 1),
+        ((2, 40, 1), 2),
+        ((2, 3, 1, 40), 2),
+        ((5, 1, 1), 1),
+        ((5, 1, 1), None),
+        ((1, 40), 0),
+        ((1, 40, 50), 0),
+        ((40, 1, 64), 1),
+        ((1, 1), None),
+    ],
+)
+def test_squeeze_host_tile(dtype, input_shape, dim):
+    """A host TILE squeeze that removes one of the last two dims keeps the values where torch.squeeze puts them."""
+    if dtype == ttnn.bfloat8_b:
+        x = _one_exponent_input(input_shape)
+    else:
+        # The extra leading dim lets full_range_input build shapes that hold a single value.
+        x = full_range_input((32, *input_shape), dtype)[0]
+    input_tensor = ttnn.from_torch(x, dtype=dtype, layout=ttnn.TILE_LAYOUT)
+    _assert_squeeze_like_torch(input_tensor, dim)

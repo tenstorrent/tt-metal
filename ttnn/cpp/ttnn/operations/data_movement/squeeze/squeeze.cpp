@@ -5,6 +5,7 @@
 #include "squeeze.hpp"
 #include <tt_stl/small_vector.hpp>
 #include "ttnn/operations/core/core.hpp"
+#include "ttnn/tensor/tensor_utils.hpp"
 
 namespace ttnn {
 
@@ -27,6 +28,8 @@ ttnn::Tensor squeeze(const ttnn::Tensor& input_tensor, const ttsl::SmallVector<i
     }
     // Sort the dimensions in descending order to avoid issues with modifying new_shape in loop
     std::sort(dims.rbegin(), dims.rend());
+
+    bool removes_last_two_dim = false;
 
     // Special ugly case for 0-ranked input
     if (input_tensor_rank == 0) [[unlikely]] {
@@ -54,6 +57,7 @@ ttnn::Tensor squeeze(const ttnn::Tensor& input_tensor, const ttsl::SmallVector<i
             continue;
         }
 
+        removes_last_two_dim |= dim + 2 >= static_cast<int>(input_tensor_rank);
         new_logical_shape.erase(new_logical_shape.begin() + dim);
         new_padded_shape.erase(new_padded_shape.begin() + dim);
     }
@@ -61,6 +65,12 @@ ttnn::Tensor squeeze(const ttnn::Tensor& input_tensor, const ttsl::SmallVector<i
     // Note: don't have to check padded too
     if (new_logical_shape == original_logical_shape) {
         return input_tensor;
+    }
+
+    // A host TILE buffer is stored in tile order, so removing one of the last two dims can move values to other tiles.
+    // Passing a padded shape always views the buffer; without one, reshape re-tiles when a view would reorder values.
+    if (removes_last_two_dim && input_tensor.layout() == ttnn::TILE_LAYOUT && !is_device_tensor(input_tensor)) {
+        return ttnn::reshape(input_tensor, ttnn::Shape(std::move(new_logical_shape)));
     }
 
     return ttnn::reshape(
