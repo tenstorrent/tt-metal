@@ -5,8 +5,10 @@
 On a 2x4 (dynamic_load) with TT_DIT_CACHE_DIR unset, each request rebuilt the DiT from the state dict at
 other addresses and replayed the previous request's denoise traces over them: every generation after the
 capturing one was noise. The production methods are run here with fake modules and tracers (no ttnn).
+The same methods carry the on-device LoRA path that test_ltx_lora_ondevice.py drives on a mesh.
 """
 import ast
+import os
 import weakref
 from pathlib import Path
 from types import SimpleNamespace
@@ -102,6 +104,7 @@ def _pipeline(base, model, *, dynamic_load=True, traced=True, beside=()):
 
     p = Pipe()
     p.dynamic_load, p._traced = dynamic_load, traced
+    p.lora_enabled = False
     p.checkpoint_name = "ckpt"
     p.transformer_states = [
         SimpleNamespace(model=model, lora_specs=[], cache_name="dit", state_dict_provider=None, **{"_": None})
@@ -266,3 +269,69 @@ def test_quant_hook_still_runs_before_the_cache_write():
     pipe._transformer_post_load_hook = lambda model: events.append("quant")
     pipe._prepare_transformer(0)
     assert events == ["quant", "saved", "quant"] and dit.folds == 1
+
+
+class LoraLinear:
+    """Records what the pipeline asks of a LoRA Linear (layers/lora.py LoRAMixin)."""
+
+    def __init__(self):
+        self.calls = []
+
+    def bind_active(self, idx):
+        self.calls.append(("bind", idx))
+
+    def unbind_active(self):
+        self.calls.append("unbind")
+
+    def reapply_after_load(self):
+        self.calls.append("reapply")
+
+    def set_lora_cache_capacity(self, n):
+        self.calls.append(("capacity", n))
+
+
+def test_pipeline_takes_lora_enabled_and_builds_the_transformer_with_it():
+    cls = next(n for n in ast.parse(PIPE.read_text()).body if isinstance(n, ast.ClassDef) and n.name == "LTXPipeline")
+    init = next(n for n in cls.body if isinstance(n, ast.FunctionDef) and n.name == "__init__")
+    assert "lora_enabled" in [a.arg for a in init.args.kwonlyargs]
+    built = []
+    ns = {"os": os, "LTXTransformerModel": lambda **kw: built.append(kw)}
+    new_transformer = _load(PIPE, ["_new_transformer"], ns, "LTXPipeline")["_new_transformer"]
+    new_transformer(Mock(lora_enabled=True))
+    assert built[0]["lora_enabled"] is True
+
+
+def test_lora_pipeline_skips_the_gate_fold_and_rebinds_after_each_load():
+    ns, base, _, _ = _namespace()
+    ns["LTX_FUSE_GATE_ON_DEVICE"] = True
+    qkv = LoraLinear()
+    ns["iter_lora_modules"] = lambda model: [("transformer_blocks.0.attn1.to_qkv", qkv)]
+    dit = FoldingDit()
+    pipe = _pipeline(base, dit, traced=False)
+    pipe.lora_enabled = True
+    pipe._prepare_transformer(0)
+    pipe._prepare_transformer(0)  # a dynamic_load page-in restores the base weights
+    assert dit.folds == 0 and qkv.calls == ["reapply", "reapply"]
+
+
+def test_load_lora_binds_its_targets_and_unload_unbinds_every_module():
+    qkv, ff = LoraLinear(), LoraLinear()
+    handle = SimpleNamespace(target_indices={"attn1.to_qkv": 0})
+    ns = {
+        "logger": Mock(),
+        "load_ltx_adapter_into": lambda transformer, path, scale, name: handle,
+        "iter_lora_modules": lambda model: [("attn1.to_qkv", qkv), ("ff.proj_in", ff)],
+    }
+    names = [
+        "register_lora_adapter",
+        "_apply_lora_cache_capacity",
+        "set_active_lora",
+        "load_lora_weights",
+        "unload_lora_weights",
+    ]
+    pipe = type("Pipe", (), _load(PIPE, names, ns, "LTXPipeline"))()
+    pipe.lora_enabled, pipe.lora_cache_capacity, pipe.transformer, pipe._active_lora = True, 2, object(), None
+    assert pipe.load_lora_weights("lora.safetensors", strength=0.5) is handle and pipe._active_lora is handle
+    assert qkv.calls == [("capacity", 2), ("bind", 0)] and ff.calls == [("capacity", 2), "unbind"]
+    pipe.unload_lora_weights()
+    assert pipe._active_lora is None and qkv.calls[-1] == ff.calls[-1] == "unbind"
