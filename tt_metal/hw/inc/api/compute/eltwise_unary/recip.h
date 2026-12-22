@@ -69,6 +69,25 @@ template <
     ReciprocalApproxMode approximation = ReciprocalApproxMode::Default>
 ALWI void recip_tile(uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
     [[maybe_unused]] constexpr bool is_fp32_dest_acc_en = dest_acc == ReciprocalDestAcc::FP32;
+#ifdef ARCH_BLACKHOLE
+    // The Blackhole reciprocal kernels walk Dest themselves: every row advances it by ADDR_MOD_6, and the
+    // four faces of a tile follow each other in Dest. One call over all 32 rows therefore reads and writes
+    // the same rows as four calls over 8 rows, and the instructions that start and drain the SFPLOADMACRO
+    // pipeline are issued once per tile instead of once per face.
+    if (vector_mode == VectorMode::RC) {
+        MATH(SFPU_UNARY_CALL(
+            DST_SYNC_MODE,
+            is_fp32_dest_acc_en,
+            calculate_reciprocal,
+            (approximation == ReciprocalApproxMode::Default ? APPROX
+                                                            : approximation == ReciprocalApproxMode::Approximate,
+             is_fp32_dest_acc_en,
+             32 /*ITERATIONS*/),
+            idst,
+            VectorMode::RC_custom));
+        return;
+    }
+#endif
     MATH(SFPU_UNARY_CALL(
         DST_SYNC_MODE,
         is_fp32_dest_acc_en,
