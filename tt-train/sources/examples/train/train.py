@@ -840,7 +840,7 @@ def resolve_moe_axis(device_cfg, mesh):
 
     ``device_cfg.moe_axis`` is an index into ``mesh_shape``. A placeholder axis
     is renamed to ``"moe_ep"``; an axis that already carries a name keeps it.
-    An axis that is also data-parallel (``dp`` or ``fsdp``) is rejected:
+    A data-parallel axis (``dp`` or ``fsdp``, size above 1) is rejected:
     SparseMoEEP shards the experts across this axis, and DP and EP on one axis
     would leave the experts' gradients unscaled relative to the replicated
     parameters.
@@ -856,7 +856,7 @@ def resolve_moe_axis(device_cfg, mesh):
         raise ValueError(f"device_config.moe_axis ({moe_ax}) is out of range for mesh_shape of length {len(shape)}")
     names = list(mesh.axis_names)
     logical = names[moe_ax]
-    if logical in ("dp", "fsdp"):
+    if logical in ("dp", "fsdp") and shape[moe_ax] > 1:
         raise ValueError(
             f"device_config.moe_axis ({moe_ax}) selects the data-parallel {logical!r} axis; sparse_ep "
             "experts cannot be sharded on the same axis as data parallelism. Use a dedicated mesh axis "

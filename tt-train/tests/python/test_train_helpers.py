@@ -241,6 +241,12 @@ def test_moe_axis_keeps_an_existing_axis_name():
     assert tuple(mesh.axis_names) == ("tp", "_1")
 
 
+def test_moe_axis_on_a_size_one_data_parallel_axis_is_kept():
+    cfg = DeviceConfig({"device_config": {"mesh_shape": [1, 1], "enable_ddp": True, "moe_axis": 0}})
+    _, axis = resolve_moe_axis(cfg, build_mesh(cfg))
+    assert axis == "dp"
+
+
 def test_moe_axis_disabled_returns_none():
     cfg = DeviceConfig({"device_config": {"mesh_shape": [1, 1]}})
     mesh = build_mesh(cfg)
