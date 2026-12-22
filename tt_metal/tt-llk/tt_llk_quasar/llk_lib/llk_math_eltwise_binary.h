@@ -810,7 +810,8 @@ inline void _llk_math_eltwise_binary_init_(
         reuse_dest == EltwiseBinaryReuseDestType::NONE || tensor_shape.total_num_faces() != 1 || tensor_shape.face_r_dim == MAX_FACE_R_DIM,
         "Eltwise binary destination reuse requires 16-row faces for single-face tiles");
     LLK_VALIDATE_TENSOR_SHAPE_MATH("_llk_math_eltwise_binary_init_", tensor_shape);
-    _set_tile_shape_idx_gpr_(padded_tile_rows(tensor_shape));
+    // Each dest tile uses its total face rows, but takes at least one full face.
+    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
 
     [[maybe_unused]] const bool reuse_tile = reuse_dest != EltwiseBinaryReuseDestType::NONE && tensor_shape.total_num_faces() == NUM_FACES;
 
@@ -907,9 +908,6 @@ inline void _llk_math_eltwise_binary_init_(
     {
         eltwise_binary_reuse_tile = reuse_tile;
     }
-
-    // Each dest tile uses its total face rows, but takes at least one full face.
-    _set_tile_shape_idx_gpr_(find_max(FACE_R_DIM, tensor_shape.face_r_dim * tensor_shape.total_num_faces()));
 
     // Reset all counters
     _reset_counters_<p_setrwc::SET_ABD_F>();
