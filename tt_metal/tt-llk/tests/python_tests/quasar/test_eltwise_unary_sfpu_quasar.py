@@ -26,6 +26,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Negative,
     ReluMax,
     ReluMin,
+    ReshuffleRows,
     Rounding,
     RoundingOp,
     SfpuModel,
@@ -39,13 +40,7 @@ from helpers.golden_generator.heavyweight.operations import (
     ZeroCompare,
     get_golden,
 )
-from helpers.golden_generators import (
-    ReshuffleRowsGolden,
-    TilizeGolden,
-    UnarySFPUGolden,
-    UntilizeGolden,
-    get_golden_generator,
-)
+from helpers.golden_generators import UnarySFPUGolden, get_golden_generator
 from helpers.llk_params import (
     ApproximationMode,
     DataCopyType,
@@ -3738,7 +3733,7 @@ def test_eltwise_unary_sfpu_signbit_fpu_route_quasar(
 # ---------------------------------------------------------------------------
 # Cumsum layout / face-boundary detector.
 #
-# The random sweep above proves cumsum against UnarySFPUGolden; this case proves the two
+# The random sweep above proves cumsum against the heavyweight golden. This case proves the two
 # properties that golden cannot name on its own, against an oracle that is exact rather
 # than tolerance-bounded:
 #   1. the kernel addresses Dest as the TILE-layout tile `copy_tile` puts there, not as an
@@ -3807,9 +3802,7 @@ def test_cumsum_tilized_dest_quasar(formats, dest_acc):
 
     # Layout::TILE in L1 — the discriminator. Feeding the row-major tensor instead would
     # make an untilized-Dest kernel pass.
-    device_src_A = get_golden_generator(TilizeGolden)(
-        src_A, input_dimensions, formats.input_format
-    )
+    device_src_A = _tilized(src_A, input_dimensions, formats.input_format)
 
     configuration = create_test_or_perf_config(
         is_perf=False,
@@ -3851,9 +3844,7 @@ def test_cumsum_tilized_dest_quasar(formats, dest_acc):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
-    res_tensor = get_golden_generator(UntilizeGolden)(
-        res_tensor, formats.output_format, input_dimensions
-    )
+    res_tensor = untilize_block(res_tensor, formats.output_format, input_dimensions)
     result = res_tensor.to(torch.float32).reshape(
         DEFAULT_TILE_R_DIM, DEFAULT_TILE_C_DIM
     )
@@ -4243,7 +4234,8 @@ def test_tiled_prod_bit_exact_quasar(mathop, format_variant):
 
 # reshuffle_rows: needs an L1 row mask (written to buffer_B) and (input, accumulator) tile pairs,
 # so it has its own stimulus and oracle instead of joining the random sweep.
-RESHUFFLE_NO_DESTINATION = ReshuffleRowsGolden.NO_DESTINATION
+# A mask entry of 32 or more skips its row.
+RESHUFFLE_NO_DESTINATION = 255
 
 
 def _reshuffle_mixed_mask() -> List[int]:
@@ -4277,6 +4269,27 @@ RESHUFFLE_MASKS = {
 
 # Two pairs, so the second runs at a non-zero Dest index.
 RESHUFFLE_DIMS = [64, 64]
+
+
+def reshuffle_rows_golden(
+    variant: QuasarSfpuVariant, mask: List[int], device_src_A: torch.Tensor
+) -> torch.Tensor:
+    """The heavyweight golden of reshuffle_rows on the tiles the device gets,
+    in their tile order. The Simplified model is bit for bit the Granular one
+    and about 10 times faster."""
+    dest_format = _variant_dest_format(variant)
+    formats = variant.formats
+    return get_golden(
+        SfpuSpec(ReshuffleRows(tuple(mask)), unpack_to_dest=variant.unpack_to_dest),
+        QUASAR,
+    ).run(
+        device_src_A,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_format.is_32_bit(),
+        dest_format=dest_format,
+        sfpu_model=SfpuModel.Simplified,
+    )
 
 
 def _reshuffle_stimulus(dimensions) -> torch.Tensor:
@@ -4318,13 +4331,9 @@ def test_reshuffle_rows_quasar(reshuffle_variant_mask):
         input_dimensions[1] // DEFAULT_TILE_C_DIM
     )
 
-    expected = get_golden_generator(ReshuffleRowsGolden)(
-        src_A, mask, input_dimensions, formats.output_format
-    )
-
-    device_src_A = get_golden_generator(TilizeGolden)(
-        src_A, input_dimensions, formats.input_format
-    )
+    device_src_A = _tilized(src_A, input_dimensions, formats.input_format)
+    expected = reshuffle_rows_golden(format_variant, mask, device_src_A)
+    expected = untilize_block(expected, formats.output_format, input_dimensions)
 
     configuration = create_test_or_perf_config(
         is_perf=False,
@@ -4372,9 +4381,7 @@ def test_reshuffle_rows_quasar(reshuffle_variant_mask):
     res_from_L1 = configuration.run().result
 
     res_tensor = result_tensor(res_from_L1, formats.output_format)
-    res_tensor = get_golden_generator(UntilizeGolden)(
-        res_tensor, formats.output_format, input_dimensions
-    )
+    res_tensor = untilize_block(res_tensor, formats.output_format, input_dimensions)
 
     result = res_tensor.to(torch.float32).reshape(input_dimensions)
     expected = expected.to(torch.float32).reshape(input_dimensions)

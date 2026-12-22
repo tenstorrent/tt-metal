@@ -66,6 +66,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Registers,
     ReluMax,
     ReluMin,
+    ReshuffleRows,
     ReuseDestLayout,
     Rounding,
     RoundingOp,
@@ -3194,6 +3195,55 @@ def test_cumsum_carry_keeps_its_width_past_the_float16_b_store(model):
     out = _ema(Cumsum(), rows, False, model)
     assert torch.equal(out[0, 1], torch.ones(32, dtype=torch.float64))
     assert torch.equal(out[0, 2], torch.full((32,), 1 + 2.0**-7, dtype=torch.float64))
+
+
+_SKIP = 255
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_reshuffle_rows_adds_each_row_into_its_target(model):
+    """Row i of the input lands on row 31 - i of the accumulator, and a
+    skipped row adds nothing. The input tile comes back as it was."""
+    generator = torch.Generator().manual_seed(3)
+    rows = (torch.randint(-4, 5, (64, 32), generator=generator) / 2).double()
+    mask = tuple(_SKIP if i % 5 == 0 else 31 - i for i in range(32))
+    out = _ema(ReshuffleRows(mask), rows, True, model)
+    expected = rows[32:].clone()
+    for i, target in enumerate(mask):
+        if target != _SKIP:
+            expected[target] += rows[i]
+    assert torch.equal(out[0], rows[:32])
+    assert torch.equal(out[1], expected)
+
+
+@pytest.mark.parametrize("model", list(SfpuModel), ids=lambda m: m.name)
+def test_reshuffle_rows_stores_between_adds_to_one_target(model):
+    """Two rows of 2**-8 into an accumulator row of 1.0: a Float16_b Dest
+    truncates 1 + 2**-8 back to 1 after each add, so the row stays 1."""
+    rows = torch.zeros(64, 32, dtype=torch.float64)
+    rows[0:2] = 2.0**-8
+    rows[32] = 1.0
+    mask = (0, 0) + (_SKIP,) * 30
+    out = _ema(ReshuffleRows(mask), rows, False, model)
+    assert torch.equal(out[1, 0], torch.ones(32, dtype=torch.float64))
+
+
+@pytest.mark.parametrize("dest_acc", [False, True])
+def test_reshuffle_rows_models_agree(dest_acc):
+    generator = torch.Generator().manual_seed(19)
+    rows = torch.rand(128, 32, generator=generator, dtype=torch.float64) * 8 - 4
+    rows = rows.to(torch.bfloat16).double()
+    mask = tuple(torch.randint(0, 40, (32,), generator=generator).tolist())
+    granular = _ema(ReshuffleRows(mask), rows, dest_acc, SfpuModel.Granular)
+    simplified = _ema(ReshuffleRows(mask), rows, dest_acc, SfpuModel.Simplified)
+    assert torch.equal(granular, simplified)
+
+
+def test_reshuffle_rows_refuses_a_short_mask():
+    with pytest.raises(  # allow-pytest.raises: host-only test
+        ValueError, match="32 entries"
+    ):
+        ReshuffleRows((0, 1))
 
 
 @pytest.mark.parametrize("dest_acc", [False, True])

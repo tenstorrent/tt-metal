@@ -46,6 +46,7 @@ that runs them.
 | `pipelines/sfpu_binary_bcast.py` | `SfpuBinaryBcast`, the column broadcast and fused normalisations of `ckernel_sfpu_binary_bcast.h` |
 | `pipelines/sfpu_ema.py` | `Ema`, the column-wise exponential moving average of `ckernel_sfpu_ema.h` down a stream of Dest tiles |
 | `pipelines/sfpu_cumsum.py` | `Cumsum`, the column-wise cumulative sum of `ckernel_sfpu_cumsum.h` in one Dest tile |
+| `pipelines/sfpu_reshuffle_rows.py` | `ReshuffleRows`, `ckernel_sfpu_reshuffle_rows.h`: each row of an input Dest tile added into the accumulator-tile row a mask names |
 | `pipelines/sfpu_welfords.py` | `Welfords`, the running per-column mean and variance of `ckernel_sfpu_welfords.h` over a stream of Dest tiles |
 
 Layering, each knowing strictly less about the hardware than the one below:
@@ -1021,6 +1022,16 @@ down, and the bank's last register is the next quad's carry, which the other
 quad's two SFPTRANSPs leave as they found it. A Float16_b Dest truncates each
 stored row, while the carry stays fp32. Both models agree bit for bit.
 Simplified runs the chain on the 32 columns in torch, about 4 times faster.
+
+`ReshuffleRows(mask)` runs `calculate_reshuffle_rows` on every (input,
+accumulator) pair of Dest tiles, tiles 2k and 2k + 1. Row i of the input is
+added into row `mask[i]` of the accumulator, in row order, and an entry of 32
+or more skips the row. It is a `DestBlockOp` that takes every tile and returns
+them all, the input tiles unchanged. For each row the kernel reloads the
+target's quad from Dest, adds `in * 1.0 + out` rounded once to fp32 and stores
+it back, so rows that share a target see each other's stored result, and a
+Float16_b Dest truncates after every add. Both models agree bit for bit.
+Simplified runs the adds on the 32 columns in torch, about 10 times faster.
 
 `SfpuBinaryBcast(kernel, binop, data_band, bcast_band)` runs one entry point
 of `ckernel_sfpu_binary_bcast.h`, named by `BcastKernel`, on the Dest tiles of

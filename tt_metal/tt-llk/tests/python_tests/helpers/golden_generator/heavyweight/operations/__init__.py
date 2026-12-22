@@ -61,6 +61,7 @@ from .pipelines.sfpu_cumsum import Cumsum
 from .pipelines.sfpu_ema import Ema, EmaChain
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
+from .pipelines.sfpu_reshuffle_rows import ReshuffleRows
 from .pipelines.sfpu_unary import (
     Abs,
     Clamp,
@@ -145,6 +146,7 @@ __all__ = [
     "Cumsum",
     "Ema",
     "EmaChain",
+    "ReshuffleRows",
     "Abs",
     "Clamp",
     "Dropout",
