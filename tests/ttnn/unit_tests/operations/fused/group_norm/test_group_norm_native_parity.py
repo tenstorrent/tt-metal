@@ -380,7 +380,8 @@ def test_bias_only_dram_packed(device):
     grid = ttnn.determine_expected_group_norm_dram_grid_size(
         device=device, num_channels=C, num_groups=G, input_nhw=N * H * W
     )
-    beta_t = ttnn.dram_group_norm_params_from_torch(b.float(), C, G, device, core_grid=grid, return_mask=False)
+    with pytest.warns(FutureWarning, match="ttnn.dram_group_norm_params_from_torch"):
+        beta_t = ttnn.dram_group_norm_params_from_torch(b.float(), C, G, device, core_grid=grid, return_mask=False)
     tt_x = create_ttnn_input_tensor(x, device, dtype=BF16, layout=TILE)
 
     out = ttnn.group_norm(

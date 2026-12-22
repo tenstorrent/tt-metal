@@ -202,6 +202,22 @@
       "deprecated_in": "0.85",
       "grace": "4w",
       "owners": ["abdulla-TT"]
+    },
+    {
+      "id": "ttnn-group-norm-native-helpers",
+      "description": "Deprecated native group_norm helper APIs with no remaining production callers (ttnn.create_group_norm_input_negative_mask, ttnn.dram_group_norm_params_from_torch, ttnn.get_group_norm_cores_across_channel, and C++ create_group_norm_input_negative_mask) emit FutureWarning via ttnn.warn_deprecated / ttnn._deprecation.warn_deprecated (tt-metal#69654). Call ttnn.group_norm directly with plain (1, 1, 1, C) weight and bias without masks or per-core packed parameters. The cleanup PR removes these helpers, their bindings/exports, and the compatibility tests for them.",
+      "files": [
+        "ttnn/ttnn/operations/normalization.py",
+        "ttnn/ttnn/__init__.py",
+        "ttnn/cpp/ttnn/operations/normalization/groupnorm/groupnorm_nanobind.cpp",
+        "ttnn/cpp/ttnn/operations/normalization/groupnorm/groupnorm_input_mask.hpp",
+        "ttnn/cpp/ttnn/operations/normalization/groupnorm/groupnorm_input_mask.cpp",
+        "tests/ttnn/unit_tests/operations/fused/group_norm/test_group_norm_compat.py"
+      ],
+      "introduced_by_pr": 69689,
+      "deprecated_in": "0.86",
+      "grace": "4w",
+      "owners": ["mmoscickiTT"]
     }
   ]
 }

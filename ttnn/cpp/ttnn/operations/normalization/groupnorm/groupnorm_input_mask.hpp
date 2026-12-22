@@ -36,7 +36,8 @@ ttnn::Tensor create_group_norm_row_mask(
     tt::tt_metal::DataType data_type = tt::tt_metal::DataType::BFLOAT16,
     int64_t tile_height = 32);
 
-ttnn::Tensor create_group_norm_input_negative_mask(
+[[deprecated("ttnn::group_norm no longer accepts a negative mask; call group_norm without it.")]] ttnn::Tensor
+create_group_norm_input_negative_mask(
     int64_t num_channel,
     int64_t num_groups,
     int64_t num_cores_across_channel,

@@ -26,13 +26,13 @@ def torch_mean_rstd(x, num_groups, eps=1e-5):
 def run_group_norm(x, num_groups, device, gamma=None, beta=None, **kwargs):
     """Runs ttnn.group_norm on an [N, C, H, W] torch tensor and returns the result as [N, C, H, W]."""
     N, C, H, W = x.shape
-    grid = ttnn.determine_expected_group_norm_dram_grid_size(
-        device=device, num_channels=C, num_groups=num_groups, input_nhw=N * H * W, num_batches=N
-    )
     weight = bias = None
     if gamma is not None:
-        weight, bias = ttnn.dram_group_norm_params_from_torch(
-            [gamma, beta], C, num_groups, device, core_grid=grid, return_mask=False
+        weight = ttnn.from_torch(
+            gamma.reshape(1, 1, 1, C), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
+        )
+        bias = ttnn.from_torch(
+            beta.reshape(1, 1, 1, C), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=device
         )
     tt_input = ttnn.from_torch(
         x.permute(0, 2, 3, 1).reshape(N, 1, H * W, C), dtype=ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device
@@ -43,7 +43,6 @@ def run_group_norm(x, num_groups, device, gamma=None, beta=None, **kwargs):
         epsilon=1e-5,
         weight=weight,
         bias=bias,
-        core_grid=grid,
         inplace=False,
         **kwargs,
     )
