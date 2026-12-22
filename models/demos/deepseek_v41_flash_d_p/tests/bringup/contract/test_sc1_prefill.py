@@ -244,36 +244,51 @@ def test_sc1_host_timing(mesh_device, monkeypatch):
         )
 
 
-@pytest.mark.skipif("DS41_PROBE_RAW" not in os.environ, reason="Dedicated eager SC1 benchmark")
-@mesh_parametrize
-def test_sc1_host_probes(mesh_device, monkeypatch):
-    """Run the same 204 full chunks as Flash SC1 and preserve the raw producer clock for its reducer."""
+def _agentic_ids():
     import json
-    import subprocess
 
-    from safetensors.torch import load
+    import numpy as np
 
-    import ttnn
-
-    destination = Path(os.environ["DS41_PROBE_RAW"])
-    assert not destination.exists()
-    source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
-    path = Path(os.environ["FLASH_SC1_PROBE_IDS"])
+    default = Path(os.environ["BRINGUP_ART"]) / "deepseek_v41_flash_d_p/input/texts/agentic_cc.json"
+    path = Path(os.getenv("DS41_AGENTIC_IDS", default))
     blob = path.read_bytes()
     digest = hashlib.sha256(blob).hexdigest()
-    assert digest == "8dc397f07678eaa1e530718d09fcd6653e7fc0c2d0ca227e245870c5dda194e7"
-    # Both the adapter's whole-chunk bound and the compressor's 2048-token
-    # alignment hold at exactly 204 chunks. A capacity of 1,048,576 splits a chunk.
-    count, warmup = 204, 10
-    capacity = count * R.CHUNK
-    assert capacity == 1044480 and capacity % 2048 == 0
-    ids = load(blob)["token_ids"][:capacity].numpy()
-    assert ids.shape == (capacity,) and ids.min() >= 0 and ids.max() < 129280
-    _, _, layers, runtime, kv = _prepare(mesh_device, monkeypatch, capacity=capacity)
-    assert runtime.config.max_seq_len == capacity and runtime.config.num_users == 2
-    assert not runtime.config.use_trace and runtime.direct is None
-    payloads = [R.server_payload(ids[a : a + R.CHUNK], a, a + R.CHUNK) for a in range(0, capacity, R.CHUNK)]
+    assert digest == "37ed90880765d117bb9878b8bfc21b3fddbd4a5a97dbc20d835f1a60d934a4da"
+    ids = json.loads(blob)["token_ids"]
+    token_hash = hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+    assert token_hash == "bffdee742ae2d1dffe91f6fde8388d87fc2d47c0cbbbff48a9e4d82d90340eaa"
+    return np.asarray(ids), dict(source=path.name, sha256=digest, token_hash=token_hash, token_count=len(ids))
+
+
+def _fingerprints(reader, layers, capacity):
+    """Read all 20 window snapshots and three separated records of each history owner after timing."""
+    out = {}
+    for cfg in C.served_configs(layers):
+        name = cfg["name"]
+        snapshot = cfg.get("snapshot")
+        positions = range(0, 128, 32) if snapshot else (0, capacity // 2, capacity - 32)
+        for layer in cfg["layers"]:
+            if (snapshot and layer >= 20) or layer in cfg.get("of", {}):
+                continue
+            sha = hashlib.sha256()
+            for pos in positions:
+                record = reader.record(name, 0, layer, pos)
+                assert len(record) == cfg["record_bytes"]
+                sha.update(record)
+            out[f"{name}:{layer}"] = sha.hexdigest()
+    assert not reader.replica_mismatch and len(out) == 28
+    return out
+
+
+def _continuous(mesh, runtime, kv, layers, payloads, mode, warmup):
+    import ttnn
+    from models.demos.common.bringup.testing.profile import cache_entries
+
+    chunk = R.CHUNK
     received = []
+    sink = mode in "AF"
+    prestage = mode in "CDE"
+    group = 3 if mode in "DE" else 1
 
     class Sink(LayerCompletionSink):
         def chunk_failed(self, *args, **kwargs):
@@ -282,36 +297,150 @@ def test_sc1_host_probes(mesh_device, monkeypatch):
         def layers_completed(self, layer_start, layer_end, slot_id, pos_start, pos_end):
             received.append((perf_counter_ns(), layer_start, layer_end, slot_id, pos_start, pos_end))
 
-    runtime.set_layer_completion_sink(Sink())
-    ttnn.synchronize_device(mesh_device)
-    samples = []
-    for request in range(warmup + count):
-        i = request if request < warmup else request - warmup
-        a, b = i * R.CHUNK, (i + 1) * R.CHUNK
-        received.clear()
-        submit = perf_counter_ns()
-        inp = C.payload_tensor(mesh_device, payloads[i])
-        runtime.prefill_chunk(
-            inp, kv, slot_id=0, actual_start=a, actual_end=b, request_id=request, last=False, global_write_start=a
+    runtime.set_layer_completion_sink(Sink() if sink else None)
+    ttnn.synchronize_device(mesh)
+    stage = perf_counter_ns()
+    staged = [C.payload_tensor(mesh, payload) for payload in payloads] if prestage else []
+    if prestage:
+        ttnn.synchronize_device(mesh)
+    staging_ns = perf_counter_ns() - stage if prestage else 0
+
+    def run(count, offset):
+        samples = []
+        for i in range(0, count, group):
+            received.clear()
+            n = min(group, count - i)
+            uploaded, returned = [], []
+            submit = perf_counter_ns()
+            for j in range(i, i + n):
+                a, b = j * chunk, (j + 1) * chunk
+                inp = staged[j] if prestage else C.payload_tensor(mesh, payloads[j])
+                if not prestage:
+                    uploaded.append(perf_counter_ns())
+                runtime.prefill_chunk(
+                    inp,
+                    kv,
+                    slot_id=0,
+                    actual_start=a,
+                    actual_end=b,
+                    request_id=offset + j,
+                    last=False,
+                    global_write_start=a,
+                )
+                returned.append(perf_counter_ns())
+            if sink:
+                assert [r[1:] for r in received] == [(k, k + 1, 0, a, b) for k in layers]
+                end = received[-1][0]
+            else:
+                ttnn.synchronize_device(mesh)
+                end = perf_counter_ns()
+                assert not received
+            samples.append(
+                dict(
+                    start=i * chunk,
+                    count=n,
+                    submit_ns=submit,
+                    upload_end_ns=uploaded,
+                    return_ns=returned,
+                    end_ns=end,
+                    ack_ns=[r[0] for r in received],
+                )
+            )
+            if (i + n) % 48 == 0 or i + n == count:
+                print(f"[SC1] {mode} {i+n}/{count} chunks", flush=True)
+        return samples
+
+    try:
+        warm = run(warmup, 0)
+        before = cache_entries(mesh)
+        samples = run(len(payloads), warmup)
+        after = cache_entries(mesh)
+        assert sum(s["count"] for s in samples) == len(payloads)
+        return dict(
+            phase="continuous",
+            slot=0,
+            group=group,
+            sink=sink,
+            prestaged=prestage,
+            staging_ns=staging_ns,
+            warmup=warm,
+            samples=samples,
+            cache_entries=[before, after],
         )
-        assert [r[1:] for r in received] == [(k, k + 1, 0, a, b) for k in layers]
-        samples.append((submit, [r[0] for r in received]))
-        if request + 1 == warmup:
-            print(f"[SC1] Excluding {warmup} warmup chunks, restarting at zero", flush=True)
-        elif request >= warmup and (i + 1) % 32 == 0:
-            print(f"[SC1] probes {i+1}/{count}", flush=True)
+    finally:
+        runtime.set_layer_completion_sink(None)
+        for tensor in staged:
+            ttnn.deallocate(tensor)
+
+
+@pytest.mark.skipif("DS41_PROBE_RAW" not in os.environ, reason="Dedicated eager SC1 benchmark")
+@mesh_parametrize
+def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
+    """Vary host completion, uploading and sync frequency while keeping DJ serving unchanged."""
+    import json
+    import subprocess
+
+    from safetensors.torch import load
+
+    destination = Path(os.environ["DS41_PROBE_RAW"])
+    assert not destination.exists()
+    source = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    path = Path(os.environ["FLASH_SC1_PROBE_IDS"])
+    blob = path.read_bytes()
+    digest = hashlib.sha256(blob).hexdigest()
+    assert digest == "8dc397f07678eaa1e530718d09fcd6653e7fc0c2d0ca227e245870c5dda194e7"
+    count, warmup = 204, 10
+    capacity = count * R.CHUNK
+    assert capacity == 1044480 and capacity % 2048 == 0
+    modes = os.getenv("DS41_SYNC_MODES", "ABCDEF")
+    assert modes and modes == "".join(m for m in "ABCDEF" if m in modes)
+    wiki = load(blob)["token_ids"][:capacity].numpy()
+    agentic, provenance = _agentic_ids()
+    for ids in (wiki, agentic):
+        assert len(ids) >= capacity and ids.ndim == 1 and ids.min() >= 0 and ids.max() < 129280
+    assert os.environ["DS41_ENGRAM_TABLE"] == "resident"
+    _, _, layers, runtime, kv = _prepare(mesh_device, monkeypatch, capacity=capacity)
+    assert runtime.config.max_seq_len == capacity and runtime.config.num_users == 2
+    assert not runtime.config.use_trace and runtime.direct is None and runtime._d2h is None
+
     raw = dict(
         revision=source,
         source=path.name,
         sha256=digest,
+        agentic=provenance,
         chunk_size=R.CHUNK,
         max_seq_len=capacity,
-        num_users=runtime.config.num_users,
-        trace=runtime.config.use_trace,
+        num_users=2,
+        trace=False,
         warmup_chunks=warmup,
-        warmup_ns=samples[:warmup],
-        producer_ns=samples[warmup:],
+        ids_async=runtime._ids_async(),
+        modes=modes,
+        variants={},
     )
-    with destination.open("x") as f:
-        json.dump(raw, f, allow_nan=False)
-        f.write("\n")
+
+    def save():
+        partial = destination.with_suffix(".partial")
+        partial.write_text(json.dumps(raw, allow_nan=False) + "\n")
+        partial.replace(destination)
+
+    reader = None
+    for mode in modes:
+        ids = agentic if mode == "E" else wiki
+        payloads = [R.server_payload(ids[a : a + R.CHUNK], a, a + R.CHUNK) for a in range(0, capacity, R.CHUNK)]
+        result = _continuous(mesh_device, runtime, kv, layers, payloads, mode, warmup)
+        result["source"] = provenance["source"] if mode == "E" else path.name
+        raw["variants"][mode] = result
+        if mode == "A":
+            for key, field in (("producer_ns", "samples"), ("warmup_ns", "warmup")):
+                raw[key] = [(r["submit_ns"], r["ack_ns"]) for r in result[field]]
+        save()
+        if reader is None:
+            table = C.export_table(runtime, kv, mesh_device, str(tmp_path / "sc1.pb"), 40)
+            reader = C.TableReader(table, C.device_map(mesh_device, str(tmp_path / "devices.json")))
+        records = result["records"] = _fingerprints(reader, layers, capacity)
+        save()
+        if mode != "A" and "A" in raw["variants"]:
+            baseline = raw["variants"]["A"]["records"]
+            different = [k for k in records if records[k] != baseline[k]]
+            print(f"[SC1] {mode} changed {len(different)}/28 sampled records vs A", flush=True)
+            assert bool(different) == (mode == "E"), different
