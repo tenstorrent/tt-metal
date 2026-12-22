@@ -340,6 +340,26 @@ void kernel_main() {
 #endif
 #endif
 #endif  // IN1_STRIPS
+#if defined(AMM_NOB) && !defined(IN1_STRIPS)
+    // NOB2 (DESIGN.md 2.113): the interleaved (tile by tile) in1 read with output blocks: the host's per-N-block segment
+    // lists are empty ({0} each: no IN1_MAXSEG padding), then the full N blocks' last subblock column, as on the strips
+    // path above
+#ifndef AMM_NOBW
+#error "AMM_NOB needs AMM_NOBW"
+#endif
+    rt_args_idx += AMM_NOBW;
+    const uint32_t amm_nz_w_full = get_arg_val<uint32_t>(rt_args_idx++);
+    const uint32_t amm_sbw_full = get_arg_val<uint32_t>(rt_args_idx++);
+    const uint32_t amm_skip_full = get_arg_val<uint32_t>(rt_args_idx++);
+#endif
+#ifdef AMM_NOB
+    // NOB2: the tile-by-tile in1 reads stop at the tensor's last column: N blocks [0, last_num_blocks_w_dim) are inside
+    // it, the last of them last_block_w wide (a last grid column's N blocks past it are wholly padding: not read; their
+    // output is popped unwritten, amm_ob_wr.h). Without AMM_NOB tt-metal's rule: every block but the core's last is full
+#define AMM_I1_COL(w) (bw + 1 < last_num_blocks_w_dim || (bw + 1 == last_num_blocks_w_dim && (w) < last_block_w))
+#else
+#define AMM_I1_COL(w) (bw < num_blocks_w_dim - 1 || w < last_block_w)
+#endif
 
 #ifdef IN1_DRAM_HEIGHT_SHARDED
     constexpr uint32_t in1_KtNt_per_batch = get_compile_time_arg_val(after_bias_offset);        // K*N tiles per batch
@@ -928,7 +948,7 @@ void kernel_main() {
                         }
 #endif
                         for (uint32_t w = 0; w < in1_block_w; ++w) {
-                            if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                            if (AMM_I1_COL(w)) {
                                 const uint32_t tid = in1_tensor_row_start_tile_id + w * in1_tensor_stride_w;
                                 for (uint32_t r = 0; r < 8; ++r) {
 #ifdef AMM_IL_NOC1
@@ -951,7 +971,7 @@ void kernel_main() {
                         // n Kt + k), so the row-major order sends every sender's requests to one bank at a time; walk
                         // the block column by column (consecutive K rows: consecutive banks), same CB placement
                         for (uint32_t w = 0; w < in1_block_w; ++w) {
-                            if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                            if (AMM_I1_COL(w)) {
                                 uint32_t tid = in1_tensor_row_start_tile_id + w * in1_tensor_stride_w;
                                 for (uint32_t h = 0; h < in1_block_h; ++h) {
 #ifdef AMM_IN1_SPLIT
@@ -990,12 +1010,12 @@ void kernel_main() {
                             uint32_t in1_tensor_tile_id = in1_tensor_row_start_tile_id;
                             for (uint32_t w = 0; w < in1_block_w; ++w) {
 #ifdef AMM_IL_NOC1
-                                if ((bw < num_blocks_w_dim - 1 || w < last_block_w) &&
+                                if (AMM_I1_COL(w) &&
                                     in1_tensor_tile_id % NUM_DRAM_BANKS != amm_il_xbank) {
 #elif defined(AMM_IN1_SPLIT)
-                                if ((bw < num_blocks_w_dim - 1 || w < last_block_w) && ((h * in1_block_w + w) & 1) == 0) {
+                                if (AMM_I1_COL(w) && ((h * in1_block_w + w) & 1) == 0) {
 #else
-                                if (bw < num_blocks_w_dim - 1 || w < last_block_w) {
+                                if (AMM_I1_COL(w)) {
 #endif
 #ifdef AMM_RD1
                                     amm_read_acc(s1, in1_tensor_tile_id, dfb_in1.get_write_ptr() + in1_write_offset,
