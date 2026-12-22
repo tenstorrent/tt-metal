@@ -210,6 +210,9 @@ class SFTTrainer:
             ``runner_type`` is switched to ``MemoryEfficient``, which
             recomputes activations during backward instead of caching them.
         """
+        if (config.save_interval > 0 or config.save_on_end) and not config.checkpoint_dir:
+            raise ValueError("checkpoint_dir must be a non-empty path when save_interval > 0 or save_on_end is True")
+
         if config.seed is not None:
             ttml.autograd.AutoContext.get_instance().set_seed(config.seed)
 
@@ -225,8 +228,6 @@ class SFTTrainer:
         self.train_dataloader = train_dataloader
         self.eval_dataloader = eval_dataloader
         self.config = config
-        if (config.save_interval > 0 or config.save_on_end) and not config.checkpoint_dir:
-            raise ValueError("checkpoint_dir must be a non-empty path when save_interval > 0 or save_on_end is True")
         self.step = 0  # 0-based; incremented after each optimizer step
         self._saved_step: Optional[int] = None  # the step of the newest checkpoint saved or loaded
 
