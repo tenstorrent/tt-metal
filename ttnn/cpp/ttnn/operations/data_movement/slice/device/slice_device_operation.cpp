@@ -433,6 +433,9 @@ SliceDeviceOperation::program_factory_t SliceDeviceOperation::select_program_fac
     // Check if we have step != 1
     bool has_step = std::any_of(args.step.cbegin(), args.step.cend(), [](uint32_t s) { return s != 1; });
 
+    if (slice_rm_by_pages(args, tensor_args)) {
+        return SliceRmPagesProgramFactory{};
+    }
     if (input.layout() == Layout::ROW_MAJOR) {
         // Misaligned W-begin needs SliceRmProgramFactory's tt_memmove fixup (issue #50714).
         const uint32_t begins_bytes_last =
@@ -465,6 +468,15 @@ ttsl::hash::hash_t SliceDeviceOperation::compute_program_hash(
     // specs and slice params so any two invocations with different core-grid sizes get distinct
     // keys. Same pattern as concat fix in PR #45144 (issue #47602).
     auto factory = select_program_factory(operation_attributes, tensor_args);
+    if (std::holds_alternative<SliceRmPagesProgramFactory>(factory)) {
+        // The page map, the offset into each page and the counts are runtime args, so the hash
+        // keeps only the row widths, which set the page sizes.
+        return tt::tt_metal::operation::hash_operation<SliceDeviceOperation>(
+            operation_attributes.output_mem_config,
+            factory.index(),
+            ttnn::operations::common::hash_spec_row_width(tensor_args.input),
+            operation_attributes.slice_end[-1] - operation_attributes.slice_start[-1]);
+    }
     if (std::holds_alternative<SliceTileProgramFactory>(factory) &&
         slice_tile_program_is_row_free(operation_attributes, tensor_args)) {
         // Input rows, output rows and the slice's start/end rows are runtime
