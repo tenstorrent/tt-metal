@@ -62,6 +62,7 @@ from models.experimental.mol1.modules import (
 )
 from models.experimental.mol1.ops.common import safe_deallocate
 from models.experimental.mol1.ops.confidence_ops import build_slot_bucket_plan
+from models.experimental.mol1.parallel import Mol1CCLHelper, is_trunk_parallel_enabled
 from models.tt_dit.utils.substate import pop_substate
 
 
@@ -158,6 +159,7 @@ class Mol1Pipeline:
         self.num_devices = int(mesh_device.get_num_devices())
         self.high_precision = bool(high_precision)
         self.weights_loaded = False
+        self._ccl: Optional[Mol1CCLHelper] = None
 
         cfg = self.config
         self.noise_scheduler = InferenceNoiseScheduler(
@@ -405,11 +407,24 @@ class Mol1Pipeline:
             "cache_save_s": cache_save_s,
         }
 
+    def _get_trunk_ccl(self) -> Optional[Mol1CCLHelper]:
+        """Return ``Mol1CCLHelper`` when 4-chip trunk parallelism is active, else ``None``."""
+        if not is_trunk_parallel_enabled(self.mesh_device):
+            return None
+        if self._ccl is None:
+            self._ccl = Mol1CCLHelper(self.mesh_device)
+        return self._ccl
+
     def deallocate_weights(self) -> None:
-        """Deallocate all model weights on device."""
+        """Deallocate all model weights and cached CCL scratch buffers on device."""
         for _, mod in self._named_components():
             try:
                 mod.deallocate_weights()
+            except Exception:
+                pass
+        if self._ccl is not None:
+            try:
+                self._ccl.clear_caches()
             except Exception:
                 pass
         self.weights_loaded = False
@@ -509,15 +524,24 @@ class Mol1Pipeline:
         ttnn.deallocate(relp_embed)
         ttnn.deallocate(tb_tt)
 
+        ccl = self._get_trunk_ccl()
+        if ccl is not None:
+            n_pad = ccl.pad_len(n_tok)
+            z_init_shard = ccl.scatter_from_replicated(z_init, n_pad)
+            ttnn.deallocate(z_init)
+            z_init = z_init_shard
+
         # 3. Precompute template pair features once across all recycling cycles (if templates exist)
-        precomputed_templates: Optional[list[ttnn.Tensor]] = None
+        precomputed_templates: Optional[list[ttnn.Tensor] | dict[str, Any]] = None
         has_templates = (
             self.template_embedder.n_blocks > 0
             and "template_aatype" in input_feature_dict
             and int(input_feature_dict["template_aatype"].shape[0]) > 0
         )
         if has_templates:
-            precomputed_templates = self.template_embedder.prepare_template_features(input_feature_dict)
+            precomputed_templates = self.template_embedder.prepare_template_features(
+                input_feature_dict, ccl=ccl
+            )
 
         # 4. Initialize s = 0, z = 0 and run N_cycle recycling iterations
         s_cur = ttnn.zeros_like(s_init)
@@ -543,7 +567,9 @@ class Mol1Pipeline:
                         input_feature_dict,
                         z_cur,
                         precomputed_template_at=precomputed_templates,
+                        n_valid=n_tok,
                         chunk_size=chunk_size,
+                        ccl=ccl,
                     )
                     if isinstance(tmpl_u, ttnn.Tensor):
                         z_next = ttnn.add(z_cur, tmpl_u)
@@ -566,18 +592,22 @@ class Mol1Pipeline:
                             cycle_msa_dict,
                             z_cur,
                             s_inputs,
+                            n_valid=n_tok,
                             chunk_size=chunk_size,
                             pair_transition_chunk_size=msa_pair_transition_chunk_size,
                             sample_msa=False,
+                            ccl=ccl,
                         )
                     else:
                         z_next = self.msa_module(
                             input_feature_dict,
                             z_cur,
                             s_inputs,
+                            n_valid=n_tok,
                             chunk_size=chunk_size,
                             pair_transition_chunk_size=msa_pair_transition_chunk_size,
                             sample_msa=sample_msa,
+                            ccl=ccl,
                         )
                     if z_next is not z_cur:
                         ttnn.deallocate(z_cur)
@@ -593,9 +623,11 @@ class Mol1Pipeline:
                     s_cur,
                     z_cur,
                     pair_mask=None,
+                    n_valid=n_tok,
                     chunk_size=chunk_size,
                     pairmixer_transition_chunk_size=pairmixer_transition_chunk_size,
                     pairformer_transition_chunk_size=pairformer_transition_chunk_size,
+                    ccl=ccl,
                 )
                 if s_next is not s_cur:
                     ttnn.deallocate(s_cur)
@@ -608,23 +640,35 @@ class Mol1Pipeline:
                 dt_c = time.perf_counter() - t_c0
                 cycle_times.append(dt_c)
                 if log_progress:
+                    mode_tag = f"sharded-{ccl.num_devices}chip" if ccl is not None else "replicated"
                     print(
-                        f"[Mol1Pipeline] Trunk cycle {cycle_no + 1}/{N_cycle} (N={n_tok}): {dt_c:.2f}s",
+                        f"[Mol1Pipeline] Trunk cycle {cycle_no + 1}/{N_cycle} (N={n_tok}, {mode_tag}): {dt_c:.2f}s",
                         flush=True,
                     )
                 if cycle_hook is not None:
-                    cycle_hook(cycle_no, s_cur, z_cur)
+                    if ccl is not None:
+                        z_hook = ccl.gather_to_replicated(z_cur, n_tok)
+                        try:
+                            cycle_hook(cycle_no, s_cur, z_hook)
+                        finally:
+                            ttnn.deallocate(z_hook)
+                    else:
+                        cycle_hook(cycle_no, s_cur, z_cur)
+
+            if ccl is not None:
+                z_full = ccl.gather_to_replicated(z_cur, n_tok)
+                ttnn.deallocate(z_cur)
+                z_cur = z_full
         finally:
             ttnn.deallocate(s_init)
             ttnn.deallocate(z_init)
-            if precomputed_templates is not None:
-                for t_at in precomputed_templates:
-                    ttnn.deallocate(t_at)
+            TTTemplateEmbedder.release_template_features(precomputed_templates)
 
         timing_info = {
             "init_s": t_init_done - t_start,
             "cycle_times_s": cycle_times,
             "trunk_total_s": time.perf_counter() - t_start,
+            "trunk_parallel_devices": ccl.num_devices if ccl is not None else 1,
         }
         return s_inputs, s_cur, z_cur, timing_info
 

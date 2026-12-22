@@ -34,6 +34,7 @@ import ttnn
 from models.experimental.mol1.config import Mol1Config, Mol1ParallelConfig
 from models.experimental.mol1.features import DiffusionNoisePack, write_cif_structure
 from models.experimental.mol1.metrics import evaluate_mol1_parity
+from models.experimental.mol1.parallel import close_mol1_mesh_device, open_mol1_mesh_device
 from models.experimental.mol1.pipeline import Mol1Pipeline, create_pipeline
 from models.experimental.mol1.tests.utils import compute_quality_metrics
 
@@ -72,9 +73,10 @@ def _load_fixture_bundle(fixtures_dir: Path, name: str) -> dict[str, Any]:
 def _open_quietbox_or_single() -> tuple[ttnn.MeshDevice, Mol1ParallelConfig]:
     num_dev = int(ttnn.get_num_devices())
     if num_dev >= 4:
-        mesh = ttnn.open_mesh_device(ttnn.MeshShape(2, 2))
-        return mesh, Mol1ParallelConfig.quietbox_2x2()
-    mesh = ttnn.open_mesh_device(ttnn.MeshShape(1, 1))
+        mesh = open_mol1_mesh_device()
+        mshape = (int(mesh.shape[0]), int(mesh.shape[1]))
+        return mesh, Mol1ParallelConfig(mesh_shape=mshape, pair_row_parallel=4, sample_dp=4)
+    mesh = open_mol1_mesh_device((1, 1), enable_fabric=False)
     return mesh, Mol1ParallelConfig.single_device()
 
 
@@ -259,7 +261,7 @@ def test_pipeline_7r6r_end_to_end_quietbox():
         )
         pipeline.deallocate_weights()
     finally:
-        ttnn.close_mesh_device(mesh)
+        close_mol1_mesh_device(mesh)
 
     wall_total_s = time.perf_counter() - t_wall_start
     print(f"[E2E_7r6r] Wall total (incl. device open + model load {load_s:.1f}s): {wall_total_s:.2f}s", flush=True)
@@ -431,7 +433,7 @@ def test_pipeline_7r6r_single_chip_1x1_smoke():
         )
         pipeline.deallocate_weights()
     finally:
-        ttnn.close_mesh_device(mesh)
+        close_mol1_mesh_device(mesh)
 
     assert not torch.isnan(out["coordinate"]).any() and not torch.isinf(out["coordinate"]).any()
     if "s_cycle1" in ref_out and "z_cycle1" in ref_out:
@@ -479,7 +481,7 @@ def test_pipeline_9fm7_template_1pass_smoke():
         )
         pipeline.deallocate_weights()
     finally:
-        ttnn.close_mesh_device(mesh)
+        close_mol1_mesh_device(mesh)
 
     assert not torch.isnan(out["coordinate"]).any() and not torch.isinf(out["coordinate"]).any()
     print(
@@ -522,7 +524,7 @@ def test_pipeline_full_size_optin(workload: str):
         )
         pipeline.deallocate_weights()
     finally:
-        ttnn.close_mesh_device(mesh)
+        close_mol1_mesh_device(mesh)
 
     assert not torch.isnan(out["coordinate"]).any() and not torch.isinf(out["coordinate"]).any()
     print(

@@ -181,8 +181,17 @@ class TriangleMultiplicationOp:
         n_valid: Optional[int] = None,
         pair_mask: Optional[ttnn.Tensor] = None,
         zero_padded_output: bool = False,
+        ccl=None,
     ) -> ttnn.Tensor:
-        """Run TriMul on a single 3D pair tensor ``[N_in, N_in, c_z]``."""
+        """Run TriMul on a single 3D pair tensor ``[N_in, N_in, c_z]`` (or row-sharded ``[N_pad/P, N_pad, c_z]``)."""
+        if ccl is not None:
+            return self._forward_single_sharded(
+                z,
+                ccl=ccl,
+                n_valid=n_valid,
+                pair_mask=pair_mask,
+                zero_padded_output=zero_padded_output,
+            )
         n_in = int(z.shape[0])
         assert int(z.shape[1]) == n_in, f"Expected square pair tensor [N, N, C], got {tuple(z.shape)}"
         effective_valid = n_in if n_valid is None else int(n_valid)
@@ -293,6 +302,162 @@ class TriangleMultiplicationOp:
 
         return out
 
+    def _forward_single_sharded(
+        self,
+        z: ttnn.Tensor,
+        *,
+        ccl,
+        n_valid: Optional[int] = None,
+        pair_mask: Optional[ttnn.Tensor] = None,
+        zero_padded_output: bool = False,
+    ) -> ttnn.Tensor:
+        """Run 4-chip row-sharded TriMul on local shard ``[N_pad/P, N_pad, c_z]``."""
+        shard_rows = int(z.shape[0])
+        n_pad = int(z.shape[1])
+        assert shard_rows * ccl.num_devices == n_pad, (
+            f"Expected row-sharded pair tensor [N_pad/{ccl.num_devices}, N_pad, C], got {tuple(z.shape)}"
+        )
+        effective_valid = n_pad if n_valid is None else int(n_valid)
+        assert 0 < effective_valid <= n_pad, f"Invalid n_valid={effective_valid} for n_pad={n_pad}"
+
+        # 1. Input LayerNorm (100% local on [shard_rows, n_pad, c_z])
+        z_norm = ttnn.layer_norm(
+            z,
+            weight=self.ln_in_weight,
+            bias=self.ln_in_bias,
+            epsilon=self.eps,
+            program_config=self.ln_program_config,
+            compute_kernel_config=self.ln_compute_config,
+        )
+
+        # 2. Fused [a, b] and [a_gate, b_gate] projections (100% local)
+        ab_proj = minimal_matmul_linear(
+            z_norm,
+            self.w_ab_proj,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+        )
+        ab_gate = minimal_matmul_linear(
+            z_norm,
+            self.w_ab_gate,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+            fused_activation=ttnn.UnaryOpType.SIGMOID,
+        )
+        ab = ttnn.multiply(ab_proj, ab_gate)
+        ttnn.deallocate(ab_proj)
+        ttnn.deallocate(ab_gate)
+
+        # 3. Strict local valid-pair zero-masking BEFORE contraction over k
+        owns_mask = False
+        valid_mask = None
+        if effective_valid < n_pad or n_pad % TILE_SIZE != 0:
+            valid_mask = ccl.get_sharded_valid_pair_mask(effective_valid, n_pad, self.dtype)
+        if pair_mask is not None:
+            pm = pair_mask
+            if len(pm.shape) == 2:
+                pm = ttnn.unsqueeze(pm, -1)
+            if valid_mask is not None:
+                valid_mask = ttnn.multiply(pm, valid_mask)
+                owns_mask = True
+            else:
+                valid_mask = pm
+
+        if valid_mask is not None:
+            ab_masked = ttnn.multiply(ab, valid_mask)
+            ttnn.deallocate(ab)
+            ab = ab_masked
+
+        # 4. Split [a, b] locally
+        a = ttnn.slice(ab, [0, 0, 0], [shard_rows, n_pad, self.c_hidden], pad_value=0.0)
+        b = ttnn.slice(ab, [0, 0, self.c_hidden], [shard_rows, n_pad, 2 * self.c_hidden], pad_value=0.0)
+        ttnn.deallocate(ab)
+
+        # 5. Distributed triangular contraction (1 collective per TriMul)
+        if self.outgoing:
+            # Outgoing: p[c, i_local, j] = sum_k a[i_local, k, c] * b_full[j, k, c]
+            a_perm = ttnn.permute(a, (2, 0, 1), pad_value=0.0)  # [C, shard_rows, n_pad]
+            b_local_perm = ttnn.permute(b, (2, 1, 0), pad_value=0.0)  # [C, n_pad, shard_rows]
+            ttnn.deallocate(a)
+            ttnn.deallocate(b)
+
+            b_full_perm, owns_b_full = ccl.all_gather_dim_last(b_local_perm)  # [C, n_pad, n_pad]
+            ttnn.deallocate(b_local_perm)
+
+            if self.dtype == ttnn.float32:
+                p = fp32_matmul_accurate(a_perm, b_full_perm, device=self.device)
+            else:
+                p = ttnn.matmul(a_perm, b_full_perm, compute_kernel_config=self.mm_compute_config)
+            ttnn.deallocate(a_perm)
+            if owns_b_full:
+                ttnn.deallocate(b_full_perm)
+
+            x = ttnn.permute(p, (1, 2, 0), pad_value=0.0)  # [shard_rows, n_pad, C]
+            ttnn.deallocate(p)
+        else:
+            # Incoming: p_partial[c, i, j] = sum_{k_local} a[k_local, i, c] * b[k_local, j, c]
+            # Reduce-scatter dim 1 of [C, n_pad, n_pad] -> [C, shard_rows, n_pad], then 4x smaller permute!
+            a_perm = ttnn.permute(a, (2, 1, 0), pad_value=0.0)  # [C, n_pad, shard_rows]
+            b_perm = ttnn.permute(b, (2, 0, 1), pad_value=0.0)  # [C, shard_rows, n_pad]
+            ttnn.deallocate(a)
+            ttnn.deallocate(b)
+
+            if self.dtype == ttnn.float32:
+                p_partial = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+            else:
+                p_partial = ttnn.matmul(a_perm, b_perm, compute_kernel_config=self.mm_compute_config)
+            ttnn.deallocate(a_perm)
+            ttnn.deallocate(b_perm)
+
+            p, owns_p = ccl.reduce_scatter_dim1_3d(p_partial)  # [C, shard_rows, n_pad]
+            ttnn.deallocate(p_partial)
+
+            x = ttnn.permute(p, (1, 2, 0), pad_value=0.0)  # [shard_rows, n_pad, C]
+            if owns_p:
+                ttnn.deallocate(p)
+
+        # 6. Output LayerNorm -> linear_z -> output gate sigmoid(linear_g(z_norm)) (100% local)
+        x_norm = ttnn.layer_norm(
+            x,
+            weight=self.ln_out_weight,
+            bias=self.ln_out_bias,
+            epsilon=self.eps,
+            program_config=self.ln_program_config,
+            compute_kernel_config=self.ln_compute_config,
+        )
+        ttnn.deallocate(x)
+
+        x_proj = minimal_matmul_linear(
+            x_norm,
+            self.w_z,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+        )
+        ttnn.deallocate(x_norm)
+
+        g = minimal_matmul_linear(
+            z_norm,
+            self.w_g,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+            fused_activation=ttnn.UnaryOpType.SIGMOID,
+        )
+        ttnn.deallocate(z_norm)
+
+        out = ttnn.multiply(x_proj, g)
+        ttnn.deallocate(x_proj)
+        ttnn.deallocate(g)
+
+        if zero_padded_output and valid_mask is not None:
+            out_masked = ttnn.multiply(out, valid_mask)
+            ttnn.deallocate(out)
+            out = out_masked
+
+        if owns_mask and valid_mask is not None:
+            ttnn.deallocate(valid_mask)
+
+        return out
+
     def __call__(
         self,
         z: ttnn.Tensor,
@@ -300,14 +465,16 @@ class TriangleMultiplicationOp:
         n_valid: Optional[int] = None,
         pair_mask: Optional[ttnn.Tensor] = None,
         zero_padded_output: bool = False,
+        ccl=None,
     ) -> ttnn.Tensor:
-        """Forward pass for ``z`` of shape ``[N, N, c_z]`` or ``[B, N, N, c_z]``."""
+        """Forward pass for ``z`` of shape ``[N, N, c_z]`` or ``[B, N, N, c_z]`` (or row-sharded)."""
         if len(z.shape) == 3:
             return self._forward_single(
                 z,
                 n_valid=n_valid,
                 pair_mask=pair_mask,
                 zero_padded_output=zero_padded_output,
+                ccl=ccl,
             )
         if len(z.shape) == 4:
             batch = int(z.shape[0])
@@ -608,8 +775,18 @@ class TriangleAttentionOp:
         pair_mask: Optional[ttnn.Tensor] = None,
         chunk_size: Optional[int] = None,
         neg_inf: float = float("-inf"),
+        ccl=None,
     ) -> ttnn.Tensor:
-        """Run TriangleAttention on a single 3D pair tensor ``[N_in, N_in, c_in]``."""
+        """Run TriangleAttention on a single 3D pair tensor ``[N_in, N_in, c_in]`` (or row-sharded)."""
+        if ccl is not None:
+            return self._forward_single_sharded(
+                x,
+                ccl=ccl,
+                n_valid=n_valid,
+                pair_mask=pair_mask,
+                chunk_size=chunk_size,
+                neg_inf=neg_inf,
+            )
         n_in = int(x.shape[0])
         assert int(x.shape[1]) == n_in, f"Expected square pair tensor [N, N, C], got {tuple(x.shape)}"
         effective_valid = n_in if n_valid is None else int(n_valid)
@@ -744,6 +921,108 @@ class TriangleAttentionOp:
 
         return out
 
+    def _forward_single_sharded(
+        self,
+        x: ttnn.Tensor,
+        *,
+        ccl,
+        n_valid: Optional[int] = None,
+        pair_mask: Optional[ttnn.Tensor] = None,
+        chunk_size: Optional[int] = None,
+        neg_inf: float = float("-inf"),
+    ) -> ttnn.Tensor:
+        """Run 4-chip row-sharded TriangleAttention on local shard ``[N_pad/P, N_pad, c_in]``."""
+        assert pair_mask is None, "General per-entry pair_mask is not yet supported in sharded TriangleAttentionOp"
+        shard_rows = int(x.shape[0])
+        n_pad = int(x.shape[1])
+        assert shard_rows * ccl.num_devices == n_pad, (
+            f"Expected row-sharded pair tensor [N_pad/{ccl.num_devices}, N_pad, C], got {tuple(x.shape)}"
+        )
+        assert n_pad % TILE_SIZE == 0, f"Sharded TriangleAttentionOp expects tile-aligned n_pad, got {n_pad}"
+        effective_valid = n_pad if n_valid is None else int(n_valid)
+        assert 0 < effective_valid <= n_pad, f"Invalid n_valid={effective_valid} for n_pad={n_pad}"
+
+        # Ending-node attention performs distributed transpose [row_shard, col_full, C] -> [col_shard, row_full, C].
+        if not self.starting:
+            x_in, is_col_major = ccl.transpose_row_to_col(x)
+        else:
+            x_in = x
+            is_col_major = False
+
+        x_norm = ttnn.layer_norm(
+            x_in,
+            weight=self.ln_weight,
+            bias=self.ln_bias,
+            epsilon=self.eps,
+            program_config=self.ln_program_config,
+            compute_kernel_config=self.ln_compute_config,
+        )
+        if not self.starting:
+            ttnn.deallocate(x_in)
+
+        # Compute local triangle bias [shard_rows, n_pad, H], then tiny all-gather -> [n_pad, n_pad, H]
+        bias_local = minimal_matmul_linear(
+            x_norm,
+            self.w_bias,
+            device=self.device,
+            compute_kernel_config=self.mm_compute_config,
+        )
+        bias_full, owns_bias_full = ccl.all_gather_dim0(bias_local, col_major=is_col_major)
+        ttnn.deallocate(bias_local)
+
+        bias_hnn = ttnn.permute(bias_full, (2, 0, 1), pad_value=0.0)
+        if owns_bias_full:
+            ttnn.deallocate(bias_full)
+        triangle_bias = ttnn.unsqueeze(bias_hnn, 0)  # [1, H, n_pad, n_pad]
+
+        if effective_valid < n_pad:
+            key_pad_bias = ccl.get_key_pad_bias(effective_valid, n_pad, self.dtype, neg_inf)
+            tb_masked = ttnn.add(triangle_bias, key_pad_bias)
+            ttnn.deallocate(triangle_bias)
+            triangle_bias = tb_masked
+
+        effective_chunk = chunk_size
+        if effective_chunk is None and self.dtype == ttnn.float32:
+            effective_chunk = self.default_fp32_chunk_size
+        sdpa_cfg = None if self.dtype == ttnn.float32 else self._sdpa_program_config(n_pad)
+
+        if effective_chunk is None or effective_chunk >= shard_rows:
+            out = self._run_chunk_attention(
+                x_norm,
+                triangle_bias,
+                n_in=n_pad,
+                n_padded=n_pad,
+                sdpa_program_config=sdpa_cfg,
+            )
+        else:
+            out_chunks = []
+            for start in range(0, shard_rows, effective_chunk):
+                end = min(start + effective_chunk, shard_rows)
+                x_chunk = ttnn.slice(x_norm, [start, 0, 0], [end, n_pad, self.c_in], pad_value=0.0)
+                out_c = self._run_chunk_attention(
+                    x_chunk,
+                    triangle_bias,
+                    n_in=n_pad,
+                    n_padded=n_pad,
+                    sdpa_program_config=sdpa_cfg,
+                )
+                ttnn.deallocate(x_chunk)
+                out_chunks.append(out_c)
+            out = out_chunks[0] if len(out_chunks) == 1 else ttnn.concat(out_chunks, dim=0)
+            if len(out_chunks) > 1:
+                for c in out_chunks:
+                    ttnn.deallocate(c)
+
+        ttnn.deallocate(x_norm)
+        ttnn.deallocate(triangle_bias)
+
+        if not self.starting:
+            out_t = ccl.transpose_col_to_row(out, is_col_major=is_col_major)
+            ttnn.deallocate(out)
+            out = out_t
+
+        return out
+
     def __call__(
         self,
         x: ttnn.Tensor,
@@ -752,8 +1031,9 @@ class TriangleAttentionOp:
         pair_mask: Optional[ttnn.Tensor] = None,
         chunk_size: Optional[int] = None,
         neg_inf: float = float("-inf"),
+        ccl=None,
     ) -> ttnn.Tensor:
-        """Forward pass for ``x`` of shape ``[N, N, c_in]`` or ``[B, N, N, c_in]``."""
+        """Forward pass for ``x`` of shape ``[N, N, c_in]`` or ``[B, N, N, c_in]`` (or row-sharded)."""
         if len(x.shape) == 3:
             return self._forward_single(
                 x,
@@ -761,6 +1041,7 @@ class TriangleAttentionOp:
                 pair_mask=pair_mask,
                 chunk_size=chunk_size,
                 neg_inf=neg_inf,
+                ccl=ccl,
             )
         if len(x.shape) == 4:
             batch = int(x.shape[0])
