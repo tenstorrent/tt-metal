@@ -208,13 +208,21 @@ Tensor compose_flash_indices(
     check(scores, bf16, {1, 1, 160, width});
     TT_FATAL(width <= (1u << 24), "Flash pair positions must fit in 24 bits");
     check(ranked, u32, {1, 1, 160, k});
-    check(indices, u32, {1, 1, 160, 640});
+    const uint32_t output_width = !striped && indices.logical_shape() == ttnn::Shape({1, 1, 160, 512}) ? 512 : 640;
+    check(indices, u32, {1, 1, 160, output_width});
     // Two 1024-index buffers, output, histogram, score block and alignment.
     constexpr uint32_t scratch = (2 * 1024 + 640 + 256) * 4 + 512 + 64;
     return run(
-        {"compose_indices.cpp", {width, slots * depth, k, striped ? width / 32 : 0}, scratch, 3},
+        {"compose_indices.cpp", {width, slots * depth, k, striped ? width / 32 : 0, output_width}, scratch, 3},
         record,
         {record, scores, ranked, indices});
+}
+
+Tensor attach_flash_window(const Tensor& record, const Tensor& compact, const Tensor& indices, uint32_t slots) {
+    TT_FATAL(slots && slots <= (UINT32_MAX - 160 * 512) / depth, "Invalid window slot count");
+    check(compact, u32, {1, 1, 160, 512});
+    check(indices, u32, {1, 1, 160, 640});
+    return run({"attach_window.cpp", {slots * depth}, (640 + 512) * 4 + 64, 2}, record, {record, compact, indices});
 }
 
 Tensor publish_flash_cache(
