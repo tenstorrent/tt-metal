@@ -22,36 +22,65 @@ COLS = PHASE_COLS + ["total_ms"]
 
 def parse(lines):
     pattern = re.compile(r"\[NAIVE_PROFILER\]\s+(\S+)\s+timestamp_us=(\d+)")
-    timestamps = {}  # marker -> timestamp_us for current step
+    phase_for_pair = {(start, end): name for name, start, end in PHASE_PAIRS}
+    phase_markers = {marker for pair in phase_for_pair for marker in pair}
+    phase_totals = {}
+    other_ms = 0.0
+    other_seen = False
     steps = []
+    last_marker = None
+    last_ts = None
     prev_optimizer_done_ts = None
+    other_anchor_ts = None
+    optimizer_done_ts = None
 
     for line in lines:
         m = pattern.search(line)
         if not m:
             continue
         marker, ts = m.group(1), int(m.group(2))
-        timestamps[marker] = ts
 
         if marker.startswith("iteration_"):
-            row = {}
-            for name, start, end in PHASE_PAIRS:
-                if start in timestamps and end in timestamps:
-                    row[name] = (timestamps[end] - timestamps[start]) / 1000.0
-
-            # "other" = everything between optimizer_step_done of the previous
-            # iteration and dataloader_step_done of this iteration.
-            if prev_optimizer_done_ts is not None and "dataloader_step_done" in timestamps:
-                row["other_ms"] = (timestamps["dataloader_step_done"] - prev_optimizer_done_ts) / 1000.0
-
-            if "optimizer_step_done" in timestamps:
-                prev_optimizer_done_ts = timestamps["optimizer_step_done"]
-
+            row = dict(phase_totals)
+            if other_seen:
+                row["other_ms"] = other_ms
             if row:
                 row["total_ms"] = sum(row.get(c, 0.0) for c in PHASE_COLS)
                 row["step"] = marker
                 steps.append(row)
-            timestamps.clear()
+            if optimizer_done_ts is not None:
+                prev_optimizer_done_ts = optimizer_done_ts
+            other_anchor_ts = prev_optimizer_done_ts
+            phase_totals = {}
+            other_ms = 0.0
+            other_seen = False
+            optimizer_done_ts = None
+            last_marker = None
+            last_ts = None
+            continue
+
+        if marker not in phase_markers:
+            continue
+
+        if last_marker is not None:
+            phase = phase_for_pair.get((last_marker, marker))
+            if phase is not None:
+                phase_totals[phase] = phase_totals.get(phase, 0.0) + (ts - last_ts) / 1000.0
+
+        if marker == "dataloader_step_done":
+            if other_anchor_ts is not None:
+                other_ms += (ts - other_anchor_ts) / 1000.0
+                other_seen = True
+                other_anchor_ts = None
+            elif last_marker == "backward_pass_done":
+                other_ms += (ts - last_ts) / 1000.0
+                other_seen = True
+
+        if marker == "optimizer_step_done":
+            optimizer_done_ts = ts
+
+        last_marker = marker
+        last_ts = ts
 
     return steps
 
