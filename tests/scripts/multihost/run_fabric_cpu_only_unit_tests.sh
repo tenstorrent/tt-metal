@@ -558,6 +558,8 @@ fi # bh-6u
 ######################################
 if run_group "bh-single-galaxy"; then
 
+run_test python3 -m pytest tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/test_sparse_dispatch_2d_host.py::test_harvested_ports_avoid_codec_workers
+
 for mock in \
     "${SC16_REVAB_AISLED_SINGLE_GALAXY_CLUSTER_DESC}" \
     "${SC16_REVC_AISLEC_SINGLE_GALAXY_CLUSTER_DESC}" \
