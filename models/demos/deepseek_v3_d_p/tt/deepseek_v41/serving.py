@@ -109,7 +109,7 @@ class ServedCache(KvCaches):
         self._write(0, layer, metadata, ring)
 
     def history(self, layer, metadata, kv, gathered_keys):
-        """Publish the pair owner's active KV prefix or the terminal head's current KV chunk."""
+        """Publish the current compute chunk for either pair owners or the terminal head."""
         cid = 3 if layer == 20 else 1
         self._write(cid, layer, metadata, kv)
         e4m3, scale = ttnn.experimental.deepseek_prefill.per_token_cast_to_fp8(

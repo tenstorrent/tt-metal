@@ -28,6 +28,7 @@ struct FlashProgram {
     uint32_t scratch;
     uint32_t result;
     bool single_core = false;
+    bool preserve_sharding = false;
 };
 
 struct FlashBuffers {
@@ -88,6 +89,16 @@ struct FlashDeviceOperation {
 
     static TensorSpec compute_output_specs(const FlashProgram& spec, const FlashBuffers& buffers) {
         return buffers.tensors[spec.result].tensor_spec();
+    }
+
+    static std::vector<TensorTopology> compute_output_topologies(
+        const FlashProgram& spec, const FlashBuffers& buffers) {
+        // The active shard aliases its output. Default placement inference drops
+        // the second axis when both axes shard the same sequence dimension.
+        if (spec.preserve_sharding) {
+            return {buffers.tensors[spec.result].tensor_topology()};
+        }
+        return {};
     }
 
     static Tensor create_output_tensors(const FlashProgram& spec, const FlashBuffers& buffers) {
@@ -187,29 +198,26 @@ Tensor stage_flash_history(
     check(storage, bf16, {slots, 1, stride, width});
     check(prefix, u32, {1, 1, 1, 1});
     return run(
-        {"history.cpp", {slots, capacity, 2 * width}, 16448, 3}, record, {record, values, storage, shard, prefix});
-}
-
-Tensor restore_flash_history(const Tensor& record, const Tensor& gathered, const Tensor& active) {
-    const uint32_t extent = rows(active);
-    const uint32_t width = active.logical_shape()[-1];
-    TT_FATAL(width == 128 || width == 512, "Expected 128 index or 512 KV channels");
-    // The index scorer needs a chunk of extra rows for its built-in mask.
-    const uint32_t guard = width == 128 ? chunk : 0;
-    TT_FATAL(extent >= guard + chunk / 2, "Insufficient active history capacity");
-    const uint32_t capacity = extent - guard;
-    TT_FATAL(capacity <= (1u << 24) && capacity % 32 == 0, "Invalid pair capacity");
-    const uint32_t stride = flash_pairs::stride(capacity);
-    check(gathered, bf16, {1, 1, stride * 32, width});
-    check(active, bf16, {1, 1, extent, width});
-    return run({"restore_history.cpp", {capacity, 2 * width}, 16448, 2}, record, {record, gathered, active});
+        {.kernel = "history.cpp",
+         .constants = {slots, capacity, 2 * width},
+         .scratch = 16448,
+         .result = 3,
+         .preserve_sharding = true},
+        record,
+        {record, values, storage, shard, prefix});
 }
 
 Tensor compose_flash_indices(
-    const Tensor& record, const Tensor& scores, const Tensor& ranked, const Tensor& indices, uint32_t slots) {
+    const Tensor& record,
+    const Tensor& scores,
+    const Tensor& ranked,
+    const Tensor& indices,
+    uint32_t slots,
+    bool striped) {
     TT_FATAL(slots && scores.logical_shape().rank() == 4, "Expected slots and rank-four scores");
     const uint32_t width = scores.logical_shape()[-1];
     TT_FATAL(width >= chunk / 2 && width % 32 == 0, "Expected aligned pair scores");
+    TT_FATAL(!striped || width % flash_pairs::slab == 0, "Striped scores require whole 1024-pair slabs");
     // Ring scores have no trailing guard. The record bounds the visible prefix for either layout.
     TT_FATAL(ranked.logical_shape().rank() == 4, "Expected rank-four indices");
     const uint32_t k = ranked.logical_shape()[-1];
@@ -221,7 +229,9 @@ Tensor compose_flash_indices(
     // Two 1024-index buffers, output, histogram, score block and alignment.
     constexpr uint32_t scratch = (2 * 1024 + 640 + 256) * 4 + 512 + 64;
     return run(
-        {"compose_indices.cpp", {width, slots * depth, k}, scratch, 3}, record, {record, scores, ranked, indices});
+        {"compose_indices.cpp", {width, slots * depth, k, striped ? width / 32 : 0}, scratch, 3},
+        record,
+        {record, scores, ranked, indices});
 }
 
 Tensor publish_flash_cache(
@@ -249,7 +259,7 @@ Tensor publish_flash_cache(
         check(values, DataType::FP8_E4M3, {1, 1, chunk / ratio, 128});
         check(*scales, DataType::FLOAT32, {1, 1, chunk / ratio, 1});
     } else {
-        const uint32_t kv_rows = ratio == 1 ? chunk : capacity / ratio;
+        const uint32_t kv_rows = chunk / ratio;
         check(values, bf16, {1, 1, snapshot ? slots * depth : kv_rows, 512});
     }
     return run(

@@ -20,6 +20,7 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.input import FlashInput
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.output import TtV41Output
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.rope import FlashAngles
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
+from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import declared_seq_shard_factor
 
 
 def test_output_projection_weights():
@@ -220,6 +221,8 @@ def test_sparse_owner_and_consumer(mesh_device):
 
     for _ in range(2):
         forward()
+        assert declared_seq_shard_factor(source.history.scratch.kv_shard) == 32
+        assert declared_seq_shard_factor(source.history.active_keys) == 32
     trace = ttnn.begin_trace_capture(mesh, cq_id=0)
     try:
         outputs = forward()
@@ -230,8 +233,13 @@ def test_sparse_owner_and_consumer(mesh_device):
         selected = read_shards(source.selected).reshape(5120, 640)
         assert torch.equal(selected[:, :128], (pos.T - 127 + torch.arange(128)) % DEPTH)
         ids = selected[:, 128:].contiguous() - 2 * DEPTH
-        assert (ids >= 0).all() and (ids < ((pos.T + 1) // 2)).all()
-        assert (ids.sort(dim=-1).values.diff(dim=-1) > 0).all()
+        stride = source.history.stride
+        assert (ids >= 0).all() and (ids < 32 * stride).all()
+        # Invert the chip-major gather before comparing absolute winners.
+        local = ids % stride
+        ids = (local // 32 * 32 + ids // stride) * 32 + local % 32
+        assert (ids < ((pos.T + 1) // 2)).all()
+        assert (ids.diff(dim=-1) > 0).all()
         ranks = torch.searchsorted(gold, ids).clamp_max(511)
         overlap = (gold.gather(1, ranks) == ids).float().mean()
         print(f"[SC1] layer 2 selected pair overlap {overlap.item()}", flush=True)

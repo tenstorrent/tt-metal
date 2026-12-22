@@ -38,17 +38,19 @@ Tensor stage_flash_history(
     const Tensor& prefix,
     uint32_t capacity);
 
-// Convert the bounded chip-major gather to natural pair order for replicated consumers.
-Tensor restore_flash_history(const Tensor& record, const Tensor& gathered, const Tensor& active);
-
 // Write local attention indices in window order then pair-position order.
 // Before dispatch or replay validate record against the allocated window slots
 // (slot < slots) and score capacity. The kernel uses the slot directly as an offset.
 Tensor compose_flash_indices(
-    const Tensor& record, const Tensor& scores, const Tensor& ranked, const Tensor& indices, uint32_t slots);
+    const Tensor& record,
+    const Tensor& scores,
+    const Tensor& ranked,
+    const Tensor& indices,
+    uint32_t slots,
+    bool striped);
 
 // Write decoder snapshots or striped KV and FP8 index records to caller-owned pages.
-// Terminal KV and all keys start at the current compute chunk. Pair KV includes the prefix.
+// Both KV and keys start at the current compute chunk.
 Tensor publish_flash_cache(
     const Tensor& record,
     const Tensor& values,

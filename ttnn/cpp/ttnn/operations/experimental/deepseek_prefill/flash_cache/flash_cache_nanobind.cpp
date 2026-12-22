@@ -43,17 +43,10 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("shard").noconvert(),
         nb::arg("prefix").noconvert(),
         nb::arg("capacity"));
-    ttnn::bind_function<"restore_flash_history", "ttnn.experimental.deepseek_prefill.">(
-        mod,
-        "Restore a gathered chip-major prefix to natural pair order through the committed end.",
-        &restore_flash_history,
-        nb::arg("record").noconvert(),
-        nb::arg("gathered").noconvert(),
-        nb::arg("active").noconvert());
     ttnn::bind_function<"compose_flash_indices", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Compose the window and 512 pairs from 1024 or 2048 ranked indices returned by topk_large_indices over finite "
-        "scores. "
+        "scores. With striped=True, translate absolute winners to chip-major KV addresses at the score width. "
         "Before dispatch or replay, validate the device record [slot, start, end] against score capacity and "
         "the allocated window count slots (0 <= slot < slots). The slot is used directly as an offset.",
         &compose_flash_indices,
@@ -61,11 +54,12 @@ void bind_flash_cache(nb::module_& mod) {
         nb::arg("scores").noconvert(),
         nb::arg("ranked").noconvert(),
         nb::arg("indices").noconvert(),
-        nb::arg("slots"));
+        nb::arg("slots"),
+        nb::arg("striped") = false);
     ttnn::bind_function<"publish_flash_cache", "ttnn.experimental.deepseek_prefill.">(
         mod,
         "Write decoder snapshots or striped KV and FP8 index records to caller-owned pages. "
-        "Use the current chunk for terminal KV and all keys, and the active prefix for pair KV.",
+        "Use the current compute chunk for both KV and keys.",
         &publish_flash_cache,
         nb::arg("record").noconvert(),
         nb::arg("values").noconvert(),

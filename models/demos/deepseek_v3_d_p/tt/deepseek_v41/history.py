@@ -4,6 +4,8 @@
 """Device-selected slot history and pair selection shared by adjacent Flash blocks."""
 
 import ttnn
+from models.demos.deepseek_v3_d_p.tt.tt_ccl import get_tt_ccl
+from models.demos.deepseek_v3_d_p.utils.sub_device_trace import SubDeviceTraceController
 
 from .bfp4 import bfp4_round_trip
 from .compression import HistoryProjection
@@ -26,13 +28,15 @@ class HistoryScratch:
 
     def __init__(self, storage, *, two_level_cutover=None):
         mesh = storage.mesh
+        self.mesh = mesh
+        self.overlap = None
+        self.controller = None
         self.capacity = storage.max_seq_len // 2
         self.stride = history_stride(self.capacity)
         self.prefix = uint32_buffer(mesh, 1, 1, 1, 1)
         self.kv_shard = history_shard(mesh, 1, self.stride, 512)
         self.key_shard = history_shard(mesh, 1, self.stride, 128)
         self.kv_gather = history_buffer(mesh, self.stride * 32, 512)
-        self.kv = history_buffer(mesh, self.capacity, 512)
         # topk_large_indices selects 2048 blocks of 32 pairs. Its maxima pass
         # supports at most 2M keys. Unsupported widths keep the single-level path.
         width = self.stride * 32
@@ -48,20 +52,65 @@ class HistoryScratch:
             )
             self.two_level_cutover = two_level_cutover
 
-    def gather(self, metadata, shard, gathered, active):
+    def enable_overlap(self, profile):
+        self.ccl = get_tt_ccl(self.mesh)
+        self.overlap = self.ccl.get_sparse_mla_overlap_resources(profile)
+        self.controller = SubDeviceTraceController(self.mesh)
+
+    def release_overlap(self):
+        # Called only after releasing all traces under their original managers.
+        if self.overlap is not None:
+            self.ccl.release_sparse_mla_overlap_manager()
+            self.overlap = self.controller = None
+
+    def gather(self, **options):
         # The kernel writes max(committed pairs - one slab, 0) on every replay.
         # The collective adds one slab, rounding up within each chip's fixed stride.
         ttnn.experimental.high_bw_all_gather(
-            shard,
+            self.kv_shard,
             dim=2,
-            output_tensor=gathered,
+            output_tensor=self.kv_gather,
             num_links=2,
             cluster_axis=None,
             full_mesh_outer_axis=0,
             gathered_prefix_tensor=self.prefix,
             gathered_slab_global=SLAB_ROWS,
+            **options,
         )
-        return ttnn.experimental.deepseek_prefill.restore_flash_history(metadata, gathered, active)
+
+    def rank_and_gather(self, scores, positions, **selection):
+        resources = self.overlap
+        if resources is None:
+            ranked = rank_pairs(scores, positions, **selection)
+            self.gather()
+            return ranked
+
+        # GLM's closed overlap region. NoC0 reads scores while the fabric
+        # routers write KV on NoC1. Clearing the manager joins both branches.
+        try:
+            self.controller.sub_device_load(resources.manager_id)
+            try:
+                ranked = rank_pairs(
+                    scores,
+                    positions,
+                    subdevice_id=resources.topk_subdevice_id,
+                    sub_core_grids=resources.topk_core_grid,
+                    dram_read_noc=ttnn.NOC.NOC_0,
+                    **selection,
+                )
+                self.gather(
+                    subdevice_id=resources.gather_subdevice_id,
+                    sub_core_grids=resources.gather_core_grid,
+                    ready_semaphore=resources.ready_semaphore,
+                    data_valid_semaphore=resources.data_valid_semaphore,
+                )
+            finally:
+                self.controller.sub_device_clear()
+        except BaseException:
+            self.controller.abort_capture()
+            self.ccl.reset_sparse_mla_overlap_semaphores()
+            raise
+        return ranked
 
 
 class History:
@@ -73,7 +122,7 @@ class History:
         self.stride = scratch.stride
         self.kv, self.keys = storage.history(layer)
         self.scratch = scratch
-        self.active_kv = scratch.kv
+        self.active_kv = scratch.kv_gather
         self.active_keys = scratch.key_shard
 
     def write(self, kv, keys, metadata):
@@ -86,10 +135,7 @@ class History:
             )
             return gathered
 
-        stage(kv, self.kv, self.scratch.kv_shard)
-        current_keys = stage(keys, self.keys, self.active_keys)
-        self.scratch.gather(metadata, self.scratch.kv_shard, self.scratch.kv_gather, self.active_kv)
-        return current_keys
+        return stage(kv, self.kv, self.scratch.kv_shard), stage(keys, self.keys, self.active_keys)
 
 
 def rank_pairs(
@@ -147,12 +193,15 @@ class PairSource:
 
     def update(self, norm, latent, rope, metadata, angles, positions):
         kv, keys = self.projection(norm, angles, positions)
-        gathered = self.history.write(bfp4_round_trip(kv), keys, metadata)
-        self.served.history(self.layer, metadata, self.history.active_kv, gathered)
+        current_kv, current_keys = self.history.write(bfp4_round_trip(kv), keys, metadata)
+        self.served.history(self.layer, metadata, current_kv, current_keys)
         q, weights = self.query(latent, norm, rope)
         # The global committed pair count is at least the longest query prefix
         # on any chip. With the same threshold, ranking never reads stale maxima.
         scratch = self.history.scratch
         selection = dict(block_max=scratch.block_max, two_level_cutover=scratch.two_level_cutover)
         scores = self.score(q, self.history.active_keys, weights, metadata, **selection)
-        select_pairs(metadata, scores, positions, self.selected, self.history.slots, **selection)
+        ranked = scratch.rank_and_gather(scores, positions, **selection)
+        ttnn.experimental.deepseek_prefill.compose_flash_indices(
+            metadata, scores, ranked, self.selected, self.history.slots, striped=True
+        )

@@ -25,12 +25,14 @@ def test_stage_history_bounds(expect_error):
     def rows(n):
         return ttnn.from_torch(torch.zeros(1, 1, n, 128, dtype=torch.bfloat16))
 
-    full, pairs = rows(5120), rows(2560)
+    full = rows(5120)
     prefix = ttnn.from_torch(torch.zeros(1, 1, 1, 1), dtype=ttnn.uint32)
     with expect_error(RuntimeError, "Expected 2560 paired history rows"):
         stage(record, full, full, full, prefix, 2560)
-    with expect_error(RuntimeError, "Insufficient active history capacity"):
-        ttnn.experimental.deepseek_prefill.restore_flash_history(record, full, pairs)
+    with expect_error(RuntimeError, "whole 1024-pair slabs"):
+        ttnn.experimental.deepseek_prefill.compose_flash_indices(
+            record, ttnn.from_torch(torch.zeros(1, 1, 160, 2560, dtype=torch.bfloat16)), full, full, 2, striped=True
+        )
 
 
 @pytest.mark.parametrize("mesh_device", [(8, 4)], indirect=True)
