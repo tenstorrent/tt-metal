@@ -134,6 +134,10 @@ class Flux3KleinVae:
         self._bn_mean = state["bn.running_mean"].float()
         self._bn_std = torch.sqrt(state["bn.running_var"].float() + torch_vae.config.batch_norm_eps)
 
+    def release_ping_pong_buffers(self) -> None:
+        """Free the VAE's cached CCL ping-pong buffers; its next untraced decode or encode allocates them again."""
+        self._ccl.release_ping_pong_buffers()
+
     def decode(self, state: ttnn.Tensor, *, size: int) -> ttnn.Tensor:
         """Decode the SP-sharded fp32 latent state of a size x size image to a replicated [1, size, size, 3] image."""
         h = w = size // (SCALE * PATCH)

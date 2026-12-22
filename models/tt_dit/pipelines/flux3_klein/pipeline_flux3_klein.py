@@ -236,6 +236,7 @@ class Flux3KleinPipeline:
         )
         self._null_text = self._prompt_encoder.encode("") if "base" in snapshots else None
         self._upsampler = Flux3KleinSharedUpsampler(mesh_device) if upsample else None
+        self._last_size = None
 
     @classmethod
     def create(cls, mesh_device: ttnn.MeshDevice, *, models: tuple[str, ...] = ("distilled",), **kwargs):
@@ -278,6 +279,13 @@ class Flux3KleinPipeline:
             if not isinstance(reference, Image.Image):
                 reference = Image.open(reference)
         timings = {}
+        # Wormhole DRAM does not hold every size's DiT and VAE ping-pong buffers at once: after 1024 and 2048 with
+        # references, a 4096 decode no longer finds a contiguous block. Both caches are untraced, so a size change
+        # drops them and the new size allocates its own.
+        if not is_blackhole() and size != self._last_size:
+            self._ccl.release_ping_pong_buffers()
+            self._vae.release_ping_pong_buffers()
+        self._last_size = size
 
         t0 = time.time()
         prompt = request.prompt if self._upsampler is None else self._upsampler(request.prompt, reference)
@@ -319,6 +327,13 @@ class Flux3KleinPipeline:
         timings["denoise"] = time.time() - t0
 
         t0 = time.time()
+        # With the upsampler resident or a reference encoded, Wormhole DRAM fits a 4096 decode only without the DiT's
+        # ping-pong buffers (71 MiB a bank there), and the next 4096 request only without the VAE's (160 MiB at 4096).
+        release_ccl_buffers = not is_blackhole() and (
+            self._upsampler is not None or (size == 4096 and reference is not None)
+        )
+        if release_ccl_buffers:
+            self._ccl.release_ping_pong_buffers()
         decoded = self._vae.decode(state, size=size)
         ttnn.synchronize_device(self._device)
         timings["decode"] = time.time() - t0
@@ -330,6 +345,8 @@ class Flux3KleinPipeline:
         ttnn.deallocate(u8)
         ttnn.deallocate(decoded)
         ttnn.deallocate(state)
+        if release_ccl_buffers:
+            self._vae.release_ping_pong_buffers()
         timings["to_host"] = time.time() - t0
         logger.info(
             f"FLUX 3 Klein {request.model} {size}x{size} refs {len(request.images)} text rows {text_rows}: {timings}"
