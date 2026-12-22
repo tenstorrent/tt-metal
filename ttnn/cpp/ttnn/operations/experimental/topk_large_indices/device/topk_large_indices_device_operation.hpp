@@ -48,7 +48,9 @@ struct TopkLargeIndicesDeviceOperation {
         std::optional<tt::tt_metal::NOC> dram_read_noc = std::nullopt,
         // Two-level selection; see tensor_args_t and operation_attributes_t.
         const std::optional<Tensor>& block_max_tensor = std::nullopt,
-        uint32_t two_level_cutover = 0);
+        uint32_t two_level_cutover = 0,
+        const std::optional<Tensor>& query_positions = std::nullopt,
+        uint32_t key_compression_ratio = 1);
 };
 
 }  // namespace ttnn::operations::experimental::topk_large_indices
@@ -76,6 +78,8 @@ Tensor topk_large_indices(
     // (1024, 2048] and a last dimension in [65568, 2097152] that is a multiple of 32. Rows whose search length is
     // below two_level_cutover run single-level.
     const std::optional<Tensor>& block_max_tensor = std::nullopt,
-    uint32_t two_level_cutover = 0);
+    uint32_t two_level_cutover = 0,
+    const std::optional<Tensor>& query_positions = std::nullopt,
+    uint32_t key_compression_ratio = 1);
 
 }  // namespace ttnn::experimental
