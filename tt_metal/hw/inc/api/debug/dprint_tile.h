@@ -452,6 +452,10 @@ DPRINT_TILE_SAMPLER void dprint_tile_slice_sample_words(
     uint32_t bytes_per_datum = dprint_datum_size(static_cast<DataFormat>(ts->data_format));
     bool is_bfp_format = is_bfp(static_cast<DataFormat>(ts->data_format));
     ts->cb_ptr += tile_offset;  // tile_idx * tile_size
+    // The CB is a ring, so a later tile can be back at its start.
+    if (ts->cb_ptr >= (get_local_cb_interface(cb).fifo_limit << cb_addr_shift)) {
+        ts->cb_ptr -= CB_RD_SZ(cb);
+    }
 
     // Check for unprintable data, and return error as necessary
     if (ts->cb_ptr < *GET_MAILBOX_ADDRESS_DEV(core_info.l1_unreserved_start) || ts->cb_ptr >= MEM_L1_SIZE) {
