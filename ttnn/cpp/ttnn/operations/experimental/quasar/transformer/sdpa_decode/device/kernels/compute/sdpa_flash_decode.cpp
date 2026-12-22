@@ -677,7 +677,8 @@ void kernel_main() {
                 }
 
                 /* OUT_IM += OUT_ACC * EXP_MAX_DIFF (packer L1 accumulation), then OUT_IM is the running output */
-                mul_block_bcast_cols<Sq_chunk_t, vDHt, false, true>(*dfb_acc, dfb_exp_max_diff_buf, *dfb_im);
+                mul_block_bcast_cols<Sq_chunk_t, vDHt, false /*immediate_pop*/, true /*pack_accumulate*/>(
+                    *dfb_acc, dfb_exp_max_diff_buf, *dfb_im);
                 std::swap(dfb_acc, dfb_im);
                 dfb_out_mm = dfb_im;
             }
@@ -739,7 +740,7 @@ void kernel_main() {
                     // OUT_ACC *= EXP_MAX_DIFF, then OUT_ACC += CHILD_OUT * EXP_MAX_DIFF_2 by packer L1 accumulation
                     // (consumes the child's O straight out of out_o).
                     mul_block_bcast_cols_inplace<Sq_chunk_t, vDHt>(*dfb_acc, dfb_exp_max_diff_buf);
-                    mul_block_bcast_cols<Sq_chunk_t, vDHt, false, true>(
+                    mul_block_bcast_cols<Sq_chunk_t, vDHt, false /*immediate_pop*/, true /*pack_accumulate*/>(
                         dfb_out_o_buf, dfb_exp_max_diff_2_buf, *dfb_acc);
 
                     // Update prev buffers for next round.
@@ -814,7 +815,8 @@ void kernel_main() {
                 }
             } else {
                 // OUT = OUT_ACC * (1/SUM), packed straight into the writer's output buffer.
-                mul_block_bcast_cols<Sq_chunk_t, vDHt, false, false>(*dfb_acc, *dfb_prev_sum, dfb_out_final_buf);
+                mul_block_bcast_cols<Sq_chunk_t, vDHt, false /*immediate_pop*/, false /*pack_accumulate*/>(
+                    *dfb_acc, *dfb_prev_sum, dfb_out_final_buf);
             }
             pack_reconfig_out(dfb_out_final);
 
