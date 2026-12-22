@@ -103,13 +103,18 @@ def run_shared(runtime, cache, sink, prompts, forwards, *, observe=None, poison=
         def checked_forward(*args, **kwargs):
             nonlocal index
             calls = forwards[index]
-            selected = runtime.traces[len(calls)]
-            with patch.object(selected, "replay", wraps=selected.replay) as replay, patch.object(
-                runner.ttnn, "execute_trace", wraps=runner.ttnn.execute_trace
-            ) as execute:
+            selected = runtime.traces[len(calls), runtime._use_dispatch(start for _, start, _ in calls)]
+            with (
+                patch.object(selected, "replay", wraps=selected.replay) as replay,
+                patch.object(runner.ttnn, "execute_trace", wraps=runner.ttnn.execute_trace) as execute,
+            ):
                 forward(*args, **kwargs)
-                replay.assert_called_once_with()
-                execute.assert_called_once()
+                if runtime.overlap is None:
+                    replay.assert_called_once_with()
+                    execute.assert_called_once()
+                else:
+                    replay.assert_called_once_with(sync=False)
+                    assert execute.call_count == selected.num_segments
             assert [event[1:] for event in sink.events] == [
                 (layer, layer + 1, slot, start, end)
                 for layer in range(producer.NUM_ACK_LAYERS)

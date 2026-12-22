@@ -873,7 +873,7 @@ def test_overlap_packed_capture(monkeypatch, expect_error, interrupted):
         assert cleanup == [("reset", []), ("remove", [])]
     else:
         runtime.capture_trace(cache)
-        assert [runtime.traces[n].num_segments for n in (1, 2)] == [7, 13]
+        assert [runtime.traces[n, False].num_segments for n in (1, 2)] == [7, 13]
         for program in runtime.traces.values():
             program.replay(sync=False)
         assert replayed == list(owners)

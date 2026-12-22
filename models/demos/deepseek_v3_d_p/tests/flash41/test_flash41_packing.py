@@ -25,7 +25,9 @@ def test_packed_token_slices(mesh_device, monkeypatch):
         ttnn.from_torch(torch.zeros(8, 1, 640, dtype=torch.int32), dtype=ttnn.uint32, device=mesh, mesh_mapper=mapper)
         for _ in range(2)
     ]
-    runtime = R.FlashRuntime(mesh, None, SimpleNamespace(use_trace=True, forward_chunks=2, weight_cache_path="."))
+    runtime = R.FlashRuntime(
+        mesh, None, SimpleNamespace(use_trace=True, forward_chunks=2, num_links=2, weight_cache_path=".")
+    )
     cache = SimpleNamespace(state=SlotState(2, 61440))
 
     class CopyStage:
@@ -34,7 +36,7 @@ def test_packed_token_slices(mesh_device, monkeypatch):
         def __call__(self, ids, record, on_ready):
             ttnn.copy(ids, outputs[int(record is runtime.records[1])])
 
-    monkeypatch.setattr(R, "FlashStage", lambda *args: CopyStage())
+    monkeypatch.setattr(R, "FlashStage", lambda *args, **kwargs: CopyStage())
     runtime.compile(cache)
     runtime.capture_trace(cache)
     try:
