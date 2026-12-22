@@ -1945,9 +1945,10 @@ void init_binary_sfpu_operation_quasar([[maybe_unused]] std::uint32_t zero_point
         // sfpu_bcast_{col,row}_init programs nothing; each bcast call records its own replay.
         _sfpu_binary_bcast_init_<BCAST_TYPE>();
     }
-    else if constexpr (OP == BinaryOp::MUL)
+    else if constexpr (OP == BinaryOp::ADD || OP == BinaryOp::SUB || OP == BinaryOp::RSUB || OP == BinaryOp::MUL)
     {
-        sfpu_binary_init<APPROXIMATION_MODE, BinaryOp::MUL>(); // no-op for MUL; harmless on the int path
+        // The add/sub/rsub/mul_binary_tile_init step; the int path leaves the ADDR_MOD_6 it programs unused.
+        sfpu_binary_init<APPROXIMATION_MODE, OP>();
     }
     else if constexpr (OP == BinaryOp::DIV)
     {
