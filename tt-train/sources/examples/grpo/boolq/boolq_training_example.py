@@ -6,6 +6,7 @@
 import argparse
 import logging
 import os
+import re
 from datetime import datetime, timezone
 
 from datasets import load_dataset
@@ -24,7 +25,9 @@ SYSTEM_PROMPT = (
 
 def accuracy_reward(completions, answer, **kwargs):
     """+2 if the completion begins with the correct Yes/No token, -1 otherwise."""
-    return [2.0 if text.strip().lower().startswith(gt.lower()) else -1.0 for text, gt in zip(completions, answer)]
+    # Compare the whole first word: "not sure" must not count as "no".
+    first_words = (re.match(r"\W*(yes|no)\b", text.lower()) for text in completions)
+    return [2.0 if word is not None and word.group(1) == gt.lower() else -1.0 for word, gt in zip(first_words, answer)]
 
 
 def brevity_reward(completions, **kwargs):

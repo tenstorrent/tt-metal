@@ -5,6 +5,7 @@
 
 import csv
 import os
+import re
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -55,7 +56,9 @@ def iter_generated_completions(
 def compare_boolq_answers(completion, golden_answer) -> tuple[bool, str]:
     clean = completion.strip().lower()
     model_answer = clean.split()[0] if clean else "[EMPTY]"
-    correct = model_answer.startswith(golden_answer.lower())
+    # Compare the whole first word: "not sure" must not count as "no".
+    first_word = re.match(r"\W*(yes|no)\b", clean)
+    correct = first_word is not None and first_word.group(1) == golden_answer.lower()
     return correct, model_answer
 
 
