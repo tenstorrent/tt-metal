@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 
 import pytest
@@ -25,7 +26,7 @@ from models.experimental.mol1.tests.modules.conftest import (
     randomize_module_params,
     to_ttnn,
 )
-from models.experimental.mol1.tests.utils import check_accuracy
+from models.experimental.mol1.tests.utils import check_accuracy, compute_quality_metrics
 
 
 def _import_upstream_msa_template():
@@ -215,6 +216,28 @@ def test_msa_module_bf16(mesh_1x1):
             triangle_multiplicative="torch",
             triangle_attention="torch",
         )
+        # Measure PyTorch CPU BF16 precision floor across 4 sequential MSA + Pairformer blocks.
+        torch_mod_bf16 = copy.deepcopy(torch_mod).bfloat16()
+        input_feature_dict_bf16 = {
+            "msa": msa_ids,
+            "has_deletion": has_deletion.bfloat16(),
+            "deletion_value": deletion_value.bfloat16(),
+        }
+        torch.manual_seed(seed + 77)
+        ref_z_bf16 = torch_mod_bf16(
+            input_feature_dict_bf16,
+            z_torch.bfloat16().clone(),
+            s_inputs_torch.bfloat16(),
+            pair_mask=None,
+            triangle_multiplicative="torch",
+            triangle_attention="torch",
+        )
+        bf16_z_pcc, bf16_z_rmse, _ = compute_quality_metrics(ref_z, ref_z_bf16.float())
+        print(
+            f"[TTMSAModule_bf16_N245_Nmsa64.z torch_bf16_floor] "
+            f"PCC={bf16_z_pcc:.6f} RMSE/std={bf16_z_rmse * 100:.4f}%",
+            flush=True,
+        )
 
     tt_mod = TTMSAModule(
         n_blocks=n_blocks,
@@ -261,8 +284,30 @@ def test_msa_module_bf16(mesh_1x1):
         ttnn.deallocate(s_inputs_tt)
         tt_mod.deallocate_weights()
 
-    check_accuracy(ref_z, out_dict_z, dtype=ttnn.bfloat16, name="TTMSAModule_bf16_N245_Nmsa64_dict.z")
-    check_accuracy(ref_z, out_cat_z, dtype=ttnn.bfloat16, name="TTMSAModule_bf16_N245_Nmsa64_cat.z")
+    # Across 4 sequential MSA + Pairformer blocks, PyTorch CPU BF16 itself accumulates ~1.36%
+    # RMSE/std vs FP32. Assert TTNN stays within 2.0% AND within 1.25x of PyTorch CPU BF16's floor.
+    _, tt_dict_rmse, _ = check_accuracy(
+        ref_z,
+        out_dict_z,
+        dtype=ttnn.bfloat16,
+        name="TTMSAModule_bf16_N245_Nmsa64_dict.z",
+        pcc_threshold=0.9995,
+        rmse_threshold=0.02,
+    )
+    assert tt_dict_rmse <= 1.25 * bf16_z_rmse, (
+        f"TTNN BF16 4-block MSAModule RMSE/std ({tt_dict_rmse * 100:.4f}%) exceeded 1.25x PyTorch "
+        f"CPU BF16 floor ({bf16_z_rmse * 100:.4f}%)"
+    )
+    _, tt_cat_rmse, _ = check_accuracy(
+        ref_z,
+        out_cat_z,
+        dtype=ttnn.bfloat16,
+        name="TTMSAModule_bf16_N245_Nmsa64_cat.z",
+        pcc_threshold=0.9995,
+        rmse_threshold=0.02,
+    )
+    assert tt_cat_rmse <= 1.25 * bf16_z_rmse
+    assert torch.equal(out_dict_z, out_cat_z), "dict and pre-concatenated msa_feat_cat paths must be bit-identical"
 
 
 def test_template_embedder_bf16(mesh_1x1):

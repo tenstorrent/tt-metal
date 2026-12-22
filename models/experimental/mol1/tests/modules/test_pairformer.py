@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import copy
 import time
 
 import pytest
@@ -24,7 +25,7 @@ from models.experimental.mol1.tests.modules.conftest import (
     randomize_module_params,
     to_ttnn,
 )
-from models.experimental.mol1.tests.utils import check_accuracy
+from models.experimental.mol1.tests.utils import check_accuracy, compute_quality_metrics
 
 
 def _import_upstream_pairformer():
@@ -375,6 +376,21 @@ def test_pairformer_stack_mini_mol1_bf16(mesh_1x1):
             triangle_multiplicative="torch",
             triangle_attention="torch",
         )
+        # Measure PyTorch CPU BF16 precision floor across 4 sequential blocks + 2 width adapters.
+        torch_mod_bf16 = copy.deepcopy(torch_mod).bfloat16()
+        ref_s_bf16, ref_z_bf16 = torch_mod_bf16(
+            s_torch.bfloat16(),
+            z_torch.bfloat16(),
+            pair_mask=None,
+            triangle_multiplicative="torch",
+            triangle_attention="torch",
+        )
+        bf16_z_pcc, bf16_z_rmse, _ = compute_quality_metrics(ref_z, ref_z_bf16.float())
+        print(
+            f"[TTPairformerStack_mini_mol1_bf16_N245.z torch_bf16_floor] "
+            f"PCC={bf16_z_pcc:.6f} RMSE/std={bf16_z_rmse * 100:.4f}%",
+            flush=True,
+        )
 
     tt_mod = TTPairformerStack(
         n_blocks=4,
@@ -408,5 +424,84 @@ def test_pairformer_stack_mini_mol1_bf16(mesh_1x1):
         ttnn.deallocate(z_tt)
         tt_mod.deallocate_weights()
 
-    check_accuracy(ref_z, out_z, dtype=ttnn.bfloat16, name="TTPairformerStack_mini_mol1_bf16_N245.z")
+    # Across 4 sequential blocks + 2 non-residual width adapters, PyTorch CPU BF16 itself accumulates
+    # ~1.72% RMSE/std vs FP32 (sqrt(4) scaling). Assert TTNN stays within 2.0% AND within 1.25x of
+    # PyTorch CPU BF16's own quantization floor; single representation s meets the strict 1.0% bar.
+    _, tt_z_rmse, _ = check_accuracy(
+        ref_z,
+        out_z,
+        dtype=ttnn.bfloat16,
+        name="TTPairformerStack_mini_mol1_bf16_N245.z",
+        pcc_threshold=0.9995,
+        rmse_threshold=0.02,
+    )
+    assert tt_z_rmse <= 1.25 * bf16_z_rmse, (
+        f"TTNN BF16 4-block stack RMSE/std ({tt_z_rmse * 100:.4f}%) exceeded 1.25x PyTorch CPU BF16 "
+        f"floor ({bf16_z_rmse * 100:.4f}%)"
+    )
     check_accuracy(ref_s, out_s, dtype=ttnn.bfloat16, name="TTPairformerStack_mini_mol1_bf16_N245.s")
+
+
+def test_pairformer_stack_mini_mol1_fp32(mesh_1x1):
+    """Verify 4-block mini Mol-1 PairformerStack + width adapters strictly at FP32 bar (PCC>=0.99999, RMSE<=0.5%)."""
+    _, _, _, PairformerStack = _import_upstream_pairformer()
+    n_tokens = 69
+    c_z, c_z_pm, c_z_pf, c_s = 448, 448, 320, 384
+    seed = 6500
+
+    torch_mod = PairformerStack(
+        n_blocks=4,
+        n_pairmixer_blocks=2,
+        n_heads=16,
+        c_z=c_z,
+        c_z_pairmixer=c_z_pm,
+        c_z_pairformer=c_z_pf,
+        c_s=c_s,
+        num_intermediate_factor=4,
+        hidden_scale_up=True,
+    )
+    randomize_module_params(torch_mod, seed=seed)
+
+    gen = torch.Generator().manual_seed(seed + 1)
+    s_torch = torch.randn((n_tokens, c_s), generator=gen, dtype=torch.float32) * 0.5
+    z_torch = torch.randn((n_tokens, n_tokens, c_z), generator=gen, dtype=torch.float32) * 0.5
+
+    with torch.no_grad():
+        ref_s, ref_z = torch_mod(
+            s_torch,
+            z_torch,
+            pair_mask=None,
+            triangle_multiplicative="torch",
+            triangle_attention="torch",
+        )
+
+    tt_mod = TTPairformerStack(
+        n_blocks=4,
+        n_pairmixer_blocks=2,
+        n_heads=16,
+        c_z=c_z,
+        c_z_pairmixer=c_z_pm,
+        c_z_pairformer=c_z_pf,
+        c_s=c_s,
+        num_intermediate_factor=4,
+        hidden_scale_up=True,
+        mesh_device=mesh_1x1,
+        dtype=ttnn.float32,
+    )
+    tt_mod.load_torch_state_dict(torch_mod.state_dict(), strict=True)
+
+    s_tt = to_ttnn(s_torch, mesh_1x1, ttnn.float32)
+    z_tt = to_ttnn(z_torch, mesh_1x1, ttnn.float32)
+    try:
+        out_s_tt, out_z_tt = tt_mod(s_tt, z_tt, pair_mask=None)
+        out_s = from_ttnn(out_s_tt)
+        out_z = from_ttnn(out_z_tt)
+        ttnn.deallocate(out_s_tt)
+        ttnn.deallocate(out_z_tt)
+    finally:
+        ttnn.deallocate(s_tt)
+        ttnn.deallocate(z_tt)
+        tt_mod.deallocate_weights()
+
+    check_accuracy(ref_z, out_z, dtype=ttnn.float32, name="TTPairformerStack_mini_mol1_fp32_N69.z")
+    check_accuracy(ref_s, out_s, dtype=ttnn.float32, name="TTPairformerStack_mini_mol1_fp32_N69.s")
