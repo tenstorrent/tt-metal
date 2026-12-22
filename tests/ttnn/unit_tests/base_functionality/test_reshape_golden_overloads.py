@@ -35,3 +35,20 @@ def test_reshape_fallback_accepts_logical_and_padded_shape_keywords():
 
     assert tuple(output.shape) == (4, 2)
     assert torch.equal(ttnn.to_torch(output), _input().reshape(4, 2))
+
+
+def test_reshape_golden_and_fallback_crop_padded_view():
+    padded_shape = (1, 1, 64, 64)
+    logical_shape = (1, 1, 60, 50)
+    padded_input = torch.arange(64 * 64, dtype=torch.bfloat16).reshape(padded_shape)
+    expected = padded_input[:, :, :60, :50]
+
+    golden = ttnn.get_golden_function(ttnn.reshape)
+    assert torch.equal(golden(padded_input, logical_shape=logical_shape, padded_shape=padded_shape), expected)
+
+    tt_input = ttnn.from_torch(padded_input, layout=ttnn.TILE_LAYOUT)
+    fallback = ttnn.get_fallback_function(ttnn.reshape)
+    output = fallback(tt_input, logical_shape=logical_shape, padded_shape=padded_shape)
+    assert tuple(output.shape) == logical_shape
+    assert tuple(output.padded_shape) == padded_shape
+    assert torch.equal(ttnn.to_torch(output), expected)

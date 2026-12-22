@@ -217,6 +217,9 @@ def _golden_function(
 ) -> ttnn.Tensor:
     if shape is None:
         shape = logical_shape
+    if padded_shape is not None and math.prod(tuple(shape)) != input_tensor.numel():
+        padded_view = input_tensor.reshape(tuple(padded_shape))
+        input_tensor = padded_view[tuple(slice(size) for size in shape)]
     return input_tensor.reshape(shape).contiguous().clone()
 
 
