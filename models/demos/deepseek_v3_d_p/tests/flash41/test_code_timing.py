@@ -68,7 +68,13 @@ def _measure(runtime, cache, payloads, group, cutoff, production):
                 # follow the prior replay on that queue, including manager changes.
                 ttnn.copy(metadata, runtime.records[0])
                 ttnn.copy(tokens, runtime.ids)
-                runtime.traces[1, dispatch].replay(sync=False)
+                try:
+                    runtime.traces[1, dispatch].replay(sync=False)
+                except BaseException:
+                    # Match FlashRuntime failure cleanup if a manager switch only partially completed.
+                    mesh.clear_loaded_sub_device_manager()
+                    runtime.overlap.ccl.reset_sparse_mla_overlap_semaphores()
+                    raise
                 pending.commit(c)
             returned.append(perf_counter_ns())
         if not production:
