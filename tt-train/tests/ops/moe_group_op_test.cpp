@@ -335,6 +335,15 @@ TEST_F(MoeGroupTest, NonTileAlignedH) {
     check_against_reference(make_inputs(D, B, S, H, E, K), leids, K);
 }
 
+// 20 values are 40 bytes: a row ends in the middle of a 16-byte word, so the zero-fill of its tail starts at an
+// address the NoC cannot take.
+TEST_F(MoeGroupTest, RowWidthNotAMultipleOf8) {
+    constexpr uint32_t D = 2, B = 1, S = 32, H = 20;
+    constexpr uint32_t E = 4, K = 2;
+    const std::vector<uint16_t> leids = {0, 1};
+    check_against_reference(make_inputs(D, B, S, H, E, K), leids, K);
+}
+
 TEST_F(MoeGroupTest, ExpertZeroActive) {
     constexpr uint32_t D = 2, B = 1, S = 32, H = 64;
     constexpr uint32_t E = 4, K = 2;

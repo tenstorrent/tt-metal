@@ -243,8 +243,10 @@ void kernel_main() {
                         if (flat == SENTINEL) {
                             continue;
                         }
-                        fill_zeros_async(noc, cb_existing_rm, pad_bytes, r * hidden_chunk_bytes + chunk_bytes);
-                        zeros_pending = true;
+                        // The tail starts where the row's bytes end, which is not a NoC-aligned address unless
+                        // the row holds a multiple of 8 values (the scores' gradient has K values per row).
+                        zeros_pending |= fill_zeros_from_any_offset(
+                            noc, cb_existing_rm, pad_bytes, r * hidden_chunk_bytes + chunk_bytes);
                     }
                 }
                 if (zeros_pending) {

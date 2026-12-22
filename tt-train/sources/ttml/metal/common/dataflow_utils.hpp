@@ -179,6 +179,31 @@ inline void fill_zeros_async(const Noc& noc, uint32_t cb_id, uint32_t bytes, uin
     noc.async_write_zeros(cb, bytes, {.offset_bytes = offset_bytes});
 }
 
+/**
+ * Zero-fill an L1 region of a CB that may start at an address the NoC cannot take.
+ * Noc::async_write_zeros needs a destination aligned to NOC_L1_READ_ALIGNMENT_BYTES, so the core stores the bytes
+ * up to the next aligned address itself and the NoC zeroes the rest. Call it once no NoC read into the same
+ * region is in flight, and pair it with noc.write_zeros_l1_barrier() when it returns true.
+ *
+ * @return true when a NoC zero-write was issued.
+ */
+inline bool fill_zeros_from_any_offset(const Noc& noc, uint32_t cb_id, uint32_t bytes, uint32_t offset_bytes) {
+    const uint32_t start = get_write_ptr(cb_id) + offset_bytes;
+    uint32_t head = (NOC_L1_READ_ALIGNMENT_BYTES - start % NOC_L1_READ_ALIGNMENT_BYTES) % NOC_L1_READ_ALIGNMENT_BYTES;
+    if (head > bytes) {
+        head = bytes;
+    }
+    auto* head_bytes = reinterpret_cast<volatile tt_l1_ptr uint8_t*>(start);
+    for (uint32_t i = 0; i < head; ++i) {
+        head_bytes[i] = 0U;
+    }
+    if (bytes == head) {
+        return false;
+    }
+    fill_zeros_async(noc, cb_id, bytes - head, offset_bytes + head);
+    return true;
+}
+
 // Fills a tile (32x32 bfloat16 values) with a single bfloat16 value.
 // This avoids writing 1024 individual 16-bit values by packing them into 512 32-bit writes.
 void generate_tile_with_bfloat16_value(const uint32_t cb_id, const uint16_t bf16_value) {

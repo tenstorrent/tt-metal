@@ -156,6 +156,23 @@ TEST_F(MoeUngroupTest, NonTileAlignedH) {
     run_and_check(make_inputs(D, B, S, H, E, K), leids, K);
 }
 
+// 20 values are 40 bytes: a row ends in the middle of a 16-byte word, so the zero-fill of its tail starts at an
+// address the NoC cannot take, in moe_group's row fetch and in moe_ungroup's writer.
+TEST_F(MoeUngroupTest, RowWidthNotAMultipleOf8) {
+    constexpr uint32_t D = 2, B = 1, S = 32, H = 20;
+    constexpr uint32_t E = 4, K = 2;
+    const std::vector<uint16_t> leids = {0, 1};
+    run_and_check(make_inputs(D, B, S, H, E, K), leids, K);
+}
+
+// Rows as narrow as the ones moe_group's backward sends for the scores' gradient: K values each.
+TEST_F(MoeUngroupTest, TwoValuesPerRow) {
+    constexpr uint32_t D = 2, B = 1, S = 32, H = 2;
+    constexpr uint32_t E = 4, K = 2;
+    const std::vector<uint16_t> leids = {0, 1};
+    run_and_check(make_inputs(D, B, S, H, E, K), leids, K);
+}
+
 TEST_F(MoeUngroupTest, AllTokensActive) {
     constexpr uint32_t D = 2, B = 1, S = 32, H = 64;
     constexpr uint32_t E = 2, K = 2;
