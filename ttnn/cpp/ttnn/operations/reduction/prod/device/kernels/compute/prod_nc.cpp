@@ -10,6 +10,14 @@
 #include "api/dataflow/dataflow_buffer.h"
 #include "experimental/kernel_args.h"
 
+// On Quasar an unpack straight to DEST must borrow the DEST section from MATH; no-op elsewhere.
+#define PROD_COPY_TILE(dfb_id, dst_idx)                         \
+    do {                                                        \
+        tile_regs_borrow<DstClient::MATH, DstClient::UNPACK>(); \
+        copy_tile(dfb_id, 0, dst_idx);                          \
+        tile_regs_return<DstClient::MATH, DstClient::UNPACK>(); \
+    } while (0)
+
 void kernel_main() {
     const auto num_input_tiles = get_arg(args::num_input_tiles);
     const auto num_output_tiles = get_arg(args::num_output_tiles);
@@ -33,12 +41,12 @@ void kernel_main() {
         tile_regs_acquire();
 
         dfb_in0_obj.wait_front(onetile);
-        copy_tile(dfb::in, 0, dst0);
+        PROD_COPY_TILE(dfb::in, dst0);
         dfb_in0_obj.pop_front(onetile);
 
         for (std::uint32_t j = 1; j < num_input_tiles; ++j) {
             dfb_in0_obj.wait_front(onetile);
-            copy_tile(dfb::in, 0, dst1);
+            PROD_COPY_TILE(dfb::in, dst1);
             dfb_in0_obj.pop_front(onetile);
             mul_binary_tile(dst0, dst1, dst0);
         }

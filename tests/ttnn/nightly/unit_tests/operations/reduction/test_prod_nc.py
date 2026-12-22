@@ -138,3 +138,21 @@ def test_prod_dim_accuracy(dim, num_factors, npu_dtype, device):
     logger.info(f"dim={dim} num_factors={num_factors} {npu_dtype}: max relative error {rel_error}")
     bound = DIM_ACCURACY_REL_BOUND[npu_dtype]
     assert rel_error <= bound, f"max relative error {rel_error} exceeds {bound}"
+
+
+@pytest.mark.parametrize("npu_dtype", (ttnn.float32, ttnn.bfloat16), ids=["float32", "bfloat16"])
+@pytest.mark.parametrize("dim", (None, 0, -1), ids=["all", "dim0", "dim-1"])
+def test_prod_exact(dim, npu_dtype, device):
+    # Factors of 0.5, 1 and 2 multiply exactly, so any mismatch is a wrong product rather than rounding.
+    torch.manual_seed(0)
+    shape = [8, 1, TILE_HEIGHT, TILE_WIDTH] if dim == 0 else [1, 1, TILE_HEIGHT, 2 * TILE_WIDTH]
+    torch_input = torch.ones(shape)
+    flat = torch_input.view(-1)
+    num_set = 16 if dim is None else flat.numel() // 2
+    flat[torch.randperm(flat.numel())[:num_set]] = torch.tensor([0.5, 2.0])[torch.randint(0, 2, (num_set,))]
+    golden = torch.prod(torch_input) if dim is None else torch.prod(torch_input, dim=dim)
+
+    tt_input = ttnn.from_torch(torch_input, dtype=npu_dtype, layout=ttnn.TILE_LAYOUT, device=device)
+    out = ttnn.prod(tt_input) if dim is None else ttnn.prod(tt_input, dim=dim)
+    torch_output = ttnn.to_torch(out).to(torch.float32).reshape(golden.shape)
+    assert torch.equal(torch_output, golden), f"{(torch_output != golden).sum().item()} products differ"
