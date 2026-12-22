@@ -30,7 +30,6 @@ from hf_io_test_helpers import (
     ttml_causal_logits,
 )
 from llama_safetensors_helpers import hf_llama, read_safetensors_dir
-from ttml.common.utils import build_causal_mask
 from ttml.datasets.hf_dataloader import sft_collate_fn
 from ttml.models import EmbeddingPlacement, HfLora, LlamaConfig, check_hf, from_hf
 from ttml.modules import LoraBlocks, LoraModel
@@ -83,7 +82,6 @@ def test_models_import_stays_decoupled_from_formats_and_does_not_shadow():
 
     assert callable(ttml.models.from_hf) and builder_mod.from_hf is ttml.models.from_hf
     assert ttml.models.builder is builder_mod
-    assert hasattr(builder_mod, "read_hf_config")
 
 
 def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(tmp_path, expect_error):
@@ -144,6 +142,14 @@ def test_hf_check_supports_open_checkpoint_plans_aliases_slice_rows_and_guards(t
     hf.check(synth, base_spec)
 
     tall_plain = WeightRule.one_to_one("pplain", "w2d_plain", (12, 4))
+    hf.check(synth, replace(base_spec, prepare_load=lambda *_: HfLoadPlan(allow_row_padding=("pplain",))))
+    hf.check(
+        synth,
+        HfSpec(
+            rules=(WeightRule.one_to_one("pplain", "alias_plain", (8, 4)),),
+            prepare_load=lambda *_: HfLoadPlan(aliases={"alias_plain": "w2d_plain"}),
+        ),
+    )
     with expect_error(RuntimeError, r"implies \[>= 12, 4\]"):
         hf.check(
             synth,
@@ -205,8 +211,6 @@ def test_check_hf_reads_a_llama_and_its_lora_targets(tmp_path, expect_error):
 
 
 def test_check_hf_reads_a_qwen3_and_defaults_optional_hf_keys(tmp_path, expect_error):
-    from ttml.models.builder import _qwen3_config
-
     _qwen3(tmp_path, tied=True)
     spec = check_hf(tmp_path, max_sequence_length=32, tp_strategy=TPStrategy.NONE, lora=HfLora(("k_proj", "v_proj")))
     assert spec.model_type == "qwen3" and spec.config.head_dim == 32
@@ -227,10 +231,20 @@ def test_check_hf_reads_a_qwen3_and_defaults_optional_hf_keys(tmp_path, expect_e
     null_defaulted = check_hf(tmp_path, max_sequence_length=32).config
     assert null_defaulted.rms_norm_eps == 1e-6 and null_defaulted.attention_bias is False
 
+    # Explicit model_type="qwen3" override works even when config.json carries a custom model_type alias.
+    alias_cfg = {**cfg, "model_type": "qwen3_custom"}
+    cfg_path.write_text(json.dumps(alias_cfg), encoding="utf-8")
+    assert check_hf(tmp_path, max_sequence_length=32, model_type="qwen3").model_type == "qwen3"
+    cfg_path.write_text(json.dumps(cfg), encoding="utf-8")
+
     # Omitted or null num_key_value_heads defaults to num_attention_heads.
+    from ttml.models.qwen3 import Qwen3Config
+
     mha_cfg = {k: v for k, v in cfg.items() if k != "num_key_value_heads"}
-    assert _qwen3_config(mha_cfg, 32).num_key_value_heads == cfg["num_attention_heads"]
-    assert _qwen3_config({**cfg, "num_key_value_heads": None}, 32).num_key_value_heads == cfg["num_attention_heads"]
+    assert Qwen3Config.from_hf(mha_cfg, 32).num_key_value_heads == cfg["num_attention_heads"]
+    assert (
+        Qwen3Config.from_hf({**cfg, "num_key_value_heads": None}, 32).num_key_value_heads == cfg["num_attention_heads"]
+    )
 
     # Invalid max_sequence_length and max_position_embeddings overrides are refused before opening a device.
     for bad_seq in (0, -32):
@@ -341,12 +355,14 @@ def test_tensor_parallel_checks_reject_invalid_splits_and_tied_replicated_withou
             cfg.check_tensor_parallel(bad_tp)  # type: ignore[arg-type]
 
     # Non-TP LlamaConfig also validates intermediate_size positivity and 32-tile alignment.
-    for bad_inter, msg in (
-        (0, "positive integer"),
-        (-32, "positive integer"),
-        (100, "multiple of 32"),
+    for bad_inter, err, msg in (
+        (0, ValueError, "must be positive"),
+        (-32, ValueError, "must be positive"),
+        (64.0, TypeError, "must be int"),
+        (True, TypeError, "must be int"),
+        (100, ValueError, "multiple of 32"),
     ):
-        with expect_error(ValueError, msg):
+        with expect_error(err, msg):
             LlamaConfig(hidden_size=128, num_attention_heads=4, num_key_value_heads=2, intermediate_size=bad_inter)
 
     # Attention-head divisibility, intermediate_size divisibility (explicit & default), per-device 32-tile alignment,
@@ -375,6 +391,23 @@ def test_tensor_parallel_checks_reject_invalid_splits_and_tied_replicated_withou
             intermediate_size=256,
             embedding_placement=EmbeddingPlacement.FeatureParallel,
         ).check_tensor_parallel(2)
+
+    # Sequence parallelism requires max_position_embeddings divisible by TILE_SIZE * tp_size.
+    for bad_seq in (32, 96):
+        with expect_error(ValueError, "sequence_parallel requires max_position_embeddings divisible by 32\\*tp_size"):
+            check_hf(
+                tmp_path,
+                max_sequence_length=bad_seq,
+                tp_strategy=TPStrategy.TENSOR_SEQUENCE,
+                tp_size=2,
+            )
+    seq_spec = check_hf(
+        tmp_path,
+        max_sequence_length=64,
+        tp_strategy=TPStrategy.TENSOR_SEQUENCE,
+        tp_size=2,
+    )
+    assert seq_spec.config.tp_strategy == TPStrategy.TENSOR_SEQUENCE
 
     # Tied Llama without VocabParallel is refused under TP even when tp_size=None.
     tied_dir = tmp_path / "tied"
@@ -499,8 +532,14 @@ def test_sft_collate_option_guards_are_device_free(expect_error):
         sft_collate_fn(examples, 32, 0, None)
     with expect_error(ValueError, "for a batch of"):
         sft_collate_fn(examples * 3, 32, 0, batch_size=2)
+    with expect_error(TypeError, "batch_size must be int"):
+        sft_collate_fn(examples, 32, 0, batch_size=True)
+    with expect_error(ValueError, "batch_size must be positive"):
+        sft_collate_fn(examples, 32, 0, batch_size=0)
     with expect_error(ValueError, "pad_to must be positive"):
         sft_collate_fn(examples, 32, 0, pad_to=0)
+    with expect_error(TypeError, "pad_to must be int"):
+        sft_collate_fn(examples, 32, 0, pad_to=True)
     with expect_error(ValueError, "shorter than"):
         sft_collate_fn([{"input_ids": list(range(40)), "labels": list(range(40))}], 64, 0, pad_to=32)
     with expect_error(ValueError, "longer than max_seq_len"):
@@ -508,6 +547,13 @@ def test_sft_collate_option_guards_are_device_free(expect_error):
 
 
 # ── Device ──
+
+
+@pytest.fixture(autouse=True)
+def _reset_graph_after_device_test(request):
+    yield
+    if request.node.get_closest_marker("requires_device") is not None:
+        ttml.autograd.AutoContext.get_instance().reset_graph()
 
 
 @pytest.mark.requires_device
@@ -574,9 +620,19 @@ def test_a_short_batch_is_padded_with_masked_rows():
     mask = batch.loss_mask.to_numpy(ttnn.DataType.FLOAT32)
     assert ids.shape == (4, 1, 1, 4) and labels.shape == (4, 4) and mask.shape == (4, 1, 4, 1)
     assert (ids[3] == 99).all() and (labels[3] == 99).all()
-    assert not mask[3].any() and mask[:3, 0, 1:, 0].all(), "real tokens scored, padding row zero"
+    assert (
+        not mask[3].any() and not mask[:3, 0, 0, 0].any() and mask[:3, 0, 1:, 0].all()
+    ), "real tokens scored, ignored labels and padding row zero"
     # The normalised mask is bf16, so its sum is 4 * 4 to bf16 precision.
     assert mask.sum() == pytest.approx(4 * 4, rel=1e-2), "mean(loss * mask) is the mean over the real tokens"
+
+    # batch_size and pad_to combine cleanly into one fixed [batch_size, pad_to] shape.
+    combined = sft_collate_fn(examples, max_seq_len=32, pad_token_id=99, batch_size=4, pad_to=32)
+    c_ids = combined.input_ids.to_numpy(ttnn.DataType.UINT32)
+    c_mask = combined.loss_mask.to_numpy(ttnn.DataType.FLOAT32)
+    assert c_ids.shape == (4, 1, 1, 32) and c_mask.shape == (4, 1, 32, 1)
+    assert not c_mask[3].any() and not c_mask[:3, 0, 0, 0].any() and not c_mask[:3, 0, 4:, 0].any()
+    assert c_mask[:3, 0, 1:4, 0].all() and c_mask.sum() == pytest.approx(4 * 32, rel=1e-2)
 
 
 @pytest.mark.requires_device
@@ -613,19 +669,9 @@ def test_from_hf_builds_tensor_parallel_llama_with_lora(tmp_path):
     trainable = [n for n, t in built.model.parameters().items() if t.get_requires_grad()]
     assert trainable and all(n.endswith(("lora_A", "lora_B")) for n in trainable)
 
-    built.model.eval()
-    logits = built.model(
-        ttml.autograd.Tensor.from_numpy(
-            ids.reshape(1, 1, 1, -1).astype(np.uint32), ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32
-        ),
-        build_causal_mask(64, device=True),
-    )
     device = ttml.autograd.AutoContext.get_instance().get_device()
     composer = ttml.core.distributed.concat_mesh_to_tensor_composer(device, 3)
-    tp_logits = logits.to_numpy(ttnn.DataType.FLOAT32, composer=composer).reshape(64, -1)[
-        :, : built.base.config.vocab_size
-    ]
-    ttml.autograd.AutoContext.get_instance().reset_graph()
+    tp_logits = ttml_causal_logits(built.model, ids, 64, built.base.config.vocab_size, composer=composer)
     assert_within_bf16_ulp(tp_logits, expected, "TP logits vs HF", LOGITS_MAX_ULP, LOGITS_P99_ULP, p99_floor_binades=0)
 
 
