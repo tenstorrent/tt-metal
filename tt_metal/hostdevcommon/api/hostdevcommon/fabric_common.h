@@ -767,7 +767,10 @@ struct McastRowSet {
     // on RV32.
     static constexpr McastRowSet rows_before(std::uint32_t n) {
         const std::uint32_t lo_mask = n >= 32 ? ~0u : (1u << n) - 1u;
-        const std::uint32_t hi_mask = n <= 32 ? 0u : (n >= 64 ? ~0u : (1u << (n - 32)) - 1u);
+        std::uint32_t hi_mask = 0u;
+        if (n > 32) {
+            hi_mask = n >= 64 ? ~0u : (1u << (n - 32)) - 1u;
+        }
         return McastRowSet{lo_mask, hi_mask};
     }
     // `count` rows from `first` on (first < axis_len, count < axis_len), continuing at row 0 after row axis_len - 1.
@@ -801,7 +804,7 @@ inline void mcast_for_each_row(McastRowSet rows, F&& f) {
 
 // The rows reached by two walks from `root` around a ring of axis_len rows: dec_hops steps toward decreasing rows
 // (north or west) and inc_hops toward increasing rows. Only a walk of axis_len steps or more comes back to the root.
-inline constexpr McastRowSet mcast_rows_reached(
+constexpr McastRowSet mcast_rows_reached(
     std::uint32_t axis_len, std::uint32_t root, std::uint32_t dec_hops, std::uint32_t inc_hops) {
     if (dec_hops == 0 && inc_hops == 0) {  // shortcut: the arc below would be the root alone, then cleared
         return McastRowSet{};
