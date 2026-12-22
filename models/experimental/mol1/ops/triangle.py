@@ -296,11 +296,33 @@ class TriangleMultiplicationOp:
         ttnn.deallocate(b)
 
         if self.dtype == ttnn.float32:
-            p = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+            split_mode = os.environ.get("MOL1_FP32_SPLIT", "0").strip().lower()
+            if split_mode == "1" and n_in > 900 and self.c_hidden >= 128:
+                # Under 3-term split at N=1218, [c_hidden, N, N] fp32 matmul allocates 3x 2.79 GB
+                # intermediates simultaneously; channel-chunking into halves keeps peak well under 32 GB.
+                c_step = max(64, (self.c_hidden // 2 // TILE_SIZE) * TILE_SIZE)
+                p_chunks: list[ttnn.Tensor] = []
+                for c0 in range(0, self.c_hidden, c_step):
+                    c1 = min(c0 + c_step, self.c_hidden)
+                    ap_c = ttnn.slice(a_perm, [c0, 0, 0], [c1, n_in, n_in], pad_value=0.0)
+                    bp_c = ttnn.slice(b_perm, [c0, 0, 0], [c1, n_in, n_in], pad_value=0.0)
+                    p_chunks.append(fp32_matmul_accurate(ap_c, bp_c, device=self.device))
+                    ttnn.deallocate(ap_c)
+                    ttnn.deallocate(bp_c)
+                ttnn.deallocate(a_perm)
+                ttnn.deallocate(b_perm)
+                p = p_chunks[0] if len(p_chunks) == 1 else ttnn.concat(p_chunks, dim=0)
+                if len(p_chunks) > 1:
+                    for pc in p_chunks:
+                        ttnn.deallocate(pc)
+            else:
+                p = fp32_matmul_accurate(a_perm, b_perm, device=self.device)
+                ttnn.deallocate(a_perm)
+                ttnn.deallocate(b_perm)
         else:
             p = ttnn.matmul(a_perm, b_perm, compute_kernel_config=self.mm_compute_config)
-        ttnn.deallocate(a_perm)
-        ttnn.deallocate(b_perm)
+            ttnn.deallocate(a_perm)
+            ttnn.deallocate(b_perm)
 
         x = ttnn.permute(p, (1, 2, 0), pad_value=0.0)
         ttnn.deallocate(p)
@@ -582,14 +604,13 @@ class TriangleAttentionOp:
             scores_biased = ttnn.add(scores, attn_bias)
             ttnn.deallocate(scores)
 
-            probs = ttnn.softmax(
+            fast_sm = os.environ.get("MOL1_FP32_FAST_SOFTMAX", "0").strip() == "1"
+            probs = ttnn.softmax_in_place(
                 scores_biased,
-                dim=-1,
-                compute_kernel_config=self.softmax_compute_config,
                 numeric_stable=True,
-                fast_and_approximate_mode=False,
+                compute_kernel_config=self.softmax_compute_config,
+                fast_and_approximate_mode=fast_sm,
             )
-            ttnn.deallocate(scores_biased)
 
             o_heads = fp32_matmul_accurate(probs, v, device=self.device)
             ttnn.deallocate(probs)

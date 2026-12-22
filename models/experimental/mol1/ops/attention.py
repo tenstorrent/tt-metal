@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import math
+import os
 from typing import Optional
 
 import torch
@@ -565,17 +566,20 @@ class AttentionPairBiasOp:
                 ttnn.deallocate(q_scaled)
             ttnn.deallocate(k_t)
 
-            scores_biased = ttnn.add(scores, pb)
-            ttnn.deallocate(scores)
+            if int(scores.shape[0]) == int(pb.shape[0]):
+                ttnn.add_(scores, pb)
+                scores_biased = scores
+            else:
+                scores_biased = ttnn.add(scores, pb)
+                ttnn.deallocate(scores)
 
-            probs = ttnn.softmax(
+            fast_sm = os.environ.get("MOL1_FP32_FAST_SOFTMAX", "0").strip() == "1"
+            probs = ttnn.softmax_in_place(
                 scores_biased,
-                dim=-1,
-                compute_kernel_config=self.softmax_compute_config,
                 numeric_stable=True,
-                fast_and_approximate_mode=False,
+                compute_kernel_config=self.softmax_compute_config,
+                fast_and_approximate_mode=fast_sm,
             )
-            ttnn.deallocate(scores_biased)
 
             o_heads = fp32_matmul_accurate(probs, v, device=self.device)
             ttnn.deallocate(probs)

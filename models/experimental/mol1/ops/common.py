@@ -277,14 +277,8 @@ def fp32_matmul_accurate(
         return _apply_fp32_fused_activation(out, fused_activation)
 
     fast_split = os.environ.get("MOL1_FP32_FAST_SPLIT", "1").strip() != "0"
-    # BF16 operands have 7 mantissa bits so HiFi2 + fp32_dest_acc_en is bit-exact for BF16xBF16
-    # at 2x FPU throughput vs HiFi4; keep HiFi4 when MOL1_FP32_FAST_SPLIT=0 for exact Stage 3 A/B baseline.
-    ck = get_compute_kernel_config(
-        device,
-        ttnn.bfloat16 if fast_split else ttnn.float32,
-        high_precision=not fast_split,
-        packer_l1_acc=False,
-    )
+    # HiFi4 + fp32_dest_acc_en preserves full 7x7 BF16 mantissa products (HiFi2 truncates SrcB to 5 bits).
+    ck = get_compute_kernel_config(device, ttnn.float32, high_precision=True, packer_l1_acc=False)
     a_hi, a_lo = _split_fp32_to_bf16_pair(a)
     use_presplit = b_split is not None and fast_split
     if use_presplit:
