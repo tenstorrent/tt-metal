@@ -20,6 +20,7 @@
 #                           output shapes / dtypes / memory, device kernel duration
 #   profiler.log            output of the profiled command and of the report step
 #   manifest.json           the command, exit codes, row counts, and whether device data was dropped
+#   raw_logs.tar.gz         only when no report was written: the host and device logs the report step merges
 #
 # The command is not run with --check-exit-code: a test that fails an assertion under the profiler
 # (it runs slower) still yields a usable report. The pytest verdict is recorded in the manifest and
@@ -113,6 +114,20 @@ print("=== op profile manifest:", json.dumps(manifest))
 sys.exit(3 if reports and not any(r["device_op_rows_with_kernel_time"] for r in reports) else 0)
 EOF
 empty=$?
+
+# The report step can run out of memory on a long pass (run 51096693954, Qwen3.8-27B: killed while it merged
+# the host and device logs). Without a report, keep the three logs it merges, so it can be run elsewhere.
+if ! ls "$out"/ops_perf_results_*.csv >/dev/null 2>&1 && [ -d "$prof/.logs" ]; then
+    raw=()
+    for f in tracy_ops_times.csv tracy_ops_data.csv cpp_device_perf_report.csv; do
+        if [ -f "$prof/.logs/$f" ]; then
+            raw+=("$f")
+        fi
+    done
+    if [ "${#raw[@]}" -gt 0 ] && tar -C "$prof/.logs" -czf "$out/raw_logs.tar.gz" "${raw[@]}"; then
+        echo "=== op profile '$label': no report; kept ${raw[*]} in raw_logs.tar.gz ($(du -h "$out/raw_logs.tar.gz" | cut -f1))"
+    fi
+fi
 
 # A multihost leg runs this script on an MPI rank whose working tree the upload step cannot see:
 # the workflow names a shared directory in OP_PROFILE_COPY_TO, and the output folder is copied there.

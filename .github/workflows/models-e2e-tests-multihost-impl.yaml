@@ -183,7 +183,7 @@ jobs:
       # Op-profile branch: the per-op reports written by tests/scripts/run_op_profile.sh.
       - name: Upload per-op profiler reports
         if: ${{ !cancelled() }}
-        timeout-minutes: 10
+        timeout-minutes: 30
         uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
         with:
           name: op-profile-${{ matrix.test-group.sku }}-multihost-${{ strategy.job-index }}
