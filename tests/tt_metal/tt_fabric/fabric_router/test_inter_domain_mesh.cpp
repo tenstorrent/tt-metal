@@ -6,7 +6,9 @@
 
 #include <cstdlib>
 #include <set>
+#include <stdexcept>
 #include <string>
+#include <vector>
 
 #include <fmt/format.h>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
@@ -133,6 +135,27 @@ TEST(InterDomainMesh, OneLineMeshTakesTheSquareOnItsPhysicalLinks) {
     for (const auto& l : domain.vc2_links) {
         EXPECT_TRUE(domain.direction(l.a, l.b).has_value());
     }
+}
+
+TEST(InterDomainMesh, DrainRequiresExactlyOneOwnerPerDomainChip) {
+    const FabricNodeId a0{MeshId{0}, 0}, a1{MeshId{0}, 1}, b0{MeshId{1}, 0}, b1{MeshId{1}, 1};
+    const auto domain = embed_inter_domain_mesh(stacked_links(2, 1, 2));
+    const std::vector<FabricNodeId> complete{b1, a0, b0, a1};
+    EXPECT_NO_THROW(domain.validate_drain_membership(complete, 7));
+    for (const auto& invalid : std::vector<std::vector<FabricNodeId>>{
+             {}, {a0, a1}, {a0, a1, b0, b0}, {a0, a1, b0, b1, a0}, {a0, a1, b0, FabricNodeId{MeshId{2}, 1}}}) {
+        EXPECT_THROW(domain.validate_drain_membership(invalid, 7), std::runtime_error);
+    }
+}
+
+TEST(InterDomainMesh, DrainDistinguishesASingleChipRootFromASingleChipDomain) {
+    const auto single = make_inter_domain_mesh(stacked(1, 1, 1));
+    const auto dual = embed_inter_domain_mesh(stacked_links(2, 1, 1));
+    std::vector<FabricNodeId> nodes{FabricNodeId{MeshId{0}, 0}};
+    EXPECT_NO_THROW(single.validate_drain_membership(nodes, 1));
+    EXPECT_THROW(dual.validate_drain_membership(nodes, 1), std::runtime_error);
+    nodes.emplace_back(MeshId{1}, 0);
+    EXPECT_NO_THROW(dual.validate_drain_membership(nodes, 1));
 }
 
 TEST(InterDomainMesh, TwoMeshesOfTwoByFourAreOneFourByFour) {

@@ -2,15 +2,19 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
+#include <gmock/gmock.h>
 #include <gtest/gtest.h>
 
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
+#include <cstring>
 #include <future>
 #include <map>
 #include <optional>
+#include <set>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 
@@ -30,6 +34,14 @@
 
 #include "domain_traffic.hpp"
 #include "impl/context/metal_context.hpp"
+#include "llrt/hal.hpp"
+#include "llrt/tt_cluster.hpp"
+#include "tt_metal/fabric/builder/fabric_stream_assignment.hpp"
+#include "tt_metal/fabric/erisc_datamover_builder.hpp"
+#include "tt_metal/fabric/fabric_builder_context.hpp"
+#include "tt_metal/fabric/fabric_context.hpp"
+#include "tt_metal/fabric/inter_domain_control.hpp"
+#include "tt_metal/hw/inc/hostdev/fabric_edm_packet_header.hpp"
 #include "tests/tt_metal/tt_fabric/common/fabric_command_interface.hpp"
 
 namespace tt::tt_fabric::inter_domain_cleanup_test {
@@ -43,6 +55,9 @@ using inter_domain_test::InterDomainTest;
 using inter_domain_test::PortInfo;
 using inter_domain_test::RecordKind;
 using inter_domain_test::RxInfo;
+using ::testing::AllOf;
+using ::testing::HasSubstr;
+using ::testing::Not;
 using Clock = std::chrono::steady_clock;
 
 constexpr uint32_t kPacketSize = 1024;
@@ -79,10 +94,13 @@ uint32_t counter_addr(const RxInfo& rx, uint32_t region) {
 struct Requests {
     uint32_t count = 1;         // destinations per sender: regions first_region onward
     uint32_t first_region = 0;  // a region is a kSenderBytes slot per sending chip at the peer's receive address
+    bool marker = false;        // every non-exit chip posts a drain marker after any requests and holds
+    bool every_chip = false;    // every chip sends, the exit chip on the worker channel, in one workload
     bool progress = false;      // each sender counts the packets it published (Domain::published_when_still)
-    bool hold = false;          // each sender holds between requests and before its close (Domain::held, release)
+    bool hold = false;          // each sender holds between requests and before its marker or close (Domain::release)
     bool fused = false;         // each packet increments its region's arrival counter
     bool halve_second_request_packets = false;  // same byte count with twice as many writes
+    uint32_t packets = kPacketsPerSender;  // 1..kPacketsPerSender packets per request
 };
 
 class Domain {
@@ -149,7 +167,8 @@ public:
                     .mesh = *port.node.mesh_id,
                     .chip = port.node.chip_id,
                     .plane = port.plane,
-                    .action = 1u << control_plane.routing_direction_to_eth_direction(port.direction)});
+                    .action =
+                        Routing2DCodec::action_bit(control_plane.routing_direction_to_eth_direction(port.direction))});
             }
         }
         for (const auto& [asic, dev] : device_of) {
@@ -193,8 +212,28 @@ public:
         return std::nullopt;
     }
 
-    // Number of chips in the healthy domain.
+    // Every port's control block, in `ports` order.
+    std::vector<InterDomainRouterControl> controls() const {
+        std::vector<InterDomainRouterControl> out;
+        out.reserve(ports.size());
+        for (const auto& port : ports) {
+            out.push_back(get_inter_domain_control(port));
+        }
+        return out;
+    }
+
+    // Chips in the healthy domain and in the failed one.
     size_t healthy_chips() const { return is_failed() ? peer_rx.size() : my_rx.size(); }
+    size_t failed_chips() const { return is_failed() ? my_rx.size() : peer_rx.size(); }
+
+    // A domain id that is neither this domain's nor its peer's.
+    uint32_t unknown_domain() const {
+        uint32_t out = 255;
+        while (out == id || out == peer) {
+            --out;
+        }
+        return out;
+    }
 
     // Both hosts need the same cable and traversal order because each connect blocks until its peer joins.
     std::vector<size_t> cables() const {
@@ -232,20 +271,22 @@ public:
         }
     }
 
-    // Disconnects each cable in order, forcing when requested. Each call uses the default timeout.
-    void disconnect_all(const std::vector<size_t>& cables, bool force = false) const {
+    // Each of `cables` disconnected gracefully, with disconnect_inter_domain's default timeout.
+    void disconnect_all(const std::vector<size_t>& cables) const {
         for (size_t i : cables) {
-            disconnect_inter_domain(ports[i], force);
+            disconnect_inter_domain(ports[i]);
         }
     }
 
-    // A test's opening, on both sides: its cables (cables), each connected (connect_all), `clear_regions` receive
-    // regions cleared when nonzero (clear_rx), then the step "connected". Returns the cables; throws when there is
-    // none.
-    std::vector<size_t> connect(uint32_t clear_regions = 0) {
-        const auto out = cables();
+    // Connects all cables or just the first on both sides, clears `clear_regions` receive regions and waits at
+    // "connected". Returns the connected cables. Throws when there is none.
+    std::vector<size_t> connect(uint32_t clear_regions = 0, bool first_only = false) {
+        auto out = cables();
         if (out.empty()) {
             throw std::runtime_error(fmt::format("domain {}: no cable to domain {}", id, peer));
+        }
+        if (first_only) {
+            out.resize(1);
         }
         connect_all(out, protocol.begin_attempt());
         if (clear_regions != 0) {
@@ -302,10 +343,43 @@ public:
         }
     }
 
-    // The exit chip uses the worker channel. Other chips exercise the forwarding channels.
-    // Enqueues sender work and returns its packet count, including packets that do not land.
-    // Wait for the work to finish before enqueueing another batch or closing.
+    // force_disconnect_inter_domain_peer on `mesh` toward `failed_peer`.
+    std::vector<InterDomainPort> cleanup(
+        uint32_t failed_peer, std::chrono::milliseconds timeout = std::chrono::seconds(30)) const {
+        return force_disconnect_inter_domain_peer(*mesh, failed_peer, timeout);
+    }
+
+    // Waits for the sender work enqueued so far; throws when it does not finish within kFinishDeadline.
+    void wait_for_senders() const {
+        if (finish.valid() && !finished_within(kFinishDeadline)) {
+            const auto error =
+                fmt::format("domain {}: enqueued sender work did not finish within {} s", id, kFinishDeadline.count());
+            log_error(tt::LogTest, "{}", error);  // the process exits before the exception is reported
+            throw std::runtime_error(error);
+        }
+    }
+
+    // For each of `cables`, every chip but its exit chip posts its drain marker (a start_senders run with no request),
+    // once the sender work enqueued before has finished, so each marker follows its chip's last request. Call it once
+    // per wave, while the wave is pending. On a domain of one chip, whose waves need no marker, it only waits. Throws
+    // as wait_for_senders.
+    void post_markers(const std::vector<size_t>& cables) {
+        wait_for_senders();
+        if (device_of.size() == 1) {
+            return;
+        }
+        for (size_t i : cables) {
+            start_senders(i, 0, false, {.count = 0, .marker = true});
+            wait_for_senders();
+        }
+    }
+
+    // The exit chip uses the worker channel. Other chips exercise the forwarding channels. The cleanup drains both.
+    // Returns the packets the run's requests hold.
     uint32_t start_senders(size_t cable, uint32_t batch, bool from_exit_chip = false, Requests requests = {}) {
+        if (requests.packets == 0 || requests.packets > kPacketsPerSender) {
+            throw std::invalid_argument(fmt::format("invalid request size of {} packets", requests.packets));
+        }
         if (requests.halve_second_request_packets && (requests.count != 2 || !requests.hold)) {
             throw std::invalid_argument("halving the packet size requires two requests with a hold between them");
         }
@@ -318,7 +392,9 @@ public:
         uint32_t slot = 0;
         for (const auto& [asic, dev] : device_of) {
             const bool on_exit_chip = asic == exit_asic;
-            if (on_exit_chip != from_exit_chip) {
+            const bool marker = requests.marker && !on_exit_chip;
+            const uint32_t count = requests.every_chip || on_exit_chip == from_exit_chip ? requests.count : 0;
+            if (count == 0 && !marker) {
                 ++slot;
                 continue;
             }
@@ -327,9 +403,14 @@ public:
                 std::vector<uint32_t> zeros((kHoldOffset + 8 - kProgressOffset) / 4, 0);
                 tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kProgressOffset, zeros);
             }
-            std::vector<uint32_t> data(requests.count * kSenderBytes / 4);
-            for (uint32_t w = 0; w < data.size(); ++w) {
-                data[w] = pattern(id, asic, batch, requests.first_region * (kSenderBytes / 4) + w);
+            const uint32_t request_words = requests.packets * kPacketSize / 4;
+            constexpr size_t marker_words = sizeof(InterDomainRouterControl::marker_payload) / sizeof(uint32_t);
+            std::vector<uint32_t> data(count == 0 ? marker_words : count * request_words, 0);
+            for (uint32_t r = 0; r < count; ++r) {
+                const uint32_t first_word = (requests.first_region + r) * (kSenderBytes / 4);
+                for (uint32_t w = 0; w < request_words; ++w) {
+                    data[r * request_words + w] = pattern(id, asic, batch, first_word + w);
+                }
             }
             tt::tt_metal::detail::WriteToDeviceL1(dev, kTxCore, base + kSrcOffset, data);
             Program program = CreateProgram();
@@ -346,17 +427,30 @@ public:
             std::vector<uint32_t> args = {
                 base + kSrcOffset,
                 base + kHeaderOffset,
-                kPacketsPerSender,
+                requests.packets,
                 kPacketSize,
                 static_cast<uint32_t>(requests.fused),
                 on_exit_chip ? 0u : 1u,
                 port.node.chip_id,
                 *port.node.mesh_id,
                 out_cable};
+            if (marker) {
+                const auto m = get_inter_domain_drain_marker(port);
+                args.insert(
+                    args.end(),
+                    {m.exit_node.chip_id,
+                     *m.exit_node.mesh_id,
+                     static_cast<uint32_t>(m.router_core.x),
+                     static_cast<uint32_t>(m.router_core.y),
+                     m.payload_addr,
+                     m.count_addr});
+            } else {
+                args.insert(args.end(), {0, 0, 0, 0, 0, 0});
+            }
             args.insert(
                 args.end(), {requests.progress ? base + kProgressOffset : 0u, requests.hold ? base + kHoldOffset : 0u});
-            args.push_back(requests.count);
-            for (uint32_t r = 0; r < requests.count; ++r) {
+            args.push_back(count);
+            for (uint32_t r = 0; r < count; ++r) {
                 const uint32_t region = requests.first_region + r;
                 args.insert(
                     args.end(),
@@ -375,9 +469,9 @@ public:
             }
             SetRuntimeArgs(program, kernel, kTxCore, args);
             workload.add_program(distributed::MeshCoordinateRange(coord_of.at(asic)), std::move(program));
-            started += requests.count * kPacketsPerSender;
-            if (requests.halve_second_request_packets && requests.count > 1) {
-                started += kPacketsPerSender;
+            started += count * requests.packets;
+            if (requests.halve_second_request_packets && count > 1) {
+                started += requests.packets;
             }
             ++slot;
         }
@@ -439,12 +533,17 @@ public:
         return true;
     }
 
-    // Requests::hold: lets the run on `cable`'s exit chip go on past its holds up to `n`.
-    void release(size_t cable, uint32_t n) const {
-        IDevice* dev = device_of.at(mine[cable].asic);
+    // Releases holds through `n` on the exit chip, or on every other chip for a run with drain markers.
+    void release(size_t cable, uint32_t n, bool markers = false) const {
         std::vector<uint32_t> word{n};
-        tt::tt_metal::detail::WriteToDeviceL1(
-            dev, kTxCore, dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kHoldOffset + 4, word);
+        for (const auto& [asic, dev] : device_of) {
+            const bool on_exit_chip = asic == mine[cable].asic;
+            if (on_exit_chip == markers) {
+                continue;
+            }
+            tt::tt_metal::detail::WriteToDeviceL1(
+                dev, kTxCore, dev->allocator()->get_base_allocator_addr(HalMemType::L1) + kHoldOffset + 4, word);
+        }
     }
 
     // Snapshot of the fused increments for all senders into `region` since clear_rx.
@@ -562,6 +661,87 @@ protected:
     }
 };
 
+bool same_block(const InterDomainRouterControl& a, const InterDomainRouterControl& b) {
+    return std::memcmp(&a, &b, sizeof(a)) == 0;
+}
+
+// Expects every port's control block as `was` holds it (Domain::controls).
+void expect_unchanged(const Domain& d, const std::vector<InterDomainRouterControl>& was) {
+    for (size_t i = 0; i < d.ports.size(); ++i) {
+        EXPECT_TRUE(same_block(was[i], get_inter_domain_control(d.ports[i]))) << d.ports[i].node;
+    }
+}
+
+template <typename F>
+std::string error_of(F&& f) {
+    try {
+        f();
+    } catch (const std::runtime_error& e) {
+        return e.what();
+    }
+    return "";
+}
+
+std::set<std::pair<FabricNodeId, chan_id_t>> keys(const std::vector<InterDomainPort>& ports) {
+    std::set<std::pair<FabricNodeId, chan_id_t>> out;
+    for (const auto& p : ports) {
+        out.emplace(p.node, p.eth_chan);
+    }
+    return out;
+}
+std::set<std::pair<FabricNodeId, chan_id_t>> keys(const Domain& d, const std::vector<size_t>& cables) {
+    std::set<std::pair<FabricNodeId, chan_id_t>> out;
+    for (size_t i : cables) {
+        out.emplace(d.ports[i].node, d.ports[i].eth_chan);
+    }
+    return out;
+}
+
+// After a multi-chip wave completes, the last marker payload must contain a count read before its own increment.
+void expect_marker_readback(const InterDomainPort& port) {
+    const auto control = get_inter_domain_control(port);
+    EXPECT_EQ(control.marker_count, control.marker_target) << port.node;
+    EXPECT_GE(control.marker_payload[0], 1u) << port.node;
+    EXPECT_LT(control.marker_payload[0], control.marker_target) << port.node;
+}
+
+// A cleanup toward the peer that forces exactly `cables` and confirms their drain; each of `cables` is left in DRAIN
+// toward the peer. On a domain of more than one chip the first call waits 3 s for the wave's markers and throws
+// "not confirmed within"; on one chip it confirms. A second call confirms the wave or any additional drops after
+// the senders finish and post their markers. With a held worker on one cable, its first hold proves the credits
+// returned and the other chips post their markers in the same workload.
+// Throws as Domain::post_markers, or what the second call throws.
+void expect_cleaned(Domain& d, const std::vector<size_t>& cables, bool held_worker = false) {
+    const bool one_chip = d.device_of.size() == 1;
+    std::vector<InterDomainPort> first;
+    const auto error =
+        error_of([&] { first = d.cleanup(d.peer, one_chip ? std::chrono::seconds(30) : std::chrono::seconds(3)); });
+    if (one_chip) {
+        EXPECT_EQ(error, "");
+    } else {
+        EXPECT_THAT(error, HasSubstr("not confirmed within")) << "the call before any marker";
+    }
+    if (held_worker) {
+        ASSERT_EQ(cables.size(), 1u);
+        ASSERT_TRUE(d.held(cables.front(), 1)) << "the first request did not recover all credits";
+        if (!one_chip) {
+            const auto control = get_inter_domain_control(d.ports[cables.front()]);
+            ASSERT_EQ(control.state, InterDomainState::DRAIN);
+            ASSERT_LT(control.marker_count, control.marker_target);
+            d.release(cables.front(), 1, /*markers=*/true);
+        }
+    } else {
+        d.post_markers(cables);
+    }
+    const auto second = d.cleanup(d.peer);
+    EXPECT_EQ(keys(one_chip ? first : second), keys(d, cables));
+    for (size_t i : cables) {
+        const auto c = get_inter_domain_control(d.ports[i]);
+        EXPECT_EQ(c.state, InterDomainState::DRAIN) << d.ports[i].node;
+        EXPECT_EQ(c.peer_domain_id, d.peer) << d.ports[i].node;
+    }
+}
+
 TEST_F(InterDomainCleanup, CleanupAfterReceiverStall) {
     if (d.healthy_chips() < 2) {
         GTEST_SKIP() << "the healthy domain needs a chip besides the exit chip to send through a forwarding channel";
@@ -572,60 +752,580 @@ TEST_F(InterDomainCleanup, CleanupAfterReceiverStall) {
     d.hang(cables);
 
     uint32_t sent = 0;
+    uint32_t dropped = 0;
     if (!d.is_failed()) {
-        sent = d.start_senders(cable, 0);
+        sent = d.start_senders(cable, 0, false, {.fused = true});
         const uint32_t peer_slots = d.peer_end(cable)->md.vc2_receiver_channel_slots;
         log_info(tt::LogTest, "domain {}: {} packets started, peer VC2 channel {} slots", d.id, sent, peer_slots);
         ASSERT_GT(sent, 2 * peer_slots) << "too few packets to fill both ends of the cable";
         EXPECT_FALSE(d.finished_within(kSettle)) << "nothing stalled: the peer still consumes";
         const auto before = get_inter_domain_control(d.ports[cable]);
         EXPECT_EQ(before.state, InterDomainState::SERVICE_TRAFFIC);
-        d.disconnect_all(cables, true);
-        ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "the forwarded run did not finish with the peer parked";
-        const auto stalled = d.control_when(d.ports[cable], [&](const auto& c) {
-            return c.sender_drained_packets - before.sender_drained_packets >= sent - peer_slots;
-        });
-        ASSERT_TRUE(stalled.has_value()) << "too few drops for the stalled peer's VC2 capacity";
-        EXPECT_LE(stalled->sender_drained_packets - before.sender_drained_packets, sent);
+
+        expect_cleaned(d, cables);
+
+        // Packets already sent to the peer can occupy its VC2 slots without contributing to local drops.
+        dropped = get_inter_domain_control(d.ports[cable]).sender_drained_packets - before.sender_drained_packets;
+        ASSERT_LE(dropped, sent);
+        EXPECT_GE(dropped + peer_slots, sent) << "more packets lost than the peer's VC2 channel can hold";
     }
-    d.step("forced");
+    const uint32_t peer_arrivals = d.step("cleaned", sent - dropped);
     if (d.is_failed()) {
         d.set_routers(cables, RouterCommand::RUN);
-        d.disconnect_all(cables, true);
+        d.expect_batch(0, 0, peer_arrivals);
+        expect_cleaned(d, cables);
     }
-    d.step("both-drained");
+    d.step("both-clean");
+    const uint32_t probe_id = d.protocol.begin_attempt();
 
     if (!d.is_failed()) {
+        const auto was = d.controls();
+        EXPECT_TRUE(d.cleanup(d.peer).empty());
+        expect_unchanged(d, was);
+
+        const uint32_t late = d.start_senders(cable, 1, false);
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "senders into a router in DRAIN never finished";
+        const uint32_t expected = was[cable].sender_drained_packets + late;
+        const auto counted = d.control_when(d.ports[cable], [expected](const InterDomainRouterControl& c) {
+            return c.sender_drained_packets == expected;
+        });
+        const auto moved = get_inter_domain_control(d.ports[cable]);
+        EXPECT_TRUE(counted.has_value()) << "dropped "
+                                         << moved.sender_drained_packets - was[cable].sender_drained_packets << " of "
+                                         << late;
+        EXPECT_THAT(
+            error_of([&] { d.connect_all({cable}, probe_id, std::chrono::seconds(5)); }),
+            HasSubstr("dropped packets after its drain was confirmed"));
+        EXPECT_TRUE(same_block(moved, get_inter_domain_control(d.ports[cable]))) << "a refused connect changed it";
+
         const auto& port = d.ports[cable];
-        const uint32_t before = get_inter_domain_control(port).sender_drained_packets;
-        const uint32_t late = d.start_senders(cable, 1);
-        ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "forwarded traffic into DRAIN never finished";
-        const auto counted = d.control_when(
-            port, [expected = before + late](const auto& c) { return c.sender_drained_packets == expected; });
-        EXPECT_TRUE(counted.has_value()) << "dropped " << get_inter_domain_control(port).sender_drained_packets - before
-                                         << " of " << late;
+        ASSERT_THAT(error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); }), HasSubstr("not confirmed within"));
+        const auto pending = get_inter_domain_control(port);
+        ASSERT_EQ(pending.state, InterDomainState::DRAIN);
+        ASSERT_EQ(pending.marker_count, 1u);
+        ASSERT_EQ(pending.marker_target, d.healthy_chips());
+
+        const uint32_t forwarded = d.start_senders(cable, 2, false, {.marker = true, .fused = true});
+        ASSERT_EQ(forwarded, (d.healthy_chips() - 1) * kPacketsPerSender);
+        ASSERT_TRUE(d.control_when(port, [](const auto& c) { return c.marker_count == c.marker_target; }));
+        expect_marker_readback(port);
+
+        // The marker orders the writes and doorbells. The exit router can consume the slots later.
+        const uint32_t total = expected + forwarded;
+        ASSERT_TRUE(d.control_when(port, [total](const auto& c) { return c.sender_drained_packets == total; }));
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, {cable}));
+        d.wait_for_senders();
+        EXPECT_EQ(get_inter_domain_control(port).confirmed_sender_drained_packets, total);
     }
-    d.step("late-dropped");
+    d.step("reconfirmed");
 
     d.connect_all(cables, d.protocol.begin_attempt());
     d.step("reconnected");
     if (!d.is_failed()) {
-        sent = d.start_senders(cable, 2, false, {.first_region = 1, .fused = true});
-        ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the reconnect never finished";
+        sent = d.start_senders(cable, 3, false, {.first_region = 1, .fused = true});
+        EXPECT_TRUE(d.finished_within(kFinishDeadline)) << "traffic after the reconnect never finished";
     }
     const uint32_t fresh = d.step("resent", sent);
     if (d.is_failed()) {
-        d.expect_batch(2, 1, fresh);
+        d.expect_batch(3, 1, fresh);
+        EXPECT_EQ(d.arrivals(0), peer_arrivals);
+        EXPECT_EQ(d.landed(0), peer_arrivals);
         EXPECT_EQ(d.landed(1), 0u) << "a packet published in DRAIN reached the peer";
+        EXPECT_EQ(d.landed(2), 0u) << "a packet sent before the marker reached the peer";
     }
     d.done(cables);
 }
 
-// A worker keeps one connection through a graceful disconnect and reconnect. After a force, its next
-// request is dropped and counted in DRAIN and its close is served.
+TEST_F(InterDomainCleanup, CleanupIdle) {
+    const auto cables = d.connect();
+    if (!d.is_failed()) {
+        const auto was = d.controls();
+        expect_cleaned(d, cables);
+        for (size_t i : cables) {
+            const auto c = get_inter_domain_control(d.ports[i]);
+            EXPECT_EQ(c.sender_drained_packets, was[i].sender_drained_packets) << d.ports[i].node;
+            EXPECT_EQ(c.drained_packets, was[i].drained_packets) << d.ports[i].node;
+        }
+    }
+    d.step("cleaned");
+    if (d.is_failed()) {
+        expect_cleaned(d, cables);
+    }
+    d.step("both-clean");
+    d.connect_all(cables, d.protocol.begin_attempt());
+    d.step("reconnected");
+
+    InterDomainPeerDrain drain(*d.mesh, d.peer);
+    const auto& waves = drain.begin();
+    ASSERT_EQ(waves.size(), cables.size());
+    const auto initialized = d.controls();
+    for (size_t i : cables) {
+        EXPECT_EQ(initialized[i].marker_count, 1u);
+        EXPECT_EQ(initialized[i].marker_target, d.node_of.size());
+    }
+    for (const auto& wave : waves) {
+        ASSERT_NE(wave.generation, 0u);
+        EXPECT_THROW(drain.claim_marker(wave, wave.marker.exit_node), std::runtime_error);
+        const MeshId foreign{*wave.marker.exit_node.mesh_id == 0 ? 1u : 0u};
+        EXPECT_THROW(drain.claim_marker(wave, FabricNodeId{foreign, 0}), std::runtime_error);
+        auto stale = wave;
+        --stale.generation;
+        for (const auto& [_, node] : d.node_of) {
+            if (node != wave.marker.exit_node) {
+                EXPECT_THROW(drain.claim_marker(stale, node), std::runtime_error);
+                ASSERT_TRUE(drain.claim_marker(wave, node));
+            }
+        }
+    }
+    if (d.node_of.size() > 1) {
+        EXPECT_THROW(drain.confirm(std::chrono::milliseconds(50)), std::runtime_error);
+        EXPECT_THROW(InterDomainPeerDrain(*d.mesh, d.peer).begin(), std::runtime_error);
+        for (const auto& wave : drain.begin()) {
+            for (const auto& [_, node] : d.node_of) {
+                if (node != wave.marker.exit_node) {
+                    EXPECT_FALSE(drain.claim_marker(wave, node));
+                }
+            }
+        }
+    }
+    expect_unchanged(d, initialized);
+    d.post_markers(cables);
+    EXPECT_EQ(keys(drain.confirm()), keys(d, cables));
+    d.step("confirmed");
+    d.connect_all(cables, d.protocol.begin_attempt());
+    d.step("reused");
+    d.done(cables);
+}
+
+TEST_F(InterDomainCleanup, CleanupRefusesASubmesh) {
+    const auto cables = d.connect();
+    const auto was = d.controls();
+    const auto submesh =
+        d.mesh->create_submesh(distributed::MeshShape(ttsl::SmallVector<uint32_t>(d.mesh->shape().dims(), 1)));
+    EXPECT_THAT(
+        error_of([&] { force_disconnect_inter_domain_peer(*submesh, d.peer); }),
+        HasSubstr("needs a root mesh device, not a submesh"));
+    expect_unchanged(d, was);
+    d.step("checked");
+    d.done(cables);
+}
+
+TEST_F(InterDomainCleanup, CallsInDrainChangeNothing) {
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty()) << "no cable to domain " << d.peer;
+    const auto check_unknown_peer = [&] {
+        const auto was = d.controls();
+        EXPECT_TRUE(d.cleanup(d.unknown_domain()).empty());
+        expect_unchanged(d, was);
+    };
+    const auto check_idle = [&] {
+        const auto was = d.controls();
+        EXPECT_TRUE(d.cleanup(d.peer).empty());
+        d.disconnect_all(cables);
+        expect_unchanged(d, was);
+    };
+    check_unknown_peer();
+    check_idle();
+    d.step("never-connected");
+    d.connect_all(cables, d.protocol.begin_attempt());
+    d.step("connected");
+    check_unknown_peer();
+    d.step("checked");
+    d.disconnect_all(cables);
+    d.step("disconnected");
+    for (size_t i : cables) {
+        const auto c = get_inter_domain_control(d.ports[i]);
+        EXPECT_EQ(c.state, InterDomainState::DRAIN) << d.ports[i].node;
+        EXPECT_EQ(c.peer_domain_id, d.peer) << d.ports[i].node;
+    }
+    check_idle();
+    d.step("idle");
+    d.connect_all(cables, d.protocol.begin_attempt());
+    d.step("reconnected");
+    d.done(cables);
+}
+
+TEST_F(InterDomainCleanup, InvalidSourceStopsLink) {
+    const auto cables = d.cables();
+    ASSERT_FALSE(cables.empty());
+    const size_t cable = cables.front();
+    const auto& port = d.ports[cable];
+    const auto& md = d.mine[cable].md;
+    auto& context = MetalContext::instance();
+    const auto& cluster = context.get_cluster();
+    const auto& plane = context.get_control_plane();
+    const auto& builder = plane.get_fabric_context().get_builder_context();
+    const auto& config = builder.get_fabric_router_config();
+    const auto chip = plane.get_physical_chip_id_from_fabric_node_id(port.node);
+    const auto eth = cluster.get_virtual_eth_core_from_channel(chip, port.eth_chan);
+    const tt_cxy_pair router(chip, eth);
+    const size_t channels = config.num_used_sender_channels;
+    ASSERT_GT(channels, 1u);
+    ASSERT_LT(channels, 255u);
+    ASSERT_GT(md.vc2_receiver_channel_slots, 0u);
+    const auto counters = [&](size_t addr) { return cluster.read_core(chip, eth, addr, channels * sizeof(uint32_t)); };
+    const auto completions = [&] { return counters(config.receiver_channel_remote_completion_counters_base_addr); };
+    const auto acks = [&] { return counters(config.receiver_channel_remote_ack_counters_base_addr); };
+    const auto& rx = d.my_rx.front();
+    IDevice* dev = d.device_of.at(rx.asic);
+    enum class Action { Disconnect, Force, HighestValid, Terminate };
+    for (Action action : {Action::Disconnect, Action::Force, Action::HighestValid, Action::Terminate}) {
+        SCOPED_TRACE(::testing::Message() << "action " << static_cast<int>(action));
+        const bool two_channels = action == Action::Disconnect && d.healthy_chips() == 2;
+        const bool idle_zero = action == Action::Force && d.healthy_chips() == 2;
+        const bool valid = action == Action::HighestValid;
+        const uint32_t bad_id = action == Action::Disconnect ? config.num_used_sender_channels : 255u;
+        const uint32_t source = valid ? channels - 1 : bad_id;
+        const uint32_t warmup = two_channels ? 6 : 0;
+        d.connect(2, /*first_only=*/true);
+        ASSERT_EQ(get_inter_domain_control(port).invalid_source_fault, 0u);
+        if (two_channels && !d.is_failed()) {
+            ASSERT_EQ(d.start_senders(cable, 1, true, {.every_chip = true, .fused = true, .packets = 3}), warmup);
+            d.wait_for_senders();
+        }
+        d.step("warmup");
+        if (two_channels && d.is_failed()) {
+            ASSERT_TRUE(d.control_when(port, [&](const auto&) {
+                const auto c = completions();
+                return d.arrivals(0) == warmup && c.front() == 3 && std::count(c.begin(), c.end(), 3u) == 2;
+            }));
+            d.clear_rx();
+        }
+        d.hang({cable});
+        const uint32_t probe_id = action == Action::Force ? d.protocol.begin_attempt() : 0;
+        if (!d.is_failed()) {
+            d.start_senders(cable, 2, !idle_zero, {.every_chip = two_channels, .fused = true, .packets = 1});
+        } else {
+            const auto& hal = context.hal();
+            const auto& streams = builder.get_stream_assignment(port.node.mesh_id);
+            const auto& layout = builder.get_router_channel_layout(port.node, port.eth_chan);
+            const auto stream = streams.id(StreamRole::RECEIVER_PKTS_SENT, layout.senders[1].empty() ? 1 : 2, 0);
+            const auto count_addr = hal.get_noc_overlay_start_addr() + stream * hal.get_noc_stream_reg_space_size() +
+                                    sizeof(uint32_t) * hal.get_noc_stream_remote_dest_buf_space_available_reg_index();
+            const auto announced = [&] {
+                uint32_t count = 0;
+                cluster.read_reg(&count, router, count_addr);
+                return count & ((1u << hal.get_noc_stream_remote_dest_words_free_width()) - 1);
+            };
+            const uint32_t sent = two_channels ? 2 : 1;
+            ASSERT_TRUE(d.control_when(port, [&](const auto&) { return announced() == sent; }));
+            const auto before = get_inter_domain_control(port);
+            auto expected = completions();
+            const auto acknowledgments = acks();
+            // The sender has stamped and announced every slot. Corrupt the oldest while the receiver is parked.
+            using Header = PacketHeaderBase<HybridMeshPacketHeader>;
+            const auto addr = md.vc2_receiver_channel_addr +
+                              (warmup % md.vc2_receiver_channel_slots) * md.max_packet_size_bytes +
+                              offsetof(Header, payload_size_bytes);
+            uint32_t word = 0;
+            cluster.read_core(&word, sizeof(word), router, addr);
+            const auto header = Header::PackedPayloadAndSendType::unpack(word);
+            ASSERT_EQ(header.noc_send_type, NOC_FUSED_UNICAST_ATOMIC_INC);
+            ASSERT_LT(header.src_ch_id, channels);
+            if (idle_zero) {
+                ASSERT_NE(header.src_ch_id, 0u);
+                ASSERT_EQ(expected.front(), 0u);
+            }
+            word = (word & 0x00ffffffu) | (source << 24);
+            cluster.write_core(&word, sizeof(word), router, addr);
+            cluster.l1_barrier(chip, {eth});
+            FabricCommandInterface(plane).issue_command_to_router(port.node, port.eth_chan, RouterCommand::RUN);
+
+            if (valid) {
+                expected.back()++;
+                ASSERT_TRUE(
+                    d.control_when(port, [&](const auto&) { return completions() == expected && d.arrivals(0) == 1; }));
+                EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
+            } else {
+                const auto fault = d.control_when(port, [](const auto& c) { return c.invalid_source_fault != 0; });
+                ASSERT_TRUE(fault);
+                EXPECT_EQ(fault->invalid_source_fault, source);
+                EXPECT_EQ(fault->command, before.command);
+                if (action == Action::Disconnect) {
+                    const auto start = Clock::now();
+                    const auto error = error_of([&] { disconnect_inter_domain(port, std::chrono::seconds(5)); });
+                    EXPECT_LT(Clock::now() - start, std::chrono::seconds(5));
+                    EXPECT_THAT(
+                        error,
+                        AllOf(
+                            HasSubstr(fmt::format("{} eth channel {}", port.node, port.eth_chan)),
+                            HasSubstr(fmt::format("invalid source channel {} from domain {}", source, d.peer)),
+                            Not(HasSubstr("no disconnect marker"))));
+                }
+                if (action == Action::Force) {
+                    ASSERT_TRUE(
+                        d.control_when(port, [](const auto& c) { return c.state == InterDomainState::NOTIFY_HOST; }));
+                    EXPECT_THAT(
+                        error_of([&] { d.connect_all({cable}, probe_id); }), HasSubstr("NOTIFY_HOST, not DRAIN"));
+                }
+                EXPECT_EQ(announced(), sent);
+                EXPECT_EQ(d.arrivals(0), 0u);
+                std::vector<uint32_t> data;
+                ASSERT_TRUE(tt::tt_metal::detail::ReadFromDeviceL1(
+                    dev, kRxCore, rx.addr, d.peer_rx.size() * kSenderBytes, data));
+                EXPECT_TRUE(std::all_of(data.begin(), data.end(), [](auto word) { return word == 0; }));
+            }
+            EXPECT_EQ(acks(), acknowledgments);
+            EXPECT_EQ(completions(), expected);
+        }
+        d.step("checked");
+        if (!d.is_failed() || action != Action::Terminate) {
+            expect_cleaned(d, {cable});
+        }
+        if (action == Action::Terminate) {
+            const auto start = Clock::now();
+            d.close();
+            EXPECT_LT(Clock::now() - start, kFinishDeadline);
+            return;
+        }
+        if (d.is_failed()) {
+            EXPECT_EQ(get_inter_domain_control(port).invalid_source_fault, valid ? 0u : source);
+        }
+        d.step("cleaned");
+        d.connect_all({cable}, d.protocol.begin_attempt());
+        EXPECT_EQ(get_inter_domain_control(port).invalid_source_fault, 0u);
+        d.step("reconnected");
+        if (!d.is_failed()) {
+            d.start_senders(cable, 3, true, {.first_region = 1, .fused = true});
+            d.wait_for_senders();
+        }
+        d.step("sent");
+        if (d.is_failed()) {
+            d.expect_batch(3, 1, kPacketsPerSender);
+            EXPECT_EQ(d.landed(2), valid ? 1u : 0u);
+            EXPECT_EQ(d.arrivals(0), valid ? 1u : 0u);
+            std::vector<uint32_t> fresh(channels);
+            fresh.front() = kPacketsPerSender;
+            EXPECT_EQ(completions(), fresh);
+        }
+        d.step("verified");
+        d.disconnect_all({cable});
+    }
+}
+
+// The router waits at least the marker timeout and stays in NOTIFY_HOST even if the marker arrives later.
+TEST_F(InterDomainCleanup, DisconnectTimeoutNotifiesTheHost) {
+    constexpr auto kTimeout = std::chrono::seconds(2);
+    const auto cables = d.connect();
+    const uint32_t probe_id = d.protocol.begin_attempt();
+    if (!d.is_failed()) {
+        for (size_t i : cables) {
+            const auto start = Clock::now();
+            EXPECT_THAT(
+                error_of([&] { disconnect_inter_domain(d.ports[i], kTimeout); }),
+                AllOf(HasSubstr("no disconnect marker from the peer"), HasSubstr("NOTIFY_HOST")));
+            EXPECT_GE(Clock::now() - start, kTimeout) << d.ports[i].node << ": the router gave up early";
+            EXPECT_EQ(get_inter_domain_control(d.ports[i]).state, InterDomainState::NOTIFY_HOST)
+                << d.ports[i].node << ": the disconnect forced itself";
+            EXPECT_THAT(
+                error_of([&] { d.connect_all({i}, probe_id, std::chrono::seconds(5)); }),
+                HasSubstr("NOTIFY_HOST, not DRAIN"));
+        }
+    }
+    d.step("timed-out");
+    // The healthy router's marker landed while this one served, so this disconnect completes and sends a marker the
+    // healthy router no longer waits for.
+    if (d.is_failed()) {
+        d.disconnect_all(cables);
+    }
+    d.step("late-marker");
+    if (!d.is_failed()) {
+        for (size_t i : cables) {
+            const auto& port = d.ports[i];
+            EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::NOTIFY_HOST)
+                << port.node << ": a late marker moved the router";
+            EXPECT_THAT(
+                error_of([&] { disconnect_inter_domain(port, kTimeout); }),
+                HasSubstr("no disconnect marker from the peer"));
+            EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::NOTIFY_HOST) << port.node;
+        }
+        expect_cleaned(d, cables);
+    }
+    d.step("cleaned");
+    d.connect_all(cables, d.protocol.begin_attempt());
+    d.step("reconnected");
+    d.done(cables);
+}
+
+// The chips other than a port's exit chip confirm its drain wave: each posts the port's drain marker, and the cleanup
+// waits for the counts those markers raise. Without them the cleanup throws and a connect is refused; with them for
+// one cable only, the error names the others; with all, a retry confirms; one more is over the target.
+TEST_F(InterDomainCleanup, CleanupConfirmsWithMarkers) {
+    if (d.healthy_chips() < 2) {
+        GTEST_SKIP() << "a domain of one chip confirms its wave with no marker";
+    }
+    const auto cables = d.connect();
+    const size_t first = cables.front();
+    const uint32_t probe_id = d.protocol.begin_attempt();
+    if (!d.is_failed()) {
+        EXPECT_THAT(error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); }), HasSubstr("not confirmed within"));
+        for (size_t i : cables) {
+            const auto pending = get_inter_domain_control(d.ports[i]);
+            EXPECT_EQ(pending.state, InterDomainState::DRAIN) << d.ports[i].node;
+            EXPECT_THAT(
+                error_of([&] { d.connect_all({i}, probe_id, std::chrono::seconds(5)); }),
+                AllOf(HasSubstr("is not confirmed"), HasSubstr("markers)")));
+            EXPECT_TRUE(same_block(pending, get_inter_domain_control(d.ports[i])))
+                << d.ports[i].node << ": a refused connect changed the router";
+        }
+        std::vector<size_t> pending = cables;
+        if (cables.size() > 1) {
+            d.post_markers({first});
+            const auto error = error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); });
+            EXPECT_THAT(error, HasSubstr("not confirmed within"));
+            for (size_t i : cables) {
+                const auto named = fmt::format(" {} eth channel {} (", d.ports[i].node, d.ports[i].eth_chan);
+                if (i == first) {
+                    EXPECT_THAT(error, Not(HasSubstr(named))) << "its markers were posted";
+                } else {
+                    EXPECT_THAT(error, HasSubstr(named)) << "its markers were not posted";
+                }
+            }
+            pending.erase(pending.begin());
+        }
+        d.post_markers(pending);
+        EXPECT_EQ(keys(d.cleanup(d.peer)), keys(d, pending));
+        for (size_t i : cables) {
+            expect_marker_readback(d.ports[i]);
+        }
+        d.post_markers({first});
+        EXPECT_THAT(error_of([&] { d.cleanup(d.peer, std::chrono::seconds(3)); }), HasSubstr("more than its target"));
+    }
+    d.step("cleaned");
+    if (d.is_failed()) {
+        expect_cleaned(d, cables);
+    }
+    d.done();
+}
+
+// Traffic from the failed domain changes the confirmed receiver drop count in DRAIN and prevents a reconnect.
+TEST_F(InterDomainCleanup, CleanupCountsPacketsFromTheFailedDomain) {
+    if (d.failed_chips() < 2) {
+        GTEST_SKIP() << "the failed domain needs a chip besides the exit chip to send through a forwarding channel";
+    }
+    const auto cables = d.connect(1, /*first_only=*/true);
+    const size_t cable = cables.front();
+    const auto& port = d.ports[cable];
+    InterDomainRouterControl confirmed{};
+    if (!d.is_failed()) {
+        expect_cleaned(d, cables);
+        confirmed = get_inter_domain_control(port);
+    }
+    d.step("cleaned");
+
+    const uint32_t probe_id = d.protocol.begin_attempt();
+    if (d.is_failed()) {
+        d.start_senders(cable, 0);
+    } else {
+        const auto moved = d.control_when(port, [&confirmed](const auto& c) {
+            return c.state == InterDomainState::DRAIN && c.drained_packets != confirmed.drained_packets;
+        });
+        EXPECT_TRUE(moved.has_value()) << port.node << ": no packet of the failed domain reached the receiver in DRAIN";
+        if (moved) {
+            EXPECT_EQ(moved->sender_drained_packets, confirmed.sender_drained_packets);
+        }
+        EXPECT_THAT(
+            error_of([&] { d.connect_all({cable}, probe_id, std::chrono::seconds(5)); }),
+            HasSubstr("dropped packets after its drain was confirmed"));
+    }
+    d.step("connect-refused");
+
+    if (d.is_failed()) {
+        expect_cleaned(d, cables);
+    }
+    d.done();
+}
+
+// The receiver drops and counts old-session traffic while CONNECT waits for the peer's first handshake.
+TEST_F(InterDomainCleanup, ReconnectWhileThePeerStillSends) {
+    const auto cables = d.connect(1, /*first_only=*/true);
+    const size_t cable = cables.front();
+    const auto& port = d.ports[cable];
+
+    const uint32_t connection_id = d.protocol.begin_attempt();
+    std::future<std::string> connecting;
+    uint32_t drained_before = 0;
+    if (!d.is_failed()) {
+        expect_cleaned(d, cables);
+        drained_before = get_inter_domain_control(port).drained_packets;
+        connecting = std::async(std::launch::async, [&, connection_id] {
+            return error_of([&] { d.connect_all(cables, connection_id, std::chrono::seconds(60)); });
+        });
+        EXPECT_TRUE(
+            d.control_when(port, [](const InterDomainRouterControl& c) { return c.state == InterDomainState::CONNECT; })
+                .has_value())
+            << port.node << ": the connect never started";
+    }
+    d.step("connecting");
+
+    if (d.is_failed()) {
+        d.start_senders(cable, 0, /*from_exit_chip=*/true);
+    } else {
+        EXPECT_TRUE(d.control_when(
+                         port,
+                         [drained_before](const InterDomainRouterControl& c) {
+                             return c.state == InterDomainState::CONNECT && c.drained_packets != drained_before;
+                         })
+                        .has_value())
+            << port.node << ": no packet of the old session was counted in CONNECT";
+    }
+    d.step("receiver-counted");
+
+    if (d.is_failed()) {
+        expect_cleaned(d, cables);
+        d.connect_all(cables, connection_id);
+    } else {
+        EXPECT_EQ(connecting.get(), "");
+    }
+    d.step("reconnected");
+    d.done(cables);
+}
+
+TEST_F(InterDomainCleanup, DisconnectWaitsForTheNewSessionsPeer) {
+    const auto cables = d.connect(0, /*first_only=*/true);
+    const auto& port = d.ports[cables.front()];
+    const uint32_t old_connection_id = get_inter_domain_control(port).connection_id;
+    EXPECT_NE(old_connection_id, 0u);
+    d.disconnect_all(cables);
+
+    const uint32_t connection_id = d.protocol.begin_attempt();
+    EXPECT_NE(connection_id, old_connection_id);
+    d.connect_all(cables, connection_id);
+    d.step("reconnected");
+
+    if (!d.is_failed()) {
+        using inter_domain_detail::control_offset;
+        using inter_domain_detail::ControlBlock;
+        using inter_domain_detail::write_word;
+        // CONNECT overwrites the marker line. The peer waits until the stale marker has been tested.
+        write_word(port, control_offset(port, ControlBlock::Field::peer_marker), old_connection_id);
+        EXPECT_EQ(get_inter_domain_control(port).peer_marker, old_connection_id);
+        EXPECT_THAT(
+            error_of([&] { disconnect_inter_domain(port, std::chrono::seconds(2)); }),
+            AllOf(HasSubstr("no disconnect marker from the peer"), HasSubstr("NOTIFY_HOST")));
+        const auto control = get_inter_domain_control(port);
+        EXPECT_EQ(control.state, InterDomainState::NOTIFY_HOST);
+        EXPECT_EQ(control.peer_marker, old_connection_id);
+    }
+    d.step("stale-marker-ignored");
+
+    if (d.is_failed()) {
+        d.disconnect_all(cables);
+        EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::DRAIN);
+    }
+    d.step("peer-disconnected");
+    if (!d.is_failed()) {
+        expect_cleaned(d, cables);
+    }
+    d.done();
+}
+
+// A worker stays open across a graceful disconnect with every credit returned, then sends again after reconnect.
+// It closes after force drops a later request stalled in NOTIFY_HOST. Workers blocked in service also finish after
+// force.
 TEST_F(InterDomainCleanup, WorkerKeepsItsConnection) {
     constexpr uint32_t kRequests = 3;
-    const auto cables = d.connect(kRequests);
+    const auto cables = d.connect(kRequests + 1, /*first_only=*/true);
     const size_t cable = cables.front();
     const auto& port = d.ports[cable];
     if (!d.is_failed()) {
@@ -649,27 +1349,55 @@ TEST_F(InterDomainCleanup, WorkerKeepsItsConnection) {
     d.step("second-verified");
 
     if (!d.is_failed()) {
-        d.disconnect_all(cables, true);
+        EXPECT_THAT(
+            error_of([&] { disconnect_inter_domain(port, std::chrono::seconds(2)); }),
+            AllOf(HasSubstr("no disconnect marker from the peer"), HasSubstr("NOTIFY_HOST")));
         const auto before = get_inter_domain_control(port);
-        EXPECT_EQ(before.state, InterDomainState::DRAIN);
+        ASSERT_EQ(before.state, InterDomainState::NOTIFY_HOST);
         d.release(cable, kRequests);
-        ASSERT_TRUE(d.finished_within(kFinishDeadline)) << "the worker did not close in DRAIN";
-        EXPECT_EQ(d.exit_chip_sender_word(cable, kProgressOffset), kRequests * kPacketsPerSender);
-        EXPECT_TRUE(d.control_when(
-                         port,
-                         [&](const InterDomainRouterControl& c) {
-                             return c.sender_drained_packets == before.sender_drained_packets + kPacketsPerSender;
-                         })
-                        .has_value())
-            << port.node << ": dropped "
-            << get_inter_domain_control(port).sender_drained_packets - before.sender_drained_packets << " of "
-            << kPacketsPerSender;
+
+        const uint32_t published = d.published_when_still(cable, 2 * kPacketsPerSender);
+        EXPECT_LT(published, kRequests * kPacketsPerSender);
+        EXPECT_EQ(d.exit_chip_sender_word(cable, kFreeSlotsOffset), 0u);
+        EXPECT_FALSE(d.finished_within(std::chrono::seconds(0)));
+        EXPECT_EQ(get_inter_domain_control(port).state, InterDomainState::NOTIFY_HOST);
+
+        ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, cables));
+        const auto after = get_inter_domain_control(port);
+        EXPECT_EQ(after.sender_drained_packets - before.sender_drained_packets, kPacketsPerSender);
     }
-    d.step("forced");
+    d.step("notify-host-cleaned");
     if (d.is_failed()) {
+        ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, cables));
         EXPECT_EQ(d.arrivals(2), 0u);
-        EXPECT_EQ(d.landed(0, 2), 0u) << "traffic sent in DRAIN was delivered";
-        d.disconnect_all(cables, true);
+        EXPECT_EQ(d.landed(0, 2), 0u) << "a packet sent in NOTIFY_HOST was delivered";
+    }
+    d.step("both-clean");
+
+    d.connect_all(cables, d.protocol.begin_attempt());
+    d.step("connected-again");
+    d.hang(cables);
+
+    if (!d.is_failed()) {
+        const auto before = get_inter_domain_control(port);
+        const uint32_t sent =
+            d.start_senders(cable, 1, true, {.first_region = kRequests, .every_chip = true, .progress = true});
+        const uint32_t published = d.published_when_still(cable);
+        ASSERT_GT(published, 0u);
+        ASSERT_LT(published, kPacketsPerSender) << "the parked peer did not stall the exit worker";
+        ASSERT_FALSE(d.finished_within(std::chrono::seconds(0)));
+        ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
+
+        ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, cables));
+        const uint32_t dropped = get_inter_domain_control(port).sender_drained_packets - before.sender_drained_packets;
+        ASSERT_GT(dropped, 0u);
+        ASSERT_LE(dropped, sent);
+    }
+    d.step("blocked-senders-closed");
+    if (d.is_failed()) {
+        d.set_routers(cables, RouterCommand::RUN);
+        ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, cables));
+        EXPECT_EQ(d.arrivals(2), 0u) << "a packet sent in NOTIFY_HOST was delivered";
     }
     d.done();
 }
@@ -677,7 +1405,7 @@ TEST_F(InterDomainCleanup, WorkerKeepsItsConnection) {
 // The sending rank issues two requests on one open worker connection. With fragmentation the second uses whole
 // peer slots so a stale piece count cannot be overwritten by another split before the first completion.
 void check_blocked_worker(Domain& d, bool fragmented) {
-    const auto cables = d.connect(2);
+    const auto cables = d.connect(2, /*first_only=*/true);
     const size_t cable = cables.front();
     const auto& port = d.ports[cable];
     if (fragmented) {
@@ -694,7 +1422,12 @@ void check_blocked_worker(Domain& d, bool fragmented) {
             cable,
             0,
             true,
-            {.count = 2, .progress = true, .hold = true, .fused = true, .halve_second_request_packets = fragmented});
+            {.count = 2,
+             .marker = true,
+             .progress = true,
+             .hold = true,
+             .fused = true,
+             .halve_second_request_packets = fragmented});
         const uint32_t published = d.published_when_still(cable);
         const uint32_t capacity = d.exit_chip_sender_word(cable, kCapacityOffset);
         ASSERT_GT(capacity, 0u);
@@ -704,8 +1437,7 @@ void check_blocked_worker(Domain& d, bool fragmented) {
         ASSERT_FALSE(d.finished_within(std::chrono::seconds(0)));
         ASSERT_EQ(get_inter_domain_control(port).state, InterDomainState::SERVICE_TRAFFIC);
 
-        d.disconnect_all(cables, true);
-        ASSERT_TRUE(d.held(cable, 1)) << "the first request did not recover all credits";
+        ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, cables, /*held_worker=*/true));
         ASSERT_EQ(d.exit_chip_sender_word(cable, kProgressOffset), kPacketsPerSender);
         const auto after = get_inter_domain_control(port);
         ASSERT_EQ(after.state, InterDomainState::DRAIN);
@@ -725,7 +1457,7 @@ void check_blocked_worker(Domain& d, bool fragmented) {
     if (d.is_failed()) {
         d.set_routers(cables, RouterCommand::RUN);
         d.expect_batch(0, 0, peer_arrivals);
-        d.disconnect_all(cables, true);
+        ASSERT_NO_FATAL_FAILURE(expect_cleaned(d, cables));
     }
     d.step("both-clean");
 

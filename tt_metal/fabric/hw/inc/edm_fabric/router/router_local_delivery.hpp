@@ -15,19 +15,20 @@
 // buffer while the loop runs (CommandBuffers) but an inline write, which restores it after. Where command buffers keep
 // no presets (one ERISC; DPRINT or the watcher), each write programs its whole state instead.
 //
-// Atomics are strict: a flushed atomic waits for every earlier write of this ERISC to be acknowledged first.
+// A flushed atomic waits for earlier non-posted writes. Posted forwards need a separate fence for drain markers.
 
 #include "tt_metal/fabric/hw/inc/edm_fabric/edm_fabric_utils.hpp"
 #include "tt_metal/fabric/hw/inc/edm_fabric/fabric_edm_packet_transmission.hpp"
 
 #include "router_common.hpp"
+#include "router_downstream.hpp"
 
 namespace fabric_router {
 
 constexpr uint8_t LOCAL_DELIVERY_NOC = tt::tt_fabric::edm_to_local_chip_noc;
 // Local delivery uses the other VC of the router's pair (local_write_noc_vc), not the forwards' one. Every local write,
 // inline write and atomic increment goes out on this one VC, here and in execute_chip_unicast_to_local_chip_impl, and
-// the NoC keeps order within a VC, so a packet's data still lands before the increment that announces it.
+// a flushed increment waits for the local payload write to be acknowledged.
 constexpr uint8_t LOCAL_DELIVERY_NOC_VC = tt::tt_fabric::local_write_noc_vc;
 
 // Whether local writes go into the NoC's software write counters (noc_nonposted_writes_num_issued/acked). Blackhole:
@@ -93,7 +94,7 @@ FORCE_INLINE void count_local_writes(uint32_t writes) {
     }
 }
 
-// An atomic increment; a flushed one first waits for every earlier write to be acknowledged.
+// An atomic increment; a flushed one first waits for earlier non-posted writes to be acknowledged.
 FORCE_INLINE void local_atomic_inc(uint64_t addr, uint32_t value, bool flush, uint8_t channel) {
     if (flush) {
         flush_write_to_noc_pipeline</*all_writes_counted=*/counts_local_writes>(channel);
@@ -131,11 +132,36 @@ __attribute__((noinline)) void deliver_other(
     execute_chip_unicast_to_local_chip_impl(header, payload_size, type, trid, channel);
 }
 
+// A marker targets the reserved payload and count on the same live exit router. Its payload is scratch until the
+// forwarding-VC read completes. The local write and flushed increment can then use the local-delivery VC.
+__attribute__((noinline, cold)) inline void fence_drain_marker(
+    const tt_l1_ptr tt::tt_fabric::NocUnicastAtomicIncFusedCommandHeader& fused, uint32_t payload) {
+    constexpr auto offset =
+        offsetof(InterDomainRouterControl, marker_payload) - offsetof(InterDomainRouterControl, marker_count);
+    if (!fused.flush || fused.val != 1 || fused.noc_address != fused.semaphore_noc_address + offset) {
+        return;
+    }
+    for (uint32_t i = 0; i < drain_marker_router_count; ++i) {
+        const auto x = drain_marker_router_x[i];
+        const auto y = drain_marker_router_y[i];
+        if (fused.semaphore_noc_address == safe_get_noc_addr(x, y, drain_marker_count_addr, LOCAL_DELIVERY_NOC)) {
+            fence_downstream(
+                safe_get_noc_addr(x, y, drain_marker_count_addr, tt::tt_fabric::edm_to_downstream_noc), payload);
+            return;
+        }
+    }
+}
+
 // Writes the packet to this chip; every write that reads the slot is tagged with `trid`. CH: the host's index of the
 // receiver channel (receiver_channel_of), for the channel-trimming capture and the channel's flush.
+// A forwarded copy still owns the payload, so only a final delivery can use it for a drain marker read.
 template <size_t CH>
 FORCE_INLINE void deliver(
-    tt_l1_ptr PACKET_HEADER_TYPE* header, uint16_t payload_size, tt::tt_fabric::NocSendType type, uint8_t trid) {
+    tt_l1_ptr PACKET_HEADER_TYPE* header,
+    uint16_t payload_size,
+    tt::tt_fabric::NocSendType type,
+    uint8_t trid,
+    bool forwarded = false) {
     using tt::tt_fabric::NocSendType;
     const uint32_t payload = reinterpret_cast<uint32_t>(header) + sizeof(PACKET_HEADER_TYPE);
     if (type == NocSendType::NOC_UNICAST_WRITE) {
@@ -215,6 +241,12 @@ FORCE_INLINE void deliver(
     if (type == NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC) {
         channel_trimming_usage_recorder.set_noc_send_type_used(CH, type);
         const auto& fused = header->command_fields.unicast_seminc_fused;
+        if constexpr (can_deliver_drain_marker && CH != VC2_RECEIVER_CHANNEL) {
+            if (!forwarded && payload_size == sizeof(InterDomainRouterControl::marker_payload) &&
+                static_cast<uint32_t>(fused.semaphore_noc_address) == drain_marker_count_addr) [[unlikely]] {
+                fence_drain_marker(fused, payload);
+            }
+        }
         local_write<counts_local_writes>(payload, fused.noc_address, payload_size, trid);
 #if defined(ARCH_WORMHOLE)
         inc_noc_addr = fused.semaphore_noc_address;

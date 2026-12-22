@@ -8,6 +8,9 @@
 #include "router_init.hpp"
 #include "router_receiver.hpp"
 #include "router_sender.hpp"
+#ifdef ARCH_BLACKHOLE
+#include "internal/ethernet/eth_ptp.hpp"
+#endif
 
 namespace fabric_router {
 
@@ -21,7 +24,13 @@ FORCE_INLINE bool finish_step(bool outcome, InterDomainState s) {
     if constexpr (!is_teardown_master) {
         while (!sync_requested(PHASE)) {
         }
+        router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
         outcome = inter_domain_control()->state == s;
+        if constexpr (PHASE == EriscSyncPhase::DRAINED) {
+            if (outcome) {
+                ckernel::store_blocking(&inter_domain_control()->invalid_source_fault, 0u);
+            }
+        }
     }
     sync_erisc(PHASE);
     return outcome;
@@ -306,26 +315,73 @@ FORCE_INLINE bool forced(uint32_t request) {
            inter_domain_request_pending(request, inter_domain_control()->command_ack);
 }
 
+// The low word of the PTP timer's count of the refclk, a fixed 50 MHz (eth_ptp.hpp). The wall clock counts AICLK
+// cycles, whose rate DVFS changes.
+#ifdef ARCH_BLACKHOLE
+FORCE_INLINE uint32_t refclk_ticks() { return eth_ptp::kRefclkLo.read(); }
+constexpr uint32_t refclk_ticks_per_ms = eth_ptp::kRefclkHz / 1000;
+#else
+static_assert(!is_inter_domain_router, "the marker wait reads the Blackhole PTP timer's refclk count");
+FORCE_INLINE uint32_t refclk_ticks() { return 0; }
+constexpr uint32_t refclk_ticks_per_ms = 0;
+#endif
+
+// A limit of `ms` milliseconds from construction; zero sets none. Each check adds the refclk's advance since the last,
+// so the 32-bit count may wrap (every 85.9 s) between checks.
+struct MarkerTimeout {
+    uint64_t limit;
+    uint64_t elapsed = 0;
+    uint32_t last = refclk_ticks();
+    explicit MarkerTimeout(uint32_t ms) : limit(uint64_t{ms} * refclk_ticks_per_ms) {}
+    bool expired() {
+        const uint32_t now = refclk_ticks();
+        elapsed += now - last;
+        last = now;
+        return limit != 0 && elapsed >= limit;
+    }
+};
+
+// An invalid source skips both markers and enters NOTIFY_HOST directly.
 // A graceful disconnect sends a marker and waits for the peer's. A pending FORCE_DISCONNECT or termination
 // interrupts both waits. Only the teardown master acknowledges the resulting request.
+// disconnect_timeout_ms bounds the marker's send and the wait for the peer's; each new DISCONNECT restarts it. Past
+// it the router stays in NOTIFY_HOST, finishing every request without acting, until FORCE_DISCONNECT or termination.
 // connection_id is the active session's nonzero marker payload.
 __attribute__((noinline, cold)) void exchange_markers(uint32_t connection_id) {
     auto* c = inter_domain_control();
     uint32_t request = inter_domain_request();
-    if (inter_domain_command_of(request) == InterDomainCommand::DISCONNECT) {
-        const auto given_up = [&request] {
-            request = inter_domain_request();
-            return terminating() || forced(request);
+    bool notify_host = c->invalid_source_fault != 0;
+    if (!notify_host && inter_domain_command_of(request) == InterDomainCommand::DISCONNECT) {
+        MarkerTimeout timeout(c->disconnect_timeout_ms);
+        const auto abort_marker_exchange = [c, &request, &timeout] {
+            const uint32_t latest_request = inter_domain_request();
+            if (latest_request != request &&
+                inter_domain_command_of(latest_request) == InterDomainCommand::DISCONNECT) {
+                timeout = MarkerTimeout(c->disconnect_timeout_ms);
+            }
+            request = latest_request;
+            return terminating() || forced(request) || timeout.expired();
         };
         ckernel::store_blocking(&c->marker[0], connection_id);
         const bool sent = SenderLinkTransport::send_with_context_switch(
             reinterpret_cast<uint32_t>(&c->marker[0]),
             reinterpret_cast<uint32_t>(&c->peer_marker),
             PACKET_WORD_SIZE_BYTES,
-            given_up);
+            abort_marker_exchange);
         set_inter_domain_state(InterDomainState::WAIT_PEER_MARKER);
-        if (sent) {
-            wait_until([c, connection_id] { return c->peer_marker == connection_id; }, given_up);
+        // The peer's marker counts only when the router sees it before the timeout has expired.
+        notify_host =
+            !sent ||
+            !wait_until([c, connection_id] { return c->peer_marker == connection_id; }, abort_marker_exchange) ||
+            timeout.expired();
+    }
+    if (notify_host && !terminating() && !forced(request)) {
+        set_inter_domain_state(InterDomainState::NOTIFY_HOST);
+        uint32_t polls = 0;
+        while (!terminating() && !forced(request)) {
+            c->command_ack = request;
+            request = inter_domain_request();
+            run_routing_now_and_then(polls);
         }
     }
     c->command_ack = request;

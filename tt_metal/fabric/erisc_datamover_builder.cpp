@@ -1506,6 +1506,23 @@ std::unordered_map<std::string, uint32_t> FabricEriscDatamoverBuilder::get_compi
     if (inter_domain_) {
         named_args["INTER_DOMAIN_ROUTER"] = 1;
         named_args["INTER_DOMAIN_CTRL_ADDR"] = static_cast<uint32_t>(config.inter_domain_ctrl_address);
+    } else if (on_domain_edge_) {
+        using Control = fabric_telemetry::InterDomainRouterControl;
+        const auto& layout =
+            fabric_context.get_hal().get_fabric_telemetry_factory(tt::tt_metal::HalProgrammableCoreType::ACTIVE_ETH);
+        named_args["DRAIN_MARKER_COUNT_ADDR"] = static_cast<uint32_t>(
+            config.inter_domain_ctrl_address + layout.offset_of<Control>(Control::Field::marker_count));
+        uint32_t count = 0;
+        for (const auto& port : fabric_context.get_builder_context().get_inter_domain_ports()) {
+            if (port.node == local_fabric_node_id && port.has_router && port.link_trained) {
+                const auto core = fabric_context.get_cluster().get_virtual_eth_core_from_channel(
+                    local_physical_chip_id, port.eth_chan);
+                named_args[fmt::format("DRAIN_MARKER_ROUTER_{}_X", count)] = core.x;
+                named_args[fmt::format("DRAIN_MARKER_ROUTER_{}_Y", count)] = core.y;
+                ++count;
+            }
+        }
+        named_args["DRAIN_MARKER_ROUTER_COUNT"] = count;
     }
     if (inter_domain_relay_) {
         named_args[inter_domain_relay_->split ? "INTER_DOMAIN_SPLIT" : "INTER_DOMAIN_RELAY"] = 1;

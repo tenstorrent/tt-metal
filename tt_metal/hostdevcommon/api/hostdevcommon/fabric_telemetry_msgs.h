@@ -113,6 +113,9 @@ enum class InterDomainState : uint32_t {
     WAIT_PEER_MARKER = 7,
     // the link is down: the router relays all it sends through a same-side router on another plane, for its lifetime
     RELAY = 8,
+    // the peer's disconnect marker did not come within disconnect_timeout_ms: until FORCE_DISCONNECT, the router
+    // finishes every other request without acting, and a late marker does not move it
+    NOTIFY_HOST = 9,
 };
 
 struct InterDomainRouterControl {
@@ -134,6 +137,13 @@ struct InterDomainRouterControl {
     uint32_t peer_mesh_id;
     uint32_t peer_device_id;
     uint32_t marker[4];
+    // The host and marker producers share this line. Keep router stores on separate lines because marker
+    // increments have independent writers. A zero target denotes no active wave.
+    uint32_t marker_count;
+    uint32_t marker_target;
+    uint32_t confirmed_sender_drained_packets;
+    uint32_t confirmed_drained_packets;
+    uint32_t marker_payload[4];  // Reserved for a 16-byte marker payload.
     // The credit queue delivers a separate copy of the marker line.
     uint32_t peer_flag_reserved;  // Reserved for the peer's marker[0].
     // Received connection ID. Zero means no flag.
@@ -142,10 +152,16 @@ struct InterDomainRouterControl {
     // a router owning a plane with a same-side aux router (scenario 3): nonzero while it splits onto the aux router,
     // which the host sets when the aux router connects and clears before it disconnects
     uint32_t split_enabled;
-    uint32_t padding3[3];
+    // The limit, in ms, of a DISCONNECT's wait for the peer's marker, read with the request. Zero sets no limit.
+    uint32_t disconnect_timeout_ms;
+    // Host-only, no firmware access: 1 once the host has recorded the current wave's drop counters in the
+    // confirmed words, else 0.
+    uint32_t wave_drops_recorded;
+    // Host-only. Monotonic for this router's lifetime, including across successful connects.
+    uint32_t wave_generation;
     uint32_t refused_packets;  // VC2 slots rejected by this receiver since router initialization.
     // packets too large for the peer's slots that the router can't split (not a unicast write, fused or not): dropped
     uint32_t oversized_drops;
-    uint32_t padding4;
-    uint32_t connection_id;  // Host-owned. Nonzero ID of the current CONNECT attempt.
+    uint32_t invalid_source_fault;  // Receiver-owned. Zero or the first invalid source channel from the peer.
+    uint32_t connection_id;         // Host-owned. Nonzero ID of the current CONNECT attempt.
 };

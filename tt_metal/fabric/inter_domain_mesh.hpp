@@ -13,6 +13,7 @@
 
 #include <hostdevcommon/fabric_common.h>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
+#include <tt_stl/span.hpp>
 
 namespace tt::tt_fabric {
 
@@ -35,6 +36,10 @@ struct InterDomainMesh {
     std::optional<RoutingDirection> direction(const FabricNodeId& a, const FabricNodeId& b) const;
     // a landing maps the workload's (mesh, chip) onto the domain's chip
     bool translates() const;
+
+    // Throws before drain setup unless the supplied owners cover each domain (mesh, chip) exactly once.
+    // Borrows the nodes for this call. No device access or collective communication.
+    void validate_drain_membership(ttsl::Span<const FabricNodeId> nodes, uint32_t peer) const;
 };
 
 // The squarest grid over the workload's chips: its one mesh if that is as square, else the first grid, squarest first,

@@ -271,23 +271,42 @@ using Credits = ReceiverChannelCounterBasedResponseCreditSender;
 // Arrivals and first-level acks
 // ---------------------------------------------------------------------------------------------------------------------
 
+// An inter-domain router credits the peer's sender channel named in each VC2 header, so the field must be in range.
+// Tensix mux mode always credits channel 0, and the receive relay (another key) credits the aux router over the NoC.
+template <size_t VC>
+constexpr bool check_peer_source = is_inter_domain_router && VC == 2 && !skip_src_ch_id_update;
+
+// Rejects an uncreditable peer slot, publishing the source before the receiver can answer SERVICE_DONE.
+template <size_t VC>
+FORCE_INLINE bool valid_source(uint8_t source) {
+    if constexpr (check_peer_source<VC>) {
+        static_assert(!is_inter_domain_router || NUM_SENDER_CHANNELS > 0, "channel zero must be valid");
+        if (source >= NUM_SENDER_CHANNELS) [[unlikely]] {
+            ckernel::store_blocking(&inter_domain_control()->invalid_source_fault, source);
+            return false;
+        }
+    }
+    return true;
+}
+
 // Acks the `arrived` packets (the register's count at pass start), the oldest unacked, before they are processed; the
 // remote sender credits their slots to its producers on the ack. The register is consumed here, not at retire. Returns
-// whether it acked.
+// false on an invalid source, leaving the batch for link reset.
 template <size_t VC>
 FORCE_INLINE bool accumulate_first_level_acks(ReceiverChannelProgress& progress, Credits& credits, uint32_t arrived) {
-    if (arrived == 0) {
-        return false;
-    }
     router_invalidate_l1_cache<ENABLE_RISC_CPU_DATA_CACHE>();
-    increment_local_update_ptr_val<ReceiverChannel<VC>::packets_received_stream>(-static_cast<int32_t>(arrived));
     uint32_t index = index_add<ReceiverChannel<VC>::num_slots>(progress.next_index, progress.packets_ready);
     for (uint32_t i = 0; i < arrived; i++) {
         const auto* header =
             reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ReceiverChannel<VC>::slot_addr(index));
-        credits.accumulate_ack_credit(source_channel(header->src_ch_id));
+        const uint8_t source = header->src_ch_id;
+        if (!valid_source<VC>(source)) {
+            return false;
+        }
+        credits.accumulate_ack_credit(source_channel(source));
         index = index_add<ReceiverChannel<VC>::num_slots>(index, 1);
     }
+    increment_local_update_ptr_val<ReceiverChannel<VC>::packets_received_stream>(-static_cast<int32_t>(arrived));
     progress.packets_ready += arrived;
     progress_log::log_packets_ready<ReceiverChannel<VC>::rx>(progress.packets_ready);
     return true;
@@ -588,7 +607,8 @@ FORCE_INLINE bool handle(
                 if constexpr (ReceiverChannel<VC>::delivers_through_relay) {
                     downstreams.relay.forward(progress.next_slot_addr, size, trid);
                 } else {
-                    deliver<ReceiverChannel<VC>::rx>(header, packet.payload_size_bytes, packet.noc_send_type, trid);
+                    deliver<ReceiverChannel<VC>::rx>(
+                        header, packet.payload_size_bytes, packet.noc_send_type, trid, route.forwards());
                 }
             }
         }
@@ -610,13 +630,23 @@ FORCE_INLINE bool handle(
 // packet's: its payload size, its write's NoC address advanced by the bytes before it, a plain write but for the last
 // (a fused write's atomic increment once, after all of it). Rewritten once, at the first piece: afterwards every header
 // fits its slot. All the pieces are here once the first is counted: the sender counts them in with one update, after
-// them, and packets_ready is the register's whole count. Returns the first piece's header word (load_word) as
-// rewritten.
+// them, and packets_ready is the register's whole count. Updates header_word to the rewritten first word.
+// Returns false before rewriting any headers if a later piece carries an invalid source.
 template <size_t VC>
-__attribute__((noinline, cold)) uint32_t
-normalize_split(const ReceiverChannelProgress& progress, uint32_t header_word) {
+__attribute__((noinline, cold)) bool normalize_split(const ReceiverChannelProgress& progress, uint32_t& header_word) {
     constexpr uint32_t slot_payload = channel_buffer_size - sizeof(PACKET_HEADER_TYPE);
     uint32_t remaining = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word).payload_size_bytes;
+    if constexpr (check_peer_source<VC> && !ReceiverChannel<VC>::first_level_ack) {
+        uint32_t index = progress.next_index;
+        for (uint32_t offset = slot_payload; offset < remaining; offset += slot_payload) {
+            index = ReceiverChannel<VC>::index_after(index);
+            const auto* piece =
+                reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(ReceiverChannel<VC>::slot_addr(index));
+            if (!valid_source<VC>(piece->src_ch_id)) {
+                return false;
+            }
+        }
+    }
     const auto* first = reinterpret_cast<volatile tt_l1_ptr PACKET_HEADER_TYPE*>(progress.next_slot_addr);
     const tt::tt_fabric::NocSendType type = first->noc_send_type;
     // unicast_write and unicast_seminc_fused share the write's address
@@ -636,7 +666,8 @@ normalize_split(const ReceiverChannelProgress& progress, uint32_t header_word) {
         noc_address += slot_payload;
         index = ReceiverChannel<VC>::index_after(index);
     }
-    return PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(first);
+    header_word = PACKET_HEADER_TYPE::PackedPayloadAndSendType::load_word(first);
+    return true;
 }
 
 // Handles one packet when one is ready: acked under first-level acks, else counted in `arrived` (the register's count
@@ -665,11 +696,19 @@ FORCE_INLINE bool receive(
     if constexpr (VC == 2 && is_inter_domain_router) {
         constexpr uint32_t slot_payload = channel_buffer_size - sizeof(PACKET_HEADER_TYPE);
         const auto packed = PACKET_HEADER_TYPE::PackedPayloadAndSendType::unpack(header_word);
+        if (!valid_source<VC>(packed.src_ch_id)) {
+            return false;
+        }
         // only a unicast write, fused or not, comes split: any other packet too large for a slot is malformed (handle)
         if (__builtin_expect(packed.payload_size_bytes > slot_payload, 0) &&
             (packed.noc_send_type == tt::tt_fabric::NocSendType::NOC_UNICAST_WRITE ||
              packed.noc_send_type == tt::tt_fabric::NocSendType::NOC_FUSED_UNICAST_ATOMIC_INC)) {
-            header_word = normalize_split<VC>(progress, header_word);
+            if (packed.payload_size_bytes > progress.packets_ready * slot_payload) {
+                return handle<VC>(progress, sources, downstreams, header_word, 0);
+            }
+            if (!normalize_split<VC>(progress, header_word)) {
+                return false;
+            }
         }
     }
     uint32_t route_word = 0;
@@ -850,8 +889,18 @@ FORCE_INLINE void step(
     uint32_t arrived_raw,
     const ChipCoordinates& my_chip) {
     const uint32_t arrived = arrived_raw & stream_count_mask;
+    if constexpr (check_peer_source<VC>) {
+        if (inter_domain_control()->invalid_source_fault != 0) [[unlikely]] {
+            return;
+        }
+    }
     if constexpr (ReceiverChannel<VC>::first_level_ack) {
-        credit_frame_due |= accumulate_first_level_acks<VC>(progress, credits, arrived);
+        if (arrived != 0) {
+            if (!accumulate_first_level_acks<VC>(progress, credits, arrived)) {
+                return;
+            }
+            credit_frame_due = true;
+        }
     }
     NamedProfiler<
         CodeProfilingTimerType::RECEIVER_CHANNEL_FORWARD,
