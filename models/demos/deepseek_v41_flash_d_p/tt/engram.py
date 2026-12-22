@@ -557,6 +557,18 @@ class TtEngramRows:
         Python bytes copy and no wrap copy a chunk (both hold the GIL: ~35 ms a 5120-token layer on the Galaxy host).
         Reused every chunk: copy_host_to_device_tensor of an unpinned host buffer copies it into the command queue
         before it returns (fd_mesh_command_queue.cpp:write_shard_to_device, pinned_memory null)."""
+        if _ph_stage():  # (DSV41_PH_STAGE: one set per n kept, as _staging_tp)
+            cache = self.__dict__.setdefault("_ph_stage_rows", {})
+            got = cache.get(int(n))
+            if got is None:
+                keep, self._staged = self._staged, None
+                self._staging_build(n)
+                got = cache[int(n)] = self._staged
+                self._staged = keep
+            return got[1], got[2]
+        return self._staging_build(n)
+
+    def _staging_build(self, n: int):
         if self._staged is None or self._staged[0] != n:
             rows_ax, cols_ax = tuple(self.mesh.shape)
             nbytes = n * self.width * 17 // 16
@@ -647,6 +659,18 @@ class TtEngramRows:
         in row-major mesh order a writable uint8 view, and the same views as a tuple of numpy arrays), made once a
         layer (as ``_staging``: no copy a chunk). ``slot`` 1: ENGRAM_PREPACK's second set (the next chunk's bytes are written
         while this chunk's set may still be read)."""
+        if _ph_stage():
+            # (DSV41_PH_STAGE, lane rf-phost: one staging set per (slot, q) kept, so the 1024 lane and the 5120 main size, which
+            # alternate in serving on the same rows object, never rebuild it: a rebuild holds the GIL ~20-75 ms a layer, and the main
+            # thread waits for it in front of the chunk's replay. The same bytes are written either way; each set is reused as today)
+            cache = self.__dict__.setdefault("_ph_stage_tp", {})
+            alt = cache.get((int(slot), int(q)))
+            if alt is None:
+                alt = object.__new__(type(self))
+                alt.mesh, alt.width, alt._staged_tp = self.mesh, self.width, None
+                _build_staging_tp(alt, q)
+                cache[(int(slot), int(q))] = alt
+            return alt._staged_tp[1:4]
         if slot:
             alt = getattr(self, "_staged_tp_alt", None)
             if alt is None or alt._staged_tp is None or alt._staged_tp[0] != q:
@@ -656,18 +680,7 @@ class TtEngramRows:
                 self._staged_tp_alt = alt
             return alt._staged_tp[1:4]
         if self._staged_tp is None or self._staged_tp[0] != q:
-            n_chips = int(self.mesh.get_num_devices())
-            nbytes = q * self.width * 17 // 16
-            wrap = ttnn.experimental.disaggregation.tensor_from_bfp8_bytes
-            shards = [wrap(bytes(nbytes), [1, 1, q, self.width]) for _ in range(n_chips)]
-            host = ttnn.from_host_shards(shards, self.mesh.shape)
-            dist = host.host_buffer()
-            rows_ax, cols_ax = tuple(self.mesh.shape)
-            bufs = [dist.get_shard(ttnn.MeshCoordinate(r, c)) for r in range(rows_ax) for c in range(cols_ax)]
-            views = [torch.from_dlpack(b) for b in bufs]  # (the shard's own bytes, no copy)
-            assert all(v.numel() == nbytes and v.dtype == torch.uint8 for v in views), [v.shape for v in views]
-            assert len({v.data_ptr() for v in views}) == n_chips, "a chip's staging bytes are shared"
-            self._staged_tp = (q, host, views, tuple(v.numpy() for v in views), (shards, bufs))
+            _build_staging_tp(self, q)
         return self._staged_tp[1:4]
 
     def fill_tp(self, dev: ttnn.Tensor, tokens, tail, valid=None, want_tail=None, threads=None) -> dict:
@@ -808,6 +821,30 @@ class TtEngramRows:
             return self.to_device_bfp8(exps, mags), new_tail
         rows, new_tail = self.host_rows(tokens, tail, valid)
         return self.to_device(rows), new_tail
+
+
+def _ph_stage() -> bool:
+    """DSV41_PH_STAGE (lane rf-phost, default off): keep one Engram staging set per chunk size (read per P call, tt/ph_flags)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import ph_flags
+
+    return ph_flags.on("DSV41_PH_STAGE")
+
+
+def _build_staging_tp(obj, q: int) -> None:
+    """the per-chip staging set of _staging_tp (TtEngramRows or its slot-1 stand-in ``obj``) for q rows a chip, into obj._staged_tp"""
+    if obj._staged_tp is None or obj._staged_tp[0] != q:
+        n_chips = int(obj.mesh.get_num_devices())
+        nbytes = q * obj.width * 17 // 16
+        wrap = ttnn.experimental.disaggregation.tensor_from_bfp8_bytes
+        shards = [wrap(bytes(nbytes), [1, 1, q, obj.width]) for _ in range(n_chips)]
+        host = ttnn.from_host_shards(shards, obj.mesh.shape)
+        dist = host.host_buffer()
+        rows_ax, cols_ax = tuple(obj.mesh.shape)
+        bufs = [dist.get_shard(ttnn.MeshCoordinate(r, c)) for r in range(rows_ax) for c in range(cols_ax)]
+        views = [torch.from_dlpack(b) for b in bufs]  # (the shard's own bytes, no copy)
+        assert all(v.numel() == nbytes and v.dtype == torch.uint8 for v in views), [v.shape for v in views]
+        assert len({v.data_ptr() for v in views}) == n_chips, "a chip's staging bytes are shared"
+        obj._staged_tp = (q, host, views, tuple(v.numpy() for v in views), (shards, bufs))
 
 
 def build_engram_rows(mesh, ck, cfg, layer: int, hasher=None) -> TtEngramRows:

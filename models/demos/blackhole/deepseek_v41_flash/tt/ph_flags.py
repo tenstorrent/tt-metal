@@ -10,6 +10,9 @@ _NAMES = (
     "DSV41_PH_TL_EV",
     "DSV41_PH_EARLY",
     "DSV41_PH_POSTQ",
+    "DSV41_PH_STAGE",
+    "DSV41_PH_LOGHASH",
+    "DSV41_RFP2_APC_HALO",
 )
 _CUR = {}
 

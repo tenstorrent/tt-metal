@@ -1509,6 +1509,21 @@ def prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw):
     return prof.run(pop, lambda: _prefill_forward(gen, tokens, ends, empty_slots, start_pos, *args, **kw))
 
 
+def _ph_loghash(res, rid_map):
+    """DSV41_PH_LOGHASH (lane rf-phost exactness probe, default off, read per call): one log line per final row whose first-token logits
+    the call returned (host sampling: a sampled request): the sha1 of the fp32 row and its argmax, by request id"""
+    import hashlib
+
+    for p, (tok, lg) in res.items():
+        if lg is None:
+            continue
+        a = lg.float().contiguous().cpu().numpy()
+        rid = rid_map.get(p) if rid_map is not None else None
+        gen_log(
+            f"DSV4.1 ph_loghash rid={rid} sha1={hashlib.sha1(a.tobytes()).hexdigest()} argmax={int(a.argmax())} n={a.size}"
+        )
+
+
 def _ph_tl_call(gen, tokens, ends, empty_slots, start_pos, *args, **kw):
     """DSV41_PH_TL=1 (diagnostics): the call under tt/ph_tl.py's timeline (and DSV41_PFSHORT_PROF's profiler when set)"""
     from models.demos.blackhole.deepseek_v41_flash.tt import ph_tl
@@ -1669,6 +1684,8 @@ def _prefill_forward(
         if AS.TL:
             AS.tl_mark("pf_run0")
         res = gen.pp.run(run, total_map, final_map, rid_map, vis_map, want_logits, nocommit=noc_users)
+        if PF.on("DSV41_PH_LOGHASH"):
+            _ph_loghash(res, rid_map)
         if AS.TL:
             AS.tl_mark("pf_run1")
         # (A-10: rows whose request P handed back to the plugin for a restart from 0 computed nothing: like the vis-rejected rows)
