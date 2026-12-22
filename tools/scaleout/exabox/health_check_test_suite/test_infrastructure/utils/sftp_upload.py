@@ -23,6 +23,7 @@ import io
 import logging
 import os
 import socket
+import threading
 from pathlib import Path
 from typing import Optional
 
@@ -145,12 +146,27 @@ def upload_csv_sftp(
     log_dir: str = "",
     launch_mode: str = "slurm",
     timeout_s: float = 30,
+    deadline_s: float | None = None,
 ) -> None:
     """Upload all CSV files in csv_dir to the SFTP server.
 
     ``timeout_s`` bounds each step (connect, banner, handshake, auth, every
-    SFTP request), so a slow server cannot hold the run open.
+    SFTP request), so a slow server cannot hold the run open. ``deadline_s``
+    bounds the whole upload: past it the upload is abandoned in a daemon thread,
+    which dies with the process.
     """
+    if deadline_s is not None:
+        worker = threading.Thread(
+            target=upload_csv_sftp,
+            args=(csv_dir, sftp_user, sftp_host, log_dir, launch_mode, min(timeout_s, deadline_s)),
+            daemon=True,
+        )
+        worker.start()
+        worker.join(deadline_s)
+        if worker.is_alive():
+            log.warning("SFTP upload did not finish within %.0f s; giving up", deadline_s)
+        return
+
     pkey = _load_sftp_pkey(log_dir, launch_mode)
     if pkey is None:
         log.warning(

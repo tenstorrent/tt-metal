@@ -92,9 +92,9 @@ LAUNCH_MODES = ("slurm", "orchestration")
 DEFAULT_TIMEOUT_MINUTES = 30
 TIER_TIMEOUT_MINUTES = {"daily": 120, "light": 120, "medium": 120, "weekly": 270, "deploy": 270, "full": 360}
 
-# Per step of the cancelled run's upload: the kill (up to 15 s) and this upload
-# have to finish inside the container's stop timeout.
-CANCEL_SFTP_TIMEOUT_S = 5
+# Whole upload of a cancelled run: the kill (up to 15 s) and this upload have to
+# finish inside the container's stop timeout.
+CANCEL_SFTP_DEADLINE_S = 5
 
 
 # ---------------------------------------------------------------------------
@@ -478,7 +478,7 @@ def main() -> int:
                 sftp_host,
                 log_dir=log_dir,
                 launch_mode=launch_mode,
-                timeout_s=CANCEL_SFTP_TIMEOUT_S,
+                deadline_s=CANCEL_SFTP_DEADLINE_S,
             )
         if args.cleanup and cancelled_csv:
             remove_path(tempfile.gettempdir(), cancelled_csv)
