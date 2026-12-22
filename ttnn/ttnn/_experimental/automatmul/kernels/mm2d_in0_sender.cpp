@@ -378,6 +378,82 @@ void kernel_main() {
         noc_async_read_set_trid(0);
     };
 #endif
+#ifdef AMM_ILS
+    // NAT28 ILS (DESIGN.md 2.112; mm2d_in1_sender_writer.cpp AMM_ILS): on the corner core (rt AMM_ILS_RT = 1) this RISC
+    // also reads in1 block columns [w1, we) of every K block on its NoC into the slot the in1 RISC posts (ILNOC1's
+    // handshake: sem AMM_IL_SEM = the in1 RISC's block count, + 1 the slot address, + 2 this RISC's count), after its own
+    // in0 block's issue and before the prefetch, under transaction id ILS_TRID(blk) (no in0 block in flight uses it: in0
+    // block g has (g % 15) + 1, at most blocks blk and blk + 1 are in flight, and this block's in1 reads land before
+    // iteration blk ends). Event-driven: the reads go out as soon as the slot is posted, the count as soon as they have
+    // landed, polled in this sender's waits (both before the linked multicast opens: no read inside an open link); what
+    // is left after the block's flag and push completes there (the flag has left first). Other in0 senders: rt 0, none.
+    // The count (mm2d_in1_sender_writer.cpp AMM_ILS): 1 once block 0's rows [0, ibw / 2) have landed (id ILS_TRID), the
+    // in1 RISC multicasting them ahead (the fill), g + 2 once block g has (block 0's other rows under ILS_TRID2). Block 0
+    // has no prefetch of block 1 here (it would hold block 0's multicast behind its issue; block 1 is read at iteration
+    // 1's start, one block of compute ahead of its use).
+    // Args: ct AMM_ILS_CT.. (row stride, column stride, next block stride, block height, block width, tile bytes, aligned
+    // tile bytes), the weight's accessor args from ct AMM_ILS_CT + 7; rt AMM_ILS_RT.. (on, w1, we, address, first tile)
+#if defined(AMM_IN1_SPLIT) || defined(AMM_SPARSE) || defined(AMM_SP_RES) || defined(AMM_TERN) || defined(AMM_SP_ROLE)
+#error "AMM_ILS: the 2D program's dense in0 sender only"
+#endif
+#define ILS_TRID(g) ((((g) + 8) % 15) + 1)
+#define ILS_TRID2(g) ((((g) + 12) % 15) + 1)
+    constexpr uint32_t ils_sh = get_compile_time_arg_val(AMM_ILS_CT), ils_sw = get_compile_time_arg_val(AMM_ILS_CT + 1);
+    constexpr uint32_t ils_nbs = get_compile_time_arg_val(AMM_ILS_CT + 2);
+    constexpr uint32_t ils_bh = get_compile_time_arg_val(AMM_ILS_CT + 3), ils_bw = get_compile_time_arg_val(AMM_ILS_CT + 4);
+    constexpr uint32_t ils_tb = get_compile_time_arg_val(AMM_ILS_CT + 5), ils_atb = get_compile_time_arg_val(AMM_ILS_CT + 6);
+    constexpr auto ils_args = TensorAccessorArgs<AMM_ILS_CT + 7>();
+    const bool ils_on = get_arg_val<uint32_t>(AMM_ILS_RT) != 0;
+    const uint32_t ils_w1 = get_arg_val<uint32_t>(AMM_ILS_RT + 1), ils_we = get_arg_val<uint32_t>(AMM_ILS_RT + 2);
+    const auto ils_s1 = TensorAccessor(ils_args, get_arg_val<uint32_t>(AMM_ILS_RT + 3));
+    const uint32_t ils_t0 = get_arg_val<uint32_t>(AMM_ILS_RT + 4);
+    volatile tt_l1_ptr uint32_t* ils_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM));
+    volatile tt_l1_ptr uint32_t* ils_addr = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 1));
+    volatile tt_l1_ptr uint32_t* ils_done = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
+    constexpr uint32_t ils_h1 = ils_bh / 2;
+    bool ils_iss = true, ils_dn = true, ils_hdn = true;  // this block's in1 reads issued / first rows / all counted
+    auto ils_poll = [&](uint32_t g) {
+        if (!ils_iss) {
+            invalidate_l1_cache();
+            if (*ils_go >= g + 1) {
+                const uint32_t l1b = *ils_addr;
+                noc_async_read_set_trid(ILS_TRID(g));
+                uint32_t row = ils_t0 + g * ils_nbs + ils_w1 * ils_sw;
+                uint32_t l1r = l1b + ils_w1 * ils_atb;
+                ils_hdn = !(g == 0 && ils_h1 > 0);
+                for (uint32_t h = 0; h < ils_bh; ++h) {
+                    if (!ils_hdn && h == ils_h1) {
+                        noc_async_read_set_trid(ILS_TRID2(g));
+                    }
+                    uint32_t tid = row, d = l1r;
+                    for (uint32_t w = ils_w1; w < ils_we; ++w) {
+                        AMM_IN0_RD(ils_s1.get_noc_addr(tid), d, ils_tb);
+                        tid += ils_sw;
+                        d += ils_atb;
+                    }
+                    row += ils_sh;
+                    l1r += ils_bw * ils_atb;
+                }
+                noc_async_read_set_trid(0);
+                ils_iss = true;
+            }
+        }
+        if (ils_iss && !ils_hdn && ncrisc_noc_read_with_transaction_id_flushed(noc_index, ILS_TRID(g))) {
+            *ils_done = 1;  // block 0's first rows
+            ils_hdn = true;
+        }
+        if (ils_iss && ils_hdn && !ils_dn && ncrisc_noc_read_with_transaction_id_flushed(noc_index, ILS_TRID(g)) &&
+            ncrisc_noc_read_with_transaction_id_flushed(noc_index, ILS_TRID2(g))) {
+            *ils_done = g + 2;
+            ils_dn = true;
+        }
+    };
+#define AMM_ILS_NOPF(g) (ils_on && (g) == 0)
+#define AMM_ILS_POLL(g) ils_poll(g)
+#else
+#define AMM_ILS_POLL(g)
+#define AMM_ILS_NOPF(g) false
+#endif
     const uint32_t cb_base = get_write_ptr(cb_in0);  // the CB's first slot (fresh program: write pointer at base)
     uint32_t slot = 0;
     bool prefetched = false;
@@ -424,13 +500,18 @@ void kernel_main() {
 #ifdef AMM_IN1_SPLIT
         sp1_read(blk);
 #endif
+#ifdef AMM_ILS
+        ils_iss = !ils_on;
+        ils_dn = !ils_on;
+        ils_poll(blk);  // NAT28 ILS: this block's in1 columns right after its in0 issue, if the slot is posted
+#endif
         uint32_t rest0 = 0xffffffffu;  // pages of block blk + 1 issued before this block's flag (all: no rest)
         uint32_t next_l1 = 0;
 #if IN0_PFWAIT
         // the prefetch of block blk + 1 if the own slot is free now (and not issued yet in this iteration)
         auto try_pf = [&]() {
             if constexpr (IN0_NSLOT > 2 || AMM_IN0_PF2) {
-                if (!prefetched && blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
+                if (!prefetched && blk + 1 < ntot AMM_SP_PF_OK && !AMM_ILS_NOPF(blk) && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
                     noc_async_writes_flushed();  // that slot's earlier multicast has left
                     next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
                     const uint32_t np1 = npages_of(blk + 1);
@@ -451,6 +532,7 @@ void kernel_main() {
                     try_pf();
                     while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
                 }
+                AMM_ILS_POLL(blk);
             }
             invalidate_l1_cache();
         }
@@ -464,6 +546,7 @@ void kernel_main() {
                     break;
                 }
                 try_pf();
+                AMM_ILS_POLL(blk);
             }
         }
 #endif
@@ -471,7 +554,7 @@ void kernel_main() {
         if constexpr (IN0_NSLOT > 2 || AMM_IN0_PF2) {
             // only if the next slot is already free (the sender's own compute has released block blk + 1 - IN0_NSLOT):
             // waiting for it here would hold block blk's multicast, which the whole row waits for, on this core
-            if (blk + 1 < ntot AMM_SP_PF_OK && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
+            if (blk + 1 < ntot AMM_SP_PF_OK && !AMM_ILS_NOPF(blk) && cb_pages_reservable_at_back(cb_in0, 2 * block_tiles)) {
                 noc_async_writes_flushed();  // that slot's earlier multicast has left
                 next_l1 = cb_base + ((slot + 1) % IN0_NSLOT) * block_bytes;
                 const uint32_t np1 = npages_of(blk + 1);
@@ -482,13 +565,32 @@ void kernel_main() {
         }
         {
             DeviceZoneScopedN("I0_READ");
+#ifdef AMM_ILS
+            // (NAT28 ILS: the barrier polled, the in1 columns meanwhile)
+            while (!noc_cmd_buf_ready(noc_index, read_cmd_buf));
+            while (!ncrisc_noc_read_with_transaction_id_flushed(noc_index, (blk % 15) + 1)) {
+                ils_poll(blk);
+            }
+            invalidate_l1_cache();
+#else
             noc_async_read_barrier_with_trid((blk % 15) + 1);
+#endif
         }
 #ifndef SKIP_MCAST
         // every receiver has reserved its slot
         {
             DeviceZoneScopedN("I0_RECV");
+#ifdef AMM_ILS
+            while (true) {  // (NAT28 ILS: polled, the in1 columns meanwhile)
+                invalidate_l1_cache();
+                if (*sem_s == ndests) {
+                    break;
+                }
+                ils_poll(blk);
+            }
+#else
             noc_semaphore_wait(sem_s, ndests);
+#endif
         }
 #endif
 #endif
@@ -510,6 +612,14 @@ void kernel_main() {
         cb_push_back(cb_in0, block_tiles);
 #ifdef AMM_IN1_SPLIT
         *sp1_done = blk + 1;  // after the trid barrier: this block's odd in1 tiles have landed
+#endif
+#ifdef AMM_ILS
+        if (!ils_iss) {
+            noc_async_writes_flushed();  // NAT28 ILS: the flag has left (the link is closed) before these reads
+        }
+        while (!(ils_iss && ils_dn)) {  // this block's in1 columns issued and landed, the count posted
+            ils_poll(blk);
+        }
 #endif
 #ifdef AMM_TERN
         noc_async_writes_flushed();  // the flag has left: the link is closed before these reads

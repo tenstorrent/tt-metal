@@ -243,6 +243,24 @@ double rm_bank_conflict_ns(int64_t rows, int64_t Nt, int64_t pcn, double ob, int
 // the column runs one datum row of a core's W-tile block splits into (amm_rm::block): W under the column map, else 1
 inline int64_t rm_runs(int64_t W, uint32_t wb) { return wb > 1 ? W : 1; }
 
+// NAT28 ILS (DESIGN.md 2.112): the 2D natural-order DRAM weight read (item 76's il loop: il, not [N, K], DRAM, one
+// output block per core, automatmul's in0 sender, no fabric bit, no fused addcmul, posted or L1 output, pcn >= 2) split
+// by block columns between the in1 sender core's two RISCs: RISCV_0 (the in1 sender, its NoC) reads columns [0, r) of
+// each K block, RISCV_1 (the in0 receiver, on the other NoC; on the corner core the in0 sender, after its own in0
+// block's issue) columns [r, pcn), into the same CB slot (ILNOC1's handshake). r on the receiver cores, c on the corner:
+// the closed-form balance of the two RISCs' issue chains (C_ISS1_BLK + requests x c_iss("in0_tt"); the corner's RISCV_1
+// first issues its in0 block, C_ISS0_BLK + pcm ibw C_ISS0_PG). chain: the split read's issue chain per K block, its
+// slowest RISC (cycles); chain1: the same for block 0's first ibw / 2 rows, which RISCV_0 multicasts ahead (unlinked)
+// while the rest land; share: the largest share of a block's bytes one NoC carries (a reader's, or all readers'); x1:
+// the corner's RISCV_1 in1 issue per K block (cycles, on the in0 sender's chain). The program (mm2d_program.cpp) and
+// the price take r / c from here. Debug hook 2D_ILS=0: off (the head's read and price exactly).
+struct IlsCols {
+    uint32_t r = 0, c = 0;
+    double chain = 0.0, chain1 = 0.0, share = 1.0, x1 = 0.0;
+};
+bool ils_enabled();
+IlsCols ils_cols(uint32_t pcn, uint32_t ibw, uint32_t pcm, uint32_t nbx);
+
 std::vector<Cfg> candidates(
     uint32_t Mt, uint32_t Kt, uint32_t Nt, const std::string& fid, uint32_t w_tb, std::pair<uint32_t, uint32_t> grid,
     uint32_t budget, const CandKw& kw);

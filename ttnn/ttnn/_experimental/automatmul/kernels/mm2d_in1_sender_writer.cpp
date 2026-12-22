@@ -174,7 +174,8 @@ void kernel_main() {
     // block kb of each remote slice in G block order: xfu_in0_sender.cpp); a weight read in place keeps its natural K
     // order, so K block blk reads the natural rows that block holds. AMM_KMAP_ORD: ring_order(rank), own slice first.
 #if defined(AMM_IN1_COLREAD) || defined(AMM_IN1_PIPE) || defined(AMM_IN1_SPLIT) || defined(IN1_KPERM) || \
-    defined(IN1_DRAM_WIDTH_SHARDED) || defined(IN1_DRAM_HEIGHT_SHARDED) || defined(IN1_SHARDED) || defined(AMM_IL_NOC1)
+    defined(IN1_DRAM_WIDTH_SHARDED) || defined(IN1_DRAM_HEIGHT_SHARDED) || defined(IN1_SHARDED) || defined(AMM_IL_NOC1) || \
+    defined(AMM_ILS)
 #error "AMM_KMAP: the interleaved tile read or the strips only"
 #endif
     constexpr uint32_t KM_ORD[] = {AMM_KMAP_ORD};
@@ -419,6 +420,33 @@ void kernel_main() {
     // and its count (sem AMM_IL_SEM), skips that bank's tiles, and pushes the block once the NoC1 RISC's count (sem
     // AMM_IL_SEM + 2) has reached it
     const uint32_t amm_il_xbank = get_arg_val<uint32_t>(AMM_IL_ARG);
+    volatile tt_l1_ptr uint32_t* amm_il_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM));
+    volatile tt_l1_ptr uint32_t* amm_il_addr =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 1));
+    volatile tt_l1_ptr uint32_t* amm_il_done =
+        reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 2));
+    uint32_t amm_il_blk = 0;
+#endif
+#ifdef AMM_ILS
+    // NAT28 ILS (DESIGN.md 2.112): the natural-order DRAM weight read split by block columns: this RISC reads columns
+    // [0, w1) of every K block (w1: runtime arg AMM_ILS_ARG), the other RISC of this core (in0r_ils.cpp, or on the corner
+    // mm2d_in0_sender.cpp AMM_ILS) columns [w1, the block's valid width) on its NoC, into the same slot, through ILNOC1's
+    // handshake: per block this RISC posts the slot address (sem AMM_IL_SEM + 1) and its count (sem AMM_IL_SEM), and
+    // multicasts / pushes the block once its own reads have landed and the other RISC's count (sem AMM_IL_SEM + 2) has
+    // reached it. Each RISC issues about half the block's tile reads (item 76's issue chain, the block-0 fill's bound).
+#if defined(AMM_IN1_SPLIT) || defined(AMM_IL_NOC1) || defined(AMM_IN1_COLREAD) || defined(AMM_IN1_TRB8) || \
+    defined(AMM_IN1_PIPE) || defined(IN1_STRIPS) || defined(IN1_SHARDED) || defined(ENABLE_GLOBAL_CB) || \
+    defined(IN1_DRAM_WIDTH_SHARDED) || defined(IN1_DRAM_HEIGHT_SHARDED) || defined(AMM_IL_CAP)
+#error "AMM_ILS: the stock interleaved tile read only"
+#endif
+    // Block 0 (the fill) is multicast in two parts: once rows [0, ibw / 2) of both RISCs have landed (this RISC's under
+    // transaction id 1, the other RISC's count 1), they go out unlinked (no flag) while rows [ibw / 2, ibw) still land
+    // (this RISC's under id 2); the rest then goes linked with the flag, as every other block. No read is issued between
+    // the two (every read of the block went out before the first), none inside the link. The other RISC's count: 1
+    // when block 0's first rows have landed, b + 2 when block b has (amm_il_blk + 1 here).
+    [[maybe_unused]] constexpr uint32_t amm_ils_h1 = in1_block_h / 2;
+    [[maybe_unused]] bool amm_ils_half = false;  // block 0's first rows already multicast
+    const uint32_t amm_ils_w1 = get_arg_val<uint32_t>(AMM_ILS_ARG);
     volatile tt_l1_ptr uint32_t* amm_il_go = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM));
     volatile tt_l1_ptr uint32_t* amm_il_addr =
         reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_semaphore(AMM_IL_SEM + 1));
@@ -975,6 +1003,42 @@ void kernel_main() {
                         }
                         in1_write_offset = in1_block_h * in1_block_w * in1_aligned_tile_size_bytes;
                         for (uint32_t h = 0; h < 0; ++h) {
+#elif defined(AMM_ILS)
+                        // NAT28 ILS: post the slot, then this RISC's columns [0, w1) of the block's valid ones
+                        *amm_il_addr = static_cast<uint32_t>(in1_start_address);
+                        *amm_il_go = ++amm_il_blk;  // after the address: one hart's stores land in order
+                        {
+                            const uint32_t wv = (bw < num_blocks_w_dim - 1) ? in1_block_w : last_block_w;
+                            const uint32_t we = wv < amm_ils_w1 ? wv : amm_ils_w1;
+                            uint32_t row = in1_tensor_row_start_tile_id;
+                            uint32_t l1r = static_cast<uint32_t>(in1_start_address);
+                            const bool b0 = amm_il_blk == 1 && amm_ils_h1 > 0;  // block 0: its two parts' ids
+                            if (b0) {
+                                noc_async_read_set_trid(1);
+                            }
+                            for (uint32_t h = 0; h < in1_block_h; ++h) {
+                                if (b0 && h == amm_ils_h1) {
+                                    noc_async_read_set_trid(2);
+                                }
+                                uint32_t tid = row, l1 = l1r;
+                                for (uint32_t w = 0; w < we; ++w) {
+#ifdef AMM_RD1
+                                    amm_read_acc(s1, tid, l1, in1_single_tile_size_bytes);  // (FAB: amm_rd1.h)
+#else
+                                    noc_async_read(s1.get_noc_addr(tid), l1, in1_single_tile_size_bytes);
+#endif
+                                    tid += in1_tensor_stride_w;
+                                    l1 += in1_aligned_tile_size_bytes;
+                                }
+                                row += in1_tensor_stride_h;
+                                l1r += in1_block_w * in1_aligned_tile_size_bytes;
+                            }
+                            if (b0) {
+                                noc_async_read_set_trid(0);
+                            }
+                        }
+                        in1_write_offset = in1_block_h * in1_block_w * in1_aligned_tile_size_bytes;
+                        for (uint32_t h = 0; h < 0; ++h) {
 #else
 #ifdef AMM_IL_NOC1
                         if (amm_il_xbank < 8) {
@@ -1024,6 +1088,31 @@ void kernel_main() {
                             in1_tensor_row_start_tile_id += in1_tensor_stride_h;
                         }
                         in1_tensor_current_inner_dim_block_start_tile_id += in1_tensor_next_block_stride;
+#if defined(AMM_ILS) && !defined(SKIP_MCAST)
+                        if (amm_il_blk == 1 && amm_ils_h1 > 0) {  // NAT28 ILS: block 0's first rows, unlinked
+                            AMM_I1Z("I1_MCH");
+                            noc_async_read_barrier_with_trid(1);
+                            while (*amm_il_done < 1) {
+                                invalidate_l1_cache();
+                            }
+                            sender_sem.wait(in1_mcast_num_dests);
+                            sender_sem.set(0);
+                            const MulticastEndpoint mcast_dst;
+                            noc.async_write_multicast(
+                                CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address)),
+                                mcast_dst,
+                                amm_ils_h1 * in1_block_w * in1_aligned_tile_size_bytes,
+                                in1_mcast_num_cores,
+                                {},
+                                {.noc_x_start = in1_mcast_dest_noc_start_x,
+                                 .noc_y_start = in1_mcast_dest_noc_start_y,
+                                 .noc_x_end = in1_mcast_dest_noc_end_x,
+                                 .noc_y_end = in1_mcast_dest_noc_end_y,
+                                 .addr = static_cast<uint32_t>(in1_start_address)},
+                                false);
+                            amm_ils_half = true;
+                        }
+#endif
 
                         // Barrier! make sure the reads are done
                         {
@@ -1042,23 +1131,57 @@ void kernel_main() {
                             }
                         }
 #endif
+#ifdef AMM_ILS
+                        {
+                            AMM_I1Z("I1_ILSW");  // NAT28 zone: the other RISC's columns of this block
+                            while (*amm_il_done < amm_il_blk + 1) {  // NAT28 ILS: the other RISC's columns have landed
+                                invalidate_l1_cache();
+                            }
+                        }
+#endif
 #endif  // IN1_DRAM_WIDTH_SHARDED / IN1_DRAM_HEIGHT_SHARDED / IN1_SHARDED
 
 #ifndef SKIP_MCAST
                         // wait until all in1 mcast destinations have atomically incremented the in1 semaphore_addr
                         // (i.e. its value should be in0_mcast_num_dests), then reset the semaphore_addr value back to
                         // zero for the next block
+#ifdef AMM_ILS
+                        // NAT28 ILS: block 0's first rows are out (the receivers' count taken then): the rest only
+                        const uint32_t amm_mc_off =
+                            amm_ils_half ? amm_ils_h1 * in1_block_w * in1_aligned_tile_size_bytes : 0;
+                        if (!amm_ils_half) {
+                            AMM_I1Z("I1_SEMW");
+                            sender_sem.wait(in1_mcast_num_dests);
+                            sender_sem.set(0);
+                        }
+                        amm_ils_half = false;
+#else
                         {
                             AMM_I1Z("I1_SEMW");
                             sender_sem.wait(in1_mcast_num_dests);
                         }
                         sender_sem.set(0);
+#endif
                         {
                         AMM_I1Z("I1_MC");
 
                         // Now we have the block in the CB address, we can mcast to dests!
                         const MulticastEndpoint mcast_dst;
                         // num_dests must not include source, since we are NOT really doing a local copy!
+#ifdef AMM_ILS
+                        noc.async_write_multicast(
+                            CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address) + amm_mc_off),
+                            mcast_dst,
+                            in1_block_size_bytes - amm_mc_off,
+                            in1_mcast_num_cores,
+                            {},
+                            {.noc_x_start = in1_mcast_dest_noc_start_x,
+                             .noc_y_start = in1_mcast_dest_noc_start_y,
+                             .noc_x_end = in1_mcast_dest_noc_end_x,
+                             .noc_y_end = in1_mcast_dest_noc_end_y,
+                             .addr = static_cast<uint32_t>(in1_start_address) + amm_mc_off},
+                            true);
+#else
                         noc.async_write_multicast(
                             CoreLocalMem<uint32_t>(static_cast<uint32_t>(in1_start_address)),
                             mcast_dst,
@@ -1071,6 +1194,7 @@ void kernel_main() {
                              .noc_y_end = in1_mcast_dest_noc_end_y,
                              .addr = static_cast<uint32_t>(in1_start_address)},
                             true);
+#endif
 
                         // Note: no need for write barrier, since these two multicasts are done on the same noc id and
                         // same vc even though cmd bufs are different Also, this only works because we are setting VCs

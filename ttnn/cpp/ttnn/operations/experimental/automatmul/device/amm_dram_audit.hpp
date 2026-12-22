@@ -379,7 +379,26 @@ inline void k_in0_sender_amm(const KCtx& c) {  // mm2d_in0_sender.cpp (and in0s_
         sp_rows(c, acc_at(c.k, def_u(c.k, "AMM_SP_ACC_OFF", 0)), "sparsity rows (amm_sparse.h read_page)");
     }
     x_tern(c);  // GCL5 (C9)
+    if (has_def(c.k, "AMM_ILS")) {
+        // NAT28 ILS (DESIGN.md 2.112): the corner's in1 columns (ils_poll): one weight tile per read through the weight's
+        // accessor at ct AMM_ILS_CT + 7, built for this kernel's NoC; AMM_RD1: amm_dram_read (<= 1 KiB pieces on NoC1)
+        const Acc aw = acc_at(c.k, def_u(c.k, "AMM_ILS_CT", 0) + 7);
+        if (aw.dram) {
+            const uint32_t pg = aw.page ? aw.page : cb_page(c.pd, 1);
+            c.read(has_def(c.k, "AMM_RD1") ? rd1(c.noc, pg) : pg, ALL_BANKS, "in1 tiles, the corner's columns (AMM_ILS ils_poll)");
+        }
+    }
     out_r1(c);
+}
+
+// NAT28 ILS (DESIGN.md 2.112): in0r_ils.cpp, a grid-row-0 in0 receiver reading its in1 sender core's columns [w1, we):
+// one weight tile per read through the weight's accessor (ct 8), built for this kernel's NoC; AMM_RD1: amm_dram_read
+inline void k_in0r_ils(const KCtx& c) {
+    const Acc a1 = acc_at(c.k, 8);
+    if (a1.dram) {
+        const uint32_t pg = a1.page ? a1.page : cb_page(c.pd, named_ct(c.k, "cb_in1").value_or(1));
+        c.read(has_def(c.k, "AMM_RD1") ? rd1(c.noc, pg) : pg, ALL_BANKS, "in1 tiles, the receiver core's columns (in0r_ils.cpp)");
+    }
 }
 
 // NWT R1 (DESIGN.md 2.43 R1): sparse_matmul's in1 reader-writer, amm_sp_in1rw.cpp (RISCV_0). Accessors from ct 0:
@@ -648,6 +667,8 @@ inline std::vector<Op> program_ops(const tt::tt_metal::ProgramDescriptor& pd) {
             out_r1(c);
         } else if (b == "in0r_il.cpp") {
             k_in0r_il(c);
+        } else if (b == "in0r_ils.cpp") {
+            k_in0r_ils(c);  // NAT28 ILS
         } else if (b == "wstream.cpp" || b == "mlp_wstream.cpp") {
             k_wstream(c);
         } else if (b == "astream_out.cpp") {

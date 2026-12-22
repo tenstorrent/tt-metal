@@ -47,6 +47,7 @@
 #include <deque>
 #include <cstdlib>
 #include <cmath>
+#include <cstring>
 #include <array>
 #include <cstdlib>
 #include <limits>
@@ -1007,6 +1008,14 @@ bool ilreq_enabled() {
     }
     return on;
 }
+// NAT28 ILS: whether a 2D configuration reads its weight split (mm2d_program.cpp builds the same condition from the
+// chunk: il and not [N, K], a DRAM weight, one output block per core, no fused addcmul, not batched, pcn >= 2, the amm
+// in0 sender (any_sender: either sender, for lower bounds), no fabric bit, a posted program (Io::posted) whose DRAM
+// output is posted (out_posted)
+bool ils_on(const Cfg& c, const Io& io, bool any_sender) {
+    return ils_enabled() && c.il && !c.trb && c.l1b == 0 && c.nob <= 1 && c.nobw <= 1 && c.tern == 0 && c.bq == 0 &&
+           c.pcn >= 2 && (any_sender || c.in0_amm) && !fabric_bit() && io.posted && (!io.dout || out_posted());
+}
 // W32B (DESIGN §2.46): the in1 strip readers' read concurrency (I1CONC). Debug hook 2D_I1CONC=0: every row-0 reader's
 // block read priced at all nbx readers reading at once, as before (A / B only). Read once per debug::set generation,
 // per thread.
@@ -1166,11 +1175,14 @@ struct In1Pre {
     std::vector<std::pair<double, double>> rx;  // per reader: (requests, extra pieces) per K block
     std::array<std::vector<double>, 8> req_ef;  // per door request: its channel efficiency factor (1: unsplit)
     double occ_sp = 0.0;                        // il: the busiest bank's occupancy with the pieces
+    // NAT28 ILS (DESIGN.md 2.112, cost2d.hpp ils_cols): the split read's issue chain per K block (cycles; 0: not split)
+    // and the largest share of the block's bytes one NoC carries (its link, per-reader and aggregate terms)
+    double ils = 0.0, ils_sh = 1.0;
     In1Pre(int64_t pcn_, int64_t nbx_, int64_t nt0_, int64_t Nt_, int64_t Nt_full_, int64_t ibw_, int64_t w_tb_,
            bool il_, bool trb_, int64_t Kt_, uint32_t l1b_, uint32_t shr_, uint32_t shc_, uint32_t perm_,
-           bool tr_ = false, const std::vector<int>* px_ = nullptr)
+           bool tr_ = false, const std::vector<int>* px_ = nullptr, double ils_ = 0.0, double ils_sh_ = 1.0)
         : pcn(pcn_), nbx(nbx_), nt0(nt0_), Nt(Nt_), Nt_full(Nt_full_), ibw(ibw_), w_tb(w_tb_), Kt(Kt_), il(il_), trb(trb_),
-          l1b(l1b_), shr(shr_), shc(shc_), perm(perm_) {
+          l1b(l1b_), shr(shr_), shc(shc_), perm(perm_), ils(ils_), ils_sh(ils_sh_) {
         generic = il && l1b;
         if (generic) {
             return;
@@ -1319,21 +1331,26 @@ struct In1Pre {
         if (generic) {
             return in1_block_us(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, f, req_us, tr, il, trb, Kt, l1b, shr, shc, perm);
         }
+        return std::max(rest(f, tr, resp), chain_us(f, req_us));
+    }
+    // eval's terms but the request chain (NAT28 ILS: block 0's first rows take their share of these). ILS: the link,
+    // per-reader and aggregate NoC terms at the largest share one NoC carries (ils_sh); the doors' occupancy whole
+    double rest(double f, bool tr, bool resp = false) const {
+        const double sh = (il_iss() && ils > 0.0) ? ils_sh : 1.0;
         double agg, per;
         if (!tr) {  // IN1_R0AGG
             agg = r0_bclk(nbx) * f;
             per = 0.0;
         } else {
             agg = c1_bclk(nbx) * f;
-            per = s.link / (agg / double(nbx) * 1e3);
+            per = sh * s.link / (agg / double(nbx) * 1e3);
         }
         double occ = door ? door_occ(f) : s.occ;
         const double rl = (resp && has_paths && resp_enabled()) ? paths.resp_fl / (f * 1e3) : 0.0;  // PRV-2
         if (sp && il) {
             occ = occ_sp;
         }
-        return std::max({s.link / (C::LINK_B_CLK * f * 1e3), chain_us(f, req_us), agg ? s.tot / (agg * 1e3) : 0.0,
-                         occ, per, rl});
+        return std::max({sh * s.link / (C::LINK_B_CLK * f * 1e3), agg ? sh * s.tot / (agg * 1e3) : 0.0, occ, per, rl});
     }
     // the busiest door's time for one K block of every reader's requests (us at f; in1_door_us' door model)
     double door_occ(double f) const {
@@ -1381,6 +1398,9 @@ struct In1Pre {
     double iss_cyc() const {
         // NAT23: an il reader's request is the stock TensorAccessor tile read (noc::c_iss("in0_tt"))
         const double rq = il_iss() ? noc::c_iss("in0_tt") : C::C_ISS1_REQ;
+        if (il_iss() && ils > 0.0) {  // NAT28 ILS: the split read's slowest RISC (ils_cols)
+            return ils;
+        }
         if (!sp) {
             return C::C_ISS1_BLK + double(s.nreq_max) * rq;
         }
@@ -1545,8 +1565,9 @@ struct R1Conc {
 std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t nt0, int64_t Nt, int64_t Nt_full,
                                              int64_t ibw, int64_t w_tb, bool il, bool trb, int64_t Kt, uint32_t l1b,
                                              uint32_t shr, uint32_t shc, uint32_t perm, bool tr = false,
-                                             const std::vector<int>* px = nullptr) {
-    using Key = std::array<int64_t, 15>;
+                                             const std::vector<int>* px = nullptr, double ils = 0.0,
+                                             double ils_sh = 1.0) {
+    using Key = std::array<int64_t, 17>;
     struct H {
         size_t operator()(const Key& k) const {
             uint64_t h = 1469598103934665603ull;
@@ -1559,7 +1580,9 @@ std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t n
     thread_local std::unordered_map<Key, std::shared_ptr<const In1Pre>, H> memo;
     Key k{pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb,
           int64_t(il) | (int64_t(trb) << 1) | (int64_t(cmo_enabled()) << 2) | (int64_t(tr && fabric_bit()) << 3),
-          Kt, l1b, shr, shc, perm, 0, 0};  // (FAB: the transposed split read under the fabric bit)
+          Kt, l1b, shr, shc, perm, 0, 0, 0, 0};  // (FAB: the transposed split read under the fabric bit)
+    std::memcpy(&k[15], &ils, sizeof(double));  // (NAT28 ILS: the split chain and NoC share, bit for bit)
+    std::memcpy(&k[16], &ils_sh, sizeof(double));
     if (px) {  // PRV-2 / PRV-3: the die's columns (each < 32: 5 bits; 12 in slot 13, the rest and tr in slot 14)
         int64_t a0 = 0, a1 = 1;
         for (size_t i = 0; i < px->size(); ++i) {
@@ -1571,7 +1594,7 @@ std::shared_ptr<const In1Pre> in1_pre_shared(int64_t pcn, int64_t nbx, int64_t n
     auto& e = memo[k];
     if (!e) {
         auto p = std::make_shared<const In1Pre>(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, il, trb, Kt, l1b, shr, shc, perm,
-                                                tr, px);
+                                                tr, px, ils, ils_sh);
         if (memo.size() > 65536) {
             memo.clear();
             memo.emplace(k, p);
@@ -1663,6 +1686,58 @@ double out_l1(uint32_t ocb, uint32_t th = 32, uint32_t tw = 32) { return double(
 }  // namespace internal
 
 using namespace internal;
+
+// NAT28 ILS (DESIGN.md 2.112, cost2d.hpp): the split natural-order read, on with item 76's issue-chain price (2D_ILREQ)
+// unless debug hook 2D_ILS=0 (the head's read and price exactly; A / B). Read once per debug::set generation, per thread.
+bool ils_enabled() {
+    thread_local uint64_t gen = ~uint64_t(0);
+    thread_local bool on = true;
+    if (const uint64_t g = debug::generation(); g != gen) {
+        on = debug::get_or("2D_ILS", "") != "0";
+        gen = g;
+    }
+    return on && ilreq_enabled();
+}
+// NAT28 ILS: each RISC's issue chain per K block, cycles (cost2d.hpp). RISCV_0 (either core): C_ISS1_BLK + ibw w
+// c_iss("in0_tt") for its w columns, the measured stock loop (§2.99.3); a receiver core's RISCV_1 the same form for the
+// other pcn - w (its loop is the same TensorAccessor read; it starts on RISCV_0's go, posted after the slot reserve that
+// C_ISS1_BLK counts, so this bounds it); the corner's RISCV_1 C_ISS0_BLK + pcm ibw C_ISS0_PG (its in0 block, issued
+// first) + ibw (pcn - w) c_iss("in0_tt"). r: ceil(pcn / 2); c: the smallest w with the least max of the corner's two
+// (ascending scan, deterministic). nbx = 1: the corner only. chain1: the same chains for block 0's first h1 = ibw / 2
+// rows (each RISC issues its rows in order). share: the largest share of a K block's bytes one NoC carries, per reader
+// (its columns on its RISCV_0 or RISCV_1) or over all readers.
+IlsCols ils_cols(uint32_t pcn, uint32_t ibw, uint32_t pcm, uint32_t nbx) {
+    const double ci = noc::c_iss("in0_tt");
+    auto r0 = [&](uint32_t w, uint32_t h) { return C::C_ISS1_BLK + double(h) * double(w) * ci; };
+    auto r1 = [&](uint32_t w, uint32_t h) { return C::C_ISS1_BLK + double(h) * double(pcn - w) * ci; };
+    const double in0 = C::C_ISS0_BLK + double(pcm) * double(ibw) * C::C_ISS0_PG();
+    auto r1c = [&](uint32_t w, uint32_t h) { return in0 + double(h) * double(pcn - w) * ci; };
+    IlsCols o;
+    o.r = pcn - pcn / 2;
+    double best = std::numeric_limits<double>::infinity();
+    for (uint32_t w = 0; w <= pcn; ++w) {
+        const double v = std::max(r0(w, ibw), r1c(w, ibw));
+        if (v < best) {
+            best = v;
+            o.c = w;
+        }
+    }
+    const uint32_t h1 = ibw / 2;
+    o.chain = best;
+    o.chain1 = std::max(r0(o.c, h1), r1c(o.c, h1));
+    double a0 = double(o.c), a1 = double(pcn - o.c);  // every reader's columns on each NoC
+    o.share = double(std::max(o.c, pcn - o.c)) / double(pcn);
+    if (nbx > 1) {
+        o.chain = std::max({o.chain, r0(o.r, ibw), r1(o.r, ibw)});
+        o.chain1 = std::max({o.chain1, r0(o.r, h1), r1(o.r, h1)});
+        a0 += double(nbx - 1) * double(o.r);
+        a1 += double(nbx - 1) * double(pcn - o.r);
+        o.share = std::max(o.share, double(std::max(o.r, pcn - o.r)) / double(pcn));
+    }
+    o.share = std::max(o.share, std::max(a0, a1) / (double(nbx) * double(pcn)));
+    o.x1 = double(ibw) * double(pcn - o.c) * ci;
+    return o;
+}
 
 namespace {
 // NAT: an in0 sender's page rate from an L1-sharded input (Io in_mh / in_kw): the senders whose pcm rows share one
@@ -1855,6 +1930,10 @@ struct Blk {
     double fk, atb, tpg0, tpg_first, tpg_, L0, L1, rd1, rd1_own, q1, iss1, mc1, fl1, sem, resp1, ovP, rx_s0, rx_s1;
     double mc0, fl0, h0, cyc, t_blk, rl_cyc, reload, tiles, osc, w, out_door, iss0pg, res, p_;
     double t_tra = 0;  // FIT4: transpose_a's pass (us at f; 0 without tra), before the in1 wait
+    double x1 = 0;  // NAT28 ILS: the corner's in1 issue on its in0 RISC per K block (us at f; 0: not split)
+    // NAT28 ILS: block 0's first part (share of the block; 0: one multicast): its issue chain, its read (the first
+    // rows' chain, or their share of the block read's other terms), the two multicasts (us at f)
+    double ils_h = 0, iss1h = 0, rd1h = 0, mc1h = 0, mc1r = 0;
     double fence = 0;  // KRN: the posted output's fence after the writer's last page (us at f; 0: acked or L1 output)
     R1Conc r1;  // W32B I1CONC: rd1 at a read concurrency (untransposed strips; else full = rd1)
     double ra0 = 0;  // W32B RA0: the read-ahead block 0's extra read (us at f; 0 for the stock sender)
@@ -1882,6 +1961,10 @@ struct BlkPre {
     double tb_c = 0, blk_cyc = 0, wc = 0, odc = 0, resc = 0, pgc = 0, fencec = 0, k0 = 1, effr = 1;
     double tra_cyc = 0;  // FIT4: transpose_a's pass (cycles)
     double rm_uc = 0;  // NAT20: one subblock row's untilize (cycles)
+    double ils_x1c = 0;  // NAT28 ILS: the corner's in1 issue on its in0 RISC per K block (cycles)
+    // NAT28 ILS: block 0's first part (its share of the block, 0: one multicast), the first rows' issue chain, the two
+    // multicasts (cycles)
+    double ils_h = 0, ils_c1 = 0, mc1hc = 0, mc1rc = 0;
     double bias_x = 0, bias_xb = 0;  // PLN: the bias read's split per K block (cycles; channel bytes-equivalent)
     double i0l0 = 0, i0l = 0;  // R2D2 (R2D-1): the tt in0 senders' shard reads' busiest link, block 0 / later (cycles)
     double bias_rdc = -1, bias_mcc = 0, bias_nrd = 1;  // PLN2 (PLN-2): the bias read's issue and multicast (cycles)
@@ -2005,8 +2088,20 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     // PRV-2 / PRV-3: the die's physical columns (cfg.out_px, set on every candidate with a known die; else the
     // default die's, noc::Die's east-anchor rule)
     static const std::vector<int> px_default = noc::Die().phys_x;
+    // NAT28 ILS (DESIGN.md 2.112): the split read's issue chain (In1Pre::iss_cyc) and the corner's in0 RISC share
+    double ils_chain = 0.0, ils_sh = 1.0;
+    if (ils_on(cfg, io, false)) {
+        const IlsCols ic = ils_cols(uint32_t(pcn), uint32_t(ibw), uint32_t(pcm), uint32_t(nbx));
+        ils_chain = ic.chain;
+        ils_sh = ic.share;
+        p.ils_x1c = ic.x1;
+        p.ils_c1 = ic.chain1;
+        if (ibw >= 2 && nby > 1) {  // block 0 multicast in two parts (its first ibw / 2 rows ahead)
+            p.ils_h = double(ibw / 2) / double(ibw);
+        }
+    }
     p.in1 = in1_pre_shared(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, cfg.il, cfg.trb, Kt, cfg.l1b, cfg.l1shr, cfg.l1shc,
-                           cfg.out_perm, tr, cfg.out_px.empty() ? &px_default : &cfg.out_px);
+                           cfg.out_perm, tr, cfg.out_px.empty() ? &px_default : &cfg.out_px, ils_chain, ils_sh);
     if (!p.in1->generic) {
         p.shp = p.in1->s;  // (In1Pre's s is this in1_shape call at f = 1: the same value)
     }
@@ -2017,6 +2112,11 @@ BlkPre blk_pre(uint32_t Mt_, uint32_t Kt_, uint32_t Nt_, uint32_t w_tb, const st
     } else {  // MC_COL
         p.mc1c = mcast_col_us(B1, nby - 1, 1e-3);
         p.fl1c = 0.0;
+    }
+    if (p.ils_h > 0.0) {  // NAT28 ILS: block 0's two multicasts (each its own reservation: the first is unlinked)
+        const double bh = B1 * p.ils_h, br = B1 - bh;
+        p.mc1hc = tr ? mcast_us(bh, nby - 1, C::H_WRONG, 1e-3) : mcast_col_us(bh, nby - 1, 1e-3);
+        p.mc1rc = tr ? mcast_us(br, nby - 1, C::H_WRONG, 1e-3) : mcast_col_us(br, nby - 1, 1e-3);
     }
     // PLN2 (DESIGN.md 2.54, PLN-2): the fused bias read itself. After its K loop the in1 sender reads its pcn bias
     // tiles (pcn page issues, C_ISS1_REQ each, and one lone DRAM page's round trip), holds its RISC on their barrier,
@@ -2239,6 +2339,15 @@ Blk blk_at(const BlkPre& p, double f, double rho) {
     }
     b.t_blk = p.blk_cyc / fk;
     b.t_tra = p.tra_cyc / fk;
+    b.x1 = p.ils_x1c / fk;  // NAT28 ILS
+    if (p.ils_h > 0.0) {
+        b.ils_h = p.ils_h;
+        b.iss1h = p.ils_c1 / fk;
+        b.rd1h = std::max(b.iss1h, q.rest(f, b.tr, true) * p.ils_h);
+        const double col = p.mccol1 >= 0 ? p.mccol1 / fk : 0.0;
+        b.mc1h = p.mc1hc / fk + col * p.ils_h;
+        b.mc1r = p.mc1rc / fk + col * (1.0 - p.ils_h);
+    }
     b.reload = b.rl_cyc / fk;
     b.w = p.wc / fk;
     b.out_door = p.odc >= 0 ? p.odc / fk : 0.0;
@@ -3682,22 +3791,23 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         // slots covers nslot blocks: / nslot. DESIGN §2.37 lists the same terms.
         up((n + (last ? 0.0 : b.tern_pg)) * tp, 1);  // the read stream (the rows' DRAM share or the shard's port; GCL5:
                                                      // + the row's addcmul piece, every block but the last)
+        // (NAT28 ILS: x1, the corner's in1 issue on this RISC each block, in its RISC loops 2 / 6 / 7)
         if (pf_) {
-            const double iss_all = (ciss + npre * ipg) + (nrest > 0 ? ciss + nrest * ipg : 0.0);
+            const double iss_all = (ciss + npre * ipg) + (nrest > 0 ? ciss + nrest * ipg : 0.0) + b.x1;
             up(iss_all + dz + loop0, 2);                                 // the RISC: issue the next block, multicast
             up((n - std::min(npre, Q)) * tp + dz + loop0 + c0 + L0, 3);  // the issue paced by the request queue
             up(0.5 * (dz + loop0 + c0 + L0 + n * tp), 4);                // block k's barrier to block k + 2's read
             if (nrest > 0) {  // the rest of the next block goes out after the flag: one read latency per block
                 up(dz + pkt + c0 + L0 + nrest * tp, 5);
             }
-        } else if (pf) {  // the last block: its multicast only
-            up(dz + loop0, 2);
+        } else if (pf) {  // the last block: its multicast only (NAT28 ILS: and the corner's in1 issue)
+            up(dz + loop0 + b.x1, 2);
         } else {  // no prefetch: read, then multicast
-            up(std::max((ciss + n * ipg), c0 + L0 + n * tp) + dz + loop0, 7);
+            up(std::max((ciss + n * ipg + b.x1), c0 + L0 + n * tp) + dz + loop0, 7);
         }
         // own slot (pf: IN0_PFWAIT, the next block's read as soon as compute frees it), multicast, the sender's own
         // compute (it pushes the block when its flag leaves: no flag latency)
-        up((tb + std::max(c0 + L0 + n * tp, ciss + n * ipg) + dz) / nslot0, 6);
+        up((tb + std::max(c0 + L0 + n * tp, ciss + n * ipg + b.x1) + dz) / nslot0, 6);
         up((tb + b.sem + dz + b.fl0) / nslot0, 9);  // the receivers' slots
         // ---- in1 sender (read-ahead: its stream, its RISC loop iss1 + multicast window, the pacing by Q_RD, the
         // two-block path; no read-ahead: read then multicast; then its slot loops)
@@ -3785,7 +3895,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
             } else {
                 const double land = nrest > 0 ? std::max(c0 + L0 + npre * tp - t_end1, dz + pkt + c0 + L0) + nrest * tp
                                               : c0 + L0 + n * tp - t_end1;
-                mg = std::max(dz + loop0 + (nrest > 0 ? ciss + nrest * ipg : 0.0), land);
+                mg = std::max(dz + loop0 + (nrest > 0 ? ciss + nrest * ipg : 0.0) + b.x1, land);  // (NAT28 ILS: x1)
             }
             cl_last[1] = mg + d_last - dz;
         } else {
@@ -3803,10 +3913,16 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
     // A0: in0's first read (at IN0_FIRST_ALL's rate), its prefetch of block 1 when there is one, the multicast slowed
     // by the pages still landing, the flag. B0: in1's first read, its early read of block 1 (read-ahead), PF4's term at
     // the first interval, the multicast and flag.
-    double A0;
+    double A0, A0c = 0.0;
     {
         const double done0 = std::max(c0 + L0 + n * tpf, c0 + n * ipg + L0);
         double t = std::max(ciss + n * ipg, done0 - std::min(n, Q) * tpf);
+        // NAT28 ILS: the corner's in0 sender issues its in1 columns after its in0 block and no prefetch at block 0
+        // (mm2d_in0_sender.cpp AMM_ILS): its block 0 multicast after both issues and the block's landing; the other
+        // in0 senders as before
+        if (b.x1 > 0.0) {
+            A0c = std::max(t + b.x1, done0) + b.mc0 + b.fl0;
+        }
         double pend = 0.0;
         if (pf) {
             const double d1 = std::max(std::max(t + c0 + L0, done0) + npre * tp, t + c0 + npre * ipg + L0);
@@ -3816,7 +3932,7 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
         } else {
             t = std::max(t, done0);
         }
-        A0 = t + mc_pend(pend) + b.fl0;
+        A0 = std::max(t + mc_pend(pend) + b.fl0, A0c);
     }
     double B0;
     {
@@ -3833,6 +3949,10 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
             m = std::min({T_ > 1.25 * b.resp1 ? b.resp1 * b.mc1 / (T_ - b.resp1) : b.resp1, b.resp1, b.ovP});
         }
         B0 = t + m + b.mc1 + b.fl1;
+        if (b.ils_h > 0.0) {  // NAT28 ILS: the first rows' multicast once they have landed, the rest after both
+            const double t1 = std::max(b.iss1h, b.L1 + b.rd1h);
+            B0 = std::max(t1 + b.mc1h, t) + b.mc1r + b.fl1;
+        }
     }
     const double fill = std::max(A0, B0);
     const double nbt = double(b.nbt);
@@ -3854,6 +3974,15 @@ SimpleOut simple_span(const Blk& b, const Cfg& cfg, double act_cyc) {
                            A0 + (nbt - 2.0) * cl[1] + std::max(cl_last[1], tb) + tb,
                            B0 + (nbt - 2.0) * cl[2] + std::max(cl_last[2], tb) + tb - ttr}) +
                  b.reload;
+        if (b.x1 > 0.0 && pf) {
+            // NAT28 ILS: the corner's block 1 is read in iteration 1 (no prefetch at block 0): its issues (in0, in1
+            // columns, block 2's prefetch) or its landing, the multicast, the flag and the loop after A0c
+            const double d1 = std::max(ciss + n * ipg + b.x1 + (nbt > 2.0 ? ciss + npre * ipg : 0.0), c0 + L0 + n * tp) +
+                              b.mc0 + b.fl0 + loop0;
+            const double sup = nbt > 2.0 ? std::max(d1, cl[1]) + (nbt - 3.0) * cl[1] + std::max(cl_last[1], tb)
+                                         : std::max({d1, cl_last[1], tb});
+            c_last = std::max(c_last, A0c + sup + tb + b.reload);
+        }
         // a slot loop gates block k on block k - nslot: the first nslot blocks run at compute's pace, then the loop's
         // cycle repeats every nslot blocks, so the last block is j0 = (n - 1) mod nslot blocks past the fill's first
         // compute plus (n - 1 - j0) loop means
@@ -3921,7 +4050,7 @@ double simple_lb(const Blk& b, const Cfg& cfg, double act_cyc) {
     const double fk = b.fk;
     const double n = double(b.n0), c0 = b.din ? C::C_ISS0_BLK / fk : 0.0, ipg = b.iss0pg / fk;
     const double A0 = c0 + b.L0 + n * std::max(b.tpg_first, ipg) + b.mc0 + b.fl0;
-    const double B0 = b.L1 + b.rd1 + b.ra0 + b.mc1 + b.fl1;  // (W32B RA0: as simple_span's B0)
+    const double B0 = b.L1 + b.rd1 + b.ra0 + (b.ils_h > 0.0 ? b.mc1r : b.mc1) + b.fl1;  // (W32B RA0; NAT28 ILS: as simple_span's B0)
     const double tb = b.t_blk, rl = b.reload, nbt = double(b.nbt);
     const double fill = std::max(A0, B0);
     double c_last = fill + nbt * tb + rl;
@@ -4282,8 +4411,15 @@ struct LbGrid {
         q.bal = din ? in0_bank_balance(Mt, Kt, ibw, q.nb) : 1.0;
         q.B0 = double(pcm * ibw) * atb;
         q.B1 = double(ibw * pcn * w_tb);
+        // (NAT28 ILS: the split chain when either sender's configuration may split: a bound below both)
+        double ils_chain = 0.0, ils_sh = 1.0;
+        if (ils_on(g, io, true)) {
+            const IlsCols ic = ils_cols(uint32_t(pcn), uint32_t(ibw), uint32_t(pcm), uint32_t(nbx));
+            ils_chain = ic.chain;
+            ils_sh = ic.share;
+        }
         q.in1p = in1_pre_shared(pcn, nbx, nt0, Nt, Nt_full, ibw, w_tb, g.il, g.trb, Kt, g.l1b, g.l1shr, g.l1shc,
-                                g.out_perm);
+                                g.out_perm, false, nullptr, ils_chain, ils_sh);
         q.fmax = ft(q, C::F_MAX);
         ibws.push_back(std::move(q));
         return ibws.back();
@@ -4386,7 +4522,8 @@ double lb_span(const LbGrid& G, const LbCfg& c, const LbFt& t, double f) {
     // sender's own (stock: its chain's root; read-ahead: rd1) and a block's compute: of the nbt blocks, at most the
     // slots' first ones run at compute's pace (simple_lb's forms, every start term dropped))
     const double r1c = t.r1.at_c(1.0);
-    double s1 = c.nslot1 > 2 ? L1b + nbt * r1c : nbt * (L1b + r1c + t.mc1);
+    // (NAT28 ILS: block 0's multicast may overlap its read: left out of the stock chain's bound)
+    double s1 = c.nslot1 > 2 ? L1b + nbt * r1c : nbt * (L1b + r1c + t.mc1) - (q.in1p->ils > 0.0 ? t.mc1 : 0.0);
     s1 = std::max(s1, nbt * t.mc1);
     const double tbk = s.blk_cyc / fk, nsl = double(std::max<int64_t>({c.nslot0, c.nslot1, 2}));
     const double lam = std::max(tbk, c.nslot1 > 2 ? t.rd1 : t.r1.chain_root(0.0, L1b, t.mc1));

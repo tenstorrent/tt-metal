@@ -19,6 +19,7 @@
 #include "../amm_hw.hpp"
 #include "../amm_lock_scheme.hpp"
 #include "../model/cost_bands.hpp"  // SPM4: door_vcs (the sparse reader's crossing-free request VCs)
+#include "../model/cost2d.hpp"      // NAT28 ILS: ils_enabled / ils_cols (the split read's columns, as priced)
 
 namespace ttnn::experimental::prim::automatmul::mm2d {
 
@@ -902,6 +903,27 @@ Mm2dProgram build_mm2d_program(
         in1_s_ct[1] = 1;    // stride along K
         in1_s_ct[2] = ibw;  // next K block
     }
+    // NAT28 ILS (DESIGN.md 2.112, cost2d.hpp ils_cols): the natural-order DRAM weight read split by block columns between
+    // each in1 sender core's two RISCs (RISCV_0 [0, r) or on the corner [0, c); RISCV_1 the rest on the other NoC: the
+    // grid-row-0 in0 receivers run in0r_ils.cpp, the corner's in0 sender mm2d_in0_sender.cpp AMM_ILS), ILNOC1's
+    // handshake on semaphores SEM_SPLIT.. (go, slot address, done). The priced condition (cost2d ils_on): il, not [N, K],
+    // a DRAM weight, one output block per core, automatmul's in0 sender, no fused addcmul, pcn >= 2, no fabric bit, a
+    // posted program whose DRAM output is posted. Debug hook 2D_ILS=0: off (the head's program exactly)
+    const bool ils = cost2d::ils_enabled() && il && !w.trb && w.l1_banks == 0 && nobt == 1 && c.in0_amm && !tern &&
+                     pcn >= 2 && !fabric_bit() && extra.posted && !extra.collective && (io.out_l1 || out_posted());
+    const cost2d::IlsCols ilc = ils ? cost2d::ils_cols(pcn, ibw, pcm, nbx) : cost2d::IlsCols{};
+    CoreRangeSet in0_ri;  // ILS: the grid-row-0 in0 receivers (in0r_ils.cpp)
+    if (ils) {
+        in1_s_def.emplace_back("AMM_ILS", "1");
+        in1_s_def.emplace_back("AMM_IL_SEM", std::to_string(SEM_SPLIT));
+        if (tr) {
+            in0_ri = crs({{0, 1, 0, xe}});
+            in0_recv = crs({{1, 1, ye, xe}});
+        } else {
+            in0_ri = crs({{1, 0, xe, 0}});
+            in0_recv = crs({{1, 1, half, ye}});
+        }
+    }
     if (bias) {
         in1_s_def.emplace_back("FUSE_BIAS", "1");
     }
@@ -1070,7 +1092,7 @@ Mm2dProgram build_mm2d_program(
     const hw::Defines nob_def2(nob_def.begin(), nob_def.begin() + std::min<size_t>(2, nob_def.size()));
 
     using RT = std::map<Core, std::vector<uint32_t>>;
-    RT rt_in0_s, rt_in0_r, rt_in0_ro, rt_in1_s, rt_in1_r, rt_in1_ro;
+    RT rt_in0_s, rt_in0_r, rt_in0_ro, rt_in1_s, rt_in1_r, rt_in1_ro, rt_in0_ri;
     struct Slot {
         std::string role;
         Core core;
@@ -1089,6 +1111,7 @@ Mm2dProgram build_mm2d_program(
         slots.push_back({role, pc, i0 + 1, io.ta_io + 1, 0});
     };
     std::map<std::string, uint32_t> och_ix;  // GCL4 (C8): each writer kernel's next-chunk address arg
+    size_t ils_arg = 0, ils_rt = 0;           // NAT28 ILS: the in1 sender's / in0 sender's ILS args' index
     for (uint32_t y = 0; y < nby; ++y) {
         for (uint32_t x = 0; x < nbx; ++x) {
             const Core pc = P(x, y);  // the physical core of block (x, y)
@@ -1107,6 +1130,21 @@ Mm2dProgram build_mm2d_program(
                 if (tern) {  // GCL5 (C9): the operands' args at TERN_RT_S
                     add_tern(rt_in0_s[pc], TERN_RT_S, "in0_s", pc, x, y);
                 }
+                if (ils) {  // NAT28 ILS: (on, w1, we, weight address, first weight tile) at AMM_ILS_RT; on: the corner
+                    auto& a = rt_in0_s[pc];
+                    TT_FATAL(ils_rt == 0 || ils_rt == a.size(), "automatmul 2D: in0 sender args of uneven length");
+                    ils_rt = a.size();
+                    a.insert(a.end(), {y == 0 ? 1u : 0u, ilc.c, xe == 0 ? last_bw : pcn, waddr, nt0});
+                    if (y == 0) {
+                        slots.push_back({"in0_s", pc, uint32_t(ils_rt + 3), 1, 0});
+                    }
+                }
+            } else if (ils && y == 0) {
+                // NAT28 ILS: in0r_ils.cpp: the sender, this RISC's columns [r, we), the weight address and first tile
+                const Core sp = P(sx, y);
+                const auto snd = noc0(sp.first, sp.second);
+                rt_in0_ri[pc] = {snd[0], snd[1], ilc.r, x == xe ? last_bw : pcn, waddr, nt0 + pcn * nobw * x};
+                slots.push_back({"in0_ri", pc, 4, 1, 0});
             } else {
                 const Core sp = P(sx, y);
                 const auto snd = noc0(sp.first, sp.second);
@@ -1161,6 +1199,11 @@ Mm2dProgram build_mm2d_program(
                     args.insert(args.end(), rem_wb.begin() + 1, rem_wb.begin() + 4);
                 }
                 och_arg(args, "in1_s");
+                if (ils) {  // NAT28 ILS: RISCV_0's columns (AMM_ILS_ARG: the last arg, the same index on every core)
+                    TT_FATAL(ils_arg == 0 || ils_arg == args.size(), "automatmul 2D: in1 sender args of uneven length");
+                    ils_arg = args.size();
+                    args.push_back(x == sx ? ilc.c : ilc.r);
+                }
                 rt_in1_s[pc] = args;
                 slots.push_back({"in1_s", pc, 7, out_io, 0});
                 if (bias) {
@@ -1275,6 +1318,17 @@ Mm2dProgram build_mm2d_program(
         if (tern) {
             tern_kernel(k, TERN_RT_S);
         }
+        if (ils) {  // NAT28 ILS: the corner's in1 columns (ct AMM_ILS_CT: strides, block, then the weight's accessor)
+            std::vector<uint32_t> ct(k.compile_time_args.begin(), k.compile_time_args.end());
+            const uint32_t ct0 = ct.size();
+            ct.insert(ct.end(), {in1_s_ct[1], in1_s_ct[0], in1_s_ct[2], ibw, pcn, in1_tb, in1_tb});
+            ct.insert(ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
+            k.compile_time_args = ct;
+            k.defines.insert(k.defines.end(), {{"AMM_ILS", "1"},
+                                               {"AMM_IL_SEM", std::to_string(SEM_SPLIT)},
+                                               {"AMM_ILS_CT", std::to_string(ct0)},
+                                               {"AMM_ILS_RT", std::to_string(ils_rt)}});
+        }
         pd.kernels.push_back(std::move(k));
     }
     {
@@ -1291,6 +1345,9 @@ Mm2dProgram build_mm2d_program(
         k.named_compile_time_args.emplace_back("cb_sparsity", 7);
         k.named_compile_time_args.emplace_back("num_active", 0);
         k.config = dm(R0, n_in1s);
+        if (ils) {
+            k.defines.emplace_back("AMM_ILS_ARG", std::to_string(ils_arg));
+        }
         pd.kernels.push_back(std::move(k));
     }
     if (in1_recv.num_cores()) {
@@ -1357,6 +1414,21 @@ Mm2dProgram build_mm2d_program(
         }
         pd.kernels.push_back(std::move(k2));
         roles.push_back("in0_ro");
+    }
+    if (in0_ri.num_cores()) {  // NAT28 ILS: the grid-row-0 in0 receivers with their in1 columns
+        KernelDescriptor k;
+        k.kernel_source = kdir + "/in0r_ils.cpp";
+        k.core_ranges = in0_ri;
+        std::vector<uint32_t> ct(in0_r_ct.begin(), in0_r_ct.end());
+        ct.insert(ct.end(), w_accessor_ct.begin(), w_accessor_ct.end());
+        ct.insert(ct.end(), {in1_s_ct[1], in1_s_ct[0], in1_s_ct[2], ibw, pcn});
+        k.compile_time_args = ct;
+        k.runtime_args = to_rt(rt_in0_ri);
+        k.named_compile_time_args = {{"cb_in0", 0}, {"cb_in1", 1}};
+        k.defines = {{"AMM_IL_SEM", std::to_string(SEM_SPLIT)}};
+        k.config = dm(R1, n_in0r);
+        pd.kernels.push_back(std::move(k));
+        roles.push_back("in0_ri");
     }
     {
         ComputeConfigDescriptor cc;
@@ -1449,7 +1521,7 @@ Mm2dProgram build_mm2d_program(
             pd.cbs.push_back(cb(sh * sw * int_tb, all_cores, CB_BTMP, d32 ? tt::DataFormat::Float32 : tt::DataFormat::Float16_b, int_tb));
         }
     }
-    for (uint32_t i = 0; i < 4; ++i) {
+    for (uint32_t i = 0; i < (ils ? SEM_SPLIT + 3 : 4); ++i) {  // (NAT28 ILS: + go, slot address, done)
         SemaphoreDescriptor s;
         s.id = i;
         s.core_ranges = all_cores;

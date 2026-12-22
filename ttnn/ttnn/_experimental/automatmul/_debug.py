@@ -250,6 +250,8 @@ ones this package applies (the ops' arguments):
                       share of a row 420 + 43 per tile) instead of reload_cycles / RM_U_* (default off) (A / B only)
   2D_ILREQ=0          C++ (NAT23, DESIGN.md 2.99.3): a 2D weight read tile by tile (il, natural-order natw) priced with
                       the strip request chain (C_REQ1_ALONE per request) instead of its issue chain (A / B only)
+  2D_ILS=0            C++ (NAT28, DESIGN.md 2.112): a 2D natural-order DRAM weight read (il / natw, item 76's loop)
+                      not split between the in1 sender core's two RISCs: the head's program and price exactly (A / B)
   2D_RMU=A:B          C++ (NAT23 probe, DESIGN.md 2.99.3): a 2D row-major output's untilize per subblock row priced as A
                       + B cycles per tile instead of the BANDS-measured RM_U_* constants (A / B only)
   SKIPMM=1            C++: the 1D compute without the matmul (data movement and packing only; an experiment)
@@ -324,7 +326,7 @@ KNOWN = frozenset({"SP_FORCE", "SP_SPLIT_IN0", "SP_DOOR", "SP_FASTRD", "ARGTAB",
                    "IL_DOORSLOT", "FABRIC_BIT", "1D_DED", "2D_SHN", "2D_RAPCM", "2D_I1CONC", "2D_RA0", "CCL_TPP",
                    "GCB_PLANT", "GCB_SWAP", "GCB_KCB2", "BIAS_NOFUSE", "TINY_SPILL", "PIPE_PLANT", "PIPE_SWAP",
                    "PIPE_STREAM", "PIPE_IN0W", "PIPE_B0FIRST", "PIPE_IN0MODE", "PIPE_MCPLANT", "PIPE_GKORD", "PIPE_GMC", "PIPE_WIN", "PIPE_ZACK", "PIPE_PACE", "PIPE_RING", "PIPE_RPLANT", "PIPE_RKO", "PIPE_SKIPMM", "PIPE_FASTMM", "PIPE_PACEPOST", "PIPE_NOBLKZ", "PIPE_HOLD", "PIPE_HOLDR", "PIPE_OWN", "PIPE_AVO", "PIPE_AVOG", "PIPE_AVOPLANT", "OW_A64", "TR_TDIM", "CCL_DEPTH", "CCL_SEGK",
-                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_RMU", "RM_GD0", "2D_RMBLK", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
+                   "CCL_ROW4", "UNARY_BOUND", "RM_ROT", "WREQ", "2D_ILREQ", "2D_ILS", "2D_RMU", "RM_GD0", "2D_RMBLK", "CCL_TR", "CCL_PLRD", "CCL_M1R", "TINY_PAIR", "TINY_K",
                    "TINY_1D", "BANDS_LCORE", "BANDS_NOC1L", "BANDS_SWAP", "TINY_KB", "BANDS_XP", "TINY_PK", "TINY_PKK", "PK_DOOR", "PK_D8", "PK_NBMIN", "PK_CB", "PK_REP", "PK_CALL", "TH_P1", "BANDS_PO", "XP_KEEP", "1D_I0ISS",
                    "1D_I0BLK", "1D_I0DOOR", "2D_NOB", "CCL_RD1", "CCL_ACKED", "XRD_RDVC", "DRAMCHK"})
 
