@@ -92,7 +92,7 @@ ALWI void transpose_init(uint32_t icb, uint32_t call_line = __builtin_LINE()) {
                 ckernel::DataCopyType::A2D,
                 is_fp32_dest_acc_en,
                 BroadcastType::NONE,
-                UnpackToDestEn>(icb);
+                false /*unpack_to_dest*/>(icb);
         }
 #endif
         MATH((llk_math_transpose_dest_init<true /*transpose_of_faces*/, is_fp32_dest_acc_en>(icb)));
