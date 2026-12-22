@@ -201,14 +201,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_math_pack_sync_init_<dest_sync>();
-    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_math_pack_sync_init_<dest_sync>();
+        }
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
         _llk_sfpu_hw_configure_<is_fp32_dest_acc_en>();
     }
@@ -336,14 +335,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t num_sections  = dest_section_count(TILE_CNT, section_tiles);
 
     constexpr std::uint8_t bfd_pack = ckernel::trisc::BFD_ID_PACK0;
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
-    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        }
         // Where to write to: buffer_Res in L1, holding pack_dst, with the harness's face geometry.
         // pack_src below is the Dest-side format the packer reads.
         ckernel::trisc::program_bfd<ckernel::trisc::BFD_ID_PACK0>(

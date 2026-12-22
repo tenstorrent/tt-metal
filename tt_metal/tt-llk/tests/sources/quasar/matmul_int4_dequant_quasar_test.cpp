@@ -120,14 +120,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     const DataFormat math_format = static_cast<DataFormat>(formats.math);
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_math_pack_sync_init_<dest_sync>();
-    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_math_pack_sync_init_<dest_sync>();
+        }
         _llk_math_srcAB_hw_configure_<is_fp32_dest_acc_en>(math_format, math_format);
     }
     {
@@ -481,14 +480,13 @@ void run_kernel(RUNTIME_PARAMETERS params)
 #endif
 
     constexpr bool active = PERF_RUN_TYPE == PerfRunType::L1_TO_L1 || PERF_RUN_TYPE == PerfRunType::PACK_ISOLATE;
-    // compute_kernel_hw_startup work: production runs it before the op's init, so it stays out of INIT.
-    if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
-    {
-        _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
-    }
     // compute_kernel_hw_startup work: HW_STARTUP times it, ahead of the op's init that INIT times.
     {
         ZONE_SCOPED("HW_STARTUP")
+        if constexpr (PERF_RUN_TYPE == PerfRunType::L1_TO_L1)
+        {
+            _llk_pack_dest_init_<p_pacr::PACK0, dest_sync>();
+        }
         // compute_kernel_hw_startup's pack setup (llk_pack_hw_configure, llk_pack_init).
         // The SFPU leaves fp32 in Dest; the Int32 format inferred from the matmul does not apply.
         if constexpr (active)
