@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Callable, ClassVar, Dict, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
-from helpers.llk_params import ApproximationMode
+from helpers.llk_params import ApproximationMode, format_dict
 
 from ...data_transfer_blocks.l1_support import Geometry
 from ...data_transfer_blocks.units.sfpu import (
@@ -51,6 +51,7 @@ from ..chain import SrcS
 from ..golden import SfpuModel
 from .sfpu import (
     _FLOAT_FORMATS,
+    _INT_FORMATS,
     _L0,
     _L1,
     _L2,
@@ -260,6 +261,8 @@ class _FloatDestOp:
     register `_result` names. Modelled for Float32 and Float16_b."""
 
     _result: ClassVar[int] = _L0
+    #: Whether the op also runs on an integer Dest, as an integer compare.
+    _integer: ClassVar[bool] = False
 
     @property
     def runs_on_sfpu(self) -> bool:
@@ -287,6 +290,10 @@ class _FloatDestOp:
         model: SfpuModel = SfpuModel.Granular,
     ) -> torch.Tensor:
         """The op on one Dest tile holding `dest_format`, as the new Dest."""
+        if self._integer and dest_format in _INT_FORMATS:
+            # 0 or 1 of an integer compare, the same in both models.
+            result = self.values(dest_values.to(torch.int64))
+            return result.to(format_dict[dest_format])
         if dest_format not in _FLOAT_FORMATS:
             raise ValueError(
                 f"{type(self).__name__} on a {dest_format} Dest is not modelled"
@@ -324,9 +331,12 @@ class Abs(_FloatDestOp):
 
 @dataclass(frozen=True)
 class Signbit(_FloatDestOp):
-    """``calculate_signbit`` on a float Dest: the sign bit, shifted down and
-    cast to 1.0 or 0.0, so -0.0 and a negative NaN give 1.0. The shift is on
-    the bits of the word, so Granular computes it on values."""
+    """``calculate_signbit``: the sign bit, shifted down. On a float Dest it
+    is cast to 1.0 or 0.0, so -0.0 and a negative NaN give 1.0. The shift is
+    on the bits of the word, so Granular computes it on values. On an
+    integer Dest it is the integer 1 for a negative value, else 0."""
+
+    _integer: ClassVar[bool] = True
 
     def values(self, x: torch.Tensor) -> torch.Tensor:
         return torch.signbit(x).to(torch.float64)
@@ -354,10 +364,11 @@ class ZeroComp(_FloatDestOp):
     The kernel compares the word as an integer, so a value is negative by
     its sign bit and zero by its magnitude. -0.0 is zero, and a NaN is
     nonzero and on the side of its sign. Granular computes it on values for
-    the same reason.
+    the same reason. On an integer Dest the result is the integer 1 or 0.
     """
 
     compare: ZeroCompare
+    _integer: ClassVar[bool] = True
 
     def values(self, x: torch.Tensor) -> torch.Tensor:
         negative = torch.signbit(x)
