@@ -341,7 +341,7 @@ void kernel_main() {
 #endif
 #endif  // IN1_STRIPS
 #if defined(AMM_NOB) && !defined(IN1_STRIPS)
-    // NOB2 (DESIGN.md 2.112): the interleaved (tile by tile) in1 read with output blocks: the host's per-N-block segment
+    // NOB2 (DESIGN.md 2.113): the interleaved (tile by tile) in1 read with output blocks: the host's per-N-block segment
     // lists are empty ({0} each: no IN1_MAXSEG padding), then the full N blocks' last subblock column, as on the strips
     // path above
 #ifndef AMM_NOBW

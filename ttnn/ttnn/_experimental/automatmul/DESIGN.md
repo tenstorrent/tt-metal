@@ -17586,7 +17586,7 @@ cycles 0.943); dt_dn_bf8_bf16 0.982 / prep 0.980 unlocked (cycles 0.966 / 0.969)
 6 ibw 16 amm 1 x 3, 88 cores, both arms; 1.0010 us, 1.0001 cycles), as its in-place cell (300613). The pharn column
 model's move there (tr pc 3,8 -> pc 4,6) is already the die's head pick.
 
-### 2.112 nob with the tile-by-tile in1 read; the device-JIT gate at pinned clocks (NOB2, 2026-12-22)
+### 2.113 nob with the tile-by-tile in1 read; the device-JIT gate at pinned clocks (NOB2, 2026-12-22)
 
 GCL15 (exabox 302534, QB2 4-die, HOST_FMAX 1000 + AMM_AICLK_MHZ=1000) hit a kernel compile failure:
 mm2d_in1_sender_writer.cpp:458 `amm_nz_w_full` / `amm_sbw_full` / `amm_skip_full` undeclared (-DAMM_NOB=4
@@ -17638,6 +17638,22 @@ scripts in scratchpad/nob2/ (HANDOFF.md). [M unless marked]
   cov / f2d / torus structurally identical, ccl picks identical; LINT_RM ok; planning max 71 ms (collective sequential).
   -Werror sandbox build 0 warnings. test_automatmul_nob_il (m_tr, n_pad, mn_tr, n_trb: the explicit-chunk API) builds on
   the mock.
+- **Device (tree 847f8fcbf21; nob2_inner.sh; sustained us; 0 stalls):**
+  - QB2 302976 (qb2-120-p01t01, HOST_FMAX 1000 on all 4 dies + AMM_AICLK_MHZ=1000; box max 1383 W, ASIC max 54.6 C):
+    - q4_mlp_gu S4096, the 4-die ring's default pinned pick = the split path (priced split 1417 vs fused 1547), which the
+      head could not build (its 2D_NOB=1 form shown as old): new 1626.6 / 1626.3 vs old 1674.2 / 1674.2 vs tt_fused
+      2062.4 / 2062.7 (x bf16: new/old 0.971, new/tt 0.789); x bf8 1457.1 / 1456.9 vs 1498.7 / 1499.0 vs 1877.1 / 1877.0
+      (0.972, 0.776); clk 1.000 every arm (tt's SwiGLU candidate is its fused op only: its split cannot fuse SwiGLU).
+    - Die 0 at pin 1000: q4n_8640 (the q4 split arm's geometry on one die, N 270 tiles read tile by tile; nob 2 x nobw 3
+      tr pcn 9 vs old pcn 25): new 1000.9 / 1000.8 vs old 1136.9 / 1137.2 vs tt 1480.4 / 1479.9 (new/old 0.880, new/tt
+      0.676; new runs locked at one 1000.8 us board-power period at 0.86 GHz: cycles per call 0.757 of old); the go S4096
+      shape (M 4096 K 6144 N 640): new 210.6 / 210.6 vs old 223.9 / 223.9 vs tt 280.6 / 269.0 (0.941, 0.783).
+    - Races, 100 k producer calls each, NoC0 / NoC1 consumers 0 bad words, planted check 1: nobil_q4n (pcn 9), nobil_go,
+      nobil_pad (chunk 0's last grid column has its second N block past N). test_automatmul.py 185 passed
+      (test_automatmul_nob_il x 4), test_automatmul_io.py 631 passed, test_automatmul_ccl.py at pin 1000 49 passed.
+  - Galaxy 302977 (bh-glx-110-a07u14 die 0, 75 W, unpinned): the go S4096 split arm's shape plans nob 2 + il at the
+    floor (the head's pick did not build): new 263.3 / 263.4 vs old 263.1 / 263.2, new/tt 0.840 (new/old 1.001: a tie;
+    clk 0.800 both). Races nobil_go / nobil_pad 100 k clean; test_automatmul.py 185 / io 631 passed.
 
 ## 3. Rejected or removed: do not retry
 

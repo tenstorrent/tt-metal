@@ -106,7 +106,7 @@ def test_automatmul_nob(device, hook):
     assert w.last_info.get("mode") == "2D", w.last_info
 
 
-# NOB2 (DESIGN.md 2.112): interleaved output blocks on a weight read tile by tile (no strips: an in-place interleaved
+# NOB2 (DESIGN.md 2.113): interleaved output blocks on a weight read tile by tile (no strips: an in-place interleaved
 # weight with ceil(N / 32) % 8 != 0, or [N, K]); the planner picks these at a pinned clock / the 75 W Galaxy floor.
 # (M, K, N, wdt, fid, transposed weight, chunk: ibw, sub_h, sub_w, pcm, pcn, tr, nob, nobw)
 NOB_IL = {
