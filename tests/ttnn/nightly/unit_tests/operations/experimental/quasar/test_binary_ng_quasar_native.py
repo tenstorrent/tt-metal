@@ -37,7 +37,6 @@ import torch
 
 import ttnn
 from tests.ttnn.nightly.unit_tests.operations.experimental.quasar.binary_ng_quasar_test_utils import (
-    _DIVIDE_NOT_NAN,
     _SPECIAL,
     _ULP,
     _add_goldens,
@@ -4107,16 +4106,14 @@ def test_native_mixed_dtype_fast_mode_runs_the_sfpu(device, op):
 
 # (a's dtype, op): the special-value pairs that differ from torch. The 32-bit-DST datacopy of the bfloat16 operand
 # (ELWADD with a cleared SrcB) turns its -0.0 into +0.0. So a float32 a divided by a bfloat16 -0.0 gives the inf of
-# the wrong sign, and NaN / -0.0 gives inf, because Quasar's SFPU divide answers NaN / +0 with a number
-# (_DIVIDE_NOT_NAN).
+# the wrong sign.
 _MIXED_SPECIAL_WRONG = {
-    ("float32", "divide"): {("1.5", "-0"), ("-2", "-0"), ("inf", "-0"), ("-inf", "-0"), ("nan", "-0")},
+    ("float32", "divide"): {("1.5", "-0"), ("-2", "-0"), ("inf", "-0"), ("-inf", "-0")},
 }
 _MIXED_SPECIAL_DATACOPY_XFAIL = pytest.mark.xfail(
     raises=_WrongOutput,
     strict=True,
-    reason="the 32-bit-DST datacopy turns a bfloat16 -0.0 into +0.0: x / -0.0 gives the inf of the wrong sign, "
-    "NaN / -0.0 gives inf",
+    reason="the 32-bit-DST datacopy turns a bfloat16 -0.0 into +0.0: x / -0.0 gives the inf of the wrong sign",
 )
 _MIXED_SPECIAL_CASES = [
     pytest.param(
@@ -4136,10 +4133,9 @@ _MIXED_SPECIAL_CASES = [
 def test_native_mixed_dtype_special_values(device, a_dtype, b_dtype, op):
     """Every pair of special values through the op on a float32 and a bfloat16 operand, checked as the same-dtype
     special-value tests check them: inf and NaN where torch puts them, the sign of zero not checked. The bfloat16
-    operand reaches a 32-bit DST here, a path that no same-dtype program runs. divide's pairs that Quasar's SFPU
-    divide answers with a number where IEEE gives NaN stay out, as in the same-dtype tests. A case of
-    _MIXED_SPECIAL_WRONG differs from torch on exactly the elements of its pairs, where the device holds an inf."""
-    pairs = [(x, y) for x in _SPECIAL for y in _SPECIAL if op != "divide" or (x, y) not in _DIVIDE_NOT_NAN]
+    operand reaches a 32-bit DST here, a path that no same-dtype program runs. A case of _MIXED_SPECIAL_WRONG differs
+    from torch on exactly the elements of its pairs, where the device holds an inf."""
+    pairs = [(x, y) for x in _SPECIAL for y in _SPECIAL]
     n = 32 * 32
     reps = -(-n // len(pairs))
     ta, a = _dram_tensor(device, torch.tensor(([_SPECIAL[x] for x, _ in pairs] * reps)[:n]).reshape(32, 32), a_dtype)

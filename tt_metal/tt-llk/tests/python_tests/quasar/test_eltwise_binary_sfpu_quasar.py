@@ -169,6 +169,16 @@ def _sfpu_binary_block_golden(
     return src_A, tile_cnt_A, src_B, golden_tensor
 
 
+def _datacopy_adds_zero(format_variant, dest_acc):
+    """The FPU route with a 32-bit Dest copies SrcA into Dest as ELWADD with a zeroed SrcB, so
+    -0.0 becomes +0.0 (-0 + +0) before the SFPU sees it."""
+    return (
+        format_variant is not None
+        and format_variant.uses_fpu
+        and dest_acc == DestAccumulation.Yes
+    )
+
+
 def _run_sfpu_binary_llk_golden(
     formats,
     dest_acc,
@@ -195,7 +205,7 @@ def _run_sfpu_binary_llk_golden(
     ``prepare_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop)``
     returns ``(src_A, tile_cnt_A, src_B)``; both operands live in ``src_A`` at
     tiles ``src0_idx`` / ``src1_idx``. ``post_check(res_tensor)`` is an optional
-    extra assertion (e.g. div's x/x special-case lanes). ``sfpu_bcast_dim``
+    extra assertion (e.g. div's NaN, ±inf, +0 and x/±x special-case lanes). ``sfpu_bcast_dim``
     broadcasts the ``src1_idx`` tile in the golden. ``num_blocks`` runs that many independent
     operand sets, each in its own Dest section with its own result tile. ``compute_api_kernels``
     runs float ADD through ``calculate_sfpu_binary`` instead of the op type.
@@ -302,13 +312,7 @@ def _run_sfpu_binary_llk_golden(
         golden_tensor, res_tensor, formats.output_format, max_ulp=max_ulp
     )
 
-    # The FPU route with a 32-bit Dest copies SrcA into Dest as ELWADD with a zeroed SrcB, so
-    # -0.0 becomes +0.0 (-0 + +0) before the SFPU sees it.
-    datacopy_adds_zero = (
-        format_variant is not None
-        and format_variant.uses_fpu
-        and dest_acc == DestAccumulation.Yes
-    )
+    datacopy_adds_zero = _datacopy_adds_zero(format_variant, dest_acc)
     if (
         sfpu_bcast_dim != BroadcastType.None_
         and mathop != MathOperation.SfpuElwmul
@@ -515,12 +519,45 @@ def test_eltwise_binary_sfpu_int_quasar(
 # Operand/result tile-index variants exercise result-over-operand aliasing.
 # ===========================================================================
 # Crafted lanes in face 0 exercising the div special-case branches.
+_INF = float("inf")
+_NAN = float("nan")
+# Past the 2**126 where the reciprocal flushes to zero; clamped to the Float16 maximum.
+_HUGE = 2.0**127
 _DIV_SPECIAL_CASE_LANES = [
     (0, 0.0, 0.0, "nan"),
     (1, 1.5, 0.0, "pos_inf"),
     (2, -1.5, 0.0, "neg_inf"),
     (3, 2.7, 2.7, "one"),
     (4, -3.3, -3.3, "one"),
+    (5, 0.0, -0.0, "nan"),
+    (6, -0.0, 0.0, "nan"),
+    (7, -0.0, -0.0, "nan"),
+    (8, _INF, _INF, "nan"),
+    (9, -_INF, -_INF, "nan"),
+    (10, _NAN, 0.0, "nan"),
+    (11, _INF, -_INF, "nan"),
+    (12, 1.5, _NAN, "nan"),
+    (13, _NAN, 1.5, "nan"),
+    (14, 1.5, -0.0, "neg_inf"),
+    (15, -1.5, -0.0, "pos_inf"),
+    (16, 1.5, _INF, "zero"),
+    (17, -1.5, -_INF, "zero"),
+    # An inf dividend with a finite or zero divisor must not trip (mag0 & mag1) >= inf_bits.
+    (18, _INF, 1.5, "pos_inf"),
+    (19, _INF, 0.0, "pos_inf"),
+    # A sign-set or bit-identical NaN must still end up NaN after the shortcuts.
+    (20, math.copysign(_NAN, -1.0), 0.0, "nan"),
+    (21, _NAN, _NAN, "nan"),
+    # An inf dividend over a divisor whose reciprocal flushes to zero must not become inf * 0.
+    (22, _INF, _HUGE, "pos_inf"),
+    (23, -_INF, _HUGE, "neg_inf"),
+    # Opposite-sign zero quotients, where IEEE gives -0.
+    (24, -1.5, _INF, "zero"),
+    (25, 1.5, -_INF, "zero"),
+    (26, 0.0, -1.5, "zero"),
+    (27, -0.0, 1.5, "zero"),
+    # x / -x takes the exact-quotient shortcut too; only the sign differs from x / x.
+    (28, 2.7, -2.7, "neg_one"),
 ]
 
 
@@ -606,6 +643,8 @@ def _prepare_float_inputs(src_A, data_format, src0_idx, src1_idx, mathop):
         scaled = (sign * abs_scaled).to(torch_format)
         flat = scaled.flatten()
         for lane, dividend, divisor, _ in _DIV_SPECIAL_CASE_LANES:
+            if divisor == _HUGE:
+                divisor = min(divisor, torch.finfo(torch_format).max)
             flat[src0_idx * MAX_TILE_ELEMENTS + lane] = dividend
             flat[src1_idx * MAX_TILE_ELEMENTS + lane] = divisor
         return flat.reshape(scaled.shape)
@@ -633,16 +672,43 @@ def _prepare_float_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop
     return src_A, tile_cnt_A, src_B
 
 
-def _check_div_special_cases(res_tensor):
-    """The kernel's x/x branch forces an exact 1.0 regardless of reciprocal
-    rounding — verify the 'one' special-case lanes."""
-    for lane, _, _, kind in _DIV_SPECIAL_CASE_LANES:
-        if kind != "one":
-            continue
+_DIV_SPECIAL_CASE_CHECKS = {
+    "nan": lambda v: v != v,
+    "pos_inf": lambda v: v == _INF,
+    "neg_inf": lambda v: v == -_INF,
+    # Every zero quotient is +0, IEEE's -0 for opposite signs included: SFPMUL adds +0.0.
+    "zero": lambda v: v == 0.0 and math.copysign(1.0, v) > 0,
+    # The x/±x branch forces an exact ±1.0 regardless of reciprocal rounding.
+    "one": lambda v: v == 1.0,
+    "neg_one": lambda v: v == -1.0,
+}
+
+
+def _with_zero_sign_dropped(prepare_stimuli):
+    """Stimuli as the SFPU sees them after a datacopy that adds +0.0 (see _datacopy_adds_zero)."""
+
+    def prepare(formats, input_dimensions, src0_idx, src1_idx, mathop):
+        src_A, tile_cnt_A, src_B = prepare_stimuli(
+            formats, input_dimensions, src0_idx, src1_idx, mathop
+        )
+        return src_A + 0.0, tile_cnt_A, src_B
+
+    return prepare
+
+
+_INF_SIGN_FLIP = {"pos_inf": "neg_inf", "neg_inf": "pos_inf"}
+
+
+def _check_div_special_cases(res_tensor, zero_sign_dropped=False):
+    """Check each special-case lane exactly, including the sign of a zero."""
+    for lane, dividend, divisor, kind in _DIV_SPECIAL_CASE_LANES:
+        if zero_sign_dropped and divisor == 0 and math.copysign(1.0, divisor) < 0:
+            # x / -0.0 arrives as x / +0.0.
+            kind = _INF_SIGN_FLIP.get(kind, kind)
         actual = res_tensor[lane].item()
-        assert (
-            actual == 1.0
-        ), f"x/x special case at lane {lane}: expected 1.0, got {actual}"
+        assert _DIV_SPECIAL_CASE_CHECKS[kind](
+            actual
+        ), f"{dividend} / {divisor} at lane {lane}: expected {kind}, got {actual}"
 
 
 _DIV_FP32_MAX_ULP = 4
@@ -762,9 +828,13 @@ def test_eltwise_binary_sfpu_float_quasar(
     assert (
         format_variant is not None
     ), f"no Quasar SFPU route for {formats} dest_acc={dest_acc}"
-    post_check = (
-        _check_div_special_cases if mathop == MathOperation.SfpuElwdiv else None
-    )
+    prepare_stimuli = _prepare_float_stimuli
+    post_check = None
+    if mathop == MathOperation.SfpuElwdiv:
+        zero_sign_dropped = _datacopy_adds_zero(format_variant, dest_acc)
+        if zero_sign_dropped:
+            prepare_stimuli = _with_zero_sign_dropped(prepare_stimuli)
+        post_check = lambda res: _check_div_special_cases(res, zero_sign_dropped)
     # A 32-bit Dest DIV runs two Newton-Raphson steps in every approximation mode; the
     # default 5% tolerance would also pass the bare LUT seed, so gate it by ULP instead.
     max_ulp = (
@@ -778,7 +848,7 @@ def test_eltwise_binary_sfpu_float_quasar(
         dest_acc,
         tile_indices,
         mathop,
-        prepare_stimuli=_prepare_float_stimuli,
+        prepare_stimuli=prepare_stimuli,
         post_check=post_check,
         approx_mode=approx_mode,
         run_types=run_types,

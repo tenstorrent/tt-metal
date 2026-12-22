@@ -19,6 +19,11 @@
 namespace ckernel {
 namespace sfpu {
 
+// Bits of |x| as an integer: 0 for ±0, inf_bits for ±inf and above it for NaN.
+sfpi_inline sfpi::vInt sfpu_binary_magnitude_bits(const sfpi::vFloat x) {
+    return sfpi::as<sfpi::vInt>(sfpi::setsgn(x, 0 /*sgn*/));
+}
+
 // True when calculate_sfpu_binary_two_row can serve the call: a single-instruction op with no
 // bf16 rounding after it, over an even row count. An odd ITERATIONS takes the one-row body
 // instead; every caller passes 8 rows per face.
@@ -78,10 +83,11 @@ inline void calculate_sfpu_binary_two_row(
 /**
  * @brief LLK caller for binary SFPU operations, currently supports ADD, SUB, RSUB, MUL and DIV.
  *
- * @note DIV special cases (matching BH semantics):
- *   - 0 / 0 -> NaN
- *   - x / 0 -> ±inf, sign of x
- *   - x / x -> 1.0 (forced exact, regardless of reciprocal rounding)
+ * @note DIV special cases (IEEE 754 for NaN and inf; zero results are always +0):
+ *   - ±0 / ±0, ±inf / ±inf and any NaN operand -> NaN
+ *   - x / ±0 and ±inf / x -> ±inf, sign of the dividend XOR sign of the divisor
+ *   - x / ±x -> ±1.0 for finite nonzero x (forced exact, regardless of reciprocal rounding)
+ *   - x / ±inf and ±0 / x -> +0, as in0 * recip(in1) gives (IEEE gives -0 for opposite signs)
  *
  * The template parameters follow the BH order, so one Compute API call compiles on every arch;
  * TILE_SHAPE is Quasar-only and comes last.
@@ -144,18 +150,28 @@ inline void calculate_sfpu_binary(
             constexpr int reciprocal_iterations = 2;  // Two Newton-Raphson iterations
             result = in0 * _sfpu_reciprocal_<reciprocal_iterations>(in1);
 
-            v_if(in1 == 0) {
-                v_if(in0 == 0) { result = std::numeric_limits<float>::quiet_NaN(); }
-                v_else {
-                    result = std::numeric_limits<float>::infinity();
-                    result = sfpi::copysgn(result, in0);
-                }
-                v_endif;
+            // SFPSETCC's zero test reads the raw bits, so classify on the magnitude bits:
+            // that also matches -0.0. Above inf_bits is NaN.
+            constexpr std::int32_t inf_bits = 0x7F800000;
+            const sfpi::vInt mag0 = sfpu_binary_magnitude_bits(in0);
+            const sfpi::vInt mag1 = sfpu_binary_magnitude_bits(in1);
+            const sfpi::vFloat sign = sfpi::as<sfpi::vFloat>(sfpi::as<sfpi::vInt>(in0) ^ sfpi::as<sfpi::vInt>(in1));
+
+            // The reciprocal flushes to ±0 for |in1| >= 2**126, so route an inf dividend here
+            // rather than let inf * recip(in1) become NaN.
+            v_if(mag1 == 0 || mag0 == inf_bits) {
+                result = sfpi::copysgn(sfpi::vFloat(std::numeric_limits<float>::infinity()), sign);
             }
-            // sfpi's vFloat equality subtracts the operands as integers and tests the
-            // difference as sign-magnitude, so it matches x == -x as well as x == x. Take the
-            // magnitude from the shortcut and the sign from the quotient, correct for both.
-            v_elseif(in0 == in1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), result); }
+            // Compare magnitudes so x / -x also takes the shortcut; the sign comes from the operands.
+            v_elseif(mag0 == mag1) { result = sfpi::copysgn(sfpi::vFloat(1.0f), sign); }
+            v_endif;
+
+            // 0 / 0, inf / inf and NaN operands; overrides both shortcuts above. vInt min_max compares
+            // as two's complement on Quasar, so a denormal magnitude sorts above 0 and a NaN above inf.
+            const auto [mag_lo, mag_hi] = sfpi::min_max(mag0, mag1);
+            v_if(mag_hi == 0 || mag_lo >= inf_bits || mag_hi > inf_bits) {
+                result = std::numeric_limits<float>::quiet_NaN();
+            }
             v_endif;
 
             if constexpr (round_div_to_bf16) {
