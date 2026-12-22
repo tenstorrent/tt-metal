@@ -137,6 +137,21 @@ def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch,
     ]
 
 
+def test_visit_warmup_requires_a_drain_and_shuts_down_on_a_short_count(run_main, monkeypatch):
+    monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp2")
+    monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "1")
+    monkeypatch.setattr(producer, "NUM_ACK_LAYERS", 106)
+    monkeypatch.setattr(producer, "NUM_LAYERS", 106)
+    monkeypatch.setattr(producer, "MTP_LEVELS", 1)
+    monkeypatch.setattr(producer, "MTP_DECODE_LEVELS", 4)
+    assert run_main(drain_acks=False) == (1, False, [])
+    waits = []
+    rc, connected, records = run_main(drain_acks=True, received=109, waits=waits)
+    assert (rc, connected, waits) == (1, True, [(2, 110)])
+    assert len(records) == 3
+    assert records[-1][-1] == b"\0" * METADATA_BYTES
+
+
 def test_drain_acks_fails_on_a_missing_ack_and_still_shuts_the_runner_down(run_main):
     rc, connected, pushes = run_main(drain_acks=True, received=CHUNKS * LAYERS - 1)
     assert (rc, connected) == (1, True)

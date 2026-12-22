@@ -2141,6 +2141,10 @@ def main() -> None:
         return
 
     cfg = _config_from_env()
+    grouped = plan is not None and plan.revisits
+    if grouped and not (cfg.verify or cfg.drain_acks):
+        logger.error("[producer] visit groups need a completion drain before warm-up or slot reuse")
+        sys.exit(1)
     if world_size > 1 and not cfg.verify:
         logger.error("[producer] multi-rank requires PREFILL_PRODUCER_CHECK_PCC=1 (all ranks verify).")
         sys.exit(1)
@@ -2185,7 +2189,17 @@ def main() -> None:
 
     retire_clock = _ChunkRetireClock()
 
-    grouped = plan is not None and plan.revisits
+    def finish_service():
+        if os.environ.get("PREFILL_SEND_SHUTDOWN", "0") == "1":
+            rows, mtp_rows, sentinel = _shutdown_payload()
+            assert len(sentinel) == H2D_METADATA_SIZE_BYTES
+            logger.info("[producer] sending SHUTDOWN sentinel (metadata=-1,-1,-1)")
+            _push(service, payload_bytes, rows, mtp_rows, sentinel)
+            service.barrier()
+            logger.info("[producer] exiting; SHUTDOWN sentinel sent — runner will drain and shut down.")
+        else:
+            logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
+
     pending = issued = 0
     slot_ends = {}
 
@@ -2202,8 +2216,15 @@ def main() -> None:
         # in the asynchronous router. Never publish an overlapping key twice.
         service.barrier()
         expected = chunk_layers * issued
-        if drain is None or wait_for_layer_completions(drain, expected) != expected:
-            raise RuntimeError("GLM-5.4 slot reuse requires all prior layer completions to retire")
+        try:
+            received = wait_for_layer_completions(drain, expected)
+        except Exception:
+            finish_service()
+            raise
+        if received != expected:
+            logger.error(f"[producer] stopping before slot reuse: received {received}/{expected} completions")
+            finish_service()
+            sys.exit(1)
         slot_ends.clear()
 
     def push_forward(pushes: list) -> float:
@@ -2305,15 +2326,7 @@ def main() -> None:
             logger.info(f"[producer] rank={r}: ok={v}")
         verify_ok = all(verdicts)
 
-    if os.environ.get("PREFILL_SEND_SHUTDOWN", "0") == "1":
-        rows, mtp_rows, sentinel = _shutdown_payload()
-        assert len(sentinel) == H2D_METADATA_SIZE_BYTES
-        logger.info("[producer] sending SHUTDOWN sentinel (metadata=-1,-1,-1)")
-        _push(service, payload_bytes, rows, mtp_rows, sentinel)
-        service.barrier()
-        logger.info("[producer] exiting; SHUTDOWN sentinel sent — runner will drain and shut down.")
-    else:
-        logger.info("[producer] exiting (the runner keeps its sync-op loop running).")
+    finish_service()
 
     if not verify_ok:
         sys.exit(1)

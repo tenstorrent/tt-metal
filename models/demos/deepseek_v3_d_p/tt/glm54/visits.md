@@ -16,6 +16,8 @@ All meshes keep the branch's common SP axis 0 and TP axis 1, including the ring 
 
 ## Ownership and order
 
+The standalone producer requires a completion drain for visits. The launcher enables it. A short warm-up or rewind count aborts submission and sends shutdown when requested.
+
 * The producer sends one H2D record per chunk. A group has at most `PREFILL_INFLIGHT_DEPTH` chunks (1–4, default 2). A zero-length record closes a partial group before waiting for warm-up, draining or rewinding a slot. A rewind waits for previous completions even across a full group boundary. Shutdown follows the last closed group.
 * A lane belongs to a single (slot, start, end) until its return. The owner saves its local top-k sets and the gate-1 result when needed. Every visit has its own trace controller and metadata. Copies outside capture restore the lane into fixed addresses. The physical weights, KV and window history belong to the owner for the whole request.
 * The first visit embeds. The original loop input travels to gate 1. The gate owner retains the input to gate 2. MTP chunk IDs, lookahead IDs and provided levels accompany the activation through the return. The last visit runs the coda and MTP. A cut within a reuse group also forwards its seed indices on the first traversal.
