@@ -9,9 +9,10 @@ from __future__ import annotations
 import pytest
 import torch
 
-from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig
+from ....models.transformers.minimax_h3.sol_attn import MiniMaxH3SolConfig, _clean_sink_ranges
 from ....models.transformers.minimax_h3.sol_prepass import SolGeometry, build_constants, sink_ranges
 from ....pipelines.minimax_h3.pipeline_minimax_h3 import _row_runs
+from .common_av import sol_kwargs_from_env
 
 SCALE = 128**-0.5
 
@@ -122,3 +123,86 @@ def test_config_reads_the_length_tensor_switch(monkeypatch, raw, expected):
     if raw is not None:
         monkeypatch.setenv("MINIMAX_H3_SOL_LENGTH_TENSOR", raw)
     assert MiniMaxH3SolConfig.from_env().length_tensor is expected
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(None, "diag"), ("diag", "diag"), ("exact", "exact")])
+def test_config_reads_thresh_type(monkeypatch, raw, expected):
+    monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "1")
+    monkeypatch.delenv("MINIMAX_H3_SOL_THRESH_TYPE", raising=False)
+    if raw is not None:
+        monkeypatch.setenv("MINIMAX_H3_SOL_THRESH_TYPE", raw)
+    assert MiniMaxH3SolConfig.from_env().thresh_type == expected
+
+
+def test_config_rejects_invalid_thresh_type(monkeypatch, expect_error):
+    monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "1")
+    monkeypatch.setenv("MINIMAX_H3_SOL_THRESH_TYPE", "approx")
+    with expect_error(ValueError, "MINIMAX_H3_SOL_THRESH_TYPE"):
+        MiniMaxH3SolConfig.from_env()
+    with expect_error(ValueError, "thresh_type"):
+        MiniMaxH3SolConfig(thresh_type="approx")
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(None, False), ("0", False), ("1", True)])
+def test_config_reads_low_precision(monkeypatch, raw, expected):
+    monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "1")
+    monkeypatch.delenv("MINIMAX_H3_SOL_LOW_PRECISION", raising=False)
+    if raw is not None:
+        monkeypatch.setenv("MINIMAX_H3_SOL_LOW_PRECISION", raw)
+    assert MiniMaxH3SolConfig.from_env().low_precision is expected
+
+
+def test_config_rejects_invalid_low_precision(monkeypatch, expect_error):
+    monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "1")
+    monkeypatch.setenv("MINIMAX_H3_SOL_LOW_PRECISION", "bf8")
+    with expect_error(ValueError, "MINIMAX_H3_SOL_LOW_PRECISION"):
+        MiniMaxH3SolConfig.from_env()
+
+
+@pytest.mark.parametrize(
+    ("sink_tokens", "ranges", "expected"),
+    [
+        (0, None, ()),
+        (-5, None, ()),
+        (70, None, ((0, 70),)),
+        (0, ((0, 0), (5, 5), (10, 4)), ()),
+        (0, [[0, 70], [100, 100], [300, 200], [512, 640]], ((0, 70), (512, 640))),
+        (128, ((10, 20), (30, 30)), ((10, 20),)),
+        (128, (), ()),
+    ],
+)
+def test_clean_sink_ranges(sink_tokens, ranges, expected):
+    cleaned = _clean_sink_ranges(sink_tokens=sink_tokens, sink_ranges=ranges)
+    assert cleaned == expected
+    hash(cleaned)
+
+
+def test_sol_kwargs_from_env_preserves_denoise_mode(monkeypatch):
+    for var in (
+        "MINIMAX_H3_SOL_ATTN",
+        "MINIMAX_H3_SOL_TAU",
+        "MINIMAX_H3_SOL_K_CHUNK",
+        "MINIMAX_H3_SOL_PREFIX",
+        "MINIMAX_H3_SOL_KEEP_REFERENCE_DENSE",
+        "MINIMAX_H3_SOL_LENGTH_TENSOR",
+        "MINIMAX_H3_SOL_THRESH_TYPE",
+        "MINIMAX_H3_SOL_LOW_PRECISION",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    assert sol_kwargs_from_env() == {}
+    monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "0")
+    assert sol_kwargs_from_env() == {}
+
+    monkeypatch.setenv("MINIMAX_H3_SOL_ATTN", "1")
+    kwargs = sol_kwargs_from_env()
+    assert kwargs == {"sol_config": MiniMaxH3SolConfig()}
+    assert "dynamic_length" not in kwargs
+    assert "trace_denoise" not in kwargs
+
+    monkeypatch.setenv("MINIMAX_H3_SOL_THRESH_TYPE", "exact")
+    monkeypatch.setenv("MINIMAX_H3_SOL_LOW_PRECISION", "1")
+    kwargs = sol_kwargs_from_env()
+    assert kwargs == {"sol_config": MiniMaxH3SolConfig(thresh_type="exact", low_precision=True)}
+    assert "dynamic_length" not in kwargs
+    assert "trace_denoise" not in kwargs
