@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "fabric_mux_v2_benchmark_program.hpp"
+#include "fabric_ubench_drainer.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -36,15 +37,10 @@ using MeshDevicePtr = std::shared_ptr<tt::tt_metal::distributed::MeshDevice>;
 
 constexpr char kStandaloneSenderKernelPath[] =
     "tests/tt_metal/tt_metal/perf_microbenchmark/routing/kernels/tt_fabric_mux_v2_ubench_sender.cpp";
-constexpr char kStandaloneDrainerKernelPath[] =
-    "tests/tt_metal/tt_metal/perf_microbenchmark/routing/kernels/tt_fabric_mux_v2_ubench_drainer.cpp";
-
 constexpr uint32_t kTestResultsSizeBytes = 128;
 constexpr uint32_t kPacketHeaderBufferSizeBytes = 1024;
 constexpr uint32_t kNocAddressPaddingBytes = 16;
 constexpr uint32_t kSenderStartDelayCycles = 100000;
-constexpr uint32_t kStandaloneDownstreamFreeSlotsStreamId =
-    tt::tt_fabric::connection_interface::sender_channel_0_free_slots_stream_id;
 
 struct SenderExecutionContext {
     tt::tt_metal::CoreCoord logical_core;
@@ -90,18 +86,6 @@ std::vector<tt::tt_metal::CoreCoord> enumerate_worker_cores(const MeshDevicePtr&
         }
     }
     return worker_cores;
-}
-
-void write_zero_words_to_device(
-    tt::tt_metal::IDevice* device, const tt::tt_metal::CoreCoord& logical_core, size_t address, size_t size_bytes) {
-    TT_FATAL(
-        (size_bytes % sizeof(uint32_t)) == 0,
-        "Zero-init region size {} must be a multiple of {}",
-        size_bytes,
-        sizeof(uint32_t));
-    std::vector<uint32_t> zero_words(size_bytes / sizeof(uint32_t), 0);
-    tt::tt_metal::detail::WriteToDeviceL1(
-        device, logical_core, to_uint32_checked(address, "zero_init_address"), zero_words);
 }
 
 void write_word_to_device(
@@ -248,91 +232,6 @@ SenderResultSummary read_and_validate_sender_results(
     return result;
 }
 
-uint32_t low_u32(uint64_t value) { return static_cast<uint32_t>(value & 0xFFFFFFFFull); }
-
-uint32_t high_u32(uint64_t value) { return static_cast<uint32_t>(value >> 32); }
-
-class StandaloneMuxV2DrainerLayout {
-public:
-    StandaloneMuxV2DrainerLayout(
-        const tt::tt_metal::distributed::MeshDevice& mesh_device,
-        uint8_t num_buffers,
-        size_t buffer_size_bytes,
-        size_t base_l1_address) :
-        num_buffers_(num_buffers), buffer_size_bytes_(buffer_size_bytes) {
-        TT_FATAL(num_buffers_ > 0, "StandaloneMuxV2DrainerLayout requires at least one buffer");
-        TT_FATAL(buffer_size_bytes_ > 0, "StandaloneMuxV2DrainerLayout requires a non-zero buffer size");
-        TT_FATAL(
-            buffer_size_bytes_ <= tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(mesh_device),
-            "StandaloneMuxV2DrainerLayout buffer size must be <= {}, got {}",
-            tt::tt_fabric::get_tt_fabric_channel_buffer_size_bytes(mesh_device),
-            buffer_size_bytes_);
-
-        const auto& hal = tt::tt_metal::MetalContext::instance().hal();
-        noc_aligned_address_size_bytes_ = hal.get_alignment(tt::tt_metal::HalMemType::L1);
-
-        size_t current_address = align_up(
-            to_uint32_checked(base_l1_address, "drainer_layout_base_l1_address"), noc_aligned_address_size_bytes_);
-
-        status_region_ = MemoryRegion(current_address, noc_aligned_address_size_bytes_);
-        current_address = status_region_.get_end_address();
-
-        current_address = align_up(current_address, noc_aligned_address_size_bytes_);
-        connection_info_region_ = MemoryRegion(current_address, sizeof(tt::tt_fabric::EDMChannelWorkerLocationInfo));
-        current_address = connection_info_region_.get_end_address();
-
-        current_address = align_up(current_address, noc_aligned_address_size_bytes_);
-        connection_handshake_region_ = MemoryRegion(current_address, noc_aligned_address_size_bytes_);
-        current_address = connection_handshake_region_.get_end_address();
-
-        current_address = align_up(current_address, noc_aligned_address_size_bytes_);
-        buffer_index_region_ = MemoryRegion(current_address, noc_aligned_address_size_bytes_);
-        current_address = buffer_index_region_.get_end_address();
-
-        current_address = align_up(current_address, noc_aligned_address_size_bytes_);
-        channel_region_ = MemoryRegion(current_address, static_cast<size_t>(num_buffers_) * buffer_size_bytes_);
-        current_address = channel_region_.get_end_address();
-
-        memory_map_end_address_ = current_address;
-        TT_FATAL(
-            memory_map_end_address_ <= get_worker_l1_end_address(),
-            "StandaloneMuxV2DrainerLayout end address {} exceeds worker L1 end {}",
-            memory_map_end_address_,
-            get_worker_l1_end_address());
-    }
-
-    uint8_t get_num_buffers() const { return num_buffers_; }
-    size_t get_buffer_size_bytes() const { return buffer_size_bytes_; }
-    size_t get_status_address() const { return status_region_.get_address(); }
-    size_t get_connection_info_address() const { return connection_info_region_.get_address(); }
-    size_t get_connection_handshake_address() const { return connection_handshake_region_.get_address(); }
-    size_t get_buffer_index_address() const { return buffer_index_region_.get_address(); }
-    size_t get_channel_base_address() const { return channel_region_.get_address(); }
-    size_t get_memory_map_end_address() const { return memory_map_end_address_; }
-
-private:
-    struct MemoryRegion {
-        size_t base_address = 0;
-        size_t size_bytes = 0;
-
-        MemoryRegion() = default;
-        MemoryRegion(size_t base, size_t size) : base_address(base), size_bytes(size) {}
-
-        size_t get_address() const { return base_address; }
-        size_t get_end_address() const { return base_address + size_bytes; }
-    };
-
-    size_t noc_aligned_address_size_bytes_ = 0;
-    uint8_t num_buffers_ = 0;
-    size_t buffer_size_bytes_ = 0;
-    MemoryRegion status_region_;
-    MemoryRegion connection_info_region_;
-    MemoryRegion connection_handshake_region_;
-    MemoryRegion buffer_index_region_;
-    MemoryRegion channel_region_;
-    size_t memory_map_end_address_ = 0;
-};
-
 struct SenderMemoryMap {
     uint32_t test_results_address = 0;
     uint32_t local_poll_scratch_address = 0;
@@ -382,43 +281,16 @@ void validate_sender_memory_map(const SenderMemoryMap& memory_map) {
         get_worker_l1_end_address());
 }
 
-void initialize_drainer_state(
-    tt::tt_metal::IDevice* device,
-    const tt::tt_metal::CoreCoord& drainer_logical_core,
-    const StandaloneMuxV2DrainerLayout& drainer_layout) {
-    write_zero_words_to_device(device, drainer_logical_core, drainer_layout.get_status_address(), sizeof(uint32_t));
-    write_zero_words_to_device(
-        device,
-        drainer_logical_core,
-        drainer_layout.get_connection_info_address(),
-        sizeof(tt::tt_fabric::EDMChannelWorkerLocationInfo));
-    write_zero_words_to_device(
-        device, drainer_logical_core, drainer_layout.get_connection_handshake_address(), sizeof(uint32_t));
-    write_zero_words_to_device(
-        device, drainer_logical_core, drainer_layout.get_buffer_index_address(), sizeof(uint32_t));
-}
-
 std::vector<uint32_t> build_mux_downstream_sender_rt_args(
     tt::tt_metal::IDevice* device,
     tt::tt_metal::Program& program,
     const tt::tt_metal::CoreCoord& mux_logical_core,
     const tt::tt_metal::CoreCoord& drainer_virtual_core,
-    const StandaloneMuxV2DrainerLayout& drainer_layout) {
+    const FabricDrainer& drainer_layout) {
     const auto worker_teardown_semaphore_id = tt::tt_metal::CreateSemaphore(program, mux_logical_core, 0);
     const auto worker_buffer_index_semaphore_id = tt::tt_metal::CreateSemaphore(program, mux_logical_core, 0);
 
-    tt::tt_fabric::SenderWorkerAdapterSpec sender_worker_adapter_spec{
-        .edm_noc_x = drainer_virtual_core.x,
-        .edm_noc_y = drainer_virtual_core.y,
-        .edm_buffer_base_addr = drainer_layout.get_channel_base_address(),
-        .num_buffers_per_channel = drainer_layout.get_num_buffers(),
-        .edm_l1_sem_addr = 0,
-        .edm_connection_handshake_addr = drainer_layout.get_connection_handshake_address(),
-        .edm_worker_location_info_addr = drainer_layout.get_connection_info_address(),
-        .buffer_size_bytes = drainer_layout.get_buffer_size_bytes(),
-        .buffer_index_semaphore_id = drainer_layout.get_buffer_index_address(),
-        .edm_direction = tt::tt_fabric::eth_chan_directions::EAST,
-    };
+    const auto sender_worker_adapter_spec = drainer_layout.connection(drainer_virtual_core);
 
     std::vector<uint32_t> downstream_rt_args;
     tt::tt_fabric::append_worker_to_fabric_edm_sender_rt_args(
@@ -433,28 +305,6 @@ std::vector<uint32_t> build_mux_downstream_sender_rt_args(
     return downstream_rt_args;
 }
 
-void create_drainer_kernel(
-    tt::tt_metal::Program& program,
-    const tt::tt_metal::CoreCoord& drainer_logical_core,
-    uint64_t expected_total_packets,
-    const StandaloneMuxV2DrainerLayout& drainer_layout) {
-    const std::vector<uint32_t> compile_args = {
-        static_cast<uint32_t>(drainer_layout.get_num_buffers()),
-        to_uint32_checked(drainer_layout.get_status_address(), "drainer_status_address"),
-        to_uint32_checked(drainer_layout.get_connection_info_address(), "drainer_connection_info_address"),
-        to_uint32_checked(drainer_layout.get_connection_handshake_address(), "drainer_connection_handshake_address"),
-        kStandaloneDownstreamFreeSlotsStreamId,
-    };
-
-    const std::vector<uint32_t> runtime_args = {
-        low_u32(expected_total_packets),
-        high_u32(expected_total_packets),
-    };
-
-    create_data_movement_kernel(
-        program, kStandaloneDrainerKernelPath, drainer_logical_core, compile_args, runtime_args);
-}
-
 void create_sender_kernel(
     tt::tt_metal::Program& program,
     const tt::tt_metal::CoreCoord& sender_logical_core,
@@ -462,7 +312,7 @@ void create_sender_kernel(
     const SenderMemoryMap& sender_memory_map,
     const tt::tt_fabric::FabricMuxV2Config& mux_config,
     const tt::tt_metal::CoreCoord& mux_virtual_core,
-    const StandaloneMuxV2DrainerLayout& drainer_layout,
+    const FabricDrainer& drainer_layout,
     uint32_t logical_channel_id,
     uint32_t num_packets,
     uint32_t packet_payload_size_bytes,
@@ -492,7 +342,7 @@ void create_sender_kernel(
         kSenderStartDelayCycles,
         static_cast<uint32_t>(drainer_virtual_core.x),
         static_cast<uint32_t>(drainer_virtual_core.y),
-        to_uint32_checked(drainer_layout.get_status_address(), "drainer_status_address"),
+        to_uint32_checked(drainer_layout.status_address(), "drainer_status_address"),
         master_sender_noc_xy_encoding,
         expected_ready_count,
         static_cast<uint32_t>(peer_sender_noc_xy_encodings.size()),
@@ -637,7 +487,7 @@ StandaloneMuxV2BenchmarkRunResult run_standalone_mux_v2_benchmark_once(
         channel_buffer_size_bytes,
         l1_unreserved_base_address);
 
-    StandaloneMuxV2DrainerLayout drainer_layout(
+    FabricDrainer drainer_layout(
         *mesh_device,
         static_cast<uint8_t>(benchmark_case.num_drainer_buffers),
         channel_buffer_size_bytes,
@@ -659,7 +509,7 @@ StandaloneMuxV2BenchmarkRunResult run_standalone_mux_v2_benchmark_once(
     tt::tt_fabric::add_fabric_mux_v2_to_program(
         program, mux_config, mux_logical_core, mux_downstream_rt_args, benchmark_case.forwarder_noc);
 
-    create_drainer_kernel(program, drainer_logical_core, expected_total_packets, drainer_layout);
+    drainer_layout.add_kernel(program, drainer_logical_core, expected_total_packets);
 
     std::vector<SenderMemoryMap> sender_memory_maps;
     sender_memory_maps.reserve(sender_logical_cores.size());
@@ -705,13 +555,13 @@ StandaloneMuxV2BenchmarkRunResult run_standalone_mux_v2_benchmark_once(
             peer_sender_noc_xy_encodings);
     }
 
-    initialize_drainer_state(device, drainer_logical_core, drainer_layout);
+    drainer_layout.reset(device, drainer_logical_core);
     tt::tt_metal::MetalContext::instance().get_cluster().l1_barrier(device->id());
     enqueue_single_device_mesh_program(mesh_device, device->id(), std::move(program));
 
     std::vector<uint32_t> drainer_status;
     tt::tt_metal::detail::ReadFromDeviceL1(
-        device, drainer_logical_core, drainer_layout.get_status_address(), sizeof(uint32_t), drainer_status);
+        device, drainer_logical_core, drainer_layout.status_address(), sizeof(uint32_t), drainer_status);
     if (drainer_status.empty() || drainer_status[0] != tt::tt_fabric::EDMStatus::TERMINATED) {
         std::ostringstream message;
         message << "drainer did not terminate cleanly; status=" << (drainer_status.empty() ? 0u : drainer_status[0]);
