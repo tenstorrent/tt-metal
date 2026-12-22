@@ -42,11 +42,14 @@ _TERM_GRACE_SECONDS = 10
 # container's stop timeout.
 _CANCEL_GRACE_SECONDS = 5
 
-# Exit code reported when the runner itself got SIGTERM (Slurm cancel or
+# Exit code reported when the runner itself got SIGTERM or SIGINT (Slurm cancel or
 # preemption) while the suite ran. A timeout is 137 and test results are 0 or 1.
 # The suite also exits 143 when it gets SIGTERM directly; that run was cut too,
 # so it counts as cancelled as well.
 EXIT_CANCELLED = 128 + signal.SIGTERM
+
+# The launcher turns both into a container stop, so both mean the job was cancelled.
+_CANCEL_SIGNALS = (signal.SIGTERM, signal.SIGINT)
 
 
 class _Cancelled(Exception):
@@ -54,9 +57,10 @@ class _Cancelled(Exception):
 
 
 def _raise_cancelled(signum, frame):
-    # Later SIGTERMs (docker stop, the client's proxy) must not interrupt the
+    # Later signals (docker stop, the client's proxy) must not interrupt the
     # cancelled run's own reporting.
-    signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    for sig in _CANCEL_SIGNALS:
+        signal.signal(sig, signal.SIG_IGN)
     raise _Cancelled()
 
 
@@ -142,8 +146,8 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
 
     Returns ``(exit_code, combined_console_output, results_dir | None)``. The
     diag tool exits 1 on FAIL and 0 on PASS/WARN; that status is propagated
-    unchanged. A timeout is reported as exit code 137 (SIGKILL), a SIGTERM to
-    this process as ``EXIT_CANCELLED``.
+    unchanged. A timeout is reported as exit code 137 (SIGKILL), a SIGTERM or
+    SIGINT to this process as ``EXIT_CANCELLED``.
     """
     log.info("Running diag suite: %s", " ".join(cmd))
     log.info("Results dir: %s", results_dir)
@@ -165,9 +169,9 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
         log.error("Failed to start diag suite: %s", exc)
         return 1, f"Failed to start diag suite: {exc}", None
 
-    prev_handler = signal.signal(signal.SIGTERM, _raise_cancelled)
+    prev_handlers = {sig: signal.signal(sig, _raise_cancelled) for sig in _CANCEL_SIGNALS}
     cancelled = False
-    # The outer try also catches a SIGTERM that lands while a timed-out suite
+    # The outer try also catches a cancel that lands while a timed-out suite
     # is being killed.
     try:
         try:
@@ -186,13 +190,14 @@ def _execute(cmd: list[str], env: dict, timeout_seconds: int, results_dir: Path)
             exit_code = 137
     except _Cancelled:
         cancelled = True
-        log.error("Runner got SIGTERM (job cancelled or preempted); killing the diag suite")
+        log.error("Runner got SIGTERM/SIGINT (job cancelled or preempted); killing the diag suite")
         kill_process_group(proc, _CANCEL_GRACE_SECONDS)
         output = _drain(proc, _CANCEL_GRACE_SECONDS)
         exit_code = EXIT_CANCELLED
     finally:
         if not cancelled:
-            signal.signal(signal.SIGTERM, prev_handler)
+            for sig, handler in prev_handlers.items():
+                signal.signal(sig, handler)
 
     return exit_code, output or "", results_dir
 

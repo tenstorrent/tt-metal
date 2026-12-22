@@ -460,7 +460,7 @@ def main() -> int:
     # belong to the next job: record it out of fleet stats, and never ticket it
     # or reboot it.
     if exit_code == EXIT_CANCELLED:
-        log.warning("Run cancelled by SIGTERM; recording a discarded row, no JIRA ticket, no self-heal")
+        log.warning("Run cancelled by SIGTERM/SIGINT; recording a discarded row, no JIRA ticket, no self-heal")
         cancelled_csv = run_csv_analysis(
             json_report=json_report,
             node=node,
@@ -470,6 +470,8 @@ def main() -> int:
             telemetry=telemetry_summary,
             discard=1,
             discard_reason="cancelled",
+            # A requeued attempt keeps the job id; keep its row from replacing this one.
+            run_id_suffix="-cancelled",
         )
         if cancelled_csv and args.upload_sftp and sftp_user and sftp_host:
             upload_csv_sftp(
