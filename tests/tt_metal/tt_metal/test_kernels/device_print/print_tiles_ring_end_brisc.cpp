@@ -34,5 +34,19 @@ void kernel_main() {
             i,
             TSLICE(cb_id, i, SliceRange::hw0_32_8(), TSLICE_INPUT_CB, TSLICE_RD_PTR, true, is_tilized));
     }
+
+    // A read pointer moved outside the ring is printed from where it points, here the next CB.
+    constexpr uint32_t other_cb_id = tt::CBIndex::c_1;
+    cb_reserve_back(other_cb_id, 1);
+    noc_async_read(get_dram_noc_addr(0, tile_size_bytes, src_addr), get_write_ptr(other_cb_id), tile_size_bytes);
+    noc_async_read_barrier();
+    cb_push_back(other_cb_id, 1);
+    LocalCBInterface& cb = get_local_cb_interface(cb_id);
+    const uint32_t rd_ptr = cb.fifo_rd_ptr;
+    cb.fifo_rd_ptr = get_local_cb_interface(other_cb_id).fifo_rd_ptr;
+    DEVICE_PRINT(
+        "Moved read pointer:\n{}",
+        TSLICE(cb_id, 0, SliceRange::hw0_32_8(), TSLICE_INPUT_CB, TSLICE_RD_PTR, true, is_tilized));
+    cb.fifo_rd_ptr = rd_ptr;
     cb_pop_front(cb_id, num_tiles);
 }

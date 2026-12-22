@@ -119,7 +119,7 @@ void RunTest(
 }
 
 // Prints every tile of a full CB by its index from the read pointer. The read pointer starts one page into the ring,
-// so the last tile is in the ring's first page.
+// so the last tile is in the ring's first page. Then prints through a read pointer moved to the next CB.
 void RunRingEndTest(
     DevicePrintFixture* fixture,
     const std::shared_ptr<distributed::MeshDevice>& mesh_device,
@@ -137,6 +137,9 @@ void RunRingEndTest(
     CircularBufferConfig cb_src0_config = CircularBufferConfig(tile_size * num_tiles, {{CBIndex::c_0, data_format}})
                                               .set_page_size(CBIndex::c_0, tile_size);
     tt_metal::CreateCircularBuffer(program_, core, cb_src0_config);
+    CircularBufferConfig cb_other_config =
+        CircularBufferConfig(tile_size, {{CBIndex::c_1, data_format}}).set_page_size(CBIndex::c_1, tile_size);
+    tt_metal::CreateCircularBuffer(program_, core, cb_other_config);
 
     distributed::DeviceLocalBufferConfig dram_config{.page_size = tile_size, .buffer_type = tt_metal::BufferType::DRAM};
     dram_config.sharding_args = BufferShardingArgs(std::nullopt, TensorMemoryLayout::INTERLEAVED);
@@ -158,13 +161,18 @@ void RunRingEndTest(
 
     std::vector<uint32_t> u32_vec{};
     std::string expected_output;
+    std::string expected_first_tile;
     for (int i = 0; i < num_tiles; i++) {
         std::vector<uint32_t> tile =
             tt::tt_metal::test::dprint::GenerateInputTileWithOffset(data_format, i * elements_in_tile);
         u32_vec.insert(u32_vec.end(), tile.begin(), tile.end());
-        expected_output +=
-            fmt::format("Read tile {}:{}\n", i, tt::tt_metal::test::dprint::GenerateExpectedData(data_format, tile));
+        const auto printed = tt::tt_metal::test::dprint::GenerateExpectedData(data_format, tile);
+        if (i == 0) {
+            expected_first_tile = printed;
+        }
+        expected_output += fmt::format("Read tile {}:{}\n", i, printed);
     }
+    expected_output += fmt::format("Moved read pointer:{}\n", expected_first_tile);
 
     distributed::WriteShard(cq, src_dram_buffer, u32_vec, zero_coord, true);
     const ChipId device_id = mesh_device->get_device_ids()[0];
