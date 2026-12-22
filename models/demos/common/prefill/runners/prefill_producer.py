@@ -18,9 +18,9 @@ from typing import NamedTuple
 
 import numpy as np
 import torch
-import ttnn
 from loguru import logger
 
+import ttnn
 from models.demos.common.prefill.adapter import selected_adapter, validate_manifest_model
 from models.demos.common.prefill.chunk_layout import pack_forward_tokens, rotate_chunk_tokens
 from models.demos.common.prefill.media.stub_keys import stub_media_key
@@ -1187,10 +1187,10 @@ def _read_slot_kv_and_check_pcc_gpt_oss(
     from pathlib import Path
 
     from safetensors import safe_open
-    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     from models.demos.gpt_oss_d_p.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     from models.demos.gpt_oss_d_p.tt.runners.acceptance import validate_kv_for_pcc
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     mc = ADAPTER.model_config
     n_kv, head_dim = mc.NUM_KEY_VALUE_HEADS, mc.HEAD_DIM
@@ -1276,6 +1276,7 @@ def _read_slot_kv_and_check_pcc_llama(table, device_map: dict, slot_id: int, rea
     from pathlib import Path
 
     from safetensors import safe_open
+
     from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     mc = ADAPTER.model_config
@@ -1355,10 +1356,10 @@ def _read_slot_kv_and_check_pcc_m3(table, device_map: dict, slot_id: int, real_l
     from pathlib import Path
 
     from safetensors import safe_open
-    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     from models.demos.minimax_m3.tt.attention.kv_cache import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     from models.demos.minimax_m3.tt.runners.prefill_kv_validation import _hf_to_meta_rotary_perm
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     mc = ADAPTER.model_config
     n_kv, head_dim, rotary_dim = mc.NUM_KEY_VALUE_HEADS, mc.HEAD_DIM, mc.ROTARY_DIM
@@ -1482,8 +1483,6 @@ def _resolve_pcc_window(trace_dir, real_len: int, tokens_per_block: int) -> tupl
 
 
 def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_len: int, trace_dir, error_bars=None):
-    from tt_py_test_utils_common.utils_for_testing import comp_pcc
-
     from models.demos.deepseek_v3_d_p.tt.mla.indexer import rotate_index_keys
     from models.demos.deepseek_v3_d_p.tt.runners.prefill_kv_validation import (
         _load_golden_index_k,
@@ -1494,6 +1493,7 @@ def _read_slot_kv_and_check_pcc_mla(table, device_map: dict, slot_id: int, real_
     from models.demos.deepseek_v3_d_p.utils.kv_cache_utils import NUM_CONTIGUOUS_TOKENS_IN_DRAM_BANK
     from models.demos.deepseek_v3_d_p.utils.kv_sharing import kv_source
     from models.demos.deepseek_v3_d_p.utils.test_utils import cache_half_pccs, cache_halves
+    from tt_py_test_utils_common.utils_for_testing import comp_pcc
 
     # The pe half needs re-basing only if the model rotates it. The adapter's own declaration wins:
     # `cache_half_pccs` names a second case (a natively interleaved indexer RoPE) where the answer
