@@ -76,10 +76,12 @@ class MiniMaxH3SolState:
         if ring_size > 1:
             grid = mesh_device.compute_with_storage_grid_size()
             full_crs = ttnn.CoreRangeSet([ttnn.CoreRange(ttnn.CoreCoord(0, 0), ttnn.CoreCoord(grid.x - 1, grid.y - 1))])
-            # Two ping-pong sets of 4 semaphores (2 for KC gather, 2 for VC gather), separate from the ring K/V pool.
+            # Two ping-pong sets of 6 semaphores (2 for KC gather, 2 for VC gather, plus 2 barrier semaphores
+            # required by non-persistent all_gather_async inside trace replays), separate from the ring K/V pool.
             self._pooled_ag_sems = [
-                [ttnn.create_global_semaphore(mesh_device, full_crs, 0) for _ in range(4)] for _ in range(2)
+                [ttnn.create_global_semaphore(mesh_device, full_crs, 0) for _ in range(6)] for _ in range(2)
             ]
+            ttnn.synchronize_device(mesh_device)
 
         self._density_stats: ttnn.Tensor | None = None
         self._density_stats_cores: int = 0
@@ -104,7 +106,7 @@ class MiniMaxH3SolState:
         self.sink_ranges = normalize_sink_ranges(sink_ranges) if sink_ranges is not None else None
 
     def next_pooled_ag_semaphores(self) -> list | None:
-        """Return the next ping-pong set of 4 global semaphores for pooled KC/VC all-gathers."""
+        """Return the next ping-pong set of 6 global semaphores (k0, k1, v0, v1, k_barrier, v_barrier) for pooled KC/VC all-gathers."""
         if self._pooled_ag_sems is None:
             return None
         sems = self._pooled_ag_sems[self._pooled_ag_idx]

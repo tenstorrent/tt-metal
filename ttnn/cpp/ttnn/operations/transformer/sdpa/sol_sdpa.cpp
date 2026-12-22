@@ -181,25 +181,45 @@ ttnn::Tensor sol_ring_sdpa(
         std::vector<GlobalSemaphore> owned_sems;
         std::vector<GlobalSemaphore> sems_k;
         std::vector<GlobalSemaphore> sems_v;
+        std::optional<GlobalSemaphore> barrier_k;
+        std::optional<GlobalSemaphore> barrier_v;
+        auto* mutable_mesh = input_tensor_q.device();
+        const auto make_barrier = [&]() -> GlobalSemaphore {
+            const auto grid = mutable_mesh->compute_with_storage_grid_size();
+            CoreRangeSet all_cores(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
+            owned_sems.push_back(ttnn::global_semaphore::create_global_semaphore(mutable_mesh, all_cores, 0));
+            return owned_sems.back();
+        };
         if (pooled_ag_semaphores.has_value() && !pooled_ag_semaphores->empty()) {
             TT_FATAL(
                 pooled_ag_semaphores->size() >= 2,
-                "pooled_ag_semaphores must contain at least 2 semaphores (4 recommended for back-to-back KC/VC gathers)");
+                "pooled_ag_semaphores must contain at least 2 semaphores (6 recommended: k0,k1,v0,v1,k_barrier,v_barrier)");
             sems_k = {(*pooled_ag_semaphores)[0], (*pooled_ag_semaphores)[1]};
             if (pooled_ag_semaphores->size() >= 4) {
                 sems_v = {(*pooled_ag_semaphores)[2], (*pooled_ag_semaphores)[3]};
             } else {
                 sems_v = sems_k;
             }
+            if (pooled_ag_semaphores->size() >= 6) {
+                barrier_k = (*pooled_ag_semaphores)[4];
+                barrier_v = (*pooled_ag_semaphores)[5];
+            } else if (pooled_ag_semaphores->size() == 5) {
+                barrier_k = (*pooled_ag_semaphores)[4];
+                barrier_v = (*pooled_ag_semaphores)[4];
+            } else {
+                barrier_k = make_barrier();
+                barrier_v = make_barrier();
+            }
         } else {
-            auto* mutable_mesh = input_tensor_q.device();
             const auto grid = mutable_mesh->compute_with_storage_grid_size();
             CoreRangeSet all_cores(CoreRange(CoreCoord(0, 0), CoreCoord(grid.x - 1, grid.y - 1)));
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < 6; ++i) {
                 owned_sems.push_back(ttnn::global_semaphore::create_global_semaphore(mutable_mesh, all_cores, 0));
             }
             sems_k = {owned_sems[0], owned_sems[1]};
             sems_v = {owned_sems[2], owned_sems[3]};
+            barrier_k = owned_sems[4];
+            barrier_v = owned_sems[5];
         }
 
         const auto ag_topology = ttnn::ccl::convert_2d_to_1d_topology(topology);
@@ -216,7 +236,7 @@ ttnn::Tensor sol_ring_sdpa(
             subdevice_id,
             /*use_optimal_ccl_for_llama=*/false,
             /*use_all_gather_async_via_broadcast=*/false,
-            /*barrier_semaphore=*/std::nullopt,
+            /*barrier_semaphore=*/barrier_k,
             /*reverse_order=*/false,
             /*sub_core_grid=*/std::nullopt,
             /*num_workers_per_link=*/1u);
@@ -233,7 +253,7 @@ ttnn::Tensor sol_ring_sdpa(
             subdevice_id,
             /*use_optimal_ccl_for_llama=*/false,
             /*use_all_gather_async_via_broadcast=*/false,
-            /*barrier_semaphore=*/std::nullopt,
+            /*barrier_semaphore=*/barrier_v,
             /*reverse_order=*/false,
             /*sub_core_grid=*/std::nullopt,
             /*num_workers_per_link=*/1u);
