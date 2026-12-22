@@ -729,33 +729,43 @@ def test_kvm_weight_receiver_ping_pong_slots_and_commit(monkeypatch, tmp_path):
         receiver.close()
 
 
-def test_kvm_weight_bridge_rejects_multi_device_meshes(fresh_device_mesh, tmp_path):
-    device = _device()
-    src_1x1, _ = _make_bf16_tensor(device, (1, 1, 32, 32), seed=600)
-    manifest_1x1 = weight_table.extract_weight_manifest({"w": src_1x1})
-    with pytest.raises(NotImplementedError, match="#70992"):
-        kvm_weight_bridge.KvmWeightReceiver(
-            submeshes=[device, device],
-            manifest=manifest_1x1,
-            pb_path=str(tmp_path / "multi_submesh.pb"),
-        )
+def test_kvm_weight_bridge_supports_multi_device_and_sharded_meshes(fresh_device_mesh, tmp_path):
     with fresh_device_mesh((1, 2), ("dp", "tp"), what="kvm_bridge 1x2"):
         mesh_1x2 = _device()
-        src, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
-        manifest = weight_table.extract_weight_manifest({"w": src})
-        with pytest.raises(NotImplementedError, match="#70992"):
-            kvm_weight_bridge.KvmWeightSender(
-                mesh_device=mesh_1x2,
-                template_weights={"w": src},
-                kvm_url="http://127.0.0.1:1",
-                pb_path=str(tmp_path / "train_1x2.pb"),
-            )
-        with pytest.raises(NotImplementedError, match="#70992"):
-            kvm_weight_bridge.KvmWeightReceiver(
-                submeshes=[mesh_1x2],
-                manifest=manifest,
-                pb_path=str(tmp_path / "rollout_1x2.pb"),
-            )
+        rep_t, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
+        sharded_host = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
+        sharded_t = ttnn.from_torch(
+            sharded_host,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_1x2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_1x2, mesh_shape=(1, 2), dims=(None, -1)),
+        )
+        manifest = weight_table.extract_weight_manifest({"rep": rep_t, "tp": sharded_t}, allow_sharded=True)
+        assert manifest[1]["shard_dims"] == [None, 3]
+        assert manifest[1]["global_shape"] == [1, 1, 64, 128]
+        sender = kvm_weight_bridge.KvmWeightSender(
+            mesh_device=mesh_1x2,
+            manifest=manifest,
+            kvm_url="http://127.0.0.1:1",
+            pb_path=str(tmp_path / "train_1x2.pb"),
+            allow_sharded=True,
+        )
+        receiver = kvm_weight_bridge.KvmWeightReceiver(
+            submeshes=[mesh_1x2],
+            manifest=manifest,
+            pb_path=str(tmp_path / "rollout_1x2.pb"),
+            allow_sharded=True,
+        )
+        try:
+            assert sender.summary.num_chunks == receiver.summary.num_chunks
+            assert sender.summary.total_bytes == receiver.summary.total_bytes
+        finally:
+            sender.close()
+            receiver.close()
+            ttnn.deallocate(rep_t)
+            ttnn.deallocate(sharded_t)
 
 
 def _make_tiny_llama() -> Llama:
@@ -1227,20 +1237,19 @@ def test_validate_remote_inputs_for_dgen_sync(tmp_path):
         types.SimpleNamespace(enable_fsdp=False, total_devices=lambda: 1),
         str(tmp_path),
     )
-    with pytest.raises(ValueError, match="does not support FSDP"):
-        grpo_trainer._validate_remote_inputs(
-            cfg,
-            types.SimpleNamespace(model_type="llama"),
-            types.SimpleNamespace(enable_fsdp=True, total_devices=lambda: 1),
-            str(tmp_path),
-        )
-    with pytest.raises(NotImplementedError, match="#70992"):
-        grpo_trainer._validate_remote_inputs(
-            cfg,
-            types.SimpleNamespace(model_type="llama"),
-            types.SimpleNamespace(enable_fsdp=False, total_devices=lambda: 2),
-            str(tmp_path),
-        )
+    # HTTP dgen backends support both FSDP and multi-device trainer meshes.
+    grpo_trainer._validate_remote_inputs(
+        cfg,
+        types.SimpleNamespace(model_type="llama"),
+        types.SimpleNamespace(enable_fsdp=True, total_devices=lambda: 1),
+        str(tmp_path),
+    )
+    grpo_trainer._validate_remote_inputs(
+        cfg,
+        types.SimpleNamespace(model_type="llama"),
+        types.SimpleNamespace(enable_fsdp=True, total_devices=lambda: 32),
+        str(tmp_path),
+    )
 
 
 def test_validate_dgen_worker_info_checks_table_and_model(tmp_path):

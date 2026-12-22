@@ -6,6 +6,7 @@
 
 from .agent_harness import AgentHarnessClient, AgentHarnessRuntime, safe_eval_calc
 from .agent_orchestrator import AgentOrchestratorRuntime, parse_first_tool_call
+from .blaze_decode_weight_sender import LlamaBlazeDecodeKvmWeightSender, pack_entry_bytes
 from .dgen_async_rollout_batch_source import DGenAsyncRolloutBatchSource, DGenAsyncSyncStats
 from .dgen_rollout_batch_source import DGenRolloutBatchSource, DGenSyncStats, wait_for_worker_ready
 from .frontend_client import (
@@ -15,11 +16,12 @@ from .frontend_client import (
     resolve_frontend_kind,
 )
 from .http_client import http_json, wait_for_http_health
-from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, WeightTransferStats
+from .kvm_weight_bridge import KvmWeightReceiver, KvmWeightSender, MultiPoolKvmWeightSender, WeightTransferStats
 from .llama_pd_disagg import (
     LLAMA31_KV_CONFIG_NAMES,
     Llama31PDClusterSpec,
     LlamaPrefillWeightControlRuntime,
+    PrefillWeightControlHandle,
     build_llama31_blaze_decode_cmd,
     build_llama31_dynamo_decode_config,
     build_llama31_dynamo_prefill_config,
@@ -28,6 +30,7 @@ from .llama_pd_disagg import (
     extract_llama_prefill_weight_dict,
     llama31_decode_kv_contract,
     llama31_prefill_kv_contract,
+    maybe_start_prefill_weight_control_from_env,
     pack_hf_weights_for_llama_prefill,
     start_prefill_weight_control_server,
 )
@@ -62,9 +65,12 @@ __all__ = [
     "KvmWeightSender",
     "LLAMA31_KV_CONFIG_NAMES",
     "Llama31PDClusterSpec",
+    "LlamaBlazeDecodeKvmWeightSender",
     "LlamaPrefillWeightControlRuntime",
+    "MultiPoolKvmWeightSender",
     "PDPoolMember",
     "PDWeightCoordinator",
+    "PrefillWeightControlHandle",
     "WeightTableSummary",
     "WeightTransferStats",
     "allocate_weight_pads",
@@ -82,6 +88,7 @@ __all__ = [
     "http_json",
     "llama31_decode_kv_contract",
     "llama31_prefill_kv_contract",
+    "maybe_start_prefill_weight_control_from_env",
     "pack_hf_weights_for_llama_prefill",
     "parse_first_tool_call",
     "parse_generate_response",

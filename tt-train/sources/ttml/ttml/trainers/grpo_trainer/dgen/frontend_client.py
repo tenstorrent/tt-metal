@@ -78,9 +78,11 @@ def build_generate_endpoint_and_payload(
         "n": int(sampling_params.get("n", 1)),
         "logprobs": 1,
         "stream": False,
+        "return_tokens_as_token_ids": True,
         "nvext": {
             "return_tokens_as_token_ids": True,
             "return_weight_version": True,
+            "extra_fields": ["engine_data"],
         },
     }
     if "top_k" in sampling_params and sampling_params["top_k"] is not None:
@@ -172,12 +174,19 @@ def parse_generate_response(
 
     meta = resp.get("meta_info") or {}
     nvext = resp.get("nvext") or choice.get("nvext") or {}
+    engine_data = nvext.get("engine_data") or resp.get("engine_data") or {}
+    rl_meta = engine_data.get("rl") if isinstance(engine_data, dict) else {}
+    if not isinstance(rl_meta, dict):
+        rl_meta = {}
     usage = resp.get("usage") or {}
-    version = nvext.get(
+    version = rl_meta.get(
         "weight_version",
-        choice.get(
+        nvext.get(
             "weight_version",
-            meta.get("weight_version", usage.get("weight_version", resp.get("weight_version"))),
+            choice.get(
+                "weight_version",
+                meta.get("weight_version", usage.get("weight_version", resp.get("weight_version"))),
+            ),
         ),
     )
     if version is None:

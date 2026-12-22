@@ -283,7 +283,8 @@ class DGenRolloutBatchSource(RolloutBatchSource):
 
         flush_base = self.control_url if (targets is not None or self._frontend_kind == "dynamo") else self.worker_url
         try:
-            weights = weights_ref_hf_dict(model)
+            extract_fn = getattr(self.weight_sender, "extract_weights", None)
+            weights = extract_fn(model) if extract_fn is not None else weights_ref_hf_dict(model)
             if targets is not None and len(targets) > 1:
                 transfer_stats = self.weight_sender.send_weights_multi(weights, targets)
             else:

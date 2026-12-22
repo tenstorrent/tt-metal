@@ -309,7 +309,13 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
             raise RuntimeError(f"PD coordinator {self.control_url}/landing_slot returned no targets: {resp}")
         return int(resp["landing_slot"]), targets
 
-    def _commit_and_swap(self, version: int, *, dst_slot: int = 0) -> Tuple[float, float, float, float]:
+    def _commit_and_swap(
+        self,
+        version: int,
+        *,
+        dst_slot: int = 0,
+        migrate_fn: Optional[Callable[[], Any]] = None,
+    ) -> Tuple[float, float, float, float, Any]:
         flush_base = self.control_url if (self._pd_mode or self._frontend_kind == "dynamo") else self.worker_url
         t0 = time.perf_counter()
         if self.agent_orchestrator_url is not None:
@@ -330,8 +336,11 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         commit_s = 0.0
         flush_s = 0.0
         resume_s = 0.0
+        migrate_result = None
         body_failed = False
         try:
+            if migrate_fn is not None:
+                migrate_result = migrate_fn()
             t0 = time.perf_counter()
             http_json(
                 f"{self.control_url}/commit_weights",
@@ -378,7 +387,7 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
                 else:
                     raise
 
-        return pause_s, commit_s, flush_s, resume_s
+        return pause_s, commit_s, flush_s, resume_s, migrate_result
 
     def _sync_initial_v0(self, model: Any) -> float:
         t_all = time.perf_counter()
@@ -401,7 +410,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         resume_s = 0.0
         body_failed = False
         try:
-            weights = weights_ref_hf_dict(model)
+            extract_fn = getattr(self.weight_sender, "extract_weights", None)
+            weights = extract_fn(model) if extract_fn is not None else weights_ref_hf_dict(model)
             if targets is not None and len(targets) > 1:
                 transfer_stats = self.weight_sender.send_weights_multi(weights, targets)
             else:
@@ -489,7 +499,8 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
         prev_join_s = self._join_inflight_sync()
 
         # Pack live trainer weights into the fixed publish pad on the trainer thread.
-        weights = weights_ref_hf_dict(model)
+        extract_fn = getattr(self.weight_sender, "extract_weights", None)
+        weights = extract_fn(model) if extract_fn is not None else weights_ref_hf_dict(model)
         pad_copy_s = self.weight_sender.pack_weights(weights)
         next_version = self._step
         self._pushed_version = next_version
@@ -499,11 +510,25 @@ class DGenAsyncRolloutBatchSource(RolloutBatchSource):
             t_bg = time.perf_counter()
             try:
                 landing_slot, targets = self._query_pd_targets()
-                if targets is not None and len(targets) > 1:
-                    transfer_stats = self.weight_sender.migrate_packed_multi(targets, pad_copy_s=pad_copy_s)
+                pause_before_migrate = bool(getattr(self.weight_sender, "requires_pause_before_migrate", False))
+
+                def _do_migrate():
+                    if targets is not None and len(targets) > 1:
+                        return self.weight_sender.migrate_packed_multi(targets, pad_copy_s=pad_copy_s)
+                    return self.weight_sender.migrate_packed(dst_slot=landing_slot, pad_copy_s=pad_copy_s)
+
+                if pause_before_migrate:
+                    pause_s, commit_s, flush_s, resume_s, transfer_stats = self._commit_and_swap(
+                        next_version,
+                        dst_slot=landing_slot,
+                        migrate_fn=_do_migrate,
+                    )
                 else:
-                    transfer_stats = self.weight_sender.migrate_packed(dst_slot=landing_slot, pad_copy_s=pad_copy_s)
-                pause_s, commit_s, flush_s, resume_s = self._commit_and_swap(next_version, dst_slot=landing_slot)
+                    transfer_stats = _do_migrate()
+                    pause_s, commit_s, flush_s, resume_s, _ = self._commit_and_swap(
+                        next_version,
+                        dst_slot=landing_slot,
+                    )
                 total_s = pad_copy_s + (time.perf_counter() - t_bg)
                 stats = DGenAsyncSyncStats(
                     version=next_version,

@@ -1166,21 +1166,17 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
         )
     if config.backend.in_process:
         return
-    if getattr(device_config, "enable_fsdp", False):
-        raise ValueError(
-            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
-            "the weight push needs replicated parameters."
-        )
-    if config.backend.transport == "mpi" and os.path.exists(model_source):
-        raise ValueError(
-            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} needs a HuggingFace Hub model id, "
-            f"got local path {model_source!r}."
-        )
-    if config.backend.transport == "http" and getattr(device_config, "total_devices", lambda: 1)() != 1:
-        raise NotImplementedError(
-            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} currently supports a single-device "
-            f"trainer mesh (got {device_config.total_devices()} devices); multi-device meshes are tracked in #70992."
-        )
+    if config.backend.transport == "mpi":
+        if getattr(device_config, "enable_fsdp", False):
+            raise ValueError(
+                f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
+                "the MPI weight push needs replicated parameters."
+            )
+        if os.path.exists(model_source):
+            raise ValueError(
+                f"GRPOTrainer: rollout_backend={config.rollout_backend!r} needs a HuggingFace Hub model id, "
+                f"got local path {model_source!r}."
+            )
 
 
 def _validate_dgen_worker_info(url: str, *, sender: Any, model_source: str, timeout_s: float) -> None:
@@ -1227,6 +1223,7 @@ class GRPOTrainer:
         optimizer_dict: Optional[dict] = None,
         callbacks: Optional[List[Any]] = None,
         reward_funcs: Optional[List[Callable[..., List[float]]]] = None,
+        weight_sender_factory: Optional[Callable[[Any, Any], Any]] = None,
     ) -> None:
         """
         Args:
@@ -1278,6 +1275,7 @@ class GRPOTrainer:
         self.optimizer_dict = optimizer_dict
         self.callbacks: List[Any] = list(callbacks or [])
         self.model_source = model_source
+        self._weight_sender_factory = weight_sender_factory
 
         self.model: Any = None
         self.tokenizer: Any = None
@@ -1403,18 +1401,21 @@ class GRPOTrainer:
                 from .grpo_ttml_model import weights_ref_hf_dict
 
                 dg = cfg.dgen_rollout
-                sender = KvmWeightSender(
-                    mesh_device=mesh_device,
-                    template_weights=weights_ref_hf_dict(self.model),
-                    kvm_url=dg.sender_kvm_url,
-                    host_name=dg.kvm_host_name,
-                    receiver_kvm_id=dg.receiver_kvm_id,
-                    mesh_id_override=dg.mesh_id,
-                    max_chunk_bytes=dg.max_chunk_bytes,
-                    pb_path=dg.train_pb_path,
-                )
+                if self._weight_sender_factory is not None:
+                    sender = self._weight_sender_factory(mesh_device, self.model)
+                else:
+                    sender = KvmWeightSender(
+                        mesh_device=mesh_device,
+                        template_weights=weights_ref_hf_dict(self.model),
+                        kvm_url=dg.sender_kvm_url,
+                        host_name=dg.kvm_host_name,
+                        receiver_kvm_id=dg.receiver_kvm_id,
+                        mesh_id_override=dg.mesh_id,
+                        max_chunk_bytes=dg.max_chunk_bytes,
+                        pb_path=dg.train_pb_path,
+                    )
                 try:
-                    if dg.manifest_path:
+                    if dg.manifest_path and hasattr(sender, "manifest"):
                         os.makedirs(os.path.dirname(os.path.abspath(dg.manifest_path)), exist_ok=True)
                         with open(dg.manifest_path, "w", encoding="utf-8") as mf:
                             json.dump(sender.manifest, mf)

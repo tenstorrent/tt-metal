@@ -41,17 +41,22 @@ from __future__ import annotations
 
 import contextlib
 import json
+import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Dict, Iterator, List, Mapping, Optional, Sequence, Tuple
 
+logger = logging.getLogger(__name__)
+
 import torch
 import ttnn
 
 from .kvm_weight_bridge import KvmWeightReceiver
 from .pd_weight_coordinator import KVMigrationContract, validate_kv_migration_contract
+from .weight_table import _global_shape_from_local, _tensor_shard_dims
 
 LLAMA31_KV_CONFIG_NAMES: Tuple[str, ...] = tuple(f"k_h{h}" for h in range(8)) + tuple(f"v_h{h}" for h in range(8))
 _BFP8_TILE_BYTES = 1088  # 32x32 bfloat8_b tile (1024 mantissa + 64 exponent)
@@ -298,8 +303,17 @@ def pack_hf_weights_for_llama_prefill(
     num_attention_heads: int = 32,
     num_kv_heads: int = 8,
     head_dim: int = 128,
+    hf_rope: bool = True,
 ) -> Dict[str, torch.Tensor]:
     """Convert HF-keyed Llama weights to ``models/demos/llama_3p1_8b_d_p`` host layouts.
+
+    Parameters
+    ----------
+    hf_rope:
+        When ``True`` (default, raw HuggingFace safetensors), Q/K projection rows
+        are converted from HF split-half RoPE to Meta interleaved-pair ordering.
+        Pass ``False`` when packing weights exported from ``ttml`` (which already
+        stores Meta-interleaved Q/K rows via ``unpermute_proj_rows``).
 
     The returned dictionary keys match :func:`extract_llama_prefill_weight_dict`:
       * ``embedding.weight``: ``[1, 1, vocab, hidden]`` bfloat16
@@ -341,18 +355,14 @@ def pack_hf_weights_for_llama_prefill(
             1, 1, hidden_size // _TILE_SIZE, _TILE_SIZE
         )
 
-        q_heads = _convert_hf_qk_to_meta_interleaved(
-            hf_state_dict[f"{prefix}.self_attn.q_proj.weight"],
-            num_attention_heads,
-            head_dim,
-            hidden_size,
-        )
-        k_heads = _convert_hf_qk_to_meta_interleaved(
-            hf_state_dict[f"{prefix}.self_attn.k_proj.weight"],
-            num_kv_heads,
-            head_dim,
-            hidden_size,
-        )
+        raw_q = hf_state_dict[f"{prefix}.self_attn.q_proj.weight"]
+        raw_k = hf_state_dict[f"{prefix}.self_attn.k_proj.weight"]
+        if hf_rope:
+            q_heads = _convert_hf_qk_to_meta_interleaved(raw_q, num_attention_heads, head_dim, hidden_size)
+            k_heads = _convert_hf_qk_to_meta_interleaved(raw_k, num_kv_heads, head_dim, hidden_size)
+        else:
+            q_heads = raw_q.reshape(num_attention_heads, head_dim, hidden_size)
+            k_heads = raw_k.reshape(num_kv_heads, head_dim, hidden_size)
         v_heads = hf_state_dict[f"{prefix}.self_attn.v_proj.weight"].reshape(num_kv_heads, head_dim, hidden_size)
 
         groups = []
@@ -414,28 +424,37 @@ def build_llama_prefill_staging_manifest(live_weights: Mapping[str, "ttnn.Tensor
     ``models/demos/llama_3p1_8b_d_p`` keeps ``embedding.weight`` and ``RMSNorm``
     weights in ``ROW_MAJOR_LAYOUT`` DRAM while linear weights use ``TILE_LAYOUT``.
     Because KVM weight pads transport all tensors in ``TILE_LAYOUT``, this helper
-    emits ``layout="TILE"`` entries matching every live tensor's shape and dtype;
+    emits ``layout="TILE"`` entries matching every live tensor's per-chip shape,
+    dtype, and multi-device ``shard_dims``/``global_shape``;
     :class:`LlamaPrefillWeightControlRuntime` converts ``TILE -> ROW_MAJOR`` on
     device during :meth:`commit_weights` while preserving live buffer addresses.
     """
     manifest: List[Dict[str, Any]] = []
     for key in sorted(live_weights.keys()):
         tensor = live_weights[key]
-        shape = [int(d) for d in tensor.shape]
+        chip_tensors = ttnn.get_device_tensors(tensor)
+        local_shape = [int(d) for d in (chip_tensors[0].shape if chip_tensors else tensor.shape)]
         if tensor.dtype != ttnn.bfloat16:
             raise ValueError(f"Llama prefill weight {key!r} must be bfloat16, got {tensor.dtype}")
         if tensor.memory_config() != ttnn.DRAM_MEMORY_CONFIG:
             raise ValueError(f"Llama prefill weight {key!r} must use interleaved DRAM, got {tensor.memory_config()}")
-        if len(shape) < 2 or shape[-1] % _TILE_SIZE != 0:
-            raise ValueError(f"Llama prefill weight {key!r} shape {shape} is not tile-width aligned")
-        manifest.append(
-            {
-                "key": key,
-                "shape": shape,
-                "dtype": "BFLOAT16",
-                "layout": "TILE",
-            }
-        )
+        if len(local_shape) < 2 or local_shape[-1] % _TILE_SIZE != 0:
+            raise ValueError(f"Llama prefill weight {key!r} shape {local_shape} is not tile-width aligned")
+        entry: Dict[str, Any] = {
+            "key": key,
+            "shape": local_shape,
+            "dtype": "BFLOAT16",
+            "layout": "TILE",
+        }
+        shard_dims = _tensor_shard_dims(tensor)
+        if shard_dims is not None:
+            entry["shard_dims"] = shard_dims
+            dev = tensor.device()
+            if dev is not None and hasattr(dev, "shape"):
+                entry["global_shape"] = _global_shape_from_local(
+                    local_shape, tuple(int(x) for x in dev.shape), shard_dims
+                )
+        manifest.append(entry)
     return manifest
 
 
@@ -537,27 +556,29 @@ class LlamaPrefillWeightControlRuntime:
         with self._cond:
             if not self._paused:
                 raise RuntimeError("LlamaPrefillWeightControlRuntime.commit_weights requires pause_generation() first")
-            landed_per_submesh = self.receiver.slot_weight_dicts(int(slot))
-            landed = landed_per_submesh[0]
-            for key in self.receiver.summary.keys:
-                src_t = landed[key]
-                dst_t = self.live_weights[key]
-                if src_t.layout == dst_t.layout:
-                    ttnn.copy(src_t, dst_t)
-                else:
-                    converted = ttnn.to_layout(src_t, dst_t.layout, memory_config=ttnn.DRAM_MEMORY_CONFIG)
-                    try:
-                        ttnn.copy(converted, dst_t)
-                    finally:
-                        ttnn.deallocate(converted)
-            for sm in self.receiver.submeshes:
-                ttnn.synchronize_device(sm)
+            if not getattr(self.receiver, "direct_dram", False):
+                landed_per_submesh = self.receiver.slot_weight_dicts(int(slot))
+                landed = landed_per_submesh[0]
+                for key in self.receiver.summary.keys:
+                    src_t = landed[key]
+                    dst_t = self.live_weights[key]
+                    if src_t.layout == dst_t.layout:
+                        ttnn.copy(src_t, dst_t)
+                    else:
+                        converted = ttnn.to_layout(src_t, dst_t.layout, memory_config=ttnn.DRAM_MEMORY_CONFIG)
+                        try:
+                            ttnn.copy(converted, dst_t)
+                        finally:
+                            ttnn.deallocate(converted)
+                for sm in self.receiver.submeshes:
+                    ttnn.synchronize_device(sm)
             self.receiver.active_slot = int(slot)
             self.active_version = int(weight_version)
             return {
                 "status": "ok",
                 "role": "prefill",
                 "backend": "tt_metal_prefill",
+                "direct_dram": bool(getattr(self.receiver, "direct_dram", False)),
                 "active_slot": self.receiver.active_slot,
                 "active_version": self.active_version,
                 "weight_version": self.active_version,
@@ -658,3 +679,109 @@ def start_prefill_weight_control_server(
 ) -> ThreadingHTTPServer:
     """Create a ``ThreadingHTTPServer`` serving :class:`LlamaPrefillWeightControlRuntime`."""
     return ThreadingHTTPServer((host, int(port)), _make_prefill_control_handler(runtime))
+
+
+@dataclass
+class PrefillWeightControlHandle:
+    """Lifecycle handle returned by :func:`maybe_start_prefill_weight_control_from_env`."""
+
+    runtime: LlamaPrefillWeightControlRuntime
+    receiver: KvmWeightReceiver
+    server: ThreadingHTTPServer
+    thread: threading.Thread
+    url: str
+
+    def close(self) -> None:
+        try:
+            self.server.shutdown()
+            self.server.server_close()
+            self.thread.join(timeout=5.0)
+        finally:
+            self.receiver.close()
+
+
+def maybe_start_prefill_weight_control_from_env(
+    runtime: Any,
+    kv_caches: Any,
+    mesh_device: Any,
+) -> Optional[PrefillWeightControlHandle]:
+    """Start the Llama-3.1-8B prefill weight-sync receiver + HTTP server when env vars are set.
+
+    Activated when ``PREFILL_WEIGHT_CONTROL_PORT`` is set in the environment.
+    Environment variables:
+      * ``PREFILL_WEIGHT_CONTROL_PORT``: HTTP listen port (required to activate).
+      * ``PREFILL_WEIGHT_CONTROL_HOST``: Bind address (default ``0.0.0.0``).
+      * ``PREFILL_WEIGHT_TABLE_PATH``: Output path for the weight ``KvChunkAddressTable`` protobuf
+        (default ``/tmp/prefill_weights.pb``).
+      * ``PREFILL_WEIGHT_MANIFEST_PATH``: Optional JSON manifest output path for trainer sender parity.
+      * ``PREFILL_WEIGHT_HOST_NAME``: KVM host name registered in the weight table (default ``prefill-0``).
+      * ``PREFILL_WEIGHT_MESH_ID``: Optional mesh ID override (default ``1``; set empty to disable).
+      * ``PREFILL_WEIGHT_NUM_SLOTS``: Number of DRAM staging slots (default ``1``).
+    """
+    port_raw = os.environ.get("PREFILL_WEIGHT_CONTROL_PORT", "").strip()
+    if not port_raw:
+        return None
+    port = int(port_raw)
+    host = os.environ.get("PREFILL_WEIGHT_CONTROL_HOST", "0.0.0.0").strip() or "0.0.0.0"
+    pb_path = os.environ.get("PREFILL_WEIGHT_TABLE_PATH", "/tmp/prefill_weights.pb").strip()
+    manifest_path = os.environ.get("PREFILL_WEIGHT_MANIFEST_PATH", "").strip() or None
+    host_name = os.environ.get("PREFILL_WEIGHT_HOST_NAME", "prefill-0").strip() or "prefill-0"
+    mesh_id_raw = os.environ.get("PREFILL_WEIGHT_MESH_ID", "1").strip()
+    mesh_id_override: Optional[int] = int(mesh_id_raw) if mesh_id_raw else None
+    num_slots = int(os.environ.get("PREFILL_WEIGHT_NUM_SLOTS", "1").strip() or "1")
+
+    prefill_model = getattr(runtime, "model", runtime)
+    live_weights = extract_llama_prefill_weight_dict(prefill_model)
+    direct_dram = os.environ.get("PREFILL_WEIGHT_DIRECT_DRAM", "1").strip() != "0"
+    os.makedirs(os.path.dirname(os.path.abspath(pb_path)), exist_ok=True)
+
+    if direct_dram:
+        receiver = KvmWeightReceiver(
+            submeshes=[mesh_device],
+            live_weights=live_weights,
+            host_name=host_name,
+            mesh_id_override=mesh_id_override,
+            pb_path=pb_path,
+            num_slots=1,
+        )
+        manifest = receiver.manifest
+    else:
+        manifest = build_llama_prefill_staging_manifest(live_weights)
+        receiver = KvmWeightReceiver(
+            submeshes=[mesh_device],
+            manifest=manifest,
+            host_name=host_name,
+            mesh_id_override=mesh_id_override,
+            pb_path=pb_path,
+            num_slots=num_slots,
+            allow_sharded=True,
+        )
+    if manifest_path is not None:
+        os.makedirs(os.path.dirname(os.path.abspath(manifest_path)), exist_ok=True)
+        with open(manifest_path, "w", encoding="utf-8") as mf:
+            json.dump(manifest, mf, indent=2)
+    caches_seq = list(kv_caches) if isinstance(kv_caches, (list, tuple)) else ([kv_caches] if kv_caches is not None else [])
+    ctrl_runtime = LlamaPrefillWeightControlRuntime(
+        receiver=receiver,
+        live_weights=live_weights,
+        kv_caches=caches_seq,
+    )
+    server = start_prefill_weight_control_server(ctrl_runtime, host=host, port=port)
+    thread = threading.Thread(target=server.serve_forever, name="prefill-weight-control", daemon=True)
+    thread.start()
+    url = f"http://{host}:{server.server_address[1]}"
+    logger.info(
+        "[prefill-weight-control] listening on %s, weight table=%s (%d tensors, %d chunks, %.2f MiB)",
+        url,
+        pb_path,
+        receiver.summary.num_tensors,
+        receiver.summary.num_chunks,
+        receiver.summary.total_bytes / (1024 * 1024),
+    )
+    return PrefillWeightControlHandle(
+        runtime=ctrl_runtime,
+        receiver=receiver,
+        server=server,
+        thread=thread,
+        url=url,
+    )

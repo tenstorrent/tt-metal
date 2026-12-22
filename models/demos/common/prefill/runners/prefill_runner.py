@@ -1408,6 +1408,7 @@ def run_request_loop(
     recv_handoff: bool = False,
     recv_dflash_partial: bool = False,
     hang_detector: Optional[StreamHangDetector] = None,
+    weight_control: Optional[object] = None,
 ) -> dict:
     """Serve forwards until the shutdown sentinel. Returns each slot's served extent (largest actual_end)."""
     inbound = inbound or D2DBoundary()
@@ -1535,23 +1536,29 @@ def run_request_loop(
             _lease_grant_receive(inbound)  # nothing was sent, so only the next receive is granted
             continue
         try:
-            t = _compute_and_send(
-                runtime,
-                kv_caches,
-                rank,
-                c,
-                inp,
-                meta,
-                outbound,
-                sockets,
-                d2h_service=d2h_service,
-                mtp_tokens=mtp_tokens,
-                indices=indices,
-                send_indices=send_indices,
-                mtp_id_segments=mtp_id_segments,
-                loop_handoff=loop_handoff,
-                dflash_partial=dflash_partial,
+            chunk_guard = (
+                weight_control.chunk_execution_guard()
+                if weight_control is not None
+                else contextlib.nullcontext()
             )
+            with chunk_guard:
+                t = _compute_and_send(
+                    runtime,
+                    kv_caches,
+                    rank,
+                    c,
+                    inp,
+                    meta,
+                    outbound,
+                    sockets,
+                    d2h_service=d2h_service,
+                    mtp_tokens=mtp_tokens,
+                    indices=indices,
+                    send_indices=send_indices,
+                    mtp_id_segments=mtp_id_segments,
+                    loop_handoff=loop_handoff,
+                    dflash_partial=dflash_partial,
+                )
         except BaseException:
             # The next rank waits in _d2d_recv for this forward; the shutdown sentinel releases it. The
             # input may already be freed here, so this frees nothing. _compute_and_send may have granted the
@@ -2227,6 +2234,12 @@ def _serve_request(
     if rank == master_rank and os.environ.get(model_descriptor.PATH_ENV):
         _write_model_descriptor(service_id, ack_shm_name)
 
+    weight_control_handle = None
+    if os.environ.get("PREFILL_WEIGHT_CONTROL_PORT", "").strip() and ADAPTER.name == "llama_3p1_8b":
+        from ttml.trainers.grpo_trainer.dgen.llama_pd_disagg import maybe_start_prefill_weight_control_from_env
+
+        weight_control_handle = maybe_start_prefill_weight_control_from_env(runtime, kv_caches, mesh_device)
+
     logger.info(f"[pp rank {rank}] setup complete, entering request loop")
 
     hang_detector = arm_hang_detector(
@@ -2263,6 +2276,7 @@ def _serve_request(
             recv_handoff=recv_handoff,
             recv_dflash_partial=dflash_separate and not is_first_rank,
             hang_detector=hang_detector,
+            weight_control=weight_control_handle.runtime if weight_control_handle is not None else None,
         )
         if output_check.enabled() and runtime.config.is_last_rank:
             kv = kv_caches.kvpe
@@ -2279,6 +2293,8 @@ def _serve_request(
                 tp_axis=TP_AXIS,
             )
     finally:
+        if weight_control_handle is not None:
+            weight_control_handle.close()
         if hang_detector is not None:
             hang_detector.stop()
         import gc
