@@ -92,6 +92,23 @@ void ValidateComputeSemaphores(const ValidationContext& ctx);
 void ValidateGlobalSemaphoreBindings(const KernelSpec& kernel);
 void ValidateGlobalSemaphoreParametersUsed(const ValidationContext& ctx);
 
+// fabric_connection.cpp
+void ValidateFabricConnectionsSpec(
+    const experimental::FabricConnectionsSpec& connection, tt::ARCH arch, bool uses_flat_addressing);
+void ValidateFabricConnectionBindings(const KernelSpec& kernel);
+void ValidateFabricConnectionsUsed(const ValidationContext& ctx);
+
+// mesh_socket.cpp
+void ValidateMeshSocketBindings(const KernelSpec& kernel);
+void ValidateMeshSocketParametersUsed(const ValidationContext& ctx);
+
+// fabric_mux.cpp
+void ValidateFabricMuxSpec(const experimental::FabricMuxSpec& mux);
+void ValidateFabricMuxBindings(const KernelSpec& kernel, tt::ARCH arch);
+void ValidateFabricMuxesUsed(const ValidationContext& ctx);
+// No kernel, semaphore or DataflowBuffer of the Program is on a mux node, and each mux has a node of its own.
+void ValidateFabricMuxNodes(const ValidationContext& ctx);
+
 // tensor.cpp
 void ValidateTensorBindings(const KernelSpec& kernel);
 void ValidateTensorParametersUsed(const ValidationContext& ctx);

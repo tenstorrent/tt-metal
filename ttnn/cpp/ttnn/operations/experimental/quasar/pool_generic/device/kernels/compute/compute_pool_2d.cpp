@@ -274,10 +274,8 @@ void kernel_main() {
                     fast_tilize_cb.push_back(fast_tilize_ring_tiles);
                     fast_tilize_cb.wait_front(fast_tilize_ring_tiles);
 
-#ifdef ARCH_QUASAR
                     // Quasar tilize_init does not program PACK; retarget from pack-untilize (pre_tilize) to out_cb.
                     pack_init(out_cb_id);
-#endif
                     fast_tilize_init(fast_tilize_cb_id, in_ntiles_c, out_cb_id);
                     fast_tilize_block(fast_tilize_cb_id, in_ntiles_c, out_cb_id);
                     fast_tilize_uninit(fast_tilize_cb_id, out_cb_id, in_ntiles_c);
@@ -321,8 +319,8 @@ void kernel_main() {
                 tile_regs_release();
 
                 if (last_c_block) {
-                    // One entry per output stick (the scratch DFB is sized num_threads_per_cluster entries of
-                    // one full-width stick each), pushed once after every c-block has packed its slice.
+                    // One entry per output stick (the scratch DFB has 2 entries per thread, one full-width stick
+                    // each), pushed once after every c-block has packed its slice, so the reader sees whole sticks.
                     curr_scratch_cb.push_back(1);  // hand off to the DM reader, which writes the output
                 }
 #else

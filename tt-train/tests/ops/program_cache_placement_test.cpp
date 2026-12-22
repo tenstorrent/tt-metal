@@ -17,7 +17,6 @@
 #include "metal/ops/rmsnorm_bw/device/rmsnorm_bw_device_operation.hpp"
 #include "metal/ops/rmsnorm_fw/device/rmsnorm_fw_device_operation.hpp"
 #include "metal/ops/select_target_logit/device/select_target_logit_device_operation.hpp"
-#include "metal/ops/silu_bw/device/silu_bw_device_operation.hpp"
 #include "metal/ops/softmax/device/softmax_device_operation.hpp"
 #include "metal/ops/subtract_at_target/device/subtract_at_target_device_operation.hpp"
 #include "metal/ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
@@ -92,6 +91,7 @@ TEST_F(ProgramCachePlacementTest, RmsNormFw_L1InputAfterDramDoesNotReuseTheProgr
             /*gate=*/std::nullopt,
             /*return_intermediates=*/false,
             /*epsilon=*/1e-6F,
+            ttml::metal::ops::rmsnorm::kMaxRowSlices,
             /*preallocated_rms=*/std::nullopt,
             zeros_on_device(kShape));
     });
@@ -108,16 +108,10 @@ TEST_F(ProgramCachePlacementTest, RmsNormBw_L1InputAfterDramDoesNotReuseTheProgr
             rms,
             dL_dout,
             /*gate=*/std::nullopt,
-            /*compute_dgamma=*/true,
+            {.grad_gamma = true},
+            ttml::metal::ops::rmsnorm::kMaxRowSlices,
             zeros_on_device(kShape),
             zeros_on_device(kShape));
-    });
-}
-
-TEST_F(ProgramCachePlacementTest, SiluBw_L1InputAfterDramDoesNotReuseTheProgram) {
-    const auto dL_dout = random_input(kShape, 2U);
-    expect_l1_launch_throws_after_dram(random_input(kShape, 1U), [&](const ttnn::Tensor& input) {
-        ttnn::prim::ttml_silu_bw(input, dL_dout, zeros_on_device(kShape));
     });
 }
 
@@ -174,14 +168,14 @@ TEST_F(ProgramCachePlacementTest, SwigluElemwiseBw_L1InputAfterDramDoesNotReuseT
     const auto linear1 = random_input(kShape, 1U);
     const auto gate = random_input(kShape, 2U);
     const auto dL_dprod = random_input(kShape, 3U);
-    const auto dram =
-        ttml::metal::swiglu_elemwise_bw(linear1, gate, dL_dprod, zeros_on_device(kShape), zeros_on_device(kShape));
+    const auto dram = ttml::metal::swiglu_elemwise_bw(
+        linear1, gate, dL_dprod, /*activation=*/{}, zeros_on_device(kShape), zeros_on_device(kShape));
 
     const auto l1_linear1 = ttml::ttnn_fixed::to_l1_interleaved(linear1);
     const auto dL_dlinear1 = zeros_on_device(kShape);
     const auto dL_dgate = zeros_on_device(kShape);
     const auto entries_before = device.num_program_cache_entries();
-    ttml::metal::swiglu_elemwise_bw(l1_linear1, gate, dL_dprod, dL_dlinear1, dL_dgate);
+    ttml::metal::swiglu_elemwise_bw(l1_linear1, gate, dL_dprod, /*activation=*/{}, dL_dlinear1, dL_dgate);
     EXPECT_GT(device.num_program_cache_entries(), entries_before) << "the L1 launch reused the DRAM launch's program";
     EXPECT_EQ(count_bit_mismatches(to_xtensor(dram.dL_dlinear1), to_xtensor(dL_dlinear1)), 0U) << "dL_dlinear1";
     EXPECT_EQ(count_bit_mismatches(to_xtensor(dram.dL_dgate), to_xtensor(dL_dgate)), 0U) << "dL_dgate";

@@ -11,10 +11,10 @@
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/eltwise/binary_ng/types.hpp"
 #include "ttnn/operations/eltwise/unary/common/unary_op_types.hpp"
-#include <tt-metalium/sub_device_types.hpp>
-#include <tt-metalium/program_descriptors.hpp>
-#include <tt-metalium/experimental/program_descriptor_patching.hpp>
+#include <tt-metalium/mesh/sub_device_types.hpp>
+#include <tt-metalium/workload/run_args/program_run_args.hpp>
 #include "ttnn/distributed/types.hpp"
+#include "ttnn/metal_v2_artifacts.hpp"
 namespace ttnn::operations::binary_ng {
 
 enum class SubtileBroadcastType {
@@ -30,6 +30,11 @@ enum class SubtileBroadcastType {
 };
 
 SubtileBroadcastType get_subtile_broadcast_type(uint32_t a_h, uint32_t a_w, uint32_t b_h, uint32_t b_w);
+
+// unary::utils::without_runtime_scalars of each activation: what the program cache keys in their place, since
+// the compute kernel reads those scalars from runtime args.
+ttsl::SmallVector<unary::EltwiseUnaryWithParam> without_runtime_scalars(
+    ttsl::Span<const unary::EltwiseUnaryWithParam> activations);
 
 struct BinaryNgDeviceOperation {
     using spec_return_value_t = tt::tt_metal::TensorSpec;
@@ -105,9 +110,10 @@ struct BinaryNgDeviceOperation {
         auto attribute_values() const {
             return std::make_tuple(
                 binary_op_type,
-                lhs_activations,
-                rhs_activations,
-                (is_where_op || is_quant_op) ? ttsl::SmallVector<unary::EltwiseUnaryWithParam>{} : post_activations,
+                without_runtime_scalars(lhs_activations),
+                without_runtime_scalars(rhs_activations),
+                (is_where_op || is_quant_op) ? ttsl::SmallVector<unary::EltwiseUnaryWithParam>{}
+                                             : without_runtime_scalars(post_activations),
                 memory_config,
                 get_dtype(),
                 compute_kernel_config,
@@ -141,16 +147,16 @@ struct BinaryNgDeviceOperation {
     };
 
     struct ProgramFactory {
-        static tt::tt_metal::ProgramDescriptor create_descriptor(
+        static ttnn::device_operation::ProgramArtifacts create_program_artifacts(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& c);
 
-        // Cache-hit re-apply of all per-dispatch state (per-core args + tensor-backed CB/buffer
-        // addresses), since compute_program_hash excludes the tensor volume. Correct by construction —
-        // re-derives from the same shared builder create_descriptor() uses, no address inference. See the .cpp.
-        static void override_runtime_arguments(
-            tt::tt_metal::Program& program,
+        // Cache-hit re-apply of ALL per-core runtime args and every tensor binding, since compute_program_hash
+        // leaves out the interleaved operands' shapes. No program rebuild and no kernel recompile: the work split
+        // and every shape-dependent arg are re-derived for the current tensors by the same builder
+        // create_program_artifacts() uses. See the .cpp.
+        static tt::tt_metal::ProgramRunArgs override_runtime_arguments(
             const operation_attributes_t& operation_attributes,
             const tensor_args_t& tensor_args,
             tensor_return_value_t& c,

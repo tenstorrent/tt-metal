@@ -6,8 +6,8 @@
 #include <cerrno>
 #include <fmt/base.h>
 #include <cstdint>
-#include <tt-metalium/bfloat16.hpp>
-#include <tt-metalium/host_api.hpp>
+#include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -20,15 +20,15 @@
 #include <vector>
 
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/buffer.hpp>
-#include <tt-metalium/buffer_types.hpp>
-#include <tt-metalium/device.hpp>
+#include <tt-metalium/memory/buffer/buffer.hpp>
+#include <tt-metalium/memory/buffer/buffer_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include "test_common.hpp"
 #include "impl/context/metal_context.hpp"
 #include "tt_metal/tt_metal/perf_microbenchmark/common/util.hpp"
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/mesh_buffer.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include "distributed/mesh_device_impl.hpp"
 
 using namespace tt;
@@ -146,8 +146,8 @@ int main(int argc, char** argv) {
             // Execute application
             if (!skip_write) {
                 auto t_begin = std::chrono::steady_clock::now();
-                tt_metal::distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(), buffer, src_vec, false);
-                tt_metal::distributed::Finish(device->mesh_command_queue());
+                tt_metal::distributed::EnqueueWriteMeshBuffer(device->mesh_command_queue(0), buffer, src_vec, false);
+                tt_metal::distributed::Finish(device->mesh_command_queue(0));
                 auto t_end = std::chrono::steady_clock::now();
                 auto elapsed_us = duration_cast<microseconds>(t_end - t_begin).count();
                 float write_bw = transfer_size / (elapsed_us * 1000.0);
@@ -164,7 +164,7 @@ int main(int argc, char** argv) {
             if (!skip_read) {
                 auto t_begin = std::chrono::steady_clock::now();
                 tt_metal::distributed::ReadShard(
-                    device->mesh_command_queue(),
+                    device->mesh_command_queue(0),
                     result_vec,
                     buffer,
                     tt_metal::distributed::MeshCoordinate(0, 0),

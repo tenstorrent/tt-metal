@@ -48,11 +48,12 @@ from conftest import skip_for_quasar, skip_for_wormhole
 from helpers.custom_mm_utils import face_walk_operands
 from helpers.format_config import DataFormat, InputOutputFormat
 from helpers.golden_generators import MatmulGolden
-from helpers.llk_params import DestAccumulation, MathFidelity
+from helpers.llk_params import DestAccumulation, MathFidelity, MathOperation
 from helpers.pack import pack_bfp16
 from helpers.param_config import parametrize
 from helpers.perf.blaze import execute_llk
 from helpers.stimuli_config import StimuliConfig
+from helpers.test_config import TestConfig
 from helpers.test_variant_parameters import (
     CRK_TILE_DIMM,
     IN_FACE_DIMS,
@@ -68,6 +69,10 @@ from helpers.tile_constants import (
 )
 from helpers.tilize_untilize import tilize_block
 from helpers.utils import passed_test
+from test_sdpa_bcast_col_srca_srcb_reuse import (
+    SDPA_FORMATS,
+    _run_sdpa_bcast_col_srca_srcb_reuse,
+)
 from ttexalens.tt_exalens_lib import write_to_device
 
 pytestmark = [skip_for_wormhole, skip_for_quasar]
@@ -76,9 +81,6 @@ pytestmark = [skip_for_wormhole, skip_for_quasar]
 _SIM_CFG_CONTEXT_REASON = (
     "simulator does not support tensix_unpacr with cfg_context_id=1, "
     "used by the mask/restore sequence"
-)
-_SIM_MOP_LOOP_COUNT_REASON = (
-    "simulator does not support a MOP loop count above 31, which kt_dim 256 needs"
 )
 
 
@@ -326,9 +328,8 @@ def test_sdpa_custom_mm(shape):
     _run(M, K, N, signal_granularity=1, read_transposed=False, mm_transpose=False)
 
 
-def test_sdpa_custom_mm_face_walk_exact(request):
+def test_sdpa_custom_mm_face_walk_exact():
     """kt_dim = 256 as two SrcB face walks, compared exactly against A @ B."""
-    _skip_on_simulator(request, _SIM_MOP_LOOP_COUNT_REASON)
     M, kt, ct = 8, 256, 1
     torch_a, torch_b = (t.to(torch.bfloat16) for t in face_walk_operands(M, kt, ct))
     res = _run(
@@ -540,3 +541,28 @@ def test_sdpa_custom_mm_flushes_denormal_srcb_after_keep_flag(N):
     assert (
         torch.count_nonzero(kept) == 0
     ), f"denormal SrcB rows were not flushed: max |value| {kept.abs().max().item():.3e}"
+
+
+def test_sdpa_custom_mm_after_sdpa_bcast_col_srca_srcb_reuse():
+    """Run after a kernel that leaves FPU_SFPU at Max 1; the init must reset it before math posts."""
+    try:
+        _run_sdpa_bcast_col_srca_srcb_reuse(
+            SDPA_FORMATS[0],
+            MathOperation.Elwsub,
+            MathFidelity.LoFi,
+            1,  # num_tiles: the kernel inits FPU_SFPU with Max 1
+            DestAccumulation.No,
+            False,  # cancellation
+        )
+    except pytest.skip.Exception as skip:
+        # --compile-producer stops after the first build; go on to build the second kernel.
+        if TestConfig.SKIP_JUST_FOR_COMPILE_MARKER not in str(skip):
+            raise
+    _run(
+        M=2,
+        K=64,
+        N=64,
+        signal_granularity=1,
+        read_transposed=False,
+        mm_transpose=False,
+    )
