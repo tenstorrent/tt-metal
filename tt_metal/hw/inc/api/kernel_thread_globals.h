@@ -107,7 +107,7 @@ constexpr uint32_t TENSIX_GLOBAL_SEM_VALUE_MASK = 0xFFFFu;
 constexpr uint32_t TENSIX_GLOBAL_SEM_MAX_STEP = 7;
 
 inline volatile uint32_t* tensix_global_sem(uint32_t idx) {
-    return reinterpret_cast<volatile uint32_t*>(TENSIX_GLOBAL_SEM_BASE + idx * TENSIX_GLOBAL_SEM_STRIDE);
+    return reinterpret_cast<volatile uint32_t*>(TENSIX_GLOBAL_SEM_BASE + (idx * TENSIX_GLOBAL_SEM_STRIDE));
 }
 
 // INIT sets the count and marks the semaphore initialized. POST on an uninitialized slot raises an error.
