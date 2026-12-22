@@ -4496,7 +4496,19 @@ class EltwiseBinaryGolden(FidelityMasking):
 # applied in order, of its SfpuCopyDestRow.
 # Keep in sync with COPY_DEST_ROWS_FUSER_* / COPY_DEST_ROW_FUSER_* in sfpu_operations_quasar.h.
 COPY_DEST_ROWS_FUSER_BANDS = (1, 6)
-COPY_DEST_ROW_FUSER_ROWS = ((5, 18), (9, 1))
+# Every from_row % 4 and to_row % 4 arm of copy_dest_row's SFPTRANSP path, and its same-lane-group path for
+# each of the four groups; no pair overwrites a later pair's source.
+COPY_DEST_ROW_FUSER_ROWS = (
+    (5, 18),
+    (9, 1),
+    (0, 15),
+    (3, 20),
+    (14, 29),
+    (28, 6),
+    (4, 24),
+    (10, 30),
+    (7, 27),
+)
 
 # Keep in sync with RESHUFFLE_ROWS_FUSER_MASK in sfpu_operations_quasar.h.
 RESHUFFLE_ROWS_FUSER_MASK = [

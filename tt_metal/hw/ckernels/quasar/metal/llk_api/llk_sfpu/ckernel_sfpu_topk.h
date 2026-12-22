@@ -87,6 +87,13 @@ constexpr std::uint32_t TOPK_SFPSTORE_MODE_PACK_UINT16 = 9;
 // not go through LREG0 or the lane-predicated LREG path.
 constexpr std::uint32_t TOPK_SFPCONFIG_LANE_CONFIG = 0xF;
 constexpr std::uint32_t TOPK_SFPCONFIG_FROM_IMM16 = 0x1;
+// LaneConfig bits the TopK writes: [2] ENABLE_DEST_INDEX (SFPSWAP swaps the index LREGs in lockstep) and
+// [8] EXCHANGE_SRCB_SRCC (SFPSWAP compares with reversed min/max polarity).
+constexpr std::uint32_t TOPK_LANE_CONFIG_DEST_INDEX = 0x004;
+constexpr std::uint32_t TOPK_LANE_CONFIG_EXCHANGE_SRCB_SRCC = 0x100;
+// Dest geometry of a 32-bit tile: 32 sfpi vectors, 64 SFPLOAD / SFPSTORE address units (2 per vector).
+constexpr int TOPK_VECTORS_PER_TILE = 32;
+constexpr std::uint32_t TOPK_DEST_ADDR_PER_TILE = 64;
 constexpr std::uint32_t TOPK_SETCC_NEGATIVE = 0x0;  // CC <= (src_c < 0); imm12 bit 11 = 0: as int32
 constexpr std::uint32_t TOPK_SETCC_ZERO = 0x6;      // CC <= (src_c == 0)
 constexpr std::uint32_t TOPK_SFPLOADI_UINT16 = 0x2;
@@ -116,6 +123,8 @@ inline void topk_lanes_on() { TTI_SFPENCC(0 /*imm12*/, 0 /*instr_mod1: result = 
 inline void topk_load_lreg_constant(const std::uint32_t lreg, const std::uint32_t value) {
     topk_lanes_on();
     ckernel::math::_sfpu_load_config32_(lreg, value >> 16, value & 0xFFFF);
+    // SFPCONFIG is a 2-cycle op: one SFPNOP before the next SFPU instruction, as after every SFPCONFIG in this file.
+    TTI_SFPNOP(0, 0, 0);
 }
 
 // TARGET ^= TOPK_LREG_MASK in the lanes whose word (SIGN_LREG) has a sign that matches the kept
@@ -198,7 +207,7 @@ inline void init_topk() {
     // With this bit set, SFPSWAP performs argmin/argmax: when it conditionally
     // swaps LREG[VC] <-> LREG[VD], it also swaps LREG[4 + (VC&3)] <-> LREG[4 + (VD&3)]
     // in lockstep — letting topk track input indices alongside the values being sorted.
-    TTI_SFPCONFIG(0x004 /*imm16_math*/, TOPK_SFPCONFIG_LANE_CONFIG, TOPK_SFPCONFIG_FROM_IMM16);
+    TTI_SFPCONFIG(TOPK_LANE_CONFIG_DEST_INDEX /*imm16_math*/, TOPK_SFPCONFIG_LANE_CONFIG, TOPK_SFPCONFIG_FROM_IMM16);
     // SFPCONFIG is a 2-cycle op; per Quasar errata TEN-4581 ("any 2-cycle op
     // followed by SFPSWAP") at least 1 SFPNOP must separate it from the first
     // SFPSWAP in the TopK body. Keep two NOPs to match the other SFPCONFIG
@@ -224,7 +233,7 @@ inline void init_topk_addr_mod() {
  * @note Written as an explicit clear so a preceding tracked-mode topk cannot leak the bit in.
  */
 inline void init_topk_fused() {
-    TTI_SFPCONFIG(0x000 /*imm16_math*/, TOPK_SFPCONFIG_LANE_CONFIG, TOPK_SFPCONFIG_FROM_IMM16);
+    TTI_SFPCONFIG(0 /*imm16_math: no LaneConfig bits*/, TOPK_SFPCONFIG_LANE_CONFIG, TOPK_SFPCONFIG_FROM_IMM16);
     TTI_SFPNOP(0, 0, 0);
     TTI_SFPNOP(0, 0, 0);
     topk_load_lreg_constant(TOPK_LREG_MASK, TOPK_LO16_MASK);
@@ -291,7 +300,7 @@ template <bool LARGEST>
 inline void _topk_fuse_tile_() {
     topk_load_lreg_constant(TOPK_LREG_MASK, TOPK_LO16_MASK);
     topk_sweep_start(0);
-    for (int vector = 0; vector < 64; vector++) {
+    for (int vector = 0; vector < 2 * TOPK_VECTORS_PER_TILE; vector++) {  // the slab's two value tiles
         TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, 0);                       // [bf16|0]
         TTI_SFPLOAD(p_sfpu::LREG1, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, TOPK_INDEX_DEST_OFFSET);  // index
         // -0.0 -> +0.0: (w << 1) == 0 exactly for the two zero encodings.
@@ -325,7 +334,7 @@ inline void _topk_defuse_tile_(const int num_tiles) {
         "the Quasar defuse stores the index as an integer word");
     topk_load_lreg_constant(TOPK_LREG_MASK, TOPK_LO16_MASK);
     topk_sweep_start(0);
-    const int vectors = 32 * num_tiles;
+    const int vectors = TOPK_VECTORS_PER_TILE * num_tiles;
     for (int vector = 0; vector < vectors; vector++) {
         TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, 0);  // [bf16 | idx']
         // The sign test runs on the packed word, whose bit 31 is the value's sign, so it selects the
@@ -366,7 +375,7 @@ inline void _topk_stamp_tile_rank_range_(const std::uint32_t dst_tile_index, con
     if constexpr (TAG_BITS != 16) {
         topk_load_lreg_constant(TOPK_LREG_TAG_CLEAR, ~TAG_MASK);  // a narrow field is cleared by SFPAND
     }
-    topk_sweep_start(dst_tile_index * 64);  // one 32-bit tile = 64 Dest address units
+    topk_sweep_start(dst_tile_index * TOPK_DEST_ADDR_PER_TILE);
 
     // Per-lane rank: the lane group, plus the runtime base (disjoint bits: the iota is below 32).
     TTI_SFPSHFT((-4) & 0xFFF /*imm12: shift right 4*/, TOPK_LREG_TILE_ID, p_sfpu::LREG2, TOPK_SFPSHFT_C_BY_IMM);
@@ -431,7 +440,7 @@ inline void _topk_strip_rank_tags_(const std::uint32_t dst_tile_index) {
     // Called directly (not through _llk_math_eltwise_sfpu_start_), right after the transpose that
     // wrote this tile: drain the math thread's FPU writes to Dest before the SFPU reads it.
     TTI_STALLWAIT(p_stall::STALL_SFPU, 0, 0, p_stall::MATH);
-    topk_sweep_start(dst_tile_index * 64);
+    topk_sweep_start(dst_tile_index * TOPK_DEST_ADDR_PER_TILE);
     for (int vector = 0; vector < 32; vector++) {
         TTI_SFPLOAD(p_sfpu::LREG0, p_sfpu::sfpmem::INT32, ADDR_MOD_7, 0, 0);
         TTI_SFPAND(TOPK_LREG_MASK, p_sfpu::LREG0);
@@ -729,8 +738,8 @@ template <std::uint32_t SWAP_IMM12, bool FUSED>
 inline void bitonic_topk_ph3_st4_to_1(bool sort_dir) {
     // Full-register LaneConfig writes: 0x104 = swap reversal (bit 8) + index tracking (bit 2). The
     // fused mode runs with tracking OFF and must keep it off: 0x100 / 0x000.
-    constexpr std::uint32_t lane_config_reversed = FUSED ? 0x100 : 0x104;
-    constexpr std::uint32_t lane_config_restored = FUSED ? 0x000 : 0x004;
+    constexpr std::uint32_t lane_config_restored = FUSED ? 0u : TOPK_LANE_CONFIG_DEST_INDEX;
+    constexpr std::uint32_t lane_config_reversed = lane_config_restored | TOPK_LANE_CONFIG_EXCHANGE_SRCB_SRCC;
     if (sort_dir == static_cast<bool>(SortDir::ArgMin)) {
         // Reverse the max/min behaviour of SWAP
         TTI_SFPCONFIG(lane_config_reversed, TOPK_SFPCONFIG_LANE_CONFIG, TOPK_SFPCONFIG_FROM_IMM16);
@@ -1072,7 +1081,8 @@ inline void calculate_bitonic_topk_merge(const int m_iter, const int k) {
             while (datums_compared < total_datums_to_compare) {
                 for (std::uint32_t inner_iter = 0; inner_iter < inner_iter_count; inner_iter++) {
                     // The rank-stamped mode re-stamps the words before they become keys.
-                    bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED, FUSED>(dst_offset, ld_dist);
+                    bitonic_topk_load8<is_fp32_dest_acc_en, FUSED, RANK_STAMPED, FUSED /*FLIP_KEYS*/>(
+                        dst_offset, ld_dist);
                     if constexpr (RANK_STAMPED) {
                         // Re-key both runs' value words with fresh sign-conditioned local ranks so
                         // this merge AND the rebuild after it compare distinct keys whose tie order is

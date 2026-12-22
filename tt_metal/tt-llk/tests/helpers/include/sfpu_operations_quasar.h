@@ -2017,15 +2017,23 @@ alignas(4) inline constexpr std::uint8_t RESHUFFLE_ROWS_FUSER_MASK[ckernel::sfpu
 };
 
 // Fixed band / row pairs for BinaryOp::COPY_DEST_ROWS / COPY_DEST_ROW, since the fuser cannot pass them.
-// COPY_DEST_ROWS copies band 1 to band 6 (across the face-pair boundary). COPY_DEST_ROW makes two copies in order:
-// row 5 to row 18 (another lane group and face pair), then row 9 to row 1 (the same lane group).
+// COPY_DEST_ROWS copies band 1 to band 6 (across the face-pair boundary). COPY_DEST_ROW makes the copies below in
+// order: every from_row % 4 and to_row % 4 arm of the SFPTRANSP path, and the same-lane-group path for each of the
+// four groups; no pair overwrites a later pair's source.
 // Keep in sync with COPY_DEST_ROWS_FUSER_BANDS / COPY_DEST_ROW_FUSER_ROWS in helpers/golden_generators.py.
 inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_IN_BAND   = 1;
 inline constexpr std::uint32_t COPY_DEST_ROWS_FUSER_OUT_BAND  = 6;
-inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_FROM_ROW_0 = 5;
-inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_TO_ROW_0   = 18;
-inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_FROM_ROW_1 = 9;
-inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_TO_ROW_1   = 1;
+inline constexpr std::uint32_t COPY_DEST_ROW_FUSER_ROWS[][2]  = {
+    {5, 18},
+    {9, 1},
+    {0, 15},
+    {3, 20},
+    {14, 29},
+    {28, 6},
+    {4, 24},
+    {10, 30},
+    {7, 27},
+};
 
 constexpr bool quasar_binary_op_is_max_min(ckernel::BinaryOp op)
 {
@@ -3019,28 +3027,20 @@ __attribute__((always_inline)) inline void call_binary_sfpu_operation_quasar(
     else if constexpr (OP == BinaryOp::COPY_DEST_ROW)
     {
         // Kernel ABI (in, out, unused, from_row, to_row), as copy_dest_row passes it; src1_tile is ignored.
-        SFPU_BINARY_CALL(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            copy_dest_row,
-            (APPROXIMATION_MODE, is_fp32_dest_acc_en),
-            src0_tile,
-            dst_tile,
-            dst_tile,
-            VectorMode::None,
-            COPY_DEST_ROW_FUSER_FROM_ROW_0,
-            COPY_DEST_ROW_FUSER_TO_ROW_0);
-        SFPU_BINARY_CALL(
-            DST_SYNC,
-            is_fp32_dest_acc_en,
-            copy_dest_row,
-            (APPROXIMATION_MODE, is_fp32_dest_acc_en),
-            src0_tile,
-            dst_tile,
-            dst_tile,
-            VectorMode::None,
-            COPY_DEST_ROW_FUSER_FROM_ROW_1,
-            COPY_DEST_ROW_FUSER_TO_ROW_1);
+        for (const auto& rows : COPY_DEST_ROW_FUSER_ROWS)
+        {
+            SFPU_BINARY_CALL(
+                DST_SYNC,
+                is_fp32_dest_acc_en,
+                copy_dest_row,
+                (APPROXIMATION_MODE, is_fp32_dest_acc_en),
+                src0_tile,
+                dst_tile,
+                dst_tile,
+                VectorMode::None,
+                rows[0],
+                rows[1]);
+        }
     }
     else if constexpr (OP == BinaryOp::RESHUFFLE_ROWS)
     {
