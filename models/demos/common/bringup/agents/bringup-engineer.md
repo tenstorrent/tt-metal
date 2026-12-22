@@ -240,6 +240,11 @@ You start with no memory of earlier steps. Everything you need is in the brief a
    declares itself with `ISOLATION_TEST = True` (or a tuple of its test names). If the gate says a changed function
    was not reached, make an isolation test run that path (e.g. force the path at the test's sizes, as FIX.50's
    `*_engine` tests do); never move the change out of sight of the check.
+23b. Isolation is verified no matter what (owner 2026-12-22, binding). Prompt isolation (each request's outputs, served
+   writes and acks byte for byte vs that request alone, plus a repeat) is tested on every LIVE path of a change, on the
+   shipped settings, each variant of a path (e.g. with and without the gather engine) its own case, reach proven by
+   counters. A test that cannot reach its path is replaced by one that does; a dead branch becomes a raise. Never
+   report an isolation check as not needed or unreachable instead of testing the live paths.
 24. A fork of a main op is latest main plus a thin diff (owner 2026-12-14, binding: "needs to be latest main + our changes
    clearly applicable on top, so we can mainline those ops one by one"; "it can't be two separate ops"). The fork's files are
    main's files at the branch's merged main (fork_op.py rewrite only) plus small, separable deltas; every model feature is an
