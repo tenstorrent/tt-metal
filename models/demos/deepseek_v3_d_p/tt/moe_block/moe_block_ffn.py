@@ -587,6 +587,10 @@ class TtMoEBlockFfn:
         slots were removed. The plan still uses the original capacity and every executed split is whole."""
         R = sp_tp(self.mesh.shape, self.options.sp_axis)[0]  # (SP: the token shards)
         F = int(forward_chunks) if forward_chunks is not None else (len(chunks) if chunks is not None else 1)
+        if chunks is not None and forward_metadata is not None:
+            raise ValueError("Provide either chunks or forward_metadata, not both")
+        if active_chunks is not None and not 1 <= active_chunks <= F:
+            raise ValueError(f"active_chunks={active_chunks} outside 1..{F}")
         rows = int(x.shape[-2])
         retained = F if residual_chunks is None else residual_chunks
         capacity_rows = rows
@@ -613,10 +617,9 @@ class TtMoEBlockFfn:
             else:
                 start = int(actual_start or 0)
                 span = dict(actual_start=start, actual_end=start + int(actual_isl))
-        if active_chunks is not None:
-            assert 1 <= active_chunks <= F
-            if active_chunks < F and block.chunk_aligned:
-                span["active_chunks"] = active_chunks
+        if active_chunks is not None and active_chunks < F:
+            # Even a plan that runs all rows must validate the prefix against host metadata.
+            span["active_chunks"] = active_chunks
         if retained < F:
             # The kernels have a fixed stride per split. Unaligned plans still need all splits.
             required = capacity_rows

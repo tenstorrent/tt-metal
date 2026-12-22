@@ -1157,6 +1157,78 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
         _release_blocks(mesh_device)
 
 
+def _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width):
+    """Reuse one metadata page across compact and full traces, changing ragged lengths and slots on replay."""
+    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
+
+    sp = mesh_device.shape[0]
+    rows = chunk // sp
+    x = ttnn.slice(run.x_tt, (0, 0, 0, 0), (1, 1, n * rows, run.x_tt.shape[-1]))
+    first = [(i, 0, chunk) for i in range(n)]
+    second = [(n - i, 0, chunk) for i in range(n)]
+    first[0] = (0, 0, 705)
+    second[-1] = (1, chunk, chunk + 129)
+    meta = block._meta_tensor(forward_words(first, capacity))
+
+    def compact():
+        return run.ffn(x, forward_metadata=meta, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+
+    def full():
+        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity)
+
+    def bounded():
+        return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n)
+
+    def read(out, slots):
+        return _to_host(out, mesh_device, slots * chunk, width).reshape(sp, slots, rows, width)
+
+    # A caller retaining a full activation can still give the aligned plan a static bound.
+    variants = (compact, full, bounded) if block.chunk_aligned else (compact, full)
+    traces = []
+    outputs = {}
+    try:
+        for issue in variants:
+            ttnn.deallocate(issue())
+        for issue in variants:
+            tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
+            out = issue()
+            ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
+            traces.append(tid)
+            outputs[issue] = out
+
+        for chunks in (first, second, first):
+            words = forward_words(chunks, capacity)
+            host = ttnn.from_torch(
+                torch.tensor([[[words]]], dtype=torch.int64), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT
+            )
+            ttnn.copy_host_to_device_tensor(host, meta)
+            for tid in traces:
+                ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
+            got = read(outputs[compact], n)
+            if bounded in outputs:
+                padded = read(outputs[bounded], capacity)
+                assert torch.equal(padded[:, :n], got)
+                assert not torch.count_nonzero(padded[:, n:])
+            ref = read(outputs[full], capacity)[:, :n]
+            # Grouped full packs can have a different BF16 accumulation order.
+            result = measure_accuracy(
+                ref, got, name="full vs compact replay", pcc_threshold=0.999, nrmse_threshold=0.01
+            )
+            assert result.ok, "\n".join(result.failures)
+            # An independent host record catches two traces both using the original metadata.
+            eager = run.ffn(x, chunks=chunks, forward_chunks=capacity, active_chunks=n, residual_chunks=n)
+            assert torch.equal(got, read(eager, n))
+            ttnn.deallocate(eager)
+        assert x.is_allocated()
+    finally:
+        for tid in traces:
+            ttnn.release_trace(mesh_device, tid)
+        for out in outputs.values():
+            ttnn.deallocate(out)
+        ttnn.deallocate(meta)
+        ttnn.deallocate(x)
+
+
 @_parametrize(
     [
         BlockCase("kimi_k3_1", "xy4", 8 * 2560),
@@ -1170,8 +1242,6 @@ def test_moe_block_chunk_switch(model, mesh, mesh_device, device_params):
 @pytest.mark.timeout(1200)
 def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
     """Skip empty blocks for both tails, including whole idle splits at the metadata limit."""
-    from models.demos.deepseek_v3_d_p.tt.moe_block.moe_block import forward_words
-
     chunk = 1024 if case.model == "minimax_m3" else 2560
     capacity = case.chunk // chunk
     sp = mesh_device.shape[0]
@@ -1239,24 +1309,8 @@ def test_moe_block_packed_prefix(case, mesh_device, device_params, monkeypatch):
                 assert x.is_allocated()
                 ttnn.deallocate(x)
 
-            # Capture on both sides of the split boundary with device metadata.
-            if n in (max(1, capacity // 2 - 1), capacity // 2 + 1):
-                meta = block._meta_tensor(forward_words(chunks, capacity))
-
-                def issue():
-                    return run.ffn(run.x_tt, forward_metadata=meta, forward_chunks=capacity, active_chunks=n)
-
-                ttnn.deallocate(issue())
-                tid = ttnn.begin_trace_capture(mesh_device, cq_id=0)
-                out = issue()
-                ttnn.end_trace_capture(mesh_device, tid, cq_id=0)
-                try:
-                    for _ in range(4):
-                        ttnn.execute_trace(mesh_device, tid, cq_id=0, blocking=False)
-                    assert torch.equal(host(out), y)
-                finally:
-                    ttnn.release_trace(mesh_device, tid)
-                    ttnn.deallocate(meta)
+        for n in (max(1, capacity // 2 - 1), capacity // 2 + 1):
+            _check_compact_replay(run, block, mesh_device, chunk, capacity, n, MODELS[case.model].cfg.EMB_SIZE)
     finally:
         _release_blocks(mesh_device)
 
@@ -1286,5 +1340,7 @@ def test_moe_block_packed_unaligned(case, mesh_device, device_params):
             assert torch.isfinite(value).all() and torch.equal(value, ref[:, :n])
             ttnn.deallocate(y)
             ttnn.deallocate(x)
+        for n in (1, 3):
+            _check_compact_replay(run, block, mesh_device, chunk, capacity, n, width)
     finally:
         _release_blocks(mesh_device)

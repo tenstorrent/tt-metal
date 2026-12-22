@@ -46,7 +46,9 @@ const HeadFit& plan_moe_head(
     std::optional<int64_t> l1_free = std::nullopt,
     std::optional<int64_t> cb_floor = std::nullopt);
 
-// The head's outputs (the resources' persistent tensors, rewritten every call).
+// Persistent outputs for the current split. Only the executed row blocks are valid in
+// shared_expert_output, routing_rows and dispatch_buffer. A bounded call clears route_words
+// for skipped blocks, but the other buffers can retain data from an earlier call.
 struct MoEHeadOutputs {
     Tensor shared_expert_output;  // the shared expert's reduced output: [rows / TP, H] (the owners' rows) or, with a
                                   // latent, [rows, H / TP]

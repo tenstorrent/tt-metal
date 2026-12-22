@@ -162,8 +162,10 @@ void bind_moe_head(nb::module_& mod) {
 
         Returns:
             MoEHeadOutputs: shared_expert_output, routing_rows, dispatch_buffer, route_words and the combine
-            plan (counts, regions, token_index, table, plan) - the resources' tensors, rewritten each call - and
-            row_blocks (the tail's moe_tail(row_blocks=)): the owner-order rows are in that block layout.
+            plan (counts, regions, token_index, table, plan) use persistent storage. The returned row_blocks
+            describes the layout for moe_tail, including any grouping. When active_chunks limits this split,
+            only the executed blocks of shared_expert_output, routing_rows and dispatch_buffer are valid.
+            Skipped blocks have cleared route_words and can retain old data in the other buffers.
 
         The plan, the host model and the persistent words are made on the first call and kept in the resources; a
         repeated call rewrites only the tensors' addresses (common args), nothing per chip or per core.

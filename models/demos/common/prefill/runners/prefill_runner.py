@@ -1172,7 +1172,8 @@ def _write_chunk(bufs: PerChunkBuffers, act: ttnn.Tensor, k: int, rows: int, for
     if bufs.out is None:
         shape = list(act.shape)
         kw = dict(dtype=act.dtype, layout=act.layout, device=act.device(), memory_config=ttnn.DRAM_MEMORY_CONFIG)
-        bufs.zero_chunk = ttnn.zeros(shape, **kw)
+        if _d2d_packed_chunks() == 1:
+            bufs.zero_chunk = ttnn.zeros(shape, **kw)
         shape[2] = forward_rows
         bufs.out = ttnn.zeros(shape, **kw)
     ttnn.fill_cache(bufs.out, act, batch_idx=0, update_idx=k * rows)
@@ -1191,7 +1192,8 @@ def _prefill_chunks(
 ):
     """A packed forward run one non-empty chunk at a time through prefill_chunk, chunk k as request_id + k, with
     its own media refs as chunk 0. Returns None on the last rank, else ``bufs.out``: the activation in the packed
-    layout, empty chunks as zero rows. ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
+    layout. Shortened D2D sends read only live rows. Full sends also require zeroed empty slots.
+    ``bufs.out`` is rewritten by the next forward, so the caller must not free it."""
     rows = CHUNK_SIZE // _sp
     dev = inp.device()
     last = runtime.config.is_last_rank
@@ -1219,9 +1221,10 @@ def _prefill_chunks(
         ttnn.deallocate(inp)
     if last:
         return None
-    for k in range(len(real), bufs.written):
-        ttnn.fill_cache(bufs.out, bufs.zero_chunk, batch_idx=0, update_idx=k * rows)
-    bufs.written = len(real)
+    if bufs.zero_chunk is not None:
+        for k in range(len(real), bufs.written):
+            ttnn.fill_cache(bufs.out, bufs.zero_chunk, batch_idx=0, update_idx=k * rows)
+        bufs.written = len(real)
     return bufs.out
 
 

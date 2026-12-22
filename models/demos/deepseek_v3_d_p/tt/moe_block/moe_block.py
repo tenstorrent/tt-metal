@@ -245,9 +245,9 @@ class MoEBlock:
         {num_chunks, 0} + F records - tt-d-gen's PrefillBatchMetadata as the device holds it), read on device every
         call; or chunks = the forward's PrefillChunks (anything with slot_id / actual_start / actual_end, or
         (slot, start, end) tuples; empty ones at the tail), written to the block's persistent words (eager only).
-        An explicit active_chunks selects the chunk-aligned loop and limits it to that prefix in the head and
-        tail. With device metadata every chunk after the prefix must be empty on every replay. Without a bound,
-        device metadata runs the entire pack. Eager host chunks supply the bound automatically."""
+        An explicit active_chunks bounds the live prefix. Chunk-aligned plans limit the head and tail to it,
+        while unaligned plans execute every row. With device metadata the suffix must be empty on every replay.
+        Without a bound, device metadata runs the entire pack. Eager host chunks supply the bound automatically."""
         with _zone("MoEBlock forward"):
             return self._call(x, weights, actual_start, actual_end, metadata, chunks, active_chunks)
 
@@ -255,9 +255,10 @@ class MoEBlock:
         span = self._span(actual_start, actual_end, metadata, chunks, active_chunks)
         if active_chunks is not None:
             # One static prefix per trace or eager launch, with full-size metadata and strides.
-            assert self.chunk_aligned and "metadata" in span
-            assert 1 <= active_chunks <= self.row_blocks * self.splits
-            span["active_chunks"] = active_chunks
+            if "metadata" not in span or not 1 <= active_chunks <= self.resources.config.forward_chunks:
+                raise ValueError("MoEBlock: active_chunks requires packed metadata and a valid prefix")
+            if self.chunk_aligned:
+                span["active_chunks"] = active_chunks
         if self.pad_rows:  # (padding rows: each chip's rows padded up to whole 32 x TP rows; their output dropped)
             if not span:
                 if self.full_words is None:  # (made at the first call: eager - a trace captures them as they are)
@@ -286,8 +287,8 @@ class MoEBlock:
         assert sum(given) <= 1, "MoEBlock: actual_start / actual_end, metadata or chunks - one of them"
         if chunks is not None:
             words = forward_words(chunks, F)
-            if active_chunks is not None:
-                assert F > 1 and words[0] <= active_chunks <= F, "MoEBlock: active prefix must cover every live chunk"
+            if active_chunks is not None and (F <= 1 or words[0] > active_chunks):
+                raise ValueError("MoEBlock: active prefix must cover every live chunk")
             if self.meta_words is None:
                 self.meta_words = self._meta_tensor(words)
             else:
@@ -341,18 +342,22 @@ class MoEBlock:
         force_aligned = span.get("active_chunks") == capacity
         unbounded = span.copy()
         unbounded.pop("active_chunks", None)
+
+        def split_span(j):
+            live = min(self.row_blocks, active - j * self.row_blocks)
+            if force_aligned or live < self.row_blocks:
+                return dict(unbounded, active_chunks=live)
+            return unbounded
+
+        if rows == r:
+            # Never free an identity slice of the caller's input.
+            return self._forward(x, weights, split_span(0))
+
         outs = []
         for j in range(live_splits):
-            live = min(self.row_blocks, active - j * self.row_blocks)
-            local_span = unbounded
-            if force_aligned or live < self.row_blocks:
-                local_span = dict(unbounded, active_chunks=live)
-            if rows == r:
-                # Already one complete split. Never free an identity slice of the caller's input.
-                return self._forward(x, weights, local_span, split=j)
             xj = ttnn.slice(x, [0, 0, j * r, 0], [1, 1, (j + 1) * r, width], [1, 1, 1, 1],
                             memory_config=ttnn.DRAM_MEMORY_CONFIG)  # fmt: skip
-            outs.append(self._forward(xj, weights, local_span, split=j))
+            outs.append(self._forward(xj, weights, split_span(j), split=j))
             ttnn.deallocate(xj)
         if len(outs) == 1:
             y = outs[0]
