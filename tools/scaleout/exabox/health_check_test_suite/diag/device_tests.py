@@ -125,11 +125,8 @@ PYTESTS = {
     # repo-wide 300 s pytest-timeout while still bounding a wedged standalone run.
     "fabric_all_gather_matmul_galaxy": {
         "ip": "eth",
-        "target": "tests/ttnn/unit_tests/operations/ccl/blackhole_CI/galaxy/galaxy_nightly/"
-        "test_all_gather_minimal_matmul_fabric2d_bh.py",
+        "target": "tools/scaleout/exabox/health_check_test_suite/galaxy/test_fabric_all_gather_matmul.py",
         "args": [
-            "-k",
-            "SP8xTP4-mesh and ((linear_tp and kda_input_projection) or linear_sp)",
             "-s",
             "--timeout",
             "1200",

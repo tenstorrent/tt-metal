@@ -280,14 +280,14 @@ The ETH status read (below) also runs after each pre-test reset on `daily`,
 
 `weekly` and `full` also run `fabric_all_gather_matmul_galaxy`, the repo's
 existing fused all-gather + matmul test on the (8, 4) mesh, once along each axis
-(`test_all_gather_minimal_matmul_fabric2d_linear_tp[kda_input_projection-SP8xTP4-mesh]`
-and `test_all_gather_minimal_matmul_fabric2d_linear_sp[SP8xTP4-mesh]`), via the
+(`galaxy/test_fabric_all_gather_matmul.py`: the `linear_tp` kda_input_projection
+and `linear_sp` cases of `test_all_gather_minimal_matmul_fabric2d_bh.py`), via the
 repo venv's pytest (`./create_venv.sh`): the Ethernet links carry all-gather
 traffic while the Tensix cores run matmuls, so a link that only fails with the
 chips drawing power shows up here, not in the link-only tests. Only the plain 2D
 mesh fabric cases run, so it needs the standard mesh links and no wrap-around
 cables: on torus-cabled units set `TT_MESH_GRAPH_DESC_PATH` to the matching
-descriptor or fabric mesh mapping fails. The torus cases in the same file are
+descriptor or fabric mesh mapping fails. The torus cases in the ccl file are
 left out, since fabric init stops on a box whose cabling does not match the
 torus. `--timeout 1200` overrides the repo-wide 300 s pytest-timeout while still
 bounding a wedged run in standalone invocations, and a zero-collected run is
