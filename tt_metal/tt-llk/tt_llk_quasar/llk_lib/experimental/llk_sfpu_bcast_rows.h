@@ -105,7 +105,8 @@ inline void record_face()
  * @brief Sets the SFPU thread up to broadcast rows of an L1 buffer into Dest tiles.
  *
  * Programs unpacker 2 to bring single rows of 16 datums of the buffer into SrcS, the thread's address modifiers and
- * its replay buffer (the stores of a Dest face), and takes the SFPU's conditional execution off.
+ * its replay buffer (the stores of a Dest face), and makes every SFPU lane take part, with the conditional execution
+ * enabled as the firmware leaves it.
  *
  * @param format: The buffer's data format in L1 and the Dest register's format. Float16_b only.
  * @param l1_base_addr_16B: The buffer's address in L1, in units of 16 bytes. The rows that
@@ -136,9 +137,11 @@ inline void _llk_sfpu_bcast_rows_init_(const DataFormat format, const std::uint3
     TTI_SET_SRC_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_S, 0 /*Value*/);
     TTI_SET_DST_TILE_FACE_ROW_IDX(ckernel::p_set_inc_sel::TILE_FACE_ROW_SEL, ckernel::p_unpacr::UNP_S, 0 /*Value*/);
 
-    // The SFPU: every lane takes part in every instruction.
+    // The SFPU: every lane takes part in every instruction. The conditional execution stays enabled, with every lane's
+    // result set, as the firmware sets it once at start-up: a later program on the core predicates its SFPU lanes on
+    // it (v_if).
     ckernel::math::_init_sfpu_config_reg_();
-    TTI_SFPENCC(0 /*imm12_math*/, 10 /*instr_mod1*/);
+    TTI_SFPENCC(3 /*imm12_math*/, 10 /*instr_mod1*/);
 
     ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 0}}.set(detail::store_addr_mod);
     ckernel::addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = ckernel::trisc::FACE_R_DIM}}.set(detail::next_face_addr_mod);
