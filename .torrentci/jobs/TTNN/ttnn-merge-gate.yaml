@@ -14,6 +14,7 @@ jobs:
     timeout: 25m
     temporary-direct-egress: "#2835"
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -27,11 +28,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -39,12 +40,17 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -70,6 +76,7 @@ jobs:
     timeout: 25m
     temporary-direct-egress: "#2835"
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -83,11 +90,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -95,12 +102,17 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -123,9 +135,10 @@ jobs:
     description: "Run the Merge Gate ttnn moreh ops on one n150 against the Release wheel"
     # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 20m
+    timeout: 21m
     temporary-direct-egress: "#2835"
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -139,11 +152,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -151,12 +164,17 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -166,8 +184,8 @@ jobs:
             - uv pip install /tmp/wheelhouse/*.whl
       - id: test
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 10m
+        # Hang guard: 1.5x the cold-ccache run (measured 7.2 min), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 11m
         shell:
           run:
             - pytest --timeout 60 -xv -m merge_gate tests/ttnn/unit_tests/operations/moreh
@@ -176,9 +194,10 @@ jobs:
     description: "Run the Merge Gate ttnn moreh ops on one p150b against the Release wheel"
     # The test step's limit plus a few minutes for the rest of the job. Image
     # pull and artifact restore happen before this clock starts.
-    timeout: 20m
+    timeout: 21m
     temporary-direct-egress: "#2835"
     needs: [release-build]
+    compiler-cache: ccache
     runs-on:
       kubernetes:
         os: linux
@@ -192,11 +211,11 @@ jobs:
         resources:
           requests:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 50Gi
           limits:
             cpu: '8'
-            memory: 32Gi
+            memory: 16Gi
             ephemeral-storage: 60Gi
     artifacts:
       restore:
@@ -204,12 +223,17 @@ jobs:
           name: ttnn-dist-inplace-cp310-Release
           path: wheelhouse.tar
     env:
-      - name: LOGURU_LEVEL
-        value: INFO
-      - name: TT_LOGGER_LEVEL
-        value: warn
-      - name: PYTHONPATH
-        value: /workspace
+      # Kernel JIT compiles go through ccache; a stable HOME outside CCACHE_BASEDIR keeps their compile lines identical every attempt.
+      TT_METAL_CCACHE_KERNEL_SUPPORT: '1'
+      CCACHE_COMPILERCHECK: content
+      CCACHE_NOHASHDIR: 'true'
+      CCACHE_COMPRESS: 'true'
+      CCACHE_COMPRESSLEVEL: '3'
+      CCACHE_BASEDIR: /workspace
+      TORRENTCI_RUNNER_STEP_HOME: stable
+      LOGURU_LEVEL: INFO
+      TT_LOGGER_LEVEL: warn
+      PYTHONPATH: /workspace
     steps:
       - id: install-wheel
         kind: shell
@@ -219,8 +243,8 @@ jobs:
             - uv pip install /tmp/wheelhouse/*.whl
       - id: test
         kind: shell
-        # Same limit as GitHub's leg, so a test over budget fails in both.
-        timeout: 10m
+        # Hang guard: 1.5x the cold-ccache run (measured 7.2 min on n150), not a budget; a cache miss must slow the step, not fail it.
+        timeout: 11m
         shell:
           run:
             - pytest --timeout 60 -xv -m merge_gate tests/ttnn/unit_tests/operations/moreh

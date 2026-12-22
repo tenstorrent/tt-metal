@@ -29,9 +29,9 @@ from tracy import signpost
 from tracy.common import clear_profiler_runtime_artifacts
 from tracy.process_model_log import get_latest_ops_log_filename, get_samples_per_s, run_device_profiler
 from tt_py_test_utils_common.perf.device_perf_utils import check_device_perf, prep_device_perf_report
+from tt_py_test_utils_common.utility_functions import is_blackhole
 
 import ttnn
-from models.common.utility_functions import is_blackhole
 from models.demos.deepseek_v3_d_p.utils.smbus_telemetry import get_board_type
 from tests.ttnn.unit_tests.operations.transformers.gdn_decode_test_utils import SHAPES, make_inputs
 

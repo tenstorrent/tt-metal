@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: © 2025 Tenstorrent AI ULC
 # SPDX-License-Identifier: Apache-2.0
 
+import contextlib
 import glob
 import json
 import os
@@ -8,6 +9,7 @@ import re
 import secrets
 import shlex
 import shutil
+import stat
 import struct
 import subprocess
 import tempfile
@@ -35,6 +37,7 @@ from ttexalens.tt_exalens_lib import (
 
 from . import device as device_module
 from . import golden_generators as golden_generators_module
+from . import toolchain
 from .chip_architecture import (
     ChipArchitecture,
     get_chip_architecture,
@@ -73,6 +76,15 @@ from .golden_generators import (
     dummy_golden_generator,
     get_golden_proxied,
 )
+from .harness_files import (
+    BUNDLED_HELPERS_INCLUDE,
+    BUNDLED_TOOLS_INCLUDE,
+    build_helpers_tree,
+    bundled_include_ids,
+    harness_files_root,
+    harness_is_installed,
+    helpers_tree_digest,
+)
 from .llk_params import (
     DestAccumulation,
     L1Accumulation,
@@ -93,6 +105,9 @@ from .test_variant_parameters import (
 from .utils import create_directories, run_shell_command
 
 TEMP_DIR = Path(tempfile.gettempdir())
+
+# Mode of the per-user build root: readable by its owner only.
+PRIVATE_DIR_MODE = 0o700
 
 
 class ProfilerBuild(Enum):
@@ -174,8 +189,9 @@ class TestConfig:
 
     # Artefact directories. Prefer GHA RUNNER_TEMP (disk) over the system temp
     # directory (often tmpfs) so compile artefacts do not accumulate in RAM and
-    # OOM the runner (exit 137).
-    DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = TEMP_DIR / "tt-llk-build"
+    # OOM the runner (exit 137). Outside CI the temp directory is shared by every
+    # user, so the default root is per user.
+    DEFAULT_ARTEFACTS_PATH: ClassVar[Path] = TEMP_DIR / f"tt-llk-build-{os.getuid()}"
     ARTEFACTS_DIR: ClassVar[Path]
     SHARED_DIR: ClassVar[str]
     SHARED_OBJ_DIR: ClassVar[str]
@@ -188,6 +204,8 @@ class TestConfig:
     # Sources directories
     LLK_ROOT: ClassVar[Path]
     TESTS_WORKING_DIR: ClassVar[Path]
+    # Root of the SFPI toolchain (compiler/, include/); see helpers/toolchain.py for where it is looked for.
+    SFPI_ROOT: ClassVar[Path]
     TOOL_PATH: ClassVar[Path]
 
     HELPERS: ClassVar[Path]
@@ -214,6 +232,8 @@ class TestConfig:
     # Extra -I dirs for #include <foo.cpp> (tests/helpers/src style).
     EXTRA_SRC_INCLUDE_PREPEND: ClassVar[List[str]] = []
     EXTRA_SRC_INCLUDE_APPEND: ClassVar[List[str]] = []
+    # ``<tree>/ld`` of the trees from add_helpers_tree(), first wins; see linker_script().
+    EXTRA_LINKER_SCRIPT_DIRS: ClassVar[List[Path]] = []
     # Truncated sha256 in _safe_artefact_key — on-disk name only, not a variant id.
     ARTEFACT_KEY_HASH_CHARS: ClassVar[int] = 12
     WITH_COVERAGE: ClassVar[bool] = False
@@ -236,6 +256,8 @@ class TestConfig:
     # --check-variant-collapse: hash every variant, build nothing, and keep the ids the
     # current test produced so the plugin can compare them across its compile group.
     HASH_ONLY: ClassVar[bool] = False
+    # The SFPI header flag as every variant id spells it (sfpi_include_flag()).
+    SFPI_INCLUDE_ID: ClassVar[str] = "-Isfpi/include"
     HASHED_VARIANT_IDS: ClassVar[list[str]] = []
     # The current test's runtime() axes, set per test by the plugin; empty when it has none.
     CURRENT_RUNTIME_AXES: ClassVar[tuple[str, ...]] = ()
@@ -516,11 +538,32 @@ class TestConfig:
         elif runner_temp:
             root = Path(runner_temp) / "tt-llk-build"
         else:
-            root = TestConfig.DEFAULT_ARTEFACTS_PATH
+            root = TestConfig.private_build_root(TestConfig.DEFAULT_ARTEFACTS_PATH)
         # A gathering build compiles every kernel and the shared firmware differently, and the
         # artefact cache is keyed by variant, not by compile options: keep it in its own tree.
         if TestConfig.gathering_build():
             root = root / "gathering"
+        return root
+
+    @staticmethod
+    def private_build_root(root: Path) -> Path:
+        """Create *root* readable by this user only, and refuse one someone else owns.
+
+        Its name is fixed, so in a shared temp directory another user, or a symlink, could hold it first,
+        and a done marker in it would then make this session load objects it did not build.
+        """
+        refused = RuntimeError(
+            f"{root} is not a directory owned by this user; set TMPDIR or RUNNER_TEMP to a private directory."
+        )
+        try:
+            root.mkdir(mode=PRIVATE_DIR_MODE, parents=True, exist_ok=True)
+        except FileExistsError as error:  # a file, or a dangling symlink
+            raise refused from error
+        info = root.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+            raise refused
+        if stat.S_IMODE(info.st_mode) != PRIVATE_DIR_MODE:
+            root.chmod(PRIVATE_DIR_MODE)
         return root
 
     @staticmethod
@@ -546,11 +589,14 @@ class TestConfig:
 
         TestConfig.LLK_ROOT = sources_path
         TestConfig.TESTS_WORKING_DIR = TestConfig.LLK_ROOT / "tests"
-        TestConfig.TOOL_PATH = TestConfig.LLK_ROOT / "tests/sfpi/compiler/bin"
+        # None found is not an error here: a session that never compiles needs no toolchain (require_toolchain()).
+        TestConfig.SFPI_ROOT = toolchain.session_sfpi_root(TestConfig.LLK_ROOT)
+        TestConfig.TOOL_PATH = TestConfig.SFPI_ROOT / "compiler/bin"
 
-        TestConfig.HELPERS = TestConfig.TESTS_WORKING_DIR / "helpers"
-        TestConfig.RISCV_SOURCES = TestConfig.TESTS_WORKING_DIR / "helpers/src"
-        TestConfig.LINKER_SCRIPTS = TestConfig.TESTS_WORKING_DIR / "helpers/ld"
+        # LLK_HOME's from a checkout, the wheel's own when installed (build_helpers_tree).
+        TestConfig.HELPERS = build_helpers_tree(TestConfig.LLK_ROOT)
+        TestConfig.RISCV_SOURCES = TestConfig.HELPERS / "src"
+        TestConfig.LINKER_SCRIPTS = TestConfig.HELPERS / "ld"
 
         # Toolchain paths
         TestConfig.GXX = str((TestConfig.TOOL_PATH / "riscv-tt-elf-g++").absolute())
@@ -568,8 +614,9 @@ class TestConfig:
             (TestConfig.TOOL_PATH / "riscv-tt-elf-gcov-tool").absolute()
         )
 
-        # A Quasar IP variant compiles the shared objects differently, so it gets its own directory.
-        variant_suffix = TestConfig._quasar_variant_suffix()
+        # Each architecture, and a Quasar IP variant, compiles the shared objects differently, so each
+        # gets its own directory: two sessions on different architectures share one build root.
+        variant_suffix = f"-{TestConfig.CHIP_ARCH}{TestConfig._quasar_variant_suffix()}"
         TestConfig.SHARED_DIR = (
             TestConfig.ARTEFACTS_DIR
             / f"shared{variant_suffix}{TestConfig._perf_counters_suffix()}"
@@ -630,6 +677,10 @@ class TestConfig:
         if TestConfig._BUILD_DIRS_CREATED:
             return
 
+        # setup_mode may have deleted the default root: recreate it 0700 and owner-checked here,
+        # since the plain makedirs in create_directories would use umask permissions.
+        if TestConfig.ARTEFACTS_DIR.is_relative_to(TestConfig.DEFAULT_ARTEFACTS_PATH):
+            TestConfig.private_build_root(TestConfig.DEFAULT_ARTEFACTS_PATH)
         create_directories(
             [
                 TestConfig.ARTEFACTS_DIR,  # Parent first
@@ -706,7 +757,8 @@ class TestConfig:
 
         if detailed_artefacts:
             TestConfig.OPTIONS_ALL += (
-                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v "
+                # disable address error as -save-temps macro expansion makes it trigger
+                "-save-temps=obj -fdump-tree-all -fdump-rtl-all -v -Wno-error=address"
             )
 
         TestConfig.OPTIONS_LINK = (
@@ -714,9 +766,9 @@ class TestConfig:
             "-Wl,-z,max-page-size=16 -Wl,-z,common-page-size=16 -Wl,--trace "
         )
         # LLK_ASSERT uses ebreak under ENV_LLK_INFRA (see common/llk_assert.h). Match Hal tensix cflags
-        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-whbhebreak avoids 8 NOPs after ebreak.
+        # (wh_hal.cpp / bh_hal.cpp): -mno-tt-fix-ebreak avoids 8 NOPs after ebreak.
         no_wh_ebreak_fixup = (
-            "-mno-tt-fix-whbhebreak "
+            "-mno-tt-fix-ebreak "
             if TestConfig.CHIP_ARCH
             in (ChipArchitecture.WORMHOLE, ChipArchitecture.BLACKHOLE)
             else ""
@@ -739,9 +791,14 @@ class TestConfig:
             f"-DTENSIX_FIRMWARE -DENV_LLK_INFRA -DKERNEL_BUILD {llk_assert_define}{TestConfig.ARCH_DEFINE} "
             f"{'-DSPEED_OF_LIGHT' if TestConfig.SPEED_OF_LIGHT else ''}"
         )
+        # An installed harness compiles its own helper headers, not LLK_HOME's copy, and falls back to its perf
+        # counter headers when LLK_HOME has none.
+        harness = harness_files_root()
+        installed = harness_is_installed()
         TestConfig.INCLUDES = (
-            [
-                "-Isfpi/include",
+            [f"-I{harness / BUNDLED_HELPERS_INCLUDE}"] * installed
+            + [
+                TestConfig.sfpi_include_flag(),
                 # Relative to tests/ (compile cwd), not pytest's cwd.
                 *[
                     f"-I{p}"
@@ -761,6 +818,7 @@ class TestConfig:
                 # TODO: remove this after kernels get moved into Metal experimental (#52837)
                 "-I../../../ttnn/cpp/ttnn/operations/experimental",
             ]
+            + [f"-I{harness / BUNDLED_TOOLS_INCLUDE}"] * installed
         )
         TestConfig._apply_extra_includes()
 
@@ -971,20 +1029,39 @@ class TestConfig:
 
     @staticmethod
     def add_helpers_tree(*trees, prepend: bool = True) -> None:
-        """Add a ``tests/helpers``-layout tree: ``<tree>/include`` + ``<tree>/src``.
+        """Add a ``tests/helpers``-layout tree: ``<tree>/include`` + ``<tree>/src`` + ``<tree>/ld``.
 
         Shorthand for ``add_include_dirs(<tree>/include)`` plus
-        ``add_src_include_dirs(<tree>/src)``. For one variant only, pass
-        ``helpers_trees=[...]`` to the constructor.
+        ``add_src_include_dirs(<tree>/src)``; with ``prepend`` (the default) a
+        linker script the tree has under ``ld/`` also replaces the harness's of
+        that name. For one variant only, pass ``helpers_trees=[...]`` to the
+        constructor (headers and sources only).
         """
         includes = []
         sources = []
+        linker_scripts = []
         for tree in trees:
             tree = Path(tree)
             includes.append(tree / "include")
             sources.append(tree / "src")
+            # Absolute, as _as_include_flags makes the other two: the link runs in $LLK_HOME/tests.
+            linker_scripts.append((tree / "ld").expanduser().resolve())
         TestConfig.add_include_dirs(*includes, prepend=prepend)
         TestConfig.add_src_include_dirs(*sources, prepend=prepend)
+        if prepend:
+            TestConfig.EXTRA_LINKER_SCRIPT_DIRS = linker_scripts + [
+                directory
+                for directory in TestConfig.EXTRA_LINKER_SCRIPT_DIRS
+                if directory not in linker_scripts
+            ]
+
+    @staticmethod
+    def linker_script(name: str) -> Path:
+        """``name`` from the first add_helpers_tree() tree that has it under ``ld/``, else the harness's own."""
+        for directory in TestConfig.EXTRA_LINKER_SCRIPT_DIRS:
+            if (directory / name).is_file():
+                return directory / name
+        return TestConfig.LINKER_SCRIPTS / name
 
     @staticmethod
     def setup_build(
@@ -1004,6 +1081,75 @@ class TestConfig:
             if TestConfig.CHIP_ARCH == ChipArchitecture.QUASAR
             else (MailboxesCoverage if with_coverage else Mailboxes)
         )
+
+    @staticmethod
+    def sfpi_include_flag() -> str:
+        """``-I`` of the SFPI headers, relative to the compile directory for the in-tree toolchain.
+
+        A variant id is hashed with ``SFPI_INCLUDE_ID`` in its place wherever the
+        toolchain is, so a consumer finds a producer's ELFs with another
+        toolchain root, or with none.
+        """
+        if TestConfig.SFPI_ROOT == toolchain.in_tree_sfpi_root(TestConfig.LLK_ROOT):
+            return TestConfig.SFPI_INCLUDE_ID
+        return f"-I{TestConfig.SFPI_ROOT}/include"
+
+    @staticmethod
+    def require_toolchain() -> None:
+        """Fail when there is no SFPI compiler the harness builds with; called where compiling starts."""
+        if not Path(TestConfig.GXX).is_file():
+            raise RuntimeError(toolchain.missing_sfpi_message(TestConfig.LLK_ROOT))
+        toolchain.usable_sfpi_version(TestConfig.SFPI_ROOT)
+
+    @staticmethod
+    def check_toolchain() -> None:
+        """Once per session, on the controller: check the SFPI release, and report one that
+        differs from the ``LLK_HOME`` pin or from the release the consumed ELFs were built with.
+        """
+        # A hash-only session compiles nothing and keeps the tree it inspects, sfpi.version included.
+        if TestConfig.HASH_ONLY or not Path(TestConfig.GXX).is_file():
+            return
+        try:
+            toolchain.usable_sfpi_version(TestConfig.SFPI_ROOT)
+        except RuntimeError as error:
+            if TestConfig.BUILD_MODE == BuildMode.PRODUCE:
+                raise
+            toolchain.report_unusable_sfpi(error)
+            return
+        version = toolchain.check_sfpi(TestConfig.SFPI_ROOT, TestConfig.LLK_ROOT)
+        logger.info("SFPI {} at {}", version, TestConfig.SFPI_ROOT)
+        built_with = TestConfig.ARTEFACTS_DIR / "sfpi.version"
+        if TestConfig.BUILD_MODE != BuildMode.CONSUME:
+            built_with.write_text(f"{version}\n")
+        elif built_with.is_file():
+            built_version = built_with.read_text().strip()
+            if built_version != str(version):
+                toolchain.report_sfpi_drift(
+                    f"The ELFs in {TestConfig.ARTEFACTS_DIR} were built with SFPI {built_version}, "
+                    f"not with the installed {version}; run the compile producer again to rebuild them."
+                )
+
+    @staticmethod
+    def check_harness_build() -> None:
+        """Once per session, on the controller: a producer records the helper tree it builds with, and a
+        consumer reports ELFs built with another one.
+
+        Variant ids do not cover the firmware sources or the linker scripts, and ``brisc.elf`` has
+        no id, so a consumer with another harness build would otherwise run the producer's ELFs unnoticed.
+        """
+        if TestConfig.HASH_ONLY:
+            return
+        built_with = TestConfig.ARTEFACTS_DIR / "harness-helpers.sha256"
+        digest = helpers_tree_digest(TestConfig.HELPERS)
+        if TestConfig.BUILD_MODE != BuildMode.CONSUME:
+            built_with.write_text(f"{digest}\n")
+        elif built_with.is_file() and built_with.read_text().strip() != digest:
+            logger.warning(
+                "The ELFs in {} were built with another harness: its helper tree (firmware sources, linker "
+                "scripts, headers) differs from {}; run the compile producer again to rebuild them.",
+                TestConfig.ARTEFACTS_DIR,
+                TestConfig.HELPERS,
+            )
 
     @staticmethod
     def setup_mode(
@@ -1501,6 +1647,14 @@ class TestConfig:
         header_prepend, header_append = TestConfig._extra_header_include_flag_lists(
             header_tokens
         )
+        # Where the toolchain is installed differs between hosts and is not what it is (sfpi.version records
+        # that), so the id takes one spelling for its headers: the in-tree one, which keeps those ids.
+        # The same goes for where the harness is installed: its own headers are named by their contents.
+        stable_ids = {
+            TestConfig.sfpi_include_flag(): TestConfig.SFPI_INCLUDE_ID,
+            **bundled_include_ids(),
+        }
+        header_tokens = [stable_ids.get(token, token) for token in header_tokens]
         src_include_prepend, src_include_append = self._extra_src_include_flag_lists()
         search_dirs = [
             "<<headers>>",
@@ -1514,6 +1668,13 @@ class TestConfig:
             "<<src-append>>",
             *src_include_append,
         ]
+        # Which linker scripts a variant links with. Fenced only when a tree is registered, so the ids of
+        # every variant that has none stay as they were.
+        if TestConfig.EXTRA_LINKER_SCRIPT_DIRS:
+            search_dirs += [
+                "<<linker-scripts>>",
+                *map(str, TestConfig.EXTRA_LINKER_SCRIPT_DIRS),
+            ]
 
         # Process-wide build switches live outside ``self.__dict__``, and CONSUME
         # mode never rebuilds an ELF, so ``variant_id`` must key them explicitly.
@@ -1582,8 +1743,8 @@ class TestConfig:
                 NON_COVERAGE_OPTIONS_COMPILE,
             )
 
-        MEMORY_LAYOUT_LD_SCRIPT = (
-            f"{TestConfig.LINKER_SCRIPTS}/memory.{TestConfig.ARCH.value}.ld"
+        MEMORY_LAYOUT_LD_SCRIPT = str(
+            TestConfig.linker_script(f"memory.{TestConfig.ARCH.value}.ld")
         )
         include_flags = " ".join(shlex.quote(flag) for flag in include_tokens)
         OPTIONS_COMPILE = f"{include_flags} {TestConfig.INITIAL_OPTIONS_COMPILE} "
@@ -1604,8 +1765,8 @@ class TestConfig:
             OPTIONS_COMPILE += (
                 "-fprofile-arcs -ftest-coverage -fprofile-info-section -DCOVERAGE "
             )
-            MEMORY_LAYOUT_LD_SCRIPT = (
-                f"{TestConfig.LINKER_SCRIPTS}/memory.{TestConfig.ARCH.value}.debug.ld"
+            MEMORY_LAYOUT_LD_SCRIPT = str(
+                TestConfig.linker_script(f"memory.{TestConfig.ARCH.value}.debug.ld")
             )
 
         if self.profiler_build == ProfilerBuild.Yes:
@@ -1643,7 +1804,7 @@ class TestConfig:
 
         shared_obj_dir = TestConfig.SHARED_OBJ_DIR
         shared_elf_dir = TestConfig.SHARED_ELF_DIR
-        lock_file = TEMP_DIR / "tt-llk-build-shared.lock"
+        lock_file = shared_obj_dir.parent / "build.lock"
 
         done_marker = shared_obj_dir / ".shared_complete"
 
@@ -1697,8 +1858,8 @@ class TestConfig:
                     perf_cnt_flag,
                     [
                         f"-T{local_memory_layout_ld}",
-                        f'-T{TestConfig.LINKER_SCRIPTS / "brisc.ld"}',
-                        f'-T{TestConfig.LINKER_SCRIPTS / "sections.ld"}',
+                        f'-T{TestConfig.linker_script("brisc.ld")}',
+                        f'-T{TestConfig.linker_script("sections.ld")}',
                         "-o",
                         shared_elf_dir / "brisc.elf",
                         TestConfig.RISCV_SOURCES / "brisc.cpp",
@@ -1937,7 +2098,17 @@ class TestConfig:
     def _compile_kernel_part(self, name, compile_command, source):
         cache = os.environ.get("LLK_OBJ_CACHE")
         if not cache:
-            run_shell_command(compile_command, TestConfig.TESTS_WORKING_DIR, source)
+            if os.environ.get("LLK_TRISC_REUSE", "1") not in ("0", "1", "check"):
+                raise ValueError("LLK_TRISC_REUSE must be 0, 1 or check")
+            if (
+                TestConfig.BUILD_MODE in (BuildMode.PRODUCE, BuildMode.DEFAULT)
+                and self.coverage_build == CoverageBuild.No
+                and "-save-temps=obj" not in TestConfig.OPTIONS_ALL
+                and os.environ.get("LLK_TRISC_REUSE") != "0"
+            ):
+                self._compile_kernel_part_once(compile_command, source)
+            else:
+                run_shell_command(compile_command, TestConfig.TESTS_WORKING_DIR, source)
             return
         head = compile_command[: compile_command.index("-x")]
         root = str(TestConfig.ARTEFACTS_DIR)
@@ -1964,6 +2135,175 @@ class TestConfig:
             TestConfig.TESTS_WORKING_DIR,
         )
 
+    @staticmethod
+    def _declared_name(statement):
+        match = re.fullmatch(
+            r"\s*(?:(?:static|inline)\s+)*constexpr\s+[\w:]+(?:\s*<[\w:\s,<>]*>)?"
+            r"[\s*&]+(\w+)\s*(=.*|\{.*\})\s*;\s*",
+            statement,
+            re.S,
+        )
+        if not match or re.search(
+            r"\b(?:struct|class|union|enum|operator)\b|//|/\*|\*/|%:|[\"'\\#]",
+            statement,
+        ):
+            return None
+        depth, value = 0, match[2]
+        for i, char in enumerate(value):
+            depth += (char in "([{") - (char in ")]}")
+            if depth < 0 or depth == 0 and char in ",;":
+                return None
+            if depth == 0 and value[0] == "{" and i < len(value) - 1:
+                return None
+        return match[1] if depth == 0 else None
+
+    def _compile_kernel_part_once(self, compile_command, source):
+        """Compile a TRISC, or copy an identical ELF another variant already built.
+
+        A build.h statement that is exactly one constexpr declaration cannot change the
+        preprocessed unit, so it changes the ELF only if the TRISC reaches its name. The key
+        is the command, the source, the files the compile reads, every other build.h
+        statement in order, and the constexpr statements whose names the TRISC reaches.
+        Reached names come from the `-E -dD` unit outside build.h, followed through macros.
+        Anything the split cannot attribute to one name stays in the key. A failed `-E`
+        falls back to a plain compile.
+
+        Headers reached through `-I` are not in the key. This is safe only because the
+        artefacts directory is cleared at session start. A copied ELF keeps the debug info
+        of the variant that built it, so with `-g` its bytes depend on build order. A
+        build.h error in a constant no TRISC reaches is not reported. Set
+        LLK_TRISC_REUSE=0 to compile every variant, or LLK_TRISC_REUSE=check to compile
+        every variant and fail when its stripped ELF differs from the one reuse gives.
+        """
+        variant_dir = TestConfig.ARTEFACTS_DIR / self.test_name / self.variant_id
+        command = [
+            compile_command[0],
+            f"-ffile-prefix-map={variant_dir}=build",
+            *compile_command[1:],
+        ]
+        cwd = TestConfig.TESTS_WORKING_DIR
+        build_h = variant_dir / "build.h"
+        if not build_h.exists():
+            run_shell_command(command, cwd, source)
+            return
+        header = build_h.read_text()
+        constants, statement, depth = [], "", 0
+        for line in header.replace("\\\n", " ").splitlines():
+            if not re.search("[\"']", line):
+                line = line.split("//")[0]
+            if line.lstrip().startswith(("#", "%:")) and not statement.strip():
+                constants.append((None, line + "\n"))
+                continue
+            statement += line + "\n"
+            depth += sum(map(line.count, "([{")) - sum(map(line.count, ")]}"))
+            if depth == 0 and line.rstrip().endswith(";"):
+                constants.append((self._declared_name(statement), statement))
+                statement = ""
+        constants.append((None, statement))
+        fixed = json.dumps(
+            [token.replace(str(variant_dir), "") for token in command[:-1]]
+        )
+        fixed += source + "".join(text for name, text in constants if name is None)
+        for path in sorted(variant_dir.rglob("*")):
+            if path.is_file() and path != build_h:
+                if Path(command[-1]).parent not in path.parents:
+                    fixed += f"{path.relative_to(variant_dir)} {sha256(path.read_bytes()).hexdigest()}"
+        includes = re.findall(r'#include\s*[<"](.+?)[>"]', source)
+        for token in [*command[1:-1], *includes]:
+            for path in (Path(cwd, token), Path(cwd, token[2:])):
+                with contextlib.suppress(OSError):
+                    fixed += f"{path} {sha256(path.read_bytes()).hexdigest()}"
+        trisc_dir = TestConfig.ARTEFACTS_DIR / "trisc"
+        trisc_dir.mkdir(exist_ok=True)
+        names_file = trisc_dir / f"{sha256(fixed.encode()).hexdigest()}.names"
+        with FileLock(f"{names_file}.lock"):
+            if not names_file.exists():
+                unit = subprocess.run(
+                    command[: command.index("-x")] + ["-E", "-dD", "-x", "c++", "-"],
+                    cwd=cwd,
+                    input=source,
+                    capture_output=True,
+                    text=True,
+                )
+                if unit.returncode:
+                    run_shell_command(command, cwd, source)
+                    return
+                rest, macros, in_build_h, visible = [], {}, False, 0
+                for line in unit.stdout.splitlines():
+                    if line.startswith("# "):
+                        in_build_h = f'"{build_h}"' in line
+                    elif line.startswith("#define "):
+                        name, body = re.match(r"#define (\w+)(.*)", line).groups()
+                        words = re.findall(r"\w+|##", body)
+                        if sum(map(body.count, "([{")) != sum(map(body.count, ")]}")):
+                            words.append("##")
+                        macros[name] = " ".join([macros.get(name, ""), *words])
+                    elif in_build_h:
+                        visible = len(macros)
+                    else:
+                        rest.append(line)
+                names = sorted(set(re.findall(r"\w+", "\n".join(rest))))
+                macros = dict(list(macros.items())[:visible])
+                partial = Path(f"{names_file}.tmp")
+                partial.write_text(json.dumps([names, macros]))
+                os.replace(partial, names_file)
+        names, macros = json.loads(names_file.read_text())
+        names = set(names)
+        words = [set(re.findall(r"\w+", text)) for _, text in constants]
+        todo = [words[i] for i, (name, _) in enumerate(constants) if name is None]
+        kept, seen = set(), set()
+        while todo:
+            for word in todo.pop() - seen:
+                seen.add(word)
+                names.add(word)
+                body = macros.get(word, "").split()
+                if "##" in body:
+                    names.update(name for name, _ in constants if name)
+                todo.append(set(body))
+            for i, (name, _) in enumerate(constants):
+                if name and i not in kept:
+                    if name in names or words[i] & macros.keys():
+                        kept.add(i)
+                        todo.append(words[i])
+        literal = any(
+            re.search(r"""["']|/\*|\*/""", text)
+            for _, text in constants
+            if not text.lstrip().startswith(("#", "%:"))
+        )
+        lines = {"__LINE__", "__COUNTER__", "__builtin_LINE"} & seen.union(*words)
+        if 'R"' in header or "\\\n" in header or literal or lines:
+            fixed += header
+        fixed += "".join(
+            t if not n or i in kept else "\n" * t.count("\n")
+            for i, (n, t) in enumerate(constants)
+        )
+        built = trisc_dir / f"{sha256(fixed.encode()).hexdigest()}.elf"
+        check = os.environ.get("LLK_TRISC_REUSE") == "check"
+        if check:
+            run_shell_command(command, cwd, source)
+        with FileLock(f"{built}.lock"):
+            if built.exists() and check:
+                stripped = []
+                for elf, suffix in ((built, ".reused"), (command[-1], ".built")):
+                    out = built.with_suffix(suffix)
+                    run_shell_command(
+                        [TestConfig.OBJCOPY, "--strip-debug", str(elf), str(out)], cwd
+                    )
+                    stripped.append(out.read_bytes())
+                if stripped[0] != stripped[1]:
+                    raise RuntimeError(
+                        f"LLK_TRISC_REUSE=check: {command[-1]} differs from the ELF reuse gives"
+                    )
+                return
+            if built.exists():
+                shutil.copyfile(built, command[-1])
+                return
+            if not check:
+                run_shell_command(command, cwd, source)
+            partial = Path(f"{built}.tmp")
+            shutil.copyfile(command[-1], partial)
+            os.replace(partial, built)
+
     def build_elfs(self):
         # Return rather than skip: PerfConfig builds each run config in a loop and must hash them all.
         if TestConfig.HASH_ONLY:
@@ -1977,6 +2317,7 @@ class TestConfig:
         if TestConfig.INFRA_TESTING:
             return
 
+        TestConfig.require_toolchain()
         self.build_shared_artefacts()
 
         # Fast path: if build is already complete, skip entirely
@@ -2091,8 +2432,8 @@ class TestConfig:
                     coverage_args,
                     [
                         f"-T{local_memory_layout_ld}",
-                        f"-T{TestConfig.LINKER_SCRIPTS / name}.ld",
-                        f"-T{TestConfig.LINKER_SCRIPTS / 'sections.ld'}",
+                        f"-T{TestConfig.linker_script(f'{name}.ld')}",
+                        f"-T{TestConfig.linker_script('sections.ld')}",
                     ],
                     (
                         [f"{CODE_SHIFT_FLAG}{TestConfig.CODE_SHIFT}"]
@@ -2444,11 +2785,13 @@ class TestConfig:
                 return
 
         # A Tensix stall outlives the TRISC soft reset on Blackhole: unwedge the core, or the next launch hangs too.
+        # ttsim reports an EBREAK itself and does not model the RISC debug registers the check reads.
         try:
-            handle_if_assert_hit(
-                self.temp_elfs,
-                core_loc=TestConfig.TENSIX_LOCATION,
-            )
+            if not TestConfig.runs_on_ttsim():
+                handle_if_assert_hit(
+                    self.temp_elfs,
+                    core_loc=TestConfig.TENSIX_LOCATION,
+                )
         except LLKAssertException:
             getattr(self, "_recover_hung_core", lambda: None)()
             raise

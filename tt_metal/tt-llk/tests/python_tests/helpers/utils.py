@@ -5,26 +5,20 @@ import os
 import shlex
 import subprocess
 import sys
-import tempfile
 from collections import namedtuple
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Optional
 
 import numpy as np
-import pytest
 import torch
-from filelock import FileLock
 
-from .chip_architecture import ChipArchitecture, get_chip_architecture
 from .format_config import DataFormat, FormatConfig
-from .llk_params import ReduceDimension, format_dict
+from .llk_params import format_dict
 from .logger import logger
-from .target_config import TestTargetConfig
 from .tile_constants import (
     DEFAULT_TILE_C_DIM,
     DEFAULT_TILE_R_DIM,
-    MAX_FACE_R_DIM,
 )
 from .tile_shape import construct_tile_shape
 from .ulp import (
@@ -39,8 +33,6 @@ from .ulp import (
     ulp_stats,
     ulp_verdict_message,
 )
-
-TEMP_DIR = Path(tempfile.gettempdir())
 
 torch.set_printoptions(linewidth=500, sci_mode=False, precision=2, threshold=10000)
 
@@ -1322,33 +1314,6 @@ def int32_to_smag32(tensor: torch.Tensor) -> torch.Tensor:
 
 
 def create_directories(dirs: list[Path]):
-    """Create directories with file lock to handle race conditions in parallel execution."""
-
-    # If all directories exist, skip locking entirely
-    if all(dir.exists() for dir in dirs):
-        return
-
-    # Acquire lock and create using os.makedirs (more robust than pathlib.mkdir)
-    lock = FileLock(TEMP_DIR / "tt-llk-build.lock")
-    with lock:
-        for dir in dirs:
-            os.makedirs(dir, exist_ok=True)
-
-
-_TTSIM_PACR_ZERO_WRITE_REASON = (
-    "ttsim does not implement PACR ZeroWrite (UnimplementedFunctionality: tensix_pacr: "
-    "zero_write=1), which WH uses to zero face 1 of partial-face BFP Row/Scalar reduce "
-    "packs. Runs on silicon."
-)
-
-
-def skip_ttsim_partial_face_bfp_zero_write(tile_shape, output_format, reduce_dim):
-    if (
-        TestTargetConfig().run_simulator
-        and get_chip_architecture() == ChipArchitecture.WORMHOLE
-        and tile_shape.face_r_dim < MAX_FACE_R_DIM
-        and output_format
-        in {DataFormat.Bfp8, DataFormat.Bfp8_b, DataFormat.Bfp4_b, DataFormat.Bfp2_b}
-        and reduce_dim in {ReduceDimension.Row, ReduceDimension.Scalar}
-    ):
-        pytest.skip(_TTSIM_PACR_ZERO_WRITE_REASON)
+    """Create directories; ``exist_ok`` makes concurrent creation from parallel workers safe without a lock."""
+    for dir in dirs:
+        os.makedirs(dir, exist_ok=True)

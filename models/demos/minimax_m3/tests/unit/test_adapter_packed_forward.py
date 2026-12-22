@@ -14,8 +14,9 @@ import pytest
 import yaml
 
 from models.demos.common.prefill.adapter import PrefillRunParams
+from models.demos.common.prefill.media.stub_reader import StubEmbeddingReader
 from models.demos.common.prefill.prefill_chunk import packed_forward_refusals
-from models.demos.minimax_m3.multimodal.stub_reader import StubEmbeddingReader
+from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tt import tt_prefill_runtime, weight_cache
 from models.demos.minimax_m3.tt.runners.adapters.minimax_m3 import MiniMaxM3PrefillAdapter
 
@@ -91,7 +92,9 @@ def test_build_runtime_media_reader(monkeypatch, env, max_refs, is_first_rank, w
     MiniMaxM3PrefillAdapter().build_runtime(mesh_device=None, hf_config=SimpleNamespace(hidden_size=64), params=params)
 
     reader = built["media_embedding_reader"]
-    assert isinstance(reader, want) if isinstance(want, type) else reader == want
+    assert (
+        isinstance(reader, want) and reader.media_format is media_format if isinstance(want, type) else reader == want
+    )
 
 
 def test_build_runtime_media_refs_need_a_reader(monkeypatch, expect_error):

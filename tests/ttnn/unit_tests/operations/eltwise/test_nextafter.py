@@ -286,6 +286,8 @@ _DENORMAL_EDGES = {
 @pytest.mark.parametrize("dtype", [ttnn.float32, ttnn.bfloat16])
 def test_nextafter_denormal_edges(device, dtype):
     """Pins the Wormhole results for denormal and zero operands, which the other tests filter out."""
+    if not ttnn.device.is_wormhole_b0(device):
+        pytest.skip("_DENORMAL_EDGES holds Wormhole bit patterns; other archs run a different kernel")
     in0, in1, expected = (list(col) for col in zip(*_DENORMAL_EDGES[dtype]))
     n = len(in0)
     torch_dtype = torch.bfloat16 if dtype == ttnn.bfloat16 else torch.float32

@@ -31,7 +31,7 @@
 #include <tt-metalium/experimental/device.hpp>
 #include <tt-metalium/experimental/dispatch_context.hpp>
 #include <tt-metalium/experimental/mesh_device_ownership.hpp>
-#include <tt-metalium/discovery/hal.hpp>
+#include <tt-metalium/experimental/mesh_device_properties.hpp>
 #include <tt-metalium/vocabulary/mesh_coord.hpp>
 #include <tt-metalium/mesh/mesh_device_view.hpp>
 #include <tt-metalium/mesh/sub_device.hpp>
@@ -545,15 +545,15 @@ void py_module(nb::module_& mod) {
             "Number of entries in the program cache for this device")
         .def(
             "sfpu_eps",
-            [](MeshDevice* /*device*/) { return tt::tt_metal::hal::get_eps(); },
+            [](MeshDevice* device) { return tt::tt_metal::experimental::get_device_properties(*device).sfpu_eps(); },
             R"doc(Returns machine epsilon value for current architecture.)doc")
         .def(
             "sfpu_nan",
-            [](MeshDevice* /*device*/) { return tt::tt_metal::hal::get_nan(); },
+            [](MeshDevice* device) { return tt::tt_metal::experimental::get_device_properties(*device).sfpu_nan(); },
             R"doc(Returns NaN value for current architecture.)doc")
         .def(
             "sfpu_inf",
-            [](MeshDevice* /*device*/) { return tt::tt_metal::hal::get_inf(); },
+            [](MeshDevice* device) { return tt::tt_metal::experimental::get_device_properties(*device).sfpu_inf(); },
             R"doc(Returns Infinity value for current architecture.)doc")
         .def(
             "worker_core_from_logical_core",
@@ -1318,10 +1318,7 @@ void py_module(nb::module_& mod) {
             const auto& ctx = DistributedContext::get_current_world();
             const int num_ranks = static_cast<int>(*ctx->size());
             std::vector<int> recv_buf(num_ranks);
-            ctx->all_gather(
-                ttsl::Span<std::byte>(reinterpret_cast<std::byte*>(&value), sizeof(int)),
-                ttsl::Span<std::byte>(
-                    reinterpret_cast<std::byte*>(recv_buf.data()), static_cast<std::size_t>(num_ranks) * sizeof(int)));
+            ctx->all_gather(ttsl::Span<int>(&value, 1), ttsl::Span<int>(recv_buf.data(), recv_buf.size()));
             return recv_buf;
         },
         nb::arg("value"),

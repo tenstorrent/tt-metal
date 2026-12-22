@@ -5729,9 +5729,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in0_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), rejected by the Metal 2.0 DM-kernel self-loop validator. This factory never enables
-    // sparsity (batchB hardcoded 0; the sparse path is a separate factory), so the sparsity DFBs/
+    // sparsity (batchB hardcoded 0; sparse matmul runs through ttnn.sparse_matmul), so the sparsity DFBs/
     // bindings, the sparsity TensorParameter, and the kernels' SPARSITY-gated cb_sparsity / tensor::sparsity
-    // usage are absent. When the sparse matmul is ported to Metal 2.0, flip sparsity_enabled, define
+    // usage are absent. To enable sparsity here, flip sparsity_enabled, define
     // SPARSITY on the senders, declare a sparsity TensorParameter bound to the real sparsity tensor
     // (never an alias of an io tensor: the mesh adapter resolves each binding to its own tensor slot),
     // and replace the self-loop with a scratchpad/LocalTensorAccessor.
@@ -6778,9 +6778,9 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
     }
     // Sparsity scratch DFBs are a single-kernel DMA-landing self-loop (PRODUCER+CONSUMER on one DM
     // kernel), rejected by the Metal 2.0 DM-kernel self-loop validator. This factory never enables
-    // sparsity (batchB hardcoded 0; the sparse path is a separate factory), so the sparsity DFBs/
+    // sparsity (batchB hardcoded 0; sparse matmul runs through ttnn.sparse_matmul), so the sparsity DFBs/
     // bindings, the sparsity TensorParameter, and the kernels' SPARSITY-gated cb_sparsity / tensor::sparsity
-    // usage are absent. When the sparse matmul is ported to Metal 2.0, flip sparsity_enabled, define
+    // usage are absent. To enable sparsity here, flip sparsity_enabled, define
     // SPARSITY on the senders, declare a sparsity TensorParameter bound to the real sparsity tensor
     // (never an alias of an io tensor: the mesh adapter resolves each binding to its own tensor slot),
     // and replace the self-loop with a scratchpad/LocalTensorAccessor.
@@ -7283,6 +7283,11 @@ ttnn::device_operation::ProgramArtifacts create_program_mcast_in1_artifacts(
         // The noop compute does not bind the partials DFB, and unpack_modes may only name bound DFBs.
         m2::ComputeHardwareConfig noop_compute_hw_config = compute_hw_config;
         noop_compute_hw_config.unpack_modes.erase(RO_INTERM0_DFB);
+        // It does consume in1 (and bias), so with a 32-bit Dest each needs the explicit mode the real compute
+        // kernel states for it.
+        for (const auto& binding : noop_compute_dfb) {
+            noop_compute_hw_config.unpack_modes.emplace(binding.dfb_spec_name, m2::UnpackMode::UnpackToSrc);
+        }
         kernels.push_back(m2::KernelSpec{
             .unique_id = RO_NOOP_COMPUTE_KERNEL,
             .source = std::filesystem::path(NOOP_COMPUTE_KERNEL_PATH),

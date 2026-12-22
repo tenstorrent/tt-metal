@@ -5,6 +5,7 @@
 #include "gather.hpp"
 #include "gather_force.hpp"
 #include <cstdint>
+#include <string_view>
 
 #include "codegen/gather_codegen_device_operation.hpp"
 #include "codegen/gather_codegen_supported.hpp"
@@ -91,6 +92,40 @@ Tensor slice_merged_dims_to_index(
     return ttnn::slice(transposed_input, start_index, end_index, step);
 }
 
+// Quasar has no UInt16 and no UInt32 DFB data format, so on Quasar the ops that prepare a tensor for gather
+// (transpose and fill_implicit_tile_padding) cannot build a program for a UINT16 or UINT32 tensor.
+// validate_quasar_tile_fill and the dim check in pre_gather_transform_tensor stop a gather call that needs one of
+// these ops for such a tensor, with a message that specifies the limit.
+bool is_uint16_32_on_quasar(const Tensor& tensor) {
+    const auto* device = tensor.device();
+    return device != nullptr && device->arch() == tt::ARCH::QUASAR &&
+           (tensor.dtype() == tt::tt_metal::DataType::UINT16 || tensor.dtype() == tt::tt_metal::DataType::UINT32);
+}
+
+// The two Quasar checks share this error message text, so that a caller who breaks one limit also learns the other
+// one, instead of resolving one message and then hitting the other.
+constexpr std::string_view QUASAR_LIMITS =
+    "On Quasar, gather supports only the last dimension as dim, and a TILE layout tensor of dtype UINT16 or UINT32 "
+    "needs last two dimensions that are multiples of the tile size. Prepare the tensors in this form before they "
+    "are moved to the device.";
+
+// fill_implicit_tile_padding has work to do when the last two dimensions are not both multiples of the tile size.
+void validate_quasar_tile_fill(const Tensor& tensor, std::string_view tensor_name) {
+    const auto& shape = tensor.logical_shape();
+    const bool is_tile_aligned =
+        shape[-1] % tt::constants::TILE_WIDTH == 0 && shape[-2] % tt::constants::TILE_HEIGHT == 0;
+    TT_FATAL(
+        is_tile_aligned || !is_uint16_32_on_quasar(tensor),
+        "gather: the TILE layout {} tensor has dtype {} and shape {}, and its last two dimensions are not both "
+        "multiples of {} and {}. {}",
+        tensor_name,
+        tensor.dtype(),
+        shape,
+        tt::constants::TILE_HEIGHT,
+        tt::constants::TILE_WIDTH,
+        QUASAR_LIMITS);
+}
+
 /**
  * @brief Transforms an input tensor for gather operation by applying necessary preprocessing steps.
  *
@@ -101,6 +136,7 @@ Tensor slice_merged_dims_to_index(
  * 4. For input tensors: slices to match index tensor shape and applies padding with minimum float values
  *
  * @param input_tensor The tensor to be transformed
+ * @param tensor_name The name of the tensor in error messages ("input", "index" or "output")
  * @param dim The dimension along which the gather operation will be performed
  * @param is_dim_last_idx Flag indicating if the gather dimension is the last dimension
  * @param is_rank_le_4d Flag indicating if the tensor rank is less than or equal to 4
@@ -116,6 +152,7 @@ Tensor slice_merged_dims_to_index(
  */
 Tensor pre_gather_transform_tensor(
     const Tensor& input_tensor,
+    const std::string_view tensor_name,
     const int8_t dim,
     const bool is_dim_last_idx,
     const bool is_rank_le_4d,
@@ -126,6 +163,15 @@ Tensor pre_gather_transform_tensor(
         // Early exit for scalar tensors, return the same tensor
         return input_tensor;
     }
+
+    // The dim check for Quasar: a dim that is not the last dimension needs a transpose.
+    TT_FATAL(
+        is_dim_last_idx || !is_uint16_32_on_quasar(input_tensor),
+        "gather: dim {} is not the last dimension, and the {} tensor has dtype {}. {}",
+        static_cast<int>(dim),
+        tensor_name,
+        input_tensor.dtype(),
+        QUASAR_LIMITS);
 
     // If dim is not last dimension transpose it
     Tensor transposed_tensor = reduction_common::perform_transpose(input_tensor, is_dim_last_idx, dim, -1);
@@ -140,6 +186,9 @@ Tensor pre_gather_transform_tensor(
 
     if (padding_index_tensor) {
         // Index tensor padding
+        if (is_tile) {
+            validate_quasar_tile_fill(transformed_tensor, tensor_name);
+        }
         return is_tile ? ttnn::fill_implicit_tile_padding(transformed_tensor, 0.0f) : transformed_tensor;
     }
 
@@ -158,6 +207,9 @@ Tensor pre_gather_transform_tensor(
     const Tensor sliced_tensor =
         ttnn::slice(transformed_tensor, start_index, end_index, step, input_tensor.memory_config());
 
+    if (is_tile) {
+        validate_quasar_tile_fill(sliced_tensor, tensor_name);
+    }
     return is_tile ? ttnn::fill_implicit_tile_padding(sliced_tensor, std::numeric_limits<float>::min()) : sliced_tensor;
 }
 
@@ -260,7 +312,6 @@ Tensor gather_native(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids);
@@ -271,7 +322,6 @@ Tensor gather_dispatch(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids,
@@ -347,8 +397,7 @@ Tensor gather_dispatch(
         // Staying on the native helper rather than re-entering the router: the routing decision was
         // taken on the tensors the caller passed, and staging them to TILE/interleaved to make this
         // arm work must not turn a rejected call into an accepted one behind the caller's back.
-        const auto tile_out =
-            gather_native(tile_input, dim, tile_index, sparse_grad, l1_interleaved, std::nullopt, sub_core_grids);
+        const auto tile_out = gather_native(tile_input, dim, tile_index, l1_interleaved, std::nullopt, sub_core_grids);
         auto rm_out = ttnn::to_layout(tile_out, tt::tt_metal::Layout::ROW_MAJOR);
         // Like the native op, `out` takes precedence over memory_config: write straight into it.
         if (optional_output_tensor.has_value()) {
@@ -386,10 +435,16 @@ Tensor gather_dispatch(
     const auto memory_config_value = memory_config.has_value() ? memory_config.value() : input_tensor.memory_config();
 
     Tensor padded_index_tensor = operations::data_movement::CMAKE_UNIQUE_NAMESPACE::pre_gather_transform_tensor(
-        input_index_tensor, normalized_dim, input_index_tensor_is_dim_last_idx, index_tensor_is_rank_le_4d, true);
+        input_index_tensor,
+        "index",
+        normalized_dim,
+        input_index_tensor_is_dim_last_idx,
+        index_tensor_is_rank_le_4d,
+        true);
 
     Tensor padded_input_tensor = operations::data_movement::CMAKE_UNIQUE_NAMESPACE::pre_gather_transform_tensor(
         input_tensor,
+        "input",
         normalized_dim,
         input_tensor_is_dim_last_idx,
         input_tensor_is_rank_le_4d,
@@ -401,7 +456,7 @@ Tensor gather_dispatch(
     if (optional_output_tensor.has_value()) {
         auto& output_tensor = optional_output_tensor.value();
         output_tensor = operations::data_movement::CMAKE_UNIQUE_NAMESPACE::pre_gather_transform_tensor(
-            output_tensor, normalized_dim, input_tensor_is_dim_last_idx, input_tensor_is_rank_le_4d, true);
+            output_tensor, "output", normalized_dim, input_tensor_is_dim_last_idx, input_tensor_is_rank_le_4d, true);
         optional_output_tensor_value = output_tensor;
     }
 
@@ -427,7 +482,7 @@ Tensor gather_dispatch(
             // its spec from the index and input tensors. The device op gets this spec rather than
             // re-deriving it from operands that may have moved.
             const auto output_spec = ttnn::prim::GatherDeviceOperation::compute_output_specs(
-                ttnn::prim::GatherParams{normalized_dim, sparse_grad, memory_config_value, sub_core_grids},
+                ttnn::prim::GatherParams{normalized_dim, memory_config_value, sub_core_grids},
                 ttnn::prim::GatherInputs{padded_input_tensor, padded_index_tensor, optional_output_tensor_value});
             uint32_t output_elem_size = padded_input_tensor.element_size();
             if (optional_output_tensor_value.has_value()) {
@@ -458,7 +513,6 @@ Tensor gather_dispatch(
                                              padded_input_tensor,
                                              normalized_dim,
                                              padded_index_tensor,
-                                             sparse_grad,
                                              memory_config_value,
                                              optional_output_tensor_value,
                                              sub_core_grids)
@@ -466,7 +520,6 @@ Tensor gather_dispatch(
                                              padded_input_tensor,
                                              normalized_dim,
                                              padded_index_tensor,
-                                             sparse_grad,
                                              native_memory_config,
                                              native_output_tensor,
                                              sub_core_grids);
@@ -490,7 +543,6 @@ Tensor gather_native(
     const Tensor& input_tensor,
     int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -498,7 +550,6 @@ Tensor gather_native(
         input_tensor,
         dim,
         input_index_tensor,
-        sparse_grad,
         memory_config,
         std::move(optional_output_tensor),
         sub_core_grids,
@@ -511,25 +562,17 @@ Tensor gather_force_native(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
     return gather_native(
-        input_tensor,
-        dim,
-        input_index_tensor,
-        sparse_grad,
-        memory_config,
-        std::move(optional_output_tensor),
-        sub_core_grids);
+        input_tensor, dim, input_index_tensor, memory_config, std::move(optional_output_tensor), sub_core_grids);
 }
 
 Tensor gather_force_codegen(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -545,7 +588,6 @@ Tensor gather_force_codegen(
         input_tensor,
         dim,
         input_index_tensor,
-        sparse_grad,
         memory_config,
         std::move(optional_output_tensor),
         sub_core_grids,
@@ -560,7 +602,6 @@ Tensor gather(
     const Tensor& input_tensor,
     const int8_t dim,
     const Tensor& input_index_tensor,
-    const bool sparse_grad,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
     std::optional<Tensor> optional_output_tensor,
     const std::optional<CoreRangeSet>& sub_core_grids) {
@@ -576,11 +617,23 @@ Tensor gather(
         input_tensor,
         dim,
         input_index_tensor,
-        sparse_grad,
         memory_config,
         std::move(optional_output_tensor),
         sub_core_grids,
         use_codegen);
+}
+
+Tensor gather(
+    const Tensor& input_tensor,
+    const int8_t dim,
+    const Tensor& input_index_tensor,
+    const bool sparse_grad,
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
+    std::optional<Tensor> optional_output_tensor,
+    const std::optional<CoreRangeSet>& sub_core_grids) {
+    TT_FATAL(!sparse_grad, "gather: sparse_grad=True is not supported.");
+    return gather(
+        input_tensor, dim, input_index_tensor, memory_config, std::move(optional_output_tensor), sub_core_grids);
 }
 
 }  // namespace ttnn
