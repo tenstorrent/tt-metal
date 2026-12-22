@@ -225,6 +225,8 @@ class SFTTrainer:
         self.train_dataloader = train_dataloader
         self.eval_dataloader = eval_dataloader
         self.config = config
+        if (config.save_interval > 0 or config.save_on_end) and not config.checkpoint_dir:
+            raise ValueError("checkpoint_dir must be a non-empty path when save_interval > 0 or save_on_end is True")
         self.step = 0  # 0-based; incremented after each optimizer step
         self._saved_step: Optional[int] = None  # the step of the newest checkpoint saved or loaded
 
@@ -459,6 +461,9 @@ class SFTTrainer:
                 loss = self._compute_loss(batch)
                 losses.append(float(loss.to_numpy(ttnn.DataType.FLOAT32, composer=self._loss_composer).mean()))
                 ttml.autograd.AutoContext.get_instance().reset_graph()
+        for _, mod in getattr(self.model, "named_modules", lambda: ())():
+            if getattr(mod, "_fsdp_state", None) is not None:
+                mod.reshard()
         self.model.train()
         val_loss = float(np.mean(losses)) if losses else float("nan")
         if report is not None:
