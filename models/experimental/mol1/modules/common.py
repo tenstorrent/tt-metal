@@ -605,12 +605,14 @@ class MolTriangleMultiplication(Module):
         n_valid: Optional[int] = None,
         pair_mask: Optional[ttnn.Tensor] = None,
         zero_padded_output: bool = False,
+        ccl=None,
     ) -> ttnn.Tensor:
         return self._get_op()(
             z,
             n_valid=n_valid,
             pair_mask=pair_mask,
             zero_padded_output=zero_padded_output,
+            ccl=ccl,
         )
 
 
@@ -708,6 +710,7 @@ class MolTriangleAttention(Module):
         pair_mask: Optional[ttnn.Tensor] = None,
         chunk_size: Optional[int] = None,
         neg_inf: float = float("-inf"),
+        ccl=None,
     ) -> ttnn.Tensor:
         return self._get_op()(
             x,
@@ -715,6 +718,7 @@ class MolTriangleAttention(Module):
             pair_mask=pair_mask,
             chunk_size=chunk_size,
             neg_inf=neg_inf,
+            ccl=ccl,
         )
 
 
@@ -990,6 +994,23 @@ class MolAttentionPairBias(Module):
         ttnn.deallocate(bias)
         return out
 
+    def project_pair_bias_sharded(self, z_shard: ttnn.Tensor, ccl, n_tok: int) -> ttnn.Tensor:
+        """Project row-sharded pair tensor ``[N_pad/P, N_pad, c_z]`` to replicated ``[1, H, n_tok, n_tok]``."""
+        n_pad = int(z_shard.shape[1])
+        z_norm = self.layernorm_z(z_shard)
+        bias_local = self.linear_nobias_z(z_norm)
+        ttnn.deallocate(z_norm)
+        bias_full, owns_bias = ccl.all_gather_dim0(bias_local, col_major=False)
+        ttnn.deallocate(bias_local)
+        bias_hnn = ttnn.permute(bias_full, (2, 0, 1), pad_value=0.0)
+        if owns_bias:
+            ttnn.deallocate(bias_full)
+        if n_tok < n_pad:
+            bias_valid = ttnn.slice(bias_hnn, [0, 0, 0], [self.n_heads, n_tok, n_tok], pad_value=0.0)
+            ttnn.deallocate(bias_hnn)
+            bias_hnn = bias_valid
+        return ttnn.unsqueeze(bias_hnn, 0)
+
     def _get_local_index_and_mask(
         self,
         n_atom: int,
@@ -1254,8 +1275,26 @@ class MolOuterProductMean(Module):
             )
         return self._op
 
-    def forward(self, m: ttnn.Tensor, mask: Optional[ttnn.Tensor] = None) -> ttnn.Tensor:
-        return self._get_op()(m, mask=mask)
+    def forward(
+        self,
+        m: ttnn.Tensor,
+        mask: Optional[ttnn.Tensor] = None,
+        *,
+        ccl=None,
+        n_pad_override: Optional[int] = None,
+        n_msa_valid: Optional[int] = None,
+        msa_valid_mask: Optional[ttnn.Tensor] = None,
+        m_sharded: bool = False,
+    ) -> ttnn.Tensor:
+        return self._get_op()(
+            m,
+            mask=mask,
+            ccl=ccl,
+            n_pad_override=n_pad_override,
+            n_msa_valid=n_msa_valid,
+            msa_valid_mask=msa_valid_mask,
+            m_sharded=m_sharded,
+        )
 
 
 class MolMSAPairWeightedAveraging(Module):
@@ -1340,5 +1379,5 @@ class MolMSAPairWeightedAveraging(Module):
             )
         return self._op
 
-    def forward(self, m: ttnn.Tensor, z: ttnn.Tensor) -> ttnn.Tensor:
-        return self._get_op()(m, z)
+    def forward(self, m: ttnn.Tensor, z: ttnn.Tensor, *, ccl=None) -> ttnn.Tensor:
+        return self._get_op()(m, z, ccl=ccl)

@@ -254,7 +254,27 @@ class OuterProductMeanOp:
 
         return mask_3d_pad, inv_norm_3d
 
-    def _forward_3d(self, m: ttnn.Tensor, mask: Optional[ttnn.Tensor] = None) -> ttnn.Tensor:
+    def _forward_3d(
+        self,
+        m: ttnn.Tensor,
+        mask: Optional[ttnn.Tensor] = None,
+        *,
+        ccl=None,
+        n_pad_override: Optional[int] = None,
+        n_msa_valid: Optional[int] = None,
+        msa_valid_mask: Optional[ttnn.Tensor] = None,
+        m_sharded: bool = False,
+    ) -> ttnn.Tensor:
+        if ccl is not None:
+            return self._forward_3d_sharded(
+                m,
+                ccl=ccl,
+                mask=mask,
+                n_pad_override=n_pad_override,
+                n_msa_valid=n_msa_valid,
+                msa_valid_mask=msa_valid_mask,
+                m_sharded=m_sharded,
+            )
         n_msa, n_res, c_m = int(m.shape[0]), int(m.shape[1]), int(m.shape[2])
         if c_m != self.c_m:
             raise ValueError(f"Expected input last dim c_m={self.c_m}, got {c_m}")
@@ -409,11 +429,194 @@ class OuterProductMeanOp:
             out = out_trimmed
         return out
 
-    def forward(self, m: ttnn.Tensor, mask: Optional[ttnn.Tensor] = None) -> ttnn.Tensor:
+    def _forward_3d_sharded(
+        self,
+        m: ttnn.Tensor,
+        *,
+        ccl,
+        mask: Optional[ttnn.Tensor] = None,
+        n_pad_override: Optional[int] = None,
+        n_msa_valid: Optional[int] = None,
+        msa_valid_mask: Optional[ttnn.Tensor] = None,
+        m_sharded: bool = False,
+    ) -> ttnn.Tensor:
+        """Compute OuterProductMean returning row-sharded ``[n_pad/P, n_pad, c_z]``.
+
+        When ``m_sharded=True``, ``m`` is sharded along dim 0 (``N_msa``) across the mesh:
+        each chip computes its partial outer product + ``w_out`` projection (without bias),
+        then ``ccl.reduce_scatter_dim0`` sums across all chips and scatters rows ``[0..n_pad)``,
+        followed by a single ``b_out`` add and ``1 / (n_msa_total + eps)`` scaling.
+        """
+        assert mask is None, "Explicit per-entry MSA mask is not yet supported in sharded OuterProductMeanOp"
+        n_msa_local, n_res, c_m = int(m.shape[0]), int(m.shape[1]), int(m.shape[2])
+        if c_m != self.c_m:
+            raise ValueError(f"Expected input last dim c_m={self.c_m}, got {c_m}")
+        c_h = self.c_hidden
+        n_msa_pad = round_up_tile(n_msa_local)
+        n_pad = ccl.pad_len(n_res) if n_pad_override is None else int(n_pad_override)
+
+        # 1. LayerNorm + linear_1/linear_2 projections (4x faster when m is N_msa-sharded!)
+        a, b = self._project_ab(m, n_msa_local, n_res)
+
+        # 2. Zero-pad [n_msa_local, n_res, c_h] -> [n_msa_pad, n_pad, c_h]
+        pad_msa = n_msa_pad - n_msa_local
+        pad_n = n_pad - n_res
+        if pad_msa > 0 or pad_n > 0:
+            a_pad = ttnn.pad(a, [(0, pad_msa), (0, pad_n), (0, 0)], value=0.0)
+            b_pad = ttnn.pad(b, [(0, pad_msa), (0, pad_n), (0, 0)], value=0.0)
+            safe_deallocate(a, a_pad)
+            safe_deallocate(b, b_pad)
+            a, b = a_pad, b_pad
+
+        # Mask padded MSA rows (when total N_msa was not divisible by num_devices)
+        if msa_valid_mask is not None:
+            a_m = ttnn.multiply(a, msa_valid_mask)
+            b_m = ttnn.multiply(b, msa_valid_mask)
+            ttnn.deallocate(a)
+            ttnn.deallocate(b)
+            a, b = a_m, b_m
+
+        # 3. Row-chunked outer product contraction + linear_out (WITHOUT bias when m_sharded!)
+        single_msa_matmul = n_msa_pad <= self.msa_chunk_size
+        b_2d_full = ttnn.reshape(b, (n_msa_pad, n_pad * c_h)) if single_msa_matmul else None
+
+        row_chunks: list[ttnn.Tensor] = []
+        for row_start in range(0, n_pad, self.row_chunk_size):
+            row_end = min(row_start + self.row_chunk_size, n_pad)
+            row_c = row_end - row_start
+
+            if single_msa_matmul:
+                a_i = ttnn.slice(a, [0, row_start, 0], [n_msa_pad, row_end, c_h])
+                a_i_perm = ttnn.permute(a_i, (1, 2, 0))
+                ttnn.deallocate(a_i)
+                a_2d = ttnn.reshape(a_i_perm, (row_c * c_h, n_msa_pad))
+                outer_2d = ttnn.matmul(
+                    a_2d,
+                    b_2d_full,
+                    compute_kernel_config=self.compute_config,
+                    dtype=self.dtype,
+                )
+                ttnn.deallocate(a_i_perm)
+                if a_2d is not a_i_perm:
+                    ttnn.deallocate(a_2d)
+            else:
+                outer_2d_acc: Optional[ttnn.Tensor] = None
+                for m_start in range(0, n_msa_pad, self.msa_chunk_size):
+                    m_end = min(m_start + self.msa_chunk_size, n_msa_pad)
+                    m_c = m_end - m_start
+                    a_sub = ttnn.slice(a, [m_start, row_start, 0], [m_end, row_end, c_h])
+                    a_sub_perm = ttnn.permute(a_sub, (1, 2, 0))
+                    ttnn.deallocate(a_sub)
+                    a_2d_sub = ttnn.reshape(a_sub_perm, (row_c * c_h, m_c))
+
+                    b_sub = ttnn.slice(b, [m_start, 0, 0], [m_end, n_pad, c_h])
+                    b_2d_sub = ttnn.reshape(b_sub, (m_c, n_pad * c_h))
+
+                    part_fp32 = ttnn.matmul(
+                        a_2d_sub,
+                        b_2d_sub,
+                        compute_kernel_config=self.fp32_compute_config,
+                        dtype=ttnn.float32,
+                    )
+                    ttnn.deallocate(a_sub_perm)
+                    if a_2d_sub is not a_sub_perm:
+                        ttnn.deallocate(a_2d_sub)
+                    ttnn.deallocate(b_sub)
+                    if b_2d_sub is not b_sub:
+                        ttnn.deallocate(b_2d_sub)
+
+                    if outer_2d_acc is None:
+                        outer_2d_acc = part_fp32
+                    else:
+                        new_acc = ttnn.add(outer_2d_acc, part_fp32)
+                        ttnn.deallocate(outer_2d_acc)
+                        ttnn.deallocate(part_fp32)
+                        outer_2d_acc = new_acc
+
+                assert outer_2d_acc is not None
+                if self.dtype != ttnn.float32:
+                    outer_2d = ttnn.typecast(outer_2d_acc, self.dtype)
+                    ttnn.deallocate(outer_2d_acc)
+                else:
+                    outer_2d = outer_2d_acc
+
+            outer_4d = ttnn.reshape(outer_2d, (row_c, c_h, n_pad, c_h))
+            outer_4d_perm = ttnn.permute(outer_4d, (0, 2, 1, 3))
+            ttnn.deallocate(outer_2d)
+            if outer_4d is not outer_2d:
+                ttnn.deallocate(outer_4d)
+            outer_3d = ttnn.reshape(outer_4d_perm, (row_c, n_pad, c_h * c_h))
+
+            out_chunk = minimal_matmul_linear(
+                outer_3d,
+                self.w_out,
+                None if m_sharded else self.b_out,
+                device=self.device,
+                compute_kernel_config=self.compute_config,
+            )
+            ttnn.deallocate(outer_4d_perm)
+            if outer_3d is not outer_4d_perm:
+                ttnn.deallocate(outer_3d)
+            row_chunks.append(out_chunk)
+
+        if b_2d_full is not None and b_2d_full is not b:
+            ttnn.deallocate(b_2d_full)
+        ttnn.deallocate(a)
+        ttnn.deallocate(b)
+
+        outer_full = row_chunks[0] if len(row_chunks) == 1 else ttnn.concat(row_chunks, dim=0)
+        if len(row_chunks) > 1:
+            for chunk in row_chunks:
+                ttnn.deallocate(chunk)
+
+        if m_sharded:
+            # Reduce partial sums across chips and scatter dim 0 -> [shard_rows, n_pad, c_z]
+            outer_shard, owns_shard = ccl.reduce_scatter_dim0(outer_full)
+            ttnn.deallocate(outer_full)
+            if self.b_out is not None:
+                with_bias = ttnn.add(outer_shard, self.b_out)
+                if owns_shard:
+                    ttnn.deallocate(outer_shard)
+                outer_shard = with_bias
+                owns_shard = True
+            total_msa = float(n_msa_valid) if n_msa_valid is not None else float(n_msa_local * ccl.num_devices)
+            inv_norm_scalar = 1.0 / (total_msa + self.eps)
+            out = ttnn.multiply(outer_shard, inv_norm_scalar)
+            if owns_shard:
+                ttnn.deallocate(outer_shard)
+            return out
+
+        # Replicated m fallback: scale and scatter to [shard_rows, n_pad, c_z]
+        inv_norm_scalar = 1.0 / (float(n_msa_local) + self.eps)
+        normed = ttnn.multiply(outer_full, inv_norm_scalar)
+        ttnn.deallocate(outer_full)
+        out = ccl.scatter_from_replicated(normed, n_pad)
+        ttnn.deallocate(normed)
+        return out
+
+    def forward(
+        self,
+        m: ttnn.Tensor,
+        mask: Optional[ttnn.Tensor] = None,
+        *,
+        ccl=None,
+        n_pad_override: Optional[int] = None,
+        n_msa_valid: Optional[int] = None,
+        msa_valid_mask: Optional[ttnn.Tensor] = None,
+        m_sharded: bool = False,
+    ) -> ttnn.Tensor:
         """Compute OuterProductMean for ``m: [N_msa, N, c_m]`` or ``[B, N_msa, N, c_m]``."""
         rank = len(m.shape)
         if rank == 3:
-            return self._forward_3d(m, mask=mask)
+            return self._forward_3d(
+                m,
+                mask=mask,
+                ccl=ccl,
+                n_pad_override=n_pad_override,
+                n_msa_valid=n_msa_valid,
+                msa_valid_mask=msa_valid_mask,
+                m_sharded=m_sharded,
+            )
         if rank == 4:
             batch_size = int(m.shape[0])
             n_msa, n_res, c_m = int(m.shape[1]), int(m.shape[2]), int(m.shape[3])
@@ -440,8 +643,26 @@ class OuterProductMeanOp:
             return out
         raise ValueError(f"Expected 3D or 4D input m, got shape {tuple(m.shape)}")
 
-    def __call__(self, m: ttnn.Tensor, mask: Optional[ttnn.Tensor] = None) -> ttnn.Tensor:
-        return self.forward(m, mask=mask)
+    def __call__(
+        self,
+        m: ttnn.Tensor,
+        mask: Optional[ttnn.Tensor] = None,
+        *,
+        ccl=None,
+        n_pad_override: Optional[int] = None,
+        n_msa_valid: Optional[int] = None,
+        msa_valid_mask: Optional[ttnn.Tensor] = None,
+        m_sharded: bool = False,
+    ) -> ttnn.Tensor:
+        return self.forward(
+            m,
+            mask=mask,
+            ccl=ccl,
+            n_pad_override=n_pad_override,
+            n_msa_valid=n_msa_valid,
+            msa_valid_mask=msa_valid_mask,
+            m_sharded=m_sharded,
+        )
 
 
 class MSAPairWeightedAveragingOp:
@@ -581,19 +802,75 @@ class MSAPairWeightedAveragingOp:
         ttnn.deallocate(b_hij)
         return w_hij
 
-    def _forward_3d(self, m: ttnn.Tensor, z: ttnn.Tensor) -> ttnn.Tensor:
+    def _compute_pair_weights_sharded(
+        self,
+        z_shard: ttnn.Tensor,
+        n_res: int,
+        n_pad: int,
+        ccl,
+    ) -> ttnn.Tensor:
+        """Compute ``w_hij [H, n_pad, n_pad]`` from row-sharded ``z_shard [n_pad/P, n_pad, c_z]``."""
+        z_norm = self.layernorm_z(z_shard)
+        b_local = minimal_matmul_linear(
+            z_norm,
+            self.w_z,
+            device=self.device,
+            compute_kernel_config=self.compute_config,
+        )
+        ttnn.deallocate(z_norm)
+
+        # Tiny all-gather of [n_pad/P, n_pad, H=8] -> [n_pad, n_pad, 8]
+        b_full, owns_b = ccl.all_gather_dim0(b_local, col_major=False)
+        ttnn.deallocate(b_local)
+
+        b_hij = ttnn.permute(b_full, (2, 0, 1))
+        if owns_b:
+            ttnn.deallocate(b_full)
+
+        if n_pad > n_res:
+            key_mask = make_key_padding_bias_mask(
+                n_res,
+                n_pad,
+                self.device,
+                dtype=self.dtype,
+                shape=(1, 1, n_pad),
+            )
+            b_hij_masked = ttnn.add(b_hij, key_mask)
+            ttnn.deallocate(b_hij)
+            ttnn.deallocate(key_mask)
+            b_hij = b_hij_masked
+
+        w_hij = ttnn.softmax(
+            b_hij,
+            dim=-1,
+            compute_kernel_config=self.softmax_compute_config,
+            numeric_stable=True,
+            fast_and_approximate_mode=False,
+        )
+        ttnn.deallocate(b_hij)
+        return w_hij
+
+    def _forward_3d(self, m: ttnn.Tensor, z: ttnn.Tensor, *, ccl=None) -> ttnn.Tensor:
         n_msa, n_res, c_m = int(m.shape[0]), int(m.shape[1]), int(m.shape[2])
         if c_m != self.c_m:
             raise ValueError(f"Expected m last dim c_m={self.c_m}, got {c_m}")
-        if int(z.shape[0]) != n_res or int(z.shape[1]) != n_res or int(z.shape[2]) != self.c_z:
-            raise ValueError(f"Expected z shape ({n_res}, {n_res}, {self.c_z}), got {tuple(z.shape)}")
-
         h = self.n_heads
         c = self.c
         hc = h * c
-        n_pad = round_up_tile(n_res)
 
-        w_hij = self._compute_pair_weights(z, n_res, n_pad)
+        if ccl is not None:
+            shard_rows = int(z.shape[0])
+            n_pad = int(z.shape[1])
+            if shard_rows * ccl.num_devices != n_pad or int(z.shape[2]) != self.c_z:
+                raise ValueError(
+                    f"Expected row-sharded z [N_pad/{ccl.num_devices}, N_pad, {self.c_z}], got {tuple(z.shape)}"
+                )
+            w_hij = self._compute_pair_weights_sharded(z, n_res, n_pad, ccl)
+        else:
+            if int(z.shape[0]) != n_res or int(z.shape[1]) != n_res or int(z.shape[2]) != self.c_z:
+                raise ValueError(f"Expected z shape ({n_res}, {n_res}, {self.c_z}), got {tuple(z.shape)}")
+            n_pad = round_up_tile(n_res)
+            w_hij = self._compute_pair_weights(z, n_res, n_pad)
 
         out_chunks: list[ttnn.Tensor] = []
         single_chunk = n_msa <= self.msa_chunk_size
@@ -699,11 +976,11 @@ class MSAPairWeightedAveragingOp:
             ttnn.deallocate(chunk)
         return out
 
-    def forward(self, m: ttnn.Tensor, z: ttnn.Tensor) -> ttnn.Tensor:
-        """Compute MSAPairWeightedAveraging for ``m: [N_msa, N, c_m], z: [N, N, c_z]`` (or 4D batched)."""
+    def forward(self, m: ttnn.Tensor, z: ttnn.Tensor, *, ccl=None) -> ttnn.Tensor:
+        """Compute MSAPairWeightedAveraging for ``m: [N_msa, N, c_m], z: [N, N, c_z]`` (or sharded/4D)."""
         rank = len(m.shape)
         if rank == 3:
-            return self._forward_3d(m, z)
+            return self._forward_3d(m, z, ccl=ccl)
         if rank == 4:
             batch_size = int(m.shape[0])
             n_msa, n_res, c_m = int(m.shape[1]), int(m.shape[2]), int(m.shape[3])
@@ -729,5 +1006,5 @@ class MSAPairWeightedAveragingOp:
             return out
         raise ValueError(f"Expected 3D or 4D input m, got shape {tuple(m.shape)}")
 
-    def __call__(self, m: ttnn.Tensor, z: ttnn.Tensor) -> ttnn.Tensor:
-        return self.forward(m, z)
+    def __call__(self, m: ttnn.Tensor, z: ttnn.Tensor, *, ccl=None) -> ttnn.Tensor:
+        return self.forward(m, z, ccl=ccl)

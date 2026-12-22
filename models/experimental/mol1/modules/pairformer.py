@@ -211,6 +211,7 @@ class TTPairformerBlock(Module):
         n_valid: Optional[int] = None,
         chunk_size: Optional[int] = None,
         pair_transition_chunk_size: Optional[int] = None,
+        ccl=None,
     ) -> tuple[Optional[ttnn.Tensor], ttnn.Tensor]:
         """Run one Pairformer block on single ``s`` (optional when ``c_s==0``) and pair ``z``.
 
@@ -219,14 +220,14 @@ class TTPairformerBlock(Module):
         input and its delta is accumulated back into the FP32 residual stream.
         """
         z_in, owns_in = _as_compute_dtype(z, self.dtype)
-        tmu_out = self.tri_mul_out(z_in, n_valid=n_valid, pair_mask=pair_mask)
+        tmu_out = self.tri_mul_out(z_in, n_valid=n_valid, pair_mask=pair_mask, ccl=ccl)
         if owns_in:
             ttnn.deallocate(z_in)
         z_cur = _residual_add_mixed(z, tmu_out)
         ttnn.deallocate(tmu_out)
 
         z_in, owns_in = _as_compute_dtype(z_cur, self.dtype)
-        tmu_in = self.tri_mul_in(z_in, n_valid=n_valid, pair_mask=pair_mask)
+        tmu_in = self.tri_mul_in(z_in, n_valid=n_valid, pair_mask=pair_mask, ccl=ccl)
         if owns_in:
             ttnn.deallocate(z_in)
         z_next = _residual_add_mixed(z_cur, tmu_in)
@@ -235,7 +236,7 @@ class TTPairformerBlock(Module):
         z_cur = z_next
 
         z_in, owns_in = _as_compute_dtype(z_cur, self.dtype)
-        att_start = self.tri_att_start(z_in, n_valid=n_valid, pair_mask=pair_mask, chunk_size=chunk_size)
+        att_start = self.tri_att_start(z_in, n_valid=n_valid, pair_mask=pair_mask, chunk_size=chunk_size, ccl=ccl)
         if owns_in:
             ttnn.deallocate(z_in)
         z_next = _residual_add_mixed(z_cur, att_start)
@@ -244,7 +245,7 @@ class TTPairformerBlock(Module):
         z_cur = z_next
 
         z_in, owns_in = _as_compute_dtype(z_cur, self.dtype)
-        att_end = self.tri_att_end(z_in, n_valid=n_valid, pair_mask=pair_mask, chunk_size=chunk_size)
+        att_end = self.tri_att_end(z_in, n_valid=n_valid, pair_mask=pair_mask, chunk_size=chunk_size, ccl=ccl)
         if owns_in:
             ttnn.deallocate(z_in)
         z_next = _residual_add_mixed(z_cur, att_end)
@@ -266,11 +267,19 @@ class TTPairformerBlock(Module):
             assert self.attention_pair_bias is not None and self.single_transition is not None
             s_in, owns_s_in = _as_compute_dtype(s, self.single_dtype)
             z_apb, owns_z_apb = _as_compute_dtype(z_out, self.single_dtype)
-            apb_delta = self.attention_pair_bias(s_in, s=None, z=z_apb, n_valid=n_valid)
+            if ccl is not None:
+                n_tok = int(s_in.shape[-2])
+                pb_apb = self.attention_pair_bias.project_pair_bias_sharded(z_apb, ccl, n_tok=n_tok)
+                if owns_z_apb:
+                    ttnn.deallocate(z_apb)
+                apb_delta = self.attention_pair_bias(s_in, s=None, pair_bias=pb_apb, n_valid=n_valid)
+                ttnn.deallocate(pb_apb)
+            else:
+                apb_delta = self.attention_pair_bias(s_in, s=None, z=z_apb, n_valid=n_valid)
+                if owns_z_apb:
+                    ttnn.deallocate(z_apb)
             if owns_s_in:
                 ttnn.deallocate(s_in)
-            if owns_z_apb:
-                ttnn.deallocate(z_apb)
             s_mid = _residual_add_mixed(s, apb_delta)
             ttnn.deallocate(apb_delta)
 
@@ -375,18 +384,19 @@ class TTPairMixerBlock(Module):
         n_valid: Optional[int] = None,
         chunk_size: Optional[int] = None,
         pair_transition_chunk_size: Optional[int] = None,
+        ccl=None,
     ) -> tuple[Optional[ttnn.Tensor], ttnn.Tensor]:
         """Run one PairMixer block (TriMulOut/In + PairTransition + optional single updates)."""
         del chunk_size
         z_in, owns_in = _as_compute_dtype(z, self.dtype)
-        tmu_out = self.tri_mul_out(z_in, n_valid=n_valid, pair_mask=pair_mask)
+        tmu_out = self.tri_mul_out(z_in, n_valid=n_valid, pair_mask=pair_mask, ccl=ccl)
         if owns_in:
             ttnn.deallocate(z_in)
         z_cur = _residual_add_mixed(z, tmu_out)
         ttnn.deallocate(tmu_out)
 
         z_in, owns_in = _as_compute_dtype(z_cur, self.dtype)
-        tmu_in = self.tri_mul_in(z_in, n_valid=n_valid, pair_mask=pair_mask)
+        tmu_in = self.tri_mul_in(z_in, n_valid=n_valid, pair_mask=pair_mask, ccl=ccl)
         if owns_in:
             ttnn.deallocate(z_in)
         z_next = _residual_add_mixed(z_cur, tmu_in)
@@ -408,11 +418,19 @@ class TTPairMixerBlock(Module):
             assert self.attention_pair_bias is not None and self.single_transition is not None
             s_in, owns_s_in = _as_compute_dtype(s, self.single_dtype)
             z_apb, owns_z_apb = _as_compute_dtype(z_out, self.single_dtype)
-            apb_delta = self.attention_pair_bias(s_in, s=None, z=z_apb, n_valid=n_valid)
+            if ccl is not None:
+                n_tok = int(s_in.shape[-2])
+                pb_apb = self.attention_pair_bias.project_pair_bias_sharded(z_apb, ccl, n_tok=n_tok)
+                if owns_z_apb:
+                    ttnn.deallocate(z_apb)
+                apb_delta = self.attention_pair_bias(s_in, s=None, pair_bias=pb_apb, n_valid=n_valid)
+                ttnn.deallocate(pb_apb)
+            else:
+                apb_delta = self.attention_pair_bias(s_in, s=None, z=z_apb, n_valid=n_valid)
+                if owns_z_apb:
+                    ttnn.deallocate(z_apb)
             if owns_s_in:
                 ttnn.deallocate(s_in)
-            if owns_z_apb:
-                ttnn.deallocate(z_apb)
             s_mid = _residual_add_mixed(s, apb_delta)
             ttnn.deallocate(apb_delta)
 
@@ -609,6 +627,7 @@ class TTPairformerStack(Module):
         chunk_size: Optional[int] = None,
         pairmixer_transition_chunk_size: Optional[int] = None,
         pairformer_transition_chunk_size: Optional[int] = None,
+        ccl=None,
     ) -> tuple[Optional[ttnn.Tensor], ttnn.Tensor]:
         """Run all leading PairMixer blocks, width adapters, and Pairformer blocks."""
         s_cur = s
@@ -638,6 +657,7 @@ class TTPairformerStack(Module):
                 n_valid=n_valid,
                 chunk_size=chunk_size,
                 pair_transition_chunk_size=tr_chunk,
+                ccl=ccl,
             )
             if owns_z and z_next is not z_cur:
                 ttnn.deallocate(z_cur)
