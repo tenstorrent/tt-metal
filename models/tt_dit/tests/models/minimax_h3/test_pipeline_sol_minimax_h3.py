@@ -198,6 +198,18 @@ def _run_t2va_case(
     }
 
     try:
+        if trace_denoise:
+            # With warmup=False, one 2-step eager pass compiles programs and marks the rung warm so
+            # run_warm_generation's warmup pass captures the trace and the measured 50-step run is pure replay.
+            with pipeline.quiet():
+                pipeline(
+                    PROMPT,
+                    num_frames=num_frames,
+                    height=height,
+                    width=width,
+                    num_inference_steps=2,
+                    seed=SEED,
+                )
         profiler = BenchmarkProfiler()
         t_gen0 = time.perf_counter()
         output = run_warm_generation(
