@@ -181,20 +181,25 @@ struct GeneralizedMoeGate {
 
 #endif
 
-#if defined(COMPILE_FOR_NCRISC)
+#if defined(MOE_GATE_READER)
         // ================================================================
-        // NCRISC: No-op - sharded buffer setup done in kernel file
+        // Reader: No-op - sharded buffer setup done in kernel file
         // ================================================================
         void impl() {}
 
-#elif defined(COMPILE_FOR_BRISC)
+#elif defined(MOE_GATE_WRITER)
         // ================================================================
-        // BRISC: Wait for compute to finish
+        // Writer: Wait for compute to finish
         // ================================================================
         template <typename Dfb>
         void impl(Dfb& output_cb, Dfb& output_indices_cb) {
             output_indices_cb.wait_front(1);
             output_cb.wait_front(1);
+#ifdef ARCH_QUASAR
+            // Quasar firmware waits at exit until every bound DFB is empty; the bytes stay in the output shards.
+            output_indices_cb.pop_front(1);
+            output_cb.pop_front(1);
+#endif
         }
 
 #elif defined(COMPILE_FOR_TRISC)
@@ -346,6 +351,16 @@ struct GeneralizedMoeGate {
                 output_indices_cb.push_back(1);
                 tile_regs_release();
             }
+#ifdef ARCH_QUASAR
+            // Quasar firmware waits at exit until every bound DFB is empty; dummy_unpack orders each POP after
+            // its WAIT.
+            dummy_unpack(CTArgs::input_indices_cb);
+            input_indices_cb.pop_front(CTArgs::num_blocks);
+            if constexpr (CTArgs::num_blocks == 1) {
+                dummy_unpack(CTArgs::bias_cb);
+                bias_cb.pop_front(1);
+            }
+#endif
         }
 #endif
     };  // class Op

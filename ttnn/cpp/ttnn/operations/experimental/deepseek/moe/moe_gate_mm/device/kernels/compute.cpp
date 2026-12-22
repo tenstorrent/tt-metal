@@ -376,6 +376,13 @@ void kernel_main() {
         pack_tile</*out_of_order_output=*/true>(0, cb_s2c_out_id, /*output_tile_index=*/0);
         cb_s2c_out.push_back(1);
         tile_regs_release();
+#ifdef ARCH_QUASAR
+        // Quasar firmware waits at exit until every bound DFB is empty: retire the final top8 tile (it stays in the
+        // output shard), with dummy_unpack ordering the POP after its WAIT.
+        cb_s2c_out.wait_front(1);
+        dummy_unpack(cb_s2c_out_id);
+        cb_s2c_out.pop_front(1);
+#endif
 
         // Let DM1 know that we are done
         cb_c2w_rdy.reserve_back(1);
