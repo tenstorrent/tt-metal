@@ -9,7 +9,8 @@ Usage:
 
 Description:
     PCIe link state and error counters of every device the host reaches over PCIe, one row per device.
-    Everything is read from the host's sysfs (/sys/bus/pci/devices/<BDF>): the chip itself is not
+    Everything is read from sysfs (/sys/bus/pci/devices/<BDF>) of the host the device is in, through
+    tt-exalens' file access, so with --remote-exalens it is the server's sysfs. The chip itself is not
     accessed, so a device that stopped answering earlier in the triage run gets its row too.
 
     Link Speed and Link Width are what the link trained to; Max Speed and Max Width are what the card
@@ -31,19 +32,17 @@ Owner:
 """
 
 from dataclasses import dataclass
-from pathlib import Path
-import re
 
 from ttexalens.context import Context
 from ttexalens.device import Device
+from ttexalens.server import FileAccessApi
 
 from run_checks import run as get_run_checks
 from triage import ScriptConfig, log_check_device, log_warning_device, run_script, triage_field
 
 script_config = ScriptConfig(depends=["run_checks"])
 
-PCI_DEVICES = Path("/sys/bus/pci/devices")
-PCI_ADDRESS = re.compile(r"^[0-9a-f]{4}:[0-9a-f]{2}:[0-9a-f]{2}\.[0-9a-f]$")
+PCI_DEVICES = "/sys/bus/pci/devices"
 # File of the kernel's AER statistics -> the line that holds its total
 AER_FILES = {
     "correctable": ("aer_dev_correctable", "TOTAL_ERR_COR"),
@@ -76,25 +75,26 @@ class PcieHealthRow:
     uncorrected_detail: str | None = triage_field("Uncorrected Detail", verbose=1)
 
 
-def read_text(path: Path) -> str | None:
+def read_text(file_api: FileAccessApi, path: str) -> str | None:
+    """A sysfs file of the host the device is in: this host, or the server's with --remote-exalens."""
     try:
-        return path.read_text().strip()
-    except OSError:
+        return file_api.get_file(path).strip()
+    except Exception:
         return None
 
 
-def read_int(path: Path) -> int | None:
-    text = read_text(path)
+def read_int(file_api: FileAccessApi, path: str) -> int | None:
+    text = read_text(file_api, path)
     try:
         return int(text) if text is not None else None
     except ValueError:
         return None
 
 
-def read_aer(device_path: Path, kind: str) -> AerCounts:
+def read_aer(file_api: FileAccessApi, device_path: str, kind: str) -> AerCounts:
     """One AER statistics file: a line per kind of error, "<name> <count>", and a last line with the total."""
     file_name, total_name = AER_FILES[kind]
-    text = read_text(device_path / file_name)
+    text = read_text(file_api, f"{device_path}/{file_name}")
     if text is None:
         return AerCounts(None, None)
     total = 0
@@ -113,36 +113,38 @@ def read_aer(device_path: Path, kind: str) -> AerCounts:
     return AerCounts(total, ", ".join(kinds) or None)
 
 
-def upstream_bridge(device_path: Path) -> Path | None:
-    """The PCI port the device is plugged into: the directory above the device's own in sysfs."""
-    try:
-        parent = device_path.resolve().parent
-    except OSError:
-        return None
-    return parent if PCI_ADDRESS.match(parent.name) else None
+def pci_address(file_api: FileAccessApi, device_path: str) -> str | None:
+    """The PCI address in the uevent file of a sysfs directory, or None if it is not a PCI device's."""
+    for line in (read_text(file_api, f"{device_path}/uevent") or "").splitlines():
+        if line.startswith("PCI_SLOT_NAME="):
+            return line.split("=", 1)[1]
+    return None
 
 
-def check_pcie_health(device: Device, pci_bdfs: dict[int, str]) -> PcieHealthRow | None:
+def check_pcie_health(device: Device, pci_bdfs: dict[int, str], file_api: FileAccessApi) -> PcieHealthRow | None:
     bdf = pci_bdfs.get(device.id)
     if not bdf:
         return None
-    device_path = PCI_DEVICES / bdf
-    if not device_path.exists():
+    device_path = f"{PCI_DEVICES}/{bdf}"
+    if pci_address(file_api, device_path) is None:
         log_warning_device(device, f"PCI device {bdf} is not visible in {PCI_DEVICES}: its PCIe state cannot be read.")
         return None
 
-    link_speed = read_text(device_path / "current_link_speed")
-    max_speed = read_text(device_path / "max_link_speed")
-    link_width = read_int(device_path / "current_link_width")
-    max_width = read_int(device_path / "max_link_width")
-    correctable = read_aer(device_path, "correctable")
-    nonfatal = read_aer(device_path, "nonfatal")
-    fatal = read_aer(device_path, "fatal")
+    link_speed = read_text(file_api, f"{device_path}/current_link_speed")
+    max_speed = read_text(file_api, f"{device_path}/max_link_speed")
+    link_width = read_int(file_api, f"{device_path}/current_link_width")
+    max_width = read_int(file_api, f"{device_path}/max_link_width")
+    correctable = read_aer(file_api, device_path, "correctable")
+    nonfatal = read_aer(file_api, device_path, "nonfatal")
+    fatal = read_aer(file_api, device_path, "fatal")
 
-    bridge_path = upstream_bridge(device_path)
-    bridge_correctable = read_aer(bridge_path, "correctable") if bridge_path else AerCounts(None, None)
-    bridge_nonfatal = read_aer(bridge_path, "nonfatal") if bridge_path else AerCounts(None, None)
-    bridge_fatal = read_aer(bridge_path, "fatal") if bridge_path else AerCounts(None, None)
+    # The port the device is plugged into is the directory above the device's own; the path goes through the
+    # device's symlink, so ".." lands there. On a root bus that directory is not a PCI device.
+    bridge_path = f"{device_path}/.."
+    bridge = pci_address(file_api, bridge_path)
+    bridge_correctable = read_aer(file_api, bridge_path, "correctable") if bridge else AerCounts(None, None)
+    bridge_nonfatal = read_aer(file_api, bridge_path, "nonfatal") if bridge else AerCounts(None, None)
+    bridge_fatal = read_aer(file_api, bridge_path, "fatal") if bridge else AerCounts(None, None)
 
     uncorrected = (nonfatal.total or 0) + (fatal.total or 0) + (bridge_nonfatal.total or 0) + (bridge_fatal.total or 0)
     uncorrected_detail = "; ".join(
@@ -172,7 +174,7 @@ def check_pcie_health(device: Device, pci_bdfs: dict[int, str]) -> PcieHealthRow
         correctable=correctable.total,
         nonfatal=nonfatal.total,
         fatal=fatal.total,
-        bridge=bridge_path.name if bridge_path else None,
+        bridge=bridge,
         bridge_correctable=bridge_correctable.total,
         bridge_nonfatal=bridge_nonfatal.total,
         bridge_fatal=bridge_fatal.total,
@@ -185,7 +187,7 @@ def run(args, context: Context):
     run_checks = get_run_checks(args, context)
     pci_bdfs = context.cluster_descriptor.get_chip_pci_bdfs()
     return run_checks.run_per_device_check(
-        lambda device: check_pcie_health(device, pci_bdfs), include_broken_devices=True
+        lambda device: check_pcie_health(device, pci_bdfs, context.file_api), include_broken_devices=True
     )
 
 
