@@ -68,7 +68,8 @@ _TILES = r"""
 
 constexpr uint32_t NBW = get_compile_time_arg_val(0);    // bitmap words a row = tile columns
 constexpr uint32_t TCMAX = get_compile_time_arg_val(1);  // tile columns a core at most
-constexpr auto b_args = TensorAccessorArgs<2>();
+constexpr uint32_t RISC = get_compile_time_arg_val(2);   // 0 / 1: this RISC takes the core's tiles j with j % 2 == RISC
+constexpr auto b_args = TensorAccessorArgs<3>();
 constexpr auto o_args = TensorAccessorArgs<b_args.next_compile_time_args_offset()>();
 constexpr uint32_t TILE_B = 2048;
 
@@ -76,18 +77,19 @@ void kernel_main() {
     const uint32_t bits = get_arg_val<uint32_t>(0);
     const uint32_t out = get_arg_val<uint32_t>(1);
     const uint32_t tr = get_arg_val<uint32_t>(2);                                   // my tile row
-    const uint32_t t0 = get_arg_val<uint32_t>(3), t1 = get_arg_val<uint32_t>(4);   // my tile columns [t0, t1)
+    const uint32_t t0 = get_arg_val<uint32_t>(3), t1 = get_arg_val<uint32_t>(4);   // the core's tile columns [t0, t1)
     if (t1 <= t0) {
         return;
     }
     const auto B = TensorAccessor(b_args, bits, NBW * 4);
     const auto O = TensorAccessor(o_args, out, TILE_B);
     const uint32_t n = t1 - t0;
-    const uint32_t wbuf = (get_write_ptr(0) + 63) & ~63u;  // 32 rows x TCMAX words (+ the alignment pad of each row's read)
     const uint32_t rowb = ((TCMAX + 16) * 4 + 63) & ~63u;
-    const uint32_t ninf = wbuf + 32 * rowb;                // the -inf tile
-    const uint32_t tbuf = ninf + TILE_B;                   // two tiles being assembled (double buffer)
-    // the 32 rows' words [t0, t1): read from a 64 B aligned start (DRAM reads), the row's words at off
+    const uint32_t mine = 32 * rowb + 4 * TILE_B + 4096 + 64;            // this RISC's share of the CB
+    const uint32_t wbuf = ((get_write_ptr(0) + 63) & ~63u) + RISC * mine;  // 32 rows x the range's words
+    const uint32_t ninf = wbuf + 32 * rowb;                                // the -inf tile
+    const uint32_t tbuf = ninf + TILE_B;                                   // two tiles being assembled
+    const uint32_t lutb = tbuf + 2 * TILE_B;                               // 256 x 4 words: a byte of bits -> 8 bf16
     const uint32_t a0 = (t0 * 4) & ~63u;
     const uint32_t off = t0 * 4 - a0;
     const uint32_t len = ((off + n * 4) + 63) & ~63u;
@@ -98,11 +100,15 @@ void kernel_main() {
     for (uint32_t i = 0; i < TILE_B / 4; ++i) {
         ni[i] = 0xFF80FF80u;
     }
+    volatile tt_l1_ptr uint32_t* lut = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(lutb);
+    for (uint32_t v = 0; v < 256; ++v) {  // (word q of byte v: bits 2q (low half) and 2q + 1; 0 where set, -inf where not)
+        for (uint32_t q = 0; q < 4; ++q) {
+            lut[v * 4 + q] = (((v >> (2 * q)) & 1u) ? 0u : 0xFF80u) | (((v >> (2 * q + 1)) & 1u) ? 0u : 0xFF800000u);
+        }
+    }
     noc_async_read_barrier();
-    // (a bf16 pair word of bits b0 (low half) and b1: 0 where the bit is set, -inf where not)
-    const uint32_t lut[4] = {0xFF80FF80u, 0xFF800000u, 0x0000FF80u, 0x00000000u};
     uint32_t slot = 0;
-    for (uint32_t j = 0; j < n; ++j) {
+    for (uint32_t j = RISC; j < n; j += 2) {
         uint32_t any = 0;
         for (uint32_t i = 0; i < 32; ++i) {
             any |= reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wbuf + i * rowb + off)[j];
@@ -115,21 +121,27 @@ void kernel_main() {
         if (slot == 0) {
             noc_async_writes_flushed();  // (the slot's previous tile has left L1)
         }
-        const uint32_t tb = tbuf + slot * TILE_B;
-        volatile tt_l1_ptr uint32_t* tw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tb);
+        volatile tt_l1_ptr uint32_t* tw = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(tbuf + slot * TILE_B);
         for (uint32_t i = 0; i < 32; ++i) {
             const uint32_t w = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(wbuf + i * rowb + off)[j];
             // faces: 0 rows 0-15 cols 0-15, 1 rows 0-15 cols 16-31, 2 rows 16-31 cols 0-15, 3 rows 16-31 cols 16-31; 16 x 16 row-major
             const uint32_t fr = (i >> 4) * 2, rr = i & 15u;
             for (uint32_t h = 0; h < 2; ++h) {
-                const uint32_t half = (w >> (16 * h)) & 0xFFFFu;
                 volatile tt_l1_ptr uint32_t* d = tw + ((fr + h) * 256 + rr * 16) / 2;
-                for (uint32_t q = 0; q < 8; ++q) {
-                    d[q] = lut[(half >> (2 * q)) & 3u];
+                const uint32_t half = (w >> (16 * h)) & 0xFFFFu;
+                if (half == 0) {
+                    for (uint32_t q = 0; q < 8; ++q) {
+                        d[q] = 0xFF80FF80u;
+                    }
+                    continue;
                 }
+                volatile tt_l1_ptr uint32_t* l0 = lut + (half & 0xFFu) * 4;
+                volatile tt_l1_ptr uint32_t* l1 = lut + (half >> 8) * 4;
+                d[0] = l0[0], d[1] = l0[1], d[2] = l0[2], d[3] = l0[3];
+                d[4] = l1[0], d[5] = l1[1], d[6] = l1[2], d[7] = l1[3];
             }
         }
-        noc_async_write(tb, dst, TILE_B);
+        noc_async_write(tbuf + slot * TILE_B, dst, TILE_B);
         slot ^= 1;
     }
     noc_async_write_barrier();
@@ -175,7 +187,7 @@ class CandBias:
     def _cores(self, n):
         return [ttnn.CoreCoord(i % self.gx, i // self.gx) for i in range(n)]
 
-    def _prog(self, src, kernel, cores, args, ct, cb_bytes):
+    def _prog(self, src, kernel, cores, args, ct, cb_bytes, riscs=None):
         crs = ttnn.CoreRangeSet([ttnn.CoreRange(c, c) for c in cores])
         rt = ttnn.RuntimeArgs()
         for c, a in zip(cores, args):
@@ -188,17 +200,20 @@ class CandBias:
                 format_descriptors=[ttnn.CBFormatDescriptor(0, ttnn.uint8, cb_bytes)],
             )
         ]
+        procs = [
+            (ttnn.DataMovementProcessor.RISCV_0, ttnn.NOC.RISCV_0_default),
+            (ttnn.DataMovementProcessor.RISCV_1, ttnn.NOC.RISCV_1_default),
+        ]
         prog.kernels = [
             ttnn.KernelDescriptor(
                 kernel_source=kernel,
                 source_type=ttnn.KernelDescriptor.SourceType.SOURCE_CODE,
                 core_ranges=crs,
-                compile_time_args=ct,
+                compile_time_args=ct if riscs is None else ct[:2] + [r] + ct[2:],
                 runtime_args=rt,
-                config=ttnn.DataMovementConfigDescriptor(
-                    processor=ttnn.DataMovementProcessor.RISCV_0, noc=ttnn.NOC.RISCV_0_default
-                ),
+                config=ttnn.DataMovementConfigDescriptor(processor=procs[r][0], noc=procs[r][1]),
             )
+            for r in ([0] if riscs is None else riscs)
         ]
         md = ttnn.MeshProgramDescriptor()
         R, C = tuple(self.mesh.shape)
@@ -226,8 +241,11 @@ class CandBias:
             for s in range(per_tr):
                 args.append(a + [tr, min(self.nbw, s * span), min(self.nbw, (s + 1) * span)])
         rowb = (((span + 16) * 4) + 63) // 64 * 64
-        cb = 64 + 32 * rowb + 3 * 2048 + 64
-        return self._prog(self.bits, _TILES, cores, args, [self.nbw, span] + _acc(self.bits) + _acc(self.bias), cb)
+        mine = 32 * rowb + 4 * 2048 + 4096 + 64
+        cb = 64 + 2 * mine + 64
+        return self._prog(
+            self.bits, _TILES, cores, args, [self.nbw, span] + _acc(self.bits) + _acc(self.bias), cb, riscs=[0, 1]
+        )
 
     def __call__(self, cands):
         assert cands.dtype == ttnn.uint32 and int(cands.shape[-1]) == self.k and int(cands.shape[-2]) == self.sq, (

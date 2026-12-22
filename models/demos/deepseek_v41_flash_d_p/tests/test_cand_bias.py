@@ -72,8 +72,8 @@ def test_cand_bias(mesh, nb):
         assert same_ref and same_def, (nb, kind, int((a != b).sum()))
         ttnn.deallocate(ref)
         ttnn.deallocate(cands)
-    cands = _up(mesh, _cands(g, nb, "uniform").to(torch.int32).reshape(1, 1, SQ, K), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
-    for side in ("stock", "cb", "stock", "cb"):
+    for kind, side in [(k, s) for k in ("uniform", "low") for s in ("stock", "cb", "stock", "cb")]:
+        cands = _up(mesh, _cands(g, nb, kind).to(torch.int32).reshape(1, 1, SQ, K), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT)
         ttnn.synchronize_device(mesh)
         t0 = time.perf_counter()
         for _ in range(RUNS):
@@ -83,6 +83,7 @@ def test_cand_bias(mesh, nb):
                 ttnn.deallocate(reference(neg, cands, src))
         ttnn.synchronize_device(mesh)
         print(
-            f"CB timing nb {nb} {side}: {1e6 * (time.perf_counter() - t0) / RUNS:.1f} us a call (wall, synced)",
+            f"CB timing nb {nb} {kind} {side}: {1e6 * (time.perf_counter() - t0) / RUNS:.1f} us a call (wall, synced)",
             flush=True,
         )
+        ttnn.deallocate(cands)
