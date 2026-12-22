@@ -13,12 +13,12 @@ import os
 
 import pytest
 import torch
-from helpers.data_format_inference import data_formats
 from helpers.format_config import DataFormat, FormatConfig
-from helpers.golden_generators import (
-    MatmulGolden,
-    UnarySFPUGolden,
-    get_golden_generator,
+from helpers.golden_generator.heavyweight.operations import (
+    QUASAR,
+    Exp,
+    SfpuSpec,
+    get_golden,
 )
 from helpers.llk_params import (
     ApproximationMode,
@@ -28,7 +28,6 @@ from helpers.llk_params import (
     MathOperation,
     PerfRunType,
     SfpuImpl,
-    Transpose,
     format_dict,
 )
 from helpers.matmul_sweep import generate_tile_dims
@@ -43,7 +42,7 @@ from helpers.param_config import (
 from helpers.perf.core import create_test_or_perf_config
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import StimuliSpec, generate_stimuli
-from helpers.test_config import TestConfig
+from helpers.test_config import TestConfig, skip_if_direct_golden_unsupported
 from helpers.test_variant_parameters import (
     APPROX_MODE,
     CRK_TILE_DIMM,
@@ -65,8 +64,8 @@ from quasar.test_eltwise_unary_sfpu_quasar import (
     SFPU_UNARY_FORMATS,
     prepare_inputs_for_operation,
 )
-from quasar.test_matmul_quasar import transpose_matmul_b_golden
 from quasar.test_sfpu_add_parallel_matmul_quasar import (
+    parallel_matmul_golden,
     parallel_matmul_transpose_modes,
 )
 
@@ -241,50 +240,6 @@ def test_sfpu_exp_parallel_matmul_quasar(
 
     matmul_dims = generate_tile_dims((input_A_dimensions, input_B_dimensions))
 
-    if not is_perf:
-        formats_config = data_formats(
-            input_format=formats.input_format,
-            input_format_B=formats.input_format,
-            output_format=formats.output_format,
-            is_fp32_dest_acc_en=dest_acc,
-            num_iterations=1,
-            unpacking_to_dest=False,
-            unpacking_to_srcs=True,
-        )[0]
-        pack_src_format = formats_config.pack_src
-
-        src_B_golden = src_B
-        if unpack_transpose_faces == Transpose.Yes:
-            src_B_golden = transpose_matmul_b_golden(
-                src_B, formats.input_format, tile_cnt_B, input_B_dimensions
-            )
-
-        generate_matmul_golden = get_golden_generator(MatmulGolden)
-        golden_matmul = generate_matmul_golden(
-            src_A,
-            src_B_golden,
-            formats.output_format,
-            MathFidelity.LoFi,
-            input_A_dimensions=input_A_dimensions,
-            input_B_dimensions=input_B_dimensions,
-            tilize=True,
-            input_A_format=formats.input_format,
-            input_B_format=formats.input_format,
-            math_format=pack_src_format,
-            dest_acc=dest_acc,
-        )
-
-        generate_exp_golden = get_golden_generator(UnarySFPUGolden)
-        golden_exp = generate_exp_golden(
-            MathOperation.Exp,
-            src_exp,
-            formats.output_format,
-            dest_acc,
-            formats.input_format,
-            exp_input_dimensions,
-            unpack_to_srcs=True,
-        )
-
     num_faces = 4
     torch_format = format_dict[formats.output_format]
 
@@ -344,7 +299,24 @@ def test_sfpu_exp_parallel_matmul_quasar(
         configuration.run(perf_report)
         return
 
+    skip_if_direct_golden_unsupported("the heavyweight golden")
     outcome = configuration.run()
+    golden_exp = get_golden(
+        SfpuSpec(Exp(approx_mode), unpack_to_srcs=True), QUASAR
+    ).run(
+        src_exp,
+        formats.input_format,
+        formats.output_format,
+        dest_acc=dest_acc,
+    )
+    golden_matmul = parallel_matmul_golden(
+        formats,
+        dest_acc,
+        unpack_transpose_faces,
+        (src_A, tilized_A, input_A_dimensions),
+        (src_B, tilized_B, input_B_dimensions, tile_cnt_B),
+        matmul_dims,
+    )
 
     res_exp = torch.tensor(outcome.result, dtype=torch_format)
     res_matmul = torch.tensor(

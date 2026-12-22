@@ -60,6 +60,7 @@ from .pipelines.sfpu_binary_bcast import SfpuBinaryBcast
 from .pipelines.sfpu_ema import Ema
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
+from .pipelines.sfpu_unary import Exp
 from .pipelines.sfpu_welfords import Welfords, WelfordsLayout, WelfordsSlot
 from .specs import (
     OP_SPECS,
@@ -123,6 +124,7 @@ __all__ = [
     "Square",
     "Swiglu",
     "Ema",
+    "Exp",
     "Welfords",
     "WelfordsLayout",
     "WelfordsSlot",
