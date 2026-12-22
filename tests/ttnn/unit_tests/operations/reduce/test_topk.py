@@ -776,6 +776,33 @@ def test_topk_low_tile_row_multicore(H, W, k, largest, device):
 @pytest.mark.parametrize(
     "H, W, k",
     (
+        (32, 128, 8),  # MoE router shape; Wormhole multi-core from W=128 at <= 2 tile rows
+        (32, 128, 64),  # only split 64 fits, which is not wider than k: must stay single-core
+        (64, 256, 64),  # split must be 128, not 64
+        (128, 256, 32),  # 4 tile rows
+        (256, 1024, 64),  # 8 tile rows
+        (384, 2048, 64),  # 12 tile rows
+        (512, 4096, 32),  # 16 tile rows
+        (576, 4096, 32),  # 18 tile rows: past the table, single-core below W=8192
+    ),
+)
+@pytest.mark.parametrize("largest", (True, False))
+def test_topk_tile_row_width_gate(H, W, k, largest, device):
+    # Shapes whose factory depends on the Wormhole tile-row width gate; correct on every arch.
+    torch.manual_seed(2005)
+    t = torch.randn((1, 1, H, W), dtype=torch.bfloat16)
+    x = ttnn.from_torch(t, ttnn.bfloat16, layout=ttnn.TILE_LAYOUT, device=device)
+    v, i = ttnn.topk(x, k, dim=-1, largest=largest, sorted=True)
+    got_v = ttnn.to_torch(v).float()
+    got_i = ttnn.to_torch(i, dtype=torch.int64)
+    ref_v, _ = torch.topk(t.float(), k, dim=-1, largest=largest, sorted=True)
+    assert torch.equal(got_v, ref_v), f"values mismatch: max_diff={(got_v - ref_v).abs().max():.4f}"
+    assert torch.equal(torch.gather(t.float(), -1, got_i), got_v), "indices do not point at returned values"
+
+
+@pytest.mark.parametrize(
+    "H, W, k",
+    (
         (32, 4096, 32),  # 1 tile row
         (64, 4096, 64),  # 2 tile rows
     ),

@@ -349,7 +349,10 @@ bool should_route_to_topk_large_indices(
         // stable), the device op's own Ht-aware eligibility still upgrades
         // low-tile-row cells from single-core to multi-core.
         const bool multicore_ineligible_ignoring_low_ht_arm = !ttnn::prim::topk_multicore_structurally_eligible(
-            padded_width, ttnn::prim::constants::multi_core_low_ht_max_tile_rows + 1, k);
+            padded_width,
+            ttnn::prim::constants::multi_core_low_ht_max_tile_rows + 1,
+            k,
+            transformed_tensor.device()->arch());
         const bool wide_arm =
             multicore_ineligible_ignoring_low_ht_arm && padded_width >= small_k_route_min_padded_width;
         if (!wide_arm) {

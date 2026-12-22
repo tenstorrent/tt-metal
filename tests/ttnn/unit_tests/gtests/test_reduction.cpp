@@ -843,6 +843,60 @@ TEST(TopkCoreConfigModel, SelectsFittedMakespanMinimum) {
     }
 }
 
+// A split of k or fewer values per local core returns wrong values, so no config may use one.
+TEST(TopkCoreConfigModel, SplitWiderThanK) {
+    constexpr uint32_t l1_size = 1464 * 1024;  // WH L1 per core
+    constexpr uint32_t value_tile_size = tt::tile_size(tt::DataFormat::Float16_b);
+    constexpr uint32_t index_tile_size = tt::tile_size(tt::DataFormat::UInt16);
+    constexpr uint32_t min_dim = ttnn::prim::constants::min_dim_per_core;
+    const tt::tt_metal::CoreRange core_range({0, 0}, {7, 7});  // N150 grid
+    EXPECT_FALSE(
+        ttnn::prim::find_topk_core_config(128, min_dim, 64, 64, core_range, l1_size, value_tile_size, index_tile_size)
+            .has_value());
+    for (const uint32_t width : {256u, 512u, 1024u}) {
+        const auto config = ttnn::prim::find_topk_core_config(
+            width, min_dim, width / 2, 64, core_range, l1_size, value_tile_size, index_tile_size);
+        ASSERT_TRUE(config.has_value()) << "W=" << width;
+        EXPECT_GT(config->split_size, 64) << "W=" << width;
+    }
+}
+
+// Wormhole lowers the multi-core width floor for up to 16 tile rows; Blackhole is unchanged.
+TEST(TopkMulticoreEligibility, WormholeGatesByTileRows) {
+    using ttnn::prim::topk_multicore_structurally_eligible;
+    constexpr auto wh = tt::ARCH::WORMHOLE_B0;
+    constexpr auto bh = tt::ARCH::BLACKHOLE;
+    struct Case {
+        uint32_t width;
+        uint32_t tile_rows;
+        bool wormhole;
+        bool blackhole;
+    };
+    const std::array<Case, 13> cases{{
+        {64, 1, false, false},
+        {128, 1, true, false},
+        {128, 2, true, false},
+        {128, 4, false, false},
+        {256, 4, true, false},
+        {512, 8, false, false},
+        {1024, 8, true, false},
+        {1024, 12, false, false},
+        {2048, 12, true, false},
+        {2048, 16, false, false},
+        {4096, 16, true, false},
+        {4096, 17, false, false},
+        {8192, 128, true, true},
+    }};
+    for (const auto& c : cases) {
+        EXPECT_EQ(topk_multicore_structurally_eligible(c.width, c.tile_rows, 32, wh), c.wormhole)
+            << "W=" << c.width << " rows=" << c.tile_rows;
+        EXPECT_EQ(topk_multicore_structurally_eligible(c.width, c.tile_rows, 32, bh), c.blackhole)
+            << "W=" << c.width << " rows=" << c.tile_rows;
+    }
+    EXPECT_FALSE(topk_multicore_structurally_eligible(96, 1, 32, wh));   // not a power of two
+    EXPECT_FALSE(topk_multicore_structurally_eligible(128, 1, 65, wh));  // k above the multi-core limit
+}
+
 // ---------------------------------------------------------------------------
 // prod: prod_all (dim=None), prod_nc (dim 0), dim=-1 via permute + prod_nc
 // ---------------------------------------------------------------------------
