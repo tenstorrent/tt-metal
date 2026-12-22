@@ -4,8 +4,9 @@
 
 #pragma once
 
+#include <cstdint>
+
 #include "sfpu/ckernel_sfpu_converter.h"
-#include "ckernel_sfpu_polyval.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -37,6 +38,20 @@ constexpr float CW_EXPM1_H_TOP1 = 4.1875664145e-02f;
 constexpr float CW_EXPM1_H_TOP0 = 8.3751315251e-03f;
 #endif
 
+// A 32-bit literal as two separate SFPLOADI instructions. sfpi emits the same two instructions for a literal, but
+// always next to each other; split, each one can sit between a multiply-add and the instruction that reads its
+// result, where the reader would otherwise wait one cycle.
+// Low half: LReg = {0, bits[15:0]}, writes the whole register.
+template <typename V>
+sfpi_inline V expm1_cw_literal_low(std::uint32_t bits) {
+    return __builtin_rvtt_sfploadi(ckernel::instrn_buffer, bits & 0xFFFFu, 0, 0, sfpi::SFPLOADI_MOD0_USHORT);
+}
+// High half: LReg[31:16] = bits[31:16], LReg[15:0] kept. `low` is what expm1_cw_literal_low returned for the same bits.
+template <typename V>
+sfpi_inline V expm1_cw_literal_high(V low, std::uint32_t bits) {
+    return __builtin_rvtt_sfploadi_lv(ckernel::instrn_buffer, low.get(), bits >> 16, 0, 0, sfpi::SFPLOADI_MOD0_UPPER);
+}
+
 /**
  * @brief exp(x) - 1 for x clamped to >= -87, with its five loop-invariant fp32 constants supplied by the caller.
  *
@@ -66,30 +81,56 @@ constexpr float CW_EXPM1_H_TOP0 = 8.3751315251e-03f;
 template <typename K, typename HI, typename LO, typename T1, typename T0>
 sfpi_inline sfpi::vFloat expm1_cw_clamped(
     sfpi::vFloat x, K inv_ln2, HI neg_ln2_hi, LO neg_ln2_lo, T1 h_top1, T0 h_top0) {
+    // Order of the instructions. The float path (range reduction, Horner chain, reconstruction) is one chain of
+    // multiply-adds in which every step reads the result of the step before, and a multiply-add result is
+    // written one cycle late: an instruction that reads it directly behind waits a cycle. The instructions of
+    // the 2^k path (the two halves of the bias literal, the integer subtract, SFPSETEXP, two_k - 1) depend only
+    // on tmp, and a coefficient literal depends on nothing, so they are placed between the steps of the float
+    // path, and the compiler keeps this order. Operations, operands and the order of the float steps are those
+    // of the straightforward form:
+    //   tmp = x * inv_ln2 + c231;  k_f = tmp - c231;  r = k_f * neg_ln2_hi + x;  r = r + k_f * neg_ln2_lo;
+    //   h = r * PolynomialEvaluator::eval(r, 1.0f, ..., h_top1, h_top0);
+    //   two_k = setexp(1.0f, as<vInt>(tmp) - kC231Bias);  return (two_k - 1.0f) + two_k * h;
+
     // Clamp to prevent exponent underflow (k < -127 wraps setexp)
     x = sfpi::max(x, -87.0f);
 
     // Cody-Waite range reduction: x = k*ln(2) + r
     const sfpi::vFloat c231 = Converter::as_float(0x4B400000U);
     sfpi::vFloat tmp = x * inv_ln2 + c231;
+    // 0x4B3FFF81 = 0x4B400000 - 127: fuses k_int ISUB + bias IADD into a single ISUB
+    constexpr std::uint32_t kC231Bias = 0x4B3FFF81;
+    sfpi::vInt k_bits = expm1_cw_literal_low<sfpi::vInt>(kC231Bias);
     sfpi::vFloat k_f = tmp - c231;
+    k_bits = expm1_cw_literal_high(k_bits, kC231Bias);
     sfpi::vFloat r = k_f * neg_ln2_hi + x;
+    k_bits = sfpi::as<sfpi::vInt>(tmp) - k_bits;
     r = r + k_f * neg_ln2_lo;
 
-    // expm1(r) = r * h(r), Horner evaluation of h
+    // expm1(r) = r * h(r), Horner evaluation of h from h_top0 down. The first literal coefficient is split
+    // around the first step, the others are loaded where they are used.
 #ifdef INP_FLOAT32
-    sfpi::vFloat h =
-        PolynomialEvaluator::eval(r, 1.0f, 5.0000000000e-01f, 1.6666504741e-01f, 4.1666239500e-02f, h_top1, h_top0);
+    constexpr float h_first = 4.1666239500e-02f;
 #else
-    sfpi::vFloat h = PolynomialEvaluator::eval(r, 1.0f, 4.9999371171e-01f, 1.6666433215e-01f, h_top1, h_top0);
+    constexpr float h_first = 1.6666433215e-01f;
 #endif
-    h = r * h;
-
+    constexpr std::uint32_t h_first_bits = __builtin_bit_cast(std::uint32_t, h_first);
+    sfpi::vFloat h_coeff = expm1_cw_literal_low<sfpi::vFloat>(h_first_bits);
+    sfpi::vFloat h = h_top1 + r * h_top0;
+    h_coeff = expm1_cw_literal_high(h_coeff, h_first_bits);
+    h = h_coeff + r * h;
+#ifdef INP_FLOAT32
+    h = 1.6666504741e-01f + r * h;
+    h = 5.0000000000e-01f + r * h;
+#else
+    h = 4.9999371171e-01f + r * h;
+#endif
     // Reconstruct: exp(x)-1 = (2^k - 1) + 2^k * expm1(r)
-    // 0x4B3FFF81 = 0x4B400000 - 127: fuses k_int ISUB + bias IADD into a single ISUB
-    constexpr int kC231Bias = 0x4B3FFF81;
-    sfpi::vFloat two_k = sfpi::setexp(1.0f, sfpi::as<sfpi::vInt>(tmp) - kC231Bias);
-    return (two_k - 1.0f) + two_k * h;
+    sfpi::vFloat two_k = sfpi::setexp(1.0f, k_bits);
+    h = 1.0f + r * h;
+    sfpi::vFloat two_k_minus_1 = two_k - 1.0f;
+    h = r * h;
+    return two_k_minus_1 + two_k * h;
 }
 
 sfpi_inline sfpi::vFloat expm1_cw_clamped(sfpi::vFloat x) {
