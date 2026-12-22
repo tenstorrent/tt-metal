@@ -52,12 +52,13 @@ def _golden_function(input_tensor: ttnn.Tensor, scale=None, mask=None, *_, **__)
     import torch
 
     # The public API names these scale and mask and makes both optional.
+    output_dtype = input_tensor.dtype
     input_tensor = input_tensor.float()
     if scale is not None:
         input_tensor = input_tensor * scale
     if mask is not None:
         input_tensor = input_tensor + mask
-    return torch.softmax(input_tensor, dim=-1)
+    return torch.softmax(input_tensor, dim=-1).to(output_dtype)
 
 
 ttnn.attach_golden_function(
