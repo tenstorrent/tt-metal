@@ -1617,3 +1617,20 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   "TW1_MODEL_DET=1 BRINGUP_BATCH_MAX_SEQ=133120 scripts/run_safe_pytest.sh --run-all --no-precompile
   models/demos/deepseek_v41_flash_d_p/tests/test_topk_k512_two_chunk.py::test_topk_k512_two_chunk_model"`.
 - Gate: `gate TW.1 --check` (the model unit skips without TW1_MODEL_DET=1).
+
+## HT.1 attempt 1 (fix, test only, 2026-12-22, rev C c10u02): Hide.tails' basic branch isolation case (STOPPED)
+- New test: tests/packed/test_tails_basic_isolation.py (ISOLATION_TEST, BATCH_SHARED, the full load with HR.1's environment).
+  - Setup: HISTORY_FORMAT=bf16, COMPRESS_KV_SERVED=bf16 and COMPRESSOR_FUSED=off go into the load's frozen snapshot
+    only (DS41-314: no refresh; DS41-570: the environment stays the load's, so the batch reuses the model). A fresh
+    Bench is built under them.
+  - Case: J [0,8192), [8192,14336), then J[14336,16384) | K | L | M [0,2048), compared vs alone and run twice.
+  - Reach counters: a wrapper on Hide.tails plus tail_prepare / chunk_periods on the module that Hide.tails' globals
+    read (DS41-380).
+- Result: the model was reused (0 loads). Then runtime.compile asserted in packed_onecall.sdpa_lanes (bfp4 records
+  only), so the basic branch is unreachable (DS41-616, results/HT.1_report.md). I stopped and changed no model code.
+- Gotcha: a tail plan needs start >= chunk, because the prefetch of 0 periods returns None. The 6144-history small form
+  cannot build a plan.
+- Gotcha: a Bench whose __init__ raises leaks its KV cache and states in the held process. Stop or yield the resident
+  runner afterwards. I ran `resident stop`.
+- Per-chunk values: none touched (test only).
+- Re-run, once DS41-616 is resolved: `gate HT.1 --spec $BRINGUP_SPEC --check --unit HT.1`.

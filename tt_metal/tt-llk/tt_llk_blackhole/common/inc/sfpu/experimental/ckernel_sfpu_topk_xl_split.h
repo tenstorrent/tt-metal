@@ -217,9 +217,11 @@ inline void math_row(const std::uint32_t num_chunks, CopyChunk&& copy_chunk, con
                 }
             }
             const std::uint32_t step = head ? r : c1 * STEPS_PER_CHUNK + r + slot_step0;
-            // A two-chunk K512 row keeps tiles 0 and 1 in the same DEST bank. Wait for PACK before
-            // MATH touches that bank again. Otherwise only overlap a busy previous step (posted > 0).
-            const std::uint32_t need = ((K == 512 && num_chunks == 2) || (paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
+            // Every SFPU part two or more steps back must be done before this copy touches its tiles.
+            // Equivalent to posted - (prev_step_busy ? 1 : 0); it cannot wrap, because prev_step_busy is only
+            // set right after posted++
+            // below. The two cannot co-occur today, but a wrap here is a hang, not a wrong answer.
+            const std::uint32_t need = ((paired && step == 1) || !prev_step_busy) ? posted : posted - 1;
             for (; taken < need; taken++)
             {
                 take_pack_token();

@@ -430,3 +430,14 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
 - Resume --until HT.1: HR.1 continues with the units not yet passed.
 - 18:50 heartbeat: HR.1 continues: deep sweep running first in the batch (model loaded in it): host RAM 121 GB available with the 40-layer load.
 - 19:15 HR.1: deep sweep rc 0 (0 mismatches), fast tier rc 0 (0 mismatches, serving budget met after the reorder), long-path forced reference rc 0 (final hidden 0.1314 vs 0.2422, block set 0); long-path consistency running. Watch re-armed after its 30-min timeout.
+- 19:16 HR.1 PASS -> 02652a20c18: deep sweep 0 mismatches; fast tier 0 mismatches, serving 112 s (<= 330) after the reorder; forced reference final hidden 0.131 / 0.242, top-5 1.0 every segment; consistency 4x2k paths on at 262144 / 1M; 512k golden l02 every metric within limits; 8192 last rung final hidden 0.135 / 0.242, top-5 1.0. HT.1 next.
+- 19:35 heartbeat: HT.1 attempt 1 working; its test file written 19:27 (17 KB), agent's run in the resident runner (full load held: host RAM 121 GB available). test-reviewer started on the file.
+- 19:36 HT.1 agent's gate check: determinism PASS; the new test FAIL in 43 s: packed_onecall.py:172 asserts HISTORY_FORMAT=bfp4 under PACKED_ATTN_ONECALL=on (shipped). Measured: the bf16-history way into Hide.tails' basic branch is refused by the shipped packed path. Agent still working; test-reviewer running.
+- 19:4x HT.1 CUT (overseer, on the test-reviewer's read and the agent's own finding DS41-616): Hide.tails' basic
+  branch is dead on HEAD under every switch (bf16 history: sdpa_lanes asserts bfp4 records, the only attention call
+  of GluedCall; bfp4: every lane has an owned group, tails() returns first). No test can reach it; the segment-end fix
+  there cannot act on the device. Agent attempt 2 aborted (OV-186), task removed from tasks.yaml (TA.1 deps -> HR.1).
+  Its test file moved to /scratch/dnijemcevic/ht1/ (fails on HEAD by construction); its report, BREADCRUMBS and
+  DS41-616 kept. For the owner: remove the dead branch or assert it unreachable (a model change, owner's call).
+- TA.1 prep at this pause: the header reverted to stock in the tree (the 'before' side); TA.1's agent re-applies
+  upstream's change. The probe waiver is written when the orchestrator asks (it holds per agent attempt).

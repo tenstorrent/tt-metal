@@ -1929,6 +1929,26 @@ notes:
   text: 'The run moved to bh-glx-110-c10u02 (rev C Galaxy) on 2026-12-22 ~18:00. Its weight cache and goldens mirror are
     already local: do NOT wait for a wcache tmux session or a pull log; start device work at once. The rev B wording in
     your brief is about the old node; the no-perf-claims rule still holds (perf is judged only by the orchestrator''s A/B).'
+- id: OV-185
+  tasks:
+  - HR.1
+  status: closed
+  t: '2026-12-22T18:43:21'
+  text: 'The overseer stopped attempt 1 (fix): HR.1 failed only on test_packed_fast_tier''s 330 s serving budget: the timer
+    included this batch process''s 40-layer model load (253 s, the test was the first unit of the batch); serving work was
+    ~118 s, every accuracy / isolation check in it passed (0 mismatches, 0 builds). Not a model or test-code problem: the
+    overseer reorders the gate so the load happens before this test and continues the gate. Do nothing.'
+  closed: '2026-12-22T18:44:10'
+  why_closed: overseer reordered HR.1's gate; no agent work
+- id: OV-186
+  tasks:
+  - HT.1
+  status: open
+  t: '2026-12-22T19:37:15'
+  text: 'The overseer stopped attempt 2 (fix): HT.1 cut (overseer + test-reviewer, read from the code): Hide.tails'' basic
+    branch is dead on HEAD under every switch: bf16 history is refused by sdpa_lanes (packed_onecall.py:172, the only attention
+    call of GluedCall), and with bfp4 history every lane has an owned group, so tails() returns before the loop. No test
+    can reach it. Stop; do nothing more.'
 fixes:
 - id: FIX.1
   title: 'Owner order: no padding to get around a kernel limit'

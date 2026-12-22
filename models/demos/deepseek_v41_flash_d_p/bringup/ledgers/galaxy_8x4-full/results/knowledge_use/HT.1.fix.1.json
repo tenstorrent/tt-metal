@@ -1,0 +1,89 @@
+{
+ "used": [
+  {
+   "id": "DS41-314",
+   "how": "the three switches set only in settings.snap (no settings.refresh) for the test's calls, restored after",
+   "traced": null,
+   "cited": true
+  },
+  {
+   "id": "DS41-570",
+   "how": "kept the environment at the load's values so batch.shared_model reused HR.1's model (log: 'model reused'), instead of a load-time env flip",
+   "traced": false,
+   "cited": false
+  },
+  {
+   "id": "DS41-380",
+   "how": "the reach counters patch tail_prepare / chunk_periods on Hide.tails.__globals__['history_gather'] (the module the held class reads)",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-513",
+   "how": "the test's served readout calls model.wait_engram() before reading tails / id history",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [
+  "Hide.tails' basic (non-owned) branch is unreachable with a plan on HEAD: Hide exists only in GluedCall, whose sdpa_lanes asserts HISTORY_FORMAT=bfp4, and bfp4 makes every hidden source owned (added DS41-616)",
+  "a history tail plan (tail_prepare) needs a prefetch of start // chunk > 0 periods: a segment starting in its first chunk period never builds one",
+  "HISTORY_FORMAT=bf16 is listed as a kept switch value, but runtime.compile under PACKED=on fails with it (the settings doc does not say so)"
+ ],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "test-only step; nothing padded"
+  },
+  {
+   "id": "OV-184",
+   "answer": "done",
+   "evidence": "did not wait for a wcache session; the first device run used the resident runner's held model at once"
+  }
+ ],
+ "brief_notes": [
+  {
+   "id": "TEST-REVIEWER (1)",
+   "answer": "done",
+   "evidence": "the three switches set call-time in the frozen snapshot; the batch reused the held model, so no second load. The run then failed in runtime.compile (sdpa_lanes bfp4 assert): reported, stopped"
+  },
+  {
+   "id": "TEST-REVIEWER (2)",
+   "answer": "disagree",
+   "evidence": "history_gather.prefetch_prepare returns None when start // chunk == 0 (:623-625), so tail_prepare returns None (:651-657) and no plan is built for J[6144,8192). The test uses J[14336,16384) instead (still small: 16k of history)"
+  },
+  {
+   "id": "TEST-REVIEWER (3)",
+   "answer": "done",
+   "evidence": "GATHER_ENGINE_ALWAYS is never set; the test asserts it is not on"
+  },
+  {
+   "id": "TEST-REVIEWER (4)",
+   "answer": "done",
+   "evidence": "no BATCH_LAYERS, BATCH_MAX_SEQ 147456: HR.1's 40-layer DS41_SERVING_LOAD=full model was reused"
+  }
+ ],
+ "cited_only": [
+  "DS41-616"
+ ],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "HT.1",
+  "role": "fix",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T19:29:08",
+  "head": "02652a20c18",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/known_issues.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HT.1.json",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/HT.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/HT.1.fix.1.json",
+   "models/demos/deepseek_v41_flash_d_p/tests/packed/test_tails_basic_isolation.py"
+  ]
+ }
+}
