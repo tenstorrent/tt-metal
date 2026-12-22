@@ -148,9 +148,6 @@ void kernel_main() {
     (void)m_block_max_tiles;
 #endif
 
-    const uint32_t input_tile_bytes = get_local_cb_interface(cb_input_a).fifo_page_size;
-    const uint32_t output_tile_bytes = get_local_cb_interface(cb_output).fifo_page_size;
-
     uint32_t k_split_start = 0;
     uint32_t k_split_len = k_tiles_total;
 #if SPLIT_K
@@ -158,14 +155,8 @@ void kernel_main() {
     const bool is_leader = (split_idx == 0);
     split_range(k_tiles_total, k_splits, split_idx, k_split_start, k_split_len);
 
-    // Immutable L1 base address of single-buffered `cb_k_accum_dst` (identical on every core in active_core_set).
-    const uint32_t partial_l1_base =
-        get_local_cb_interface(cb_k_accum_dst).fifo_limit - get_local_cb_interface(cb_k_accum_dst).fifo_size;
     Semaphore sem_ready(0);
     Semaphore sem_done(1);
-
-    DataflowBuffer splitk_recv_cb(cb_splitk_recv);
-    DataflowBuffer k_accum_dst_cb(cb_k_accum_dst);
 #else
     (void)k_splits;
     constexpr bool is_leader = true;
@@ -175,6 +166,18 @@ void kernel_main() {
     Noc noc;
     DataflowBuffer input_a_cb(cb_input_a);
     DataflowBuffer output_cb(cb_output);
+    const uint32_t input_tile_bytes = input_a_cb.get_entry_size();
+    const uint32_t output_tile_bytes = output_cb.get_entry_size();
+#if SPLIT_K
+    DataflowBuffer splitk_recv_cb(cb_splitk_recv);
+#if DIRECT_L1_ACC
+    DataflowBuffer& k_accum_dst_cb = output_cb;
+#else
+    DataflowBuffer k_accum_dst_cb(cb_k_accum_dst);
+#endif
+    // L1 base of the single-slot `cb_k_accum_dst` (the same on every core in active_core_set): nothing is popped yet.
+    const uint32_t partial_l1_base = k_accum_dst_cb.get_read_ptr();
+#endif
 #if HAS_BIAS
     DataflowBuffer bias_raw_cb(cb_bias_raw);
 #endif

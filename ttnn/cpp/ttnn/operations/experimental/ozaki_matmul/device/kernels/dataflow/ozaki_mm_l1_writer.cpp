@@ -29,9 +29,9 @@ void kernel_main() {
     const auto output_accessor = TensorAccessor(output_accessor_args, output_addr);
 
     constexpr uint32_t cb_output = 16;
-    const uint32_t output_tile_bytes = get_local_cb_interface(cb_output).fifo_page_size;
     Noc noc;
     DataflowBuffer output_cb(cb_output);
+    const uint32_t output_tile_bytes = output_cb.get_entry_size();
 
 #if USE_KSPLIT
     constexpr uint32_t cb_a_slices_all = 2;
@@ -46,7 +46,7 @@ void kernel_main() {
     Semaphore data_sem(1);
 
     DataflowBuffer a_slices_local_cb(cb_a_slices_local);
-    const uint32_t slice_tile_bytes = get_local_cb_interface(cb_a_slices_all).fifo_page_size;
+    const uint32_t slice_tile_bytes = a_slices_local_cb.get_entry_size();  // cb_a_slices_all has the same tiles
 
     // Immutable L1 base address of double-buffered `cb_a_slices_all` (identical on every core in the row-group).
     const uint32_t gathered_cb_base =
@@ -68,7 +68,7 @@ void kernel_main() {
         // Wait for our locally sliced K-segment and for every peer reader in the row-group to reserve
         // its double-buffered `cb_a_slices_all` slot, then broadcast our K-segment to all peers (including self).
         a_slices_local_cb.wait_front(num_slices_a * m_block_tiles * k_tiles_to_slice);
-        const uint32_t local_src_addr = get_read_ptr(cb_a_slices_local);
+        const uint32_t local_src_addr = a_slices_local_cb.get_read_ptr();
         free_sem.wait_min(num_col_groups * (block_idx + 1));
 
         const uint32_t peer_slot_addr = gathered_cb_base + (block_idx & 1u) * gathered_slot_bytes;

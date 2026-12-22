@@ -77,12 +77,11 @@ void kernel_main() {
     constexpr uint32_t cb_residual = 10;
 #endif
 
-    const uint32_t fp32_tile_bytes = get_local_cb_interface(cb_input_a).fifo_page_size;
-    const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
-
     Noc noc;
     DataflowBuffer input_a_cb(cb_input_a);
     DataflowBuffer weight_slices_cb(cb_weight_slices);
+    const uint32_t fp32_tile_bytes = input_a_cb.get_entry_size();
+    const uint32_t bf16_tile_bytes = weight_slices_cb.get_entry_size();
 #if USE_KSPLIT
     DataflowBuffer a_slices_all_cb(cb_a_slices_all);
     // Semaphore 0 (`free_sem`): incremented on peer cores when our `cb_a_slices_all` slot is ready to receive.

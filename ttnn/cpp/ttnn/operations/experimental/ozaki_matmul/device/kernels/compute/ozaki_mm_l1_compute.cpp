@@ -35,7 +35,6 @@
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/cb_api.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #include "api/compute/pack.h"
@@ -43,6 +42,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "../ozaki_sfpu_helpers.hpp"
 
 void kernel_main() {
@@ -115,6 +115,27 @@ void kernel_main() {
     constexpr uint32_t cb_bias = cb_bias_raw;
 #endif
 
+    DataflowBuffer input_a_cb(cb_input_a);
+    DataflowBuffer weight_slices_cb(cb_weight_slices);
+    DataflowBuffer a_slices_all_cb(cb_a_slices_all);
+#if USE_KSPLIT
+    DataflowBuffer a_slices_local_cb(cb_a_slices_local);
+    DataflowBuffer& a_slice_out_cb = a_slices_local_cb;
+#else
+    DataflowBuffer& a_slice_out_cb = a_slices_all_cb;
+#endif
+    DataflowBuffer quantized_slice_tmp_cb(cb_quantized_slice_tmp);
+    DataflowBuffer output_cb(cb_output);
+#if HAS_BIAS
+    DataflowBuffer bias_raw_cb(cb_bias_raw);
+#if BIAS_IS_1ROW
+    DataflowBuffer bias_broadcast_cb(cb_bias_broadcast);
+#endif
+#endif
+#if HAS_RESID
+    DataflowBuffer residual_cb(cb_residual);
+#endif
+
     // Initialize Tensix compute engines (UNPACK/MATH/PACK).
     // SrcOrder::Reverse maps (cb_a_slices_all -> SrcB, cb_weight_slices -> SrcA) as expected by matmul_block_k.
     compute_kernel_hw_startup<SrcOrder::Reverse>(cb_a_slices_all, cb_weight_slices, cb_output);
@@ -148,15 +169,15 @@ void kernel_main() {
         }
     }
     const uint32_t required_weight_tiles = (max_b_slice_idx + 1) * k_tiles_total * num_col_tiles;
-    cb_wait_front(cb_weight_slices, required_weight_tiles);
+    weight_slices_cb.wait_front(required_weight_tiles);
 
 #if HAS_BIAS
-    cb_wait_front(cb_bias_raw, num_col_tiles);
+    bias_raw_cb.wait_front(num_col_tiles);
 #if BIAS_IS_1ROW
     // A 1D / [1, N] bias only has valid values in row 0 of each 32x32 tile.
     // Broadcast row 0 to all 32 rows once up front into `cb_bias_broadcast` so the inner
     // row loop can add bias via a fast tile copy + SFPU binary add.
-    cb_reserve_back(cb_bias_broadcast, num_col_tiles);
+    bias_broadcast_cb.reserve_back(num_col_tiles);
     pack_reconfig_data_format(cb_bias_broadcast);
     constexpr uint32_t kBiasBcastChunkCols = 4;
     for (uint32_t col_tile_start = 0; col_tile_start < num_col_tiles; col_tile_start += kBiasBcastChunkCols) {
@@ -177,9 +198,9 @@ void kernel_main() {
         }
         tile_regs_release();
     }
-    cb_push_back(cb_bias_broadcast, num_col_tiles);
-    cb_pop_front(cb_bias_raw, num_col_tiles);
-    cb_wait_front(cb_bias_broadcast, num_col_tiles);
+    bias_broadcast_cb.push_back(num_col_tiles);
+    bias_raw_cb.pop_front(num_col_tiles);
+    bias_broadcast_cb.wait_front(num_col_tiles);
 #endif
 #endif
 
@@ -200,14 +221,14 @@ void kernel_main() {
         // slice ONCE directly into `cb_a_slice_out`, unpack directly from `cb_a_slice_out`, and ping-pong
         // across the two 4-tile DEST halves (Half 0: DEST[0..1] resid + DEST[2..3] prev;
         // Half 1: DEST[4..5] resid + DEST[6..7] prev) so TRISC_PACK overlaps 100% with UNPACK + MATH.
-        cb_reserve_back(cb_a_slice_out, num_slices_a * kSliceStrideLocal);
+        a_slice_out_cb.reserve_back(num_slices_a * kSliceStrideLocal);
         pack_reconfig_data_format(cb_a_slice_out);
         bool sub_cfg_loaded = false;
         for (uint32_t m_sub = 0; m_sub < cur_m; m_sub += a_read_rows) {
             const uint32_t sub_m = (cur_m - m_sub < a_read_rows) ? (cur_m - m_sub) : a_read_rows;
             const uint32_t sub_input_tiles = sub_m * k_tiles_to_slice;
             const uint32_t slice_tile_offset = m_sub * k_tiles_to_slice;
-            cb_wait_front(cb_input_a, a_read_rows * k_tiles_to_slice);
+            input_a_cb.wait_front(a_read_rows * k_tiles_to_slice);
 
             uint32_t flat_start = 0;
             if (sub_input_tiles >= 3u) {
@@ -245,7 +266,7 @@ void kernel_main() {
                                 MATH((t6_semaphore_post<p_stall::MATH>(a_slice_pipe_sem)));
                             } else {
 #if USE_LINOVL
-                                cb_wait_front(cb_quantized_slice_tmp, 1);
+                                quantized_slice_tmp_cb.wait_front(1);
 #else
                                 UNPACK((TTI_SEMWAIT(
                                     p_stall::STALL_UNPACK | p_stall::STALL_SYNC,
@@ -263,7 +284,7 @@ void kernel_main() {
                                     copy_tile(cb_a_slice_out, prev_base + t, dest_base + 2u + t);
                                 }
 #if USE_LINOVL
-                                cb_pop_front(cb_quantized_slice_tmp, 1);
+                                quantized_slice_tmp_cb.pop_front(1);
 #endif
                                 if (!sub_cfg_loaded) {
                                     OZ_CFG_SUB();
@@ -289,8 +310,8 @@ void kernel_main() {
                             }
                             if (slice_idx + 1 < num_slices_a) {
 #if USE_LINOVL
-                                cb_reserve_back(cb_quantized_slice_tmp, 1);
-                                cb_push_back(cb_quantized_slice_tmp, 1);
+                                quantized_slice_tmp_cb.reserve_back(1);
+                                quantized_slice_tmp_cb.push_back(1);
 #else
                                 PACK((t6_semaphore_post<p_stall::PACK>(a_slice_unpack_sem)));
 #endif
@@ -308,7 +329,7 @@ void kernel_main() {
                 const uint32_t group_size = sub_input_tiles - flat_start;
                 for (uint32_t slice_idx = 0; slice_idx < num_slices_a; ++slice_idx) {
                     if (slice_idx > 0) {
-                        cb_wait_front(cb_quantized_slice_tmp, 1);
+                        quantized_slice_tmp_cb.wait_front(1);
                     }
                     tile_regs_acquire();
                     if (slice_idx == 0) {
@@ -338,10 +359,10 @@ void kernel_main() {
                     }
                     tile_regs_commit();
                     if (slice_idx > 0) {
-                        cb_pop_front(cb_quantized_slice_tmp, 1);
+                        quantized_slice_tmp_cb.pop_front(1);
                     }
                     if (slice_idx + 1 < num_slices_a) {
-                        cb_reserve_back(cb_quantized_slice_tmp, 1);
+                        quantized_slice_tmp_cb.reserve_back(1);
                     }
                     tile_regs_wait();
                     const uint32_t cur_base =
@@ -351,24 +372,24 @@ void kernel_main() {
                     }
                     if (slice_idx + 1 < num_slices_a) {
                         PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
-                        cb_push_back(cb_quantized_slice_tmp, 1);
+                        quantized_slice_tmp_cb.push_back(1);
                     } else {
                         tile_regs_release();
                     }
                 }
             }
-            cb_pop_front(cb_input_a, a_read_rows * k_tiles_to_slice);
+            input_a_cb.pop_front(a_read_rows * k_tiles_to_slice);
         }
-        cb_push_back(cb_a_slice_out, num_slices_a * kSliceStrideLocal);
+        a_slice_out_cb.push_back(num_slices_a * kSliceStrideLocal);
 
         // =========================================================================
         // Phase 2: Accumulate slice-pair matmuls + fused epilogue (bias/GELU/resid)
         // =========================================================================
-        cb_wait_front(cb_a_slices_all, num_slices_a * kSliceStrideTotal);
+        a_slices_all_cb.wait_front(num_slices_a * kSliceStrideTotal);
 #if HAS_RESID
-        cb_wait_front(cb_residual, kOutputBlockTiles);
+        residual_cb.wait_front(kOutputBlockTiles);
 #endif
-        cb_reserve_back(cb_output, kOutputBlockTiles);
+        output_cb.reserve_back(kOutputBlockTiles);
         pack_reconfig_data_format(cb_output);
 
 #if USE_LINOVL
@@ -632,10 +653,10 @@ void kernel_main() {
         }
 #endif
 
-        cb_push_back(cb_output, kOutputBlockTiles);
-        cb_pop_front(cb_a_slices_all, num_slices_a * kSliceStrideTotal);
+        output_cb.push_back(kOutputBlockTiles);
+        a_slices_all_cb.pop_front(num_slices_a * kSliceStrideTotal);
 #if HAS_RESID
-        cb_pop_front(cb_residual, kOutputBlockTiles);
+        residual_cb.pop_front(kOutputBlockTiles);
 #endif
     }
 }

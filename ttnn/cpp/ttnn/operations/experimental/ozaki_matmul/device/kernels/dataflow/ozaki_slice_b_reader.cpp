@@ -24,10 +24,10 @@ void kernel_main() {
     constexpr uint32_t cb_weight_in = 0;
     constexpr uint32_t kCbPages = 32u;
     constexpr uint32_t kStreamChunk = 16u;
-    const uint32_t tile_bytes = get_local_cb_interface(cb_weight_in).fifo_page_size;
 
     Noc noc;
     DataflowBuffer weight_in_cb(cb_weight_in);
+    const uint32_t tile_bytes = weight_in_cb.get_entry_size();
 
     const uint32_t tiles_per_batch = k_tiles * n_tiles;
 #if !TRANSPOSE_B

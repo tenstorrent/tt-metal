@@ -29,7 +29,6 @@
 #include <cstdint>
 #include "api/compute/common.h"
 #include "api/compute/compute_kernel_hw_startup.h"
-#include "api/compute/cb_api.h"
 #include "api/compute/reg_api.h"
 #include "api/compute/tile_move_copy.h"
 #if TRANSPOSE_A || (INLINE_SLICE_B && TRANSPOSE_B)
@@ -40,6 +39,7 @@
 #include "api/compute/matmul.h"
 #include "api/compute/bcast.h"
 #include "api/compute/compute_kernel_api.h"
+#include "api/dataflow/dataflow_buffer.h"
 #include "../ozaki_sfpu_helpers.hpp"
 
 namespace {
@@ -76,12 +76,9 @@ static inline void split_range(uint32_t total, uint32_t parts, uint32_t idx, uin
 // `bfp8_b` slices inside `cb_a_slices`. Ping-pongs across the two 4-tile DEST halves
 // (Half 0: DEST[0..1] resid + DEST[2..3] prev; Half 1: DEST[4..5] resid + DEST[6..7] prev) using
 // `semaphore::UNPACK_MATH_DONE` (max = 2) so TRISC_PACK overlaps 100% with TRISC_UNPACK + TRISC_MATH.
-template <uint32_t NUM_SLICES_A>
+template <uint32_t NUM_SLICES_A, typename TmpDfb>
 static inline void slice_input_row_to_bfp8(
-    uint32_t cb_input_a,
-    uint32_t cb_a_slices,
-    uint32_t cb_quantized_slice_tmp,
-    uint32_t k_tiles_in_block) {
+    uint32_t cb_input_a, uint32_t cb_a_slices, TmpDfb& quantized_slice_tmp, uint32_t k_tiles_in_block) {
     constexpr uint32_t math_to_pack_semaphore = semaphore::UNPACK_MATH_DONE;
     constexpr uint32_t pack_to_unpack_semaphore = semaphore::PACK_DONE;
     pack_reconfig_data_format(cb_a_slices);
@@ -187,7 +184,7 @@ static inline void slice_input_row_to_bfp8(
         const uint32_t tail_tile_count = k_tiles_in_block - k_group_start;
         for (uint32_t slice_idx = 0; slice_idx < NUM_SLICES_A; ++slice_idx) {
             if (slice_idx > 0) {
-                cb_wait_front(cb_quantized_slice_tmp, 1);
+                quantized_slice_tmp.wait_front(1);
             }
             tile_regs_acquire();
             if (slice_idx == 0) {
@@ -220,10 +217,10 @@ static inline void slice_input_row_to_bfp8(
             }
             tile_regs_commit();
             if (slice_idx > 0) {
-                cb_pop_front(cb_quantized_slice_tmp, 1);
+                quantized_slice_tmp.pop_front(1);
             }
             if (slice_idx + 1 < NUM_SLICES_A) {
-                cb_reserve_back(cb_quantized_slice_tmp, 1);
+                quantized_slice_tmp.reserve_back(1);
             }
             tile_regs_wait();
             const uint32_t cur_slice_tile_base = slice_idx * k_tiles_in_block + k_group_start;
@@ -232,7 +229,7 @@ static inline void slice_input_row_to_bfp8(
             }
             if (slice_idx + 1 < NUM_SLICES_A) {
                 PACK((_llk_pack_dest_section_done_<DstSync::SyncFull, true, false>()));
-                cb_push_back(cb_quantized_slice_tmp, 1);
+                quantized_slice_tmp.push_back(1);
             } else {
                 tile_regs_release();
             }
@@ -244,16 +241,17 @@ static inline void slice_input_row_to_bfp8(
 // Slices one K-block of raw FP32 B tiles in `cb_weight_raw` on-the-fly into `NUM_SLICES_B`
 // 5-bit bf16 slices in `cb_weight_slices` (same `[slice, k_offset, col_offset]` layout as
 // pre-sliced B), avoiding the separate `ozaki_slice_weight` DRAM round-trip.
-template <uint32_t NUM_SLICES_B, uint32_t BITS_B = 5u>
+template <uint32_t NUM_SLICES_B, uint32_t cb_weight_raw, uint32_t cb_weight_slices, typename RawDfb, typename SlicesDfb>
 static inline void slice_weight_block_inline(
-    uint32_t cb_weight_raw,
-    uint32_t cb_weight_slices,
+    RawDfb& weight_raw,
+    SlicesDfb& weight_slices,
     uint32_t raw_slot_tiles,
     uint32_t weight_slot_tiles,
     uint32_t k_block_tiles,
     uint32_t block_n_tiles) {
-    cb_wait_front(cb_weight_raw, raw_slot_tiles);
-    cb_reserve_back(cb_weight_slices, weight_slot_tiles);
+    constexpr uint32_t BITS_B = 5u;
+    weight_raw.wait_front(raw_slot_tiles);
+    weight_slices.reserve_back(weight_slot_tiles);
 
     MATH((TTI_SFPCONFIG(0, kSfpConfigResetReg, 1)));
     reconfig_data_format_srca(cb_weight_raw);
@@ -297,8 +295,8 @@ static inline void slice_weight_block_inline(
         }
     }
 
-    cb_push_back(cb_weight_slices, weight_slot_tiles);
-    cb_pop_front(cb_weight_raw, raw_slot_tiles);
+    weight_slices.push_back(weight_slot_tiles);
+    weight_raw.pop_front(raw_slot_tiles);
 }
 #endif
 
@@ -392,6 +390,41 @@ void kernel_main() {
     constexpr uint32_t cb_k_accum_dst = cb_accum;
 #endif
 
+    DataflowBuffer input_a_cb(cb_input_a);
+    DataflowBuffer weight_slices_cb(cb_weight_slices);
+    DataflowBuffer a_slices_cb(cb_a_slices);
+    DataflowBuffer quantized_slice_tmp_cb(cb_quantized_slice_tmp);
+    DataflowBuffer output_cb(cb_output);
+#if INLINE_SLICE_B
+    DataflowBuffer weight_raw_cb(cb_weight_raw);
+#endif
+#if DUAL_NOC_A
+    DataflowBuffer input_a_alt_cb(cb_input_a_alt);
+#endif
+#if HAS_BIAS
+    DataflowBuffer bias_raw_cb(cb_bias_raw);
+#if BIAS_IS_1ROW
+    DataflowBuffer bias_broadcast_cb(cb_bias_broadcast);
+    DataflowBuffer& bias_cb = bias_broadcast_cb;
+#else
+    DataflowBuffer& bias_cb = bias_raw_cb;
+#endif
+#endif
+#if HAS_RESID
+    DataflowBuffer residual_cb(cb_residual);
+#endif
+#if NEED_ACC
+#if DIRECT_L1_ACC
+    DataflowBuffer& k_accum_dst_cb = output_cb;
+#else
+    DataflowBuffer accum_cb(cb_accum);
+    DataflowBuffer& k_accum_dst_cb = accum_cb;
+#endif
+#endif
+#if SPLIT_K
+    DataflowBuffer splitk_recv_cb(cb_splitk_recv);
+#endif
+
     uint32_t k_split_start = 0;
     uint32_t k_split_len = k_tiles_total;
 #if SPLIT_K
@@ -430,9 +463,9 @@ void kernel_main() {
 #if HAS_BIAS
         if (is_leader) {
             // Bias is loaded per output block because consecutive blocks may span different batches or N-columns.
-            cb_wait_front(cb_bias_raw, n_block_max_tiles);
+            bias_raw_cb.wait_front(n_block_max_tiles);
 #if BIAS_IS_1ROW
-            cb_reserve_back(cb_bias_broadcast, n_block_max_tiles);
+            bias_broadcast_cb.reserve_back(n_block_max_tiles);
             for (uint32_t col_chunk_start = 0; col_chunk_start < block_n_tiles; col_chunk_start += kDestHalfTiles) {
                 const uint32_t chunk_cols = min_u32(block_n_tiles - col_chunk_start, kDestHalfTiles);
                 tile_regs_acquire();
@@ -451,9 +484,9 @@ void kernel_main() {
                 }
                 tile_regs_release();
             }
-            cb_push_back(cb_bias_broadcast, n_block_max_tiles);
-            cb_pop_front(cb_bias_raw, n_block_max_tiles);
-            cb_wait_front(cb_bias_broadcast, n_block_max_tiles);
+            bias_broadcast_cb.push_back(n_block_max_tiles);
+            bias_raw_cb.pop_front(n_block_max_tiles);
+            bias_broadcast_cb.wait_front(n_block_max_tiles);
 #endif
         }
 #endif
@@ -474,17 +507,17 @@ void kernel_main() {
         // =========================================================================
         // Reserve the single-slot `(m_block_max_tiles x n_block_max_tiles)` accumulation buffer once
         // for all K-blocks (and split-K peer reduction on leader).
-        cb_reserve_back(cb_k_accum_dst, kAccumBlockTiles);
+        k_accum_dst_cb.reserve_back(kAccumBlockTiles);
 
         for (uint32_t k_tile_start = k_split_start; k_tile_start < k_split_end; k_tile_start += k_block_max_tiles) {
             const uint32_t k_block_tiles = min_u32(k_split_end - k_tile_start, k_block_max_tiles);
             const bool is_first_k_block = (k_tile_start == k_split_start);
 
 #if INLINE_SLICE_B
-            slice_weight_block_inline<num_slices_b>(
-                cb_weight_raw, cb_weight_slices, kRawWeightSlotTiles, kWeightSlotTiles, k_block_tiles, block_n_tiles);
+            slice_weight_block_inline<num_slices_b, cb_weight_raw, cb_weight_slices>(
+                weight_raw_cb, weight_slices_cb, kRawWeightSlotTiles, kWeightSlotTiles, k_block_tiles, block_n_tiles);
 #endif
-            cb_wait_front(cb_weight_slices, kWeightSlotTiles);
+            weight_slices_cb.wait_front(kWeightSlotTiles);
 
             for (uint32_t row_iter = 0; row_iter < block_m_tiles; ++row_iter) {
                 const uint32_t rotated_row_index = row_iter + row_rotation_offset;
@@ -493,23 +526,35 @@ void kernel_main() {
                     row_offset = rotated_row_index - block_m_tiles;
                 }
 #if DUAL_NOC_A
-                uint32_t cb_current_input_a = cb_input_a;
-                if ((row_iter & 1u) != 0u) {
-                    cb_current_input_a = cb_input_a_alt;
+                const bool odd_row = (row_iter & 1u) != 0u;
+                const uint32_t cb_current_input_a = odd_row ? cb_input_a_alt : cb_input_a;
+                // Calls on each DFB (not through a pointer) keep their ids compile-time constants.
+                if (odd_row) {
+                    input_a_alt_cb.wait_front(k_block_max_tiles);
+                } else {
+                    input_a_cb.wait_front(k_block_max_tiles);
                 }
 #else
                 constexpr uint32_t cb_current_input_a = cb_input_a;
+                input_a_cb.wait_front(k_block_max_tiles);
 #endif
                 // Phase 1: slice FP32 A row-segment into `num_slices_a` bfp8_b slices.
-                cb_wait_front(cb_current_input_a, k_block_max_tiles);
-                cb_reserve_back(cb_a_slices, kASlicesSlotTiles);
+                a_slices_cb.reserve_back(kASlicesSlotTiles);
                 slice_input_row_to_bfp8<num_slices_a>(
-                    cb_current_input_a, cb_a_slices, cb_quantized_slice_tmp, k_block_tiles);
-                cb_push_back(cb_a_slices, kASlicesSlotTiles);
-                cb_pop_front(cb_current_input_a, k_block_max_tiles);
+                    cb_current_input_a, cb_a_slices, quantized_slice_tmp_cb, k_block_tiles);
+                a_slices_cb.push_back(kASlicesSlotTiles);
+#if DUAL_NOC_A
+                if (odd_row) {
+                    input_a_alt_cb.pop_front(k_block_max_tiles);
+                } else {
+                    input_a_cb.pop_front(k_block_max_tiles);
+                }
+#else
+                input_a_cb.pop_front(k_block_max_tiles);
+#endif
 
                 // Phase 2: pair matmuls across all `block_n_tiles <= 8` columns in full FP32 DEST.
-                cb_wait_front(cb_a_slices, kASlicesSlotTiles);
+                a_slices_cb.wait_front(kASlicesSlotTiles);
                 tile_regs_acquire();
                 reconfig_data_format<SrcOrder::Reverse>(cb_a_slices, cb_weight_slices);
                 matmul_block_init<true>(cb_a_slices, cb_weight_slices, 0, block_n_tiles, 1, k_block_tiles);
@@ -545,10 +590,10 @@ void kernel_main() {
                     pack_reconfig_l1_acc(0);
                 }
                 tile_regs_release();
-                cb_pop_front(cb_a_slices, kASlicesSlotTiles);
+                a_slices_cb.pop_front(kASlicesSlotTiles);
             }
 
-            cb_pop_front(cb_weight_slices, kWeightSlotTiles);
+            weight_slices_cb.pop_front(kWeightSlotTiles);
         }
 
 #if SPLIT_K
@@ -557,7 +602,7 @@ void kernel_main() {
             // via hardware packer FP32 L1-accumulation.
             for (uint32_t worker_split_idx = 1; worker_split_idx < k_splits; ++worker_split_idx) {
                 for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
-                    cb_wait_front(cb_splitk_recv, n_block_max_tiles);
+                    splitk_recv_cb.wait_front(n_block_max_tiles);
                     tile_regs_acquire();
                     reconfig_data_format_srca(cb_splitk_recv);
                     copy_init(cb_splitk_recv);
@@ -573,13 +618,13 @@ void kernel_main() {
                     }
                     pack_reconfig_l1_acc(0);
                     tile_regs_release();
-                    cb_pop_front(cb_splitk_recv, n_block_max_tiles);
+                    splitk_recv_cb.pop_front(n_block_max_tiles);
                 }
             }
         }
 #endif
 
-        cb_push_back(cb_k_accum_dst, kAccumBlockTiles);
+        k_accum_dst_cb.push_back(kAccumBlockTiles);
 
 #if SPLIT_K
         if (!is_leader) {
@@ -591,12 +636,12 @@ void kernel_main() {
 #if !DIRECT_L1_ACC
         // Epilogue pass over the completed `(block_m_tiles x block_n_tiles)` partial sums in `cb_accum`.
         // Processed in 4-column chunks so DEST[0..3] hold results and DEST[4..7] hold bias/residual.
-        cb_wait_front(cb_accum, kAccumBlockTiles);
+        accum_cb.wait_front(kAccumBlockTiles);
         for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
 #if HAS_RESID
-            cb_wait_front(cb_residual, n_block_max_tiles);
+            residual_cb.wait_front(n_block_max_tiles);
 #endif
-            cb_reserve_back(cb_output, n_block_max_tiles);
+            output_cb.reserve_back(n_block_max_tiles);
 
             for (uint32_t col_chunk_start = 0; col_chunk_start < block_n_tiles; col_chunk_start += kDestHalfTiles) {
                 const uint32_t chunk_cols = min_u32(block_n_tiles - col_chunk_start, kDestHalfTiles);
@@ -644,12 +689,12 @@ void kernel_main() {
                 tile_regs_release();
             }
 
-            cb_push_back(cb_output, n_block_max_tiles);
+            output_cb.push_back(n_block_max_tiles);
 #if HAS_RESID
-            cb_pop_front(cb_residual, n_block_max_tiles);
+            residual_cb.pop_front(n_block_max_tiles);
 #endif
         }
-        cb_pop_front(cb_accum, kAccumBlockTiles);
+        accum_cb.pop_front(kAccumBlockTiles);
 #endif
 
 #else
@@ -659,23 +704,23 @@ void kernel_main() {
         // No L1 accumulation needed; when HAS_EPILOGUE == 1 the planner guarantees `block_n_tiles <= 4`
         // so DEST[0..3] hold matmul outputs while DEST[4..7] serve as the bias/residual scratch buffer.
 #if INLINE_SLICE_B
-        slice_weight_block_inline<num_slices_b>(
-            cb_weight_raw, cb_weight_slices, kRawWeightSlotTiles, kWeightSlotTiles, k_tiles_total, block_n_tiles);
+        slice_weight_block_inline<num_slices_b, cb_weight_raw, cb_weight_slices>(
+            weight_raw_cb, weight_slices_cb, kRawWeightSlotTiles, kWeightSlotTiles, k_tiles_total, block_n_tiles);
 #endif
-        cb_wait_front(cb_weight_slices, kWeightSlotTiles);
+        weight_slices_cb.wait_front(kWeightSlotTiles);
 
         for (uint32_t row_offset = 0; row_offset < block_m_tiles; ++row_offset) {
-            cb_wait_front(cb_input_a, k_block_max_tiles);
-            cb_reserve_back(cb_a_slices, kASlicesSlotTiles);
-            slice_input_row_to_bfp8<num_slices_a>(cb_input_a, cb_a_slices, cb_quantized_slice_tmp, k_tiles_total);
-            cb_push_back(cb_a_slices, kASlicesSlotTiles);
-            cb_pop_front(cb_input_a, k_block_max_tiles);
+            input_a_cb.wait_front(k_block_max_tiles);
+            a_slices_cb.reserve_back(kASlicesSlotTiles);
+            slice_input_row_to_bfp8<num_slices_a>(cb_input_a, cb_a_slices, quantized_slice_tmp_cb, k_tiles_total);
+            a_slices_cb.push_back(kASlicesSlotTiles);
+            input_a_cb.pop_front(k_block_max_tiles);
 
-            cb_wait_front(cb_a_slices, kASlicesSlotTiles);
+            a_slices_cb.wait_front(kASlicesSlotTiles);
 #if HAS_RESID
-            cb_wait_front(cb_residual, n_block_max_tiles);
+            residual_cb.wait_front(n_block_max_tiles);
 #endif
-            cb_reserve_back(cb_output, n_block_max_tiles);
+            output_cb.reserve_back(n_block_max_tiles);
 
             tile_regs_acquire();
             reconfig_data_format<SrcOrder::Reverse>(cb_a_slices, cb_weight_slices);
@@ -733,17 +778,17 @@ void kernel_main() {
             }
             tile_regs_release();
 
-            cb_push_back(cb_output, n_block_max_tiles);
+            output_cb.push_back(n_block_max_tiles);
 #if HAS_RESID
-            cb_pop_front(cb_residual, n_block_max_tiles);
+            residual_cb.pop_front(n_block_max_tiles);
 #endif
-            cb_pop_front(cb_a_slices, kASlicesSlotTiles);
+            a_slices_cb.pop_front(kASlicesSlotTiles);
         }
-        cb_pop_front(cb_weight_slices, kWeightSlotTiles);
+        weight_slices_cb.pop_front(kWeightSlotTiles);
 #endif
 
 #if HAS_BIAS
-        cb_pop_front(cb_bias, n_block_max_tiles);
+        bias_cb.pop_front(n_block_max_tiles);
 #endif
     }
 }

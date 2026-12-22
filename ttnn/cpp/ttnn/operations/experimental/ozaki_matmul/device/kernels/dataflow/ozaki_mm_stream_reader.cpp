@@ -98,16 +98,13 @@ void kernel_main() {
 #if INLINE_SLICE_B
     constexpr uint32_t cb_weight_raw = 5;
     constexpr uint32_t kRawWeightSlotTiles = k_block_max_tiles * n_block_max_tiles;
-    const uint32_t weight_tile_bytes = get_local_cb_interface(cb_weight_raw).fifo_page_size;
     (void)num_slices_b;
 #else
     constexpr uint32_t cb_weight_slices = 1;
     constexpr uint32_t kWeightSlotTiles = num_slices_b * k_block_max_tiles * n_block_max_tiles;
-    const uint32_t bf16_tile_bytes = get_local_cb_interface(cb_weight_slices).fifo_page_size;
 #endif
 #if DUAL_NOC_A
     constexpr uint32_t cb_input_a_alt = 13;
-    const uint32_t input_tile_bytes = get_local_cb_interface(cb_input_a_alt).fifo_page_size;
 #endif
 
     uint32_t k_split_start = 0;
@@ -123,11 +120,14 @@ void kernel_main() {
     Noc noc;
 #if INLINE_SLICE_B
     DataflowBuffer weight_raw_cb(cb_weight_raw);
+    const uint32_t weight_tile_bytes = weight_raw_cb.get_entry_size();
 #else
     DataflowBuffer weight_slices_cb(cb_weight_slices);
+    const uint32_t bf16_tile_bytes = weight_slices_cb.get_entry_size();
 #endif
 #if DUAL_NOC_A
     DataflowBuffer input_a_alt_cb(cb_input_a_alt);
+    const uint32_t input_tile_bytes = input_a_alt_cb.get_entry_size();
 #endif
 
     const uint32_t blocks_per_batch = m_blocks * n_blocks;

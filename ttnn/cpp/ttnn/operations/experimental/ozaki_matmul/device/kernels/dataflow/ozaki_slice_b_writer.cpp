@@ -23,10 +23,10 @@ void kernel_main() {
     constexpr uint32_t cb_slices_out = 16;
     constexpr uint32_t kOutCbSlots = 8u;
     constexpr uint32_t kWriteBatch = 4u;
-    const uint32_t tile_bytes = get_local_cb_interface(cb_slices_out).fifo_page_size;
 
     Noc noc;
     DataflowBuffer slices_out_cb(cb_slices_out);
+    const uint32_t tile_bytes = slices_out_cb.get_entry_size();
 
     const uint32_t tiles_per_batch = k_tiles * n_tiles;
     const uint32_t out_tiles_per_batch = num_slices * tiles_per_batch;
