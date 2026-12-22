@@ -20,8 +20,7 @@ from ....utils.matmul import get_matmul_config, get_matmul_core_grid
 from ....utils.tensor import from_torch, pad_single
 from ....utils.tracing import StateTensor, traced_function
 from .agmm_config import AgmmMode
-from .sol_attn import MiniMaxH3SolConfig
-from .sol_prepass import SolGeometry
+from .sol_attn import MiniMaxH3SolConfig, MiniMaxH3SolState
 from .token_refiner_minimax_h3 import MiniMaxH3TokenRefiner
 from .transformer_block_minimax_h3 import MODALITY_NUM, MiniMaxH3TransformerBlock, onehot_identity
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
@@ -330,14 +329,11 @@ class MiniMaxH3Transformer3DModel(Module):
         )
 
         # 4. The block stack.
-        # Sol-Attn: one routing pre-pass for every block (its constants depend on the request, not the layer).
+        # Sol-Attn: one shared request state (sink ranges + pooled AG semaphores) across every block.
         self.sol_config = sol_config
-        self.sol_prepass = None
-        self._sol_scale = attention_head_dim**-0.5
+        self.sol_state: MiniMaxH3SolState | None = None
         if sol_config is not None:
-            if self.sp_factor <= 1:
-                raise ValueError("Sol-Attn needs sequence parallelism: the sparse op is a ring op")
-            self.sol_prepass = sol_config.make_prepass(
+            self.sol_state = sol_config.make_state(
                 mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=self.sp_mesh_axis
             )
         self.transformer_blocks = ModuleList(
@@ -363,7 +359,7 @@ class MiniMaxH3Transformer3DModel(Module):
                     ff1_output_dtype=ff1_output_dtype,
                     vsa_config=vsa_config,
                     sol_config=sol_config,
-                    sol_prepass=self.sol_prepass,
+                    sol_state=self.sol_state,
                 )
                 for _ in range(num_layers)
             ]
@@ -603,6 +599,11 @@ class MiniMaxH3Transformer3DModel(Module):
             eye_state.update(torch.eye(rows), traced=traced, dtype=ttnn.bfloat16, device=self.mesh_device)
         eye = eye_state.value
 
+        trace_key = (
+            (pad_to, adaln_tile_map is not None, self.sol_state.effective_sink_ranges)
+            if self.sol_state is not None
+            else (pad_to, adaln_tile_map is not None)
+        )
         hidden = self.run_blocks(
             hidden,
             logical_n,
@@ -614,7 +615,7 @@ class MiniMaxH3Transformer3DModel(Module):
             adaln_tile_map=adaln_tile_map,
             adaln_expanded_indices=as_indices(adaln_expanded_indices) if adaln_expanded_indices is not None else None,
             traced=traced,
-            tracer_trace_key=(pad_to, adaln_tile_map is not None),
+            tracer_trace_key=trace_key,
             **(
                 {} if modulation_row_indices is None else {"modulation_row_indices": as_indices(modulation_row_indices)}
             ),
@@ -740,13 +741,17 @@ class MiniMaxH3Transformer3DModel(Module):
         sink_tokens: int,
         sink_ranges: tuple[tuple[int, int], ...] | None = None,
     ) -> None:
-        """Prepare the Sol-Attn pre-pass for the request about to denoise: its padded and packed lengths and its
-        prefix length (rows before the video rows). Without `sol_config.keep_video_reference_dense` the exact sink is
-        `sink_ranges` (the text and audio rows) when given. A no-op while all of them are unchanged."""
-        assert self.sol_prepass is not None, "set_sol_request needs a transformer built with sol_config"
-        geo = SolGeometry(shards=self.sp_factor, rows=padded_length // self.sp_factor, logical_n=logical_n)
+        """Prepare the shared Sol-Attn request metadata for the request about to denoise: its padded and packed
+        lengths and its prefix length (rows before the video rows). Without `sol_config.keep_video_reference_dense`
+        the exact sink is `sink_ranges` (the text and audio rows) when given. Zero device uploads."""
+        assert self.sol_state is not None, "set_sol_request needs a transformer built with sol_config"
         use_ranges = not self.sol_config.keep_video_reference_dense and sink_ranges is not None
-        self.sol_prepass.prepare(geo, sink_ranges if use_ranges else sink_tokens, self._sol_scale)
+        self.sol_state.prepare(
+            padded_length=padded_length,
+            logical_n=logical_n,
+            sink_tokens=0 if use_ranges else sink_tokens,
+            sink_ranges=sink_ranges if use_ranges else None,
+        )
 
     def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
         """Bind one geometry's VSA pre-pass to every block (its constants are shared across layers); None is dense."""

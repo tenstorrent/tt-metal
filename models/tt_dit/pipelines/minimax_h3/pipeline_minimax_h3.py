@@ -440,6 +440,8 @@ class _BucketState:
     warm: bool = False
     # The rung's VSA pre-pass; each request writes its geometry into it in place, so the rung's trace replays.
     vsa_prepass: VSAPrepass | None = None
+    # The rung's captured Sol-Attn sink ranges; a change on the same rung triggers a clean re-capture.
+    sol_sink_ranges: tuple[tuple[int, int], ...] | None = None
 
 
 @dataclass(frozen=True)
@@ -923,7 +925,7 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
         # whole packed sequence in VSA tile order, each ref2va reference video a region of its own.
         self.vsa_config = vsa_config
-        # Sol-Attn: every DiT attention runs block-sparse; eager bucketed denoise path only.
+        # Sol-Attn: every DiT attention runs unified on-the-fly block-sparse attention (eager, dynamic_length, or traced).
         self.sol_config = sol_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
@@ -959,11 +961,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             raise ValueError(
                 "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
                 "and would replay a stale routing plan (see tracked follow-up)"
-            )
-        if sol_config is not None and (self.dynamic_length or self.trace_denoise):
-            raise ValueError(
-                f"Sol-Attn needs the eager bucketed denoise path, got {path.name}: its routing pre-pass uploads the "
-                f"request's length as host constants. Set {_DYNAMIC_LENGTH_ENV}=0 and trace_denoise=False"
             )
         self.agmm_mode = resolve_agmm_mode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
@@ -3364,10 +3361,28 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
             row_slot = vsa_geometry.permute_metadata(row_slot)
             row_adaln = vsa_geometry.permute_metadata(row_adaln)
 
+        audio_start = l_len + num_cond + num_cond_audio
+        video_start = audio_start + a_target
         state = self._buckets.setdefault(rung, _BucketState()) if self.bucket_denoise else self._request_state
         if vsa_geometry is not None and state.vsa_prepass is not None:
             # The routing runs one pass per region, so a trace holds that many passes: re-capture on a change.
             state.warm = state.warm and state.vsa_prepass.n_regions == vsa_geometry.n_regions
+        if self.sol_config is not None:
+            # ref2va interleaves reference media between the text and audio rows, so its text + audio sink is no prefix.
+            sol_sink_ranges = (
+                _row_runs(torch.cat([layout.text_indices, layout.audio_indices])) if self.task == "ref2va" else None
+            )
+            transformer.set_sol_request(
+                padded_length=rung,
+                logical_n=layout.sequence_length,
+                sink_tokens=video_start,
+                sink_ranges=sol_sink_ranges,
+            )
+            eff_sinks = transformer.sol_state.effective_sink_ranges
+            if state.sol_sink_ranges is not None and state.sol_sink_ranges != eff_sinks:
+                # Sink ranges are passed via common runtime args; a change on the same rung triggers a clean re-capture.
+                state.warm = False
+            state.sol_sink_ranges = eff_sinks
         traced = self.trace_denoise and state.warm
         if self.trace_denoise and not state.warm:
             self.release_traces()
@@ -3473,19 +3488,6 @@ class MiniMaxH3Pipeline(PipelineAPIMixin):
         )
         logical_n = vsa_geometry.logical_n if vsa_geometry is not None else layout.sequence_length
         self._tt_logical_n.update(self._logical_length(logical_n), traced=traced)
-        audio_start = l_len + num_cond + num_cond_audio
-        video_start = audio_start + a_target
-        if self.sol_config is not None:
-            # ref2va interleaves reference media between the text and audio rows, so its text + audio sink is no prefix.
-            sink_ranges = (
-                _row_runs(torch.cat([layout.text_indices, layout.audio_indices])) if self.task == "ref2va" else None
-            )
-            transformer.set_sol_request(
-                padded_length=rung,
-                logical_n=layout.sequence_length,
-                sink_tokens=video_start,
-                sink_ranges=sink_ranges,
-            )
         self._tt_video_out_idx.update(
             self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
         )

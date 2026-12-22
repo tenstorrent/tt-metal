@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 
 import torch
 
@@ -23,9 +24,8 @@ from ....utils.substate import pop_substate, rename_substate
 from ....utils.tensor import bf16_tensor
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .length_classes import LENGTH_CLASSES, length_class
-from .sol_attn import MiniMaxH3SolConfig
+from .sol_attn import MiniMaxH3SolConfig, MiniMaxH3SolState
 from .sol_prepass import BLOCK as SOL_BLOCK
-from .sol_prepass import SolPrepass
 from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
 # Ring SDPA chunk pair of the dynamic-length path per device compute grid and length class, one program each.
@@ -126,7 +126,8 @@ class MiniMaxH3Attention(Module):
         agmm_mode: AgmmMode | str | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         sol_config: MiniMaxH3SolConfig | None = None,
-        sol_prepass: SolPrepass | None = None,
+        sol_state: MiniMaxH3SolState | None = None,
+        sol_prepass: object | None = None,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
@@ -223,19 +224,23 @@ class MiniMaxH3Attention(Module):
                 ccl_manager=ccl_manager,
             )
 
-        # Sol-Attn: every forward runs the block-sparse ring attention over `sol_prepass`'s mask. The transformer's
-        # layers share the pre-pass, which bakes the request length into host constants, so the length is bucketed.
-        if (sol_config is None) != (sol_prepass is None):
-            raise ValueError("Sol-Attn needs both sol_config and sol_prepass")
+        # Sol-Attn: unified on-the-fly block-sparse attention (`sol_ring_sdpa` for SP > 1, `sol_sdpa` for SP == 1).
+        # Transformer blocks share one `MiniMaxH3SolState`; standalone attention creates its own when omitted.
+        if sol_config is None and (sol_state is not None or sol_prepass is not None):
+            raise ValueError("Sol-Attn sol_state requires sol_config")
         self.sol_config = sol_config
         self.sol_prepass = sol_prepass
+        self.sol_state: MiniMaxH3SolState | None = None
         if sol_config is not None:
-            if not self.use_ring:
-                raise ValueError("Sol-Attn is a ring attention: it needs a sequence-parallel attention")
-            if dynamic_length:
-                raise ValueError("Sol-Attn needs the bucketed path: dynamic_length must be off")
             if vsa_config is not None:
                 raise ValueError("Sol-Attn and VSA are exclusive attention backends")
+            self.sol_state = (
+                sol_state
+                if sol_state is not None
+                else sol_config.make_state(
+                    mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=self.sp_mesh_axis
+                )
+            )
 
         # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. Ring only: on a
         # line topology WanAttention measured the unfused path faster, so match that condition.
@@ -309,6 +314,22 @@ class MiniMaxH3Attention(Module):
             math_fidelity=ttnn.MathFidelity.HiFi2,
             math_approx_mode=False,
             fp32_dest_acc_en=False,
+        )
+        # Unified Sol-Attn compute kernel configs: lossless HiFi2 with FP32 DEST accumulation (default), and
+        # low-precision LoFi with bfloat8_b K/V.
+        self._sol_compute_kernel_config_hifi2 = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2,
+            math_approx_mode=False,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=False,
+        )
+        self._sol_compute_kernel_config_lofi = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.LoFi,
+            math_approx_mode=False,
+            fp32_dest_acc_en=False,
+            packer_l1_acc=False,
         )
 
     # ------------------------------------------------------------------ weights
@@ -706,7 +727,7 @@ class MiniMaxH3Attention(Module):
         coarse_1BND = None
         if self.vsa_prepass is not None:
             spatial_BHNE, coarse_1BND = self._vsa_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
-        elif self.sol_prepass is not None:
+        elif self.sol_config is not None:
             spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
         elif self.use_ring:
             spatial_BHNE = self._ring_attention(q_BHNE, k_BHNE, v_BHNE, logical_n)
@@ -770,58 +791,123 @@ class MiniMaxH3Attention(Module):
         ttnn.deallocate(routing["block_mask"])
         return spatial_BHNE, routing["coarse_out"]
 
-    def _sol_attention(self, q_BHNE, k_BHNE, v_BHNE, logical_n: ttnn.Tensor) -> ttnn.Tensor:
-        """Sol-Attn: the pre-pass picks each Q block's exact K blocks; every other block enters the same softmax
-        through its pooled K / V."""
-        if ttnn.is_trace_capture_active(self.mesh_device):
-            raise RuntimeError("Sol-Attn is eager-only: its pre-pass uploads per-request host constants")
-        prepass = self.sol_prepass
-        geo = getattr(prepass, "geo", None)
+    def set_sol_request(
+        self,
+        *,
+        padded_length: int | None = None,
+        logical_n: int | None = None,
+        sink_tokens: int = 0,
+        sink_ranges: Sequence[tuple[int, int]] | None = None,
+    ) -> None:
+        """Prepare the shared Sol-Attn request metadata (sink tokens/ranges) with zero device uploads."""
+        assert self.sol_config is not None and self.sol_state is not None, "set_sol_request needs sol_config"
+        use_ranges = not self.sol_config.keep_video_reference_dense and sink_ranges is not None
+        self.sol_state.prepare(
+            padded_length=padded_length,
+            logical_n=logical_n,
+            sink_tokens=0 if use_ranges else sink_tokens,
+            sink_ranges=sink_ranges if use_ranges else None,
+        )
+
+    def _sol_attention(self, q_BHNE, k_BHNE, v_BHNE, logical_n: ttnn.Tensor | None) -> ttnn.Tensor:
+        """Unified on-the-fly Sol-Attn (`ttnn.transformer.sol_ring_sdpa` for SP > 1, `sol_sdpa` for SP == 1)."""
+        cfg = self.sol_config
+        state = self.sol_state
+        assert cfg is not None and state is not None
         rows = q_BHNE.shape[2]
-        if geo is None:
-            raise RuntimeError("the transformer's set_sol_request must run before a Sol-Attn forward")
-        if geo.rows != rows:
-            raise RuntimeError(f"Sol-Attn was prepared for {geo.rows} rows/device, the forward has {rows}")
-        length_tensor = self.sol_config.length_tensor
-        routed = prepass(
-            q_BHNE, k_BHNE, v_BHNE, scale=self.head_dim**-0.5, report_density=self.sol_config.report_density
+        sp_factor = self.parallel_config.sequence_parallel.factor if self.use_ring else 1
+
+        k_in, v_in = k_BHNE, v_BHNE
+        cast_kv = cfg.low_precision and k_BHNE.dtype != ttnn.bfloat8_b
+        if cast_kv:
+            k_in = ttnn.typecast(k_BHNE, ttnn.bfloat8_b)
+            v_in = ttnn.typecast(v_BHNE, ttnn.bfloat8_b)
+
+        worker_grid = self.sdpa_worker_grid if self.use_ring else (self.full_grid.x, self.full_grid.y)
+        num_cores = worker_grid[0] * worker_grid[1]
+        tracing = ttnn.is_trace_capture_active(self.mesh_device)
+        report_density = cfg.report_density and not tracing
+        density_stats = state.get_density_stats_tensor(num_cores) if report_density else None
+
+        sinks = state.effective_sink_ranges
+        sink_ranges_arg = list(sinks) if sinks else None
+        # When logical_n_tensor is passed, host logical_n is ignored and excluded from the program hash; pass the
+        # padded sequence length as a deterministic placeholder.
+        host_logical_n = rows * sp_factor if logical_n is not None else (state.logical_n or rows * sp_factor)
+
+        program_config = ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(*worker_grid),
+            q_chunk_size=SOL_BLOCK,
+            k_chunk_size=cfg.k_chunk_for(rows),
+            exp_approx_mode=False,
+            matmul_math_fidelity=ttnn.MathFidelity.LoFi if cfg.low_precision else None,
         )
-        out = ttnn.transformer.sparse_ring_sdpa(
-            q_BHNE,
-            k_BHNE,
-            v_BHNE,
-            routed["block_mask"],
-            routed["pooled_k"],
-            routed["pooled_v"],
-            persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
-                k_BHNE.shape, 2, self.sp_mesh_axis, dtype=k_BHNE.dtype, capacity=self.kv_gather_capacity
-            ),
-            persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
-                v_BHNE.shape, 2, self.sp_mesh_axis, dtype=v_BHNE.dtype, capacity=self.kv_gather_capacity
-            ),
-            # With the length tensor the host length is a placeholder: the padded length keeps it out of the program hash.
-            logical_n=rows * self.parallel_config.sequence_parallel.factor if length_tensor else geo.logical_n,
-            program_config=ttnn.SDPAProgramConfig(
-                compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
-                q_chunk_size=SOL_BLOCK,
-                k_chunk_size=self.sol_config.k_chunk_for(rows),
-                exp_approx_mode=False,
-            ),
-            compute_kernel_config=self.sdpa_compute_kernel_config,
-            dim=2,
-            multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(self.sp_mesh_axis),
-            num_links=self.ccl_manager.num_links,
-            cluster_axis=self.sp_mesh_axis,
-            mesh_device=self.mesh_device,
-            topology=self.ccl_manager.get_topology(self.sp_mesh_axis),
-            subdevice_id=self.ccl_manager.ccl_sub_device_id,
-            ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
-            use_column_major_ccl=True,
-            block_size=SOL_BLOCK,
-            logical_n_tensor=logical_n if length_tensor else None,
+        compute_kernel_config = (
+            self._sol_compute_kernel_config_lofi if cfg.low_precision else self._sol_compute_kernel_config_hifi2
         )
-        for t in routed.values():
-            ttnn.deallocate(t)
+
+        try:
+            if self.use_ring:
+                out = ttnn.transformer.sol_ring_sdpa(
+                    q_BHNE,
+                    k_in,
+                    v_in,
+                    persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                        k_in.shape, 2, self.sp_mesh_axis, dtype=k_in.dtype, capacity=self.kv_gather_capacity
+                    ),
+                    persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                        v_in.shape, 2, self.sp_mesh_axis, dtype=v_in.dtype, capacity=self.kv_gather_capacity
+                    ),
+                    logical_n=host_logical_n,
+                    program_config=program_config,
+                    scale=self.head_dim**-0.5,
+                    compute_kernel_config=compute_kernel_config,
+                    dim=2,
+                    multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(self.sp_mesh_axis),
+                    num_links=self.ccl_manager.num_links,
+                    cluster_axis=self.sp_mesh_axis,
+                    mesh_device=self.mesh_device,
+                    topology=self.ccl_manager.get_topology(self.sp_mesh_axis),
+                    subdevice_id=self.ccl_manager.ccl_sub_device_id,
+                    ccl_core_grid_offset=ttnn.CoreCoord(self.sdpa_worker_grid[0], 0),
+                    use_column_major_ccl=True,
+                    tau=cfg.tau,
+                    thresh_type=cfg.thresh_type,
+                    band=cfg.band,
+                    sink_tokens=0,
+                    sink_ranges=sink_ranges_arg,
+                    dense_prefix_queries=cfg.dense_prefix_queries,
+                    logical_n_tensor=logical_n,
+                    block_size=SOL_BLOCK,
+                    pooled_ag_semaphores=state.next_pooled_ag_semaphores(),
+                    density_stats=density_stats,
+                )
+            else:
+                out = ttnn.transformer.sol_sdpa(
+                    q_BHNE,
+                    k_in,
+                    v_in,
+                    tau=cfg.tau,
+                    thresh_type=cfg.thresh_type,
+                    scale=self.head_dim**-0.5,
+                    logical_n=host_logical_n,
+                    logical_n_tensor=logical_n,
+                    band=cfg.band,
+                    sink_tokens=0,
+                    sink_ranges=sink_ranges_arg,
+                    dense_prefix_queries=cfg.dense_prefix_queries,
+                    block_size=SOL_BLOCK,
+                    program_config=program_config,
+                    compute_kernel_config=compute_kernel_config,
+                    density_stats=density_stats,
+                )
+        finally:
+            if cast_kv:
+                ttnn.deallocate(k_in)
+                ttnn.deallocate(v_in)
+
+        if report_density:
+            state.read_density_stats()
         return out
 
     def _ring_attention(self, q_BHNE, k_BHNE, v_BHNE, logical_n: ttnn.Tensor) -> ttnn.Tensor:

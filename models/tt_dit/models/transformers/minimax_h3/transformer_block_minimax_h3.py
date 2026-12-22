@@ -23,8 +23,7 @@ from ....utils.tensor import bf16_tensor
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .attention_minimax_h3 import MiniMaxH3Attention
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
-from .sol_attn import MiniMaxH3SolConfig
-from .sol_prepass import SolPrepass
+from .sol_attn import MiniMaxH3SolConfig, MiniMaxH3SolState
 from .vsa_prepass import MiniMaxH3VSAConfig
 
 # Number of modalities the AdaLN table is indexed by: video (0), text (1), audio (2).
@@ -91,7 +90,8 @@ class MiniMaxH3TransformerBlock(Module):
         ff1_output_dtype: ttnn.DataType | None = None,
         vsa_config: MiniMaxH3VSAConfig | None = None,
         sol_config: MiniMaxH3SolConfig | None = None,
-        sol_prepass: SolPrepass | None = None,
+        sol_state: MiniMaxH3SolState | None = None,
+        sol_prepass: object | None = None,
     ) -> None:
         """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
         no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
@@ -150,6 +150,7 @@ class MiniMaxH3TransformerBlock(Module):
             agmm_mode=agmm_mode,
             vsa_config=vsa_config,
             sol_config=sol_config,
+            sol_state=sol_state,
             sol_prepass=sol_prepass,
         )
         self.norm2 = DistributedRMSNorm(

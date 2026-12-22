@@ -5,7 +5,7 @@
 
 Env: MINIMAX_H3_TURBO_LORA_PATH (required), MINIMAX_H3_TURBO_KEYFRAME (fl2va), MINIMAX_H3_TURBO_TASK
 (fl2va|t2va|ref2va), MINIMAX_H3_TURBO_POINT (768p|544p|hyperflow), MINIMAX_H3_TURBO_NFE (4|8).
-MINIMAX_H3_SOL_ATTN=1 runs the DiT attention with Sol-Attn on the eager bucketed path (`MiniMaxH3SolConfig.from_env`).
+MINIMAX_H3_SOL_ATTN=1 runs the DiT attention with unified Sol-Attn (`MiniMaxH3SolConfig.from_env`).
 MINIMAX_H3_TURBO_BUCKET_LADDER (comma-separated rungs) replaces the preset ladder on the bucketed path: every rung pins
 its own buffers, and the full Wormhole 4x8 t2va ladder leaves no DRAM for the video decode.
 
@@ -147,9 +147,6 @@ def test_turbo_end_to_end(mesh_device, reset_seeds, duration_s):
     else:
         ladder = {}
     sol_config = MiniMaxH3SolConfig.from_env()
-    if sol_config is not None:
-        # Sol-Attn's pre-pass bakes the request length into host constants: eager bucketed path only.
-        ladder.update(dynamic_length=False, trace_denoise=False)
     if os.environ.get("MINIMAX_H3_TURBO_BUCKET_LADDER"):
         ladder["bucket_ladder"] = tuple(int(r) for r in os.environ["MINIMAX_H3_TURBO_BUCKET_LADDER"].split(","))
 
