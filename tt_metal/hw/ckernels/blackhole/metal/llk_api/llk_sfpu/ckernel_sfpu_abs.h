@@ -38,9 +38,14 @@ inline void abs_init() {
     // }
     TTI_SFPCONFIG(0x010, 8, 1);
 
-    // InstructionTemplate[0]: floating-point absolute value. Written last, so one SFPU instruction separates the
-    // sequence and Misc writes from the first SFPLOADMACRO.
+    // InstructionTemplate[0]: floating-point absolute value.
     TTI_SFPABS(0, 0, 12, 1);
+
+    // Four SFPU instructions (the template write and these three) separate the sequence and Misc writes from the
+    // first SFPLOADMACRO, whatever the caller issues in between.
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPNOP;
 #endif
 }
 
