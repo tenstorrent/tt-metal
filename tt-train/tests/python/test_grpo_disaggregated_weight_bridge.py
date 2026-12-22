@@ -473,7 +473,7 @@ def test_disaggregated_weight_receiver_single_slot_default_validation_and_close(
             manifest=manifest,
             pb_path=str(tmp_path / "empty.pb"),
         )
-    with expect_error(NotImplementedError, "#70992"):
+    with expect_error(ValueError, "duplicate FabricNodeId"):
         bridge.DisaggregatedWeightReceiver(
             submeshes=[device, device],
             manifest=manifest,
@@ -565,21 +565,40 @@ def test_disaggregated_weight_receiver_ping_pong_slots_and_commit(monkeypatch, t
         receiver.close()
 
 
-def test_disaggregated_weight_bridge_rejects_multi_device_meshes(fresh_device_mesh, tmp_path, expect_error):
+def test_disaggregated_weight_bridge_supports_multi_device_and_sharded_meshes(fresh_device_mesh, tmp_path):
     with fresh_device_mesh((1, 2), ("dp", "tp"), what="disaggregated_bridge 1x2"):
         mesh_1x2 = _device()
-        src, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
-        manifest = weight_table.extract_weight_manifest({"w": src})
-        with expect_error(NotImplementedError, "#70992"):
-            bridge.DisaggregatedWeightSender(
-                mesh_device=mesh_1x2,
-                template_weights={"w": src},
-                transfer_url="http://127.0.0.1:1",
-                pb_path=str(tmp_path / "train_1x2.pb"),
-            )
-        with expect_error(NotImplementedError, "#70992"):
-            bridge.DisaggregatedWeightReceiver(
-                submeshes=[mesh_1x2],
-                manifest=manifest,
-                pb_path=str(tmp_path / "rollout_1x2.pb"),
-            )
+        rep_t, _ = _make_bf16_tensor(mesh_1x2, (1, 1, 64, 128), seed=601)
+        sharded_host = torch.randn((1, 1, 64, 128), dtype=torch.bfloat16)
+        sharded_t = ttnn.from_torch(
+            sharded_host,
+            dtype=ttnn.bfloat16,
+            layout=ttnn.TILE_LAYOUT,
+            device=mesh_1x2,
+            memory_config=ttnn.DRAM_MEMORY_CONFIG,
+            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_1x2, mesh_shape=(1, 2), dims=(None, -1)),
+        )
+        manifest = weight_table.extract_weight_manifest({"rep": rep_t, "tp": sharded_t}, allow_sharded=True)
+        assert manifest[1]["shard_dims"] == [None, 3]
+        assert manifest[1]["global_shape"] == [1, 1, 64, 128]
+        sender = bridge.DisaggregatedWeightSender(
+            mesh_device=mesh_1x2,
+            manifest=manifest,
+            transfer_url="http://127.0.0.1:1",
+            pb_path=str(tmp_path / "train_1x2.pb"),
+            allow_sharded=True,
+        )
+        receiver = bridge.DisaggregatedWeightReceiver(
+            submeshes=[mesh_1x2],
+            manifest=manifest,
+            pb_path=str(tmp_path / "rollout_1x2.pb"),
+            allow_sharded=True,
+        )
+        try:
+            assert sender.summary.num_chunks == receiver.summary.num_chunks
+            assert sender.summary.total_bytes == receiver.summary.total_bytes
+        finally:
+            sender.close()
+            receiver.close()
+            ttnn.deallocate(rep_t)
+            ttnn.deallocate(sharded_t)

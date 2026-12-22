@@ -131,6 +131,7 @@ class HttpRolloutClient:
         self._request_timeout_s = float(request_timeout_s)
 
         self._pushed_once: bool = False
+        self._pd_mode: bool = False
         self._version_offset: int = 0
         self._last_logical_version: int = 0
         self._last_wire_version: int = 0
@@ -235,12 +236,57 @@ class HttpRolloutClient:
             return completions, token_logprobs, batch_version, [m for m in masks if m is not None]
         return completions, token_logprobs, batch_version
 
+    def extract_weights(self, model: Any) -> Any:
+        """Extract policy weights via ``weight_sender.extract_weights`` when defined, else ``weights_ref_hf_dict``."""
+        extract_fn = getattr(self.weight_sender, "extract_weights", None) if self.weight_sender is not None else None
+        if extract_fn is not None:
+            return extract_fn(model)
+        from ..grpo_ttml_model import weights_ref_hf_dict
+
+        return weights_ref_hf_dict(model)
+
+    @property
+    def is_pd_mode(self) -> bool:
+        """True once ``/pause_generation`` has reported multi-worker PD ``targets``."""
+        return self._pd_mode
+
+    @staticmethod
+    def _parse_pd_targets(resp: Mapping[str, Any]) -> Optional[List[Tuple[str, int]]]:
+        raw_targets = resp.get("targets")
+        if raw_targets is None:
+            return None
+        if not isinstance(raw_targets, list) or not raw_targets:
+            raise RuntimeError(f"PD control response has invalid 'targets': {resp!r}")
+        parsed: List[Tuple[str, int]] = []
+        for idx, item in enumerate(raw_targets):
+            if not isinstance(item, Mapping):
+                raise RuntimeError(f"PD control target[{idx}] is not a mapping: {item!r}")
+            rid = item.get("receiver_id") or item.get("kvm_id")
+            slot = item.get("landing_slot")
+            if not isinstance(rid, str) or not rid or isinstance(slot, bool) or not isinstance(slot, int) or slot < 0:
+                raise RuntimeError(f"PD control target[{idx}] invalid: {item!r}")
+            parsed.append((rid, int(slot)))
+        return parsed
+
+    def _query_pd_targets(self) -> List[Tuple[str, int]]:
+        """Query ``GET {control_url}/landing_slot`` for multi-worker PD landing targets (fail-fast)."""
+        resp = http_json(
+            f"{self.control_url}/landing_slot",
+            method="GET",
+            timeout_s=self._request_timeout_s,
+            strict_json=True,
+        )
+        targets = self._parse_pd_targets(resp)
+        if targets is None:
+            raise RuntimeError(f"{self.control_url}/landing_slot response missing 'targets': {resp!r}")
+        return targets
+
     def _pause_commit_flush_resume(
         self,
         *,
         version: int,
         dst_slot: Optional[int] = None,
-        pre_commit_fn: Optional[Callable[[int], Any]] = None,
+        pre_commit_fn: Optional[Callable[[int, Optional[List[Tuple[str, int]]]], Any]] = None,
     ) -> Tuple[int, int, float, float, float, float, Any]:
         """Run ``pause_generation -> [pre_commit_fn] -> commit_weights -> flush_cache -> resume_generation``.
 
@@ -271,11 +317,17 @@ class HttpRolloutClient:
         committed = False
         pre_commit_result: Any = None
         try:
+            pd_targets = self._parse_pd_targets(pause_resp)
+            if pd_targets is not None:
+                self._pd_mode = True
             if dst_slot is None:
                 raw_slot = pause_resp.get("landing_slot")
-                if isinstance(raw_slot, bool) or raw_slot is None:
+                if raw_slot is None and pd_targets is not None:
+                    landing_slot = pd_targets[0][1]
+                elif isinstance(raw_slot, bool) or raw_slot is None:
                     raise RuntimeError(f"/pause_generation response missing integer 'landing_slot': {pause_resp!r}")
-                landing_slot = int(raw_slot)
+                else:
+                    landing_slot = int(raw_slot)
             else:
                 landing_slot = int(dst_slot)
 
@@ -290,7 +342,7 @@ class HttpRolloutClient:
             wire_version = version + self._version_offset
 
             if pre_commit_fn is not None:
-                pre_commit_result = pre_commit_fn(landing_slot)
+                pre_commit_result = pre_commit_fn(landing_slot, pd_targets)
 
             t0 = time.perf_counter()
             http_json(
@@ -308,8 +360,9 @@ class HttpRolloutClient:
             self._pushed_once = True
 
             t0 = time.perf_counter()
+            flush_base = self.control_url if (pd_targets is not None or self.protocol == "openai") else self.worker_url
             http_json(
-                f"{self.worker_url}/flush_cache",
+                f"{flush_base}/flush_cache",
                 {},
                 method="POST",
                 timeout_s=self._request_timeout_s,
@@ -366,6 +419,12 @@ class HttpRolloutClient:
         if self.weight_sender is None:
             raise RuntimeError("HttpRolloutClient has no weight_sender configured for send_weights()")
 
+        def _do_transfer(slot: int, pd_targets: Optional[List[Tuple[str, int]]]) -> WeightTransferStats:
+            assert self.weight_sender is not None
+            if pd_targets is not None and hasattr(self.weight_sender, "send_weights_multi"):
+                return self.weight_sender.send_weights_multi(hf_dict, pd_targets)
+            return self.weight_sender.send_weights(hf_dict, dst_slot=slot)
+
         t_all = time.perf_counter()
         (
             landing_slot,
@@ -378,7 +437,7 @@ class HttpRolloutClient:
         ) = self._pause_commit_flush_resume(
             version=version,
             dst_slot=None,
-            pre_commit_fn=lambda slot: self.weight_sender.send_weights(hf_dict, dst_slot=slot),
+            pre_commit_fn=_do_transfer,
         )
         total_s = time.perf_counter() - t_all
         stats = HttpSyncStats(

@@ -213,15 +213,12 @@ def test_http_distributed_and_validate_remote_inputs(tmp_path, expect_error):
     with expect_error(ValueError, "Llama and Qwen3"):
         _validate_remote_inputs(cfg, tc_gpt, dev_1x1, "meta-llama/Llama-3.2-1B-Instruct")
 
-    # FSDP rejected.
+    # HTTP transport supports both FSDP and multi-device trainer meshes.
     dev_fsdp = types.SimpleNamespace(total_devices=lambda: 1, enable_fsdp=True)
-    with expect_error(ValueError, "FSDP"):
-        _validate_remote_inputs(cfg, tc_llama, dev_fsdp, "meta-llama/Llama-3.2-1B-Instruct")
+    _validate_remote_inputs(cfg, tc_llama, dev_fsdp, "meta-llama/Llama-3.2-1B-Instruct")
 
-    # Multi-device trainer rejected with NotImplementedError(#70992).
-    dev_1x2 = types.SimpleNamespace(total_devices=lambda: 2, enable_fsdp=False)
-    with expect_error(NotImplementedError, "#70992"):
-        _validate_remote_inputs(cfg, tc_llama, dev_1x2, "meta-llama/Llama-3.2-1B-Instruct")
+    dev_4x8 = types.SimpleNamespace(total_devices=lambda: 32, enable_fsdp=True)
+    _validate_remote_inputs(cfg, tc_llama, dev_4x8, "meta-llama/Llama-3.2-1B-Instruct")
 
 
 def test_validate_http_worker_info_all_paths(tmp_path, expect_error):

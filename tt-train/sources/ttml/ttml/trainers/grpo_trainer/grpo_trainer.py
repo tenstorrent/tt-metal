@@ -1300,22 +1300,16 @@ def _validate_remote_inputs(config: GRPOConfig, transformer_config: Any, device_
         )
     if config.backend.in_process:
         return
-    if getattr(device_config, "enable_fsdp", False):
-        raise ValueError(
-            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
-            "the weight push needs replicated parameters."
-        )
-    if config.backend.transport == "mpi" and os.path.exists(model_source):
-        raise ValueError(
-            f"GRPOTrainer: rollout_backend={config.rollout_backend!r} needs a HuggingFace Hub model id, "
-            f"got local path {model_source!r}."
-        )
-    if config.backend.transport == "http":
-        num_devices = device_config.total_devices()
-        if num_devices != 1:
-            raise NotImplementedError(
-                f"GRPOTrainer: rollout_backend={config.rollout_backend!r} currently supports a single-device "
-                f"trainer mesh (got {num_devices} devices); multi-device meshes are tracked in #70992."
+    if config.backend.transport == "mpi":
+        if getattr(device_config, "enable_fsdp", False):
+            raise ValueError(
+                f"GRPOTrainer: rollout_backend={config.rollout_backend!r} does not support FSDP: "
+                "the weight push needs replicated parameters."
+            )
+        if os.path.exists(model_source):
+            raise ValueError(
+                f"GRPOTrainer: rollout_backend={config.rollout_backend!r} needs a HuggingFace Hub model id, "
+                f"got local path {model_source!r}."
             )
 
 
@@ -1428,6 +1422,7 @@ class GRPOTrainer:
         optimizer_dict: Optional[dict] = None,
         callbacks: Optional[List[Any]] = None,
         reward_funcs: Optional[List[Callable[..., List[float]]]] = None,
+        weight_sender_factory: Optional[Callable[[Any, Any], Any]] = None,
     ) -> None:
         """
         Args:
@@ -1479,6 +1474,7 @@ class GRPOTrainer:
         self.optimizer_dict = optimizer_dict
         self.callbacks: List[Any] = list(callbacks or [])
         self.model_source = model_source
+        self._weight_sender_factory = weight_sender_factory
 
         self.model: Any = None
         self.tokenizer: Any = None
@@ -1601,25 +1597,29 @@ class GRPOTrainer:
                 from .remote_rollout.http_rollout_client import HttpRolloutClient, wait_for_worker_ready
 
                 hc = cfg.http_rollout
-                os.makedirs(os.path.dirname(os.path.abspath(hc.weight_table_path)), exist_ok=True)
-                template_weights = weights_ref_hf_dict(self.model)
-                try:
-                    sender = DisaggregatedWeightSender(
-                        mesh_device=mesh_device,
-                        template_weights=template_weights,
-                        transfer_url=hc.weight_transfer_url,
-                        host_name=hc.sender_id,
-                        receiver_id=hc.receiver_id,
-                        mesh_id_override=hc.mesh_id,
-                        max_chunk_bytes=hc.max_chunk_bytes,
-                        pb_path=hc.weight_table_path,
-                    )
-                finally:
-                    del template_weights
-                    gc.collect()
+                sender_factory = getattr(self, "_weight_sender_factory", None)
+                if sender_factory is not None:
+                    sender = sender_factory(self.model, mesh_device)
+                else:
+                    os.makedirs(os.path.dirname(os.path.abspath(hc.weight_table_path)), exist_ok=True)
+                    template_weights = weights_ref_hf_dict(self.model)
+                    try:
+                        sender = DisaggregatedWeightSender(
+                            mesh_device=mesh_device,
+                            template_weights=template_weights,
+                            transfer_url=hc.weight_transfer_url,
+                            host_name=hc.sender_id,
+                            receiver_id=hc.receiver_id,
+                            mesh_id_override=hc.mesh_id,
+                            max_chunk_bytes=hc.max_chunk_bytes,
+                            pb_path=hc.weight_table_path,
+                        )
+                    finally:
+                        del template_weights
+                        gc.collect()
 
                 try:
-                    if hc.manifest_path:
+                    if hc.manifest_path and getattr(sender, "manifest", None):
                         manifest_dir = os.path.dirname(os.path.abspath(hc.manifest_path))
                         os.makedirs(manifest_dir, exist_ok=True)
                         tmp_fd, tmp_path = tempfile.mkstemp(dir=manifest_dir, prefix=".manifest_", suffix=".tmp")

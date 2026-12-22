@@ -243,6 +243,10 @@ class AsyncHttpRolloutClient:
             self._slots.release()
             return scored
 
+    def extract_weights(self, model: Any) -> Any:
+        """Delegate policy weight extraction to the underlying :class:`HttpRolloutClient`."""
+        return self._http_client.extract_weights(model)
+
     def send_weights(self, hf_dict: Mapping[str, Any], *, version: int) -> None:
         """Push ``hf_dict`` as logical ``version`` (synchronous for initial push, overlapped thereafter)."""
         sender = self._http_client.weight_sender
@@ -252,19 +256,43 @@ class AsyncHttpRolloutClient:
             raise ValueError(f"version must be a non-negative int, got {version!r}")
 
         self._raise_if_background_error()
+        pause_before_migrate = bool(getattr(sender, "requires_pause_before_migrate", False))
 
         if not self._initial_pushed:
             t_all = time.perf_counter()
-            transfer_stats = sender.send_weights(hf_dict, dst_slot=0)
-            (
-                landing_slot,
-                wire_version,
-                pause_s,
-                commit_s,
-                flush_s,
-                resume_s,
-                _,
-            ) = self._http_client._pause_commit_flush_resume(version=version, dst_slot=0)
+            if (
+                pause_before_migrate
+                or self._http_client.control_url != self._http_client.worker_url
+                or self._http_client.protocol == "openai"
+            ):
+                (
+                    landing_slot,
+                    wire_version,
+                    pause_s,
+                    commit_s,
+                    flush_s,
+                    resume_s,
+                    transfer_stats,
+                ) = self._http_client._pause_commit_flush_resume(
+                    version=version,
+                    dst_slot=None,
+                    pre_commit_fn=lambda slot, pd_targets: (
+                        sender.send_weights_multi(hf_dict, pd_targets)
+                        if pd_targets is not None and hasattr(sender, "send_weights_multi")
+                        else sender.send_weights(hf_dict, dst_slot=slot)
+                    ),
+                )
+            else:
+                transfer_stats = sender.send_weights(hf_dict, dst_slot=0)
+                (
+                    landing_slot,
+                    wire_version,
+                    pause_s,
+                    commit_s,
+                    flush_s,
+                    resume_s,
+                    _,
+                ) = self._http_client._pause_commit_flush_resume(version=version, dst_slot=0)
             total_s = time.perf_counter() - t_all
             self._initial_pushed = True
             stats = AsyncHttpSyncStats(
@@ -307,18 +335,44 @@ class AsyncHttpRolloutClient:
         def _bg_publish() -> None:
             t_bg = time.perf_counter()
             try:
-                # 1. Stream weights into receiver slot 0 while the worker generates from its model buffers.
-                transfer_stats = sender.migrate_packed(dst_slot=0, pad_copy_s=pad_copy_s)
-                # 2. Micro-pause + commit slot 0 into model buffers + prefix cache flush + resume.
-                (
-                    landing_slot,
-                    wire_version,
-                    pause_s,
-                    commit_s,
-                    flush_s,
-                    resume_s,
-                    _,
-                ) = self._http_client._pause_commit_flush_resume(version=version, dst_slot=0)
+                if pause_before_migrate:
+                    # Live-DRAM receivers (e.g. Blaze decode) must pause before DRAM overwrite.
+                    (
+                        landing_slot,
+                        wire_version,
+                        pause_s,
+                        commit_s,
+                        flush_s,
+                        resume_s,
+                        transfer_stats,
+                    ) = self._http_client._pause_commit_flush_resume(
+                        version=version,
+                        dst_slot=None,
+                        pre_commit_fn=lambda slot, pd_targets: (
+                            sender.migrate_packed_multi(pd_targets, pad_copy_s=pad_copy_s)
+                            if pd_targets is not None and hasattr(sender, "migrate_packed_multi")
+                            else sender.migrate_packed(dst_slot=slot, pad_copy_s=pad_copy_s)
+                        ),
+                    )
+                else:
+                    # 1. Stream weights into receiver staging slot while the worker generates.
+                    if self._http_client.is_pd_mode and hasattr(sender, "migrate_packed_multi"):
+                        pd_targets = self._http_client._query_pd_targets()
+                        transfer_stats = sender.migrate_packed_multi(pd_targets, pad_copy_s=pad_copy_s)
+                        dst_slot_arg: Optional[int] = pd_targets[0][1]
+                    else:
+                        transfer_stats = sender.migrate_packed(dst_slot=0, pad_copy_s=pad_copy_s)
+                        dst_slot_arg = 0
+                    # 2. Micro-pause + commit landed slot into model buffers + prefix cache flush + resume.
+                    (
+                        landing_slot,
+                        wire_version,
+                        pause_s,
+                        commit_s,
+                        flush_s,
+                        resume_s,
+                        _,
+                    ) = self._http_client._pause_commit_flush_resume(version=version, dst_slot=dst_slot_arg)
                 total_s = pad_copy_s + (time.perf_counter() - t_bg)
                 stats = AsyncHttpSyncStats(
                     version=version,
