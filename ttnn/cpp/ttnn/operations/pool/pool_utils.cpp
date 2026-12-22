@@ -200,6 +200,7 @@ FactoryParameters get_factory_parameters(
     return FactoryParameters{
         .multi_buffering_factor = multi_buffering_factor,
         .split_reader = split_reader,
+        .has_scratch_cb = is_quasar && !return_indices,
         .num_threads_per_cluster = num_threads_per_cluster,
         .nbytes = nbytes,
         .index_nbytes = index_nbytes,
@@ -229,6 +230,7 @@ uint32_t PoolCBSizes::local_cb_total() const {
     }
     total += mpwi_total_size;
     total += pre_tilize_cb_pagesize * pre_tilize_cb_npages;
+    total += scratch_cb_pagesize * scratch_cb_npages;
     total += config_tensor_l1_size;
     return total;
 }
@@ -305,6 +307,15 @@ PoolCBSizes calculate_pool_cb_sizes(
     } else {
         sizes.pre_tilize_cb_pagesize = 0;
         sizes.pre_tilize_cb_npages = 0;
+    }
+
+    // Scratch CB: one full-width 32-row stick per entry. Row-major output uses 2 entries per thread: compute packs
+    // stick n+1 while the reader copies stick n out. With 1, large windows over several c-blocks hang: compute needs
+    // the entry after window n+1's first c-block, but the reader frees stick n only after pushing all of window n+1.
+    // Tiled output never packs into it.
+    if (params.has_scratch_cb) {
+        sizes.scratch_cb_pagesize = params.in_ntiles_c * tt::constants::TILE_HW * params.nbytes;
+        sizes.scratch_cb_npages = (is_output_tiled ? 1 : 2) * params.num_threads_per_cluster;
     }
 
     // Output CB (globally allocated, backed by output tensor buffer)
