@@ -5,7 +5,6 @@
 #include "groupnorm_nanobind.hpp"
 
 #include <exception>
-#include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -22,11 +21,11 @@
 #include <vector>
 
 #include <tt_stl/fmt.hpp>
-#include <tt-logger/tt-logger.hpp>
 
 #include "ttnn/device.hpp"
 #include "ttnn/tensor/tensor_ops.hpp"
 #include "ttnn-nanobind/bind_function.hpp"
+#include "ttnn-nanobind/deprecation.hpp"
 #include "device/groupnorm_v2_device_operation.hpp"
 #include "device/groupnorm_planner.hpp"
 #include "device/groupnorm_program_factory.hpp"
@@ -245,7 +244,7 @@ void bind_group_norm(nb::module_& mod) {
             num_groups (int): groups; must divide C.
 
         Keyword Args:
-            epsilon (float): Defaults to 1e-12. Any value is taken, as by torch; with 0, a group of constant
+            epsilon (float): Defaults to 1e-12. Any value is accepted; with 0, a group of constant
                 values gives inf / NaN.
             weight (ttnn.Tensor, optional): (1, 1, 1, C) scale; bfloat16 / float32 (or bfloat8_b TILE for
                 interleaved inputs; sharded inputs require ROW_MAJOR bfloat16 / float32). The previous group_norm's
@@ -389,8 +388,6 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
             groups with rows >= rows_in_last_tile zeroed (shape [1, 2*num_groups, 32, 32*block_wt]). Leave at 0
             for tile-aligned H*W.
         )doc");
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
     mod.def(
         "create_group_norm_input_negative_mask",
         [](std::int64_t num_channel,
@@ -399,13 +396,8 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
            DataType data_type,
            std::int64_t tile_height,
            std::int64_t tile_width) {
-            static std::once_flag warned;
-            std::call_once(warned, [] {
-                log_warning(
-                    tt::LogOp,
-                    "ttnn.create_group_norm_input_negative_mask is deprecated: ttnn.group_norm ignores negative_mask. "
-                    "It will be removed after the deprecation period; see #69654.");
-            });
+            ttnn::warn_deprecated(
+                "ttnn.create_group_norm_input_negative_mask", "a ttnn.group_norm call without negative_mask");
             return create_group_norm_input_negative_mask(
                 num_channel, num_groups, num_cores_across_channel, data_type, tile_height, tile_width);
         },
@@ -419,7 +411,8 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
             C++ implementation of create_group_norm_input_negative_mask.
             Returns a ttnn.Tensor of shape [1, num_groups, 32, 32*block_wt], dtype=ttnn.DataType.BFLOAT16.
 
-            Deprecated: ttnn.group_norm ignores negative_mask; removed after the deprecation period.
+            .. deprecated:: 0.86
+                ``ttnn.group_norm`` ignores ``negative_mask``; call ``ttnn.group_norm`` without it.
         )doc");
     // Private: the deprecated Python helpers built on these warn under their own names.
     mod.def(
@@ -465,7 +458,6 @@ void bind_normalization_group_norm_helpers(nb::module_& mod) {
             for DRAM interleaved group-norm. Raises if no valid grid exists.
             num_batches ensures uniform multicast group sizes across batches.
         )doc");
-#pragma GCC diagnostic pop
     mod.def(
         "determine_expected_group_norm_sharded_config_and_grid_size",
         [](ttnn::MeshDevice* device,

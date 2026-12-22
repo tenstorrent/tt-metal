@@ -16,14 +16,58 @@
 
 #include "ttnn/operations/core/core.hpp"
 #include "ttnn/operations/data_movement/clone/clone.hpp"
-#include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
 #include "ttnn/operations/data_movement/concat/concat.hpp"
+#include "ttnn/operations/data_movement/pad/pad.hpp"
+#include "ttnn/operations/data_movement/reshape_view/reshape.hpp"
+#include "ttnn/operations/data_movement/tilize_with_val_padding/tilize_with_val_padding.hpp"
 #include "ttnn/operations/eltwise/binary/binary.hpp"
 
 namespace {
 
 using ttnn::operations::normalization::compute_num_virtual_cols;
 using ttnn::operations::normalization::find_expected_dram_grid;
+
+// Packs a plain (1, 1, 1, C) ROW_MAJOR affine tensor into native's per-shard-padded (1, 1, K, tile_width)
+// layout so migrated plain-API callers still run under TTNN_GROUP_NORM_IMPL=native.
+ttnn::Tensor pack_plain_affine_for_native(const ttnn::Tensor& param, const ttnn::Tensor& input_tensor) {
+    if (param.layout() != tt::tt_metal::Layout::ROW_MAJOR || param.storage_type() != ttnn::StorageType::DEVICE) {
+        return param;
+    }
+    const uint32_t tile_width = input_tensor.tensor_spec().tile().get_width();
+    const uint32_t num_channels = input_tensor.padded_shape()[3];
+    const uint32_t logical_channels = input_tensor.logical_shape()[-1];
+    const auto& shape = param.logical_shape();
+    const bool is_plain_1d =
+        shape[0] == 1 && shape[1] == 1 && shape[2] == 1 && (shape[3] == logical_channels || shape[3] == num_channels);
+    if (!is_plain_1d) {
+        return param;
+    }
+    const uint32_t channels_per_core =
+        input_tensor.is_sharded() ? input_tensor.shard_spec().value().shape[1] : num_channels;
+    if (channels_per_core == 0 || num_channels % channels_per_core != 0) {
+        return param;
+    }
+    const uint32_t num_chunks = num_channels / channels_per_core;
+    const uint32_t padded_per_chunk = ((channels_per_core + tile_width - 1) / tile_width) * tile_width;
+    const uint32_t total_rows = num_chunks * (padded_per_chunk / tile_width);
+    if (param.padded_shape()[3] == tile_width && param.physical_volume() / tile_width == total_rows) {
+        return param;
+    }
+    ttnn::Tensor t = param;
+    if (shape[3] < num_channels) {
+        t = ttnn::pad(
+            t, ttsl::SmallVector<std::array<uint32_t, 2>>{{0, 0}, {0, 0}, {0, 0}, {0, num_channels - shape[3]}}, 0.0f);
+    }
+    if (padded_per_chunk == channels_per_core) {
+        return ttnn::reshape(t, ttnn::Shape({1, 1, total_rows, tile_width}));
+    }
+    t = ttnn::reshape(t, ttnn::Shape({1, 1, num_chunks, channels_per_core}));
+    t = ttnn::pad(
+        t,
+        ttsl::SmallVector<std::array<uint32_t, 2>>{{0, 0}, {0, 0}, {0, 0}, {0, padded_per_chunk - channels_per_core}},
+        0.0f);
+    return ttnn::reshape(t, ttnn::Shape({1, 1, total_rows, tile_width}));
+}
 
 // Stats/intermediate CB format: fp32 input uses fp32 stats, bf16 input uses bf16.
 ttnn::DataType group_norm_im_data_format(ttnn::DataType input_dtype) {
@@ -368,10 +412,14 @@ Tensor group_norm_native(
         return ttnn::clone(input_tensor, /*dtype=*/std::nullopt, memory_config, /*compute_kernel_config=*/std::nullopt);
     }
 
-    const std::optional<ttnn::Tensor>& gamma =
-        weight.has_value() ? std::optional<ttnn::Tensor>(ttnn::unsqueeze_to_4D(weight.value())) : std::nullopt;
-    const std::optional<ttnn::Tensor>& beta =
-        bias.has_value() ? std::optional<ttnn::Tensor>(ttnn::unsqueeze_to_4D(bias.value())) : std::nullopt;
+    const std::optional<ttnn::Tensor> gamma = weight.has_value()
+                                                  ? std::optional<ttnn::Tensor>(pack_plain_affine_for_native(
+                                                        ttnn::unsqueeze_to_4D(weight.value()), input_tensor))
+                                                  : std::nullopt;
+    const std::optional<ttnn::Tensor> beta = bias.has_value()
+                                                 ? std::optional<ttnn::Tensor>(pack_plain_affine_for_native(
+                                                       ttnn::unsqueeze_to_4D(bias.value()), input_tensor))
+                                                 : std::nullopt;
 
     const MemoryConfig& output_mem_config = memory_config.value_or(input_tensor.memory_config());
 
