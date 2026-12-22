@@ -51,10 +51,15 @@ class GraniteForCausalLM:
             raise RuntimeError("Initialize the TT model through initialize_vllm_model")
 
         self._deferred_decode: DeferredDecode | None = None
+        self._deferred_sampling_failed = False
 
     @property
     def deferred_decode(self) -> DeferredDecode | None:
         return self._deferred_decode
+
+    def _raise_if_deferred_sampling_failed(self):
+        if self._deferred_sampling_failed:
+            raise RuntimeError("Deferred sampling failed after submission; restart the model runner")
 
     # vLLM checks its generation protocol before the TT plugin selects the
     # prefill/decode execution path. The GPU entry points are not used by TT.
@@ -132,6 +137,9 @@ class GraniteForCausalLM:
         if params is None:
             return "host"
 
+        if not reload and not reset:
+            return "device"
+
         def padded(values, default):
             values = list(values) if isinstance(values, (list, tuple)) else [values]
             return [default if v is None else v for v in values] + [default] * (32 - len(values))
@@ -163,6 +171,8 @@ class GraniteForCausalLM:
         intermediate_prefill_mask=None,
         **kwargs,
     ):
+        self._raise_if_deferred_sampling_failed()
+
         prompt_lens = [int(x) for x in prompt_lens]
         starts = torch.as_tensor(start_pos).reshape(-1).tolist() if start_pos is not None else None
         starts = starts or [0] * len(prompt_lens)
@@ -202,18 +212,19 @@ class GraniteForCausalLM:
         slot_remap=None,
         **kwargs,
     ):
+        self._raise_if_deferred_sampling_failed()
+
         if self._deferred_decode is not None:
             raise RuntimeError("A deferred decode is pending; sample it with sample_deferred_decode first")
 
         if not enable_trace:
             # Preparation still belongs to the generator; runtime always replays.
             self.generator.prepare()
-        mode = "device" if sampling_params is not None else "host"
         positions = torch.as_tensor(start_pos).reshape(-1)
         if defer_device_sampling:
             mode = "deferred"
-        elif reload_sampling_params or reset_sampling_state or mode == "host":
-            self._sampling(
+        else:
+            mode = self._sampling(
                 sampling_params, positions=positions, reload=reload_sampling_params, reset=reset_sampling_state
             )
         table = self._table(page_table, len(positions)) if reload_inputs or reload_page_table else None
@@ -223,6 +234,8 @@ class GraniteForCausalLM:
             page_table=table,
             kv_cache=kv_cache[0],
             sampling_mode=mode,
+            slot_remap=slot_remap,
+            reset_sampling_state=mode == "device" and reset_sampling_state,
             reload_inputs=reload_inputs,
             reload_page_table=reload_page_table,
             read_from_device=False,
@@ -243,6 +256,44 @@ class GraniteForCausalLM:
         if read_from_device:
             return self.process_decode_output_host(self.read_decode_output(out), is_tokens=True)
         return out
+
+    def sample_deferred_decode(self, payload: DeferredDecode, sampling_params, *, grammar_bitmask=None):
+        """Sample the pending bucket once, preserving it on stale calls."""
+        self._raise_if_deferred_sampling_failed()
+
+        if payload is None or payload is not self._deferred_decode:
+            raise RuntimeError("Deferred decode payload is stale or was already consumed")
+
+        self._deferred_decode = None
+        try:
+            if sampling_params is None:
+                raise ValueError("Deferred sampling requires device sampling parameters")
+
+            logprobs = getattr(sampling_params, "enable_log_probs", None)
+            if logprobs is not None and any(logprobs):
+                raise ValueError("Device grammar sampling does not return logprobs")
+
+            if grammar_bitmask is not None:
+                if not self.device_grammar_enabled:
+                    raise RuntimeError("A grammar mask requires enable_device_grammar")
+
+                self.generator.samplers[False].update_grammar_bitmask(grammar_bitmask)
+
+            self._sampling(
+                sampling_params,
+                positions=payload.positions,
+                reload=payload.reload_sampling_params,
+                reset=payload.reset_sampling_state,
+            )
+            self.generator.prepare_sampling_rows(
+                payload.state, payload.positions, payload.slot_remap, reset=payload.reset_sampling_state
+            )
+
+            return self.generator.sample_decode(payload.state, grammar=grammar_bitmask is not None)
+
+        except BaseException:
+            self._deferred_sampling_failed = True
+            raise
 
     def read_decode_output(self, tt_out, async_read=False):
         if isinstance(tt_out, torch.Tensor):

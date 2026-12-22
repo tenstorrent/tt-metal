@@ -218,14 +218,27 @@ class GraniteGenerator:
         joined = self.prefill_rows[0] if state.batch == 1 else ttnn.concat(self.prefill_rows[: state.batch], dim=2)
         ttnn.copy(joined, state.logits)
 
-    def _active_sampling_rows(self, state, active):
+    def prepare_sampling_rows(self, state, positions, slot_remap, *, reset):
+        # A reset already rebuilds counters in the new request order.
+        if reset:
+            slot_remap = None
+        if positions is not None or slot_remap is not None:
+            active = torch.as_tensor(positions) >= 0 if positions is not None else None
+            self._active_sampling_rows(state, active, slot_remap=slot_remap)
+
+    def _active_sampling_rows(self, state, active, *, slot_remap=None):
         # Request-boundary seed masking preserves paused slots. Negative encoding
         # keeps their counters unchanged under traced plus_one(skip_negative_entries).
         seeds = ttnn.to_torch(ttnn.get_device_tensors(state.seeds)[0]).int()
-        seeds = torch.where(seeds < 0, -seeds - 1, seeds)
-        mask = torch.zeros(32, dtype=torch.bool)
-        mask[: len(active)] = torch.as_tensor(active, dtype=torch.bool)
-        self.refresh(state.seeds, torch.where(mask, seeds, -seeds - 1))
+        if slot_remap is not None:
+            seeds = seeds.clone()
+            seeds[: len(slot_remap)] = seeds.index_select(0, torch.as_tensor(slot_remap, dtype=torch.long))
+        if active is not None:
+            seeds = torch.where(seeds < 0, -seeds - 1, seeds)
+            mask = torch.zeros(32, dtype=torch.bool)
+            mask[: len(active)] = torch.as_tensor(active, dtype=torch.bool)
+            seeds = torch.where(mask, seeds, -seeds - 1)
+        self.refresh(state.seeds, seeds)
         self.counters["seed_boundary_readbacks"] += 1
         self.counters["seed_boundary_refreshes"] += 1
 
@@ -386,7 +399,7 @@ class GraniteGenerator:
     def _bucket(self, batch):
         return next(b for b in self.buckets if b >= batch)
 
-    def _setup_decode(self, tokens, positions, table, *, defer_sampling=False):
+    def _setup_decode(self, tokens, positions, table):
         b = self._bucket(len(positions))
         s = self.states[b]
         pos = torch.full((b,), -1, dtype=torch.int32)
@@ -400,8 +413,6 @@ class GraniteGenerator:
         self.counters["position_refreshes"] += 1
         self.counters["rope_refreshes"] += 1
         self._page_table(s, table)
-        if not defer_sampling:
-            self._active_sampling_rows(s, pos >= 0)
         return s
 
     def replay(self, state, *, sampling_mode="device", strategy="split", read_from_device=True):
@@ -416,7 +427,15 @@ class GraniteGenerator:
             return logits
         if sampling_mode != "device":
             raise ValueError(f"Unsupported decode sampling mode: {sampling_mode}")
-        tid = state.argmax_trace if strategy == "argmax" else state.sample_trace
+        return self.sample_decode(state, argmax=strategy == "argmax", read_from_device=read_from_device)
+
+    def sample_decode(self, state, *, grammar=False, argmax=False, read_from_device=False):
+        if grammar:
+            tid = state.grammar_sample_trace
+        else:
+            tid = state.argmax_trace if argmax else state.sample_trace
+        if tid is None:
+            raise RuntimeError("The requested decode sampling trace was not captured")
         ttnn.execute_trace(self.mesh, tid, cq_id=0, blocking=False)
         self.counters["sampling_replays"] += 1
         return self.read_tokens(state) if read_from_device else state.tokens
@@ -431,6 +450,8 @@ class GraniteGenerator:
         sampling_mode="device",
         reload_inputs=True,
         reload_page_table=True,
+        slot_remap=None,
+        reset_sampling_state=False,
         read_from_device=True,
         **kwargs,
     ):
@@ -439,9 +460,11 @@ class GraniteGenerator:
         b = self._bucket(len(start_pos))
         s = self.states[b]
         if reload_inputs:
-            s = self._setup_decode(tokens, start_pos, page_table, defer_sampling=sampling_mode == "deferred")
+            s = self._setup_decode(tokens, start_pos, page_table)
         elif reload_page_table:
             self._page_table(s, page_table)
+        if sampling_mode != "deferred":
+            self.prepare_sampling_rows(s, start_pos if reload_inputs else None, slot_remap, reset=reset_sampling_state)
         return self.replay(s, sampling_mode=sampling_mode, read_from_device=read_from_device)
 
     def prefill_forward(
@@ -701,6 +724,7 @@ class GraniteGenerator:
         # Initial slot assembly is a request boundary; all subsequent feedback is
         # the sampler's direct write to these same persistent token buffers.
         s = self._setup_decode(first, torch.tensor(lens), table)
+        self._active_sampling_rows(s, [True] * n)
         self.last_batch_ttft = time.perf_counter() - begin
         outputs = [[int(t)] for t in first]
         decode_start = time.perf_counter()

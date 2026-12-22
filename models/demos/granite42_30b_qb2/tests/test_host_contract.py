@@ -143,9 +143,10 @@ class TestServingContract(unittest.TestCase):
         self.assertEqual(seeds[:2], [19, 23])
         self.assertEqual(positions, [4, 12])
 
-    def test_deferred_decode_keeps_the_bucket_state_and_sampling_inputs(self):
+    def test_masked_sample_uses_the_captured_bucket_and_sampling_inputs(self):
         self.adapter.enable_device_grammar()
         generator = self.adapter.generator
+        generator.samplers = {False: Mock()}
         state = SimpleNamespace(batch=8, logits=object())
         generator.decode_forward.return_value = state
         positions = torch.tensor([63, -1])
@@ -168,6 +169,115 @@ class TestServingContract(unittest.TestCase):
         self.assertTrue(payload.reset_sampling_state)
         self.assertEqual(generator.decode_forward.call_args.kwargs["sampling_mode"], "deferred")
         generator.replay.assert_not_called()
+        generator.prepare_sampling_rows.assert_not_called()
+        generator.reset_sampling_state.assert_not_called()
+
+        mask = torch.full((2, 4), -1, dtype=torch.int32)
+        tokens = self.adapter.sample_deferred_decode(payload, self.params, grammar_bitmask=mask)
+
+        generator.samplers[False].update_grammar_bitmask.assert_called_once_with(mask)
+        generator.set_sampling_params.assert_not_called()
+        generator.reset_sampling_state.assert_called_once()
+        self.assertIs(generator.reset_sampling_state.call_args.args[1], payload.positions)
+        generator.prepare_sampling_rows.assert_called_once_with(
+            state, payload.positions, payload.slot_remap, reset=True
+        )
+        generator.sample_decode.assert_called_once_with(state, grammar=True)
+        self.assertIs(tokens, generator.sample_decode.return_value)
+        self.assertIsNone(self.adapter.deferred_decode)
+
+    def test_immediate_decode_forwards_remap_without_creating_a_payload(self):
+        gen = self.adapter.generator
+        remap = torch.tensor([1, 0])
+        tokens = self.decode(slot_remap=remap, reset_sampling_state=False)
+        forwarded = gen.decode_forward.call_args.kwargs
+
+        self.assertEqual(forwarded["sampling_mode"], "device")
+        self.assertIs(forwarded["slot_remap"], remap)
+        self.assertFalse(forwarded["reset_sampling_state"])
+        self.assertIs(tokens, gen.decode_forward.return_value)
+        self.assertIsNone(self.adapter.deferred_decode)
+
+        gen.decode_forward.return_value = torch.zeros(8, 17)
+        self.decode(sampling_params=None, slot_remap=remap)
+        forwarded = gen.decode_forward.call_args.kwargs
+
+        self.assertEqual(forwarded["sampling_mode"], "host")
+        self.assertIs(forwarded["slot_remap"], remap)
+        self.assertFalse(forwarded["reset_sampling_state"])
+
+    def test_stale_payload_cannot_consume_another_decode_in_the_same_bucket(self):
+        gen = self.adapter.generator
+        gen.samplers = {False: Mock()}
+        kwargs = {"sampling_params": None, "defer_device_sampling": True}
+        first = self.decode(**kwargs)
+        self.adapter.sample_deferred_decode(first, self.params)
+
+        with self.assertRaisesRegex(RuntimeError, "already consumed"):
+            self.adapter.sample_deferred_decode(first, self.params)
+        gen.sample_decode.assert_called_once_with(first.state, grammar=False)
+
+        second = self.decode(**kwargs, reload_inputs=False, reload_sampling_params=False, reset_sampling_state=False)
+
+        self.assertIs(second.state, first.state)
+
+        gen.reset_mock()
+
+        with self.assertRaisesRegex(RuntimeError, "stale"):
+            self.adapter.sample_deferred_decode(first, self.params)
+        self.assertIs(self.adapter.deferred_decode, second)
+        self.assertEqual(gen.mock_calls, [])
+
+        self.adapter.sample_deferred_decode(second, self.params, grammar_bitmask=None)
+
+        gen.samplers[False].update_grammar_bitmask.assert_not_called()
+        gen.set_sampling_params.assert_not_called()
+        gen.reset_sampling_state.assert_not_called()
+        gen.sample_decode.assert_called_once_with(second.state, grammar=False)
+
+    def test_mask_failure_precedes_seed_updates_and_blocks_later_calls(self):
+        self.adapter.enable_device_grammar()
+        gen = self.adapter.generator
+        gen.samplers = {False: Mock()}
+        gen.samplers[False].update_grammar_bitmask.side_effect = ValueError("no allowed token")
+        payload = self.decode(sampling_params=None, defer_device_sampling=True)
+        mask = torch.zeros(2, 4, dtype=torch.int32)
+
+        with self.assertRaisesRegex(ValueError, "no allowed token"):
+            self.adapter.sample_deferred_decode(payload, self.params, grammar_bitmask=mask)
+        gen.set_sampling_params.assert_not_called()
+        gen.reset_sampling_state.assert_not_called()
+        gen.prepare_sampling_rows.assert_not_called()
+        gen.sample_decode.assert_not_called()
+
+        gen.reset_mock()
+
+        for submit in (
+            self.decode,
+            lambda: self.adapter.sample_deferred_decode(payload, self.params),
+            lambda: self.adapter.prefill_forward(None, None, None, [1]),
+        ):
+            with self.subTest(submit=submit), self.assertRaisesRegex(RuntimeError, "restart"):
+                submit()
+
+        self.assertEqual(gen.mock_calls, [])
+
+    def test_sampling_trace_failure_blocks_decode(self):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True)
+        self.adapter.generator.sample_decode.side_effect = RuntimeError("trace failed")
+        with self.assertRaisesRegex(RuntimeError, "trace failed"):
+            self.adapter.sample_deferred_decode(payload, self.params)
+        with self.assertRaisesRegex(RuntimeError, "restart"):
+            self.decode()
+
+    def test_deferred_logprobs_rejected_even_without_a_mask(self):
+        payload = self.decode(sampling_params=None, defer_device_sampling=True)
+        self.params.enable_log_probs = [True, False]
+
+        with self.assertRaisesRegex(ValueError, "logprobs"):
+            self.adapter.sample_deferred_decode(payload, self.params)
+        self.adapter.generator.prepare_sampling_rows.assert_not_called()
+        self.adapter.generator.sample_decode.assert_not_called()
 
     def test_a_decode_while_a_deferred_payload_is_pending_raises_before_any_effect(self):
         self.adapter.enable_device_grammar()

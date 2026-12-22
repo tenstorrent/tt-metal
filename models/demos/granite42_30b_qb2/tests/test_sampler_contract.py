@@ -99,9 +99,45 @@ def test_deferred_decode_replays_only_the_model_and_preserves_seeds(reload_input
 
     assert result is state
     tt.execute_trace.assert_called_once_with(gen.mesh, state.model_trace, cq_id=0, blocking=False)
+    gen.prepare_sampling_rows.assert_not_called()
     gen._active_sampling_rows.assert_not_called()
     gen.read_logits.assert_not_called()
     gen.read_tokens.assert_not_called()
+
+
+@pytest.mark.parametrize("grammar", [False, True])
+def test_deferred_sample_replays_only_the_selected_trace_and_returns_feedback(grammar):
+    tt = Mock()
+    state = SimpleNamespace(tokens=object(), sample_trace=12, grammar_sample_trace=13)
+    gen = Mock(counters=Counter())
+    tokens = generator_method("sample_decode", ttnn=tt)(gen, state, grammar=grammar)
+    tt.execute_trace.assert_called_once_with(gen.mesh, 13 if grammar else 12, cq_id=0, blocking=False)
+    assert tokens is state.tokens
+    gen.read_tokens.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "positions, reset, expected",
+    [
+        (None, False, [-6, 3]),
+        ([63, -1], False, [5, -4]),
+        ([63, -1], True, [3, -6]),
+    ],
+)
+def test_sampling_rows_remap_existing_counters_only(positions, reset, expected):
+    tt = Mock()
+    tt.get_device_tensors.return_value = [object()]
+    seeds = torch.arange(32, dtype=torch.int32)
+    seeds[:2] = torch.tensor([3, -6])
+    tt.to_torch.return_value = seeds
+    gen = Mock(counters=Counter())
+    gen._active_sampling_rows = generator_method("_active_sampling_rows", ttnn=tt).__get__(gen)
+    state = SimpleNamespace(seeds=object())
+    generator_method("prepare_sampling_rows")(gen, state, positions, torch.tensor([1, 0]), reset=reset)
+    gen.refresh.assert_called_once()
+    updated = gen.refresh.call_args.args[1]
+    assert updated[:2].tolist() == expected
+    torch.testing.assert_close(updated[2:], seeds[2:] if positions is None else -seeds[2:] - 1)
 
 
 @pytest.mark.parametrize("enabled", [False, True])
