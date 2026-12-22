@@ -499,7 +499,7 @@
   budget_type: sanity
   owner_id: U084B1CES7M # Borys Bradel
 
-# Fast-dispatch GPT-OSS layer, trace-prefetch, chunked-prefill, B=4/128K-KV, and host budget unit tests on Quasar ttsim.
+# Fast-dispatch GPT-OSS layer, trace-prefetch, chunked-prefill, B=4/paged-KV, and host budget unit tests on Quasar ttsim.
 # Unsets setup-ttsim's TT_METAL_SLOW_DISPATCH_MODE so TensorPrefetcherManager and Metal Trace capture run.
 - name: "ttnn quasar gpt-oss layer unit tests"
   cmd: >-
