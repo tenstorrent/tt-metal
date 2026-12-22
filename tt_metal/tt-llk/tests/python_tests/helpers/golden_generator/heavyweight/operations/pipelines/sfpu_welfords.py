@@ -347,4 +347,242 @@ class Welfords:
         return stored[0], stored[1]
 
 
-__all__ = ["Welfords", "WelfordsLayout", "WelfordsSlot"]
+class TwoPassMode(Enum):
+    """How the two-pass kernel runs, its ``TWO_PASS_MODE``."""
+
+    #: Both passes stream every tile through Dest, a section at a time.
+    STREAM = 0
+    #: Every block runs both passes in place, and the blocks combine into one
+    #: state.
+    COMBINE = 1
+    #: Two blocks in place, each kept in its own group slot.
+    SWITCH = 2
+
+
+class TwoPassFinalize(Enum):
+    """What a STREAM run stores in its last section, ``TWO_PASS_FINALIZE``."""
+
+    #: The mean and the variance, tile row 0 of two tiles.
+    ROW = 0
+    #: The mean and the variance, the raw lanes of a group slot.
+    RAW = 1
+    #: The anchor and the anchor less the mean in rows 0 and 16 of one tile,
+    #: the variance in row 0 of the next.
+    SPLIT = 2
+    #: One mean and one variance over every column, each across a group slot.
+    COMBINED = 3
+    #: The variance alone, tile row 0 of the second tile.
+    ROW_VAR_ONLY = 4
+
+
+@dataclass(frozen=True)
+class WelfordsTwoPass:
+    """The shifted two-pass per-column statistics of
+    ``sfpu_welfords_two_pass_quasar_test.cpp``, over every tile of the run.
+
+    Modelled as ``SfpuModel.Simplified`` only: each statistic is computed on
+    the Dest values in torch and rounded once, as the kernel's store rounds
+    it. The kernel's shifted sums, one accumulator or two, and the anchor's
+    round trip through Dest change only how its sums round, which is left
+    out.
+
+    In STREAM mode the tiles go through Dest `tiles_per_block` at a time (0
+    is all of them), and the result lands in the last section from its tile
+    `final_dst`. COMBINE and SWITCH run blocks of `stats_block_tiles` tiles
+    in place: COMBINE keeps the running state (mean and M2) in the raw lanes
+    of group 0 of tiles `state_dst` and `state_dst + 1` and stores the mean
+    and variance in row 0 of tiles `final_dst` and `final_dst + 1`. SWITCH
+    keeps block A in group `group_a` and block B in `group_b` of those state
+    tiles: A's mean and variance, B's mean and M2. With `last_tile_rows` the
+    last tile folds only those rows.
+    """
+
+    mode: TwoPassMode = TwoPassMode.STREAM
+    finalize: TwoPassFinalize = TwoPassFinalize.ROW
+    tiles_per_block: int = 0
+    stats_block_tiles: int = 1
+    last_tile_rows: range = field(default_factory=lambda: range(_TILE_ROWS))
+    final_dst: int = 0
+    state_dst: int = 0
+    group_a: int = 0
+    group_b: int = 0
+    #: COMBINED: the variance over every datum, or that times 32.
+    average_variance: bool = True
+
+    def __post_init__(self) -> None:
+        rows = self.last_tile_rows
+        if rows.step != 1 or rows.start < 0 or rows.stop > _TILE_ROWS:
+            raise ValueError(f"last_tile_rows must be a window of the tile, got {rows}")
+        for group in (self.group_a, self.group_b):
+            WelfordsSlot(group=group)
+
+    def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
+        """The result stays in the Dest format."""
+        return dest_format
+
+    def block_tiles(self, tiles: int, dest_format: DataFormat) -> int:
+        """Every tile at once. The op works through the sections itself."""
+        section = self._section(tiles)
+        if tiles % section:
+            raise ValueError(f"{tiles} tiles are not whole sections of {section}")
+        if self.mode != TwoPassMode.STREAM and tiles % self.stats_block_tiles:
+            raise ValueError(
+                f"{tiles} tiles are not whole blocks of {self.stats_block_tiles}"
+            )
+        if self.mode == TwoPassMode.SWITCH and tiles != 2 * self.stats_block_tiles:
+            raise ValueError("group switching runs exactly two blocks")
+        return tiles
+
+    def apply_block(
+        self,
+        blocks: "DataTransferBlocks",
+        tiles: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        geometry: Geometry,
+        model: SfpuModel = SfpuModel.Granular,
+    ) -> List[torch.Tensor]:
+        """The Dest tiles holding `tiles` in `dest_format`, once the kernel has
+        run both passes and stored its result."""
+        if dest_format not in _FORMATS:
+            raise ValueError(
+                f"a two-pass Welford on a {dest_format} Dest is not modelled"
+            )
+        if model != SfpuModel.Simplified:
+            raise ValueError(
+                "the two-pass Welford is modelled as SfpuModel.Simplified only"
+            )
+        self.block_tiles(len(tiles), dest_format)
+        _check_32x32(geometry, "the SFPU two-pass Welford")
+        out = [tile.clone() for tile in tiles]
+        count = len(tiles)
+        if self.mode == TwoPassMode.STREAM:
+            self._stream(out, tiles, dest_format)
+        elif self.mode == TwoPassMode.COMBINE:
+            mean, m2, var = self._stats(tiles, range(count))
+            self._store_raw(out, self.state_dst, 0, (mean, m2), dest_format)
+            self._store_rows(out, self.final_dst, (mean, var), dest_format)
+        else:
+            block = self.stats_block_tiles
+            mean_a, _, var_a = self._stats(tiles, range(block))
+            mean_b, m2_b, _ = self._stats(tiles, range(block, count))
+            self._store_raw(
+                out, self.state_dst, self.group_b, (mean_b, m2_b), dest_format
+            )
+            self._store_raw(
+                out, self.state_dst, self.group_a, (mean_a, var_a), dest_format
+            )
+        return out
+
+    def _section(self, tiles: int) -> int:
+        if self.mode == TwoPassMode.STREAM:
+            return self.tiles_per_block or tiles
+        return tiles
+
+    def _rows(self, tiles: Sequence[torch.Tensor], which: range) -> torch.Tensor:
+        """The rows of tiles `which` the kernel folds, ``[row, column]``."""
+        last = len(tiles) - 1
+        rows = [
+            Welfords._tile_rows(tiles[t])[
+                self.last_tile_rows if t == last else slice(None)
+            ]
+            for t in which
+        ]
+        return torch.cat(rows)
+
+    def _stats(self, tiles: Sequence[torch.Tensor], which: range):
+        """Per column: the mean, M2 and the population variance."""
+        rows = self._rows(tiles, which)
+        mean = rows.mean(dim=0)
+        m2 = ((rows - mean) ** 2).sum(dim=0)
+        return mean, m2, m2 / rows.shape[0]
+
+    def _stream(
+        self,
+        out: List[torch.Tensor],
+        tiles: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+    ) -> None:
+        count = len(tiles)
+        first = count - self._section(count)
+        final = first + self.final_dst
+        mean, _, var = self._stats(tiles, range(count))
+        if self.finalize == TwoPassFinalize.ROW:
+            self._store_rows(out, final, (mean, var), dest_format)
+        elif self.finalize == TwoPassFinalize.ROW_VAR_ONLY:
+            self._store_rows(out, final + 1, (var,), dest_format)
+        elif self.finalize == TwoPassFinalize.RAW:
+            self._store_raw(out, final, self.group_a, (mean, var), dest_format)
+        elif self.finalize == TwoPassFinalize.SPLIT:
+            anchor = self._rows(tiles, range(1))[0]
+            self._store_rows(out, final, (anchor,), dest_format)
+            self._store_rows(out, final, (anchor - mean,), dest_format, row=_FACE)
+            self._store_rows(out, final + 1, (var,), dest_format)
+        else:
+            rows = self._rows(tiles, range(count))
+            total_mean = rows.mean()
+            total_var = ((rows - total_mean) ** 2).mean()
+            if not self.average_variance:
+                total_var = total_var * _TILE_ROWS
+            self._store_broadcast(
+                out, final, total_mean, range(_GROUP_ROWS), dest_format
+            )
+            self._store_broadcast(out, final + 1, total_var, range(1), dest_format)
+
+    @staticmethod
+    def _store_rows(
+        out: List[torch.Tensor],
+        first: int,
+        stats: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+        row: int = 0,
+    ) -> None:
+        """Each of `stats` into row `row` of its tile from `first` on, and the
+        three rows after it cleared."""
+        for k, stat in enumerate(stats):
+            tile = out[first + k]
+            rows = Welfords._tile_rows(tile)
+            rows[row : row + _GROUP_ROWS] = 0.0
+            rows[row] = _store_rule(stat, dest_format)
+            out[first + k] = Welfords._from_rows(rows, tile.dtype)
+
+    @staticmethod
+    def _store_raw(
+        out: List[torch.Tensor],
+        first: int,
+        group: int,
+        stats: Sequence[torch.Tensor],
+        dest_format: DataFormat,
+    ) -> None:
+        """Each of the per-column `stats` into the raw lanes of group slot
+        `group` of its tile from `first` on."""
+        lane_order = [stat[_LANE_COLUMNS] for stat in stats]
+        Welfords._store_state(
+            out, first, *lane_order, WelfordsSlot(group=group), dest_format
+        )
+
+    def _store_broadcast(
+        self,
+        out: List[torch.Tensor],
+        tile: int,
+        value: torch.Tensor,
+        rows: range,
+        dest_format: DataFormat,
+    ) -> None:
+        """`value` in every column of rows `rows` of group slot `group_a`,
+        as the kernel stores one scalar once per column parity."""
+        flat = out[tile].to(torch.float64)
+        stored = _store_rule(value.reshape(1), dest_format)
+        for row in rows:
+            start = (self.group_a * _GROUP_ROWS + row) * _FACE
+            flat[start : start + _FACE] = stored
+        out[tile] = flat.to(out[tile].dtype)
+
+
+__all__ = [
+    "TwoPassFinalize",
+    "TwoPassMode",
+    "Welfords",
+    "WelfordsLayout",
+    "WelfordsSlot",
+    "WelfordsTwoPass",
+]

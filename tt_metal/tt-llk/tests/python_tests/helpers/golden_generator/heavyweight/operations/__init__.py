@@ -84,7 +84,14 @@ from .pipelines.sfpu_unary import (
     ZeroComp,
     ZeroCompare,
 )
-from .pipelines.sfpu_welfords import Welfords, WelfordsLayout, WelfordsSlot
+from .pipelines.sfpu_welfords import (
+    TwoPassFinalize,
+    TwoPassMode,
+    Welfords,
+    WelfordsLayout,
+    WelfordsSlot,
+    WelfordsTwoPass,
+)
 from .specs import (
     OP_SPECS,
     DataCopySpec,
@@ -177,9 +184,12 @@ __all__ = [
     "UnaryMaxMin",
     "ZeroComp",
     "ZeroCompare",
+    "TwoPassFinalize",
+    "TwoPassMode",
     "Welfords",
     "WelfordsLayout",
     "WelfordsSlot",
+    "WelfordsTwoPass",
     "Slot",
     "SrcS",
     "Op",
