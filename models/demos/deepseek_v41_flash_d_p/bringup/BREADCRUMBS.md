@@ -1634,3 +1634,14 @@ Started by the same unscoped orchestrator resume that OV-143 aborted as attempt 
   runner afterwards. I ran `resident stop`.
 - Per-chunk values: none touched (test only).
 - Re-run, once DS41-616 is resolved: `gate HT.1 --spec $BRINGUP_SPEC --check --unit HT.1`.
+
+## TA.1 attempt 1 (perf, 2026-12-22): upstream 40d443f5bed1's DEST-bank wait in the top-k split kernel, re-applied for the A/B
+- Change: tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h, +3/-5. After the edit it is byte-identical to 1737d867d7d (upstream 40d443f5bed1). `math_row` now uses `need = posted` when K == 512 && num_chunks == 2 (DS41-613). Nothing else changed.
+- Expected saving a chunk (written before the edit): device ~0, host 0. This is a correctness wait, not a speed-up.
+  - TW.1's op table: case A 261.1 -> 260.5 / 571.5 -> 571.6 / 854.1 -> 854.2 us a call (160 rows), 428.9 -> 431.2 us (packed 256 rows).
+  - Reach: 3 calls a chunk (layers 2 / 8 / 14) only at the case-A lengths, so at most ~+0.01 ms a chunk, below the noise (perf_guide section 9).
+  - The 1024000 cell takes the block path and is the control.
+- Switch: none. The owner said "nothing else", and the header is JIT-compiled LLK, so it has no Setting. The 'before' side is the tree without the edit (698e352bded). DS41-614 / F380: the resident runner restarts on an LLK edit, and a hand-held process keeps the old kernels.
+- Per-chunk values: none touched. The kernel's wait depends on K and num_chunks, which are compile-time args of the program it is already in, so it adds no runtime arg and no new program-cache key.
+- Device runs: none, by owner order (the orchestrator measures both sides through the gate's units). I wrote no probe record (the overseer records TW.1's table) and ran no gate --check.
+- NON-MODEL CHANGE: tt_metal/tt-llk/.../ckernel_sfpu_topk_xl_split.h: upstream 40d443f5bed1's fix, byte-identical (already upstream).

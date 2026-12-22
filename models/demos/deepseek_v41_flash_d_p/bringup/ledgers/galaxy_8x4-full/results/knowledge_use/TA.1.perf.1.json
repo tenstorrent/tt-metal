@@ -1,0 +1,43 @@
+{
+ "used": [
+  {
+   "id": "DS41-613",
+   "how": "the fix applied is DS41-613's (40d443f5bed1, need = posted for K 512 x 2 chunks); its reach (layers 2/8/14, 66560 / 132096 keys) and TW.1's equal op times set the expected saving ~0",
+   "traced": false,
+   "cited": true
+  },
+  {
+   "id": "DS41-614",
+   "how": "no hand-held process and no rebuild after the LLK edit: the resident runner restarts on it (F380), so the orchestrator's 'after' side gets the new kernels",
+   "traced": null,
+   "cited": true
+  }
+ ],
+ "contradicted": [],
+ "missing": [],
+ "overseer": [
+  {
+   "id": "OV-3",
+   "answer": "n/a",
+   "evidence": "no padding or inflated work: the change is upstream's 3-line wait in the LLK header, byte-identical to 1737d867d7d"
+  }
+ ],
+ "non_model_change": "NON-MODEL CHANGE: tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h: upstream 40d443f5bed1's DEST-bank wait, byte-identical (already upstream)",
+ "cited_only": [],
+ "meta": {
+  "model": "deepseek_v41_flash_d_p",
+  "run": "run1",
+  "task": "TA.1",
+  "role": "perf",
+  "attempt": 1,
+  "agent": "bringup-engineer",
+  "t": "2026-12-22T19:54:15",
+  "head": "836a26a8bc4",
+  "touched": [
+   "models/demos/deepseek_v41_flash_d_p/bringup/BREADCRUMBS.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/TA.1_report.md",
+   "models/demos/deepseek_v41_flash_d_p/bringup/ledgers/galaxy_8x4-full/results/knowledge_use/TA.1.perf.1.json",
+   "tt_metal/tt-llk/tt_llk_blackhole/common/inc/sfpu/experimental/ckernel_sfpu_topk_xl_split.h"
+  ]
+ }
+}
