@@ -15,6 +15,7 @@
 #include "llk_sfpu/ckernel_sfpu_add1.h"
 #include "llk_sfpu/ckernel_sfpu_atan2.h"
 #include "llk_sfpu/ckernel_sfpu_binary.h"
+#include "llk_sfpu/ckernel_sfpu_binary_comp.h"
 #include "llk_sfpu/ckernel_sfpu_cast_fp32_to_fp16a.h"
 #include "llk_sfpu/ckernel_sfpu_cbrt.h"
 #include "llk_sfpu/ckernel_sfpu_digamma.h"
@@ -108,5 +109,23 @@ SRCS_BINARY_OP(GE, CompFloat<SfpuType::ge>);
 SRCS_BINARY_OP(ATAN2, Atan2<>);
 
 #undef SRCS_BINARY_OP
+
+// Op tag of an Int32 ordering compare, as srcs_int_compare_op<BINOP>::type.
+template <ckernel::BinaryOp BINOP>
+struct srcs_int_compare_op;
+
+#define SRCS_INT_COMPARE_OP(BINARY_OP, SFPU_TYPE)                     \
+    template <>                                                       \
+    struct srcs_int_compare_op<ckernel::BinaryOp::BINARY_OP>          \
+    {                                                                 \
+        using type = ckernel::op::BinaryCompInt<SfpuType::SFPU_TYPE>; \
+    }
+
+SRCS_INT_COMPARE_OP(LT, lt);
+SRCS_INT_COMPARE_OP(GT, gt);
+SRCS_INT_COMPARE_OP(LE, le);
+SRCS_INT_COMPARE_OP(GE, ge);
+
+#undef SRCS_INT_COMPARE_OP
 
 } // namespace test_utils

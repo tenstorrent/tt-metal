@@ -68,19 +68,14 @@ struct BinaryCompIntMath {
                 y ^= setup.one;
             }
             return y;
-        } else if constexpr (SIGN_MAGNITUDE_FORMAT) {
-            x = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(x));
-            y = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(y));
-
-            // LT(X,Y): sign(X - Y); no overflow for Int8-promoted [-127,127] range.
-            y = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(x - y) >> 31);
-
-            if constexpr (invert_result) {
-                y ^= setup.one;
+        } else {
+            if constexpr (SIGN_MAGNITUDE_FORMAT) {
+                // Ordered in two's complement. The result is 0 or 1, which read the same in both encodings.
+                x = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(x));
+                y = sfpi::convert<sfpi::vInt>(sfpi::as<sfpi::vSMag>(y));
             }
 
-            return sfpi::as<sfpi::vInt>(sfpi::convert<sfpi::vSMag>(y));
-        } else {
+            // sign(X - Y) alone is wrong once X - Y leaves the Int32 range, which operands of opposite signs can do.
             sfpi::vUInt sign_x = sfpi::as<sfpi::vUInt>(x) >> 31;
             sfpi::vUInt sign_y = sfpi::as<sfpi::vUInt>(y) >> 31;
 

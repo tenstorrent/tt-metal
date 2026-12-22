@@ -23,6 +23,7 @@ from helpers.param_config import (
 )
 from helpers.stimuli_config import StimuliConfig
 from helpers.stimuli_generator import (
+    StimuliSpec,
     apply_log_uniform_magnitudes,
     compute_safe_input_magnitude_range,
     format_elem_max,
@@ -81,6 +82,53 @@ def _magnitude_cap(mathop, data_format):
     return elem_max * SUM_RANGE_SAFETY_FACTOR
 
 
+def _run_srcs_binary(
+    source, mathop, formats, dest_acc, input_dimensions, src_A, src_B, tile_cnt_A
+):
+    """Run op(in0, in1) on the SrcS path with the kernel in source and check it against the golden."""
+    num_faces = 4
+
+    # SrcS path is untilized, so skip_tilize=True; A and B are concatenated and indexed by tile offset.
+    generate_golden = get_golden_generator(BinarySFPUGolden)
+    golden_tensor = generate_golden(
+        mathop,
+        torch.cat([src_A, src_B]),
+        0,  # src1_idx: first tile of A
+        tile_cnt_A,  # src2_idx: first tile of B
+        0,  # dst_idx: write result starting at tile 0
+        tile_cnt_A * 32,  # num_iterations: 32 rows per tile
+        [input_dimensions[0] * 2, input_dimensions[1]],
+        formats.output_format,
+        skip_tilize=True,
+        input_format=formats.input_format,
+    )[: src_A.numel()]
+
+    configuration = TestConfig(
+        source,
+        formats,
+        templates=[MATH_OP(mathop=mathop)],
+        runtimes=[TILE_COUNT(tile_cnt_A)],
+        variant_stimuli=StimuliConfig(
+            src_A,
+            formats.input_format,
+            src_B,
+            formats.input_format,
+            formats.output_format,
+            tile_count_A=tile_cnt_A,
+            tile_count_B=tile_cnt_A,
+            tile_count_res=tile_cnt_A,
+            num_faces=num_faces,
+        ),
+        unpack_to_srcs=True,
+        dest_acc=dest_acc,
+    )
+
+    res_from_L1 = configuration.run().result
+
+    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
+    assert passed_test(golden_tensor, res_tensor, formats.output_format)
+
+
 @pytest.mark.quasar
 @parametrize(**flat_axes(SRCS_BINARY_FLAT_NAMES, SRCS_BINARY_COMBINATIONS))
 def test_isolate_sfpu_srcs_binary_quasar(mathop, formats, dest_acc, input_dimensions):
@@ -119,44 +167,84 @@ def test_isolate_sfpu_srcs_binary_quasar(mathop, formats, dest_acc, input_dimens
         # Random operands are never equal; every fourth pair is, so le / ge see equality.
         src_B[::4] = src_A[::4]
 
-    num_faces = 4
-
-    # SrcS path is untilized, so skip_tilize=True; A and B are concatenated and indexed by tile offset.
-    generate_golden = get_golden_generator(BinarySFPUGolden)
-    golden_tensor = generate_golden(
-        mathop,
-        torch.cat([src_A, src_B]),
-        0,  # src1_idx: first tile of A
-        tile_cnt_A,  # src2_idx: first tile of B
-        0,  # dst_idx: write result starting at tile 0
-        tile_cnt_A * 32,  # num_iterations: 32 rows per tile
-        [input_dimensions[0] * 2, input_dimensions[1]],
-        formats.output_format,
-        skip_tilize=True,
-        input_format=formats.input_format,
-    )[: src_A.numel()]
-
-    configuration = TestConfig(
+    _run_srcs_binary(
         "sources/quasar/isolate_sfpu_srcs_binary_quasar_test.cpp",
+        mathop,
         formats,
-        templates=[MATH_OP(mathop=mathop)],
-        runtimes=[TILE_COUNT(tile_cnt_A)],
-        variant_stimuli=StimuliConfig(
-            src_A,
-            formats.input_format,
-            src_B,
-            formats.input_format,
-            formats.output_format,
-            tile_count_A=tile_cnt_A,
-            tile_count_B=tile_cnt_A,
-            tile_count_res=tile_cnt_A,
-            num_faces=num_faces,
-        ),
-        unpack_to_srcs=True,
-        dest_acc=dest_acc,
+        dest_acc,
+        input_dimensions,
+        src_A,
+        src_B,
+        tile_cnt_A,
     )
 
-    res_from_L1 = configuration.run().result
 
-    res_tensor = result_tensor(res_from_L1, formats.output_format, golden_tensor)
-    assert passed_test(golden_tensor, res_tensor, formats.output_format)
+SRCS_COMPARE_INT_FLAT_NAMES = ("mathop", "formats", "dest_acc")
+
+SRCS_COMPARE_INT_COMBINATIONS = [
+    (mathop, fmt, dest_acc)
+    for mathop in SRCS_COMPARE_OPS
+    for fmt, dest_acc in generate_quasar_srcs_format_dest_acc_combinations(
+        input_output_formats([DataFormat.Int32], same=True)
+    )
+]
+
+INT32_MAX = torch.iinfo(torch.int32).max
+
+# (in0, in1) at the ends of the Int32 range: opposite signs whose difference leaves the Int32 range, in both operand
+# orders, neighbours of the same sign, and equal operands.
+SRCS_COMPARE_INT_EDGE_PAIRS = [
+    (INT32_MAX, -1),
+    (-1, INT32_MAX),
+    (1, -INT32_MAX),
+    (-INT32_MAX, 1),
+    (2, -INT32_MAX),
+    (-INT32_MAX, 2),
+    (INT32_MAX, -INT32_MAX),
+    (-INT32_MAX, INT32_MAX),
+    (INT32_MAX - 1, INT32_MAX),
+    (INT32_MAX, INT32_MAX - 1),
+    (-INT32_MAX, 1 - INT32_MAX),
+    (1 - INT32_MAX, -INT32_MAX),
+    (INT32_MAX, INT32_MAX),
+    (-INT32_MAX, -INT32_MAX),
+    (0, 0),
+    (-1, -1),
+]
+
+
+@pytest.mark.quasar
+@parametrize(**flat_axes(SRCS_COMPARE_INT_FLAT_NAMES, SRCS_COMPARE_INT_COMBINATIONS))
+def test_isolate_sfpu_srcs_compare_int_quasar(mathop, formats, dest_acc):
+    """Int32 out = (in0 OP in1) on the SrcS path, for the ordering compares, over the whole Int32 range.
+
+    A regression test with no perf pair: operands of opposite signs whose difference leaves the Int32 range.
+    """
+
+    torch.manual_seed(42)
+
+    input_dimensions = [32, 32]
+    # INT32_MIN is left out: SrcS holds Int32 as sign-magnitude, which cannot encode it.
+    spec = StimuliSpec.uniform(low=float(-INT32_MAX), high=float(INT32_MAX - 1))
+    src_A, tile_cnt_A, src_B, _ = generate_stimuli(
+        stimuli_format_A=formats.input_format,
+        input_dimensions_A=input_dimensions,
+        stimuli_format_B=formats.input_format,
+        input_dimensions_B=input_dimensions,
+        spec_A=spec,
+        spec_B=spec,
+    )
+    edge_pairs = torch.tensor(SRCS_COMPARE_INT_EDGE_PAIRS, dtype=src_A.dtype)
+    src_A[: len(edge_pairs)] = edge_pairs[:, 0]
+    src_B[: len(edge_pairs)] = edge_pairs[:, 1]
+
+    _run_srcs_binary(
+        "sources/quasar/isolate_sfpu_srcs_compare_int_quasar_test.cpp",
+        mathop,
+        formats,
+        dest_acc,
+        input_dimensions,
+        src_A,
+        src_B,
+        tile_cnt_A,
+    )
