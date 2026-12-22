@@ -174,3 +174,10 @@ class TestCompPccTinyValues:
         passing, pcc_val = comp_pcc(golden, golden * scale, pcc=0.99)
         assert passing, f"Expected pass but got passing=False, pcc={pcc_val}"
         assert pcc_val == pytest.approx(1.0, abs=1e-6)
+
+    def test_proportional_smallest_subnormals_pass(self):
+        """The mean of these values isn't representable in float32, so centering must be done in float64."""
+        golden = torch.tensor([1.0, 1.0, 1.0, 2.0])
+        passing, pcc_val = comp_pcc(golden, golden * 2**-149, pcc=0.99)
+        assert passing, f"Expected pass but got passing=False, pcc={pcc_val}"
+        assert pcc_val == pytest.approx(1.0, abs=1e-6)

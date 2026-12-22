@@ -143,14 +143,19 @@ def comp_pcc(golden, calculated, pcc=0.99, rtol=1e-05, atol=1e-04):
     denom = torch.sqrt(g_sq_sum * c_sq_sum)
     # The products are formed in the tensor dtype before the float64 reduction. Large values
     # (e.g. ldexp) can overflow to inf there, and tiny ones (e.g. subnormals) lose bits or
-    # underflow to 0: below tiny / eps, a square has no full-precision representation.
-    finfo = torch.finfo(g_centered.dtype)
+    # underflow to 0: below tiny / eps, a square has no full-precision representation. The
+    # rounded mean is too coarse for subnormals as well, so the retry centers again in float64.
+    # Constant tensors also have a zero variance; they skip the copies and fall back below.
+    finfo = torch.finfo(golden.dtype)
+    overflow = not math.isfinite(denom.item()) or not math.isfinite(cov.item())
     underflow = min(g_sq_sum.item(), c_sq_sum.item()) / n < finfo.tiny / finfo.eps
-    if underflow or not math.isfinite(denom.item()) or not math.isfinite(cov.item()):
-        g_centered64 = g_centered.to(torch.float64)
-        c_centered64 = c_centered.to(torch.float64)
-        cov = (g_centered64 * c_centered64).sum()
-        denom = torch.sqrt(g_centered64.pow(2).sum() * c_centered64.pow(2).sum())
+    if overflow or (underflow and all(bool(t.min() != t.max()) for t in (golden, calculated))):
+        g_centered = golden.to(torch.float64)
+        g_centered -= g_centered.mean()
+        c_centered = calculated.to(torch.float64)
+        c_centered -= c_centered.mean()
+        cov = (g_centered * c_centered).sum()
+        denom = torch.sqrt(g_centered.pow(2).sum() * c_centered.pow(2).sum())
     cal_pcc = (cov / denom).item()
 
     # Zero variance -> denom == 0 -> cal_pcc is nan: PCC is undefined for constant tensors.
