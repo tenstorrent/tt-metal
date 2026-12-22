@@ -529,9 +529,7 @@ TEST(KvChunkAddressTableProtobuf, UnknownTensorTypeRejected) {
     EXPECT_ANY_THROW(import_from_protobuf(pb.SerializeAsString()));
 }
 
-// --- Paged pool configs: page_tokens (field 9) and Window rings ---
-
-// A paged KV config (1,024-token pages over 3 slots) beside a Window ring of 2 slots.
+// A paged KV config beside a Window ring.
 KvChunkAddressTable make_paged_pool_table() {
     std::map<std::string, KvChunkAddressTableConfig> configs = {
         {"global",
@@ -587,7 +585,7 @@ TEST(KvChunkAddressTableProtobuf, PagedPoolConfigsRoundTrip) {
 }
 
 TEST(KvChunkAddressTableProtobuf, ConfigWithoutPageTokensReadsAsOneChunk) {
-    // A `configs` entry written before page_tokens existed (field 9 absent) pages by one chunk.
+    // Absent page_tokens pages by one chunk.
     auto original = make_paged_pool_table();
     ::tt::disaggregation::proto::KvChunkAddressTable pb;
     ASSERT_TRUE(pb.ParseFromString(export_to_protobuf(original)));
