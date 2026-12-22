@@ -98,7 +98,7 @@ inline void copy_dest_row(
                 sfpi::dst_reg[d.v[i]].mode<L>() = x;
             }
         }
-        v_endif;
+        v_endif
         return;
     }
 #pragma GCC unroll 2
@@ -149,7 +149,7 @@ inline void copy_dest_row(
             sfpi::dst_reg[d.v[2 * p]].mode<L>() = ra;
             sfpi::dst_reg[d.v[2 * p + 1]].mode<L>() = rb;
         }
-        v_endif;
+        v_endif
     }
 }
 

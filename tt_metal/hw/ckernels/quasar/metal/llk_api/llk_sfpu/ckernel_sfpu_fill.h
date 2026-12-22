@@ -90,7 +90,7 @@ inline void _calculate_fill_rows_(const std::uint32_t row_begin, const std::uint
                     sfpi::dst_reg[v] = fill_val;
                 }
             }
-            v_endif;
+            v_endif
         }
     }
 }
@@ -120,15 +120,15 @@ sfpi_inline void _fill_rows_band_ct_(const sfpi::vFloat fill_val) {
             store_band();
         } else if constexpr (lo == 0) {
             v_if(sfpi::vConstTileId < static_cast<int>(16 * hi)) { store_band(); }
-            v_endif;
+            v_endif
         } else if constexpr (hi == 4) {
             v_if(sfpi::vConstTileId >= static_cast<int>(16 * lo)) { store_band(); }
-            v_endif;
+            v_endif
         } else {
             v_if(sfpi::vConstTileId >= static_cast<int>(16 * lo) && sfpi::vConstTileId < static_cast<int>(16 * hi)) {
                 store_band();
             }
-            v_endif;
+            v_endif
         }
     }
 }
