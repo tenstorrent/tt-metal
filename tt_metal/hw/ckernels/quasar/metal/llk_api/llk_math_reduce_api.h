@@ -20,6 +20,7 @@
  * @tparam EN_32BIT_DEST: Set to true to use 32bit destination register mode
  * @tparam math_fidelity: Only works for AVG/SUM pool types,  0 = LoFi, 2 = HiFi2, 3 = HiFi3, 4 = HiFi4 - controls
  * precision of multiplication
+ * @tparam dense_tiles: Set to true to place the result in Dest as a tiny output tile instead of a full tile
  * @tparam col_tile_bank: True only from reduce_init, which passes the same value to llk_unpack_AB_reduce_init (the only
  * unpack init that can deliver a Column tile in one SrcA bank)
  * @param operandA: The input operand Data Flow Buffer identifier
@@ -31,6 +32,7 @@ template <
     ReduceDim reduce_dim,
     const bool EN_32BIT_DEST,
     ckernel::MathFidelity math_fidelity,
+    const bool dense_tiles = false,
     bool col_tile_bank = false>
 inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32_t operandB) {
     const std::uint32_t operandA_id = get_operand_id(operandA);
@@ -64,14 +66,14 @@ inline void llk_math_reduce_init(const std::uint32_t operandA, const std::uint32
     static_assert(!col_tile_bank || math_fidelity == MATH_FIDELITY, "col_tile_bank needs math_fidelity equal to MATH_FIDELITY");
     if constexpr (tile_bank && reduce_dim == ReduceDim::REDUCE_COL) {
         if (reduce_col_multi_phase(operandA_id, operandB_id)) {
-            _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, true>(
+            _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, dense_tiles, true>(
                 srcA_format, srcB_format, tensor_shape);
         } else {
-            _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity>(
+            _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, dense_tiles>(
                 srcA_format, srcB_format, tensor_shape);
         }
     } else {
-        _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, tile_bank>(
+        _llk_math_reduce_init_<pool_type, reduce_dim, EN_32BIT_DEST, math_fidelity, dense_tiles, tile_bank>(
             srcA_format, srcB_format, tensor_shape);
     }
 }
