@@ -87,6 +87,10 @@ def _allreduce(self, tensor, ccl_manager, memory_config=None, pad_size=None, axi
         **_extra(True),
     )
     tensor.deallocate(True)
+    if _push_ok(scattered, mem, 3, axis, False):
+        gathered = _push(scattered)
+        scattered.deallocate(True)
+        return gathered
     gathered = ttnn.experimental.all_gather_async(
         scattered,
         dim=3,
@@ -132,7 +136,27 @@ def _tile_ag_ok(tensor, dim, linear):
     )
 
 
+def _push_ok(tensor, memory_config, dim, axis, linear):
+    """DSV41_RFL_AGPUSH=1 (call time, default off): all_gather_async(dim=3, cluster_axis=1) of a DRAM tensor runs as the push-gather of
+    tt/ag_push.py (bit-identical output)"""
+    from models.demos.blackhole.deepseek_v41_flash.tt import ag_push
+
+    if not ag_push.enabled() or linear:
+        return False
+    if memory_config is not None and memory_config.buffer_type != ttnn.BufferType.DRAM:
+        return False
+    return ag_push.covers(tensor, dim, axis, tensor.device())
+
+
+def _push(tensor):
+    from models.demos.blackhole.deepseek_v41_flash.tt import ag_push
+
+    return ag_push.gather(tensor)
+
+
 def _allgather_raw(self, tensor, ccl_manager, memory_config=None, axis=0, dim=3, linear=False, lean_ag=False):
+    if _push_ok(tensor, memory_config, dim, axis, linear):
+        return _push(tensor)
     lean = lean_ag and dim == 3 and not linear
     return ttnn.experimental.all_gather_async(
         tensor,
