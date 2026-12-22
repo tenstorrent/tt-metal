@@ -812,15 +812,33 @@ def test_sparse_layout_takes_nb_pad_from_the_capacity(expect_error):
         packed, grid=(107, 24, 42), padded_rows=109312, sp_factor=8, max_sequence_length=120320, heads=14
     )
     assert same == layout
-    with expect_error(ValueError, None):
-        C2SSparseLayout.for_packed_sequence(
-            SimpleNamespace(sequence_length=110109, num_condition_video_rows=1008, num_condition_audio_rows=0),
-            grid=(107, 24, 42),
-            padded_rows=110336,
-            sp_factor=8,
-            max_sequence_length=120320,
-            heads=14,
+    # an fl2va-like layout: one keyframe anchor block (1008 condition video rows at the 24x42 grid) between the 39
+    # text rows and the audio rows, the target video rows the tail of the sequence (the order of
+    # build_packed_sequence); every row ahead of the target is a prefix row (c2s_mask.packed_prefix_rows)
+    fl2va = dict(grid=(107, 24, 42), padded_rows=110336, sp_factor=8, max_sequence_length=120320, heads=14)
+
+    def anchored_like(rows):
+        return SimpleNamespace(
+            sequence_length=110109, num_condition_video_rows=1008, num_condition_audio_rows=0, video_indices=rows
         )
+
+    anchored = anchored_like(torch.cat([torch.arange(39, 39 + 1008), torch.arange(2253, 110109)]))
+    with_anchor = C2SSparseLayout.for_packed_sequence(anchored, **fl2va)
+    assert with_anchor.n_prefix_rows == 110109 - 107 * 24 * 42 == 2253
+    assert with_anchor == C2SSparseLayout.for_request(n_prefix_rows=2253, **fl2va)
+    assert with_anchor.logical_rows == 110109 and with_anchor.mask_shape == layout.mask_shape
+    # refused: condition rows without video_indices; a target that is not the tail (its rows one late); condition
+    # rows behind the target; a row short of the grid
+    no_indices = SimpleNamespace(sequence_length=110109, num_condition_video_rows=1008, num_condition_audio_rows=0)
+    with expect_error(ValueError, "video_indices"):
+        C2SSparseLayout.for_packed_sequence(no_indices, **fl2va)
+    for rows in (
+        anchored.video_indices + 1,
+        torch.cat([anchored.video_indices[1008:], anchored.video_indices[:1008]]),
+        anchored.video_indices[:-1],
+    ):
+        with expect_error(ValueError, "ahead of the target"):
+            C2SSparseLayout.for_packed_sequence(anchored_like(rows), **fl2va)
     with expect_error(ValueError, None):  # more video rows than the sequence holds
         C2SSparseLayout.for_packed_sequence(
             packed, grid=(109, 24, 42), padded_rows=110336, sp_factor=8, max_sequence_length=120320, heads=14
