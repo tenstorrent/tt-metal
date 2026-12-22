@@ -25,7 +25,11 @@ namespace ckernel {
 ALWI void sdpa_decode_sfpu_init() { exp_tile_init<true>(); }
 
 /**
- * exp(x * scale) in place on Dest tile idst; scale_fp32 is the fp32 bit pattern of the scale.
+ * exp(x * scale) in place on Dest tile idst.
+ *
+ * @tparam scale_fp32 fp32 bit pattern of the scale
+ * @param idst Dest tile index
+ * @param vector_mode faces to process
  */
 template <std::uint32_t scale_fp32>
 ALWI void sdpa_scaled_exp_tile(std::uint32_t idst, VectorMode vector_mode = VectorMode::RC) {
@@ -35,6 +39,10 @@ ALWI void sdpa_scaled_exp_tile(std::uint32_t idst, VectorMode vector_mode = Vect
 /**
  * Lazy softmax statistics on Dest tiles idst..idst + 3 (prev_max, cur_max, prev_sum, cur_sum):
  * tile idst becomes exp((prev_max - cur_max) * scale), tile idst + 2 becomes prev_sum * that + cur_sum.
+ *
+ * @tparam scale_fp32 fp32 bit pattern of the scale
+ * @param idst first of the four Dest tiles
+ * @param vector_mode faces to process; statistics tiles hold column 0 only
  */
 template <std::uint32_t scale_fp32>
 ALWI void sdpa_lazy_stats_tile(std::uint32_t idst, VectorMode vector_mode = VectorMode::C) {
@@ -46,6 +54,11 @@ ALWI void sdpa_lazy_stats_tile(std::uint32_t idst, VectorMode vector_mode = Vect
  * idst + wsum: cur_max = max(prev_max, worker_max), tiles idst and idst + 1 become exp((prev_max - cur_max) * scale)
  * and exp((worker_max - cur_max) * scale), tile idst + 3 becomes prev_sum * exp_prev + worker_sum * exp_worker.
  * wsum may be 2: worker_sum is read before cur_max is written.
+ *
+ * @tparam scale_fp32 fp32 bit pattern of the scale
+ * @tparam wsum Dest tile offset of worker_sum from idst
+ * @param idst first of the four Dest tiles
+ * @param vector_mode faces to process; statistics tiles hold column 0 only
  */
 template <std::uint32_t scale_fp32, std::uint32_t wsum>
 ALWI void sdpa_correction_tile(std::uint32_t idst, VectorMode vector_mode = VectorMode::C) {
