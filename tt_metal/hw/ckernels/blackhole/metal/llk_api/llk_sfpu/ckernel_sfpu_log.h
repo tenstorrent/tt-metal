@@ -40,6 +40,7 @@
 #include "cmath_common.h"
 #include "ckernel_sfpu_polyval.h"
 #include "sfpi.h"
+#include "sfpu/ckernel_sfpu_load_config.h"
 
 namespace ckernel {
 namespace sfpu {
@@ -436,8 +437,20 @@ inline void log_bf16_row() {
     TTI_SFPSTORE(p_sfpu::LREG4, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
 }
 
-/// @tparam D Row of this call, 0 .. ITERATIONS-1.
-template <int D>
+/**
+ * @brief One fp32 row of ln(x), or of log_base(x) when HAS_BASE_SCALING.
+ *
+ * The caller holds 0x1.b84p-4 in LREG6. Without base scaling LREG7 holds -0.5. With base scaling
+ * LREG7 holds the scale factor for the whole call, -0.5 goes through LREG5, and the scale multiply
+ * sits where calculate_log_body has it: after the sum for the other bases, on the mantissa term
+ * before the sum for IS_BASE_TWO. Each multiply-add is followed by a word that does not read its
+ * result, so the row issues with no stall.
+ *
+ * @tparam D Row of this call, 0 .. ITERATIONS-1.
+ * @tparam HAS_BASE_SCALING Multiply by the scale factor in LREG7.
+ * @tparam IS_BASE_TWO Exact log2 path (see calculate_log_body); requires HAS_BASE_SCALING.
+ */
+template <int D, bool HAS_BASE_SCALING = false, bool IS_BASE_TWO = false>
 inline void log_fp32_row() {
     TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
     if constexpr (D == 0) {
@@ -465,6 +478,30 @@ inline void log_fp32_row() {
     TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
     TTI_SFPMUL(p_sfpu::LREG2, p_sfpu::LREG2, p_sfpu::LCONST_0, p_sfpu::LREG1, 0);
     TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG13, p_sfpu::LREG4, 0);
+    if constexpr (HAS_BASE_SCALING) {
+        TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0xbf00);  // -0.5
+        TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 0);
+        TTI_SFPDIVP2(0xfff, p_sfpu::LREG0, p_sfpu::LREG0, 1);
+        TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG5, p_sfpu::LREG4, 0);
+        TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0x7fc0);  // result of the negative lanes
+        TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG1, p_sfpu::LREG2, p_sfpu::LREG4, 0);
+        TTI_SFPSETCC(0, p_sfpu::LREG0, 0, sfpi::SFPSETCC_MOD1_LREG_GTE0);
+        if constexpr (IS_BASE_TWO) {
+            TTI_SFPMUL(p_sfpu::LREG4, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);
+            TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x3400);  // 2^-23
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG4, p_sfpu::LREG5, 0);
+            TTI_SFPEXEXP(0, p_sfpu::LREG0, p_sfpu::LREG2, 1);
+        } else {
+            TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG12, p_sfpu::LREG4, p_sfpu::LREG5, 0);
+            TTI_SFPEXEXP(0, p_sfpu::LREG0, p_sfpu::LREG2, 1);
+            TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);
+        }
+        TTI_SFPIADD(0xf01, p_sfpu::LREG2, p_sfpu::LREG2, 9);
+        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);
+        TTI_SFPENCC(0x003, 0, 0, 10);
+        TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
+        return;
+    }
     TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0x7fc0);
     TTI_SFPMAD(p_sfpu::LREG4, p_sfpu::LREG2, p_sfpu::LREG14, p_sfpu::LREG4, 0);
     TTI_SFPDIVP2(0xfff, p_sfpu::LREG0, p_sfpu::LREG0, 1);
@@ -479,6 +516,67 @@ inline void log_fp32_row() {
     TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
 }
 
+/**
+ * @brief One bf16 row of log_base(x): the instructions of calculate_log_body for the bf16
+ * polynomial with base scaling, in an order that issues with no stall.
+ *
+ * The caller holds -0.25 in LREG6 and the scale factor in LREG7. The exponent is converted with
+ * SFPCAST to sign-magnitude and then to float, which gives the value abs / convert / copysgn
+ * give in calculate_log_body for every integer. Every multiply-add is followed by a word that
+ * does not read its result.
+ *
+ * @tparam D Row of this call, 0 .. ITERATIONS-1.
+ * @tparam IS_BASE_TWO Exact log2 path (see calculate_log_body).
+ */
+template <int D, bool IS_BASE_TWO>
+inline void log_bf16_scaled_row() {
+    TTI_SFPLOAD(p_sfpu::LREG0, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
+    if constexpr (D == 0) {
+        TTI_REPLAY(0, 16, 1, 1);
+        TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG0, 0);     // a = a * 1 + 0
+        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x3f40);                     // 0.75
+        TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG1, 6);                                     // bits(a) - bits(0.75)
+        TTI_SFPSETMAN(0, p_sfpu::LREG1, p_sfpu::LREG1, 1);                                   // e
+        TTI_SFPCAST(p_sfpu::LREG1, p_sfpu::LREG2, 3);                                        // e, sign-magnitude
+        TTI_SFPIADD(0, p_sfpu::LREG0, p_sfpu::LREG1, 6);                                     // m = bits(a) - e
+        TTI_SFPCAST(p_sfpu::LREG2, p_sfpu::LREG2, 0);                                        // e as float
+        TTI_SFPADD(p_sfpu::LCONST_1, p_sfpu::LREG1, p_sfpu::LCONST_neg1, p_sfpu::LREG1, 0);  // m -= 1
+        TTI_SFPLOADI(p_sfpu::LREG5, sfpi::SFPLOADI_MOD0_FLOATB, 0x7fc0);               // result of the negative lanes
+        TTI_SFPMAD(p_sfpu::LREG6, p_sfpu::LREG1, p_sfpu::LREG13, p_sfpu::LREG3, 0);    // r = -0.25 * m + Prgm1
+        TTI_SFPMUL(p_sfpu::LREG1, p_sfpu::LREG1, p_sfpu::LCONST_0, p_sfpu::LREG4, 0);  // s = m * m
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG1, p_sfpu::LREG14, p_sfpu::LREG3, 0);    // r = r * m + Prgm2
+        TTI_SFPLE(0, p_sfpu::LREG0, p_sfpu::LCONST_0, 1);                              // a >= 0
+        TTI_SFPMAD(p_sfpu::LREG3, p_sfpu::LREG4, p_sfpu::LREG1, p_sfpu::LREG3, 0);     // r = r * s + m
+        TTI_SFPDIVP2(0xfff, p_sfpu::LREG0, p_sfpu::LREG0, 1);                          // a = addexp(a, -1)
+        if constexpr (IS_BASE_TWO) {
+            TTI_SFPMUL(p_sfpu::LREG3, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG3, 0);  // r * scale
+        } else {
+            TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG12, p_sfpu::LREG3, p_sfpu::LREG5, 0);  // e * Prgm0 + r
+        }
+    } else {
+        TTI_REPLAY(0, 16, 0, 0);
+    }
+    if constexpr (IS_BASE_TWO) {
+        TTI_SFPLOADI(p_sfpu::LREG1, sfpi::SFPLOADI_MOD0_FLOATB, 0x3400);            // 2^-23
+        TTI_SFPMAD(p_sfpu::LREG2, p_sfpu::LREG1, p_sfpu::LREG3, p_sfpu::LREG5, 0);  // e * 2^-23 + r * scale
+        TTI_SFPEXEXP(0, p_sfpu::LREG0, p_sfpu::LREG4, 1);
+    } else {
+        TTI_SFPEXEXP(0, p_sfpu::LREG0, p_sfpu::LREG4, 1);
+        TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG7, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);  // result * scale
+    }
+    TTI_SFPIADD(0xf01, p_sfpu::LREG4, p_sfpu::LREG4, 9);                           // a was 0, inf or NaN
+    TTI_SFPMUL(p_sfpu::LREG5, p_sfpu::LREG0, p_sfpu::LCONST_0, p_sfpu::LREG5, 0);  // result *= a
+    TTI_SFPENCC(0x003, 0, 0, 10);
+    TTI_SFP_STOCH_RND(
+        sfpi::SFPSTOCHRND_RND_EVEN,
+        0,
+        p_sfpu::LCONST_0,
+        p_sfpu::LREG5,
+        p_sfpu::LREG5,
+        sfpi::SFPSTOCHRND_MOD1_FP32_TO_FP16B);
+    TTI_SFPSTORE(p_sfpu::LREG5, InstrModLoadStore::DEFAULT, ADDR_MOD_7, 2 * D);
+}
+
 /// @tparam D First row; N = ITERATIONS.
 template <int D, int N>
 inline void log_bf16_rows() {
@@ -489,11 +587,20 @@ inline void log_bf16_rows() {
 }
 
 /// @tparam D First row; N = ITERATIONS.
-template <int D, int N>
+template <int D, int N, bool IS_BASE_TWO>
+inline void log_bf16_scaled_rows() {
+    if constexpr (D < N) {
+        log_bf16_scaled_row<D, IS_BASE_TWO>();
+        log_bf16_scaled_rows<D + 1, N, IS_BASE_TWO>();
+    }
+}
+
+/// @tparam D First row; N = ITERATIONS.
+template <int D, int N, bool HAS_BASE_SCALING = false, bool IS_BASE_TWO = false>
 inline void log_fp32_rows() {
     if constexpr (D < N) {
-        log_fp32_row<D>();
-        log_fp32_rows<D + 1, N>();
+        log_fp32_row<D, HAS_BASE_SCALING, IS_BASE_TWO>();
+        log_fp32_rows<D + 1, N, HAS_BASE_SCALING, IS_BASE_TWO>();
     }
 }
 
@@ -525,8 +632,22 @@ template <
     int ITERATIONS = 8,
     bool IS_BASE_TWO = false>
 inline void calculate_log(uint log_base_scale_factor) {
-    if constexpr (!HAS_BASE_SCALING && ITERATIONS % 4 == 0) {
-        if constexpr (is_fp32_dest_acc_en) {
+    static_assert(
+        !IS_BASE_TWO || HAS_BASE_SCALING,
+        "IS_BASE_TWO always applies log_base_scale_factor, so it must be instantiated with HAS_BASE_SCALING");
+    if constexpr (ITERATIONS % 4 == 0) {
+        if constexpr (HAS_BASE_SCALING) {
+            // The scale factor stays in LREG7 for the whole call.
+            if constexpr (is_fp32_dest_acc_en) {
+                TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATA, 0x2ee1);
+                _sfpu_load_imm32_(p_sfpu::LREG7, log_base_scale_factor);
+                log_fp32_rows<0, ITERATIONS, true, IS_BASE_TWO>();
+            } else {
+                TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATB, 0xbe80);
+                _sfpu_load_imm32_(p_sfpu::LREG7, log_base_scale_factor);
+                log_bf16_scaled_rows<0, ITERATIONS, IS_BASE_TWO>();
+            }
+        } else if constexpr (is_fp32_dest_acc_en) {
             TTI_SFPLOADI(p_sfpu::LREG6, sfpi::SFPLOADI_MOD0_FLOATA, 0x2ee1);
             TTI_SFPLOADI(p_sfpu::LREG7, sfpi::SFPLOADI_MOD0_FLOATB, 0xbf00);
             log_fp32_rows<0, ITERATIONS>();
