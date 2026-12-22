@@ -1279,5 +1279,43 @@ TEST_F(DriscService, DetachMidBatch) {
     expect_all_stopped({0});
 }
 
+TEST_F(DriscService, SingleNocClientAttachesOnlyRequestedNoc) {
+    constexpr uint32_t copy_size = 4096;
+    const std::vector<uint32_t> banks = all_banks();
+    HostMemory host(device(), banks.size() * copy_size);
+
+    EXPECT_THROW(Client(device().umd, chip_id, {0}, IssuePath::Window, {}), std::exception);
+    EXPECT_THROW(Client(device().umd, chip_id, {0}, IssuePath::Window, {num_nocs}), std::exception);
+
+    std::vector<internal::drisc_service::SeatLock> exclusive_noc1;
+    for (const uint32_t bank : banks) {
+        std::optional<internal::drisc_service::SeatLock> lock =
+            internal::drisc_service::SeatLock::try_acquire_exclusive(device().seats(bank)[1].id);
+        ASSERT_TRUE(lock.has_value()) << "something else holds bank " << bank << " NoC1 seat";
+        exclusive_noc1.push_back(std::move(*lock));
+    }
+
+    Client client(device().umd, chip_id, banks, IssuePath::Window, {0});
+    EXPECT_EQ(client.nocs(), std::vector<uint32_t>({0}));
+    EXPECT_THROW(client.seat(banks.front(), 1), std::exception);
+
+    std::vector<uint64_t> nonces;
+    for (uint32_t i = 0; i < banks.size(); i++) {
+        const uint32_t bank = banks[i];
+        const uint64_t nonce = next_nonce();
+        std::vector<uint32_t> words(copy_size / sizeof(uint32_t));
+        fill_pattern(words.data(), copy_size, nonce, bank, dram_test_offset);
+        device().write_dram(bank, dram_test_offset, words.data(), copy_size);
+        ASSERT_TRUE(client.seat(bank, 0).issue(
+            {client.dram(bank, dram_test_offset), client.host(host.device_addr(i * copy_size)), copy_size}))
+            << "bank " << bank;
+        nonces.push_back(nonce);
+    }
+    client.drain(drain_timeout);
+    for (uint32_t i = 0; i < banks.size(); i++) {
+        EXPECT_EQ(pattern_mismatch(host.at(i * copy_size), copy_size, nonces[i], banks[i], dram_test_offset), "");
+    }
+}
+
 }  // namespace
 }  // namespace tt::tt_metal

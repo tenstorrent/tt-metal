@@ -605,14 +605,22 @@ Client::Client(
     tt::umd::Cluster& cluster,
     ChipId chip,
     std::vector<uint32_t> banks,
-    IssuePath issue_path) :
+    IssuePath issue_path,
+    std::vector<uint32_t> nocs) :
     cluster_(&cluster),
     chip_(chip),
     banks_(std::move(banks)),
+    nocs_(std::move(nocs)),
     pcie_noc_xy_(static_cast<uint16_t>(pcie_noc_xy(cluster, chip))) {
     TT_FATAL(!banks_.empty(), "drisc_service: a client needs at least one bank");
+    TT_FATAL(!nocs_.empty(), "drisc_service: a client needs at least one NoC");
     std::sort(banks_.begin(), banks_.end());
     banks_.erase(std::unique(banks_.begin(), banks_.end()), banks_.end());
+    std::sort(nocs_.begin(), nocs_.end());
+    nocs_.erase(std::unique(nocs_.begin(), nocs_.end()), nocs_.end());
+    for (const uint32_t noc : nocs_) {
+        TT_FATAL(noc < num_nocs, "drisc_service: NoC {} is not below {}", noc, num_nocs);
+    }
     const metal_SocDescriptor soc = soc_descriptor(cluster, chip);
     for (int bank = 0; bank < static_cast<int>(soc.get_num_dram_views()); bank++) {
         std::array<uint16_t, num_nocs> noc_xy{};
@@ -633,18 +641,22 @@ Client::Client(
                 elf_path(root, 0));
         });
     }
-    const std::array<ll_api::ElfFile, num_nocs> images = {
-        load_service_image(elf_path(root, 0)), load_service_image(elf_path(root, 1))};
+    std::array<std::optional<ll_api::ElfFile>, num_nocs> images;
+    for (const uint32_t noc : nocs_) {
+        images[noc].emplace(load_service_image(elf_path(root, noc)));
+    }
     std::vector<Seat> seats;
-    seats.reserve(num_nocs * banks_.size());
+    seats.reserve(nocs_.size() * banks_.size());
     for (const uint32_t bank : banks_) {
         const std::array<Seat, num_nocs> pair = bank_seats(cluster, chip, soc, bank);
-        seats.insert(seats.end(), pair.begin(), pair.end());
+        for (const uint32_t noc : nocs_) {
+            seats.push_back(pair[noc]);
+        }
     }
     seats_.reserve(seats.size());
     for (const Seat& seat : seats) {
         seats_.push_back(std::unique_ptr<SeatClient>(
-            new SeatClient(std::make_unique<SeatClientImpl>(cluster, seat, images[seat.noc], issue_path))));
+            new SeatClient(std::make_unique<SeatClientImpl>(cluster, seat, *images[seat.noc], issue_path))));
     }
 }
 
@@ -658,10 +670,13 @@ void Client::drain(std::chrono::milliseconds timeout) const {
 }
 
 SeatClient& Client::seat(uint32_t bank, uint32_t noc) {
-    const auto it = std::lower_bound(banks_.begin(), banks_.end(), bank);
-    TT_FATAL(it != banks_.end() && *it == bank, "drisc_service: bank {} is not one of this client's banks", bank);
+    const auto bank_it = std::lower_bound(banks_.begin(), banks_.end(), bank);
+    TT_FATAL(
+        bank_it != banks_.end() && *bank_it == bank, "drisc_service: bank {} is not one of this client's banks", bank);
     TT_FATAL(noc < num_nocs, "drisc_service: NoC {} is not below {}", noc, num_nocs);
-    return *seats_[num_nocs * (it - banks_.begin()) + noc];
+    const auto noc_it = std::lower_bound(nocs_.begin(), nocs_.end(), noc);
+    TT_FATAL(noc_it != nocs_.end() && *noc_it == noc, "drisc_service: NoC {} is not one of this client's NoCs", noc);
+    return *seats_[nocs_.size() * (bank_it - banks_.begin()) + (noc_it - nocs_.begin())];
 }
 
 Endpoint Client::dram(uint32_t bank, uint64_t offset) const {

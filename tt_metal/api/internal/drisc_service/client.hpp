@@ -152,9 +152,9 @@ private:
     std::unique_ptr<SeatClientImpl> impl_;
 };
 
-// A client of the service on both seats of each of `banks` on one chip. Checks every bank before attaching any seat,
-// then attaches in ascending bank order, NoC0 seat before NoC1 seat, so concurrent clients take seats in one order; on
-// any failure detaches what it attached and rethrows. Not copyable or movable.
+// A client of the service on the `nocs` seats of each of `banks` on one chip. Checks every bank and NoC before
+// attaching any seat, then attaches in ascending bank order, NoC0 seat before NoC1 seat, so concurrent clients take
+// seats in one order; on any failure detaches what it attached and rethrows. Not copyable or movable.
 class Client {
 public:
     // Loads the service ELFs, runtime/hw/lib/blackhole/drisc_service_noc<noc>.elf, from tt-metal's runtime root, found
@@ -170,7 +170,8 @@ public:
         tt::umd::Cluster& cluster,
         ChipId chip,
         std::vector<uint32_t> banks,
-        IssuePath issue_path = IssuePath::Window);
+        IssuePath issue_path = IssuePath::Window,
+        std::vector<uint32_t> nocs = {0, 1});
     ~Client();
 
     Client(const Client&) = delete;
@@ -178,14 +179,14 @@ public:
     Client(Client&&) = delete;
     Client& operator=(Client&&) = delete;
 
-    // The attachment that runs commands on `noc` for `bank`. Throws when `bank` is not one of this client's banks or
-    // `noc` is not below num_nocs.
+    // The attachment that runs commands on `noc` for `bank`. Throws when `bank` or `noc` was not attached.
     SeatClient& seat(uint32_t bank, uint32_t noc);
 
     // Waits until every seat's in_flight() is 0, within `timeout` for all of them together. Throws on timeout as
     // SeatClient::drain() does, naming the first seat still busy.
     void drain(std::chrono::milliseconds timeout) const;
     const std::vector<uint32_t>& banks() const { return banks_; }
+    const std::vector<uint32_t>& nocs() const { return nocs_; }
 
     // Byte `offset` of DRAM bank `bank`, any bank of the chip. Throws when the chip has no such bank.
     Endpoint dram(uint32_t bank, uint64_t offset) const;
@@ -202,9 +203,10 @@ private:
     tt::umd::Cluster* cluster_;
     ChipId chip_;
     std::vector<uint32_t> banks_;       // ascending, unique
+    std::vector<uint32_t> nocs_;        // ascending, unique
     std::vector<Endpoint> bank_bases_;  // byte 0 of each of the chip's banks
     uint16_t pcie_noc_xy_ = 0;
-    std::vector<std::unique_ptr<SeatClient>> seats_;  // [num_nocs * i + noc] serves banks_[i]
+    std::vector<std::unique_ptr<SeatClient>> seats_;  // [nocs_.size() * i + j] serves (banks_[i], nocs_[j])
 };
 
 }  // namespace tt::tt_metal::internal::drisc_service
