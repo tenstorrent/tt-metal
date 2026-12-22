@@ -149,8 +149,10 @@ def gen_rand_exclude_range(size, excluderange=None, low=0, high=100):
     assert upper < high
     assert lower > low
 
-    while torch.any((res > lower) & (res < upper)):
-        res = torch.where((res < lower) & (res > upper), res, random.uniform(low, high))
+    excluded = (res > lower) & (res < upper)
+    while torch.any(excluded):
+        res[excluded] = torch.empty_like(res[excluded]).uniform_(low, high)
+        excluded = (res > lower) & (res < upper)
 
     return res
 
