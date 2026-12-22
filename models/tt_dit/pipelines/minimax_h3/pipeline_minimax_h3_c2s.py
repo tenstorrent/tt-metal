@@ -974,8 +974,9 @@ class MiniMaxH3C2SMixin:
             t_noise = time.perf_counter()
             first_grid = (plan.stages[0].grid[1] * patch[1], plan.stages[0].grid[2] * patch[2])
 
-            def coupled_from(full_video_rows: torch.Tensor) -> torch.Tensor:
-                """The first grid's noise as the coupled crop of the full-grid draw; sets the coupled expansion."""
+            def coupled_from(full_video_rows: torch.Tensor, crop_grid: tuple[int, int]) -> torch.Tensor:
+                """The noise on `crop_grid` as the coupled crop of the full-grid draw; sets the coupled expansion
+                (the whole field, so every later stage expands from it)."""
                 nonlocal coupled_expand
                 full_noise = unpatchify_video_tokens(full_video_rows, num_latent_frames, *ctx.full_grid, channels, patch)
                 noise_field = coupled_noise_field(full_noise)
@@ -986,17 +987,18 @@ class MiniMaxH3C2SMixin:
                     )
                 else:
                     coupled_expand = make_coupled_expand(noise_field, gains, ctx.seed)
-                return patchify_video_latents(coupled_initial_noise(noise_field, first_grid), patch)
+                return patchify_video_latents(coupled_initial_noise(noise_field, crop_grid), patch)
 
             if ctx.references_in:
                 # The base call built the full grid: its target draw is the baseline's video noise and its audio rows
-                # the baseline's audio (reference audio rows in front). The stages start at the plan's first grid.
+                # the baseline's audio (reference audio rows in front). The stages start at the plan's first grid
+                # (a `start` state is refused with references, so the crop is always the first stage's).
                 if first_grid == grid:
                     ctx.video_noise = "baseline (the base draw at the full grid)"
                 else:
                     gains = request.handover_gains()
                     if request.noise == "coupled":
-                        video_rows = coupled_from(video_rows)
+                        video_rows = coupled_from(video_rows, first_grid)
                         ctx.video_noise = "coupled (DCT of the base call's full-grid draw)"
                     else:
                         # What the base would draw at the first grid: the reference condition noise first, at the
@@ -1025,7 +1027,10 @@ class MiniMaxH3C2SMixin:
                 # The hand-over gains of the request (None = SPEED's expansion as it is); the spectra file is read here.
                 gains = request.handover_gains()
                 if request.noise == "coupled":
-                    video_rows = coupled_from(full_video_rows)
+                    # Cropped to the grid the base call built: the first stage's grid, or with a `start` state the
+                    # grid that state is on (`__call__`); `_load_start_state` replaces the crop by the state, so it
+                    # must have the state's shape (the plan's first grid would not, once the start is past stage 0).
+                    video_rows = coupled_from(full_video_rows, grid)
                     ctx.video_noise = "coupled (DCT of the baseline's full-grid noise)"
                 else:
                     # `video_rows` already is a draw at the first grid from torch.Generator().manual_seed(seed).
