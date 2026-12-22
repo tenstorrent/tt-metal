@@ -3,6 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "ttnn/operations/data_movement/permute/device/permute_device_operation.hpp"
+
+#include <algorithm>
 #include <tt-metalium/memory/buffer/mesh_buffer.hpp>
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/utils/work_split.hpp>
@@ -54,13 +56,25 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreRowInv
     uint32_t input_rm_page_size = detail::page_size(input_tensor);
     uint32_t output_rm_page_size = detail::page_size(tensor_return_value);
 
-    uint32_t num_input_pages_to_read = 2;
     uint32_t num_rows = detail::num_pages(input_tensor);
     uint32_t N = operation_attributes.dims.size();
 
     auto compute_with_storage_grid_size = input_tensor.device()->compute_with_storage_grid_size();
     auto [num_cores, all_cores, core_group_1, core_group_2, num_tiles_per_core_group_1, num_tiles_per_core_group_2] =
         tt::tt_metal::split_work_to_cores(compute_with_storage_grid_size, num_rows);
+
+    // One NoC barrier per row leaves the kernels latency bound on Quasar. There the reader and writer move blocks of
+    // rows_per_block rows (at most kQuasarRowBlockBytes, the rows of one core and kMaxRowsPerBlock) per barrier, and
+    // the DFB holds two blocks. Other arches, and rows too large to batch, keep one row per barrier.
+    constexpr uint32_t kQuasarRowBlockBytes = 8 * 1024;
+    constexpr uint32_t kMaxRowsPerBlock = 64;
+    uint32_t rows_per_block = 1;
+    if (input_tensor.device()->arch() == tt::ARCH::QUASAR) {
+        const uint32_t max_rows_per_core = std::max(num_tiles_per_core_group_1, num_tiles_per_core_group_2);
+        rows_per_block = std::clamp<uint32_t>(
+            std::min(kQuasarRowBlockBytes / input_rm_page_size, max_rows_per_core), 1, kMaxRowsPerBlock);
+    }
+    uint32_t num_input_pages_to_read = 2 * rows_per_block;
 
     // ---- Resource names ----
     const TensorParamName INPUT{"input"};
@@ -90,7 +104,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreRowInv
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = SRC_CB, .accessor_name = "cb_src", .endpoint_type = DFBEndpointType::PRODUCER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = INPUT, .accessor_name = "input"}},
-        .compile_time_args = {{"N", N}, {"page_size", input_rm_page_size}, {"num_rows", num_rows}},
+        .compile_time_args =
+            {{"N", N}, {"page_size", input_rm_page_size}, {"num_rows", num_rows}, {"rows_per_block", rows_per_block}},
         .runtime_arg_schema = {.runtime_arg_names = {"start_row", "end_row"}},
         .hw_config = ttnn::create_reader_datamovement_config(),
     };
@@ -103,7 +118,8 @@ ttnn::device_operation::ProgramArtifacts PermuteDeviceOperation::MultiCoreRowInv
         .dfb_bindings = {DFBBinding{
             .dfb_spec_name = SRC_CB, .accessor_name = "cb_src", .endpoint_type = DFBEndpointType::CONSUMER}},
         .tensor_bindings = {TensorBinding{.tensor_parameter_name = OUTPUT, .accessor_name = "output"}},
-        .compile_time_args = {{"N", N}, {"page_size", output_rm_page_size}, {"num_rows", num_rows}},
+        .compile_time_args =
+            {{"N", N}, {"page_size", output_rm_page_size}, {"num_rows", num_rows}, {"rows_per_block", rows_per_block}},
         .runtime_arg_schema = {.runtime_arg_names = {"start_row", "end_row"}},
         // rank-length shape/perm/stride arrays (count = N, a CTA) → runtime varargs.
         .hw_config = ttnn::create_writer_datamovement_config(),
