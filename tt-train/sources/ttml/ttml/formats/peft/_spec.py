@@ -439,6 +439,13 @@ def _alpha(rank: int, scaling: float, use_rslora: bool) -> float:
         raise ValueError(f"computed lora_alpha is not finite (rank={rank}, scaling={scaling!r})") from None
 
 
+def _scaling(alpha: float, rank: int, use_rslora: bool, *, what: str) -> float:
+    try:
+        return alpha / (math.sqrt(rank) if use_rslora else rank)
+    except OverflowError:
+        raise ValueError(f"{what} is too large to compute scaling (r={rank})") from None
+
+
 def _target_modules(layers: Sequence[LoraLayer], *, spec: FormatSpec | None = None) -> list[str]:
     """PEFT's ``target_modules``: the projections' leaf names when every layer in *spec* (or *layers* when *spec* is
     omitted) adapts the same ones, else their full module names, so PEFT adapts exactly the modules the adapter has
@@ -540,6 +547,8 @@ def _normalize_peft_key_map(keys: Iterable[str]) -> dict[str, str]:
 
 def with_peft_prefix(tensors: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]:
     """*tensors* named as ``save_pretrained`` names them: some tools leave off the ``base_model.model.`` prefix."""
+    if not isinstance(tensors, Mapping):
+        raise TypeError(f"tensors must be a Mapping, got {type(tensors).__name__}")
     key_map = _normalize_peft_key_map(tensors)
     return {normalized: tensors[raw] for normalized, raw in key_map.items()}
 
@@ -547,6 +556,8 @@ def with_peft_prefix(tensors: Mapping[str, np.ndarray]) -> dict[str, np.ndarray]
 def _check_config(config: Any, layers: Sequence[LoraLayer], base_model: str | None) -> None:
     if not isinstance(config, Mapping):
         raise ValueError(f"{ADAPTER_CONFIG_NAME} must contain a JSON object, got {type(config).__name__}")
+    if base_model is not None:
+        validate_non_empty_str(base_model, name="base_model_name_or_path")
     if config.get("peft_type") != "LORA":
         raise ValueError(f"not a LoRA adapter: peft_type {config.get('peft_type')!r}")
     bias = config.get("bias", "none")
@@ -579,10 +590,7 @@ def _check_config(config: Any, layers: Sequence[LoraLayer], base_model: str | No
     for layer in layers:
         if layer.rank != rank:
             raise ValueError(f"{layer.a}: rank {layer.rank}; the adapter has rank {rank}")
-    try:
-        scaling = alpha / (math.sqrt(rank) if raw_rslora else rank)
-    except OverflowError:
-        raise ValueError(f"{ADAPTER_CONFIG_NAME}['r'] is too large to compute scaling (r={rank})") from None
+    scaling = _scaling(alpha, rank, raw_rslora, what=f"{ADAPTER_CONFIG_NAME}['r']")
     for layer in layers:
         if not math.isclose(layer.scaling, scaling, rel_tol=1e-6):
             raise ValueError(
