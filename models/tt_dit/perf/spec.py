@@ -5,11 +5,13 @@
 """The two perf specs and their JSON form.
 
 A `ReferenceFreeModelPerfSpec` runs one thing (a pipeline, a block, an op) and bounds metrics that
-need nothing else. A `ReferenceBasedModelPerfSpec` pairs a test spec with a reference spec and bounds
+need nothing else. A `ReferenceBasedModelPerfSpec` holds a test spec, a reference spec and bounds on
 metrics that compare their outputs. Both bound metrics with the same `perf_spec` format.
 
 JSON conventions:
-- `"machine_spec": "<name>"` is looked up in `perf_specs/machines.json`; an inline dict also works.
+- `"machine_spec": "<name>"` is looked up in `perf_specs/machines.json`; a config must name one. Only a
+  spec recorded in a saved run's meta.json holds the machine itself (`from_dict(..., recorded=True)`), so
+  the run keeps what it ran on if machines.json changes later.
 - `{"file": "<path>"}` as a value refers to a file under `perf_specs/`; runners resolve it with
   `resolve_text` or `resolve_path`. The spec keeps the reference, so two specs naming the same file
   compare equal.
@@ -36,6 +38,8 @@ GATES = frozenset({"hard", "report"})
 MACHINE_KEYS = frozenset({"name", "arch", "system", "mesh_shape", "topology", "ci_run_type"})
 TT_ARCHS = frozenset({"wormhole_b0", "blackhole"})
 COMPONENT_KEYS = frozenset({"name", "overrides"})
+REFERENCE_CONFIG = "reference_config.json"
+REFERENCE_PERF_SPEC = "reference_perf_spec.json"
 SPEC_FIELDS = (
     "model_name",
     "model_component",
@@ -208,10 +212,23 @@ class ReferenceFreeModelPerfSpec:
         out.pop("note", None)
         return out
 
+    def to_config(self) -> dict[str, Any]:
+        """`to_dict` as a config file holds it: `machine_spec` by name, `note` first."""
+        out = self.to_dict()
+        out["machine_spec"] = self.machine_spec["name"]
+        return {"note": out.pop("note"), **out} if "note" in out else out
+
     @classmethod
     def from_dict(
-        cls, data: dict[str, Any], *, source: str | None = None, machines: dict[str, dict[str, Any]] | None = None
+        cls,
+        data: dict[str, Any],
+        *,
+        source: str | None = None,
+        machines: dict[str, dict[str, Any]] | None = None,
+        recorded: bool = False,
     ) -> ReferenceFreeModelPerfSpec:
+        """A spec from a config's JSON, whose `machine_spec` names a machine in machines.json; with
+        `recorded`, from a saved run's meta.json, whose `machine_spec` is the machine itself."""
         where = source or "config"
         unknown = set(data) - set(SPEC_FIELDS) - {"note"}
         if unknown:
@@ -220,15 +237,17 @@ class ReferenceFreeModelPerfSpec:
         if missing:
             raise SpecError(f"{where}: missing {missing}")
         machine = data["machine_spec"]
-        if isinstance(machine, str):
+        if recorded:
+            if not isinstance(machine, dict):
+                raise SpecError(f"{where}: a recorded machine_spec is an object")
+            machine = _validate_machine(machine, where=where)
+        elif isinstance(machine, str):
             machines = load_machines() if machines is None else machines
             if machine not in machines:
                 raise SpecError(f"{where}: machine {machine!r} is not in {MACHINES_FILE.name}")
             machine = machines[machine]
-        elif isinstance(machine, dict):
-            machine = _validate_machine(machine, where=where)
         else:
-            raise SpecError(f"{where}: machine_spec must be a machine name or an object")
+            raise SpecError(f"{where}: machine_spec must name a machine in {MACHINES_FILE.name}")
         return cls(
             model_name=data["model_name"],
             model_component=data["model_component"],
@@ -253,9 +272,13 @@ class ReferenceFreeModelPerfSpec:
 
 @dataclass(frozen=True)
 class ReferenceBasedModelPerfSpec:
+    """Bounds on metrics that compare `test_model_spec`'s output with `reference_model_spec`'s. Building one
+    checks that the two can be compared: same model, component, inputs and output kind."""
+
     reference_model_spec: ReferenceFreeModelPerfSpec
     test_model_spec: ReferenceFreeModelPerfSpec
     perf_spec: dict[str, Bounds]
+    source: str | None = None  # the perf_spec file it was loaded from, for messages
 
     def __post_init__(self) -> None:
         ref, test = self.reference_model_spec, self.test_model_spec
@@ -270,14 +293,35 @@ class ReferenceBasedModelPerfSpec:
             raise SpecError("reference and test input_spec differ; both sides must see the same inputs")
         if ref.output_spec["kind"] != test.output_spec["kind"]:
             raise SpecError(f"reference output kind {ref.output_spec['kind']!r} != test {test.output_spec['kind']!r}")
-        _validate_bounds(self.perf_spec, where="reference_perf_spec")
+        _validate_bounds(self.perf_spec, where=self.source or "reference_perf_spec")
 
     @property
     def id(self) -> str:
         return f"{self.test_model_spec.id} vs {self.reference_model_spec.id}"
 
+    @classmethod
+    def from_json(
+        cls,
+        reference_config: str | Path,
+        test: ReferenceFreeModelPerfSpec,
+        perf_spec: str | Path | None = None,
+        **kwargs: Any,
+    ) -> ReferenceBasedModelPerfSpec:
+        """A `vs_<name>/` folder's `reference_config.json` and `reference_perf_spec.json`, against `test`.
+        Without `perf_spec` the bounds are empty: a --generate_baseline run fills them in."""
+        reference = ReferenceFreeModelPerfSpec.from_json(reference_config, **kwargs)
+        if perf_spec is None:
+            return cls(reference, test, {})
+        return cls(reference, test, load_perf_spec(perf_spec), source=str(perf_spec))
+
+    def files(self) -> dict[str, Any]:
+        """The JSON of a `vs_<name>/` folder: `reference_config.json` and `reference_perf_spec.json`. The
+        test is the config the folder sits beside."""
+        return {REFERENCE_CONFIG: self.reference_model_spec.to_config(), REFERENCE_PERF_SPEC: self.perf_spec}
+
 
 def load_perf_spec(path: str | Path) -> dict[str, Bounds]:
+    """A perf_spec file as a dict; its bounds are checked by the spec that holds them."""
     path = Path(path)
     try:
         data = json.loads(path.read_text())
@@ -287,4 +331,4 @@ def load_perf_spec(path: str | Path) -> dict[str, Bounds]:
         raise SpecError(f"{path}: a perf_spec file is an object of metric name -> bounds")
     if isinstance(data.get("note"), str):  # a file-level note, not a metric
         del data["note"]
-    return _validate_bounds(data, where=str(path))
+    return data

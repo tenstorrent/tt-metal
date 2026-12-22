@@ -16,7 +16,8 @@ class Output:
 
     # video: one uint8 (T, H, W, 3) array per seed; image: one uint8 (H, W, 3) array per seed.
     clips: list[Any] = field(default_factory=list)
-    # tensor: the component's output, on the host.
+    # tensor: the component's output, on the host, in the dtype it came out in (bf16 from a tt block), so
+    # a saved output.pt is exact and no bigger than it has to be. Comparisons upcast it themselves.
     tensor: Any = None
 
     # Section name -> seconds, the mean over timed runs and seeds. "run" is the whole call.

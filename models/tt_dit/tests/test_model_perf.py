@@ -28,7 +28,14 @@ import pytest
 from loguru import logger
 
 from models.tt_dit.perf import harness, machine
-from models.tt_dit.perf.spec import SPECS_ROOT, ReferenceFreeModelPerfSpec, is_tt_machine, load_perf_spec
+from models.tt_dit.perf.spec import (
+    REFERENCE_CONFIG,
+    REFERENCE_PERF_SPEC,
+    SPECS_ROOT,
+    ReferenceBasedModelPerfSpec,
+    ReferenceFreeModelPerfSpec,
+    is_tt_machine,
+)
 
 
 def _discover() -> list:
@@ -49,12 +56,13 @@ def _discover() -> list:
 @pytest.mark.parametrize(("test_config", "reference_dir"), _discover())
 def test_model_perf(test_config: Path, reference_dir: Path | None, request) -> None:
     test = ReferenceFreeModelPerfSpec.from_json(test_config)
-    reference = reference_perf_spec = None
+    reference = None
     if reference_dir is not None:
-        reference = ReferenceFreeModelPerfSpec.from_json(reference_dir / "reference_config.json")
-        reference_perf_spec = load_perf_spec(reference_dir / "reference_perf_spec.json")
+        reference = ReferenceBasedModelPerfSpec.from_json(
+            reference_dir / REFERENCE_CONFIG, test, reference_dir / REFERENCE_PERF_SPEC
+        )
     output_dir = Path(os.environ.get("TT_DIT_PERF_OUT", "runs")) / request.node.callspec.id.replace("/", "__")
-    result = harness.run(test, reference, reference_perf_spec, output_dir=output_dir)
+    result = harness.run(test, reference, output_dir=output_dir)
     if os.environ.get("CI") == "true" and machine.is_rank_zero() and result.verdict != "error":
         _report_benchmark(test, result)
     if result.verdict == "pending":

@@ -485,7 +485,8 @@ class Wan22TransformerBlockRunner(Runner):
             ttnn.synchronize_device(mesh)
             durations.append(time.perf_counter() - start)
         out = gather_block_output(out, mesh, sp_axis=sp_axis, tp_axis=tp_axis, n=self.inputs.n).squeeze(0)
-        return Output(kind="tensor", tensor=out.float(), timings={"run": float(np.mean(durations))})
+        # Kept in bf16, as the block made it: exact, and half the size of fp32 in output.pt.
+        return Output(kind="tensor", tensor=out, timings={"run": float(np.mean(durations))})
 
     def resolved_accuracy_mode(self) -> dict[str, Any]:
         if self.is_tt:

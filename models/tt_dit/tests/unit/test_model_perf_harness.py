@@ -7,6 +7,7 @@ the command line. A fake CPU runner stands in for a model, so no device is neede
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from pathlib import Path
 
@@ -17,16 +18,15 @@ from models.tt_dit.perf import bounds, harness, metrics
 from models.tt_dit.perf import runner as runners
 from models.tt_dit.perf.output import Output
 from models.tt_dit.perf.spec import (
+    REFERENCE_CONFIG,
+    REFERENCE_PERF_SPEC,
     SPECS_ROOT,
     ReferenceBasedModelPerfSpec,
     ReferenceFreeModelPerfSpec,
     SpecError,
     load_machines,
-    load_perf_spec,
 )
 from models.tt_dit.tools import model_perf
-
-CPU = {"name": "cpu", "arch": "cpu", "system": "host", "mesh_shape": None, "topology": None}
 
 
 def make_spec(**changes) -> ReferenceFreeModelPerfSpec:
@@ -34,13 +34,19 @@ def make_spec(**changes) -> ReferenceFreeModelPerfSpec:
         "model_name": "fake",
         "model_component": {"name": "scale"},
         "accuracy_mode": {},
-        "machine_spec": CPU,
+        "machine_spec": "cpu",
         "input_spec": {"case": "n64", "n": 64, "seed": 0},
         "output_spec": {"kind": "tensor"},
         "perf_spec": {"time.total_s": {"high": 60.0}},
     }
     data.update(changes)
     return ReferenceFreeModelPerfSpec.from_dict(data)
+
+
+def make_reference(test: ReferenceFreeModelPerfSpec, perf_spec=None, **changes) -> ReferenceBasedModelPerfSpec:
+    """`test` against an exact fake reference (or one with `changes`), bounded by `perf_spec`."""
+    reference = make_spec(**{"accuracy_mode": {"name": "exact"}, "perf_spec": {}, **changes})
+    return ReferenceBasedModelPerfSpec(reference, test, {} if perf_spec is None else perf_spec)
 
 
 # ----------------------------------------------------------------------------- a fake model
@@ -87,9 +93,10 @@ def test_shipped_configs_load_and_validate():
         assert path.parts[-2] == test.machine_spec["name"], f"{path}: folder and machine_spec disagree"
         runners.runner_for(test)
         for reference_dir in path.parent.glob("vs_*"):
-            reference = ReferenceFreeModelPerfSpec.from_json(reference_dir / "reference_config.json", machines=machines)
-            runners.runner_for(reference)
-            ReferenceBasedModelPerfSpec(reference, test, load_perf_spec(reference_dir / "reference_perf_spec.json"))
+            reference = ReferenceBasedModelPerfSpec.from_json(
+                reference_dir / REFERENCE_CONFIG, test, reference_dir / REFERENCE_PERF_SPEC, machines=machines
+            )
+            runners.runner_for(reference.reference_model_spec)
 
 
 def test_ids():
@@ -111,6 +118,7 @@ def test_ids():
         ({"perf_spec": {"x": {"lo": 1}}}, "unknown bound keys"),
         ({"perf_spec": {"x": {"gate": "soft"}}}, "gate"),
         ({"machine_spec": "no-such-machine"}, "not in machines.json"),
+        ({"machine_spec": {"name": "cpu", "arch": "cpu", "mesh_shape": None}}, "must name a machine"),
     ],
 )
 def test_spec_errors(changes, message, expect_error):
@@ -127,6 +135,8 @@ def test_machine_by_name():
 def test_reference_pairing_rules(expect_error):
     test = make_spec()
     ReferenceBasedModelPerfSpec(make_spec(accuracy_mode={"scale": 2}), test, {})
+    with expect_error(SpecError, "low > high"):
+        ReferenceBasedModelPerfSpec(make_spec(), test, {"acc.pcc": {"low": 2, "high": 1}}, source="vs_x")
     with expect_error(SpecError, "input_spec differ"):
         ReferenceBasedModelPerfSpec(make_spec(input_spec={"case": "n64", "n": 65, "seed": 0}), test, {})
     with expect_error(SpecError, "component"):
@@ -271,18 +281,17 @@ def test_run_reference_flow(tmp_path):
     torch = pytest.importorskip("torch")
     del torch
     test = make_spec(accuracy_mode={"name": "noisy", "noise": 0.01})
-    reference = make_spec(accuracy_mode={"name": "exact"}, perf_spec={})
-    comparison = {"acc.pcc": {"low": 0.999}, "time.speedup": {"low": 0.5}}
+    reference = make_reference(test, {"acc.pcc": {"low": 0.999}, "time.speedup": {"low": 0.5}})
 
-    missing = harness.run(test, reference, comparison, output_dir=tmp_path / "a")
+    missing = harness.run(test, reference, output_dir=tmp_path / "a")
     assert missing.verdict == "error" and "ReferenceNotCached" in missing.errors[0]
 
-    first = harness.run(test, reference, comparison, rerun_reference=True, output_dir=tmp_path / "b")
+    first = harness.run(test, reference, rerun_reference=True, output_dir=tmp_path / "b")
     assert first.verdict == "pass", first.errors
     assert first.info["reference_source"]["from"] == "run"
     assert FakeScaleRunner.runs == 2
 
-    cached = harness.run(test, reference, comparison, output_dir=tmp_path / "c")
+    cached = harness.run(test, reference, output_dir=tmp_path / "c")
     assert cached.verdict == "pass", cached.errors
     assert cached.info["reference_source"]["from"] == "cache"
     assert FakeScaleRunner.runs == 3  # the reference did not run again
@@ -290,8 +299,12 @@ def test_run_reference_flow(tmp_path):
     assert by_name["acc.pcc"].side == "comparison" and by_name["acc.pcc"].value > 0.999
     assert by_name["time.speedup"].value == pytest.approx(1.0)
 
-    bad = harness.run(make_spec(accuracy_mode={"noise": 1.0}), reference, comparison, output_dir=tmp_path / "d")
+    bad_test = make_spec(accuracy_mode={"noise": 1.0})
+    bad = harness.run(bad_test, dataclasses.replace(reference, test_model_spec=bad_test), output_dir=tmp_path / "d")
     assert bad.verdict == "fail"
+
+    wrong = harness.run(bad_test, reference, output_dir=tmp_path / "e")
+    assert wrong.verdict == "error" and f"is for {test.id}" in wrong.errors[0]
 
 
 def test_generate_baseline_writes_proposals(tmp_path):
@@ -304,11 +317,193 @@ def test_generate_baseline_writes_proposals(tmp_path):
     assert proposed["time.denoising_s"]["high"] == pytest.approx(0.42)
 
 
+def test_generate_baseline_proposes_reference_spec(tmp_path):
+    """A reference-based spec with no bounds yet: the run proposes them, and writes the whole spec as a
+    `vs_<name>/` folder that loads back."""
+    pytest.importorskip("torch")
+    test = make_spec(accuracy_mode={"name": "noisy", "noise": 0.01})
+    reference = make_reference(test)
+    result = harness.run(test, reference, rerun_reference=True, generate_baseline=True, output_dir=tmp_path)
+    assert result.verdict == "pass", result.errors
+    folder = tmp_path / harness.PROPOSED_REFERENCE
+    loaded = ReferenceBasedModelPerfSpec.from_json(folder / REFERENCE_CONFIG, test, folder / REFERENCE_PERF_SPEC)
+    assert loaded.reference_model_spec.identity() == reference.reference_model_spec.identity()
+    assert json.loads((folder / REFERENCE_CONFIG).read_text())["machine_spec"] == "cpu"
+    assert loaded.perf_spec["acc.pcc"]["baseline"] > 0.999
+    assert harness.run(test, loaded, output_dir=tmp_path / "again").verdict == "pass"
+
+
+# ----------------------------------------------------------------------------- compare_results()
+
+
+def test_run_then_compare_results(tmp_path):
+    pytest.importorskip("torch")
+    reference = harness.run(make_spec(accuracy_mode={"name": "exact"}), output_dir=tmp_path / "ref")
+    test = harness.run(make_spec(accuracy_mode={"name": "noisy", "noise": 0.01}), output_dir=tmp_path / "test")
+    assert reference.verdict == test.verdict == "pass"
+    assert FakeScaleRunner.runs == 2
+
+    comparison = {"acc.pcc": {"low": 0.999}, "time.speedup": {"low": 0.5}}
+    result = harness.compare_results(tmp_path / "ref", tmp_path / "test", comparison)
+    assert result.verdict == "pass", result.errors
+    assert FakeScaleRunner.runs == 2  # nothing ran again
+    assert result.test_id.endswith("/noisy/cpu/n64") and result.reference_id.endswith("/exact/cpu/n64")
+    assert result.output_dir == tmp_path / "test" / "vs_ref"
+    written = json.loads((tmp_path / "test" / "vs_ref" / "result.json").read_text())
+    by_name = {m["name"]: m for m in written["metrics"]}
+    assert {m["side"] for m in written["metrics"]} == {"comparison"}
+    assert by_name["acc.pcc"]["value"] > 0.999 and by_name["time.speedup"]["value"] == pytest.approx(1.0)
+    assert written["reference_source"]["path"] == str(tmp_path / "ref")
+
+    strict = {"acc.pcc": {"low": 0.9999999}}
+    assert (
+        harness.compare_results(tmp_path / "ref", tmp_path / "test", strict, output_dir=tmp_path / "s").verdict
+        == "fail"
+    )
+    baseline = harness.compare_results(
+        tmp_path / "ref", tmp_path / "test", strict, generate_baseline=True, output_dir=tmp_path / "b"
+    )
+    assert baseline.verdict == "pass"
+    proposed = tmp_path / "b" / harness.PROPOSED_REFERENCE
+    assert "baseline" in json.loads((proposed / REFERENCE_PERF_SPEC).read_text())["acc.pcc"]
+    assert json.loads((proposed / REFERENCE_CONFIG).read_text())["accuracy_mode"] == {"name": "exact"}
+
+
+def test_compare_results_errors(tmp_path):
+    pytest.importorskip("torch")
+    harness.run(make_spec(), output_dir=tmp_path / "a")
+    harness.run(make_spec(input_spec={"case": "n32", "n": 32, "seed": 0}), output_dir=tmp_path / "b")
+    harness.run(make_spec(), output_dir=tmp_path / "unsaved")
+    (tmp_path / "unsaved" / "output.pt").unlink()
+    for name, message in {"b": "input_spec differ", "unsaved": "no output.pt", "missing": "no meta.json"}.items():
+        result = harness.compare_results(tmp_path / "a", tmp_path / name, {}, output_dir=tmp_path / f"vs_{name}")
+        assert result.verdict == "error" and message in result.errors[0], (name, result.errors)
+        assert (tmp_path / f"vs_{name}" / "result.json").is_file()
+
+
+def test_saved_video_is_exact(tmp_path, expect_error):
+    pytest.importorskip("av")
+    from models.tt_dit.perf import cache
+
+    rng = np.random.default_rng(0)
+    clips = [rng.integers(0, 256, size=(5, 32, 48, 3), dtype=np.uint8) for _ in range(2)]  # noise: no codec keeps it
+    output = Output(kind="video", clips=clips, timings={"run": 1.0}, fps=8, seeds=[1, 2])
+    spec = make_spec(output_spec={"kind": "video"})
+    cache.save_output(tmp_path, spec, output, {"commit": "abc"})
+    loaded, meta = cache.load_output(tmp_path)
+    assert meta["id"] == spec.id and meta["commit"] == "abc" and loaded.seeds == [1, 2] and loaded.fps == 8
+    assert all(np.array_equal(a, b) for a, b in zip(loaded.clips, clips))
+    assert (tmp_path / "output_0.mp4").is_file()  # to watch, and for the quality metrics
+
+    image = Output(kind="image", clips=[clips[0][0]], fps=8)
+    cache.save_output(tmp_path / "image", make_spec(output_spec={"kind": "image"}), image, {})
+    assert np.array_equal(cache.load_output(tmp_path / "image")[0].clips[0], clips[0][0])
+
+    (tmp_path / "output_1.mkv").unlink()  # as a cache entry from before exact outputs: an MP4 only
+    with expect_error(cache.OutputNotSaved, "only a lossy MP4"):
+        cache.load_output(tmp_path)
+
+
+def test_bf16_tensor_saved_exactly(tmp_path):
+    torch = pytest.importorskip("torch")
+    from models.tt_dit.perf import cache
+
+    out = torch.randn(4, 33, generator=torch.Generator().manual_seed(0)).to(torch.bfloat16)
+    cache.save_output(tmp_path, make_spec(), Output(kind="tensor", tensor=out), {})
+    loaded = cache.load_output(tmp_path)[0].tensor
+    assert loaded.dtype == torch.bfloat16 and torch.equal(loaded, out)
+    upcast = metrics.tensor_comparison(out.float() * 1.01, out.float())
+    assert metrics.tensor_comparison(out.float() * 1.01, loaded) == pytest.approx(upcast)
+
+
+# ----------------------------------------------------------------------------- steps
+
+
+def test_steps_compose_as_run_does(tmp_path):
+    """run_model, save_run, load_run and score_comparison called by hand, and compare_results on the cached
+    reference, give run()'s comparison."""
+    pytest.importorskip("torch")
+    test = make_spec(accuracy_mode={"name": "noisy", "noise": 0.01})
+    comparison = {"acc.pcc": {"low": 0.999}}
+    reference = make_reference(test, comparison)
+
+    ran = harness.run_model(reference.reference_model_spec)
+    assert ran.spec is reference.reference_model_spec and ran.output.tensor is not None
+    harness.save_run(ran, tmp_path / "ref", {"commit": "abc"})
+    harness.save_run(harness.run_model(test), tmp_path / "test")
+    loaded_reference, meta = harness.load_run(tmp_path / "ref")
+    loaded_test, _ = harness.load_run(tmp_path / "test")
+    assert meta["commit"] == "abc" and loaded_reference.spec.id == reference.reference_model_spec.id
+    loaded = ReferenceBasedModelPerfSpec(loaded_reference.spec, loaded_test.spec, comparison)
+    by_hand = harness.score_comparison(loaded, loaded_reference.output, loaded_test.output)
+    combined = harness.run(test, reference, rerun_reference=True, output_dir=tmp_path / "run")
+    combined_values = {m.name: m.value for m in combined.metrics if m.side == "comparison"}
+    assert by_hand.values == pytest.approx(combined_values)
+    from models.tt_dit.perf import cache
+
+    # The cache entry run() stored is a run directory like any other.
+    separate = harness.compare_results(cache.entry_dir(reference.reference_model_spec), tmp_path / "run", comparison)
+    assert {m.name: m.value for m in separate.metrics} == pytest.approx(combined_values)
+    assert {m.name: m.status for m in by_hand.checked}["acc.pcc"] == "pass"
+
+
+def test_validate_and_get_reference(tmp_path, expect_error):
+    pytest.importorskip("torch")
+    test = make_spec()
+    reference = make_reference(test)
+    harness.validate(test, reference)
+    with expect_error(SpecError, f"is for {test.id}"):
+        harness.validate(make_spec(accuracy_mode={"scale": 3}), reference)
+    with expect_error(SpecError, "accuracy_mode keys"):  # the reference's runner is checked too
+        harness.validate(test, make_reference(test, accuracy_mode={"bogus": 1}))
+    from models.tt_dit.perf import cache
+
+    with expect_error(cache.ReferenceNotCached, "--rerun_reference"):
+        harness.get_reference(reference)
+    _, source = harness.get_reference(reference, rerun=True, commit="abc")
+    assert source["from"] == "run" and source["commit"] == "abc" and FakeScaleRunner.runs == 1
+    _, source = harness.get_reference(reference)
+    assert source["from"] == "cache" and FakeScaleRunner.runs == 1
+
+
+def test_failed_rerun_keeps_cached_reference(monkeypatch, expect_error):
+    pytest.importorskip("torch")
+    from models.tt_dit.perf import cache
+
+    reference = make_reference(make_spec())
+    entry = cache.entry_dir(reference.reference_model_spec)
+    harness.get_reference(reference, rerun=True)
+    before = (entry / "output.pt").read_bytes()
+
+    def broken(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(cache, "save_output", broken)
+    with expect_error(OSError, "disk full"):
+        harness.get_reference(reference, rerun=True)
+    assert (entry / "output.pt").read_bytes() == before
+    assert [p.name for p in entry.parent.iterdir()] == [entry.name]
+
+
+def test_finish_result_verdicts(tmp_path):
+    result = harness.RunResult(verdict="error", test_id="t", output_dir=tmp_path)
+    passed = harness.Scores({"x": 1.0}, bounds.check({"x": 1.0}, {"x": {"low": 0.5}}, side="test"))
+    failed = harness.Scores({"y": 0.0}, bounds.check({"y": 0.0}, {"y": {"low": 0.5}}, side="comparison"))
+    harness.finish_result(result, [passed])
+    assert result.verdict == "pass" and [m.name for m in result.metrics] == ["x"]
+    harness.finish_result(result, [passed, failed])
+    assert result.verdict == "fail"
+    harness.finish_result(result, [harness.Scores({}, passed.checked, pending=["quality.clip"])])
+    assert result.verdict == "pending"
+    harness.finish_result(result, [passed, failed], proposals={"proposed_perf_spec.json": {"x": {"baseline": 1.0}}})
+    assert result.verdict == "pass" and (tmp_path / "proposed_perf_spec.json").is_file()
+
+
 # ----------------------------------------------------------------------------- command line
 
 
 def write_config(path: Path, spec: ReferenceFreeModelPerfSpec) -> Path:
-    path.write_text(json.dumps(spec.to_dict(), default=list))
+    path.write_text(json.dumps(spec.to_config()))
     return path
 
 
@@ -324,6 +519,31 @@ def test_cli_exit_codes(tmp_path, expect_error):
         model_perf.main(["--test_config", str(good), "--reference_config", str(good)])
     with expect_error(SystemExit, "2"):
         model_perf.main(["--test_config", str(good), "--score_run", str(tmp_path)])
+
+
+def test_cli_compare_runs(tmp_path, expect_error):
+    pytest.importorskip("torch")
+    reference = write_config(tmp_path / "ref.json", make_spec(accuracy_mode={"name": "exact"}))
+    test = write_config(tmp_path / "test.json", make_spec())
+    bounds_file = tmp_path / "bounds.json"
+    bounds_file.write_text(json.dumps({"acc.pcc": {"low": 0.999}}))
+    assert model_perf.main(["--test_config", str(reference), "--output_dir", str(tmp_path / "r")]) == 0
+    assert model_perf.main(["--test_config", str(test), "--output_dir", str(tmp_path / "t")]) == 0
+    compare = ["--test_run", str(tmp_path / "t"), "--reference_perf_spec", str(bounds_file)]
+    assert model_perf.main([*compare, "--reference_run", str(tmp_path / "r")]) == 0
+    assert (tmp_path / "t" / "vs_r" / "result.json").is_file()
+    assert model_perf.main([*compare, "--reference_config", str(reference)]) == 2  # not in the cache
+    baseline = ["--test_config", str(test), "--reference_config", str(reference), "--generate_baseline"]
+    assert model_perf.main([*baseline, "--rerun_reference", "--output_dir", str(tmp_path / "g")]) == 0
+    assert (tmp_path / "g" / harness.PROPOSED_REFERENCE / REFERENCE_PERF_SPEC).is_file()
+    for bad in (
+        ["--test_run", str(tmp_path / "t")],
+        [*compare, "--reference_run", str(tmp_path / "r"), "--reference_config", str(reference)],
+        ["--test_config", str(test), "--reference_run", str(tmp_path / "r"), "--reference_perf_spec", str(bounds_file)],
+        ["--test_config", str(test), "--test_run", str(tmp_path / "t")],
+    ):
+        with expect_error(SystemExit, "2"):
+            model_perf.main(bad)
 
 
 # ----------------------------------------------------------------------------- scored metrics
@@ -370,7 +590,7 @@ def video_spec(**changes) -> ReferenceFreeModelPerfSpec:
     data = {
         "model_component": {"name": "video"},
         "input_spec": {"case": "two", "seeds": [0, 1]},
-        "output_spec": {"kind": "video", "save": False, "metrics": ["quality.vbench.*", "quality.clip"]},
+        "output_spec": {"kind": "video", "metrics": ["quality.vbench.*", "quality.clip"]},
         "perf_spec": {"quality.vbench.imaging_quality": {"low": 0.01}, "quality.clip": {"low": 0.0}},
     }
     data.update(changes)
@@ -422,7 +642,7 @@ def test_finish_scoring_fails_on_bound(tmp_path, fake_scorer, monkeypatch):
     assert finished.verdict == "fail" and finished.exit_code == 1
 
 
-def test_video_roundtrip_in_process(tmp_path):
+def test_mp4_encode_decode(tmp_path):
     pytest.importorskip("av")
     from models.tt_dit.perf import video
 

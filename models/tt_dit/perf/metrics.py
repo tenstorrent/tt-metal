@@ -225,8 +225,9 @@ def reference_free(spec: ReferenceFreeModelPerfSpec, output: Output) -> dict[str
     return values
 
 
-def check_requested(spec: ReferenceFreeModelPerfSpec) -> None:
-    """Raise `MetricError` for a requested metric pattern that matches nothing this harness computes."""
+def check_requested(spec: ReferenceFreeModelPerfSpec) -> list[str]:
+    """Raise `MetricError` for a requested metric pattern that matches nothing this harness computes;
+    return the `scored_dimensions` it asks for."""
     requested = list(spec.output_spec.get("metrics", []))
     known = [*REFERENCE_FREE, CLIP]
     unknown = [
@@ -236,7 +237,7 @@ def check_requested(spec: ReferenceFreeModelPerfSpec) -> None:
     ]
     if unknown:
         raise MetricError(f"unknown metrics requested: {unknown}")
-    scored_dimensions(spec)
+    return scored_dimensions(spec)
 
 
 # ----------------------------------------------------------------------------- comparison

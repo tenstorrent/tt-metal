@@ -2,9 +2,13 @@
 
 # SPDX-License-Identifier: Apache-2.0
 
-"""MP4 encode and decode in this process, through PyAV (libx264, yuv420p): no ffmpeg subprocess.
+"""Video encode and decode in this process, through PyAV: no ffmpeg subprocess.
 
-The settings mirror `models.tt_dit.utils.video.export_to_video`, which the Wan2.2 tests use for their
+`write_exact` stores frames losslessly (FFV1 in Matroska), for metrics that compare two outputs and need
+the model's exact frames. `write_video` encodes an MP4 (libx264, yuv420p) for viewing and for the quality
+metrics, which score MP4s as the gate tests do. `read_video` decodes either.
+
+The MP4 settings mirror `models.tt_dit.utils.video.export_to_video`, which the Wan2.2 tests use for their
 VBench clips, so the harness scores clips encoded the same way.
 """
 
@@ -34,6 +38,24 @@ def write_video(clip: np.ndarray, path: Path, fps: int, *, crf: int = GATE_CRF, 
         stream = container.add_stream("libx264", rate=Fraction(fps))
         stream.width, stream.height, stream.pix_fmt = width, height, "yuv420p"
         stream.options = {"crf": str(crf), "preset": preset}
+        for frame in frames:
+            for packet in stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
+                container.mux(packet)
+        for packet in stream.encode():
+            container.mux(packet)
+
+
+def write_exact(clip: np.ndarray, path: Path, fps: int) -> None:
+    """Store uint8 frames of shape (T, H, W, 3) losslessly: `read_video` gives back the same bytes."""
+    import av
+
+    frames = np.asarray(clip)
+    if frames.dtype != np.uint8 or frames.ndim != 4 or frames.shape[-1] != 3:
+        raise ValueError(f"expected uint8 frames of shape (T, H, W, 3), got {frames.dtype} {frames.shape}")
+    _, height, width, _ = frames.shape
+    with av.open(str(path), mode="w", format="matroska") as container:
+        stream = container.add_stream("ffv1", rate=Fraction(fps))
+        stream.width, stream.height, stream.pix_fmt = width, height, "bgr0"  # RGB without chroma subsampling
         for frame in frames:
             for packet in stream.encode(av.VideoFrame.from_ndarray(frame, format="rgb24")):
                 container.mux(packet)
