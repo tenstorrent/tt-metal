@@ -4,7 +4,7 @@
 """Element-wise binary operations."""
 
 from functools import partial
-from typing import TYPE_CHECKING, Optional, Tuple
+from typing import TYPE_CHECKING, Optional, Sequence, Tuple
 
 import torch
 from helpers.format_config import DataFormat
@@ -70,26 +70,38 @@ class EltwiseBinaryGolden(Golden):
             self.blocks.fpu_warn_split_unmodelled(self.op_name)
 
     def build_chain(self, cfg: OpConfig) -> Chain:
-        """Output tile ``t`` folds input tiles from ``t * depth`` into ``Dest(t)``."""
+        """Output tile ``t`` folds input tiles from ``t * depth`` into ``Dest(t)``.
+
+        Output tiles are independent, so each step runs on all of them at
+        once: fold step ``k`` unpacks input tile ``t * depth + k`` of every
+        output tile ``t`` together.
+        """
         depth = cfg.tiles_per_output
         chain = Chain()
-        for out in range(cfg.output_tiles):
+        for group in self.tile_groups(cfg):
+            dests = [Dest(out) for out in group]
             for tile in range(depth):
-                index = out * depth + tile
+                indices = [out * depth + tile for out in group]
                 chain.then(
-                    self.l1_to_srcA(cfg, source=self.source(0, index)),
-                    self.l1_to_srcB(cfg, source=self.source(1, index)),
+                    self.l1_to_srcA(
+                        cfg, source=[self.source(0, index) for index in indices]
+                    ),
+                    self.l1_to_srcB(
+                        cfg, source=[self.source(1, index) for index in indices]
+                    ),
                 )
                 if self.broadcast_type != BroadcastType.None_:
                     chain.then(self.broadcast(cfg, Reg.SRC_B, self.broadcast_type))
-                self._math_steps(chain, cfg, accumulate=tile > 0, dest=Dest(out))
-            chain.then(self.dest_to_l1(cfg, into=Out(out), source=Dest(out)))
+                self._math_steps(chain, cfg, accumulate=tile > 0, dest=dests)
+            chain.then(
+                self.dest_to_l1(cfg, into=[Out(out) for out in group], source=dests)
+            )
         return chain
 
     def _math_steps(
-        self, chain: Chain, cfg: OpConfig, *, accumulate: bool, dest: Dest
+        self, chain: Chain, cfg: OpConfig, *, accumulate: bool, dest: Sequence[Dest]
     ) -> Chain:
-        """Append the maths for one input tile into `dest`."""
+        """Append the maths for one input tile of each output tile into `dest`."""
         if self.models_fidelity(cfg):
             srcA_format, srcB_format = self.src_formats(cfg)
             for phase in self.blocks.fpu_phases(
