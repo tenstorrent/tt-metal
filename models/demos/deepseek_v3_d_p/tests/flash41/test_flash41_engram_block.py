@@ -132,16 +132,23 @@ def _check_packed_projection(device, block, rows, weight, kv):
     # A single BF16 rounding at a large key (67.2514 -> 67.5) can exceed 0.27 times the
     # group RMS. Round the matched oracle too, and bound every frozen token and group.
     rounded = (ttnn.to_torch(packed).float() @ ttnn.to_torch(plain).float()).bfloat16()
+    rounded = rounded.unflatten(-1, (5, block.dim))
     groups = actual.unflatten(-1, (5, block.dim))
     assert_accurate(
-        rounded.unflatten(-1, (5, block.dim)),
+        rounded,
         groups,
         name="Engram projection vs packed",
         pcc_threshold=0.99999,
         nrmse_threshold=0.002,
-        linf_threshold=0.04,
         slice_dim=1,
     )
+    # HiFi2 can cross a BF16 rounding boundary (-9.9375 vs -9.875). Beyond one
+    # ULP the largest residual on layers 1 and 14 is 0.00154 times the group RMS.
+    magnitude = rounded.abs()
+    ulp = torch.nextafter(magnitude, torch.full_like(magnitude, torch.inf)) - magnitude
+    rms = rounded.float().square().mean(dim=(0, 2), keepdim=True).sqrt()
+    assert torch.all((groups.float() - rounded.float()).abs() <= ulp.float() + 0.002 * rms)
+
     expected = kv.unflatten(-1, (5, block.dim))
     assert_accurate(
         expected,
