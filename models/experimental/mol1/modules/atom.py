@@ -564,11 +564,16 @@ class TTAtomAttentionEncoder(Module):
         # ref_mask (1) + ref_element (128) + ref_atom_name_chars (4 * 64) = 385
         self.c_input_feature = 1 + 128 + 4 * 64
 
+        # Match upstream transformer.py:840-857: keep tiny geometry/pair-init projections and
+        # small_mlp (~23 KB total) in FP32 so BF16 InputFeatureEmbedder preserves full coordinate
+        # precision before entering the 3-block AtomTransformer.
+        geom_dtype = ttnn.float32
+
         self.linear_no_bias_ref_pos = MolLinear(
-            3, self.c_atom, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            3, self.c_atom, bias=False, mesh_device=mesh_device, dtype=geom_dtype, high_precision=high_precision
         )
         self.linear_no_bias_ref_charge = MolLinear(
-            1, self.c_atom, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            1, self.c_atom, bias=False, mesh_device=mesh_device, dtype=geom_dtype, high_precision=high_precision
         )
         self.linear_no_bias_f = MolLinear(
             self.c_input_feature,
@@ -579,13 +584,13 @@ class TTAtomAttentionEncoder(Module):
             high_precision=high_precision,
         )
         self.linear_no_bias_d = MolLinear(
-            3, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            3, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=geom_dtype, high_precision=high_precision
         )
         self.linear_no_bias_invd = MolLinear(
-            1, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            1, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=geom_dtype, high_precision=high_precision
         )
         self.linear_no_bias_v = MolLinear(
-            1, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            1, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=geom_dtype, high_precision=high_precision
         )
 
         if self.has_coords:
@@ -617,15 +622,25 @@ class TTAtomAttentionEncoder(Module):
             self.linear_no_bias_r = None
 
         self.linear_no_bias_cl = MolLinear(
-            self.c_atom, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_atom,
+            self.c_atompair,
+            bias=False,
+            mesh_device=mesh_device,
+            dtype=geom_dtype,
+            high_precision=high_precision,
         )
         self.linear_no_bias_cm = MolLinear(
-            self.c_atom, self.c_atompair, bias=False, mesh_device=mesh_device, dtype=dtype, high_precision=high_precision
+            self.c_atom,
+            self.c_atompair,
+            bias=False,
+            mesh_device=mesh_device,
+            dtype=geom_dtype,
+            high_precision=high_precision,
         )
         self.small_mlp = TTAtomSmallMLP(
             c_atompair=self.c_atompair,
             mesh_device=mesh_device,
-            dtype=dtype,
+            dtype=geom_dtype,
             high_precision=high_precision,
         )
         self.atom_transformer = TTAtomTransformer(
@@ -718,20 +733,14 @@ class TTAtomAttentionEncoder(Module):
         n_atom = ref_pos_shape[-2]
 
         # 1. c_l = linear_no_bias_ref_pos(ref_pos) + linear_no_bias_ref_charge(arcsinh(ref_charge))
-        ref_pos_t, owns_rp = _ensure_tile_with_shape_and_dtype(ref_pos, (*batch_shape, n_atom, 3), self.dtype)
+        # Geometry projections run in FP32 (matching upstream precision=torch.float32).
+        ref_pos_t, owns_rp = _ensure_tile_with_shape_and_dtype(ref_pos, (*batch_shape, n_atom, 3), ttnn.float32)
         c_pos = self.linear_no_bias_ref_pos(ref_pos_t)
         if owns_rp:
             safe_deallocate(ref_pos_t, ref_pos)
 
-        ref_charge_t, owns_rc = _ensure_tile_with_shape_and_dtype(ref_charge, (*batch_shape, n_atom, 1), self.dtype)
-        if self.dtype != ttnn.float32:
-            rc_f32 = ttnn.typecast(ref_charge_t, ttnn.float32)
-            asinh_f32 = ttnn.asinh(rc_f32)
-            ttnn.deallocate(rc_f32)
-            charge_asinh = ttnn.typecast(asinh_f32, self.dtype)
-            ttnn.deallocate(asinh_f32)
-        else:
-            charge_asinh = ttnn.asinh(ref_charge_t)
+        ref_charge_t, owns_rc = _ensure_tile_with_shape_and_dtype(ref_charge, (*batch_shape, n_atom, 1), ttnn.float32)
+        charge_asinh = ttnn.asinh(ref_charge_t)
         if owns_rc:
             safe_deallocate(ref_charge_t, ref_charge)
         c_charge = self.linear_no_bias_ref_charge(charge_asinh)
@@ -750,26 +759,47 @@ class TTAtomAttentionEncoder(Module):
             ],
             dtype=self.dtype,
         )
-        c_f = self.linear_no_bias_f(f_cat)
+        if self.dtype != ttnn.float32:
+            c_f = ttnn.matmul(
+                f_cat,
+                self.linear_no_bias_f.weight.data,
+                compute_kernel_config=self._sum_compute_config,
+                dtype=ttnn.float32,
+            )
+        else:
+            c_f = self.linear_no_bias_f(f_cat)
         ttnn.deallocate(f_cat)
 
         c_l_sum = ttnn.add(c_l, c_f)
         ttnn.deallocate(c_l)
         ttnn.deallocate(c_f)
 
-        ref_mask_t, owns_rmask = _ensure_tile_with_shape_and_dtype(ref_mask, (*batch_shape, n_atom, 1), self.dtype)
-        c_l = ttnn.multiply(c_l_sum, ref_mask_t)
+        ref_mask_t, owns_rmask = _ensure_tile_with_shape_and_dtype(ref_mask, (*batch_shape, n_atom, 1), ttnn.float32)
+        c_l_f32 = ttnn.multiply(c_l_sum, ref_mask_t)
         ttnn.deallocate(c_l_sum)
         if owns_rmask:
             safe_deallocate(ref_mask_t, ref_mask)
+        if self.dtype != ttnn.float32:
+            c_l = ttnn.typecast(c_l_f32, self.dtype)
+            ttnn.deallocate(c_l_f32)
+        else:
+            c_l = c_l_f32
 
-        # 3. Pairwise distance & valid mask features
+        # 3. Pairwise distance & valid mask features in FP32
         d_lm_shape = tuple(int(d) for d in d_lm.shape)
         n_trunks = d_lm_shape[-4]
-        d_lm_t, owns_dlm = _ensure_tile_with_shape_and_dtype(d_lm, d_lm_shape, self.dtype)
+        d_lm_t, owns_dlm = _ensure_tile_with_shape_and_dtype(d_lm, d_lm_shape, ttnn.float32)
         v_lm_shape = (*d_lm_shape[:-1], 1)
-        v_lm_t, owns_vlm = _ensure_tile_with_shape_and_dtype(v_lm, v_lm_shape, self.dtype)
-        mask_t, owns_mask = self._resolve_mask_trunked(pad_info, n_atom, mask_trunked_ttnn)
+        v_lm_t, owns_vlm = _ensure_tile_with_shape_and_dtype(v_lm, v_lm_shape, ttnn.float32)
+        mask_raw, owns_mask_raw = self._resolve_mask_trunked(pad_info, n_atom, mask_trunked_ttnn)
+        if mask_raw.dtype != ttnn.float32:
+            mask_t = ttnn.typecast(mask_raw, ttnn.float32)
+            if owns_mask_raw:
+                ttnn.deallocate(mask_raw)
+            owns_mask = True
+        else:
+            mask_t = mask_raw
+            owns_mask = owns_mask_raw
 
         d_proj = self.linear_no_bias_d(d_lm_t)
         dv = ttnn.multiply(d_proj, v_lm_t)
@@ -779,42 +809,21 @@ class TTAtomAttentionEncoder(Module):
         if owns_mask:
             ttnn.deallocate(mask_t)
 
-        # Line 5: invd = 1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True))
-        # Compute in FP32 even in BF16 mode to avoid BF16 squaring/reciprocal truncation bias.
-        if self.dtype != ttnn.float32:
-            d_lm_f32 = ttnn.typecast(d_lm_t, ttnn.float32)
-            if owns_dlm:
-                safe_deallocate(d_lm_t, d_lm)
-            d_sq = ttnn.multiply(d_lm_f32, d_lm_f32)
-            ttnn.deallocate(d_lm_f32)
-            d_sq_sum = ttnn.sum(
-                d_sq,
-                dim=-1,
-                keepdim=True,
-                compute_kernel_config=self._sum_compute_config,
-            )
-            ttnn.deallocate(d_sq)
-            denom = ttnn.add(d_sq_sum, 1.0)
-            ttnn.deallocate(d_sq_sum)
-            invd_f32 = ttnn.reciprocal(denom)
-            ttnn.deallocate(denom)
-            invd = ttnn.typecast(invd_f32, self.dtype)
-            ttnn.deallocate(invd_f32)
-        else:
-            d_sq = ttnn.multiply(d_lm_t, d_lm_t)
-            if owns_dlm:
-                safe_deallocate(d_lm_t, d_lm)
-            d_sq_sum = ttnn.sum(
-                d_sq,
-                dim=-1,
-                keepdim=True,
-                compute_kernel_config=self._sum_compute_config,
-            )
-            ttnn.deallocate(d_sq)
-            denom = ttnn.add(d_sq_sum, 1.0)
-            ttnn.deallocate(d_sq_sum)
-            invd = ttnn.reciprocal(denom)
-            ttnn.deallocate(denom)
+        # Line 5: invd = 1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True)) in FP32
+        d_sq = ttnn.multiply(d_lm_t, d_lm_t)
+        if owns_dlm:
+            safe_deallocate(d_lm_t, d_lm)
+        d_sq_sum = ttnn.sum(
+            d_sq,
+            dim=-1,
+            keepdim=True,
+            compute_kernel_config=self._sum_compute_config,
+        )
+        ttnn.deallocate(d_sq)
+        denom = ttnn.add(d_sq_sum, 1.0)
+        ttnn.deallocate(d_sq_sum)
+        invd = ttnn.reciprocal(denom)
+        ttnn.deallocate(denom)
 
         invd_proj = self.linear_no_bias_invd(invd)
         ttnn.deallocate(invd)
@@ -872,6 +881,11 @@ class TTAtomAttentionEncoder(Module):
                 if owns_fpi:
                     ttnn.deallocate(fpi)
 
+            if z_local.dtype != ttnn.float32:
+                z_local_f32 = ttnn.typecast(z_local, ttnn.float32)
+                ttnn.deallocate(z_local)
+                z_local = z_local_f32
+
             # Match upstream p_lm.unsqueeze(dim=-5) + z_local:
             # p_lm: [*batch_shape, n_trunks, 32, 128, 16] -> [*batch_shape, 1, n_trunks, 32, 128, 16]
             p_shape = tuple(int(d) for d in p_lm.shape)
@@ -890,6 +904,11 @@ class TTAtomAttentionEncoder(Module):
             safe_deallocate(z_local_aligned, z_local, p_lm_out)
             ttnn.deallocate(z_local)
             p_lm = p_lm_out
+
+        if self.dtype != ttnn.float32:
+            p_lm_cast = ttnn.typecast(p_lm, self.dtype)
+            ttnn.deallocate(p_lm)
+            p_lm = p_lm_cast
 
         return p_lm, c_l
 
@@ -1051,23 +1070,34 @@ class TTAtomAttentionEncoder(Module):
             )
 
             # cl_term: linear_no_bias_cl(relu(c_l_q)) reshaped to [*c_lead, n_trunks, n_queries, 1, c_atompair]
+            # Run pair conditioning + small_mlp in FP32 to avoid compounding BF16 rounding before AtomTransformer.
             c_lead = tuple(int(d) for d in c_l.shape)[:-2]
             n_trunks = int(c_l_q.shape[-3])
 
-            cl_relu = ttnn.relu(c_l_q)
+            cl_relu_raw = ttnn.relu(c_l_q)
             safe_deallocate(c_l_q, c_l, q_in)
+            if cl_relu_raw.dtype != ttnn.float32:
+                cl_relu = ttnn.typecast(cl_relu_raw, ttnn.float32)
+                ttnn.deallocate(cl_relu_raw)
+            else:
+                cl_relu = cl_relu_raw
             cl_proj = self.linear_no_bias_cl(cl_relu)
             ttnn.deallocate(cl_relu)
             cl_bcast, _ = _ensure_tile_with_shape_and_dtype(
                 cl_proj,
                 (*c_lead, n_trunks, self.n_queries, 1, self.c_atompair),
-                self.dtype,
+                ttnn.float32,
             )
             safe_deallocate(cl_proj, cl_bcast)
 
             # cm_term: linear_no_bias_cm(relu(c_l_k)) reshaped to [*c_lead, n_trunks, 1, n_keys, c_atompair]
-            cm_relu = ttnn.relu(c_l_k)
+            cm_relu_raw = ttnn.relu(c_l_k)
             safe_deallocate(c_l_k, c_l, q_in)
+            if cm_relu_raw.dtype != ttnn.float32:
+                cm_relu = ttnn.typecast(cm_relu_raw, ttnn.float32)
+                ttnn.deallocate(cm_relu_raw)
+            else:
+                cm_relu = cm_relu_raw
             cm_proj = self.linear_no_bias_cm(cm_relu)
             ttnn.deallocate(cm_relu)
             cm_bcast = ttnn.reshape(cm_proj, (*c_lead, n_trunks, 1, self.n_keys, self.c_atompair))
@@ -1075,6 +1105,12 @@ class TTAtomAttentionEncoder(Module):
             # Ensure p_lm leading batch dims match c_lead if c_lead has broadcast dim > 1 while p_lm has 1
             p_work = p_lm
             owns_p_work = owns_p_lm
+            if p_work.dtype != ttnn.float32:
+                p_f32 = ttnn.typecast(p_work, ttnn.float32)
+                if owns_p_work:
+                    ttnn.deallocate(p_work)
+                p_work = p_f32
+                owns_p_work = True
             p_lead = tuple(int(d) for d in p_work.shape)[:-4]
             if p_lead != c_lead and len(p_lead) == len(c_lead):
                 rep = [
@@ -1098,21 +1134,36 @@ class TTAtomAttentionEncoder(Module):
             safe_deallocate(cm_bcast, cm_proj)
             ttnn.deallocate(cm_proj)
 
-            # 3. Small MLP residual on pair activations
+            # 3. Small MLP residual on pair activations (in FP32)
             mlp_delta = self.small_mlp(p_plus_cm)
-            p_lm_out = ttnn.add(p_plus_cm, mlp_delta)
+            p_lm_f32 = ttnn.add(p_plus_cm, mlp_delta)
             ttnn.deallocate(p_plus_cm)
             ttnn.deallocate(mlp_delta)
+            if self.dtype != ttnn.float32:
+                p_lm_out = ttnn.typecast(p_lm_f32, self.dtype)
+                ttnn.deallocate(p_lm_f32)
+            else:
+                p_lm_out = p_lm_f32
 
             # 4. Cross-attention AtomTransformer
             q_l_out = self.atom_transformer(q_in, c_l, p_lm_out, local_cache=local_cache)
             if owns_q_in:
                 ttnn.deallocate(q_in)
 
-            # 5. Project to c_token with ReLU and mean-aggregate atom -> token
-            # Accumulate scatter_mean in FP32 to avoid BF16 running-sum truncation across 10-24 positive atoms.
-            q_tok = self.linear_no_bias_q(q_l_out, fused_activation=ttnn.UnaryOpType.RELU)
-            q_lead = tuple(int(d) for d in q_tok.shape)[:-2]
+            # 5. Project to c_token with ReLU and mean-aggregate atom -> token in FP32
+            # Avoids BF16 intermediate truncation before ReLU and running-sum truncation in scatter_mean.
+            if self.dtype != ttnn.float32:
+                q_tok_lin = ttnn.matmul(
+                    q_l_out,
+                    self.linear_no_bias_q.weight.data,
+                    compute_kernel_config=self._sum_compute_config,
+                    dtype=ttnn.float32,
+                )
+                q_tok_f32 = ttnn.relu(q_tok_lin)
+                ttnn.deallocate(q_tok_lin)
+            else:
+                q_tok_f32 = self.linear_no_bias_q(q_l_out, fused_activation=ttnn.UnaryOpType.RELU)
+            q_lead = tuple(int(d) for d in q_tok_f32.shape)[:-2]
 
             owns_scatter = False
             s_idx = scatter_idx_ttnn
@@ -1131,11 +1182,6 @@ class TTAtomAttentionEncoder(Module):
                     batch_dims=q_lead,
                 )
                 owns_scatter = True
-
-            owns_q_f32 = q_tok.dtype != ttnn.float32
-            q_tok_f32 = ttnn.typecast(q_tok, ttnn.float32) if owns_q_f32 else q_tok
-            if owns_q_f32:
-                ttnn.deallocate(q_tok)
 
             owns_inv_f32 = inv_cnt.dtype != ttnn.float32
             inv_cnt_f32 = ttnn.typecast(inv_cnt, ttnn.float32) if owns_inv_f32 else inv_cnt
