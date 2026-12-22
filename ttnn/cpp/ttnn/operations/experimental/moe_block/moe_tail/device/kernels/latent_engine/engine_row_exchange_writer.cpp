@@ -288,33 +288,26 @@ struct RowWriter {
             }
             cb_pop_front(CB_MY_SQUARES, 1);
             if (my_column == reduction_column) {
-                wait(counter(word(STEP_SQUARES, step)), expected * (engine_columns - 1));
+                wait(counter(ready), expected * (engine_columns - 1));
                 cb_reserve_back(CB_ROW_SQUARES, engine_columns);
                 cb_push_back(CB_ROW_SQUARES, engine_columns);
-                wait_front(CB_MY_SQUARES, 1);
                 // The second token confirms the reducer packed the sum into its final slot.
-                if constexpr (row_blocks == 1 && panel_columns < engine_columns) {
-                    noc_async_write_multicast(sum, row(sum), fp32_tile_bytes, engine_columns - 1);
-                    // Send readiness after the data on the same multicast VC.
-                    // Exclude the reducer to preserve its arrival count.
-                    noc_semaphore_set_multicast(word(STEP_SHARES, 0), row(ready), engine_columns - 1);
-                    barrier();
-                } else {
-                    for (uint32_t i = 0; i < engine_columns; ++i) {
-                        if (i != my_column) {
-                            noc_async_write(sum, peer(i, sum), fp32_tile_bytes);
-                        }
+                wait_front(CB_MY_SQUARES, 1);
+                // Unicast the sum to leave the multicast VC free for the next step's activations.
+                for (uint32_t column = 0; column < engine_columns; ++column) {
+                    if (column != reduction_column) {
+                        noc_async_write(sum, peer(column, sum), fp32_tile_bytes);
                     }
-                    barrier();
-                    for (uint32_t i = 0; i < engine_columns; ++i) {
-                        if (i != my_column) {
-                            noc_semaphore_inc(peer(i, ready), 1);
-                        }
+                }
+                barrier();
+                for (uint32_t column = 0; column < engine_columns; ++column) {
+                    if (column != reduction_column) {
+                        noc_semaphore_inc(peer(column, ready), 1);
                     }
                 }
                 cb_pop_front(CB_MY_SQUARES, 1);
             } else {
-                wait(counter(word(STEP_SQUARES, step)), expected);
+                wait(counter(ready), expected);
             }
             // The sum also confirms all columns have retired the preceding ring slot.
             if constexpr (!pace_on_publish) {
