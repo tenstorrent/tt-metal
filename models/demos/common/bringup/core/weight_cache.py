@@ -45,6 +45,7 @@ from pathlib import Path
 from models.demos.common.bringup.core import mirror as MR
 
 PUSH_OFF_ENV = "BRINGUP_WEIGHT_CACHE_PUSH"  # F378: "off" = the master is read only (no push, no manifest written there)
+PULL_OFF_ENV = "BRINGUP_WEIGHT_CACHE_PULL"  # F379: "off" = the orchestrator skips its start pull (one runs by hand)
 LOCK = ".weight_cache_push.lock"  # in the local cache (a dot name: never listed, never copied)
 NFS_MBPS = 100  # for the time estimates only
 
@@ -187,6 +188,12 @@ def push(spec, *, echo=print, patterns=None) -> str:
 def push_off() -> bool:
     """F378: BRINGUP_WEIGHT_CACHE_PUSH=off makes the shared master read only for this process and its children."""
     return os.environ.get(PUSH_OFF_ENV, "").strip().lower() == "off"
+
+
+def pull_off() -> bool:
+    """F379: BRINGUP_WEIGHT_CACHE_PULL=off: the orchestrator does not pull at run / resume start (a pull started by
+    hand on a new node is still running; a second rsync of the same files would only double the I/O)."""
+    return os.environ.get(PULL_OFF_ENV, "").strip().lower() == "off"
 
 
 def spawn_push(spec, log: Path) -> int | None:

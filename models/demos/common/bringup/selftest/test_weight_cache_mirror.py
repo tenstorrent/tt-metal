@@ -179,3 +179,17 @@ def test_push_off_keeps_the_master_read_only(wc, tmp_path, monkeypatch):
     assert not shared.exists()
     monkeypatch.delenv(WC.PUSH_OFF_ENV)
     assert WC.push(wc, patterns=PATS).startswith("pushed 3 files")
+
+
+def test_orchestrator_skips_its_start_pull_when_told(wc, monkeypatch):
+    """F379: BRINGUP_WEIGHT_CACHE_PULL=off: sync_weight_cache does not pull (a pull runs by hand)."""
+    from types import SimpleNamespace
+
+    from models.demos.common.bringup import orchestrator as O
+
+    said = []
+    monkeypatch.setattr(WC, "pull", lambda *a, **k: 1 / 0)
+    monkeypatch.setattr(WC, "spawn_push", lambda spec, log: None)
+    monkeypatch.setenv(WC.PULL_OFF_ENV, "off")
+    O.Orchestrator.sync_weight_cache(SimpleNamespace(spec=wc, echo=said.append, run_dir=wc.art), pull=True)
+    assert any("start pull skipped" in m for m in said), said

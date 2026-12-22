@@ -3692,3 +3692,10 @@ The orchestrator pushes newly built weight-cache files to paths.tt_cache_shared 
 and push() writes the master's manifest even with nothing to push. Owner rule on the new node: /data is read only.
 BRINGUP_WEIGHT_CACHE_PUSH=off (in the orchestrator's environment) makes push() and spawn_push() no-ops; pull is
 unchanged. Selftest: test_weight_cache_mirror.test_push_off_keeps_the_master_read_only.
+
+## F379: the orchestrator can skip its start pull while a hand-started pull runs (2026-12-22, DeepSeek-V4.1 new node)
+run / resume pull the weight cache synchronously before any task (F261). On a new node the overseer starts the 571 GB
+pull by hand at once (~2 h); an orchestrator started meanwhile would wait for a second rsync of the same files before
+an op-level task that loads no weights could run. BRINGUP_WEIGHT_CACHE_PULL=off skips the start pull (one line in the
+log); the brief of any task then says to load no model before the hand pull finished. Selftest:
+test_weight_cache_mirror.test_orchestrator_skips_its_start_pull_when_told.

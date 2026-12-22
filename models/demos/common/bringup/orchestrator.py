@@ -2877,7 +2877,11 @@ class Orchestrator:
         try:
             from models.demos.common.bringup.core import weight_cache as WC
 
-            if pull:
+            if pull and WC.pull_off():
+                self.echo(
+                    f"weight cache: start pull skipped ({WC.PULL_OFF_ENV}=off: a pull runs outside the orchestrator)"
+                )
+            elif pull:
                 self.echo(f"weight cache: {WC.pull(self.spec, echo=self.echo)}")
             pid = WC.spawn_push(self.spec, self.run_dir / "weight_cache_push.log")
             if pid:
