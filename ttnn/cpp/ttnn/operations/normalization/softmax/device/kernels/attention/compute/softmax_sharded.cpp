@@ -17,6 +17,7 @@
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/api/convenience.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/unary/math.hpp"
 #include "ttnn/cpp/ttnn/kernel_lib/eltwise/core/optional.hpp"
+#include "ttnn/cpp/ttnn/operations/normalization/softmax/device/kernels/attention/compute/softmax_sfpu_helpers.hpp"
 
 #if defined(ROWS_PER_PASS) && !defined(FUSED_SCALE_MASK) && defined(MASK_PADDED_DATA) && defined(NUMERIC_STABLE)
 #include "api/compute/eltwise_unary/exp.h"
@@ -72,6 +73,71 @@ void sfpu_row_pass(InDFB& dfb_in_obj, OutDFB& dfb_out_obj, std::uint32_t len, Op
         dfb_out_obj.push_back(static_cast<uint16_t>(n));
     }
 }
+
+// exp(x - max) of a row into dfb_out, the max a full broadcast tile if `full` (see apply_col). The row sum
+// e0 + e1 + ... (elementwise, the reduce fold's order) is built in Dest as it goes and carried between groups
+// through dfb_acc, which holds it after; a one-tile row leaves it in dfb_out.
+template <typename InDFB, typename OutDFB, typename MaxDFB, typename AccDFB>
+void exp_sum_row_pass(
+    InDFB& dfb_in_obj, OutDFB& dfb_out_obj, MaxDFB& dfb_max_obj, AccDFB& dfb_acc_obj, std::uint32_t len, bool full) {
+    const std::uint32_t dfb_in = dfb_in_obj.get_id();
+    const std::uint32_t dfb_out = dfb_out_obj.get_id();
+    const std::uint32_t dfb_acc = dfb_acc_obj.get_id();
+    pack_reconfig_data_format(dfb_out);
+    for (std::uint32_t t = 0; t < len; t += aux_dst) {
+        const std::uint32_t n = (t + aux_dst > len) ? (len - t) : aux_dst;
+        tile_regs_acquire();
+        reconfig_data_format_srca(dfb_in);
+        copy_init(dfb_in);
+        for (std::uint32_t i = 0; i < n; ++i) {
+            copy_tile(dfb_in, t + i, i);
+        }
+        copy_to_aux(dfb_max_obj, 0);
+        apply_col<ColOp::Sub>(n, aux_dst, full);
+        exp_sub_max_tile_init();
+        for (std::uint32_t i = 0; i < n; ++i) {
+            exp_sub_max_tile(i);
+        }
+        // aux_dst is free once the max is subtracted: it holds the running sum e0 + e1 + ...; a one-tile row's sum
+        // is e0, the exps tile itself, so it is not packed again.
+        std::uint32_t sum_dst = aux_dst;
+        std::uint32_t next = 0;
+        if (t == 0) {
+            sum_dst = 0;
+            next = 1;
+        } else {
+            dfb_acc_obj.wait_front(1);
+            copy_to_aux(dfb_acc_obj, 0);
+            dfb_acc_obj.pop_front(1);
+        }
+        if (next < n) {
+            add_binary_tile_init();
+            for (std::uint32_t i = next; i < n; ++i) {
+                add_binary_tile(sum_dst, i, aux_dst);
+                sum_dst = aux_dst;
+            }
+        }
+        tile_regs_commit();
+        const bool pack_sum = len > 1;
+        if (pack_sum) {
+            dfb_acc_obj.reserve_back(1);
+        }
+        dfb_out_obj.reserve_back(static_cast<uint16_t>(n));
+        tile_regs_wait();
+        if (pack_sum) {
+            pack_tile(sum_dst, dfb_acc);
+        }
+        for (std::uint32_t i = 0; i < n; ++i) {
+            pack_tile(i, dfb_out);
+        }
+        tile_regs_release();
+        if (pack_sum) {
+            dfb_acc_obj.push_back(1);
+        }
+        dfb_out_obj.push_back(static_cast<uint16_t>(n));
+    }
+}
+
 #endif
 
 template <
@@ -115,7 +181,7 @@ ALWI void calc_numeric_stable(DFB0& dfb_in_obj, DFB1& dfb_max_scaler_obj, DFB2& 
             ckl::input(dfb_in_token, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
             ckl::input(dfb_max_token, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd)>{
             dfb_in_obj, dfb_max_obj},
-        ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>{},
+        ExpSubMax{},
         ckl::PackTile<ckl::output(
             dfb_out_token, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd, ckl::DataFormatReconfig::Disabled)>{
             dfb_out_obj});
@@ -260,7 +326,7 @@ void kernel_main() {
         reconfig_data_format(dfb::in0, dfb::max);
         pack_reconfig_data_format(dfb::exps);
         sub_bcast_cols_init(dfb::in0, dfb::max);
-        exp_tile_init<EXP_APPROX>();
+        exp_sub_max_tile_init();
         dfb_exps_obj.reserve_back(block_w * shk);
         for (std::uint32_t j = 0; j < shk; ++j) {
             for (std::uint32_t b = 0; b < block_w_unpadded; b += sbw) {
@@ -270,7 +336,7 @@ void kernel_main() {
                     sub_tiles_bcast_cols(dfb::in0, dfb::max, j * block_w + b + d, j, d);
                 }
                 for (std::uint32_t d = 0; d < n; ++d) {
-                    exp_tile<EXP_APPROX>(d);
+                    exp_sub_max_tile(d);
                 }
                 tile_regs_commit();
                 tile_regs_wait();
@@ -288,7 +354,7 @@ void kernel_main() {
                 sub_tiles_bcast_cols(dfb::x, dfb::max, j + d, j + d, d);
             }
             for (std::uint32_t d = 0; d < n; ++d) {
-                exp_tile<EXP_APPROX>(d);
+                exp_sub_max_tile(d);
             }
             tile_regs_commit();
             tile_regs_wait();
@@ -362,6 +428,7 @@ void kernel_main() {
     static constexpr auto dfb_src_id = dfb::in0;
     DataflowBuffer& dfb_src_obj = dfb_in0_obj;
 #endif
+    [[maybe_unused]] constexpr bool full = bcast_full_tile(block_w);
     for (std::uint32_t i = 0; i < block_h; i++) {
         dfb_in0_obj.reserve_back(block_w);
         dummy_pack(dfb::in0);
@@ -431,21 +498,34 @@ void kernel_main() {
             compute_kernel_lib::ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT,
             ReduceFp32Mode::Accurate>(
             dfb_src_obj, dfb_max_scaler_obj, dfb_max_obj, compute_kernel_lib::ReduceInputBlockShape::row(block_w));
+        if constexpr (full) {
+            broadcast_col_in_place(dfb_max_obj);
+        }
         dfb_max_obj.wait_front(1);
+#ifdef FP32_SFPU_POST_EXP
+        exp_sum_row_pass(dfb_src_obj, dfb_exps_obj, dfb_max_obj, dfb_recip_sum_exps_obj, block_w, full);
+        dfb_src_obj.pop_front(block_w);
+        dfb_max_obj.pop_front(1);
+        dfb_exps_obj.wait_front(block_w);
+        if constexpr (block_w > 1) {
+            finish_recip_sum(dfb_recip_sum_exps_obj, dfb_recip_sum_exps_obj, full);
+        } else {
+            finish_recip_sum(dfb_exps_obj, dfb_recip_sum_exps_obj, false);
+        }
+#else
         sfpu_row_pass(dfb_src_obj, dfb_exps_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
             copy_to_aux(dfb_max_obj, 0);
-            sfpu_bcast_col_init();
+            apply_col<ColOp::Sub>(n, aux_dst, full);
+            exp_sub_max_tile_init();
             for (std::uint32_t j = 0; j < n; ++j) {
-                sfpu_sub_bcast_col(j, aux_dst);
-            }
-            exp_tile_init<EXP_APPROX>();
-            for (std::uint32_t j = 0; j < n; ++j) {
-                exp_tile<EXP_APPROX>(j);
+                exp_sub_max_tile(j);
             }
         });
         dfb_src_obj.pop_front(block_w);
         dfb_max_obj.pop_front(1);
 #endif
+#endif
+#if !defined(NUMERIC_STABLE) || !defined(FP32_SFPU_POST_EXP)
         compute_kernel_lib::reduce<
             PoolType::SUM,
             ReduceDim::REDUCE_ROW,
@@ -465,14 +545,17 @@ void kernel_main() {
                 recip_tile_init<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>();
                 recip_tile<ReciprocalDestAcc::FP32, ReciprocalApproxMode::Precise>(dst_idx);
             });
+#endif
 #ifdef FP32_SFPU_POST_EXP
+#ifndef NUMERIC_STABLE
+        if constexpr (full) {
+            broadcast_col_in_place(dfb_recip_sum_exps_obj);  // the reduce packs column 0 only
+        }
+#endif
         dfb_recip_sum_exps_obj.wait_front(1);
         sfpu_row_pass(dfb_exps_obj, dfb_out0_obj, block_w, [&](std::uint32_t n, std::uint32_t) {
             copy_to_aux(dfb_recip_sum_exps_obj, 0);
-            sfpu_bcast_col_init();
-            for (std::uint32_t j = 0; j < n; ++j) {
-                sfpu_mul_bcast_col(j, aux_dst);
-            }
+            apply_col<ColOp::Mul>(n, aux_dst, full);
         });
         dfb_exps_obj.pop_front(block_w);
         dfb_recip_sum_exps_obj.pop_front(1);
@@ -626,7 +709,7 @@ void kernel_main() {
                     ckl::input(dfb::in0, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd, ckl::InputTileMapping::Block),
                     ckl::input(dfb::max, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::None)>{
                     dfb_in0_obj, dfb_max_obj},
-                ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>{},
+                ExpSubMax{},
                 ckl::PackTile<ckl::output(dfb::exps, ckl::ReservePolicy::Upfront, ckl::PushPolicy::AtEnd)>{
                     dfb_exps_obj});
         }
@@ -639,7 +722,7 @@ void kernel_main() {
                 ckl::input(dfb::x, ckl::WaitPolicy::None, ckl::PopPolicy::AtEnd),
                 ckl::input(dfb::max, ckl::BroadcastDim::Col, ckl::WaitPolicy::Upfront, ckl::PopPolicy::AtEnd)>{
                 dfb_x_obj, dfb_max_obj},
-            ckl::Exp<static_cast<ckl::Approx>(EXP_APPROX), ckl::Dst::D0>{},
+            ExpSubMax{},
             ckl::PackTile<ckl::output(dfb::exps, ckl::ReservePolicy::PerTile, ckl::PushPolicy::PerTile)>{dfb_exps_obj});
         dfb_exps_obj.wait_front(block_w);
 #elif defined(MASK_PADDED_DATA)
