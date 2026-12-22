@@ -400,6 +400,9 @@ public:
     // (Hal::get_supports_rvv). Applied per kernel at recipe-export time, never to firmware or default
     // kernel builds.
     virtual std::string rvv_compile_flags(const Params& /*params*/) const { return {}; }
+    // Returns the compiler flags of a compile in LLK debug mode (LLK asserts on) on this processor.
+    // Applied to firmware and per kernel at recipe-export time.
+    virtual std::string llk_debug_compile_flags(const Params& /*params*/) const { return {}; }
     // Returns the path to the linker script, relative to the tt-metal root.
     virtual std::string linker_script(const Params& params) const = 0;
     // Returns a string of linker flags to be added to linker command line.
