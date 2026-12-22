@@ -27,19 +27,8 @@ CASES = [
 ]
 
 
-@pytest.fixture
-def load_boolq(monkeypatch):
+@pytest.mark.parametrize("completion, answer, correct", CASES)
+def test_match_yes_no(monkeypatch, completion, answer, correct):
     monkeypatch.syspath_prepend(str(BOOLQ))
-    return import_module
-
-
-@pytest.mark.parametrize("completion, answer, correct", CASES)
-def test_accuracy_example(load_boolq, completion, answer, correct):
-    example = load_boolq("boolq_accuracy_example")
-    assert example.compare_boolq_answers(completion, answer)[0] == correct
-
-
-@pytest.mark.parametrize("completion, answer, correct", CASES)
-def test_training_reward(load_boolq, completion, answer, correct):
-    reward = load_boolq("boolq_training_example").accuracy_reward
-    assert reward([completion], [answer]) == [2.0 if correct else -1.0]
+    match_yes_no = import_module("boolq_utils").match_yes_no
+    assert (match_yes_no(completion) == answer) == correct

@@ -6,9 +6,9 @@
 import argparse
 import logging
 import os
-import re
 from datetime import datetime, timezone
 
+from boolq_utils import match_yes_no
 from datasets import load_dataset
 from transformers import AutoTokenizer
 from ttml.common.config import DeviceConfig, TrainingConfig, get_model_config, load_config
@@ -25,9 +25,7 @@ SYSTEM_PROMPT = (
 
 def accuracy_reward(completions, answer, **kwargs):
     """+2 if the completion begins with the correct Yes/No token, -1 otherwise."""
-    # Compare the whole first word: "not sure" must not count as "no".
-    first_words = (re.match(r"\W*(yes|no)\b", text.lower()) for text in completions)
-    return [2.0 if word is not None and word.group(1) == gt.lower() else -1.0 for word, gt in zip(first_words, answer)]
+    return [2.0 if match_yes_no(text) == gt.lower() else -1.0 for text, gt in zip(completions, answer)]
 
 
 def brevity_reward(completions, **kwargs):
