@@ -9,6 +9,7 @@
 
 #include "ckernel_addrmod.h"
 #include "ckernel_defs.h"
+#include "ckernel_sfpu_int_add_sub_loadmacro.h"
 #include "sfpi.h"
 
 namespace ckernel::sfpu {
@@ -19,6 +20,7 @@ inline void calculate_rsub_int(
     static_assert(
         is_valid_instruction_mode(INSTRUCTION_MODE), "INSTRUCTION_MODE must be one of: INT32_2S_COMP, INT32, UINT16.");
 
+#ifdef DISABLE_SFPLOADMACRO
     // Reverse subtract in 2's complement: out = in1 - in0 (B - A). `b - a` lowers to the same single
     // SFPIADD (2's-complement of A) the raw path used, but leaves the loads/store and dst walk to the
     // compiler. Pick the DataLayout whose load/store format byte matches the original
@@ -37,6 +39,24 @@ inline void calculate_rsub_int(
         sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = b - a;
         sfpi::dst_reg++;
     }
+#else
+    // Reverse subtract in 2's complement: out = in1 - in0 (B - A), with two issued instructions per row
+    // when the output tile is one of the input tiles, three otherwise: the SFPIADD and the store are
+    // scheduled by SFPLOADMACRO, and the last load of the row steps Dest (ADDR_MOD_6). See
+    // ckernel_sfpu_int_add_sub_loadmacro.h. UINT16 loads and stores as UINT16; INT32 and INT32_2S_COMP
+    // (raw int32 on Blackhole) as INT32.
+    constexpr InstrModLoadStore mod0 =
+        (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
+    _int_add_sub_loadmacro_rows_<mod0, ITERATIONS>(dst_index_in1, dst_index_in0, dst_index_out);
+#endif
+}
+
+// Programs the load macros of calculate_rsub_int. Must run before calculate_rsub_int, on the same thread,
+// with no init of another SFPLOADMACRO kernel in between.
+inline void rsub_int_init() {
+#ifndef DISABLE_SFPLOADMACRO
+    _init_int_add_sub_loadmacro_<INT_ADD_SUB_LOADMACRO_SUB>();
+#endif
 }
 
 template <bool APPROXIMATION_MODE, int ITERATIONS>

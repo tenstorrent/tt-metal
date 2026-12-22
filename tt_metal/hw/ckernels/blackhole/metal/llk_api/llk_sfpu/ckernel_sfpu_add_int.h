@@ -10,6 +10,7 @@
 #include "ckernel.h"
 #include "ckernel_addrmod.h"
 #include "ckernel_ops.h"
+#include "ckernel_sfpu_int_add_sub_loadmacro.h"
 #include "sfpi.h"
 
 namespace ckernel {
@@ -54,6 +55,7 @@ inline void _add_int_(
             sfpi::dst_reg++;
         }
     } else {
+#ifdef DISABLE_SFPLOADMACRO
         // Integer add expressed in sfpi. `a + b` lowers to the same single SFPIADD the raw path used,
         // but the loads/store and the dst walk are left to the compiler, dropping the per-iteration
         // bookkeeping. Pick the DataLayout whose load/store format byte matches the original
@@ -73,7 +75,27 @@ inline void _add_int_(
             sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi].mode<layout>() = a + b;
             sfpi::dst_reg++;
         }
+#else
+        // One SFPLOAD and one SFPLOADMACRO per row when the output tile is one of the input tiles, one
+        // more SFPLOADMACRO otherwise: the SFPIADD and the store are scheduled by the macro, and the
+        // last load of the row steps Dest (ADDR_MOD_6). See ckernel_sfpu_int_add_sub_loadmacro.h.
+        // The load/store format is the one the sfpi path used: UINT16 for UINT16, INT32 for INT32 and
+        // INT32_2S_COMP (on Blackhole INT32_2S_COMP loads the same raw bits as INT32).
+        constexpr InstrModLoadStore mod0 =
+            (INSTRUCTION_MODE == InstrModLoadStore::UINT16) ? InstrModLoadStore::UINT16 : InstrModLoadStore::INT32;
+
+        // in1 is the VC operand and in0 the VD operand of the SFPIADD, as in the sfpi path.
+        _int_add_sub_loadmacro_rows_<mod0, ITERATIONS>(dst_index_in1, dst_index_in0, dst_index_out);
+#endif
     }
+}
+
+// Programs the load macros of the two's complement path of _add_int_. Must run before _add_int_, on the
+// same thread, with no init of another SFPLOADMACRO kernel in between.
+inline void _init_add_int_() {
+#ifndef DISABLE_SFPLOADMACRO
+    _init_int_add_sub_loadmacro_<INT_ADD_SUB_LOADMACRO_ADD>();
+#endif
 }
 
 }  // namespace sfpu

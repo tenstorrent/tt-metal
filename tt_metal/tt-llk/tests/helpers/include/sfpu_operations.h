@@ -1827,6 +1827,19 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
         // BinaryOps without a dedicated SfpuType use the baseline binary init
         // (config reg + counter reset).
         SFPU_BINARY_INIT_FN(add1, sfpu_binary_init, (APPROXIMATION_MODE, BINOP));
+#ifdef ARCH_BLACKHOLE
+        // Int32 ADD / SUB run _add_int_ / _sub_int_ (see call_binary_sfpu_operation). Their two's
+        // complement paths run on SFPLOADMACRO on Blackhole: program the load macros, as
+        // add_int_tile_init / sub_int_tile_init do.
+        if constexpr (BINOP == BinaryOp::ADD && MATH_FORMAT == static_cast<std::uint32_t>(DataFormat::Int32))
+        {
+            sfpu::_init_add_int_();
+        }
+        else if constexpr (BINOP == BinaryOp::SUB && MATH_FORMAT == static_cast<std::uint32_t>(DataFormat::Int32))
+        {
+            sfpu::_init_sub_int_();
+        }
+#endif
     }
     else if constexpr (BINOP == BinaryOp::POW)
     {
@@ -2043,11 +2056,16 @@ void call_binary_sfpu_operation_init([[maybe_unused]] std::uint32_t zero_point =
     {
         SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::silu_glu_init);
     }
+    else if constexpr (BINOP == BinaryOp::RSUB_INT32)
+    {
+        // rsub_int_tile_init: the baseline init plus the load macros calculate_rsub_int runs on.
+        SFPU_BINARY_INIT_FN_NO_ARGS(add1, sfpu::rsub_int_init);
+    }
 #endif
     else
     {
         // BinaryOps without a dedicated SfpuType use the baseline binary init.
-        // BITWISE_AND/OR/XOR, RSUB_INT32 and MASK(_POSINF) land here: those kernels need
+        // BITWISE_AND/OR/XOR, RSUB_INT32 (Wormhole) and MASK(_POSINF) land here: those kernels need
         // no per-op init beyond the standard config-reg + counter reset.
         SFPU_BINARY_INIT(add1);
     }

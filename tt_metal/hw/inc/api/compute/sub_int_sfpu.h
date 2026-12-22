@@ -95,8 +95,15 @@ ALWI void rsub_int_tile(uint32_t idst0, uint32_t idst1, uint32_t odst) {
 /**
  * Please refer to documentation for any_init.
  */
+#if defined(ARCH_BLACKHOLE)
+// Program the load macros sub_int_tile / rsub_int_tile run on.
+ALWI void sub_int_tile_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::_init_sub_int_))); }
+
+ALWI void rsub_int_tile_init() { MATH((SFPU_BINARY_INIT_FN_NO_ARGS(unused, sfpu::rsub_int_init))); }
+#else
 ALWI void sub_int_tile_init() { MATH((SFPU_BINARY_INIT(unused))); }
 
 ALWI void rsub_int_tile_init() { MATH((SFPU_BINARY_INIT(unused))); }
+#endif
 
 }  // namespace ckernel
