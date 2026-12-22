@@ -11,6 +11,7 @@ Reference: LTX-2/packages/ltx-pipelines/ + Wan pipeline_wan.py
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import math
@@ -61,6 +62,7 @@ from ...utils.dram_accounting import dram_by_category
 from ...utils.dram_accounting import format_row as format_dram_row
 from ...utils.tracing import StateTensor, live_tracers, release_traced_functions, set_kernel_prewarm_capturing
 from ...utils.video import Audio
+from ..pipeline_api import PipelineAPIMixin
 
 
 def ref_still_encode() -> bool:
@@ -253,7 +255,29 @@ def _parameter_addresses(module) -> tuple[int, ...]:
     return tuple(addresses)
 
 
-class LTXPipeline:
+def takes_on_event(fn):
+    """Let a pipeline call take ``on_event`` (a ``PipelineEventCallback``) as the pipeline's event sink for the call.
+
+    The callback gets ``SectionStart``/``SectionEnd`` around stages and a ``DenoiseStep`` after each denoise
+    step, and may raise to stop the call there (ltx-server's clean stop raises a BaseException). A call
+    without one inherits its caller's, so ``reset_for_shape``/``warm_shapes`` -> ``warmup_buffers`` keeps
+    it. With no callback anywhere the call runs exactly as before: no events, no extra device waits.
+    """
+
+    @functools.wraps(fn)
+    def wrapper(self, *args, on_event=None, **kwargs):
+        if on_event is None:
+            return fn(self, *args, **kwargs)
+        previous, self._on_event = self._on_event, on_event
+        try:
+            return fn(self, *args, **kwargs)
+        finally:
+            self._on_event = previous
+
+    return wrapper
+
+
+class LTXPipeline(PipelineAPIMixin):
     """
     LTX-2 text-to-audio-video generation pipeline.
 
@@ -687,7 +711,16 @@ class LTXPipeline:
         self._shape_suffix = ""
         return released
 
-    def warm_shapes(self, shapes, **warmup_kw) -> dict:
+    # The current call's event sink (see takes_on_event); None: no events.
+    _on_event = None
+
+    def _emit(self, event) -> None:
+        """Hand ``event`` to the current call's ``on_event``, if any. It may raise to stop the call here."""
+        if self._on_event is not None:
+            self._on_event(event)
+
+    @takes_on_event
+    def warm_shapes(self, shapes, *, on_event=None, **warmup_kw) -> dict:
         """Warm several (num_frames, height, width) shapes resident at once, the first one active after.
 
         Each shape gets its own frame-baked upsampler and VAE decoder, stage-transition I/O, CCL buffers
@@ -726,7 +759,17 @@ class LTXPipeline:
         stats["took_s"] = round(clock() - t0, 3)
         return stats
 
-    def reset_for_shape(self, num_frames: int, height: int, width: int, *, warmup: bool = True) -> dict:
+    @takes_on_event
+    def reset_for_shape(
+        self,
+        num_frames: int,
+        height: int,
+        width: int,
+        *,
+        warmup: bool = True,
+        dynamic_load: bool | None = None,
+        on_event=None,
+    ) -> dict:
         """Make the pipeline warm at a new (num_frames, height, width) in-process.
 
         Frees every shape-sized device state: all traces (Gemma's encode trace too: it runs through
@@ -734,7 +777,8 @@ class LTXPipeline:
         the CCL managers' shape-keyed buffers. Keeps the weights, mesh, fabric and global semaphores
         (reset, not recreated). Every trace is released before the warmup captures any, so the trace
         region is one free block again. Returns timings in seconds and the DRAM rows ("released",
-        "warm"; see dram_by_category).
+        "warm"; see dram_by_category). ``dynamic_load`` (None keeps it) also switches the weight policy
+        (see ``set_dynamic_load``) once every trace is released, so the warmup captures under the new one.
         """
         clock = time.monotonic
         t0 = clock()
@@ -751,6 +795,7 @@ class LTXPipeline:
         # I/O or CCL buffer existed; those later took its freed activations, the first gen's encode replay
         # wrote over them and the stage-1 replay hung (task #3986 job 836, 2026-11-14 12:54:03 UTC).
         self.gemma_encoder_pair.forget_trace()
+        switched = dynamic_load is not None and self.set_dynamic_load(dynamic_load)
         if self._traced and not self.dynamic_load and self.DEFERS_ENCODE_TRACE:
             self.gemma_encoder_pair.defer_trace_capture()
         self._t12_io = None
@@ -760,6 +805,9 @@ class LTXPipeline:
         self._vae_decoder_nf = self._upsampler_nf = None
         self._ensure_vae_decoder_frames(num_frames)
         self._ensure_upsampler_frames(num_frames)
+        if switched:
+            # Reload in a fresh build's order, under the new exclusions: the layout a new worker gets.
+            self._prime_caches()
         # A trace still captured here (another store, another object) would bake buffers freed below.
         left = sum(t.trace_captured for t in live_tracers())
         if left:
@@ -770,9 +818,16 @@ class LTXPipeline:
         # seed 1 byte-identical to a cleared run). A caller that renders at a new shape before re-warming is untested.
         released = self.dram_by_category()
         t_release = clock()
-        stats = {"release_s": round(t_release - t0, 3), "traces_released": traces, "ccl_freed": ccl_tensors,
-                 "ccl_freed_bytes": ccl_bytes, "traces_left": left,
-                 "dram_released": released}
+        stats = {
+            "release_s": round(t_release - t0, 3),
+            "traces_released": traces,
+            "ccl_freed": ccl_tensors,
+            "dynamic_load": self.dynamic_load,
+            "dynamic_load_switched": switched,
+            "ccl_freed_bytes": ccl_bytes,
+            "traces_left": left,
+            "dram_released": released,
+        }
         logger.info(format_dram_row("released", released))
         if warmup:
             self.warmup_buffers(num_frames=num_frames, height=height, width=width, capture_all=True)
@@ -781,6 +836,58 @@ class LTXPipeline:
             logger.info(format_dram_row(f"warm {num_frames}x{height}x{width}", stats["dram_warm"]))
         stats["took_s"] = round(clock() - t0, 3)
         return stats
+
+    def set_dynamic_load(self, on: bool) -> bool:
+        """Switch between paging the DiT per request (dynamic_load) and keeping every model resident.
+
+        Returns whether the policy changed. Only valid with every trace released: the weights move.
+        ``reset_for_shape(dynamic_load=...)`` calls it at that point and reloads before the warmup, so
+        the kernels and traces are those a new worker at the target policy builds; the program cache
+        stays. Every evictable module is dropped and its exclusions cleared, then wired again for the
+        new policy (static wires none). The audio decoder is resident under both and stays.
+        """
+        on = bool(on)
+        if on == self.dynamic_load:
+            return False
+        pair = self.gemma_encoder_pair
+        pair_modules = [
+            m
+            for m in (
+                getattr(pair, n, None)
+                for n in ("gemma_encoder", "feature_extractor", "video_connector", "audio_connector")
+            )
+            if m is not None
+        ]
+        modules = [s.model for s in self.transformer_states] + pair_modules
+        modules += [
+            m
+            for m in (
+                self.vae_decoder,
+                self.vae_encoder,
+                self.vae_ref_encoder_s1,
+                self.vae_ref_encoder_full,
+                self.upsampler,
+            )
+            if m is not None
+        ]
+        for m in modules:
+            if m.is_loaded():
+                m.deallocate_weights()
+            m.coresident_exclusions = None
+            m._coresident_peers = []
+        self.transformer = None
+        self.dynamic_load = on
+        pair.dynamic_load = on
+        pair._encoder_trace = not on
+        self._trace_euler_tail = os.environ.get("LTX_EULER_TAIL_TRACE", "0") == "1" and not on
+        self._device_prompt_handoff = os.environ.get("LTX_DEVICE_PROMPT_HANDOFF", "0") == "1" and not on
+        self._dit_weight_addresses.clear()
+        self._register_coresident_exclusions()
+        # The pair wires a module's exclusions at its first build; these are built already.
+        for m in pair_modules:
+            pair._register_exclusions(m)
+        logger.info(f"weight policy switched in process: dynamic_load={on}")
+        return True
 
     def release_audio_submesh(self) -> None:
         """Release audio tensors and leave the shared queues safe for mesh teardown.
@@ -1578,6 +1685,13 @@ class LTXPipeline:
             torch.save(results, cache_path)
             logger.info(f"Cached device embeddings to {cache_path}")
         return results
+
+    def _prepare_gemma(self) -> None:
+        """Make the Gemma encoder, feature extractor and connectors resident.
+
+        ltx-rt loads through the pair's own ``ensure_loaded`` (coresident exclusions + encode-trace
+        ordering), not main's ``Residency``; this name is kept for main's callers."""
+        self.gemma_encoder_pair.ensure_loaded()
 
     def _prepare_vae(self) -> None:
         """Push VAE decoder weights onto the mesh. Module was constructed in

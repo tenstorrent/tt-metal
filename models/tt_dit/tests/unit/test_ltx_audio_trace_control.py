@@ -119,7 +119,7 @@ def fixture(*, traced=True, independent=True, env=None):
     # Load the real decorator and Tracer, without native or torch imports.
     tracing = definitions(
         ROOT / "utils/tracing.py",
-        {"Tracer", "traced_function", "_verify_value", "_tree_map", "_clone_tensor", "_is_tracer_valid_value"},
+        {"Tracer", "traced_function", "_verify_value", "_tree_map", "_clone_tensor", "_force_copy_compile", "_is_tracer_valid_value"},
         dict(
             ttnn=native,
             overload=overload,
@@ -127,6 +127,7 @@ def fixture(*, traced=True, independent=True, env=None):
             functools=functools,
             inspect=inspect,
             weakref=weakref,
+            _live=weakref.WeakSet(),
             _TRACED_WRAPPERS=weakref.WeakSet(),
             _kernel_prewarm_capturing=False,
             trace_store=SimpleNamespace(enabled=lambda: False),
@@ -384,6 +385,24 @@ class AudioTraceControlTest(unittest.TestCase):
         decode(a, Tensor(3))
         self.assertEqual(a.mel_decoder.eager_calls, 2)
         self.assertEqual(a.trace_status()["stages"]["mel"]["captures"], 2)
+
+    def test_release_traces_with_the_production_mel_decoder_release(self):
+        # The fake leaves define release_trace themselves; the adapter's release must also work with the real
+        # MelDecoder's, which a shape change (pipeline reset_for_shape) calls on every resident decoder.
+        a, native, _, tracing = fixture()
+        release = definitions(ROOT / "utils/tracing.py", {"release_traced_functions"}, tracing)
+        type(a.mel_decoder).release_trace = definitions(
+            ROOT / "models/audio_vae/mel_decoder_ltx.py",
+            {"release_trace"},
+            {"release_traced_functions": release["release_traced_functions"]},
+            class_name="MelDecoder",
+        )["release_trace"]
+        decode(a, Tensor(5))
+        a.release_traces()
+        a.release_traces()
+        self.assertEqual(native.traces, {})
+        self.assertEqual(decode(a, Tensor(3)).value, 6)
+        self.assertEqual(a.trace_status()["stages"]["mel"]["captured"], 1)  # captured afresh after the release
 
     def test_shape_dtype_and_mode_changes_require_release(self):
         for change in ("shape", "dtype", "chain", "disable"):

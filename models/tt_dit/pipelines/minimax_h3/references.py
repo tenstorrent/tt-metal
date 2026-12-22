@@ -40,6 +40,7 @@ module is host-testable and the device VAEs plug straight in.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Callable, Sequence
 
@@ -53,10 +54,12 @@ from .packing import (
     MINIMAX_H3_FPS,
     MINIMAX_H3_MAX_DURATION,
     MINIMAX_H3_MIN_DURATION,
+    prepare_keyframe_image,
 )
 from .packing_ref2va import (
     MiniMaxH3PreparedReference,
     MiniMaxH3Reference,
+    check_reference_aspect_ratio,
     check_reference_kinds,
     prepare_reference_frames,
     prepare_reference_image,
@@ -139,9 +142,14 @@ def prepare_references(
     num_frames = resolve_num_frames(references, num_frames, audio_sampling_rate)
 
     prepared = [
-        MiniMaxH3PreparedReference(kind=reference_kind(index, entry), has_audio=entry.has_audio)
+        MiniMaxH3PreparedReference(kind=reference_kind(index, entry), has_audio=entry.has_audio, anchor=entry.anchor)
         for index, entry in enumerate(references)
     ]
+    anchors = [reference.anchor for reference in prepared if reference.anchor is not None]
+    if len(set(anchors)) != len(anchors):
+        raise ValueError(f"a request takes one reference picture per anchor, got {anchors}")
+    if anchors and (target_height is None or target_width is None):
+        raise ValueError("an anchored reference picture needs the target size")
     for reference, entry in zip(prepared, references):
         if reference.kind == "image":
             image = entry.image
@@ -151,6 +159,11 @@ def prepare_references(
             # rotation in EXIF and would condition sideways, and a palette or RGBA
             # PNG would reach the channel permute with the wrong channel count.
             image = ImageOps.exif_transpose(image).convert("RGB")
+            if reference.anchor is not None:
+                # The clip's own first or last frame: onto the target canvas, as an fl2va keyframe.
+                check_reference_aspect_ratio("an anchored reference picture", *image.size)
+                reference.image = prepare_keyframe_image(image, target_height, target_width, stretch=False)
+                continue
             height, width = resolve_reference_image_size(
                 *image.size,
                 mode=reference_resize_mode,
@@ -174,6 +187,8 @@ def prepare_references(
                 audio_sampling_rate,
                 max_duration=num_frames / MINIMAX_H3_FPS,
             )
+    # Anchored pictures go last, so they are numbered after the caller's own pictures.
+    prepared.sort(key=lambda reference: reference.anchor is not None)
     return prepared, num_frames
 
 
@@ -198,7 +213,9 @@ def raw_reference_pixels(frames: np.ndarray, device: torch.device | str | None =
 def pad_waveform_to_max_duration(waveform: torch.Tensor) -> torch.Tensor:
     """Right-pad a waveform with zeros to the one fixed encode length, 604 hops.
 
-    The encoder is right-pad invariant, so trimming the pad latents afterwards recovers the unpadded answer.
+    The pad is not free: the encoder's convs read it as sound, not as their own padding at the waveform's end, so
+    the last rows kept after the trim differ from an encode at the waveform's own length (15 of 255 on a 6.375 s
+    voice). :func:`pad_waveform_to_hop` is the encode the audio VAE's own `encode` does.
     """
     samples = waveform.shape[-1]
     target = MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP
@@ -206,10 +223,28 @@ def pad_waveform_to_max_duration(waveform: torch.Tensor) -> torch.Tensor:
     return torch.nn.functional.pad(waveform, (0, target - samples))
 
 
+def pad_waveform_to_hop(waveform: torch.Tensor) -> torch.Tensor:
+    """Right-pad a waveform with zeros to a whole hop, as the audio VAE's own `encode` does."""
+    samples = waveform.shape[-1]
+    target = MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP
+    assert 0 < samples <= target, f"a reference soundtrack has {samples} samples: 1 to {target} are encoded"
+    return torch.nn.functional.pad(waveform, (0, -samples % MINIMAX_H3_AUDIO_HOP))
+
+
+# How many encoded pictures and soundtracks `encode_references` keeps for a caller: a request carries at most 12.
+MINIMAX_H3_REFERENCE_ROWS_KEPT = 32
+
+
+def reference_media_key(media) -> tuple:
+    """What the encode reads of a prepared picture or waveform: its shape, its type and its bytes."""
+    array = np.ascontiguousarray(media.numpy() if isinstance(media, torch.Tensor) else media)
+    return (array.shape, array.dtype.str, hashlib.sha256(array).hexdigest())
+
+
 def encode_references(
     references: Sequence[MiniMaxH3PreparedReference],
     *,
-    encode_clip: Callable[[torch.Tensor], torch.Tensor],
+    encode_clip: Callable[[torch.Tensor], torch.Tensor] | None,
     encode_video: Callable[[torch.Tensor], torch.Tensor],
     encode_audio: Callable[[torch.Tensor], torch.Tensor],
     latents_mean: Sequence[float],
@@ -220,6 +255,9 @@ def encode_references(
     audio_latent_channels: int = 32,
     device: torch.device | str | None = None,
     raw_pixels: bool = False,
+    encode_clips: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]] | None = None,
+    kept: dict | None = None,
+    audio_pad_to_max_duration: bool = True,
 ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
     """Encode the references into packed condition rows, resolving their geometry.
 
@@ -235,6 +273,19 @@ def encode_references(
             entry point, not the same one with a bigger T.
         encode_audio: ``(2, 1, samples)`` to the posterior **mean** ``(2, C, T)``.
         audio_latent_channels: width of an audio row, 32 for the released checkpoint.
+        encode_clips: takes the place of ``encode_clip`` for an encoder that does several pictures in
+            one call, as in :func:`conditioning.encode_keyframes`. The rows are the same.
+        kept: the caller's own dict, for one set of encoders. It holds the rows of the last
+            ``MINIMAX_H3_REFERENCE_ROWS_KEPT`` pictures and soundtracks encoded, by
+            :func:`reference_media_key`, and one found there is not encoded again: the posterior draw
+            has its own seed and the request's noise comes after this, so a reference's rows are the
+            same in every request. A reference video's frames are always encoded.
+        audio_pad_to_max_duration: whether a soundtrack goes to ``encode_audio`` zero-padded to the fixed 604 hops
+            (:func:`pad_waveform_to_max_duration`) or at its own length (:func:`pad_waveform_to_hop`). The rows
+            kept are those of its own length either way; their last ones differ, and so does their ``kept`` key.
+
+    A picture that repeats in the request is encoded once, and the pictures to encode go to the
+    encoder together.
 
     Returns ``(video_rows, audio_rows)``, both float32 on CPU and both ``None`` when
     the references carry no rows of that modality. Video rows are still **clean** --
@@ -245,37 +296,55 @@ def encode_references(
     audio_rows: list[torch.Tensor] = []
     audio_mean = torch.tensor(tuple(audio_latents_mean), dtype=torch.float32).view(1, 1, -1)
     audio_std = torch.tensor(tuple(audio_latents_std), dtype=torch.float32).view(1, 1, -1)
+    to_pixels = raw_reference_pixels if raw_pixels else normalize_reference_pixels
+    kept = {} if kept is None else kept
 
-    for reference in references:
+    def visual(moments: torch.Tensor) -> tuple[torch.Tensor, tuple[int, ...]]:
+        latents = sample_posterior(moments)
+        # fp16 round trip and normalization, shared with the fl2va keyframe path.
+        return keyframe_condition_rows(latents, latents_mean, latents_std, patch_size), tuple(latents.shape[2:])
+
+    def recent(key: tuple):
+        # Most recent last: the oldest goes first.
+        kept[key] = kept.pop(key)
+        return kept[key]
+
+    picture_keys = [reference_media_key(r.image) if r.kind == "image" else None for r in references]
+    new = {key: r.image for key, r in zip(picture_keys, references) if key is not None and key not in kept}
+    if new:
+        # A single frame takes the spatial encoder alone.
+        pixels = [to_pixels(np.asarray(image)[None], device=device) for image in new.values()]
+        moments = encode_clips(pixels) if encode_clips is not None else [encode_clip(p) for p in pixels]
+        kept.update(zip(new, map(visual, moments)))
+
+    for reference, picture_key in zip(references, picture_keys):
         if reference.kind != "audio":
-            if reference.kind == "image":
-                frames = np.asarray(reference.image)[None]
+            if picture_key is not None:
+                rows, shape = recent(picture_key)
             else:
-                # Snapped DOWN to a 17n + 5 the VAE encodes without padding.
+                # Snapped DOWN to a 17n + 5 the VAE encodes without padding; the temporal chunking
+                # turns those into 5n + 2 latent frames.
                 frames = reference.frames[: trim_reference_num_frames(reference.frames.shape[0])]
-            to_pixels = raw_reference_pixels if raw_pixels else normalize_reference_pixels
-            pixels = to_pixels(frames, device=device)
-            # A single frame takes the spatial encoder alone; a video takes the temporal
-            # chunking that turns 17n + 5 frames into 5n + 2 latent frames.
-            moments = encode_clip(pixels) if reference.kind == "image" else encode_video(pixels)
-            latents = sample_posterior(moments)
-            reference.num_latent_frames = latents.shape[2]
-            reference.latent_height, reference.latent_width = latents.shape[3], latents.shape[4]
-            # fp16 round trip and normalization, shared with the fl2va keyframe path.
-            video_rows.append(keyframe_condition_rows(latents, latents_mean, latents_std, patch_size))
+                rows, shape = visual(encode_video(to_pixels(frames, device=device)))
+            reference.num_latent_frames, reference.latent_height, reference.latent_width = shape
+            video_rows.append(rows)
 
         if reference.has_audio:
-            waveform = reference.waveform.to(device) if device else reference.waveform
-            num_latents = math.ceil(waveform.shape[-1] / MINIMAX_H3_AUDIO_HOP)
-            waveform = pad_waveform_to_max_duration(waveform)
-            # The audio VAE is mono; the two stereo channels are two batch items.
-            latents = encode_audio(waveform[:, None]).float().cpu().transpose(1, 2)  # (2, T, C)
-            latents = latents[:, :num_latents]
-            reference.num_audio_latents = num_latents
-            normalized = (latents - audio_mean) / audio_std
-            # Channel-major rows: the whole left channel, then the whole right one.
-            audio_rows.append(normalized.reshape(-1, audio_latent_channels))
+            key = ("audio", audio_pad_to_max_duration, reference_media_key(reference.waveform))
+            if key not in kept:
+                waveform = reference.waveform.to(device) if device else reference.waveform
+                num_latents = math.ceil(waveform.shape[-1] / MINIMAX_H3_AUDIO_HOP)
+                pad = pad_waveform_to_max_duration if audio_pad_to_max_duration else pad_waveform_to_hop
+                # The audio VAE is mono; the two stereo channels are two batch items.
+                latents = encode_audio(pad(waveform)[:, None]).float().cpu().transpose(1, 2)  # (2, T, C)
+                normalized = (latents[:, :num_latents] - audio_mean) / audio_std
+                # Channel-major rows: the whole left channel, then the whole right one.
+                kept[key] = normalized.reshape(-1, audio_latent_channels), num_latents
+            rows, reference.num_audio_latents = recent(key)
+            audio_rows.append(rows)
 
+    while len(kept) > MINIMAX_H3_REFERENCE_ROWS_KEPT:
+        del kept[next(iter(kept))]
     return (
         torch.cat(video_rows) if video_rows else None,
         torch.cat(audio_rows) if audio_rows else None,

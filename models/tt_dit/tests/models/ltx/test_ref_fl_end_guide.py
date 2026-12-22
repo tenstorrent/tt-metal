@@ -128,3 +128,37 @@ def test_softpin_without_a_last_frame_cond_changes_nothing():
     mask0, pins0 = mask.clone(), pins.clone()
     assert ns["apply_ref_fl_end_softpin"](clean, mask, pins, conds, T, HW, 0.8) is None
     assert torch.equal(mask, mask0) and torch.equal(pins, pins0)
+
+
+def _build_kf(ns, conds, strengths):
+    """A keyframe gen under the append-token tail pad (task #10846): T latent frames, the last keyframe at T - 2."""
+    clean, mask, pin_rows, anchors, n = ns["build_conditioning_tensors"](conds, T, H, W, C, append_interior=True)
+    before = (clean.clone(), mask.clone(), pin_rows.clone())
+    guide = ns["apply_ref_fl_end_guide"](clean, mask, pin_rows, conds, T, HW, strengths, T - 2)
+    return before, clean, mask, pin_rows, guide
+
+
+def test_keyframe_guide_aims_at_the_tail_padded_last_keyframe():
+    ns = _ns()
+    conds = _conds(0, T - 2)
+    (clean0, mask0, pins0), clean, mask, pins, guide = _build_kf(ns, conds, (0.5, 0.25))
+    assert torch.equal(pins, pins0)
+    want = torch.zeros(pins.shape[0], dtype=torch.bool)
+    want[(T - 4) * HW : (T - 2) * HW] = True  # the two frames before the keyframe; its own frame and the pad stay free
+    assert torch.equal(guide, want)
+    assert torch.allclose(mask[0, (T - 3) * HW : (T - 2) * HW], torch.full((HW, 1), 0.5))
+    assert torch.allclose(mask[0, (T - 4) * HW : (T - 3) * HW], torch.full((HW, 1), 0.75))
+    assert torch.equal(clean[0, (T - 4) * HW : (T - 2) * HW], torch.full((2 * HW, C), float(T - 1)))
+    rest = ~guide  # anchor block, frame 0, the keyframe's grid frame and the pad frame unchanged
+    assert torch.equal(mask[:, rest], mask0[:, rest]) and torch.equal(clean[:, rest], clean0[:, rest])
+    # the default ``last`` (the padded end, no cond there) finds nothing to aim at
+    clean, mask, pins, _, _ = ns["build_conditioning_tensors"](conds, T, H, W, C, append_interior=True)
+    assert ns["apply_ref_fl_end_guide"](clean, mask, pins, conds, T, HW, (0.5, 0.25)) is None
+
+
+def test_keyframe_guide_stops_at_an_interior_keyframe():
+    ns = _ns()
+    _, _, _, _, guide = _build_kf(ns, _conds(0, T - 4, T - 2), (1.0, 0.75, 0.5))
+    want = torch.zeros(guide.shape[0], dtype=torch.bool)
+    want[(T - 3) * HW : (T - 2) * HW] = True  # only the frame between the two keyframes
+    assert torch.equal(guide, want)

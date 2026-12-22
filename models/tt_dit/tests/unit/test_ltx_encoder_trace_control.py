@@ -155,7 +155,10 @@ class EncoderTraceTests(unittest.TestCase):
     def test_pipeline_captures_encoder_after_dit_and_gemma(self):
         self.prepare_two()
         capture = methods(
-            PIPE, "LTXDistilledPipeline", ["_capture_warmup_traces"], dict(os=os, time=time, logger=Mock())
+            PIPE,
+            "LTXDistilledPipeline",
+            ["_capture_warmup_traces"],
+            dict(os=os, time=time, logger=Mock(), SectionStart=lambda name: ("section", name)),
         )["_capture_warmup_traces"]
         pipe = SimpleNamespace(
             _warmup_capture_pending=[
@@ -170,6 +173,7 @@ class EncoderTraceTests(unittest.TestCase):
                 )
             ],
             _device_resident=lambda _: False,
+            _emit=lambda event: None,
             _capture_warmup_family=lambda *a, **kw: self.events.append(("dit",)),
             gemma_encoder_pair=SimpleNamespace(
                 open_trace_gate=lambda: None, capture_trace=lambda: self.events.append(("gemma",))
@@ -215,7 +219,7 @@ class EncoderLifecycleTests(unittest.TestCase):
         self.live = {}
         self.active = None
         self.serial = 0
-        native = SimpleNamespace(Tensor=torch.Tensor, clone=lambda x: x.clone())
+        native = SimpleNamespace(Tensor=torch.Tensor, clone=lambda x: x.clone(), copy=lambda src, dst: None)
 
         def begin(*args, **kwargs):
             self.serial += 1
@@ -229,10 +233,11 @@ class EncoderLifecycleTests(unittest.TestCase):
         native.execute_trace = lambda dev, tid, **kw: [op() for op in self.live[tid]]
         ns = definitions(
             ROOT / "utils/tracing.py",
-            {"Tracer", "_tree_map", "_verify_value", "_clone_tensor"},
+            {"Tracer", "_tree_map", "_verify_value", "_clone_tensor", "_force_copy_compile"},
             dict(
                 ttnn=native,
                 weakref=weakref,
+                _live=weakref.WeakSet(),
                 overload=overload,
                 logger=Mock(),
                 _kernel_prewarm_capturing=False,

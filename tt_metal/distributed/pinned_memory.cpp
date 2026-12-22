@@ -14,11 +14,11 @@
 #include <unistd.h>
 
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/mesh_device.hpp>
-#include <tt-metalium/mesh_event.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
+#include <tt-metalium/execution/mesh_event.hpp>
 #include "mesh_event_impl.hpp"
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include "impl/context/metal_env_impl.hpp"
 #include <tt-umd/chip_helpers/sysmem_buffer.hpp>
 #include "impl/dispatch/system_memory_manager.hpp"
@@ -349,7 +349,11 @@ bool PinnedMemoryImpl::lock_may_block() const { return !barrier_events_.empty();
 void PinnedMemoryImpl::drain_barrier_events() {
     while (!barrier_events_.empty()) {
         auto& event = barrier_events_.front();
-        distributed::EventSynchronize(event);
+        // A mesh that was closed has no queue to sync on (mesh_command_queue() would TT_FATAL, and from the
+        // destructor that is std::terminate); its queues waited for all their work as they were torn down.
+        if (event.device()->impl().has_mesh_command_queue(event.impl().mesh_cq_id())) {
+            distributed::EventSynchronize(event);
+        }
         barrier_events_.pop_front();
     }
 }

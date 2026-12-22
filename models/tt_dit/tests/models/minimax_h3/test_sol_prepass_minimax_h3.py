@@ -30,6 +30,7 @@ from ....models.transformers.minimax_h3.sol_prepass import (
     VAR_EPS,
     SolGeometry,
     SolPrepass,
+    SolRouteConstants,
     _f32_bits,
     build_constants,
 )
@@ -108,6 +109,14 @@ def _to_host(mesh_device, sp_axis, tp_axis, t):
     )
 
 
+def _prepare(pre, geo, sink_tokens, scale):
+    """Bind `pre` to this request's route constants as the transformer does: one set per padded length, moved in
+    place."""
+    constants = pre._state["constants"] if pre._state else SolRouteConstants(pre.mesh_device, pre.sp_axis, geo)
+    constants.set(geo, sink_tokens)
+    pre.prepare(geo, scale, constants)
+
+
 def _check(
     mesh_device,
     sp_axis,
@@ -123,6 +132,7 @@ def _check(
     route_unit="auto",
     q_dtype=ttnn.bfloat16,
     kv_dtype=ttnn.bfloat16,
+    pre=None,
 ):
     S = geo.shards
     q, k, v = _quantize(q, q_dtype), _quantize(k, kv_dtype), _quantize(v, kv_dtype)
@@ -134,8 +144,11 @@ def _check(
 
     tq = _upload(mesh_device, sp_axis, q, q_dtype)
     tk, tv = (_upload(mesh_device, sp_axis, x, kv_dtype) for x in (k, v))
-    pre = SolPrepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=tau, route_unit=route_unit)
-    pre.prepare(geo, sink_tokens, scale)
+    if pre is None:
+        pre = SolPrepass(
+            mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=tau, route_unit=route_unit
+        )
+    _prepare(pre, geo, sink_tokens, scale)
 
     # ---- full pre-pass (both programs are built and launched before any check, so a compile problem shows first)
     out = pre(tq, tk, tv, scale=scale, report_density=True)
@@ -229,6 +242,37 @@ def test_sol_prepass(
 
 
 @GALAXY_RING
+def test_sol_prepass_new_length_in_place(mesh_device, sp_axis, tp_axis, num_links, topology, is_fsdp, reset_seeds):
+    """One pre-pass moved to other packed lengths and sinks inside its padded length: each request gets its own
+    mask from the same constant buffers and the same two programs (what a captured trace holds)."""
+    S = tuple(mesh_device.shape)[sp_axis]
+    q, k, v = _structured_qkv(S, 1184)
+    ccl_manager = CCLManager(mesh_device=mesh_device, num_links=num_links, topology=topology)
+    pre = SolPrepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=1.0)
+    held = None
+    for logical_n, sink_tokens in ((9000, 300), (7000, 700), (9472, 0), (9000, 300)):
+        geo = SolGeometry(shards=S, rows=1184, logical_n=logical_n)
+        r = _check(
+            mesh_device,
+            sp_axis,
+            tp_axis,
+            ccl_manager,
+            geo=geo,
+            tau=1.0,
+            sink_tokens=sink_tokens,
+            q=q,
+            k=k,
+            v=v,
+            pre=pre,
+        )
+        assert r["agree_real"] >= 0.985, (logical_n, sink_tokens, r)
+        state = pre._state
+        now = [state[name] for name in ("const_or", "valid_blocks", "geo", "pool_prog", "route_prog")]
+        assert held is None or all(a is b for a, b in zip(held, now)), (logical_n, sink_tokens)
+        held = now
+
+
+@GALAXY_RING
 @pytest.mark.parametrize(
     ("q_dtype", "kv_dtype"),
     [(ttnn.bfloat8_b, ttnn.bfloat8_b), (ttnn.bfloat16, ttnn.bfloat8_b)],
@@ -313,7 +357,7 @@ def test_sol_prepass_bench(mesh_device, sp_axis, tp_axis, num_links, topology, i
     tq, tk, tv = (_upload(mesh_device, sp_axis, x) for x in (q, k, v))
     reps = int(os.environ.get("SOL_FUSED_REPS", "5"))
     pre = SolPrepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=1.0)
-    pre.prepare(geo, sink_tokens, scale)
+    _prepare(pre, geo, sink_tokens, scale)
     times = []
     for i in range(reps + 1):
         ttnn.synchronize_device(mesh_device)
@@ -507,7 +551,7 @@ def test_sol_prepass_tau_scan(mesh_device, sp_axis, tp_axis, num_links, topology
     logger.info("reference density vs tau: " + ", ".join(f"{t}:{d:.3f}" for t, d in ref_dens.items()))
     for tau in [0.0, 0.5, 1.0, 2.0, 4.0]:
         pre = SolPrepass(mesh_device=mesh_device, ccl_manager=ccl_manager, sp_axis=sp_axis, tau=tau)
-        pre.prepare(geo, 300, scale)
+        _prepare(pre, geo, 300, scale)
         out = pre(tq, tk, tv, scale=scale, report_density=False)
         ttnn.synchronize_device(mesh_device)
         dev = _to_host(mesh_device, sp_axis, tp_axis, out["block_mask"])[:, :H].float()[:, :, : geo.nb][..., cols]

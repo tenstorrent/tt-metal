@@ -86,13 +86,14 @@ def keyframe_condition_rows(
 
 def encode_keyframes(
     images: Sequence,
-    encode_clip: Callable[[torch.Tensor], torch.Tensor],
+    encode_clip: Callable[[torch.Tensor], torch.Tensor] | None,
     latents_mean: Sequence[float],
     latents_std: Sequence[float],
     patch_size: tuple[int, int, int] = (1, 2, 2),
     device: torch.device | str | None = None,
     seed: int = MINIMAX_H3_KEYFRAME_ENCODE_SEED,
     raw_pixels: bool = False,
+    encode_clips: Callable[[list[torch.Tensor]], Sequence[torch.Tensor]] | None = None,
 ) -> torch.Tensor:
     """Encode prepared keyframes into packed conditioning rows, in packed order.
 
@@ -102,16 +103,15 @@ def encode_keyframes(
     the released model conditions on.
 
     ``raw_pixels`` hands ``encode_clip`` raw uint8, for a VAE built with ``pixel_norm``.
+
+    ``encode_clips`` takes the place of ``encode_clip`` for an encoder that does all the images in
+    one call: the pixels of each, in order, to the moments of each. The rows are the same.
     """
     to_pixels = raw_keyframe_pixels if raw_pixels else normalize_keyframe_pixels
+    pixels = [to_pixels(image, device=device) for image in images]
+    moments = encode_clips(pixels) if encode_clips is not None else [encode_clip(p) for p in pixels]
     rows = [
-        keyframe_condition_rows(
-            sample_posterior(encode_clip(to_pixels(image, device=device)), seed=seed),
-            latents_mean,
-            latents_std,
-            patch_size,
-        )
-        for image in images
+        keyframe_condition_rows(sample_posterior(m, seed=seed), latents_mean, latents_std, patch_size) for m in moments
     ]
     return torch.cat(rows)
 

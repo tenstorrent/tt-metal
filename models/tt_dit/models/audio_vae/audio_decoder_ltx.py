@@ -70,8 +70,9 @@ class LTXAudioDecoderAdapter:
     audio parallel config, and loads/reloads their weights.
 
     ``mel_decoder`` / ``vocoder_with_bwe`` expose the underlying modules (both ``None`` when the
-    checkpoint requires an unsupported norm/causality). ``reload_weights`` is idempotent and driven
-    by the pipeline; it re-injects the mel-VAE per-channel stats after load (load-bearing — those
+    checkpoint requires an unsupported norm/causality) and ``mel_decoder_spec`` / ``vocoder_spec``
+    their ``cache.load_model`` keywords. ``reload_weights`` (idempotent, driven by the LTX pipeline)
+    loads both from those specs, then calls ``reinject_per_channel_stats`` (load-bearing — those
     buffers are not carried by the binary cache).
     """
 
@@ -204,8 +205,8 @@ class LTXAudioDecoderAdapter:
     def _build(self) -> None:
         """Construct audio decoder + vocoder module shells from checkpoint config.
 
-        No weights are loaded — ``reload_weights`` handles that via the disk cache the same way
-        the video VAE adapter does.
+        No weights are loaded — the pipeline loads them via the disk cache the same way it loads
+        the video VAE.
         """
         with safe_open(self._checkpoint_path, framework="pt") as f:
             config = json.loads(f.metadata()["config"])
@@ -343,6 +344,27 @@ class LTXAudioDecoderAdapter:
                     state[k.removeprefix("vocoder.")] = f.get_tensor(k).float()
         return state
 
+    @property
+    def mel_decoder_spec(self) -> dict:
+        return self._spec("audio_dec", self._audio_decoder_state_provider)
+
+    @property
+    def vocoder_spec(self) -> dict:
+        return self._spec("audio_voc", self._vocoder_state_provider)
+
+    def _spec(self, subfolder: str, get_torch_state_dict) -> dict:
+        blocking_key = conv3d_blocking_hash(self._vocoder_with_bwe)
+        return {
+            "model_name": os.path.basename(self._checkpoint_path).removesuffix(".safetensors"),
+            "subfolder": f"{subfolder}_{blocking_key}" if blocking_key else subfolder,
+            "parallel_config": self._dit_parallel_config,
+            "mesh_shape": tuple(self._mesh_device.shape),
+            "mesh_device": self._mesh_device,
+            # ltx-rt: the checkpoint path feeds the weight-cache key.
+            "sources": [self._checkpoint_path],
+            "get_torch_state_dict": get_torch_state_dict,
+        }
+
     def reload_weights(self) -> None:
         """Load audio decoder + vocoder weights via the disk cache (mirrors ``reload_decoder``).
 
@@ -358,40 +380,21 @@ class LTXAudioDecoderAdapter:
             # Reloaded weights may occupy new addresses; no old capture may survive.
             self.release_traces()
 
-        model_name = os.path.basename(self._checkpoint_path).removesuffix(".safetensors")
-        blocking_key = conv3d_blocking_hash(self._vocoder_with_bwe)
-        dec_subfolder = f"audio_dec_{blocking_key}" if blocking_key else "audio_dec"
-        voc_subfolder = f"audio_voc_{blocking_key}" if blocking_key else "audio_voc"
-
         if not self._mel_decoder.is_loaded():
-            cache_module.load_model(
-                self._mel_decoder,
-                model_name=model_name,
-                subfolder=dec_subfolder,
-                parallel_config=self._dit_parallel_config,
-                mesh_shape=tuple(self._mesh_device.shape),
-                mesh_device=self._mesh_device,
-                sources=[self._checkpoint_path],
-                get_torch_state_dict=self._audio_decoder_state_provider,
-            )
+            cache_module.load_model(self._mel_decoder, **self.mel_decoder_spec)
 
         if not self._vocoder_with_bwe.is_loaded():
-            cache_module.load_model(
-                self._vocoder_with_bwe,
-                model_name=model_name,
-                subfolder=voc_subfolder,
-                parallel_config=self._dit_parallel_config,
-                mesh_shape=tuple(self._mesh_device.shape),
-                mesh_device=self._mesh_device,
-                sources=[self._checkpoint_path],
-                get_torch_state_dict=self._vocoder_state_provider,
-            )
+            cache_module.load_model(self._vocoder_with_bwe, **self.vocoder_spec)
 
-        # Re-inject the mel-VAE per-channel stats from the checkpoint — see docstring.
+        self.reinject_per_channel_stats()
+        logger.info("Loaded TTNN audio decoder + vocoder")
+
+    def reinject_per_channel_stats(self) -> None:
+        """Re-inject the mel-VAE per-channel denormalize stats after a load: they are non-Parameter
+        buffers, so the binary cache path doesn't carry them and would otherwise leave garbage stats
+        (and a garbage audio track)."""
         with safe_open(self._checkpoint_path, framework="pt") as f:
             self._mel_decoder.set_per_channel_stats(
                 f.get_tensor("audio_vae.per_channel_statistics.std-of-means"),
                 f.get_tensor("audio_vae.per_channel_statistics.mean-of-means"),
             )
-
-        logger.info("Loaded TTNN audio decoder + vocoder")

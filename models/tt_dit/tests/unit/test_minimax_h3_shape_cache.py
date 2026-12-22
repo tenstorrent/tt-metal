@@ -98,10 +98,27 @@ def test_bucket_state_does_not_hold_a_tensor_bound_under_a_live_trace(tracers):
     assert not state.holds(KEY)
 
 
+def test_tables_written_before_any_trace_keep_no_host_twin(tracers):
+    state = _bound_state()
+    state.keep(KEY, {"tsi": object()})
+    assert state.holds(KEY)
+    assert state.kept_tables(KEY) is None
+
+
+def test_a_repeat_under_a_live_trace_uploads_the_host_tables_of_its_own_shape_only(tracers):
+    tracers.append(SimpleNamespace(trace_captured=True))
+    state, host = _bound_state(), {"tsi": object()}
+    state.keep(KEY, host)
+    assert not state.holds(KEY)
+    assert state.kept_tables(KEY) is host
+    assert state.kept_tables(("other",)) is None
+
+
 @pytest.mark.parametrize("loaded", [True, False])
 def test_weight_load_drops_the_shape_keys(monkeypatch, loaded):
     monkeypatch.setattr(pipeline.cache, "load_model", Mock())
     rung_state, request_state = pipeline._BucketState(shape_key=KEY), pipeline._BucketState(shape_key=KEY)
+    rung_state.host_tables = host = {"tsi": object()}
     self = Mock(_buckets={8192: rung_state}, _request_state=request_state, _index_shape_key=KEY)
     self.mesh_device.shape = (4, 8)
     self._transformer.is_loaded.return_value = loaded
@@ -110,3 +127,4 @@ def test_weight_load_drops_the_shape_keys(monkeypatch, loaded):
 
     kept = KEY if loaded else None
     assert (rung_state.shape_key, request_state.shape_key, self._index_shape_key) == (kept, kept, kept)
+    assert rung_state.host_tables is (host if loaded else None)

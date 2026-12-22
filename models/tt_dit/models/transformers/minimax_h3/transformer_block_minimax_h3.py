@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Collection
 
 import torch
 import torch.nn.functional as F
@@ -17,12 +18,14 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
+from ....utils.device_constants import BLACKHOLE_COMPUTE_GRID, compute_grid_key
 from ....utils.matmul import get_matmul_core_grid
 from ....utils.substate import rename_substate
-from ....utils.tensor import bf16_tensor
-from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
+from ....utils.tensor import bf16_tensor, math_fidelity_from_env
+from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins, resolve_agmm_mode
 from .attention_minimax_h3 import MiniMaxH3Attention
 from .mmrs_config import has_mmrs_config, pinned_mmrs_config, register_mmrs_config
+from .vsa_prepass import MiniMaxH3VSAConfig
 
 # Number of modalities the AdaLN table is indexed by: video (0), text (1), audio (2).
 # Mirrors `MINIMAX_H3_MODALITY_NUM` in the reference; padding rows (-1) are clamped to 0.
@@ -86,11 +89,30 @@ class MiniMaxH3TransformerBlock(Module):
         dynamic_length: bool = False,
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
+        agmm_table_floor_rows: Collection[int] = (),
+        agmm_balanced_rows: Collection[int] = (),
+        pruned_speed_defaults: bool = True,
+        ff1_output_dtype: ttnn.DataType | None = None,
+        vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
-        """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so
-        no per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
-        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`)."""
+        """`dynamic_length` freezes the ff1 / ff2 blockings and the one-hot gathers' blocking at construction, so no
+        per-block program depends on the length; `norm_row_capacity` (per-device rows) sizes the fused norms, and
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`, with a pruned checkpoint's default under
+        `adaln_curve`), read with the block table's floor at the `agmm_table_floor_rows`. `pruned_speed_defaults` False
+        leaves a pruned checkpoint the pins and matmul fidelities of a full one, flags aside. `ff1_output_dtype` is the
+        dtype of the feed-forward's ff1 -> ff2 intermediate (None: bfloat16)."""
         super().__init__()
+
+        grid = mesh_device.compute_with_storage_grid_size()
+        pruned = adaln_curve and pruned_speed_defaults
+        agmm_mode = resolve_agmm_mode(agmm_mode, full_grid=grid, pruned=pruned)
+        self.agmm_table_floor_rows = agmm_table_floor_rows
+        self.balanced_rows_pins = True  # the transformer's `set_balanced_rows_pins`
+        # A pruned (10Eros) checkpoint with its speed defaults runs the FF up and to_qkv matmuls at LoFi on Blackhole
+        # unless their flags say otherwise: theirs is the only output checked at LoFi on these two. Every other
+        # checkpoint keeps HiFi2.
+        lofi_default = pruned and compute_grid_key(grid) == BLACKHOLE_COMPUTE_GRID
+        ff_up_qkv_fidelity = ttnn.MathFidelity.LoFi if lofi_default else ttnn.MathFidelity.HiFi2
 
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
         self.dynamic_length = dynamic_length
@@ -144,10 +166,15 @@ class MiniMaxH3TransformerBlock(Module):
             dynamic_length=dynamic_length,
             norm_row_capacity=norm_row_capacity,
             agmm_mode=agmm_mode,
-            # Pruned (10Eros) checkpoints run the ring QK^T / softmax @ V matmuls at LoFi unless
-            # MINIMAX_H3_SDPA_MM_FIDELITY says otherwise: theirs is the only output checked at LoFi (slightly
-            # softer fine detail for ~16% less denoise time per step). The other checkpoints keep HiFi2.
-            sdpa_matmul_fidelity=ttnn.MathFidelity.LoFi if adaln_curve else None,
+            agmm_table_floor_rows=agmm_table_floor_rows,
+            agmm_balanced_rows=agmm_balanced_rows,
+            # MINIMAX_H3_QKV_MM_FIDELITY sets the to_qkv matmul's fidelity alone, in the DiT blocks only.
+            qkv_matmul_fidelity=math_fidelity_from_env("MINIMAX_H3_QKV_MM_FIDELITY", ff_up_qkv_fidelity),
+            # Pruned (10Eros) checkpoints with their speed defaults run the ring QK^T / softmax @ V matmuls at LoFi
+            # unless MINIMAX_H3_SDPA_MM_FIDELITY says otherwise (slightly softer fine detail for ~16% less denoise
+            # time per step). The other checkpoints keep HiFi2.
+            sdpa_matmul_fidelity=ttnn.MathFidelity.LoFi if pruned else None,
+            vsa_config=vsa_config,
         )
         self.norm2 = DistributedRMSNorm(
             embedding_dim=hidden_size,
@@ -165,27 +192,32 @@ class MiniMaxH3TransformerBlock(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        # The FF up matmul's own config, so MINIMAX_H3_FF_UP_MM_FIDELITY can set its fidelity alone.
+        self.ff1_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=math_fidelity_from_env("MINIMAX_H3_FF_UP_MM_FIDELITY", ff_up_qkv_fidelity),
+            math_approx_mode=True,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
         self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and self.tp_factor > 1
         # ff1 packs gate and up together for the fused SwiGLU, so its per-device N is 2 * ffn_dim / tp.
         self._ff1_kn = (hidden_size, 2 * ffn_dim // self.tp_factor)
-        # Dynamic-length pins (ff1 per length class), resolved once per layer: no table scan per call.
+        # Pins (ff1 per length class), resolved once per layer: no table scan per call. The bucketed path has them
+        # only where the mode pins it too (`agmm_pins`).
         self._ff1_pins = self._mmrs_pin = None
-        if dynamic_length:
-            grid = mesh_device.compute_with_storage_grid_size()
-            if self.use_fused_agmm:
-                self._ff1_pins = agmm_pins(
-                    *self._ff1_kn,
-                    full_grid=grid,
-                    num_links=ccl_manager.num_links,
-                    compute_kernel_config=self.mm_compute_kernel_config,
-                    mode=agmm_mode,
-                )
-            if self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
-                self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
-        # ff1 runs its pins' compute config (the same in every length class), ff2 the block's.
-        ff1_compute_kernel_config = self.mm_compute_kernel_config
-        if self._ff1_pins is not None:
-            ff1_compute_kernel_config = next(iter(self._ff1_pins.values())).compute_kernel_config
+        if self.use_fused_agmm:
+            self._ff1_pins = agmm_pins(
+                *self._ff1_kn,
+                full_grid=grid,
+                num_links=ccl_manager.num_links,
+                compute_kernel_config=self.ff1_compute_kernel_config,
+                mode=agmm_mode,
+                dynamic_length=dynamic_length,
+                balanced_rows=agmm_balanced_rows,
+            )
+        if dynamic_length and self.tp_factor > 1 and ccl_manager.topology == ttnn.Topology.Ring:
+            self._mmrs_pin = pinned_mmrs_config(ffn_dim // self.tp_factor, hidden_size, grid)
         # The reference's SwiGLU is `up, gate = proj(x).chunk(2); up * silu(gate)`, which is the
         # `gate_is_first=False` layout `ColParallelLinear` already assumes for activation_fn="swiglu".
         self.ff = ParallelFeedForward(
@@ -197,8 +229,9 @@ class MiniMaxH3TransformerBlock(Module):
             mesh_axis=self.tp_mesh_axis,
             fsdp_mesh_axis=fsdp_mesh_axis,
             ccl_manager=ccl_manager,
-            ff1_compute_kernel_config=ff1_compute_kernel_config,
+            ff1_compute_kernel_config=self.ff1_compute_kernel_config,
             ff2_compute_kernel_config=self.mm_compute_kernel_config,
+            ff1_output_dtype=ff1_output_dtype,
         )
         self.adaln_proj = ColParallelLinear(
             time_embed_dim,
@@ -276,14 +309,26 @@ class MiniMaxH3TransformerBlock(Module):
         return ttnn.to_layout(projected, ttnn.ROW_MAJOR_LAYOUT)
 
     def prepare_modulation(self, temb_steps: ttnn.Tensor) -> None:
-        """Project every denoising step's temb at once; a forward looks up its step's rows by `modulation_row_indices`.
+        """Project every denoising step's temb before the denoise; a forward looks up its step's rows by
+        `modulation_row_indices`.
 
         `temb_steps` is [1, 1, rows, time_embed_dim], the rows of all steps (and any padding). temb depends on the
-        timesteps only, which the scheduler fixes before the first step, so one projection (and one FSDP gather of
-        the 2688 x 24192 weight a device) serves the whole denoise instead of one a step.
+        timesteps only, which the scheduler fixes before the first step, so the forwards project nothing.
         """
         self.release_modulation()
-        projected = self._compute_adaln_projection(temb_steps)
+        # A tile row a call, as a forward and the resident-table write (`WRITE_SLOTS`) project theirs: the linear
+        # picks its matmul op by the row count, and the two ops round a few cells one bf16 step apart, which a
+        # few-step denoise grows into another clip. So a step's rows have the same bytes on every path.
+        from .adaln_schedule_minimax_h3 import WRITE_SLOTS  # that module imports this one
+
+        rows, width = temb_steps.shape[2], temb_steps.shape[3]
+        parts = [
+            self._compute_adaln_projection(
+                ttnn.slice(temb_steps, [0, 0, r, 0], [1, 1, min(r + WRITE_SLOTS, rows), width])
+            )
+            for r in range(0, rows, WRITE_SLOTS)
+        ]
+        projected = ttnn.concat(parts, dim=2) if len(parts) > 1 else parts[0]
         self._precomputed_adaln_projections = ttnn.reshape(projected, (projected.shape[2], projected.shape[3]))
 
     def release_modulation(self) -> None:
@@ -544,11 +589,18 @@ class MiniMaxH3TransformerBlock(Module):
         return ttnn.addcmul(residual, ff_out, modulation(_GATE_MLP))
 
     def _ff1_kwargs(self, normed: ttnn.Tensor) -> dict:
-        """ff1's blocking kwargs on the fused all-gather matmul (class pin, else the length-keyed swept table); none
-        on the unfused path, whose matmul overruns L1 with the swept blockings at long sequence lengths. Its compute
-        config is set at construction."""
+        """ff1's blocking kwargs on the fused all-gather matmul (its pin, else the length-keyed swept table) with the
+        compute config of that choice; none on the unfused path, whose matmul overruns L1 with the swept blockings at
+        long sequence lengths."""
         if not self.use_fused_agmm:
             return {}
-        kwargs = agmm_kwargs(self._ff1_pins, *self._ff1_kn, normed.padded_shape[-2], self.mm_compute_kernel_config)
-        del kwargs["compute_kernel_config"]
+        kwargs = agmm_kwargs(
+            self._ff1_pins,
+            *self._ff1_kn,
+            normed.padded_shape[-2],
+            self.ff1_compute_kernel_config,
+            self.agmm_table_floor_rows,
+            self.balanced_rows_pins,
+        )
+        kwargs["ff1_compute_kernel_config"] = kwargs.pop("compute_kernel_config")
         return kwargs

@@ -34,6 +34,24 @@ def shift_sigmas(sigmas: torch.Tensor, shift: float) -> torch.Tensor:
     return shift * sigmas / (1 + (shift - 1) * sigmas)
 
 
+def refine_sigmas(steps: int, denoise: float) -> torch.Tensor:
+    """The video sigmas of a refine pass of ``steps`` forwards, terminal 0 included: ComfyUI's
+    ``BasicScheduler("linear_quadratic", steps, denoise)``, at 0.3 the grid of the 10Eros-Max card's second pass.
+    That is the last ``steps`` sigmas of the schedule over ``int(steps / denoise)`` steps, all on its quadratic
+    half for a denoise up to 0.5; 3 steps at 0.3 give 0.813, 0.618, 0.347.
+    """
+    threshold_noise = 0.025
+    total = int(steps / denoise)
+    linear = total // 2
+    quadratic = total - linear
+    gap = linear - threshold_noise * total
+    a = gap / (linear * quadratic**2)
+    b = threshold_noise / linear - 2 * gap / quadratic**2
+    c = a * linear**2
+    sigmas = [1.0 - (a * i**2 + b * i + c) for i in range(total - steps, total)]
+    return torch.tensor([*sigmas, 0.0], dtype=torch.float64)
+
+
 class MiniMaxH3Scheduler:
     """Rectified-flow Euler scheduler (``eta = 0``) with an exponential sigma shift."""
 
@@ -42,6 +60,7 @@ class MiniMaxH3Scheduler:
             raise ValueError(f"shift must be positive, got {shift}")
         self._shift = float(shift)
         self.sigmas: torch.Tensor | None = None
+        self.grid_sigmas: torch.Tensor | None = None  # ``sigmas``, but for the last of a ``to_clean`` window
         self.timesteps: torch.Tensor | None = None
         self.num_inference_steps: int | None = None
         self._step_index: int | None = None
@@ -91,7 +110,7 @@ class MiniMaxH3Scheduler:
             if sigmas.numel() < 2 or not bool((sigmas[1:] < sigmas[:-1]).all()) or sigmas[-1].item() != 0.0:
                 raise ValueError("sigmas must hold at least two strictly decreasing values ending at 0.0")
 
-        self.sigmas = sigmas.to(device=device)
+        self.sigmas = self.grid_sigmas = sigmas.to(device=device)
         self.timesteps = (1.0 - sigmas[:-1]).to(device=device)
         self.num_inference_steps = int(self.timesteps.numel())
         self._step_index = None
@@ -162,3 +181,61 @@ class MiniMaxH3Scheduler:
         step on device. Matches ``step()`` up to fp32 ulp.
         """
         return float(self.sigmas[i] - self.sigmas[i + 1])
+
+    def lcm_noise(self, i: int, sample: torch.Tensor, generator: torch.Generator) -> torch.Tensor | None:
+        """The unit noise ``lcm_step(i, sample, ...)`` adds back, drawn off ``generator``; None when step ``i``
+        lands on sigma 0 and draws nothing. It needs no model output, so a caller can draw it while the
+        device still computes the forward and hand it to ``lcm_step`` as ``noise``.
+        """
+        if float(self.sigmas[i + 1]) <= 0.0:
+            return None
+        return torch.randn(sample.shape, generator=generator, dtype=sample.dtype)
+
+    def lcm_step(
+        self,
+        i: int,
+        sample: torch.Tensor,
+        model_output: torch.Tensor,
+        generator: torch.Generator,
+        noise: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Step ``i`` of the LCM sampler, ComfyUI's ``sample_lcm`` on this flow model: the clean latent
+        ``sample + sigma * model_output``, noised again to ``sigma_next`` with unit noise: ``noise`` when the
+        caller drew it ahead with ``lcm_noise``, else freshly drawn off ``generator``. A step that lands on
+        sigma 0 returns the clean latent and draws nothing.
+        """
+        sigma, sigma_next = float(self.sigmas[i]), float(self.sigmas[i + 1])
+        clean = sample + sigma * model_output
+        if sigma_next <= 0.0:
+            return clean
+        if noise is None:
+            noise = torch.randn(clean.shape, generator=generator, dtype=clean.dtype)
+        return (1.0 - sigma_next) * clean + sigma_next * noise
+
+    def lcm_step_coefficients(self, i: int) -> tuple[float, float, float]:
+        """``lcm_step(i, ...)`` as ``keep * sample + gain * model_output + back * noise``, for applying the
+        step on device; ``back`` is 0 for a step that lands on sigma 0. Matches ``lcm_step`` up to fp32 ulp.
+        """
+        sigma, sigma_next = float(self.sigmas[i]), max(float(self.sigmas[i + 1]), 0.0)
+        return 1.0 - sigma_next, sigma * (1.0 - sigma_next), sigma_next
+
+    @staticmethod
+    def lcm_noise_generator(seed: int) -> torch.Generator:
+        """The CPU generator an LCM run draws its fresh noise from: seeded with ``seed + 1``, wrapped into
+        the range ``manual_seed`` takes.
+        """
+        return torch.Generator().manual_seed((seed + 1) % 2**64)
+
+    def window(self, start: int, stop: int, *, to_clean: bool = False) -> "MiniMaxH3Scheduler":
+        """Steps ``[start, stop)`` of this schedule as a schedule of their own. ``to_clean`` makes the last
+        of them land on sigma 0, the model's clean estimate, instead of on the next step's sigma, which
+        ``grid_sigmas`` keeps.
+        """
+        part = MiniMaxH3Scheduler(shift=self._shift)
+        part.sigmas = self.sigmas[start : stop + 1].clone()
+        part.grid_sigmas = self.grid_sigmas[start : stop + 1]
+        if to_clean:
+            part.sigmas[-1] = 0.0
+        part.timesteps = self.timesteps[start:stop]
+        part.num_inference_steps = stop - start
+        return part

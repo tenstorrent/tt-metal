@@ -43,6 +43,7 @@ from ....layers.module import Module, ModuleList, release_device_cache
 from ....layers.normalization import LayerNorm
 from ....parallel.config import ParallelFactor
 from ....parallel.manager import CCLManager
+from ....utils.matmul import get_matmul_core_grid
 from ....utils.tensor import local_device_to_torch
 from ..vocoder_ltx import DilatedConv1d
 from .blockings_minimax_h3_audio import register_h3_audio_blockings
@@ -56,27 +57,26 @@ def _zero_tail(
     parallel_config,
     cache: dict,
 ) -> ttnn.Tensor:
-    """Zero the trailing ``tail_rows`` global rows of a T-sharded ``(B, T_local, C)`` tensor.
+    """Zero the trailing ``tail_rows`` global rows of a ``(B, T_local, C)`` tensor, T-sharded or not.
 
     The mask is built on host and uploaded pre-sharded, since downsampled levels are not tile-aligned.
     """
-    if tail_rows <= 0 or parallel_config is None or parallel_config.factor <= 1:
+    if tail_rows <= 0:
         return x_BTC
-    local_T = x_BTC.shape[1]
-    global_T = local_T * parallel_config.factor
+    factor = parallel_config.factor if parallel_config is not None else 1
+    global_T = x_BTC.shape[1] * factor
     key = (global_T, tail_rows, x_BTC.get_dtype())
     mask = cache.get(key)
     if mask is None:
         m = torch.ones(1, global_T, 1, dtype=torch.float32)
         m[:, global_T - tail_rows :, :] = 0.0
-        dims = [None, None]
-        dims[parallel_config.mesh_axis] = 1
+        mapper = None
+        if factor > 1:
+            dims = [None, None]
+            dims[parallel_config.mesh_axis] = 1
+            mapper = ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims))
         mask = ttnn.from_torch(
-            m,
-            device=mesh_device,
-            layout=ttnn.ROW_MAJOR_LAYOUT,
-            dtype=x_BTC.get_dtype(),
-            mesh_mapper=ttnn.ShardTensor2dMesh(mesh_device, mesh_shape=tuple(mesh_device.shape), dims=tuple(dims)),
+            m, device=mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=x_BTC.get_dtype(), mesh_mapper=mapper
         )
         cache[key] = mask
     return ttnn.multiply(x_BTC, mask)
@@ -173,13 +173,8 @@ class MiniMaxH3AudioEncoderBlock(Module):
             ]
         )
 
-    def deallocate_weights(self) -> None:
-        super().deallocate_weights()
-        # Eviction must take the lazily cached device constants with the weights (see `release_device_cache`).
-        release_device_cache(self._tail_mask_cache)
-
     def forward(self, x_BTC: ttnn.Tensor, *, tail_rows: int = 0) -> ttnn.Tensor:
-        """``tail_rows`` > 0 marks trailing T-shard alignment pad rows, re-zeroed after each conv."""
+        """``tail_rows`` > 0 marks trailing pad rows, re-zeroed after each conv."""
         expected_out = x_BTC.shape[1] // self.stride
         for layer in self.block:
             if isinstance(layer, Snake):
@@ -235,13 +230,13 @@ class MiniMaxH3AudioDACEncoder(Module):
         self.parallel_config = parallel_config
         self._tail_mask_cache: dict = {}
 
-    def deallocate_weights(self) -> None:
-        super().deallocate_weights()
-        # Eviction must take the lazily cached device constants with the weights (see `release_device_cache`).
-        release_device_cache(self._tail_mask_cache)
+    def release_tail_masks(self) -> None:
+        """Free the tail masks of this trunk and of its blocks."""
+        for module in (self, *self.block):
+            release_device_cache(getattr(module, "_tail_mask_cache", {}))
 
     def forward(self, x_BTC: ttnn.Tensor, *, tail_rows: int = 0) -> ttnn.Tensor:
-        """``tail_rows`` marks trailing T-shard alignment pad; see the block forward's docstring."""
+        """``tail_rows`` marks trailing pad; see the block forward's docstring."""
         for layer in self.block:
             if isinstance(layer, Snake):
                 x_BTC = _snake_row_major(layer, x_BTC)
@@ -377,12 +372,24 @@ class MiniMaxH3AudioAttnProjection(Module):
         self.norm1 = LayerNorm(in_dim, norm_eps=1e-5, bias=True, mesh_device=mesh_device)
         self.attn = MiniMaxH3AudioCausalAttention(in_dim, out_dim, num_heads, mesh_device=mesh_device, dtype=dtype)
         self.proj = Linear(in_dim, out_dim, bias=True, mesh_device=mesh_device, dtype=dtype)
+        # One program for `proj` at every row count. Left to `Linear`, 128 rows or fewer take the 1D program, which
+        # rounds a few sums differently: a voice encoded at its own length then differs from the same voice in the
+        # fixed shape. These are the blocks the fixed shape gets from the default.
+        self.proj_matmul_config = ttnn.MinimalMatmulConfig(
+            M_block_size=8,
+            K_block_size=8,
+            N_block_size=2,
+            subblock_h=2,
+            subblock_w=2,
+            compute_with_storage_grid_size=get_matmul_core_grid(mesh_device),
+        )
         self.norm3 = LayerNorm(in_dim, norm_eps=1e-5, bias=True, mesh_device=mesh_device)
         self.norm2 = LayerNorm(out_dim, norm_eps=1e-5, bias=True, mesh_device=mesh_device)
         self.mlp = MiniMaxH3AudioGeGluMlp(out_dim, out_dim * mlp_ratio, mesh_device=mesh_device, dtype=dtype)
 
     def forward(self, x: ttnn.Tensor) -> ttnn.Tensor:
-        hidden = ttnn.add(self.proj(self.norm3(x)), self.attn(self.norm1(x)))
+        projected = self.proj(self.norm3(x), matmul_config=self.proj_matmul_config)
+        hidden = ttnn.add(projected, self.attn(self.norm1(x)))
         return ttnn.add(hidden, self.mlp(self.norm2(hidden)))
 
 
@@ -408,12 +415,16 @@ class MiniMaxH3AudioEncoder(Module):
         split_mode: str = "full",
         max_c_in_block: int = DEFAULT_MAX_C_IN_BLOCK,
         stereo_split_axis: int | None = None,
+        pad_samples: int = 0,
     ) -> None:
         super().__init__()
         self.mesh_device = mesh_device
         self.dtype = dtype
         self.latent_channels = latent_channels
         self.hop_length = math.prod(encoder_rates)
+        assert pad_samples % self.hop_length == 0, f"pad_samples {pad_samples} is not a whole number of hops"
+        # The one device length every shorter waveform is zero-padded to, so each length runs the same programs.
+        self.pad_samples = pad_samples
         self.stereo_split_axis = stereo_split_axis
         self.parallel_config = parallel_config
         self.ccl_manager = ccl_manager
@@ -467,6 +478,8 @@ class MiniMaxH3AudioEncoder(Module):
         """``(B, 1, samples)`` torch in, ``(mean, logs)`` each ``(B, 32, samples/800)`` torch.
 
         With a ``parallel_config`` the DAC trunk runs T-sharded and is gathered to full T for ``pre_block``.
+        The rows are those of the waveform's own length: what pads it on device (to ``pad_samples``, to a T-shard
+        multiple) is zeroed again after each conv, as a conv's own zero padding at the waveform's end would read.
         """
         _, channels, num_samples = waveform_BCT.shape
         assert channels == 1, f"the audio VAE is mono; stereo is batch 2. Got {channels} channels"
@@ -476,10 +489,10 @@ class MiniMaxH3AudioEncoder(Module):
         num_latents = num_samples // self.hop_length
 
         sharded = self.parallel_config is not None and self.parallel_config.factor > 1
-        tail_samples = 0
+        device_samples = max(num_samples, self.pad_samples)
         if sharded:
-            align = self.hop_length * self.parallel_config.factor
-            tail_samples = (-num_samples) % align
+            device_samples += (-device_samples) % (self.hop_length * self.parallel_config.factor)
+        tail_samples = device_samples - num_samples
 
         batch = waveform_BCT.shape[0]
         split = self.stereo_split_axis is not None and batch > 1 and not ttnn.using_distributed_env()
@@ -503,7 +516,12 @@ class MiniMaxH3AudioEncoder(Module):
             x, device=self.mesh_device, layout=ttnn.ROW_MAJOR_LAYOUT, dtype=self.dtype, mesh_mapper=mapper
         )
 
-        trunk = self.encoder(x_device, tail_rows=tail_samples)
+        try:
+            trunk = self.encoder(x_device, tail_rows=tail_samples)
+        finally:
+            # The tail masks live for one encode. An encoder a pipeline keeps loaded would hold them through the
+            # replay of a trace captured before their upload, which may overwrite them.
+            self.encoder.release_tail_masks()
         if sharded:
             trunk = ttnn.to_layout(trunk, ttnn.TILE_LAYOUT)
             trunk = _all_gather_t(self.ccl_manager, trunk, self.parallel_config)

@@ -10,7 +10,7 @@
 #include "gtest/gtest.h"
 
 #include <tt_stl/reflection.hpp>
-#include <tt-metalium/global_semaphore.hpp>
+#include <tt-metalium/memory/cross_program/global_semaphore.hpp>
 
 #include "ttnn/operations/core/compute_kernel/compute_kernel_config.hpp"
 #include "ttnn/operations/ccl/ccl_host_types.hpp"

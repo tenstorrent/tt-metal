@@ -97,14 +97,18 @@ class BridgeTests(unittest.TestCase):
             path = Path(directory) / "test-adapter"
             path.write_bytes(b"test-only; not real model weights")
             digest = hashlib.sha256(path.read_bytes()).hexdigest()
-            for variant, shift, steps in (("h3-r2v-turbo4", 6, 5), ("h3-r2v-hyperflow8", 12, 9)):
+            for variant, steps in (("h3-r2v-turbo4", 5), ("h3-r2v-hyperflow8", 9)):
                 with self.subTest(variant=variant):
                     self.pipe.lora_path, self.pipe.lora_strength = path, 1.0
-                    self.pipe.video_shift, self.pipe.audio_shift = shift, 3
+                    self.pipe.video_shift, self.pipe.audio_shift = 12, 3
                     self.pipe.hyperflow = object() if steps == 9 else None
                     identity = s.Identity(variant, "a" * 40, "build", "b" * 64, "c" * 64, digest)
                     self.renderer(identity)(self.request(identity))
                     self.assertEqual(self.pipe.calls[-1][1]["num_inference_steps"], steps)
+                    self.pipe.video_shift = 6
+                    with self.assertRaisesRegex(ValueError, "shifts"):
+                        self.renderer(identity)
+                    self.pipe.video_shift = 12
                     wrong = s.Identity(variant, "a" * 40, "build", "b" * 64, "c" * 64, "f" * 64)
                     with self.assertRaisesRegex(ValueError, "digest"):
                         self.renderer(wrong)

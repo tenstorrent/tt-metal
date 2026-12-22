@@ -34,7 +34,7 @@ Residency
 The three big components do not fit at once: the DiT is ~16.6 GB/device at TP=4 (its adaLN
 projections are resident --- this transformer computes modulation on device) and the video VAE
 replicates ~9.8 GB of fp32 weights per device for its data-parallel fan-out. They are
-registered as ``Module`` coresident exclusions: loading one stage evicts the others. The text
+registered with the pipeline's ``residency``: loading one stage evicts the others. The text
 encoder is the cheap one --- FSDP over the non-TP axis puts it at ~1.6 GB/device --- but its 50 GB
 disk read is not, which is why it is kept co-resident by default: every request pays the encode
 itself (~2.8 s), never the reload. `coresident=False` evicts each stage and disables tracing.
@@ -42,13 +42,17 @@ itself (~2.8 s), never the reload. `coresident=False` evicts each stage and disa
 
 from __future__ import annotations
 
+import functools
+import hashlib
 import json
 import os
 import sys
 import time
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field, fields, replace
+from fractions import Fraction
 from pathlib import Path
 from typing import NamedTuple
 
@@ -65,7 +69,9 @@ from ...encoders.qwen3vl.loader_minimax_h3 import (
     MINIMAX_H3_TEXT_ENCODER_LAYER,
     build_minimax_h3_text_encoder,
     build_minimax_h3_vision_tower,
-    load_minimax_h3_text_encoder_weights,
+    load_minimax_h3_vision_state_dict,
+    minimax_h3_text_encoder_spec,
+    minimax_h3_vision_sources,
 )
 from ...encoders.qwen3vl.model_qwen3vl import (
     create_rope_tensors,
@@ -91,19 +97,28 @@ from ...models.transformers.minimax_h3.adaln_schedule_minimax_h3 import (
     adaln_precompute_enabled,
 )
 from ...models.transformers.minimax_h3.adaln_tilerow import DEFAULT_MAX_MIXED_TILES, tilerow_remap
-from ...models.transformers.minimax_h3.agmm_config import AgmmMode, resolve_agmm_mode
+from ...models.transformers.minimax_h3.agmm_config import AgmmMode
 from ...models.transformers.minimax_h3.attention_minimax_h3 import prepare_rope_tables
 from ...models.transformers.minimax_h3.length_classes import uncovered_class_lengths
-from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel
+from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3Transformer3DModel, prompt_refine_rows
+from ...models.transformers.minimax_h3.vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
+from ...models.vae.minimax_h3.decoder_minimax_h3 import ATTENTION_HIFI4
+from ...models.vae.minimax_h3.latent_upscaler_minimax_h3 import LatentUpscaler, chip_shapes
 from ...models.vae.minimax_h3.vae_minimax_h3 import MiniMaxH3Vae, MiniMaxH3VaeConfig
 from ...parallel.config import DiTParallelConfig, EncoderParallelConfig, ParallelFactor, VAEParallelConfig
 from ...parallel.manager import CCLManager
 from ...utils import cache, dram_probe
 from ...utils.conv3d import conv3d_blocking_hash
-from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, pad_single
+from ...utils.dbcache import DBCacheConfig
+from ...utils.dbcache_runner import DBCache
+from ...utils.tensor import bf16_tensor, from_torch, local_device_to_torch, math_fidelity_from_env, pad_single
 from ...utils.torch_threads import cap_torch_threads
 from ...utils.tracing import StateTensor, Tracer
 from ..events import DenoiseStep, PipelineEventCallback, event_section, null_callback
+from ..pipeline_api import PipelineAPIMixin
+from ..residency import Shard
+from .anchor_fade import AnchorFade
+from .chroma_ramp import ChromaRampTrim
 from .conditioning import MINIMAX_H3_PIXEL_MEAN as _MINIMAX_H3_PIXEL_MEAN
 from .conditioning import MINIMAX_H3_PIXEL_STD as _MINIMAX_H3_PIXEL_STD
 from .conditioning import encode_keyframes, keyframe_condition_noise
@@ -141,22 +156,68 @@ from .packing_ref2va import (
     sample_reference_video_frames,
 )
 from .policy import (
+    ANCHOR_FADE_ENV,
+    EROS_MAX_BETA7_FIX1,
+    FIRST_LATENT_HOLD_ENV,
+    LOWRES_SCALE_ENV,
+    LOWRES_UPSCALE_ENV,
     MINIMAX_H3_DURATIONS_S,
     MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES,
     MINIMAX_H3_MAX_KEYFRAME_TOKENS,
     MINIMAX_H3_MAX_REFERENCE_PATCHES,
     MINIMAX_H3_MAX_TEXT_TOKENS,
     MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE,
+    MINIMAX_H3_STEP_CACHE_DEFAULTS,
+    MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS,
+    PRUNED_SPEED_DEFAULTS_OFF,
+    REFINE_STEPS_ENV,
+    SOL_DEFAULT_ON_REF,
+    SOL_DEFAULT_ON_T2VA,
+    SOL_DEFAULT_ON_WEIGHTS,
+    SOL_DENSE_JOB_ENV,
+    SOL_DENSE_STEPS_JOB_ENV,
+    SOL_PRESET_TASK,
+    VAE_DECODER_FIDELITY_ENV,
+    VAE_TILE_OVERLAP_ENV,
+    SolSchedule,
     align_num_frames,
+    chroma_picture_ref,
+    chroma_ramp_trim,
     decodable_canvases,
     get_num_frames,
+    image_keyframe_anchors,
+    lcm_device_step,
+    pdd_step_nodes,
+    prompt_keyframes,
+    prompt_references,
+    refine_color,
+    refine_denoise,
+    refine_sound,
+    refine_sound_listed,
+    refine_steps,
+    sampler,
     served_canvases,
     served_envelope,
     served_reference_image_sizes,
+    sol_ref_job_kind,
+    sol_schedule,
+    sol_sparse_steps,
+    step_cache_default,
+    vae_tile_overlap,
+    vae_tile_overlap_32_jobs,
     validate_request,
 )
-from .references import encode_references, prepare_references, reference_condition_shapes, split_condition_blocks
-from .scheduler import MiniMaxH3Scheduler
+from .references import (
+    MINIMAX_H3_AUDIO_HOP,
+    MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS,
+    encode_references,
+    pad_waveform_to_max_duration,
+    prepare_references,
+    reference_condition_shapes,
+    split_condition_blocks,
+)
+from .scheduler import MiniMaxH3Scheduler, refine_sigmas, shift_sigmas
+from .vsa_geometry import MiniMaxH3VSAGeometry, build_vsa_geometry, prefix_segments_from_layout, vsa_min_padded_len
 from .weights_minimax_h3 import resolve_weights_dir
 
 # ImageNet statistics; the video VAE emits normalized RGB and the pipeline reverts it. Imported from
@@ -200,6 +261,66 @@ def _requested_audio_t_factor(audio_t_factor: int | None, default: int = _DEFAUL
 
 
 _DYNAMIC_LENGTH_ENV = "MINIMAX_H3_DYNAMIC_LENGTH"
+_STEP_CACHE_ENV = "MINIMAX_H3_STEP_CACHE"
+_PROMPT_REUSE_ENV = "MINIMAX_H3_PROMPT_REUSE"
+#: Requests a pipeline remembers for a repeat. One seen twice keeps its prompt encode on the host: about 22 MB with
+#: two keyframes.
+_PROMPT_REUSE_KEPT = 4
+_KEYFRAME_REUSE_ENV = "MINIMAX_H3_KEYFRAME_REUSE"
+_CONDITION_SHORT_ENV = "MINIMAX_H3_CONDITION_SHORT_ROWS"  # =0: every request uploads its cap's condition rows
+#: Keyframe sets a pipeline keeps the VAE rows of, for a request that sends the same pictures again.
+_KEYFRAME_REUSE_KEPT = 4
+#: A refine pass draws its fresh noise at the request's seed plus this, clear of the first pass's draws.
+_REFINE_SEED_OFFSET = 1000
+
+
+def _refine_seed(seed: int) -> int:
+    """The seed a refine pass draws from: the request's plus `_REFINE_SEED_OFFSET`, in `manual_seed`'s range."""
+    return (seed + _REFINE_SEED_OFFSET) % 2**64
+
+
+def prompt_reuse_key(
+    flavor: str,
+    prompt: str,
+    keyframes: Sequence[Image.Image],
+    references: Sequence[MiniMaxH3PreparedReference] = (),
+) -> tuple[str, ...]:
+    """What a request's prompt encode depends on: its task, the prompt text, each fitted keyframe's size and pixels,
+    and each prepared reference's kind, soundtrack label and the pixels the conditioner reads of it."""
+
+    def reference_key(reference: MiniMaxH3PreparedReference) -> str:
+        label = f"{reference.kind}:{reference.has_audio}"
+        if reference.kind == "image":
+            image = reference.image
+            return hashlib.sha256(f"{label}:{image.mode}:{image.size}".encode() + image.tobytes()).hexdigest()
+        if reference.kind == "video":
+            digest = hashlib.sha256(label.encode())
+            for frame in sample_reference_video_frames(reference.frames)[0]:
+                digest.update(f"{frame.shape}".encode())
+                digest.update(np.ascontiguousarray(frame))
+            return digest.hexdigest()
+        return label
+
+    return (
+        flavor,
+        prompt,
+        *(hashlib.sha256(f"{k.mode}:{k.size}".encode() + k.tobytes()).hexdigest() for k in keyframes),
+        *(reference_key(reference) for reference in references),
+    )
+
+
+def _step_cache_threshold(default: str = "") -> float:
+    """MINIMAX_H3_STEP_CACHE: a step reuses the last computed step's blocks 1.. while the relative L1 change of its
+    first block's residual stays below this. Unset takes `default`, the request's own value ("" for none); 0 turns
+    the cache off."""
+    raw = os.environ.get(_STEP_CACHE_ENV, "").strip() or default or "0"
+    try:
+        threshold = float(raw)
+    except ValueError:
+        threshold = -1.0
+    if not 0.0 <= threshold < float("inf"):
+        raise ValueError(f"{_STEP_CACHE_ENV}={raw!r}: expected one threshold such as 0.08807, or 0 for off")
+    return threshold
 
 
 def _requested_dynamic_length(dynamic_length: bool | None, default: bool) -> tuple[bool, bool]:
@@ -345,9 +466,10 @@ MINIMAX_H3_REF2VA_BUCKET_LADDER = (32768, 61440, 86016, 118784, 176128, 245760, 
 MINIMAX_H3_BUCKET_LADDER_4X8 = (
 18944, 20224, 21760, 23296, 25088, 26880, 28928, 31232, 33536, 36096, 38912, 41984, 45312, 48896, 52736, 56832, 61184, 66048, 71168, 76800, 82688, 89088, 96000, 103424, 111616, 120320
 )  # fmt: skip
+# 212992: a 13 s 1344x768 clip with one full-length video + audio reference packs to at most 212887 rows.
 MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8 = (
     24064, 28416, 33536, 39680, 46848, 55296, 65280, 76800, 90368, 106496, 125440, 147712, 173824,
-    204544, 240640, 283136, 326656,
+    204544, 212992, 240640, 283136, 326656,
 )  # fmt: skip
 
 # ref2va text-encoder pad targets below the prompt arena cap; the cap itself is always the top rung.
@@ -422,7 +544,8 @@ class _BucketState:
     The dynamic-length pipeline keeps a single one, rebound at the live padded length per request.
 
     Its values depend only on the request's shape (`shape_key`), so a request of the shape they were
-    last written for reuses them without rebuilding or uploading anything."""
+    last written for rebuilds nothing: it uploads nothing either while the device copies are trusted, and
+    uploads the kept host tensors again where a trace replay may have overwritten them."""
 
     rope_cos: StateTensor = field(default_factory=StateTensor)
     rope_sin: StateTensor = field(default_factory=StateTensor)
@@ -432,8 +555,14 @@ class _BucketState:
     adaln_tile_map: StateTensor = field(default_factory=StateTensor)
     adaln_expanded: StateTensor = field(default_factory=StateTensor)
     warm: bool = False
+    # Warm with the swept table at the rows `agmm_balanced_rows` pins too (a request `_balanced_pins_at` turns down).
+    warm_table: bool = False
     shape_key: tuple | None = None
+    # The shape's tables as host tensors, by field name; kept only beside device copies that are not trusted.
+    host_tables: dict[str, ttnn.Tensor] | None = None
     tile_rows: bool = False
+    # The rung's VSA pre-pass; each request writes its geometry into it in place, so the rung's trace replays.
+    vsa_prepass: VSAPrepass | None = None
 
     def holds(self, shape_key: tuple) -> bool:
         """Whether every tensor still holds what a request of this shape wrote."""
@@ -441,6 +570,15 @@ class _BucketState:
         if self.tile_rows:
             tensors += [self.adaln_tile_map, self.adaln_expanded]
         return self.shape_key == shape_key and all(tensor.keeps_value for tensor in tensors)
+
+    def kept_tables(self, shape_key: tuple) -> dict[str, ttnn.Tensor] | None:
+        """The host tensors a request of this shape uploads again instead of building them."""
+        return self.host_tables if self.shape_key == shape_key else None
+
+    def keep(self, shape_key: tuple, host_tables: dict[str, ttnn.Tensor]) -> None:
+        """Record the shape the tensors were written for, with its host tensors unless every copy is trusted."""
+        self.shape_key = shape_key
+        self.host_tables = None if self.holds(shape_key) else host_tables
 
 
 @dataclass(frozen=True)
@@ -488,6 +626,8 @@ _PRESETS_BH: dict[tuple[int, ...], dict] = {
         "bucket_denoise": True,
         "bucket_ladder": {"t2va": MINIMAX_H3_BUCKET_LADDER_4X8, "ref2va": MINIMAX_H3_REF2VA_BUCKET_LADDER_4X8},
         "use_persistent_ccl_buffers": False,
+        # A reference soundtrack's encoder runs its waveform trunk time-sharded over the 8 columns.
+        "audio_t_shard": True,
         "trace_audio": True,
     },
     # Quad Blackhole Galaxy, 4 MPI hosts x 32 chips. Same axes, links and topology; SP goes 8 -> 32,
@@ -641,6 +781,119 @@ def draw_request_latents(
     return condition_noise, video_rows, audio_rows
 
 
+def hold_first_keyframe(condition_rows: torch.Tensor, keyframe_anchors: Sequence[str]) -> torch.Tensor:
+    """The encoded keyframes (or their noise), one block each, laid out per anchor: a `first_hold` anchor repeats the
+    start image's block after it, so one encode and one noise draw serve both start-image anchors."""
+    if "first_hold" not in keyframe_anchors:
+        return condition_rows
+    if tuple(keyframe_anchors[:2]) != ("first", "first_hold"):
+        raise ValueError(f"`first_hold` follows `first`, got {tuple(keyframe_anchors)}")
+    block = condition_rows.shape[0] // (len(keyframe_anchors) - 1)
+    return torch.cat([condition_rows[:block], condition_rows])
+
+
+#: `MINIMAX_H3_REQUEST_SDPA_FIDELITY=lofi` (or hifi2, hifi3, hifi4), read per request: the ring joint SDPA multiplies of
+#: its forwards run at that fidelity, so one warm worker serves a text job at LoFi and a start picture at HiFi2 with no
+#: reload. Each fidelity builds its programs and traces on first use. Unset: the value the blocks were built with
+#: (`MINIMAX_H3_SDPA_MM_FIDELITY`). Flash and PDD set their own per forward and do not read it. Refused with dynamic
+#: length, whose SDPA configs are built once; the exp ring path (Blackhole) takes no fidelity, as with the built key.
+REQUEST_SDPA_FIDELITY_ENV = "MINIMAX_H3_REQUEST_SDPA_FIDELITY"
+LOWRES_STEPS_ENV = "MINIMAX_H3_LOWRES_STEPS"
+#: `MINIMAX_H3_LOWRES_UPSCALER`: the learned latent upscaler's weights file (the 2D conv file). Read once, at load.
+LOWRES_UPSCALER_ENV = "MINIMAX_H3_LOWRES_UPSCALER"
+# Weights are named by a sha256, never by a file name: of a transformer file's safetensors header (its tensor
+# table and merge recipe), or of the whole adapter file merged into the plain weights.
+# (weights, latent frames, latent height, latent width, forwards) -> (low-res first forwards, scale): what a request
+# runs when `MINIMAX_H3_LOWRES_STEPS` is unset. A cell is listed only once its clips passed the side-by-side look
+# and VBench against full resolution, at the setting they passed with. All are 1344x768 with their first forwards
+# at 896x512. `MINIMAX_H3_LOWRES_STEPS=0` turns the stage off for every request. The v1.0 Turbo 10 s cell at 4
+# forwards was listed with (3, "2/3") until its 20 seeds showed new artifacts against dense full-resolution steps:
+# `MINIMAX_H3_LOWRES_STEPS=3` with `MINIMAX_H3_LOWRES_SCALE=2/3` and `H3_SOL_COUNT_LOWRES=1` runs it as it ran then.
+# It was then listed with (2, "2/3"), both full-resolution forwards dense, level with dense on VBench, until 3
+# same-noise pairs showed 12-14 % more flicker on still regions and twice dense's one-frame brightness jumps at
+# decode joins: `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
+# HyperFlow has no cell: its card describes no low-res pass. Its 10 s cell at 8 forwards was listed with
+# (2, "2/3"): `MINIMAX_H3_LOWRES_STEPS=2` with `MINIMAX_H3_LOWRES_SCALE=2/3` runs it as it ran then.
+LOWRES_DEFAULTS = {
+    (EROS_MAX_BETA7_FIX1, 47, 48, 84, 4): (2, "2/3"),  # 6 s
+}
+#: `H3_SOL_COUNT_LOWRES=1`: the full-resolution stage counts the forwards of the low-res stage before it as steps of
+#: the Sol-Attn schedule, so its forwards past the schedule's dense steps run sparse. Unset or any other value: it
+#: counts only its own. No request counts them by default: the v1.0 Turbo 10 s cell at 4 forwards did, until its 20
+#: seeds showed new artifacts against dense full-resolution steps.
+#: The count says only where the stage starts in the schedule: `policy.sol_schedule` still says which steps run
+#: sparse. Under `H3_SOL_ATTN=1` a counted forward runs sparse as it does by default; under any other `H3_SOL_ATTN`
+#: every forward runs dense; and `H3_SOL_DENSE_STEPS` over the low-res forwards (4 or more after 3 of them) keeps
+#: the full-resolution forward dense.
+SOL_COUNT_LOWRES_ENV = "H3_SOL_COUNT_LOWRES"
+
+
+@functools.lru_cache(maxsize=None)
+def safetensors_header_digest(path: Path) -> str:
+    with open(path, "rb") as handle:
+        return hashlib.sha256(handle.read(int.from_bytes(handle.read(8), "little"))).hexdigest()
+
+
+def lowres_noise_rows(
+    video_rows: torch.Tensor,
+    num_latent_frames: int,
+    latent_height: int,
+    latent_width: int,
+    channels: int,
+    patch_size,
+    lowres_height: int,
+    lowres_width: int,
+) -> torch.Tensor:
+    """The request's video noise at the low resolution (even sizes): its lowest spatial frequencies, which is white
+    unit-variance noise again."""
+    latents = unpatchify_video_tokens(video_rows, num_latent_frames, latent_height, latent_width, channels, patch_size)
+    spectrum = torch.fft.fftshift(torch.fft.fft2(latents, norm="ortho"), dim=(-2, -1))
+    top, left = (latent_height - lowres_height) // 2, (latent_width - lowres_width) // 2
+    spectrum = spectrum[..., top : top + lowres_height, left : left + lowres_width].clone()
+    # The crop keeps one of the two rows and one of the two columns at the highest frequency, so the real part
+    # below has half their power: double it first (once for the corner the row and the column share).
+    spectrum[..., 0, :] *= 2**0.5
+    spectrum[..., 1:, 0] *= 2**0.5
+    lowres = torch.fft.ifft2(torch.fft.ifftshift(spectrum, dim=(-2, -1)), norm="ortho").real
+    return patchify_video_latents(lowres, patch_size)
+
+
+def frame_color(rows: torch.Tensor, num_latent_frames: int, channels: int) -> torch.Tensor:
+    """The mean of each latent frame's channels, `(frames, channels)`, of frame-major rows."""
+    return rows.reshape(num_latent_frames, -1, channels, rows.shape[-1] // channels).mean((1, 3))
+
+
+def lowres_handoff_rows(
+    lowres_rows: torch.Tensor,
+    noise_rows: torch.Tensor,
+    sigma: float,
+    num_latent_frames: int,
+    latent_height: int,
+    latent_width: int,
+    channels: int,
+    patch_size,
+    lowres_height: int,
+    lowres_width: int,
+    mode: str = "trilinear",
+    upscaler: Callable[[torch.Tensor, tuple[int, int]], torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Full-resolution rows at `sigma` from the clean low-resolution estimate: a `mode` upscale in space, re-noised
+    with the request's own noise (the noise the low-res stage started from, at full resolution)."""
+    latents = unpatchify_video_tokens(lowres_rows, num_latent_frames, lowres_height, lowres_width, channels, patch_size)
+    # The only place the latent is upscaled.
+    if mode == "learned":
+        upscaled = upscaler(latents, (latent_height, latent_width))
+    elif mode == "bicubic":
+        frames = latents[0].transpose(0, 1)  # each frame on its own, so no frame bleeds into the next
+        frames = torch.nn.functional.interpolate(frames, size=(latent_height, latent_width), mode="bicubic")
+        upscaled = frames.transpose(0, 1)[None]
+    else:
+        upscaled = torch.nn.functional.interpolate(
+            latents, size=(num_latent_frames, latent_height, latent_width), mode="trilinear"
+        )
+    return (1.0 - sigma) * patchify_video_latents(upscaled, patch_size) + sigma * noise_rows
+
+
 @dataclass
 class MiniMaxH3Output:
     """One generation. `audio` is `(1, 2, samples)`; `video` is `(1, 3, F, H, W)` float for `"rgb_float"`
@@ -666,6 +919,11 @@ def _skip_decode_warm() -> bool:
     return os.environ.get("MINIMAX_H3_WARMUP_SKIP_DECODE_WARM", "0") == "1"
 
 
+#: Set to the request keys a voice job on the split recipe is served with (`KEY=VALUE`, space-separated), it makes a
+#: ref2va pipeline's warm-up end with one such clip (`warm_split_voice`): that job's first clip then compiles nothing.
+WARMUP_SPLIT_VOICE_ENV = "MINIMAX_H3_WARMUP_SPLIT_VOICE"
+
+
 def _is_host_rank() -> bool:
     return not ttnn.using_distributed_env() or int(ttnn.distributed_context_get_rank()) == 0
 
@@ -676,6 +934,31 @@ _TQDM_BAR_FORMAT = "\033[A\r\033[K{l_bar}{bar}{r_bar}\n"
 _PROMPT_WARM_LAYERS = 4
 
 
+def _rope_tables(
+    position_ids: torch.Tensor, *, rope_freq_dim: int, rope_theta: float, head_dim: int
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """`prepare_rope_tables(*build_rope_tables(position_ids), head_dim)` bit for bit, with the trig run once per
+    distinct coordinate of an axis instead of once per row.
+
+    A clip whose prompt or voice length is new builds these tables between two forwards, and its tens of
+    thousands of rows hold a few hundred distinct times and a few dozen heights and widths.
+    """
+    # Distinct by float32 bit pattern, the type build_rope_tables computes in.
+    bits = position_ids.to(torch.float32).view(torch.int32)
+    cos, sin = torch.ones(len(bits), head_dim), torch.zeros(len(bits), head_dim)
+    for axis in range(3):
+        values, value_of_row = torch.unique(bits[:, axis], return_inverse=True)
+        only = torch.zeros(len(values), 3)
+        only[:, axis] = values.view(torch.float32)
+        tables = build_rope_tables(only, rope_freq_dim=rope_freq_dim, rope_theta=rope_theta)
+        # The prepared table gives each axis its own block of columns, so a row's block depends on its
+        # coordinate on this axis alone. The columns past the three blocks stay at cos 1 and sin 0.
+        block = slice(2 * rope_freq_dim * axis, 2 * rope_freq_dim * (axis + 1))
+        for table, distinct in zip((cos, sin), prepare_rope_tables(*tables, head_dim)):
+            torch.index_select(distinct[:, block], 0, value_of_row, out=table[:, block])
+    return cos, sin
+
+
 def _tqdm_spacer() -> None:
     sys.stderr.write("\n")
     sys.stderr.flush()
@@ -683,6 +966,10 @@ def _tqdm_spacer() -> None:
 
 _TRANSFORMER_FILE_ENV = "H3_TRANSFORMER_FILE"
 _TRANSFORMER_LAYOUT_ENV = "H3_TRANSFORMER_LAYOUT"
+#: The 10Eros-Max v1.0 Turbo builds (8 forwards; Mystic is `v1tm`, or `v1tm025` for its 0.25 fuse), by the file stems
+#: their server loads them under: `policy.SOL_DEFAULT_ON` covers Mystic with the weights in
+#: `policy.SOL_DEFAULT_ON_WEIGHTS`, and Turbo itself (`v1t`) runs dense unless `H3_SOL_ATTN=1` asks.
+EROS_MAX_TURBO_STEMS = ("v1t", "v1tm", "v1tm025")
 
 
 def _transformer_file_from_env() -> tuple[Path | None, str]:
@@ -718,13 +1005,35 @@ def _transformer_file_from_env() -> tuple[Path | None, str]:
 _CALL_TORCH_THREADS = 8
 
 
-class MiniMaxH3Pipeline:
+class MiniMaxH3Pipeline(PipelineAPIMixin):
     """`t2va` and `fl2va` on a Blackhole mesh. Build with `create_pipeline`."""
 
     # PDD output heads (none unless the transformer file carries them); class defaults so a pipeline built
     # without __init__ (the unit tests) schedules as before.
     _pdd: dict | None = None
     _pdd_active: tuple | None = None
+    _latent_upscaler: LatentUpscaler | None = None  # built at load, only when `LOWRES_UPSCALER_ENV` names its file
+    # The `VAE_TILE_OVERLAP_32` jobs (latent frames, height, width) whose 32 px decode this pipeline has built.
+    _overlap_32_built: frozenset[tuple[int, int, int]] = frozenset()
+    transformer_file: Path | None = None
+    # Whether a reference soundtrack is encoded zero-padded to the fixed 604 hops (`encode_references`).
+    _reference_audio_pad_to_max_duration = True
+    #: True: the ref2va audio encoder is a permanent row of the residency table (the vision tower's way): no module
+    #: evicts it, so a new reference soundtrack pays no reload; its weights stay on device. None, with no word from
+    #: the host: True beside a kept VAE (co-resident tasks, `vae_residency_mode` "keep") unless the denoise is traced
+    #: and the encoder T-sharded on the quad. False turns it off. Read when the residency table is filled.
+    keep_audio_encoder: bool | None = None
+    _audio_encoder_kept: bool = False  # what `_register_residency` made of it
+    _preset_audio_t_shard: bool = False  # the mesh preset's `audio_t_shard`
+    _audio_t_shard_key: str | None = None  # `MINIMAX_H3_AUDIO_T_SHARD` as the build found it
+    #: Mesh shapes on which this model leaves the preset's `audio_t_shard` off (`audio_t_shard`).
+    _audio_t_shard_off_meshes: frozenset[tuple[int, ...]] = frozenset()
+    _audio_encoder_t_sharded: bool | None = None  # the split `_build_audio_encoder` gave `_audio_encoder`
+    #: Rows of a second, shorter condition-video upload buffer; None: the cap's alone. A request whose condition
+    #: rows fit sends and projects these rows instead of the cap's. The source-table rows from the stream's end to
+    #: the cap are never read (`_assembly_indices`), so the result is the same. Start + last + six sheet pictures
+    #: (1008 rows each on 1344x768) fit; a longer reference takes the cap's rows.
+    condition_video_short_rows: int | None = 8192
 
     def __init__(
         self,
@@ -757,13 +1066,17 @@ class MiniMaxH3Pipeline:
         encoder_dynamic_length: bool | None = None,
         agmm_mode: AgmmMode | str | None = None,
         precompute_adaln_modulation: bool = True,
+        ff1_output_dtype: ttnn.DataType | None = None,
+        vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length` serves every packed length up to `max_sequence_length` with one program set per
         length class (eager only). It is the 4x8 presets' default on both architectures; `_resolve_denoise_path` has
         the precedence (kwarg > MINIMAX_H3_DYNAMIC_LENGTH > preset) and how the bucketed kwargs keep that path.
-        `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks that path's
-        all-gather matmul pins. `precompute_adaln_modulation` projects every step's adaLN tables once at the start of a
-        denoise instead of once a step; `trace_denoise` configs always project once a step.
+        `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > the checkpoint's default, see
+        `resolve_agmm_mode`) picks the all-gather matmul pins. `precompute_adaln_modulation` projects every step's
+        adaLN tables once at the start of a denoise instead of once a step; `trace_denoise` configs always project
+        once a step. `ff1_output_dtype` (e.g. `ttnn.bfloat8_b`, lossy) is the DiT feed-forward's ff1 -> ff2
+        intermediate dtype (None: bfloat16).
 
         `encoder_dynamic_length` does the same for the prompt encoder; None turns it on with `dynamic_length` where
         the mesh preset enables it (the Blackhole 4x8 and 4x32), for t2va/fl2va only.
@@ -772,6 +1085,9 @@ class MiniMaxH3Pipeline:
         pipeline's task. A task that is not coresident ignores `vae_residency_mode`: loading the transformer already
         evicts the video VAE."""
         self.mesh_device = mesh_device
+        # VSA (video sparse attention): None leaves the dense path untouched; a config runs the
+        # whole packed sequence in VSA tile order. t2va / fl2va layouts only.
+        self.vsa_config = vsa_config
         self.weights_dir = Path(weights_dir)
         self.video_shift = VIDEO_SHIFT if video_shift is None else float(video_shift)
         self.audio_shift = AUDIO_SHIFT if audio_shift is None else float(audio_shift)
@@ -784,12 +1100,10 @@ class MiniMaxH3Pipeline:
             # A ring collective on a 1D line fabric aborts, so the open fabric wins over the preset.
             fabric_is_line = ttnn.get_fabric_config(mesh_device) == ttnn.FabricConfig.FABRIC_1D
             topology = ttnn.Topology.Linear if fabric_is_line else preset["topology"]
-        residency = preset.get("residency", MiniMaxH3Residency())
-        coresident = task in residency.coresident_tasks if coresident is None else coresident
-        env_audio_t_shard = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
-        self.audio_t_shard = (
-            env_audio_t_shard == "1" if env_audio_t_shard is not None else preset.get("audio_t_shard", False)
-        )
+        residency_preset = preset.get("residency", MiniMaxH3Residency())
+        coresident = task in residency_preset.coresident_tasks if coresident is None else coresident
+        self._preset_audio_t_shard = preset.get("audio_t_shard", False)
+        self._audio_t_shard_key = os.environ.get("MINIMAX_H3_AUDIO_T_SHARD")
         self.coresident = coresident
         path = _resolve_denoise_path(
             preset,
@@ -802,15 +1116,22 @@ class MiniMaxH3Pipeline:
         self.trace_denoise = path.trace_denoise
         self.bucket_denoise = path.bucket_denoise
         self.dynamic_length = path.dynamic_length
-        self.agmm_mode = resolve_agmm_mode(agmm_mode)
+        if self.dynamic_length and self.trace_denoise and self.vsa_config is not None:
+            raise ValueError(
+                "VSA with trace_denoise needs the bucketed path; dynamic_length re-captures per length "
+                "and would replay a stale routing plan (see tracked follow-up)"
+            )
+        # None leaves the mode to MINIMAX_H3_AGMM_MODE, then to the checkpoint's default (resolved per block).
+        self.agmm_mode = None if agmm_mode is None else AgmmMode(agmm_mode)
         self.precompute_adaln_modulation = precompute_adaln_modulation
+        self.ff1_output_dtype = ff1_output_dtype
         self.dit_fsdp, fsdp_source = _resolve_dit_fsdp(
             preset, dit_fsdp=dit_fsdp, task=task, dynamic_length=self.dynamic_length
         )
         source = f" (from {_DYNAMIC_LENGTH_ENV})" if path.dynamic_from_env else ""
         fsdp = "on" if self.dit_fsdp else "off"
         self._host_log(f"denoise path: {path.name}{source}; dit_fsdp: {fsdp} ({fsdp_source})")
-        vae_mode = residency.vae_residency_mode if vae_residency_mode is None else vae_residency_mode
+        vae_mode = residency_preset.vae_residency_mode if vae_residency_mode is None else vae_residency_mode
         _check_vae_residency_mode(vae_mode)
         self.vae_residency_mode = vae_mode if coresident else "keep"
         self.use_persistent_ccl_buffers = (
@@ -829,14 +1150,19 @@ class MiniMaxH3Pipeline:
         self._request_state = _BucketState()
         # Sol-Attn request the transformer's ring attention is set up for (None: dense); see `_set_sol_attention`.
         self._sol_key: tuple | None = None
+        self._sol_schedule: SolSchedule | None = None
         self._force_bucket: int | None = None
         self._force_pad_to: int | None = None
         self._force_prompt_pad: int | None = None
         self._force_vision_pad: int | None = None
         self._warm_encoder_layers: int | None = None
+        self._prompt_reuse: dict[tuple[str, ...], tuple[torch.Tensor, torch.Tensor] | None] = {}
+        self._reference_rows: dict = {}  # `encode_references`' kept rows, of this pipeline's encoders
+        self._keyframe_reuse: dict[tuple[str, ...], torch.Tensor] = {}
         self._tt_video = StateTensor()
         self._tt_audio = StateTensor()
         self._tt_cond_video = StateTensor()
+        self._tt_cond_video_short = StateTensor()
         self._tt_cond_audio = StateTensor()
         self._tt_video_out_idx = StateTensor()
         self._tt_audio_out_idx = StateTensor()
@@ -911,7 +1237,7 @@ class MiniMaxH3Pipeline:
             if "bucket_ladder" not in preset:
                 raise ValueError(f"mesh shape {shape} has no preset bucket ladder; pass bucket_ladder explicitly")
             bucket_ladder = preset["bucket_ladder"][task]
-        self.bucket_ladder = tuple(bucket_ladder)
+        self.bucket_ladder = self._ladder_with_floor_rungs(tuple(bucket_ladder))
         validate_bucket_ladder(self.bucket_ladder, self.sp_factor * ttnn.TILE_SIZE)
         self.arena_caps = arena_caps or preset.get(f"{task}_arena_caps") or MiniMaxH3ArenaCaps.for_task(task)
         self.arena_caps.validate()
@@ -1036,30 +1362,40 @@ class MiniMaxH3Pipeline:
             self.vae_config,
             task=self.task,
             mesh_device=self.mesh_device,
-            weight_loader=self._cache_submodel,
+            weight_loader=self._load_vae_module,
             ccl_manager=self.vae_ccl_manager,
-            dtype=ttnn.bfloat16,
+            # The encoder's dtype (the decoder takes none). H3_VAE_ENCODER_BF16=1: bfloat16, which gave a real start
+            # picture's latent less gain than float32 (default; HiFi4 convs on Blackhole only): darker highlights.
+            dtype=ttnn.bfloat16 if os.environ.get("H3_VAE_ENCODER_BF16") == "1" else ttnn.float32,
             device_stitch=yuv,
             pixel_denorm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD) if unit_pixels else None,
             pixel_norm=(MINIMAX_H3_PIXEL_MEAN, MINIMAX_H3_PIXEL_STD),
             readback_uint8=self.vae_output_type == "uint8",
             waves_per_device=self.vae_waves_per_device,
+            # H3_VAE_ASSEMBLE_BESIDE_DECODE=0: assemble the clip after the decode, not beside it (default: beside).
+            assemble_beside_decode=os.environ.get("H3_VAE_ASSEMBLE_BESIDE_DECODE") != "0",
+            # H3_VAE_TILE_OVERLAP: the decode's tile overlap in px (default: the VAE's 64, and per job what
+            # `vae_tile_overlap` lists); set, the strip stitch also packs every spare mesh column.
+            decode_tile_overlap=int(os.environ[VAE_TILE_OVERLAP_ENV]) if VAE_TILE_OVERLAP_ENV in os.environ else None,
+            # H3_VAE_DECODER_MM_FIDELITY: math fidelity of the decoder blocks' matmuls and attention, set per job.
+            decoder_matmul_fidelity=self._decoder_fidelity(),
         )
         self._vae.load_state(self._read_safetensors("vae"))
-
-        if not self.coresident:
-            self._text_encoder.register_coresident_exclusions(self._transformer, *self._vae.modules)
-            self._transformer.register_coresident_exclusions(self._text_encoder, *self._vae.modules)
-            for module in self._vae.modules:
-                module.register_coresident_exclusions(self._text_encoder, self._transformer)
-            # The video VAE decoder needs most of DRAM, so the ref2va reference encoders yield to it and reload
-            # on demand via `MiniMaxH3Vae._ensure_loaded`.
-            self._vae.decoder.register_coresident_exclusions(
-                *(module for module in self._vae.modules if module is not self._vae.decoder)
-            )
+        if upscaler_file := os.environ.get(LOWRES_UPSCALER_ENV):
+            # Built here, never at a request: a trace's replay may overwrite a buffer allocated after its capture.
+            self._latent_upscaler = LatentUpscaler(upscaler_file, mesh_device=self.mesh_device)
+        self._build_vision_tower()
+        self._build_audio_decoder()
+        if self.task == "ref2va":
+            self._build_audio_encoder()
+        self._register_residency()
 
         if self.coresident:
-            self._prepare_transformer()
+            transformer = self._prepare_transformer()
+            # At the build, ahead of every trace capture: a worker that captures its audio decode traces before its
+            # first forward gets its tables too (none can be allocated under a live trace).
+            if self._adaln_precompute:
+                self._allocate_adaln_tables(transformer)
         self._prepare_text_encoder()
         self._prepare_audio_decoder()
         if self.coresident:
@@ -1071,6 +1407,11 @@ class MiniMaxH3Pipeline:
             self._warmup_on_init()
 
     # ------------------------------------------------------------------ construction
+
+    @classmethod
+    def _base_partitions(cls, task: str) -> tuple[str, ...]:
+        transformer = "transformer_ref" if task == "ref2va" else "transformer"
+        return (transformer, "text_encoder", "vae", "audio_vae")
 
     @classmethod
     def create_pipeline(
@@ -1104,6 +1445,7 @@ class MiniMaxH3Pipeline:
         encoder_dynamic_length: bool | None = None,
         agmm_mode: AgmmMode | str | None = None,
         precompute_adaln_modulation: bool = True,
+        ff1_output_dtype: ttnn.DataType | None = None,
         **subclass_kwargs,
     ) -> "MiniMaxH3Pipeline":
         """`task="t2va"` serves both t2va and fl2va; `task="ref2va"` loads `transformer_ref/`.
@@ -1117,18 +1459,12 @@ class MiniMaxH3Pipeline:
         presets' default; kwarg > MINIMAX_H3_DYNAMIC_LENGTH=0|1 > preset) replaces the bucket ladder by the live
         padded length up to `max_sequence_length`; passing any bucketed kwarg instead keeps that path. `dit_fsdp`
         (MINIMAX_H3_DIT_FSDP=0|1 > kwarg > preset) is on by default for dynamic-length ref2va, see `_resolve_dit_fsdp`.
-        `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > `balanced`) picks the dynamic-length
-        path's all-gather matmul pins. `precompute_adaln_modulation` (default on) projects the adaLN tables once a
-        denoise instead of once a step; `trace_denoise` configs always project once a step.
+        `agmm_mode` (`accurate` / `balanced`; kwarg > MINIMAX_H3_AGMM_MODE > the checkpoint's default, see
+        `resolve_agmm_mode`) picks the all-gather matmul pins. `precompute_adaln_modulation` (default on) projects
+        the adaLN tables once a denoise instead of once a step; `trace_denoise` configs always project once a step.
+        `ff1_output_dtype`: see `__init__`.
         """
-        transformer_subfolder = "transformer_ref" if task == "ref2va" else "transformer"
-        weights_dir = resolve_weights_dir(
-            transformer_subfolder,
-            "text_encoder",
-            "vae",
-            "audio_vae",
-            weights_dir=weights_dir,
-        )
+        weights_dir = resolve_weights_dir(*cls._base_partitions(task), weights_dir=weights_dir)
         return cls(
             mesh_device=mesh_device,
             weights_dir=weights_dir,
@@ -1158,6 +1494,7 @@ class MiniMaxH3Pipeline:
             encoder_dynamic_length=encoder_dynamic_length,
             agmm_mode=agmm_mode,
             precompute_adaln_modulation=precompute_adaln_modulation,
+            ff1_output_dtype=ff1_output_dtype,
             **subclass_kwargs,
         )
 
@@ -1167,9 +1504,13 @@ class MiniMaxH3Pipeline:
             raise FileNotFoundError(f"no {subfolder}/config.json under {self.weights_dir}")
         return {k: v for k, v in json.loads(path.read_text()).items() if not k.startswith("_")}
 
+    def _partition_dir(self, subfolder: str) -> Path:
+        """Where a partition's files are; HyperFlow Flash keeps its transformer in a folder of its own."""
+        return self.weights_dir / subfolder
+
     def _safetensors_files(self, subfolder: str) -> list[Path]:
         """The safetensors files of a partition: the index's shards, else the single file."""
-        directory = self.weights_dir / subfolder
+        directory = self._partition_dir(subfolder)
         index = directory / "diffusion_pytorch_model.safetensors.index.json"
         if index.is_file():
             return [directory / shard for shard in sorted(set(json.loads(index.read_text())["weight_map"].values()))]
@@ -1186,6 +1527,23 @@ class MiniMaxH3Pipeline:
         for path in self._safetensors_files(subfolder):
             state.update(load_file(str(path)))
         return state
+
+    def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
+        """A few named tensors from the transformer partition, without reading the other 62 GB."""
+        from safetensors import safe_open
+
+        directory = self._partition_dir(self.transformer_subfolder)
+        index = directory / "diffusion_pytorch_model.safetensors.index.json"
+        if index.is_file():
+            weight_map = json.loads(index.read_text())["weight_map"]
+            shards = {key: directory / weight_map[key] for key in keys}
+        else:
+            shards = {key: directory / "diffusion_pytorch_model.safetensors" for key in keys}
+        tensors = {}
+        for key, shard in shards.items():
+            with safe_open(str(shard), framework="pt", device="cpu") as handle:
+                tensors[key] = handle.get_tensor(key)
+        return tensors
 
     def _transformer_cache_name(self) -> str:
         if self.transformer_file is None:
@@ -1217,18 +1575,21 @@ class MiniMaxH3Pipeline:
         )
         return {"contract": contract, "heads": heads, "shifts": shifts, "device": {}}
 
-    def _pdd_device_heads(self, transformer, indices: list[int], weights: dict[str, torch.Tensor]) -> list[dict]:
+    def _pdd_device_heads(
+        self, transformer, indices: dict[str, list[int]], weights: dict[str, torch.Tensor]
+    ) -> list[dict]:
         """Per-step fused `(weight, bias)` device tensors for both output heads, built once per partition."""
-        key = (id(transformer), tuple(indices))
+        key = (id(transformer), *(tuple(indices[modality]) for modality in comfy_h3.PDD_HEADS))
         steps = self._pdd["device"].get(key)
         if steps is not None and all(t.is_allocated() for s in steps for pair in s.values() for t in pair):
             return steps
         steps = []
-        for i in range(len(indices) - 1):
+        for i in range(len(indices["video"]) - 1):
             entry = {}
             for modality, (_src, dst) in comfy_h3.PDD_HEADS.items():
                 linear = getattr(transformer, dst)
-                w, b = comfy_h3.pdd_fuse(*self._pdd["heads"][modality], weights[modality], indices[i], indices[i + 1])
+                start, end = indices[modality][i : i + 2]
+                w, b = comfy_h3.pdd_fuse(*self._pdd["heads"][modality], weights[modality], start, end)
                 linear.weight.load_torch_tensor(w.transpose(0, 1).contiguous())
                 linear.bias.load_torch_tensor(b.reshape(1, -1))
                 entry[dst] = (linear.weight.data, linear.bias.data)
@@ -1266,7 +1627,7 @@ class MiniMaxH3Pipeline:
             logger.info(message)
 
     def _log(self, message: str) -> None:
-        """Generation logs: host rank, measured call only. Warmup is silent."""
+        """Generation logs: host rank, measured call only. Warmup is silent but for its as-served requests."""
         if self._log_generation:
             self._host_log(message)
 
@@ -1491,40 +1852,43 @@ class MiniMaxH3Pipeline:
         )
 
     def _prepare_text_encoder(self):
-        """Load the on-device Qwen3-VL conditioner. ``cache.load_model`` no-ops if already resident."""
-        load_minimax_h3_text_encoder_weights(
-            self._text_encoder,
-            self.weights_dir / "text_encoder",
-            parallel_config=self.encoder_parallel_config,
-            mesh_device=self.mesh_device,
-            is_fsdp=True,
-        )
+        """Make the on-device Qwen3-VL conditioner resident."""
+        self._load_resident(self._text_encoder)
         return self._text_encoder
 
+    def _build_vision_tower(self) -> None:
+        """Build the Qwen3-VL vision tower, weights not loaded; `_prepare_vision_tower` loads them."""
+        if self.sp_factor > 1:
+            self._host_log(f"building the Qwen3-VL vision tower (tp{self.tp_factor}_sp{self.sp_factor})")
+            self._vision_parallel_config = EncoderParallelConfig(
+                tensor_parallel=ParallelFactor(mesh_axis=self.tp_axis, factor=self.tp_factor),
+                sequence_parallel=ParallelFactor(mesh_axis=self.sp_axis, factor=self.sp_factor),
+            )
+            self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
+                self.weights_dir / "text_encoder",
+                mesh_device=self.mesh_device,
+                parallel_config=self._vision_parallel_config,
+                ccl_manager=self.vae_ccl_manager,
+                load_weights=False,
+                kv_gather_capacity=(
+                    self.vision_patch_ladder[-1]
+                    if self.vision_patch_ladder is not None
+                    else padded_sequence_length(MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES, self.sp_factor)
+                ),
+                use_persistent_ccl_buffers=self.use_persistent_ccl_buffers,
+            )
+        else:
+            self._host_log("building the Qwen3-VL vision tower (replicated)")
+            # Replicated: only names the weight cache.
+            self._vision_parallel_config = self.vae_parallel_config
+            self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
+                self.weights_dir / "text_encoder", mesh_device=self.mesh_device, load_weights=False
+            )
+
     def _prepare_vision_tower(self):
-        if self._vision_tower is None:
-            if self.sp_factor > 1:
-                self._host_log(f"building the Qwen3-VL vision tower (tp{self.tp_factor}_sp{self.sp_factor})")
-                self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
-                    self.weights_dir / "text_encoder",
-                    mesh_device=self.mesh_device,
-                    parallel_config=EncoderParallelConfig(
-                        tensor_parallel=ParallelFactor(mesh_axis=self.tp_axis, factor=self.tp_factor),
-                        sequence_parallel=ParallelFactor(mesh_axis=self.sp_axis, factor=self.sp_factor),
-                    ),
-                    ccl_manager=self.vae_ccl_manager,
-                    kv_gather_capacity=(
-                        self.vision_patch_ladder[-1]
-                        if self.vision_patch_ladder is not None
-                        else padded_sequence_length(MINIMAX_H3_MAX_DECODABLE_KEYFRAME_PATCHES, self.sp_factor)
-                    ),
-                    use_persistent_ccl_buffers=self.use_persistent_ccl_buffers,
-                )
-            else:
-                self._host_log("building the Qwen3-VL vision tower (replicated)")
-                self._vision_tower, self._vision_config = build_minimax_h3_vision_tower(
-                    self.weights_dir / "text_encoder", mesh_device=self.mesh_device
-                )
+        if self._vision_tower is None:  # a serving task switch dropped it
+            self._build_vision_tower()
+        self._load_resident(self._vision_tower)
         return self._vision_tower
 
     def encode_prompt(
@@ -1706,6 +2070,36 @@ class MiniMaxH3Pipeline:
         )
         return taps[0], tags
 
+    def _encode_request_prompt(
+        self,
+        flavor: str,
+        prompt: str,
+        keyframes: Sequence[Image.Image],
+        references: Sequence[MiniMaxH3PreparedReference] = (),
+    ) -> tuple[ttnn.Tensor, torch.Tensor]:
+        """`encode_prompt` for a request. One that repeats the prompt and the keyframes or references of one of the
+        last `_PROMPT_REUSE_KEPT` requests, as every clip of a stream does, keeps a host copy of its encode, and from
+        its third run on uploads that copy instead of running the encoder. `MINIMAX_H3_PROMPT_REUSE=0` encodes every
+        request."""
+        if os.environ.get(_PROMPT_REUSE_ENV, "1").strip() == "0":
+            return self.encode_prompt(prompt, keyframes=keyframes, references=references)
+        key = prompt_reuse_key(flavor, prompt, keyframes, references)
+        seen = key in self._prompt_reuse
+        kept = self._prompt_reuse.pop(key, None)
+        if kept is None:
+            prompt_embeds, tags = self.encode_prompt(prompt, keyframes=keyframes, references=references)
+            # Reading the encode back waits for the encoder (0.05 s of a 10 s clip), so a request pays it only once
+            # it has repeated. The encoder's gather leaves the same rows on every device: one copy stands for all.
+            kept = (local_device_to_torch(prompt_embeds), tags) if seen else None
+        else:
+            self._log(f"prompt encode reused: {kept[1].shape[0]} presentation tokens uploaded")
+            prompt_embeds, tags = bf16_tensor(kept[0], device=self.mesh_device), kept[1]
+        # Most recent last: the oldest goes first.
+        self._prompt_reuse[key] = kept
+        while len(self._prompt_reuse) > _PROMPT_REUSE_KEPT:
+            del self._prompt_reuse[next(iter(self._prompt_reuse))]
+        return prompt_embeds, tags
+
     def _prepare_host_text_encoder(self):
         """The released Qwen3-VL conditioner on the host (CPU), loaded once, for `encode_prompt_host`."""
         if self._host_text_encoder is None:
@@ -1796,7 +2190,42 @@ class MiniMaxH3Pipeline:
     def _dit_weight_mode(self) -> str:
         return "resident_adaln_fsdp" if self.dit_fsdp else "resident_adaln"
 
+    def _table_floor_rungs(self) -> tuple[int, ...]:
+        """The ladder rungs whose fused matmuls read the block table with its floor (`agmm_block_size`): none."""
+        return ()
+
+    def _table_floor_rows(self) -> frozenset[int]:
+        """`_table_floor_rungs` as the transformer reads them: token rows per device."""
+        return frozenset(rung // self.sp_factor for rung in self._table_floor_rungs())
+
+    def _balanced_pin_rows(self) -> frozenset[int]:
+        """The token rows per device whose fused matmuls run the BALANCED pins in another mode (`agmm_pins`): none."""
+        return frozenset()
+
+    def _balanced_pins_at(self, rung: int, canvas: tuple[int, int]) -> bool:
+        """Whether a request at `rung` on the latent `canvas` (height, width) runs `_balanced_pin_rows`' pins."""
+        return True
+
+    def _table_key_request(self, rung: int, request: dict) -> dict | None:
+        """`request` on a canvas `_balanced_pins_at` turns down at `rung`, for warmup to compile that rung's other
+        programs; None for a rung every canvas runs alike."""
+        return None
+
+    def _own_ladder_rungs(self) -> tuple[int, ...]:
+        """The rungs this model adds to the ladder it is given: its table-floor rungs."""
+        return self._table_floor_rungs()
+
+    def _ladder_with_floor_rungs(self, ladder: tuple[int, ...]) -> tuple[int, ...]:
+        """`ladder` with this model's own rungs under its top rung added: a rung nothing is served at reads no
+        table."""
+        if not ladder:
+            return ladder
+        missing = {rung for rung in self._own_ladder_rungs() if rung < ladder[-1]} - set(ladder)
+        return tuple(sorted({*ladder, *missing})) if missing else ladder
+
     def _build_transformer(self) -> MiniMaxH3Transformer3DModel:
+        # Read again: a live pipeline whose class was swapped (HyperFlow Flash prunes the layout) builds its own.
+        self.transformer_config = self._read_config(self.transformer_subfolder)
         config = {k: v for k, v in self.transformer_config.items() if k not in ("rope_freq_dim", "rope_theta")}
         config["patch_size"] = tuple(config["patch_size"])
         if self._adaln_t_table is not None:
@@ -1817,6 +2246,12 @@ class MiniMaxH3Pipeline:
             kv_gather_capacity=self.kv_gather_capacity,
             dynamic_length=self.dynamic_length,
             agmm_mode=self.agmm_mode,
+            agmm_table_floor_rows=self._table_floor_rows(),
+            agmm_balanced_rows=self._balanced_pin_rows(),
+            pruned_speed_defaults=self.transformer_file is None
+            or self.transformer_file.stem not in PRUNED_SPEED_DEFAULTS_OFF,
+            ff1_output_dtype=self.ff1_output_dtype,
+            vsa_config=self.vsa_config,
         )
 
     @property
@@ -1840,55 +2275,71 @@ class MiniMaxH3Pipeline:
         if not self._transformer.is_loaded():
             # Per-shape tensors are reused only for as long as the weights they were bound beside stay loaded.
             for state in (*self._buckets.values(), self._request_state):
-                state.shape_key = None
+                state.shape_key = state.host_tables = None
             self._index_shape_key = None
-        cache.load_model(
-            self._transformer,
-            model_name=MODEL_NAME,
-            subfolder=f"{self._transformer_cache_name()}_{self._dit_weight_mode()}",
-            parallel_config=self.dit_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            get_torch_state_dict=self._read_transformer_state,
-            ccl_manager=self.ccl_manager,
-        )
+        self._load_resident(self._transformer)
         return self._transformer
+
+    @property
+    def _transformer(self) -> MiniMaxH3Transformer3DModel:
+        try:
+            return self.__dict__["_transformer"]
+        except KeyError:
+            raise AttributeError("_transformer") from None
+
+    @_transformer.setter
+    def _transformer(self, transformer: MiniMaxH3Transformer3DModel) -> None:
+        # A transformer assigned after the build (a serving weights switch builds one, places its weights and assigns
+        # it) takes the old one's place in `residency` at once, not at its first load: until then the other entries
+        # would evict the old one in its place.
+        self.__dict__["_transformer"] = transformer
+        if "residency" in self.__dict__:
+            self._register_residency()
 
     @property
     def patch_size(self) -> tuple[int, int, int]:
         return tuple(self.transformer_config["patch_size"])
 
-    def _device_metadata(self, layout: MiniMaxH3PackedSequence, padded_len: int) -> tuple[ttnn.Tensor, ttnn.Tensor]:
-        """Rotary tables for the padded global sequence, sharded on SP the way the model fractures it.
+    def _device_metadata(
+        self, layout: MiniMaxH3PackedSequence, padded_len: int, vsa_geometry: MiniMaxH3VSAGeometry | None = None
+    ) -> tuple[ttnn.Tensor, ttnn.Tensor]:
+        """Rotary tables for the padded global sequence as host tensors, sharded on SP the way the model
+        fractures it.
 
         Pad rows are excluded from attention by ring attention's `logical_n`, so their rotary values
         are arbitrary --- but they must exist, hence the zero tail rather than a shorter table.
+        Under VSA the rows are in tile order, pad slots repeating a real row of their tile.
         """
-        pad = padded_len - layout.sequence_length
         position_ids = layout.position_ids
+        if vsa_geometry is not None:
+            position_ids = vsa_geometry.permute_metadata(position_ids)
+        pad = padded_len - position_ids.shape[0]
         if pad:
             position_ids = torch.cat([position_ids, torch.zeros(pad, 3, dtype=position_ids.dtype)])
-        cos, sin = build_rope_tables(position_ids, rope_freq_dim=self.rope_freq_dim, rope_theta=self.rope_theta)
-        cos, sin = prepare_rope_tables(cos, sin, self.transformer_config["attention_head_dim"])
+        cos, sin = _rope_tables(
+            position_ids,
+            rope_freq_dim=self.rope_freq_dim,
+            rope_theta=self.rope_theta,
+            head_dim=self.transformer_config["attention_head_dim"],
+        )
         rotary_dim = cos.shape[-1]
 
         def seq_sharded(t):
             # tt_dit's own from_torch, not ttnn's: `mesh_axes` is the wrapper's mesh-distribution
             # spec, and the row axis is fractured on SP exactly as the model fractures the sequence.
-            table = from_torch(
+            return from_torch(
                 t.reshape(1, 1, padded_len, rotary_dim),
                 device=self.mesh_device,
                 dtype=ttnn.float32,
                 mesh_axes=[..., self.sp_axis, None],
-                on_host=self.dynamic_length,  # tilized on the host: no device tilize keyed on the length
+                on_host=True,  # tilized on the host: no device tilize keyed on the length
             )
-            return ttnn.to_device(table, self.mesh_device) if self.dynamic_length else table
 
         return seq_sharded(cos), seq_sharded(sin)
 
     def _row_indices(self, values: torch.Tensor, padded_len: int) -> ttnn.Tensor:
-        """A per-row index tensor, ROW_MAJOR uint32 (what `ttnn.embedding` takes, so no device typecast; the
-        builders emit only values >= 0, so the bits equal int32's) and sharded on SP along the row axis."""
+        """A per-row index tensor on the host, ROW_MAJOR uint32 (what `ttnn.embedding` takes, so no device typecast;
+        the builders emit only values >= 0, so the bits equal int32's) and sharded on SP along the row axis."""
         pad = padded_len - values.shape[0]
         if pad:
             values = torch.cat([values, torch.zeros(pad, dtype=values.dtype)])
@@ -1898,6 +2349,7 @@ class MiniMaxH3Pipeline:
             dtype=ttnn.uint32,
             layout=ttnn.Layout.ROW_MAJOR,
             mesh_axes=[..., None, self.sp_axis],
+            on_host=True,
         )
 
     def _logical_length(self, value: int) -> ttnn.Tensor:
@@ -1910,7 +2362,7 @@ class MiniMaxH3Pipeline:
             mesh_axes=[..., None, None],
         )
 
-    def _replicated_indices(self, values: torch.Tensor) -> ttnn.Tensor:
+    def _replicated_indices(self, values: torch.Tensor, on_host: bool = False) -> ttnn.Tensor:
         """An index tensor, ROW_MAJOR uint32 and replicated -- `_row_indices` without the shard."""
         return from_torch(
             values.to(torch.int32).reshape(1, 1, 1, -1),
@@ -1918,10 +2370,20 @@ class MiniMaxH3Pipeline:
             dtype=ttnn.uint32,
             layout=ttnn.Layout.ROW_MAJOR,
             mesh_axes=[..., None, None],
+            on_host=on_host,
         )
 
-    def _select_bucket(self, seq_len: int) -> int:
-        """The rung this request pads to: `warmup`'s forced rung, else the smallest that fits."""
+    def _request_ladder(
+        self, keyframe_anchors: Sequence[str], seq_len: int, canvas: tuple[int, int] | None = None
+    ) -> tuple[int, ...]:
+        """The rungs a request with these keyframes, this length and this latent `canvas` (height, width) picks
+        from: the whole ladder."""
+        return self.bucket_ladder
+
+    def _select_bucket(
+        self, seq_len: int, keyframe_anchors: Sequence[str] = (), canvas: tuple[int, int] | None = None
+    ) -> int:
+        """The rung this request pads to: `warmup`'s forced rung, else the smallest of its ladder that fits."""
         if self._force_bucket is not None:
             rung = self._force_bucket
             if rung not in self.bucket_ladder:
@@ -1929,7 +2391,7 @@ class MiniMaxH3Pipeline:
             if seq_len > rung:
                 raise ValueError(f"forced bucket {rung} is smaller than the packed length {seq_len}")
             return rung
-        return select_bucket(seq_len, self.bucket_ladder)
+        return select_bucket(seq_len, self._request_ladder(keyframe_anchors, seq_len, canvas))
 
     def _padded_length(self, seq_len: int) -> int:
         """The unbucketed padded length: `warmup`'s forced length, else `seq_len` at the SP alignment. The
@@ -1946,6 +2408,15 @@ class MiniMaxH3Pipeline:
                 f"{self.max_sequence_length}; shorten the request or deploy with a larger max_sequence_length"
             )
         return pad_to
+
+    def _condition_video_buffer(self, num_cond: int, cap: int) -> tuple[StateTensor, int]:
+        """The upload buffer of a request's condition-video rows and its row count."""
+        short = self.condition_video_short_rows
+        if os.environ.get(_CONDITION_SHORT_ENV, "1").strip() == "0":
+            short = None
+        if short is not None and num_cond <= short < cap:
+            return self._tt_cond_video_short, short
+        return self._tt_cond_video, cap
 
     @staticmethod
     def _pad_host_rows(rows: torch.Tensor, capacity: int) -> torch.Tensor:
@@ -1973,10 +2444,11 @@ class MiniMaxH3Pipeline:
         a_len: int,
         v_len: int,
         rung: int,
+        vsa_geometry: MiniMaxH3VSAGeometry | None = None,
     ) -> ttnn.Tensor:
-        """Source-table row of each packed row: `[text | condition blocks | audio | video | pad]`.
+        """Source-table row of each packed row, on the host: `[text | condition blocks | audio | video | pad]`.
 
-        Pad rows point at source row 0 so the gathered content is finite.
+        Pad rows point at source row 0 so the gathered content is finite. Under VSA the rows are in tile order.
         """
         src = self._assembly_source_offsets(caps)
         indices = torch.zeros(rung, dtype=torch.int32)
@@ -1991,42 +2463,191 @@ class MiniMaxH3Pipeline:
         indices[pos : pos + a_len] = torch.arange(src["audio"], src["audio"] + a_len)
         pos += a_len
         indices[pos : pos + v_len] = torch.arange(src["video"], src["video"] + v_len)
+        if vsa_geometry is not None:
+            indices = vsa_geometry.permute_metadata(indices[: vsa_geometry.seq_len])
         if self._shard_assembly_indices:
             return self._row_indices(indices, rung)
-        return self._replicated_indices(indices)
+        return self._replicated_indices(indices, on_host=True)
 
-    def _output_indices(self, start: int, count: int, capacity: int) -> ttnn.Tensor:
+    def _output_indices(
+        self, start: int, count: int, capacity: int, vsa_geometry: MiniMaxH3VSAGeometry | None = None
+    ) -> ttnn.Tensor:
         """Padded-global-sequence row of each target row of one modality, at the arena capacity."""
         indices = torch.full((capacity,), start, dtype=torch.int32)
         indices[:count] = torch.arange(start, start + count)
+        if vsa_geometry is not None:
+            indices = vsa_geometry.untile_index[indices.long()].to(torch.int32)
         return self._replicated_indices(indices)
+
+    def _vsa_geometry(
+        self,
+        layout: MiniMaxH3PackedSequence,
+        grid: tuple[int, int, int],
+        keyframe_anchors: Sequence[str] = (),
+        canvas: tuple[int, int] | None = None,
+    ) -> MiniMaxH3VSAGeometry:
+        """Select the request's rung and lay its VSA tiles out in it. Host only.
+
+        Everything before the generated video is dense prefix: `[text | condition keyframes | audio]` for t2va /
+        fl2va, `[text | reference blocks | target audio]` for ref2va. Each run of one modality is its own 1D segment,
+        so a chunk never mixes a reference's audio with its frames. The rung is the smallest that holds the tiles in
+        whole 64-row blocks.
+        """
+        segments = prefix_segments_from_layout(layout, grid)
+        min_len = vsa_min_padded_len(segments, grid, self.sp_factor)
+        if self.bucket_denoise:
+            rung = self._select_bucket(min_len, keyframe_anchors, canvas=canvas)
+        else:
+            rung = self._padded_length(min_len)
+        geometry = build_vsa_geometry(segments, grid, sp_factor=self.sp_factor, padded_len=rung)
+        self._log(f"VSA geometry: {geometry.n_real_tiles} tiles in {geometry.n_blocks} blocks at rung {rung}")
+        return geometry
 
     # ------------------------------------------------------------------ decode
 
-    def _cache_submodel(self, module, subfolder: str, state: dict[str, torch.Tensor]) -> None:
-        """Load one VAE sub-model through the cache, keyed by its shape and conv3d blocking.
+    def _register_residency(self) -> None:
+        """Coresident tasks keep the text encoder and the transformer loaded; unless `vae_residency_mode` is "keep",
+        the transformer evicts the video VAE, which reloads (or gathers its shards) on its next use. Untraced and with
+        its stitcher / blender caches freed by an eviction hook, an offloaded VAE module releases no trace. Other
+        tasks evict each stage before the next one loads; the VAE encoders and the audio VAE halves yield to the video
+        VAE decoder, and the audio halves to the DiT. The vision tower is permanent.
+
+        Fills an empty table from the pipeline's current modules, so a second call leaves no module of an earlier one
+        behind, as a key or in another entry's `evicts`."""
+        self.__dict__.pop("residency", None)
+        transformer, text_encoder, decoder = self._transformer, self._text_encoder, self._vae.decoder
+        vae_modules = list(self._vae.modules)
+        # `keep_audio_encoder`: no module lists the audio encoder, so a new soundtrack finds it loaded. A T-sharded
+        # one too: the tail masks it uploads per soundtrack are freed with each encode, so a kept encoder holds
+        # nothing that was allocated after a trace's capture. Not by default on the quad's traced denoise, where a
+        # kept encoder is unmeasured.
+        keep = self.keep_audio_encoder
+        if keep is None:
+            kept_vae = self.coresident and self.vae_residency_mode == "keep"
+            keep = kept_vae and not (self.trace_denoise and self.audio_t_shard and ttnn.using_distributed_env())
+        self._audio_encoder_kept = keep
+        kept_audio = self._audio_encoder if self._audio_encoder_kept else None
+        audio = [m for m in (self._audio_encoder, self._audio_decoder) if m is not None and m is not kept_audio]
+        register = self.residency.register
+        if self.coresident:
+            evict_vae = self.vae_residency_mode != "keep"
+            # The reference encoders (ref2va's video VAE encoder and the audio encoder, unless kept) run before the
+            # denoise and not again until the next job's encode, so the transformer evicts them: with the VAE kept, the
+            # video reference's encode buffers then fit beside it job after job. They hold no trace, so their eviction
+            # releases none.
+            ref_encoders = [
+                m for m in (self._vae.video_encoder, self._audio_encoder) if m is not None and m is not kept_audio
+            ]
+            evicts = [*vae_modules, *(m for m in ref_encoders if m not in vae_modules)] if evict_vae else ref_encoders
+            register(transformer, self._transformer_spec(), evicts=evicts)
+            register(text_encoder, self._text_encoder_spec())
+            for module in vae_modules:
+                if not evict_vae:
+                    on_evict = () if module in ref_encoders else None
+                    register(module, self._vae_spec(module), on_evict=on_evict)
+                elif self.vae_residency_mode == "shard_decoder" and module is decoder:
+                    # ltx-rt: sharding the decoder before each denoise releases no trace, so the held denoise
+                    # traces survive it (main releases them here).
+                    register(
+                        module,
+                        self._vae_spec(module),
+                        mode=Shard(self.sp_axis, self.vae_ccl_manager),
+                        on_evict=(),
+                    )
+                else:
+                    register(module, self._vae_spec(module), on_evict=())
+        else:
+            register(text_encoder, self._text_encoder_spec(), evicts=[transformer, *vae_modules])
+            register(transformer, self._transformer_spec(), evicts=[text_encoder, *vae_modules, *audio])
+            encoders = [m for m in vae_modules if m is not decoder]
+            for module in encoders:
+                register(module, self._vae_spec(module), evicts=[text_encoder, transformer])
+            # The video VAE decoder needs most of DRAM, so the VAE encoders and the audio halves yield to it.
+            register(decoder, self._vae_spec(decoder), evicts=[text_encoder, transformer, *encoders, *audio])
+        if self._vision_tower is not None:  # None: dropped by a serving task switch, built again at its next use
+            register(
+                self._vision_tower,
+                {
+                    "model_name": MODEL_NAME,
+                    "subfolder": "vision_tower",
+                    "parallel_config": self._vision_parallel_config,
+                    "mesh_shape": tuple(self.mesh_device.shape),
+                    "mesh_device": self.mesh_device,
+                    # Keyed by the checkpoint shards' content, as ltx-rt's vision cache was.
+                    "sources": minimax_h3_vision_sources(self.weights_dir / "text_encoder"),
+                    "get_torch_state_dict": lambda: load_minimax_h3_vision_state_dict(
+                        self.weights_dir / "text_encoder"
+                    ),
+                },
+            )
+        if self._audio_encoder is not None:
+            register(self._audio_encoder, self._audio_encoder_spec(), on_evict=() if self.coresident else None)
+        register(self._audio_decoder, self._audio_decoder_spec())
+
+    def _load_resident(self, module: Module) -> None:
+        """Make `module` resident through `residency`.
+
+        A module put in after the build (a serving task switch gives the VAE its ref2v video encoder, or drops the
+        vision tower, which is then built again) has no entry: the table is filled again from the pipeline's current
+        modules, where a new module gets a new entry and a rebuilt one takes the place of the one it replaces."""
+        self._ensure_residency_entry(module)
+        self.residency.load(module)
+
+    def _ensure_residency_entry(self, module: Module) -> None:
+        if module not in self.residency._entries:
+            self._register_residency()
+
+    def _transformer_spec(self) -> dict:
+        # VSA adds the zero-init `to_gate_compress` weights, so it caches apart.
+        vsa = "_vsa" if self.vsa_config else ""
+        return {
+            "model_name": MODEL_NAME,
+            "subfolder": f"{self._transformer_cache_name()}_{self._dit_weight_mode()}{vsa}",
+            "parallel_config": self.dit_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            "get_torch_state_dict": self._read_transformer_state,
+            "ccl_manager": self.ccl_manager,
+        }
+
+    def _text_encoder_spec(self) -> dict:
+        return minimax_h3_text_encoder_spec(
+            self.weights_dir / "text_encoder",
+            parallel_config=self.encoder_parallel_config,
+            mesh_device=self.mesh_device,
+            is_fsdp=True,
+        )
+
+    def _vae_spec(self, module: Module) -> dict:
+        """One VAE sub-model's cache keywords, keyed by its shape and conv3d blocking.
 
         Each `(T, H, W)` sub-model holds its own shape-specialised conv3d weight layout, so the shape
         is part of the key; `conv3d_blocking_hash` covers the `C_in_block` and depth-to-space stride
         that `prepare_conv3d_weights` bakes into the cached bytes, exactly as `vae_wan2_1` does. The
         VAE is data-parallel with replicated weights, so its parallel config is the DP one.
         """
+        subfolder = self._vae.get_module_subfolder(module)
         blocking = conv3d_blocking_hash(module)
-        cache.load_model(
-            module,
-            model_name=MODEL_NAME,
-            subfolder=f"{subfolder}_{blocking}" if blocking else subfolder,
-            parallel_config=self.vae_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            dtype="fp32",  # the whole VAE checkpoint is fp32 and the port keeps it there
-            get_torch_state_dict=lambda: state,
-            ccl_manager=self.vae_ccl_manager,
+        return {
+            "model_name": MODEL_NAME,
+            "subfolder": f"{subfolder}_{blocking}" if blocking else subfolder,
+            "parallel_config": self.vae_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            # The whole VAE checkpoint is fp32 and the port keeps it there.
+            "dtype": "fp32",
+            "get_torch_state_dict": lambda: dict(self._vae.state_for(module)),
+            "ccl_manager": self.vae_ccl_manager,
             # Keyed by the checkpoint's content, so a changed VAE checkpoint or module layout rebuilds the leaf
             # instead of serving stale converted weights.
-            sources=self._safetensors_files("vae"),
-        )
-        if self.vae_residency_mode == "shard_decoder" and module is self._vae.decoder:
+            "sources": self._safetensors_files("vae"),
+        }
+
+    def _load_vae_module(self, module: Module) -> None:
+        """`MiniMaxH3Vae.weight_loader`: make one VAE sub-model resident through `residency`."""
+        from_host = not module.is_loaded() and not module.is_transiently_sharded()
+        self._load_resident(module)
+        if from_host and self.vae_residency_mode == "shard_decoder" and module is self._vae.decoder:
             # Shard and gather once at each host load, so the shard and gather programs compile with the load (the
             # warmup) rather than at the first request's decode.
             module.shard(self.sp_axis)
@@ -2037,32 +2658,44 @@ class MiniMaxH3Pipeline:
         """The video VAE orchestrator, constructed at init; sub-models load on first use."""
         return self._vae
 
-    def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
+    @property
+    def audio_t_shard(self) -> bool:
+        """Whether the reference soundtrack encoder is time-sharded over the mesh columns: the preset's
+        `audio_t_shard`, off on the class's `_audio_t_shard_off_meshes`, unless `MINIMAX_H3_AUDIO_T_SHARD` was set
+        at the build (1 on, anything else off). The class is read at each use: a built pipeline whose class was
+        swapped (Flash's `adopt`) gets that class's answer."""
+        if self._audio_t_shard_key is not None:
+            return self._audio_t_shard_key == "1"
+        return self._preset_audio_t_shard and tuple(self.mesh_device.shape) not in self._audio_t_shard_off_meshes
+
+    def _build_audio_encoder(self) -> None:
         """The audio VAE's encoder half, for `ref2va` reference soundtracks.
 
-        Only `ref2va` needs it -- `t2va` and `fl2va` never encode audio -- so it is built lazily and
-        loaded through the same cache path as the decoder. The state filter is the encoder's four
-        prefixes, which is what keeps the load *strict*: `convert_minimax_h3_audio_state_dict` returns
-        both halves, and a non-strict load would hide a renamed key.
+        Only `ref2va` needs it -- `t2va` and `fl2va` never encode audio. Its state filter is the encoder's four
+        prefixes, which is what keeps the load *strict*: `convert_minimax_h3_audio_state_dict` returns both halves,
+        and a non-strict load would hide a renamed key.
         """
-        if self._audio_encoder is None:
-            config = self.audio_config
-            t_factor = tuple(self.mesh_device.shape)[1] if self.audio_t_shard else 1
-            audio_parallel = ParallelFactor(factor=t_factor, mesh_axis=1) if t_factor > 1 else None
-            self._host_log(f"building the audio encoder (ref2va reference soundtracks, t_factor={t_factor})")
-            self._audio_encoder = MiniMaxH3AudioEncoder(
-                encoder_dim=config["encoder_dim"],
-                encoder_rates=tuple(config["encoder_rates"]),
-                latent_dim=config["latent_dim"],
-                latent_channels=config["latent_channels"],
-                num_attention_heads=config["num_attention_heads"],
-                mesh_device=self.mesh_device,
-                stereo_split_axis=0,
-                parallel_config=audio_parallel,
-                ccl_manager=self.audio_ccl_manager if audio_parallel is not None else None,
-                split_mode="weight",
-            )
-            self._register_audio_module_residency(self._audio_encoder)
+        config = self.audio_config
+        self._audio_encoder_t_sharded = self.audio_t_shard
+        t_factor = tuple(self.mesh_device.shape)[1] if self._audio_encoder_t_sharded else 1
+        audio_parallel = ParallelFactor(factor=t_factor, mesh_axis=1) if t_factor > 1 else None
+        self._host_log(f"building the audio encoder (ref2va reference soundtracks, t_factor={t_factor})")
+        self._audio_encoder = MiniMaxH3AudioEncoder(
+            encoder_dim=config["encoder_dim"],
+            encoder_rates=tuple(config["encoder_rates"]),
+            latent_dim=config["latent_dim"],
+            latent_channels=config["latent_channels"],
+            num_attention_heads=config["num_attention_heads"],
+            mesh_device=self.mesh_device,
+            stereo_split_axis=0,
+            parallel_config=audio_parallel,
+            ccl_manager=self.audio_ccl_manager if audio_parallel is not None else None,
+            split_mode="weight",
+            # One device shape for every soundtrack length: the encoder's programs are compiled once.
+            pad_samples=MINIMAX_H3_MAX_REFERENCE_AUDIO_LATENTS * MINIMAX_H3_AUDIO_HOP,
+        )
+
+    def _audio_encoder_spec(self) -> dict:
         encoder = self._audio_encoder
 
         def read_state() -> dict[str, torch.Tensor]:
@@ -2073,47 +2706,53 @@ class MiniMaxH3Pipeline:
                 if k.startswith(("encoder.", "pre_block.", "mean_proj.", "logs_proj."))
             }
 
-        # No-op while resident; reloads from the device-weight cache after the DiT or the video VAE
-        # decoder evicted it (non-coresident presets).
-        cache.load_model(
-            encoder,
-            model_name=MODEL_NAME,
+        return {
+            "model_name": MODEL_NAME,
             # The audio precision levers change the module's parameter set, so they are part of
             # the cache key -- read off the module so the key cannot drift from what was built.
-            subfolder="audio_encoder" + weights_variant(encoder.split_mode, encoder.max_c_in_block),
-            parallel_config=self.vae_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            dtype="fp32",
-            get_torch_state_dict=read_state,
-        )
+            "subfolder": "audio_encoder" + weights_variant(encoder.split_mode, encoder.max_c_in_block),
+            "parallel_config": self.vae_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            "dtype": "fp32",
+            "get_torch_state_dict": read_state,
+        }
+
+    def _prepare_audio_encoder(self) -> MiniMaxH3AudioEncoder:
+        stale = self._audio_encoder
+        if stale is not None and self._audio_encoder_t_sharded not in (None, self.audio_t_shard):
+            # Built for the other split (the pipeline's class was swapped since): evicted as the table says and
+            # built again, which fills the table again without it. What its encodes cached in `audio_ccl_manager`
+            # stays, as after any eviction: an encoder built with that split again finds it by shape.
+            self._ensure_residency_entry(stale)
+            self.residency.evict(stale)
+            self._audio_encoder = None
+        if self._audio_encoder is None:  # built for another task: a serving task switch to ref2va builds none
+            self._build_audio_encoder()
+        encoder = self._audio_encoder
+        self._ensure_residency_entry(encoder)  # `_audio_encoder_kept` is the table's word
+        if self._audio_encoder_kept and not encoder.is_loaded() and self.trace_denoise:
+            # Kept through the denoise from here on, where a replay of a trace captured before this load could
+            # overwrite it: the denoise traces are released first (the audio decoder's hold what they freed).
+            self._release_denoise_traces()
+        self._load_resident(encoder)
         return encoder
-
-    def _register_audio_module_residency(self, module: Module) -> None:
-        """Non-coresident presets: the audio VAE halves yield to the DiT and the video VAE decoder.
-
-        Both are only needed outside the denoise and the video decode (the encoder before, the decoder
-        after), and the DRAM they hold is what the bucketed DiT's top rung is missing. They never evict
-        anything themselves: whatever is resident when they reload has room for them.
-        """
-        if self.coresident:
-            return
-        self._transformer.register_coresident_exclusions(module)
-        self._vae.decoder.register_coresident_exclusions(module)
 
     def _encode_keyframes(self, vae: MiniMaxH3Vae, keyframes: Sequence[Image.Image]) -> torch.Tensor:
         """Prepared keyframes to packed conditioning rows, via the device VAE encoder.
 
         `encode_keyframes` takes the encoder as an injected callable, so the device VAE plugs straight
-        in. `encode_clip` is the keyframe entry point (T=1, taps=1).
+        in. `encode_clips` is the keyframe entry point (T=1, taps=1): all the keyframes' tiles in one
+        pass over the mesh, whatever the keyframes' sizes.
         """
         return encode_keyframes(
             keyframes,
-            vae.encode_clip,
+            None,
             self.vae_config.latents_mean,
             self.vae_config.latents_std,
             self.patch_size,
             raw_pixels=True,
+            encode_clips=vae.encode_clips,
         )
 
     def _prepare_host_vae(self, *, want_encoder: bool = False, want_decoder: bool = False):
@@ -2142,6 +2781,23 @@ class MiniMaxH3Pipeline:
         _, unexpected = self._host_vae.load_state_dict(half, strict=False)
         assert not unexpected, f"unexpected {prefixes[0]} keys loading the host VAE: {sorted(unexpected)[:5]}"
 
+    def _encode_request_keyframes(self, keyframes: Sequence[Image.Image]) -> torch.Tensor:
+        """`_encode_keyframes` for a request. The rows depend on the pictures alone, so a request whose keyframes
+        are, picture for picture, one of the last `_KEYFRAME_REUSE_KEPT` sets takes that set's rows and runs no
+        encode. `MINIMAX_H3_KEYFRAME_REUSE=0` encodes every request."""
+        if os.environ.get(_KEYFRAME_REUSE_ENV, "1").strip() == "0":
+            return self._encode_keyframes(self._vae, keyframes)
+        key = prompt_reuse_key("", "", keyframes)[2:]
+        rows = self._keyframe_reuse.pop(key, None)
+        if rows is None:
+            rows = self._encode_keyframes(self._vae, keyframes)
+        else:
+            self._log(f"keyframe encode reused: {len(keyframes)} pictures, {rows.shape[0]} rows")
+        self._keyframe_reuse[key] = rows
+        while len(self._keyframe_reuse) > _KEYFRAME_REUSE_KEPT:
+            del self._keyframe_reuse[next(iter(self._keyframe_reuse))]
+        return rows
+
     def _encode_keyframes_host(self, vae: MiniMaxH3Vae, keyframes: Sequence[Image.Image]) -> torch.Tensor:
         """Host/reference twin of `_encode_keyframes`, for isolating device keyframe-encode issues.
 
@@ -2158,47 +2814,47 @@ class MiniMaxH3Pipeline:
                 self.patch_size,
             )
 
-    def _prepare_audio_decoder(self) -> MiniMaxH3AudioDecoder:
-        if self._audio_decoder is None:
-            config = self.audio_config
-            _shard_desc = (
-                f"factor {self.audio_t_factor} over mesh axis {self._audio_t_axis}"
-                if self.audio_t_factor > 1
-                else "unsharded (factor 1)"
-            )
-            _src = f" (from {_AUDIO_T_FACTOR_ENV})" if self._audio_t_factor_from_env else ""
-            self._host_log(f"building the audio decoder ({_shard_desc}{_src})")
-            audio_parallel_config = (
-                ParallelFactor(factor=self.audio_t_factor, mesh_axis=self._audio_t_axis)
-                if self.audio_t_factor > 1
-                else None
-            )
-            audio_ccl = self.audio_ccl_manager if audio_parallel_config is not None else None
-            batch_shard_axis = None
-            if audio_parallel_config is not None and not ttnn.using_distributed_env():
-                other = 1 - self._audio_t_axis
-                if tuple(self.mesh_device.shape)[other] >= 2:
-                    batch_shard_axis = other
-                else:
-                    logger.warning(f"audio batch shard skipped: mesh axis {other} has one device")
+    def _build_audio_decoder(self) -> None:
+        config = self.audio_config
+        _shard_desc = (
+            f"factor {self.audio_t_factor} over mesh axis {self._audio_t_axis}"
+            if self.audio_t_factor > 1
+            else "unsharded (factor 1)"
+        )
+        _src = f" (from {_AUDIO_T_FACTOR_ENV})" if self._audio_t_factor_from_env else ""
+        self._host_log(f"building the audio decoder ({_shard_desc}{_src})")
+        audio_parallel_config = (
+            ParallelFactor(factor=self.audio_t_factor, mesh_axis=self._audio_t_axis)
+            if self.audio_t_factor > 1
+            else None
+        )
+        audio_ccl = self.audio_ccl_manager if audio_parallel_config is not None else None
+        batch_shard_axis = None
+        if audio_parallel_config is not None and not ttnn.using_distributed_env():
+            other = 1 - self._audio_t_axis
+            if tuple(self.mesh_device.shape)[other] >= 2:
+                batch_shard_axis = other
+            else:
+                logger.warning(f"audio batch shard skipped: mesh axis {other} has one device")
 
-            self._audio_decoder = MiniMaxH3AudioDecoder(
-                latent_channels=config["latent_channels"],
-                latent_dim=config["latent_dim"],
-                decoder_dim=config["decoder_dim"],
-                decoder_rates=tuple(config["decoder_rates"]),
-                decoder_kernel_sizes=tuple(config["decoder_kernel_sizes"]),
-                resblock_kernel_sizes=tuple(config["resblock_kernel_sizes"]),
-                resblock_dilation_sizes=tuple(tuple(d) for d in config["resblock_dilation_sizes"]),
-                mesh_device=self.mesh_device,
-                parallel_config=audio_parallel_config,
-                ccl_manager=audio_ccl,
-                split_mode=self.audio_split_mode,
-                pack_bands=_AUDIO_PACK_BANDS,
-                act_mode="fused",
-                batch_shard_axis=batch_shard_axis,
-            )
-            self._register_audio_module_residency(self._audio_decoder)
+        self._audio_decoder = MiniMaxH3AudioDecoder(
+            latent_channels=config["latent_channels"],
+            latent_dim=config["latent_dim"],
+            decoder_dim=config["decoder_dim"],
+            decoder_rates=tuple(config["decoder_rates"]),
+            decoder_kernel_sizes=tuple(config["decoder_kernel_sizes"]),
+            resblock_kernel_sizes=tuple(config["resblock_kernel_sizes"]),
+            resblock_dilation_sizes=tuple(tuple(d) for d in config["resblock_dilation_sizes"]),
+            mesh_device=self.mesh_device,
+            parallel_config=audio_parallel_config,
+            ccl_manager=audio_ccl,
+            split_mode=self.audio_split_mode,
+            pack_bands=_AUDIO_PACK_BANDS,
+            act_mode="fused",
+            batch_shard_axis=batch_shard_axis,
+        )
+
+    def _audio_decoder_spec(self) -> dict:
         decoder = self._audio_decoder
 
         def read_state() -> dict[str, torch.Tensor]:
@@ -2213,14 +2869,11 @@ class MiniMaxH3Pipeline:
             converted = convert_minimax_h3_audio_state_dict(self._read_safetensors("audio_vae"))
             return {k: v for k, v in converted.items() if k.startswith(("dec_in_proj.", "decoder."))}
 
-        # No-op while resident; reloads after the DiT / video VAE decoder evicted it (see
-        # `_register_audio_module_residency`).
-        cache.load_model(
-            decoder,
-            model_name=MODEL_NAME,
+        return {
+            "model_name": MODEL_NAME,
             # The audio precision levers change the module's parameter set, so they are part of
             # the cache key -- read off the module so the key cannot drift from what was built.
-            subfolder="audio_decoder"
+            "subfolder": "audio_decoder"
             + weights_variant(
                 decoder.split_mode,
                 decoder.max_c_in_block,
@@ -2228,13 +2881,16 @@ class MiniMaxH3Pipeline:
                 act_mode=decoder.act_mode,
                 polyphase=decoder.polyphase_ups,
             ),
-            parallel_config=self.vae_parallel_config,
-            mesh_shape=tuple(self.mesh_device.shape),
-            mesh_device=self.mesh_device,
-            dtype="fp32",
-            get_torch_state_dict=read_state,
-        )
-        return decoder
+            "parallel_config": self.vae_parallel_config,
+            "mesh_shape": tuple(self.mesh_device.shape),
+            "mesh_device": self.mesh_device,
+            "dtype": "fp32",
+            "get_torch_state_dict": read_state,
+        }
+
+    def _prepare_audio_decoder(self) -> MiniMaxH3AudioDecoder:
+        self._load_resident(self._audio_decoder)
+        return self._audio_decoder
 
     @property
     def audio_sampling_rate(self) -> int:
@@ -2310,6 +2966,15 @@ class MiniMaxH3Pipeline:
             # Warmup's forced runs shrink num_frames below the served range to fit the smaller rungs.
             num_frames=num_frames if self._force_bucket is None and self._force_pad_to is None else None,
         )
+        self._refine_schedulers()  # a refine pass this pipeline has no form for is refused before any device work
+        refine_sound(os.environ)  # and so is a bad `MINIMAX_H3_REFINE_SOUND`
+        sol_sparse_steps(os.environ)  # and so is a bad `H3_SOL_SPARSE_STEPS` or `H3_SOL_SPARSE_STEPS_JOB`
+        kinds = ("bicubic", "trilinear", "learned")[: 3 if self._latent_upscaler else 2]
+        if os.environ.get(LOWRES_UPSCALE_ENV, "bicubic") not in kinds:
+            raise ValueError(
+                f"{LOWRES_UPSCALE_ENV} is 'bicubic' or 'trilinear', or 'learned' in a process that loaded "
+                f"{LOWRES_UPSCALER_ENV}, got {os.environ[LOWRES_UPSCALE_ENV]!r}"
+            )
 
         if references is not None:
             return self._call_ref2va(
@@ -2334,7 +2999,6 @@ class MiniMaxH3Pipeline:
         # matter: a phone photo carries its rotation in EXIF and would encode sideways, and a palette or
         # RGBA PNG would reach `normalize_keyframe_pixels`'s channel permute with the wrong channel
         # count. The reference's setup block does both here too.
-        keyframe_anchors = tuple(anchor for anchor, k in (("first", image), ("last", last_image)) if k is not None)
         sources = [ImageOps.exif_transpose(k).convert("RGB") for k in (image, last_image) if k is not None]
 
         if height is not None:
@@ -2347,9 +3011,21 @@ class MiniMaxH3Pipeline:
         latent_height, latent_width = height // ratio, width // ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
+        # One conditioning block per anchor; `MINIMAX_H3_FIRST_LATENT_HOLD=1` adds the start image again at
+        # latent 1 (`first_hold`), where the blocks fit the arena (`policy.FIRST_LATENT_HOLD_ENV`).
+        _, patch_h, patch_w = self.patch_size
+        held = os.environ.get(FIRST_LATENT_HOLD_ENV) == "1"
+        keyframe_anchors = image_keyframe_anchors(
+            image is not None,
+            last_image is not None,
+            os.environ,
+            (latent_height // patch_h) * (latent_width // patch_w),
+            self.arena_caps.condition_video_rows if held else None,
+        )
         # Maps the clip assembly's host buffer while this request denoises, so the decode skips the
         # page faults of fresh memory (0.2-1.9 s for the first clips after a load or length switch).
-        self._vae.reserve_decode_output(num_latent_frames, latent_height, latent_width)
+        if self.vae_output_type == "yuv420":
+            self._vae.reserve_decode_output(num_latent_frames, latent_height, latent_width)
 
         # `stretch` keys on position in the list, not on the anchor name: the FIRST keyframe given is
         # the geometry anchor and is stretched to the canvas, and any later one is cover-cropped to
@@ -2363,44 +3039,82 @@ class MiniMaxH3Pipeline:
             f"{num_inference_steps} steps, anchors={keyframe_anchors or '()'}"
         )
 
-        # 2. Text (plus the vision block, for fl2va).
-        with self._track_cache_misses(on_event, "encoder"):
-            prompt_embeds, text_token_tags = self.encode_prompt(prompt, keyframes=keyframes)
-
         # Both schedules. Built here rather than after the layout because the keyframe step below needs
         # `scale_noise`, which takes its `t` at face value and works before `set_timesteps` -- but they
         # are set up fully so there is only one place that decides the schedule.
         scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
 
+        # A low-res first stage runs on a frame job only when the request names it (`LOWRES_DEFAULTS` are text cells).
+        forwards = scheduler.num_inference_steps
+        lowres = (not keyframes or LOWRES_STEPS_ENV in os.environ) and self._lowres_stage(
+            forwards, num_latent_frames, latent_height, latent_width
+        )
+
+        # 2. Text (plus the vision block, for fl2va). A request that sends its prompt as text alone
+        # (`policy.PROMPT_KEYFRAMES_ENV`, `policy.PROMPT_TEXT_ONLY`) encodes, and reuses, the text request's prompt.
+        job = (
+            os.environ,
+            self._lowres_weights(),
+            keyframe_anchors,
+            (int(os.environ.get(LOWRES_STEPS_ENV, 0)), forwards, refine_steps(os.environ)),
+            (width, height),
+            num_latent_frames,
+        )
+        text_only = bool(keyframes) and not prompt_keyframes(*job)
+        keep_color = refine_color(*job)
+        if text_only:
+            self._log("text-only prompt: the keyframes condition the clip through their VAE rows alone")
         # All noise for the request, off one generator, in the reference's draw order: conditioning
         # first, then video, then audio. The reference spreads these across two blocks -- the keyframe
         # VAE encoder draws the conditioning noise and `prepare_latents` draws the rest -- but the
         # observable contract is the order of the draws off one generator, and keeping them in one
         # function is what makes that order testable without a mesh.
-        generator = torch.Generator().manual_seed(seed)
-        condition_noise, video_rows, audio_rows = draw_request_latents(
-            generator,
-            condition_latent_shapes=((1, latent_height, latent_width),) * len(keyframes),
-            latent_channels=self.vae_config.latent_channels,
-            num_latent_frames=num_latent_frames,
-            latent_height=latent_height,
-            latent_width=latent_width,
-            num_audio_latents=num_audio_latents,
-            audio_latent_channels=self.audio_config["latent_channels"],
-            patch_size=self.patch_size,
+        # It hangs on the seed and the request's shape alone: a host thread draws it, and after it the rows a
+        # low-res first stage starts from, while the device encodes the prompt.
+        request_noise, lowres_noise = self._draw_request_noise_beside(
+            seed,
+            ((1, latent_height, latent_width),) * len(keyframes),
+            num_latent_frames,
+            latent_height,
+            latent_width,
+            num_audio_latents,
+            lowres,
         )
+        with self._track_cache_misses(on_event, "encoder"):
+            prompt_embeds, text_token_tags = self._encode_request_prompt(
+                "t2va" if text_only else flavor, prompt, [] if text_only else keyframes
+            )
+        condition_noise, video_rows, audio_rows = request_noise.result()
+        if condition_noise is not None:
+            # A held start image reuses its first block's noise: no extra draw, so the seed's video and audio
+            # latents are the ones it draws without the hold.
+            condition_noise = hold_first_keyframe(condition_noise, keyframe_anchors)
 
         # 3. Keyframe VAE encode, then noise-augment to t = 0.999. The reference's `vae_encoder` block,
         # in the reference's position: before `prepare_layout`, and before the DiT exists, so the
         # encoder gets its residency window uncontended.
-        condition_rows = None
+        condition_rows = lowres_condition_rows = None
         if keyframes:
             # Every keyframe tile is exactly `tile_size` square: `split_tiles` returns `[tile_size] * n`
             # lengths unless one tile already covers the axis, and at 1344x768 neither does. So one
             # `(1, 256, 256)` encoder serves all 28 tiles, which is one wave on a 32-device mesh.
             with self._track_cache_misses(on_event, "vae_encode"):
-                condition_rows = self._encode_keyframes(self._vae, keyframes)
+                # A low-res first stage's forwards see the canvas frames shrunk to their own size and encoded
+                # there, under the low frequencies of the same conditioning noise: no further draw.
+                small = []
+                if isinstance(lowres, tuple):
+                    size = lowres[1:]
+                    small = [prepare_keyframe_image(k, size[0] * ratio, size[1] * ratio, True) for k in keyframes]
+                # One encode for the canvas keyframes and their low-res copies: the canvas rows come first.
+                rows = self._encode_request_keyframes(keyframes + small)
+                canvas = len(keyframes) * (latent_height // patch_h) * (latent_width // patch_w)
+                condition_rows = hold_first_keyframe(rows[:canvas], keyframe_anchors)
                 condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
+                if small:
+                    low_rows = hold_first_keyframe(rows[canvas:], keyframe_anchors)
+                    lowres_condition_rows = self._lowres_keyframe_rows(
+                        scheduler, low_rows, condition_noise, len(keyframe_anchors), (latent_height, latent_width), size
+                    )
 
         # 4. Layout. One conditioning block of `rows_per_frame` rows per anchor, between text and audio.
         layout = build_packed_sequence(
@@ -2437,7 +3151,58 @@ class MiniMaxH3Pipeline:
             on_event=on_event,
             on_video_frames=on_video_frames,
             on_audio=on_audio,
+            keyframe_anchors=keyframe_anchors,
+            lowres_condition_rows=lowres_condition_rows,
+            lowres_noise=lowres_noise,
+            start_picture=keyframes[0] if keyframes else None,
+            step_cache_default=self._step_cache_default(
+                num_inference_steps, num_latent_frames, keyframe_anchors=keyframe_anchors
+            ),
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
+            seed=seed,
+            keep_color=keep_color,
         )
+
+    def _draw_request_noise_beside(
+        self,
+        seed: int,
+        condition_latent_shapes: tuple[tuple[int, int, int], ...],
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        num_audio_latents: int,
+        lowres,
+    ) -> tuple[Future, Future | None]:
+        """Start the request's noise on a host thread: `draw_request_latents` off the seed, and, when `lowres` is a
+        stage, the rows it starts from, cut from that draw's video rows. The thread ends with the draws."""
+        beside = ThreadPoolExecutor(1, "h3_request_noise")
+        request_noise = beside.submit(
+            draw_request_latents,
+            torch.Generator().manual_seed(seed),
+            condition_latent_shapes=condition_latent_shapes,
+            latent_channels=self.vae_config.latent_channels,
+            num_latent_frames=num_latent_frames,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            num_audio_latents=num_audio_latents,
+            audio_latent_channels=self.audio_config["latent_channels"],
+            patch_size=self.patch_size,
+        )
+        lowres_noise = None
+        if isinstance(lowres, tuple):
+            lowres_noise = beside.submit(
+                lambda: self._lowres_noise_rows(
+                    request_noise.result()[1],
+                    num_latent_frames,
+                    latent_height,
+                    latent_width,
+                    self.vae_config.latent_channels,
+                    self.patch_size,
+                    *lowres[1:],
+                )
+            )
+        beside.shutdown(wait=False)
+        return request_noise, lowres_noise
 
     @torch.no_grad()
     def _call_ref2va(
@@ -2463,7 +3228,8 @@ class MiniMaxH3Pipeline:
         geometry, so the VAE encode has to run before the layout -- unlike `fl2va`, where a keyframe's
         geometry is the target's by construction. The conditioning noise is then drawn at those
         resolved shapes, and it is the *first* draw off the request generator, ahead of the video and
-        audio noise.
+        audio noise. When every picture is anchored its shapes are known beforehand and the draw runs on a
+        host thread beside the prompt encode; a free picture or a video draws here, after the encode.
         """
         if reference_resize_mode != MINIMAX_H3_SERVED_REFERENCE_RESIZE_MODE:
             raise ValueError(
@@ -2479,6 +3245,7 @@ class MiniMaxH3Pipeline:
             height, width = resolve_canvas_size(*aspect_ratio)
         ratio = self.vae_config.spatial_compression_ratio
 
+        prepare_start = time.perf_counter()
         prepared, num_frames = prepare_references(
             references,
             num_frames,
@@ -2487,6 +3254,7 @@ class MiniMaxH3Pipeline:
             target_height=height,
             target_width=width,
         )
+        prepare_seconds = time.perf_counter() - prepare_start
         latent_height, latent_width = height // ratio, width // ratio
         num_audio_latents = audio_latent_num_frames(num_frames)
         num_latent_frames = video_latent_num_frames(num_frames)
@@ -2497,30 +3265,66 @@ class MiniMaxH3Pipeline:
             f"{num_inference_steps} steps, reference_resize_mode={reference_resize_mode}, "
             f"references=[{kinds}]"
         )
+        self._log(f"ref2va: reference prepare {prepare_seconds:.2f} s")
+
+        scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
+
+        # A low-res first stage the request's keys ask for runs on a request with a soundtrack, which has no size,
+        # whose other references are anchored pictures: the stage sees those shrunk to its own size as a frame job's
+        # are. A request with no soundtrack runs its one pass.
+        lowres = (
+            self._lowres_keyed()
+            and any(reference.kind == "audio" for reference in prepared)
+            and all(reference.kind == "audio" or reference.anchor for reference in prepared)
+            and self._lowres_stage(scheduler.num_inference_steps, num_latent_frames, latent_height, latent_width)
+        )
+
+        # The request's noise hangs on the seed and the shapes alone. An anchored picture is prepared onto the target
+        # canvas, so its latent shape is known before the encode and the draws start now, beside the prompt encode; a
+        # free picture or video reference has its shape from the encode and its draw waits for it (the check below).
+        visual = [reference for reference in prepared if reference.kind != "audio"]
+        guessed = ((1, latent_height, latent_width),) * len(visual) if all(r.anchor for r in visual) else None
+        request_noise = lowres_noise = None
+        if guessed is not None:
+            request_noise, lowres_noise = self._draw_request_noise_beside(
+                seed, guessed, num_latent_frames, latent_height, latent_width, num_audio_latents, lowres
+            )
 
         # 2. Text, plus one vision block per image reference and one per merged frame pair of a video.
         with self._track_cache_misses(on_event, "encoder"):
-            prompt_embeds, text_token_tags = self.encode_prompt(prompt, references=prepared)
+            shown = prompt_references(os.environ, prepared)
+            if len(shown) < len(prepared):
+                self._log("text-only anchored pictures: they condition the clip through their VAE rows alone")
+            prompt_embeds, text_token_tags = self._encode_request_prompt("ref2va", prompt, [], shown)
 
-        scheduler, audio_scheduler = self._build_schedulers(num_inference_steps)
+        small = {}
+        if isinstance(lowres, tuple):
+            low_height, low_width = lowres[1] * ratio, lowres[2] * ratio
+            small = {
+                index: replace(reference, image=prepare_keyframe_image(reference.image, low_height, low_width, True))
+                for index, reference in enumerate(prepared)
+                if reference.anchor
+            }
 
         # 3. Reference VAE encode.
         has_visual = any(reference.kind != "audio" for reference in prepared)
         has_video = any(reference.kind == "video" for reference in prepared)
         has_audio = any(reference.has_audio for reference in prepared)
         vae = self._vae if has_visual else None
-        audio_encoder = self._prepare_audio_encoder() if has_audio else None
 
+        encode_start = time.perf_counter()
         with (
             self._track_cache_misses(on_event, "vae_encode"),
             self.vae_ccl_manager.transient_ping_pong_buffers(),
             self._audio_ccl_transient(),
         ):
+            # One encode for the references and the low-res copies: the copies' rows come last.
             condition_rows, audio_condition_rows = encode_references(
-                prepared,
-                encode_clip=(lambda pixels: vae.encode_clip(pixels)) if has_visual else None,
+                [*prepared, *small.values()],
+                encode_clip=None,
                 encode_video=(lambda pixels: vae.encode(pixels)) if has_video else None,
-                encode_audio=(lambda waveform: audio_encoder(waveform)[0]) if has_audio else None,
+                # Loaded only for a soundtrack whose rows are not kept.
+                encode_audio=(lambda waveform: self._prepare_audio_encoder()(waveform)[0]) if has_audio else None,
                 latents_mean=self.vae_config.latents_mean,
                 latents_std=self.vae_config.latents_std,
                 audio_latents_mean=self.audio_config["latents_mean"],
@@ -2528,26 +3332,41 @@ class MiniMaxH3Pipeline:
                 patch_size=self.patch_size,
                 audio_latent_channels=self.audio_config["latent_channels"],
                 raw_pixels=True,
+                encode_clips=vae.encode_clips if has_visual else None,
+                kept=self._reference_rows,
+                audio_pad_to_max_duration=self._reference_audio_pad_to_max_duration,
             )
+        self._log(f"ref2va: reference encode {time.perf_counter() - encode_start:.2f} s")
 
         # 4. All the noise for the request, off one generator, in the reference's draw order:
         # conditioning first (one draw per VISUAL reference, at its own resolved shape), then video,
-        # then audio. Drawn after the encode because only the encode knows those shapes.
-        generator = torch.Generator().manual_seed(seed)
-        condition_noise, video_rows, audio_rows = draw_request_latents(
-            generator,
-            condition_latent_shapes=reference_condition_shapes(prepared),
-            latent_channels=self.vae_config.latent_channels,
-            num_latent_frames=num_latent_frames,
-            latent_height=latent_height,
-            latent_width=latent_width,
-            num_audio_latents=num_audio_latents,
-            audio_latent_channels=self.audio_config["latent_channels"],
-            patch_size=self.patch_size,
-        )
+        # then audio. A free reference's shape is known only after the encode, so its draw waits for it.
+        shapes = reference_condition_shapes(prepared)
+        if request_noise is not None and shapes == guessed:
+            condition_noise, video_rows, audio_rows = request_noise.result()
+        else:
+            lowres_noise = None
+            condition_noise, video_rows, audio_rows = draw_request_latents(
+                torch.Generator().manual_seed(seed),
+                condition_latent_shapes=shapes,
+                latent_channels=self.vae_config.latent_channels,
+                num_latent_frames=num_latent_frames,
+                latent_height=latent_height,
+                latent_width=latent_width,
+                num_audio_latents=num_audio_latents,
+                audio_latent_channels=self.audio_config["latent_channels"],
+                patch_size=self.patch_size,
+            )
 
         # 5. Noise-augment the VISUAL condition rows to t = 0.999. The audio rows are left clean and
         # run at a literal t = 1.0 for every step -- see `references.py`.
+        lowres_condition_rows = None
+        if small:
+            canvas = sum(reference.num_video_rows for reference in prepared)
+            condition_rows, low_rows = condition_rows[:canvas], condition_rows[canvas:]
+            lowres_condition_rows = self._lowres_keyframe_rows(
+                scheduler, low_rows, condition_noise, len(small), (latent_height, latent_width), lowres[1:]
+            )
         if condition_rows is not None:
             condition_rows = scheduler.scale_noise(condition_rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, condition_noise)
 
@@ -2580,6 +3399,26 @@ class MiniMaxH3Pipeline:
             (modality, block.shape[0])
             for block, modality in split_condition_blocks(prepared, condition_rows, audio_condition_rows)
         ]
+        reference_kinds = [reference.job_kind for reference in prepared]
+        lowres_job = None
+        if isinstance(lowres, tuple):
+            # The stage's own layout and block list: the soundtrack rows as they are, the pictures at its size.
+            lowres_references = [small.get(index, reference) for index, reference in enumerate(prepared)]
+            lowres_blocks = split_condition_blocks(lowres_references, lowres_condition_rows, audio_condition_rows)
+            lowres_job = (
+                build_ref2va_packed_sequence(
+                    text_token_tags,
+                    lowres_references,
+                    num_latent_frames,
+                    *lowres[1:],
+                    num_audio_latents,
+                    self.patch_size,
+                ),
+                {
+                    "condition_spec": [(modality, block.shape[0]) for block, modality in lowres_blocks],
+                    "reference_kinds": reference_kinds,
+                },
+            )
 
         return self._denoise_and_decode(
             layout=layout,
@@ -2595,8 +3434,14 @@ class MiniMaxH3Pipeline:
             num_audio_latents=num_audio_latents,
             on_event=on_event,
             condition_spec=condition_spec,
+            reference_kinds=reference_kinds,
             on_video_frames=on_video_frames,
             on_audio=on_audio,
+            lowres_condition_rows=lowres_condition_rows,
+            lowres_job=lowres_job,
+            lowres_noise=lowres_noise,
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(seed),
+            seed=seed,
         )
 
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
@@ -2606,12 +3451,13 @@ class MiniMaxH3Pipeline:
         if self._pdd is not None:
             # PDD: the node sigmas of the fine grid (top at grid_max_t, not 1), per modality shift.
             contract = self._pdd["contract"]
-            indices = comfy_h3.pdd_step_indices(contract, num_inference_steps - 1)
+            listed = pdd_step_nodes(self._lowres_weights(), num_inference_steps - 1)
+            indices = list(listed) if listed else comfy_h3.pdd_step_indices(contract, num_inference_steps - 1)
             weights = {}
             for modality, sched in (("video", scheduler), ("audio", audio_scheduler)):
                 nodes, weights[modality] = comfy_h3.pdd_plan(contract, indices, self._pdd["shifts"][modality])
                 sched.set_timesteps(sigmas=nodes.to(torch.float32))
-            self._pdd_active = (indices, weights)
+            self._pdd_active = ({"video": indices, "audio": indices}, weights)
             return scheduler, audio_scheduler
         scheduler.set_timesteps(num_inference_steps)
         audio_scheduler.set_timesteps(num_inference_steps)
@@ -2622,6 +3468,78 @@ class MiniMaxH3Pipeline:
     ) -> tuple[torch.Tensor, torch.Tensor] | None:
         """Each step's video and audio endpoint `r` for two-time conditioning; None for single-time."""
         return None
+
+    def _timestep_rows(
+        self, timestep: torch.Tensor, endpoint: torch.Tensor | None
+    ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        return timestep.reshape(-1, 1), None if endpoint is None else endpoint.reshape(-1, 1)
+
+    def _tile_layout(self) -> bool:
+        """Whether a full-grid stage lays its rows out in VSA's 4x4x4 tiles though VSA is off."""
+        return False
+
+    def _tile_warm(self, geometry) -> bool:
+        """Whether the programs of the routing `_tile_stage` binds for this geometry are compiled at its rung."""
+        return True
+
+    def _tile_stage(self, transformer, geometry, traced: bool) -> None:
+        """Called once per denoising stage, before its forwards, with its tile geometry (None: the packed order)."""
+
+    def _before_denoise(self, rung: int, canvas: tuple[int, int] | None, steps: int) -> None:
+        """Per-stage state a subclass keeps for `_before_step`: the request's rung, its latent canvas (None on a
+        low-res stage) and its number of forwards; nothing by default."""
+
+    def _before_step(self, transformer: MiniMaxH3Transformer3DModel, step: int) -> None:
+        """Per-step model state a subclass swaps in ahead of forward `step`: here the request's SDPA fidelity."""
+        fidelity = math_fidelity_from_env(REQUEST_SDPA_FIDELITY_ENV)
+        if fidelity is not None and self.dynamic_length:
+            raise ValueError(
+                f"{REQUEST_SDPA_FIDELITY_ENV} needs MINIMAX_H3_DYNAMIC_LENGTH=0: dynamic length keeps the built one"
+            )
+        transformer.set_sdpa_matmul_fidelity(fidelity)
+
+    def _refine_schedulers(self) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler] | None:
+        """The video and audio schedules of the refine pass `MINIMAX_H3_REFINE_STEPS` asks for, None without one.
+        The audio grid is the video one with the video shift taken out and the audio shift put in, as ComfyUI's
+        MiniMaxH3SigmaShift pairs them. A file with PDD heads steps through its own nodes (`_pdd_refine_nodes`),
+        the only sigmas its heads have. Raises for what the pass has no form for: step endpoints, and a step
+        cache `MINIMAX_H3_STEP_CACHE` forces, which its forwards would run under."""
+        steps = refine_steps(os.environ)
+        if steps == 0:
+            return None
+        scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
+        audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
+        sigmas = refine_sigmas(steps, refine_denoise(os.environ))
+        if self._pdd is not None:
+            nodes = self._pdd_refine_nodes()
+            for modality, sched in (("video", scheduler), ("audio", audio_scheduler)):
+                node_sigmas, _ = comfy_h3.pdd_plan(self._pdd["contract"], nodes, self._pdd["shifts"][modality])
+                sched.set_timesteps(sigmas=node_sigmas.to(torch.float32))
+        else:
+            scheduler.set_timesteps(sigmas=sigmas)
+            audio_scheduler.set_timesteps(sigmas=shift_sigmas(sigmas, self.audio_shift / self.video_shift))
+        if self._step_endpoints(scheduler, audio_scheduler) is not None:
+            raise ValueError(f"{REFINE_STEPS_ENV}: no refine pass for a file with step endpoints")
+        if _step_cache_threshold() != 0.0:
+            raise ValueError(
+                f"{REFINE_STEPS_ENV}: the refine pass runs without the step cache: unset {_STEP_CACHE_ENV}"
+            )
+        return scheduler, audio_scheduler
+
+    def _pdd_refine_nodes(self) -> list[int]:
+        """The fine-grid nodes the refine pass of a file with PDD heads steps through: the node nearest each video
+        sigma of the pass's grid, down to the clean end. Raises when two of its forwards would start on one node."""
+        contract = self._pdd["contract"]
+        grid = int(contract["pdd_steps"])
+        node_sigmas, _ = comfy_h3.pdd_plan(contract, list(range(grid)), self._pdd["shifts"]["video"])
+        sigmas = refine_sigmas(refine_steps(os.environ), refine_denoise(os.environ))[:-1]
+        nodes = (node_sigmas[None, :] - sigmas[:, None]).abs().argmin(dim=1).tolist()
+        if len(set(nodes)) != len(nodes):
+            raise ValueError(
+                f"{REFINE_STEPS_ENV}: two refine forwards start on one node of the file's {grid}-interval PDD grid"
+                f" ({nodes}): ask for fewer"
+            )
+        return [*nodes, grid]
 
     def _denoise_and_decode(
         self,
@@ -2639,26 +3557,97 @@ class MiniMaxH3Pipeline:
         num_audio_latents: int,
         on_event: PipelineEventCallback,
         condition_spec: Sequence[tuple[str, int]] | None = None,
+        reference_kinds: Sequence[str] | None = None,
         on_video_frames: Callable[[np.ndarray], None] | None = None,
         on_audio: Callable[[torch.Tensor, int], None] | None = None,
+        step_cache_default: str = "",
+        keyframe_anchors: Sequence[str] = (),
+        lowres_condition_rows: torch.Tensor | None = None,
+        lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
+        lowres_noise: Future | None = None,
+        sampler_noise: torch.Generator | None = None,
+        seed: int = 0,
+        start_picture: Image.Image | None = None,
+        keep_color: bool = False,
     ) -> MiniMaxH3Output:
         """The half every task shares: denoise the packed sequence, then decode both modalities.
 
-        `condition_spec` is the only thing the tasks differ by here, and only `ref2va` passes one.
+        Only `ref2va` passes `condition_spec` and `reference_kinds`, and only an image job its `keyframe_anchors`
+        (and, for a low-res first stage it asked for, its `lowres_condition_rows`: the frames at that size). A job
+        whose stage size is known beforehand passes the stage's `lowres_noise`: its start rows, which a host thread
+        cuts from the request's noise.
+        A `ref2va` request whose references such a stage can carry passes its `lowres_job` too: the stage's layout
+        and the `condition_spec` and `reference_kinds` of its forwards.
+        `sampler_noise` is the request's generator for the noise an LCM step draws (ComfyUI seeds its own with
+        the seed plus one), apart from the one the starting latents came off. `seed` is the request's, for the
+        noise of a refine pass (`MINIMAX_H3_REFINE_STEPS`). `start_picture` is an image job's first keyframe on the
+        canvas, for the colour a `ChromaRampTrim` holds its clip at.
         """
         transformer = self._prepare_transformer()
         if self.dynamic_length and self.resident_kv_gather_pair:
             self._bind_kv_gather_pair(transformer)
-        if self.vae_residency_mode != "keep":
-            for module in self._vae.modules:
-                if not module.is_loaded():
-                    continue
-                if self.vae_residency_mode == "shard_decoder" and module is self._vae.decoder:
-                    module.shard(self.sp_axis)
-                else:
-                    module.deallocate_weights()
         dram_probe.report("after transformer load, before denoise")
+        vsa_grid = None
+        if self.vsa_config is not None or self._tile_layout():
+            p_t, p_h, p_w = self.patch_size
+            vsa_grid = (num_latent_frames // p_t, latent_height // p_h, latent_width // p_w)
         with self._track_cache_misses(on_event, "denoising"):
+            whole_schedule = scheduler
+            refine = self._refine_schedulers()
+            first_pass = self._first_pass(
+                layout,
+                scheduler.num_inference_steps,
+                num_latent_frames,
+                latent_height,
+                latent_width,
+                lowres_condition_rows,
+                lowres_job,
+            )
+            if refine is not None and (self._warming or isinstance(first_pass, str)):
+                # Warm-up runs no refine pass: its forwards are a job's dense ones. Nor does a request whose first
+                # pass does not run (`_denoise_lowres` logs why): it is one pass, and no noise is drawn for a second.
+                refine = None
+            if refine is not None:
+                # The pass's noise hangs on the seed alone: a host thread draws it while the passes before it run.
+                beside = ThreadPoolExecutor(1, "h3_refine_noise")
+                refine_noise = beside.submit(
+                    self._refine_noise, seed, num_latent_frames, latent_height, latent_width, num_audio_latents
+                )
+                beside.shutdown(wait=False)  # the thread ends with the draw
+            ratio = self.vae_config.spatial_compression_ratio
+            # Never a traced pipeline: a step's noise is a fresh device tensor, and a captured trace leaves it no
+            # room. Its cold request runs untraced, but stepping that one on the device would give its seed two clips.
+            listed_weights = self._tile_overlap_weights() if reference_kinds is None else None
+            recipe = (int(os.environ.get(LOWRES_STEPS_ENV, 0)), scheduler.num_inference_steps, refine_steps(os.environ))
+            lcm_on_device = not self.trace_denoise and lcm_device_step(
+                os.environ,
+                listed_weights,
+                keyframe_anchors,
+                recipe,
+                (latent_width * ratio, latent_height * ratio),
+                num_latent_frames,
+            )
+            video_rows, audio_rows, scheduler, audio_scheduler = self._denoise_lowres(
+                transformer,
+                layout,
+                prompt_embeds,
+                video_rows,
+                audio_rows,
+                scheduler,
+                audio_scheduler,
+                num_latent_frames,
+                latent_height,
+                latent_width,
+                num_audio_latents,
+                on_event,
+                sampler_noise,
+                keyframe_anchors,
+                lowres_condition_rows,
+                lowres_job,
+                lowres_noise,
+                lcm_on_device,
+                stage=first_pass,
+            )
             video_rows, audio_rows = self._denoise(
                 transformer,
                 layout,
@@ -2668,8 +3657,46 @@ class MiniMaxH3Pipeline:
                 scheduler,
                 audio_scheduler,
                 condition_spec=condition_spec,
+                reference_kinds=reference_kinds,
+                keyframe_anchors=keyframe_anchors,
                 on_event=on_event,
+                num_latent_frames=num_latent_frames,
+                # the default was checked on the whole schedule, not on the rest a low-res first stage leaves
+                step_cache_default=step_cache_default if scheduler is whole_schedule else "",
+                sol_first_step=self._sol_first_step(whole_schedule.num_inference_steps - scheduler.num_inference_steps),
+                after_lowres=scheduler is not whole_schedule,
+                sampler_noise=sampler_noise,
+                vsa_grid=vsa_grid,
+                keep_prompt=refine is not None,
+                canvas=(latent_height, latent_width),
+                lcm_on_device=lcm_on_device,
             )
+            if refine is not None:
+                video_rows, audio_rows = self._denoise_refine(
+                    transformer,
+                    layout,
+                    prompt_embeds,
+                    video_rows,
+                    audio_rows,
+                    *refine,
+                    seed,
+                    num_latent_frames,
+                    refine_noise.result(),
+                    condition_spec=condition_spec,
+                    reference_kinds=reference_kinds,
+                    keyframe_anchors=keyframe_anchors,
+                    on_event=on_event,
+                    vsa_grid=vsa_grid,
+                    keep_color=keep_color,
+                    own_sound=isinstance(first_pass, tuple)
+                    and refine_sound(os.environ)
+                    and (
+                        bool(layout.num_condition_audio_rows) or refine_sound_listed(os.environ, listed_weights, recipe)
+                    ),
+                    canvas=(latent_height, latent_width),
+                    lcm_on_device=lcm_on_device,
+                )
+                ttnn.deallocate(prompt_embeds)
 
         def decode_audio() -> torch.Tensor:
             with self._track_cache_misses(on_event, "audio"):
@@ -2684,6 +3711,26 @@ class MiniMaxH3Pipeline:
         # of following it. Only a coresident pipeline has room for the audio decoder while the transformer
         # is loaded: elsewhere the VAE decoder evicts the transformer first, and the audio waits for that.
         audio = decode_audio() if self.coresident else None
+        one_pass = scheduler is whole_schedule and refine is None
+        self._set_decode_tile_overlap(
+            reference_kinds,
+            keyframe_anchors,
+            num_latent_frames,
+            latent_height,
+            latent_width,
+            whole_schedule.num_inference_steps if one_pass else None,
+        )
+        self._vae.decoder.set_matmul_fidelity(self._decoder_fidelity())
+        on_frames = self._decode_on_frames(
+            on_video_frames,
+            reference_kinds,
+            keyframe_anchors,
+            num_latent_frames,
+            latent_height,
+            latent_width,
+            first_pass if refine is not None else None,
+            start_picture,
+        )
         with self._track_cache_misses(on_event, "vae"):
             video = self._decode_video(
                 self._vae,
@@ -2692,7 +3739,7 @@ class MiniMaxH3Pipeline:
                 latent_height,
                 latent_width,
                 layout.num_condition_video_rows,
-                on_frames=on_video_frames,
+                on_frames=on_frames,
             )
         if audio is None:
             audio = decode_audio()
@@ -2797,14 +3844,29 @@ class MiniMaxH3Pipeline:
         width: int | None = None,
         aspect_ratio: tuple[int, int] = (16, 9),
         rung_requests: Mapping[int, dict] | None = None,
+        rungs: Sequence[int] | None = None,
     ) -> None:
         """
         Buffer allocation and, when tracing, trace capture. A bucketed pipeline compiles one program set
         per rung, a dynamic-length one warms its single set at the capacity point, the shortest request and
-        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm.
+        one point per uncovered class; the legacy unbucketed pipeline has nothing bounded to warm. Both end
+        with `lowres_default_requests`, each run as served, and with `warm_split_voice`.
+
+        `rungs` binds only those rungs of the ladder in use (on a traced denoise it then captures their
+        traces) and runs nothing else. It is for a host that set its own `bucket_ladder` after the load or
+        dropped its buckets on a model switch: the first request at a cold rung compiles the rung's programs
+        in its first step, and on a traced denoise it also drops the traces of every other rung. Name every
+        rung the host serves in one call, each with its request in `rung_requests`: a rung that is not on the
+        ladder, or that has no request there, raises ValueError.
+
+        A reference soundtrack encoder that is kept loaded runs once here on the `ref2va` task. One that is
+        not kept, time-sharded or not, gets no warm-up: the first soundtrack after a load pays its first
+        forward.
         """
         if not (self.bucket_denoise or self.dynamic_length):
             return
+        if rungs is not None and not self.bucket_denoise:
+            return  # a dynamic-length pipeline has one program set, warmed at the load
         generation_kwargs = dict(
             image=image,
             last_image=last_image,
@@ -2815,15 +3877,27 @@ class MiniMaxH3Pipeline:
             aspect_ratio=aspect_ratio,
         )
         overrides = dict(rung_requests or {})
+        if rungs is not None:
+            if off := sorted(set(rungs) - set(self.bucket_ladder)):
+                raise ValueError(f"warmup(rungs=...): {off} not on bucket_ladder {tuple(self.bucket_ladder)}")
+            if missing := sorted(set(rungs) - set(overrides)):
+                raise ValueError(f"warmup(rungs=...): no rung_requests entry for {missing}")
         # Warmup generations decode audio untraced so every program is compiled before any trace
-        # is captured; `_capture_audio` is the only place audio traces are taken.
+        # is captured; `_capture_audio` is the only place audio traces are taken. A `rungs` call comes on a
+        # live host, where an untraced decode releases that length's kept audio trace: there audio decodes as served.
         trace_audio = self.trace_audio
         self._warming_audio_trace = trace_audio
-        self.trace_audio = False
+        self.trace_audio = trace_audio and rungs is not None
         self._log_generation = False
         self._warming = True
         try:
-            # The ladder walk goes first: it is the only stage that can run out of DRAM (each rung's
+            if self._audio_encoder_kept and self.task == "ref2va":
+                # A kept reference-audio encoder runs once here, at the one padded length every soundtrack is encoded
+                # at and before any capture: else the first soundtrack after a load pays its first forward.
+                with self._audio_ccl_transient():
+                    silence = pad_waveform_to_max_duration(torch.zeros(MINIMAX_H3_AUDIO_CHANNELS, 1))
+                    self._prepare_audio_encoder()(silence[:, None])
+            # The ladder walk goes before the rest: it is the only stage that can run out of DRAM (each rung's
             # forced request binds the DiT's buffers and compiles its own decodes on the way), and on a
             # memory-tight mesh an OOM should surface minutes after launch, not after the compile-only
             # warms below have run for half an hour. Those only compile programs and cache a few MB of
@@ -2831,7 +3905,10 @@ class MiniMaxH3Pipeline:
             if self.dynamic_length:
                 fitted = self._warm_denoise_envelope(prompt, generation_kwargs, overrides)
             else:
-                fitted = self._warm_denoise_buckets(prompt, generation_kwargs, overrides)
+                fitted = self._warm_denoise_buckets(prompt, generation_kwargs, overrides, rungs)
+            if rungs is not None:
+                self._capture_denoise(prompt, fitted, overrides)
+                return
             # Diagnostic mode (MINIMAX_H3_WARMUP_SKIP_DECODE_WARM=1): skip the decode length/canvas warms
             # (the audio length warm has hung on this mesh). An audio capture needs the eager warm of every
             # length it captures (it prepares the trace's CCL buffers), so with audio traced that warm stays.
@@ -2851,15 +3928,64 @@ class MiniMaxH3Pipeline:
             self._warming_audio_trace = False
             self._log_generation = True
             self._warming = False
+        for request in self.lowres_default_requests():
+            self(prompt, **request)
+        self.warm_split_voice()
+
+    def warm_split_voice(self) -> None:
+        """Run one 10 s 16:9 clip of a voice job on the split recipe, as served under the request keys
+        `MINIMAX_H3_WARMUP_SPLIT_VOICE` holds; nothing without that key or on another task, whatever the key holds.
+
+        The clip compiles that job's low-res forwards, its upscale and its encodes of the voice and the two anchored
+        pictures, which no other warm-up request runs, on the rungs of the ladder in use: a host that sets its own
+        `bucket_ladder` after the load calls this after that. The stand-in voice is as long as the clip, which puts
+        the clip on the rungs of a served job with a longer prompt and a shorter voice.
+        """
+        value = os.environ.get(WARMUP_SPLIT_VOICE_ENV, "")
+        if self.task != "ref2va" or not value.split():
+            return
+        try:
+            keys = dict(item.split("=", 1) for item in value.split())
+            if "" in keys:  # `=3`: os.environ would refuse it without naming this key
+                raise KeyError
+            forwards = int(keys[LOWRES_STEPS_ENV])
+        except (KeyError, ValueError):
+            raise ValueError(
+                f"{WARMUP_SPLIT_VOICE_ENV} is KEY=VALUE items, {LOWRES_STEPS_ENV}=<forwards> among them, got {value!r}"
+            ) from None
+        duration = 10
+        height, width = resolve_canvas_size(16, 9)
+        voice, sample_rate = self._warmup_audio(duration)
+        last = self._warmup_image().transpose(Image.Transpose.FLIP_LEFT_RIGHT)  # a second picture: one encode of two
+        references = [
+            MiniMaxH3Reference(audio=voice, sample_rate=sample_rate),
+            MiniMaxH3Reference(image=self._warmup_image(), anchor="first"),
+            MiniMaxH3Reference(image=last, anchor="last"),
+        ]
+        before = {key: os.environ[key] for key in keys if key in os.environ}
+        os.environ.update(keys)
+        try:
+            self(
+                "warmup",
+                references=references,
+                num_frames=get_num_frames(duration),
+                height=height,
+                width=width,
+                num_inference_steps=forwards + 1,
+            )
+        finally:
+            for key in keys:
+                del os.environ[key]
+            os.environ.update(before)
 
     def _warm_denoise_buckets(
-        self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict]
+        self, prompt: str, generation_kwargs: dict, overrides: Mapping[int, dict], rungs: Sequence[int] | None = None
     ) -> dict[int, dict]:
-        """Bind each rung's buffers. Returns the request that fit each rung, for `_capture_denoise`."""
+        """Bind the buffers of each rung, or of `rungs` only. Returns the request that fit each rung."""
         fitted: dict[int, dict] = {}
         shrunk = generation_kwargs
         host = _is_host_rank()
-        bind_rungs = sorted(self.bucket_ladder, reverse=True)
+        bind_rungs = sorted(self.bucket_ladder if rungs is None else rungs, reverse=True)
         if host:
             _tqdm_spacer()
         for rung in tqdm.tqdm(
@@ -2881,6 +4007,9 @@ class MiniMaxH3Pipeline:
                 if shrink:
                     shrunk = request
             fitted[rung] = request
+            table = self._table_key_request(rung, request)
+            if table is not None and not self._buckets[rung].warm_table:
+                self._run_forced_fit(rung, prompt, table, shrink=True)
         return fitted
 
     def _warm_denoise_envelope(
@@ -2946,8 +4075,12 @@ class MiniMaxH3Pipeline:
             self._force_bucket = rung
         else:
             self._force_pad_to = rung
+        # With Sol-Attn on, run a second step (three schedule points), which `_is_sol_dense_step` makes a sparse one:
+        # a sparse step must run untraced, and then be captured, here, because `block_stack` captures a new trace key
+        # without a prep run.
+        steps = 2 if self._requested_sol_schedule() is None else 3
         try:
-            self(prompt, num_inference_steps=2, **generation_kwargs)
+            self(prompt, num_inference_steps=steps, **generation_kwargs)
         finally:
             self._force_bucket = self._force_pad_to = None
 
@@ -3109,7 +4242,8 @@ class MiniMaxH3Pipeline:
             if canvas == full_canvas:
                 num_latents = config.tokens_chunk_size * (wave_size // full + 1) - config.token_drop
             latents = torch.zeros(1, config.latent_channels, num_latents, height // ratio, width // ratio)
-            self._vae.decode(latents, output_type="yuv420")
+            self._warm_decode(latents)
+        self._warm_vae_decode_overlap_32()
         self._host_log(f"VAE decode warmed: +{self.mesh_device.num_program_cache_entries() - before} programs")
 
     def _audio_warm_inputs(self) -> list[torch.Tensor]:
@@ -3239,17 +4373,18 @@ class MiniMaxH3Pipeline:
         )
 
     def _warm_prompt_pad(self, spec: ttnn.TensorSpec, lengths: Sequence[int]) -> None:
-        """Compile the transformer's pad of the prompt to its cap at every padded prompt length in
-        `lengths`, strictly before trace capture.
+        """Compile the transformer's pad of the prompt to its refiner rows at every padded prompt length
+        in `lengths`, strictly before trace capture.
 
         `prepare_static_sources` pads before the token refiner and the pad program is keyed on its
         input length, which the warmup generations do not visit exhaustively. `spec` is a real
-        encoder output's, so the warmed programs are the served ones; a length at the cap is not
-        padded.
+        encoder output's, so the warmed programs are the served ones; a length at its refiner rows is
+        not padded.
         """
         cap = self.arena_caps.prompt
         for length in lengths:
-            if length >= cap:
+            target = prompt_refine_rows(length, cap, traced=self.trace_denoise)
+            if length >= target:
                 continue
             rows = ttnn.allocate_tensor_on_device(
                 ttnn.Shape((1, 1, length, spec.shape[-1])),
@@ -3258,7 +4393,7 @@ class MiniMaxH3Pipeline:
                 self.mesh_device,
                 spec.memory_config,
             )
-            ttnn.deallocate(pad_single(rows, dim=2, back=cap - length))
+            ttnn.deallocate(pad_single(rows, dim=2, back=target - length))
             ttnn.deallocate(rows)
 
     def _warm_vision_merge(self, seq_lens: Sequence[int], tower_sizes: Sequence[int]) -> None:
@@ -3312,8 +4447,7 @@ class MiniMaxH3Pipeline:
         transformer = self._transformer
         if transformer is None:
             return False
-        run_blocks = type(transformer).run_blocks
-        tracers = run_blocks._tracers_keyed.get(transformer, {})
+        tracers = type(transformer).block_stack._tracers_keyed.get(transformer, {})
         return any(key[0] == rung and tracer.trace_captured for key, tracer in tracers.items())
 
     def _timestep_inputs(
@@ -3321,13 +4455,26 @@ class MiniMaxH3Pipeline:
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
         """The transformer's `timestep` / `endpoint_timestep` host values for one step's per-slot levels."""
         timestep, endpoint = levels
-        if self._adaln_t_table is None:
-            timestep_value = timestep.reshape(1, 1, -1, 1)
-        else:
+        if self._adaln_t_table is not None:
             # Pruned ComfyUI weights: the AdaLN input is the table's curve at these timesteps.
             curve = comfy_h3.adaln_curve_embedding(self._adaln_t_table, timestep.flatten())
             timestep_value = comfy_h3.pad_curve(curve).reshape(1, 1, -1, comfy_h3.CURVE_PAD)
-        return timestep_value, None if endpoint is None else endpoint.reshape(1, 1, -1, 1)
+            return timestep_value, None if endpoint is None else endpoint.reshape(1, 1, -1, 1)
+        # `_timestep_rows` is a subclass's hook: HyperFlow Flash hands over its host temb rows instead.
+        timestep_rows, endpoint_rows = self._timestep_rows(timestep, endpoint)
+        endpoint_value = None if endpoint_rows is None else endpoint_rows.reshape(1, 1, *endpoint_rows.shape)
+        return timestep_rows.reshape(1, 1, *timestep_rows.shape), endpoint_value
+
+    def _allocate_adaln_tables(self, transformer: MiniMaxH3Transformer3DModel) -> bool:
+        """Allocate `transformer`'s resident AdaLN tables and start their row plan. False, with nothing allocated,
+        while a trace is live: its replay may overwrite a buffer allocated after its capture (#59645)."""
+        if Tracer._traces_live.get(self.mesh_device.id(), 0):
+            return False
+        capacity = adaln_capacity_rows()
+        transformer.allocate_adaln_tables(capacity)
+        self._adaln_plan = AdalnRowPlan(capacity, self.adaln_slot_roles)
+        self._adaln_plan_owner = transformer
+        return True
 
     def _adaln_segment(
         self,
@@ -3339,25 +4486,22 @@ class MiniMaxH3Pipeline:
 
         None keeps the request on the on-device projection: `MINIMAX_H3_ADALN_PRECOMPUTE=0`, a non-coresident
         preset (the tables would outlive the DiT's eviction), tables that could not be allocated before a trace
-        was captured, or a schedule larger than the tables. The tables are allocated once, only while no trace
-        is live (#59645), and rewritten in place for a new schedule.
+        was captured, or a schedule larger than the tables. The build allocates the tables of the transformer it
+        loads; one swapped in later gets its own here, only while no trace is live. A new schedule's rows are
+        written in place beside the resident ones.
         """
         if not (self._adaln_precompute and self.coresident):
             return None
         if self._adaln_plan_owner is not transformer:
             if transformer.adaln_tables_allocated:
                 raise RuntimeError("this transformer's AdaLN tables belong to another row plan")
-            if Tracer._traces_live.get(self.mesh_device.id(), 0):
+            if not self._allocate_adaln_tables(transformer):
                 self._host_log(
                     "adaLN tables not allocated: a trace is already live, and a buffer allocated after its capture "
                     f"can be overwritten by its replay; AdaLN stays on device (set {ADALN_PRECOMPUTE_ENV}=0 to silence)"
                 )
                 self._adaln_precompute = False
                 return None
-            capacity = adaln_capacity_rows()
-            transformer.allocate_adaln_tables(capacity)
-            self._adaln_plan = AdalnRowPlan(capacity, self.adaln_slot_roles)
-            self._adaln_plan_owner = transformer
         plan = self._adaln_plan
         full = self.adaln_slot_roles
         if tuple(slot_roles) != full:
@@ -3382,28 +4526,30 @@ class MiniMaxH3Pipeline:
                 f"({ADALN_PRECOMPUTE_ENV}_ROWS); AdaLN stays on device for this request"
             )
             return None
-        step_inputs = []
-        for step_levels_, step_endpoints, row in plan.step_inputs(segments):
-            timestep_value, endpoint_value = self._timestep_inputs((step_levels_, step_endpoints))
+        writes = []
+        for write_levels, write_endpoints, placement, keep in plan.write_inputs(segments):
+            timestep_value, endpoint_value = self._timestep_inputs((write_levels, write_endpoints))
             endpoint = None
             if endpoint_value is not None:
                 endpoint = from_torch(endpoint_value, device=self.mesh_device, dtype=ttnn.float32)
-            step_inputs.append(
+            writes.append(
                 (
                     from_torch(timestep_value, device=self.mesh_device, dtype=ttnn.float32),
                     endpoint,
-                    from_torch(plan.placement(row), device=self.mesh_device, dtype=ttnn.bfloat16),
+                    from_torch(placement, device=self.mesh_device, dtype=ttnn.bfloat16),
+                    from_torch(keep, device=self.mesh_device, dtype=ttnn.bfloat16),
                 )
             )
-        transformer.write_adaln_tables(step_inputs)
+        transformer.write_adaln_tables(writes)
         plan.segments = segments
-        self._log(f"adaLN tables: wrote {len(segments)} schedule(s), {sum(s.rows for s in segments)} rows")
-        return plan.find(schedule)
+        self._log(f"adaLN tables: wrote {segments[-1].rows} rows, {len(segments)} schedule(s) resident")
+        return segments[-1]
 
     def release_traces(self) -> None:
+        # ltx-rt: release only the audio vocoder's and the denoise traces (main's mixin releases every live tracer).
         decoder = self._audio_decoder
         if decoder is not None:
-            decoder.release_trace()
+            decoder.decoder.release_trace()
         self._release_denoise_traces()
 
     def _release_denoise_traces(self) -> None:
@@ -3415,31 +4561,661 @@ class MiniMaxH3Pipeline:
             return
         transformer.release_traces()
 
-    def _set_sol_attention(
-        self, transformer: MiniMaxH3Transformer3DModel, rung: int, logical_n: int, sink_tokens: int
-    ) -> None:
-        """Switch the ring attention between dense and Sol-Attn for this request (`H3_SOL_ATTN=1`, default off).
+    def _release_traces_for_recapture(self) -> None:
+        """Ahead of a denoise capture: the denoise traces, and with MINIMAX_H3_RECAPTURE_KEEPS_AUDIO=0 the audio
+        vocoder's as well."""
+        if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
+            self.release_traces()
+        else:
+            self._release_denoise_traces()
 
-        `H3_SOL_TAU` is the routing threshold (default 1.0). `sink_tokens` is the always-dense prefix: text,
-        condition and audio rows, everything in front of the target video. The sparse op compiles `logical_n` into
-        its kernels, so each new packed length pays a compile, and the pre-pass buffers change with it: a change of
-        request releases the denoise traces and marks every bucket cold, so the gen runs eager and recaptures.
-        """
-        sol = None
-        if os.environ.get("H3_SOL_ATTN", "0") == "1" and not self.dynamic_length:
-            tau = float(os.environ.get("H3_SOL_TAU", "1.0"))
-            sol = (rung // self.sp_factor, logical_n, sink_tokens, tau)
-        if sol == self._sol_key:
-            return
-        self._release_denoise_traces()
-        for state in (*self._buckets.values(), self._request_state):
-            state.warm = False
-        transformer.set_sol_request(None if sol is None else sol[:3], tau=1.0 if sol is None else sol[3])
-        self._sol_key = sol
+    def _requested_sol_schedule(self) -> SolSchedule | None:
+        """The Sol-Attn schedule the environment asks for; a dynamic-length pipeline stays dense."""
+        if self.dynamic_length:
+            return None
+        # Sol-Attn is on by default only on the task its preset was measured on, with weights that default was judged
+        # on, and on a ref2va pipeline for the jobs `_sol_ref_jobs` lists; elsewhere only by `H3_SOL_ATTN=1`.
+        preset = self._sol_preset()
+        on_task = self.task == SOL_PRESET_TASK.get(preset, "t2va") and self._sol_default_judged()
+        return sol_schedule(os.environ, preset, default_on=on_task or self._sol_ref_jobs() is not None)
+
+    def _sol_default_judged(self) -> bool:
+        """Whether the default of this pipeline's file stem holds for its weights (`policy.SOL_DEFAULT_ON_WEIGHTS`)."""
+        judged = SOL_DEFAULT_ON_WEIGHTS.get(self.transformer_file.stem) if self.transformer_file is not None else None
+        return judged is None or safetensors_header_digest(self.transformer_file) in judged
+
+    def _sol_ref_jobs(self) -> Mapping[tuple[str, int], int] | None:
+        """The `policy.SOL_DEFAULT_ON_REF` entry of a ref2va pipeline's weights, if any."""
+        if self.task != "ref2va" or self.transformer_file is None:
+            return None
+        return SOL_DEFAULT_ON_REF.get(safetensors_header_digest(self.transformer_file))
+
+    def _sol_t2va_jobs(self) -> Mapping[tuple[str, int], int]:
+        """The `policy.SOL_DEFAULT_ON_T2VA` entry of a t2va pipeline's weights: its jobs with a length of their own."""
+        if self.task != "t2va" or self.transformer_file is None:
+            return {}
+        return SOL_DEFAULT_ON_T2VA.get(safetensors_header_digest(self.transformer_file), {})
+
+    def _is_sol_dense_step(
+        self,
+        step: int,
+        first_stage: bool = False,
+        *,
+        num_latent_frames: int,
+        job: tuple[str, int] | None = None,
+        after_lowres: bool = False,
+        dense_steps: int | None = None,
+    ) -> bool:
+        """Whether step `step` of a denoise stage runs dense under the Sol-Attn schedule in force: all of a low-res
+        first stage does, and all of a clip over the schedule's `max_frames`. A ref2va pipeline's default goes by
+        `_sol_ref_jobs` instead: `job`, the kind and step count, names the longest clip there, and a job with no entry
+        runs dense; on a t2va pipeline a job `_sol_t2va_jobs` lists runs sparse up to its length there, unless a low-res
+        first stage took some of its steps (`after_lowres`): the entry was judged on the whole schedule. Warm-up runs
+        its first step dense if a clip can run one (a dense step count, or a `max_frames` to exceed) and its second one
+        sparse. A request with `H3_SOL_DENSE_JOB=1` (`policy.SOL_DENSE_JOB_ENV`) runs every step dense, on the same two
+        traces; one with `dense_steps` (`_sol_job_dense_steps`) runs the schedule's dense steps from that step on
+        sparse, on them too, and one with `H3_SOL_SPARSE_STEPS_JOB` or `H3_SOL_SPARSE_STEPS` (`policy.sol_sparse_steps`)
+        runs every step outside the named ones dense."""
+        schedule = self._sol_schedule
+        if schedule is None:
+            return False
+        if first_stage:
+            return True
+        if self._warming:
+            return step == 0 and (schedule.dense_steps > 0 or schedule.max_frames is not None)
+        if os.environ.get(SOL_DENSE_JOB_ENV) == "1":
+            return True
+        sparse_steps = sol_sparse_steps(os.environ)
+        if sparse_steps is not None and step not in sparse_steps:
+            return True
+        # The Sol-Attn request and both traces stay as for a short clip: a length change recaptures nothing.
+        max_frames = schedule.max_frames
+        ref_jobs = self._sol_ref_jobs()
+        if max_frames is not None and ref_jobs is not None:
+            if job not in ref_jobs:
+                return True
+            max_frames = ref_jobs[job]
+        elif max_frames is not None and not after_lowres:
+            max_frames = self._sol_t2va_jobs().get(job, max_frames)
+            if max_frames == 0:  # an entry of 0: the job runs dense at every length
+                return True
+        long = max_frames is not None and num_latent_frames > video_latent_num_frames(max_frames)
+        return long or schedule.is_dense_step(step) and (dense_steps is None or step < dense_steps)
+
+    def _sol_job_dense_steps(self) -> int | None:
+        """The dense step count `H3_SOL_DENSE_STEPS_JOB` (`policy.SOL_DENSE_STEPS_JOB_ENV`) asks of this request, from
+        1 to that of the Sol-Attn schedule in force. None, the schedule's own: unset, or any other value, logged."""
+        value, schedule = os.environ.get(SOL_DENSE_STEPS_JOB_ENV), self._sol_schedule
+        if value is None or schedule is None:
+            return None
+        if value.isdecimal() and 1 <= int(value) <= schedule.dense_steps:
+            return int(value)
         self._log(
-            "attention: dense ring" if sol is None else
-            f"attention: Sol-Attn (tau {sol[3]}, {sol[0]} rows/device, logical {sol[1]}, sink {sol[2]})"
+            f"{SOL_DENSE_STEPS_JOB_ENV}={value!r} ignored: not a count from 1 to the schedule's "
+            f"{schedule.dense_steps} dense steps"
         )
+        return None
+
+    def _sol_preset(self) -> str | None:
+        """The `policy.SOL_PRESETS` entry this pipeline's files name, if any."""
+        eros_max = self.transformer_file is not None and self.transformer_file.stem in EROS_MAX_TURBO_STEMS
+        return "10eros-max" if eros_max else None
+
+    def _sol_first_step(self, lowres_forwards: int) -> int:
+        """The step of the Sol-Attn schedule the full-resolution stage starts at, after `lowres_forwards` forwards of
+        a low-res first stage: that count with `H3_SOL_COUNT_LOWRES=1`, else 0."""
+        return lowres_forwards if os.environ.get(SOL_COUNT_LOWRES_ENV) == "1" else 0
+
+    def _set_sol_attention(
+        self,
+        transformer: MiniMaxH3Transformer3DModel,
+        rung: int,
+        logical_n: int,
+        sink_tokens: int,
+        *,
+        first_stage: bool = False,
+    ) -> None:
+        """Switch the ring attention between dense and Sol-Attn for this request (see `policy.sol_schedule`).
+
+        The schedule (`policy.sol_schedule`: the model's preset, `H3_SOL_TAU`, `H3_SOL_DENSE_STEPS`) says which
+        leading steps and blocks stay dense. `sink_tokens` is the always-dense prefix: text, condition and audio
+        rows, everything in front of the target video (`sinks=False` drops it). The packed length and the sink
+        reach the Sol programs as data and each rung keeps its own Sol state, so a new prompt length costs an
+        in-place update of the route constants: no compile, and the denoise traces stay. Only a change of schedule
+        releases them and marks every bucket cold, so the gen runs eager and recaptures.
+
+        A low-res first stage always runs dense (`_is_sol_dense_step`) and takes only a change of schedule from
+        here: each rung's request stays for the full-resolution stage, whose steps the schedule counts, from
+        `_sol_first_step` on.
+        """
+        schedule = self._requested_sol_schedule()
+        if schedule == self._sol_schedule and (schedule is None or first_stage):
+            return
+        sol = None
+        if schedule is not None and not first_stage:
+            sol = (rung // self.sp_factor, logical_n, sink_tokens if schedule.sinks else 0)
+        if schedule != self._sol_schedule:
+            self._release_denoise_traces()
+            for state in (*self._buckets.values(), self._request_state):
+                state.warm = state.warm_table = False
+        if sol is None:
+            transformer.set_sol_request(None)
+        else:
+            transformer.set_sol_request(
+                sol,
+                tau=schedule.tau,
+                dense_layers=schedule.dense_layers,
+                pooled=schedule.pooled,
+                dense_blocks=schedule.dense_blocks,
+            )
+        if (sol, schedule) != (self._sol_key, self._sol_schedule):
+            self._log(
+                "attention: dense ring"
+                if sol is None
+                else f"attention: Sol-Attn (tau {schedule.tau}, dense steps {schedule.dense_steps}, dense layers "
+                f"{schedule.dense_layers}{f', dense blocks {schedule.dense_blocks}' if schedule.dense_blocks else ''}, "
+                f"{sol[0]} rows/device, logical {sol[1]}, sink {sol[2]}"
+                f"{'' if schedule.pooled else ', no pooled term'})"
+            )
+        self._sol_key, self._sol_schedule = sol, schedule
+
+    def _lowres_weights(self) -> str | None:
+        """What `LOWRES_DEFAULTS` and `MINIMAX_H3_STEP_CACHE_DEFAULTS` name these weights by; None: the plain ones."""
+        return safetensors_header_digest(self.transformer_file) if self.transformer_file is not None else None
+
+    def lowres_default_requests(self) -> list[dict]:
+        """The served request of each `LOWRES_DEFAULTS` cell of the loaded weights, as `__call__` arguments. A
+        process that has run each once compiles nothing on the first served request of those cells: `warmup`
+        runs them, and so can a server that warms by requests of its own. Empty while `MINIMAX_H3_LOWRES_STEPS`
+        is set, and on a ref2va pipeline, whose requests carry condition rows: no request reads the table then."""
+        if LOWRES_STEPS_ENV in os.environ or self.task == "ref2va":
+            return []
+        weights, ratio = self._lowres_weights(), self.vae_config.spatial_compression_ratio
+        served = {video_latent_num_frames(frames): frames for frames in map(get_num_frames, MINIMAX_H3_DURATIONS_S)}
+        return [
+            dict(num_frames=served[frames], height=height * ratio, width=width * ratio, num_inference_steps=total + 1)
+            for named, frames, height, width, total in LOWRES_DEFAULTS
+            if named == weights and frames in served
+        ]
+
+    def _denoise_refine(
+        self,
+        transformer: MiniMaxH3Transformer3DModel,
+        layout: MiniMaxH3PackedSequence,
+        prompt_embeds: ttnn.Tensor,
+        video_rows: torch.Tensor,
+        audio_rows: torch.Tensor,
+        scheduler: MiniMaxH3Scheduler,
+        audio_scheduler: MiniMaxH3Scheduler,
+        seed: int,
+        num_latent_frames: int,
+        noise: tuple[torch.Tensor, torch.Tensor],
+        keep_color: bool = False,
+        own_sound: bool = False,
+        **job,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The refine pass of `MINIMAX_H3_REFINE_STEPS` on its two schedules: the target rows go back to the grid's
+        first sigma under fresh noise (`_refine_noise` of this `seed`) and are denoised from there, at this size.
+        Returns the video rows and the sound's rows. The sound stays the first pass's, the pass steps a copy of the
+        audio rows, but under `own_sound` the copy is the sound: its forwards at full size stepped it, beside the clean
+        reference rows of a request with a reference soundtrack. The caller sets `own_sound` when the first pass was a
+        low-res stage, `policy.refine_sound` has it and the request has a reference soundtrack or a recipe
+        `policy.REFINE_SOUND_ON` lists. `job` is what `_denoise` takes of the job.
+        `keep_color` is `policy.refine_color` of the request.
+        """
+        video_noise, audio_noise = noise
+        first_pass_sound, audio_rows = audio_rows, audio_rows.clone()
+        target, channels = layout.num_condition_video_rows, self.vae_config.latent_channels
+        if keep_color:
+            before = frame_color(video_rows[target:], num_latent_frames, channels)
+        for rows, first, schedule, noise in (
+            (video_rows, layout.num_condition_video_rows, scheduler, video_noise),
+            (audio_rows, layout.num_condition_audio_rows, audio_scheduler, audio_noise),
+        ):
+            rows[first:] = schedule.scale_noise(rows[first:], schedule.timesteps[0], noise)
+        if self._pdd is not None:
+            nodes = self._pdd_refine_nodes()
+            self._pdd_active = ({"video": nodes, "audio": nodes}, self._pdd_active[1])
+        self._log(f"refine pass: {scheduler.num_inference_steps} forwards from sigma {scheduler.sigmas[0]:.3f}")
+        video_rows, audio_rows = self._denoise(
+            transformer,
+            layout,
+            prompt_embeds,
+            video_rows,
+            audio_rows,
+            scheduler,
+            audio_scheduler,
+            # for what it gives a stage: every forward dense, no step cache default, the prompt left in place
+            first_stage=True,
+            num_latent_frames=num_latent_frames,
+            sampler_noise=MiniMaxH3Scheduler.lcm_noise_generator(_refine_seed(seed)),
+            **job,
+        )
+        if keep_color:
+            # The pass's forwards move the first latent frame's mean per channel by one amount and the later frames'
+            # by others: the later frames get back, as one amount, the mean of what they moved against the first.
+            after = frame_color(video_rows[target:], num_latent_frames, channels)
+            back = ((before - before[:1]) - (after - after[:1]))[1:].mean(0)
+            later = target + (len(video_rows) - target) // num_latent_frames
+            video_rows[later:] = (video_rows[later:].unflatten(-1, (channels, -1)) + back[:, None]).flatten(-2)
+            self._log("refine pass: the later frames' colour put back by one amount per channel")
+        return video_rows, audio_rows if own_sound else first_pass_sound
+
+    def _refine_noise(
+        self, seed: int, num_latent_frames: int, latent_height: int, latent_width: int, num_audio_latents: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """The fresh noise of a refine pass, as video and audio rows: a request's draw at the seed plus 1000."""
+        _, video_noise, audio_noise = draw_request_latents(
+            torch.Generator().manual_seed(_refine_seed(seed)),
+            condition_latent_shapes=(),
+            latent_channels=self.vae_config.latent_channels,
+            num_latent_frames=num_latent_frames,
+            latent_height=latent_height,
+            latent_width=latent_width,
+            num_audio_latents=num_audio_latents,
+            audio_latent_channels=self.audio_config["latent_channels"],
+            patch_size=self.patch_size,
+        )
+        return video_noise, audio_noise
+
+    def _learned_upscale(self, latents: torch.Tensor, size: tuple[int, int]) -> torch.Tensor:
+        """`latents` at `size` (latent height, width) from the learned upscaler, which works on normalised latents."""
+        stats = (self.vae_config.latents_mean, self.vae_config.latents_std)
+        mean, std = (torch.tensor(v, dtype=torch.float32).view(1, -1, 1, 1, 1) for v in stats)
+        start = time.perf_counter()
+        upscaled = self._latent_upscaler((latents.float() - mean) / std, size) * std + mean
+        self._log(f"learned latent upscale to {size[1]}x{size[0]}: {time.perf_counter() - start:.3f}s")
+        return upscaled.to(latents.dtype)
+
+    def _lowres_stage(
+        self, total: int, num_latent_frames: int, latent_height: int, latent_width: int
+    ) -> tuple[int, int, int] | str | None:
+        """The low-res first stage this request's size and schedule of `total` forwards ask for, as (forwards,
+        latent height, latent width), or None: `MINIMAX_H3_LOWRES_STEPS` forwards at `MINIMAX_H3_LOWRES_SCALE`
+        (default 1/2) of the height and width. With `MINIMAX_H3_LOWRES_STEPS` unset, `LOWRES_DEFAULTS` gives both
+        for this request, or none; 0 turns the stage off. A stage that is asked for and cannot run is the reason
+        instead, as `_no_lowres` takes it: a latent the scale does not put on the patch grid, one the learned upscaler
+        cannot share out over the mesh, or no full-resolution forward left: the stage runs all `total` only when a
+        refine pass (`MINIMAX_H3_REFINE_STEPS`) follows, the card's two-pass recipe, which warm-up, running no refine,
+        never does.
+        """
+        steps = os.environ.get(LOWRES_STEPS_ENV)
+        if steps is None:
+            request = (self._lowres_weights(), num_latent_frames, latent_height, latent_width, total)
+            steps, scale = LOWRES_DEFAULTS.get(request, (0, None))
+            if LOWRES_SCALE_ENV in os.environ:
+                self._log(f"{LOWRES_SCALE_ENV} is ignored: it applies only with {LOWRES_STEPS_ENV}")
+        else:
+            steps, scale = int(steps), os.environ.get(LOWRES_SCALE_ENV, "1/2")
+        if steps <= 0:
+            return None
+        scale = Fraction(scale)
+        lowres_height, lowres_width = latent_height * scale, latent_width * scale
+        patch_size = self.patch_size
+        last = total if refine_steps(os.environ) and not self._warming else total - 1
+        reason = None
+        if steps > last:
+            reason = f"its {steps} forwards leave none of the request's {total} for full size"
+        elif not 0 < scale < 1 or lowres_height % patch_size[1] or lowres_width % patch_size[2]:
+            reason = f"{scale} of this size is not a smaller one on the patch grid"
+        elif os.environ.get(LOWRES_UPSCALE_ENV) == "learned":
+            low, mesh = (int(lowres_height), int(lowres_width)), tuple(self.mesh_device.shape)
+            try:
+                chip_shapes(num_latent_frames, *low, (latent_height, latent_width), mesh)
+            except ValueError as error:
+                reason = str(error)
+        return reason or (steps, int(lowres_height), int(lowres_width))
+
+    def _lowres_keyed(self) -> bool:
+        """Whether a reference request with a voice asks for a first stage at a smaller latent."""
+        return LOWRES_STEPS_ENV in os.environ
+
+    def _lowres_noise_rows(self, rows: torch.Tensor, *video_shape) -> torch.Tensor:
+        """Noise `rows` of the full latent as the first stage's noise at its smaller latent."""
+        return lowres_noise_rows(rows, *video_shape)
+
+    def _lowres_window(self, scheduler: MiniMaxH3Scheduler, steps: int) -> MiniMaxH3Scheduler:
+        """The video schedule of the first stage's `steps` forwards."""
+        return scheduler.window(0, steps, to_clean=True)
+
+    def _lowres_handoff(
+        self, lowres_rows: torch.Tensor, noise_rows: torch.Tensor, sigma: float, video_shape: tuple, last: bool
+    ) -> torch.Tensor:
+        """The first stage's video rows as full-latent rows at `sigma`, under the request's noise `noise_rows`;
+        `last` when no forward follows."""
+        return lowres_handoff_rows(
+            lowres_rows,
+            noise_rows,
+            sigma,
+            *video_shape,
+            os.environ.get(LOWRES_UPSCALE_ENV, "bicubic" if last else "trilinear"),
+            upscaler=self._learned_upscale,
+        )
+
+    def _lowres_keyframe_rows(
+        self,
+        scheduler: MiniMaxH3Scheduler,
+        rows: torch.Tensor,
+        noise: torch.Tensor,
+        blocks: int,
+        canvas: tuple[int, int],
+        size: tuple[int, int],
+    ) -> torch.Tensor:
+        """The encoded rows of a request's pictures at a low-res first stage's latent `size`, noise-augmented as the
+        rows at the `canvas` size are, under the low frequencies of the same conditioning `noise` (its `blocks`
+        blocks at the canvas size): no further draw."""
+        low = self._lowres_noise_rows(noise, blocks, *canvas, self.vae_config.latent_channels, self.patch_size, *size)
+        return scheduler.scale_noise(rows, MINIMAX_H3_KEYFRAME_NOISE_AUG, low)
+
+    def _first_pass(
+        self,
+        layout: MiniMaxH3PackedSequence,
+        total: int,
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        lowres_condition_rows: torch.Tensor | None,
+        lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
+    ) -> tuple[int, int, int] | str | None:
+        """`_lowres_stage` for this request's rows: a stage does not run on condition rows that have no low-res form
+        (a `ref2va` request with no `lowres_job`, a frame job that did not ask for the stage itself), and that is
+        its reason then."""
+        stage = self._lowres_stage(total, num_latent_frames, latent_height, latent_width)
+        no_form = lowres_job is None and (
+            layout.num_condition_audio_rows or (layout.num_condition_video_rows and lowres_condition_rows is None)
+        )
+        return "its reference rows have no low-res form" if isinstance(stage, tuple) and no_form else stage
+
+    @staticmethod
+    def _no_lowres(num_latent_frames: int, latent_height: int, latent_width: int, reason: str) -> str:
+        """The one log line of a request whose low-res first stage does not run."""
+        shape = f"{num_latent_frames} latent frames at {latent_width}x{latent_height}"
+        return f"low-res first stage does not run for {shape}: {reason}; one pass at full size"
+
+    def _denoise_lowres(
+        self,
+        transformer: MiniMaxH3Transformer3DModel,
+        layout: MiniMaxH3PackedSequence,
+        prompt_embeds: ttnn.Tensor,
+        video_rows: torch.Tensor,
+        audio_rows: torch.Tensor,
+        scheduler: MiniMaxH3Scheduler,
+        audio_scheduler: MiniMaxH3Scheduler,
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        num_audio_latents: int,
+        on_event: PipelineEventCallback,
+        sampler_noise: torch.Generator | None = None,
+        keyframe_anchors: Sequence[str] = (),
+        lowres_condition_rows: torch.Tensor | None = None,
+        lowres_job: tuple[MiniMaxH3PackedSequence, dict] | None = None,
+        lowres_noise: Future | None = None,
+        lcm_on_device: bool = False,
+        *,
+        stage: tuple[int, int, int] | str | None,
+    ) -> tuple[torch.Tensor, torch.Tensor, MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
+        """The first forwards at the low resolution of `stage`, which is what `_first_pass` gives for this request,
+        then the hand-off to full resolution. Returns the rows and the schedules for the steps that are left.
+
+        The video's last low-res step lands on its clean estimate, which is upscaled and re-noised to the sigma of
+        the next step; the audio rows keep stepping through their own schedule, whatever the video's resolution.
+        A start or last frame job runs the stage on its `lowres_condition_rows`, the frames encoded at the low
+        size, and gets its full-resolution condition rows back untouched; its `lowres_noise` is the stage's start
+        rows, cut from the request's noise on a host thread when the request had them cut (a text request, a frame job
+        or a `ref2va` with anchored pictures), else here. A `ref2va`
+        request runs it on its `lowres_job`, the stage's layout and the block list of its forwards: its soundtrack
+        rows have no size and ride through as they are. Any other request with condition rows (`ref2va` with a free
+        picture or a video, a frame job that did not ask for the stage itself) is returned as it came, with the log
+        line of a stage that does not run.
+        """
+        if isinstance(stage, str):
+            self._log(self._no_lowres(num_latent_frames, latent_height, latent_width, stage))
+        if not isinstance(stage, tuple):
+            return video_rows, audio_rows, scheduler, audio_scheduler
+        total, num_cond = scheduler.num_inference_steps, layout.num_condition_video_rows
+        steps, *lowres_size = stage
+        patch_size = self.patch_size
+        self._log(f"low-res first stage: {steps} of {total} forwards at latent {lowres_size[0]}x{lowres_size[1]}")
+        video_shape = (
+            num_latent_frames,
+            latent_height,
+            latent_width,
+            self.vae_config.latent_channels,
+            patch_size,
+            *lowres_size,
+        )
+        if lowres_job is None:
+            lowres_layout, job = (
+                build_packed_sequence(
+                    layout.token_tags[layout.text_indices],
+                    num_latent_frames,
+                    *lowres_size,
+                    num_audio_latents,
+                    patch_size,
+                    keyframe_anchors,
+                ),
+                {},
+            )
+        else:
+            lowres_layout, job = lowres_job
+        lowres_rows = (
+            lowres_noise.result() if lowres_noise else self._lowres_noise_rows(video_rows[num_cond:], *video_shape)
+        )
+        if num_cond:
+            assert lowres_condition_rows.shape[0] == lowres_layout.num_condition_video_rows, (
+                f"{lowres_condition_rows.shape[0]} low-res conditioning rows but the low-res layout expects "
+                f"{lowres_layout.num_condition_video_rows}"
+            )
+            lowres_rows = torch.cat([lowres_condition_rows, lowres_rows])
+        pdd = self._pdd_active
+        if pdd is not None:
+            # The video head of the last low-res step fuses every fine interval down to clean.
+            indices, weights = pdd
+            video = indices["video"][:steps] + indices["video"][-1:]
+            self._pdd_active = ({"video": video, "audio": indices["audio"][: steps + 1]}, weights)
+        lowres_rows, audio_rows = self._denoise(
+            transformer,
+            lowres_layout,
+            prompt_embeds,
+            lowres_rows,
+            audio_rows,
+            self._lowres_window(scheduler, steps),
+            audio_scheduler.window(0, steps),
+            on_event=on_event,
+            first_stage=True,
+            num_latent_frames=num_latent_frames,
+            keyframe_anchors=keyframe_anchors,
+            sampler_noise=sampler_noise,
+            lcm_on_device=lcm_on_device,
+            **job,
+        )
+        if pdd is not None:
+            self._pdd_active = ({modality: nodes[steps:] for modality, nodes in indices.items()}, weights)
+        handoff = self._lowres_handoff(
+            lowres_rows[lowres_layout.num_condition_video_rows :],
+            video_rows[num_cond:],
+            float(scheduler.sigmas[steps]),
+            video_shape,
+            steps == total,
+        )
+        video_rows = torch.cat([video_rows[:num_cond], handoff])
+        return video_rows, audio_rows, scheduler.window(steps, total), audio_scheduler.window(steps, total)
+
+    def _step_cache_serves(self) -> bool:
+        """Whether the cache serves this pipeline's denoise: bucketed, untraced, on one host. The cache decides each
+        step from a host readback of one host's sums; the mask is one rung's shape."""
+        return not (self.trace_denoise or self.dynamic_length or ttnn.using_distributed_env())
+
+    def _tile_overlap_weights(self) -> str | None:
+        """What `VAE_TILE_OVERLAP_32` and `LCM_DEVICE_STEP_ON` name this pipeline's weights by. Only a t2va
+        pipeline's own transformer file can be listed: an adapter pipeline and the reference weights have no name
+        there."""
+        listed = type(self) is MiniMaxH3Pipeline and self.task == "t2va"
+        return self._lowres_weights() if listed else None
+
+    def _set_decode_tile_overlap(
+        self,
+        reference_kinds: Sequence[str] | None,
+        keyframe_anchors: Sequence[str],
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        forwards: int | None,
+    ) -> None:
+        """Set the video decode's tile overlap for the job about to decode (`vae_tile_overlap`). Every job sets it, so
+        one job's overlap never reaches the next. `forwards` is a one-pass job's forward count, None after a low-res
+        stage or a refine pass. A job with references is never listed: it decodes at the VAE's overlap unless
+        `H3_VAE_TILE_OVERLAP` is set.
+
+        A listed job's first decode on this pipeline builds its programs and stitch constants, unless the load's
+        warm-up did (`_warm_vae_decode_overlap_32`): a weights switch brings the list in after it. A replay of a
+        denoise trace captured before them could overwrite them, so the traces are released first, and each warm
+        length captures again at its next job."""
+        ratio = self.vae_config.spatial_compression_ratio
+        height, width = latent_height * ratio, latent_width * ratio
+        overlap = vae_tile_overlap(
+            os.environ,
+            self._tile_overlap_weights() if reference_kinds is None else None,
+            keyframe_anchors,
+            num_latent_frames,
+            width,
+            height,
+            forwards,
+        )
+        job = (num_latent_frames, height, width)
+        if (
+            overlap is not None
+            and VAE_TILE_OVERLAP_ENV not in os.environ
+            and job not in self._overlap_32_built
+            and self.trace_denoise  # a pipeline that traces no denoise has none to release, as in `_denoise`
+        ):
+            self._release_traces_for_recapture()  # as a length's first job (`_denoise`)
+            self._overlap_32_built |= {job}
+        self._vae.set_decode_tile_overlap(overlap)
+
+    def _decode_on_frames(
+        self,
+        on_video_frames: Callable[[np.ndarray], None] | None,
+        reference_kinds: Sequence[str] | None,
+        keyframe_anchors: Sequence[str],
+        num_latent_frames: int,
+        latent_height: int,
+        latent_width: int,
+        first_pass: tuple[int, int, int] | str | None,
+        start_picture: Image.Image | None,
+    ) -> Callable[[np.ndarray], None] | None:
+        """The video decode's `on_frames` for the job about to decode: the request's own, behind a `ChromaRampTrim`
+        for a job `chroma_ramp_trim` lists. `first_pass` is the low-res stage of a job that ran both passes
+        (`_first_pass`), None for any other job.
+        `start_picture` is the job's first keyframe on the canvas: the trim holds the clip at its colour unless
+        `chroma_picture_ref` says no. With `ANCHOR_FADE_ENV` set an `AnchorFade` goes ahead of either."""
+        ratio = self.vae_config.spatial_compression_ratio
+        height, width = latent_height * ratio, latent_width * ratio
+        passes = None
+        if isinstance(first_pass, tuple):
+            forwards, low_height, low_width = first_pass
+            passes = (forwards, low_width * ratio, low_height * ratio, refine_steps(os.environ))
+        listed = chroma_ramp_trim(
+            os.environ,
+            self._tile_overlap_weights(),
+            sol_ref_job_kind(reference_kinds, keyframe_anchors),
+            num_latent_frames,
+            width,
+            height,
+            passes,
+        )
+        on_frames = on_video_frames
+        if listed:
+            with_picture = start_picture is not None and chroma_picture_ref(os.environ)
+            picture = np.asarray(start_picture) if with_picture else None
+            on_frames = ChromaRampTrim(height, on_video_frames, self._log, picture)
+        if os.environ.get(ANCHOR_FADE_ENV) == "1" and self.vae_output_type == "yuv420":
+            return AnchorFade(height, on_frames)
+        return on_frames
+
+    def _decoder_fidelity(self) -> ttnn.MathFidelity | str | None:
+        """Math fidelity of the video decoder blocks (`VAE_DECODER_FIDELITY_ENV`); None is each op's own,
+        `ATTENTION_HIFI4` HiFi4 on the attention only."""
+        value = os.environ.get(VAE_DECODER_FIDELITY_ENV, "").lower()
+        if value == "off":
+            return None
+        if value in ("", ATTENTION_HIFI4):
+            return ATTENTION_HIFI4
+        return math_fidelity_from_env(VAE_DECODER_FIDELITY_ENV, ttnn.MathFidelity.HiFi4)
+
+    def _warm_decode(self, latents: torch.Tensor) -> None:
+        """Decode `latents` once at the decoder fidelity a job sets (`_decoder_fidelity`), so a served decode's
+        fidelity compiles no program after the traces are captured."""
+        self._vae.decoder.set_matmul_fidelity(self._decoder_fidelity())
+        self._vae.decode(latents, output_type="yuv420")
+
+    def _warm_vae_decode_overlap_32(self) -> None:
+        """Decode each job `VAE_TILE_OVERLAP_32` lists for the loaded weights once at 32 px tile overlap, at its own
+        length, so every program of its decode exists before any trace is captured: at that overlap the stitch packs
+        the wave's spare columns, with a program per wave of the job's chunk count that one chunk does not reach.
+        The VAE is left at its own overlap, also when the decode raises."""
+        config, vae = self.vae_config, self._vae
+        ratio = config.spatial_compression_ratio
+        for num_latents, height, width in vae_tile_overlap_32_jobs(os.environ, self._tile_overlap_weights()):
+            vae.set_decode_tile_overlap(32)
+            try:
+                (_, y_lengths, _), (_, x_lengths, _) = vae.decode_tile_grid(height // ratio, width // ratio)
+                if len(y_lengths) * len(x_lengths) <= self.mesh_device.get_num_devices():  # as `_warm_vae_decode`
+                    latents = torch.zeros(1, config.latent_channels, num_latents, height // ratio, width // ratio)
+                    self._warm_decode(latents)
+                    self._overlap_32_built |= {(num_latents, height, width)}
+            finally:
+                vae.set_decode_tile_overlap(None)
+
+    def _step_cache_default(
+        self, num_inference_steps: int, num_latent_frames: int, *, keyframe_anchors: Sequence[str]
+    ) -> str:
+        """MINIMAX_H3_STEP_CACHE for a request where the variable is unset. Only the text-only requests of the
+        weights `MINIMAX_H3_STEP_CACHE_DEFAULTS` lists (the base checkpoint or a transformer file), and the start-frame
+        requests of a file `MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS` lists, have lengths whose quality was checked with
+        the cache, and only on the denoise the cache serves: any other transformer file (fine-tuned or pruned), an
+        adapter pipeline, the reference weights, a request with a last frame (alone or beside a first frame) and a
+        traced, dynamic-length or multi-host denoise stay off.
+        Warmup hands every rung it walks the threshold of the loaded weights, from either table, whatever the run.
+        Where its request is one forward long (two steps), that builds only what a computed first step adds: the
+        change test and the reuse add are built by the first served clip. Warm-up with the cache on has run on a
+        device for Non-Turbo, on its 6 s and 10 s rungs, and for the base checkpoint, on rungs 48896, 73728 and
+        120320."""
+        if not (type(self) is MiniMaxH3Pipeline and self.task == "t2va" and self._step_cache_serves()):
+            return ""
+        weights = self._lowres_weights()
+        if self._warming:
+            tables = (MINIMAX_H3_STEP_CACHE_DEFAULTS, MINIMAX_H3_STEP_CACHE_IMAGE_DEFAULTS)
+            return next((value for table in tables for value in table.get(weights, {}).values()), "")
+        return step_cache_default(num_inference_steps, num_latent_frames, weights, keyframe_anchors=keyframe_anchors)
+
+    def _step_cache(
+        self, transformer, rung: int, sequence_length: int, default: str = ""
+    ) -> tuple[DBCache | None, ttnn.Tensor | None]:
+        """This denoise's First Block Cache and its row mask (1 on the sequence's rows, 0 on the rung's padding, which
+        stays out of the change test) when MINIMAX_H3_STEP_CACHE, or `default` where it is unset, turns it on, else
+        `(None, None)`."""
+        threshold = _step_cache_threshold(default)
+        if threshold == 0.0:
+            return None, None
+        if not self._step_cache_serves():
+            msg = (
+                f"{_STEP_CACHE_ENV} serves the bucketed untraced single-host denoise only: set "
+                f"{_DYNAMIC_LENGTH_ENV}=0 with trace_denoise off, or unset {_STEP_CACHE_ENV}"
+            )
+            raise RuntimeError(msg)
+        config = DBCacheConfig(
+            Fn_compute_blocks=1,
+            Bn_compute_blocks=0,
+            residual_diff_threshold=threshold,
+            max_warmup_steps=0,
+            max_continuous_cached_steps=-1,
+        )
+        valid = torch.zeros(1, 1, rung, 1)
+        valid[:, :, :sequence_length] = 1.0
+        valid_rows = from_torch(valid, device=self.mesh_device, mesh_axes=[None, None, self.sp_axis, None])
+        return DBCache([transformer], config, devices=[self.mesh_device], name="minimax_h3"), valid_rows
 
     def _denoise(
         self,
@@ -3452,6 +5228,19 @@ class MiniMaxH3Pipeline:
         audio_scheduler: MiniMaxH3Scheduler,
         condition_spec: Sequence[tuple[str, int]] | None = None,
         on_event: PipelineEventCallback = null_callback,
+        first_stage: bool = False,
+        *,
+        num_latent_frames: int,
+        step_cache_default: str = "",
+        reference_kinds: Sequence[str] | None = None,
+        keyframe_anchors: Sequence[str] = (),
+        sol_first_step: int = 0,
+        after_lowres: bool = False,
+        sampler_noise: torch.Generator | None = None,
+        vsa_grid: tuple[int, int, int] | None = None,
+        keep_prompt: bool = False,
+        canvas: tuple[int, int] | None = None,
+        lcm_on_device: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Denoise in place. `video_rows` is `[condition rows | target rows]`, cond first, as the
         reference's `latents` is; `num_condition_video_rows` is 0 for `t2va`. `audio_rows` is the same
@@ -3461,9 +5250,27 @@ class MiniMaxH3Pipeline:
         which is how the model wants it: `ref2va` interleaves the two modalities there, so the row
         counts alone cannot say where each block starts. Left out, it is derived as one `"video"` block
         covering the layout's video condition rows -- exactly `t2va` and `fl2va`.
+
+        `reference_kinds` is each reference's `job_kind` (`image`, `video`, `audio` or `anchored-image`), which
+        the spec cannot say: an image and a video reference are both `"video"` rows there. `keyframe_anchors` is
+        `first` or `last` per keyframe of an image job, which the row count cannot say either. `sol_first_step` is
+        the step of the Sol-Attn schedule this stage's first forward counts as (`_sol_first_step`), and
+        `after_lowres` says a low-res first stage ran before this one.
+
+        The steps are Euler's, on the device, or LCM's where `policy.sampler` says so: those keep the target rows
+        in fp32 on the host, read each forward's output back and upload the noised rows, drawing off `sampler_noise`
+        the video rows' noise, then the audio rows', at each step. With `lcm_on_device` (`policy.lcm_device_step`,
+        on an untraced pipeline) they step on the device too and upload only that noise.
         """
+        if not len(scheduler.timesteps):
+            return video_rows, audio_rows  # a low-res stage ran every forward, ahead of a refine pass
         num_cond = layout.num_condition_video_rows
         num_cond_audio = layout.num_condition_audio_rows
+        if (condition_spec is None) != (reference_kinds is None):
+            raise ValueError("a reference job passes `condition_spec` and `reference_kinds` together")
+        if reference_kinds is None and bool(keyframe_anchors) != (num_cond > 0):
+            raise ValueError("an image job passes the `keyframe_anchors` of its condition rows")
+        job_kind = sol_ref_job_kind(reference_kinds, keyframe_anchors)
         if condition_spec is None:
             condition_spec = [("video", num_cond)] if num_cond else []
         spec_video = sum(rows for modality, rows in condition_spec if modality == "video")
@@ -3499,11 +5306,17 @@ class MiniMaxH3Pipeline:
         if over:
             raise ValueError(f"request exceeds the arena caps: {', '.join(over)} (see MiniMaxH3ArenaCaps)")
 
-        if self.bucket_denoise:
-            rung = self._select_bucket(layout.sequence_length)
+        vsa_geometry = self._vsa_geometry(layout, vsa_grid, keyframe_anchors, canvas) if vsa_grid is not None else None
+        if vsa_geometry is not None:
+            rung = vsa_geometry.padded_len
+        elif self.bucket_denoise:
+            rung = self._select_bucket(layout.sequence_length, keyframe_anchors, canvas=canvas)
         else:
             rung = self._padded_length(layout.sequence_length)
         self.last_seq_len = SeqLen(padded=rung, logical=layout.sequence_length)
+        # The full-size passes say their canvas; a low-res stage's rung has no pins by rows.
+        rows_pins = canvas is None or self._balanced_pins_at(rung, canvas)
+        transformer.set_balanced_rows_pins(rows_pins)
         self._log(
             f"packed sequence {layout.sequence_length} -> bucket {rung}, "
             f"{rung // self.sp_factor} rows/device, {num_cond} condition rows"
@@ -3511,41 +5324,114 @@ class MiniMaxH3Pipeline:
 
         timesteps = scheduler.timesteps
         audio_timesteps = audio_scheduler.timesteps
+        self._before_denoise(rung, canvas, len(timesteps))
         endpoints = self._step_endpoints(scheduler, audio_scheduler)
 
         row_slot, slot_roles = build_slot_routing(layout, roles=self.adaln_slot_roles)
+        row_adaln = adaln_indices(layout.token_tags, row_slot)
+        if vsa_geometry is not None:
+            row_slot = vsa_geometry.permute_metadata(row_slot)
+            row_adaln = vsa_geometry.permute_metadata(row_adaln)
 
         state = self._buckets.setdefault(rung, _BucketState()) if self.bucket_denoise else self._request_state
-        self._set_sol_attention(transformer, rung, layout.sequence_length, l_len + num_cond + num_cond_audio + a_target)
-        traced = self.trace_denoise and state.warm
-        if self.trace_denoise and not state.warm:
-            if os.environ.get(_RECAPTURE_KEEPS_AUDIO_ENV, "1") == "0":
-                self.release_traces()
-            else:
-                self._release_denoise_traces()
+        self._set_sol_attention(
+            transformer,
+            rung,
+            layout.sequence_length,
+            l_len + num_cond + num_cond_audio + a_target,
+            first_stage=first_stage,
+        )
+        # The schedule is now in force for the whole denoise: which of its steps run dense.
+        dense_steps_job = None if first_stage else self._sol_job_dense_steps()
+        sol_dense_steps = [
+            self._is_sol_dense_step(
+                sol_first_step + i,
+                first_stage,
+                num_latent_frames=num_latent_frames,
+                job=(job_kind, len(timesteps)),
+                after_lowres=after_lowres,
+                dense_steps=dense_steps_job,
+            )
+            for i in range(len(timesteps))
+        ]
+        attention = None
+        if not (first_stage or after_lowres or _step_cache_threshold(step_cache_default)):
+            attention = "dense" if self._sol_schedule is None or all(sol_dense_steps) else "sol"
+        lcm = sampler(os.environ, self._lowres_weights(), (job_kind, len(timesteps)), attention) == "lcm"
+        # Refused here, before the denoise holds anything on the devices. A PDD head is fused to the mean velocity
+        # over its step's interval, exact for an Euler step only: `sample + sigma * v` is not the clean latent.
+        if lcm and (endpoints is not None or self._pdd is not None):
+            raise ValueError(
+                "the LCM step has no form for a model that takes step endpoints or has PDD heads: "
+                "use the Euler sampler"
+            )
+        if lcm and sampler_noise is None:
+            raise ValueError("the LCM step needs `sampler_noise`: torch's global generator is not the request's")
+        # The table's programs at the pinned rows are not the pins': the first request `_balanced_pins_at` turns down
+        # at a warm rung compiles them untraced, as a cold rung does, before `block_stack` captures its trace key.
+        # So does the first request of a condition-video buffer: it binds the buffer and compiles its programs.
+        # And the first stage of a tile routing a subclass binds (`_tile_warm`): its attention runs other programs.
+        cond_video, cond_rows = self._condition_video_buffer(num_cond, caps.condition_video_rows)
+        cond_bound = cond_video.value is not None
+        warm = (state.warm if rows_pins else state.warm_table) and cond_bound and self._tile_warm(vsa_geometry)
+        traced = self.trace_denoise and warm
+        if self.trace_denoise and not warm:
+            self._release_traces_for_recapture()
+
+        self._tile_stage(transformer, vsa_geometry, traced)
+        if vsa_geometry is not None and self.vsa_config is not None:
+            if state.vsa_prepass is None or state.vsa_prepass.rung != rung:
+                state.vsa_prepass = VSAPrepass(
+                    rung=rung,
+                    sp_factor=self.sp_factor,
+                    sparsity=self.vsa_config.sparsity,
+                    num_heads=self.transformer_config["num_attention_heads"] // self.tp_factor,
+                    head_dim=self.transformer_config["attention_head_dim"],
+                    mesh_device=self.mesh_device,
+                    ccl_manager=self.ccl_manager,
+                    sp_axis=self.sp_axis,
+                )
+            state.vsa_prepass.update(vsa_geometry, traced=traced)
+            transformer.set_vsa_prepass(state.vsa_prepass)
 
         max_mixed_tiles = int(os.environ.get("MINIMAX_H3_ADALN_MIXED_TILES", DEFAULT_MAX_MIXED_TILES))
-        shape_key = (layout.digest(), rung, tuple(condition_spec), caps, v_target, a_target, max_mixed_tiles)
-        # A repeat of the shape this rung last served finds its RoPE tables and indices already on the devices.
-        rebuild = not state.holds(shape_key)
+        shape_key = (
+            layout.digest(),
+            rung,
+            tuple(condition_spec),
+            caps,
+            v_target,
+            a_target,
+            max_mixed_tiles,
+            vsa_grid,
+        )
+        # A repeat of the shape this rung last served finds its RoPE tables and indices already on the devices;
+        # where a trace replay may have overwritten them it uploads their host tensors again and builds nothing.
+        held = state.holds(shape_key)
+        host = None if held else state.kept_tables(shape_key)
+        rebuild = not held and host is None
         t_rope = time.time()
         if rebuild:
-            state.shape_key = None
-            rope_cos, rope_sin = self._device_metadata(layout, rung)
-            state.rope_cos.update(rope_cos, traced=traced)
-            state.rope_sin.update(rope_sin, traced=traced)
+            state.shape_key = state.host_tables = None
+            rope_cos, rope_sin = self._device_metadata(layout, rung, vsa_geometry)
+            host = {"rope_cos": rope_cos, "rope_sin": rope_sin}
+        if not held:
+            state.rope_cos.update(ttnn.to_device(host["rope_cos"], self.mesh_device), traced=traced)
+            state.rope_sin.update(ttnn.to_device(host["rope_sin"], self.mesh_device), traced=traced)
         t_rope = time.time() - t_rope
 
         prompt_device = ttnn.reshape(prompt_embeds, (1, 1, prompt_embeds.shape[1], prompt_embeds.shape[2]))
 
-        self._tt_cond_video.update(
-            self._pad_host_rows(video_rows[:num_cond], caps.condition_video_rows).reshape(
-                1, 1, caps.condition_video_rows, -1
-            ),
+        cond_video.update(
+            self._pad_host_rows(video_rows[:num_cond], cond_rows).reshape(1, 1, cond_rows, -1),
             traced=traced,
             dtype=ttnn.bfloat16,
             device=self.mesh_device,
         )
+        if self.trace_denoise and self.condition_video_short_rows is not None and not cond_bound:
+            # With two buffers the second's first traced request can follow the first's captures: the copy that
+            # request refreshes it with is compiled here, where the denoise traces are released.
+            ttnn.copy(cond_video.value, cond_video.value)
         if self.task == "ref2va":
             self._tt_cond_audio.update(
                 self._pad_host_rows(audio_rows[:num_cond_audio], caps.condition_audio_rows).reshape(
@@ -3569,7 +5455,8 @@ class MiniMaxH3Pipeline:
                 transformer.prepare_static_sources(
                     prompt_1BLP=prompt_device,
                     prompt_len=l_len,
-                    condition_video_1BKC=self._tt_cond_video.value,
+                    condition_video_1BKC=cond_video.value,
+                    condition_video_cap=caps.condition_video_rows,
                     condition_audio_1BKC=self._tt_cond_audio.value if self.task == "ref2va" else None,
                     prompt_cap=caps.prompt,
                     traced=traced,
@@ -3582,12 +5469,14 @@ class MiniMaxH3Pipeline:
         # The refiner has consumed the prompt (its rows now live in the source table); nothing reads
         # `prompt_embeds` after this point, but as a caller's local it would stay pinned in the middle of
         # the heap through the whole denoise and decode, where the DiT's pairs and activations need to fit.
-        ttnn.deallocate(prompt_device)
+        # A low-res first stage leaves it for the full-resolution stage to consume, and so does a stage a refine
+        # pass follows (`keep_prompt`).
+        if not (first_stage or keep_prompt):
+            ttnn.deallocate(prompt_device)
         dram_probe.report(f"after prepare_static_sources, rung {rung}")
 
         if rebuild:
-            row_adaln = adaln_indices(layout.token_tags, row_slot)
-            state.adaln.update(self._row_indices(row_adaln, rung), traced=traced)
+            host["adaln"] = self._row_indices(row_adaln, rung)
             # The norms read their modulation through a per-tile-row map built once per shape; a request with
             # more run-boundary tiles than the map has slots falls back to the per-token one-hot gather.
             padded_adaln = torch.cat([row_adaln, torch.zeros(rung - row_adaln.shape[0], dtype=row_adaln.dtype)])
@@ -3601,15 +5490,19 @@ class MiniMaxH3Pipeline:
             except ValueError as err:
                 self._log(f"adaLN tile-row map not used for this request ({err}); per-token gather instead")
                 tile_map = None
-            state.tile_rows = tile_map is not None
-            if state.tile_rows:
-                state.adaln_tile_map.update(self._row_indices(tile_map, tile_map.shape[0]), traced=traced)
-                state.adaln_expanded.update(self._row_indices(expanded, expanded.shape[0]), traced=traced)
-            state.tsi.update(self._row_indices(row_slot, rung), traced=traced)
-            state.assembly_idx.update(
-                self._assembly_indices(condition_spec, caps, l_len, a_target, v_target, rung), traced=traced
+            if tile_map is not None:
+                host["adaln_tile_map"] = self._row_indices(tile_map, tile_map.shape[0])
+                host["adaln_expanded"] = self._row_indices(expanded, expanded.shape[0])
+            host["tsi"] = self._row_indices(row_slot, rung)
+            host["assembly_idx"] = self._assembly_indices(
+                condition_spec, caps, l_len, a_target, v_target, rung, vsa_geometry
             )
-            state.shape_key = shape_key
+        if not held:
+            state.tile_rows = "adaln_tile_map" in host
+            for name in ("adaln", "adaln_tile_map", "adaln_expanded", "tsi", "assembly_idx"):
+                if name in host:
+                    getattr(state, name).update(ttnn.to_device(host[name], self.mesh_device), traced=traced)
+            state.keep(shape_key, host)
         tilerow_kwargs = {}
         if state.tile_rows:
             tilerow_kwargs = {
@@ -3619,11 +5512,16 @@ class MiniMaxH3Pipeline:
         index_tensors = (self._tt_logical_n, self._tt_video_out_idx, self._tt_audio_out_idx)
         if self._index_shape_key != shape_key or not all(tensor.keeps_value for tensor in index_tensors):
             self._index_shape_key = None
-            self._tt_logical_n.update(self._logical_length(layout.sequence_length), traced=traced)
+            logical_n = vsa_geometry.logical_n if vsa_geometry is not None else layout.sequence_length
+            self._tt_logical_n.update(self._logical_length(logical_n), traced=traced)
             audio_start = l_len + num_cond + num_cond_audio
             video_start = audio_start + a_target
-            self._tt_video_out_idx.update(self._output_indices(video_start, v_target, caps.video_rows), traced=traced)
-            self._tt_audio_out_idx.update(self._output_indices(audio_start, a_target, caps.audio_rows), traced=traced)
+            self._tt_video_out_idx.update(
+                self._output_indices(video_start, v_target, caps.video_rows, vsa_geometry), traced=traced
+            )
+            self._tt_audio_out_idx.update(
+                self._output_indices(audio_start, a_target, caps.audio_rows, vsa_geometry), traced=traced
+            )
             self._index_shape_key = shape_key
 
         self._tt_video.update(
@@ -3662,7 +5560,7 @@ class MiniMaxH3Pipeline:
         # Resident AdaLN tables for this schedule, or None: every block then projects `temb` on device.
         adaln_segment = self._adaln_segment(transformer, slot_roles, [step_levels(i) for i in range(len(timesteps))])
 
-        def upload_levels(i: int) -> None:
+        def upload_levels(i: int) -> bool:
             timestep_value, endpoint_value = self._timestep_inputs(step_levels(i))
             self._tt_timestep.update(timestep_value, traced=traced, dtype=ttnn.float32, device=self.mesh_device)
             if endpoint_value is not None:
@@ -3673,22 +5571,23 @@ class MiniMaxH3Pipeline:
                 selector = self._adaln_plan.selector(adaln_segment, i, slot_roles)
                 state = self._tt_adaln_selector.setdefault(selector.shape[0], StateTensor())
                 state.update(selector, traced=traced, dtype=ttnn.bfloat16, device=self.mesh_device)
+            return endpoint_value is not None
 
         def adaln_selector_kwargs() -> dict:
             if adaln_segment is None:
                 return {}
             return {"adaln_step_selector": self._tt_adaln_selector[len(slot_roles) * MINIMAX_H3_MODALITY_NUM].value}
 
-        upload_levels(0)
+        has_endpoint = upload_levels(0)
         pdd_steps = None
         if self._pdd is not None and self._pdd_active is not None:
             pdd_steps = self._pdd_device_heads(transformer, *self._pdd_active)
             if len(pdd_steps) != len(timesteps):
                 raise RuntimeError(f"PDD plan has {len(pdd_steps)} steps but the schedule has {len(timesteps)}")
-        # Every step's adaLN tables in one projection a block (one FSDP gather of its weight a denoise, not a step);
-        # each forward then picks its step's rows by an embedding lookup. The stacked rows are padded to
-        # ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them). The
-        # prepared table is freed after every request, which a trace replay cannot follow, so a trace_denoise
+        # Every step's adaLN tables projected before the denoise, a tile row a call (with FSDP each call gathers the
+        # block's weight); each forward then picks its step's rows by an embedding lookup. The stacked rows are
+        # padded to ADALN_PREPARED_ROWS so the programs do not depend on the step count (the warmup compiles them).
+        # The prepared table is freed after every request, which a trace replay cannot follow, so a trace_denoise
         # config projects once a step on every request, its untraced first one included.
         precompute_adaln_modulation = (
             not self.trace_denoise
@@ -3708,10 +5607,12 @@ class MiniMaxH3Pipeline:
                     f"{ADALN_PREPARED_ROWS // num_slots} steps or precompute_adaln_modulation=False"
                 )
 
+            step_rows = [self._timestep_rows(*lv) for lv in levels]
+
             def stacked(k: int) -> ttnn.Tensor:
-                rows = torch.cat([lv[k].reshape(-1) for lv in levels])
-                rows = torch.nn.functional.pad(rows, (0, ADALN_PREPARED_ROWS - rows.numel()))
-                return from_torch(rows.reshape(1, 1, -1, 1), device=self.mesh_device, dtype=ttnn.float32)
+                rows = torch.cat([sr[k] for sr in step_rows])
+                rows = torch.nn.functional.pad(rows, (0, 0, 0, ADALN_PREPARED_ROWS - rows.shape[0]))
+                return from_torch(rows.reshape(1, 1, *rows.shape), device=self.mesh_device, dtype=ttnn.float32)
 
             def modulation_row_indices(i: int) -> dict:
                 rows = torch.arange(i * num_slots, (i + 1) * num_slots, dtype=torch.int32)
@@ -3727,13 +5628,25 @@ class MiniMaxH3Pipeline:
             if not (self.use_persistent_ccl_buffers or self.trace_denoise)
             else nullcontext()
         )
+        step_cache, valid_rows = self._step_cache(transformer, rung, layout.sequence_length, step_cache_default)
+        lcm_rows = None
+        if lcm:
+            lcm_rows = (video_rows[num_cond:].float().clone(), audio_rows[num_cond_audio:].float().clone())
+            self._log(f"sampler: lcm, {len(timesteps)} steps" + (", stepped on the device" if lcm_on_device else ""))
+
+        def forward(**inputs):
+            if step_cache is None:
+                return transformer(**inputs)
+            step_cache.start(0, diff_mask=valid_rows, **inputs)
+            return step_cache.finish()[0]
+
         with transient:
             try:
                 if precompute_adaln_modulation:
                     # Inside the scope, so the FSDP gather pair of the projection is freed with the steps' pairs;
                     # inside the try, so a failed prepare releases the tables already built.
                     stacked_ts = stacked(0)
-                    stacked_ep = None if endpoints is None else stacked(1)
+                    stacked_ep = stacked(1) if has_endpoint else None
                     transformer.prepare_modulation(stacked_ts, stacked_ep)
                     ttnn.deallocate(stacked_ts)
                     if stacked_ep is not None:
@@ -3752,8 +5665,10 @@ class MiniMaxH3Pipeline:
                         for dst, (weight, bias) in pdd_steps[i].items():
                             linear = getattr(transformer, dst)
                             linear.weight.data, linear.bias.data = weight, bias
+                    transformer.set_sol_dense_step(sol_dense_steps[i])
+                    self._before_step(transformer, i)
                     try:
-                        video_velocity, audio_velocity = transformer(
+                        video_velocity, audio_velocity = forward(
                             video_1BVC=self._tt_video.value,
                             audio_1BAC=self._tt_audio.value,
                             assembly_indices=state.assembly_idx.value,
@@ -3769,7 +5684,7 @@ class MiniMaxH3Pipeline:
                             traced=traced,
                             **tilerow_kwargs,
                             **adaln_selector_kwargs(),
-                            **({} if endpoints is None else {"endpoint_timestep": self._tt_endpoint_timestep.value}),
+                            **({"endpoint_timestep": self._tt_endpoint_timestep.value} if has_endpoint else {}),
                             **(modulation_row_indices(i) if precompute_adaln_modulation else {}),
                         )
                     except RuntimeError as err:
@@ -3778,10 +5693,52 @@ class MiniMaxH3Pipeline:
                             dram_probe.report(f"after OOM in step {i + 1}, rung {rung} (forward unwound)")
                         raise
 
-                    ttnn.multiply_(video_velocity, float(scheduler.step_coefficient(i)))
-                    ttnn.add_(self._tt_video.value, video_velocity)
-                    ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
-                    ttnn.add_(self._tt_audio.value, audio_velocity)
+                    if lcm_rows is None:
+                        ttnn.multiply_(video_velocity, float(scheduler.step_coefficient(i)))
+                        ttnn.add_(self._tt_video.value, video_velocity)
+                        ttnn.multiply_(audio_velocity, float(audio_scheduler.step_coefficient(i)))
+                        ttnn.add_(self._tt_audio.value, audio_velocity)
+                    elif lcm_on_device:
+                        for rows, velocity, schedule, held, capacity in (
+                            (lcm_rows[0], video_velocity, scheduler, self._tt_video, caps.video_rows),
+                            (lcm_rows[1], audio_velocity, audio_scheduler, self._tt_audio, caps.audio_rows),
+                        ):
+                            keep, gain, back = schedule.lcm_step_coefficients(i)
+                            # Drawn as the host step draws it, and uploaded, while the device still computes
+                            # the forward: neither costs clip time.
+                            noise = schedule.lcm_noise(i, rows, sampler_noise)
+                            ttnn.multiply_(velocity, gain)
+                            if noise is None:
+                                ttnn.add_(held.value, velocity)
+                                continue
+                            noise = from_torch(
+                                self._pad_host_rows(back * noise, capacity).reshape(1, 1, capacity, -1),
+                                device=self.mesh_device,
+                            )
+                            ttnn.multiply_(held.value, keep)
+                            ttnn.add_(held.value, velocity)
+                            ttnn.add_(held.value, noise)
+                            ttnn.deallocate(noise)
+                    else:
+                        # The step's noise needs no model output: drawn here, video then audio as the step
+                        # draws them, it costs no clip time while the device still computes the forward.
+                        drawn = (
+                            scheduler.lcm_noise(i, lcm_rows[0], sampler_noise),
+                            audio_scheduler.lcm_noise(i, lcm_rows[1], sampler_noise),
+                        )
+                        for rows, velocity, schedule, noise, held, capacity in (
+                            (lcm_rows[0], video_velocity, scheduler, drawn[0], self._tt_video, caps.video_rows),
+                            (lcm_rows[1], audio_velocity, audio_scheduler, drawn[1], self._tt_audio, caps.audio_rows),
+                        ):
+                            output = local_device_to_torch(velocity).float().reshape(-1, rows.shape[-1])
+                            rows.copy_(schedule.lcm_step(i, rows, output[: rows.shape[0]], sampler_noise, noise))
+                            if i + 1 < len(timesteps):
+                                held.update(
+                                    self._pad_host_rows(rows, capacity).reshape(1, 1, capacity, -1),
+                                    traced=traced,
+                                    dtype=ttnn.bfloat16,
+                                    device=self.mesh_device,
+                                )
                     if i + 1 < len(timesteps):
                         upload_levels(i + 1)
                     ttnn.synchronize_device(self.mesh_device)
@@ -3798,7 +5755,15 @@ class MiniMaxH3Pipeline:
             finally:
                 if precompute_adaln_modulation:
                     transformer.release_modulation()
-            state.warm = True
+                if step_cache is not None:
+                    step_cache.release()
+                    ttnn.deallocate(valid_rows)
+            if rows_pins:
+                state.warm = True
+            else:
+                state.warm_table = True
+            if step_cache is not None:
+                self._log(f"step cache: reused {len(step_cache.cached_steps)} of {len(timesteps)} steps")
             steady_steps = max(len(timesteps) - 1, 1)
             self._log(
                 f"denoise breakdown: preamble {t_preamble:.1f}s (rope {t_rope:.1f}s) | "
@@ -3809,16 +5774,20 @@ class MiniMaxH3Pipeline:
             ttnn.synchronize_device(self.mesh_device)
         if ttnn.using_distributed_env():
             ttnn.distributed_context_barrier()
-        video_rows[num_cond:] = (
-            local_device_to_torch(self._tt_video.value)
-            .reshape(-1, video_rows.shape[-1])[:v_target]
-            .to(video_rows.dtype)
-        )
-        audio_rows[num_cond_audio:] = (
-            local_device_to_torch(self._tt_audio.value)
-            .reshape(-1, audio_rows.shape[-1])[:a_target]
-            .to(audio_rows.dtype)
-        )
+        if lcm_rows is None or lcm_on_device:
+            video_rows[num_cond:] = (
+                local_device_to_torch(self._tt_video.value)
+                .reshape(-1, video_rows.shape[-1])[:v_target]
+                .to(video_rows.dtype)
+            )
+            audio_rows[num_cond_audio:] = (
+                local_device_to_torch(self._tt_audio.value)
+                .reshape(-1, audio_rows.shape[-1])[:a_target]
+                .to(audio_rows.dtype)
+            )
+        else:  # the fp32 host rows, not the device's bf16 copy of them
+            video_rows[num_cond:] = lcm_rows[0].to(video_rows.dtype)
+            audio_rows[num_cond_audio:] = lcm_rows[1].to(audio_rows.dtype)
 
         # RuntimeError, not AssertionError: these are real failures of the loop, not caller errors, and
         # they must not be strippable by `python -O`.

@@ -49,6 +49,11 @@ from models.tt_dit.parallel.manager import CCLManager
 
 # `ttnn` SDPA requires a tile-aligned head dimension.
 _TILE = 32
+# Grids `prepare_pos_embeds` keeps, oldest dropped first: a served box sees a handful of keyframe
+# layouts. An entry is 4.6 kB a patch, so only requests up to two 1344x768 keyframes (8064 patches,
+# 37 MB) are kept, 300 MB in all; a reference request runs to 230400 patches (1 GB) and rarely repeats.
+_POS_EMBEDS_KEPT = 8
+_POS_EMBEDS_KEPT_PATCHES = 8192
 
 
 def vision_bilinear_indices_and_weights(
@@ -424,6 +429,7 @@ class Qwen3VlVisionModel(Module):
         self.num_grid_per_side = int(num_position_embeddings**0.5)
         self.deepstack_visual_indexes = tuple(deepstack_visual_indexes)
         self._pos_embed_weight: torch.Tensor | None = None
+        self._pos_embeds: dict[tuple, torch.Tensor] = {}
 
         self.patch_embed = VisionPatchEmbed(
             in_channels=in_channels,
@@ -466,6 +472,7 @@ class Qwen3VlVisionModel(Module):
         weight = state.pop("pos_embed.weight", None)
         if weight is not None:
             self._pos_embed_weight = weight.detach().float()
+            self._pos_embeds.clear()
 
     def save(self, directory: str | Path, /, *, prefix: str = "") -> None:
         if self._pos_embed_weight is None:
@@ -477,18 +484,32 @@ class Qwen3VlVisionModel(Module):
     def load(self, directory: str | Path, /, *, prefix: str = "") -> None:
         super().load(directory, prefix=prefix)
         self._pos_embed_weight = torch.load(Path(directory) / f"{prefix}pos_embed.weight.pt")
+        self._pos_embeds.clear()
 
     def prepare_pos_embeds(self, grid_thw: torch.Tensor) -> torch.Tensor:
-        """The `(total_patches, hidden_size)` interpolated position embedding, on the host."""
+        """The `(total_patches, hidden_size)` interpolated position embedding, on the host.
+
+        Kept per grid up to `_POS_EMBEDS_KEPT_PATCHES`: it is pure in the grid and the table, and
+        interpolating it costs a request about 30 ms of host time per 1344x768 image. Read-only, since
+        the next call gets the same tensor.
+        """
         if self._pos_embed_weight is None:
             msg = "pos_embed weight is unavailable; call load_torch_state_dict first"
             raise ValueError(msg)
-        return vision_pos_embeds(
-            self._pos_embed_weight,
-            grid_thw,
-            num_grid_per_side=self.num_grid_per_side,
-            spatial_merge_size=self.spatial_merge_size,
-        )
+        key = tuple(map(tuple, grid_thw.tolist()))
+        if key not in self._pos_embeds:
+            pos_embeds = vision_pos_embeds(
+                self._pos_embed_weight,
+                grid_thw,
+                num_grid_per_side=self.num_grid_per_side,
+                spatial_merge_size=self.spatial_merge_size,
+            )
+            if len(pos_embeds) > _POS_EMBEDS_KEPT_PATCHES:
+                return pos_embeds
+            if len(self._pos_embeds) >= _POS_EMBEDS_KEPT:
+                del self._pos_embeds[next(iter(self._pos_embeds))]
+            self._pos_embeds[key] = pos_embeds
+        return self._pos_embeds[key]
 
     def prepare_rope(self, grid_thw: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The `(cos, sin)` the tower's blocks rotate with, on the host."""

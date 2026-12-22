@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import math
+import resource
 import time
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
@@ -52,7 +53,6 @@ from .temporal_minimax_h3 import (
     StreamingClipAssembly,
     assemble_clip_parts,
     blend,
-    blend_clip_frames,  # noqa: F401 -- re-exported; the stitch tests import it from here
     clip_frames,
     clip_num_frames,
     concat_clip_frames,
@@ -104,6 +104,10 @@ class MiniMaxH3VaeConfig:
         self.token_overlap = (-self.token_drop) % self.tokens_chunk_size
         self.frame_overlap = max(self.token_overlap * self.temporal_compression_ratio - self.frame_pre_padding, 0)
 
+    def num_decode_chunks(self, latent_frames: int) -> int:
+        """Chunks a latent this long decodes into, its last one padded up to a whole chunk."""
+        return -(-(latent_frames + self.token_drop) // self.tokens_chunk_size) - int(self.token_drop > 0)
+
     @classmethod
     def from_pretrained(cls, path: str | os.PathLike) -> "MiniMaxH3VaeConfig":
         cfg = json.loads((Path(path) / "config.json").read_text())
@@ -140,6 +144,32 @@ def split_tiles(length: int, tile_size: int, min_overlap: int, ratio: int) -> tu
     for i in range(num_tiles - 1):
         starts.append(starts[-1] + tile_size - overlaps[i])
     return starts, [tile_size] * num_tiles, overlaps
+
+
+def strip_waves(num_chunks: int, grid_cols: int, mesh_cols: int, pack_spare_columns: bool = False) -> list[dict]:
+    """Chunks per wave of the strip stitch.
+
+    `mains` fill whole grids side by side. With one chunk per wave, the mesh columns beside the grid
+    carry grid columns of an `extra` chunk, `(chunk, columns)`, read back at `flush`: a run of
+    `run_waves + 1` chunks in `run_waves` waves. A single spare column is always used, more only with
+    `pack_spare_columns`.
+    """
+    chunks_per_wave = mesh_cols // grid_cols
+    spare = mesh_cols - grid_cols if chunks_per_wave == 1 else 0
+    if spare > 1 and not pack_spare_columns:
+        spare = 0
+    waves: list[dict] = []
+    done = 0
+    if spare:
+        run_waves = -(-grid_cols // spare)
+        for first in range(0, num_chunks - run_waves, run_waves + 1):
+            for w in range(run_waves):
+                columns = range(w * spare, min((w + 1) * spare, grid_cols))
+                waves.append({"mains": [first + w], "extra": (first + run_waves, columns), "flush": w == run_waves - 1})
+            done = first + run_waves + 1
+    for i in range(done, num_chunks, chunks_per_wave):
+        waves.append({"mains": list(range(i, min(i + chunks_per_wave, num_chunks))), "extra": None, "flush": False})
+    return waves
 
 
 def stitch_tiles(
@@ -260,7 +290,9 @@ class _ClipList(list):
 class MiniMaxH3Vae:
     """Orchestrator for the H3 visual VAE: tiling, waves, stitch; owns the leaf modules.
 
-    Builds the decoder, image encoder and (on ref2va) video encoder at tile shape; each loads on first use.
+    Builds the decoder, image encoder and (on ref2va) video encoder at tile shape. Each is made resident on first
+    use through ``weight_loader(module)``, which the owner injects (the pipeline's residency); without one, a module
+    is uploaded from the state given to ``load_state``, uncached.
     """
 
     def __init__(
@@ -281,6 +313,9 @@ class MiniMaxH3Vae:
         readback_uint8: bool = False,
         waves_per_device: int = 1,
         stitch_exchange: str = "strips",
+        assemble_beside_decode: bool = True,
+        decode_tile_overlap: int | None = None,
+        decoder_matmul_fidelity: ttnn.MathFidelity | str | None = None,
     ) -> None:
         if task not in ("t2va", "ref2va"):
             raise ValueError(f"task must be 't2va' (also serves fl2va) or 'ref2va', got {task!r}")
@@ -296,9 +331,18 @@ class MiniMaxH3Vae:
         self.dtype = dtype
         self.tile_size = tile_size
         self.tile_overlap = tile_overlap
-        self._weight_loader = weight_loader
+        self.set_decode_tile_overlap(decode_tile_overlap)
+        # Math fidelity of the decoder blocks' matmuls (None: each op's own; `attn`: HiFi4 on the attention only).
+        self.decoder_matmul_fidelity = decoder_matmul_fidelity
+        # On (default), a yuv420 decode with no frame consumer assembles its clip while later chunks decode: same bytes.
+        self.assemble_beside_decode = assemble_beside_decode
+        self.weight_loader = weight_loader if weight_loader is not None else self._load_from_state
         self._stitcher = None
         self._yuv_pool = None
+        # The yuv readback's host tensors, kept from one canvas of a decode to the next: without them every
+        # canvas reads into new host memory, zeroed and page-faulted first. `decode` drops them at its end;
+        # None reads every canvas into new memory.
+        self._host_planes: dict | None = {}
         self._blender = None
         # Blend the tile grid on device and read back the assembled canvas, instead of reading
         # overlapping tiles and blending them on host.
@@ -326,8 +370,6 @@ class MiniMaxH3Vae:
         # `perf_counter` calls against a multi-second stage, and without it "VAE decode: 6.0 s" is a
         # number with nowhere to go.
         self._profile = self._empty_profile()
-        # Latent (T, H, W) -> the uint8 clip buffer its decode assembled, for `reserve_decode_output`.
-        self._assembled_shapes: dict[tuple[int, int, int], tuple[int, ...]] = {}
         self.last_decode_profile: dict[str, float] = {}
 
         self.decoder = self._make_decoder()
@@ -340,6 +382,14 @@ class MiniMaxH3Vae:
         )
         self.modules = tuple(m for m in (self.decoder, self.image_encoder, self.video_encoder) if m is not None)
 
+    def set_decode_tile_overlap(self, overlap: int | None) -> None:
+        """The decode's own tile overlap from the next decode on (the encoders keep `tile_overlap`; None: theirs).
+        Set, the strip stitch also packs every spare mesh column: 1344 px wide at 32 px is 6 tile columns on 8
+        devices, 4 chunks in 3 waves."""
+        self.decode_tile_overlap = self.tile_overlap if overlap is None else overlap
+        assert self.decode_tile_overlap % self.config.spatial_compression_ratio == 0, "tiles start on the latent grid"
+        self.pack_spare_columns = overlap is not None
+
     def decode_unit_shape(self) -> tuple[int, int, int]:
         """The ``(T, H, W)`` of one decoder work unit: one temporal chunk of one spatial tile."""
         ratio = self.config.spatial_compression_ratio
@@ -349,7 +399,15 @@ class MiniMaxH3Vae:
             self.tile_size // ratio,
         )
 
-    def _make_encoder(self, *, num_frames: int, temporal_taps: int) -> MiniMaxH3Encoder3d:
+    def _make_encoder(
+        self, *, num_frames: int, temporal_taps: int, dtype: ttnn.DataType | None = None
+    ) -> MiniMaxH3Encoder3d:
+        """`dtype` None: a reference video encoder (more than one frame) runs in bfloat16 whatever `self.dtype` is,
+        since its first conv's padded input is then half the size and fits beside the warm transformer; the start
+        picture's encoder keeps `self.dtype`, whose float32 holds its brightness gain. A serving task switch builds
+        the video encoder through here too, so it gets the same dtype."""
+        if dtype is None:
+            dtype = ttnn.bfloat16 if num_frames > 1 else self.dtype
         config = self.config
         return MiniMaxH3Encoder3d(
             num_frames=num_frames,
@@ -363,7 +421,7 @@ class MiniMaxH3Vae:
             temporal_downsample_factors=config.temporal_downsample_factors,
             temporal_taps=temporal_taps,
             mesh_device=self.mesh_device,
-            dtype=self.dtype,
+            dtype=dtype,
             pixel_norm=self.pixel_norm,
         )
 
@@ -388,13 +446,14 @@ class MiniMaxH3Vae:
             rope_dim_ratio=self.config.decoder_rope_dim_ratio,
             eps=self.config.decoder_norm_eps,
             mesh_device=self.mesh_device,
+            matmul_fidelity=self.decoder_matmul_fidelity,
         )
 
     def _encoder_subfolder(self, encoder: MiniMaxH3Encoder3d) -> str:
         num_frames, height, width = encoder.input_shape
         variant = "_pxnorm" if self.pixel_norm is not None else ""
-        if self.dtype != ttnn.float32:
-            variant += f"_{str(self.dtype).rsplit('.', 1)[-1].lower()}"
+        if encoder.dtype != ttnn.float32:
+            variant += f"_{str(encoder.dtype).rsplit('.', 1)[-1].lower()}"
         return f"vae_encoder_t{num_frames}_h{height}_w{width}_taps{encoder.temporal_taps}{variant}"
 
     def _decoder_subfolder(self) -> str:
@@ -402,12 +461,20 @@ class MiniMaxH3Vae:
         variant = "_pxdenorm" if self.pixel_denorm is not None else ""
         return f"vae_decoder_t{num_frames}_h{height}_w{width}{variant}"
 
-    def _state_for(self, module) -> dict[str, torch.Tensor]:
+    def get_module_subfolder(self, module) -> str:
+        """The weight-cache subfolder of ``module``, keyed by its shape."""
+        return self._decoder_subfolder() if module is self.decoder else self._encoder_subfolder(module)
+
+    def state_for(self, module) -> dict[str, torch.Tensor]:
         state = self._decoder_state if module is self.decoder else self._encoder_state
         if state is None:
             which = "decoder" if module is self.decoder else "encoder"
             raise RuntimeError(f"call load_state() before {which} use")
         return state
+
+    def _load_from_state(self, module) -> None:
+        if not module.is_loaded():
+            module.load_torch_state_dict(dict(self.state_for(module)))
 
     def _release_decode_caches(self) -> None:
         """Drop the stitcher's ramps and the blender's geometry weights; both rebuild on the next decode."""
@@ -420,21 +487,9 @@ class MiniMaxH3Vae:
             release_device_cache(self._blender._weights)
             self._blender = None
 
-    def _ensure_loaded(self, module, subfolder: str) -> None:
-        if module.is_loaded():
-            return
-        if module.is_transiently_sharded():
-            module.gather(self.ccl_manager)
-            return
-        state = dict(self._state_for(module))
-        if self._weight_loader is not None:
-            self._weight_loader(module, subfolder, state)
-        else:
-            module.load_torch_state_dict(state)
-
     def load_decoder(self) -> None:
         """Load the decoder weights onto the device now (cache hit: one tensorbin read), not on the first decode."""
-        self._ensure_loaded(self.decoder, self._decoder_subfolder())
+        self.weight_loader(self.decoder)
 
     def load_state(self, state: dict[str, torch.Tensor]) -> None:
         """Prepare and retain both halves of the checkpoint for cache-miss reloads."""
@@ -457,6 +512,9 @@ class MiniMaxH3Vae:
             "blend": 0.0,
             "waves": 0,
             "units": 0,
+            # The process's page faults and system time over the decode: fresh host memory shows here.
+            "page_faults": 0,
+            "system_s": 0.0,
             # Per-wave readback durations, not just their sum: a mean hides a slow first wave, and
             # comparing a mean against someone else's min-of-N is how a 2x phantom appears.
             "readback_join": 0.0,
@@ -541,7 +599,8 @@ class MiniMaxH3Vae:
         logger.info(
             f"VAE decode profile: {total:.2f} s over {waves} waves / {units} units "
             f"({self.mesh_device.get_num_devices()} devices, "
-            f"{units / waves if waves else 0:.1f} units/wave)"
+            f"{units / waves if waves else 0:.1f} units/wave), "
+            f"{int(p['page_faults'])} page faults, {p['system_s']:.2f} s system"
         )
         for name in (
             "device",
@@ -637,13 +696,13 @@ class MiniMaxH3Vae:
             mark = time.perf_counter()
             x_device = ttnn.from_torch(
                 batch,
-                dtype=ttnn.uint8 if raw else self.dtype,
+                dtype=ttnn.uint8 if raw else encoder.dtype,
                 device=self.mesh_device,
                 layout=ttnn.ROW_MAJOR_LAYOUT,
                 mesh_mapper=ttnn.ShardTensorToMesh(self.mesh_device, dim=0),
             )
             if raw:
-                cast = ttnn.typecast(x_device, self.dtype)
+                cast = ttnn.typecast(x_device, encoder.dtype)
                 ttnn.deallocate(x_device)
                 x_device = cast
             if batch.shape[-1] < in_channels:
@@ -680,17 +739,32 @@ class MiniMaxH3Vae:
         A keyframe goes through here rather than :meth:`encode`, because a single frame
         must not be put through the temporal chunking.
         """
-        assert (
-            x_BCTHW.shape[2] == 1
-        ), f"encode_clip is the keyframe path (T=1); got T={x_BCTHW.shape[2]}, use encode() for video"
-        self._ensure_loaded(self.image_encoder, self._encoder_subfolder(self.image_encoder))
+        return self.encode_clips([x_BCTHW])[0]
+
+    def encode_clips(self, clips: Sequence[torch.Tensor]) -> list[torch.Tensor]:
+        """Encode several keyframes in one pass over the mesh: each result is :meth:`encode_clip` of that keyframe.
+
+        Every tile is an independent work unit, as in :meth:`encode`, so the tiles of all the keyframes are
+        handed to the mesh together. One call per keyframe drains the mesh between them: a first and a last
+        frame at 768P are 28 tiles each, two waves either way, but here the second wave is dispatched before
+        the first is read. The keyframes may differ in size (a low-res stage's copies); their tiles do not.
+        """
+        for x_BCTHW in clips:
+            assert (
+                x_BCTHW.shape[2] == 1
+            ), f"encode_clip is the keyframe path (T=1); got T={x_BCTHW.shape[2]}, use encode() for video"
+        self.weight_loader(self.image_encoder)
 
         mark = time.perf_counter()
-        units = self._clip_tiles(x_BCTHW)
+        per_clip = [self._clip_tiles(x_BCTHW) for x_BCTHW in clips]
         self._profile["tiling"] += time.perf_counter() - mark
-        encoded = self._run_encoder_units(units)
+        encoded = self._run_encoder_units([unit for units in per_clip for unit in units])
         mark = time.perf_counter()
-        stitched = self._stitch_clip(encoded, x_BCTHW.shape[-2], x_BCTHW.shape[-1])
+        stitched, first = [], 0
+        for x_BCTHW, units in zip(clips, per_clip):
+            tiles = encoded[first : first + len(units)]
+            stitched.append(self._stitch_clip(tiles, x_BCTHW.shape[-2], x_BCTHW.shape[-1]))
+            first += len(units)
         self._profile["stitch"] += time.perf_counter() - mark
         return stitched
 
@@ -734,7 +808,7 @@ class MiniMaxH3Vae:
         num_frames = x_BCTHW.shape[2]
         if self.video_encoder is None:
             raise RuntimeError("video encode reached a non-ref2va VAE; construct with task='ref2va'")
-        self._ensure_loaded(self.video_encoder, self._encoder_subfolder(self.video_encoder))
+        self.weight_loader(self.video_encoder)
         if num_frames % clip_length != 0:
             pad = x_BCTHW[:, :, -1:].repeat(1, 1, (-num_frames) % clip_length, 1, 1)
             x_BCTHW = torch.cat([x_BCTHW, pad], dim=2)
@@ -1081,7 +1155,6 @@ class MiniMaxH3Vae:
             f"the strip stitch needs the {grid_rows}x{grid_cols} grid to fit the "
             f"{mesh_rows}x{mesh_cols} mesh with rows and columns aligned"
         )
-        chunks_per_wave = mesh_cols // grid_cols
         canvas_h, canvas_w = y_starts[-1] + y_lengths[-1], x_starts[-1] + x_lengths[-1]
         assert canvas_h % mesh_rows == 0, f"canvas height {canvas_h} does not split over {mesh_rows} mesh rows"
         assert canvas_w % mesh_cols == 0, f"canvas width {canvas_w} does not split over {mesh_cols} mesh columns"
@@ -1097,27 +1170,7 @@ class MiniMaxH3Vae:
         decoder = self.decoder
         profile = self._profile
 
-        dense = chunks_per_wave == 1 and mesh_cols == grid_cols + 1
-        waves: list[dict] = []
-        if dense:
-            run = grid_cols + 1
-            full_runs = len(chunk_latents) // run
-            for g in range(full_runs):
-                for w in range(grid_cols):
-                    waves.append(
-                        {"mains": [g * run + w], "extra": (g * run + grid_cols, w), "flush": w == grid_cols - 1}
-                    )
-            for k in range(full_runs * run, len(chunk_latents)):
-                waves.append({"mains": [k], "extra": None, "flush": False})
-        else:
-            for i in range(0, len(chunk_latents), chunks_per_wave):
-                waves.append(
-                    {
-                        "mains": list(range(i, min(i + chunks_per_wave, len(chunk_latents)))),
-                        "extra": None,
-                        "flush": False,
-                    }
-                )
+        waves = strip_waves(len(chunk_latents), grid_cols, mesh_cols, self.pack_spare_columns)
         extra_tiles: dict[int, list[torch.Tensor]] = {}
 
         def prepare_host(wave):
@@ -1145,10 +1198,10 @@ class MiniMaxH3Vae:
                 for index, unit in enumerate(units):
                     r, c = divmod(index, grid_cols)
                     slots[r * mesh_cols + k * grid_cols + c] = unit
-            if extra_units is not None:
-                _, w = wave["extra"]
-                for r in range(grid_rows):
-                    slots[r * mesh_cols + grid_cols] = extra_units[r * grid_cols + w]
+            extra_columns = wave["extra"][1] if extra_units is not None else ()
+            for r in range(grid_rows):
+                for spare, c in enumerate(extra_columns):
+                    slots[r * mesh_cols + grid_cols + spare] = extra_units[r * grid_cols + c]
             filler = units_by_chunk[0][0]
             wave = [
                 (unit if unit is not None else filler)
@@ -1158,7 +1211,7 @@ class MiniMaxH3Vae:
             ]
             batch = torch.cat(wave, dim=0)
             profile["host_prep"] += time.perf_counter() - mark
-            n_units = sum(len(units) for units in units_by_chunk) + (grid_rows if extra_units is not None else 0)
+            n_units = sum(len(units) for units in units_by_chunk) + grid_rows * len(extra_columns)
             return n_units, (num_frames, height, width), batch
 
         def upload(batch):
@@ -1182,10 +1235,10 @@ class MiniMaxH3Vae:
         held_strips: list = []
         held_edges: list = []
 
-        def entry(stack, index):
+        def entry(stack, index, count):
             starts = [0] * len(stack.shape)
             stops = list(stack.shape)
-            starts[0], stops[0] = index, index + 1
+            starts[0], stops[0] = index, index + count
             return ttnn.slice(stack, starts, stops)
 
         def row_stage(strips_t, edges_t, first):
@@ -1256,9 +1309,10 @@ class MiniMaxH3Vae:
             for k in range(len(wave["mains"])):
                 readback(row_stage(strips, edges, k * grid_cols), str(pixels.dtype))
             if wave["extra"] is not None:
-                held_strips.append(entry(strips, grid_cols))
+                held = len(wave["extra"][1])
+                held_strips.append(entry(strips, grid_cols, held))
                 if edges is not None:
-                    held_edges.append(entry(edges, grid_cols))
+                    held_edges.append(entry(edges, grid_cols, held))
             ttnn.deallocate(strips)
             if edges is not None:
                 ttnn.deallocate(edges)
@@ -1512,7 +1566,12 @@ class MiniMaxH3Vae:
             canvas = ttnn.typecast(canvas, ttnn.bfloat16)
             canvas = ttnn.to_layout(canvas, ttnn.ROW_MAJOR_LAYOUT)
             planar = fast_device_to_host_yuv(
-                canvas, self.mesh_device, ccl_manager=self.ccl_manager, use_persistent_buffer=False, defer=True
+                canvas,
+                self.mesh_device,
+                ccl_manager=self.ccl_manager,
+                use_persistent_buffer=False,
+                defer=True,
+                host_planes=self._host_planes,
             )
             return lambda: planar().reshape(-1, height * 3 // 2, width)
 
@@ -1530,7 +1589,7 @@ class MiniMaxH3Vae:
         Tiles are laid out in *pixel* space and mapped back onto the latent grid, so the
         blend extents are pixel-space too (unlike encode, where they are divided down).
         """
-        self._ensure_loaded(self.decoder, self._decoder_subfolder())
+        self.weight_loader(self.decoder)
         if self.device_stitch:
             return self._decode_clips_device_stitched([z_BCTHW])[0]
 
@@ -1556,8 +1615,8 @@ class MiniMaxH3Vae:
         """Tiles are laid out in *pixel* space, then mapped back onto the latent grid."""
         ratio = self.config.spatial_compression_ratio
         return (
-            split_tiles(latent_height * ratio, self.tile_size, self.tile_overlap, ratio),
-            split_tiles(latent_width * ratio, self.tile_size, self.tile_overlap, ratio),
+            split_tiles(latent_height * ratio, self.tile_size, self.decode_tile_overlap, ratio),
+            split_tiles(latent_width * ratio, self.tile_size, self.decode_tile_overlap, ratio),
         )
 
     def _latent_tiles(self, z_BCTHW: torch.Tensor) -> list[torch.Tensor]:
@@ -1628,24 +1687,31 @@ class MiniMaxH3Vae:
             return self._decode(z_BCTHW, output_type, on_frames)
         finally:
             torch.set_num_threads(previous_threads)
+            if self._host_planes:
+                # Not kept from clip to clip: a host tensor of a non-blocking read that is still alive when
+                # the mesh device closes aborts the process there (its pin waits on the read's event once
+                # more, after the command queues are gone).
+                self._host_planes.clear()
 
     def reserve_decode_output(self, latent_frames: int, latent_height: int, latent_width: int) -> None:
-        """Map the host buffer the clip assembly of a decode this size will take, in the background.
+        """Map the host buffer the yuv420 clip assembly of a decode this size will take, in the background.
 
         A fresh buffer faults in page by page, 0.2-1.9 s for the first clips after a load or length
-        switch on a box full of page cache (blx04, 11-20). The size comes from the last decode of
-        this latent shape (the load's warm-up decodes every served length); unknown sizes wait.
+        switch on a box full of page cache. The size is `_decode`'s own: every chunk keeps
+        ``clip_length`` frames and the last one its cross-fade tail.
         """
-        shape = self._assembled_shapes.get((int(latent_frames), int(latent_height), int(latent_width)))
-        if shape is not None:
-            host_buffers.reserve(shape)
+        config = self.config
+        num_chunks = config.num_decode_chunks(latent_frames)
+        frames, ratio = num_chunks * config.clip_length + config.frame_overlap, config.spatial_compression_ratio
+        host_buffers.reserve((frames, latent_height * ratio * 3 // 2, latent_width * ratio))
 
     def _decode(self, z_BCTHW: torch.Tensor, output_type: str = "float", on_frames: Callable | None = None):
-        self._ensure_loaded(self.decoder, self._decoder_subfolder())
-        latent_key = tuple(int(d) for d in z_BCTHW.shape[2:])
-        self.reserve_decode_output(*latent_key)
+        self.weight_loader(self.decoder)
+        if output_type == "yuv420":
+            self.reserve_decode_output(*z_BCTHW.shape[2:])
         self._profile = self._empty_profile()
         decode_started = time.perf_counter()
+        usage_started = resource.getrusage(resource.RUSAGE_SELF)
         config = self.config
         chunk_size = config.tokens_chunk_size
         temporal_ratio = config.temporal_compression_ratio
@@ -1653,7 +1719,7 @@ class MiniMaxH3Vae:
 
         num_tokens = z_BCTHW.shape[2] + config.token_drop
         pad_tokens = (-num_tokens) % chunk_size
-        num_chunks = (num_tokens + pad_tokens) // chunk_size - int(config.token_drop > 0)
+        num_chunks = config.num_decode_chunks(z_BCTHW.shape[2])
         # The pixel frames the repeated padding latents produce, cut off the end.
         intra_tail = config.clip_length % temporal_ratio
         tokens_before_pad = z_BCTHW.shape[2]
@@ -1672,6 +1738,8 @@ class MiniMaxH3Vae:
             for i in range(num_chunks)
         ]
         stream = None
+        if on_frames is None and self.assemble_beside_decode and output_type == "yuv420":
+            on_frames = lambda frames: None
         if on_frames is not None and chunk_latents:
             stream = StreamingClipAssembly(
                 num_chunks,
@@ -1728,11 +1796,14 @@ class MiniMaxH3Vae:
 
             result = assemble_clip_parts(parts, config.frame_overlap) if parts else concat_clip_frames([])
             self._profile["blend"] = time.perf_counter() - assemble_mark
-        if isinstance(result, np.ndarray) and result.dtype == np.uint8:
-            self._assembled_shapes[latent_key] = result.shape
         self._profile["concat"] = 0.0
         if pad_frames > 0:
             result = clip_frames(result, 0, clip_num_frames(result) - pad_frames)
+        usage = resource.getrusage(resource.RUSAGE_SELF)
+        self._profile["page_faults"] = (
+            usage.ru_minflt + usage.ru_majflt - usage_started.ru_minflt - usage_started.ru_majflt
+        )
+        self._profile["system_s"] = usage.ru_stime - usage_started.ru_stime
         self._report_profile(time.perf_counter() - decode_started)
         return result
 

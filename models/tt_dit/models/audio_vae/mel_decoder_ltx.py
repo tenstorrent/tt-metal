@@ -19,7 +19,7 @@ import ttnn
 from ...layers.audio_ops import Conv2dViaConv3d
 from ...layers.module import Module, ModuleList
 from ...utils.conv3d import conv_pad_in_channels
-from ...utils.tracing import traced_function
+from ...utils.tracing import release_traced_functions, traced_function
 
 LATENT_DOWNSAMPLE_FACTOR = 4
 
@@ -512,6 +512,6 @@ class MelDecoder(Module):
         return self._device_to_host(y)
 
     def release_trace(self) -> None:
-        """Free all captured decode traces (call on shutdown or before re-warming)."""
-        for tracer in type(self)._forward_device._tracers_keyed.get(self, {}).values():
-            tracer.release_trace()
+        """Free the decode traces captured per input shape; safe to call when none is active. The next
+        forward_traced captures afresh."""
+        release_traced_functions(self)

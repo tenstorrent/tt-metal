@@ -14,8 +14,8 @@
 #include <vector>
 
 #include <tt-metalium/experimental/pinned_memory.hpp>
-#include <tt-metalium/mesh_coord.hpp>
-#include <tt-metalium/shard_data_transfer.hpp>
+#include <tt-metalium/vocabulary/mesh_coord.hpp>
+#include <tt-metalium/memory/buffer/shard_data_transfer.hpp>
 
 namespace tt {
 class Cluster;
@@ -62,7 +62,8 @@ struct StagedWrite {
  * or its device:
  *  - HostBuffer pins release entries associated with their host address before
  *    the last pin releases the underlying host memory.
- *  - MeshDevice::~MeshDevice() calls release_for_device(mmio_ids) to remove
+ *  - MeshDevice close (also run from ~MeshDevice) calls release_for_device before it tears down the
+ *    command queues (the entries sync on their write events through them), to remove
  *    all entries associated with the closing device.
  *
  * Callers must always handle a nullptr return from try_pin by falling back to
@@ -123,7 +124,7 @@ public:
 private:
     PinnedMemoryCache() = default;
 
-    // ChipId = int (matches tt_metal/api/tt-metalium/mesh_config.hpp)
+    // ChipId = int (matches tt_metal/api/tt-metalium/mesh/mesh_config.hpp)
     struct CacheEntry {
         std::shared_ptr<PinnedMemory> pinned_memory;
         const void* host_address = nullptr;

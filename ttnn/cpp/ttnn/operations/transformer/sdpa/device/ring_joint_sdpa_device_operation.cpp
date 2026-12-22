@@ -12,8 +12,8 @@
 #include <limits>
 #include <variant>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/math.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/utils/math.hpp>
 #include "ttnn/tensor/tensor.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
@@ -664,6 +664,30 @@ void RingJointSDPADeviceOperation::validate_on_program_cache_miss(
         TT_FATAL(
             args.ccl_core_grid_offset.y >= args.program_config.value().compute_with_storage_grid_size.y,
             "SDPA coregrid overlaps with AllGather coregrid (row-major)");
+    }
+    // sub_core_grids adds SDPA workers outside the coregrid, clear of the AllGather's own workers.
+    if (const auto& extra_cores = args.program_config->sub_core_grids; extra_cores.has_value()) {
+        const auto grid = args.program_config->compute_with_storage_grid_size;
+        TT_FATAL(
+            !extra_cores->intersects(CoreRange({0, 0}, {grid.x - 1, grid.y - 1})),
+            "sub_core_grids {} overlaps with the SDPA coregrid {}",
+            *extra_cores,
+            grid);
+        // A sliding window's halo exchanges take further cores past the AllGather's.
+        TT_FATAL(!args.has_sliding_window(), "sub_core_grids is not supported with a sliding window");
+        const auto all_gather_cores = std::get<0>(ttnn::ccl::choose_worker_cores(
+            ag.num_links,
+            ttnn::ring_attention_all_gather_async_detail::kRingDirectionCount,
+            input_tensor_q.device(),
+            ag.sub_device_id,
+            args.ccl_core_grid_offset,
+            std::nullopt,
+            strategy));
+        TT_FATAL(
+            !extra_cores->intersects(all_gather_cores),
+            "sub_core_grids {} overlaps with the AllGather cores {}",
+            *extra_cores,
+            all_gather_cores);
     }
 
     // Validate joint strategy is 'rear'
@@ -1512,6 +1536,7 @@ RingJointSDPAResult ring_joint_scaled_dot_product_attention(
     const bool dynamic_local_n) {
     using OperationType = ttnn::prim::RingJointSDPADeviceOperation;
 
+    ttnn::verify_numerical_configuration(input_tensor_q.device()->arch(), compute_kernel_config);
     auto kernel_config_val = init_device_compute_kernel_config(
         input_tensor_q.device()->arch(), compute_kernel_config, tt::tt_metal::MathFidelity::HiFi2, true, false, false);
 

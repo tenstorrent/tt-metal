@@ -98,7 +98,7 @@ def test_audio_trace_capture_hold(mesh_device, num_latent_frames, second_frames,
 
     for t in fill:
         ttnn.deallocate(t)
-    decoder.release_trace()
+    decoder.decoder.release_trace()
     ttnn.synchronize_device(mesh_device)
     free2, alloc2, _ = _dram(mesh_device)
     logger.info(f"HOLD released: DRAM per bank free {free2 // MB} MB, allocated {alloc2 // MB} MB")

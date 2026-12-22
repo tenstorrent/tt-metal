@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import gc
 import math
 import os
 import time
@@ -26,19 +27,24 @@ from ...models.transformers.ltx.transformer_ltx import (
 )
 from ...models.vae.vae_ltx import upsample_latent
 from ...utils import timing_tree, walltime
-from ...utils.cache import warm_stage
+from ...utils import tracing as tracing_module
+from ...utils.cache import compile_only_supported, device_dispatch_off, program_compile_only, warm_stage
 from ...utils.ltx_euler import EulerTail
 from ...utils.patchifiers import AudioLatentShape, VideoPixelShape
+from ...utils.scratch_state import ScratchSnapshot
 from ...utils.tensor import bf16_tensor
 from ...utils.torch_threads import cap_torch_threads_to_half_the_cpus
-from ...utils.tracing import StateTensor, Tracer, traced_function
+from ...utils.tracing import StateTensor, Tracer, release_traced_functions, traced_function
 from ...utils.video import YuvVideoExport, export_video_audio, export_video_audio_yuv
 from ...utils.watchdog import run_with_stall_watchdog
+from ...utils.yuv_d2h import _local_range
+from ..events import DenoiseStep, SectionStart
 from .pipeline_ltx import (
     SPATIAL_COMPRESSION,
     TEMPORAL_COMPRESSION,
     LTXPipeline,
     LTXTransformerState,
+    takes_on_event,
     latent_grid,
     ref_still_encode,
 )
@@ -51,6 +57,21 @@ _DEFAULT_S2_SIGMAS = [0.909375, 0.725, 0.421875, 0.0]
 
 # Serial number for LTX_DUMP_LATENTS files; see the dump site in generate().
 _LATENT_DUMP_N = 0
+
+
+def _dram_allocated(mesh_device) -> int:
+    """DRAM bytes allocated on one chip (every bank)."""
+    gc.collect()
+    view = ttnn.get_memory_view(mesh_device, ttnn.BufferType.DRAM)
+    return int(view.total_bytes_allocated_per_bank) * int(view.num_banks)
+
+
+def _module_tree(module) -> list:
+    """``module`` and every submodule under it."""
+    out = [module]
+    for _, child in module.named_children():
+        out += _module_tree(child)
+    return out
 
 
 def _env_on(name: str, default: str = "0") -> bool:
@@ -168,7 +189,7 @@ def apply_ref_fl_end_softpin(clean_latent, denoise_mask, pin_rows, conds, latent
     return soft_rows
 
 
-def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_frames, hw, strengths):
+def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_frames, hw, strengths, last=None):
     """Spread a ref+fl gen's last frame over the latent frames before it (task #3360).
 
     On the full schedule the last latent frame is pinned hard and the frame before it is free, so the clip
@@ -179,8 +200,13 @@ def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_f
     1 - strength). The rows stay out of ``pin_rows``, so their AdaLN timestep is the free sigma and their
     start noise is a free frame's (the caller noises with ``guide_rows`` reset to 1). A frame already
     conditioned (an interior keyframe) is left alone. Edits ``clean_latent``/``denoise_mask`` in place and
-    returns the guide rows ``[N]`` bool, or None when there is no last-frame cond or no strength."""
-    last = latent_frames - 1
+    returns the guide rows ``[N]`` bool, or None when there is no last-frame cond or no strength.
+
+    ``last`` is the latent frame of the clip's last keyframe (default ``latent_frames - 1``). A keyframe gen
+    (task #10846) passes it: under the append-token tail pad the last keyframe sits one latent frame before the
+    padded end, in a free grid frame steered by its anchor block, so a keyframe there is a cond with no pinned
+    grid rows. The guide stops at such an interior keyframe rather than pull the frames before it."""
+    last = latent_frames - 1 if last is None else last
     lat = next((c[1] for c in conds if c[0] == last), None)
     if lat is None or not any(strengths):
         return None
@@ -190,6 +216,8 @@ def apply_ref_fl_end_guide(clean_latent, denoise_mask, pin_rows, conds, latent_f
         off = (last - k) * hw
         if last - k < 1 or strength <= 0 or bool(pin_rows[off : off + hw].any()):
             continue
+        if any(c[0] == last - k for c in conds):  # an appended interior keyframe: its grid frame is free
+            break
         clean_latent[:, off : off + hw, :] = tokens
         denoise_mask[:, off : off + hw, :] = 1.0 - strength
         guide_rows[off : off + hw] = True
@@ -452,6 +480,8 @@ class LTXDistilledPipeline(LTXPipeline):
     HAS_UPSAMPLER = True
     SUPPORTS_IMAGE_CONDITIONING = True
     DEFERS_ENCODE_TRACE = True
+    # latent frame of this gen's last keyframe when it is on the clip's last pixel frame (the keyframe end guide)
+    _kf_end_lat: int | None = None
     # a tail-padded keyframe gen returns its yuv420 frames trimmed by frame (ltx-server asks for yuv only then)
     TRIMS_YUV_TAIL_PAD = True
 
@@ -555,8 +585,158 @@ class LTXDistilledPipeline(LTXPipeline):
         run on the device), else eagerly. Any build-only failure reruns the stage eagerly. Only stages whose
         host side never reads a device value to decide what to run go through here."""
         name = getattr(fn, "__name__", "stage")
+        self._emit(SectionStart(f"warmup:{name}"))
         return warm_stage(lambda: fn(*args, **kwargs), lambda: fn(*args, **kwargs), name=name)
 
+    def _step_done(self, step: int, total: int, sigma: float) -> None:
+        """After a denoise step: with an ``on_event`` set, wait for the step's device work, then fire
+        ``DenoiseStep``, so a callback that stops the call there leaves no later step queued and the
+        device is free once the raise is out (a stop lands within one step of its request). Without
+        one, nothing: replays stay CQ-ordered and the host runs ahead as before, byte-identical.
+
+        The wait is skipped while dispatch is off (a kernel capture-only pass or a build-only warm
+        stage): nothing real is enqueued there. A trace capture always begins and ends inside one
+        Tracer call, so this never runs inside one."""
+        if self._on_event is None:
+            return
+        if not device_dispatch_off():
+            if self._step_event_range is None:
+                view = self.mesh_device.get_view() if ttnn.using_distributed_env() else None
+                self._step_event_range = (_local_range(view),)
+            ttnn.event_synchronize(ttnn.record_event(self.mesh_device, 0, device_range=self._step_event_range[0]))
+        self._emit(DenoiseStep(step=step, total=total, sigma=sigma))
+
+    # This host's devices for _step_done's wait, as a 1-tuple once computed (the range may be None).
+    _step_event_range = None
+
+    @takes_on_event
+    def warm_kernels(self, num_frames: int, height: int, width: int, *, num_inference_steps: int = 2) -> dict:
+        """Compile another shape's programs into the program cache while the warm shape keeps serving.
+
+        Its stage-1 denoise, upsample, stage-2 denoise and video decode run under compile-only (programs
+        compiled and cached; no binary is allocated or uploaded and nothing is enqueued) on a scratch
+        upsampler and VAE decoder built and loaded here. The active shape's modules, buffers, traces and
+        trace I/O are left exactly as they were: the DiT runs untraced (no trace state or tracer is
+        added), traced calls in the scratch modules only stage their inputs (set_kernel_prewarm_capturing),
+        and a ScratchSnapshot undoes whatever the run cached on the pipeline, the DiT or the CCL managers.
+        The shape's first real gen then pays no compile, only the binary upload. Not covered: the trace-
+        only copy programs, the stage transition, the audio decode and the image encoders.
+
+        ``on_event`` may raise between denoise steps or at a stage start to stop; everything is cleaned
+        up first. Returns the shape warmed, seconds and the DRAM left over (``dram_delta``, 0 when clean);
+        ``cleanup_errors`` lists any cleanup step that failed (the warm shape's slots are back regardless).
+        """
+        if not compile_only_supported():
+            raise RuntimeError("warm_kernels needs tt-metal's compile-only mode (SetProgramCompileOnly)")
+        if self.dynamic_load:
+            raise RuntimeError("warm_kernels needs static weights: dynamic loading pages the warm shape's modules")
+        if self.vae_decoder is not None and getattr(self.vae_decoder, "requires_exclusive_residency", False):
+            raise RuntimeError("warm_kernels needs a VAE decoder that fits beside the DiT")
+        if getattr(self, "_diffusion_decoder", None):
+            raise RuntimeError("warm_kernels needs the plain VAE decoder: no scratch diffusion decoder is built")
+        assert height % 64 == 0 and width % 64 == 0, f"H/W must be div by 64 (got {height}x{width})"
+        kf_anchors = self._kf_trace_anchors()
+        if os.environ.get("LTX_KF_TRACE_PAD", "0") in ("1", "true", "True") and kf_anchors:
+            num_frames += TEMPORAL_COMPRESSION  # the keyframe worker's padded shape, as warmup_buffers
+        shape = (num_frames, height, width)
+        if shape == self.warm_shape():
+            return {"shape": shape, "seconds": 0.0, "dram_delta": 0, "skipped": "warm shape"}
+
+        t0 = time.monotonic()
+        ttnn.synchronize_device(self.mesh_device)
+        dram0 = _dram_allocated(self.mesh_device)
+        roots = [self, *self._ccl_managers()]
+        for state in self.transformer_states:
+            roots += _module_tree(state.model)
+        snapshot = ScratchSnapshot(roots)
+        saved = {a: getattr(self, a, None) for a in self._SHAPE_SLOT_ATTRS}
+        scratch = []
+        prewarm_was = tracing_module._kernel_prewarm_capturing
+        stats = {}
+        try:
+            self._init_num_frames, self._init_height, self._init_width = shape
+            self._shape_suffix = self._shape_key_suffix(*shape)
+            self._t12_io = None
+            if self.upsampler is not None:
+                self.upsampler = self._new_upsampler(num_frames)
+                self._upsampler_nf = num_frames
+                scratch.append(self.upsampler)
+            if self.vae_decoder is not None:
+                self.vae_decoder = self._new_vae_decoder(num_frames)
+                self._vae_decoder_nf = num_frames
+                scratch.append(self.vae_decoder)
+            # Weights load with dispatch on, before compile-only.
+            self._prepare_upsampler()
+            if self.vae_decoder is not None:
+                self._prepare_vae()
+
+            gp = self.gemma_encoder_pair
+            v_p = torch.zeros(1, gp.sequence_length, gp.video_dim)
+            a_p = torch.zeros(1, gp.sequence_length, gp.audio_dim)
+            image_capable = bool(getattr(self.transformer, "image_conditioning", False))
+            families = [] if getattr(self, "_t2v_per_token", False) else ["kf" if kf_anchors else "scalar"]
+            if image_capable and not kf_anchors and not getattr(self, "_warmup_t2v_only", False):
+                families.append("frame0")
+
+            def conds(family, h, w):
+                _, lh, lw = latent_grid(num_frames, h, w)
+                anchors = kf_anchors if family == "kf" else [0] if family == "frame0" else []
+                return [(a, torch.zeros(1, self.in_channels, 1, lh, lw), 1.0) for a in anchors] or None
+
+            s1_sigmas = list(DISTILLED_SIGMA_VALUES[:-1])[:num_inference_steps] + [0.0]
+            s2_sigmas = list(STAGE_2_DISTILLED_SIGMA_VALUES[:-1])[:num_inference_steps] + [0.0]
+            lf, lh, lw = latent_grid(num_frames, height, width)
+            als = AudioLatentShape.from_video_pixel_shape(
+                VideoPixelShape(batch=1, frames=num_frames, height=height, width=width, fps=self.fps)
+            )
+            tracing_module.set_kernel_prewarm_capturing(True)
+            with program_compile_only(True):
+                for family in families:
+                    self._emit(SectionStart(f"warm_kernels:s1:{family}"))
+                    self._denoise_no_guidance(
+                        v_p, a_p, num_frames=num_frames, height=height // 2, width=width // 2,
+                        sigma_values=s1_sigmas, seed=0, image_conds=conds(family, height // 2, width // 2),
+                    )
+                self._emit(SectionStart("warm_kernels:upsample"))
+                self._warmup_upsample(num_frames, height, width)
+                for family in families:
+                    self._emit(SectionStart(f"warm_kernels:s2:{family}"))
+                    self._denoise_no_guidance(
+                        v_p, a_p, num_frames=num_frames, height=height, width=width, sigma_values=s2_sigmas,
+                        seed=0, initial_video_latent=torch.zeros(1, lf * lh * lw, self.in_channels),
+                        initial_audio_latent=torch.zeros(1, als.frames, self.in_channels),
+                        image_conds=conds(family, height, width),
+                    )
+                self._emit(SectionStart("warm_kernels:decode"))
+                self._warmup_decode(num_frames, height, width)
+        finally:
+            tracing_module.set_kernel_prewarm_capturing(prewarm_was)
+            # The warm shape's slots first: a cleanup step that fails below never leaves the scratch ones live.
+            for a, v in saved.items():
+                setattr(self, a, v)
+            errors = []
+            for module in scratch:
+                try:
+                    release_traced_functions(module)
+                    if module.is_loaded():
+                        module.deallocate_weights()
+                except Exception as e:  # noqa: BLE001 - the rest of the cleanup still runs
+                    errors.append(f"{type(module).__name__}: {type(e).__name__}: {e}")
+            try:
+                stats = snapshot.restore()
+            except Exception as e:  # noqa: BLE001
+                errors.append(f"restore: {type(e).__name__}: {e}")
+            if errors:
+                stats["cleanup_errors"] = errors
+                logger.error(f"warm_kernels {num_frames}x{height}x{width}: cleanup failed: {errors}")
+            del scratch
+            gc.collect()
+            stats["dram_delta"] = _dram_allocated(self.mesh_device) - dram0
+            stats["seconds"] = round(time.monotonic() - t0, 2)
+            logger.info(f"warm_kernels {num_frames}x{height}x{width}: {stats}")
+        return {"shape": shape, **stats}
+
+    @takes_on_event
     @cap_torch_threads_to_half_the_cpus()
     def warmup_buffers(
         self,
@@ -571,6 +751,7 @@ class LTXDistilledPipeline(LTXPipeline):
         in_capture_pass: bool = False,
         capture_traced: bool = False,
         warmup_capture: bool | None = None,
+        on_event=None,
     ) -> None:
         """Compile both stages' programs. Both stages use variant 0 (distilled doesn't
         swap weights — only the sequence length differs); ``stages=("s1",)`` skips s2.
@@ -731,7 +912,8 @@ class LTXDistilledPipeline(LTXPipeline):
         warm_encoders = os.environ.get("LTX_WARMUP_ENCODERS", "1") in ("1", "true", "True")
         image_encoder_warmed_early = False
         if self._traced and not self.dynamic_load:
-            self.gemma_encoder_pair.ensure_loaded()
+            self._emit(SectionStart("warmup:encoder"))
+            self._prepare_gemma()
             self.encode_prompts(["warmup"], use_cache=False)
             # The VAE image encoder too. On a static mesh it is loaded once and never reloaded
             # (load_model returns early once loaded), so where its weights land is where they stay.
@@ -999,6 +1181,7 @@ class LTXDistilledPipeline(LTXPipeline):
                 # Under TT_DIT_WARM_BUILD_ONLY=1 audio stays eager: its mel-VAE/BWE state (gather grid, window indices,
                 # device to_layout constants) is built by this pass and reused by the trace capture; a build-only
                 # pass leaves those buffers unwritten and the replayed audio comes out as clipped noise.
+                self._emit(SectionStart("warmup:audio_decode"))
                 warm_stage(None, _audio_warm, name="audio decode")
                 if self._traced and not getattr(self, "_defer_audio_capture", False):
                     logger.info("warmup audio decode (capture pass)")
@@ -1038,7 +1221,7 @@ class LTXDistilledPipeline(LTXPipeline):
             # use_cache=False forces a real encode so the Gemma/connector kernels compile. traced-static
             # already warmed before capture (above); dynamic_load / untraced warm last.
             if self.dynamic_load or not self._traced:
-                self.gemma_encoder_pair.ensure_loaded()
+                self._prepare_gemma()
                 self.encode_prompts(["warmup"], use_cache=False)
         else:
             logger.info("LTX_WARMUP_ENCODERS=0: skipping image + gemma encoder warmup")
@@ -1090,6 +1273,7 @@ class LTXDistilledPipeline(LTXPipeline):
         pending, self._warmup_capture_pending = getattr(self, "_warmup_capture_pending", []), []
         if not pending:
             return
+        self._emit(SectionStart("warmup:capture"))
         eager = {s.strip() for s in os.environ.get("LTX_GEN_EAGER_STAGES", "").split(",") if s.strip()}
         t0 = time.time()
         # Resident shape slots (warm_shapes): every shape's audio trace first, the way a single-shape
@@ -1688,10 +1872,13 @@ class LTXDistilledPipeline(LTXPipeline):
                 append_interior=append_interior,
             )
         soft_rows = None
-        if has_ref and image_conds:
+        # The keyframe end guide (LTX_KF_END_GUIDE, task #10846): a keyframe gen whose last keyframe is on the
+        # clip's last frame takes the same LTX_REF_FL_END_GUIDE, aimed at that keyframe's latent frame.
+        end_lat = latent_frames - 1 if has_ref else self._kf_end_lat
+        if image_conds and end_lat is not None:
             # Ref+fl end guide (task #3360): values-only edit of the trace-baked mask/clean/pin buffers.
             guide_raw = os.environ.get("LTX_REF_FL_END_GUIDE")
-            softpin = _ref_fl_end_softpin(guide_raw)
+            softpin = _ref_fl_end_softpin(guide_raw) if has_ref else None
             if softpin is not None:
                 soft_rows = apply_ref_fl_end_softpin(
                     i2v.clean_latent, i2v.denoise_mask, i2v.pin_rows, image_conds, latent_frames, hw, softpin
@@ -1701,10 +1888,11 @@ class LTXDistilledPipeline(LTXPipeline):
             guide = _ref_fl_end_guide_strengths(guide_raw)
             if guide:
                 i2v.guide_rows = apply_ref_fl_end_guide(
-                    i2v.clean_latent, i2v.denoise_mask, i2v.pin_rows, image_conds, latent_frames, hw, guide
+                    i2v.clean_latent, i2v.denoise_mask, i2v.pin_rows, image_conds, latent_frames, hw, guide, end_lat
                 )
                 if i2v.guide_rows is not None:
-                    logger.info(f"  ref+fl end guide: {guide} on {int(i2v.guide_rows.sum()) // hw} latent frame(s)")
+                    kind = "ref+fl" if has_ref else "keyframe"
+                    logger.info(f"  {kind} end guide: {guide} on {int(i2v.guide_rows.sum()) // hw} latent frame(s)")
         video_N_real = i2v.video_N_real_ext
         video_N = self._sp_pad_len(video_N_real)
         anchor_frames = i2v.anchor_frame_indices
@@ -2040,6 +2228,7 @@ class LTXDistilledPipeline(LTXPipeline):
                         f"finite_max={_fin.abs().max():.4g} inf_frac={torch.isinf(_f).float().mean():.4f} "
                         f"nan_frac={torch.isnan(_f).float().mean():.4f}"
                     )
+            self._step_done(step_idx + 1, num_steps, sigma)
 
         if return_device_video:
             a_final = LTXTransformerModel.device_to_host(
@@ -2329,6 +2518,7 @@ class LTXDistilledPipeline(LTXPipeline):
             if s["nonfinite"]:
                 logger.warning(f"{label}/{name}: {s['nonfinite']} non-finite elements in post-denoise latent")
 
+    @takes_on_event
     @cap_torch_threads_to_half_the_cpus()
     def generate(
         self,
@@ -2350,6 +2540,9 @@ class LTXDistilledPipeline(LTXPipeline):
         width: int = 768,
         seed: int = 10,
         fps: float | None = None,
+        # PipelineEventCallback: SectionStart "encoder", "denoising", "vae", "audio" and a DenoiseStep after each
+        # step (see takes_on_event). A callback may raise to stop the gen there; None runs as before.
+        on_event=None,
     ):
         """Run the distilled 2-stage AV pipeline.
 
@@ -2409,6 +2602,9 @@ class LTXDistilledPipeline(LTXPipeline):
                     f"append-token tail-pad: generating {num_frames}f, trimming to {num_frames_out}f "
                     f"({'keyframe-worker' if _always else 'last-frame keyframe'} → interior)"
                 )
+        _end = pixel_to_latent_frame(num_frames_out - 1, num_frames)
+        has_end_kf = bool(images) and any(pixel_to_latent_frame(im[1], num_frames) == _end for im in images)
+        self._kf_end_lat = _end if _end > 0 and has_end_kf else None
 
         # Per-stage eager override. The DiT trace-capture cost is a FIXED ~2 forwards per stage
         # (one prep_run compile/alloc forward + one record forward — see @traced_function/Tracer),
@@ -2446,6 +2642,7 @@ class LTXDistilledPipeline(LTXPipeline):
         # (label, seconds) rows counted toward the total; prepares and export are excluded.
         timings: list[tuple[str, float]] = []
 
+        self._emit(SectionStart("encoder"))
         t0 = time.time()
         # A served request encodes a prompt nothing has seen, so a cache hit would drop the encoder
         # out of the reported total and out of the traced path it belongs in. dynamic_load keeps the
@@ -2454,7 +2651,7 @@ class LTXDistilledPipeline(LTXPipeline):
         _embed_path = self._device_embed_cache_path([prompt]) if self.dynamic_load else None
         cached = _embed_path is not None and os.path.exists(_embed_path)
         if not cached:
-            self.gemma_encoder_pair.ensure_loaded()
+            self._prepare_gemma()
         if self._device_prompt_handoff:
             self._allocate_device_prompt_buffers()
             self.gemma_encoder_pair.encode_to_device_buffers(prompt, self._prompt_v.value, self._prompt_a.value)
@@ -2601,6 +2798,7 @@ class LTXDistilledPipeline(LTXPipeline):
         s1_trace_key = "s1_ref" if has_ref else "s1"
         s2_trace_key = "s2_ref" if has_ref else "s2"
 
+        self._emit(SectionStart("denoising"))
         t0 = time.time()
         self._prepare_transformer(0)
         if self.dynamic_load:
@@ -2763,6 +2961,7 @@ class LTXDistilledPipeline(LTXPipeline):
             logger.info(f"LTX_PROFILE_DENOISE_ONLY=1: denoise-only total {sum(s for _, s in timings):.1f}s")
             return None, None
 
+        self._emit(SectionStart("vae"))
         t0 = time.time()
         self._ensure_vae_decoder_frames(num_frames)  # tail-pad decodes one extra latent frame
         self._prepare_vae()
@@ -2830,6 +3029,8 @@ class LTXDistilledPipeline(LTXPipeline):
         video_only = os.environ.get("LTX_VIDEO_ONLY", "0") in ("1", "true", "True")
         # The host libx264 encode of the video track (~0.7 s at 1080p/145f) runs on a worker thread
         # under the device audio decode; the mp4 is byte-identical to the serial export.
+        # Before the export starts, so a callback that stops here leaves no export half-written.
+        self._emit(SectionStart("audio"))
         # LTX_ASYNC_EXPORT=0 restores the serial export.
         video_export = None
         if yuv_export and os.environ.get("LTX_ASYNC_EXPORT", "1") != "0":

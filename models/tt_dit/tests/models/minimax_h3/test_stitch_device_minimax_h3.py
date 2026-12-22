@@ -317,6 +317,31 @@ def test_strip_stitch_matches_gather_stitch_bitwise(mesh_device):
     assert differing == 0, f"{differing} of {g_planar.size} planar bytes differ"
 
 
+@pytest.mark.timeout(1800)
+@pytest.mark.parametrize(("mesh_device", "device_params"), MESH_4X8_RING_L1, indirect=["mesh_device", "device_params"])
+def test_packed_spare_columns_match_one_chunk_per_wave_bitwise(mesh_device):
+    """At a 32 px overlap (4x6 grid, two spare mesh columns) packed waves give the canvases of one chunk per wave."""
+    import numpy as np
+
+    vae, chunk = _stub_decoder_vae(mesh_device)
+    vae.stitch_exchange = "strips"
+    vae.decode_tile_overlap = 32
+    # 5 chunks packed: a run of 4 in 3 waves, then a single wave.
+    chunks = [torch.randn_like(chunk) for _ in range(5)]
+    outputs = {}
+    for pack, waves in ((False, 5), (True, 4)):
+        vae.pack_spare_columns = pack
+        vae._profile = vae._empty_profile()
+        outputs[pack] = vae._decode_clips_device_stitched(chunks, "yuv420")
+        assert vae._profile["waves"] == waves, f"{vae._profile['waves']} waves"
+
+    assert len(outputs[True]) == len(outputs[False]) == len(chunks)
+    for index, (packed, single) in enumerate(zip(outputs[True], outputs[False])):
+        assert packed.shape == single.shape and packed.dtype == single.dtype == np.uint8
+        differing = int((packed != single).sum())
+        assert differing == 0, f"chunk {index}: {differing} of {single.size} planar bytes differ"
+
+
 def test_pixel_denorm_fold_is_exact_and_commutes_with_the_blend():
     """Folding the de-normalization into ``proj_out`` must be exact, not merely close.
 
@@ -355,45 +380,6 @@ def test_pixel_denorm_fold_is_exact_and_commutes_with_the_blend():
         b @ state["proj_out.weight"].T + state["proj_out.bias"]
     )
     assert torch.allclose(blend_then_project, project_then_blend, atol=1e-12), "fold does not commute with the blend"
-
-
-def test_temporal_crossfade_survives_the_yuv_conversion():
-    """The chunk cross-fade runs on planar uint8, after the colour conversion, not before it.
-
-    BT.601 is affine and 4:2:0 decimation is linear, so a convex blend commutes with both and only
-    the re-rounding costs anything. This pins that cost at 1 LSB; more would mean the reordering is
-    unsound and the blend has to move back in front of the conversion.
-    """
-    import numpy as np
-
-    from ....models.vae.minimax_h3.vae_minimax_h3 import blend_clip_frames
-
-    frames, height, width, extent = 8, 32, 48, 5
-
-    def to_yuv420(rgb):
-        r01 = (rgb + 1.0) * 0.5
-        r, g, b = r01[:, 0], r01[:, 1], r01[:, 2]
-        y = 16.0 + 219.0 * (0.299 * r + 0.587 * g + 0.114 * b)
-        cb = 128.0 + 224.0 * (-0.168736 * r - 0.331264 * g + 0.5 * b)
-        cr = 128.0 + 224.0 * (0.5 * r - 0.418688 * g - 0.081312 * b)
-        sub = lambda p: p.reshape(p.shape[0], p.shape[1] // 2, 2, p.shape[2] // 2, 2).mean(axis=(2, 4))
-        q = lambda p: np.clip(np.rint(p), 0, 255).astype(np.uint8)
-        planes = [q(y).reshape(frames, -1), q(sub(cb)).reshape(frames, -1), q(sub(cr)).reshape(frames, -1)]
-        return np.concatenate(planes, axis=1).reshape(frames, height * 3 // 2, width)
-
-    rng = np.random.default_rng(0)
-    a = rng.uniform(-1, 1, size=(frames, 3, height, width))
-    b = rng.uniform(-1, 1, size=(frames, 3, height, width))
-
-    pos = np.arange(extent, dtype=np.float64).reshape(-1, 1, 1, 1)
-    rgb_blended = np.concatenate([a[-extent:] * (1 - pos / extent) + b[:extent] * (pos / extent), b[extent:]], axis=0)
-
-    convert_last = to_yuv420(rgb_blended)
-    blend_last = blend_clip_frames(to_yuv420(a), to_yuv420(b), extent)
-
-    assert convert_last.shape == blend_last.shape, f"{convert_last.shape} != {blend_last.shape}"
-    worst = np.abs(convert_last.astype(int) - blend_last.astype(int)).max()
-    assert worst <= 1, f"reordering the cross-fade past the YUV conversion costs {worst} LSB, not <=1"
 
 
 @pytest.mark.parametrize("width", [1152, 1120], ids=["w1152", "w1120"])

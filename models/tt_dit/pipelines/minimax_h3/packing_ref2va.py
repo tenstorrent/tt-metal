@@ -36,6 +36,7 @@ from __future__ import annotations
 
 import math
 import os
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any
@@ -44,6 +45,7 @@ import numpy as np
 import torch
 from PIL import Image
 
+from . import packing
 from .packing import (
     _ROPE_FRAME_RESCALE,
     _ROPE_FRAMES_PER_LATENT,
@@ -93,6 +95,10 @@ class MiniMaxH3Reference:
     ``fps`` defaults to H3's own 24 and ``sample_rate`` to the audio VAE's own, in
     both cases meaning "already at the model's rate, pass the samples through
     untouched".
+
+    ``anchor`` (``"first"`` or ``"last"``, an image only) makes the picture the
+    clip's own first or last frame, as an fl2va keyframe is, beside the other
+    references.
     """
 
     image: Image.Image | np.ndarray | torch.Tensor | None = None
@@ -100,6 +106,7 @@ class MiniMaxH3Reference:
     fps: float | None = None
     audio: torch.Tensor | None = None
     sample_rate: int | None = None
+    anchor: str | None = None
 
     def __post_init__(self) -> None:
         # A video reference conditions on its soundtrack too, so `audio` is a
@@ -116,6 +123,8 @@ class MiniMaxH3Reference:
                     f"{name} is a path; this module never opens media files. Decode it first with "
                     "decode_reference_video / decode_reference_audio, or pass in-memory media."
                 )
+        if self.anchor is not None and (self.anchor not in ("first", "last") or media != ["image"]):
+            raise ValueError(f"anchor must be 'first' or 'last', on an image reference, got {self.anchor!r} on {media}")
         if self.fps is None:
             self.fps = float(MINIMAX_H3_FPS)
 
@@ -152,6 +161,12 @@ class MiniMaxH3PreparedReference:
     latent_height: int = 0
     latent_width: int = 0
     num_audio_latents: int = 0
+    anchor: str | None = None
+
+    @property
+    def job_kind(self) -> str:
+        """The kind :func:`policy.sol_ref_job_kind` reads: an anchored picture is no plain image reference."""
+        return self.kind if self.anchor is None else "anchored-image"
 
     @property
     def num_video_rows(self) -> int:
@@ -293,6 +308,7 @@ def build_ref2va_packed_sequence(
     # clock: it starts where the text rows end and every block pushes it forward by
     # the time that block occupies.
     video_indices, audio_indices = [], []
+    anchored = []
     cursor = num_text_tokens
     rotary_time = float(num_text_tokens)
     for reference in references:
@@ -300,6 +316,11 @@ def build_ref2va_packed_sequence(
             rows = slice(cursor, cursor + reference.num_video_rows)
             cursor = rows.stop
             video_indices.append(torch.arange(rows.start, rows.stop))
+            if reference.anchor is not None:
+                if (reference.latent_height, reference.latent_width) != (latent_height, latent_width):
+                    raise ValueError("an anchored reference picture must have the target's latent size")
+                anchored.append((reference.anchor, rows))
+                continue
             frame_grid, _ = _frame_position_grid(reference.latent_height, reference.latent_width, patch_h, patch_w)
             position_ids[rows, 0] = rotary_time
             position_ids[rows, 1:] = frame_grid
@@ -346,6 +367,14 @@ def build_ref2va_packed_sequence(
     frame_time = _temporal_position_grid(num_latent_frames, rotary_time)
     position_ids[video_start:, 0] = frame_time.repeat_interleave(target_frame_grid.shape[0])
     position_ids[video_start:, 1:] = target_frame_grid.repeat(num_latent_frames, 1)
+
+    # An anchored picture is the clip's own first or last frame: its rows take the
+    # target's grid at that frame's time, as `build_packed_sequence` places an fl2va
+    # keyframe, and it takes no slot on the shared clock.
+    last_time = rotary_time + packing._temporal_position_span(num_latent_frames) - _ROPE_FRAME_RESCALE
+    for anchor, rows in anchored:
+        position_ids[rows, 0] = last_time if anchor == "last" else rotary_time
+        position_ids[rows, 1:] = target_frame_grid
 
     video_indices = torch.cat(video_indices + [torch.arange(video_start, sequence_length)])
     audio_indices = torch.cat(audio_indices + [torch.arange(audio_start, video_start)])
@@ -461,6 +490,20 @@ def resample_reference_frames(frames: np.ndarray, fps: float) -> np.ndarray:
     return np.repeat(frames, np.diff(slots, append=math.floor(frames.shape[0] * scale + 0.5)), axis=0)
 
 
+REFERENCE_RESIZE_THREADS_ENV = "MINIMAX_H3_REFERENCE_RESIZE_THREADS"
+
+
+def _reference_resize_threads(num_frames: int) -> int:
+    """MINIMAX_H3_REFERENCE_RESIZE_THREADS: the most threads a reference video's resize runs on. Unset takes 8,
+    and never more than this process's CPUs or the frames."""
+    raw = os.environ.get(REFERENCE_RESIZE_THREADS_ENV, "").strip() or "8"
+    try:
+        cap = max(1, int(raw))
+    except ValueError:
+        raise ValueError(f"{REFERENCE_RESIZE_THREADS_ENV}={raw!r} must be an integer thread count") from None
+    return max(1, min(cap, len(os.sched_getaffinity(0)), num_frames))
+
+
 def prepare_reference_frames(
     frames: np.ndarray,
     num_frames: int,
@@ -477,7 +520,7 @@ def prepare_reference_frames(
     untouched, with no resampling pass and no copy, and that is the parity-exact
     route: the reference rescaled with ``ffmpeg``'s own LANCZOS scaler while
     decoding, so only frames decoded at the canvas reproduce its pixels bit for bit.
-    Any other size is resized frame by frame with PIL.
+    Any other size is resized frame by frame with PIL, on a few threads.
     """
     if frames.ndim != 4 or frames.shape[3] != 3:
         raise ValueError(f"a reference video must be (num_frames, height, width, 3) RGB, got {tuple(frames.shape)}")
@@ -490,9 +533,13 @@ def prepare_reference_frames(
         height, width = resolve_canvas_size(frames.shape[2], frames.shape[1])
     if frames.shape[1:3] == (height, width):
         return frames
-    return np.stack(
-        [np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS)) for frame in frames]
-    )
+
+    def resize(frame: np.ndarray) -> np.ndarray:
+        return np.asarray(Image.fromarray(frame).resize((width, height), Image.Resampling.LANCZOS))
+
+    # PIL releases the GIL inside resize, and `map` keeps the frames in order.
+    with ThreadPoolExecutor(max_workers=_reference_resize_threads(len(frames))) as pool:
+        return np.stack(list(pool.map(resize, frames)))
 
 
 def sample_reference_video_frames(frames: np.ndarray) -> tuple[list[np.ndarray], list[float]]:

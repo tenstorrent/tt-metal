@@ -106,7 +106,7 @@ class LTXOneStagePipeline(LTXPipeline):
         _embed_path = self._device_embed_cache_path([prompt, neg])
         cached = _embed_path is not None and os.path.exists(_embed_path)
         if not cached:
-            self.gemma_encoder_pair.ensure_loaded()
+            self._prepare_gemma()
         enc = self.encode_prompts([prompt, neg])
         v_embeds, a_embeds = enc[0][0].float(), enc[0][1].float()
         neg_v, neg_a = enc[1][0].float(), enc[1][1].float()

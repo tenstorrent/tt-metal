@@ -20,6 +20,16 @@ def methods(path, cls, names, namespace):
     return {n.name: ns[n.name] for n in selected}
 
 
+def constant(path, name):
+    """Value of the module-level `name = <expression>` in `path`."""
+    tree = ast.parse((ROOT / path).read_text())
+    assigns = (n for n in tree.body if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == name)
+    return eval(ast.unparse(next(assigns).value))
+
+
+KEPT = constant("models/audio_vae/vocoder_ltx.py", "_AUDIO_TRACES_KEPT")
+
+
 class Native:
     bfloat16 = "bf16"
     TILE_LAYOUT = "tile"
@@ -83,7 +93,11 @@ def np_buffer(m, length=32):
 
 def vocoder(m, native):
     names = {"forward_device_BTC", "release_trace"}
-    cls = type("Vocoder", (), methods("models/audio_vae/vocoder_ltx.py", "Vocoder", names, {"ttnn": native}))
+    cls = type(
+        "Vocoder",
+        (),
+        methods("models/audio_vae/vocoder_ltx.py", "Vocoder", names, {"ttnn": native, "_AUDIO_TRACES_KEPT": KEPT}),
+    )
     obj = cls()
     obj.ccl_manager = m
     obj.mesh_device = m.mesh_device
@@ -115,8 +129,29 @@ def vocoder(m, native):
 
 
 def live_trace(v, key="z"):
-    """Mark a captured trace at another key live on `v`: no eager warm may run then."""
-    type(v)._forward_device._tracers_keyed[v] = {key: SimpleNamespace(trace_captured=True)}
+    """Leave a captured trace, at `key`, live on `v`; returns its tracer."""
+    tracer = SimpleNamespace(trace_captured=True)
+    tracer.release_trace = lambda: setattr(tracer, "trace_captured", False)
+    type(v)._forward_device._tracers_keyed.setdefault(v, {})[key] = tracer
+    return tracer
+
+
+def held_vocoder():
+    """A vocoder under the capture hold, as H3's audio decoder sets it: only then are traces kept."""
+    native = Native()
+    v = vocoder(manager(native), native)
+    v.hold_capture_frees = True
+    return v
+
+
+def decode(v, length):
+    """One traced decode of `length`; returns its tracer, captured (a recapture reuses it, like the wrapper)."""
+    v.forward_device_BTC(tensor(length), t_pad=0, traced=True, trace_key=(length,))
+    tracer = type(v)._forward_device._tracers_keyed.get(v, {}).get((length,))
+    if tracer is None:
+        return live_trace(v, (length,))
+    tracer.trace_captured = True
+    return tracer
 
 
 def tensor(length=32, dtype="bf16"):
@@ -136,6 +171,7 @@ class PreparationTest(unittest.TestCase):
             "tqdm": SimpleNamespace(tqdm=lambda x, **kw: x),
             "sys": SimpleNamespace(stderr=None),
             "_TQDM_BAR_FORMAT": "",
+            "cache": SimpleNamespace(warm_stage=lambda build_only, eager, name: eager()),
         }
         cls = type(
             "Pipeline", (), methods("pipelines/minimax_h3/pipeline_minimax_h3.py", "MiniMaxH3Pipeline", names, ns)
@@ -146,10 +182,13 @@ class PreparationTest(unittest.TestCase):
         p.trace_audio = True
         p.use_persistent_ccl_buffers = False
         p.audio_ccl_manager = m
+        p._audio_encoder_kept = False
         p.vae_output_type = "float"
         p.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
         p._warm_denoise_buckets = lambda *args: {}
         p._warm_prompt_encoder = lambda: None
+        p.lowres_default_requests = list
+        p.warm_split_voice = lambda: None
         p._host_log = lambda *args: None
         p._audio_warm_inputs = lambda: [tensor(32), tensor(64)]
         v = vocoder(m, native)
@@ -192,6 +231,7 @@ class PreparationTest(unittest.TestCase):
                     "tqdm": SimpleNamespace(tqdm=lambda x, **kw: x),
                     "sys": SimpleNamespace(stderr=None),
                     "_TQDM_BAR_FORMAT": "",
+                    "cache": SimpleNamespace(warm_stage=lambda build_only, eager, name: eager()),
                 }
                 cls = type(
                     "Pipeline",
@@ -204,11 +244,14 @@ class PreparationTest(unittest.TestCase):
                 p.trace_audio = trace_audio
                 p.use_persistent_ccl_buffers = False
                 p.audio_ccl_manager = m
+                p._audio_encoder_kept = False
                 p.vae_output_type = "yuv420"
                 p.mesh_device = SimpleNamespace(num_program_cache_entries=lambda: 0)
                 p._warm_denoise_buckets = lambda *args: {}
                 p._warm_vae_decode = lambda: self.fail("the VAE canvas warm is skipped")
                 p._warm_prompt_encoder = lambda: None
+                p.lowres_default_requests = list
+                p.warm_split_voice = lambda: None
                 p._host_log = lambda *args: None
                 p._audio_warm_inputs = lambda: [tensor(32), tensor(64)]
                 v = vocoder(m, native)
@@ -251,9 +294,6 @@ class PreparationTest(unittest.TestCase):
         a, b = vocoder(m, native), vocoder(m, native)
         x = tensor()
         a.forward_device_BTC(x, t_pad=0, trace_key="a")
-        # With a trace live no eager warm can run, so a mismatch is rejected rather than re-warmed.
-        live_trace(a)
-        live_trace(b)
         for target, value, pad, key in [
             (b, x, 0, "a"),
             (a, tensor(64), 0, "a"),
@@ -262,11 +302,14 @@ class PreparationTest(unittest.TestCase):
             (a, x, 0, "b"),
         ]:
             with self.subTest(target=target, shape=value.shape, pad=pad, key=key):
-                with self.assertRaisesRegex(RuntimeError, "prepar|warm"):
-                    target.forward_device_BTC(value, t_pad=pad, traced=True, trace_key=key)
+                n = len(target.calls)
+                target.forward_device_BTC(value, t_pad=pad, traced=True, trace_key=key)
+                self.assertEqual(target.calls[n:], [False, True])  # a's record does not fit: its own warm first
+        n = len(a.calls)
         a.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
+        self.assertEqual(a.calls[n:], [True])
 
-    def test_removed_replaced_or_foreign_manager_rejected_before_capture(self):
+    def test_removed_replaced_or_foreign_manager_releases_and_warms_before_capture(self):
         for mutation in ("removed", "replaced", "element", "manager", "mesh"):
             with self.subTest(mutation=mutation):
                 native = Native()
@@ -274,7 +317,7 @@ class PreparationTest(unittest.TestCase):
                 v = vocoder(m, native)
                 x = tensor()
                 v.forward_device_BTC(x, t_pad=0, trace_key="a")
-                live_trace(v)
+                tracer = live_trace(v)
                 if mutation == "mesh":
                     v.mesh_device = object()
                 elif mutation == "manager":
@@ -287,11 +330,9 @@ class PreparationTest(unittest.TestCase):
                         m._ping_pong_buffer_cache[k][0] = object()
                     else:
                         m._ping_pong_buffer_cache[k] = [object(), object()]
-                syncs = native.syncs
-                with self.assertRaisesRegex(RuntimeError, "prepar|warm|buffer"):
-                    v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
-                self.assertEqual(v.calls, [False])
-                self.assertEqual(native.syncs, syncs)
+                v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
+                self.assertFalse(tracer.trace_captured)
+                self.assertEqual(v.calls, [False, False, True])
 
     def test_unwarmed_collective_rejected_without_sync_and_scope_restored(self):
         native = Native()
@@ -355,10 +396,6 @@ class PreparationTest(unittest.TestCase):
         v.forward_device_BTC(x, t_pad=0, trace_key="a")
         v.release_trace()
         self.assertEqual(v._prepared_audio_ccl, {})
-        live_trace(v)
-        with self.assertRaisesRegex(RuntimeError, "prepar|warm"):
-            v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
-        self.assertEqual(v.calls, [False])
 
     def test_traced_decode_after_release_warms_eagerly_before_capture(self):
         # A server guard calls the pipeline's release_traces() and then a traced decode (ltx-server
@@ -395,14 +432,19 @@ class PreparationTest(unittest.TestCase):
         v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
         self.assertEqual(v.calls, [False, True, False, True, True])
 
-    def test_new_shape_with_a_live_trace_is_still_rejected(self):
+    def test_new_shape_with_a_live_trace_releases_then_warms_and_captures(self):
+        # A clip length the warm did not cover arrives while another length's trace is captured.
         native = Native()
         v = vocoder(manager(native), native)
         v.forward_device_BTC(tensor(32), t_pad=0, trace_key=(32,))
-        live_trace(v, (32,))
-        with self.assertRaisesRegex(RuntimeError, "prepar|warm"):
-            v.forward_device_BTC(tensor(64), t_pad=0, traced=True, trace_key=(64,))
-        self.assertEqual(v.calls, [False])
+        tracer = live_trace(v, (32,))
+        v.forward_device_BTC(tensor(64), t_pad=0, traced=True, trace_key=(64,))
+        self.assertFalse(tracer.trace_captured)
+        self.assertEqual(v.calls, [False, False, True])
+        # the release dropped the first length's record too: back at it, it warms and captures again
+        live_trace(v, (64,))
+        v.forward_device_BTC(tensor(32), t_pad=0, traced=True, trace_key=(32,))
+        self.assertEqual(v.calls, [False, False, True, False, True])
 
     def test_eager_warm_compiles_the_replay_input_copy(self):
         # A replay copies its input into the trace's slot (ttnn.copy); the eager warm builds that program first.
@@ -453,9 +495,7 @@ class PreparationTest(unittest.TestCase):
                 x = tensor()
                 v.forward_device_BTC(x, t_pad=0, trace_key="a")
                 v.forward_device_BTC(x, t_pad=0, traced=True, trace_key="a")
-                tracer = SimpleNamespace(trace_captured=True)
-                tracer.release_trace = lambda t=tracer: setattr(t, "trace_captured", False)
-                type(v)._forward_device._tracers_keyed[v] = {"a": tracer}
+                tracer = live_trace(v, "a")
                 v._tpad_mask_cache["mask"] = object()
                 k = next(iter(m._ping_pong_buffer_cache))
                 if mutation == "removed":
@@ -481,6 +521,79 @@ class PreparationTest(unittest.TestCase):
         self.assertEqual(v.calls, [False, True])
         self.assertEqual((len(native.copies), native.syncs), (copies, syncs))
         self.assertEqual(v._prepared_audio_ccl, prepared)
+
+    def test_under_the_hold_a_length_change_keeps_the_earlier_trace(self):
+        v = held_vocoder()
+        first = decode(v, 32)
+        decode(v, 64)
+        self.assertTrue(first.trace_captured)
+        self.assertEqual(v.calls, [False, True, False, True])
+        # back at the first length: its trace replays, with no warm and no capture
+        first.release_trace = lambda: self.fail("the kept trace was released")
+        self.assertIs(decode(v, 32), first)
+        self.assertEqual(v.calls, [False, True, False, True, True])
+
+    def test_under_the_hold_the_cap_releases_the_least_recently_used(self):
+        v = held_vocoder()
+        lengths = [32 * (i + 1) for i in range(KEPT)]
+        tracers = {n: decode(v, n) for n in lengths}
+        self.assertTrue(all(t.trace_captured for t in tracers.values()))
+        decode(v, lengths[0])  # the oldest is used again: the second oldest is the least recently used
+        decode(v, 32 * (KEPT + 1))
+        self.assertEqual([n for n, t in tracers.items() if not t.trace_captured], [lengths[1]])
+        # the released length captures again on its kept record (no warm), in place of the next one
+        calls = len(v.calls)
+        decode(v, lengths[1])
+        self.assertEqual(v.calls[calls:], [True])
+        self.assertEqual([n for n, t in tracers.items() if not t.trace_captured], [lengths[2]])
+
+    def test_a_released_trace_keeps_no_handle(self):
+        # What the cap's release leaves of a tracer: no trace id, no input slot, no output.
+        released = []
+        ns = {
+            "ttnn": SimpleNamespace(release_trace=lambda device, trace_id: released.append(trace_id)),
+            "Tracer": SimpleNamespace(_traces_live={"d": 1}),
+        }
+        t = SimpleNamespace(
+            _trace_ids=("t",),
+            _prepared=True,
+            _args=("slot",),
+            _kwargs={"k": "slot"},
+            _outputs="out",
+            _devices=(SimpleNamespace(id=lambda: "d"),),
+        )
+        methods("utils/tracing.py", "Tracer", {"release_trace"}, ns)["release_trace"](t)
+        self.assertEqual((t._trace_ids, t._args, t._kwargs, t._outputs, released), (None, (), {}, None, ["t"]))
+
+    def test_under_the_hold_a_stale_record_releases_only_its_own_trace(self):
+        v = held_vocoder()
+        own, other = decode(v, 32), decode(v, 64)
+        v._tpad_mask_cache["mask"] = mask = object()
+        cache = v.ccl_manager._ping_pong_buffer_cache
+        cache.pop(next(iter(cache)))  # a buffer of the first length
+        calls = len(v.calls)
+        v.forward_device_BTC(tensor(32), t_pad=0, traced=True, trace_key=(32,))
+        self.assertEqual((own.trace_captured, other.trace_captured), (False, True))
+        self.assertEqual(v._tpad_mask_cache, {"mask": mask})  # the kept trace reads its tail mask
+        self.assertEqual(v.calls[calls:], [False, True])
+
+    def test_under_the_hold_an_untraced_decode_releases_only_its_own_trace(self):
+        # The untraced decode records the length's buffers anew, so the trace that replays the old record goes.
+        v = held_vocoder()
+        own, other = decode(v, 32), decode(v, 64)
+        v.forward_device_BTC(tensor(32), t_pad=0, trace_key=(32,))
+        self.assertEqual((own.trace_captured, other.trace_captured), (False, True))
+        # the next traced decode captures again on the new record, with no second warm
+        calls = len(v.calls)
+        decode(v, 32)
+        self.assertEqual(v.calls[calls:], [True])
+        v.hold_capture_frees = False
+        with self.assertRaisesRegex(RuntimeError, "release"):
+            v.forward_device_BTC(tensor(64), t_pad=0, trace_key=(64,))
+        self.assertTrue(other.trace_captured)
+
+    def test_the_cap_holds_every_length_the_pipeline_warm_captures(self):
+        self.assertGreaterEqual(KEPT, len(constant("pipelines/minimax_h3/policy.py", "MINIMAX_H3_DURATIONS_S")))
 
 
 class LtxUnchangedTest(unittest.TestCase):

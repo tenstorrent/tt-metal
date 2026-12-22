@@ -9,6 +9,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import secrets
 import shutil
 import time
@@ -59,6 +60,21 @@ def config_id(parallel_config):
         if v is not None:
             config_id += f"{''.join([w[0].upper() for w in n.split('_')])}{v.factor}_{v.mesh_axis}_"
     return config_id
+
+
+def checkpoint_id(*paths: Path) -> str:
+    """Names the content of a checkpoint's weights files for the conversion cache: per file, the Hugging Face blob hash
+    it resolves to, else the resolved file's path, size and modification time."""
+
+    def file_id(path: Path) -> str:
+        real = Path(os.path.realpath(path))
+        if re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", real.name):
+            return real.name[:16]
+        stat = real.stat()
+        return hashlib.sha256(f"{real}:{stat.st_size}:{stat.st_mtime_ns}".encode()).hexdigest()[:16]
+
+    ids = [file_id(path) for path in paths]
+    return ids[0] if len(ids) == 1 else hashlib.sha256(":".join(ids).encode()).hexdigest()[:16]
 
 
 def cache_dir_is_set() -> bool:
@@ -195,14 +211,66 @@ def set_program_build_only(enabled: bool) -> bool:
     return bool(setter(enabled)) if setter is not None else False
 
 
+# True while a program_build_only(True) body runs (the innermost one wins), for host code that must not wait
+# on the device there: build-only enqueues nothing, so a wait would test nothing.
+_build_only_active = False
+
+
+def program_build_only_active() -> bool:
+    """True inside a ``program_build_only(True)`` body that no ``program_build_only(False)`` lifted."""
+    return _build_only_active
+
+
+def device_dispatch_off() -> bool:
+    """True when ops enqueue nothing real: a kernel capture-only pass, a build-only or a compile-only warm."""
+    return _kernel_capture_only() or _runtime_capture_only or _build_only_active or _compile_only_active
+
+
 @contextmanager
 def program_build_only(enabled: bool = True):
     """Run the body with build-only on (or off) and restore the previous mode, so it nests."""
+    global _build_only_active
     previous = set_program_build_only(enabled)
+    was_active, _build_only_active = _build_only_active, enabled
     try:
         yield
     finally:
         set_program_build_only(previous)
+        _build_only_active = was_active
+
+
+def compile_only_supported() -> bool:
+    """True when the runtime has compile-only mode (tt-metal's SetProgramCompileOnly)."""
+    return hasattr(ttnn._ttnn.device, "set_program_compile_only")
+
+
+def set_program_compile_only(enabled: bool) -> bool:
+    """Set tt-metal's compile-only mode and return the previous value (False if the runtime lacks it).
+
+    Compile-only: a program-cache miss creates, compiles and caches the program but neither allocates nor
+    uploads its binaries and enqueues nothing; the program's first real enqueue uploads them. It leaves
+    device memory alone, so unlike build-only it is safe while other traces stay live. Every output is
+    undefined. Ignored by the runtime while a trace is being captured.
+    """
+    setter = getattr(ttnn._ttnn.device, "set_program_compile_only", None)
+    return bool(setter(enabled)) if setter is not None else False
+
+
+# True while a program_compile_only(True) body runs (the innermost one wins); see device_dispatch_off().
+_compile_only_active = False
+
+
+@contextmanager
+def program_compile_only(enabled: bool = True):
+    """Run the body with compile-only on (or off) and restore the previous mode, so it nests."""
+    global _compile_only_active
+    previous = set_program_compile_only(enabled)
+    was_active, _compile_only_active = _compile_only_active, enabled
+    try:
+        yield
+    finally:
+        set_program_compile_only(previous)
+        _compile_only_active = was_active
 
 
 def warm_stage(build_only_fn, eager_fn, *, name: str = "stage"):
@@ -240,8 +308,9 @@ def _dispatch_during_capture(fn):
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
         if not _runtime_capture_only:
-            # Build-only programs hold real binaries, so a weight load only needs the mode lifted.
-            with program_build_only(False):
+            # Build-only programs hold real binaries, so a weight load only needs the mode lifted;
+            # compile-only (warm_kernels) is lifted too, so the load's own programs really run.
+            with program_build_only(False), program_compile_only(False):
                 return fn(*args, **kwargs)
         logger.info("kernel capture-only pass: loading weights with dispatch on")
         set_kernel_capture_only(False)

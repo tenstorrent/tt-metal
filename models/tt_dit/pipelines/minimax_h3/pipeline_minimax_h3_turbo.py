@@ -5,7 +5,7 @@
 
 The adapter is a plain low-rank delta over the attention and feed-forward weights, so the generation
 path is the base pipeline's: same packing, schedulers, VAE and audio decode. What changes is the
-transformer's weights, the step count the caller asks for, and for the 768p files the video shift.
+transformer's weights, the step count the caller asks for, and for some files the video shift.
 Those three travel together here rather than as switches on the base class.
 
 The adapter is merged on host in float32 and rounded to bfloat16 stochastically: its deltas are mostly
@@ -13,8 +13,8 @@ below half a bfloat16 ulp of the weights, so a round-to-nearest merge would drop
 
 A Turbo file publishes no sampling contract in its header. The caller supplies the step count, and
 `num_inference_steps` counts sigma grid points, so a 4-forward adapter runs at 5 and an 8-forward one
-at 9. The model card's shift for the file goes in `video_shift`; the 768p variants were distilled at
-6 against the checkpoint's 12, and a wrong shift is a valid schedule over the wrong grid.
+at 9. `video_shift` defaults to the file's (`weights_minimax_h3.ADAPTER_VIDEO_SHIFTS`: 6 for the files listed
+there against the checkpoint's 12): a wrong shift is a valid schedule over the wrong grid.
 
 A HyperFlow file does publish a contract (see `hyperflow_minimax_h3`): its own sigma grid, and
 interval `(t, r)` conditioning through a second, adapted time embedder. The step count then comes
@@ -36,11 +36,12 @@ from safetensors import safe_open
 
 import ttnn
 
-from ...experimental.lora.h3_adapter_loader import h3_host_deltas, iter_h3_host_deltas
+from ...experimental.lora.h3_adapter_loader import h3_host_deltas, iter_h3_dense_edits, iter_h3_host_deltas
 from ...models.transformers.minimax_h3.transformer_minimax_h3 import MiniMaxH3TimestepEmbedding, MiniMaxH3TwoTime
 from .hyperflow_minimax_h3 import MiniMaxH3HyperFlow
 from .pipeline_minimax_h3 import AUDIO_SHIFT, VIDEO_SHIFT, MiniMaxH3Pipeline
-from .scheduler import MiniMaxH3Scheduler
+from .policy import SOL_PRESET_TASK
+from .scheduler import MiniMaxH3Scheduler, shift_sigmas
 from .weights_minimax_h3 import LORA_PATH_ENV, resolve_adapter_settings
 
 #: Forward counts the published adapters were distilled for; `num_inference_steps` is one more.
@@ -49,6 +50,32 @@ TURBO_NUM_FORWARDS = (4, 8)
 #: A HyperFlow file's float32 targets: the base time embedder and the endpoint copy it adds.
 HYPERFLOW_HOST_PREFIXES = ("time_embedder.", "endpoint_time_embedder.")
 _TIME_EMBEDDER_KEYS = ("linear_1.weight", "linear_1.bias", "linear_2.weight", "linear_2.bias")
+
+#: The LightX2V 4-step adapters, by file stem: the `policy.SOL_PRESETS` entry of each.
+LIGHTX2V_SOL_PRESETS = {
+    "minimax_h3_fl2v_turbo_4step_v1.3_768p_bf16": "lightx2v",
+    "minimax_h3_ref2v_turbo_4step_v1.0_768p_bf16": "lightx2v-ref",
+}
+
+
+def bundle_base_timesteps(lora_path: Path) -> tuple[int, ...] | None:
+    """The trained rungs of a FastVideo FastH3 bundle (`<root>/<variant>/adapter_model.safetensors` with the
+    bundle's `adapter_manifest.json` at `<root>`), or None for any other adapter."""
+    manifest = lora_path.parent.parent / "adapter_manifest.json"
+    if not manifest.is_file():
+        return None
+    bundle = json.loads(manifest.read_text())
+    variant = f"{lora_path.parent.name}/{lora_path.name}"
+    if bundle.get("schema_version") != "fasth3-lora-bundle-v1" or all(
+        entry["adapter_path"] != variant for entry in bundle["variants"]
+    ):
+        return None
+    return tuple(int(step) for step in bundle["sampling"]["base_timesteps"])
+
+
+def bundle_sigmas(base_timesteps: tuple[int, ...], shift: float) -> torch.Tensor:
+    """FastVideo's DMD grid: the rungs over 1000 plus the terminal 0, pushed through one modality's shift."""
+    return shift_sigmas(torch.tensor([*base_timesteps, 0], dtype=torch.float32) / 1000, shift)
 
 
 def _round_bf16_stochastic(tensor: torch.Tensor, generator: torch.Generator) -> torch.Tensor:
@@ -69,7 +96,8 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
     """`MiniMaxH3Pipeline` whose transformer carries a lightx2v Turbo adapter.
 
     `lora_strength` multiplies the adapter's own `alpha / rank`, which the loader reads from the file;
-    1.0 runs the adapter as trained.
+    1.0 runs the adapter as trained. A FastVideo FastH3 bundle adapter takes its step grid from the bundle's
+    `adapter_manifest.json`.
     """
 
     def __init__(
@@ -79,24 +107,27 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         lora_strength: float = 1.0,
         **kwargs,
     ) -> None:
-        self.lora_path: Path = resolve_adapter_settings(
+        settings = resolve_adapter_settings(
             lora_path=lora_path,
             lora_strength=lora_strength,
+            video_shift=kwargs.get("video_shift"),
+            audio_shift=kwargs.get("audio_shift"),
             default_video_shift=VIDEO_SHIFT,
             default_audio_shift=AUDIO_SHIFT,
-        ).lora_path
+        )
+        self.lora_path: Path = settings.lora_path
         self.lora_strength = float(lora_strength)
         self._lora_digest = _file_digest(self.lora_path)
-        # Stays None when the transformer loads from the weight cache, which skips `_read_safetensors`.
+        # Stay None when the transformer loads from the weight cache, which skips `_read_transformer_state`.
         self.merged_targets: int | None = None
+        self.merged_dense: int | None = None
+        self.merged_sets: int | None = None
         self._time_embedder_states: dict[str, dict[str, torch.Tensor]] | None = None
         with safe_open(str(self.lora_path), framework="pt", device="cpu") as handle:
             metadata = handle.metadata()
-        video_shift, audio_shift = kwargs.get("video_shift"), kwargs.get("audio_shift")
+        kwargs["video_shift"], kwargs["audio_shift"] = settings.video_shift, settings.audio_shift
         self.hyperflow = MiniMaxH3HyperFlow.from_adapter_metadata(
-            metadata,
-            video_shift=VIDEO_SHIFT if video_shift is None else float(video_shift),
-            audio_shift=AUDIO_SHIFT if audio_shift is None else float(audio_shift),
+            metadata, video_shift=settings.video_shift, audio_shift=settings.audio_shift
         )
         super().__init__(**kwargs)
 
@@ -137,47 +168,89 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             **kwargs,
         )
 
+    @property
+    def base_timesteps(self) -> tuple[int, ...] | None:
+        # Read from `lora_path` on each use: serving swaps the adapter on a live pipeline without `__init__`.
+        return bundle_base_timesteps(self.lora_path)
+
     def __call__(self, prompt: str, *, num_inference_steps: int | None = None, **kwargs):
-        """`num_inference_steps=None` takes a HyperFlow adapter's own grid; a plain Turbo adapter
-        publishes none, so it keeps the base pipeline's default."""
+        """`num_inference_steps=None` takes a HyperFlow adapter's or a FastH3 bundle's own grid; a plain
+        Turbo adapter publishes none, so it keeps the base pipeline's default."""
         if num_inference_steps is None and self.hyperflow is not None:
             num_inference_steps = self.hyperflow.num_grid_points
+        elif num_inference_steps is None and (rungs := self.base_timesteps) is not None:
+            num_inference_steps = len(rungs) + 1
         if num_inference_steps is not None:
             kwargs["num_inference_steps"] = num_inference_steps
         return super().__call__(prompt, **kwargs)
 
     def _dit_weight_mode(self) -> str:
-        return f"{super()._dit_weight_mode()}_{self.lora_path.stem}_{self._lora_digest[:12]}_x{self.lora_strength!r}"
+        mode = f"{super()._dit_weight_mode()}_{self.lora_path.stem}_{self._lora_digest[:12]}_x{self.lora_strength!r}"
+        # Apart from the caches written before the adapter was merged onto a single file: those hold the file alone.
+        return mode if self.transformer_file is None else f"{mode}_merged"
 
-    def _read_safetensors(self, subfolder: str) -> dict[str, torch.Tensor]:
-        state = super()._read_safetensors(subfolder)
-        if subfolder != self.transformer_subfolder:
-            return state
+    def _lowres_weights(self) -> str | None:
+        # The adapter as its clips were judged: at its own strength, over the plain weights.
+        return self._lora_digest if self.lora_strength == 1.0 and self.transformer_file is None else None
+
+    def _read_transformer_state(self) -> dict[str, torch.Tensor]:
+        state = super()._read_transformer_state()
         host_prefixes = HYPERFLOW_HOST_PREFIXES if self.hyperflow is not None else ()
         generator = torch.Generator().manual_seed(0)
         merged = 0
         for key, delta in iter_h3_host_deltas(str(self.lora_path), ("",), scale=self.lora_strength):
             if key.startswith(host_prefixes):
                 continue
-            weight = state.get(key)
-            if weight is None:
-                raise KeyError(f"turbo adapter target {key} is not in the {self.transformer_subfolder} checkpoint")
-            if weight.shape != delta.shape:
-                raise ValueError(f"turbo adapter target {key}: delta {tuple(delta.shape)} != {tuple(weight.shape)}")
-            if weight.dtype == torch.bfloat16:
-                state[key] = _round_bf16_stochastic(weight.float() + delta, generator)
-            else:
-                state[key] = weight + delta.to(weight.dtype)
+            self._add_delta(state, key, delta, generator)
             merged += 1
         if merged == 0:
             raise RuntimeError(f"turbo adapter {self.lora_path} has no LoRA targets to merge")
-        self.merged_targets = merged
-        logger.info(f"turbo adapter {self.lora_path.name}: merged {merged} targets, strength {self.lora_strength:g}")
+
+        # Dense edits follow the LoRA delta (the FastVideo rule) and ignore `lora_strength`.
+        dense = sets = skipped = 0
+        for key, kind, tensor in iter_h3_dense_edits(str(self.lora_path), ("",)):
+            if kind == "add":
+                self._add_delta(state, key, tensor.float(), generator)
+                dense += 1
+                continue
+            # Sets are VSA gates, which the checkpoint lacks; without `vsa_config` nothing consumes them.
+            if self.vsa_config is None:
+                skipped += 1
+                continue
+            state[key] = tensor
+            sets += 1
+
+        self.merged_targets, self.merged_dense, self.merged_sets = merged, dense, sets
+        logger.info(
+            f"turbo adapter {self.lora_path.name}: merged {merged} targets, strength {self.lora_strength:g}; "
+            f"{dense} dense adds, {sets} sets, {skipped} sets skipped without vsa_config"
+        )
         return state
 
+    def _add_delta(
+        self, state: dict[str, torch.Tensor], key: str, delta: torch.Tensor, generator: torch.Generator
+    ) -> None:
+        weight = state.get(key)
+        if weight is None:
+            source = self.transformer_file or self.transformer_subfolder
+            raise KeyError(f"turbo adapter target {key} is not in the {source} checkpoint")
+        if weight.shape != delta.shape:
+            raise ValueError(f"turbo adapter target {key}: delta {tuple(delta.shape)} != {tuple(weight.shape)}")
+        if weight.dtype == torch.bfloat16:
+            state[key] = _round_bf16_stochastic(weight.float() + delta, generator)
+        else:
+            state[key] = weight + delta.to(weight.dtype)
+
     def _prepare_transformer(self):
-        transformer = super()._prepare_transformer()
         contract = self.hyperflow
+        if contract is not None and self.transformer_file is not None:
+            # Refused before the weights load. Both time embedders are fused onto the folder's, and a pruned file
+            # has a table in their place.
+            raise ValueError(
+                f"hyperflow adapter {self.lora_path.name} cannot run on the single transformer file "
+                f"{self.transformer_file}: it needs a checkpoint folder with a time embedder"
+            )
+        transformer = super()._prepare_transformer()
         if contract is None:
             return transformer
         if self._time_embedder_states is None:
@@ -222,28 +295,23 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
             states[prefix.rstrip(".")] = state
         return states
 
-    def _read_checkpoint_tensors(self, keys: list[str]) -> dict[str, torch.Tensor]:
-        """A few named tensors from the transformer partition, without reading the other 62 GB."""
-        directory = self.weights_dir / self.transformer_subfolder
-        index = directory / "diffusion_pytorch_model.safetensors.index.json"
-        if index.is_file():
-            weight_map = json.loads(index.read_text())["weight_map"]
-            shards = {key: directory / weight_map[key] for key in keys}
-        else:
-            shards = {key: directory / "diffusion_pytorch_model.safetensors" for key in keys}
-        tensors = {}
-        for key, shard in shards.items():
-            with safe_open(str(shard), framework="pt", device="cpu") as handle:
-                tensors[key] = handle.get_tensor(key)
-        return tensors
-
     def _build_schedulers(self, num_inference_steps: int) -> tuple[MiniMaxH3Scheduler, MiniMaxH3Scheduler]:
         contract = self.hyperflow
-        if contract is None or self._warming:
+        rungs = self.base_timesteps if contract is None else None
+        if (contract is None and rungs is None) or self._warming:
             return super()._build_schedulers(num_inference_steps)
-        contract.assert_forwards(num_inference_steps)
         scheduler = MiniMaxH3Scheduler(shift=self.video_shift)
         audio_scheduler = MiniMaxH3Scheduler(shift=self.audio_shift)
+        if contract is None:
+            if num_inference_steps != len(rungs) + 1:
+                raise ValueError(
+                    f"this FastH3 bundle runs {len(rungs)} forwards "
+                    f"(num_inference_steps {len(rungs) + 1}), got {num_inference_steps}"
+                )
+            scheduler.set_timesteps(sigmas=bundle_sigmas(rungs, self.video_shift))
+            audio_scheduler.set_timesteps(sigmas=bundle_sigmas(rungs, self.audio_shift))
+            return scheduler, audio_scheduler
+        contract.assert_forwards(num_inference_steps)
         scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.video_shift))
         audio_scheduler.set_timesteps(sigmas=contract.modality_sigmas(self.audio_shift))
         return scheduler, audio_scheduler
@@ -254,6 +322,11 @@ class MiniMaxH3TurboPipeline(MiniMaxH3Pipeline):
         if self.hyperflow is None:
             return None
         return self.hyperflow.endpoints(scheduler.sigmas), self.hyperflow.endpoints(audio_scheduler.sigmas)
+
+    def _sol_preset(self) -> str | None:
+        preset = "hyperflow" if self.hyperflow is not None else LIGHTX2V_SOL_PRESETS.get(self.lora_path.stem)
+        # An adapter's preset is unmeasured on any task but its own, by `H3_SOL_ATTN=1` too.
+        return preset if SOL_PRESET_TASK.get(preset, "t2va") == self.task else None
 
 
 __all__ = ["HYPERFLOW_HOST_PREFIXES", "TURBO_NUM_FORWARDS", "MiniMaxH3TurboPipeline"]

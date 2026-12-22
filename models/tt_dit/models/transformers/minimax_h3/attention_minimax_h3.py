@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import math
+import os
+from collections.abc import Collection
 
 import torch
 
@@ -16,6 +18,7 @@ from ....layers.module import Module
 from ....layers.normalization import DistributedRMSNorm
 from ....parallel.config import DiTParallelConfig
 from ....parallel.manager import CCLManager
+from ....pipelines.minimax_h3.vsa_geometry import VSA_TILE_TOKENS
 from ....utils.device_constants import BLACKHOLE_COMPUTE_GRID, WORMHOLE_COMPUTE_GRID, compute_grid_key
 from ....utils.mochi import get_rot_transformation_mat
 from ....utils.substate import pop_substate, rename_substate
@@ -23,7 +26,8 @@ from ....utils.tensor import bf16_tensor, math_fidelity_from_env
 from .agmm_config import AgmmMode, agmm_kwargs, agmm_pins
 from .length_classes import LENGTH_CLASSES, length_class
 from .sol_prepass import BLOCK as SOL_BLOCK
-from .sol_prepass import SolGeometry, SolPrepass
+from .sol_prepass import SolGeometry, SolPrepass, SolRouteConstants
+from .vsa_prepass import MiniMaxH3VSAConfig, VSAPrepass
 
 # Ring SDPA chunk pair of the dynamic-length path per device compute grid and length class, one program each.
 # Blackhole 4x8, measured per block: (320, 384) is 5 % faster at 4736 rows/device, (256, 512) 5 % faster at 13664.
@@ -37,6 +41,36 @@ DYNAMIC_RING_SDPA_CHUNKS: dict[tuple[int, int], dict[str, tuple[int, int]]] = {
     BLACKHOLE_COMPUTE_GRID: {"short": (320, 384), "long": (256, 512)},
     WORMHOLE_COMPUTE_GRID: {"short": (256, 512), "long": (256, 512)},
 }
+
+# Ring SDPA chunk pair at the per-device rows of a block-table floor rung (only Flash has such rungs), where the
+# length-keyed rule's pair deals the Q chunks unevenly to the SDPA cores. 14208 is Flash's 15 s first + last rung
+# (113664 tokens on a 4x8 Blackhole mesh): at Q 256 a head has 56 chunks, so of the 110 cores 14 take 8 chunks and
+# 96 take 7 and then wait for them; at Q 192 a head has 74, a core 10 or 9, and the busiest core 60 tile rows against
+# 64. The pair moves the chunk edges, so the clip's bytes change: add a rung only with its picture rows measured.
+# Read only with `dynamic_length` off (its pair is fixed at construction); FLOOR_RUNG_SDPA_CHUNKS_FLAG=0 turns the
+# table off, and so does the pipeline's TABLE_FLOOR_FLAG=0, which leaves no floor rungs.
+FLOOR_RUNG_SDPA_CHUNKS = {14208: (192, 512)}
+FLOOR_RUNG_SDPA_CHUNKS_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_CHUNKS"
+
+# Ring SDPA chunk pair and extra worker cores at such a rung, read before the table above. At 14208 rows Q 256 has
+# 784 chunks = 7 x 112, so with two more cores each of 112 takes 7 chunks, 56 tile rows. The two are the last of the
+# CCL column, free because the all-gather takes 2 x num_links cores from its top. The chunk edges are those of the
+# length-keyed (256, 512) pair.
+FLOOR_RUNG_SDPA_EXTRA_CORES = {14208: (256, 512, 2)}
+FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG = "MINIMAX_H3_FLOOR_RUNG_SDPA_EXTRA_CORES"
+
+# The sparse op's smallest K piece. The piece grows with the rung so a shard never holds more than the 64 pieces the
+# op tracks.
+VSA_K_CHUNK = 256
+
+
+# Mode `full` of C2S turns this into a list: every call that runs in Python (untraced, or a trace's capture) appends
+# the name of the spatial self-attention it dispatched to. None: nothing is recorded.
+dispatch_record: list[str] | None = None
+
+
+def vsa_k_chunk_size(rows_per_device: int) -> int:
+    return max(VSA_K_CHUNK, math.ceil(math.ceil(rows_per_device / 64) / VSA_TILE_TOKENS) * VSA_TILE_TOKENS)
 
 
 def rope_channel_permutation(head_dim: int, rotary_dim: int) -> torch.Tensor:
@@ -125,12 +159,20 @@ class MiniMaxH3Attention(Module):
         dynamic_length: bool = False,
         norm_row_capacity: int | None = None,
         agmm_mode: AgmmMode | str | None = None,
+        agmm_table_floor_rows: Collection[int] = (),
+        agmm_balanced_rows: Collection[int] = (),
         sdpa_matmul_fidelity: ttnn.MathFidelity | None = None,
+        qkv_matmul_fidelity: ttnn.MathFidelity | None = None,
+        vsa_config: MiniMaxH3VSAConfig | None = None,
     ) -> None:
         """`dynamic_length` freezes every length-keyed choice at construction (one program per op for every
         length); `norm_row_capacity` (per-device rows) sizes the fused QK norms' program on that path, and
-        `agmm_mode` picks its all-gather matmul pins (`resolve_agmm_mode`)."""
+        `agmm_mode` picks the all-gather matmul pins (`resolve_agmm_mode`), read with the block table's floor at the
+        per-device `agmm_table_floor_rows` and BALANCED's at the `agmm_balanced_rows` (`agmm_pins`).
+        `qkv_matmul_fidelity` is the to_qkv matmul's (None: HiFi2)."""
         super().__init__()
+        self.agmm_table_floor_rows = agmm_table_floor_rows
+        self.balanced_rows_pins = True  # the transformer's `set_balanced_rows_pins`
 
         self.kv_gather_capacity = kv_gather_capacity
         self.use_persistent_ccl_buffers = use_persistent_ccl_buffers
@@ -206,6 +248,24 @@ class MiniMaxH3Attention(Module):
         self.norm_k = DistributedRMSNorm(**qk_norm_kwargs)
         self.rope_trans_mat = bf16_tensor(get_rot_transformation_mat(), device=mesh_device)
 
+        # VSA (video sparse attention): selected when a config is given and a geometry-bound pre-pass is set
+        # (`set_vsa_prepass`). The sequence must then be in that geometry's tile order.
+        self.vsa_config = vsa_config
+        self.vsa_prepass: VSAPrepass | None = None
+        # C2S's late local attention: a fixed block mask and the block counts for the sparse op; None is off.
+        self.local_routing: dict | None = None
+        if vsa_config is not None:
+            # Column fracturing hands device d heads [d*n_local, (d+1)*n_local), the heads of its V shard.
+            self.to_gate_compress = ColParallelLinear(
+                hidden_size,
+                self.inner_dim,
+                bias=False,
+                mesh_device=mesh_device,
+                mesh_axis=self.tp_mesh_axis,
+                fsdp_mesh_axis=fsdp_mesh_axis,
+                ccl_manager=ccl_manager,
+            )
+
         # all_gather_minimal_matmul_async folds the TP all-gather into the matmul. Ring only: on a
         # line topology WanAttention measured the unfused path faster, so match that condition.
         self.use_fused_agmm = ccl_manager.topology == ttnn.Topology.Ring and tp_factor > 1
@@ -216,12 +276,13 @@ class MiniMaxH3Attention(Module):
         full_grid = mesh_device.compute_with_storage_grid_size()
         self.full_grid = full_grid
         self.sdpa_worker_grid = (full_grid.x - 1, full_grid.y)  # reserve last column for CCL
-        self._sdpa_program_configs: dict[tuple[int, bool, bool], ttnn.SDPAProgramConfig] = {}
+        self._sdpa_program_configs: dict[tuple, ttnn.SDPAProgramConfig] = {}
         # QK^T and softmax @ V fidelity: the env flag, else the caller's `sdpa_matmul_fidelity` (None keeps the
         # op's HiFi2). Only the ring joint SDPA path honours it: the exp ring path does not pass it.
         self.sdpa_matmul_fidelity = math_fidelity_from_env("MINIMAX_H3_SDPA_MM_FIDELITY", sdpa_matmul_fidelity)
+        # A forward can run at another fidelity (`set_sdpa_matmul_fidelity`); None is the value above.
+        self._sdpa_step_fidelity: ttnn.MathFidelity | None = None
 
-        # Dynamic-length pins per length class, resolved once: no table scan and no orientation flip per call.
         self.mm_compute_kernel_config = ttnn.init_device_compute_kernel_config(
             mesh_device.arch(),
             math_fidelity=ttnn.MathFidelity.HiFi2,
@@ -229,15 +290,32 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=True,
             packer_l1_acc=True,
         )
+        # The to_qkv matmul's own config, so the caller can lower its fidelity alone.
+        self.qkv_compute_kernel_config = ttnn.init_device_compute_kernel_config(
+            mesh_device.arch(),
+            math_fidelity=ttnn.MathFidelity.HiFi2 if qkv_matmul_fidelity is None else qkv_matmul_fidelity,
+            math_approx_mode=True,
+            fp32_dest_acc_en=True,
+            packer_l1_acc=True,
+        )
+        # Pins per length class, resolved once: no table scan and no orientation flip per call. The bucketed path
+        # has them only where the mode pins it too (`agmm_pins`), and never for a replicated sequence (the token
+        # refiner): those pins are swept at the DiT blocks' row counts.
         self._qkv_pins = self._out_pins = self._ring_sdpa_configs = None
-        if dynamic_length and self.use_fused_agmm:
+        if self.use_fused_agmm and (dynamic_length or is_sequence_parallel):
             pin_kwargs = dict(
                 full_grid=full_grid,
                 num_links=ccl_manager.num_links,
                 compute_kernel_config=self.mm_compute_kernel_config,
                 mode=agmm_mode,
+                dynamic_length=dynamic_length,
+                balanced_rows=agmm_balanced_rows,
             )
-            self._qkv_pins = agmm_pins(hidden_size, 3 * self.inner_dim // tp_factor, **pin_kwargs)
+            self._qkv_pins = agmm_pins(
+                hidden_size,
+                3 * self.inner_dim // tp_factor,
+                **pin_kwargs | {"compute_kernel_config": self.qkv_compute_kernel_config},
+            )
             self._out_pins = agmm_pins(self.inner_dim, hidden_size // tp_factor, **pin_kwargs)
         if dynamic_length and self.use_ring:
             grid = compute_grid_key(full_grid)
@@ -282,10 +360,13 @@ class MiniMaxH3Attention(Module):
             fp32_dest_acc_en=False,
         )
 
-        # Sol-Attn (block-sparse ring attention, opt-in per request through `set_sol_request`). The pre-pass is kept
-        # in a plain dict, not as a child Module, so the weight cache and state dict never see it.
+        # Sol-Attn (block-sparse ring attention, opt-in per request through `set_sol_request`). The pre-passes (one
+        # per padded length, keyed by rows per device) are kept in a plain dict, not as child Modules, so the weight
+        # cache and state dict never see them.
         self.sdpa_scale = 1.0 / math.sqrt(head_dim)
-        self._sol: dict = {"prepass": None, "request": None}
+        # `dense_step` keeps one denoise step on the dense ring op while the request stays armed (the schedule's
+        # leading dense steps); the transformer sets it per step and keys its traces by it.
+        self._sol: dict = {"prepass": {}, "on": False, "dense_step": False, "pooled": True}
         self._sol_program_config = ttnn.SDPAProgramConfig(
             compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
             q_chunk_size=SOL_BLOCK,
@@ -294,53 +375,68 @@ class MiniMaxH3Attention(Module):
             matmul_math_fidelity=self.sdpa_matmul_fidelity,
         )
 
-    def set_sol_request(self, request: tuple[int, int, int] | None, *, tau: float = 1.0) -> None:
+    def set_sol_request(
+        self,
+        request: tuple[int, int, int] | None,
+        *,
+        tau: float = 1.0,
+        constants: SolRouteConstants | None,
+        pooled: bool = True,
+    ) -> None:
         """Route this request's ring attention through Sol-Attn, or (None) through the dense ring op.
 
         `request` is (rows per device, logical_n, sink_tokens): the padded per-device length the forward will see,
         the logical packed length and the length of the always-dense prefix (text and audio rows in front of the
-        video). The pre-pass constants are uploaded here, outside any trace; a captured trace stays valid only while
-        the request and tau stay the same, so the caller releases its traces when either changes.
+        video). `constants` is the transformer's shared set for that padded length, already set to the request (None
+        with no request). Each padded length keeps its pre-pass, and the packed length reaches the programs as data,
+        so a captured trace stays valid across requests; only a new tau rebuilds the pre-passes, and the caller
+        releases its traces for that. `pooled=False` runs the kept blocks only, without the pooled K/V correction
+        (another program of the sparse op: the caller releases its traces for that too).
         """
         if request is None or not self.use_ring or self.dynamic_length:
-            self._sol["request"] = None
+            self._sol["on"] = False
             return
-        rows, logical_n, sink_tokens = request
-        prepass = self._sol["prepass"]
-        if prepass is None or prepass.tau != float(tau):
-            if prepass is not None:
+        rows, logical_n, _ = request
+        held = self._sol["prepass"]
+        if any(prepass.tau != float(tau) for prepass in held.values()):
+            for prepass in held.values():
                 prepass._release_state()
-            prepass = SolPrepass(
+            held.clear()
+        if rows not in held:
+            held[rows] = SolPrepass(
                 mesh_device=self.mesh_device,
                 ccl_manager=self.ccl_manager,
                 sp_axis=self.sp_mesh_axis,
                 tau=tau,
             )
-            self._sol["prepass"] = prepass
         geo = SolGeometry(shards=self.parallel_config.sequence_parallel.factor, rows=rows, logical_n=logical_n)
-        prepass.prepare(geo, sink_tokens, self.sdpa_scale)
-        prepass.reset_mask_reuse()
-        self._sol["request"] = (rows, logical_n)
+        held[rows].prepare(geo, self.sdpa_scale, constants)
+        self._sol["pooled"] = pooled
+        self._sol["on"] = True
 
-    def _sol_attention(self, q_BHNE: ttnn.Tensor, k_BHNE: ttnn.Tensor, v_BHNE: ttnn.Tensor) -> ttnn.Tensor:
+    def _sol_attention(
+        self, q_BHNE: ttnn.Tensor, k_BHNE: ttnn.Tensor, v_BHNE: ttnn.Tensor, prepass: SolPrepass, logical_n: ttnn.Tensor
+    ) -> ttnn.Tensor:
         """Sol-Attn: the routing pre-pass picks the exact (Q block, K block) pairs, the sparse ring op computes them
-        and folds the rest in through the pooled K/V correction."""
-        _rows, logical_n = self._sol["request"]
-        routed = self._sol["prepass"](q_BHNE, k_BHNE, v_BHNE, scale=self.sdpa_scale)
+        and folds the rest in through the pooled K/V correction (not with `pooled` off: the pre-pass returns the
+        mask alone and the op normalizes over the kept blocks). The op reads the packed length from `logical_n` on
+        device; its integer argument is only the bound it checks, the padded length."""
+        routed = prepass(q_BHNE, k_BHNE, v_BHNE, scale=self.sdpa_scale, pooled=self._sol["pooled"])
         out = ttnn.transformer.sparse_ring_sdpa(
             q_BHNE,
             k_BHNE,
             v_BHNE,
             routed["block_mask"],
-            routed["pooled_k"],
-            routed["pooled_v"],
+            routed.get("pooled_k"),
+            routed.get("pooled_v"),
             persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
                 k_BHNE.shape, 2, self.sp_mesh_axis, dtype=k_BHNE.dtype, capacity=self.kv_gather_capacity
             ),
             persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
                 v_BHNE.shape, 2, self.sp_mesh_axis, dtype=v_BHNE.dtype, capacity=self.kv_gather_capacity
             ),
-            logical_n=logical_n,
+            logical_n=q_BHNE.shape[2] * self.parallel_config.sequence_parallel.factor,
+            logical_n_tensor=logical_n,
             program_config=self._sol_program_config,
             scale=self.sdpa_scale,
             compute_kernel_config=self.sdpa_compute_kernel_config,
@@ -355,14 +451,19 @@ class MiniMaxH3Attention(Module):
             use_column_major_ccl=True,
             block_size=SOL_BLOCK,
         )
-        for name in ("block_mask", "pooled_k", "pooled_v"):
-            ttnn.deallocate(routed[name])
+        for tensor in routed.values():
+            ttnn.deallocate(tensor)
         return out
 
     # ------------------------------------------------------------------ weights
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         rename_substate(state, "to_out.0", "to_out")
+
+        if self.vsa_config is not None:
+            if "to_gate_compress.weight" not in state:
+                # The base H3 checkpoint carries no gate; a zero gate makes the coarse branch contribute nothing.
+                state["to_gate_compress.weight"] = torch.zeros(self.inner_dim, self.hidden_size)
 
         def _interleave_heads(tensors: list[torch.Tensor]) -> torch.Tensor:
             """Reorder [out, in] weights so TP column-fracturing gives each device matching heads.
@@ -434,10 +535,23 @@ class MiniMaxH3Attention(Module):
 
         `windowed` caps k at 256 so the on-device mask CB fits in L1.
         """
-        key = (seq_local, ring, windowed)
+        fidelity = None
+        if ring:
+            fidelity = self.sdpa_matmul_fidelity if self._sdpa_step_fidelity is None else self._sdpa_step_fidelity
+        key = (seq_local, ring, windowed, fidelity)
         if key not in self._sdpa_program_configs:
             tile = ttnn.TILE_SIZE
             measured = self.measured_sdpa_chunk_sizes.get(seq_local)
+            extra_cores = None
+            if seq_local in self.agmm_table_floor_rows and os.environ.get(FLOOR_RUNG_SDPA_CHUNKS_FLAG) != "0":
+                measured = FLOOR_RUNG_SDPA_CHUNKS.get(seq_local, measured)
+                extra = FLOOR_RUNG_SDPA_EXTRA_CORES.get(seq_local)
+                if extra and ring and os.environ.get(FLOOR_RUNG_SDPA_EXTRA_CORES_FLAG) != "0":
+                    column, rows, count = self.sdpa_worker_grid[0], self.full_grid.y, extra[2]
+                    measured = extra[:2]
+                    extra_cores = ttnn.CoreRangeSet(
+                        [ttnn.CoreRange(ttnn.CoreCoord(column, rows - count), ttnn.CoreCoord(column, rows - 1))]
+                    )
             if measured is not None:
                 q_chunk, k_chunk = measured
             else:
@@ -450,13 +564,19 @@ class MiniMaxH3Attention(Module):
             )
             self._sdpa_program_configs[key] = ttnn.SDPAProgramConfig(
                 compute_with_storage_grid_size=grid,
+                sub_core_grids=extra_cores,
                 q_chunk_size=q_chunk,
                 k_chunk_size=k_chunk,
                 exp_approx_mode=False,  # NOTE: False is more correct
                 min_blocked_pack_tiles=2,
-                matmul_math_fidelity=self.sdpa_matmul_fidelity if ring else None,
+                matmul_math_fidelity=fidelity,
             )
         return self._sdpa_program_configs[key]
+
+    def set_sdpa_matmul_fidelity(self, fidelity: ttnn.MathFidelity | None) -> None:
+        """Run the next forwards' ring joint SDPA multiplies at `fidelity`; None goes back to the built value. Each
+        fidelity is a program of its own. The Sol request and the dynamic-length configs keep the built value."""
+        self._sdpa_step_fidelity = fidelity
 
     # One accumulator entry and one Q chunk per pass, in tiles of `_EXP_L1_TILE_BYTES`. Mirrors the
     # CB table in exp_ring_joint_sdpa_program_factory.cpp; reproduces its measured 1,302,528 B at
@@ -593,6 +713,55 @@ class MiniMaxH3Attention(Module):
             min_blocked_pack_tiles=2,
         )
 
+    # ------------------------------------------------------------------ vsa
+
+    def set_vsa_prepass(self, prepass: VSAPrepass | None) -> None:
+        assert self.vsa_config is not None, "set_vsa_prepass requires the attention to be built with vsa_config"
+        self.vsa_prepass = prepass
+
+    def _vsa_program_config(self, rows_per_device: int) -> ttnn.SDPAProgramConfig:
+        # q_chunk is the op's 64-row block. k_chunk 256 measured fastest at both production rungs: fine attention
+        # 5.21 / 24.59 ms at 5 s / 15 s, against 8.02 / 25.59 ms at 384 and 8.30 / 38.47 ms at 512.
+        return ttnn.SDPAProgramConfig(
+            compute_with_storage_grid_size=ttnn.CoreCoord(*self.sdpa_worker_grid),
+            q_chunk_size=VSA_TILE_TOKENS,
+            k_chunk_size=vsa_k_chunk_size(rows_per_device),
+            exp_approx_mode=False,
+        )
+
+    def _sparse_attention(self, q_BHNE, k_BHNE, v_BHNE, routing: dict) -> ttnn.Tensor:
+        """Block-sparse ring attention over `routing["block_mask"]`, kept blocks only.
+
+        `logical_n` is the rung (it is compiled into the program, so a per-request value would recompile and break
+        the rung's trace); `block_counts` masks the real tail and the pad rows of partial blocks.
+        """
+        rows = q_BHNE.shape[2]
+        return ttnn.transformer.sparse_ring_sdpa(
+            q_BHNE,
+            k_BHNE,
+            v_BHNE,
+            routing["block_mask"],
+            persistent_output_buffer_k=self.ccl_manager.get_ag_ping_pong_buffer(
+                k_BHNE.shape, 2, self.sp_mesh_axis, dtype=k_BHNE.dtype, capacity=self.kv_gather_capacity
+            ),
+            persistent_output_buffer_v=self.ccl_manager.get_ag_ping_pong_buffer(
+                v_BHNE.shape, 2, self.sp_mesh_axis, dtype=v_BHNE.dtype, capacity=self.kv_gather_capacity
+            ),
+            logical_n=rows * self.parallel_config.sequence_parallel.factor,
+            program_config=self._vsa_program_config(rows),
+            compute_kernel_config=self.sdpa_compute_kernel_config,
+            dim=2,
+            multi_device_global_semaphore=self.ccl_manager.get_ag_ping_pong_semaphore(self.sp_mesh_axis),
+            num_links=self.ccl_manager.num_links,
+            cluster_axis=self.sp_mesh_axis,
+            mesh_device=self.mesh_device,
+            topology=self.ccl_manager.topology,
+            subdevice_id=self.ccl_manager.ccl_sub_device_id,
+            ccl_core_grid_offset=(self.sdpa_worker_grid[0], 0),
+            use_column_major_ccl=True,
+            block_counts=routing["block_counts"],
+        )
+
     # ------------------------------------------------------------------ forward
 
     def forward(
@@ -658,7 +827,13 @@ class MiniMaxH3Attention(Module):
             force_transpose=False,
             use_persistent_buffer=self.use_persistent_ccl_buffers,
             persistent_buffer_rows=self.ag_row_capacity,
-            **self._agmm_kwargs(self._qkv_pins, self.hidden_size, 3 * self.inner_dim // tp_factor, spatial_1BND),
+            **self._agmm_kwargs(
+                self._qkv_pins,
+                self.hidden_size,
+                3 * self.inner_dim // tp_factor,
+                spatial_1BND,
+                self.qkv_compute_kernel_config,
+            ),
         )
 
         def create_heads(inp: ttnn.Tensor) -> ttnn.Tensor:
@@ -684,14 +859,34 @@ class MiniMaxH3Attention(Module):
         k_BHNE = self.norm_k(k_1BNF, **norm_kwargs)
         v_BHNE = create_heads(v_1BNF)
 
+        block_input_1BND = spatial_1BND
+        coarse_1BND = None
         # Sequence is fractured across SP, so attention must gather K/V around the ring.
         # The packed sequence is one attention document and logical_n masks the pad tail, so no mask.
-        sol_request = self._sol["request"]
-        use_sol = self.use_ring and sol_request is not None and sol_request[0] == q_BHNE.shape[2]
+        # VSA (main) takes the step when its pre-pass is bound; else Sol-Attn (ltx-rt) when armed; else dense.
+        sol_prepass = self._sol["prepass"].get(q_BHNE.shape[2])
+        use_sol = (
+            self.vsa_prepass is None
+            and self.use_ring
+            and self._sol["on"]
+            and sol_prepass is not None
+            and not self._sol["dense_step"]
+        )
         exp_program_config = None if use_sol else self._exp_sdpa_program_config(q_BHNE.shape[2])
-        if use_sol:
-            spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE)
+        if self.vsa_prepass is not None:
+            op = "vsa sparse"
+            routing = self.vsa_prepass(q_BHNE, k_BHNE, v_BHNE)
+            spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, routing)
+            coarse_1BND = routing["coarse_out"]
+            ttnn.deallocate(routing["block_mask"])
+        elif self.local_routing is not None:
+            op = "local sparse"
+            spatial_BHNE = self._sparse_attention(q_BHNE, k_BHNE, v_BHNE, self.local_routing)
+        elif use_sol:
+            op = "sol"
+            spatial_BHNE = self._sol_attention(q_BHNE, k_BHNE, v_BHNE, sol_prepass, logical_n)
         elif exp_program_config is not None:
+            op = "dense exp ring"
             spatial_BHNE, _prompt, _lse = ttnn.transformer.exp_ring_joint_scaled_dot_product_attention(
                 q_BHNE,
                 k_BHNE,
@@ -720,6 +915,7 @@ class MiniMaxH3Attention(Module):
                 num_buffers_per_channel=32,
             )
         elif self.use_ring:
+            op = "dense ring"
             spatial_BHNE, _prompt, _lse = ttnn.transformer.ring_joint_scaled_dot_product_attention(
                 input_tensor_q=q_BHNE,
                 input_tensor_k=k_BHNE,
@@ -749,6 +945,7 @@ class MiniMaxH3Attention(Module):
                 dynamic_local_n=self.dynamic_length,
             )
         else:
+            op = "dense joint"
             spatial_BHNE = ttnn.transformer.scaled_dot_product_attention(
                 q_BHNE,
                 k_BHNE,
@@ -760,8 +957,23 @@ class MiniMaxH3Attention(Module):
                 ),
                 compute_kernel_config=self.sdpa_compute_kernel_config,
             )
+        if dispatch_record is not None:
+            dispatch_record.append(op)
         spatial_1BND = ttnn.transformer.concatenate_heads(spatial_BHNE, runtime_rows=self.dynamic_length)
         spatial_1BND = ttnn.unsqueeze(spatial_1BND, 0)
+        if coarse_1BND is not None:
+            # Gate and coarse output are both [1, 1, rows, H * D], so the gated add needs no head split.
+            gate_1BND = self.to_gate_compress(
+                block_input_1BND,
+                parallel_config=matmul_parallel_config,
+                force_transpose=False,
+                use_persistent_buffer=self.use_persistent_ccl_buffers,
+                persistent_buffer_rows=self.ag_row_capacity,
+                **self._agmm_kwargs(None, self.hidden_size, self.inner_dim // tp_factor, block_input_1BND),
+            )
+            spatial_1BND = ttnn.addcmul(spatial_1BND, gate_1BND, coarse_1BND)
+            ttnn.deallocate(gate_1BND)
+            ttnn.deallocate(coarse_1BND)
 
         # Each device holds canonical heads [d * n_local, (d+1) * n_local), so gathering on TP
         # rebuilds the full inner_dim in canonical order for to_out -- fused into the matmul when
@@ -791,13 +1003,16 @@ class MiniMaxH3Attention(Module):
             out = ttnn.addcmul(addcmul_residual, out, addcmul_gate)
         return out
 
-    def _agmm_kwargs(self, pins: dict | None, k: int, n: int, x: ttnn.Tensor) -> dict:
+    def _agmm_kwargs(self, pins: dict | None, k: int, n: int, x: ttnn.Tensor, compute_kernel_config=None) -> dict:
         """The fused all-gather matmul's blocking and compute kwargs at `x`'s per-device rows (class pin or swept
         table); only the compute config on the unfused path, whose matmul overruns L1 with the swept blockings at
-        long sequence lengths."""
+        long sequence lengths. `compute_kernel_config` is the layer's own where it has one."""
+        compute_kernel_config = compute_kernel_config or self.mm_compute_kernel_config
         if not self.use_fused_agmm:
-            return {"compute_kernel_config": self.mm_compute_kernel_config}
-        return agmm_kwargs(pins, k, n, x.padded_shape[-2], self.mm_compute_kernel_config)
+            return {"compute_kernel_config": compute_kernel_config}
+        return agmm_kwargs(
+            pins, k, n, x.padded_shape[-2], compute_kernel_config, self.agmm_table_floor_rows, self.balanced_rows_pins
+        )
 
     def _ring_sdpa_program_config(self, seq_local: int) -> ttnn.SDPAProgramConfig:
         """The per-device length's class pin on the dynamic-length path, else the length-keyed table."""

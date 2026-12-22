@@ -40,6 +40,10 @@ from ...utils.tensor import local_device_to_torch
 from ...utils.tracing import traced_function
 
 TILE_HEIGHT = ttnn.TILE_SIZE  # 32; the per-shard T-height floor for HEIGHT_SHARDED convs
+# Decode traces one H3 vocoder keeps live: one per clip length the H3 pipeline's own warm captures
+# (MINIMAX_H3_DURATIONS_S), so serving's mixed lengths replay and that warm releases none. One more
+# length releases the least recently used.
+_AUDIO_TRACES_KEPT = 12
 
 
 def _reshape_rows(x: ttnn.Tensor, shape) -> ttnn.Tensor:
@@ -469,25 +473,40 @@ class Vocoder(Module):
         manager = self.ccl_manager
         tracers = type(self)._forward_device._tracers_keyed.get(self, {})
         trace_live = any(t.trace_captured for t in tracers.values())
+        # Under the capture hold (H3) the DRAM a trace's capture freed stays reserved, so an eager warm
+        # cannot land on a live trace's intermediates: the other lengths' traces stay through it.
+        held = getattr(self, "hold_capture_frees", False)
         if traced:
+            own = tracers.pop(trace_key, None)
+            if own is not None:
+                tracers[trace_key] = own  # most recently used last: the order the cap releases in
             prepared = self._prepared_audio_ccl.get(key)
             current = getattr(manager, "audio_buffers_current", None)
             if prepared is not None and prepared[0] is manager and current is not None and not current(prepared[1]):
                 # Stale record: a buffer it names was freed or replaced after it was made, e.g. an untraced
                 # decode inside the pipeline's transient CCL scope (ltx-server's warm gens) freed the pool it
-                # recorded. Drop it; if this shape's own trace is live, release this decoder's traces so the
-                # eager warm below can run and the capture is redone over the current buffers.
-                self._prepared_audio_ccl.pop(key, None)
+                # recorded. The eager warm below records the current buffers.
                 prepared = None
-                if trace_key in tracers and tracers[trace_key].trace_captured:
-                    self.release_trace()
-                    trace_live = any(t.trace_captured for t in tracers.values())
-            if (prepared is None or prepared[0] is not manager) and not trace_live:
-                # No trace is live (first decode after `release_trace`, e.g. a server's guard that releases
-                # before a decode, or a warm that skipped the decode warm): run the eager warm a capture needs
-                # here, on a copy because the forward may free its input. Its output is dropped; the capture
-                # below computes the result as before. With another trace live an eager warm is unsafe, so
-                # that case still raises.
+            unprepared = prepared is None or prepared[0] is not manager
+            if held:
+                # Keep the other lengths' traces, so a change of clip length replays instead of capturing
+                # again. This length's own trace goes when its record does (it replays the old buffers), and
+                # a capture past the cap releases the least recently used. The tail masks stay: the kept
+                # traces read them.
+                if unprepared and own is not None:
+                    own.release_trace()
+                live = [t for t in tracers.values() if t.trace_captured]
+                if (own is None or not own.trace_captured) and len(live) >= _AUDIO_TRACES_KEPT:
+                    live[0].release_trace()
+            elif unprepared and trace_live:
+                # Without the hold an eager warm is unsafe under a live trace, so this decoder's traces
+                # are released first: another length then warms and captures again at its next decode.
+                self.release_trace()
+            if unprepared:
+                # Not prepared (first decode after `release_trace`, a warm that skipped the decode warm, or a
+                # clip length the warm did not cover): run the eager warm a capture needs here, on a copy
+                # because the forward may free its input. Its output is dropped; the capture below computes
+                # the result as before.
                 warm = ttnn.allocate_tensor_on_device(x_dev.spec, x_dev.device())
                 ttnn.copy(x_dev, warm)
                 self.forward_device_BTC(warm, t_pad=t_pad, traced=False, trace_key=trace_key)
@@ -497,8 +516,11 @@ class Vocoder(Module):
                 raise RuntimeError("audio CCL is not prepared for this decoder/shape; warm before capture")
             buffers = prepared[1]
         else:
-            if trace_live:
+            if trace_live and not held:
                 raise RuntimeError("release audio traces before eager warmup")
+            own = tracers.get(trace_key)
+            if own is not None and own.trace_captured:
+                own.release_trace()  # it replays the record this decode replaces
             self._prepared_audio_ccl.pop(key, None)
             buffers = None
             # A replay copies its fresh input into the trace's input slot (Tracer._update_input: `ttnn.copy`),
