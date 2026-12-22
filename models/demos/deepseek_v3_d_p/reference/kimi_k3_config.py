@@ -52,10 +52,12 @@ class KimiK3Config:
     # chunk to attend over, and 4096 left ring_mla 1,408 B short (chunked L24) once the fused
     # matmul + reduce-scatter kept 2,176 B/bank of L1. AttnRes uses none since #54834
     # (tests/attn_res/model/test_l1_small_footprint.py).
-    # 5104 = the model's own ops' 3328 B (KDA / MLA / all-gather semaphores and matmul_reduce_scatter_prefill's
+    # 5168 = the model's own ops' 3328 B (KDA / MLA / all-gather semaphores and matmul_reduce_scatter_prefill's
     # semaphores and mailbox; measured on the K3 L24 tests, untraced then traced in one process, + 64 B headroom)
-    # + the MoE block's persistent words' slab (1712 B, KimiK3Adapter.moe_block_words_slab) + 64 B allocator alignment.
-    L1_SMALL_SIZE = 5104
+    # + the KDA convolution's old-tail arrival semaphore (64 B, KDA_HISTORY_EXCHANGE_SEMAPHORES 3 -> 4, added after
+    # that measurement) + the MoE block's persistent words' slab (1712 B, KimiK3Adapter.moe_block_words_slab)
+    # + 64 B allocator alignment.
+    L1_SMALL_SIZE = 5168
     MOE_INTERMEDIATE_SIZE = 3072  # MoE FFN hidden dimension
     INTERMEDIATE_SIZE = 33792  # Dense FFN hidden dimension
 
@@ -67,18 +69,6 @@ class KimiK3Config:
     NUM_LIMITED_GROUPS = 1
     ROUTE_SCALE = 1.0  # routed_scaling_factor
     ROUTED_EXPERT_HIDDEN_SIZE = 3584  # LatentMoE: routed experts run at a reduced hidden dim
-    # Depth of the MoE forwarding buffers. Any value would make model functional,
-    # but larger values make it faster and consume more DRAM, so it's a compromise.
-    MOE_FWD_VC_PAGES = 64
-    # Routed-expert hybrid split: experts with <= this many active tokens go to
-    # moe_fused_swiglu, the rest to unified_routed_expert_moe. The two ops cross ONCE on the
-    # 3584x3072 routed-expert shape, between 128 and 192: the composite's cost is flat inside an M
-    # chunk while the fused op's rises with the count. The composite takes 192 by 8.5% and never
-    # gives the band back. Measured under SituGlu, the activation these experts actually run.
-    # Not enabled: only Kimi K2.6/K2.7 and GLM 5.2 dispatch both routed-expert ops today.
-    # The measured crossover is kept under _MEASURED so it is not re-derived; rename it back to
-    # ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD to turn the split on, which is all the readers look for.
-    ROUTED_EXPERT_HYBRID_TOKEN_THRESHOLD_MEASURED = 128
 
     # Above this, moe_grouped_topk's circular buffers (sized from NUM_ROUTED_EXPERTS/32) no longer fit
     # L1 alongside the height-sharded gate input, and the program fails to validate. Enforced by

@@ -8,7 +8,7 @@
 #include <cstdint>
 #include <unordered_map>
 // #include "device_fixture.hpp"
-#include <tt-metalium/mesh_device.hpp>
+#include <tt-metalium/mesh/mesh_device.hpp>
 #include <tuple>
 
 namespace tt::tt_metal::unit_tests::dm {
@@ -35,6 +35,15 @@ DramAddressInfo get_dram_address_and_size();
 
 // Function to compute physical constraints
 std::tuple<uint32_t, uint32_t, uint32_t> compute_physical_constraints(distributed::MeshDevice& mesh_device);
+
+// True if the device's SoC descriptor lists a PCIe core
+bool has_pcie_core(distributed::MeshDevice& mesh_device);
+
+// `size`, shrunk where needed so a grid of it starting at `start` fits in the device's worker grid
+CoreCoord fit_grid_size(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size);
+
+// `start`, moved toward the origin where needed so a grid of `size` starting there fits in the device's worker grid
+CoreCoord fit_grid_start(distributed::MeshDevice& mesh_device, CoreCoord start, CoreCoord size);
 
 }  // namespace tt::tt_metal::unit_tests::dm
 

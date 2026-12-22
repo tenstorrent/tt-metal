@@ -5,8 +5,8 @@
 #include "node.hpp"
 #include "node_types.hpp"
 
-#include <tt-umd/pcie/pci_device.hpp>
 #include <tt-umd/tt_device/tt_device.hpp>
+#include <tt-umd/tt_device/tt_device_factory.hpp>
 #include <tt-logger/tt-logger.hpp>
 #include <enchantum/enchantum.hpp>
 #include <map>
@@ -293,7 +293,7 @@ NodeType get_bh_glx_rev_from_system() {
     }
     uint64_t board_id;
     try {
-        std::vector<int> pci_devices = tt::umd::PCIDevice::enumerate_devices();
+        std::vector<int> pci_devices = tt::umd::enumerate_tt_devices();
         if (pci_devices.empty()) {
             log_warning(
                 tt::LogDistributed,
@@ -301,8 +301,8 @@ NodeType get_bh_glx_rev_from_system() {
             cached = NodeType::BH_GALAXY_REV_AB;
             return *cached;
         }
-        auto device = tt::umd::TTDevice::create(pci_devices[0]);
-        device->init_tt_device();
+        auto device = tt::umd::create_tt_device(pci_devices[0]);
+        device->init_device();
         board_id = device->get_board_id();
     } catch (const std::exception& e) {
         log_warning(
@@ -322,6 +322,36 @@ NodeType get_bh_glx_rev_from_system() {
         cached = NodeType::BH_GALAXY_REV_AB;
     }
     return *cached;
+}
+
+Architecture get_node_type_architecture(NodeType node_type) {
+    switch (node_type) {
+        case NodeType::N300_LB:
+        case NodeType::N300_QB:
+        case NodeType::WH_GALAXY: return Architecture::WORMHOLE;
+        case NodeType::P150_LB:
+        case NodeType::P150_QB_AE:
+        case NodeType::P300_QB_GE:
+        case NodeType::BH_GALAXY_REV_AB:
+        case NodeType::BH_GALAXY_REV_C:
+        case NodeType::BH_GALAXY: return Architecture::BLACKHOLE;
+    }
+    throw std::runtime_error("Unknown node type: " + std::string(enchantum::to_string(node_type)));
+}
+
+BoardRevision get_node_type_board_revision(NodeType node_type) {
+    switch (node_type) {
+        case NodeType::WH_GALAXY: return BoardRevision::WH_GALAXY;
+        case NodeType::BH_GALAXY_REV_AB: return BoardRevision::BH_GALAXY_REV_AB;
+        case NodeType::BH_GALAXY_REV_C: return BoardRevision::BH_GALAXY_REV_C;
+        case NodeType::N300_LB:
+        case NodeType::N300_QB:
+        case NodeType::P150_LB:
+        case NodeType::P150_QB_AE:
+        case NodeType::P300_QB_GE:
+        case NodeType::BH_GALAXY: return BoardRevision::UNSPECIFIED;
+    }
+    throw std::runtime_error("Unknown node type: " + std::string(enchantum::to_string(node_type)));
 }
 
 }  // namespace tt::scaleout_tools

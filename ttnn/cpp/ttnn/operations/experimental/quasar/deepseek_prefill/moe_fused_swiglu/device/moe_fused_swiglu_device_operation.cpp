@@ -9,8 +9,8 @@
 #include <utility>
 #include <vector>
 
-#include <tt-metalium/constants.hpp>
-#include <tt-metalium/tensor_accessor_args.hpp>
+#include <tt-metalium/data_formats/tile_constants.hpp>
+#include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 
 #include "ttnn/tensor/tensor_utils.hpp"
 
@@ -430,13 +430,6 @@ MoeFusedSwiGluDeviceOperation::tensor_return_value_t MoeFusedSwiGluDeviceOperati
     }
     return create_device_tensor(
         compute_output_specs(operation_arguments, tensor_arguments), tensor_arguments.activations.device());
-}
-
-tt::tt_metal::ProgramDescriptor MoeFusedSwiGluDeviceOperation::create_descriptor(
-    const operation_attributes_t& operation_arguments,
-    const tensor_args_t& tensor_arguments,
-    tensor_return_value_t& output) {
-    return create_moe_fused_swiglu_program_descriptor(operation_arguments, tensor_arguments, output);
 }
 
 }  // namespace ttnn::operations::experimental::quasar::deepseek_prefill::moe_fused_swiglu

@@ -29,13 +29,15 @@ ARENAS = [64 << 10, 400 << 10, 900 << 10, 1200 << 10, 1400 << 10]
 
 
 def test_credit_policy():
-    """With >= 16 sources (the Galaxy) credits go back every 8 consumed rows, idle snapshots batched (8 rows or 8100
-    cycles old); with fewer, a batch is at most half a source's slots (D), the shared landing's grants at once; a
-    config's credit_batch wins."""
+    """How often a source chip gets its landing-slot credits back (in consumed rows), by chip count N: > 16 chips (a
+    Galaxy) every 8 rows (idle snapshots also batched: 8 rows or 8100 cycles old); 16 chips (a 4x4 sub-torus) with
+    landing rings - each source its own receive slots - every 4; a shared landing (one receive pool for all sources)
+    at <= 16 chips every row; fewer chips with rings at most half a source's slots (D); a config's credit_batch wins."""
     assert moe_block_utils.combine_credit_policy() == (8, 8, 8100)
     assert moe_block_utils.combine_credit_policy(N=32, landing_slots_per_source=2) == (8, 8, 8100)
+    assert moe_block_utils.combine_credit_policy(N=32, landing_slots_per_source=2, shared_landing=True) == (8, 8, 8100)
     # (a Galaxy 4x4 sub-torus: 15 sources)
-    assert moe_block_utils.combine_credit_policy(N=16, landing_slots_per_source=2) == (8, 8, 8100)
+    assert moe_block_utils.combine_credit_policy(N=16, landing_slots_per_source=2) == (4, 4, 8100)
     assert moe_block_utils.combine_credit_policy(N=16, landing_slots_per_source=2, shared_landing=True) == (1, 1, 8100)
     assert moe_block_utils.combine_credit_policy(N=8, landing_slots_per_source=8) == (4, 4, 8100)
     assert moe_block_utils.combine_credit_policy(N=8, landing_slots_per_source=2) == (1, 1, 8100)
@@ -86,3 +88,21 @@ def test_auto_shared_landing():
                 assert got["shared_landing"]
                 assert lay["fits"] and N - 1 <= lay["landing_slots_per_accumulator"] <= cap
                 assert max(lay["accumulator_core_bytes"], lay["port_core_bytes"]) <= arena
+
+
+def test_narrow_rows_sums():
+    """Narrow rows (W = 1024 / r) share 4 KB sums tiles, r tokens each, so 256-wide rows fit where 1024-wide rows do not."""
+    N, S = 8, 2000
+    for W, r in ((1024, 1), (512, 2), (256, 4)):
+        got = moe_block_utils.combine_auto(N, S, W, 30, 8, arena_bytes=1400 << 10, a_max=8)
+        assert got["fits"], got.get("why")
+        tokens = -(-S // got["accumulator_count"])
+        assert got["layout"]["accumulator_fp32_bytes"] == -(-tokens // r) * 4096, (W, got["layout"])
+    narrow = moe_block_utils.combine_auto(N, 22000, 256, 30, 8, arena_bytes=1400 << 10)
+    wide = moe_block_utils.combine_auto(N, 22000, 1024, 30, 8, arena_bytes=1400 << 10)
+    assert narrow["fits"] and not wide["fits"], (narrow.get("why"), wide.get("why"))
+
+
+def test_zero_width_rejected(expect_error):
+    with expect_error(RuntimeError, "row width must be positive"):
+        moe_block_utils.combine_auto(8, 2000, 0, 30, 8, arena_bytes=1400 << 10)

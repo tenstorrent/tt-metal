@@ -32,7 +32,7 @@ The host-side setup for this custom SFPI example follows the standard pattern: d
     auto mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
     // Submit work via the mesh command queue: uploads/downloads and program execution
-    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+    distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
     // Allocate mesh buffers: two inputs + one output (replicated across mesh)
     auto src0_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
     auto src1_dram_buffer = distributed::MeshBuffer::create(dram_buffer_config, dram_config, mesh_device.get());
@@ -242,28 +242,35 @@ Back on the host, we set the runtime arguments for the kernels. The reader and w
         n_tiles
     });
 
-For mesh execution, we add the program to a mesh workload and enqueue it for execution across the mesh. We also upload input data using the mesh buffer API.
+For mesh execution, we add the program to a mesh workload and enqueue it for execution across the mesh. We also upload input data using the mesh buffer API. The host data is row-major, but each page of a device buffer holds one 32x32 tile, stored as four 16x16 faces, so ``tilize_nfaces`` converts both inputs to this tiled layout before the upload. Each input is treated as a matrix that is one tile high and ``n_tiles`` tiles wide. See :ref:`Tiles<Tiles>` for the tile layout.
 
 .. code-block:: cpp
 
     // tt_metal/programming_examples/custom_sfpi_add/custom_sfpi_add.cpp
 
+    // Convert the row-major inputs to the tiled layout
+    constexpr uint32_t n_rows = tt::constants::TILE_HEIGHT;
+    constexpr uint32_t n_cols = n_tiles * tt::constants::TILE_WIDTH;
+    std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+    std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
+
     // Upload input data to mesh buffers (non-blocking)
-    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_data, /*blocking=*/false);
-    distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_data, /*blocking=*/false);
+    distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_tiled, /*blocking=*/false);
+    distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_tiled, /*blocking=*/false);
 
     // Add program to mesh workload and execute
     workload.add_program(device_range, std::move(program));
     distributed::EnqueueMeshWorkload(cq, workload, /*blocking=*/false);
     distributed::Finish(cq);
 
-Finally, we read back the results from the mesh buffer using the distributed API to verify correctness.
+Finally, we read back the results from the mesh buffer using the distributed API to verify correctness. The results come back in the tiled layout, so ``untilize_nfaces`` converts them back to row-major before the check.
 
 .. code-block:: cpp
 
     // tt_metal/programming_examples/custom_sfpi_add/custom_sfpi_add.cpp
     std::vector<bfloat16> result_vec;
     distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, /*blocking=*/true);
+    result_vec = untilize_nfaces(result_vec, n_rows, n_cols);
 
     // Validation against golden output...
 
