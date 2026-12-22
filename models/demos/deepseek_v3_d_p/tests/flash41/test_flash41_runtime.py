@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import SlotState
-from models.demos.deepseek_v3_d_p.tests.flash41.runner import flash_runner, poison_padding
+from models.demos.deepseek_v3_d_p.tests.flash41.runner import flash_runner, forward_payload
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import runtime as R
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41 import stage as S
 
@@ -643,21 +643,26 @@ def test_engram_retry_publication(tmp_path, monkeypatch, engram_checkpoint, expe
         assert path.read_bytes() == bytes([5]) * (64 * 272)
 
 
+@pytest.mark.parametrize("partial_slot,start,end", [(0, 1792, 1905), (1, 1280, 1801)])
 @pytest.mark.parametrize("empty_tail", [False, True])
-def test_poison_packed_padding(empty_tail):
+def test_poison_packed_padding(empty_tail, partial_slot, start, end):
     with flash_runner(2) as (_, producer):
-        pushes = [producer.ChunkPush(0, 0, 1792, 1905, 1905)]
+        full_slot = 1 - partial_slot
+        pushes = [producer.ChunkPush(partial_slot, 0, start, end, end)]
         if not empty_tail:
-            # The producer moves the full continuation ahead of the partial run.
-            pushes.append(producer.ChunkPush(1, 0, 544, 5664, 5664))
+            # Submit the partial run first as in packed forward five.
+            pushes.append(producer.ChunkPush(full_slot, 0, 544, 5664, 5664))
         pools = [list(range(6000)), list(range(6000, 12000))]
-        rows, _, _ = producer._forward_payload(pushes, pools.__getitem__)
-        result = poison_padding(producer, pushes, rows)
-        partial = pools[0][1792:1905] + [120000 + int(not empty_tail)] * (5120 - 113)
+        rows, _, metadata = producer._forward_payload(pushes, pools.__getitem__)
+        (result, _, wire), calls = forward_payload(producer, pushes, pools, poison=True)
+        assert wire == metadata
+        partial = pools[partial_slot][start:end] + [120000 + int(not empty_tail)] * (5120 - (end - start))
         if empty_tail:
-            expected = producer._h2d_forward_rows([partial, [120001] * 5120], [1792, 0])
+            assert calls == [(partial_slot, start, end)]
+            expected = producer._h2d_forward_rows([partial, [120001] * 5120], [start, 0])
         else:
-            expected = producer._h2d_forward_rows([pools[1][544:5664], partial], [544, 1792])
+            assert calls == [(full_slot, 544, 5664), (partial_slot, start, end)]
+            expected = producer._h2d_forward_rows([pools[full_slot][544:5664], partial], [544, start])
         assert (result != rows).any()
         assert (result == expected).all()
 
