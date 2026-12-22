@@ -69,6 +69,10 @@ class _FakeTensor:
     def backward(self, retain_graph: bool = False) -> None:
         pass
 
+    def __mul__(self, other) -> _FakeTensor:
+        rhs = other._arr if isinstance(other, _FakeTensor) else np.asarray(other, dtype=np.float32)
+        return _FakeTensor(self._arr * rhs)
+
 
 class _StubModel(AbstractModuleBase):
     def forward(self, input_ids, attention_mask):
@@ -216,6 +220,50 @@ def test_default_intervals_and_start_end_event_ordering(tmp_path, monkeypatch):
     trainer.train()
     assert record.events == [("begin",), ("step", 1), ("step", 2), ("step", 3), ("save", 3), ("end",)]
 
+    # Each flag works independently for max_steps > 0 without triggering the others.
+    for kw, expected_evals, expected_saves in (
+        ({"eval_on_start": True}, [0], []),
+        ({"eval_on_end": True}, [3], []),
+        ({"save_on_end": True}, [], [3]),
+    ):
+        trainer, record = _stub_trainer(tmp_path, monkeypatch, eval_interval=0, save_interval=0, **kw)
+        trainer.train()
+        assert record.steps("eval") == expected_evals and record.steps("save") == expected_saves, kw
+
+
+def test_eval_reshards_fsdp_modules_and_save_on_end_validates_checkpoint_dir(tmp_path, monkeypatch, expect_error):
+    # _eval() reshards FSDP submodules (e.g. reshard_after_forward=False) before on_eval_end and return.
+    order: list[str] = []
+
+    class _FakeFsdpBlock:
+        _fsdp_state = object()
+
+        def reshard(self) -> None:
+            order.append("reshard")
+
+    class _FsdpModel(_StubModel):
+        def named_modules(self):
+            return [("blocks.0", _FakeFsdpBlock())]
+
+    class _OnEval(TrainerCallback):
+        def on_eval_end(self, trainer, step, eval_loss):
+            order.append(f"on_eval_end:{step}")
+
+    trainer, _ = _stub_trainer(tmp_path, monkeypatch, max_steps=0, eval_on_end=True, callbacks=[_OnEval()])
+    trainer.model = _FsdpModel()
+    trainer.train()
+    assert order == ["reshard", "on_eval_end:0"]
+
+    with expect_error(ValueError, "checkpoint_dir must be a non-empty path"):
+        SFTTrainer(
+            _StubModel(),
+            _stub_loader(),
+            None,
+            SFTConfig(max_steps=1, save_interval=0, save_on_end=True, checkpoint_dir=""),
+            optimizer=_MockOptimizer(),
+            loss_composer=object(),
+        )
+
 
 def test_max_steps_zero_and_resume_boundary_conditions(tmp_path, monkeypatch):
     # max_steps=0: eval_on_start deduplicates eval_on_end (evaluated once), and save_on_end does not save step 0.
@@ -284,9 +332,7 @@ def test_empty_eval_returns_nan_and_default_loss_handles_none_mask(tmp_path, mon
     trainer.train()
     assert math.isnan(record.val_losses[0])
 
-    # Default _compute_loss handles loss_mask=None without TypeError.
-    monkeypatch.setattr("ttml.trainers.sft_trainer.profiler_marker", lambda *a, **k: None)
-    monkeypatch.setattr(ttml, "sync_gradients", lambda *a, **k: None)
+    # Default _compute_loss handles both loss_mask=None and explicit non-None loss_mask.
     losses_by_idx = [np.full((1, 1, 4, 1), 1.0, dtype=np.float32), np.full((1, 1, 4, 1), 3.0, dtype=np.float32)]
     idx = {"i": 0}
     record = _Events()
@@ -314,6 +360,24 @@ def test_empty_eval_returns_nan_and_default_loss_handles_none_mask(tmp_path, mon
     )
     t.train()
     assert record.val_losses[0] == pytest.approx(2.0, rel=1e-12)
+
+    idx["i"] = 0
+    masked_record = _Events()
+    mask = _FakeTensor(np.array([[[[0.0], [0.0], [4.0], [4.0]]]], dtype=np.float32))
+    masked_batch = Batch(input_ids=None, labels=None, loss_mask=mask)
+    t_masked = SFTTrainer(
+        _StubModel(),
+        [masked_batch],
+        [masked_batch],
+        SFTConfig(max_steps=0, eval_interval=0, save_interval=0, disable_progress_bar=True, eval_on_end=True),
+        optimizer=_MockOptimizer(),
+        compute_loss_func=None,
+        loss_composer=object(),
+        callbacks=[masked_record],
+    )
+    t_masked.train()
+    # losses_by_idx[0] is all 1.0, multiplied by [0, 0, 4, 4] -> mean 2.0 (distinct from unmasked 1.0).
+    assert masked_record.val_losses[0] == pytest.approx(2.0, rel=1e-12)
 
 
 def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_path, monkeypatch):
@@ -358,6 +422,13 @@ def test_trainer_epoch_tracks_dataloader_across_accumulation_and_no_epochs(tmp_p
 # ── Device: real Llama start/end eval and save ──
 
 
+@pytest.fixture(autouse=True)
+def _reset_graph_after_device_test(request):
+    yield
+    if request.node.get_closest_marker("requires_device") is not None:
+        ttml.autograd.AutoContext.get_instance().reset_graph()
+
+
 def _device_llama() -> Llama:
     ttml.manual_seed(0)
     return Llama(
@@ -399,7 +470,7 @@ def test_device_eval_and_save_on_start_and_end(tmp_path):
             logits, batch.labels, ttml.ops.ReduceType.MEAN
         ),
         callbacks=[record],
-        checkpoint_saver=lambda trainer, path: None,
+        checkpoint_saver=_noop_saver,
     )
     trainer.train()
     # Step 4 hits save_interval=2 and eval_on_end=True (not eval_interval=3): eval must still precede save.
