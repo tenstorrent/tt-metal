@@ -249,7 +249,7 @@ inline void _llk_math_eltwise_binary_broadcast_addrmod_(const MathFidelitySchedu
 }
 
 /**
- * @brief Compile-time part of the face pair pass gates: a HiFi3 or HiFi4 column or row broadcast with 16-row faces of two row groups. Every other build keeps
+ * @brief Compile-time part of the face pair pass gates: a column or row broadcast above LoFi with 16-row faces of two row groups. Every other build keeps
  * its schedule.
  *
  * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
@@ -259,15 +259,14 @@ template <BroadcastType BROADCAST_TYPE, ckernel::MathFidelity MATH_FIDELITY_TYPE
 constexpr bool broadcast_face_pairs_possible()
 {
     return (BROADCAST_TYPE == BroadcastType::COL || BROADCAST_TYPE == BroadcastType::ROW) &&
-           (MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi3 || MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi4) &&
-           MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS;
+           MATH_FIDELITY_TYPE != ckernel::MathFidelity::LoFi && MAX_FACE_R_DIM == 2 * ELTWISE_MATH_ROWS;
 }
 
 /**
- * @brief True when a HiFi3 or HiFi4 column or row broadcast tile runs @ref _llk_math_eltwise_binary_broadcast_face_pairs_: three or more fidelity phases
- * after the source formats, four faces of 16 rows, and two row groups per face. The 16-row check is the one the face-local phase-major gate makes
- * (@ref _llk_math_eltwise_binary_phase_major_selected_), so the pass takes only tiles that schedule takes. Column broadcast passes the two faces of a face
- * row, row broadcast the two faces of a face column.
+ * @brief True when a column or row broadcast tile runs @ref _llk_math_eltwise_binary_broadcast_face_pairs_: three or more fidelity phases after the source
+ * formats (two for a HiFi2 column broadcast), four faces of 16 rows, and two row groups per face. The 16-row check is the one the face-local phase-major gate
+ * makes (@ref _llk_math_eltwise_binary_phase_major_selected_), so the pass takes only tiles that schedule takes. Column broadcast passes the two faces of a
+ * face row, row broadcast the two faces of a face column.
  *
  * @tparam BROADCAST_TYPE: Sets the broadcast type, values = <COL/ROW/SCALAR>
  * @tparam MATH_FIDELITY_TYPE: Requested multiplication fidelity
@@ -283,12 +282,14 @@ inline bool broadcast_face_pairs_selected(const MathFidelitySchedule fidelity, c
     }
     else
     {
-        return fidelity.phase_count > 2 && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM;
+        // HiFi2 four-face row stays face-local: the row pass is 2.7 to 3.4 cy/tile slower there, its tile-end SrcB releases outweigh the hazard it hides.
+        constexpr std::uint8_t min_phases = BROADCAST_TYPE == BroadcastType::COL && MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi2 ? 2 : 3;
+        return fidelity.phase_count >= min_phases && tensor_shape.total_num_faces() == NUM_FACES && tensor_shape.face_r_dim == MAX_FACE_R_DIM;
     }
 }
 
 /**
- * @brief True when a HiFi3 or HiFi4 column broadcast tile of two faces side by side that fit one row group each, or a row broadcast tile of the same
+ * @brief True when a column broadcast tile of two faces side by side that fit one row group each, or a row broadcast tile of the same
  * layout that @ref broadcast_row_one_post covers, runs @ref _llk_math_eltwise_binary_broadcast_face_pairs_ with one row group per face: two or more
  * fidelity phases after the source formats.
  *
@@ -407,7 +408,7 @@ inline void row_pass_tile_end_slots()
 }
 
 /**
- * @brief Sets up addrmods and mop config for a HiFi3 or HiFi4 broadcast multiply that runs two faces that broadcast the same source face in one pass, see
+ * @brief Sets up addrmods and mop config for a broadcast multiply above LoFi that runs two faces that broadcast the same source face in one pass, see
  * @ref broadcast_face_pairs_selected and @ref broadcast_tiny_pairs_selected.
  *
  * Math runs a pass phase-major over its 2 * GROUPS row groups, so a dependent phase issues 2 * GROUPS instructions behind its producer. The unpacker posts
@@ -432,7 +433,7 @@ inline void row_pass_tile_end_slots()
  * @tparam FPU_ROWS: Rows one FPU instruction covers; the pass is built for the 8-row FPU and does nothing for another value (it is never taken there)
  * @tparam LATE_SWITCH: Release the first SrcB post with the last instruction of phase 1 instead of after phase 0's first face; only for a four-face column
  * pass (GROUPS 2) at four phases
- * @param fidelity: Resolved source-format phase schedule with phase_count > 2, or > 1 when GROUPS is 1.
+ * @param fidelity: Resolved source-format phase schedule with phase_count > 1 (four phases with LATE_SWITCH).
  * @param acc_to_dest: When true, the first phase accumulates into dest as well.
  */
 template <BroadcastType BROADCAST_TYPE, std::uint32_t GROUPS, std::uint32_t FPU_ROWS = ELTWISE_MATH_ROWS, bool LATE_SWITCH = false>
@@ -596,7 +597,7 @@ template <EltwiseBinaryType ELTWISE_BINARY_TYPE, BroadcastType BROADCAST_TYPE, c
 inline void _llk_math_eltwise_binary_broadcast_init_(
     const DataFormat src_a_format, const DataFormat src_b_format, const TensorShape& tensor_shape, bool acc_to_dest = false)
 {
-    // Row LoFi/HiFi2 reads the shape through a copy (0.8 % slower kernel without it); Column HiFi3/HiFi4 keeps the reference (up to 1.5 % slower with one).
+    // Row LoFi/HiFi2 reads the shape through a copy (0.8 % slower kernel without it); Column keeps the reference (HiFi3/HiFi4 up to 1.5 % slower with one).
     constexpr bool ROW_FALLBACK =
         BROADCAST_TYPE == BroadcastType::ROW && (MATH_FIDELITY_TYPE == ckernel::MathFidelity::LoFi || MATH_FIDELITY_TYPE == ckernel::MathFidelity::HiFi2);
     const TensorShape shape_copy = tensor_shape;

@@ -124,6 +124,7 @@ class MATH_SRC_FORMATS(TemplateParameter):
 
 # The fidelity one phase short of each fidelity the Float32 phase check compares against.
 _FIDELITY_ONE_PHASE_FEWER = {
+    MathFidelity.HiFi2: MathFidelity.LoFi,
     MathFidelity.HiFi3: MathFidelity.HiFi2,
     MathFidelity.HiFi4: MathFidelity.HiFi3,
 }
@@ -395,8 +396,8 @@ def test_eltwise_binary_broadcast_quasar(
     ), "Assert against golden failed"
 
     # The Float32 gate above (rtol and atol 0.05) accepts a column multiply that dropped one fidelity phase: that moves a result by
-    # less than the gate. For the column HiFi3 and HiFi4 Float32 multiplies the result must also sit no farther from the golden of its own
-    # fidelity than from the golden with one phase fewer (equal when the data gives the last phase no effect).
+    # less than the gate. For the column HiFi2, HiFi3 and HiFi4 Float32 multiplies the result must also sit no farther from the
+    # golden of its own fidelity than from the golden with one phase fewer (equal when the data gives the last phase no effect).
     one_phase_fewer = _FIDELITY_ONE_PHASE_FEWER.get(math_fidelity)
     if (
         mathop == MathOperation.Elwmul
