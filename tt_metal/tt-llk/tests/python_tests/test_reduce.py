@@ -41,7 +41,6 @@ from helpers.tile_shape import construct_tile_shape
 from helpers.utils import (
     passed_test,
     result_tensor,
-    skip_ttsim_partial_face_bfp_zero_write,
     tolerances,
 )
 
@@ -194,9 +193,6 @@ def _run_reduce_test(
     loop_factor=1,
 ):
     tile_shape = construct_tile_shape(tile_dimensions)
-    skip_ttsim_partial_face_bfp_zero_write(
-        tile_shape, formats.output_format, reduce_dim
-    )
     if input_dimensions is None:
         input_dimensions = _functional_input_dimensions(is_reduce_to_one)
 
@@ -238,6 +234,7 @@ def _run_reduce_test(
         "test_name": "sources/reduce_test.cpp",
         "formats": formats,
         "templates": [
+            LOOP_FACTOR(loop_factor),
             MATH_OP(mathop=mathop_mapping[reduce_dim], pool_type=pool_type),
             MATH_FIDELITY(math_fidelity),
         ],
@@ -254,7 +251,6 @@ def _run_reduce_test(
             REDUCE_TO_ONE(is_reduce_to_one),
             NUM_FACES_R_DIM(tile_shape.num_faces_r_dim, scaler_shape.num_faces_r_dim),
             NUM_FACES_C_DIM(tile_shape.num_faces_c_dim, scaler_shape.num_faces_c_dim),
-            LOOP_FACTOR(loop_factor),
         ],
         "variant_stimuli": StimuliConfig(
             src_A,
@@ -320,6 +316,15 @@ def _run_reduce_test(
             res_tensor,
             formats.output_format,
             tile_shape=tile_shape,
+            custom_rtol=(
+                0.005
+                if reduce_dim == ReduceDimension.Row
+                and pool_type != ReducePool.Max
+                and math_fidelity == MathFidelity.HiFi4
+                and DataFormat.Bfp8_b
+                not in (formats.input_format, formats.output_format)
+                else None
+            ),
         ), "Assert against golden failed"
 
 

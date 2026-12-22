@@ -9,19 +9,20 @@
 #include <gtest/gtest.h>
 #include <tt-logger/tt-logger.hpp>
 
-#include <tt-metalium/allocator.hpp>
+#include <tt-metalium/mesh/allocator.hpp>
 #include <tt_stl/assert.hpp>
-#include <tt-metalium/base_types.hpp>
-#include <tt-metalium/core_coord.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/hal_types.hpp>
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/program.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/specification/compute_modes.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/vocabulary/hal_types.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/workload/program.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "impl/context/metal_context.hpp"
 #include "common/mesh_dispatch_fixture.hpp"
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "tt_metal/impl/dispatch/slow_dispatch.hpp"
 
 namespace tt::tt_metal {
@@ -117,8 +118,8 @@ protected:
 
         WorkUnitSpec main_wu{.name = "main", .kernels = kernel_names, .target_nodes = core};
         ProgramSpec spec{.name = "noc_atomic_ops", .kernels = kernel_specs, .work_units = {main_wu}};
-        program = experimental::MakeProgramFromSpec(*mesh_device_, spec);
-        experimental::SetProgramRunArgs(program, params);
+        program = Program(*mesh_device_, spec);
+        program.set_program_run_args(params);
         workload.add_program(device_range, std::move(program));
         RunProgram(mesh_device_, workload);
 
@@ -156,6 +157,24 @@ TEST_F(NocAtomicOpsFixture, TestAtomicCas) {
     const uint32_t observed = run("PROBE_CAS", 5u);
     log_info(LogTest, "CAS result: {} (expected 9: 5->9 on match, then no-op on mismatch)", observed);
     EXPECT_EQ(observed, 9u) << "Raw NOC_AT_INS_CAS did not compare-and-swap as expected.";
+}
+
+// AIHWE-6582: the NIU returns a corrupted pre-op word for an atomic at byte offset 0x8 of a 16B line.
+// Checks that a CAS at word 0 of its line, as EXTERNAL down()'s lock words are (dev_mem_map.h), returns the pre-op word
+// and swaps.
+TEST_F(NocAtomicOpsFixture, TestAtomicCasReturnAtLineWord0Aihwe6582) {
+    if (!is_quasar || !has_noc_cas4) {
+        GTEST_SKIP() << "noc_fast_atomic_cas4 on Quasar NOC API v2/v3 only";
+    }
+    constexpr uint32_t REPORT_OFF = 128u;
+    std::vector<uint32_t> report_init(2, 0u);
+    slow_dispatch::WriteToL1(*mesh_device_, core, l1_unreserved_base + REPORT_OFF, report_init);
+    run("PROBE_CAS_RET_WORD0", 0u);
+    slow_dispatch::ReadFromL1(*mesh_device_, core, l1_unreserved_base + REPORT_OFF, 2 * sizeof(uint32_t), result);
+    const std::vector<uint32_t>& report = result;
+    ASSERT_EQ(report.size(), 2u);
+    EXPECT_EQ(report[0], 5u) << "CAS at line offset 0 did not return the pre-op word";
+    EXPECT_EQ(report[1], 9u) << "CAS at line offset 0 did not swap";
 }
 
 // noc_fast_atomic_cas4 must return the pre-op word on success and on failure

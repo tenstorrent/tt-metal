@@ -32,6 +32,14 @@ constexpr uint32_t K_block_tiles = get_compile_time_arg_val(5);
 constexpr uint32_t N_block_tiles = get_compile_time_arg_val(6);
 constexpr uint32_t out_piece_tiles = get_named_compile_time_arg_val("out_piece_w");  // the compute's output pieces
 constexpr bool mcast = get_named_compile_time_arg_val("mcast");  // blocks go along the row in one multicast
+// The core grid and the in0 chain through it, from which each core computes its own position (AgmmCore).
+constexpr bool transpose_grid = get_named_compile_time_arg_val("transpose_grid");
+constexpr uint32_t grid_x = get_named_compile_time_arg_val("grid_x");
+constexpr uint32_t N_tiles_per_core = get_named_compile_time_arg_val("N_tiles_per_core");
+constexpr uint32_t k_blocks_per_core = get_named_compile_time_arg_val("k_blocks_per_core");
+constexpr uint32_t K_blocks = get_named_compile_time_arg_val("K_blocks");
+constexpr uint32_t in0_chain_len = get_named_compile_time_arg_val("in0_chain_len");
+constexpr bool in0_chain_increasing = get_named_compile_time_arg_val("in0_chain_increasing");
 constexpr uint32_t N_blocks_per_core = get_compile_time_arg_val(7);
 constexpr uint32_t in0_tile_size = get_compile_time_arg_val(8);
 constexpr uint32_t out_tile_size = get_compile_time_arg_val(9);
@@ -39,7 +47,8 @@ constexpr uint32_t in2_tile_size = get_compile_time_arg_val(10);
 constexpr uint32_t is_output_writer = get_compile_time_arg_val(11);
 constexpr uint32_t is_injector_core = get_compile_time_arg_val(12);
 constexpr uint32_t num_devices = get_compile_time_arg_val(13);
-constexpr uint32_t my_rank = get_compile_time_arg_val(14);
+// Compile-time arg 14 is unused: the rank is a common runtime arg, after the outputs, so every device of a range runs
+// one program.
 constexpr uint32_t in3_tile_size = get_compile_time_arg_val(15);
 constexpr uint32_t num_tiles_to_write_per_packet = get_compile_time_arg_val(16);
 constexpr uint32_t num_targets_forward_direction = get_compile_time_arg_val(17);
@@ -51,6 +60,11 @@ constexpr uint32_t N_tiles_per_chunk = get_compile_time_arg_val(21);
 // Per-chunk tile widths + prefix-sum offsets (from CHUNK_TILE_WIDTHS/CHUNK_TILE_OFFSETS defines).
 constexpr uint32_t chunk_tile_widths[N_chunks] = {CHUNK_TILE_WIDTHS};
 constexpr uint32_t chunk_tile_offsets[N_chunks + 1] = {CHUNK_TILE_OFFSETS};
+#ifdef GROUPED_N
+// Output-space chunk table (the SwiGLU chunk is half its weight width).
+constexpr uint32_t chunk_tile_widths_out[N_chunks] = {CHUNK_TILE_WIDTHS_OUT};
+constexpr uint32_t chunk_tile_offsets_out[N_chunks + 1] = {CHUNK_TILE_OFFSETS_OUT};
+#endif
 constexpr uint32_t K_tiles_per_device = get_compile_time_arg_val(22);
 constexpr uint32_t K_block_tail_tiles = get_compile_time_arg_val(23);
 constexpr uint32_t in0_parallel_axis_cores = get_compile_time_arg_val(24);
@@ -66,13 +80,7 @@ constexpr uint32_t num_mux_clients = get_compile_time_arg_val(29);
 
 constexpr uint32_t mux_arg_count = 30;
 
-constexpr ccl_routing_utils::line_unicast_route_info_t unicast_route_info_forward =
-    ccl_routing_utils::get_line_unicast_route_info_from_args<mux_arg_count>();
-
-constexpr ccl_routing_utils::line_unicast_route_info_t unicast_route_info_backward =
-    ccl_routing_utils::get_line_unicast_route_info_from_args<
-        mux_arg_count + ccl_routing_utils::num_line_unicast_args>();
-
+// The unicast routes' compile-time slots are unused: the routes are common runtime args, after the rank.
 constexpr uint32_t ct_arg_count = mux_arg_count + 2 * ccl_routing_utils::num_line_unicast_args;
 #else
 constexpr uint32_t ct_arg_count = 25;
@@ -124,33 +132,54 @@ void kernel_main() {
 
     // Output tensor addresses from common args
     const uint32_t out_addr_common_arg_start = cargidx;
+    // After the outputs, the values that differ per device: the rank, then the forward and backward unicast routes.
+    uint32_t device_arg_idx = out_addr_common_arg_start + N_chunks;
+    const uint32_t my_rank = get_common_arg_val<uint32_t>(device_arg_idx++);
+#ifdef USE_MUX
+    ccl_routing_utils::line_unicast_route_info_t unicast_route_info_forward;
+    unicast_route_info_forward.dst_mesh_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    unicast_route_info_forward.dst_chip_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    ccl_routing_utils::line_unicast_route_info_t unicast_route_info_backward;
+    unicast_route_info_backward.dst_mesh_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    unicast_route_info_backward.dst_chip_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+#else
+    device_arg_idx += 4;  // the unicast routes, used with the mux only
+#endif
+    // The relay semaphores, the same on every core.
+    const uint32_t in0_sender_semaphore_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    const uint32_t in0_receiver_semaphore_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    const uint32_t in0_valid_semaphore_id = get_common_arg_val<uint32_t>(device_arg_idx++);
+    // The in0 chain's fabric senders sit beside the mux at its far (high-coordinate) end.
+    constexpr uint32_t forward_in0_core_order_index = in0_chain_increasing ? in0_chain_len - 1 : 1;
+    constexpr uint32_t backward_in0_core_order_index = in0_chain_increasing ? in0_chain_len - 2 : 2;
 
-    // Load per-core runtime args
-    uint32_t argidx = 0;
-    const uint32_t is_sink_core = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_dest_noc_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_dest_noc_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_sender_noc_x = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_sender_noc_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_sender_semaphore_id = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_receiver_semaphore_id = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_valid_semaphore_id = get_arg_val<uint32_t>(argidx++);
+    // This core's position, in0 chain neighbours and N range. The common args end with the NoC coordinates of the
+    // grid's columns and rows.
+    const uint32_t noc_coords_arg = device_arg_idx;
+    const AgmmCore core = agmm_core<transpose_grid>();
+    const RelayChain in0_chain =
+        relay_chain<grid_x>(core, !transpose_grid, in0_chain_len, in0_chain_increasing, noc_coords_arg);
+    const uint32_t is_sink_core = in0_chain.is_sink;
+    const uint32_t in0_dest_noc_x = in0_chain.next_noc_x;
+    const uint32_t in0_dest_noc_y = in0_chain.next_noc_y;
+    const uint32_t in0_sender_noc_x = in0_chain.prev_noc_x;
+    const uint32_t in0_sender_noc_y = in0_chain.prev_noc_y;
     Semaphore<> in0_sender_sem(in0_sender_semaphore_id);
     Semaphore<> in0_receiver_sem(in0_receiver_semaphore_id);
     Semaphore<> in0_valid_sem(in0_valid_semaphore_id);
-    const uint32_t in0_idx = get_arg_val<uint32_t>(argidx++);
-    const uint32_t N_start_tile = get_arg_val<uint32_t>(argidx++);
-    const uint32_t N_end_tile = get_arg_val<uint32_t>(argidx++);
-    const uint32_t defer_write_k_block = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_noc0_x = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_noc0_y = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_injector_noc0_x = get_arg_val<uint32_t>(argidx++);
-    const uint8_t out_ready_sem_injector_noc0_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_core_order_index = get_arg_val<uint32_t>(argidx++);
-    [[maybe_unused]] const uint32_t in0_core_order_size = get_arg_val<uint32_t>(argidx++);
-    // Fabric-sender chain indices, supplied by the host (order: forward then backward)
-    const uint32_t forward_in0_core_order_index = get_arg_val<uint32_t>(argidx++);
-    const uint32_t backward_in0_core_order_index = get_arg_val<uint32_t>(argidx++);
+    const uint32_t in0_idx = core.in0_idx;
+    const uint32_t N_start_tile = N_tiles_per_core * core.in1_idx;
+    const uint32_t N_end_tile = N_start_tile + N_tiles_per_core;
+    // Defer the write to the K block with the same coordinate as the core
+    const uint32_t defer_write_k_block = std::min(core.y * k_blocks_per_core, K_blocks - 1);
+    const uint8_t out_ready_sem_noc0_x = get_common_arg_val<uint32_t>(noc_coords_arg + core.x);
+    const uint8_t out_ready_sem_noc0_y = get_common_arg_val<uint32_t>(noc_coords_arg + grid_x + core.y);
+    const uint8_t out_ready_sem_injector_noc0_x = in0_chain.injector_noc_x;
+    const uint8_t out_ready_sem_injector_noc0_y = in0_chain.injector_noc_y;
+    const uint32_t in0_core_order_index = in0_chain.index;
+
+    // Per-core runtime args: a fabric sender core's mux connection (and Fabric2D role)
+    [[maybe_unused]] uint32_t argidx = 0;
 
     // Tensor accessor for input tensor
     constexpr auto in0_args = TensorAccessorArgs<ct_arg_count>();
@@ -453,6 +482,11 @@ void kernel_main() {
         for (uint32_t n_block_iter = 0; n_block_iter < N_blocks_per_core; n_block_iter++) {
             uint32_t n_tile = N_start_tile + n_block_iter * N_block_tiles;
             uint32_t n_tile_end = std::min(n_tile + N_block_tiles, N_end_tile);
+#ifdef GROUPED_N
+            // Blocks never straddle the A / B boundary (host-checked), so the whole block maps contiguously.
+            n_tile_end = grp_phys_n(n_tile) + (n_tile_end - n_tile);
+            n_tile = grp_phys_n(n_tile);
+#endif
 
             for (uint32_t k_block_iter = 0; k_block_iter < K_num_blocks; k_block_iter++) {
                 if (defer_write && k_block_iter == defer_write_k_block) {
@@ -471,6 +505,38 @@ void kernel_main() {
                             defer_write_n_tile / 2,
                             defer_write_n_tile_end / 2);
                         cb_out.pop_front(out_block_num_tiles_swiglu);
+#elif defined(GROUPED_N)
+                        if (defer_write_n_tile >= GRP_A_TILES) {  // SwiGLU block: half width
+                            cb_out.wait_front(out_block_num_tiles / 2);
+                            write_block_sync_split<M_block_tiles, N_block_tiles / 2, N_chunks>(
+                                noc_obj,
+                                outputs_tuple,
+                                out0_shape,
+                                chunk_tile_widths_out,
+                                chunk_tile_offsets_out,
+                                cb_out.get_read_ptr(),
+                                out_tile_size,
+                                defer_write_m_tile,
+                                defer_write_m_tile_end,
+                                grp_out_n(defer_write_n_tile),
+                                grp_out_n(defer_write_n_tile_end));
+                            cb_out.pop_front(out_block_num_tiles / 2);
+                        } else {
+                            cb_out.wait_front(out_block_num_tiles);
+                            write_block_sync_split<M_block_tiles, N_block_tiles, N_chunks>(
+                                noc_obj,
+                                outputs_tuple,
+                                out0_shape,
+                                chunk_tile_widths_out,
+                                chunk_tile_offsets_out,
+                                cb_out.get_read_ptr(),
+                                out_tile_size,
+                                defer_write_m_tile,
+                                defer_write_m_tile_end,
+                                defer_write_n_tile,
+                                defer_write_n_tile_end);
+                            cb_out.pop_front(out_block_num_tiles);
+                        }
 #else
                         cb_out.wait_front(out_block_num_tiles);
                         uint32_t out_read_ptr = cb_out.get_read_ptr();
@@ -810,6 +876,7 @@ void kernel_main() {
             }
 #endif
 
+#ifndef K_FORWARD_ONLY
             if constexpr (!is_linear) {
                 k_forward = !k_forward;
             }
@@ -819,6 +886,7 @@ void kernel_main() {
             if constexpr (!is_linear) {
                 reuse_block = true;
             }
+#endif  // K_FORWARD_ONLY: every N block reads K forward from block 0 (no reuse), like Linear
 
             defer_write_m_tile = m_tile;
             defer_write_m_tile_end = m_tile_end;
@@ -834,7 +902,7 @@ void kernel_main() {
             if (!defer_write) {
                 if constexpr (is_output_writer) {
 #ifdef FUSE_SWIGLU
-                    write_block_sync_granular<M_block_tiles, out_N_block_tiles>(
+                    write_block_sync_granular<M_block_tiles, out_N_block_tiles, out_piece_tiles>(
                         noc_obj,
                         std::get<0>(outputs_tuple),
                         out_shape_swiglu,
@@ -844,6 +912,34 @@ void kernel_main() {
                         m_tile_end,
                         n_tile / 2,
                         n_tile_end / 2);
+#elif defined(GROUPED_N)
+                    if (n_tile >= GRP_A_TILES) {  // SwiGLU block: compute pushes N_block / 2 tiles per row
+                        write_block_sync_granular_split<M_block_tiles, N_block_tiles / 2, N_chunks>(
+                            noc_obj,
+                            outputs_tuple,
+                            out0_shape,
+                            chunk_tile_widths_out,
+                            chunk_tile_offsets_out,
+                            cb_out,
+                            out_tile_size,
+                            m_tile,
+                            m_tile_end,
+                            grp_out_n(n_tile),
+                            grp_out_n(n_tile_end));
+                    } else {
+                        write_block_sync_granular_split<M_block_tiles, N_block_tiles, N_chunks>(
+                            noc_obj,
+                            outputs_tuple,
+                            out0_shape,
+                            chunk_tile_widths_out,
+                            chunk_tile_offsets_out,
+                            cb_out,
+                            out_tile_size,
+                            m_tile,
+                            m_tile_end,
+                            n_tile,
+                            n_tile_end);
+                    }
 #else
                     // write_block_sync_granular_split is more generic (support multiple output tensors)
                     // But for N_chunks == 1 (non-split minimal_matmul), write_block_sync_granular should be faster

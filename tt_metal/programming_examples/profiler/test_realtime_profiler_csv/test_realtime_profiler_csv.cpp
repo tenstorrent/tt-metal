@@ -7,10 +7,10 @@
 // Similar to test_multi_op but uses the real-time profiler (D2H socket) and
 // RegisterProgramRealtimeProfilerCallback to stream records to a CSV.
 
-#include <tt-metalium/host_api.hpp>
-#include <tt-metalium/tt_metal.hpp>
-#include <tt-metalium/device.hpp>
-#include <tt-metalium/distributed.hpp>
+#include <tt-metalium/workload/legacy/host_api.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
+#include <tt-metalium/mesh/legacy/device.hpp>
+#include <tt-metalium/execution/distributed.hpp>
 #include <tt-metalium/experimental/realtime_profiler.hpp>
 
 #include <fmt/compile.h>
@@ -113,7 +113,7 @@ static void RunPrograms(const std::shared_ptr<distributed::MeshDevice>& mesh_dev
         program.set_runtime_id(static_cast<uint64_t>(i) + 1);
 
         workload.add_program(device_range, std::move(program));
-        EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+        EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
     }
 }
 

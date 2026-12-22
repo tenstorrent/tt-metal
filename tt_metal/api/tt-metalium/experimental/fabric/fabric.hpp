@@ -6,10 +6,10 @@
 
 #include <cstddef>
 #include <cstdint>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
-#include <tt-metalium/kernel_types.hpp>
-#include <tt-metalium/program.hpp>
+#include <tt-metalium/workload/legacy/kernel_types.hpp>
+#include <tt-metalium/workload/program.hpp>
 #include <tt-metalium/experimental/fabric/fabric_edm_types.hpp>
 // UMD: re-exports CoreType (used in append_fabric_connection/FabricHandle default params).
 #include <tt-umd/types/core_coordinates.hpp>
@@ -35,6 +35,9 @@ class ControlPlane;
 class FabricNodeId;
 enum class RoutingDirection;
 struct FabricEriscDatamoverConfig;
+namespace detail {
+class Metal2FabricMuxConfigAccess;
+}  // namespace detail
 // Maximum buffer size of one full-size fabric channel in `mesh_device`'s context.
 size_t get_tt_fabric_channel_buffer_size_bytes(const tt::tt_metal::distributed::MeshDevice& mesh_device);
 size_t get_tt_fabric_packet_header_size_bytes();
@@ -195,6 +198,11 @@ void SetFabricConfig(
     FabricManagerMode fabric_manager = FabricManagerMode::DEFAULT,
     FabricRouterConfig router_config = FabricRouterConfig{});
 
+// Returns the fabric configuration in effect in `mesh_device`'s context.
+FabricConfig GetFabricConfig(const tt::tt_metal::distributed::MeshDevice& mesh_device);
+
+// Same, in the default context.
+[[deprecated("Use the overload that takes a MeshDevice instead. This API will be removed after 2026-12-31.")]]
 FabricConfig GetFabricConfig();
 
 namespace experimental {
@@ -297,6 +305,25 @@ public:
 
     size_t get_memory_map_end_address() const;
 
+    // The get_memory_map_end_address() a config built with these arguments against `mesh_device` would have, without
+    // building one.
+    static size_t compute_memory_map_end_address(
+        const tt::tt_metal::distributed::MeshDevice& mesh_device,
+        uint8_t num_full_size_channels,
+        uint8_t num_header_only_channels,
+        uint8_t num_buffers_full_size_channel,
+        uint8_t num_buffers_header_only_channel,
+        size_t buffer_size_bytes_full_size_channel,
+        size_t base_l1_address);
+
+    // The address a mux's memory map must end by on a `core_type` core of `mesh_device`: the physical end of L1, or
+    // usable_l1_end_address when that is lower (0 means no lower bound). The constructor fails when the map ends past
+    // it, so compare compute_memory_map_end_address() against it to size a mux that will build.
+    static size_t compute_l1_end_address(
+        const tt::tt_metal::distributed::MeshDevice& mesh_device,
+        CoreType core_type = CoreType::WORKER,
+        size_t usable_l1_end_address = 0);
+
     // Returns vector of pairs of base addresses and size to clear
     std::vector<std::pair<size_t, size_t>> get_memory_regions_to_clear() const;
 
@@ -321,6 +348,16 @@ public:
     uint32_t get_l1_base_semaphore_id() const;
 
 private:
+    friend class detail::Metal2FabricMuxConfigAccess;
+
+    // Places the mux's L1 map in program-local L1 that the caller reserves on the mux core, instead of at the fixed
+    // base_l1_address: the mux reads the map's address from its first common runtime arg, and publishes it in
+    // semaphore `l1_base_semaphore_id` of the mux core once it is ready for traffic. Returns the number of bytes that
+    // the caller reserves. Clients connect as they do to a mux placed with place_in_program_local_l1.
+    // The config must be built with base_l1_address = 0. Worker muxes only. Call before
+    // get_fabric_mux_compile_time_args().
+    uint32_t place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id);
+
     // Checks that this config can move to program-local L1 and returns the size of the circular buffer that holds it.
     uint32_t validate_program_local_l1_placement() const;
 
@@ -349,6 +386,37 @@ private:
         size_t get_total_size() const;
     };
 
+    // The mux's L1 regions, in address order from the base address.
+    struct MemoryMap {
+        MemoryRegion status;
+        MemoryRegion local_fabric_router_status;
+        MemoryRegion termination_signal;
+        MemoryRegion connection_info;
+        MemoryRegion connection_handshake;
+        MemoryRegion flow_control;
+        MemoryRegion buffer_index;
+        MemoryRegion full_size_channels;
+        MemoryRegion header_only_channels;
+
+        // The end of the last region (header-only channels)
+        size_t get_end_address() const;
+    };
+
+    // Lays out the mux's L1 regions from `base_l1_address`. The constructor and compute_memory_map_end_address() both
+    // use it, so the end address a caller budgets with is the one the mux gets.
+    static MemoryMap lay_out_memory_map(
+        size_t base_l1_address,
+        size_t noc_aligned_address_size_bytes,
+        uint8_t num_full_size_channels,
+        uint8_t num_header_only_channels,
+        uint8_t num_buffers_full_size_channel,
+        uint8_t num_buffers_header_only_channel,
+        size_t buffer_size_bytes_full_size_channel,
+        size_t buffer_size_bytes_header_only_channel);
+
+    // A channel built with 0 buffers gets default_num_buffers, so its kernel compiles; it carries no traffic.
+    static uint8_t num_buffers_or_default(uint8_t num_buffers);
+
     CoreType core_type_ = CoreType::WORKER;
     uint8_t core_type_index_ = 0;
 
@@ -361,9 +429,6 @@ private:
     size_t buffer_size_bytes_full_size_channel_ = 0;
     size_t buffer_size_bytes_header_only_channel_ = 0;
 
-    size_t full_size_channel_size_bytes_ = 0;
-    size_t header_only_channel_size_bytes_ = 0;
-
     size_t num_full_size_channel_iters_ = default_num_full_size_channel_iters;
     size_t num_iters_between_teardown_checks_ = default_num_iters_between_teardown_checks;
     // The fabric endpoints the mux can connect to, read from the fabric context when the config is built. A channel
@@ -373,23 +438,18 @@ private:
     size_t fabric_tensix_channel_num_buffers_ = 0;
     size_t fabric_endpoint_status_address_ = 0;
 
-    // memory regions
-    MemoryRegion status_region_{};
-    MemoryRegion local_fabric_router_status_region_{};
-    MemoryRegion termination_signal_region_{};
-    MemoryRegion connection_info_region_{};
-    MemoryRegion connection_handshake_region_{};
-    MemoryRegion flow_control_region_{};
-    MemoryRegion buffer_index_region_{};
-    MemoryRegion full_size_channels_region_{};
-    MemoryRegion header_only_channels_region_{};
+    MemoryMap memory_map_{};
 
-    size_t memory_map_end_address_;
-
-    // Set by place_in_program_local_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1. Only place_in_program_local_l1 sets
+    // program_local_l1_cb_index_.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;
+    // Set by place_in_caller_reserved_l1: the mux reads its map's address from its first common runtime arg.
+    bool l1_base_in_common_runtime_arg_ = false;
+
+    // The compile-time arg that tells the mux kernel where its map is.
+    uint32_t l1_placement_compile_time_arg() const;
 };
 
 /*
@@ -446,6 +506,7 @@ public:
     void place_in_program_local_l1(tt::tt_metal::Program& program, const tt::tt_metal::CoreRangeSet& mux_cores);
 
 private:
+    friend class detail::Metal2FabricMuxConfigAccess;
     friend void add_fabric_mux_v2_to_program(
         tt::tt_metal::Program& program,
         const FabricMuxV2Config& config,
@@ -477,6 +538,16 @@ private:
         uint32_t link_idx,
         tt::tt_metal::NOC forwarder_noc);
 
+    // Places the mux's L1 map in program-local L1 that the caller reserves on the mux core, instead of at the fixed
+    // base_l1_address: the forwarder and the manager read the map's address from their first common runtime arg, and
+    // the mux publishes it in semaphore `l1_base_semaphore_id` of the mux core when it starts. Returns the number of
+    // bytes that the caller reserves. Clients connect as they do to a mux placed with place_in_program_local_l1.
+    // The config must be built with base_l1_address = 0. Call before get_fabric_mux_v2_named_compile_time_args() and
+    // append_client_connection_rt_args().
+    uint32_t place_in_caller_reserved_l1(uint32_t l1_base_semaphore_id);
+
+    // The named compile-time args of the mux's forwarder and manager kernels, without the ids of the two mux-core
+    // semaphores that add_fabric_mux_v2_to_program adds.
     std::unordered_map<std::string, uint32_t> get_fabric_mux_v2_named_compile_time_args() const;
     void validate_logical_channel_id(uint8_t logical_channel_id) const;
     // Checks that this config can move to program-local L1 and returns the size of the circular buffer that holds it.
@@ -512,10 +583,16 @@ private:
 
     size_t memory_map_end_address_ = 0;
 
-    // Set by place_in_program_local_l1.
+    // Set by place_in_program_local_l1 or place_in_caller_reserved_l1. Only place_in_program_local_l1 sets
+    // program_local_l1_cb_index_.
     bool in_program_local_l1_ = false;
     uint8_t program_local_l1_cb_index_ = 0;
     uint32_t l1_base_semaphore_id_ = 0;
+    // Set by place_in_caller_reserved_l1: the mux reads its map's address from its first common runtime arg.
+    bool l1_base_in_common_runtime_arg_ = false;
+
+    // The compile-time arg that tells the mux kernels where their map is.
+    uint32_t l1_placement_compile_time_arg() const;
 };
 
 void add_fabric_mux_v2_to_program(

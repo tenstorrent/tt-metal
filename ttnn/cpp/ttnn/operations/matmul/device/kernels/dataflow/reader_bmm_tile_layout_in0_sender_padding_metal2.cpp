@@ -53,6 +53,9 @@
 #include "api/scratchpad.h"
 #include "experimental/kernel_args.h"
 #include "ttnn/cpp/ttnn/kernel_lib/mcast/kernel/mcast_args_metal2.hpp"
+#ifdef BATCH_BROADCAST
+#include "ttnn/operations/matmul/device/kernels/dataflow/batch_broadcast_offset.hpp"
+#endif
 
 void kernel_main() {
 #ifdef FUSE_OP
@@ -145,12 +148,11 @@ void kernel_main() {
     // in0 is filled here (from DRAM or from the local shard) and drained by the compute kernel.
     constexpr auto dfb_id_in0 = dfb::in0;
     constexpr uint32_t in0_single_tile_size_bytes = get_tile_size(dfb_id_in0);
-    // Tiles whose size is not a multiple of the DRAM alignment are padded to it in DRAM, and the
-    // interleaved in0 buffer entries are sized to match (see the program factory). The NOC reads the
-    // unpadded tile of data into each padded slot, and tiles are laid out / multicast at the padded
-    // stride. No-op when already aligned. The sharded path keeps the natural (unpadded) stride.
+    // Interleaved tiles are laid out in L1 at their tile size rounded up to NOC_DRAM_READ_ALIGNMENT_BYTES
+    // (64 B on Blackhole, 32 B on Wormhole, 1 B on Quasar so MX tiles keep their hardware stride).
     constexpr uint32_t in0_aligned_tile_size_bytes =
-        (in0_single_tile_size_bytes + (DRAM_ALIGNMENT - 1)) & ~(DRAM_ALIGNMENT - 1);
+        ((in0_single_tile_size_bytes + NOC_DRAM_READ_ALIGNMENT_BYTES - 1) / NOC_DRAM_READ_ALIGNMENT_BYTES) *
+        NOC_DRAM_READ_ALIGNMENT_BYTES;
 #ifdef IN0_SHARDED
     constexpr uint32_t in0_block_size_bytes = in0_block_num_tiles * in0_single_tile_size_bytes;
 #else
@@ -226,7 +228,16 @@ void kernel_main() {
     constexpr bool in0_reread_per_batch = in0_reuse_in_dfb && !in0_replay_in_buffer;
     constexpr uint32_t in0_num_batches_read = in0_reread_per_batch ? in1_B : in0_B;
 
+#ifdef BATCH_BROADCAST
+    // Each batch starts at the broadcast offset from this core's batch-0 tile, replacing the MtKt advance.
+    const uint32_t in0_core_start_tile_id = in0_tensor_start_tile_id;
+    constexpr auto batch_dims = get_arg(args::batch_dims);
+    constexpr auto in0_batch_strides = get_arg(args::in0_batch_strides);
+#endif
     for (uint32_t b = 0; b < in0_num_batches_read; ++b) {
+#ifdef BATCH_BROADCAST
+        in0_tensor_start_tile_id = in0_core_start_tile_id + batch_broadcast_offset(b, batch_dims, in0_batch_strides);
+#endif
         [[maybe_unused]] const uint32_t in0_batch_start_tile_id = in0_tensor_start_tile_id;
 #ifdef SPARSITY
         if constexpr (batchB > 0 && !use_indices) {

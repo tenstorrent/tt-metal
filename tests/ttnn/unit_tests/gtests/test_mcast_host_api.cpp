@@ -12,9 +12,9 @@
 #include "ttnn_test_fixtures.hpp"
 #include <tt-metalium/workload/specification/program_spec.hpp>
 #include <tt-metalium/workload/run_args/program_run_args.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/tt_metal.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/execution/slow_dispatch.hpp>
 #include "distributed/mesh_device_impl.hpp"
 
 namespace ttnn::kernel_lib::host::api_test {
@@ -399,7 +399,8 @@ TEST_F(McastFixture, DescriptorSpecAndDirectAttachmentParity) {
         args.kernel_run_args.front().advanced_options.runtime_varargs[core] = {words[0], words[1]};
     }
     channel.attach(spec, args, "channel", targets);
-    EXPECT_EQ(spec.semaphores.size(), 2u);
+    // Rotating Flag: data-ready, consumer-ready and signal-source.
+    EXPECT_EQ(spec.semaphores.size(), 3u);
     const auto& spec_kernel = spec.kernels.front();
     const auto spec_ct_base = spec_kernel.compile_time_args.get("channel_mcast_ct_base").value().to_uint32();
     EXPECT_EQ(
@@ -414,8 +415,8 @@ TEST_F(McastFixture, DescriptorSpecAndDirectAttachmentParity) {
     auto copied_args = args;
     Mcast second(*device_, McastConfig{.handshake = false}, receivers, 4);
     second.attach(copied_spec, copied_args, "second", targets);
-    EXPECT_EQ(copied_spec.semaphores.size(), 3u);
-    EXPECT_EQ(spec.semaphores.size(), 2u);
+    EXPECT_EQ(copied_spec.semaphores.size(), 4u);
+    EXPECT_EQ(spec.semaphores.size(), 3u);
     for (const auto& [core, words] : args.kernel_run_args.front().advanced_options.runtime_varargs) {
         const auto expanded = copied_args.kernel_run_args.front().advanced_options.runtime_varargs.get(core).value();
         EXPECT_GT(expanded.size(), words.size());
@@ -547,7 +548,7 @@ void run_mixed_ack_device(tt::tt_metal::distributed::MeshDevice& device, NOC noc
         .work_units = {{.name = "mixed", .kernels = {targets.front()}, .target_nodes = receivers}}};
     m2::ProgramRunArgs args;
     channel.attach(spec, args, "channel", targets);
-    auto workload = m2::experimental::MakeMeshWorkloadFromSpec(device, spec);
+    m2::distributed::MeshWorkload workload(device, spec);
     auto* physical = device.impl().get_devices().front();
     for (uint32_t run = 0; run < 3; ++run) {
         auto invocation = args;
@@ -562,9 +563,9 @@ void run_mixed_ack_device(tt::tt_metal::distributed::MeshDevice& device, NOC noc
             tt::tt_metal::detail::WriteToDeviceL1(physical, core, report_addr, zero);
         }
         for (auto& [region, program] : workload.get_programs()) {
-            m2::experimental::SetProgramRunArgs(program, invocation);
+            program.set_program_run_args(invocation);
         }
-        EnqueueMeshWorkload(device.mesh_command_queue(), workload, true);
+        EnqueueMeshWorkload(device.mesh_command_queue(0), workload, true);
         for (const auto& core : corerange_to_cores(receivers)) {
             std::vector<uint32_t> address, results;
             tt::tt_metal::detail::ReadFromDeviceL1(physical, core, report_addr, 4, address);

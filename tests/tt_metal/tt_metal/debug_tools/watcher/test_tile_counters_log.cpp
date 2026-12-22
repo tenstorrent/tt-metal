@@ -10,10 +10,11 @@
 #include <vector>
 
 #include <fmt/format.h>
-#include <tt-metalium/distributed.hpp>
-#include <tt-metalium/core_coord.hpp>
+#include <tt-metalium/execution/distributed.hpp>
+#include <tt-metalium/vocabulary/core_coord.hpp>
 #include <tt-logger/tt-logger.hpp>
-#include <tt-metalium/experimental/metal2_host_api/program.hpp>
+#include <tt-metalium/workload/mesh_workload.hpp>
+#include <tt-metalium/workload/specification/program_spec.hpp>
 #include "debug_tools_fixture.hpp"
 #include "debug_tools_test_utils.hpp"
 #include "impl/context/metal_context.hpp"
@@ -123,10 +124,10 @@ void RunTest(
         .work_units = {wu},
     };
 
-    Program program = tt_metal::experimental::MakeProgramFromSpec(*mesh_device, spec);
+    Program program(*mesh_device, spec);
     workload.add_program(device_range, std::move(program));
 
-    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(), workload, false);
+    distributed::EnqueueMeshWorkload(mesh_device->mesh_command_queue(0), workload, false);
 
     std::string mode_name = use_remapper ? "remapper" : "bypass";
     log_info(
@@ -162,7 +163,7 @@ void RunTest(
     auto release_threads = [&]() {
         std::vector<uint32_t> release_data = {1};
         slow_dispatch::WriteToL1(*mesh_device, logical_core, tensix_sync_addr, release_data);
-        distributed::Finish(mesh_device->mesh_command_queue());
+        distributed::Finish(mesh_device->mesh_command_queue(0));
     };
 
     constexpr uint32_t timeout_ms = 30000;

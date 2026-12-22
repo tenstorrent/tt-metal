@@ -26,6 +26,10 @@ struct IntermeshVCConfig;
  * VC config. Per-router wiring, family maxima, and injection flags share these derivations.
  */
 
+// A Z intermesh landing feeds every cardinal on VC1, or only N/S on VC0 when VC1 is disabled.
+// An unwired egress has no target VC.
+std::optional<uint32_t> target_vc_from_z_boundary(RoutingDirection egress, bool intermesh_vc_disabled);
+
 /**
  * @brief The turn-matrix primitive: does the router facing `producer_direction` wire into the
  * router facing `egress_direction` on the same chip?
@@ -35,8 +39,8 @@ struct IntermeshVCConfig;
  * landing can begin Y. `express_axis` decides which side of that rule the chord is on: a chord
  * along Y is protected Y, a chord along X is an X resource. Z egress requires a local Z role.
  * Non-express mode (ExpressAxis::NONE) preserves cardinal wiring and targets Z only for an
- * intermesh boundary. Boundary producers wire only on VC1 (on VC0 with intermesh_vc_disabled);
- * all other producer roles are VC-independent.
+ * intermesh boundary. This primitive assumes VC1 for a Z boundary. Callers with a configured
+ * boundary use target_vc_from_z_boundary(). All other producer roles are VC-independent.
  */
 bool wires_into(
     RoutingDirection producer_direction,
@@ -112,6 +116,10 @@ struct RouterVcShape {
     std::array<uint32_t, builder_config::MAX_NUM_VCS> receiver_counts{};
     std::array<uint32_t, builder_config::MAX_NUM_VCS> receiver_flat_base{};
 
+    std::optional<uint32_t> host_rdma_channel;
+
+    std::array<uint32_t, builder_config::MAX_NUM_VCS> producer_sender_counts() const;
+
     // Bounds-checked (vc, channel) to flat-index conversion.
     uint32_t flat_sender_id(uint32_t vc, uint32_t channel) const {
         TT_FATAL(
@@ -141,6 +149,9 @@ struct RouterVcShape {
  * with zero VC1 channels. The derivation emits all flat bases and enforces the channel ceilings.
  * Reading facing capability and Z role from one capability set prevents inconsistent inputs.
  */
+// Fill the flat-index bases from the counts and enforce the channel ceilings.
+void finalize_vc_shape_bases(RouterVcShape& shape);
+
 RouterVcShape router_vc_shape(
     Topology topology,
     RoutingDirection facing,
