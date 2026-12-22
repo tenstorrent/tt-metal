@@ -700,7 +700,16 @@ def test_reduce_block_row_stride(device):
     for dim, Ht, Wt, NC, rs in cases:
         x, golden = _make_input_strided(device, dim, Ht, Wt, NC, rs)
         out = run_op(
-            x, variant="accumulate_via_add", dim=dim, Ht=Ht, Wt=Wt, NC=NC, accum="fp32", kernel_iters=2, row_stride=rs
+            x,
+            variant="accumulate_via_add",
+            dim=dim,
+            Ht=Ht,
+            Wt=Wt,
+            NC=NC,
+            accum="fp32",
+            kernel_iters=2,
+            policy="wait_upfront",
+            row_stride=rs,
         )
         got = _readout(out, dim)
         assert got.numel() == golden.numel(), f"{dim}: {got.numel()} values, expected {golden.numel()}"
@@ -725,7 +734,17 @@ def test_reduce_block_col_chunk_limit(device):
     for Ht, Wt, NC in [(2, 16, 1), (2, 17, 1), (3, 24, 1), (2, 32, 1), (4, 32, 1), (2, 16, 2)]:
         x, golden = _make_input(device, "col", Ht, Wt, NC)
         for accum in ("fp32", "bf16"):
-            out = run_op(x, variant="accumulate_via_add", dim="col", Ht=Ht, Wt=Wt, NC=NC, accum=accum, kernel_iters=2)
+            out = run_op(
+                x,
+                variant="accumulate_via_add",
+                dim="col",
+                Ht=Ht,
+                Wt=Wt,
+                NC=NC,
+                accum=accum,
+                kernel_iters=2,
+                policy="wait_upfront",
+            )
             assert list(out.shape) == list(output_shape("col", Ht, Wt, NC))
             got = _readout(out, "col")
             assert got.numel() == golden.numel(), f"col Wt={Wt} NC={NC}: {got.numel()} vs {golden.numel()}"

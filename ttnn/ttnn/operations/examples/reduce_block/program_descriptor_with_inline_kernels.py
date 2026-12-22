@@ -439,7 +439,7 @@ ALWI void do_accum_chunk(
     constexpr ReduceDim RDIM = (dim == 0u)   ? ReduceDim::REDUCE_ROW
                                : (dim == 1u) ? ReduceDim::REDUCE_COL
                                              : ReduceDim::REDUCE_SCALAR;
-    constexpr auto POLICY = ReduceInputPolicy::BulkWaitBulkPop;
+    constexpr auto POLICY = ReduceInputPolicy::WaitUpfrontNoPop;
     constexpr auto RECFG = ReduceDataFormatReconfigMode::INPUT_AND_OUTPUT;
     constexpr auto ALG = ReduceAlgorithm::TileSum;
     if (is_last) {
@@ -491,10 +491,11 @@ void kernel_main() {
     // (RECFG=INPUT_AND_OUTPUT) as the output alternates cb_acc (non-last) / cb_out (last).
     compute_kernel_hw_startup(cb_in, cb_in, cb_out);
 
+    // WaitUpfrontNoPop leaves the sharded input resident across all chunks and iterations.
+    cb_reserve_back(cb_in, in_tiles);
+    cb_push_back(cb_in, in_tiles);
     for (uint32_t iter = 0; iter < kernel_iters; ++iter) {
         for (uint32_t c = 0; c < num_chunks; ++c) {
-            cb_reserve_back(cb_in, in_tiles);
-            cb_push_back(cb_in, in_tiles);  // re-arm the resident block for this chunk
             do_accum_chunk<dim, mean_scale_bits>(c, (c + 1u == num_chunks), SHAPE, ML, PM, RELOAD);
         }
         if (iter + 1 < kernel_iters) {
@@ -691,8 +692,8 @@ def create_program_descriptor(
         # No-pop policies keep the input resident and bulk-reserve the outputs; exercise them aligned +
         # contiguous + no-accumulate here (the paths compose with partial/row_stride in the library, but the
         # example wiring for those is proven on the bulk policy).
-        if policy in _NO_POP and (partial_elems or row_stride):
-            raise ValueError("no-pop policies are exercised aligned + contiguous in this example")
+        if policy in _NO_POP and partial_elems:
+            raise ValueError("no-pop policies are exercised tile-aligned in this example")
     if avg_direct and variant != "accumulate_via_add":
         raise ValueError("avg_direct (reduce<AVG> geometry 1/N) is an accumulate_via_add lever")
     if avg_direct and partial_elems:
@@ -716,14 +717,14 @@ def create_program_descriptor(
         if dim not in ("row", "col"):
             raise ValueError("within_tile='skip' is exercised on row/col in this example")
     if row_stride:
-        # row_stride (a wider resident block, padded rows) is a library AccumulateViaAdd feature: reduce the
-        # first Wt columns of each row_stride-wide row. ROW/COL only, indexed (not streaming), no partial.
+        # row_stride (a wider resident block, padded rows) is a resident-input feature (WaitUpfrontNoPop /
+        # NoWaitNoPop): reduce the first Wt columns of each row_stride-wide row. ROW/COL only, no partial.
         if variant != "accumulate_via_add":
             raise ValueError("row_stride needs variant=accumulate_via_add")
         if dim not in ("row", "col"):
             raise ValueError("row_stride is supported for row/col only (scalar walks a 2-D block)")
-        if policy == "stream":
-            raise ValueError("row_stride is incompatible with stream (a pure contiguous stream)")
+        if policy not in _NO_POP:
+            raise ValueError("row_stride applies to resident policies (wait_upfront / no_wait)")
         if partial_elems:
             raise ValueError("row_stride + partial not supported")
         if row_stride < Wt:
