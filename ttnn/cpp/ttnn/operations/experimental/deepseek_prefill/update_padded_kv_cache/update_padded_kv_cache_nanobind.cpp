@@ -83,15 +83,16 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                     input is TILE BF16 latent and cache is ROW_MAJOR BF16, with width equal to
                     the sum of the two input widths. Packing and untilization are fused into
                     the cache write; both inputs must be interleaved, single-batch, single-head.
-                scales (ttnn.Tensor, optional): Select scaled-FP8 packing. Input is ROW_MAJOR
-                    FP8_E4M3 latent (512 values), scales is ROW_MAJOR FP32 (4 values), and rope
-                    is BF16 (64 values), ROW_MAJOR or TILE. Tiled RoPE is untilized inside this
-                    operation using LLK. Cache is ROW_MAJOR FP8_E4M3 with 656-byte
-                    rows containing the three fields. All fields share leading shapes.
+                    With a scaled-FP8 cache (ROW_MAJOR FP8_E4M3, 656-byte rows), the op quantizes
+                    the TILE BF16 latent (512 values) itself, per token and 128-value block with
+                    power-of-two scales, as ``per_token_cast_to_fp8(round_scale_to_power_of_two=True)``
+                    does.
                 input_row_offset (int, optional, tensor form): first input row (token, multiple of 32)
                     to write; with ``input_rows``, write rows ``[input_row_offset, input_row_offset +
                     input_rows)`` of every head as if that slice were the input. Plain page copy only.
                 input_rows (int, optional, tensor form): rows in the window (multiple of 32).
+                sub_core_grids (ttnn.CoreRangeSet, optional): the cores the program may run on, e.g. one sub-device's
+                    (default: every worker core).
 
             Returns:
                 ttnn.Tensor: handle to `cache` with the new slab written in place.
@@ -109,7 +110,7 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 std::optional<uint32_t>,
                 std::optional<uint32_t>,
                 const std::optional<Tensor>&,
-                const std::optional<Tensor>&>(&update_padded_kv_cache),
+                const std::optional<tt::tt_metal::CoreRangeSet>&>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx"),
@@ -120,7 +121,7 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("valid_global") = nb::none(),
             nb::arg("tp_axis") = nb::none(),
             nb::arg("rope").noconvert() = nb::none(),
-            nb::arg("scales").noconvert() = nb::none()),
+            nb::arg("sub_core_grids") = nb::none()),
         // Per-element-tensor form (traceable).
         ttnn::overload_t(
             nb::overload_cast<
@@ -134,9 +135,9 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
                 const std::optional<Tensor>&,
                 std::optional<uint32_t>,
                 const std::optional<Tensor>&,
-                const std::optional<Tensor>&,
                 uint32_t,
-                std::optional<uint32_t>>(&update_padded_kv_cache),
+                std::optional<uint32_t>,
+                const std::optional<tt::tt_metal::CoreRangeSet>&>(&update_padded_kv_cache),
             nb::arg("cache").noconvert(),
             nb::arg("input").noconvert(),
             nb::arg("slot_idx").noconvert(),
@@ -147,9 +148,9 @@ void bind_update_padded_kv_cache(nb::module_& mod) {
             nb::arg("valid_global").noconvert() = nb::none(),
             nb::arg("tp_axis") = nb::none(),
             nb::arg("rope").noconvert() = nb::none(),
-            nb::arg("scales").noconvert() = nb::none(),
             nb::arg("input_row_offset") = 0,
-            nb::arg("input_rows") = nb::none()));
+            nb::arg("input_rows") = nb::none(),
+            nb::arg("sub_core_grids") = nb::none()));
 }
 
 void bind_read_padded_kv_cache(nb::module_& mod) {
@@ -200,6 +201,56 @@ void bind_read_padded_kv_cache(nb::module_& mod) {
         nb::arg("output").noconvert() = nb::none());
 }
 
+void bind_write_sliding_window_kv_cache(nb::module_& mod) {
+    using ttnn::Tensor;
+    using ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::write_sliding_window_kv_cache;
+    ttnn::bind_function<"write_sliding_window_kv_cache", "ttnn.experimental.deepseek_prefill.">(
+        mod,
+        R"doc(
+            Write the trailing tokens of a replicated TILE bfloat8_b chunk into a fixed-size circular
+            ring cache of height ``ring_size = cache.shape[-2]`` at ``token_position % ring_size``.
+
+            Tokens older than ``valid_global - ring_size`` are skipped, and when ``valid_global > ring_size``
+            and ``valid_global % 32 != 0``, the shared boundary tile is spliced bit-exact in bfloat8_b so
+            neither older in-window tokens nor newer tokens are clobbered. In place: returns ``cache``.
+
+            Use sp_factor=1 for natural token order. For an SP all-gather of rotated prefill rows,
+            pass the number of gathered shards so a mid-chunk resume is mapped back to token order.
+            Supports both scalar (eager) and 1-element uint32 DRAM tensor (traceable) metadata overloads.
+        )doc",
+        // Scalar form (eager).
+        ttnn::overload_t(
+            nb::overload_cast<const Tensor&, const Tensor&, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>(
+                &write_sliding_window_kv_cache),
+            nb::arg("cache").noconvert(),
+            nb::arg("input").noconvert(),
+            nb::arg("slot_idx"),
+            nb::arg("layer_idx"),
+            nb::arg("num_layers"),
+            nb::arg("kv_actual_global"),
+            nb::arg("valid_global"),
+            nb::arg("sp_factor") = 1),
+        // Tensor form (traceable).
+        ttnn::overload_t(
+            nb::overload_cast<
+                const Tensor&,
+                const Tensor&,
+                const Tensor&,
+                const Tensor&,
+                const Tensor&,
+                uint32_t,
+                uint32_t,
+                uint32_t>(&write_sliding_window_kv_cache),
+            nb::arg("cache").noconvert(),
+            nb::arg("input").noconvert(),
+            nb::arg("slot_idx").noconvert(),
+            nb::arg("kv_actual_global").noconvert(),
+            nb::arg("valid_global").noconvert(),
+            nb::arg("layer_idx"),
+            nb::arg("num_layers"),
+            nb::arg("sp_factor") = 1));
+}
+
 }  // namespace ttnn::operations::experimental::deepseek_prefill::update_padded_kv_cache::detail
 
 namespace ttnn::operations::experimental::deepseek_prefill::detail {
@@ -207,6 +258,7 @@ namespace ttnn::operations::experimental::deepseek_prefill::detail {
 void bind_update_padded_kv_cache(::nanobind::module_& mod) {
     update_padded_kv_cache::detail::bind_update_padded_kv_cache(mod);
     update_padded_kv_cache::detail::bind_read_padded_kv_cache(mod);
+    update_padded_kv_cache::detail::bind_write_sliding_window_kv_cache(mod);
 }
 
 }  // namespace ttnn::operations::experimental::deepseek_prefill::detail

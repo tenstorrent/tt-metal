@@ -130,16 +130,22 @@ def load_vision_state_dict(model_path):
     tensorbins are complete. The vision encoders are not part of that cache, so on a
     warm run they must read their weights from the checkpoint themselves: the 31B
     SigLIP tower and the 12B unified embedder (~1.1 GB / ~80 MB) via the safetensors
-    index, selecting only the vision keys. Hub ids resolve to the local snapshot.
+    index, selecting only the vision keys. Hub ids resolve to the local snapshot, else to the served checkpoint.
     """
     import glob
     from pathlib import Path
 
     path = Path(model_path)
     if not path.is_dir():
-        from huggingface_hub import snapshot_download
+        # A hub id: the local snapshot, as load_state_dict resolves it. huggingface_hub 1.x raises
+        # (IncompleteSnapshotError) for a snapshot that holds only the config and tokenizer vLLM fetched; the served
+        # checkpoint below then serves.
+        try:
+            from huggingface_hub import snapshot_download
 
-        path = Path(snapshot_download(str(model_path), local_files_only=True))
+            path = Path(snapshot_download(str(model_path), local_files_only=True))
+        except Exception as e:
+            logger.info(f"No complete local snapshot for {model_path} ({e}); trying the served checkpoint")
     files = sorted(glob.glob(str(path / "*.safetensors")))
     if not files:
         # The served checkpoint (tt-inference-server's MODEL_WEIGHTS_DIR / HF_MODEL
@@ -3161,8 +3167,9 @@ class ChunkedPrefillPageTableGuardMixin:
 
     def _g4_capture_sampling_traces(self, prepared, recorded) -> None:
         """After a decode-trace capture outside the warmup (a guard re-capture, a bucket first used late): capture
-        the plain sampling keys this bucket replays, bound to the key's logits and token-feedback buffers, so no key
-        falls back to eager sampling for the rest of the process. Only keys whose programs ran before are captured
+        the plain greedy (force-argmax) key this bucket replays, bound to the key's logits and token-feedback
+        buffers, so it does not fall back to eager sampling for the rest of the process (a drawing key samples eagerly:
+        its seeds change every step, ``_Gemma4HostSeedManager``). Only keys whose programs ran before are captured
         (``skip_precompile``: a pre-compile pass would overwrite the feedback token of a live request)."""
         if not prepared.get("on_device_sampling") or self._g4_decode_warmup_open():
             return
@@ -3188,23 +3195,15 @@ class ChunkedPrefillPageTableGuardMixin:
                 sampling._penalties_active = False
                 sampling._log_probs_active = False
                 log_probs.set_log_probs_mode(False, num_logprobs=0)
-                for force_argmax in (True, False):
-                    if (False, False, force_argmax) not in warm:
-                        continue
-                    if force_argmax and not tt_sampling._allow_force_argmax_sampling:
-                        continue
-                    if not force_argmax and not getattr(tt_sampling, "_allow_topk_sampling", True):
-                        continue
-                    tt_sampling._force_argmax_sampling = force_argmax
-                    _, slot = sampling._trace_slot(False, False, force_argmax, False)
-                    if slot["id"] is not None:
-                        continue
-                    sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
-                    logger.info(
-                        "Gemma4 sampling trace: captured bucket {} force_argmax={} after a decode-trace capture",
-                        sampling._active_trace_bucket,
-                        force_argmax,
-                    )
+                if (False, False, True) in warm and tt_sampling._allow_force_argmax_sampling:
+                    tt_sampling._force_argmax_sampling = True
+                    _, slot = sampling._trace_slot(False, False, True, False)
+                    if slot["id"] is None:
+                        sampling.capture_trace(logits, tt_out_tok=tt_out_tok, skip_precompile=True)
+                        logger.info(
+                            "Gemma4 sampling trace: captured bucket {} (greedy) after a decode-trace capture",
+                            sampling._active_trace_bucket,
+                        )
             finally:
                 sampling._penalties_active = saved[0]
                 sampling._log_probs_active = saved[1]

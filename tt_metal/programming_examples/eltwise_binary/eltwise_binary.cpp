@@ -6,6 +6,7 @@
 #include <tt-metalium/workload/legacy/host_api.hpp>
 #include <tt-metalium/mesh/legacy/device.hpp>
 #include <tt-metalium/data_formats/bfloat16.hpp>
+#include <tt-metalium/data_formats/tilize_utils.hpp>
 #include <tt-metalium/workload/legacy/tensor_accessor_args.hpp>
 #include <tt-metalium/execution/distributed.hpp>
 #include <cstddef>
@@ -30,7 +31,7 @@ int main(int /*argc*/, char** /*argv*/) {
         std::shared_ptr<distributed::MeshDevice> mesh_device = distributed::MeshDevice::create_unit_mesh(device_id);
 
         // Submit work via a mesh command queue: data uploads/downloads and program execution.
-        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue();
+        distributed::MeshCommandQueue& cq = mesh_device->mesh_command_queue(0);
         // A program is a collection of kernels. Note that unlike OpenCL/CUDA where every core must run the
         // same kernel at a given time. Metalium allows you to run different kernels on different cores
         // simultaneously.
@@ -49,6 +50,9 @@ int main(int /*argc*/, char** /*argv*/) {
         constexpr uint32_t n_tiles = 64;
         constexpr uint32_t elements_per_tile = tt::constants::TILE_WIDTH * tt::constants::TILE_HEIGHT;
         constexpr uint32_t tile_size_bytes = sizeof(bfloat16) * elements_per_tile;
+        // Each input is a row-major matrix that is one tile high and n_tiles tiles wide.
+        constexpr uint32_t n_rows = tt::constants::TILE_HEIGHT;
+        constexpr uint32_t n_cols = n_tiles * tt::constants::TILE_WIDTH;
 
         // Create 3 DRAM-backed mesh buffers: two inputs (src0, src1) and one output (dst).
         distributed::DeviceLocalBufferConfig dram_config{
@@ -76,9 +80,14 @@ int main(int /*argc*/, char** /*argv*/) {
         constexpr float val_to_add = -1.0f;
         std::vector<bfloat16> b_data(elements_per_tile * n_tiles, bfloat16(val_to_add));
 
+        // The device works on 32x32 tiles, each stored as four 16x16 faces, so convert both inputs from row-major to
+        // that tiled layout before the upload. a_data stays row-major for the golden check below.
+        std::vector<bfloat16> a_tiled = tilize_nfaces(a_data, n_rows, n_cols);
+        std::vector<bfloat16> b_tiled = tilize_nfaces(b_data, n_rows, n_cols);
+
         // Upload host vectors into the mesh buffers.
-        distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_data, false);
-        distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_data, false);
+        distributed::EnqueueWriteMeshBuffer(cq, src0_dram_buffer, a_tiled, false);
+        distributed::EnqueueWriteMeshBuffer(cq, src1_dram_buffer, b_tiled, false);
 
         // Create 3 circular buffers. Think them like pipes moving data from one core to another. cb_src0 and cb_src1 are used to
         // move data from the reader kernel to the compute kernel. cb_dst is used to move data from the compute kernel to the writer
@@ -161,6 +170,8 @@ int main(int /*argc*/, char** /*argv*/) {
         // Read the output buffer (from shard at mesh coordinate {0,0} on a unit mesh) and validate.
         std::vector<bfloat16> result_vec;
         distributed::EnqueueReadMeshBuffer(cq, result_vec, dst_dram_buffer, true);
+        // The result comes back in the tiled layout. Convert it back to row-major to compare it with a_data.
+        result_vec = untilize_nfaces(result_vec, n_rows, n_cols);
 
         constexpr float eps = 1e-2f; // loose tolerance because of the nature of bfloat16
         TT_FATAL(result_vec.size() == a_data.size(), "Result vector size mismatch");

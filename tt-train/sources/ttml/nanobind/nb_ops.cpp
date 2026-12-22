@@ -22,15 +22,20 @@
 #include "metal/ops/moe_ungroup/moe_ungroup.hpp"
 #include "metal/ops/rmsnorm_bw/rmsnorm_bw.hpp"
 #include "metal/ops/rmsnorm_fw/rmsnorm_fw.hpp"
+#include "metal/ops/softmax_backward/softmax_backward.hpp"
+#include "metal/ops/swiglu_elemwise_bw/swiglu_elemwise_bw.hpp"
 #include "metal/ops/swiglu_packed_bw/swiglu_packed_bw.hpp"
 #include "metal/ops/swiglu_packed_fw/swiglu_packed_fw.hpp"
+#include "metal/ops/swigluoai_elemwise_fw/swigluoai_elemwise_fw.hpp"
 #include "nb_export_enum.hpp"
 #include "nb_fwd.hpp"
 #include "ops/binary_ops.hpp"
 #include "ops/chunk_gated_delta_rule_composite.hpp"
+#include "ops/concat_slice_op.hpp"
 #include "ops/conv3d_op.hpp"
 #include "ops/distributed/comm_ops.hpp"
 #include "ops/distributed/losses.hpp"
+#include "ops/distributed/ring_attention_sdpa.hpp"
 #include "ops/dropout_op.hpp"
 #include "ops/embedding_op.hpp"
 #include "ops/layernorm_op.hpp"
@@ -229,6 +234,24 @@ void py_module(nb::module_& m) {
             nb::arg("targets"),
             nb::arg("cluster_axis") = nb::none(),
             nb::arg("reduce") = ReduceType::MEAN);
+        py_distributed.def(
+            "ring_attention_sdpa",
+            [](const autograd::TensorPtr& query,
+               const autograd::TensorPtr& key,
+               const autograd::TensorPtr& value,
+               const std::optional<autograd::TensorPtr>& mask,
+               std::optional<bool> reuse_forward_kv) {
+                return ttml::ops::distributed::ring_attention_sdpa(
+                    query, key, value, mask, ttml::metal::AttentionMaskType::Causal, reuse_forward_kv);
+            },
+            nb::arg("query"),
+            nb::arg("key"),
+            nb::arg("value"),
+            nb::arg("mask") = nb::none(),
+            nb::arg("reuse_forward_kv") = nb::none(),
+            "Causal attention over (B, H, S_local, D) shards of the sequence on the CP axis, K/V going around the "
+            "ring. Without CP it is scaled_dot_product_attention(query, key, value, mask). Under CP the mask must be "
+            "None; the sharding comes from the parallelism context and reuse_forward_kv defaults to its setting.");
     }
 
     {
@@ -363,15 +386,35 @@ void py_module(nb::module_& m) {
 
         py_moe.def(
             "moe_ffn_swiglu_fw",
-            &ttml::ops::moe_ffn_swiglu_fw,
+            [](const ttml::autograd::TensorPtr& grouped,
+               const ttnn::Tensor& offsets,
+               const std::vector<ttml::autograd::TensorPtr>& w_gate,
+               const std::vector<ttml::autograd::TensorPtr>& w_up,
+               const std::vector<ttml::autograd::TensorPtr>& w_down,
+               const std::string& activation,
+               const float alpha,
+               const float limit) {
+                return ttml::ops::moe_ffn_swiglu_fw(
+                    grouped,
+                    offsets,
+                    w_gate,
+                    w_up,
+                    w_down,
+                    ttml::metal::glu_activation_from_name(activation, alpha, limit));
+            },
             nb::arg("grouped"),
             nb::arg("offsets"),
             nb::arg("w_gate"),
             nb::arg("w_up"),
             nb::arg("w_down"),
-            "Per-expert SwiGLU FFN on grouped layout. For each local expert e:\n"
-            "  Y_e = (SiLU(X_e @ W_gate_e) * (X_e @ W_up_e)) @ W_down_e\n"
-            "where X_e = grouped[offsets[e] : offsets[e+1], :].\n"
+            nb::arg("activation") = "silu",
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
+            "Per-expert gated FFN on grouped layout. For each local expert e:\n"
+            "  Y_e = act(X_e @ W_gate_e, X_e @ W_up_e) @ W_down_e\n"
+            "where X_e = grouped[offsets[e] : offsets[e+1], :] and act is \"silu\" (SiLU(gate) * up) or\n"
+            "\"swigluoai\" ((clamp(up, -limit, limit) + 1) * g * sigmoid(alpha * g), g = min(gate, limit));\n"
+            "alpha and limit are read for \"swigluoai\" only.\n"
             "Returns Y [1, 1, T_cap, H] with autograd through grouped and the\n"
             "per-expert weight lists.");
     }
@@ -473,7 +516,9 @@ void py_module(nb::module_& m) {
                 &ttml::ops::rope),
             nb::arg("input"),
             nb::arg("rope_params"),
-            nb::arg("token_position") = 0);
+            nb::arg("token_position") = 0,
+            "RoPE for input rows at positions token_position, token_position + 1, ... "
+            "Throws if any of them is >= rope_params.sequence_length.");
         py_rope.def(
             "rope",
             nb::overload_cast<
@@ -510,7 +555,14 @@ void py_module(nb::module_& m) {
             nb::arg("sequence_length"),
             nb::arg("head_dim"),
             nb::arg("theta") = 10000.0F,
-            nb::arg("rope_scaling_params") = RopeScalingParams{});
+            nb::arg("rope_scaling_params") = RopeScalingParams{},
+            nb::arg("rotary_dim") = nb::none(),
+            nb::arg("inv_freq") = nb::none(),
+            "Builds the RoPE tables for positions [0, sequence_length). rotary_dim: the number of leading channels of "
+            "each head that rotate (default head_dim); the other channels pass through unchanged. inv_freq: "
+            "rotary_dim // 2 finite pair frequencies (e.g. YaRN) used instead of the ones derived from theta; "
+            "attention "
+            "scaling such as YaRN's attention_factor is the caller's to apply.");
         py_rope.def(
             "validate_rope_input_and_params",
             &ttml::ops::validate_rope_input_and_params,
@@ -537,6 +589,7 @@ void py_module(nb::module_& m) {
             py_rotary_embedding_params.def_rw("trans_mat", &ttml::ops::RotaryEmbeddingParams::trans_mat);
             py_rotary_embedding_params.def_rw("sequence_length", &ttml::ops::RotaryEmbeddingParams::sequence_length);
             py_rotary_embedding_params.def_rw("head_dim", &ttml::ops::RotaryEmbeddingParams::head_dim);
+            py_rotary_embedding_params.def_rw("rotary_dim", &ttml::ops::RotaryEmbeddingParams::rotary_dim);
             py_rotary_embedding_params.def_rw("theta", &ttml::ops::RotaryEmbeddingParams::theta);
             py_rotary_embedding_params.def_rw(
                 "rope_scaling_params", &ttml::ops::RotaryEmbeddingParams::rope_scaling_params);
@@ -562,6 +615,36 @@ void py_module(nb::module_& m) {
             },
             nb::arg("tensor"),
             nb::arg("shape"));
+        py_reshape.def(
+            "concat",
+            &ttml::ops::concat,
+            nb::arg("tensors"),
+            nb::arg("dim"),
+            "Concatenate tensors of matching rank (>= 1) along dim (negative dim counts from the end); backward "
+            "slices the gradient back to each input that requires grad. On a device mesh, concat works per shard: a "
+            "Shard(dim) result keeps its Shard(dim) label, so gathering yields per-shard interleaving "
+            "([A_0|B_0|A_1|B_1...]); gather first for a global concat along a sharded dim.");
+        py_reshape.def(
+            "slice",
+            &ttml::ops::slice,
+            nb::arg("tensor"),
+            nb::arg("dim"),
+            nb::arg("start"),
+            nb::arg("end"),
+            "Elements [start, end) of a tensor (rank >= 1) along dim (negative dim counts from the end; negative "
+            "start/end are not supported and raise ValueError); backward zero-pads the gradient back to the input's "
+            "shape. On a device mesh, slice works per shard: a Shard(dim) result keeps its Shard(dim) label, so "
+            "gathering yields per-shard interleaving; gather first for a global slice along a sharded dim.");
+        py_reshape.def(
+            "split",
+            &ttml::ops::split,
+            nb::arg("tensor"),
+            nb::arg("sizes"),
+            nb::arg("dim") = 0,
+            "Split a tensor (rank >= 1) into contiguous chunks of positive `sizes` along `dim` (negative dim counts "
+            "from the end; sizes must sum to shape[dim], raising ValueError otherwise). Backward reconstructs the "
+            "input gradient with a single concat (filling zeros for any unused chunk). On a device mesh, split works "
+            "per shard and keeps the Shard(dim) label; gather first for a global split along a sharded dim.");
     }
 
     {
@@ -767,7 +850,6 @@ void py_module(nb::module_& m) {
         //              nb::arg("tensor"));
         py_unary.def("broadcast_batch", &ttml::ops::broadcast_batch, nb::arg("tensor"), nb::arg("new_batch_dim"));
         py_unary.def("log_softmax", &ttml::ops::log_softmax, nb::arg("tensor"), nb::arg("dim"));
-        py_unary.def("log_softmax_moreh", &ttml::ops::log_softmax_moreh, nb::arg("tensor"), nb::arg("dim"));
     }
 
     {
@@ -822,6 +904,36 @@ void py_module(nb::module_& m) {
             "Backward of swiglu_packed_fw: (packed [gate|up], dL_dh [.., R, I]) -> "
             "dL/dpacked [.., R, 2*I] = [dgate|dup].");
         py_metal.def(
+            "swigluoai_elemwise_fw",
+            &ttml::metal::swigluoai_elemwise_fw,
+            nb::arg("gate"),
+            nb::arg("up"),
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
+            nb::arg("preallocated_output") = nb::none(),
+            "swigluoai activation of two tensors of one shape: h = (clamp(up, -limit, limit) + 1) * g * "
+            "sigmoid(alpha * g), g = min(gate, limit).");
+        py_metal.def(
+            "swiglu_elemwise_bw",
+            [](const ttnn::Tensor& gate,
+               const ttnn::Tensor& up,
+               const ttnn::Tensor& dL_dh,
+               const std::string& activation,
+               const float alpha,
+               const float limit) {
+                const auto result = ttml::metal::swiglu_elemwise_bw(
+                    gate, up, dL_dh, ttml::metal::glu_activation_from_name(activation, alpha, limit));
+                return std::vector<ttnn::Tensor>{result.dL_dlinear1, result.dL_dgate};
+            },
+            nb::arg("gate"),
+            nb::arg("up"),
+            nb::arg("dL_dh"),
+            nb::arg("activation") = "silu",
+            nb::arg("alpha") = ttml::metal::kSwigluOaiDefaultAlpha,
+            nb::arg("limit") = ttml::metal::kSwigluOaiDefaultLimit,
+            "Gradients of h = act(gate, up) for the upstream gradient dL_dh -> [dL/dgate, dL/dup], for act \"silu\" "
+            "or \"swigluoai\". alpha and limit are read for \"swigluoai\" only.");
+        py_metal.def(
             "rmsnorm_fw",
             &ttml::metal::rmsnorm_fw,
             nb::arg("input"),
@@ -833,14 +945,33 @@ void py_module(nb::module_& m) {
             "a head-major input [B*H,1,T,V] and a head-merged gate [B,1,T,H*V], which the output takes.");
         py_metal.def(
             "rmsnorm_bw",
-            &ttml::metal::rmsnorm_bw,
+            [](const ttnn::Tensor& input,
+               const ttnn::Tensor& gamma,
+               const ttnn::Tensor& rms,
+               const ttnn::Tensor& dL_dout,
+               bool compute_dgamma,
+               const std::optional<ttnn::Tensor>& gate,
+               bool compute_da) {
+                return ttml::metal::rmsnorm_bw(
+                    input, gamma, rms, dL_dout, gate, {.input = compute_da, .gamma = compute_dgamma});
+            },
             nb::arg("input"),
             nb::arg("gamma"),
             nb::arg("rms"),
             nb::arg("dL_dout"),
             nb::arg("compute_dgamma") = true,
             nb::arg("gate") = nb::none(),
-            "Backward of rmsnorm_fw -> [dL/dinput, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+            nb::arg("compute_da") = true,
+            "Backward of rmsnorm_fw -> [dL/dinput or None, dL/dgamma [1,1,1,V] or None, dL/dgate or None].");
+        py_metal.def(
+            "softmax_backward",
+            [](const ttnn::Tensor& softmax_output, const ttnn::Tensor& grad, int32_t dim) {
+                return ttml::metal::softmax_backward(softmax_output, grad, dim);
+            },
+            nb::arg("softmax_output"),
+            nb::arg("grad"),
+            nb::arg("dim"),
+            "Softmax backward on the last dim: softmax_output * (grad - sum(softmax_output * grad, dim)).");
     }
 }
 

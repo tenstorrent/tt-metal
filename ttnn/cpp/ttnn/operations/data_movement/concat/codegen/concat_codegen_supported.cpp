@@ -151,15 +151,11 @@ CbPages cb_pages(const std::vector<Tensor>& input_tensors, const ttnn::prim::Con
     // A slot offset inside the CB is a NoC destination for the reads, so it must be legal for every source's transport;
     // the writer's page pitch in the output buffer follows the output's transport alignment.
     const auto props = tt::tt_metal::experimental::get_device_properties(*first.device());
-    uint32_t cb_alignment = props.node_local_mem_alignment();
-    if (attrs.output_mem_config.buffer_type() == BufferType::DRAM) {
-        cb_alignment = std::max(cb_alignment, props.dram_alignment());
-    }
+    uint32_t cb_alignment =
+        std::max(props.node_local_mem_alignment(), props.alignment(attrs.output_mem_config.buffer_type()));
     uint32_t max_input_page = 0;
     for (const Tensor& input : input_tensors) {
-        if (input.memory_config().buffer_type() == BufferType::DRAM) {
-            cb_alignment = std::max(cb_alignment, props.dram_alignment());
-        }
+        cb_alignment = std::max(cb_alignment, input.mesh_buffer().alignment());
         max_input_page = std::max(max_input_page, static_cast<uint32_t>(input.mesh_buffer().aligned_page_size()));
     }
 

@@ -22,16 +22,31 @@ shard 32768). The host-argmax fallback for TP=1 is covered by ``test_full_model`
     pytest -k "1x8 and sampling"   # T3K (on-device sampling active)
 """
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from loguru import logger
 
 import ttnn
-from models.common.sampling.generator import SamplingGenerator, SamplingParams, format_sampling_params
+from models.common.sampling.generator import (
+    MAX_UINT32,
+    SamplingGenerator,
+    SamplingParams,
+    SeedManager,
+    _hash_request_seed_to_device_seed,
+    format_sampling_params,
+)
 
 from ...config import MeshConfig, ModeConfig
 from ...tests.test_factory import compare_tensors, get_pcc_threshold, parametrize_mesh_with_fabric
-from ...tt.model import Gemma4Model, _compute_per_device_vocab
+from ...tt.model import (
+    Gemma4Model,
+    _compute_per_device_vocab,
+    _Gemma4HostSeedManager,
+    _Gemma4SamplingGenerator,
+    _LaneSamplingGenerator,
+)
 
 LOG_PROBS_SUPPORTED_DEVICE_COUNTS = (8, 32)
 
@@ -63,6 +78,81 @@ def test_gemma4_make_sampling_args_sets_sampling_dp_from_mesh_rows():
     assert args.sampling_dp == 4
     # Same-seed requests must stay bit-identical on the vLLM path (spec test non_uniform_seeding).
     assert args.salt_duplicate_seeds is False
+
+
+class _RecordingHostSeedManager(_Gemma4HostSeedManager):
+    """``_Gemma4HostSeedManager`` on a host stand-in sampler: records each step's device seed vector."""
+
+    def __init__(self, *, force_argmax):
+        super().__init__(SimpleNamespace(_sampling_dp=1, force_argmax_sampling=force_argmax), max_batch_size=4)
+        self.pushed = []
+
+    def write_device_seed_values(self, seed_values):
+        self.pushed.append(list(seed_values))
+
+
+def test_gemma4_host_seed_manager_seeds_every_drawing_step():
+    """Every device replica draws the sampled token and the next decode step embeds each replica's own copy: an
+    unseeded drawing step pushes one host seed per slot every step (never the stock SKIP / no-push steady state, in
+    which each device's PRNG advanced on its own and the replicas drew different tokens: "was joined joined by")
+    and samples eagerly (its seed tensor changes every step). Pure Python."""
+    manager = _RecordingHostSeedManager(force_argmax=False)
+    manager.reset_seed(None, [0, 1, 2, 3])
+    pushes = [manager.get_new_values([0, 1, 2, 3]) for _ in range(4)]
+    for push in pushes:
+        assert push is not None and all(0 < seed < MAX_UINT32 for seed in push)
+    assert len(set(pushes)) == len(pushes), "each step must push fresh seeds"
+    assert manager.pushed == [list(push) for push in pushes]
+    assert manager.has_active_request_seed()
+
+
+def test_gemma4_host_seed_manager_keeps_the_stock_path_for_force_argmax():
+    """A force-argmax (all-greedy) step reads no seed: the stock sequence (entropy, SKIP, then no push) and its
+    sampling trace stay. Pure Python."""
+    manager = _RecordingHostSeedManager(force_argmax=True)
+    manager.reset_seed(None, [0, 1, 2, 3])
+    first = manager.get_new_values([0, 1, 2, 3])
+    assert all(0 < seed < MAX_UINT32 for seed in first)
+    assert manager.get_new_values([0, 1, 2, 3]) == (MAX_UINT32,) * 4
+    assert manager.get_new_values([0, 1, 2, 3]) is None
+    assert not manager.has_active_request_seed()
+
+
+def test_gemma4_host_seed_manager_transitions():
+    """The override leaves the stock state machine consistent across drawing -> greedy -> drawing, a finished
+    explicit seed (``deactivate_slots_except`` re-arms the unseeded push) and a prefill-style call. Pure Python."""
+    manager = _RecordingHostSeedManager(force_argmax=False)
+    manager.reset_seed(None, [0, 1, 2, 3])
+    drawn = manager.get_new_values([0, 1, 2, 3])
+    manager.tt_sampling.force_argmax_sampling = True
+    assert manager.get_new_values([0, 1, 2, 3]) is None  # greedy: the stock steady state, no copy
+    assert not manager.has_active_request_seed()
+    manager.tt_sampling.force_argmax_sampling = False
+    again = manager.get_new_values([0, 1, 2, 3])
+    assert again != drawn and all(0 < seed < MAX_UINT32 for seed in again)
+    manager.reset_seed([42], [0])
+    assert manager.get_new_values([0])[0] == _hash_request_seed_to_device_seed(42, 0)  # explicit seed: stock path
+    manager.deactivate_slots_except([])
+    after = manager.get_new_values([0, 1, 2, 3])
+    assert all(0 < seed < MAX_UINT32 for seed in after) and manager.has_active_request_seed()
+    prefill = manager.get_new_values([2], replicate_seeds=True)
+    assert all(0 < seed < MAX_UINT32 for seed in prefill)
+
+
+def test_gemma4_samplers_install_the_host_seed_manager(monkeypatch):
+    """Both Gemma 4 samplers (plain and lane) end up with a ``_Gemma4HostSeedManager`` that keeps the stock manager's
+    fields: the stock constructor's manager is re-classed, not rebuilt. Pure Python (stock constructor stubbed)."""
+
+    def stock_init(self, *, args, mesh_device, tt_ccl, cq_id=0):
+        self.tt_sampling = SimpleNamespace(_sampling_dp=1, force_argmax_sampling=False)
+        self.seed_manager = SeedManager(self.tt_sampling, max_batch_size=64, salt_duplicate_seeds=False)
+
+    monkeypatch.setattr(SamplingGenerator, "__init__", stock_init)
+    for cls in (_Gemma4SamplingGenerator, _LaneSamplingGenerator):
+        sampler = cls(args=None, mesh_device=None, tt_ccl=None)
+        assert type(sampler.seed_manager) is _Gemma4HostSeedManager
+        assert sampler.seed_manager.max_batch_size == 64 and sampler.seed_manager.salt_duplicate_seeds is False
+        assert sampler.seed_manager.tt_sampling is sampler.tt_sampling
 
 
 def _make_sampling_args(mesh_device, *, use_topk_logprobs=False):

@@ -94,7 +94,7 @@ bool run_dm(distributed::MeshDevice& mesh_device, const PCIeReadBwConfig& test_c
     auto target_devices = distributed::MeshCoordinateRange(distributed::MeshCoordinate({0, 0}));
     mesh_workload.add_program(target_devices, std::move(program));
 
-    auto& cq = mesh_device.mesh_command_queue();
+    auto& cq = mesh_device.mesh_command_queue(0);
 
     distributed::EnqueueMeshWorkload(cq, mesh_workload, false);
     distributed::Finish(cq);
@@ -126,6 +126,9 @@ void pcie_read_bw_test(distributed::MeshDevice& mesh_device, uint32_t test_id, C
 }  // namespace unit_tests::dm::pcie_read_bw
 
 TEST_F(UnitMeshFastDispatchFixture, PCIeReadBandwidth) {
+    if (!unit_tests::dm::has_pcie_core(this->device())) {
+        GTEST_SKIP() << "Device has no PCIe core";
+    }
     uint32_t test_id = 603;
     CoreCoord master_core_coord = {0, 0};
 
@@ -134,6 +137,9 @@ TEST_F(UnitMeshFastDispatchFixture, PCIeReadBandwidth) {
 
 /* ========== Sweep 1M transactions with varying transaction sizes; Test id = 605 ========== */
 TEST_F(UnitMeshFastDispatchFixture, PCIeReadBandwidthSweep) {
+    if (!unit_tests::dm::has_pcie_core(this->device())) {
+        GTEST_SKIP() << "Device has no PCIe core";
+    }
     // Physical Constraints
     auto [page_size_bytes, max_transmittable_bytes, max_transmittable_pages] =
         tt::tt_metal::unit_tests::dm::compute_physical_constraints(this->device());
@@ -170,7 +176,7 @@ TEST_F(UnitMeshFastDispatchFixture, PCIeHostReadBandwidthSweep) {
     // Remove GTEST_SKIP to run the test
     GTEST_SKIP() << "Skipping: CLI timeout with large iteration count";
     auto device_coord = distributed::MeshCoordinate(0, 0);
-    auto& cq = this->device().mesh_command_queue();
+    auto& cq = this->device().mesh_command_queue(0);
 
     constexpr uint32_t page_size = 4096;
     constexpr uint32_t num_iterations = 100000;

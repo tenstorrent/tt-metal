@@ -4,16 +4,16 @@
 #include <gtest/gtest.h>
 #include <tt-metalium/experimental/fabric/mesh_graph.hpp>
 #include <tt-metalium/experimental/fabric/mesh_graph_descriptor.hpp>
-#include <tt-metalium/experimental/fabric/control_plane.hpp>
+#include "tt_metal/fabric/control_plane.hpp"
 #include <tt-metalium/experimental/fabric/fabric_types.hpp>
 #include "impl/context/metal_context.hpp"
 #include <algorithm>
 #include <memory>
 #include <unordered_set>
 
-#include <tt-metalium/experimental/fabric/physical_system_descriptor.hpp>
+#include "tt_metal/fabric/physical_system_descriptor.hpp"
 #include "tt_metal/fabric/physical_system_discovery.hpp"
-#include <tt-metalium/experimental/fabric/topology_mapper.hpp>
+#include "tt_metal/fabric/topology_mapper.hpp"
 #include "t3k_mesh_descriptor_chip_mappings.hpp"
 #include "utils.hpp"
 #include <tt-umd/types/cluster_descriptor_types.hpp>
@@ -49,6 +49,7 @@ bool contains(const std::vector<tt::tt_metal::AsicID>& asic_ids, const tt::tt_me
 }
 
 TEST_F(TopologyMapperTest, T3kMeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/t3k_mesh_graph_descriptor.textproto";
@@ -107,6 +108,7 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, DualGalaxyBigMeshTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path dual_galaxy_big_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto";
@@ -175,6 +177,7 @@ TEST_F(TopologyMapperTest, DualGalaxyBigMeshTest) {
 }
 
 TEST_F(TopologyMapperTest, N300MeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::N300);
     const std::filesystem::path n300_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/n300_mesh_graph_descriptor.textproto";
@@ -219,6 +222,10 @@ TEST_F(TopologyMapperTest, N300MeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, P100MeshGraphTest) {
+    // The 1x1 mesh fits any single-chip cluster.
+    if (get_cluster().number_of_devices() != 1) {
+        GTEST_SKIP() << "Needs a single-chip cluster";
+    }
     const std::filesystem::path p100_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/p100_mesh_graph_descriptor.textproto";
@@ -267,6 +274,7 @@ TEST_F(TopologyMapperTest, P100MeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, BHQB4x4MeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X4);
     const std::filesystem::path bh_qb_4x4_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/bh_qb_4x4_mesh_graph_descriptor.textproto";
@@ -359,6 +367,7 @@ TEST_F(TopologyMapperTest, BHQB4x4MeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, BHQB4x4StrictReducedMeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X4);
     const std::filesystem::path bh_qb_4x4_strict_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_qb_4x4_strict_reduced_mesh_graph_descriptor.textproto";
@@ -428,6 +437,7 @@ TEST_F(TopologyMapperTest, BHQB4x4StrictReducedMeshGraphTest) {
 }
 
 TEST_F(TopologyMapperTest, BHQB4x4RelaxedMeshGraphTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::P150_X4);
     const std::filesystem::path bh_qb_4x4_relaxed_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/bh_qb_4x4_relaxed_mesh_graph_descriptor.textproto";
@@ -556,6 +566,7 @@ TEST_F(TopologyMapperTest, T3kMultiMeshTest) {
 }
 
 TEST_F(TopologyMapperTest, ClosetBox3PodTTSwitchHostnameAPIs) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/wh_closetbox_3pod_ttswitch_mgd.textproto";
@@ -691,6 +702,7 @@ TEST_F(TopologyMapperTest, ClosetBox3PodTTSwitchHostnameAPIs) {
 }
 
 TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_1pin) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto";
@@ -741,6 +753,7 @@ TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_1pin) 
 }
 
 TEST_F(TopologyMapperTest, PinningHonorsFixedAsicPositionOnDualGalaxyMesh_2pins) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::GALAXY);
     const std::filesystem::path galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tt_metal/fabric/mesh_graph_descriptors/dual_galaxy_mesh_graph_descriptor.textproto";
@@ -839,6 +852,7 @@ class T3kTopologyMapperWithCustomMappingFixture
       public testing::WithParamInterface<std::tuple<std::string, std::vector<std::vector<EthCoord>>>> {};
 
 TEST_P(T3kTopologyMapperWithCustomMappingFixture, T3kMeshGraphWithCustomMapping) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     auto [mesh_graph_desc_path, mesh_graph_eth_coords] = GetParam();
     const std::filesystem::path t3k_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) / mesh_graph_desc_path;
@@ -954,6 +968,7 @@ INSTANTIATE_TEST_SUITE_P(
 // (preserving coordinate ranges) while get_local_host_rank returns the bound host rank for
 // the current host.
 TEST_F(TopologyMapperTest, T3kMeshGraphTestHostRankWithManualPinning) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/t3k_2x2_mesh_graph_descriptor.textproto";
@@ -1011,6 +1026,7 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTestHostRankWithManualPinning) {
 }
 
 TEST_F(TopologyMapperTest, T3kMeshGraphTestFromPhysicalSystemDescriptor) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     // Test that TopologyMapper::generate_mesh_graph_from_physical_system_descriptor finds a valid
     // mesh shape that can be mapped to the physical topology
     FabricConfig fabric_config = FabricConfig::FABRIC_2D;
@@ -1082,6 +1098,7 @@ TEST_F(TopologyMapperTest, T3kMeshGraphTestFromPhysicalSystemDescriptor) {
 }
 
 TEST_F(TopologyMapperTest, ClosetBoxSuperpodRelaxedPolicyTest) {
+    SKIP_UNLESS_CLUSTER_TYPE(ClusterType::T3K);
     const std::filesystem::path galaxy_mesh_graph_desc_path =
         std::filesystem::path(tt::tt_metal::MetalContext::instance().rtoptions().get_root_dir()) /
         "tests/tt_metal/tt_fabric/custom_mesh_descriptors/wh_closetbox_superpod_mgd_relaxed_test.textproto";
