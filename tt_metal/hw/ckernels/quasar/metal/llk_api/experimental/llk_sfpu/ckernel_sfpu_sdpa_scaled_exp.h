@@ -9,8 +9,14 @@
 
 namespace ckernel::sfpu {
 
-// exp(x * scale) in one SFPU pass: same LUT exp as exp_tile on a 16-bit Dest, without storing x * scale to Dest
-// in between. scale is fp32 bits.
+/**
+ * @brief Computes exp(x * scale) in one SFPU pass: the same LUT exp as exp_tile on a 16-bit Dest, without storing
+ * x * scale to Dest in between.
+ *
+ * @tparam APPROXIMATION_MODE: accepted for parity with the other SFPU kernels; the exp is always approximate.
+ * @tparam ITERATIONS: number of SFPU passes over the tile.
+ * @param scale: the scale as an fp32 bit pattern.
+ */
 template <bool APPROXIMATION_MODE, int ITERATIONS>
 void calculate_sdpa_scaled_exp(std::uint32_t scale) {
     const sfpi::vFloat s = __builtin_bit_cast(float, scale);

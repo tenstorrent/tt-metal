@@ -18,8 +18,13 @@ namespace ckernel {
 #ifdef ARCH_QUASAR
 
 /**
- * DST[idst] = exp(DST[idst] * scale) on the full tile, approximate (LUT) exp, in one SFPU pass.
- * scale_fp32 is the fp32 bit pattern of the scale. Requires exp_tile_init<true>().
+ * @brief Computes DST[idst] = exp(DST[idst] * scale) on the full tile with the approximate (LUT) exp, in one SFPU pass.
+ *
+ * The DST register buffer must be in an acquired state via a tile_regs_acquire call. Quasar only.
+ * Call exp_tile_init<true>() first.
+ *
+ * @param idst The index of the tile in the DST register buffer
+ * @param scale_fp32 The fp32 bit pattern of the scale that multiplies each element before the exp
  */
 ALWI void sdpa_scaled_exp_tile(uint32_t idst, uint32_t scale_fp32) {
     MATH(SFPU_UNARY_CALL(
