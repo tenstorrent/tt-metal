@@ -134,6 +134,8 @@ DEVICE_KWARG_OPS = {
     "ttnn.prepare_conv_weights",
     "ttnn.prepare_conv_bias",
     "ttnn.experimental.prepare_conv3d_weights",
+    "ttnn.conv1d",
+    "ttnn.conv2d",
 }
 
 

@@ -5,11 +5,11 @@
 // Unified address sequencers for data movement ops.
 //
 // Each sequencer maps output_page -> source_page. The transport loop
-// (reader_tile_interleaved_unified.cpp) calls sequencer_next<SEQ_ID>()
+// (reader_tile_interleaved_unified.cpp) calls the SEQ_ID sequencer
 // per page. All functions are FORCE_INLINE — the compiler eliminates
-// dead code via if constexpr on SEQ_ID. Zero overhead vs hand-written.
+// dead code via #if on SEQ_ID. Zero overhead vs hand-written.
 //
-// Sequencer IDs (passed as CT arg SEQ_ID):
+// Sequencer IDs (the reader's SEQ_ID define):
 //   0 = IDENTITY   : src = sequential page (copy, no remapping)
 //   1 = REPEAT     : modular block arithmetic for higher-dim repeat
 //   2 = SLICE      : N-dim skip with padding offsets
@@ -24,17 +24,18 @@
 
 #include "api/dataflow/dataflow_api.h"
 
-// --- Sequencer ID constants (match CT arg SEQ_ID) ---
-constexpr uint32_t SEQ_IDENTITY = 0;
-constexpr uint32_t SEQ_REPEAT = 1;
-constexpr uint32_t SEQ_SLICE = 2;
-constexpr uint32_t SEQ_PERMUTE = 3;
-constexpr uint32_t SEQ_TRANSPOSE_WH = 4;
-constexpr uint32_t SEQ_PAD = 5;
-constexpr uint32_t SEQ_CONCAT = 6;
-constexpr uint32_t SEQ_HC = 7;
-constexpr uint32_t SEQ_CN = 8;
-constexpr uint32_t SEQ_REPEAT_INTERLEAVE = 9;
+// --- Sequencer ID constants (match the SEQ_ID define) ---
+// Macros so the reader can select one sequencer's named args with #if.
+#define SEQ_IDENTITY 0
+#define SEQ_REPEAT 1
+#define SEQ_SLICE 2
+#define SEQ_PERMUTE 3
+#define SEQ_TRANSPOSE_WH 4
+#define SEQ_PAD 5
+#define SEQ_CONCAT 6
+#define SEQ_HC 7
+#define SEQ_CN 8
+#define SEQ_REPEAT_INTERLEAVE 9
 
 // Max supported dimensions for N-dim sequencers (slice, permute)
 constexpr uint32_t SEQ_MAX_DIMS = 8;

@@ -54,26 +54,27 @@ CASES = [
                 "shape": [1, 2, 32, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
+                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": {"shape": [32, 32], "cores": 2}},
             },
             {
                 "k": "t",
                 "shape": [1, 2, 1, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
+                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": {"shape": [32, 32], "cores": 2}},
             },
             {
                 "k": "t",
                 "shape": [1, 2, 1, 32],
                 "dtype": "BFLOAT16",
                 "layout": "TILE",
-                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": "nlp_create_qkv_heads_decode default"},
+                "mem": {"layout": "HEIGHT_SHARDED", "buffer": "L1", "shard": {"shape": [32, 32], "cores": 2}},
             },
         ],
         "notes": (
-            " | shrink: users->2, output HEIGHT_SHARDED on 2 cores (USE_ALIGNED_PATH depends "
-            "on Quasar DRAM alignment)"
+            " | fix: nlp_create_qkv_heads_decode default HEIGHT shard spelled out ([round_up("
+            "heads,32), head_dim] per batch row) | shrink: users->2, output HEIGHT_SHARDED on"
+            " 2 cores (USE_ALIGNED_PATH depends on Quasar DRAM alignment)"
         ),
         "id": "00_1x1x2x128_bf16_i-dram_37d865",
         "kernel_key": ["NLPCreateQKVHeadsDecodeInterleavedProgramFactory", "dram", "elem2"],

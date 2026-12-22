@@ -2,7 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// Quasar softmax over the last dimension, streamed three-pass compute.
+// Quasar softmax over the last dimension, or over dim -2 with SOFTMAX_DIM_H, streamed three-pass compute.
+//
+// The comments below describe the last-dim case, where a "row" is one tile-row of Nt = Wt tiles. With
+// SOFTMAX_DIM_H a "row" is one tile-column of Nt = Ht tiles (the reader walks down it), every REDUCE_ROW is a
+// REDUCE_COL (the statistic lands in row 0, not column 0), every column broadcast of a statistic is a row
+// broadcast, and the pad mask marks padded rows (column 0 of the mask tile, broadcast by column).
 //
 // Threading: the kernel runs on C NEOs (num_threads = C). NEO t owns tile-rows t, t+C, ... of the core's
 // NCHt rows. Every NEO runs rounds = ceil(NCHt / C) rounds; a NEO that runs out of rows recomputes NEO 0's
@@ -25,8 +30,8 @@
 // starts from dfb::inm in place of its first dfb::in tile. Padded columns never win the max and exp() turns
 // them into 0, so they add nothing to the row-sum and come out as 0.
 //
-// Reader contract (dfb::in):     per row, tiles 0..Wt-1, repeated once per pass (3 passes, 2 if not stable);
-//                                with MASK_PADDED_DATA the padded tile Wt-1 comes first in each pass.
+// Reader contract (dfb::in):     per row, tiles 0..Nt-1, repeated once per pass (3 passes, 2 if not stable);
+//                                with MASK_PADDED_DATA the padded tile Nt-1 comes first in each pass.
 // Reader contract (dfb::mask):   one bf16 pad-mask tile (row 0) per NEO, once (MASK_PADDED_DATA only).
 // Reader contract (dfb::scaler): one bf16 reduce-scaler tile (row 0 of every face = 1.0) per NEO, once.
 // Writer contract (dfb::out):    per row, tiles in the reader's order.
@@ -34,8 +39,12 @@
 // FP32_SFPU_POST_EXP keeps the row sum a full tile and reduces it once on the last block; dfb::exps and dfb::psum are
 // unused.
 //
-// Compile-time args: Wt, block_size, compute_threads   Runtime args: NCHt
-// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, FP32_SFPU_PRE_EXP, FP32_SFPU_POST_EXP
+// Compile-time args: Nt, block_size, compute_threads   Runtime args: NCHt
+// SUM_ON_SFPU (set whenever the statistics are Float32): rowsum and psum unpack to Dest and rowsum += psum runs on the
+// SFPU. Through the TF32 source registers the FPU add would cut the running sum to a 10-bit mantissa on every block,
+// which on long rows pulls the sum low by several percent.
+//
+// Defines: NUMERIC_STABLE, MASK_PADDED_DATA, FP32_SFPU_PRE_EXP, FP32_SFPU_POST_EXP, SUM_ON_SFPU, SOFTMAX_DIM_H
 //
 // The pack destination is baked at pack_init; every pack-target switch re-inits.
 
@@ -59,9 +68,49 @@
 #include "api/kernel_thread_globals.h"
 #include "experimental/kernel_args.h"
 
+// The statistic (max, sum, 1 / sum) is reduced along the softmax dim and broadcast back across it. Over the last
+// dim (default) a reduce leaves it in column 0, so it is broadcast by column; over dim -2 (SOFTMAX_DIM_H) it lies in
+// row 0 and is broadcast by row. The pad mask goes the other way: padded columns sit in a mask row (broadcast by row),
+// padded rows in a mask column (broadcast by column).
+#ifdef SOFTMAX_DIM_H
+constexpr ReduceDim kReduceDim = ReduceDim::REDUCE_COL;
+ALWI void sub_stat_init(uint32_t a, uint32_t b) { sub_bcast_rows_init(a, b); }
+ALWI void sub_tiles_stat(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    sub_tiles_bcast_rows(a, b, ia, ib, d);
+}
+ALWI void mul_stat_init(uint32_t a, uint32_t b) { mul_bcast_rows_init(a, b); }
+ALWI void mul_tiles_stat(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    mul_tiles_bcast_rows(a, b, ia, ib, d);
+}
+ALWI void add_mask_init(uint32_t a, uint32_t b) { add_bcast_cols_init(a, b); }
+ALWI void add_tiles_mask(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    add_tiles_bcast_cols(a, b, ia, ib, d);
+}
+ALWI void sfpu_stat_init() { sfpu_bcast_row_init(); }
+ALWI void sfpu_sub_stat(uint32_t data, uint32_t stat) { sfpu_sub_bcast_row(data, stat); }
+ALWI void sfpu_mul_stat(uint32_t data, uint32_t stat) { sfpu_mul_bcast_row(data, stat); }
+#else
+constexpr ReduceDim kReduceDim = ReduceDim::REDUCE_ROW;
+ALWI void sub_stat_init(uint32_t a, uint32_t b) { sub_bcast_cols_init(a, b); }
+ALWI void sub_tiles_stat(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    sub_tiles_bcast_cols(a, b, ia, ib, d);
+}
+ALWI void mul_stat_init(uint32_t a, uint32_t b) { mul_bcast_cols_init(a, b); }
+ALWI void mul_tiles_stat(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    mul_tiles_bcast_cols(a, b, ia, ib, d);
+}
+ALWI void add_mask_init(uint32_t a, uint32_t b) { add_bcast_rows_init(a, b); }
+ALWI void add_tiles_mask(uint32_t a, uint32_t b, uint32_t ia, uint32_t ib, uint32_t d) {
+    add_tiles_bcast_rows(a, b, ia, ib, d);
+}
+ALWI void sfpu_stat_init() { sfpu_bcast_col_init(); }
+ALWI void sfpu_sub_stat(uint32_t data, uint32_t stat) { sfpu_sub_bcast_col(data, stat); }
+ALWI void sfpu_mul_stat(uint32_t data, uint32_t stat) { sfpu_mul_bcast_col(data, stat); }
+#endif
+
 void kernel_main() {
     const uint32_t NCHt = get_arg(args::NCHt);
-    constexpr uint32_t Wt = get_arg(args::Wt);
+    constexpr uint32_t Nt = get_arg(args::Nt);
     constexpr uint32_t blk = get_arg(args::block_size);
     constexpr uint32_t C = get_arg(args::compute_threads);
 #ifdef NUMERIC_STABLE
@@ -75,7 +124,7 @@ void kernel_main() {
     constexpr bool masked = false;
 #endif
 
-    static_assert(Wt > 0 && blk > 0 && C > 0, "bad geometry");
+    static_assert(Nt > 0 && blk > 0 && C > 0, "bad geometry");
     static_assert(blk <= 4, "block is limited by DST capacity (fp32 acc)");
 
     constexpr auto dfb_in = dfb::in;
@@ -129,14 +178,14 @@ void kernel_main() {
         dst_obj.push_back(nb16);
     };
 
+#if defined(FP32_SFPU_PRE_EXP) && !defined(SUM_ON_SFPU)
+#error "FP32_SFPU_PRE_EXP needs SUM_ON_SFPU"
+#endif
 #if defined(FP32_SFPU_PRE_EXP) && defined(MASK_PADDED_DATA)
 #error "FP32_SFPU_PRE_EXP needs a tile-aligned last dim"
 #endif
 
-#ifdef FP32_SFPU_PRE_EXP
-    static_assert(blk <= 2, "Dest tiles: data 0..1, row max 2, row sum or 1 / sum 3");
-    constexpr uint32_t max_dst = 2;
-
+#ifdef SUM_ON_SFPU
     // Unpacks to Dest need a loan of the section from MATH; the loan ends before the tile is popped.
     auto copy_to_dst = [&](uint32_t src_dfb, auto& src_obj, uint32_t dst, bool pop) __attribute__((always_inline)) {
         src_obj.wait_front(1);
@@ -147,6 +196,11 @@ void kernel_main() {
             src_obj.pop_front(1);
         }
     };
+#endif
+
+#ifdef FP32_SFPU_PRE_EXP
+    static_assert(blk <= 2, "Dest tiles: data 0..1, row max 2, row sum or 1 / sum 3");
+    constexpr uint32_t max_dst = 2;
 
     // Dest tiles 0..nb-1 = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in.
     auto exp_block_dst = [&](uint32_t nb) __attribute__((always_inline)) {
@@ -159,9 +213,9 @@ void kernel_main() {
         if constexpr (stable) {
             copy_init(dfb_rowmax);
             copy_to_dst(dfb_rowmax, rowmax, max_dst, false);
-            sfpu_bcast_col_init();
+            sfpu_stat_init();
             for (uint32_t i = 0; i < nb; ++i) {
-                sfpu_sub_bcast_col(i, max_dst);
+                sfpu_sub_stat(i, max_dst);
             }
         }
         exp_tile_init();
@@ -174,7 +228,7 @@ void kernel_main() {
     auto row_max = [&]() __attribute__((always_inline)) {
         tile_regs_acquire();
         reconfig_data_format_srca(dfb_in);
-        for (uint32_t wt = 0; wt < Wt; ++wt) {
+        for (uint32_t wt = 0; wt < Nt; ++wt) {
             copy_init(dfb_in);
             copy_to_dst(dfb_in, in, wt == 0 ? 0 : 1, true);
             if (wt > 0) {
@@ -183,7 +237,7 @@ void kernel_main() {
             }
         }
         sfpu_reduce_init<PoolType::MAX, DataFormat::Float32>();
-        sfpu_reduce<PoolType::MAX, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+        sfpu_reduce<PoolType::MAX, DataFormat::Float32, kReduceDim>(0);
         tile_regs_commit();
         pack_batch(dfb_rowmax, rowmax, 1);
         rowmax.wait_front(1);
@@ -199,9 +253,9 @@ void kernel_main() {
 
         // Row sum: elementwise sum of exp over the row's tiles, carried across blocks in rowsum; the last block
         // reduces it over the columns and packs 1 / sum to rsum.
-        for (uint32_t p = 0; p < Wt; p += blk) {
-            const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
-            const bool last = (p + nb == Wt);
+        for (uint32_t p = 0; p < Nt; p += blk) {
+            const uint32_t nb = (Nt - p) < blk ? (Nt - p) : blk;
+            const bool last = (p + nb == Nt);
             tile_regs_acquire();
             exp_block_dst(nb);
             add_binary_tile_init();
@@ -216,7 +270,7 @@ void kernel_main() {
             }
             if (last) {
                 sfpu_reduce_init<PoolType::SUM, DataFormat::Float32>();
-                sfpu_reduce<PoolType::SUM, DataFormat::Float32, ReduceDim::REDUCE_ROW>(0);
+                sfpu_reduce<PoolType::SUM, DataFormat::Float32, kReduceDim>(0);
                 recip_tile_init();
                 recip_tile(0);
             }
@@ -233,15 +287,15 @@ void kernel_main() {
         rsum.wait_front(1);
 
         // Normalise: exp(in - rowmax) * (1 / sum).
-        for (uint32_t p = 0; p < Wt; p += blk) {
-            const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
+        for (uint32_t p = 0; p < Nt; p += blk) {
+            const uint32_t nb = (Nt - p) < blk ? (Nt - p) : blk;
             tile_regs_acquire();
             exp_block_dst(nb);
             copy_init(dfb_rsum);
             copy_to_dst(dfb_rsum, rsum, sum_dst, false);
-            sfpu_bcast_col_init();
+            sfpu_stat_init();
             for (uint32_t i = 0; i < nb; ++i) {
-                sfpu_mul_bcast_col(i, sum_dst);
+                sfpu_mul_stat(i, sum_dst);
             }
             tile_regs_commit();
             pack_batch(dfb_out, out, nb);
@@ -258,14 +312,27 @@ void kernel_main() {
     auto mask_first = [&]() __attribute__((always_inline)) {
         tile_regs_acquire();
         reconfig_data_format(dfb_in, dfb_mask);
-        add_bcast_rows_init(dfb_in, dfb_mask);
+        add_mask_init(dfb_in, dfb_mask);
         in.wait_front(1);
-        add_tiles_bcast_rows(dfb_in, dfb_mask, 0, 0, dst0);
+        add_tiles_mask(dfb_in, dfb_mask, 0, 0, dst0);
         in.pop_front(1);
         tile_regs_commit();
         pack_batch(dfb_inm, inm, 1);
     };
 #endif
+
+    // Dest tile `dst` = the front tile of a buffer that unpacks through Src, popped. With SUM_ON_SFPU other buffers
+    // unpack to Dest, and that setting is kernel-wide, so the copy takes the same loan of Dest as copy_to_dst.
+    [[maybe_unused]] auto copy_through_src = [&](uint32_t src_dfb, auto& src_obj, uint32_t dst)
+                                                 __attribute__((always_inline)) {
+#ifdef SUM_ON_SFPU
+                                                     copy_to_dst(src_dfb, src_obj, dst, true);
+#else
+                                                     src_obj.wait_front(1);
+                                                     copy_tile(src_dfb, 0, dst);
+                                                     src_obj.pop_front(1);
+#endif
+                                                 };
 
     // exps[0..nb) = exp(in - rowmax) (or exp(in) when not stable), consuming nb tiles of dfb::in. With
     // `from_inm`, tile 0 comes from dfb::inm (the masked padded tile) and only nb - 1 from dfb::in.
@@ -279,35 +346,31 @@ void kernel_main() {
         if (from_inm) {
             if constexpr (stable) {
                 reconfig_data_format(dfb_inm, dfb_rowmax);
-                sub_bcast_cols_init(dfb_inm, dfb_rowmax);
+                sub_stat_init(dfb_inm, dfb_rowmax);
                 inm.wait_front(1);
-                sub_tiles_bcast_cols(dfb_inm, dfb_rowmax, 0, 0, 0);
+                sub_tiles_stat(dfb_inm, dfb_rowmax, 0, 0, 0);
                 inm.pop_front(1);
             } else {
                 reconfig_data_format_srca(dfb_inm);
                 copy_init(dfb_inm);
-                inm.wait_front(1);
-                copy_tile(dfb_inm, 0, 0);
-                inm.pop_front(1);
+                copy_through_src(dfb_inm, inm, 0);
             }
             i0 = 1;
         }
 #endif
         if constexpr (stable) {
             reconfig_data_format(dfb_in, dfb_rowmax);
-            sub_bcast_cols_init(dfb_in, dfb_rowmax);
+            sub_stat_init(dfb_in, dfb_rowmax);
             for (uint32_t i = i0; i < nb; ++i) {
                 in.wait_front(1);
-                sub_tiles_bcast_cols(dfb_in, dfb_rowmax, 0, 0, i);
+                sub_tiles_stat(dfb_in, dfb_rowmax, 0, 0, i);
                 in.pop_front(1);
             }
         } else {
             reconfig_data_format_srca(dfb_in);
             copy_init(dfb_in);
             for (uint32_t i = i0; i < nb; ++i) {
-                in.wait_front(1);
-                copy_tile(dfb_in, 0, i);
-                in.pop_front(1);
+                copy_through_src(dfb_in, in, i);
             }
         }
         exp_tile_init();
@@ -335,18 +398,18 @@ void kernel_main() {
             pack_init(dfb_rowmax);
 #ifdef MASK_PADDED_DATA
             reconfig_data_format(dfb_inm, dfb_scaler);
-            reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_inm, dfb_scaler, dfb_rowmax);
+            reduce_init<PoolType::MAX, kReduceDim>(dfb_inm, dfb_scaler, dfb_rowmax);
             inm.wait_front(1);
-            reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_inm, dfb_scaler, 0, 0, dst0);
+            reduce_tile<PoolType::MAX, kReduceDim>(dfb_inm, dfb_scaler, 0, 0, dst0);
             inm.pop_front(1);
             reduce_uninit(dfb_inm);
             wt0 = 1;
 #endif
             reconfig_data_format(dfb_in, dfb_scaler);
-            reduce_init<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_in, dfb_scaler, dfb_rowmax);
-            for (uint32_t wt = wt0; wt < Wt; ++wt) {
+            reduce_init<PoolType::MAX, kReduceDim>(dfb_in, dfb_scaler, dfb_rowmax);
+            for (uint32_t wt = wt0; wt < Nt; ++wt) {
                 in.wait_front(1);
-                reduce_tile<PoolType::MAX, ReduceDim::REDUCE_ROW>(dfb_in, dfb_scaler, 0, 0, dst0);
+                reduce_tile<PoolType::MAX, kReduceDim>(dfb_in, dfb_scaler, 0, 0, dst0);
                 in.pop_front(1);
             }
             tile_regs_commit();
@@ -360,8 +423,8 @@ void kernel_main() {
         }
 
         // ------------------------------------------------------------------ pass 2: row sum
-        for (uint32_t p = 0; p < Wt; p += blk) {
-            const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
+        for (uint32_t p = 0; p < Nt; p += blk) {
+            const uint32_t nb = (Nt - p) < blk ? (Nt - p) : blk;
 #ifdef MASK_PADDED_DATA
             if (p == 0) {
                 mask_first();
@@ -377,16 +440,16 @@ void kernel_main() {
                 rowsum.reserve_back(1);
                 pack_reconfig_data_format(dfb_rowsum);
                 pack_init(dfb_rowsum);
-                reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(dfb_exps, dfb_scaler, dfb_rowsum);
+                reduce_init<PoolType::SUM, kReduceDim>(dfb_exps, dfb_scaler, dfb_rowsum);
             } else {
                 psum.reserve_back(1);
                 pack_reconfig_data_format(dfb_psum);
                 pack_init(dfb_psum);
-                reduce_init<PoolType::SUM, ReduceDim::REDUCE_ROW>(dfb_exps, dfb_scaler, dfb_psum);
+                reduce_init<PoolType::SUM, kReduceDim>(dfb_exps, dfb_scaler, dfb_psum);
             }
             for (uint32_t i = 0; i < nb; ++i) {
                 exps.wait_front(1);
-                reduce_tile<PoolType::SUM, ReduceDim::REDUCE_ROW>(dfb_exps, dfb_scaler, 0, 0, dst0);
+                reduce_tile<PoolType::SUM, kReduceDim>(dfb_exps, dfb_scaler, 0, 0, dst0);
                 exps.pop_front(1);
             }
             tile_regs_commit();
@@ -399,8 +462,8 @@ void kernel_main() {
             } else {
                 psum.push_back(1);
                 tile_regs_acquire();
-#ifdef FP32_SFPU_PRE_EXP
-                // rowsum and psum unpack to Dest (FP32 has no copy through Src), so they are added on the SFPU.
+#ifdef SUM_ON_SFPU
+                // rowsum and psum unpack to Dest so the running sum keeps all 32 bits; they are added on the SFPU.
                 reconfig_data_format_srca(dfb_rowsum);
                 copy_init(dfb_rowsum);
                 copy_to_dst(dfb_rowsum, rowsum, 0, true);
@@ -427,7 +490,7 @@ void kernel_main() {
 
         // rsum = 1 / rowsum
         tile_regs_acquire();
-#ifdef FP32_SFPU_PRE_EXP
+#ifdef SUM_ON_SFPU
         reconfig_data_format_srca(dfb_rowsum);
         copy_init(dfb_rowsum);
         copy_to_dst(dfb_rowsum, rowsum, dst0, true);
@@ -445,8 +508,8 @@ void kernel_main() {
         rsum.wait_front(1);
 
         // ------------------------------------------------------------------ pass 3: normalise
-        for (uint32_t p = 0; p < Wt; p += blk) {
-            const uint32_t nb = (Wt - p) < blk ? (Wt - p) : blk;
+        for (uint32_t p = 0; p < Nt; p += blk) {
+            const uint32_t nb = (Nt - p) < blk ? (Nt - p) : blk;
 #ifdef MASK_PADDED_DATA
             if (p == 0) {
                 mask_first();
@@ -456,10 +519,10 @@ void kernel_main() {
 
             tile_regs_acquire();
             reconfig_data_format(dfb_exps, dfb_rsum);
-            mul_bcast_cols_init(dfb_exps, dfb_rsum);
+            mul_stat_init(dfb_exps, dfb_rsum);
             for (uint32_t i = 0; i < nb; ++i) {
                 exps.wait_front(1);
-                mul_tiles_bcast_cols(dfb_exps, dfb_rsum, 0, 0, i);
+                mul_tiles_stat(dfb_exps, dfb_rsum, 0, 0, i);
                 exps.pop_front(1);
             }
             tile_regs_commit();

@@ -615,8 +615,8 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     reader_ct[args::reader_ct::CHUNK_N] = plan.chunk_n;
     reader_ct[args::reader_ct::BLOCK_M] = block_m;
     reader_ct[args::reader_ct::BLOCK_N] = block_n;
-    TensorAccessorArgs(*a.buffer()).append_to(reader_ct);
-    TensorAccessorArgs(*w.buffer()).append_to(reader_ct);
+    TensorAccessorArgs(a.mesh_tensor()).append_to(reader_ct);
+    TensorAccessorArgs(w.mesh_tensor()).append_to(reader_ct);
 
     std::vector<uint32_t> compute_ct(args::compute_ct::COUNT);
     compute_ct[args::compute_ct::CB_ACT_K_WINDOW] = args::cb::ACT_K_WINDOW;
@@ -659,8 +659,8 @@ ProgramDescriptor MatmulReduceScatterPrefillProgramFactory::create_descriptor(
     const Tensor& out_lo = outputs.front();
     const Tensor& out_hi = outputs.back();
     writer_ct[args::writer_ct::SPLIT_N_TILES] = out_lo.logical_shape()[-1] / tt::constants::TILE_WIDTH;
-    TensorAccessorArgs(*out_lo.buffer()).append_to(writer_ct);
-    TensorAccessorArgs(*out_hi.buffer()).append_to(writer_ct);
+    TensorAccessorArgs(out_lo.mesh_tensor()).append_to(writer_ct);
+    TensorAccessorArgs(out_hi.mesh_tensor()).append_to(writer_ct);
 
     std::vector<uint32_t> port_ct(args::port_ct::COUNT);
     port_ct[args::port_ct::CB_PORT_CHUNKS] = args::cb::PORT_CHUNKS;

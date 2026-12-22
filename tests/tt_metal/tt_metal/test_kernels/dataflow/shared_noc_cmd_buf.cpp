@@ -9,13 +9,15 @@
 // check trips.
 //
 // The two kernels hand-shake through flags in L1, never through the NOC:
-//   - wait_for_other_first: issue only after the other kernel's transfer is done, so when both write, the
-//     watcher error lands on this kernel.
+//   - wait_for_other_first: post "started", then issue only after the other kernel's transfer is done, so when
+//     both write, the watcher error lands on this kernel.
 //   - Before returning, each kernel re-syncs its NoC counters once both transfers are done: the NOC's
 //     hardware counters count both kernels' traffic, which the end-of-kernel checks compare with each RISC's
 //     own count.
 // signal_done_early: report the core done to dispatch up front, for a test in which this kernel hangs on the
-// watcher error afterwards.
+// watcher error afterwards. The report waits until the other kernel has started: under slow dispatch it
+// overwrites the go signal that the other RISC's firmware waits for before calling kernel_main, so a report
+// that comes first keeps the other kernel from ever starting.
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -35,7 +37,12 @@ void kernel_main() {
     volatile tt_l1_ptr uint32_t* my_flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(my_flag_addr);
     volatile tt_l1_ptr uint32_t* other_flag = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(other_flag_addr);
 
+    // Flag values; the host clears both flags to 0 before the run.
+    constexpr uint32_t kStarted = 1;
+    constexpr uint32_t kDone = 2;
+
     if constexpr (signal_done_early) {
+        while (*other_flag == 0);
 #if defined(WATCHER_KERNEL_SLOW_DISPATCH)
         // Slow dispatch has no dispatcher to notify; the host polls this signal.
         GET_MAILBOX_ADDRESS_DEV(go_messages[0].slot[0])->signal = RUN_MSG_DONE;
@@ -45,7 +52,8 @@ void kernel_main() {
     }
 
     if constexpr (wait_for_other_first) {
-        while (*other_flag == 0);
+        *my_flag = kStarted;
+        while (*other_flag != kDone);
     }
 
     if constexpr (do_write) {
@@ -56,7 +64,7 @@ void kernel_main() {
         noc_async_read_barrier();
     }
 
-    *my_flag = 1;
-    while (*other_flag == 0);
+    *my_flag = kDone;
+    while (*other_flag != kDone);
     ncrisc_noc_counters_init();
 }

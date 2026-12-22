@@ -48,8 +48,11 @@ class MediaSpliceBuffers:
             )
         if s_total % sp:
             raise ValueError(f"{s_total} positions do not split over {sp} SP rows")
-        self.sp, self.hidden = sp, hidden
+        if hidden % mesh_shape[tp_axis]:
+            raise ValueError(f"hidden {hidden} does not split over a TP group of {mesh_shape[tp_axis]}")
+        self.sp, self.hidden, self._s_total = sp, hidden, s_total
         self._mesh_device = mesh_device
+        self._spliced = False
         sp_only, seq_on_sp = [None, None], [None, None]
         sp_only[sp_axis] = 0
         seq_on_sp[sp_axis] = 2
@@ -92,9 +95,8 @@ class MediaSpliceBuffers:
         return ttnn.from_torch(t, dtype=dtype, layout=layout, mesh_mapper=self._mapper(dims))
 
     def refill(self, plan: SplicePlan) -> None:
-        # Without images, where() keeps every token once is_img is all zeros, whatever lookup and the table hold.
         if not plan.runs:
-            self._write_is_img(plan.is_img)
+            self.clear()
             return
         cols = self._cols
         writes = []
@@ -109,19 +111,39 @@ class MediaSpliceBuffers:
                 writes.append((ttnn.MeshCoordinate(*coord), slot * cols * 2, rows[:, t * cols : (t + 1) * cols]))
         # rows may be views into the reader's buffer: this copies them out before it returns, ahead of the next fetch.
         ttnn.copy_host_to_device_tensor_regions(self.table, writes)
-        ttnn.copy_host_to_device_tensor(
+        self._copy(
             self._host(plan.lookup.reshape(self.sp, 1, -1), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._sp_only),
             self.lookup,
         )
         self._write_is_img(plan.is_img)
+        self._spliced = True
+
+    def clear(self) -> None:
+        """Splice nothing until the next refill with images. Without images, where() keeps every token once is_img
+        is all zeros, whatever lookup and the table hold, so only the first clear after a splice writes."""
+        if self._spliced:
+            self._write_is_img(torch.zeros(self._s_total, dtype=torch.bool))
+            self._spliced = False
+
+    def release(self) -> None:
+        """Free the device buffers, after every trace that reads them is released."""
+        for t in (self.table, self.lookup, self.is_img):
+            ttnn.deallocate(t)
 
     def _write_is_img(self, is_img: torch.Tensor) -> None:
-        ttnn.copy_host_to_device_tensor(
+        self._copy(
             self._host(
                 is_img.reshape(1, 1, -1, 1).to(torch.int32), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, self._is_img_dims
             ),
             self.is_img,
         )
+
+    @staticmethod
+    def _copy(host, dst) -> None:
+        # copy_host_to_device_tensor replaces the destination's declared topology; keep the original.
+        topology = dst.tensor_topology()
+        ttnn.copy_host_to_device_tensor(host, dst)
+        dst.update_tensor_topology(topology)
 
 
 def splice_media(emb: ttnn.Tensor, media: MediaSpliceBuffers) -> ttnn.Tensor:

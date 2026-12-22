@@ -21,6 +21,12 @@ std::uint32_t unp_cfg_context          = 0;
 std::uint32_t pack_sync_tile_dst_ptr   = 0;
 std::uint32_t math_sync_tile_dst_index = 0;
 
+#include "params.h"
+
+#if defined(PER_TILE_RECONFIG) && defined(EN_DEST_REUSE)
+#error "PER_TILE_RECONFIG reconfigures around the two-operand unpack; the dest-reuse fold unpacks one operand"
+#endif
+
 template <bool Produce, ckernel::BroadcastType BType, PerfRunType RUN_TYPE>
 inline void perf_binary_mock(const std::uint32_t loop_factor, const std::uint32_t num_tiles, const std::uint32_t num_faces_r, const std::uint32_t num_faces_c)
 {
@@ -121,7 +127,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const bool UNPACK_TRANSPOSE_WITHIN_FACE      = params.UNPACK_TRANSPOSE_WITHIN_FACE;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK = params.INPUT_NUM_TILES_IN_BLOCK;
     const int INPUT_NUM_BLOCKS                   = params.INPUT_NUM_BLOCKS;
-    const std::uint32_t LOOP_FACTOR              = params.LOOP_FACTOR;
     const std::uint32_t TILE_SIZE_UNPACK_A       = params.TILE_SIZE_UNPACK_A;
     const std::uint32_t TILE_SIZE_UNPACK_B       = params.TILE_SIZE_UNPACK_B;
     const Operand& buffer_A                      = params.buffer_A;
@@ -215,6 +220,14 @@ void run_kernel(RUNTIME_PARAMETERS params)
             {
                 for (std::uint32_t i = 0; i < num_total_tiles; ++i)
                 {
+#ifdef PER_TILE_RECONFIG
+                    // Production's unconditional reconfig_data_format(srca, srcb) between ops: both unpackers are
+                    // rewritten with each operand's formats, whether or not they changed.
+                    _llk_unpack_reconfig_data_format_srca_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
+                        formats.unpack_A_src, formats.unpack_A_dst, TILE_SIZE_UNPACK_A, tensor_shape.face_r_dim, tensor_shape.total_num_faces());
+                    _llk_unpack_reconfig_data_format_srcb_impl_<is_fp32_dest_acc_en, p_dim_stride_target::IGNORE>(
+                        formats.unpack_B_src, formats.unpack_B_dst, TILE_SIZE_UNPACK_B, tensor_shape_b.face_r_dim, tensor_shape_b.total_num_faces());
+#endif
                     _llk_unpack_AB_<BROADCAST_TYPE>(L1_ADDRESS(buffer_A[i]), L1_ADDRESS(buffer_B[i]));
                 }
             }
@@ -255,7 +268,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TEST_FACE_C_DIM           = params.TEST_FACE_C_DIM;
     const int num_faces_r_dim_A                   = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A                   = params.num_faces_c_dim_A;
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t INPUT_NUM_TILES_IN_BLOCK  = params.INPUT_NUM_TILES_IN_BLOCK;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const int INPUT_NUM_BLOCKS                    = params.INPUT_NUM_BLOCKS;
@@ -272,10 +284,20 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t tiles_per_accumulation = input_tiles_in_block / output_tiles_in_block;
 #endif
 
+#ifdef PER_OPERAND_SRC_FORMATS
+    // Mixed operands: SrcA and SrcB formats come from each operand's unpacker output, as in production.
+    const std::uint32_t srca_format = formats.unpack_A_dst;
+    const std::uint32_t srcb_format = formats.unpack_B_dst;
+#else
+    // One operand format: both sources take the shared math format.
+    const std::uint32_t srca_format = formats.math;
+    const std::uint32_t srcb_format = formats.math;
+#endif
+
     {
         START_PERF_MEASURE("INIT")
         _llk_math_pack_sync_init_<dest_sync, is_fp32_dest_acc_en>();
-        _llk_math_hw_configure_<is_fp32_dest_acc_en>(formats.math, formats.math);
+        _llk_math_hw_configure_<is_fp32_dest_acc_en>(srca_format, srcb_format);
 #ifndef EN_DEST_REUSE
         constexpr auto REUSE_DEST_TYPE = ckernel::EltwiseBinaryReuseDestType::NONE;
         _llk_math_eltwise_binary_init_<ELTWISE_BINARY_OP, BROADCAST_TYPE, MATH_FIDELITY, REUSE_DEST_TYPE>(tensor_shape, ACC_TO_DEST);
@@ -371,6 +393,10 @@ void run_kernel(RUNTIME_PARAMETERS params)
                             "Block tile index exceeds maximum destination tiles");
                         for (std::uint32_t accumulation = 0; accumulation < tiles_per_accumulation; ++accumulation)
                         {
+#ifdef PER_TILE_RECONFIG
+                            // Math half of the per-tile reconfig_data_format(srca, srcb) issued by unpack.
+                            _llk_math_reconfig_data_format_<is_fp32_dest_acc_en>(srca_format, srcb_format);
+#endif
                             _llk_math_eltwise_binary_<ELTWISE_BINARY_OP, BROADCAST_TYPE, dest_sync, is_fp32_dest_acc_en, MATH_FIDELITY, REUSE_DEST_TYPE>(
                                 tensor_shape, tile, false /* clear_fp32_dst_acc */);
                         }
@@ -417,7 +443,6 @@ void run_kernel(RUNTIME_PARAMETERS params)
     const std::uint32_t TEST_FACE_C_DIM           = params.TEST_FACE_C_DIM;
     const int num_faces_r_dim_A                   = params.num_faces_r_dim_A;
     const int num_faces_c_dim_A                   = params.num_faces_c_dim_A;
-    const std::uint32_t LOOP_FACTOR               = params.LOOP_FACTOR;
     const std::uint32_t OUTPUT_NUM_TILES_IN_BLOCK = params.OUTPUT_NUM_TILES_IN_BLOCK;
     const int OUTPUT_NUM_BLOCKS                   = params.OUTPUT_NUM_BLOCKS;
     const Operand& buffer_Res                     = params.buffer_Res;
