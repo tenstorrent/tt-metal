@@ -17586,6 +17586,59 @@ cycles 0.943); dt_dn_bf8_bf16 0.982 / prep 0.980 unlocked (cycles 0.966 / 0.969)
 6 ibw 16 amm 1 x 3, 88 cores, both arms; 1.0010 us, 1.0001 cycles), as its in-place cell (300613). The pharn column
 model's move there (tr pc 3,8 -> pc 4,6) is already the die's head pick.
 
+### 2.112 nob with the tile-by-tile in1 read; the device-JIT gate at pinned clocks (NOB2, 2026-12-22)
+
+GCL15 (exabox 302534, QB2 4-die, HOST_FMAX 1000 + AMM_AICLK_MHZ=1000) hit a kernel compile failure:
+mm2d_in1_sender_writer.cpp:458 `amm_nz_w_full` / `amm_sbw_full` / `amm_skip_full` undeclared (-DAMM_NOB=4
+-DAMM_NOBW=2). The landing gates never saw it: they plan unpinned (QB2's TDP-bound clock, where §2.110 keeps nob off) and
+the krn audit builds the host-side programs only, never the kernels. Tree tcheda/automatmul-nob2; harness, gate and job
+scripts in scratchpad/nob2/ (HANDOFF.md). [M unless marked]
+
+- **Cause.** The three args (the full N blocks' last subblock column, amm_ob_wr.h) were declared only on the strip
+  read's path (IN1_STRIPS). The failing program has no IN1_STRIPS: it is the tile-by-tile read (w.il), which
+  `wrap_weight` picks for a weight read in place whose ceil(N / 32) is not a multiple of the 8 banks, an [N, K] weight,
+  a natural-order read (natw), and the collectives' SwiGLU weights (gate / up tile pairs; GCL4 F22). The q4_mlp_gu S4096
+  split arm is the last: its 2D matmul at pin 1000 is nob 2 x nobw 2, transposed, pcn 14, ibw 16 (the krn harness with
+  `il=1 fabric=1 pin=1000` reproduces the device's compile-time args and defines exactly). nob + strips always built.
+- **Fix (the two compose; no planner restriction).** Kernel, under `AMM_NOB && !IN1_STRIPS`: skip the host's per-N-block
+  segment lists (the host emits one empty list `{0}` per N block for an il weight: IN1_MAXSEG 0) and read the three args
+  that follow, the host's order unchanged. Under AMM_NOB the il reads stop at the tensor's last column
+  (`AMM_I1_COL`): N blocks below `last_num_blocks_w_dim` are read, the last of them `last_block_w` wide; a last grid
+  column's N blocks wholly past N (validw < nobw, e.g. Nt 82 = 10 x 8 + 2 at pcn 4, nobw 2) are not read. tt-metal's rule
+  (`bw < num_blocks_w_dim - 1 || w < last_block_w`) read them in full, past the tensor's last page at the last K row, and
+  read the last valid block of such a column full width. Without AMM_NOB the expression is tt-metal's. Host: an [N, K]
+  weight (AMM_IN1_COLREAD) with nobw > 1 gets in1_s_ct[3] (the next N block) = pcn Kt tiles, was pcn (only read between
+  N blocks, so unchanged programs keep their args). Which output block each read feeds is the strip path's: block
+  ob = bh nobw + bw in the K-loop order compute packs and AmmObWriter pops (bw_stride = pcn output tiles), so the
+  writer side, its posted writes and the end fence are the strip path's unchanged (§2.110). The il reads are one tile
+  per command (<= 2 KiB; <= 1 KiB under AMM_RD1), on the in1 sender's NoC like the strip reads: the response-VC rule
+  holds as before (posted output writes + fence; no acked DRAM writes).
+- **Never-built combinations (the gate below, head fa22c3ae6ae lineage 6d99434b9f7).** 507 kernel classes are built only
+  at a pinned clock (no unpinned audit run reaches them): nob on the strip and il paths, the collectives' split arms and
+  fused programs at pins, 2D_NOB forms with AMM_IN1_VCMAP / AMM_OUT_PERM_WB / AMM_RD1 / kspl (AMM_IN0_KSPL), xfu
+  (fused-gather in0 sender) variants. All compile except the 20 il + nob in1-sender classes (91 audit runs: 21 each at
+  QB2 pin 800 / 1000 / 1200, 16 at Galaxy pin 1000, and **12 at the Galaxy 75 W contour**: the split arms of go / gi /
+  qgdn / trg_flux8 / trg_wan8 S4096 / L_g3l8 S2048, i.e. an unpinned Galaxy call failed too wherever its chooser took the
+  split path).
+- **The device-JIT gate (krn kj=1 + kjit, scratchpad/int/kjit/kjgate.sh, in land.sh).** The krn audit prints each built
+  kernel (KJ json: source, processor / NoC / compute config, defines, compile-time and named args, the CBs' formats on its
+  cores). kjrun.py runs it over the 332 + 498 sets, the ccl / DiT / cov / kspl / natw / f2d / torus files and the
+  collectives' split arms (the plain matmul of every gather / reduce-scatter case; cnat=1 also il=1), at the QB2 contour
+  and pins 800 / 1000 / 1200 and the Galaxy 75 W contour (F_MIN) and pin 1000, fabric bit off / on: 17666 audit runs,
+  469 k kernels, 4717 classes (source, config, defines, named args, CB formats; one representative's compile-time args).
+  kjit.py builds every class with tt-metal's own JIT (riscv g++ -Werror) on a mock 4 x P150 mesh (FABRIC_1D; the f2d /
+  torus gathers again under FABRIC_2D) through `ttnn.experimental.prepare_generic_op` (compile, no launch), each kernel on
+  its own core with its CBs, ~10 min per tree on the sandbox. Head 6d99434b9f7: 20 classes / 91 runs fail; NOB2: 0 / 0.
+  Host-side refusals (BUILD_FAIL in the builders: the forced-path cov cases and the Galaxy fused RS refusals) are the
+  same 104 runs on both. Replay limits: semaphores are dropped (their ids are runtime args), a tensor-backed CB (sharded
+  operand, global CB) is one page, and the 2D gathers' payload offset is raised to 256 B for the mock mesh's larger
+  header (the audit sizes it from the Galaxy header, f2d=80).
+- **Offline gates (847f8fcbf21 vs head 6d99434b9f7, scratchpad/nob2/land_n2.out):** 0 / 332 and 0 / 498 picks, determinism
+  0 / 0, 551 accuracy identical (-0.010 / 0.067), krn 830 off / on diff 0, 0 exposed; kspl / kspl2 / natw clean; ccl /
+  cov / f2d / torus structurally identical, ccl picks identical; LINT_RM ok; planning max 71 ms (collective sequential).
+  -Werror sandbox build 0 warnings. test_automatmul_nob_il (m_tr, n_pad, mn_tr, n_trb: the explicit-chunk API) builds on
+  the mock.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
