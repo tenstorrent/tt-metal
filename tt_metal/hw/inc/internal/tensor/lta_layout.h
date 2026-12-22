@@ -52,7 +52,7 @@ constexpr ShardGeometry make_shard_geometry(const ShardDistribution& distributio
     return geometry;
 }
 
-// Which pages of one node's L1 region hold tensor data. Plain data.
+// Which pages of one node's L1 region hold tensor data. Plain data, so that an LLK operand can carry a copy.
 // Invariant: when has_gaps is set, the node's slot s holds shard first_shard_id + s * shard_id_stride of `geometry`.
 struct LtaLayout {
     // No page at or past this local page holds tensor data.

@@ -3,8 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Scratchpad bounds checks on hardware: an LLK operand made at a tile offset starts that many tiles into the
-// scratchpad. On a DM core, check_memory_access of a range of elements or bytes of a scratchpad reports whether it is
-// inside, and a NoC transfer that runs past the end of a scratchpad trips a device assert.
+// scratchpad, and in LLK debug mode, check_memory_access of a range of tiles of an operand reports whether every tile
+// is inside the scratchpad. On a DM core, check_memory_access of a range of elements or bytes of a scratchpad reports
+// whether it is inside, and a NoC transfer that runs past the end of a scratchpad trips a device assert.
 
 #include <gtest/gtest.h>
 #include <chrono>
@@ -46,6 +47,44 @@ constexpr uint32_t kReportedValid = 0;
 constexpr uint32_t kReportedInvalid = 1;
 constexpr uint32_t kReportedUnknown = 2;
 
+// Reports at `report_addr` the AccessValidity of the `num_tiles` tiles at tile `tile` of the LLK operand that
+// scratchpad "pad" makes.
+constexpr const char* kReportOperandTileValiditySource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using Op = LLKOperandFrom<scratch::pad>;
+    const AccessValidity check =
+        check_memory_access(pad.operand<Op>(), TileOffset{get_arg(args::tile)}, get_arg(args::num_tiles));
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = static_cast<uint32_t>(check);
+}
+)";
+
+// Reports at `report_addr` the AccessValidity of tile `tile` of the LLK operand that scratchpad "pad" makes at tile
+// `first_tile`.
+constexpr const char* kReportOffsetOperandTileValiditySource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad);
+    using Op = LLKOperandFrom<scratch::pad>;
+    const Op op = pad.operand<Op>(TileOffset{get_arg(args::first_tile)});
+    const AccessValidity check = check_memory_access(op, TileOffset{get_arg(args::tile)});
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = static_cast<uint32_t>(check);
+}
+)";
+
 // Reports at `report_addr` the distance, in 16-byte L1 words, from the LLK operand that scratchpad "pad" makes at its
 // base to the one it makes at tile `first_tile`.
 constexpr const char* kReportOffsetOperandAddressSource = R"(
@@ -62,6 +101,48 @@ void kernel_main() {
     const Op at_offset = pad.operand<Op>(TileOffset{get_arg(args::first_tile)});
     auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
     report[0] = at_offset.l1_address - at_base.l1_address;
+}
+)";
+
+// Test helper (not a public API): a ProgramSpec with a Float16_b scratchpad "pad" of `num_tiles` tiles, and a
+// Gen1 compute kernel "compute" in LLK debug mode `llk_debug_mode` on kNode that reports at `report_addr` (a runtime
+// arg) the AccessValidity of the `num_tiles` tiles (a runtime arg) at tile `tile` (a runtime arg) of the LLK operand
+// that "pad" makes.
+ProgramSpec MakeTileValidityReportingProgramSpec(uint32_t num_tiles, LLKDebugMode llk_debug_mode) {
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{kReportOperandTileValiditySource};
+    kernel.runtime_arg_schema = {.runtime_arg_names = {"tile", "num_tiles", "report_addr"}};
+    kernel.advanced_options.llk_debug_mode = llk_debug_mode;
+    kernel.scratchpad_bindings.push_back(
+        KernelSpec::ScratchpadBinding{.scratchpad_spec_name = ScratchpadSpecName{"pad"}, .accessor_name = "pad"});
+    return ProgramSpec{
+        .name = "scratchpad_operand_bounds",
+        .kernels = {kernel},
+        .scratchpads = {ScratchpadSpec{
+            .unique_id = ScratchpadSpecName{"pad"},
+            .size_per_node = num_tiles * kTileBytes,
+            .data_format_metadata = tt::DataFormat::Float16_b,
+        }},
+        .work_units = {MakeMinimalWorkUnit("work_unit", kNode, {"compute"})},
+    };
+}
+
+// Reports at `report_addr` the AccessValidity of tile `tile` of the LLK operand that scratchpad "pad", made with
+// BoundsCheckPolicy::Off, makes at tile `first_tile`.
+constexpr const char* kReportUncheckedOperandTileValiditySource = R"(
+#include <cstdint>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/scratchpad.h"
+#include "experimental/kernel_args.h"
+#include "internal/risc_attribs.h"
+void kernel_main() {
+    Scratchpad<uint32_t> pad(scratch::pad, BoundsCheckPolicy::Off);
+    using Op = LLKOperandFrom<scratch::pad>;
+    const Op op = pad.operand<Op>(TileOffset{get_arg(args::first_tile)});
+    const AccessValidity check = check_memory_access(op, TileOffset{get_arg(args::tile)});
+    auto* report = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(get_arg(args::report_addr));
+    report[0] = static_cast<uint32_t>(check);
 }
 )";
 
@@ -107,6 +188,82 @@ uint32_t RunAndReadOffsetReport(
     return report.at(0);
 }
 
+// Test helper (not a public API): clears the report word at kReportAddr on kNode, runs `spec` with runtime args
+// "tile" = `tile`, "num_tiles" = `num_tiles` and "report_addr" = kReportAddr, and returns the reported word.
+uint32_t RunAndReadReport(
+    distributed::MeshDevice& mesh_device, const ProgramSpec& spec, uint32_t tile, uint32_t num_tiles = 1) {
+    distributed::MeshWorkload workload(mesh_device, spec);
+    workload.get_programs().begin()->second.set_program_run_args(ProgramRunArgs{
+        .kernel_run_args = {{
+            .kernel = KernelSpecName{"compute"},
+            .runtime_arg_values = MakeRuntimeArgsForSingleNode(
+                kNode, {{"tile", tile}, {"num_tiles", num_tiles}, {"report_addr", kReportAddr}}),
+        }},
+    });
+    std::vector<uint32_t> poison{0xDEADBEEFu};
+    slow_dispatch::WriteToL1(mesh_device, kNode, kReportAddr, poison);
+    distributed::EnqueueMeshWorkload(mesh_device.mesh_command_queue(), workload, /*blocking=*/true);
+    std::vector<uint32_t> report;
+    slow_dispatch::ReadFromL1(mesh_device, kNode, kReportAddr, sizeof(uint32_t), report);
+    return report.at(0);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfTheLastTileOfAScratchpadOperandIsValid) {
+    // In LLK debug mode, the last tile that fits in a scratchpad is valid for its LLK operand.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    const ProgramSpec spec = MakeTileValidityReportingProgramSpec(/*num_tiles=*/2, LLKDebugMode::ENABLE);
+
+    EXPECT_EQ(RunAndReadReport(*mesh_device, spec, /*tile=*/1), kReportedValid);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfATilePastTheEndOfAScratchpadOperandIsInvalid) {
+    // In LLK debug mode, a tile past the end of a scratchpad is not valid for its LLK operand.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    const ProgramSpec spec = MakeTileValidityReportingProgramSpec(/*num_tiles=*/2, LLKDebugMode::ENABLE);
+
+    EXPECT_EQ(RunAndReadReport(*mesh_device, spec, /*tile=*/2), kReportedInvalid);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfEveryTileOfAScratchpadOperandIsValid) {
+    // In LLK debug mode, a range of tiles that ends at the end of a scratchpad is valid for its LLK operand.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    const ProgramSpec spec = MakeTileValidityReportingProgramSpec(/*num_tiles=*/2, LLKDebugMode::ENABLE);
+
+    EXPECT_EQ(RunAndReadReport(*mesh_device, spec, /*tile=*/0, /*num_tiles=*/2), kReportedValid);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfATileRangePastTheEndOfAScratchpadOperandIsInvalid) {
+    // In LLK debug mode, a range of tiles that runs past the end of a scratchpad is not valid for its LLK operand.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    const ProgramSpec spec = MakeTileValidityReportingProgramSpec(/*num_tiles=*/2, LLKDebugMode::ENABLE);
+
+    EXPECT_EQ(RunAndReadReport(*mesh_device, spec, /*tile=*/1, /*num_tiles=*/2), kReportedInvalid);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfAScratchpadOperandIsUnknownWhenLlkDebugModeIsDisabled) {
+    // A kernel with llk_debug_mode DISABLE has no bounds check, so check_memory_access of a scratchpad operand tile is
+    // Unknown.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    const ProgramSpec spec = MakeTileValidityReportingProgramSpec(/*num_tiles=*/2, LLKDebugMode::DISABLE);
+
+    EXPECT_EQ(RunAndReadReport(*mesh_device, spec, /*tile=*/2), kReportedUnknown);
+}
+
 TEST_F(ProgramSpecHWTest, ScratchpadOperandAtATileOffsetStartsThatManyTilesIn) {
     // An LLK operand that a Scratchpad makes at TileOffset{1} starts one tile after the scratchpad's base.
     std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
@@ -116,6 +273,43 @@ TEST_F(ProgramSpecHWTest, ScratchpadOperandAtATileOffsetStartsThatManyTilesIn) {
     const ProgramSpec spec = MakeOffsetReportingProgramSpec(kReportOffsetOperandAddressSource, /*num_tiles=*/2);
 
     EXPECT_EQ(RunAndReadOffsetReport(*mesh_device, spec, /*first_tile=*/1, /*tile=*/0), kTileBytes / 16);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfAScratchpadOperandAtATileOffsetCountsTilesFromTheOffset) {
+    // In LLK debug mode, the bounds check of a scratchpad operand made at a tile offset counts tiles from the offset.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    // 2 tiles: from offset 1, tile 1 is past the end of the scratchpad.
+    const ProgramSpec spec = MakeOffsetReportingProgramSpec(kReportOffsetOperandTileValiditySource, /*num_tiles=*/2);
+
+    EXPECT_EQ(RunAndReadOffsetReport(*mesh_device, spec, /*first_tile=*/1, /*tile=*/1), kReportedInvalid);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfTheLastTileOfAScratchpadOperandAtATileOffsetIsValid) {
+    // In LLK debug mode, the last tile of a scratchpad is valid for an operand made at a tile offset before it.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    // 2 tiles: from offset 1, tile 0 is the scratchpad's last tile.
+    const ProgramSpec spec = MakeOffsetReportingProgramSpec(kReportOffsetOperandTileValiditySource, /*num_tiles=*/2);
+
+    EXPECT_EQ(RunAndReadOffsetReport(*mesh_device, spec, /*first_tile=*/1, /*tile=*/0), kReportedValid);
+}
+
+TEST_F(ProgramSpecHWTest, CheckMemoryAccessOfAScratchpadOperandWithBoundsCheckPolicyOffIsUnknown) {
+    // An operand of a scratchpad made with BoundsCheckPolicy::Off has no check, so check_memory_access of its tile is
+    // Unknown.
+    std::shared_ptr<distributed::MeshDevice> mesh_device = devices_.at(0);
+    if (mesh_device->arch() != tt::ARCH::BLACKHOLE) {
+        GTEST_SKIP() << "Blackhole-only: the 2.0 compute API does not compile on other architectures";
+    }
+    // 2 tiles: tile 2 is past the end of the scratchpad.
+    const ProgramSpec spec = MakeOffsetReportingProgramSpec(kReportUncheckedOperandTileValiditySource, /*num_tiles=*/2);
+
+    EXPECT_EQ(RunAndReadOffsetReport(*mesh_device, spec, /*first_tile=*/0, /*tile=*/2), kReportedUnknown);
 }
 
 // The size of the scratchpad that the DM kernels below check: 2 tiles, 1024 uint32_t elements.

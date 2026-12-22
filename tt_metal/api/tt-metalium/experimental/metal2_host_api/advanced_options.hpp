@@ -137,8 +137,8 @@ using FabricConnectionAdvancedOptions = ProgramAdvancedOptions::FabricConnection
 //
 // In LLK debug mode, the kernel is compiled with LLK asserts on (ENABLE_LLK_ASSERT), and the device checks that the
 // kernel does not touch an L1 page of a LocalTensorAccessor that holds no tensor data (padding, or pages past the
-// node's share). A failed check is reported by the Watcher when it is on, and stops the core otherwise. See
-// LocalTensorAccessor (api/tensor/local_tensor_accessor.h) for which accesses are checked.
+// node's share), through element access or through an LLK operand. A failed check is reported by the Watcher when it
+// is on, and stops the core otherwise.
 //
 // LLK debug mode costs code size, and one more runtime argument per L1 tensor binding on each node.
 enum class LLKDebugMode {

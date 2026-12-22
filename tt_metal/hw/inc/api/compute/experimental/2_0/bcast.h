@@ -117,7 +117,7 @@ ALWI void unary_bcast_tile(LLKOperand<Format, Shape> src, std::uint32_t dst_tile
             bcast_type,
             false /*acc_to_dest*/,
             EltwiseBinaryReuseDestType::NONE,
-            enable_unpack_to_dest>(src.l1_address)));
+            enable_unpack_to_dest>(detail::tile_address(src, 0))));
     MATH((llk_math_eltwise_unary_datacopy<
           LLKOperand<Format, Shape>::descriptor,
           dcopy,

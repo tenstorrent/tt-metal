@@ -48,9 +48,11 @@ T get_arg_val(int arg_idx);
  *  - The current API is deliberately minimal; more features will be added as use cases arise.
  *  - In LLK debug mode, an accessor on an L1 tensor bound through a Metal 2.0 token knows which of its pages hold
  *    tensor data (not padding, not unused bank space). operator[], scoped_lock() and NoC transfers then check with
- *    ASSERT (see api/debug/assert.h for when it's activated) that they touch only those pages. check_memory_access()
- *    reports the same check for any range. local_mem() is never checked.
- *  - Construct with BoundsCheckPolicy::Off (see api/bounds_check_policy.h) to turn off every check of the accessor.
+ *    ASSERT (see api/debug/assert.h for when it's activated) that they touch only those pages, and LLK ops check the
+ *    same for the tiles of an operand that operand() makes. check_memory_access() reports the same check for any range.
+ *    local_mem() is never checked.
+ *  - Construct with BoundsCheckPolicy::Off (see api/bounds_check_policy.h) to turn off every check of the accessor
+ *    and of the LLK operands it makes.
  *
  * Template parameters:
  * @tparam T  Element type stored in the local region.
@@ -185,6 +187,9 @@ public:
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<tensor::token>)
     // - offset: Where the operand starts in the region; LLK ops index tiles from there. (default: the region's base)
+    //
+    // In LLK debug mode, LLK ops check that each tile they touch is in pages that hold tensor data, unless the
+    // accessor was made with BoundsCheckPolicy::Off.
     template <typename Operand>
     [[nodiscard]] Operand operand(TileOffset offset = TileOffset{0}) const noexcept {
         // tile_stride_words is in 16-byte L1 words.
@@ -217,12 +222,21 @@ public:
 
 private:
 #if defined(COMPILE_FOR_TRISC)
-    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base.
+    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the region's base. In LLK debug
+    // mode, it carries the accessor's page check.
     // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
     template <typename Operand>
     [[nodiscard]] Operand operand_at(uint32_t offset_bytes) const noexcept {
         const uint32_t base_address = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(mem_));
-        return Operand{((base_address + offset_bytes) >> 4) - 1};
+        const uint32_t l1_address = ((base_address + offset_bytes) >> 4) - 1;
+#if defined(ENABLE_LLK_ASSERT)
+        if (checks_pages_) {
+            return Operand{l1_address, typename Operand::LtaPages{page_layout_, aligned_page_size_, offset_bytes}};
+        }
+        return Operand{l1_address, typename Operand::UncheckedPages{}};
+#else
+        return Operand{l1_address};
+#endif
     }
 #endif
 

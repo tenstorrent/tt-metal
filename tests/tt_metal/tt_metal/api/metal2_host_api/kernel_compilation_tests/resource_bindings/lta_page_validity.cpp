@@ -23,9 +23,11 @@ namespace {
 namespace CMAKE_UNIQUE_NAMESPACE {
 
 using test_helpers::BindTensorParameterToKernel;
+using test_helpers::MakeMinimalGen1ComputeKernel;
 using test_helpers::MakeMinimalGen1DMKernel;
 using test_helpers::MakeMinimalWorkUnit;
 using test_helpers::MakeShardedTensorParameter;
+using test_helpers::ProgramSpecTestBlackhole;
 using test_helpers::ProgramSpecTestGen1;
 
 // Test helper (not a public API): a ProgramSpec with one DM kernel of source `source` on node (0, 0).
@@ -276,6 +278,101 @@ void kernel_main() {}
     EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
 }
 
+TEST_F(ProgramSpecTestBlackhole, CPU_LlkOperandOfALocalTensorAccessorCompilesInLlkDebugMode) {
+    // A compute kernel in LLK debug mode compiles an LLK op on a LocalTensorAccessor operand, with the page check.
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/eltwise_binary.h"
+#include "api/compute/experimental/2_0/hw_startup.h"
+#include "api/compute/experimental/2_0/pack.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    using Op = LLKOperandFrom<tensor::t>;
+    compute_kernel_hw_startup(Op{0}, Op{0}, Op{0});
+    ckernel::experimental::add_init(Op{0}, /*acc_to_dest=*/false);
+    tile_regs_acquire();
+    ckernel::experimental::add_tiles(t.operand<Op>(), t.operand<Op>(), 0, 1, 0);
+    tile_regs_commit();
+    tile_regs_wait();
+    ckernel::experimental::pack_tile(t.operand<Op>(), 0, 0);
+    tile_regs_release();
+}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+TEST_F(ProgramSpecTestBlackhole, CPU_LlkOperandTileRangeCheckFollowsTheOperandsSource) {
+    // In LLK debug mode, an LLK operand checks a range of tiles as the bytes the tiles cover, by the rule of its
+    // source. On a LocalTensorAccessor, every byte must be in a page that holds data, so a tile whose first byte is in
+    // a data page but whose last byte is in a padding page fails. On a Scratchpad, every byte must be inside the
+    // region. An empty range is Valid, a range past the end of the address space is Invalid, and an unchecked operand
+    // is Unknown. kGaps is local pages {data, padding, data, padding} (bank 1 of the 2D layout above); kNoGaps is 3
+    // data pages. Pages are one tile (kTile) or half a tile (kHalfTile).
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include "api/compute/common.h"
+#include "api/compute/experimental/2_0/llk_operand.h"
+#include "internal/tensor/lta_layout.h"
+using ckernel::experimental::LLKOperand;
+using tensor_accessor::LtaLayout;
+using Op = LLKOperand<DataFormat::Float16_b, TensorShape{16, 16, 1, 1}>;
+constexpr uint32_t kTile = ckernel::experimental::tile_stride_words(Op::descriptor) * 16;
+constexpr uint32_t kHalfTile = kTile / 2;
+static_assert(kTile == 512);
+constexpr LtaLayout kGaps = tensor_accessor::make_sharded_lta_layout(
+    tensor_accessor::make_shard_geometry(
+        {.rank = 2, .num_banks = 4, .tensor_shape_in_pages = {3, 3}, .shard_shape_in_pages = {2, 2}}),
+    /*bank_index=*/1);
+constexpr LtaLayout kNoGaps = tensor_accessor::make_interleaved_lta_layout(/*num_valid_pages=*/3);
+static_assert(kGaps.has_gaps && !kNoGaps.has_gaps);
+constexpr Op kGapsOp{0, Op::LtaPages{kGaps, kTile, 0}};
+constexpr Op kGapsFromPage2Op{0, Op::LtaPages{kGaps, kTile, 2 * kTile}};
+constexpr Op kNoGapsOp{0, Op::LtaPages{kNoGaps, kTile, 0}};
+constexpr Op kGapsHalfTilePagesOp{0, Op::LtaPages{kGaps, kHalfTile, 0}};
+constexpr Op kNoGapsHalfTilePagesOp{0, Op::LtaPages{kNoGaps, kHalfTile, 0}};
+constexpr Op kRegionOp{0, Op::RegionBytes{4 * kTile}};
+constexpr Op kPartialTileRegionOp{0, Op::RegionBytes{kTile + kHalfTile}};
+constexpr Op kUncheckedOp{0, Op::UncheckedPages{}};
+constexpr AccessValidity kValid = AccessValidity::Valid;
+constexpr AccessValidity kInvalid = AccessValidity::Invalid;
+static_assert(check_memory_access(kGapsOp, TileOffset{0}) == kValid);
+static_assert(check_memory_access(kGapsOp, TileOffset{2}) == kValid);
+static_assert(check_memory_access(kGapsOp, TileOffset{1}) == kInvalid);
+static_assert(check_memory_access(kGapsOp, TileOffset{0}, 3) == kInvalid);
+static_assert(check_memory_access(kGapsOp, TileOffset{1}, 0) == kValid);
+static_assert(check_memory_access(kGapsOp, TileOffset{0x10000000u}) == kInvalid);
+static_assert(check_memory_access(kGapsFromPage2Op, TileOffset{0}) == kValid);
+static_assert(check_memory_access(kGapsFromPage2Op, TileOffset{0}, 2) == kInvalid);
+static_assert(check_memory_access(kNoGapsOp, TileOffset{0}, 3) == kValid);
+static_assert(check_memory_access(kNoGapsOp, TileOffset{0}, 4) == kInvalid);
+static_assert(check_memory_access(kNoGapsOp, TileOffset{0x10000000u}) == kInvalid);
+// Tile 0 starts in data page 0 and ends in padding page 1.
+static_assert(check_memory_access(kGapsHalfTilePagesOp, TileOffset{0}) == kInvalid);
+static_assert(check_memory_access(kNoGapsHalfTilePagesOp, TileOffset{0}) == kValid);
+// Tile 1 starts in data page 2 and ends past the last data page.
+static_assert(check_memory_access(kNoGapsHalfTilePagesOp, TileOffset{1}) == kInvalid);
+static_assert(check_memory_access(kRegionOp, TileOffset{0}, 4) == kValid);
+static_assert(check_memory_access(kRegionOp, TileOffset{3}) == kValid);
+static_assert(check_memory_access(kRegionOp, TileOffset{0}, 5) == kInvalid);
+static_assert(check_memory_access(kRegionOp, TileOffset{4}) == kInvalid);
+static_assert(check_memory_access(kRegionOp, TileOffset{4}, 0) == kValid);
+static_assert(check_memory_access(kRegionOp, TileOffset{0x10000000u}) == kInvalid);
+static_assert(check_memory_access(kPartialTileRegionOp, TileOffset{0}) == kValid);
+static_assert(check_memory_access(kPartialTileRegionOp, TileOffset{1}) == kInvalid);
+static_assert(check_memory_access(kUncheckedOp, TileOffset{0}) == AccessValidity::Unknown);
+static_assert(check_memory_access(kUncheckedOp, TileOffset{0}, 0) == AccessValidity::Unknown);
+void kernel_main() {}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
 TEST_F(ProgramSpecTestGen1, CPU_CheckMemoryAccessOfALocalTensorAccessorIsAnUnqualifiedCall) {
     // A kernel checks a range of elements or bytes of a LocalTensorAccessor with an unqualified call, which returns an
     // AccessValidity. The extent defaults to one element or byte, and may be 0.
@@ -289,6 +386,28 @@ void kernel_main() {
     static_assert(std::is_same_v<decltype(check_memory_access(t, ElementOffset{0}, 4)), AccessValidity>);
     static_assert(std::is_same_v<decltype(check_memory_access(t, ByteOffset{0})), AccessValidity>);
     static_assert(std::is_same_v<decltype(check_memory_access(t, ByteOffset{0}, 0)), AccessValidity>);
+}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+TEST_F(ProgramSpecTestBlackhole, CPU_CheckMemoryAccessOfAnLlkOperandIsAnUnqualifiedCall) {
+    // A compute kernel checks a range of tiles of an LLK operand with an unqualified call, found through the operand's
+    // namespace, which returns an AccessValidity. The extent defaults to one tile.
+    KernelSpec kernel = MakeMinimalGen1ComputeKernel("compute");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include <type_traits>
+#include "api/compute/common.h"
+#include "api/llk_operand_from_tokens.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    using Op = LLKOperandFrom<tensor::t>;
+    static_assert(std::is_same_v<decltype(check_memory_access(t.operand<Op>(), TileOffset{0})), AccessValidity>);
+    static_assert(
+        std::is_same_v<decltype(check_memory_access(t.operand<Op>(), TileOffset{0}, 2)), AccessValidity>);
 }
 )"};
     Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));

@@ -38,9 +38,10 @@
  * 3. Data races across pipeline stages (Unpack/Math/Pack) in compute kernels.
  * 4. Data races across kernels when ScratchpadSpec::advanced_options.allow_instance_multi_binding is enabled.
  *
- * Indexed access via operator[], scoped_lock() and the bytes a NoC transfer moves are bounds-checked against the
- * scratchpad's size with ASSERT (see api/debug/assert.h for when it's activated). check_memory_access() reports the
- * same check for any range.
+ * Indexed access via operator[], scoped_lock(), operand() and the bytes a NoC transfer moves are bounds-checked against
+ * the scratchpad's size with ASSERT (see api/debug/assert.h for when it's activated). In LLK debug mode, LLK ops check
+ * that the tiles of an operand that operand() makes are inside the scratchpad. check_memory_access() reports the same
+ * check for any range.
  * Construct with BoundsCheckPolicy::Off (see api/bounds_check_policy.h) to turn off all of these checks.
  *
  * @tparam T Element type the region is viewed as.
@@ -141,6 +142,9 @@ public:
     // Parameters:
     // - Operand: The LLKOperand type to return. (hint: use LLKOperandFrom<scratchpad::token>)
     // - offset: Where the operand starts in the scratchpad; LLK ops index tiles from there. (default: the base)
+    //
+    // In LLK debug mode, LLK ops check that each tile they touch is inside the scratchpad, unless the scratchpad was
+    // made with BoundsCheckPolicy::Off.
     template <typename Operand>
     [[nodiscard]] Operand operand(TileOffset offset = TileOffset{0}) const noexcept {
         // tile_stride_words is in 16-byte L1 words.
@@ -193,12 +197,23 @@ private:
     }
 
 #if defined(COMPILE_FOR_TRISC)
-    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the scratchpad's base.
+    // Returns the LLKOperand of type Operand that starts `offset_bytes` bytes after the scratchpad's base, with the
+    // scratchpad's bounds check.
     // Precondition: `offset_bytes` is a multiple of 16 (one L1 word).
     template <typename Operand>
     [[nodiscard]] Operand operand_at(uint32_t offset_bytes) const noexcept {
         const uint32_t base_address = static_cast<uint32_t>(local_mem::detail::AddressAccess::address(start_addr_));
-        return Operand{((base_address + offset_bytes) >> 4) - 1};
+        const uint32_t l1_address = ((base_address + offset_bytes) >> 4) - 1;
+#if defined(ENABLE_LLK_ASSERT)
+        if (!checks_bounds()) {
+            return Operand{l1_address, typename Operand::UncheckedPages{}};
+        }
+        // An operand that starts past the end holds no bytes, so LLK ops fail the check on each of its tiles.
+        const uint32_t remaining_bytes = offset_bytes <= size_in_bytes() ? size_in_bytes() - offset_bytes : 0;
+        return Operand{l1_address, typename Operand::RegionBytes{remaining_bytes}};
+#else
+        return Operand{l1_address};
+#endif
     }
 #endif
 
