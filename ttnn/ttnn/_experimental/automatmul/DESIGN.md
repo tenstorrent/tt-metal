@@ -17586,6 +17586,32 @@ cycles 0.943); dt_dn_bf8_bf16 0.982 / prep 0.980 unlocked (cycles 0.966 / 0.969)
 6 ibw 16 amm 1 x 3, 88 cores, both arms; 1.0010 us, 1.0001 cycles), as its in-place cell (300613). The pharn column
 model's move there (tr pc 3,8 -> pc 4,6) is already the die's head pick.
 
+### 2.112 The split natural-order weight read (ILS): refuted on the device, not landed (NAT28, 2026-12-22)
+
+Branch `tcheda/automatmul-nat28` (d0dc6e80f88 code; merged with head 6d99434b9f7). Section 4 NAT27-1's kernel lever
+(a) + (b): block 0's natural-order weight read split by columns between the in1 sender core's two RISCs (RISCV_1 =
+the row-0 in0 receivers, new in0r_ils.cpp, or the corner's in0 sender; ILNOC1's handshake) and block 0 multicast in two
+parts (rows [0, ibw / 2) unlinked once landed), priced as the slower RISC's issue chain (cost2d ils_cols); debug hook
+2D_ILS=0 = the head exactly. Offline gates clean (tiled 0 / 332, 0 / 498 moves, 2D_ILS=0 head-exact, 551 identical, krn
+audit 0 exposed, -Werror 0 warnings, mock JIT); row-major moves 22 / 332, 42 / 498. Tools: `scratchpad/nat28`.
+
+**Device [M].** Tests (rm 131, raw 132, io 631) passed and the 100k race (ils_tr / ils_ntr, both consumer NoCs,
+comparator check 1) had 0 bad words on QB2 302796 (p04t04, lock-band ABAB 6 / side) and Galaxy 302797 (a08u14, 4 / side).
+sub84 (same plan, ILS vs not), cycles a call: QB2 0.9976 (-0.4 k of the -2.4 k priced; still 1.0075 of the old ibw 4
+pick), Galaxy 1.0018. The moves are overs: QB2 q27_o 1.078, l70_wo 1.035, dt_dn bf8/bf16 1.026, bf4/bf16 1.030, g31_up
+1.044, l8_down 1.46, sub86o 1.05 (us), q27_gateup 1.08 (us); Galaxy q27_o 1.127, l8_down 1.42 (l70_wo 0.961, the one
+win). Same-plan cells within +-1 % (notra 0.990 / 1.007, gateup 1.006-1.012, bias / dt_up 1.000).
+
+**Mechanism [M, QB2 zone probe 303042, one profiled call each].** Block 0's fill is bound by the reads' landing, not
+their issue: unsplit (the head), RISCV_0 issues sub84's 128 tile reads in 4.9 k cycles and they have landed 0.67 k later
+(6.56 k); split, each RISC issues its 64 in 2.5 k, yet the last of them lands at 6.9 k (in0r_ils's count, IR_WAIT): the
+same time. Block 0's bytes of every reader (in1 557 KB + in0 512 KB at ibw 8) land at ~160 B / cycle either way, so
+item 76's 36 cycles a read was the rate the reads were served at, not an issue cost a second RISC halves. The two-part
+multicast saves ~0.6 k on the receiver columns (in1 at the cores 8.6 k vs 9.3 k), but the corner column loses 1.7 k (its
+in0 sender issues the in1 columns after its in0 block and cannot post its count during its linked in0 multicast). In
+l8_down's moved plan (pc 3,16 ibw 16: 256 tiles a block) RISCV_1's half lands 14.4 k after issue. Not landed: NAT27-1
+needs fewer bytes ahead of block 0's compute (a half-depth first K block) or FIT4-1's per-block price, not more issue.
+
 ## 3. Rejected or removed: do not retry
 
 Each row gives the measured reason. "Off" means the code is still in the tree behind a switch.
@@ -20925,7 +20951,7 @@ Each gap gives the suspected mechanism and the probe that would settle it.
   k). The link price stays held; its wins (q27_qkvg, l70_ff1, l8_down, w32, l70_wo, trb) re-measured in 298868.
 - **NAT25-2 (2026-12-20, §2.99.4): BANDS / ROWS DRAM write requests are not in their TDP activity** (clk::k_wreq is 2D
   and 1D only; BANDS ran at F_MAX on Galaxy in the measured case); DRAM read requests unresolved.
-- **NAT27-1 (2026-12-21, §2.111): sub84_m1024 on QB2, ibw 8 (item 76) 1.0097 of ibw 4.** The per-block fixed work
+- **NAT27-1 (2026-12-21, §2.111; NAT28 §2.112: lever (a) + (b) refuted, block 0's fill is landing-bound): sub84_m1024 on QB2, ibw 8 (item 76) 1.0097 of ibw 4.** The per-block fixed work
   (c_blk + C_NOCW, 175 cycles priced, ~10-20 measured where the math binds) credits larger ibw; Galaxy's sustained
   clock favours ibw 8 (0.992-0.995) while QB2 at the AICLK cap does not. Fix candidates: FIT4-1's joint landing
   (2D_BLKMAX with the sender-chain per-block terms), or a kernel lever on block 0's fill (in1 sender: multicast the
