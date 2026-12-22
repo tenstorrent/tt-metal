@@ -1195,5 +1195,32 @@ TEST(ToChunkMap, CPU_GappedPublishedLayersLeaveTheGapAtSizeZero) {
     }
 }
 
+TEST(ToChunkMap, CPU_AnAliasMustNotBeALayerAnotherStageHolds) {
+    CacheLayoutModel model = aliased_model();
+    second_stage_k_h0(model).layer_aliases = {{1, 4}};  // layer 1 is the first stage's own
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+TEST(ToChunkMap, CPU_AnMlaShardIsWholeBlocksWithinADevicesSequence) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);
+    for (CacheConfig& cache : model.caches) {
+        cache.policy.bank_scheme = BankScheme::MlaShard;
+        cache.policy.k_chunk_size = KChunkSize{2 * kPrefillSeqLen};  // more than a device holds: slots would share
+    }
+    EXPECT_ANY_THROW(to_chunk_map(model));
+    for (CacheConfig& cache : model.caches) {
+        cache.policy.k_chunk_size = KChunkSize{kTileLocal + 16};  // not whole 32-token blocks
+    }
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
+TEST(ToChunkMap, CPU_TheCyclicSchemeDoesNotAddressASequenceShardedOverDevices) {
+    CacheLayoutModel model = m3_prefill_model(kOneMesh);  // its sequence is sharded over the SP rows
+    for (CacheConfig& cache : model.caches) {
+        cache.policy.bank_scheme = BankScheme::Cyclic;
+    }
+    EXPECT_ANY_THROW(to_chunk_map(model));
+}
+
 }  // namespace
 }  // namespace tt::tt_metal::internal::disaggregation

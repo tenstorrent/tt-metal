@@ -111,11 +111,19 @@ def publish_kv_chunk_table(*, path, walk, layout_model, hosts, enable_env, model
         except Exception as error:
             difference = f"the derivation itself, which failed: {error}"
         if difference is None:
-            _export(disaggregation.export_cache_layout_model_to_protobuf_file, model, model_path)
-            logger.info(
-                f"[migration] the {model_name} cache layout model derives the walked KV chunk table; wrote it to "
-                f"{model_path}"
-            )
+            # Writing the optional model file must not stop the walked table from being published either.
+            try:
+                _export(disaggregation.export_cache_layout_model_to_protobuf_file, model, model_path)
+                logger.info(
+                    f"[migration] the {model_name} cache layout model derives the walked KV chunk table; wrote it "
+                    f"to {model_path}"
+                )
+            except Exception as error:
+                logger.error(f"[migration] could not write the {model_name} cache layout model: {error}")
+                try:
+                    _remove_stale_model(model_path)
+                except OSError:
+                    pass
         else:
             _remove_stale_model(model_path)
             logger.error(
