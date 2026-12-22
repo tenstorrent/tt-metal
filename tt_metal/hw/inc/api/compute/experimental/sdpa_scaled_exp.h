@@ -37,6 +37,12 @@ ALWI void sdpa_scaled_exp_tile(uint32_t idst, uint32_t scale_fp32) {
         scale_fp32));
 }
 
+#else
+// WH/BH have no sdpa_scaled_exp SFPU kernel. The stub is a template so the static_assert fires only when called.
+template <bool quasar_only = false>
+ALWI void sdpa_scaled_exp_tile([[maybe_unused]] uint32_t idst, [[maybe_unused]] uint32_t scale_fp32) {
+    static_assert(quasar_only, "sdpa_scaled_exp_tile is Quasar-only");
+}
 #endif
 
 }  // namespace ckernel
