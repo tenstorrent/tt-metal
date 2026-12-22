@@ -73,11 +73,11 @@ ALWI void build_coefficient_tiles() {
 void mix_and_collapse(uint32_t count) {
     cb_wait_front(coefficients, coef_tiles);
     cb_wait_front(pre, 1);
-    cb_wait_front(streams, n * count);
-    cb_wait_front(sublayer, count);
     cb_reserve_back(squares, count);
     cb_reserve_back(collapsed, count);
     for (uint32_t c = 0; c < count; ++c) {
+        cb_wait_front(streams, n * (c + 1));
+        cb_wait_front(sublayer, c + 1);
         tile_regs_acquire();
         reconfig_data_format_srca(coefficients);
         copy_init(coefficients);

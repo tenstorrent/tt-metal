@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "api/dataflow/dataflow_api.h"
+#include "api/dataflow/noc_semaphore.h"
 #include "../mhc_post_norm.hpp"
 
 void kernel_main() {
@@ -34,23 +35,61 @@ void kernel_main() {
     const uint32_t value_row = engram ? row * (n + 1) + n : row;
     cb_reserve_back(streams, n * count);
     cb_reserve_back(sublayer, count);
-    for (uint32_t c = 0; c < count; ++c) {
-        noc_async_read(h.get_noc_addr(value_row * cols + start + c), get_write_ptr(sublayer) + 2048 * c, 2048);
+    const uint32_t x_base = get_write_ptr(streams);
+    const uint32_t h_base = get_write_ptr(sublayer);
+    // Prioritize the first two columns. The SFPU can mix each column as
+    // soon as its four streams and sublayer tile are resident.
+    auto issue = [&](uint32_t c) {
+        noc_async_read_set_trid(1 + c);
+        noc_async_read(h.get_noc_addr(value_row * cols + start + c), h_base + 2048 * c, 2048);
         for (uint32_t i = 0; i < n; ++i) {
-            noc_async_read(
-                x.get_noc_addr((row * n + i) * cols + start + c), get_write_ptr(streams) + 4096 * (n * c + i), 4096);
+            noc_async_read(x.get_noc_addr((row * n + i) * cols + start + c), x_base + 4096 * (n * c + i), 4096);
         }
+    };
+    constexpr uint32_t window = 2;
+    for (uint32_t c = 0; c < window && c < count; ++c) {
+        issue(c);
     }
-    noc_async_read_barrier();
-    cb_push_back(streams, n * count);
-    cb_push_back(sublayer, count);
     cb_reserve_back(weight, n * count);
+    constexpr uint32_t weight_rows = get_named_compile_time_arg_val("weight_rows");
+    constexpr uint32_t weight_tag = 1 + block_width;
+    const uint32_t base = get_write_ptr(weight);
+    noc_async_read_set_trid(weight_tag);
+    for (uint32_t tile = row % weight_rows; tile < n * count; tile += weight_rows) {
+        const uint32_t c = tile % count, i = tile / count;
+        noc_async_read(fn.get_noc_addr(i * cols + start + c), base + 4096 * (n * c + i), 4096);
+    }
     for (uint32_t c = 0; c < count; ++c) {
-        for (uint32_t i = 0; i < n; ++i) {
-            noc_async_read(fn.get_noc_addr(i * cols + start + c), get_write_ptr(weight) + 4096 * (n * c + i), 4096);
+        noc_async_read_barrier_with_trid(1 + c);
+        cb_push_back(streams, n);
+        cb_push_back(sublayer, 1);
+        if (c + window < count) {
+            issue(c + window);
         }
     }
-    noc_async_read_barrier();
+    noc_async_read_set_trid(0);
+    noc_async_read_barrier_with_trid(weight_tag);
+    if constexpr (weight_rows > 1) {
+        // All workers reserve the full weight FIFO once at the same L1
+        // address. Each page has exactly one writer, including locally.
+        const uint32_t first = get_arg_val<uint32_t>(engram ? 9 : 10);
+        const uint32_t x0 = first >> 16, y0 = first & 0xffff;
+        for (uint32_t tile = row; tile < n * block_width; tile += weight_rows) {
+            const uint32_t offset = n * (tile % block_width) + tile / block_width;
+            const uint32_t addr = base + 4096 * offset;
+            noc_async_write_multicast(
+                addr, get_noc_multicast_addr(x0, y0, x0, y0 + weight_rows - 1, addr), 4096, weight_rows - 1);
+        }
+        noc_async_write_barrier();
+        const uint32_t ready = get_semaphore(weights_ready);
+        for (uint32_t peer = 0; peer < weight_rows; ++peer) {
+            if (peer != row) {
+                noc_semaphore_inc(get_noc_addr(x0, y0 + peer, ready), 1);
+            }
+        }
+        noc_async_atomic_barrier();
+        noc_semaphore_wait(reinterpret_cast<volatile tt_l1_ptr uint32_t*>(ready), weight_rows - 1);
+    }
     cb_push_back(weight, n * count);
 
     // Gather just the two faces of the BF16 vector's first row. Expand
