@@ -159,6 +159,36 @@
       timeout: 40
     bh_p150b_civ2:
       timeout: 40
+  team: ttnn
+  budget_type: sanity
+  owner_id: U085GDCAZTN # Pavle Josipovic
+
+# The simulator runs the pool directory as two groups: max pool, and everything else.
+# Group 2 --ignores exactly group 1's files; change both lists together.
+- name: "ttnn pool sim group 1"
+  cmd: >-
+    pytest --timeout 300
+    tests/ttnn/unit_tests/operations/pool/test_maxpool2d.py
+    tests/ttnn/unit_tests/operations/pool/test_maxpool2d_shard_grid.py
+    tests/ttnn/unit_tests/operations/pool/test_mpwi.py
+    -xv -m "not disable_fast_runtime_mode"
+  skus:
+    sim_wh_n150:
+      timeout: 40
+    sim_bh_p150:
+      timeout: 40
+  team: ttnn
+  budget_type: sanity
+  owner_id: U085GDCAZTN # Pavle Josipovic
+
+- name: "ttnn pool sim group 2"
+  cmd: >-
+    pytest --timeout 300 tests/ttnn/unit_tests/operations/pool
+    --ignore=tests/ttnn/unit_tests/operations/pool/test_maxpool2d.py
+    --ignore=tests/ttnn/unit_tests/operations/pool/test_maxpool2d_shard_grid.py
+    --ignore=tests/ttnn/unit_tests/operations/pool/test_mpwi.py
+    -xv -m "not disable_fast_runtime_mode"
+  skus:
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:
@@ -307,6 +337,40 @@
       timeout: 40
     bh_p150b_civ2:
       timeout: 40
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+# The simulator runs the reduce directory as two groups: argmax, cumsum, topk and
+# row-major reduce, and everything else.
+# Group 2 --ignores exactly group 1's files; change both lists together.
+- name: "ttnn reduce sim group 1"
+  cmd: >-
+    pytest --timeout 300
+    tests/ttnn/unit_tests/operations/reduce/test_argmax.py
+    tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
+    tests/ttnn/unit_tests/operations/reduce/test_topk.py
+    tests/ttnn/unit_tests/operations/reduce/test_row_major_reduce.py
+    -xv -m "not disable_fast_runtime_mode"
+  skus:
+    sim_wh_n150:
+      timeout: 40
+    sim_bh_p150:
+      timeout: 40
+  team: ttnn
+  budget_type: sanity
+  owner_id: U084B1CES7M # Borys Bradel
+
+- name: "ttnn reduce sim group 2"
+  cmd: >-
+    pytest --timeout 300 tests/ttnn/unit_tests/operations/reduce
+    tests/ttnn/integration_tests/sampling/test_tiebreak_input_adjust.py
+    --ignore=tests/ttnn/unit_tests/operations/reduce/test_argmax.py
+    --ignore=tests/ttnn/unit_tests/operations/reduce/test_cumsum.py
+    --ignore=tests/ttnn/unit_tests/operations/reduce/test_topk.py
+    --ignore=tests/ttnn/unit_tests/operations/reduce/test_row_major_reduce.py
+    -xv -m "not disable_fast_runtime_mode"
+  skus:
     sim_wh_n150:
       timeout: 40
     sim_bh_p150:

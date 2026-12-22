@@ -85,8 +85,8 @@ ttnn:
     bh_quietbox_2: 65
     bh_p300: 15
     wh_llmbox_civ2: 40
-    sim_wh_n150: 755
-    sim_bh_p150: 740
+    sim_wh_n150: 835  # pool and reduce run as two sim jobs each (+2 x 40)
+    sim_bh_p150: 820  # pool and reduce run as two sim jobs each (+2 x 40)
     sim_quasar: 123
   unit:
     wh_llmbox: 50
