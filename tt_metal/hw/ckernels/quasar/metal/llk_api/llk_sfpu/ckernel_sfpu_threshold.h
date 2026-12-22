@@ -100,9 +100,9 @@ inline void _calculate_threshold_(T threshold, T value) {
         sfpi::vFloat in0 = sfpi::dst_reg[0];
         sfpi::vFloat in1 = sfpi::dst_reg[1];
         v_if(in0 <= v_threshold) { sfpi::dst_reg[0] = v_value; }
-        v_endif;
+        v_endif
         v_if(in1 <= v_threshold) { sfpi::dst_reg[1].mode(ADDR_MOD_6) = v_value; }
-        v_endif;
+        v_endif
     }
 }
 

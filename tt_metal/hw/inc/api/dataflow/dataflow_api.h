@@ -596,7 +596,7 @@ FORCE_INLINE void noc_async_read_one_packet_set_state(
  * | dst_local_l1_addr                 | Address in local L1 memory on destination core     | uint32_t  | 0..1MB              | True     |
  * | vc                                | Which VC to use for the transaction                | uint32_t  | 0-3 (Unicast VCs)   | False    |
  * | noc                               | Which NOC to use for the transaction               | uint8_t   | 0 or 1              | False    |
- * | inc_num_issued (template argument)| Whether issued read counter should be increment    | uint32_t  | Any uint32_t number | False    |
+ * | inc_num_issued (template argument)| Whether issued read counter should be incremented  | bool      | true or false       | False    |
  * | use_vc (template argument)        | Enable custom VC usage                             | bool      | True or False       | False    |
  */
 // clang-format on
@@ -2452,7 +2452,7 @@ FORCE_INLINE void noc_inline_dw_write_with_state(
  * | incr                       | The value to increment by                                        | uint32_t | Any uint32_t value               | True     |
  * | noc_id                     | Which NOC to use for the transaction                             | uint8_t  | 0 or 1                           | False    |
  * | vc                         | Which VC to use for the transaction                              | uint8_t  | 0-3 (Unicast VCs)                | False    |
- * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked) | uint32_t | true or false                    | False    |
+ * | posted (template argument) | Whether the call is posted or nonposted (i.e. needs to be acked) | bool     | true or false                    | False    |
  */
 // clang-format on
 template <bool posted = false>

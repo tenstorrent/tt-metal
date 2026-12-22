@@ -62,7 +62,7 @@ sfpi_inline void calculate_fmod_int32_body(
 
     // FMOD sign handling (result has the same sign as a)
     v_if(a_signed < 0) { r = -r; }
-    v_endif;
+    v_endif
 
     sfpi::dst_reg[dst_index_out * dst_tile_size_sfpi] = r;
 }
@@ -80,23 +80,23 @@ sfpi_inline sfpi::vFloat _sfpu_binary_fmod_(sfpi::vFloat a, sfpi::vFloat b) {
     // The reciprocal error can leave trunc(a/b) one too low, or up to two too high (quotients above
     // 2^24), so step the remainder back into [0, |b|).
     v_if(result >= b_abs) { result = result - b_abs; }
-    v_endif;
+    v_endif
     v_if(result < sfpi::vFloat(0.0f)) { result = result + b_abs; }
-    v_endif;
+    v_endif
     v_if(result < sfpi::vFloat(0.0f)) { result = result + b_abs; }
-    v_endif;
+    v_endif
 
     // Handle special cases using conditional assignment (NOT early return!)
     // When a == b, fmod(a, b) = 0
     v_if(a == b) { result = sfpi::vFloat(0.0f); }
-    v_endif;
+    v_endif
 
     // fmod takes the sign of a, a zero remainder included (fmod(-6, 3) = -0, as std::fmod).
     result = sfpi::copysgn(result, a);
 
     // Handle division by zero - return NaN
     v_if(b == sfpi::vFloat(0.0f)) { result = sfpi::vFloat(std::numeric_limits<float>::quiet_NaN()); }
-    v_endif;
+    v_endif
 
     if constexpr (!is_fp32_dest_acc_en) {
         result = sfpi::convert<sfpi::vFloat16b>(result, sfpi::RoundMode::Nearest);
