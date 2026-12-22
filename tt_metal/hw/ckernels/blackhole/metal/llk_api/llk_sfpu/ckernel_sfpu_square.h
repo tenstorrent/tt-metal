@@ -11,9 +11,38 @@
 
 namespace ckernel::sfpu {
 
+// With fp32 Dest calculate_square runs the SFPLOADMACRO program below; square_init must run on this thread before
+// it, and any other SFPLOADMACRO kernel initialised afterwards replaces the program.
 inline void square_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
 
+#ifndef DISABLE_SFPLOADMACRO
+    // Macro 0: the MAD sub-unit runs template 0 on the loaded value one instruction slot after the load and leaves
+    // the result in LReg[16]; the store sub-unit stores LReg[16] two slots after that, once the product is written.
+    {
+        constexpr uint simple_bits = 0;
+        constexpr uint mad_bits = 0x80 | 0x40 | (0 << 3) | 4;
+        constexpr uint round_bits = 0;
+        constexpr uint store_bits = 0x00 | 0x40 | (2 << 3) | 3;
+
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
+        TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
+        TTI_SFPCONFIG(0, 4 + 0, 0);
+    }
+
+    // Misc: {
+    //   StoreMod0: DEFAULT,
+    //   UsesLoadMod0ForStore: {1},
+    //   UnitDelayKind: {0}, (every unit counts cycles)
+    // }
+    TTI_SFPCONFIG(0x010, 8, 1);
+
+    // InstructionTemplate[0]: LREG0 * (loaded value) + 0. Every row loads LREG0, so this is x * x.
+    TTI_SFPMUL(p_sfpu::LREG0, 0, p_sfpu::LCONST_0, 12, 0);
+#endif
+
+    // Constants of the bf16 rounding (16-bit Dest). The template and these four instructions also separate the
+    // sequence and Misc writes above from the first SFPLOADMACRO.
     sfpi::vConstIntPrgm0 = 1;
     sfpi::vConstIntPrgm1 = 0x7fff;
 }
@@ -43,8 +72,38 @@ sfpi_inline sfpi::vFloat float32_to_bf16_rne_for_16b_store(sfpi::vFloat in) {
 
 template <bool APPROXIMATION_MODE, bool is_fp32_dest_acc_en = false, int ITERATIONS = 8>
 inline void calculate_square() {
-    // The paired store advances dest through ADDR_MOD_6 past the two rows just written.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 4}}.set(ADDR_MOD_6);
+#ifndef DISABLE_SFPLOADMACRO
+    if constexpr (is_fp32_dest_acc_en) {
+        // This uses SFPLOADMACRO to achieve a throughput of 1 cycle per input row.
+        //
+        // Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+        //
+        // t  | Load | Simple | MAD              | Round | Store   |
+        // -- | ---- | ------ | ---------------- | ----- | ------- |
+        //  0 | [a]  |        |                  |       |         |
+        //    | ...  |        | [a] L16 = a * a  |       |         |
+        //    | ...  |        |                  |       |         |
+        //    | ...  |        |                  |       | [a] L16 |
+        //
+        // Every row loads LREG0: the scheduled SFPMUL reads it in the cycle the next load lands, and the store reads
+        // LReg[16] in the cycle the next product lands. ADDR_MOD_6 (dest += 2) steps Dest like dst_reg++ on every
+        // SFPLOADMACRO, so there is no counter instruction per row and ITERATIONS = 32 walks a whole tile.
+        constexpr int a = p_sfpu::LREG0;
+#pragma GCC unroll 32
+        for (int d = 0; d < ITERATIONS; d++) {
+            TTI_SFPLOADMACRO((0 << 2) | (a & 3), InstrModLoadStore::DEFAULT, ADDR_MOD_6, a >> 2);
+        }
+        // Keep the three slots behind the last SFPLOADMACRO free of MAD and store instructions: its SFPMUL and its
+        // store execute there.
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        TTI_SFPNOP;
+        return;
+    }
+#endif
+
+    // Two rows per pass. Each store advances dest by one row through ADDR_MOD_6 (dest += 2), so there is no counter
+    // instruction and ADDR_MOD_6 is left as the hw configure set it.
     static_assert(ITERATIONS % 2 == 0, "calculate_square() processes dest rows in pairs.");
 
 #pragma GCC unroll 4
@@ -57,12 +116,9 @@ inline void calculate_square() {
             r0 = float32_to_bf16_rne_for_16b_store(r0);
             r1 = float32_to_bf16_rne_for_16b_store(r1);
         }
-        sfpi::dst_reg[0] = r0;
-        sfpi::dst_reg[1].mode(ADDR_MOD_6) = r1;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = r0;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = r1;
     }
-
-    // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
-    addr_mod_t{.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);
 }
 
 }  // namespace ckernel::sfpu
