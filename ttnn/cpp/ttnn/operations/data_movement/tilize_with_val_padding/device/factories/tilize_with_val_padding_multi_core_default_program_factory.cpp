@@ -181,6 +181,20 @@ bool tilize_with_val_padding_interleaved_is_shape_free(
     return true;
 }
 
+bool tilize_with_val_padding_input_alignment_is_free(const Tensor& input_tensor) {
+    // The kernels read the input rows by their width only, so the alignment matters only if it pads a dim above
+    // the last. A view, such as a slice of a conv output with padded channels, can carry an alignment that pads
+    // nothing but still includes the row count.
+    const auto& logical = input_tensor.logical_shape();
+    const auto& padded = input_tensor.padded_shape();
+    for (int i = 0; i + 1 < static_cast<int>(padded.rank()); ++i) {
+        if (logical[i] != padded[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+
 ProgramRunArgs TilizeWithValPaddingMultiCoreDefaultFactory::override_runtime_arguments(
     const TilizeWithValPaddingParams& operation_attributes,
     const Tensor& input_tensor,
@@ -267,8 +281,10 @@ ttnn::device_operation::ProgramArtifacts TilizeWithValPaddingMultiCoreDefaultFac
     // its tensors may differ in shape.
     TensorSpecRelaxations relaxations;
     relaxations.dynamic_tensor_shape = shape_free;
+    TensorSpecRelaxations input_relaxations = relaxations;
+    input_relaxations.relax_tensor_layout_alignment = shape_free && tilize_with_val_padding_input_alignment_is_free(a);
     spec.tensor_parameters.push_back(
-        TensorParameter{.unique_id = INPUT, .spec = a.tensor_spec(), .relaxations = relaxations});
+        TensorParameter{.unique_id = INPUT, .spec = a.tensor_spec(), .relaxations = input_relaxations});
     spec.tensor_parameters.push_back(
         TensorParameter{.unique_id = OUTPUT, .spec = output.tensor_spec(), .relaxations = relaxations});
 
