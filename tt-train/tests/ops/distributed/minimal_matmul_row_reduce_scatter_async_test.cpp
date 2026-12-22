@@ -1015,6 +1015,33 @@ TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsBadCalls) {
     expect_rejected(c, "must be on the same devices");
 }
 
+TEST_F(Mesh4x1MinimalMatmulRowReduceScatterAsyncTest, RejectsAPinnedGridOrientation) {
+    auto* device = &ttml::autograd::ctx().get_device();
+    const Shape s{512, 64, 128};
+    const auto x = ttml::core::zeros(ttnn::Shape({s.M, s.K}), device);
+    const auto w = ttml::core::zeros(ttnn::Shape({s.K, s.N}), device);
+    const auto buffer = ttml::core::zeros(ttnn::Shape({s.M, s.N}), device);
+    const auto semaphores = make_semaphores(device);
+    // The op picks its own orientation, so it rejects a pinned one instead of ignoring it.
+    for (const bool transpose : {false, true}) {
+        SCOPED_TRACE(testing::Message() << "transpose_core_grid=" << transpose);
+        const MinimalMatmulConfig config{
+            .M_block_size = 1,
+            .K_block_size = 1,
+            .N_block_size = 1,
+            .subblock_h = 1,
+            .subblock_w = 1,
+            .compute_with_storage_grid_size = device->compute_with_storage_grid_size(),
+            .transpose_core_grid = transpose};
+        EXPECT_THAT(
+            [&] {
+                (void)ttml::metal::minimal_matmul_row_reduce_scatter_async(
+                    x, w, buffer, semaphores, cluster_axis(), 1U, config);
+            },
+            ThrowsMessage<std::runtime_error>(HasSubstr("must not set transpose_core_grid")));
+    }
+}
+
 namespace {
 struct SweepCase {
     const char* name;
