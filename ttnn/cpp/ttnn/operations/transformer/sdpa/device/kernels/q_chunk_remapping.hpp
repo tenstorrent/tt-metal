@@ -86,3 +86,21 @@ FORCE_INLINE GlobalQIndex decompose_global_q_index(uint32_t idx, uint32_t num_q_
         /*q_chunk=*/remapped % num_q_chunks,
     };
 }
+
+/**
+ * Decompose a linear global Q index in [0, B*NQH*num_q_chunks) in (head, q_chunk, batch) order:
+ *   nb      = idx % B
+ *   q_chunk = (idx / B) % num_q_chunks
+ *   nq      = (idx / B) / num_q_chunks
+ *
+ * Groups all batches sharing the same (nq, q_chunk) broadcast mask slice consecutively on one core.
+ */
+FORCE_INLINE GlobalQIndex decompose_global_q_index_batch_inner(uint32_t idx, uint32_t num_q_chunks, uint32_t B) {
+    const uint32_t nb = idx % B;
+    const uint32_t hq = idx / B;
+    return {
+        /*nb=*/nb,
+        /*nq=*/hq / num_q_chunks,
+        /*q_chunk=*/hq % num_q_chunks,
+    };
+}

@@ -45,6 +45,12 @@ struct SDPAProgramConfig {
     // sink, K / V dtype other than Q's, K splits, GQA / shared-K multicast, cross attention, sliding window,
     // dynamic_local_n or KV cache.
     std::optional<uint32_t> ccl_row_sdpa_start_x = std::nullopt;
+    // sdpa (non-causal, streaming compute, batch-broadcast attn_mask [1, H|1, Sq, Sk]) only:
+    // schedule work in (head, q_chunk, batch) order and retain the full [Sq_chunk_t, Skt] mask slice
+    // in L1 across consecutive batches sharing (head, q_chunk), eliminating redundant mask DRAM reads
+    // and cross-core K/V chain stalls. Falls back to per-chunk mask streaming when ineligible or when
+    // the slice exceeds L1 budget. Default false preserves existing behavior bit-exact.
+    bool retain_broadcast_mask = false;
 };
 
 // Paired geometry for an HMA-shared paged K/V cache (chunked prefill SDPA and

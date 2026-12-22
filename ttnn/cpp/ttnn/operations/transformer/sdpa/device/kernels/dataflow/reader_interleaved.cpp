@@ -124,6 +124,11 @@ void kernel_main() {
     // the first Q chunk of its segment and forwards it once; causal prefix chains are off under retention.
     constexpr uint32_t kv_retain_group = get_compile_time_arg_val(38);
     static_assert(!(causal_chain && kv_retain_group != 0), "causal K/V chains do not combine with K/V retention");
+#ifdef SDPA_RETAIN_PROVIDED_MASK
+    constexpr bool retain_provided_mask = true;
+#else
+    constexpr bool retain_provided_mask = false;
+#endif
 
     constexpr auto q_args = TensorAccessorArgs<39>();
     constexpr auto k_args = TensorAccessorArgs<q_args.next_compile_time_args_offset()>();
@@ -430,8 +435,14 @@ void kernel_main() {
         uint32_t mask_batch_offset = 0;
         uint32_t retain_prev_nb = static_cast<uint32_t>(-1), retain_prev_key = static_cast<uint32_t>(-1);
         for (uint32_t global_q_iter = 0; global_q_iter < global_q_count; ++global_q_iter) {
-            const auto decoded =
-                decompose_global_q_index(global_q_start + global_q_iter, q_num_chunks, NQH, use_zigzag_balancing);
+            const auto decoded = [&]() {
+                if constexpr (retain_provided_mask) {
+                    return decompose_global_q_index_batch_inner(global_q_start + global_q_iter, q_num_chunks, B);
+                } else {
+                    return decompose_global_q_index(
+                        global_q_start + global_q_iter, q_num_chunks, NQH, use_zigzag_balancing);
+                }
+            }();
             if (decoded.nb != prev_nb) {
                 if constexpr (!broadcast_provided_mask_batch) {
                     if constexpr (broadcast_provided_mask_heads) {
@@ -658,6 +669,51 @@ void kernel_main() {
                 }
             }
 
+            if constexpr (retain_provided_mask) {
+                const uint32_t cur_idx = global_q_start + global_q_iter;
+                const bool need_load_mask = (global_q_iter == 0) || ((cur_idx / B) != ((cur_idx - 1) / B));
+                if (need_load_mask) {
+                    constexpr uint32_t full_mask_tiles = Sq_chunk_t * k_num_chunks * Sk_chunk_t;
+                    cb_mask.reserve_back(full_mask_tiles);
+                    uint32_t mask_write_ptr = cb_mask.get_write_ptr();
+                    uint32_t base_tile_offset = 0;
+                    uint32_t barrier_count = 0;
+                    uint32_t head_offset = 0;
+                    if constexpr (!broadcast_provided_mask_heads) {
+                        head_offset = nq * valid_Sqt * valid_Skt;
+                    }
+                    for (uint32_t kc = 0; kc < k_num_chunks; ++kc) {
+                        for (uint32_t row = 0; row < Sq_chunk_t; ++row) {
+                            const uint32_t global_q_tile = q_chunk * Sq_chunk_t + row;
+                            const bool q_valid = !use_padded_mask || (global_q_tile < valid_Sqt);
+                            const uint32_t row_base = head_offset + global_q_tile * valid_Skt;
+                            for (uint32_t col = 0; col < Sk_chunk_t; ++col) {
+                                const uint32_t global_k_tile = kc * Sk_chunk_t + col;
+                                const bool k_valid = !use_padded_mask || (global_k_tile < valid_Skt);
+                                if (q_valid && k_valid) {
+                                    noc.async_read(
+                                        mask_reader,
+                                        CoreLocalMem<uint32_t>(mask_write_ptr),
+                                        mask_tile_bytes,
+                                        {.page_id = row_base + global_k_tile},
+                                        {});
+                                } else {
+                                    fill_neginf_tile<mask_tile_bytes>(cb_mask_in, base_tile_offset);
+                                }
+                                mask_write_ptr += mask_tile_bytes;
+                                ++base_tile_offset;
+                                if (++barrier_count == barrier_threshold) {
+                                    noc.async_read_barrier();
+                                    barrier_count = 0;
+                                }
+                            }
+                        }
+                    }
+                    noc.async_read_barrier();
+                    cb_mask.push_back(full_mask_tiles);
+                }
+            }
+
             // loop while k_low < q_high
             for (uint32_t k_chunk = k_loop_start; (k_chunk * Sk_chunk_t) < q_high_idx; ++k_chunk) {
                 if constexpr (use_mask_block_map) {
@@ -830,7 +886,7 @@ void kernel_main() {
                 // soon as it lands, so the compute kernel can start applying a q_subblock's rows
                 // without waiting for the whole Sq_chunk_t x Sk_chunk_t block (matches the per-subblock
                 // wait/pop in compute_streaming.hpp).
-                if constexpr (use_provided_mask) {
+                if constexpr (use_provided_mask && !retain_provided_mask) {
                     uint32_t mask_row_start = mask_batch_offset + q_chunk * Sq_chunk_t * valid_Skt;
                     if constexpr (!broadcast_provided_mask_heads) {
                         mask_row_start += nq * valid_Sqt * valid_Skt;

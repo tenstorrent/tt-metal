@@ -215,8 +215,12 @@ void kernel_main() {
             write_offset = write_offset_phase_2;
         }
         for (uint32_t global_q_iter = 0; global_q_iter < global_q_count; ++global_q_iter) {
+#ifdef SDPA_RETAIN_PROVIDED_MASK
+            const auto decoded = decompose_global_q_index_batch_inner(global_q_start + global_q_iter, q_num_chunks, B);
+#else
             const auto decoded =
                 decompose_global_q_index(global_q_start + global_q_iter, q_num_chunks, NQH, use_zigzag_balancing);
+#endif
             const uint32_t nb = decoded.nb;
             const uint32_t nq = decoded.nq;
             const uint32_t q_chunk = decoded.q_chunk;
