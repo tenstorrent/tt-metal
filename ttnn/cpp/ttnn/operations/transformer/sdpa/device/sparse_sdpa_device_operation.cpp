@@ -4,6 +4,7 @@
 
 #include "ttnn/operations/transformer/sdpa/device/sparse_sdpa_device_operation.hpp"
 #include "ttnn/operations/transformer/sdpa/device/kernels/sparse_sdpa_common.hpp"
+#include "ttnn/operations/common/shared_with_host/bfp4_row.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/operation.hpp"
 #include "ttnn/device.hpp"
@@ -93,7 +94,7 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
         !attrs.stage_history || (t.history && K_DIM == 512),
         "sparse_sdpa_two_source: stage_history requires 512-wide history rows");
     const bool packed = attrs.kv_format == transformer::SparseKVFormat::ROW_BFP4;
-    TT_FATAL(!packed || (t.history && K_DIM == 512), "ROW_BFP4 requires two sources and K_DIM=512");
+    TT_FATAL(!packed || (t.history && K_DIM == bfp4_row::CHANNELS), "ROW_BFP4 requires two sources and K_DIM=512");
     if (t.history) {
         // Both dataflow kernels reuse the window accessor with a different DRAM base.
         // Validate the unkeyed history tensor on cache hits as well as misses.
@@ -117,7 +118,7 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
                 history.memory_config().buffer_type() == BufferType::DRAM,
             "sparse_sdpa_two_source: window and history must be interleaved DRAM");
         const auto hs = history.logical_shape();
-        const uint32_t history_width = packed ? ::sparse_sdpa::bfp4::ROW_BYTES : K_DIM;
+        const uint32_t history_width = packed ? bfp4_row::ROW_BYTES : K_DIM;
         TT_FATAL(
             hs.rank() == 4 && hs[0] == 1 && hs[1] == 1 && hs[2] > 0 && hs[3] == history_width,
             "sparse_sdpa_two_source: history must have shape [1,1,T,{}] with T > 0 (got {})",

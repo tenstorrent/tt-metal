@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "flash_cache.hpp"
+#include "ttnn/operations/common/shared_with_host/bfp4_row.hpp"
 #include "device/kernels/dataflow/history_layout.hpp"
 
 #include "ttnn/device_operation.hpp"
@@ -187,8 +188,8 @@ Tensor stage_flash_history(
     constexpr uint32_t pairs = chunk / 2;
     TT_FATAL(rows(values) == pairs, "Expected {} paired history rows", pairs);
     const uint32_t width = values.logical_shape()[-1];
-    const bool packed = width == 320;
-    TT_FATAL(width == 128 || width == 512 || packed, "Expected 128 BF16 keys, 512 BF16 KV or 320 packed KV bytes");
+    const bool packed = width == bfp4_row::ROW_BYTES;
+    TT_FATAL(width == 128 || packed, "Expected 128 BF16 keys or {} packed KV bytes", bfp4_row::ROW_BYTES);
     const auto dtype = packed ? DataType::UINT8 : bf16;
     const uint32_t row_bytes = packed ? width : 2 * width;
     TT_FATAL(capacity >= pairs && capacity <= (1u << 24) && capacity % 32 == 0, "Invalid pair capacity");

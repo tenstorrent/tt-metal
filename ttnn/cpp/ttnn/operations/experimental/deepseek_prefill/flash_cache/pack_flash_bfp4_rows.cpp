@@ -3,6 +3,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "flash_cache.hpp"
+#include "ttnn/operations/common/shared_with_host/bfp4_row.hpp"
 #include "ttnn/device_operation.hpp"
 #include "ttnn/types.hpp"
 #include <tt-metalium/utils/work_split.hpp>
@@ -30,7 +31,7 @@ struct PackRowsFactory {
         // share no data, only a CB allocation with two disjoint scratch areas.
         const auto grid = in.values.device()->compute_with_storage_grid_size();
         auto [count, cores, first, second, n_first, n_second] = split_work_to_cores(grid, (params.rows + 1) / 2);
-        constexpr uint32_t scratch = 2 * (1024 + 320) + 64;
+        constexpr uint32_t scratch = 2 * (bfp4_row::BF16_BYTES + bfp4_row::ROW_BYTES) + 64;
         ProgramDescriptor desc;
         desc.cbs.push_back(CBDescriptor{
             .total_size = scratch,
@@ -84,14 +85,14 @@ struct PackRowsOperation {
                 x.memory_config() == ttnn::DRAM_MEMORY_CONFIG,
             "Expected interleaved row-major BF16 in DRAM");
         TT_FATAL(
-            params.rows > 0 && x.logical_shape() == Shape({1, 1, params.rows, 512}) &&
+            params.rows > 0 && x.logical_shape() == Shape({1, 1, params.rows, bfp4_row::CHANNELS}) &&
                 x.padded_shape() == x.logical_shape(),
             "Expected unpadded [1,1,n,512] input");
     }
 
     static TensorSpec compute_output_specs(const PackRowsParams& params, const PackRowsInputs&) {
         return TensorSpec(
-            Shape({1, 1, params.rows, 320}),
+            Shape({1, 1, params.rows, bfp4_row::ROW_BYTES}),
             TensorLayout(DataType::UINT8, PageConfig(Layout::ROW_MAJOR), ttnn::DRAM_MEMORY_CONFIG));
     }
 

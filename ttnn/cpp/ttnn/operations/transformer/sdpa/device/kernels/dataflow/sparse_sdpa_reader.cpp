@@ -488,7 +488,7 @@ void kernel_main() {
                 if (valid < k_chunk) {
                     if (packed) {
                         const uint32_t pad = ((k_write_ptr + 63) & ~63u) - k_write_ptr;
-                        using namespace sparse_sdpa::bfp4;
+                        using namespace bfp4_row;
                         noc.async_write_zeros(
                             k_cb, (k_chunk - valid) * EXP_BYTES, {.offset_bytes = pad + valid * EXP_BYTES});
                         noc.async_write_zeros(
