@@ -818,4 +818,46 @@ TEST(GroupNormPlanner, SolvedPlanNeedFitsItsBudget) {
     EXPECT_GE(need, plan->footprint);
 }
 
+TEST(GroupNormPlanner, StatsExportAddsTwoInputTilesToFootprint) {
+    for (const auto& [dtype, tile_bytes] : std::array<std::pair<DataType, uint32_t>, 2>{
+             {{DataType::BFLOAT16, planner::BF16_TILE_BYTES}, {DataType::FLOAT32, planner::F32_TILE_BYTES}}}) {
+        planner::PlanInputs base = interleaved(1 * MiB);
+        base.fmt.in_dtype = dtype;
+        base.fmt.in_tile = tile_bytes;
+        base.fmt.in_elem = dtype == DataType::FLOAT32 ? 4 : 2;
+        planner::PlanInputs with_stats = base;
+        with_stats.stats = true;
+
+        const planner::Plan p_base = planner::solve_plan(base);
+        const planner::Plan p_stats = planner::solve_plan(with_stats);
+        EXPECT_FALSE(p_base.stats);
+        EXPECT_TRUE(p_stats.stats);
+        EXPECT_EQ(p_stats.footprint, p_base.footprint + (2u * p_stats.NU * tile_bytes));
+
+        // Exactly at the stats footprint fits; one byte short either falls back to a smaller plan or refuses.
+        EXPECT_NO_THROW(planner::solve_plan(with_budget(with_stats, p_stats.footprint)));
+        const auto tighter = planner::try_solve_plan(with_budget(with_stats, p_stats.footprint - 1));
+        if (tighter.has_value()) {
+            EXPECT_LT(tighter->footprint, p_stats.footprint);
+        }
+    }
+}
+
+TEST(GroupNormPlanner, ShardedWithStatsIsFatal) {
+    planner::PlanInputs sh = sharded(1, 4096, 320, 32, true, 128, 320, 8, 4, 1 * MiB);
+    sh.stats = true;
+    EXPECT_ANY_THROW(planner::solve_plan(sh));
+}
+
+TEST_F(GroupNormStableBudget, StatsSplitsTheSignature) {
+    planner::PlanInputs no_stats = interleaved(1000);
+    planner::record_budget(no_stats, 0, plan_with(1000, 900), false);
+    planner::PlanInputs with_stats = interleaved(1000);
+    with_stats.stats = true;
+    EXPECT_TRUE(planner::stable_budget(with_stats, true, 0).exhausted);
+    planner::record_budget(with_stats, 0, plan_with(1000, 950), false);
+    EXPECT_EQ(planner::stable_budget(with_stats, true, 0).budget, 1000u);
+    EXPECT_TRUE(planner::stable_budget(with_stats, true, 0).warmed);
+}
+
 }  // namespace

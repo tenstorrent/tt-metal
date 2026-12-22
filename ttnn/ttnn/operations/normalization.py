@@ -593,12 +593,43 @@ def get_group_norm_cores_across_channel(memory_layout, core_grid, shard_orientat
 
 
 def _golden_function_group_norm(
-    input_tensor, num_groups, *, epsilon=1e-12, weight=None, bias=None, return_mean_rstd=False, **_
+    input_tensor,
+    num_groups,
+    *,
+    epsilon=1e-12,
+    weight=None,
+    bias=None,
+    memory_config=None,
+    core_grid=None,
+    return_mean_rstd=False,
+    **_,
 ):
     import torch
 
+    num_channels = input_tensor.shape[-1]
+
     def flat(parameter):
-        return None if parameter is None else parameter.reshape(-1).float()
+        if parameter is None:
+            return None
+        if parameter.numel() == num_channels:
+            return parameter.reshape(-1).float()
+        # Deprecated packed (1, 1, K, 32) layout with per-core 32-element padding.
+        num_cores_across_channel = 1
+        if memory_config is not None:
+            shard_spec = getattr(memory_config, "shard_spec", None)
+            if shard_spec is not None and shard_spec.shape[1] > 0 and num_channels % shard_spec.shape[1] == 0:
+                num_cores_across_channel = num_channels // shard_spec.shape[1]
+            elif core_grid is not None:
+                layout = memory_config.memory_layout
+                if layout == ttnn.types.TensorMemoryLayout.BLOCK_SHARDED:
+                    orientation = getattr(shard_spec, "orientation", None) if shard_spec else None
+                    num_cores_across_channel = (
+                        core_grid.x if orientation == ttnn.ShardOrientation.ROW_MAJOR else core_grid.y
+                    )
+                elif layout != ttnn.types.TensorMemoryLayout.HEIGHT_SHARDED:
+                    num_cores_across_channel = core_grid.x * core_grid.y
+        unpacked = parameter.reshape(num_cores_across_channel, -1)
+        return unpacked[:, : num_channels // num_cores_across_channel].reshape(-1).float()
 
     input_tensor = input_tensor.permute(0, 3, 1, 2)
     output = torch.nn.functional.group_norm(input_tensor.float(), num_groups, flat(weight), flat(bias), eps=epsilon)
@@ -613,16 +644,9 @@ def _golden_function_group_norm(
     return [output, mean, rstd]
 
 
-def _postprocess_golden_function_outputs(output, args, kwargs):
-    if kwargs.get("return_mean_rstd"):
-        return [ttnn.reshape(output[0], args[0].shape), *output[1:]]
-    return output
-
-
 ttnn.attach_golden_function(
     ttnn.group_norm,
     golden_function=_golden_function_group_norm,
-    postprocess_golden_function_outputs=_postprocess_golden_function_outputs,
 )
 
 

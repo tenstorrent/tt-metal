@@ -39,9 +39,9 @@ def pytest_collection_modifyitems(items):
 
 
 @pytest.fixture(autouse=True)
-def new_group_norm(monkeypatch):
-    """Runs ttnn.group_norm on the new op, which TTNN_GROUP_NORM_IMPL selects until it becomes the default."""
-    monkeypatch.setenv("TTNN_GROUP_NORM_IMPL", "new")
+def default_group_norm(monkeypatch):
+    """Leaves TTNN_GROUP_NORM_IMPL unset so tests exercise the default implementation."""
+    monkeypatch.delenv("TTNN_GROUP_NORM_IMPL", raising=False)
 
 
 def plan_regime(plan):
