@@ -233,17 +233,17 @@ class LoraLinear(AbstractModuleBase):
         self.weight = base_layer.weight
         self.bias = base_layer.bias
 
-        # Freeze weights
-        self.weight.tensor.set_requires_grad(False)
-        if self.bias is not None:
-            self.bias.tensor.set_requires_grad(config.is_bias_trainable)
-
         slots = 1
         self._block_constants = None
         if blocks is not None:
             _validate_lora_blocks(blocks, self.out_features)
             slots = sum(blocks.adapted)
             self._block_constants = _block_constants(blocks, config.rank, shared)
+
+        # Freeze weights
+        self.weight.tensor.set_requires_grad(False)
+        if self.bias is not None:
+            self.bias.tensor.set_requires_grad(config.is_bias_trainable)
 
         self.lora_A = Parameter(_create_lora_A(self.in_features, slots * config.rank))
         self.lora_B = Parameter(_create_lora_B(config.rank, self.out_features))
@@ -304,11 +304,6 @@ class LoraColumnParallelLinear(AbstractModuleBase):
         self.weight = base_layer.weight
         self.bias = base_layer.bias
 
-        # Freeze weights
-        self.weight.tensor.set_requires_grad(False)
-        if self.bias is not None:
-            self.bias.tensor.set_requires_grad(config.is_bias_trainable)
-
         slots = 1
         self._block_constants = None
         if blocks is not None:
@@ -326,6 +321,11 @@ class LoraColumnParallelLinear(AbstractModuleBase):
             slots = sum(blocks.adapted)
             local = LoraBlocks(tuple(rows // tp for rows in blocks.rows), blocks.adapted)
             self._block_constants = _block_constants(local, config.rank, shared)
+
+        # Freeze weights
+        self.weight.tensor.set_requires_grad(False)
+        if self.bias is not None:
+            self.bias.tensor.set_requires_grad(config.is_bias_trainable)
 
         self.lora_A = Parameter(_create_lora_A(self.in_features, slots * config.rank))
         # Its output feeds only this rank's rows of lora_B, so its gradient is a partial sum across tp.

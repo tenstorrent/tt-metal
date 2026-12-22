@@ -421,6 +421,57 @@ def test_lora_layers_reads_canonical_rank_and_handles_empty_model(expect_error):
     no_rank_mod.rank = 8
     assert lora_layers(fake_model, spec)[0].rank == 8
 
+    # Non-empty model with no LoRA modules, unmapped layer, 2-segment key, ambiguous relative path, duplicate rule,
+    # and LoraBlocks.rows mismatch are all refused cleanly.
+    plain_model = SimpleNamespace(parameters=lambda: {"Llama/w": object()}, named_modules=lambda: [("w", object())])
+    with expect_error(ValueError, "no LoRA layers"):
+        lora_layers(plain_model, spec)
+
+    unmapped_mod = _fake_lora_module((1, 1, RANK, 64), (1, 1, 64, RANK))
+    unmapped_model = SimpleNamespace(
+        parameters=lambda: {"LoraModel/model/extra/lora_A": unmapped_mod.lora_A.tensor},
+        named_modules=lambda: [("model.extra", unmapped_mod)],
+    )
+    with expect_error(ValueError, "does not map"):
+        lora_layers(unmapped_model, spec)
+
+    two_seg_spec = FormatSpec((WeightRule.one_to_one("x/weight", "m.q_proj.weight", (64, 64)),))
+    with expect_error(ValueError, "does not map"):
+        lora_layers(unmapped_model, two_seg_spec)
+
+    ambiguous_spec = FormatSpec(
+        (
+            WeightRule.one_to_one("A/sub/proj/weight", "m.a.weight", (64, 64)),
+            WeightRule.one_to_one("B/sub/proj/weight", "m.b.weight", (64, 64)),
+        )
+    )
+    ambig_model = SimpleNamespace(
+        parameters=lambda: {"Wrap/sub/proj/lora_A": unmapped_mod.lora_A.tensor},
+        named_modules=lambda: [("sub.proj", unmapped_mod)],
+    )
+    with expect_error(ValueError, "matches multiple rules"):
+        lora_layers(ambig_model, ambiguous_spec)
+
+    dup_model = SimpleNamespace(
+        parameters=lambda: {a_name: no_rank_mod.lora_A.tensor, b_name: no_rank_mod.lora_B.tensor},
+        named_modules=lambda: [
+            ("model.blocks.0.attention.qkv_linear", no_rank_mod),
+            ("model.blocks.0.attention.qkv_linear", no_rank_mod),
+        ],
+    )
+    with expect_error(ValueError, "maps to the same spec rule"):
+        lora_layers(dup_model, spec)
+
+    bad_rows_mod = _fake_lora_module(
+        (1, 1, 16, 64), (1, 1, 128, RANK), blocks=LoraBlocks((32, 64, 32), (True, False, True))
+    )
+    bad_rows_model = SimpleNamespace(
+        parameters=lambda: {a_name: bad_rows_mod.lora_A.tensor, b_name: bad_rows_mod.lora_B.tensor},
+        named_modules=lambda: [("model.blocks.0.attention.qkv_linear", bad_rows_mod)],
+    )
+    with expect_error(ValueError, "LoraBlocks rows"):
+        lora_layers(bad_rows_model, spec)
+
 
 def test_export_peft_guards_dtypes_overflow_and_atomic_overwrite(tmp_path, monkeypatch, expect_error):
     from safetensors.numpy import load_file

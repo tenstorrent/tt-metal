@@ -29,6 +29,7 @@ from ttml.parallel import TPStrategy
 pytestmark = [
     pytest.mark.requires_device,
     pytest.mark.timeout(1800),
+    pytest.mark.usefixtures("strict_ccl_topology"),
 ]
 
 TARGETS = ["q_proj", "v_proj", "o_proj", "gate_proj"]
@@ -127,7 +128,7 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         rep_out = export_peft(rep_lora, rep_spec, tmp_path / "replicated", base_model_name_or_path="base")
         assert_same_adapter_dir(rep_out, live_out)
 
-        # Forward + backward + sync_gradients + reshard step on the 2x2 FSDP x TP LoRA model.
+        # Forward + backward + sync_gradients step on the 2x2 FSDP x TP LoRA model.
         ids = np.arange(SEQ_LEN, dtype=np.uint32).reshape(1, 1, 1, -1) % VOCAB
         logits = lora(
             ttml.autograd.Tensor.from_numpy(ids, ttnn.Layout.ROW_MAJOR, ttnn.DataType.UINT32),
@@ -136,8 +137,15 @@ def test_fsdp_tp_peft_export_and_backward(fresh_device_mesh, tmp_path):
         loss = ttml.ops.unary.mean(logits)
         loss.backward(False)
         ttml.sync_gradients(lora.parameters())
-        qkv = model.blocks[0].attention.qkv_linear
-        assert qkv.lora_A.tensor.is_grad_initialized() and qkv.lora_B.tensor.is_grad_initialized()
+        assert all(block._fsdp_state.sharded_state == _ShardedState.SHARDED for block in model.blocks)
+        device = ttml.autograd.AutoContext.get_instance().get_device()
+        composer = ttnn.create_mesh_composer(device, ttnn.MeshComposerConfig([0, 1]))
+        params = lora.parameters()
+        for layer in layers:
+            for name in (layer.a, layer.b):
+                assert params[name].is_grad_initialized(), f"{name}: missing grad"
+                grad = ttml.autograd.Tensor(params[name].get_grad(), False).to_numpy(
+                    ttnn.DataType.FLOAT32, composer=composer
+                )
+                assert np.all(np.isfinite(grad)) and np.any(grad != 0.0), f"{name}: non-finite or zero grad"
         ttml.autograd.AutoContext.get_instance().reset_graph()
-        for block in model.blocks:
-            block.reshard()

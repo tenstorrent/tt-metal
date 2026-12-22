@@ -17,7 +17,7 @@ import struct
 import sys
 import tempfile
 import warnings
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -65,11 +65,8 @@ def check_rank_zero(caller: str) -> None:
 def export_dtype(
     dtype: np.dtype | type | None,
     stored: set[np.dtype],
-    *,
-    buffer_stored: Collection[np.dtype] = (),
 ) -> np.dtype:
-    """The numpy dtype to write. *dtype* overrides; otherwise the one dtype the parameters share (allowing mapped
-    buffers to widen losslessly into it, e.g. bf16 buffers under float32 master weights)."""
+    """The numpy dtype to write: *dtype* overrides, else the one dtype every parameter shares."""
     if dtype is not None:
         try:
             resolved = np.dtype(dtype)
@@ -80,15 +77,9 @@ def export_dtype(
             raise ValueError(f"dtype must be one of {names}; the loaders read those back. Got {dtype!r}")
         return resolved
     if len(stored) == 1:
-        param_dtype = next(iter(stored))
-        if all(np.can_cast(buf_dt, param_dtype, "safe") for buf_dt in buffer_stored):
-            return param_dtype
-    elif not stored and len(set(buffer_stored)) == 1:
-        return next(iter(buffer_stored))
-    combined = set(stored) | set(buffer_stored)
-    names = ", ".join(sorted(item.name for item in combined)) or "none"
-    what = "parameters and mapped buffers" if buffer_stored else "parameters"
-    raise ValueError(f"{what} are stored as {names}; pass dtype to write them as one dtype")
+        return next(iter(stored))
+    names = ", ".join(sorted(item.name for item in stored)) or "none"
+    raise ValueError(f"parameters are stored as {names}; pass dtype to write them as one dtype")
 
 
 def cast_for_export(name: str, value: np.ndarray, target: np.dtype) -> np.ndarray:

@@ -906,7 +906,7 @@ def test_lora_blocks_and_model_config_validation(expect_error):
     ids=["two_slots_r8", "single_slot_partial_r8", "single_block_all_adapted_r8", "two_slots_frozen_b"],
 )
 def test_lora_linear_blocks_backward_matches_reference(rows, adapted, rank, frozen_b):
-    """Single-device ``LoraLinear`` backward with ``LoraBlocks`` across trainable, frozen-B, and ``no_grad`` paths."""
+    """Single-device ``LoraLinear`` backward with ``LoraBlocks`` across trainable and frozen-B paths."""
     seq = 32
     dim = sum(rows)
     base = LinearLayer(dim, dim, has_bias=False)
@@ -983,7 +983,7 @@ def test_block_diagonal_forward_and_backward_are_bit_exact(rows, adapted, rank):
 
     with no_grad():
         no_grad_out = _block_diagonal(b_tensor, constants)
-        assert not no_grad_out.get_requires_grad()
+        assert no_grad_out.get_node() is None
         np.testing.assert_array_equal(no_grad_out.to_numpy(ttnn.DataType.FLOAT32)[0, 0], expected_fwd)
 
     out = _block_diagonal(b_tensor, constants)
