@@ -77,27 +77,36 @@ def open_mesh(mesh_shape, device_params):
     fabric = {key: params.pop(key, None) for key in FABRIC_PARAMS}
     apply_fabric_config(**fabric)
 
-    if not isinstance(mesh_shape, ttnn.MeshShape):
-        mesh_shape = ttnn.MeshShape(*mesh_shape)
-    system_mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
-    # Fabric requires every device in the system to be active, so on all-PCIe systems a smaller fabric mesh is opened
-    # as a submesh of the full system mesh. On clusters with remote chips, fast dispatch already opens every chip once a
-    # remote chip is requested.
-    open_as_submesh = (
-        fabric["fabric_config"]
-        and not ttnn.using_distributed_env()
-        and ttnn.get_num_pcie_devices() == ttnn.get_num_devices()
-        and "offset" not in params
-        and "physical_device_ids" not in params
-        and mesh_shape.mesh_size() < system_mesh_shape.mesh_size()
-        and mesh_shape.dims() == system_mesh_shape.dims()
-        and all(mesh_shape[i] <= system_mesh_shape[i] for i in range(mesh_shape.dims()))
-    )
-    if open_as_submesh:
-        parent_mesh_device = ttnn.open_mesh_device(mesh_shape=system_mesh_shape, **params)
-        mesh_device = parent_mesh_device.create_submesh(mesh_shape)
-    else:
-        parent_mesh_device = mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **params)
+    # A failed open closes what it opened and resets the fabric, so the next open starts clean.
+    try:
+        if not isinstance(mesh_shape, ttnn.MeshShape):
+            mesh_shape = ttnn.MeshShape(*mesh_shape)
+        system_mesh_shape = ttnn._ttnn.multi_device.SystemMeshDescriptor().shape()
+        # Fabric requires every device in the system to be active, so on all-PCIe systems a smaller fabric mesh is
+        # opened as a submesh of the full system mesh. On clusters with remote chips, fast dispatch already opens every
+        # chip once a remote chip is requested.
+        open_as_submesh = (
+            fabric["fabric_config"]
+            and not ttnn.using_distributed_env()
+            and ttnn.get_num_pcie_devices() == ttnn.get_num_devices()
+            and "offset" not in params
+            and "physical_device_ids" not in params
+            and mesh_shape.mesh_size() < system_mesh_shape.mesh_size()
+            and mesh_shape.dims() == system_mesh_shape.dims()
+            and all(mesh_shape[i] <= system_mesh_shape[i] for i in range(mesh_shape.dims()))
+        )
+        if open_as_submesh:
+            parent_mesh_device = ttnn.open_mesh_device(mesh_shape=system_mesh_shape, **params)
+            try:
+                mesh_device = parent_mesh_device.create_submesh(mesh_shape)
+            except Exception:
+                _cleanup(ttnn.close_mesh_device, parent_mesh_device)
+                raise
+        else:
+            parent_mesh_device = mesh_device = ttnn.open_mesh_device(mesh_shape=mesh_shape, **params)
+    except Exception:
+        _cleanup(reset_fabric_config, fabric["fabric_config"])
+        raise
     mesh_device.opened_parent_mesh_device = parent_mesh_device
     mesh_device.opened_fabric_config = fabric["fabric_config"]
     return mesh_device
@@ -109,9 +118,21 @@ def close_mesh(mesh_device):
 
     parent_mesh_device, fabric_config = mesh_device.opened_parent_mesh_device, mesh_device.opened_fabric_config
     del mesh_device.opened_parent_mesh_device, mesh_device.opened_fabric_config
-    for submesh in mesh_device.get_submeshes():
-        ttnn.close_mesh_device(submesh)
+    # Every step runs even if an earlier one fails; the first error is raised at the end.
+    errors = [_cleanup(ttnn.close_mesh_device, submesh) for submesh in mesh_device.get_submeshes()]
     if parent_mesh_device is not mesh_device:
-        ttnn.close_mesh_device(mesh_device)
-    ttnn.close_mesh_device(parent_mesh_device)
-    reset_fabric_config(fabric_config)
+        errors.append(_cleanup(ttnn.close_mesh_device, mesh_device))
+    errors.append(_cleanup(ttnn.close_mesh_device, parent_mesh_device))
+    errors.append(_cleanup(reset_fabric_config, fabric_config))
+    first_error = next((error for error in errors if error is not None), None)
+    if first_error is not None:
+        raise first_error
+
+
+def _cleanup(step, *args):
+    try:
+        step(*args)
+    except Exception as error:
+        logger.warning(f"{getattr(step, '__name__', step)} failed during mesh cleanup: {error}")
+        return error
+    return None

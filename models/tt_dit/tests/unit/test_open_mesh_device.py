@@ -139,3 +139,49 @@ def test_explicit_router_passes_through(monkeypatch, calls):
     router.max_packet_payload_size_bytes = 8192
     open_mesh((4, 8), {**_Pipeline.get_device_params((4, 8)), "fabric_router_config": router})
     assert calls[0] == (*FABRIC_1D, router)
+
+
+def test_failed_open_resets_the_fabric(monkeypatch, calls, expect_error):
+    _machine(monkeypatch, pcie=4, devices=32, system=(8, 4))
+
+    def open_mesh_device(mesh_shape, **kwargs):
+        calls.append(("open", _dims(mesh_shape)))
+        raise RuntimeError("open failed")
+
+    monkeypatch.setattr(ttnn, "open_mesh_device", open_mesh_device)
+    with expect_error(RuntimeError, "open failed"):
+        _Pipeline.open_mesh_device((4, 8))
+    assert calls == [FABRIC_1D, ("open", (4, 8)), ("fabric", ttnn.FabricConfig.DISABLED)]
+
+
+def test_failed_submesh_closes_the_parent_and_resets_the_fabric(monkeypatch, calls, expect_error):
+    _machine(monkeypatch, pcie=8, devices=8, system=(2, 4))
+
+    def create_submesh(self, shape):
+        calls.append(("create_submesh", _dims(shape)))
+        raise RuntimeError("submesh failed")
+
+    monkeypatch.setattr(_Mesh, "create_submesh", create_submesh)
+    with expect_error(RuntimeError, "submesh failed"):
+        _Pipeline.open_mesh_device((1, 4))
+    assert calls[1:] == [
+        ("open", (2, 4), OPEN_KWARGS),
+        ("create_submesh", (1, 4)),
+        ("close", (2, 4)),
+        ("fabric", ttnn.FabricConfig.DISABLED),
+    ]
+
+
+def test_failed_close_still_closes_the_rest_and_resets_the_fabric(monkeypatch, calls, expect_error):
+    _machine(monkeypatch, pcie=8, devices=8, system=(2, 4))
+    mesh = _Pipeline.open_mesh_device((1, 4))
+
+    def close_mesh_device(mesh):
+        calls.append(("close", _dims(mesh.shape)))
+        if _dims(mesh.shape) == (1, 4):
+            raise RuntimeError("close failed")
+
+    monkeypatch.setattr(ttnn, "close_mesh_device", close_mesh_device)
+    with expect_error(RuntimeError, "close failed"):
+        _Pipeline.close_mesh_device(mesh)
+    assert calls[3:] == [("close", (1, 4)), ("close", (2, 4)), ("fabric", ttnn.FabricConfig.DISABLED)]
