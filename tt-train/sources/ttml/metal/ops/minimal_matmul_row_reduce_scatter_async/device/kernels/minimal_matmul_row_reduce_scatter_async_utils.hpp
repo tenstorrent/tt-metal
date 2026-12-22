@@ -99,34 +99,4 @@ constexpr uint32_t blocks_in_direction(uint32_t N_blocks, uint32_t num_dirs, uin
 constexpr uint32_t nth_block_in_direction(uint32_t i, uint32_t num_dirs, uint32_t dir) {
     return num_dirs == 2 ? (2 * i) + dir : i;
 }
-
-// Every device keeps a part of each batch entry of the product. The kernels count the product's rows device after
-// device, while in0 holds them batch entry after batch entry. Returns in0's row for the kernels' row `row`.
-template <uint32_t stripe_tiles, uint32_t batch, uint32_t ring_size>
-constexpr uint32_t input_row(uint32_t row) {
-    constexpr uint32_t entry_stripe_tiles = stripe_tiles / batch;  // a device's rows of one entry
-    const uint32_t in_stripe = row % stripe_tiles;
-    return ((in_stripe / entry_stripe_tiles) * entry_stripe_tiles * ring_size) +
-           ((row / stripe_tiles) * entry_stripe_tiles) + (in_stripe % entry_stripe_tiles);
-}
-
-// Page of tile (m, k) of the first operand, stored [M, K] or, with transpose_a, [K, M].
-template <bool transpose_a>
-inline uint32_t input_page(uint32_t m, uint32_t k, uint32_t M_tiles, uint32_t K_tiles) {
-    if constexpr (transpose_a) {
-        return (k * M_tiles) + m;
-    } else {
-        return (m * K_tiles) + k;
-    }
-}
-
-// Page of tile (n, k) of the second operand, stored [K, N] or, with transpose_b, [N, K].
-template <bool transpose_b>
-inline uint32_t weight_page(uint32_t n, uint32_t k, uint32_t K_tiles, uint32_t N_tiles) {
-    if constexpr (transpose_b) {
-        return (n * K_tiles) + k;
-    } else {
-        return (k * N_tiles) + n;
-    }
-}
 }  // namespace mmrs

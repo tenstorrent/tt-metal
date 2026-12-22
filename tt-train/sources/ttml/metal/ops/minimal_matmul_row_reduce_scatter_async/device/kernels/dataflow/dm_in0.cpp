@@ -4,14 +4,12 @@
 
 #include <stdint.h>
 
-#include "api/core_local_mem.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/noc_semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "dataflow_common.hpp"
+#include "tt-train/sources/ttml/metal/common/matmul_core_chain.hpp"
 
 // in0 data mover: the injector reads in0 from DRAM, the others get it from upstream and every core but the last
 // forwards it down the chain. With transpose_a the injector's compute kernel transposes each block and that copy is
@@ -31,17 +29,18 @@ void kernel_main() {
     constexpr uint32_t N_blocks = get_compile_time_arg_val(9);
     constexpr uint32_t in0_tile_size = get_compile_time_arg_val(10);
     constexpr uint32_t out_tile_size = get_compile_time_arg_val(11);
-    Semaphore<> in0_sender_semaphore(get_compile_time_arg_val(12));
-    Semaphore<> in0_receiver_semaphore(get_compile_time_arg_val(13));
-    Semaphore<> in0_valid_semaphore(get_compile_time_arg_val(14));
+    constexpr ChainSemaphores in0_semaphores{
+        .sender = get_compile_time_arg_val(12),
+        .receiver = get_compile_time_arg_val(13),
+        .valid = get_compile_time_arg_val(14)};
     constexpr uint32_t is_output_writer = get_compile_time_arg_val(15);
     constexpr uint32_t is_injector_core = get_compile_time_arg_val(16);
     constexpr uint32_t ring_size = get_compile_time_arg_val(17);
     constexpr uint32_t stripe_tiles = get_compile_time_arg_val(18);
     constexpr uint32_t num_dirs = get_compile_time_arg_val(19);
     constexpr bool sink_in1 = get_compile_time_arg_val(21) == 1;  // sink row: this kernel receives in1 as well
-    constexpr uint32_t in1_sender_semaphore_id = get_compile_time_arg_val(22);
-    constexpr uint32_t in1_receiver_semaphore_id = get_compile_time_arg_val(23);
+    constexpr ChainSemaphores in1_semaphores{
+        .sender = get_compile_time_arg_val(22), .receiver = get_compile_time_arg_val(23)};
     // Per direction. `go`: the core's sender writes here the address of the core's entry in the sender's ready table
     // (an mmrs::ProducerRecord), where the core then counts the blocks it has staged. `taken`: the blocks the sender
     // has read out of the output CB (L1 staging).
@@ -58,12 +57,8 @@ void kernel_main() {
     uint32_t argidx = 0;
     const uint32_t in0_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t out_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t buffer_addr = get_arg_val<uint32_t>(argidx++);     // the persistent buffer
-    const uint32_t is_sink_core = get_arg_val<uint32_t>(argidx++);    // last core of the chain: nothing to forward
-    const uint32_t in0_dest_noc_x = get_arg_val<uint32_t>(argidx++);  // next core in the chain
-    const uint32_t in0_dest_noc_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in0_sender_noc_x = get_arg_val<uint32_t>(argidx++);  // previous core, which feeds us
-    const uint32_t in0_sender_noc_y = get_arg_val<uint32_t>(argidx++);
+    const uint32_t buffer_addr = get_arg_val<uint32_t>(argidx++);  // the persistent buffer
+    const ChainNeighbours in0_neighbours(argidx);                  // this core's place in the in0 chain
     // This core's piece of every stripe: its rows inside a stripe and its columns.
     CorePiece piece;
     piece.m_off = get_arg_val<uint32_t>(argidx++);
@@ -99,16 +94,12 @@ void kernel_main() {
 
     constexpr uint32_t in0_block_num_tiles = M_block_tiles * K_block_tiles;
 
-    CircularBuffer cb_in0(mmrs::kIn0Cb);
     CircularBuffer cb_in0_transposed(mmrs::kIn0TransposedCb);  // transpose_a, injector: the block compute transposed
     CircularBuffer cb_transposed_ready(mmrs::kTransposedReadyCb);  // one token from compute per transposed block
 
     constexpr uint32_t in1_block_num_tiles = K_block_tiles * N_block_tiles;
-    CircularBuffer cb_in1(mmrs::kIn1Cb);
-    Semaphore<> in1_sender_semaphore(in1_sender_semaphore_id);
-    Semaphore<> in1_receiver_semaphore(in1_receiver_semaphore_id);
-
-    in0_valid_semaphore.set(VALID);  // relay_unicast copies this into the next core's receiver semaphore
+    ChainLink in0_chain(mmrs::kIn0Cb, in0_block_num_tiles, in0_semaphores, in0_neighbours);
+    ChainInput in1_chain(mmrs::kIn1Cb, in1_block_num_tiles, in1_semaphores, in1_upstream_noc_x, in1_upstream_noc_y);
 
     RingWriter<
         M_block_tiles,
@@ -138,13 +129,10 @@ void kernel_main() {
 
                 for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
                     if constexpr (sink_in1) {  // sink row: no in1 kernel here, so take its block too
-                        cb_in1.reserve_back(in1_block_num_tiles);
-                        in1_receiver_semaphore.set(INVALID);
-                        in1_sender_semaphore.up(noc, in1_upstream_noc_x, in1_upstream_noc_y, 1);
+                        in1_chain.reserve_block();
+                        in1_chain.request_block();
                     }
-                    cb_in0.reserve_back(in0_block_num_tiles);
-
-                    uint32_t in0_start_address = cb_in0.get_write_ptr();
+                    const uint32_t in0_start_address = in0_chain.reserve_block();
                     if constexpr (is_injector_core) {
                         read_in0_block<K_block_tiles, transpose_a, stripe_tiles, batch, ring_size>(
                             in0_reader,
@@ -156,36 +144,26 @@ void kernel_main() {
                             region.row0,
                             region.rows);
                     } else {  // tell upstream we have room, then wait for the block
-                        in0_receiver_semaphore.set(INVALID);
-                        in0_sender_semaphore.up(noc, in0_sender_noc_x, in0_sender_noc_y, 1);
-                        in0_receiver_semaphore.wait(VALID);
+                        in0_chain.request_block();
+                        in0_chain.wait_for_block();
                     }
 
-                    cb_in0.push_back(in0_block_num_tiles);
+                    in0_chain.push_block();
                     if constexpr (sink_in1) {
-                        in1_receiver_semaphore.wait(VALID);
-                        cb_in1.push_back(in1_block_num_tiles);
+                        in1_chain.wait_for_block();
+                        in1_chain.push_block();
                     }
 
-                    if (!is_sink_core) {  // once downstream has room, forward the block and mark it valid
-                        in0_sender_semaphore.wait(1);
-                        in0_sender_semaphore.set(0);
+                    if (!in0_chain.is_sink()) {  // once downstream has room, forward the block and mark it valid
+                        in0_chain.wait_for_room();
 
                         uint32_t forward_address = in0_start_address;
                         if constexpr (forward_transposed) {  // wait for compute's transposed copy and send that
                             cb_transposed_ready.wait_front(1);
                             forward_address = cb_in0_transposed.get_read_ptr();
                         }
-                        noc.async_write(
-                            CoreLocalMem<uint32_t>(forward_address),
-                            UnicastEndpoint{},
-                            current_block_bytes,
-                            {},
-                            {.noc_x = in0_dest_noc_x, .noc_y = in0_dest_noc_y, .addr = in0_start_address});
-
-                        noc.async_writes_flushed();  // the block must leave before its valid flag
-
-                        in0_valid_semaphore.relay_unicast(noc, in0_receiver_semaphore, in0_dest_noc_x, in0_dest_noc_y);
+                        in0_chain.forward(forward_address, in0_start_address, current_block_bytes);
+                        in0_chain.mark_valid();
                         if constexpr (forward_transposed) {  // the copy has left: compute may transpose the next block
                             noc.async_writes_flushed();
                             cb_transposed_ready.pop_front(1);

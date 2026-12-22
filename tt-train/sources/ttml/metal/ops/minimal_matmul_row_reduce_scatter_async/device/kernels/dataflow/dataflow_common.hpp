@@ -12,6 +12,7 @@
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
 #include "tt-train/sources/ttml/metal/common/dataflow_utils.hpp"
+#include "tt-train/sources/ttml/metal/common/matmul_ccl_layout.hpp"
 #include "tt-train/sources/ttml/metal/ops/minimal_matmul_row_reduce_scatter_async/device/kernels/minimal_matmul_row_reduce_scatter_async_utils.hpp"
 
 // A core's piece of every stripe: rows [m_off, m_off + m_width) inside the stripe by columns [n_off, n_off + n_width).
@@ -64,7 +65,7 @@ inline void read_in0_block(
     CircularBuffer cb(cb_id);
     const uint32_t base = cb.get_write_ptr();
     for (uint32_t m = 0; m < rows; m++) {
-        const uint32_t row = mmrs::input_row<stripe_tiles, batch, ring_size>(row0 + m);
+        const uint32_t row = entry_major_row<stripe_tiles, batch, ring_size>(row0 + m);
         uint32_t ptr = base + (m * K_block_tiles * tile_bytes);
         for (uint32_t i = 0; i < K_block_tiles; i++, ptr += tile_bytes) {
             const uint32_t k = k_start + i;
@@ -75,7 +76,7 @@ inline void read_in0_block(
                     input,
                     CoreLocalMem<uint32_t>(ptr),
                     tile_bytes,
-                    {.page_id = mmrs::input_page<transpose_a>(row, k, M_tiles, K_tiles)},
+                    {.page_id = operand_page<!transpose_a>(row, k, K_tiles, M_tiles)},
                     {});
             }
         }
@@ -110,7 +111,7 @@ inline void read_in1_block(
                     weight,
                     CoreLocalMem<uint32_t>(ptr),
                     tile_bytes,
-                    {.page_id = mmrs::weight_page<transpose_b>(col0 + j, k, K_tiles, N_tiles)},
+                    {.page_id = operand_page<transpose_b>(col0 + j, k, K_tiles, N_tiles)},
                     {});
             }
         }

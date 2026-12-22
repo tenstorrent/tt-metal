@@ -4,14 +4,12 @@
 
 #include <stdint.h>
 
-#include "api/core_local_mem.h"
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_api.h"
-#include "api/dataflow/endpoints.h"
 #include "api/dataflow/noc.h"
-#include "api/dataflow/noc_semaphore.h"
 #include "api/tensor/noc_traits.h"
 #include "dataflow_common.hpp"
+#include "tt-train/sources/ttml/metal/common/matmul_core_chain.hpp"
 
 // in1 data mover: the injector reads in1 from DRAM - when in1 is the gathered operand, its own stripe from the shard
 // and the rest once the senders land them -, the others get it from upstream, and every core but the last forwards it
@@ -30,9 +28,10 @@ void kernel_main() {
     constexpr uint32_t inner_blocks = get_compile_time_arg_val(9);  // blocks per core, local operand's outer dim
     constexpr uint32_t in1_tile_size = get_compile_time_arg_val(10);
     constexpr uint32_t out_tile_size = get_compile_time_arg_val(11);
-    Semaphore<> in1_sender_semaphore(get_compile_time_arg_val(12));
-    Semaphore<> in1_receiver_semaphore(get_compile_time_arg_val(13));
-    Semaphore<> in1_valid_semaphore(get_compile_time_arg_val(14));
+    constexpr ChainSemaphores in1_semaphores{
+        .sender = get_compile_time_arg_val(12),
+        .receiver = get_compile_time_arg_val(13),
+        .valid = get_compile_time_arg_val(14)};
     constexpr uint32_t is_output_writer = get_compile_time_arg_val(15);
     constexpr uint32_t is_injector_core = get_compile_time_arg_val(16);
     constexpr uint32_t ring_size = get_compile_time_arg_val(17);
@@ -41,19 +40,15 @@ void kernel_main() {
     constexpr uint32_t hops_before = get_compile_time_arg_val(20);
     constexpr bool transpose_b = get_compile_time_arg_val(21) == 1;
     constexpr bool sink_in0 = get_compile_time_arg_val(22) == 1;
-    constexpr uint32_t in0_sender_semaphore_id = get_compile_time_arg_val(23);
-    constexpr uint32_t in0_receiver_semaphore_id = get_compile_time_arg_val(24);
+    constexpr ChainSemaphores in0_semaphores{
+        .sender = get_compile_time_arg_val(23), .receiver = get_compile_time_arg_val(24)};
     constexpr uint32_t batch = get_compile_time_arg_val(25);
     constexpr bool gathered = !gather_in0;  // in1 is the gathered operand
 
     uint32_t argidx = 0;
     const uint32_t in1_addr = get_arg_val<uint32_t>(argidx++);
     const uint32_t out_addr = get_arg_val<uint32_t>(argidx++);
-    const uint32_t is_sink_core = get_arg_val<uint32_t>(argidx++);    // last core of the chain: nothing to forward
-    const uint32_t in1_dest_noc_x = get_arg_val<uint32_t>(argidx++);  // next core in the chain
-    const uint32_t in1_dest_noc_y = get_arg_val<uint32_t>(argidx++);
-    const uint32_t in1_sender_noc_x = get_arg_val<uint32_t>(argidx++);  // previous core, which feeds us
-    const uint32_t in1_sender_noc_y = get_arg_val<uint32_t>(argidx++);
+    const ChainNeighbours in1_neighbours(argidx);  // this core's place in the in1 chain
     // This core's range of the local operand's outer dimension: M tiles, or N tiles when in0 is gathered.
     const uint32_t local_start_tile = get_arg_val<uint32_t>(argidx++);
     const uint32_t local_end_tile = get_arg_val<uint32_t>(argidx++);
@@ -96,12 +91,8 @@ void kernel_main() {
     constexpr uint32_t cb_in0_id = tt::CBIndex::c_0;
     constexpr uint32_t cb_in1_id = tt::CBIndex::c_1;
     constexpr uint32_t cb_out_id = tt::CBIndex::c_2;
-    CircularBuffer cb_in0(cb_in0_id);
-    CircularBuffer cb_in1(cb_in1_id);
-    Semaphore<> in0_sender_semaphore(in0_sender_semaphore_id);
-    Semaphore<> in0_receiver_semaphore(in0_receiver_semaphore_id);
-
-    in1_valid_semaphore.set(VALID);  // relay_unicast copies this into the next core's receiver semaphore
+    ChainLink in1_chain(cb_in1_id, in1_block_num_tiles, in1_semaphores, in1_neighbours);
+    ChainInput in0_chain(cb_in0_id, in0_block_num_tiles, in0_semaphores, in0_upstream_noc_x, in0_upstream_noc_y);
 
     constexpr uint32_t full_N_tiles_bytes = N_block_tiles * in1_tile_size;  // row pitch of an in1 block in the CB
 
@@ -126,13 +117,10 @@ void kernel_main() {
 
             for (uint32_t k_block = 0; k_block < K_num_blocks; k_block++) {
                 if constexpr (sink_in0) {  // sink row: no in0 kernel here, so take its block too
-                    cb_in0.reserve_back(in0_block_num_tiles);
-                    in0_receiver_semaphore.set(INVALID);
-                    in0_sender_semaphore.up(noc, in0_upstream_noc_x, in0_upstream_noc_y, 1);
+                    in0_chain.reserve_block();
+                    in0_chain.request_block();
                 }
-                cb_in1.reserve_back(in1_block_num_tiles);
-
-                uint32_t in1_start_address = cb_in1.get_write_ptr();
+                uint32_t in1_start_address = in1_chain.reserve_block();
                 if constexpr (is_injector_core) {
                     if (block.cols_real) {
                         if constexpr (gathered) {
@@ -158,38 +146,25 @@ void kernel_main() {
                             block.width);
                     }
                 } else {  // tell upstream we have room, then wait for the block
-                    in1_receiver_semaphore.set(INVALID);
-                    in1_sender_semaphore.up(noc, in1_sender_noc_x, in1_sender_noc_y, 1);
-                    in1_receiver_semaphore.wait(VALID);
+                    in1_chain.request_block();
+                    in1_chain.wait_for_block();
                 }
 
-                cb_in1.push_back(in1_block_num_tiles);
+                in1_chain.push_block();
                 if constexpr (sink_in0) {
-                    in0_receiver_semaphore.wait(VALID);
-                    cb_in0.push_back(in0_block_num_tiles);
+                    in0_chain.wait_for_block();
+                    in0_chain.push_block();
                 }
 
-                if (!is_sink_core) {  // once downstream has room, forward the block and mark it valid
-                    in1_sender_semaphore.wait(1);
-                    in1_sender_semaphore.set(0);
-
+                if (!in1_chain.is_sink()) {  // once downstream has room, forward the block and mark it valid
+                    in1_chain.wait_for_room();
                     if (forward_row_bytes > 0) {  // only the real columns of each K row
                         for (uint32_t i = 0; i < K_block_tiles; i++) {
-                            noc.async_write(
-                                CoreLocalMem<uint32_t>(in1_start_address),
-                                UnicastEndpoint{},
-                                forward_row_bytes,
-                                {},
-                                {.noc_x = in1_dest_noc_x, .noc_y = in1_dest_noc_y, .addr = in1_start_address});
+                            in1_chain.forward(in1_start_address, in1_start_address, forward_row_bytes);
                             in1_start_address += full_N_tiles_bytes;
                         }
                     }
-
-#ifdef ARCH_BLACKHOLE
-                    noc.async_writes_flushed();  // the block must leave before its valid flag
-#endif
-
-                    in1_valid_semaphore.relay_unicast(noc, in1_receiver_semaphore, in1_dest_noc_x, in1_dest_noc_y);
+                    in1_chain.mark_valid();
                 }
 
                 if constexpr (is_output_writer) {  // the previous block's output goes out mid-way through this one

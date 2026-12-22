@@ -11,6 +11,7 @@
 #include "api/dataflow/circular_buffer.h"
 #include "api/dataflow/dataflow_api.h"
 #include "api/dataflow/noc.h"
+#include "tt-train/sources/ttml/metal/common/matmul_ccl_layout.hpp"
 #include "tt-train/sources/ttml/metal/ops/all_gather_minimal_matmul_outer_dim_async/device/kernels/all_gather_minimal_matmul_outer_dim_async_utils.hpp"
 #include "ttnn/operations/experimental/minimal_matmul/device/kernels/matmul_dataflow_common.hpp"
 
@@ -76,7 +77,7 @@ struct BlockTiles {
 
     // A row's place in the gather buffer and in the output.
     static constexpr uint32_t tensor_row(uint32_t row) {
-        return gathered_row<stripe_tiles, batch, ring_size>(row);
+        return entry_major_row<stripe_tiles, batch, ring_size>(row);
     }
 
     void set_gathered(uint32_t block, const uint32_t* stripe_order, uint32_t chain_offset, uint32_t chain_width) {
