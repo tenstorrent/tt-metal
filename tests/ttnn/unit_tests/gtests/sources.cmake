@@ -36,6 +36,7 @@ set(UNIT_TESTS_TTNN_BASIC_SOURCES
     test_per_device_program_merge.cpp
     test_spec_per_device_run_args.cpp
     test_spec_global_semaphores.cpp
+    test_uncached_workload_lifetime.cpp
     test_graph_add.cpp
     test_graph_basic.cpp
     test_levelized_graph.cpp
