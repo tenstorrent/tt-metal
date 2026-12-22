@@ -982,3 +982,20 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
   KC.1's edits uncommitted in the tree (keep them), OT.1 stopped with its analysis, KC.2 / KC.3 / LD.3 not run, page not
   updated. Host RAM available 233 GiB idle (leak). NEXT_SESSION_PROMPT.md rewritten for after the reboot, with the
   owner's open decisions (KC.1, the segment-end fix, the /data mirror.json files) as blanks.
+
+## 2026-12-22 ~03:35 session start after the reboot (infrastructure)
+
+- Rebooted 03:26 (host memory leaked by the driver). Box check 03:36: no chip lock held, no other user's device job,
+  33 /dev/tenstorrent; recover-hosts (skip mpi stress / reset / sys-triage) OK (S3 upload of the health record failed:
+  no uploader agent on this node, not ours); test_box PASS (23 s).
+- Host RAM baseline: total 405.1 GB, available 353.4 GB (> 247 GB serving load + 20 GB reserve), hugepages 1412 x 2 MB.
+- Build: _ttnn.so 2026-12-21 21:20 (after NP.1, SR.1, MK.1's C++); only MK.1's embedding kernel (JIT) is newer: no rebuild.
+- OWNER decisions (2026-12-22): (a) ship COMPRESSOR_FUSED ON if KC.1's A/B is a net win. It is: device -0.87 / -1.21 /
+  -1.30 ms in 3 of 4 cells (1x8k@131k +0.48 in its one run; the 15-round probe there: -0.11), walls -0.8..-1.3 ms in 3
+  of 4 steady cells; compressor section -0.03..-0.46 ms in all 4; probe pays (4x2k@1M -0.85 ms device). (b) Fold OT.1's
+  segment-end fix into KC.1, gate = mesh test + light served isolation + determinism + 512k packed golden; no full gate.
+- Done (ledger, /scratch/dnijemcevic/pending/kc1_fold_apply.py): KC.1 reset for attempt 6 (attempt-5 edits kept in the
+  tree): brief gains the fold, ab.keep_default dropped (the accept flips the default on, F104), ab_off reuse (the
+  measured A/B is not re-run), gate = the owner's 4 units with the switch on, paths + engine_derive.cpp (ds41 fork
+  kernel, JIT: no rebuild) + OT.1_report.md, isolation_reach + owned_tails_prepare / _compressed / _e_tails. OT.1 folded
+  (deps KC.1, not run). Chain: KC.1 -> KC.2 (5k accuracy + contract + 5k ladder, on) -> KC.3 (5k ladder, off) -> LD.3.
