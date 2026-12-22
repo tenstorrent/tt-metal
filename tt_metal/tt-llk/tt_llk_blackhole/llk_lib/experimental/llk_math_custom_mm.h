@@ -228,9 +228,10 @@ inline void custom_mm_configure_mop(const std::uint32_t operandB_face_r_dim, con
 }
 
 // HiFi2: rewrites ADDR_MOD_2 to 5 of custom_mm_configure_addrmod (ADDR_MOD_0, 1, 6 and 7 stay). Compared to LoFi,
-// ADDR_MOD_2 and 3 also clear the fidelity phase, 4 steps it (end of phase 0: SrcA and SrcB to 0, DEST to the tile
-// start) and no longer serves the finalize, and 5 (the last MVMUL before the finalize adds) also resets SrcA, DEST and
-// the phase. The SrcB counter is 16 there (ADDR_MOD_1 stepped it in this phase), so a step of 16 leaves it at 32.
+// ADDR_MOD_2 and 3 also clear the fidelity phase, 4 steps it (end of phase 0: SrcA and SrcB to 0; DEST to the tile
+// start, or on DefaultSplitAcc 8 rows on to the tile's phase-1 rows at +32) and no longer serves the finalize, and 5
+// (the last MVMUL before the finalize adds) also resets SrcA, DEST and the phase. The SrcB counter is 16 there
+// (ADDR_MOD_1 stepped it in this phase), so a step of 16 leaves it at 32.
 template <CustomMmDestLayout layout>
 inline void custom_mm_configure_hifi2_addrmod()
 {
@@ -253,10 +254,11 @@ inline void custom_mm_configure_hifi2_addrmod()
     addr_mod_t {
         .srca     = {.incr = 0, .clr = 1, .cr = 0},
         .srcb     = {.incr = 0, .clr = 1, .cr = 0},
-        .dest     = {.incr = 0, .clr = 0, .cr = 1},
+        .dest     = {.incr = custom_mm_hifi2_phase1_rows(layout) ? 8 : 0, .clr = 0, .cr = custom_mm_hifi2_phase1_rows(layout) ? 0 : 1},
         .fidelity = {.incr = 1, .clr = 0},
     }
-        .set(ADDR_MOD_4); // Back to the start of the tile in SrcA, SrcB and DEST, next fidelity phase
+        .set(ADDR_MOD_4); // Back to the start of the tile in SrcA and SrcB, next fidelity phase; DEST back to the start of
+                          // the tile, or on DefaultSplitAcc from the last phase-0 block (+24) on to the phase-1 rows (+32)
 
     addr_mod_t {
         .srca     = {.incr = 0, .clr = 1, .cr = 0},
@@ -269,35 +271,66 @@ inline void custom_mm_configure_hifi2_addrmod()
 
 // HiFi2 MOP: the replay holds both phases' MVMULs (8) and the finalize of custom_mm_configure_mop. The first finalize
 // MOVD2B uses the zero-step ADDR_MOD_7, as the last MVMUL (ADDR_MOD_5) already moved the SrcB counter to 32.
+//
+// DefaultSplitAcc (custom_mm_hifi2_phase1_rows): phase 1 accumulates on DEST rows of its own, tile + 32 to + 63, so no
+// MVMUL reads a block the one before wrote (the 5-cycle block read restriction). The finalize then merges three
+// partials per output face instead of one. Per output face, with SrcA/SrcB/DEST counters on that face (the replay holds
+// one face's sequence and the call runs it once per face): the phase-0 split partial (+8) goes to SrcB and the phase-1
+// main partial (+32) to SrcA for an ELWADD onto the phase-0 main partial, then the phase-1 split partial (+40) goes to
+// SrcB for the ELWADD of custom_mm_configure_mop (SrcA zeroed). Both ELWADDs write the main partial's block and no
+// move reads a block an ELWADD wrote. The face's closing ELWADD is issued by the call, as it differs between the faces.
+template <CustomMmDestLayout layout>
 inline void custom_mm_configure_hifi2_mop(const std::uint32_t operandB_face_r_dim, const std::uint32_t ct_dim)
 {
+    constexpr bool phase1_rows = custom_mm_hifi2_phase1_rows(layout);
     load_replay_buf(
         ckernel::math::replay_buf_offset,
-        custom_mm_replay_buf_len(operandB_face_r_dim, TILE_NUM_FACES, true),
+        custom_mm_replay_buf_len(operandB_face_r_dim, TILE_NUM_FACES, true, phase1_rows),
         [operandB_face_r_dim]
         {
             // Phase 0: implicit 1 and the top 4 mantissa bits of in1
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F0 @ F0 => 0
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0); // F0 @ F1 => 16
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0); // F1 @ F2 => 8
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // F1 @ F3 => 24, then phase 1 at the tile start
-            // Phase 1: the next 5 mantissa bits of in1, same faces, same DEST rows
+            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_4, 0); // F1 @ F3 => 24, then phase 1 at the tile start (+32 if phase1_rows)
+            // Phase 1: the next 5 mantissa bits of in1, same faces, same DEST rows (+32 if phase1_rows)
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_1, 0);
             TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_0, 0);
 
-            // Finalization phase, as in custom_mm_configure_mop
-            TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0);
-            TTI_MOVD2B(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8);   // F0 split partial to SrcB rows 32+
-            TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8); // F1 split partial to SrcB rows 48+
-            if (operandB_face_r_dim == 8)
+            if constexpr (phase1_rows)
             {
-                TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
-                TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0); // The last MVMUL, then the finalize of one output face
+                TTI_MOVD2B(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 8);  // Phase-0 split partial to SrcB rows 32+ of the face
+                TTI_MOVD2A(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 32); // Phase-1 main partial to SrcA rows of the face
+                if (operandB_face_r_dim == 8)
+                {
+                    TTI_MOVD2B(0, 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 8 + 4);
+                    TTI_MOVD2A(0, 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 32 + 4);
+                }
+                TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_7, 0); // Phase-0 main partial += both
+                TTI_MOVD2B(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 40);   // Phase-1 split partial to SrcB rows 32+
+                if (operandB_face_r_dim == 8)
+                {
+                    TTI_MOVD2B(0, 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 40 + 4);
+                }
+                TTI_ZEROSRC(0, 1, 0, 1);
             }
-            TTI_ZEROSRC(0, 1, 0, 1);
-            TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
-            TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+            else
+            {
+                // Finalization phase, as in custom_mm_configure_mop
+                TTI_MVMUL(p_setrwc::CLR_NONE, 0, ADDR_MOD_5, 0);
+                TTI_MOVD2B(0, 0, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8);   // F0 split partial to SrcB rows 32+
+                TTI_MOVD2B(0, 16, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8); // F1 split partial to SrcB rows 48+
+                if (operandB_face_r_dim == 8)
+                {
+                    TTI_MOVD2B(0, 0 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 0 + 8 + 4);
+                    TTI_MOVD2B(0, 16 + 4, ADDR_MOD_7, p_movd2a::MOV_4_ROWS, 16 + 8 + 4);
+                }
+                TTI_ZEROSRC(0, 1, 0, 1);
+                TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+                TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+            }
         });
 
     // Seven MVMULs from the replay buffer, then the eighth, which ends the tile or the inner dimension
@@ -342,7 +375,7 @@ inline void _llk_math_custom_mm_init_(
     {
         LLK_ASSERT(!custom_mm_narrow(in1_num_faces), "custom_mm: HiFi2 needs a 4-face in1");
         custom_mm_configure_hifi2_addrmod<layout>();
-        custom_mm_configure_hifi2_mop(operandB_face_r_dim, ct_dim);
+        custom_mm_configure_hifi2_mop<layout>(operandB_face_r_dim, ct_dim);
     }
     else if (custom_mm_narrow(in1_num_faces))
     {
@@ -401,7 +434,8 @@ inline void _llk_math_custom_mm_(
     LLK_ASSERT(kt_dim >= 1, "custom_mm: kt_dim must be at least 1");
     LLK_ASSERT(custom_mm_legal_in1_num_faces(in1_num_faces), "custom_mm: in1 must have 4 faces, or 2 for a [32, 16] tile");
 
-    const std::uint32_t replay_buf_len = custom_mm_replay_buf_len(operandB_face_r_dim, in1_num_faces, fidelity == MathFidelity::HiFi2);
+    constexpr bool phase1_rows         = fidelity == MathFidelity::HiFi2 && custom_mm_hifi2_phase1_rows(layout);
+    const std::uint32_t replay_buf_len = custom_mm_replay_buf_len(operandB_face_r_dim, in1_num_faces, fidelity == MathFidelity::HiFi2, phase1_rows);
     static_assert(!finalize || custom_mm_split_acc(layout), "custom_mm: finalize merges split partials, so it needs a SplitAcc layout");
     constexpr std::uint32_t tile_rows     = custom_mm_tile_rows(layout);
     constexpr DstTileShape dst_tile_shape = tile_rows == 16 ? DstTileShape::Tile16x16 : (tile_rows == 32 ? DstTileShape::Tile32x16 : DstTileShape::Tile32x32);
@@ -422,14 +456,37 @@ inline void _llk_math_custom_mm_(
         }
             .set(ADDR_MOD_6); // Move to next face in all three regs, used for final accumulation
 
-        // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
-        for (std::uint32_t i = 0; i < ct_dim - 1; i++)
+        if constexpr (phase1_rows)
         {
-            TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
+            // The 8 MVMULs, then the replayed finalize of each output face and its closing ELWADD, which moves on to
+            // the next face (ADDR_MOD_6), the next tile (ADDR_MOD_2) or, on the last tile, ends the block (ADDR_MOD_3)
+            const std::uint32_t face_start = ckernel::math::replay_buf_offset + 8;
+            const std::uint32_t face_len   = custom_mm_hifi2_face_finalize_len(operandB_face_r_dim);
+            for (std::uint32_t i = 0; i < ct_dim - 1; i++)
+            {
+                TT_REPLAY(ckernel::math::replay_buf_offset, 8, 0, 0);
+                TT_REPLAY(face_start, face_len, 0, 0);
+                TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+                TT_REPLAY(face_start, face_len, 0, 0);
+                TTI_ELWADD(1, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_2, 0);
+            }
+            TT_REPLAY(ckernel::math::replay_buf_offset, 8, 0, 0);
+            TT_REPLAY(face_start, face_len, 0, 0);
+            TTI_ELWADD(0, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_6, 0);
+            TT_REPLAY(face_start, face_len, 0, 0);
+            TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
         }
-        // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
-        TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len - 1, 0, 0);
-        TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+        else
+        {
+            // Run the full replay ct_dim - 1 times as it has the full finalization sequence for cases where SrcB is reused
+            for (std::uint32_t i = 0; i < ct_dim - 1; i++)
+            {
+                TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len, 0, 0);
+            }
+            // Run the full replay - the last ELWADD as it differs on the last ct_dim iteration and is issued directly after
+            TT_REPLAY(ckernel::math::replay_buf_offset, replay_buf_len - 1, 0, 0);
+            TTI_ELWADD(3, 1, p_elwise::SRCB_NO_BCAST, ADDR_MOD_3, 0);
+        }
 
         // Restore the ADDR_MOD_6 invariant (dest += 2) for the next op.
         addr_mod_t {.srca = {.incr = 0}, .srcb = {.incr = 0}, .dest = {.incr = 2}}.set(ADDR_MOD_6);

@@ -55,6 +55,15 @@ constexpr bool custom_mm_split_acc(const CustomMmDestLayout layout)
     return layout == CustomMmDestLayout::DefaultSplitAcc || layout == CustomMmDestLayout::DenseSplitAcc;
 }
 
+// Whether HiFi2 runs its fidelity phase 1 on DEST rows of their own, 32 rows on from phase 0's. A fidelity phase
+// re-reads the blocks the phase before wrote four MVMULs earlier, which stalls on the 5-cycle block read restriction;
+// separate blocks do not. Only the layouts with 64 rows per tile have the 32 rows to spare, so the others keep both
+// phases on the same rows.
+constexpr bool custom_mm_hifi2_phase1_rows(const CustomMmDestLayout layout)
+{
+    return layout == CustomMmDestLayout::DefaultSplitAcc;
+}
+
 // Faces in a narrow in1 tile: [32, 16], or [16, 32] with transpose. A full in1 tile has MAX_NUM_FACES.
 constexpr std::uint32_t CUSTOM_MM_NARROW_IN1_NUM_FACES = MAX_NUM_FACES / 2;
 
@@ -80,15 +89,30 @@ constexpr bool custom_mm_legal_in1_shape(const TensorShape shape)
     return shape.face_r_dim == MAX_FACE_R_DIM && shape.face_c_dim == MAX_FACE_C_DIM && (full || narrow);
 }
 
+// Instructions in the HiFi2 phase1_rows finalize of one output face: per group of 4 in0 rows a MOVD2B of the phase-0
+// split partial, a MOVD2A of the phase-1 main partial and a MOVD2B of the phase-1 split partial, plus the ELWADD that
+// sums the first two onto the phase-0 main partial and the ZEROSRC of SrcA.
+constexpr std::uint32_t custom_mm_hifi2_face_finalize_len(const std::uint32_t operandB_face_r_dim)
+{
+    return (operandB_face_r_dim == 8 ? 2 : 1) * 3 + 2;
+}
+
 // Math replay length of one output tile (MOVD2Bs doubled for 8-row in0 faces):
 // full: 4 MVMUL + 2 MOVD2B + ZEROSRC + 2 ELWADD = 9 (11); narrow: 2 MVMUL + 1 MOVD2B + ZEROSRC + 1 ELWADD = 5 (6).
-// HiFi2 (full in1 only) records the 4 MVMULs once per fidelity phase: 13 (15).
+// HiFi2 (full in1 only) records the 4 MVMULs once per fidelity phase: 13 (15). With phase1_rows (see
+// custom_mm_hifi2_phase1_rows) it records the 8 MVMULs and then the finalize of one output face, which the call replays
+// once per face (custom_mm_hifi2_face_finalize_len): 13 (16).
 // Keep in sync with the replay recordings in llk_math_custom_mm.h.
-constexpr std::uint32_t custom_mm_replay_buf_len(const std::uint32_t operandB_face_r_dim, const std::uint32_t in1_num_faces, const bool hifi2 = false)
+constexpr std::uint32_t custom_mm_replay_buf_len(
+    const std::uint32_t operandB_face_r_dim, const std::uint32_t in1_num_faces, const bool hifi2 = false, const bool phase1_rows = false)
 {
     if (custom_mm_narrow(in1_num_faces))
     {
         return operandB_face_r_dim == 8 ? 6 : 5;
+    }
+    if (hifi2 && phase1_rows)
+    {
+        return 8 + custom_mm_hifi2_face_finalize_len(operandB_face_r_dim);
     }
     return (operandB_face_r_dim == 8 ? 11 : 9) + (hifi2 ? 4 : 0);
 }
