@@ -123,7 +123,7 @@ inline uint32_t compute_gather_valid_Ht(
     // The scalar is an absolute exclusive end. The consumer scores only complete K tiles.
     // Even an empty request must move one slab so the ring still signals all receivers.
     const uint32_t committed_tiles = kv_actual_isl / (32 * RING_END_TOKENS_PER_KEY);
-    const uint32_t logical_nt_local = std::min(cache_global_tiles, std::max(1u, committed_tiles));
+    const uint32_t logical_nt_local = std::min(cache_global_tiles, std::max<uint32_t>(1, committed_tiles));
 #else
     kv_actual_isl = trace_metadata::bounded_kv_actual_isl(kv_actual_isl, chunk_global_tiles, cache_global_tiles);
     const uint32_t logical_nt_local =
