@@ -160,7 +160,8 @@ def test_sparse_owner_and_consumer(mesh_device):
     mesh = mesh_device
     served = ServedCache(mesh, 2, end)
     storage = served.bind(mesh)
-    source = PairSource(mesh, weights, roles[2], config, served, HistoryScratch(storage))
+    scratch = HistoryScratch(storage, dispatch_from=start)
+    source = PairSource(mesh, weights, roles[2], config, served, scratch)
     angles = FlashAngles(mesh, end, theta=config["compress_rope_theta"], scaling=config["rope_scaling"])
     pos = torch.arange(start, end).reshape(1, -1)
     positions = ttnn.from_torch(pos, dtype=ttnn.uint32, device=mesh, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=1))
@@ -255,3 +256,17 @@ def test_sparse_owner_and_consumer(mesh_device):
             assert torch.equal(got, gather_rows(y).float())
     finally:
         ttnn.release_trace(mesh, trace)
+
+    # Recompute the same chunk with one compact fetch. Both the owner and
+    # the following reader must match full-gather attention bit for bit.
+    scratch.dispatching = True
+    before = scratch.planner.builds, scratch.planner.dispatches["ALL"]
+    dispatched = forward()
+    absolute = read_shards(scratch.absolute).reshape(5120, 512)
+    assert torch.equal(absolute, ids)
+    counts = [shard.unique().numel() for shard in absolute.reshape(32, -1)]
+    print(f"[SC1] layer 2 start={start} distinct_rows={counts} landed_B={sum(counts) * 1024}", flush=True)
+    assert scratch.planner.builds == before[0] + 1
+    assert scratch.planner.dispatches["ALL"] == before[1] + 1
+    for got, y in zip(actual, dispatched, strict=True):
+        assert torch.equal(got, gather_rows(y).float())
