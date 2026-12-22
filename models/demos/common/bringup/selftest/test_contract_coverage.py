@@ -23,3 +23,17 @@ def test_a_contract_test_no_gate_runs_is_reported(monkeypatch):
     assert len(errs) == 1 and "test_cache_starts.py" in errs[0] and "F322" in errs[0]
     led = _Led({**led.tasks(), "VF.1": {"gate": {"cmd": "run m/tests/contract/test_cache_starts.py"}}})
     assert M.contract_coverage(None, led) == []
+
+
+def test_the_contract_sink_implements_every_abstract_method_of_the_engine_sink():
+    """F376 (DeepSeek-V4.1 KC.2, 2026-12-22): mainline added LayerCompletionSink.chunk_failed (#67712) as an abstract
+    method; the contract test's Sink lacked it and every contract run failed at instantiation (TypeError, 3 s)."""
+    import re
+    from pathlib import Path
+
+    from models.demos.common.prefill.runners.layer_completion_ring_writer import LayerCompletionSink
+
+    src = Path(__file__).resolve().parents[1].joinpath("testing", "contract.py").read_text()
+    body = src[src.index("class Sink(LayerCompletionSink):") :]
+    missing = [m for m in sorted(LayerCompletionSink.__abstractmethods__) if not re.search(rf"def {m}\(self", body)]
+    assert not missing, f"testing/contract.py Sink lacks {missing}"

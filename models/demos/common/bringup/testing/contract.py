@@ -320,7 +320,7 @@ def run_contract_test(s, mesh) -> list[str]:
         if t2.num_configs() != n_cfg or t2.total_entries() != table.total_entries():
             failed.append("table protobuf round-trip changed the table")
 
-    run = {"acks": [], "chunk": None, "start": 0, "end": 0, "reads": None}
+    run = {"acks": [], "failed": [], "chunk": None, "start": 0, "end": 0, "reads": None}
     slab_layers = getattr(adapter, "kv_slot_layer_ids", lambda n: None)(L)
     # the table's layer of an acked global layer: its KV slot on a hybrid, else the layer itself
     table_row = {g: k for k, g in enumerate(slab_layers)} if slab_layers is not None else None
@@ -335,6 +335,11 @@ def run_contract_test(s, mesh) -> list[str]:
                 # Read the blocks this ack claims are ready: first and last 32-token block of the chunk, every history
                 # config; a Snapshot config's records at the request's last chunk only (AckReads)
                 run["reads"].on_ack(row, run["chunk"], run["start"], run["end"])
+
+        def chunk_failed(self, slot_id, pos_start, pos_end):
+            # F376: the sink's interface gained chunk_failed (#67712, a failed-chunk flag on the records); a contract
+            # run must never see one: recorded and reported as a failure of the request
+            run["failed"].append((run["chunk"], (slot_id, pos_start, pos_end)))
 
     rt.set_layer_completion_sink(Sink())
     rt.compile(kv)
@@ -351,6 +356,7 @@ def run_contract_test(s, mesh) -> list[str]:
         bounds = [(a, min(a + chunk, end)) for a in range(0, end, chunk)]
         run["reads"] = AckReads(table, rslot, len(bounds) - 1)
         run["acks"].clear()
+        run["failed"].clear()
         for c, (a, b) in enumerate(bounds):
             run.update(chunk=c, start=a, end=b)
             inp = engine_input(mesh, tokens[a:b], chunk, sp, int(s.get("contract.pad_token")))
@@ -359,6 +365,8 @@ def run_contract_test(s, mesh) -> list[str]:
         ttnn.synchronize_device(mesh)
         acks, ack_reads = run["acks"], run["reads"]
         want = [(layer, c, (rslot, a, b)) for c, (a, b) in enumerate(bounds) for layer in acked]
+        if run["failed"]:
+            out.append(f"chunk_failed from the engine for {run['failed'][:4]}")
         if acks != want:
             out.append(f"acks {acks[:6]}... != one per layer in order per chunk ({len(acks)} vs {len(want)})")
         early = ack_reads.early()

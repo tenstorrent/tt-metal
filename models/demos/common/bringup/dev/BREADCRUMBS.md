@@ -3673,3 +3673,9 @@ gate_limits added `determinism_max_abs_diff == 0` (exact name) to every gate wit
 BRINGUP_POS_TOKENS records determinism_max_abs_diff_t<text>, so the accept gate failed "MISSING" with all four units
 passed. It now adds `determinism_max_abs_diff*` unless a task limit already covers the name.
 Selftest: test_model_determinism.test_the_determinism_limit_covers_a_text_tagged_metric.
+
+## F376: the contract test's completion sink lacked mainline's new chunk_failed (2026-12-22, DeepSeek-V4.1 KC.2)
+Mainline #67712 (2026-12-03) made LayerCompletionSink.chunk_failed abstract; testing/contract.py's Sink did not have it,
+so every contract run since the main merge failed at `Sink()` (TypeError, 3 s; first seen at KC.2). Sink.chunk_failed
+now records the chunk and the request's check fails on any. Selftest:
+test_contract_coverage.test_the_contract_sink_implements_every_abstract_method_of_the_engine_sink.
