@@ -29,7 +29,8 @@ class RolloutBatchSource(ABC):
     """Yields scored rollout batches to the trainer and receives its weight updates."""
 
     @abstractmethod
-    def __iter__(self) -> Iterator[ScoredRolloutBatch]: ...
+    def __iter__(self) -> Iterator[ScoredRolloutBatch]:
+        ...
 
     @abstractmethod
     def update_weights(self, model: Any, step: int) -> float:
@@ -198,7 +199,7 @@ def build_rollout_batch_source(
     match config.rollout_backend:
         case "ttml_in_process_sync":
             return InProcessRolloutBatchSource(sampler=sampler, **common)
-        case "ttt_remote_sync":
+        case "ttt_remote_sync" | "http_remote_sync":
             from .remote_rollout.sync_remote_rollout_batch_source import SyncRemoteRolloutBatchSource
 
             return SyncRemoteRolloutBatchSource(client=client, weight_sync_every=config.weight_sync_every, **common)
@@ -213,19 +214,5 @@ def build_rollout_batch_source(
                 max_completion_length=config.max_completion_length,
                 weight_sync_every=config.weight_sync_every,
                 max_staleness=config.max_staleness,
-            )
-        case "dgen_sync":
-            from .dgen.dgen_rollout_batch_source import DGenRolloutBatchSource
-
-            dg = config.dgen_rollout
-            return DGenRolloutBatchSource(
-                worker_url=dg.worker_url,
-                control_url=dg.control_url,
-                weight_sender=client,
-                temperature=config.temperature,
-                top_k=config.top_k,
-                top_p=config.top_p,
-                weight_sync_every=config.weight_sync_every,
-                **common,
             )
     raise ValueError(f"unsupported rollout_backend {config.rollout_backend!r}")
