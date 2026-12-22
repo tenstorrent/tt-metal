@@ -2186,24 +2186,36 @@ def main() -> None:
     retire_clock = _ChunkRetireClock()
 
     grouped = plan is not None and plan.revisits
-    pending = []
+    pending = issued = 0
+    slot_ends = {}
 
     def close_group():
         # An empty one-chunk H2D record closes a partial group. It never earns a completion.
+        nonlocal pending
         if pending:
             rows, mtp, _ = _shutdown_payload()
             _push(service, payload_bytes, rows, mtp, _pack_metadata([EMPTY_CHUNK]))
-            pending.clear()
+            pending = 0
+
+    def wait_for_visits():
+        # Even after a group closes, remote MTP completions can trail local records
+        # in the asynchronous router. Never publish an overlapping key twice.
+        service.barrier()
+        expected = chunk_layers * issued
+        if drain is None or wait_for_layer_completions(drain, expected) != expected:
+            raise RuntimeError("GLM-5.4 slot reuse requires all prior layer completions to retire")
+        slot_ends.clear()
 
     def push_forward(pushes: list) -> float:
+        nonlocal pending, issued
         if grouped:
             (push,) = pushes
-            # Drain before a slot rewinds. An outstanding return visit may still read its Bank A.
-            if any(p.slot_id == push.slot_id and p.actual_end > push.actual_start for p in pending):
+            if push.actual_start < slot_ends.get(push.slot_id, 0):
                 close_group()
-            pending.append(push)
-            if len(pending) == plan.depth:
-                pending.clear()
+                wait_for_visits()
+            slot_ends[push.slot_id] = push.actual_end
+            pending = (pending + 1) % plan.depth
+            issued += 1
         for p in pushes:
             logger.info(
                 f"[producer] push slot={p.slot_id} cidx={p.chunk_idx} start={p.actual_start} end={p.actual_end}"
@@ -2231,8 +2243,11 @@ def main() -> None:
             for i in range(0, len(warmup), FORWARD_CHUNKS):
                 push_forward(warmup[i : i + FORWARD_CHUNKS])
             close_group()
-            service.barrier()
-            wait_for_layer_completions(drain, chunk_layers * len(warmup))
+            if grouped:
+                wait_for_visits()
+            else:
+                service.barrier()
+                wait_for_layer_completions(drain, chunk_layers * len(warmup))
             retire_clock.warmup = False
             logger.info("[producer] warmup complete; starting the measured request")
 

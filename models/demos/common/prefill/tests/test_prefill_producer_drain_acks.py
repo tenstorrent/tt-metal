@@ -50,7 +50,7 @@ def run_main(monkeypatch):
     monkeypatch.setenv("PREFILL_PRODUCER_CHUNKS", str(CHUNKS))
     monkeypatch.setenv("PREFILL_SEND_SHUTDOWN", "1")
 
-    def run(*, drain_acks, channel=True, received=None, failed_chunks=0, chunks=()):
+    def run(*, drain_acks, channel=True, received=None, failed_chunks=0, chunks=(), waits=None):
         monkeypatch.setenv("PREFILL_PRODUCER_CHECK_PCC", "0")
         monkeypatch.setenv("PREFILL_PRODUCER_DRAIN_ACKS", "1" if drain_acks else "0")
         pushes = []
@@ -63,6 +63,11 @@ def run_main(monkeypatch):
                 push_fn([chunk])
             return stats
 
+        def wait(drain, expected):
+            if waits is not None:
+                waits.append((len(pushes), expected))
+            return 0 if drain is None else (expected if received is None else received)
+
         with mock.patch.object(producer.ttnn, "H2DStreamService") as service, mock.patch.object(
             producer, "connect_layer_completion_channel", return_value=object() if channel else None
         ) as connect, mock.patch.object(
@@ -74,7 +79,7 @@ def run_main(monkeypatch):
         ), mock.patch.object(
             producer,
             "wait_for_layer_completions",
-            side_effect=lambda drain, expected: 0 if drain is None else (expected if received is None else received),
+            side_effect=wait,
         ), mock.patch.object(
             producer, "_resolve_slot_prompts", return_value=({0: "trace"}, None, {"trace": range(CHUNKS * 1024)})
         ), mock.patch.object(
@@ -101,19 +106,25 @@ def test_drain_acks_passes_when_every_ack_arrives(run_main):
     assert [p[-1] for p in pushes] == [b"\0" * METADATA_BYTES]  # the SHUTDOWN sentinel
 
 
-def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch):
+@pytest.mark.parametrize("depth", [2, 4])
+def test_visits_close_warmup_rewind_and_short_final_group(run_main, monkeypatch, depth):
     import struct
 
     monkeypatch.setenv("PREFILL_VISIT_PLAN", "glm54_pp2")
-    monkeypatch.setenv("PREFILL_INFLIGHT_DEPTH", "4")
+    monkeypatch.setenv("PREFILL_INFLIGHT_DEPTH", str(depth))
     monkeypatch.setenv("PREFILL_PRODUCER_WARMUP_CHUNKS", "1")
     monkeypatch.setattr(producer, "MTP_LEVELS", 1)
     monkeypatch.setattr(producer, "MTP_DECODE_LEVELS", 4)
     monkeypatch.setattr(producer, "NUM_LAYERS", 106)
     monkeypatch.setattr(producer, "NUM_ACK_LAYERS", 106)
     pushes = [producer.ChunkPush(0, i, i * 1024, end, 1500) for i, end in enumerate((1024, 1500))] * 2
-    rc, connected, records = run_main(drain_acks=True, received=550, chunks=pushes)
+    waits = []
+    rc, connected, records = run_main(drain_acks=True, chunks=pushes, waits=waits)
     assert (rc, connected) == (0, True)
+    if depth == 2:
+        assert waits == [(2, 110), (4, 330), (6, 550)]
+        return
+    assert waits == [(2, 110), (5, 330), (8, 550)]
     assert [struct.unpack("iii", r[-1]) for r in records[:-1]] == [
         (0, 0, 1024),
         (0, 0, 0),

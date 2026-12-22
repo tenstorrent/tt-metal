@@ -12,9 +12,11 @@ The reference schedule runs 78 physical layers in 106 positions. The second pass
 
 The parenthesized stages forward the return using adjacent links. RR has 12 processes for eight stages. The two hosts on each odd stage split the mesh rows, mirror the same device work and report layer completions only from the leader. Both terminal hosts must report finite output.
 
+All meshes keep the branch's common SP axis 0 and TP axis 1, including the ring probe. The original plan assumed SP axis 1. A different orientation would require coordinated changes to the cache layout, D2D segment mappers and model tests.
+
 ## Ownership and order
 
-* The producer sends one H2D record per chunk. A group has at most `PREFILL_INFLIGHT_DEPTH` chunks (1–4, default 2). A zero-length record closes a partial group before waiting for warm-up, draining or rewinding a slot. Shutdown follows the last closed group.
+* The producer sends one H2D record per chunk. A group has at most `PREFILL_INFLIGHT_DEPTH` chunks (1–4, default 2). A zero-length record closes a partial group before waiting for warm-up, draining or rewinding a slot. A rewind waits for previous completions even across a full group boundary. Shutdown follows the last closed group.
 * A lane belongs to a single (slot, start, end) until its return. The owner saves its local top-k sets and the gate-1 result when needed. Every visit has its own trace controller and metadata. Copies outside capture restore the lane into fixed addresses. The physical weights, KV and window history belong to the owner for the whole request.
 * The first visit embeds. The original loop input travels to gate 1. The gate owner retains the input to gate 2. MTP chunk IDs, lookahead IDs and provided levels accompany the activation through the return. The last visit runs the coda and MTP. A cut within a reuse group also forwards its seed indices on the first traversal.
 * Each directed service has one credit. A round schedules at most one send and one receive per stage. The rank stages operands before granting a receive. Receivers copy out to lane storage, then both ends reclaim their links before reuse. Ranks agree on input count and on preparation and drain failures. This conservative schedule fences every round and drains groups completely.
