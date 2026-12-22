@@ -4,7 +4,6 @@
 #pragma once
 
 #include "sfpi.h"
-#include "ckernel_sfpu_exp.h"
 #include "sfpu/ckernel_sfpu_converter.h"
 #include "llk_math_eltwise_unary_sfpu_params.h"
 
@@ -50,13 +49,24 @@ void transpose() {
     }
 }
 
-sfpi_inline vFloat reciprocal(vFloat x) {
-    vFloat y = approx_recip(x);
-    y = y * (2.0f - x * y);
-    return y * (2.0f - x * y);
+// Match the interleaved tile pipeline's source register precision. Its FP32
+// unpack discards 13 bits. HiFi4 multiplication drops one more on SrcA.
+// The matrix is SrcB in matmul and SrcA in the elementwise product.
+sfpi_inline vFloat unpack(vFloat value) { return as<vFloat>(as<vUInt>(value) & 0xffffe000u); }
+sfpi_inline vFloat product(vFloat value, vFloat scale) {
+    return unpack(as<vFloat>(as<vUInt>(value) & 0xffffc000u) * scale);
 }
 
-template <bool column, bool first = false>
+// Same sequence as Blackhole recip_tile's _calculate_reciprocal_fast_24b_5c_.
+sfpi_inline vFloat reciprocal(vFloat x) {
+    vFloat y = approx_recip(x);
+    vFloat e = 1.0f - x * y;
+    vFloat t = e * e + e;
+    vFloat correction = sfpi::min(t * e + e, vFloat(1.0f));
+    return unpack(correction * y + y);
+}
+
+template <bool column>
 sfpi_inline void normalize(vFloat eps) {
     constexpr int stride = column ? 4 : 1;
 #pragma GCC unroll 4
@@ -64,44 +74,19 @@ sfpi_inline void normalize(vFloat eps) {
         const int base = 32 + (column ? i : i * 4);
         vFloat a = dst_reg[base], b = dst_reg[base + stride];
         vFloat c = dst_reg[base + 2 * stride], d = dst_reg[base + 3 * stride];
-        vFloat sum = ((a + b) + c) + d;
-        if constexpr (!first) {
-            sum = sum + eps;
-        }
-        vFloat scale = reciprocal(sum);
-        if constexpr (first) {
-            dst_reg[base] = a * scale + eps;
-            dst_reg[base + stride] = b * scale + eps;
-            dst_reg[base + 2 * stride] = c * scale + eps;
-            dst_reg[base + 3 * stride] = d * scale + eps;
-        } else {
-            dst_reg[base] = a * scale;
-            dst_reg[base + stride] = b * scale;
-            dst_reg[base + 2 * stride] = c * scale;
-            dst_reg[base + 3 * stride] = d * scale;
-        }
+        vFloat scale = reciprocal(unpack(((a + b) + c) + d) + eps);
+        dst_reg[base] = product(a, scale);
+        dst_reg[base + stride] = product(b, scale);
+        dst_reg[base + 2 * stride] = product(c, scale);
+        dst_reg[base + 3 * stride] = product(d, scale);
     }
 }
 
 void sinkhorn() {
     constexpr uint32_t iterations = get_compile_time_arg_val(0);
     const vFloat eps = ckernel::sfpu::Converter::as_float(get_compile_time_arg_val(1));
-#pragma GCC unroll 4
-    for (int i = 0; i < 4; ++i) {
-        const int row = 32 + 4 * i;
-        vFloat mx = dst_reg[row];
-#pragma GCC unroll 3
-        for (int j = 1; j < 4; ++j) {
-            mx = sfpi::max(mx, vFloat(dst_reg[row + j]));
-        }
-#pragma GCC unroll 4
-        for (int j = 0; j < 4; ++j) {
-            vFloat delta = dst_reg[row + j] - mx;
-            dst_reg[row + j] = ckernel::sfpu::_sfpu_exp_fp32_accurate_<false>(delta);
-        }
-    }
-    normalize<false, true>(eps);  // softmax + eps
-    normalize<true>(eps);
+    // The first iteration, including capped exp and epsilon after the first
+    // row normalization, already ran through the original tile operations.
 #pragma GCC unroll 1
     for (uint32_t i = 1; i < iterations; ++i) {
         normalize<false>(eps);

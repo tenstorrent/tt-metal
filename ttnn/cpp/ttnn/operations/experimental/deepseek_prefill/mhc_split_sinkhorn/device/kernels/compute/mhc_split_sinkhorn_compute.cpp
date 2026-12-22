@@ -162,9 +162,9 @@ FORCE_INLINE void normalize(uint32_t m_in, uint32_t k_tile, bool use_eps, uint32
 }
 
 #ifdef MHC_SINKHORN_4X4
-FORCE_INLINE void normalize_comb() {
-    CircularBuffer logits(CB_MA), comb(CB_COMB);
-    logits.wait_front(1);
+FORCE_INLINE void iterate_comb() {
+    CircularBuffer matrix(CB_MA), comb(CB_COMB);
+    matrix.wait_front(1);
     comb.reserve_back(1);
     reconfig_data_format_srca(CB_MA);
     copy_init(CB_MA);
@@ -179,7 +179,7 @@ FORCE_INLINE void normalize_comb() {
     pack_tile(0, CB_COMB);
     tile_regs_release();
     comb.push_back(1);
-    logits.pop_front(1);
+    matrix.pop_front(1);
 }
 #endif
 
@@ -200,13 +200,13 @@ void kernel_main() {
         // ---- comb = Sinkhorn(exp(mixes @ SEL_comb + base_comb)) ----
         mm(CB_MIXES, SEL_COMB, CB_TMP);
         add_bias(CB_TMP, BASE_COMB, CB_MA);
-#ifdef MHC_SINKHORN_4X4
-        normalize_comb();
-#else
         unary(CB_MA, OP_EXP, 0, CB_MB);                   // m = exp(logits)  -> MB
         normalize(CB_MB, RB, false, 0, CB_MA);            // row softmax (no eps) -> MA
         unary(CB_MA, OP_ADD_EPS, eps_bits, CB_MB);        // m = softmax + eps -> MB
         normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // first column norm -> MA
+#ifdef MHC_SINKHORN_4X4
+        iterate_comb();
+#else
         for (uint32_t i = 1; i < iters; ++i) {
             normalize(CB_MA, RB, true, eps_bits, CB_MB);      // row -> MB
             normalize(CB_MB, CB_COL, true, eps_bits, CB_MA);  // col -> MA
