@@ -137,7 +137,9 @@ def test_declared_transform_from_declarations(expect_error):
         declared_transform((1, 1, 64, 32), TP4, fused=qkv(32, 16))
     # fully_shard cuts a weight into contiguous pieces: FSDP alone on the fused rows leaves them canonical.
     fsdp4_rows = world([Placement.replicate(), Placement.shard(2)], (1, 4))
-    assert isinstance(declared_transform((1, 1, 64, 32), fsdp4_rows, fused=qkv(32, 16, 16), fsdp_axis=1), Identity)
+    assert isinstance(
+        declared_transform((1, 1, 64, 32), fsdp4_rows, fused=qkv(32, 16, 16), split=(1, 1, 1, 1)), Identity
+    )
     assert declared_transform((1, 1, 64, 32), fsdp4_rows, fused=qkv(32, 16, 16)) == fused_segments(
         2, (32, 16, 16), 4
     ), "the same label's split on a tensor-parallel axis interleaves the segments"

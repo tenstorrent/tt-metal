@@ -182,16 +182,14 @@ def is_fused_name(key: str) -> bool:
     return bool(_FUSION_HINT.search(_module_name(key)))
 
 
-def _lint_fusion(key: str, label: Label, declaration: dict, tensor: Any = None) -> None:
+def _lint_fusion(key: str, split: tuple[int, ...], declaration: dict) -> None:
     """A TP-sharded weight that looks fused by name but declares no segments loads silently wrong across TP sizes.
 
-    Only axes other than the parameter's own FSDP axis count: FSDP splits rows that are already in canonical order,
-    so an FSDP-only model's fused-looking weights are fine."""
+    ``split`` is the weight's TP split (``tp_split``), which leaves out its FSDP axis: FSDP splits rows that are
+    already in canonical order, so an FSDP-only model's fused-looking weights are fine."""
     if "fused" in declaration:
         return
-    fsdp_axis = fsdp_axis_of(tensor)
-    axes = [a for a in label.shard_axes(2) if a != fsdp_axis]
-    shards = int(np.prod([label.dist_shape[a] for a in axes])) if axes else 1
+    shards = split[2]
     if shards <= 1:
         return
     if is_fused_name(key):
@@ -223,16 +221,16 @@ def collect_model(model) -> list[LiveTensor]:
         local_shape = tuple(int(n) for n in value.shape)
         declaration = declarations.get(id(tensor), {})
         fused = fused_declaration(declaration["fused"], len(local_shape), key) if "fused" in declaration else None
-        fsdp_axis = fsdp_axis_of(tensor)
+        split = tp_split(label, fsdp_axis_of(tensor), len(local_shape))
         transform = declared_transform(
             global_shape(label, local_shape),
             label,
             fused=fused,
             logical_extent=declaration.get("logical_extent"),
             key=key,
-            fsdp_axis=fsdp_axis,
+            split=split,
         )
-        _lint_fusion(key, label, declaration, tensor)
+        _lint_fusion(key, split, declaration)
         live_keys = tuple(sorted({key, *(f"{MODEL_PREFIX}{n}" for n in names.get(id(tensor), []))}))
         info = TensorInfo(
             key,
@@ -243,7 +241,7 @@ def collect_model(model) -> list[LiveTensor]:
             local_shape,
             transform,
             live_keys,
-            tp_split=tp_split(label, fsdp_axis, len(local_shape)),
+            tp_split=split,
             fused=fused,
         )
         fused_name = is_fused_name(key)

@@ -30,7 +30,6 @@ from typing import ClassVar, Sequence, Union
 
 from ._boxes import Box
 from ._errors import LayoutError
-from ._topology import tp_split
 
 # (box in the coordinate system the call started from, box in the one it maps to); both have the same sizes.
 Piece = tuple[Box, Box]
@@ -357,7 +356,7 @@ def declared_transform(
     fused: FusedSegments | None = None,
     logical_extent: tuple[int, int] | None = None,
     key: str = "",
-    fsdp_axis: int | None = None,
+    split: Sequence[int] | None = None,
 ) -> Transform:
     """The transform for a tensor from its declarations and its sharding.
 
@@ -365,9 +364,10 @@ def declared_transform(
     rows)`` from a padded vocab weight, a negative dim counting from the end, as in numpy. ``label`` is the live
     tensor's topology label (``_topology.Label``), whose shards of the fused dim give the interleave. The declarations
     are checked against ``global_shape`` and the label: a mismatch is a ``LayoutError`` naming ``key``, never a silent
-    identity. ``fsdp_axis`` is the distribution axis FSDP shards the tensor over, if any: ``fully_shard`` cuts the
-    weight it is given into contiguous pieces, so its split of a fused dim leaves the segments in canonical order (the
-    identity), where a tensor-parallel split interleaves them.
+    identity. ``split`` is the tensor's TP split per dim (``_topology.tp_split``), the label's shard counts without the
+    FSDP axis: ``fully_shard`` cuts the weight it is given into contiguous pieces, so its split of a fused dim leaves
+    the segments in canonical order (the identity), where a tensor-parallel split interleaves them. Without
+    ``split`` every axis sharding the fused dim counts.
 
     Two combinations are refused rather than given a transform:
 
@@ -414,7 +414,7 @@ def declared_transform(
                 f"{list(axes)}); the fused row order is defined only when the tensor-parallel axis alone shards it. "
                 f"Shard this weight with FSDP along another dim (fully_shard's default picks one)"
             )
-        shards = tp_split(label, fsdp_axis, len(global_shape))[dim]
+        shards = split[dim] if split is not None else label.shard_count(dim)
         try:
             sizes = check_fused_segments(sizes, int(global_shape[dim]), shards)
             return fused_segments(dim, sizes, shards)

@@ -118,24 +118,17 @@ def test_param_groups_whose_members_cannot_be_compared_warn():
     assert "group 0: the checkpoint records no member list" in messages[1]
 
 
-class _Tensor:
-    def __init__(self, fsdp_axis=None):
-        if fsdp_axis is not None:
-            self._fsdp_managed = True
-            self._fsdp_axis = fsdp_axis
-
-
 def test_fused_name_lint_ignores_fsdp_rows_and_warns_for_tp_rows():
     key = "model/Llama/blocks/0/attention/qkv_linear/weight"
     fsdp_rows = _label([Placement.shard(2), Placement.replicate()], (4, 1))  # FSDP axis 0 on dim 2, tp 1
     tp_rows = _label([Placement.replicate(), Placement.shard(2)], (1, 4))
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
-        _lint_fusion(key, fsdp_rows, {}, _Tensor(fsdp_axis=0))
+        _lint_fusion(key, tp_split(fsdp_rows, 0, 4), {})
         assert not caught, "FSDP splits rows that are already canonical"
-        _lint_fusion(key, tp_rows, {}, _Tensor())
+        _lint_fusion(key, tp_split(tp_rows, None, 4), {})
         assert len(caught) == 1 and "declares no fused_segments" in str(caught[0].message)
-        _lint_fusion(key, tp_rows, {"fused": (2, (("q", 64), ("k", 32), ("v", 32)))}, _Tensor())
+        _lint_fusion(key, tp_split(tp_rows, None, 4), {"fused": (2, (("q", 64), ("k", 32), ("v", 32)))})
         assert len(caught) == 1, "a declared fused weight is fine"
 
 
@@ -146,7 +139,7 @@ def test_fused_name_lint_matches_whole_name_parts():
     for name in fused + head_major:
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
-            _lint_fusion(f"model/Root/blocks/0/attention/{name}/weight", tp_rows, {}, _Tensor())
+            _lint_fusion(f"model/Root/blocks/0/attention/{name}/weight", tp_split(tp_rows, None, 4), {})
         assert len(caught) == (name in fused), name
 
 
