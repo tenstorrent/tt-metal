@@ -33,13 +33,13 @@ source python_env/bin/activate
 ### 2. Install Server Dependencies
 
 ```bash
-pip3 install fastapi uvicorn python-multipart
+uv pip install fastapi uvicorn python-multipart
 ```
 
 ### 3. Install Client Dependencies
 
 ```bash
-pip3 install streamlit streamlit-webrtc opencv-python requests av
+uv pip install streamlit streamlit-webrtc opencv-python requests av
 ```
 
 ## Running the Demo
