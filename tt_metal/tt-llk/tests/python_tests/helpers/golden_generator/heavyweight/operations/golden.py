@@ -155,6 +155,22 @@ def _joined(regs: Registers, sources: Tuple[Slot, ...]) -> bytes:
     return b"".join(bytes(regs[slot]) for slot in sources)
 
 
+def _gathered(regs: Registers, slots: Tuple[Slot, ...]) -> torch.Tensor:
+    """The tensors in `slots`, end to end, one tile after another."""
+    if len(slots) == 1:
+        return regs[slots[0]]
+    return torch.cat([regs[slot].reshape(-1) for slot in slots])
+
+
+def _scatter(regs: Registers, slots: Tuple[Slot, ...], values: torch.Tensor) -> None:
+    """`values` back into `slots`, an equal share each."""
+    if len(slots) == 1:
+        regs[slots[0]] = values
+        return
+    for slot, tile in zip(slots, values.reshape(len(slots), -1)):
+        regs[slot] = tile
+
+
 def _slot_names(slots: Tuple[Slot, ...]) -> str:
     """A step label: the slot, or the first and last of several."""
     if len(slots) == 1:
@@ -255,6 +271,28 @@ class Golden:
         return layout
 
     @staticmethod
+    def tile_groups(cfg: OpConfig, independent: bool = True) -> List[Tuple[int, ...]]:
+        """The output tiles a chain runs a step on at once.
+
+        Every tile together when `independent` says each tile runs the same
+        steps on its own data, as one step on all of them costs about what one
+        tile does. A tile at a time otherwise, and whenever the packer works
+        across tiles: an L1 accumulation adds onto each tile's own L1, and an
+        edge mask built from a bare list of row selectors reads it from the
+        first tile's row on.
+        """
+        tiles = tuple(range(cfg.output_tiles))
+        mask = cfg.pack.edge_mask
+        per_tile_mask = (
+            mask is not None
+            and not isinstance(mask.select, int)
+            and mask.select_period is None
+        )
+        if independent and cfg.pack.l1_acc == L1Accumulation.No and not per_tile_mask:
+            return [tiles]
+        return [(tile,) for tile in tiles]
+
+    @staticmethod
     def source(operand: int, tile: int = 0) -> In:
         """Register holding one tile of one operand's L1 buffer."""
         return In(operand, tile)
@@ -319,11 +357,13 @@ class Golden:
         self,
         cfg: OpConfig,
         register: Reg,
-        source: Slot,
+        source: Union[Slot, Sequence[Slot]],
         into: Slot,
         src_format: Optional[DataFormat],
     ) -> Step:
-        """One Dest-feedback step, Dest -> `register`."""
+        """One Dest-feedback step, Dest -> `register`. Several `source` tiles
+        land in the register end to end."""
+        sources = _as_slots(source)
         fmt = src_format or self._default_src_format(cfg, 0)
         convert = {
             Reg.SRC_A: self.blocks.dest_to_srcA,
@@ -332,10 +372,13 @@ class Golden:
 
         def run(regs: Registers) -> None:
             # Branches on the Dest format. The src format only decides the rebias.
-            regs[into] = convert(regs[source], cfg.dest_format, fmt)
+            regs[into] = convert(_gathered(regs, sources), cfg.dest_format, fmt)
 
         return Step(
-            f"dest_to_{register}({source})", run, reads=(source,), writes=(into,)
+            f"dest_to_{register}({_slot_names(sources)})",
+            run,
+            reads=sources,
+            writes=(into,),
         )
 
     def l1_to_srcA(
@@ -424,7 +467,7 @@ class Golden:
     def dest_to_srcA(
         self,
         cfg: OpConfig,
-        source: Slot = Dest(),
+        source: Union[Slot, Sequence[Slot]] = Dest(),
         into: Slot = Reg.SRC_A,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
@@ -434,7 +477,7 @@ class Golden:
     def dest_to_srcB(
         self,
         cfg: OpConfig,
-        source: Slot = Dest(),
+        source: Union[Slot, Sequence[Slot]] = Dest(),
         into: Slot = Reg.SRC_B,
         src_format: Optional[DataFormat] = None,
     ) -> Step:
@@ -509,9 +552,13 @@ class Golden:
         return Step(f"srcs_to_l1({into})", run, reads=(source,), writes=(into,))
 
     def broadcast(
-        self, cfg: OpConfig, slot: Slot, broadcast_type: BroadcastType
+        self,
+        cfg: OpConfig,
+        slot: Union[Slot, Sequence[Slot]],
+        broadcast_type: BroadcastType,
     ) -> Step:
-        """Replicate `slot` in place, as the FPU reads it broadcast.
+        """Replicate `slot` in place, as the FPU reads it broadcast. Each of
+        several slots holds one tile.
 
         This stands for MOVB2D or an ELW* reading SrcB with its broadcast on,
         and for the MOVD2B and MOVB2D pair that broadcasts a tile already in
@@ -519,13 +566,19 @@ class Golden:
         only which datum lands where.
         """
 
+        slots = _as_slots(slot)
+
         def run(regs: Registers) -> None:
-            regs[slot] = self.blocks.fpu_broadcast(
-                regs[slot], broadcast_type, cfg.geometry
+            _scatter(
+                regs,
+                slots,
+                self.blocks.fpu_broadcast(
+                    _gathered(regs, slots), broadcast_type, cfg.geometry
+                ),
             )
 
-        name = f"bcast_{broadcast_type.value.lower()}({slot})"
-        return Step(name, run, reads=(slot,), writes=(slot,))
+        name = f"bcast_{broadcast_type.value.lower()}({_slot_names(slots)})"
+        return Step(name, run, reads=slots, writes=slots)
 
     def src_to_dest(
         self,
@@ -533,7 +586,7 @@ class Golden:
         fn: Callable[[Registers], torch.Tensor],
         *,
         reads: Sequence[Slot] = (Reg.SRC_A,),
-        into: Slot = Dest(),
+        into: Union[Slot, Sequence[Slot]] = Dest(),
         accumulate: bool = False,
         mov: bool = False,
         name: Optional[str] = None,
@@ -542,26 +595,29 @@ class Golden:
 
         `name` labels the step in a trace. With `accumulate` the result adds
         onto Dest, rounding to Dest precision. `mov` marks the write as a MOV,
-        which truncates on an architecture whose FPU says so.
+        which truncates on an architecture whose FPU says so. Several `into`
+        tiles take `fn`'s result an equal share each, in order.
         """
-
+        intos = _as_slots(into)
         # Accumulating reads Dest, so declare it for dry_run.
         declared_reads = tuple(reads)
-        if accumulate and into not in declared_reads:
-            declared_reads += (into,)
+        if accumulate:
+            declared_reads += tuple(s for s in intos if s not in declared_reads)
 
         def run(regs: Registers) -> None:
             # Subscript, so accumulating before any write raises.
-            current = regs[into] if accumulate else None
-            regs[into] = self.blocks.src_to_dest(
-                fn(regs), cfg.dest_format, current, mov=mov
+            current = _gathered(regs, intos) if accumulate else None
+            _scatter(
+                regs,
+                intos,
+                self.blocks.src_to_dest(fn(regs), cfg.dest_format, current, mov=mov),
             )
 
         if name is None:
             name = f"{self.op_name}+=" if accumulate else self.op_name
         elif accumulate:
             name = f"{name}+="
-        return Step(name, run, reads=declared_reads, writes=(into,))
+        return Step(name, run, reads=declared_reads, writes=intos)
 
     # ------------------------------------------------------------------
     # Running

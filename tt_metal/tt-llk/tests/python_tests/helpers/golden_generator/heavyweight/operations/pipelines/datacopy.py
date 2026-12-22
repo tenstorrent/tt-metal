@@ -4,7 +4,7 @@
 """Datacopy."""
 
 from dataclasses import replace
-from typing import TYPE_CHECKING, Optional, Sequence
+from typing import TYPE_CHECKING, List, Optional, Sequence
 
 import torch
 from helpers.data_format_inference import unpacks_to_dest
@@ -138,20 +138,28 @@ class DataCopyGolden(Golden):
                 if broadcast:
                     chain.then(self.broadcast(cfg, register, self.broadcast_type))
         per_tile = datums_per_tile(cfg.geometry.num_faces, cfg.geometry.face_r_dim)
-        for tile in tiles:
+        # A tilize or an untilize moves rows that span tiles, so those run a
+        # tile at a time between the whole-operand unpack and pack.
+        independent = not tilize and self.untilize_ct_dim is None
+        for group in self.tile_groups(cfg, independent):
+            dests = [Dest(tile) for tile in group]
             if direct and not tilize:
-                chain.then(self.l1_to_dest(cfg, source=In(0, tile), into=Dest(tile)))
+                chain.then(
+                    self.l1_to_dest(
+                        cfg, source=[In(0, tile) for tile in group], into=dests
+                    )
+                )
             if direct and broadcast:
                 # MOVD2B then MOVB2D with the broadcast on. A 32-bit datum moves
                 # as its two halves, so every width comes back whole.
-                chain.then(self.broadcast(cfg, Dest(tile), self.broadcast_type))
+                chain.then(self.broadcast(cfg, dests, self.broadcast_type))
             for operand in copies:
                 accumulate = operand > 0 and bool(self.acc_to_dest)
                 if not tilize:
                     chain.then(
                         unpack(
                             cfg,
-                            source=In(operand, tile),
+                            source=[In(operand, tile) for tile in group],
                             into=register,
                             index=operand,
                             transpose=self.transpose,
@@ -166,17 +174,21 @@ class DataCopyGolden(Golden):
                 chain.then(
                     self.src_to_dest(
                         cfg,
-                        self._src_tile(register, tile * per_tile, per_tile, tilize),
+                        self._src_tile(register, group[0] * per_tile, per_tile, tilize),
                         reads=(register,),
-                        into=Dest(tile),
+                        into=dests,
                         accumulate=accumulate,
                         mov=not accumulate,
                     )
                 )
             if self.transpose_dest_faces is not None:
-                self._transpose_dest(chain, cfg, tile)
+                self._transpose_dest(chain, cfg, dests)
             if self.untilize_ct_dim is None:
-                chain.then(self.dest_to_l1(cfg, into=Out(tile), source=Dest(tile)))
+                chain.then(
+                    self.dest_to_l1(
+                        cfg, into=[Out(tile) for tile in group], source=dests
+                    )
+                )
         if self.untilize_ct_dim is not None:
             # An untilize writes whole rows, which span tiles, so the pack
             # takes every tile in one step.
@@ -189,8 +201,8 @@ class DataCopyGolden(Golden):
             )
         return chain
 
-    def _transpose_dest(self, chain: Chain, cfg: OpConfig, tile: int) -> None:
-        """The kernel's transpose_dest on one tile.
+    def _transpose_dest(self, chain: Chain, cfg: OpConfig, dests: List[Dest]) -> None:
+        """The kernel's transpose_dest on each of the tiles `dests`.
 
         MOVD2B with TRANSPOSE_ON reads each face into SrcB transposed, and
         MOVB2D writes it back, to the opposite face when faces swap. A 32-bit
@@ -204,25 +216,27 @@ class DataCopyGolden(Golden):
                 f"num_faces={geometry.num_faces}, face_r_dim={geometry.face_r_dim}"
             )
         swap = self.transpose_dest_faces == Transpose.Yes
-        name = f"transpose_dest({Dest(tile)})"
+        name = "transpose_dest(" + ",".join(str(dest) for dest in dests) + ")"
         if cfg.dest_format in DEST_32_BIT_FORMATS:
             chain.then(
                 self.src_to_dest(
                     cfg,
-                    lambda regs: _transposed(regs[Dest(tile)], swap),
-                    reads=(Dest(tile),),
-                    into=Dest(tile),
+                    lambda regs: _transposed(
+                        torch.cat([regs[dest].reshape(-1) for dest in dests]), swap
+                    ),
+                    reads=tuple(dests),
+                    into=dests,
                     name=name,
                 )
             )
             return
-        chain.then(self.dest_to_srcB(cfg, source=Dest(tile)))
+        chain.then(self.dest_to_srcB(cfg, source=dests))
         chain.then(
             self.src_to_dest(
                 cfg,
                 lambda regs: _transposed(regs[Reg.SRC_B], swap),
                 reads=(Reg.SRC_B,),
-                into=Dest(tile),
+                into=dests,
                 mov=True,
                 name=name,
             )
@@ -242,9 +256,9 @@ class DataCopyGolden(Golden):
 
 
 def _transposed(values: torch.Tensor, swap_faces: bool) -> torch.Tensor:
-    """Transpose each 16x16 face of a 32x32 tile, and swap faces 1 and 2 when
-    `swap_faces`, which together transpose the whole tile."""
-    faces = values.reshape(MAX_NUM_FACES, MAX_FACE_R_DIM, FACE_C_DIM)
+    """Transpose each 16x16 face of every 32x32 tile in `values`, and swap
+    faces 1 and 2 when `swap_faces`, which together transpose each tile."""
+    faces = values.reshape(-1, MAX_NUM_FACES, MAX_FACE_R_DIM, FACE_C_DIM)
     if swap_faces:
-        faces = faces[[0, 2, 1, 3]]
+        faces = faces[:, [0, 2, 1, 3]]
     return faces.transpose(-1, -2).reshape(values.shape)

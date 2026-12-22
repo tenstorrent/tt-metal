@@ -49,6 +49,7 @@ from helpers.golden_generator.heavyweight.operations import (
     Extremum,
     Fill,
     FoldLayout,
+    Golden,
     In,
     Lerp,
     Lrelu,
@@ -475,6 +476,75 @@ def test_get_golden_refuses_anything_but_a_spec(not_a_spec):
 
 # ---------------------------------------------------------------------------
 # Building a chain versus running one
+
+
+@pytest.mark.parametrize(
+    "spec, operands, dest_acc, depth",
+    [
+        (DataCopySpec(DataCopyType.A2D), 1, False, 1),
+        (
+            DataCopySpec(DataCopyType.B2D, transpose_dest_faces=Transpose.Yes),
+            1,
+            False,
+            1,
+        ),
+        (DataCopySpec(DataCopyType.A2D, transpose_dest_faces=Transpose.No), 1, True, 1),
+        (DataCopySpec(DataCopyType.A2D, broadcast=BroadcastType.Column), 1, False, 1),
+        (
+            EltwiseBinarySpec(MathOperation.Elwmul, MathFidelity.HiFi4),
+            2,
+            True,
+            2,
+        ),
+        (
+            EltwiseBinarySpec(
+                MathOperation.Elwadd, MathFidelity.LoFi, BroadcastType.Row
+            ),
+            2,
+            False,
+            1,
+        ),
+    ],
+    ids=[
+        "datacopy",
+        "transpose_dest",
+        "transpose_dest_32bit",
+        "bcast",
+        "fold",
+        "eltwise_bcast",
+    ],
+)
+def test_running_every_tile_at_once_matches_a_tile_at_a_time(
+    monkeypatch, spec, operands, dest_acc, depth
+):
+    """Output tiles are independent, so one step on all of them gives what a
+    step per tile does."""
+    generator = torch.Generator().manual_seed(29)
+    stimuli = [
+        (torch.rand(6 * MAX_TILE_ELEMENTS, generator=generator) * 8 - 4).to(
+            torch.bfloat16
+        )
+        for _ in range(operands)
+    ]
+
+    def run():
+        return get_golden(spec, QUASAR).run(
+            stimuli,
+            DataFormat.Float16_b,
+            DataFormat.Float16_b,
+            dest_acc=dest_acc,
+            layout=FoldLayout(depth),
+        )
+
+    batched = run()
+    monkeypatch.setattr(
+        Golden,
+        "tile_groups",
+        staticmethod(
+            lambda cfg, independent=True: [(t,) for t in range(cfg.output_tiles)]
+        ),
+    )
+    assert torch.equal(batched, run())
 
 
 def _int8_config(golden, layout=None):
