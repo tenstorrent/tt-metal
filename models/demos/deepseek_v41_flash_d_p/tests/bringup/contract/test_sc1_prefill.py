@@ -373,6 +373,74 @@ def _continuous(mesh, runtime, kv, layers, payloads, mode, warmup):
             ttnn.deallocate(tensor)
 
 
+def _sparse_points(mesh, runtime, kv, ids):
+    """PL.10 serving timing protocol on a separate slot. Incomplete history precludes checking outputs."""
+    import ttnn
+    from models.demos.common.bringup.testing.profile import cache_entries
+
+    runtime.set_layer_completion_sink(None)
+    model, chunk = runtime.model, R.CHUNK
+    saved = model.state
+
+    def make(start):
+        return C.payload_tensor(mesh, R.server_payload(ids[start : start + chunk], start, start + chunk))
+
+    def go(inp, start):
+        try:
+            runtime.prefill_chunk(
+                inp, kv, slot_id=1, actual_start=start, actual_end=start + chunk, global_write_start=None
+            )
+        finally:
+            model.state = saved
+
+    def run(p):
+        begin = perf_counter_ns()
+        prev = make(p - chunk)
+        try:
+            go(prev, p - chunk)
+            model.sync()
+        finally:
+            ttnn.deallocate(prev)
+        stage = perf_counter_ns()
+        inputs = [make(p + j * chunk) for j in range(3)]
+        returned = []
+        try:
+            model.sync()
+            submit = perf_counter_ns()
+            for j, inp in enumerate(inputs):
+                go(inp, p + j * chunk)
+                returned.append(perf_counter_ns())
+            model.sync()
+            end = perf_counter_ns()
+        finally:
+            for inp in inputs:
+                ttnn.deallocate(inp)
+        return dict(
+            start=p,
+            count=3,
+            predecessor_ns=stage - begin,
+            staging_ns=submit - stage,
+            submit_ns=submit,
+            return_ns=returned,
+            end_ns=end,
+            ms_per_chunk=round((end - submit) / 3e6, 1),
+        )
+
+    points = {}
+    for p in (51200, 131072, 139264, 262144, 524288, 786432, 1024000):
+        warm = [run(p) for _ in range(2)]
+        before = cache_entries(mesh)
+        samples = [run(p) for _ in range(10)]
+        after = cache_entries(mesh)
+        wall = sorted(s["ms_per_chunk"] for s in samples)[5]
+        new = after - before if None not in (before, after) else None
+        points[p] = dict(
+            warmup=warm, samples=samples, cache_entries=[before, after], new_programs=new, upper_middle_ms=wall
+        )
+        print(f"[SC1] G sparse p={p} {wall} ms/chunk, new programs={new}", flush=True)
+    return dict(phase="sparse_spots", slot=1, group=3, sink=False, prestaged=True, points=points)
+
+
 @pytest.mark.skipif("DS41_PROBE_RAW" not in os.environ, reason="Dedicated eager SC1 benchmark")
 @mesh_parametrize
 def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
@@ -392,8 +460,8 @@ def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
     count, warmup = 204, 10
     capacity = count * R.CHUNK
     assert capacity == 1044480 and capacity % 2048 == 0
-    modes = os.getenv("DS41_SYNC_MODES", "ABCDEF")
-    assert modes and modes == "".join(m for m in "ABCDEF" if m in modes)
+    modes = os.getenv("DS41_SYNC_MODES", "ABCDEFG")
+    assert modes and modes == "".join(m for m in "ABCDEFG" if m in modes)
     wiki = load(blob)["token_ids"][:capacity].numpy()
     agentic, provenance = _agentic_ids()
     for ids in (wiki, agentic):
@@ -424,7 +492,14 @@ def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
         partial.replace(destination)
 
     reader = None
+    mismatches = {}
     for mode in modes:
+        if mode == "G":
+            raw["variants"][mode] = dict(
+                source=provenance["source"], **_sparse_points(mesh_device, runtime, kv, agentic)
+            )
+            save()
+            continue
         ids = agentic if mode == "E" else wiki
         payloads = [R.server_payload(ids[a : a + R.CHUNK], a, a + R.CHUNK) for a in range(0, capacity, R.CHUNK)]
         result = _continuous(mesh_device, runtime, kv, layers, payloads, mode, warmup)
@@ -443,4 +518,6 @@ def test_sc1_host_probes(mesh_device, monkeypatch, tmp_path):
             baseline = raw["variants"]["A"]["records"]
             different = [k for k in records if records[k] != baseline[k]]
             print(f"[SC1] {mode} changed {len(different)}/28 sampled records vs A", flush=True)
-            assert bool(different) == (mode == "E"), different
+            if bool(different) != (mode == "E"):
+                mismatches[mode] = different
+    assert not mismatches, mismatches
