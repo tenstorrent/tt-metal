@@ -139,10 +139,10 @@ namespace split_rt_arg {
 enum : uint32_t { TOK_START = 0, TOK_COUNT, HEAD_C0, TAIL_C1, PREV_NOC_X, PREV_NOC_Y, STAGE_CORE_INDEX, END };
 }
 
-// KV staging (scaled FP8 KV). Most picks of a call repeat: a GLM-5.3 layer reads 160 x 2048 picks per chip from
-// 10K-110K distinct rows. Before attention the op copies the hottest blocks of the picks' logical rows into
-// the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so the output
-// does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
+// KV staging (scaled FP8 or two-source BF16 history). Most picks of a call repeat: a GLM-5.3 layer reads 160 x 2048
+// picks per chip from 10K-110K distinct rows. Before attention the op copies the hottest blocks of the picks' logical
+// rows into the free L1 of its cores and gathers the picks inside them from there; the rest still come from DRAM, so
+// the output does not depend on the staging. Knobs: sparse_sdpa_tuning.hpp.
 //   1. Every SAMPLER_STRIDE-th reader posts the blocks of SAMPLES picks of its first token to core 0 (COUNT_SEM).
 //   2. Core 0 picks the blocks (BlockPlan) and multicasts the staged block list with its length + 1 on the stage_mcast
 //      flag (kernel_lib mcast). Each RISC maps logical block -> staged block in its own memory (KvStage::table).
