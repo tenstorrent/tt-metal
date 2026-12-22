@@ -27,6 +27,11 @@ inline tt::tt_metal::CoreRangeSet codec_worker_grid() {
         {relay::kOriginX + relay::kWidth - 1, relay::kOriginY + relay::kHeight - 1});
 }
 
+inline tt::tt_metal::CoreRangeSet port_candidate_grid(tt::tt_metal::CoreCoord grid) {
+    const tt::tt_metal::CoreRangeSet all_cores(tt::tt_metal::CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
+    return all_cores.subtract(codec_worker_grid());
+}
+
 // CB indices of the port cores (the manifest is listed first so it sits at the program's CB base: the same address on
 // every port core of every chip).
 inline constexpr uint32_t CB_ROWS = 0, CB_META = 1, CB_PLAN = 2, CB_STAGE = 3, CB_MANIFEST = 5;

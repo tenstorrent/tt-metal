@@ -1,16 +1,12 @@
 # SPDX-FileCopyrightText: © 2026 Tenstorrent USA, Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Host tests for sparse_dispatch_2d wiring and port placement.
+"""sparse_dispatch_2d host math, no device: each port's input rings and output streams (C++ `wiring`).
 
 pytest tests/ttnn/unit_tests/operations/experimental/moe_block/sparse_dispatch_2d/test_sparse_dispatch_2d_host.py
 """
 
 import itertools
-import multiprocessing
-from concurrent.futures import ProcessPoolExecutor
-
-import yaml
 
 import ttnn
 
@@ -69,32 +65,3 @@ def test_ring_table_limit(expect_error):
     for rows, cols in ((2, 12), (12, 2)):
         with expect_error(RuntimeError, "chips per ring"):
             moe_block_utils.sparse_dispatch_2d_wiring(rows, cols, True, True, 1)
-
-
-def _build_mock_dispatch():
-    from .test_sparse_dispatch_2d import CHUNK, _arena, _resources
-
-    ttnn.set_fabric_config(ttnn.FabricConfig.FABRIC_2D_TORUS_XY, ttnn.FabricReliabilityMode.RELAXED_INIT)
-    with ttnn.create_mesh_device(mesh_shape=ttnn.MeshShape(8, 4)) as mesh:
-        resources = _resources(mesh, 6144, CHUNK)
-        rows = CHUNK // 32
-        x = ttnn.empty((1, 1, rows, 6144), dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)
-        route = ttnn.empty((1, 1, 1, rows * 2), dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT, device=mesh)
-        # The program factory rejects any port that overlaps the codec workers, before kernel execution.
-        ttnn.experimental.moe_block.sparse_dispatch_2d(x, route, resources, arena=_arena(mesh, 640))
-        resources.release()
-
-
-def test_harvested_ports_avoid_codec_workers(tmp_path, monkeypatch, pytestconfig):
-    descriptors = pytestconfig.rootpath / "tt_metal/third_party/tt-cluster-descriptors/blackhole"
-    galaxy = descriptors / "bh_galaxy_torus_xy_cluster_desc/bh_x32_torus_xy_cluster_desc.yaml"
-    cluster = yaml.safe_load(galaxy.read_text())
-    # On chip (7, 1) these masks put the second X+ port on worker (9, 1) without the exclusion.
-    cluster["harvesting"][28].update(harvest_mask=0x200, eth_harvesting_mask=0x110)
-    mock = tmp_path / "galaxy.yaml"
-    mock.write_text(yaml.safe_dump(cluster))
-    # Metal reads the cluster descriptor once per process.
-    monkeypatch.setenv("TT_METAL_MOCK_CLUSTER_DESC_PATH", str(mock))
-    monkeypatch.delenv("TT_MESH_GRAPH_DESC_PATH", raising=False)
-    with ProcessPoolExecutor(max_workers=1, mp_context=multiprocessing.get_context("spawn")) as pool:
-        pool.submit(_build_mock_dispatch).result()

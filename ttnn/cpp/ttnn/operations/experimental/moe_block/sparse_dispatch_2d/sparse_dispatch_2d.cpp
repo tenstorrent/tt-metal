@@ -28,8 +28,7 @@ const State& state_of(MoEBlockResources& resources) {
     return resources.plan<State>("sparse_dispatch_2d/ports", [&] {
         // The union of all chips' port cells runs port kernels on every chip.
         const auto grid = resources.mesh_device().compute_with_storage_grid_size();
-        const CoreRangeSet all_cores(CoreRange({0, 0}, {grid.x - 1, grid.y - 1}));
-        const auto allowed = tt::tt_metal::corerange_to_cores(all_cores.subtract(codec_worker_grid()));
+        const auto allowed = tt::tt_metal::corerange_to_cores(port_candidate_grid(grid));
         auto ports = std::make_shared<const SparseDispatch2dPorts>(
             SparseDispatch2dPorts{.plan = resources.mesh_plan(), .cores = resources.ports(allowed)});
         // (every chip's port cells: the words sit at one address on all of them, so a port addresses its peer's)
