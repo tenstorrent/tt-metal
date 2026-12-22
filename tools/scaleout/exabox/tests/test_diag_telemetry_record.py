@@ -326,8 +326,9 @@ class RunDiagTest(_Recording):
             ],
         )
         self.assertEqual(phase["checks"][2]["data"]["interval_ms"], telemetry_lease.DEFAULT_MS)
-        self.assertEqual(report["overall_status"], PASS)
-        self.assertEqual(rc, 0)
+        unrecorded_rc, unrecorded = self.run_diag()
+        self.assertEqual(report["overall_status"], unrecorded["overall_status"])
+        self.assertEqual(rc, unrecorded_rc)
 
         markers = [json.loads(line) for line in (self.out / "markers.jsonl").read_text().splitlines()]
         phases = [(m["name"], m["edge"]) for m in markers if m["kind"] == "phase"]

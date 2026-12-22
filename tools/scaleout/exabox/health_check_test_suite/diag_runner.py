@@ -1015,6 +1015,7 @@ def run_diag(
     _finish(report, captures_phase, t0, summary=True)
     # A PSU that lost AC during the run gates: the run's loads ran on a short feed.
     psu_phase = Phase(name="psu_ac")
+    t0 = _begin("psu_ac")
     _guarded(
         psu_phase,
         PSU_AC_LOST,
@@ -1022,7 +1023,7 @@ def run_diag(
         lambda: check_psu_ac(psu_phase, sel_power(sel_read.result()), sel_power_lines(dry_run)),
     )
     _guarded(psu_phase, SEL_THERMAL, SKIP, lambda: check_sel_thermal(psu_phase, started, dry_run, sel_read.result()))
-    _finish(report, psu_phase, time.time(), summary=True)
+    _finish(report, psu_phase, t0, summary=True)
 
     # Phase 8: the sys-triage bundle, when the host has the package. After the
     # QSFP tests for the same reason they follow triage: it opens every chip
