@@ -270,22 +270,27 @@ ttnn::device_operation::ProgramArtifacts GroupNormProgramFactory::create_program
         alias_group({"rm_stage_in", "rm_stage_out"});
     }
 
-    if (plan.out_l1) {
-        // Now that the L1 output exists, hold the static buffers to the real lowest live L1 buffer. An alias group
-        // is one allocation, and a shard-backed buffer is the tensor's own.
-        const uint64_t live_budget = planner::l1_cb_budget(device, nullptr);
-        uint64_t static_bytes = 0;
-        std::set<std::string> counted;
-        for (const auto& dfb : spec.dataflow_buffers) {
-            if (dfb.borrowed_from.has_value() || counted.contains(dfb.unique_id.get())) {
-                continue;
-            }
-            counted.insert(dfb.unique_id.get());
-            for (const auto& other : dfb.advanced_options.alias_with) {
-                counted.insert(other.get());
-            }
-            static_bytes += static_cast<uint64_t>(dfb.entry_size) * dfb.num_entries;
+    // An alias group is one allocation, and a shard-backed buffer is the tensor's own.
+    uint64_t static_bytes = 0;
+    std::set<std::string> counted;
+    for (const auto& dfb : spec.dataflow_buffers) {
+        if (dfb.borrowed_from.has_value() || counted.contains(dfb.unique_id.get())) {
+            continue;
         }
+        counted.insert(dfb.unique_id.get());
+        for (const auto& other : dfb.advanced_options.alias_with) {
+            counted.insert(other.get());
+        }
+        static_bytes += static_cast<uint64_t>(dfb.entry_size) * dfb.num_entries;
+    }
+    TT_FATAL(
+        static_bytes == plan.footprint,
+        "group_norm: static DFB total ({} B) does not match planner footprint ({} B)",
+        static_bytes,
+        plan.footprint);
+    if (plan.out_l1) {
+        // Now that the L1 output exists, hold the static buffers to the real lowest live L1 buffer.
+        const uint64_t live_budget = planner::l1_cb_budget(device, nullptr);
         if (static_bytes > live_budget) {
             throw PlanNotImplemented(fmt::format(
                 "group_norm: the static CBs ({} B) exceed the L1 left below the L1 interleaved output "

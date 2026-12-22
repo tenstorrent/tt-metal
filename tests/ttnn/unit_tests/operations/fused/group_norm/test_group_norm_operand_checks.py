@@ -130,11 +130,13 @@ def test_sharded_rm_affine_split_over_shards_refused(device, expect_error, affin
         ttnn.group_norm(tt_x, G, epsilon=EPS, inplace=False, **{affine: tt_affine})
 
 
-def test_sharded_rm_affine_in_one_shard(device):
+@pytest.mark.parametrize("C", [64, 48], ids=["c64_aligned", "c48_unaligned_96B"])
+def test_sharded_rm_affine_in_one_shard(device, C):
     torch.manual_seed(0)
-    x = (3 * torch.randn(SHAPE) + 5).to(torch.bfloat16)
-    w = (torch.rand(SHAPE[-1]) + 0.5).to(torch.bfloat16)
-    b = torch.randn(SHAPE[-1]).to(torch.bfloat16)
+    shape = (1, 1, 64, C)
+    x = (3 * torch.randn(shape) + 5).to(torch.bfloat16)
+    w = (torch.rand(C) + 0.5).to(torch.bfloat16)
+    b = torch.randn(C).to(torch.bfloat16)
     tt_x = ttnn.from_torch(x, dtype=BF16, layout=TILE, device=device)
 
     out = ttnn.group_norm(
@@ -147,4 +149,4 @@ def test_sharded_rm_affine_in_one_shard(device):
     )
 
     expected = torch_group_norm(x, G, gamma=w, beta=b, eps=EPS)
-    check_output(out, expected, shape=list(SHAPE), dtype=BF16, expected_layout=TILE, tolerance=TOLERANCES[BF16])
+    check_output(out, expected, shape=list(shape), dtype=BF16, expected_layout=TILE, tolerance=TOLERANCES[BF16])

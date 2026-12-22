@@ -559,7 +559,7 @@ void kernel_main() {
                 }
             } else {
                 const uint32_t lo = (xs * AFF_ELEM) & ~(ALIGN - 1);
-                const uint32_t len = ((xs + vc) * AFF_ELEM - lo + ALIGN - 1) & ~(ALIGN - 1);
+                const uint32_t len = (xs + vc) * AFF_ELEM - lo;
                 if constexpr (!GAMMA_ONE) {
                     noc.async_read(
                         gamma_acc, CoreLocalMem<uint32_t>(staging), len, {.page_id = 0, .offset_bytes = lo}, {});
