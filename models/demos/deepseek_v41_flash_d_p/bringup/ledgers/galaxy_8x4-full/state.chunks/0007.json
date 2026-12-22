@@ -1,4 +1,90 @@
 {
+ "HR.1": {
+  "agent": {
+   "defs": {
+    "models/demos/common/bringup/agents/bringup-engineer.md": {
+     "blob": "d1c542c477ef07a93fa29d59fb5e95118de926bc",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/brief.md": {
+     "blob": "a72ff1beb2fa0ffd78ba8438f67599c498d8554b",
+     "dirty": false
+    },
+    "models/demos/common/bringup/briefs/roles.yaml": {
+     "blob": "88294930a4c9b185d33b2985676c534e16c49d6a",
+     "dirty": false
+    }
+   },
+   "model": "claude-opus-5-5",
+   "session_id": "6c641ce6-6104-40ba-8e27-b564200cc032"
+  },
+  "attempt": 1,
+  "attempts": 1,
+  "duration_s": 1885.0,
+  "history": [
+   {
+    "reused": [
+     "HR.1#test_determinism"
+    ],
+    "s": 1105.5,
+    "status": "FAIL",
+    "t": "2026-12-22T18:42:22"
+   },
+   {
+    "status": "ABORTED",
+    "t": "2026-12-22T18:43:22",
+    "why": "HR.1 failed only on test_packed_fast_tier's 330 s serving budget: the timer included this batch process's 40-layer model load (253 s, the test was the first unit of the batch); serving work was ~118 s, every accuracy / isolation check in it passed (0 mismatches, 0 builds). Not a model or test-code problem: the overseer reorders the gate so the load happens before this test and continues the gate. Do nothing."
+   },
+   {
+    "attempt": 1,
+    "from": "RUNNING",
+    "role": "fix",
+    "status": "RESUMED",
+    "t": "2026-12-22T18:44:12"
+   },
+   {
+    "reused": [
+     "HR.1#test_determinism",
+     "HR.1#test_chunk8192_reference"
+    ],
+    "s": 1885.0,
+    "status": "PASS",
+    "t": "2026-12-22T19:16:05"
+   }
+  ],
+  "last_run": "2026-12-22T19:15:56",
+  "log": "/scratch/dnijemcevic/bringup/deepseek_v41_flash_d_p/runs/galaxy_8x4-full/run1/logs/HR.1.log",
+  "rc": 0,
+  "reason": [],
+  "role": "fix",
+  "stamp": {
+   "reused": [
+    "HR.1#test_determinism",
+    "HR.1#test_chunk8192_reference"
+   ],
+   "units": {
+    "HR.1#test_chunk8192_reference": "4b2345f6c2712094",
+    "HR.1#test_determinism": "739184e627c11e5d",
+    "HR.1#test_long_golden_l02": "5084580e1105b131",
+    "HR.1#test_long_paths_consistency": "4dba487a65641c0d",
+    "HR.1#test_long_paths_forced_reference": "9c3540177f0f1372",
+    "HR.1#test_packed_deep_sweep": "5e12f07da569dd7d",
+    "HR.1#test_packed_fast_tier": "6e41b97fd271ae43"
+   }
+  },
+  "started": "2026-12-22T18:44:30",
+  "status": "PASS",
+  "units": {
+   "HR.1#test_chunk8192_reference": "PASS",
+   "HR.1#test_determinism": "PASS",
+   "HR.1#test_long_golden_l02": "PASS",
+   "HR.1#test_long_paths_consistency": "PASS",
+   "HR.1#test_long_paths_forced_reference": "PASS",
+   "HR.1#test_packed_deep_sweep": "PASS",
+   "HR.1#test_packed_fast_tier": "PASS"
+  },
+  "waiting": null
+ },
  "KC.2": {
   "agent": {
    "defs": {
