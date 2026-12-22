@@ -481,7 +481,7 @@ def test_inplace_left_out_sharded_rm_in_place_no_warning(device, capfd):
     assert out.memory_config() == mem
 
 
-# --- restored helpers ---------------------------------------------------------------------------------------------
+# --- deprecated helpers -------------------------------------------------------------------------------------------
 
 
 @pytest.fixture
@@ -628,3 +628,45 @@ def test_golden_takes_num_groups_positionally():
     torch.manual_seed(0)
     x = torch.randn(1, 1, 64, 64)
     assert torch.equal(golden(x, 4, epsilon=EPS), golden(x, num_groups=4, epsilon=EPS))
+
+
+def test_golden_affine_and_return_mean_rstd(device):
+    """Golden handles plain weights, deprecated padded packed weights, return_mean_rstd, and fallback postprocessing."""
+    golden = ttnn.get_golden_function(ttnn.group_norm)
+    fallback = ttnn.get_fallback_function(ttnn.group_norm)
+    torch.manual_seed(0)
+    # C = 640 over 8 channel cores -> 80 channels/core, padded to 96 -> K = 24 rows (768 > 640 elements).
+    N, HW, C, G = 2, 64, 640, 32
+    x = torch.randn(N, 1, HW, C)
+    w = torch.randn(1, 1, 1, C)
+    b = torch.randn(1, 1, 1, C)
+    plain = golden(x, G, epsilon=EPS, weight=w, bias=b)
+
+    packed_w = ttnn.create_group_norm_weight_bias_rm(w.reshape(-1), C, 8)
+    packed_b = ttnn.create_group_norm_weight_bias_rm(b.reshape(-1), C, 8)
+    mem = shard_config(
+        (32, 80),
+        (8, 4),
+        ttnn.TensorMemoryLayout.BLOCK_SHARDED,
+        layout=RM,
+        dtype=BF16,
+        device=device,
+    )
+    unpacked = golden(x, G, epsilon=EPS, weight=packed_w, bias=packed_b, memory_config=mem)
+    assert torch.equal(unpacked, plain)
+
+    out, mean, rstd = golden(x, G, epsilon=EPS, weight=w, bias=b, return_mean_rstd=True)
+    assert torch.equal(out, plain)
+    assert tuple(mean.shape) == (1, 1, N, G)
+    assert tuple(rstd.shape) == (1, 1, N, G)
+
+    tt_x = create_ttnn_input_tensor(x.bfloat16(), device, dtype=BF16, layout=TILE)
+    fb_single = fallback(tt_x, G, epsilon=EPS)
+    assert isinstance(fb_single, ttnn.Tensor)
+    assert tuple(fb_single.shape) == (N, 1, HW, C)
+    fb_list = fallback(tt_x, G, epsilon=EPS, return_mean_rstd=True)
+    assert isinstance(fb_list, list) and len(fb_list) == 3
+    assert all(isinstance(t, ttnn.Tensor) for t in fb_list)
+    assert tuple(fb_list[0].shape) == (N, 1, HW, C)
+    assert tuple(fb_list[1].shape) == (1, 1, N, G)
+    assert tuple(fb_list[2].shape) == (1, 1, N, G)

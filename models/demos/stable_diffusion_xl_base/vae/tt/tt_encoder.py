@@ -149,7 +149,6 @@ class TtEncoder(LightweightModule):
             epsilon=self.norm_eps,
             memory_config=hidden_states.memory_config(),
             inplace=self.groupnorm_config["inplace"],
-            compute_kernel_config=self.groupnorm_config.get("compute_kernel_config"),
         )
         if self.conv_out_slice_config != ttnn.Conv2dL1FullSliceConfig:
             hidden_states = ttnn.to_memory_config(hidden_states, ttnn.DRAM_MEMORY_CONFIG)

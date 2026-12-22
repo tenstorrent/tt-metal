@@ -5,7 +5,7 @@
 // Smoke tests for the ttnn normalization op family: one test per program
 // factory, for every op under ttnn/cpp/ttnn/operations/normalization/
 // (softmax, layernorm, rmsnorm, their distributed pre/post all-gather stages,
-// batch_norm), plus tests for the front-end code paths that pick
+// groupnorm, batch_norm), plus tests for the front-end code paths that pick
 // between factories. Known-broken factories are kept as DISABLED_ repros or
 // excluded with an issue reference in the section comments: distributed
 // pre-all-gather Welford (#51231, hang class), batch_norm one-sided running
@@ -907,7 +907,8 @@ TEST_F(NormalizationSmoke, DistributedLayerNormPostWelford2DGridRejected) {
 // GROUPNORM cells
 // Op under test: ttnn::group_norm (groupnorm/groupnorm.hpp)
 //   Tensor group_norm(input, num_groups, epsilon, input_mask, weight, bias, memory_config, ...)
-// in the native op's positions; input_mask and the other deprecated arguments are ignored.
+// in the native op's positions; deprecated mask/tuning arguments are ignored, dtype is checked, and output_layout
+// converts the result.
 // Input is (N, 1, HW, C) channels-last; weight / bias are (1, 1, 1, C).
 // ---------------------------------------------------------------------------
 
