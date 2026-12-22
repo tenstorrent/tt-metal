@@ -2,10 +2,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-// NOTE: A Metal 2.0 fork of this kernel lives beside it, as
-// welford_writer_unary_gn_rm_gb_metal2.cpp. Ops ported to Metal 2.0 bind the fork; this file serves
-// the consumers still on the legacy API. Until the last of them migrates and
-// this file is retired, changes here likely belong in the fork too.
+// Retained for experimental/ccl/dit_fused_distributed_groupnorm; not used by ttnn::group_norm.
 
 #include <cstdint>
 #include "api/tile_constants.h"
@@ -18,9 +15,6 @@
 #include "api/core_local_mem.h"
 #include "api/dataflow/endpoints.h"
 #include "api/tensor/noc_traits.h"
-#if defined(MASK_SYNTHESIZE)
-#include "ttnn/cpp/ttnn/operations/normalization/groupnorm/device/kernels/dataflow/groupnorm_mask_synthesize.hpp"
-#endif
 
 // Queue the DRAM read of a gamma/beta row (TILE_WIDTH datums) into face 0; byte offsets scale with
 // datum size (2B bf16 / 4B fp32). Full row goes to face 0 (Blackhole DRAM reads need 64B granularity).
@@ -82,9 +76,7 @@ void kernel_main() {
     constexpr auto out_args = TensorAccessorArgs<0>();
     constexpr auto gamma_args = TensorAccessorArgs<decltype(out_args)::next_compile_time_args_offset()>();
     constexpr auto beta_args = TensorAccessorArgs<decltype(gamma_args)::next_compile_time_args_offset()>();
-#if !defined(MASK_SYNTHESIZE)
     constexpr auto input_mask_args = TensorAccessorArgs<decltype(beta_args)::next_compile_time_args_offset()>();
-#endif
 
     constexpr uint32_t tile_width = get_named_compile_time_arg_val("TILE_WIDTH");
 
@@ -96,15 +88,11 @@ void kernel_main() {
     const uint32_t out_addr = get_arg_val<uint32_t>(1);
     const uint32_t gamma_addr = get_arg_val<uint32_t>(2);
     const uint32_t beta_addr = get_arg_val<uint32_t>(3);
-#if !defined(MASK_SYNTHESIZE)
     const uint32_t input_mask_addr = get_arg_val<uint32_t>(4);
-#endif
     const uint32_t out_start_id = get_arg_val<uint32_t>(5);
     const uint32_t gamma_tile_start_id = get_arg_val<uint32_t>(6);
     const uint32_t beta_tile_start_id = get_arg_val<uint32_t>(7);
-#if !defined(MASK_SYNTHESIZE)
     const uint32_t input_mask_tile_start_id = get_arg_val<uint32_t>(8);
-#endif
     const uint32_t num_channels_tiles = get_arg_val<uint32_t>(9);
 
     constexpr uint32_t dfb_eps_id = tt::CBIndex::c_3;
@@ -130,17 +118,7 @@ void kernel_main() {
     constexpr uint32_t single_tile_size_bytes = get_tile_size(dfb_out_id);
     constexpr uint32_t input_mask_single_tile_size_bytes = get_tile_size(dfb_input_mask_id);
 
-#if !defined(MASK_SYNTHESIZE)
     const auto mask = TensorAccessor(input_mask_args, input_mask_addr);
-#endif
-
-#if defined(MASK_SYNTHESIZE)
-    // Full group size, distinct from num_cols_per_group above, which is that value
-    // mod tile width. The row_offset recurrence mirrors groupnorm_input_mask.cpp:60-72.
-    constexpr uint32_t num_channels_per_group = get_named_compile_time_arg_val("num_channels_per_group");
-    constexpr uint32_t MASK_TILE_W = tt::constants::TILE_WIDTH;
-    constexpr uint32_t MASK_GROUP_SIZE_MOD_TILE_W = num_channels_per_group % MASK_TILE_W;
-#endif
 
     constexpr uint32_t out_block_h_normal = block_h / num_out_blocks;
     uint32_t num_out_blocks_padded = num_out_blocks;
@@ -158,28 +136,8 @@ void kernel_main() {
 
     dfb_input_mask.reserve_back(block_w * num_groups_per_core);
     uint32_t l1_write_addr_input_mask = dfb_input_mask.get_write_ptr();
-#if defined(MASK_SYNTHESIZE)
-    // start_stride for the first group on this core is 0. Subsequent groups
-    // advance row_offset by group_size_mod_tile_w with wrapping.
-    uint32_t mask_row_offset = 0;
-#else
     uint32_t input_mask_tile_id = input_mask_tile_start_id;
-#endif
     for (uint32_t i = 0; i < num_groups_per_core; ++i) {
-#if defined(MASK_SYNTHESIZE)
-        tt::tt_metal::groupnorm::synthesize_group_mask_tiles_bf16(
-            l1_write_addr_input_mask,
-            mask_row_offset,
-            num_channels_per_group,
-            block_w,
-            input_mask_single_tile_size_bytes,
-            MASK_TILE_W,
-            tt::tt_metal::groupnorm::BF16_ONE,
-            tt::tt_metal::groupnorm::BF16_ZERO);
-        mask_row_offset =
-            tt::tt_metal::groupnorm::advance_row_offset(mask_row_offset, MASK_GROUP_SIZE_MOD_TILE_W, MASK_TILE_W);
-        l1_write_addr_input_mask += block_w * input_mask_single_tile_size_bytes;
-#else
         for (uint32_t j = 0; j < block_w; ++j) {
             noc.async_read(
                 mask,
@@ -191,7 +149,6 @@ void kernel_main() {
             noc.async_read_barrier();
             l1_write_addr_input_mask += input_mask_single_tile_size_bytes;
         }
-#endif  // MASK_SYNTHESIZE
     }
     dfb_input_mask.push_back(block_w * num_groups_per_core);
 
