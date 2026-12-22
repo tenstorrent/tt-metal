@@ -29,7 +29,8 @@ class RolloutBatchSource(ABC):
     """Yields scored rollout batches to the trainer and receives its weight updates."""
 
     @abstractmethod
-    def __iter__(self) -> Iterator[ScoredRolloutBatch]: ...
+    def __iter__(self) -> Iterator[ScoredRolloutBatch]:
+        ...
 
     @abstractmethod
     def update_weights(self, model: Any, step: int) -> float:
@@ -237,7 +238,7 @@ def build_rollout_batch_source(
     match config.rollout_backend:
         case "ttml_in_process_sync":
             return InProcessRolloutBatchSource(sampler=sampler, **common)
-        case "ttt_remote_sync":
+        case "ttt_remote_sync" | "http_remote_sync":
             from .remote_rollout.sync_remote_rollout_batch_source import SyncRemoteRolloutBatchSource
 
             return SyncRemoteRolloutBatchSource(client=client, weight_sync_every=config.weight_sync_every, **common)
@@ -253,44 +254,28 @@ def build_rollout_batch_source(
                 weight_sync_every=config.weight_sync_every,
                 max_staleness=config.max_staleness,
             )
-        case "dgen_sync":
-            from .dgen.dgen_rollout_batch_source import DGenRolloutBatchSource
+        case "http_remote_async":
+            from .remote_rollout.async_http_rollout_client import AsyncHttpRolloutClient
+            from .remote_rollout.async_remote_rollout_batch_source import AsyncRemoteRolloutBatchSource
 
-            dg = config.dgen_rollout
-            return DGenRolloutBatchSource(
-                worker_url=dg.worker_url,
-                control_url=dg.control_url,
-                agent_orchestrator_url=dg.agent_orchestrator_url,
-                env_id=dg.env_id,
-                max_turns=dg.max_turns,
-                frontend_kind=dg.frontend_kind,
-                frontend_model=dg.frontend_model,
-                weight_sender=client,
-                temperature=config.temperature,
-                top_k=config.top_k,
-                top_p=config.top_p,
-                weight_sync_every=config.weight_sync_every,
-                **common,
+            async_client = AsyncHttpRolloutClient(
+                http_client=client,
+                prompts=prompts,
+                extra_columns=extra_columns,
+                batch_prompts=batch_prompts,
+                tokenizer=tokenizer,
+                reward_funcs=reward_funcs,
+                num_generations=config.num_generations,
+                max_completion_length=config.max_completion_length,
+                rollout_queue_capacity=config.rollout_queue_capacity,
             )
-        case "dgen_async":
-            from .dgen.dgen_async_rollout_batch_source import DGenAsyncRolloutBatchSource
-
-            dg = config.dgen_rollout
-            return DGenAsyncRolloutBatchSource(
-                worker_url=dg.worker_url,
-                control_url=dg.control_url,
-                agent_orchestrator_url=dg.agent_orchestrator_url,
-                env_id=dg.env_id,
-                max_turns=dg.max_turns,
-                frontend_kind=dg.frontend_kind,
-                frontend_model=dg.frontend_model,
-                weight_sender=client,
-                temperature=config.temperature,
-                top_k=config.top_k,
-                top_p=config.top_p,
+            return AsyncRemoteRolloutBatchSource(
+                client=async_client,
+                num_batches=len(prompts) // batch_prompts,
+                batch_prompts=batch_prompts,
+                num_generations=config.num_generations,
+                max_completion_length=config.max_completion_length,
                 weight_sync_every=config.weight_sync_every,
                 max_staleness=config.max_staleness,
-                rollout_queue_capacity=config.rollout_queue_capacity,
-                **common,
             )
     raise ValueError(f"unsupported rollout_backend {config.rollout_backend!r}")

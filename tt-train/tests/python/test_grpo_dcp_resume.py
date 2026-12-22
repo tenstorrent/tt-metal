@@ -42,9 +42,9 @@ from ttml.trainers.grpo_trainer import (
     save_dcp_checkpoint,
 )
 from ttml.trainers.grpo_trainer.dcp_io import DCP_STATE_SUBDIR, _TrainableDcpModelView
-from ttml.trainers.grpo_trainer.dgen.dgen_async_rollout_batch_source import DGenAsyncRolloutBatchSource
-from ttml.trainers.grpo_trainer.dgen.dgen_rollout_batch_source import DGenRolloutBatchSource
+from ttml.trainers.grpo_trainer.remote_rollout.async_http_rollout_client import AsyncHttpRolloutClient
 from ttml.trainers.grpo_trainer.remote_rollout.async_remote_rollout_batch_source import AsyncRemoteRolloutBatchSource
+from ttml.trainers.grpo_trainer.remote_rollout.http_rollout_client import HttpRolloutClient
 from ttml.trainers.grpo_trainer.remote_rollout.sync_remote_rollout_batch_source import SyncRemoteRolloutBatchSource
 from ttml.trainers.grpo_trainer.rollout_batch_source import InProcessRolloutBatchSource
 
@@ -107,7 +107,7 @@ def _const_reward(completions: List[str], **_kw: Any) -> List[float]:
 # ---------------------------------------------------------------------------
 
 
-def test_grpo_config_checkpoint_format_and_resume_validation():
+def test_grpo_config_checkpoint_format_and_resume_validation(expect_error):
     cfg = _cfg()
     assert cfg.checkpoint_format == "dcp"
     assert cfg.resume_from_checkpoint is None
@@ -116,15 +116,15 @@ def test_grpo_config_checkpoint_format_and_resume_validation():
     assert _cfg(resume_from_checkpoint="latest").resume_from_checkpoint == "latest"
     assert _cfg(resume_from_checkpoint="/tmp/ckpt").resume_from_checkpoint == "/tmp/ckpt"
 
-    with pytest.raises(ValueError, match="checkpoint_format"):
+    with expect_error(ValueError, "checkpoint_format"):
         _cfg(checkpoint_format="pickle")
-    with pytest.raises(TypeError, match="resume_from_checkpoint"):
+    with expect_error(TypeError, "resume_from_checkpoint"):
         _cfg(resume_from_checkpoint=123)  # type: ignore[arg-type]
-    with pytest.raises(ValueError, match="resume_from_checkpoint"):
+    with expect_error(ValueError, "resume_from_checkpoint"):
         _cfg(resume_from_checkpoint="   ")
 
 
-def test_rollout_batch_source_state_dict_round_trip():
+def test_rollout_batch_source_state_dict_round_trip(expect_error):
     prompts = [[1, 2], [3, 4], [5, 6], [7, 8]]
     extra = {"tag": ["a", "b", "c", "d"]}
     tok = _DummyTokenizer()
@@ -162,7 +162,7 @@ def test_rollout_batch_source_state_dict_round_trip():
     rest = [b.rollout.prompts[0] for b in resumed]
     assert rest == [[5, 6], [7, 8]]
 
-    with pytest.raises(ValueError, match="out of range"):
+    with expect_error(ValueError, "out of range"):
         resumed.set_state_dict({"next_batch_idx": 99})
 
     # 2. SyncRemoteRolloutBatchSource resets _pushed_version on resume so fresh worker receives weights
@@ -224,10 +224,15 @@ def test_rollout_batch_source_state_dict_round_trip():
     assert async_resumed._step == 2
     assert async_resumed._pushed_version is None
 
-    # 4. DGenRolloutBatchSource
-    dgen_src = DGenRolloutBatchSource(
+    # 4. SyncRemoteRolloutBatchSource with HttpRolloutClient
+    http_client = HttpRolloutClient(
         worker_url="http://127.0.0.1:9999",
         weight_sender=SimpleNamespace(),
+        num_generations=2,
+        max_completion_length=4,
+    )
+    http_sync_src = SyncRemoteRolloutBatchSource(
+        client=http_client,
         prompts=prompts,
         extra_columns=extra,
         batch_prompts=1,
@@ -235,14 +240,18 @@ def test_rollout_batch_source_state_dict_round_trip():
         reward_funcs=[_const_reward],
         num_generations=2,
         max_completion_length=4,
+        weight_sync_every=1,
     )
-    dgen_src._next_batch_idx = 2
-    dgen_src._weight_version = 2
-    dgen_src._pushed_once = True
-    dg_state = dgen_src.get_state_dict()
-    dgen_resumed = DGenRolloutBatchSource(
-        worker_url="http://127.0.0.1:9999",
-        weight_sender=SimpleNamespace(),
+    http_sync_src._next_batch_idx = 2
+    http_sync_src._pushed_version = 2
+    hs_state = http_sync_src.get_state_dict()
+    http_sync_resumed = SyncRemoteRolloutBatchSource(
+        client=HttpRolloutClient(
+            worker_url="http://127.0.0.1:9999",
+            weight_sender=SimpleNamespace(),
+            num_generations=2,
+            max_completion_length=4,
+        ),
         prompts=prompts,
         extra_columns=extra,
         batch_prompts=1,
@@ -250,16 +259,15 @@ def test_rollout_batch_source_state_dict_round_trip():
         reward_funcs=[_const_reward],
         num_generations=2,
         max_completion_length=4,
+        weight_sync_every=1,
     )
-    dgen_resumed.set_state_dict(dg_state)
-    assert dgen_resumed._next_batch_idx == 2
-    assert dgen_resumed._weight_version == 2
-    assert dgen_resumed._pushed_once is False
+    http_sync_resumed.set_state_dict(hs_state)
+    assert http_sync_resumed._next_batch_idx == 2
+    assert http_sync_resumed._pushed_version is None
 
-    # 5. DGenAsyncRolloutBatchSource
-    dgen_async = DGenAsyncRolloutBatchSource(
-        worker_url="http://127.0.0.1:9999",
-        weight_sender=SimpleNamespace(),
+    # 5. AsyncRemoteRolloutBatchSource with AsyncHttpRolloutClient
+    async_http_cli = AsyncHttpRolloutClient(
+        http_client=http_client,
         prompts=prompts,
         extra_columns=extra,
         batch_prompts=1,
@@ -267,16 +275,24 @@ def test_rollout_batch_source_state_dict_round_trip():
         reward_funcs=[_const_reward],
         num_generations=2,
         max_completion_length=4,
+    )
+    http_async = AsyncRemoteRolloutBatchSource(
+        client=async_http_cli,
+        num_batches=4,
+        batch_prompts=1,
+        num_generations=2,
+        max_completion_length=4,
+        weight_sync_every=1,
         max_staleness=1,
     )
-    dgen_async._batches_left = 2
-    dgen_async._prompt_cursor = 2
-    dgen_async._step = 2
-    dgen_async._pushed_version = 2
-    dga_state = dgen_async.get_state_dict()
-    dgen_async_resumed = DGenAsyncRolloutBatchSource(
-        worker_url="http://127.0.0.1:9999",
-        weight_sender=SimpleNamespace(),
+    http_async._batches_left = 2
+    async_http_cli._prompt_cursor = 2
+    async_http_cli._initial_pushed = True
+    http_async._step = 2
+    http_async._pushed_version = 2
+    ha_state = http_async.get_state_dict()
+    async_http_cli_resumed = AsyncHttpRolloutClient(
+        http_client=http_client,
         prompts=prompts,
         extra_columns=extra,
         batch_prompts=1,
@@ -284,16 +300,25 @@ def test_rollout_batch_source_state_dict_round_trip():
         reward_funcs=[_const_reward],
         num_generations=2,
         max_completion_length=4,
+    )
+    http_async_resumed = AsyncRemoteRolloutBatchSource(
+        client=async_http_cli_resumed,
+        num_batches=4,
+        batch_prompts=1,
+        num_generations=2,
+        max_completion_length=4,
+        weight_sync_every=1,
         max_staleness=1,
     )
-    dgen_async_resumed.set_state_dict(dga_state)
-    assert dgen_async_resumed._batches_left == 2
-    assert dgen_async_resumed._prompt_cursor == 2
-    assert dgen_async_resumed._step == 2
-    assert dgen_async_resumed._pushed_version is None
+    http_async_resumed.set_state_dict(ha_state)
+    assert http_async_resumed._batches_left == 2
+    assert async_http_cli_resumed._prompt_cursor == 2
+    assert async_http_cli_resumed._initial_pushed is False
+    assert http_async_resumed._step == 2
+    assert http_async_resumed._pushed_version is None
 
 
-def test_resolve_dcp_ranks_andy_67866_mpi_integration():
+def test_resolve_dcp_ranks_andy_67866_mpi_integration(expect_error):
     def fn_without_ranks(path, *, model=None):
         pass
 
@@ -309,7 +334,7 @@ def test_resolve_dcp_ranks_andy_67866_mpi_integration():
         remote_rollout=RemoteRolloutConfig(mesh_shape=[1, 1], max_batch_size=4, max_seq_len=64),
     )
     assert resolve_dcp_ranks(mpi_cfg, fn_with_ranks) == [0]
-    with pytest.raises(RuntimeError, match="#67866"):
+    with expect_error(RuntimeError, "#67866"):
         resolve_dcp_ranks(mpi_cfg, fn_without_ranks)
 
 

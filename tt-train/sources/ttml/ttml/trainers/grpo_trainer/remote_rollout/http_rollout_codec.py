@@ -1,0 +1,253 @@
+# SPDX-FileCopyrightText: © 2026 Tenstorrent AI ULC
+#
+# SPDX-License-Identifier: Apache-2.0
+
+"""Serving-stack-agnostic HTTP generation codec for remote GRPO rollouts.
+
+Translates token-ID prompts and sampling parameters into HTTP request/response
+payloads for supported inference frontends without coupling the rollout client
+to a single serving stack:
+
+* ``"sglang"`` — ``POST /generate`` returning ``output_ids`` and
+  ``meta_info.{output_token_logprobs, weight_version}``.
+* ``"openai"`` — OpenAI-compatible ``POST /v1/completions`` accepting integer
+  token-ID prompts (``prompt: list[int]``) and returning token IDs, per-token
+  logprobs, and ``weight_version``.
+* ``"auto"`` — Infers ``"openai"`` when ``worker_url`` ends with
+  ``/v1/completions`` or ``/v1``, otherwise ``"sglang"``.
+"""
+
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Sequence, Tuple
+
+from .http_client import http_json
+
+VALID_PROTOCOLS = ("auto", "sglang", "openai", "dynamo")
+
+
+def resolve_protocol(worker_url: str, protocol: str = "auto") -> str:
+    """Resolve ``protocol`` to ``"sglang"`` or ``"openai"`` (``"dynamo"`` aliases ``"openai"``)."""
+    kind = str(protocol).lower().strip()
+    if kind not in VALID_PROTOCOLS:
+        raise ValueError(f"Unsupported protocol={protocol!r}; expected one of {VALID_PROTOCOLS}")
+    if kind == "dynamo":
+        return "openai"
+    if kind != "auto":
+        return kind
+    trimmed = worker_url.rstrip("/")
+    if trimmed.endswith("/v1/completions") or trimmed.endswith("/v1"):
+        return "openai"
+    return "sglang"
+
+
+def build_generate_request(
+    worker_url: str,
+    input_ids: Sequence[int],
+    sampling_params: Dict[str, Any],
+    *,
+    protocol: str = "auto",
+    model_name: Optional[str] = None,
+) -> Tuple[str, Dict[str, Any], str]:
+    """Build ``(url, json_payload, resolved_protocol)`` for a single-sequence request."""
+    resolved = resolve_protocol(worker_url, protocol)
+    base = worker_url.rstrip("/")
+
+    if resolved == "sglang":
+        url = base if base.endswith("/generate") else f"{base}/generate"
+        payload = {
+            "input_ids": [int(t) for t in input_ids],
+            "sampling_params": dict(sampling_params),
+            "return_logprob": True,
+            "stream": False,
+        }
+        return url, payload, resolved
+
+    # OpenAI-compatible `/v1/completions` with integer token-ID prompts avoids retokenization drift.
+    if base.endswith("/v1/completions"):
+        url = base
+    elif base.endswith("/v1"):
+        url = f"{base}/completions"
+    else:
+        url = f"{base}/v1/completions"
+
+    max_tokens = int(sampling_params.get("max_new_tokens", sampling_params.get("max_tokens", 128)))
+    payload = {
+        "model": model_name or "policy",
+        "prompt": [int(t) for t in input_ids],
+        "max_tokens": max_tokens,
+        "temperature": float(sampling_params.get("temperature", 1.0)),
+        "top_p": float(sampling_params.get("top_p", 1.0)),
+        "n": int(sampling_params.get("n", 1)),
+        "logprobs": 1,
+        "stream": False,
+        "return_tokens_as_token_ids": True,
+        "nvext": {
+            "return_tokens_as_token_ids": True,
+            "return_weight_version": True,
+            "extra_fields": ["engine_data"],
+        },
+    }
+    if "top_k" in sampling_params and sampling_params["top_k"] is not None:
+        payload["top_k"] = int(sampling_params["top_k"])
+    if sampling_params.get("stop"):
+        payload["stop"] = list(sampling_params["stop"])
+    if sampling_params.get("stop_token_ids"):
+        payload["stop_token_ids"] = [int(t) for t in sampling_params["stop_token_ids"]]
+    return url, payload, resolved
+
+
+def _parse_int_not_bool(value: Any, *, field_name: str) -> int:
+    if isinstance(value, bool) or value is None:
+        raise RuntimeError(f"Expected integer for {field_name}, got {value!r}")
+    try:
+        return int(value)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError(f"Expected integer for {field_name}, got {value!r}") from exc
+
+
+def _parse_token_id_entry(tok: Any) -> int:
+    if isinstance(tok, bool):
+        raise RuntimeError(f"Cannot parse bool as token id: {tok!r}")
+    if isinstance(tok, int):
+        return tok
+    if isinstance(tok, str):
+        s = tok.strip()
+        if s.startswith("token_id:"):
+            return int(s.split(":", 1)[1])
+        return int(s)
+    raise RuntimeError(f"Cannot parse integer token id from completion response entry: {tok!r}")
+
+
+def parse_generate_response(
+    resp: Dict[str, Any],
+    *,
+    protocol: str = "sglang",
+) -> Tuple[List[int], List[float], int]:
+    """Parse an HTTP completion response into ``(output_ids, logprobs, weight_version)``.
+
+    Strictly validates required fields, token-ID alignment when logprob tuples
+    carry token IDs, and non-null ``weight_version``.
+    """
+    if not isinstance(resp, dict):
+        raise RuntimeError(f"Expected JSON object response, got {type(resp).__name__}")
+
+    if protocol == "sglang":
+        if "output_ids" not in resp or not isinstance(resp["output_ids"], list):
+            raise RuntimeError(f"/generate response missing list field 'output_ids': {resp!r}")
+        output_ids = [_parse_int_not_bool(t, field_name="output_ids[]") for t in resp["output_ids"]]
+
+        meta = resp.get("meta_info")
+        if meta is None:
+            meta = {}
+        if not isinstance(meta, dict):
+            raise RuntimeError(f"/generate response 'meta_info' must be a JSON object, got {type(meta).__name__}")
+
+        raw_lps = meta.get("output_token_logprobs")
+        if not isinstance(raw_lps, list):
+            raise RuntimeError(f"/generate response missing list field 'meta_info.output_token_logprobs': {resp!r}")
+        if len(raw_lps) != len(output_ids):
+            raise RuntimeError(f"/generate returned {len(raw_lps)} logprobs for {len(output_ids)} output_ids")
+
+        logprobs: List[float] = []
+        for idx, item in enumerate(raw_lps):
+            if isinstance(item, (list, tuple)):
+                if len(item) < 1 or item[0] is None or isinstance(item[0], bool):
+                    raise RuntimeError(f"/generate invalid logprob entry at index {idx}: {item!r}")
+                lp_val = float(item[0])
+                if len(item) >= 2 and item[1] is not None:
+                    tok_id = _parse_int_not_bool(item[1], field_name=f"output_token_logprobs[{idx}][1]")
+                    if tok_id != output_ids[idx]:
+                        raise RuntimeError(
+                            f"/generate token_id mismatch at index {idx}: logprob token {tok_id} != output_ids[{idx}] {output_ids[idx]}"
+                        )
+                logprobs.append(lp_val)
+            else:
+                if item is None or isinstance(item, bool):
+                    raise RuntimeError(f"/generate invalid scalar logprob at index {idx}: {item!r}")
+                logprobs.append(float(item))
+
+        raw_ver = meta.get("weight_version")
+        if raw_ver is None:
+            raw_ver = resp.get("weight_version")
+        version = _parse_int_not_bool(raw_ver, field_name="meta_info.weight_version")
+        return output_ids, logprobs, version
+
+    # OpenAI-compatible `/v1/completions` response format
+    choices = resp.get("choices")
+    if not isinstance(choices, list) or not choices:
+        raise RuntimeError(f"/v1/completions response missing non-empty list 'choices': {resp!r}")
+    choice = choices[0]
+    if not isinstance(choice, dict):
+        raise RuntimeError(f"/v1/completions response choices[0] must be an object, got {type(choice).__name__}")
+    lp_obj = choice.get("logprobs")
+    if not isinstance(lp_obj, dict):
+        raise RuntimeError(f"/v1/completions response missing object 'choices[0].logprobs': {resp!r}")
+
+    raw_token_ids = choice.get("token_ids")
+    if raw_token_ids is None:
+        raw_token_ids = lp_obj.get("token_ids")
+    if raw_token_ids is None:
+        raw_tokens = lp_obj.get("tokens")
+        if not isinstance(raw_tokens, list):
+            raise RuntimeError(
+                "/v1/completions response missing token_ids and logprobs.tokens; "
+                "ensure return_tokens_as_token_ids=True is supported."
+            )
+        output_ids = [_parse_token_id_entry(t) for t in raw_tokens]
+    else:
+        if not isinstance(raw_token_ids, list):
+            raise RuntimeError(
+                f"/v1/completions response 'token_ids' must be a list, got {type(raw_token_ids).__name__}"
+            )
+        output_ids = [_parse_int_not_bool(t, field_name="token_ids[]") for t in raw_token_ids]
+
+    raw_token_lps = lp_obj.get("token_logprobs")
+    if not isinstance(raw_token_lps, list):
+        raise RuntimeError(f"/v1/completions response missing list 'choices[0].logprobs.token_logprobs': {resp!r}")
+    if len(raw_token_lps) != len(output_ids):
+        raise RuntimeError(
+            f"/v1/completions length mismatch: len(output_ids)={len(output_ids)} != len(logprobs)={len(raw_token_lps)}"
+        )
+    logprobs = []
+    for idx, x in enumerate(raw_token_lps):
+        if x is None or isinstance(x, bool):
+            raise RuntimeError(f"/v1/completions invalid logprob at index {idx}: {x!r}")
+        logprobs.append(float(x))
+
+    meta = resp.get("meta_info") if isinstance(resp.get("meta_info"), dict) else {}
+    nvext = resp.get("nvext") if isinstance(resp.get("nvext"), dict) else choice.get("nvext")
+    nvext = nvext if isinstance(nvext, dict) else {}
+    engine_data = nvext.get("engine_data") if isinstance(nvext.get("engine_data"), dict) else resp.get("engine_data")
+    engine_data = engine_data if isinstance(engine_data, dict) else {}
+    rl_meta = engine_data.get("rl") if isinstance(engine_data.get("rl"), dict) else {}
+    usage = resp.get("usage") if isinstance(resp.get("usage"), dict) else {}
+
+    raw_ver = None
+    for container in (rl_meta, nvext, choice, meta, usage, resp):
+        if container.get("weight_version") is not None:
+            raw_ver = container["weight_version"]
+            break
+    version = _parse_int_not_bool(raw_ver, field_name="weight_version")
+    return output_ids, logprobs, version
+
+
+def generate_tokens(
+    worker_url: str,
+    input_ids: Sequence[int],
+    sampling_params: Dict[str, Any],
+    *,
+    protocol: str = "auto",
+    model_name: Optional[str] = None,
+    timeout_s: float = 300.0,
+) -> Tuple[List[int], List[float], int]:
+    """Send one completion request and parse ``(output_ids, logprobs, weight_version)``."""
+    url, payload, resolved = build_generate_request(
+        worker_url,
+        input_ids,
+        sampling_params,
+        protocol=protocol,
+        model_name=model_name,
+    )
+    resp = http_json(url, payload, method="POST", timeout_s=timeout_s, strict_json=True)
+    return parse_generate_response(resp, protocol=resolved)

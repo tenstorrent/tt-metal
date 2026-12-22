@@ -4,8 +4,16 @@
 
 """Disaggregated Prefill + Decode RL Weight Coordinator & Dual-Table KVM helper.
 
-In a disaggregated PD serving cluster (Prefill pool + Decode pool behind a
-Dynamo or SGLang frontend), RL weight updates must obey two invariants:
+Targets heterogeneous disaggregated P/D serving clusters behind a Dynamo (or
+SGLang) frontend — specifically:
+
+* **Prefill pool (`tt_metal_prefill`)**: ``tt-metal`` prefill workers
+  (e.g. ``models/demos/llama_3p1_8b_d_p`` launched via
+  ``models/demos/common/prefill/runners/prefill_runner.py`` on BH Galaxy ``4x8``)
+* **Decode pool (`tt_blaze_decode`)**: ``tt-blaze`` reload-ring decode workers
+  (e.g. ``blaze_models.llama.llama_3p1_8b.serve`` on BH Galaxy 13-stage ring)
+
+In a disaggregated PD serving cluster, RL weight updates must obey two invariants:
 
 1. **Multi-pool fan-out**: every Prefill worker and every Decode worker receives
    the new weights into its staging DRAM slot.
@@ -20,7 +28,8 @@ Dynamo or SGLang frontend), RL weight updates must obey two invariants:
 ``PDWeightCoordinator`` exposes the same control HTTP surface as a single rollout
 worker (``GET /health``, ``GET /landing_slot``, ``POST /pause_generation``,
 ``POST /commit_weights``, ``POST /flush_cache``, ``POST /resume_generation``),
-plus a ``targets`` field listing every member's ``(worker_id, role, kvm_id, landing_slot)``.
+plus a ``targets`` field listing every member's
+``(worker_id, role, backend, kvm_id, landing_slot)``.
 """
 
 from __future__ import annotations
@@ -37,6 +46,68 @@ from typing import Any, Dict, List, Optional, Sequence, Tuple
 from .http_client import http_json
 
 VALID_ROLES = ("prefill", "decode")
+VALID_BACKENDS = ("tt_metal_prefill", "tt_blaze_decode", "generic")
+_DEFAULT_BACKEND_FOR_ROLE = {
+    "prefill": "tt_metal_prefill",
+    "decode": "tt_blaze_decode",
+}
+
+
+@dataclass(frozen=True)
+class KVMigrationContract:
+    """KV-cache chunk-table contract shared between a prefill and decode pool.
+
+    Workers route migrated KV chunks by integer ``config_idx``, so prefill and
+    decode MUST expose identical ordered ``config_names`` (e.g.
+    ``("k_h0", ..., "k_h7", "v_h0", ..., "v_h7")`` for Llama-3.1-8B) as well as
+    matching layer count, block size, chunk byte size, and cache dtype.
+    """
+
+    config_names: Tuple[str, ...]
+    num_layers: int
+    kv_block_size: int
+    chunk_size_bytes: int
+    dtype: str = "bfloat8_b"
+    max_seq_len: int = 8192
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "config_names": list(self.config_names),
+            "num_layers": int(self.num_layers),
+            "kv_block_size": int(self.kv_block_size),
+            "chunk_size_bytes": int(self.chunk_size_bytes),
+            "dtype": str(self.dtype),
+            "max_seq_len": int(self.max_seq_len),
+        }
+
+
+def validate_kv_migration_contract(prefill: KVMigrationContract, decode: KVMigrationContract) -> None:
+    """Validate that prefill and decode KV-migration tables are wire-compatible."""
+    if tuple(prefill.config_names) != tuple(decode.config_names):
+        raise ValueError(
+            "Prefill/decode KV config_names mismatch (KVM routes by integer config_idx): "
+            f"prefill={prefill.config_names!r} != decode={decode.config_names!r}"
+        )
+    if prefill.num_layers != decode.num_layers:
+        raise ValueError(
+            f"Prefill/decode KV num_layers mismatch: prefill={prefill.num_layers} != decode={decode.num_layers}"
+        )
+    if prefill.kv_block_size != decode.kv_block_size:
+        raise ValueError(
+            f"Prefill/decode KV kv_block_size mismatch: "
+            f"prefill={prefill.kv_block_size} != decode={decode.kv_block_size}"
+        )
+    if prefill.chunk_size_bytes != decode.chunk_size_bytes:
+        raise ValueError(
+            f"Prefill/decode KV chunk_size_bytes mismatch: "
+            f"prefill={prefill.chunk_size_bytes} != decode={decode.chunk_size_bytes}"
+        )
+    if str(prefill.dtype) != str(decode.dtype):
+        raise ValueError(f"Prefill/decode KV dtype mismatch: prefill={prefill.dtype!r} != decode={decode.dtype!r}")
+    if decode.max_seq_len < prefill.max_seq_len:
+        raise ValueError(
+            f"Decode KV max_seq_len ({decode.max_seq_len}) must be >= prefill max_seq_len ({prefill.max_seq_len})"
+        )
 
 
 @dataclass(frozen=True)
@@ -47,10 +118,15 @@ class PDPoolMember:
     role: str
     control_url: str
     kvm_id: str
+    backend: str = ""
 
     def __post_init__(self) -> None:
         if self.role not in VALID_ROLES:
             raise ValueError(f"Unsupported PD role={self.role!r}; expected one of {VALID_ROLES}")
+        resolved_backend = self.backend or _DEFAULT_BACKEND_FOR_ROLE[self.role]
+        if resolved_backend not in VALID_BACKENDS:
+            raise ValueError(f"Unsupported PD backend={resolved_backend!r}; expected one of {VALID_BACKENDS}")
+        object.__setattr__(self, "backend", resolved_backend)
         if not self.control_url:
             raise ValueError(f"PD member {self.worker_id!r} requires a non-empty control_url")
         if not self.kvm_id:
@@ -60,6 +136,7 @@ class PDPoolMember:
         return {
             "worker_id": self.worker_id,
             "role": self.role,
+            "backend": self.backend,
             "control_url": self.control_url.rstrip("/"),
             "kvm_id": self.kvm_id,
         }
@@ -98,7 +175,7 @@ def build_dual_table_kvm_env(
 
 
 class PDWeightCoordinator:
-    """Coordinates atomic weight swaps across Prefill and Decode worker pools."""
+    """Coordinates atomic weight swaps across heterogeneous Prefill and Decode pools."""
 
     def __init__(
         self,
@@ -106,12 +183,18 @@ class PDWeightCoordinator:
         *,
         frontend_flush_url: Optional[str] = None,
         http_timeout_s: float = 120.0,
+        prefill_kv_contract: Optional[KVMigrationContract] = None,
+        decode_kv_contract: Optional[KVMigrationContract] = None,
     ) -> None:
         if not members:
             raise ValueError("PDWeightCoordinator requires at least one PDPoolMember")
+        if prefill_kv_contract is not None and decode_kv_contract is not None:
+            validate_kv_migration_contract(prefill_kv_contract, decode_kv_contract)
         self.members: List[PDPoolMember] = list(members)
         self.frontend_flush_url = frontend_flush_url.rstrip("/") if frontend_flush_url else None
         self.http_timeout_s = float(http_timeout_s)
+        self.prefill_kv_contract = prefill_kv_contract
+        self.decode_kv_contract = decode_kv_contract
         self._lock = threading.Lock()
         self._paused = False
         self._active_version = -1
@@ -150,7 +233,7 @@ class PDWeightCoordinator:
             try:
                 results[m.worker_id] = fut.result()
             except Exception as exc:
-                errors.append(f"{m.worker_id}({m.role}, {m.control_url}{path}): {exc}")
+                errors.append(f"{m.worker_id}({m.role}/{m.backend}, {m.control_url}{path}): {exc}")
         if errors:
             raise RuntimeError(f"PDWeightCoordinator fanout failed on {path}: " + "; ".join(errors))
         return results
@@ -159,15 +242,30 @@ class PDWeightCoordinator:
         per_member = self._fanout("/health", method="GET")
         prefill_count = sum(1 for m in self.members if m.role == "prefill")
         decode_count = sum(1 for m in self.members if m.role == "decode")
-        return {
+        resp: Dict[str, Any] = {
             "status": "ok",
             "mode": "disaggregated_pd",
             "prefill_workers": prefill_count,
             "decode_workers": decode_count,
+            "prefill_backends": sorted({m.backend for m in self.members if m.role == "prefill"}),
+            "decode_backends": sorted({m.backend for m in self.members if m.role == "decode"}),
             "paused": self._paused,
             "active_version": self._active_version,
-            "members": {m.worker_id: per_member[m.worker_id] for m in self.members},
+            "members": {
+                m.worker_id: {
+                    "role": m.role,
+                    "backend": m.backend,
+                    "kvm_id": m.kvm_id,
+                    **per_member[m.worker_id],
+                }
+                for m in self.members
+            },
         }
+        if self.prefill_kv_contract is not None:
+            resp["prefill_kv_contract"] = self.prefill_kv_contract.to_dict()
+        if self.decode_kv_contract is not None:
+            resp["decode_kv_contract"] = self.decode_kv_contract.to_dict()
+        return resp
 
     def landing_slot(self) -> Dict[str, Any]:
         per_member = self._fanout("/landing_slot", method="GET")
@@ -185,6 +283,8 @@ class PDWeightCoordinator:
                 {
                     "worker_id": m.worker_id,
                     "role": m.role,
+                    "backend": m.backend,
+                    "receiver_id": m.kvm_id,
                     "kvm_id": m.kvm_id,
                     "landing_slot": slot,
                 }
@@ -213,6 +313,8 @@ class PDWeightCoordinator:
                     {
                         "worker_id": m.worker_id,
                         "role": m.role,
+                        "backend": m.backend,
+                        "receiver_id": m.kvm_id,
                         "kvm_id": m.kvm_id,
                         "landing_slot": slot,
                     }
@@ -247,7 +349,7 @@ class PDWeightCoordinator:
                 try:
                     per_member[m.worker_id] = fut.result()
                 except Exception as exc:
-                    errors.append(f"{m.worker_id}({m.role}): {exc}")
+                    errors.append(f"{m.worker_id}({m.role}/{m.backend}): {exc}")
             if errors:
                 msg = "PDWeightCoordinator commit_weights failed: " + "; ".join(errors)
                 self._dirty_commit_reason = msg
@@ -372,21 +474,47 @@ def start_pd_coordinator_server(
     members: Sequence[PDPoolMember],
     *,
     frontend_flush_url: Optional[str] = None,
+    prefill_kv_contract: Optional[KVMigrationContract] = None,
+    decode_kv_contract: Optional[KVMigrationContract] = None,
     host: str = "127.0.0.1",
     port: int = 30030,
 ) -> Tuple[ThreadingHTTPServer, PDWeightCoordinator]:
     """Create a ``ThreadingHTTPServer`` serving ``PDWeightCoordinator``."""
-    coord = PDWeightCoordinator(members, frontend_flush_url=frontend_flush_url)
+    coord = PDWeightCoordinator(
+        members,
+        frontend_flush_url=frontend_flush_url,
+        prefill_kv_contract=prefill_kv_contract,
+        decode_kv_contract=decode_kv_contract,
+    )
     srv = ThreadingHTTPServer((host, int(port)), _make_handler(coord))
     return srv, coord
 
 
 def _parse_member_spec(spec: str) -> PDPoolMember:
-    """Parse ``role:worker_id:kvm_id:control_url`` (e.g. ``prefill:p0:prefill-0:http://127.0.0.1:30011``)."""
-    parts = spec.split(":", 3)
-    if len(parts) != 4:
-        raise ValueError(f"Expected member spec 'role:worker_id:kvm_id:control_url', got {spec!r}")
-    role, worker_id, kvm_id, control_url = parts
+    """Parse ``role[:backend]:worker_id:kvm_id:control_url``.
+
+    Examples:
+      * ``prefill:p0:prefill-0:http://127.0.0.1:30011``
+      * ``prefill:tt_metal_prefill:p0:prefill-0:http://127.0.0.1:30011``
+      * ``decode:tt_blaze_decode:d0:decode-0:http://127.0.0.1:30021``
+    """
+    parts = spec.split(":", 4)
+    if len(parts) == 5 and parts[1] in VALID_BACKENDS:
+        role, backend, worker_id, kvm_id, control_url = parts
+        return PDPoolMember(
+            worker_id=worker_id,
+            role=role,
+            backend=backend,
+            control_url=control_url,
+            kvm_id=kvm_id,
+        )
+    parts4 = spec.split(":", 3)
+    if len(parts4) != 4:
+        raise ValueError(
+            "Expected member spec 'role:worker_id:kvm_id:control_url' or "
+            f"'role:backend:worker_id:kvm_id:control_url', got {spec!r}"
+        )
+    role, worker_id, kvm_id, control_url = parts4
     return PDPoolMember(worker_id=worker_id, role=role, control_url=control_url, kvm_id=kvm_id)
 
 
@@ -398,7 +526,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
         "--member",
         action="append",
         required=True,
-        help="Repeatable worker spec: role:worker_id:kvm_id:control_url",
+        help="Repeatable worker spec: role[:backend]:worker_id:kvm_id:control_url",
     )
     p.add_argument("--frontend-flush-url", default=None)
     args = p.parse_args(argv)
@@ -412,7 +540,7 @@ def main(argv: Optional[Sequence[str]] = None) -> None:
     )
     print(
         f"[pd_weight_coordinator] listening on http://{args.host}:{args.port} "
-        f"members={len(members)} ({[m.worker_id + ':' + m.role for m in members]})",
+        f"members={len(members)} ({[m.worker_id + ':' + m.role + '/' + m.backend for m in members]})",
         flush=True,
     )
     try:
