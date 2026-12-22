@@ -554,10 +554,10 @@ def test_atom_attention_encoder_no_coords_bf16(mesh_1x1):
         index_cache=idx_cache,
     )
 
-    check_accuracy(a_ref, from_ttnn(a_tt), dtype=dtype, name="TTAtomAttentionEncoder_no_coords_a")
-    check_accuracy(q_ref, from_ttnn(q_tt), dtype=dtype, name="TTAtomAttentionEncoder_no_coords_q_l")
     check_accuracy(c_ref, from_ttnn(c_tt), dtype=dtype, name="TTAtomAttentionEncoder_no_coords_c_l")
     check_accuracy(p_ref, from_ttnn(p_tt), dtype=dtype, name="TTAtomAttentionEncoder_no_coords_p_lm")
+    check_accuracy(q_ref, from_ttnn(q_tt), dtype=dtype, name="TTAtomAttentionEncoder_no_coords_q_l")
+    check_accuracy(a_ref, from_ttnn(a_tt), dtype=dtype, name="TTAtomAttentionEncoder_no_coords_a")
     _dealloc_tree((a_tt, q_tt, c_tt, p_tt))
 
     _measure_warm_ms(

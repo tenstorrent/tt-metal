@@ -277,7 +277,7 @@ def prepare_atom_index_cache(
         n_token=n_token,
         feat_dim=c_token,
         device=mesh_device,
-        dtype=dtype,
+        dtype=ttnn.float32,
         batch_dims=batch_dims,
     )
 
@@ -724,7 +724,14 @@ class TTAtomAttentionEncoder(Module):
             safe_deallocate(ref_pos_t, ref_pos)
 
         ref_charge_t, owns_rc = _ensure_tile_with_shape_and_dtype(ref_charge, (*batch_shape, n_atom, 1), self.dtype)
-        charge_asinh = ttnn.asinh(ref_charge_t)
+        if self.dtype != ttnn.float32:
+            rc_f32 = ttnn.typecast(ref_charge_t, ttnn.float32)
+            asinh_f32 = ttnn.asinh(rc_f32)
+            ttnn.deallocate(rc_f32)
+            charge_asinh = ttnn.typecast(asinh_f32, self.dtype)
+            ttnn.deallocate(asinh_f32)
+        else:
+            charge_asinh = ttnn.asinh(ref_charge_t)
         if owns_rc:
             safe_deallocate(ref_charge_t, ref_charge)
         c_charge = self.linear_no_bias_ref_charge(charge_asinh)
@@ -773,20 +780,41 @@ class TTAtomAttentionEncoder(Module):
             ttnn.deallocate(mask_t)
 
         # Line 5: invd = 1 / (1 + (d_lm**2).sum(dim=-1, keepdim=True))
-        d_sq = ttnn.multiply(d_lm_t, d_lm_t)
-        if owns_dlm:
-            safe_deallocate(d_lm_t, d_lm)
-        d_sq_sum = ttnn.sum(
-            d_sq,
-            dim=-1,
-            keepdim=True,
-            compute_kernel_config=self._sum_compute_config,
-        )
-        ttnn.deallocate(d_sq)
-        denom = ttnn.add(d_sq_sum, 1.0)
-        ttnn.deallocate(d_sq_sum)
-        invd = ttnn.reciprocal(denom)
-        ttnn.deallocate(denom)
+        # Compute in FP32 even in BF16 mode to avoid BF16 squaring/reciprocal truncation bias.
+        if self.dtype != ttnn.float32:
+            d_lm_f32 = ttnn.typecast(d_lm_t, ttnn.float32)
+            if owns_dlm:
+                safe_deallocate(d_lm_t, d_lm)
+            d_sq = ttnn.multiply(d_lm_f32, d_lm_f32)
+            ttnn.deallocate(d_lm_f32)
+            d_sq_sum = ttnn.sum(
+                d_sq,
+                dim=-1,
+                keepdim=True,
+                compute_kernel_config=self._sum_compute_config,
+            )
+            ttnn.deallocate(d_sq)
+            denom = ttnn.add(d_sq_sum, 1.0)
+            ttnn.deallocate(d_sq_sum)
+            invd_f32 = ttnn.reciprocal(denom)
+            ttnn.deallocate(denom)
+            invd = ttnn.typecast(invd_f32, self.dtype)
+            ttnn.deallocate(invd_f32)
+        else:
+            d_sq = ttnn.multiply(d_lm_t, d_lm_t)
+            if owns_dlm:
+                safe_deallocate(d_lm_t, d_lm)
+            d_sq_sum = ttnn.sum(
+                d_sq,
+                dim=-1,
+                keepdim=True,
+                compute_kernel_config=self._sum_compute_config,
+            )
+            ttnn.deallocate(d_sq)
+            denom = ttnn.add(d_sq_sum, 1.0)
+            ttnn.deallocate(d_sq_sum)
+            invd = ttnn.reciprocal(denom)
+            ttnn.deallocate(denom)
 
         invd_proj = self.linear_no_bias_invd(invd)
         ttnn.deallocate(invd)
@@ -1082,6 +1110,7 @@ class TTAtomAttentionEncoder(Module):
                 ttnn.deallocate(q_in)
 
             # 5. Project to c_token with ReLU and mean-aggregate atom -> token
+            # Accumulate scatter_mean in FP32 to avoid BF16 running-sum truncation across 10-24 positive atoms.
             q_tok = self.linear_no_bias_q(q_l_out, fused_activation=ttnn.UnaryOpType.RELU)
             q_lead = tuple(int(d) for d in q_tok.shape)[:-2]
 
@@ -1098,21 +1127,36 @@ class TTAtomAttentionEncoder(Module):
                     n_token=n_token,
                     feat_dim=self.c_token,
                     device=self.mesh_device,
-                    dtype=self.dtype,
+                    dtype=ttnn.float32,
                     batch_dims=q_lead,
                 )
                 owns_scatter = True
 
+            owns_q_f32 = q_tok.dtype != ttnn.float32
+            q_tok_f32 = ttnn.typecast(q_tok, ttnn.float32) if owns_q_f32 else q_tok
+            if owns_q_f32:
+                ttnn.deallocate(q_tok)
+
+            owns_inv_f32 = inv_cnt.dtype != ttnn.float32
+            inv_cnt_f32 = ttnn.typecast(inv_cnt, ttnn.float32) if owns_inv_f32 else inv_cnt
+
             try:
-                a = aggregate_atom_to_token_ttnn(
-                    q_tok,
+                a_f32 = aggregate_atom_to_token_ttnn(
+                    q_tok_f32,
                     s_idx,
-                    inv_cnt,
+                    inv_cnt_f32,
                     n_token=n_token,
                     device=self.mesh_device,
                 )
+                if self.dtype != ttnn.float32:
+                    a = ttnn.typecast(a_f32, self.dtype)
+                    ttnn.deallocate(a_f32)
+                else:
+                    a = a_f32
             finally:
-                ttnn.deallocate(q_tok)
+                ttnn.deallocate(q_tok_f32)
+                if owns_inv_f32:
+                    ttnn.deallocate(inv_cnt_f32)
                 if owns_scatter:
                     ttnn.deallocate(s_idx)
                     ttnn.deallocate(inv_cnt)
