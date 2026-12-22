@@ -103,8 +103,6 @@ def test_group_norm_moreh_cases(C, num_groups, H, W, affine, compute_mean_rstd, 
     ],
 )
 def test_group_norm_mean_rstd_memory_config(N, C, num_groups, H, W, memory_configs, device):
-    if C % ttnn.TILE_SIZE:
-        pytest.skip(C_NOT_TILE_ALIGNED)
     torch.manual_seed(2024)
     memory_config, mean_memory_config, rstd_memory_config = memory_configs
     x = torch.randn(N, C, H, W, dtype=torch.bfloat16).float()
