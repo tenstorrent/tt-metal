@@ -219,7 +219,8 @@ void dram_reads(uint32_t ctrl_base) {
                 continue;
             }
             // Catch up after a stall, but by at most kRateMaxCatchUp reads.
-            const uint64_t floor = elapsed > pv::kRateMaxCatchUp * a ? elapsed - pv::kRateMaxCatchUp * a : 0;
+            constexpr uint64_t catch_up = static_cast<uint64_t>(pv::kRateMaxCatchUp) * a;
+            const uint64_t floor = elapsed > catch_up ? elapsed - catch_up : 0;
             next_issue = (next_issue > floor ? next_issue : floor) + a;
         }
         for (uint32_t i = 0; i < batch; i++) {

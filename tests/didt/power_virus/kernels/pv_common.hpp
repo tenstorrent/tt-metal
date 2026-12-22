@@ -22,7 +22,7 @@ constexpr uint32_t kFpuRecord = 64;   // [elapsed_lo, elapsed_hi, loops_lo, loop
 constexpr uint32_t kDramRecord = 80;  // [elapsed_lo, elapsed_hi, xfers_lo, xfers_hi]
 constexpr uint32_t kNocRecord = 96;   // [elapsed_lo, elapsed_hi, xfers_lo, xfers_hi]
 // Per-domain determinism error records (32 B each):
-//   [mismatches, checks, first_iter, first_word, first_expected, first_actual, 0, 0]
+//   [mismatches, checks_lo, first_iter, first_word, first_expected, first_actual, checks_hi, 0]
 constexpr uint32_t kFpuErrRecord = 128;   // written by TRISC2 (PACK)
 constexpr uint32_t kDramErrRecord = 160;  // written by BRISC
 constexpr uint32_t kNocErrRecord = 192;   // written by NCRISC
@@ -33,14 +33,15 @@ constexpr uint32_t kSentinel = 0xDEADBEEFu;
 
 // -- Active-ETH L1 layout of the link kernel (offsets from unreserved base) ---
 constexpr uint32_t kEthHandshake = 0;  // written by peer
-constexpr uint32_t kEthFinIn = 32;     // written by peer: [magic, peer_sent]
+constexpr uint32_t kEthFinIn = 32;     // written by peer: [magic, peer_sent_lo, peer_sent_hi, 0]
 constexpr uint32_t kEthFinOut = 48;    // staging for our FIN
 constexpr uint32_t kEthStop = 64;      // host writes 1 to stop
-// Timing + determinism record staging (48 B), persisted to DRAM at the end:
-//   [elapsed_lo, elapsed_hi, sent, received, mismatches, checks, first_iter, first_word, first_expected, first_actual]
+// Timing + determinism record staging (64 B), persisted to DRAM at the end:
+//   [elapsed_lo, elapsed_hi, sent_lo, sent_hi, received_lo, received_hi,
+//    mismatches, checks_lo, first_iter, first_word, first_expected, first_actual, checks_hi, 0, 0, 0]
 constexpr uint32_t kEthTiming = 80;
-constexpr uint32_t kEthTimingBytes = 48;
-constexpr uint32_t kEthHeaderBytes = 128;
+constexpr uint32_t kEthTimingBytes = 64;
+constexpr uint32_t kEthHeaderBytes = 192;
 
 // DRAM read pattern: toggles every bit between adjacent words while varying by
 // word index (never equals kSentinel).
@@ -132,7 +133,7 @@ struct Throttle {
 // Per-domain determinism error accumulator, flushed once on kernel exit.
 struct ErrTracker {
     uint32_t mismatches = 0;
-    uint32_t checks = 0;
+    uint64_t checks = 0;
     uint32_t first_iter = 0;
     uint32_t first_word = 0;
     uint32_t first_expected = 0;
@@ -153,11 +154,13 @@ struct ErrTracker {
 
     inline void store(volatile tt_l1_ptr uint32_t* dst) const {
         dst[0] = mismatches;
-        dst[1] = checks;
+        dst[1] = static_cast<uint32_t>(checks);
         dst[2] = first_iter;
         dst[3] = first_word;
         dst[4] = first_expected;
         dst[5] = first_actual;
+        dst[6] = static_cast<uint32_t>(checks >> 32);
+        dst[7] = 0;
     }
 };
 

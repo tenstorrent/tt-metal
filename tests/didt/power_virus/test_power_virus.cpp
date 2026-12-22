@@ -18,16 +18,17 @@
 // On each Tensix core BRISC and NCRISC use opposite NOCs: in dedicated NOC mode
 // they share command buffer 0 and the transaction counters of a NOC.
 //
-// Knobs are environment variables, documented in tests/didt/README.md.
+// Knobs are environment variables, documented in tests/didt/power_virus/README.md.
 
 #include <algorithm>
 #include <array>
-#include <cmath>
 #include <atomic>
 #include <charconv>
 #include <chrono>
+#include <cmath>
 #include <csignal>
 #include <cstdint>
+#include <cstdlib>
 #include <map>
 #include <memory>
 #include <optional>
@@ -71,6 +72,7 @@ constexpr uint32_t kNumTiles = 8;
 constexpr uint32_t kTileBytes = 32 * 32 * 2;  // float16_b
 constexpr uint32_t kUsefulFpuCyclesPerTile = 8 * 16;
 constexpr uint32_t kDramPagesPerBank = 16;
+constexpr uint32_t kDramDefaultXferBytes = 8192;
 constexpr uint32_t kDramMaxXferBytes = 16384;
 constexpr uint32_t kNocMaxXferBytes = 65536;
 constexpr uint32_t kEthMaxXferBytes = 8192;
@@ -80,7 +82,8 @@ constexpr uint32_t kDefaultPeriodUnits = 256;       // ~97 µs at 1.35 GHz
 constexpr uint32_t kDefaultDutyPeriodUnits = 4096;  // ~1.6 ms at 1.35 GHz
 constexpr double kNominalAiclkHz = 1.35e9;
 constexpr double kDramBankGBps = 64.0;             // Blackhole GDDR6 per bank
-constexpr double kEthLinkGBps = 48.0;              // per direction, measured on p150b
+constexpr double kEthLinkGBps400G = 48.0;          // per direction, measured on p150b (400G)
+constexpr double kEthLinkGBps200G = 24.1;          // per direction, Blackhole Galaxy / UBB (200G)
 constexpr uint32_t kOutputSentinel = 0xFFFFFFFFu;  // PACK must overwrite every output word
 constexpr uint32_t kMaxIdleUnits = 1u << 20;
 constexpr uint32_t kTriscDetSliceWords = 64;       // matches kDetSliceWords in pv_compute.cpp
@@ -116,6 +119,21 @@ std::optional<uint32_t> env_u32(const std::string& name, uint32_t lo, uint32_t h
 
 bool is_pow2(uint32_t v) { return v != 0 && (v & (v - 1)) == 0; }
 
+/// Reads a floating-point env var in [lo, hi]; nullopt (with a warning if set but invalid) otherwise.
+std::optional<double> env_double(const std::string& name, double lo, double hi) {
+    const char* env = std::getenv(name.c_str());
+    if (env == nullptr) {
+        return std::nullopt;
+    }
+    char* end = nullptr;
+    const double val = std::strtod(env, &end);
+    if (end != env && *end == '\0' && std::isfinite(val) && val >= lo && val <= hi) {
+        return val;
+    }
+    log_warning(LogTest, "{}='{}' is not a number in [{}, {}] – ignored", name, env, lo, hi);
+    return std::nullopt;
+}
+
 bool env_bool(const char* name, bool default_val) {
     const char* s = std::getenv(name);
     if (s == nullptr) {
@@ -135,7 +153,13 @@ struct Duty {
         if (period_units == 0) {
             return "off";
         }
-        return fmt::format("{}% ({}/{} × 512 ticks hot)", pct, active_units, period_units);
+        const uint32_t quiet = period_units - active_units;
+        return fmt::format(
+            "{:.2f}% ({}/{} × 512 ticks hot, {} × 512 quiet)",
+            100.0 * fraction(),
+            active_units,
+            period_units,
+            quiet);
     }
 };
 
@@ -166,11 +190,12 @@ struct Throttle {
         std::string s = xfer_bytes != 0 ? fmt::format("{} B transfers, ", xfer_bytes) : "";
         switch (mode) {
             case pv::kModeSmooth:
-                return s + (xfer_bytes == 0 ? fmt::format("{}% smooth ({} NOPs per tile)", pct, a)
-                                            : fmt::format("{}% smooth", pct));
+                return s + (xfer_bytes == 0
+                                ? fmt::format("{}% smooth (~{:.1f}% FPU util, {} NOPs per tile)", pct, 92.0 * pct / 100.0, a)
+                                : fmt::format("{}% smooth", pct));
             case pv::kModePhase: return s + fmt::format("{}% phase-locked ({}/{} × 512 ticks)", pct, b, a);
             case pv::kModeBurst: return s + fmt::format("burst {} then idle {} × 512 ticks", a, b);
-            default: return s + "100%";
+            default: return s + (xfer_bytes == 0 ? "100% (~92% FPU util)" : "100%");
         }
     }
 };
@@ -304,11 +329,13 @@ struct PvConfig {
     uint32_t duration_s = 10;  // 0 = until Ctrl-C
     bool super_sync = false;
     bool determinism = true;
+    bool verbose = false;
     Throttle trisc;
     Throttle dram;
     Throttle noc;
     Throttle eth;
     Duty duty;
+    std::optional<double> eth_link_gbps_override;
     uint32_t eth_startup_delay_ticks = 0;
 };
 
@@ -317,13 +344,33 @@ PvConfig read_config(const PvDefaults& defaults) {
     cfg.duration_s = env_u32("PV_DURATION_S", 0, 1u << 30).value_or(defaults.duration_s);
     cfg.super_sync = env_bool("PV_SUPER_SYNC", defaults.super_sync);
     cfg.determinism = env_bool("PV_DETERMINISM", true);
+    cfg.verbose = env_bool("PV_VERBOSE", false);
     cfg.trisc = read_throttle("PV_TRISC", defaults.trisc, 0, 0, 0);
-    cfg.dram = read_throttle("PV_DRAM", defaults.dram, 8192, 64, kDramMaxXferBytes);
+    cfg.dram = read_throttle("PV_DRAM", defaults.dram, kDramDefaultXferBytes, 64, kDramMaxXferBytes);
     cfg.noc = read_throttle("PV_NOC", defaults.noc, kNocMaxXferBytes, 64, kNocMaxXferBytes);
     cfg.eth = read_throttle("PV_ETH", defaults.eth, kEthMaxXferBytes, 64, kEthMaxXferBytes);
+    cfg.eth_link_gbps_override = env_double("PV_ETH_LINK_GBPS", 1.0, 200.0);
     cfg.eth_startup_delay_ticks = env_u32("PV_ETH_STARTUP_DELAY_TICKS", 0, UINT32_MAX).value_or(0);
+
+    const auto duty_quiet = env_u32("PV_DUTY_QUIET_512", 1, (1u << 20) - 1);
     cfg.duty.pct = env_u32("PV_DUTY_CYCLE_PCT", 1, 100).value_or(100);
-    if (cfg.duty.pct < 100) {
+    if (duty_quiet.has_value()) {
+        cfg.duty.period_units = read_period("PV_DUTY_PERIOD_512", kDefaultDutyPeriodUnits);
+        if (*duty_quiet >= cfg.duty.period_units) {
+            log_warning(
+                LogTest,
+                "PV_DUTY_QUIET_512={} must be < PV_DUTY_PERIOD_512={} – clamping to {}",
+                *duty_quiet,
+                cfg.duty.period_units,
+                cfg.duty.period_units - 1);
+            cfg.duty.active_units = 1;
+        } else {
+            cfg.duty.active_units = cfg.duty.period_units - *duty_quiet;
+        }
+        if (cfg.duty.pct != 100) {
+            log_warning(LogTest, "PV_DUTY_CYCLE_PCT={} is ignored because PV_DUTY_QUIET_512 is set", cfg.duty.pct);
+        }
+    } else if (cfg.duty.pct < 100) {
         cfg.duty.period_units = read_period("PV_DUTY_PERIOD_512", kDefaultDutyPeriodUnits);
         cfg.duty.active_units = std::max<uint32_t>(1, (cfg.duty.period_units * cfg.duty.pct + 50) / 100);
     }
@@ -331,6 +378,21 @@ PvConfig read_config(const PvDefaults& defaults) {
         cfg.super_sync = false;
     }
     return cfg;
+}
+
+/// Nominal per-direction full-rate Ethernet link bandwidth for a chip.
+/// Overridden by PV_ETH_LINK_GBPS; otherwise 24.1 GB/s on Blackhole Galaxy
+/// (200G links) and 48.0 GB/s on p150/p300 (400G links).
+double resolve_eth_link_gbps(ChipId chip, const PvConfig& cfg) {
+    if (cfg.eth_link_gbps_override.has_value()) {
+        return *cfg.eth_link_gbps_override;
+    }
+    const auto& cluster = MetalContext::instance().get_cluster();
+    const auto board = cluster.get_board_type(chip);
+    if (board == BoardType::UBB_BLACKHOLE || cluster.get_cluster_type() == ClusterType::BLACKHOLE_GALAXY) {
+        return kEthLinkGBps200G;
+    }
+    return kEthLinkGBps400G;
 }
 
 // ---------------------------------------------------------------------------
@@ -373,6 +435,7 @@ struct DeviceRun {
     std::vector<uint32_t> noc_pattern;     // expected NOC payload words
 
     std::vector<EthLink> links;
+    double eth_link_gbps = kEthLinkGBps400G;
     uint32_t eth_l1_base = 0;
     uint32_t eth_num_slots = kEthDefaultSlots;
     shared_ptr<Buffer> eth_timing_buffer;
@@ -564,6 +627,8 @@ void setup_eth_links(DeviceRun& run, const PvConfig& cfg, const std::set<ChipId>
         return;
     }
 
+    run.eth_link_gbps = resolve_eth_link_gbps(chip, cfg);
+
     const auto& hal = MetalContext::instance().hal();
     run.eth_l1_base = hal.get_dev_addr(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
     const uint32_t eth_l1_size = hal.get_dev_size(HalProgrammableCoreType::ACTIVE_ETH, HalL1MemAddrType::UNRESERVED);
@@ -587,11 +652,12 @@ void setup_eth_links(DeviceRun& run, const PvConfig& cfg, const std::set<ChipId>
     }
     log_info(
         LogTest,
-        "Device {}: ETH links – {} of {} up, {} slots, {}",
+        "Device {}: ETH links – {} of {} up, {} slots, link rate {:.1f} GB/s, {}",
         chip,
         run.links.size(),
         links_up,
         run.eth_num_slots,
+        run.eth_link_gbps,
         cfg.eth.describe());
 }
 
@@ -787,7 +853,7 @@ void build_program(DeviceRun& run, const PvConfig& cfg) {
             link_cores.insert(CoreRange(link.core, link.core));
         }
         std::vector<uint32_t> args = {run.eth_num_slots, cfg.eth.xfer_bytes, cfg.eth_startup_delay_ticks};
-        const auto t = rate_throttle_args(cfg.eth, cfg.duty, kEthLinkGBps);
+        const auto t = rate_throttle_args(cfg.eth, cfg.duty, run.eth_link_gbps);
         args.insert(args.end(), t.begin(), t.end());
         args.push_back(cfg.determinism ? 1u : 0u);
         EthernetConfig eth_cfg{
@@ -840,13 +906,14 @@ Record read_record(IDevice* device, const CoreCoord& core, uint32_t addr) {
 // they catch a generator that is broken or far off, not small calibration drift.
 constexpr double kFloorFraction = 0.6;
 constexpr double kNocRouteGBps = 35.0;    // per route, conservative for AICLK down to 800 MHz
-constexpr double kFpuFullPct = 93.0;      // unthrottled MVMUL loop
+constexpr double kFpuFullPct = 92.0;      // unthrottled MVMUL loop (matches trisc_nops_for_pct)
 constexpr double kFpuTolerancePct = 4.0;  // avg FPU utilization vs expected, percentage points
 
 struct MoverResult {
     bool all_cores_moved = true;
     double total_gbps = 0;
     double per_core_gbps = 0;
+    uint64_t max_elapsed = 0;
 };
 
 /// Logs one data-movement generator's aggregate.
@@ -858,6 +925,7 @@ MoverResult report_movers(
     const std::vector<CoreCoord>& cores,
     double seconds) {
     uint64_t bytes = 0;
+    uint64_t max_elapsed = 0;
     uint32_t idle_cores = 0;
     for (const auto& core : cores) {
         const Record r = read_record(run.device, core, run.ctrl + record_offset);
@@ -865,11 +933,13 @@ MoverResult report_movers(
             ++idle_cores;
         }
         bytes += r.count * xfer_bytes;
+        max_elapsed = std::max(max_elapsed, r.elapsed);
     }
     MoverResult result;
     result.all_cores_moved = idle_cores == 0;
     result.total_gbps = bytes / seconds / 1e9;
     result.per_core_gbps = cores.empty() ? 0.0 : result.total_gbps / cores.size();
+    result.max_elapsed = max_elapsed;
     log_info(
         LogTest,
         "Device {}: {} – {:.1f} GB/s over {} cores ({:.2f} GB/s per core), {:.2f} GB in {:.1f} s",
@@ -898,20 +968,25 @@ bool check_floor(const DeviceRun& run, const char* what, double measured, double
 
 struct ErrRecord {
     uint32_t mismatches = 0;
-    uint32_t checks = 0;
+    uint64_t checks = 0;
     uint32_t first_iter = 0;
     uint32_t first_word = 0;
     uint32_t first_expected = 0;
     uint32_t first_actual = 0;
 };
 
+ErrRecord decode_err_record(const uint32_t* rec, size_t words) {
+    if (words < 6) {
+        return {};
+    }
+    const uint64_t checks_hi = words >= 7 ? static_cast<uint64_t>(rec[6]) : 0;
+    return {rec[0], (checks_hi << 32) | rec[1], rec[2], rec[3], rec[4], rec[5]};
+}
+
 ErrRecord read_err_record(IDevice* device, const CoreCoord& core, uint32_t addr) {
     std::vector<uint32_t> rec;
     detail::ReadFromDeviceL1(device, core, addr, 32, rec, CoreType::WORKER);
-    if (rec.size() < 6) {
-        return {};
-    }
-    return {rec[0], rec[1], rec[2], rec[3], rec[4], rec[5]};
+    return decode_err_record(rec.data(), rec.size());
 }
 
 bool check_bf16_output_liveness(const std::vector<uint32_t>& buf) {
@@ -1321,16 +1396,122 @@ bool validate_noc_determinism(const DeviceRun& run, const PvConfig& cfg) {
     return ok;
 }
 
-/// Reports every generator and checks it. Utilization and bandwidth are only
-/// checked against expectations when the generator runs without the other
+struct ClusterSummary {
+    double aiclk_min_mhz = 1e9, aiclk_max_mhz = 0, aiclk_sum_mhz = 0;
+    uint32_t aiclk_devs = 0;
+
+    double trisc_min_pct = 1e9, trisc_max_pct = 0, trisc_sum_pct = 0;
+    uint32_t trisc_devs = 0;
+    bool trisc_det_ok = true;
+
+    double dram_min_gbps = 1e9, dram_max_gbps = 0, dram_sum_gbps = 0;
+    uint32_t dram_devs = 0;
+    bool dram_det_ok = true;
+
+    double noc_min_gbps = 1e9, noc_max_gbps = 0, noc_sum_gbps = 0;
+    uint32_t noc_devs = 0;
+    bool noc_det_ok = true;
+
+    double eth_link_min_gbps = 1e9, eth_link_max_gbps = 0, eth_total_gbps = 0;
+    uint32_t eth_links = 0;
+    bool eth_det_ok = true;
+
+    void record_aiclk(double mhz) {
+        if (mhz <= 0) {
+            return;
+        }
+        aiclk_min_mhz = std::min(aiclk_min_mhz, mhz);
+        aiclk_max_mhz = std::max(aiclk_max_mhz, mhz);
+        aiclk_sum_mhz += mhz;
+        ++aiclk_devs;
+    }
+
+    void log(const PvConfig& cfg, size_t num_devices, double seconds, bool all_ok) const {
+        std::string out = fmt::format(
+            "Power virus summary ({} device(s), {:.1f} s, result={}):",
+            num_devices,
+            seconds,
+            all_ok ? "PASSED" : "FAILED");
+        if (aiclk_devs != 0) {
+            out += fmt::format(
+                "\n  AICLK: avg {:.0f} MHz (min {:.0f}, max {:.0f})",
+                aiclk_sum_mhz / aiclk_devs,
+                aiclk_min_mhz,
+                aiclk_max_mhz);
+        }
+        if (trisc_devs != 0) {
+            out += fmt::format(
+                "\n  TRISC: avg {:.1f}% FPU util (min {:.1f}%, max {:.1f}%)",
+                trisc_sum_pct / trisc_devs,
+                trisc_min_pct,
+                trisc_max_pct);
+        }
+        if (dram_devs != 0) {
+            out += fmt::format(
+                "\n  DRAM:  avg {:.1f} GB/s/chip (min {:.1f}, max {:.1f}), total {:.1f} GB/s",
+                dram_sum_gbps / dram_devs,
+                dram_min_gbps,
+                dram_max_gbps,
+                dram_sum_gbps);
+        }
+        if (noc_devs != 0) {
+            out += fmt::format(
+                "\n  NOC:   avg {:.1f} GB/s/chip (min {:.1f}, max {:.1f}), total {:.1f} GB/s",
+                noc_sum_gbps / noc_devs,
+                noc_min_gbps,
+                noc_max_gbps,
+                noc_sum_gbps);
+        }
+        if (eth_links != 0) {
+            out += fmt::format(
+                "\n  ETH:   avg {:.1f} GB/s/link TX (min {:.1f}, max {:.1f}), total {:.1f} GB/s over {} links",
+                eth_total_gbps / eth_links,
+                eth_link_min_gbps,
+                eth_link_max_gbps,
+                eth_total_gbps,
+                eth_links);
+        }
+        if (!cfg.determinism) {
+            out += "\n  Determinism: disabled (PV_DETERMINISM=0)";
+        } else {
+            std::string det;
+            auto append_det = [&](const char* name, bool active, bool passed) {
+                if (!active) {
+                    return;
+                }
+                if (!det.empty()) {
+                    det += ", ";
+                }
+                det += fmt::format("{}={}", name, passed ? "PASS" : "FAIL");
+            };
+            append_det("TRISC", cfg.trisc.on, trisc_det_ok);
+            append_det("DRAM", cfg.dram.on, dram_det_ok);
+            append_det("NOC", cfg.noc.on, noc_det_ok);
+            append_det("ETH", eth_links != 0, eth_det_ok);
+            out += fmt::format("\n  Determinism: {}", det.empty() ? "none" : det);
+        }
+        log_info(LogTest, "{}", out);
+    }
+};
+
+/// Reports every generator and checks it. Tensix utilization and bandwidth are
+/// only checked against expectations when the generator runs without the other
 /// Tensix generators, since they share L1, the NOC and the power budget.
-bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscConsensus& trisc_consensus) {
+/// Ethernet rate-mode floors scale by each link's measured AICLK.
+bool report(
+    const DeviceRun& run,
+    const PvConfig& cfg,
+    double seconds,
+    bool log_per_link,
+    TriscConsensus& trisc_consensus,
+    ClusterSummary& summary) {
     bool ok = true;
     std::vector<CoreCoord> all_cores;
     for (const auto& core : run.grid) {
         all_cores.push_back(core);
     }
     const double duty = cfg.duty.fraction();
+    uint64_t dev_max_elapsed = 0;
 
     if (cfg.trisc.on) {
         double min_pct = 1e9, max_pct = 0, sum_pct = 0;
@@ -1350,8 +1531,15 @@ bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscCons
             sum_pct += pct;
             max_elapsed = std::max(max_elapsed, r.elapsed);
         }
+        dev_max_elapsed = std::max(dev_max_elapsed, max_elapsed);
         const uint32_t n = all_cores.size() - idle_cores;
         const double avg_pct = n ? sum_pct / n : 0.0;
+        if (n != 0) {
+            summary.trisc_min_pct = std::min(summary.trisc_min_pct, avg_pct);
+            summary.trisc_max_pct = std::max(summary.trisc_max_pct, avg_pct);
+            summary.trisc_sum_pct += avg_pct;
+            ++summary.trisc_devs;
+        }
         log_info(
             LogTest,
             "Device {}: TRISC – FPU utilization avg {:.1f}% (min {:.1f}%, max {:.1f}%) over {} cores; "
@@ -1366,7 +1554,9 @@ bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscCons
             log_error(LogTest, "Device {}: TRISC – {} core(s) reported no loops", run.device->id(), idle_cores);
             ok = false;
         }
-        ok &= validate_compute_output(run, cfg, all_cores, core_loops, trisc_consensus);
+        const bool trisc_out_ok = validate_compute_output(run, cfg, all_cores, core_loops, trisc_consensus);
+        ok &= trisc_out_ok;
+        summary.trisc_det_ok &= trisc_out_ok;
         const double expected = kFpuFullPct * cfg.trisc.expected_fraction() * duty;
         if (expected > 0 && !cfg.dram.on && !cfg.noc.on) {
             if (std::abs(avg_pct - expected) > kFpuTolerancePct) {
@@ -1383,12 +1573,19 @@ bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscCons
     }
     if (cfg.dram.on) {
         const auto r = report_movers(run, "DRAM reads", pv::kDramRecord, cfg.dram.xfer_bytes, all_cores, seconds);
+        dev_max_elapsed = std::max(dev_max_elapsed, r.max_elapsed);
+        summary.dram_min_gbps = std::min(summary.dram_min_gbps, r.total_gbps);
+        summary.dram_max_gbps = std::max(summary.dram_max_gbps, r.total_gbps);
+        summary.dram_sum_gbps += r.total_gbps;
+        ++summary.dram_devs;
         ok &= r.all_cores_moved;
         if (cfg.determinism) {
-            ok &= validate_dram_determinism(run, cfg, all_cores);
+            const bool dram_det_ok = validate_dram_determinism(run, cfg, all_cores);
+            ok &= dram_det_ok;
+            summary.dram_det_ok &= dram_det_ok;
         }
         const double expected = kDramBankGBps * run.num_banks * cfg.dram.expected_fraction() * duty;
-        if (expected > 0 && !cfg.trisc.on && !cfg.noc.on) {
+        if (expected > 0 && !cfg.trisc.on && !cfg.noc.on && cfg.dram.xfer_bytes == kDramDefaultXferBytes) {
             ok &= check_floor(run, "DRAM GB/s", r.total_gbps, kFloorFraction * expected);
         }
     }
@@ -1398,12 +1595,19 @@ bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscCons
             sources.push_back(core);
         }
         const auto r = report_movers(run, "NOC writes", pv::kNocRecord, cfg.noc.xfer_bytes, sources, seconds);
+        dev_max_elapsed = std::max(dev_max_elapsed, r.max_elapsed);
+        summary.noc_min_gbps = std::min(summary.noc_min_gbps, r.total_gbps);
+        summary.noc_max_gbps = std::max(summary.noc_max_gbps, r.total_gbps);
+        summary.noc_sum_gbps += r.total_gbps;
+        ++summary.noc_devs;
         ok &= r.all_cores_moved && !sources.empty();
         if (cfg.determinism) {
-            ok &= validate_noc_determinism(run, cfg);
+            const bool noc_det_ok = validate_noc_determinism(run, cfg);
+            ok &= noc_det_ok;
+            summary.noc_det_ok &= noc_det_ok;
         }
         const double expected = kNocRouteGBps * cfg.noc.expected_fraction() * duty;
-        if (expected > 0 && !cfg.trisc.on && !cfg.dram.on) {
+        if (expected > 0 && !cfg.trisc.on && !cfg.dram.on && cfg.noc.xfer_bytes == kNocMaxXferBytes) {
             ok &= check_floor(run, "NOC GB/s per route", r.per_core_gbps, kFloorFraction * expected);
         }
     }
@@ -1411,43 +1615,65 @@ bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscCons
         std::vector<uint32_t> readback;
         detail::ReadFromBuffer(run.eth_timing_buffer, readback);
         constexpr size_t words_per_page = kEthTimingPageBytes / sizeof(uint32_t);
-        const double link_floor = kFloorFraction * kEthLinkGBps * cfg.eth.expected_fraction() * duty;
+        const bool check_eth_floor = cfg.eth.xfer_bytes == kEthMaxXferBytes;
+        const bool eth_rate_paced = cfg.eth.mode == pv::kModeSmooth;
+        const double base_expected = run.eth_link_gbps * cfg.eth.expected_fraction() * duty;
         double total = 0;
+        double min_link = 1e9, max_link = 0;
+        uint64_t eth_max_elapsed = 0;
         uint64_t eth_checks = 0;
         uint32_t eth_det_bad = 0;
         for (size_t i = 0; i < run.links.size(); ++i) {
             const auto& link = run.links[i];
             const size_t off = i * words_per_page;
-            const uint32_t sent = readback.size() >= off + 4 ? readback[off + 2] : 0;
-            const uint32_t received = readback.size() >= off + 4 ? readback[off + 3] : 0;
+            const uint64_t elapsed =
+                readback.size() >= off + 6 ? (static_cast<uint64_t>(readback[off + 1]) << 32) | readback[off + 0] : 0;
+            const uint64_t sent =
+                readback.size() >= off + 6 ? (static_cast<uint64_t>(readback[off + 3]) << 32) | readback[off + 2] : 0;
+            const uint64_t received =
+                readback.size() >= off + 6 ? (static_cast<uint64_t>(readback[off + 5]) << 32) | readback[off + 4] : 0;
+            eth_max_elapsed = std::max(eth_max_elapsed, elapsed);
             const bool complete = sent != 0 && received != 0;
             ok &= complete;
             const double gbps = static_cast<double>(sent) * cfg.eth.xfer_bytes / seconds / 1e9;
             total += gbps;
-            log_info(
-                LogTest,
-                "Device {} ETH ({},{}) ↔ chip {} ({},{}): TX {:.1f} GB/s ({} sent, {} received){}",
-                run.device->id(),
-                link.core.x,
-                link.core.y,
-                link.peer_chip,
-                link.peer_core.x,
-                link.peer_core.y,
-                gbps,
-                sent,
-                received,
-                complete ? "" : "  INCOMPLETE");
+            min_link = std::min(min_link, gbps);
+            max_link = std::max(max_link, gbps);
+            summary.eth_link_min_gbps = std::min(summary.eth_link_min_gbps, gbps);
+            summary.eth_link_max_gbps = std::max(summary.eth_link_max_gbps, gbps);
+            summary.eth_total_gbps += gbps;
+            ++summary.eth_links;
+
+            const double link_aiclk_hz = (elapsed > 0 && seconds > 0) ? (elapsed / seconds) : kNominalAiclkHz;
+            // Smooth ETH paces in AICLK ticks, so scale the expected rate by
+            // the link's measured clock when AICLK throttles below nominal.
+            const double clock_scale = eth_rate_paced ? std::min(1.0, link_aiclk_hz / kNominalAiclkHz) : 1.0;
+            const double link_floor =
+                (check_eth_floor && base_expected > 0) ? (kFloorFraction * base_expected * clock_scale) : 0.0;
+            bool link_ok = complete;
+            if (link_floor > 0) {
+                link_ok &= check_floor(run, "ETH link TX GB/s", gbps, link_floor);
+            }
+            if (log_per_link || !link_ok) {
+                log_info(
+                    LogTest,
+                    "Device {} ETH ({},{}) ↔ chip {} ({},{}): TX {:.1f} GB/s ({} sent, {} received, ~{:.0f} MHz){}",
+                    run.device->id(),
+                    link.core.x,
+                    link.core.y,
+                    link.peer_chip,
+                    link.peer_core.x,
+                    link.peer_core.y,
+                    gbps,
+                    sent,
+                    received,
+                    link_aiclk_hz / 1e6,
+                    complete ? "" : "  INCOMPLETE");
+            }
+            ok &= link_ok;
             if (cfg.determinism) {
                 const ErrRecord err =
-                    readback.size() >= off + 10
-                        ? ErrRecord{
-                              readback[off + 4],
-                              readback[off + 5],
-                              readback[off + 6],
-                              readback[off + 7],
-                              readback[off + 8],
-                              readback[off + 9]}
-                        : ErrRecord{};
+                    readback.size() >= off + 13 ? decode_err_record(&readback[off + 6], 7) : ErrRecord{};
                 eth_checks += err.checks;
                 if (err.mismatches != 0) {
                     ++eth_det_bad;
@@ -1478,19 +1704,21 @@ bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscCons
                         received);
                 }
             }
-            if (link_floor > 0) {
-                ok &= check_floor(run, "ETH link TX GB/s", gbps, link_floor);
-            }
         }
+        dev_max_elapsed = std::max(dev_max_elapsed, eth_max_elapsed);
         log_info(
             LogTest,
-            "Device {}: ETH – {:.1f} GB/s TX over {} links (RX is symmetric)",
+            "Device {}: ETH – {:.1f} GB/s TX over {} links (min {:.1f}, avg {:.1f}, max {:.1f} GB/s; RX is symmetric)",
             run.device->id(),
             total,
-            run.links.size());
+            run.links.size(),
+            min_link,
+            total / run.links.size(),
+            max_link);
         if (cfg.determinism) {
             if (eth_det_bad != 0) {
                 ok = false;
+                summary.eth_det_ok = false;
             } else {
                 log_info(
                     LogTest,
@@ -1501,18 +1729,24 @@ bool report(const DeviceRun& run, const PvConfig& cfg, double seconds, TriscCons
             }
         }
     }
+    if (dev_max_elapsed > 0 && seconds > 0) {
+        summary.record_aiclk(dev_max_elapsed / seconds / 1e6);
+    }
     return ok;
 }
 
 bool run_power_virus(
     const std::vector<shared_ptr<distributed::MeshDevice>>& mesh_devices, const PvDefaults& defaults = {}) {
     const PvConfig cfg = read_config(defaults);
+    const std::string super_sync_desc =
+        cfg.super_sync ? "true (start-only barrier; use PV_DUTY_CYCLE_PCT / PV_DUTY_QUIET_512 for periodic steps)"
+                       : "false";
     log_info(
         LogTest,
         "Power virus: duration={}, super_sync={}, duty cycle={}, determinism={}\n"
         "  TRISC: {}\n  DRAM:  {}\n  NOC:   {}\n  ETH:   {}",
         cfg.duration_s == 0 ? std::string("until Ctrl-C") : fmt::format("{} s", cfg.duration_s),
-        cfg.super_sync,
+        super_sync_desc,
         cfg.duty.describe(),
         cfg.determinism,
         cfg.trisc.describe(),
@@ -1584,13 +1818,18 @@ bool run_power_virus(
     log_info(LogTest, "All generators stopped");
 
     bool ok = true;
+    const bool log_per_link = cfg.verbose || runs.size() <= 8;
     TriscConsensus trisc_consensus;
+    ClusterSummary summary;
     for (const auto& run : runs) {
-        ok &= report(run, cfg, seconds, trisc_consensus);
+        ok &= report(run, cfg, seconds, log_per_link, trisc_consensus, summary);
     }
     if (cfg.trisc.on && cfg.determinism) {
-        ok &= trisc_consensus.verify(runs.size());
+        const bool consensus_ok = trisc_consensus.verify(runs.size());
+        ok &= consensus_ok;
+        summary.trisc_det_ok &= consensus_ok;
     }
+    summary.log(cfg, runs.size(), seconds, ok);
     return ok;
 }
 

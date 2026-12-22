@@ -486,6 +486,7 @@ ALWI void pv_pack(
     volatile tt_l1_ptr uint32_t* out_base = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_output_addr);
     volatile tt_l1_ptr uint32_t* gold_a_base = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_golden_a_addr);
     volatile tt_l1_ptr uint32_t* gold_b_base = reinterpret_cast<volatile tt_l1_ptr uint32_t*>(l1_golden_b_addr);
+    bool golden_captured = false;
     pv::ErrTracker err;
 
     for (uint32_t i = 0; !reached_final(i, final_ptr); i++) {
@@ -500,12 +501,16 @@ ALWI void pv_pack(
             invalidate_l1_cache();
 
             const uint32_t pair_idx = i >> 1;
-            const uint32_t off = (pair_idx & (kNumSlices - 1)) * kDetSliceWords;
+            const uint32_t slice = pair_idx & (kNumSlices - 1);
+            const uint32_t off = slice * kDetSliceWords;
             volatile tt_l1_ptr uint32_t* out_p = out_base + off;
             volatile tt_l1_ptr uint32_t* gold_p = ((i & 1u) ? gold_b_base : gold_a_base) + off;
-            if (pair_idx < kNumSlices) {
+            if (!golden_captured) {
                 for (uint32_t w = 0; w < kDetSliceWords; w++) {
                     gold_p[w] = out_p[w];
+                }
+                if (slice == kNumSlices - 1 && (i & 1u) != 0) {
+                    golden_captured = true;
                 }
             } else {
                 uint32_t diff = 0;

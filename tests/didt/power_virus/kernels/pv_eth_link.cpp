@@ -21,11 +21,11 @@
 //
 // L1 layout from runtime arg l1_base (unreserved ETH L1), see pv_common.hpp:
 //   [0, 16)   handshake word (written by peer)
-//   [32, 48)  FIN word (written by peer): [magic, peer_sent, 0, 0]
+//   [32, 48)  FIN word (written by peer): [magic, peer_sent_lo, peer_sent_hi, 0]
 //   [48, 64)  FIN staging (sent to the peer's FIN word)
 //   [64, 80)  STOP word (written by the host)
-//   [80, 128) timing + determinism record staging, persisted to DRAM at the end
-//   [128, ...) region A: num_slots × (xfer_bytes + 16 B sync)
+//   [80, 144) timing + determinism record staging, persisted to DRAM at the end
+//   [192, ...) region A: num_slots × (xfer_bytes + 16 B sync)
 //   [...]     region B: same size
 // Role 0 sends from region A and receives into region B; role 1 is mirrored,
 // so a payload sent from slot i lands in the peer's receive slot i.
@@ -45,10 +45,11 @@
 //   0: l1_base
 //   1: role          – 0 or 1 (opposite on the peer)
 //   2: dram_timing_bank_id
-//   3: dram_timing_addr – DRAM address (in bank) for the 48 B timing+err record
+//   3: dram_timing_addr – DRAM address (in bank) for the 64 B timing+err record
 //
 // Timing+err record:
-//   [elapsed_lo, elapsed_hi, sent, received, mismatches, checks, first_iter, first_word, first_expected, first_actual]
+//   [elapsed_lo, elapsed_hi, sent_lo, sent_hi, received_lo, received_hi,
+//    mismatches, checks_lo, first_iter, first_word, first_expected, first_actual, checks_hi, 0, 0, 0]
 
 #include <cstdint>
 #include "api/dataflow/dataflow_api.h"
@@ -163,9 +164,9 @@ void kernel_main() {
     uint32_t tx_wr = 0;  // next TX slot to send
     uint32_t tx_rd = 0;  // oldest TX slot awaiting ack
     uint32_t tx_inflight = 0;
-    uint32_t sent = 0;
+    uint64_t sent = 0;
     uint32_t rx_rd = 0;  // next RX slot expected
-    uint32_t received = 0;
+    uint64_t received = 0;
 
     bool sending = true;  // own send window still open
     bool fin_sent = false;
@@ -195,7 +196,9 @@ void kernel_main() {
         }
         if (!sending && !fin_sent && !eth_txq_is_busy()) {
             fin_out[0] = kFinMagic;
-            fin_out[1] = sent;
+            fin_out[1] = static_cast<uint32_t>(sent);
+            fin_out[2] = static_cast<uint32_t>(sent >> 32);
+            fin_out[3] = 0;
             eth_send_bytes_over_channel_payload_only_unsafe_one_packet(
                 reinterpret_cast<uint32_t>(fin_out), fin_addr, 16);
             fin_sent = true;
@@ -260,7 +263,7 @@ void kernel_main() {
                         const uint32_t act0 = rx_payload[0];
                         const uint32_t exp0 = pv::eth_expected_word(rx_rd, 0);
                         if (__builtin_expect(act0 != exp0, 0)) {
-                            err.record_mismatch(received, rx_rd * xfer_words, exp0, act0);
+                            err.record_mismatch(static_cast<uint32_t>(received), rx_rd * xfer_words, exp0, act0);
                         }
                         poisoned_mask &= ~(1u << rx_rd);
                     }
@@ -278,7 +281,7 @@ void kernel_main() {
                             const uint32_t act = rx_payload[idx];
                             const uint32_t exp = pv::eth_expected_word(rx_rd, idx);
                             if (act != exp) {
-                                err.record_mismatch(received, rx_rd * xfer_words + idx, exp, act);
+                                err.record_mismatch(static_cast<uint32_t>(received), rx_rd * xfer_words + idx, exp, act);
                             }
                         }
                     }
@@ -298,8 +301,11 @@ void kernel_main() {
         }
 
         // --- done: own FIN out, own payloads all acked, peer finished and drained ---
-        if (fin_sent && tx_inflight == 0 && fin_in[0] == kFinMagic && received == fin_in[1]) {
-            break;
+        if (fin_sent && tx_inflight == 0 && fin_in[0] == kFinMagic) {
+            const uint64_t peer_sent = (static_cast<uint64_t>(fin_in[2]) << 32) | fin_in[1];
+            if (received == peer_sent) {
+                break;
+            }
         }
 
         if (++iter == kRoutingInterval) {
@@ -315,7 +321,7 @@ void kernel_main() {
     if constexpr (check_det) {
         invalidate_l1_cache();
         // Full end-of-run check of every received RX slot and every TX slot.
-        const uint32_t filled_slots = received < num_slots ? received : num_slots;
+        const uint32_t filled_slots = received < num_slots ? static_cast<uint32_t>(received) : num_slots;
         for (uint32_t s = 0; s < filled_slots; s++) {
             volatile tt_l1_ptr uint32_t* rx_payload =
                 reinterpret_cast<volatile tt_l1_ptr uint32_t*>(rx_base + s * slot_stride);
@@ -324,7 +330,7 @@ void kernel_main() {
                 const uint32_t act = rx_payload[w];
                 const uint32_t exp = pv::eth_expected_word(s, w);
                 if (act != exp) {
-                    err.record_mismatch(received, s * xfer_words + w, exp, act);
+                    err.record_mismatch(static_cast<uint32_t>(received), s * xfer_words + w, exp, act);
                 }
             }
             err.checks++;
@@ -348,9 +354,11 @@ void kernel_main() {
     }
     timing[0] = static_cast<uint32_t>(elapsed);
     timing[1] = static_cast<uint32_t>(elapsed >> 32);
-    timing[2] = sent;
-    timing[3] = received;
-    err.store(timing + 4);
+    timing[2] = static_cast<uint32_t>(sent);
+    timing[3] = static_cast<uint32_t>(sent >> 32);
+    timing[4] = static_cast<uint32_t>(received);
+    timing[5] = static_cast<uint32_t>(received >> 32);
+    err.store(timing + 6);
     const uint64_t dst = get_noc_addr_from_bank_id<true>(dram_timing_bank_id, dram_timing_addr);
     noc_async_write(reinterpret_cast<uint32_t>(timing), dst, pv::kEthTimingBytes);
     eth_noc_async_write_barrier();
