@@ -9,7 +9,7 @@ import torch.nn.functional as F
 
 import ttnn
 from tests.ttnn.utils_for_testing import assert_numeric_metrics, assert_with_pcc, merge_gate_subset
-from tt_py_test_utils_common.utility_functions import torch_random
+from tt_py_test_utils_common.utility_functions import run_for_wormhole_b0_or_blackhole, torch_random
 
 TEST_PADDING_VALUE = -42
 
@@ -2037,3 +2037,153 @@ def test_sharded_softmax_supported_geometry(device, case):
     expected, run = _sharded_softmax_case(device, case)
     actual = ttnn.to_torch(run()).float()
     assert torch.allclose(actual, expected.float(), atol=2e-2), f"max error {(actual - expected).abs().max()}"
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 1, 32, 17),
+        (1, 1, 32, 32),
+        (1, 2, 32, 50),
+        (1, 2, 64, 96),
+        (1, 4, 64, 128),
+        (1, 8, 128, 512),
+        (1, 2, 32, 1024),
+        (1, 1, 16384, 160),
+    ],
+)
+@pytest.mark.parametrize("pattern", ["randn_wide", "closely_spaced"])
+def test_softmax_float32_exact_sfpu_accuracy(device, shape, pattern):
+    """Verify the exact-FP32 SFPU softmax path preserves full IEEE-754 FP32 precision
+    without TF32/BF16 FPU truncation across tile-aligned and non-tile-aligned widths."""
+    torch.manual_seed(0)
+    if pattern == "randn_wide":
+        torch_input = torch.randn(shape, dtype=torch.float32) * 5.0
+    else:
+        # Large constant offset + fine FP32 variations exposes TF32/BF16 truncation immediately
+        torch_input = 100.0 + torch.randn(shape, dtype=torch.float32) * 1e-2
+
+    expected = F.softmax(torch_input.double(), dim=-1).float()
+
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_output = ttnn.softmax(
+        ttnn_input,
+        dim=-1,
+        compute_kernel_config=compute_config,
+        numeric_stable=True,
+    )
+    actual = ttnn.to_torch(ttnn_output).float()
+
+    rel_l2 = torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())
+    max_abs = (actual - expected).abs().max().item()
+    assert rel_l2 < 1e-6, f"shape={shape} pattern={pattern}: rel_l2={rel_l2:.3e} >= 1e-6 (max_abs={max_abs:.3e})"
+    assert max_abs < 1e-6, f"shape={shape} pattern={pattern}: max_abs={max_abs:.3e} >= 1e-6 (rel_l2={rel_l2:.3e})"
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize("shape", [(1, 1, 32, 50), (1, 2, 64, 128)])
+def test_softmax_float32_exact_sfpu_l1_interleaved(device, shape):
+    """Verify the exact-FP32 SFPU path on L1-interleaved tensors (non-double-buffered, single-NOC)."""
+    torch.manual_seed(1)
+    torch_input = 100.0 + torch.randn(shape, dtype=torch.float32) * 1e-2
+    expected = F.softmax(torch_input.double(), dim=-1).float()
+
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    ttnn_input = ttnn.from_torch(
+        torch_input,
+        dtype=ttnn.float32,
+        layout=ttnn.TILE_LAYOUT,
+        device=device,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+    )
+    ttnn_output = ttnn.softmax(
+        ttnn_input,
+        dim=-1,
+        memory_config=ttnn.L1_MEMORY_CONFIG,
+        compute_kernel_config=compute_config,
+        numeric_stable=True,
+    )
+    actual = ttnn.to_torch(ttnn_output).float()
+
+    rel_l2 = torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())
+    max_abs = (actual - expected).abs().max().item()
+    assert rel_l2 < 1e-6, f"L1 shape={shape}: rel_l2={rel_l2:.3e} >= 1e-6 (max_abs={max_abs:.3e})"
+    assert max_abs < 1e-6, f"L1 shape={shape}: max_abs={max_abs:.3e} >= 1e-6 (rel_l2={rel_l2:.3e})"
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize("shape", [(1, 1, 32, 8192), (1, 1, 32, 8209)])
+def test_softmax_float32_large_kernel_fallback(device, shape):
+    """Verify wide FP32 inputs exceeding L1 capacity fall back cleanly from exact_fp32_softmax to the
+    streaming large kernel (restoring block_size, out0_t, and row_stride)."""
+    torch.manual_seed(2)
+    torch_input = torch.randn(shape, dtype=torch.float32) * 2.0
+    expected = F.softmax(torch_input.double(), dim=-1).float()
+
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+    ttnn_output = ttnn.softmax(
+        ttnn_input,
+        dim=-1,
+        compute_kernel_config=compute_config,
+        numeric_stable=True,
+    )
+    actual = ttnn.to_torch(ttnn_output).float()
+
+    assert_with_pcc(expected, actual, 0.9999)
+    max_abs = (actual - expected).abs().max().item()
+    assert max_abs < 1e-3, f"large fallback shape={shape}: max_abs={max_abs:.3e} >= 1e-3"
+
+
+@run_for_wormhole_b0_or_blackhole()
+@pytest.mark.parametrize(
+    "shape",
+    [
+        (1, 2, 64, 128),  # < 6 MiB DRAM I/O (single-NOC)
+        (1, 1, 16384, 160),  # 20 MiB DRAM I/O (>= 6 MiB dual-NOC split)
+    ],
+)
+def test_softmax_float32_exact_sfpu_program_cache_repeat(device, shape):
+    """Verify repeated calls (program-cache hits) on both single-NOC and >= 6 MiB dual-NOC exact-FP32
+    paths update tensor bindings and produce exact results on distinct inputs."""
+    compute_config = ttnn.init_device_compute_kernel_config(
+        device.arch(),
+        math_fidelity=ttnn.MathFidelity.HiFi4,
+        math_approx_mode=False,
+        fp32_dest_acc_en=True,
+    )
+    for seed in (10, 20):
+        torch.manual_seed(seed)
+        torch_input = 100.0 + torch.randn(shape, dtype=torch.float32) * 1e-2
+        expected = F.softmax(torch_input.double(), dim=-1).float()
+
+        ttnn_input = ttnn.from_torch(torch_input, dtype=ttnn.float32, layout=ttnn.TILE_LAYOUT, device=device)
+        ttnn_output = ttnn.softmax(
+            ttnn_input,
+            dim=-1,
+            compute_kernel_config=compute_config,
+            numeric_stable=True,
+        )
+        actual = ttnn.to_torch(ttnn_output).float()
+
+        rel_l2 = torch.linalg.norm((actual - expected).double()) / torch.linalg.norm(expected.double())
+        max_abs = (actual - expected).abs().max().item()
+        assert rel_l2 < 1e-6, f"shape={shape} seed={seed}: rel_l2={rel_l2:.3e} >= 1e-6 (max_abs={max_abs:.3e})"
+        assert max_abs < 1e-6, f"shape={shape} seed={seed}: max_abs={max_abs:.3e} >= 1e-6 (rel_l2={rel_l2:.3e})"

@@ -22,6 +22,8 @@ void kernel_main() {
 
     constexpr std::uint32_t num_datum_padded = get_arg(args::num_datum_padded);
     constexpr std::uint32_t tile_hw = get_arg(args::tile_hw);
+    constexpr std::uint32_t out0_pad = get_arg(args::out0_pad);
+    constexpr std::uint32_t out0_write_block_tiles = get_arg(args::out0_write_blk);
 
     constexpr auto dfb_id_out0 = dfb::out0;
     constexpr std::uint32_t onetile = 1;
@@ -55,23 +57,24 @@ void kernel_main() {
     std::uint32_t tile_id = tile_offset;
     // num_rows below divides by Wt; guard against a zero-work core rather than trapping on 0/0.
     if (num_tiles > 0 && Wt > 0) {
-        // Uniform blocks tile the CB capacity, so a row that blk divides needs no realignment.
-        const std::uint32_t out0_pad = (Wt % blk == 0) ? 0 : (((blk * 2) - (Wt % (blk * 2))) % (blk * 2));
         const std::uint32_t num_rows = num_tiles / Wt;
         for (std::uint32_t row = 0; row < num_rows; ++row) {
-            for (std::uint32_t wt = 0; wt < Wt; wt += blk) {
-                const std::uint32_t rem = (wt + blk > Wt) ? (Wt - wt) : blk;  // clamped final block of each row
-                dfb_id_out0_obj.wait_front(static_cast<uint16_t>(rem));
+            for (std::uint32_t wt = 0; wt < Wt; wt += out0_write_block_tiles) {
+                std::uint32_t tiles_in_chunk = out0_write_block_tiles;
+                if (wt + out0_write_block_tiles > Wt) {
+                    tiles_in_chunk = Wt - wt;
+                }
+                dfb_id_out0_obj.wait_front(static_cast<uint16_t>(tiles_in_chunk));
 
                 std::uint32_t read_offset = 0;
-                for (std::uint32_t j = 0; j < rem; j++) {
+                for (std::uint32_t j = 0; j < tiles_in_chunk; j++) {
                     noc.async_write(
                         dfb_id_out0_obj, s, tile_bytes, {.offset_bytes = read_offset}, {.page_id = tile_id});
                     tile_id++;
                     read_offset += tile_bytes;
                 }
                 noc.async_write_barrier();
-                dfb_id_out0_obj.pop_front(static_cast<uint16_t>(rem));
+                dfb_id_out0_obj.pop_front(static_cast<uint16_t>(tiles_in_chunk));
             }
             if (out0_pad > 0) {
                 dfb_id_out0_obj.wait_front(static_cast<uint16_t>(out0_pad));
