@@ -598,6 +598,87 @@ void kernel_main() {
     }
 }
 
+// Test helper (not a public API): the source of a compute kernel that evaluates `expression` with a LocalTensorAccessor
+// "a" on binding "a" and a Scratchpad "pad" on binding "pad".
+std::string MakeCheckMemoryAccessKernelSource(const std::string& expression) {
+    return R"(
+#include <type_traits>
+#include "api/scratchpad.h"
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> a(tensor::a);
+    Scratchpad<uint32_t> pad(scratch::pad);
+    (void)a;
+    (void)pad;
+    (void)()" +
+           expression + R"();
+}
+)";
+}
+
+TEST_F(LLKOperandInterop, CheckMemoryAccessWithATypedOffsetCompiles) {
+    // check_memory_access takes an ElementOffset or a ByteOffset on a LocalTensorAccessor or a Scratchpad, with an
+    // optional extent that may be 0. It is declared in and out of LLK debug mode.
+    for (const LLKDebugMode llk_debug_mode : {LLKDebugMode::ENABLE, LLKDebugMode::DISABLE}) {
+        for (const std::string expression : {
+                 "check_memory_access(a, ElementOffset{0})",
+                 "check_memory_access(a, ElementOffset{1}, 4)",
+                 "check_memory_access(a, ElementOffset{1}, 0)",
+                 "check_memory_access(a, ByteOffset{4}, 16)",
+                 "check_memory_access(a, ByteOffset{4}, 0)",
+                 "check_memory_access(pad, ElementOffset{0})",
+                 "check_memory_access(pad, ElementOffset{1}, 4)",
+                 "check_memory_access(pad, ElementOffset{1}, 0)",
+                 "check_memory_access(pad, ByteOffset{4}, 16)",
+                 "check_memory_access(pad, ByteOffset{4}, 0)",
+             }) {
+            SCOPED_TRACE(expression);
+            const ProgramSpec spec =
+                MakeBoundsCheckPolicySourcesProgramSpec(MakeCheckMemoryAccessKernelSource(expression), llk_debug_mode);
+            ASSERT_TRUE(spec.kernels[1].is_compute_kernel());
+
+            EXPECT_NO_THROW(Program(*mesh_device_, spec));
+        }
+    }
+}
+
+TEST_F(LLKOperandInterop, CheckMemoryAccessReturnsAnAccessValidity) {
+    // check_memory_access returns an AccessValidity on each source.
+    const ProgramSpec spec = MakeBoundsCheckPolicySourcesProgramSpec(
+        MakeCheckMemoryAccessKernelSource(
+            "[&] {"
+            "    static_assert(std::is_same_v<decltype(check_memory_access(a, ElementOffset{0})), AccessValidity>);"
+            "    static_assert(std::is_same_v<decltype(check_memory_access(pad, ByteOffset{0})), AccessValidity>);"
+            "    return check_memory_access(pad, ElementOffset{0}) != AccessValidity::Invalid;"
+            "}()"),
+        LLKDebugMode::ENABLE);
+
+    EXPECT_NO_THROW(Program(*mesh_device_, spec));
+}
+
+TEST_F(LLKOperandInterop, CheckMemoryAccessWithoutATypedOffsetFailsToCompile) {
+    // check_memory_access takes an offset spelled out at the call site: a bare integer and a braced offset do not
+    // compile.
+    for (const std::string expression : {
+             "check_memory_access(a, 0u)",
+             "check_memory_access(pad, 0u)",
+             "check_memory_access(a, {1})",
+             "check_memory_access(pad, {1})",
+             "check_memory_access(a, {})",
+         }) {
+        SCOPED_TRACE(expression);
+        const ProgramSpec spec = MakeBoundsCheckPolicySourcesProgramSpec(
+            MakeCheckMemoryAccessKernelSource(expression), LLKDebugMode::ENABLE);
+
+        // The call is found but rejected: a name that is not declared at all would also fail to compile.
+        EXPECT_THAT(
+            [&] { Program(*mesh_device_, spec); },
+            ::testing::ThrowsMessage<std::exception>(::testing::AllOf(
+                ::testing::HasSubstr("check_memory_access"),
+                ::testing::Not(::testing::HasSubstr("was not declared")))));
+    }
+}
+
 }  // namespace CMAKE_UNIQUE_NAMESPACE
 }  // namespace
 }  // namespace tt::tt_metal::experimental

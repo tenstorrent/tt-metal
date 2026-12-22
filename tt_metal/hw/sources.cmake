@@ -36,6 +36,8 @@ set(HW_JIT_API_HEADERS
     inc/api/kernel_thread_globals.h
     inc/api/llk_operand_from_tokens.h
     inc/api/bounds_check_policy.h
+    inc/api/access_validity.h
+    inc/api/offset.h
     inc/api/tensor/tensor_accessor.h
     inc/api/tensor/tensor_accessor_args.h
     inc/api/tensor/tensor_binding_token.h
@@ -326,6 +328,7 @@ set(HW_JIT_API_HEADERS
     inc/internal/ethernet/tunneling.h
     inc/internal/local_mem/address_access.h
     inc/internal/local_mem/noc_traits.h
+    inc/internal/local_mem/region_check.h
     inc/internal/tensor/array_wrapper.h
     inc/internal/tensor/binding_id.h
     inc/internal/tensor/const.h

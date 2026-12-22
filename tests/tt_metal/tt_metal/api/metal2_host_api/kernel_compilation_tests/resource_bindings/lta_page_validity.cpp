@@ -3,8 +3,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // JIT-compile tests for tensor_accessor::is_local_page_valid and are_local_bytes_valid, the device rules for which
-// pages of a node's L1 region hold tensor data. Each kernel checks the rules with static_assert, so a wrong answer
-// fails the compile (mock Wormhole or Blackhole).
+// pages of a node's L1 region hold tensor data, and for check_memory_access, the kernel query of that rule. Each kernel
+// checks with static_assert, so a wrong answer fails the compile (mock Wormhole or Blackhole).
 
 #include <gtest/gtest.h>
 #include <string>
@@ -163,7 +163,8 @@ TEST_F(ProgramSpecTestGen1, CPU_OnlyTheFirstValidPagesOfAnInterleavedBankAreVali
 }
 
 // 3 x 3 pages of 16 bytes in shards of 2 x 2 pages on 4 banks: bank 1 holds shard (0, 1), whose local pages {0, 2}
-// hold data and {1, 3} are padding. A byte range passes only when every page it touches holds data.
+// hold data and {1, 3} are padding. A byte range passes only when every page it touches holds data. check_local_bytes
+// applies the same rule to a range given in 64 bits: a range may end at the last byte of the address space.
 constexpr const char* kByteRangeSource = R"(
 #include "internal/tensor/lta_layout.h"
 using namespace tensor_accessor;
@@ -182,11 +183,21 @@ static_assert(!are_local_bytes_valid(kLayout, 16, /*byte_offset=*/0xFFFFFFF0u, /
 constexpr LtaLayout kInterleaved = make_interleaved_lta_layout(/*num_valid_pages=*/2);
 static_assert(are_local_bytes_valid(kInterleaved, 16, /*byte_offset=*/8, /*num_bytes=*/24));
 static_assert(!are_local_bytes_valid(kInterleaved, 16, /*byte_offset=*/8, /*num_bytes=*/25));
+// A bank whose pages of data fill the address space: a range may end at its last byte, but not past it.
+constexpr LtaLayout kWholeAddressSpace = make_interleaved_lta_layout(/*num_valid_pages=*/0x10000000u);
+constexpr AccessValidity kValid = AccessValidity::Valid;
+constexpr AccessValidity kInvalid = AccessValidity::Invalid;
+static_assert(are_local_bytes_valid(kWholeAddressSpace, 16, /*byte_offset=*/0xFFFFFFF0u, /*num_bytes=*/16));
+static_assert(check_local_bytes(kWholeAddressSpace, 16, /*byte_offset=*/0xFFFFFFF0u, /*num_bytes=*/16) == kValid);
+static_assert(check_local_bytes(kWholeAddressSpace, 16, /*byte_offset=*/0, /*num_bytes=*/0x100000000ull) == kValid);
+static_assert(check_local_bytes(kWholeAddressSpace, 16, /*byte_offset=*/0xFFFFFFF0u, /*num_bytes=*/17) == kInvalid);
+static_assert(check_local_bytes(kWholeAddressSpace, 16, /*byte_offset=*/0x100000000ull, /*num_bytes=*/1) == kInvalid);
 void kernel_main() {}
 )";
 
 TEST_F(ProgramSpecTestGen1, CPU_AByteRangeIsValidOnlyWhenEveryPageItTouchesHoldsData) {
-    // A byte range is valid when every page it touches holds data; an empty range touches no page.
+    // A byte range is valid when every page it touches holds data; an empty range touches no page. A range may end at
+    // the last byte of the address space.
     Program program(*mesh_device_, MakeOneDMKernelProgramSpec(kByteRangeSource));
 
     EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
@@ -259,6 +270,26 @@ using Args = std::decay_t<decltype(tensor::t)>::args_t;
 constexpr tensor_accessor::ShardGeometry kGeometry = tensor_accessor::kShardGeometry<Args>;
 static_assert(kGeometry.shard_volume == 2 && kGeometry.num_shards == 2 && kGeometry.has_partial_shards);
 void kernel_main() {}
+)"};
+    Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
+
+    EXPECT_NO_THROW(program.impl().compile(mesh_device_->impl().get_devices()[0]));
+}
+
+TEST_F(ProgramSpecTestGen1, CPU_CheckMemoryAccessOfALocalTensorAccessorIsAnUnqualifiedCall) {
+    // A kernel checks a range of elements or bytes of a LocalTensorAccessor with an unqualified call, which returns an
+    // AccessValidity. The extent defaults to one element or byte, and may be 0.
+    KernelSpec kernel = MakeMinimalGen1DMKernel("dm");
+    kernel.source = KernelSpec::SourceCode{R"(
+#include <type_traits>
+#include "api/tensor/local_tensor_accessor.h"
+void kernel_main() {
+    LocalTensorAccessor<uint32_t> t(tensor::t);
+    static_assert(std::is_same_v<decltype(check_memory_access(t, ElementOffset{0})), AccessValidity>);
+    static_assert(std::is_same_v<decltype(check_memory_access(t, ElementOffset{0}, 4)), AccessValidity>);
+    static_assert(std::is_same_v<decltype(check_memory_access(t, ByteOffset{0})), AccessValidity>);
+    static_assert(std::is_same_v<decltype(check_memory_access(t, ByteOffset{0}, 0)), AccessValidity>);
+}
 )"};
     Program program(*mesh_device_, MakeLlkDebugProgramSpecBindingT(kernel));
 

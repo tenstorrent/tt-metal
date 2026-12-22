@@ -126,5 +126,6 @@ list(
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/sram_arena.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/scratchpad.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/scratchpad_fast_dispatch.cpp
+    ${CMAKE_CURRENT_LIST_DIR}/integration_tests/scratchpad_bounds.cpp
     ${CMAKE_CURRENT_LIST_DIR}/integration_tests/trisc0_rvv_vadd.cpp
 )
