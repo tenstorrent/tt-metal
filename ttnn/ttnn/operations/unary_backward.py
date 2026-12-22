@@ -70,11 +70,11 @@ def _golden_function_unary_backward(torch_op, grad_tensor, input_tensor, *args, 
     return golden_compute_gradients(pyt_y, (input_tensor,), grad_tensor)
 
 
-def _golden_function_div_no_nan(torch_op, grad_tensor, input_tensor, alpha, *args, **kwargs):
+def _golden_function_div_no_nan(torch_op, grad_tensor, input_tensor, scalar, *args, **kwargs):
     import torch
 
     input_tensor = _prepare_input_for_backward(input_tensor)
-    pyt_y = torch.where(torch.tensor(alpha) == 0, torch.zeros_like(input_tensor), torch.div(input_tensor, alpha))
+    pyt_y = torch.where(torch.tensor(scalar) == 0, torch.zeros_like(input_tensor), torch.div(input_tensor, scalar))
     golden_tensor = golden_compute_gradients(pyt_y, (input_tensor,), grad_tensor)
     golden_tensor[0] = torch.where(torch.isnan(golden_tensor[0]), torch.zeros_like(input_tensor), golden_tensor[0])
     return golden_tensor
@@ -283,8 +283,8 @@ ttnn.attach_golden_function(
 
 ttnn.attach_golden_function(
     ttnn.div_no_nan_bw,
-    golden_function=lambda grad, input, alpha, *args, **kwargs: _golden_function_div_no_nan(
-        "div_no_nan", grad, input, alpha, *args, **kwargs
+    golden_function=lambda grad_tensor, input_tensor, scalar, *args, **kwargs: _golden_function_div_no_nan(
+        "div_no_nan", grad_tensor, input_tensor, scalar, *args, **kwargs
     ),
 )
 
