@@ -1032,6 +1032,107 @@ sfpi_inline sfpi::vFloat _sfpu_sqrt_ge0_(sfpi::vFloat x) {
 
 namespace ckernel::sfpu {
 
+// acosh for 32-bit DEST, two rows per iteration. Same regions and the same operations on the same operands as the
+// generic loop of calculate_acosh below; what differs is the order in which they are issued.
+//
+// A multiply-add delivers its result one cycle later than other instructions, so an instruction that reads it
+// directly behind it is held for a cycle. The square root is a chain in which every multiply-add reads the one
+// before, and the row has nothing else to issue in between. So the square roots of two rows are computed
+// together, every step issued once for row A and once for row B. To fit both chains into the eight LRegs,
+// 0.5 * s is formed again in each Newton step instead of being kept, and x is read from DST again where it is
+// needed. DST still holds it, because the log1p argument goes to log1p in a register (a round trip through a
+// 32-bit DST would return the same bits: the store only flushes denormals, and a multiply-add never produces
+// one). log1p then runs once per row; the argument of row B waits in the one LReg log1p leaves free.
+template <int ITERATIONS>
+inline void _calculate_acosh_fp32_two_rows_() {
+    constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
+    constexpr float LN2 = 0.6931471805599453f;
+    for (int d = 0; d < ITERATIONS; d += 2) {
+        // Row A is dst_reg[0], row B is dst_reg[1].
+        sfpi::vFloat xa = sfpi::dst_reg[0];
+        sfpi::vFloat xb = sfpi::dst_reg[1];
+        sfpi::vFloat arga = xa - 1.0f;
+        sfpi::vFloat argb = xb - 1.0f;
+        // s = (x + 1) * (x - 1): the sqrt argument.
+        sfpi::vFloat sa = xa + 1.0f;
+        sfpi::vFloat sb = xb + 1.0f;
+        sa = sa * arga;
+        sb = sb * argb;
+
+        // root = sqrt(s): _sfpu_sqrt_ge0_<true> written out for both rows.
+        sfpi::vInt magic = 0x5f1110a0;
+        sfpi::vInt ia = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(sa) >> 1);
+        sfpi::vInt ib = sfpi::as<sfpi::vInt>(sfpi::as<sfpi::vUInt>(sb) >> 1);
+        sfpi::vFloat ya = sfpi::as<sfpi::vFloat>(magic - ia);
+        sfpi::vFloat yb = sfpi::as<sfpi::vFloat>(magic - ib);
+        sfpi::vFloat c15 = 1.5f;
+        sfpi::vFloat ta, tb;
+        for (int n = 0; n < 3; n++) {
+            ta = sfpi::addexp(sa, -1);
+            tb = sfpi::addexp(sb, -1);
+            ta = ta * ya;
+            tb = tb * yb;
+            ta = c15 - ta * ya;
+            tb = c15 - tb * yb;
+            ya = ya * ta;
+            yb = yb * tb;
+        }
+        sfpi::vFloat ra = sa * ya;
+        sfpi::vFloat rb = sb * yb;
+        ta = sa - ra * ra;
+        tb = sb - rb * rb;
+        ta = 0.5f * ta;
+        tb = 0.5f * tb;
+        ra = ra + ta * ya;
+        rb = rb + tb * yb;
+        // sqrt(0) must be exactly 0; the reciprocal seed produces inf*0 = NaN there.
+        v_if(sa == 0.0f) { ra = 0.0f; }
+        v_endif;
+        v_if(sb == 0.0f) { rb = 0.0f; }
+        v_endif;
+
+        // log1p argument: x - 1 in the large region, (x - 1) + sqrt((x - 1)(x + 1)) below it.
+        sfpi::vFloat large = LOG1P_LARGE;
+        xa = sfpi::dst_reg[0];
+        arga = xa - 1.0f;
+        v_if(xa < large) { arga = arga + ra; }
+        v_endif;
+        xb = sfpi::dst_reg[1];
+        argb = xb - 1.0f;
+        v_if(xb < large) { argb = argb + rb; }
+        v_endif;
+
+        // Row A.
+        sfpi::vFloat res = calculate_log1p_fp32<true>(arga);
+        xa = sfpi::dst_reg[0];
+        // Large region carries the extra ln(2) from acosh(x) ~= LN2 + ln(x).
+        v_if(xa >= LOG1P_LARGE) { res = res + LN2; }
+        v_endif;
+        // Domain fix-ups: x == 1 -> +0, x < 1 -> NaN. Written as "x <= 1 -> +0, and inside it x < 1 -> NaN":
+        // the same two sets of lanes as "x == 1, else x < 1", with two flag instructions fewer.
+        v_if(xa <= 1.0f) {
+            res = 0.0f;
+            v_if(xa < 1.0f) { res = std::numeric_limits<float>::quiet_NaN(); }
+            v_endif;
+        }
+        v_endif;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = res;
+
+        // Row B. The store of row A has advanced DST by one row, so row B is dst_reg[0] now.
+        res = calculate_log1p_fp32<true>(argb);
+        xb = sfpi::dst_reg[0];
+        v_if(xb >= LOG1P_LARGE) { res = res + LN2; }
+        v_endif;
+        v_if(xb <= 1.0f) {
+            res = 0.0f;
+            v_if(xb < 1.0f) { res = std::numeric_limits<float>::quiet_NaN(); }
+            v_endif;
+        }
+        v_endif;
+        sfpi::dst_reg[0].mode(ADDR_MOD_6) = res;
+    }
+}
+
 // Whether BF16 DEST runs the generated acosh kernel as one call over the whole tile.
 inline constexpr bool acosh_bf16_whole_tile = true;
 // acosh(x) = log(x + sqrt(x^2 - 1)), reformulated through log1p to remove the
@@ -1051,6 +1152,10 @@ inline void calculate_acosh() {
             calculate_acosh_bf16<ITERATIONS>();
             return;
         }
+    }
+    if constexpr (is_fp32_dest_acc_en && ITERATIONS % 2 == 0) {
+        _calculate_acosh_fp32_two_rows_<ITERATIONS>();
+        return;
     }
     constexpr float LOG1P_LARGE = 268435456.0f;  // 2^28
     constexpr float LN2 = 0.6931471805599453f;
