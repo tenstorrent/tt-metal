@@ -26,7 +26,7 @@ global_env:
   PREFILL_NUM_USERS: "2"
   PREFILL_TRACE_DIR: "/mnt/weka/model-cache/scratch/minimax/MiniMax-M3-cache/prefill/golden/longbook_10240"
   # Only 12B of metadata transits the queue; the default 64KB clashes with the MoE FFN L1 allocation.
-  PREFILL_PP_D2D_FIFO_BYTES: "32768"
+  # PREFILL_PP_D2D_FIFO_BYTES stays at the runner default (256 B) so the inbound D2D FIFO fits beside MoEBlock L1 arena.
 
   PREFILL_ENABLE_MIGRATION: "0"
   PREFILL_MIGRATION_TABLE_PATH: "/data/philei/tmp/m3_kv_chunk_table_pp.pb"
