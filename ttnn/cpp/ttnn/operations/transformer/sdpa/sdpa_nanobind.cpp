@@ -540,6 +540,8 @@ void bind_sdpa(nb::module_& mod) {
             attention_sink (ttnn.Tensor, optional): BF16 [1, 1, 1, H] sink scaled with QK.
             sub_core_grids (ttnn.CoreRangeSet, optional): worker cores.
             memory_config (ttnn.MemoryConfig, optional): interleaved output in DRAM (default) or L1.
+            stage_history (bool, optional): sample and stage full history blocks in available L1 for
+                512-wide BF16 rows. Useful for compact history with repeated picks. Defaults to False.
         Returns:
             ttnn.Tensor: [1, H, S, v_dim] ROW_MAJOR BF16.
         )doc",
@@ -556,7 +558,8 @@ void bind_sdpa(nb::module_& mod) {
         nb::arg("compute_kernel_config") = nb::none(),
         nb::arg("attention_sink") = nb::none(),
         nb::arg("sub_core_grids") = nb::none(),
-        nb::arg("memory_config") = nb::none());
+        nb::arg("memory_config") = nb::none(),
+        nb::arg("stage_history") = false);
 
     ttnn::bind_function<"sparse_sdpa_msa", "ttnn.transformer.">(
         mod,

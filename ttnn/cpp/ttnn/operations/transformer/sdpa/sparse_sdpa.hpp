@@ -80,7 +80,8 @@ ttnn::Tensor sparse_sdpa(
 // BF16 sparse SDPA over two independent interleaved DRAM tensors in natural order.
 // Logical row i addresses window[i] for i < W, otherwise history[i - W], where
 // W = window.logical_shape()[2]. The same index and mask preconditions apply to
-// the combined row range. Neither source is copied or concatenated.
+// the combined row range. The sources stay separate. For 512-wide rows,
+// stage_history uses available L1 to stage frequently sampled history blocks.
 ttnn::Tensor sparse_sdpa_two_source(
     const ttnn::Tensor& q,
     const ttnn::Tensor& window,
@@ -93,6 +94,7 @@ ttnn::Tensor sparse_sdpa_two_source(
     std::optional<ttnn::DeviceComputeKernelConfig> compute_kernel_config = std::nullopt,
     const std::optional<ttnn::Tensor>& attention_sink = std::nullopt,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids = std::nullopt,
-    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt);
+    const std::optional<tt::tt_metal::MemoryConfig>& memory_config = std::nullopt,
+    bool stage_history = false);
 
 }  // namespace ttnn::transformer

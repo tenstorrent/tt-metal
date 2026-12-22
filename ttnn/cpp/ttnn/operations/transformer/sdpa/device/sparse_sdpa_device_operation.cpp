@@ -89,6 +89,9 @@ void validate_non_hashed(const SparseSDPAParams& attrs, const SparseSDPAInputs& 
         expected_kv_width,
         kvs);
     TT_FATAL(kvs[2] > 0, "kv T (cache length) must be > 0");
+    TT_FATAL(
+        !attrs.stage_history || (t.history && K_DIM == 512),
+        "sparse_sdpa_two_source: stage_history requires 512-wide history rows");
     if (t.history) {
         // Both dataflow kernels reuse the window accessor with a different DRAM base.
         // Validate the unkeyed history tensor on cache hits as well as misses.
@@ -350,7 +353,8 @@ Tensor sparse_sdpa(
     const std::optional<Tensor>& attention_sink,
     const std::optional<tt::tt_metal::CoreRangeSet>& sub_core_grids,
     const std::optional<tt::tt_metal::MemoryConfig>& memory_config,
-    const std::optional<Tensor>& history) {
+    const std::optional<Tensor>& history,
+    bool stage_history) {
     using OperationType = ttnn::prim::SparseSDPAOperation;
     // Validated (non-empty, inside the first subdevice) in validate_non_hashed, on every dispatch.
     auto* device = q.device();
@@ -365,6 +369,7 @@ Tensor sparse_sdpa(
             .compute_kernel_config = compute_kernel_config,
             .cache_batch_idx = cache_batch_idx,
             .block_cyclic = block_cyclic,
+            .stage_history = stage_history,
             .worker_core_grid = worker_core_grid,
             .output_mem_config = memory_config.value_or(tt::tt_metal::MemoryConfig{
                 tt::tt_metal::TensorMemoryLayout::INTERLEAVED, tt::tt_metal::BufferType::DRAM}),

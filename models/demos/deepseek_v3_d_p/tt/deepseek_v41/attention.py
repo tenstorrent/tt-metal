@@ -86,6 +86,13 @@ class FlashAttention:
         else:
             # Selected history IDs start after all slots of the window ring.
             result = ttnn.transformer.sparse_sdpa_two_source(
-                q, table, self.pairs.history.active_kv, self.pairs.selected, 512, **options
+                q,
+                table,
+                self.pairs.history.active_kv,
+                self.pairs.selected,
+                512,
+                # Compact dispatch groups repeated picks into reusable blocks.
+                stage_history=self.pairs.history.scratch.dispatching,
+                **options,
             )
         return self.output(ttnn.to_layout(result, ttnn.TILE_LAYOUT), rope)

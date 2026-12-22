@@ -19,6 +19,10 @@ def _indices(split, rows):
     offset = torch.arange(320)
     mixed = torch.stack((split - 1 - offset, split + offset), dim=1).flatten()
     ids = mixed.repeat(160, 1)
+    # The sampler visits row zero at offsets 0,20,... . Include the last
+    # whole history block there, while keeping tail picks in the DRAM path.
+    end = split + ((rows - split) // 1024) * 1024
+    ids[0] = torch.cat((torch.arange(128), torch.arange(end - 512, end)))
     ids[1] = torch.arange(640)  # window only
     ids[2] = rows - 1 - torch.arange(640)  # history only
     ids[3] = torch.cat((torch.arange(128), split + torch.arange(512)))  # Flash order
@@ -57,8 +61,8 @@ def test_sparse_sdpa_two_source_exact(device):
         window, history = (to_dev(t, device, ttnn.bfloat16) for t in kv.tensor_split((split,), dim=2))
         return (window, history, ids), reference(kv, ids)
 
-    def run(args):
-        return ttnn.transformer.sparse_sdpa_two_source(q, *args, 512, **options)
+    def run(args, *, stage=False):
+        return ttnn.transformer.sparse_sdpa_two_source(q, *args, 512, stage_history=stage, **options)
 
     def check(output, expected):
         assert torch.equal(ttnn.to_torch(output).view(torch.int16), expected)
@@ -67,7 +71,7 @@ def test_sparse_sdpa_two_source_exact(device):
     # C has B's total length but moves 32 rows from history to the window.
     split = 2 * 5248
     a, expected_a = split_inputs(random(1, 1, split + 1280, 512), split)
-    kv = random(1, 1, split + 1536, 512)
+    kv = random(1, 1, split + 2560, 512)
     b, expected_b = split_inputs(kv, split)
     c, expected_c = split_inputs(kv, split + 32)
     updated = -kv
@@ -79,9 +83,17 @@ def test_sparse_sdpa_two_source_exact(device):
     check(run(c), expected_c)
     assert device.num_program_cache_entries() == 2
 
+    # Switch policies on the same allocations. Staging must see B's second
+    # whole block on a cache hit and never reuse a prior trace's row data.
+    for stage in (True, False, True):
+        check(run(a, stage=stage), expected_a)
+        check(run(b, stage=stage), expected_b)
+        assert device.num_program_cache_entries() == 3
+
     trace = ttnn.begin_trace_capture(device, cq_id=0)
     try:
-        out_a, out_b = run(a), run(b)
+        out_a, out_b = run(a, stage=True), run(b, stage=True)
+        plain_b = run(b)
     finally:
         ttnn.end_trace_capture(device, trace, cq_id=0)
     try:
@@ -91,6 +103,7 @@ def test_sparse_sdpa_two_source_exact(device):
             ttnn.execute_trace(device, trace, cq_id=0, blocking=True)
             check(out_a, expected_a)
             check(out_b, expected)
+            check(plain_b, expected)
     finally:
         ttnn.release_trace(device, trace)
 
@@ -100,6 +113,17 @@ def test_sparse_sdpa_two_source_invalid_history(device, expect_error):
     q = to_dev(torch.zeros(1, 32, 1, 64), device, ttnn.bfloat16)
     window = to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.bfloat16)
     ids = to_dev(torch.arange(32).int().reshape(1, 1, 1, 32), device, ttnn.uint32)
+    with expect_error(RuntimeError, "stage_history"):
+        ttnn.transformer.sparse_sdpa_two_source(
+            q,
+            window,
+            window,
+            ids,
+            64,
+            kv_format=ttnn.transformer.SparseKVFormat.BF16,
+            k_chunk_size=32,
+            stage_history=True,
+        )
     for history in (
         to_dev(torch.zeros(1, 1, 32, 32), device, ttnn.bfloat16),
         to_dev(torch.zeros(1, 1, 32, 64), device, ttnn.float32),
