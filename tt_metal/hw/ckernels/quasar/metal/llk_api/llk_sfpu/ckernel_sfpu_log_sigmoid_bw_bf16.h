@@ -59,6 +59,12 @@ inline void calculate_log_sigmoid_bw_bf16() {
         vInt x_exp = exexp(x, ExponentMode::Biased);
         v_if(x_exp >= 255 && exman(x) != 0) { result = std::numeric_limits<float>::quiet_NaN(); }
         v_endif;
+        // torch's grad * f'(x): a NaN or infinite gradient times a zero derivative (an infinite x, or one
+        // the evaluation flushes) is NaN, where the paths above give 0.
+        v_if(setsgn(result, 0) == 0.0f && exexp(vFloat(dst_reg[32 + d]), ExponentMode::Biased) >= 255) {
+            result = std::numeric_limits<float>::quiet_NaN();
+        }
+        v_endif;
         dst_reg[d] = result;
     }
 }

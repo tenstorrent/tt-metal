@@ -50,6 +50,9 @@ inline void calculate_log_bw_bf16() {
             v_if(setsgn(q, 0) == 0.0f) {
                 vFloat infinity = sFloat16b(std::numeric_limits<float>::infinity());
                 result = copysgn(infinity, grad);
+                // At x = -0 torch's 1 / x is -inf: the infinity takes the zero's sign too.
+                v_if(as<vInt>(x) < 0) { result = -result; }
+                v_endif;
                 // A NaN gradient stays NaN at the pole, as torch's grad / x does; the copysgn above would make it inf.
                 v_if(setsgn(grad, 0) == 0.0f || as<vInt>(setsgn(grad, 0)) > 0x7f800000) {
                     result = std::numeric_limits<float>::quiet_NaN();
@@ -66,6 +69,12 @@ inline void calculate_log_bw_bf16() {
             result = 0.0f;
             v_if(exman(x_class) != 0) { result = std::numeric_limits<float>::quiet_NaN(); }
             v_endif;
+        }
+        v_endif;
+        // torch's grad * f'(x): a NaN or infinite gradient times a zero derivative (an infinite x, or one
+        // the evaluation flushes) is NaN, where the paths above give 0.
+        v_if(setsgn(result, 0) == 0.0f && exexp(grad, ExponentMode::Biased) >= 255) {
+            result = std::numeric_limits<float>::quiet_NaN();
         }
         v_endif;
         dst_reg[d] = result;

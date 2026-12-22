@@ -41,6 +41,12 @@ inline void calculate_expm1_bw_bf16() {
             result = std::numeric_limits<float>::quiet_NaN();
         }
         v_endif;
+        // torch's grad * f'(x): a NaN or infinite gradient times a zero derivative (an infinite x, or one
+        // the evaluation flushes) is NaN, where the paths above give 0.
+        v_if(setsgn(result, 0) == 0.0f && exexp(grad, ExponentMode::Biased) >= 255) {
+            result = std::numeric_limits<float>::quiet_NaN();
+        }
+        v_endif;
         dst_reg[d] = result;
     }
 }

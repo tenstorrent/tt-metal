@@ -41,6 +41,9 @@ inline void calculate_logit_bw_bf16() {
             v_if(setsgn(q, 0) == 0.0f) {
                 vFloat infinity = sFloat16b(std::numeric_limits<float>::infinity());
                 result = copysgn(infinity, grad);
+                // At x = -0 torch's 1 / x is -inf: the infinity takes the zero's sign too.
+                v_if(as<vInt>(x) < 0) { result = -result; }
+                v_endif;
                 // A NaN gradient stays NaN at the pole, as torch's grad / x does; the copysgn above would make it inf.
                 v_if(setsgn(grad, 0) == 0.0f || as<vInt>(setsgn(grad, 0)) > 0x7f800000) {
                     result = std::numeric_limits<float>::quiet_NaN();

@@ -869,6 +869,104 @@ def test_eltwise_binary_sfpu_nextafter_specials_quasar(mathop, tile_indices):
     )
 
 
+# The fused BF16 backward kernels on the operands the fuser stimuli cannot reach (finite intervals only):
+# every pair of x in {+-0, +-inf, NaN, 0.5} and grad in {+-0, +-1, +-inf, NaN}, tiled over the operand.
+# The golden is torch autograd in float64 (_bw_golden). A lane passes when the result has the golden's
+# class (NaN, infinity, zero or finite), an infinity also its sign; the finite lanes then meet the bf16
+# tolerance in passed_test. The sign of a zero is not compared (the golden's flush drops it).
+_BW_SPECIAL_X = (0.0, -0.0, math.inf, -math.inf, math.nan, 0.5)
+_BW_SPECIAL_GRAD = (0.0, -0.0, 1.0, -1.0, math.inf, -math.inf, math.nan)
+_BW_MATHOPS = [
+    op for op in MathOperation if op.name.startswith("Sfpu") and op.name.endswith("Bw")
+]
+# torch's CPU kernels for these give a NaN x different results on their scalar and vectorized paths
+# (hardshrink_backward: grad on one, 0 on the other), so their x leaves NaN out.
+_BW_NAN_X_UNDEFINED = {
+    MathOperation.SfpuHardshrinkBw,
+    MathOperation.SfpuHardswishBw,
+    MathOperation.SfpuHardtanhBw,
+    MathOperation.SfpuSoftshrinkBw,
+}
+
+
+def _bw_special_operands(mathop):
+    xs = [
+        x
+        for x in _BW_SPECIAL_X
+        if not (mathop in _BW_NAN_X_UNDEFINED and math.isnan(x))
+    ]
+    pairs = [(x, g) for x in xs for g in _BW_SPECIAL_GRAD]
+    reps = -(-MAX_TILE_ELEMENTS // len(pairs))
+    pairs = (pairs * reps)[:MAX_TILE_ELEMENTS]
+    x = torch.tensor([p[0] for p in pairs], dtype=torch.bfloat16)
+    grad = torch.tensor([p[1] for p in pairs], dtype=torch.bfloat16)
+    return x, grad
+
+
+def _prepare_bw_special_stimuli(formats, input_dimensions, src0_idx, src1_idx, mathop):
+    x, grad = _bw_special_operands(mathop)
+    src_A, tile_cnt = _stage_binary_operands(
+        x, grad, (src0_idx, src1_idx, 0), torch.bfloat16
+    )
+    return src_A, tile_cnt, torch.zeros_like(src_A)
+
+
+def _value_class(t):
+    """0 NaN, 1 infinity, 2 zero, 3 finite non-zero; and the sign of an infinity."""
+    t = t.to(torch.float32)
+    cls = torch.full(t.shape, 3, dtype=torch.int8)
+    cls[t == 0] = 2
+    cls[torch.isinf(t)] = 1
+    cls[torch.isnan(t)] = 0
+    return cls, torch.isinf(t) & torch.signbit(t)
+
+
+def _check_bw_special_lanes(mathop, res_tensor):
+    x, grad = _bw_special_operands(mathop)
+    staged, _ = _stage_binary_operands(x, grad, (0, 1, 0), torch.bfloat16)
+    golden = (
+        get_golden_generator(BinarySFPUGolden)(
+            mathop, staged, 0, 1, 0, 32, [64, 32], DataFormat.Float16_b
+        )
+        .flatten()[:MAX_TILE_ELEMENTS]
+        .to(torch.bfloat16)
+    )
+    want_cls, want_neg_inf = _value_class(golden)
+    have_cls, have_neg_inf = _value_class(res_tensor)
+    wrong = (want_cls != have_cls) | (want_neg_inf != have_neg_inf)
+    for i in torch.nonzero(wrong).flatten().tolist()[:8]:
+        print(
+            f"{mathop.name}(x={x[i].item()}, grad={grad[i].item()}): "
+            f"want {golden[i].item()}, got {res_tensor[i].item()}"
+        )
+    assert not wrong.any(), f"{int(wrong.sum())} special {mathop.name} lanes differ"
+
+
+@pytest.mark.quasar
+@parametrize(
+    mathop=_BW_MATHOPS,
+    # The kernels hard-code x in Dest tile 0, grad in tile 1 and the result over x.
+    tile_indices=runtime([(0, 1, 0)]),
+)
+def test_eltwise_binary_sfpu_bw_specials_quasar(mathop, tile_indices):
+    """The fused BF16 backward kernels on +-0, +-inf and NaN operands (bf16, 16-bit Dest)."""
+    formats = InputOutputFormat(DataFormat.Float16_b, DataFormat.Float16_b)
+    _run_sfpu_binary_llk_golden(
+        formats,
+        DestAccumulation.No,
+        tile_indices,
+        mathop,
+        prepare_stimuli=_prepare_bw_special_stimuli,
+        post_check=lambda res: _check_bw_special_lanes(mathop, res),
+        format_variant=resolve_quasar_sfpu_variant(
+            MathOperation.SfpuElwadd,
+            formats,
+            DestAccumulation.No,
+            unpack_to_dest=False,
+        ),
+    )
+
+
 # add_binary_tile reaches the kernel through calculate_sfpu_binary (HW-implied Dest format). The float sweep
 # above runs ADD through the Dest op type with an explicit layout, so this keeps that entry covered.
 # Perf ids time this kernel, so the axes are FLOAT_SWEEP's, which the perf float ids use: every (format, Dest mode)

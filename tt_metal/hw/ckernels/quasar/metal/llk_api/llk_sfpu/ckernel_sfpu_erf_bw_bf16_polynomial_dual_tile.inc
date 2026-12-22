@@ -92,13 +92,24 @@ inline void piecewise_generic_lut_specialized_N_dual(const std::array<float, LUT
         // truncate. An exact tie rounds to even on Quasar (away from zero on Blackhole and Wormhole).
         // grad * f'(x) is formed at full SFPU precision and rounded to BF16 once.
         // A factor below the smallest normal (one the evaluator flushed, as the composite's own
-        // factor is) gives 0 for any gradient, where an infinite one would make NaN.
-        v_if(setsgn(result1, 0) < 1.1754943508222875e-38f) { result1 = 0.0f; }
-        v_else { result1 = result1 * dst_reg[32 + d]; }
+        // factor is) gives 0 for a finite gradient, and NaN for a NaN or infinite one, as torch's
+        // grad * 0 does.
+        vFloat grad1 = dst_reg[32 + d];
+        v_if(setsgn(result1, 0) < 1.1754943508222875e-38f) {
+            result1 = 0.0f;
+            v_if(exexp(grad1, ExponentMode::Biased) >= 255) { result1 = std::numeric_limits<float>::quiet_NaN(); }
+            v_endif;
+        }
+        v_else { result1 = result1 * grad1; }
         v_endif;
         // The second row likewise.
-        v_if(setsgn(result2, 0) < 1.1754943508222875e-38f) { result2 = 0.0f; }
-        v_else { result2 = result2 * dst_reg[33 + d]; }
+        vFloat grad2 = dst_reg[33 + d];
+        v_if(setsgn(result2, 0) < 1.1754943508222875e-38f) {
+            result2 = 0.0f;
+            v_if(exexp(grad2, ExponentMode::Biased) >= 255) { result2 = std::numeric_limits<float>::quiet_NaN(); }
+            v_endif;
+        }
+        v_else { result2 = result2 * grad2; }
         v_endif;
         result1 = convert<vFloat16b>(result1, RoundMode::Nearest);
         result2 = convert<vFloat16b>(result2, RoundMode::Nearest);
