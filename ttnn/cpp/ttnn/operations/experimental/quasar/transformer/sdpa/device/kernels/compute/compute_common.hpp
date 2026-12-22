@@ -31,6 +31,7 @@
 #include "api/compute/reduce_custom.h"
 #include "api/dataflow/dataflow_buffer.h"
 #include "api/compute/eltwise_binary_sfpu.h"
+#include "api/compute/experimental/sdpa_scaled_exp.h"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/q_chunk_remapping.hpp"
 #include "cpp/ttnn/operations/transformer/sdpa/device/kernels/dataflow/chunked_prefill_utils.hpp"
 #include "cpp/ttnn/kernel_lib/dest_helpers.hpp"
@@ -47,24 +48,6 @@
 // PACK thread's copy is what gates its pack_init.
 inline uint32_t g_last_pack_operand = 0xFFFFFFFFu;
 ALWI void reset_pack_operand_tracking() { g_last_pack_operand = 0xFFFFFFFFu; }
-#ifdef TRISC_MATH
-namespace ckernel::sfpu {
-// exp(x * scale) in one SFPU pass: same LUT exp as exp_tile on a 16-bit Dest, without storing x * scale to Dest
-// in between.
-template <bool APPROXIMATION_MODE, int ITERATIONS>
-void calculate_sdpa_scaled_exp(std::uint32_t scale) {
-    const sfpi::vFloat s = __builtin_bit_cast(float, scale);
-    for (int d = 0; d < ITERATIONS; d++) {
-        sfpi::dst_reg[0] = sfpi::approx_exp(sfpi::vFloat(sfpi::dst_reg[0]) * s);
-        sfpi::dst_reg++;
-    }
-}
-}  // namespace ckernel::sfpu
-#endif
-ALWI void sdpa_scaled_exp_tile(uint32_t idst, uint32_t scale_fp32) {
-    MATH(SFPU_UNARY_CALL(
-        DST_SYNC_MODE, DST_ACCUM_MODE, calculate_sdpa_scaled_exp, (true, 8), idst, VectorMode::RC, scale_fp32));
-}
 #else
 ALWI void reset_pack_operand_tracking() {}
 #endif
@@ -469,7 +452,7 @@ void sub_exp_block_bcast_cols_inplace(
     exp_tile_init<true /* approx */, scale_fp32, InputClamping::None>();
 #endif
     // Quasar applies scale_fp32 inside sdpa_scaled_exp_tile; the ReLU config below stays shared for both archs.
-    PACK((llk_pack_relu_config(ReluConfig::zero())));
+    pack_relu_config(ReluConfig::zero());
 
     dfb_in0.wait_front(rows * cols);
     dfb_in1.wait_front(rows);
@@ -517,15 +500,15 @@ void sub_exp_block_bcast_cols_inplace(
                 pack_reconfig_out(reduce_dfb);
                 for (uint32_t r = 0; r < 2; ++r) {
                     if (reduce_accumulate) {
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        pack_reconfig_l1_acc(1);
                     }
                     for (uint32_t j = 0; j < dst_tiles; ++j) {
                         pack_tile<true>(r * dst_tiles + j, reduce_dfb, i + r);
                         if (j == 0) {
-                            PACK((llk_pack_reconfig_l1_acc(1)));
+                            pack_reconfig_l1_acc(1);
                         }
                     }
-                    PACK((llk_pack_reconfig_l1_acc(0)));
+                    pack_reconfig_l1_acc(0);
                 }
             }
             tile_regs_release();
@@ -533,7 +516,7 @@ void sub_exp_block_bcast_cols_inplace(
         if constexpr (do_reduce) {
             dfb_reduce.push_back(rows);
         }
-        PACK((llk_pack_relu_config(ReluConfig::none())));
+        pack_relu_config(ReluConfig::none());
         return;
     }
 #endif
@@ -580,19 +563,19 @@ void sub_exp_block_bcast_cols_inplace(
                 // to reduce row x cols tiles to rows x 1 tiles.
                 if (u > 0 || reduce_accumulate) {
                     // If on the same row, keep accumulating
-                    PACK((llk_pack_reconfig_l1_acc(1)));
+                    pack_reconfig_l1_acc(1);
                 }
                 for (uint32_t j = 0; j < dst_tiles; ++j) {
                     pack_tile<true>(j, reduce_dfb, i);
                     if (u == 0 && j == 0) {
                         // If this was the first tile of a row, start accumulating
-                        PACK((llk_pack_reconfig_l1_acc(1)));
+                        pack_reconfig_l1_acc(1);
                     }
                 }
             }
             tile_regs_release();
             if constexpr (do_reduce) {
-                PACK((llk_pack_reconfig_l1_acc(0)));
+                pack_reconfig_l1_acc(0);
             }
         }
     }
@@ -600,7 +583,7 @@ void sub_exp_block_bcast_cols_inplace(
         dfb_reduce.push_back(rows);
     }
 
-    PACK((llk_pack_relu_config(ReluConfig::none())));
+    pack_relu_config(ReluConfig::none());
 }
 
 /**
