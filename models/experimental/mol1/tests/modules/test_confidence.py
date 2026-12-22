@@ -160,9 +160,9 @@ def test_confidence_head_fp32(mesh_1x1, n_blocks, n_token, n_atom, n_sample):
     tt_mod.deallocate_weights()
 
     # Single-block uses strict FP32 bars (PCC>=0.99999, RMSE<=0.50%);
-    # 4-block stack scales as ~sqrt(4) of single-block FP32 error (PCC>=0.99995, RMSE<=1.0%).
-    pcc_bar = 0.99999 if n_blocks == 1 else 0.99995
-    rmse_bar = 0.005 if n_blocks == 1 else 0.010
+    # 4-block stack clears strict RMSE<=0.50% (measured 0.16-0.25%) and PCC>=0.999995 (measured 0.999998-0.999999).
+    pcc_bar = 0.99999 if n_blocks == 1 else 0.999995
+    rmse_bar = 0.005
 
     check_accuracy(ref_plddt, act_plddt, dtype=ttnn.float32, name=f"ConfidenceHead_{n_blocks}blk_N{n_token}.plddt", pcc_threshold=pcc_bar, rmse_threshold=rmse_bar)
     check_accuracy(ref_pae, act_pae, dtype=ttnn.float32, name=f"ConfidenceHead_{n_blocks}blk_N{n_token}.pae", pcc_threshold=pcc_bar, rmse_threshold=rmse_bar)
