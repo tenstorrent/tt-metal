@@ -9,6 +9,7 @@ No device."""
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -20,7 +21,11 @@ from models.demos.common.prefill.media.plan import plan_media_splice
 from models.demos.common.prefill.prefill_chunk import PrefillChunk
 from models.demos.minimax_m3.multimodal import format as media_format
 from models.demos.minimax_m3.tests import galaxy_prefill_kv_pcc as h
-from models.demos.minimax_m3.tt.runners.prefill_kv_validation import naturalize_kv_block
+from models.demos.minimax_m3.tt.runners.prefill_kv_validation import (
+    _hf_to_meta_rotary_perm,
+    kv_regions,
+    naturalize_kv_block,
+)
 
 
 @pytest.fixture
@@ -160,6 +165,90 @@ def test_trace_image_rows_land_at_their_positions(image_trace):
         table[run.slot : run.slot + len(run.rows)] = run.rows
     assert plan.is_img.nonzero().flatten().tolist() == [6, 7, 8, 9]
     assert np.array_equal(table[plan.lookup[0, 6:10].numpy()], rows.view(torch.int16).numpy().view(np.uint16))
+
+
+def _positions(regions, n_tokens):
+    return [(label, torch.arange(n_tokens)[pos].tolist(), is_image) for label, pos, is_image in regions]
+
+
+@pytest.mark.parametrize(
+    "spans, n_tokens, expected",
+    [
+        (
+            [(6, 10)],
+            16,
+            [("text", [0, 1, 2, 3, 4, 5, 10, 11, 12, 13, 14, 15], False), ("image [6, 10)", [6, 7, 8, 9], True)],
+        ),
+        ([(6, 10)], 8, [("text", [0, 1, 2, 3, 4, 5], False), ("image [6, 8)", [6, 7], True)]),
+        ([(6, 10)], 5, [("text", [0, 1, 2, 3, 4], False)]),
+        (
+            [(4, 6), (1, 3)],
+            8,
+            [("text", [0, 3, 6, 7], False), ("image [4, 6)", [4, 5], True), ("image [1, 3)", [1, 2], True)],
+        ),
+        ([], 3, [("text", [0, 1, 2], False)]),
+    ],
+)
+def test_kv_regions(spans, n_tokens, expected):
+    assert _positions(kv_regions(spans, n_tokens), n_tokens) == expected
+
+
+@pytest.mark.parametrize("spans, message", [([(0, 4)], "no text positions"), ([(2, 2)], "empty image span")])
+def test_kv_regions_rejects(spans, message, expect_error):
+    with expect_error(ValueError, message):
+        kv_regions(spans, 4)
+
+
+class _HostRuntime:
+    """read_slot_kv / read_seq_len over host tensors in natural order (sp=1, one chunk: identity layout)."""
+
+    def __init__(self, k, v, ik):
+        self.config = SimpleNamespace(max_seq_len=k.shape[-2], sp_factor=1, chunk_size=k.shape[-2])
+        self.blocks = [k, v, ik]
+
+    def read_slot_kv(self, kv_cache, slot_id, n_tokens):
+        return self.blocks
+
+    def read_seq_len(self, n_tokens):
+        return self.config.max_seq_len
+
+
+@pytest.mark.parametrize(
+    "layer, rows, fault, error",
+    [
+        (None, None, None, None),
+        (1, (6, 10), "drift", None),  # image drift past layer 0 stays above the floor and out of the text bar
+        (1, (6, 10), "replace", "layer 1 image"),
+        (0, (6, 10), "drift", "layer 0 image"),
+        (1, (10, 16), "replace", "threshold"),
+    ],
+)
+def test_check_kv_pcc_gates_text_and_image(image_trace, layer, rows, fault, error, expect_error):
+    trace = Path(image_trace[0])
+    torch.manual_seed(0)
+    gold = {n: torch.randn(2, 1, 2, 16, 64) for n in ("key", "value", "index_k")}  # [layer, batch, heads, seq, dim]
+    (trace / "kv_cache").mkdir()
+    for L in range(2):
+        save_file(
+            {f"{n}_cache_layer_{L}": g[L] for n, g in gold.items()}, str(trace / f"kv_cache/layer_{L}.safetensors")
+        )
+    perm = _hf_to_meta_rotary_perm(64, 32)
+    k, v, ik = gold["key"][:, 0][..., perm], gold["value"][:, 0].clone(), gold["index_k"][:, 0][..., perm]
+    if fault:
+        noise = 1.5 * torch.randn(2, rows[1] - rows[0], 64)
+        v[layer, :, rows[0] : rows[1]] = noise if fault == "replace" else v[layer, :, rows[0] : rows[1]] + noise
+    runtime, hf_config = _HostRuntime(k, v, ik), SimpleNamespace(head_dim=64, rotary_dim=32)
+
+    def check():
+        return h.check_kv_pcc(runtime, SimpleNamespace(max_seq_len=16), str(trace), 16, 2, hf_config, 0.88, [(6, 10)])
+
+    if error:
+        with expect_error(h.GateFailure, error):
+            check()
+    else:
+        mins, image_mins = check()
+        assert min(mins.values()) == pytest.approx(1.0) and image_mins["layer 0"] == pytest.approx(1.0)
+        assert (image_mins["deeper"] < 0.88) == (fault == "drift")
 
 
 def test_runspec_rejects_isl_on_image_trace(image_trace, expect_error):

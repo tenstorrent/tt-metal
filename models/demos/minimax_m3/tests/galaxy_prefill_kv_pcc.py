@@ -25,7 +25,8 @@ Env:
   PREFILL_PERF_MARGIN fraction tolerance around PREFILL_EXPECTED_TPS (e.g. 0.05 = +/-5%)     [default 0.05]
   PREFILL_REQUIRE_HIGH_POWER  "1" -> require is_high_power() (>=130W TDP via tt-smi); skip
                         otherwise. Used by the Blaze perf job; leave unset for accuracy/KV PCC   [default 0]
-  PREFILL_STANDALONE_CHUNKED_PCC  min K/V/index_k PCC gate (fail below this)                 [default 0.88]
+  PREFILL_STANDALONE_CHUNKED_PCC  min K/V/index_k PCC gate (fail below this); with images, text positions only
+                      (image positions: prefill_kv_validation.KvPccGate)                     [default 0.88]
   PREFILL_NUM_LAYERS  build/run only the first N decoder layers (faster partial-model runs; also auto-sets
                       M3_LOAD_NLAYERS so only those layers' weight shards are read)          [default: all]
   EXPERT_DTYPE        MoE routed-expert weight dtype: "bf4" or "bf8" (cache holds both)      [default bf4]
@@ -183,7 +184,7 @@ def plan(n_tokens, chunk_size, chunked):
     return n_chunks, chunk, n_chunks * chunk
 
 
-def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config, threshold=None):
+def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config, threshold=None, image_spans=()):
     """Per-layer K / V / index_k PCC: device cache vs the golden trace. The device stores K / index_k
     Meta-RoPE swizzled over the rotary slice; the golden is HF half-split, so permute the golden's
     rotary slice (identity tail) before comparing. V is raw (no swizzle).
@@ -195,27 +196,25 @@ def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config,
     the packed cache num_layers times over PCIe.
 
     Fails if overall min PCC is below PREFILL_STANDALONE_CHUNKED_PCC (default 0.88), matching
-    models/demos/minimax_m3/tt/runners/prefill_kv_validation.py.
+    models/demos/minimax_m3/tt/runners/prefill_kv_validation.py, whose KvPccGate it uses: with ``image_spans``
+    the bar applies to the text positions and the image spans have their own. Returns the text minima per tensor and
+    the image V minima for the depths checked ({"layer 0", "deeper"}).
     """
     from safetensors import safe_open
 
-    from models.common.utility_functions import comp_pcc
-    from models.demos.minimax_m3.tt.runners.prefill_kv_validation import naturalize_kv_block
+    from models.demos.minimax_m3.tt.runners.prefill_kv_validation import (
+        KvPccGate,
+        _hf_to_meta_rotary_perm,
+        naturalize_kv_block,
+    )
     from models.demos.minimax_m3.utils.general_utils import is_sparse_attention_layer
 
     if threshold is None:
         threshold = float(os.environ.get("PREFILL_STANDALONE_CHUNKED_PCC", "0.88"))
-    head_dim = hf_config.head_dim
-    rotary_dim = hf_config.rotary_dim
-    half = rotary_dim // 2
-    src = list(range(head_dim))
-    for m in range(rotary_dim):
-        src[m] = half * (m % 2) + (m // 2)
-    src = torch.tensor(src, dtype=torch.long)
+    src = _hf_to_meta_rotary_perm(hf_config.head_dim, hf_config.rotary_dim)
 
     kv_dir = Path(golden_dir) / "kv_cache"
     logger.info(f"[kv-pcc] per-layer K / V / index_k vs golden ({golden_dir}):")
-    mins = {"k": 1.0, "v": 1.0, "index_k": 1.0}
     msa_without_golden_ik = []  # MSA layers (per the config) whose golden carries no index_k
     assert kv_cache.max_seq_len == runtime.config.max_seq_len, (
         f"KV cache capacity {kv_cache.max_seq_len} != runtime capacity {runtime.config.max_seq_len}: the un-rotation "
@@ -223,6 +222,7 @@ def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config,
     )
     k_blk, v_blk, ik_blk = runtime.read_slot_kv(kv_cache, 0, n_tokens)  # block-cyclic; un-rotated per layer below
     sp, chunk, seq = runtime.config.sp_factor, runtime.config.chunk_size, runtime.read_seq_len(n_tokens)
+    gate = KvPccGate(image_spans, n_tokens)
     for L in range(num_layers):
         dev_k = naturalize_kv_block(k_blk[L], n_tokens, sp, chunk, seq).unsqueeze(0)
         dev_v = naturalize_kv_block(v_blk[L], n_tokens, sp, chunk, seq).unsqueeze(0)
@@ -236,29 +236,17 @@ def check_kv_pcc(runtime, kv_cache, golden_dir, n_tokens, num_layers, hf_config,
                 msa_without_golden_ik.append(L)
             g_ik = h.get_tensor(f"index_k_cache_layer_{L}").float()[:, :, :n_tokens, :][..., src] if has_ik else None
 
-        pcc_k = float(comp_pcc(g_k, dev_k, 0.0)[1])
-        pcc_v = float(comp_pcc(g_v, dev_v, 0.0)[1])
-        mins["k"], mins["v"] = min(mins["k"], pcc_k), min(mins["v"], pcc_v)
-        line = f"  layer {L:>2}: K={pcc_k:.5f} V={pcc_v:.5f}"
-        if has_ik:
-            pcc_ik = float(comp_pcc(g_ik, dev_ik, 0.0)[1])
-            mins["index_k"] = min(mins["index_k"], pcc_ik)
-            line += f" index_k={pcc_ik:.5f}"
-        logger.info(line)
+        pairs = {"K": (g_k, dev_k), "V": (g_v, dev_v)} | ({"index_k": (g_ik, dev_ik)} if has_ik else {})
+        logger.info(gate.add_layer(L, pairs))
 
     if msa_without_golden_ik:
         logger.warning(
             f"[kv-pcc] golden has no index_k for MSA layers {msa_without_golden_ik}: index_k unchecked there"
         )
-    min_pcc = min(mins.values())
-    logger.info(
-        f"[kv-pcc] min PCC across {num_layers} layers: "
-        f"K={mins['k']:.5f} V={mins['v']:.5f} index_k={mins['index_k']:.5f} "
-        f"(overall {min_pcc:.5f}, threshold {threshold})"
-    )
-    if min_pcc < threshold:
-        raise GateFailure(f"KV-cache PCC {min_pcc:.5f} < threshold {threshold}")
-    return mins
+    failures = gate.failures(threshold)
+    if failures:
+        raise GateFailure("; ".join(failures))
+    return gate.text_mins, gate.image_mins
 
 
 @dataclass
@@ -635,8 +623,13 @@ def run_one(runtime, state: dict, mesh, spec: RunSpec, num_layers, hf_config) ->
     else:
         if n_pcc != n_tokens:
             print(f"[prefill-pcc] isl={n_tokens} != trace {n_trace}: KV PCC over the first {n_pcc} tokens", flush=True)
-        mins = check_kv_pcc(runtime, kv_cache, spec.trace_dir, n_pcc, num_layers, hf_config, spec.pcc_threshold)
+        spans = [(start, end) for start, end, _ in images.images]
+        mins, image_mins = check_kv_pcc(
+            runtime, kv_cache, spec.trace_dir, n_pcc, num_layers, hf_config, spec.pcc_threshold, spans
+        )
         result["min_pcc"] = min(mins.values())
+        if spans:
+            result["image_pcc"] = image_mins
     return result
 
 
@@ -647,6 +640,11 @@ def _fmt_result(r: dict) -> str:
     return (
         f"{r['label']:<28} ok     {r['n_tokens']:>6} tok cap {r['capacity']:>6}  whole {r['whole_ms']:>9.1f} ms {r['whole_tps']:>8.1f} tok/s  "
         f"last {r['last_chunk_ms']:>8.1f} ms {r['last_chunk_tps']:>8.1f} tok/s  minPCC {pcc}"
+        + (
+            "".join(f"  image V {k} {v:.5f}" for k, v in r["image_pcc"].items()) + " (minPCC: text)"
+            if "image_pcc" in r
+            else ""
+        )
     )
 
 
