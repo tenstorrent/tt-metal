@@ -153,6 +153,7 @@ void bind_cache_layout_api(nb::module_& mod) {
         every head, fanned into slots). Caches sharing a name are one table config, one per pipeline stage.
         holds_only_published_layers: the cache's batch axis is slot x its published layers only.
         layer_aliases: {alias layer: published layer}, further table layers that publish a layer's chunks.
+        position_step: the token stride between enumerated positions; None => the sequence shard granule.
     )")
         .def(
             "__init__",
@@ -168,7 +169,8 @@ void bind_cache_layout_api(nb::module_& mod) {
                std::optional<tt::tt_fabric::MeshId> mesh_id,
                std::optional<uint32_t> head,
                bool holds_only_published_layers,
-               const std::map<uint32_t, uint32_t>& layer_aliases) {
+               const std::map<uint32_t, uint32_t>& layer_aliases,
+               std::optional<uint32_t> position_step) {
                 new (t) CacheConfig{
                     .spec = spec,
                     .topology = topology,
@@ -181,7 +183,8 @@ void bind_cache_layout_api(nb::module_& mod) {
                     .mesh_id = mesh_id,
                     .head = head,
                     .holds_only_published_layers = holds_only_published_layers,
-                    .layer_aliases = layer_aliases};
+                    .layer_aliases = layer_aliases,
+                    .position_step = position_step};
             },
             nb::arg("spec"),
             nb::arg("topology"),
@@ -194,7 +197,8 @@ void bind_cache_layout_api(nb::module_& mod) {
             nb::arg("mesh_id") = nb::none(),
             nb::arg("head") = nb::none(),
             nb::arg("holds_only_published_layers") = false,
-            nb::arg("layer_aliases") = std::map<uint32_t, uint32_t>{})
+            nb::arg("layer_aliases") = std::map<uint32_t, uint32_t>{},
+            nb::arg("position_step") = nb::none())
         .def_rw("spec", &CacheConfig::spec)
         .def_rw("topology", &CacheConfig::topology)
         .def_rw("policy", &CacheConfig::policy)
@@ -206,7 +210,8 @@ void bind_cache_layout_api(nb::module_& mod) {
         .def_rw("mesh_id", &CacheConfig::mesh_id)
         .def_rw("head", &CacheConfig::head)
         .def_rw("holds_only_published_layers", &CacheConfig::holds_only_published_layers)
-        .def_rw("layer_aliases", &CacheConfig::layer_aliases);
+        .def_rw("layer_aliases", &CacheConfig::layer_aliases)
+        .def_rw("position_step", &CacheConfig::position_step);
 
     nb::class_<MapGeometry>(mod, "MapGeometry", "The (layer, slot, position) grid a table is enumerated over.")
         .def(

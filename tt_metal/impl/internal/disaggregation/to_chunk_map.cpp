@@ -460,12 +460,22 @@ KvChunkAddressTable to_chunk_map(
             d.n_heads);
         derived.push_back(d);
 
+        // A Window ring holds only `window.width` tokens per slot, addressed by (position mod width): its
+        // table config's max_sequence_length is the ring size, and its chunks are Snapshot (a fixed-size
+        // retention summary keyed by the prefix, not full positional KV).
+        uint32_t table_max_seq_len = geometry.max_seq_len;
+        KvChunkTensorType table_tensor_type = KvChunkTensorType::Kv;
+        if (const auto* w = std::get_if<temporal::Window>(&config.spec.temporal)) {
+            table_max_seq_len = std::min(table_max_seq_len, w->width.get());
+            table_tensor_type = KvChunkTensorType::Snapshot;
+        }
         const KvChunkAddressTableConfig table_config{
             .num_layers = geometry.num_layers,
-            .max_sequence_length = geometry.max_seq_len,
+            .max_sequence_length = table_max_seq_len,
             .num_slots = config.head.has_value() ? geometry.num_slots : geometry.num_slots * d.n_heads,
             .chunk_n_tokens = d.tpc,
             .chunk_size_bytes = chunk_size_bytes(config.spec, d.tpc),
+            .tensor_type = table_tensor_type,
         };
         uint32_t id = static_cast<uint32_t>(table_configs.size());
         if (named) {
@@ -514,12 +524,28 @@ KvChunkAddressTable to_chunk_map(
         const uint32_t cache_layers =
             config.num_layers > 0 ? config.num_layers : geometry.num_layers - config.first_layer;
 
+        // Dense (full KV / MLA latent) and Window (SWA ring) are the policies to_chunk_map addresses.
+        // Everything else (None snapshots, Rolling conv rings, Static cross-attention, BlockLocal
+        // per-chunk resets) needs its own addressing — fail loudly instead of silently falling through
+        // as Dense (GLM 5.4's pass-2 pulled Window up to a first-class case; the others stay unimplemented).
+        TT_FATAL(
+            std::holds_alternative<temporal::Dense>(spec.temporal) ||
+                std::holds_alternative<temporal::Window>(spec.temporal),
+            "to_chunk_map: cache '{}' uses a TemporalPolicy to_chunk_map does not yet address "
+            "(only Dense and Window are implemented)",
+            config.name);
+
+        // Window (SWA) rings at window.width tokens: iterate just those positions, not the full prefix.
         uint32_t extent = geometry.max_seq_len;
         if (const auto* w = std::get_if<temporal::Window>(&spec.temporal)) {
-            if (w->width.get() != 0) {
-                extent = std::min(extent, w->width.get());
-            }
+            TT_FATAL(
+                w->width.get() > 0,
+                "to_chunk_map: cache '{}' declares a temporal::Window with a width of 0",
+                config.name);
+            extent = std::min(extent, w->width.get());
         }
+        const uint32_t step = config.position_step.value_or(d.tpc);
+        TT_FATAL(step > 0, "to_chunk_map: cache '{}' has a position_step of 0", config.name);
 
         uint32_t held_index = 0;
         for (uint32_t local_layer = 0; local_layer < cache_layers; ++local_layer) {
@@ -541,7 +567,7 @@ KvChunkAddressTable to_chunk_map(
             for (uint32_t h = first_head; h < end_head; ++h) {
                 const std::optional<uint32_t> head = per_head ? std::optional<uint32_t>(h) : std::nullopt;
                 for (uint32_t slot = 0; slot < geometry.num_slots; ++slot) {
-                    for (uint32_t pos = 0; pos < extent && pos < geometry.max_seq_len; pos += geometry.position_step) {
+                    for (uint32_t pos = 0; pos < extent && pos < geometry.max_seq_len; pos += step) {
                         const Located loc =
                             locate_one(spec, policy, d, head, cache_row_layer, pos, slot, config.base_addr, geometry);
                         const DeviceGroupIndex grp =

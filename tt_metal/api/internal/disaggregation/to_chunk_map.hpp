@@ -68,6 +68,11 @@ struct CacheConfig {
     // Further table layers that publish a held layer's chunks, {alias layer: published layer} (decode's MTP
     // levels past the ones prefill computes read level 1's rows).
     std::map<uint32_t, uint32_t> layer_aliases;
+    // The token stride between enumerated positions for this cache. nullopt => the sequence shard granule
+    // (the NdShardSpec seq-axis block), so a cache writing one token per shard (GLM 5.4's 1-token,
+    // 704 B FP8 sliding-window attention cache) walks every token without the global geometry stride
+    // forcing a tile-sized step.
+    std::optional<uint32_t> position_step;
 };
 
 // The commonized factory. `configs` is a model expressed as an ordered LIST of co-resident caches

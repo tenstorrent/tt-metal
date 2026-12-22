@@ -43,6 +43,10 @@ message CacheLayoutConfig {
     bool holds_only_published_layers = 11;
     // Further table layers that publish a held layer's chunks: alias layer -> published layer.
     map<uint32, uint32> layer_aliases = 12;
+    // The token stride between enumerated positions for this cache. Absent => the sequence shard
+    // granule (so GLM 5.4's one-token-per-row FP8 SWA cache can declare position_step=1 without the
+    // model-wide geometry stride forcing a tile-sized step).
+    optional uint32 position_step = 13;
 }
 
 message CacheTensorLayoutSpec {
