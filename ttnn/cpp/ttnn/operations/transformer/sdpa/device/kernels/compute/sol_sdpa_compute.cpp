@@ -210,6 +210,13 @@ void kernel_main() {
                 }
             }
 
+            // Ensure all in-place PACK writes to cb_prev_out & cb_sum_in have landed before normalization.
+            if (initialized != 0u) {
+                PACK((t6_semaphore_post<p_stall::STALL_PACK>(semaphore::PACK_DONE)));
+                UNPACK((t6_semaphore_wait_on_zero<p_stall::STALL_SYNC>(semaphore::PACK_DONE)));
+                UNPACK((t6_semaphore_get<>(semaphore::PACK_DONE)));
+            }
+
             // Final normalization of each resident slot into cb_out (zeros for uninitialized/padding slots).
             for (uint32_t g = 0; g < n_res; ++g) {
                 if (((initialized >> g) & 1u) == 0u) {
