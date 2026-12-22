@@ -430,7 +430,13 @@ def build_cached_state_dict(cache_path, host=None, args=None, build_variant=None
         args.fuse_mlp = any("gate_up" in k for k in keys)
         if args.is_mixture_of_experts:
             args.moe = True
-            expert_indices = [int(k[-11]) + 1 for k in keys if "block_sparse_moe.experts" in k]
+            expert_indices = []
+            for k in keys:
+                if "block_sparse_moe.experts." not in k:
+                    continue
+                index = k.split("block_sparse_moe.experts.", 1)[1].split(".", 1)[0]
+                if index.isdigit():
+                    expert_indices.append(int(index) + 1)
             if expert_indices:
                 args.num_experts = max(expert_indices)
             elif hasattr(args, "num_local_experts"):
