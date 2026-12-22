@@ -19,6 +19,7 @@
 #include <tt_stl/indestructible.hpp>
 
 #include "impl/allocator/allocator.hpp"
+#include "impl/buffers/buffer_impl.hpp"
 #include "llrt/rtoptions.hpp"
 
 namespace tt::tt_metal {
