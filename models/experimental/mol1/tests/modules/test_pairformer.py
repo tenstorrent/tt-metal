@@ -503,5 +503,14 @@ def test_pairformer_stack_mini_mol1_fp32(mesh_1x1):
         ttnn.deallocate(z_tt)
         tt_mod.deallocate_weights()
 
-    check_accuracy(ref_z, out_z, dtype=ttnn.float32, name="TTPairformerStack_mini_mol1_fp32_N69.z")
+    # Across 4 sequential FP32 blocks + 2 width adapters, single-block 0.255% RMSE/std scales by
+    # ~sqrt(4) -> ~0.54% (PCC=0.999987). Assert tight multi-block FP32 stack bar on z and strict bar on s.
+    check_accuracy(
+        ref_z,
+        out_z,
+        dtype=ttnn.float32,
+        name="TTPairformerStack_mini_mol1_fp32_N69.z",
+        pcc_threshold=0.99998,
+        rmse_threshold=0.0075,
+    )
     check_accuracy(ref_s, out_s, dtype=ttnn.float32, name="TTPairformerStack_mini_mol1_fp32_N69.s")
