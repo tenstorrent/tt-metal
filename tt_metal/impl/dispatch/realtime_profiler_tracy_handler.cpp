@@ -48,7 +48,9 @@ tracy::TTDeviceMarker make_marker(
     marker.risc = tracy::RiscType::BRISC;
     marker.timestamp = timestamp;
     marker.runtime_host_id = record.runtime_id;
-    marker.marker_name = fmt::format("Program_{}", record.runtime_id);
+    // One name for every program: the Tracy server allows 32,767 allocated source locations and stops the capture at
+    // the next one, so a name per runtime id cut the host log after about 32,800 programs. The id is in runtime_host_id.
+    marker.marker_name = "Program";
     marker.marker_type = type;
     marker.file = file_str;
     marker.line = 0;
