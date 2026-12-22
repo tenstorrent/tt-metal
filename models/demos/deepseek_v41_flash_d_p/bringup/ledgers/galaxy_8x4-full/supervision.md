@@ -1031,3 +1031,18 @@ leave an uncommitted framework edit in the tree while an agent runs (charged to 
 - 04:5x decide KC.1 --accept (owner's decision a): default COMPRESSOR_FUSED off -> on (F104). Accept gate running.
 - 04:56 heartbeat: KC.1 accept gate started; resident runner loading the serving model: host RAM 273 GB available at load start (falling).
 - 05:08 heartbeat: KC.1 accept gate: determinism / mesh test running in the shared process (serving model loaded): host RAM 131 GB available.
+- 05:10 KC.1 accept gate: all 4 units PASS (determinism 0; mesh test; light served isolation 0 mismatches, 0 builds;
+  512k packed golden: L2 rel 0.047-0.052 vs limits 0.10-0.115, compress_kv 0.114 vs 0.20, index_k 0.029 vs 0.24,
+  block top-k == plain 0 / 8192), but the metric check failed: (1) my gate: lgp_paths_on / lgp_bsel_mismatches named
+  without the text tag (copied from OT.1's gate) -> globs; (2) FRAMEWORK F375 (bf80b5d85b7): the injected determinism
+  limit was the exact name, MISSING under a text-tagged run -> a glob, selftest. gate --continue: PASS, units kept,
+  committed 94d9ba701f0. COMPRESSOR_FUSED default on. Reach note: gather_hide Hide.tails :560 (non-engine tails) branch
+  not run by the isolation tests (the gate's F339 check passes; reported). Resumed --until LD.3: KC.2 next.
+- 05:2x KC.2: determinism PASS, 5k last rung PASS; test_contract FAIL in 3 s: FRAMEWORK F376 (ba20b40e18a): mainline #67712 (12-03) made LayerCompletionSink.chunk_failed abstract, the contract harness's Sink lacked it (first contract run since the merge). Fixed + selftest; the agent attempt the orchestrator had started was aborted (OV-180 closed), KC.2 classified framework; resumed: contract + 5k ladder only.
+- 05:25 heartbeat: KC.2 contract + 5k ladder: resident runner loading the 5120-chunk model: host RAM 328 GB available at load start.
+- 05:2x KC.2: contract PASS (60 s) after F376. 5k ladder (test_skip_positions) FAIL in 2 s: its precondition read
+  DECODER_SKIP=off under DS41_DECODER_SKIP=decode. FRAMEWORK F377 (aff8901b7ef): after the resident runner reloaded the
+  framework (my F373-F376 edits), the held model's Settings was an instance of the old class; batch._refresh_settings
+  (isinstance) skipped it and the load's snapshot stood. Now matched by class name too, selftest. Classified framework,
+  resumed: determinism / last rung / contract kept; the 5k ladder runs (05:29, decode: 0-19 full, 20 kv-only),
+  new runner process: host RAM 129 GB available after load.
