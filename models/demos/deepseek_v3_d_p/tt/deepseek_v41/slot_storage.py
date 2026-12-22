@@ -12,6 +12,25 @@ from models.demos.common.prefill.prefill_chunk import CHUNK_START_ALIGN
 from models.demos.deepseek_v3_d_p.reference.deepseek_v41.schedule import CHUNK, KV_HEAD, PAIR_LAYERS
 
 DEPTH = CHUNK + 128
+STRIPE_ROWS = 32
+SLAB_ROWS = 32 * STRIPE_ROWS
+
+
+def history_stride(capacity):
+    """Each chip owns one 32-pair stripe in every slab, including the last partial slab."""
+    return (capacity + SLAB_ROWS - 1) // SLAB_ROWS * STRIPE_ROWS
+
+
+def history_shard(mesh, slots, stride, width):
+    """One BF16 DRAM page per pair, striped across both mesh axes in row-major order."""
+    shard = ttnn.zeros((slots, 1, stride, width), dtype=ttnn.bfloat16, device=mesh, layout=ttnn.ROW_MAJOR_LAYOUT)
+    topology = shard.tensor_topology()
+    shard.update_tensor_topology(
+        ttnn.TensorTopology(
+            topology.distribution_shape(), [ttnn.PlacementShard(2), ttnn.PlacementShard(2)], topology.mesh_coords()
+        )
+    )
+    return shard
 
 
 def uint32_buffer(mesh, *shape):
@@ -63,6 +82,9 @@ class SlotStorage:
         if layer not in PAIR_LAYERS or self.max_seq_len % 512:
             raise ValueError("Expected a pair history owner with a multiple of 512 token positions")
         if layer not in self._histories:
-            rows = self.slots * (self.max_seq_len // 2)
-            self._histories[layer] = history_buffer(self.mesh, rows, 512), history_buffer(self.mesh, rows, 128)
+            stride = history_stride(self.max_seq_len // 2)
+            self._histories[layer] = (
+                history_shard(self.mesh, self.slots, stride, 512),
+                history_shard(self.mesh, self.slots, stride, 128),
+            )
         return self._histories[layer]

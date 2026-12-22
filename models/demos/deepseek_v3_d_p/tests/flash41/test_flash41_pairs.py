@@ -8,7 +8,7 @@ import torch
 
 import ttnn
 from models.demos.deepseek_v3_d_p.tests.flash41.payload import read_shards
-from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, select_pairs
+from models.demos.deepseek_v3_d_p.tt.deepseek_v41.history import History, HistoryScratch, select_pairs
 from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, SlotStorage
 
 
@@ -20,7 +20,8 @@ from models.demos.deepseek_v3_d_p.tt.deepseek_v41.slot_storage import DEPTH, Slo
 )
 def test_pair_history(mesh_device):
     mesh = mesh_device
-    cache = History(SlotStorage(mesh, 2, 10240), 2)
+    storage = SlotStorage(mesh, 2, 15360)  # Last slab is only half populated.
+    cache = History(storage, 2, HistoryScratch(storage))
 
     def record(slot, start, end):
         return ttnn.from_torch(
@@ -37,19 +38,22 @@ def test_pair_history(mesh_device):
     meta = ttnn.to_device(record(0, 0, 5120), mesh)
     positions = ttnn.to_device(addresses(0, 5120), mesh)
 
-    def payload(seed):
+    def payload(seed, valid=2560):
         x = torch.randn(1, 1, 2560, 512, generator=torch.Generator().manual_seed(seed)).bfloat16()
+        x[:, :, valid:] = -999  # Uncommitted input must never reach the slot.
         return x, ttnn.from_torch(x, layout=ttnn.TILE_LAYOUT, mesh_mapper=ttnn.ShardTensorToMesh(mesh, dim=2))
 
     _, host = payload(0)
     x = ttnn.to_device(host, mesh)
-    scores = ttnn.zeros((1, 1, 160, 10240), device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
+    score_width = cache.capacity + 5120
+    scores = ttnn.zeros((1, 1, 160, score_width), device=mesh, dtype=ttnn.bfloat16, layout=ttnn.ROW_MAJOR_LAYOUT)
     indices = ttnn.allocate_tensor_on_device(
         ttnn.Shape([1, 1, 160, 640]), ttnn.uint32, ttnn.ROW_MAJOR_LAYOUT, mesh, ttnn.DRAM_MEMORY_CONFIG
     )
 
     def run():
         cache.write(x, x[..., :128], meta)
+        cache.gather_keys(meta)
         select_pairs(meta, scores, positions, indices, 2)
 
     for _ in range(2):
@@ -60,20 +64,33 @@ def test_pair_history(mesh_device):
     finally:
         ttnn.end_trace_capture(mesh, trace, cq_id=0)
     try:
-        expected = torch.zeros((2, 5120, 512), dtype=torch.bfloat16)
-        plan = ((0, 0, 5120), (1, 0, 2536), (1, 2496, 6072), (0, 5120, 10240), (1, 0, 31))
+        expected = torch.zeros((2, 32 * cache.stride, 512), dtype=torch.bfloat16)
+        plan = (
+            (0, 0, 5120),
+            (1, 0, 2536),
+            (1, 2464, 6072),  # Rewind halfway into a 32-pair stripe.
+            (0, 5120, 10240),
+            (0, 10240, 15360),
+            (1, 0, 31),
+        )
         for seed, (slot, start, end) in enumerate(plan):
-            values, host = payload(seed + 1)
+            cap = end // 64 * 64
+            n = max(0, (cap - start) // 2)
+            values, host = payload(seed + 1, n)
             ttnn.copy_host_to_device_tensor(host, x)
             ttnn.copy_host_to_device_tensor(record(slot, start, end), meta)
             ttnn.copy_host_to_device_tensor(addresses(start, end), positions)
             ttnn.execute_trace(mesh, trace, cq_id=0, blocking=True)
-            cap = end // 64 * 64
-            n = max(0, (cap - start) // 2)
             expected[slot, start // 2 : start // 2 + n] = values[0, 0, :n]
-            for dst, w in ((cache.kv, 512), (cache.keys, 128)):
-                for chip in ttnn.get_device_tensors(ttnn.from_device(dst)):
-                    assert torch.equal(ttnn.to_torch(chip).reshape(2, 5120, w), expected[:, :, :w])
+            for dst, active, w in ((cache.kv, cache.active_kv, 512), (cache.keys, cache.scratch.keys, 128)):
+                shards = ttnn.get_device_tensors(ttnn.from_device(dst))
+                assert len(shards) == 32
+                for rank, shard in enumerate(shards):
+                    rows = expected[:, :, :w].reshape(2, -1, 32, 32, w)[:, :, rank]
+                    assert torch.equal(ttnn.to_torch(shard).reshape_as(rows), rows)
+                for replica in ttnn.get_device_tensors(ttnn.from_device(active)):
+                    got = ttnn.to_torch(replica).reshape(-1, w)
+                    assert torch.equal(got[: cap // 2], expected[slot, : cap // 2, :w])
             got = read_shards(indices).reshape(5120, 640)
             p = torch.arange(start, start + 5120)[:, None]
             col = torch.arange(640)
@@ -89,10 +106,12 @@ def test_pair_history(mesh_device):
 
     # Reuse the compiled selector with new buffers and signed scores. For
     # query 5119 exactly 2560 pairs are visible. Ties must prefer earlier rows.
-    row = (torch.arange(10240) % 11 - 5).bfloat16()
+    row = (torch.arange(score_width) % 11 - 5).bfloat16()
     values = row.expand(1, 1, 160, -1).contiguous()
     # Shared top-k treats both signs of BF16 zero and subnormals alike.
-    values[0, 0, -2] = torch.tensor([0, -32768, 1, -32767], dtype=torch.int16).view(torch.bfloat16).repeat(2560)
+    values[0, 0, -2] = (
+        torch.tensor([0, -32768, 1, -32767], dtype=torch.int16).view(torch.bfloat16).repeat(score_width // 4)
+    )
     fresh_scores = ttnn.from_torch(values, device=mesh)
     fresh_indices = ttnn.zeros((1, 1, 160, 640), device=mesh, dtype=ttnn.uint32, layout=ttnn.ROW_MAJOR_LAYOUT)
     fresh_meta = ttnn.to_device(record(1, 0, 5120), mesh)
