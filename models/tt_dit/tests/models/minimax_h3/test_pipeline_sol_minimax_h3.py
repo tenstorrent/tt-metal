@@ -174,6 +174,7 @@ def _run_t2va_case(
         create_kwargs["bucket_denoise"] = True if bucket_denoise is None else bucket_denoise
         create_kwargs["bucket_ladder"] = bucket_ladder or (RUNG_5S_16X9,)
         create_kwargs["dynamic_length"] = False
+        create_kwargs["use_persistent_ccl_buffers"] = True
     elif dynamic_length is not None:
         create_kwargs["dynamic_length"] = dynamic_length
 
