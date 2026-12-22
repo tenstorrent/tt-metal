@@ -97,9 +97,12 @@ _TEXT_TAG = re.compile(r"(_t[^_]\S*)$")
 def _limit_of(got: dict, k: str):
     """The recorded limit of metric ``k``: ``<k>_limit``, or for a text-tagged ``<m>_t<text>`` also ``<m>_limit_t<text>``."""
     v = (got.get(f"{k}_limit") or {}).get("value")
-    m = _TEXT_TAG.search(k)
-    if v is None and m:
-        v = (got.get(f"{k[: m.start()]}_limit{m.group(1)}") or {}).get("value")
+    # F374: the text tag is the LAST `_t<text>` the limit exists for; a metric name may hold `_t` itself
+    # (engram_tail): the first match put `_limit` before `_tail` (DeepSeek-V4.1 KC.1, 2026-12-22)
+    for m in reversed(list(re.finditer(r"_t[^_]", k))) if v is None else ():
+        v = (got.get(f"{k[: m.start()]}_limit{k[m.start():]}") or {}).get("value")
+        if v is not None:
+            break
     return v
 
 

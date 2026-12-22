@@ -3661,3 +3661,9 @@ testing/batch._drop_test_modules popped sys.modules["pkg.test_x"] but the packag
 (F370's bug, in the test-module path): test_long_golden_packed_l02's `from ...packed import test_long_golden_l02 as
 LG; importlib.reload(LG)` raised "not in sys.modules" in the resident runner (it passed in a fresh process). The drop
 now deletes the attribute too. Selftest: test_resident.test_drop_test_modules_drops_the_package_attribute.
+
+## F374: a gated metric whose name holds `_t` lost its text-tagged limit (2026-12-22, DeepSeek-V4.1 KC.1)
+gate._limit_of found the text tag (`_tagentic_cc`) with the first `_t<x>` match, which for
+err_state_engram_tail_L01_r0_tagentic_cc is `_tail`: it looked up err_state_engram_limit_tail_..., found nothing and the
+unit failed "no ..._limit recorded" although the test recorded err_state_engram_tail_L01_r0_limit_tagentic_cc. It now
+tries each `_t` position from the right. Selftest: test_noise_floor.test_limit_of_a_text_tagged_metric_whose_name_holds_t.

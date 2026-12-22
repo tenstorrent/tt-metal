@@ -519,3 +519,20 @@ def test_a_text_tagged_limit_is_a_limit_not_a_gated_metric():
     assert not check_metrics({"err_lf_seg*_layer_L*": "<= limit"}, got)[0]  # over its tagged limit: fails
     ok, lines = check_metrics({"x_*": "<= limit"}, {"x_a": {"value": 1.0}, "x_a_limit": {"value": 2.0}})
     assert ok and len(lines) == 1  # the untagged form as before
+
+
+def test_limit_of_a_text_tagged_metric_whose_name_holds_t():
+    """F374 (DeepSeek-V4.1 KC.1, 2026-12-22): err_state_engram_tail_L01_r0_tagentic_cc's limit is
+    err_state_engram_tail_L01_r0_limit_tagentic_cc; the first `_t` match (`_tail`) looked up the wrong key."""
+    from models.demos.common.bringup.core import gate as G
+
+    got = {
+        "err_state_engram_tail_L01_r0_tagentic_cc": {"value": 0.0},
+        "err_state_engram_tail_L01_r0_limit_tagentic_cc": {"value": 0.6},
+        "err_layer_L00_tagentic_cc": {"value": 0.1},
+        "err_layer_L00_limit_tagentic_cc": {"value": 0.2},
+    }
+    assert G._limit_of(got, "err_state_engram_tail_L01_r0_tagentic_cc") == 0.6
+    assert G._limit_of(got, "err_layer_L00_tagentic_cc") == 0.2
+    ok, lines = G.check_metrics({"err_state_*": "<= limit", "err_layer_*": "<= limit"}, got)
+    assert ok, lines
