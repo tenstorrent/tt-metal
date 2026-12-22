@@ -46,7 +46,9 @@ inline void calculate_mish() {
     constexpr bool juffa_exp = !APPROXIMATION_MODE && is_fp32_dest_acc_en;
     HoistedIf<!juffa_exp> c0 = EXP_21F_C0, c1 = EXP_21F_C1, c2 = EXP_21F_C2;
     HoistedIf<juffa_exp> neg_ln2_hi = EXP_FP32_NEG_LN2_HI, p0 = EXP_FP32_P0;
-    constexpr float p1 = EXP_FP32_P1;
+    // p1 lives in vConstFloatPrgm2 (mish_init): the Juffa arm has LRegs for only two of
+    // its three constants, and a literal costs a SFPLOADI pair per row.
+    const sfpi::vFloat p1 = sfpi::vConstFloatPrgm2;
 
 #pragma GCC unroll 8
     for (int d = 0; d < ITERATIONS; d++) {
@@ -100,6 +102,8 @@ inline void calculate_mish() {
 template <bool APPROXIMATION_MODE>
 inline void mish_init() {
     math::reset_counters(p_setrwc::SET_ABD_F);
+    // Prgm2 holds the Juffa exp's p1 coefficient for the exact fp32 arm (see calculate_mish).
+    sfpi::vConstFloatPrgm2 = EXP_FP32_P1;
     // calculate_mish uses the inline sfpu_reciprocal_iter<N>, not _calculate_reciprocal_internal_
     // so the SFPLOADMACRO fast-path init is not needed. But, we need sfpu_reciprocal_init's
     // vConstFloatPrgm0 = 2.0f for the inline NR step. So, call sfpu_reciprocal_init directly.
