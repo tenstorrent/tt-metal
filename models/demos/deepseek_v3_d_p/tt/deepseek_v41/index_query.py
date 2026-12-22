@@ -26,6 +26,7 @@ class TtV41IndexQuery(LightweightModule):
         """Return decoded BFP4 queries [1,32,S,128] and scaled BF16 weights [1,1,S,32]."""
         if len(x.shape) != 4 or not x.shape[2]:
             raise ValueError("Expected a nonempty sequence of attention inputs")
+        tokens = x.shape[2]
         for tensor, projection in ((latent, self.wq_b), (x, self.weights_proj)):
             if (
                 tensor.shape != (1, 1, tokens, projection.shape[0])
