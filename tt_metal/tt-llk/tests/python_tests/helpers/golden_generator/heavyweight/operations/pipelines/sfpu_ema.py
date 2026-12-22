@@ -15,6 +15,7 @@ recurrence in torch on the 32 columns.
 
 import struct
 from dataclasses import dataclass
+from enum import Enum, auto
 from typing import TYPE_CHECKING, List, Sequence
 
 import torch
@@ -58,6 +59,27 @@ def _fp32(bits: int) -> float:
     return struct.unpack("<f", struct.pack("<I", bits))[0]
 
 
+def _tile_rows(tile: torch.Tensor) -> torch.Tensor:
+    """A tilized Dest tile as [row, column], float64."""
+    faces = tile.to(torch.float64).reshape(2, 2, _FACE, _FACE)
+    return faces.permute(0, 2, 1, 3).reshape(_TILE_ROWS, _TILE_ROWS)
+
+
+def _from_rows(rows: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """[row, column] back to a tilized Dest tile of `dtype`."""
+    faces = rows.reshape(2, _FACE, 2, _FACE).permute(0, 2, 1, 3)
+    return faces.reshape(-1).to(dtype)
+
+
+class EmaChain(Enum):
+    """Where the carry starts again from zero."""
+
+    #: Once, so the chain runs through every tile of the run.
+    RUN = auto()
+    #: At every tile, as ``ema_tile`` with `first` set on each call.
+    TILE = auto()
+
+
 @dataclass(frozen=True)
 class Ema:
     """``calculate_ema`` on every tile of the run, the input of each in one
@@ -65,8 +87,9 @@ class Ema:
 
     `alpha_bits` and `beta_bits` are the fp32 weights the kernel loads, as
     bit patterns. The carry starts at zero, as ``ema_clear_previous_output``
-    leaves it. With `transpose_dest`, ``transpose_dest`` transposes each input
-    tile in Dest first, which moves every value exactly.
+    leaves it, once for the run or at every tile as `chain` says. With
+    `transpose_dest`, ``transpose_dest`` transposes each input tile in Dest
+    first, which moves every value exactly.
 
     `apply_block` returns, for each input tile, the output tile the pack
     reads.
@@ -75,6 +98,7 @@ class Ema:
     alpha_bits: int
     beta_bits: int
     transpose_dest: Transpose = Transpose.No
+    chain: EmaChain = EmaChain.RUN
 
     def dest_format_after(self, dest_format: DataFormat) -> DataFormat:
         """The output stays in the Dest format."""
@@ -130,6 +154,8 @@ class Ema:
         # which holds the Dest format before the first store.
         dst.write_values(torch.zeros_like(tiles[0]), dest_format, row=_DEST_TILE_ROWS)
         for tile in tiles:
+            if self.chain == EmaChain.TILE:
+                vu.sfploadi(_CARRY, 0.0)
             dst.write_values(tile, dest_format, row=0)
             self._vu_tile(vu)
             out.append(_read_dest_tile(dst, dest_format, 1))
@@ -183,24 +209,15 @@ class Ema:
         carry = zero
         out = []
         for values in tiles:
-            rows = self._tile_rows(values)
+            if self.chain == EmaChain.TILE:
+                carry = zero
+            rows = _tile_rows(values)
             result = torch.empty_like(rows)
             for row in range(_TILE_ROWS):
                 carry = _mad(alpha, carry, _mad(beta, rows[row], zero))
                 result[row] = _store_rule(carry, dest_format)
-            out.append(self._from_rows(result, values.dtype))
+            out.append(_from_rows(result, values.dtype))
         return out
 
-    @staticmethod
-    def _tile_rows(tile: torch.Tensor) -> torch.Tensor:
-        """A tilized Dest tile as [row, column], float64."""
-        faces = tile.to(torch.float64).reshape(2, 2, _FACE, _FACE)
-        return faces.permute(0, 2, 1, 3).reshape(_TILE_ROWS, _TILE_ROWS)
 
-    @staticmethod
-    def _from_rows(rows: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
-        faces = rows.reshape(2, _FACE, 2, _FACE).permute(0, 2, 1, 3)
-        return faces.reshape(-1).to(dtype)
-
-
-__all__ = ["Ema"]
+__all__ = ["Ema", "EmaChain"]

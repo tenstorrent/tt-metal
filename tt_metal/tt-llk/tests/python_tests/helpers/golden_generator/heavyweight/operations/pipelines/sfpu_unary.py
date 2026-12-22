@@ -508,6 +508,26 @@ class Lrelu(_FloatDestOp):
 
 
 @dataclass(frozen=True)
+class Dropout(_FloatDestOp):
+    """``calculate_dropout`` at probability 0, where the kernel skips the
+    random compare and keeps every datum: x * scale + 0.0, so -0.0 comes out
+    +0.0. At any other probability it drops datums by its PRNG, which is not
+    modelled. The kernel loads `scale` as an fp32 word, 2.0 by default."""
+
+    scale: float = 2.0
+
+    def _scale(self) -> float:
+        return struct.unpack("<f", struct.pack("<f", self.scale))[0]
+
+    def values(self, x: torch.Tensor) -> torch.Tensor:
+        return _mad(x, self._scale(), torch.zeros_like(x))
+
+    def instructions(self, vu: VectorUnit) -> None:
+        vu.sfploadi(_L1, self._scale())
+        vu.sfpmad(_L0, _L1, _ZERO, _L0, MadMod1(0))
+
+
+@dataclass(frozen=True)
 class Clamp(_FloatDestOp):
     """``calculate_clamp``: `low` where x is below it, else `high` where x is
     at or above it, else x. A NaN is unordered, so it passes. The else-if
@@ -751,6 +771,7 @@ class UnaryMaxMin:
 __all__ = [
     "Abs",
     "Clamp",
+    "Dropout",
     "Exp",
     "Extremum",
     "Lrelu",

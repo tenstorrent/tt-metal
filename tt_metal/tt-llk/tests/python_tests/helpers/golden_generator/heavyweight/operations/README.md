@@ -39,12 +39,13 @@ that runs them.
 | `pipelines/reuse_dest.py` | `EltwiseBinaryReuseDestGolden` |
 | `pipelines/reduce.py` | `ReduceGolden` |
 | `pipelines/sfpu.py` | `SfpuGolden`, and the SFPU ops it runs, each a transcription of a kernel's SFPU instructions. Today `Typecast`, `Fill`, `Square` and `BinopWithScalar` on one Dest tile, `Swiglu` on two, `Where`, `Lerp`, `Mac`, `Addcmul`, `Addcdiv` and `SnakeBeta` on three, and `Square` and `Add` on SrcS. Its `DestBlockOp` runs an op on a block of Dest tiles at once, as `SfpuReduce` and `SfpuMaxPoolWithIndices` do. `TileOp` and `SrcsTileOp` are the shapes of a one-tile op on Dest and on SrcS, so an op in its own module plugs in without this one importing it |
-| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu` and `Clamp`, `MathFunction` for the rest of the main family, and `UnaryMaxMin` |
+| `pipelines/sfpu_unary.py` | The unary SFPU ops on one tile, on Dest or SrcS. Today `Exp`, `Negative`, the exact float ops `Abs`, `Signbit`, `ZeroComp`, `Rounding`, `ReluMin`, `ReluMax`, `Lrelu`, `Clamp` and `Dropout`, `MathFunction` for the rest of the main family, and `UnaryMaxMin` |
 | `pipelines/sfpu_binary.py` | `BinarySfpu`, the ops `call_binary_sfpu_operation_quasar` runs from two Dest tiles into a third |
 | `pipelines/sfpu_reduce.py` | `SfpuReduce`, `calculate_reduce` folding Dest along a column or a row |
 | `pipelines/sfpu_max_pool.py` | `SfpuMaxPoolWithIndices`, `calculate_max_pool_with_indices` taking a column-wise arg-max with an indices tile beside the values |
 | `pipelines/sfpu_binary_bcast.py` | `SfpuBinaryBcast`, the column broadcast and fused normalisations of `ckernel_sfpu_binary_bcast.h` |
 | `pipelines/sfpu_ema.py` | `Ema`, the column-wise exponential moving average of `ckernel_sfpu_ema.h` down a stream of Dest tiles |
+| `pipelines/sfpu_cumsum.py` | `Cumsum`, the column-wise cumulative sum of `ckernel_sfpu_cumsum.h` in one Dest tile |
 | `pipelines/sfpu_welfords.py` | `Welfords`, the running per-column mean and variance of `ckernel_sfpu_welfords.h` over a stream of Dest tiles |
 
 Layering, each knowing strictly less about the hardware than the one below:
@@ -995,11 +996,13 @@ ROW layout, with rows 1 to 3 zeroed, or the raw lanes of a group slot in the
 FACE layout. Both models agree bit for bit. Simplified runs the recurrence on
 the 32 lanes in torch, about 2.5 times faster.
 
-`Ema(alpha_bits, beta_bits, transpose_dest)` runs `calculate_ema` on every
-tile of the run, `y = alpha * y_prev + beta * x` down each column. It is a
-`DestBlockOp` that takes all the tiles at once, because the kernel keeps the
+`Ema(alpha_bits, beta_bits, transpose_dest, chain)` runs `calculate_ema` on
+every tile of the run, `y = alpha * y_prev + beta * x` down each column. It is
+a `DestBlockOp` that takes all the tiles at once, because the kernel keeps the
 last output row in LReg[4] from one tile to the next. The weights are the fp32
-bit patterns the kernel loads, and the carry starts at zero. Each row costs
+bit patterns the kernel loads, and the carry starts at zero. `EmaChain.RUN`
+clears it once, so the chain runs through every tile, and `EmaChain.TILE`
+clears it at every tile, as `ema_tile` with `first` set on each call does. Each row costs
 two SFPMADs, each rounded once to fp32: `beta * x + 0`, then `alpha * y_prev`
 plus that. The kernel writes the output to the Dest tile after the input, and
 `apply_block` returns that tile for each input tile, as the pack reads it. A
@@ -1008,6 +1011,16 @@ Float16_b Dest truncates each stored row, while the carry stays fp32. With
 as the kernel's `transpose_dest` does, which moves every value exactly. Both
 models agree bit for bit. Simplified runs the recurrence on the 32 columns in
 torch, about 3 times faster.
+
+`Cumsum()` runs `calculate_cumsum` with `first` set on one Dest tile in place:
+each row becomes the sum of itself and every row above it in its column, and
+tiles are independent. The kernel walks the tile in quads of four rows on
+LReg[0..3] and LReg[4..7] in turn. SFPTRANSP gives each register one tile row,
+four SFPADDs (`1.0 * carry + row`, each rounded once to fp32) chain the total
+down, and the bank's last register is the next quad's carry, which the other
+quad's two SFPTRANSPs leave as they found it. A Float16_b Dest truncates each
+stored row, while the carry stays fp32. Both models agree bit for bit.
+Simplified runs the chain on the 32 columns in torch, about 4 times faster.
 
 `SfpuBinaryBcast(kernel, binop, data_band, bcast_band)` runs one entry point
 of `ckernel_sfpu_binary_bcast.h`, named by `BcastKernel`, on the Dest tiles of
@@ -1055,6 +1068,7 @@ Float16_b Dest. Both models agree bit for bit.
 | `ReluMax(threshold)` | `_relu_max_`: x capped at the threshold, then SFPNONLINEAR's ReLU |
 | `Lrelu(slope_bits)` | `_calculate_lrelu_`: x * slope + 0.0 where the sign bit is set, so -0.0 comes out +0.0 |
 | `Clamp(low, high)` | `calculate_clamp`: `low` below it, `high` at or above it. A NaN passes |
+| `Dropout(scale)` | `calculate_dropout` at probability 0, where the kernel skips the random compare: x * scale + 0.0, so -0.0 comes out +0.0. Any other probability drops datums by the PRNG, which is not modelled |
 
 The sign tests, the trunc and round masks and clamp's else-if work on the bits
 of the word or on the flag stack, which the values model leaves out, so

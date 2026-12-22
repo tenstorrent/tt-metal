@@ -57,12 +57,14 @@ from .pipelines.sfpu import (
 )
 from .pipelines.sfpu_binary import BinarySfpu
 from .pipelines.sfpu_binary_bcast import SfpuBinaryBcast
-from .pipelines.sfpu_ema import Ema
+from .pipelines.sfpu_cumsum import Cumsum
+from .pipelines.sfpu_ema import Ema, EmaChain
 from .pipelines.sfpu_max_pool import SfpuMaxPoolWithIndices
 from .pipelines.sfpu_reduce import SfpuReduce
 from .pipelines.sfpu_unary import (
     Abs,
     Clamp,
+    Dropout,
     Exp,
     Extremum,
     Lrelu,
@@ -140,9 +142,12 @@ __all__ = [
     "SfpuReduce",
     "Square",
     "Swiglu",
+    "Cumsum",
     "Ema",
+    "EmaChain",
     "Abs",
     "Clamp",
+    "Dropout",
     "Exp",
     "Extremum",
     "Lrelu",
