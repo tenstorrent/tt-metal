@@ -71,6 +71,46 @@ def _eth_ports(v):
     return f"0x{v:04X} ({bin(v).count('1')} live)"
 
 
+def _mv(v):
+    return f"{v} mV"
+
+
+def _amps(v):
+    return f"{v} A"
+
+
+def _watts(v):
+    return f"{v} W"
+
+
+# Low half is the minimum, high half the maximum.
+def _vdd_limits(v):
+    return f"{v & 0xFFFF}-{v >> 16} mV"
+
+
+# aiclk_arb_max in tt-system-firmware's aiclk_ppm.h; the firmware keeps the order fixed.
+AICLK_MAX_ARBITERS = [
+    "fmax",
+    "vcore_power",
+    "fast_tdc",
+    "tdc",
+    "thermal",
+    "board_power",
+    "voltage",
+    "gddr_thermal",
+    "doppler_slow",
+    "doppler_critical",
+    "host_fmax",
+]
+
+
+# Low half is the clock the throttlers allow, high half the throttler that asks for the least.
+def _aiclk_limit(v):
+    arbiter = v >> 16
+    name = AICLK_MAX_ARBITERS[arbiter] if arbiter < len(AICLK_MAX_ARBITERS) else str(arbiter)
+    return f"{v & 0xFFFF} MHz ({name})"
+
+
 TELEMETRY_DECODERS = {
     "ETH_FW_VERSION": _ver3,
     "GDDR_FW_VERSION": _ver3,
@@ -83,6 +123,11 @@ TELEMETRY_DECODERS = {
     "BOARD_TEMPERATURE": _temp,
     "ARCCLK": _mhz,
     "AICLK": _mhz,
+    "AICLK_ARB_MAX": _aiclk_limit,
+    "VCORE": _mv,
+    "VDD_LIMITS": _vdd_limits,
+    "TDC": _amps,
+    "TDP": _watts,
     "DDR_SPEED": _mts,
     "TIMER_HEARTBEAT": _uptime,
     "ETH_LIVE_STATUS": _eth_ports,
