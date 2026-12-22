@@ -118,22 +118,32 @@ inline void calculate_binary_max_min_int32(
         TT_SFPSTORE(IS_MAX_OP ? p_sfpu::LREG1 : p_sfpu::LREG0, InstrModLoadStore::INT32, ADDR_MOD_6, offset2);
     }
 #else
-    // This uses SFPLOADMACRO to achieve a throughput of 5 cycles per input row.
+    // This uses SFPLOADMACRO to achieve a throughput of 4 cycles per input row.
     //
-    // Notation: [x] means scheduled by SFPLOADMACRO with VD=x.
+    // SFPSWAP orders its operands as sign-magnitude numbers. For two's complement int32 that is the numeric order
+    // unless both operands are negative, where it is reversed; for uint32 it is the numeric order only if both
+    // operands are below 2^31. The SFPSWAP is set up so that b receives the operand whose sign bit alone decides
+    // whether the other one is the result: the sign-magnitude maximum for int32 (it is negative only if both are
+    // negative), the sign-magnitude minimum for uint32 (it is below 2^31 only if both are). One scheduled SFPSETCC
+    // on b then selects between the two SFPSWAP outputs: the default goes to L16 first, the other one overwrites
+    // it in the lanes where the test holds, and the SFPENCC of the next row restores the flags.
     //
-    // t | Load | Simple                | MAD | Round     | Store   |
-    // - | ---- | --------------------- | --- | --------- | ------- |
-    // 0 | [a0] |                       |     |           |         |
-    // 1 | [b0] |                       |     |           |         |
-    // 2 |      | setcc  a1  (<0 or ≥0) |     |           |         |
-    // 3 |      | encc                  |     |           |         |
-    // 4 | [c]  | swap_minmax([a0], b0) |     |           |         |
-    // 0 | ...  |                       |     |           |         |
-    // 1 | ...  | setcc [b0] (<0 or ≥0) |     | L16 = [a] |         |
-    // 2 | ...  | setcc  a0  (<0 or ≥0) |     |           |         |
-    // 3 | ...  | encc                  |     | L16 = [b] |         |
-    // 4 | ...  |                       |     |           | [c] L16 |
+    // Notation: [x] means scheduled by SFPLOADMACRO with VD=x. x is b for max and a for min; y is the other one.
+    //
+    // t | Load | Simple                | MAD | Round          | Store   |
+    // - | ---- | --------------------- | --- | -------------- | ------- |
+    // 0 | [a]  |                       |     |                |         |
+    // 1 | [b]  |                       |     |                |         |
+    // 2 | [c]  |                       |     |                |         |
+    // 3 |      | encc                  |     |                |         |
+    // 0 | ...  | swap_minmax([a], b)   |     |                |         |
+    // 1 | ...  |                       |     |                |         |
+    // 2 | ...  | setcc [b] (<0 or >=0) |     | L16 = [x]      |         |
+    // 3 |      | encc                  |     | L16 = [y] (cc) |         |
+    // 0 | ...  |                       |     |                | [c] L16 |
+    //
+    // Every unit counts instructions, so each scheduled word keeps its place between the same two issued words
+    // when the stream is not issued back to back. The only issued word that changes the flags is the SFPENCC.
 
     constexpr int a0 = p_sfpu::LREG0;
     constexpr int b0 = p_sfpu::LREG1;
@@ -141,38 +151,37 @@ inline void calculate_binary_max_min_int32(
     constexpr int b1 = p_sfpu::LREG3;
     constexpr int c = p_sfpu::LREG7;
 
-    load_replay_buf(0, 10, [offset0, offset1, offset2] {
+    load_replay_buf(0, 8, [offset0, offset1, offset2] {
         // first iteration, with a0, b0, c
         TT_SFPLOADMACRO((0 << 2) | (a0 & 3), InstrModLoadStore::INT32, ADDR_MOD_7, offset0 | (a0 >> 2));
         TT_SFPLOADMACRO((2 << 2) | (b0 & 3), InstrModLoadStore::INT32, ADDR_MOD_7, offset1 | (b0 >> 2));
-        TTI_SFPSETCC(0, a1, 0, IS_UNSIGNED ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
-        TTI_SFPENCC(0, 0, 0, 0);
         TT_SFPLOADMACRO((3 << 2) | (c & 3), InstrModLoadStore::INT32, ADDR_MOD_6, offset2 | (c >> 2));
+        TTI_SFPENCC(0, 0, 0, 0);
 
         // second iteration, with a1, b1, c
         TT_SFPLOADMACRO((1 << 2) | (a1 & 3), InstrModLoadStore::INT32, ADDR_MOD_7, offset0 | (a1 >> 2));
         TT_SFPLOADMACRO((2 << 2) | (b1 & 3), InstrModLoadStore::INT32, ADDR_MOD_7, offset1 | (b1 >> 2));
-        TTI_SFPSETCC(0, a0, 0, IS_UNSIGNED ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
-        TTI_SFPENCC(0, 0, 0, 0);
         TT_SFPLOADMACRO((3 << 2) | (c & 3), InstrModLoadStore::INT32, ADDR_MOD_6, offset2 | (c >> 2));
+        TTI_SFPENCC(0, 0, 0, 0);
     });
 
 #pragma GCC unroll 4
     for (int i = 0; i < ITERATIONS / 2; ++i) {
-        TTI_REPLAY(0, 10, 0, 0);
+        TTI_REPLAY(0, 8, 0, 0);
     }
 
     if constexpr (ITERATIONS & 1) {
-        TTI_REPLAY(0, 5, 0, 0);
-        TTI_SFPNOP;
-        TTI_SFPNOP;
-        TTI_REPLAY(5 + 2, 2, 0, 0);
-    } else {
-        TTI_SFPNOP;
-        TTI_SFPNOP;
-        TTI_REPLAY(2, 2, 0, 0);
+        TTI_REPLAY(0, 4, 0, 0);
     }
 
+    // The scheduled words of the last row are counted by the next four SFPU words: three SFPNOPs where the next
+    // row's SFPLOADMACROs would be, and the SFPENCC that closes its flag window.
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPNOP;
+    TTI_SFPENCC(0, 0, 0, 0);
+
+    // Keeps the slot of the last scheduled store free.
     TTI_SFPNOP;
 #endif
 }
@@ -247,13 +256,15 @@ inline void binary_max_min_int32_init() {
     constexpr int b0 = p_sfpu::LREG1;
     constexpr int b1 = p_sfpu::LREG3;
 
+    // The SFPSWAP leaves in b the operand that the SFPSETCC of macro 2 tests: the sign-magnitude maximum for int32
+    // (mod1=1: VD=min, VC=max), the sign-magnitude minimum for uint32 (mod1=9: VD=max, VC=min).
+    constexpr uint swap_mod1 = IS_UNSIGNED ? 9 : sfpi::SFPSWAP_MOD1_VEC_MIN_MAX;
+
     // InstructionTemplate[0]
-    TTI_SFPSWAP(
-        0, b0, 12, IS_MAX_OP ^ IS_UNSIGNED ? 9 : sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);  // mod1=9 means set VD=max and VC=min
+    TTI_SFPSWAP(0, b0, 12, swap_mod1);
 
     // InstructionTemplate[1]
-    TTI_SFPSWAP(
-        0, b1, 13, IS_MAX_OP ^ IS_UNSIGNED ? 9 : sfpi::SFPSWAP_MOD1_VEC_MIN_MAX);  // mod1=9 means set VD=max and VC=min
+    TTI_SFPSWAP(0, b1, 13, swap_mod1);
 
     // InstructionTemplate[2]
     TTI_SFPSETCC(0, 0, 14, IS_UNSIGNED ? sfpi::SFPSETCC_MOD1_LREG_GTE0 : sfpi::SFPSETCC_MOD1_LREG_LT0);
@@ -261,11 +272,17 @@ inline void binary_max_min_int32_init() {
     // InstructionTemplate[3]
     TTI_SFPSHFT2(0, 0, 15, 6);  // SFPSHFT2_MOD1_SHFT_IMM
 
+    // The copy to L16 that is not under the flags runs two issued words after the next row's SFPLOADMACRO of a, in
+    // the same cycle as the SFPSETCC; the copy under the flags runs one issued word later. For max the first copy
+    // takes b and the second a; for min it is the other way round.
+    constexpr uint round_delay_a = IS_MAX_OP ? 6 : 5;
+    constexpr uint round_delay_b = IS_MAX_OP ? 4 : 5;
+
     // Macro 0
     {
         constexpr uint simple_bits = 0x80 | 0x00 | (3 << 3) | 4;
         constexpr uint mad_bits = 0;
-        constexpr uint round_bits = 0x80 | 0x40 | (5 << 3) | 7;
+        constexpr uint round_bits = 0x80 | 0x40 | (round_delay_a << 3) | 7;
         constexpr uint store_bits = 0;
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
@@ -277,7 +294,7 @@ inline void binary_max_min_int32_init() {
     {
         constexpr uint simple_bits = 0x80 | 0x00 | (3 << 3) | 5;
         constexpr uint mad_bits = 0;
-        constexpr uint round_bits = 0x80 | 0x40 | (5 << 3) | 7;
+        constexpr uint round_bits = 0x80 | 0x40 | (round_delay_a << 3) | 7;
         constexpr uint store_bits = 0;
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
@@ -289,7 +306,7 @@ inline void binary_max_min_int32_init() {
     {
         constexpr uint simple_bits = 0x00 | 0x00 | (4 << 3) | 6;
         constexpr uint mad_bits = 0;
-        constexpr uint round_bits = 0x80 | 0x40 | (6 << 3) | 7;
+        constexpr uint round_bits = 0x80 | 0x40 | (round_delay_b << 3) | 7;
         constexpr uint store_bits = 0;
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
@@ -302,7 +319,7 @@ inline void binary_max_min_int32_init() {
         constexpr uint simple_bits = 0;
         constexpr uint mad_bits = 0;
         constexpr uint round_bits = 0;
-        constexpr uint store_bits = 0x00 | 0x40 | (4 << 3) | 3;
+        constexpr uint store_bits = 0x00 | 0x40 | (5 << 3) | 3;
 
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_LOWER, (mad_bits << 8) | simple_bits);
         TTI_SFPLOADI(0, sfpi::SFPLOADI_MOD0_UPPER, (store_bits << 8) | round_bits);
