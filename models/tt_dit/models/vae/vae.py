@@ -48,9 +48,10 @@ class VaeContext:
     local_query_attention: bool = False
     group_norm_max_block_rows: int | None = None
     # Layout conversions of interleaved bfloat16 and float32 activations,
-    # row-major upsamples and the convs' halo exchange use one program for every
-    # image size (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample` and
-    # `ttnn.experimental.neighbor_pad_async`), at more host time per call.
+    # row-major upsamples, the convs' halo exchange and conv3d use one program for all image sizes
+    # (`runtime_rows=True` of `ttnn.to_layout`, `runtime_shape=True` of `ttnn.upsample`,
+    # `ttnn.experimental.neighbor_pad_async` and `ttnn.experimental.conv3d`), at a higher host cost
+    # per call.
     # Sharded and other activations keep a program per size.
     runtime_shape: bool = False
 
@@ -208,6 +209,12 @@ def _get_neighbor_pad_num_links(ccl_manager: CCLManager, input_tensor: ttnn.Tens
     return min(upper_dims, ccl_manager.num_links)
 
 
+# Row capacity per chip for the VAE's local RMS norm with runtime_shape. Without a cluster axis the
+# norm uses the capacity only to choose its worker count, which is the whole grid at this value. So
+# the value only has to exceed the row count of any image.
+_RMS_NORM_ROW_CAPACITY = 1 << 24
+
+
 class VaeRmsNorm(Module):
     def __init__(self, num_channels: int, *, eps: float, ctx: VaeContext, activation_fn: str | None = None) -> None:
         super().__init__()
@@ -246,6 +253,9 @@ class VaeRmsNorm(Module):
         self._ccl_manager = ctx.ccl_manager
         self._device = ctx.device
         self._tp_axis_size = tp_axis_size
+        # The local norm's program hash includes only the row width, so with runtime_shape one program
+        # serves all image sizes.
+        self._row_capacity = _RMS_NORM_ROW_CAPACITY if ctx.runtime_shape and tp_axis_size == 1 else None
 
     def _prepare_torch_state(self, state: dict[str, torch.Tensor]) -> None:
         if "gamma" in state:
@@ -258,7 +268,11 @@ class VaeRmsNorm(Module):
         if not self._use_rms_workaround:
             # Both norms take the 4D tensor as is. Flattening it would be a costly tiled reshape
             # whenever w is not a multiple of the tile size.
-            return _apply_activation_fn(self.inner.forward(x), self.activation_fn)
+            if self._row_capacity is not None:
+                x = self.inner.forward(x, folded_row_capacity=self._row_capacity)
+            else:
+                x = self.inner.forward(x)
+            return _apply_activation_fn(x, self.activation_fn)
 
         norm = ttnn.mean(ttnn.pow(x, 2), dim=-1, keepdim=True)
 
@@ -379,6 +393,7 @@ class _VaeConv2dConv3d(Module):
             padding_mode="zeros",
             dtype=ttnn.bfloat16,
             compute_kernel_config=self.compute_kernel_config,
+            runtime_shape=self._ctx.runtime_shape,
         )
 
         # [N, 1, H_out, W_out, C_out] → [N, H_out, W_out, C_out]
@@ -783,8 +798,14 @@ class VaeAttention(Module):
 
         n, h, w, _ = x.shape  # the local spatial extent when SP is active
 
+        # Both reshapes move data when w is not a multiple of the tile width. With runtime_shape they
+        # use RUNTIME_ROWS, so one program serves all sizes.
+        reshape_mode = (
+            ttnn.TileReshapeMapMode.RUNTIME_ROWS if self._ctx.runtime_shape else ttnn.TileReshapeMapMode.CACHE
+        )
+
         # convert to 1d sequence and insert head dimension; there is only one head
-        x = x.reshape([n, 1, h * w, -1])
+        x = ttnn.reshape(x, (n, 1, h * w, x.shape[-1]), reshape_tile_mode=reshape_mode)
 
         # ColParallelLinear expects replicated input on K. AG manually here (rather than
         # passing parallel_config and letting the linear gather) because on Ring topology
@@ -847,7 +868,7 @@ class VaeAttention(Module):
         x = self.to_out.forward(x, compute_kernel_config=self._mm_compute_kernel_config)
 
         # convert back to 2d
-        x = x.reshape([n, h, w, -1])
+        x = ttnn.reshape(x, (n, h, w, x.shape[-1]), reshape_tile_mode=reshape_mode)
 
         return x + identity
 
