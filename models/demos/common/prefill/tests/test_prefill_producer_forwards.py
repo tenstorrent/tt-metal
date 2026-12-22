@@ -453,6 +453,13 @@ def test_slot_lengths_from_env(monkeypatch, expect_error):
         producer._slot_lengths_from_env(1, 51)
 
 
+def test_partial_prompt_counts_only_submitted_tokens(env):
+    env()
+    _, stats = run(make_cfg(num_users=1, max_requests=1, slot_lengths={0: 2 * C + 19}))
+    assert stats.total_chunks == 3
+    assert stats.total_tokens == 2 * C + 19
+
+
 def test_slot_lengths_next_turn_needs_whole_chunks(env):
     env()
     cfg = make_cfg(slot_lengths={0: 3 * C - 100})

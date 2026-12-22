@@ -711,6 +711,7 @@ class RunStats:
     completed: int
     wall_s: float
     total_chunks: int = 0
+    total_tokens: int = 0
 
 
 class _ChunkRetireClock:
@@ -780,6 +781,7 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
     push_ms: list = []
     total_pushes = 0
     total_chunks = 0
+    total_tokens = 0
     completed = 0
     round_robin_cursor = -1
     start = now_fn()
@@ -818,11 +820,12 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
                 next_req_id += 1
 
     def send(runs: list) -> None:
-        nonlocal total_pushes, total_chunks
+        nonlocal total_pushes, total_chunks, total_tokens
         pushes = [push for _, run in runs for push in run]
         push_ms.append(push_fn(pushes))
         total_pushes += 1
         total_chunks += len(pushes)
+        total_tokens += sum(p.actual_end - p.actual_start for p in pushes)
         for slot, run in runs:
             for push in run:
                 advance(slot, push)
@@ -891,6 +894,7 @@ def run_schedule(cfg: ProducerConfig, *, push_fn, now_fn=time.perf_counter, slee
         completed=completed,
         wall_s=now_fn() - start,
         total_chunks=total_chunks,
+        total_tokens=total_tokens,
     )
 
 
@@ -2284,14 +2288,14 @@ def main() -> None:
             drain.stop()
 
     sorted_ms = sorted(stats.push_ms)
-    total_tokens = stats.total_chunks * CHUNK_SIZE
+    total_tokens = stats.total_tokens
     packing = ""
     if FORWARD_CHUNKS > 1:
         fill = stats.total_chunks / (stats.total_pushes * FORWARD_CHUNKS) if stats.total_pushes else 0.0
         packing = f"chunks={stats.total_chunks} forward_chunks={FORWARD_CHUNKS} fill={fill:.2f} "
     logger.info(
         f"[producer] DONE wall={stats.wall_s:.1f}s pushes={stats.total_pushes} requests={stats.completed} "
-        f"{packing}tokens={total_tokens} throughput={total_tokens / stats.wall_s if stats.wall_s else 0:.0f} tok/s "
+        f"{packing}tokens={total_tokens} push_rate={total_tokens / stats.wall_s if stats.wall_s else 0:.0f} tok/s "
         f"push_ms p50={_percentile(sorted_ms, 0.5):.1f} p90={_percentile(sorted_ms, 0.9):.1f} "
         f"p99={_percentile(sorted_ms, 0.99):.1f}"
     )
